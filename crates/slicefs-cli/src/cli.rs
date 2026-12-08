@@ -35,6 +35,44 @@ Exit status:
        a hold that is lost, or no temp folder below <store>/local
   101  an internal error (a panic); Rust prints the cause";
 
+/// The strategies of `--wal-strategy` and of the key `mount.wal_strategy`.
+pub const WAL_STRATEGIES: [&str; 4] = ["per-op", "flush-on-fsync", "periodic", "no-wal"];
+
+/// Parse `--wal-strategy` (and the key `mount.wal_strategy`): one of
+/// [`WAL_STRATEGIES`].
+pub fn parse_wal_strategy(s: &str) -> Result<String, String> {
+    if WAL_STRATEGIES.contains(&s) {
+        Ok(s.to_string())
+    } else {
+        Err(format!("unknown strategy {s:?}; use per-op, flush-on-fsync, periodic or no-wal"))
+    }
+}
+
+/// Parse `--workers` (and the key `mount.workers`): a whole number, at least 1.
+pub fn parse_workers(s: &str) -> Result<usize, String> {
+    match s.parse::<usize>() {
+        Ok(0) => Err("0 workers; use at least 1".to_string()),
+        Ok(n) => Ok(n),
+        Err(_) => Err(format!("invalid number {s:?}; use a whole number of at least 1")),
+    }
+}
+
+/// Parse a number of seconds (`--commit-interval`, `--gc-interval`,
+/// `--follow-interval`, `gc --grace`, `gc --name-grace` and their keys).
+pub fn parse_secs(s: &str) -> Result<u64, String> {
+    s.parse::<u64>().map_err(|_| format!("invalid number of seconds {s:?}; use a whole number"))
+}
+
+/// Parse `--dirty-idle` and `--dirty-expire` (and their keys): seconds, at
+/// least 1 and at most `u64::MAX / 1000` (the value becomes milliseconds).
+pub fn parse_secs_nonzero(s: &str) -> Result<u64, String> {
+    let max = u64::MAX / 1000;
+    match parse_secs(s)? {
+        n @ 1.. if n <= max => Ok(n),
+        n => Err(format!("{n} seconds is not in 1-{max}")),
+    }
+}
+
 /// SliceFS deduplicating filesystem
 #[derive(Parser, Debug)]
 #[command(name = "slicefs", version, about = "SliceFS deduplicating filesystem")]
@@ -97,6 +135,13 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     pub s3_ca_file: Option<std::path::PathBuf>,
 
+    /// A TOML file with configuration keys (see docs/user/config.md). A flag
+    /// wins over the variable `SLICEFS_*` of its key, and the variable wins
+    /// over the file. The store format options (`--hash`, `--chunk-profile`,
+    /// `--boundary-salt`) are not keys.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub config: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     pub command: Cmd,
 }
@@ -134,7 +179,7 @@ pub enum Cmd {
         /// After a crash with no fsync, flush-on-fsync and periodic can lose up
         /// to the last 4 MiB of records, and a file can come back shorter: a
         /// correct first part of the data that was written.
-        #[arg(long, value_name = "STRATEGY", value_parser = ["per-op", "flush-on-fsync", "periodic", "no-wal"])]
+        #[arg(long, value_name = "STRATEGY", value_parser = parse_wal_strategy)]
         wal_strategy: Option<String>,
         /// FUSE-T backend (macOS): fskit, the default and only backend.
         /// Needs the FUSE-T extension enabled in System Settings.
@@ -149,13 +194,13 @@ pub enum Cmd {
         /// completed request; a power loss can lose the changes of about the
         /// last SECS seconds that no fsync synced. With no-wal, a crash of
         /// the daemon can also lose that much.
-        #[arg(long, value_name = "SECS", default_value_t = crate::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS)]
+        #[arg(long, value_name = "SECS", default_value_t = crate::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS, value_parser = parse_secs)]
         commit_interval: u64,
         /// Run the engine collector in a thread of the mount every SECS
         /// seconds (0: off). A round does what `slicefs gc` does, and it is
         /// skipped with a note when another collector runs. Only a mount that
         /// writes runs it.
-        #[arg(long, value_name = "SECS", default_value_t = 0)]
+        #[arg(long, value_name = "SECS", default_value_t = 0, value_parser = parse_secs)]
         gc_interval: u64,
         /// Compression of new file data in this mount: `zstd`, `zstd:LEVEL`
         /// (1-22) or `none`. Data already stored keeps its form, so this can
@@ -195,12 +240,12 @@ pub enum Cmd {
         dirty_limit: Option<usize>,
         /// Store the dirty data of a file after SECS seconds with no write
         /// to it (default 5, at least 1).
-        #[arg(long, value_name = "SECS", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=u64::MAX / 1000))]
+        #[arg(long, value_name = "SECS", default_value_t = 5, value_parser = parse_secs_nonzero)]
         dirty_idle: u64,
         /// Store dirty data that is SECS seconds old (default 30, at least
         /// 1). A file that is written with no pause of 300 ms or more is
         /// kept under its limit by its own writer instead.
-        #[arg(long, value_name = "SECS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=u64::MAX / 1000))]
+        #[arg(long, value_name = "SECS", default_value_t = 30, value_parser = parse_secs_nonzero)]
         dirty_expire: u64,
         /// Byte cap of the metadata node cache (the decoded nodes of the
         /// metadata trees). This is memory that the daemon may use, beside
@@ -213,7 +258,7 @@ pub enum Cmd {
         /// 1 and at most 8; default on macOS: 1. With 1, each request runs
         /// on the FUSE reader thread. At least 1; an explicit value above 8
         /// is allowed.
-        #[arg(long, value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+        #[arg(long, value_name = "N", value_parser = parse_workers)]
         workers: Option<usize>,
         /// The ref to mount: a branch mounts writable, a tag or a pin
         /// read-only (a write gives "Read-only file system"). A tag mount
@@ -253,7 +298,7 @@ pub enum Cmd {
         /// A file that is open keeps reading the commit that it was opened
         /// on; the newest commit shows for new opens and new lookups, within
         /// SECS seconds and the attribute cache time of one second.
-        #[arg(long, value_name = "SECS", requires = "read_only")]
+        #[arg(long, value_name = "SECS", requires = "read_only", value_parser = parse_secs)]
         follow_interval: Option<u64>,
     },
 
@@ -317,11 +362,11 @@ pub enum Cmd {
         store: PathBuf,
         /// Seconds between the choice of a pack and its delete. A reader with
         /// no hold can go on that long after its ref was deleted.
-        #[arg(long, value_name = "SECS", default_value_t = 0)]
+        #[arg(long, value_name = "SECS", default_value_t = 0, value_parser = parse_secs)]
         grace: u64,
         /// Seconds that the name of a deleted tag or branch stays taken, on
         /// the clock of this process (default 24 h).
-        #[arg(long, value_name = "SECS", default_value_t = 24 * 60 * 60)]
+        #[arg(long, value_name = "SECS", default_value_t = 24 * 60 * 60, value_parser = parse_secs)]
         name_grace: u64,
         /// Go on with rounds for so many seconds after a round has found
         /// nothing to do.
@@ -729,7 +774,8 @@ mod tests {
         }
         for bad in ["perop", "FLUSH-ON-FSYNC", ""] {
             let err = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--wal-strategy", bad]).map(|_| ()).expect_err(bad);
-            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{bad}");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
+            assert!(err.to_string().contains("use per-op, flush-on-fsync, periodic or no-wal"), "{err}");
         }
     }
 

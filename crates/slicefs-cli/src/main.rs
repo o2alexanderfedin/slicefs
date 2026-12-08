@@ -2,6 +2,8 @@
 //!
 //! Parses the CLI arguments and dispatches to the appropriate subcommand.
 
+mod config_file;
+
 use slicefs_cli::{cli, compose, gc, host, mount, pins, rehash, roots, scrub, seed, stats, store_spec, unmount};
 use clap::Parser;
 use cli::{Cli, Cmd};
