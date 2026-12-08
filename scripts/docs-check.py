@@ -8,12 +8,14 @@ Run from the repository root: python3 -I scripts/docs-check.py MODE ARGS...
   facts SUMMARY PAGE...           the fact table of the SUMMARY against the code
   same-facts DRAFT FINAL          the rewrite changed no span, number, link or code line
   inbound PAGE...                 every link in README.md and docs/ to a PAGE resolves
-  summary SUMMARY [BASE]          every changed page has a row in the af:plain table
+  summary SUMMARY [BASE [HEAD]]   every changed page has a row in the af:plain table
+                                  (with HEAD: the pages of BASE...HEAD only)
   stale PAGE...                   report only: the stale and the later terms (exit 0)
 
 Python 3 standard library only. It reads files and runs `git`; no network.
 """
 import collections
+import contextlib
 import os
 import re
 import subprocess
@@ -263,9 +265,11 @@ def check_inbound(pages, root):
     return errs
 
 
-def changed_pages(root, base):
+def changed_pages(root, base, head=None):
     names = set()
-    cmds = [["git", "diff", "--name-only", base + "...HEAD"], ["git", "status", "--porcelain", "-uall"]]
+    cmds = [["git", "diff", "--name-only", base + "..." + (head or "HEAD")]]
+    if head is None:
+        cmds.append(["git", "status", "--porcelain", "-uall"])
     for cmd in cmds:
         out = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout
         for line in out.splitlines():
@@ -273,7 +277,7 @@ def changed_pages(root, base):
     return sorted(n for n in names if n.endswith(".md") and (n == "README.md" or n.startswith("docs/")))
 
 
-def check_summary(summary, base, root):
+def check_summary(summary, base, root, head=None):
     text = read(summary)
     m = re.search(r"^## af:plain\s*$(.*?)(?=^## |\Z)", text, re.S | re.M)
     table = {}
@@ -282,7 +286,7 @@ def check_summary(summary, base, root):
         if len(cells) == 4 and cells[0] not in ("file", "") and not set(cells[0]) <= set("-: "):
             table[cells[0]] = cells[1:]
     errs = []
-    for page in changed_pages(root, base):
+    for page in changed_pages(root, base, head):
         row = table.get(page)
         if row is None:
             errs.append("%s changed and has no row in the af:plain table" % page)
@@ -372,6 +376,21 @@ def selftest():
         write("sum.md", "## af:plain\n\n| file | kind | af:plain | same-facts |\n|---|---|---|---|\n| docs/a.md | new | yes | ok |\n")
         expect("a row for a changed page", [e for e in check_summary(os.path.join(root, "sum.md"), "HEAD", root) if "a.md" in e], False)
         expect("a page with no row", [e for e in check_summary(os.path.join(root, "sum.md"), "HEAD", root) if "b.md" in e], True)
+        # summary SUMMARY BASE HEAD: the pages of BASE...HEAD only, no git status.
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run(git + ["add", "docs/b.md"], cwd=root, check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "b"], cwd=root, check=True)
+        in_range = check_summary(os.path.join(root, "sum.md"), "HEAD~1", root, "HEAD")
+        expect("a range page with no row", [e for e in in_range if "b.md" in e], True)
+        expect("an untracked page outside the range", [e for e in in_range if "b.md" not in e], False)
+        write("sum.md", read(os.path.join(root, "sum.md")) + "| docs/b.md | link-only | n/a | n/a |\n")
+        expect("a range with all rows", check_summary(os.path.join(root, "sum.md"), "HEAD~1", root, "HEAD"), False)
+    # Too few arguments: the usage and exit 2, not a traceback.
+    with open(os.devnull, "w") as null, contextlib.redirect_stdout(null):
+        for argv in (["summary"], ["facts"], ["same-facts"], ["same-facts", "draft.md"]):
+            code = main(["docs-check.py"] + argv)
+            if code != 2:
+                failed.append("%s with too few arguments: exit %s, not 2" % (" ".join(argv), code))
     if failed:
         print("SELFTEST FAILED")
         print("\n".join(failed))
@@ -388,6 +407,9 @@ def main(argv):
     mode, rest = argv[1], argv[2:]
     if mode == "selftest":
         return selftest()
+    if len(rest) < {"facts": 1, "same-facts": 2, "summary": 1}.get(mode, 0):
+        print(__doc__)
+        return 2
     if mode == "pages":
         stale = "--no-stale" not in rest
         errs = [e for p in rest if p != "--no-stale" for e in check_page(p, root, stale)]
@@ -398,7 +420,8 @@ def main(argv):
     elif mode == "inbound":
         errs = check_inbound(set(rest), root)
     elif mode == "summary":
-        errs = check_summary(rest[0], rest[1] if len(rest) > 1 else "origin/develop", root)
+        base = rest[1] if len(rest) > 1 else "origin/develop"
+        errs = check_summary(rest[0], base, root, rest[2] if len(rest) > 2 else None)
     elif mode == "stale":
         report_stale(rest, root)
         return 0
