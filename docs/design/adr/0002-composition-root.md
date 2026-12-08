@@ -2,7 +2,8 @@
 
 - Date: 2026-12-07
 - Decided by: the owner (Phase 42.1 decisions, 2026-12-07)
-- Status: accepted. No code is changed yet (Phase 42.1 plans 01 to 09).
+- Status: accepted; done in Phase 42.1 (plans 01 to 09). The result is in
+  [The composition root](../composition-root.md).
 
 ## The problem
 

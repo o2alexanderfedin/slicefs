@@ -4,9 +4,13 @@ version = "0.1.0"
 edition = "2024"
 authors = ["Alexander Fedin <af@o2.services>", "Sergey Shandar"]
 license = "MIT OR Apache-2.0"
-description = "SliceFS as a library: Config, App and the one factory of engine stores"
+description = "SliceFS as a library: Config, App, the one factory of engine stores, and the file system"
 
 [features]
+# Lock hold and wait times in the stress harness report.
+lock-stats = ["chunk-store/lock-stats", "metadata/lock-stats"]
+# Lock cycle detection and the harness watchdog (stress builds).
+deadlock-detect = ["chunk-store/deadlock-detect", "metadata/deadlock-detect"]
 # S3 stores (`s3://BUCKET/PREFIX`). Off by default: the default daemon has no
 # async runtime, no TLS, no HTTP and no S3 crate (`scripts/storage-s3/check-daemon.sh`).
 s3 = ["dep:storage-s3"]
@@ -16,18 +20,43 @@ storage-engine = { path = "../storage-engine" }
 chunk-store    = { path = "../chunk-store" }
 storage        = { path = "../storage" }
 object-core    = { path = "../object-core" }
+metadata       = { path = "../metadata" }
+slicefs-traits = { path = "../slicefs-traits" }
 # The S3 backend, only with the feature `s3`.
 storage-s3     = { path = "../storage-s3", optional = true }
 
 # The keyed digest that names the host-local folder of a store in `--local-dir`.
-blake3    = { workspace = true }
-thiserror = { workspace = true }
-# `gethostname` of the default branch name.
-libc      = { workspace = true }
+blake3     = { workspace = true }
+thiserror  = { workspace = true }
+# `gethostname` of the default branch name, and the system calls of the mount.
+libc       = { workspace = true }
+fuser      = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }
+# The old-to-new map of `rehash --dry-run`, in the system temp dir (not in
+# the store, which a dry-run does not write).
+tempfile   = { workspace = true }
+
+# Models of the lock protocol: built only with `--cfg loom`, never in a normal build.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints.rust]
+# The model (`loom`) and proof (`kani`) cfgs.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(kani)'] }
 
 [dev-dependencies]
-tempfile       = { workspace = true }
+# Registers a second hasher (`chunk_store::hash::TestKeyedBlake3`) for tests
+# of a change of the write hash.
+chunk-store    = { path = "../chunk-store", features = ["test-hasher"] }
 # `VirtualClock` of the clock tests.
 storage-engine = { path = "../storage-engine", features = ["conformance"] }
-# The conformance suite of the backends.
+# The conformance suite of the backends, and the in-memory backend with fault
+# switches (`MemShared`) of the unit tests.
 storage        = { path = "../storage", features = ["conformance"] }
+
+# The example of a program that embeds SliceFS (DI-05). `test = true` makes
+# `cargo test --workspace` run its test.
+[[example]]
+name = "embed"
+test = true

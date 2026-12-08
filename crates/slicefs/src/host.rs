@@ -104,6 +104,20 @@ mod tests {
         assert_eq!(branch_of("Alexs-MacBook-Pro.local").unwrap(), "alexs-macbook-pro.local");
         assert_eq!(branch_of("web 1/a").unwrap(), "web-1-a");
         assert_eq!(branch_of("  node_7 ").unwrap(), "node_7");
+        // The engine accepts the result.
+        for host in ["Alexs-MacBook-Pro.local", "web 1/a", "node_7", "ünï"] {
+            if let Ok(name) = branch_of(host) {
+                assert!(storage::encode(&name).len() <= storage::MAX_KEY, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn this_host_has_a_branch_name_or_a_clear_error() {
+        match default_branch() {
+            Ok(name) => assert!(!name.is_empty() && name.len() <= MAX_BRANCH),
+            Err(e) => assert!(e.to_string().contains("--branch NAME"), "{e}"),
+        }
     }
 
     #[test]

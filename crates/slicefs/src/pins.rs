@@ -13,7 +13,7 @@ use std::path::Path;
 
 use metadata::names::{parse_ttl, RefInfo, RefKind, RefMap};
 use serde::{Deserialize, Serialize};
-use slicefs::{Hashers, HostPlaces, StoreOpener};
+use crate::{Hashers, HostPlaces, StoreOpener};
 use slicefs_traits::key::ObjectKey;
 
 use crate::roots::{changing, check_name, print_line, print_refs, printable, Now};

@@ -35,7 +35,7 @@ use std::path::Path;
 
 use chunk_store::{hasher_by_tag, ChunkProfile, ObjectHasher, DEFAULT_HASHER};
 use metadata::kinds::{K_CHUNK, K_FORMAT};
-use slicefs::{HostPlaces, StoreOpener};
+use crate::{HostPlaces, StoreOpener};
 use storage_engine::{Reader, Store, Writer};
 
 /// The header file of an older store (format 9 and before, and the first
@@ -583,7 +583,7 @@ pub fn read(app: &impl StoreOpener, store: &Path) -> std::io::Result<Option<Stri
 /// The bare engine store of the path `store` from the factory of `app`.
 fn open_bare(app: &impl StoreOpener, store: &Path) -> std::io::Result<Store> {
     let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
-    crate::store_spec::open_store(app, &spec, &slicefs::OpenMode::bare())
+    crate::store_spec::open_store(app, &spec, &crate::OpenMode::bare())
 }
 
 /// True when `store` can hold an engine store: a directory with the directory
@@ -1232,8 +1232,8 @@ mod tests {
     use chunk_store::engine::dir_store;
 
     /// The services of a test: the default `App`.
-    fn test_app() -> slicefs::App {
-        slicefs::App::new(slicefs::Config::default()).unwrap()
+    fn test_app() -> crate::App {
+        crate::App::new(crate::Config::default()).unwrap()
     }
 
     /// Make the header `text` in `dir` (a store that is new), with the hash
@@ -1374,7 +1374,7 @@ mod tests {
     const ALL: [Want; 3] = [Want::Read, Want::Write, Want::Mount];
 
     fn decide_text(text: &str, want: Want) -> std::io::Result<Access> {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let store = Path::new(STORE);
         decide(&app, store, &parse(store, text)?, want)
     }
@@ -1409,7 +1409,7 @@ mod tests {
     /// agree on one full header; the tag is create-once.
     #[test]
     fn two_parallel_creates_of_a_new_store_agree() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         for _ in 0..20 {
             let d = tempfile::tempdir().unwrap();
             let store = d.path().join("store");
@@ -1419,7 +1419,7 @@ mod tests {
                     let (store, go) = (store.clone(), std::sync::Arc::clone(&go));
                     std::thread::spawn(move || {
                         go.wait();
-                        check(&slicefs::App::new(slicefs::Config::default()).unwrap(), &store, Want::Write).map(|o| o.access).map_err(|e| e.to_string())
+                        check(&crate::App::new(crate::Config::default()).unwrap(), &store, Want::Write).map(|o| o.access).map_err(|e| e.to_string())
                     })
                 })
                 .collect();
@@ -1438,7 +1438,7 @@ mod tests {
     /// header.
     #[test]
     fn a_new_store_gets_a_header() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let d = tempfile::tempdir().unwrap();
         let store = d.path().join("store");
         crate::open::open(&app, &store).unwrap();
@@ -1465,7 +1465,7 @@ mod tests {
     /// is not compared.
     #[test]
     fn the_number_is_parsed_not_the_line() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let h = parse(Path::new(STORE), &format!("slicefs-store 10 other free text\n{NODES}{HASH}")).unwrap();
         assert_eq!(h.format, 10);
         assert_eq!(decide(&app, Path::new(STORE), &h, Want::Write).unwrap(), Access::ReadWrite);
@@ -1536,7 +1536,7 @@ mod tests {
     /// the publish of its tag.
     #[test]
     fn data_and_no_header_is_refused() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         for dir in ["segments", "name", "branch"] {
             let d = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(d.path().join(dir)).unwrap();
@@ -1569,7 +1569,7 @@ mod tests {
     /// read refuses it with the number of the file, and nothing is written.
     #[test]
     fn a_format_file_is_refused_by_its_number() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         for (first, n) in [("slicefs-store 9 (x)", 9), ("slicefs-store 10 (engine store)", 10), ("slicefs-store 6", 6)] {
             let d = tempfile::tempdir().unwrap();
             std::fs::write(d.path().join(FORMAT_FILE), format!("{first}\nnode x\n")).unwrap();
@@ -1706,7 +1706,7 @@ mod tests {
     /// still hold SHA-256 objects after the hash went back).
     #[test]
     fn the_hash_sha256_flag_without_the_line_is_valid() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let text = format!("{FORMAT}{HASH}{}", sha256_flag("incompat"));
         let h = parse(Path::new(STORE), &text).unwrap();
         assert_eq!(h.hash(), Some("blake3-256"));
@@ -1736,7 +1736,7 @@ mod tests {
     /// because of the line itself.
     #[test]
     fn a_rehash_copy_is_refused_until_it_is_done() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let d = tempfile::tempdir().unwrap();
         let sha = &chunk_store::hash::Sha256;
         let text = marker_copy(sha, ChunkProfile::DEFAULT, None, NODE);
@@ -1822,7 +1822,7 @@ mod tests {
     /// every `Want` (the flag is known here) and writes back byte for byte.
     #[test]
     fn a_profile_header_round_trips() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let (chunks, ro) = ("chunks 16384 65536 262144\n", profile_flag("ro_compat"));
         for text in [format!("{FORMAT}{HASH}{chunks}{ro}"), format!("{FORMAT}{HASH}{ro}{chunks}")] {
             let h = parse(Path::new(STORE), &text).unwrap();
@@ -1877,7 +1877,7 @@ mod tests {
     /// valid pair parses, opens read and write and writes back as it is.
     #[test]
     fn boundary_salt_pairing() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let line = format!("boundary-salt {SALT}\n");
         let cases = [
             (format!("{FORMAT}{HASH}{line}"), "line 6: boundary-salt line with no boundary-salt flag"),
@@ -1934,7 +1934,7 @@ mod tests {
     /// the line number).
     #[test]
     fn the_node_line_and_the_refs_flag_come_together() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let cases = [
             (format!("{FIRST}{HASH}"), "line 1: a format 10 header needs a node line"),
             (format!("{FIRST}{NODE_LINE}{HASH}"), "line 2: node line with no refs flag"),
@@ -2014,7 +2014,7 @@ mod tests {
     /// header is never rewritten: the flag cannot be added later.)
     #[test]
     fn a_sha256_header_keeps_the_boundary_salt_line_and_has_the_flag() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let d = tempfile::tempdir().unwrap();
         let salt: [u8; 32] = parse_salt_hex(SALT).unwrap();
         let text = marker_with_salt(&chunk_store::hash::Sha256, ChunkProfile::DEFAULT, Some(salt), NODE);
@@ -2031,7 +2031,7 @@ mod tests {
     /// unknown line in its order, byte for byte, through the tag.
     #[test]
     fn compat_flags_and_unknown_lines_are_kept_through_the_tag() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let d = tempfile::tempdir().unwrap();
         let line = "chunk-profile 16 64 256\n";
         let text = format!("{FORMAT}{NODES}{COMPAT}{line}{HASH}");
@@ -2043,7 +2043,7 @@ mod tests {
     /// A `hash` line must name the hash of the id of the header.
     #[test]
     fn a_large_header_is_refused() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let max = format!("{FORMAT}{}\n", "x".repeat(MAX_HEADER - FORMAT.len() - 1));
         assert_eq!(max.len(), MAX_HEADER);
         let d = tempfile::tempdir().unwrap();
@@ -2065,7 +2065,7 @@ mod tests {
     /// open, and the message names both.
     #[test]
     fn a_hash_line_that_does_not_match_the_id_is_refused() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         for (id, line) in [(DEFAULT_HASHER, "sha256"), (&chunk_store::hash::Sha256 as &'static dyn ObjectHasher, "blake3-256")] {
             let d = tempfile::tempdir().unwrap();
             let mut engine = dir_store(d.path()).unwrap();

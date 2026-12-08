@@ -98,7 +98,7 @@ use metadata::names::{Copied, RefInfo, RefKind, RefMap};
 use metadata::rehash::{rehash_roots, Mode, RehashError, RehashOptions, RootSet, Stats};
 use metadata::commit::Head;
 use metadata::store_io::{NodeReader, NodeWriter};
-use slicefs::{Hashers, HostPlaces, StoreOpener};
+use crate::{Hashers, HostPlaces, StoreOpener};
 use slicefs_traits::key::ObjectKey;
 
 use crate::content;

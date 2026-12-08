@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 
 use metadata::store::DictMetadataStore;
-use slicefs::{Hashers, HostPlaces, OpenMode, StoreOpener};
+use crate::{Hashers, HostPlaces, OpenMode, StoreOpener};
 use slicefs_traits::metadata::{MetaError, MetadataStore};
 
 const S_IFMT: u32 = 0o170_000;
@@ -384,8 +384,8 @@ mod tests {
     const S_IFREG: u32 = 0o100_000;
 
     /// The `App` of the default `Config`.
-    fn app() -> slicefs::App {
-        slicefs::App::new(slicefs::Config::default()).unwrap()
+    fn app() -> crate::App {
+        crate::App::new(crate::Config::default()).unwrap()
     }
 
     /// A store with no header and no commit: only the pack directory.
@@ -397,7 +397,7 @@ mod tests {
 
     /// Write a valid seeded store in segment format.
     fn write_segment_store(dir: &TempDir) {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         crate::header::create(&app, dir.path()).unwrap();
         use metadata::wal::create_wal;
         let branch = crate::host::default_branch().unwrap();
@@ -487,7 +487,7 @@ mod tests {
     /// that is no pack is not in it, and the pack count is there too.
     #[test]
     fn stats_sum_the_pack_list_of_the_engine() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         write_segment_store(&dir);
         let before = store_stats(&app, dir.path()).unwrap();
@@ -566,7 +566,7 @@ mod tests {
 
     #[test]
     fn test_stats_mounted_store_succeeds() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         // A read-only mount holds the shared store lock: the store is mounted.
         let dir = tempfile::tempdir().unwrap();
         write_segment_store(&dir);
@@ -580,7 +580,7 @@ mod tests {
 
     #[test]
     fn test_stats_mounted_store_json_succeeds() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         write_segment_store(&dir);
         let _mount = crate::header::lock_read_mount(&app, dir.path()).unwrap();
@@ -619,7 +619,7 @@ mod tests {
 
     /// A store seeded from one small file, with `lines` added to its header.
     fn seeded_with(lines: &str) -> TempDir {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
@@ -665,7 +665,7 @@ mod tests {
 
     #[test]
     fn stats_shows_the_chunk_profile() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         use crate::header::{CHUNK_PROFILE_FLAG, CHUNK_PROFILE_RELEASE};
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -739,18 +739,18 @@ mod tests {
         connects: std::sync::atomic::AtomicUsize,
     }
 
-    impl slicefs::Backend for Redirect {
+    impl crate::Backend for Redirect {
         fn scheme(&self) -> &str {
             ""
         }
 
-        fn home_key(&self, at: &slicefs::Location) -> Vec<u8> {
-            slicefs::DirBackend.home_key(at)
+        fn home_key(&self, at: &crate::Location) -> Vec<u8> {
+            crate::DirBackend.home_key(at)
         }
 
-        fn connect(&self, _at: &slicefs::Location, home: &Path) -> std::io::Result<slicefs::Parts> {
+        fn connect(&self, _at: &crate::Location, home: &Path) -> std::io::Result<crate::Parts> {
             self.connects.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            slicefs::DirBackend.connect(&slicefs::Location::Dir(self.to.clone()), home)
+            crate::DirBackend.connect(&crate::Location::Dir(self.to.clone()), home)
         }
     }
 
@@ -774,8 +774,8 @@ mod tests {
         }
         let before = listing(decoy.path());
         let redirect = Arc::new(Redirect { to: real.path().join("store"), connects: Default::default() });
-        let config = slicefs::Config::builder().local_dir(real.path().join("local-dir")).build().unwrap();
-        let app = slicefs::App::builder(config).backend(redirect.clone()).build().unwrap();
+        let config = crate::Config::builder().local_dir(real.path().join("local-dir")).build().unwrap();
+        let app = crate::App::builder(config).backend(redirect.clone()).build().unwrap();
 
         let stats = store_stats(&app, decoy.path()).unwrap();
 

@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-const FUSE_CALLBACKS: &str = include_str!("../src/fuse_callbacks.rs");
+const FUSE_CALLBACKS: &str = include_str!("../../slicefs/src/fuse_callbacks.rs");
 
 /// The only functions that may take the gate.
 const GATE_FNS: [&str; 2] = ["serve", "init"];

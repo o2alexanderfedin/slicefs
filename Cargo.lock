@@ -2311,8 +2311,14 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "chunk-store",
+ "fuser",
  "libc",
+ "loom",
+ "metadata",
  "object-core",
+ "serde",
+ "serde_json",
+ "slicefs-traits",
  "storage",
  "storage-engine",
  "storage-s3",
@@ -2330,7 +2336,6 @@ dependencies = [
  "fuser",
  "hdrhistogram",
  "libc",
- "loom",
  "metadata",
  "parking_lot",
  "prolly",
@@ -2342,9 +2347,7 @@ dependencies = [
  "storage-engine",
  "storage-s3",
  "tempfile",
- "thiserror",
  "toml",
- "tracing",
 ]
 
 [[package]]

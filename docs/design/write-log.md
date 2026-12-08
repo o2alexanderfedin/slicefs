@@ -987,7 +987,7 @@ Done on `feat/write-log`:
   `DictMetadataStore::log_op`; PerOp syncs only non-Op records.
 
 Next:
-1. `slicefs-cli/src/oplog.rs`: `Op` enum (create, mkdir, mknod, symlink,
+1. `slicefs/src/oplog.rs`: `Op` enum (create, mkdir, mknod, symlink,
    link, unlink, rmdir, rename, setattr, setxattr, removexattr, write,
    truncate), binary encoding, a time per record. A thread-local clock freeze
    in `now_pair()` for the duration of each logged request (all times of one

@@ -54,7 +54,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metadata::names::RefId;
 use serde::{Deserialize, Serialize};
-use slicefs::{App, Hashers, HostPlaces, StoreOpener};
+use crate::{App, Hashers, HostPlaces, StoreOpener};
 
 use crate::commit_timer;
 use crate::filesystem::SliceFsFilesystem;
@@ -685,8 +685,8 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     /// The services of a test: the defaults.
-    fn app() -> slicefs::App {
-        slicefs::App::new(slicefs::Config::default()).unwrap()
+    fn app() -> crate::App {
+        crate::App::new(crate::Config::default()).unwrap()
     }
 
     /// A commit request with no field set.

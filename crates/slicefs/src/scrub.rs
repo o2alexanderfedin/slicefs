@@ -88,7 +88,7 @@ use metadata::commit::read_commit;
 use metadata::scrub_walk::{scrub_commit, Finding, Problem};
 use metadata::names::{RefInfo, RefKind};
 use metadata::store::DictMetadataStore;
-use slicefs::{Hashers, HostPlaces, StoreOpener};
+use crate::{Hashers, HostPlaces, StoreOpener};
 use metadata::store_io::{to_id, NodeRead, StoreIo};
 use serde::Serialize;
 use slicefs_traits::key::ObjectKey;
@@ -1104,7 +1104,7 @@ mod tests {
 
     /// A store with a header and no commit on any branch.
     fn make_empty_store() -> TempDir {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         crate::header::create(&app, dir.path()).unwrap();
         dir
@@ -1112,7 +1112,7 @@ mod tests {
 
     /// Write a valid seeded store: one commit on the branch of this host.
     fn write_segment_store(dir: &TempDir) {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         crate::header::create(&app, dir.path()).unwrap();
         use metadata::wal::create_wal;
         let branch = crate::host::default_branch().unwrap();
@@ -1131,7 +1131,7 @@ mod tests {
 
     #[test]
     fn test_scrub_empty_store_is_clean() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let store = make_empty_store();
         let result = run_scrub(&app, store.path(), false);
         assert!(result.is_ok(), "empty store should scrub clean: {:?}", result);
@@ -1139,7 +1139,7 @@ mod tests {
 
     #[test]
     fn test_scrub_empty_store_json_is_clean() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let store = make_empty_store();
         let result = run_scrub(&app, store.path(), true);
         assert!(result.is_ok(), "empty store --json scrub should be clean: {:?}", result);
@@ -1147,7 +1147,7 @@ mod tests {
 
     #[test]
     fn test_scrub_segment_store_is_clean() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         write_segment_store(&dir);
         let result = run_scrub(&app, dir.path(), false);
@@ -1156,7 +1156,7 @@ mod tests {
 
     #[test]
     fn test_scrub_legacy_store_returns_error() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("dictionary.bin"), b"").unwrap();
         let result = run_scrub(&app, dir.path(), false);
@@ -1171,7 +1171,7 @@ mod tests {
 
     #[test]
     fn test_scrub_missing_store_returns_error() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         // No dictionary.bin, no name/ — should fail.
         let result = run_scrub(&app, dir.path(), false);
@@ -1186,7 +1186,7 @@ mod tests {
 
     #[test]
     fn test_scrub_saturated_blocks_zero_for_clean_store() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         // A freshly seeded store should have 0 saturated blocks.
         // This test verifies the saturated_blocks field is populated by run_scrub().
         let dir = tempfile::tempdir().unwrap();
@@ -1221,7 +1221,7 @@ mod tests {
 
     #[test]
     fn test_scrub_mounted_store_emits_warning_but_continues() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         // A read-only mount holds the shared store lock: the store is mounted.
         let dir = tempfile::tempdir().unwrap();
         write_segment_store(&dir);
@@ -1234,7 +1234,7 @@ mod tests {
 
     #[test]
     fn test_scrub_mounted_store_json_mode_warning() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         // Same as above but in JSON mode — warning goes to stderr.
         let dir = tempfile::tempdir().unwrap();
         write_segment_store(&dir);
@@ -1270,7 +1270,7 @@ mod tests {
 
     #[test]
     fn test_scrub_segment_store_json_output() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         write_segment_store(&dir);
         let result = run_scrub(&app, dir.path(), true);
@@ -1281,7 +1281,7 @@ mod tests {
 
     #[test]
     fn test_scrub_a_store_with_no_commit_is_clean() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         // A header and no branch commit is valid: there are just no roots.
         let dir = make_empty_store();
         let result = run_scrub(&app, dir.path(), false);
@@ -1292,7 +1292,7 @@ mod tests {
     /// of the last root (or of a new store). Returns what `f` returns. The
     /// stores are closed at the end (the active pack is sealed).
     fn commit_with<T>(store: &Path, segment: u64, f: impl FnOnce(&DictMetadataStore, &ChunkStore) -> T) -> T {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         use metadata::wal::create_wal;
         let branch = crate::host::default_branch().unwrap();
         let (node_io, log) = crate::open::store_io_on_branch(&app, store, &branch, None, None).unwrap();
@@ -1346,7 +1346,7 @@ mod tests {
 
     /// The live root and a read-only metadata store on it.
     fn live_meta(store: &Path) -> (Arc<ChunkStore>, ObjectKey, DictMetadataStore) {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let cs = crate::open::open_read_only(&app, store).unwrap();
         let root = crate::branch_read::read(&app, store).unwrap().head.map(|h| h.root);
         let root = root.unwrap();
@@ -1358,7 +1358,7 @@ mod tests {
     /// The last object of the walk of the value `key` (a chunk, or the
     /// value itself if it is one object).
     fn last_object(store: &Path, key: &ObjectKey) -> ObjectId {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let cs = crate::open::open_read_only(&app, store).unwrap();
         let mut last = None;
         chunk_store::file::for_each_file_object(&cs, to_id(key), |id| last = Some(id)).unwrap();
@@ -1373,7 +1373,7 @@ mod tests {
     /// in the payload of another object (a parent node, the root record) is
     /// put back as it was.
     fn damage(store: &Path, id: &ObjectId) {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         // A pack is `pack/<writer>/<number>-<length>`.
         let mut packs: Vec<std::path::PathBuf> = Vec::new();
         for writer in std::fs::read_dir(store.join("pack")).unwrap() {
@@ -1437,7 +1437,7 @@ mod tests {
         });
         let id = last_object(store, &key);
         damage(store, &id);
-        let report = scrub_with(&slicefs::App::new(slicefs::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
+        let report = scrub_with(&crate::App::new(crate::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
         assert_eq!(report.bad_objects, 1, "{report:?}");
         let d = entry_of(&report, &id);
         assert_eq!(d.files, vec![live("/x"), live("/y")], "{report:?}");
@@ -1471,7 +1471,7 @@ mod tests {
         let id = last_object(store, &spilled[0].1);
         assert_ne!(id, to_id(&spilled[0].1), "a chunk of the value");
         damage(store, &id);
-        let report = scrub_with(&slicefs::App::new(slicefs::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
+        let report = scrub_with(&crate::App::new(crate::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
         assert_eq!(report.bad_objects, 1, "{report:?}");
         let d = entry_of(&report, &id);
         let want = FileUse { xattr: Some("user.big".to_string()), ..live("/f") };
@@ -1497,7 +1497,7 @@ mod tests {
         let chunk = last_object(store, &key_b);
         damage(store, &manifest);
         damage(store, &chunk);
-        let report = scrub_with(&slicefs::App::new(slicefs::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
+        let report = scrub_with(&crate::App::new(crate::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
         assert_eq!(report.bad_objects, 2, "{report:?}");
         assert_eq!(entry_of(&report, &manifest).files, vec![live("/a")], "{report:?}");
         assert_eq!(entry_of(&report, &chunk).files, vec![live("/b")], "{report:?}");
@@ -1521,7 +1521,7 @@ mod tests {
         // in a small store it is one node.
         let dir_root = to_id(nodes.last().unwrap());
         damage(store, &dir_root);
-        let report = scrub_with(&slicefs::App::new(slicefs::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
+        let report = scrub_with(&crate::App::new(crate::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
         assert!(!report.is_clean(), "{report:?}");
         assert_eq!(report.status, "damaged");
         assert!(!report.errors.is_empty(), "{report:?}");
@@ -1554,10 +1554,10 @@ mod tests {
         let (cs, root, meta) = live_meta(store);
         drop((meta, cs));
         damage(store, &to_id(&root));
-        let report = scrub_with(&slicefs::App::new(slicefs::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
+        let report = scrub_with(&crate::App::new(crate::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
         let n = report.errors.len();
         assert!(n >= 2, "{report:?}");
-        let cut = scrub_with(&slicefs::App::new(slicefs::Config::default()).unwrap(), store, true, Caps { errors: 1, ..CAPS }, &mut || {}).unwrap();
+        let cut = scrub_with(&crate::App::new(crate::Config::default()).unwrap(), store, true, Caps { errors: 1, ..CAPS }, &mut || {}).unwrap();
         assert_eq!(cut.errors.len(), 2, "{cut:?}");
         assert_eq!(cut.errors[0], report.errors[0]);
         assert_eq!(cut.errors[1], format!("({} more error(s) not listed)", n - 1));
@@ -1577,21 +1577,21 @@ mod tests {
         for k in &keys[..3] {
             damage(store, &last_object(store, k));
         }
-        let report = scrub_with(&slicefs::App::new(slicefs::Config::default()).unwrap(), store, true, Caps { bad: 2, ..CAPS }, &mut || {}).unwrap();
+        let report = scrub_with(&crate::App::new(crate::Config::default()).unwrap(), store, true, Caps { bad: 2, ..CAPS }, &mut || {}).unwrap();
         assert_eq!(report.bad_objects, 3, "{report:?}");
         assert_eq!(report.damaged.len(), 2, "{report:?}");
         assert!(report.damaged_truncated);
 
         let shared = last_object(store, &keys[3]);
         damage(store, &shared);
-        let report = scrub_with(&slicefs::App::new(slicefs::Config::default()).unwrap(), store, true, Caps { paths: 1, ..CAPS }, &mut || {}).unwrap();
+        let report = scrub_with(&crate::App::new(crate::Config::default()).unwrap(), store, true, Caps { paths: 1, ..CAPS }, &mut || {}).unwrap();
         assert_eq!(report.bad_objects, 4, "{report:?}");
         let recorded: usize = report.damaged.iter().map(|d| d.files.len()).sum();
         assert_eq!(recorded, 1, "{report:?}");
         let d = entry_of(&report, &shared);
         assert_eq!(d.files_total, 2, "{report:?}");
         assert!(report.damaged_truncated);
-        let full = scrub_with(&slicefs::App::new(slicefs::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
+        let full = scrub_with(&crate::App::new(crate::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
         assert_eq!(entry_of(&full, &shared).files, vec![live("/s1"), live("/s2")]);
         assert!(!full.damaged_truncated);
     }
@@ -1621,7 +1621,7 @@ mod tests {
             .map(|n| live(&format!("/d/{n}")))
             .collect();
         for batch in [3, DIR_BATCH] {
-            let report = scrub_with(&slicefs::App::new(slicefs::Config::default()).unwrap(), store, true, Caps { dir_batch: batch, ..CAPS }, &mut || {}).unwrap();
+            let report = scrub_with(&crate::App::new(crate::Config::default()).unwrap(), store, true, Caps { dir_batch: batch, ..CAPS }, &mut || {}).unwrap();
             let d = entry_of(&report, &id);
             assert_eq!(d.files, want, "batch {batch}: {report:?}");
             assert_eq!(d.files_total, 11);
@@ -1648,14 +1648,14 @@ mod tests {
         });
         let id = last_object(store, &key);
         damage(store, &id);
-        let report = scrub_with(&slicefs::App::new(slicefs::Config::default()).unwrap(), store, true, Caps { depth: 2, ..CAPS }, &mut || {}).unwrap();
+        let report = scrub_with(&crate::App::new(crate::Config::default()).unwrap(), store, true, Caps { depth: 2, ..CAPS }, &mut || {}).unwrap();
         assert_eq!(entry_of(&report, &id).files, vec![live("/top")], "{report:?}");
         let metas = meta_entries(&report);
         let paths: Vec<&FileUse> = metas.iter().flat_map(|d| &d.files).collect();
         let incomplete = |p: &str| FileUse { incomplete: true, ..live(p) };
         assert_eq!(paths, vec![&incomplete("/d1/d2/d3"), &incomplete("/d1/up")], "{report:?}");
         // With the real cap only the loop stops the walk.
-        let report = scrub_with(&slicefs::App::new(slicefs::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
+        let report = scrub_with(&crate::App::new(crate::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
         assert_eq!(entry_of(&report, &id).files, vec![live("/d1/d2/d3/deep"), live("/top")], "{report:?}");
         let metas = meta_entries(&report);
         assert_eq!(metas.len(), 1, "{report:?}");
@@ -1667,7 +1667,7 @@ mod tests {
     /// `name`, made through the refs of `store` (the branch is committed
     /// already). Returns its ID.
     fn tag_head(store: &Path, seed: u8, name: Option<&str>) -> metadata::names::RefId {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let refs = crate::open::ref_map_for_write(&app, store).unwrap();
         let host = refs.resolve(&crate::host::default_branch().unwrap(), |_| true).unwrap();
         let fresh = metadata::names::Fresh { ms: 1_700_000_000_000, rand: [seed; 10] };
@@ -1695,21 +1695,21 @@ mod tests {
     /// the tag tree names the tag (it has no name: no ` (<name>)` part).
     #[test]
     fn the_path_pass_stops_at_the_use_cap() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = new_store();
         let store = dir.path();
         let (tag, key) = head_and_tag_on_one_chunk(store);
         let id = last_object(store, &key);
         damage(store, &id);
 
-        let report = scrub_with(&slicefs::App::new(slicefs::Config::default()).unwrap(), store, true, Caps { paths: 1, ..CAPS }, &mut || {}).unwrap();
+        let report = scrub_with(&crate::App::new(crate::Config::default()).unwrap(), store, true, Caps { paths: 1, ..CAPS }, &mut || {}).unwrap();
         let d = entry_of(&report, &id);
         assert_eq!(d.files, vec![live("/a")], "{report:?}");
         assert_eq!(d.files_total, 1, "the tag tree is not walked: {report:?}");
         assert!(report.damaged_truncated, "{report:?}");
         assert_eq!(report.roots_verified, 2, "{report:?}");
 
-        let full = scrub_with(&slicefs::App::new(slicefs::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
+        let full = scrub_with(&crate::App::new(crate::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
         let infos = crate::open::ref_map(&app, store).unwrap().list_all().unwrap();
         let (_, short) = infos.iter().zip(metadata::names::short_prefix_lens(&infos)).find(|(e, _)| e.id == tag).unwrap();
         let in_tag = FileUse { root: "ref", ref_id: Some(tag.to_string()), label: format!("ref {}", &tag.hex()[..short]), ..live("/b") };
@@ -1724,14 +1724,14 @@ mod tests {
     /// object, and only the head tree is read and walked.
     #[test]
     fn a_ref_whose_commit_does_not_read_adds_no_root() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = new_store();
         let store = dir.path();
         let (tag, _) = head_and_tag_on_one_chunk(store);
         let commit = crate::open::ref_map(&app, store).unwrap().resolve(&tag.to_string(), |_| true).unwrap().commit_key();
         damage(store, &to_id(&commit));
 
-        let report = scrub_with(&slicefs::App::new(slicefs::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
+        let report = scrub_with(&crate::App::new(crate::Config::default()).unwrap(), store, true, CAPS, &mut || {}).unwrap();
         assert_eq!(report.roots_verified, 1, "{report:?}");
         assert!(report.bad_objects >= 1, "{report:?}");
         assert!(entry_of(&report, &to_id(&commit)).files.is_empty(), "{report:?}");
@@ -1759,7 +1759,7 @@ mod tests {
     /// error.
     #[test]
     fn test_scrub_verifies_a_store_of_another_hash() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path();
         std::fs::create_dir_all(store.join("segments")).unwrap();

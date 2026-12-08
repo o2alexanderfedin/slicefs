@@ -150,7 +150,7 @@ content keys, so they are sorted by the new key first.
 
 ## Known O(files) memory outside the maps
 
-`slicefs stats` (`content_stats` in `crates/slicefs-cli/src/stats.rs`)
+`slicefs stats` (`content_stats` in `crates/slicefs/src/stats.rs`)
 keeps a set of the inodes it has seen and a map by content. This memory
 grows with the file count. It was there before Phase 26 and is not changed
 by it.

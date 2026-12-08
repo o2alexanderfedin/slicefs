@@ -20,7 +20,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use slicefs::HostPlaces;
+use crate::HostPlaces;
 
 // ── Public entry point ────────────────────────────────────────────────────────
 
@@ -358,8 +358,8 @@ mod tests {
     use tempfile::TempDir;
 
     /// The services of a test: the defaults.
-    fn app() -> slicefs::App {
-        slicefs::App::new(slicefs::Config::default()).unwrap()
+    fn app() -> crate::App {
+        crate::App::new(crate::Config::default()).unwrap()
     }
 
     #[test]
@@ -438,7 +438,7 @@ mod tests {
     /// `mounted.lock` to the end of its stop. The wait ends when both are free.
     #[test]
     fn the_wait_ends_when_the_store_and_server_locks_are_free() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = TempDir::new().unwrap();
         let reader = crate::header::lock_read_mount(&app, dir.path()).unwrap();
         let server = crate::ctl::prepare(&app, dir.path()).unwrap();

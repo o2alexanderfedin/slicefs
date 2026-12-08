@@ -10,7 +10,7 @@
 //! write log), the temporary files and the host-local `ctl/` folder of a mount
 //! go to the directory of `--local-dir`, which an `s3://` store needs. Each
 //! store has a folder of its own in `--local-dir`
-//! ([`slicefs::HostPlaces::journal_dir`]), so two stores that share one
+//! ([`crate::HostPlaces::journal_dir`]), so two stores that share one
 //! `--local-dir` share no file.
 //!
 //! The S3 code is in the cargo feature `s3`, which is off by default: the
@@ -23,8 +23,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use slicefs::location::Location;
-use slicefs::{OpenMode, StoreOpener};
+use crate::location::Location;
+use crate::{OpenMode, StoreOpener};
 use storage_engine::Store;
 
 /// The refusal of an `s3://` store in a build that has no S3 code.
@@ -75,13 +75,13 @@ impl StoreSpec {
 
 /// How to reach an S3 server (the global options `--s3-*`). The login is not
 /// here: it is the standard chain of AWS.
-pub type S3Options = slicefs::S3Config;
+pub type S3Options = crate::S3Config;
 
 /// Refuses an endpoint with a user name or a password in its URL: the text of
 /// an error can name the endpoint, and no secret may be in a message. The
 /// refusal does not repeat the URL.
 fn check_s3(s3: &S3Options) -> Result<(), String> {
-    s3.endpoint.as_deref().map_or(Ok(()), slicefs::config::check_endpoint)
+    s3.endpoint.as_deref().map_or(Ok(()), crate::config::check_endpoint)
 }
 
 
@@ -109,11 +109,11 @@ pub fn check_stores(stores: &[&Path], local: Option<&Path>, s3: &S3Options) -> R
 }
 
 /// The engine store of `spec` from the factory of `app`, built as `mode` says
-/// ([`slicefs::StoreOpener::open_store`]). A directory store is the one of
+/// ([`crate::StoreOpener::open_store`]). A directory store is the one of
 /// [`chunk_store::engine::dir_store`] (its temporary files in `local/scratch`
 /// of the directory). An S3 store keeps its temporary files in `scratch` of its
 /// own folder in the local folder of `app` (`--local-dir`, made by the open,
-/// see [`slicefs::HostPlaces::journal_dir`]) and needs it. A bare open writes
+/// see [`crate::HostPlaces::journal_dir`]) and needs it. A bare open writes
 /// nothing to the store.
 pub fn open_store(app: &impl StoreOpener, spec: &StoreSpec, mode: &OpenMode) -> io::Result<Store> {
     refuse_without_feature(spec)?;
@@ -167,8 +167,8 @@ mod tests {
 
     /// The services of a test with `--local-dir` `local` and `--s3-endpoint`
     /// `endpoint`.
-    fn app_of(local: Option<&Path>, endpoint: Option<&str>) -> slicefs::App {
-        let mut c = slicefs::Config::builder();
+    fn app_of(local: Option<&Path>, endpoint: Option<&str>) -> crate::App {
+        let mut c = crate::Config::builder();
         if let Some(l) = local {
             c = c.local_dir(l);
         }
@@ -180,24 +180,24 @@ mod tests {
 
     /// The `App` of `config`, with the S3 backend in a build with the feature
     /// `s3` (what `main` builds).
-    fn app(config: slicefs::Config) -> slicefs::App {
+    fn app(config: crate::Config) -> crate::App {
         #[cfg(feature = "s3")]
         let s3 = config.s3.clone();
-        let builder = slicefs::App::builder(config);
+        let builder = crate::App::builder(config);
         #[cfg(feature = "s3")]
-        let builder = builder.backend(std::sync::Arc::new(slicefs::backend::S3Backend::new(s3)));
+        let builder = builder.backend(std::sync::Arc::new(crate::backend::S3Backend::new(s3)));
         builder.build().unwrap()
     }
 
     /// The host folder of `store` with the services `app` (no `--local-dir`
     /// of the call).
-    fn home_of(app: &slicefs::App, store: &str) -> PathBuf {
-        slicefs::HostPlaces::journal_dir(app, &StoreSpec::parse(Path::new(store)).unwrap().location(), None)
+    fn home_of(app: &crate::App, store: &str) -> PathBuf {
+        crate::HostPlaces::journal_dir(app, &StoreSpec::parse(Path::new(store)).unwrap().location(), None)
     }
 
     /// The `ctl/` folder of `store` with the services `app`.
-    fn ctl_of(app: &slicefs::App, store: &str) -> PathBuf {
-        slicefs::HostPlaces::ctl_dir(app, &StoreSpec::parse(Path::new(store)).unwrap().location(), None)
+    fn ctl_of(app: &crate::App, store: &str) -> PathBuf {
+        crate::HostPlaces::ctl_dir(app, &StoreSpec::parse(Path::new(store)).unwrap().location(), None)
     }
 
     #[test]
@@ -310,7 +310,7 @@ mod tests {
         let e = open_store(&app_of(None, None), &spec, &OpenMode::bare()).map(drop).unwrap_err();
         assert_eq!(e.to_string(), NEEDS_LOCAL);
         // An endpoint with user info makes no `App`, so no open and no folder.
-        let info = slicefs::Config::builder().s3_endpoint("http://u:p@h").local_dir("/nonexistent/never-made").build();
+        let info = crate::Config::builder().s3_endpoint("http://u:p@h").local_dir("/nonexistent/never-made").build();
         assert!(info.unwrap_err().to_string().contains("user name"));
         assert!(!Path::new("/nonexistent/never-made").exists());
     }

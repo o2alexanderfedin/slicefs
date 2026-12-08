@@ -30,7 +30,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use metadata::names::RefKind;
-use slicefs::{Hashers, HostPlaces, OpenMode, StoreOpener};
+use crate::{Hashers, HostPlaces, OpenMode, StoreOpener};
 
 /// The options of `slicefs gc`.
 #[derive(Debug, Clone)]

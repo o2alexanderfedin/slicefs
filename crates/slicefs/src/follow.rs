@@ -192,7 +192,7 @@ impl Following {
 /// What a view of the branch is made from: the services that open the store
 /// (also the times of the hold), the store and the branch.
 pub struct Source {
-    app: slicefs::App,
+    app: crate::App,
     store_path: PathBuf,
     branch: String,
     meta_cache_size: usize,
@@ -203,7 +203,7 @@ impl Source {
     /// The source of the views of `branch` of the store `store_path`. Each
     /// open of the store, also the opens of the follower thread, goes through
     /// `app` (a clone of it: one `Arc`).
-    pub fn new(app: &slicefs::App, store_path: &Path, branch: &str, meta_cache_size: usize) -> io::Result<Source> {
+    pub fn new(app: &crate::App, store_path: &Path, branch: &str, meta_cache_size: usize) -> io::Result<Source> {
         let es = crate::open::engine_store_for_read(app, store_path)?;
         Ok(Source { app: app.clone(), store_path: store_path.to_path_buf(), branch: branch.to_owned(), meta_cache_size, es })
     }

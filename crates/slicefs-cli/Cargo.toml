@@ -21,49 +21,37 @@ test = true
 
 [features]
 # Lock hold and wait times in the stress harness report.
-lock-stats = ["chunk-store/lock-stats", "metadata/lock-stats"]
+lock-stats = ["slicefs/lock-stats"]
 # Lock cycle detection and the harness watchdog (stress builds).
-deadlock-detect = ["chunk-store/deadlock-detect", "metadata/deadlock-detect"]
+deadlock-detect = ["slicefs/deadlock-detect"]
 # S3 stores (`s3://BUCKET/PREFIX`). Off by default: the default daemon has no
 # async runtime, no TLS, no HTTP and no S3 crate (`scripts/storage-s3/check-daemon.sh`).
 s3 = ["dep:storage-s3", "slicefs/s3"]
 
+# The binary: the flag parser, the configuration file and the dispatch of the
+# commands. The file system is the library `slicefs`.
 [dependencies]
-# The library: Config, App and the one factory of engine stores.
-slicefs              = { path = "../slicefs" }
-slicefs-traits       = { path = "../slicefs-traits" }
-metadata             = { path = "../metadata" }
-chunk-store          = { path = "../chunk-store" }
-# The store header is an engine object under the tag `sys/format`.
-storage-engine       = { path = "../storage-engine" }
-# The S3 backend, only with the feature `s3`.
-storage-s3           = { path = "../storage-s3", optional = true }
+# The library: Config, App, the one factory of engine stores and the file system.
+slicefs     = { path = "../slicefs" }
+# The types of the flags in `cli.rs` (`ChunkProfile`, `RefKind`).
+metadata    = { path = "../metadata" }
+chunk-store = { path = "../chunk-store" }
+# The S3 backend, only with the feature `s3` (the S3 tests use it).
+storage-s3  = { path = "../storage-s3", optional = true }
 
-clap           = { workspace = true }
+clap       = { workspace = true }
 # The file of `--config FILE` (ADR 0002, "The configuration keys").
-toml           = { workspace = true }
-fuser          = { workspace = true }
-libc           = { workspace = true }
-thiserror      = { workspace = true }
-tracing        = { workspace = true }
-serde          = { workspace = true }
-serde_json     = { workspace = true }
-parking_lot    = { workspace = true }
-# The old-to-new map of `rehash --dry-run`, in the system temp dir (not in
-# the store, which a dry-run does not write).
-tempfile       = { workspace = true }
-# The keyed digest that names the host-local folder of a store in `--local-dir`.
-blake3         = { workspace = true }
-
-# Models of the lock protocol: built only with `--cfg loom`, never in a normal build.
-[target.'cfg(loom)'.dependencies]
-loom = "0.7"
-
-[lints.rust]
-# The model (`loom`) and proof (`kani`) cfgs.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(kani)'] }
+toml       = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
+slicefs-traits = { path = "../slicefs-traits" }
+fuser          = { workspace = true }
+libc           = { workspace = true }
+parking_lot    = { workspace = true }
+tempfile       = { workspace = true }
+blake3         = { workspace = true }
 # Registers a second hasher (`chunk_store::hash::TestKeyedBlake3`) for tests
 # of a change of the write hash.
 chunk-store = { path = "../chunk-store", features = ["test-hasher"] }
@@ -72,6 +60,7 @@ chunk-store = { path = "../chunk-store", features = ["test-hasher"] }
 prolly = { path = "../prolly" }
 # The in-memory backend with fault switches (`MemShared`) of the tests.
 storage = { path = "../storage" }
+# The store header is an engine object under the tag `sys/format`, and
 # `VirtualClock` of the GC test on an `App` with a virtual clock (`gc_clock_tests`).
 storage-engine = { path = "../storage-engine", features = ["conformance"] }
 # Latency histograms of the stress harness (`tests/stress_harness.rs`).

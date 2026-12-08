@@ -15,7 +15,7 @@ use crate::content::{self, Content};
 use chunk_store::ChunkProfile;
 use metadata::names::RefId;
 use metadata::store::{DictMetadataStore, RefsInit};
-use slicefs::{Hashers, HostPlaces, OpenMode, StoreOpener};
+use crate::{Hashers, HostPlaces, OpenMode, StoreOpener};
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::{InodeMeta, InodeId, MetadataStore};
 
@@ -297,7 +297,7 @@ mod tests {
     /// The node store of the seeded store, read on the branch of this host, and
     /// the tree root of its head.
     fn seeded(store: &Path) -> (Arc<Mutex<StoreIo>>, ObjectKey) {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let branch = crate::host::default_branch().unwrap();
         let (io, commit) = crate::open::store_io_read_branch(&app, store, &branch).expect("the branch opens");
         let cs = Arc::clone(io.store());
@@ -312,7 +312,7 @@ mod tests {
     /// Seed an empty directory — store/pack/ and the branch of this host are made (no dictionary.bin).
     #[test]
     fn test_seed_empty_directory() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
@@ -336,7 +336,7 @@ mod tests {
     /// the ID, the kind and the name of the branch.
     #[test]
     fn test_seed_commits_a_commit_object_with_the_properties_of_the_branch() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
@@ -356,7 +356,7 @@ mod tests {
     /// Seed a directory with one file — content is retrievable via get_node.
     #[test]
     fn test_seed_single_file_content_round_trip() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
@@ -384,7 +384,7 @@ mod tests {
     /// Seed a directory with nested subdirectories — all dirs appear after load_from_root.
     #[test]
     fn test_seed_nested_directories() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
@@ -419,7 +419,7 @@ mod tests {
     /// byte-exact, with the correct size.
     #[test]
     fn test_seed_file_larger_than_read_buffer() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
@@ -442,7 +442,7 @@ mod tests {
     /// Seed preserves file metadata — size matches original file size in InodeMeta.
     #[test]
     fn test_seed_preserves_file_size() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
