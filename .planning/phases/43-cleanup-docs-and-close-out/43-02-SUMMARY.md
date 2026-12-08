@@ -35,7 +35,7 @@ actuals:
   tokens: 20000
   tasks: 2
   commits: 2
-plan_head_before: dcd00ede
+plan_head_before: dcd00ede203d6315eeecf5d4231b0ca55c52d712
 plan_head_after: 58e67ba9b84675623fbfd6fa58f98baf3f0676dd
 ---
 
@@ -77,12 +77,12 @@ Acceptance checks after the delete:
 
 ## Gates
 
-All gates ran on the code head `58e67ba9`.
+All gates ran on the code head `58e67ba9`. The later commits change only this SUMMARY.
 
 | Gate | Command | Result |
 |---|---|---|
 | Build | `cargo build --workspace --all-targets` | exit 0 |
-| Host tests | `cargo test --workspace` | exit 0; 96 `test result: ok` lines, no failure |
+| Host tests | `cargo test --workspace` | exit 0; 145 `test result: ok` lines, 0 failed |
 | Locked build | `cargo build --locked` | exit 0 |
 | Docker Linux tests and FUSE smoke | `scripts/docker-linux-test/run.sh all` | exit 0; 146 `test result: ok` lines, 0 failed |
 | Coverage | `scripts/safety/coverage.sh` (it runs `run.sh coverage`) | exit 0; `result=ok`, 145 `test result: ok` lines, 0 failed |
@@ -117,14 +117,14 @@ The delete lowered the workspace number by 0.06 points. It stays above the floor
 |---|---|---|---|
 | README.md | paragraph | yes | ok |
 
-The changed comment is in a fenced block. `same-facts` of the whole file compares fenced blocks byte for byte, so it fails on any af:plain change in a fence. The check was run on the comment as prose: the draft "Metadata trait contracts (`MetadataStore`, `MetaError`, `InodeMeta`, `DirEntry`) and `ObjectKey`" against the final "The metadata traits (`MetadataStore`, `MetaError`, `InodeMeta`, `DirEntry`) and `ObjectKey`" gives `same-facts: ok`.
+The changed comment is in a fenced block. `same-facts` of the whole file compares fenced blocks byte for byte, so it fails on any af:plain change in a fence. The check was run on the comment as prose: the draft "Metadata trait contracts (`MetadataStore`, `MetaError`, `InodeMeta`, `DirEntry`) and `ObjectKey`" against the final "The metadata traits (`MetadataStore`, `MetaError`, `InodeMeta`, `DirEntry`) and `ObjectKey`" gives `same-facts: ok`. For that check the type names have backticks, so `same-facts` compares them as spans; the README line has no backticks. Both lines name the same five types. The file-level `same-facts` (draft README against final README) fails with "the fenced blocks are not the same sequence".
 
 ## Deviations from Plan
 
 1. **No merge (user rule).** The PR is not merged and the worktree is not removed: the user merges. No `gh run rerun` (user rule).
 2. **Branch name.** The branch `chore/43-02-dead-code` is the name of the plan and the user. It is not in the `agent-*` namespace of the executor defaults.
 3. **Clippy toolchain.** The user asked for `cargo +1.100.0 clippy`. The plan asked for `scripts/safety/clippy.sh`. Both ran.
-4. **same-facts of a fenced line.** See the af:plain section.
+4. **same-facts of a fenced line.** The file-level `same-facts` of `README.md` fails, because the changed line is in a fenced block. The `ok` in the af:plain table comes from the check of the line as prose (see the af:plain section). The owner decides if that is enough.
 5. **More packages left the lock file.** The plan named `cas-local` and `fastbloom`. `libm` and `siphasher` were only dependencies of `fastbloom`, so cargo removed them too. No package was added or changed.
 
 ## Known Stubs
