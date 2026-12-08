@@ -1,6 +1,6 @@
 //! The commands of the `slicefs` binary.
 //!
-//! `main` builds the one `Config` ([`crate::config_file::load`]) and the one
+//! [`crate::run_main`] builds the one `Config` ([`crate::config_file::load`]) and the one
 //! `App`, and [`run`] gives the command to the function of its group:
 //! [`mount`] (mount, unmount), [`offline`] (seed, gc, rehash, stats, scrub)
 //! and [`refs`] (root, pin). Each function gets the `App` and the `Config` as
@@ -11,7 +11,7 @@ mod offline;
 mod refs;
 
 use slicefs::{App, Config};
-use slicefs_cli::cli::Cmd;
+use crate::cli::Cmd;
 
 /// Runs `command`. A command that fails prints its error and exits (see
 /// [`fail`]).

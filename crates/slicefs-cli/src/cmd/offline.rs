@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use slicefs::{App, Config};
-use slicefs_cli::cli::Cmd;
-use slicefs_cli::{gc, rehash, scrub, seed, stats};
+use crate::cli::Cmd;
+use crate::{gc, rehash, scrub, seed, stats};
 
 use super::fail;
 
