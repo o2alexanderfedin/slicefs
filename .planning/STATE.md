@@ -40,7 +40,7 @@ Pending to the owner's release (not a blocker): the first push run of storage-s3
 
 Open before Phase 38 can close: the create race (LAB-06), 1 GiB tests and full-size runs. NOT RUN, long tests are postponed by the owner.
 Open before Phase 39 can close: full S3 suite, 1 GiB and full-size runs. The last fix round is done; quick results are in 39-FIX2-RESULTS.md. The owner asked for a quick speed run before the freeze: 39-QUICK-SPEED.md, not used in the score.
-Owner decision 2026-12-03: design C now (docs/design/adr/0001-storage-design-c.md). This replaces the scored comparison (DEC-01) and the freeze (37-09). The baseline is still needed for QUAL-02.
+Owner decision 2026-12-03: design C now (docs/design/adr/0001-storage-design-c.md). This replaces the scored comparison (DEC-01) and the freeze (37-09). Owner decision 2026-12-08: QUAL-02 is dropped from v2.5 (no quiet-machine baseline; no rerun), so the baseline is no longer needed for v2.5.
 Open before Phase 37 can close: the rest of the baseline queue, 37-08, the freeze by the owner (37-09), 37-10.
 
 Progress: [████░░░░░░] 38% (3 of 8 phases)
@@ -214,7 +214,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 | Category | Item | Status | Deferred At | Milestone |
 |----------|------|--------|-------------|-----------|
-| phase_37 | BASE-01 baseline: 5 of 11 cells done (chunk macOS/Linux, index1m macOS/Linux, index10m macOS); left: index10m-linux (stopped at warm seq 2), tests macOS/Linux, coverage-linux, crash-linux, boost-linux; then 37-10 BASELINE.md. Needs a quiet machine; run before Phase 43 (QUAL-02) | deferred by owner | 2026-12-04 | v2.5 |
+| phase_37 | BASE-01 baseline: 5 of 11 cells done (chunk macOS/Linux, index1m macOS/Linux, index10m macOS); left: index10m-linux (stopped at warm seq 2), tests macOS/Linux, coverage-linux, crash-linux, boost-linux; then 37-10 BASELINE.md. Needs a quiet machine. Not needed for QUAL-02 any more: QUAL-02 dropped 2026-12-08 | deferred by owner | 2026-12-04 | v2.5 |
 | phase_37 | BASE-03 / 37-09 freeze: replaced by the owner decision "design C now" (2026-12-03). QUAL-02 tolerance kept by owner: median within 2%, p99 within 5%, or 2 x the A/A spread if larger | superseded | 2026-12-04 | v2.5 |
 | phase_38 | LAB-06 create race in CI, 1 GiB tests and full-size runs: not run (long tests postponed by owner) | deferred by owner | 2026-12-04 | v2.5 |
 | phase_39_40 | Prototypes A, B, C built and measured outside GSD plans (39-*.md files); DEC-01 score not computed (replaced by "design C now"); the 1 GiB and full-size S3 runs not done. Not marked complete | superseded | 2026-12-04 | v2.5 |
