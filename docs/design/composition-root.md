@@ -68,8 +68,15 @@ A function takes only the traits that it uses. It does not take all of `App`.
 | `StoreOpener` | `open_store(at, mode)`: the one function that builds an engine `Store` |
 | `HostPlaces` | `branch`, `journal_dir`, `ctl_dir`, `host_ids` |
 | `Hashers` | `hasher_by_name`, `hasher_by_tag` |
+| `MountServices` | No methods. The three traits, and `Clone + Send + Sync + 'static`. |
 
-`App` implements all three.
+`App` implements all three traits. Thus `App` is also a `MountServices`.
+
+The mount (`run_mount`, `mount::start`) takes `MountServices`. Its threads
+keep a clone of the services. These threads are the request thread of
+`root commit`, the reader check of the collector thread, and the follower of
+a read-only mount. `Started` and `follow::Source` keep the clone in a
+closure. Thus these types have no type parameter.
 
 ### Location, Backend and Parts
 
@@ -186,10 +193,14 @@ each rule:
   clock and the virtual clock pass one clock contract
   (`crates/slicefs/tests/clock_contract.rs`).
 - **I (small interfaces).** A function takes the traits that it uses
-  (`StoreOpener`, `HostPlaces`, `Hashers`). A test can give a fake.
+  (`StoreOpener`, `HostPlaces`, `Hashers`). The mount takes `MountServices`.
+  A test can give a fake. The test
+  `mount::tests::the_mount_runs_on_a_double_of_the_services` starts a mount
+  with a fake that is not `App`. Then it sends a commit request.
 - **D (depend on abstractions).** The commands, the mount and the collector use
   only the traits. Only `main`, a program, a benchmark binary and a test name
-  the concrete types (`SystemClock`, `DirBackend`, `S3Backend`).
+  the concrete types (`SystemClock`, `DirBackend`, `S3Backend`). Only `main`,
+  the `cmd/` modules of the CLI, a program and a test name `App`.
 
 ## How to add a backend
 

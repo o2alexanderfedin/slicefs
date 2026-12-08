@@ -40,7 +40,7 @@ use crate::header;
 use crate::lease::{LeaseSetup, RenewThread};
 use crate::util::ts;
 use chunk_store::ChunkProfile;
-use crate::{App, Hashers, HostPlaces, StoreOpener};
+use crate::{Hashers, HostPlaces, MountServices, StoreOpener};
 
 // ── Store loading ─────────────────────────────────────────────────────────────
 
@@ -127,7 +127,7 @@ fn location(store: &Path) -> std::io::Result<crate::Location> {
 /// `hash` is `--hash`: the write hash, checked against the store before it
 /// opens (`None` keeps the recorded one). The opens come from `app`.
 pub fn load_store(
-    app: &App,
+    app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
     wal_config: WalConfig,
     hash: Option<&str>,
@@ -138,7 +138,7 @@ pub fn load_store(
 /// [`load_store`] with the byte cap of the metadata node cache
 /// (`--meta-cache-size`). It opens the head as it is.
 pub fn load_store_with(
-    app: &App,
+    app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
     wal_config: WalConfig,
     hash: Option<&str>,
@@ -150,7 +150,7 @@ pub fn load_store_with(
 /// [`load_store_with`] on the branch `branch` (`None`: the branch of `app`)
 /// with its journal in `local` (`None`: the journal folder of `app`).
 pub fn load_store_on(
-    app: &App,
+    app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
     wal_config: WalConfig,
     hash: Option<&str>,
@@ -351,7 +351,7 @@ type ReadOnlyStore = (DictMetadataStore, Arc<Mutex<StoreIo>>);
 /// changes. Refuses a store whose write log has requests that only a writer can
 /// replay.
 pub fn load_store_read_only(
-    app: &App,
+    app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
     flag: &header::Flag,
 ) -> Result<ReadOnlyStore, Box<dyn std::error::Error>> {
@@ -361,7 +361,7 @@ pub fn load_store_read_only(
 /// [`load_store_read_only`] with the byte cap of the metadata node cache
 /// (`--meta-cache-size`).
 pub fn load_store_read_only_with(
-    app: &App,
+    app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
     flag: &header::Flag,
     meta_cache_size: usize,
@@ -687,6 +687,11 @@ pub struct MountOptions {
     pub json: bool,
 }
 
+/// The end of a temp mount ([`crate::mount_target::finish_temp`]) with the
+/// services of the mount in it: `(shut_down, committed, final_commit)`. A box,
+/// so [`Started`] has no type parameter for the services.
+type TempFinish = Box<dyn FnOnce(bool, bool, Option<slicefs_traits::key::ObjectKey>) -> TempEnd + Send + Sync>;
+
 /// A mount after its setup: the file system, its FUSE configuration, and
 /// the threads and the lock that [`Started::stop`] ends.
 pub struct Started {
@@ -711,12 +716,10 @@ pub struct Started {
     /// The thread that follows the branch of a read-only mount with a poll
     /// interval (`None`: every other mount). [`Started::stop`] joins it first.
     follower: Option<crate::follow::Follower>,
-    /// The services of the mount and the store path: [`Started::stop`]
-    /// removes the temporary branch.
-    app: App,
-    store: std::path::PathBuf,
-    /// The temporary branch of `--commit --temp` (`None` for every other mount).
-    temp: Option<metadata::names::RefInfo>,
+    /// The end of the temporary branch of `--commit --temp` (`None` for every
+    /// other mount): [`Started::stop`] calls it. It holds a clone of the
+    /// services of the mount, the store path and the temporary branch.
+    temp_end: Option<TempFinish>,
     /// The shared store lock of a mount of a store that this release can only
     /// read (`None`: every mount of a store that it can write). The mount
     /// holds no hold of the engine, so this lock keeps `slicefs gc` and a
@@ -787,7 +790,7 @@ pub fn temp_end_line(end: &TempEnd, json: bool) -> Option<String> {
 
 /// The check of the collector thread of a mount of `store` before each round
 /// ([`header::refuse_beside_readers`]), with the places of `app`.
-fn readers_of(app: &App, store: &Path) -> crate::collector::ReaderCheck {
+fn readers_of<A: MountServices>(app: &A, store: &Path) -> crate::collector::ReaderCheck {
     let (app, store) = (app.clone(), store.to_path_buf());
     Box::new(move || header::refuse_beside_readers(&app, &store))
 }
@@ -812,8 +815,8 @@ fn readers_of(app: &App, store: &Path) -> crate::collector::ReaderCheck {
 /// Every open of the store goes through `app`. `args.branch` names the branch
 /// (`None`: the branch of `app`), and `args.local_dir` is the journal folder of
 /// this mount (`None`: the one of `app`).
-pub fn start(
-    app: &App,
+pub fn start<A: MountServices>(
+    app: &A,
     store_path: &Path,
     args: &StartArgs,
     #[cfg(target_os = "macos")] backend: Option<&crate::fuset_backend::FuseTBackend>,
@@ -1119,9 +1122,10 @@ pub fn start(
         collector,
         renew,
         follower,
-        app: app.clone(),
-        store: store_path.to_path_buf(),
-        temp,
+        temp_end: temp.map(|t| {
+            let (app, store) = (app.clone(), store_path.to_path_buf());
+            Box::new(move |shut_down, committed, final_commit| crate::mount_target::finish_temp(&app, &store, &t, shut_down, committed, final_commit)) as TempFinish
+        }),
         reader_lock,
         ctl_lock: None,
     };
@@ -1164,9 +1168,7 @@ impl Started {
             collector,
             renew,
             follower,
-            app,
-            store,
-            temp,
+            temp_end,
             reader_lock,
             ctl_lock,
         } = self;
@@ -1206,7 +1208,7 @@ impl Started {
         drop(fs);
         // The temporary branch ends after the writer gave the lease back, while
         // the locks of the mount are still held.
-        let temp = temp.map(|t| crate::mount_target::finish_temp(&app, &store, &t, shut_down, committed, final_commit));
+        let temp = temp_end.map(|end| end(shut_down, committed, final_commit));
         // The locks of the mount go last.
         drop(reader_lock);
         drop(ctl_lock);
@@ -1241,7 +1243,7 @@ pub const CACHE_SIZE_NOTE: &str = "--cache-size has no effect: the store keeps n
 /// (`--read-only`, `--follow-interval`) mount a branch read-only and set how
 /// often it looks for a new commit (see [`crate::follow`]). The store opens go
 /// through `app`.
-pub fn run_mount(app: &App, opts: &MountOptions) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<dyn std::error::Error>> {
     let MountOptions { store, mountpoint, start: args, workers, backend, force, cache_size, json } = opts;
     let (store_path, mountpoint, json) = (store.as_path(), mountpoint.as_path(), *json);
     // The allocator first, before any thread of the mount starts (Phase 21 [Allocator]).
@@ -1839,8 +1841,8 @@ mod tests {
     /// The services of a SliceFS that knows the test-only flag (a header is a
     /// create-once tag: the test gives the store to another `App` in place of
     /// a change of the header).
-    fn knowing() -> App {
-        App::builder(crate::Config::default()).known_flag("test-ro-feature").build().unwrap()
+    fn knowing() -> crate::App {
+        crate::App::builder(crate::Config::default()).known_flag("test-ro-feature").build().unwrap()
     }
 
     /// [`start`] on the services of [`knowing`]: the flag does not count.
@@ -2218,5 +2220,92 @@ mod tests {
         assert_eq!(v, serde_json::json!({"temp_branch": id.to_string(), "removed": true, "final_commit": hex}));
         assert_eq!(temp_end_line(&TempEnd::Kept { id }, false), None);
         assert_eq!(temp_end_line(&TempEnd::Kept { id }, true), None);
+    }
+
+    /// A test double of the services of a mount. It is not `App`: it gives
+    /// each call to an `App`, and keeps the name of the thread of each call.
+    #[derive(Clone)]
+    struct Recorder {
+        app: crate::App,
+        threads: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Recorder {
+        fn note(&self) {
+            let name = std::thread::current().name().unwrap_or("").to_owned();
+            self.threads.lock().unwrap().push(name);
+        }
+
+        fn calls(&self) -> usize {
+            self.threads.lock().unwrap().len()
+        }
+
+        fn called_on(&self, thread: &str) -> bool {
+            self.threads.lock().unwrap().iter().any(|t| t == thread)
+        }
+    }
+
+    impl StoreOpener for Recorder {
+        fn open_store(&self, at: &crate::Location, mode: &crate::OpenMode) -> std::io::Result<storage_engine::Store> {
+            self.note();
+            self.app.open_store(at, mode)
+        }
+        fn knows_flag(&self, name: &str) -> bool {
+            self.app.knows_flag(name)
+        }
+    }
+
+    impl HostPlaces for Recorder {
+        fn branch(&self) -> std::io::Result<String> {
+            self.note();
+            self.app.branch()
+        }
+        fn journal_dir(&self, at: &crate::Location, local: Option<&Path>) -> std::path::PathBuf {
+            self.note();
+            self.app.journal_dir(at, local)
+        }
+        fn ctl_dir(&self, at: &crate::Location, local: Option<&Path>) -> std::path::PathBuf {
+            self.note();
+            self.app.ctl_dir(at, local)
+        }
+        fn host_ids(&self, at: &crate::Location, local: Option<&Path>) -> std::io::Result<storage_engine::HostIds> {
+            self.note();
+            self.app.host_ids(at, local)
+        }
+    }
+
+    impl Hashers for Recorder {
+        fn hasher_by_name(&self, name: &str) -> Option<&'static dyn object_core::hash::ObjectHasher> {
+            self.note();
+            self.app.hasher_by_name(name)
+        }
+        fn hasher_by_tag(&self, tag: u8) -> Option<&'static dyn object_core::hash::ObjectHasher> {
+            self.note();
+            self.app.hasher_by_tag(tag)
+        }
+    }
+
+    /// DI-06: the mount takes the small traits, not `App`. A writable mount
+    /// starts on a double, a commit request goes to its request thread, and
+    /// that thread uses its own clone of the double.
+    #[test]
+    fn the_mount_runs_on_a_double_of_the_services() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, store) = (dir.path().join("src"), dir.path().join("store"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello").unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        crate::seed::run_seed(&app, &store, &src, None).unwrap();
+        let store = store.as_path();
+        let double = Recorder { app, threads: Arc::default() };
+        let started = start(&double, store, &StartArgs::default(), None).expect("the mount starts on the double");
+        let at_start = double.calls();
+        assert!(at_start > 0, "the start opens the store through the double");
+        assert!(!double.called_on("slicefs-ctl"), "no request yet");
+        let op = crate::ctl::Op::Commit { sel: None, message: Some("on the double".into()), snapshot: false, name: None };
+        crate::ctl::send(&double, store, op).expect("the request thread commits");
+        assert!(double.called_on("slicefs-ctl"), "the request thread uses its clone of the double");
+        assert!(started.fs.shutdown(), "the final commit works");
+        started.stop();
     }
 }

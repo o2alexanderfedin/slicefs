@@ -32,7 +32,7 @@
 
 use std::error::Error;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
@@ -189,23 +189,27 @@ impl Following {
     }
 }
 
+/// The open of a view of the branch, with a clone of the services of the
+/// mount in it. A box, so [`Source`] has no type parameter for the services.
+type ViewOpen = Box<dyn Fn() -> Result<Arc<View>, Box<dyn Error>> + Send + Sync>;
+
 /// What a view of the branch is made from: the services that open the store
 /// (also the times of the hold), the store and the branch.
 pub struct Source {
-    app: crate::App,
-    store_path: PathBuf,
     branch: String,
-    meta_cache_size: usize,
     es: storage_engine::Store,
+    open: ViewOpen,
 }
 
 impl Source {
     /// The source of the views of `branch` of the store `store_path`. Each
     /// open of the store, also the opens of the follower thread, goes through
-    /// `app` (a clone of it: one `Arc`).
-    pub fn new(app: &crate::App, store_path: &Path, branch: &str, meta_cache_size: usize) -> io::Result<Source> {
+    /// `app` (a clone of it, which the open of a view keeps).
+    pub fn new<A: crate::MountServices>(app: &A, store_path: &Path, branch: &str, meta_cache_size: usize) -> io::Result<Source> {
         let es = crate::open::engine_store_for_read(app, store_path)?;
-        Ok(Source { app: app.clone(), store_path: store_path.to_path_buf(), branch: branch.to_owned(), meta_cache_size, es })
+        let (app, store_path, name) = (app.clone(), store_path.to_path_buf(), branch.to_owned());
+        let open = Box::new(move || open_view(&app, &store_path, &name, meta_cache_size));
+        Ok(Source { branch: branch.to_owned(), es, open })
     }
 
     /// The branch that the views show.
@@ -217,21 +221,26 @@ impl Source {
     /// with a hold, and the tree of the commit. A branch with no commit is an
     /// error that names the branch.
     pub fn open_view(&self) -> Result<Arc<View>, Box<dyn Error>> {
-        let (mut node_io, commit) = crate::open::store_io_read_branch_held(&self.app, &self.store_path, &self.branch).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                io::Error::other(no_commit_text(&self.store_path, &self.branch))
-            } else {
-                e
-            }
-        })?;
-        node_io.set_node_cache_bytes(self.meta_cache_size);
-        let cs = Arc::clone(node_io.store());
-        let state = crate::mount::read_branch_state(&cs, Some(&commit), None)?;
-        let (meta, io) = crate::mount::load_read_only_at(&self.app, &self.store_path, Arc::new(Mutex::new(node_io)), &state)?;
-        let mut fs = SliceFsFilesystem::new(meta, io, Some(self.store_path.clone()));
-        fs.set_read_only(true);
-        Ok(Arc::new(View { fs, mark: commit.mark, number: commit.number, lost: AtomicBool::new(false) }))
+        (self.open)()
     }
+}
+
+/// [`Source::open_view`] with the services `app`.
+fn open_view(app: &(impl crate::StoreOpener + crate::HostPlaces + crate::Hashers), store_path: &Path, branch: &str, meta_cache_size: usize) -> Result<Arc<View>, Box<dyn Error>> {
+    let (mut node_io, commit) = crate::open::store_io_read_branch_held(app, store_path, branch).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            io::Error::other(no_commit_text(store_path, branch))
+        } else {
+            e
+        }
+    })?;
+    node_io.set_node_cache_bytes(meta_cache_size);
+    let cs = Arc::clone(node_io.store());
+    let state = crate::mount::read_branch_state(&cs, Some(&commit), None)?;
+    let (meta, io) = crate::mount::load_read_only_at(app, store_path, Arc::new(Mutex::new(node_io)), &state)?;
+    let mut fs = SliceFsFilesystem::new(meta, io, Some(store_path.to_path_buf()));
+    fs.set_read_only(true);
+    Ok(Arc::new(View { fs, mark: commit.mark, number: commit.number, lost: AtomicBool::new(false) }))
 }
 
 /// The error of a mount of a branch that has no commit.

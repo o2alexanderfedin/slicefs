@@ -2,7 +2,7 @@
 
 - Date: 2026-12-07
 - Decided by: the owner (Phase 42.1 decisions, 2026-12-07)
-- Status: accepted; done in Phase 42.1 (plans 01 to 09). The result is in
+- Status: accepted; done in Phase 42.1 (plans 01 to 10). The result is in
   [The composition root](../composition-root.md).
 
 ## The problem
@@ -170,6 +170,10 @@ pub trait Hashers {
     fn hasher_by_name(&self, name: &str) -> Option<&'static dyn ObjectHasher>;
     fn hasher_by_tag(&self, tag: u8) -> Option<&'static dyn ObjectHasher>;
 }
+
+/// The services of a mount: the three traits, and a clone that its threads
+/// keep. Each type with these bounds has this trait.
+pub trait MountServices: StoreOpener + HostPlaces + Hashers + Clone + Send + Sync + 'static {}
 
 /// Owns the shared services. Cheap to clone (one `Arc`).
 #[derive(Clone)]
@@ -387,10 +391,14 @@ fn main() {
   `storage-engine` (`conformance` feature). Each clock passes one shared test
   set (time does not go back; `sleep(d)` moves `now` by at least `d`).
 - **I (small interfaces).** A command takes the traits that it uses
-  (`StoreOpener`, `HostPlaces`), not all of `App`. A test can give a fake.
+  (`StoreOpener`, `HostPlaces`, `Hashers`). It does not take all of `App`. The
+  mount takes `MountServices`: the three traits, and a clone for its threads.
+  A test can give a fake.
 - **D (depend on abstractions).** The commands, the mount and the collector
   name only traits. Only `main` and the library user name the concrete types
-  (`SystemClock`, `DirBackend`, `S3Backend`).
+  (`SystemClock`, `DirBackend`, `S3Backend`). Only `main`, the `cmd/` modules
+  of the CLI and the library user name `App`. A thread of the mount keeps a
+  clone of the services in a closure. It does not keep an `App`.
 
 ## The steps
 
@@ -414,6 +422,7 @@ globals. Plan 08 deletes it.
 | 07 | Delete `host::select`, `store_spec::select`, `selected_*`, `HANDLES` and `KNOWN`; the header functions get the opener |
 | 08 | Delete `compose::current()` and the side doors of `LeaseSetup`; the tests build an `App` |
 | 09 | Move the library modules into `slicefs`; `slicefs-cli` keeps the binary, the parsers of the flags, the environment and the file, and the tests |
+| 10 | The mount takes `MountServices`, not `&App`: `run_mount`, `start`, the request thread and the follower. A test runs a mount on a fake. |
 
 ## Risks
 

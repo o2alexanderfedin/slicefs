@@ -54,7 +54,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metadata::names::RefId;
 use serde::{Deserialize, Serialize};
-use crate::{App, Hashers, HostPlaces, StoreOpener};
+use crate::{Hashers, HostPlaces, MountServices, StoreOpener};
 
 use crate::commit_timer;
 use crate::filesystem::SliceFsFilesystem;
@@ -252,7 +252,7 @@ fn euid() -> u32 {
 /// before: the lock ends with the thread. The lock `mounted.lock` is returned
 /// (`None` on a file system with no `flock`): the caller keeps it until the
 /// mount has ended, also after the thread. A failed spawn drops the locks.
-pub(crate) fn start_server(app: &App, fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: Prepared) -> std::io::Result<Option<header::Flock>> {
+pub(crate) fn start_server<A: MountServices>(app: &A, fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: Prepared) -> std::io::Result<Option<header::Flock>> {
     let Prepared { dir, lock, mounted } = prepared;
     let weak: Weak<SliceFsFilesystem> = Arc::downgrade(fs);
     let store = store.to_path_buf();
@@ -281,7 +281,7 @@ pub(crate) fn start_server(app: &App, fs: &Arc<SliceFsFilesystem>, store: &Path,
 
 /// Run one request on the mount `fs` of `store`, with the services of `app`.
 /// The notes go with the reply and with an error.
-fn handle(app: &App, fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, String>, Vec<String>) {
+fn handle(app: &(impl StoreOpener + HostPlaces + Hashers), fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, String>, Vec<String>) {
     match op {
         Op::Commit { sel, message, snapshot, name } => {
             let mut notes = Vec::new();
@@ -318,7 +318,7 @@ const ENDING: &str = "the mount is ending; its final commit holds the writes; ru
 /// step 5, and the tag of a held reader has it.
 #[allow(clippy::too_many_arguments, reason = "the services, the mount, the store and the fields of the request")]
 fn commit(
-    app: &App,
+    app: &(impl StoreOpener + HostPlaces + Hashers),
     fs: &SliceFsFilesystem,
     store: &Path,
     sel: Option<&str>,
