@@ -1,20 +1,23 @@
 //! `slicefs --config FILE` and the variables `SLICEFS_*` in the binary: the
 //! precedence flag > variable > file, and the errors. Each run has a clean
-//! environment (only `PATH`). Nothing here mounts: the mount uses the same
-//! `config_file::load`.
+//! environment (only `PATH` and the `LLVM_*` variables of a coverage run).
+//! Nothing here mounts: the mount uses the same `config_file::load`.
 
 use std::path::Path;
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
-/// `slicefs ARGS` with the variables `env` and `PATH` only.
+/// `slicefs ARGS` with the variables `env`, `PATH` and the `LLVM_*` variables
+/// only. A coverage run sets `LLVM_PROFILE_FILE`: with no such variable the
+/// instrumented child writes a profile error to its stderr.
 fn slicefs(args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_slicefs"));
     cmd.env_clear();
     if let Some(path) = std::env::var_os("PATH") {
         cmd.env("PATH", path);
     }
+    cmd.envs(std::env::vars_os().filter(|(k, _)| k.to_str().is_some_and(|k| k.starts_with("LLVM_"))));
     cmd.envs(env.iter().copied()).args(args).stdin(std::process::Stdio::null()).output().expect("run slicefs")
 }
 
