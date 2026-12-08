@@ -181,9 +181,9 @@ fn has_writer(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path
 
 /// The bytes and the count of the packs of `store`, from the pack list of the
 /// engine (as [`crate::gc::store_usage`]), on a bare open of the factory of `app`.
-fn store_usage_in(app: &impl StoreOpener, store: &Path) -> std::io::Result<crate::gc::StoreSize> {
+fn store_usage(app: &impl StoreOpener, store: &Path) -> std::io::Result<crate::gc::StoreSize> {
     let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
-    let engine = crate::store_spec::open_store_in(app, &spec, &OpenMode::bare())?;
+    let engine = crate::store_spec::open_store(app, &spec, &OpenMode::bare())?;
     let mut size = crate::gc::StoreSize::default();
     engine
         .packs
@@ -243,12 +243,12 @@ pub fn store_stats_after_head(app: &(impl StoreOpener + HostPlaces + Hashers), s
             store_path.display()
         ).into());
     }
-    crate::content::require_store_in(app, store_path)?;
+    crate::content::require_store(app, store_path)?;
 
-    let opened = crate::header::check_in(app, store_path, crate::header::Want::Read)?;
+    let opened = crate::header::check(app, store_path, crate::header::Want::Read)?;
     // Mounted: a branch has a writer (its lease), or a read-only mount holds
     // the store lock. The lease is the fact that the engine uses to fence writers.
-    let mounted = crate::header::store_lock_held_in(app, store_path) || crate::ctl::mount_live_in(app, store_path) || (opened.header.is_some() && has_writer(app, store_path)?);
+    let mounted = crate::header::store_lock_held(app, store_path) || crate::ctl::mount_live_in(app, store_path) || (opened.header.is_some() && has_writer(app, store_path)?);
     let (format, flags, access) = header_fields(&opened);
     let chunk_profile = crate::content::profile_of(opened.header.as_ref());
 
@@ -263,7 +263,7 @@ pub fn store_stats_after_head(app: &(impl StoreOpener + HostPlaces + Hashers), s
     let lease = crate::lease::LeaseSetup::default();
     let front = match opened.header {
         None => None,
-        Some(_) => match crate::open::store_io_read_ref(app, store_path, &branch, true, hold, &lease) {
+        Some(_) => match crate::open::store_io_read_ref(app, store_path, &branch, true, hold) {
             Ok((io, commit)) => {
                 let renew = hold.then(|| crate::lease::RenewThread::start_hold(Arc::clone(io.store()), branch.clone(), Arc::clone(&lease.sink)));
                 let head = metadata::commit::read_head(io.store(), &commit).map_err(|e| format!("failed to load the branch: {e}"))?;
@@ -278,7 +278,7 @@ pub fn store_stats_after_head(app: &(impl StoreOpener + HostPlaces + Hashers), s
     // Physical bytes: the packs (metadata nodes and file content), as the
     // pack list of the engine gives them. A store with no header has none, and
     // a read makes nothing there.
-    let size = if opened.header.is_some() { store_usage_in(app, store_path)? } else { crate::gc::StoreSize::default() };
+    let size = if opened.header.is_some() { store_usage(app, store_path)? } else { crate::gc::StoreSize::default() };
     let (physical_bytes, packs) = (size.bytes, size.packs);
 
     // Reconstruct the live tree for logical bytes and content sharing.
@@ -383,9 +383,9 @@ mod tests {
 
     const S_IFREG: u32 = 0o100_000;
 
-    /// The `App` of the default `Config` (the bridge of Phase 42.1).
+    /// The `App` of the default `Config`.
     fn app() -> slicefs::App {
-        crate::compose::current().unwrap()
+        slicefs::App::new(slicefs::Config::default()).unwrap()
     }
 
     /// A store with no header and no commit: only the pack directory.
@@ -397,10 +397,11 @@ mod tests {
 
     /// Write a valid seeded store in segment format.
     fn write_segment_store(dir: &TempDir) {
-        crate::header::create(dir.path()).unwrap();
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        crate::header::create(&app, dir.path()).unwrap();
         use metadata::wal::create_wal;
         let branch = crate::host::default_branch().unwrap();
-        let (io, log) = crate::content::store_io_on_branch(dir.path(), &branch, None, None).unwrap();
+        let (io, log) = crate::open::store_io_on_branch(&app, dir.path(), &branch, None, None).unwrap();
         let io = Arc::new(Mutex::new(io));
         let wal = create_wal(WalConfig::PerOp, log).unwrap();
         let mut meta = DictMetadataStore::new(io);
@@ -486,12 +487,13 @@ mod tests {
     /// that is no pack is not in it, and the pack count is there too.
     #[test]
     fn stats_sum_the_pack_list_of_the_engine() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         write_segment_store(&dir);
-        let before = store_stats(&app(), dir.path()).unwrap();
+        let before = store_stats(&app, dir.path()).unwrap();
         assert!(before.physical_bytes > 0 && before.packs > 0, "{before:?}");
         std::fs::write(dir.path().join("pack").join("stray.txt"), vec![7u8; 5000]).unwrap();
-        let after = store_stats(&app(), dir.path()).unwrap();
+        let after = store_stats(&app, dir.path()).unwrap();
         assert_eq!((after.physical_bytes, after.packs), (before.physical_bytes, before.packs), "a stray file is no pack");
         let engine = chunk_store::engine::dir_store(dir.path()).unwrap();
         let (mut bytes, mut packs) = (0, 0);
@@ -502,7 +504,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!((after.physical_bytes, after.packs), (bytes, packs));
-        let size = crate::gc::store_usage(dir.path()).unwrap();
+        let size = crate::gc::store_usage(&app, dir.path()).unwrap();
         assert_eq!((size.bytes, size.packs), (bytes, packs));
     }
 
@@ -564,24 +566,26 @@ mod tests {
 
     #[test]
     fn test_stats_mounted_store_succeeds() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         // A read-only mount holds the shared store lock: the store is mounted.
         let dir = tempfile::tempdir().unwrap();
         write_segment_store(&dir);
-        let _mount = crate::header::lock_read_mount(dir.path()).unwrap();
+        let _mount = crate::header::lock_read_mount(&app, dir.path()).unwrap();
 
         // stats should still work on a mounted store.
-        let result = run_stats(&app(), dir.path(), false);
+        let result = run_stats(&app, dir.path(), false);
         assert!(result.is_ok(), "stats on mounted store should succeed: {:?}", result);
-        assert!(store_stats(&app(), dir.path()).unwrap().mounted, "the store shows as mounted");
+        assert!(store_stats(&app, dir.path()).unwrap().mounted, "the store shows as mounted");
     }
 
     #[test]
     fn test_stats_mounted_store_json_succeeds() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         write_segment_store(&dir);
-        let _mount = crate::header::lock_read_mount(dir.path()).unwrap();
+        let _mount = crate::header::lock_read_mount(&app, dir.path()).unwrap();
 
-        let result = run_stats(&app(), dir.path(), true);
+        let result = run_stats(&app, dir.path(), true);
         assert!(result.is_ok(), "stats --json on mounted store should succeed: {:?}", result);
     }
 
@@ -615,13 +619,14 @@ mod tests {
 
     /// A store seeded from one small file, with `lines` added to its header.
     fn seeded_with(lines: &str) -> TempDir {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("a.txt"), b"hello").unwrap();
         let store = dir.path().join("store");
         let lines: Vec<String> = lines.lines().map(str::to_string).collect();
-        crate::seed::run_seed_full(&store, &src, None, None, None, &lines).unwrap();
+        crate::seed::run_seed_full(&app, &store, &src, None, None, None, &lines).unwrap();
         dir
     }
 
@@ -660,6 +665,7 @@ mod tests {
 
     #[test]
     fn stats_shows_the_chunk_profile() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         use crate::header::{CHUNK_PROFILE_FLAG, CHUNK_PROFILE_RELEASE};
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -667,8 +673,8 @@ mod tests {
         std::fs::write(src.join("a.txt"), b"hello").unwrap();
         let store = dir.path().join("store");
         let p = chunk_store::ChunkProfile::new(16384, 65536, 262144).unwrap();
-        crate::seed::run_seed_with(&store, &src, None, Some(p)).unwrap();
-        let stats = store_stats(&app(), &store).unwrap();
+        crate::seed::run_seed_with(&app, &store, &src, None, Some(p)).unwrap();
+        let stats = store_stats(&app, &store).unwrap();
         assert_eq!(stats.chunk_profile, p);
         let text = human_stats(&stats);
         let flag = format!("Feature flags    : ro_compat {CHUNK_PROFILE_FLAG} (needs SliceFS {CHUNK_PROFILE_RELEASE}; known here)");
@@ -679,7 +685,7 @@ mod tests {
         assert_eq!(v["chunk_profile"], serde_json::json!({"min": 16384, "avg": 65536, "max": 262144}));
 
         let dir = seeded_with("");
-        let stats = store_stats(&app(), &dir.path().join("store")).unwrap();
+        let stats = store_stats(&app, &dir.path().join("store")).unwrap();
         let text = human_stats(&stats);
         assert!(text.lines().any(|l| l == "Chunk profile    : 4/8/32 KiB"), "{text}");
         assert_eq!(serde_json::to_value(&stats).unwrap()["chunk_profile"]["min"], 4096);
@@ -757,8 +763,8 @@ mod tests {
     /// `stats` opens its store only through the `App` that it gets. The path
     /// that it gets is a decoy: empty engine folders. The backend of the `App`
     /// connects to a seeded store. An open around the `App` (for example
-    /// through `compose::current()`) would read the decoy: no header, no
-    /// packs, and new engine folders in it.
+    /// through another `App` of the default `Config`) would read the decoy: no
+    /// header, no packs, and new engine folders in it.
     #[test]
     fn every_open_of_stats_goes_through_the_app() {
         let real = seeded_with("");
@@ -775,7 +781,7 @@ mod tests {
 
         assert_eq!(stats.format, Some(10), "the header came from the App");
         assert_eq!(stats.logical_bytes, 5, "the branch came from the App");
-        let usage = crate::gc::store_usage(&real.path().join("store")).unwrap();
+        let usage = crate::gc::store_usage(&self::app(), &real.path().join("store")).unwrap();
         assert!(usage.packs > 0);
         assert_eq!((stats.physical_bytes, stats.packs), (usage.bytes, usage.packs), "the packs came from the App");
         assert!(redirect.connects.load(std::sync::atomic::Ordering::SeqCst) >= 1);

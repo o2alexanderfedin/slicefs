@@ -28,22 +28,19 @@ pub type Content = Arc<ChunkStore>;
 /// store) is owned by `crate::header`.
 pub use crate::header::{marker, FORMAT, FORMAT_FILE};
 use crate::header::{self, Header, Want};
-use slicefs::{Hashers, HostPlaces, StoreOpener};
+use slicefs::{Hashers, StoreOpener};
 
 /// Refuse a path that is not an existing store (none of the directories `pack/`,
 /// `name/` and `branch/` of the engine layout, and no FORMAT file of an old store).
 /// The commands that write an existing store (gc and rehash)
 /// call it before the header check, so that they make nothing on
 /// such a path. `seed` and `mount` make new stores and do not call it.
-pub fn require_store(store: &Path) -> Result<(), String> {
-    require_store_in(&crate::compose::current().map_err(|e| e.to_string())?, store)
-}
-
-/// [`require_store`], with the engine store of an S3 store from the factory of `app`.
-pub fn require_store_in(app: &impl StoreOpener, store: &Path) -> Result<(), String> {
+///
+/// The engine store of an S3 store comes from the factory of `app`.
+pub fn require_store(app: &impl StoreOpener, store: &Path) -> Result<(), String> {
     if crate::store_spec::StoreSpec::is_s3(store) {
         // An S3 store has no folders: it is a store when it has a tag or a branch.
-        return match header::has_data_in(app, store) {
+        return match header::has_data(app, store) {
             Ok(true) => Ok(()),
             Ok(false) => Err(format!("store not found at {}: it has no tag and no branch", store.display())),
             Err(e) => Err(e.to_string()),
@@ -60,10 +57,9 @@ pub fn require_store_in(app: &impl StoreOpener, store: &Path) -> Result<(), Stri
 /// The write hash that the header of `store` records: blake3-256 if there
 /// is no header or no hash line. A name this build does not know is an
 /// error.
-pub fn write_hasher(store: &Path) -> std::io::Result<&'static dyn ObjectHasher> {
-    let app = crate::compose::current()?;
-    let h = header::read_parsed_in(&app, store)?;
-    crate::open::hasher_of(&app, store, h.as_ref())
+pub fn write_hasher(app: &(impl StoreOpener + Hashers), store: &Path) -> std::io::Result<&'static dyn ObjectHasher> {
+    let h = header::read_parsed(app, store)?;
+    crate::open::hasher_of(app, store, h.as_ref())
 }
 
 /// The chunk profile of the parsed header `h`: the default profile
@@ -159,8 +155,8 @@ fn check_salt(store: &Path, h: Option<&Header>, want: SaltOpt) -> std::io::Resul
 /// The refusals of `seed` options on an existing store: another salt
 /// ([`check_salt`], M18) and another profile ([`check_profile`], M16), against
 /// the header of `store` (no header: nothing to differ from). Writes nothing.
-pub fn check_seed_options_in(app: &impl StoreOpener, store: &Path, profile: Option<ChunkProfile>, salt: Option<SaltOpt>) -> std::io::Result<()> {
-    let existing = header::read_parsed_in(app, store)?;
+pub fn check_seed_options(app: &impl StoreOpener, store: &Path, profile: Option<ChunkProfile>, salt: Option<SaltOpt>) -> std::io::Result<()> {
+    let existing = header::read_parsed(app, store)?;
     if let Some(want) = salt {
         check_salt(store, existing.as_ref(), want)?;
     }
@@ -179,18 +175,13 @@ pub fn parse_hash(s: &str) -> Result<String, String> {
 
 /// Check `name` (if given) against the hash of `store` (`--hash`). A new
 /// store gets it; an existing store has one hash for all its life, so another
-/// hash is refused (see [`check_write`]). Call before the store opens.
-pub fn select_hash(store: &Path, name: Option<&str>) -> std::io::Result<()> {
-    select_hash_in(&crate::compose::current()?, store, name)
-}
-
-/// [`select_hash`], with the reads and the header write of the store and the
-/// hashers from `app`.
-pub fn select_hash_in(app: &(impl StoreOpener + Hashers), store: &Path, name: Option<&str>) -> std::io::Result<()> {
+/// hash is refused (see [`check_write`]). Call before the store opens. The
+/// reads and the header write of the store and the hashers come from `app`.
+pub fn select_hash(app: &(impl StoreOpener + Hashers), store: &Path, name: Option<&str>) -> std::io::Result<()> {
     if name.is_none() {
         return Ok(());
     }
-    if let Some(line) = check_write_full_in(app, store, name, None, None, &[])? {
+    if let Some(line) = check_write_full(app, store, name, None, None, &[])? {
         println!("{line}");
     }
     Ok(())
@@ -200,8 +191,8 @@ pub fn select_hash_in(app: &(impl StoreOpener + Hashers), store: &Path, name: Op
 /// write hash `name` of `--hash` (`None`: keep the recorded one) and the
 /// default chunk profile for a new store: [`check_write_with`] with no
 /// `--chunk-profile`.
-pub fn check_write(store: &Path, name: Option<&str>) -> std::io::Result<Option<String>> {
-    check_write_with(store, name, None)
+pub fn check_write(app: &(impl StoreOpener + Hashers), store: &Path, name: Option<&str>) -> std::io::Result<Option<String>> {
+    check_write_with(app, store, name, None)
 }
 
 /// The header check of a command that writes (`Want::Write`), with the
@@ -218,8 +209,8 @@ pub fn check_write(store: &Path, name: Option<&str>) -> std::io::Result<Option<S
 /// at the end of the lines in the same header write, so the flag is on disk
 /// before the first object of that hash. The flag stays when the hash
 /// changes back.
-pub fn check_write_with(store: &Path, name: Option<&str>, profile: Option<ChunkProfile>) -> std::io::Result<Option<String>> {
-    check_write_with_salt(store, name, profile, None)
+pub fn check_write_with(app: &(impl StoreOpener + Hashers), store: &Path, name: Option<&str>, profile: Option<ChunkProfile>) -> std::io::Result<Option<String>> {
+    check_write_with_salt(app, store, name, profile, None)
 }
 
 /// [`check_write_with`] with `salt`, the boundary salt of
@@ -228,15 +219,20 @@ pub fn check_write_with(store: &Path, name: Option<&str>, profile: Option<ChunkP
 /// store any salt option is checked first and refused unless it is the
 /// recorded value ([`check_salt`], M18); nothing is written before that
 /// check.
-pub fn check_write_with_salt(store: &Path, name: Option<&str>, profile: Option<ChunkProfile>, salt: Option<SaltOpt>) -> std::io::Result<Option<String>> {
-    check_write_full_in(&crate::compose::current()?, store, name, profile, salt, &[])
+pub fn check_write_with_salt(
+    app: &(impl StoreOpener + Hashers),
+    store: &Path,
+    name: Option<&str>,
+    profile: Option<ChunkProfile>,
+    salt: Option<SaltOpt>,
+) -> std::io::Result<Option<String>> {
+    check_write_full(app, store, name, profile, salt, &[])
 }
 
-/// [`check_write_with_salt`] with the services of `app`, where a new store
-/// also gets the header lines `lines` (see [`header::check_with_lines_in`];
-/// the hidden `--format-line` of `seed`). On an existing store the lines are
-/// not used.
-pub fn check_write_full_in(
+/// [`check_write_with_salt`], where a new store also gets the header lines
+/// `lines` (see [`header::check_with_lines`]; the hidden `--format-line` of
+/// `seed`). On an existing store the lines are not used.
+pub fn check_write_full(
     app: &(impl StoreOpener + Hashers),
     store: &Path,
     name: Option<&str>,
@@ -256,7 +252,7 @@ pub fn check_write_full_in(
     let new_salt = match salt {
         None => None,
         Some(want) => {
-            let existing = header::read_parsed_in(app, store)?;
+            let existing = header::read_parsed(app, store)?;
             check_salt(store, existing.as_ref(), want)?;
             Some(match want {
                 SaltOpt::Random => random_salt()?,
@@ -264,7 +260,7 @@ pub fn check_write_full_in(
             })
         }
     };
-    let opened = header::check_with_lines_in(app, store, Want::Write, new.unwrap_or(DEFAULT_HASHER), profile.unwrap_or(ChunkProfile::DEFAULT), new_salt, lines)?;
+    let opened = header::check_with_lines(app, store, Want::Write, new.unwrap_or(DEFAULT_HASHER), profile.unwrap_or(ChunkProfile::DEFAULT), new_salt, lines)?;
     check_profile(store, opened.header.as_ref(), profile)?;
     // A header that a parallel create installed after the read above.
     if let Some(v) = new_salt {
@@ -288,8 +284,8 @@ pub fn check_write_full_in(
 /// needs none. A header is a create-once tag and is never rewritten, so a
 /// header that lacks the flag is an error: make a new store (`slicefs rehash`
 /// writes the copy with the flag from its first header).
-pub fn ensure_hash_flag(store: &Path, hasher: &dyn ObjectHasher) -> std::io::Result<bool> {
-    let opened = header::check(store, Want::Write)?;
+pub fn ensure_hash_flag(app: &impl StoreOpener, store: &Path, hasher: &dyn ObjectHasher) -> std::io::Result<bool> {
+    let opened = header::check(app, store, Want::Write)?;
     let h = opened.header.ok_or_else(|| std::io::Error::other(format!("{}: the tag sys/format is missing after its write", store.display())))?;
     match header::hash_flag(hasher) {
         Some(f) if !h.flags().any(|g| g.name == f.name) => Err(std::io::Error::other(format!(
@@ -335,36 +331,12 @@ pub(crate) fn rehash_tmp_dir_in(store: &Path, home: &Path) -> std::path::PathBuf
     store.join(REHASH_TMP_DIR)
 }
 
-// The opens of a store. Each one is a wrapper of the function of the same name
-// in `crate::open`, with the `App` of the bridge `compose::current()` (Phase
-// 42.1; plan 08 deletes the bridge). The forms that take a `LeaseSetup` give
-// its times and its host ids through `compose::current_with`.
-
-pub use crate::open::BranchOpen;
-
-/// Open the content store of `store` to write (see [`crate::open::open`]).
-pub fn open(store: &Path) -> std::io::Result<Content> {
-    crate::open::open(&crate::compose::current()?, store)
-}
-
-/// [`open`], but new objects use `hasher` (see [`crate::open::open_with_hasher`]).
-pub fn open_with_hasher(store: &Path, hasher: &'static dyn ObjectHasher) -> std::io::Result<Content> {
-    crate::open::open_with_hasher(&crate::compose::current()?, store, hasher)
-}
+// The opens of a store are in `crate::open`: each one takes the `App`.
 
 /// The zstd level of new objects when the command gives none: the level that
 /// the old store used, and the default of `--compression` (`zstd:3`). The front
 /// has the engine default, level 1.
 pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
-
-/// Open the new store of a rehash copy to write (see [`crate::open::open_copy_target`]).
-pub fn open_copy_target(
-    store: &Path,
-    branch: &str,
-    local: Option<&Path>,
-) -> std::io::Result<(Content, Arc<storage_engine::BranchLog>)> {
-    crate::open::open_copy_target(&crate::compose::current()?, store, branch, local)
-}
 
 /// The directory of this machine that holds the write log (the journal of the
 /// branch) when `--local-dir` gives none: `local` in the store directory. An
@@ -375,168 +347,6 @@ pub fn default_local_dir(store: &Path) -> std::path::PathBuf {
         return std::path::PathBuf::from("/nonexistent/slicefs-local-dir-is-required");
     }
     store.join("local")
-}
-
-/// The journal folder of the branches of `store` on this machine with the
-/// services of the bridge of Phase 42.1 ([`HostPlaces::journal_dir`]): the
-/// folder of the store in `local` (the argument, a `--local-dir`), else
-/// [`default_local_dir`]. Plan 08 deletes it.
-pub fn journal_dir(store: &Path, local: Option<&Path>) -> std::path::PathBuf {
-    match (crate::compose::current(), crate::store_spec::StoreSpec::parse(store)) {
-        (Ok(app), Ok(spec)) => app.journal_dir(&spec.location(), local),
-        // A bad address: the command refuses it before it uses the folder.
-        _ => default_local_dir(store),
-    }
-}
-
-/// Opens the branch `branch` for writing (see [`crate::open::open_branch`]).
-pub fn open_branch(
-    store: &Path,
-    branch: &str,
-    local: Option<&Path>,
-    zstd_level: Option<i32>,
-    decide: bool,
-    take: &storage_engine::OpenOptions,
-) -> std::io::Result<BranchOpen> {
-    crate::open::open_branch(&crate::compose::current()?, store, branch, local, zstd_level, decide, take)
-}
-
-/// [`open_branch`], with the lease times and the host ids of `lease` (a test
-/// sets them).
-pub fn open_branch_timed(
-    store: &Path,
-    branch: &str,
-    local: Option<&Path>,
-    zstd_level: Option<i32>,
-    decide: bool,
-    take: &storage_engine::OpenOptions,
-    lease: &crate::lease::LeaseSetup,
-) -> std::io::Result<BranchOpen> {
-    crate::open::open_branch_timed(&crate::compose::current_with(lease)?, store, branch, local, zstd_level, decide, take, lease)
-}
-
-/// The node store of the branch `branch`, for writing (see [`crate::open::store_io_on_branch`]).
-pub fn store_io_on_branch(
-    store: &Path,
-    branch: &str,
-    local: Option<&Path>,
-    zstd_level: Option<i32>,
-) -> std::io::Result<(metadata::store_io::StoreIo, Arc<storage_engine::BranchLog>)> {
-    crate::open::store_io_on_branch(&crate::compose::current()?, store, branch, local, zstd_level)
-}
-
-/// [`store_io_on_branch`], with the lease setup of the caller (see
-/// [`crate::open::store_io_on_branch_with`]).
-pub fn store_io_on_branch_with(
-    store: &Path,
-    branch: &str,
-    local: Option<&Path>,
-    zstd_level: Option<i32>,
-    lease: &crate::lease::LeaseSetup,
-    force: bool,
-) -> std::io::Result<(metadata::store_io::StoreIo, Arc<storage_engine::BranchLog>)> {
-    crate::open::store_io_on_branch_with(&crate::compose::current_with(lease)?, store, branch, local, zstd_level, lease, force)
-}
-
-/// [`store_io_on_branch`] for `seed` (see [`crate::open::store_io_on_branch_unchecked`]).
-pub fn store_io_on_branch_unchecked(
-    store: &Path,
-    branch: &str,
-    local: Option<&Path>,
-) -> std::io::Result<(metadata::store_io::StoreIo, Arc<storage_engine::BranchLog>)> {
-    crate::open::store_io_on_branch_unchecked(&crate::compose::current()?, store, branch, local)
-}
-
-/// The engine store that a collector uses (see [`crate::open::collector_store`]).
-pub fn collector_store(store: &Path, lease: &crate::lease::LeaseSetup) -> std::io::Result<storage_engine::Store> {
-    crate::open::collector_store(&crate::compose::current_with(lease)?, store, lease)
-}
-
-/// The refs of `store` as the engine has them (see [`crate::open::ref_map`]).
-pub fn ref_map(store: &Path) -> std::io::Result<metadata::names::RefMap> {
-    crate::open::ref_map(&crate::compose::current()?, store)
-}
-
-/// [`ref_map`] for a command that changes refs (see [`crate::open::ref_map_for_write`]).
-pub fn ref_map_for_write(store: &Path) -> std::io::Result<metadata::names::RefMap> {
-    crate::open::ref_map_for_write(&crate::compose::current()?, store)
-}
-
-/// The refs of the copy `store` that `slicefs rehash` makes (see [`crate::open::copy_ref_map`]).
-pub fn copy_ref_map(store: &Path) -> std::io::Result<metadata::names::RefMap> {
-    crate::open::copy_ref_map(&crate::compose::current()?, store)
-}
-
-/// The node store of the branch `branch` for reading only (see
-/// [`crate::open::store_io_read_branch`]).
-pub fn store_io_read_branch(
-    store: &Path,
-    branch: &str,
-) -> std::io::Result<(metadata::store_io::StoreIo, Option<storage_engine::Commit>)> {
-    crate::open::store_io_read_branch(&crate::compose::current()?, store, branch)
-}
-
-/// The node store of the tag `tag` for reading only (see [`crate::open::store_io_read_tag`]).
-pub fn store_io_read_tag(
-    store: &Path,
-    tag: &str,
-    hold: bool,
-    lease: &crate::lease::LeaseSetup,
-) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
-    crate::open::store_io_read_tag(&crate::compose::current_with(lease)?, store, tag, hold, lease)
-}
-
-/// The node store of the head of the branch `branch`, for reading only, with a
-/// hold (see [`crate::open::store_io_read_branch_held`]).
-pub fn store_io_read_branch_held(
-    store: &Path,
-    branch: &str,
-    lease: &crate::lease::LeaseSetup,
-) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
-    crate::open::store_io_read_branch_held(&crate::compose::current_with(lease)?, store, branch, lease)
-}
-
-/// The node store of the commit that the ref `name` names now, for reading
-/// only (see [`crate::open::store_io_read_ref`]).
-pub fn store_io_read_ref(
-    store: &Path,
-    name: &str,
-    branch: bool,
-    hold: bool,
-    lease: &crate::lease::LeaseSetup,
-) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
-    crate::open::store_io_read_ref(&crate::compose::current_with(lease)?, store, name, branch, hold, lease)
-}
-
-/// The engine store of `store` as a reader sees it (see
-/// [`crate::open::engine_store_for_read`]).
-pub fn engine_store_for_read(store: &Path, lease: &crate::lease::LeaseSetup) -> std::io::Result<storage_engine::Store> {
-    crate::open::engine_store_for_read(&crate::compose::current_with(lease)?, store, lease)
-}
-
-/// [`store_io`] for `seed` (see [`crate::open::store_io_unchecked`]).
-pub fn store_io_unchecked(store: &Path) -> std::io::Result<metadata::store_io::StoreIo> {
-    crate::open::store_io_unchecked(&crate::compose::current()?, store)
-}
-
-/// The node store (metadata) of `store` (see [`crate::open::store_io`]).
-pub fn store_io(store: &Path) -> std::io::Result<metadata::store_io::StoreIo> {
-    crate::open::store_io(&crate::compose::current()?, store)
-}
-
-/// [`store_io`] with the zstd level of new objects (see [`crate::open::store_io_with_level`]).
-pub fn store_io_with_level(store: &Path, zstd_level: Option<i32>) -> std::io::Result<metadata::store_io::StoreIo> {
-    crate::open::store_io_with_level(&crate::compose::current()?, store, zstd_level)
-}
-
-/// The node store of `store` for reading only (see [`crate::open::store_io_read_only`]).
-pub fn store_io_read_only(store: &Path) -> std::io::Result<metadata::store_io::StoreIo> {
-    crate::open::store_io_read_only(&crate::compose::current()?, store)
-}
-
-/// Open the content store of `store` for reading only (see [`crate::open::open_read_only`]).
-pub fn open_read_only(store: &Path) -> std::io::Result<Content> {
-    crate::open::open_read_only(&crate::compose::current()?, store)
 }
 
 /// Parse `--compression`: `none`, `zstd` (level 3) or `zstd:LEVEL` (1-22).
@@ -821,8 +631,9 @@ pub(crate) mod tests {
     /// across chunk and read-buffer boundaries.
     #[test]
     fn put_reader_key_equals_put_all_key() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let d = tempfile::TempDir::new().unwrap();
-        let cs = open(d.path()).unwrap();
+        let cs = crate::open::open(&app, d.path()).unwrap();
         let max = chunk_store::CHUNK_MAX as usize;
         let cases: Vec<Vec<u8>> = vec![
             Vec::new(),
@@ -850,13 +661,14 @@ pub(crate) mod tests {
     /// written.
     #[test]
     fn a_new_store_gets_the_header_and_data_with_no_header_is_refused() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let d = tempfile::TempDir::new().unwrap();
-        let cs = open(d.path()).unwrap();
+        let cs = crate::open::open(&app, d.path()).unwrap();
         let k = put_all(&cs, b"hello").unwrap();
         assert_eq!(get_all(&cs, &k).unwrap(), b"hello");
         cs.sync().unwrap();
         drop(cs);
-        let text = header::read(d.path()).unwrap().unwrap();
+        let text = header::read(&app, d.path()).unwrap().unwrap();
         let node = header::parse(d.path(), &text).unwrap().node().expect("a node line");
         assert_eq!(text, marker(DEFAULT_HASHER, node));
         assert!(!d.path().join(FORMAT_FILE).exists(), "there is no FORMAT file");
@@ -864,11 +676,11 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(d.path().join("name")).unwrap();
         std::fs::create_dir_all(d.path().join("segments")).unwrap();
         std::fs::write(d.path().join("segments").join("segment-000001.seg"), b"x").unwrap();
-        for err in [open(d.path()).err(), open_read_only(d.path()).err()] {
+        for err in [crate::open::open(&app, d.path()).err(), crate::open::open_read_only(&app, d.path()).err()] {
             let err = err.expect("refused").to_string();
             assert!(err.contains("sys/format is missing"), "{err}");
         }
-        assert!(header::read(d.path()).unwrap().is_none(), "no header is written");
+        assert!(header::read(&app, d.path()).unwrap().is_none(), "no header is written");
     }
 
     /// The free-space reader gives (available, total) for a real folder and

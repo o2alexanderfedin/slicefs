@@ -304,7 +304,7 @@ fn wait_exit(pids: &[i32], limit: Duration) -> Vec<i32> {
 fn wait_store_free(places: &impl HostPlaces, store: &Path, limit: Duration) -> bool {
     let t = Instant::now();
     loop {
-        if !crate::ctl::mount_live_in(places, store) && !crate::header::store_lock_held_in(places, store) {
+        if !crate::ctl::mount_live_in(places, store) && !crate::header::store_lock_held(places, store) {
             return true;
         }
         if t.elapsed() >= limit {
@@ -438,17 +438,18 @@ mod tests {
     /// `mounted.lock` to the end of its stop. The wait ends when both are free.
     #[test]
     fn the_wait_ends_when_the_store_and_server_locks_are_free() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let dir = TempDir::new().unwrap();
-        let reader = crate::header::lock_read_mount(dir.path()).unwrap();
-        let server = crate::ctl::prepare(&app(), dir.path()).unwrap();
-        assert!(!wait_store_free(&app(), dir.path(), Duration::from_millis(300)), "held: not free after the limit");
+        let reader = crate::header::lock_read_mount(&app, dir.path()).unwrap();
+        let server = crate::ctl::prepare(&app, dir.path()).unwrap();
+        assert!(!wait_store_free(&app, dir.path(), Duration::from_millis(300)), "held: not free after the limit");
         let h = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             drop(server);
             std::thread::sleep(Duration::from_millis(200));
             drop(reader);
         });
-        assert!(wait_store_free(&app(), dir.path(), Duration::from_secs(10)), "free after both holders end");
+        assert!(wait_store_free(&app, dir.path(), Duration::from_secs(10)), "free after both holders end");
         h.join().unwrap();
     }
 

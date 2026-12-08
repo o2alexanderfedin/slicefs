@@ -11,13 +11,13 @@
 //!   `--force-takeover`.
 //! - The texts are functions, so a test reads the same words as a user.
 //!
-//! The times of the lease are the ones of the engine `Tuning`. A test gives
-//! shorter ones with [`LeaseTimes`] (`StartArgs::lease`); a mount takes the
-//! defaults.
+//! The times of the lease are the ones of the engine `Tuning` of the store:
+//! the `Tuning` of the `App` (`slicefs::AppBuilder::tuning`). A test gives an
+//! `App` with shorter ones; a mount takes the defaults.
 
 use std::fmt::Write as _;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -38,74 +38,48 @@ pub fn stderr_sink() -> Sink {
     Arc::new(|line| eprintln!("{line}"))
 }
 
-/// Times of the lease that a test sets (`Tuning::{renew, poll, expire}`).
-#[derive(Debug, Clone, Copy)]
-pub struct LeaseTimes {
-    pub renew: Duration,
-    pub poll: Duration,
-    pub expire: Duration,
-}
-
-impl LeaseTimes {
-    /// Sets the three times of `t`.
-    pub fn apply(&self, t: &mut Tuning) {
-        t.renew = self.renew;
-        t.poll = self.poll;
-        t.expire = self.expire;
-    }
-}
-
-/// How the lease of one open is told and timed. `Default` is what a mount
-/// uses: the times of the engine, one line per [`PRINT_EVERY`], on `stderr`.
+/// How the lease of one open is told. `Default` is what a mount uses: one
+/// line per [`PRINT_EVERY`], on `stderr`. The times of the lease are the
+/// `Tuning` of the store, not a field here.
 #[derive(Clone)]
 pub struct LeaseSetup {
-    /// Other times than the defaults of the engine (a test).
-    pub times: Option<LeaseTimes>,
     /// The most often that a wait prints a line.
     pub print_every: Duration,
     /// Where the lines go.
     pub sink: Sink,
-    /// The ids that stand for the system ids (a test; `None`: the system's).
-    #[doc(hidden)]
-    pub host_ids: Option<HostIds>,
-    /// The file that stands for `--machine-id-file` (a test; `None`: the option
-    /// or the variable). Its place and its form are checked as the option's.
-    #[doc(hidden)]
-    pub machine_id_file: Option<PathBuf>,
 }
 
 impl Default for LeaseSetup {
     fn default() -> Self {
-        LeaseSetup { times: None, print_every: PRINT_EVERY, sink: stderr_sink(), host_ids: None, machine_id_file: None }
+        LeaseSetup { print_every: PRINT_EVERY, sink: stderr_sink() }
     }
 }
 
 impl std::fmt::Debug for LeaseSetup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LeaseSetup").field("times", &self.times).field("print_every", &self.print_every).finish_non_exhaustive()
+        f.debug_struct("LeaseSetup").field("print_every", &self.print_every).finish_non_exhaustive()
     }
 }
 
 impl LeaseSetup {
-    /// Applies the times of this setup to the tuning of a store.
-    pub fn apply(&self, t: &mut Tuning) {
-        if let Some(times) = &self.times {
-            times.apply(t);
-        }
-    }
-
-    /// The options of the open of a branch: the printer of a wait and, with
-    /// `force`, the takeover at once and the line that says it.
-    pub fn open_options(&self, force: bool) -> OpenOptions {
+    /// The printer of a wait: one line at most every `print_every`.
+    pub fn on_wait(&self) -> storage_engine::OnWait {
         let (sink, every) = (self.sink.clone(), self.print_every);
         let last: Mutex<Option<Instant>> = Mutex::new(None);
-        let on_wait: storage_engine::OnWait = Arc::new(move |info: WaitInfo| {
+        Arc::new(move |info: WaitInfo| {
             let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
             if last.is_none_or(|at| at.elapsed() >= every) {
                 *last = Some(Instant::now());
                 sink(&wait_text(&info));
             }
-        });
+        })
+    }
+
+    /// The options of the open of a branch of a store with the tuning `t`:
+    /// the printer of a wait and, with `force`, the takeover at once and the
+    /// line that says it. The line of a restart names `t.renew + t.poll`.
+    pub fn open_options(&self, force: bool, t: &Tuning) -> OpenOptions {
+        let on_wait = self.on_wait();
         // The engine tells the holder again when its swap lost a race (the old
         // writer renewed at that moment): one line for each holder.
         let sink = self.sink.clone();
@@ -119,7 +93,7 @@ impl LeaseSetup {
         });
         // The old holder is dead on proof: say it once for each holder.
         let sink = self.sink.clone();
-        let watched = self.times.map_or_else(|| Tuning::default().renew + Tuning::default().poll, |t| t.renew + t.poll);
+        let watched = t.renew + t.poll;
         let told: Mutex<Option<WriterId>> = Mutex::new(None);
         let on_dead: storage_engine::OnDead = Arc::new(move |branch, holder, verdict| {
             let mut told = told.lock().unwrap_or_else(PoisonError::into_inner);
@@ -326,6 +300,7 @@ fn renew_views_loop(following: &crate::follow::Following, name: &str, every: Dur
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn a_time_reads_in_the_unit_that_fits() {
@@ -446,7 +421,7 @@ mod tests {
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let log = Arc::clone(&lines);
         let setup = LeaseSetup { sink: Arc::new(move |l| log.lock().unwrap().push(l.to_string())), ..LeaseSetup::default() };
-        let on_dead = setup.open_options(false).on_dead.expect("a printer");
+        let on_dead = setup.open_options(false, &Tuning::default()).on_dead.expect("a printer");
         on_dead("b", WriterId(1), Verdict::SameKernel);
         on_dead("b", WriterId(1), Verdict::SameKernel);
         assert_eq!(lines.lock().unwrap().len(), 1);
@@ -464,7 +439,7 @@ mod tests {
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let log = Arc::clone(&lines);
         let setup = LeaseSetup { sink: Arc::new(move |l| log.lock().unwrap().push(l.to_string())), ..LeaseSetup::default() };
-        let opts = setup.open_options(true);
+        let opts = setup.open_options(true, &Tuning::default());
         assert!(opts.force_takeover);
         let on_force = opts.on_force.expect("a printer");
         // The same holder again: the swap of the open lost a race and tried again.
@@ -480,7 +455,7 @@ mod tests {
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let log = Arc::clone(&lines);
         let setup = LeaseSetup { print_every: Duration::from_millis(80), sink: Arc::new(move |l| log.lock().unwrap().push(l.to_string())), ..LeaseSetup::default() };
-        let opts = setup.open_options(false);
+        let opts = setup.open_options(false, &Tuning::default());
         let on_wait = opts.on_wait.expect("a printer");
         let info = |ms| WaitInfo { branch: "b".into(), holder: WriterId(1), waited: Duration::from_millis(ms), most: Duration::from_secs(1) };
         on_wait(info(1));

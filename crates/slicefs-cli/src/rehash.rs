@@ -255,17 +255,17 @@ fn classify_dst(app: &impl StoreOpener, dst: &Path, src: &Path, node: [u8; 16], 
             return Ok(Dst::New);
         }
     }
-    let parsed = header::read_text_in(app, dst).ok().flatten().and_then(|text| header::parse(dst, &text).ok());
+    let parsed = header::read(app, dst).ok().flatten().and_then(|text| header::parse(dst, &text).ok());
     // A directory with engine directories only, and no tag, no branch and no
     // segment, is what a crash leaves between the first write of the header
     // and its publish: it is new.
-    if parsed.is_none() && header::only_engine_leftovers_in(app, dst)? {
+    if parsed.is_none() && header::only_engine_leftovers(app, dst)? {
         return Ok(Dst::New);
     }
     let Some(h) = parsed.filter(|h| h.rehash_of() == Some(node)) else {
         return Err(msg_not_a_copy(dst, src).into());
     };
-    if header::rehash_done_in(app, dst)? {
+    if header::rehash_done(app, dst)? {
         return Ok(Dst::Done);
     }
     if h.hash() != Some(target.name()) || content::profile_of(Some(&h)) != profile || h.boundary_salt() != salt {
@@ -274,20 +274,13 @@ fn classify_dst(app: &impl StoreOpener, dst: &Path, src: &Path, node: [u8; 16], 
     Ok(Dst::Unfinished)
 }
 
-/// Run a rehash and return its report. Progress lines go to `progress`.
-///
-/// Bridge of Phase 42.1 (plan 08 deletes it): [`rehash_report_with_in`] on
-/// the `App` of the default `Config`.
-pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str)) -> Result<String, Error> {
-    rehash_report_with_in(&crate::compose::current()?, args, progress)
-}
-
-/// [`rehash_report_with`] with the services of `app`: both stores (the source
-/// and the copy) open through it, and the branch of this host comes from it.
-pub fn rehash_report_with_in(app: &(impl StoreOpener + HostPlaces + Hashers), args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str)) -> Result<String, Error> {
+/// Run a rehash and return its report. Progress lines go to `progress`. Both
+/// stores (the source and the copy) open through `app`, and the branch of this
+/// host comes from it.
+pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str)) -> Result<String, Error> {
     let src = args.src;
     // Step 1: the checks. Nothing in this part writes either store.
-    content::require_store_in(app, src)?;
+    content::require_store(app, src)?;
     let named = match args.to {
         Some(n) => Some(app.hasher_by_name(n).ok_or_else(|| content::parse_hash(n).unwrap_err())?),
         None => None,
@@ -301,13 +294,13 @@ pub fn rehash_report_with_in(app: &(impl StoreOpener + HostPlaces + Hashers), ar
     {
         return Err(format!("{} is the source store: rehash writes a copy, so give another path", d.display()).into());
     }
-    let _src_lock = header::lock_read_mount_in(app, src).map_err(|e| msg_src_busy(src, &e.to_string()))?;
+    let _src_lock = header::lock_read_mount(app, src).map_err(|e| msg_src_busy(src, &e.to_string()))?;
     // The header is read for read only: nothing here may write the source.
-    let src_header = header::check_in(app, src, Want::Read)?.header;
+    let src_header = header::check(app, src, Want::Read)?.header;
     // A store that this build may not write is refused too, as before: its
     // unknown flag (and the lines of its feature) would be lost in a copy.
     if let Some(h) = &src_header {
-        header::decide_in(app, src, h, Want::Write)?;
+        header::decide(app, src, h, Want::Write)?;
     }
     let tree_salt = src_header.as_ref().and_then(header::Header::boundary_salt);
     let src_hasher = crate::open::hasher_of(app, src, src_header.as_ref())?;
@@ -334,7 +327,7 @@ pub fn rehash_report_with_in(app: &(impl StoreOpener + HostPlaces + Hashers), ar
     let refs_src = crate::open::ref_map(app, src)?;
     let infos = list_kept(&refs_src)?;
     let held = hold_live(app, src, &infos)?;
-    let state = crate::branch_read::read_branch_in(app, src, &app.branch()?).map_err(|e| format!("failed to load the branch: {e}"))?;
+    let state = crate::branch_read::read_branch(app, src, &app.branch()?).map_err(|e| format!("failed to load the branch: {e}"))?;
     if state.pending > 0 {
         return Err(msg_src_busy(src, "the write log has requests that no commit has; mount and unmount the store once").into());
     }
@@ -370,7 +363,7 @@ pub fn rehash_report_with_in(app: &(impl StoreOpener + HostPlaces + Hashers), ar
         std::fs::create_dir_all(dst)?;
     }
     if let Dst::New = kind {
-        header::create_copy_in(app, dst, target, target_profile, tree_salt, node)?;
+        header::create_copy(app, dst, target, target_profile, tree_salt, node)?;
         progress("rehash: header of the new store written");
     }
     if on_disk {
@@ -668,7 +661,7 @@ fn copy_and_switch(
         Err(e) if e.to_string() == crate::lease::busy_text(&branch) => return Err(Box::new(DstBusy(e.to_string()))),
         Err(e) => return Err(e.into()),
     };
-    let before = gc::store_usage_in(app, args.src)?;
+    let before = gc::store_usage(app, args.src)?;
     let map_dir = tmp_dir(app, dst)?;
     let mut on_stats = |s: &Stats| progress(&copy_line(s));
     let opts = RehashOptions {
@@ -751,7 +744,7 @@ fn copy_and_switch(
     drop(log);
     cs_dst.close()?;
     drop(cs_dst);
-    let after = gc::store_usage_in(app, dst)?;
+    let after = gc::store_usage(app, dst)?;
     let name = target.name();
     let lines = [
         format!("Rehash to {name}, chunk profile {profile}: {} roots ({} refs), copied into {}.", stats.roots_total, infos.len(), dst.display()),
@@ -808,20 +801,13 @@ fn dry_run(
     .join("\n"))
 }
 
-/// `slicefs rehash`: progress lines on stderr, the report on stdout.
-///
-/// Bridge of Phase 42.1 (plan 08 deletes it): [`run_rehash_in`] on the `App`
-/// of the default `Config`.
-pub fn run_rehash(src: &Path, dst: Option<&Path>, to: Option<&str>, profile: Option<ChunkProfile>, dry_run: bool) -> Result<(), Error> {
-    run_rehash_in(&crate::compose::current()?, src, dst, to, profile, dry_run)
-}
-
-/// [`run_rehash`] with the services of `app`.
+/// `slicefs rehash`: progress lines on stderr, the report on stdout. The
+/// services come from `app`.
 ///
 /// # Errors
 ///
 /// The checks refuse the run, or a step of the copy fails.
-pub fn run_rehash_in(
+pub fn run_rehash(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     src: &Path,
     dst: Option<&Path>,
@@ -830,7 +816,7 @@ pub fn run_rehash_in(
     dry_run: bool,
 ) -> Result<(), Error> {
     let args = RehashArgs { profile, ..RehashArgs::new(src, dst, to, dry_run) };
-    let report = rehash_report_with_in(app, &args, &mut |l| eprintln!("{l}"))?;
+    let report = rehash_report_with(app, &args, &mut |l| eprintln!("{l}"))?;
     println!("{report}");
     Ok(())
 }

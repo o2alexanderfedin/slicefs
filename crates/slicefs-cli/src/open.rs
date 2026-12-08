@@ -8,9 +8,8 @@
 //! by hand, so a new open cannot forget the lease home or set it in another
 //! folder than the journal.
 //!
-//! The functions of `crate::content` with the same names are wrappers of the
-//! bridge of Phase 42.1 (module `crate::compose`) for the tests: they give the
-//! `App` of the default `Config` to these functions. Plan 08 deletes them.
+//! The lease times of every store are the `Tuning` of the `App`
+//! (`slicefs::AppBuilder::tuning`): no open sets them.
 
 use std::io;
 use std::path::Path;
@@ -47,7 +46,7 @@ fn location(store: &Path) -> io::Result<Location> {
 /// The parsed header of `store`, with no decision on its flags (`None`: no
 /// header), read through the factory of `app`.
 fn read_parsed(app: &impl StoreOpener, store: &Path) -> io::Result<Option<Header>> {
-    header::read_text_in(app, store)?.map(|text| header::parse(store, &text)).transpose()
+    header::read(app, store)?.map(|text| header::parse(store, &text)).transpose()
 }
 
 /// The write hash of the parsed header `h` of `store`, from the hashers of
@@ -108,7 +107,7 @@ fn open_parsed(
     zstd_level: Option<i32>,
     decide: bool,
 ) -> io::Result<(Content, Option<[u8; 32]>)> {
-    let header = if decide { header::check_in(app, store, Want::Write)?.header } else { read_parsed(app, store)? };
+    let header = if decide { header::check(app, store, Want::Write)?.header } else { read_parsed(app, store)? };
     let salt = header.as_ref().and_then(Header::boundary_salt);
     let hasher = match hasher {
         Some(h) => h,
@@ -128,7 +127,7 @@ fn open_parsed(
 
 /// Open the new store of a rehash copy to write (`slicefs rehash SRC DST`),
 /// on the branch `branch` (its journal is in `local`, else in the journal
-/// folder of `app`). The header is the one of [`header::check_copy_target_in`],
+/// folder of `app`). The header is the one of [`header::check_copy_target`],
 /// which does not refuse a copy that is not done. New objects use the write
 /// hash and the chunk profile of that header. The branch is opened first (its
 /// lease and its journal lock are the fence of a second run of rehash into the
@@ -140,7 +139,7 @@ pub fn open_copy_target(
     branch: &str,
     local: Option<&Path>,
 ) -> io::Result<(Content, Arc<BranchLog>)> {
-    let header = header::check_copy_target_in(app, store)?;
+    let header = header::check_copy_target(app, store)?;
     let hasher = hasher_of(app, store, Some(&header))?;
     let opts = front_options(hasher, Some(&header), false);
     let at = location(store)?;
@@ -173,22 +172,21 @@ pub fn open_branch(
     decide: bool,
     take: &OpenOptions,
 ) -> io::Result<BranchOpen> {
-    open_branch_timed(app, store, branch, local, zstd_level, decide, take, &LeaseSetup::default())
+    open_branch_by(app, store, branch, local, zstd_level, decide, |_| take.clone())
 }
 
-/// [`open_branch`], with the lease times of `lease`.
-#[allow(clippy::too_many_arguments)]
-pub fn open_branch_timed(
+/// [`open_branch`], where `take` makes the options of the open from the
+/// `Tuning` of the store (the line of a restart names its times).
+fn open_branch_by(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store: &Path,
     branch: &str,
     local: Option<&Path>,
     zstd_level: Option<i32>,
     decide: bool,
-    take: &OpenOptions,
-    lease: &LeaseSetup,
+    take: impl FnOnce(&storage_engine::Tuning) -> OpenOptions,
 ) -> io::Result<BranchOpen> {
-    let header = if decide { header::check_in(app, store, Want::Write)?.header } else { read_parsed(app, store)? };
+    let header = if decide { header::check(app, store, Want::Write)?.header } else { read_parsed(app, store)? };
     let salt = header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(app, store, header.as_ref())?;
     let at = location(store)?;
@@ -203,11 +201,11 @@ pub fn open_branch_timed(
     // The writer is made from the store of the front, so it has the hash, the
     // sizes of the profile and the level of the store.
     let mode = OpenMode { front: Some(opts.clone()), lease_proof: node, scratch: None, local: local.map(Path::to_path_buf) };
-    let mut es = app.open_store(&at, &mode)?;
-    lease.apply(&mut es.t);
+    let es = app.open_store(&at, &mode)?;
     let journal = app.journal_dir(&at, local);
     // The proof of a lease is salted with the id of the store (row 3 when it has none).
-    let take = OpenOptions { store_id: take.store_id.or(node), ..take.clone() };
+    let take = take(&es.t);
+    let take = OpenOptions { store_id: take.store_id.or(node), ..take };
     let (writer, log) = BranchLog::open_with(&es, branch, &storage_engine::DirHome::with_ids(&journal, ids), &take).map_err(|e| branch_error(branch, e))?;
     let cs = ChunkStore::on_branch(es, writer, opts).map_err(io::Error::other)?;
     Ok(BranchOpen { content: Arc::new(cs), log: Arc::new(log), salt })
@@ -225,8 +223,9 @@ pub fn store_io_on_branch(
     store_io_on_branch_with(app, store, branch, local, zstd_level, &LeaseSetup::default(), false)
 }
 
-/// [`store_io_on_branch`], with the lease setup of the caller: its times, its
-/// printer, and `force` (`--force-takeover`: take the branch at once).
+/// [`store_io_on_branch`], with the lease setup of the caller (its printer)
+/// and `force` (`--force-takeover`: take the branch at once). The lease times
+/// are the `Tuning` of the store.
 pub fn store_io_on_branch_with(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store: &Path,
@@ -236,7 +235,7 @@ pub fn store_io_on_branch_with(
     lease: &LeaseSetup,
     force: bool,
 ) -> io::Result<(StoreIo, Arc<BranchLog>)> {
-    let o = open_branch_timed(app, store, branch, local, zstd_level, true, &lease.open_options(force), lease)?;
+    let o = open_branch_by(app, store, branch, local, zstd_level, true, |t| lease.open_options(force, t))?;
     Ok((StoreIo::new(store, o.content).with_tree_salt(o.salt), o.log))
 }
 
@@ -255,17 +254,15 @@ pub fn store_io_on_branch_unchecked(
 /// The engine store that a collector uses (`slicefs gc` and the collector
 /// thread of a mount): the hash and the chunk profile of the header give the
 /// hash and the sizes (a store with 16 MiB chunks needs the big sizes for the
-/// copies of a round), `lease` gives the times. It takes no lock and opens no
-/// writer: [`storage_engine::collect`] opens its own. The caller decided
-/// about the header flags before (`header::check`).
-pub fn collector_store(app: &(impl StoreOpener + Hashers), store: &Path, lease: &LeaseSetup) -> io::Result<Store> {
+/// copies of a round), and `app` gives the lease times (its `Tuning`). It
+/// takes no lock and opens no writer: [`storage_engine::collect`] opens its
+/// own. The caller decided about the header flags before (`header::check`).
+pub fn collector_store(app: &(impl StoreOpener + Hashers), store: &Path) -> io::Result<Store> {
     let header = read_parsed(app, store)?;
     let hasher = hasher_of(app, store, header.as_ref())?;
     let opts = front_options(hasher, header.as_ref(), false);
     let mode = OpenMode { front: Some(opts), lease_proof: header.as_ref().and_then(Header::node), ..OpenMode::bare() };
-    let mut es = app.open_store(&location(store)?, &mode)?;
-    lease.apply(&mut es.t);
-    Ok(es)
+    app.open_store(&location(store)?, &mode)
 }
 
 /// The refs of `store` as the engine has them (`metadata::names::RefMap`). The
@@ -282,8 +279,8 @@ pub fn ref_map_for_write(app: &(impl StoreOpener + HostPlaces + Hashers), store:
 }
 
 fn ref_map_for(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, write: bool) -> io::Result<RefMap> {
-    crate::content::require_store_in(app, store).map_err(io::Error::other)?;
-    let opened = header::check_in(app, store, if write { Want::Write } else { Want::Read })?;
+    crate::content::require_store(app, store).map_err(io::Error::other)?;
+    let opened = header::check(app, store, if write { Want::Write } else { Want::Read })?;
     let header = opened.header.as_ref();
     let salt = header.and_then(Header::boundary_salt);
     let node = header.and_then(Header::node).ok_or_else(|| io::Error::other("the store header has no node line"))?;
@@ -294,17 +291,17 @@ fn ref_map_for(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, wr
     // The journal home of this machine: the sweep, `root keep` and `root delete`
     // end the lease of a writer that the proof of the lease says is dead.
     let home = storage_engine::DirHome::with_ids(&app.journal_dir(&at, None), app.host_ids(&at, None)?);
-    let on_wait = LeaseSetup::default().open_options(false).on_wait;
-    Ok(RefMap::new(es, opts, store.to_path_buf(), node, salt).with_lease_home(Arc::new(home), on_wait))
+    let on_wait = LeaseSetup::default().on_wait();
+    Ok(RefMap::new(es, opts, store.to_path_buf(), node, salt).with_lease_home(Arc::new(home), Some(on_wait)))
 }
 
-/// The refs of the copy `store` that `slicefs rehash` makes (`header::check_copy_target_in`:
+/// The refs of the copy `store` that `slicefs rehash` makes (`header::check_copy_target`:
 /// a copy that is not done is not refused). The map takes no lease and no lock;
 /// the caller holds the store lock of the copy. The hold and the writers of the
 /// copy get the proof of a lock file: a killed run leaves no lease that makes a
 /// later gc of the copy wait.
 pub fn copy_ref_map(app: &(impl StoreOpener + Hashers), store: &Path) -> io::Result<RefMap> {
-    let header = header::check_copy_target_in(app, store)?;
+    let header = header::check_copy_target(app, store)?;
     let salt = header.boundary_salt();
     let node = header.node().ok_or_else(|| io::Error::other("the store header has no node line"))?;
     let hasher = hasher_of(app, store, Some(&header))?;
@@ -321,10 +318,10 @@ pub fn copy_ref_map(app: &(impl StoreOpener + Hashers), store: &Path) -> io::Res
 /// The reader takes no hold (no lease record) and the store has no lease
 /// proof: a mount of a store that this release can only read writes nothing.
 /// The collector does not run beside such a mount
-/// (`header::refuse_beside_readers_in`), and the reader that follows new commits
+/// (`header::refuse_beside_readers`), and the reader that follows new commits
 /// (plan 41-24) takes its hold then.
 pub fn store_io_read_branch(app: &(impl StoreOpener + Hashers), store: &Path, branch: &str) -> io::Result<(StoreIo, Option<Commit>)> {
-    let opened = header::check_in(app, store, Want::Read)?;
+    let opened = header::check(app, store, Want::Read)?;
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(app, store, opened.header.as_ref())?;
     let opts = front_options(hasher, opened.header.as_ref(), true);
@@ -350,8 +347,8 @@ pub fn store_io_read_branch(app: &(impl StoreOpener + Hashers), store: &Path, br
 /// deleted; the caller renews the hold ([`crate::lease::RenewThread::start_hold`])
 /// and closes the front. A store that this release can only read takes no hold:
 /// it writes no lease record. The header check comes first (`Want::Read`).
-pub fn store_io_read_tag(app: &(impl StoreOpener + Hashers), store: &Path, tag: &str, hold: bool, lease: &LeaseSetup) -> io::Result<(StoreIo, Commit)> {
-    store_io_read_held(app, store, tag, hold, lease, Reader::open_tag)
+pub fn store_io_read_tag(app: &(impl StoreOpener + Hashers), store: &Path, tag: &str, hold: bool) -> io::Result<(StoreIo, Commit)> {
+    store_io_read_held(app, store, tag, hold, Reader::open_tag)
 }
 
 /// The node store of the head that the branch `branch` has now, for reading
@@ -360,8 +357,8 @@ pub fn store_io_read_tag(app: &(impl StoreOpener + Hashers), store: &Path, tag: 
 /// that it shows. The caller renews the hold and closes the front. The
 /// branch has no lease and no journal here: nothing is written but the hold.
 /// The header check comes first (`Want::Read`).
-pub fn store_io_read_branch_held(app: &(impl StoreOpener + Hashers), store: &Path, branch: &str, lease: &LeaseSetup) -> io::Result<(StoreIo, Commit)> {
-    store_io_read_held(app, store, branch, true, lease, Reader::open_branch)
+pub fn store_io_read_branch_held(app: &(impl StoreOpener + Hashers), store: &Path, branch: &str) -> io::Result<(StoreIo, Commit)> {
+    store_io_read_held(app, store, branch, true, Reader::open_branch)
 }
 
 /// The node store of the commit that the ref `name` names now (a branch with
@@ -378,19 +375,16 @@ pub fn store_io_read_ref(
     name: &str,
     branch: bool,
     hold: bool,
-    lease: &LeaseSetup,
 ) -> io::Result<(StoreIo, Commit)> {
     let open: OpenReader = if branch { Reader::open_branch } else { Reader::open_tag };
-    store_io_read_held(app, store, name, hold, lease, open)
+    store_io_read_held(app, store, name, hold, open)
 }
 
 /// The engine store of `store` as a reader sees it, with the lease times of
-/// `lease`: what a poll of a branch head reads (`Store::branch`). No pack is
+/// `app`: what a poll of a branch head reads (`Store::branch`). No pack is
 /// read and nothing is written. No front and no lease proof.
-pub fn engine_store_for_read(app: &impl StoreOpener, store: &Path, lease: &LeaseSetup) -> io::Result<Store> {
-    let mut es = app.open_store(&location(store)?, &OpenMode::bare())?;
-    lease.apply(&mut es.t);
-    Ok(es)
+pub fn engine_store_for_read(app: &impl StoreOpener, store: &Path) -> io::Result<Store> {
+    app.open_store(&location(store)?, &OpenMode::bare())
 }
 
 type OpenReader = fn(&Store, &str, bool) -> storage_engine::Result<Reader>;
@@ -402,16 +396,14 @@ fn store_io_read_held(
     store: &Path,
     name: &str,
     hold: bool,
-    lease: &LeaseSetup,
     open: OpenReader,
 ) -> io::Result<(StoreIo, Commit)> {
-    let opened = header::check_in(app, store, Want::Read)?;
+    let opened = header::check(app, store, Want::Read)?;
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(app, store, opened.header.as_ref())?;
     let opts = front_options(hasher, opened.header.as_ref(), true);
     let mode = OpenMode { front: Some(opts.clone()), lease_proof: opened.header.as_ref().and_then(Header::node), ..OpenMode::bare() };
-    let mut es = app.open_store(&location(store)?, &mode)?;
-    lease.apply(&mut es.t);
+    let es = app.open_store(&location(store)?, &mode)?;
     let reader = open(&es, name, hold).map_err(|e| match e {
         // The kind says "not there": a caller (a following mount) tells it
         // from a store that fails.
@@ -465,7 +457,7 @@ pub fn open_read_only(app: &(impl StoreOpener + Hashers), store: &Path) -> io::R
 
 /// [`open_read_only`], with the boundary salt of the header it parsed.
 fn open_read_only_with_salt(app: &(impl StoreOpener + Hashers), store: &Path) -> io::Result<(Content, Option<[u8; 32]>)> {
-    let opened = header::check_in(app, store, Want::Read)?;
+    let opened = header::check(app, store, Want::Read)?;
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(app, store, opened.header.as_ref())?;
     let opts = front_options(hasher, opened.header.as_ref(), true);
@@ -560,12 +552,12 @@ mod tests {
         assert_eq!(r.last(), (true, true, None), "open");
         drop(store_io(&r, &store).unwrap());
         assert_eq!(r.last(), (true, true, None), "store_io");
-        drop(collector_store(&r, &store, &LeaseSetup::default()).unwrap());
+        drop(collector_store(&r, &store).unwrap());
         assert_eq!(r.last(), (true, true, None), "collector_store");
         drop(ref_map(&r, &store).unwrap());
         assert_eq!(r.last(), (true, true, None), "ref_map");
         // No such tag: the open is made, and then the reader is refused.
-        let e = store_io_read_ref(&r, &store, "no-such-tag", false, false, &LeaseSetup::default()).map(drop).unwrap_err();
+        let e = store_io_read_ref(&r, &store, "no-such-tag", false, false).map(drop).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
         assert_eq!(r.last(), (true, true, None), "store_io_read_ref");
         // The readers that must write nothing have no lease proof.
@@ -573,7 +565,7 @@ mod tests {
         assert_eq!(r.last(), (true, false, None), "store_io_read_branch");
         drop(open_read_only(&r, &store).unwrap());
         assert_eq!(r.last(), (true, false, None), "open_read_only");
-        drop(engine_store_for_read(&r, &store, &LeaseSetup::default()).unwrap());
+        drop(engine_store_for_read(&r, &store).unwrap());
         assert_eq!(r.last(), (false, false, None), "engine_store_for_read");
         // The local folder of the call goes to the factory, so the lease home
         // and the journal of the branch are one folder.
@@ -587,15 +579,16 @@ mod tests {
 
     #[test]
     fn the_hasher_of_a_store_comes_from_the_app() {
+        let plain = App::new(Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store");
         let keyed: &'static dyn ObjectHasher = &chunk_store::hash::TestKeyedBlake3;
-        crate::content::select_hash(&store, Some(keyed.name())).unwrap();
+        crate::content::select_hash(&plain, &store, Some(keyed.name())).unwrap();
         let app = App::builder(Config::default()).hasher(keyed).build().unwrap();
         assert_eq!(open(&app, &store).unwrap().hasher().name(), keyed.name());
         // The lookup is the one of the app: an app that knows no hash refuses
         // the store, and names the hash.
-        let h = header::read_parsed(&store).unwrap();
+        let h = header::read_parsed(&app, &store).unwrap();
         let e = hasher_of(&NoHashers, &store, h.as_ref()).map(drop).unwrap_err().to_string();
         assert!(e.contains(keyed.name()) && e.contains("does not know"), "{e}");
     }

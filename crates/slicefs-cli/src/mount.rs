@@ -125,41 +125,31 @@ fn location(store: &Path) -> std::io::Result<slicefs::Location> {
 /// 5. Create the write log with `wal_config` on the journal and attach it.
 ///
 /// `hash` is `--hash`: the write hash, checked against the store before it
-/// opens (`None` keeps the recorded one).
+/// opens (`None` keeps the recorded one). The opens come from `app`.
 pub fn load_store(
+    app: &App,
     store_path: &Path,
     wal_config: WalConfig,
     hash: Option<&str>,
 ) -> Result<LoadedStore, Box<dyn std::error::Error>> {
-    load_store_with(store_path, wal_config, hash, NODE_CACHE_BYTES)
+    load_store_with(app, store_path, wal_config, hash, NODE_CACHE_BYTES)
 }
 
 /// [`load_store`] with the byte cap of the metadata node cache
 /// (`--meta-cache-size`). It opens the head as it is.
 pub fn load_store_with(
+    app: &App,
     store_path: &Path,
     wal_config: WalConfig,
     hash: Option<&str>,
     meta_cache_size: usize,
 ) -> Result<LoadedStore, Box<dyn std::error::Error>> {
-    load_store_on(store_path, wal_config, hash, meta_cache_size, None, None)
+    load_store_on(app, store_path, wal_config, hash, meta_cache_size, None, None)
 }
 
-/// [`load_store_with`] on the branch `branch` (`None`: the name of this host)
-/// with its journal in `local` (`None`: `local` in the store directory).
+/// [`load_store_with`] on the branch `branch` (`None`: the branch of `app`)
+/// with its journal in `local` (`None`: the journal folder of `app`).
 pub fn load_store_on(
-    store_path: &Path,
-    wal_config: WalConfig,
-    hash: Option<&str>,
-    meta_cache_size: usize,
-    branch: Option<&str>,
-    local: Option<&Path>,
-) -> Result<LoadedStore, Box<dyn std::error::Error>> {
-    load_store_in(&crate::compose::current()?, store_path, wal_config, hash, meta_cache_size, branch, local)
-}
-
-/// [`load_store_on`] on the services of `app`.
-pub fn load_store_in(
     app: &App,
     store_path: &Path,
     wal_config: WalConfig,
@@ -198,7 +188,7 @@ fn check_writable(app: &impl StoreOpener, store_path: &Path) -> Result<header::O
 
     // The store header. The read-only mode is `load_store_read_only`, chosen
     // by `start`: refuse it here.
-    let opened = header::check_in(app, store_path, header::Want::Mount)?;
+    let opened = header::check(app, store_path, header::Want::Mount)?;
     if opened.header.is_none() {
         return Err(format!(
             "store not found at {}: it has no header (the tag sys/format); make one with: slicefs seed",
@@ -243,7 +233,7 @@ pub(crate) fn open_branch_io_with(
     lease: &LeaseSetup,
     force: bool,
 ) -> Result<BranchIo, Box<dyn std::error::Error>> {
-    crate::content::select_hash_in(app, store_path, hash)?;
+    crate::content::select_hash(app, store_path, hash)?;
     let (mut node_io, log) = crate::open::store_io_on_branch_with(app, store_path, branch, local, zstd_level, lease, force)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     if let Some(kept_at) = log.set_aside() {
@@ -361,22 +351,23 @@ type ReadOnlyStore = (DictMetadataStore, Arc<Mutex<StoreIo>>);
 /// changes. Refuses a store whose write log has requests that only a writer can
 /// replay.
 pub fn load_store_read_only(
+    app: &App,
     store_path: &Path,
     flag: &header::Flag,
 ) -> Result<ReadOnlyStore, Box<dyn std::error::Error>> {
-    load_store_read_only_with(store_path, flag, NODE_CACHE_BYTES)
+    load_store_read_only_with(app, store_path, flag, NODE_CACHE_BYTES)
 }
 
 /// [`load_store_read_only`] with the byte cap of the metadata node cache
 /// (`--meta-cache-size`).
 pub fn load_store_read_only_with(
+    app: &App,
     store_path: &Path,
     flag: &header::Flag,
     meta_cache_size: usize,
 ) -> Result<ReadOnlyStore, Box<dyn std::error::Error>> {
-    let app = crate::compose::current()?;
-    let (io, state) = open_read_only_branch(&app, store_path, flag, meta_cache_size, None, None)?;
-    load_read_only_at(&app, store_path, io, &state)
+    let (io, state) = open_read_only_branch(app, store_path, flag, meta_cache_size, None, None)?;
+    load_read_only_at(app, store_path, io, &state)
 }
 
 fn no_head(store_path: &Path) -> String {
@@ -457,7 +448,7 @@ pub(crate) fn load_read_only_at(
     let head = state.head.as_ref().ok_or_else(|| no_head(store_path))?;
     let meta = DictMetadataStore::load_from_root(io.clone(), &head.root)
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
-    let node_id = node_of(header::check_in(app, store_path, header::Want::Read)?.header.as_ref())?;
+    let node_id = node_of(header::check(app, store_path, header::Want::Read)?.header.as_ref())?;
     meta.attach_refs(RefsInit { node_id, head: Some((head.commit, head.root)), note: state.note.clone() });
     Ok((meta, io))
 }
@@ -680,7 +671,7 @@ pub struct MountOptions {
     pub store: std::path::PathBuf,
     /// The mount point (made when it is not there).
     pub mountpoint: std::path::PathBuf,
-    /// The setup of the mount that [`start_in`] uses.
+    /// The setup of the mount that [`start`] uses.
     pub start: StartArgs,
     /// `--workers`: the request worker threads (`None`: the default of
     /// `pool::default_workers`; 1: no pool). 0 is refused.
@@ -794,6 +785,13 @@ pub fn temp_end_line(end: &TempEnd, json: bool) -> Option<String> {
     })
 }
 
+/// The check of the collector thread of a mount of `store` before each round
+/// ([`header::refuse_beside_readers`]), with the places of `app`.
+fn readers_of(app: &App, store: &Path) -> crate::collector::ReaderCheck {
+    let (app, store) = (app.clone(), store.to_path_buf());
+    Box::new(move || header::refuse_beside_readers(&app, &store))
+}
+
 /// The setup of a mount, from the store load to the commit timer: check the
 /// header and open the branch (its lease); replay a write log that a crash left onto its own
 /// owner and commit it (`recover_pending_log`, before the ref is resolved);
@@ -811,29 +809,10 @@ pub fn temp_end_line(end: &TempEnd, json: bool) -> Option<String> {
 ///
 /// `backend` is the FUSE-T backend (macOS).
 ///
-/// This form builds the `App` of the bridge of Phase 42.1, with the lease
-/// setup of `args` (its times and its host ids). [`start_in`] takes the `App`.
+/// Every open of the store goes through `app`. `args.branch` names the branch
+/// (`None`: the branch of `app`), and `args.local_dir` is the journal folder of
+/// this mount (`None`: the one of `app`).
 pub fn start(
-    store_path: &Path,
-    args: &StartArgs,
-    #[cfg(target_os = "macos")] backend: Option<&crate::backend::FuseTBackend>,
-    #[cfg(not(target_os = "macos"))] backend: Option<()>,
-) -> Result<Started, Box<dyn std::error::Error>> {
-    start_in(&crate::compose::current_with(&args.lease)?, store_path, args, backend)
-}
-
-/// The check of the collector thread of a mount of `store` before each round
-/// ([`header::refuse_beside_readers_in`]), with the places of `app`.
-fn readers_of(app: &App, store: &Path) -> crate::collector::ReaderCheck {
-    let (app, store) = (app.clone(), store.to_path_buf());
-    Box::new(move || header::refuse_beside_readers_in(&app, &store))
-}
-
-/// [`start`] on the services of `app`: every open of the store goes through
-/// it. `args.branch` names the branch (`None`: the branch of `app`), and
-/// `args.local_dir` is the journal folder of this mount (`None`: the one of
-/// `app`).
-pub fn start_in(
     app: &App,
     store_path: &Path,
     args: &StartArgs,
@@ -870,7 +849,7 @@ pub fn start_in(
     // option refusals and before any load. With no header (no store yet; a
     // mount does not make one) there is nothing to compare: `load_store`
     // refuses the path.
-    let opened = header::check_in(app, store_path, header::Want::Mount)?;
+    let opened = header::check(app, store_path, header::Want::Mount)?;
     if opened.header.is_some() {
         crate::content::check_profile(store_path, opened.header.as_ref(), args.chunk_profile)?;
     }
@@ -903,11 +882,11 @@ pub fn start_in(
         header::Access::ReadWrite if args.read_only => {
             check_writable(app, store_path)?;
             // `--hash` is checked against the hash of the store, as for a tag.
-            crate::content::select_hash_in(app, store_path, args.hash.as_deref())?;
+            crate::content::select_hash(app, store_path, args.hash.as_deref())?;
             // The branch has no lease and no journal here: a reader of its
             // head commit with a hold, and nothing else.
             let branch = branch_of(app, args.branch.as_deref())?;
-            let src = crate::follow::Source::new(app, store_path, &branch, &args.lease, meta_cache_size)?;
+            let src = crate::follow::Source::new(app, store_path, &branch, meta_cache_size)?;
             let first = src.open_view()?;
             let interval = Duration::from_secs(args.follow_interval_secs.unwrap_or(crate::follow::DEFAULT_INTERVAL_SECS));
             let following = crate::follow::Following::new(first, interval);
@@ -927,8 +906,8 @@ pub fn start_in(
             // writer, no journal and no write log.
             if let crate::mount_target::Target::Held(info) = &target {
                 // `--hash` is checked against the hash of the store, as for a branch.
-                crate::content::select_hash_in(app, store_path, args.hash.as_deref())?;
-                let (mut node_io, commit) = crate::open::store_io_read_tag(app, store_path, &info.engine_name, true, &args.lease)?;
+                crate::content::select_hash(app, store_path, args.hash.as_deref())?;
+                let (mut node_io, commit) = crate::open::store_io_read_tag(app, store_path, &info.engine_name, true)?;
                 node_io.set_node_cache_bytes(meta_cache_size);
                 let cs = Arc::clone(node_io.store());
                 let state = read_branch_state(&cs, Some(&commit), None)?;
@@ -1013,7 +992,7 @@ pub fn start_in(
                 )
                 .into());
             }
-            let lock = header::lock_read_mount_in(app, store_path)?;
+            let lock = header::lock_read_mount(app, store_path)?;
             let (meta, io) = load_store_read_only_on(app, store_path, flag, meta_cache_size, args.branch.as_deref(), args.local_dir.as_deref())?;
             println!("{}", header::msg_mount_read_only(store_path, flag));
             reader_lock = Some(lock);
@@ -1058,7 +1037,7 @@ pub fn start_in(
     }
     // The store of the collector thread, made here so that a refusal leaves no
     // thread. The thread starts below, after the renew thread.
-    let collector_store = if mount_writable && args.gc_interval_secs != 0 { Some(crate::open::collector_store(app, store_path, &args.lease)?) } else { None };
+    let collector_store = if mount_writable && args.gc_interval_secs != 0 { Some(crate::open::collector_store(app, store_path)?) } else { None };
     fs.content().set_zstd_level(args.zstd_level);
     if args.zstd_level > 0 {
         println!("Compression of new data: zstd level {}.", args.zstd_level);
@@ -1297,7 +1276,7 @@ pub fn run_mount(app: &App, opts: &MountOptions) -> Result<(), Box<dyn std::erro
     check_mountpoint_not_in_use(mountpoint)?;
 
     // Pre-flight: the store header (an early refusal, before the backend choice).
-    header::check_in(app, store_path, header::Want::Mount)?;
+    header::check(app, store_path, header::Want::Mount)?;
 
     // ── macOS: Backend selection ──────────────────────────────────────────────
     //
@@ -1327,9 +1306,9 @@ pub fn run_mount(app: &App, opts: &MountOptions) -> Result<(), Box<dyn std::erro
     // replays a write log (`root commit`) prints no such line.
     chunk_store::LOG_SYNCS.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
-    let started = start_in(app, store_path, args, Some(&selected_backend))?;
+    let started = start(app, store_path, args, Some(&selected_backend))?;
     #[cfg(not(target_os = "macos"))]
-    let started = start_in(app, store_path, args, None)?;
+    let started = start(app, store_path, args, None)?;
 
     // ── Mount + startup log ────────────────────────────────────────────────────
 
@@ -1457,10 +1436,11 @@ mod tests {
 
     /// Write a valid seeded store in segment format (new format only).
     fn write_seeded_store_segments(store_dir: &TempDir) {
-        crate::header::create(store_dir.path()).unwrap();
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        crate::header::create(&app, store_dir.path()).unwrap();
         use metadata::wal::create_wal;
         let branch = crate::host::default_branch().unwrap();
-        let (io, log) = crate::content::store_io_on_branch(store_dir.path(), &branch, None, None).unwrap();
+        let (io, log) = crate::open::store_io_on_branch(&app, store_dir.path(), &branch, None, None).unwrap();
         let io = Arc::new(Mutex::new(io));
         let wal = create_wal(WalConfig::PerOp, log).unwrap();
         let mut meta = DictMetadataStore::new(io);
@@ -1501,7 +1481,7 @@ mod tests {
         let mnt = dir.path().join("mnt");
         let cfg = DirtyConfig { budget: 8 << 20, limit: 16 << 20, ..DirtyConfig::default() };
         let opts = MountOptions { store: dir.path().join("no-store"), mountpoint: mnt.clone(), start: StartArgs { noatime: true, dirty: cfg, ..StartArgs::default() }, ..MountOptions::default() };
-        let r = run_mount(&crate::compose::current().unwrap(), &opts);
+        let r = run_mount(&slicefs::App::new(slicefs::Config::default()).unwrap(), &opts);
         let err = r.expect_err("run_mount refuses the dirty values").to_string();
         assert!(!mnt.exists(), "the mount point was not made ({err})");
         assert!(err.contains("16777216") && err.contains("8388608"), "{err}");
@@ -1511,23 +1491,25 @@ mod tests {
     /// plain `load_store` keeps the default.
     #[test]
     fn meta_cache_size_sets_the_node_cache_cap() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let store_dir = tempfile::tempdir().unwrap();
         write_seeded_store_segments(&store_dir);
         let cap = |io: &Arc<Mutex<StoreIo>>| io.lock().unwrap().node_cache().stats().cap;
         {
-            let (_meta, io, _lock) = load_store_with(store_dir.path(), WalConfig::NoWal, None, 1 << 20).unwrap();
+            let (_meta, io, _lock) = load_store_with(&app, store_dir.path(), WalConfig::NoWal, None, 1 << 20).unwrap();
             assert_eq!(cap(&io), 1 << 20);
         }
-        let (_meta, io, _lock) = load_store(store_dir.path(), WalConfig::NoWal, None).unwrap();
+        let (_meta, io, _lock) = load_store(&app, store_dir.path(), WalConfig::NoWal, None).unwrap();
         assert_eq!(cap(&io), NODE_CACHE_BYTES);
     }
 
     #[test]
     fn test_load_store_returns_correct_inode_1() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let store_dir = tempfile::tempdir().unwrap();
         write_seeded_store_segments(&store_dir);
 
-        let (meta, _io, _lock) = load_store(store_dir.path(), WalConfig::NoWal, None).expect("load_store failed");
+        let (meta, _io, _lock) = load_store(&app, store_dir.path(), WalConfig::NoWal, None).expect("load_store failed");
 
         // Inode 1 must exist and be a directory (root)
         let root_meta = meta.get_inode(1).expect("root inode missing");
@@ -1537,10 +1519,11 @@ mod tests {
 
     #[test]
     fn test_load_store_finds_seeded_file() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let store_dir = tempfile::tempdir().unwrap();
         write_seeded_store_segments(&store_dir);
 
-        let (meta, _io, _lock) = load_store(store_dir.path(), WalConfig::NoWal, None).expect("load_store failed");
+        let (meta, _io, _lock) = load_store(&app, store_dir.path(), WalConfig::NoWal, None).expect("load_store failed");
 
         // hello.txt was seeded
         let ino = meta.lookup(1, "hello.txt").expect("hello.txt not found");
@@ -1549,11 +1532,12 @@ mod tests {
 
     #[test]
     fn test_load_store_rejects_legacy_format() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let store_dir = tempfile::tempdir().unwrap();
         // Write a dictionary.bin to simulate legacy format
         std::fs::write(store_dir.path().join("dictionary.bin"), b"").unwrap();
 
-        let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+        let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
         assert!(result.is_err(), "should reject legacy format");
         let msg = result.err().unwrap().to_string();
         assert!(
@@ -1565,9 +1549,10 @@ mod tests {
 
     #[test]
     fn test_load_store_rejects_missing_store() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let store_dir = tempfile::tempdir().unwrap();
         // No dictionary.bin, no segments/ — should fail.
-        let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+        let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
         assert!(result.is_err(), "should fail with missing store");
         let msg = result.err().unwrap().to_string();
         assert!(
@@ -1579,10 +1564,11 @@ mod tests {
 
     #[test]
     fn test_load_store_from_segment_format() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let store_dir = tempfile::tempdir().unwrap();
         write_seeded_store_segments(&store_dir);
 
-        let (meta, _io, _lock) = load_store(store_dir.path(), WalConfig::NoWal, None)
+        let (meta, _io, _lock) = load_store(&app, store_dir.path(), WalConfig::NoWal, None)
             .expect("load_store from segments failed");
 
         // hello.txt was seeded
@@ -1833,6 +1819,7 @@ mod tests {
     /// that knows the flag). Then `gc-tmp/bait` (one byte), as bait for the
     /// cleanup of a writable open.
     fn ro_fixture() -> TempDir {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         for (name, data) in source_files() {
@@ -1843,7 +1830,7 @@ mod tests {
         let store = dir.path().join("store");
         // The header is made once, with the test flag. A store "without" the
         // flag is a store for which this build knows the flag.
-        crate::seed::run_seed_full(&store, &src, None, None, None, &[RO_FLAG_LINE.trim_end().to_string()]).unwrap();
+        crate::seed::run_seed_full(&app, &store, &src, None, None, None, &[RO_FLAG_LINE.trim_end().to_string()]).unwrap();
         std::fs::create_dir_all(store.join("gc-tmp")).unwrap();
         std::fs::write(store.join("gc-tmp").join("bait"), b"x").unwrap();
         dir
@@ -1858,7 +1845,7 @@ mod tests {
 
     /// [`start`] on the services of [`knowing`]: the flag does not count.
     fn start_known(store: &Path, args: &StartArgs) -> Result<Started, Box<dyn std::error::Error>> {
-        start_in(&knowing(), store, args, None)
+        start(&knowing(), store, args, None)
     }
 
     /// The start values of these tests: the commit timer with a short
@@ -1919,10 +1906,11 @@ mod tests {
     /// is seen.
     #[test]
     fn ro_compat_mount_writes_nothing() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let dir = ro_fixture();
         let store = dir.path().join("store");
         let t0 = tree(&store);
-        let s = start(&store, &ro_args(), None).expect("start");
+        let s = start(&app, &store, &ro_args(), None).expect("start");
         assert_eq!(s.access, ro_access(), "the access is read-only, by the test flag");
         assert!(s.config.mount_options.contains(&MountOption::RO), "the mount options have RO");
         // Record now, assert after the tree checks.
@@ -1963,11 +1951,12 @@ mod tests {
     /// changed; `--follow-interval 0` and no value mount as before.
     #[test]
     fn a_ro_compat_store_does_not_follow() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let dir = ro_fixture();
         let store = dir.path().join("store");
         let t0 = tree(&store);
         let args = StartArgs { read_only: true, follow_interval_secs: Some(5), ..ro_args() };
-        let err = match start(&store, &args, None) {
+        let err = match start(&app, &store, &args, None) {
             Ok(s) => {
                 s.stop();
                 panic!("must be refused");
@@ -1977,7 +1966,7 @@ mod tests {
         assert!(err.contains("--follow-interval needs a store that this release can write"), "{err}");
         assert!(tree(&store) == t0, "a refused mount changes nothing");
         for secs in [Some(0), None] {
-            let s = start(&store, &StartArgs { read_only: true, follow_interval_secs: secs, ..ro_args() }, None).expect("start");
+            let s = start(&app, &store, &StartArgs { read_only: true, follow_interval_secs: secs, ..ro_args() }, None).expect("start");
             assert!(s.follower().is_none() && s.fs.following().is_none());
             s.stop();
         }
@@ -1986,16 +1975,18 @@ mod tests {
     /// The head and the registry of the branch of this host, read as a
     /// read-only mount reads them.
     fn branch_state(store: &Path) -> BranchState {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let branch = crate::host::default_branch().unwrap();
-        let (io, commit) = crate::content::store_io_read_branch(store, &branch).unwrap();
+        let (io, commit) = crate::open::store_io_read_branch(&app, store, &branch).unwrap();
         read_branch_state(io.store(), commit.as_ref(), None).unwrap()
     }
 
     /// The requests that the journal of the branch of this host holds above its
     /// last commit (the journal is not open).
     fn journal_requests(store: &Path) -> usize {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let branch = crate::host::default_branch().unwrap();
-        let (_io, commit) = crate::content::store_io_read_branch(store, &branch).unwrap();
+        let (_io, commit) = crate::open::store_io_read_branch(&app, store, &branch).unwrap();
         let from = commit.and_then(|c| c.cover).map_or(0, |(_, lsn)| lsn);
         let dir = storage_engine::DirHome::new(&crate::content::default_local_dir(store)).journal_path(&branch).unwrap();
         let mut n = 0;
@@ -2016,23 +2007,24 @@ mod tests {
     /// runs.
     #[test]
     fn offline_commands_see_a_ro_compat_mount() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let dir = ro_fixture();
         let store = dir.path().join("store");
-        let s = start(&store, &ro_args(), None).expect("start");
+        let s = start(&app, &store, &ro_args(), None).expect("start");
         // A SliceFS that knows the flag: it decides the offline commands.
         let known = knowing();
         let results = [
-            ("gc", crate::gc::gc_report_in(&known, &store, &crate::gc::GcOptions::default()).map(drop).map_err(|e| e.to_string())),
+            ("gc", crate::gc::gc_report(&known, &store, &crate::gc::GcOptions::default()).map(drop).map_err(|e| e.to_string())),
         ];
         for (name, r) in results {
             let err = r.err().unwrap_or_else(|| panic!("{name} is refused while a read-only mount runs"));
             assert!(err.contains("is in use"), "{name}: {err}");
         }
-        assert!(crate::stats::store_stats(&crate::compose::current().unwrap(), &store).unwrap().mounted, "stats shows the read-only mount");
+        assert!(crate::stats::store_stats(&slicefs::App::new(slicefs::Config::default()).unwrap(), &store).unwrap().mounted, "stats shows the read-only mount");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         s.stop();
-        assert!(!crate::stats::store_stats(&crate::compose::current().unwrap(), &store).unwrap().mounted, "not mounted after stop");
-        crate::gc::gc_report_in(&known, &store, &crate::gc::GcOptions::default()).expect("gc runs after the unmount");
+        assert!(!crate::stats::store_stats(&slicefs::App::new(slicefs::Config::default()).unwrap(), &store).unwrap().mounted, "not mounted after stop");
+        crate::gc::gc_report(&known, &store, &crate::gc::GcOptions::default()).expect("gc runs after the unmount");
     }
 
     /// A writable mount is fenced by the lease of its branch, not by a lock of
@@ -2042,12 +2034,13 @@ mod tests {
     /// until the end of `stop`. After `stop`, the branch has no writer.
     #[test]
     fn a_writable_mount_is_fenced_by_its_lease_and_holds_its_mounted_lock_until_stop() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let dir = ro_fixture();
         let store = dir.path().join("store");
         let host = crate::host::default_branch().unwrap();
         let s = start_known(&store, &ro_args()).expect("start");
         assert_eq!(s.access, header::Access::ReadWrite);
-        let writer = |store: &Path| crate::content::ref_map(store).unwrap().list(&[metadata::names::RefKind::Branch]).unwrap().iter().find_map(|i| (i.engine_name == host).then(|| crate::content::ref_map(store).unwrap().writer(i)).flatten());
+        let writer = |store: &Path| crate::open::ref_map(&app, store).unwrap().list(&[metadata::names::RefKind::Branch]).unwrap().iter().find_map(|i| (i.engine_name == host).then(|| crate::open::ref_map(&app, store).unwrap().writer(i)).flatten());
         assert!(writer(&store).is_some(), "the lease names the writer of the branch");
         let err = start_known(&store, &ro_args()).err().expect("a second mount of the branch is refused").to_string();
         assert_eq!(err, crate::lease::busy_text(&host), "{err}");
@@ -2061,7 +2054,7 @@ mod tests {
         assert!(request.exists(), "the refused mount did not clean ctl/");
         std::fs::remove_file(&request).unwrap();
         let t0 = tree(&store);
-        let seed = crate::seed::run_seed_full_in(&knowing(), &store, &dir.path().join("src"), None, None, None, &[]).expect_err("seed is refused");
+        let seed = crate::seed::run_seed_full(&knowing(), &store, &dir.path().join("src"), None, None, None, &[]).expect_err("seed is refused");
         assert!(!seed.to_string().is_empty());
         assert!(tree(&store) == t0, "the refused seed wrote nothing");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
@@ -2132,12 +2125,13 @@ mod tests {
     /// before it takes a lock, and its tree does not change.
     #[test]
     fn ro_compat_refuses_a_temp_mount() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let dir = ro_fixture();
         let store = dir.path().join("store");
         let h = branch_state(&store).head.unwrap().commit;
         let t0 = tree(&store);
         let args = StartArgs { commit: Some(h.to_hex()), temp: true, ..ro_args() };
-        let Err(e) = start(&store, &args, None) else { panic!("a temp mount of a ro_compat store must be refused") };
+        let Err(e) = start(&app, &store, &args, None) else { panic!("a temp mount of a ro_compat store must be refused") };
         assert!(e.to_string().contains("--commit --temp"), "{e}");
         assert!(tree(&store) == t0, "the refused mount wrote nothing");
     }
@@ -2146,10 +2140,11 @@ mod tests {
     /// records to replay (a crash), and writes nothing.
     #[test]
     fn ro_compat_refuses_a_pending_write_log() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let dir = ro_fixture();
         let store = dir.path().join("store");
         {
-            let (meta, io, log) = load_store_in(&knowing(), &store, WalConfig::PerOp, None, NODE_CACHE_BYTES, None, None).unwrap();
+            let (meta, io, log) = load_store_on(&knowing(), &store, WalConfig::PerOp, None, NODE_CACHE_BYTES, None, None).unwrap();
             let fs = SliceFsFilesystem::new(meta, io, Some(store.clone()));
             assert!(matches!(handlers::handle_mkdir(&fs, 1, "d", 0o755, 0, 0, 0), EntryResult::Ok(..)), "mkdir");
             fs.meta().flush_wal().unwrap();
@@ -2160,7 +2155,7 @@ mod tests {
         let n = journal_requests(&store);
         assert!(n >= 1, "the write log has the mkdir record");
         let t0 = tree(&store);
-        let err = start(&store, &ro_args(), None).err().expect("the mount is refused").to_string();
+        let err = start(&app, &store, &ro_args(), None).err().expect("the mount is refused").to_string();
         for part in ["write log", &format!("{n} request(s)"), "test-ro-feature", "r-test"] {
             assert!(err.contains(part), "the message has {part:?}: {err}");
         }
@@ -2172,13 +2167,14 @@ mod tests {
     /// refuse a ro_compat mount.
     #[test]
     fn a_ro_compat_mount_with_an_empty_log_is_not_refused() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let dir = ro_fixture();
         let store = dir.path().join("store");
         let s = start_known(&store, &ro_args()).expect("a normal start");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         s.stop();
         // From here the default services open the store: the flag counts.
-        let s = start(&store, &ro_args(), None).expect("an empty log is not refused");
+        let s = start(&app, &store, &ro_args(), None).expect("an empty log is not refused");
         assert_eq!(s.access, ro_access());
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         s.stop();
@@ -2189,6 +2185,7 @@ mod tests {
     /// is a new branch. Nothing is written.
     #[test]
     fn a_ro_compat_mount_refuses_a_ref_mount() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let dir = ro_fixture();
         let store = dir.path().join("store");
         let s = start_known(&store, &ro_args()).expect("a normal start");
@@ -2200,7 +2197,7 @@ mod tests {
             StartArgs { root: Some("v1".into()), ..ro_args() },
             StartArgs { commit: Some(hash), temp: true, ..ro_args() },
         ] {
-            let err = start(&store, &args, None).err().expect("refused").to_string();
+            let err = start(&app, &store, &args, None).err().expect("refused").to_string();
             assert!(err.contains("needs a store that this release can write"), "{err}");
         }
     }

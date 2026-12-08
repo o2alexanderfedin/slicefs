@@ -42,18 +42,24 @@ const S_IFDIR: u32 = 0o040_000;
 ///
 /// `hash` is `--hash`: the write hash of the new objects (`None`: the
 /// store's recorded hash, blake3-256 for a new store). The chunk profile is
-/// the recorded one (4/8/32 KiB for a new store): see [`run_seed_with`].
-pub fn run_seed(store_path: &Path, source_dir: &Path, hash: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
-    run_seed_with(store_path, source_dir, hash, None)
+/// the recorded one (4/8/32 KiB for a new store): see [`run_seed_with`]. The
+/// opens of the store and the branch of this host come from `app`.
+pub fn run_seed(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, source_dir: &Path, hash: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    run_seed_with(app, store_path, source_dir, hash, None)
 }
-
 
 /// [`run_seed`] with `profile`, the chunk profile of `--chunk-profile`
 /// (`None`: the recorded one, 4/8/32 KiB for a new store). A new store
 /// records it in its first header write; a store with another profile is
 /// refused before anything is written.
-pub fn run_seed_with(store_path: &Path, source_dir: &Path, hash: Option<&str>, profile: Option<ChunkProfile>) -> Result<(), Box<dyn std::error::Error>> {
-    run_seed_with_salt(store_path, source_dir, hash, profile, None)
+pub fn run_seed_with(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
+    store_path: &Path,
+    source_dir: &Path,
+    hash: Option<&str>,
+    profile: Option<ChunkProfile>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_seed_with_salt(app, store_path, source_dir, hash, profile, None)
 }
 
 /// [`run_seed_with`] with `salt`, the boundary salt of `--boundary-salt`
@@ -62,36 +68,21 @@ pub fn run_seed_with(store_path: &Path, source_dir: &Path, hash: Option<&str>, p
 /// store refuses any salt that is not its own (M18) before anything is
 /// written: the salt of a store is fixed when the store is made.
 pub fn run_seed_with_salt(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
     source_dir: &Path,
     hash: Option<&str>,
     profile: Option<ChunkProfile>,
     salt: Option<content::SaltOpt>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    run_seed_full(store_path, source_dir, hash, profile, salt, &[])
+    run_seed_full(app, store_path, source_dir, hash, profile, salt, &[])
 }
 
 /// [`run_seed_with_salt`] with `lines`, the hidden `--format-line` options:
 /// header lines that a new store gets after its own lines (for the scripts that
 /// test unknown feature flags). The whole header is parsed before anything is
 /// written, so a bad line makes no store. An existing store ignores them.
-///
-/// Bridge of Phase 42.1 (plan 08 deletes it): [`run_seed_full_in`] on the
-/// `App` of the default `Config`.
 pub fn run_seed_full(
-    store_path: &Path,
-    source_dir: &Path,
-    hash: Option<&str>,
-    profile: Option<ChunkProfile>,
-    salt: Option<content::SaltOpt>,
-    lines: &[String],
-) -> Result<(), Box<dyn std::error::Error>> {
-    run_seed_full_in(&crate::compose::current()?, store_path, source_dir, hash, profile, salt, lines)
-}
-
-/// [`run_seed_full`] with the services of `app`: the opens of the store and
-/// the branch of this host come from it.
-pub fn run_seed_full_in(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
     source_dir: &Path,
@@ -121,9 +112,9 @@ pub fn run_seed_full_in(
     // then a header that this build may not write (M1, M5, M6w), then a store
     // whose `segments/` holds a segment is refused (M20). A store that has the
     // header and no segment is a seed that a crash stopped: it goes on.
-    if crate::header::read_text_in(app, store_path)?.is_some() && has_branch(app, store_path)? {
-        content::check_seed_options_in(app, store_path, profile, salt)?;
-        crate::header::check_in(app, store_path, crate::header::Want::Write)?;
+    if crate::header::read(app, store_path)?.is_some() && has_branch(app, store_path)? {
+        content::check_seed_options(app, store_path, profile, salt)?;
+        crate::header::check(app, store_path, crate::header::Want::Write)?;
         return Err(msg_store_has_data(store_path).into());
     }
     // Then the store header: a new store gets it durably, as the tag
@@ -131,13 +122,13 @@ pub fn run_seed_full_in(
     // profile of `--chunk-profile`, the salt of `--boundary-salt` and the
     // lines of `--format-line`); a store that this build may not write, or
     // that has another profile or salt, is refused.
-    if let Some(line) = content::check_write_full_in(app, store_path, hash, profile, salt, lines)? {
+    if let Some(line) = content::check_write_full(app, store_path, hash, profile, salt, lines)? {
         println!("{line}");
     }
 
     // The node ID of the header. The flags of the header are not decided
     // here: the lines of `--format-line` are the caller's own.
-    let node_id = crate::header::read_text_in(app, store_path)?
+    let node_id = crate::header::read(app, store_path)?
         .map(|text| crate::header::parse(store_path, &text))
         .transpose()?
         .and_then(|h| h.node())
@@ -191,7 +182,7 @@ pub fn run_seed_full_in(
 fn has_branch(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool> {
     if crate::store_spec::StoreSpec::is_s3(store) {
         let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
-        let engine = crate::store_spec::open_store_in(app, &spec, &OpenMode::bare())?;
+        let engine = crate::store_spec::open_store(app, &spec, &OpenMode::bare())?;
         return Ok(!engine.list_branches("", None, 1).map_err(|e| std::io::Error::other(chunk_store::engine::map_err(e)))?.is_empty());
     }
     match std::fs::read_dir(store.join("branch")) {
@@ -306,8 +297,9 @@ mod tests {
     /// The node store of the seeded store, read on the branch of this host, and
     /// the tree root of its head.
     fn seeded(store: &Path) -> (Arc<Mutex<StoreIo>>, ObjectKey) {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let branch = crate::host::default_branch().unwrap();
-        let (io, commit) = content::store_io_read_branch(store, &branch).expect("the branch opens");
+        let (io, commit) = crate::open::store_io_read_branch(&app, store, &branch).expect("the branch opens");
         let cs = Arc::clone(io.store());
         let head = metadata::commit::read_head(&cs, &commit.expect("seed made a commit")).expect("the head commit reads");
         (Arc::new(Mutex::new(io)), head.root)
@@ -320,10 +312,11 @@ mod tests {
     /// Seed an empty directory — store/pack/ and the branch of this host are made (no dictionary.bin).
     #[test]
     fn test_seed_empty_directory() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
-        run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
+        run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed failed");
 
         let branch = crate::host::default_branch().unwrap();
         assert!(store_dir.path().join("branch").join(branch).is_file(), "the branch of this host must exist after seed");
@@ -343,13 +336,14 @@ mod tests {
     /// the ID, the kind and the name of the branch.
     #[test]
     fn test_seed_commits_a_commit_object_with_the_properties_of_the_branch() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
-        run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
+        run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed failed");
 
         let branch = crate::host::default_branch().unwrap();
-        let (io, commit) = content::store_io_read_branch(store_dir.path(), &branch).unwrap();
+        let (io, commit) = crate::open::store_io_read_branch(&app, store_dir.path(), &branch).unwrap();
         let commit = commit.expect("the branch has a commit");
         assert_eq!(commit.kind, metadata::kinds::K_COMMIT, "the root of the commit is a commit object");
         let head = metadata::commit::read_head(io.store(), &commit).unwrap();
@@ -362,13 +356,14 @@ mod tests {
     /// Seed a directory with one file — content is retrievable via get_node.
     #[test]
     fn test_seed_single_file_content_round_trip() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
         let content = b"hello from SliceFS seed test";
         std::fs::write(source_dir.path().join("hello.txt"), content).unwrap();
 
-        run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
+        run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed failed");
 
         let (io, root) = seeded(store_dir.path());
         let reloaded = DictMetadataStore::load_from_root(io.clone(), &root).expect("load_from_root failed");
@@ -381,7 +376,7 @@ mod tests {
         assert_eq!(manifest.len(), 1, "expected exactly one block in manifest");
 
         // Read the content back from the chunk store.
-        let cs = content::open(store_dir.path()).unwrap();
+        let cs = crate::open::open(&app, store_dir.path()).unwrap();
         let read_back = content::get_all(&cs, &manifest[0]).expect("content read failed");
         assert_eq!(read_back, content.as_slice(), "content mismatch after round-trip");
     }
@@ -389,6 +384,7 @@ mod tests {
     /// Seed a directory with nested subdirectories — all dirs appear after load_from_root.
     #[test]
     fn test_seed_nested_directories() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
@@ -401,7 +397,7 @@ mod tests {
         std::fs::write(source_dir.path().join("top.txt"), b"top level").unwrap();
         std::fs::write(source_dir.path().join("a").join("b").join("deep.txt"), b"deep file").unwrap();
 
-        run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
+        run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed failed");
 
         let (io, root) = seeded(store_dir.path());
         let reloaded = DictMetadataStore::load_from_root(io, &root).unwrap();
@@ -423,13 +419,14 @@ mod tests {
     /// byte-exact, with the correct size.
     #[test]
     fn test_seed_file_larger_than_read_buffer() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
         let data = content::tests::random_bytes(2 * content::READ_BUF + 4321, 9);
         std::fs::write(source_dir.path().join("big.bin"), &data).unwrap();
 
-        run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
+        run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed failed");
 
         let (io, root) = seeded(store_dir.path());
         let reloaded = DictMetadataStore::load_from_root(io, &root).unwrap();
@@ -437,7 +434,7 @@ mod tests {
         let ino = reloaded.lookup(1, "big.bin").unwrap();
         assert_eq!(reloaded.get_inode(ino).unwrap().size, data.len() as u64);
         let manifest = reloaded.get_manifest(ino).unwrap();
-        let cs = content::open(store_dir.path()).unwrap();
+        let cs = crate::open::open(&app, store_dir.path()).unwrap();
         assert_eq!(manifest[0], content::put_all(&cs, &data).unwrap(), "key differs from put_all");
         assert!(content::get_all(&cs, &manifest[0]).unwrap() == data, "content mismatch");
     }
@@ -445,13 +442,14 @@ mod tests {
     /// Seed preserves file metadata — size matches original file size in InodeMeta.
     #[test]
     fn test_seed_preserves_file_size() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
         let content: Vec<u8> = (0u8..200u8).collect();
         std::fs::write(source_dir.path().join("sized.bin"), &content).unwrap();
 
-        run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
+        run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed failed");
 
         let (io, root) = seeded(store_dir.path());
         let reloaded = DictMetadataStore::load_from_root(io, &root).unwrap();

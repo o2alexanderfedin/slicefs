@@ -128,11 +128,12 @@ mod tests {
 
     /// A seeded store with its engine refs.
     fn seeded() -> (tempfile::TempDir, std::path::PathBuf) {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let dir = tempfile::TempDir::new().unwrap();
         let src = dir.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
         let store = dir.path().join("store");
-        crate::seed::run_seed(&store, &src, None).unwrap();
+        crate::seed::run_seed(&app, &store, &src, None).unwrap();
         (dir, store)
     }
 
@@ -142,8 +143,9 @@ mod tests {
 
     #[test]
     fn an_ended_pin_is_deleted_and_a_pin_with_no_end_stays() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let (_dir, store) = seeded();
-        let refs = crate::content::ref_map_for_write(&store).unwrap();
+        let refs = crate::open::ref_map_for_write(&app, &store).unwrap();
         let from = refs.resolve(&crate::host::default_branch().unwrap(), |_| true).unwrap();
         let ended = refs.pin(from.commit_key(), &from, Some("ended"), Some(2_000), fresh(1_000_000, 1)).unwrap();
         let open = refs.pin(from.commit_key(), &from, Some("open"), None, fresh(1_000_000, 2)).unwrap();
@@ -160,8 +162,9 @@ mod tests {
 
     #[test]
     fn a_clock_that_is_behind_the_newest_ref_deletes_nothing() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let (_dir, store) = seeded();
-        let refs = crate::content::ref_map_for_write(&store).unwrap();
+        let refs = crate::open::ref_map_for_write(&app, &store).unwrap();
         let from = refs.resolve(&crate::host::default_branch().unwrap(), |_| true).unwrap();
         let pin = refs.pin(from.commit_key(), &from, None, Some(1), fresh(9_000_000, 4)).unwrap();
         let report = sweep(&refs, 5_000).unwrap();
@@ -173,8 +176,9 @@ mod tests {
 
     #[test]
     fn an_ended_temporary_branch_is_deleted_and_one_that_a_writer_holds_stays() {
+        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
         let (_dir, store) = seeded();
-        let refs = crate::content::ref_map_for_write(&store).unwrap();
+        let refs = crate::open::ref_map_for_write(&app, &store).unwrap();
         let free = refs.create_temp(Some(10), fresh(1_000, 5)).unwrap();
         let held = refs.create_temp(Some(10), fresh(1_000, 6)).unwrap();
         assert_eq!((free.kind, held.kind), (RefKind::Temp, RefKind::Temp));

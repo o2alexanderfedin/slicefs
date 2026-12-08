@@ -9,7 +9,8 @@ mod config_file;
 
 use clap::{CommandFactory, FromArgMatches};
 use slicefs_cli::cli::Cli;
-use slicefs_cli::{compose, store_spec};
+use slicefs::{App, Config};
+use slicefs_cli::store_spec;
 
 fn main() {
     // The allocator first, before any thread starts, for every command:
@@ -27,6 +28,17 @@ fn main() {
     if let Err(why) = store_spec::check_stores(&cli.command.stores(), config.host.local_dir.as_deref(), &config.s3) {
         cmd::fail(json, "", &why, 1);
     }
-    let app = compose::app(config.clone()).unwrap_or_else(|why| cmd::fail(json, "", &why, 1));
+    let app = app(config.clone()).unwrap_or_else(|why| cmd::fail(json, "", &why, 1));
     cmd::run(&app, &config, cli.command, json);
+}
+
+/// The one `App` of `config`: the default services, and the S3 backend in a
+/// build with the feature `s3`.
+fn app(config: Config) -> std::io::Result<App> {
+    #[cfg(feature = "s3")]
+    let s3 = config.s3.clone();
+    let builder = App::builder(config);
+    #[cfg(feature = "s3")]
+    let builder = builder.backend(std::sync::Arc::new(slicefs::backend::S3Backend::new(s3)));
+    builder.build()
 }

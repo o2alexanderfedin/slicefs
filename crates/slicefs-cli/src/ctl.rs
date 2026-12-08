@@ -492,8 +492,8 @@ pub(crate) enum Mode {
 /// does not help when the cause stays. The choice reads the lock result only,
 /// never the text of an error (IN-10).
 pub(crate) fn mode(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path) -> Result<Mode, Box<dyn Error>> {
-    crate::content::require_store_in(app, store)?;
-    header::check_in(app, store, Want::Write)?;
+    crate::content::require_store(app, store)?;
+    header::check(app, store, Want::Write)?;
     match probe(app, store) {
         Server::Live => Ok(Mode::Online),
         // A mount that stops has ended its server already, and it still holds
