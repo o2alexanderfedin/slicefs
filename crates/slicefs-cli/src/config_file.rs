@@ -57,7 +57,32 @@ fn put<T>(b: &mut ConfigBuilder, v: Result<T, String>, f: fn(ConfigBuilder, T) -
 }
 
 /// All the keys (ADR 0002). The order is the order of the user page.
-pub static KEYS: &[Key] = &[];
+pub static KEYS: &[Key] = &[
+    Key { name: "branch", env: "SLICEFS_BRANCH", sub: None, arg: "branch", set: |b, v| put(b, text(v).map(str::to_owned), ConfigBuilder::branch) },
+    Key { name: "local_dir", env: "SLICEFS_LOCAL_DIR", sub: None, arg: "local_dir", set: |b, v| put(b, Ok(PathBuf::from(v)), ConfigBuilder::local_dir) },
+    Key { name: "machine_id_file", env: "SLICEFS_MACHINE_ID_FILE", sub: None, arg: "machine_id_file", set: |b, v| put(b, Ok(PathBuf::from(v)), ConfigBuilder::machine_id_file) },
+    Key { name: "s3.endpoint", env: "SLICEFS_S3_ENDPOINT", sub: None, arg: "s3_endpoint", set: |b, v| put(b, text(v).map(str::to_owned), ConfigBuilder::s3_endpoint) },
+    Key { name: "s3.region", env: "SLICEFS_S3_REGION", sub: None, arg: "s3_region", set: |b, v| put(b, text(v).map(str::to_owned), ConfigBuilder::s3_region) },
+    Key { name: "s3.path_style", env: "SLICEFS_S3_PATH_STYLE", sub: None, arg: "s3_path_style", set: |b, v| put(b, text(v).and_then(parse_bool), ConfigBuilder::s3_path_style) },
+    Key { name: "s3.allow_http", env: "SLICEFS_S3_ALLOW_HTTP", sub: None, arg: "s3_allow_http", set: |b, v| put(b, text(v).and_then(parse_bool), ConfigBuilder::s3_allow_http) },
+    Key { name: "s3.ca_file", env: "SLICEFS_S3_CA_FILE", sub: None, arg: "s3_ca_file", set: |b, v| put(b, Ok(PathBuf::from(v)), ConfigBuilder::s3_ca_file) },
+    Key { name: "mount.noatime", env: "SLICEFS_MOUNT_NOATIME", sub: Some("mount"), arg: "noatime", set: |b, v| put(b, text(v).and_then(parse_bool), ConfigBuilder::mount_noatime) },
+    Key { name: "mount.allow_other", env: "SLICEFS_MOUNT_ALLOW_OTHER", sub: Some("mount"), arg: "allow_other", set: |b, v| put(b, text(v).and_then(parse_bool), ConfigBuilder::mount_allow_other) },
+    Key { name: "mount.wal_strategy", env: "SLICEFS_MOUNT_WAL_STRATEGY", sub: Some("mount"), arg: "wal_strategy", set: |b, v| put(b, text(v).and_then(parse_wal_strategy), ConfigBuilder::mount_wal_strategy) },
+    Key { name: "mount.backend", env: "SLICEFS_MOUNT_BACKEND", sub: Some("mount"), arg: "backend", set: |b, v| put(b, text(v).map(str::to_owned), ConfigBuilder::mount_backend) },
+    Key { name: "mount.commit_interval", env: "SLICEFS_MOUNT_COMMIT_INTERVAL", sub: Some("mount"), arg: "commit_interval", set: |b, v| put(b, text(v).and_then(parse_secs), ConfigBuilder::mount_commit_interval) },
+    Key { name: "mount.gc_interval", env: "SLICEFS_MOUNT_GC_INTERVAL", sub: Some("mount"), arg: "gc_interval", set: |b, v| put(b, text(v).and_then(parse_secs), ConfigBuilder::mount_gc_interval) },
+    Key { name: "mount.compression", env: "SLICEFS_MOUNT_COMPRESSION", sub: Some("mount"), arg: "compression", set: |b, v| put(b, text(v).and_then(parse_compression), ConfigBuilder::mount_compression) },
+    Key { name: "mount.dirty_budget", env: "SLICEFS_MOUNT_DIRTY_BUDGET", sub: Some("mount"), arg: "dirty_budget", set: |b, v| put(b, text(v).and_then(parse_dirty_bytes), ConfigBuilder::mount_dirty_budget) },
+    Key { name: "mount.dirty_limit", env: "SLICEFS_MOUNT_DIRTY_LIMIT", sub: Some("mount"), arg: "dirty_limit", set: |b, v| put(b, text(v).and_then(parse_dirty_bytes), ConfigBuilder::mount_dirty_limit) },
+    Key { name: "mount.dirty_idle", env: "SLICEFS_MOUNT_DIRTY_IDLE", sub: Some("mount"), arg: "dirty_idle", set: |b, v| put(b, text(v).and_then(parse_secs_nonzero), ConfigBuilder::mount_dirty_idle) },
+    Key { name: "mount.dirty_expire", env: "SLICEFS_MOUNT_DIRTY_EXPIRE", sub: Some("mount"), arg: "dirty_expire", set: |b, v| put(b, text(v).and_then(parse_secs_nonzero), ConfigBuilder::mount_dirty_expire) },
+    Key { name: "mount.meta_cache_size", env: "SLICEFS_MOUNT_META_CACHE_SIZE", sub: Some("mount"), arg: "meta_cache_size", set: |b, v| put(b, text(v).and_then(parse_meta_cache_bytes), ConfigBuilder::mount_meta_cache_size) },
+    Key { name: "mount.workers", env: "SLICEFS_MOUNT_WORKERS", sub: Some("mount"), arg: "workers", set: |b, v| put(b, text(v).and_then(parse_workers), ConfigBuilder::mount_workers) },
+    Key { name: "mount.follow_interval", env: "SLICEFS_MOUNT_FOLLOW_INTERVAL", sub: Some("mount"), arg: "follow_interval", set: |b, v| put(b, text(v).and_then(parse_secs), ConfigBuilder::mount_follow_interval) },
+    Key { name: "gc.grace", env: "SLICEFS_GC_GRACE", sub: Some("gc"), arg: "grace", set: |b, v| put(b, text(v).and_then(parse_secs), ConfigBuilder::gc_grace) },
+    Key { name: "gc.name_grace", env: "SLICEFS_GC_NAME_GRACE", sub: Some("gc"), arg: "name_grace", set: |b, v| put(b, text(v).and_then(parse_secs), ConfigBuilder::gc_name_grace) },
+];
 
 /// The key of `name`.
 fn find(name: &str) -> Option<&'static Key> {
@@ -70,8 +95,33 @@ fn find(name: &str) -> Option<&'static Key> {
 /// reason; it never repeats an S3 endpoint with user info. A variable with an
 /// empty value is no value. Other `SLICEFS_*` variables are not read.
 pub fn load(matches: &ArgMatches, cli: &Cli, env: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Config, String> {
-    let _ = (matches, &cli.config, env.into_iter().count());
-    let b = Config::builder();
+    let mut b = Config::builder();
+    if let Some(path) = &cli.config {
+        for (name, value) in read_file(path)? {
+            let in_file = |why: String| format!("the config file {}: {why}", path.display());
+            let key = find(&name).ok_or_else(|| in_file(format!("unknown key {name}")))?;
+            (key.set)(&mut b, OsStr::new(&value)).map_err(|why| in_file(format!("the key {name}: {why}")))?;
+        }
+    }
+    let vars: HashMap<OsString, OsString> = env.into_iter().filter(|(name, _)| KEYS.iter().any(|k| name == k.env)).collect();
+    for key in KEYS {
+        if let Some(value) = vars.get(OsStr::new(key.env)).filter(|v| !v.is_empty()) {
+            (key.set)(&mut b, value).map_err(|why| format!("the variable {}: {why}", key.env))?;
+        }
+    }
+    for key in KEYS {
+        let level = match key.sub {
+            None => Some(matches),
+            Some(sub) => matches.subcommand_matches(sub),
+        };
+        let Some(m) = level else { continue };
+        if m.value_source(key.arg) != Some(ValueSource::CommandLine) {
+            continue;
+        }
+        if let Some(value) = m.get_raw(key.arg).and_then(|mut values| values.next()) {
+            (key.set)(&mut b, value).map_err(|why| format!("the option of the key {}: {why}", key.name))?;
+        }
+    }
     b.build().map_err(|e| e.to_string())
 }
 
