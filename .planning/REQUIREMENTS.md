@@ -64,13 +64,13 @@
 
 Phase 42.1, owner decisions 2026-12-07. Design: `docs/design/adr/0002-composition-root.md`.
 
-- [x] **DI-01**: ADR `docs/design/adr/0002-composition-root.md` names the `Config`, `App` and factory types, the TOML keys and the precedence (flag > env > file > default).
-- [x] **DI-02**: One `Config` (data only, no IO) is built once in `main` from clap, env and the TOML file; `slicefs --config f.toml mount ...` works; a flag overrides the same key of the file; a bad key or value is an error that names the key.
-- [x] **DI-03**: One `App` owns `HostIds`, the lease home inputs, the S3 client cache, the clock, the hasher list and `Tuning`; exactly one function builds an engine `Store`; a grep finds `lease_home =` only in that function.
-- [x] **DI-04**: `host::select`, `store_spec::select`, the global `HANDLES` (`store_spec.rs`) and `KNOWN` (`header.rs`) are deleted; `mount::run_mount` takes a typed options struct.
-- [x] **DI-05**: A public crate `slicefs` (not `slicefs-cli`) exports `Config::builder()` and `App::new`/`App::builder()` that take a user clock, store backend and `Tuning`; a doc example and an integration test open a store and commit with library calls only; the CLI calls the same API.
-- [x] **DI-06**: SOLID holds and is checked in the ADR and in the review of each PR: `Config` does no IO, a new backend/clock/hasher is a new trait impl, each backend passes the conformance suite and each clock a shared test set, commands take small traits, only the composition root names concrete types.
-- [x] **DI-07**: Unit tests cover TOML parsing and precedence; at least one lease or GC test uses an `App` with a virtual clock in place of `LeaseTimes`/env; each wiring PR passes `cargo test --workspace`, clippy `-D warnings`, PR CI and a crash run (mode both, 50 rounds); no file format change.
+- [ ] **DI-01**: ADR `docs/design/adr/0002-composition-root.md` names the `Config`, `App` and factory types, the TOML keys and the precedence (flag > env > file > default).
+- [ ] **DI-02**: One `Config` (data only, no IO) is built once in `main` from clap, env and the TOML file; `slicefs --config f.toml mount ...` works; a flag overrides the same key of the file; a bad key or value is an error that names the key.
+- [ ] **DI-03**: One `App` owns `HostIds`, the lease home inputs, the S3 client cache, the clock, the hasher list and `Tuning`; exactly one function builds an engine `Store`; a grep finds `lease_home =` only in that function.
+- [ ] **DI-04**: `host::select`, `store_spec::select`, the global `HANDLES` (`store_spec.rs`) and `KNOWN` (`header.rs`) are deleted; `mount::run_mount` takes a typed options struct.
+- [ ] **DI-05**: A public crate `slicefs` (not `slicefs-cli`) exports `Config::builder()` and `App::new`/`App::builder()` that take a user clock, store backend and `Tuning`; a doc example and an integration test open a store and commit with library calls only; the CLI calls the same API.
+- [ ] **DI-06**: SOLID holds and is checked in the ADR and in the review of each PR: `Config` does no IO, a new backend/clock/hasher is a new trait impl, each backend passes the conformance suite and each clock a shared test set, commands take small traits, only the composition root names concrete types.
+- [ ] **DI-07**: Unit tests cover TOML parsing and precedence; at least one lease or GC test uses an `App` with a virtual clock in place of `LeaseTimes`/env; each wiring PR passes `cargo test --workspace`, clippy `-D warnings`, PR CI and a crash run (mode both, 50 rounds); no file format change.
 
 ### Quality and close-out (QUAL)
 
@@ -131,13 +131,13 @@ Phase 42.1, owner decisions 2026-12-07. Design: `docs/design/adr/0002-compositio
 | S3-02 | Phase 42 | Complete |
 | S3-03 | Phase 42 | Complete |
 | S3-04 | Phase 42 | Complete |
-| DI-01 | Phase 42.1 | Complete |
-| DI-02 | Phase 42.1 | Complete |
-| DI-03 | Phase 42.1 | Complete |
-| DI-04 | Phase 42.1 | Complete |
-| DI-05 | Phase 42.1 | Complete |
-| DI-06 | Phase 42.1 | Complete |
-| DI-07 | Phase 42.1 | Complete |
+| DI-01 | Phase 42.1 | Pending |
+| DI-02 | Phase 42.1 | Pending |
+| DI-03 | Phase 42.1 | Pending |
+| DI-04 | Phase 42.1 | Pending |
+| DI-05 | Phase 42.1 | Pending |
+| DI-06 | Phase 42.1 | Pending |
+| DI-07 | Phase 42.1 | Pending |
 | QUAL-01 | Phase 43 | Pending |
 | QUAL-02 | Phase 43 | Pending |
 | QUAL-03 | Phase 43 | Pending |
@@ -154,4 +154,4 @@ INT-06 and INT-07 are mapped to Phase 41, where the engine lands. The same rules
 
 ---
 *Requirements defined: 2026-12-02*
-*Last updated: 2026-12-08 after Phase 42.1 was verified (DI-01 to DI-07 complete; 42.1-VERIFICATION.md passed)*
+*Last updated: 2026-12-07 after Phase 42.1 was planned (DI-01 to DI-07 added; 40 of 40 requirements mapped)*

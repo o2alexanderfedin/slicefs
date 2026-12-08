@@ -237,7 +237,7 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
 - [ ] **Phase 40: Bench, score and ADR** - 3 designs x 3 backends scored with the frozen rule, NVMe facts re-checked, one ADR, a review of each prototype, the losers archived as tags
 - [x] **Phase 41: Mount SliceFS on the new store** - chunk store, head, segments, FORMAT and mount lock on `storage-engine`, local disk and S3 emulators, one branch per machine, other machines read-only (completed 2026-12-07)
 - [x] **Phase 42: Reference S3 backend** - an optional `aws-sdk-s3` crate that passes the conformance suite against the emulator, with streamed parts and the engine collector as GC (completed 2026-12-07)
-- [x] **Phase 42.1: Composition root: DI/IoC wiring in main** - library API configured in code (builder), one `Config` (code, flags, env, TOML file), one `App`, one store-open factory, no global select state; the CLI is a thin user of the library (completed 2026-12-08)
+- [ ] **Phase 42.1: Composition root: DI/IoC wiring in main** - library API configured in code (builder), one `Config` (code, flags, env, TOML file), one `App`, one store-open factory, no global select state; the CLI is a thin user of the library
 - [ ] **Phase 43: Cleanup, docs and close-out** - dead traits and `cas-local` deleted, no `std::fs` storage call outside the local backend, no bench loss, `docs/design/storage-backends.md` and the matching design docs
 
 ### Phase 37: Baseline and pre-registration
@@ -480,29 +480,29 @@ Plans:
    - I: commands and library users depend on small traits (for example a clock, a lease home, a store opener), not on all of `App`.
    - D: commands, the mount and the collector depend on those traits; only the composition root (`main` or the library user) names concrete types.
 7. Tests: unit tests for TOML parsing and precedence; at least one lease or GC test moves from `lease::Times::apply`/env to an `App` with a virtual clock. `cargo test --workspace`, clippy `-D warnings`, PR CI and a crash run (both modes, 50 rounds) pass on each PR that changes the wiring. No file format changes.
-**Plans:** 9/9 plans complete (design: `docs/design/adr/0002-composition-root.md`; verified: `42.1-VERIFICATION.md` passed)
+**Plans:** 0/9 plans executed (design: `docs/design/adr/0002-composition-root.md`)
 
 Plans:
 **Wave 1**
-- [x] 42.1-01-PLAN.md — tracer: crate `slicefs` (Config + builder, App + builder, Location, Backend, OpenMode, the one store factory), `stats` on `&App`, library commit test
+- [ ] 42.1-01-PLAN.md — tracer: crate `slicefs` (Config + builder, App + builder, Location, Backend, OpenMode, the one store factory), `stats` on `&App`, library commit test
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [x] 42.1-02-PLAN.md — every open of `content.rs` through the factory (`open.rs`); `lease_home =` in one place
-- [x] 42.1-03-PLAN.md — CLI adapter: `--config FILE`, `SLICEFS_*` variables, precedence flag > env > file > default; dispatch to `src/cmd/`
+- [ ] 42.1-02-PLAN.md — every open of `content.rs` through the factory (`open.rs`); `lease_home =` in one place
+- [ ] 42.1-03-PLAN.md — CLI adapter: `--config FILE`, `SLICEFS_*` variables, precedence flag > env > file > default; dispatch to `src/cmd/`
 
 **Wave 3** *(blocked on Wave 2 completion; 42.1-04 also on the merge of PR #363)*
-- [x] 42.1-04-PLAN.md — `gc`, `seed`, `rehash`, `scrub` and the collector on `&App`; a GC test with a virtual clock
-- [x] 42.1-05-PLAN.md — `root` and `pin` on `&App`, typed library functions (no clap types in the library)
-- [x] 42.1-06-PLAN.md — `run_mount(app, &MountOptions)`; the mount path on `&App`; no `SLICEFS_TEST_PANIC_CREATE`
+- [ ] 42.1-04-PLAN.md — `gc`, `seed`, `rehash`, `scrub` and the collector on `&App`; a GC test with a virtual clock
+- [ ] 42.1-05-PLAN.md — `root` and `pin` on `&App`, typed library functions (no clap types in the library)
+- [ ] 42.1-06-PLAN.md — `run_mount(app, &MountOptions)`; the mount path on `&App`; no `SLICEFS_TEST_PANIC_CREATE`
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [x] 42.1-07-PLAN.md — delete `host::select`, `store_spec::select`, `selected_*`, `HANDLES`, `KNOWN`; header on the opener
+- [ ] 42.1-07-PLAN.md — delete `host::select`, `store_spec::select`, `selected_*`, `HANDLES`, `KNOWN`; header on the opener
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [x] 42.1-08-PLAN.md — delete the bridge `compose::current()` and the `LeaseSetup` side doors; tests build an `App`
+- [ ] 42.1-08-PLAN.md — delete the bridge `compose::current()` and the `LeaseSetup` side doors; tests build an `App`
 
 **Wave 6** *(blocked on Wave 5 completion; no open PR may change `crates/slicefs-cli/src`)*
-- [x] 42.1-09-PLAN.md — move the library modules into `slicefs`; thin CLI; framework example; design page
+- [ ] 42.1-09-PLAN.md — move the library modules into `slicefs`; thin CLI; framework example; design page
 
 ### Phase 43: Cleanup, docs and close-out
 
@@ -539,5 +539,5 @@ Plans:
 | 40. Bench, score and ADR | 0/TBD | Not started | - |
 | 41. Mount SliceFS on the new store | 35/35 | Complete    | 2026-12-07 |
 | 42. Reference S3 backend | 2/2 | Complete    | 2026-12-07 |
-| 42.1. Composition root: DI/IoC wiring in main | 9/9 | Complete    | 2026-12-08 |
+| 42.1. Composition root: DI/IoC wiring in main | 0/9 | Planned | - |
 | 43. Cleanup, docs and close-out | 0/TBD | Not started | - |
