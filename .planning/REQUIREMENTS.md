@@ -75,7 +75,7 @@ Phase 42.1, owner decisions 2026-12-07. Design: `docs/design/adr/0002-compositio
 ### Quality and close-out (QUAL)
 
 - [ ] **QUAL-01**: `cargo test --workspace` passes and clippy is clean at each merge.
-- [ ] **QUAL-02**: The local bench shows no loss against the BASE-01 baseline beyond the pre-registered tolerance.
+- ~~**QUAL-02**: The local bench shows no loss against the BASE-01 baseline beyond the pre-registered tolerance.~~ **Dropped from v2.5** (owner decision, 2026-12-08). The Phase 37 baseline could not be measured on a quiet machine, so there is no baseline to compare with. The baseline is not run again. Speed checks can come back in a later milestone.
 - [ ] **QUAL-03**: Workspace line coverage stays at or above 95.00% at each merge.
 - [ ] **QUAL-04**: The dead `BlockStore`/`DedupIndex` traits and the `cas-local` crate are deleted; outside the local backend, local scratch and tests, a grep finds no `std::fs` storage call.
 - [ ] **QUAL-05**: `docs/design/storage-backends.md` describes the traits, the backends and the NVMe 2.0 path; `store-format.md`, `write-log.md` and `chunk-store.md` match the code.
@@ -139,7 +139,7 @@ Phase 42.1, owner decisions 2026-12-07. Design: `docs/design/adr/0002-compositio
 | DI-06 | Phase 42.1 | Complete |
 | DI-07 | Phase 42.1 | Complete |
 | QUAL-01 | Phase 43 | Pending |
-| QUAL-02 | Phase 43 | Pending |
+| QUAL-02 | — | Dropped |
 | QUAL-03 | Phase 43 | Pending |
 | QUAL-04 | Phase 43 | Pending |
 | QUAL-05 | Phase 43 | Pending |
@@ -149,9 +149,10 @@ INT-06 and INT-07 are mapped to Phase 41, where the engine lands. The same rules
 
 **Coverage:**
 - v2.5 requirements: 40 total
-- Mapped to phases: 40
+- Mapped to phases: 39
+- Dropped: 1 (QUAL-02, owner decision 2026-12-08)
 - Unmapped: 0
 
 ---
 *Requirements defined: 2026-12-02*
-*Last updated: 2026-12-08 after Phase 42.1 was verified (DI-01 to DI-07 complete; 42.1-VERIFICATION.md passed after gap-closure plan 42.1-10)*
+*Last updated: 2026-12-08: QUAL-02 dropped from v2.5 (owner decision; no quiet-machine baseline); Phase 43 planned*
