@@ -20,6 +20,7 @@ key-files:
     - .planning/REQUIREMENTS.md
     - .planning/ROADMAP.md
     - .planning/STATE.md
+    - .planning/state.json
     - .planning/phases/42-reference-s3-backend/42-CONTEXT.md
     - docs/design/storage-backends.md
 key-decisions:
@@ -34,7 +35,7 @@ actuals:
   tasks: 3
   commits: 2
 plan_head_before: 1b8fb21836a05bbf766b8014e39ef821174ab91a
-plan_head_after: PLAN_HEAD_AFTER
+plan_head_after: 9397b36598d9ccb27f04e7455c665528b25b85e4
 ---
 
 # Phase 42 Plan 02: S3 runs of the current code and the Phase 42 evidence Summary
@@ -73,3 +74,15 @@ Run 47951775500 of `storage-s3.yml` on develop `1b8fb218` and two runs by hand o
 ## Known Stubs
 
 None.
+
+## Commits
+
+- `ccbbaea9` docs(42-02): new words of S3-04: the engine collector protocol
+- `9397b365` docs(42-02): Phase 42 evidence: S3 run 47951775500 and runs by hand
+- The last commit of the branch closes the phase (REQUIREMENTS, ROADMAP, STATE). It is not in `commits: 2` above (measured before it, from `plan_head_before`).
+
+## Self-Check: PASSED
+
+- `42-VERIFICATION.md` and `42-02-SUMMARY.md` exist.
+- Commits `ccbbaea9` and `9397b365` are on the branch.
+- `grep -c 47736929281 42-VERIFICATION.md` prints 3; `grep -c "S3-0[1-4]" 42-VERIFICATION.md` prints 6.

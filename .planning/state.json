@@ -31,7 +31,12 @@
     {
       "number": "42",
       "name": "Reference S3 backend",
-      "status": "pending"
+      "status": "complete"
+    },
+    {
+      "number": "42.1",
+      "name": "Composition root: DI/IoC wiring in main",
+      "status": "in_progress"
     },
     {
       "number": "43",
@@ -42,7 +47,7 @@
   "next": {
     "command": "/gsd-progress --next",
     "label": "Advance to the next step",
-    "reason": "Phase 6 of 8 · 14% · executing"
+    "reason": "Phase 1 of 8 · 25% · executing"
   },
-  "updated_at": "2026-12-07T22:25:56.142Z"
+  "updated_at": "2026-12-08T00:37:49.380Z"
 }

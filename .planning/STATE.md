@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v2.5
 milestone_name: Storage backends
-current_phase: 42
-current_phase_name: Reference S3 backend
+current_phase: "42.1"
+current_phase_name: "Composition root: DI/IoC wiring in main"
 status: executing
-stopped_at: Phase 41 complete, next is Phase 42 (Reference S3 backend)
-last_updated: "2026-12-07T22:25:56.841Z"
+stopped_at: Phase 42 complete, next is Phase 42.1 (Composition root)
+last_updated: "2026-12-08T00:38:26.049Z"
 last_activity: 2026-12-07
-last_activity_desc: Phase 41 complete (verification passed, 20/20); next is Phase 42
-state_head: e3aa874accc1927d3a85f2f75f5c43bfae411dde
+last_activity_desc: Phase 42 complete (42-VERIFICATION.md passed, S3-01 to S3-04); next is Phase 42.1
+state_head: 9397b36598d9ccb27f04e7455c665528b25b85e4
 progress:
   total_phases: 8
-  completed_phases: 1
-  total_plans: 52
-  completed_plans: 47
-  percent: 13
+  completed_phases: 2
+  total_plans: 61
+  completed_plans: 48
+  percent: 25
 ---
 
 # Project State
@@ -25,21 +25,23 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-02)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 37 — Baseline and pre-registration
+**Current focus:** Phase 42.1 — Composition root: DI/IoC wiring in main
 
 ## Current Position
 
-Phase: 42 — Reference S3 backend
-Plan: not planned yet
-Status: Ready to plan
-Last activity: 2026-12-07 — Phase 41 complete (41-VERIFICATION.md passed, 20/20); next is Phase 42 (Reference S3 backend)
+Phase: 42.1 — Composition root: DI/IoC wiring in main
+Plan: 1 of 9 (42.1-01)
+Status: Ready to execute
+Last activity: 2026-12-07 — Phase 42 complete (42-VERIFICATION.md passed: S3 run 47951775500 and runs by hand at develop 1b8fb218); next is Phase 42.1
+
+Pending to the owner's release (not a blocker): the first push run of storage-s3.yml on main after the release merge (S3-02, "on main"). Add its run id to 42-VERIFICATION.md.
 
 Open before Phase 38 can close: the create race (LAB-06), 1 GiB tests and full-size runs. NOT RUN, long tests are postponed by the owner.
 Open before Phase 39 can close: full S3 suite, 1 GiB and full-size runs. The last fix round is done; quick results are in 39-FIX2-RESULTS.md. The owner asked for a quick speed run before the freeze: 39-QUICK-SPEED.md, not used in the score.
 Owner decision 2026-12-03: design C now (docs/design/adr/0001-storage-design-c.md). This replaces the scored comparison (DEC-01) and the freeze (37-09). The baseline is still needed for QUAL-02.
 Open before Phase 37 can close: the rest of the baseline queue, 37-08, the freeze by the owner (37-09), 37-10.
 
-Progress: [█░░░░░░░░░] 13% (1 of 7 phases)
+Progress: [███░░░░░░░] 25% (2 of 8 phases)
 
 
 ## Performance Metrics
@@ -94,6 +96,7 @@ Progress: [█░░░░░░░░░] 13% (1 of 7 phases)
 | Phase 37 P05 | 15 min | 2 tasks | 5 files |
 | Phase 37 P07 | 30min | 2 tasks | 1 files |
 | Phase 37 P06 | not measured | 3 tasks | 3 files |
+| Phase 42 P02 | 45 min | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -168,6 +171,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 37]: Baseline Boost workload is the full run (tar and tree, skip_tree=0): the full pilot took 242 s wall, under the 1200 s limit
 - [Phase 37]: 37-07: PREREG.md is a draft with open items for the freeze review in its Status section; BASE-03 stays open until the freeze (37-09)
 - [Phase 37]: 37-06: owner accepted the loaded host (answer: Accept loaded host); baseline runs use --accept-loaded, no re-runs, queue about 8.9 h; BASELINE.md records the loaded host
+- [Phase 42]: S3-04 has new words (owner 2026-12-07): GC on S3 uses the engine collector protocol (condemn, wait for each writer lease, wait grace, delete); the run of storage-s3.yml on main is pending to the release merge, not a blocker
 
 ### Pending Todos
 
@@ -240,10 +244,10 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-03T07:09:09.961Z
-Stopped at: Phase 41 complete; next is Phase 42 (Reference S3 backend)
+Stopped at: Phase 42 complete; next is Phase 42.1 (Composition root)
 Resume file: None
 
 ## Operator Next Steps
 
 
-- Plan Phase 37 with /gsd-plan-phase 37 (or /gsd-discuss-phase 37 first)
+- Execute Phase 42.1 with /gsd-execute-phase 42.1 (9 plans, wave 1 is 42.1-01)
