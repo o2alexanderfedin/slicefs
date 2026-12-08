@@ -147,7 +147,7 @@ pub(crate) struct Prepared {
 /// belongs to another user than the user of the mount, refuses the mount (the
 /// spool is private: review WR-03). The open of a lock file follows no symlink.
 /// The folder is the `ctl/` folder of `places` for the store (the folder that
-/// [`send`] and [`mount_live`] find); [`start_server`] serves the same one.
+/// [`send`] and [`mount_live_in`] find); [`start_server`] serves the same one.
 pub(crate) fn prepare(places: &impl HostPlaces, store: &Path) -> Result<Prepared, Box<dyn Error>> {
     let dir = ctl_dir_in(places, store)?;
     // A live mount of this store on this machine: refuse before the cleanup
@@ -219,7 +219,7 @@ fn take_lock(dir: &Path, name: &str, store: &Path) -> Result<Option<header::Floc
 }
 
 /// Refuse when a mount of `store` on this machine holds `mounted.lock` of
-/// the `ctl/` folder `dir` ([`mount_live`]). The engine lease fences only the
+/// the `ctl/` folder `dir` ([`mount_live_in`]). The engine lease fences only the
 /// writers of one branch, so this host-local lock is what keeps a second mount
 /// of another branch off the store on this machine. [`prepare`] looks before it
 /// cleans `ctl/`.

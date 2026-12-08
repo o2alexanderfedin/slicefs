@@ -1038,7 +1038,7 @@ pub fn only_engine_leftovers_in(app: &impl StoreOpener, store: &Path) -> std::io
 /// read-only mount of a store that this release can only read, and the source
 /// of `rehash`. It fences no writer: a writer has the lease of its branch, and
 /// the engine collector respects the lease. `slicefs gc` and the collector
-/// thread of a mount look for this mark ([`refuse_beside_readers`]) and run no
+/// thread of a mount look for this mark ([`refuse_beside_readers_in`]) and run no
 /// round beside it.
 /// The lock is on the directory and not on FORMAT, because a header
 /// rewrite replaces the FORMAT file. A file system with no `flock` gives no

@@ -11,7 +11,7 @@
 //! (see [`crate::collector`]). The steps:
 //!
 //! 1. Check that the store exists and that its header allows a write. Refuse
-//!    when a reader that holds nothing runs ([`crate::header::refuse_beside_readers`]).
+//!    when a reader that holds nothing runs ([`crate::header::refuse_beside_readers_in`]).
 //! 2. Run the expiry pass (PIN-02): delete each pin and each temporary branch
 //!    whose `expires` time has passed (by name; the engine leaves a
 //!    tombstone). End the lease of each branch whose writer is dead on this
