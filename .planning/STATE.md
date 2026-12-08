@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v2.5
 milestone_name: Storage backends
-current_phase: "42.1"
-current_phase_name: "Composition root: DI/IoC wiring in main"
-status: executing
-stopped_at: Phase 42 complete, next is Phase 42.1 (Composition root)
-last_updated: "2026-12-08T00:38:26.049Z"
-last_activity: 2026-12-07
-last_activity_desc: Phase 42 complete (42-VERIFICATION.md passed, S3-01 to S3-04); next is Phase 42.1
+current_phase: "43"
+current_phase_name: "Cleanup, docs and close-out"
+status: planning
+stopped_at: Phase 42.1 complete, next is Phase 43 (Cleanup, docs and close-out)
+last_updated: "2026-12-08T07:30:00.000Z"
+last_activity: 2026-12-08
+last_activity_desc: Phase 42.1 complete (42.1-VERIFICATION.md passed, DI-01 to DI-07); next is Phase 43
 state_head: 9397b36598d9ccb27f04e7455c665528b25b85e4
 progress:
   total_phases: 8
-  completed_phases: 2
+  completed_phases: 3
   total_plans: 61
-  completed_plans: 48
-  percent: 25
+  completed_plans: 57
+  percent: 38
 ---
 
 # Project State
@@ -25,14 +25,16 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-02)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 42.1 — Composition root: DI/IoC wiring in main
+**Current focus:** Phase 43 — Cleanup, docs and close-out
 
 ## Current Position
 
-Phase: 42.1 — Composition root: DI/IoC wiring in main
-Plan: 1 of 9 (42.1-01)
-Status: Ready to execute
-Last activity: 2026-12-07 — Phase 42 complete (42-VERIFICATION.md passed: S3 run 47951775500 and runs by hand at develop 1b8fb218); next is Phase 42.1
+Phase: 43 — Cleanup, docs and close-out
+Plan: not planned yet (0 of TBD)
+Status: Ready to plan
+Last activity: 2026-12-08 — Phase 42.1 complete (42.1-VERIFICATION.md passed at develop 8dc73b72; 9 of 9 plans, PRs #367 #369 #370 #371 #372 #373 #374 #375 #377); next is Phase 43
+
+Follow-ups from Phase 42.1 (not gaps; see 42.1-VERIFICATION.md): issue #376 (one test fails only in coverage mode), issue #332 (timed lease tests fail under load), `scripts/storage-inventory.sh` exit 1 (stale names, the same before 42.1-09), and the Phase 43 docs must say that the mount path takes `&App`, not only small traits.
 
 Pending to the owner's release (not a blocker): the first push run of storage-s3.yml on main after the release merge (S3-02, "on main"). Add its run id to 42-VERIFICATION.md.
 
@@ -41,7 +43,7 @@ Open before Phase 39 can close: full S3 suite, 1 GiB and full-size runs. The las
 Owner decision 2026-12-03: design C now (docs/design/adr/0001-storage-design-c.md). This replaces the scored comparison (DEC-01) and the freeze (37-09). The baseline is still needed for QUAL-02.
 Open before Phase 37 can close: the rest of the baseline queue, 37-08, the freeze by the owner (37-09), 37-10.
 
-Progress: [███░░░░░░░] 25% (2 of 8 phases)
+Progress: [████░░░░░░] 38% (3 of 8 phases)
 
 
 ## Performance Metrics
@@ -243,11 +245,11 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T07:09:09.961Z
-Stopped at: Phase 42 complete; next is Phase 42.1 (Composition root)
+Last session: 2026-12-08T07:30:00.000Z
+Stopped at: Phase 42.1 complete; next is Phase 43 (Cleanup, docs and close-out)
 Resume file: None
 
 ## Operator Next Steps
 
 
-- Execute Phase 42.1 with /gsd-execute-phase 42.1 (9 plans, wave 1 is 42.1-01)
+- Plan Phase 43 with /gsd-plan-phase 43 (Cleanup, docs and close-out)
