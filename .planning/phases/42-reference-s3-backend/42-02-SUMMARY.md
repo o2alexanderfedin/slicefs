@@ -65,7 +65,8 @@ Run 47951775500 of `storage-s3.yml` on develop `1b8fb218` and two runs by hand o
 2. **[Orchestrator] Planning files changed.** Plan rule 1 forbids changes to STATE.md, ROADMAP.md and REQUIREMENTS.md. The orchestrator asked for the reword, the requirement marks and the phase close. So these files changed.
 3. **[Orchestrator] S3-02 is Complete before the run on main.** The plan said that S3-02 stays Pending until the run on `main` is green. The owner said to record that run as pending to the release, not as a blocker. So S3-01 to S3-04 are Complete, and `42-VERIFICATION.md` keeps the step for the run on `main`.
 4. **[Orchestrator] Branch name and no merge.** The branch is `docs/42-02-verify` (the plan said `docs/42-02-verification`). The PR is not merged. The per-agent branch check of the commit protocol does not accept this name; only the check for a protected branch ran.
-5. **The two hand runs were one call.** `emulator.sh test versitygw rustfs` runs both servers one after the other, with a timeout of 3600 s, in the background. The plan named two calls.
+5. **[Rule 1] `phase complete 42` chose Phase 37 as the next phase.** The tool takes the first open phase in ROADMAP order (Phase 37 is still open). STATE.md (frontmatter, Current focus, Current Position, Session, Operator Next Steps) and the `next.reason` of `state.json` were set by hand to Phase 42.1. `state load` now reports `current_phase: "42.1"`. A later tool run can set Phase 37 again; check STATE.md after the next `phase complete` or `state` command.
+6. **The two hand runs were one call.** `emulator.sh test versitygw rustfs` runs both servers one after the other, with a timeout of 3600 s, in the background. The plan named two calls.
 
 ## Deferred Issues
 
