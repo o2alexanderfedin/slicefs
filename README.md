@@ -54,8 +54,7 @@ Windows is not supported yet.
 ```
 .
 ├── crates/
-│   ├── slicefs-traits/        # Trait contracts (metadata, ContentHasher, Chunker, BlockStore, DedupIndex) + ObjectKey
-│   ├── cas-local/             # Reference/test impls of the CAS traits (Blake3 hasher, fixed chunker, stores) — not used by the binary
+│   ├── slicefs-traits/        # The metadata traits (MetadataStore, MetaError, InodeMeta, DirEntry) and ObjectKey
 │   ├── chunk-store/           # FastCDC + BLAKE3 objects in pack files: index, zstd, crash scan, GC
 │   ├── prolly/                # Prolly trees of the metadata maps: node format, boundary rule, cursor, builder
 │   ├── metadata/              # Inodes, directories, manifests, xattrs, WAL, segments, commits, refs on engine names, GC mark
