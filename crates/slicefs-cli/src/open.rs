@@ -8,9 +8,9 @@
 //! by hand, so a new open cannot forget the lease home or set it in another
 //! folder than the journal.
 //!
-//! The functions of `crate::content` with the same names are the bridge of
-//! Phase 42.1: they give the `App` of [`crate::compose::current`] (or of
-//! [`crate::compose::current_with`] for a `LeaseSetup`) to these functions.
+//! The functions of `crate::content` with the same names are wrappers of the
+//! bridge of Phase 42.1 (module `crate::compose`) for the tests: they give the
+//! `App` of the default `Config` to these functions. Plan 08 deletes them.
 
 use std::io;
 use std::path::Path;
@@ -68,7 +68,7 @@ fn front_options(hasher: &'static dyn ObjectHasher, header: Option<&Header>, rea
 }
 
 /// Removes the temp files of a crashed rehash into `store` (see
-/// [`crate::content::rehash_tmp_dir`]), in the folder of `app`.
+/// [`crate::content::rehash_tmp_dir_in`]), in the folder of `app`.
 fn remove_rehash_tmp(app: &impl HostPlaces, at: &Location, store: &Path) -> io::Result<()> {
     match std::fs::remove_dir_all(crate::content::rehash_tmp_dir_in(store, &app.journal_dir(at, None))) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -128,7 +128,7 @@ fn open_parsed(
 
 /// Open the new store of a rehash copy to write (`slicefs rehash SRC DST`),
 /// on the branch `branch` (its journal is in `local`, else in the journal
-/// folder of `app`). The header is the one of [`header::check_copy_target`],
+/// folder of `app`). The header is the one of [`header::check_copy_target_in`],
 /// which does not refuse a copy that is not done. New objects use the write
 /// hash and the chunk profile of that header. The branch is opened first (its
 /// lease and its journal lock are the fence of a second run of rehash into the
@@ -140,7 +140,7 @@ pub fn open_copy_target(
     branch: &str,
     local: Option<&Path>,
 ) -> io::Result<(Content, Arc<BranchLog>)> {
-    let header = header::check_copy_target(store)?;
+    let header = header::check_copy_target_in(app, store)?;
     let hasher = hasher_of(app, store, Some(&header))?;
     let opts = front_options(hasher, Some(&header), false);
     let at = location(store)?;
@@ -298,13 +298,13 @@ fn ref_map_for(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, wr
     Ok(RefMap::new(es, opts, store.to_path_buf(), node, salt).with_lease_home(Arc::new(home), on_wait))
 }
 
-/// The refs of the copy `store` that `slicefs rehash` makes (`header::check_copy_target`:
+/// The refs of the copy `store` that `slicefs rehash` makes (`header::check_copy_target_in`:
 /// a copy that is not done is not refused). The map takes no lease and no lock;
 /// the caller holds the store lock of the copy. The hold and the writers of the
 /// copy get the proof of a lock file: a killed run leaves no lease that makes a
 /// later gc of the copy wait.
 pub fn copy_ref_map(app: &(impl StoreOpener + Hashers), store: &Path) -> io::Result<RefMap> {
-    let header = header::check_copy_target(store)?;
+    let header = header::check_copy_target_in(app, store)?;
     let salt = header.boundary_salt();
     let node = header.node().ok_or_else(|| io::Error::other("the store header has no node line"))?;
     let hasher = hasher_of(app, store, Some(&header))?;
@@ -321,7 +321,7 @@ pub fn copy_ref_map(app: &(impl StoreOpener + Hashers), store: &Path) -> io::Res
 /// The reader takes no hold (no lease record) and the store has no lease
 /// proof: a mount of a store that this release can only read writes nothing.
 /// The collector does not run beside such a mount
-/// (`header::refuse_beside_readers`), and the reader that follows new commits
+/// (`header::refuse_beside_readers_in`), and the reader that follows new commits
 /// (plan 41-24) takes its hold then.
 pub fn store_io_read_branch(app: &(impl StoreOpener + Hashers), store: &Path, branch: &str) -> io::Result<(StoreIo, Option<Commit>)> {
     let opened = header::check_in(app, store, Want::Read)?;

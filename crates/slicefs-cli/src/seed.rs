@@ -77,7 +77,7 @@ pub fn run_seed_with_salt(
 /// written, so a bad line makes no store. An existing store ignores them.
 ///
 /// Bridge of Phase 42.1 (plan 08 deletes it): [`run_seed_full_in`] on the
-/// `App` of the old globals.
+/// `App` of the default `Config`.
 pub fn run_seed_full(
     store_path: &Path,
     source_dir: &Path,
@@ -122,7 +122,7 @@ pub fn run_seed_full_in(
     // whose `segments/` holds a segment is refused (M20). A store that has the
     // header and no segment is a seed that a crash stopped: it goes on.
     if crate::header::read_text_in(app, store_path)?.is_some() && has_branch(app, store_path)? {
-        content::check_seed_options(store_path, profile, salt)?;
+        content::check_seed_options_in(app, store_path, profile, salt)?;
         crate::header::check_in(app, store_path, crate::header::Want::Write)?;
         return Err(msg_store_has_data(store_path).into());
     }
@@ -131,7 +131,7 @@ pub fn run_seed_full_in(
     // profile of `--chunk-profile`, the salt of `--boundary-salt` and the
     // lines of `--format-line`); a store that this build may not write, or
     // that has another profile or salt, is refused.
-    if let Some(line) = content::check_write_full(store_path, hash, profile, salt, lines)? {
+    if let Some(line) = content::check_write_full_in(app, store_path, hash, profile, salt, lines)? {
         println!("{line}");
     }
 

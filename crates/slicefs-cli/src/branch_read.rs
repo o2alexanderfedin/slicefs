@@ -32,13 +32,8 @@ pub fn read_in(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path) ->
     read_branch_in(app, store, &branch)
 }
 
-/// [`read`] of the branch `branch`.
-pub fn read_branch(store: &Path, branch: &str) -> Result<BranchState, Box<dyn Error>> {
-    read_branch_in(&crate::compose::current()?, store, branch)
-}
-
-/// [`read_branch`] with the services of `app`: the opens of its factory and
-/// the journal folder of [`HostPlaces::journal_dir`].
+/// [`read`] of the branch `branch`, with the services of `app`: the opens of
+/// its factory and the journal folder of [`HostPlaces::journal_dir`].
 pub fn read_branch_in(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, branch: &str) -> Result<BranchState, Box<dyn Error>> {
     // A store with no header has no branch, and a read makes nothing (the
     // engine makes its directories when it is opened).

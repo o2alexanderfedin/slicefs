@@ -11,7 +11,7 @@
 //! (see [`crate::collector`]). The steps:
 //!
 //! 1. Check that the store exists and that its header allows a write. Refuse
-//!    when a reader that holds nothing runs ([`crate::header::refuse_beside_readers`]).
+//!    when a reader that holds nothing runs ([`crate::header::refuse_beside_readers_in`]).
 //! 2. Run the expiry pass (PIN-02): delete each pin and each temporary branch
 //!    whose `expires` time has passed (by name; the engine leaves a
 //!    tombstone). End the lease of each branch whose writer is dead on this
@@ -76,7 +76,7 @@ pub struct StoreSize {
 ///
 /// The list of the packs fails.
 pub fn store_usage(path: &Path) -> std::io::Result<StoreSize> {
-    sum_packs(&crate::store_spec::engine_store(path)?)
+    store_usage_in(&crate::compose::current()?, path)
 }
 
 /// [`store_usage`] on a bare open of the factory of `app`.
@@ -113,7 +113,7 @@ pub fn usage_line(before: StoreSize, after: StoreSize) -> String {
 
 /// Run `slicefs gc` on the store at `store_path` and print the report, a line
 /// at a time. Bridge of Phase 42.1 (plan 08 deletes it): [`run_gc_in`] on the
-/// `App` of the old globals and of `opts.lease`.
+/// `App` of the default `Config` and of `opts.lease`.
 ///
 /// # Errors
 ///
@@ -136,7 +136,7 @@ pub fn run_gc_in(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &P
 }
 
 /// Run the command and return the lines that it prints. Bridge of Phase 42.1
-/// (plan 08 deletes it): [`gc_report_in`] on the `App` of the old globals and
+/// (plan 08 deletes it): [`gc_report_in`] on the `App` of the default `Config` and
 /// of `opts.lease`.
 ///
 /// # Errors
@@ -161,7 +161,7 @@ fn gc_with(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, o
     // An existing store only, then the store header, before anything writes.
     crate::content::require_store_in(app, store_path)?;
     crate::header::check_in(app, store_path, crate::header::Want::Write)?;
-    crate::header::refuse_beside_readers(store_path)?;
+    crate::header::refuse_beside_readers_in(app, store_path)?;
 
     let before = store_usage_in(app, store_path)?;
 

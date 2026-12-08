@@ -132,12 +132,6 @@ impl LeaseSetup {
     }
 }
 
-/// The ids of this host for the proof of a lease: the system ids, and the
-/// machine id from the configured file when the system has none (see
-/// [`host_ids_from`]).
-pub fn host_ids(store: &Path, journal_dir: &Path) -> io::Result<HostIds> {
-    host_ids_from(HostIds::system(), crate::host::machine_id_file().as_deref(), store, journal_dir)
-}
 
 /// `system` with the machine id of `file` when `system` has none (see
 /// [`slicefs::host::host_ids_from`]).

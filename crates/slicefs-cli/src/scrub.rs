@@ -445,7 +445,7 @@ fn warn(msg: &str, json: bool) {
 /// scrub cannot run: damage is in the report.
 ///
 /// Bridge of Phase 42.1 (plan 08 deletes it): [`scrub_in`] on the `App` of
-/// the old globals.
+/// the default `Config`.
 pub fn scrub(store_path: &Path, json: bool) -> Result<ScrubReport, Box<dyn std::error::Error>> {
     scrub_in(&crate::compose::current()?, store_path, json)
 }
@@ -512,7 +512,7 @@ fn scrub_with(
     let infos = refs.list_all().map_err(|e| format!("failed to list the refs: {e}"))?;
     // The writers (the leases of the branches), and a read-only mount (it holds
     // the shared store lock): the store is mounted. Each writer is a warning.
-    let mut mounted = crate::header::store_lock_held(store_path);
+    let mut mounted = crate::header::store_lock_held_in(app, store_path);
     for info in &infos {
         if refs.writer(info).is_some() {
             mounted = true;
@@ -768,7 +768,7 @@ fn problem_of(e: &storage_engine::Error) -> Problem {
 /// `Err` if scrub could not run (exit status 2).
 ///
 /// Bridge of Phase 42.1 (plan 08 deletes it): [`run_scrub_in`] on the `App`
-/// of the old globals.
+/// of the default `Config`.
 pub fn run_scrub(store_path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     run_scrub_in(&crate::compose::current()?, store_path, json)
 }

@@ -277,7 +277,7 @@ fn the_collector_thread_runs_no_round_beside_a_reader_that_holds_nothing() {
     let lines = Lines::default();
     let before = pack_bytes(&store);
     let reader = slicefs_cli::header::lock_read_mount(&store).unwrap();
-    let thread = CollectorThread::start_beside(content::collector_store(&store, &lines.setup()).unwrap(), Duration::from_millis(100), CollectOptions::default(), lines.setup().sink, Some(store.clone()));
+    let thread = CollectorThread::start_beside(content::collector_store(&store, &lines.setup()).unwrap(), Duration::from_millis(100), CollectOptions::default(), lines.setup().sink, Some(readers(&store)));
     wait_until("the note of the skipped round", || lines.with("this round is skipped") > 0);
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(lines.with("this round is skipped"), 1, "the note comes once: {:?}", lines.all());
@@ -285,6 +285,13 @@ fn the_collector_thread_runs_no_round_beside_a_reader_that_holds_nothing() {
     drop(reader);
     wait_until("a round that frees the garbage", || lines.with("gc: freed") > 0);
     thread.stop();
+}
+
+/// The reader check of a collector thread of the store `store`, with the
+/// default services.
+fn readers(store: &Path) -> collector::ReaderCheck {
+    let (app, store) = (slicefs::App::new(slicefs::Config::default()).unwrap(), store.to_path_buf());
+    Box::new(move || slicefs_cli::header::refuse_beside_readers_in(&app, &store))
 }
 
 /// An unmount stops the thread while a round waits for its grace (120 s here):

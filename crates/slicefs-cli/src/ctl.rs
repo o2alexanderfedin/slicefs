@@ -54,7 +54,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metadata::names::RefId;
 use serde::{Deserialize, Serialize};
-use slicefs::HostPlaces;
+use slicefs::{App, Hashers, HostPlaces, StoreOpener};
 
 use crate::commit_timer;
 use crate::filesystem::SliceFsFilesystem;
@@ -147,7 +147,7 @@ pub(crate) struct Prepared {
 /// belongs to another user than the user of the mount, refuses the mount (the
 /// spool is private: review WR-03). The open of a lock file follows no symlink.
 /// The folder is the `ctl/` folder of `places` for the store (the folder that
-/// [`send`] and [`mount_live`] find); [`start_server`] serves the same one.
+/// [`send`] and [`mount_live_in`] find); [`start_server`] serves the same one.
 pub(crate) fn prepare(places: &impl HostPlaces, store: &Path) -> Result<Prepared, Box<dyn Error>> {
     let dir = ctl_dir_in(places, store)?;
     // A live mount of this store on this machine: refuse before the cleanup
@@ -219,7 +219,7 @@ fn take_lock(dir: &Path, name: &str, store: &Path) -> Result<Option<header::Floc
 }
 
 /// Refuse when a mount of `store` on this machine holds `mounted.lock` of
-/// the `ctl/` folder `dir` ([`mount_live`]). The engine lease fences only the
+/// the `ctl/` folder `dir` ([`mount_live_in`]). The engine lease fences only the
 /// writers of one branch, so this host-local lock is what keeps a second mount
 /// of another branch off the store on this machine. [`prepare`] looks before it
 /// cleans `ctl/`.
@@ -252,10 +252,11 @@ fn euid() -> u32 {
 /// before: the lock ends with the thread. The lock `mounted.lock` is returned
 /// (`None` on a file system with no `flock`): the caller keeps it until the
 /// mount has ended, also after the thread. A failed spawn drops the locks.
-pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: Prepared) -> std::io::Result<Option<header::Flock>> {
+pub(crate) fn start_server(app: &App, fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: Prepared) -> std::io::Result<Option<header::Flock>> {
     let Prepared { dir, lock, mounted } = prepared;
     let weak: Weak<SliceFsFilesystem> = Arc::downgrade(fs);
     let store = store.to_path_buf();
+    let app = app.clone();
     let stop = StopSignal::new();
     let signal = Arc::clone(&stop);
     let h = std::thread::Builder::new().name("slicefs-ctl".into()).spawn(move || {
@@ -271,20 +272,20 @@ pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: 
             }
             // A stop with no shutdown first (a crash, `Started::stop`) also
             // ends the claims: the stop waits for at most one request.
-            serve_once(&dir, || fs.is_shut_down() || signal.is_stopped(), |op| handle(&fs, &store, op));
+            serve_once(&dir, || fs.is_shut_down() || signal.is_stopped(), |op| handle(&app, &fs, &store, op));
         }
     })?;
     fs.set_ctl_thread(h, stop);
     Ok(mounted)
 }
 
-/// Run one request on the mount `fs` of `store`. The notes go with the reply
-/// and with an error.
-fn handle(fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, String>, Vec<String>) {
+/// Run one request on the mount `fs` of `store`, with the services of `app`.
+/// The notes go with the reply and with an error.
+fn handle(app: &App, fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, String>, Vec<String>) {
     match op {
         Op::Commit { sel, message, snapshot, name } => {
             let mut notes = Vec::new();
-            let r = commit(fs, store, sel.as_deref(), message, snapshot, name.as_deref(), &mut notes);
+            let r = commit(app, fs, store, sel.as_deref(), message, snapshot, name.as_deref(), &mut notes);
             (r.map_err(|e| e.to_string()), notes)
         }
     }
@@ -315,7 +316,9 @@ const ENDING: &str = "the mount is ending; its final commit holds the writes; ru
 /// The request holds the head lock (`SliceFsFilesystem::hold_head`) from its
 /// start to its end, so the commit of step 4 is still the head of the branch at
 /// step 5, and the tag of a held reader has it.
+#[allow(clippy::too_many_arguments, reason = "the services, the mount, the store and the fields of the request")]
 fn commit(
+    app: &App,
     fs: &SliceFsFilesystem,
     store: &Path,
     sel: Option<&str>,
@@ -334,7 +337,7 @@ fn commit(
     let message = message.filter(|m| !m.is_empty());
     let now = crate::roots::Now::read();
     let mine = metadata::names::Props::decode(&fs.meta().note()).ok().map(|p| p.id);
-    let refs = crate::roots::changing_with(store, now, |note| notes.push(note.to_owned()), true)?;
+    let refs = crate::roots::changing_with_in(app, store, now, |note| notes.push(note.to_owned()), true)?;
     let info = match (sel, mine) {
         (Some(sel), _) => refs.resolve(sel, |_| true)?,
         (None, Some(id)) => refs.resolve(&id.to_string(), |_| true)?,
@@ -488,14 +491,14 @@ pub(crate) enum Mode {
 /// WR-04): an error that names the lock file and the cause, because a retry
 /// does not help when the cause stays. The choice reads the lock result only,
 /// never the text of an error (IN-10).
-pub(crate) fn mode(store: &Path) -> Result<Mode, Box<dyn Error>> {
-    crate::content::require_store(store)?;
-    header::check(store, Want::Write)?;
-    match probe(store) {
+pub(crate) fn mode(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path) -> Result<Mode, Box<dyn Error>> {
+    crate::content::require_store_in(app, store)?;
+    header::check_in(app, store, Want::Write)?;
+    match probe(app, store) {
         Server::Live => Ok(Mode::Online),
         // A mount that stops has ended its server already, and it still holds
         // its writer until the stop is done: its final commit has the writes.
-        Server::Absent if mount_live(store) => Err(format!(
+        Server::Absent if mount_live_in(app, store) => Err(format!(
             "{} is mounted and the mount is ending now: its final commit holds the writes; retry when the mount has ended",
             store.display()
         )
@@ -503,7 +506,7 @@ pub(crate) fn mode(store: &Path) -> Result<Mode, Box<dyn Error>> {
         Server::Absent => Ok(Mode::Offline),
         Server::Unknown(e) => Err(format!(
             "{} cannot be read ({e}), so the command cannot tell whether a mount runs on this store; run it as the user of the mount",
-            server_lock_path(store).display()
+            server_lock_path(app, store)?.display()
         )
         .into()),
     }
@@ -527,15 +530,19 @@ impl Server {
     }
 }
 
-/// `ctl/server.lock` of `store`.
-pub(crate) fn server_lock_path(store: &Path) -> std::path::PathBuf {
-    crate::store_spec::ctl_dir(store).join(SERVER_LOCK)
+/// `ctl/server.lock` of `store`, in the `ctl/` folder of `places`.
+fn server_lock_path(places: &impl HostPlaces, store: &Path) -> std::io::Result<PathBuf> {
+    Ok(ctl_dir_in(places, store)?.join(SERVER_LOCK))
 }
 
 /// Probe `ctl/server.lock` of `store` now. Opens the existing file only and
-/// never makes it; one shared try, no retry.
-pub(crate) fn probe(store: &Path) -> Server {
-    probe_file(&server_lock_path(store))
+/// never makes it; one shared try, no retry. A store path that does not
+/// parse is [`Server::Unknown`].
+pub(crate) fn probe(places: &impl HostPlaces, store: &Path) -> Server {
+    match server_lock_path(places, store) {
+        Ok(path) => probe_file(&path),
+        Err(e) => Server::Unknown(e),
+    }
 }
 
 /// [`probe`] of the lock file `path`.
@@ -554,19 +561,15 @@ fn probe_file(path: &Path) -> Server {
 }
 
 /// True when a server holds `ctl/server.lock` of `store` now ([`probe`]).
-pub(crate) fn server_live(store: &Path) -> bool {
-    matches!(probe(store), Server::Live)
+pub(crate) fn server_live(places: &impl HostPlaces, store: &Path) -> bool {
+    matches!(probe(places, store), Server::Live)
 }
 
 /// True when a mount holds `ctl/mounted.lock` of `store` now: from its start to
 /// the end of its stop, after the final commit and after the writer gave back
 /// its lease. The probe opens the existing file only and takes one shared try.
-pub(crate) fn mount_live(store: &Path) -> bool {
-    probe_file(&crate::store_spec::ctl_dir(store).join(MOUNTED_LOCK)).is_live()
-}
-
-/// [`mount_live`], with the `ctl/` folder from `places`. A store path that
-/// does not parse has no mount.
+/// The `ctl/` folder is the one of `places`. A store path that does not parse
+/// has no mount.
 pub(crate) fn mount_live_in(places: &impl HostPlaces, store: &Path) -> bool {
     ctl_dir_in(places, store).is_ok_and(|dir| probe_file(&dir.join(MOUNTED_LOCK)).is_live())
 }
@@ -594,8 +597,8 @@ impl Error for Gone {}
 /// (review IN-01). Both errors are [`Gone`].
 /// Ctrl-C ends the client and leaves the request; the next mount start
 /// removes it.
-pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn Error>> {
-    let dir = crate::store_spec::ctl_dir(store);
+pub(crate) fn send(places: &impl HostPlaces, store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn Error>> {
+    let dir = ctl_dir_in(places, store)?;
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     let id = RefId::new_v7(ms, crate::content::random_bytes::<10>()?);
     let req = dir.join(format!("{id}.req"));
@@ -628,7 +631,7 @@ pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn
         if let Some(answer) = take_response(&res, &id)? {
             return answer;
         }
-        if !server_live(store) {
+        if !server_live(places, store) {
             if let Some(answer) = take_response(&res, &id)? {
                 return answer;
             }
@@ -841,7 +844,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = tmp.path();
         std::fs::create_dir(store.join(CTL_DIR)).unwrap();
-        let err = send(store, commit_op()).unwrap_err().to_string();
+        let err = send(&app(), store, commit_op()).unwrap_err().to_string();
         let prefix = format!("the mount of {} ended before it answered request {}/", store.display(), store.join(CTL_DIR).display());
         assert!(err.starts_with(&prefix), "{err}");
         assert!(err.ends_with(".req; the request may or may not have run; root list shows the refs now"), "{err}");
@@ -865,7 +868,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let s = store.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(send(&s, commit_op()).map(|_| ()).map_err(|e| e.to_string()));
+            let _ = tx.send(send(&app(), &s, commit_op()).map(|_| ()).map_err(|e| e.to_string()));
         });
         let t = Instant::now();
         loop {
@@ -897,7 +900,7 @@ mod tests {
         let prepared = prepare(&app(), tmp.path()).unwrap();
         let copy = prepared.lock.as_ref().unwrap().0.try_clone().unwrap();
         drop(prepared);
-        assert!(!server_live(tmp.path()), "no server after the drop");
+        assert!(!server_live(&app(), tmp.path()), "no server after the drop");
         let t = Instant::now();
         prepare(&app(), tmp.path()).expect("the lock is free");
         assert!(t.elapsed() < Duration::from_millis(100), "no retry: {:?}", t.elapsed());

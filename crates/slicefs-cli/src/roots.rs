@@ -227,11 +227,6 @@ pub(crate) fn changing(app: &(impl StoreOpener + HostPlaces + Hashers), store: &
     changing_with_in(app, store, now, |note| eprintln!("{note}"), true)
 }
 
-/// [`changing_with_in`] on the `App` of the old globals. Bridge of Phase 42.1
-/// for the request server of a mount (`crate::ctl`); plan 08 deletes it.
-pub(crate) fn changing_with(store: &Path, now: Now, sink: impl FnMut(&str), write: bool) -> Result<RefMap, Box<dyn Error>> {
-    changing_with_in(&crate::compose::current()?, store, now, sink, write)
-}
 
 /// [`changing`] with the notes of the expiry pass given to `sink`, and with
 /// `write` false: the refs only to read (no expiry pass, no write check).
@@ -354,7 +349,7 @@ pub fn keep(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: 
             header: opened.header.as_ref(),
             message: None,
         };
-        let recovered = crate::mount_target::recover_pending_log(store, &temp.engine_name, &opts)
+        let recovered = crate::mount_target::recover_pending_log(app, store, &temp.engine_name, &opts)
             .map_err(|e| format!("the write log of {} did not replay, so nothing was kept: {e}", printable(&temp.engine_name)))?;
         if let Some(recovered) = recovered {
             eprintln!("{}", recovered.line);
@@ -577,11 +572,11 @@ pub fn commit(
 ) -> Result<(), Box<dyn Error>> {
     check_commit_args(message, name)?;
     let message = message.filter(|m| !m.is_empty());
-    match crate::ctl::mode(store)? {
+    match crate::ctl::mode(app, store)? {
         crate::ctl::Mode::Offline => {}
         crate::ctl::Mode::Online => {
             let op = crate::ctl::Op::Commit { sel: sel.map(str::to_owned), message: message.map(str::to_owned), snapshot, name: name.map(str::to_owned) };
-            let (reply, notes) = crate::ctl::send(store, op)?;
+            let (reply, notes) = crate::ctl::send(app, store, op)?;
             for note in notes {
                 eprintln!("{note}");
             }
@@ -622,7 +617,7 @@ pub fn commit(
             header: opened.header.as_ref(),
             message: if mine { message } else { None },
         };
-        if let Some(recovered) = crate::mount_target::recover_pending_log(store, &host, &opts)? {
+        if let Some(recovered) = crate::mount_target::recover_pending_log(app, store, &host, &opts)? {
             eprintln!("{}", recovered.line);
             if mine {
                 new = recovered.outcome.new;

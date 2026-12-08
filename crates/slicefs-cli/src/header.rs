@@ -35,7 +35,7 @@ use std::path::Path;
 
 use chunk_store::{hasher_by_tag, ChunkProfile, ObjectHasher, DEFAULT_HASHER};
 use metadata::kinds::{K_CHUNK, K_FORMAT};
-use slicefs::StoreOpener;
+use slicefs::{HostPlaces, StoreOpener};
 use storage_engine::{Reader, Store, Writer};
 
 /// The header file of an older store (format 9 and before, and the first
@@ -631,21 +631,32 @@ pub fn read_text(label: &Path, engine: &Store) -> std::io::Result<Option<String>
 /// header). For the commands that make a store, and for a rehash copy that is
 /// not done.
 pub fn read_parsed(store: &Path) -> std::io::Result<Option<Header>> {
-    read(store)?.map(|text| parse(store, &text)).transpose()
+    read_parsed_in(&crate::compose::current()?, store)
+}
+
+/// [`read_parsed`], with the engine store from the factory of `app`.
+pub fn read_parsed_in(app: &impl StoreOpener, store: &Path) -> std::io::Result<Option<Header>> {
+    read_text_in(app, store)?.map(|text| parse(store, &text)).transpose()
 }
 
 /// True when the rehash copy `store` is done: the tag [`REHASH_DONE_TAG`]
 /// exists. A directory with no engine store is not done. An engine error is an
 /// error, never "not done".
 pub fn rehash_done(store: &Path) -> std::io::Result<bool> {
+    rehash_done_in(&crate::compose::current()?, store)
+}
+
+/// [`rehash_done`], with the engine store from the factory of `app` (a bare
+/// open).
+pub fn rehash_done_in(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool> {
     if !has_engine_dirs(store) {
         return Ok(false);
     }
-    rehash_done_in(&crate::store_spec::engine_store(store)?)
+    rehash_done_on(&open_bare(app, store)?)
 }
 
 /// [`rehash_done`] for an engine store.
-pub fn rehash_done_in(engine: &Store) -> std::io::Result<bool> {
+pub fn rehash_done_on(engine: &Store) -> std::io::Result<bool> {
     match engine.tag(REHASH_DONE_TAG) {
         Ok(_) => Ok(true),
         Err(storage_engine::Error::NotFound) => Ok(false),
@@ -849,18 +860,25 @@ fn first_line_number(first: &[u8]) -> Option<u32> {
 /// access, and refuses `Want::Write`. Else, when no flag is unknown, a line
 /// of an unknown kind is an error. Else read and write.
 pub fn decide(store: &Path, header: &Header, want: Want) -> std::io::Result<Access> {
+    decide_in(&crate::compose::current()?, store, header, want)
+}
+
+/// [`decide`], with the services of `app`: the done tag of a rehash copy is
+/// read through its factory, and a flag that `app` knows
+/// ([`StoreOpener::knows_flag`]) is known.
+pub fn decide_in(app: &impl StoreOpener, store: &Path, header: &Header, want: Want) -> std::io::Result<Access> {
     // A rehash copy that is not done never opens: its head may name objects
     // that are not written yet.
-    if header.rehash_of().is_some() && !rehash_done(store)? {
+    if header.rehash_of().is_some() && !rehash_done_in(app, store)? {
         return Err(refuse(msg_copy_not_done(store)));
     }
-    decide_flags(store, header, want)
+    decide_flags(app, store, header, want)
 }
 
 /// The part of [`decide`] that reads the flags (and not the done rule of a
 /// rehash copy): `slicefs rehash` opens the copy that it writes with it.
-fn decide_flags(store: &Path, header: &Header, want: Want) -> std::io::Result<Access> {
-    let known = |f: &Flag| KNOWN_FLAGS.contains(&f.name.as_str()) || is_known_in_test(store, &f.name);
+fn decide_flags(app: &impl StoreOpener, store: &Path, header: &Header, want: Want) -> std::io::Result<Access> {
+    let known = |f: &Flag| KNOWN_FLAGS.contains(&f.name.as_str()) || app.knows_flag(&f.name);
     let unknown: Vec<&Flag> = header.flags().filter(|f| !known(f)).collect();
     let incompat: Vec<String> = unknown
         .iter()
@@ -888,54 +906,6 @@ fn decide_flags(store: &Path, header: &Header, want: Want) -> std::io::Result<Ac
     Ok(Access::ReadWrite)
 }
 
-/// A flag that a test says this build knows for one store (see [`testing`]).
-#[cfg(test)]
-fn is_known_in_test(store: &Path, name: &str) -> bool {
-    testing::is_known(store, name)
-}
-
-/// Without `cfg(test)` no flag is known for a test.
-#[cfg(not(test))]
-fn is_known_in_test(_store: &Path, _name: &str) -> bool {
-    false
-}
-
-/// What a unit test does instead of a rewrite of the header (a header is a
-/// create-once tag): a flag of the header is "known" for one store, as if this
-/// build were a newer SliceFS that knows the flag. The store is named by its
-/// path (as `std::fs::canonicalize` gives it, when that works), so tests that
-/// run in parallel on their own stores do not see each other.
-#[cfg(test)]
-pub(crate) mod testing {
-    use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
-
-    static KNOWN: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
-
-    fn key(store: &Path) -> PathBuf {
-        std::fs::canonicalize(store).unwrap_or_else(|_| store.to_path_buf())
-    }
-
-    /// This build knows the flag `name` in the header of `store`.
-    pub(crate) fn know_flag(store: &Path, name: &str) {
-        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-        known.push((key(store), name.to_string()));
-    }
-
-    /// This build does not know the flag `name` in the header of `store` (any
-    /// more).
-    pub(crate) fn forget_flag(store: &Path, name: &str) {
-        let key = key(store);
-        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-        known.retain(|(s, n)| !(*s == key && n == name));
-    }
-
-    pub(crate) fn is_known(store: &Path, name: &str) -> bool {
-        let key = key(store);
-        let known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-        known.iter().any(|(s, n)| *s == key && n == name)
-    }
-}
 
 /// The one check of the store header: read it, parse it, decide.
 ///
@@ -946,41 +916,24 @@ pub(crate) mod testing {
 /// written and the access is read and write (`header: None`; a mount needs
 /// `segments/`, and `load_store` refuses a store with no committed state).
 pub fn check(store: &Path, want: Want) -> std::io::Result<Opened> {
-    check_with(store, want, DEFAULT_HASHER, ChunkProfile::DEFAULT, None)
+    check_in(&crate::compose::current()?, store, want)
 }
 
-/// [`check`], where a new store gets the header of `hasher` (`--hash`) and
-/// `profile` (`--chunk-profile`) and `salt` (`--boundary-salt`). The salt
-/// is used only for the header of a new store.
-pub fn check_with(store: &Path, want: Want, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>) -> std::io::Result<Opened> {
-    check_with_lines(store, want, hasher, profile, salt, &[])
-}
-
-/// [`check_with`], where a new store also gets the lines `lines` at the end of
-/// its header (the hidden option `--format-line` of `seed`, for the tests of
-/// unknown flags). The whole text is parsed first: a bad line makes nothing.
-/// The lines are the flags that the caller chose for the store, so a store
-/// that this call makes with lines is not decided: its flags do not refuse the
-/// command that made it.
-pub fn check_with_lines(
-    store: &Path,
-    want: Want,
-    hasher: &dyn ObjectHasher,
-    profile: ChunkProfile,
-    salt: Option<[u8; 32]>,
-    lines: &[String],
-) -> std::io::Result<Opened> {
-    check_with_lines_in(&crate::compose::current()?, store, want, hasher, profile, salt, lines)
-}
-
-/// [`check`], with the reads of the store from the factory of `app`. The
-/// header of a new store (`Want::Write`) is still written through
-/// [`create`] (Phase 42.1 plan 07 moves it).
+/// [`check`], with the reads and the header write of the store through the
+/// factory of `app`.
 pub fn check_in(app: &impl StoreOpener, store: &Path, want: Want) -> std::io::Result<Opened> {
     check_with_lines_in(app, store, want, DEFAULT_HASHER, ChunkProfile::DEFAULT, None, &[])
 }
 
-fn check_with_lines_in(
+/// [`check_in`], where a new store gets the header of `hasher` (`--hash`),
+/// `profile` (`--chunk-profile`) and `salt` (`--boundary-salt`), and the
+/// lines `lines` at the end of its header (the hidden option `--format-line`
+/// of `seed`, for the tests of unknown flags). The salt is used only for the
+/// header of a new store. The whole text is parsed first: a bad line makes
+/// nothing. The lines are the flags that the caller chose for the store, so a
+/// store that this call makes with lines is not decided: its flags do not
+/// refuse the command that made it.
+pub fn check_with_lines_in(
     app: &impl StoreOpener,
     store: &Path,
     want: Want,
@@ -994,7 +947,7 @@ fn check_with_lines_in(
         Some(text) => text,
         None if has_data_in(app, store)? => return Err(refuse(msg_no_header(store))),
         None if want == Want::Write => {
-            match create_with(store, hasher, profile, salt, lines) {
+            match create_with(app, store, hasher, profile, salt, lines) {
                 Ok(()) => made = true,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
@@ -1007,7 +960,7 @@ fn check_with_lines_in(
     if made && !lines.is_empty() {
         return Ok(Opened { header: Some(header), access: Access::ReadWrite });
     }
-    let access = decide(store, &header, want)?;
+    let access = decide_in(app, store, &header, want)?;
     Ok(Opened { header: Some(header), access })
 }
 
@@ -1015,13 +968,13 @@ fn check_with_lines_in(
 /// the copy. The flags are decided as for a write ([`Want::Write`]); the
 /// done rule of [`decide`] is not applied, because the copy is not done yet.
 /// A store with no `rehash-of` line is an error.
-pub fn check_copy_target(store: &Path) -> std::io::Result<Header> {
-    let text = read(store)?.ok_or_else(|| refuse(msg_no_header(store)))?;
+pub fn check_copy_target_in(app: &impl StoreOpener, store: &Path) -> std::io::Result<Header> {
+    let text = read_text_in(app, store)?.ok_or_else(|| refuse(msg_no_header(store)))?;
     let header = parse(store, &text)?;
     if header.rehash_of().is_none() {
         return Err(refuse(format!("{} is not a copy that slicefs rehash writes (its header has no rehash-of line)", store.display())));
     }
-    decide_flags(store, &header, Want::Write)?;
+    decide_flags(app, store, &header, Want::Write)?;
     Ok(header)
 }
 
@@ -1062,11 +1015,11 @@ pub fn has_data_in(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool
 /// data ([`has_data`]). It is what a crash leaves between the first write of
 /// the header and its publish: the directory is new, and the same command may
 /// make the store in it. A directory with any other entry is somebody's own.
-pub fn only_engine_leftovers(store: &Path) -> std::io::Result<bool> {
+pub fn only_engine_leftovers_in(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool> {
     const ENGINE_DIRS: [&str; 8] = ["pack", "name", "lease", "gc", "branch", "moved", "temp", "local"];
     if crate::store_spec::StoreSpec::is_s3(store) {
         // A prefix of a bucket has no folder entries: only the data counts.
-        return Ok(!has_data(store)?);
+        return Ok(!has_data_in(app, store)?);
     }
     for entry in std::fs::read_dir(store)? {
         let entry = entry?;
@@ -1075,7 +1028,7 @@ pub fn only_engine_leftovers(store: &Path) -> std::io::Result<bool> {
             return Ok(false);
         }
     }
-    Ok(!has_data(store)?)
+    Ok(!has_data_in(app, store)?)
 }
 
 // ── Store lock ────────────────────────────────────────────────────────────────
@@ -1085,7 +1038,7 @@ pub fn only_engine_leftovers(store: &Path) -> std::io::Result<bool> {
 /// read-only mount of a store that this release can only read, and the source
 /// of `rehash`. It fences no writer: a writer has the lease of its branch, and
 /// the engine collector respects the lease. `slicefs gc` and the collector
-/// thread of a mount look for this mark ([`refuse_beside_readers`]) and run no
+/// thread of a mount look for this mark ([`refuse_beside_readers_in`]) and run no
 /// round beside it.
 /// The lock is on the directory and not on FORMAT, because a header
 /// rewrite replaces the FORMAT file. A file system with no `flock` gives no
@@ -1119,10 +1072,10 @@ impl Drop for Flock {
 /// refused after the short retry. Each holder of this process releases its
 /// lock with an unlock ([`Flock`]), so a copy of a handle in a child process
 /// does not give a false "held".
-fn try_store_lock(store: &Path, shared: bool) -> std::io::Result<Option<StoreLock>> {
+fn try_store_lock(places: &impl HostPlaces, store: &Path, shared: bool) -> std::io::Result<Option<StoreLock>> {
     const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
     const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(10);
-    let dir = Flock(lock_file(store)?);
+    let dir = Flock(lock_file(places, store)?);
     let start = std::time::Instant::now();
     loop {
         let r = if shared { dir.0.try_lock_shared() } else { dir.0.try_lock() };
@@ -1135,10 +1088,14 @@ fn try_store_lock(store: &Path, shared: bool) -> std::io::Result<Option<StoreLoc
 
 /// The file that holds the store lock: the store directory itself, and for an
 /// S3 store (it has no directory) the file `store.lock` in the folder of the
-/// store in `--local-dir` ([`crate::store_spec::store_home_in`]). The lock is
-/// then a lock of this machine for this store.
-fn lock_file(store: &Path) -> std::io::Result<std::fs::File> {
-    lock_file_in(store, &crate::store_spec::local_home(store))
+/// store in `--local-dir` ([`HostPlaces::journal_dir`] of `places`). The lock
+/// is then a lock of this machine for this store.
+fn lock_file(places: &impl HostPlaces, store: &Path) -> std::io::Result<std::fs::File> {
+    if !crate::store_spec::StoreSpec::is_s3(store) {
+        return lock_file_in(store, Path::new(""));
+    }
+    let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
+    lock_file_in(store, &places.journal_dir(&spec.location(), None))
 }
 
 /// [`lock_file_in`] for the tests of `store_spec`.
@@ -1147,7 +1104,8 @@ pub(crate) fn lock_file_in_for_test(store: &Path, home: &Path) -> std::io::Resul
     lock_file_in(store, home)
 }
 
-/// [`lock_file`] with the home of this machine given.
+/// [`lock_file`] with the home of this machine given (only an S3 store uses
+/// it).
 fn lock_file_in(store: &Path, home: &Path) -> std::io::Result<std::fs::File> {
     if !crate::store_spec::StoreSpec::is_s3(store) {
         return std::fs::File::open(store);
@@ -1169,7 +1127,12 @@ fn lock_result(dir: Flock, r: Result<(), std::fs::TryLockError>) -> std::io::Res
 /// respects: a read-only mount of a store that this release can only read, and
 /// the source of `rehash`. Many readers hold it together.
 pub fn lock_read_mount(store: &Path) -> std::io::Result<StoreLock> {
-    try_store_lock(store, true)?.ok_or_else(|| {
+    lock_read_mount_in(&crate::compose::current()?, store)
+}
+
+/// [`lock_read_mount`], with the folder of an S3 store from `places`.
+pub fn lock_read_mount_in(places: &impl HostPlaces, store: &Path) -> std::io::Result<StoreLock> {
+    try_store_lock(places, store, true)?.ok_or_else(|| {
         refuse(format!("{} is in use: a command that holds the store lock runs now. Run the command again when it ends.", store.display()))
     })
 }
@@ -1183,8 +1146,8 @@ pub fn lock_read_mount(store: &Path) -> std::io::Result<StoreLock> {
 /// store lock exclusive, so any holder is such a reader.
 /// `slicefs gc` and the collector thread of a mount call this; they take no
 /// lock themselves.
-pub fn refuse_beside_readers(store: &Path) -> std::io::Result<()> {
-    if store_lock_held(store) {
+pub fn refuse_beside_readers_in(places: &impl HostPlaces, store: &Path) -> std::io::Result<()> {
+    if store_lock_held_in(places, store) {
         return Err(refuse(format!("{} is in use: a read-only mount or a rehash reads it and holds nothing that the collector respects. Wait until it ends, then run gc again.", store.display())));
     }
     Ok(())
@@ -1193,8 +1156,8 @@ pub fn refuse_beside_readers(store: &Path) -> std::io::Result<()> {
 /// True when a reader that holds nothing (a read-only mount of a store that
 /// this release can only read, or `rehash`) holds the store lock of `store`
 /// now. Takes the exclusive lock and drops it at once.
-pub fn store_lock_held(store: &Path) -> bool {
-    matches!(try_store_lock(store, false), Ok(None))
+pub fn store_lock_held_in(places: &impl HostPlaces, store: &Path) -> bool {
+    matches!(try_store_lock(places, store, false), Ok(None))
 }
 
 // ── Write ─────────────────────────────────────────────────────────────────────
@@ -1206,13 +1169,18 @@ pub fn store_lock_held(store: &Path) -> bool {
 /// one create wins and the others get `AlreadyExists`. Tests that build a store
 /// with `StoreIo::open` or `ChunkStore::open` call it first.
 pub fn create(store: &Path) -> std::io::Result<()> {
-    create_with(store, DEFAULT_HASHER, ChunkProfile::DEFAULT, None, &[])
+    create_in(&crate::compose::current()?, store)
+}
+
+/// [`create`], with the engine store from the factory of `app`.
+pub fn create_in(app: &impl StoreOpener, store: &Path) -> std::io::Result<()> {
+    create_with(app, store, DEFAULT_HASHER, ChunkProfile::DEFAULT, None, &[])
 }
 
 /// [`create`] with the header [`marker_with_salt`]`(hasher, profile, salt, node)`
 /// and the lines `lines` after it. The text is parsed before anything is
 /// written, so a bad line makes nothing.
-fn create_with(store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, lines: &[String]) -> std::io::Result<()> {
+fn create_with(app: &impl StoreOpener, store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, lines: &[String]) -> std::io::Result<()> {
     let known = hasher_by_tag(hasher.tag()).ok_or_else(|| refuse(format!("the hash {} is not a hash that this SliceFS knows", hasher.name())))?;
     let node = crate::content::random_bytes::<16>()?;
     let mut text = marker_with_salt(hasher, profile, salt, node);
@@ -1221,17 +1189,17 @@ fn create_with(store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, s
         text.push('\n');
     }
     parse(store, &text)?;
-    install_new(store, known, &text)
+    install_new(app, store, known, &text)
 }
 
 /// Make the header `text` of `store`, with the ids of the engine store made by
 /// `hasher`. The first step of a new store: no tree is written before it.
-fn install_new(store: &Path, hasher: &'static dyn ObjectHasher, text: &str) -> std::io::Result<()> {
+fn install_new(app: &impl StoreOpener, store: &Path, hasher: &'static dyn ObjectHasher, text: &str) -> std::io::Result<()> {
     refuse_format_file(store)?;
     if !crate::store_spec::StoreSpec::is_s3(store) {
         std::fs::create_dir_all(store)?;
     }
-    let mut engine = crate::store_spec::engine_store(store)?;
+    let mut engine = open_bare(app, store)?;
     engine.hasher = hasher;
     create_text(store, &engine, text)
 }
@@ -1268,8 +1236,8 @@ fn create_bytes(label: &Path, engine: &Store, bytes: &[u8]) -> std::io::Result<(
 /// Make the header of the new store of `slicefs rehash` ([`marker_copy`]),
 /// before the first object of the copy. Refuses (`AlreadyExists`) when the tag
 /// exists, as [`create`] does.
-pub fn create_copy(store: &Path, hasher: &'static dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, node: [u8; 16]) -> std::io::Result<()> {
-    install_new(store, hasher, &marker_copy(hasher, profile, salt, node))
+pub fn create_copy_in(app: &impl StoreOpener, store: &Path, hasher: &'static dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, node: [u8; 16]) -> std::io::Result<()> {
+    install_new(app, store, hasher, &marker_copy(hasher, profile, salt, node))
 }
 
 /// Make the tag [`REHASH_DONE_TAG`] through the front `cs` of the copy: the
@@ -1289,11 +1257,16 @@ mod tests {
     use super::*;
     use chunk_store::engine::dir_store;
 
+    /// The services of a test: the default `App`.
+    fn test_app() -> slicefs::App {
+        slicefs::App::new(slicefs::Config::default()).unwrap()
+    }
+
     /// Make the header `text` in `dir` (a store that is new), with the hash
     /// that its `hash` line names.
     fn install(dir: &Path, text: &str) {
         let hasher = text.lines().find_map(|l| l.strip_prefix("hash ")).and_then(chunk_store::hasher_by_name).unwrap_or(DEFAULT_HASHER);
-        install_new(dir, hasher, text).unwrap();
+        install_new(&test_app(), dir, hasher, text).unwrap();
     }
 
     /// An engine store in RAM, and the folder of its scratch space.
@@ -1385,10 +1358,10 @@ mod tests {
     #[test]
     fn the_done_tag_is_made_once_through_a_front() {
         let (mem, store, _scratch) = mem_engine();
-        assert!(!rehash_done_in(&store).unwrap());
+        assert!(!rehash_done_on(&store).unwrap());
         let cs = chunk_store::ChunkStore::on_mem(mem, chunk_store::Options::default()).unwrap();
         write_done(&cs).unwrap();
-        assert!(rehash_done_in(&store).unwrap());
+        assert!(rehash_done_on(&store).unwrap());
         let err = write_done(&cs).unwrap_err().to_string();
         assert!(err.contains("name is taken"), "{err}");
         cs.close().unwrap();
@@ -1400,11 +1373,11 @@ mod tests {
     #[test]
     fn a_copy_of_the_handle_does_not_keep_the_store_lock() {
         let d = tempfile::TempDir::new().unwrap();
-        let lock = try_store_lock(d.path(), false).unwrap().unwrap();
+        let lock = try_store_lock(&test_app(), d.path(), false).unwrap().unwrap();
         let copy = lock._dir.as_ref().unwrap().0.try_clone().unwrap();
         drop(lock);
         let t = std::time::Instant::now();
-        try_store_lock(d.path(), false).unwrap().expect("the lock is free after the drop");
+        try_store_lock(&test_app(), d.path(), false).unwrap().expect("the lock is free after the drop");
         assert!(t.elapsed() < std::time::Duration::from_millis(100), "no retry: {:?}", t.elapsed());
         drop(copy);
     }
@@ -1447,7 +1420,7 @@ mod tests {
                 }
             })
         };
-        let refused = (0..300).filter(|_| try_store_lock(d.path(), false).map_or(true, |l| l.is_none())).count();
+        let refused = (0..300).filter(|_| try_store_lock(&test_app(), d.path(), false).map_or(true, |l| l.is_none())).count();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         spawner.join().unwrap();
         assert_eq!(refused, 0, "re-locks refused while another thread spawns");
@@ -1795,7 +1768,7 @@ mod tests {
         }
         // The command that writes the copy decides the flags only.
         install(d.path(), &text);
-        assert_eq!(check_copy_target(d.path()).unwrap(), h);
+        assert_eq!(check_copy_target_in(&test_app(), d.path()).unwrap(), h);
         for want in ALL {
             let e = decide(d.path(), &h, want).unwrap_err().to_string();
             assert!(e.contains("is not done"), "the header is there, the tag is not: {want:?}: {e}");
@@ -1833,12 +1806,12 @@ mod tests {
 
         let d = tempfile::tempdir().unwrap();
         install(d.path(), &plain);
-        let e = check_copy_target(d.path()).unwrap_err().to_string();
+        let e = check_copy_target_in(&test_app(), d.path()).unwrap_err().to_string();
         assert!(e.contains("is not a copy that slicefs rehash writes"), "{e}");
         let d = tempfile::tempdir().unwrap();
         let unknown = format!("{FORMAT}{HASH}{INCOMPAT}rehash-of {NODE_HEX}\n");
         install(d.path(), &unknown);
-        assert!(check_copy_target(d.path()).unwrap_err().to_string().contains("test-new-feature"));
+        assert!(check_copy_target_in(&test_app(), d.path()).unwrap_err().to_string().contains("test-new-feature"));
     }
 
     /// [Chunks line]: a `chunks` line has three sizes in decimal digits

@@ -15,6 +15,15 @@ use crate::opener::OpenMode;
 /// The one function that builds an engine `Store` (see [`App::open_store`]).
 pub trait StoreOpener {
     fn open_store(&self, at: &Location, mode: &OpenMode) -> io::Result<Store>;
+
+    /// True when this program knows the header flag `name` although the list
+    /// of the flags of this release does not have it: a test plays a newer
+    /// release that knows the flag (see [`AppBuilder::known_flag`]). Default:
+    /// no flag.
+    #[doc(hidden)]
+    fn knows_flag(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 /// The places of this machine for a store.
@@ -60,6 +69,8 @@ struct Inner {
     /// read at the first use.
     host_ids: OnceLock<HostIds>,
     hashers: Vec<&'static dyn ObjectHasher>,
+    /// The header flags that a test says this program knows.
+    known_flags: Vec<String>,
 }
 
 impl App {
@@ -69,7 +80,7 @@ impl App {
     }
 
     pub fn builder(config: Config) -> AppBuilder {
-        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new() }
+        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new() }
     }
 
     pub fn config(&self) -> &Config {
@@ -82,6 +93,10 @@ impl App {
 
     pub(crate) fn tuning(&self) -> &Tuning {
         &self.inner.tuning
+    }
+
+    pub(crate) fn known_flags(&self) -> &[String] {
+        &self.inner.known_flags
     }
 
     /// The backend for `scheme`.
@@ -167,6 +182,7 @@ pub struct AppBuilder {
     backends: Vec<Arc<dyn Backend>>,
     host_ids: Option<HostIds>,
     hashers: Vec<&'static dyn ObjectHasher>,
+    known_flags: Vec<String>,
 }
 
 impl AppBuilder {
@@ -203,6 +219,16 @@ impl AppBuilder {
         self
     }
 
+    /// For a test only: this program knows the header flag `name`, as a newer
+    /// release that knows it would ([`StoreOpener::knows_flag`]). A header is
+    /// a create-once tag, so a test cannot take a flag out of it; it gives the
+    /// store to an `App` that knows the flag in place of that.
+    #[doc(hidden)]
+    pub fn known_flag(mut self, name: impl Into<String>) -> Self {
+        self.known_flags.push(name.into());
+        self
+    }
+
     pub fn build(self) -> io::Result<App> {
         let mut backends: Vec<Arc<dyn Backend>> = Vec::new();
         if !self.backends.iter().any(|b| b.scheme().is_empty()) {
@@ -223,6 +249,7 @@ impl AppBuilder {
                 backends,
                 host_ids,
                 hashers,
+                known_flags: self.known_flags,
             }),
         })
     }
@@ -282,5 +309,13 @@ mod tests {
         let a = App::builder(Config::default()).host_ids(ids.clone()).build().unwrap();
         let at = Location::Dir("/nonexistent/store".into());
         assert!(a.host_ids(&at, None).unwrap() == ids);
+    }
+
+    #[test]
+    fn only_the_given_flags_are_known() {
+        let a = App::builder(Config::default()).known_flag("test-ro-feature").build().unwrap();
+        assert!(a.knows_flag("test-ro-feature"));
+        assert!(!a.knows_flag("other"));
+        assert!(!App::new(Config::default()).unwrap().knows_flag("test-ro-feature"));
     }
 }

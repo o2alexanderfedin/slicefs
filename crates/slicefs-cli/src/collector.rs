@@ -136,16 +136,16 @@ impl CollectorThread {
         Self::start_beside(store, every, opts, sink, None)
     }
 
-    /// [`start`](Self::start), and with `dir` (the store directory) each round
-    /// first looks for a reader that holds nothing that the collector
-    /// respects, as `slicefs gc` does ([`crate::header::refuse_beside_readers`]):
-    /// a round does not run beside one, and the thread says so once.
-    pub fn start_beside(store: Store, every: Duration, opts: CollectOptions, sink: Sink, dir: Option<std::path::PathBuf>) -> CollectorThread {
+    /// [`start`](Self::start), and with `readers` each round first looks for
+    /// a reader that holds nothing that the collector respects, as `slicefs
+    /// gc` does ([`crate::header::refuse_beside_readers_in`]): a round does
+    /// not run beside one, and the thread says so once.
+    pub fn start_beside(store: Store, every: Duration, opts: CollectOptions, sink: Sink, readers: Option<ReaderCheck>) -> CollectorThread {
         let stop = StopSignal::new();
         let flag = Arc::clone(&stop);
         let handle = std::thread::Builder::new()
             .name("collector".into())
-            .spawn(move || collect_loop(&store, every, &opts, &flag, &*sink, dir.as_deref()))
+            .spawn(move || collect_loop(&store, every, &opts, &flag, &*sink, readers.as_deref()))
             .expect("the collector thread starts");
         CollectorThread { stop, handle: Some(handle) }
     }
@@ -169,12 +169,17 @@ impl Drop for CollectorThread {
     }
 }
 
-fn collect_loop(store: &Store, every: Duration, opts: &CollectOptions, stop: &StopSignal, sink: &dyn Fn(&str), dir: Option<&std::path::Path>) {
+/// The check of [`CollectorThread::start_beside`] before each round: an error
+/// when a reader that holds nothing that the collector respects runs (for a
+/// store, [`crate::header::refuse_beside_readers_in`]).
+pub type ReaderCheck = Box<dyn Fn() -> std::io::Result<()> + Send>;
+
+fn collect_loop(store: &Store, every: Duration, opts: &CollectOptions, stop: &StopSignal, sink: &dyn Fn(&str), readers: Option<&(dyn Fn() -> std::io::Result<()> + Send)>) {
     // True after a round that a reader stopped, so the note comes once for each stop.
     let mut refused = false;
     while !stop.wait(every) {
-        if let Some(dir) = dir {
-            match crate::header::refuse_beside_readers(dir) {
+        if let Some(readers) = readers {
+            match readers() {
                 Ok(()) => refused = false,
                 Err(e) => {
                     if !refused {
