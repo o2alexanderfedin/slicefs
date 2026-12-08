@@ -40,6 +40,8 @@ storage-engine       = { path = "../storage-engine" }
 storage-s3           = { path = "../storage-s3", optional = true }
 
 clap           = { workspace = true }
+# The file of `--config FILE` (ADR 0002, "The configuration keys").
+toml           = { workspace = true }
 fuser          = { workspace = true }
 libc           = { workspace = true }
 thiserror      = { workspace = true }

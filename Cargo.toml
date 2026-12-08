@@ -32,6 +32,8 @@ bincode    = "2"
 tracing    = "0.1"
 criterion  = { version = "0.5", features = ["html_reports"] }
 clap       = { version = "4", features = ["derive"] }
+# The `--config FILE` of the CLI (slicefs-cli only; the library takes no file).
+toml       = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
 # Not used in Phase 1 but wired up for later phases:
 fuser      = { version = "0.19" }
