@@ -49,6 +49,11 @@ const WAIT: Duration = Duration::from_secs(60);
 const BIG: usize = 1 << 20;
 const PIECE: usize = 64 << 10;
 
+/// The services of a mount of a test: the defaults.
+fn app() -> slicefs::App {
+    slicefs::App::new(slicefs::Config::default()).unwrap()
+}
+
 /// True when the FUSE device exists; else print a skip line.
 fn fuse_available(test: &str) -> bool {
     if Path::new("/dev/fuse").exists() {
@@ -117,7 +122,7 @@ fn mount(store: &Path, mp: &Path, workers: usize) -> Mounted {
             workers: Some(workers),
             ..MountOptions::default()
         };
-        let r = slicefs_cli::mount::run_mount(&slicefs_cli::compose::current().unwrap(), &opts);
+        let r = slicefs_cli::mount::run_mount(&app(), &opts);
         let _ = tx.send(r.map_err(|e| e.to_string()));
     });
     let deadline = Instant::now() + WAIT;
@@ -148,7 +153,7 @@ impl Mounted {
     fn unmount_with(mut self, cli: bool) {
         let mp = self.mp.clone();
         if cli {
-            slicefs_cli::unmount::run_unmount(&mp, Some(&self.store)).unwrap();
+            slicefs_cli::unmount::run_unmount(&app(), &mp, Some(&self.store)).unwrap();
             assert!(common::writer_of(&self.store, &common::branch()).is_none(), "the unmount waited until the mount gave back its lease");
         }
         let deadline = Instant::now() + WAIT;

@@ -40,6 +40,7 @@ use crate::header;
 use crate::lease::{LeaseSetup, RenewThread};
 use crate::util::ts;
 use chunk_store::ChunkProfile;
+use slicefs::{App, Hashers, HostPlaces, StoreOpener};
 
 // ── Store loading ─────────────────────────────────────────────────────────────
 
@@ -93,12 +94,18 @@ pub(crate) fn read_branch_state(
     Ok(BranchState { head, note, pending, last })
 }
 
-/// The branch that a mount writes: `--branch`, else the name of this host.
-fn branch_of(args_branch: Option<&str>) -> Result<String, Box<dyn std::error::Error>> {
+/// The branch that a mount writes: `--branch`, else the branch of `app`
+/// (its `branch` key, else the name of this host).
+fn branch_of(app: &impl HostPlaces, args_branch: Option<&str>) -> Result<String, Box<dyn std::error::Error>> {
     match args_branch {
         Some(b) => Ok(b.to_owned()),
-        None => Ok(crate::host::selected_branch()?),
+        None => Ok(app.branch()?),
     }
+}
+
+/// The location of the store path `store`.
+fn location(store: &Path) -> std::io::Result<slicefs::Location> {
+    Ok(crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?.location())
 }
 
 /// Load a seeded store from disk, returning `(DictMetadataStore, Arc<Mutex<StoreIo>>, Arc<BranchLog>)`.
@@ -148,9 +155,10 @@ pub fn load_store_on(
     branch: Option<&str>,
     local: Option<&Path>,
 ) -> Result<LoadedStore, Box<dyn std::error::Error>> {
-    let opened = check_writable(store_path)?;
-    let branch = branch_of(branch)?;
-    let (io, log) = open_branch_io(store_path, &branch, local, hash, meta_cache_size, None)?;
+    let app = crate::compose::current()?;
+    let opened = check_writable(&app, store_path)?;
+    let branch = branch_of(&app, branch)?;
+    let (io, log) = open_branch_io(&app, store_path, &branch, local, hash, meta_cache_size, None)?;
     let cs = Arc::clone(io.lock().unwrap().store());
     let state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
     if state.head.is_none() {
@@ -168,7 +176,7 @@ pub fn load_store_on(
 ///
 /// A store that this build may only read is refused ([`start`] chooses the
 /// read-only mode for it). A store with no header is not a store.
-fn check_writable(store_path: &Path) -> Result<header::Opened, Box<dyn std::error::Error>> {
+fn check_writable(app: &impl StoreOpener, store_path: &Path) -> Result<header::Opened, Box<dyn std::error::Error>> {
     if store_path.join("dictionary.bin").exists() {
         return Err(format!(
             "legacy store format detected at {}. Re-seed required: slicefs seed <store> <source>",
@@ -178,7 +186,7 @@ fn check_writable(store_path: &Path) -> Result<header::Opened, Box<dyn std::erro
 
     // The store header. The read-only mode is `load_store_read_only`, chosen
     // by `start`: refuse it here.
-    let opened = header::check(store_path, header::Want::Mount)?;
+    let opened = header::check_in(app, store_path, header::Want::Mount)?;
     if opened.header.is_none() {
         return Err(format!(
             "store not found at {}: it has no header (the tag sys/format); make one with: slicefs seed",
@@ -198,6 +206,7 @@ fn check_writable(store_path: &Path) -> Result<header::Opened, Box<dyn std::erro
 /// cache it is given. The writer holds the lease of the branch from here: a
 /// live writer of the same branch is `BranchBusy`.
 pub(crate) fn open_branch_io(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
     branch: &str,
     local: Option<&Path>,
@@ -205,13 +214,14 @@ pub(crate) fn open_branch_io(
     meta_cache_size: usize,
     zstd_level: Option<i32>,
 ) -> Result<BranchIo, Box<dyn std::error::Error>> {
-    open_branch_io_with(store_path, branch, local, hash, meta_cache_size, zstd_level, &LeaseSetup::default(), false)
+    open_branch_io_with(app, store_path, branch, local, hash, meta_cache_size, zstd_level, &LeaseSetup::default(), false)
 }
 
 /// [`open_branch_io`] with the lease setup of the caller and `force`
 /// (`--force-takeover`).
 #[allow(clippy::too_many_arguments, reason = "the arguments of open_branch_io and the lease")]
 pub(crate) fn open_branch_io_with(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
     branch: &str,
     local: Option<&Path>,
@@ -222,7 +232,7 @@ pub(crate) fn open_branch_io_with(
     force: bool,
 ) -> Result<BranchIo, Box<dyn std::error::Error>> {
     crate::content::select_hash(store_path, hash)?;
-    let (mut node_io, log) = crate::content::store_io_on_branch_with(store_path, branch, local, zstd_level, lease, force)?;
+    let (mut node_io, log) = crate::open::store_io_on_branch_with(app, store_path, branch, local, zstd_level, lease, force)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     if let Some(kept_at) = log.set_aside() {
         eprintln!("{}", set_aside_message(branch, kept_at));
@@ -352,8 +362,9 @@ pub fn load_store_read_only_with(
     flag: &header::Flag,
     meta_cache_size: usize,
 ) -> Result<ReadOnlyStore, Box<dyn std::error::Error>> {
-    let (io, state) = open_read_only_branch(store_path, flag, meta_cache_size, None, None)?;
-    load_read_only_at(store_path, io, &state)
+    let app = crate::compose::current()?;
+    let (io, state) = open_read_only_branch(&app, store_path, flag, meta_cache_size, None, None)?;
+    load_read_only_at(&app, store_path, io, &state)
 }
 
 fn no_head(store_path: &Path) -> String {
@@ -366,6 +377,7 @@ fn no_head(store_path: &Path) -> String {
 /// Reads only. The write log of the branch is not read: this release cannot
 /// replay it.
 fn open_read_only_branch(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
     flag: &header::Flag,
     meta_cache_size: usize,
@@ -378,15 +390,15 @@ fn open_read_only_branch(
             store_path.display()
         ).into());
     }
-    let branch = branch_of(branch)?;
-    let (mut node_io, commit) = crate::content::store_io_read_branch(store_path, &branch)?;
+    let branch = branch_of(app, branch)?;
+    let (mut node_io, commit) = crate::open::store_io_read_branch(app, store_path, &branch)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     let cs = Arc::clone(node_io.store());
     let mut state = read_branch_state(&cs, commit.as_ref(), None)?;
     // A write log that a crash left has requests that this release cannot
     // replay. The journal is read with no lease and no change.
     if let Some(commit) = &commit {
-        let local = crate::content::journal_dir(store_path, local);
+        let local = app.journal_dir(&location(store_path)?, local);
         let dir = storage_engine::DirHome::new(&local).journal_path(&branch).map_err(|e| format!("the journal of the branch {branch}: {e}"))?;
         if dir.is_dir() {
             let from = commit.cover.map_or(0, |(_, lsn)| lsn);
@@ -411,19 +423,21 @@ fn open_read_only_branch(
 /// `branch` (`None`: this host). It loads the head commit of the branch,
 /// read-only: no write log, nothing in the store changes.
 fn load_store_read_only_on(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
     flag: &header::Flag,
     meta_cache_size: usize,
     branch: Option<&str>,
     local: Option<&Path>,
 ) -> Result<ReadOnlyStore, Box<dyn std::error::Error>> {
-    let (io, state) = open_read_only_branch(store_path, flag, meta_cache_size, branch, local)?;
-    load_read_only_at(store_path, io, &state)
+    let (io, state) = open_read_only_branch(app, store_path, flag, meta_cache_size, branch, local)?;
+    load_read_only_at(app, store_path, io, &state)
 }
 
 /// Load the head commit of `state` on the node store `io`, with no write log
 /// (nothing is written, none is made). No commit runs on this store.
 pub(crate) fn load_read_only_at(
+    app: &impl StoreOpener,
     store_path: &Path,
     io: Arc<Mutex<StoreIo>>,
     state: &BranchState,
@@ -431,7 +445,7 @@ pub(crate) fn load_read_only_at(
     let head = state.head.as_ref().ok_or_else(|| no_head(store_path))?;
     let meta = DictMetadataStore::load_from_root(io.clone(), &head.root)
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
-    let node_id = node_of(header::check(store_path, header::Want::Read)?.header.as_ref())?;
+    let node_id = node_of(header::check_in(app, store_path, header::Want::Read)?.header.as_ref())?;
     meta.attach_refs(RefsInit { node_id, head: Some((head.commit, head.root)), note: state.note.clone() });
     Ok((meta, io))
 }
@@ -654,7 +668,7 @@ pub struct MountOptions {
     pub store: std::path::PathBuf,
     /// The mount point (made when it is not there).
     pub mountpoint: std::path::PathBuf,
-    /// The setup of the mount that [`start`] uses.
+    /// The setup of the mount that [`start_in`] uses.
     pub start: StartArgs,
     /// `--workers`: the request worker threads (`None`: the default of
     /// `pool::default_workers`; 1: no pool). 0 is refused.
@@ -694,7 +708,9 @@ pub struct Started {
     /// The thread that follows the branch of a read-only mount with a poll
     /// interval (`None`: every other mount). [`Started::stop`] joins it first.
     follower: Option<crate::follow::Follower>,
-    /// The store path: [`Started::stop`] removes the temporary branch.
+    /// The services of the mount and the store path: [`Started::stop`]
+    /// removes the temporary branch.
+    app: App,
     store: std::path::PathBuf,
     /// The temporary branch of `--commit --temp` (`None` for every other mount).
     temp: Option<metadata::names::RefInfo>,
@@ -782,7 +798,24 @@ pub fn temp_end_line(end: &TempEnd, json: bool) -> Option<String> {
 /// the test process, then [`Started::stop`].
 ///
 /// `backend` is the FUSE-T backend (macOS).
+///
+/// This form builds the `App` of the bridge of Phase 42.1, with the lease
+/// setup of `args` (its times and its host ids). [`start_in`] takes the `App`.
 pub fn start(
+    store_path: &Path,
+    args: &StartArgs,
+    #[cfg(target_os = "macos")] backend: Option<&crate::backend::FuseTBackend>,
+    #[cfg(not(target_os = "macos"))] backend: Option<()>,
+) -> Result<Started, Box<dyn std::error::Error>> {
+    start_in(&crate::compose::current_with(&args.lease)?, store_path, args, backend)
+}
+
+/// [`start`] on the services of `app`: every open of the store goes through
+/// it. `args.branch` names the branch (`None`: the branch of `app`), and
+/// `args.local_dir` is the journal folder of this mount (`None`: the one of
+/// `app`).
+pub fn start_in(
+    app: &App,
     store_path: &Path,
     args: &StartArgs,
     #[cfg(target_os = "macos")] backend: Option<&crate::backend::FuseTBackend>,
@@ -818,7 +851,7 @@ pub fn start(
     // option refusals and before any load. With no header (no store yet; a
     // mount does not make one) there is nothing to compare: `load_store`
     // refuses the path.
-    let opened = header::check(store_path, header::Want::Mount)?;
+    let opened = header::check_in(app, store_path, header::Want::Mount)?;
     if opened.header.is_some() {
         crate::content::check_profile(store_path, opened.header.as_ref(), args.chunk_profile)?;
     }
@@ -849,13 +882,13 @@ pub fn start(
     let mut follow_setup: Option<(crate::follow::Source, Arc<crate::follow::Following>)> = None;
     let (meta, io, mount_writable, lease_branch) = match &access {
         header::Access::ReadWrite if args.read_only => {
-            check_writable(store_path)?;
+            check_writable(app, store_path)?;
             // `--hash` is checked against the hash of the store, as for a tag.
             crate::content::select_hash(store_path, args.hash.as_deref())?;
             // The branch has no lease and no journal here: a reader of its
             // head commit with a hold, and nothing else.
-            let branch = branch_of(args.branch.as_deref())?;
-            let src = crate::follow::Source::new(store_path, &branch, &args.lease, meta_cache_size)?;
+            let branch = branch_of(app, args.branch.as_deref())?;
+            let src = crate::follow::Source::new(app, store_path, &branch, &args.lease, meta_cache_size)?;
             let first = src.open_view()?;
             let interval = Duration::from_secs(args.follow_interval_secs.unwrap_or(crate::follow::DEFAULT_INTERVAL_SECS));
             let following = crate::follow::Following::new(first, interval);
@@ -865,8 +898,8 @@ pub fn start(
             (meta, io, false, None)
         }
         header::Access::ReadWrite => {
-            check_writable(store_path)?;
-            let target = crate::mount_target::resolve(store_path, args, temp_commit)?;
+            check_writable(app, store_path)?;
+            let target = crate::mount_target::resolve(app, store_path, args, temp_commit)?;
             if let Some(line) = target.line() {
                 println!("{line}");
             }
@@ -876,11 +909,11 @@ pub fn start(
             if let crate::mount_target::Target::Held(info) = &target {
                 // `--hash` is checked against the hash of the store, as for a branch.
                 crate::content::select_hash(store_path, args.hash.as_deref())?;
-                let (mut node_io, commit) = crate::content::store_io_read_tag(store_path, &info.engine_name, true, &args.lease)?;
+                let (mut node_io, commit) = crate::open::store_io_read_tag(app, store_path, &info.engine_name, true, &args.lease)?;
                 node_io.set_node_cache_bytes(meta_cache_size);
                 let cs = Arc::clone(node_io.store());
                 let state = read_branch_state(&cs, Some(&commit), None)?;
-                let (meta, io) = load_read_only_at(store_path, Arc::new(Mutex::new(node_io)), &state)?;
+                let (meta, io) = load_read_only_at(app, store_path, Arc::new(Mutex::new(node_io)), &state)?;
                 held_ref = Some(info.engine_name.clone());
                 reader_lock = None;
                 (meta, io, false, None)
@@ -889,7 +922,7 @@ pub fn start(
                     crate::mount_target::Target::Branch(name) => name.clone(),
                     crate::mount_target::Target::Temp(info) => info.engine_name.clone(),
                     crate::mount_target::Target::Held(_) => unreachable!("handled above"),
-                    crate::mount_target::Target::Host => branch_of(args.branch.as_deref())?,
+                    crate::mount_target::Target::Host => branch_of(app, args.branch.as_deref())?,
                 };
                 if let crate::mount_target::Target::Temp(info) = &target {
                     temp = Some(info.clone());
@@ -897,13 +930,15 @@ pub fn start(
                 // A branch that is not in the store is made by this mount: its name
                 // must not have a reserved prefix, and is refused before the open
                 // makes any record.
-                if crate::store_spec::engine_store(store_path).is_ok_and(|es| es.branch(&branch).is_err()) {
+                let bare = location(store_path).ok().and_then(|at| app.open_store(&at, &slicefs::OpenMode::bare()).ok());
+                if bare.is_some_and(|es| es.branch(&branch).is_err()) {
                     new_branch_note(&branch)?;
                 }
                 // The branch of this host: the writer lease and the journal. A
                 // live writer of the same branch makes the mount fail here, with
                 // nothing changed. The recorded write hash is checked here too.
                 let opened_branch = open_branch_io_with(
+                    app,
                     store_path,
                     &branch,
                     args.local_dir.as_deref(),
@@ -918,7 +953,7 @@ pub fn start(
                     Err(e) => {
                         // A temporary branch that no mount holds is removed at once.
                         if let Some(t) = &temp {
-                            crate::mount_target::drop_temp(store_path, t);
+                            crate::mount_target::drop_temp(app, store_path, t);
                         }
                         return Err(e);
                     }
@@ -960,7 +995,7 @@ pub fn start(
                 .into());
             }
             let lock = header::lock_read_mount(store_path)?;
-            let (meta, io) = load_store_read_only_on(store_path, flag, meta_cache_size, args.branch.as_deref(), args.local_dir.as_deref())?;
+            let (meta, io) = load_store_read_only_on(app, store_path, flag, meta_cache_size, args.branch.as_deref(), args.local_dir.as_deref())?;
             println!("{}", header::msg_mount_read_only(store_path, flag));
             reader_lock = Some(lock);
             (meta, io, false, None)
@@ -974,7 +1009,7 @@ pub fn start(
     // request, it fences no writer, and a writer of the same store may run
     // beside it on this machine.
     let ctl = match access {
-        header::Access::ReadWrite if follow_setup.is_none() => Some(crate::ctl::prepare(store_path)?),
+        header::Access::ReadWrite if follow_setup.is_none() => Some(crate::ctl::prepare(app, store_path)?),
         _ => None,
     };
 
@@ -1004,7 +1039,7 @@ pub fn start(
     }
     // The store of the collector thread, made here so that a refusal leaves no
     // thread. The thread starts below, after the renew thread.
-    let collector_store = if mount_writable && args.gc_interval_secs != 0 { Some(crate::content::collector_store(store_path, &args.lease)?) } else { None };
+    let collector_store = if mount_writable && args.gc_interval_secs != 0 { Some(crate::open::collector_store(app, store_path, &args.lease)?) } else { None };
     fs.content().set_zstd_level(args.zstd_level);
     if args.zstd_level > 0 {
         println!("Compression of new data: zstd level {}.", args.zstd_level);
@@ -1024,7 +1059,7 @@ pub fn start(
         // temporary branch whose end time is over is deleted by name. A
         // failure is a note on stderr: the mount goes on.
         let now = crate::roots::Now::read().secs;
-        match crate::content::ref_map(store_path).map_err(|e| e.to_string()).and_then(|refs| crate::expiry::sweep(&refs, now).map_err(|e| e.to_string())) {
+        match crate::open::ref_map(app, store_path).map_err(|e| e.to_string()).and_then(|refs| crate::expiry::sweep(&refs, now).map_err(|e| e.to_string())) {
             Ok(report) => {
                 for note in crate::expiry::notes(&report) {
                     eprintln!("{note}");
@@ -1086,6 +1121,7 @@ pub fn start(
         collector,
         renew,
         follower,
+        app: app.clone(),
         store: store_path.to_path_buf(),
         temp,
         reader_lock,
@@ -1130,6 +1166,7 @@ impl Started {
             collector,
             renew,
             follower,
+            app,
             store,
             temp,
             reader_lock,
@@ -1171,7 +1208,7 @@ impl Started {
         drop(fs);
         // The temporary branch ends after the writer gave the lease back, while
         // the locks of the mount are still held.
-        let temp = temp.map(|t| crate::mount_target::finish_temp(&store, &t, shut_down, committed, final_commit));
+        let temp = temp.map(|t| crate::mount_target::finish_temp(&app, &store, &t, shut_down, committed, final_commit));
         // The locks of the mount go last.
         drop(reader_lock);
         drop(ctl_lock);
@@ -1206,7 +1243,7 @@ pub const CACHE_SIZE_NOTE: &str = "--cache-size has no effect: the store keeps n
 /// (`--read-only`, `--follow-interval`) mount a branch read-only and set how
 /// often it looks for a new commit (see [`crate::follow`]). The store opens go
 /// through `app`.
-pub fn run_mount(app: &slicefs::App, opts: &MountOptions) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_mount(app: &App, opts: &MountOptions) -> Result<(), Box<dyn std::error::Error>> {
     let MountOptions { store, mountpoint, start: args, workers, backend, force, cache_size, json } = opts;
     let (store_path, mountpoint, json) = (store.as_path(), mountpoint.as_path(), *json);
     // The allocator first, before any thread of the mount starts (Phase 21 [Allocator]).
@@ -1271,9 +1308,9 @@ pub fn run_mount(app: &slicefs::App, opts: &MountOptions) -> Result<(), Box<dyn 
     // replays a write log (`root commit`) prints no such line.
     chunk_store::LOG_SYNCS.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
-    let started = start(store_path, args, Some(&selected_backend))?;
+    let started = start_in(app, store_path, args, Some(&selected_backend))?;
     #[cfg(not(target_os = "macos"))]
-    let started = start(store_path, args, None)?;
+    let started = start_in(app, store_path, args, None)?;
 
     // ── Mount + startup log ────────────────────────────────────────────────────
 

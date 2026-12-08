@@ -20,15 +20,18 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use slicefs::HostPlaces;
+
 // ── Public entry point ────────────────────────────────────────────────────────
 
 /// Run the `unmount` subcommand with enhanced multi-step cleanup.
 ///
 /// `store_path` is optional; when provided, the wait for the daemon also
-/// looks at the lock of the mount. Returns
+/// looks at the lock of the mount (in the `ctl/` folder of `places`). Returns
 /// after the daemon has exited, so a new mount of the store can start; an
 /// error if it still runs 30 s after the unmount.
 pub fn run_unmount(
+    places: &impl HostPlaces,
     mountpoint: &Path,
     store_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -39,7 +42,7 @@ pub fn run_unmount(
     // Step 1 — Soft unmount.
     if try_soft_unmount(mountpoint) {
         println!("Unmounted {}", mountpoint.display());
-        return wait_daemon(mountpoint, store_path, &daemons);
+        return wait_daemon(places, mountpoint, store_path, &daemons);
     }
 
     // Step 2 — Kill processes holding the mount.
@@ -50,7 +53,7 @@ pub fn run_unmount(
     // Step 3 — Force unmount.
     if try_force_unmount(mountpoint) {
         println!("Force-unmounted {}", mountpoint.display());
-        return wait_daemon(mountpoint, store_path, &daemons);
+        return wait_daemon(places, mountpoint, store_path, &daemons);
     }
 
     // All strategies failed.
@@ -297,11 +300,11 @@ fn wait_exit(pids: &[i32], limit: Duration) -> Vec<i32> {
 /// and no read-only mount holds its shared store lock, at most `limit`. A
 /// writable mount holds the first lock until its stop has ended, after the
 /// final commit and after its writer has given back the lease. True when both
-/// are free.
-fn wait_store_free(store: &Path, limit: Duration) -> bool {
+/// are free. The `ctl/` folder is the one of `places`.
+fn wait_store_free(places: &impl HostPlaces, store: &Path, limit: Duration) -> bool {
     let t = Instant::now();
     loop {
-        if !crate::ctl::mount_live(store) && !crate::header::store_lock_held(store) {
+        if !crate::ctl::mount_live_in(places, store) && !crate::header::store_lock_held(store) {
             return true;
         }
         if t.elapsed() >= limit {
@@ -320,10 +323,10 @@ fn wait_store_free(store: &Path, limit: Duration) -> bool {
 /// The daemons are found by the text of their arguments, so a mount point
 /// spelled otherwise at mount time (relative, or with spaces) is not
 /// found; `--store` is the reliable form.
-fn wait_daemon(mountpoint: &Path, store: Option<&Path>, daemons: &[i32]) -> Result<(), Box<dyn std::error::Error>> {
+fn wait_daemon(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>, daemons: &[i32]) -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
     if let Some(store) = store
-        && !wait_store_free(store, EXIT_WAIT)
+        && !wait_store_free(places, store, EXIT_WAIT)
     {
         return Err(format!(
             "{} is unmounted, but {} is still in use {} s later: the SliceFS daemon has not exited. \
@@ -354,12 +357,18 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// The services of a test: the defaults.
+    fn app() -> slicefs::App {
+        slicefs::App::new(slicefs::Config::default()).unwrap()
+    }
+
     #[test]
     fn test_run_unmount_nonexistent_path_returns_error() {
         // A non-existent path cannot be a mountpoint; all strategies should fail.
         // On macOS without fusermount3/fusermount, or on Linux, this will fail.
         // We just verify it does not panic.
         let result = run_unmount(
+            &app(),
             Path::new("/nonexistent/path/that/cannot/be/a/mountpoint"),
             None,
         );
@@ -431,15 +440,15 @@ mod tests {
     fn the_wait_ends_when_the_store_and_server_locks_are_free() {
         let dir = TempDir::new().unwrap();
         let reader = crate::header::lock_read_mount(dir.path()).unwrap();
-        let server = crate::ctl::prepare(dir.path()).unwrap();
-        assert!(!wait_store_free(dir.path(), Duration::from_millis(300)), "held: not free after the limit");
+        let server = crate::ctl::prepare(&app(), dir.path()).unwrap();
+        assert!(!wait_store_free(&app(), dir.path(), Duration::from_millis(300)), "held: not free after the limit");
         let h = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             drop(server);
             std::thread::sleep(Duration::from_millis(200));
             drop(reader);
         });
-        assert!(wait_store_free(dir.path(), Duration::from_secs(10)), "free after both holders end");
+        assert!(wait_store_free(&app(), dir.path(), Duration::from_secs(10)), "free after both holders end");
         h.join().unwrap();
     }
 
@@ -447,7 +456,7 @@ mod tests {
     #[test]
     fn a_store_with_no_mount_is_free() {
         let dir = TempDir::new().unwrap();
-        assert!(wait_store_free(dir.path(), Duration::from_millis(1)));
+        assert!(wait_store_free(&app(), dir.path(), Duration::from_millis(1)));
     }
 
     // ── kill_processes_at_mountpoint ─────────────────────────────────────────
@@ -485,6 +494,7 @@ mod tests {
         // run_unmount with a store path that no mount holds should not panic.
         let dir = TempDir::new().unwrap();
         let result = run_unmount(
+            &app(),
             Path::new("/nonexistent/not_a_mountpoint"),
             Some(dir.path()),
         );
@@ -496,7 +506,7 @@ mod tests {
     fn test_run_unmount_returns_error_message_with_path() {
         // The error message from run_unmount should contain the mountpoint path.
         let mp = Path::new("/nonexistent/path/that/cannot/be/mounted");
-        let result = run_unmount(mp, None);
+        let result = run_unmount(&app(), mp, None);
         if let Err(e) = result {
             let msg = e.to_string();
             assert!(

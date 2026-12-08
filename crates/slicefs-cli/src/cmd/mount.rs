@@ -15,7 +15,7 @@ use super::fail;
 pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
     match with_config(command, &config.mount) {
         Cmd::Unmount { mountpoint, store } => {
-            if let Err(e) = unmount::run_unmount(&mountpoint, store.as_deref()) {
+            if let Err(e) = unmount::run_unmount(app, &mountpoint, store.as_deref()) {
                 fail(json, "unmount", &e, 1);
             }
         }

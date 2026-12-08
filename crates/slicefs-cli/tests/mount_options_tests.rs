@@ -38,6 +38,59 @@ impl Backend for Refusing {
     }
 }
 
+/// The directory backend with the store of another directory: a store that
+/// only an `App` with this backend can open at its path.
+struct Redirect {
+    to: std::path::PathBuf,
+    connects: AtomicUsize,
+}
+
+impl Backend for Redirect {
+    fn scheme(&self) -> &str {
+        ""
+    }
+
+    fn home_key(&self, at: &Location) -> Vec<u8> {
+        slicefs::DirBackend.home_key(at)
+    }
+
+    fn connect(&self, _at: &Location, home: &Path) -> io::Result<Parts> {
+        self.connects.fetch_add(1, Ordering::SeqCst);
+        slicefs::DirBackend.connect(&Location::Dir(self.to.clone()), home)
+    }
+}
+
+/// The files of `dir`, sorted (none when it is not there).
+fn listing(dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = std::fs::read_dir(dir).map(|r| r.map(|e| e.unwrap().file_name()).collect()).unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// A seeded store in `dir/real` with the file `a.txt`, and a decoy store
+/// path `dir/decoy` with empty engine folders. An `App` whose backend
+/// connects the decoy to the seeded store.
+fn redirected(dir: &Path) -> (std::path::PathBuf, Arc<Redirect>, App) {
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"from the real store").unwrap();
+    let real = dir.join("real");
+    slicefs_cli::seed::run_seed(&real, &src, None).unwrap();
+    let decoy = dir.join("decoy");
+    for d in ["pack", "name"] {
+        std::fs::create_dir_all(decoy.join(d)).unwrap();
+    }
+    let redirect = Arc::new(Redirect { to: real, connects: AtomicUsize::new(0) });
+    let app = App::builder(Config::default()).backend(redirect.clone()).build().unwrap();
+    (decoy, redirect, app)
+}
+
+/// The bytes of the file `name` in the root of a started mount.
+fn read_file(started: &slicefs_cli::mount::Started, name: &str) -> Vec<u8> {
+    let (ino, attr) = started.fs.test_lookup(1, name).unwrap_or_else(|e| panic!("{name}: errno {e}"));
+    started.fs.test_read(ino, 0, attr.size as u32).unwrap()
+}
+
 fn app() -> App {
     App::new(Config::default()).unwrap()
 }
@@ -95,4 +148,23 @@ fn the_header_check_opens_the_store_through_the_app() {
     assert!(err.contains(NO_CONNECT), "{err}");
     assert!(backend.connects.load(Ordering::SeqCst) >= 1, "the App opened the store");
     assert!(mnt.is_dir(), "the mount point is made before the header check");
+}
+
+/// `start_in` opens the store only through the `App` that it gets: a
+/// writable mount and a read-only mount of the decoy path show the file of the
+/// seeded store, and no pack or name is written in the decoy. An open around
+/// the `App` would read the decoy, which has no header and no branch.
+#[test]
+fn start_in_opens_the_store_through_the_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let (decoy, redirect, app) = redirected(dir.path());
+    let before = (listing(&decoy.join("pack")), listing(&decoy.join("name")));
+    for read_only in [false, true] {
+        let args = StartArgs { read_only, gc_interval_secs: if read_only { 0 } else { 3600 }, ..StartArgs::default() };
+        let started = slicefs_cli::mount::start_in(&app, &decoy, &args, None).unwrap_or_else(|e| panic!("read_only {read_only}: {e}"));
+        assert_eq!(read_file(&started, "a.txt"), b"from the real store", "read_only {read_only}");
+        started.stop();
+    }
+    assert!(redirect.connects.load(Ordering::SeqCst) >= 2, "the App opened the store");
+    assert_eq!((listing(&decoy.join("pack")), listing(&decoy.join("name"))), before, "no open went around the App");
 }
