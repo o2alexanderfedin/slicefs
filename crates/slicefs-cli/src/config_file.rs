@@ -294,7 +294,7 @@ mod tests {
 
     #[test]
     fn other_variables_are_not_read() {
-        let env = [("SLICEFS_FUSE_TRACE", "1"), ("SLICEFS_NO_SUCH_KEY", "garbage"), ("SLICEFS_TEST_PANIC_CREATE", "x"), ("HOME", "/h")];
+        let env = [("SLICEFS_FUSE_TRACE", "1"), ("SLICEFS_NO_SUCH_KEY", "garbage"), ("SLICEFS_TEST_HOOK", "x"), ("HOME", "/h")];
         assert_eq!(run(&["stats", "/s"], &env), Ok(Config::default()));
         assert_eq!(run(&mount("/dev/null", &[]), &env).map(|c| c.mount), Ok(Default::default()));
     }

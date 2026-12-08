@@ -2,7 +2,8 @@
 
 use slicefs::{App, Config, HostConfig, MountConfig};
 use slicefs_cli::cli::Cmd;
-use slicefs_cli::mount::MountOptions;
+use slicefs_cli::lease::LeaseSetup;
+use slicefs_cli::mount::{MountOptions, StartArgs};
 use slicefs_cli::{mount, unmount};
 
 use super::fail;
@@ -33,8 +34,34 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
 /// `--root` with the branch). `json` is the global `--json`. Another command
 /// gives the default options.
 pub fn options(command: Cmd, host: &HostConfig, json: bool) -> MountOptions {
-    let _ = (command, host, json);
-    MountOptions::default()
+    let Some(dirty) = command.dirty_config() else { return MountOptions::default() };
+    let Cmd::Mount { mountpoint, store, noatime, cache_size, allow_other, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, meta_cache_size, workers, root, commit, temp, force_takeover, read_only, follow_interval, #[cfg(debug_assertions)] test_panic_create, .. } = command else {
+        return MountOptions::default();
+    };
+    let start = StartArgs {
+        noatime,
+        allow_other,
+        wal_strategy,
+        commit_interval_secs: commit_interval,
+        gc_interval_secs: gc_interval,
+        zstd_level: compression,
+        hash,
+        chunk_profile,
+        dirty,
+        meta_cache_size: Some(meta_cache_size),
+        root,
+        commit,
+        temp,
+        branch: host.branch.clone(),
+        local_dir: host.local_dir.clone(),
+        force_takeover,
+        read_only,
+        follow_interval_secs: follow_interval,
+        lease: LeaseSetup::default(),
+        #[cfg(debug_assertions)]
+        test_panic_create,
+    };
+    MountOptions { store, mountpoint, start, workers, backend, force, cache_size, json }
 }
 
 /// `command` with the keys of `c` in place of the values that the user did

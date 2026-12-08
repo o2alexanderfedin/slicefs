@@ -86,7 +86,8 @@ fn zero_workers_are_refused_before_the_mount_point_is_made() {
 fn the_header_check_opens_the_store_through_the_app() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
-    std::fs::create_dir_all(&store).unwrap();
+    // An engine folder: the header read opens the store only when it is there.
+    std::fs::create_dir_all(store.join("name")).unwrap();
     let mnt = dir.path().join("mnt");
     let backend = Arc::new(Refusing::default());
     let app = App::builder(Config::default()).backend(backend.clone()).build().unwrap();

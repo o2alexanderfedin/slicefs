@@ -554,20 +554,13 @@ fn check_mountpoint_not_in_use(mountpoint: &Path) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// Debug builds only (POOL-03 live check): with the variable below set to
-/// a number k of 1 or more, the k-th new entry of this mount panics at its
+/// Debug builds only (POOL-03 live check): with `k` (`--test-panic-create K`,
+/// a number of 1 or more), the k-th new entry of this mount panics at its
 /// half-done point (linked, its record not appended). Creates, mknods,
-/// symlinks and mkdirs count together. Any other value is ignored.
+/// symlinks and mkdirs count together. `None`: no test panic.
 #[cfg(debug_assertions)]
-fn set_test_panic_create(fs: &SliceFsFilesystem) {
-    let Ok(v) = std::env::var("SLICEFS_TEST_PANIC_CREATE") else { return };
-    let k = match v.trim().parse::<u64>() {
-        Ok(k) if k >= 1 => k,
-        _ => {
-            eprintln!("[{}] WARNING: SLICEFS_TEST_PANIC_CREATE={v:?} is not a number of 1 or more; ignored", ts());
-            return;
-        }
-    };
+fn set_test_panic_create(fs: &SliceFsFilesystem, k: Option<u64>) {
+    let Some(k) = k else { return };
     eprintln!(
         "[{}] WARNING: test panic set: new entry number {k} panics (creates, mknods, symlinks and mkdirs count together)",
         ts()
@@ -575,7 +568,7 @@ fn set_test_panic_create(fs: &SliceFsFilesystem) {
     let seen = std::sync::atomic::AtomicU64::new(0);
     fs.test_set_mkdir_hook(Some(Arc::new(move || {
         if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == k {
-            panic!("SLICEFS_TEST_PANIC_CREATE: test panic in new entry number {k}");
+            panic!("--test-panic-create: test panic in new entry number {k}");
         }
     })));
 }
@@ -1188,6 +1181,9 @@ impl Started {
 
 // ── run_mount ─────────────────────────────────────────────────────────────────
 
+/// The note that `--cache-size` prints when it is not the default.
+pub const CACHE_SIZE_NOTE: &str = "--cache-size has no effect: the store keeps no object cache";
+
 /// Run the `mount` subcommand.
 ///
 /// Loads the store, constructs the FUSE filesystem, and starts a blocking
@@ -1195,14 +1191,178 @@ impl Started {
 /// or `slicefs unmount`). The steps: pre-flight, [`start`], the signal
 /// handlers and the panic hook, `fuser::mount`, [`Started::stop`].
 ///
-/// The note that `--cache-size` prints when it is not the default.
-pub const CACHE_SIZE_NOTE: &str = "--cache-size has no effect: the store keeps no object cache";
-
-/// The fields of `opts` are the flags of the command ([`MountOptions`]). The
-/// store opens go through `app`.
+/// The fields of `opts` are the flags of the command ([`MountOptions`]):
+/// `cache_size` (`--cache-size`) is accepted and has no effect (the store keeps
+/// no object cache); a value other than the default 0 prints a note.
+/// `start.meta_cache_size` (`--meta-cache-size`) is the byte cap of the
+/// metadata node cache. `start.allow_other` passes the `allow_other` FUSE mount
+/// option (multi-user access). `backend` is the FUSE-T backend (macOS only):
+/// "fskit", the default and only one. `force` is accepted but currently unused.
+/// `start.dirty` holds the dirty-data values; they are checked before any side
+/// effect and set before the write-log replay. `workers` is the number of
+/// request worker threads (`None`: the default of `pool::default_workers`);
+/// with 1 there is no pool. `json` (`--json`) prints the line of a removed temp
+/// ref as one JSON line. `start.read_only` and `start.follow_interval_secs`
+/// (`--read-only`, `--follow-interval`) mount a branch read-only and set how
+/// often it looks for a new commit (see [`crate::follow`]). The store opens go
+/// through `app`.
 pub fn run_mount(app: &slicefs::App, opts: &MountOptions) -> Result<(), Box<dyn std::error::Error>> {
-    let _ = (app, opts);
-    Ok(())
+    let MountOptions { store, mountpoint, start: args, workers, backend, force, cache_size, json } = opts;
+    let (store_path, mountpoint, json) = (store.as_path(), mountpoint.as_path(), *json);
+    // The allocator first, before any thread of the mount starts (Phase 21 [Allocator]).
+    let mmap_threshold = crate::alloc_tune::tune_at_start();
+    if *cache_size != 0 {
+        eprintln!("{CACHE_SIZE_NOTE}");
+    }
+    // Pre-flight: refuse bad dirty-data values before anything changes.
+    args.dirty.check()?;
+
+    // The request worker count, read once (Phase 21).
+    let (n_workers, how) = match workers {
+        Some(n) => (*n, "set"),
+        None => (crate::pool::default_workers(), "default"),
+    };
+    if n_workers == 0 {
+        return Err("--workers must be at least 1".into());
+    }
+    println!("Workers: {n_workers} ({how})");
+    match mmap_threshold {
+        Some(b) => println!("Allocator: mmap threshold {b} bytes (fixed)"),
+        None => println!("Allocator: system default"),
+    }
+
+    // Pre-flight: create mountpoint directory if it doesn't exist.
+    if !mountpoint.exists() {
+        std::fs::create_dir_all(mountpoint)
+            .map_err(|e| format!("failed to create mountpoint {}: {}", mountpoint.display(), e))?;
+    }
+
+    // Pre-flight: reject if mountpoint is already in use.
+    check_mountpoint_not_in_use(mountpoint)?;
+
+    // Pre-flight: the store header (an early refusal, before the backend choice).
+    header::check_in(app, store_path, header::Want::Mount)?;
+
+    // ── macOS: Backend selection ──────────────────────────────────────────────
+    //
+    // Detect FUSE-T version and select the best available backend before
+    // touching the store. Errors here abort before any state is modified.
+    #[cfg(target_os = "macos")]
+    let (selected_backend, fuse_t_version) = {
+        use crate::backend::{parse_backend_flag, select_backend_auto};
+        let requested: Option<crate::backend::FuseTBackend> = backend
+            .as_deref()
+            .map(parse_backend_flag)
+            .transpose()
+            .map_err(|e: String| -> Box<dyn std::error::Error> { e.into() })?;
+        select_backend_auto(requested, *force)
+            .map_err(|e: String| -> Box<dyn std::error::Error> { e.into() })?
+    };
+
+    // Suppress "unused variable" warnings on non-macOS for the parameters that
+    // exist but are not used without the macos cfg.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (backend, force);
+    }
+
+    // Only the mount daemon logs its pack syncs (`[t=..][pack] ...` on
+    // stderr), also for the replay of its start. An offline command that
+    // replays a write log (`root commit`) prints no such line.
+    chunk_store::LOG_SYNCS.store(true, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    let started = start(store_path, args, Some(&selected_backend))?;
+    #[cfg(not(target_os = "macos"))]
+    let started = start(store_path, args, None)?;
+
+    // ── Mount + startup log ────────────────────────────────────────────────────
+
+    // macOS: the unmount watcher prints this when the mount really appears.
+    #[cfg(target_os = "macos")]
+    let mounted_msg = format!(
+        "SliceFS mounted at {} (backend: {}, fuse-t: {}.{}.{})",
+        mountpoint.display(),
+        selected_backend.as_mount_option().trim_start_matches("backend="),
+        fuse_t_version.0,
+        fuse_t_version.1,
+        fuse_t_version.2,
+    );
+
+    #[cfg(not(target_os = "macos"))]
+    println!("SliceFS mounted at {}", mountpoint.display());
+
+    // mount blocks until the FUSE session ends. SIGTERM, SIGINT and SIGHUP
+    // unmount the mount point, so the session ends and destroy() runs (the
+    // vendored fuser registers no signal handlers).
+    {
+        let mp = mountpoint.to_path_buf();
+        if let Err(e) = crate::signals::install(move |_| crate::unmount::try_soft_unmount(&mp)) {
+            eprintln!("[{}] WARNING: no signal handlers ({e}); stop the mount with `slicefs unmount`", ts());
+        }
+    }
+    // The FUSE-T server may not exit at unmount (its SMB server did not), so
+    // the session would never end (no destroy, no final commit): end it when
+    // the mount is gone.
+    #[cfg(target_os = "macos")]
+    let unmount_watch_shutdown = crate::stop::StopSignal::new();
+    #[cfg(target_os = "macos")]
+    let unmount_watch =
+        crate::fuset_watch::spawn_unmount_watcher(mountpoint, mounted_msg, Arc::clone(&unmount_watch_shutdown));
+
+    // POOL-03: a panic on a request thread (the reader or a worker) aborts
+    // the daemon before the unwind: no reply for the half-done request and
+    // no destroy() commit of it; the write log replays at the next mount.
+    crate::pool::install_abort_hook();
+    // Debug builds only: the test panic of the POOL-03 live check. It is set
+    // after the write-log replay, so the entries of the replay do not count.
+    #[cfg(debug_assertions)]
+    set_test_panic_create(&started.fs, args.test_panic_create);
+
+    // The request pool: only for 2 or more workers (1 runs each request on
+    // the reader thread). A spawn error is a mount error, and goes through
+    // the stop steps below.
+    #[allow(unused_mut, reason = "only the macOS code changes mounted")]
+    let mut mounted = match (n_workers >= 2).then(|| crate::pool::Pool::new(n_workers)).transpose() {
+        Ok(pool) => mount(
+            crate::fuse_callbacks::MountedFs::new(Arc::clone(&started.fs), pool),
+            mountpoint,
+            &started.config,
+        ),
+        Err(e) => Err(std::io::Error::other(format!("cannot start {n_workers} request workers: {e}"))),
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        unmount_watch_shutdown.stop();
+        let seen = unmount_watch.join().unwrap_or(true);
+        if mounted.is_ok() && !seen {
+            mounted = Err(std::io::Error::other(format!(
+                "the FUSE-T session ended, but no volume was mounted at {} (backend: {}). \
+                 If the FUSE-T extension is not enabled: {}",
+                mountpoint.display(),
+                selected_backend.as_mount_option().trim_start_matches("backend="),
+                crate::backend::ENABLE_FSKIT_HINT,
+            )));
+        }
+    }
+
+    // mount has returned: the FUSE session ended (destroy() ran after a
+    // clean unmount). Stop the threads and release the locks, also when
+    // mount failed. The line of a removed temp ref comes before the error of
+    // the mount, so its final commit is printed in both cases.
+    let report = started.stop();
+    if let Some(line) = report.temp.as_ref().and_then(|end| temp_end_line(end, json)) {
+        println!("{line}");
+    }
+    mounted?;
+
+    print_lock_rows();
+
+    println!("SliceFS unmounted.");
+
+    // A failed final commit keeps every step above (the ref stays, the
+    // lines are printed), and the process exits with code 1.
+    report.result()
 }
 
 /// A lock-stats build (feature `lock-stats`) prints one `lock_row` line per
