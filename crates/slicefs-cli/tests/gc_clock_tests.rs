@@ -15,12 +15,14 @@
 //! pairs, which take 6 s to 10 s on a busy machine (measured). The other polls
 //! of the wait take microseconds.
 
+mod common;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use slicefs::{App, Config, Location, OpenMode, StoreOpener};
-use slicefs_cli::gc::{gc_report_in, GcOptions};
+use slicefs_cli::gc::{gc_report, GcOptions};
 use storage::Space;
 use storage_engine::conformance::VirtualClock;
 use storage_engine::{Clock, Reader, Store, Tuning};
@@ -49,7 +51,7 @@ fn seeded(app: &App, dir: &Path) -> std::path::PathBuf {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.join("store");
-    slicefs_cli::seed::run_seed_full_in(app, &store, &src, None, None, None, &[]).unwrap();
+    slicefs_cli::seed::run_seed_full(app, &store, &src, None, None, None, &[]).unwrap();
     store
 }
 
@@ -72,7 +74,7 @@ fn gc_waits_for_a_dead_lease_with_no_proof_on_the_clock_of_the_app() {
     assert_eq!(bare.t.expire, Duration::from_secs(15 * 60), "the default expire");
     let start = clock.now();
     let wall = Instant::now();
-    let report = gc_report_in(&app, &store, &GcOptions::default()).unwrap();
+    let report = gc_report(&app, &store, &GcOptions::default()).unwrap();
     let took = wall.elapsed();
 
     assert!(took < FAST, "gc took {took:?} of wall time:\n{report}");

@@ -25,7 +25,8 @@ const S_IFREG: u32 = 0o100_000;
 
 /// Helper: create a seeded store with one committed file and WAL shut down.
 fn make_seeded_store(store_dir: &TempDir) {
-    slicefs_cli::header::create(store_dir.path()).unwrap();
+    let app = common::app(None);
+    slicefs_cli::header::create(&app, store_dir.path()).unwrap();
 
     let (io, log) = common::open_on_host(store_dir.path());
     let io = Arc::new(Mutex::new(io));
@@ -44,7 +45,8 @@ fn make_seeded_store(store_dir: &TempDir) {
 
 /// Helper: create a store with a dead entry (created then unlinked before commit).
 fn make_store_with_dead_entries(store_dir: &TempDir) {
-    slicefs_cli::header::create(store_dir.path()).unwrap();
+    let app = common::app(None);
+    slicefs_cli::header::create(&app, store_dir.path()).unwrap();
 
     let (io, log) = common::open_on_host(store_dir.path());
     let io = Arc::new(Mutex::new(io));
@@ -74,10 +76,11 @@ fn make_store_with_dead_entries(store_dir: &TempDir) {
 /// A freshly seeded store with all entries live should report 0 removed.
 #[test]
 fn test_run_gc_clean_store_reports_zero_removed() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     make_seeded_store(&store_dir);
 
-    let result = run_gc(store_dir.path(), &GcOptions::default());
+    let result = run_gc(&app, store_dir.path(), &GcOptions::default());
     assert!(result.is_ok(), "run_gc should succeed on clean store: {:?}", result.err());
 }
 
@@ -87,10 +90,11 @@ fn test_run_gc_clean_store_reports_zero_removed() {
 /// Post-GC segment reload should still be able to reconstruct state.
 #[test]
 fn test_run_gc_with_dead_entries_compacts() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     make_store_with_dead_entries(&store_dir);
 
-    let result = run_gc(store_dir.path(), &GcOptions::default());
+    let result = run_gc(&app, store_dir.path(), &GcOptions::default());
     assert!(result.is_ok(), "run_gc should succeed on store with dead entries: {:?}", result.err());
 
     // After GC, store should still be loadable and the live file still reachable
@@ -134,9 +138,10 @@ fn test_cli_parses_gc_subcommand() {
 /// before and after. The last round did nothing: that is why the command stops.
 #[test]
 fn test_gc_report_has_the_expiry_line_the_round_lines_and_the_store_size() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     make_store_with_dead_entries(&store_dir);
-    let report = slicefs_cli::gc::gc_report(store_dir.path(), &GcOptions::default()).unwrap();
+    let report = slicefs_cli::gc::gc_report(&app, store_dir.path(), &GcOptions::default()).unwrap();
     println!("{report}");
     assert!(report.starts_with("expiry: no ended ref\n"), "{report}");
     let rounds: Vec<&str> = report.lines().filter(|l| l.starts_with("gc: ")).collect();
@@ -207,8 +212,8 @@ fn read_big(fs: &slicefs_cli::filesystem::SliceFsFilesystem, name: &str) -> Opti
 }
 
 /// Mounts `args`, runs `f`, and unmounts clean (the final commit).
-fn mounted<T>(store: &Path, args: slicefs_cli::mount::StartArgs, f: impl FnOnce(&slicefs_cli::mount::Started) -> T) -> T {
-    let started = slicefs_cli::mount::start(store, &args, None).unwrap_or_else(|e| panic!("start: {e}"));
+fn mounted<T>(app: &slicefs::App, store: &Path, args: slicefs_cli::mount::StartArgs, f: impl FnOnce(&slicefs_cli::mount::Started) -> T) -> T {
+    let started = slicefs_cli::mount::start(app, store, &args, None).unwrap_or_else(|e| panic!("start: {e}"));
     let out = f(&started);
     assert!(started.fs.shutdown(), "the final commit must work");
     started.stop();
@@ -248,15 +253,16 @@ fn check_files(started: &slicefs_cli::mount::Started, seeds: std::ops::Range<u64
 /// of `a`, the tag and the pin read back whole.
 #[test]
 fn gc_frees_deleted_files_and_keeps_every_ref() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.path().join("store");
-    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+    slicefs_cli::seed::run_seed(&app, &store, &src, None).unwrap();
 
     // Batch 1: the files 1 to 10.
-    mounted(&store, branch_a(), |s| {
+    mounted(&common::app(None), &store, branch_a(), |s| {
         for seed in 1..=FILES as u64 {
             write_big(&s.fs, &name_of(seed), &data(seed, FILE_LEN));
         }
@@ -268,13 +274,13 @@ fn gc_frees_deleted_files_and_keeps_every_ref() {
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
 
     // Batch 2: the files 11 to 20, and then they go, with file 1.
-    mounted(&store, branch_a(), |s| {
+    mounted(&common::app(None), &store, branch_a(), |s| {
         for seed in FILES as u64 + 1..=2 * FILES as u64 {
             write_big(&s.fs, &name_of(seed), &data(seed, FILE_LEN));
         }
         s.fs.meta().commit().unwrap();
     });
-    mounted(&store, branch_a(), |s| {
+    mounted(&common::app(None), &store, branch_a(), |s| {
         for seed in FILES as u64 + 1..=2 * FILES as u64 {
             assert!(matches!(slicefs_cli::handlers::handle_unlink(&s.fs, 1, &name_of(seed)), slicefs_cli::handlers::EmptyResult::Ok));
         }
@@ -294,12 +300,12 @@ fn gc_frees_deleted_files_and_keeps_every_ref() {
     assert!(!text.contains("collection is off"), "{text}");
 
     // The head of `a`: files 2 to 10; the tag and the pin: files 1 to 10.
-    mounted(&store, branch_a(), |s| {
+    mounted(&common::app(None), &store, branch_a(), |s| {
         check_files(s, 2..FILES as u64 + 1, 11..2 * FILES as u64 + 1);
         assert!(read_big(&s.fs, &name_of(1)).is_none());
     });
     for r in ["t", "p"] {
-        let started = slicefs_cli::mount::start(&store, &on_ref(r), None).unwrap_or_else(|e| panic!("start {r}: {e}"));
+        let started = slicefs_cli::mount::start(&app, &store, &on_ref(r), None).unwrap_or_else(|e| panic!("start {r}: {e}"));
         check_files(&started, 1..FILES as u64 + 1, FILES as u64 + 1..2 * FILES as u64 + 1);
         started.stop();
     }
@@ -307,25 +313,26 @@ fn gc_frees_deleted_files_and_keeps_every_ref() {
 
 // ── Test 7: gc takes no store lock ──────────────────────────────────────────
 
-/// Short times of the lease: a round waits for a live writer to renew.
-fn quick() -> slicefs_cli::lease::LeaseSetup {
-    let times = slicefs_cli::lease::LeaseTimes { renew: std::time::Duration::from_millis(200), poll: std::time::Duration::from_millis(50), expire: std::time::Duration::from_secs(3) };
-    slicefs_cli::lease::LeaseSetup { times: Some(times), ..Default::default() }
+/// The `App` of a mount and a gc that run together, with short times of the
+/// lease: a round waits for a live writer to renew.
+fn quick() -> slicefs::App {
+    common::app_with(common::short_lease(std::time::Duration::from_millis(200), std::time::Duration::from_millis(50), std::time::Duration::from_secs(3)))
 }
 
 /// `slicefs gc` runs while a mount holds the store. The mount goes on, and
 /// what it wrote before and after the round reads back.
 #[test]
 fn gc_runs_beside_a_writable_mount() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.path().join("store");
-    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+    slicefs_cli::seed::run_seed(&app, &store, &src, None).unwrap();
 
-    let args = slicefs_cli::mount::StartArgs { lease: quick(), ..Default::default() };
-    mounted(&store, args, |s| {
+    let quick = quick();
+    mounted(&quick, &store, slicefs_cli::mount::StartArgs::default(), |s| {
         write_big(&s.fs, "a.bin", &data(1, MIB));
         write_big(&s.fs, "gone.bin", &data(2, MIB));
         s.fs.meta().commit().unwrap();
@@ -333,7 +340,7 @@ fn gc_runs_beside_a_writable_mount() {
         s.fs.meta().commit().unwrap();
         assert!(common::writer_of(&store, &common::branch()).is_some(), "the mount holds the lease of its branch");
 
-        let report = slicefs_cli::gc::gc_report(&store, &GcOptions { lease: quick(), ..GcOptions::default() }).unwrap_or_else(|e| panic!("gc beside the mount: {e}"));
+        let report = slicefs_cli::gc::gc_report(&quick, &store, &GcOptions::default()).unwrap_or_else(|e| panic!("gc beside the mount: {e}"));
         assert!(report.lines().any(|l| l.starts_with("gc: freed ")), "{report}");
 
         write_big(&s.fs, "b.bin", &data(3, MIB));
@@ -352,14 +359,15 @@ fn gc_runs_beside_a_writable_mount() {
 /// `gc_runs_beside_a_writable_mount`).
 #[test]
 fn gc_refuses_beside_a_shared_reader() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     make_seeded_store(&store_dir);
     let store = store_dir.path();
-    let reader = slicefs_cli::header::lock_read_mount(store).unwrap();
-    let err = run_gc(store, &GcOptions::default()).unwrap_err().to_string();
+    let reader = slicefs_cli::header::lock_read_mount(&app, store).unwrap();
+    let err = run_gc(&app, store, &GcOptions::default()).unwrap_err().to_string();
     assert!(err.contains("is in use") && err.contains("read-only mount or a rehash"), "{err}");
     drop(reader);
-    run_gc(store, &GcOptions::default()).unwrap();
+    run_gc(&app, store, &GcOptions::default()).unwrap();
 }
 
 // ── A process that holds a commit is killed ─────────────────────────────────
@@ -376,16 +384,17 @@ const CHILD_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 #[test]
 #[ignore = "runs as the child of the gc tests of a killed hold, with GC_HOLD_CHILD set"]
 fn gc_hold_child() {
+    let app = common::app(None);
     use std::io::Write;
     let Ok(store) = std::env::var("GC_HOLD_CHILD") else { return };
     let store = Path::new(&store);
-    let refs = slicefs_cli::content::ref_map(store).unwrap();
+    let refs = slicefs_cli::open::ref_map(&app, store).unwrap();
     let branch = refs.list(&[metadata::names::RefKind::Branch]).unwrap().into_iter().next().expect("the branch of the seed");
     let _front = refs.open_front(&branch).unwrap();
     let _held = match std::env::var("GC_HOLD_VIA").as_deref() {
         Ok("ref") => {
             drop(_front);
-            Some(slicefs_cli::content::store_io_read_ref(store, &branch.engine_name, true, true, &slicefs_cli::lease::LeaseSetup::default()).unwrap())
+            Some(slicefs_cli::open::store_io_read_ref(&app, store, &branch.engine_name, true, true).unwrap())
         }
         _ => None,
     };
@@ -425,13 +434,14 @@ fn gc_does_not_wait_for_a_killed_rehash_scrub_or_stats_hold() {
 /// A child holds a commit by the way `via` ([`gc_hold_child`]) and is killed
 /// with SIGKILL; then gc runs with `expire` 60 s and must not wait for it.
 fn gc_after_a_killed_hold(via: &str) {
+    let app = common::app(None);
     use std::process::{Command, Stdio};
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.path().join("store");
-    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+    slicefs_cli::seed::run_seed(&app, &store, &src, None).unwrap();
     let before = entries(&store.join("lease"));
 
     let out = dir.path().join("child.out");
@@ -463,13 +473,12 @@ fn gc_after_a_killed_hold(via: &str) {
     child.wait().unwrap();
     assert_eq!(entries(&store.join("lease")), before + 1, "the hold of the killed process stays");
 
-    let times = slicefs_cli::lease::LeaseTimes { renew: std::time::Duration::from_millis(200), poll: std::time::Duration::from_millis(50), expire: std::time::Duration::from_secs(60) };
-    let opts = GcOptions { lease: slicefs_cli::lease::LeaseSetup { times: Some(times), ..Default::default() }, ..GcOptions::default() };
+    let slow = common::app_with(common::short_lease(std::time::Duration::from_millis(200), std::time::Duration::from_millis(50), std::time::Duration::from_secs(60)));
     let t = std::time::Instant::now();
-    let report = slicefs_cli::gc::gc_report(&store, &opts).unwrap();
+    let report = slicefs_cli::gc::gc_report(&slow, &store, &GcOptions::default()).unwrap();
     assert!(t.elapsed() < std::time::Duration::from_secs(20), "gc waited {:?} for a dead hold:\n{report}", t.elapsed());
     assert!(report.contains("expired 1;"), "the hold of the killed process ends:\n{report}");
     assert_eq!(entries(&store.join("lease")), before, "no lease record of the child or of gc stays");
-    let locks = std::fs::read_dir(slicefs_cli::content::journal_dir(&store, None)).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(storage_engine::liveness::LOCK_PREFIX)).count();
+    let locks = std::fs::read_dir(slicefs::HostPlaces::journal_dir(&app, &slicefs::Location::Dir(store.clone()), None)).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(storage_engine::liveness::LOCK_PREFIX)).count();
     assert_eq!(locks, 0, "no lock file stays");
 }

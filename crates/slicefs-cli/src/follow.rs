@@ -45,7 +45,7 @@ use metadata::store_io::StoreIo;
 
 use crate::content::Content;
 use crate::filesystem::SliceFsFilesystem;
-use crate::lease::{LeaseSetup, Sink};
+use crate::lease::Sink;
 use crate::stop::StopSignal;
 
 /// The most live views of a following mount (WR-06 of the Phase 41 review):
@@ -189,13 +189,12 @@ impl Following {
     }
 }
 
-/// What a view of the branch is made from: the services that open the store,
-/// the store, the branch and the settings of the hold.
+/// What a view of the branch is made from: the services that open the store
+/// (also the times of the hold), the store and the branch.
 pub struct Source {
     app: slicefs::App,
     store_path: PathBuf,
     branch: String,
-    lease: LeaseSetup,
     meta_cache_size: usize,
     es: storage_engine::Store,
 }
@@ -204,9 +203,9 @@ impl Source {
     /// The source of the views of `branch` of the store `store_path`. Each
     /// open of the store, also the opens of the follower thread, goes through
     /// `app` (a clone of it: one `Arc`).
-    pub fn new(app: &slicefs::App, store_path: &Path, branch: &str, lease: &LeaseSetup, meta_cache_size: usize) -> io::Result<Source> {
-        let es = crate::open::engine_store_for_read(app, store_path, lease)?;
-        Ok(Source { app: app.clone(), store_path: store_path.to_path_buf(), branch: branch.to_owned(), lease: lease.clone(), meta_cache_size, es })
+    pub fn new(app: &slicefs::App, store_path: &Path, branch: &str, meta_cache_size: usize) -> io::Result<Source> {
+        let es = crate::open::engine_store_for_read(app, store_path)?;
+        Ok(Source { app: app.clone(), store_path: store_path.to_path_buf(), branch: branch.to_owned(), meta_cache_size, es })
     }
 
     /// The branch that the views show.
@@ -218,7 +217,7 @@ impl Source {
     /// with a hold, and the tree of the commit. A branch with no commit is an
     /// error that names the branch.
     pub fn open_view(&self) -> Result<Arc<View>, Box<dyn Error>> {
-        let (mut node_io, commit) = crate::open::store_io_read_branch_held(&self.app, &self.store_path, &self.branch, &self.lease).map_err(|e| {
+        let (mut node_io, commit) = crate::open::store_io_read_branch_held(&self.app, &self.store_path, &self.branch).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 io::Error::other(no_commit_text(&self.store_path, &self.branch))
             } else {

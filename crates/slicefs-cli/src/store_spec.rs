@@ -108,20 +108,14 @@ pub fn check_stores(stores: &[&Path], local: Option<&Path>, s3: &S3Options) -> R
     Ok(())
 }
 
-/// The engine store of `spec`, from the factory of an `App` of `s3` and
-/// `local` ([`slicefs::StoreOpener::open_store`], a bare open). A directory
-/// store is the one of [`chunk_store::engine::dir_store`] (its temporary files
-/// in `local/scratch` of the directory). An S3 store keeps its temporary files
-/// in `scratch` of its own folder in `local` (`--local-dir`, made by the open,
-/// see [`slicefs::HostPlaces::journal_dir`]) and needs it. The store has the default hasher and
-/// tuning. Nothing is written to the store.
-pub fn open_store(spec: &StoreSpec, s3: &S3Options, local: Option<&Path>) -> io::Result<Store> {
-    refuse_without_feature(spec)?;
-    open_store_in(&crate::compose::app_from(None, local.map(Path::to_path_buf), None, s3)?, spec, &OpenMode::bare())
-}
-
-/// The engine store of `spec` from the factory of `app`, built as `mode` says.
-pub fn open_store_in(app: &impl StoreOpener, spec: &StoreSpec, mode: &OpenMode) -> io::Result<Store> {
+/// The engine store of `spec` from the factory of `app`, built as `mode` says
+/// ([`slicefs::StoreOpener::open_store`]). A directory store is the one of
+/// [`chunk_store::engine::dir_store`] (its temporary files in `local/scratch`
+/// of the directory). An S3 store keeps its temporary files in `scratch` of its
+/// own folder in the local folder of `app` (`--local-dir`, made by the open,
+/// see [`slicefs::HostPlaces::journal_dir`]) and needs it. A bare open writes
+/// nothing to the store.
+pub fn open_store(app: &impl StoreOpener, spec: &StoreSpec, mode: &OpenMode) -> io::Result<Store> {
     refuse_without_feature(spec)?;
     app.open_store(&spec.location(), mode)
 }
@@ -181,7 +175,18 @@ mod tests {
         if let Some(e) = endpoint {
             c = c.s3_endpoint(e);
         }
-        crate::compose::app(c.build().unwrap()).unwrap()
+        app(c.build().unwrap())
+    }
+
+    /// The `App` of `config`, with the S3 backend in a build with the feature
+    /// `s3` (what `main` builds).
+    fn app(config: slicefs::Config) -> slicefs::App {
+        #[cfg(feature = "s3")]
+        let s3 = config.s3.clone();
+        let builder = slicefs::App::builder(config);
+        #[cfg(feature = "s3")]
+        let builder = builder.backend(std::sync::Arc::new(slicefs::backend::S3Backend::new(s3)));
+        builder.build().unwrap()
     }
 
     /// The host folder of `store` with the services `app` (no `--local-dir`
@@ -282,29 +287,31 @@ mod tests {
     #[test]
     fn a_default_build_cannot_open_an_s3_store() {
         let s3_store = Path::new("s3://b/p");
+        let a = app_of(None, None);
         for e in [
-            open_store(&StoreSpec::parse(s3_store).unwrap(), &S3Options::default(), Some(Path::new("/l"))).map(drop).unwrap_err(),
+            open_store(&app_of(Some(Path::new("/l")), None), &StoreSpec::parse(s3_store).unwrap(), &OpenMode::bare()).map(drop).unwrap_err(),
 
-            crate::header::read(s3_store).unwrap_err(),
-            crate::header::has_data(s3_store).unwrap_err(),
-            crate::header::rehash_done(s3_store).unwrap_err(),
-            crate::content::open(s3_store).map(drop).unwrap_err(),
-            crate::gc::store_usage(s3_store).map(drop).unwrap_err(),
+            crate::header::read(&a, s3_store).unwrap_err(),
+            crate::header::has_data(&a, s3_store).unwrap_err(),
+            crate::header::rehash_done(&a, s3_store).unwrap_err(),
+            crate::open::open(&a, s3_store).map(drop).unwrap_err(),
+            crate::gc::store_usage(&a, s3_store).map(drop).unwrap_err(),
         ] {
             assert!(e.to_string().contains(NO_FEATURE), "{e}");
         }
-        assert!(crate::content::require_store(s3_store).unwrap_err().contains(NO_FEATURE));
-        assert!(crate::header::only_engine_leftovers_in(&slicefs::App::new(slicefs::Config::default()).unwrap(), s3_store).unwrap_err().to_string().contains(NO_FEATURE));
+        assert!(crate::content::require_store(&a, s3_store).unwrap_err().contains(NO_FEATURE));
+        assert!(crate::header::only_engine_leftovers(&a, s3_store).unwrap_err().to_string().contains(NO_FEATURE));
     }
 
     #[cfg(feature = "s3")]
     #[test]
     fn an_s3_store_needs_a_local_dir_before_any_network_call() {
         let spec = StoreSpec::parse(Path::new("s3://b/p")).unwrap();
-        let e = open_store(&spec, &S3Options::default(), None).map(drop).unwrap_err();
+        let e = open_store(&app_of(None, None), &spec, &OpenMode::bare()).map(drop).unwrap_err();
         assert_eq!(e.to_string(), NEEDS_LOCAL);
-        let info = S3Options { endpoint: Some("http://u:p@h".into()), ..S3Options::default() };
-        assert!(open_store(&spec, &info, Some(Path::new("/nonexistent/never-made"))).map(drop).unwrap_err().to_string().contains("user name"));
+        // An endpoint with user info makes no `App`, so no open and no folder.
+        let info = slicefs::Config::builder().s3_endpoint("http://u:p@h").local_dir("/nonexistent/never-made").build();
+        assert!(info.unwrap_err().to_string().contains("user name"));
         assert!(!Path::new("/nonexistent/never-made").exists());
     }
 

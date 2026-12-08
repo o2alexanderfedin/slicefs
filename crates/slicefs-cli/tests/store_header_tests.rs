@@ -60,12 +60,13 @@ fn seeded() -> TempDir {
 /// once, so a test that needs a flag makes the store with it: the hidden
 /// `--format-line` option of `seed`).
 fn seeded_with(lines: &[&str]) -> TempDir {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    seed::run_seed_full(&dir.path().join("store"), &src, None, None, None, &lines).unwrap();
+    seed::run_seed_full(&app, &dir.path().join("store"), &src, None, None, None, &lines).unwrap();
     dir
 }
 
@@ -73,30 +74,33 @@ type Outcome = Result<(), String>;
 
 /// Each command that writes the store, as (name, result).
 fn write_commands(dir: &Path) -> Vec<(&'static str, Outcome)> {
+    let app = common::app(None);
     let (store, src) = (&dir.join("store"), &dir.join("src"));
     let s = |r: Result<(), Box<dyn std::error::Error>>| r.map_err(|e| e.to_string());
     let io = |r: std::io::Result<content::Content>| r.map(drop).map_err(|e| e.to_string());
     vec![
-        ("gc", gc::gc_report(store, &gc::GcOptions::default()).map(drop).map_err(|e| e.to_string())),
-        ("seed", s(seed::run_seed(store, src, None))),
-        ("rehash", s(rehash::run_rehash(store, Some(&dir.join("copy")), Some("sha256"), None, false))),
-        ("content::open", io(content::open(store))),
+        ("gc", gc::gc_report(&app, store, &gc::GcOptions::default()).map(drop).map_err(|e| e.to_string())),
+        ("seed", s(seed::run_seed(&app, store, src, None))),
+        ("rehash", s(rehash::run_rehash(&app, store, Some(&dir.join("copy")), Some("sha256"), None, false))),
+        ("open::open", io(slicefs_cli::open::open(&app, store))),
     ]
 }
 
 /// Each command that only reads the store, as (name, result).
 fn read_commands(dir: &Path) -> Vec<(&'static str, Outcome)> {
+    let app = common::app(None);
     let store = &dir.join("store");
     let s = |r: Result<(), Box<dyn std::error::Error>>| r.map_err(|e| e.to_string());
     vec![
-        ("stats", s(stats::run_stats(&slicefs_cli::compose::current().unwrap(), store, false))),
-        ("scrub", s(scrub::run_scrub(store, false))),
-        ("content::open_read_only", content::open_read_only(store).map(drop).map_err(|e| e.to_string())),
+        ("stats", s(stats::run_stats(&app, store, false))),
+        ("scrub", s(scrub::run_scrub(&app, store, false))),
+        ("open::open_read_only", slicefs_cli::open::open_read_only(&app, store).map(drop).map_err(|e| e.to_string())),
     ]
 }
 
 fn mount(store: &Path, args: &StartArgs) -> Outcome {
-    start(store, args, None).map(|s| {
+    let app = common::app(None);
+    start(&app, store, args, None).map(|s| {
         s.stop();
     }).map_err(|e| e.to_string())
 }
@@ -127,13 +131,14 @@ fn incompat_flag_is_refused_at_every_open_point() {
 /// also gc (it writes nothing).
 #[test]
 fn ro_compat_flag_refuses_write_commands() {
+    let app = common::app(None);
     let dir = seeded_with(&[RO]);
     let store = dir.path().join("store");
     let before = tree(&store);
     assert_refused(&write_commands(dir.path()), &["test-ro-feature", "r-test"]);
     assert_eq!(tree(&store), before, "the store tree does not change");
 
-    assert_refused(&[("gc", gc::gc_report(&store, &gc::GcOptions::default()).map(drop).map_err(|e| e.to_string()))], &["test-ro-feature"]);
+    assert_refused(&[("gc", gc::gc_report(&app, &store, &gc::GcOptions::default()).map(drop).map_err(|e| e.to_string()))], &["test-ro-feature"]);
     assert_eq!(tree(&store), before, "gc writes nothing");
 }
 
@@ -192,7 +197,7 @@ fn a_format_6_store_is_refused() {
     plant_format_file(&store, 6, "metadata and file content in packs, tagged object IDs");
     let results = [
         ("mount", mount(&store, &StartArgs::default())),
-        ("stats", stats::run_stats(&slicefs_cli::compose::current().unwrap(), &store, false).map_err(|e| e.to_string())),
+        ("stats", stats::run_stats(&common::app(None), &store, false).map_err(|e| e.to_string())),
     ];
     assert_refused(&results, &["store format 6 in a FORMAT file is not supported", "no migration tool"]);
 }
@@ -235,7 +240,7 @@ fn a_format_8_store_is_refused() {
         let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with(drop_prefix)).collect();
         let other = TempDir::new().unwrap();
         common::make_header(other.path(), &(kept.join("\n") + "\n"));
-        let results = [("mount", mount(other.path(), &StartArgs::default())), ("stats", stats::run_stats(&slicefs_cli::compose::current().unwrap(), other.path(), false).map_err(|e| e.to_string()))];
+        let results = [("mount", mount(other.path(), &StartArgs::default())), ("stats", stats::run_stats(&common::app(None), other.path(), false).map_err(|e| e.to_string()))];
         assert_refused(&results, &["FORMAT line"]);
     }
 }
@@ -246,6 +251,7 @@ fn a_format_8_store_is_refused() {
 /// the store changes and no lock file is left.
 #[test]
 fn an_interim_flat_map_store_is_refused_with_m19() {
+    let app = common::app(None);
     use metadata::commit::{write_commit, Commit};
     use metadata::store_io::{put_value, NodeWriter};
     use metadata::wal::WalConfig;
@@ -256,7 +262,7 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
     {
         // A 197-byte root record whose five map fields are plain values,
         // committed as the head of the branch.
-        let (meta, io, _log) = load_store(&store, WalConfig::PerOp, None).unwrap();
+        let (meta, io, _log) = load_store(&app, &store, WalConfig::PerOp, None).unwrap();
         let cs = std::sync::Arc::clone(io.lock().unwrap().store());
         let mut root = Vec::new();
         root.extend_from_slice(&1u64.to_le_bytes());
@@ -297,8 +303,8 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
         release: "r-test".to_string(),
     };
     let results = [
-        ("load_store", load_store(&store, WalConfig::PerOp, None).map(drop).map_err(|e| e.to_string())),
-        ("load_store_read_only", load_store_read_only(&store, &flag).map(drop).map_err(|e| e.to_string())),
+        ("load_store", load_store(&app, &store, WalConfig::PerOp, None).map(drop).map_err(|e| e.to_string())),
+        ("load_store_read_only", load_store_read_only(&app, &store, &flag).map(drop).map_err(|e| e.to_string())),
         ("mount", mount(&store, &StartArgs::default())),
     ];
     for (name, r) in &results {
@@ -328,25 +334,27 @@ fn seed_writes_the_header_first() {
 /// nothing.
 #[test]
 fn an_empty_store_read_writes_nothing() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     std::fs::create_dir_all(dir.path().join("pack")).unwrap();
-    stats::run_stats(&slicefs_cli::compose::current().unwrap(), dir.path(), false).unwrap();
+    stats::run_stats(&app, dir.path(), false).unwrap();
     assert!(!dir.path().join(FORMAT_FILE).exists(), "no FORMAT file is written");
-    assert!(header::read(dir.path()).unwrap().is_none(), "no header is written");
+    assert!(header::read(&app, dir.path()).unwrap().is_none(), "no header is written");
     assert!(!dir.path().join("name").exists(), "no engine space is made");
 }
 
 /// A command that writes an existing store (gc, rehash) refuses a path with no store and makes nothing there.
 #[test]
 fn a_write_command_on_no_store_makes_nothing() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let (missing, empty) = (dir.path().join("missing"), dir.path().join("empty"));
     std::fs::create_dir_all(&empty).unwrap();
     for store in [&missing, &empty] {
         let s = |r: Result<(), Box<dyn std::error::Error>>| r.map_err(|e| e.to_string());
         let results = [
-            ("gc", gc::gc_report(store, &gc::GcOptions::default()).map(drop).map_err(|e| e.to_string())),
-            ("rehash", s(rehash::run_rehash(store, Some(&dir.path().join("copy")), Some("sha256"), None, false))),
+            ("gc", gc::gc_report(&app, store, &gc::GcOptions::default()).map(drop).map_err(|e| e.to_string())),
+            ("rehash", s(rehash::run_rehash(&app, store, Some(&dir.path().join("copy")), Some("sha256"), None, false))),
         ];
         assert_refused(&results, &["store not found at"]);
     }
@@ -366,6 +374,7 @@ fn format_commit(store: &Path) -> storage_engine::Commit {
 /// a mount reads the header from the tag.
 #[test]
 fn the_format_lives_in_the_sys_format_tag() {
+    let app = common::app(None);
     let dir = seeded();
     let store = dir.path().join("store");
     let commit = format_commit(&store);
@@ -377,9 +386,9 @@ fn the_format_lives_in_the_sys_format_tag() {
     assert!(!store.join(FORMAT_FILE).exists(), "a new store has no FORMAT file");
 
     // The open that a mount uses reads the header from the tag.
-    let opened = header::check(&store, header::Want::Mount).unwrap();
+    let opened = header::check(&app, &store, header::Want::Mount).unwrap();
     assert_eq!(opened.header.expect("a header").format, 10);
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     assert_eq!(started.fs.content().hasher().name(), "blake3-256");
     started.stop();
     assert!(!store.join(FORMAT_FILE).exists(), "a mount makes no FORMAT file");
@@ -390,26 +399,27 @@ fn the_format_lives_in_the_sys_format_tag() {
 /// header has the SHA-256 tag, and the front has the hash and the profile.
 #[test]
 fn a_sha256_store_with_16mib_chunks_opens_from_sys_format() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
     let profile = chunk_store::ChunkProfile::new(1 << 20, 4 << 20, 16 << 20).unwrap();
-    seed::run_seed_with(&store, &src, Some("sha256"), Some(profile)).unwrap();
+    seed::run_seed_with(&app, &store, &src, Some("sha256"), Some(profile)).unwrap();
 
     assert_eq!(format_commit(&store).root.tag(), chunk_store::ObjectHasher::tag(&chunk_store::hash::Sha256), "the id of the header is made with SHA-256");
     let text = common::header_text(&store);
     assert!(text.lines().any(|l| l == "hash sha256") && text.lines().any(|l| l == "chunks 1048576 4194304 16777216"), "{text}");
     assert!(!store.join(FORMAT_FILE).exists());
 
-    let cs = content::open(&store).unwrap();
+    let cs = slicefs_cli::open::open(&app, &store).unwrap();
     assert_eq!((cs.hasher().name(), cs.profile()), ("sha256", profile));
     drop(cs);
-    let ro = content::open_read_only(&store).unwrap();
+    let ro = slicefs_cli::open::open_read_only(&app, &store).unwrap();
     assert_eq!((ro.hasher().name(), ro.profile()), ("sha256", profile));
     drop(ro);
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     assert_eq!((started.fs.content().hasher().name(), started.fs.content().profile()), ("sha256", profile));
     started.stop();
 }
@@ -418,6 +428,7 @@ fn a_sha256_store_with_16mib_chunks_opens_from_sys_format() {
 /// at every open, and the message names both hashes. The store is not changed.
 #[test]
 fn a_hash_line_that_does_not_match_the_id_is_refused_at_every_open() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
     let text = format!("{}hash sha256\nincompat {} {}\n", header::marker(chunk_store::DEFAULT_HASHER, [7; 16]).replace("hash blake3-256\n", ""), header::HASH_SHA256_FLAG, header::HASH_SHA256_RELEASE);
@@ -425,7 +436,7 @@ fn a_hash_line_that_does_not_match_the_id_is_refused_at_every_open() {
     std::fs::create_dir_all(store.join("segments")).unwrap();
     let before = tree(&store);
     let mut all = read_commands(dir.path());
-    all.push(("content::open", content::open(&store).map(drop).map_err(|e| e.to_string())));
+    all.push(("open::open", slicefs_cli::open::open(&app, &store).map(drop).map_err(|e| e.to_string())));
     all.push(("mount", mount(&store, &StartArgs::default())));
     assert_refused(&all, &["hash sha256", "blake3-256", "object id"]);
     assert_eq!(tree(&store), before, "the store tree does not change");
@@ -435,18 +446,19 @@ fn a_hash_line_that_does_not_match_the_id_is_refused_at_every_open() {
 /// nothing: the tree of files is the same before and after.
 #[test]
 fn a_second_seed_is_refused() {
+    let app = common::app(None);
     let dir = seeded();
     let (store, src) = (dir.path().join("store"), dir.path().join("src"));
     let before = tree(&store);
     let header_before = common::header_text(&store);
-    let err = seed::run_seed(&store, &src, None).unwrap_err().to_string();
+    let err = seed::run_seed(&app, &store, &src, None).unwrap_err().to_string();
     assert!(err.contains("the store exists: sys/format is there"), "{err}");
-    let err = seed::run_seed_with(&store, &src, Some("blake3-256"), None).unwrap_err().to_string();
+    let err = seed::run_seed_with(&app, &store, &src, Some("blake3-256"), None).unwrap_err().to_string();
     assert!(err.contains("the store exists: sys/format is there"), "{err}");
     assert_eq!(tree(&store), before, "a refused seed changes nothing");
     assert_eq!(common::header_text(&store), header_before);
     // The create of the header itself is create-once too.
-    let err = header::create(&store).unwrap_err();
+    let err = header::create(&app, &store).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(tree(&store), before, "a refused create changes nothing");
 }
@@ -457,6 +469,7 @@ fn a_second_seed_is_refused() {
 /// stopped: the same seed goes on.
 #[test]
 fn a_seed_goes_on_after_a_crash_before_the_tag_or_before_the_head() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
@@ -467,17 +480,17 @@ fn a_seed_goes_on_after_a_crash_before_the_tag_or_before_the_head() {
     std::fs::create_dir_all(first.join("pack")).unwrap();
     std::fs::write(first.join("pack").join("orphan"), b"x").unwrap();
     drop(chunk_store::engine::dir_store(&first).unwrap());
-    assert!(header::read(&first).unwrap().is_none());
-    seed::run_seed(&first, &src, None).unwrap();
+    assert!(header::read(&app, &first).unwrap().is_none());
+    seed::run_seed(&app, &first, &src, None).unwrap();
     assert_eq!(format_commit(&first).kind, metadata::kinds::K_FORMAT);
 
     // The header is there and the head log is not.
     let second = dir.path().join("second");
-    header::create(&second).unwrap();
-    let node = header::read_parsed(&second).unwrap().unwrap().node().unwrap();
-    seed::run_seed(&second, &src, None).unwrap();
-    assert_eq!(header::read_parsed(&second).unwrap().unwrap().node().unwrap(), node, "the header is the one that was made first");
-    let started = start(&second, &StartArgs::default(), None).unwrap();
+    header::create(&app, &second).unwrap();
+    let node = header::read_parsed(&app, &second).unwrap().unwrap().node().unwrap();
+    seed::run_seed(&app, &second, &src, None).unwrap();
+    assert_eq!(header::read_parsed(&app, &second).unwrap().unwrap().node().unwrap(), node, "the header is the one that was made first");
+    let started = start(&app, &second, &StartArgs::default(), None).unwrap();
     started.stop();
 }
 
@@ -486,15 +499,16 @@ fn a_seed_goes_on_after_a_crash_before_the_tag_or_before_the_head() {
 /// store.
 #[test]
 fn the_format_line_option_makes_a_store_with_the_flag() {
+    let app = common::app(None);
     let dir = seeded_with(&[INCOMPAT, "compat test-compat-feature r-test"]);
     let text = common::header_text(&dir.path().join("store"));
     assert!(text.ends_with(&format!("{INCOMPAT}\ncompat test-compat-feature r-test\n")), "{text}");
 
     let bad = TempDir::new().unwrap();
     let store = bad.path().join("store");
-    let err = seed::run_seed_full(&store, &dir.path().join("src"), None, None, None, &["incompat Bad_Name r-test".to_string()]).unwrap_err().to_string();
+    let err = seed::run_seed_full(&app, &store, &dir.path().join("src"), None, None, None, &["incompat Bad_Name r-test".to_string()]).unwrap_err().to_string();
     assert!(err.contains("bad feature flag line"), "{err}");
-    assert!(header::read(&store).unwrap().is_none() && !store.join("name").exists() && !store.join("segments").exists(), "a bad line makes no store");
+    assert!(header::read(&app, &store).unwrap().is_none() && !store.join("name").exists() && !store.join("segments").exists(), "a bad line makes no store");
 
     // The command line takes the option.
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs"))
@@ -518,10 +532,10 @@ fn two_creates_of_a_store_make_one_header() {
         let go = std::sync::Arc::new(std::sync::Barrier::new(2));
         let threads: Vec<_> = (0..2)
             .map(|_| {
-                let (store, go) = (store.clone(), std::sync::Arc::clone(&go));
+                let (store, go, app) = (store.clone(), std::sync::Arc::clone(&go), common::app(None));
                 std::thread::spawn(move || {
                     go.wait();
-                    header::create(&store).map_err(|e| e.kind())
+                    header::create(&app, &store).map_err(|e| e.kind())
                 })
             })
             .collect();

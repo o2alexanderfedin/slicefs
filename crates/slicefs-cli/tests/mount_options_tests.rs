@@ -5,6 +5,8 @@
 //! No test here mounts: each one stops in the pre-flight steps, before the
 //! FUSE session.
 
+mod common;
+
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -71,11 +73,12 @@ fn listing(dir: &Path) -> Vec<std::ffi::OsString> {
 /// path `dir/decoy` with empty engine folders. An `App` whose backend
 /// connects the decoy to the seeded store.
 fn redirected(dir: &Path) -> (std::path::PathBuf, Arc<Redirect>, App) {
+    let app = common::app(None);
     let src = dir.join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"from the real store").unwrap();
     let real = dir.join("real");
-    slicefs_cli::seed::run_seed(&real, &src, None).unwrap();
+    slicefs_cli::seed::run_seed(&app, &real, &src, None).unwrap();
     let decoy = dir.join("decoy");
     for d in ["pack", "name"] {
         std::fs::create_dir_all(decoy.join(d)).unwrap();
@@ -150,18 +153,18 @@ fn the_header_check_opens_the_store_through_the_app() {
     assert!(mnt.is_dir(), "the mount point is made before the header check");
 }
 
-/// `start_in` opens the store only through the `App` that it gets: a
+/// `start` opens the store only through the `App` that it gets: a
 /// writable mount and a read-only mount of the decoy path show the file of the
 /// seeded store, and no pack or name is written in the decoy. An open around
 /// the `App` would read the decoy, which has no header and no branch.
 #[test]
-fn start_in_opens_the_store_through_the_app() {
+fn start_opens_the_store_through_the_app() {
     let dir = tempfile::tempdir().unwrap();
     let (decoy, redirect, app) = redirected(dir.path());
     let before = (listing(&decoy.join("pack")), listing(&decoy.join("name")));
     for read_only in [false, true] {
         let args = StartArgs { read_only, gc_interval_secs: if read_only { 0 } else { 3600 }, ..StartArgs::default() };
-        let started = slicefs_cli::mount::start_in(&app, &decoy, &args, None).unwrap_or_else(|e| panic!("read_only {read_only}: {e}"));
+        let started = slicefs_cli::mount::start(&app, &decoy, &args, None).unwrap_or_else(|e| panic!("read_only {read_only}: {e}"));
         assert_eq!(read_file(&started, "a.txt"), b"from the real store", "read_only {read_only}");
         started.stop();
     }

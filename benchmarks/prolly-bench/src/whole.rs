@@ -93,7 +93,7 @@ pub(crate) fn run(argv: &[String]) -> Res<()> {
     }
 
     let root = segment_root(&store)?;
-    let io = slicefs_cli::content::store_io(&store)?;
+    let io = slicefs_cli::open::store_io(&crate::app()?, &store)?;
     let cs = Arc::clone(io.store());
     let rr = root_record(&cs, &root)?;
     let meta = DictMetadataStore::load_from_root(Arc::new(Mutex::new(io)), &root)?;

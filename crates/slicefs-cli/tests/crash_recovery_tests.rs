@@ -27,7 +27,8 @@ use tempfile::TempDir;
 
 /// Create a `SliceFsFilesystem` backed by a fresh PerOpWal store in `store_dir`.
 fn make_fs_per_op(store_dir: &TempDir) -> SliceFsFilesystem {
-    slicefs_cli::header::create(store_dir.path()).unwrap();
+    let app = common::app(None);
+    slicefs_cli::header::create(&app, store_dir.path()).unwrap();
     let (io, log) = common::open_on_host(store_dir.path());
     let io = Arc::new(Mutex::new(io));
     let wal = create_wal(WalConfig::PerOp, log).unwrap();
@@ -250,6 +251,7 @@ fn test_sc4_multiple_fsync_cycles_all_survive() {
 /// write log says what a replay has to do.
 #[test]
 fn test_sc5_wal_replay_on_dirty_mount() {
+    let app = common::app(None);
     use slicefs_cli::mount::load_store;
 
     let store_dir = TempDir::new().unwrap();
@@ -271,7 +273,7 @@ fn test_sc5_wal_replay_on_dirty_mount() {
         drop(fs);
     }
 
-    let (meta, _io, _log) = load_store(store_dir.path(), WalConfig::PerOp, None)
+    let (meta, _io, _log) = load_store(&app, store_dir.path(), WalConfig::PerOp, None)
         .expect("load_store should succeed on dirty mount (WAL replay)");
 
     // Both files must be accessible — WAL replay preserved state

@@ -46,10 +46,11 @@ fn format(store: &Path) -> String {
 
 #[test]
 fn a_store_made_with_a_profile_seeds_with_it() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
     let p = large();
-    assert_eq!(content::check_write_with(&store, None, Some(p)).unwrap(), None);
+    assert_eq!(content::check_write_with(&app, &store, None, Some(p)).unwrap(), None);
     let text = format(&store);
     assert_eq!(text, header::marker_with(DEFAULT_HASHER, p, node(&store)));
     assert!(text.lines().any(|l| l == "chunks 16384 65536 262144"), "{text}");
@@ -61,9 +62,9 @@ fn a_store_made_with_a_profile_seeds_with_it() {
     let data = random_bytes(3 << 20, 0x5eed_0022);
     std::fs::write(src.join("big"), &data).unwrap();
     std::fs::write(src.join("small"), b"ten bytes!").unwrap();
-    seed::run_seed(&store, &src, None).unwrap();
+    seed::run_seed(&app, &store, &src, None).unwrap();
 
-    let cs = content::open_read_only(&store).unwrap();
+    let cs = slicefs_cli::open::open_read_only(&app, &store).unwrap();
     assert_eq!(cs.profile(), p);
     let ranges = p.ranges(&data);
     assert!(ranges.iter().any(|r| r.len() > 32 << 10));
@@ -76,37 +77,39 @@ fn a_store_made_with_a_profile_seeds_with_it() {
 
 #[test]
 fn a_default_store_keeps_the_header_of_today() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let new = dir.path().join("a");
     let new2 = dir.path().join("b");
-    content::check_write_with(&new, None, None).unwrap();
-    content::check_write_with(&new2, None, Some(ChunkProfile::DEFAULT)).unwrap();
+    content::check_write_with(&app, &new, None, None).unwrap();
+    content::check_write_with(&app, &new2, None, Some(ChunkProfile::DEFAULT)).unwrap();
     assert_eq!(format(&new), header::marker(DEFAULT_HASHER, node(&new)));
     assert_eq!(format(&new2), header::marker(DEFAULT_HASHER, node(&new2)));
-    assert_eq!(content::open(&new).unwrap().profile(), ChunkProfile::DEFAULT);
+    assert_eq!(slicefs_cli::open::open(&app, &new).unwrap().profile(), ChunkProfile::DEFAULT);
 }
 
 #[test]
 fn another_profile_on_an_existing_store_is_refused() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
     let p = large();
-    content::check_write_with(&store, None, Some(p)).unwrap();
+    content::check_write_with(&app, &store, None, Some(p)).unwrap();
     let before = format(&store);
     for hash in [None, Some("test-keyed-blake3")] {
-        let e = content::check_write_with(&store, hash, Some(ChunkProfile::DEFAULT)).unwrap_err().to_string();
+        let e = content::check_write_with(&app, &store, hash, Some(ChunkProfile::DEFAULT)).unwrap_err().to_string();
         for part in ["16/64/256 KiB", "4/8/32 KiB", "--chunk-profile"] {
             assert!(e.contains(part), "{e}");
         }
         assert_eq!(format(&store), before);
     }
-    assert_eq!(content::check_write_with(&store, None, Some(p)).unwrap(), None);
+    assert_eq!(content::check_write_with(&app, &store, None, Some(p)).unwrap(), None);
     assert_eq!(format(&store), before);
 
     let plain = dir.path().join("plain");
-    header::create(&plain).unwrap();
+    header::create(&app, &plain).unwrap();
     let before = format(&plain);
-    let e = content::check_write_with(&plain, None, Some(p)).unwrap_err().to_string();
+    let e = content::check_write_with(&app, &plain, None, Some(p)).unwrap_err().to_string();
     for part in ["16/64/256 KiB", "4/8/32 KiB", "--chunk-profile"] {
         assert!(e.contains(part), "{e}");
     }
@@ -159,8 +162,9 @@ fn seeded_large(dir: &Path) -> PathBuf {
 
 /// [`seeded_large`], where the header also has `lines`.
 fn seeded_large_with(dir: &Path, lines: &[String]) -> PathBuf {
+    let app = common::app(None);
     let store = dir.join("store");
-    seed::run_seed_full(&store, &source(dir), None, Some(large()), None, lines).unwrap();
+    seed::run_seed_full(&app, &store, &source(dir), None, Some(large()), None, lines).unwrap();
     store
 }
 
@@ -173,29 +177,31 @@ fn assert_names_both(err: &str) {
 
 #[test]
 fn seed_with_a_profile_makes_the_store_with_it() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let (src, p) = (source(dir.path()), large());
     let new = dir.path().join("new");
-    seed::run_seed_with(&new, &src, None, Some(p)).unwrap();
+    seed::run_seed_with(&app, &new, &src, None, Some(p)).unwrap();
     assert_eq!(format(&new), header::marker_with(DEFAULT_HASHER, p, node(&new)));
-    assert_eq!(content::open_read_only(&new).unwrap().profile(), p);
+    assert_eq!(slicefs_cli::open::open_read_only(&app, &new).unwrap().profile(), p);
 
     let new2 = dir.path().join("new2");
-    seed::run_seed_with(&new2, &src, None, None).unwrap();
+    seed::run_seed_with(&app, &new2, &src, None, None).unwrap();
     assert_eq!(format(&new2), header::marker(DEFAULT_HASHER, node(&new2)));
-    assert_eq!(content::open_read_only(&new2).unwrap().profile(), ChunkProfile::DEFAULT);
+    assert_eq!(slicefs_cli::open::open_read_only(&app, &new2).unwrap().profile(), ChunkProfile::DEFAULT);
 }
 
 #[test]
 fn seed_refuses_another_profile_and_changes_nothing() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = seeded_large(dir.path());
     let before = tree(&store);
-    let err = seed::run_seed_with(&store, &dir.path().join("src"), None, Some(ChunkProfile::DEFAULT)).unwrap_err().to_string();
+    let err = seed::run_seed_with(&app, &store, &dir.path().join("src"), None, Some(ChunkProfile::DEFAULT)).unwrap_err().to_string();
     assert_names_both(&err);
     assert_eq!(tree(&store), before, "the store tree does not change");
     // The same profile: seed makes a new store only (M20), and changes nothing.
-    let err = seed::run_seed_with(&store, &dir.path().join("src"), None, Some(large())).unwrap_err().to_string();
+    let err = seed::run_seed_with(&app, &store, &dir.path().join("src"), None, Some(large())).unwrap_err().to_string();
     assert_eq!(err, seed::msg_store_has_data(&store));
     assert_eq!(tree(&store), before, "the store tree does not change");
 }
@@ -205,44 +211,46 @@ fn seed_refuses_another_profile_and_changes_nothing() {
 /// index, and a seed with another profile then works.
 #[test]
 fn a_failed_seed_does_not_fix_the_profile() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
     let file = dir.path().join("file");
     std::fs::write(&file, b"not a dir").unwrap();
     for bad in [dir.path().join("missing"), file] {
-        let err = seed::run_seed_with(&store, &bad, None, Some(large())).unwrap_err().to_string();
+        let err = seed::run_seed_with(&app, &store, &bad, None, Some(large())).unwrap_err().to_string();
         for part in [FORMAT_FILE, "pack", "name", "segments"] {
             assert!(!store.join(part).exists(), "{part} after a failed seed from {}", bad.display());
         }
         assert!(err.contains(&bad.display().to_string()), "the error names the source: {err}");
     }
     let p = ChunkProfile::new(8192, 16384, 65536).unwrap();
-    seed::run_seed_with(&store, &source(dir.path()), None, Some(p)).unwrap();
+    seed::run_seed_with(&app, &store, &source(dir.path()), None, Some(p)).unwrap();
     assert_eq!(format(&store), header::marker_with(DEFAULT_HASHER, p, node(&store)));
-    assert_eq!(content::open_read_only(&store).unwrap().profile(), p);
+    assert_eq!(slicefs_cli::open::open_read_only(&app, &store).unwrap().profile(), p);
 }
 
 /// A store of another hash keeps its chunk profile, and a mount with
 /// another `--hash` is refused with no change.
 #[test]
 fn a_store_of_another_hash_keeps_its_chunk_profile() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let (store, p) = (dir.path().join("store"), large());
     let keyed = hasher_by_name("test-keyed-blake3").unwrap();
-    seed::run_seed_with(&store, &source(dir.path()), Some("test-keyed-blake3"), Some(p)).unwrap();
+    seed::run_seed_with(&app, &store, &source(dir.path()), Some("test-keyed-blake3"), Some(p)).unwrap();
     assert_eq!(format(&store), header::marker_with(keyed, p, node(&store)));
-    let cs = content::open_read_only(&store).unwrap();
+    let cs = slicefs_cli::open::open_read_only(&app, &store).unwrap();
     assert_eq!((cs.profile(), cs.hasher().name()), (p, "test-keyed-blake3"));
     drop(cs);
 
     let before = format(&store);
     let args = StartArgs { hash: Some("blake3-256".to_string()), chunk_profile: Some(p), ..Default::default() };
-    let err = start(&store, &args, None).err().expect("another hash is refused").to_string();
+    let err = start(&app, &store, &args, None).err().expect("another hash is refused").to_string();
     assert!(err.contains("slicefs rehash --to blake3-256"), "{err}");
     assert_eq!(format(&store), before, "a refusal does not change the header");
 
     let args = StartArgs { hash: Some("test-keyed-blake3".to_string()), chunk_profile: Some(p), ..Default::default() };
-    let started = start(&store, &args, None).unwrap();
+    let started = start(&app, &store, &args, None).unwrap();
     assert_eq!(started.fs.content().profile(), p);
     started.stop();
     assert_eq!(format(&store), before);
@@ -250,16 +258,17 @@ fn a_store_of_another_hash_keeps_its_chunk_profile() {
 
 #[test]
 fn mount_checks_the_profile() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let (store, p) = (seeded_large(dir.path()), large());
     let before = tree(&store);
     let other = StartArgs { chunk_profile: Some(ChunkProfile::DEFAULT), ..Default::default() };
-    let err = start(&store, &other, None).err().expect("another profile is refused").to_string();
+    let err = start(&app, &store, &other, None).err().expect("another profile is refused").to_string();
     assert_names_both(&err);
     assert_eq!(tree(&store), before, "the store tree does not change");
     for want in [Some(p), None] {
         let args = StartArgs { chunk_profile: want, ..Default::default() };
-        let started = start(&store, &args, None).unwrap();
+        let started = start(&app, &store, &args, None).unwrap();
         assert_eq!(started.fs.content().profile(), p, "{want:?}");
         started.stop();
     }
@@ -267,15 +276,16 @@ fn mount_checks_the_profile() {
 
 #[test]
 fn a_read_only_mount_refuses_another_profile() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let (store, p) = (seeded_large_with(dir.path(), &["ro_compat test-ro-feature r-test".to_string()]), large());
     let before = tree(&store);
     let other = StartArgs { chunk_profile: Some(ChunkProfile::DEFAULT), ..Default::default() };
-    let err = start(&store, &other, None).err().expect("another profile is refused").to_string();
+    let err = start(&app, &store, &other, None).err().expect("another profile is refused").to_string();
     assert_names_both(&err);
     assert!(!err.contains("--hash"), "{err}");
     assert_eq!(tree(&store), before, "the store tree does not change");
-    let started = start(&store, &StartArgs { chunk_profile: Some(p), ..Default::default() }, None).unwrap();
+    let started = start(&app, &store, &StartArgs { chunk_profile: Some(p), ..Default::default() }, None).unwrap();
     assert!(matches!(started.access, Access::ReadOnly(_)), "{:?}", started.access);
     assert_eq!(started.fs.content().profile(), p);
     started.stop();
@@ -299,10 +309,11 @@ fn check_file(fs: &SliceFsFilesystem, ino: u64, model: &[u8], what: &str) -> sli
 /// splice at release). Each reads back and has the key of a fresh write.
 #[test]
 fn two_profiles_through_the_file_system() {
+    let app = common::app(None);
     let (a, b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-    content::check_write_with(b.path(), None, Some(large())).unwrap();
+    content::check_write_with(&app, b.path(), None, Some(large())).unwrap();
     let open = |dir: &Path| {
-        let io = Arc::new(Mutex::new(content::store_io(dir).unwrap()));
+        let io = Arc::new(Mutex::new(slicefs_cli::open::store_io(&app, dir).unwrap()));
         SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None)
     };
     let both = [(open(a.path()), ChunkProfile::DEFAULT), (open(b.path()), large())];

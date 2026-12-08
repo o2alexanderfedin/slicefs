@@ -8,6 +8,8 @@
 //! is opened again. Each machine of a test is an `App` with its own
 //! `--local-dir`.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,7 +25,7 @@ fn machine(local: &Path, file: Option<&Path>) -> App {
     if let Some(f) = file {
         c = c.machine_id_file(f);
     }
-    slicefs_cli::compose::app(c.build().unwrap()).unwrap()
+    common::builder(c.build().unwrap()).build().unwrap()
 }
 
 /// The journal folder of `store` on the machine `app`.

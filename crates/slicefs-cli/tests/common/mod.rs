@@ -1,7 +1,7 @@
-//! Helpers shared by the test binaries that crash and replay a store: a new
-//! file system with a write log, what a mount after a crash does (the last
-//! root, then the replay of the log), and a dump of the tree to compare the
-//! two. Each binary uses a subset.
+//! Helpers shared by the test binaries: the `App` of a test (each test builds
+//! its services here, as `main` does), a new file system with a write log,
+//! what a mount after a crash does (the last root, then the replay of the
+//! log), and a dump of the tree to compare the two. Each binary uses a subset.
 #![allow(dead_code, reason = "each test binary uses only some of the helpers")]
 
 use std::collections::BTreeMap;
@@ -28,11 +28,48 @@ pub fn branch() -> String {
     slicefs_cli::host::default_branch().unwrap()
 }
 
+/// The builder of the `App` of `config`: the default services, and the S3
+/// backend in a build with the feature `s3` (what `main` builds). A test adds
+/// its tuning, its host ids or a known header flag.
+pub fn builder(config: slicefs::Config) -> slicefs::AppBuilder {
+    #[cfg(feature = "s3")]
+    let s3 = config.s3.clone();
+    let builder = slicefs::App::builder(config);
+    #[cfg(feature = "s3")]
+    let builder = builder.backend(Arc::new(slicefs::backend::S3Backend::new(s3)));
+    builder
+}
+
+/// The `App` of a test: the default `Config` (the branch of this host,
+/// [`branch`]), with `local` as its `--local-dir` (`None`: the folder `local`
+/// in a directory store).
+pub fn app(local: Option<&Path>) -> slicefs::App {
+    let mut config = slicefs::Config::builder();
+    if let Some(l) = local {
+        config = config.local_dir(l);
+    }
+    builder(config.build().unwrap()).build().unwrap()
+}
+
+/// The `App` of a test with the sizes and the lease times of `tuning` (see
+/// [`short_lease`]) and the default `Config`.
+pub fn app_with(tuning: storage_engine::Tuning) -> slicefs::App {
+    builder(slicefs::Config::default()).tuning(tuning).build().unwrap()
+}
+
+/// The default `Tuning` with the lease times of a test: a writer renews every
+/// `renew`, a waiter looks every `poll`, and a lease that is not renewed for
+/// `expire` is dead.
+pub fn short_lease(renew: std::time::Duration, poll: std::time::Duration, expire: std::time::Duration) -> storage_engine::Tuning {
+    storage_engine::Tuning { renew, poll, expire, ..storage_engine::Tuning::default() }
+}
+
 /// The writer that holds the lease of the branch `name` of `store` now (`None`:
 /// the branch is free, or it is not in the store). A mount, a seed or a command
 /// that writes the branch holds the lease; a clean end gives it back.
 pub fn writer_of(store: &Path, name: &str) -> Option<storage_engine::WriterId> {
-    let refs = slicefs_cli::content::ref_map(store).ok()?;
+    let app = app(None);
+    let refs = slicefs_cli::open::ref_map(&app, store).ok()?;
     let infos = refs.list(&[metadata::names::RefKind::Branch, metadata::names::RefKind::Temp]).ok()?;
     infos.iter().find(|i| i.engine_name == name).and_then(|i| refs.writer(i))
 }
@@ -97,9 +134,10 @@ pub fn seeded_head(store: &Path, io: &Arc<Mutex<StoreIo>>) -> Option<(metadata::
 /// `load_from_root` alone is detached: its next commit would write an empty
 /// note, and the branch would lose its properties.
 pub fn load_attached(store: &Path, io: Arc<Mutex<StoreIo>>) -> DictMetadataStore {
+    let app = app(None);
     let (head, note) = seeded_head(store, &io).expect("a committed head");
     let meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
-    let node_id = slicefs_cli::header::read(store)
+    let node_id = slicefs_cli::header::read(&app, store)
         .unwrap()
         .map(|text| slicefs_cli::header::parse(store, &text).unwrap())
         .and_then(|h| h.node())
@@ -121,13 +159,14 @@ pub fn reload_and_replay(store: &Path) -> SliceFsFilesystem {
 
 /// `reload_and_replay` with `setup` run on the new file system before replay.
 pub fn reload_and_replay_with(store: &Path, setup: impl FnOnce(&SliceFsFilesystem)) -> SliceFsFilesystem {
+    let app = app(None);
     let (cs, log) = branch_front(store, metadata::refs::options());
     let io = Arc::new(Mutex::new(StoreIo::new(store, Arc::clone(&cs))));
     let mut meta = match cs.branch_head() {
         Some(commit) => {
             let head = metadata::commit::read_head(&cs, &commit).unwrap();
             let meta = DictMetadataStore::load_from_root(io.clone(), &head.root).unwrap();
-            let node_id = slicefs_cli::header::read(store)
+            let node_id = slicefs_cli::header::read(&app, store)
                 .unwrap()
                 .map(|text| slicefs_cli::header::parse(store, &text).unwrap())
                 .and_then(|h| h.node())
@@ -152,13 +191,14 @@ pub fn reload_and_replay_with(store: &Path, setup: impl FnOnce(&SliceFsFilesyste
 /// branch of this host, also when a test made the store with
 /// `StoreIo::open_on_branch`. A store with no commit gives `None`.
 pub fn load_store_from_segments(segments_dir: &Path) -> Result<(Option<slicefs_traits::key::ObjectKey>, ()), String> {
+    let app = app(None);
     let store = segments_dir.parent().ok_or("no store directory")?;
     let host = slicefs_cli::host::default_branch().map_err(|e| e.to_string())?;
     // A store with a header: the hash of the store is the one that its header
     // names. A store with no header (a test that made it with `StoreIo`) has the
     // default hash.
-    if slicefs_cli::header::read(store).map_err(|e| e.to_string())?.is_some() {
-        let (io, commit) = slicefs_cli::content::store_io_read_branch(store, &host).map_err(|e| e.to_string())?;
+    if slicefs_cli::header::read(&app, store).map_err(|e| e.to_string())?.is_some() {
+        let (io, commit) = slicefs_cli::open::store_io_read_branch(&app, store, &host).map_err(|e| e.to_string())?;
         let Some(commit) = commit else { return Ok((None, ())) };
         let head = metadata::commit::read_head(io.store(), &commit).map_err(|e| e.to_string())?;
         return Ok((Some(head.root), ()));
@@ -178,8 +218,9 @@ pub fn load_store_from_segments(segments_dir: &Path) -> Result<(Option<slicefs_t
 /// an open of the branch writes a note that is no record). A store
 /// with no commit gives a count of 0. The journal must not be open.
 pub fn branch_listing(store: &Path) -> Vec<(String, u64)> {
+    let app = app(None);
     let host = branch();
-    let commit = slicefs_cli::content::store_io_read_branch(store, &host).ok().and_then(|(_, c)| c);
+    let commit = slicefs_cli::open::store_io_read_branch(&app, store, &host).ok().and_then(|(_, c)| c);
     let commits = commit.as_ref().map_or(0, |c| c.number);
     let from = commit.and_then(|c| c.cover).map_or(0, |(_, lsn)| lsn);
     let dir = storage_engine::DirHome::new(&store.join("local")).journal_path(&host).unwrap();
@@ -342,6 +383,7 @@ pub fn small_pack_io_branch(store: &Path) -> (StoreIo, Arc<storage_engine::Branc
 /// is skipped. Returns the path of the pack and its bytes before the flip, so
 /// a test can put them back. A read of `id` gives `Corrupt` after it.
 pub fn damage_object(store: &Path, id: &chunk_store::ObjectId) -> (PathBuf, Vec<u8>) {
+    let app = app(None);
     let mut packs = Vec::new();
     for writer in std::fs::read_dir(store.join("pack")).unwrap() {
         let writer = writer.unwrap().path();
@@ -364,7 +406,7 @@ pub fn damage_object(store: &Path, id: &chunk_store::ObjectId) -> (PathBuf, Vec<
             let mut bad = good.clone();
             bad[off] ^= 0x5a;
             std::fs::write(&pack, &bad).unwrap();
-            let cs = slicefs_cli::content::open_read_only(store).unwrap();
+            let cs = slicefs_cli::open::open_read_only(&app, store).unwrap();
             if matches!(cs.read(id), Err(chunk_store::Error::Corrupt(_))) {
                 return (pack, good);
             }
@@ -377,7 +419,8 @@ pub fn damage_object(store: &Path, id: &chunk_store::ObjectId) -> (PathBuf, Vec<
 
 /// The header text of `store`: the object under the tag `sys/format`.
 pub fn header_text(store: &Path) -> String {
-    slicefs_cli::header::read(store).unwrap().expect("the store has a header")
+    let app = app(None);
+    slicefs_cli::header::read(&app, store).unwrap().expect("the store has a header")
 }
 
 /// Make the store directory `dir` with the header `text` and nothing else, with
@@ -405,7 +448,8 @@ pub fn make_header_with(dir: &Path, hasher: &'static dyn chunk_store::ObjectHash
 /// A front and a journal on the branch of this host, with the checks of a
 /// writer (the store header is read): what the commands of the binary open.
 pub fn branch_io(store: &Path) -> (StoreIo, Arc<storage_engine::BranchLog>) {
-    slicefs_cli::content::store_io_on_branch(store, &branch(), None, None).unwrap()
+    let app = app(None);
+    slicefs_cli::open::store_io_on_branch(&app, store, &branch(), None, None).unwrap()
 }
 
 /// The journal of a branch that no process has open: the requests that no
@@ -436,7 +480,8 @@ pub struct Scan {
 /// Reads the branch of this host: its head commit, and the requests of its
 /// journal that no commit covers.
 pub fn scan_store(store: &Path) -> Scan {
-    let state = slicefs_cli::branch_read::read(store).unwrap();
+    let app = app(None);
+    let state = slicefs_cli::branch_read::read(&app, store).unwrap();
     Scan { head: state.head, log: Log { pending: state.pending } }
 }
 

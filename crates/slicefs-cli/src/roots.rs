@@ -336,9 +336,9 @@ pub fn keep(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: 
     if !refs.end_dead(&[&temp])?[0] {
         return Err(format!("{} is held by a writer (a mount): unmount it first", printable(&temp.engine_name)).into());
     }
-    let pending = crate::branch_read::read_branch_in(app, store, &temp.engine_name).map_err(|e| format!("the write log of {} cannot be read: {e}", printable(&temp.engine_name)))?.pending;
+    let pending = crate::branch_read::read_branch(app, store, &temp.engine_name).map_err(|e| format!("the write log of {} cannot be read: {e}", printable(&temp.engine_name)))?.pending;
     if pending > 0 {
-        let opened = header::check_in(app, store, Want::Write)?;
+        let opened = header::check(app, store, Want::Write)?;
         let dirty = crate::filesystem::DirtyConfig::default();
         let opts = crate::mount_target::RecoverOpts {
             hash: None,
@@ -585,7 +585,7 @@ pub fn commit(
         }
     }
     // The header for the recovery (`ctl::mode` checked it for a write).
-    let opened = header::check_in(app, store, Want::Read)?;
+    let opened = header::check(app, store, Want::Read)?;
     let host = app.branch()?;
     let now = Now::read();
     // The expiry pass runs at the start of each command that changes refs:
@@ -605,7 +605,7 @@ pub fn commit(
     // A write log that a crash left on the branch of this host: replay it onto
     // its head and commit it.
     let mut new = false;
-    let pending = crate::branch_read::read_in(app, store).map_err(|e| format!("failed to load the branch: {e}"))?.pending;
+    let pending = crate::branch_read::read(app, store).map_err(|e| format!("failed to load the branch: {e}"))?.pending;
     if pending > 0 {
         let dirty = crate::filesystem::DirtyConfig::default();
         let opts = crate::mount_target::RecoverOpts {
