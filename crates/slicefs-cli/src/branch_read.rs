@@ -14,6 +14,7 @@ use std::error::Error;
 use std::path::Path;
 
 use metadata::wal::{decode_record, Record};
+use slicefs::{Hashers, HostPlaces, StoreOpener};
 
 use crate::mount::{read_branch_state, BranchState};
 
@@ -22,21 +23,33 @@ use crate::mount::{read_branch_state, BranchState};
 /// journal that a process has open (a mount, or a command that writes) cannot
 /// be read: the state is then the last commit.
 pub fn read(store: &Path) -> Result<BranchState, Box<dyn Error>> {
-    let branch = crate::host::selected_branch()?;
-    read_branch(store, &branch)
+    read_in(&crate::compose::current()?, store)
+}
+
+/// [`read`] with the services of `app`: the branch is [`HostPlaces::branch`].
+pub fn read_in(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path) -> Result<BranchState, Box<dyn Error>> {
+    let branch = app.branch()?;
+    read_branch_in(app, store, &branch)
 }
 
 /// [`read`] of the branch `branch`.
 pub fn read_branch(store: &Path, branch: &str) -> Result<BranchState, Box<dyn Error>> {
+    read_branch_in(&crate::compose::current()?, store, branch)
+}
+
+/// [`read_branch`] with the services of `app`: the opens of its factory and
+/// the journal folder of [`HostPlaces::journal_dir`].
+pub fn read_branch_in(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, branch: &str) -> Result<BranchState, Box<dyn Error>> {
     // A store with no header has no branch, and a read makes nothing (the
     // engine makes its directories when it is opened).
-    if crate::header::read(store)?.is_none() {
+    if crate::header::read_text_in(app, store)?.is_none() {
         return Ok(BranchState { head: None, note: Vec::new(), pending: 0, last: None });
     }
-    let (io, commit) = crate::content::store_io_read_branch(store, branch)?;
+    let (io, commit) = crate::open::store_io_read_branch(app, store, branch)?;
     let cs = std::sync::Arc::clone(io.store());
     let mut state = read_branch_state(&cs, commit.as_ref(), None)?;
-    let local = crate::content::journal_dir(store, None);
+    let at = crate::store_spec::StoreSpec::parse(store)?.location();
+    let local = app.journal_dir(&at, None);
     let dir = storage_engine::DirHome::new(&local).journal_path(branch).map_err(|e| format!("the journal of the branch {branch}: {e}"))?;
     if dir.is_dir() {
         let from = commit.as_ref().and_then(|c| c.cover).map_or(0, |(_, lsn)| lsn);

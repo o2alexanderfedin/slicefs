@@ -26,8 +26,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use metadata::commit::MAX_MESSAGE;
 use metadata::names::{check_user_name, short_prefix_lens, Fresh, LogItem, RefInfo, RefKind, RefMap};
 use serde::{Deserialize, Serialize};
+use slicefs::{Hashers, HostPlaces, StoreOpener};
 
-use crate::cli::{CloneKind, RootCmd};
 use crate::content;
 use crate::expiry;
 use crate::header::{self, Want};
@@ -223,17 +223,29 @@ impl Now {
 /// The refs of `store` for a command that makes or deletes a ref: the header
 /// allows a write, and the expiry pass ran first (PIN-02), with its notes on
 /// stderr. The caller reads the clock once and gives it as `now`.
-pub(crate) fn changing(store: &Path, now: Now) -> Result<RefMap, Box<dyn Error>> {
-    changing_with(store, now, |note| eprintln!("{note}"), true)
+pub(crate) fn changing(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, now: Now) -> Result<RefMap, Box<dyn Error>> {
+    changing_with_in(app, store, now, |note| eprintln!("{note}"), true)
+}
+
+/// [`changing_with_in`] on the `App` of the old globals. Bridge of Phase 42.1
+/// for the request server of a mount (`crate::ctl`); plan 08 deletes it.
+pub(crate) fn changing_with(store: &Path, now: Now, sink: impl FnMut(&str), write: bool) -> Result<RefMap, Box<dyn Error>> {
+    changing_with_in(&crate::compose::current()?, store, now, sink, write)
 }
 
 /// [`changing`] with the notes of the expiry pass given to `sink`, and with
 /// `write` false: the refs only to read (no expiry pass, no write check).
-pub(crate) fn changing_with(store: &Path, now: Now, mut sink: impl FnMut(&str), write: bool) -> Result<RefMap, Box<dyn Error>> {
+pub(crate) fn changing_with_in(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
+    store: &Path,
+    now: Now,
+    mut sink: impl FnMut(&str),
+    write: bool,
+) -> Result<RefMap, Box<dyn Error>> {
     if !write {
-        return Ok(content::ref_map(store)?);
+        return Ok(crate::open::ref_map(app, store)?);
     }
-    let refs = content::ref_map_for_write(store)?;
+    let refs = crate::open::ref_map_for_write(app, store)?;
     let report = expiry::sweep(&refs, now.secs)?;
     for note in expiry::notes(&report) {
         sink(note);
@@ -271,13 +283,13 @@ fn print_created(c: &Created, json: bool) -> Result<(), Box<dyn Error>> {
 /// create-once swap, with its properties in the note of its first commit. A
 /// name that is taken, also a deleted one that the collector has not freed,
 /// is refused. The ref is durable when this returns.
-fn run_create(store: &Path, name: Option<String>, json: bool) -> Result<(), Box<dyn Error>> {
-    if let Some(n) = &name {
+pub fn create(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, name: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
+    if let Some(n) = name {
         check_name(n)?;
     }
     let now = Now::read();
-    let refs = changing(store, now)?;
-    let info = refs.create_branch(name.as_deref(), BTreeMap::new(), None, now.fresh()?)?;
+    let refs = changing(app, store, now)?;
+    let info = refs.create_branch(name, BTreeMap::new(), None, now.fresh()?)?;
     print_created(&Created { id: info.id.to_string(), target: info.commit_key().to_hex() }, json)
 }
 
@@ -285,7 +297,7 @@ fn run_create(store: &Path, name: Option<String>, json: bool) -> Result<(), Box<
 
 /// `root set`, `root unset` and a change of `default`: refused. The properties
 /// of a ref are written once, when the ref is made.
-fn run_set_refused() -> Result<(), Box<dyn Error>> {
+pub fn refuse_set() -> Result<(), Box<dyn Error>> {
     Err(SET_REFUSAL.into())
 }
 
@@ -294,15 +306,16 @@ fn run_set_refused() -> Result<(), Box<dyn Error>> {
 /// ROOT-04: make a ref at the last commit of another ref, in O(1). The new
 /// ref has the commit of the source as its first head and the source as its
 /// parent. No object is copied: a held reader of the source keeps its packs
-/// until the new name has them (`Writer::open_branch_from`).
-fn run_clone(store: &Path, source: &str, name: Option<&str>, kind: CloneKind, json: bool) -> Result<(), Box<dyn Error>> {
+/// until the new name has them (`Writer::open_branch_from`). `kind` is the
+/// kind of the new ref: a branch or a tag.
+pub fn clone(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, source: &str, name: Option<&str>, kind: RefKind, json: bool) -> Result<(), Box<dyn Error>> {
     if let Some(n) = name {
         check_name(n)?;
     }
     let now = Now::read();
-    let refs = changing(store, now)?;
+    let refs = changing(app, store, now)?;
     let src = refs.resolve(source, |_| true)?;
-    let info = refs.clone_ref(&src, kind.kind(), name, now.fresh()?)?;
+    let info = refs.clone_ref(&src, kind, name, now.fresh()?)?;
     print_created(&Created { id: info.id.to_string(), target: info.commit_key().to_hex() }, json)
 }
 
@@ -318,25 +331,25 @@ fn run_clone(store: &Path, source: &str, name: Option<&str>, kind: CloneKind, js
 /// temporary branch and commits it first, as a mount start does for its own
 /// branch (`recover_pending_log`): the kept branch has every acknowledged
 /// write. A log that does not replay stops the keep, with nothing made.
-fn run_keep(store: &Path, sel: &str, name: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
+pub fn keep(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: &str, name: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
     if let Some(n) = name {
         check_name(n)?;
     }
     let now = Now::read();
-    let refs = changing(store, now)?;
+    let refs = changing(app, store, now)?;
     let mut temp = refs.resolve(sel, |k| k == RefKind::Temp)?;
     if !refs.end_dead(&[&temp])?[0] {
         return Err(format!("{} is held by a writer (a mount): unmount it first", printable(&temp.engine_name)).into());
     }
-    let pending = crate::branch_read::read_branch(store, &temp.engine_name).map_err(|e| format!("the write log of {} cannot be read: {e}", printable(&temp.engine_name)))?.pending;
+    let pending = crate::branch_read::read_branch_in(app, store, &temp.engine_name).map_err(|e| format!("the write log of {} cannot be read: {e}", printable(&temp.engine_name)))?.pending;
     if pending > 0 {
-        let opened = header::check(store, Want::Write)?;
+        let opened = header::check_in(app, store, Want::Write)?;
         let dirty = crate::filesystem::DirtyConfig::default();
         let opts = crate::mount_target::RecoverOpts {
             hash: None,
             wal_config: crate::mount::parse_wal_config(None),
             meta_cache_size: metadata::store_io::NODE_CACHE_BYTES,
-            zstd_level: content::parse_compression(crate::cli::DEFAULT_COMPRESSION)?,
+            zstd_level: content::DEFAULT_ZSTD_LEVEL,
             dirty: &dirty,
             header: opened.header.as_ref(),
             message: None,
@@ -366,9 +379,9 @@ struct Deleted {
 /// holds (a mount) is refused, also with `--force`: the engine says so. The
 /// last branch of the store needs `--force`. The engine leaves a tombstone: the
 /// name is taken until a collector run frees it after its grace time.
-fn run_delete(store: &Path, sel: &str, force: bool, json: bool) -> Result<(), Box<dyn Error>> {
+pub fn delete(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: &str, force: bool, json: bool) -> Result<(), Box<dyn Error>> {
     let now = Now::read();
-    let refs = changing(store, now)?;
+    let refs = changing(app, store, now)?;
     let info = refs.resolve(sel, |_| true)?;
     // A branch that a writer holds is refused first, also with `--force`.
     if !refs.end_dead(&[&info])?[0] {
@@ -405,8 +418,8 @@ fn short_hash(key: &slicefs_traits::key::ObjectKey) -> String {
 /// depend on the length of the chain. A parent that the collector removed ends
 /// the chain with [`GONE_LINE`], and the command succeeds (parents are weak
 /// links).
-fn run_log(store: &Path, sel: &str, json: bool) -> Result<(), Box<dyn Error>> {
-    let refs = content::ref_map(store)?;
+pub fn log(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: &str, json: bool) -> Result<(), Box<dyn Error>> {
+    let refs = crate::open::ref_map(app, store)?;
     let info = refs.resolve(sel, |_| true)?;
     write_log(&mut io::stdout().lock(), &refs, &info, json)
 }
@@ -553,7 +566,15 @@ fn print_committed(c: &Committed, message_given: bool, json: bool) -> Result<(),
 /// `snapshot` (CONTEXT [--snapshot]): after the replay, a tag at the commit of
 /// the ref (the expiry pass runs first, as for each command that makes a ref);
 /// the tag ID is printed after the hash. The name is checked before the replay.
-fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: bool, name: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
+pub fn commit(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
+    store: &Path,
+    sel: Option<&str>,
+    message: Option<&str>,
+    snapshot: bool,
+    name: Option<&str>,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
     check_commit_args(message, name)?;
     let message = message.filter(|m| !m.is_empty());
     match crate::ctl::mode(store)? {
@@ -569,12 +590,12 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
         }
     }
     // The header for the recovery (`ctl::mode` checked it for a write).
-    let opened = header::check(store, Want::Read)?;
-    let host = crate::host::selected_branch()?;
+    let opened = header::check_in(app, store, Want::Read)?;
+    let host = app.branch()?;
     let now = Now::read();
     // The expiry pass runs at the start of each command that changes refs:
     // with no ended ref it writes nothing.
-    let refs = changing(store, now)?;
+    let refs = changing(app, store, now)?;
     let resolve = |refs: &RefMap| -> Result<RefInfo, Box<dyn Error>> {
         let info = match sel {
             Some(sel) => refs.resolve(sel, |_| true)?,
@@ -589,14 +610,14 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
     // A write log that a crash left on the branch of this host: replay it onto
     // its head and commit it.
     let mut new = false;
-    let pending = crate::branch_read::read(store).map_err(|e| format!("failed to load the branch: {e}"))?.pending;
+    let pending = crate::branch_read::read_in(app, store).map_err(|e| format!("failed to load the branch: {e}"))?.pending;
     if pending > 0 {
         let dirty = crate::filesystem::DirtyConfig::default();
         let opts = crate::mount_target::RecoverOpts {
             hash: None,
             wal_config: crate::mount::parse_wal_config(None),
             meta_cache_size: metadata::store_io::NODE_CACHE_BYTES,
-            zstd_level: content::parse_compression(crate::cli::DEFAULT_COMPRESSION)?,
+            zstd_level: content::DEFAULT_ZSTD_LEVEL,
             dirty: &dirty,
             header: opened.header.as_ref(),
             message: if mine { message } else { None },
@@ -621,25 +642,13 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
     print_committed(&Committed { id: info.id.to_string(), commit: info.commit_key().to_hex(), new, tag }, message.is_some(), json)
 }
 
-// ── Commands ──────────────────────────────────────────────────────────────────
+// ── root list ─────────────────────────────────────────────────────────────────
 
-/// Run one `slicefs root` command.
-pub fn run_root(cmd: RootCmd, json: bool) -> Result<(), Box<dyn Error>> {
-    match cmd {
-        RootCmd::Create { store, name } => run_create(&store, name, json),
-        RootCmd::Set { .. } | RootCmd::Unset { .. } => run_set_refused(),
-        RootCmd::Clone { store, source, name, kind } => run_clone(&store, &source, name.as_deref(), kind, json),
-        RootCmd::Keep { store, target, name } => run_keep(&store, &target, name.as_deref(), json),
-        RootCmd::Delete { store, target, force } => run_delete(&store, &target, force, json),
-        RootCmd::Log { store, target } => run_log(&store, &target, json),
-        RootCmd::Commit { store, target, message, snapshot, name } => run_commit(&store, target.as_deref(), message.as_deref(), snapshot, name.as_deref(), json),
-        RootCmd::List { store, kind } => {
-            let refs = content::ref_map(&store)?;
-            let infos = refs.list_all()?;
-            let kind = kind.map(|k| k.kind());
-            print_refs(&refs, &infos, |e| kind.is_none_or(|k| e.kind == k), json)
-        }
-    }
+/// ROOT-02: print the refs of the store, all of them or only those of `kind`.
+pub fn list(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, kind: Option<RefKind>, json: bool) -> Result<(), Box<dyn Error>> {
+    let refs = crate::open::ref_map(app, store)?;
+    let infos = refs.list_all()?;
+    print_refs(&refs, &infos, |e| kind.is_none_or(|k| e.kind == k), json)
 }
 
 #[cfg(test)]
@@ -673,7 +682,7 @@ pub(crate) mod tests {
 
     #[test]
     fn set_and_unset_are_refused_with_the_text_of_the_owner_decision() {
-        let e = run_set_refused().unwrap_err().to_string();
+        let e = refuse_set().unwrap_err().to_string();
         assert_eq!(e, "not supported on this store: properties are written once, when the ref is made");
     }
 }
