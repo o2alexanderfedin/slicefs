@@ -34,6 +34,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use slicefs_cli::filesystem::DirtyConfig;
+use slicefs_cli::mount::{MountOptions, StartArgs};
 use tempfile::TempDir;
 
 /// One mount at a time in this test binary: `run_mount` installs process-wide
@@ -47,6 +48,11 @@ const WAIT: Duration = Duration::from_secs(60);
 /// read in `PIECE` pieces, so no test buffer holds the whole file.
 const BIG: usize = 1 << 20;
 const PIECE: usize = 64 << 10;
+
+/// The services of a mount of a test: the defaults.
+fn app() -> slicefs::App {
+    slicefs::App::new(slicefs::Config::default()).unwrap()
+}
 
 /// True when the FUSE device exists; else print a skip line.
 fn fuse_available(test: &str) -> bool {
@@ -103,33 +109,20 @@ fn mount(store: &Path, mp: &Path, workers: usize) -> Mounted {
     let (tx, done) = mpsc::channel();
     let (s, m) = (store.to_path_buf(), mp.to_path_buf());
     let thread = thread::spawn(move || {
-        let r = slicefs_cli::mount::run_mount(
-            &s,
-            &m,
-            false,
-            false,
-            0,
-            None,
-            None,
-            false,
-            slicefs_cli::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS,
-            0,
-            0,
-            None,
-            None,
-            DirtyConfig::default(),
-            Some(workers),
-            64 << 20,
-            None,
-            None,
-            false,
-            None,
-            None,
-            false,
-            false,
-            false,
-            None,
-        );
+        let opts = MountOptions {
+            store: s,
+            mountpoint: m,
+            start: StartArgs {
+                noatime: false,
+                commit_interval_secs: slicefs_cli::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS,
+                dirty: DirtyConfig::default(),
+                meta_cache_size: Some(64 << 20),
+                ..StartArgs::default()
+            },
+            workers: Some(workers),
+            ..MountOptions::default()
+        };
+        let r = slicefs_cli::mount::run_mount(&app(), &opts);
         let _ = tx.send(r.map_err(|e| e.to_string()));
     });
     let deadline = Instant::now() + WAIT;
@@ -160,7 +153,7 @@ impl Mounted {
     fn unmount_with(mut self, cli: bool) {
         let mp = self.mp.clone();
         if cli {
-            slicefs_cli::unmount::run_unmount(&mp, Some(&self.store)).unwrap();
+            slicefs_cli::unmount::run_unmount(&app(), &mp, Some(&self.store)).unwrap();
             assert!(common::writer_of(&self.store, &common::branch()).is_none(), "the unmount waited until the mount gave back its lease");
         }
         let deadline = Instant::now() + WAIT;

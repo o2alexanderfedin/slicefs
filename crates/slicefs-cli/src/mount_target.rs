@@ -11,7 +11,7 @@
 //! - a branch (`--root NAME` of a branch, `--branch NAME`, or the branch of
 //!   this host) mounts writable;
 //! - a tag or a pin (`--root`) mounts read-only through a reader that holds
-//!   its commit (`Reader::open_tag`, in [`crate::content::store_io_read_tag`]);
+//!   its commit (`Reader::open_tag`, in [`crate::open::store_io_read_tag`]);
 //!   the renew thread keeps the hold;
 //! - `--commit HASH --temp` makes the temporary branch `tmp/<uuid>` by fork
 //!   (`Writer::open_branch_from`, through [`RefMap::fork_temp`]) from the ref
@@ -27,6 +27,7 @@ use std::sync::Arc;
 use metadata::names::{RefInfo, RefKind, RefMap};
 use metadata::store::CommitOutcome;
 use metadata::wal::WalConfig;
+use slicefs::{Hashers, HostPlaces, StoreOpener};
 use slicefs_traits::key::ObjectKey;
 
 use crate::filesystem::DirtyConfig;
@@ -82,9 +83,11 @@ pub(crate) fn recovery_line(stats: &ReplayStats, branch: &str) -> String {
 ///
 /// On a replay or commit error the file system is closed with no commit and
 /// the error is returned; the log stays for the next start. The caller reads
-/// the branch again afterwards.
+/// the branch again afterwards. The journal is in the journal folder of the
+/// `App` of the bridge of Phase 42.1 (its `local_dir`).
 pub(crate) fn recover_pending_log(store: &Path, branch: &str, opts: &RecoverOpts) -> Result<Option<Recovered>, Box<dyn Error>> {
-    let (io, log) = crate::mount::open_branch_io(store, branch, crate::host::selected_local().as_deref(), opts.hash, opts.meta_cache_size, Some(opts.zstd_level))?;
+    let app = crate::compose::current()?;
+    let (io, log) = crate::mount::open_branch_io(&app, store, branch, None, opts.hash, opts.meta_cache_size, Some(opts.zstd_level))?;
     let cs = Arc::clone(io.lock().unwrap().store());
     let state = crate::mount::read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log));
     let recovered = match state {
@@ -153,10 +156,10 @@ pub(crate) fn find_holder(refs: &RefMap, target: &ObjectKey) -> Result<Option<Re
 /// What the mount opens, from `--root` and `--commit --temp`. It writes
 /// nothing, except the temporary branch of `--commit --temp`: a hold of the
 /// ref that has the commit keeps its packs while the new name is made. The
-/// caller holds the store lock.
-pub(crate) fn resolve(store: &Path, args: &StartArgs, commit: Option<ObjectKey>) -> Result<Target, Box<dyn Error>> {
+/// caller holds the store lock. The ref map opens through `app`.
+pub(crate) fn resolve(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, args: &StartArgs, commit: Option<ObjectKey>) -> Result<Target, Box<dyn Error>> {
     if let Some(commit) = commit {
-        let refs = crate::content::ref_map_for_write(store)?;
+        let refs = crate::open::ref_map_for_write(app, store)?;
         let from = find_holder(&refs, &commit)?.ok_or_else(|| {
             format!("cannot mount the commit {}: no branch, tag or pin has it in its history (a commit hash is a commit, not a tree or a file)", commit.to_hex())
         })?;
@@ -169,7 +172,7 @@ pub(crate) fn resolve(store: &Path, args: &StartArgs, commit: Option<ObjectKey>)
     let Some(sel) = args.root.as_deref() else {
         return Ok(Target::Host);
     };
-    let refs = crate::content::ref_map(store)?;
+    let refs = crate::open::ref_map(app, store)?;
     let info = refs.resolve(sel, |_| true).map_err(|e| format!("cannot mount {}: {e}", crate::roots::printable(sel)))?;
     if let Some(why) = &info.damaged {
         return Err(format!("cannot mount {}: its note does not read ({why})", crate::roots::printable(&info.engine_name)).into());
@@ -194,8 +197,8 @@ pub(crate) fn resolve(store: &Path, args: &StartArgs, commit: Option<ObjectKey>)
 
 /// Remove a temporary branch that no mount holds (the open of its branch
 /// failed). Best effort: the expiry pass removes it later if this fails.
-pub(crate) fn drop_temp(store: &Path, temp: &RefInfo) {
-    if let Ok(refs) = crate::content::ref_map_for_write(store) {
+pub(crate) fn drop_temp(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, temp: &RefInfo) {
+    if let Ok(refs) = crate::open::ref_map_for_write(app, store) {
         let _ = refs.delete(temp);
     }
 }
@@ -223,8 +226,8 @@ pub(crate) fn kept_note(store: &Path, temp: &RefInfo, why: &str) -> String {
 ///
 /// The writer must have given the lease back (the file system was dropped), or
 /// the engine refuses the delete.
-pub(crate) fn finish_temp(store: &Path, temp: &RefInfo, shut_down: bool, committed: bool, final_commit: Option<ObjectKey>) -> TempEnd {
-    match remove_temp(store, temp, shut_down, committed, final_commit) {
+pub(crate) fn finish_temp(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, temp: &RefInfo, shut_down: bool, committed: bool, final_commit: Option<ObjectKey>) -> TempEnd {
+    match remove_temp(app, store, temp, shut_down, committed, final_commit) {
         Ok(end) => end,
         Err(why) => {
             eprintln!("{}", kept_note(store, temp, &why));
@@ -233,7 +236,7 @@ pub(crate) fn finish_temp(store: &Path, temp: &RefInfo, shut_down: bool, committ
     }
 }
 
-fn remove_temp(store: &Path, temp: &RefInfo, shut_down: bool, committed: bool, final_commit: Option<ObjectKey>) -> Result<TempEnd, String> {
+fn remove_temp(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, temp: &RefInfo, shut_down: bool, committed: bool, final_commit: Option<ObjectKey>) -> Result<TempEnd, String> {
     if !shut_down {
         return Err("the mount did not end cleanly".to_owned());
     }
@@ -241,7 +244,7 @@ fn remove_temp(store: &Path, temp: &RefInfo, shut_down: bool, committed: bool, f
         return Err("the final commit failed".to_owned());
     }
     let commit = final_commit.ok_or("the branch has no commit")?;
-    let refs = crate::content::ref_map_for_write(store).map_err(|e| format!("the store cannot be opened: {e}"))?;
+    let refs = crate::open::ref_map_for_write(app, store).map_err(|e| format!("the store cannot be opened: {e}"))?;
     let now = refs.resolve(&temp.id.to_string(), |k| k == RefKind::Temp).map_err(|e| format!("the branch cannot be read: {e}"))?;
     if now.commit_key() != commit {
         return Err("the head is not the last commit of the temporary branch".to_owned());

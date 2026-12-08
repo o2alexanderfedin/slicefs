@@ -300,6 +300,12 @@ pub enum Cmd {
         /// SECS seconds and the attribute cache time of one second.
         #[arg(long, value_name = "SECS", requires = "read_only", value_parser = parse_secs)]
         follow_interval: Option<u64>,
+        /// Debug builds only, for the POOL-03 live check: the K-th new entry
+        /// of this mount (creates, mknods, symlinks and mkdirs count together)
+        /// panics at its half-done point. Not shown in the help.
+        #[cfg(debug_assertions)]
+        #[arg(long, hide = true, value_name = "K", value_parser = clap::value_parser!(u64).range(1..))]
+        test_panic_create: Option<u64>,
     },
 
     /// Unmount a SliceFS filesystem mounted at the given path.

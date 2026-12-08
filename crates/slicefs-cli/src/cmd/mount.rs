@@ -1,57 +1,67 @@
 //! `slicefs mount` and `slicefs unmount`.
 
-use slicefs::{App, Config, MountConfig};
+use slicefs::{App, Config, HostConfig, MountConfig};
 use slicefs_cli::cli::Cmd;
+use slicefs_cli::lease::LeaseSetup;
+use slicefs_cli::mount::{MountOptions, StartArgs};
 use slicefs_cli::{mount, unmount};
 
 use super::fail;
 
-/// Runs `mount` or `unmount`. The mount takes the keys of `config.mount`
-/// for the flags that the user did not give ([`with_config`]), and the branch
-/// and the journal folder of `config.host`.
-pub fn run(_app: &App, config: &Config, command: Cmd, json: bool) {
-    let command = with_config(command, &config.mount);
-    let dirty = command.dirty_config();
-    match command {
-        Cmd::Mount { mountpoint, store, noatime, allow_other, cache_size, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, workers, meta_cache_size, root, commit, temp, force_takeover, read_only, follow_interval, .. } => {
-            let dirty = dirty.expect("mount has dirty values");
-            if let Err(e) = mount::run_mount(
-                &store,
-                &mountpoint,
-                noatime,
-                allow_other,
-                cache_size,
-                wal_strategy.as_deref(),
-                backend.as_deref(),
-                force,
-                commit_interval,
-                gc_interval,
-                compression,
-                hash.as_deref(),
-                chunk_profile,
-                dirty,
-                workers,
-                meta_cache_size,
-                root.as_deref(),
-                commit.as_deref(),
-                temp,
-                config.host.branch.as_deref(),
-                config.host.local_dir.as_deref(),
-                json,
-                force_takeover,
-                read_only,
-                follow_interval,
-            ) {
-                fail(json, "mount", &e, 1);
+/// Runs `mount` or `unmount` on the services of `app`. The mount takes the
+/// keys of `config.mount` for the flags that the user did not give
+/// ([`with_config`]), and the branch and the journal folder of `config.host`
+/// ([`options`]).
+pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
+    match with_config(command, &config.mount) {
+        Cmd::Unmount { mountpoint, store } => {
+            if let Err(e) = unmount::run_unmount(app, &mountpoint, store.as_deref()) {
+                fail(json, "unmount", &e, 1);
             }
         }
-        Cmd::Unmount { mountpoint, store } => {
-            if let Err(e) = unmount::run_unmount(&mountpoint, store.as_deref()) {
-                fail(json, "unmount", &e, 1);
+        command @ Cmd::Mount { .. } => {
+            if let Err(e) = mount::run_mount(app, &options(command, &config.host, json)) {
+                fail(json, "mount", &e, 1);
             }
         }
         other => unreachable!("not a mount command: {other:?}"),
     }
+}
+
+/// The options of `run_mount` for the mount command `command`: each flag goes
+/// into its field. The branch and the journal folder of `host` go into
+/// [`slicefs_cli::mount::StartArgs`] (`mount_target::resolve` compares
+/// `--root` with the branch). `json` is the global `--json`. Another command
+/// gives the default options.
+pub fn options(command: Cmd, host: &HostConfig, json: bool) -> MountOptions {
+    let Some(dirty) = command.dirty_config() else { return MountOptions::default() };
+    let Cmd::Mount { mountpoint, store, noatime, cache_size, allow_other, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, meta_cache_size, workers, root, commit, temp, force_takeover, read_only, follow_interval, #[cfg(debug_assertions)] test_panic_create, .. } = command else {
+        return MountOptions::default();
+    };
+    let start = StartArgs {
+        noatime,
+        allow_other,
+        wal_strategy,
+        commit_interval_secs: commit_interval,
+        gc_interval_secs: gc_interval,
+        zstd_level: compression,
+        hash,
+        chunk_profile,
+        dirty,
+        meta_cache_size: Some(meta_cache_size),
+        root,
+        commit,
+        temp,
+        branch: host.branch.clone(),
+        local_dir: host.local_dir.clone(),
+        force_takeover,
+        read_only,
+        follow_interval_secs: follow_interval,
+        lease: LeaseSetup::default(),
+        #[cfg(debug_assertions)]
+        test_panic_create,
+    };
+    MountOptions { store, mountpoint, start, workers, backend, force, cache_size, json }
 }
 
 /// `command` with the keys of `c` in place of the values that the user did
@@ -62,7 +72,7 @@ pub fn run(_app: &App, config: &Config, command: Cmd, json: bool) {
 /// other than `mount` does not change.
 pub fn with_config(command: Cmd, c: &MountConfig) -> Cmd {
     match command {
-        Cmd::Mount { mountpoint, store, noatime, cache_size, allow_other, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, dirty_budget, dirty_limit, dirty_idle, dirty_expire, meta_cache_size, workers, root, commit, temp, force_takeover, read_only, follow_interval } => Cmd::Mount {
+        Cmd::Mount { mountpoint, store, noatime, cache_size, allow_other, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, dirty_budget, dirty_limit, dirty_idle, dirty_expire, meta_cache_size, workers, root, commit, temp, force_takeover, read_only, follow_interval, #[cfg(debug_assertions)] test_panic_create } => Cmd::Mount {
             mountpoint,
             store,
             noatime: c.noatime.unwrap_or(noatime),
@@ -88,6 +98,8 @@ pub fn with_config(command: Cmd, c: &MountConfig) -> Cmd {
             force_takeover,
             read_only,
             follow_interval: if read_only { c.follow_interval.or(follow_interval) } else { None },
+            #[cfg(debug_assertions)]
+            test_panic_create,
         },
         other => other,
     }
@@ -133,6 +145,54 @@ mod tests {
         assert_eq!(follow_interval, None);
         let Cmd::Mount { follow_interval, .. } = with_config(mount_cmd(&["--read-only"]), &c) else { panic!("expected Mount") };
         assert_eq!(follow_interval, Some(3));
+    }
+
+    /// Each flag of the mount goes into its field of the options, with a
+    /// value that is not the default; the branch and the journal folder come
+    /// from the config.
+    #[test]
+    fn each_flag_goes_into_its_field() {
+        let cmd = mount_cmd(&[
+            "--cache-size", "7", "--allow-other", "--wal-strategy", "no-wal", "--backend", "fskit", "--force",
+            "--commit-interval", "11", "--gc-interval", "13", "--compression", "zstd:9", "--hash", "sha256", "--chunk-profile", "16/64/256",
+            "--dirty-budget", "16M", "--dirty-limit", "8M", "--dirty-idle", "3", "--dirty-expire", "17", "--meta-cache-size", "5M",
+            "--workers", "3", "--root", "dev", "--force-takeover",
+        ]);
+        let host = HostConfig { branch: Some("b1".into()), local_dir: Some("/l".into()), machine_id_file: None };
+        let o = options(cmd, &host, true);
+        assert_eq!((o.store.to_str(), o.mountpoint.to_str()), (Some("/s"), Some("/mnt")));
+        assert_eq!((o.workers, o.backend.as_deref(), o.force, o.cache_size, o.json), (Some(3), Some("fskit"), true, 7, true));
+        let a = &o.start;
+        assert_eq!((a.noatime, a.allow_other, a.wal_strategy.as_deref()), (true, true, Some("no-wal")));
+        assert_eq!((a.commit_interval_secs, a.gc_interval_secs, a.zstd_level), (11, 13, 9));
+        assert_eq!((a.hash.as_deref(), a.chunk_profile.map(|p| p.to_string())), (Some("sha256"), Some("16/64/256 KiB".to_owned())));
+        assert_eq!((a.dirty.budget, a.dirty.limit, a.dirty.idle_secs, a.dirty.expire_secs), (16 << 20, 8 << 20, 3, 17));
+        assert_eq!(a.meta_cache_size, Some(5 << 20));
+        assert_eq!((a.root.as_deref(), a.commit.as_deref(), a.temp, a.force_takeover), (Some("dev"), None, false, true));
+        assert_eq!((a.branch.as_deref(), a.local_dir.as_deref()), (Some("b1"), Some(std::path::Path::new("/l"))));
+        assert_eq!((a.read_only, a.follow_interval_secs), (false, None));
+    }
+
+    /// The flags of a temp mount and of a read-only mount.
+    #[test]
+    fn the_temp_and_read_only_flags_go_into_their_fields() {
+        let hash = "a".repeat(66);
+        let o = options(mount_cmd(&["--commit", &hash, "--temp"]), &HostConfig::default(), false);
+        assert_eq!((o.start.commit.as_deref(), o.start.temp, o.json), (Some(hash.as_str()), true, false));
+        let o = options(mount_cmd(&["--read-only", "--follow-interval", "4"]), &HostConfig::default(), false);
+        assert_eq!((o.start.read_only, o.start.follow_interval_secs, o.start.branch), (true, Some(4), None));
+        assert_eq!(o.start.meta_cache_size, Some(64 << 20), "the default of --meta-cache-size");
+    }
+
+    /// `--test-panic-create K` (debug builds only) takes a number of 1 or
+    /// more, and goes into the hidden field.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_panic_create_goes_into_the_hidden_field() {
+        assert_eq!(options(mount_cmd(&["--test-panic-create", "2"]), &HostConfig::default(), false).start.test_panic_create, Some(2));
+        assert_eq!(options(mount_cmd(&[]), &HostConfig::default(), false).start.test_panic_create, None);
+        let args = ["slicefs", "mount", "/mnt", "--store", "/s", "--test-panic-create", "0"];
+        assert!(Cli::try_parse_from(args).is_err(), "0 is refused");
     }
 
     #[test]

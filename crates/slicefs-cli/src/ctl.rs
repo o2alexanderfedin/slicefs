@@ -48,12 +48,13 @@ use std::error::Error;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metadata::names::RefId;
 use serde::{Deserialize, Serialize};
+use slicefs::HostPlaces;
 
 use crate::commit_timer;
 use crate::filesystem::SliceFsFilesystem;
@@ -132,6 +133,8 @@ pub(crate) struct Response {
 /// The locks of a server that is not started yet (see [`prepare`]). A drop
 /// frees them.
 pub(crate) struct Prepared {
+    /// The `ctl/` folder of the store on this machine.
+    dir: PathBuf,
     /// `ctl/server.lock`; `None` on a file system with no `flock` (F4).
     lock: Option<header::Flock>,
     /// `ctl/mounted.lock`; `None` on a file system with no `flock`.
@@ -143,11 +146,13 @@ pub(crate) struct Prepared {
 /// the exclusive locks on both. A `ctl` that is not a directory, or that
 /// belongs to another user than the user of the mount, refuses the mount (the
 /// spool is private: review WR-03). The open of a lock file follows no symlink.
-pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
-    let dir = crate::store_spec::ctl_dir(store);
+/// The folder is the `ctl/` folder of `places` for the store (the folder that
+/// [`send`] and [`mount_live`] find); [`start_server`] serves the same one.
+pub(crate) fn prepare(places: &impl HostPlaces, store: &Path) -> Result<Prepared, Box<dyn Error>> {
+    let dir = ctl_dir_in(places, store)?;
     // A live mount of this store on this machine: refuse before the cleanup
     // below, which would remove the requests in flight of its server.
-    refuse_live_mount(store)?;
+    refuse_live_mount(&dir, store)?;
     match std::fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() => {
             check_owner(store, m.uid(), euid())?;
@@ -176,7 +181,13 @@ pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
     }
     let lock = take_lock(&dir, SERVER_LOCK, store)?;
     let mounted = take_lock(&dir, MOUNTED_LOCK, store)?;
-    Ok(Prepared { lock, mounted })
+    Ok(Prepared { dir, lock, mounted })
+}
+
+/// The `ctl/` folder of `store` on this machine, from `places`.
+fn ctl_dir_in(places: &impl HostPlaces, store: &Path) -> std::io::Result<PathBuf> {
+    let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
+    Ok(places.ctl_dir(&spec.location(), None))
 }
 
 /// Make and lock the file `name` of `dir` (the `ctl/` folder of `store`),
@@ -207,12 +218,13 @@ fn take_lock(dir: &Path, name: &str, store: &Path) -> Result<Option<header::Floc
     }
 }
 
-/// Refuse when a mount of `store` on this machine holds `ctl/mounted.lock`
-/// ([`mount_live`]). The engine lease fences only the writers of one branch, so
-/// this host-local lock is what keeps a second mount of another branch off the
-/// store on this machine. [`prepare`] looks before it cleans `ctl/`.
-fn refuse_live_mount(store: &Path) -> Result<(), Box<dyn Error>> {
-    if mount_live(store) {
+/// Refuse when a mount of `store` on this machine holds `mounted.lock` of
+/// the `ctl/` folder `dir` ([`mount_live`]). The engine lease fences only the
+/// writers of one branch, so this host-local lock is what keeps a second mount
+/// of another branch off the store on this machine. [`prepare`] looks before it
+/// cleans `ctl/`.
+fn refuse_live_mount(dir: &Path, store: &Path) -> Result<(), Box<dyn Error>> {
+    if probe_file(&dir.join(MOUNTED_LOCK)).is_live() {
         return Err(format!("{}/{CTL_DIR}/{MOUNTED_LOCK} is held by another process: another mount of this store runs on this machine", store.display()).into());
     }
     Ok(())
@@ -241,10 +253,9 @@ fn euid() -> u32 {
 /// (`None` on a file system with no `flock`): the caller keeps it until the
 /// mount has ended, also after the thread. A failed spawn drops the locks.
 pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: Prepared) -> std::io::Result<Option<header::Flock>> {
-    let Prepared { lock, mounted } = prepared;
+    let Prepared { dir, lock, mounted } = prepared;
     let weak: Weak<SliceFsFilesystem> = Arc::downgrade(fs);
     let store = store.to_path_buf();
-    let dir = crate::store_spec::ctl_dir(&store);
     let stop = StopSignal::new();
     let signal = Arc::clone(&stop);
     let h = std::thread::Builder::new().name("slicefs-ctl".into()).spawn(move || {
@@ -554,6 +565,12 @@ pub(crate) fn mount_live(store: &Path) -> bool {
     probe_file(&crate::store_spec::ctl_dir(store).join(MOUNTED_LOCK)).is_live()
 }
 
+/// [`mount_live`], with the `ctl/` folder from `places`. A store path that
+/// does not parse has no mount.
+pub(crate) fn mount_live_in(places: &impl HostPlaces, store: &Path) -> bool {
+    ctl_dir_in(places, store).is_ok_and(|dir| probe_file(&dir.join(MOUNTED_LOCK)).is_live())
+}
+
 /// The error of [`send`] when the mount ended, or the files of the request
 /// went away, before an answer. `root list` and `pin list` then read the
 /// store (review IN-05).
@@ -663,6 +680,11 @@ fn parse_response(body: &[u8], id: &RefId) -> Result<Response, Box<dyn Error>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    /// The services of a test: the defaults.
+    fn app() -> slicefs::App {
+        slicefs::App::new(slicefs::Config::default()).unwrap()
+    }
 
     /// A commit request with no field set.
     fn commit_op() -> Op {
@@ -872,12 +894,12 @@ mod tests {
     #[test]
     fn a_copy_of_the_handle_does_not_keep_the_server_lock() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let prepared = prepare(tmp.path()).unwrap();
+        let prepared = prepare(&app(), tmp.path()).unwrap();
         let copy = prepared.lock.as_ref().unwrap().0.try_clone().unwrap();
         drop(prepared);
         assert!(!server_live(tmp.path()), "no server after the drop");
         let t = Instant::now();
-        prepare(tmp.path()).expect("the lock is free");
+        prepare(&app(), tmp.path()).expect("the lock is free");
         assert!(t.elapsed() < Duration::from_millis(100), "no retry: {:?}", t.elapsed());
         drop(copy);
     }
@@ -900,7 +922,7 @@ mod tests {
         std::fs::DirBuilder::new().mode(0o700).create(&ctl).unwrap();
         let outside = tmp.path().join("outside");
         symlink(&outside, ctl.join(SERVER_LOCK)).unwrap();
-        let prepared = prepare(tmp.path()).unwrap();
+        let prepared = prepare(&app(), tmp.path()).unwrap();
         assert!(!outside.exists(), "no file at the target of the link");
         assert!(std::fs::symlink_metadata(ctl.join(SERVER_LOCK)).unwrap().file_type().is_file(), "server.lock is a regular file now");
         drop(prepared);
@@ -913,7 +935,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let ctl = tmp.path().join(CTL_DIR);
         std::fs::create_dir_all(ctl.join(SERVER_LOCK).join("x")).unwrap();
-        let prepared = prepare(tmp.path()).unwrap();
+        let prepared = prepare(&app(), tmp.path()).unwrap();
         assert!(std::fs::symlink_metadata(ctl.join(SERVER_LOCK)).unwrap().file_type().is_file());
         drop(prepared);
     }
