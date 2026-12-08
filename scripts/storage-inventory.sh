@@ -375,9 +375,9 @@ FNR == NR {
     next
   }
   nr++
-  RF[nr] = "^(" P[1] ")$"; RN[nr] = P[2]; RT[nr] = P[3]; RC[nr] = P[4]; RR[nr] = P[5]
-  if (RN[nr] != "*") RN[nr] = "^(" RN[nr] ")$"
-  RH[nr] = 0
+  RFILE[nr] = "^(" P[1] ")$"; RFN[nr] = P[2]; RTEXT[nr] = P[3]; RCLS[nr] = P[4]; RWHY[nr] = P[5]
+  if (RFN[nr] != "*") RFN[nr] = "^(" RFN[nr] ")$"
+  RHITS[nr] = 0
   next
 }
 $1 == "raw" {
@@ -388,10 +388,10 @@ $1 == "raw" {
   else {
     cls = "unclassified"
     for (r = 1; r <= nr; r++) {
-      if (file !~ RF[r]) continue
-      if (RN[r] != "*" && fn !~ RN[r]) continue
-      if (RT[r] != "*" && text !~ RT[r]) continue
-      cls = RC[r]; RH[r]++
+      if (file !~ RFILE[r]) continue
+      if (RFN[r] != "*" && fn !~ RFN[r]) continue
+      if (RTEXT[r] != "*" && text !~ RTEXT[r]) continue
+      cls = RCLS[r]; RHITS[r]++
       break
     }
   }
@@ -404,7 +404,7 @@ $1 == "raw" {
 END {
   for (i = 1; i <= nf; i++)
     printf "file\t%s\t%d\t%d\t%d\n", FO[i], FC[FO[i], "prod"], FC[FO[i], "test"], FC[FO[i], "bench"]
-  for (r = 1; r <= nr; r++) printf "rule\t%s\t%d\t%s\n", RC[r], RH[r], RR[r]
+  for (r = 1; r <= nr; r++) printf "rule\t%s\t%d\t%s\n", RCLS[r], RHITS[r], RWHY[r]
   printf "counts\tprod=%d\ttest=%d\tbench=%d\tlocal-backend=%d\thost-local=%d\tnot-storage=%d\tstore-path=%d\tunclassified=%d\n",
     CNT["prod"], CNT["test"], CNT["bench"], CNT["local-backend"], CNT["host-local"],
     CNT["not-storage"], CNT["store-path"], CNT["unclassified"]
