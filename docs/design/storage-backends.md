@@ -109,6 +109,11 @@ A marked pack cannot be rescued. So a rescue and a purge of one pack never both
 work. `claim` fences: an older epoch can change nothing. The caller gives the
 time, and all callers must use one clock.
 
+The product does not use `RetireList`. The GC of the product, also on S3, is the
+engine collector (owner decision, 2026-12-07). It condemns packs, waits for each
+writer lease, waits `grace`, and then deletes the packs. See
+[storage-many-writers.md](storage-many-writers.md), part "Collect".
+
 ## Tests
 
 - `storage-engine` has a backend that plays faults from a seed: see

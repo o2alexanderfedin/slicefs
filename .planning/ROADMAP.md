@@ -229,14 +229,14 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
 
 **Owner decisions** (fixed at definition, see REQUIREMENTS.md): D1/D2 the write log stays a local journal on each host (on S3, fsync is durable on the host disk; if the host disk is lost, the store rolls back to the last commit); D4 the S3 backend is a reference implementation on `aws-sdk-s3` in an optional crate, not in the default daemon build; D7 draft weights (bench numbers 35%, crash semantics 20%, NVMe 2.0 fit 20%, backend fit 15%, code impact 10%) and hard gates, frozen in Phase 37; D12 the lab lives in `labs/storage-lab/`. Left for Phase 37 (BASE-03): D3, D5, D6, D8-D11.
 
-**Research flags** (run `/gsd-plan-phase <N> --research-phase`): Phase 38 (the lab uses `aws-sdk-s3`, the same client as the D4 reference backend, so the comparison and the product share one client; conditional-write behavior of the emulators under a threaded race; the C compiler for `aws-lc-rs` in the Docker image; what a faithful device mock needs), Phase 39 (the epoch rule of B, the GC protocol and the `Maintenance` surface of C, part size against the 10,000-part cap), Phase 41 (the crash window of log and head, the CAS cost of a large registry checkpoint (D3)), Phase 42 (conditional writes in the `aws-sdk-s3` version and in both emulators, the sweep of abandoned multipart uploads, the grace bound of retire-then-purge, a default build with no tokio or TLS). Skip for Phases 37, 40 and 43: standard patterns.
+**Research flags** (run `/gsd-plan-phase <N> --research-phase`): Phase 38 (the lab uses `aws-sdk-s3`, the same client as the D4 reference backend, so the comparison and the product share one client; conditional-write behavior of the emulators under a threaded race; the C compiler for `aws-lc-rs` in the Docker image; what a faithful device mock needs), Phase 39 (the epoch rule of B, the GC protocol and the `Maintenance` surface of C, part size against the 10,000-part cap), Phase 41 (the crash window of log and head, the CAS cost of a large registry checkpoint (D3)), Phase 42 (conditional writes in the `aws-sdk-s3` version and in both emulators, the sweep of abandoned multipart uploads, the grace bound of the GC, a default build with no tokio or TLS). Skip for Phases 37, 40 and 43: standard patterns.
 
 - [ ] **Phase 37: Baseline and pre-registration** - baseline of the unmodified code with an A/A noise floor, the `std::fs` and `MemIo` inventories, the frozen scoring rule and the open owner decisions
 - [ ] **Phase 38: Lab, mocks and conformance suite** - `labs/storage-lab/`, the fault world, the NVMe 2.0 device mock, 14+ conformance properties, the S3 emulator lane with its create race, the bench driver
 - [ ] **Phase 39: Three prototypes** - A (file-ish), B (blobs, refs with CAS, log), C (batch object engine), each on local FS, the S3 emulator and the fault world, with equal time boxes
 - [ ] **Phase 40: Bench, score and ADR** - 3 designs x 3 backends scored with the frozen rule, NVMe facts re-checked, one ADR, a review of each prototype, the losers archived as tags
 - [x] **Phase 41: Mount SliceFS on the new store** - chunk store, head, segments, FORMAT and mount lock on `storage-engine`, local disk and S3 emulators, one branch per machine, other machines read-only (completed 2026-12-07)
-- [ ] **Phase 42: Reference S3 backend** - an optional `aws-sdk-s3` crate that passes the conformance suite against the emulator, with streamed parts and retire-then-purge GC
+- [x] **Phase 42: Reference S3 backend** - an optional `aws-sdk-s3` crate that passes the conformance suite against the emulator, with streamed parts and the engine collector as GC (completed 2026-12-07)
 - [ ] **Phase 42.1: Composition root: DI/IoC wiring in main** - library API configured in code (builder), one `Config` (code, flags, env, TOML file), one `App`, one store-open factory, no global select state; the CLI is a thin user of the library
 - [ ] **Phase 43: Cleanup, docs and close-out** - dead traits and `cas-local` deleted, no `std::fs` storage call outside the local backend, no bench loss, `docs/design/storage-backends.md` and the matching design docs
 
@@ -450,16 +450,16 @@ Plans:
   1. The backend implements the chosen traits on `aws-sdk-s3` in an optional crate behind a cargo feature; the dependency tree of the default daemon build has no tokio, TLS or S3 crate
   2. The conformance suite passes against the S3 emulator in Docker, on `main` in CI and by hand
   3. An upload larger than the memory bound is sent in parts with bounded memory (the Phase 41 bounded-memory test also passes on S3); create-if-absent and compare-and-swap use conditional writes and give exactly one winner in a race; uploads that were never completed are left to a lifecycle rule of the bucket (S3-03, owner decision 2026-12-03)
-  4. GC on S3 retires first and purges only after a grace bound; a test parks a writer between a dedup hit and the root publish, runs the GC, and finds no object lost
+  4. GC on S3 uses the engine collector protocol: it condemns packs, waits for each writer lease, waits `grace`, then deletes; a test parks a writer between a dedup hit and the root publish, runs the GC, and finds no object lost (owner decision, 2026-12-07)
 
-**Plans**: 0/2 plans executed (verify first: `42-GAPS.md`)
+**Plans**: 2/2 plans complete (verify first: `42-GAPS.md`)
 
 Plans:
 **Wave 1**
-- [ ] 42-01-PLAN.md — a parked writer loses no object to the engine collector on both S3 servers (S3-04)
+- [x] 42-01-PLAN.md — a parked writer loses no object to the engine collector on both S3 servers (S3-04)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 42-02-PLAN.md — S3 runs of the current code (CI and by hand), 42-VERIFICATION.md, owner question on S3-04, the run on main
+- [x] 42-02-PLAN.md — S3 runs of the current code (CI and by hand), 42-VERIFICATION.md, owner question on S3-04, the run on main
 
 ### Phase 42.1: Composition root: DI/IoC wiring in main (INSERTED)
 
@@ -538,6 +538,6 @@ Plans:
 | 39. Three prototypes | 0/TBD | Not started | - |
 | 40. Bench, score and ADR | 0/TBD | Not started | - |
 | 41. Mount SliceFS on the new store | 35/35 | Complete    | 2026-12-07 |
-| 42. Reference S3 backend | 0/TBD | Not started | - |
+| 42. Reference S3 backend | 2/2 | Complete    | 2026-12-07 |
 | 42.1. Composition root: DI/IoC wiring in main | 0/9 | Planned | - |
 | 43. Cleanup, docs and close-out | 0/TBD | Not started | - |

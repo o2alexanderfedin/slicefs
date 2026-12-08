@@ -55,10 +55,10 @@
 
 ### Reference S3 backend (S3)
 
-- [ ] **S3-01**: A reference S3 backend on `aws-sdk-s3` implements the chosen traits in an optional crate (a cargo feature); the default daemon build has no tokio, TLS or S3 dependencies.
-- [ ] **S3-02**: The S3 backend passes the conformance suite against the S3 emulator in Docker, on `main` and by hand.
-- [ ] **S3-03**: Uploads stream in parts with bounded memory; create-if-absent and compare-and-swap use conditional writes; uploads that were never completed are left to a lifecycle rule of the bucket (owner decision, 2026-12-03; before: removed at open).
-- [ ] **S3-04**: GC on S3 uses retire-then-purge with a grace bound; a test parks a writer between a dedup hit and the root publish and no object is lost.
+- [x] **S3-01**: A reference S3 backend on `aws-sdk-s3` implements the chosen traits in an optional crate (a cargo feature); the default daemon build has no tokio, TLS or S3 dependencies.
+- [x] **S3-02**: The S3 backend passes the conformance suite against the S3 emulator in Docker, on `main` and by hand.
+- [x] **S3-03**: Uploads stream in parts with bounded memory; create-if-absent and compare-and-swap use conditional writes; uploads that were never completed are left to a lifecycle rule of the bucket (owner decision, 2026-12-03; before: removed at open).
+- [x] **S3-04**: GC on S3 uses the engine collector protocol: it condemns packs, waits for each writer lease, waits `grace`, then deletes; a test parks a writer between a dedup hit and the root publish and no object is lost.
 
 ### Composition root (DI)
 
@@ -127,10 +127,10 @@ Phase 42.1, owner decisions 2026-12-07. Design: `docs/design/adr/0002-compositio
 | INT-05 | Phase 41 | Complete |
 | INT-06 | Phase 41 | Complete |
 | INT-07 | Phase 41 | Complete |
-| S3-01 | Phase 42 | Pending |
-| S3-02 | Phase 42 | Pending |
-| S3-03 | Phase 42 | Pending |
-| S3-04 | Phase 42 | Pending |
+| S3-01 | Phase 42 | Complete |
+| S3-02 | Phase 42 | Complete |
+| S3-03 | Phase 42 | Complete |
+| S3-04 | Phase 42 | Complete |
 | DI-01 | Phase 42.1 | Pending |
 | DI-02 | Phase 42.1 | Pending |
 | DI-03 | Phase 42.1 | Pending |

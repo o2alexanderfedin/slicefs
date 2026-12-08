@@ -24,6 +24,7 @@ Most of the code exists. It was written before Phase 41 and outside GSD plans:
 - **Verify first (owner, 2026-12-07).** Phase 42 starts with a goal-backward check of the code that exists. Each criterion gets the code, the test and the CI job that prove it. New code comes only for a PARTIAL or GAP item, with the smallest change that closes it. The table is `42-GAPS.md`.
 - **Design C (ADR 0001, owner, 2026-12-03).** The product uses the engine of design C (`docs/design/adr/0001-storage-design-c.md`). On S3 the engine stores packs and values through `SharedPacks` and `Values` of `storage-s3`. GC is the engine collector (`storage_engine::collect`, `docs/design/storage-many-writers.md`, part "Collect").
 - **Unfinished uploads go to a lifecycle rule (owner, 2026-12-03).** SliceFS does not look for the multipart uploads of others. The bucket needs the rule `AbortIncompleteMultipartUpload` (`docs/design/storage-backends.md`, "The lifecycle rule"). There is no sweep in the code. This is correct.
+- **S3-04 has new words (owner, 2026-12-07).** The owner answered the open question below: change the text of S3-04. The new text in `.planning/REQUIREMENTS.md` is: "GC on S3 uses the engine collector protocol: it condemns packs, waits for each writer lease, waits `grace`, then deletes; a test parks a writer between a dedup hit and the root publish and no object is lost." The `RetireList` primitive is not part of S3-04 now. The ROADMAP (Phase 42, criterion 4) and `docs/design/storage-backends.md` use the same words.
 - **D4.** The S3 backend is an optional crate behind the cargo feature `s3` of `slicefs-cli`. It is not in the default daemon build.
 - **D1/D2.** The write log (journal) and the scratch files stay on the local disk of each host, also for an S3 store.
 
@@ -36,7 +37,7 @@ Most of the code exists. It was written before Phase 41 and outside GSD plans:
 
 ## Open for the owner
 
-- **The words of S3-04.** S3-04 says "retire-then-purge with a grace bound". The `RetireList` primitive (`crates/storage/src/retire.rs`) does that, and its test passes on S3. But the product GC is the engine collector. In the engine, "retire" is condemn, "purge" is doom and delete, and the bound is the lease wait of step 7 (at most `expire`, 15 min) plus `grace` (0 by default). The plan 42-01 proves the product path on S3. The owner must say if this mapping meets S3-04, or if the text of S3-04 must change. Until then S3-04 stays Pending.
+- **The words of S3-04 (answered 2026-12-07: change the text, see Owner Decisions).** S3-04 said "retire-then-purge with a grace bound". The `RetireList` primitive (`crates/storage/src/retire.rs`) does that, and its test passes on S3. But the product GC is the engine collector. In the engine, "retire" is condemn, "purge" is doom and delete, and the bound is the lease wait of step 7 (at most `expire`, 15 min) plus `grace` (0 by default). The plan 42-01 proves the product path on S3. The question was: does this mapping meet S3-04, or must the text of S3-04 change? The owner chose a new text.
 - `RetireList` and the `Packs`/`Roots` multipart path have no user in the product. Phase 43 (QUAL-04, dead code) can delete them or keep them as primitives. This phase does not touch them.
 
 ## Decided autonomously
