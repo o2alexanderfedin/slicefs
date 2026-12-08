@@ -31,16 +31,16 @@ metrics:
 actuals:
   tokens: 8200
   tasks: 2
-  commits: 2
+  commits: 4
 plan_head_before: 0750b8ac8589503261a2be283559e9dc22ce1e75
-plan_head_after: 16309b32
+plan_head_after: bf682384
 ---
 
 # Phase 43 Plan 03: Storage inventory for the current tree Summary
 
 `scripts/storage-inventory.sh` is the checker of QUAL-04 again. It gives each prod storage hit one class with a reason. The default mode exits 0 at the base. `--gate` exits 1 because of the 23 store-path hits that plans 43-04 and 43-05 remove. CI runs the self-test and the default mode on each PR.
 
-The `commits` count and `plan_head_after` are measured before the commit of this SUMMARY.
+The `commits` count and `plan_head_after` are measured at the last code commit (`bf682384`). The count has the first SUMMARY commit (`2b4f528a`), but not the update of this SUMMARY.
 
 ## What changed
 
@@ -64,10 +64,11 @@ total prod=293 test=1202 bench=31 local-backend=104 host-local=103 not-storage=6
 | default (macOS, BSD awk 20200816) | 0 |
 | `--gate` (macOS) | 1 (`gate: 23 prod hit(s) store-path`) |
 | default (Linux image `slicefs-fusetest`, mawk 1.3.4) | 0 |
+| default (`ubuntu:24.04` with gawk 5.2.1, as on the GitHub runner) | 0 |
 | `--gate` (Linux, mawk) | 1 |
 | `--self-test` (macOS and Linux) | 0 |
 
-The stdout of the default mode on macOS and on Linux is the same, byte for byte.
+The stdout of the default mode is the same, byte for byte, with BSD awk, mawk and gawk.
 
 ## The store-path hits (23)
 
@@ -167,6 +168,7 @@ The `#[cfg(test)]` fixture is in a file that no rule matches, so a broken test-r
 | `bash scripts/storage-inventory.sh --gate` | exit 1 (23 store-path) |
 | `bash scripts/storage-inventory.sh --self-test` | exit 0 |
 | the same three in the Linux image (mawk) | 0, 1, 0 |
+| the same three in `ubuntu:24.04` with gawk | 0, 1, 0 |
 | `grep -c 'crates/chunk-store/src/mem.rs' scripts/storage-inventory.sh` | 0 |
 | `grep -cE "'idx-tmp'\|'probe_punch'" scripts/storage-inventory.sh` | 0 |
 | `grep -c 'mem_shared.rs' scripts/storage-inventory.sh` | 4 |
@@ -179,6 +181,7 @@ The `#[cfg(test)]` fixture is in a file that no rule matches, so a broken test-r
 2. The plan says to merge when CI is green. The launch rules of this run say not to merge and not to run `gh run rerun`. The PR is left open for the owner.
 3. The branch is `chore/43-03-inventory`, as the plan and the launch rules say (not an `agent-*` branch).
 4. The `rule` records print the class, the hit count and the reason; the reason text names the file group, so no file column is added.
+5. [Rule 1 - Bug] The first CI run of the PR failed in the new step: all six self-test cases had no hits. Cause: the GitHub runner has gawk as `awk`, and in gawk `RT` is a built-in scalar. The rule array `RT` stopped the class pass ("attempt to use scalar `RT' as an array"). Fix: the rule arrays have names that no awk reserves (commit `bf682384`). The script now gives the same output with BSD awk, mawk and gawk.
 
 ## Known Stubs
 
@@ -188,4 +191,4 @@ None.
 
 - `scripts/storage-inventory.sh`: found
 - `.github/workflows/ci.yml`: found (one step)
-- Commits `1b71cd9c` and `16309b32`: found on the branch
+- Commits `1b71cd9c`, `16309b32` and `bf682384`: found on the branch
