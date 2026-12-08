@@ -23,7 +23,7 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
             let grace = config.gc.grace.unwrap_or(grace);
             let name_grace = config.gc.name_grace.unwrap_or(name_grace);
             let opts = gc::GcOptions { grace: Duration::from_secs(grace), name_grace: Duration::from_secs(name_grace), stay: Duration::from_secs(stay), ..gc::GcOptions::default() };
-            if let Err(e) = gc::run_gc(&store, &opts) {
+            if let Err(e) = gc::run_gc_in(app, &store, &opts) {
                 fail(json, "gc", &e, 1);
             }
         }
