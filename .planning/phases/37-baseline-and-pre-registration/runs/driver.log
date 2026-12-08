@@ -201,3 +201,12 @@
 2026-12-08T02:57:06Z a run stayed failed after 2 re-runs
 2026-12-08T02:57:07Z cell tests-macos: warm-up, 10 warm, 5 cold
 2026-12-08T02:57:07Z build tests macos (for tests-macos)
+2026-12-08T03:09:06Z run tests-macos warmup seq=0 attempt=1 status=loaded rc=0
+2026-12-08T03:17:33Z run tests-macos warm seq=1 attempt=1 status=loaded rc=0
+2026-12-08T03:26:10Z run tests-macos warm seq=2 attempt=1 status=loaded rc=0
+2026-12-08T03:34:36Z run tests-macos warm seq=3 attempt=1 status=loaded rc=0
+2026-12-08T03:42:49Z run tests-macos warm seq=4 attempt=1 status=loaded rc=0
+2026-12-08T03:53:00Z run tests-macos warm seq=5 attempt=1 status=loaded rc=0
+2026-12-08T04:20:16Z run tests-macos warm seq=6 attempt=1 status=fail rc=124
+2026-12-08T04:47:33Z run tests-macos warm seq=6 attempt=2 status=fail rc=124
+2026-12-08T04:58:21Z run tests-macos warm seq=6 attempt=3 status=loaded rc=0
