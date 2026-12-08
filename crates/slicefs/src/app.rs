@@ -53,6 +53,14 @@ pub trait Hashers {
     fn hasher_by_tag(&self, tag: u8) -> Option<&'static dyn ObjectHasher>;
 }
 
+/// The services of a mount: the three small traits, and a cheap clone that
+/// the threads of the mount keep (the request thread, the collector check, the
+/// follower). It is only a name for these bounds: each type that has them has
+/// it.
+pub trait MountServices: StoreOpener + HostPlaces + Hashers + Clone + Send + Sync + 'static {}
+
+impl<T: StoreOpener + HostPlaces + Hashers + Clone + Send + Sync + 'static> MountServices for T {}
+
 /// Owns the shared services. Cheap to clone (one `Arc`).
 #[derive(Clone)]
 pub struct App {
