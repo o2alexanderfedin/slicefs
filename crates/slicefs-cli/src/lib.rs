@@ -20,6 +20,7 @@ pub mod header;
 pub mod host;
 pub mod lease;
 pub mod locks;
+pub mod open;
 pub mod oplog;
 pub mod overlay;
 pub mod pins;

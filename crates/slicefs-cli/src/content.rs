@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use slicefs_traits::key::ObjectKey;
 use chunk_store::file::{FileReader, FileWriter};
-use chunk_store::{hasher_by_name, hasher_names, ChunkProfile, ChunkStore, ObjectHasher, Options, DEFAULT_HASHER};
+use chunk_store::{hasher_names, ChunkProfile, ChunkStore, ObjectHasher, DEFAULT_HASHER};
 
 /// Shared handle of the content store.
 pub type Content = Arc<ChunkStore>;
@@ -28,7 +28,7 @@ pub type Content = Arc<ChunkStore>;
 /// store) is owned by `crate::header`.
 pub use crate::header::{marker, FORMAT, FORMAT_FILE};
 use crate::header::{self, Header, Want};
-use slicefs::{HostPlaces, OpenMode, StoreOpener};
+use slicefs::{Hashers, HostPlaces, StoreOpener};
 
 /// Refuse a path that is not an existing store (none of the directories `pack/`,
 /// `name/` and `branch/` of the engine layout, and no FORMAT file of an old store).
@@ -62,19 +62,7 @@ pub fn require_store_in(app: &impl StoreOpener, store: &Path) -> Result<(), Stri
 /// error.
 pub fn write_hasher(store: &Path) -> std::io::Result<&'static dyn ObjectHasher> {
     let h = header::read_parsed(store)?;
-    hasher_of(store, h.as_ref())
-}
-
-/// The write hash of the parsed header `h` of `store` (see [`write_hasher`]).
-fn hasher_of(store: &Path, h: Option<&Header>) -> std::io::Result<&'static dyn ObjectHasher> {
-    let Some(name) = h.and_then(Header::hash) else { return Ok(DEFAULT_HASHER) };
-    hasher_by_name(name).ok_or_else(|| {
-        std::io::Error::other(format!(
-            "{} records the write hash {name:?}, which this SliceFS does not know (known: {})",
-            store.display(),
-            hasher_names()
-        ))
-    })
+    crate::open::hasher_of(&crate::compose::current()?, store, h.as_ref())
 }
 
 /// The chunk profile of the parsed header `h`: the default profile
@@ -178,9 +166,12 @@ pub fn check_seed_options(store: &Path, profile: Option<ChunkProfile>, salt: Opt
     check_profile(store, existing.as_ref(), profile)
 }
 
-/// Parse `--hash`: the name of a known hasher.
+/// Parse `--hash`: the name of a hasher of the default list
+/// (`chunk_store::hashers()`; a clap parser has no `App`).
 pub fn parse_hash(s: &str) -> Result<String, String> {
-    hasher_by_name(s)
+    chunk_store::hashers()
+        .iter()
+        .find(|h| h.name() == s)
         .map(|h| h.name().to_string())
         .ok_or_else(|| format!("unknown hash {s:?}; known: {}", hasher_names()))
 }
@@ -246,8 +237,9 @@ pub fn check_write_full(
 ) -> std::io::Result<Option<String>> {
     // The name first, so that an unknown name makes nothing; a new store
     // gets the new hash and profile in its first header write.
+    let app = crate::compose::current()?;
     let new = match name {
-        Some(n) => Some(hasher_by_name(n).ok_or_else(|| std::io::Error::other(parse_hash(n).unwrap_err()))?),
+        Some(n) => Some(app.hasher_by_name(n).ok_or_else(|| std::io::Error::other(format!("unknown hash {n:?}; known: {}", hasher_names())))?),
         None => None,
     };
     // The salt next: an existing header refuses another salt before any
@@ -272,7 +264,7 @@ pub fn check_write_full(
     }
     let Some(new) = new else { return Ok(None) };
     let h = opened.header.ok_or_else(|| std::io::Error::other(format!("{}: the tag sys/format is missing after its write", store.display())))?;
-    let current = hasher_of(store, Some(&h))?;
+    let current = crate::open::hasher_of(&app, store, Some(&h))?;
     if current.name() == new.name() {
         return Ok(None);
     }
@@ -349,96 +341,35 @@ pub fn remove_rehash_tmp(store: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Open the content store of `store` to write. The header check comes
-/// first (`Want::Write`): a new store gets its header durably before the
-/// chunk store makes `packs/`; a store that this build may not write is
-/// refused. The temp files of a crashed rehash are removed.
+// The opens of a store. Each one is a wrapper of the function of the same name
+// in `crate::open`, with the `App` of the bridge `compose::current()` (Phase
+// 42.1; plan 08 deletes the bridge). The forms that take a `LeaseSetup` give
+// its times and its host ids through `compose::current_with`.
+
+pub use crate::open::BranchOpen;
+
+/// Open the content store of `store` to write (see [`crate::open::open`]).
 pub fn open(store: &Path) -> std::io::Result<Content> {
-    open_inner(store, None)
+    crate::open::open(&crate::compose::current()?, store)
 }
 
-/// [`open`], but new objects use `hasher`, not the write hash of the
-/// header (step 3 of `slicefs rehash`). The header does not change.
+/// [`open`], but new objects use `hasher` (see [`crate::open::open_with_hasher`]).
 pub fn open_with_hasher(store: &Path, hasher: &'static dyn ObjectHasher) -> std::io::Result<Content> {
-    open_inner(store, Some(hasher))
+    crate::open::open_with_hasher(&crate::compose::current()?, store, hasher)
 }
 
-/// The options of the front for a store: its hash and its chunk profile come
-/// from the header (no header: blake3-256 and 4/8/32 KiB).
 /// The zstd level of new objects when the command gives none: the level that
 /// the old store used, and the default of `--compression` (`zstd:3`). The front
 /// has the engine default, level 1.
 pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 
-fn front_options(hasher: &'static dyn ObjectHasher, header: Option<&Header>, read_only: bool) -> Options {
-    Options { hasher, profile: profile_of(header), read_only, zstd_level: DEFAULT_ZSTD_LEVEL, ..metadata::refs::options() }
-}
-
-/// Open the new store of a rehash copy to write (`slicefs rehash SRC DST`),
-/// on the branch `branch` (its journal is in `local`, else `local` of the
-/// store). The header is the one of [`header::check_copy_target`], which does
-/// not refuse a copy that is not done. New objects use the write hash and the
-/// chunk profile of that header. The branch is opened first (its lease and its
-/// journal lock are the fence of a second run of rehash into the same store, which
-/// gets `BranchBusy`); then the temp files of a crashed copy are removed.
+/// Open the new store of a rehash copy to write (see [`crate::open::open_copy_target`]).
 pub fn open_copy_target(
     store: &Path,
     branch: &str,
     local: Option<&Path>,
 ) -> std::io::Result<(Content, Arc<storage_engine::BranchLog>)> {
-    let header = header::check_copy_target(store)?;
-    let hasher = hasher_of(store, Some(&header))?;
-    let opts = front_options(hasher, Some(&header), false);
-    let mut es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
-    let ids = crate::lease::host_ids(store, &machine_dir(store, local))?;
-    es.lease_home = lease_home(store, Some(&header), Some(ids.clone()));
-    let local = journal_dir(store, local);
-    // The copy has its own node id, so its leases have a proof of their own.
-    let take = storage_engine::OpenOptions { store_id: header.node(), ..storage_engine::OpenOptions::default() };
-    let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::with_ids(&local, ids), &take).map_err(|e| branch_error(branch, e))?;
-    // The lease is held: no other run of rehash writes this store, so the temp
-    // files of the copy are stale.
-    remove_rehash_tmp(store)?;
-    let cs = ChunkStore::on_branch(es, writer, opts).map_err(std::io::Error::other)?;
-    Ok((Arc::new(cs), Arc::new(log)))
-}
-
-/// [`open`], with the boundary salt of the header that the open parsed
-/// (no second header read).
-fn open_with_salt(store: &Path, zstd_level: Option<i32>) -> std::io::Result<(Content, Option<[u8; 32]>)> {
-    open_parsed(store, None, zstd_level)
-}
-
-fn open_inner(store: &Path, hasher: Option<&'static dyn ObjectHasher>) -> std::io::Result<Content> {
-    open_parsed(store, hasher, None).map(|(cs, _)| cs)
-}
-
-fn open_parsed(store: &Path, hasher: Option<&'static dyn ObjectHasher>, zstd_level: Option<i32>) -> std::io::Result<(Content, Option<[u8; 32]>)> {
-    open_parsed_with(store, hasher, zstd_level, true)
-}
-
-/// [`open_parsed`]; with `decide` false the flags of the header are not decided
-/// (`seed` writes the store that it made, with the lines that it was given).
-fn open_parsed_with(
-    store: &Path,
-    hasher: Option<&'static dyn ObjectHasher>,
-    zstd_level: Option<i32>,
-    decide: bool,
-) -> std::io::Result<(Content, Option<[u8; 32]>)> {
-    let header = if decide { header::check(store, Want::Write)?.header } else { header::read_parsed(store)? };
-    let salt = header.as_ref().and_then(Header::boundary_salt);
-    let hasher = match hasher {
-        Some(h) => h,
-        None => hasher_of(store, header.as_ref())?,
-    };
-    remove_rehash_tmp(store)?;
-    let mut opts = front_options(hasher, header.as_ref(), false);
-    if let Some(level) = zstd_level {
-        opts.zstd_level = level;
-    }
-    let es = engine_store_with(store, header.as_ref())?;
-    let cs = crate::store_spec::open_chunk_store_on(es, opts).map_err(std::io::Error::other)?;
-    Ok((Arc::new(cs), salt))
+    crate::open::open_copy_target(&crate::compose::current()?, store, branch, local)
 }
 
 /// The directory of this machine that holds the write log (the journal of the
@@ -452,70 +383,22 @@ pub fn default_local_dir(store: &Path) -> std::path::PathBuf {
     store.join("local")
 }
 
-/// The journal folder of the branches of `store` on this machine: the folder
-/// of the store ([`crate::store_spec::store_home_in`]) in `local` (the
+/// The journal folder of the branches of `store` on this machine
+/// ([`HostPlaces::journal_dir`]): the folder of the store in `local` (the
 /// argument, a `--local-dir`), else in `--local-dir`, else
 /// [`default_local_dir`]. Every open, read and replay of a journal of the store
 /// takes its folder from here: a journal that one path reads in another
 /// folder than the open wrote counts no record and replays nothing.
 pub fn journal_dir(store: &Path, local: Option<&Path>) -> std::path::PathBuf {
-    match local.map(Path::to_path_buf).or_else(crate::host::selected_local) {
-        Some(local) => crate::store_spec::store_home_in(store, &local),
-        None => default_local_dir(store),
+    match (crate::compose::current(), crate::store_spec::StoreSpec::parse(store)) {
+        (Ok(app), Ok(spec)) => app.journal_dir(&spec.location(), local),
+        // A bad option or a bad address: the command refuses it before it uses
+        // the folder.
+        _ => crate::store_spec::home_of(store, local.map(Path::to_path_buf).or_else(crate::host::selected_local)),
     }
 }
 
-/// The whole folder of this machine that holds the journals: `local` (the
-/// argument), else `--local-dir`, else [`default_local_dir`]. The machine id
-/// file must be outside all of it, not only outside the folder of this store
-/// ([`journal_dir`]): a copy of `--local-dir` must not carry the id.
-fn machine_dir(store: &Path, local: Option<&Path>) -> std::path::PathBuf {
-    local.map(Path::to_path_buf).or_else(crate::host::selected_local).unwrap_or_else(|| default_local_dir(store))
-}
-
-/// The lock files of this machine that prove the holds, the writers of tags and
-/// the branch writers with no journal of `store` (`Store::lease_home`), in its
-/// journal folder: a lease
-/// of a process that was killed is then ended at once by a collector of this
-/// machine, not after `expire`. `None` (the leases have no proof, as before)
-/// when the header has no node id or the host ids do not read.
-fn lease_home(store: &Path, header: Option<&Header>, ids: Option<storage_engine::HostIds>) -> Option<Arc<storage_engine::liveness::LeaseHome>> {
-    let node = header?.node()?;
-    let ids = match ids {
-        Some(ids) => ids,
-        None => crate::lease::host_ids(store, &machine_dir(store, None)).ok()?,
-    };
-    Some(Arc::new(storage_engine::liveness::LeaseHome::new(&journal_dir(store, None), ids, node)))
-}
-
-/// The engine store of `store` with the lease home of this machine ([`lease_home`]).
-fn engine_store_with(store: &Path, header: Option<&Header>) -> std::io::Result<storage_engine::Store> {
-    let mut es = crate::store_spec::engine_store(store)?;
-    es.lease_home = lease_home(store, header, None);
-    Ok(es)
-}
-
-/// The text of an engine error of a branch open.
-fn branch_error(branch: &str, e: storage_engine::Error) -> std::io::Error {
-    match e {
-        storage_engine::Error::BranchBusy => std::io::Error::other(crate::lease::busy_text(branch)),
-        e => std::io::Error::other(chunk_store::engine::map_err(e)),
-    }
-}
-
-/// What a writable open of one branch gives: the front, the journal of the
-/// branch on this machine, and the boundary salt of the header.
-pub struct BranchOpen {
-    pub content: Content,
-    pub log: Arc<storage_engine::BranchLog>,
-    pub salt: Option<[u8; 32]>,
-}
-
-/// Opens the branch `branch` for writing, with its journal in `local` (default:
-/// [`default_local_dir`]). The branch is made when it is not there; its head
-/// is [`ChunkStore::branch_head`]. `decide` is as in [`open_parsed_with`].
-/// Every later write of the front goes to this branch, and a commit goes
-/// through `ChunkStore::commit_branch`. The caller replays the journal.
+/// Opens the branch `branch` for writing (see [`crate::open::open_branch`]).
 pub fn open_branch(
     store: &Path,
     branch: &str,
@@ -524,10 +407,11 @@ pub fn open_branch(
     decide: bool,
     take: &storage_engine::OpenOptions,
 ) -> std::io::Result<BranchOpen> {
-    open_branch_timed(store, branch, local, zstd_level, decide, take, &crate::lease::LeaseSetup::default())
+    crate::open::open_branch(&crate::compose::current()?, store, branch, local, zstd_level, decide, take)
 }
 
-/// [`open_branch`], with the lease times of `lease` (a test sets short ones).
+/// [`open_branch`], with the lease times and the host ids of `lease` (a test
+/// sets them).
 pub fn open_branch_timed(
     store: &Path,
     branch: &str,
@@ -537,46 +421,21 @@ pub fn open_branch_timed(
     take: &storage_engine::OpenOptions,
     lease: &crate::lease::LeaseSetup,
 ) -> std::io::Result<BranchOpen> {
-    let header = if decide { header::check(store, Want::Write)?.header } else { header::read_parsed(store)? };
-    let salt = header.as_ref().and_then(Header::boundary_salt);
-    let hasher = hasher_of(store, header.as_ref())?;
-    remove_rehash_tmp(store)?;
-    let mut opts = front_options(hasher, header.as_ref(), false);
-    if let Some(level) = zstd_level {
-        opts.zstd_level = level;
-    }
-    // The writer is made from the store of the front, so it has the hash, the
-    // sizes of the profile and the level of the store.
-    let mut es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
-    lease.apply(&mut es.t);
-    let machine = machine_dir(store, local);
-    let local = journal_dir(store, local);
-    // The proof of a lease is salted with the id of the store (row 3 when it has none).
-    let take = storage_engine::OpenOptions { store_id: take.store_id.or_else(|| header.as_ref().and_then(Header::node)), ..take.clone() };
-    let system = lease.host_ids.clone().unwrap_or_else(storage_engine::HostIds::system);
-    let file = lease.machine_id_file.clone().or_else(crate::host::machine_id_file);
-    let ids = crate::lease::host_ids_from(system, file.as_deref(), store, &machine)?;
-    if let Some(node) = header.as_ref().and_then(Header::node) {
-        es.lease_home = Some(Arc::new(storage_engine::liveness::LeaseHome::new(&local, ids.clone(), node)));
-    }
-    let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::with_ids(&local, ids), &take).map_err(|e| branch_error(branch, e))?;
-    let cs = ChunkStore::on_branch(es, writer, opts).map_err(std::io::Error::other)?;
-    Ok(BranchOpen { content: Arc::new(cs), log: Arc::new(log), salt })
+    crate::open::open_branch_timed(&crate::compose::current_with(lease)?, store, branch, local, zstd_level, decide, take, lease)
 }
 
-/// The node store of the branch `branch`, for writing (see [`open_branch`]).
-/// A wait for a dead writer prints its progress on stderr.
+/// The node store of the branch `branch`, for writing (see [`crate::open::store_io_on_branch`]).
 pub fn store_io_on_branch(
     store: &Path,
     branch: &str,
     local: Option<&Path>,
     zstd_level: Option<i32>,
 ) -> std::io::Result<(metadata::store_io::StoreIo, Arc<storage_engine::BranchLog>)> {
-    store_io_on_branch_with(store, branch, local, zstd_level, &crate::lease::LeaseSetup::default(), false)
+    crate::open::store_io_on_branch(&crate::compose::current()?, store, branch, local, zstd_level)
 }
 
-/// [`store_io_on_branch`], with the lease setup of the caller: its times, its
-/// printer, and `force` (`--force-takeover`: take the branch at once).
+/// [`store_io_on_branch`], with the lease setup of the caller (see
+/// [`crate::open::store_io_on_branch_with`]).
 pub fn store_io_on_branch_with(
     store: &Path,
     branch: &str,
@@ -585,161 +444,69 @@ pub fn store_io_on_branch_with(
     lease: &crate::lease::LeaseSetup,
     force: bool,
 ) -> std::io::Result<(metadata::store_io::StoreIo, Arc<storage_engine::BranchLog>)> {
-    let o = open_branch_timed(store, branch, local, zstd_level, true, &lease.open_options(force), lease)?;
-    Ok((metadata::store_io::StoreIo::new(store, o.content).with_tree_salt(o.salt), o.log))
+    crate::open::store_io_on_branch_with(&crate::compose::current_with(lease)?, store, branch, local, zstd_level, lease, force)
 }
 
-/// [`store_io_on_branch`] for `seed`: the flags of the header are not decided
-/// (see [`store_io_unchecked`]).
+/// [`store_io_on_branch`] for `seed` (see [`crate::open::store_io_on_branch_unchecked`]).
 pub fn store_io_on_branch_unchecked(
     store: &Path,
     branch: &str,
     local: Option<&Path>,
 ) -> std::io::Result<(metadata::store_io::StoreIo, Arc<storage_engine::BranchLog>)> {
-    let o = open_branch(store, branch, local, None, false, &storage_engine::OpenOptions::default())?;
-    Ok((metadata::store_io::StoreIo::new(store, o.content).with_tree_salt(o.salt), o.log))
+    crate::open::store_io_on_branch_unchecked(&crate::compose::current()?, store, branch, local)
 }
 
-/// The engine store that a collector uses (`slicefs gc` and the collector
-/// thread of a mount): the hash and the chunk profile of the header give the
-/// hash and the sizes (a store with 16 MiB chunks needs the big sizes for the
-/// copies of a round), `lease` gives the times. It takes no lock and opens no
-/// writer: [`storage_engine::collect`] opens its own. The caller decided
-/// about the header flags before (`header::check`).
+/// The engine store that a collector uses (see [`crate::open::collector_store`]).
 pub fn collector_store(store: &Path, lease: &crate::lease::LeaseSetup) -> std::io::Result<storage_engine::Store> {
-    let header = header::read_parsed(store)?;
-    let hasher = hasher_of(store, header.as_ref())?;
-    let opts = front_options(hasher, header.as_ref(), false);
-    let mut es = ChunkStore::prepare(engine_store_with(store, header.as_ref())?, &opts).map_err(std::io::Error::other)?;
-    lease.apply(&mut es.t);
-    Ok(es)
+    crate::open::collector_store(&crate::compose::current_with(lease)?, store, lease)
 }
 
-/// The refs of `store` as the engine has them (`metadata::names::RefMap`). The
-/// header check comes first: `Want::Write` for a command that makes or deletes
-/// a ref (a store that this build may not write is refused), else `Want::Read`.
-/// The map takes no lease and no lock: a ref change is one swap of the engine,
-/// so it is safe beside a mount.
+/// The refs of `store` as the engine has them (see [`crate::open::ref_map`]).
 pub fn ref_map(store: &Path) -> std::io::Result<metadata::names::RefMap> {
-    ref_map_for(store, false)
+    crate::open::ref_map(&crate::compose::current()?, store)
 }
 
-/// [`ref_map`] for a command that changes refs.
+/// [`ref_map`] for a command that changes refs (see [`crate::open::ref_map_for_write`]).
 pub fn ref_map_for_write(store: &Path) -> std::io::Result<metadata::names::RefMap> {
-    ref_map_for(store, true)
+    crate::open::ref_map_for_write(&crate::compose::current()?, store)
 }
 
-fn ref_map_for(store: &Path, write: bool) -> std::io::Result<metadata::names::RefMap> {
-    ref_map_in(&crate::compose::current()?, store, write)
-}
-
-/// [`ref_map`] (with `write`: [`ref_map_for_write`]), with the engine store
-/// and the places of this machine from `app`.
-pub fn ref_map_in(app: &(impl StoreOpener + HostPlaces), store: &Path, write: bool) -> std::io::Result<metadata::names::RefMap> {
-    require_store_in(app, store).map_err(std::io::Error::other)?;
-    let opened = header::check_in(app, store, if write { Want::Write } else { Want::Read })?;
-    let header = opened.header.as_ref();
-    let salt = header.and_then(Header::boundary_salt);
-    let node = header.and_then(Header::node).ok_or_else(|| std::io::Error::other("the store header has no node line"))?;
-    let hasher = hasher_of(store, header)?;
-    let opts = front_options(hasher, header, false);
-    let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
-    let mode = OpenMode { front: Some(opts.clone()), lease_proof: Some(node), ..OpenMode::bare() };
-    let es = crate::store_spec::open_store_in(app, &spec, &mode)?;
-    // The journal home of this machine: the sweep, `root keep` and `root delete`
-    // end the lease of a writer that the proof of the lease says is dead.
-    let at = spec.location();
-    let home = storage_engine::DirHome::with_ids(&app.journal_dir(&at, None), app.host_ids(&at, None)?);
-    let on_wait = crate::lease::LeaseSetup::default().open_options(false).on_wait;
-    Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt).with_lease_home(Arc::new(home), on_wait))
-}
-
-/// The refs of the copy `store` that `slicefs rehash` makes (`header::check_copy_target`:
-/// a copy that is not done is not refused). The map takes no lease and no lock;
-/// the caller holds the store lock of the copy.
+/// The refs of the copy `store` that `slicefs rehash` makes (see [`crate::open::copy_ref_map`]).
 pub fn copy_ref_map(store: &Path) -> std::io::Result<metadata::names::RefMap> {
-    let header = header::check_copy_target(store)?;
-    let salt = header.boundary_salt();
-    let node = header.node().ok_or_else(|| std::io::Error::other("the store header has no node line"))?;
-    let hasher = hasher_of(store, Some(&header))?;
-    let opts = front_options(hasher, Some(&header), false);
-    let mut es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
-    // The hold and the writers of the copy get the proof of a lock file: a
-    // killed run leaves no lease that makes a later gc of the copy wait.
-    es.lease_home = lease_home(store, Some(&header), None);
-    Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt))
+    crate::open::copy_ref_map(&crate::compose::current()?, store)
 }
 
-/// The node store of the branch `branch` for reading only: a reader of its
-/// head commit (`Reader::open_branch`), and the head commit. `None` for the
-/// commit: the branch has no commit. The header check comes first
-/// (`Want::Read`).
-///
-/// The reader takes no hold (no lease record): a mount of a store that this
-/// release can only read writes nothing. The collector does not run beside
-/// such a mount (`header::refuse_beside_readers`), and the reader that follows
-/// new commits (plan 41-24) takes its hold then.
+/// The node store of the branch `branch` for reading only (see
+/// [`crate::open::store_io_read_branch`]).
 pub fn store_io_read_branch(
     store: &Path,
     branch: &str,
 ) -> std::io::Result<(metadata::store_io::StoreIo, Option<storage_engine::Commit>)> {
-    let opened = header::check(store, Want::Read)?;
-    let salt = opened.header.as_ref().and_then(Header::boundary_salt);
-    let hasher = hasher_of(store, opened.header.as_ref())?;
-    let opts = front_options(hasher, opened.header.as_ref(), true);
-    let es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
-    match storage_engine::Reader::open_branch(&es, branch, false) {
-        Ok(reader) => {
-            let commit = reader.commit().clone();
-            let cs = ChunkStore::on_reader(es, reader, opts).map_err(std::io::Error::other)?;
-            Ok((metadata::store_io::StoreIo::new(store, Arc::new(cs)).with_tree_salt(salt), Some(commit)))
-        }
-        Err(storage_engine::Error::NotFound) => {
-            // No commit: the front reads every pack (there is nothing to read).
-            let cs = ChunkStore::new(es, opts).map_err(std::io::Error::other)?;
-            Ok((metadata::store_io::StoreIo::new(store, Arc::new(cs)).with_tree_salt(salt), None))
-        }
-        Err(e) => Err(branch_error(branch, e)),
-    }
+    crate::open::store_io_read_branch(&crate::compose::current()?, store, branch)
 }
 
-/// The node store of the tag `tag` (a tag or a pin) for reading only: a reader
-/// of its commit (`Reader::open_tag`), and that commit. With `hold` the
-/// collector keeps the commit while the front lives, also when the tag is
-/// deleted; the caller renews the hold ([`crate::lease::RenewThread::start_hold`])
-/// and closes the front. A store that this release can only read takes no hold:
-/// it writes no lease record. The header check comes first (`Want::Read`).
+/// The node store of the tag `tag` for reading only (see [`crate::open::store_io_read_tag`]).
 pub fn store_io_read_tag(
     store: &Path,
     tag: &str,
     hold: bool,
     lease: &crate::lease::LeaseSetup,
 ) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
-    store_io_read_held(store, tag, hold, lease, storage_engine::Reader::open_tag)
+    crate::open::store_io_read_tag(&crate::compose::current_with(lease)?, store, tag, hold, lease)
 }
 
-/// The node store of the head that the branch `branch` has now, for reading
-/// only, with a hold: the collector keeps that commit while the front lives.
-/// A following mount ([`crate::follow`]) opens one of these for each commit
-/// that it shows. The caller renews the hold and closes the front. The
-/// branch has no lease and no journal here: nothing is written but the hold.
-/// The header check comes first (`Want::Read`).
+/// The node store of the head of the branch `branch`, for reading only, with a
+/// hold (see [`crate::open::store_io_read_branch_held`]).
 pub fn store_io_read_branch_held(
     store: &Path,
     branch: &str,
     lease: &crate::lease::LeaseSetup,
 ) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
-    store_io_read_held(store, branch, true, lease, storage_engine::Reader::open_branch)
+    crate::open::store_io_read_branch_held(&crate::compose::current_with(lease)?, store, branch, lease)
 }
 
-/// The node store of the commit that the ref `name` names now (a branch with
-/// `branch`, else a tag or a pin), for reading only, and that commit. With
-/// `hold` the collector keeps the commit while the front lives, on this and on
-/// every other machine (the hold is a lease record of the store); the caller
-/// renews it ([`crate::lease::RenewThread::start_hold`]) and closes the front.
-/// `scrub` and `stats` read through it. A store that this release can only
-/// read takes no hold: it writes no lease record. The header check comes first
-/// (`Want::Read`). A ref that is not there is `NotFound`.
+/// The node store of the commit that the ref `name` names now, for reading
+/// only (see [`crate::open::store_io_read_ref`]).
 pub fn store_io_read_ref(
     store: &Path,
     name: &str,
@@ -747,119 +514,38 @@ pub fn store_io_read_ref(
     hold: bool,
     lease: &crate::lease::LeaseSetup,
 ) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
-    store_io_read_ref_in(&crate::compose::current()?, store, name, branch, hold, lease)
+    crate::open::store_io_read_ref(&crate::compose::current_with(lease)?, store, name, branch, hold, lease)
 }
 
-/// [`store_io_read_ref`], with the engine store from the factory of `app`.
-pub fn store_io_read_ref_in(
-    app: &impl StoreOpener,
-    store: &Path,
-    name: &str,
-    branch: bool,
-    hold: bool,
-    lease: &crate::lease::LeaseSetup,
-) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
-    let open: OpenReader = if branch { storage_engine::Reader::open_branch } else { storage_engine::Reader::open_tag };
-    store_io_read_held_in(app, store, name, hold, lease, open)
-}
-
-/// The engine store of `store` as a reader sees it, with the lease times of
-/// `lease`: what a poll of a branch head reads (`Store::branch`). No pack is
-/// read and nothing is written.
+/// The engine store of `store` as a reader sees it (see
+/// [`crate::open::engine_store_for_read`]).
 pub fn engine_store_for_read(store: &Path, lease: &crate::lease::LeaseSetup) -> std::io::Result<storage_engine::Store> {
-    let mut es = crate::store_spec::engine_store(store)?;
-    lease.apply(&mut es.t);
-    Ok(es)
+    crate::open::engine_store_for_read(&crate::compose::current_with(lease)?, store, lease)
 }
 
-type OpenReader = fn(&storage_engine::Store, &str, bool) -> storage_engine::Result<storage_engine::Reader>;
-
-fn store_io_read_held(
-    store: &Path,
-    name: &str,
-    hold: bool,
-    lease: &crate::lease::LeaseSetup,
-    open: OpenReader,
-) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
-    store_io_read_held_in(&crate::compose::current()?, store, name, hold, lease, open)
-}
-
-/// The front that reads the ref `name` (the open matrix: the front read only,
-/// and a lease home when the header has a node id).
-fn store_io_read_held_in(
-    app: &impl StoreOpener,
-    store: &Path,
-    name: &str,
-    hold: bool,
-    lease: &crate::lease::LeaseSetup,
-    open: OpenReader,
-) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
-    let opened = header::check_in(app, store, Want::Read)?;
-    let salt = opened.header.as_ref().and_then(Header::boundary_salt);
-    let hasher = hasher_of(store, opened.header.as_ref())?;
-    let opts = front_options(hasher, opened.header.as_ref(), true);
-    let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
-    let mode = OpenMode { front: Some(opts.clone()), lease_proof: opened.header.as_ref().and_then(Header::node), ..OpenMode::bare() };
-    let mut es = crate::store_spec::open_store_in(app, &spec, &mode)?;
-    lease.apply(&mut es.t);
-    let reader = open(&es, name, hold).map_err(|e| match e {
-        // The kind says "not there": a caller (a following mount) tells it
-        // from a store that fails.
-        storage_engine::Error::NotFound => std::io::Error::new(std::io::ErrorKind::NotFound, chunk_store::engine::map_err(e)),
-        e => branch_error(name, e),
-    })?;
-    let commit = reader.commit().clone();
-    let cs = ChunkStore::on_reader(es, reader, opts).map_err(std::io::Error::other)?;
-    Ok((metadata::store_io::StoreIo::new(store, Arc::new(cs)).with_tree_salt(salt), commit))
-}
-
-/// [`store_io`] for `seed`: the flags of the header are not decided, so a store
-/// that `seed` made with a hidden `--format-line` flag is written to the end.
+/// [`store_io`] for `seed` (see [`crate::open::store_io_unchecked`]).
 pub fn store_io_unchecked(store: &Path) -> std::io::Result<metadata::store_io::StoreIo> {
-    let (cs, salt) = open_parsed_with(store, None, None, false)?;
-    Ok(metadata::store_io::StoreIo::new(store, cs).with_tree_salt(salt))
+    crate::open::store_io_unchecked(&crate::compose::current()?, store)
 }
 
-/// The node store (metadata) of `store`, on the same chunk store as the
-/// file content.
-///
-/// The trees of the store are written with the boundary salt of its header
-/// (none if the header has no salt), so every writer cuts them the same way.
+/// The node store (metadata) of `store` (see [`crate::open::store_io`]).
 pub fn store_io(store: &Path) -> std::io::Result<metadata::store_io::StoreIo> {
-    store_io_with_level(store, None)
+    crate::open::store_io(&crate::compose::current()?, store)
 }
 
-/// [`store_io`] with the zstd level of new objects (`--compression`; `None`:
-/// [`DEFAULT_ZSTD_LEVEL`]). The level is set when the front opens: the
-/// writer is not opened again for it. 0 is the default level of zstd.
+/// [`store_io`] with the zstd level of new objects (see [`crate::open::store_io_with_level`]).
 pub fn store_io_with_level(store: &Path, zstd_level: Option<i32>) -> std::io::Result<metadata::store_io::StoreIo> {
-    let (cs, salt) = open_with_salt(store, zstd_level)?;
-    Ok(metadata::store_io::StoreIo::new(store, cs).with_tree_salt(salt))
+    crate::open::store_io_with_level(&crate::compose::current()?, store, zstd_level)
 }
 
-/// The node store of `store` for reading only (see [`open_read_only`]).
-/// Load the root from the segments first, then open this: the open sees
-/// only the objects that are in the packs at that time.
+/// The node store of `store` for reading only (see [`crate::open::store_io_read_only`]).
 pub fn store_io_read_only(store: &Path) -> std::io::Result<metadata::store_io::StoreIo> {
-    let (cs, salt) = open_read_only_with_salt(store)?;
-    Ok(metadata::store_io::StoreIo::new(store, cs).with_tree_salt(salt))
+    crate::open::store_io_read_only(&crate::compose::current()?, store)
 }
 
-/// Open the content store of `store` for reading only (for `scrub`): the
-/// open writes no object and takes no lease, also while a mount writes to the
-/// store. The header check comes first (`Want::Read`). The sorters of scrub
-/// make temporary files in `<store>/local/scratch/gc`.
+/// Open the content store of `store` for reading only (see [`crate::open::open_read_only`]).
 pub fn open_read_only(store: &Path) -> std::io::Result<Content> {
-    open_read_only_with_salt(store).map(|(cs, _)| cs)
-}
-
-/// [`open_read_only`], with the boundary salt of the header it parsed.
-fn open_read_only_with_salt(store: &Path) -> std::io::Result<(Content, Option<[u8; 32]>)> {
-    let opened = header::check(store, Want::Read)?;
-    let salt = opened.header.as_ref().and_then(Header::boundary_salt);
-    let hasher = hasher_of(store, opened.header.as_ref())?;
-    let cs = crate::store_spec::open_chunk_store(store, front_options(hasher, opened.header.as_ref(), true)).map_err(std::io::Error::other)?;
-    Ok((Arc::new(cs), salt))
+    crate::open::open_read_only(&crate::compose::current()?, store)
 }
 
 /// Parse `--compression`: `none`, `zstd` (level 3) or `zstd:LEVEL` (1-22).
