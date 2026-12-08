@@ -167,7 +167,7 @@ fn stats_lists_the_boundary_salt_flag() {
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
     seed::run_seed_with_salt(&store, &source(dir.path()), None, None, Some(value(HEX_A))).unwrap();
-    let stats = slicefs_cli::stats::store_stats(&store).unwrap();
+    let stats = slicefs_cli::stats::store_stats(&slicefs_cli::compose::current().unwrap(), &store).unwrap();
     assert_eq!(stats.access, "read-write");
     let flags = &stats.flags.ro_compat;
     assert_eq!(flags.len(), 1, "{flags:?}");

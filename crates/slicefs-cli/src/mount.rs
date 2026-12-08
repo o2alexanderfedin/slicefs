@@ -1985,10 +1985,10 @@ mod tests {
             let err = r.err().unwrap_or_else(|| panic!("{name} is refused while a read-only mount runs"));
             assert!(err.contains("is in use"), "{name}: {err}");
         }
-        assert!(crate::stats::store_stats(&store).unwrap().mounted, "stats shows the read-only mount");
+        assert!(crate::stats::store_stats(&crate::compose::current().unwrap(), &store).unwrap().mounted, "stats shows the read-only mount");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         s.stop();
-        assert!(!crate::stats::store_stats(&store).unwrap().mounted, "not mounted after stop");
+        assert!(!crate::stats::store_stats(&crate::compose::current().unwrap(), &store).unwrap().mounted, "not mounted after stop");
         crate::gc::gc_report(&store, &crate::gc::GcOptions::default()).expect("gc runs after the unmount");
     }
 

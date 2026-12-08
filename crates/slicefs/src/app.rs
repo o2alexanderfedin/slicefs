@@ -1,0 +1,286 @@
+//! [`App`]: the services of SliceFS, built once by the composition root.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use object_core::hash::ObjectHasher;
+use storage_engine::{Clock, HostIds, Store, SystemClock, Tuning};
+
+use crate::backend::{Backend, DirBackend};
+use crate::config::Config;
+use crate::location::{self, Location};
+use crate::opener::OpenMode;
+
+/// The one function that builds an engine `Store` (see [`App::open_store`]).
+pub trait StoreOpener {
+    fn open_store(&self, at: &Location, mode: &OpenMode) -> io::Result<Store>;
+}
+
+/// The places of this machine for a store.
+pub trait HostPlaces {
+    /// The branch that a command works on: `branch` of the config, else the
+    /// host name ([`crate::host::default_branch`]).
+    fn branch(&self) -> io::Result<String>;
+    /// The journal folder of the branches of the store `at` on this machine:
+    /// the folder of the store in `local` (the `--local-dir` of the call), else
+    /// in `local_dir` of the config, else `local` in the store directory. The
+    /// lease home and the journal of a branch are always this one folder.
+    fn journal_dir(&self, at: &Location, local: Option<&Path>) -> PathBuf;
+    /// The folder of the control files of a mount: `ctl` in the store
+    /// directory, and `ctl` in [`HostPlaces::journal_dir`] for a store with no
+    /// directory.
+    fn ctl_dir(&self, at: &Location, local: Option<&Path>) -> PathBuf;
+    /// The ids of this host for the proof of a lease: the base ids, and the
+    /// machine id of `machine_id_file` of the config when they have none
+    /// ([`crate::host::host_ids_from`]).
+    fn host_ids(&self, at: &Location, local: Option<&Path>) -> io::Result<HostIds>;
+}
+
+/// The hashers that this program knows. The header check and the open take
+/// the hasher from here.
+pub trait Hashers {
+    fn hasher_by_name(&self, name: &str) -> Option<&'static dyn ObjectHasher>;
+    fn hasher_by_tag(&self, tag: u8) -> Option<&'static dyn ObjectHasher>;
+}
+
+/// Owns the shared services. Cheap to clone (one `Arc`).
+#[derive(Clone)]
+pub struct App {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    config: Config,
+    clock: Arc<dyn Clock>,
+    tuning: Tuning,
+    /// One backend for each scheme.
+    backends: Vec<Arc<dyn Backend>>,
+    /// The base ids of this host: given to the builder, else the system ids,
+    /// read at the first use.
+    host_ids: OnceLock<HostIds>,
+    hashers: Vec<&'static dyn ObjectHasher>,
+}
+
+impl App {
+    /// The default services for `config`.
+    pub fn new(config: Config) -> io::Result<App> {
+        App::builder(config).build()
+    }
+
+    pub fn builder(config: Config) -> AppBuilder {
+        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new() }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.inner.config
+    }
+
+    pub(crate) fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.inner.clock)
+    }
+
+    pub(crate) fn tuning(&self) -> &Tuning {
+        &self.inner.tuning
+    }
+
+    /// The backend for `scheme`.
+    pub(crate) fn backend(&self, scheme: &str) -> Option<&Arc<dyn Backend>> {
+        self.inner.backends.iter().find(|b| b.scheme() == scheme)
+    }
+
+    /// The local folder of a call: `local`, else `local_dir` of the config.
+    pub(crate) fn local<'a>(&'a self, local: Option<&'a Path>) -> Option<&'a Path> {
+        local.or(self.inner.config.host.local_dir.as_deref())
+    }
+
+    /// The bytes that name the place of `at` (its backend says them).
+    fn home_key(&self, at: &Location) -> Vec<u8> {
+        match self.backend(at.scheme()) {
+            Some(b) => b.home_key(at),
+            None => DirBackend.home_key(at),
+        }
+    }
+
+    /// The whole folder of this machine that holds the journals: `local`, else
+    /// `local_dir` of the config, else [`default_local_dir`]. The machine id
+    /// file must be outside all of it.
+    fn machine_dir(&self, at: &Location, local: Option<&Path>) -> PathBuf {
+        self.local(local).map_or_else(|| default_local_dir(at), Path::to_path_buf)
+    }
+}
+
+/// The journal folder of `at` when no local folder is given: `local` in the
+/// store directory. A store with no directory needs `--local-dir`; a command
+/// with no such option was refused before, and the path here is one that no
+/// command uses.
+fn default_local_dir(at: &Location) -> PathBuf {
+    match at {
+        Location::Dir(dir) => dir.join("local"),
+        Location::Url { .. } => PathBuf::from("/nonexistent/slicefs-local-dir-is-required"),
+    }
+}
+
+impl HostPlaces for App {
+    fn branch(&self) -> io::Result<String> {
+        match &self.inner.config.host.branch {
+            Some(b) => Ok(b.clone()),
+            None => crate::host::default_branch(),
+        }
+    }
+
+    fn journal_dir(&self, at: &Location, local: Option<&Path>) -> PathBuf {
+        match self.local(local) {
+            Some(local) => location::store_home_in(at, &self.home_key(at), local),
+            None => default_local_dir(at),
+        }
+    }
+
+    fn ctl_dir(&self, at: &Location, local: Option<&Path>) -> PathBuf {
+        match at {
+            Location::Dir(dir) => dir.join("ctl"),
+            Location::Url { .. } => self.journal_dir(at, local).join("ctl"),
+        }
+    }
+
+    fn host_ids(&self, at: &Location, local: Option<&Path>) -> io::Result<HostIds> {
+        let base = self.inner.host_ids.get_or_init(HostIds::system).clone();
+        crate::host::host_ids_from(base, self.inner.config.host.machine_id_file.as_deref(), &at.path(), &self.machine_dir(at, local))
+    }
+}
+
+impl Hashers for App {
+    fn hasher_by_name(&self, name: &str) -> Option<&'static dyn ObjectHasher> {
+        self.inner.hashers.iter().copied().find(|h| h.name() == name)
+    }
+
+    fn hasher_by_tag(&self, tag: u8) -> Option<&'static dyn ObjectHasher> {
+        self.inner.hashers.iter().copied().find(|h| h.tag() == tag)
+    }
+}
+
+/// Builds an [`App`]. Each service that is not given has its default.
+pub struct AppBuilder {
+    config: Config,
+    clock: Option<Arc<dyn Clock>>,
+    tuning: Option<Tuning>,
+    backends: Vec<Arc<dyn Backend>>,
+    host_ids: Option<HostIds>,
+    hashers: Vec<&'static dyn ObjectHasher>,
+}
+
+impl AppBuilder {
+    /// The clock of every store (default: `SystemClock`).
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// The sizes and the times of every store, also the lease times (default:
+    /// `Tuning::default()`).
+    pub fn tuning(mut self, t: Tuning) -> Self {
+        self.tuning = Some(t);
+        self
+    }
+
+    /// A backend. It replaces the backend of the same scheme (default: the
+    /// directory backend for `""`).
+    pub fn backend(mut self, b: Arc<dyn Backend>) -> Self {
+        self.backends.retain(|old| old.scheme() != b.scheme());
+        self.backends.push(b);
+        self
+    }
+
+    /// The base ids of this host (default: `HostIds::system()`).
+    pub fn host_ids(mut self, ids: HostIds) -> Self {
+        self.host_ids = Some(ids);
+        self
+    }
+
+    /// One more hasher, after those of `object_core::hash::hashers()`.
+    pub fn hasher(mut self, h: &'static dyn ObjectHasher) -> Self {
+        self.hashers.push(h);
+        self
+    }
+
+    pub fn build(self) -> io::Result<App> {
+        let mut backends: Vec<Arc<dyn Backend>> = Vec::new();
+        if !self.backends.iter().any(|b| b.scheme().is_empty()) {
+            backends.push(Arc::new(DirBackend));
+        }
+        backends.extend(self.backends);
+        let mut hashers = object_core::hash::hashers().to_vec();
+        hashers.extend(self.hashers);
+        let host_ids = OnceLock::new();
+        if let Some(ids) = self.host_ids {
+            let _ = host_ids.set(ids);
+        }
+        Ok(App {
+            inner: Arc::new(Inner {
+                config: self.config,
+                clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock::default())),
+                tuning: self.tuning.unwrap_or_default(),
+                backends,
+                host_ids,
+                hashers,
+            }),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(local: Option<&Path>) -> App {
+        let mut c = Config::builder().branch("b");
+        if let Some(l) = local {
+            c = c.local_dir(l);
+        }
+        App::new(c.build().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_journal_folder_has_one_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let at = Location::Dir(store.clone());
+        let name = location::digest_name(&location::dir_key(&store));
+        // No local folder: `local` in the store.
+        assert_eq!(app(None).journal_dir(&at, None), store.join("local"));
+        // The config.
+        let cfg = dir.path().join("cfg");
+        assert_eq!(app(Some(&cfg)).journal_dir(&at, None), cfg.join(&name));
+        // The local folder of the call wins.
+        let call = dir.path().join("call");
+        assert_eq!(app(Some(&cfg)).journal_dir(&at, Some(&call)), call.join(&name));
+        assert_eq!(app(None).ctl_dir(&at, Some(&call)), store.join("ctl"));
+        let s3 = Location::Url { scheme: "s3".into(), bucket: "b".into(), prefix: "p".into() };
+        assert_eq!(app(Some(&cfg)).ctl_dir(&s3, None).parent().unwrap().parent(), Some(cfg.as_path()));
+        assert!(app(None).journal_dir(&s3, None).starts_with("/nonexistent"));
+    }
+
+    #[test]
+    fn the_branch_is_the_config_or_the_host() {
+        assert_eq!(app(None).branch().unwrap(), "b");
+        let host = App::new(Config::default()).unwrap().branch();
+        assert_eq!(host.ok(), crate::host::default_branch().ok());
+    }
+
+    #[test]
+    fn the_hashers_are_the_defaults_and_the_given_ones() {
+        let a = app(None);
+        let blake = object_core::hash::DEFAULT_HASHER;
+        assert_eq!(a.hasher_by_name(blake.name()).map(|h| h.tag()), Some(blake.tag()));
+        assert_eq!(a.hasher_by_tag(blake.tag()).map(|h| h.name()), Some(blake.name()));
+        assert!(a.hasher_by_name("no-such-hash").is_none());
+    }
+
+    #[test]
+    fn the_given_host_ids_are_used() {
+        let ids = HostIds::new(None, Some([7; 16]));
+        let a = App::builder(Config::default()).host_ids(ids.clone()).build().unwrap();
+        let at = Location::Dir("/nonexistent/store".into());
+        assert!(a.host_ids(&at, None).unwrap() == ids);
+    }
+}

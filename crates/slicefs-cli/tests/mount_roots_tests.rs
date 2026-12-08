@@ -452,7 +452,7 @@ fn gc_scrub_and_stats_run_beside_a_mount() {
     assert!(scrub.status.success(), "scrub beside a mount: {}", String::from_utf8_lossy(&scrub.stderr));
     let note = format!("branch {} has a live writer; its newest changes may not be committed yet", host());
     assert!(String::from_utf8_lossy(&scrub.stderr).contains(&note), "{}", String::from_utf8_lossy(&scrub.stderr));
-    let stats = slicefs_cli::stats::store_stats(&store).unwrap();
+    let stats = slicefs_cli::stats::store_stats(&slicefs_cli::compose::current().unwrap(), &store).unwrap();
     assert!(stats.mounted, "stats shows the mount from the lease");
     slicefs_cli::gc::gc_report(&store, &slicefs_cli::gc::GcOptions { lease: quick_lease(), ..Default::default() }).unwrap_or_else(|e| panic!("gc beside a mount: {e}"));
     assert!(sees(&started.fs, "live.txt"), "the mount goes on");
@@ -461,5 +461,5 @@ fn gc_scrub_and_stats_run_beside_a_mount() {
     let scrub = slicefs(&["scrub".as_ref(), store.as_os_str()]);
     assert!(scrub.status.success());
     assert!(!String::from_utf8_lossy(&scrub.stderr).contains("live writer"), "no writer after the unmount");
-    assert!(!slicefs_cli::stats::store_stats(&store).unwrap().mounted);
+    assert!(!slicefs_cli::stats::store_stats(&slicefs_cli::compose::current().unwrap(), &store).unwrap().mounted);
 }

@@ -1,0 +1,132 @@
+//! The one factory of engine stores: [`App::open_store`].
+
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use chunk_store::ChunkStore;
+use storage_engine::liveness::LeaseHome;
+use storage_engine::Store;
+
+use crate::app::{App, HostPlaces, StoreOpener};
+use crate::location::Location;
+
+/// How one open builds the store (the open matrix of ADR 0002).
+#[derive(Clone, Debug, Default)]
+pub struct OpenMode {
+    /// `Some`: the front options (hash, chunk profile, zstd level, read
+    /// only). The factory calls `ChunkStore::prepare` with them.
+    pub front: Option<chunk_store::Options>,
+    /// `Some(node)`: set `Store::lease_home` with the node id of the header.
+    /// `None`: no lease home (a bare open, a reader that writes nothing).
+    pub lease_proof: Option<[u8; 16]>,
+    /// Another scratch folder (for example the scratch of a sorter).
+    pub scratch: Option<PathBuf>,
+    /// The `--local-dir` of this call, if the call has one. It wins over
+    /// `local_dir` of the config.
+    pub local: Option<PathBuf>,
+}
+
+impl OpenMode {
+    /// No front, no lease home: what a header read needs.
+    pub fn bare() -> OpenMode {
+        OpenMode::default()
+    }
+}
+
+impl StoreOpener for App {
+    /// Builds the engine store of `at`:
+    ///
+    /// 1. Finds the backend for the scheme of `at`. An unknown scheme is an
+    ///    error that names it. A store with no directory needs a local folder.
+    /// 2. Connects (the backend makes the packs, the values and the scratch
+    ///    folder).
+    /// 3. Sets the clock and the `Tuning` of this `App`; with `front`, calls
+    ///    `ChunkStore::prepare` (hash, sizes of the profile, zstd level).
+    /// 4. With `lease_proof`, sets the lease home in
+    ///    [`HostPlaces::journal_dir`]. When the host ids do not read, the
+    ///    leases have no proof, as with no lease home; the open of a branch
+    ///    reads the ids itself and fails then.
+    fn open_store(&self, at: &Location, mode: &OpenMode) -> io::Result<Store> {
+        let scheme = at.scheme();
+        let backend = self.backend(scheme).ok_or_else(|| io::Error::other(format!("no backend of this program serves the scheme {scheme:?} of the store {}", at.path().display())))?;
+        if matches!(at, Location::Url { .. }) && self.local(mode.local.as_deref()).is_none() {
+            return Err(io::Error::other(format!("an {scheme}:// store needs --local-dir DIR: the write log and the temporary files of this machine are kept there")));
+        }
+        let local = mode.local.as_deref();
+        let parts = backend.connect(at, &self.journal_dir(at, local))?;
+        let mut store = Store::new(parts.packs, parts.values, mode.scratch.clone().unwrap_or(parts.scratch));
+        store.clock = self.clock();
+        store.t = self.tuning().clone();
+        if let Some(front) = &mode.front {
+            store = ChunkStore::prepare(store, front).map_err(io::Error::other)?;
+        }
+        if let Some(node) = mode.lease_proof
+            && let Ok(ids) = self.host_ids(at, local)
+        {
+            store.lease_home = Some(Arc::new(LeaseHome::new(&self.journal_dir(at, local), ids, node)));
+        }
+        Ok(store)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use storage_engine::HostIds;
+
+    fn app(local: &std::path::Path) -> App {
+        let config = Config::builder().branch("b").local_dir(local).build().unwrap();
+        App::builder(config).host_ids(HostIds::new(None, Some([7; 16]))).build().unwrap()
+    }
+
+    #[test]
+    fn the_lease_home_is_set_only_with_a_lease_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let (local, at) = (dir.path().join("local-dir"), Location::Dir(dir.path().join("store")));
+        let a = app(&local);
+        assert!(a.open_store(&at, &OpenMode::bare()).unwrap().lease_home.is_none());
+        let store = a.open_store(&at, &OpenMode { lease_proof: Some([1; 16]), ..OpenMode::bare() }).unwrap();
+        let home = store.lease_home.expect("a lease home");
+        // Its lock files are in the journal folder of the store.
+        let (lock, _alive) = home.take(storage_engine::WriterId(9)).expect("a proof");
+        let journal = a.journal_dir(&at, None);
+        assert!(journal.starts_with(&local));
+        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 1);
+        lock.remove();
+    }
+
+    #[test]
+    fn the_store_takes_the_tuning_the_scratch_and_the_front() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = storage_engine::Tuning { expire: std::time::Duration::from_secs(3), ..Default::default() };
+        let a = App::builder(Config::default()).tuning(t).build().unwrap();
+        let at = Location::Dir(dir.path().join("store"));
+        let scratch = dir.path().join("sorter");
+        let front = chunk_store::Options { hasher: object_core::hash::DEFAULT_HASHER, ..chunk_store::Options::default() };
+        let store = a.open_store(&at, &OpenMode { front: Some(front), scratch: Some(scratch.clone()), ..OpenMode::bare() }).unwrap();
+        assert_eq!(store.t.expire, std::time::Duration::from_secs(3));
+        assert_eq!(store.scratch, scratch);
+        assert!(scratch.is_dir(), "prepare made the scratch folder");
+    }
+
+    #[test]
+    fn an_unknown_scheme_and_a_url_with_no_local_folder_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = app(dir.path());
+        let at = Location::Url { scheme: "nvme".into(), bucket: "b".into(), prefix: "p".into() };
+        let e = a.open_store(&at, &OpenMode::bare()).map(drop).unwrap_err().to_string();
+        assert!(e.contains("\"nvme\""), "{e}");
+        // The S3 backend is there only when the composition root gives it.
+        let s3 = Location::Url { scheme: "s3".into(), bucket: "b".into(), prefix: "p".into() };
+        let e = App::new(Config::default()).unwrap().open_store(&s3, &OpenMode::bare()).map(drop).unwrap_err().to_string();
+        assert!(e.contains("\"s3\""), "{e}");
+        #[cfg(feature = "s3")]
+        {
+            let with_s3 = App::builder(Config::default()).backend(Arc::new(crate::backend::S3Backend::default())).build().unwrap();
+            let e = with_s3.open_store(&s3, &OpenMode::bare()).map(drop).unwrap_err().to_string();
+            assert!(e.contains("needs --local-dir"), "{e}");
+        }
+    }
+}

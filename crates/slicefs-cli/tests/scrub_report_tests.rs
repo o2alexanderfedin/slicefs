@@ -495,7 +495,7 @@ fn scrub_holds_the_head_that_it_reads() {
 fn stats_holds_the_head_that_it_reads() {
     let big = data(8, 3 << 20);
     let (_dir, store) = seeded_with_big(&big);
-    let stats = slicefs_cli::stats::store_stats_after_head(&store, &mut || commit_and_collect(&store)).unwrap();
+    let stats = slicefs_cli::stats::store_stats_after_head(&slicefs_cli::compose::current().unwrap(), &store, &mut || commit_and_collect(&store)).unwrap();
     assert_eq!(stats.logical_bytes, big.len() as u64, "the stats of the head that was read at the start");
     freed_after(&store);
 }

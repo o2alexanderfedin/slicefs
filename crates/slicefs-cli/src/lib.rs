@@ -5,6 +5,7 @@ pub mod backend;
 pub mod branch_read;
 pub mod cli;
 pub mod collector;
+pub mod compose;
 pub mod commit_timer;
 pub mod content;
 pub(crate) mod ctl;

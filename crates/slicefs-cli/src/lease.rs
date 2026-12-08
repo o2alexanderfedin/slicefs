@@ -139,43 +139,10 @@ pub fn host_ids(store: &Path, journal_dir: &Path) -> io::Result<HostIds> {
     host_ids_from(HostIds::system(), crate::host::machine_id_file().as_deref(), store, journal_dir)
 }
 
-/// `system` with the machine id of `file` when `system` has none. A named file
-/// is checked first, also when the system id wins: it must be outside the
-/// store and outside the journal folder (canonical paths), and it must hold 32
-/// hex digits. A bad file is an error that names its path and never its
-/// content.
+/// `system` with the machine id of `file` when `system` has none (see
+/// [`slicefs::host::host_ids_from`]).
 pub fn host_ids_from(system: HostIds, file: Option<&Path>, store: &Path, journal_dir: &Path) -> io::Result<HostIds> {
-    let Some(file) = file else { return Ok(system) };
-    let place = canonical(file);
-    if place.starts_with(canonical(store)) || place.starts_with(canonical(journal_dir)) {
-        return Err(io::Error::other(format!(
-            "the machine id file {} is inside the store or its journal folder; a copy of that folder would carry the id; put the file outside both",
-            file.display()
-        )));
-    }
-    let text = storage_engine::liveness::read_small(file).ok_or_else(|| io::Error::other(format!("the machine id file {} cannot be read", file.display())))?;
-    let id = HostIds::parse_machine(&text).ok_or_else(|| io::Error::other(format!("the machine id file {} does not hold 32 hex digits", file.display())))?;
-    Ok(if system.has_machine() { system } else { system.with_machine(id) })
-}
-
-/// The path with its symlinks resolved. A part of the path that is not there
-/// yet is kept as it is, after the canonical form of the nearest part that is.
-fn canonical(path: &Path) -> PathBuf {
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut rest = Vec::new();
-    let mut at = abs.as_path();
-    loop {
-        if let Ok(c) = at.canonicalize() {
-            return rest.iter().rev().fold(c, |p, name| p.join(name));
-        }
-        match (at.parent(), at.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name);
-                at = parent;
-            }
-            _ => return abs,
-        }
-    }
+    slicefs::host::host_ids_from(system, file, store, journal_dir)
 }
 
 /// A time for a person: `250 ms`, `32 s`, `15 min`.
