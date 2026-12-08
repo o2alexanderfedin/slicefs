@@ -72,5 +72,7 @@ chunk-store = { path = "../chunk-store", features = ["test-hasher"] }
 prolly = { path = "../prolly" }
 # The in-memory backend with fault switches (`MemShared`) of the tests.
 storage = { path = "../storage" }
+# `VirtualClock` of the GC test on an `App` with a virtual clock (`gc_clock_tests`).
+storage-engine = { path = "../storage-engine", features = ["conformance"] }
 # Latency histograms of the stress harness (`tests/stress_harness.rs`).
 hdrhistogram = { version = "7.6", default-features = false }
