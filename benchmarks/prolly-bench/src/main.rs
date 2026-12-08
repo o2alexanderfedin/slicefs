@@ -301,7 +301,7 @@ fn seed(argv: &[String]) -> Res<()> {
     let tree = a.path("tree")?;
     let store = a.path("store")?;
     let t = Instant::now();
-    slicefs_cli::seed::run_seed_with(&store, &tree, None, None).map_err(|e| Fail::Run(format!("seed: {e}")))?;
+    slicefs_cli::seed::run_seed_with(&app()?, &store, &tree, None, None).map_err(|e| Fail::Run(format!("seed: {e}")))?;
     let secs = t.elapsed().as_secs_f64();
     let root = segment_root(&store)?;
     let cs = ChunkStore::open(&store, Options { read_only: true, ..Options::default() })?;
@@ -312,9 +312,15 @@ fn seed(argv: &[String]) -> Res<()> {
 
 // ── store helpers ────────────────────────────────────────────────────────────
 
+/// The services of the product seed and opens: the defaults (this binary is
+/// its own composition root).
+pub(crate) fn app() -> Res<slicefs::App> {
+    Ok(slicefs::App::new(slicefs::Config::default())?)
+}
+
 /// The root of the head of the branch of `store` (the branch of this host).
 pub(crate) fn segment_root(store: &Path) -> Res<ObjectKey> {
-    let state = slicefs_cli::branch_read::read(store).map_err(|e| Fail::Run(format!("the branch: {e}")))?;
+    let state = slicefs_cli::branch_read::read(&app()?, store).map_err(|e| Fail::Run(format!("the branch: {e}")))?;
     state.head.map(|h| h.root).ok_or_else(|| Fail::Run("the store has no root".into()))
 }
 

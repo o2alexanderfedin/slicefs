@@ -1866,6 +1866,7 @@ dependencies = [
  "libc",
  "metadata",
  "prolly",
+ "slicefs",
  "slicefs-cli",
  "slicefs-traits",
  "tempfile",

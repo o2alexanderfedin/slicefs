@@ -11,6 +11,7 @@ prolly = { path = "../../crates/prolly" }
 chunk-store = { path = "../../crates/chunk-store" }
 metadata = { path = "../../crates/metadata" }
 slicefs-traits = { path = "../../crates/slicefs-traits" }
+slicefs = { path = "../../crates/slicefs" }
 slicefs-cli = { path = "../../crates/slicefs-cli" }
 blake3.workspace = true
 libc.workspace = true

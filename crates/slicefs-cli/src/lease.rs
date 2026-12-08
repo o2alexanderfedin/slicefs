@@ -454,7 +454,7 @@ mod tests {
     fn a_wait_prints_at_once_and_then_once_for_each_period() {
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let log = Arc::clone(&lines);
-        let setup = LeaseSetup { print_every: Duration::from_millis(80), sink: Arc::new(move |l| log.lock().unwrap().push(l.to_string())), ..LeaseSetup::default() };
+        let setup = LeaseSetup { print_every: Duration::from_millis(80), sink: Arc::new(move |l| log.lock().unwrap().push(l.to_string())) };
         let opts = setup.open_options(false, &Tuning::default());
         let on_wait = opts.on_wait.expect("a printer");
         let info = |ms| WaitInfo { branch: "b".into(), holder: WriterId(1), waited: Duration::from_millis(ms), most: Duration::from_secs(1) };
