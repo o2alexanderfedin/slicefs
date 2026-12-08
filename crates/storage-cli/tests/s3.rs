@@ -9,6 +9,14 @@ use std::fs;
 use std::process::{Command, Output, Stdio};
 use stub_server::Stub;
 
+/// The `LLVM_*` variables of this process. A coverage run sets
+/// `LLVM_PROFILE_FILE`: with no such variable the instrumented child writes a
+/// profile error to its stderr. No other variable of this machine goes to the
+/// child.
+fn coverage_vars() -> impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os().filter(|(k, _)| k.to_str().is_some_and(|k| k.starts_with("LLVM_")))
+}
+
 #[test]
 fn the_commands_on_s3() {
     let stub = Stub::start();
@@ -24,6 +32,7 @@ fn the_commands_on_s3() {
             .stdin(Stdio::null())
             // Nothing of this machine.
             .env_clear()
+            .envs(coverage_vars())
             .env("HOME", dir.path())
             .env("AWS_EC2_METADATA_DISABLED", "true")
             .env("AWS_ENDPOINT_URL_S3", &stub.url);
@@ -74,6 +83,7 @@ fn make_bucket_runs_twice_and_refuses_a_directory_store() {
             .args(args)
             .stdin(Stdio::null())
             .env_clear()
+            .envs(coverage_vars())
             .env("HOME", dir.path())
             .env("AWS_EC2_METADATA_DISABLED", "true")
             .env("AWS_ENDPOINT_URL_S3", &stub.url)

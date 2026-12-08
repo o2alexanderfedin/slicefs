@@ -7,6 +7,8 @@ RUN apt-get update -q && apt-get install -y -q libfuse-dev fuse pkg-config attr 
 # version. LLVM_COV_SHA256 is the SHA-256 of that tarball (the same value as the
 # digest GitHub shows for the release asset); change both together.
 RUN rustup component add llvm-tools-preview
+# The channel of vendor/fuser/rust-toolchain, so that mode test and all of run.sh download no toolchain.
+RUN rustup toolchain install 1.85 --profile minimal
 ARG LLVM_COV_VERSION=0.9.2
 ARG LLVM_COV_SHA256=1e0ed5c64f11e9217f7b9d7c776b3125eab26f27d49313919c909881a2fc7cff
 RUN curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/llvm-cov.tar.gz \

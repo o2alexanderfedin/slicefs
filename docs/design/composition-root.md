@@ -1,8 +1,8 @@
 # The composition root
 
-This page tells how SliceFS builds its services, as built in Phase 42.1.
-The decision is in [ADR 0002](adr/0002-composition-root.md). This page shows
-the result.
+This page shows how SliceFS builds its services, as Phase 42.1 built them.
+The decision is in [ADR 0002](adr/0002-composition-root.md) (ADR: architecture
+decision record). This page shows the result.
 
 One place builds the services. In the binary, that place is `main`. In a
 program that uses SliceFS as a library, that place is the code of the program.
@@ -23,9 +23,9 @@ neither crate.
 
 `slicefs-cli/src/lib.rs` re-exports the library (`pub use slicefs::*`). Thus
 the tests can use the old paths, for example `slicefs_cli::mount`. The code
-that finds the FUSE-T backend (the FUSE layer of macOS) is
-`slicefs::fuset_backend`, because `slicefs::backend` is the module of the store
-backends. `slicefs_cli::backend` is the FUSE-T module.
+that finds the FUSE-T backend (the FUSE layer of macOS; FUSE: file system in
+user space) is `slicefs::fuset_backend`, because `slicefs::backend` is the
+module of the store backends. `slicefs_cli::backend` is the FUSE-T module.
 
 ## The types
 
@@ -50,14 +50,14 @@ backends. `slicefs_cli::backend` is the FUSE-T module.
 | `AppBuilder` method | The service | Default |
 |---|---|---|
 | `clock` | the clock of each store | `SystemClock` |
-| `tuning` | the sizes and the times of each store, also the lease times | `Tuning::default()` |
+| `tuning` | the sizes and the times of each store, and the lease times | `Tuning::default()` |
 | `backend` | a store backend; it replaces the backend of the same scheme | `DirBackend` for a directory |
 | `host_ids` | the base ids of this host | `HostIds::system()` |
 | `hasher` | one more hasher | the hashers of `object_core::hash::hashers()` |
 
-The lease times are code only. No file key and no variable sets them. A wrong
-`expire` on one machine can let a collector delete data that a live writer
-needs.
+The lease times are in the code only. No file key and no variable sets them.
+A wrong `expire` value on one machine can cause a collector to delete data
+that a live writer needs.
 
 ### The traits that the code uses
 
@@ -101,7 +101,8 @@ engine `Store`. It does these steps in this sequence:
 
 1. It finds the backend of the scheme of `at`. An unknown scheme is an error
    that names the scheme. A store with no directory needs a local folder.
-2. It connects. The backend makes the packs, the values and the scratch folder.
+2. It connects to the storage. The backend makes the packs, the values and the
+   scratch folder.
 3. It sets the clock and the `Tuning` of the `App`. With `mode.front`, it calls
    `ChunkStore::prepare` (hash, chunk sizes, zstd level).
 4. With `mode.lease_proof`, it sets the lease home in
@@ -113,11 +114,11 @@ because the node id is not known before the header is read.
 
 ### The journal folder
 
-The journal folder has one rule. The `local` of the call wins. If it is not
-given, `local_dir` of the `Config` is used. If that is not given, the folder is
-`local` in the store directory. The lease home and the journal of a branch use
-the same function (`HostPlaces::journal_dir`) with the same `local`. Thus they
-are always one folder.
+The journal folder has one rule. The `local` of the call has priority. If it
+is not given, `local_dir` of the `Config` is used. If that is not given, the
+folder is `local` in the store directory. The lease home and the journal of a
+branch use the same function (`HostPlaces::journal_dir`) with the same
+`local`. Thus they are always one folder.
 
 A `grep 'lease_home ='` in `crates/slicefs/src` and `crates/slicefs-cli/src`
 finds one line, in the factory.
@@ -145,9 +146,10 @@ of `seed`, and the check of a new branch in `mount`.
 ## The configuration keys
 
 The CLI (the command-line program) reads a setting from four sources. The
-precedence is: flag, then environment variable, then the file of `--config`,
-then the default. The key table, the names of the variables and an example
-file are in [Configuration: flags, variables and a file](../user/config.md).
+order of priority is: flag, then environment variable, then the file of
+`--config`, then the default. The key table, the names of the variables and
+an example file are in
+[Configuration: flags, variables and a file](../user/config.md).
 
 The CLI module `config_file.rs` reads the variables and the file. It gives the
 values to the same parse functions as the flags. The library sees only the
@@ -174,8 +176,9 @@ and no configuration file. Two examples show this:
   no header, puts an object on a branch and commits.
 - `crates/slicefs/examples/embed.rs` makes a store with `seed::run_seed`,
   opens the branch with `mount::load_store`, writes one file through the
-  metadata API, commits, and reads the file back after a new open. It is the
-  example `embed` of the package `slicefs`, and `cargo test` runs its test.
+  metadata API (application programming interface), commits, and reads the
+  file back after a new open. It is the example `embed` of the package
+  `slicefs`, and `cargo test` runs its test.
 
 ## SOLID
 
