@@ -61,8 +61,9 @@ pub fn require_store_in(app: &impl StoreOpener, store: &Path) -> Result<(), Stri
 /// is no header or no hash line. A name this build does not know is an
 /// error.
 pub fn write_hasher(store: &Path) -> std::io::Result<&'static dyn ObjectHasher> {
-    let h = header::read_parsed(store)?;
-    crate::open::hasher_of(&crate::compose::current()?, store, h.as_ref())
+    let app = crate::compose::current()?;
+    let h = header::read_parsed_in(&app, store)?;
+    crate::open::hasher_of(&app, store, h.as_ref())
 }
 
 /// The chunk profile of the parsed header `h`: the default profile
@@ -158,8 +159,8 @@ fn check_salt(store: &Path, h: Option<&Header>, want: SaltOpt) -> std::io::Resul
 /// The refusals of `seed` options on an existing store: another salt
 /// ([`check_salt`], M18) and another profile ([`check_profile`], M16), against
 /// the header of `store` (no header: nothing to differ from). Writes nothing.
-pub fn check_seed_options(store: &Path, profile: Option<ChunkProfile>, salt: Option<SaltOpt>) -> std::io::Result<()> {
-    let existing = header::read_parsed(store)?;
+pub fn check_seed_options_in(app: &impl StoreOpener, store: &Path, profile: Option<ChunkProfile>, salt: Option<SaltOpt>) -> std::io::Result<()> {
+    let existing = header::read_parsed_in(app, store)?;
     if let Some(want) = salt {
         check_salt(store, existing.as_ref(), want)?;
     }
@@ -180,10 +181,16 @@ pub fn parse_hash(s: &str) -> Result<String, String> {
 /// store gets it; an existing store has one hash for all its life, so another
 /// hash is refused (see [`check_write`]). Call before the store opens.
 pub fn select_hash(store: &Path, name: Option<&str>) -> std::io::Result<()> {
+    select_hash_in(&crate::compose::current()?, store, name)
+}
+
+/// [`select_hash`], with the reads and the header write of the store and the
+/// hashers from `app`.
+pub fn select_hash_in(app: &(impl StoreOpener + Hashers), store: &Path, name: Option<&str>) -> std::io::Result<()> {
     if name.is_none() {
         return Ok(());
     }
-    if let Some(line) = check_write(store, name)? {
+    if let Some(line) = check_write_full_in(app, store, name, None, None, &[])? {
         println!("{line}");
     }
     Ok(())
@@ -222,13 +229,15 @@ pub fn check_write_with(store: &Path, name: Option<&str>, profile: Option<ChunkP
 /// recorded value ([`check_salt`], M18); nothing is written before that
 /// check.
 pub fn check_write_with_salt(store: &Path, name: Option<&str>, profile: Option<ChunkProfile>, salt: Option<SaltOpt>) -> std::io::Result<Option<String>> {
-    check_write_full(store, name, profile, salt, &[])
+    check_write_full_in(&crate::compose::current()?, store, name, profile, salt, &[])
 }
 
-/// [`check_write_with_salt`], where a new store also gets the header lines
-/// `lines` (see [`header::check_with_lines`]; the hidden `--format-line` of
-/// `seed`). On an existing store the lines are not used.
-pub fn check_write_full(
+/// [`check_write_with_salt`] with the services of `app`, where a new store
+/// also gets the header lines `lines` (see [`header::check_with_lines_in`];
+/// the hidden `--format-line` of `seed`). On an existing store the lines are
+/// not used.
+pub fn check_write_full_in(
+    app: &(impl StoreOpener + Hashers),
     store: &Path,
     name: Option<&str>,
     profile: Option<ChunkProfile>,
@@ -237,7 +246,6 @@ pub fn check_write_full(
 ) -> std::io::Result<Option<String>> {
     // The name first, so that an unknown name makes nothing; a new store
     // gets the new hash and profile in its first header write.
-    let app = crate::compose::current()?;
     let new = match name {
         Some(n) => Some(app.hasher_by_name(n).ok_or_else(|| std::io::Error::other(format!("unknown hash {n:?}; known: {}", hasher_names())))?),
         None => None,
@@ -248,7 +256,7 @@ pub fn check_write_full(
     let new_salt = match salt {
         None => None,
         Some(want) => {
-            let existing = header::read_parsed(store)?;
+            let existing = header::read_parsed_in(app, store)?;
             check_salt(store, existing.as_ref(), want)?;
             Some(match want {
                 SaltOpt::Random => random_salt()?,
@@ -256,7 +264,7 @@ pub fn check_write_full(
             })
         }
     };
-    let opened = header::check_with_lines_in(&app, store, Want::Write, new.unwrap_or(DEFAULT_HASHER), profile.unwrap_or(ChunkProfile::DEFAULT), new_salt, lines)?;
+    let opened = header::check_with_lines_in(app, store, Want::Write, new.unwrap_or(DEFAULT_HASHER), profile.unwrap_or(ChunkProfile::DEFAULT), new_salt, lines)?;
     check_profile(store, opened.header.as_ref(), profile)?;
     // A header that a parallel create installed after the read above.
     if let Some(v) = new_salt {
@@ -264,7 +272,7 @@ pub fn check_write_full(
     }
     let Some(new) = new else { return Ok(None) };
     let h = opened.header.ok_or_else(|| std::io::Error::other(format!("{}: the tag sys/format is missing after its write", store.display())))?;
-    let current = crate::open::hasher_of(&app, store, Some(&h))?;
+    let current = crate::open::hasher_of(app, store, Some(&h))?;
     if current.name() == new.name() {
         return Ok(None);
     }
@@ -318,27 +326,13 @@ pub fn fs_space(path: &Path) -> Option<(u64, u64)> {
 pub const REHASH_TMP_DIR: &str = "rehash-tmp";
 
 /// The folder of the temp files of a rehash into `store`: `rehash-tmp` in the
-/// store directory, and for an S3 store (it has no directory) in the folder of
-/// the store in `--local-dir` ([`crate::store_spec::store_home_in`]).
-pub fn rehash_tmp_dir(store: &Path) -> std::path::PathBuf {
-    rehash_tmp_dir_in(store, &crate::store_spec::local_home(store))
-}
-
-/// [`rehash_tmp_dir`] with the home of this machine given.
+/// store directory, and for an S3 store (it has no directory) in `home`, the
+/// folder of the store in `--local-dir` ([`HostPlaces::journal_dir`]).
 pub(crate) fn rehash_tmp_dir_in(store: &Path, home: &Path) -> std::path::PathBuf {
     if crate::store_spec::StoreSpec::is_s3(store) {
         return home.join(REHASH_TMP_DIR);
     }
     store.join(REHASH_TMP_DIR)
-}
-
-/// Remove `<store>/rehash-tmp` with all its files; no such directory is no
-/// error.
-pub fn remove_rehash_tmp(store: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(rehash_tmp_dir(store)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
 }
 
 // The opens of a store. Each one is a wrapper of the function of the same name
@@ -373,28 +367,25 @@ pub fn open_copy_target(
 }
 
 /// The directory of this machine that holds the write log (the journal of the
-/// branch) when `--local-dir` gives none: `local` in the store directory.
+/// branch) when `--local-dir` gives none: `local` in the store directory. An
+/// S3 store has no directory and needs `--local-dir`; a command without it
+/// was refused before, and the path here is one that no command uses.
 pub fn default_local_dir(store: &Path) -> std::path::PathBuf {
     if crate::store_spec::StoreSpec::is_s3(store) {
-        // An S3 store has no directory: `--local-dir` is the home (a command
-        // without it was refused before this call).
-        return crate::store_spec::local_home(store);
+        return std::path::PathBuf::from("/nonexistent/slicefs-local-dir-is-required");
     }
     store.join("local")
 }
 
-/// The journal folder of the branches of `store` on this machine
-/// ([`HostPlaces::journal_dir`]): the folder of the store in `local` (the
-/// argument, a `--local-dir`), else in `--local-dir`, else
-/// [`default_local_dir`]. Every open, read and replay of a journal of the store
-/// takes its folder from here: a journal that one path reads in another
-/// folder than the open wrote counts no record and replays nothing.
+/// The journal folder of the branches of `store` on this machine with the
+/// services of the bridge of Phase 42.1 ([`HostPlaces::journal_dir`]): the
+/// folder of the store in `local` (the argument, a `--local-dir`), else
+/// [`default_local_dir`]. Plan 08 deletes it.
 pub fn journal_dir(store: &Path, local: Option<&Path>) -> std::path::PathBuf {
     match (crate::compose::current(), crate::store_spec::StoreSpec::parse(store)) {
         (Ok(app), Ok(spec)) => app.journal_dir(&spec.location(), local),
-        // A bad option or a bad address: the command refuses it before it uses
-        // the folder.
-        _ => crate::store_spec::home_of(store, local.map(Path::to_path_buf).or_else(crate::host::selected_local)),
+        // A bad address: the command refuses it before it uses the folder.
+        _ => default_local_dir(store),
     }
 }
 

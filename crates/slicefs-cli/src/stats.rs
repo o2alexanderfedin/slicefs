@@ -383,7 +383,7 @@ mod tests {
 
     const S_IFREG: u32 = 0o100_000;
 
-    /// The `App` of the old globals (the bridge of Phase 42.1).
+    /// The `App` of the default `Config` (the bridge of Phase 42.1).
     fn app() -> slicefs::App {
         crate::compose::current().unwrap()
     }

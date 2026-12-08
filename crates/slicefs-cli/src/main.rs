@@ -9,7 +9,7 @@ mod config_file;
 
 use clap::{CommandFactory, FromArgMatches};
 use slicefs_cli::cli::Cli;
-use slicefs_cli::{compose, host, store_spec};
+use slicefs_cli::{compose, store_spec};
 
 fn main() {
     // The allocator first, before any thread starts, for every command:
@@ -22,15 +22,11 @@ fn main() {
     // The one `Config`: flag > variable > file > default. A bad key or value
     // is an error that names it.
     let config = config_file::load(&matches, &cli, std::env::vars_os()).unwrap_or_else(|why| cmd::fail(json, "", &why, 1));
-    // Bridge of Phase 42.1 (plan 07 deletes it): the code that does not get
-    // the `App` yet reads these choices.
-    host::select(config.host.branch.clone(), config.host.local_dir.clone(), config.host.machine_id_file.clone());
     // The stores of the command, before it makes a file or a network call: an
     // `s3://` store needs the s3 feature and `--local-dir`.
     if let Err(why) = store_spec::check_stores(&cli.command.stores(), config.host.local_dir.as_deref(), &config.s3) {
         cmd::fail(json, "", &why, 1);
     }
     let app = compose::app(config.clone()).unwrap_or_else(|why| cmd::fail(json, "", &why, 1));
-    store_spec::select(config.s3.clone());
     cmd::run(&app, &config, cli.command, json);
 }

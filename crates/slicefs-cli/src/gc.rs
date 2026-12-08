@@ -76,7 +76,7 @@ pub struct StoreSize {
 ///
 /// The list of the packs fails.
 pub fn store_usage(path: &Path) -> std::io::Result<StoreSize> {
-    sum_packs(&crate::store_spec::engine_store(path)?)
+    store_usage_in(&crate::compose::current()?, path)
 }
 
 /// [`store_usage`] on a bare open of the factory of `app`.
@@ -113,7 +113,7 @@ pub fn usage_line(before: StoreSize, after: StoreSize) -> String {
 
 /// Run `slicefs gc` on the store at `store_path` and print the report, a line
 /// at a time. Bridge of Phase 42.1 (plan 08 deletes it): [`run_gc_in`] on the
-/// `App` of the old globals and of `opts.lease`.
+/// `App` of the default `Config` and of `opts.lease`.
 ///
 /// # Errors
 ///
@@ -136,7 +136,7 @@ pub fn run_gc_in(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &P
 }
 
 /// Run the command and return the lines that it prints. Bridge of Phase 42.1
-/// (plan 08 deletes it): [`gc_report_in`] on the `App` of the old globals and
+/// (plan 08 deletes it): [`gc_report_in`] on the `App` of the default `Config` and
 /// of `opts.lease`.
 ///
 /// # Errors

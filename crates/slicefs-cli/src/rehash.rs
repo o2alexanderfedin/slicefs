@@ -277,7 +277,7 @@ fn classify_dst(app: &impl StoreOpener, dst: &Path, src: &Path, node: [u8; 16], 
 /// Run a rehash and return its report. Progress lines go to `progress`.
 ///
 /// Bridge of Phase 42.1 (plan 08 deletes it): [`rehash_report_with_in`] on
-/// the `App` of the old globals.
+/// the `App` of the default `Config`.
 pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str)) -> Result<String, Error> {
     rehash_report_with_in(&crate::compose::current()?, args, progress)
 }
@@ -334,7 +334,7 @@ pub fn rehash_report_with_in(app: &(impl StoreOpener + HostPlaces + Hashers), ar
     let refs_src = crate::open::ref_map(app, src)?;
     let infos = list_kept(&refs_src)?;
     let held = hold_live(app, src, &infos)?;
-    let state = crate::branch_read::read_branch(src, &app.branch()?).map_err(|e| format!("failed to load the branch: {e}"))?;
+    let state = crate::branch_read::read_branch_in(app, src, &app.branch()?).map_err(|e| format!("failed to load the branch: {e}"))?;
     if state.pending > 0 {
         return Err(msg_src_busy(src, "the write log has requests that no commit has; mount and unmount the store once").into());
     }
@@ -392,7 +392,7 @@ pub fn rehash_report_with_in(app: &(impl StoreOpener + HostPlaces + Hashers), ar
 }
 
 /// The folder of the temp files of a rehash into `dst`, in the journal folder
-/// of `app` for that store ([`content::rehash_tmp_dir`]).
+/// of `app` for that store ([`content::rehash_tmp_dir_in`]).
 fn tmp_dir(app: &impl HostPlaces, dst: &Path) -> std::io::Result<std::path::PathBuf> {
     let at = crate::store_spec::StoreSpec::parse(dst).map_err(std::io::Error::other)?.location();
     Ok(content::rehash_tmp_dir_in(dst, &app.journal_dir(&at, None)))
@@ -660,7 +660,7 @@ fn copy_and_switch(
     let fail = |e: &dyn std::fmt::Display| before_switch(dst, e);
     // Step 3: the copy (the open removes a stale `rehash-tmp`). With
     // `--local-dir` the copy has a folder of its own there, as each store has
-    // (`store_spec::store_home_in`), so its journal never meets the journal of
+    // (`HostPlaces::journal_dir`), so its journal never meets the journal of
     // the source, which has the same branch name.
     let branch = app.branch()?;
     let (cs_dst, log) = match crate::open::open_copy_target(app, dst, &branch, None) {
@@ -811,7 +811,7 @@ fn dry_run(
 /// `slicefs rehash`: progress lines on stderr, the report on stdout.
 ///
 /// Bridge of Phase 42.1 (plan 08 deletes it): [`run_rehash_in`] on the `App`
-/// of the old globals.
+/// of the default `Config`.
 pub fn run_rehash(src: &Path, dst: Option<&Path>, to: Option<&str>, profile: Option<ChunkProfile>, dry_run: bool) -> Result<(), Error> {
     run_rehash_in(&crate::compose::current()?, src, dst, to, profile, dry_run)
 }

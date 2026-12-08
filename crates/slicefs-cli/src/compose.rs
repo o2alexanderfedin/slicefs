@@ -4,11 +4,11 @@
 //! of the command line become a `Config`, and the `Config` becomes one `App`.
 //!
 //! [`current`] is the bridge of Phase 42.1. Plan 08 deletes it. It gives an
-//! `App` built from the old globals (`host::select`, `store_spec::select`) to
-//! the code that does not get one as an argument yet. It caches nothing: it
-//! builds the `App` on each call, which does no IO (the system host ids are
-//! read only when a lease needs them; the S3 handles stay cached in the S3
-//! backend).
+//! `App` of the default `Config` to the wrappers that tests still call (a
+//! command of `main` gets the `App` of `main` as an argument). It reads no
+//! global state and caches nothing: it builds the `App` on each call, which
+//! does no IO (the system host ids are read only when a lease needs them).
+//! Each `App` has its own S3 backend and so its own cache of S3 handles.
 
 use std::io;
 use std::path::PathBuf;
@@ -66,21 +66,19 @@ pub fn app_from(branch: Option<String>, local: Option<PathBuf>, machine_id_file:
     app(config_from(branch, local, machine_id_file, s3).map_err(io::Error::other)?)
 }
 
-/// Bridge of Phase 42.1. Plan 08 deletes it. The `App` of the old globals: the
-/// choices of `host::select` (the machine id file also from its variable) and
-/// of `store_spec::select`.
+/// Bridge of Phase 42.1. Plan 08 deletes it. The `App` of the default
+/// `Config` (no global read): the default branch, no `--local-dir`, no S3
+/// options.
 pub fn current() -> io::Result<App> {
-    app_from(crate::host::selected_branch_option(), crate::host::selected_local(), crate::host::machine_id_file(), &crate::store_spec::selected_s3())
+    app(Config::default())
 }
 
 /// Bridge of Phase 42.1. Plan 08 deletes it, with the fields `times`,
 /// `host_ids` and `machine_id_file` of `LeaseSetup`. [`current`], with the
 /// side doors of a test in `lease`: its lease times in the `Tuning`, its host
-/// ids as the base ids, and its machine id file (else the one of
-/// `host::select` or of the variable).
+/// ids as the base ids, and its machine id file.
 pub fn current_with(lease: &LeaseSetup) -> io::Result<App> {
-    let file = lease.machine_id_file.clone().or_else(crate::host::machine_id_file);
-    let config = config_from(crate::host::selected_branch_option(), crate::host::selected_local(), file, &crate::store_spec::selected_s3()).map_err(io::Error::other)?;
+    let config = config_from(None, None, lease.machine_id_file.clone(), &S3Options::default()).map_err(io::Error::other)?;
     let mut t = Tuning::default();
     lease.apply(&mut t);
     let mut b = builder(config).tuning(t);

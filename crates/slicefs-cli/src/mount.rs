@@ -243,7 +243,7 @@ pub(crate) fn open_branch_io_with(
     lease: &LeaseSetup,
     force: bool,
 ) -> Result<BranchIo, Box<dyn std::error::Error>> {
-    crate::content::select_hash(store_path, hash)?;
+    crate::content::select_hash_in(app, store_path, hash)?;
     let (mut node_io, log) = crate::open::store_io_on_branch_with(app, store_path, branch, local, zstd_level, lease, force)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     if let Some(kept_at) = log.set_aside() {
@@ -903,7 +903,7 @@ pub fn start_in(
         header::Access::ReadWrite if args.read_only => {
             check_writable(app, store_path)?;
             // `--hash` is checked against the hash of the store, as for a tag.
-            crate::content::select_hash(store_path, args.hash.as_deref())?;
+            crate::content::select_hash_in(app, store_path, args.hash.as_deref())?;
             // The branch has no lease and no journal here: a reader of its
             // head commit with a hold, and nothing else.
             let branch = branch_of(app, args.branch.as_deref())?;
@@ -927,7 +927,7 @@ pub fn start_in(
             // writer, no journal and no write log.
             if let crate::mount_target::Target::Held(info) = &target {
                 // `--hash` is checked against the hash of the store, as for a branch.
-                crate::content::select_hash(store_path, args.hash.as_deref())?;
+                crate::content::select_hash_in(app, store_path, args.hash.as_deref())?;
                 let (mut node_io, commit) = crate::open::store_io_read_tag(app, store_path, &info.engine_name, true, &args.lease)?;
                 node_io.set_node_cache_bytes(meta_cache_size);
                 let cs = Arc::clone(node_io.store());
@@ -1149,7 +1149,7 @@ pub fn start_in(
     // The request thread of the root and pin commands, last. A failed spawn
     // stops the threads above, so a failed start leaves no thread.
     if let Some(prepared) = ctl {
-        match crate::ctl::start_server(&started.fs, store_path, prepared) {
+        match crate::ctl::start_server(app, &started.fs, store_path, prepared) {
             Ok(lock) => started.ctl_lock = lock,
             Err(e) => {
                 started.stop();
@@ -2065,9 +2065,9 @@ mod tests {
         assert!(!seed.to_string().is_empty());
         assert!(tree(&store) == t0, "the refused seed wrote nothing");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
-        assert!(crate::ctl::mount_live(&store), "the mounted lock is held after destroy, until stop");
+        assert!(crate::ctl::mount_live_in(&knowing(), &store), "the mounted lock is held after destroy, until stop");
         s.stop();
-        assert!(!crate::ctl::mount_live(&store), "the mounted lock is free after stop");
+        assert!(!crate::ctl::mount_live_in(&knowing(), &store), "the mounted lock is free after stop");
         assert!(writer(&store).is_none(), "the branch has no writer after stop");
     }
 

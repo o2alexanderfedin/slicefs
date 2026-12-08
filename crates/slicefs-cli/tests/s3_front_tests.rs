@@ -5,10 +5,10 @@
 //! (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`), which is the only login of
 //! slicefs. The tests need the cargo feature `s3`.
 //!
-//! A process is one machine: a test that plays two machines of one store sets
-//! the local directory of the machine (`--local-dir`) between the two. So the
-//! tests of this file run one after the other, and each one sets the peak of
-//! the process to its size first.
+//! Each machine of a test is an `App` with its own local directory
+//! (`--local-dir`): a test that plays two machines of one store builds two.
+//! The tests of this file run one after the other, and each one sets the peak
+//! of the process to its size first.
 
 #![cfg(feature = "s3")]
 
@@ -19,9 +19,10 @@ use chunk_store::engine::{ChunkStore, Options};
 use chunk_store::{ChunkProfile, ObjectId};
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::handlers;
-use slicefs_cli::mount::{start, StartArgs, Started};
-use slicefs_cli::store_spec::{self, S3Options};
-use slicefs_cli::{gc, header, host, seed};
+use slicefs::{App, Config, OpenMode};
+use slicefs_cli::mount::{start_in, StartArgs, Started};
+use slicefs_cli::store_spec::{self, S3Options, StoreSpec};
+use slicefs_cli::{gc, header, seed};
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 use tempfile::TempDir;
 
@@ -30,7 +31,7 @@ const MIB: usize = 1 << 20;
 /// The branch that the writer machine writes.
 const BRANCH: &str = "m1";
 
-/// One test at a time: the machine of the process, and its peak of memory.
+/// One test at a time: the peak of memory of the process.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 /// The emulator that `emulator.sh` started.
@@ -74,11 +75,20 @@ impl Lane {
         PathBuf::from(format!("s3://{bucket}/store-{unique}"))
     }
 
-    /// This process is now the machine whose directory is `local`.
-    fn machine(&self, local: &Path) {
-        // Seed and the other commands of the machine work on the branch BRANCH.
-        host::select(Some(BRANCH.into()), Some(local.to_path_buf()), None);
-        store_spec::select(self.options());
+    /// The services of the machine whose directory is `local`: the commands
+    /// of the machine work on the branch BRANCH, on the server of the lane.
+    fn machine(&self, local: &Path) -> App {
+        let o = self.options();
+        let config = Config::builder()
+            .branch(BRANCH)
+            .local_dir(local)
+            .s3_endpoint(o.endpoint.unwrap())
+            .s3_region(o.region.unwrap())
+            .s3_path_style(o.path_style)
+            .s3_allow_http(o.allow_http)
+            .build()
+            .unwrap();
+        slicefs_cli::compose::app(config).unwrap()
     }
 }
 
@@ -231,12 +241,12 @@ impl Meter {
 
 // ── The mount, with no FUSE ───────────────────────────────────────────────────
 
-fn writer(store: &Path, local: &Path, args: StartArgs) -> Started {
-    start(store, &StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), ..args }, None).expect("the writer mount starts")
+fn writer(app: &App, store: &Path, local: &Path, args: StartArgs) -> Started {
+    start_in(app, store, &StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), ..args }, None).expect("the writer mount starts")
 }
 
-fn reader(store: &Path, local: &Path) -> Started {
-    start(store, &StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), read_only: true, follow_interval_secs: Some(0), ..StartArgs::default() }, None)
+fn reader(app: &App, store: &Path, local: &Path) -> Started {
+    start_in(app, store, &StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), read_only: true, follow_interval_secs: Some(0), ..StartArgs::default() }, None)
         .expect("the reader mount starts")
 }
 
@@ -303,13 +313,13 @@ fn seed_write_commit_reopen_on_s3() {
     let store = lane.new_store();
     let (a, b) = (dir.path().join("machine-a"), dir.path().join("machine-b"));
 
-    lane.machine(&a);
-    seed::run_seed(&store, &source(dir.path()), None).unwrap();
-    let text = header::read(&store).unwrap().expect("sys/format is there");
+    let ma = lane.machine(&a);
+    seed::run_seed_full_in(&ma, &store, &source(dir.path()), None, None, None, &[]).unwrap();
+    let text = header::read_text_in(&ma, &store).unwrap().expect("sys/format is there");
     assert!(text.starts_with("slicefs-store 10 "), "{text}");
 
     let files: Vec<(String, Vec<u8>)> = (0..20u64).map(|i| (format!("f{i:02}"), stream_block(i + 1, 0, 1000 + 40_000 * i as usize))).collect();
-    let w = writer(&store, &a, StartArgs::default());
+    let w = writer(&ma, &store, &a, StartArgs::default());
     for (name, bytes) in &files {
         write_file(&w.fs, name, bytes);
     }
@@ -317,8 +327,8 @@ fn seed_write_commit_reopen_on_s3() {
     w.stop();
 
     // Another machine: a fresh local directory, read-only on that branch.
-    lane.machine(&b);
-    let r = reader(&store, &b);
+    let mb = lane.machine(&b);
+    let r = reader(&mb, &store, &b);
     assert_eq!(read_file(&r.fs, "seed.txt"), b"seed");
     for (name, bytes) in &files {
         assert!(&read_file(&r.fs, name) == bytes, "{name} reads back");
@@ -331,9 +341,10 @@ fn seed_write_commit_reopen_on_s3() {
 /// The objects of the stream test are this long.
 const OBJECT: usize = 8 << 10;
 
-/// The front of a new store on S3 with packs of `pack_bytes`.
-fn s3_front(store: &Path, pack_bytes: usize) -> ChunkStore {
-    let mut es = store_spec::engine_store(store).unwrap();
+/// The front of a new store on S3 with packs of `pack_bytes`, on the machine
+/// `app`.
+fn s3_front(app: &App, store: &Path, pack_bytes: usize) -> ChunkStore {
+    let mut es = store_spec::open_store_in(app, &StoreSpec::parse(store).unwrap(), &OpenMode::bare()).unwrap();
     es.t.pack_bytes = pack_bytes;
     ChunkStore::new(es, Options::default()).unwrap()
 }
@@ -378,9 +389,9 @@ fn stream_and_check(pack_bytes: usize, total: u64, back: u64, most: u64) {
     assert!(total > 2 * most, "the data is too small to show a whole copy");
     let lane = Lane::from_env();
     let dir = TempDir::new().unwrap();
-    lane.machine(&dir.path().join("machine"));
+    let app = lane.machine(&dir.path().join("machine"));
     let store = lane.new_store();
-    let s = s3_front(&store, pack_bytes);
+    let s = s3_front(&app, &store, pack_bytes);
     // A first small stream makes the buffers that stay: the open pack, the
     // spare one, the table and the compressor.
     let warm = 8 * s.tuning().pack_bytes as u64 / OBJECT as u64;
@@ -435,10 +446,10 @@ fn sha256_16mib_chunks_on_s3_stay_below_512mib() {
     let profile = ChunkProfile::new(MIB as u32, 4 * MIB as u32, 16 * MIB as u32).unwrap();
     let (writers, total) = (8usize, 64 * MIB);
 
-    lane.machine(&a);
-    seed::run_seed_with(&store, &source(dir.path()), Some("sha256"), Some(profile)).unwrap();
+    let ma = lane.machine(&a);
+    seed::run_seed_full_in(&ma, &store, &source(dir.path()), Some("sha256"), Some(profile), None, &[]).unwrap();
     let mut m = Meter::start();
-    let w = writer(&store, &a, StartArgs::default());
+    let w = writer(&ma, &store, &a, StartArgs::default());
     assert_eq!(w.fs.content().tuning().pack_bytes, 64 * MIB, "the packs of this profile");
     // 8 files at the same time through `FileWriter` (`content::put_reader`), on
     // the front of the branch that the mount opened; then the files are named
@@ -468,8 +479,8 @@ fn sha256_16mib_chunks_on_s3_stay_below_512mib() {
     println!("S3BIG stage=stopped peak_rss_mib={}", resident() >> 20);
 
     // Another machine reads it back, from the objects of the S3 store only.
-    lane.machine(&b);
-    let r = reader(&store, &b);
+    let mb = lane.machine(&b);
+    let r = reader(&mb, &store, &b);
     println!("S3BIG stage=reader-open peak_rss_mib={}", resident() >> 20);
     let sha = chunk_store::hasher_by_name("sha256").unwrap().tag();
     // The reader mount serves each request from the view of its commit.
@@ -499,7 +510,7 @@ fn sha256_16mib_chunks_on_s3_stay_below_512mib() {
     }
     drop(view);
     r.stop();
-    let packs = gc::store_usage(&store).unwrap().packs;
+    let packs = gc::store_usage_in(&mb, &store).unwrap().packs;
     let rss = resident();
     println!("S3BIG peak_rss_mib={} grew_mib={} packs={packs} biggest_object_bytes={biggest}", rss >> 20, grew >> 20);
     assert!(packs >= 1);

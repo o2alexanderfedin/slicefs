@@ -83,11 +83,10 @@ pub(crate) fn recovery_line(stats: &ReplayStats, branch: &str) -> String {
 ///
 /// On a replay or commit error the file system is closed with no commit and
 /// the error is returned; the log stays for the next start. The caller reads
-/// the branch again afterwards. The journal is in the journal folder of the
-/// `App` of the bridge of Phase 42.1 (its `local_dir`).
-pub(crate) fn recover_pending_log(store: &Path, branch: &str, opts: &RecoverOpts) -> Result<Option<Recovered>, Box<dyn Error>> {
-    let app = crate::compose::current()?;
-    let (io, log) = crate::mount::open_branch_io(&app, store, branch, None, opts.hash, opts.meta_cache_size, Some(opts.zstd_level))?;
+/// the branch again afterwards. The journal is in the journal folder of
+/// `app` (its `local_dir`).
+pub(crate) fn recover_pending_log(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, branch: &str, opts: &RecoverOpts) -> Result<Option<Recovered>, Box<dyn Error>> {
+    let (io, log) = crate::mount::open_branch_io(app, store, branch, None, opts.hash, opts.meta_cache_size, Some(opts.zstd_level))?;
     let cs = Arc::clone(io.lock().unwrap().store());
     let state = crate::mount::read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log));
     let recovered = match state {

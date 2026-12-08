@@ -8,9 +8,9 @@
 //! by hand, so a new open cannot forget the lease home or set it in another
 //! folder than the journal.
 //!
-//! The functions of `crate::content` with the same names are the bridge of
-//! Phase 42.1: they give the `App` of [`crate::compose::current`] (or of
-//! [`crate::compose::current_with`] for a `LeaseSetup`) to these functions.
+//! The functions of `crate::content` with the same names are wrappers of the
+//! bridge of Phase 42.1 (module `crate::compose`) for the tests: they give the
+//! `App` of the default `Config` to these functions. Plan 08 deletes them.
 
 use std::io;
 use std::path::Path;
