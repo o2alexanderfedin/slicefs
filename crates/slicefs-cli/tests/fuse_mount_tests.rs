@@ -34,6 +34,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use slicefs_cli::filesystem::DirtyConfig;
+use slicefs_cli::mount::{MountOptions, StartArgs};
 use tempfile::TempDir;
 
 /// One mount at a time in this test binary: `run_mount` installs process-wide
@@ -103,33 +104,20 @@ fn mount(store: &Path, mp: &Path, workers: usize) -> Mounted {
     let (tx, done) = mpsc::channel();
     let (s, m) = (store.to_path_buf(), mp.to_path_buf());
     let thread = thread::spawn(move || {
-        let r = slicefs_cli::mount::run_mount(
-            &s,
-            &m,
-            false,
-            false,
-            0,
-            None,
-            None,
-            false,
-            slicefs_cli::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS,
-            0,
-            0,
-            None,
-            None,
-            DirtyConfig::default(),
-            Some(workers),
-            64 << 20,
-            None,
-            None,
-            false,
-            None,
-            None,
-            false,
-            false,
-            false,
-            None,
-        );
+        let opts = MountOptions {
+            store: s,
+            mountpoint: m,
+            start: StartArgs {
+                noatime: false,
+                commit_interval_secs: slicefs_cli::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS,
+                dirty: DirtyConfig::default(),
+                meta_cache_size: Some(64 << 20),
+                ..StartArgs::default()
+            },
+            workers: Some(workers),
+            ..MountOptions::default()
+        };
+        let r = slicefs_cli::mount::run_mount(&slicefs_cli::compose::current().unwrap(), &opts);
         let _ = tx.send(r.map_err(|e| e.to_string()));
     });
     let deadline = Instant::now() + WAIT;
