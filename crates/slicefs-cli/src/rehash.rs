@@ -92,12 +92,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chunk_store::{hasher_by_name, ChunkProfile, ObjectHasher};
+use chunk_store::{ChunkProfile, ObjectHasher};
 use metadata::commit::{read_commit, write_commit, Commit};
 use metadata::names::{Copied, RefInfo, RefKind, RefMap};
 use metadata::rehash::{rehash_roots, Mode, RehashError, RehashOptions, RootSet, Stats};
 use metadata::commit::Head;
 use metadata::store_io::{NodeReader, NodeWriter};
+use slicefs::{Hashers, HostPlaces, StoreOpener};
 use slicefs_traits::key::ObjectKey;
 
 use crate::content;
@@ -242,7 +243,7 @@ enum Dst {
 
 /// Look at `dst`: a new path (or an empty directory), the copy of `src`
 /// (unfinished or done), or something else (refused). Writes nothing.
-fn classify_dst(dst: &Path, src: &Path, node: [u8; 16], target: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>) -> Result<Dst, Error> {
+fn classify_dst(app: &impl StoreOpener, dst: &Path, src: &Path, node: [u8; 16], target: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>) -> Result<Dst, Error> {
     // An S3 store has no folder to list: its header and its data tell.
     if !crate::store_spec::StoreSpec::is_s3(dst) {
         let mut entries = match std::fs::read_dir(dst) {
@@ -254,7 +255,7 @@ fn classify_dst(dst: &Path, src: &Path, node: [u8; 16], target: &dyn ObjectHashe
             return Ok(Dst::New);
         }
     }
-    let parsed = header::read(dst).ok().flatten().and_then(|text| header::parse(dst, &text).ok());
+    let parsed = header::read_text_in(app, dst).ok().flatten().and_then(|text| header::parse(dst, &text).ok());
     // A directory with engine directories only, and no tag, no branch and no
     // segment, is what a crash leaves between the first write of the header
     // and its publish: it is new.
@@ -274,12 +275,21 @@ fn classify_dst(dst: &Path, src: &Path, node: [u8; 16], target: &dyn ObjectHashe
 }
 
 /// Run a rehash and return its report. Progress lines go to `progress`.
+///
+/// Bridge of Phase 42.1 (plan 08 deletes it): [`rehash_report_with_in`] on
+/// the `App` of the old globals.
 pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str)) -> Result<String, Error> {
+    rehash_report_with_in(&crate::compose::current()?, args, progress)
+}
+
+/// [`rehash_report_with`] with the services of `app`: both stores (the source
+/// and the copy) open through it, and the branch of this host comes from it.
+pub fn rehash_report_with_in(app: &(impl StoreOpener + HostPlaces + Hashers), args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str)) -> Result<String, Error> {
     let src = args.src;
     // Step 1: the checks. Nothing in this part writes either store.
-    content::require_store(src)?;
+    content::require_store_in(app, src)?;
     let named = match args.to {
-        Some(n) => Some(hasher_by_name(n).ok_or_else(|| content::parse_hash(n).unwrap_err())?),
+        Some(n) => Some(app.hasher_by_name(n).ok_or_else(|| content::parse_hash(n).unwrap_err())?),
         None => None,
     };
     let dst = match (args.dry_run, args.dst) {
@@ -293,14 +303,14 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     }
     let _src_lock = header::lock_read_mount(src).map_err(|e| msg_src_busy(src, &e.to_string()))?;
     // The header is read for read only: nothing here may write the source.
-    let src_header = header::check(src, Want::Read)?.header;
+    let src_header = header::check_in(app, src, Want::Read)?.header;
     // A store that this build may not write is refused too, as before: its
     // unknown flag (and the lines of its feature) would be lost in a copy.
     if let Some(h) = &src_header {
         header::decide(src, h, Want::Write)?;
     }
     let tree_salt = src_header.as_ref().and_then(header::Header::boundary_salt);
-    let src_hasher = content::write_hasher(src)?;
+    let src_hasher = crate::open::hasher_of(app, src, src_header.as_ref())?;
     let src_profile = content::profile_of(src_header.as_ref());
     let target = named.unwrap_or(src_hasher);
     let target_profile = args.profile.unwrap_or(src_profile);
@@ -312,7 +322,7 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
         )
         .into());
     }
-    if let Some(name) = branch_with_writer(src)? {
+    if let Some(name) = branch_with_writer(app, src)? {
         return Err(msg_src_busy(src, &format!("the branch {name} has a writer: a mount holds it, or a mount did not end cleanly; end the mount, or mount and unmount the store once")).into());
     }
     // Every live commit is held from here to the end of the run, and a thread
@@ -321,10 +331,10 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     // deleted there would free what the run still reads (WR-02 (b) of the
     // Phase 41 review). The refs are listed before the head is read, so the
     // head is one of the held commits.
-    let refs_src = content::ref_map(src)?;
+    let refs_src = crate::open::ref_map(app, src)?;
     let infos = list_kept(&refs_src)?;
-    let held = hold_live(src, &infos)?;
-    let state = crate::branch_read::read(src).map_err(|e| format!("failed to load the branch: {e}"))?;
+    let held = hold_live(app, src, &infos)?;
+    let state = crate::branch_read::read_branch(src, &app.branch()?).map_err(|e| format!("failed to load the branch: {e}"))?;
     if state.pending > 0 {
         return Err(msg_src_busy(src, "the write log has requests that no commit has; mount and unmount the store once").into());
     }
@@ -334,7 +344,7 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     }
     // Every ref target is read and decoded here, before any write: a ref
     // that names a missing or damaged commit refuses the run.
-    let cs_src = content::open_read_only(src)?;
+    let cs_src = crate::open::open_read_only(app, src)?;
     let old = collect_old(&cs_src, &infos, &head)?;
     progress("rehash: checks passed");
 
@@ -344,7 +354,7 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     }
     let dst = dst.expect("a real run has a dst");
     let node = src_header.as_ref().and_then(header::Header::node).ok_or("the store header has no node line")?;
-    let kind = classify_dst(dst, src, node, target, target_profile, tree_salt)?;
+    let kind = classify_dst(app, dst, src, node, target, target_profile, tree_salt)?;
     hook(args, Step::Checked)?;
     if let Dst::Done = kind {
         return Ok(format!(
@@ -371,14 +381,29 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     // Steps 3 to 6. An error that is not a test-hook stop (a crash leaves
     // its files) removes the temp files of the run, best effort: the error
     // of the run is the one returned.
-    let r = copy_and_switch(args, dst, target, target_profile, &cs_src, &old, &head, &state.note, &refs_src, &infos, tree_salt, progress);
+    let r = copy_and_switch(app, args, dst, target, target_profile, &cs_src, &old, &head, &state.note, &refs_src, &infos, tree_salt, progress);
     if let Err(e) = &r
         && !e.is::<HookStop>()
         && !e.is::<DstBusy>()
     {
-        let _ = content::remove_rehash_tmp(dst);
+        let _ = remove_tmp(app, dst);
     }
     r
+}
+
+/// The folder of the temp files of a rehash into `dst`, in the journal folder
+/// of `app` for that store ([`content::rehash_tmp_dir`]).
+fn tmp_dir(app: &impl HostPlaces, dst: &Path) -> std::io::Result<std::path::PathBuf> {
+    let at = crate::store_spec::StoreSpec::parse(dst).map_err(std::io::Error::other)?.location();
+    Ok(content::rehash_tmp_dir_in(dst, &app.journal_dir(&at, None)))
+}
+
+/// Removes [`tmp_dir`] with all its files; no such folder is no error.
+fn remove_tmp(app: &impl HostPlaces, dst: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(tmp_dir(app, dst)?) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// A held front of the commit of each kept ref of `src` (the branches, the tags
@@ -386,7 +411,7 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
 /// commit while its front lives, on this and on every other machine (the hold
 /// is a lease record of the store), and a thread renews the hold. A ref that
 /// moved since the listing refuses the run.
-fn hold_live(src: &Path, infos: &[RefInfo]) -> Result<Vec<crate::scrub::Front>, Error> {
+fn hold_live(app: &(impl StoreOpener + Hashers), src: &Path, infos: &[RefInfo]) -> Result<Vec<crate::scrub::Front>, Error> {
     infos
         .iter()
         .map(|e| {
@@ -394,7 +419,7 @@ fn hold_live(src: &Path, infos: &[RefInfo]) -> Result<Vec<crate::scrub::Front>, 
                 RefKind::Branch | RefKind::Temp => crate::scrub::Open::Branch(e.engine_name.clone()),
                 RefKind::Tag | RefKind::Pin => crate::scrub::Open::Tag(e.engine_name.clone()),
             };
-            let front = crate::scrub::open_front(src, &open, true).map_err(|err| format!("rehash refused: ref {} cannot be held: {err}", e.id))?;
+            let front = crate::scrub::open_front(app, src, &open, true).map_err(|err| format!("rehash refused: ref {} cannot be held: {err}", e.id))?;
             if front.commit_key() != e.commit_key() {
                 return Err(format!("rehash stopped: the ref {} of {} moved while the run started; run the command again", e.id, src.display()).into());
             }
@@ -532,8 +557,8 @@ const KEPT: [RefKind; 3] = [RefKind::Branch, RefKind::Tag, RefKind::Pin];
 /// and the commit object of a ref.
 /// The name of a branch of `src` that has a writer (a lease), or `None`. A
 /// temporary branch counts: a mount that runs holds one.
-fn branch_with_writer(src: &Path) -> Result<Option<String>, Error> {
-    let refs = content::ref_map(src)?;
+fn branch_with_writer(app: &(impl StoreOpener + HostPlaces + Hashers), src: &Path) -> Result<Option<String>, Error> {
+    let refs = crate::open::ref_map(app, src)?;
     let branches = refs.list(&[RefKind::Branch, RefKind::Temp])?;
     Ok(branches.iter().find(|info| refs.is_leased(info)).map(|info| crate::roots::printable(info.props.name.as_deref().unwrap_or(&info.engine_name))))
 }
@@ -563,8 +588,8 @@ fn changed_refs(before: &[RefInfo], after: &[RefInfo]) -> Vec<String> {
 /// A name that is in the copy with another commit or other properties refuses
 /// the run, and so does a kept ref in the copy that the source does not have:
 /// the directory is not a copy of this source.
-fn copy_refs(args: &RehashArgs<'_>, dst: &Path, host: &str, infos: &[RefInfo], commit_map: &HashMap<ObjectKey, ObjectKey>) -> Result<u64, Error> {
-    let refs_dst = content::copy_ref_map(dst)?;
+fn copy_refs(app: &(impl StoreOpener + Hashers), args: &RehashArgs<'_>, dst: &Path, host: &str, infos: &[RefInfo], commit_map: &HashMap<ObjectKey, ObjectKey>) -> Result<u64, Error> {
+    let refs_dst = crate::open::copy_ref_map(app, dst)?;
     let copier = refs_dst.copier(host)?;
     let mut done = 0u64;
     let r = (|| -> Result<(), Error> {
@@ -618,6 +643,7 @@ fn before_switch(dst: &Path, e: impl std::fmt::Display) -> String {
 /// Steps 3 to 6 of a real run.
 #[allow(clippy::too_many_arguments, reason = "the steps of one run share this state; a struct would only rename it")]
 fn copy_and_switch(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
     args: &RehashArgs<'_>,
     dst: &Path,
     target: &'static dyn ObjectHasher,
@@ -636,14 +662,14 @@ fn copy_and_switch(
     // `--local-dir` the copy has a folder of its own there, as each store has
     // (`store_spec::store_home_in`), so its journal never meets the journal of
     // the source, which has the same branch name.
-    let branch = crate::host::selected_branch()?;
-    let (cs_dst, log) = match content::open_copy_target(dst, &branch, None) {
+    let branch = app.branch()?;
+    let (cs_dst, log) = match crate::open::open_copy_target(app, dst, &branch, None) {
         Ok(opened) => opened,
         Err(e) if e.to_string() == crate::lease::busy_text(&branch) => return Err(Box::new(DstBusy(e.to_string()))),
         Err(e) => return Err(e.into()),
     };
-    let before = gc::store_usage(args.src)?;
-    let map_dir = content::rehash_tmp_dir(dst);
+    let before = gc::store_usage_in(app, args.src)?;
+    let map_dir = tmp_dir(app, dst)?;
     let mut on_stats = |s: &Stats| progress(&copy_line(s));
     let opts = RehashOptions {
         target,
@@ -697,8 +723,8 @@ fn copy_and_switch(
     // The other refs: each is made in the copy with its engine name and its
     // note as they are, at the new commit of its old commit. They take the
     // packs of the commit of the switch, which holds every copied object.
-    let host = crate::host::selected_branch()?;
-    let refs_done = copy_refs(args, dst, &host, infos, &commit_map)?;
+    let host = app.branch()?;
+    let refs_done = copy_refs(app, args, dst, &host, infos, &commit_map)?;
     progress(&format!("rehash: refs: {refs_done} more refs copied"));
     hook(args, Step::Refs)?;
     // The source can change while the copy runs: a ref command takes no store
@@ -718,14 +744,14 @@ fn copy_and_switch(
     // Step 5: the done marker, last.
     header::write_done(&cs_dst)?;
     progress("rehash: copy done");
-    content::remove_rehash_tmp(dst)?;
+    remove_tmp(app, dst)?;
     hook(args, Step::Done)?;
 
     // Step 6: close and report.
     drop(log);
     cs_dst.close()?;
     drop(cs_dst);
-    let after = gc::store_usage(dst)?;
+    let after = gc::store_usage_in(app, dst)?;
     let name = target.name();
     let lines = [
         format!("Rehash to {name}, chunk profile {profile}: {} roots ({} refs), copied into {}.", stats.roots_total, infos.len(), dst.display()),
@@ -783,9 +809,28 @@ fn dry_run(
 }
 
 /// `slicefs rehash`: progress lines on stderr, the report on stdout.
+///
+/// Bridge of Phase 42.1 (plan 08 deletes it): [`run_rehash_in`] on the `App`
+/// of the old globals.
 pub fn run_rehash(src: &Path, dst: Option<&Path>, to: Option<&str>, profile: Option<ChunkProfile>, dry_run: bool) -> Result<(), Error> {
+    run_rehash_in(&crate::compose::current()?, src, dst, to, profile, dry_run)
+}
+
+/// [`run_rehash`] with the services of `app`.
+///
+/// # Errors
+///
+/// The checks refuse the run, or a step of the copy fails.
+pub fn run_rehash_in(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
+    src: &Path,
+    dst: Option<&Path>,
+    to: Option<&str>,
+    profile: Option<ChunkProfile>,
+    dry_run: bool,
+) -> Result<(), Error> {
     let args = RehashArgs { profile, ..RehashArgs::new(src, dst, to, dry_run) };
-    let report = rehash_report_with(&args, &mut |l| eprintln!("{l}"))?;
+    let report = rehash_report_with_in(app, &args, &mut |l| eprintln!("{l}"))?;
     println!("{report}");
     Ok(())
 }

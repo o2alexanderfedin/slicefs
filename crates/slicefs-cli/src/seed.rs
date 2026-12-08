@@ -15,6 +15,7 @@ use crate::content::{self, Content};
 use chunk_store::ChunkProfile;
 use metadata::names::RefId;
 use metadata::store::{DictMetadataStore, RefsInit};
+use slicefs::{Hashers, HostPlaces, OpenMode, StoreOpener};
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::{InodeMeta, InodeId, MetadataStore};
 
@@ -74,7 +75,24 @@ pub fn run_seed_with_salt(
 /// header lines that a new store gets after its own lines (for the scripts that
 /// test unknown feature flags). The whole header is parsed before anything is
 /// written, so a bad line makes no store. An existing store ignores them.
+///
+/// Bridge of Phase 42.1 (plan 08 deletes it): [`run_seed_full_in`] on the
+/// `App` of the old globals.
 pub fn run_seed_full(
+    store_path: &Path,
+    source_dir: &Path,
+    hash: Option<&str>,
+    profile: Option<ChunkProfile>,
+    salt: Option<content::SaltOpt>,
+    lines: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_seed_full_in(&crate::compose::current()?, store_path, source_dir, hash, profile, salt, lines)
+}
+
+/// [`run_seed_full`] with the services of `app`: the opens of the store and
+/// the branch of this host come from it.
+pub fn run_seed_full_in(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
     source_dir: &Path,
     hash: Option<&str>,
@@ -103,9 +121,9 @@ pub fn run_seed_full(
     // then a header that this build may not write (M1, M5, M6w), then a store
     // whose `segments/` holds a segment is refused (M20). A store that has the
     // header and no segment is a seed that a crash stopped: it goes on.
-    if crate::header::read(store_path)?.is_some() && has_branch(store_path)? {
+    if crate::header::read_text_in(app, store_path)?.is_some() && has_branch(app, store_path)? {
         content::check_seed_options(store_path, profile, salt)?;
-        crate::header::check(store_path, crate::header::Want::Write)?;
+        crate::header::check_in(app, store_path, crate::header::Want::Write)?;
         return Err(msg_store_has_data(store_path).into());
     }
     // Then the store header: a new store gets it durably, as the tag
@@ -119,7 +137,9 @@ pub fn run_seed_full(
 
     // The node ID of the header. The flags of the header are not decided
     // here: the lines of `--format-line` are the caller's own.
-    let node_id = crate::header::read_parsed(store_path)?
+    let node_id = crate::header::read_text_in(app, store_path)?
+        .map(|text| crate::header::parse(store_path, &text))
+        .transpose()?
         .and_then(|h| h.node())
         .ok_or("the store header has no node line")?;
 
@@ -127,13 +147,13 @@ pub fn run_seed_full(
     // is taken here, and the first commit goes to this branch. It is an engine
     // branch of that name, and its properties are written once, into the note
     // of its commits: a new ref ID, the kind branch, the name, the time.
-    let branch = crate::host::selected_branch()?;
+    let branch = app.branch()?;
     crate::roots::check_name(&branch)?;
     let now = crate::roots::Now::read();
     let mut props = metadata::names::Props::new(RefId::new_v7(now.ms, content::random_bytes::<10>()?), metadata::names::RefKind::Branch, now.secs);
     props.name = Some(branch.clone());
     let note = props.encode()?;
-    let (node_io, log) = content::store_io_on_branch_unchecked(store_path, &branch, None)?;
+    let (node_io, log) = crate::open::store_io_on_branch_unchecked(app, store_path, &branch, None)?;
     let io = Arc::new(Mutex::new(node_io));
     let meta_store = DictMetadataStore::new(io.clone());
     meta_store.attach_refs(RefsInit { node_id, head: None, note: note.clone() });
@@ -168,9 +188,10 @@ pub fn run_seed_full(
 /// True when the store has a branch: one or more of its branches has a record.
 /// A header with no branch is a seed that a crash stopped (see
 /// `header::has_data`), and the same seed goes on.
-fn has_branch(store: &Path) -> std::io::Result<bool> {
+fn has_branch(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool> {
     if crate::store_spec::StoreSpec::is_s3(store) {
-        let engine = crate::store_spec::engine_store(store)?;
+        let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
+        let engine = crate::store_spec::open_store_in(app, &spec, &OpenMode::bare())?;
         return Ok(!engine.list_branches("", None, 1).map_err(|e| std::io::Error::other(chunk_store::engine::map_err(e)))?.is_empty());
     }
     match std::fs::read_dir(store.join("branch")) {

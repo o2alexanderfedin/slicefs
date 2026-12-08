@@ -88,6 +88,7 @@ use metadata::commit::read_commit;
 use metadata::scrub_walk::{scrub_commit, Finding, Problem};
 use metadata::names::{RefInfo, RefKind};
 use metadata::store::DictMetadataStore;
+use slicefs::{Hashers, HostPlaces, StoreOpener};
 use metadata::store_io::{to_id, NodeRead, StoreIo};
 use serde::Serialize;
 use slicefs_traits::key::ObjectKey;
@@ -442,19 +443,34 @@ fn warn(msg: &str, json: bool) {
 /// Every check of scrub, with no output on stdout (the warning of a
 /// mounted store goes to stderr; `json` picks its form). `Err` only when
 /// scrub cannot run: damage is in the report.
+///
+/// Bridge of Phase 42.1 (plan 08 deletes it): [`scrub_in`] on the `App` of
+/// the old globals.
 pub fn scrub(store_path: &Path, json: bool) -> Result<ScrubReport, Box<dyn std::error::Error>> {
-    scrub_with(store_path, json, CAPS, &mut || {})
+    scrub_in(&crate::compose::current()?, store_path, json)
+}
+
+/// [`scrub`] with the services of `app`: the opens of the store and the branch
+/// of this host come from it.
+pub fn scrub_in(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, json: bool) -> Result<ScrubReport, Box<dyn std::error::Error>> {
+    scrub_with(app, store_path, json, CAPS, &mut || {})
 }
 
 /// [`scrub`] with `after_head` called once the head of the branch is read (a
 /// test commits and runs a collector round there).
 #[doc(hidden)]
 pub fn scrub_after_head(store_path: &Path, json: bool, after_head: &mut dyn FnMut()) -> Result<ScrubReport, Box<dyn std::error::Error>> {
-    scrub_with(store_path, json, CAPS, after_head)
+    scrub_with(&crate::compose::current()?, store_path, json, CAPS, after_head)
 }
 
 /// [`scrub`] with the caps `caps`.
-fn scrub_with(store_path: &Path, json: bool, caps: Caps, after_head: &mut dyn FnMut()) -> Result<ScrubReport, Box<dyn std::error::Error>> {
+fn scrub_with(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
+    store_path: &Path,
+    json: bool,
+    caps: Caps,
+    after_head: &mut dyn FnMut(),
+) -> Result<ScrubReport, Box<dyn std::error::Error>> {
     // Reject legacy format.
     if store_path.join("dictionary.bin").exists() {
         return Err(format!(
@@ -462,19 +478,19 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps, after_head: &mut dyn Fn
             store_path.display()
         ).into());
     }
-    crate::content::require_store(store_path)?;
+    crate::content::require_store_in(app, store_path)?;
 
-    let opened = crate::header::check(store_path, crate::header::Want::Read)?;
+    let opened = crate::header::check_in(app, store_path, crate::header::Want::Read)?;
     // A store that this release can only read takes no hold: it writes no
     // lease record.
     let hold = opened.access.is_read_write();
-    let branch = crate::host::selected_branch()?;
+    let branch = app.branch()?;
 
     // The head of the branch, through a front that holds it while scrub runs:
     // a commit of the branch and a collector round, on this or another
     // machine, do not free what it reads. A head that did not load whole means
     // scrub cannot run.
-    let mut live = match open_front(store_path, &Open::Branch(branch.clone()), hold) {
+    let mut live = match open_front(app, store_path, &Open::Branch(branch.clone()), hold) {
         Ok(f) => Some(f),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("failed to load the branch: {e}").into()),
@@ -492,7 +508,7 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps, after_head: &mut dyn Fn
     // The refs, and the commits that the verify pass walks: the head of the
     // branch first (`live`), then each ref. A commit that several refs name is
     // walked once, and the report names all of those refs.
-    let refs = crate::content::ref_map(store_path)?;
+    let refs = crate::open::ref_map(app, store_path)?;
     let infos = refs.list_all().map_err(|e| format!("failed to list the refs: {e}"))?;
     // The writers (the leases of the branches), and a read-only mount (it holds
     // the shared store lock): the store is mounted. Each writer is a warning.
@@ -529,7 +545,7 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps, after_head: &mut dyn Fn
     // reports it.
     let mut tree_of: std::collections::HashMap<ObjectKey, (ObjectKey, Option<String>)> = std::collections::HashMap::new();
     for c in commits.iter().skip(usize::from(head.is_some())) {
-        let Ok(mut f) = open_front(store_path, &c.open, hold) else { continue };
+        let Ok(mut f) = open_front(app, store_path, &c.open, hold) else { continue };
         if let Ok(tree) = f.tree() {
             let read = f.io.get_object(&tree).map(drop).map_err(|e| e.to_string());
             tree_of.insert(c.commit, (tree, read.err()));
@@ -596,7 +612,7 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps, after_head: &mut dyn Fn
             let (cs, tree, _front) = match (label, live.as_ref()) {
                 (RootLabel::Live, Some(f)) => (f.cs(), *root, None),
                 _ => {
-                    let Ok(mut f) = open_front(store_path, open, hold) else { continue };
+                    let Ok(mut f) = open_front(app, store_path, open, hold) else { continue };
                     // A branch can have moved on: its tree now is walked.
                     let Ok(tree) = f.tree() else { continue };
                     (f.cs(), tree, Some(f))
@@ -693,14 +709,15 @@ impl Front {
     }
 }
 
-/// [`Front`] of `open`. A ref that is not there is `NotFound`.
-pub(crate) fn open_front(store: &Path, open: &Open, hold: bool) -> std::io::Result<Front> {
+/// [`Front`] of `open`, opened through the factory of `app`. A ref that is not
+/// there is `NotFound`.
+pub(crate) fn open_front(app: &(impl StoreOpener + Hashers), store: &Path, open: &Open, hold: bool) -> std::io::Result<Front> {
     let (name, branch) = match open {
         Open::Branch(n) => (n.as_str(), true),
         Open::Tag(n) => (n.as_str(), false),
     };
     let lease = crate::lease::LeaseSetup::default();
-    let (io, commit) = crate::content::store_io_read_ref(store, name, branch, hold, &lease)?;
+    let (io, commit) = crate::open::store_io_read_ref(app, store, name, branch, hold, &lease)?;
     let renew = hold.then(|| crate::lease::RenewThread::start_hold(Arc::clone(io.store()), name.to_owned(), Arc::clone(&lease.sink)));
     Ok(Front { _renew: renew, io, commit })
 }
@@ -749,8 +766,20 @@ fn problem_of(e: &storage_engine::Error) -> Problem {
 /// Returns `Ok(())` if the report is clean, an `Err` of type
 /// [`DamageFound`] if it is not (exit status 1 in main.rs), and any other
 /// `Err` if scrub could not run (exit status 2).
+///
+/// Bridge of Phase 42.1 (plan 08 deletes it): [`run_scrub_in`] on the `App`
+/// of the old globals.
 pub fn run_scrub(store_path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let report = scrub(store_path, json)?;
+    run_scrub_in(&crate::compose::current()?, store_path, json)
+}
+
+/// [`run_scrub`] with the services of `app`.
+///
+/// # Errors
+///
+/// See [`run_scrub`].
+pub fn run_scrub_in(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let report = scrub_in(app, store_path, json)?;
     if json {
         let output = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("JSON serialization error: {}", e))?;
@@ -1402,7 +1431,7 @@ mod tests {
         });
         let id = last_object(store, &key);
         damage(store, &id);
-        let report = scrub_with(store, true, CAPS, &mut || {}).unwrap();
+        let report = scrub_with(&crate::compose::current().unwrap(), store, true, CAPS, &mut || {}).unwrap();
         assert_eq!(report.bad_objects, 1, "{report:?}");
         let d = entry_of(&report, &id);
         assert_eq!(d.files, vec![live("/x"), live("/y")], "{report:?}");
@@ -1436,7 +1465,7 @@ mod tests {
         let id = last_object(store, &spilled[0].1);
         assert_ne!(id, to_id(&spilled[0].1), "a chunk of the value");
         damage(store, &id);
-        let report = scrub_with(store, true, CAPS, &mut || {}).unwrap();
+        let report = scrub_with(&crate::compose::current().unwrap(), store, true, CAPS, &mut || {}).unwrap();
         assert_eq!(report.bad_objects, 1, "{report:?}");
         let d = entry_of(&report, &id);
         let want = FileUse { xattr: Some("user.big".to_string()), ..live("/f") };
@@ -1462,7 +1491,7 @@ mod tests {
         let chunk = last_object(store, &key_b);
         damage(store, &manifest);
         damage(store, &chunk);
-        let report = scrub_with(store, true, CAPS, &mut || {}).unwrap();
+        let report = scrub_with(&crate::compose::current().unwrap(), store, true, CAPS, &mut || {}).unwrap();
         assert_eq!(report.bad_objects, 2, "{report:?}");
         assert_eq!(entry_of(&report, &manifest).files, vec![live("/a")], "{report:?}");
         assert_eq!(entry_of(&report, &chunk).files, vec![live("/b")], "{report:?}");
@@ -1486,7 +1515,7 @@ mod tests {
         // in a small store it is one node.
         let dir_root = to_id(nodes.last().unwrap());
         damage(store, &dir_root);
-        let report = scrub_with(store, true, CAPS, &mut || {}).unwrap();
+        let report = scrub_with(&crate::compose::current().unwrap(), store, true, CAPS, &mut || {}).unwrap();
         assert!(!report.is_clean(), "{report:?}");
         assert_eq!(report.status, "damaged");
         assert!(!report.errors.is_empty(), "{report:?}");
@@ -1519,10 +1548,10 @@ mod tests {
         let (cs, root, meta) = live_meta(store);
         drop((meta, cs));
         damage(store, &to_id(&root));
-        let report = scrub_with(store, true, CAPS, &mut || {}).unwrap();
+        let report = scrub_with(&crate::compose::current().unwrap(), store, true, CAPS, &mut || {}).unwrap();
         let n = report.errors.len();
         assert!(n >= 2, "{report:?}");
-        let cut = scrub_with(store, true, Caps { errors: 1, ..CAPS }, &mut || {}).unwrap();
+        let cut = scrub_with(&crate::compose::current().unwrap(), store, true, Caps { errors: 1, ..CAPS }, &mut || {}).unwrap();
         assert_eq!(cut.errors.len(), 2, "{cut:?}");
         assert_eq!(cut.errors[0], report.errors[0]);
         assert_eq!(cut.errors[1], format!("({} more error(s) not listed)", n - 1));
@@ -1542,21 +1571,21 @@ mod tests {
         for k in &keys[..3] {
             damage(store, &last_object(store, k));
         }
-        let report = scrub_with(store, true, Caps { bad: 2, ..CAPS }, &mut || {}).unwrap();
+        let report = scrub_with(&crate::compose::current().unwrap(), store, true, Caps { bad: 2, ..CAPS }, &mut || {}).unwrap();
         assert_eq!(report.bad_objects, 3, "{report:?}");
         assert_eq!(report.damaged.len(), 2, "{report:?}");
         assert!(report.damaged_truncated);
 
         let shared = last_object(store, &keys[3]);
         damage(store, &shared);
-        let report = scrub_with(store, true, Caps { paths: 1, ..CAPS }, &mut || {}).unwrap();
+        let report = scrub_with(&crate::compose::current().unwrap(), store, true, Caps { paths: 1, ..CAPS }, &mut || {}).unwrap();
         assert_eq!(report.bad_objects, 4, "{report:?}");
         let recorded: usize = report.damaged.iter().map(|d| d.files.len()).sum();
         assert_eq!(recorded, 1, "{report:?}");
         let d = entry_of(&report, &shared);
         assert_eq!(d.files_total, 2, "{report:?}");
         assert!(report.damaged_truncated);
-        let full = scrub_with(store, true, CAPS, &mut || {}).unwrap();
+        let full = scrub_with(&crate::compose::current().unwrap(), store, true, CAPS, &mut || {}).unwrap();
         assert_eq!(entry_of(&full, &shared).files, vec![live("/s1"), live("/s2")]);
         assert!(!full.damaged_truncated);
     }
@@ -1586,7 +1615,7 @@ mod tests {
             .map(|n| live(&format!("/d/{n}")))
             .collect();
         for batch in [3, DIR_BATCH] {
-            let report = scrub_with(store, true, Caps { dir_batch: batch, ..CAPS }, &mut || {}).unwrap();
+            let report = scrub_with(&crate::compose::current().unwrap(), store, true, Caps { dir_batch: batch, ..CAPS }, &mut || {}).unwrap();
             let d = entry_of(&report, &id);
             assert_eq!(d.files, want, "batch {batch}: {report:?}");
             assert_eq!(d.files_total, 11);
@@ -1613,14 +1642,14 @@ mod tests {
         });
         let id = last_object(store, &key);
         damage(store, &id);
-        let report = scrub_with(store, true, Caps { depth: 2, ..CAPS }, &mut || {}).unwrap();
+        let report = scrub_with(&crate::compose::current().unwrap(), store, true, Caps { depth: 2, ..CAPS }, &mut || {}).unwrap();
         assert_eq!(entry_of(&report, &id).files, vec![live("/top")], "{report:?}");
         let metas = meta_entries(&report);
         let paths: Vec<&FileUse> = metas.iter().flat_map(|d| &d.files).collect();
         let incomplete = |p: &str| FileUse { incomplete: true, ..live(p) };
         assert_eq!(paths, vec![&incomplete("/d1/d2/d3"), &incomplete("/d1/up")], "{report:?}");
         // With the real cap only the loop stops the walk.
-        let report = scrub_with(store, true, CAPS, &mut || {}).unwrap();
+        let report = scrub_with(&crate::compose::current().unwrap(), store, true, CAPS, &mut || {}).unwrap();
         assert_eq!(entry_of(&report, &id).files, vec![live("/d1/d2/d3/deep"), live("/top")], "{report:?}");
         let metas = meta_entries(&report);
         assert_eq!(metas.len(), 1, "{report:?}");
@@ -1665,14 +1694,14 @@ mod tests {
         let id = last_object(store, &key);
         damage(store, &id);
 
-        let report = scrub_with(store, true, Caps { paths: 1, ..CAPS }, &mut || {}).unwrap();
+        let report = scrub_with(&crate::compose::current().unwrap(), store, true, Caps { paths: 1, ..CAPS }, &mut || {}).unwrap();
         let d = entry_of(&report, &id);
         assert_eq!(d.files, vec![live("/a")], "{report:?}");
         assert_eq!(d.files_total, 1, "the tag tree is not walked: {report:?}");
         assert!(report.damaged_truncated, "{report:?}");
         assert_eq!(report.roots_verified, 2, "{report:?}");
 
-        let full = scrub_with(store, true, CAPS, &mut || {}).unwrap();
+        let full = scrub_with(&crate::compose::current().unwrap(), store, true, CAPS, &mut || {}).unwrap();
         let infos = crate::content::ref_map(store).unwrap().list_all().unwrap();
         let (_, short) = infos.iter().zip(metadata::names::short_prefix_lens(&infos)).find(|(e, _)| e.id == tag).unwrap();
         let in_tag = FileUse { root: "ref", ref_id: Some(tag.to_string()), label: format!("ref {}", &tag.hex()[..short]), ..live("/b") };
@@ -1693,7 +1722,7 @@ mod tests {
         let commit = crate::content::ref_map(store).unwrap().resolve(&tag.to_string(), |_| true).unwrap().commit_key();
         damage(store, &to_id(&commit));
 
-        let report = scrub_with(store, true, CAPS, &mut || {}).unwrap();
+        let report = scrub_with(&crate::compose::current().unwrap(), store, true, CAPS, &mut || {}).unwrap();
         assert_eq!(report.roots_verified, 1, "{report:?}");
         assert!(report.bad_objects >= 1, "{report:?}");
         assert!(entry_of(&report, &to_id(&commit)).files.is_empty(), "{report:?}");

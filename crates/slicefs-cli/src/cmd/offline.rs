@@ -14,7 +14,7 @@ use super::fail;
 pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
     match command {
         Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line } => {
-            if let Err(e) = seed::run_seed_full(&store, &source_dir, hash.as_deref(), chunk_profile, boundary_salt, &format_line) {
+            if let Err(e) = seed::run_seed_full_in(app, &store, &source_dir, hash.as_deref(), chunk_profile, boundary_salt, &format_line) {
                 fail(json, "seed", &e, 1);
             }
         }
@@ -28,7 +28,7 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
             }
         }
         Cmd::Rehash { to, chunk_profile, dry_run, src, dst } => {
-            if let Err(e) = rehash::run_rehash(&src, dst.as_deref(), to.as_deref(), chunk_profile, dry_run) {
+            if let Err(e) = rehash::run_rehash_in(app, &src, dst.as_deref(), to.as_deref(), chunk_profile, dry_run) {
                 fail(json, "rehash", &e, 1);
             }
         }
@@ -38,7 +38,7 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
             }
         }
         Cmd::Scrub { store } => {
-            if let Err(e) = scrub::run_scrub(&store, json) {
+            if let Err(e) = scrub::run_scrub_in(app, &store, json) {
                 // 1: damage found; 2: scrub could not run (no store, a
                 // refused store or header, segments that do not load, a
                 // temp file error of a sorter).
