@@ -11,6 +11,9 @@ use storage::{SharedPacks, Values};
 
 use crate::location::{self, Location};
 
+/// The steps that only a store in a directory has (functions of the directory
+/// backend; no trait method).
+pub mod dir;
 #[cfg(feature = "s3")]
 pub mod s3;
 #[cfg(feature = "s3")]
