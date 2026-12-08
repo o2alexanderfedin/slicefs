@@ -4,8 +4,8 @@ milestone: v2.5
 milestone_name: Storage backends
 current_phase: "43"
 current_phase_name: "Cleanup, docs and close-out"
-status: planning
-stopped_at: Phase 42.1 complete, next is Phase 43 (Cleanup, docs and close-out)
+status: ready_to_execute
+stopped_at: Phase 43 planned (9 plans, 7 waves); next is executing 43-01
 last_updated: "2026-12-08T18:29:24.000Z"
 last_activity: 2026-12-08
 last_activity_desc: Phase 42.1 complete (42.1-VERIFICATION.md passed 7/7, DI-01 to DI-07, after gap-closure plan 42.1-10); next is Phase 43
@@ -30,8 +30,8 @@ See: .planning/PROJECT.md (updated 2026-12-02)
 ## Current Position
 
 Phase: 43 — Cleanup, docs and close-out
-Plan: not planned yet (0 of TBD)
-Status: Ready to plan
+Plan: 0 of 9 (planned 2026-12-08; plan checker passed)
+Status: Ready to execute
 Last activity: 2026-12-08 — Phase 42.1 complete (42.1-VERIFICATION.md passed 7/7 at develop 5baec307; 10 of 10 plans, PRs #367 #369 #370 #371 #372 #373 #374 #375 #377 #379). The first verification found one gap (DI-06: the mount took `&App`); plan 42.1-10 (PR #379) closed it. Next is Phase 43
 
 Follow-ups from Phase 42.1 (not gaps; see 42.1-VERIFICATION.md): issue #376 (one test fails only in coverage mode), issue #332 (timed lease tests fail under load), `scripts/storage-inventory.sh` exit 1 (stale names), `scripts/docs-check.py summary` fails on the 42.1-09 and 42.1-10 SUMMARYs (no `## af:plain` table; CI does not run it), and the Docker test run can stall while rustup downloads toolchain 1.85 for the vendored `fuser` tests.
