@@ -1,10 +1,10 @@
 //! `slicefs mount` and `slicefs unmount`.
 
 use slicefs::{App, Config, HostConfig, MountConfig};
-use slicefs_cli::cli::Cmd;
-use slicefs_cli::lease::LeaseSetup;
-use slicefs_cli::mount::{MountOptions, StartArgs};
-use slicefs_cli::{mount, unmount};
+use crate::cli::Cmd;
+use crate::lease::LeaseSetup;
+use crate::mount::{MountOptions, StartArgs};
+use crate::{mount, unmount};
 
 use super::fail;
 
@@ -30,7 +30,7 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
 
 /// The options of `run_mount` for the mount command `command`: each flag goes
 /// into its field. The branch and the journal folder of `host` go into
-/// [`slicefs_cli::mount::StartArgs`] (`mount_target::resolve` compares
+/// [`crate::mount::StartArgs`] (`mount_target::resolve` compares
 /// `--root` with the branch). `json` is the global `--json`. Another command
 /// gives the default options.
 pub fn options(command: Cmd, host: &HostConfig, json: bool) -> MountOptions {
@@ -109,7 +109,7 @@ pub fn with_config(command: Cmd, c: &MountConfig) -> Cmd {
 mod tests {
     use super::*;
     use clap::Parser;
-    use slicefs_cli::cli::Cli;
+    use crate::cli::Cli;
 
     fn mount_cmd(extra: &[&str]) -> Cmd {
         let args: Vec<&str> = ["slicefs", "mount", "/mnt", "--store", "/s"].into_iter().chain(extra.iter().copied()).collect();

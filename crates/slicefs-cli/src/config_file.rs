@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use clap::ArgMatches;
 use clap::parser::ValueSource;
 use slicefs::{Config, ConfigBuilder};
-use slicefs_cli::cli::{Cli, parse_secs, parse_secs_nonzero, parse_wal_strategy, parse_workers};
-use slicefs_cli::content::{parse_compression, parse_dirty_bytes, parse_meta_cache_bytes};
+use crate::cli::{Cli, parse_secs, parse_secs_nonzero, parse_wal_strategy, parse_workers};
+use crate::content::{parse_compression, parse_dirty_bytes, parse_meta_cache_bytes};
 
 /// One configuration key.
 pub struct Key {

@@ -7,8 +7,8 @@
 use std::error::Error;
 
 use slicefs::App;
-use slicefs_cli::cli::{Cmd, PinCmd, RootCmd};
-use slicefs_cli::{pins, roots};
+use crate::cli::{Cmd, PinCmd, RootCmd};
+use crate::{pins, roots};
 
 use super::fail;
 
