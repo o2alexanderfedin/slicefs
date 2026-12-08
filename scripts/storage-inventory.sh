@@ -6,9 +6,10 @@
 # benchmarks/, gives each prod hit one class with a reason, and lists the
 # call sites of the fault switches of impl MemShared.
 #
-# Usage: scripts/storage-inventory.sh [--gate]
+# Usage: scripts/storage-inventory.sh [--gate | --self-test]
 #   (no argument)  print the inventory; exit 1 on an unclassified prod hit
 #   --gate         the same, and exit 1 also while a prod hit is store-path
+#   --self-test    run the cases of the script on small fixture trees
 # The script can run from any directory. It prints repo-relative paths only.
 # It needs bash, awk (BSD awk or mawk), grep, find and sort. It does not need
 # cargo or rg.
@@ -44,18 +45,24 @@
 # is missing or awk fails. With --gate, also 1 while a prod hit is store-path.
 # 2 on a usage error.
 
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.." || exit 2
 export LC_ALL=C
 
 TAB=$(printf '\t')
 
 GATE=0
+# --fixture is internal: only --self-test sets it. A fixture tree has no
+# mem_shared.rs and no D8 names, so it turns those two checks off.
 CHECKS=1
+MODE=run
 for arg in "$@"; do
   case "$arg" in
     --gate) GATE=1 ;;
+    --self-test) MODE=self-test ;;
+    --fixture) CHECKS=0 ;;
     *)
-      echo "usage: storage-inventory.sh [--gate]" >&2
+      echo "usage: storage-inventory.sh [--gate | --self-test]" >&2
       exit 2
       ;;
   esac
@@ -141,6 +148,104 @@ crates/slicefs/src/rehash[.]rs@rehash_report_with@canonicalize|create_dir_all[(]
 crates/slicefs/src/mount[.]rs|crates/slicefs/src/stats[.]rs|crates/slicefs/src/scrub[.]rs@*@dictionary[.]bin@store-path@a probe of the pre-v2 format (43-04)
 crates/slicefs/src/filesystem[.]rs@dir_space@*@store-path@the free space of the store dir (43-04)
 RULES_END
+
+# The cases of --self-test. Each case writes fixtures into a fresh tree that
+# holds a copy of this script, runs the copy and checks the exit codes and
+# the classes.
+self_test() {
+  local t fails=0 out rc rcg
+  t=$(mktemp -d "${TMPDIR:-/tmp}/storage-inv-self.XXXXXX") || exit 2
+  trap 'rm -rf "$t"' EXIT
+  # fixture <file> <content>: one fixture file in a fresh tree.
+  fresh() {
+    rm -rf "$t/tree"
+    mkdir -p "$t/tree/scripts"
+    cp "$SELF" "$t/tree/scripts/storage-inventory.sh"
+  }
+  fixture() {
+    mkdir -p "$t/tree/$(dirname "$1")"
+    printf '%s\n' "$2" > "$t/tree/$1"
+  }
+  # run_case <name> <want default rc> <want gate rc> <want hit class>
+  run_case() {
+    out=$(bash "$t/tree/scripts/storage-inventory.sh" --fixture 2> /dev/null)
+    rc=$?
+    bash "$t/tree/scripts/storage-inventory.sh" --fixture --gate > /dev/null 2>&1
+    rcg=$?
+    local cls
+    cls=$(printf '%s\n' "$out" | awk -F"$TAB" '$1 == "hit" { print $4 }' | sort -u | tr '\n' ' ')
+    if [ "$rc" = "$2" ] && [ "$rcg" = "$3" ] && [ "$cls" = "$4 " ]; then
+      echo "ok    $1"
+    else
+      echo "FAIL  $1: default=$rc (want $2) gate=$rcg (want $3) classes=[$cls] (want [$4 ])"
+      fails=$((fails + 1))
+    fi
+  }
+
+  fresh
+  fixture crates/storage/src/local.rs 'pub fn open(p: &Path) -> File {
+    std::fs::File::open(p).unwrap()
+}'
+  run_case "a classed prod hit passes both modes" 0 0 local-backend
+
+  fresh
+  fixture crates/other/src/lib.rs 'pub fn probe(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok()
+}'
+  run_case "an unclassified prod hit fails both modes" 1 1 unclassified
+
+  fresh
+  fixture crates/slicefs/src/filesystem.rs 'fn dir_space(path: &Path) -> u64 {
+    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+    0
+}'
+  run_case "a store-path hit passes the default mode and fails the gate" 0 1 store-path
+
+  fresh
+  fixture crates/other/src/lib.rs 'pub fn add(a: u32) -> u32 {
+    a + 1
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_a_file() {
+        let _ = std::fs::read("x");
+    }
+}'
+  run_case "a hit in a cfg(test) mod is test and passes both modes" 0 0 test
+
+  fresh
+  fixture crates/slicefs/src/header.rs 'fn install_new(store: &Path) {
+    if store.is_absolute() {
+        std::fs::create_dir_all(store).unwrap();
+    }
+}
+
+pub(crate) struct Flock(pub(crate) std::fs::File);'
+  run_case "the fn of a line ends with the fn (a struct after a fn is not in it)" 0 1 "host-local store-path"
+
+  fresh
+  fixture crates/slicefs/src/header.rs 'fn lock_file_in(home: &Path) -> File {
+    std::fs::File::open(home).unwrap()
+}
+
+pub(crate) fn other(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok()
+}'
+  run_case "a new fn in a file with rules is unclassified" 1 1 "host-local unclassified"
+
+  if [ "$fails" -gt 0 ]; then
+    echo "INVENTORY self-test FAILED: $fails case(s)"
+    exit 1
+  fi
+  echo "INVENTORY self-test ok"
+  exit 0
+}
+
+if [ "$MODE" = self-test ]; then
+  self_test
+fi
 
 SCR=$(mktemp -d "${TMPDIR:-/tmp}/storage-inv.XXXXXX") || exit 2
 trap 'rm -rf "$SCR"' EXIT

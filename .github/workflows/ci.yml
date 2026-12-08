@@ -47,6 +47,14 @@ jobs:
       - name: Fault ledger
         run: bash scripts/fault-ledger.sh --strict
 
+      # QUAL-04: the self-test proves the exit codes of the checker, then
+      # every prod storage call must have a class. Plan 43-05 adds --gate to
+      # the second command when no store-path hit is left.
+      - name: Storage inventory (QUAL-04)
+        run: |
+          bash scripts/storage-inventory.sh --self-test
+          bash scripts/storage-inventory.sh > /dev/null
+
       # The harness runs in a container with /dev/fuse, so a hung mount dies
       # with the container (see scripts/docker-linux-test/run.sh).
       - name: Unit tests and Linux FUSE smoke test
