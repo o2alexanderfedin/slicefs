@@ -7,3 +7,4 @@ cell=index10m-macos start=2026-12-07T19:14:54Z end=2026-12-07T19:42:26Z rc=0
 cell=boost-linux start=2026-12-07T19:42:26Z end=2026-12-07T20:38:48Z rc=0
 cell=crash-linux start=2026-12-07T20:39:04Z end=2026-12-07T23:04:56Z rc=0
 cell=tests-linux start=2026-12-07T23:04:56Z end=2026-12-08T00:21:13Z rc=1
+cell=coverage-linux start=2026-12-08T00:21:13Z end=2026-12-08T02:57:06Z rc=1
