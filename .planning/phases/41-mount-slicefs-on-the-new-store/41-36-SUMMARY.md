@@ -148,8 +148,8 @@ All samples of command output in the pages come from the binary that I built at 
 | 5 | docs/user/refs-overview.md | a branch record holds the lease of the writer | crates/storage-engine/src/record.rs:69 | `pub lease: Option<Lease>,` |
 | 6 | docs/user/refs-overview.md | a branch record holds the head commit | crates/storage-engine/src/record.rs:70 | `pub head: Option<Commit>,` |
 | 7 | docs/user/refs-overview.md | a tag is made once (create-once) | crates/storage-engine/src/store.rs:378 | `pub(crate) fn create_tag` |
-| 8 | docs/user/refs-overview.md | a pin is a tag with the name pin/uuid and an end time | crates/metadata/src/names.rs:1049 | `let engine_name = format!("pin/{}", props.id);` |
-| 9 | docs/user/refs-overview.md | a temp branch is a branch with the name tmp/uuid and an end time | crates/metadata/src/names.rs:972 | `let engine_name = format!("tmp/{}", props.id);` |
+| 8 | docs/user/refs-overview.md | a pin is a tag with the name pin/uuid and an end time | crates/metadata/src/names.rs:1063 | `let engine_name = format!("pin/{}", props.id);` |
+| 9 | docs/user/refs-overview.md | a temp branch is a branch with the name tmp/uuid and an end time | crates/metadata/src/names.rs:986 | `let engine_name = format!("tmp/{}", props.id);` |
 | 10 | docs/user/refs-overview.md | the prefix `sys/` is for the store itself | crates/metadata/src/names.rs:6 | `is for the store itself` |
 | 11 | docs/user/refs-overview.md | a user cannot make a name with pin/, tmp/ or sys/ at the start | crates/metadata/src/names.rs:163 | `pub const RESERVED_PREFIXES: [&str; 3]` |
 | 12 | docs/user/refs-overview.md | a mount writes the branch of the host name; there is no default branch; `--branch` names another | crates/slicefs-cli/src/cli.rs:48 | `Default: the host name (made a valid branch name)` |
@@ -180,18 +180,18 @@ All samples of command output in the pages come from the binary that I built at 
 | 37 | docs/user/refs-overview.md | test: same-host remount after a kill is fast | crates/slicefs-cli/tests/lease_tests.rs:473 | `fn a_same_host_remount_after_a_kill_is_fast` |
 | 38 | docs/user/refs-overview.md | a live writer of the same journal home gives BranchBusy at once; the journal lock is DirHome::lock | crates/storage-engine/src/branch_log.rs:96 | `Err(TryLockError::WouldBlock) => Err(Error::BranchBusy)` |
 | 39 | docs/user/refs-overview.md | DirHome::lock takes the flock of the lock file of the journal | crates/storage-engine/src/branch_log.rs:47 | `fn lock(&self, key: &str) -> Result<Locked>` |
-| 40 | docs/user/refs-overview.md | test: a live writer is busy at once on the same host | crates/storage-engine/tests/takeover.rs:391 | `fn a_live_writer_is_busy_at_once_on_the_same_host` |
+| 40 | docs/user/refs-overview.md | test: a live writer is busy at once on the same host | crates/storage-engine/tests/takeover.rs:426 | `fn a_live_writer_is_busy_at_once_on_the_same_host` |
 | 41 | docs/user/refs-overview.md | test: a busy branch gives the busy message at once | crates/slicefs-cli/tests/lease_tests.rs:287 | `fn a_busy_branch_gives_the_busy_message_at_once` |
 | 42 | docs/user/refs-overview.md | the restart case: the same machine and another kernel is Restarted | crates/storage-engine/src/liveness.rs:238 | `Verdict::Restarted` |
-| 43 | docs/user/refs-overview.md | proven_dead watches the record for renew plus poll | crates/storage-engine/src/writer.rs:1631 | `let most = store.t.renew + store.t.poll;` |
-| 44 | docs/user/refs-overview.md | a record that does not change in the watch is dead | crates/storage-engine/src/writer.rs:1639 | `Some((_, v)) if v == *i.version =>` |
-| 45 | docs/user/refs-overview.md | a record that changes in the watch is Live (busy, never a takeover) | crates/storage-engine/src/writer.rs:1643 | `_ => out[n] = Proven::Live,` |
+| 43 | docs/user/refs-overview.md | proven_dead watches the record for renew plus poll | crates/storage-engine/src/writer.rs:1637 | `let most = store.t.renew + store.t.poll;` |
+| 44 | docs/user/refs-overview.md | a record that does not change in the watch is dead | crates/storage-engine/src/writer.rs:1645 | `Some((_, v)) if v == *i.version =>` |
+| 45 | docs/user/refs-overview.md | a record that changes in the watch is Live (busy, never a takeover) | crates/storage-engine/src/writer.rs:1649 | `_ => out[n] = Proven::Live,` |
 | 46 | docs/user/refs-overview.md | the open returns BranchBusy for a Live lease | crates/storage-engine/src/writer.rs:555 | `Proven::Live => return Err(Error::BranchBusy),` |
 | 47 | docs/user/refs-overview.md | test: a restart waits one renew then takes over | crates/storage-engine/tests/takeover.rs:214 | `fn a_restart_waits_one_renew_then_takes_over` |
 | 48 | docs/user/refs-overview.md | test: a restart with a configured machine id is taken after one renew | crates/slicefs-cli/tests/lease_tests.rs:580 | `fn a_restart_with_a_configured_machine_id_is_taken_after_one_renew` |
 | 49 | docs/user/refs-overview.md | test: a live clone with the same machine id is not evicted | crates/storage-engine/tests/takeover.rs:232 | `fn a_live_clone_with_the_same_machine_id_is_not_evicted` |
-| 50 | docs/user/refs-overview.md | a copy of the journal folder has another lock file and gets no row 1 | crates/storage-engine/tests/takeover.rs:612 | `it never counts as the same kernel and file` |
-| 51 | docs/user/refs-overview.md | test: a copied journal folder waits for expire | crates/storage-engine/tests/takeover.rs:614 | `fn a_copied_journal_folder_waits_for_expire` |
+| 50 | docs/user/refs-overview.md | a copy of the journal folder has another lock file and gets no row 1 | crates/storage-engine/tests/takeover.rs:647 | `it never counts as the same kernel and file` |
+| 51 | docs/user/refs-overview.md | test: a copied journal folder waits for expire | crates/storage-engine/tests/takeover.rs:649 | `fn a_copied_journal_folder_waits_for_expire` |
 | 52 | docs/user/refs-overview.md | test: a copied store does not take over at once | crates/slicefs-cli/tests/lease_tests.rs:616 | `fn a_copied_store_does_not_take_over_at_once` |
 | 53 | docs/user/refs-overview.md | test: a copied journal of a live writer is busy | crates/storage-engine/tests/takeover.rs:180 | `fn a_copied_journal_of_a_live_writer_is_busy` |
 | 54 | docs/user/refs-overview.md | with no proof the open waits for expire in take_branch; no wait if the record changes | crates/storage-engine/src/writer.rs:556 | `No proof: a writer that does not renew for `expire` is dead.` |
@@ -215,7 +215,7 @@ All samples of command output in the pages come from the binary that I built at 
 | 72 | docs/user/refs-overview.md | root delete uses end_dead | crates/slicefs-cli/src/roots.rs:374 | `if !refs.end_dead(&[&info])?[0] {` |
 | 73 | docs/user/refs-overview.md | the expiry pass uses end_dead | crates/slicefs-cli/src/expiry.rs:90 | `let free = match refs.end_dead(&ended)` |
 | 74 | docs/user/refs-overview.md | end_dead takes the journal lock for each branch and ends the dead leases | crates/storage-engine/src/branch_log.rs:320 | `pub fn end_dead_leases` |
-| 75 | docs/user/refs-overview.md | the open ends a lease only when proven_dead says Dead | crates/storage-engine/src/writer.rs:1660 | `if !matches!(p, Proven::Dead(_)) {` |
+| 75 | docs/user/refs-overview.md | the open ends a lease only when proven_dead says Dead | crates/storage-engine/src/writer.rs:1670 | `if !matches!(p, Proven::Dead(_)) {` |
 | 76 | docs/user/refs-overview.md | any other lease counts as live; with no journal home a lease counts as live | crates/metadata/src/names.rs:913 | `a lease counts as live: true only when there is none` |
 | 77 | docs/user/refs-overview.md | test: root keep takes a killed temp mount | crates/slicefs-cli/tests/temp_branch_tests.rs:585 | `fn root_keep_takes_a_killed_temp_mount` |
 | 78 | docs/user/refs-overview.md | test: root delete takes a killed temp mount | crates/slicefs-cli/tests/temp_branch_tests.rs:605 | `fn root_delete_takes_a_killed_temp_mount` |
@@ -226,7 +226,7 @@ All samples of command output in the pages come from the binary that I built at 
 | 83 | docs/user/refs-overview.md | test: a dead writer lease is expired by the collector | crates/slicefs-cli/tests/collector_tests.rs:494 | `fn a_dead_writer_lease_is_expired` |
 | 84 | docs/user/refs-overview.md | a reader hold keeps the commit while the reader lives, also when the tag is deleted | crates/storage-engine/src/reader.rs:47 | `the collector keeps the` |
 | 85 | docs/user/refs-overview.md | the hold is a lease record in the space Lease | crates/storage-engine/src/reader.rs:106 | `let mut version = swap_sure(values, Space::Lease, &key, None, &lease.to_bytes())?;` |
-| 86 | docs/user/refs-overview.md | RefMap holds a commit for each command that reads it | crates/metadata/src/names.rs:939 | `fn hold(&self, info: &RefInfo) -> Result<Reader, RefError>` |
+| 86 | docs/user/refs-overview.md | RefMap holds a commit for each command that reads it | crates/metadata/src/names.rs:953 | `fn hold(&self, info: &RefInfo) -> Result<Reader, RefError>` |
 | 87 | docs/user/refs-overview.md | a tag mount renews its hold in a thread | crates/slicefs-cli/src/lease.rs:262 | `pub fn start_hold` |
 | 88 | docs/user/refs-overview.md | text of a lost hold | crates/slicefs-cli/src/lease.rs:231 | `the hold on {name} is lost: reads of data that the collector freed fail with an error; unmount this mount` |
 | 89 | docs/user/refs-overview.md | a lost hold reads as an I/O error and never as wrong data | crates/chunk-store/tests/front_parity.rs:636 | `fn a_lost_hold_reads_as_io_not_corrupt` |
@@ -247,7 +247,7 @@ All samples of command output in the pages come from the binary that I built at 
 | 104 | docs/user/refs-overview.md | a lease keeps the commits it holds | crates/storage-engine/src/collect.rs:752 | `for c in &f.lease.holds {` |
 | 105 | docs/user/refs-overview.md | a lease keeps the packs it saves | crates/storage-engine/src/collect.rs:761 | `saved.extend(f.lease.saved.iter().copied());` |
 | 106 | docs/user/refs-overview.md | a tag that is being published keeps its commit | crates/storage-engine/src/collect.rs:749 | `if let Some((_, c)) = &f.lease.committing {` |
-| 107 | docs/user/refs-overview.md | a writer that makes a branch, a tag or a pin from an older commit pins each object of that commit | crates/metadata/src/names.rs:1096 | `new ref pins each object of the closure of the commit` |
+| 107 | docs/user/refs-overview.md | a writer that makes a branch, a tag or a pin from an older commit pins each object of that commit | crates/metadata/src/names.rs:1110 | `new ref pins each object of the closure of the commit` |
 | 108 | docs/user/refs-overview.md | commit parents are weak links; the collector does not follow them | crates/metadata/src/refs.rs:109 | `The parents are weak links: they are not returned,` |
 | 109 | docs/user/refs-overview.md | root log prints the text for a parent that the collector removed | crates/slicefs-cli/src/roots.rs:47 | `pub(crate) const GONE_LINE: &str = "older commits were removed by the collector";` |
 | 110 | docs/user/refs-overview.md | a tombstone has 24 bytes | crates/storage-engine/src/record.rs:18 | `pub const TOMBSTONE: u64 = 24;` |
@@ -293,9 +293,9 @@ All samples of command output in the pages come from the binary that I built at 
 | 150 | docs/design/refs.md | kind_of: a name with sys/ is no ref | crates/metadata/src/names.rs:775 | `(_, n) if n.starts_with("sys/") => None,` |
 | 151 | docs/design/refs.md | the format tag is sys/format | crates/slicefs-cli/src/header.rs:45 | `pub const FORMAT_TAG: &str = "sys/format";` |
 | 152 | docs/design/refs.md | the marker of a rehash is sys/rehash-done | crates/slicefs-cli/src/header.rs:49 | `pub const REHASH_DONE_TAG: &str = "sys/rehash-done";` |
-| 153 | docs/design/refs.md | a pin has the engine name pin/uuid | crates/metadata/src/names.rs:1049 | `let engine_name = format!("pin/{}", props.id);` |
-| 154 | docs/design/refs.md | a temp branch has the engine name tmp/uuid | crates/metadata/src/names.rs:972 | `let engine_name = format!("tmp/{}", props.id);` |
-| 155 | docs/design/refs.md | engine_name_of gives the name, else the text of the ID | crates/metadata/src/names.rs:1281 | `props.name.clone().unwrap_or_else(` |
+| 153 | docs/design/refs.md | a pin has the engine name pin/uuid | crates/metadata/src/names.rs:1063 | `let engine_name = format!("pin/{}", props.id);` |
+| 154 | docs/design/refs.md | a temp branch has the engine name tmp/uuid | crates/metadata/src/names.rs:986 | `let engine_name = format!("tmp/{}", props.id);` |
+| 155 | docs/design/refs.md | engine_name_of gives the name, else the text of the ID | crates/metadata/src/names.rs:1295 | `props.name.clone().unwrap_or_else(` |
 | 156 | docs/design/refs.md | check_user_name refuses the reserved prefixes | crates/metadata/src/names.rs:170 | `if RESERVED_PREFIXES.iter().any(` |
 | 157 | docs/design/refs.md | the properties are written once in the note of the commit (Props) | crates/metadata/src/names.rs:11 | `The properties of a ref are written once, when the ref is made, in the` |
 | 158 | docs/design/refs.md | a writer copies the note of its head into each new commit | crates/metadata/src/names.rs:14 | `A writer of a branch copies the note of its head` |
@@ -393,7 +393,7 @@ All samples of command output in the pages come from the binary that I built at 
 | 250 | docs/design/refs.md | each digest is 32 bytes | crates/storage-engine/src/record.rs:335 | `fn digest(&mut self) -> Result<[u8; 32]> {` |
 | 251 | docs/design/refs.md | make a tag: the lease steps (commit in the lease, tag made, lease forgets it) | crates/storage-engine/src/writer.rs:1301 | `/// The lease steps of a tag: the commit is in the lease, then the tag is` |
 | 252 | docs/design/refs.md | make a tag: a swap that expects no value | crates/storage-engine/src/store.rs:380 | `match swap_sure(&*self.values, Space::Name, key, None, &new) {` |
-| 253 | docs/design/refs.md | another writer finishes the tag of a dead writer (finish_tag) | crates/storage-engine/src/writer.rs:1696 | `/// Finishes the tag that a dead writer started to publish.` |
+| 253 | docs/design/refs.md | another writer finishes the tag of a dead writer (finish_tag) | crates/storage-engine/src/writer.rs:1706 | `/// Finishes the tag that a dead writer started to publish.` |
 | 254 | docs/design/refs.md | make a branch: the swap that makes the branch expects no value | crates/storage-engine/src/writer.rs:520 | `match swap_sure(&*store.values, Space::Branch, key, None, &new.to_bytes()) {` |
 | 255 | docs/design/refs.md | make a branch: a name with a record, also a deleted one, gives NameTaken | crates/storage-engine/src/writer.rs:401 | `/// Makes a new branch with no commit and its writer. The name must have no` |
 | 256 | docs/design/refs.md | commit: only this swap makes the new root visible | crates/storage-engine/src/writer.rs:1397 | `/// Commits to the branch. Only this makes the new root visible, with one` |
@@ -421,14 +421,14 @@ All samples of command output in the pages come from the binary that I built at 
 | 278 | docs/design/refs.md | the option `--ttl` of pin add | crates/slicefs-cli/src/cli.rs:628 | `ttl: Option<String>,` |
 | 279 | docs/design/refs.md | RefMap::list keeps every ref in one vector | crates/metadata/src/names.rs:854 | `let mut out = Vec::new();` |
 | 280 | docs/design/refs.md | RefMap::list pushes each ref into that vector | crates/metadata/src/names.rs:860 | `out.push(info);` |
-| 281 | docs/design/registry.md | a pin is the tag pin/uuid | crates/metadata/src/names.rs:1049 | `let engine_name = format!("pin/{}", props.id);` |
-| 282 | docs/design/registry.md | a temp branch is the branch tmp/uuid | crates/metadata/src/names.rs:972 | `let engine_name = format!("tmp/{}", props.id);` |
+| 281 | docs/design/registry.md | a pin is the tag pin/uuid | crates/metadata/src/names.rs:1063 | `let engine_name = format!("pin/{}", props.id);` |
+| 282 | docs/design/registry.md | a temp branch is the branch tmp/uuid | crates/metadata/src/names.rs:986 | `let engine_name = format!("tmp/{}", props.id);` |
 | 283 | docs/design/registry.md | a branch is an engine branch and a tag is an engine tag | crates/metadata/src/names.rs:3 | `A SliceFS branch is an engine branch` |
 | 284 | docs/design/registry.md | the registry is gone: refs are engine names now | crates/metadata/src/names.rs:1 | `//! SliceFS refs on engine names.` |
 | 285 | docs/user/roots.md | a ref table: kinds are branch, tag, pin and temp | crates/metadata/src/names.rs:218 | `Temp = 3,` |
-| 286 | docs/user/roots.md | a pin has the engine name pin/uuid | crates/metadata/src/names.rs:1049 | `let engine_name = format!("pin/{}", props.id);` |
-| 287 | docs/user/roots.md | a temp branch has the engine name tmp/uuid | crates/metadata/src/names.rs:972 | `let engine_name = format!("tmp/{}", props.id);` |
-| 288 | docs/user/roots.md | a branch or a tag has its name, else the text of the ID, as its engine name | crates/metadata/src/names.rs:1281 | `props.name.clone().unwrap_or_else(` |
+| 286 | docs/user/roots.md | a pin has the engine name pin/uuid | crates/metadata/src/names.rs:1063 | `let engine_name = format!("pin/{}", props.id);` |
+| 287 | docs/user/roots.md | a temp branch has the engine name tmp/uuid | crates/metadata/src/names.rs:986 | `let engine_name = format!("tmp/{}", props.id);` |
+| 288 | docs/user/roots.md | a branch or a tag has its name, else the text of the ID, as its engine name | crates/metadata/src/names.rs:1295 | `props.name.clone().unwrap_or_else(` |
 | 289 | docs/user/roots.md | a branch has one writer at a time (the lease) | crates/storage-engine/src/writer.rs:555 | `Err(Error::BranchBusy)` |
 | 290 | docs/user/roots.md | a tag is made once | crates/storage-engine/src/store.rs:378 | `pub(crate) fn create_tag` |
 | 291 | docs/user/roots.md | a temp branch has an end time of 24 hours | crates/slicefs-cli/src/mount_target.rs:105 | `pub(crate) const TEMP_TTL_SECS: u64 = 86_400;` |
@@ -465,7 +465,7 @@ All samples of command output in the pages come from the binary that I built at 
 | 322 | docs/user/roots.md | root set is refused with the text | crates/slicefs-cli/src/roots.rs:44 | `pub(crate) const SET_REFUSAL: &str = "not supported on this store: properties are written once, when the ref is made";` |
 | 323 | docs/user/roots.md | root set and root unset run the refusal | crates/slicefs-cli/src/roots.rs:630 | `=> run_set_refused(),` |
 | 324 | docs/user/roots.md | root error prefix on stderr | crates/slicefs-cli/src/main.rs:157 | `eprintln!("slicefs root error: {e}");` |
-| 325 | docs/user/roots.md | root create makes a branch with an empty root and no parent | crates/metadata/src/names.rs:956 | `/// Makes a branch with an empty root directory and no parent. `name` is the` |
+| 325 | docs/user/roots.md | root create makes a branch with an empty root and no parent | crates/metadata/src/names.rs:970 | `/// Makes a branch with an empty root directory and no parent. `name` is the` |
 | 326 | docs/user/roots.md | root create prints the ID | crates/slicefs-cli/src/roots.rs:264 | `print_line(format_args!("{}", c.id))?;` |
 | 327 | docs/user/roots.md | root create with --json prints the JSON of id and target | crates/slicefs-cli/src/roots.rs:262 | `print_line(format_args!("{}", serde_json::to_string(c)?))?;` |
 | 328 | docs/user/roots.md | root create works beside a mount | crates/slicefs-cli/src/cli.rs:430 | `the prefixes pin/, tmp/ and sys/. The command runs beside a mount.` |
@@ -497,7 +497,7 @@ All samples of command output in the pages come from the binary that I built at 
 | 354 | docs/user/roots.md | the kind of a clone is branch or tag, default branch | crates/slicefs-cli/src/cli.rs:505 | `#[arg(long, value_enum, default_value_t = CloneKind::Branch)]` |
 | 355 | docs/user/roots.md | the clone kind option --kind | crates/slicefs-cli/src/cli.rs:506 | `kind: CloneKind,` |
 | 356 | docs/user/roots.md | a clone of a mounted branch takes its last commit and runs beside the mount | crates/slicefs-cli/src/cli.rs:491 | `a mounted branch takes its last commit, and the command runs beside the` |
-| 357 | docs/user/roots.md | root clone keeps the packs of the commit for the new name | crates/metadata/src/names.rs:1029 | `/// takes the packs of the commit that a hold of the source keeps.` |
+| 357 | docs/user/roots.md | root clone keeps the packs of the commit for the new name | crates/metadata/src/names.rs:1043 | `/// takes the packs of the commit that a hold of the source keeps.` |
 | 358 | docs/user/roots.md | root clone prints the ID and the target as JSON | crates/slicefs-cli/src/roots.rs:281 | `print_created(&Created { id: info.id.to_string(), target: info.commit_key().to_hex() }, json)` |
 | 359 | docs/user/roots.md | root commit without a ref commits the branch of this host | crates/slicefs-cli/src/cli.rs:570 | `/// Without REF: the branch of this host (`--branch` names another).` |
 | 360 | docs/user/roots.md | root commit: a tag or a pin is refused | crates/slicefs-cli/src/roots.rs:512 | `"ref {} is a {}: a tag or a pin names a fixed commit and takes no commit; commit a branch or a temporary branch",` |
@@ -538,14 +538,14 @@ All samples of command output in the pages come from the binary that I built at 
 | 395 | docs/user/roots.md | the node is 8 hex digits | crates/slicefs-cli/src/roots.rs:437 | `let node: String = c.node[..4]` |
 | 396 | docs/user/roots.md | no message shows as - | crates/slicefs-cli/src/roots.rs:438 | `let msg = c.message.as_deref().map_or_else(` |
 | 397 | docs/user/roots.md | the end of a chain text | crates/slicefs-cli/src/roots.rs:47 | `pub(crate) const GONE_LINE: &str = "older commits were removed by the collector";` |
-| 398 | docs/user/roots.md | a parent whose objects do not read is an error | crates/metadata/src/names.rs:1224 | `is in the store but does not read` |
+| 398 | docs/user/roots.md | a parent whose objects do not read is an error | crates/metadata/src/names.rs:1238 | `is in the store but does not read` |
 | 399 | docs/user/roots.md | the JSON of log has commit, time, node, message and gone | crates/slicefs-cli/src/roots.rs:434 | `let row = serde_json::json!({ "commit": key.to_hex(), "time": c.time, "node": node, "message": c.message });` |
 | 400 | docs/user/roots.md | root log takes no lock | crates/slicefs-cli/src/cli.rs:556 | `It takes no lock, so it also runs` |
 | 401 | docs/user/roots.md | pin add takes a full hash of 66 hex digits or --ref | crates/slicefs-cli/src/cli.rs:605 | `/// Give a full commit hash (66 hex digits) or `--ref`, the ref whose` |
 | 402 | docs/user/roots.md | an object hash never takes a prefix | crates/slicefs-cli/src/cli.rs:612 | `/// The full hash of the commit (66 hex digits). An object hash never` |
 | 403 | docs/user/roots.md | pin add with a hash takes the first ref whose history has the commit | crates/slicefs-cli/src/pins.rs:80 | `(Some(target), None) => (target, holder_of(&refs, &target)?),` |
 | 404 | docs/user/roots.md | no ref has the commit: the message | crates/slicefs-cli/src/pins.rs:41 | `format!("no branch, tag or pin has the commit {} in its history; give the ref with --ref", target.to_hex())` |
-| 405 | docs/user/roots.md | a commit that is not whole is refused | crates/metadata/src/names.rs:1134 | `"the commit {} is not whole in the store: {e}"` |
+| 405 | docs/user/roots.md | a commit that is not whole is refused | crates/metadata/src/names.rs:1148 | `"the commit {} is not whole in the store: {e}"` |
 | 406 | docs/user/roots.md | --ttl is a number and one unit s, m, h, d or w | crates/slicefs-cli/src/cli.rs:624 | `/// How long the pin lasts: a number and one unit of s, m, h, d or w` |
 | 407 | docs/user/roots.md | the TTL units | crates/metadata/src/names.rs:678 | `'w' => 604_800,` |
 | 408 | docs/user/roots.md | the most is 3650 days | crates/metadata/src/names.rs:647 | `pub const MAX_TTL_SECS: u64 = 3650 * 86_400;` |
@@ -567,9 +567,9 @@ All samples of command output in the pages come from the binary that I built at 
 | 424 | docs/user/roots.md | root commit --snapshot works on a mounted branch (test of the snapshot tag of a temp mount) | crates/slicefs-cli/tests/temp_branch_tests.rs:226 | `fn a_temp_mount_can_keep_its_writes_with_a_snapshot_tag` |
 | 425 | docs/user/roots.md | a temp mount can start at an older commit | crates/slicefs-cli/tests/temp_branch_tests.rs:256 | `fn a_temp_mount_of_an_older_commit` |
 | 426 | docs/user/roots.md | the temp mount finds the holder ref by find_holder | crates/slicefs-cli/src/mount_target.rs:136 | `pub(crate) fn find_holder` |
-| 427 | docs/user/roots.md | fork_temp makes the temp branch from the held commit without copying objects | crates/metadata/src/names.rs:978 | `No object is copied` |
-| 428 | docs/user/roots.md | a commit that is not the head is checked whole first | crates/metadata/src/names.rs:1101 | `A commit that is not whole, or whose` |
-| 429 | docs/user/roots.md | the parent of the temp branch is the ref that had the commit | crates/metadata/src/names.rs:981 | ``from` is the parent of the new ref` |
+| 427 | docs/user/roots.md | fork_temp makes the temp branch from the held commit without copying objects | crates/metadata/src/names.rs:992 | `No object is copied` |
+| 428 | docs/user/roots.md | a commit that is not the head is checked whole first | crates/metadata/src/names.rs:1115 | `A commit that is not whole, or whose` |
+| 429 | docs/user/roots.md | the parent of the temp branch is the ref that had the commit | crates/metadata/src/names.rs:996 | ``from` is the parent of the new ref` |
 | 430 | docs/user/roots.md | a clean unmount deletes the temp branch (finish_temp) | crates/slicefs-cli/src/mount_target.rs:216 | `/// End the temporary branch `temp` of a temp mount at its stop (TMP-01).` |
 | 431 | docs/user/roots.md | the temp branch is kept when the mount did not end cleanly | crates/slicefs-cli/src/mount_target.rs:239 | `return Err("the mount did not end cleanly".to_owned());` |
 | 432 | docs/user/roots.md | the temp branch is kept when the final commit failed | crates/slicefs-cli/src/mount_target.rs:242 | `return Err("the final commit failed".to_owned());` |
@@ -601,7 +601,7 @@ All samples of command output in the pages come from the binary that I built at 
 | 458 | docs/user/roots.md | the option --commit needs --temp and conflicts with --root | crates/slicefs-cli/src/cli.rs:225 | `#[arg(long, value_name = "HASH", requires = "temp", conflicts_with = "root")]` |
 | 459 | docs/user/roots.md | the option --temp needs --commit | crates/slicefs-cli/src/cli.rs:230 | `#[arg(long, requires = "commit")]` |
 | 460 | docs/user/roots.md | the temp mount takes 66 hex digits | crates/slicefs-cli/src/cli.rs:223 | `/// Mount the commit HASH (66 hex digits) through a new temporary` |
-| 461 | docs/user/roots.md | the temp branch has no name | crates/metadata/src/names.rs:985 | `let props = self.new_props(RefKind::Temp, None, BTreeMap::new(), expires, Some(from.id), fresh)?;` |
+| 461 | docs/user/roots.md | the temp branch has no name | crates/metadata/src/names.rs:999 | `let props = self.new_props(RefKind::Temp, None, BTreeMap::new(), expires, Some(from.id), fresh)?;` |
 | 462 | docs/user/roots.md | the end time is TEMP_TTL_SECS after the start | crates/slicefs-cli/src/mount_target.rs:166 | `.fork_temp(commit, &from, Some(now.secs + TEMP_TTL_SECS), now.fresh()?)` |
 | 463 | docs/user/roots.md | the mount lock is a lock of the machine; read-only mount takes no ctl lock | crates/slicefs-cli/src/mount.rs:952 | `header::Access::ReadWrite if follow_setup.is_none() => Some(crate::ctl::prepare(store_path)?),` |
 | 464 | docs/user/roots.md | the option --read-only | crates/slicefs-cli/src/cli.rs:246 | `#[arg(long, conflicts_with_all = ["root", "commit", "temp", "force_takeover"])]` |
@@ -638,7 +638,7 @@ All samples of command output in the pages come from the binary that I built at 
 | 495 | docs/user/roots.md | only root commit goes through the mount | crates/slicefs-cli/src/ctl.rs:100 | `Commit { sel: Option<String>, message: Option<String>, snapshot: bool, name: Option<String> },` |
 | 496 | docs/user/roots.md | the mount holds the writer of its branch, so a commit goes through it | crates/slicefs-cli/src/roots.rs:16 | `is the one command that needs the mount` |
 | 497 | docs/user/roots.md | the slicefs gc steps: the expiry pass first | crates/slicefs-cli/src/gc.rs:15 | `//! 2. Run the expiry pass (PIN-02): delete each pin and each temporary branch` |
-| 498 | docs/user/roots.md | gc ends the lease of each branch whose writer is dead on this machine | crates/slicefs-cli/src/gc.rs:160 | `fn end_dead_leases(refs: &metadata::names::RefMap) {` |
+| 498 | docs/user/roots.md | gc ends the lease of each branch whose writer is dead on this machine, by the proof of the same boot only (end_dead_now) | crates/slicefs-cli/src/gc.rs:168 | `if let Err(e) = refs.end_dead_now(&leased) {` |
 | 499 | docs/user/roots.md | gc runs rounds until one does nothing and --for seconds more | crates/slicefs-cli/src/collector.rs:80 | `/// `stay` more (a round that does nothing waits `Tuning::poll` first). Each` |
 | 500 | docs/user/roots.md | the round line | crates/slicefs-cli/src/collector.rs:68 | `"gc: freed {} packs, {} bytes; copied {} bytes; expired {}; names freed {}; damaged {}; missing {}",` |
 | 501 | docs/user/roots.md | --grace is the time between the choice of a pack and its delete; default 0 | crates/slicefs-cli/src/cli.rs:316 | `/// Seconds between the choice of a pack and its delete. A reader with` |
@@ -668,11 +668,11 @@ All samples of command output in the pages come from the binary that I built at 
 | docs/user/refs-overview.md | new | yes | ok |
 | docs/design/refs.md | new | yes | ok |
 | docs/design/registry.md | stub | yes | ok |
-| docs/user/roots.md | rewritten | yes | ok |
+| docs/user/roots.md | rewritten; the gc step 2 (fix/lease-row1-only) | yes | ok |
 | README.md | paragraph | yes | ok |
 | docs/user/limits.md | paragraph; later the engine model (docs/41-stale); the #170 bullet and #141 (docs/41-close-2) | yes | ok |
 | docs/user/scrub.md | reworded (41-21, 41-23 text; one hold sentence); later the GC part (docs/41-stale); the `saturated_blocks` row (docs/41-close-2) | yes | ok |
-| docs/design/storage-many-writers.md | reworded (41-21 bullet, #355, #358 parts) | yes | ok |
+| docs/design/storage-many-writers.md | reworded (41-21 bullet, #355, #358 parts); row 1 only for the collector and gc (fix/lease-row1-only) | yes | ok |
 
 `yes` means: the skill was called and its rules were applied by hand (see "The af:plain pass"). `ok` means `scripts/docs-check.py same-facts DRAFT FINAL` exited 0. The `limits.md` row is a deletion of the words `How long a request waits` from one sentence (the link stays); `same-facts` is the diff (no word is added). The README row was checked with `same-facts` on its three texts (draft against the lines of the README).
 

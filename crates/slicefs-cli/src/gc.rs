@@ -154,16 +154,18 @@ fn gc_with(store_path: &Path, opts: &GcOptions, say: &mut dyn FnMut(&str)) -> Re
     Ok(())
 }
 
-/// Ends the lease of each branch whose writer is dead on this machine, so a
-/// round does not wait `expire` for it (the rule of the open of a branch). A
-/// failure is a note: the round then waits as it would.
+/// Ends the lease of each branch whose writer is proven dead on this machine
+/// (row 1 only, the rule of the collector), so a round does not wait `expire`
+/// for it. A lease of another boot waits `expire`: a live clone with the same
+/// machine id can have a writer that does not renew in a watch. A failure is
+/// a note: the round then waits as it would.
 fn end_dead_leases(refs: &metadata::names::RefMap) {
     let listed = match refs.list(&[RefKind::Branch, RefKind::Temp]) {
         Ok(listed) => listed,
         Err(e) => return eprintln!("note: the leases of the branches were not checked: {e}"),
     };
     let leased: Vec<&metadata::names::RefInfo> = listed.iter().filter(|r| r.damaged.is_none()).collect();
-    if let Err(e) = refs.end_dead(&leased) {
+    if let Err(e) = refs.end_dead_now(&leased) {
         eprintln!("note: the leases of the branches could not be checked: {e}");
     }
 }

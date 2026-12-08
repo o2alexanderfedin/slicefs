@@ -154,8 +154,8 @@ pub struct ScrubReport {
     pub errors: Vec<String>,
     /// Number of blocks with saturated refcounts (u64::MAX).
     ///
-    /// Saturated blocks are *immortal* — they will never be garbage-collected.
-    /// A non-zero value here is a warning: storage may accumulate unreclaimable blocks.
+    /// The collector does not read refcounts: it removes a block when no file
+    /// or ref reaches it, also when its count is saturated. A non-zero value is a warning.
     pub saturated_blocks: usize,
     /// The unique objects read with no error.
     pub objects_verified: u64,
@@ -1023,7 +1023,7 @@ fn print_human_report(report: &ScrubReport) {
 
     if report.saturated_blocks > 0 {
         eprintln!(
-            "Warning: {} block(s) have saturated refcounts (immortal — will not be GC'd)",
+            "Warning: {} block(s) have saturated refcounts (GC does not use refcounts; it removes a block that no file or ref reaches)",
             report.saturated_blocks
         );
     }

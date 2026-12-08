@@ -324,6 +324,26 @@ impl BranchLog {
         store_id: Option<[u8; 16]>,
         on_wait: Option<OnWait>,
     ) -> Result<Vec<bool>> {
+        Self::end_leases(store, branches, home, store_id, on_wait, true)
+    }
+
+    /// [`BranchLog::end_dead_leases`] with row 1 only, the rule of the
+    /// collector: a lease of a restarted machine (row 2) stays, with no watch,
+    /// and the collector ends it after `expire`. A live writer of a clone that
+    /// does not renew in the watch (the target of `rehash`, `seed`) keeps its
+    /// lease. `slicefs gc` uses it.
+    pub fn end_dead_leases_now(store: &Store, branches: &[&str], home: &dyn LogHome, store_id: Option<[u8; 16]>) -> Result<Vec<bool>> {
+        Self::end_leases(store, branches, home, store_id, None, false)
+    }
+
+    fn end_leases(
+        store: &Store,
+        branches: &[&str],
+        home: &dyn LogHome,
+        store_id: Option<[u8; 16]>,
+        on_wait: Option<OnWait>,
+        watch: bool,
+    ) -> Result<Vec<bool>> {
         struct Pending {
             at: usize,
             branch: String,
@@ -371,7 +391,7 @@ impl BranchLog {
                 f(WaitInfo { branch: pending[n].branch.clone(), holder: pending[n].lease.id, waited, most });
             }
         };
-        let ended = end_dead(store, &items, &progress)?;
+        let ended = end_dead(store, &items, &progress, watch)?;
         for (p, done) in pending.iter().zip(ended) {
             out[p.at] = done;
         }

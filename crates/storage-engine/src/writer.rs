@@ -1617,12 +1617,18 @@ pub(crate) enum Proven {
 /// does not is dead. Row 3 gives `Unknown`, with no wait. `progress` gets the
 /// index of the item, the time waited and the most time, after each look.
 pub(crate) fn proven_dead(store: &Store, items: &[Item], progress: &dyn Fn(usize, Duration, Duration)) -> Result<Vec<Proven>> {
+    proven(store, items, progress, true)
+}
+
+/// [`proven_dead`]; with `watch` false, row 2 is `Unknown` with no watch (only
+/// row 1 is a proof).
+fn proven(store: &Store, items: &[Item], progress: &dyn Fn(usize, Duration, Duration), watch: bool) -> Result<Vec<Proven>> {
     let mut out: Vec<Proven> = items
         .iter()
         .map(|i| match judge(i.lease.alive.as_ref(), i.alive) {
             Verdict::SameKernel => Proven::Dead(Verdict::SameKernel),
-            Verdict::Restarted => Proven::Dead(Verdict::Restarted),
-            Verdict::Unknown => Proven::Unknown,
+            Verdict::Restarted if watch => Proven::Dead(Verdict::Restarted),
+            Verdict::Restarted | Verdict::Unknown => Proven::Unknown,
         })
         .collect();
     // A restart is only a guess until the watch has ended: a clone with the
@@ -1653,8 +1659,12 @@ pub(crate) fn proven_dead(store: &Store, items: &[Item], progress: &dyn Fn(usize
 /// a compare-and-swap on the version that was judged. True for each lease that
 /// is ended. A lease that is live or unknown, or that changed in between, gives
 /// false and no wait for `expire`.
-pub(crate) fn end_dead(store: &Store, items: &[Item], progress: &dyn Fn(usize, Duration, Duration)) -> Result<Vec<bool>> {
-    let proven = proven_dead(store, items, progress)?;
+///
+/// With `watch` false only row 1 ends a lease: a lease of another boot stays,
+/// with no watch (a live writer that does not renew, such as the target of
+/// `rehash`, must not be ended by a watch).
+pub(crate) fn end_dead(store: &Store, items: &[Item], progress: &dyn Fn(usize, Duration, Duration), watch: bool) -> Result<Vec<bool>> {
+    let proven = proven(store, items, progress, watch)?;
     let mut out = Vec::with_capacity(items.len());
     for (item, p) in items.iter().zip(proven) {
         if !matches!(p, Proven::Dead(_)) {
@@ -1785,12 +1795,12 @@ mod tests {
         let (b, version) = s.get_branch("b").unwrap().unwrap();
         let lease = b.unwrap().lease.unwrap();
         let item = Item { key: "b", version: &version, lease: &lease, alive: Some(&alive) };
-        assert_eq!(end_dead(&s, &[item], &|_, _, _| {}).unwrap(), vec![true]);
+        assert_eq!(end_dead(&s, &[item], &|_, _, _| {}, true).unwrap(), vec![true]);
         assert_eq!(s.tag("tag-key").unwrap().root, commit.root);
         assert!(s.get_branch("b").unwrap().unwrap().0.unwrap().lease.is_none());
         // The same lease cannot be ended twice: the version moved.
         let item = Item { key: "b", version: &version, lease: &lease, alive: Some(&alive) };
-        assert_eq!(end_dead(&s, &[item], &|_, _, _| {}).unwrap(), vec![false]);
+        assert_eq!(end_dead(&s, &[item], &|_, _, _| {}, true).unwrap(), vec![false]);
     }
 
     /// Finding 3. A renewal that read an older state of the collector, and

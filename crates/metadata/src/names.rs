@@ -912,6 +912,16 @@ impl RefMap {
     /// ended. False: a writer holds it, or no proof says that it is dead. With
     /// no journal home, a lease counts as live: true only when there is none.
     pub fn end_dead(&self, infos: &[&RefInfo]) -> Result<Vec<bool>, RefError> {
+        self.end_leases(infos, true)
+    }
+
+    /// [`RefMap::end_dead`] with row 1 only (the rule of the collector): a
+    /// lease of another boot stays, with no watch (`BranchLog::end_dead_leases_now`).
+    pub fn end_dead_now(&self, infos: &[&RefInfo]) -> Result<Vec<bool>, RefError> {
+        self.end_leases(infos, false)
+    }
+
+    fn end_leases(&self, infos: &[&RefInfo], watch: bool) -> Result<Vec<bool>, RefError> {
         let mut out = vec![true; infos.len()];
         let branches: Vec<usize> = (0..infos.len()).filter(|n| matches!(infos[*n].kind, RefKind::Branch | RefKind::Temp)).collect();
         let Some(home) = &self.lease_home else {
@@ -921,7 +931,11 @@ impl RefMap {
             return Ok(out);
         };
         let names: Vec<&str> = branches.iter().map(|n| infos[*n].engine_name.as_str()).collect();
-        let ended = BranchLog::end_dead_leases(&self.store, &names, &**home, Some(self.node_id), self.on_wait.clone()).map_err(|e| RefError::Failed(e.to_string()))?;
+        let ended = match watch {
+            true => BranchLog::end_dead_leases(&self.store, &names, &**home, Some(self.node_id), self.on_wait.clone()),
+            false => BranchLog::end_dead_leases_now(&self.store, &names, &**home, Some(self.node_id)),
+        }
+        .map_err(|e| RefError::Failed(e.to_string()))?;
         for (n, done) in branches.into_iter().zip(ended) {
             out[n] = done;
         }

@@ -492,15 +492,15 @@ impl DictMetadataStore {
     ///
     /// Creates the entry (starting at 1) if it does not yet exist.
     ///
-    /// Saturates at `u64::MAX` — blocks at `u64::MAX` are *immortal* and will
-    /// never be garbage-collected.  A tracing warning is emitted the first time
-    /// a block reaches saturation.
+    /// Saturates at `u64::MAX`: the count stays there. The collector does not
+    /// read refcounts, so the block is still removed when no file or ref
+    /// reaches it. A tracing warning is emitted when a block reaches saturation.
     pub fn increment_refcount(&self, digest: &ObjectKey) {
         self.changes.fetch_add(1, Ordering::Relaxed);
         // A saturated count does not change.
         if self.change_refcount(digest, |c| (c != u64::MAX).then(|| c + 1)) == Some(u64::MAX) {
             tracing::warn!(
-                "refcount saturated for block — block is now immortal and will not be GC'd"
+                "refcount saturated for block — the count stays at its highest value"
             );
         }
     }
@@ -510,8 +510,8 @@ impl DictMetadataStore {
     /// Removes the entry entirely when the count reaches 0.
     /// Does nothing if `digest` is not tracked (no edit is written).
     ///
-    /// If the current count is `u64::MAX` (saturated / immortal), this is a
-    /// no-op — immortal blocks are never freed.
+    /// If the current count is `u64::MAX` (saturated), this is a no-op: the
+    /// count stays saturated (the collector does not read it).
     pub fn decrement_refcount(&self, digest: &ObjectKey) {
         self.changes.fetch_add(1, Ordering::Relaxed);
         self.change_refcount(digest, |c| (c != u64::MAX && c != 0).then(|| c - 1));
@@ -567,9 +567,9 @@ impl DictMetadataStore {
 
     /// Return the number of blocks whose reference count has saturated at `u64::MAX`.
     ///
-    /// Saturated blocks are *immortal* — they will never be garbage-collected.
-    /// A non-zero count here indicates the GC dead-letter queue has accumulated
-    /// blocks; this is surfaced as a warning in `slicefs scrub`.
+    /// The collector does not read refcounts: it removes a block when no file
+    /// or ref reaches it, also when its count is saturated. A non-zero count is
+    /// shown as a warning in `slicefs scrub`.
     ///
     /// A scrub-time scan: one cursor over the whole refcount tree plus the
     /// pending edits (`MapTree::for_each_value`), O(map) time and bounded
@@ -3418,7 +3418,7 @@ mod tests {
         // Decrement must be a no-op for saturated blocks
         store.decrement_refcount(&digest);
         assert_eq!(store.get_refcount(&digest), u64::MAX,
-            "decrement on saturated (u64::MAX) refcount must be a no-op — block is immortal");
+            "decrement on saturated (u64::MAX) refcount must be a no-op — the count stays saturated");
     }
 
     #[test]
