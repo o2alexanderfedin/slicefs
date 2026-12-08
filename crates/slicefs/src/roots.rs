@@ -26,7 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use metadata::commit::MAX_MESSAGE;
 use metadata::names::{check_user_name, short_prefix_lens, Fresh, LogItem, RefInfo, RefKind, RefMap};
 use serde::{Deserialize, Serialize};
-use slicefs::{Hashers, HostPlaces, StoreOpener};
+use crate::{Hashers, HostPlaces, StoreOpener};
 
 use crate::content;
 use crate::expiry;

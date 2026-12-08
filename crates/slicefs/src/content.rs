@@ -28,7 +28,7 @@ pub type Content = Arc<ChunkStore>;
 /// store) is owned by `crate::header`.
 pub use crate::header::{marker, FORMAT, FORMAT_FILE};
 use crate::header::{self, Header, Want};
-use slicefs::{Hashers, StoreOpener};
+use crate::{Hashers, StoreOpener};
 
 /// Refuse a path that is not an existing store (none of the directories `pack/`,
 /// `name/` and `branch/` of the engine layout, and no FORMAT file of an old store).
@@ -631,7 +631,7 @@ pub(crate) mod tests {
     /// across chunk and read-buffer boundaries.
     #[test]
     fn put_reader_key_equals_put_all_key() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let d = tempfile::TempDir::new().unwrap();
         let cs = crate::open::open(&app, d.path()).unwrap();
         let max = chunk_store::CHUNK_MAX as usize;
@@ -661,7 +661,7 @@ pub(crate) mod tests {
     /// written.
     #[test]
     fn a_new_store_gets_the_header_and_data_with_no_header_is_refused() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let d = tempfile::TempDir::new().unwrap();
         let cs = crate::open::open(&app, d.path()).unwrap();
         let k = put_all(&cs, b"hello").unwrap();

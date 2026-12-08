@@ -12,7 +12,7 @@
 //! - The texts are functions, so a test reads the same words as a user.
 //!
 //! The times of the lease are the ones of the engine `Tuning` of the store:
-//! the `Tuning` of the `App` (`slicefs::AppBuilder::tuning`). A test gives an
+//! the `Tuning` of the `App` (`crate::AppBuilder::tuning`). A test gives an
 //! `App` with shorter ones; a mount takes the defaults.
 
 use std::fmt::Write as _;
@@ -108,9 +108,9 @@ impl LeaseSetup {
 
 
 /// `system` with the machine id of `file` when `system` has none (see
-/// [`slicefs::host::host_ids_from`]).
+/// [`crate::host::host_ids_from`]).
 pub fn host_ids_from(system: HostIds, file: Option<&Path>, store: &Path, journal_dir: &Path) -> io::Result<HostIds> {
-    slicefs::host::host_ids_from(system, file, store, journal_dir)
+    crate::host::host_ids_from(system, file, store, journal_dir)
 }
 
 /// A time for a person: `250 ms`, `32 s`, `15 min`.

@@ -27,7 +27,7 @@ use std::sync::Arc;
 use metadata::names::{RefInfo, RefKind, RefMap};
 use metadata::store::CommitOutcome;
 use metadata::wal::WalConfig;
-use slicefs::{Hashers, HostPlaces, StoreOpener};
+use crate::{Hashers, HostPlaces, StoreOpener};
 use slicefs_traits::key::ObjectKey;
 
 use crate::filesystem::DirtyConfig;

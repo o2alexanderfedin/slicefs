@@ -128,7 +128,7 @@ mod tests {
 
     /// A seeded store with its engine refs.
     fn seeded() -> (tempfile::TempDir, std::path::PathBuf) {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::TempDir::new().unwrap();
         let src = dir.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
@@ -143,7 +143,7 @@ mod tests {
 
     #[test]
     fn an_ended_pin_is_deleted_and_a_pin_with_no_end_stays() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let (_dir, store) = seeded();
         let refs = crate::open::ref_map_for_write(&app, &store).unwrap();
         let from = refs.resolve(&crate::host::default_branch().unwrap(), |_| true).unwrap();
@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn a_clock_that_is_behind_the_newest_ref_deletes_nothing() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let (_dir, store) = seeded();
         let refs = crate::open::ref_map_for_write(&app, &store).unwrap();
         let from = refs.resolve(&crate::host::default_branch().unwrap(), |_| true).unwrap();
@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     fn an_ended_temporary_branch_is_deleted_and_one_that_a_writer_holds_stays() {
-        let app = slicefs::App::new(slicefs::Config::default()).unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let (_dir, store) = seeded();
         let refs = crate::open::ref_map_for_write(&app, &store).unwrap();
         let free = refs.create_temp(Some(10), fresh(1_000, 5)).unwrap();

@@ -9,7 +9,7 @@
 //! folder than the journal.
 //!
 //! The lease times of every store are the `Tuning` of the `App`
-//! (`slicefs::AppBuilder::tuning`): no open sets them.
+//! (`crate::AppBuilder::tuning`): no open sets them.
 
 use std::io;
 use std::path::Path;
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use chunk_store::{hasher_names, ChunkStore, ObjectHasher, Options, DEFAULT_HASHER};
 use metadata::names::RefMap;
 use metadata::store_io::StoreIo;
-use slicefs::{Hashers, HostPlaces, Location, OpenMode, StoreOpener};
+use crate::{Hashers, HostPlaces, Location, OpenMode, StoreOpener};
 use storage_engine::{BranchLog, Commit, OpenOptions, Reader, Store};
 
 use crate::content::{profile_of, Content, DEFAULT_ZSTD_LEVEL};
@@ -472,7 +472,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    use slicefs::{App, Config};
+    use crate::{App, Config};
     use storage_engine::HostIds;
 
     /// An `App` that records the mode of each open (the open matrix).

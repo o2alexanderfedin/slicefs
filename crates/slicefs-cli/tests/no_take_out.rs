@@ -11,10 +11,10 @@
 //! The flusher (`flusher.rs`) steps cells of other files, so it must never
 //! take one out of the map: its source has no removal text at all.
 
-const FILESYSTEM: &str = include_str!("../src/filesystem.rs");
-const HANDLERS: &str = include_str!("../src/handlers.rs");
-const FUSE_CALLBACKS: &str = include_str!("../src/fuse_callbacks.rs");
-const FLUSHER: &str = include_str!("../src/flusher.rs");
+const FILESYSTEM: &str = include_str!("../../slicefs/src/filesystem.rs");
+const HANDLERS: &str = include_str!("../../slicefs/src/handlers.rs");
+const FUSE_CALLBACKS: &str = include_str!("../../slicefs/src/fuse_callbacks.rs");
+const FLUSHER: &str = include_str!("../../slicefs/src/flusher.rs");
 
 /// The only functions that may remove a cell from the cell map.
 const ALLOWED: [&str; 4] = ["finalize", "finalize_locked", "reclaim_inode", "setattr_size_logged"];

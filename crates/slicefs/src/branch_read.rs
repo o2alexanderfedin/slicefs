@@ -14,7 +14,7 @@ use std::error::Error;
 use std::path::Path;
 
 use metadata::wal::{decode_record, Record};
-use slicefs::{Hashers, HostPlaces, StoreOpener};
+use crate::{Hashers, HostPlaces, StoreOpener};
 
 use crate::mount::{read_branch_state, BranchState};
 
