@@ -68,6 +68,10 @@ impl StoreOpener for App {
         }
         Ok(store)
     }
+
+    fn knows_flag(&self, name: &str) -> bool {
+        self.known_flags().iter().any(|f| f == name)
+    }
 }
 
 #[cfg(test)]

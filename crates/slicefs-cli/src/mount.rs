@@ -155,10 +155,22 @@ pub fn load_store_on(
     branch: Option<&str>,
     local: Option<&Path>,
 ) -> Result<LoadedStore, Box<dyn std::error::Error>> {
-    let app = crate::compose::current()?;
-    let opened = check_writable(&app, store_path)?;
-    let branch = branch_of(&app, branch)?;
-    let (io, log) = open_branch_io(&app, store_path, &branch, local, hash, meta_cache_size, None)?;
+    load_store_in(&crate::compose::current()?, store_path, wal_config, hash, meta_cache_size, branch, local)
+}
+
+/// [`load_store_on`] on the services of `app`.
+pub fn load_store_in(
+    app: &App,
+    store_path: &Path,
+    wal_config: WalConfig,
+    hash: Option<&str>,
+    meta_cache_size: usize,
+    branch: Option<&str>,
+    local: Option<&Path>,
+) -> Result<LoadedStore, Box<dyn std::error::Error>> {
+    let opened = check_writable(app, store_path)?;
+    let branch = branch_of(app, branch)?;
+    let (io, log) = open_branch_io(app, store_path, &branch, local, hash, meta_cache_size, None)?;
     let cs = Arc::clone(io.lock().unwrap().store());
     let state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
     if state.head.is_none() {
@@ -810,6 +822,13 @@ pub fn start(
     start_in(&crate::compose::current_with(&args.lease)?, store_path, args, backend)
 }
 
+/// The check of the collector thread of a mount of `store` before each round
+/// ([`header::refuse_beside_readers_in`]), with the places of `app`.
+fn readers_of(app: &App, store: &Path) -> crate::collector::ReaderCheck {
+    let (app, store) = (app.clone(), store.to_path_buf());
+    Box::new(move || header::refuse_beside_readers_in(&app, &store))
+}
+
 /// [`start`] on the services of `app`: every open of the store goes through
 /// it. `args.branch` names the branch (`None`: the branch of `app`), and
 /// `args.local_dir` is the journal folder of this mount (`None`: the one of
@@ -994,7 +1013,7 @@ pub fn start_in(
                 )
                 .into());
             }
-            let lock = header::lock_read_mount(store_path)?;
+            let lock = header::lock_read_mount_in(app, store_path)?;
             let (meta, io) = load_store_read_only_on(app, store_path, flag, meta_cache_size, args.branch.as_deref(), args.local_dir.as_deref())?;
             println!("{}", header::msg_mount_read_only(store_path, flag));
             reader_lock = Some(lock);
@@ -1108,7 +1127,7 @@ pub fn start_in(
     // SliceFS. A round waits for the lease of this mount to see it, so the
     // renew thread above is what lets a round end.
     let collector = collector_store.map(|store| {
-        crate::collector::CollectorThread::start_beside(store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), args.lease.sink.clone(), Some(store_path.to_path_buf()))
+        crate::collector::CollectorThread::start_beside(store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), args.lease.sink.clone(), Some(readers_of(app, store_path)))
     });
 
     let mut started = Started {
@@ -1808,10 +1827,12 @@ mod tests {
         ]
     }
 
-    /// A small seeded store at `<dir>/store`. With `flag`, its header gets
-    /// the test-only ro_compat flag line. Then `gc-tmp/bait` (one byte), as
-    /// bait for the cleanup of a writable open.
-    fn ro_fixture(flag: bool) -> TempDir {
+    /// A small seeded store at `<dir>/store`. Its header has the test-only
+    /// ro_compat flag line: a test opens it with the default services (the
+    /// flag is unknown), or with [`knowing`] for a normal store (a SliceFS
+    /// that knows the flag). Then `gc-tmp/bait` (one byte), as bait for the
+    /// cleanup of a writable open.
+    fn ro_fixture() -> TempDir {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         for (name, data) in source_files() {
@@ -1823,19 +1844,21 @@ mod tests {
         // The header is made once, with the test flag. A store "without" the
         // flag is a store for which this build knows the flag.
         crate::seed::run_seed_full(&store, &src, None, None, None, &[RO_FLAG_LINE.trim_end().to_string()]).unwrap();
-        if !flag {
-            header::testing::know_flag(&store, "test-ro-feature");
-        }
         std::fs::create_dir_all(store.join("gc-tmp")).unwrap();
         std::fs::write(store.join("gc-tmp").join("bait"), b"x").unwrap();
         dir
     }
 
-    /// Make the flag `line` count again in the header of `store`: this build
-    /// does not know it (the header is not rewritten).
-    fn append_line(store: &Path, line: &str) {
-        assert_eq!(line, RO_FLAG_LINE);
-        header::testing::forget_flag(store, "test-ro-feature");
+    /// The services of a SliceFS that knows the test-only flag (a header is a
+    /// create-once tag: the test gives the store to another `App` in place of
+    /// a change of the header).
+    fn knowing() -> App {
+        App::builder(slicefs::Config::default()).known_flag("test-ro-feature").build().unwrap()
+    }
+
+    /// [`start`] on the services of [`knowing`]: the flag does not count.
+    fn start_known(store: &Path, args: &StartArgs) -> Result<Started, Box<dyn std::error::Error>> {
+        start_in(&knowing(), store, args, None)
     }
 
     /// The start values of these tests: the commit timer with a short
@@ -1896,7 +1919,7 @@ mod tests {
     /// is seen.
     #[test]
     fn ro_compat_mount_writes_nothing() {
-        let dir = ro_fixture(true);
+        let dir = ro_fixture();
         let store = dir.path().join("store");
         let t0 = tree(&store);
         let s = start(&store, &ro_args(), None).expect("start");
@@ -1940,7 +1963,7 @@ mod tests {
     /// changed; `--follow-interval 0` and no value mount as before.
     #[test]
     fn a_ro_compat_store_does_not_follow() {
-        let dir = ro_fixture(true);
+        let dir = ro_fixture();
         let store = dir.path().join("store");
         let t0 = tree(&store);
         let args = StartArgs { read_only: true, follow_interval_secs: Some(5), ..ro_args() };
@@ -1993,13 +2016,13 @@ mod tests {
     /// runs.
     #[test]
     fn offline_commands_see_a_ro_compat_mount() {
-        let dir = ro_fixture(true);
+        let dir = ro_fixture();
         let store = dir.path().join("store");
         let s = start(&store, &ro_args(), None).expect("start");
         // A SliceFS that knows the flag: it decides the offline commands.
-        header::testing::know_flag(&store, "test-ro-feature");
+        let known = knowing();
         let results = [
-            ("gc", crate::gc::gc_report(&store, &crate::gc::GcOptions::default()).map(drop).map_err(|e| e.to_string())),
+            ("gc", crate::gc::gc_report_in(&known, &store, &crate::gc::GcOptions::default()).map(drop).map_err(|e| e.to_string())),
         ];
         for (name, r) in results {
             let err = r.err().unwrap_or_else(|| panic!("{name} is refused while a read-only mount runs"));
@@ -2009,7 +2032,7 @@ mod tests {
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         s.stop();
         assert!(!crate::stats::store_stats(&crate::compose::current().unwrap(), &store).unwrap().mounted, "not mounted after stop");
-        crate::gc::gc_report(&store, &crate::gc::GcOptions::default()).expect("gc runs after the unmount");
+        crate::gc::gc_report_in(&known, &store, &crate::gc::GcOptions::default()).expect("gc runs after the unmount");
     }
 
     /// A writable mount is fenced by the lease of its branch, not by a lock of
@@ -2019,26 +2042,26 @@ mod tests {
     /// until the end of `stop`. After `stop`, the branch has no writer.
     #[test]
     fn a_writable_mount_is_fenced_by_its_lease_and_holds_its_mounted_lock_until_stop() {
-        let dir = ro_fixture(false);
+        let dir = ro_fixture();
         let store = dir.path().join("store");
         let host = crate::host::default_branch().unwrap();
-        let s = start(&store, &ro_args(), None).expect("start");
+        let s = start_known(&store, &ro_args()).expect("start");
         assert_eq!(s.access, header::Access::ReadWrite);
         let writer = |store: &Path| crate::content::ref_map(store).unwrap().list(&[metadata::names::RefKind::Branch]).unwrap().iter().find_map(|i| (i.engine_name == host).then(|| crate::content::ref_map(store).unwrap().writer(i)).flatten());
         assert!(writer(&store).is_some(), "the lease names the writer of the branch");
-        let err = start(&store, &ro_args(), None).err().expect("a second mount of the branch is refused").to_string();
+        let err = start_known(&store, &ro_args()).err().expect("a second mount of the branch is refused").to_string();
         assert_eq!(err, crate::lease::busy_text(&host), "{err}");
         // Another branch of this machine: the mounted lock refuses it, and the
         // refusal leaves the requests of the live server alone.
         let request = store.join("ctl").join("probe.req");
         std::fs::write(&request, b"x").unwrap();
         let other = StartArgs { branch: Some("other".into()), ..ro_args() };
-        let err = start(&store, &other, None).err().expect("a second mount on this machine is refused").to_string();
+        let err = start_known(&store, &other).err().expect("a second mount on this machine is refused").to_string();
         assert!(err.contains("held by another process"), "{err}");
         assert!(request.exists(), "the refused mount did not clean ctl/");
         std::fs::remove_file(&request).unwrap();
         let t0 = tree(&store);
-        let seed = crate::seed::run_seed(&store, &dir.path().join("src"), None).expect_err("seed is refused");
+        let seed = crate::seed::run_seed_full_in(&knowing(), &store, &dir.path().join("src"), None, None, None, &[]).expect_err("seed is refused");
         assert!(!seed.to_string().is_empty());
         assert!(tree(&store) == t0, "the refused seed wrote nothing");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
@@ -2054,10 +2077,10 @@ mod tests {
     /// collector).
     #[test]
     fn a_mount_with_a_gc_interval_writes_no_gc_file() {
-        let dir = ro_fixture(false);
+        let dir = ro_fixture();
         let store = dir.path().join("store");
         let args = StartArgs { gc_interval_secs: 1, ..ro_args() };
-        let s = start(&store, &args, None).expect("start");
+        let s = start_known(&store, &args).expect("start");
         assert_eq!(s.access, header::Access::ReadWrite);
         std::thread::sleep(Duration::from_millis(1200));
         let names = |p: &Path| -> Vec<String> {
@@ -2076,10 +2099,10 @@ mod tests {
     /// takes a few ms.
     #[test]
     fn a_stop_does_not_wait_for_a_thread_tick() {
-        let dir = ro_fixture(false);
+        let dir = ro_fixture();
         let store = dir.path().join("store");
         let args = StartArgs { commit_interval_secs: 30, ..Default::default() };
-        let s = start(&store, &args, None).expect("start");
+        let s = start_known(&store, &args).expect("start");
         // The threads are now in their waits.
         std::thread::sleep(Duration::from_millis(50));
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
@@ -2093,10 +2116,10 @@ mod tests {
     /// tree, so the tree compare sees the writes of a mount.
     #[test]
     fn a_normal_mount_changes_the_tree() {
-        let dir = ro_fixture(false);
+        let dir = ro_fixture();
         let store = dir.path().join("store");
         let t0 = tree(&store);
-        let s = start(&store, &ro_args(), None).expect("start");
+        let s = start_known(&store, &ro_args()).expect("start");
         assert_eq!(s.access, header::Access::ReadWrite);
         assert_eq!(read_file(&s.fs, 1, "a.txt"), source_files()[0].1);
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
@@ -2109,7 +2132,7 @@ mod tests {
     /// before it takes a lock, and its tree does not change.
     #[test]
     fn ro_compat_refuses_a_temp_mount() {
-        let dir = ro_fixture(true);
+        let dir = ro_fixture();
         let store = dir.path().join("store");
         let h = branch_state(&store).head.unwrap().commit;
         let t0 = tree(&store);
@@ -2123,17 +2146,17 @@ mod tests {
     /// records to replay (a crash), and writes nothing.
     #[test]
     fn ro_compat_refuses_a_pending_write_log() {
-        let dir = ro_fixture(false);
+        let dir = ro_fixture();
         let store = dir.path().join("store");
         {
-            let (meta, io, log) = load_store(&store, WalConfig::PerOp, None).unwrap();
+            let (meta, io, log) = load_store_in(&knowing(), &store, WalConfig::PerOp, None, NODE_CACHE_BYTES, None, None).unwrap();
             let fs = SliceFsFilesystem::new(meta, io, Some(store.clone()));
             assert!(matches!(handlers::handle_mkdir(&fs, 1, "d", 0o755, 0, 0, 0), EntryResult::Ok(..)), "mkdir");
             fs.meta().flush_wal().unwrap();
             drop(fs); // a crash: no commit, no destroy (the journal is not locked any more)
             drop(log); // the journal lock ends with the process of a crash
         }
-        append_line(&store, RO_FLAG_LINE);
+        // From here the default services open the store: the flag counts.
         let n = journal_requests(&store);
         assert!(n >= 1, "the write log has the mkdir record");
         let t0 = tree(&store);
@@ -2149,12 +2172,12 @@ mod tests {
     /// refuse a ro_compat mount.
     #[test]
     fn a_ro_compat_mount_with_an_empty_log_is_not_refused() {
-        let dir = ro_fixture(false);
+        let dir = ro_fixture();
         let store = dir.path().join("store");
-        let s = start(&store, &ro_args(), None).expect("a normal start");
+        let s = start_known(&store, &ro_args()).expect("a normal start");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         s.stop();
-        append_line(&store, RO_FLAG_LINE);
+        // From here the default services open the store: the flag counts.
         let s = start(&store, &ro_args(), None).expect("an empty log is not refused");
         assert_eq!(s.access, ro_access());
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
@@ -2166,12 +2189,12 @@ mod tests {
     /// is a new branch. Nothing is written.
     #[test]
     fn a_ro_compat_mount_refuses_a_ref_mount() {
-        let dir = ro_fixture(false);
+        let dir = ro_fixture();
         let store = dir.path().join("store");
-        let s = start(&store, &ro_args(), None).expect("a normal start");
+        let s = start_known(&store, &ro_args()).expect("a normal start");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         s.stop();
-        append_line(&store, RO_FLAG_LINE);
+        // From here the default services open the store: the flag counts.
         let hash = "ab".repeat(33);
         for args in [
             StartArgs { root: Some("v1".into()), ..ro_args() },

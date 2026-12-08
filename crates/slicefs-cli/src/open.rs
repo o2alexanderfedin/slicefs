@@ -140,7 +140,7 @@ pub fn open_copy_target(
     branch: &str,
     local: Option<&Path>,
 ) -> io::Result<(Content, Arc<BranchLog>)> {
-    let header = header::check_copy_target(store)?;
+    let header = header::check_copy_target_in(app, store)?;
     let hasher = hasher_of(app, store, Some(&header))?;
     let opts = front_options(hasher, Some(&header), false);
     let at = location(store)?;
@@ -304,7 +304,7 @@ fn ref_map_for(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, wr
 /// copy get the proof of a lock file: a killed run leaves no lease that makes a
 /// later gc of the copy wait.
 pub fn copy_ref_map(app: &(impl StoreOpener + Hashers), store: &Path) -> io::Result<RefMap> {
-    let header = header::check_copy_target(store)?;
+    let header = header::check_copy_target_in(app, store)?;
     let salt = header.boundary_salt();
     let node = header.node().ok_or_else(|| io::Error::other("the store header has no node line"))?;
     let hasher = hasher_of(app, store, Some(&header))?;

@@ -256,7 +256,7 @@ pub fn check_write_full(
             })
         }
     };
-    let opened = header::check_with_lines(store, Want::Write, new.unwrap_or(DEFAULT_HASHER), profile.unwrap_or(ChunkProfile::DEFAULT), new_salt, lines)?;
+    let opened = header::check_with_lines_in(&app, store, Want::Write, new.unwrap_or(DEFAULT_HASHER), profile.unwrap_or(ChunkProfile::DEFAULT), new_salt, lines)?;
     check_profile(store, opened.header.as_ref(), profile)?;
     // A header that a parallel create installed after the read above.
     if let Some(v) = new_salt {

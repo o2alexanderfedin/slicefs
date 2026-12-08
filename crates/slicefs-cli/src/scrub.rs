@@ -512,7 +512,7 @@ fn scrub_with(
     let infos = refs.list_all().map_err(|e| format!("failed to list the refs: {e}"))?;
     // The writers (the leases of the branches), and a read-only mount (it holds
     // the shared store lock): the store is mounted. Each writer is a warning.
-    let mut mounted = crate::header::store_lock_held(store_path);
+    let mut mounted = crate::header::store_lock_held_in(app, store_path);
     for info in &infos {
         if refs.writer(info).is_some() {
             mounted = true;

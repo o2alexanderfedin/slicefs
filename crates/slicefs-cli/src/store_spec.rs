@@ -373,7 +373,7 @@ mod tests {
             assert!(e.to_string().contains(NO_FEATURE), "{e}");
         }
         assert!(crate::content::require_store(s3_store).unwrap_err().contains(NO_FEATURE));
-        assert!(crate::header::only_engine_leftovers(s3_store).unwrap_err().to_string().contains(NO_FEATURE));
+        assert!(crate::header::only_engine_leftovers_in(&slicefs::App::new(slicefs::Config::default()).unwrap(), s3_store).unwrap_err().to_string().contains(NO_FEATURE));
     }
 
     #[cfg(feature = "s3")]

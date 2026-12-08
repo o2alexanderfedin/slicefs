@@ -259,13 +259,13 @@ fn classify_dst(app: &impl StoreOpener, dst: &Path, src: &Path, node: [u8; 16], 
     // A directory with engine directories only, and no tag, no branch and no
     // segment, is what a crash leaves between the first write of the header
     // and its publish: it is new.
-    if parsed.is_none() && header::only_engine_leftovers(dst)? {
+    if parsed.is_none() && header::only_engine_leftovers_in(app, dst)? {
         return Ok(Dst::New);
     }
     let Some(h) = parsed.filter(|h| h.rehash_of() == Some(node)) else {
         return Err(msg_not_a_copy(dst, src).into());
     };
-    if header::rehash_done(dst)? {
+    if header::rehash_done_in(app, dst)? {
         return Ok(Dst::Done);
     }
     if h.hash() != Some(target.name()) || content::profile_of(Some(&h)) != profile || h.boundary_salt() != salt {
@@ -301,13 +301,13 @@ pub fn rehash_report_with_in(app: &(impl StoreOpener + HostPlaces + Hashers), ar
     {
         return Err(format!("{} is the source store: rehash writes a copy, so give another path", d.display()).into());
     }
-    let _src_lock = header::lock_read_mount(src).map_err(|e| msg_src_busy(src, &e.to_string()))?;
+    let _src_lock = header::lock_read_mount_in(app, src).map_err(|e| msg_src_busy(src, &e.to_string()))?;
     // The header is read for read only: nothing here may write the source.
     let src_header = header::check_in(app, src, Want::Read)?.header;
     // A store that this build may not write is refused too, as before: its
     // unknown flag (and the lines of its feature) would be lost in a copy.
     if let Some(h) = &src_header {
-        header::decide(src, h, Want::Write)?;
+        header::decide_in(app, src, h, Want::Write)?;
     }
     let tree_salt = src_header.as_ref().and_then(header::Header::boundary_salt);
     let src_hasher = crate::open::hasher_of(app, src, src_header.as_ref())?;
@@ -370,7 +370,7 @@ pub fn rehash_report_with_in(app: &(impl StoreOpener + HostPlaces + Hashers), ar
         std::fs::create_dir_all(dst)?;
     }
     if let Dst::New = kind {
-        header::create_copy(dst, target, target_profile, tree_salt, node)?;
+        header::create_copy_in(app, dst, target, target_profile, tree_salt, node)?;
         progress("rehash: header of the new store written");
     }
     if on_disk {

@@ -161,7 +161,7 @@ fn gc_with(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, o
     // An existing store only, then the store header, before anything writes.
     crate::content::require_store_in(app, store_path)?;
     crate::header::check_in(app, store_path, crate::header::Want::Write)?;
-    crate::header::refuse_beside_readers(store_path)?;
+    crate::header::refuse_beside_readers_in(app, store_path)?;
 
     let before = store_usage_in(app, store_path)?;
 
