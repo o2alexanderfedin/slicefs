@@ -199,7 +199,7 @@ fn setup() -> (TempDir, PathBuf, PathBuf) {
     fs::create_dir_all(&src).unwrap();
     fs::write(src.join("seed.txt"), b"seed-file\n").unwrap();
     let store = dir.path().join("store");
-    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+    slicefs_cli::seed::run_seed(&app(), &store, &src, None).unwrap();
     let mp = dir.path().join("mnt");
     wait_container_age();
     (dir, store, mp)

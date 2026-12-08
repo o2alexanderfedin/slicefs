@@ -28,14 +28,15 @@ const DEADLINE: Duration = Duration::from_secs(30);
 /// A seeded store with one small file `a.txt`. Returns the folder that
 /// holds it, the store and the ID of its branch `main`.
 fn seeded() -> (TempDir, PathBuf, RefId) {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&app, &store, &src, None).unwrap();
     let host = slicefs_cli::host::default_branch().unwrap();
-    let main = slicefs_cli::content::ref_map(&store).unwrap().resolve(&host, |_| true).unwrap().id;
+    let main = slicefs_cli::open::ref_map(&app, &store).unwrap().resolve(&host, |_| true).unwrap().id;
     (dir, store, main)
 }
 
@@ -65,7 +66,8 @@ fn write_file(fs: &slicefs_cli::filesystem::SliceFsFilesystem, name: &str, bytes
 /// A writable mount of the default branch, with no commit timer and no
 /// automatic GC.
 fn mount(store: &Path) -> Started {
-    start(store, &StartArgs::default(), None).unwrap_or_else(|e| panic!("start: {e}"))
+    let app = common::app(None);
+    start(&app, store, &StartArgs::default(), None).unwrap_or_else(|e| panic!("start: {e}"))
 }
 
 /// A crash: sync the write log, then stop with no `shutdown`.
@@ -333,9 +335,10 @@ fn a_stop_with_no_shutdown_claims_no_more_requests() {
 /// mount. The refused start leaves no lease, and an offline command works.
 #[test]
 fn a_ctl_file_refuses_the_mount() {
+    let app = common::app(None);
     let (dir, store, _main) = seeded();
     std::fs::write(store.join("ctl"), b"not a directory").unwrap();
-    let err = match start(&store, &StartArgs::default(), None) {
+    let err = match start(&app, &store, &StartArgs::default(), None) {
         Ok(started) => {
             started.stop();
             panic!("a ctl file must refuse the mount");
@@ -353,10 +356,11 @@ fn a_ctl_file_refuses_the_mount() {
 /// it makes no `ctl/`.
 #[test]
 fn mode_is_offline_when_the_store_is_free() {
+    let app = common::app(None);
     let (dir, store, main) = seeded();
     let run = command(dir.path(), "commit", false, "root", "commit", &store, &[]);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    let target = slicefs_cli::content::ref_map(&store).unwrap().resolve(&main.to_string(), |_| true).unwrap().commit_key();
+    let target = slicefs_cli::open::ref_map(&app, &store).unwrap().resolve(&main.to_string(), |_| true).unwrap().commit_key();
     assert_eq!(run.stdout.trim_end(), target.to_hex(), "the hash of the branch");
     assert!(std::fs::symlink_metadata(store.join("ctl")).is_err(), "no ctl entry");
 }
@@ -366,16 +370,17 @@ fn mode_is_offline_when_the_store_is_free() {
 /// and after it the branch has no writer.
 #[test]
 fn an_offline_command_of_a_free_branch_takes_its_lease_and_frees_it() {
+    let app = common::app(None);
     let (dir, store, main) = seeded();
     let started = mount(&store);
     write_file(&started.fs, "crash.txt", b"written before the crash");
     crash(started);
     assert!(common::writer_of(&store, &common::branch()).is_none(), "the crash gave the lease back");
-    let before = slicefs_cli::content::ref_map(&store).unwrap().resolve(&main.to_string(), |_| true).unwrap().commit_key();
+    let before = slicefs_cli::open::ref_map(&app, &store).unwrap().resolve(&main.to_string(), |_| true).unwrap().commit_key();
     let run = command(dir.path(), "recover", false, "root", "commit", &store, &[]);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert!(run.stderr.contains("Replayed"), "the command replayed the log: {}", run.stderr);
-    let after = slicefs_cli::content::ref_map(&store).unwrap().resolve(&main.to_string(), |_| true).unwrap().commit_key();
+    let after = slicefs_cli::open::ref_map(&app, &store).unwrap().resolve(&main.to_string(), |_| true).unwrap().commit_key();
     assert_ne!(after, before, "the replay made a commit");
     assert_eq!(run.stdout.trim_end(), after.to_hex());
     assert!(common::writer_of(&store, &common::branch()).is_none(), "the command gave the lease back");
@@ -413,6 +418,7 @@ fn an_unreadable_server_lock_is_named() {
 /// with no request.
 #[test]
 fn a_commit_goes_to_the_mount_and_a_create_runs_beside_it() {
+    let app = common::app(None);
     let (dir, store, main) = seeded();
     let started = mount(&store);
     match slicefs_cli::handlers::handle_create(&started.fs, 1, "w.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
@@ -430,7 +436,7 @@ fn a_commit_goes_to_the_mount_and_a_create_runs_beside_it() {
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert!(spool_files(&store).is_empty(), "no request file stays: {:?}", spool_files(&store));
     unmount(started);
-    let infos = slicefs_cli::content::ref_map(&store).unwrap().list_all().unwrap();
+    let infos = slicefs_cli::open::ref_map(&app, &store).unwrap().list_all().unwrap();
     let mine = infos.iter().find(|i| i.id == main).unwrap();
     assert_eq!(mine.commit_key().to_hex(), printed, "the head of the mounted branch is the reply");
     assert!(infos.iter().any(|i| i.props.name.as_deref() == Some("beside")));

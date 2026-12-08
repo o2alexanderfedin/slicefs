@@ -51,7 +51,8 @@ fn names(files: &[(String, Vec<u8>)]) -> Vec<String> {
 /// Read the files of the store as a mount does, with no FUSE: start the mount
 /// code, look each path up, read it, stop.
 fn read_all(store: &Path, paths: &[String]) -> Vec<Vec<u8>> {
-    let started = start(store, &StartArgs::default(), None).unwrap();
+    let app = common::app(None);
+    let started = start(&app, store, &StartArgs::default(), None).unwrap();
     let out = paths
         .iter()
         .map(|p| {
@@ -86,10 +87,11 @@ fn format_text(store: &Path) -> String {
 
 #[test]
 fn a_new_store_has_engine_spaces_and_no_old_files() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let files = source(dir.path());
     let store = dir.path().join("store");
-    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    seed::run_seed(&app, &store, &dir.path().join("src"), None).unwrap();
 
     assert!(store.join("pack").is_dir(), "pack/ exists");
     for old in ["packs", "index", "MANIFEST", "TRUST", "gc-tmp", "idx-tmp"] {
@@ -116,10 +118,11 @@ fn a_new_store_has_engine_spaces_and_no_old_files() {
 
 #[test]
 fn a_new_store_says_format_10_with_the_engine_flag() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     source(dir.path());
     let store = dir.path().join("store");
-    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    seed::run_seed(&app, &store, &dir.path().join("src"), None).unwrap();
     let text = format_text(&store);
     assert!(text.starts_with("slicefs-store 10 "), "{text}");
     let flag = format!("incompat {} {}", header::ENGINE_FLAG, header::ENGINE_RELEASE);
@@ -131,7 +134,8 @@ fn a_new_store_says_format_10_with_the_engine_flag() {
 
 /// The ids of the objects of a file.
 fn file_ids(store: &Path, path: &str) -> Vec<ObjectId> {
-    let started = start(store, &StartArgs::default(), None).unwrap();
+    let app = common::app(None);
+    let started = start(&app, store, &StartArgs::default(), None).unwrap();
     let (ino, _) = lookup(&started, path);
     let cs = std::sync::Arc::clone(started.fs.content());
     let mut ids = Vec::new();
@@ -144,6 +148,7 @@ fn file_ids(store: &Path, path: &str) -> Vec<ObjectId> {
 
 #[test]
 fn a_sha256_store_with_16mib_chunks_round_trips() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
@@ -152,7 +157,7 @@ fn a_sha256_store_with_16mib_chunks_round_trips() {
     std::fs::write(src.join("big.bin"), &big).unwrap();
     let store = dir.path().join("store");
     let profile = ChunkProfile::new(1 << 20, 4 << 20, 16 << 20).unwrap();
-    seed::run_seed_with(&store, &src, Some("sha256"), Some(profile)).unwrap();
+    seed::run_seed_with(&app, &store, &src, Some("sha256"), Some(profile)).unwrap();
 
     let text = format_text(&store);
     assert!(text.lines().any(|l| l == "hash sha256"), "{text}");
@@ -181,22 +186,24 @@ fn old_store(n: u32) -> TempDir {
 
 /// Every command that opens a store, as (name, error text or None).
 fn open_commands(store: &Path, scratch: &Path) -> Vec<(&'static str, Option<String>)> {
+    let app = common::app(None);
     let e = |r: Result<(), Box<dyn std::error::Error>>| r.err().map(|e| e.to_string());
     let io = |r: std::io::Result<content::Content>| r.err().map(|e| e.to_string());
     vec![
-        ("content::open", io(content::open(store))),
-        ("content::open_read_only", io(content::open_read_only(store))),
-        ("mount start", start(store, &StartArgs::default(), None).err().map(|e| e.to_string())),
-        ("scrub", e(scrub::run_scrub(store, false))),
-        ("stats", stats::store_stats(&slicefs_cli::compose::current().unwrap(), store).err().map(|e| e.to_string())),
-        ("gc", gc::gc_report(store, &gc::GcOptions::default()).err().map(|e| e.to_string())),
-        ("seed", e(seed::run_seed(store, scratch, None))),
-        ("rehash", rehash::run_rehash(store, Some(&scratch.join("copy")), Some("sha256"), None, false).err().map(|e| e.to_string())),
+        ("open::open", io(slicefs_cli::open::open(&app, store))),
+        ("open::open_read_only", io(slicefs_cli::open::open_read_only(&app, store))),
+        ("mount start", start(&app, store, &StartArgs::default(), None).err().map(|e| e.to_string())),
+        ("scrub", e(scrub::run_scrub(&app, store, false))),
+        ("stats", stats::store_stats(&app, store).err().map(|e| e.to_string())),
+        ("gc", gc::gc_report(&app, store, &gc::GcOptions::default()).err().map(|e| e.to_string())),
+        ("seed", e(seed::run_seed(&app, store, scratch, None))),
+        ("rehash", rehash::run_rehash(&app, store, Some(&scratch.join("copy")), Some("sha256"), None, false).err().map(|e| e.to_string())),
     ]
 }
 
 #[test]
 fn a_format_9_store_is_refused_by_number() {
+    let app = common::app(None);
     // Every FORMAT file is refused, also one that says 10: this SliceFS keeps
     // the header in the engine, so such a directory is not a store of it.
     for n in [4, 7, 9, 10, 11] {
@@ -214,22 +221,23 @@ fn a_format_9_store_is_refused_by_number() {
     // A header in the tag with a newer number has its own text.
     let dir = TempDir::new().unwrap();
     common::make_header(dir.path(), "slicefs-store 11 (x)\nany other layout\n");
-    let err = content::open(dir.path()).err().expect("refused").to_string();
+    let err = slicefs_cli::open::open(&app, dir.path()).err().expect("refused").to_string();
     assert!(err.contains("newer SliceFS") && err.contains("store format 11"), "{err}");
     // And an older number in the tag is refused with the number.
     let dir = TempDir::new().unwrap();
     common::make_header(dir.path(), "slicefs-store 9 (x)\nany other layout\n");
-    let err = content::open(dir.path()).err().expect("refused").to_string();
+    let err = slicefs_cli::open::open(&app, dir.path()).err().expect("refused").to_string();
     assert!(err.contains("store format 9 is not supported") && err.contains("no migration tool"), "{err}");
 }
 
 /// A store whose header has the unknown hash or the profile above 16 MiB.
 #[test]
 fn an_unknown_hash_and_a_profile_above_16mib_are_refused_with_their_name() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     source(dir.path());
     let store = dir.path().join("store");
-    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    seed::run_seed(&app, &store, &dir.path().join("src"), None).unwrap();
     let good = format_text(&store);
 
     // An unknown hash: every open names it. (The header is made with another
@@ -237,9 +245,9 @@ fn an_unknown_hash_and_a_profile_above_16mib_are_refused_with_their_name() {
     let unknown = TempDir::new().unwrap();
     common::make_header(unknown.path(), &good.replace("hash blake3-256", "hash md5-fast"));
     for (name, err) in [
-        ("content::open", content::open(unknown.path()).err().map(|e| e.to_string())),
-        ("content::open_read_only", content::open_read_only(unknown.path()).err().map(|e| e.to_string())),
-        ("mount start", start(unknown.path(), &StartArgs::default(), None).err().map(|e| e.to_string())),
+        ("open::open", slicefs_cli::open::open(&app, unknown.path()).err().map(|e| e.to_string())),
+        ("open::open_read_only", slicefs_cli::open::open_read_only(&app, unknown.path()).err().map(|e| e.to_string())),
+        ("mount start", start(&app, unknown.path(), &StartArgs::default(), None).err().map(|e| e.to_string())),
     ] {
         let err = err.unwrap_or_else(|| panic!("{name}: an unknown hash opened"));
         assert!(err.contains("md5-fast"), "{name}: {err}");
@@ -250,8 +258,8 @@ fn an_unknown_hash_and_a_profile_above_16mib_are_refused_with_their_name() {
     let big = TempDir::new().unwrap();
     common::make_header(big.path(), &format!("{good}chunks 1048576 4194304 33554432\n{flag}"));
     for (name, err) in [
-        ("content::open", content::open(big.path()).err().map(|e| e.to_string())),
-        ("mount start", start(big.path(), &StartArgs::default(), None).err().map(|e| e.to_string())),
+        ("open::open", slicefs_cli::open::open(&app, big.path()).err().map(|e| e.to_string())),
+        ("mount start", start(&app, big.path(), &StartArgs::default(), None).err().map(|e| e.to_string())),
     ] {
         let err = err.unwrap_or_else(|| panic!("{name}: a 32 MiB profile opened"));
         assert!(err.contains("bad chunks line") && err.contains("33554432"), "{name}: {err}");
@@ -259,34 +267,36 @@ fn an_unknown_hash_and_a_profile_above_16mib_are_refused_with_their_name() {
     // The largest profile that is allowed (max 16 MiB) opens.
     let ok = TempDir::new().unwrap();
     common::make_header(ok.path(), &format!("{good}chunks 1048576 4194304 16777216\n{flag}"));
-    assert_eq!(content::open(ok.path()).unwrap().profile().max(), 16 << 20);
+    assert_eq!(slicefs_cli::open::open(&app, ok.path()).unwrap().profile().max(), 16 << 20);
 }
 
 #[test]
 fn a_hash_option_that_differs_from_the_store_is_refused_and_names_rehash() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     source(dir.path());
     let store = dir.path().join("store");
-    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    seed::run_seed(&app, &store, &dir.path().join("src"), None).unwrap();
     let before = format_text(&store);
-    let err = content::select_hash(&store, Some("sha256")).unwrap_err().to_string();
+    let err = content::select_hash(&app, &store, Some("sha256")).unwrap_err().to_string();
     assert!(err.contains("has the hash blake3-256") && err.contains("slicefs rehash --to sha256"), "{err}");
     let args = StartArgs { hash: Some("sha256".to_string()), ..StartArgs::default() };
-    let err = start(&store, &args, None).err().expect("a mount with another hash is refused").to_string();
+    let err = start(&app, &store, &args, None).err().expect("a mount with another hash is refused").to_string();
     assert!(err.contains("slicefs rehash --to sha256"), "{err}");
     assert_eq!(format_text(&store), before, "a refusal does not change the header");
     // The same hash is accepted.
-    content::select_hash(&store, Some("blake3-256")).unwrap();
+    content::select_hash(&app, &store, Some("blake3-256")).unwrap();
 }
 
 /// Write 2 MB of text-like bytes through a mount that uses the zstd level
 /// `level`, and give the growth of `pack/` in bytes.
 fn pack_growth_at_level(level: i32) -> u64 {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     let store = dir.path().join("store");
-    seed::run_seed(&store, &src, None).unwrap();
+    seed::run_seed(&app, &store, &src, None).unwrap();
     let size = |s: &Path| common::pack_state(s).iter().map(|(_, n)| n).sum::<u64>();
     let before = size(&store);
     // Words of a small alphabet in a random order: zstd finds more of the
@@ -294,7 +304,7 @@ fn pack_growth_at_level(level: i32) -> u64 {
     let words: [&[u8]; 8] = [b"slice ", b"store ", b"chunk ", b"object ", b"engine ", b"pack ", b"hash ", b"zstd "];
     let text: Vec<u8> = data(5, 600_000).iter().flat_map(|b| words[usize::from(*b) % words.len()].iter().copied()).take(2_000_000).collect();
     let args = StartArgs { zstd_level: level, ..StartArgs::default() };
-    let started = start(&store, &args, None).unwrap();
+    let started = start(&app, &store, &args, None).unwrap();
     // The level is the one of the open: the front did not open its writer
     // again to change it (the tuning of the front keeps the level it was
     // opened with).
@@ -321,13 +331,14 @@ fn compression_sets_the_engine_level() {
 /// level that the old store used (3), not at the engine default (1).
 #[test]
 fn an_open_with_no_level_writes_at_zstd_level_3() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     source(dir.path());
     let store = dir.path().join("store");
-    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
-    assert_eq!(content::open(&store).unwrap().tuning().zstd_level, content::DEFAULT_ZSTD_LEVEL);
+    seed::run_seed(&app, &store, &dir.path().join("src"), None).unwrap();
+    assert_eq!(slicefs_cli::open::open(&app, &store).unwrap().tuning().zstd_level, content::DEFAULT_ZSTD_LEVEL);
     assert_eq!(content::DEFAULT_ZSTD_LEVEL, 3);
-    assert_eq!(content::store_io(&store).unwrap().store().tuning().zstd_level, 3);
+    assert_eq!(slicefs_cli::open::store_io(&app, &store).unwrap().store().tuning().zstd_level, 3);
 }
 
 #[test]
@@ -371,16 +382,17 @@ fn branches(store: &Path) -> Vec<String> {
 
 #[test]
 fn a_mount_commits_to_the_branch_of_this_host() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let files = source(dir.path());
     let store = dir.path().join("store");
-    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    seed::run_seed(&app, &store, &dir.path().join("src"), None).unwrap();
     let host = slicefs_cli::host::default_branch().unwrap();
     assert_eq!(branches(&store), vec![host.clone()], "seed commits to the branch of this host");
 
     // A mount writes 3 files and commits them; they are in the head record of
     // the branch of this host, and in no other branch.
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     let before = started.fs.meta().current_root();
     let new = [("one.txt", b"first".to_vec()), ("two.bin", data(11, 200_000)), ("three.txt", b"third".to_vec())];
     for (name, bytes) in &new {
@@ -397,7 +409,7 @@ fn a_mount_commits_to_the_branch_of_this_host() {
     let es = chunk_store::engine::dir_store(&store).unwrap();
     let reader = storage_engine::Reader::open_branch(&es, &host, false).unwrap();
     assert_eq!(reader.commit().kind, metadata::kinds::K_COMMIT);
-    let cs = content::open_read_only(&store).unwrap();
+    let cs = slicefs_cli::open::open_read_only(&app, &store).unwrap();
     let head = metadata::commit::read_head(&cs, reader.commit()).unwrap();
     assert_eq!(head.commit.0, reader.commit().root.0, "the root of the engine commit is the head commit");
     let props = metadata::names::Props::decode(&reader.commit().note).unwrap();
@@ -415,16 +427,17 @@ fn a_mount_commits_to_the_branch_of_this_host() {
 
 #[test]
 fn a_branch_option_writes_that_branch() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     source(dir.path());
     let store = dir.path().join("store");
-    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    seed::run_seed(&app, &store, &dir.path().join("src"), None).unwrap();
     let host = slicefs_cli::host::default_branch().unwrap();
 
     // `--branch other` is a new branch: it starts empty (the seed is on the
     // branch of the host), and it is the only one that the mount writes.
     let args = StartArgs { branch: Some("other".to_string()), ..StartArgs::default() };
-    let started = start(&store, &args, None).unwrap();
+    let started = start(&app, &store, &args, None).unwrap();
     assert!(started.fs.test_lookup(1, "a.txt").is_err(), "a new branch has no file of the seed");
     write_file(&started, "mine.txt", b"on the other branch");
     started.fs.meta().commit().unwrap();
@@ -436,11 +449,11 @@ fn a_branch_option_writes_that_branch() {
     });
 
     // The other branch reads back; the branch of the host is as the seed left it.
-    let started = start(&store, &args, None).unwrap();
+    let started = start(&app, &store, &args, None).unwrap();
     let (ino, size) = lookup(&started, "mine.txt");
     assert_eq!(started.fs.test_read(ino, 0, size as u32).unwrap(), b"on the other branch");
     started.stop();
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     assert!(started.fs.test_lookup(1, "mine.txt").is_err(), "the branch of the host has no file of the other branch");
     assert!(started.fs.test_lookup(1, "a.txt").is_ok());
     started.stop();
@@ -448,35 +461,37 @@ fn a_branch_option_writes_that_branch() {
 
 #[test]
 fn a_second_writer_of_a_branch_is_refused() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     source(dir.path());
     let store = dir.path().join("store");
-    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
-    let first = start(&store, &StartArgs::default(), None).unwrap();
+    seed::run_seed(&app, &store, &dir.path().join("src"), None).unwrap();
+    let first = start(&app, &store, &StartArgs::default(), None).unwrap();
     // The writer of the branch holds it: a second open of the same branch is
     // refused with the name of the branch, and writes nothing.
     let host = slicefs_cli::host::default_branch().unwrap();
-    let err = content::store_io_on_branch(&store, &host, None, None).err().expect("a second writer of the branch is refused").to_string();
+    let err = slicefs_cli::open::store_io_on_branch(&app, &store, &host, None, None).err().expect("a second writer of the branch is refused").to_string();
     assert!(err.contains(&host) && err.contains("is held by a live writer"), "{err}");
     // The store lock keeps a second mount out of the same store directory.
-    let err = start(&store, &StartArgs::default(), None).err().expect("a second mount is refused").to_string();
+    let err = start(&app, &store, &StartArgs::default(), None).err().expect("a second mount is refused").to_string();
     assert!(err.contains("in use") || err.contains("held") || err.contains("BranchBusy"), "{err}");
     first.stop();
-    start(&store, &StartArgs::default(), None).unwrap().stop();
+    start(&app, &store, &StartArgs::default(), None).unwrap().stop();
 }
 
 #[test]
 fn a_journal_that_another_machine_superseded_is_set_aside_at_the_mount() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     source(dir.path());
     let store = dir.path().join("store");
-    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    seed::run_seed(&app, &store, &dir.path().join("src"), None).unwrap();
     let host = slicefs_cli::host::default_branch().unwrap();
     let (l1, l2) = (dir.path().join("machine1"), dir.path().join("machine2"));
     let on = |local: &Path| StartArgs { local_dir: Some(local.to_path_buf()), ..StartArgs::default() };
 
     // Machine 1 writes a file, syncs its write log, and is lost (no commit).
-    let started = start(&store, &on(&l1), None).unwrap();
+    let started = start(&app, &store, &on(&l1), None).unwrap();
     // A request through the handlers is logged (the `test_*` calls are not).
     let fs = &started.fs;
     let fh = match slicefs_cli::handlers::handle_create(fs, 1, "lost.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
@@ -488,14 +503,14 @@ fn a_journal_that_another_machine_superseded_is_set_aside_at_the_mount() {
     started.stop();
 
     // Machine 2 takes the branch from its last commit, and commits a file.
-    let started = start(&store, &on(&l2), None).unwrap();
+    let started = start(&app, &store, &on(&l2), None).unwrap();
     assert!(started.fs.test_lookup(1, "lost.txt").is_err(), "the branch has the last commit only");
     write_file(&started, "kept.txt", b"of machine 2");
     started.fs.meta().commit().unwrap();
     started.stop();
 
     // Machine 1 comes back: its journal is set aside, and nothing of it replays.
-    let open = content::open_branch(&store, &host, Some(&l1), None, true, &storage_engine::OpenOptions::default()).unwrap();
+    let open = slicefs_cli::open::open_branch(&app, &store, &host, Some(&l1), None, true, &storage_engine::OpenOptions::default()).unwrap();
     let kept_at = open.log.set_aside().expect("the journal of machine 1 was set aside").to_path_buf();
     assert!(kept_at.starts_with(&l1), "the records are kept in the local directory: {}", kept_at.display());
     let message = slicefs_cli::mount::set_aside_message(&host, &kept_at);
@@ -511,7 +526,7 @@ fn a_journal_that_another_machine_superseded_is_set_aside_at_the_mount() {
     assert!(kept >= 1, "the set-aside journal has the requests of machine 1");
     drop(open);
 
-    let started = start(&store, &on(&l1), None).unwrap();
+    let started = start(&app, &store, &on(&l1), None).unwrap();
     assert!(started.fs.test_lookup(1, "kept.txt").is_ok(), "the head is the commit of machine 2");
     assert!(started.fs.test_lookup(1, "lost.txt").is_err(), "no record of machine 1 was replayed");
     started.stop();
@@ -535,13 +550,14 @@ fn uncovered_requests(store: &Path) -> usize {
 
 #[test]
 fn a_crash_is_replayed_once_and_the_commit_covers_the_log() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     source(dir.path());
     let store = dir.path().join("store");
-    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    seed::run_seed(&app, &store, &dir.path().join("src"), None).unwrap();
 
     // A request that no commit has, and the mount ends with no commit.
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     let fs = &started.fs;
     let fh = match slicefs_cli::handlers::handle_create(fs, 1, "r.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
         slicefs_cli::handlers::CreateResult::Ok(_, fh, _) => fh,
@@ -553,14 +569,14 @@ fn a_crash_is_replayed_once_and_the_commit_covers_the_log() {
     assert!(uncovered_requests(&store) >= 2, "the journal has the create and the write");
 
     // The next mount replays them and commits: the journal is covered.
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     let (ino, size) = lookup(&started, "r.txt");
     assert_eq!(started.fs.test_read(ino, 0, size as u32).unwrap(), b"replayed once");
     started.stop();
     assert_eq!(uncovered_requests(&store), 0, "the commit of the recovery covers every replayed request");
 
     // And the one after finds the file once, not a second create that fails.
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     let (ino, size) = lookup(&started, "r.txt");
     assert_eq!(started.fs.test_read(ino, 0, size as u32).unwrap(), b"replayed once");
     started.stop();
@@ -571,18 +587,19 @@ fn a_crash_is_replayed_once_and_the_commit_covers_the_log() {
 /// through each commit of the mount.
 #[test]
 fn a_mount_commit_is_a_bare_commit_on_its_branch() {
+    let app = common::app(None);
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"a").unwrap();
     let store = dir.path().join("store");
-    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+    slicefs_cli::seed::run_seed(&app, &store, &src, None).unwrap();
     let host = slicefs_cli::host::default_branch().unwrap();
     let es = chunk_store::engine::dir_store(&store).unwrap();
     let seeded = es.branch(&host).unwrap();
     let props = metadata::names::Props::decode(&seeded.note).unwrap();
 
-    let started = slicefs_cli::mount::start(&store, &slicefs_cli::mount::StartArgs::default(), None).unwrap();
+    let started = slicefs_cli::mount::start(&app, &store, &slicefs_cli::mount::StartArgs::default(), None).unwrap();
     match slicefs_cli::handlers::handle_create(&started.fs, 1, "b.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
         slicefs_cli::handlers::CreateResult::Ok(ino, fh, _) => {
             assert!(matches!(slicefs_cli::handlers::handle_release(&started.fs, ino, fh), slicefs_cli::handlers::EmptyResult::Ok));
@@ -604,15 +621,16 @@ fn a_mount_commit_is_a_bare_commit_on_its_branch() {
 /// new branch; a name with a reserved prefix is refused before any record is made.
 #[test]
 fn a_mount_makes_a_new_branch_with_a_note_and_refuses_a_reserved_name() {
+    let app = common::app(None);
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     let store = dir.path().join("store");
-    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+    slicefs_cli::seed::run_seed(&app, &store, &src, None).unwrap();
     let es = chunk_store::engine::dir_store(&store).unwrap();
 
     let args = slicefs_cli::mount::StartArgs { branch: Some("fresh".into()), ..Default::default() };
-    let started = slicefs_cli::mount::start(&store, &args, None).unwrap();
+    let started = slicefs_cli::mount::start(&app, &store, &args, None).unwrap();
     assert!(started.fs.shutdown());
     started.stop();
     let head = es.branch("fresh").unwrap();
@@ -621,7 +639,7 @@ fn a_mount_makes_a_new_branch_with_a_note_and_refuses_a_reserved_name() {
 
     let before = es.list_branches("", None, 100).unwrap();
     let bad = slicefs_cli::mount::StartArgs { branch: Some("pin/x".into()), ..Default::default() };
-    let err = slicefs_cli::mount::start(&store, &bad, None).err().expect("a reserved name is refused").to_string();
+    let err = slicefs_cli::mount::start(&app, &store, &bad, None).err().expect("a reserved name is refused").to_string();
     assert!(err.contains("are reserved"), "{err}");
     assert_eq!(es.list_branches("", None, 100).unwrap(), before, "no record was made");
 }

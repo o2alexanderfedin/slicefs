@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use metadata::names::{RefId, RefKind};
 use slicefs_cli::mount::{start, StartArgs};
 use slicefs_cli::seed::run_seed;
-use slicefs_cli::{content, handlers};
+use slicefs_cli::handlers;
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
 
@@ -24,13 +24,14 @@ fn host() -> &'static str {
 /// A seeded store with one small file. Returns the folder that holds it, the
 /// store and the ID of its branch (the branch of this host).
 fn seeded() -> (TempDir, PathBuf, RefId) {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
-    let main = content::ref_map(&store).unwrap().resolve(host(), |_| true).unwrap().id;
+    run_seed(&app, &store, &src, None).unwrap();
+    let main = slicefs_cli::open::ref_map(&app, &store).unwrap().resolve(host(), |_| true).unwrap().id;
     (dir, store, main)
 }
 
@@ -102,7 +103,8 @@ fn store_listing(store: &Path) -> Vec<(String, u64)> {
 /// The names in the root directory of the tree of the ref `sel`, read through a
 /// fresh read-only open of the engine commit that the ref names.
 fn files_of(store: &Path, sel: &str) -> Vec<String> {
-    let refs = content::ref_map(store).unwrap();
+    let app = common::app(None);
+    let refs = slicefs_cli::open::ref_map(&app, store).unwrap();
     let info = refs.resolve(sel, |_| true).unwrap();
     let cs = refs.open_front(&info).unwrap();
     let head = metadata::commit::read_head(&cs, &info.head).unwrap();
@@ -117,8 +119,9 @@ fn files_of(store: &Path, sel: &str) -> Vec<String> {
 /// A mount of `branch` in the test process: it writes `files`, makes a clean
 /// unmount (the final commit), and gives the store back.
 fn write_branch(store: &Path, branch: &str, files: &[&str]) {
+    let app = common::app(None);
     let args = StartArgs { branch: Some(branch.to_owned()), ..StartArgs::default() };
-    let started = start(store, &args, None).unwrap_or_else(|e| panic!("start --branch {branch}: {e}"));
+    let started = start(&app, store, &args, None).unwrap_or_else(|e| panic!("start --branch {branch}: {e}"));
     for name in files {
         match handlers::handle_create(&started.fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
             handlers::CreateResult::Ok(ino, fh, _) => {
@@ -168,8 +171,9 @@ fn list_shows_the_seeded_branch() {
 /// that a writer holds is `mounted`.
 #[test]
 fn list_runs_while_a_mount_holds_the_store() {
+    let app = common::app(None);
     let (_dir, store, main) = seeded();
-    let started = start(&store, &StartArgs::default(), None).expect("the mount starts");
+    let started = start(&app, &store, &StartArgs::default(), None).expect("the mount starts");
     let v = list_json(&store);
     let row = v["refs"].as_array().unwrap().iter().find(|r| r["id"] == main.to_string()).expect("the branch is listed");
     assert_eq!(row["mounted"], true, "{row}");
@@ -273,8 +277,9 @@ fn bad_names_are_refused_and_write_nothing() {
 /// runs beside a mount.
 #[test]
 fn create_clone_and_delete_run_beside_a_mount() {
+    let app = common::app(None);
     let (_dir, store, _main) = seeded();
-    let started = start(&store, &StartArgs::default(), None).expect("the mount starts");
+    let started = start(&app, &store, &StartArgs::default(), None).expect("the mount starts");
     let made = id_of(&create(&store, &["--name", "beside"]));
     let copy = id_of(&root("clone", &store, &[host(), "--name", "copy"]));
     assert!(ok(&root("delete", &store, &["beside"])).contains(&made.to_string()));
@@ -325,9 +330,10 @@ fn a_default_change_is_refused() {
 /// ref has the source as its parent.
 #[test]
 fn root_clone_reads_back_whole() {
+    let app = common::app(None);
     let (_dir, store, _main) = seeded();
     write_branch(&store, "src", &["one", "two", "three"]);
-    let src = content::ref_map(&store).unwrap().resolve("src", |_| true).unwrap();
+    let src = slicefs_cli::open::ref_map(&app, &store).unwrap().resolve("src", |_| true).unwrap();
 
     let copy = id_of(&root("clone", &store, &["src", "--name", "copy"]));
     let tag = id_of(&root("clone", &store, &["src", "--kind", "tag", "--name", "v1"]));
@@ -368,13 +374,14 @@ fn clone_and_source_change_independently() {
 /// a mount holds is refused, also with `--force`; the last branch needs `--force`.
 #[test]
 fn delete_rules() {
+    let app = common::app(None);
     let (_dir, store, main) = seeded();
     let err = refused(&root("delete", &store, &[host()]));
     assert!(err.contains("is the last branch of the store; delete it with --force"), "{err}");
     let other = id_of(&create(&store, &["--name", "other"]));
     assert!(ok(&root("delete", &store, &["other"])).contains(&format!("deleted {other}")));
 
-    let started = start(&store, &StartArgs::default(), None).expect("the mount starts");
+    let started = start(&app, &store, &StartArgs::default(), None).expect("the mount starts");
     for extra in [&[][..], &["--force"][..]] {
         let mut args = vec![host()];
         args.extend(extra);
@@ -432,9 +439,10 @@ fn log_lists_the_chain_newest_first() {
 /// ROOT-07: `root log` runs while a mount holds the store.
 #[test]
 fn log_runs_while_the_store_is_in_use() {
+    let app = common::app(None);
     let (_dir, store, _main) = seeded();
     let c1 = head(&store).commit;
-    let started = start(&store, &StartArgs::default(), None).expect("the mount starts");
+    let started = start(&app, &store, &StartArgs::default(), None).expect("the mount starts");
     let log = ok(&root("log", &store, &[host()]));
     assert_eq!(log.lines().count(), 1, "{log}");
     assert!(log.starts_with(&short(&c1)));
@@ -490,9 +498,10 @@ fn root_log_walks_parents_and_stops_at_a_removed_one() {
 /// has done its change.
 #[test]
 fn a_closed_stdout_exits_0() {
+    let app = common::app(None);
     let (_dir, store, _main) = seeded();
     let s = store.as_os_str();
-    let before = content::ref_map(&store).unwrap().list_all().unwrap().len();
+    let before = slicefs_cli::open::ref_map(&app, &store).unwrap().list_all().unwrap().len();
     for args in [
         vec!["root".as_ref(), "list".as_ref(), s],
         vec!["--json".as_ref(), "root".as_ref(), "list".as_ref(), s],
@@ -507,7 +516,7 @@ fn a_closed_stdout_exits_0() {
         assert_eq!(out.status.code(), Some(0), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         assert!(out.stderr.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
-    assert_eq!(content::ref_map(&store).unwrap().list_all().unwrap().len(), before + 2, "the create and the pin add were done");
+    assert_eq!(slicefs_cli::open::ref_map(&app, &store).unwrap().list_all().unwrap().len(), before + 2, "the create and the pin add were done");
 }
 
 /// `root commit` goes through the journal of the branch: a free branch is
@@ -515,18 +524,19 @@ fn a_closed_stdout_exits_0() {
 /// is committed by the mount through `ctl/`.
 #[test]
 fn an_offline_root_commit_uses_the_branch_journal() {
+    let app = common::app(None);
     let (_dir, store, _main) = seeded();
     let commits = |store: &Path| common::branch_listing(store)[0].1;
     let first = commits(&store);
     let out = create(&store, &["--name", "off"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(commits(&store), first, "a new branch does not commit the branch of this host");
-    assert!(content::ref_map(&store).unwrap().resolve("off", |_| true).is_ok());
+    assert!(slicefs_cli::open::ref_map(&app, &store).unwrap().resolve("off", |_| true).is_ok());
 
-    let started = start(&store, &StartArgs::default(), None).expect("the mount starts");
+    let started = start(&app, &store, &StartArgs::default(), None).expect("the mount starts");
     let out = create(&store, &["--name", "on"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(content::ref_map(&store).unwrap().resolve("on", |_| true).is_ok(), "a ref command runs beside the mount");
+    assert!(slicefs_cli::open::ref_map(&app, &store).unwrap().resolve("on", |_| true).is_ok(), "a ref command runs beside the mount");
     started.stop();
 }
 
@@ -535,12 +545,13 @@ fn an_offline_root_commit_uses_the_branch_journal() {
 /// pack list (the expiry sweep, `root list`, `resolve`) grew as refs × packs.
 #[test]
 fn a_ref_listing_keeps_no_pack_list() {
+    let app = common::app(None);
     let (_dir, store, _) = seeded();
     for name in ["t1", "t2"] {
         let out = root("clone", &store, &[host(), "--kind", "tag", "--name", name]);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
-    let refs = content::ref_map(&store).unwrap();
+    let refs = slicefs_cli::open::ref_map(&app, &store).unwrap();
     // The engine commit of the branch has packs; the listing has none of them.
     let whole = storage_engine::Reader::open_branch(refs.store(), host(), false).unwrap();
     assert!(!whole.commit().packs.is_empty(), "the head commit names its packs");

@@ -1160,10 +1160,11 @@ fn test_statfs_inode_count_tracks_creates_and_deletes() {
 
 #[test]
 fn test_crash_recovery_directory_structure_survives() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
 
     {
-        slicefs_cli::header::create(store_dir.path()).unwrap();
+        slicefs_cli::header::create(&app, store_dir.path()).unwrap();
         let (io, log) = common::open_on_host(store_dir.path());
         let io = Arc::new(Mutex::new(io));
         let wal = create_wal(WalConfig::PerOp, log).unwrap();
@@ -1189,7 +1190,7 @@ fn test_crash_recovery_directory_structure_survives() {
     let sub_ino = rebuilt.lookup(1, "persist_dir").unwrap();
     let file_ino = rebuilt.lookup(sub_ino, "persist_file.txt").unwrap();
     let manifest = rebuilt.get_manifest(file_ino).unwrap();
-    let content = slicefs_cli::content::get_all(&slicefs_cli::content::open_read_only(io.lock().unwrap().root()).unwrap(), &manifest[0]).unwrap();
+    let content = slicefs_cli::content::get_all(&slicefs_cli::open::open_read_only(&app, io.lock().unwrap().root()).unwrap(), &manifest[0]).unwrap();
     assert_eq!(content, b"durable");
 }
 
@@ -1300,13 +1301,14 @@ fn test_readdir_mixes_files_dirs_and_symlinks() {
 
 #[test]
 fn test_seed_empty_directory() {
+    let app = common::app(None);
     use slicefs_cli::seed::run_seed;
 
     let source_dir = TempDir::new().unwrap();
     let store_dir = TempDir::new().unwrap();
 
     // Seed an empty directory
-    run_seed(store_dir.path(), source_dir.path(), None).expect("seed of empty dir should succeed");
+    run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed of empty dir should succeed");
 
     let segs_dir = store_dir.path().join("segments");
     let (root_opt, _) = load_store_from_segments(&segs_dir).unwrap();
@@ -1321,6 +1323,7 @@ fn test_seed_empty_directory() {
 
 #[test]
 fn test_seed_with_symlink() {
+    let app = common::app(None);
     use slicefs_cli::seed::run_seed;
 
     let source_dir = TempDir::new().unwrap();
@@ -1330,7 +1333,7 @@ fn test_seed_with_symlink() {
     #[cfg(unix)]
     std::os::unix::fs::symlink("target.txt", source_dir.path().join("link.txt")).unwrap();
 
-    run_seed(store_dir.path(), source_dir.path(), None).expect("seed with symlink should succeed");
+    run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed with symlink should succeed");
 
     let segs_dir = store_dir.path().join("segments");
     let (root_opt, _) = load_store_from_segments(&segs_dir).unwrap();

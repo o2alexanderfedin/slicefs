@@ -248,7 +248,7 @@ pub fn store_stats_after_head(app: &(impl StoreOpener + HostPlaces + Hashers), s
     let opened = crate::header::check(app, store_path, crate::header::Want::Read)?;
     // Mounted: a branch has a writer (its lease), or a read-only mount holds
     // the store lock. The lease is the fact that the engine uses to fence writers.
-    let mounted = crate::header::store_lock_held(app, store_path) || crate::ctl::mount_live_in(app, store_path) || (opened.header.is_some() && has_writer(app, store_path)?);
+    let mounted = crate::header::store_lock_held(app, store_path) || crate::ctl::mount_live(app, store_path) || (opened.header.is_some() && has_writer(app, store_path)?);
     let (format, flags, access) = header_fields(&opened);
     let chunk_profile = crate::content::profile_of(opened.header.as_ref());
 

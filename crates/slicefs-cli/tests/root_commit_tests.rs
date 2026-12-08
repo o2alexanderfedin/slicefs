@@ -36,13 +36,14 @@ fn host() -> &'static str {
 /// A seeded store with one small file `a.txt`. Returns the folder that
 /// holds it, the store and the ID of the branch of this host.
 fn seeded() -> (TempDir, PathBuf, RefId) {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
-    let main = content::ref_map(&store).unwrap().resolve(host(), |_| true).unwrap().id;
+    run_seed(&app, &store, &src, None).unwrap();
+    let main = slicefs_cli::open::ref_map(&app, &store).unwrap().resolve(host(), |_| true).unwrap().id;
     (dir, store, main)
 }
 
@@ -92,7 +93,8 @@ fn tree_of(cs: &Arc<chunk_store::ChunkStore>, store: &Path, commit: &ObjectKey) 
 /// The bytes of the file `name` in the tree of the commit `commit`, read from
 /// disk (`None` when the file or its content is gone).
 fn file_in(store: &Path, commit: &ObjectKey, name: &str) -> Option<Vec<u8>> {
-    let cs = content::open_read_only(store).unwrap();
+    let app = common::app(None);
+    let cs = slicefs_cli::open::open_read_only(&app, store).unwrap();
     let meta = tree_of(&cs, store, commit);
     let ino = meta.lookup(1, name).ok()?;
     let manifest = meta.get_manifest(ino).ok()?;
@@ -101,7 +103,8 @@ fn file_in(store: &Path, commit: &ObjectKey, name: &str) -> Option<Vec<u8>> {
 
 /// The commit that the ref `id` names in `store` now.
 fn target_of(store: &Path, id: &RefId) -> ObjectKey {
-    content::ref_map(store).unwrap().resolve(&id.to_string(), |_| true).expect("the ref is in the store").commit_key()
+    let app = common::app(None);
+    slicefs_cli::open::ref_map(&app, store).unwrap().resolve(&id.to_string(), |_| true).expect("the ref is in the store").commit_key()
 }
 
 /// Create `name` in the root directory with `bytes`, through the request
@@ -124,8 +127,9 @@ fn crash(started: Started) {
 /// `start` of `store` on the branch `branch` (`None`: the branch of this
 /// host). The mount must start.
 fn start_on(store: &Path, branch: Option<&str>) -> Started {
+    let app = common::app(None);
     let args = StartArgs { branch: branch.map(str::to_string), ..StartArgs::default() };
-    start(store, &args, None).unwrap_or_else(|e| panic!("start --branch {branch:?}: {e}"))
+    start(&app, store, &args, None).unwrap_or_else(|e| panic!("start --branch {branch:?}: {e}"))
 }
 
 /// A crash of a mount of `branch` after a write of `name` with `bytes`.
@@ -369,7 +373,8 @@ fn commit_json_stays_one_line_after_a_replay() {
 /// A pin with the end time `expires` on the commit of the branch of this host,
 /// made through the refs of `store`.
 fn plant_pin(store: &Path, name: Option<&str>, expires: u64) -> RefId {
-    let refs = content::ref_map_for_write(store).unwrap();
+    let app = common::app(None);
+    let refs = slicefs_cli::open::ref_map_for_write(&app, store).unwrap();
     let host = refs.resolve(host(), |_| true).unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     refs.pin(host.commit_key(), &host, name, Some(expires), metadata::names::Fresh { ms: now, rand: [7; 10] }).unwrap().id
@@ -380,13 +385,14 @@ fn plant_pin(store: &Path, name: Option<&str>, expires: u64) -> RefId {
 /// it writes nothing, see `offline_commit_with_nothing_to_do_writes_nothing`).
 #[test]
 fn commit_runs_the_expiry_pass_only_for_an_ended_ref() {
+    let app = common::app(None);
     let (_dir, store, main) = seeded();
     let id = plant_pin(&store, Some("old"), 1);
 
     let (stdout, stderr) = ok(&root("commit", &store, &[host()]));
     assert_eq!(stdout, format!("{}\n", target_of(&store, &main).to_hex()));
     assert!(stderr.contains(&format!("removed expired ref {id}")), "{stderr}");
-    assert!(content::ref_map(&store).unwrap().list(&[metadata::names::RefKind::Pin]).unwrap().is_empty(), "the ended pin is gone");
+    assert!(slicefs_cli::open::ref_map(&app, &store).unwrap().list(&[metadata::names::RefKind::Pin]).unwrap().is_empty(), "the ended pin is gone");
     let (pins, _) = ok(&slicefs(&["--json".as_ref(), "pin".as_ref(), "list".as_ref(), store.as_os_str()]));
     let j: serde_json::Value = serde_json::from_str(&pins).unwrap();
     assert_eq!(j["refs"].as_array().unwrap().len(), 0, "{j}");
@@ -546,8 +552,9 @@ fn online_ok(run: &Run) -> &str {
 /// `start` of `store` with the write-log strategy `wal`, no commit timer and
 /// no automatic GC.
 fn start_with_wal(store: &Path, wal: &str) -> Started {
+    let app = common::app(None);
     let args = StartArgs { wal_strategy: Some(wal.to_string()), commit_interval_secs: 0, ..StartArgs::default() };
-    start(store, &args, None).unwrap_or_else(|e| panic!("start --wal-strategy {wal}: {e}"))
+    start(&app, store, &args, None).unwrap_or_else(|e| panic!("start --wal-strategy {wal}: {e}"))
 }
 
 /// ROOT-06 SC1, LIVE-02 SC4, tracer (Pitfall 2): on a mounted store, `root
@@ -647,11 +654,12 @@ fn online_commit_with_no_change_writes_nothing() {
 /// mount does not hold is still served (its head, no write).
 #[test]
 fn online_commit_on_a_tag_mount() {
+    let app = common::app(None);
     let (dir, store, main) = seeded();
     clone_ref(&store, host(), "v1", Some("tag"));
     let target = target_of(&store, &main).to_hex();
     let args = StartArgs { root: Some("v1".to_string()), ..StartArgs::default() };
-    let started = start(&store, &args, None).unwrap();
+    let started = start(&app, &store, &args, None).unwrap();
     let run = online(dir.path(), "tag", false, "commit", &store, &["-m", "x"]);
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert!(run.stderr.contains("a tag or a pin names a fixed commit"), "{}", run.stderr);

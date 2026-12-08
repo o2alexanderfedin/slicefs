@@ -20,7 +20,7 @@ use slicefs_cli::content;
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::gc::{gc_report, GcOptions};
 use slicefs_cli::handlers as h;
-use slicefs_cli::lease::{LeaseSetup, LeaseTimes};
+use slicefs_cli::lease::LeaseSetup;
 use slicefs_cli::mount::{start, StartArgs, Started};
 use slicefs_traits::metadata::MetadataStore;
 use storage::mem_shared::{MemShared, Switch};
@@ -30,7 +30,17 @@ use tempfile::TempDir;
 const RENEW: Duration = Duration::from_millis(200);
 const POLL: Duration = Duration::from_millis(50);
 const EXPIRE: Duration = Duration::from_secs(3);
-const TIMES: LeaseTimes = LeaseTimes { renew: RENEW, poll: POLL, expire: EXPIRE };
+
+/// The default `Tuning` with the lease times of this file.
+fn short() -> storage_engine::Tuning {
+    common::short_lease(RENEW, POLL, EXPIRE)
+}
+
+/// The `App` of the mounts, the opens and the collectors of this file that
+/// use the short lease times.
+fn short_app() -> slicefs::App {
+    common::app_with(short())
+}
 /// No test waits longer than this for a thing that must happen.
 const LIMIT: Duration = Duration::from_secs(60);
 const MIB: usize = 1 << 20;
@@ -42,7 +52,7 @@ struct Lines(Arc<Mutex<Vec<String>>>);
 impl Lines {
     fn setup(&self) -> LeaseSetup {
         let list = Arc::clone(&self.0);
-        LeaseSetup { times: Some(TIMES), print_every: Duration::from_secs(1), sink: Arc::new(move |l| list.lock().unwrap().push(l.to_string())), host_ids: None, machine_id_file: None }
+        LeaseSetup { print_every: Duration::from_secs(1), sink: Arc::new(move |l| list.lock().unwrap().push(l.to_string())) }
     }
 
     fn all(&self) -> Vec<String> {
@@ -119,7 +129,8 @@ fn unmount(started: Started) {
 
 /// Mounts `args`, runs `f`, and unmounts clean.
 fn mounted<T>(store: &Path, args: StartArgs, f: impl FnOnce(&Started) -> T) -> T {
-    let started = start(store, &args, None).unwrap_or_else(|e| panic!("start: {e}"));
+    let app = common::app(None);
+    let started = start(&app, store, &args, None).unwrap_or_else(|e| panic!("start: {e}"));
     let out = f(&started);
     unmount(started);
     out
@@ -147,11 +158,12 @@ fn pack_bytes_now(store: &Path) -> u64 {
 }
 
 fn seeded(dir: &Path) -> PathBuf {
+    let app = common::app(None);
     let src = dir.join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.join("store");
-    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+    slicefs_cli::seed::run_seed(&app, &store, &src, None).unwrap();
     store
 }
 
@@ -177,11 +189,12 @@ fn with_garbage(dir: &Path) -> PathBuf {
 /// bytes that were written.
 #[test]
 fn a_mount_collects_while_it_writes() {
+    let app = short_app();
     let dir = TempDir::new().unwrap();
     let store = seeded(dir.path());
     let lines = Lines::default();
     let args = StartArgs { gc_interval_secs: 1, lease: lines.setup(), ..StartArgs::default() };
-    let started = start(&store, &args, None).unwrap();
+    let started = start(&app, &store, &args, None).unwrap();
     let begin = Instant::now();
     let mut written = 0usize;
     let mut n = 0u64;
@@ -219,17 +232,18 @@ fn a_mount_collects_while_it_writes() {
 /// runs none either: no round, no line.
 #[test]
 fn no_gc_interval_and_a_read_only_mount_run_no_collector() {
+    let app = short_app();
     let dir = TempDir::new().unwrap();
     let store = with_garbage(dir.path());
     let lines = Lines::default();
-    let started = start(&store, &StartArgs { lease: lines.setup(), ..StartArgs::default() }, None).unwrap();
+    let started = start(&app, &store, &StartArgs { lease: lines.setup(), ..StartArgs::default() }, None).unwrap();
     std::thread::sleep(Duration::from_millis(1500));
     unmount(started);
     let before = pack_bytes(&store);
     let made = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).args(["root", "clone"]).arg(&store).args([&common::branch(), "--kind", "tag", "--name", "t"]).output().unwrap();
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
     let args = StartArgs { gc_interval_secs: 1, root: Some("t".into()), lease: lines.setup(), ..StartArgs::default() };
-    let started = start(&store, &args, None).unwrap();
+    let started = start(&app, &store, &args, None).unwrap();
     std::thread::sleep(Duration::from_millis(2500));
     started.stop();
     assert_eq!(pack_bytes(&store), before, "nothing was freed");
@@ -243,21 +257,22 @@ fn no_gc_interval_and_a_read_only_mount_run_no_collector() {
 /// end with no error, and the first one frees the garbage.
 #[test]
 fn a_second_collector_is_skipped_with_a_note() {
+    let app = short_app();
     let dir = TempDir::new().unwrap();
     let store = with_garbage(dir.path());
     let lines = Lines::default();
     let first = {
-        let es = content::collector_store(&store, &lines.setup()).unwrap();
+        let es = slicefs_cli::open::collector_store(&app, &store).unwrap();
         std::thread::spawn(move || collector::run_collect(&es, &CollectOptions { grace: Duration::from_secs(3), ..CollectOptions::default() }))
     };
     // The first collector holds the state and beats every `renew`.
     std::thread::sleep(Duration::from_millis(700));
 
-    let report = gc_report(&store, &GcOptions { lease: lines.setup(), ..GcOptions::default() }).unwrap_or_else(|e| panic!("the second gc ends with no error: {e}"));
+    let report = gc_report(&app, &store, &GcOptions::default()).unwrap_or_else(|e| panic!("the second gc ends with no error: {e}"));
     assert!(report.lines().any(|l| l == BUSY_NOTE), "{report}");
     assert!(!report.contains("gc: freed"), "the skipped round freed nothing: {report}");
 
-    let thread = CollectorThread::start(content::collector_store(&store, &lines.setup()).unwrap(), Duration::from_millis(100), CollectOptions::default(), lines.setup().sink);
+    let thread = CollectorThread::start(slicefs_cli::open::collector_store(&app, &store).unwrap(), Duration::from_millis(100), CollectOptions::default(), lines.setup().sink);
     wait_until("the busy note of the thread", || lines.with(BUSY_NOTE) > 0);
     thread.stop();
 
@@ -272,12 +287,13 @@ fn a_second_collector_is_skipped_with_a_note() {
 /// frees the garbage.
 #[test]
 fn the_collector_thread_runs_no_round_beside_a_reader_that_holds_nothing() {
+    let app = short_app();
     let dir = TempDir::new().unwrap();
     let store = with_garbage(dir.path());
     let lines = Lines::default();
     let before = pack_bytes(&store);
-    let reader = slicefs_cli::header::lock_read_mount(&store).unwrap();
-    let thread = CollectorThread::start_beside(content::collector_store(&store, &lines.setup()).unwrap(), Duration::from_millis(100), CollectOptions::default(), lines.setup().sink, Some(readers(&store)));
+    let reader = slicefs_cli::header::lock_read_mount(&app, &store).unwrap();
+    let thread = CollectorThread::start_beside(slicefs_cli::open::collector_store(&app, &store).unwrap(), Duration::from_millis(100), CollectOptions::default(), lines.setup().sink, Some(readers(&store)));
     wait_until("the note of the skipped round", || lines.with("this round is skipped") > 0);
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(lines.with("this round is skipped"), 1, "the note comes once: {:?}", lines.all());
@@ -291,7 +307,7 @@ fn the_collector_thread_runs_no_round_beside_a_reader_that_holds_nothing() {
 /// default services.
 fn readers(store: &Path) -> collector::ReaderCheck {
     let (app, store) = (slicefs::App::new(slicefs::Config::default()).unwrap(), store.to_path_buf());
-    Box::new(move || slicefs_cli::header::refuse_beside_readers_in(&app, &store))
+    Box::new(move || slicefs_cli::header::refuse_beside_readers(&app, &store))
 }
 
 /// An unmount stops the thread while a round waits for its grace (120 s here):
@@ -299,11 +315,12 @@ fn readers(store: &Path) -> collector::ReaderCheck {
 /// the next round frees the garbage.
 #[test]
 fn a_stop_does_not_wait_for_a_round_that_runs() {
+    let app = short_app();
     let dir = TempDir::new().unwrap();
     let store = with_garbage(dir.path());
     let lines = Lines::default();
     let opts = CollectOptions { grace: Duration::from_secs(120), ..CollectOptions::default() };
-    let thread = CollectorThread::start(content::collector_store(&store, &lines.setup()).unwrap(), Duration::from_millis(50), opts, lines.setup().sink);
+    let thread = CollectorThread::start(slicefs_cli::open::collector_store(&app, &store).unwrap(), Duration::from_millis(50), opts, lines.setup().sink);
     // The round has chosen the garbage and waits for the grace.
     std::thread::sleep(Duration::from_millis(1500));
     let begin = Instant::now();
@@ -311,7 +328,7 @@ fn a_stop_does_not_wait_for_a_round_that_runs() {
     assert!(begin.elapsed() < Duration::from_secs(20), "the stop took {:?}", begin.elapsed());
     assert_eq!(lines.with("this round failed"), 0, "{:?}", lines.all());
 
-    let es = content::collector_store(&store, &lines.setup()).unwrap();
+    let es = slicefs_cli::open::collector_store(&app, &store).unwrap();
     let done = collector::run_collect(&es, &CollectOptions::default()).unwrap();
     assert!(done.packs >= 1, "the next round frees the garbage: {done:?}");
 }
@@ -329,7 +346,8 @@ impl Rig {
     fn store(&self, name: &str, opts: &chunk_store::Options) -> Store {
         let es = Store::new(self.mem.clone(), self.mem.clone(), self.dir.path().join(name));
         let mut es = ChunkStore::prepare(es, opts).unwrap();
-        TIMES.apply(&mut es.t);
+        let t = short();
+        (es.t.renew, es.t.poll, es.t.expire) = (t.renew, t.poll, t.expire);
         es
     }
 
@@ -417,13 +435,14 @@ fn the_collector_thread_says_a_failed_round_and_goes_on() {
 /// object that a ref reaches has a SHA-256 id: the copies too.
 #[test]
 fn gc_keeps_every_ref_on_a_sha256_store_with_16mib_chunks() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.path().join("store");
     let profile = content::parse_chunk_profile("1024/4096/16384").unwrap();
-    slicefs_cli::seed::run_seed_full(&store, &src, Some("sha256"), Some(profile), None, &[]).unwrap();
+    slicefs_cli::seed::run_seed_full(&app, &store, &src, Some("sha256"), Some(profile), None, &[]).unwrap();
     let on_a = || StartArgs { branch: Some("a".into()), ..StartArgs::default() };
 
     mounted(&store, on_a(), |s| {
@@ -465,16 +484,16 @@ fn gc_keeps_every_ref_on_a_sha256_store_with_16mib_chunks() {
     });
     for r in ["t", "p"] {
         let args = StartArgs { root: Some(r.into()), ..StartArgs::default() };
-        let started = start(&store, &args, None).unwrap_or_else(|e| panic!("start {r}: {e}"));
+        let started = start(&app, &store, &args, None).unwrap_or_else(|e| panic!("start {r}: {e}"));
         assert!(read_big(&started.fs, &name_of(1)).as_deref() == Some(&data(1, 16 * MIB)[..]), "file 1 reads back from {r}");
         started.stop();
     }
 
     // Every object that a ref reaches reads (the engine checks it against its
     // id with the hash of the store) and has a SHA-256 id.
-    let es = content::collector_store(&store, &LeaseSetup::default()).unwrap();
+    let es = slicefs_cli::open::collector_store(&app, &store).unwrap();
     let tag = chunk_store::hasher_by_name("sha256").expect("sha256 is known").tag();
-    let refs = content::ref_map(&store).unwrap().list_all().unwrap();
+    let refs = slicefs_cli::open::ref_map(&app, &store).unwrap().list_all().unwrap();
     assert!(refs.len() >= 3, "the branches and the tag and the pin: {}", refs.len());
     for r in refs {
         let reader = match r.kind {
@@ -499,15 +518,15 @@ fn gc_keeps_every_ref_on_a_sha256_store_with_16mib_chunks() {
 /// A round that runs past `expire` ends it.
 #[test]
 fn a_dead_writer_lease_is_expired() {
+    let app = short_app();
     let dir = TempDir::new().unwrap();
     let store = seeded(dir.path());
     let lines = Lines::default();
-    let setup = lines.setup();
-    let take = storage_engine::OpenOptions { store_id: Some(common::TEST_STORE_ID), ..setup.open_options(false) };
-    let dead = content::open_branch_timed(&store, "dead", Some(&dir.path().join("local")), None, true, &take, &setup).unwrap();
+    let take = storage_engine::OpenOptions { store_id: Some(common::TEST_STORE_ID), ..lines.setup().open_options(false, &short()) };
+    let dead = slicefs_cli::open::open_branch(&app, &store, "dead", Some(&dir.path().join("local")), None, true, &take).unwrap();
     // Nothing closes or renews it: this is what a kill leaves.
     std::mem::forget(dead);
-    let es = content::collector_store(&store, &setup).unwrap();
+    let es = slicefs_cli::open::collector_store(&app, &store).unwrap();
     let held = || es.branch_leased("dead").unwrap();
     assert!(held(), "the lease record is there");
 
@@ -526,11 +545,12 @@ fn a_dead_writer_lease_is_expired() {
 /// runs before the next mount. The file reads back after the replay.
 #[test]
 fn gc_after_a_crash_keeps_what_only_the_write_log_names() {
+    let app = short_app();
     let dir = TempDir::new().unwrap();
     let store = seeded(dir.path());
     let lines = Lines::default();
     let args = StartArgs { lease: lines.setup(), ..StartArgs::default() };
-    let started = start(&store, &args, None).unwrap();
+    let started = start(&app, &store, &args, None).unwrap();
     write_big(&started.fs, "logged.bin", &data(7, 3 * MIB));
     let (ino, _) = started.fs.test_lookup(1, "logged.bin").unwrap();
     let fh = match h::handle_open(&started.fs, ino, libc::O_RDWR) {
@@ -541,9 +561,9 @@ fn gc_after_a_crash_keeps_what_only_the_write_log_names() {
     started.fs.meta().flush_wal().unwrap();
     started.stop();
 
-    let report = gc_report(&store, &GcOptions { lease: lines.setup(), ..GcOptions::default() }).unwrap();
+    let report = gc_report(&app, &store, &GcOptions::default()).unwrap();
     eprintln!("{report}");
-    let started = start(&store, &args, None).unwrap();
+    let started = start(&app, &store, &args, None).unwrap();
     assert!(read_big(&started.fs, "logged.bin").as_deref() == Some(&data(7, 3 * MIB)[..]), "the data that the log names is still there after gc");
     unmount(started);
 }

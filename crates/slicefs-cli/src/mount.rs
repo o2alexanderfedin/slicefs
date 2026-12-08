@@ -2058,9 +2058,9 @@ mod tests {
         assert!(!seed.to_string().is_empty());
         assert!(tree(&store) == t0, "the refused seed wrote nothing");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
-        assert!(crate::ctl::mount_live_in(&knowing(), &store), "the mounted lock is held after destroy, until stop");
+        assert!(crate::ctl::mount_live(&knowing(), &store), "the mounted lock is held after destroy, until stop");
         s.stop();
-        assert!(!crate::ctl::mount_live_in(&knowing(), &store), "the mounted lock is free after stop");
+        assert!(!crate::ctl::mount_live(&knowing(), &store), "the mounted lock is free after stop");
         assert!(writer(&store).is_none(), "the branch has no writer after stop");
     }
 

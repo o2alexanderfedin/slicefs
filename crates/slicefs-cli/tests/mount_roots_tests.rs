@@ -18,7 +18,7 @@ use metadata::names::RefInfo;
 use slicefs_cli::content;
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::handlers;
-use slicefs_cli::lease::{LeaseSetup, LeaseTimes};
+use slicefs_cli::lease::LeaseSetup;
 use slicefs_cli::mount::{start, StartArgs, Started};
 use slicefs_cli::seed::run_seed;
 use slicefs_traits::key::ObjectKey;
@@ -41,13 +41,14 @@ fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
 /// A seeded store with `a.txt` (5 bytes) and `big.bin` (300 KB of bytes that
 /// no other file has, so only the commits that name it keep its chunks).
 fn seeded() -> (TempDir, PathBuf) {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     std::fs::write(src.join("big.bin"), pseudo_random(300_000, 7)).unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&app, &store, &src, None).unwrap();
     (dir, store)
 }
 
@@ -79,7 +80,8 @@ fn clone_ref(store: &Path, source: &str, name: &str, kind: Option<&str>) {
 
 /// The ref that `sel` names now.
 fn info_of(store: &Path, sel: &str) -> RefInfo {
-    content::ref_map(store).unwrap().resolve(sel, |_| true).unwrap_or_else(|e| panic!("{sel}: {e}"))
+    let app = common::app(None);
+    slicefs_cli::open::ref_map(&app, store).unwrap().resolve(sel, |_| true).unwrap_or_else(|e| panic!("{sel}: {e}"))
 }
 
 /// The tree of the commit `commit`, as a read-only metadata store.
@@ -93,7 +95,8 @@ fn tree_of(cs: &Arc<chunk_store::ChunkStore>, store: &Path, commit: &ObjectKey) 
 /// The bytes of the file `name` in the tree of the commit `commit`, read from
 /// disk (`None` when the file or its content is gone).
 fn file_in(store: &Path, commit: &ObjectKey, name: &str) -> Option<Vec<u8>> {
-    let cs = content::open_read_only(store).unwrap();
+    let app = common::app(None);
+    let cs = slicefs_cli::open::open_read_only(&app, store).unwrap();
     let meta = tree_of(&cs, store, commit);
     let ino = meta.lookup(1, name).ok()?;
     let manifest = meta.get_manifest(ino).ok()?;
@@ -147,13 +150,15 @@ fn unmount(started: Started) {
 
 /// `start` of `store` with `--root root`. The mount must start.
 fn start_on(store: &Path, root: &str) -> Started {
+    let app = common::app(None);
     let args = StartArgs { root: Some(root.to_string()), ..StartArgs::default() };
-    start(store, &args, None).unwrap_or_else(|e| panic!("start --root {root:?}: {e}"))
+    start(&app, store, &args, None).unwrap_or_else(|e| panic!("start --root {root:?}: {e}"))
 }
 
 /// The error text of a `start` that must be refused.
 fn start_error(store: &Path, args: &StartArgs) -> String {
-    match start(store, args, None) {
+    let app = common::app(None);
+    match start(&app, store, args, None) {
         Ok(started) => {
             started.stop();
             panic!("the start must be refused");
@@ -165,7 +170,8 @@ fn start_error(store: &Path, args: &StartArgs) -> String {
 /// Mount the branch of this host, drop the big file, and unmount: the host
 /// branch then has a commit that does not name `big.bin`. Returns that commit.
 fn host_drops_the_big_file(store: &Path) -> ObjectKey {
-    let started = start(store, &StartArgs::default(), None).unwrap();
+    let app = common::app(None);
+    let started = start(&app, store, &StartArgs::default(), None).unwrap();
     assert!(matches!(handlers::handle_unlink(&started.fs, 1, "big.bin"), handlers::EmptyResult::Ok));
     unmount(started);
     info_of(store, &host()).commit_key()
@@ -176,10 +182,11 @@ fn host_drops_the_big_file(store: &Path) -> ObjectKey {
 /// phase rests on it.
 #[test]
 fn stop_without_shutdown_leaves_the_write_log() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let before = info_of(&store, &host()).commit_key();
 
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "crash.txt", b"written before the crash");
     crash(started);
 
@@ -188,7 +195,7 @@ fn stop_without_shutdown_leaves_the_write_log() {
     assert_eq!(state.head.unwrap().commit, before, "no commit ran");
     assert!(common::writer_of(&store, &host()).is_none(), "stop gives the lease back (a kill -9 would not)");
 
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     assert!(sees(&started.fs, "crash.txt"), "the replay brings the file back");
     unmount(started);
     let tip = info_of(&store, &host()).commit_key();
@@ -220,12 +227,13 @@ fn mounts_the_named_branch() {
 /// gives EROFS. The tag does not move, and the mount commits nothing.
 #[test]
 fn a_tag_mount_reads_and_refuses_writes() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     clone_ref(&store, &host(), "v1", Some("tag"));
     let v1 = info_of(&store, "v1");
 
     // The host branch moves on: its tree gets `new.txt`, the tag's tree does not have it.
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "new.txt", b"after the tag");
     unmount(started);
     let host_after = info_of(&store, &host()).commit_key();
@@ -255,9 +263,10 @@ fn a_tag_mount_reads_and_refuses_writes() {
 /// its branch. The pin is made at an older commit by its hash.
 #[test]
 fn a_pin_mount_reads_the_pinned_commit() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let old = info_of(&store, &host()).commit_key();
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "late.txt", b"after the pin");
     unmount(started);
     let head = info_of(&store, &host()).commit_key();
@@ -288,14 +297,15 @@ const EXPIRE: Duration = Duration::from_secs(1);
 /// passed. Only the tag has `big.bin`: the host branch dropped it.
 #[test]
 fn a_reader_mount_renews_its_hold() {
+    let app = common::app_with(common::short_lease(RENEW, POLL, EXPIRE));
     let (_dir, store) = seeded();
     clone_ref(&store, &host(), "v1", Some("tag"));
     host_drops_the_big_file(&store);
     let lines: Arc<Mutex<Vec<String>>> = Arc::default();
     let sink = Arc::clone(&lines);
-    let lease = LeaseSetup { times: Some(LeaseTimes { renew: RENEW, poll: POLL, expire: EXPIRE }), print_every: Duration::from_secs(1), sink: Arc::new(move |l| sink.lock().unwrap().push(l.to_string())), ..LeaseSetup::default() };
+    let lease = LeaseSetup { print_every: Duration::from_secs(1), sink: Arc::new(move |l| sink.lock().unwrap().push(l.to_string())) };
 
-    let started = start(&store, &StartArgs { root: Some("v1".into()), lease, ..StartArgs::default() }, None).unwrap();
+    let started = start(&app, &store, &StartArgs { root: Some("v1".into()), lease, ..StartArgs::default() }, None).unwrap();
     assert_eq!(started.fs.content().tuning().renew, RENEW, "the reader front has the times of the lease");
     // The tag goes. Its name was the only ref to the commit; the hold is what keeps it.
     let out = root("delete", &store, &["v1"]);
@@ -324,25 +334,26 @@ fn a_reader_mount_renews_its_hold() {
 /// mount of that branch replays it), and the host head does not move.
 #[test]
 fn a_tag_mount_leaves_the_host_branch_alone() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     clone_ref(&store, &host(), "v1", Some("tag"));
     let before = info_of(&store, &host()).commit_key();
 
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "m.txt", b"written before the crash");
     crash(started);
     assert!(!common::scan_store(&store).log.is_empty(), "the crash left a log");
 
     let started = start_on(&store, "v1");
     assert!(!sees(&started.fs, "m.txt"));
-    let refs = content::ref_map(&store).unwrap();
+    let refs = slicefs_cli::open::ref_map(&app, &store).unwrap();
     assert!(!refs.is_leased(&info_of(&store, &host())), "no writer holds the host branch");
     unmount(started);
     assert_eq!(info_of(&store, &host()).commit_key(), before, "the tag mount did not replay or commit");
     assert!(!common::scan_store(&store).log.is_empty(), "the write log is still there");
 
     // The next mount of the host branch replays it.
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     assert_eq!(read_all(&started.fs, "m.txt").as_deref(), Some(&b"written before the crash"[..]));
     unmount(started);
 }
@@ -351,11 +362,12 @@ fn a_tag_mount_leaves_the_host_branch_alone() {
 /// ref is made or moved. A temporary branch names the command that keeps it.
 #[test]
 fn root_selector_errors_write_nothing() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     clone_ref(&store, &host(), "v1", Some("tag"));
     clone_ref(&store, &host(), "dev", None);
-    let temp = content::ref_map_for_write(&store).unwrap().create_temp(None, metadata::names::Fresh { ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64, rand: [9; 10] }).unwrap();
-    let listing: Vec<(String, String)> = content::ref_map(&store).unwrap().list_all().unwrap().iter().map(|i| (i.engine_name.clone(), i.commit_key().to_hex())).collect();
+    let temp = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap().create_temp(None, metadata::names::Fresh { ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64, rand: [9; 10] }).unwrap();
+    let listing: Vec<(String, String)> = slicefs_cli::open::ref_map(&app, &store).unwrap().list_all().unwrap().iter().map(|i| (i.engine_name.clone(), i.commit_key().to_hex())).collect();
 
     let none = StartArgs { root: Some("nosuchref".into()), ..StartArgs::default() };
     let err = start_error(&store, &none);
@@ -369,7 +381,7 @@ fn root_selector_errors_write_nothing() {
     assert!(err.contains("--root names the branch dev and --branch names other"), "{err}");
 
     assert!(common::writer_of(&store, &host()).is_none(), "a refused start leaves no lease");
-    let after: Vec<(String, String)> = content::ref_map(&store).unwrap().list_all().unwrap().iter().map(|i| (i.engine_name.clone(), i.commit_key().to_hex())).collect();
+    let after: Vec<(String, String)> = slicefs_cli::open::ref_map(&app, &store).unwrap().list_all().unwrap().iter().map(|i| (i.engine_name.clone(), i.commit_key().to_hex())).collect();
     assert_eq!(after, listing, "no ref was made or moved");
 }
 
@@ -399,9 +411,10 @@ fn a_tag_mount_refuses_another_hash() {
 
 // ── The lease is the only writer fence (plan 41-23) ──────────────────────────
 
-/// Short times of the lease for a mount that a command runs beside.
-fn quick_lease() -> LeaseSetup {
-    LeaseSetup { times: Some(LeaseTimes { renew: Duration::from_millis(200), poll: Duration::from_millis(50), expire: Duration::from_secs(3) }), ..LeaseSetup::default() }
+/// The `App` of a mount that a command runs beside, and of that command:
+/// short times of the lease.
+fn quick() -> slicefs::App {
+    common::app_with(common::short_lease(Duration::from_millis(200), Duration::from_millis(50), Duration::from_secs(3)))
 }
 
 /// The writer of the branch of this host in the JSON of `root list`, and in
@@ -421,13 +434,14 @@ fn listed_writer(store: &Path) -> (Option<String>, String) {
 /// branch shows its writer id, and after a clean unmount it shows `-`.
 #[test]
 fn root_list_shows_the_writer() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let (free, table) = listed_writer(&store);
     assert_eq!(free, None, "a branch with no mount has no writer");
     let header = table.lines().next().unwrap();
     assert!(header.contains("WRITER") && header.find("WRITER") < header.find("FLAGS"), "{header}");
 
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     let held = common::writer_of(&store, &host()).expect("the mount holds the lease");
     let (writer, table) = listed_writer(&store);
     assert_eq!(writer, Some(held.to_string()), "the JSON has the whole id of the writer");
@@ -444,22 +458,24 @@ fn root_list_shows_the_writer() {
 /// store as mounted, both from the lease.
 #[test]
 fn gc_scrub_and_stats_run_beside_a_mount() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
-    let started = start(&store, &StartArgs { lease: quick_lease(), ..StartArgs::default() }, None).unwrap();
+    let quick = quick();
+    let started = start(&quick, &store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "live.txt", b"written beside the commands");
 
     let scrub = slicefs(&["scrub".as_ref(), store.as_os_str()]);
     assert!(scrub.status.success(), "scrub beside a mount: {}", String::from_utf8_lossy(&scrub.stderr));
     let note = format!("branch {} has a live writer; its newest changes may not be committed yet", host());
     assert!(String::from_utf8_lossy(&scrub.stderr).contains(&note), "{}", String::from_utf8_lossy(&scrub.stderr));
-    let stats = slicefs_cli::stats::store_stats(&slicefs_cli::compose::current().unwrap(), &store).unwrap();
+    let stats = slicefs_cli::stats::store_stats(&app, &store).unwrap();
     assert!(stats.mounted, "stats shows the mount from the lease");
-    slicefs_cli::gc::gc_report(&store, &slicefs_cli::gc::GcOptions { lease: quick_lease(), ..Default::default() }).unwrap_or_else(|e| panic!("gc beside a mount: {e}"));
+    slicefs_cli::gc::gc_report(&quick, &store, &slicefs_cli::gc::GcOptions::default()).unwrap_or_else(|e| panic!("gc beside a mount: {e}"));
     assert!(sees(&started.fs, "live.txt"), "the mount goes on");
     unmount(started);
 
     let scrub = slicefs(&["scrub".as_ref(), store.as_os_str()]);
     assert!(scrub.status.success());
     assert!(!String::from_utf8_lossy(&scrub.stderr).contains("live writer"), "no writer after the unmount");
-    assert!(!slicefs_cli::stats::store_stats(&slicefs_cli::compose::current().unwrap(), &store).unwrap().mounted);
+    assert!(!slicefs_cli::stats::store_stats(&app, &store).unwrap().mounted);
 }

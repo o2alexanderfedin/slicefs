@@ -33,12 +33,13 @@ const LIMIT: Duration = Duration::from_secs(60);
 /// A seeded store with one small file `a.txt`. Returns the folder that holds
 /// it and the store.
 fn seeded() -> (TempDir, PathBuf) {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&app, &store, &src, None).unwrap();
     (dir, store)
 }
 
@@ -48,7 +49,8 @@ fn host() -> String {
 
 /// The ref that `sel` names now.
 fn info_of(store: &Path, sel: &str) -> RefInfo {
-    content::ref_map(store).unwrap().resolve(sel, |_| true).unwrap_or_else(|e| panic!("{sel}: {e}"))
+    let app = common::app(None);
+    slicefs_cli::open::ref_map(&app, store).unwrap().resolve(sel, |_| true).unwrap_or_else(|e| panic!("{sel}: {e}"))
 }
 
 /// The commit that the branch of this host names now.
@@ -58,12 +60,14 @@ fn host_commit(store: &Path) -> ObjectKey {
 
 /// The temporary branches of `store`.
 fn temps_of(store: &Path) -> Vec<RefInfo> {
-    content::ref_map(store).unwrap().list(&[RefKind::Temp]).unwrap()
+    let app = common::app(None);
+    slicefs_cli::open::ref_map(&app, store).unwrap().list(&[RefKind::Temp]).unwrap()
 }
 
 /// Every ref of `store` with its commit: what a refused command must not change.
 fn listing(store: &Path) -> Vec<(String, String)> {
-    content::ref_map(store).unwrap().list_all().unwrap().iter().map(|i| (i.engine_name.clone(), i.commit_key().to_hex())).collect()
+    let app = common::app(None);
+    slicefs_cli::open::ref_map(&app, store).unwrap().list_all().unwrap().iter().map(|i| (i.engine_name.clone(), i.commit_key().to_hex())).collect()
 }
 
 fn now_secs() -> u64 {
@@ -105,7 +109,8 @@ fn tree_of(cs: &Arc<chunk_store::ChunkStore>, store: &Path, commit: &ObjectKey) 
 /// The bytes of the file `name` in the tree of the commit `commit`, read from
 /// disk (`None` when the file or its content is gone).
 fn file_in(store: &Path, commit: &ObjectKey, name: &str) -> Option<Vec<u8>> {
-    let cs = content::open_read_only(store).unwrap();
+    let app = common::app(None);
+    let cs = slicefs_cli::open::open_read_only(&app, store).unwrap();
     let meta = tree_of(&cs, store, commit);
     let ino = meta.lookup(1, name).ok()?;
     let manifest = meta.get_manifest(ino).ok()?;
@@ -144,7 +149,8 @@ fn temp_args(hash: &str) -> StartArgs {
 
 /// The error text of a `start` with `args` that must be refused.
 fn start_error(store: &Path, args: &StartArgs) -> String {
-    match start(store, args, None) {
+    let app = common::app(None);
+    match start(&app, store, args, None) {
         Ok(started) => {
             started.stop();
             panic!("start {:?} must be refused", (&args.commit, args.temp, &args.root));
@@ -160,9 +166,10 @@ fn start_error(store: &Path, args: &StartArgs) -> String {
 /// only the temp branch.
 #[test]
 fn a_temp_mount_writes_its_own_branch() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let h = host_commit(&store);
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "later.txt", b"after H");
     assert!(started.fs.shutdown());
     started.stop();
@@ -171,7 +178,7 @@ fn a_temp_mount_writes_its_own_branch() {
     let host_id = info_of(&store, &host()).id;
 
     let t0 = now_secs();
-    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let started = start(&app, &store, &temp_args(&h.to_hex()), None).unwrap();
     let temps = temps_of(&store);
     assert_eq!(temps.len(), 1);
     let t = &temps[0];
@@ -180,7 +187,7 @@ fn a_temp_mount_writes_its_own_branch() {
     assert_eq!(t.props.parent, Some(host_id), "the ref that had the commit is the parent");
     let ends = t.expires_at().expect("a temporary branch has an end time");
     assert!((t0 + 86_400..=now_secs() + 86_400).contains(&ends), "the end time is 24 h after the start: {ends}");
-    assert!(content::ref_map(&store).unwrap().is_leased(t), "the mount holds the lease of its branch");
+    assert!(slicefs_cli::open::ref_map(&app, &store).unwrap().is_leased(t), "the mount holds the lease of its branch");
     assert!(sees(&started.fs, "a.txt"));
     assert!(!sees(&started.fs, "later.txt"), "the mount shows the tree of H");
 
@@ -199,10 +206,11 @@ fn a_temp_mount_writes_its_own_branch() {
 /// commit in the line of the unmount; the line is text, or one JSON line.
 #[test]
 fn a_clean_unmount_deletes_the_temp_branch_and_prints_its_line() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let h = host_commit(&store);
     let before = listing(&store);
-    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let started = start(&app, &store, &temp_args(&h.to_hex()), None).unwrap();
     let id = temps_of(&store)[0].id;
     write_file(&started.fs, "new.txt", b"written on the temp branch");
     let report = unmount(started);
@@ -224,9 +232,10 @@ fn a_clean_unmount_deletes_the_temp_branch_and_prints_its_line() {
 /// makes a tag at the commit, so the writes outlive the deleted branch.
 #[test]
 fn a_temp_mount_can_keep_its_writes_with_a_snapshot_tag() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let h = host_commit(&store);
-    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let started = start(&app, &store, &temp_args(&h.to_hex()), None).unwrap();
     let t = temps_of(&store)[0].clone();
     write_file(&started.fs, "keep.txt", b"kept by a tag");
     let out = root("commit", &store, &[&t.id.to_string(), "-m", "keep", "--snapshot", "--name", "saved"]);
@@ -242,9 +251,10 @@ fn a_temp_mount_can_keep_its_writes_with_a_snapshot_tag() {
 /// A temp mount that wrote nothing still ends with a removed branch.
 #[test]
 fn a_temp_mount_with_no_write_cleans_up() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let h = host_commit(&store);
-    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let started = start(&app, &store, &temp_args(&h.to_hex()), None).unwrap();
     let report = unmount(started);
     assert!(matches!(report.temp, Some(TempEnd::Removed { .. })), "{report:?}");
     assert!(temps_of(&store).is_empty());
@@ -254,14 +264,15 @@ fn a_temp_mount_with_no_write_cleans_up() {
 /// before the branch is made, and the mount shows that older tree.
 #[test]
 fn a_temp_mount_of_an_older_commit() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let old = host_commit(&store);
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "later.txt", b"newer");
     unmount(started);
     assert_ne!(host_commit(&store), old);
 
-    let started = start(&store, &temp_args(&old.to_hex()), None).unwrap();
+    let started = start(&app, &store, &temp_args(&old.to_hex()), None).unwrap();
     assert!(sees(&started.fs, "a.txt") && !sees(&started.fs, "later.txt"));
     unmount(started);
     assert!(temps_of(&store).is_empty());
@@ -272,15 +283,16 @@ fn a_temp_mount_of_an_older_commit() {
 /// refused before any ref is made.
 #[test]
 fn temp_refusals_write_nothing() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let h = host_commit(&store);
     let tree = {
-        let cs = content::open_read_only(&store).unwrap();
+        let cs = slicefs_cli::open::open_read_only(&app, &store).unwrap();
         metadata::commit::read_commit(&mut metadata::store_io::NodeReader(Arc::clone(&cs)), &h).unwrap().tree
     };
     let hex = h.to_hex();
     let absent = format!("{}{}", &hex[..65], if hex.ends_with('0') { '1' } else { '0' });
-    assert!(ObjectKey::from_hex(&absent).is_some_and(|k| !content::open_read_only(&store).unwrap().contains(&content::to_id(&k))), "the absent key is not in the store");
+    assert!(ObjectKey::from_hex(&absent).is_some_and(|k| !slicefs_cli::open::open_read_only(&app, &store).unwrap().contains(&content::to_id(&k))), "the absent key is not in the store");
     let non_hex = format!("{}g{}", &hex[..10], &hex[11..]);
     let refs = listing(&store);
 
@@ -297,7 +309,7 @@ fn temp_refusals_write_nothing() {
         assert_eq!(listing(&store), refs, "{:?}", args.commit);
     }
     // The store is as it was: a good temp mount starts.
-    let started = start(&store, &temp_args(&hex), None).unwrap();
+    let started = start(&app, &store, &temp_args(&hex), None).unwrap();
     assert_eq!(temps_of(&store).len(), 1);
     unmount(started);
 }
@@ -306,9 +318,10 @@ fn temp_refusals_write_nothing() {
 /// write log and its end time, and the note on stderr says how to keep it.
 #[test]
 fn a_temp_mount_that_did_not_shut_down_keeps_its_branch() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let h = host_commit(&store);
-    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let started = start(&app, &store, &temp_args(&h.to_hex()), None).unwrap();
     let t = temps_of(&store)[0].clone();
     write_file(&started.fs, "t.txt", b"before the crash");
     let report = crash(started);
@@ -325,13 +338,14 @@ fn a_temp_mount_that_did_not_shut_down_keeps_its_branch() {
 /// its end time, and not before.
 #[test]
 fn a_temp_mount_that_stopped_with_no_shutdown_is_removed_by_the_sweep() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let h = host_commit(&store);
-    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let started = start(&app, &store, &temp_args(&h.to_hex()), None).unwrap();
     let t = temps_of(&store)[0].clone();
     crash(started);
 
-    let refs = content::ref_map_for_write(&store).unwrap();
+    let refs = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap();
     let ends = t.expires_at().unwrap();
     let early = slicefs_cli::expiry::sweep(&refs, ends - 1).unwrap();
     assert!(early.removed.is_empty(), "the branch has not ended");
@@ -346,9 +360,10 @@ fn a_temp_mount_that_stopped_with_no_shutdown_is_removed_by_the_sweep() {
 /// time, and deletes the temp branch. What the temp branch committed stays.
 #[test]
 fn root_keep_turns_a_temp_branch_into_a_branch() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let h = host_commit(&store);
-    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let started = start(&app, &store, &temp_args(&h.to_hex()), None).unwrap();
     let t = temps_of(&store)[0].clone();
     write_file(&started.fs, "kept.txt", b"kept");
     started.fs.meta().commit().unwrap();
@@ -365,7 +380,7 @@ fn root_keep_turns_a_temp_branch_into_a_branch() {
     assert_eq!(file_in(&store, &saved.commit_key(), "kept.txt").as_deref(), Some(&b"kept"[..]));
 
     // The new branch mounts like any other.
-    let started = start(&store, &StartArgs { root: Some("saved".into()), ..StartArgs::default() }, None).unwrap();
+    let started = start(&app, &store, &StartArgs { root: Some("saved".into()), ..StartArgs::default() }, None).unwrap();
     assert!(sees(&started.fs, "kept.txt"));
     unmount(started);
 }
@@ -376,9 +391,10 @@ fn root_keep_turns_a_temp_branch_into_a_branch() {
 /// it keeps the branch, so the kept branch has the writes.
 #[test]
 fn root_keep_keeps_the_write_log_of_a_crashed_temp_mount() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let h = host_commit(&store);
-    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let started = start(&app, &store, &temp_args(&h.to_hex()), None).unwrap();
     let t = temps_of(&store)[0].clone();
     write_file(&started.fs, "logged.txt", b"only in the write log");
     let report = crash(started);
@@ -398,9 +414,10 @@ fn root_keep_keeps_the_write_log_of_a_crashed_temp_mount() {
 /// holds, for a ref that is not a temporary branch, and for a bad name.
 #[test]
 fn root_keep_refusals_write_nothing() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let h = host_commit(&store);
-    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let started = start(&app, &store, &temp_args(&h.to_hex()), None).unwrap();
     let t = temps_of(&store)[0].clone();
     let before = listing(&store);
     let err = refused(&root("keep", &store, &[&t.id.to_string(), "--name", "saved"]));
@@ -411,7 +428,7 @@ fn root_keep_refusals_write_nothing() {
 
     let err = refused(&root("keep", &store, &[&host(), "--name", "saved"]));
     assert!(err.contains("is a branch; this command does not take that kind"), "a branch is not a temporary branch: {err}");
-    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let started = start(&app, &store, &temp_args(&h.to_hex()), None).unwrap();
     crash(started);
     let t = temps_of(&store)[0].clone();
     let before = listing(&store);
@@ -429,10 +446,11 @@ const FINAL_COMMIT_FAILED: &str = "the final commit at the unmount failed; the h
 /// stays; no "removed" report gives a stale final commit.
 #[test]
 fn a_failed_final_commit_keeps_the_temp_branch() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let h = host_commit(&store);
     let args = StartArgs { wal_strategy: Some("no-wal".to_owned()), ..temp_args(&h.to_hex()) };
-    let started = start(&store, &args, None).unwrap();
+    let started = start(&app, &store, &args, None).unwrap();
     let t = temps_of(&store)[0].id;
     write_file(&started.fs, "x.txt", b"not in a commit");
     started.fs.meta().test_fail_next_commit_at(metadata::store::CommitFault::AfterApply);
@@ -449,9 +467,10 @@ fn a_failed_final_commit_keeps_the_temp_branch() {
 /// with no shutdown (a crash) report no failed final commit.
 #[test]
 fn a_failed_final_commit_fails_the_mount() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let args = StartArgs { wal_strategy: Some("no-wal".to_owned()), ..StartArgs::default() };
-    let started = start(&store, &args, None).unwrap();
+    let started = start(&app, &store, &args, None).unwrap();
     write_file(&started.fs, "x.txt", b"not in a commit");
     started.fs.meta().test_fail_next_commit_at(metadata::store::CommitFault::AfterApply);
     assert!(!started.fs.shutdown(), "the final commit must fail");
@@ -459,13 +478,13 @@ fn a_failed_final_commit_fails_the_mount() {
     assert_eq!(report, StopReport { temp: None, final_commit_failed: true });
     assert_eq!(report.result().unwrap_err().to_string(), FINAL_COMMIT_FAILED);
 
-    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     assert!(started.fs.shutdown(), "the final commit must work");
     let report = started.stop();
     assert!(!report.final_commit_failed && report.result().is_ok(), "{report:?}");
 
     // A stop with no shutdown is a crash, not a failed final commit.
-    let report = start(&store, &StartArgs::default(), None).unwrap().stop();
+    let report = start(&app, &store, &StartArgs::default(), None).unwrap().stop();
     assert!(!report.final_commit_failed && report.result().is_ok(), "{report:?}");
 }
 
@@ -476,9 +495,10 @@ fn a_failed_final_commit_fails_the_mount() {
 #[test]
 #[ignore = "runs as the child of a_crashed_temp_mount_is_removed_by_the_expiry_sweep, with TEMP_CHILD set"]
 fn temp_child() {
+    let app = common::app(None);
     let Ok(spec) = std::env::var("TEMP_CHILD") else { return };
     let (store, hash) = spec.split_once('|').expect("store|hash");
-    let started = start(Path::new(store), &temp_args(hash), None).unwrap();
+    let started = start(&app, Path::new(store), &temp_args(hash), None).unwrap();
     write_file(&started.fs, "t.txt", b"before the kill");
     started.fs.meta().commit().unwrap();
     println!("READY");
@@ -529,6 +549,7 @@ fn spawn_temp_mount(dir: &Path, store: &Path, hash: &str) -> Child {
 /// branch at once, with no wait for `expire` (plan 41-35).
 #[test]
 fn a_crashed_temp_mount_is_removed_by_the_expiry_sweep() {
+    let app = common::app(None);
     let (dir, store) = seeded();
     let h = host_commit(&store);
     let mut child = spawn_temp_mount(dir.path(), &store, &h.to_hex());
@@ -536,7 +557,7 @@ fn a_crashed_temp_mount_is_removed_by_the_expiry_sweep() {
     child.wait().unwrap();
     let t = temps_of(&store)[0].clone();
 
-    let refs = content::ref_map_for_write(&store).unwrap();
+    let refs = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap();
     let late = slicefs_cli::expiry::sweep(&refs, t.expires_at().unwrap() + 1).unwrap();
     assert_eq!(late.removed, vec![t.id], "{:?}", late.notes);
     assert!(temps_of(&store).is_empty());
@@ -565,11 +586,12 @@ impl Drop for Reaper {
 /// mount (the lock is free and the lease proves it dead) is removed.
 #[test]
 fn a_live_temp_mount_stays_after_its_end_time() {
+    let app = common::app(None);
     let (dir, store) = seeded();
     let h = host_commit(&store);
     let mut child = Reaper(Some(spawn_temp_mount(dir.path(), &store, &h.to_hex())));
     let t = temps_of(&store)[0].clone();
-    let refs = content::ref_map_for_write(&store).unwrap();
+    let refs = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap();
     let late = slicefs_cli::expiry::sweep(&refs, t.expires_at().unwrap() + 1).unwrap();
     assert!(late.removed.is_empty(), "{:?}", late.notes);
     assert_eq!(late.skipped, vec![(t.id, slicefs_cli::expiry::Skip::Held)]);

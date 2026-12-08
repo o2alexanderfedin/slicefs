@@ -25,7 +25,8 @@ use tempfile::TempDir;
 /// Write a valid seeded store: one commit of the branch of this host, with a
 /// single file.
 fn write_seeded_store_segments(store_dir: &TempDir) {
-    slicefs_cli::header::create(store_dir.path()).unwrap();
+    let app = common::app(None);
+    slicefs_cli::header::create(&app, store_dir.path()).unwrap();
 
     let (io, log) = common::branch_io(store_dir.path());
     let io = Arc::new(Mutex::new(io));
@@ -76,10 +77,11 @@ fn test_mountpoint_auto_creation_already_exists() {
 
 #[test]
 fn test_load_store_valid_seeded_succeeds() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
 
-    let (meta, _io, _log) = load_store(store_dir.path(), WalConfig::NoWal, None)
+    let (meta, _io, _log) = load_store(&app, store_dir.path(), WalConfig::NoWal, None)
         .expect("load_store should succeed with valid seeded store");
 
     // Root inode must exist.
@@ -93,9 +95,10 @@ fn test_load_store_valid_seeded_succeeds() {
 
 #[test]
 fn test_load_store_missing_store_error() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     // No header, no dictionary.bin — should fail.
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+    let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
     let msg = match result {
         Err(e) => e.to_string(),
         Ok(_) => panic!("expected error for a missing store"),
@@ -109,10 +112,11 @@ fn test_load_store_missing_store_error() {
 
 #[test]
 fn test_load_store_legacy_dictionary_bin_error() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     std::fs::write(store_dir.path().join("dictionary.bin"), b"legacy data").unwrap();
 
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+    let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
     let msg = match result {
         Err(e) => e.to_string(),
         Ok(_) => panic!("expected error for legacy dictionary.bin"),
@@ -128,6 +132,7 @@ fn test_load_store_legacy_dictionary_bin_error() {
 /// build (a folder that SliceFS no longer reads) do not stop a load.
 #[test]
 fn test_load_store_ignores_stray_files() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
     std::fs::write(store_dir.path().join("notes.txt"), b"junk").unwrap();
@@ -139,7 +144,7 @@ fn test_load_store_ignores_stray_files() {
     std::fs::write(segs_dir.join("segment-000099.seg"), b"").unwrap();
     std::fs::write(segs_dir.join("segment-000098.seg"), b"short").unwrap();
 
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+    let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
     assert!(result.is_ok(), "stray files should be ignored, got: {:?}", result.err());
     let (meta, _io, _log) = result.unwrap();
     assert!(meta.lookup(1, "hello.txt").is_ok(), "hello.txt should still be accessible");
@@ -148,10 +153,11 @@ fn test_load_store_ignores_stray_files() {
 /// A store with a header and no commit on the branch has no state to load.
 #[test]
 fn test_load_store_with_no_commit_fails() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
-    slicefs_cli::header::create(store_dir.path()).unwrap();
+    slicefs_cli::header::create(&app, store_dir.path()).unwrap();
 
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+    let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
     let msg = match result {
         Err(e) => e.to_string(),
         Ok(_) => panic!("expected error with no commit"),
@@ -404,13 +410,14 @@ fn test_parse_wal_config_per_op_explicit() {
 /// verifying run_mount does not fail at the mountpoint guard step.)
 #[test]
 fn test_non_mounted_path_passes_check() {
+    let app = common::app(None);
     // This is implicitly tested: load_store on a valid store does not fail
     // with a "mountpoint in use" error. The check_mountpoint_not_in_use
     // function is private, but run_mount calls it. We verify the overall
     // pipeline here by checking load_store doesn't fail for unrelated reasons.
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+    let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
     assert!(result.is_ok());
 }
 
@@ -422,8 +429,9 @@ fn test_non_mounted_path_passes_check() {
 /// Verify by loading a store with several commits and checking it succeeds.
 #[test]
 fn test_load_store_with_multiple_commits() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
-    slicefs_cli::header::create(store_dir.path()).unwrap();
+    slicefs_cli::header::create(&app, store_dir.path()).unwrap();
 
     // Create two rounds of commits (simulating two mount sessions).
     let (io, log) = common::branch_io(store_dir.path());
@@ -440,7 +448,7 @@ fn test_load_store_with_multiple_commits() {
     drop(meta);
 
     // Load again — the journal of the branch has a commit already.
-    let result = load_store(store_dir.path(), WalConfig::PerOp, None);
+    let result = load_store(&app, store_dir.path(), WalConfig::PerOp, None);
     assert!(result.is_ok(), "loading a store with an earlier commit should work");
 
     let (meta2, _io2, _lock2) = result.unwrap();
@@ -457,7 +465,7 @@ fn test_load_store_with_multiple_commits() {
     drop((meta2, _io2, _lock2));
 
     // Load a third time — both files should be present.
-    let result3 = load_store(store_dir.path(), WalConfig::NoWal, None);
+    let result3 = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
     assert!(result3.is_ok());
     let (meta3, _io3, _lock3) = result3.unwrap();
     assert!(meta3.lookup(1, "first.txt").is_ok());
@@ -470,28 +478,31 @@ fn test_load_store_with_multiple_commits() {
 
 #[test]
 fn test_load_store_with_flush_on_fsync_wal() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
 
-    let result = load_store(store_dir.path(), WalConfig::FlushOnFsync, None);
+    let result = load_store(&app, store_dir.path(), WalConfig::FlushOnFsync, None);
     assert!(result.is_ok(), "loading with FlushOnFsync WAL should succeed");
 }
 
 #[test]
 fn test_load_store_with_periodic_wal() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
 
-    let result = load_store(store_dir.path(), WalConfig::Periodic { interval_secs: 5 }, None);
+    let result = load_store(&app, store_dir.path(), WalConfig::Periodic { interval_secs: 5 }, None);
     assert!(result.is_ok(), "loading with Periodic WAL should succeed");
 }
 
 #[test]
 fn test_load_store_with_no_wal() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
 
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+    let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
     assert!(result.is_ok(), "loading with NoWal should succeed");
 }
 
@@ -503,12 +514,13 @@ fn test_load_store_with_no_wal() {
 /// with a re-seed message. The legacy check comes first.
 #[test]
 fn test_load_store_dictionary_bin_takes_precedence() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
     // Also create a dictionary.bin — legacy detection fires first.
     std::fs::write(store_dir.path().join("dictionary.bin"), b"").unwrap();
 
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+    let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
     let msg = match result {
         Err(e) => e.to_string(),
         Ok(_) => panic!("expected error when dictionary.bin exists"),
@@ -531,7 +543,8 @@ fn old_lock_name() -> String {
 
 /// The writer that holds the lease of the branch of this host now.
 fn writer_of_host_branch(store: &std::path::Path) -> Option<storage_engine::WriterId> {
-    let refs = slicefs_cli::content::ref_map(store).unwrap();
+    let app = common::app(None);
+    let refs = slicefs_cli::open::ref_map(&app, store).unwrap();
     let branch = common::branch();
     let infos = refs.list(&[metadata::names::RefKind::Branch]).unwrap();
     infos.iter().find(|i| i.engine_name == branch).and_then(|i| refs.writer(i))
@@ -541,11 +554,12 @@ fn writer_of_host_branch(store: &std::path::Path) -> Option<storage_engine::Writ
 /// while the node store lives, and it is given back when it is dropped.
 #[test]
 fn a_load_makes_no_lock_file_and_holds_the_lease_until_it_is_dropped() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
     assert!(writer_of_host_branch(store_dir.path()).is_none(), "no writer before the load");
 
-    let (meta, io, log) = load_store(store_dir.path(), WalConfig::NoWal, None).expect("load");
+    let (meta, io, log) = load_store(&app, store_dir.path(), WalConfig::NoWal, None).expect("load");
     assert!(!store_dir.path().join(old_lock_name()).exists(), "the store has no lock file");
     assert!(writer_of_host_branch(store_dir.path()).is_some(), "the lease names the writer while the load lives");
     drop((meta, io, log));
@@ -561,11 +575,12 @@ fn a_load_makes_no_lock_file_and_holds_the_lease_until_it_is_dropped() {
 /// load ends, a new load works.
 #[test]
 fn a_second_writable_load_is_refused_while_the_first_runs() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
 
-    let first = load_store(store_dir.path(), WalConfig::NoWal, None).expect("first load");
-    let err = load_store(store_dir.path(), WalConfig::NoWal, None)
+    let first = load_store(&app, store_dir.path(), WalConfig::NoWal, None).expect("first load");
+    let err = load_store(&app, store_dir.path(), WalConfig::NoWal, None)
         .err()
         .expect("the second load is refused")
         .to_string();
@@ -573,33 +588,38 @@ fn a_second_writable_load_is_refused_while_the_first_runs() {
     assert!(!store_dir.path().join(old_lock_name()).exists(), "the store has no lock file");
 
     drop(first);
-    load_store(store_dir.path(), WalConfig::NoWal, None).expect("a load after the first ended");
+    load_store(&app, store_dir.path(), WalConfig::NoWal, None).expect("a load after the first ended");
 }
 
 // ── Many opens of one branch at the same time ────────────────────────────────
 
 mod race {
     use super::*;
-    use slicefs_cli::lease::{LeaseSetup, LeaseTimes};
+    use slicefs_cli::lease::LeaseSetup;
     use slicefs_cli::mount::{start, StartArgs};
     use std::sync::Barrier;
     use std::time::Duration;
 
     const OPENS: usize = 8;
     const ROUNDS: usize = 20;
-    const TIMES: LeaseTimes = LeaseTimes { renew: Duration::from_millis(100), poll: Duration::from_millis(20), expire: Duration::from_secs(5) };
+
+    /// The `App` of one mount of a race: short times of the lease.
+    fn racer() -> slicefs::App {
+        common::app_with(common::short_lease(Duration::from_millis(100), Duration::from_millis(20), Duration::from_secs(5)))
+    }
 
     fn setup() -> LeaseSetup {
-        LeaseSetup { times: Some(TIMES), print_every: Duration::from_secs(60), sink: Arc::new(|_| {}), host_ids: None, machine_id_file: None }
+        LeaseSetup { print_every: Duration::from_secs(60), sink: Arc::new(|_| {}) }
     }
 
     /// A seeded store in `dir/store`.
     fn seeded(dir: &std::path::Path) -> std::path::PathBuf {
+        let app = common::app(None);
         let src = dir.join("src");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("a.txt"), b"seed").unwrap();
         let store = dir.join("store");
-        slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+        slicefs_cli::seed::run_seed(&app, &store, &src, None).unwrap();
         store
     }
 
@@ -620,8 +640,9 @@ mod race {
                     let (store, start_line, end_line, outcomes, home, dir) = (&store, &start_line, &end_line, &outcomes, &home, dir.path());
                     scope.spawn(move || {
                         let args = StartArgs { local_dir: home(dir, n), lease: setup(), ..StartArgs::default() };
+                        let app = racer();
                         start_line.wait();
-                        let started = start(store, &args, None);
+                        let started = start(&app, store, &args, None);
                         outcomes.lock().unwrap().push(started.as_ref().map(|_| ()).map_err(|e| e.to_string()));
                         // Every mount of the round has its answer before the winner ends.
                         end_line.wait();

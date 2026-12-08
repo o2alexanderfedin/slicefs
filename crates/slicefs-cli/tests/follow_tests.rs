@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::handlers;
-use slicefs_cli::lease::{LeaseSetup, LeaseTimes};
+use slicefs_cli::lease::LeaseSetup;
 use slicefs_cli::mount::{start, StartArgs, Started};
 use slicefs_cli::seed::run_seed;
 use slicefs_traits::metadata::MetadataStore;
@@ -26,18 +26,20 @@ const BRANCH: &str = "m1";
 
 /// A seeded store (the writer mount makes the branch `m1` itself).
 fn seeded() -> (TempDir, PathBuf) {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&app, &store, &src, None).unwrap();
     (dir, store)
 }
 
 /// The writer mount: the branch `m1`, its journal in its own folder.
 fn writer(store: &Path, local: &Path) -> Started {
-    start(store, &StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), ..StartArgs::default() }, None).expect("the writer mount starts")
+    let app = common::app(None);
+    start(&app, store, &StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), ..StartArgs::default() }, None).expect("the writer mount starts")
 }
 
 /// The arguments of the follower mount.
@@ -46,7 +48,8 @@ fn follower_args(secs: Option<u64>) -> StartArgs {
 }
 
 fn follower(store: &Path, secs: u64) -> Started {
-    start(store, &follower_args(Some(secs)), None).expect("the follower mount starts")
+    let app = common::app(None);
+    start(&app, store, &follower_args(Some(secs)), None).expect("the follower mount starts")
 }
 
 /// Create `name` in the root directory with `bytes`.
@@ -137,20 +140,23 @@ const RENEW: Duration = Duration::from_millis(100);
 const POLL: Duration = Duration::from_millis(50);
 const EXPIRE: Duration = Duration::from_secs(1);
 
-fn times(renew: Duration) -> LeaseSetup {
-    LeaseSetup { times: Some(LeaseTimes { renew, poll: POLL, expire: EXPIRE }), ..LeaseSetup::default() }
+fn times(renew: Duration) -> storage_engine::Tuning {
+    common::short_lease(renew, POLL, EXPIRE)
 }
 
-/// `follower_args` with the lease times `lease`.
-fn follower_with(store: &Path, secs: u64, lease: LeaseSetup) -> Started {
-    start(store, &StartArgs { lease, ..follower_args(Some(secs)) }, None).expect("the follower mount starts")
+/// `follower_args` on an `App` with the lease times `t`, and the lines of the
+/// lease to `lease`.
+fn follower_with(store: &Path, secs: u64, t: storage_engine::Tuning, lease: LeaseSetup) -> Started {
+    let app = common::app_with(t);
+    start(&app, store, &StartArgs { lease, ..follower_args(Some(secs)) }, None).expect("the follower mount starts")
 }
 
 /// The writer mount with short lease times, so a collector that runs beside it
 /// sees it alive.
 fn quick_writer(store: &Path, local: &Path) -> Started {
-    let args = StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), lease: times(RENEW), ..StartArgs::default() };
-    start(store, &args, None).expect("the writer mount starts")
+    let app = common::app_with(times(RENEW));
+    let args = StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), ..StartArgs::default() };
+    start(&app, store, &args, None).expect("the writer mount starts")
 }
 
 /// The names of the lease records of the store: one for each writer and one for
@@ -194,11 +200,12 @@ fn close(fs: &SliceFsFilesystem, ino: u64, fh: u64) {
     assert!(matches!(handlers::handle_release(fs, ino, fh), handlers::EmptyResult::Ok));
 }
 
-/// The commit that the writer made: the lines of the sink of a mount.
+/// The commit that the writer made: the lines of the sink of a mount (its
+/// lease times are `times(RENEW)`).
 fn sink_of() -> (std::sync::Arc<std::sync::Mutex<Vec<String>>>, LeaseSetup) {
     let lines: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::default();
     let log = std::sync::Arc::clone(&lines);
-    let lease = LeaseSetup { sink: std::sync::Arc::new(move |l| log.lock().unwrap().push(l.to_string())), ..times(RENEW) };
+    let lease = LeaseSetup { sink: std::sync::Arc::new(move |l| log.lock().unwrap().push(l.to_string())), ..LeaseSetup::default() };
     (lines, lease)
 }
 
@@ -463,7 +470,7 @@ fn the_hold_of_each_live_view_is_renewed() {
     let w = quick_writer(&store, &dir.path().join("local-w"));
     write_file(&w.fs, "big", &big_v1());
     commit(&w);
-    let f = follower_with(&store, 60, times(RENEW));
+    let f = follower_with(&store, 60, times(RENEW), LeaseSetup::default());
     let (ino, fh) = open_read(&f.fs, "big");
     assert!(matches!(handlers::handle_unlink(&w.fs, 1, "big"), handlers::EmptyResult::Ok));
     write_file(&w.fs, "other", &big_v2());
@@ -500,7 +507,7 @@ fn a_lost_hold_reads_as_io_not_corrupt() {
     write_file(&w.fs, "big", &big_v1());
     commit(&w);
     // The renew of this mount is far away: its holds are not renewed in the test.
-    let f = follower_with(&store, 60, times(Duration::from_secs(3600)));
+    let f = follower_with(&store, 60, times(Duration::from_secs(3600)), LeaseSetup::default());
     // The handle reads nothing yet: the front of the follower keeps the pack
     // files that it read open (a deleted file that is open stays readable), so
     // a read through it would not meet the freed pack.
@@ -558,7 +565,7 @@ fn a_hold_that_was_lost_is_told_once() {
     first_commit(&w);
     let before = leases(&store);
     let (lines, lease) = sink_of();
-    let f = follower_with(&store, 60, lease);
+    let f = follower_with(&store, 60, times(RENEW), lease);
     let ours: Vec<String> = leases(&store).into_iter().filter(|n| !before.contains(n)).collect();
     assert_eq!(ours.len(), 1, "the follower has one hold");
     std::fs::remove_file(store.join("lease").join(&ours[0])).unwrap();
@@ -578,6 +585,7 @@ fn a_hold_that_was_lost_is_told_once() {
 /// interval; a mount that does not follow has the plain time.
 #[test]
 fn ttl_is_at_most_the_interval() {
+    let app = common::app(None);
     let (dir, store) = seeded();
     let w = writer(&store, &dir.path().join("local-w"));
     first_commit(&w);
@@ -598,7 +606,7 @@ fn ttl_is_at_most_the_interval() {
     assert_eq!(read_all(&f.fs, "a").as_deref(), Some(&b"version one"[..]));
     f.stop();
     // The default interval is 10 s.
-    let f = start(&store, &follower_args(None), None).unwrap();
+    let f = start(&app, &store, &follower_args(None), None).unwrap();
     assert_eq!(f.fs.following().unwrap().interval(), Duration::from_secs(10));
     assert_eq!(f.fs.ttl(), Duration::from_secs(1));
     f.stop();
@@ -628,6 +636,7 @@ fn statfs_counts_the_current_commit() {
 /// now (deleted) keeps the last commit and says so once.
 #[test]
 fn a_deleted_branch_keeps_the_last_commit_and_is_told_once() {
+    let app = common::app_with(times(RENEW));
     let (dir, store) = seeded();
     // A branch with no writer: a clone of the branch that the seed made.
     let src = common::branch();
@@ -637,7 +646,7 @@ fn a_deleted_branch_keeps_the_last_commit_and_is_told_once() {
     let out = root("clone", &[&src, "--name", "c1"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let (lines, lease) = sink_of();
-    let f = start(&store, &StartArgs { branch: Some("c1".into()), read_only: true, follow_interval_secs: Some(60), lease, ..StartArgs::default() }, None).unwrap();
+    let f = start(&app, &store, &StartArgs { branch: Some("c1".into()), read_only: true, follow_interval_secs: Some(60), lease, ..StartArgs::default() }, None).unwrap();
     assert!(!poll(&f), "no new commit");
     assert!(sees(&f.fs, "seed.txt"));
     let out = root("delete", &["c1"]);
@@ -655,9 +664,10 @@ fn a_deleted_branch_keeps_the_last_commit_and_is_told_once() {
 /// that names the branch; a failed start leaves no hold and no thread.
 #[test]
 fn a_branch_with_no_commit_is_refused() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let before = leases(&store);
-    let err = match start(&store, &follower_args(Some(1)), None) {
+    let err = match start(&app, &store, &follower_args(Some(1)), None) {
         Ok(s) => {
             s.stop();
             panic!("a branch that is not in the store has no commit to show");
@@ -671,9 +681,10 @@ fn a_branch_with_no_commit_is_refused() {
 /// The options that do not fit are refused before the store is read.
 #[test]
 fn the_options_that_do_not_fit_are_refused() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let refused = |args: StartArgs, words: &[&str]| {
-        let err = match start(&store, &args, None) {
+        let err = match start(&app, &store, &args, None) {
             Ok(s) => {
                 s.stop();
                 panic!("must be refused");
@@ -695,7 +706,7 @@ fn the_options_that_do_not_fit_are_refused() {
         refused(args, &["--read-only", "--root, --commit, --temp or --force-takeover"]);
     }
     // A read-only mount of this host's branch (no --branch): the seed made it.
-    let s = start(&store, &StartArgs { read_only: true, follow_interval_secs: Some(0), ..StartArgs::default() }, None).unwrap();
+    let s = start(&app, &store, &StartArgs { read_only: true, follow_interval_secs: Some(0), ..StartArgs::default() }, None).unwrap();
     assert!(sees(&s.fs, "seed.txt"));
     s.stop();
 }
@@ -729,7 +740,7 @@ fn the_live_views_stay_at_most_max_views() {
     let w = writer(&store, &dir.path().join("local-w"));
     first_commit(&w);
     let (lines, lease) = sink_of();
-    let f = follower_with(&store, 60, lease);
+    let f = follower_with(&store, 60, times(RENEW), lease);
     let first = open_read(&f.fs, "a");
     let mut handles = Vec::new();
     for i in 0..MAX_VIEWS + 2 {

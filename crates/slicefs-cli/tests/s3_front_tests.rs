@@ -12,6 +12,8 @@
 
 #![cfg(feature = "s3")]
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -20,7 +22,7 @@ use chunk_store::{ChunkProfile, ObjectId};
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::handlers;
 use slicefs::{App, Config, OpenMode};
-use slicefs_cli::mount::{start_in, StartArgs, Started};
+use slicefs_cli::mount::{start, StartArgs, Started};
 use slicefs_cli::store_spec::{self, S3Options, StoreSpec};
 use slicefs_cli::{gc, header, seed};
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
@@ -88,7 +90,7 @@ impl Lane {
             .s3_allow_http(o.allow_http)
             .build()
             .unwrap();
-        slicefs_cli::compose::app(config).unwrap()
+        common::builder(config).build().unwrap()
     }
 }
 
@@ -242,11 +244,11 @@ impl Meter {
 // ── The mount, with no FUSE ───────────────────────────────────────────────────
 
 fn writer(app: &App, store: &Path, local: &Path, args: StartArgs) -> Started {
-    start_in(app, store, &StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), ..args }, None).expect("the writer mount starts")
+    start(app, store, &StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), ..args }, None).expect("the writer mount starts")
 }
 
 fn reader(app: &App, store: &Path, local: &Path) -> Started {
-    start_in(app, store, &StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), read_only: true, follow_interval_secs: Some(0), ..StartArgs::default() }, None)
+    start(app, store, &StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), read_only: true, follow_interval_secs: Some(0), ..StartArgs::default() }, None)
         .expect("the reader mount starts")
 }
 
@@ -314,8 +316,8 @@ fn seed_write_commit_reopen_on_s3() {
     let (a, b) = (dir.path().join("machine-a"), dir.path().join("machine-b"));
 
     let ma = lane.machine(&a);
-    seed::run_seed_full_in(&ma, &store, &source(dir.path()), None, None, None, &[]).unwrap();
-    let text = header::read_text_in(&ma, &store).unwrap().expect("sys/format is there");
+    seed::run_seed_full(&ma, &store, &source(dir.path()), None, None, None, &[]).unwrap();
+    let text = header::read(&ma, &store).unwrap().expect("sys/format is there");
     assert!(text.starts_with("slicefs-store 10 "), "{text}");
 
     let files: Vec<(String, Vec<u8>)> = (0..20u64).map(|i| (format!("f{i:02}"), stream_block(i + 1, 0, 1000 + 40_000 * i as usize))).collect();
@@ -344,7 +346,7 @@ const OBJECT: usize = 8 << 10;
 /// The front of a new store on S3 with packs of `pack_bytes`, on the machine
 /// `app`.
 fn s3_front(app: &App, store: &Path, pack_bytes: usize) -> ChunkStore {
-    let mut es = store_spec::open_store_in(app, &StoreSpec::parse(store).unwrap(), &OpenMode::bare()).unwrap();
+    let mut es = store_spec::open_store(app, &StoreSpec::parse(store).unwrap(), &OpenMode::bare()).unwrap();
     es.t.pack_bytes = pack_bytes;
     ChunkStore::new(es, Options::default()).unwrap()
 }
@@ -447,7 +449,7 @@ fn sha256_16mib_chunks_on_s3_stay_below_512mib() {
     let (writers, total) = (8usize, 64 * MIB);
 
     let ma = lane.machine(&a);
-    seed::run_seed_full_in(&ma, &store, &source(dir.path()), Some("sha256"), Some(profile), None, &[]).unwrap();
+    seed::run_seed_full(&ma, &store, &source(dir.path()), Some("sha256"), Some(profile), None, &[]).unwrap();
     let mut m = Meter::start();
     let w = writer(&ma, &store, &a, StartArgs::default());
     assert_eq!(w.fs.content().tuning().pack_bytes, 64 * MIB, "the packs of this profile");
@@ -510,7 +512,7 @@ fn sha256_16mib_chunks_on_s3_stay_below_512mib() {
     }
     drop(view);
     r.stop();
-    let packs = gc::store_usage_in(&mb, &store).unwrap().packs;
+    let packs = gc::store_usage(&mb, &store).unwrap().packs;
     let rss = resident();
     println!("S3BIG peak_rss_mib={} grew_mib={} packs={packs} biggest_object_bytes={biggest}", rss >> 20, grew >> 20);
     assert!(packs >= 1);
@@ -597,11 +599,12 @@ fn every_command_runs_on_s3() {
     w(&["scrub", s3], None);
 
     // A copy from a directory store to an S3 store, and back.
-    seed::run_seed(Path::new(store), &src, None).unwrap();
+    let app = common::app(None);
+    seed::run_seed(&app, Path::new(store), &src, None).unwrap();
     w(&["rehash", "--to", "sha256", store, s3_copy], None);
     w(&["scrub", s3_copy], None);
     w(&["rehash", "--to", "blake3-256", s3_copy, back], None);
     w(&["scrub", back], None);
-    let text = header::read(Path::new(back)).unwrap().expect("the copy has a header");
+    let text = header::read(&app, Path::new(back)).unwrap().expect("the copy has a header");
     assert!(text.lines().any(|l| l == "hash blake3-256"), "{text}");
 }

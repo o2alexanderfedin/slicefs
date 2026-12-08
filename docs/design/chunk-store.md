@@ -1506,7 +1506,7 @@ strategy says so (`PackIo::can_punch`; `FileIo` probes it once with a small
 file), and the store asks once, at open. Without holes, GC keeps the dead
 records of a mostly live pack in the index, so that a later GC still counts
 their bytes and compacts the pack when it is mostly dead. The mount prints
-which way GC frees space. The mount (`content::open`) chooses the strategy
+which way GC frees space. The mount (`open::open`) chooses the strategy
 and injects it into the store.
 
 The small-pack rule merges the packs that each `gc_begin` seals; it rewrites

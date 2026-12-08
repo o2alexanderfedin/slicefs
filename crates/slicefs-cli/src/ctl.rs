@@ -147,7 +147,7 @@ pub(crate) struct Prepared {
 /// belongs to another user than the user of the mount, refuses the mount (the
 /// spool is private: review WR-03). The open of a lock file follows no symlink.
 /// The folder is the `ctl/` folder of `places` for the store (the folder that
-/// [`send`] and [`mount_live_in`] find); [`start_server`] serves the same one.
+/// [`send`] and [`mount_live`] find); [`start_server`] serves the same one.
 pub(crate) fn prepare(places: &impl HostPlaces, store: &Path) -> Result<Prepared, Box<dyn Error>> {
     let dir = ctl_dir_in(places, store)?;
     // A live mount of this store on this machine: refuse before the cleanup
@@ -219,7 +219,7 @@ fn take_lock(dir: &Path, name: &str, store: &Path) -> Result<Option<header::Floc
 }
 
 /// Refuse when a mount of `store` on this machine holds `mounted.lock` of
-/// the `ctl/` folder `dir` ([`mount_live_in`]). The engine lease fences only the
+/// the `ctl/` folder `dir` ([`mount_live`]). The engine lease fences only the
 /// writers of one branch, so this host-local lock is what keeps a second mount
 /// of another branch off the store on this machine. [`prepare`] looks before it
 /// cleans `ctl/`.
@@ -498,7 +498,7 @@ pub(crate) fn mode(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path
         Server::Live => Ok(Mode::Online),
         // A mount that stops has ended its server already, and it still holds
         // its writer until the stop is done: its final commit has the writes.
-        Server::Absent if mount_live_in(app, store) => Err(format!(
+        Server::Absent if mount_live(app, store) => Err(format!(
             "{} is mounted and the mount is ending now: its final commit holds the writes; retry when the mount has ended",
             store.display()
         )
@@ -570,7 +570,7 @@ pub(crate) fn server_live(places: &impl HostPlaces, store: &Path) -> bool {
 /// its lease. The probe opens the existing file only and takes one shared try.
 /// The `ctl/` folder is the one of `places`. A store path that does not parse
 /// has no mount.
-pub(crate) fn mount_live_in(places: &impl HostPlaces, store: &Path) -> bool {
+pub(crate) fn mount_live(places: &impl HostPlaces, store: &Path) -> bool {
     ctl_dir_in(places, store).is_ok_and(|dir| probe_file(&dir.join(MOUNTED_LOCK)).is_live())
 }
 

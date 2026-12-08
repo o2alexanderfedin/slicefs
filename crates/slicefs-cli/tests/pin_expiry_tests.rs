@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use metadata::names::{Fresh, RefId, RefKind, RefMap};
 use slicefs_cli::mount::{start, StartArgs};
 use slicefs_cli::seed::run_seed;
-use slicefs_cli::{content, handlers};
+use slicefs_cli::handlers;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
@@ -25,12 +25,13 @@ fn host() -> &'static str {
 
 /// A seeded store with one small file.
 fn seeded() -> (TempDir, PathBuf) {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&app, &store, &src, None).unwrap();
     (dir, store)
 }
 
@@ -68,17 +69,20 @@ fn fresh(n: u8) -> Fresh {
 }
 
 fn refs(store: &Path) -> RefMap {
-    content::ref_map_for_write(store).unwrap()
+    let app = common::app(None);
+    slicefs_cli::open::ref_map_for_write(&app, store).unwrap()
 }
 
 fn pins(store: &Path) -> Vec<RefId> {
-    content::ref_map(store).unwrap().list(&[RefKind::Pin]).unwrap().into_iter().map(|p| p.id).collect()
+    let app = common::app(None);
+    slicefs_cli::open::ref_map(&app, store).unwrap().list(&[RefKind::Pin]).unwrap().into_iter().map(|p| p.id).collect()
 }
 
 /// The names in the root directory of the tree of the commit that the ref `sel`
 /// names.
 fn files_of(store: &Path, sel: &str) -> Vec<String> {
-    let map = content::ref_map(store).unwrap();
+    let app = common::app(None);
+    let map = slicefs_cli::open::ref_map(&app, store).unwrap();
     let info = map.resolve(sel, |_| true).unwrap();
     let cs = map.open_front(&info).unwrap();
     let head = metadata::commit::read_head(&cs, &info.head).unwrap();
@@ -92,7 +96,8 @@ fn files_of(store: &Path, sel: &str) -> Vec<String> {
 
 /// A mount of the branch of this host that adds `name` and unmounts cleanly.
 fn add_file(store: &Path, name: &str) {
-    let started = start(store, &StartArgs::default(), None).expect("the mount starts");
+    let app = common::app(None);
+    let started = start(&app, store, &StartArgs::default(), None).expect("the mount starts");
     match handlers::handle_create(&started.fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
         handlers::CreateResult::Ok(ino, fh, _) => {
             assert!(matches!(handlers::handle_release(&started.fs, ino, fh), handlers::EmptyResult::Ok));
@@ -105,7 +110,8 @@ fn add_file(store: &Path, name: &str) {
 
 /// The commits of the log of `sel`, newest first.
 fn log_keys(store: &Path, sel: &str) -> Vec<ObjectKey> {
-    let map = content::ref_map(store).unwrap();
+    let app = common::app(None);
+    let map = slicefs_cli::open::ref_map(&app, store).unwrap();
     let info = map.resolve(sel, |_| true).unwrap();
     let mut keys = Vec::new();
     map.log(&info, &mut |item| {
@@ -124,12 +130,13 @@ fn log_keys(store: &Path, sel: &str) -> Vec<ObjectKey> {
 /// read of the pin reads every file of that commit.
 #[test]
 fn a_pin_at_a_ref_keeps_its_commit_after_the_owner_branch_moved_on() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let id = pin_id(&run("pin", "add", &store, &["--ref", host(), "--name", "old"]));
     add_file(&store, "b.txt");
     assert_eq!(files_of(&store, host()), ["a.txt", "b.txt"]);
     assert_eq!(files_of(&store, &id.to_string()), ["a.txt"], "the pin has the commit that it was made at");
-    let info = content::ref_map(&store).unwrap().resolve("old", |k| k == RefKind::Pin).unwrap();
+    let info = slicefs_cli::open::ref_map(&app, &store).unwrap().resolve("old", |k| k == RefKind::Pin).unwrap();
     assert_eq!(info.engine_name, format!("pin/{id}"));
 }
 
@@ -184,10 +191,11 @@ fn pin_rm_removes_the_pin() {
 
 #[test]
 fn pin_rm_takes_pins_only() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let err = refused(&run("pin", "rm", &store, &[host()]));
     assert!(err.contains("is a branch; this command does not take that kind"), "{err}");
-    assert_eq!(content::ref_map(&store).unwrap().list_all().unwrap().len(), 1);
+    assert_eq!(slicefs_cli::open::ref_map(&app, &store).unwrap().list_all().unwrap().len(), 1);
 }
 
 #[test]
@@ -210,11 +218,12 @@ fn pin_add_refuses_bad_targets_and_writes_nothing() {
 /// PIN-01: `--ttl` is stored as an absolute end time.
 #[test]
 fn pin_ttl_is_an_absolute_expiry() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let t0 = now_ms() / 1000;
     let id = pin_id(&run("pin", "add", &store, &["--ref", host(), "--ttl", "2h"]));
     let t1 = now_ms() / 1000;
-    let info = content::ref_map(&store).unwrap().resolve(&id.to_string(), |_| true).unwrap();
+    let info = slicefs_cli::open::ref_map(&app, &store).unwrap().resolve(&id.to_string(), |_| true).unwrap();
     let expires = info.props.expires.expect("an end time");
     assert!(expires >= t0 + 7_200 && expires <= t1 + 7_200, "{expires}");
 }
@@ -238,6 +247,7 @@ fn pin_names_follow_reg04() {
 /// stays.
 #[test]
 fn an_expired_pin_and_temp_are_deleted_by_the_sweep() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let map = refs(&store);
     let host_ref = map.resolve(host(), |_| true).unwrap();
@@ -250,7 +260,7 @@ fn an_expired_pin_and_temp_are_deleted_by_the_sweep() {
     let out = slicefs(&["gc".as_ref(), store.as_os_str()]);
     let text = ok(&out);
     assert!(text.contains("expiry: removed 2 ended ref(s)"), "{text}");
-    let left: Vec<RefId> = content::ref_map(&store).unwrap().list_all().unwrap().into_iter().map(|r| r.id).collect();
+    let left: Vec<RefId> = slicefs_cli::open::ref_map(&app, &store).unwrap().list_all().unwrap().into_iter().map(|r| r.id).collect();
     assert!(left.contains(&keep.id), "a pin with no end time stays");
     assert!(!left.contains(&ended.id) && !left.contains(&temp.id), "the ended refs are gone: {left:?}");
     // A tombstone stays in the engine for each.
@@ -306,11 +316,12 @@ fn readers_never_expire() {
 /// holds stays.
 #[test]
 fn mount_start_removes_ended_refs() {
+    let app = common::app(None);
     let (_dir, store) = seeded();
     let map = refs(&store);
     let host_ref = map.resolve(host(), |_| true).unwrap();
     let ended = map.pin(host_ref.commit_key(), &host_ref, None, Some(5), fresh(1)).unwrap();
-    let started = start(&store, &StartArgs::default(), None).expect("the mount starts");
+    let started = start(&app, &store, &StartArgs::default(), None).expect("the mount starts");
     assert!(!pins(&store).contains(&ended.id), "the mount start ran the pass");
     started.stop();
 }

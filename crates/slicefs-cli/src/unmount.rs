@@ -304,7 +304,7 @@ fn wait_exit(pids: &[i32], limit: Duration) -> Vec<i32> {
 fn wait_store_free(places: &impl HostPlaces, store: &Path, limit: Duration) -> bool {
     let t = Instant::now();
     loop {
-        if !crate::ctl::mount_live_in(places, store) && !crate::header::store_lock_held(places, store) {
+        if !crate::ctl::mount_live(places, store) && !crate::header::store_lock_held(places, store) {
             return true;
         }
         if t.elapsed() >= limit {
