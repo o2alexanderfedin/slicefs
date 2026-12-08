@@ -185,19 +185,6 @@ went with it. The Miri gate for this crate runs the lock shim tests
   mount is gone. It calls `unmount::signal_pid` (below), so this file has no
   `unsafe` block for it (#196).
 
-### content.rs: `statvfs` in `fs_space`
-
-- **File and item**: `crates/slicefs/src/content.rs`, `fs_space`
-  (two `unsafe` blocks; the temp space check of the sorters of the chunk
-  store uses it).
-- **What it does**: reads the free and total blocks of the file system
-  under the store.
-- **Safety argument**: All-zero is a valid value of `statvfs`. `c` is a
-  `CString`, so it ends with a NUL and lives for the call. `&mut sv` is a
-  valid out buffer. An error gives `None` and the struct is not read.
-- **How it is tested**: `content::tests::fs_space_reads_a_folder_and_not_a_missing_path`
-  in the CI jobs `linux` and `macos`.
-
 ### signals.rs: `errno` and `write` in the handler `on_signal`
 
 - **File and item**: `crates/slicefs/src/signals.rs`, `on_signal` and
@@ -267,24 +254,25 @@ went with it. The Miri gate for this crate runs the lock shim tests
   `test_kill_processes_at_mountpoint_*` tests, in the CI jobs `linux` and
   `macos`.
 
-### filesystem.rs: `statvfs` in `compute_statfs`
+### backend/dir.rs: `statvfs` in `space`
 
-- **File and item**: `crates/slicefs/src/filesystem.rs`,
-  `compute_statfs` (two `unsafe` blocks).
+- **File and item**: `crates/slicefs/src/backend/dir.rs`, `space` (two
+  `unsafe` blocks). `compute_statfs` in `filesystem.rs` calls `space` for a
+  store in a directory.
 - **What it does**: reads the block numbers of the file system under the
   store for the FUSE `statfs` reply.
 - **Safety argument**: All-zero is a valid `statvfs`. The path is a
   `CString` that lives for the call. `&mut sv` is a valid out buffer. The
   struct is read only when the call returns 0.
-- **How it is tested**: `test_statfs_with_store_path`,
-  `test_statfs_no_store_path` and `test_statfs_invalid_path_cstring` in the
-  CI jobs `linux` and `macos`.
-- **Note**: the blocks have no `SAFETY` comment. A comment-only follow-up.
+- **How it is tested**: `backend::dir::tests::a_directory_gives_the_space_of_its_disk`,
+  `backend::dir::tests::a_missing_or_bad_path_gives_none`,
+  `test_statfs_with_store_path`, `test_statfs_no_store_path` and
+  `test_statfs_invalid_path_cstring` in the CI jobs `linux` and `macos`.
 
-### filesystem.rs: `statfs` in `compute_statfs`
+### backend/dir.rs: `statfs` in `space`
 
-- **File and item**: `filesystem.rs`, `compute_statfs`, the fallback after
-  `statvfs` (two `unsafe` blocks).
+- **File and item**: `crates/slicefs/src/backend/dir.rs`, `space`, the
+  fallback after `statvfs` (two `unsafe` blocks).
 - **What it does**: reads `statfs(2)` when `statvfs` fails or reports no
   blocks (for example exFAT on macOS).
 - **Safety argument**: as for `statvfs`. The `statfs` struct of `libc` has
@@ -292,7 +280,6 @@ went with it. The Miri gate for this crate runs the lock shim tests
   reads only fields that both have).
 - **How it is tested**: no test reaches the fallback. It needs a file system
   that reports 0 blocks through `statvfs`.
-- **Note**: no `SAFETY` comment, as above.
 
 ## Test code
 
@@ -600,9 +587,8 @@ compares these lines with the code.
 - count: crates/slicefs-cli/tests/signal_tests.rs 3
 - count: crates/slicefs-cli/tests/stress_harness.rs 2
 - count: crates/slicefs/src/alloc_tune.rs 4
-- count: crates/slicefs/src/content.rs 2
+- count: crates/slicefs/src/backend/dir.rs 4
 - count: crates/slicefs/src/ctl.rs 1
-- count: crates/slicefs/src/filesystem.rs 4
 - count: crates/slicefs/src/fuset_watch.rs 1
 - count: crates/slicefs/src/host.rs 1
 - count: crates/slicefs/src/signals.rs 16
