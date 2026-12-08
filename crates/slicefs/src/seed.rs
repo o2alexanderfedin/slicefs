@@ -5,8 +5,7 @@
 //! builds inode and directory records in `DictMetadataStore`, then commits a
 //! head record (`metadata::head`) to the engine branch of this host.
 //!
-//! Metadata nodes and file content go to `pack/`; no `dictionary.bin` or `root.bin` files are
-//! written.
+//! Metadata nodes and file content go to `pack/`.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -309,7 +308,7 @@ mod tests {
         tempfile::tempdir().expect("failed to create tempdir")
     }
 
-    /// Seed an empty directory — store/pack/ and the branch of this host are made (no dictionary.bin).
+    /// Seed an empty directory — store/pack/ and the branch of this host are made.
     #[test]
     fn test_seed_empty_directory() {
         let app = crate::App::new(crate::Config::default()).unwrap();
@@ -323,12 +322,6 @@ mod tests {
         assert!(!store_dir.path().join("segments").exists(), "no segment file: the head is in the engine");
         assert!(store_dir.path().join("pack").is_dir(), "pack/ must exist after seed (metadata nodes)");
         assert!(!store_dir.path().join("vt0").exists(), "nothing is stored in vt0/ any more");
-
-        // dictionary.bin must NOT exist
-        assert!(
-            !store_dir.path().join("dictionary.bin").exists(),
-            "dictionary.bin must NOT be written by new seed"
-        );
     }
 
     /// Seed commits the commit object to the branch of this host as the root of

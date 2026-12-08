@@ -143,17 +143,6 @@ fn json_error_line_is_escaped() {
     assert!(msg.contains("a\"b\\c"), "{msg}");
 }
 
-/// Output, [Exit codes]: a legacy store (a `dictionary.bin`) exits 2.
-#[test]
-fn legacy_store_exits_2() {
-    let dir = TempDir::new().unwrap();
-    std::fs::write(dir.path().join("dictionary.bin"), b"").unwrap();
-    let out = scrub(dir.path(), false);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(2), "{err}");
-    assert!(err.contains("legacy"), "{err}");
-}
-
 /// Tests, [Shared chunk]: a clean store exits 0, and the JSON says clean.
 #[test]
 fn clean_store_json_exits_0() {

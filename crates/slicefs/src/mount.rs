@@ -7,7 +7,6 @@
 //!   pack/ name/ branch/ ...  # The engine store (objects, tags, branches)
 //!   local/                   # This machine: the journal of each branch
 //!     <branch>.journal/      # The write log of the branch
-//!   dictionary.bin           # Legacy format — refused at mount; re-seed needed
 //! ```
 //!
 //! A writable mount writes one branch of the store: the branch named after the
@@ -179,13 +178,6 @@ pub fn load_store_on(
 /// A store that this build may only read is refused ([`start`] chooses the
 /// read-only mode for it). A store with no header is not a store.
 fn check_writable(app: &impl StoreOpener, store_path: &Path) -> Result<header::Opened, Box<dyn std::error::Error>> {
-    if store_path.join("dictionary.bin").exists() {
-        return Err(format!(
-            "legacy store format detected at {}. Re-seed required: slicefs seed <store> <source>",
-            store_path.display()
-        ).into());
-    }
-
     // The store header. The read-only mode is `load_store_read_only`, chosen
     // by `start`: refuse it here.
     let opened = header::check(app, store_path, header::Want::Mount)?;
@@ -375,7 +367,7 @@ fn no_head(store_path: &Path) -> String {
 }
 
 /// The refusals of a mount of a store that this release can only read
-/// (a legacy store; a write log that has requests), then
+/// (a write log that has requests), then
 /// a reader of the head commit of the branch `branch` (`None`: this host).
 /// Reads only. The write log of the branch is not read: this release cannot
 /// replay it.
@@ -387,12 +379,6 @@ fn open_read_only_branch(
     branch: Option<&str>,
     local: Option<&Path>,
 ) -> Result<ReadOnlyBranch, Box<dyn std::error::Error>> {
-    if store_path.join("dictionary.bin").exists() {
-        return Err(format!(
-            "legacy store format detected at {}. Re-seed required: slicefs seed <store> <source>",
-            store_path.display()
-        ).into());
-    }
     let branch = branch_of(app, branch)?;
     let (mut node_io, commit) = crate::open::store_io_read_branch(app, store_path, &branch)?;
     node_io.set_node_cache_bytes(meta_cache_size);
@@ -1533,27 +1519,10 @@ mod tests {
     }
 
     #[test]
-    fn test_load_store_rejects_legacy_format() {
-        let app = crate::App::new(crate::Config::default()).unwrap();
-        let store_dir = tempfile::tempdir().unwrap();
-        // Write a dictionary.bin to simulate legacy format
-        std::fs::write(store_dir.path().join("dictionary.bin"), b"").unwrap();
-
-        let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
-        assert!(result.is_err(), "should reject legacy format");
-        let msg = result.err().unwrap().to_string();
-        assert!(
-            msg.contains("Re-seed required") || msg.contains("legacy"),
-            "error should mention re-seed, got: {}",
-            msg
-        );
-    }
-
-    #[test]
     fn test_load_store_rejects_missing_store() {
         let app = crate::App::new(crate::Config::default()).unwrap();
         let store_dir = tempfile::tempdir().unwrap();
-        // No dictionary.bin, no segments/ — should fail.
+        // No store at all: it should fail.
         let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
         assert!(result.is_err(), "should fail with missing store");
         let msg = result.err().unwrap().to_string();
