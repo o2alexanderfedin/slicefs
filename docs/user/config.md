@@ -1,0 +1,109 @@
+# Configuration: flags, variables and a file
+
+You can give a setting of SliceFS in three ways: as a flag, as an environment variable, or as a key in a configuration file. This page tells you how to use the file and the variables, which keys there are, and which value wins.
+
+## The order of precedence
+
+SliceFS uses the first value that it finds in this order:
+
+1. A flag on the command line, for example `--commit-interval 40`.
+2. An environment variable, for example `SLICEFS_MOUNT_COMMIT_INTERVAL=20`.
+3. A key in the file of `--config`, for example `commit_interval = 10` in the table `[mount]`.
+4. The default of the flag.
+
+A flag wins only when you type it. The default of a flag does not override the file. Example: the file sets `commit_interval = 10`, and you do not type `--commit-interval`. The mount then commits every 10 seconds, not every 30 seconds.
+
+## The file
+
+Give the file with the global option `--config FILE`:
+
+```sh
+slicefs --config /etc/slicefs/slicefs.toml mount /mnt/data --store /srv/store
+```
+
+The file is TOML (a text format of keys and values). The keys of the host and of the branch are at the top. The other keys are in the tables `[s3]`, `[mount]` and `[gc]`.
+
+```toml
+branch = "build-07"
+local_dir = "/var/lib/slicefs"
+
+[s3]
+endpoint = "http://127.0.0.1:7070"
+path_style = true
+
+[mount]
+commit_interval = 10
+compression = "zstd:6"
+dirty_budget = "128M"
+
+[gc]
+name_grace = 3600
+```
+
+Each value is a string, a whole number, `true` or `false`. SliceFS reads a value with the same rules as the value of its flag. For example, `dirty_budget = "128M"` is the same as `--dirty-budget 128M`, and `compression = "zstd:6"` is the same as `--compression zstd:6`.
+
+SliceFS reads the file only when you give `--config`. It does not look for a file in a default place.
+
+## The environment variables
+
+The name of a variable is `SLICEFS_` and the name of the key in upper case, with `_` in place of `.`. For example, the key `mount.commit_interval` has the variable `SLICEFS_MOUNT_COMMIT_INTERVAL`.
+
+- SliceFS reads only the variables in the table below. It ignores all other `SLICEFS_*` variables, for example `SLICEFS_FUSE_TRACE`.
+- A variable with an empty value has no effect.
+- A variable of an on/off key takes `true` or `false`.
+
+## The keys
+
+| Key | Environment variable | Flag | Default |
+|---|---|---|---|
+| `branch` | `SLICEFS_BRANCH` | `--branch` | the host name |
+| `local_dir` | `SLICEFS_LOCAL_DIR` | `--local-dir` | `local` in the store directory |
+| `machine_id_file` | `SLICEFS_MACHINE_ID_FILE` | `--machine-id-file` | none |
+| `s3.endpoint` | `SLICEFS_S3_ENDPOINT` | `--s3-endpoint` | AWS |
+| `s3.region` | `SLICEFS_S3_REGION` | `--s3-region` | the AWS chain |
+| `s3.path_style` | `SLICEFS_S3_PATH_STYLE` | `--s3-path-style` | `false` |
+| `s3.allow_http` | `SLICEFS_S3_ALLOW_HTTP` | `--s3-allow-http` | `false` |
+| `s3.ca_file` | `SLICEFS_S3_CA_FILE` | `--s3-ca-file` | none |
+| `mount.noatime` | `SLICEFS_MOUNT_NOATIME` | `--noatime` | `true` |
+| `mount.allow_other` | `SLICEFS_MOUNT_ALLOW_OTHER` | `--allow-other` | `false` |
+| `mount.wal_strategy` | `SLICEFS_MOUNT_WAL_STRATEGY` | `--wal-strategy` | `per-op` |
+| `mount.backend` | `SLICEFS_MOUNT_BACKEND` | `--backend` | automatic (macOS) |
+| `mount.commit_interval` | `SLICEFS_MOUNT_COMMIT_INTERVAL` | `--commit-interval` | `30` |
+| `mount.gc_interval` | `SLICEFS_MOUNT_GC_INTERVAL` | `--gc-interval` | `0` |
+| `mount.compression` | `SLICEFS_MOUNT_COMPRESSION` | `--compression` | `zstd:3` |
+| `mount.dirty_budget` | `SLICEFS_MOUNT_DIRTY_BUDGET` | `--dirty-budget` | `64M` |
+| `mount.dirty_limit` | `SLICEFS_MOUNT_DIRTY_LIMIT` | `--dirty-limit` | `32M`, or the budget if that is less |
+| `mount.dirty_idle` | `SLICEFS_MOUNT_DIRTY_IDLE` | `--dirty-idle` | `5` |
+| `mount.dirty_expire` | `SLICEFS_MOUNT_DIRTY_EXPIRE` | `--dirty-expire` | `30` |
+| `mount.meta_cache_size` | `SLICEFS_MOUNT_META_CACHE_SIZE` | `--meta-cache-size` | `64M` |
+| `mount.workers` | `SLICEFS_MOUNT_WORKERS` | `--workers` | Linux: half the CPUs, 1 to 8; macOS: 1 |
+| `mount.follow_interval` | `SLICEFS_MOUNT_FOLLOW_INTERVAL` | `--follow-interval` | `10` |
+| `gc.grace` | `SLICEFS_GC_GRACE` | `slicefs gc --grace` | `0` |
+| `gc.name_grace` | `SLICEFS_GC_NAME_GRACE` | `slicefs gc --name-grace` | `86400` |
+
+The times are in seconds. The sizes are bytes, or a whole number with `K`, `M` or `G` (1024-based).
+
+Some keys apply only to one command. The `mount.*` keys apply only to `slicefs mount`. The `gc.*` keys apply only to `slicefs gc`. SliceFS still checks all keys of the file for each command.
+
+The flag `--follow-interval` needs `--read-only`. The key `mount.follow_interval` applies only to a mount with `--read-only`. A writable mount ignores the key, and the key is not an error there.
+
+The variable `SLICEFS_MACHINE_ID_FILE` has the same function as in earlier releases. The page [The machine id](machine-id.md) tells you when SliceFS uses this file.
+
+## Settings that are not keys
+
+These settings are not in the file and not in the environment:
+
+- `--hash`, `--chunk-profile` and `--boundary-salt`. These settings change a store for all time. A value in a file that you forgot must not change a store.
+- The settings of one run: the store path, the mount point, `--root`, `--commit`, `--temp`, `--read-only`, `--force-takeover`, `--force`, `--json` and `gc --for`.
+- The lease times. A program that uses SliceFS as a library sets them in its code. A wrong lease time on one machine can let a collector delete data that a live writer needs.
+
+## Errors
+
+A bad file or a bad value stops the command before the command starts its work. The command shows one error line and exits with status 1. With `--json`, the error is one JSON object.
+
+- An unknown key in the file is an error. The message names the key, for example `unknown key mount.comit_interval`.
+- A bad value in the file is an error. The message names the key and gives the reason.
+- A bad value in a variable is an error. The message names the variable and gives the reason.
+- A file that SliceFS cannot read is an error. The message names the file.
+- A file with a TOML syntax error is an error. The message gives the line and the column. It does not show the text of the line.
+- An S3 endpoint (the URL of the S3 server) must not have a user name or a password in the URL. The message names the key `s3.endpoint`. It does not show the URL.
