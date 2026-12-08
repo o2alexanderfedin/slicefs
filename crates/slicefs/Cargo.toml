@@ -54,3 +54,9 @@ storage-engine = { path = "../storage-engine", features = ["conformance"] }
 # The conformance suite of the backends, and the in-memory backend with fault
 # switches (`MemShared`) of the unit tests.
 storage        = { path = "../storage", features = ["conformance"] }
+
+# The example of a program that embeds SliceFS (DI-05). `test = true` makes
+# `cargo test --workspace` run its test.
+[[example]]
+name = "embed"
+test = true
