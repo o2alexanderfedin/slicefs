@@ -18,8 +18,8 @@ key-files:
   modified:
     - docs/design/chunk-store.md
 decisions:
-  - "The two measurement tables of the splice (small splices, Docker bigwrite) are cut: no value of them is in the code at the base, and the bigwrite table was measured on the removed pack store"
-  - "The section Why (the blockset store, macOS CI numbers) is cut: it describes a store that is gone, and git keeps it"
+  - "The two measurement tables of the splice (small splices, the bigwrite run in a Linux container) are cut: no value of them is in the code at the base, and the bigwrite table was measured on the removed pack store"
+  - "The section Why (the blockset store and its CI numbers) is cut: it describes a store that is gone, and git keeps it"
 requirements: [QUAL-05]
 metrics:
   duration: "about 1 h 45 min"
@@ -27,14 +27,14 @@ metrics:
 actuals:
   tokens: 15500
   tasks: 3
-  commits: 3
+  commits: 4
 plan_head_before: f892e935005c5f473a6bb9a9e1bac2b674c3411f
-plan_head_after: 8406401d8e751fcfaba68f791593b223793d7e13
+plan_head_after: aed3814934305b39b2a4aa3a77c2c7252f90175c
 ---
 
 # Phase 43 Plan 07: chunk-store.md matches the code Summary
 
-`docs/design/chunk-store.md` now describes the chunk store as the code at the base (`f892e935`) has it. The old page had 1,889 lines; the new page has 415 lines. Each statement that names a code item, a number, a file or a flag has a row in the fact table below. The page went through af:plain section by section.
+`docs/design/chunk-store.md` now describes the chunk store as the code at the base (`f892e935`) has it. The old page had 1,889 lines; the new page has 437 lines. Each statement that names a code item, a number, a file or a flag has a row in the fact table below. The page went through af:plain section by section.
 
 The `commits` count and `plan_head_after` are measured before the commit of this SUMMARY.
 
@@ -60,7 +60,7 @@ New short sections (in the place of the cut part): "Where the objects go", "Comp
 | Status banner and "Original status" | the page describes the store as built now |
 | Why | the measurements of the replaced blockset store; that store is gone |
 | Splice: "Small splices" table | its numbers are not in the code or the tests at the base |
-| Splice: Docker bigwrite table and its notes | measured on the removed pack store (GC off, pack buffers) |
+| Splice: the bigwrite table (a Linux container run) and its notes | measured on the removed pack store (GC off, pack buffers) |
 | Pack files | the pack files of the removed store of this crate; the engine has its own packs |
 | Index on disk, Index baseline, Index results, Index size | the LSM index of the removed store |
 | Idle merge | a merge of the removed index |
@@ -76,13 +76,13 @@ New short sections (in the place of the cut part): "Where the objects go", "Comp
 
 ## Checks
 
-At `8406401d` (the base is `f892e935`):
+At `aed38149` (the base is `f892e935`):
 
 ```
 $ python3 -I scripts/docs-check.py pages docs/design/chunk-store.md
 pages: ok
 $ python3 -I scripts/docs-check.py facts .planning/phases/43-cleanup-docs-and-close-out/43-07-SUMMARY.md docs/design/chunk-store.md
-docs/design/chunk-store.md: 204 fact rows
+docs/design/chunk-store.md: 208 fact rows
 facts: ok
 $ python3 -I scripts/docs-check.py same-facts DRAFT docs/design/chunk-store.md
 same-facts: ok
@@ -90,7 +90,7 @@ $ python3 -I scripts/docs-check.py inbound docs/design/chunk-store.md
 inbound: ok
 ```
 
-DRAFT is the page before the af:plain pass (commit `ffc2770b`); it is not committed. `git diff --name-only origin/develop...HEAD` lists no `.rs` file.
+DRAFT is the page after the last fact fix and before the second af:plain pass; it is not committed. The first af:plain pass ran on summaries of some sections, so each section went through af:plain again with its full text (commit `aed38149`). Against the first draft (commit `ffc2770b`), same-facts reports one number less: the sentence "less than 64 KiB at the default profile" is cut on purpose (no source in the code). `git diff --name-only origin/develop...HEAD` lists no `.rs` file.
 
 ## Deviations from Plan
 
@@ -98,7 +98,8 @@ DRAFT is the page before the af:plain pass (commit `ffc2770b`); it is not commit
 2. **Launcher rule over the plan: no STATE.md, ROADMAP.md or REQUIREMENTS.md update.** These steps of the executor are skipped.
 3. **Branch name.** The commits are on `docs/43-07-chunk-store` (the branch that the plan and the launcher name), not on an `agent-*` branch.
 4. **[Rule 1 - Bug] Stale doc comments not used as sources.** `crates/object-core/src/hash.rs:4-7` and `crates/slicefs/src/header.rs:663-665` still say that a store can change its write hash. The code (`crates/storage-engine/src/pack.rs:115`, `crates/slicefs/src/content.rs:278`) refuses that. The page follows the code. `crates/metadata/src/store_io.rs:10-11` ("a commit syncs its active pack once, then logs the root") is stale too. These comments are not changed (no Rust change in this plan); plan 43-09 can list them in its follow-up issue.
-5. **Measurement tables cut.** The splice tables have no source in the tree, so they cannot have a fact row (see "Cut sections").
+5. **Two facts fixed after the first af:plain pass.** "It lists the refs again before the last step" is now "before the done tag (step 5)" (`crates/slicefs/src/rehash.rs:716`). The claim "less than 64 KiB at the default profile" is cut: no line of the code gives it. The overlay of an open file now points at `crates/slicefs/src/filesystem.rs`, not at `write-log.md` (plan 43-06 rewrites that page).
+6. **Measurement tables cut.** The splice tables have no source in the tree, so they cannot have a fact row (see "Cut sections").
 
 ## Known Stubs
 
@@ -323,9 +324,9 @@ None.
 |---|---|---|---|
 | docs/design/chunk-store.md | rewritten | yes | ok |
 
-The page went through the af:plain skill in six calls (title to Objects; File manifest to Metadata on the chunk store; Object IDs and the hash; Rehash to Steps and crash states; Conversion to Report; Where the objects go to Where to read more).
+The page went through the af:plain skill in two passes. The first pass had six calls, one per part (title to Objects; File manifest to Metadata on the chunk store; Object IDs and the hash; Rehash to Steps and crash states; Conversion to Report; Where the objects go to Where to read more); some calls had a summary of the text, not the full text. The second pass had four calls with the full text of the parts 2, 4, 5 and 6 (the calls for parts 1 and 3 had their text already, with one bullet of part 3 in short form). The STE edits of each call are in the page.
 
 ## Self-Check: PASSED
 
 - `docs/design/chunk-store.md` and this SUMMARY exist.
-- The commits `a3f69c1a`, `ffc2770b` and `8406401d` are in the branch.
+- The commits `a3f69c1a`, `ffc2770b`, `8406401d` and `aed38149` are in the branch.
