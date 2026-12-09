@@ -288,6 +288,10 @@ Interim: Tasks 1 and 2 are done. Task 3 (the close-out gates and the follow-up i
 | 259 | docs/design/storage-backends.md | one hash for all its life | crates/slicefs/src/content.rs:275 | One store has one hash for all its life |
 | 260 | docs/design/storage-backends.md | slicefs rehash makes a copy with another hash | crates/slicefs/src/content.rs:276 | `slicefs rehash` makes a copy with another |
 | 261 | docs/design/storage-backends.md | the engine has one hash for the store | crates/storage-engine/src/store.rs:165 | The one hash of this store |
+| 265 | docs/design/storage-backends.md | N2 and N4 are hard gates of the design | .planning/REQUIREMENTS.md:12 | Hard gates: no local bench loss |
+| 266 | docs/design/storage-backends.md | FastCDC is the chunk algorithm of SliceFS | crates/object-core/src/lib.rs:75 | A FastCDC v2020 profile: the min, average and max chunk size in bytes. |
+| 267 | docs/design/storage-backends.md | a store at a URL needs a local folder: --local-dir, or local_dir of the configuration | crates/slicefs/src/app.rs:117 | local.or(self.inner.config.host.local_dir.as_deref()) |
+| 268 | docs/design/storage-backends.md | the check of the local folder of a URL store | crates/slicefs/src/opener.rs:53 | self.local(mode.local.as_deref()).is_none() |
 | 262 | docs/design/adr/0001-storage-design-c.md | the mount runs on the engine: every call site of SliceFS uses ChunkStore, a front over the engine | crates/chunk-store/src/lib.rs:2 | front over the storage engine |
 | 263 | docs/design/adr/0001-storage-design-c.md | with the directory backend | crates/slicefs/src/backend.rs:47 | pub struct DirBackend; |
 | 264 | docs/design/adr/0001-storage-design-c.md | with the S3 backend | crates/slicefs/src/backend/s3.rs:32 | pub struct S3Backend { |
@@ -299,7 +303,12 @@ Interim: Tasks 1 and 2 are done. Task 3 (the close-out gates and the follow-up i
 | docs/design/storage-backends.md | rewritten | yes | ok |
 | docs/design/adr/0001-storage-design-c.md | paragraph | yes | ok |
 
-The page went through the af:plain skill in four calls, one for each part: (1) the title to "The guarantees", (2) "The backends", (3) "How SliceFS selects a backend" to "Tests", (4) "NVMe 2.0" to the end. Each call had the full text of its part. The STE edits of each call are in the page. Each draft (the page after the last fact fix, before the af:plain pass) is in the scratch folder and is not committed. After each part, `same-facts` against the draft gave `ok`. The changed Status line of ADR 0001 was checked against the same rules; it needed no change.
+The page went through the af:plain skill in two passes.
+
+- First pass, four calls, one for each part: (1) the title to "The guarantees", (2) "The backends", (3) "How SliceFS selects a backend" to "Tests", (4) "NVMe 2.0" to the end. Calls 1 and 2 had the full text of their part (call 2 had a placeholder for the fenced JSON block, which does not change). Calls 3 and 4 had only a pointer to the part in the tree, not the text.
+- Second pass, two calls with the full text inline: part 3 (after the fixes of the `--local-dir` sentence and the collector sentence), and part 4 together with the changed Status line of ADR 0001.
+
+The STE edits of each call are in the page and in the ADR. The drafts are in the scratch folder and are not committed: DRAFT is the page after the last fact fix and before the first pass; DRAFT2 is the page before the second pass. `same-facts` gives `ok` for DRAFT and DRAFT2 against the page, and for the ADR draft against the ADR.
 
 ## Checks
 
@@ -307,10 +316,12 @@ At the end of Task 2 (base `5987cc35`):
 
 ```
 $ python3 -I scripts/docs-check.py facts .planning/phases/43-cleanup-docs-and-close-out/43-09-SUMMARY.md docs/design/storage-backends.md docs/design/adr/0001-storage-design-c.md
-docs/design/storage-backends.md: 261 fact rows
+docs/design/storage-backends.md: 265 fact rows
 docs/design/adr/0001-storage-design-c.md: 3 fact rows
 facts: ok                                   (exit 0)
 $ python3 -I scripts/docs-check.py same-facts DRAFT docs/design/storage-backends.md
+same-facts: ok                              (exit 0)
+$ python3 -I scripts/docs-check.py same-facts DRAFT2 docs/design/storage-backends.md
 same-facts: ok                              (exit 0)
 $ python3 -I scripts/docs-check.py same-facts DRAFT docs/design/adr/0001-storage-design-c.md
 same-facts: ok                              (exit 0)
@@ -331,9 +342,12 @@ inbound: ok                                 (exit 0)
 5. **[Rule 1 - Bug] The old page described the one-writer contract as the product path.** At the base the engine uses `SharedPacks` and `Values` for the store, and `Journal` and `Scratch` on the host; it does not use `Packs`, `Roots`, `RetireList` or `open_writer`. The new page says this. The directory backend of the engine is `SharedDir` (`.part`, then `.new`, then the final name), not the hard link of `LocalPacks`. The memory backend of the engine is `MemShared`, which keeps whole packs in RAM. `SharedPacks` and `Values` are durable when the call gives Ok, not after `barrier`.
 6. **[Rule 1 - Bug] The lifecycle rule is scoped.** The engine sends each pack to S3 in one request (`crates/storage-s3/src/shared.rs:90`); only the one-writer `Packs` makes a multipart upload. The section stays, because `crates/storage-s3/src/lib.rs:601` points to it.
 7. **Lines with no source cut.** the line that no test ran against the public S3 service, "7 days is a good value" (now: "The example has 7 days"), and "Parts of one pack go up one after the other". No line of the tree gives them.
-8. **No names of outside servers or companies in the page.** The two S3 servers of `emulator.sh` are "two S3 servers in Docker".
+8. **No names of outside servers or companies in the page.** The two S3 servers of `emulator.sh` are "two S3 servers in Docker". The old page also named the S3 SDK crate, the async runtime crate and the TLS library ("TLS is rustls"). The new page says "the SDK" and "the async runtime", and the TLS line is cut. This reading is stricter than `chunk-store.md`, which names the `sha2` crate. The owner can decide to put the crate names back.
+9. **Two facts fixed after the first af:plain pass.** "A store at a URL needs `--local-dir`" now also names `local_dir` of the configuration (`crates/slicefs/src/app.rs:117`). The collector sentence now says "is gone, is ended, or saw the round" (`docs/design/storage-many-writers.md:303`). Rows 265 to 268 are new (hard gates N2 and N4, FastCDC, the local folder).
 
 ## Follow-up candidates (for the issue of Task 3)
+
+Task 3 risk: rows 38, 39 and 58 cite `crates/storage/src/lib.rs:5-11`, and row 196 cites `crates/storage-s3/tests/emulator.rs:1`. The PR for the stale code comments can change or move these lines, so `facts` must run again after the rebase.
 
 Stale lines found in this plan that are outside the pages that it may edit:
 - `crates/storage-s3/tests/emulator.rs:1` names `scripts/s3-emulator.sh`; the script is `scripts/storage-s3/emulator.sh`.

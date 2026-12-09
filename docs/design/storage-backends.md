@@ -182,17 +182,19 @@ has these methods:
   (`SharedPacks`), `values` (`Values`) and `scratch` (a folder of this host).
 
 `DirBackend` serves a directory. Its `connect` calls
-`chunk_store::engine::dir_store`. This gives one `SharedDir` for the packs and
-the values, and the scratch folder `local/scratch` in the store directory.
+`chunk_store::engine::dir_store`. This call gives one `SharedDir` for the packs
+and the values, and the scratch folder `local/scratch` in the store directory.
 `S3Backend` (`crates/slicefs/src/backend/s3.rs`, feature `s3`) serves `s3://`.
 It keeps one `S3Store` for each bucket and prefix. Its scratch folder is
 `scratch` in the host-local folder of the store.
 
 `App::open_store` finds the backend for the scheme of the store. An unknown
-scheme gives an error that names the scheme. A store at a URL needs
-`--local-dir`. `AppBuilder::backend` adds a backend. It replaces the backend of
-the same scheme. An `App` has `DirBackend` when no backend of the scheme `""` is
-given. The CLI adds `S3Backend` when the CLI is built with the feature `s3`.
+scheme gives an error that names the scheme. A store at a URL needs a local
+folder: `--local-dir`, or `local_dir` of the configuration.
+`AppBuilder::backend` adds a backend. It replaces the backend of the same
+scheme. An `App` has `DirBackend` when no backend of the scheme `""` is given.
+The CLI (the command-line program) adds `S3Backend` when the CLI is built with
+the feature `s3`.
 
 For the composition root and for the steps to add a backend, see
 [composition-root.md](composition-root.md#location-backend-and-parts) and
@@ -203,7 +205,8 @@ For the composition root and for the steps to add a backend, see
 The module `crates/slicefs/src/backend/dir.rs` has the steps of a store command
 that only a store in a directory has. These steps are free functions of the
 directory backend, not methods of a backend trait. A command calls them only
-for a store that is a directory.
+for a store that is a directory. (A rehash target is the new store of a
+rehash: a copy of a store with another hash.)
 
 | Function | What it does |
 |---|---|
@@ -221,7 +224,7 @@ for a store that is a directory.
 
 ## Retire, then purge
 
-`RetireList` is the primitive for a GC (garbage collection) that runs at the
+`RetireList` is the basic part for a GC (garbage collection) that runs at the
 same time as other writers. The list is a root, thus each step is one swap.
 
 1. `retire` puts packs on the list, with a time. They can still be read.
@@ -235,8 +238,8 @@ both succeed. `claim` fences: after the claim of an epoch, each call of an older
 epoch gives `CasConflict`.
 
 The product does not use `RetireList`. The GC of the product, also on S3, is the
-engine collector. The collector condemns packs and waits until each writer lease
-saw the round. Then it deletes the doomed packs. See
+engine collector. The collector condemns packs. Then it waits until each writer
+lease is gone, is ended, or saw the round. Then it deletes the doomed packs. See
 [storage-many-writers.md](storage-many-writers.md#collect).
 
 ## Tests
@@ -274,8 +277,8 @@ research is in [nvme2.md](../research/nvme2.md).
   chunk algorithm of SliceFS). The results must be the same as the hash of the
   host, bit for bit.
 - **Access.** The research found no drive with the standard command sets to
-  buy. macOS has no API to send NVMe commands. On Linux, only raw passthrough
-  is possible.
+  buy. macOS has no API (application programming interface) to send NVMe
+  commands. On Linux, only raw passthrough is possible.
 - The limits of the stock KV command set are information, not constraints.
   With computational storage, SliceFS could run its own store logic on the
   device.
@@ -286,7 +289,7 @@ This is the design. No code does it.
 
 - The engine runs on the host. The device does single steps: check, sweep
   filter, exists, decompress and cut. Nothing moves inside the device, because
-  the packs are blobs and not zones.
+  the packs are blobs (objects of bytes) and not zones.
 - Each step has a host path. The host checks the results of the device: each
   id that the device calls dead, each found id, each bad object, all bytes of a
   get, and a sample of the other results. The host never trusts a device alone
@@ -319,8 +322,8 @@ The lab has two mocks in memory, not a backend. The mocks have no timing model.
   `delete`, `list` and `flush`. A store has only the conditions `IfExists` and
   `IfAbsent`. The order of `list` can change at each write.
 
-The mocks follow facts of the specification from the research notes. Nobody
-checked these facts again against the text of the specification.
+The mocks follow facts of the specification from the research notes. These
+facts were not checked again against the text of the specification.
 
 ### Open points
 
