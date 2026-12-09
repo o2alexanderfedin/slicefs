@@ -235,7 +235,7 @@ another), and the command is `crates/slicefs/src/rehash.rs`.
 - It refuses a `<src>` that this build may not write (an unknown ro_compat or
   incompat flag): the copy would lose that flag.
 - It refuses an unknown target hash, a path that is not a store, a `<dst>` that
-  is the source, a `<dst>` that exists and is not a copy of `<src>` 
+  is the source, a `<dst>` that exists and is not a copy of `<src>`
   (`<dst> exists and is not a copy of <src>`), and an unfinished copy with another
   hash or profile than the ones asked for.
 - It holds the commit of each kept ref of `<src>` until the end, so that no
