@@ -496,3 +496,74 @@ fn stats_holds_the_head_that_it_reads() {
     assert_eq!(stats.logical_bytes, big.len() as u64, "the stats of the head that was read at the start");
     freed_after(&store);
 }
+
+/// The test-only ro_compat flag line: this build does not know the flag, so
+/// the default `App` reads the store and refuses a write.
+const RO_FLAG: &str = "ro_compat test-ro-feature r-test";
+
+/// [`seeded_with_big`] with a header that has the unknown ro_compat flag.
+fn seeded_ro_with_big(big: &[u8]) -> (TempDir, std::path::PathBuf) {
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("big.bin"), big).unwrap();
+    let store = dir.path().join("store");
+    slicefs_cli::seed::run_seed_full(&app, &store, &src, None, None, None, &[RO_FLAG.to_string()]).unwrap();
+    (dir, store)
+}
+
+/// Short lease times for the `App` of the command: its hold renews every
+/// half second, so the round of the collector of another host, which waits for
+/// one change of each lease record that it sees, ends fast. `expire` is long.
+fn quick_renew() -> storage_engine::Tuning {
+    common::short_lease(std::time::Duration::from_secs(1), std::time::Duration::from_millis(20), std::time::Duration::from_secs(60))
+}
+
+/// Another host: a SliceFS that knows the flag, with its own local folder and
+/// other host ids, mounts the store, makes a new head without `big.bin`, and
+/// unmounts. Then a collector with no lease proof (a bare store handle) runs
+/// a round with no grace. With no hold, it frees what only the old head has.
+fn commit_and_collect_on_another_host(store: &Path) {
+    let local = store.parent().unwrap().join("host2-local");
+    let config = slicefs::Config::builder().branch(common::branch()).local_dir(local).build().unwrap();
+    let host2 = common::builder(config)
+        .known_flag("test-ro-feature")
+        .host_ids(storage_engine::HostIds::new(Some([0x51; 16]), Some([0x52; 16])))
+        .build()
+        .unwrap();
+    let w = slicefs_cli::mount::start(&host2, store, &slicefs_cli::mount::StartArgs::default(), None).expect("host 2 mounts for writing");
+    assert!(matches!(slicefs_cli::handlers::handle_unlink(&w.fs, 1, "big.bin"), slicefs_cli::handlers::EmptyResult::Ok));
+    write_file(&w.fs, "small.txt", b"small");
+    w.fs.meta().commit().unwrap();
+    w.stop();
+    collect_now(store);
+}
+
+/// #356: scrub of an ro_compat store holds the head that it reads, as scrub of
+/// a normal store does, so the collector of another host frees nothing that
+/// scrub reads. The report has no read error.
+#[test]
+fn scrub_of_a_ro_compat_store_holds_against_a_collector_of_another_host() {
+    let app = common::app_with(quick_renew());
+    let (_dir, store) = seeded_ro_with_big(&data(17, 3 << 20));
+    let mut ran = false;
+    let report = slicefs_cli::scrub::scrub_after_head(&app, &store, false, &mut || {
+        commit_and_collect_on_another_host(&store);
+        ran = true;
+    })
+    .unwrap();
+    assert!(ran);
+    assert!(report.is_clean(), "{report:?}");
+    freed_after(&store);
+}
+
+/// #356: `stats` of an ro_compat store holds the head that it reads too.
+#[test]
+fn stats_of_a_ro_compat_store_holds_against_a_collector_of_another_host() {
+    let big = data(18, 3 << 20);
+    let (_dir, store) = seeded_ro_with_big(&big);
+    let stats = slicefs_cli::stats::store_stats_after_head(&common::app_with(quick_renew()), &store, &mut || commit_and_collect_on_another_host(&store)).unwrap();
+    assert_eq!(stats.logical_bytes, big.len() as u64, "the stats of the head that was read at the start");
+    freed_after(&store);
+}
