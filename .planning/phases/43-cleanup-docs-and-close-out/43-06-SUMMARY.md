@@ -377,6 +377,19 @@ Each row is a statement of `docs/design/write-log.md` and the line of the code a
 | 271 | docs/design/write-log.md | The mount counts the pending requests | `crates/slicefs/src/mount.rs:73` | /// With `log`, the requests that no commit covers are counted: they are |
 | 272 | docs/design/write-log.md | verify-phases.sh: the control rename is lost in flush-on-fsync | `scripts/docker-linux-test/verify-phases.sh:177` | ok control-rename-without-sync-lost |
 | 273 | docs/design/write-log.md | per-op keeps the rename | `scripts/docker-linux-test/verify-phases.sh:162` | # Control (#98): per-op writes each request into the log file at once, so a |
+| 274 | docs/design/write-log.md | With no `--local-dir` the journal folder is local/ in the store directory | `crates/slicefs/src/app.rs:142` | Location::Dir(dir) => dir.join("local"), |
+| 275 | docs/design/write-log.md | With `--local-dir` DIR the journal folder is a folder of the store in DIR | `crates/slicefs/src/app.rs:157` | Some(local) => location::store_home_in(at, &self.home_key(at), local), |
+| 276 | docs/design/write-log.md | DIR itself when DIR is the local/ of the store directory, else a folder of the store in DIR | `crates/slicefs/src/location.rs:116` | _ => local.join(digest_name(key)), |
+| 277 | docs/design/write-log.md | One DIR can hold the folders of many stores | `crates/slicefs-cli/src/cli.rs:96` | /// One directory can serve many stores: each store gets a folder of its |
+| 278 | docs/design/write-log.md | A write more than 64 MiB after the end streams the gap as zeros | `crates/slicefs/src/filesystem.rs:3471` | // A jump past the reorder window is a sparse write, not |
+| 279 | docs/design/write-log.md | A write to a file with stored content when the stream is empty switches | `crates/slicefs/src/filesystem.rs:3453` | let fresh = if next > 0 |
+| 280 | docs/design/write-log.md | A write over a write that waits switches | `crates/slicefs/src/filesystem.rs:3466` | let overlaps_pending = pending.range(..end).next_back() |
+| 281 | docs/design/write-log.md | The lease proves a writer dead only with the boot id, the device and the inode of its lock file | `crates/storage-engine/src/branch_log.rs:8` | //!   knows that no live process of this kernel uses that file. With the boot id, |
+| 282 | docs/design/write-log.md | `--force-takeover` takes the branch with no wait | `crates/storage-engine/src/branch_log.rs:144` | /// Takes the branch with no wait. The old writer gets `LeaseLost`, and |
+| 283 | docs/design/write-log.md | The daemon check reads /proc/<pid>/stat | `crates/slicefs-cli/examples/crash_load/refs.rs:718` | match std::fs::read_to_string(format!("/proc/{pid}/stat")) { |
+| 284 | docs/design/write-log.md | The read-only mount picks one tag or pin by the round seed | `scripts/docker-linux-test/crash.sh:422` | id=${ros[$((16#${RSEED:0:8} % ${#ros[@]}))]} |
+| 285 | docs/design/write-log.md | no-wal keeps no request record | `crates/metadata/src/wal/journal.rs:88` | return Lsn(0); |
+| 286 | docs/design/write-log.md | periodic also syncs on its timer | `crates/metadata/src/wal/periodic.rs:54` | if let Err(e) = log.flush_and_sync() { |
 
 ## af:plain
 

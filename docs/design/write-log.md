@@ -24,8 +24,11 @@ mount            ──► open the branch ──► replay the records that no 
 
 The write log is the journal of the branch on this host
 (`storage_engine::BranchLog`). A host has one journal for each branch that
-it writes, in its journal folder: `--local-dir`, default `local/` in the
-store directory. The journal of a branch is the directory `<key>.journal`
+it writes, in its journal folder. With no `--local-dir`, the journal
+folder is `local/` in the store directory. With `--local-dir DIR`, it is a
+folder of the store in DIR (one DIR can hold the folders of many stores),
+or DIR itself when DIR is the `local/` of the store directory. The journal
+of a branch is the directory `<key>.journal`
 in that folder. The key is the encoded name of the branch (`key_of`). The
 lock of the journal is a flock (a file lock of the kernel) of the file
 `<key>.lock` in the same folder.
@@ -233,10 +236,19 @@ unmount makes a final commit.
 
 ## Overlays
 
-Some writes switch the handle from a stream to an overlay (`to_overlay`):
-a write that does not continue the stream and does not fit in the reorder
-window (64 MiB of writes that wait, `REORDER_WINDOW`), and a size change that
-is not a pure extension. No code reads the whole file into RAM.
+Some writes switch the handle from a stream to an overlay (`to_overlay`).
+A write can come after the end of the stream. Such a write waits in the
+reorder window (64 MiB of writes that wait, `REORDER_WINDOW`) when it does
+not overlap a write that waits and when it fits in the window. A write
+more than 64 MiB after the end of the stream is a sparse write: the stream
+gets the gap as zeros. These writes switch the handle:
+- a write before the end of the stream,
+- a write over a write that waits,
+- a write that does not fit in the window,
+- a write to a file that has stored content when the stream is empty.
+
+A size change that is not a pure extension also switches the handle. No
+code reads the whole file into RAM.
 
 - The base is a content root that the manifest of the inode names. At the
   switch, the base goes into the manifest at once.
@@ -445,7 +457,7 @@ The rules of the refs (`crash_load refs-check`, after the clean unmount):
 2. A ref with a `D` for `delete` or `pin-rm` is not in `root list`, and the
    `D` names the ID that the command asked for.
 3. The one command in progress (an `S` with no `D` or `E`, or an `S` with an
-   `E` that has a `Gone` text) can have run or not.
+   `E` that has a `Gone` text) possibly ran, or possibly did not run.
 4. A `root commit` with a `D` printed a commit hash H. The driver copies
    the crashed store before the remount, and the rule reads `root log` of
    the mounted branch in that copy. The rule passes only when H is the
@@ -626,9 +638,10 @@ For a failed round, use the kept files. `failed-r<R>/store-crashed/` is the
 store as the crash left it. To replay it, start a shell in the test image
 with the options of `run.sh`, copy `store-crashed` to a new folder (so the
 kept files stay as they are), and mount the copy with `--force-takeover`.
-A copy has other lock files than the dead mount, so the lease does not
-prove the old writer dead, and with no force option the mount waits for
-the end of the lease. The mount replays the log. Then run
+The lease proves a writer dead only with the boot id and the device and
+inode of its lock file. A copy has other lock files, so the lease gives no
+proof, and with no force option the mount waits for the end of the lease.
+The mount replays the log. Then run
 `crash_load check` on each folder in the crashed mode, with the kept
 journal (`p<I>.journal`) and the kept model (`p<I>.model-in`).
 
@@ -707,8 +720,9 @@ CI uploads `CRASH_OUT` as an artifact of each job.
 
 The bounds of the RAM that the write log uses:
 
-- `per-op` and `no-wal`: a record stays in RAM only from its `append` to
-  its `write_out`, before the request replies.
+- `per-op`: a record stays in RAM only from its `append` to its
+  `write_out`, before the request replies.
+- `no-wal`: no request record is kept.
 - `flush-on-fsync` and `periodic`: at most about 4 MiB of held records
   (`BUFFER_CAP_BYTES`), not all bytes written since the last fsync.
 - A journal record has at most 16 MiB (`MAX_RECORD`). `drop_before` copies
@@ -721,8 +735,8 @@ The bounds of the RAM that the write log uses:
   (`DIRTY_LIMIT`), and the dirty bytes of all open files near the budget
   (`DIRTY_BUDGET`). See "Overlays".
 
-The number of disk syncs is the same in all modes: fsync, fsyncdir and a
-commit sync the journal. A power loss loses the records after the last
+In all modes, fsync, fsyncdir and a commit sync the journal. `periodic`
+also syncs it on its timer. A power loss loses the records after the last
 sync in every mode.
 
 `verify-phases.sh` has a control in Docker: a rename with no sync after
