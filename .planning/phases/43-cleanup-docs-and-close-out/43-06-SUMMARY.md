@@ -1,10 +1,102 @@
 ---
 phase: 43-cleanup-docs-and-close-out
 plan: 06
-status: in-progress
+subsystem: docs
+status: complete
+tags: [qual-05, docs, write-log, af-plain]
+requires: [43-05]
+provides:
+  - "docs/design/write-log.md describes the write log as built: the journal of the branch on this host (slfsjrn1), the Op record, replay, the strategies, fsync, the commit cut, overlays, the crash tests and the RAM bounds"
+affects: [43-08]
+tech-stack:
+  added: []
+  patterns: []
+key-files:
+  created:
+    - .planning/phases/43-cleanup-docs-and-close-out/43-06-SUMMARY.md
+  modified:
+    - docs/design/write-log.md
+decisions:
+  - "Results of the crash tests: only CI run 48209823886 (format 10, both modes, 50 rounds); the runs of the old format are cut"
+  - "The docker run and crash_load check blocks are prose now: pages checks every flag in a fenced block against the slicefs options"
+requirements: [QUAL-05]
+metrics:
+  duration: "about 2 h 30 min"
+  completed: 2026-12-08
+actuals:
+  tokens: 24000
+  tasks: 3
+  commits: 3
+plan_head_before: f892e935005c5f473a6bb9a9e1bac2b674c3411f
+plan_head_after: 7bccfd3b
 ---
 
 # Phase 43 Plan 06: write-log.md matches the code Summary
+
+`docs/design/write-log.md` now describes the write log as built: the journal of each branch on this host (`storage_engine::BranchLog` on `storage::FileJournal`, magic `slfsjrn1`), the one record type that is written (`Op`, 0x10), replay at mount start and by `root commit` and `root keep`, the four strategies, fsync, the commit cut, overlays, the crash tests and the RAM bounds. The page went from 1041 to 730 lines. Every statement with a code item, a number, a file or a flag has a row in the fact table (273 rows). The page went through af:plain in five calls.
+
+The `commits` count and `plan_head_after` are measured before the commit of this final SUMMARY.
+
+## Cut sections
+
+| Section | Why |
+|---|---|
+| The banner of the old plan and the Status lines | History; git has it |
+| Segment records (format 9) | Segments, `RootUpdate`, `Cut`, the ref records and their payloads are gone; the journal frame replaces them |
+| The owner of the log | No owner record, no switch record, no rescue ref: a mount writes its own branch with a lease |
+| The order of a mount start | The store lock, `mount.lock`, the switch and the sweep steps are gone. One paragraph in "Model" and "Replay" says how a mount opens its branch now |
+| Write-behind (#170) | `segment::writer`, `BEHIND_START`, `BEHIND_CAP`, `KEEP_LIMIT` and `unpaced` are gone; the paragraph on `WRITE_WAIT` too (no such constant; `wait_for` is test code only) |
+| Open points from review | Planning text of a removed design |
+| Implementation plan (part 1) | Planning text of a removed design |
+| Results of 2026-11-29 to 2026-12-02 | Runs on store format 9 and older; the log folders named there moved. Replaced by CI run 48209823886 |
+
+## Stale facts fixed (not a cut)
+
+- Release, flush and truncate are logged (`Op::Release`, `Op::Flush`, `Op::Truncate`); the old page said that release is not logged.
+- fsync: no group sync and no flusher of the log exist; the sync is `sync_data`. The `F_FULLFSYNC` note is cut (no code for it).
+- `slicefs-wal-sync` is the timer thread of `periodic`, not a background sync.
+- `TempEnd` has only `Removed` and `Kept`; `finish_temp` deletes the temporary branch (no switch record). The test names changed.
+- The collector of a mount runs with its own store and no lock of the file system; `gc_start` and the online GC roots of an overlay base are gone.
+- Crash tests: the sight classes are only `commit` and `snapshot` (only `root commit` uses the `ctl/` spool); the mounted branch is the branch of the host, not `main`; the run checks format 10 with `slicefs stats` (no `FORMAT` file); the test mounts run no collector; the remount takes the branch with no force option; the nightly run exists (schedule on `main`).
+
+## Run facts (not in the fact table: no file line)
+
+From `gh run view 48209823886 --log` (crash.yml, workflow_dispatch, head `7ddf1be4`, an ancestor of `origin/develop`):
+
+- kill: `crash-test mode=kill base_seed=faccddc9d7330089 rounds=50`, `env ... cpus=4 workers=2(default)`, `format: 10`, `live rounds=31 of 50 ops=commit=15,snapshot=16`, `RESULT crash-kill: PASS rounds=50 time=2184s`.
+- stop: `crash-test mode=stop base_seed=228bd4803ad28f9e rounds=50`, `format: 10`, `RESULT crash-stop: PASS rounds=50 time=4424s`.
+
+## Checks
+
+At the head of the page commit (`7bccfd3b`):
+
+```
+$ python3 -I scripts/docs-check.py pages docs/design/write-log.md
+pages: ok
+$ python3 -I scripts/docs-check.py facts .planning/phases/43-cleanup-docs-and-close-out/43-06-SUMMARY.md docs/design/write-log.md
+docs/design/write-log.md: 273 fact rows
+facts: ok
+$ python3 -I scripts/docs-check.py same-facts DRAFT docs/design/write-log.md
+same-facts: ok
+$ python3 -I scripts/docs-check.py inbound docs/design/write-log.md
+inbound: ok
+$ python3 -I scripts/docs-check.py stale docs/design/write-log.md
+docs/design/write-log.md: 731 lines of text stale or later terms: 0
+```
+
+The draft for `same-facts` is the page before the af:plain pass, in the scratch folder (not committed). The heading "Crash tests" stays, so `docs/user/limits.md` still links to `write-log.md#crash-tests`. No Rust file changed.
+
+## Deviations from Plan
+
+1. **[User rule] No merge, no rerun, no worktree removal.** Plan rule 7 and Task 3 say to merge after green CI and to remove the worktree. The user forbade the merge; the PR stays open for the owner.
+2. **[User rule] No STATE.md, ROADMAP.md or REQUIREMENTS.md update.**
+3. **[Rule 3] The branch name.** The user ordered the branch `docs/43-06-write-log`, so the `agent-*` allow-list of the executor does not apply.
+4. **[Rule 1] Fenced blocks with flags.** `pages` checks each flag in a fenced block against the slicefs options, so the `docker run` block and the `crash_load check` block of "How to re-run one round" failed. They are prose now (the same steps, no flags of other programs).
+5. **[Rule 3] Scratch files.** The shared scratch folder had a file of another session with the same name (`tail.md`), and one assembly picked it up. The page was built again from `origin/develop` in a folder of its own (`w43-06/`) before the first commit; no wrong text was committed.
+
+## Known Stubs
+
+None.
 
 ## Fact check
 
@@ -290,3 +382,4 @@ Each row is a statement of `docs/design/write-log.md` and the line of the code a
 
 | file | kind | af:plain | same-facts |
 |---|---|---|---|
+| docs/design/write-log.md | rewritten | yes | ok |
