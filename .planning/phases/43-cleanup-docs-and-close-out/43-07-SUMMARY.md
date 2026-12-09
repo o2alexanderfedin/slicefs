@@ -190,33 +190,36 @@ Work in progress.
 | 172 | docs/design/chunk-store.md | report line Written | crates/slicefs/src/rehash.rs:742 | `format!("Written: {} values; objects put: {} ({} bytes before compression).", stats.values_written, stats.objects_written, stats.stored_bytes_written),` |
 | 173 | docs/design/chunk-store.md | report line Stale | crates/slicefs/src/rehash.rs:743 | `format!("Stale refcount rows dropped: {}. The source store was not changed.", stats.stale_refcounts),` |
 | 174 | docs/design/chunk-store.md | a writer front holds one engine writer with a lease and no branch; a reader front a reader of every pack and no lease | crates/chunk-store/src/engine.rs:5 | `holds one engine [`Writer`] (tag-less: it has a lease, and no branch). A` |
-| 175 | docs/design/chunk-store.md | the front caches no object | crates/chunk-store/src/engine.rs:7 | `lease. Nothing here caches an object: a read gives the bytes that were` |
-| 176 | docs/design/chunk-store.md | the earlier pack store of this crate is gone | crates/chunk-store/src/lib.rs:12 | `//! The old store of this crate (append-only pack files with an LSM index, GC` |
-| 177 | docs/design/chunk-store.md | Tuning::max_object is 1 MiB by default | crates/storage-engine/src/store.rs:92 | `max_object: 1 << 20,` |
-| 178 | docs/design/chunk-store.md | Tuning::max_object follows the max chunk of the profile | crates/storage-engine/src/store.rs:139 | `max_object: d.max_object.max(chunk),` |
-| 179 | docs/design/chunk-store.md | a longer object is TooLarge; 1 MiB or the max chunk, at most 16 MiB | crates/chunk-store/src/engine.rs:28 | `//! - An object is at most `Tuning::max_object` bytes (1 MiB, or the max chunk` |
-| 180 | docs/design/chunk-store.md | the error TooLarge | crates/chunk-store/src/lib.rs:38 | `TooLarge(usize),` |
-| 181 | docs/design/chunk-store.md | a writer looks at its own objects and the tables of the packs, no backend read | crates/chunk-store/src/engine.rs:533 | `looks at its own objects and at the tables of the packs: no read of the` |
-| 182 | docs/design/chunk-store.md | the collector of the engine, storage_engine::collect, run by slicefs gc and the mount thread | crates/chunk-store/src/engine.rs:507 | `/// the engine (`storage_engine::collect`, run by `slicefs gc` and by the` |
-| 183 | docs/design/chunk-store.md | the collector function | crates/storage-engine/src/collect.rs:118 | `pub fn collect(store: &Store, refs: &dyn Refs, o: &CollectOptions)` |
-| 184 | docs/design/chunk-store.md | stored as it is or as one zstd frame | crates/storage-engine/src/pack.rs:9 | `//! An object is stored as it is, or as one zstd frame when that is smaller.` |
-| 185 | docs/design/chunk-store.md | used only when shorter than len - len/16 (more than 1/16 smaller) | crates/storage-engine/src/pack.rs:91 | `let worth = data.len() - data.len() / 16;` |
-| 186 | docs/design/chunk-store.md | the ID is the hash of the uncompressed bytes | crates/object-core/src/lib.rs:14 | `then the 32-byte digest of the uncompressed bytes. The` |
-| 187 | docs/design/chunk-store.md | Options::zstd_level is the zstd level of new objects | crates/chunk-store/src/engine.rs:59 | `pub zstd_level: i32,` |
-| 188 | docs/design/chunk-store.md | the default level of the front is 1 | crates/chunk-store/src/engine.rs:97 | `zstd_level: 1,` |
-| 189 | docs/design/chunk-store.md | level 0 is the default level of zstd (3) | crates/chunk-store/src/engine.rs:31 | `//! - The zstd level 0 is the default level of zstd (3), not "no compression".` |
-| 190 | docs/design/chunk-store.md | a level out of range is refused | crates/chunk-store/src/engine.rs:251 | `the zstd level is out of range` |
-| 191 | docs/design/chunk-store.md | BIG_OBJECT is 1 MiB | crates/storage-engine/src/pack.rs:75 | `pub const BIG_OBJECT: usize = 1 << 20;` |
-| 192 | docs/design/chunk-store.md | a big object is compressed in one shared buffer under a lock | crates/storage-engine/src/pack.rs:84 | `/// compressed into one shared buffer under a lock, and only a result that is` |
-| 193 | docs/design/chunk-store.md | big objects compress one at a time | crates/storage-engine/src/pack.rs:88 | `/// buffers. The cost is that big objects compress one at a time.` |
-| 194 | docs/design/chunk-store.md | ChunkStore::put: durable after ChunkStore::sync | crates/chunk-store/src/engine.rs:403 | `/// Stores an object. It is durable after [`ChunkStore::sync`].` |
-| 195 | docs/design/chunk-store.md | after Ok each earlier put is in a durable pack | crates/chunk-store/src/engine.rs:561 | `/// After Ok each earlier put is in a durable pack. In a mount daemon` |
-| 196 | docs/design/chunk-store.md | sync calls Writer::flush | crates/chunk-store/src/engine.rs:569 | `w.flush());` |
-| 197 | docs/design/chunk-store.md | ChunkStore::commit_branch: Writer::flush, then BranchLog::commit moves the head | crates/chunk-store/src/engine.rs:465 | `/// `BranchLog::commit` moves the head of the branch. The commit covers the` |
-| 198 | docs/design/chunk-store.md | the commit_branch function | crates/chunk-store/src/engine.rs:468 | `pub fn commit_branch(&self, log: &BranchLog` |
-| 199 | docs/design/chunk-store.md | ChunkStore::close makes the objects durable and gives the lease back | crates/chunk-store/src/engine.rs:591 | `/// Makes the objects durable and gives the lease back. Calls again are` |
-| 200 | docs/design/chunk-store.md | a lost lease makes each later write an error | crates/chunk-store/src/engine.rs:23 | `//! `Corrupt`: `metadata` turns each other kind into "damaged". A lost lease` |
-| 201 | docs/design/chunk-store.md | the engine makes the data durable and proves the root before a publish or commit | crates/storage-engine/src/writer.rs:1190 | `/// Ends the generation, makes its data durable, and proves that the root` |
+| 175 | docs/design/chunk-store.md | a front can also be over the writer of a branch | crates/chunk-store/src/engine.rs:286 | `/// A front over the writer of a branch. `store` is the one that` |
+| 176 | docs/design/chunk-store.md | a front that only reads can hold the reader of one commit and no lease | crates/chunk-store/src/engine.rs:298 | `/// A front that only reads a commit: the reader of a branch or of a tag` |
+| 177 | docs/design/chunk-store.md | a pack is created once by its writer and deleted by the collector | docs/design/storage-many-writers.md:65 | `created once by its writer, deleted by the collector` |
+| 178 | docs/design/chunk-store.md | the front caches no object | crates/chunk-store/src/engine.rs:7 | `lease. Nothing here caches an object: a read gives the bytes that were` |
+| 179 | docs/design/chunk-store.md | the earlier pack store of this crate is gone | crates/chunk-store/src/lib.rs:12 | `//! The old store of this crate (append-only pack files with an LSM index, GC` |
+| 180 | docs/design/chunk-store.md | Tuning::max_object is 1 MiB by default | crates/storage-engine/src/store.rs:92 | `max_object: 1 << 20,` |
+| 181 | docs/design/chunk-store.md | Tuning::max_object follows the max chunk of the profile | crates/storage-engine/src/store.rs:139 | `max_object: d.max_object.max(chunk),` |
+| 182 | docs/design/chunk-store.md | a longer object is TooLarge; 1 MiB or the max chunk, at most 16 MiB | crates/chunk-store/src/engine.rs:28 | `//! - An object is at most `Tuning::max_object` bytes (1 MiB, or the max chunk` |
+| 183 | docs/design/chunk-store.md | the error TooLarge | crates/chunk-store/src/lib.rs:38 | `TooLarge(usize),` |
+| 184 | docs/design/chunk-store.md | a writer looks at its own objects and the tables of the packs, no backend read | crates/chunk-store/src/engine.rs:533 | `looks at its own objects and at the tables of the packs: no read of the` |
+| 185 | docs/design/chunk-store.md | the collector of the engine, storage_engine::collect, run by slicefs gc and the mount thread | crates/chunk-store/src/engine.rs:507 | `/// the engine (`storage_engine::collect`, run by `slicefs gc` and by the` |
+| 186 | docs/design/chunk-store.md | the collector function | crates/storage-engine/src/collect.rs:118 | `pub fn collect(store: &Store, refs: &dyn Refs, o: &CollectOptions)` |
+| 187 | docs/design/chunk-store.md | stored as it is or as one zstd frame | crates/storage-engine/src/pack.rs:9 | `//! An object is stored as it is, or as one zstd frame when that is smaller.` |
+| 188 | docs/design/chunk-store.md | used only when shorter than len - len/16 (more than 1/16 smaller) | crates/storage-engine/src/pack.rs:91 | `let worth = data.len() - data.len() / 16;` |
+| 189 | docs/design/chunk-store.md | the ID is the hash of the uncompressed bytes | crates/object-core/src/lib.rs:14 | `then the 32-byte digest of the uncompressed bytes. The` |
+| 190 | docs/design/chunk-store.md | Options::zstd_level is the zstd level of new objects | crates/chunk-store/src/engine.rs:59 | `pub zstd_level: i32,` |
+| 191 | docs/design/chunk-store.md | the default level of the front is 1 | crates/chunk-store/src/engine.rs:97 | `zstd_level: 1,` |
+| 192 | docs/design/chunk-store.md | level 0 is the default level of zstd (3) | crates/chunk-store/src/engine.rs:31 | `//! - The zstd level 0 is the default level of zstd (3), not "no compression".` |
+| 193 | docs/design/chunk-store.md | a level out of range is refused | crates/chunk-store/src/engine.rs:251 | `the zstd level is out of range` |
+| 194 | docs/design/chunk-store.md | BIG_OBJECT is 1 MiB | crates/storage-engine/src/pack.rs:75 | `pub const BIG_OBJECT: usize = 1 << 20;` |
+| 195 | docs/design/chunk-store.md | a big object is compressed in one shared buffer under a lock | crates/storage-engine/src/pack.rs:84 | `/// compressed into one shared buffer under a lock, and only a result that is` |
+| 196 | docs/design/chunk-store.md | big objects compress one at a time | crates/storage-engine/src/pack.rs:88 | `/// buffers. The cost is that big objects compress one at a time.` |
+| 197 | docs/design/chunk-store.md | ChunkStore::put: durable after ChunkStore::sync | crates/chunk-store/src/engine.rs:403 | `/// Stores an object. It is durable after [`ChunkStore::sync`].` |
+| 198 | docs/design/chunk-store.md | after Ok each earlier put is in a durable pack | crates/chunk-store/src/engine.rs:561 | `/// After Ok each earlier put is in a durable pack. In a mount daemon` |
+| 199 | docs/design/chunk-store.md | sync calls Writer::flush | crates/chunk-store/src/engine.rs:569 | `w.flush());` |
+| 200 | docs/design/chunk-store.md | ChunkStore::commit_branch: Writer::flush, then BranchLog::commit moves the head | crates/chunk-store/src/engine.rs:465 | `/// `BranchLog::commit` moves the head of the branch. The commit covers the` |
+| 201 | docs/design/chunk-store.md | the commit_branch function | crates/chunk-store/src/engine.rs:468 | `pub fn commit_branch(&self, log: &BranchLog` |
+| 202 | docs/design/chunk-store.md | ChunkStore::close makes the objects durable and gives the lease back | crates/chunk-store/src/engine.rs:591 | `/// Makes the objects durable and gives the lease back. Calls again are` |
+| 203 | docs/design/chunk-store.md | a lost lease makes each later write an error | crates/chunk-store/src/engine.rs:23 | `//! `Corrupt`: `metadata` turns each other kind into "damaged". A lost lease` |
+| 204 | docs/design/chunk-store.md | the engine makes the data durable and proves the root before a publish or commit | crates/storage-engine/src/writer.rs:1190 | `/// Ends the generation, makes its data durable, and proves that the root` |
 
 ## af:plain
 
