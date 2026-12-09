@@ -655,10 +655,10 @@ pub(crate) mod tests {
         let node = header::parse(d.path(), &text).unwrap().node().expect("a node line");
         assert_eq!(text, marker(DEFAULT_HASHER, node));
         assert!(!d.path().join(FORMAT_FILE).exists(), "there is no FORMAT file");
-        // Data with no header: the tags are gone, and a head log is there.
+        // Data with no header: the tags are gone, and a branch is there.
         std::fs::remove_dir_all(d.path().join("name")).unwrap();
-        std::fs::create_dir_all(d.path().join("segments")).unwrap();
-        std::fs::write(d.path().join("segments").join("segment-000001.seg"), b"x").unwrap();
+        let engine = chunk_store::engine::dir_store(d.path()).unwrap();
+        storage_engine::Writer::open_branch_new(&engine, "b", &mut |_, _| Ok(())).unwrap().close().unwrap();
         for err in [crate::open::open(&app, d.path()).err(), crate::open::open_read_only(&app, d.path()).err()] {
             let err = err.expect("refused").to_string();
             assert!(err.contains("sys/format is missing"), "{err}");

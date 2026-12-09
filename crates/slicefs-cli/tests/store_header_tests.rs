@@ -433,7 +433,6 @@ fn a_hash_line_that_does_not_match_the_id_is_refused_at_every_open() {
     let store = dir.path().join("store");
     let text = format!("{}hash sha256\nincompat {} {}\n", header::marker(chunk_store::DEFAULT_HASHER, [7; 16]).replace("hash blake3-256\n", ""), header::HASH_SHA256_FLAG, header::HASH_SHA256_RELEASE);
     common::make_header_with(&store, chunk_store::DEFAULT_HASHER, &text);
-    std::fs::create_dir_all(store.join("segments")).unwrap();
     let before = tree(&store);
     let mut all = read_commands(dir.path());
     all.push(("open::open", slicefs_cli::open::open(&app, &store).map(drop).map_err(|e| e.to_string())));

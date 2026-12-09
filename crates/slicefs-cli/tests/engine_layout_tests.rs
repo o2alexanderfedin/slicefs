@@ -180,7 +180,6 @@ fn old_store(n: u32) -> TempDir {
     let dir = TempDir::new().unwrap();
     let text = format!("slicefs-store {n} (an older store)\nnode 000102030405060708090a0b0c0d0e0f\nincompat refs v2.5\nhash blake3-256\n");
     std::fs::write(dir.path().join(FORMAT_FILE), text).unwrap();
-    std::fs::create_dir_all(dir.path().join("segments")).unwrap();
     dir
 }
 

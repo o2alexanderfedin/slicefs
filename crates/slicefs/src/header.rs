@@ -1529,28 +1529,48 @@ mod tests {
         assert!(err.contains("line 6: bad feature flag line"), "{err}");
     }
 
-    /// [New store]: data (an entry in `segments/`, or a tag or a branch that is
-    /// not the header) and no header is refused for every `Want`; with no
-    /// data, only `Want::Write` writes the header. A pack alone is no data: it
-    /// is what a crash leaves between the upload of the pack of the header and
-    /// the publish of its tag.
+    /// Put data with no header into the directory store `dir` through the
+    /// engine: a tag (`"tag"`) or a branch with no commit (`"branch"`).
+    fn put_data(dir: &Path, what: &str) {
+        let engine = dir_store(dir).unwrap();
+        match what {
+            "tag" => {
+                let w = Writer::open(&engine).unwrap();
+                let id = w.put(b"x").unwrap();
+                w.publish("user/x", id, K_CHUNK, &[]).unwrap();
+                w.close().unwrap();
+            }
+            _ => Writer::open_branch_new(&engine, "b", &mut |_, _| Ok(())).unwrap().close().unwrap(),
+        }
+    }
+
+    /// The names of the entries of `dir`, sorted.
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    /// [New store]: data (a tag or a branch that is not the header) and no
+    /// header is refused for every `Want`; with no data, only `Want::Write`
+    /// writes the header. A pack alone is no data: it is what a crash leaves
+    /// between the upload of the pack of the header and the publish of its
+    /// tag.
     #[test]
     fn data_and_no_header_is_refused() {
         let app = crate::App::new(crate::Config::default()).unwrap();
-        for dir in ["segments", "name", "branch"] {
+        for what in ["tag", "branch"] {
             let d = tempfile::tempdir().unwrap();
-            std::fs::create_dir_all(d.path().join(dir)).unwrap();
-            std::fs::write(d.path().join(dir).join("x"), b"").unwrap();
+            put_data(d.path(), what);
             for want in ALL {
                 let err = check(&app, d.path(), want).expect_err("refused").to_string();
-                assert!(err.contains("sys/format is missing") && err.contains("no store header"), "{dir} {want:?}: {err}");
+                assert!(err.contains("sys/format is missing") && err.contains("no store header"), "{what} {want:?}: {err}");
             }
-            assert!(!d.path().join(FORMAT_FILE).exists(), "{dir}: no header is written");
-            assert!(read(&app, d.path()).unwrap().is_none() || dir == "name", "{dir}: still no header");
+            assert!(!d.path().join(FORMAT_FILE).exists(), "{what}: no header is written");
+            assert!(read(&app, d.path()).unwrap().is_none(), "{what}: still no header");
         }
         for dir in [None, Some("pack")] {
             let d = tempfile::tempdir().unwrap();
-            std::fs::create_dir_all(d.path().join("segments")).unwrap();
             if let Some(dir) = dir {
                 std::fs::create_dir_all(d.path().join(dir)).unwrap();
                 std::fs::write(d.path().join(dir).join("orphan"), b"x").unwrap();
@@ -1563,6 +1583,61 @@ mod tests {
             let text = read(&app, d.path()).unwrap().unwrap();
             assert_eq!(text, marker(DEFAULT_HASHER, parse(d.path(), &text).unwrap().node().unwrap()));
         }
+    }
+
+    /// T-43-09: [`has_data`] of a directory with no `name/` and no `branch/`
+    /// is false and makes nothing in it (no open); a tag or a branch is data,
+    /// through the engine. The engine directories alone are no data.
+    #[test]
+    fn has_data_makes_nothing_in_a_directory_that_is_not_a_store() {
+        let app = test_app();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("mine.txt"), b"mine").unwrap();
+        std::fs::create_dir(d.path().join("pack")).unwrap();
+        let before = entries(d.path());
+        assert!(!has_data(&app, d.path()).unwrap());
+        assert!(!has_data(&app, &d.path().join("missing")).unwrap());
+        assert_eq!(entries(d.path()), before, "nothing is made");
+        for what in ["tag", "branch"] {
+            let s = tempfile::tempdir().unwrap();
+            put_data(s.path(), what);
+            assert!(has_data(&app, s.path()).unwrap(), "{what}");
+        }
+        let e = tempfile::tempdir().unwrap();
+        drop(dir_store(e.path()).unwrap());
+        assert!(!has_data(&app, e.path()).unwrap(), "the engine directories alone");
+    }
+
+    /// [`only_engine_leftovers`]: a directory with the engine directories
+    /// only and no data is what a crash leaves; any other entry, or data, is
+    /// not.
+    #[test]
+    fn only_engine_directories_and_no_data_are_leftovers() {
+        let app = test_app();
+        let d = tempfile::tempdir().unwrap();
+        drop(dir_store(d.path()).unwrap());
+        std::fs::create_dir(d.path().join("local")).unwrap();
+        assert!(only_engine_leftovers(&app, d.path()).unwrap(), "{:?}", entries(d.path()));
+        std::fs::write(d.path().join("mine.txt"), b"mine").unwrap();
+        assert!(!only_engine_leftovers(&app, d.path()).unwrap(), "another entry");
+        let t = tempfile::tempdir().unwrap();
+        put_data(t.path(), "tag");
+        assert!(!only_engine_leftovers(&app, t.path()).unwrap(), "a tag is data");
+        assert!(only_engine_leftovers(&app, &t.path().join("missing")).is_err());
+    }
+
+    /// A create makes the store directory and the missing directories above
+    /// it (the engine open makes them), and the store opens after it.
+    #[test]
+    fn a_create_makes_the_store_directory_and_its_parents() {
+        let app = test_app();
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("a").join("b").join("store");
+        create(&app, &store).unwrap();
+        let text = read(&app, &store).unwrap().expect("the header exists");
+        assert_eq!(text, marker(DEFAULT_HASHER, parse(&store, &text).unwrap().node().unwrap()));
+        crate::open::open(&app, &store).unwrap().close().unwrap();
+        assert_eq!(read(&app, &store).unwrap(), Some(text), "the header is the same after an open");
     }
 
     /// A directory with a `FORMAT` file is the store of an older SliceFS: every
