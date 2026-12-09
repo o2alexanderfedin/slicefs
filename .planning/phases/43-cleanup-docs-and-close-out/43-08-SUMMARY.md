@@ -310,6 +310,144 @@ Each row is a statement of a page and the line of the code at the execution base
 | 296 | docs/design/store-format.md | The JSON flags are three lists with name, release and known | `crates/slicefs/src/stats.rs:138` | pub struct FlagSets { |
 | 297 | docs/design/store-format.md | The JSON chunk_profile has min, avg and max in bytes | `crates/slicefs/src/stats.rs:122` | /// The FastCDC chunk sizes of the store in bytes; 4096/8192/32768 when the |
 | 298 | docs/design/store-format.md | `--json` gives structured JSON | `crates/slicefs-cli/src/cli.rs:80` | /// Output structured JSON instead of human-readable text |
+| 299 | docs/design/store-format.md | The code of the maps is `crates/prolly` | `crates/prolly/src/node.rs:1` | //! The node byte format, part of store format 8 (`docs/design/store-format.md`). |
+| 300 | docs/design/store-format.md | The layout runs are `scripts/prolly-bench/layout.sh` | `scripts/prolly-bench/layout.sh:4` | # three configs of L / NODE_MAX. One process per row, each with a time limit; |
+| 301 | docs/design/store-format.md | The rules of the runs are in `scripts/prolly-bench/decide.py` | `scripts/prolly-bench/decide.py:9` | DIR holds layout.csv, shape.csv and checks.txt (written by layout.sh). |
+| 302 | docs/design/store-format.md | The verdict of the runs is layout a, L 8192, NODE_MAX 16384 | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:85` | verdict layout=a l=8192 node_max=16384 |
+| 303 | docs/design/store-format.md | Counts come from the counts of the internal entries (leaf entries under the child) | `crates/prolly/src/node.rs:7` | //! child), child `ObjectId` (`ID_LEN` bytes), subtree entry count `u64` LE. |
+| 304 | docs/design/store-format.md | Counts come from the root record (inode_count, logical_bytes) | `crates/metadata/src/store.rs:84` | pub const INODE_COUNT: usize = LOGICAL_BYTES + 8; |
+| 305 | docs/design/store-format.md | No whole map is in RAM | `crates/metadata/src/pmap.rs:7` | //! of `store::Live`. No whole map is in RAM: reads go to the overlay and |
+| 306 | docs/design/store-format.md | The five maps of the root record, each with its own tree | `crates/metadata/src/kinds.rs:20` | the five map roots: inode (7), dir (8), manifest (4), xattr (6), refcount (5), in the order of the record |
+| 307 | docs/design/store-format.md | The inode record encoding is `crates/metadata/src/inode.rs` (serialize_inode) | `crates/metadata/src/inode.rs:30` | pub fn serialize_inode(meta: &InodeMeta) -> Vec<u8> { |
+| 308 | docs/design/store-format.md | The inode record is 56 or 72 bytes, little endian | `crates/metadata/src/inode.rs:10` | /// Serialize `InodeMeta` to a little-endian buffer of 56 or 72 bytes. |
+| 309 | docs/design/store-format.md | Another length of an inode record is corrupt | `crates/metadata/src/inode.rs:54` | if buf.len() != 56 && buf.len() != 72 { |
+| 310 | docs/design/store-format.md | The 72-byte form only when rdev or atime is not zero | `crates/metadata/src/inode.rs:42` | if meta.rdev != 0 |
+| 311 | docs/design/store-format.md | The inode fields in their order (ino, mode, uid, gid, nlinks, size, mtime, ctime) | `crates/metadata/src/inode.rs:36` | buf.extend_from_slice(&meta.nlinks.to_le_bytes()); |
+| 312 | docs/design/store-format.md | The extension fields rdev, atime_sec, atime_nsec at 56..72 | `crates/metadata/src/inode.rs:24` | ///   [56..60] rdev       u32  (4 bytes) |
+| 313 | docs/design/store-format.md | The dir key is the directory ino big endian and the name bytes; name 1 to 255 bytes, key at most 263 bytes | `crates/metadata/src/dirent.rs:5` | //!   name bytes (UTF-8, 1 to 255 bytes, so a key is at most 263 bytes). The |
+| 314 | docs/design/store-format.md | The dir value is 9 bytes: child ino little endian and the DT type | `crates/metadata/src/dirent.rs:8` | //! - **Value:** 9 bytes: the child inode number (8 bytes, little endian), |
+| 315 | docs/design/store-format.md | The type is the Linux DT number, 0 when the child had no inode | `crates/metadata/src/dirent.rs:9` | //!   then the file type of the child ([`kind_of`]: the Linux `DT_*` number, |
+| 316 | docs/design/store-format.md | The type of a directory is 4 | `crates/metadata/src/dirent.rs:24` | pub(crate) const KIND_DIR: u8 = 4; |
+| 317 | docs/design/store-format.md | The entries of one directory are one key range, in name byte order | `crates/metadata/src/dirent.rs:6` | //!   names of one directory are the key range `dir BE .. (dir + 1) BE` |
+| 318 | docs/design/store-format.md | Every directory has . and ..; an empty directory has two entries; is_dir is one read of . | `crates/metadata/src/dirent.rs:12` | //! Every directory has the entries `.` (itself) and `..` (its parent), so |
+| 319 | docs/design/store-format.md | The root's .. is 1 | `crates/metadata/src/store.rs:441` | dirs.write(entry_key(1, name), Some(DirValue { ino: 1, kind: KIND_DIR })); |
+| 320 | docs/design/store-format.md | A hard link is one more entry with the same child | `crates/metadata/src/dirent.rs:14` | //! hard link is one more entry: another name with the same child. |
+| 321 | docs/design/store-format.md | The xattr name is 1 to 255 bytes (XATTR_NAME_MAX) | `crates/metadata/src/xattr.rs:34` | pub const XATTR_NAME_MAX: usize = 255; |
+| 322 | docs/design/store-format.md | Tag 0 is the inline value | `crates/metadata/src/xattr.rs:37` | pub const TAG_INLINE: u8 = 0; |
+| 323 | docs/design/store-format.md | Tag 1 is the 33-byte ObjectKey of a spilled value | `crates/metadata/src/xattr.rs:39` | pub const TAG_SPILLED: u8 = 1; |
+| 324 | docs/design/store-format.md | The inline overhead is 4 + 8 + 1 bytes | `crates/metadata/src/xattr.rs:43` | pub const XATTR_ENTRY_OVERHEAD: usize = 4 + 8 + 1; |
+| 325 | docs/design/store-format.md | Inline when the leaf entry fits MAX_ENTRY | `crates/metadata/src/xattr.rs:62` | <= prolly::MAX_ENTRY |
+| 326 | docs/design/store-format.md | The collector reaches a spilled value through the xattr tree | `crates/metadata/src/kinds.rs:23` | a prolly node of the xattr map |
+| 327 | docs/design/store-format.md | The refcounts value is a u64 little endian | `crates/metadata/src/pmap.rs:130` | impl TreeValue for u64 { |
+| 328 | docs/design/store-format.md | The manifest_data value is the 33-byte key of the manifest of the file (KEY_BYTES) | `crates/slicefs-traits/src/key.rs:10` | pub const KEY_BYTES: usize = TAG_BYTES + DIGEST_BYTES; |
+| 329 | docs/design/store-format.md | Layout b and c fail the node rule at 1,000,000,000 inodes; no layout qualified | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:56` | rule layout_choice=a qualified=none |
+| 330 | docs/design/store-format.md | Layout b: nodes ratio 0.681 | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:48` | rule layout=b nodes_ratio measured=0.6813 max=0.8 pass |
+| 331 | docs/design/store-format.md | Layout b: CPU ratio 0.825 | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:49` | rule layout=b cpu_ratio measured=0.8251 max=1.25 pass |
+| 332 | docs/design/store-format.md | Layout b: bytes ratio 0.912 | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:50` | rule layout=b bytes_ratio measured=0.912 max=1.1 pass |
+| 333 | docs/design/store-format.md | Layout b: 48,922,745 nodes at 1B | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:44` | nodes_1b layout=b l=4096 node_max=16384 nodes=48922745 |
+| 334 | docs/design/store-format.md | Layout c: nodes ratio 0.700 | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:52` | rule layout=c nodes_ratio measured=0.6997 max=0.8 pass |
+| 335 | docs/design/store-format.md | Layout c: CPU ratio 0.948 | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:53` | rule layout=c cpu_ratio measured=0.9475 max=1.25 pass |
+| 336 | docs/design/store-format.md | Layout c: bytes ratio 0.906 | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:54` | rule layout=c bytes_ratio measured=0.9059 max=1.1 pass |
+| 337 | docs/design/store-format.md | Layout c: 48,428,987 nodes at 1B | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:47` | nodes_1b layout=c l=4096 node_max=16384 nodes=48428987 |
+| 338 | docs/design/store-format.md | Layout a at the base config: 47,291,816 nodes at 1B | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:42` | nodes_1b layout=a l=4096 node_max=16384 nodes=47291816 |
+| 339 | docs/design/store-format.md | The refcount signal comes from the synthetic rows only (2 refcount keys per file) | `scripts/prolly-bench/README.md:387` | the synthetic rows, which carry 2 refcount keys per file. |
+| 340 | docs/design/store-format.md | The root record has 197 bytes | `crates/metadata/src/store.rs:85` | /// Total size in bytes (197 with 33-byte keys). |
+| 341 | docs/design/store-format.md | The root record offsets (ROOT_DIR_INO, NEXT_INO, the five maps, LOGICAL_BYTES) | `crates/metadata/src/store.rs:83` | pub const LOGICAL_BYTES: usize = REFCOUNTS + D; |
+| 342 | docs/design/store-format.md | The root record is one object of kind K_ROOT | `crates/metadata/src/kinds.rs:38` | pub const K_ROOT: u8 = 3; |
+| 343 | docs/design/store-format.md | The commit names its root record (tree) | `crates/metadata/src/kinds.rs:19` | a commit (`slicefs-commit-v1`), one object |
+| 344 | docs/design/store-format.md | At load each map field must start with the node magic | `crates/metadata/src/store.rs:2141` | if !node.starts_with(&prolly::NODE_MAGIC) { |
+| 345 | docs/design/store-format.md | A record of another size is refused | `crates/metadata/src/store.rs:3245` | assert!(matches!(&r, Err(MetaError::Corrupted(m)) if m.contains("expected 197 bytes, got 230"))); |
+| 346 | docs/design/store-format.md | A field that is not a tree root is refused (FLAT_MAPS_REFUSED, M19 at mount) | `crates/metadata/src/store.rs:2124` | pub const FLAT_MAPS_REFUSED: &str = "root record: the metadata maps are not prolly trees"; |
+| 347 | docs/design/store-format.md | The node magic is SPT1 | `crates/prolly/src/lib.rs:182` | pub const NODE_MAGIC: [u8; 4] = *b"SPT1"; |
+| 348 | docs/design/store-format.md | The node header: magic, rule version, level, entry count u32 LE | `crates/prolly/src/node.rs:3` | //! Header: `NODE_MAGIC` (4 bytes), rule version `u8` (`RULE_VERSION`), |
+| 349 | docs/design/store-format.md | The leaf entry: key length u16, value length u16, key, value | `crates/prolly/src/node.rs:5` | //! Leaf entry (level 0): klen `u16` LE, vlen `u16` LE, key, value. |
+| 350 | docs/design/store-format.md | The internal entry: key length, last key of the child, child ObjectId | `crates/prolly/src/node.rs:6` | //! Internal entry (level > 0): klen `u16` LE, key (the last key of the |
+| 351 | docs/design/store-format.md | A reader checks the magic | `crates/prolly/src/node.rs:156` | return Err(corrupt("wrong magic")); |
+| 352 | docs/design/store-format.md | A reader checks the rule version | `crates/prolly/src/node.rs:158` | if bytes[4] != RULE_VERSION { |
+| 353 | docs/design/store-format.md | Keys are strictly ascending | `crates/prolly/src/node.rs:186` | return Err(corrupt("keys not strictly ascending")); |
+| 354 | docs/design/store-format.md | A reader accepts nodes up to MAX_NODE_MAX | `crates/prolly/src/lib.rs:215` | pub const READ: Config = Config { node_max: MAX_NODE_MAX, ..Config::DEFAULT }; |
+| 355 | docs/design/store-format.md | An internal node never ends after its first entry | `crates/prolly/src/rule.rs:110` | // An internal node never ends after its first entry. |
+| 356 | docs/design/store-format.md | The forced cut is after NODE_MAX - MAX_ENTRY | `crates/prolly/src/rule.rs:115` | if self.size > cfg.force_at() { |
+| 357 | docs/design/store-format.md | force_at is node_max - max_entry | `crates/prolly/src/lib.rs:272` | self.node_max - self.max_entry |
+| 358 | docs/design/store-format.md | Below NODE_MIN the node does not end | `crates/prolly/src/rule.rs:118` | if self.size < cfg.node_min() { |
+| 359 | docs/design/store-format.md | Else the node ends iff h is below the threshold | `crates/prolly/src/rule.rs:125` | (hash as u64) < threshold(cfg, before, self.size) |
+| 360 | docs/design/store-format.md | The size counts the header | `crates/prolly/src/rule.rs:101` | Self { size: NODE_HEADER, count: 0 } |
+| 361 | docs/design/store-format.md | T = 2^32 - E(delta), delta in 128-bit integers | `crates/prolly/src/rule.rs:80` | (1u64 << 32) - exp_neg_fp(delta) |
+| 362 | docs/design/store-format.md | delta = ((after^4 - before^4) << 32) / L^4 | `crates/prolly/src/rule.rs:77` | let num = p4(after).saturating_sub(p4(before)) << 32; |
+| 363 | docs/design/store-format.md | From 23 on E is 0 | `crates/prolly/src/rule.rs:51` | if int >= EXP_INT.len() { |
+| 364 | docs/design/store-format.md | j is the top 10 bits of the fraction, r the low 22 bits | `crates/prolly/src/rule.rs:56` | let r = frac & ((1 << 22) - 1); |
+| 365 | docs/design/store-format.md | frac = F[j] - (((F[j] - F[j+1]) * r) >> 22) | `crates/prolly/src/rule.rs:59` | let f = lo - (((lo - hi) * r) >> 22); |
+| 366 | docs/design/store-format.md | E = (I[i] * frac) >> 32 in 128 bits | `crates/prolly/src/rule.rs:61` | ((EXP_INT[int] as u128 * f as u128) >> 32) as u64 |
+| 367 | docs/design/store-format.md | The table I has 23 values (i = 0 to 22), in `crates/prolly/src/rule_table.rs` | `crates/prolly/src/rule_table.rs:10` | pub(crate) const EXP_INT: [u64; 23] = [ |
+| 368 | docs/design/store-format.md | The table F has 1025 values (j = 0 to 1024) | `crates/prolly/src/rule_table.rs:17` | pub(crate) const EXP_FRAC: [u64; 1025] = [ |
+| 369 | docs/design/store-format.md | `scripts/prolly-table/gen_table.py` makes the tables; its check mode compares the file | `scripts/prolly-table/gen_table.py:55` | if len(argv) == 3 and argv[1] == "--check": |
+| 370 | docs/design/store-format.md | The script uses 60 decimal digits | `scripts/prolly-table/gen_table.py:18` | getcontext().prec = 60 |
+| 371 | docs/design/store-format.md | The BLAKE3 hash of the tables, pinned by golden_root | `crates/prolly/src/tests.rs:88` | "6a72017ef6d3d7daf2ea9385afe01ac20fd4bf85610a5179c9bc7384bcc369e4" |
+| 372 | docs/design/store-format.md | The test golden_root | `crates/prolly/src/tests.rs:75` | fn golden_root() { |
+| 373 | docs/design/store-format.md | The test fixed_point_matches_float checks the error | `crates/prolly/src/tests.rs:143` | fn fixed_point_matches_float() { |
+| 374 | docs/design/store-format.md | The boundary hash: BLAKE3 over the byte level + 1 and the key, first 4 bytes LE | `crates/prolly/src/rule.rs:20` | h.update(&[level.wrapping_add(1)]); |
+| 375 | docs/design/store-format.md | With a salt BLAKE3 runs in keyed mode | `crates/prolly/src/rule.rs:30` | let mut h = blake3::Hasher::new_keyed(salt); |
+| 376 | docs/design/store-format.md | WEIBULL_L is 8192 | `crates/prolly/src/lib.rs:178` | pub const WEIBULL_L: u64 = 8_192; |
+| 377 | docs/design/store-format.md | WEIBULL_K is 4; the code writes s * s * s * s | `crates/prolly/src/lib.rs:180` | pub const WEIBULL_K: u32 = 4; |
+| 378 | docs/design/store-format.md | The fourth power in the code | `crates/prolly/src/rule.rs:75` | s * s * s * s |
+| 379 | docs/design/store-format.md | NODE_MAX is 16384 | `crates/prolly/src/lib.rs:172` | pub const NODE_MAX: usize = 16_384; |
+| 380 | docs/design/store-format.md | NODE_MIN is 512 | `crates/prolly/src/lib.rs:170` | pub const NODE_MIN: usize = 512; |
+| 381 | docs/design/store-format.md | MAX_ENTRY is 2048 | `crates/prolly/src/lib.rs:174` | pub const MAX_ENTRY: usize = 2_048; |
+| 382 | docs/design/store-format.md | MAX_KEY is 1024 | `crates/prolly/src/lib.rs:176` | pub const MAX_KEY: usize = 1_024; |
+| 383 | docs/design/store-format.md | NODE_HEADER is 10 | `crates/prolly/src/lib.rs:168` | pub const NODE_HEADER: usize = 10; |
+| 384 | docs/design/store-format.md | MAX_NODE_MAX is 32768 | `crates/prolly/src/lib.rs:186` | pub const MAX_NODE_MAX: usize = 32_768; |
+| 385 | docs/design/store-format.md | RULE_VERSION is 1 | `crates/prolly/src/lib.rs:166` | pub const RULE_VERSION: u8 = 1; |
+| 386 | docs/design/store-format.md | The config 8192/16384 has 23,479,915 nodes at 1B | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:65` | nodes_1b layout=a l=8192 node_max=16384 nodes=23479915 |
+| 387 | docs/design/store-format.md | The config 8192/32768 has 23,479,815 nodes at 1B | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:74` | nodes_1b layout=a l=8192 node_max=32768 nodes=23479815 |
+| 388 | docs/design/store-format.md | The base config has 0.00000 forced cuts | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:75` | rule config l=4096 node_max=16384 forced_share=0.00000 max=0.00500 pass |
+| 389 | docs/design/store-format.md | 8192/16384: forced 0.00011 | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:76` | rule config l=8192 node_max=16384 forced_share=0.00011 max=0.00500 pass |
+| 390 | docs/design/store-format.md | 8192/16384: nodes ratio 0.4965 (at most 0.65) | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:77` | rule config l=8192 node_max=16384 n1b_ratio measured=0.4965 max=0.65 pass |
+| 391 | docs/design/store-format.md | 8192/16384: bytes ratio 1.683 (at most 2.5) | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:78` | rule config l=8192 node_max=16384 bytes_ratio measured=1.683 max=2.5 pass |
+| 392 | docs/design/store-format.md | 8192/16384: CPU ratio 1.639 (at most 2) | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:79` | rule config l=8192 node_max=16384 cpu_ratio measured=1.639 max=2 pass |
+| 393 | docs/design/store-format.md | 8192/32768: forced 0.00000 | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:80` | rule config l=8192 node_max=32768 forced_share=0.00000 max=0.00500 pass |
+| 394 | docs/design/store-format.md | 8192/32768: nodes ratio 0.4965 | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:81` | rule config l=8192 node_max=32768 n1b_ratio measured=0.4965 max=0.65 pass |
+| 395 | docs/design/store-format.md | 8192/32768: bytes ratio 1.683 | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:82` | rule config l=8192 node_max=32768 bytes_ratio measured=1.683 max=2.5 pass |
+| 396 | docs/design/store-format.md | 8192/32768: CPU ratio 1.610 | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:83` | rule config l=8192 node_max=32768 cpu_ratio measured=1.61 max=2 pass |
+| 397 | docs/design/store-format.md | The salt is the key of keyed BLAKE3; the default is no salt | `crates/slicefs/src/content.rs:99` | /// `--boundary-salt` of `seed`: the per-store key of the boundary hash of |
+| 398 | docs/design/store-format.md | A reader needs no salt (boundary-salt is ro_compat) | `crates/slicefs/src/header.rs:72` | /// metadata trees (reading does not use the salt), but must not write them, |
+| 399 | docs/design/store-format.md | slicefs rehash keeps the salt of the source in the copy | `crates/slicefs/src/rehash.rs:23` | //! The new store keeps the node ID and the boundary salt of the source: the |
+| 400 | docs/design/store-format.md | Scale: inode_data at 1B | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:60` | map=inode entries_1b=1000000000 depth=5 levels=6048100/40600/273/2/1 nodes=6088976 |
+| 401 | docs/design/store-format.md | Scale: dir_data at 1B | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:61` | map=dir entries_1b=100036700 depth=4 levels=604900/4400/33/1 nodes=609334 |
+| 402 | docs/design/store-format.md | Scale: manifest_data at 1B | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:62` | map=manifest entries_1b=899963300 depth=5 levels=5448000/37600/260/2/1 nodes=5485863 |
+| 403 | docs/design/store-format.md | Scale: xattr_data at 1B | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:63` | map=xattr entries_1b=49818700 depth=4 levels=302300/2100/15/1 nodes=304416 |
+| 404 | docs/design/store-format.md | Scale: refcounts at 1B | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:64` | map=refcounts entries_1b=1799926600 depth=5 levels=10880200/110000/1113/12/1 nodes=10991326 |
+| 405 | docs/design/store-format.md | One change at 10,000,000 files touches 52 nodes | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:57` | n=10000000 layout=a l=8192 node_max=16384 pattern=one k=1 commits=10 nodes=52 |
+| 406 | docs/design/store-format.md | At the base config one change touches 63 nodes | `.planning/milestones/v2.3-phases/25-prolly-format-and-layout/runs/layout/decision.txt:5` | n=10000000 layout=a l=4096 node_max=16384 pattern=one k=1 commits=10 nodes=63 |
+| 407 | docs/design/store-format.md | The maps go through `crates/metadata/src/pmap.rs` with an overlay in RAM | `crates/metadata/src/pmap.rs:1` | //! A metadata map as a prolly tree (`prolly`) with an overlay of the |
+| 408 | docs/design/store-format.md | The node cache cap is `--meta-cache-size`, default 64 MiB | `crates/metadata/src/store_io.rs:211` | pub const NODE_CACHE_BYTES: usize = 64 << 20; |
+| 409 | docs/design/store-format.md | `--meta-cache-size` is the byte cap of the node cache | `crates/slicefs/src/mount.rs:608` | /// `--meta-cache-size`: the byte cap of the metadata node cache (`None`: |
+| 410 | docs/design/store-format.md | A key is an ObjectKey of 33 bytes (KEY_BYTES): hash tag then 32-byte digest | `crates/slicefs-traits/src/key.rs:17` | pub struct ObjectKey(pub [u8; KEY_BYTES]); |
+| 411 | docs/design/store-format.md | A branch is an engine branch, a tag an engine tag; pin/<uuid> and tmp/<uuid> | `crates/metadata/src/names.rs:4` | //! A pin is an engine tag named `pin/<uuid>`, and a temporary branch is an |
+| 412 | docs/design/store-format.md | sys/ is for the store itself | `crates/metadata/src/names.rs:6` | //! are reserved ([`check_user_name`]); `sys/` is for the store itself (the |
+| 413 | docs/design/store-format.md | The properties of a ref are in the note of its engine commit | `crates/metadata/src/names.rs:11` | //! The properties of a ref are written once, when the ref is made, in the |
+| 414 | docs/design/store-format.md | The root of each engine commit of a branch, tag or pin is one commit object | `crates/metadata/src/names.rs:19` | //! The root of each engine commit of a branch, tag or pin is one |
+| 415 | docs/design/store-format.md | The code is `crates/metadata/src/commit.rs` (`Commit::encode`) | `crates/metadata/src/commit.rs:97` | pub fn encode(&self) -> Vec<u8> { |
+| 416 | docs/design/store-format.md | `Commit::decode` parses the bytes | `crates/metadata/src/commit.rs:121` | pub fn decode(bytes: &[u8]) -> Result<Commit, CommitError> { |
+| 417 | docs/design/store-format.md | COMMIT_PREFIX is slicefs-commit-v1 and a zero byte (18 bytes) | `crates/metadata/src/commit.rs:32` | pub const COMMIT_PREFIX: &[u8; 18] = b"slicefs-commit-v1\0"; |
+| 418 | docs/design/store-format.md | COMMIT_VERSION is 1 | `crates/metadata/src/commit.rs:35` | pub const COMMIT_VERSION: u8 = 1; |
+| 419 | docs/design/store-format.md | The parent count is one byte, at most 255 | `crates/metadata/src/commit.rs:105` | out.push(self.parents.len() as u8); |
+| 420 | docs/design/store-format.md | The time is u64 Unix seconds, then the 16-byte node, then the u32 message length | `crates/metadata/src/commit.rs:111` | out.extend_from_slice(&(msg.len() as u32).to_le_bytes()); |
+| 421 | docs/design/store-format.md | A commit with no parent and no message has 81 bytes | `crates/metadata/src/commit.rs:41` | const FIXED: usize = COMMIT_PREFIX.len() + 1 + KEY_BYTES + 1 + 8 + 16 + 4; |
+| 422 | docs/design/store-format.md | MAX_MESSAGE is 64 KiB | `crates/metadata/src/commit.rs:38` | pub const MAX_MESSAGE: usize = 64 * 1024; |
+| 423 | docs/design/store-format.md | MAX_COMMIT_BYTES: 255 parents and the largest message | `crates/metadata/src/commit.rs:45` | pub const MAX_COMMIT_BYTES: usize = FIXED + u8::MAX as usize * KEY_BYTES + MAX_MESSAGE; |
+| 424 | docs/design/store-format.md | An empty message is written as length 0 | `crates/metadata/src/commit.rs:94` | /// The canonical bytes of this commit. An empty message is written as |
+| 425 | docs/design/store-format.md | The decoder refuses a wrong prefix | `crates/metadata/src/commit.rs:124` | return Err(CommitError::Bad("wrong prefix".into())); |
+| 426 | docs/design/store-format.md | The decoder refuses a message that is not UTF-8 | `crates/metadata/src/commit.rs:145` | CommitError::Bad("message is not UTF-8".into()) |
+| 427 | docs/design/store-format.md | The decoder refuses trailing bytes | `crates/metadata/src/commit.rs:149` | return Err(CommitError::Bad("trailing bytes".into())); |
+| 428 | docs/design/store-format.md | The decoder checks each length before a read | `crates/metadata/src/commit.rs:168` | return Err(CommitError::Bad("cut short".into())); |
+| 429 | docs/design/store-format.md | write_commit stores one object of kind K_COMMIT | `crates/metadata/src/commit.rs:180` | w.put_kind(crate::kinds::K_COMMIT, &c.encode()) |
+| 430 | docs/design/store-format.md | The engine links the tree and not the parents | `crates/metadata/src/commit.rs:177` | /// links the tree of the commit (a root record that is in the store) and not |
+| 431 | docs/design/store-format.md | Parents are weak links that GC never follows | `crates/metadata/src/commit.rs:47` | /// A commit. `tree` is a strong link (GC keeps it); `parents` are weak |
+| 432 | docs/design/store-format.md | read_commit reads the object whole and refuses one over MAX_COMMIT_BYTES | `crates/metadata/src/commit.rs:190` | if bytes.len() > MAX_COMMIT_BYTES { |
+| 433 | docs/design/store-format.md | The prefix keeps commit bytes apart from other kinds | `crates/metadata/src/commit.rs:23` | //! The prefix separates commit bytes from every other object kind: a node |
+| 434 | docs/design/store-format.md | The note of a ref has its own version (NOTE_VERSION) | `crates/metadata/src/names.rs:250` | pub const NOTE_VERSION: u8 = 1; |
+| 435 | docs/design/store-format.md | A store of another format number is refused | `crates/slicefs/src/header.rs:653` | /// number is parsed (the free text is not compared). A number below or |
+| 436 | docs/design/store-format.md | Every format 10 header has the incompat flag engine | `crates/slicefs/src/header.rs:87` | /// files of older formats. Every format 10 header has it; an older build must |
 
 ## af:plain
 

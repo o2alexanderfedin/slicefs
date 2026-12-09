@@ -569,14 +569,13 @@ With `--json`, the same data is in five fields:
   in bytes.
 - `access`: `read-write` or `read-only`.
 
-## Metadata maps (store format 9)
+## Metadata maps
 
-This section is the normative definition of the metadata maps of store
-format 9 (the maps have not changed since format 8): the layout, the node format, the boundary rule and its constants.
-The code is `crates/prolly`. The numbers below come from the run of plan
-25-07: `.planning/phases/25-prolly-format-and-layout/runs/layout/decision.txt`
-and the CSV files in the same folder. The last line of that file is
-`verdict layout=a l=8192 node_max=16384`.
+This section is the normative definition of the metadata maps of the store:
+the layout, the node format, the boundary rule and its constants. The code
+is `crates/prolly`. The numbers of the choices below come from runs of
+`scripts/prolly-bench/layout.sh`, with the rules in
+`scripts/prolly-bench/decide.py`.
 
 ### Design target
 
@@ -595,8 +594,8 @@ The layout is **a: five maps, five prolly trees.** The maps are
 `inode_data`, `dir_data`, `manifest_data`, `xattr_data` and `refcounts`.
 Each map key of the root record points to the root of its own tree.
 
-Key grammar and value encodings of layout a (`||` joins bytes; the code
-is `crates/metadata/src/inode.rs`, `dirent.rs`, `xattr.rs` and `store.rs`):
+Key grammar and value encodings (`||` joins bytes; the code is
+`crates/metadata/src/inode.rs`, `dirent.rs`, `xattr.rs` and `store.rs`):
 
 | Map | Key | Value |
 | --- | --- | --- |
@@ -641,8 +640,7 @@ when the name was linked). A value of another length is corrupt.
   are entries of every directory, so an empty directory has two entries.
   "Is a directory" is one read of `ino || "."`.
 - A hard link is one more entry: another name with the same child `ino`.
-- Readdir is a range scan of the directory prefix, in name byte order (the
-  flat maps of format 7 listed in name hash order).
+- Readdir is a range scan of the directory prefix, in name byte order.
 - The names of a directory decide where the node boundaries of its range
   fall, so a user who picks the names of one directory can move them. The
   cost is bounded by `NODE_MAX` and the forced cuts; the boundary salt
@@ -660,29 +658,25 @@ value is a tag byte, then:
 
 The tag depends only on the name and value lengths, so equal xattrs give
 equal trees. listxattr is a range scan of the inode prefix, in name byte
-order. A spilled value is metadata: the GC mark reaches it through the
+order. A spilled value is metadata: the collector reaches it through the
 xattr tree, and it has no `refcounts` row.
 
-The decision came from three layouts, tested on the same edit scripts:
+The choice came from three layouts, tested on the same edit scripts:
 
 - **a:** five trees, as above.
 - **b:** one namespace tree, keys `0x01 || ino || kind` (kind 0 inode, 1 dir,
   2 manifest, 3 xattr) and `0x02 || content key` for refcounts.
 - **c:** the same namespace tree, but the refcounts in their own tree.
 
-Directory entries are stored by name (owner decision of Phase 26, issue
-#215): one entry per name, in place of one list object per directory. The
-longest key is 263 bytes, below `MAX_KEY` (1,024).
+Directory entries are stored by name (issue #215): one entry per name, in
+place of one list object per directory. The longest key is 263 bytes, below
+`MAX_KEY` (1,024). Refcounts are a prolly map like the others.
 
-Refcounts are a prolly map like the others (D-04). Issue #165 may remove the
-map later.
-
-The rules were fixed before the run (`prereg.txt`, `decide.py`) and the run
-did not change them. Rows: the Boost trees 1_84_0 and 1_85_0, and synthetic trees of
-1,000,000 and 10,000,000 files; 10 commits per row, one process per row, in
-Docker on disk-backed storage (`scripts/prolly-bench/layout.sh`; the rules are
-in `scripts/prolly-bench/decide.py`). Layout b and c were measured against a
-at the Dolt config (L 4,096, NODE_MAX 16,384):
+The rules were fixed before the run, and the run did not change them. Rows:
+two real source trees, and synthetic trees of 1,000,000 and 10,000,000
+files; 10 commits per row, one process per row, on disk-backed storage.
+Layout b and c were measured against a at the base config (L 4,096,
+`NODE_MAX` 16,384):
 
 | Rule | Limit | Layout b | Layout c |
 | --- | --- | --- | --- |
@@ -694,21 +688,18 @@ at the Dolt config (L 4,096, NODE_MAX 16,384):
 Neither b nor c qualified, so the layout is a. b and c touch about 30% fewer
 nodes for a small commit, but at 1,000,000,000 inodes they need 3.4% (b) and
 2.4% (c) more nodes than five separate trees. The rule says "not more", and
-the rule decided.
+the rule decided. The refcount signal comes from the synthetic rows only (2
+refcount keys per file). The CPU columns are noisy: the host had a high load
+during the run. They only guard; the node and byte counts decided.
 
-Two limits of the data. The Boost refcounts are empty, because the product
-writes no refcounts today. So the refcount signal, and the comparison of b
-against c, come from the synthetic rows only (2 refcount keys per file). The
-CPU columns are noisy: the host had a high load during the run. They only
-guard; the node and byte counts decided.
-
-Effect on the GC mark: one walk per tree, five walks in all. Each tree has one
-value type, so there is no dispatch on a kind byte. Memory stays one path of
-nodes per tree.
+Effect on the collector: one walk per tree, five walks in all. Each tree has
+one value type, so there is no dispatch on a kind byte. Memory stays one
+path of nodes per tree.
 
 ### Root record
 
-The root record of this build has 197 bytes (little endian, fixed width):
+The root record has 197 bytes (little endian, fixed width). It is one object
+of kind `K_ROOT`; the tree field of a commit object names it.
 
 | Offset | Bytes | Field |
 | --- | --- | --- |
@@ -722,20 +713,15 @@ The root record of this build has 197 bytes (little endian, fixed width):
 | 181 | 8 | `LOGICAL_BYTES` |
 | 189 | 8 | `INODE_COUNT` |
 
-There is one inode map. The duplicate `inode_map` of earlier builds is gone
-(D-06); `NEXT_INO` stays in the record. Each of the five 33-byte fields is the
-`ObjectId` of the root node of its prolly tree. The empty tree is the empty
-leaf, so every field always has a root. (Layout b would have had 65 bytes and
-layout c 98 bytes.)
+Each of the five 33-byte fields is the `ObjectId` of the root node of its
+prolly tree. The empty tree is the empty leaf, so every field always has a
+root. (Layout b would have had 65 bytes and layout c 98 bytes.)
 
 At load, the root object of each of the five fields must start with the
 node magic `SPT1` (one read per field). A record of another size, or a field
-that is not a tree root, is refused. A store of an interim build (format 8
-before the release of prolly maps) had flat maps in these fields. Its
-header has format 8, so every command refuses it at the header (M2)
-before the root record loads. A mount of a format 9 header whose root
-record has flat maps is refused with M19. Both write
-nothing to its segments or packs. There is no read path for flat maps.
+that is not a tree root, is refused. A mount of a store whose fields are not
+tree roots (a development build wrote flat maps) is refused with M19, and
+nothing in the store changes. There is no read path for flat maps.
 
 ### Node format
 
@@ -761,8 +747,8 @@ child `u64` LE.
 Keys are strictly ascending in every node. A reader checks:
 
 - the magic, and the rule version (a node of another version is refused);
-- the node size, up to 32,768 bytes (`MAX_NODE_MAX`); a writer of this
-  format makes nodes up to `NODE_MAX` (16,384 bytes);
+- the node size, up to 32,768 bytes (`MAX_NODE_MAX`); a writer makes nodes
+  up to `NODE_MAX` (16,384 bytes);
 - the key and entry limits (`MAX_KEY`, `MAX_ENTRY`) and the order of the keys;
 - the count of entries against the bytes of the node (no bytes left over,
   an internal node has at least one entry);
@@ -773,9 +759,9 @@ A node that fails a check is damaged data, never a panic.
 
 ### Boundary rule
 
-The rule decides where a node ends. It is the size-aware key splitter of Dolt
-with a Weibull CDF of shape 4, in integer math only. The same input gives the
-same cut points on every platform.
+The rule decides where a node ends. It is a size-aware key splitter with a
+Weibull CDF of shape 4, in integer math only. The same input gives the same
+cut points on every platform.
 
 After an entry that grows a node in progress from `before` to `after` bytes
 (the node size counts the header), in this order:
@@ -802,15 +788,14 @@ The tables are `I[i] = round(2^32 * e^-i)` for i = 0 to 22 and
 `F[j] = round(2^32 * e^(-j/1024))` for j = 0 to 1024 (rounded half up). They
 are in `crates/prolly/src/rule_table.rs`. The script
 `scripts/prolly-table/gen_table.py` makes them with 60 decimal digits, and
-`gen_table.py --check` compares the file with its output. The BLAKE3 hash of
-the table bytes (`I` then `F`, each value as `u64` little endian) is
+its check mode compares the file with its output. The BLAKE3 hash of the
+table bytes (`I` then `F`, each value as `u64` little endian) is
 `6a72017ef6d3d7daf2ea9385afe01ac20fd4bf85610a5179c9bc7384bcc369e4`. The test
 `golden_root` pins this hash.
 
-The error of `T` against the real formula `1 - e^-((after^4 - before^4) /
-L^4)` is at most 2^-22 (about 2.4e-7); the test `fixed_point_matches_float`
-checks it. The measured maximum is 1.2e-7. In 1,000,000 random cut decisions
-the integer rule and the float rule differ in none.
+The error of `T` against the real formula
+`1 - e^-((after^4 - before^4) / L^4)` is at most 2^-22 (about 2.4e-7); the
+test `fixed_point_matches_float` checks it.
 
 The boundary hash is the first 4 bytes, little endian, of BLAKE3 over the byte
 `level + 1` and then the key. The level byte makes every level cut on its own
@@ -827,7 +812,7 @@ version.
 | Constant | Value |
 | --- | --- |
 | `WEIBULL_L` (L) | 8,192 |
-| `WEIBULL_K` | 4 (the code writes `x*x*x*x`) |
+| `WEIBULL_K` | 4 (the code writes `s * s * s * s`) |
 | `NODE_MAX` | 16,384 bytes |
 | `NODE_MIN` | 512 bytes |
 | `MAX_ENTRY` | 2,048 bytes |
@@ -836,41 +821,38 @@ version.
 | `MAX_NODE_MAX` (largest node a reader accepts) | 32,768 bytes |
 | `RULE_VERSION` | 1 |
 
-The mean node is about 0.906 x L, about 7.4 KB. The forced cut is at
-`NODE_MAX - MAX_ENTRY` = 14,336 bytes.
+The forced cut is at `NODE_MAX - MAX_ENTRY` = 14,336 bytes.
 
-Why L and `NODE_MAX` were chosen. Each node is one object in the chunk index,
-and the index keeps the full ID of each object. So the number of nodes at
-1,000,000,000 inodes is a real cost. The rule of plan 25-07 compared three
-configs on the layout a trees:
+Why L and `NODE_MAX` were chosen. Each node is one object of the store, so
+the number of nodes at 1,000,000,000 inodes is a real cost. The rule
+compared three configs on the layout a trees:
 
-| Config (L / NODE_MAX) | Nodes at 1B | Ratio to Dolt | Bytes written, mean of 3 rows | Ratio | CPU, mean of 3 rows | Ratio | Forced cuts / nodes |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 4,096 / 16,384 (Dolt) | 47,291,816 | 1 | 1.27 MB | 1 | 41.5 ms | 1 | 0.00000 |
-| 8,192 / 16,384 | 23,479,915 | 0.4965 | 2.14 MB | 1.683 | 68.0 ms | 1.639 | 0.00011 |
-| 8,192 / 32,768 | 23,479,815 | 0.4965 | 2.14 MB | 1.683 | 66.8 ms | 1.610 | 0.00000 |
+| Config (L / NODE_MAX) | Nodes at 1B | Ratio to base | Bytes written, ratio | CPU, ratio | Forced cuts / nodes |
+| --- | --- | --- | --- | --- | --- |
+| 4,096 / 16,384 (base) | 47,291,816 | 1 | 1 | 1 | 0.00000 |
+| 8,192 / 16,384 | 23,479,915 | 0.4965 | 1.683 | 1.639 | 0.00011 |
+| 8,192 / 32,768 | 23,479,815 | 0.4965 | 1.683 | 1.610 | 0.00000 |
 
-A config replaces Dolt if its forced cuts are at most 0.5% of the nodes, its
-nodes at 1B are at most 0.65 of Dolt's, its bytes at most 2.5 times and its CPU
-at most 2.0 times. Both 8,192 configs qualify. Their node counts differ by 100
-nodes, so the smaller `NODE_MAX` wins: 16,384. The price is about 68% more
-bytes and about 64% more CPU for a small commit (an absolute 2.14 MB and 68
-ms); the gain is half the nodes.
+A config replaces the base if its forced cuts are at most 0.5% of the nodes,
+its nodes at 1B are at most 0.65 of the base, its bytes at most 2.5 times and
+its CPU at most 2.0 times. Both 8,192 configs qualify. Their node counts
+differ by 100 nodes, so the smaller `NODE_MAX` wins: 16,384. The price is
+about 68% more bytes and about 64% more CPU for a small commit; the gain is
+half the nodes.
 
-`NODE_MIN` is the Dolt value. `MAX_ENTRY`, `MAX_KEY` and the forced cut at
-`NODE_MAX - MAX_ENTRY` are SliceFS limits: Dolt cuts after the entry that
-passes its maximum, and SliceFS never lets a node pass `NODE_MAX`. A key with
-a name suffix (263 bytes) fits under `MAX_KEY`, and an internal entry of the
-longest key is below `MAX_ENTRY`.
+`NODE_MIN` is the value of the base config. `MAX_ENTRY`, `MAX_KEY` and the
+forced cut at `NODE_MAX - MAX_ENTRY` are SliceFS limits: SliceFS never lets a
+node pass `NODE_MAX`. A key with a name suffix (263 bytes) fits under
+`MAX_KEY`, and an internal entry of the longest key is below `MAX_ENTRY`.
 
 The constants decide every node ID. After the format freeze, a change is a new
-rule version and a copy migration of every store.
+rule version and a copy of every store.
 
 ### Boundary salt
 
 A store may have a boundary salt: the header line `boundary-salt` and the
-ro_compat flag of the same name (see "Header file" and "Flag list"). The salt
-is the key of keyed BLAKE3 in the boundary hash. It enters nothing else:
+ro_compat flag of the same name (see "Header object" and "Flag list"). The
+salt is the key of keyed BLAKE3 in the boundary hash. It enters nothing else:
 stored keys do not change.
 
 - The default is no salt. Then the same metadata gives the same node IDs in
@@ -878,29 +860,27 @@ stored keys do not change.
 - A reader needs no salt, because it follows the keys of the nodes and does
   not cut. A writer must use the salt of the store, so a build that does not
   know the flag must not write (the flag is ro_compat).
-- The salt of a store is fixed when the store is made. A rebuild with
-  another salt is a later command (D-11).
+- The salt of a store is fixed when the store is made. `slicefs rehash`
+  keeps the salt of the source in the copy.
 
 Accepted risk. In an unsalted store, a user who can pick names or keys can
 search for keys with a low boundary hash (grinding) and make many nodes of
 about `NODE_MIN` bytes, so the tree has more nodes than it should. The harm
 has a bound: no node is above `NODE_MAX`, no node is below `NODE_MIN` except
-the last of a level, and the tree never breaks. The salt stops a search made ahead
-of time for all stores. It does not stop a user who can read the `FORMAT` file
+the last of a level, and the tree never breaks. The salt stops a search made
+ahead of time for all stores. It does not stop a user who can read the header
 of the store.
 
 ### Scale at 1,000,000,000 inodes
 
-Method (D-05). A 10,000,000-file base tree of each map was built and measured.
-For each tree: entries per leaf `e` = entries / leaves, and fanout `f` =
-leaves / nodes of level 1. The entries are scaled to 1,000,000,000 inodes, the
-leaves are `ceil(entries / e)`, and each level above is `ceil(previous / f)`
-until one node is left. The nodes are the sum of the levels, and the depth is
-the number of levels. No tree of 100,000,000 or 1,000,000,000 entries was
-built.
+Method. A 10,000,000-file base tree of each map was built and measured. For
+each tree: entries per leaf `e` = entries / leaves, and fanout `f` = leaves /
+nodes of level 1. The entries are scaled to 1,000,000,000 inodes, the leaves
+are `ceil(entries / e)`, and each level above is `ceil(previous / f)` until
+one node is left. The nodes are the sum of the levels, and the depth is the
+number of levels. No tree of 100,000,000 or 1,000,000,000 entries was built.
 
-Result for layout a at L 8,192 and `NODE_MAX` 16,384 (the `extrapolation`
-lines of `decision.txt`):
+Result for layout a at L 8,192 and `NODE_MAX` 16,384:
 
 | Map | Entries | Depth | Levels, leaves to root | Nodes |
 | --- | --- | --- | --- | --- |
@@ -912,16 +892,15 @@ lines of `decision.txt`):
 | Total | | | | 23,479,915 |
 
 The entry counts follow the mix of the synthetic base tree (2 refcount keys
-per file). The table was measured with the key grammar of Phase 25 (one
-`dir_data` entry per directory, 33-byte values); with the final grammar
-above (one entry per name, inline inode records) the node counts differ.
-They were not measured again. The refcount line is from synthetic data
-only. At the Dolt config the same method gives 47,291,816 nodes.
+per file). The table was measured with an earlier key grammar (one
+`dir_data` entry per directory, 33-byte values); with the grammar above (one
+entry per name, inline inode records) the node counts differ. They were not
+measured again. At the base config the same method gives 47,291,816 nodes.
 
 One change at 10,000,000 files touches 52 nodes (median of 10 commits, nodes
-read and written; Dolt config: 63).
+read and written; base config: 63).
 
-### This build and the prolly maps
+### The maps in this build
 
 This build keeps the five maps in the prolly trees of this section
 (`crates/prolly`, used through `crates/metadata/src/pmap.rs`) in the commit,
@@ -930,20 +909,22 @@ in RAM until a flush or a commit applies them to the tree; reads go through
 a node cache with a byte cap (`--meta-cache-size`, default 64 MiB). The
 protocol is in [Metadata maps](metadata-maps.md).
 
-An interim build before it wrote format 8 with flat maps. No release had
-that form. This build refuses it at the header (M2), because its format
-number is 8.
+## Commits and refs
 
-## Commits and refs (store format 9)
+All integers are little endian. A key is an `ObjectKey` of 33 bytes
+(`KEY_BYTES`): the hash tag, then the 32-byte digest.
 
-This section gives the bytes of the commit object, of the ref registry and of
-the `RootUpdate` record, and the files of the refs in the store. The design is
-in [registry.md](registry.md). All integers are little endian. A key is an
-`ObjectKey` of 33 bytes (`KEY_BYTES`): the hash tag, then the 32-byte digest.
+The refs are engine names. A branch is an engine branch and a tag is an
+engine tag; a pin is the tag `pin/<uuid>`, and a temporary branch is the
+branch `tmp/<uuid>`. The prefix `sys/` is for the store itself (the tags
+`sys/format` and `sys/rehash-done`). The properties of a ref are in the note
+of its engine commit. [refs.md](refs.md) gives the names, the note and the
+records.
 
 ### Commit object
 
-The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
+The root of each engine commit of a branch, a tag or a pin is one commit
+object. The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
 `Commit::decode`). `n` is the parent count and `m` is the message length.
 
 | Offset | Bytes | Field |
@@ -954,7 +935,7 @@ The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
 | 52 | 1 | parent count `n`, 0 to 255 |
 | 53 | 33 × `n` | the parent commit keys |
 | 53 + 33`n` | 8 | time, `u64`, Unix seconds |
-| 61 + 33`n` | 16 | node ID of the store that made the commit (the `node` line of `FORMAT`) |
+| 61 + 33`n` | 16 | node ID of the store that made the commit (the `node` line of the header) |
 | 77 + 33`n` | 4 | message length `m`, `u32`; 0 is no message |
 | 81 + 33`n` | `m` | message, UTF-8 |
 
@@ -966,172 +947,27 @@ The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
   message that is not UTF-8, bytes after the message, and an input that is
   too short. It reads no length before it checks it against the bytes that
   are left.
-- `write_commit` stores the bytes as a value, as file content is stored: a
-  manifest node and the chunks that it names. The commit key is the key of
-  the manifest node. `read_commit` refuses a value over `MAX_COMMIT_BYTES`
-  from its length, before it reads the bytes.
+- `write_commit` stores the bytes as one object of kind `K_COMMIT`. The
+  engine links the tree of the commit (a strong link) and not its parents
+  (weak links: the collector never follows them). `read_commit` reads the
+  object whole and refuses an object over `MAX_COMMIT_BYTES`.
 - The prefix keeps commit bytes apart from every other object kind: a node of
   another kind never decodes as a commit.
-
-### Registry entry
-
-One ref. The code is `crates/metadata/src/registry.rs` (`RefEntry::encode`,
-`RefEntry::decode`). `p` is 33 when flag bit 0 is set, else 0.
-
-| Offset | Bytes | Field |
-| --- | --- | --- |
-| 0 | 16 | ref ID (`RefId`, a UUIDv7) |
-| 16 | 1 | kind: 0 branch, 1 tag, 2 pin, 3 temp (`RefKind`) |
-| 17 | 1 | flags: bit 0 set when a parent follows; the other bits must be 0 |
-| 18 | 33 | target: the key of a commit object |
-| 51 | 8 | `created_at`, `u64`, Unix seconds |
-| 59 | `p` | parent: the commit that the ref was made from, only when bit 0 is set |
-| 59 + `p` | 2 | property count, `u16`, at most 64 (`MAX_PROPS`) |
-| 61 + `p` | | the properties, sorted by key; each key is larger than the key before it |
-
-Each property is: key length (1 byte, 1 to 64, `MAX_PROP_KEY`), the key
-(UTF-8), value length (`u16`, 0 to 1,024, `MAX_PROP_VALUE`), the value
-(UTF-8).
-
-- An entry with no parent and no property has 61 bytes (`MIN_ENTRY`).
-- The decoder gives an error for an unknown kind, an unknown flag bit, a
-  property count over 64, a key or value length out of its range, text that
-  is not UTF-8, a key that is not larger than the key before it, bytes after
-  the last property, and an input that is too short.
-- SliceFS uses three property keys. `name` is the name of the ref. Two keys
-  are reserved: `default` (`PROP_DEFAULT`) marks the default branch: its value must be `1`,
-  and only a branch can have it. `expires` (`PROP_EXPIRES`) is the end time
-  of the ref, in decimal Unix seconds. A write of an `expires` value that is
-  not decimal digits is refused (`RefEntry::validate`). The decoder accepts
-  such a value, and the ref then has no end time.
-
-### Registry checkpoint
-
-The whole registry. It is the registry field of each `RootUpdate` record.
-The code is `Registry::encode_checkpoint` and `Registry::decode_checkpoint`
-in `crates/metadata/src/registry.rs`.
-
-| Offset | Bytes | Field |
-| --- | --- | --- |
-| 0 | 1 | version, 2 (`CHECKPOINT_VERSION`) |
-| 1 | 8 | high-water time, `u64`, Unix seconds |
-| 9 | 4 | ref count, `u32` |
-| 13 | | for each ref, sorted by ID from low to high: entry length (`u32`), then the entry |
-
-- A registry with no refs gives 13 bytes. A tag with a 2-byte name and no
-  parent adds 74 bytes: 4 for the length and 70 for the entry.
-- The decoder refuses a version that is not 2 (also the version 1 of older
-  builds), a ref count that the bytes left cannot hold (each ref needs at
-  least 4 + 61 bytes), an ID that is not larger than the ID before it, more
-  than one entry with the `default` property, a bad entry, and bytes after
-  the last entry.
-- The decoder does not check the two caps. A write checks them: a new ref
-  is refused when the registry holds 16,384 refs (`MAX_REFS`), and a change
-  is refused when the checkpoint would be over 32 MiB
-  (`MAX_CHECKPOINT_BYTES`, 33,554,432 bytes). The checks are in
-  `put_checks` and `update_ref` of `crates/metadata/src/store.rs`.
-
-### RootUpdate record
-
-The payload of a segment record of type 0x02 (`RootState`, version 2). The
-code is `RootState::encode` and `RootState::decode` in
-`crates/metadata/src/segment/mod.rs`.
-
-| Offset | Bytes | Field |
-| --- | --- | --- |
-| 0 | 1 | version, 2 (`ROOT_STATE_VERSION`) |
-| 1 | 16 | owner: the ID of the ref that owns the head; all zero bytes for no ref (`RefId::NIL`) |
-| 17 | 33 | head commit key |
-| 50 | 33 | tree root key: the root record of the head commit |
-| 83 | 4 | registry length `r`, `u32` |
-| 87 | `r` | the registry checkpoint |
-
-- The fixed part has 87 bytes (`ROOT_STATE_HEAD`). The decoder refuses a
-  version that is not 2, a payload shorter than 87 bytes, and a length `r`
-  that is not equal to the bytes after offset 87.
-- The record frame is the frame of every segment record (`frame_record`):
-  type (1 byte), payload length (`u32`), sequence number (`u64`), payload,
-  CRC32C (`u32`) over the bytes before it. The reader takes a payload of at
-  most 64 MiB (`MAX_PAYLOAD`), and the writer refuses a larger one. The
-  checkpoint cap is half of it, so a `RootUpdate` with the largest
-  checkpoint fits.
-- The two registry records between commits have the same frame. `RefPut`
-  (type 0x05) has one registry entry as its payload (the bytes of
-  `RefEntry::encode`). `RefDel` (type 0x06) has exactly the 16 bytes of the
-  ID of the removed ref.
-- A record with a good CRC and a good sequence number that does not decode
-  is `SegmentEntry::Bad`. The scan refuses the store; it never skips the
-  record (`scan_store`).
-
-### Ref files in the store
-
-`roots/<id>.lock` is the lock file of one ref. `<id>` is the ref ID in its
-hyphenated text (`RootLock::path` in `crates/slicefs/src/roots.rs`). The
-lock is a `flock` on the file, never the file alone: a file that no process
-holds means "not mounted".
-
-| Holder | How | When |
-| --- | --- | --- |
-| A writable mount | exclusive; it makes `roots/` and the file | for the life of the mount |
-| A tag or a pin mount, and a mount of a store that this release can only read | shared; only when the file is already there; it makes nothing | for the life of the mount |
-| `root delete`, `pin rm` and the expiry pass | exclusive; it makes the file | around the `RefDel` record, then it removes the file |
-| `root list`, the sweep of temp refs, and the checks of `root delete` and `pin rm` | a test only (`RootLock::is_held`): take the lock and drop it at once | one moment |
-
-A holder that keeps the lock for more than 250 ms makes a take fail. On a
-file system with no `flock` there is no lock.
-
-`ctl/` is the request spool of a mount (`crates/slicefs/src/ctl.rs`):
-
-- A mount of a store that this release can write makes `ctl/` with mode
-  0700, or sets that mode. A `ctl/` that is not a directory, or whose owner
-  is not the user of the mount, refuses the mount. The mount removes every
-  file in `ctl/` except a regular `server.lock`.
-- `ctl/server.lock`: the request thread holds an exclusive `flock` on it
-  for its whole life. A client tests it with one shared take and no retry,
-  and never makes the file. The open follows no symlink.
-- A request has five file names (seven for a list request, see below).
-  `<id>` is a UUIDv7 in its hyphenated text. The client writes `<id>.req.tmp` and renames it to `<id>.req`. The server
-  renames `<id>.req` to `<id>.running` (the claim), runs the request, writes
-  `<id>.res.tmp` (mode 0600, made new, so a symlink is not followed),
-  renames it to `<id>.res`, and removes `<id>.running`. The client reads
-  `<id>.res` and removes it.
-- The reply to a list request (`root list`, `pin list`) has one more file:
-  `<id>.res.bin` holds the raw bytes of the registry checkpoint, not hex.
-  The server writes it before `<id>.res`, with the same rules:
-  `<id>.res.bin.tmp` (mode 0600, made new) and a rename. The JSON reply
-  holds only the length of these bytes. The client opens `<id>.res.bin`
-  with no symlink followed, and refuses it when it is not a regular file of
-  that length, or when the length is more than the registry cap (32 MiB).
-  It removes the file in each case. When the server cannot write the bytes,
-  the reply is an error; when it cannot write the reply, it removes the
-  bytes. So the mount holds the checkpoint bytes and, for a short time
-  while it encodes them, one copy of the registry: at most about 64 MiB at
-  the registry cap. The client holds the bytes and the decoded registry.
-- A request and a reply are JSON with `schema` 1. The server reads at most
-  1 MiB of a request (`MAX_BODY`). No request file and no reply file is
-  synced: they are not durable state.
-- A mount of a store that this release can only read makes no `ctl/`.
 
 ## Format policy
 
 - The format number changes when an older SliceFS cannot parse the
-  header safely, or when the metadata layout changes as a whole.
+  header safely, or when the layout of the store changes as a whole.
 - Any other change of the store adds a flag, by the rule of the flag list.
-- The format number is separate from the release number.
-- A store of another format number is refused. There is no migration.
-- The store has other version numbers inside it: packs and the chunk index
-  have version 2, the index MANIFEST (`SFMF`) has version 1, and the runs
-  (`SFRN`) have version 2. They are part of the store format. Thus a change
-  of one of them needs a flag or a new format number, by this policy.
-- Store format 8 is the format of the prolly metadata maps (issue #215). The
-  owner chose a new format number over an incompat flag on format 7 in the
-  Phase 25 discussion (2026-11-26), because every metadata map changes. The
-  release v2.3.0 refuses format 8 at the first line (M3 of that release),
-  and this release refuses format 7 with M17, which points to
-  `docs/user/upgrade.md`. The number stays separate from the release number
-  (the flag lines carry the release words).
-- Store format 9 adds the node ID and the ref registry (Phase 31, REG-03).
-  A store of format 8 or older is refused (M2), with no migration, and an
-  older SliceFS refuses format 9 by the number (M3) and by the incompat flag
-  `refs` (M5). The format 8 layout of the metadata maps did not change.
+- The format number is separate from the release number (the flag lines
+  carry the release words).
+- A store of another format number is refused. There is no migration tool.
+- The store has other version numbers inside it: the commit object has
+  version 1 (`COMMIT_VERSION`), a tree node has rule version 1
+  (`RULE_VERSION`), and the note of a ref has its own version
+  (`NOTE_VERSION`). They are part of the store format. Thus a change of one
+  of them needs a flag or a new format number, by this policy.
+- Store format 10 puts every object into the engine spaces and the header
+  into the tag `sys/format`. Every format 10 header has the incompat flag
+  `engine`.
 - The format is not frozen yet.

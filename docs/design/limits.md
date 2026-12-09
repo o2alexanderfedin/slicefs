@@ -14,7 +14,7 @@ held whole in RAM.
 | --- | --- | --- |
 | Size of one file | 1 TiB (2^40 bytes); a larger write or truncate fails with `EFBIG` | `MAX_FILE_SIZE` in `crates/slicefs/src/filesystem.rs` |
 | Inodes created in one store | 2^64 (inode numbers are `u64`, only go up, never reused) | `InodeAlloc` in `crates/metadata/src/inode_alloc.rs` |
-| Files and directories in one store (design target) | 1,000,000,000 or more, no map whole in RAM | `docs/design/store-format.md`, "Metadata maps (store format 9)" |
+| Files and directories in one store (design target) | 1,000,000,000 or more, no map whole in RAM | `docs/design/store-format.md`, "Metadata maps" |
 | Entries in one directory | no limit (one tree entry per name) | `dir_data` key grammar |
 | Length of one name | 255 bytes | `NAME_MAX` in `crates/metadata/src/store.rs` |
 | Depth checked by a rename | 2^20 ancestor levels | `MAX_ANCESTOR_STEPS` in `crates/slicefs/src/filesystem.rs` |
