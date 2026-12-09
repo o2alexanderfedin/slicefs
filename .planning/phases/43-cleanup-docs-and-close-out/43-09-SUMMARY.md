@@ -2,7 +2,7 @@
 phase: 43-cleanup-docs-and-close-out
 plan: 09
 subsystem: docs
-status: in-progress
+status: complete
 tags: [qual-05, docs, storage-backends, nvme, af-plain]
 requires: [43-07, 43-08]
 provides:
@@ -16,12 +16,19 @@ key-files:
     - docs/design/storage-backends.md
     - docs/design/adr/0001-storage-design-c.md
 requirements: [QUAL-05, QUAL-01, QUAL-03, QUAL-04]
-plan_head_before: 5987cc3542e83081c3bdb69a661a5a2874186df8
+metrics:
+  completed: 2026-12-08
+actuals:
+  tokens: 33000
+  tasks: 3
+  commits: 5
+plan_head_before: 4d0d9579d2ca106835d151de0f99454a79937a41
+plan_head_after: 85329ca33be1e6ade81d6b3765a621ec30e7abfb
 ---
 
 # Phase 43 Plan 09: storage-backends.md as built, with the NVMe 2.0 path Summary
 
-Interim: Tasks 1 and 2 are done. Task 3 (the close-out gates and the follow-up issue) runs after plan 43-08 and the PR for the stale code comments are merged.
+Tasks 1, 2 and 3 are done. The branch is rebased onto `develop` at `4d0d9579` (after plan 43-08, PR #396 and PR #395). `plan_head_before` is that base; `commits` and `plan_head_after` are measured before the commit of this SUMMARY.
 
 ## Fact check
 
@@ -333,26 +340,24 @@ The STE edits of each call are in the page and in the ADR. The drafts are in the
 
 ## Checks
 
-At the end of Task 2 (base `5987cc35`):
+At `85329ca3` (base `4d0d9579`):
 
 ```
 $ python3 -I scripts/docs-check.py facts .planning/phases/43-cleanup-docs-and-close-out/43-09-SUMMARY.md docs/design/storage-backends.md docs/design/adr/0001-storage-design-c.md
 docs/design/storage-backends.md: 274 fact rows
 docs/design/adr/0001-storage-design-c.md: 13 fact rows
 facts: ok                                   (exit 0)
-$ python3 -I scripts/docs-check.py same-facts DRAFT docs/design/storage-backends.md
+$ python3 -I scripts/docs-check.py same-facts DRAFT  docs/design/storage-backends.md   (also DRAFT2, DRAFT3, DRAFT4)
 same-facts: ok                              (exit 0)
-$ python3 -I scripts/docs-check.py same-facts DRAFT2 docs/design/storage-backends.md
+$ python3 -I scripts/docs-check.py same-facts ADR-DRAFT2 docs/design/adr/0001-storage-design-c.md
 same-facts: ok                              (exit 0)
-$ python3 -I scripts/docs-check.py same-facts DRAFT docs/design/adr/0001-storage-design-c.md
-same-facts: ok                              (exit 0)
-$ python3 -I scripts/docs-check.py pages docs/design/storage-backends.md docs/design/adr/0001-storage-design-c.md
+$ python3 -I scripts/docs-check.py pages docs/design/storage-backends.md docs/design/store-format.md docs/design/write-log.md docs/design/chunk-store.md docs/design/adr/0001-storage-design-c.md
 pages: ok                                   (exit 0)
-$ python3 -I scripts/docs-check.py inbound docs/design/storage-backends.md docs/design/store-format.md docs/design/write-log.md docs/design/chunk-store.md
+$ python3 -I scripts/docs-check.py inbound docs/design/storage-backends.md docs/design/store-format.md docs/design/write-log.md docs/design/chunk-store.md docs/design/adr/0001-storage-design-c.md
 inbound: ok                                 (exit 0)
+$ python3 -I scripts/docs-check.py summary .planning/phases/43-cleanup-docs-and-close-out/43-09-SUMMARY.md
+summary: ok                                 (exit 0)
 ```
-
-`pages` on each page of QUAL-05 alone: `storage-backends.md`, `write-log.md` and `chunk-store.md` give `ok`. `store-format.md` gives `FAILED (51)` (stale terms): plan 43-08 rewrites that page in parallel. The combined `pages` run on the four pages is a Task 3 gate, after 43-08 is merged.
 
 ## Deviations from Plan
 
@@ -375,4 +380,23 @@ After the rebase onto `9f466eb8`, rows 259 and 260 moved from `crates/slicefs/sr
 
 ## Close-out
 
-Task 3 is not run yet.
+The local gates ran at `b528a901` (the branch after the first rebase, onto `9f466eb8`; the second rebase onto `4d0d9579` gave new commit ids). Between `b528a901` and `85329ca3` only `docs/` and `.planning/` files differ (`git diff --name-only b528a901 85329ca3`), so the code is the same. The coverage gate ran at `85329ca3`.
+
+| Gate | Command | Result |
+|---|---|---|
+| QUAL-01 tests | `timeout 3000 cargo test --workspace` | exit 0; 2299 passed, 0 failed, 31 ignored, 145 test binaries |
+| QUAL-01 clippy | `timeout 1500 bash scripts/safety/clippy.sh` | exit 0; `CLIPPY os=Darwin toolchain=1.100.0 result=ok`, `UNSAFE files=34 tokens=135 result=ok` |
+| QUAL-01 clippy, s3 | `cargo +1.100.0 clippy --locked -p slicefs -p slicefs-cli --all-targets --features s3 -- -D warnings` | exit 0 |
+| default daemon | `bash scripts/storage-s3/check-daemon.sh` | exit 0; `DAEMON ok` |
+| QUAL-03 coverage | `bash scripts/safety/coverage.sh` (Linux Docker) | exit 0; `COVERAGE tests workspace=95.36`, `COVERAGE floor=95.00 result=ok` |
+| QUAL-04 inventory | `bash scripts/storage-inventory.sh --self-test` | exit 0; `INVENTORY self-test ok` |
+| QUAL-04 inventory | `bash scripts/storage-inventory.sh --gate` | exit 0; `store-path=0 unclassified=0` |
+| QUAL-04 dead code | `test ! -d crates/cas-local && ! grep -rqE 'BlockStore\|DedupIndex' crates benchmarks` | exit 0 |
+| QUAL-05 pages | `docs-check.py pages` on the four pages and ADR 0001 | exit 0 |
+
+The coordinator asked for `coverage.sh` locally in place of a dispatch of the safety workflow.
+
+## Self-Check: PASSED
+
+- `docs/design/storage-backends.md`, `docs/design/adr/0001-storage-design-c.md` and this SUMMARY exist.
+- The commits `70a3a186`, `8e42e7f9`, `039425c0`, `76b3e0bf` and `85329ca3` are on `docs/43-09-backends`, after `develop` at `4d0d9579`.
