@@ -67,20 +67,12 @@ The nine PLANs hold 53 truths. The table merges them into rows by plan; each tru
 | 43-08 | Every fact has a row and the cited line holds the token | VERIFIED (line drift) | `facts` exit 1 at the base: 8 rows, same cause as 43-07 |
 | 43-09 | `storage-backends.md` has the traits, the backends, the composition root and NVMe 2.0; stale lines gone | VERIFIED | See criterion 3; links to `composition-root.md` and `../research/nvme2.md`; `storage/src/lib.rs:14` points to the page; `facts` exit 0, 274 rows |
 | 43-09 | ADR 0001 says that the move into SliceFS is done | VERIFIED | `docs/design/adr/0001-storage-design-c.md:5-6`: "Status: accepted. The move into SliceFS is complete." |
-| 43-09 | Closing-PR gates: tests, clippy (also s3), coverage at or above 95.00% "(the safety workflow jobs coverage and clippy are green on the branch)", inventory gate, pages | VERIFIED (substitute evidence) | Tests: CI of #397. The safety workflow was not dispatched (its last run is 2026-12-01). The verifier ran the same scripts (`clippy.sh`, `coverage.sh`) at the base, where the code is the same as at the head of #397. See the override suggestion below |
+| 43-09 | Closing-PR gates: tests, clippy (also s3), coverage at or above 95.00% "(the safety workflow jobs coverage and clippy are green on the branch)", inventory gate, pages | VERIFIED | Tests: CI of #397. Safety workflow run 48249157591 on `develop` `91e61b96` (the code of #397 plus the test fix #400): all 8 jobs pass, coverage and clippy (Linux and macOS) included. Run 48244740353 on `7092b241` failed only at the coverage merge (a corrupt profile of a killed child); #400 cures that cause |
 | 43-09 | One follow-up issue lists the stale lines outside the four pages | VERIFIED | Issue #398 (open) |
 
-**Score:** 3/3 roadmap criteria verified; the 53 plan truths in 33 rows above are verified (3 rows on SUMMARY records, 2 rows with stale line numbers, 1 row with substitute evidence). 0 present, behavior-unverified.
+**Score:** 3/3 roadmap criteria verified; the 53 plan truths in 33 rows above are verified (3 rows on SUMMARY records, 2 rows with stale line numbers). 0 present, behavior-unverified.
 
-**Override suggestion (for the owner; not accepted by the verifier).** The 43-09 truth asks for green safety-workflow jobs on the branch. To accept the local runs of the same scripts in place of a dispatch, add to the frontmatter:
-
-```yaml
-overrides:
-  - must_have: "On the closing PR: workspace coverage is at or above 95.00% (the safety workflow jobs coverage and clippy are green on the branch)"
-    reason: "clippy.sh and coverage.sh ran at the base 7092b241 (code equal to the head of PR #397): clippy ok on Darwin, coverage 95.34% in Linux Docker. The safety workflow is the release gate and runs again before a tag."
-    accepted_by: "<owner>"
-    accepted_at: "<ISO timestamp>"
-```
+**Safety workflow.** No override is necessary: run 48249157591 on `develop` passed all 8 jobs. Note: the coverage job took 9 min 35 s of its 10 min limit (07:06:23 to 07:15:58 UTC). A cold cache on a new branch went over the limit (run 48246629692). The cure is shorter tests (#390, virtual time), not a higher limit.
 
 ### Required artifacts and key links
 
