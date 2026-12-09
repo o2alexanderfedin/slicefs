@@ -159,7 +159,8 @@ ObjectId = tag (1 byte) | digest (32 bytes)
   and `0x12` is SHA-256 (the multihash code of sha2-256). Every hash gives 32
   bytes; there are no digests of other lengths. The metadata key (`ObjectKey`)
   holds the same 33 bytes. Thus manifest entries and roots also name their
-  hash, and a peer can verify the content that a key refers to.
+  hash, and a peer (another machine that reads the store) can verify the
+  content that a key refers to.
 - A hash is an `ObjectHasher` (name, tag, digest). The hashers are in
   `crates/object-core/src/hash.rs`, and `chunk-store` exports them again as
   `chunk_store::hash`. The build knows a fixed list of them
@@ -366,9 +367,10 @@ copy every 5 s (`rehash: copy: root i of n: ...`). The report on stdout has
 these lines:
 
 - `Rehash to <hash>, chunk profile <profile>: N roots (M refs), copied into <dst>.`
-- `Read: ...`: the values and bytes read. Each object read was verified.
-- `Written: ...; objects put: ...`: the values written, and the objects put
-  with their bytes before compression.
+- `Read: ...`: the values and bytes that the run read. The run verified each
+  object that it read.
+- `Written: ...; objects put: ...`: the values that the run wrote, and the
+  objects that it put, with their bytes before compression.
 - `Stale refcount rows dropped: ... The source store was not changed.`
 - `store disk usage: ...`: the bytes and packs of the source and of the copy.
 
@@ -389,8 +391,8 @@ and compaction, is removed.
 - An object is at most `Tuning::max_object` bytes: 1 MiB, or the max chunk of
   the profile when that is more (at most 16 MiB). A longer object is the error
   `TooLarge`.
-- A writer finds an object in its own objects and in the tables of the
-  packs. It does not read the backend for this.
+- To check if the store has an object, a writer looks at its own objects and
+  at the tables of the packs. It does not read the backend for this.
 - The front has no GC of its own. `slicefs gc` and the mount thread run the
   collector of the engine (`storage_engine::collect`). The leases and the
   holds (the claim of a reader on a commit) of the engine make it safe to run
