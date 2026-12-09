@@ -2,7 +2,8 @@
 
 - Date: 2026-12-03
 - Decided by: the owner ("C now")
-- Status: accepted. The move into SliceFS is not done.
+- Status: accepted. The move into SliceFS is done: the mount runs on the engine,
+  with the directory backend and the S3 backend.
 
 ## The decision
 
