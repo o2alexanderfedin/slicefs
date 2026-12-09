@@ -35,7 +35,7 @@
 //! thread starts last ([`start_server`]). The cleanup comes before the locks,
 //! so it never removes the request of a client that saw the lock (Pitfall 5); a
 //! stale request of a crashed mount never runs. A mount of a store that this
-//! release can only read writes nothing, so it makes no `ctl/` and starts no
+//! release can only read writes no data, so it makes no `ctl/` and starts no
 //! server (F7).
 //!
 //! On a file system with no `flock`, the server takes no lock, so no client

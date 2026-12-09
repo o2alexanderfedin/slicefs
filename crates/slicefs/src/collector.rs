@@ -139,9 +139,12 @@ impl CollectorThread {
     }
 
     /// [`start`](Self::start), and with `readers` each round first looks for
-    /// a reader that holds nothing that the collector respects, as `slicefs
+    /// a reader of this machine that holds the store lock (a read-only mount
+    /// of a store that this release can only read, or `rehash`), as `slicefs
     /// gc` does ([`crate::header::refuse_beside_readers`]): a round does
-    /// not run beside one, and the thread says so once.
+    /// not run beside one, and the thread says so once. A read-only mount also
+    /// has a hold lease (lease records only, never data), which a collector of
+    /// any machine respects.
     pub fn start_beside(store: Store, every: Duration, opts: CollectOptions, sink: Sink, readers: Option<ReaderCheck>) -> CollectorThread {
         let stop = StopSignal::new();
         let flag = Arc::clone(&stop);
@@ -172,8 +175,8 @@ impl Drop for CollectorThread {
 }
 
 /// The check of [`CollectorThread::start_beside`] before each round: an error
-/// when a reader that holds nothing that the collector respects runs (for a
-/// store, [`crate::header::refuse_beside_readers`]).
+/// when a reader of this machine that holds the store lock runs (for a store,
+/// [`crate::header::refuse_beside_readers`]).
 pub type ReaderCheck = Box<dyn Fn() -> std::io::Result<()> + Send>;
 
 fn collect_loop(store: &Store, every: Duration, opts: &CollectOptions, stop: &StopSignal, sink: &dyn Fn(&str), readers: Option<&(dyn Fn() -> std::io::Result<()> + Send)>) {

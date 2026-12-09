@@ -300,8 +300,13 @@ does these steps in this order:
 4. `--hash`: refused (M11).
 5. `--follow-interval` with a value that is not 0: refused.
 6. The store lock, shared (see "Store lock").
-7. A reader of the head commit of the branch (`--branch`, default the branch
-   of this host). The reader takes no hold and writes no lease record.
+7. A reader opens the head commit of the branch (`--branch`; the default is
+   the branch of this host). The reader keeps the commit with a hold lease.
+   Any other reader writes the same record. A thread renews the lease while
+   the mount runs. The unmount removes the lease. A branch that has no commit
+   has nothing to hold. The lease is the only record that the mount writes.
+   The rule of `ro_compat` is: write lease records only, never data. Thus a
+   collector on another machine does not delete a pack that the mount needs.
 8. The write log of the branch on this machine: when it has requests that
    no commit covers, the mount is refused (M7). This release cannot replay
    them.
@@ -342,10 +347,12 @@ Both write nothing to the store but the hold.
   `s3://BUCKET/PREFIX` has no directory: its lock is a `flock` of the file
   `store.lock` in the folder of the store in `--local-dir`. That lock is a
   lock of this machine for this store.
-- It is the mark of a reader that holds nothing that the collector respects:
-  a read-only mount of a store that this release can only read, and the
-  source of `rehash`. Each takes it shared, with a short retry (250 ms), and
-  holds it until it ends. Many readers hold it together.
+- It is the mark of a reader on this machine: a read-only mount of a store
+  that this release can only read, and the source of `rehash`. Each takes the
+  lock as shared, with a short retry (250 ms), and keeps it until it ends.
+  Many readers can hold it together. The mount also has a hold lease, which
+  the collector of other machines respects. `rehash` holds nothing that a
+  collector respects, so this lock is its only mark.
 - It fences no writer. A writer (a mount, `seed`, a command that commits)
   holds the lease of its branch, and a reader of a tag or a pin has a hold.
   The engine collector respects both.

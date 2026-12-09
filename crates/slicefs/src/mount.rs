@@ -719,9 +719,10 @@ pub struct Started {
     /// services of the mount, the store path and the temporary branch.
     temp_end: Option<TempFinish>,
     /// The shared store lock of a mount of a store that this release can only
-    /// read (`None`: every mount of a store that it can write). The mount
-    /// holds no hold of the engine, so this lock keeps `slicefs gc` and a
-    /// collector thread off the store while the mount runs.
+    /// read (`None`: every mount of a store that it can write). The mount has
+    /// a hold lease for a collector of another machine (lease records only,
+    /// never data); this lock keeps `slicefs gc` and a collector thread of
+    /// this machine off the store while the mount runs.
     reader_lock: Option<header::StoreLock>,
     /// The lock `ctl/mounted.lock`: host-local, held until the very end of the
     /// stop, after the writer has given back its lease. `unmount` and `stats`
@@ -858,7 +859,7 @@ pub fn start<A: MountServices>(
     if (temp_commit.is_some() || args.root.is_some()) && matches!(access, header::Access::ReadOnly(_)) {
         return Err("a mount of a ref (--root) or of a temporary branch (--commit --temp) needs a store that this release can write; mount a branch with --branch NAME".into());
     }
-    // A read-only mount writes nothing: refuse the options that write.
+    // A read-only mount writes no data (lease records only): refuse the options that write.
     if let header::Access::ReadOnly(flag) = &access
         && args.hash.is_some()
     {
@@ -1005,7 +1006,7 @@ pub fn start<A: MountServices>(
     // The request server, first part (LIVE-01): `ctl/`, the cleanup and the
     // server lock, before any thread starts, so a refusal here leaves no
     // thread. A store that this release can only read gets no server (F7):
-    // the mount writes nothing. The thread starts last, below.
+    // the mount writes no data (its hold lease only). The thread starts last, below.
     // A read-only mount of a branch takes no `ctl/` lock either: it serves no
     // request, it fences no writer, and a writer of the same store may run
     // beside it on this machine.
@@ -1885,12 +1886,15 @@ mod tests {
     }
 
     /// FMT-02 tracer: a store with an unknown ro_compat flag goes through
-    /// the real mount setup, reads of every file, `destroy` and `stop`, and
-    /// its tree does not change (names, sizes, content hashes). The tree is
-    /// taken after the setup and reads too, so a write that `stop` undoes
+    /// the real mount setup, reads of every file, `destroy` and `stop`. During
+    /// the mount the tree has only the hold lease of the reader (its record in
+    /// the store, and its lock file in the local folder) as new entries, and
+    /// no entry changed; after `stop` the tree is the same as before (names,
+    /// sizes, content hashes): lease records only, never data (#356). The tree
+    /// is taken after the setup and reads too, so a write that `stop` undoes
     /// is seen.
     #[test]
-    fn ro_compat_mount_writes_nothing() {
+    fn ro_compat_mount_writes_only_its_hold_lease() {
         let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = ro_fixture();
         let store = dir.path().join("store");
@@ -1921,12 +1925,22 @@ mod tests {
             "mkdir on a ro_compat mount gives EROFS"
         );
         let t1 = tree(&store);
-        assert!(t1 == t0, "the setup, the reads and the refused changes changed the store tree:\n{}", diff(&t0, &t1));
+        let renew = s.renew.is_some();
+        // No entry went away or changed. The new entries are the hold lease
+        // record and its lock file, with the same lease id (random: pinned by
+        // the folder and the name form).
+        let changed: Vec<&String> = t0.iter().filter(|(k, v)| t1.get(*k) != Some(*v)).map(|(k, _)| k).collect();
+        assert!(changed.is_empty(), "the mount changed or removed entries of the store tree: {changed:?}\n{}", diff(&t0, &t1));
+        let added: Vec<&String> = t1.keys().filter(|k| !t0.contains_key(*k)).collect();
+        let ids: Vec<&str> = added.iter().filter_map(|k| k.strip_prefix("lease/")).collect();
+        let locks: Vec<&str> = added.iter().filter_map(|k| k.strip_prefix("local/lease+")?.strip_suffix(".lock")).collect();
+        assert!(ids.len() == 1 && locks == ids && added.len() == 2, "only the hold lease and its lock file are new:\n{}", diff(&t0, &t1));
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         s.stop();
         let t2 = tree(&store);
         assert!(t2 == t0, "destroy and stop changed the store tree:\n{}", diff(&t0, &t2));
         assert_eq!(threads, [false; 2], "no thread started (flusher, commit timer)");
+        assert!(renew, "the renew thread keeps the hold alive");
         assert!(!lock, "no mounted lock held");
         assert!(!store.join("ctl").exists(), "no ctl/ and no request thread (F7)");
     }
@@ -1994,9 +2008,9 @@ mod tests {
         s.stop();
     }
 
-    /// A store that this release can only read takes no hold, so it cannot
-    /// follow: a poll interval that is not zero is refused, with nothing
-    /// changed; `--follow-interval 0` and no value mount as before.
+    /// A store that this release can only read does not follow (a follow mount
+    /// is a separate feature, with a hold for each live view): a poll interval
+    /// that is not zero is refused, with nothing changed; `--follow-interval 0` and no value mount as before.
     #[test]
     fn a_ro_compat_store_does_not_follow() {
         let app = crate::App::new(crate::Config::default()).unwrap();

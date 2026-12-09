@@ -315,9 +315,9 @@ pub fn copy_ref_map(app: &(impl StoreOpener + Hashers), store: &Path) -> io::Res
 /// commit: the branch has no commit. The header check comes first
 /// (`Want::Read`).
 ///
-/// The reader takes no hold (no lease record) and the store has no lease
-/// proof. Use it only where the caller is sure that no collector runs, or
-/// reads once and at once. A mount uses [`store_io_read_branch_holding`].
+/// The reader writes no lease record and the store has no lease proof. Use it
+/// only where no collector can run, or for a read that ends at once. A mount
+/// uses [`store_io_read_branch_holding`].
 pub fn store_io_read_branch(app: &(impl StoreOpener + Hashers), store: &Path, branch: &str) -> io::Result<(StoreIo, Option<Commit>)> {
     read_branch(app, store, branch, false)
 }
@@ -359,8 +359,9 @@ fn read_branch(app: &(impl StoreOpener + Hashers), store: &Path, branch: &str, h
 /// of its commit (`Reader::open_tag`), and that commit. With `hold` the
 /// collector keeps the commit while the front lives, also when the tag is
 /// deleted; the caller renews the hold ([`crate::lease::RenewThread::start_hold`])
-/// and closes the front. A store that this release can only read takes no hold:
-/// it writes no lease record. The header check comes first (`Want::Read`).
+/// and closes the front. A store that this release can only read gets the
+/// same hold lease: lease records only, never data. The header check comes
+/// first (`Want::Read`).
 pub fn store_io_read_tag(app: &(impl StoreOpener + Hashers), store: &Path, tag: &str, hold: bool) -> io::Result<(StoreIo, Commit)> {
     store_io_read_held(app, store, tag, hold, Reader::open_tag)
 }
@@ -380,9 +381,9 @@ pub fn store_io_read_branch_held(app: &(impl StoreOpener + Hashers), store: &Pat
 /// `hold` the collector keeps the commit while the front lives, on this and on
 /// every other machine (the hold is a lease record of the store); the caller
 /// renews it ([`crate::lease::RenewThread::start_hold`]) and closes the front.
-/// `scrub` and `stats` read through it. A store that this release can only
-/// read takes no hold: it writes no lease record. The header check comes first
-/// (`Want::Read`). A ref that is not there is `NotFound`.
+/// `scrub` and `stats` read through it, with a hold also for a store that this
+/// release can only read (lease records only, never data). The header check
+/// comes first (`Want::Read`). A ref that is not there is `NotFound`.
 pub fn store_io_read_ref(
     app: &(impl StoreOpener + Hashers),
     store: &Path,
