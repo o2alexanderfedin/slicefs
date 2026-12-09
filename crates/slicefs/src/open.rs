@@ -440,7 +440,7 @@ pub fn store_io_with_level(app: &(impl StoreOpener + HostPlaces + Hashers), stor
 }
 
 /// The node store of `store` for reading only (see [`open_read_only`]).
-/// Load the root from the segments first, then open this: the open sees
+/// Load the head of the branch first, then open this: the open sees
 /// only the objects that are in the packs at that time.
 pub fn store_io_read_only(app: &(impl StoreOpener + Hashers), store: &Path) -> io::Result<StoreIo> {
     let (cs, salt) = open_read_only_with_salt(app, store)?;

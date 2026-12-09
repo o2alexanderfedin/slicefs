@@ -9,12 +9,12 @@
 //! | PerOp        | Each completed request                 | After fsync or commit      |
 //! | FlushOnFsync | All but at most the last 4 MiB of records | After fsync or commit   |
 //! | Periodic     | As FlushOnFsync                        | After fsync, commit, timer |
-//! | NoWal        | Ref records only                       | Ref records only           |
+//! | NoWal        | Only the last commit                   | Only the last commit       |
 //!
 //! The file layer of a strategy is the journal of the branch that the mount
 //! writes: [`storage_engine::BranchLog`] (`append`, `sync`, `commit`,
-//! `replay`). A journal record is one byte of type, then the payload: an
-//! `Op` (a file system request), a `RefPut` or a `RefDel`.
+//! `replay`). A journal record is one byte of type, then the payload. The
+//! only type is `Op` (0x10): a file system request.
 //!
 //! PerOp writes each operation record into the journal at once (no disk
 //! sync). FlushOnFsync and Periodic hold records in RAM, at most
@@ -22,12 +22,13 @@
 //! with no fsync, these two modes can bring back a file as a correct first
 //! part of its data (#98).
 //!
-//! `WalConfig::NoWal` is `PerOpWal::without_ops`: it drops request (`Op`)
-//! records and writes and syncs everything else (ref records). The `NoWal`
-//! unit struct writes nothing; it is for in-memory tests.
+//! `WalConfig::NoWal` is `PerOpWal::without_ops`: it drops the request (`Op`)
+//! records, so the journal gets no records. A commit still writes the head of
+//! the branch. The `NoWal` unit struct writes nothing; it is for in-memory
+//! tests.
 //!
-//! Registry records (`RefPut`, `RefDel`) go through `WalStrategy::log_durable`
-//! under every strategy: they are synced before the call returns.
+//! `WalStrategy::log_durable` writes a record and syncs the journal before
+//! the call returns (`--wal no-wal` drops an `Op` record).
 //!
 //! # Locks (LOCK-04, INT-06)
 //!
@@ -96,7 +97,7 @@ pub enum Record<'a> {
 }
 
 /// Reads a record of the journal. A record that a replay cannot read refuses
-/// the replay: a record that it skipped would lose a request or a ref.
+/// the replay: a record that it skipped would lose a request.
 pub fn decode_record(rec: &[u8]) -> Result<Record<'_>, WalError> {
     let bad = |what: String| WalError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, what));
     match rec.split_first() {
@@ -153,8 +154,7 @@ impl From<storage_engine::Error> for WalError {
 /// Selects which WAL strategy to use.
 #[derive(Debug, Clone)]
 pub enum WalConfig {
-    /// Write each operation record into the journal at once with no sync;
-    /// sync each ref record.
+    /// Write each operation record into the journal at once with no sync.
     PerOp,
     /// Hold up to `BUFFER_CAP_BYTES` of records in RAM; write and sync them
     /// on an explicit `flush_and_sync`.
@@ -163,8 +163,7 @@ pub enum WalConfig {
     /// (0: no timer).
     Periodic { interval_secs: u64 },
     /// No request log: request (`Op`) records are dropped, so requests since
-    /// the last commit are lost on a crash. Ref records are still written and
-    /// synced (`PerOpWal::without_ops`).
+    /// the last commit are lost on a crash (`PerOpWal::without_ops`).
     NoWal,
 }
 
@@ -228,7 +227,7 @@ pub trait WalStrategy: Send + Sync {
         Ok(())
     }
     /// Says that the caller applied every record of the journal up to `upto`
-    /// (the ref records at open, the requests in the recovery): the next
+    /// (the requests in the recovery): the next
     /// commit covers them. A caller that did not apply them must not call it,
     /// or the commit would drop them. A strategy with no journal does nothing.
     fn replayed(&self, _upto: JournalLsn) {}

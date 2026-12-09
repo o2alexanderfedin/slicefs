@@ -1,8 +1,8 @@
 //! Per-operation WAL strategy: each operation record is written into the
 //! journal (one `append`, no disk sync) before the request returns, so a
-//! completed request survives a crash of the daemon. A ref record is synced
-//! before it returns. The next `flush_and_sync` (fsync, fsyncdir) or commit
-//! syncs the rest, so that it also survives a power loss, as POSIX allows.
+//! completed request survives a crash of the daemon. The next
+//! `flush_and_sync` (fsync, fsyncdir) or commit syncs the rest, so that it
+//! also survives a power loss, as POSIX allows.
 
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ use super::{Lsn, WalCut, WalEntry, WalError, WalStrategy};
 /// WAL that writes each record into the journal at once.
 ///
 /// Operation records go into the journal with no sync; `flush_and_sync` or a
-/// commit syncs them (see `log_mutation`). A ref record is synced.
+/// commit syncs them (see `log_mutation`).
 pub struct PerOpWal {
     core: JournalLog,
 }
@@ -26,8 +26,7 @@ impl PerOpWal {
     }
 
     /// As `new`, but `append` of an `Op` record queues nothing: no request
-    /// log. Every other record is written as `PerOpWal` does, so ref records
-    /// still reach the journal (`--wal no-wal`).
+    /// log (`--wal no-wal`). A commit still writes the head of the branch.
     pub fn without_ops(log: Arc<BranchLog>) -> Self {
         PerOpWal { core: JournalLog::new(log, true) }
     }
@@ -53,7 +52,8 @@ impl WalStrategy for PerOpWal {
     fn log_mutation(&self, entry: &WalEntry) -> Result<(), WalError> {
         // Op records: into the journal at once, with no disk sync, so a crash
         // of the daemon does not lose a completed request. fsync, fsyncdir or
-        // a commit makes it survive a power loss. Ref records are synced.
+        // a commit makes it survive a power loss. A record of another type
+        // would be synced here; `Op` is the only type now.
         let lsn = self.append(entry)?;
         self.write_out(lsn)?;
         if !matches!(entry, WalEntry::Op { .. }) {

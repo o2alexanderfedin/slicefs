@@ -1,10 +1,11 @@
 //! Write log of file system requests (#20, part 1).
 //!
-//! Each mutating request that succeeds is appended to the segment log as an
-//! [`Record`]: the request's arguments, its result (the inode number a create
-//! gave), and the time it used. `fsync` syncs the log; a commit (RootUpdate)
-//! cuts it. After a crash, the mount loads the last root and replays the
-//! records after it through the same handlers ([`replay`]).
+//! Each mutating request that succeeds is appended to the write log (the
+//! journal of the branch) as a [`Record`]: the request's arguments, its result
+//! (the inode number a create gave), and the time it used. `fsync` syncs the
+//! log; a commit writes a new head of the branch, and the head covers the
+//! records before its cut. After a crash, the mount loads the last head and
+//! replays the records after it through the same handlers ([`replay`]).
 //!
 //! Determinism: while a request runs, [`Clock`] freezes "now" for the
 //! thread, so all times of one request are equal; replay freezes the logged
@@ -207,7 +208,7 @@ pub struct ReplayStats {
     /// and the handle that kept it is not in the log).
     pub skipped: usize,
     /// The journal position of the last record that the replay read (a
-    /// request or a ref record), for `DictMetadataStore::note_replayed`.
+    /// request), for `DictMetadataStore::note_replayed`.
     pub last: Option<metadata::wal::JournalLsn>,
 }
 

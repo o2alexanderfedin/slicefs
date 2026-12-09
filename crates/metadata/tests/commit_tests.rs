@@ -1,5 +1,5 @@
 //! Commit objects (CMT-01, CMT-02): every commit that changes the tree
-//! writes one immutable commit object, and the `RootUpdate` record names it.
+//! writes one immutable commit object, and the head of the branch names it.
 
 use std::sync::{Arc, Mutex};
 

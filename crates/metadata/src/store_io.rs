@@ -8,7 +8,8 @@
 //! kind (`put_object`), so the engine reads its links from its bytes.
 //!
 //! The metadata and the file content share one `ChunkStore`: a commit syncs
-//! its active pack once, then logs the root.
+//! it (every earlier put goes into a durable pack), then commits the head to
+//! the branch of the mount.
 
 use std::io;
 use std::path::{Path, PathBuf};

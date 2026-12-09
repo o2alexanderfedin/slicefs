@@ -184,10 +184,11 @@ pub fn reload_and_replay_with(store: &Path, setup: impl FnOnce(&SliceFsFilesyste
     fs
 }
 
-/// The tree root of the head of the store whose `segments/` folder is
-/// `segments_dir` (the shape of `metadata::segment::load_store_from_segments`
-/// for the tests that read the head of a store after a seed or a crash; the
-/// second value is unit: the registry is gone). The head is the commit of the
+/// The tree root of the head of the store that is the parent of
+/// `segments_dir` (the tests give `<store>/segments`, a path of an old store
+/// layout; only its parent is used). For the tests that read the head of a
+/// store after a seed or a crash; the second value is unit: the registry is
+/// gone. The head is the commit of the
 /// branch of this host, also when a test made the store with
 /// `StoreIo::open_on_branch`. A store with no commit gives `None`.
 pub fn load_store_from_segments(segments_dir: &Path) -> Result<(Option<slicefs_traits::key::ObjectKey>, ()), String> {

@@ -194,9 +194,9 @@ fn check_writable(app: &impl StoreOpener, store_path: &Path) -> Result<header::O
 }
 
 /// The node store (the front on the branch, with the node cache) of a
-/// writable mount, with the write hash of `--hash` (recorded now, under the
-/// lock; `None` keeps the recorded one), and the journal of the branch on this
-/// machine. The cache cap is set before the store loads: the store keeps the
+/// writable mount, with the write hash of `--hash` (checked against the
+/// store: another hash is refused; `None` keeps the recorded one), and the
+/// journal of the branch on this machine. The cache cap is set before the store loads: the store keeps the
 /// cache it is given. The writer holds the lease of the branch from here: a
 /// live writer of the same branch is `BranchBusy`.
 pub(crate) fn open_branch_io(
@@ -598,7 +598,8 @@ pub struct StartArgs {
     pub gc_interval_secs: u64,
     /// The zstd level of new data (0: the default level of zstd; the engine has no "none").
     pub zstd_level: i32,
-    /// `--hash`: a new write hash (`None` keeps the recorded one).
+    /// `--hash`: the write hash, which must be the hash of the store (a new
+    /// store gets it; `None` keeps the recorded one).
     pub hash: Option<String>,
     /// `--chunk-profile`: the profile the store must have (`None` takes
     /// the recorded one).

@@ -4105,7 +4105,7 @@ impl SliceFsFilesystem {
     }
 
     /// Second half of [`Self::commit_cut`] (#108): write the metadata, sync,
-    /// log the root. Needs no gate: requests after the cut go to the next
+    /// commit the head to the branch. Needs no gate: requests after the cut go to the next
     /// generation of the log and of the store.
     pub fn commit_cut_finish(&self, cut: CommitCut<'_>) -> Result<ObjectKey, MetaError> {
         self.commit_cut_finish_outcome(cut).map(|o| o.root)
