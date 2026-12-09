@@ -1918,6 +1918,51 @@ mod tests {
         assert!(!store.join("ctl").exists(), "no ctl/ and no request thread (F7)");
     }
 
+    /// #356: a collector of another host does not see the host-local store
+    /// lock of a read-only mount. Only the hold lease of the mount keeps its
+    /// commit alive. The second host is a second `App` with its own local
+    /// folder and other host ids: it writes a new head on the same branch (the
+    /// old head is dead), and its collector runs with no grace and deletes
+    /// every pack that has a dead byte. The mount must still read every file.
+    #[test]
+    fn a_ro_compat_mount_keeps_its_commit_against_a_collector_of_another_host() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let dir = ro_fixture();
+        let store = dir.path().join("store");
+        let s = start(&app, &store, &ro_args(), None).expect("start");
+        assert_eq!(s.access, ro_access(), "the access is read-only, by the test flag");
+
+        let other_local = dir.path().join("host2-local");
+        let config = crate::Config::builder().branch(crate::host::default_branch().unwrap()).local_dir(other_local).build().unwrap();
+        let host2 = crate::App::builder(config)
+            .known_flag("test-ro-feature")
+            .host_ids(storage_engine::HostIds::new(Some([0x51; 16]), Some([0x52; 16])))
+            .build()
+            .unwrap();
+        // Host 2 makes a new head that has none of the old files.
+        let w = start(&host2, &store, &ro_args(), None).expect("the second host mounts the branch for writing");
+        assert_eq!(w.access, header::Access::ReadWrite);
+        let EntryResult::Ok(sub, _) = handlers::handle_lookup(&w.fs, 1, "sub") else { panic!("lookup sub") };
+        assert!(matches!(handlers::handle_unlink(&w.fs, sub, "b.bin"), EmptyResult::Ok));
+        assert!(matches!(handlers::handle_unlink(&w.fs, 1, "a.txt"), EmptyResult::Ok));
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&w.fs), None));
+        w.stop();
+
+        // The collector of host 2: no lease proof of the lock files of host 1,
+        // no grace, and a pack with one dead byte is condemned.
+        let collector = crate::open::collector_store(&host2, &store).unwrap();
+        let opts = storage_engine::CollectOptions { grace: Duration::ZERO, dead_one_of: u64::MAX, ..storage_engine::CollectOptions::default() };
+        let done = crate::collector::run_collect(&collector, &opts).unwrap();
+        assert!(done.packs >= 1 || done.copied > 0, "the round has work: {done:?}");
+
+        let mut got = Vec::new();
+        read_all(&s.fs, 1, "", &mut got);
+        got.sort();
+        assert!(got == source_files(), "the mount reads every file of its commit after the collector of another host ran");
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
+        s.stop();
+    }
+
     /// A store that this release can only read takes no hold, so it cannot
     /// follow: a poll interval that is not zero is refused, with nothing
     /// changed; `--follow-interval 0` and no value mount as before.
