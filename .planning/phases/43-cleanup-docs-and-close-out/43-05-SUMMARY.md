@@ -38,16 +38,16 @@ metrics:
 actuals:
   tokens: 10400
   tasks: 3
-  commits: 5
+  commits: 7
 plan_head_before: 5f3670a50b485e656790293cd6a6196e32400486
-plan_head_after: fa4e1d05ee92b498d738321426473bb7fbb36a10
+plan_head_after: 03791bf0dd524e08787c4dc27b556cb01cf159ca
 ---
 
 # Phase 43 Plan 05: The store-directory steps of header, seed and rehash in the directory backend; the QUAL-04 gate in CI Summary
 
 The last store-path `std::fs` calls are gone from the command code. Each directory-only step of `header.rs`, `content.rs`, `seed.rs` and `rehash.rs` is now a free function of `slicefs::backend::dir`, or it is deleted because the engine open does it. `header::has_data` and the branch check of seed use the engine for every backend. `scripts/storage-inventory.sh --gate` exits 0, and the CI Linux job runs it on each PR.
 
-The `commits` count and `plan_head_after` are measured at the last code commit, before the commit of this SUMMARY.
+The `commits` count and `plan_head_after` are measured at the last code commit (`03791bf0`). The count has the first SUMMARY commit (`693bc045`), but not the update of this SUMMARY.
 
 ## Moved and deleted steps
 
@@ -79,6 +79,7 @@ The functions are in `crates/slicefs/src/backend/dir.rs` (lines 21-84). Each one
 
 ### Behavior changes
 
+- **A file in `name/` or `branch/` that is no engine record is no data now.** The engine does not list it, so it is no tag and no branch. Before this plan, the `read_dir` of `name/` and `branch/` counted any file, so such a directory was refused for every `Want`. Now a read or a mount check gives no header, and a write (seed, a writable mount) makes the header. An S3 prefix with a foreign object had this behavior already. This is a change of what a command accepts. The plan wants the engine path for every backend, so the change is kept and pinned in `header::tests::data_and_no_header_is_refused`. For the owner: if such a directory must stay refused, `has_data` needs a directory check of its own in `backend::dir` again.
 - A directory whose only data is an old `segments/` directory is no longer "data" (the plan allows this; no store backward compatibility).
 - For a directory store, `has_data` now asks the engine. The engine list skips a deleted name (a tombstone); the old `read_dir` counted any file. A deleted tag or branch alone is now no data.
 - A check of a store that has `branch/` but no `name/` opens the store, and the open makes the empty `name/` again. `store_header_tests::data_and_no_header_is_refused_at_every_open_point` now allows only this new empty directory. A directory with neither `name/` nor `branch/` is not opened (`header::tests::has_data_makes_nothing_in_a_directory_that_is_not_a_store` compares the entries before and after).
@@ -86,7 +87,7 @@ The functions are in `crates/slicefs/src/backend/dir.rs` (lines 21-84). Each one
 
 ## Changed tests
 
-- `header::tests::data_and_no_header_is_refused`: the data is a real engine tag or branch (`put_data`), not a file in `segments/`, `name/` or `branch/`.
+- `header::tests::data_and_no_header_is_refused`: the data is a real engine tag or branch (`put_data`), not a file in `segments/`, `name/` or `branch/`. A file in `name/` or `branch/` that is no engine record is pinned as no data (see "Behavior changes").
 - `content::tests::a_new_store_gets_the_header_and_data_with_no_header_is_refused`: the data is an engine branch, not a `segments/` file.
 - `store_header_tests::a_hash_line_that_does_not_match_the_id_is_refused_at_every_open` and `engine_layout_tests::old_store`: the `segments/` filler is dropped.
 - `store_header_tests::data_and_no_header_is_refused_at_every_open_point`: see "Behavior changes".
@@ -97,7 +98,7 @@ The functions are in `crates/slicefs/src/backend/dir.rs` (lines 21-84). Each one
 ## Storage inventory
 
 ```
-total	prod=282	test=1226	bench=31	local-backend=116	host-local=103	not-storage=63	store-path=0	unclassified=0	switches=17	sites=163
+total	prod=282	test=1229	bench=31	local-backend=116	host-local=103	not-storage=63	store-path=0	unclassified=0	switches=17	sites=163
 ```
 
 The rule of the directory backend (`crates/slicefs/src/backend[.]rs|crates/slicefs/src/backend/dir[.]rs`) has 12 hits now. The nine store-path rules have 0 hits each and stay as guards. No rule was changed or widened.
@@ -183,8 +184,12 @@ None.
 - `9b471c00` test(43-05): add tests for seed and rehash into new store paths (RED: `test_seed_with_a_bad_source_makes_no_store_directory` failed)
 - `1d647c07` refactor(43-05): seed and rehash do no store-directory std::fs call of their own (GREEN)
 - `fa4e1d05` ci(43-05): run the storage inventory gate in CI; the self-test prints the stderr of a failed case
+- `693bc045` docs(43-05): add the SUMMARY of plan 43-05 and a deferred coverage item
+- `03791bf0` test(43-05): pin has_data for a file in name/ or branch/ that is no engine record
+
+The last test commit changed only a test of `header.rs`. After it, `cargo test -p slicefs --lib -- header::` (44 passed), the workspace clippy and the s3 clippy of `slicefs` ran again (exit 0). The other gates ran at `fa4e1d05`.
 
 ## Self-Check: PASSED
 
-- `crates/slicefs/src/backend/dir.rs`, `scripts/storage-inventory.sh` and `.github/workflows/ci.yml` exist.
-- The five commits above are on the branch.
+- `crates/slicefs/src/backend/dir.rs`, `scripts/storage-inventory.sh`, `.github/workflows/ci.yml` and `deferred-items.md`: found (`test -f`).
+- The seven commits above: found (`git merge-base --is-ancestor <hash> HEAD`).
