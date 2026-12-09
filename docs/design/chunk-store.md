@@ -1,6 +1,7 @@
 # Chunk store: FastCDC chunks and tagged object IDs
 
-The `ChunkStore` of SliceFS is a front over the storage engine
+The `ChunkStore` of SliceFS is a front (a layer with the object calls of
+SliceFS) over the storage engine
 (`crates/chunk-store/src/engine.rs`). All parts of SliceFS use it to store
 file content and metadata nodes. The engine keeps the objects in packs (see
 "Where the objects go" below).
@@ -85,15 +86,17 @@ each). The file offset of an entry is the sum of the lengths before it.
 `chunk_store::file::splice` stores a changed file as a new root, and it does
 not read the whole file. The inputs are the old root, the length `keep` of the
 old bytes that stay, the changed ranges, the new length and a source of the
-new bytes. The overlay of an open file (see [write-log.md](write-log.md)) gives
-these inputs.
+new bytes. The overlay of an open file (the record of the changed ranges of a
+file that is changed in place, `crates/slicefs/src/filesystem.rs`) gives these
+inputs.
 
 - Restart: FastCDC starts again at the largest old cut strictly below the
   first changed byte. An old cut exactly at the first changed byte is not
   safe: a cut at a byte depends on that byte, so a write that starts there can
   move it.
 - Return to the old cuts: after each new chunk end, the splice goes back to
-  copy mode if the end is after the changed bytes and is a usable old cut. The
+  copy mode (it copies old entries by ID) if the end is after the changed
+  bytes and is a usable old cut. The
   old cut at the end of the old content is usable only if the size and the
   tail do not change. From there, the splice copies the old entries by ID.
 - Use of whole nodes: in copy mode, a whole old manifest node that ends
@@ -118,7 +121,6 @@ A `FileWriter` keeps the bytes that are not cut yet in blocks of 1 MiB. It
 cuts a chunk when it holds `max` bytes. The first chunk of FastCDC ends in the
 first `max` bytes, and no later byte can move it. Thus a stream holds less
 than `max` plus one block. This is about 17 MiB at the 16 MiB limit of `max`.
-At the default profile, it is less than 64 KiB.
 
 A write step makes a clone of the writer. The clone shares the full blocks.
 It copies only the last block (1 MiB at most). Thus a step does not make the
@@ -135,7 +137,8 @@ times that memory. For example, 8 streams with 16 MiB chunks use about
 ### Metadata on the chunk store
 
 The five metadata maps (manifest, refcount, xattr, inode and directory) are
-prolly trees (see [metadata-maps.md](metadata-maps.md)). A tree node is one
+prolly trees (search trees whose node cuts come from the content, see
+[metadata-maps.md](metadata-maps.md)). A tree node is one
 object of the chunk store. SliceFS stores a metadata value (`put_value`) as a
 file: FastCDC chunks under a manifest. The root record, the commit and the
 pages of a manifest list are not values: each one is one engine object of its
@@ -219,11 +222,11 @@ another), and the command is `crates/slicefs/src/rehash.rs`.
 ### Checks
 
 - The command holds the shared store lock of `<src>` (`header::lock_read_mount`)
-  from the start to the end, so `slicefs gc` and the collector of a mount run
-  no round beside it.
-- It takes no lock of `<dst>`. The copy holds the lease of the branch of
-  `<dst>`, so a second run into the same `<dst>` stops with the busy text of
-  the lease and changes no file.
+  from the start to the end. Thus `slicefs gc` and the collector of a mount do
+  not run a round at the same time.
+- It takes no lock of `<dst>`. The copy holds the lease (the right of one
+  writer to write a branch) of the branch of `<dst>`. Thus a second run into
+  the same `<dst>` stops with the text of a held lease, and changes no file.
 - It refuses a `<src>` while a branch of `<src>` has a writer (its lease: a
   mount holds it, or a mount did not end cleanly), and while the write log of
   `<src>` has records that no commit has. Both refusals start with
@@ -235,8 +238,9 @@ another), and the command is `crates/slicefs/src/rehash.rs`.
   (`<dst> exists and is not a copy of <src>`), and an unfinished copy with another
   hash or profile than the ones asked for.
 - It holds the commit of each kept ref of `<src>` until the end, so that no
-  collector frees what the run reads. It lists the refs again before the last
-  step; a new ref, a ref that moved or a ref that is gone stops the run.
+  collector frees what the run reads. It lists the refs again before the done
+  tag (step 5); a new ref, a ref that moved or a ref that is gone stops the
+  run.
 - A `<dst>` that is a done copy of `<src>` is not changed: the command says so
   and stops (after the copy was done, a mount can write it).
 
@@ -258,7 +262,7 @@ job.
 |------|--------------|-------------------------|
 | 1. Checks | lock, header, branch writers, write log, the state of `<dst>` | nothing written |
 | 2. Header | the header of `<dst>` (hash and chunks lines of the target, `rehash-of`), in one durable write | a header and no object; not done |
-| 3. Copy | new objects in `<dst>`, with the temp files in `rehash-tmp`; then the commit objects; then a sync of the new chunk store | objects in `<dst>`; not done; the next run starts again from the first value, and objects that are there are hits |
+| 3. Copy | new objects in `<dst>`, with the temp files in `rehash-tmp`; then the commit objects; then a sync of the new chunk store | objects in `<dst>`; not done; the next run starts again from the first value, and the store keeps the objects that are there (a dedup hit) |
 | 4. Switch | one commit of the branch of `<dst>` (`--branch`, default this host), whose head is the new head commit; then each other kept ref, made from the commit of the switch | the commit and some of the refs; not done; the next run commits the branch again and makes the refs that are not there |
 | 5. Done | the tag `sys/rehash-done` | a done copy |
 | 6. Report | `rehash-tmp` is removed; the report | done |
@@ -268,26 +272,30 @@ of an S3 store are in the folder `rehash-tmp` of that store on this machine.
 
 An error that is not a crash (a damaged object or a failed read in `<src>`, a
 failed write in `<dst>`) removes `rehash-tmp` before the command returns. The
-message says that the copy is not done and that the same command finishes it.
+message says that the copy is not done and that the same command completes
+it.
 
 ### Conversion
 
-- The run reads each value (a file content, and a spilled xattr value) from
+- The run reads each value (a file content, and an xattr value that is stored
+  as a value of its own, a "spilled" value) from
   `<src>` with verified reads. It streams the value, in windows of 1 MiB, into
-  a `FileWriter` of `<dst>`. That store is open with the target hash and the target chunk
-  profile. Thus a file gets the key of a fresh write of its bytes under the
-  target hash and profile. The tree is not translated node by node, because
-  the manifest node cuts depend on the IDs (`is_cut`).
-- The objects that hold keys are translated: the pages of the manifest lists
-  and the root record. Each key is replaced by its new key.
-- The five map trees are rebuilt: each old tree is read in key order with a
-  cursor, each value is translated, and the entries go into a
+  a `FileWriter` of `<dst>`. That store is open with the target hash and the
+  target chunk profile. Thus a file gets the key of a new write of its bytes
+  with the target hash and profile. The run does not translate the tree node
+  by node, because the cuts of the manifest nodes depend on the IDs
+  (`is_cut`).
+- The run translates the objects that hold keys: the pages of the manifest
+  lists and the root record. It replaces each key with its new key.
+- The run builds the five map trees again: it reads each old tree in key
+  order with a cursor, translates each value, and puts the entries into a
   `prolly::Builder` of `<dst>` with the boundary salt of the store (see
   [metadata-maps.md](metadata-maps.md)).
-- Directory entry keys (the directory inode number and the name) and inode
-  records are not content addresses. They are copied and do not change.
-- Each value is written to `<dst>`, also one whose key already has the target
-  tag: `<dst>` has none of them.
+- The keys of directory entries (the inode number of the directory and the
+  name) and the inode records are not content addresses. The run copies them,
+  and they do not change.
+- The run writes each value to `<dst>`, also a value whose key already has the
+  target tag: `<dst>` has none of them.
 - The run verifies each read with the hasher of the tag of the object. A
   damaged object, an object that is not there, or an unknown tag stops the run
   before the switch. The error names the node kind and the cause.
@@ -296,21 +304,21 @@ message says that the copy is not done and that the same command finishes it.
   chunk, at most 32 merge inputs of 64 KiB each). Rows that get one new key
   are merged. The run drops a row whose object is not there, and the report
   counts it.
-- One new commit object is written for each live commit, parents first.
+- The run writes one new commit object for each live commit, parents first.
 
 ### Old-to-new map
 
 - The map gives the new key of a (node kind, old key) that the run already
-  did, so a value that many inodes, roots or refs share is done once. Its keys
-  are files and nodes, not chunks: chunks dedup by themselves under the target
-  hash.
-- A miss only costs a write with the same result. So a map that a crash lost
-  or cut is safe, and each run makes a new map file.
+  did. Thus the run does a value that many inodes, roots or refs share only
+  one time. Its keys are files and nodes, not chunks: a chunk that occurs again
+  gets the same ID under the target hash, so the store keeps one copy.
+- A key that is not in the map only costs a write with the same result. Thus
+  a map that a crash lost or cut is safe, and each run makes a new map file.
 - On disk: one file in the temp folder of the run, a hash table of 67-byte
   slots (kind, old key, new key). A key that finds its slot full goes to the
   next slot. A new file has 2^16 slots (4.4 MB). At
-  half load it grows to twice the slots. So a distinct key costs 134 to 268
-  bytes of disk.
+  half load it grows to two times the slots. Thus a distinct key uses 134 to
+  268 bytes of disk.
 - In RAM: a direct-mapped cache of `CACHE_SLOTS` (2^14) slots, about 1.1 MB. It
   is made once and does not grow with the number of keys.
 
@@ -320,7 +328,7 @@ message says that the copy is not done and that the same command finishes it.
   values is open at a time (root record, map, manifest list, content), with one
   1 MiB read window, one reader and one writer each. In addition there are the
   map cache and the fixed buffers of the refcount sort. No value and no map is
-  read into RAM whole.
+  read into RAM as a whole.
 - RAM grows with the count of refs: one live commit for the head and each
   distinct ref target, about 100 bytes each plus 4 bytes per live parent (at
   most 255 parents). The list of the refs holds, for each ref, its name, its
@@ -368,8 +376,9 @@ these lines:
 
 A front that writes holds one engine writer with a lease. The writer has no
 branch, or it is the writer of a branch. A front that only reads holds one
-engine reader of each pack, or the reader of one commit, and makes no lease. The front keeps no cache of objects: a read gives the bytes that were
-asked for, and no more.
+engine reader of each pack, or the reader of one commit, and makes no lease.
+The front keeps no cache of objects: a read gives the bytes that were asked
+for, and no more.
 
 The engine puts the objects into packs. Each pack has one writer. The
 collector deletes packs (see
@@ -384,8 +393,9 @@ and compaction, is removed.
   packs. It does not read the backend for this.
 - The front has no GC of its own. `slicefs gc` and the mount thread run the
   collector of the engine (`storage_engine::collect`). The leases and the
-  holds of the engine make it safe to run the collector at the same time as
-  the front (see [Collect](storage-many-writers.md#collect)).
+  holds (the claim of a reader on a commit) of the engine make it safe to run
+  the collector at the same time as the front (see
+  [Collect](storage-many-writers.md#collect)).
 
 ## Compression
 

@@ -2,15 +2,107 @@
 phase: 43-cleanup-docs-and-close-out
 plan: 07
 subsystem: docs
-status: in-progress
+status: complete
 tags: [qual-05, docs, chunk-store, af-plain]
 requires: [43-05]
+provides:
+  - "docs/design/chunk-store.md describes the chunk store as built: the front over the engine, FastCDC chunks and the chunk profile, tagged object IDs with one hash for each store, manifests and splice, rehash, compression and durability"
+  - "The removed pack store of the crate (from Pack files to the end of the old page) is cut"
+affects: [43-09]
+tech-stack:
+  added: []
+  patterns: []
+key-files:
+  created:
+    - .planning/phases/43-cleanup-docs-and-close-out/43-07-SUMMARY.md
+  modified:
+    - docs/design/chunk-store.md
+decisions:
+  - "The two measurement tables of the splice (small splices, Docker bigwrite) are cut: no value of them is in the code at the base, and the bigwrite table was measured on the removed pack store"
+  - "The section Why (the blockset store, macOS CI numbers) is cut: it describes a store that is gone, and git keeps it"
 requirements: [QUAL-05]
+metrics:
+  duration: "about 1 h 45 min"
+  completed: 2026-12-09
+actuals:
+  tokens: 15500
+  tasks: 3
+  commits: 3
+plan_head_before: f892e935005c5f473a6bb9a9e1bac2b674c3411f
+plan_head_after: 8406401d8e751fcfaba68f791593b223793d7e13
 ---
 
 # Phase 43 Plan 07: chunk-store.md matches the code Summary
 
-Work in progress.
+`docs/design/chunk-store.md` now describes the chunk store as the code at the base (`f892e935`) has it. The old page had 1,889 lines; the new page has 415 lines. Each statement that names a code item, a number, a file or a flag has a row in the fact table below. The page went through af:plain section by section.
+
+The `commits` count and `plan_head_after` are measured before the commit of this SUMMARY.
+
+## What changed
+
+Kept and corrected (the part before "Pack files"):
+
+- The title and the status banner: the page is no longer "historical". The intro says that `ChunkStore` is a front over the storage engine, and names the four parts of the crate and the re-export of `object-core`.
+- Goals: the chunk profile is in the store header (the object under the tag `sys/format`), not in a `FORMAT` file. A store has one hash for its life. The goals of the removed store (append-only packs of the crate, online GC of the crate) are gone.
+- Objects: the kinds of the engine (`K_CHUNK` 0, `K_SFM` 1) and `put_kind`.
+- File manifest: the test claim is now what the test asserts (at most 6 new nodes, not "2 new nodes of 379").
+- Splice: kept; the claims are checked against `file.rs`. The two measurement tables are cut (see below).
+- Metadata on the chunk store: the `RootUpdate` record and the registry are gone; a commit is `ChunkStore::commit_branch` (objects durable first, then `BranchLog::commit`).
+- Object IDs and the hash: the hashers are in `crates/object-core/src/hash.rs`. A different `--hash` is refused (`msg_hash_differs`), not a change of the write hash. The engine checks each object with the hash of the store, so the old claims "each object is verified with the hasher of its own tag", "the flag stays when the store goes back to BLAKE3-256" and "objects of the old hash stay readable" are removed.
+- Rehash: the lock of the source stays; there is no lock of the copy (the lease of its branch); no `mount.lock` check; the branch-writer refusal; the hold of each kept ref and the second listing of the refs; 6 steps (the sync is part of step 3, and step 4 also makes the other refs); the temp folder of an S3 store; the RAM bound without the removed cap of refs; the current progress and report lines.
+
+New short sections (in the place of the cut part): "Where the objects go", "Compression" (more than 1/16 smaller, default level 1), "Durability" (`ChunkStore::sync` and `Writer::flush`, `commit_branch`, `close`), "Where to read more".
+
+## Cut sections
+
+| Section of the old page | Why it is cut |
+|---|---|
+| Status banner and "Original status" | the page describes the store as built now |
+| Why | the measurements of the replaced blockset store; that store is gone |
+| Splice: "Small splices" table | its numbers are not in the code or the tests at the base |
+| Splice: Docker bigwrite table and its notes | measured on the removed pack store (GC off, pack buffers) |
+| Pack files | the pack files of the removed store of this crate; the engine has its own packs |
+| Index on disk, Index baseline, Index results, Index size | the LSM index of the removed store |
+| Idle merge | a merge of the removed index |
+| Index with a cold page cache | measurements of the removed index |
+| Dedup, Locality cache | the dedup path and cache of the removed store |
+| Compression (old) | "zstd level 3, kept if 1/8 smaller" is not the code; new section written |
+| Durability and crash safety (old) | the sync rules of the removed packs; new section written |
+| Storage strategies | strategies of the removed pack store |
+| GC, Full GC, GC pacing | the GC of the removed store; the engine has its collector |
+| Read path, Write path | the paths of the removed store |
+| Plan (one PR each) | a plan of the removed store |
+| Measurements to take, Results (2026-11-18) | measurements of the removed store |
+
+## Checks
+
+At `8406401d` (the base is `f892e935`):
+
+```
+$ python3 -I scripts/docs-check.py pages docs/design/chunk-store.md
+pages: ok
+$ python3 -I scripts/docs-check.py facts .planning/phases/43-cleanup-docs-and-close-out/43-07-SUMMARY.md docs/design/chunk-store.md
+docs/design/chunk-store.md: 204 fact rows
+facts: ok
+$ python3 -I scripts/docs-check.py same-facts DRAFT docs/design/chunk-store.md
+same-facts: ok
+$ python3 -I scripts/docs-check.py inbound docs/design/chunk-store.md
+inbound: ok
+```
+
+DRAFT is the page before the af:plain pass (commit `ffc2770b`); it is not committed. `git diff --name-only origin/develop...HEAD` lists no `.rs` file.
+
+## Deviations from Plan
+
+1. **Launcher rule over the plan: no merge.** The plan says to merge the PR when `gh pr checks` exits 0 and then to remove the worktree. The launcher said not to merge. The PR is open; the worktree and the branch stay.
+2. **Launcher rule over the plan: no STATE.md, ROADMAP.md or REQUIREMENTS.md update.** These steps of the executor are skipped.
+3. **Branch name.** The commits are on `docs/43-07-chunk-store` (the branch that the plan and the launcher name), not on an `agent-*` branch.
+4. **[Rule 1 - Bug] Stale doc comments not used as sources.** `crates/object-core/src/hash.rs:4-7` and `crates/slicefs/src/header.rs:663-665` still say that a store can change its write hash. The code (`crates/storage-engine/src/pack.rs:115`, `crates/slicefs/src/content.rs:278`) refuses that. The page follows the code. `crates/metadata/src/store_io.rs:10-11` ("a commit syncs its active pack once, then logs the root") is stale too. These comments are not changed (no Rust change in this plan); plan 43-09 can list them in its follow-up issue.
+5. **Measurement tables cut.** The splice tables have no source in the tree, so they cannot have a fact row (see "Cut sections").
+
+## Known Stubs
+
+None.
 
 ## Fact check
 
@@ -56,7 +148,7 @@ Work in progress.
 | 38 | docs/design/chunk-store.md | the test with 200,000 chunks: at most 6 new nodes | crates/chunk-store/src/file.rs:989 | `assert!(added <= 6, "insert: {added} new nodes of {nodes}");` |
 | 39 | docs/design/chunk-store.md | the test of 200,000 chunks | crates/chunk-store/src/file.rs:980 | `let base = fake(200_000);` |
 | 40 | docs/design/chunk-store.md | chunk_store::file::splice makes the key of edited content without a full re-chunk | crates/chunk-store/src/file.rs:769 | `pub fn splice(` |
-| 41 | docs/design/chunk-store.md | splice inputs: base, keep, changed, new_len, src | crates/chunk-store/src/file.rs:705 | `keep: u64,` |
+| 41 | docs/design/chunk-store.md | splice inputs: base, keep, changed, new_len, src | crates/chunk-store/src/file.rs:772 | `keep: u64,` |
 | 42 | docs/design/chunk-store.md | the overlay of an open file calls splice | crates/slicefs/src/filesystem.rs:4510 | `content::splice(cs, old_root.as_ref(), ov.visible, &[], new_size, &mut src)` |
 | 43 | docs/design/chunk-store.md | restart at the largest old cut strictly below the first changed byte | crates/chunk-store/src/file.rs:764 | `old cut strictly below the first changed byte (a cut at a byte depends on` |
 | 44 | docs/design/chunk-store.md | the old cut at the end of the base is usable only if the size and the tail stay | crates/chunk-store/src/file.rs:766 | `cut. The old cut at the end of the base is usable only if the size and` |
@@ -135,93 +227,105 @@ Work in progress.
 | 117 | docs/design/chunk-store.md | the refusal of an open of an unfinished copy | crates/slicefs/src/header.rs:512 | `the copy of rehash into {} is not done: run the same slicefs rehash command again` |
 | 118 | docs/design/chunk-store.md | the opens that are refused: a mount, scrub, a command | crates/slicefs/src/rehash.rs:42 | `//! object under the tag `sys/format`) has the line `rehash-of <node of src>`` |
 | 119 | docs/design/chunk-store.md | step 1 checks; nothing written | crates/slicefs/src/rehash.rs:48 | `//! 1. Checks (lock, header, branch writers, write log, the state of` |
-| 120 | docs/design/chunk-store.md | step 2 the header in one durable write | crates/slicefs/src/rehash.rs:51 | `//! 2. The new header of `<dst>`: the hash and chunks lines of the target and` |
-| 121 | docs/design/chunk-store.md | step 3 the copy, the commit objects, a sync | crates/slicefs/src/rehash.rs:54 | `//! 3. The copy of the values, with the temp files in `<dst>/rehash-tmp/`;` |
-| 122 | docs/design/chunk-store.md | step 4 the switch, default this host | crates/slicefs/src/rehash.rs:57 | `//! 4. The switch: one commit of the branch of `<dst>` (the branch that` |
-| 123 | docs/design/chunk-store.md | step 4 the other refs follow the switch | crates/slicefs/src/rehash.rs:63 | `//!    The other refs follow the switch: each is made under its engine name,` |
-| 124 | docs/design/chunk-store.md | step 5 the tag sys/rehash-done | crates/slicefs/src/rehash.rs:70 | `//! 5. The tag `sys/rehash-done`, made last (it is durable when it exists).` |
-| 125 | docs/design/chunk-store.md | step 6 rehash-tmp removed and the report | crates/slicefs/src/rehash.rs:72 | `//! 6. `rehash-tmp` is removed and the report is made.` |
-| 126 | docs/design/chunk-store.md | a run again finishes the job | crates/slicefs/src/rehash.rs:74 | `//! The same command again after a crash at any step finishes the job: the` |
-| 127 | docs/design/chunk-store.md | the switch commits the branch after the sync | crates/slicefs/src/rehash.rs:702 | `cs_dst.commit_branch(&log, chunk_store::ObjectId(new_head.0)` |
-| 128 | docs/design/chunk-store.md | the --branch of the switch | crates/slicefs-cli/src/cli.rs:89 | `pub branch: Option<String>,` |
-| 129 | docs/design/chunk-store.md | the temp folder of a directory store is dst/rehash-tmp | crates/slicefs/src/content.rs:314 | `store.join(REHASH_TMP_DIR)` |
-| 130 | docs/design/chunk-store.md | the temp folder of an S3 store is in the folder of the store on this machine | crates/slicefs/src/content.rs:312 | `return home.join(REHASH_TMP_DIR);` |
-| 131 | docs/design/chunk-store.md | the name rehash-tmp | crates/slicefs/src/content.rs:305 | `pub const REHASH_TMP_DIR: &str = "rehash-tmp";` |
-| 132 | docs/design/chunk-store.md | an error that is not a crash removes rehash-tmp | crates/slicefs/src/rehash.rs:372 | `let _ = remove_tmp(app, dst);` |
-| 133 | docs/design/chunk-store.md | the error text says to run the command again | crates/slicefs/src/rehash.rs:623 | `The copy in {} is not done and is refused at open; run the same slicefs rehash command again to finish it.` |
-| 134 | docs/design/chunk-store.md | a value is streamed in windows of 1 MiB | crates/metadata/src/rehash/mod.rs:80 | `pub const WINDOW: usize = 1 << 20;` |
-| 135 | docs/design/chunk-store.md | into a FileWriter of the target store with the target hasher and profile | crates/metadata/src/rehash/mod.rs:14 | `//!   verified, a read window of [`WINDOW`] bytes) into a [`FileWriter`] of` |
-| 136 | docs/design/chunk-store.md | the tree is not translated node by node because of is_cut | crates/metadata/src/rehash/mod.rs:19 | `//!   (`is_cut`), so only the real writer gives the fresh-write key.` |
-| 137 | docs/design/chunk-store.md | the manifest list pages and the root record are translated | crates/metadata/src/rehash/mod.rs:20 | `//! - **Translation of a key-carrying object.** The manifest lists (paged` |
-| 138 | docs/design/chunk-store.md | the map trees are rebuilt with prolly::Builder and the boundary salt | crates/metadata/src/rehash/mod.rs:33 | `//!   hold no key), and the entries go into a `prolly::Builder` of the` |
-| 139 | docs/design/chunk-store.md | inode records and directory entries are copied | crates/metadata/src/rehash/mod.rs:32 | `//!   inline one copied; an inode record and a directory entry copied, they` |
-| 140 | docs/design/chunk-store.md | each value is written to the target, also one with the target tag | crates/metadata/src/rehash/mod.rs:46 | `//! Every value is written to the target store, also one whose key already has` |
-| 141 | docs/design/chunk-store.md | a refcount row is new key, count, row index; KEY_BYTES + 16 = 49 bytes | crates/metadata/src/rehash/mod.rs:167 | `const REF_ROW: usize = KEY_BYTES + 16;` |
-| 142 | docs/design/chunk-store.md | a 4 MiB sort chunk, 32 merge inputs of 64 KiB | crates/metadata/src/rehash/mod.rs:59 | `//! of the sorter (a 4 MiB sort chunk, 32 merge inputs of 64 KiB). No value` |
-| 143 | docs/design/chunk-store.md | rows of one new key are merged | crates/metadata/src/rehash/mod.rs:39 | `//!   store, and rows that get one new key are merged (saturating sum).` |
-| 144 | docs/design/chunk-store.md | a row of a missing object is dropped and counted | crates/metadata/src/rehash/mod.rs:567 | `self.stats.stale_refcounts += 1;` |
-| 145 | docs/design/chunk-store.md | the map: (node kind, old key) to new key, a value shared is done once | crates/metadata/src/rehash/map.rs:1 | `//! The old-to-new map of a rehash run: (node kind, old key) -> new key, so` |
-| 146 | docs/design/chunk-store.md | a miss is a rewrite with the same result; a new directory each run | crates/metadata/src/rehash/map.rs:7 | `//! never trusted across runs: the caller gives a new directory each run.` |
-| 147 | docs/design/chunk-store.md | a slot is 67 bytes: kind, old key, new key | crates/metadata/src/rehash/map.rs:28 | `pub const SLOT: usize = 1 + 2 * KEY_BYTES;` |
-| 148 | docs/design/chunk-store.md | a new file has 2^16 slots (4.4 MB) | crates/metadata/src/rehash/map.rs:34 | `pub const START_SLOTS: u64 = 1 << 16;` |
-| 149 | docs/design/chunk-store.md | at half load it grows to twice the slots | crates/metadata/src/rehash/map.rs:11 | `//! probing, read and written at offsets. At half load it grows to twice the` |
-| 150 | docs/design/chunk-store.md | CACHE_SLOTS is 2^14, about 1.1 MB | crates/metadata/src/rehash/map.rs:31 | `pub const CACHE_SLOTS: usize = 1 << 14;` |
-| 151 | docs/design/chunk-store.md | RAM does not grow with the object count | crates/metadata/src/rehash/mod.rs:54 | `//! RAM does not grow with the object count: per value one read window, one` |
-| 152 | docs/design/chunk-store.md | a live commit is about 100 bytes plus 4 per live parent, at most 255 parents | crates/slicefs/src/rehash.rs:430 | `/// a [`LiveCommit`] of about 100 bytes plus 4 bytes per live parent (at most` |
-| 153 | docs/design/chunk-store.md | a note is at most 8 KiB | crates/slicefs/src/rehash.rs:432 | `/// listing of the refs (`infos`) holds, for each ref, its name, its note (at` |
-| 154 | docs/design/chunk-store.md | the map of the commits is about 70 bytes each; a 16-byte frame per commit | crates/slicefs/src/rehash.rs:435 | `/// commit, about 70 bytes) and the stack of [`parents_first`] (at most one` |
-| 155 | docs/design/chunk-store.md | each commit is read again, one at a time | crates/slicefs/src/rehash.rs:676 | `// read again here, one at a time (review IN-03): only the old-to-new map` |
-| 156 | docs/design/chunk-store.md | the report shows the disk usage of both | crates/slicefs/src/rehash.rs:745 | `"store disk usage: source {} bytes ({} packs), copy {} bytes ({} packs)",` |
-| 157 | docs/design/chunk-store.md | --dry-run takes the shared lock and the same checks, writes nothing | crates/slicefs/src/rehash.rs:83 | `//! `--dry-run` takes the shared lock, makes the same checks of `<src>`, then` |
-| 158 | docs/design/chunk-store.md | the dry-run map is in the system temp dir (TMPDIR), about 134 bytes per key | crates/slicefs/src/rehash.rs:86 | `//! the system temp dir (`TMPDIR`) that is removed at the end, so each shared` |
-| 159 | docs/design/chunk-store.md | the dry-run map dir is a new temp dir | crates/slicefs/src/rehash.rs:767 | `let map_tmp = tempfile::Builder::new().prefix("slicefs-rehash-dry-").tempdir()?;` |
-| 160 | docs/design/chunk-store.md | the dry-run report of objects of another hash | crates/slicefs/src/rehash.rs:787 | `"Objects of another hash: {}, about {} bytes. A real run writes every value into the new store; this is an estimate of how many objects change their hash.",` |
-| 161 | docs/design/chunk-store.md | progress: checks passed | crates/slicefs/src/rehash.rs:336 | `progress("rehash: checks passed");` |
-| 162 | docs/design/chunk-store.md | progress: header of the new store written | crates/slicefs/src/rehash.rs:360 | `progress("rehash: header of the new store written");` |
-| 163 | docs/design/chunk-store.md | progress: synced | crates/slicefs/src/rehash.rs:695 | `progress("rehash: synced");` |
-| 164 | docs/design/chunk-store.md | progress: switch | crates/slicefs/src/rehash.rs:703 | `progress("rehash: switch");` |
-| 165 | docs/design/chunk-store.md | progress: refs | crates/slicefs/src/rehash.rs:711 | `progress(&format!("rehash: refs: {refs_done} more refs copied"));` |
-| 166 | docs/design/chunk-store.md | progress: copy done | crates/slicefs/src/rehash.rs:729 | `progress("rehash: copy done");` |
-| 167 | docs/design/chunk-store.md | the copy line | crates/slicefs/src/rehash.rs:229 | `"rehash: copy: root {} of {}: {} values read ({} bytes), {} written",` |
-| 168 | docs/design/chunk-store.md | every 5 s | crates/slicefs/src/rehash.rs:130 | `pub const PROGRESS_EVERY: Duration = Duration::from_secs(5);` |
-| 169 | docs/design/chunk-store.md | progress on stderr, report on stdout | crates/slicefs/src/rehash.rs:810 | `println!("{report}");` |
-| 170 | docs/design/chunk-store.md | report line 1 | crates/slicefs/src/rehash.rs:740 | `format!("Rehash to {name}, chunk profile {profile}: {} roots ({} refs), copied into {}.", stats.roots_total, infos.len(), dst.display()),` |
-| 171 | docs/design/chunk-store.md | report line Read | crates/slicefs/src/rehash.rs:741 | `format!("Read: {} values, {} bytes; each object read was verified.", stats.values_read, stats.bytes_read),` |
-| 172 | docs/design/chunk-store.md | report line Written | crates/slicefs/src/rehash.rs:742 | `format!("Written: {} values; objects put: {} ({} bytes before compression).", stats.values_written, stats.objects_written, stats.stored_bytes_written),` |
-| 173 | docs/design/chunk-store.md | report line Stale | crates/slicefs/src/rehash.rs:743 | `format!("Stale refcount rows dropped: {}. The source store was not changed.", stats.stale_refcounts),` |
-| 174 | docs/design/chunk-store.md | a writer front holds one engine writer with a lease and no branch; a reader front a reader of every pack and no lease | crates/chunk-store/src/engine.rs:5 | `holds one engine [`Writer`] (tag-less: it has a lease, and no branch). A` |
-| 175 | docs/design/chunk-store.md | a front can also be over the writer of a branch | crates/chunk-store/src/engine.rs:286 | `/// A front over the writer of a branch. `store` is the one that` |
-| 176 | docs/design/chunk-store.md | a front that only reads can hold the reader of one commit and no lease | crates/chunk-store/src/engine.rs:298 | `/// A front that only reads a commit: the reader of a branch or of a tag` |
-| 177 | docs/design/chunk-store.md | a pack is created once by its writer and deleted by the collector | docs/design/storage-many-writers.md:65 | `created once by its writer, deleted by the collector` |
-| 178 | docs/design/chunk-store.md | the front caches no object | crates/chunk-store/src/engine.rs:7 | `lease. Nothing here caches an object: a read gives the bytes that were` |
-| 179 | docs/design/chunk-store.md | the earlier pack store of this crate is gone | crates/chunk-store/src/lib.rs:12 | `//! The old store of this crate (append-only pack files with an LSM index, GC` |
-| 180 | docs/design/chunk-store.md | Tuning::max_object is 1 MiB by default | crates/storage-engine/src/store.rs:92 | `max_object: 1 << 20,` |
-| 181 | docs/design/chunk-store.md | Tuning::max_object follows the max chunk of the profile | crates/storage-engine/src/store.rs:139 | `max_object: d.max_object.max(chunk),` |
-| 182 | docs/design/chunk-store.md | a longer object is TooLarge; 1 MiB or the max chunk, at most 16 MiB | crates/chunk-store/src/engine.rs:28 | `//! - An object is at most `Tuning::max_object` bytes (1 MiB, or the max chunk` |
-| 183 | docs/design/chunk-store.md | the error TooLarge | crates/chunk-store/src/lib.rs:38 | `TooLarge(usize),` |
-| 184 | docs/design/chunk-store.md | a writer looks at its own objects and the tables of the packs, no backend read | crates/chunk-store/src/engine.rs:533 | `looks at its own objects and at the tables of the packs: no read of the` |
-| 185 | docs/design/chunk-store.md | the collector of the engine, storage_engine::collect, run by slicefs gc and the mount thread | crates/chunk-store/src/engine.rs:507 | `/// the engine (`storage_engine::collect`, run by `slicefs gc` and by the` |
-| 186 | docs/design/chunk-store.md | the collector function | crates/storage-engine/src/collect.rs:118 | `pub fn collect(store: &Store, refs: &dyn Refs, o: &CollectOptions)` |
-| 187 | docs/design/chunk-store.md | stored as it is or as one zstd frame | crates/storage-engine/src/pack.rs:9 | `//! An object is stored as it is, or as one zstd frame when that is smaller.` |
-| 188 | docs/design/chunk-store.md | used only when shorter than len - len/16 (more than 1/16 smaller) | crates/storage-engine/src/pack.rs:91 | `let worth = data.len() - data.len() / 16;` |
-| 189 | docs/design/chunk-store.md | the ID is the hash of the uncompressed bytes | crates/object-core/src/lib.rs:14 | `then the 32-byte digest of the uncompressed bytes. The` |
-| 190 | docs/design/chunk-store.md | Options::zstd_level is the zstd level of new objects | crates/chunk-store/src/engine.rs:59 | `pub zstd_level: i32,` |
-| 191 | docs/design/chunk-store.md | the default level of the front is 1 | crates/chunk-store/src/engine.rs:97 | `zstd_level: 1,` |
-| 192 | docs/design/chunk-store.md | level 0 is the default level of zstd (3) | crates/chunk-store/src/engine.rs:31 | `//! - The zstd level 0 is the default level of zstd (3), not "no compression".` |
-| 193 | docs/design/chunk-store.md | a level out of range is refused | crates/chunk-store/src/engine.rs:251 | `the zstd level is out of range` |
-| 194 | docs/design/chunk-store.md | BIG_OBJECT is 1 MiB | crates/storage-engine/src/pack.rs:75 | `pub const BIG_OBJECT: usize = 1 << 20;` |
-| 195 | docs/design/chunk-store.md | a big object is compressed in one shared buffer under a lock | crates/storage-engine/src/pack.rs:84 | `/// compressed into one shared buffer under a lock, and only a result that is` |
-| 196 | docs/design/chunk-store.md | big objects compress one at a time | crates/storage-engine/src/pack.rs:88 | `/// buffers. The cost is that big objects compress one at a time.` |
-| 197 | docs/design/chunk-store.md | ChunkStore::put: durable after ChunkStore::sync | crates/chunk-store/src/engine.rs:403 | `/// Stores an object. It is durable after [`ChunkStore::sync`].` |
-| 198 | docs/design/chunk-store.md | after Ok each earlier put is in a durable pack | crates/chunk-store/src/engine.rs:561 | `/// After Ok each earlier put is in a durable pack. In a mount daemon` |
-| 199 | docs/design/chunk-store.md | sync calls Writer::flush | crates/chunk-store/src/engine.rs:569 | `w.flush());` |
-| 200 | docs/design/chunk-store.md | ChunkStore::commit_branch: Writer::flush, then BranchLog::commit moves the head | crates/chunk-store/src/engine.rs:465 | `/// `BranchLog::commit` moves the head of the branch. The commit covers the` |
-| 201 | docs/design/chunk-store.md | the commit_branch function | crates/chunk-store/src/engine.rs:468 | `pub fn commit_branch(&self, log: &BranchLog` |
-| 202 | docs/design/chunk-store.md | ChunkStore::close makes the objects durable and gives the lease back | crates/chunk-store/src/engine.rs:591 | `/// Makes the objects durable and gives the lease back. Calls again are` |
-| 203 | docs/design/chunk-store.md | a lost lease makes each later write an error | crates/chunk-store/src/engine.rs:23 | `//! `Corrupt`: `metadata` turns each other kind into "damaged". A lost lease` |
-| 204 | docs/design/chunk-store.md | the engine makes the data durable and proves the root before a publish or commit | crates/storage-engine/src/writer.rs:1190 | `/// Ends the generation, makes its data durable, and proves that the root` |
+| 120 | docs/design/chunk-store.md | step 2 in the code: the header of the copy is written | crates/slicefs/src/rehash.rs:359 | `header::create_copy(app, dst, target, target_profile, tree_salt, node)?;` |
+| 121 | docs/design/chunk-store.md | step 3 in the code: the sync of the new chunk store | crates/slicefs/src/rehash.rs:694 | `cs_dst.sync().map_err(` |
+| 122 | docs/design/chunk-store.md | step 5 in the code: the done tag is written last | crates/slicefs/src/rehash.rs:728 | `header::write_done(&cs_dst)?;` |
+| 123 | docs/design/chunk-store.md | the overlay of an open file in crates/slicefs/src/filesystem.rs gives the splice inputs | crates/slicefs/src/filesystem.rs:2966 | `content::splice(cs, src.base.as_ref(), src.visible, &ranges, size, &mut src_io)` |
+| 124 | docs/design/chunk-store.md | step 2 the header in one durable write | crates/slicefs/src/rehash.rs:51 | `//! 2. The new header of `<dst>`: the hash and chunks lines of the target and` |
+| 125 | docs/design/chunk-store.md | step 3 the copy, the commit objects, a sync | crates/slicefs/src/rehash.rs:54 | `//! 3. The copy of the values, with the temp files in `<dst>/rehash-tmp/`;` |
+| 126 | docs/design/chunk-store.md | step 4 the switch, default this host | crates/slicefs/src/rehash.rs:57 | `//! 4. The switch: one commit of the branch of `<dst>` (the branch that` |
+| 127 | docs/design/chunk-store.md | step 4 the other refs follow the switch | crates/slicefs/src/rehash.rs:63 | `//!    The other refs follow the switch: each is made under its engine name,` |
+| 128 | docs/design/chunk-store.md | step 5 the tag sys/rehash-done | crates/slicefs/src/rehash.rs:70 | `//! 5. The tag `sys/rehash-done`, made last (it is durable when it exists).` |
+| 129 | docs/design/chunk-store.md | step 6 rehash-tmp removed and the report | crates/slicefs/src/rehash.rs:72 | `//! 6. `rehash-tmp` is removed and the report is made.` |
+| 130 | docs/design/chunk-store.md | a run again finishes the job | crates/slicefs/src/rehash.rs:74 | `//! The same command again after a crash at any step finishes the job: the` |
+| 131 | docs/design/chunk-store.md | the switch commits the branch after the sync | crates/slicefs/src/rehash.rs:702 | `cs_dst.commit_branch(&log, chunk_store::ObjectId(new_head.0)` |
+| 132 | docs/design/chunk-store.md | the --branch of the switch | crates/slicefs-cli/src/cli.rs:89 | `pub branch: Option<String>,` |
+| 133 | docs/design/chunk-store.md | the temp folder of a directory store is dst/rehash-tmp | crates/slicefs/src/content.rs:314 | `store.join(REHASH_TMP_DIR)` |
+| 134 | docs/design/chunk-store.md | the temp folder of an S3 store is in the folder of the store on this machine | crates/slicefs/src/content.rs:312 | `return home.join(REHASH_TMP_DIR);` |
+| 135 | docs/design/chunk-store.md | the name rehash-tmp | crates/slicefs/src/content.rs:305 | `pub const REHASH_TMP_DIR: &str = "rehash-tmp";` |
+| 136 | docs/design/chunk-store.md | an error that is not a crash removes rehash-tmp | crates/slicefs/src/rehash.rs:372 | `let _ = remove_tmp(app, dst);` |
+| 137 | docs/design/chunk-store.md | the error text says to run the command again | crates/slicefs/src/rehash.rs:623 | `The copy in {} is not done and is refused at open; run the same slicefs rehash command again to finish it.` |
+| 138 | docs/design/chunk-store.md | a value is streamed in windows of 1 MiB | crates/metadata/src/rehash/mod.rs:80 | `pub const WINDOW: usize = 1 << 20;` |
+| 139 | docs/design/chunk-store.md | into a FileWriter of the target store with the target hasher and profile | crates/metadata/src/rehash/mod.rs:14 | `//!   verified, a read window of [`WINDOW`] bytes) into a [`FileWriter`] of` |
+| 140 | docs/design/chunk-store.md | the tree is not translated node by node because of is_cut | crates/metadata/src/rehash/mod.rs:19 | `//!   (`is_cut`), so only the real writer gives the fresh-write key.` |
+| 141 | docs/design/chunk-store.md | the manifest list pages and the root record are translated | crates/metadata/src/rehash/mod.rs:20 | `//! - **Translation of a key-carrying object.** The manifest lists (paged` |
+| 142 | docs/design/chunk-store.md | the map trees are rebuilt with prolly::Builder and the boundary salt | crates/metadata/src/rehash/mod.rs:33 | `//!   hold no key), and the entries go into a `prolly::Builder` of the` |
+| 143 | docs/design/chunk-store.md | inode records and directory entries are copied | crates/metadata/src/rehash/mod.rs:32 | `//!   inline one copied; an inode record and a directory entry copied, they` |
+| 144 | docs/design/chunk-store.md | each value is written to the target, also one with the target tag | crates/metadata/src/rehash/mod.rs:46 | `//! Every value is written to the target store, also one whose key already has` |
+| 145 | docs/design/chunk-store.md | a refcount row is new key, count, row index; KEY_BYTES + 16 = 49 bytes | crates/metadata/src/rehash/mod.rs:167 | `const REF_ROW: usize = KEY_BYTES + 16;` |
+| 146 | docs/design/chunk-store.md | a 4 MiB sort chunk, 32 merge inputs of 64 KiB | crates/metadata/src/rehash/mod.rs:59 | `//! of the sorter (a 4 MiB sort chunk, 32 merge inputs of 64 KiB). No value` |
+| 147 | docs/design/chunk-store.md | rows of one new key are merged | crates/metadata/src/rehash/mod.rs:39 | `//!   store, and rows that get one new key are merged (saturating sum).` |
+| 148 | docs/design/chunk-store.md | a row of a missing object is dropped and counted | crates/metadata/src/rehash/mod.rs:567 | `self.stats.stale_refcounts += 1;` |
+| 149 | docs/design/chunk-store.md | the map: (node kind, old key) to new key, a value shared is done once | crates/metadata/src/rehash/map.rs:1 | `//! The old-to-new map of a rehash run: (node kind, old key) -> new key, so` |
+| 150 | docs/design/chunk-store.md | a miss is a rewrite with the same result; a new directory each run | crates/metadata/src/rehash/map.rs:7 | `//! never trusted across runs: the caller gives a new directory each run.` |
+| 151 | docs/design/chunk-store.md | a slot is 67 bytes: kind, old key, new key | crates/metadata/src/rehash/map.rs:28 | `pub const SLOT: usize = 1 + 2 * KEY_BYTES;` |
+| 152 | docs/design/chunk-store.md | a new file has 2^16 slots (4.4 MB) | crates/metadata/src/rehash/map.rs:34 | `pub const START_SLOTS: u64 = 1 << 16;` |
+| 153 | docs/design/chunk-store.md | at half load it grows to twice the slots | crates/metadata/src/rehash/map.rs:11 | `//! probing, read and written at offsets. At half load it grows to twice the` |
+| 154 | docs/design/chunk-store.md | CACHE_SLOTS is 2^14, about 1.1 MB | crates/metadata/src/rehash/map.rs:31 | `pub const CACHE_SLOTS: usize = 1 << 14;` |
+| 155 | docs/design/chunk-store.md | RAM does not grow with the object count | crates/metadata/src/rehash/mod.rs:54 | `//! RAM does not grow with the object count: per value one read window, one` |
+| 156 | docs/design/chunk-store.md | a live commit is about 100 bytes plus 4 per live parent, at most 255 parents | crates/slicefs/src/rehash.rs:430 | `/// a [`LiveCommit`] of about 100 bytes plus 4 bytes per live parent (at most` |
+| 157 | docs/design/chunk-store.md | a note is at most 8 KiB | crates/slicefs/src/rehash.rs:432 | `/// listing of the refs (`infos`) holds, for each ref, its name, its note (at` |
+| 158 | docs/design/chunk-store.md | the map of the commits is about 70 bytes each; a 16-byte frame per commit | crates/slicefs/src/rehash.rs:435 | `/// commit, about 70 bytes) and the stack of [`parents_first`] (at most one` |
+| 159 | docs/design/chunk-store.md | each commit is read again, one at a time | crates/slicefs/src/rehash.rs:676 | `// read again here, one at a time (review IN-03): only the old-to-new map` |
+| 160 | docs/design/chunk-store.md | the report shows the disk usage of both | crates/slicefs/src/rehash.rs:745 | `"store disk usage: source {} bytes ({} packs), copy {} bytes ({} packs)",` |
+| 161 | docs/design/chunk-store.md | --dry-run takes the shared lock and the same checks, writes nothing | crates/slicefs/src/rehash.rs:83 | `//! `--dry-run` takes the shared lock, makes the same checks of `<src>`, then` |
+| 162 | docs/design/chunk-store.md | the dry-run map is in the system temp dir (TMPDIR), about 134 bytes per key | crates/slicefs/src/rehash.rs:86 | `//! the system temp dir (`TMPDIR`) that is removed at the end, so each shared` |
+| 163 | docs/design/chunk-store.md | the dry-run map dir is a new temp dir | crates/slicefs/src/rehash.rs:767 | `let map_tmp = tempfile::Builder::new().prefix("slicefs-rehash-dry-").tempdir()?;` |
+| 164 | docs/design/chunk-store.md | the dry-run report of objects of another hash | crates/slicefs/src/rehash.rs:787 | `"Objects of another hash: {}, about {} bytes. A real run writes every value into the new store; this is an estimate of how many objects change their hash.",` |
+| 165 | docs/design/chunk-store.md | progress: checks passed | crates/slicefs/src/rehash.rs:336 | `progress("rehash: checks passed");` |
+| 166 | docs/design/chunk-store.md | progress: header of the new store written | crates/slicefs/src/rehash.rs:360 | `progress("rehash: header of the new store written");` |
+| 167 | docs/design/chunk-store.md | progress: synced | crates/slicefs/src/rehash.rs:695 | `progress("rehash: synced");` |
+| 168 | docs/design/chunk-store.md | progress: switch | crates/slicefs/src/rehash.rs:703 | `progress("rehash: switch");` |
+| 169 | docs/design/chunk-store.md | progress: refs | crates/slicefs/src/rehash.rs:711 | `progress(&format!("rehash: refs: {refs_done} more refs copied"));` |
+| 170 | docs/design/chunk-store.md | progress: copy done | crates/slicefs/src/rehash.rs:729 | `progress("rehash: copy done");` |
+| 171 | docs/design/chunk-store.md | the copy line | crates/slicefs/src/rehash.rs:229 | `"rehash: copy: root {} of {}: {} values read ({} bytes), {} written",` |
+| 172 | docs/design/chunk-store.md | every 5 s | crates/slicefs/src/rehash.rs:130 | `pub const PROGRESS_EVERY: Duration = Duration::from_secs(5);` |
+| 173 | docs/design/chunk-store.md | progress on stderr, report on stdout | crates/slicefs/src/rehash.rs:810 | `println!("{report}");` |
+| 174 | docs/design/chunk-store.md | report line 1 | crates/slicefs/src/rehash.rs:740 | `format!("Rehash to {name}, chunk profile {profile}: {} roots ({} refs), copied into {}.", stats.roots_total, infos.len(), dst.display()),` |
+| 175 | docs/design/chunk-store.md | report line Read | crates/slicefs/src/rehash.rs:741 | `format!("Read: {} values, {} bytes; each object read was verified.", stats.values_read, stats.bytes_read),` |
+| 176 | docs/design/chunk-store.md | report line Written | crates/slicefs/src/rehash.rs:742 | `format!("Written: {} values; objects put: {} ({} bytes before compression).", stats.values_written, stats.objects_written, stats.stored_bytes_written),` |
+| 177 | docs/design/chunk-store.md | report line Stale | crates/slicefs/src/rehash.rs:743 | `format!("Stale refcount rows dropped: {}. The source store was not changed.", stats.stale_refcounts),` |
+| 178 | docs/design/chunk-store.md | a writer front holds one engine writer with a lease and no branch; a reader front a reader of every pack and no lease | crates/chunk-store/src/engine.rs:5 | `holds one engine [`Writer`] (tag-less: it has a lease, and no branch). A` |
+| 179 | docs/design/chunk-store.md | a front can also be over the writer of a branch | crates/chunk-store/src/engine.rs:286 | `/// A front over the writer of a branch. `store` is the one that` |
+| 180 | docs/design/chunk-store.md | a front that only reads can hold the reader of one commit and no lease | crates/chunk-store/src/engine.rs:298 | `/// A front that only reads a commit: the reader of a branch or of a tag` |
+| 181 | docs/design/chunk-store.md | a pack is created once by its writer and deleted by the collector | docs/design/storage-many-writers.md:65 | `created once by its writer, deleted by the collector` |
+| 182 | docs/design/chunk-store.md | the front caches no object | crates/chunk-store/src/engine.rs:7 | `lease. Nothing here caches an object: a read gives the bytes that were` |
+| 183 | docs/design/chunk-store.md | the earlier pack store of this crate is gone | crates/chunk-store/src/lib.rs:12 | `//! The old store of this crate (append-only pack files with an LSM index, GC` |
+| 184 | docs/design/chunk-store.md | Tuning::max_object is 1 MiB by default | crates/storage-engine/src/store.rs:92 | `max_object: 1 << 20,` |
+| 185 | docs/design/chunk-store.md | Tuning::max_object follows the max chunk of the profile | crates/storage-engine/src/store.rs:139 | `max_object: d.max_object.max(chunk),` |
+| 186 | docs/design/chunk-store.md | a longer object is TooLarge; 1 MiB or the max chunk, at most 16 MiB | crates/chunk-store/src/engine.rs:28 | `//! - An object is at most `Tuning::max_object` bytes (1 MiB, or the max chunk` |
+| 187 | docs/design/chunk-store.md | the error TooLarge | crates/chunk-store/src/lib.rs:38 | `TooLarge(usize),` |
+| 188 | docs/design/chunk-store.md | a writer looks at its own objects and the tables of the packs, no backend read | crates/chunk-store/src/engine.rs:533 | `looks at its own objects and at the tables of the packs: no read of the` |
+| 189 | docs/design/chunk-store.md | the collector of the engine, storage_engine::collect, run by slicefs gc and the mount thread | crates/chunk-store/src/engine.rs:507 | `/// the engine (`storage_engine::collect`, run by `slicefs gc` and by the` |
+| 190 | docs/design/chunk-store.md | the collector function | crates/storage-engine/src/collect.rs:118 | `pub fn collect(store: &Store, refs: &dyn Refs, o: &CollectOptions)` |
+| 191 | docs/design/chunk-store.md | stored as it is or as one zstd frame | crates/storage-engine/src/pack.rs:9 | `//! An object is stored as it is, or as one zstd frame when that is smaller.` |
+| 192 | docs/design/chunk-store.md | used only when shorter than len - len/16 (more than 1/16 smaller) | crates/storage-engine/src/pack.rs:91 | `let worth = data.len() - data.len() / 16;` |
+| 193 | docs/design/chunk-store.md | the ID is the hash of the uncompressed bytes | crates/object-core/src/lib.rs:14 | `then the 32-byte digest of the uncompressed bytes. The` |
+| 194 | docs/design/chunk-store.md | Options::zstd_level is the zstd level of new objects | crates/chunk-store/src/engine.rs:59 | `pub zstd_level: i32,` |
+| 195 | docs/design/chunk-store.md | the default level of the front is 1 | crates/chunk-store/src/engine.rs:97 | `zstd_level: 1,` |
+| 196 | docs/design/chunk-store.md | level 0 is the default level of zstd (3) | crates/chunk-store/src/engine.rs:31 | `//! - The zstd level 0 is the default level of zstd (3), not "no compression".` |
+| 197 | docs/design/chunk-store.md | a level out of range is refused | crates/chunk-store/src/engine.rs:251 | `the zstd level is out of range` |
+| 198 | docs/design/chunk-store.md | BIG_OBJECT is 1 MiB | crates/storage-engine/src/pack.rs:75 | `pub const BIG_OBJECT: usize = 1 << 20;` |
+| 199 | docs/design/chunk-store.md | a big object is compressed in one shared buffer under a lock | crates/storage-engine/src/pack.rs:84 | `/// compressed into one shared buffer under a lock, and only a result that is` |
+| 200 | docs/design/chunk-store.md | big objects compress one at a time | crates/storage-engine/src/pack.rs:88 | `/// buffers. The cost is that big objects compress one at a time.` |
+| 201 | docs/design/chunk-store.md | ChunkStore::put: durable after ChunkStore::sync | crates/chunk-store/src/engine.rs:403 | `/// Stores an object. It is durable after [`ChunkStore::sync`].` |
+| 202 | docs/design/chunk-store.md | after Ok each earlier put is in a durable pack | crates/chunk-store/src/engine.rs:561 | `/// After Ok each earlier put is in a durable pack. In a mount daemon` |
+| 203 | docs/design/chunk-store.md | sync calls Writer::flush | crates/chunk-store/src/engine.rs:569 | `w.flush());` |
+| 204 | docs/design/chunk-store.md | ChunkStore::commit_branch: Writer::flush, then BranchLog::commit moves the head | crates/chunk-store/src/engine.rs:465 | `/// `BranchLog::commit` moves the head of the branch. The commit covers the` |
+| 205 | docs/design/chunk-store.md | the commit_branch function | crates/chunk-store/src/engine.rs:468 | `pub fn commit_branch(&self, log: &BranchLog` |
+| 206 | docs/design/chunk-store.md | ChunkStore::close makes the objects durable and gives the lease back | crates/chunk-store/src/engine.rs:591 | `/// Makes the objects durable and gives the lease back. Calls again are` |
+| 207 | docs/design/chunk-store.md | a lost lease makes each later write an error | crates/chunk-store/src/engine.rs:23 | `//! `Corrupt`: `metadata` turns each other kind into "damaged". A lost lease` |
+| 208 | docs/design/chunk-store.md | the engine makes the data durable and proves the root before a publish or commit | crates/storage-engine/src/writer.rs:1190 | `/// Ends the generation, makes its data durable, and proves that the root` |
 
 ## af:plain
 
 | file | kind | af:plain | same-facts |
 |---|---|---|---|
+| docs/design/chunk-store.md | rewritten | yes | ok |
+
+The page went through the af:plain skill in six calls (title to Objects; File manifest to Metadata on the chunk store; Object IDs and the hash; Rehash to Steps and crash states; Conversion to Report; Where the objects go to Where to read more).
+
+## Self-Check: PASSED
+
+- `docs/design/chunk-store.md` and this SUMMARY exist.
+- The commits `a3f69c1a`, `ffc2770b` and `8406401d` are in the branch.
