@@ -6,10 +6,10 @@ current_phase: 44
 current_phase_name: Engine correctness
 status: executing
 stopped_at: v2.6 roadmap created (Phases 44-51); next is /gsd-plan-phase 44
-last_updated: "2026-12-09T22:09:28.461Z"
+last_updated: "2026-12-09T22:10:50.535Z"
 last_activity: 2026-12-09
-last_activity_desc: Roadmap v2.6 created (8 phases, 31 of 31 requirements mapped)
-state_head: 4fd5d5def58e0207a622be5894f5b87fc3c8025e
+last_activity_desc: Phase 44 execution started
+state_head: d21a7a5562ae8a518d8c4aa1177060039d6da688
 progress:
   total_phases: 8
   completed_phases: 0
@@ -25,14 +25,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-09)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 44: Engine correctness (CORR-01, the #325 data-loss race, is the first plan)
+**Current focus:** Phase 44 — Engine correctness
 
 ## Current Position
 
-Phase: 44 (Engine correctness) — READY TO EXECUTE
-Plan: Not started
-Status: Ready to execute
-Last activity: 2026-12-09 — Roadmap v2.6 created (8 phases, 31 of 31 requirements mapped)
+Phase: 44 (Engine correctness) — EXECUTING
+Plan: 1 of 5
+Status: Executing Phase 44
+Last activity: 2026-12-09 — Phase 44 execution started
 
 Progress: [░░░░░░░░░░] 0%
 
