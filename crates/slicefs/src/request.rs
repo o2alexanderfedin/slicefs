@@ -39,6 +39,12 @@ fn remaining_at(deadline: Option<Instant>, now: Instant) -> Option<Duration> {
     deadline.map(|d| d.saturating_duration_since(now))
 }
 
+/// True when `deadline` is a time that has passed (`None`: never). For code
+/// that holds a deadline that it took earlier (`deadline()`).
+pub fn passed(deadline: Option<Instant>) -> bool {
+    remaining_at(deadline, now()).is_some_and(|left| left.is_zero())
+}
+
 /// The deadline of this thread's request, if it runs in a scope. Read it
 /// before a request moves work to another thread.
 pub fn deadline() -> Option<Instant> {
@@ -53,7 +59,7 @@ pub fn remaining() -> Option<Duration> {
 
 /// True when this thread runs a request whose deadline has passed.
 pub fn expired() -> bool {
-    remaining().is_some_and(|left| left.is_zero())
+    passed(deadline())
 }
 
 /// `limit`, cut to the time left to the deadline (no cut with no scope).

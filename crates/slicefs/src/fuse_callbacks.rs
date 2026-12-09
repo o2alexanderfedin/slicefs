@@ -26,13 +26,13 @@ use crate::pool::{Pool, DRAIN_WAIT};
 use crate::request::{RequestScope, REQUEST_MAX};
 use crate::util::ts;
 use crate::handlers::{
-    handle_create, handle_flush, handle_fsync, handle_fsyncdir, handle_getattr, handle_getlk,
+    handle_create, handle_fsyncdir, handle_getattr, handle_getlk,
     handle_getxattr, handle_link, handle_listxattr, handle_lookup, handle_mkdir,
     handle_mknod, handle_open, handle_read_fh, handle_readlink,
     handle_release, handle_removexattr, handle_rename, handle_rmdir, handle_setattr,
     handle_setxattr_flags, handle_statfs, handle_symlink, handle_unlink, handle_write_admitted, handle_write_retrying,
-    AttrResult, CreateResult, DataResult, EmptyResult, EntryResult, LockResult,
-    OpenResult, StatfsResult, WriteResult, XattrResult,
+    busy_retrying, flush_once, fsync_wal, AttrResult, CreateResult, DataResult, EmptyResult, EntryResult, Fails,
+    LockResult, OpenResult, StatfsResult, WriteResult, XattrResult,
 };
 
 /// True when `SLICEFS_FUSE_TRACE` is set to a value other than `0`; off by
@@ -100,11 +100,13 @@ impl MountedFs {
 /// this returns, so no reply is sent with the gate held. This and `init`
 /// are the only places in this file that take the gate (test
 /// `reply_after_locks`). In a debug build, it panics when its result keeps
-/// a ranked lock alive at the reply point.
-fn serve<T>(fs: &SliceFsFilesystem, f: impl FnOnce() -> T) -> T {
-    let r = {
-        let _op = fs.gate_shared();
-        f()
+/// a ranked lock alive at the reply point. The wait for the gate ends at the
+/// deadline of the request: the result is then `T::fails(EIO)` and `f` does
+/// not run.
+fn serve<T: Fails>(fs: &SliceFsFilesystem, f: impl FnOnce() -> T) -> T {
+    let r = match fs.gate_shared_bounded() {
+        Ok(_op) => f(),
+        Err(e) => T::fails(e),
     };
     debug_assert!(
         chunk_store::sync::rank::held().is_empty(),
@@ -112,6 +114,28 @@ fn serve<T>(fs: &SliceFsFilesystem, f: impl FnOnce() -> T) -> T {
         chunk_store::sync::rank::held()
     );
     r
+}
+
+/// One `flush` request: each attempt runs in its own `serve`, so the pause
+/// between two attempts after a busy store (`busy_retrying`) holds no commit
+/// gate.
+fn flush_request(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
+    flush_attempts(fs, || flush_once(fs, ino, fh))
+}
+
+/// The attempts of `flush_request`, each in its own `serve` (`once` is one
+/// try of the flush).
+fn flush_attempts(fs: &SliceFsFilesystem, mut once: impl FnMut() -> EmptyResult) -> EmptyResult {
+    busy_retrying(fs, "flush", || serve(fs, &mut once))
+}
+
+/// One `fsync` request: the flush attempts as in `flush_request`, then the
+/// durability step (`flush_wal`) in its own `serve`.
+fn fsync_request(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
+    match flush_request(fs, ino, fh) {
+        EmptyResult::Ok => serve(fs, || fsync_wal(fs)),
+        failed => failed,
+    }
 }
 
 /// The rename flags in the encoding of `handle_rename` and the write log:
@@ -371,9 +395,16 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] opendir: ENTRY ino={}, flags={:#x}", ts(), ino, flags);
-            let fh = serve(&fs, || fs.alloc_dir_handle());
-            fuse_trace!("[{}][FUSE] opendir: EXIT ino={} -> ok, fh={}", ts(), ino, fh);
-            reply.opened(FileHandle(fh), FopenFlags::empty());
+            match serve(&fs, || Ok(fs.alloc_dir_handle())) {
+                Ok(fh) => {
+                    fuse_trace!("[{}][FUSE] opendir: EXIT ino={} -> ok, fh={}", ts(), ino, fh);
+                    reply.opened(FileHandle(fh), FopenFlags::empty());
+                }
+                Err(errno) => {
+                    fuse_trace!("[{}][FUSE] opendir: EXIT ino={} -> error {}", ts(), ino, errno);
+                    reply.error(Errno::from_i32(errno));
+                }
+            }
         });
     }
 
@@ -445,7 +476,7 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] flush: ENTRY ino={}, fh={}, lock_owner={}", ts(), ino, fh, owner);
-            match serve(&fs, || handle_flush(&fs, ino, fh)) {
+            match flush_request(&fs, ino, fh) {
                 EmptyResult::Ok => {
                     fuse_trace!("[{}][FUSE] flush: EXIT ino={}, fh={} -> ok", ts(), ino, fh);
                     reply.ok();
@@ -495,10 +526,11 @@ impl Filesystem for MountedFs {
     ) {
         let (ino, fh) = (ino.0, fh.0);
         let fs = Arc::clone(&self.fs);
-        // The durability wait stays inside the handler, so inside `serve`.
+        // `flush_wal` runs in its own `serve`, after the flush attempts
+        // (`fsync_request`), so no attempt pause holds the commit gate.
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] fsync: ENTRY ino={}, fh={}, datasync={}", ts(), ino, fh, _datasync);
-            match serve(&fs, || handle_fsync(&fs, ino, fh)) {
+            match fsync_request(&fs, ino, fh) {
                 EmptyResult::Ok => {
                     fuse_trace!("[{}][FUSE] fsync: EXIT ino={}, fh={} -> ok", ts(), ino, fh);
                     reply.ok();
@@ -516,10 +548,14 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] statfs: ENTRY ino={}", ts(), ino);
-            match serve(&fs, || handle_statfs(&fs)) {
-                StatfsResult::Ok(blocks, bfree, bavail, files, ffree, bsize) => {
+            match serve(&fs, || Ok(handle_statfs(&fs))) {
+                Ok(StatfsResult::Ok(blocks, bfree, bavail, files, ffree, bsize)) => {
                     fuse_trace!("[{}][FUSE] statfs: EXIT ino={} -> ok, blocks={}, bfree={}, bavail={}, files={}, ffree={}, bsize={}", ts(), ino, blocks, bfree, bavail, files, ffree, bsize);
                     reply.statfs(blocks, bfree, bavail, files, ffree, bsize, 255, bsize);
+                }
+                Err(errno) => {
+                    fuse_trace!("[{}][FUSE] statfs: EXIT ino={} -> error {}", ts(), ino, errno);
+                    reply.error(Errno::from_i32(errno));
                 }
             }
         });
@@ -1064,10 +1100,14 @@ impl Filesystem for MountedFs {
         self.run(0, move || {
             let type_str = match typ { x if x == crate::handlers::LOCK_RD => "F_RDLCK", x if x == crate::handlers::LOCK_WR => "F_WRLCK", x if x == crate::handlers::LOCK_UN => "F_UNLCK", _ => "UNKNOWN" };
             fuse_trace!("[{}][FUSE] getlk: ENTRY ino={}, fh={}, lock_owner={}, start={}, end={}, type={}({}), pid={}", ts(), ino, fh, owner, start, end, type_str, typ, pid);
-            match serve(&fs, || handle_getlk(start, end, pid)) {
-                LockResult::Ok(s, e, typ, p) => {
+            match serve(&fs, || Ok(handle_getlk(start, end, pid))) {
+                Ok(LockResult::Ok(s, e, typ, p)) => {
                     fuse_trace!("[{}][FUSE] getlk: EXIT ino={}, fh={} -> F_UNLCK (no conflict)", ts(), ino, fh);
                     reply.locked(s, e, typ, p);
+                }
+                Err(errno) => {
+                    fuse_trace!("[{}][FUSE] getlk: EXIT ino={}, fh={} -> error {}", ts(), ino, fh, errno);
+                    reply.error(Errno::from_i32(errno));
                 }
             }
         });
@@ -1199,6 +1239,66 @@ mod tests {
         assert!(fs.is_shut_down(), "destroy shut the file system down");
     }
 
+    /// A flush that meets a busy store pauses with no gate held: the debug
+    /// assert of `busy_retrying` at the pause (no ranked lock held, the gate
+    /// has a rank) passes, and the second attempt gives Ok. With the attempt
+    /// and the pause in one `serve`, that assert panics.
+    #[test]
+    fn a_busy_flush_pauses_with_no_gate_held() {
+        let dir = TempDir::new().unwrap();
+        let fs = make_fs(&dir);
+        let mut tries = 0;
+        let r = flush_attempts(&fs, || {
+            tries += 1;
+            if tries == 1 {
+                crate::filesystem::mark_store_busy_for_test();
+                EmptyResult::Error(libc::EIO)
+            } else {
+                EmptyResult::Ok
+            }
+        });
+        assert!(matches!(r, EmptyResult::Ok), "the second attempt gives Ok");
+        assert_eq!(tries, 2);
+    }
+
+    /// A request whose deadline has passed gets the failed result from
+    /// `serve` and its handler does not run.
+    #[test]
+    fn serve_at_a_passed_request_deadline_fails_without_running_the_handler() {
+        let dir = TempDir::new().unwrap();
+        let fs = make_fs(&dir);
+        let gate = std::sync::Barrier::new(2);
+        let release = std::sync::Barrier::new(2);
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let _x = fs.gate_exclusive();
+                gate.wait();
+                release.wait();
+            });
+            gate.wait();
+            let _scope = RequestScope::enter(Duration::ZERO);
+            let mut ran = false;
+            let r = serve(&fs, || {
+                ran = true;
+                EmptyResult::Ok
+            });
+            assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the gate is held, the deadline has passed");
+            assert!(!ran, "the handler did not run");
+            release.wait();
+        });
+    }
+
+    /// A result that keeps a ranked entry alive (for the test below).
+    #[cfg(debug_assertions)]
+    struct Kept(#[allow(dead_code, reason = "kept only for its drop")] chunk_store::sync::rank::Marker);
+
+    #[cfg(debug_assertions)]
+    impl Fails for Kept {
+        fn fails(_errno: i32) -> Self {
+            unreachable!("the test takes the gate with no deadline")
+        }
+    }
+
     /// The debug assert of `serve`: a result that keeps a ranked entry alive
     /// past the gate drop panics at the reply point.
     #[cfg(debug_assertions)]
@@ -1208,7 +1308,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let fs = make_fs(&dir);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _kept = serve(&fs, || rank::enter(Rank::Short));
+            let _kept = serve(&fs, || Kept(rank::enter(Rank::Short)));
         }));
         let err = r.expect_err("serve returned with a lock held and did not panic");
         let msg = err

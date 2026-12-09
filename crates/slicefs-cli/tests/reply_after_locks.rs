@@ -62,7 +62,7 @@ fn gate_sites(src: &str) -> Vec<(String, usize)> {
         if let Some(name) = fn_header_name(line) {
             current = name.to_string();
         }
-        if !is_comment(line) && line.contains("gate_shared(") {
+        if !is_comment(line) && (line.contains("gate_shared(") || line.contains("gate_shared_bounded(")) {
             out.push((current.clone(), i + 1));
         }
     }
@@ -145,10 +145,16 @@ fn every_request_callback_uses_serve() {
     assert!(names.contains(&"init") && names.contains(&"destroy"), "the impl parser found {names:?}");
     let helpers = free_fns(FUSE_CALLBACKS);
     assert!(helpers.contains_key("serve"), "no free fn `serve`");
+    // A helper reaches `serve` when its body calls it, or calls a free fn that
+    // does (`flush_request` -> `flush_attempts` -> `serve`).
+    let reaches_serve = |hb: &String| {
+        hb.contains("serve(")
+            || helpers.iter().any(|(n, b)| b.contains("serve(") && hb.contains(&format!("{n}(")))
+    };
     let mut missing = Vec::new();
     for (name, body) in cbs.iter().filter(|(n, _)| n != "init" && n != "destroy") {
         let via_job = helpers.iter().any(|(h, hb)| {
-            h.ends_with("_job") && body.contains(&format!("{h}(")) && hb.contains("serve(")
+            (h.ends_with("_job") || h.ends_with("_request")) && body.contains(&format!("{h}(")) && reaches_serve(hb)
         });
         if !body.contains("serve(") && !via_job {
             missing.push(name.as_str());
