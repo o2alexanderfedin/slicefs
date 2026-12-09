@@ -164,6 +164,127 @@ Each row is a statement of `docs/design/write-log.md` and the line of the code a
 | 150 | docs/design/write-log.md | Overlay replay test | `crates/slicefs-cli/tests/write_log_replay_tests.rs:665` | fn an_overlay_with_more_than_64_mib_of_relog_replays |
 | 151 | docs/design/write-log.md | By hand: `scripts/docker-linux-test/run.sh` bigwrite, default sizes 1024 4096 | `scripts/docker-linux-test/bigwrite.sh:8` | SIZES=(1024 4096) |
 | 152 | docs/design/write-log.md | run.sh verify checks no switch to an overlay | `scripts/docker-linux-test/verify-phases.sh:369` | ok no-switch-to-overlay |
+| 153 | docs/design/write-log.md | The load and check tool `crates/slicefs-cli/examples/crash_load/` | `crates/slicefs-cli/examples/crash_load/load.rs:1` | //! The load: a seeded generator of operations that are valid in the model, |
+| 154 | docs/design/write-log.md | The driver in the container `scripts/docker-linux-test/crash.sh` | `scripts/docker-linux-test/crash.sh:2` | # The in-container driver of the crash tests |
+| 155 | docs/design/write-log.md | The driver on the host `scripts/docker-linux-test/crash-host.sh` sets the seed | `scripts/docker-linux-test/crash-host.sh:4` | # It sets the seed and the code hash, and runs scripts/docker-linux-test/crash.sh |
+| 156 | docs/design/write-log.md | run.sh crash and soak start crash-host.sh | `scripts/docker-linux-test/run.sh:69` | crash) exec "$HERE/crash-host.sh" "$@" ;; |
+| 157 | docs/design/write-log.md | crash.yml has the CI jobs | `.github/workflows/crash.yml:1` | name: Crash tests |
+| 158 | docs/design/write-log.md | CRASH_PROCS default 4 | `scripts/docker-linux-test/crash.sh:56` | P=${CRASH_PROCS:-4} |
+| 159 | docs/design/write-log.md | Each process changes only its folder p<I> | `scripts/docker-linux-test/crash.sh:277` | $T run --root $W/mnt/p$i --proc $i |
+| 160 | docs/design/write-log.md | The operations of the load | `crates/slicefs-cli/examples/crash_load/load.rs:37` | const WEIGHTS: [(Kind, u64); 10] = [ |
+| 161 | docs/design/write-log.md | After 20 operations with no fsync, an fsync | `crates/slicefs-cli/examples/crash_load/load.rs:14` | pub const SYNC_EVERY: u32 = 20; |
+| 162 | docs/design/write-log.md | Write sizes 1 byte to 4 MiB | `crates/slicefs-cli/examples/crash_load/load.rs:102` | /// A write length: 60 % 1 B to 8 KiB, 30 % to 256 KiB, 10 % to 4 MiB. |
+| 163 | docs/design/write-log.md | A file grows to at most 8 MiB | `crates/slicefs-cli/examples/crash_load/load.rs:20` | pub const MAX_FILE: u64 = 8 << 20; |
+| 164 | docs/design/write-log.md | 30 % of the writes use a shared tag | `crates/slicefs-cli/examples/crash_load/load.rs:113` | if self.rng.below(100) < 30 { pool_tag(self.rng.below(POOL)) } else { self.rng.next() } |
+| 165 | docs/design/write-log.md | 16 shared tags | `crates/slicefs-cli/examples/crash_load/content.rs:11` | pub const POOL: u64 = 16; |
+| 166 | docs/design/write-log.md | The journal records S, D, F, E | `crates/slicefs-cli/examples/crash_load/journal.rs:5` | //! - `S <k> <op>`: synced before operation k starts (k = 1, 2, 3, ...) |
+| 167 | docs/design/write-log.md | E is the last record | `crates/slicefs-cli/examples/crash_load/journal.rs:8` | //! - `E <k> <errno>`: synced when operation k failed; it is the last record |
+| 168 | docs/design/write-log.md | CRASH_RATE_KIB default 1024 | `scripts/docker-linux-test/crash.sh:57` | RATE=${CRASH_RATE_KIB:-1024} |
+| 169 | docs/design/write-log.md | The rate limit starts with 8 MiB | `crates/slicefs-cli/examples/crash_load/load.rs:245` | let cap = 8.0 * 1024.0 * 1024.0; |
+| 170 | docs/design/write-log.md | The ref actor runs in the kill and stop modes, not the soak | `scripts/docker-linux-test/crash.sh:284` | if [ $RM != soak ]; then |
+| 171 | docs/design/write-log.md | The commands of the actor: root create, clone with `--kind` tag, delete, commit with `--snapshot` `--name`, pin add `--ref`, pin rm | `crates/slicefs-cli/examples/crash_load/refs.rs:5` | //! clone` (a branch or `--kind tag`), `root delete`, `root commit -m` (half of |
+| 172 | docs/design/write-log.md | The mounted branch is the branch of the host | `crates/slicefs-cli/examples/crash_load/refs.rs:8` | //! writes (`--main`; the name of the host). A ref command is one swap of the |
+| 173 | docs/design/write-log.md | Only root commit goes through the ctl/ spool | `crates/slicefs-cli/examples/crash_load/refs.rs:10` | //! through the `ctl/` spool of the mount. The actor makes no `root set`, |
+| 174 | docs/design/write-log.md | Seven classes with the same weight among the allowed ones | `crates/slicefs-cli/examples/crash_load/refs.rs:620` | ["create", "clone", "delete", "commit", "snapshot", "pin-add", "pin-rm"] |
+| 175 | docs/design/write-log.md | The clone source: the branch, t0 or a ref of the actor | `crates/slicefs-cli/examples/crash_load/refs.rs:636` | 1 => "t0".to_string(), |
+| 176 | docs/design/write-log.md | At most 16 refs of its own | `crates/slicefs-cli/examples/crash_load/refs.rs:43` | pub const BOUND: usize = 16; |
+| 177 | docs/design/write-log.md | At the bound only delete and pin rm | `crates/slicefs-cli/examples/crash_load/refs.rs:609` | /// actor, pin rm a pin of the actor; at the bound only delete and pin rm |
+| 178 | docs/design/write-log.md | The names r<R>-<k> and c<R>-<k> | `crates/slicefs-cli/examples/crash_load/refs.rs:26` | //! of the actor are `r<R>-<k>` (round R, command k), and `c<R>-<k>` for the |
+| 179 | docs/design/write-log.md | The journal of the actor S, D, E | `crates/slicefs-cli/examples/crash_load/refs.rs:15` | //! - `S <k> <op> <args>`: before command k ([`RefOp::text`]) |
+| 180 | docs/design/write-log.md | The model refs.model | `crates/slicefs-cli/examples/crash_load/refs.rs:24` | //! The model of the actor (`refs.model`) has one line `<ref id> <name> |
+| 181 | docs/design/write-log.md | The freeze: SIGSTOP of the process group (freeze_actor) | `scripts/docker-linux-test/crash.sh:193` | kill -STOP -- -$RP 2>/dev/null |
+| 182 | docs/design/write-log.md | The wait for T or Z in /proc stat, at most 2 s | `scripts/docker-linux-test/crash.sh:189` | # Returns 1 when a process of the group did not stop within 2 s. Only shell |
+| 183 | docs/design/write-log.md | A group that does not stop: HANG step=refs-freeze | `scripts/docker-linux-test/crash.sh:314` | [ -f $W/freeze-failed ] && { RES=HANG; WHY=refs-freeze; return; } |
+| 184 | docs/design/write-log.md | The actor must end with status 137 | `scripts/docker-linux-test/crash.sh:331` | refs actor ended before the kill, status $c |
+| 185 | docs/design/write-log.md | The daemon check: status 3 when the daemon is gone | `crates/slicefs-cli/examples/crash_load/refs.rs:819` | return Ok(3); |
+| 186 | docs/design/write-log.md | Status 3 after a Gone text, else 1 | `crates/slicefs-cli/examples/crash_load/refs.rs:533` | GONE_TEXTS.iter().any( |
+| 187 | docs/design/write-log.md | The kill on sight: half of the rounds | `crates/slicefs-cli/examples/crash_load/main.rs:203` | if splitmix(seed ^ 0x6B69_6C6C_6B69_6E64) & 1 == 0 { "time" } else { "sight" } |
+| 188 | docs/design/write-log.md | watch polls ctl/ every 200 microseconds | `crates/slicefs-cli/examples/crash_load/refs.rs:703` | std::thread::sleep(Duration::from_micros(200)); |
+| 189 | docs/design/write-log.md | The sight classes are commit and snapshot | `crates/slicefs-cli/examples/crash_load/refs.rs:53` | pub const CLASSES: [&str; 2] = ["commit", "snapshot"]; |
+| 190 | docs/design/write-log.md | The class depends only on the base seed and the round | `crates/slicefs-cli/examples/crash_load/main.rs:208` | /// ([`refs::want_of`]). It depends only on the base seed and the round, so |
+| 191 | docs/design/write-log.md | At the limit of 20 s the kill is a time kill (sight-limit) | `scripts/docker-linux-test/crash.sh:309` | KM=sight-limit; log "NOTE round $R: no live $WANT request within 20 s |
+| 192 | docs/design/write-log.md | live=yes when the copy has a ctl/*.running file | `scripts/docker-linux-test/crash.sh:366` | if compgen -G "$W/crashed/ctl/*.running" >/dev/null; then |
+| 193 | docs/design/write-log.md | The run rule: 10 or more rounds with no live=yes fails | `scripts/docker-linux-test/crash.sh:522` | if [ -z "$ONLY" ] && [ "$N" -ge 10 ] && [ "$nl" -eq 0 ]; then |
+| 194 | docs/design/write-log.md | The live rounds line and the NOTE class lines | `scripts/docker-linux-test/crash.sh:517` | log "live rounds=$nl of $N ops=${ops:--}" |
+| 195 | docs/design/write-log.md | The check rule: lo <= k <= hi | `crates/slicefs-cli/examples/crash_load/check.rs:2` | //! the model after some operation k with lo <= k <= hi. |
+| 196 | docs/design/write-log.md | The first part of a write (partial) | `crates/slicefs-cli/examples/crash_load/check.rs:270` | out.partial = Some((cut, *len)); |
+| 197 | docs/design/write-log.md | Equal: paths, types, sizes and bytes | `crates/slicefs-cli/examples/crash_load/model.rs:334` | File { size: u64, hash: [u8; 32] }, |
+| 198 | docs/design/write-log.md | An E record only with ENOTCONN or ECONNABORTED | `crates/slicefs-cli/examples/crash_load/check.rs:231` | && errno != ECONNABORTED |
+| 199 | docs/design/write-log.md | The clean check needs a D record for hi | `crates/slicefs-cli/examples/crash_load/check.rs:209` | out.reason = format!("operation {hi} has no D record"); |
+| 200 | docs/design/write-log.md | A cut last record counts as absent: NOTE p<I> | `crates/slicefs-cli/examples/crash_load/journal.rs:89` | Some(format!("NOTE p{}: the last journal record has no line end |
+| 201 | docs/design/write-log.md | A clean check refuses a cut record (exit 2) | `crates/slicefs-cli/examples/crash_load/check.rs:188` | /// that the round started from. An `Err` is an input error (exit 2). |
+| 202 | docs/design/write-log.md | The refs rules of refs-check | `crates/slicefs-cli/examples/crash_load/refs.rs:467` | /// The oracle of the refs after a crash (CONTEXT [Oracle] 1 to 5): |
+| 203 | docs/design/write-log.md | The commit rule: the chain in the crashed copy and the links of mount.log | `crates/slicefs-cli/examples/crash_load/refs.rs:474` | /// - each commit with a `D` passes [`commit_rule`] on `chain`, the chain of |
+| 204 | docs/design/write-log.md | The commit is lost when the walk meets the target before the command | `crates/slicefs-cli/examples/crash_load/refs.rs:451` | if x == before { |
+| 205 | docs/design/write-log.md | The two Gone texts | `crates/slicefs-cli/examples/crash_load/refs.rs:47` | pub const GONE_TEXTS: [&str; 2] = ["ended before it answered request", "are gone with no answer"]; |
+| 206 | docs/design/write-log.md | root log of every listed ref and the tag t0 | `crates/slicefs-cli/examples/crash_load/refs.rs:884` | /// chain of main in the crashed copy with the links of the mount log), then `root log` of every listed ref |
+| 207 | docs/design/write-log.md | Scrub exits 0 with Status : clean | `scripts/docker-linux-test/crash.sh:438` | elif [ $c -eq 0 ] && grep -q 'Status *: clean' $W/scrub.out; then SCRUB=clean |
+| 208 | docs/design/write-log.md | The read-only mount of a tag or pin (ro=) | `scripts/docker-linux-test/crash.sh:417` | # root lists (ro=ok); with no tag or pin of the actor, ro=-. |
+| 209 | docs/design/write-log.md | No ref with an actor name that the actor did not make | `crates/slicefs-cli/examples/crash_load/refs.rs:482` | /// - no ref of the actor is there that the actor did not make: each listed |
+| 210 | docs/design/write-log.md | The actor pauses 200 to 1000 ms | `crates/slicefs-cli/examples/crash_load/refs.rs:850` | std::thread::sleep(Duration::from_millis(rng.range(200, 1000))); |
+| 211 | docs/design/write-log.md | A copy crashed and a scratch copy crashed-check | `scripts/docker-linux-test/crash.sh:363` | cp -a $W/crashed $W/crashed-check |
+| 212 | docs/design/write-log.md | The remount takes the branch at once with no force | `scripts/docker-linux-test/crash.sh:373` | # volume), so the remount takes the branch at once with no force. |
+| 213 | docs/design/write-log.md | The mount root holds only p0 to p<P-1> | `scripts/docker-linux-test/crash.sh:378` | want=$(for ((i = 0; i < P; i++)); do echo p$i; done |
+| 214 | docs/design/write-log.md | The offline gc only in a round that passed so far | `scripts/docker-linux-test/crash.sh:442` | # The GC changes the store: only on a round that passed so far, so that |
+| 215 | docs/design/write-log.md | The kill time 3 to 75 s | `crates/slicefs-cli/examples/crash_load/main.rs:197` | (seed, 3000 + splitmix(seed) % (max - 3000 + 1)) |
+| 216 | docs/design/write-log.md | CRASH_KILL_MAX_MS sets the top, default 75000 | `scripts/docker-linux-test/crash.sh:58` | KMAX=${CRASH_KILL_MAX_MS:-75000} |
+| 217 | docs/design/write-log.md | The test mounts give no `--gc-interval` | `scripts/docker-linux-test/crash.sh:148` | $B mount --store $W/store "$@" $dir |
+| 218 | docs/design/write-log.md | The stop mode: docker kill of the container | `scripts/docker-linux-test/crash-host.sh:11` | #   `LOAD STARTED`, this script waits kill_after_ms and stops the whole |
+| 219 | docs/design/write-log.md | The wait of 45 s before the first mount | `scripts/docker-linux-test/crash.sh:140` | local w=$((45 - SECONDS)); |
+| 220 | docs/design/write-log.md | Each step limit is 60 s | `scripts/docker-linux-test/crash.sh:75` | LIM_MOUNT=60     # a mount of the store |
+| 221 | docs/design/write-log.md | Soak stop and unmount 120 s | `scripts/docker-linux-test/crash.sh:84` | LIM_LOAD_STOP=120    # soak: all load processes exit after the stop file |
+| 222 | docs/design/write-log.md | The host waits at most 600 s for the load start | `scripts/docker-linux-test/crash-host.sh:182` | if [ $i -ge 600 ]; then |
+| 223 | docs/design/write-log.md | VOID: no fsync reply | `scripts/docker-linux-test/crash.sh:354` | case ",$FSY," in *,0,*) void="a process had no fsync reply |
+| 224 | docs/design/write-log.md | VOID: fewer than 10 operations | `scripts/docker-linux-test/crash.sh:356` | void="only $tot operations in all (ops=$OPS)" |
+| 225 | docs/design/write-log.md | VOID in the soak: no operation in a cycle | `scripts/docker-linux-test/crash.sh:642` | void="a process made no operation in the cycle (ops=$OPS)" |
+| 226 | docs/design/write-log.md | The run stops at the first round that is not PASS | `scripts/docker-linux-test/crash.sh:501` | log "RESULT crash-$RM: FAIL round=$R reason=${RES}: $WHY" |
+| 227 | docs/design/write-log.md | SOAK_SECS default 7200 | `scripts/docker-linux-test/crash.sh:64` | SS=${SOAK_SECS:-7200} |
+| 228 | docs/design/write-log.md | CRASH_CAP_MIB default 512 | `scripts/docker-linux-test/crash.sh:66` | CAP=${CRASH_CAP_MIB:-512} |
+| 229 | docs/design/write-log.md | The VmHWM is read until the daemon exits | `scripts/docker-linux-test/crash.sh:615` | # The sampler: VmHWM only grows, and it runs until the daemon exits, so the |
+| 230 | docs/design/write-log.md | A cycle above the cap fails | `scripts/docker-linux-test/crash.sh:676` | WHY="vmhwm $HWM MiB > cap $CAP MiB" |
+| 231 | docs/design/write-log.md | More than 10 % rise: a NOTE line | `scripts/docker-linux-test/crash.sh:733` | [ $((b * 10)) -gt $((a * 11)) ] && log "NOTE vmhwm rose from |
+| 232 | docs/design/write-log.md | The soak refuses CRASH_ONLY and CRASH_PLANT | `scripts/docker-linux-test/crash.sh:108` | bad "the soak has no rounds: CRASH_ONLY is not used" |
+| 233 | docs/design/write-log.md | One run at a time: refuse a running slicefs-crash- container | `scripts/docker-linux-test/crash-host.sh:65` | a crash or soak container runs already |
+| 234 | docs/design/write-log.md | The settings of crash-host.sh | `scripts/docker-linux-test/crash-host.sh:15` | # Env: CRASH_SEED (16 hex digits; default random), CRASH_ROUNDS (default 50), |
+| 235 | docs/design/write-log.md | CRASH_OUT default target/crash-out | `scripts/docker-linux-test/crash-host.sh:58` | CRASH_OUT=${CRASH_OUT:-$REPO/target/crash-out} |
+| 236 | docs/design/write-log.md | CRASH_WORK_VOL default slicefs-crash-work | `scripts/docker-linux-test/crash-host.sh:77` | -v "${CRASH_WORK_VOL:-slicefs-crash-work}":/work |
+| 237 | docs/design/write-log.md | SLICEFS_TARGET_VOL and SLICEFS_CARGO_VOL | `scripts/docker-linux-test/crash-host.sh:76` | -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}" |
+| 238 | docs/design/write-log.md | The host sets CRASH_REV, CRASH_CODE, CRASH_DIRTY | `scripts/docker-linux-test/crash-host.sh:60` | export CRASH_SEED CRASH_REV CRASH_CODE CRASH_DIRTY CRASH_OUT |
+| 239 | docs/design/write-log.md | CRASH_KEEP and the cargo variables go to the container | `scripts/docker-linux-test/crash-host.sh:80` | -e CRASH_KILL_MAX_MS -e CRASH_PLANT -e CRASH_REV -e CRASH_CODE -e CRASH_DIRTY -e CRASH_KEEP |
+| 240 | docs/design/write-log.md | The build in two cargo calls | `scripts/docker-linux-test/crash.sh:128` | # --- The build: the daemon and the tool in two calls, so that the features of |
+| 241 | docs/design/write-log.md | All containers have the same host name | `scripts/docker-linux-test/crash-host.sh:75` | DOPT=(--init --hostname slicefs-crash |
+| 242 | docs/design/write-log.md | Exit status 0, 1, 2 | `scripts/docker-linux-test/crash-host.sh:23` | # Exit status: 0 PASS; 1 FAIL, HANG or VOID; 2 a setup error. |
+| 243 | docs/design/write-log.md | CRASH_ONLY runs round R alone on a fresh store | `scripts/docker-linux-test/crash.sh:112` | # CRASH_ONLY=R runs only round R, on a fresh store. |
+| 244 | docs/design/write-log.md | The NOTE of a CRASH_ONLY run | `scripts/docker-linux-test/crash.sh:248` | log "NOTE round $ONLY alone: a fresh store and empty models |
+| 245 | docs/design/write-log.md | The kept crashed store failed-r<R>/store-crashed | `scripts/docker-linux-test/crash.sh:463` | [ -d $W/crashed ] && cp -a $W/crashed $F/store-crashed |
+| 246 | docs/design/write-log.md | Mount the copy with `--force-takeover` | `crates/slicefs-cli/src/cli.rs:286` | force_takeover: bool, |
+| 247 | docs/design/write-log.md | The run log names | `scripts/docker-linux-test/crash.sh:125` | if [ $RM = soak ]; then cp $LOG /out/soak-$SEED.log; else cp $LOG /out/crash-$RM-$SEED.log; fi |
+| 248 | docs/design/write-log.md | The kept files of a round | `scripts/docker-linux-test/crash.sh:469` | cp $W/refs.journal $W/refs.model $W/refs.out $W/refs-check.out $W/t0.target $W/ro.out $F/ 2>/dev/null |
+| 249 | docs/design/write-log.md | containers/r<R>.log | `scripts/docker-linux-test/crash-host.sh:127` | CDIR=$CRASH_OUT/containers |
+| 250 | docs/design/write-log.md | The header line | `scripts/docker-linux-test/crash.sh:244` | log "crash-test mode=$RM base_seed=$SEED rounds=$N |
+| 251 | docs/design/write-log.md | The env and format lines | `scripts/docker-linux-test/crash.sh:247` | log "format: $FMT" |
+| 252 | docs/design/write-log.md | The run stops when the format is not 10 | `scripts/docker-linux-test/crash.sh:223` | case "$FMT" in 10) ;; *) echo "format: $FMT" >>$LOG; die "the store is not of format 10: $FMT" ;; esac |
+| 253 | docs/design/write-log.md | The round line | `scripts/docker-linux-test/crash.sh:478` | L="round $R/$N seed=$RSEED kill_after_ms=$KILL" |
+| 254 | docs/design/write-log.md | The refs-check pass line | `crates/slicefs-cli/examples/crash_load/refs.rs:933` | "refs-check: pass d={} s={} inflight={} refs={} linked={}", |
+| 255 | docs/design/write-log.md | The soak steps line | `scripts/docker-linux-test/crash.sh:700` | S="steps cycle=$C" |
+| 256 | docs/design/write-log.md | The vmhwm line | `scripts/docker-linux-test/crash.sh:731` | log "vmhwm cycles=$HV first=$a last=$b max=$HMAX cap=$CAP" |
+| 257 | docs/design/write-log.md | The RESULT line | `scripts/docker-linux-test/crash.sh:527` | log "RESULT crash-$RM: PASS rounds=$N time= |
+| 258 | docs/design/write-log.md | CI uploads CRASH_OUT | `.github/workflows/crash.yml:125` | name: Upload the output |
+| 259 | docs/design/write-log.md | Results: the CI run on 7ddf1be4 is of crash.yml with this header | `.github/workflows/crash.yml:33` | options: [both, kill, stop, soak] |
+| 260 | docs/design/write-log.md | Push to main or ci/ | `.github/workflows/crash.yml:45` | branches: [main, "ci/**"] |
+| 261 | docs/design/write-log.md | No path filter | `.github/workflows/crash.yml:12` | #   There is no path filter: a push that only creates a ci/ branch also |
+| 262 | docs/design/write-log.md | ci/soak/ runs only the soak | `.github/workflows/crash.yml:14` | # - on a push to a branch named ci/soak/<anything>: only the soak, 2 hours, |
+| 263 | docs/design/write-log.md | Each night 02:17 UTC on develop | `.github/workflows/crash.yml:47` | - cron: "17 2 * * *"   # each night, 02:17 UTC, on develop |
+| 264 | docs/design/write-log.md | The schedule copy on main checks out develop | `.github/workflows/crash.yml:84` | github.event_name == 'schedule' && 'develop' |
+| 265 | docs/design/write-log.md | By hand: mode, rounds 1 to 50, seed, soak hours 1 to 5 | `.github/workflows/crash.yml:42` | description: "Hours of the soak (1 to 5)" |
+| 266 | docs/design/write-log.md | Not on PRs | `.github/workflows/crash.yml:22` | # The soak runs only by hand or from a ci/soak/ branch. Not on PRs: each |
+| 267 | docs/design/write-log.md | The CI jobs build before the test | `.github/workflows/crash.yml:100` | - name: Build the daemon and the crash tool (release) |
+| 268 | docs/design/write-log.md | per-op: a record stays in RAM from append to write_out | `crates/metadata/src/wal/journal.rs:23` | /// Records appended and not yet written, in LSN order. |
+| 269 | docs/design/write-log.md | drop_before copies in pieces of 64 KiB (WINDOW) | `crates/storage/src/journal.rs:32` | const WINDOW: u64 = 64 << 10; |
+| 270 | docs/design/write-log.md | The replay holds one record at a time | `crates/metadata/src/wal/mod.rs:110` | /// holds one record at a time. `f` may call the log (the replay of a request |
+| 271 | docs/design/write-log.md | The mount counts the pending requests | `crates/slicefs/src/mount.rs:73` | /// With `log`, the requests that no commit covers are counted: they are |
+| 272 | docs/design/write-log.md | verify-phases.sh: the control rename is lost in flush-on-fsync | `scripts/docker-linux-test/verify-phases.sh:177` | ok control-rename-without-sync-lost |
+| 273 | docs/design/write-log.md | per-op keeps the rename | `scripts/docker-linux-test/verify-phases.sh:162` | # Control (#98): per-op writes each request into the log file at once, so a |
 
 ## af:plain
 
