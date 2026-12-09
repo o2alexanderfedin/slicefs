@@ -48,8 +48,8 @@
 - [ ] **REL-03**: Release gates: the version check tag = `Cargo.toml` = `slicefs --version` (#184), `cargo audit` fails on a known advisory (#187), and the shipped binaries are tested, with a Linux mount smoke test of the release binary (#183).
 - [ ] **REL-04**: Reports and supply chain: `safety-reports-vX.Y.Z.tar.gz` and `SAFETY-REPORT.md` (#186), a CycloneDX SBOM (#188), build provenance attestations (#189).
 - [ ] **REL-05**: The release is created as a draft, all files are uploaded, then it is published; the release notes give changes, store format and runtime needs (#185), with benchmark results (#195).
-- [ ] **REL-06**: Distribution: macOS signing and notarization (#191), a Homebrew tap (#192), `.deb` and `.rpm` packages (#193), a Docker image (#194). The owner supplies the Apple Developer ID certificate and notarization login as CI secrets, and the tap repository.
-- [ ] **REL-07**: At the end of the milestone a real release is tagged and published from `main` through `release.yml` (owner, 2026-12-09). #178 is closed, and Product-readiness #162 and #163 are closed as duplicates.
+- [ ] **REL-06**: Distribution: a Homebrew tap (#192), `.deb` and `.rpm` packages (#193), a Docker image (#194). The owner supplies the tap repository. The macOS binary ships unsigned, and the release notes give the `xattr -d com.apple.quarantine` command.
+- [ ] **REL-07**: At the end of the milestone a real release is tagged and published from `main` through `release.yml` (owner, 2026-12-09). #178 is closed (#191 is moved out of it and stays open until 2027-11-18), and Product-readiness #162 and #163 are closed as duplicates.
 
 ### Docs (DOCF)
 
@@ -57,6 +57,7 @@
 
 ## Future Requirements
 
+- macOS signing and notarization (#191): deferred by the owner until 2027-11-18 (decided 2026-12-09). It needs an Apple Developer ID certificate and a notarization login.
 - Global dedup index of immutable files (#281 open question): only if measurements show that trees share much data.
 - Build the sharding items of #230 at their triggers (index RAM, GC time, multi-node work).
 
@@ -72,11 +73,43 @@
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
+| CORR-01 | Phase 44 | Pending |
+| CORR-02 | Phase 44 | Pending |
+| CORR-03 | Phase 44 | Pending |
+| CORR-04 | Phase 44 | Pending |
+| CORR-05 | Phase 44 | Pending |
+| CORR-06 | Phase 44 | Pending |
+| VT-01 | Phase 45 | Pending |
+| VT-02 | Phase 45 | Pending |
+| VT-03 | Phase 45 | Pending |
+| VT-04 | Phase 46 | Pending |
+| VT-05 | Phase 46 | Pending |
+| VT-06 | Phase 46 | Pending |
+| ARCH-01 | Phase 47 | Pending |
+| ARCH-02 | Phase 47 | Pending |
+| ARCH-03 | Phase 47 | Pending |
+| OBJ-01 | Phase 48 | Pending |
+| OBJ-02 | Phase 48 | Pending |
+| OBJ-03 | Phase 48 | Pending |
+| OBJ-04 | Phase 49 | Pending |
+| OBJ-05 | Phase 49 | Pending |
+| OBJ-06 | Phase 49 | Pending |
+| OBJ-07 | Phase 49 | Pending |
+| OBJ-08 | Phase 48 | Pending |
+| REL-01 | Phase 50 | Pending |
+| REL-02 | Phase 50 | Pending |
+| REL-03 | Phase 50 | Pending |
+| REL-04 | Phase 50 | Pending |
+| REL-05 | Phase 50 | Pending |
+| REL-06 | Phase 51 | Pending |
+| REL-07 | Phase 51 | Pending |
+| DOCF-01 | Phase 50 | Pending |
 
 **Coverage:**
 - v2.6 requirements: 31 total
-- Mapped to phases: 0 (filled by the roadmap)
+- Mapped to phases: 31 of 31
+- Unmapped: 0
 
 ---
 *Requirements defined: 2026-12-09*
-*Last updated: 2026-12-09 after the milestone start*
+*Last updated: 2026-12-09 after the roadmap (Phases 44-51)*
