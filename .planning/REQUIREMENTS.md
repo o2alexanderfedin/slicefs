@@ -16,32 +16,32 @@
 
 ### Baseline and pre-registration (BASE)
 
-- [ ] **BASE-01**: The baseline of the unmodified code is recorded before any prototype code: `chunk-bench`, `index-bench`, the Boost mount run, `crash_load`, test wall times and coverage, cold and warm cache, with an A/A noise floor and the host state.
+- ~~**BASE-01**: The baseline of the unmodified code is recorded before any prototype code: `chunk-bench`, `index-bench`, the Boost mount run, `crash_load`, test wall times and coverage, cold and warm cache, with an A/A noise floor and the host state.~~ **Dropped from v2.5** (owner decision, 2026-12-08). The baseline is not run again (see QUAL-02 below). 8 of 11 cells are complete and stay as a record in the Phase 37 `runs/` folder (PR #381). `BASELINE.md` and the A/A noise floor were not made. Its two users, the Phase 40 score and QUAL-02, are gone.
 - [x] **BASE-02**: An inventory lists every storage call site outside `PackIo` (each `std::fs` use, by file) and every `MemIo` fault switch with the tests that use it.
-- [ ] **BASE-03**: A pre-registration document is frozen before the first prototype measurement (the baseline may run first; the noise rule is written as a procedure that uses its A/A floor): criteria, weights, hard gates, workloads, run counts, noise rule, tie-break, and the remaining owner decisions (D3, D5, D6, D8-D11). A later change is a dated amendment.
+- ~~**BASE-03**: A pre-registration document is frozen before the first prototype measurement (the baseline may run first; the noise rule is written as a procedure that uses its A/A floor): criteria, weights, hard gates, workloads, run counts, noise rule, tie-break, and the remaining owner decisions (D3, D5, D6, D8-D11). A later change is a dated amendment.~~ **Done in part; the rest is superseded** (ADR 0001, 2026-12-03, and the drop of QUAL-02, 2026-12-08). `PREREG.md` holds all the listed parts. It was frozen on 2026-12-07 at commit `d2eef508` (`PREREG.freeze`), with no amendment. The freeze came after the quick prototype speed runs of 2026-12-03, so "before the first prototype measurement" is not met. The frozen rule has no user in v2.5.
 
 ### Lab, mocks and conformance (LAB)
 
-- [ ] **LAB-01**: `labs/storage-lab/` is a separate workspace with its own target directory. Its code does not count toward the product coverage floor, and its dependencies are not in the product `Cargo.lock`.
-- [ ] **LAB-02**: A fault world holds blob, ref, log and local state with one `crash()`, two crash models (a dirty/durable window, and ack = durable), and S3 faults (412, 409/404, lost response after a successful PUT, abandoned multipart, list page boundary).
-- [ ] **LAB-03**: A device mock models NVMe 2.0 computational storage: Subsystem Local Memory, a program table, offload operations (hash verify, decompress, GC scan/filter, batch exists, compaction copy, chunking) with refuse, fail and wrong-result knobs, and host-versus-device byte counters. A second mock models the stock KV command set limits as one possible lower layer.
-- [ ] **LAB-04**: A conformance suite of at least 14 properties exists before any prototype: root after objects, torn writes, head CAS race, epoch and replay, GC pin protocol, bounded memory (1 GiB streamed write, 256 MiB read), batch equivalence, removed-object reads, offload equivalence and refusal, fencing.
-- [ ] **LAB-05**: A bench driver runs the same workloads (seed of a tree, random reads, GC, commit) on each prototype and backend and reports counts first (syncs, requests by kind, bytes, GC copy bytes, peak RAM), then wall time, with fixed injected latency for S3.
-- [ ] **LAB-06**: An S3 emulator lane runs in Docker (VersityGW as main, RustFS as second). A threaded create-if-absent race test gates the choice: exactly one winner.
+- [x] **LAB-01**: `labs/storage-lab/` is a separate workspace with its own target directory. Its code does not count toward the product coverage floor, and its dependencies are not in the product `Cargo.lock`. (Note: commit `e8f80ba1`, 2026-12-03, lets the AWS packages of the product crate `storage-s3` be in the product `Cargo.lock`. The lab packages stay out. `labs/storage-lab/scripts/check-isolation.sh` checks this in `storage-lab.yml`.)
+- [x] **LAB-02**: A fault world holds blob, ref, log and local state with one `crash()`, two crash models (a dirty/durable window, and ack = durable), and S3 faults (412, 409/404, lost response after a successful PUT, abandoned multipart, list page boundary).
+- [x] **LAB-03**: A device mock models NVMe 2.0 computational storage: Subsystem Local Memory, a program table, offload operations (hash verify, decompress, GC scan/filter, batch exists, compaction copy, chunking) with refuse, fail and wrong-result knobs, and host-versus-device byte counters. A second mock models the stock KV command set limits as one possible lower layer.
+- [x] **LAB-04**: A conformance suite of at least 14 properties exists before any prototype: root after objects, torn writes, head CAS race, epoch and replay, GC pin protocol, bounded memory (1 GiB streamed write, 256 MiB read), batch equivalence, removed-object reads, offload equivalence and refusal, fencing. (Note: the suite came before the first commit of each prototype. The lab 1 GiB run is not run. The product test `big_objects_memory_1gib` covers the memory aim; it ran on 2026-12-04.)
+- [x] **LAB-05**: A bench driver runs the same workloads (seed of a tree, random reads, GC, commit) on each prototype and backend and reports counts first (syncs, requests by kind, bytes, GC copy bytes, peak RAM), then wall time, with fixed injected latency for S3. (Note: the full-size bench runs are not run. ADR 0001 removed the score that needed them.)
+- [x] **LAB-06**: An S3 emulator lane runs in Docker (VersityGW as main, RustFS as second). A threaded create-if-absent race test gates the choice: exactly one winner. (Accepted by the owner, 2026-12-08: CI run `47226519602`, 2026-12-03, commit `252b4ade`, `create_race ... ok` on VersityGW and on RustFS. `labs/storage-lab/LONG-TESTS.md` records it. Both servers stay in use.)
 
 ### Prototypes (PROTO)
 
-- [ ] **PROTO-01**: Prototype A (file-ish: `PackIo` widened) passes the conformance suite on local FS, the S3 emulator and the fault world.
-- [ ] **PROTO-02**: Prototype B (immutable blobs + a ref store with compare-and-swap + a log store) passes the conformance suite on the same three backends.
-- [ ] **PROTO-03**: Prototype C (a batch object engine that owns placement, index and GC, over B or `PackIo`) passes the conformance suite on the same three backends.
-- [ ] **PROTO-04**: Each prototype covers chunk and pack data, the root log / write log role (local journal), and temp and control files (with the stated local-only split), and follows the contract rules R1-R10 (batch calls, no host-only assumptions, fencing epoch, durability barrier, append returns offset, live set in sorted batches, binary keys, host fallback, limits from `info()`).
-- [ ] **PROTO-05**: The three prototypes get equal time boxes; lines of code and days spent are recorded.
+- ~~**PROTO-01**: Prototype A (file-ish: `PackIo` widened) passes the conformance suite on local FS, the S3 emulator and the fault world.~~ **Superseded in part** by ADR 0001 (owner, 2026-12-03). A passes on the fault world (1 NotRun row) and on a real directory, and 4 of 18 S3 properties on each emulator (`39-FIX2-RESULTS.md`). ADR 0001 rejected A.
+- ~~**PROTO-02**: Prototype B (immutable blobs + a ref store with compare-and-swap + a log store) passes the conformance suite on the same three backends.~~ **Superseded in part** by ADR 0001 (owner, 2026-12-03). B passes on the fault world and on a real directory, and 4 of 18 S3 properties on each emulator (`39-FIX2-RESULTS.md`). ADR 0001 rejected B.
+- [x] **PROTO-03**: Prototype C (a batch object engine that owns placement, index and GC, over B or `PackIo`) passes the conformance suite on the same three backends. **Done in another form**. In the lab, C passes on the fault world and on a real directory, and 4 of 18 S3 properties. Design C was written again in the product (`storage`, `storage-engine`, `storage-s3`). The product conformance suite passes on both S3 emulators (for example run `47898561866`) and on the in-memory fault backend (Phases 41 and 42).
+- [x] **PROTO-04**: Each prototype covers chunk and pack data, the root log / write log role (local journal), and temp and control files (with the stated local-only split), and follows the contract rules R1-R10 (batch calls, no host-only assumptions, fencing epoch, durability barrier, append returns offset, live set in sorted batches, binary keys, host fallback, limits from `info()`). (Note: each prototype has a `RULES.md` table of R1 to R10 with a test or code for each rule. Some rules are met only in part. The tables say which.)
+- [x] **PROTO-05**: The three prototypes get equal time boxes; lines of code and days spent are recorded. **Done in another form**. The time box was one agent session of about 2 hours each (`39-BRIEF.md`). The build times (A 42 min, B about 1 h, C 1 h 5 min) and the lines are in the `39-*-SUMMARY.md` files and in `39-FIX2-RESULTS.md`, not in one table, and in hours, not days.
 
 ### Decision (DEC)
 
-- [ ] **DEC-01**: The bench and the NVMe N1-N5 scores are computed for 3 designs x 3 backends with the frozen rule, with no edits to the rule.
-- [ ] **DEC-02**: The NVMe 2.0 spec facts used by the scores (KV, Computational Programs, Subsystem Local Memory) are checked again against the ratified texts before the ADR.
-- [ ] **DEC-03**: An ADR records the chosen design, the rejected ones with reasons, the owner decisions, and the crash checks not done per backend; a reviewer other than the prototype author reads each prototype; the losing prototypes are archived as tags.
+- ~~**DEC-01**: The bench and the NVMe N1-N5 scores are computed for 3 designs x 3 backends with the frozen rule, with no edits to the rule.~~ **Superseded** by ADR 0001 (owner, 2026-12-03, "design C now"). No score was computed.
+- ~~**DEC-02**: The NVMe 2.0 spec facts used by the scores (KV, Computational Programs, Subsystem Local Memory) are checked again against the ratified texts before the ADR.~~ **Moved to the milestone of the NVMe backend** (owner decision, 2026-12-08). ADR 0001 has the dated note. See Future Requirements.
+- [x] **DEC-03**: An ADR records the chosen design, the rejected ones with reasons, the owner decisions, and the crash checks not done per backend; a reviewer other than the prototype author reads each prototype; the losing prototypes are archived as tags. **Accepted by the owner with deviations** (2026-12-08). ADR 0001 names C and the rejected A and B with reasons. Two rounds of read-only reviews exist (`39-REVIEW-*.md`, `39-REVIEW2-*.md`). A and B stay in `labs/storage-lab/` on `develop` with no tags (owner decision, in the ADR 0001 note). Not in the ADR: the review findings (it points to `39-FIX2-RESULTS.md` and `39-FIX3-C.md`), the list of owner decisions D1 to D12, and the crash checks per backend (it gives one list for all backends).
 
 ### Integration (INT)
 
@@ -82,6 +82,7 @@ Phase 42.1, owner decisions 2026-12-07. Design: `docs/design/adr/0002-compositio
 
 ## Future Requirements
 
+- DEC-02 (moved from v2.5, owner decision 2026-12-08): check the NVMe 2.0 facts of `docs/research/nvme2.md` (KV, Computational Programs, Subsystem Local Memory) again against the ratified texts.
 - NVMe 2.0 backend: a FEMU lane (pinned `master` commit, KVM on x86 Linux) for KV and Computational Programs; an SPDK `kvmalloc` lane for KV over NVMe/TCP in Docker; real offload programs.
 - A remote write log (store-durable fsync on S3).
 - An S3 read cache and read coalescing in the product.
@@ -103,23 +104,23 @@ Phase 42.1, owner decisions 2026-12-07. Design: `docs/design/adr/0002-compositio
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| BASE-01 | Phase 37 | Pending |
+| BASE-01 | Phase 37 | Dropped |
 | BASE-02 | Phase 37 | Complete |
-| BASE-03 | Phase 37 | Pending |
-| LAB-01 | Phase 38 | Pending |
-| LAB-02 | Phase 38 | Pending |
-| LAB-03 | Phase 38 | Pending |
-| LAB-04 | Phase 38 | Pending |
-| LAB-05 | Phase 38 | Pending |
-| LAB-06 | Phase 38 | Pending |
-| PROTO-01 | Phase 39 | Pending |
-| PROTO-02 | Phase 39 | Pending |
-| PROTO-03 | Phase 39 | Pending |
-| PROTO-04 | Phase 39 | Pending |
-| PROTO-05 | Phase 39 | Pending |
-| DEC-01 | Phase 40 | Pending |
-| DEC-02 | Phase 40 | Pending |
-| DEC-03 | Phase 40 | Pending |
+| BASE-03 | Phase 37 | Superseded in part |
+| LAB-01 | Phase 38 | Complete |
+| LAB-02 | Phase 38 | Complete |
+| LAB-03 | Phase 38 | Complete |
+| LAB-04 | Phase 38 | Complete |
+| LAB-05 | Phase 38 | Complete |
+| LAB-06 | Phase 38 | Complete (owner accepted CI run) |
+| PROTO-01 | Phase 39 | Superseded in part |
+| PROTO-02 | Phase 39 | Superseded in part |
+| PROTO-03 | Phase 39 | Complete (another form) |
+| PROTO-04 | Phase 39 | Complete |
+| PROTO-05 | Phase 39 | Complete (another form) |
+| DEC-01 | Phase 40 | Superseded |
+| DEC-02 | Phase 40 | Moved (NVMe milestone) |
+| DEC-03 | Phase 40 | Complete (owner accepted deviations) |
 | INT-01 | Phase 41 | Complete |
 | INT-02 | Phase 41 | Complete |
 | INT-03 | Phase 41 | Complete |
@@ -149,10 +150,16 @@ INT-06 and INT-07 are mapped to Phase 41, where the engine lands. The same rules
 
 **Coverage:**
 - v2.5 requirements: 40 total
-- Mapped to phases: 39
-- Dropped: 1 (QUAL-02, owner decision 2026-12-08)
+- Mapped to phases: 39 (QUAL-02 has no phase)
+- Complete: 30 (LAB-06 on a CI run that the owner accepted)
+- Complete in another form or with accepted deviations: 3 (PROTO-03, PROTO-05, DEC-03)
+- Superseded by ADR 0001, in full or in part: 4 (BASE-03, PROTO-01, PROTO-02, DEC-01)
+- Dropped: 2 (QUAL-02 and BASE-01, owner decisions 2026-12-08)
+- Moved to a later milestone: 1 (DEC-02, to the NVMe backend milestone)
 - Unmapped: 0
+
+The dispositions of the BASE, LAB, PROTO and DEC rows come from the v2.5 audit (`.planning/v2.5-MILESTONE-AUDIT.md`). The evidence is in `.planning/v2.5-reconcile-37-40.md`. The owner decisions are of 2026-12-08.
 
 ---
 *Requirements defined: 2026-12-02*
-*Last updated: 2026-12-09: Phase 43 verified (43-VERIFICATION.md passed); QUAL-01, QUAL-03, QUAL-04 and QUAL-05 complete. QUAL-02 dropped from v2.5 (owner decision 2026-12-08; no quiet-machine baseline)*
+*Last updated: 2026-12-09: v2.5 audit: dispositions of the BASE, LAB, PROTO and DEC rows (owner decisions 2026-12-08); BASE-01 dropped, DEC-02 moved to the NVMe milestone, LAB-06 accepted on CI run 47226519602. Before that: Phase 43 verified (43-VERIFICATION.md passed); QUAL-01, QUAL-03, QUAL-04 and QUAL-05 complete. QUAL-02 dropped from v2.5 (owner decision 2026-12-08; no quiet-machine baseline)*

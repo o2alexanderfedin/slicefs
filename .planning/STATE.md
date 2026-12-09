@@ -5,10 +5,10 @@ milestone_name: Storage backends
 current_phase: "43"
 current_phase_name: "Cleanup, docs and close-out"
 status: verifying
-stopped_at: Phase 43 complete (43-VERIFICATION.md passed); next is the v2.5 milestone audit
+stopped_at: v2.5 milestone audit written (status tech_debt); Phases 37 to 40 closed with owner decisions of 2026-12-08; next is the owner (complete-milestone)
 last_updated: "2026-12-09T06:45:00.000Z"
 last_activity: 2026-12-09
-last_activity_desc: Phase 43 complete (43-VERIFICATION.md passed, QUAL-01, QUAL-03, QUAL-04, QUAL-05; 9/9 plans); next is the v2.5 milestone audit
+last_activity_desc: v2.5 milestone audit (.planning/v2.5-MILESTONE-AUDIT.md, status tech_debt); Phases 37 to 40 closed; next is the owner (complete-milestone)
 state_head: 9397b36598d9ccb27f04e7455c665528b25b85e4
 progress:
   total_phases: 8
@@ -31,19 +31,21 @@ See: .planning/PROJECT.md (updated 2026-12-02)
 
 Phase: 43 — Cleanup, docs and close-out
 Plan: 9 of 9 (all merged into develop; PRs #383 #384 #386 #387 #391 #392 #393 #394 #397, and #396)
-Status: Phase 43 complete; next is the v2.5 milestone audit (`/gsd-audit-milestone`)
+Status: v2.5 milestone audit written (`.planning/v2.5-MILESTONE-AUDIT.md`, status tech_debt). Next is the owner: `/gsd-complete-milestone v2.5`
 Last activity: 2026-12-09 — Phase 43 complete (43-VERIFICATION.md passed at develop 7092b241). The cas-local crate and the dead traits are deleted; `scripts/storage-inventory.sh --gate` exits 0 and runs in CI; the directory-only store steps are in `crates/slicefs/src/backend/dir.rs`; storage-backends.md, write-log.md, chunk-store.md and store-format.md describe the code as built. Coverage at the base 95.34% (floor 95.00). Follow-up: issue #398 (stale lines outside the four pages). Next is the v2.5 milestone audit; Phases 37 to 40 are open items for it
 
 Follow-ups from Phase 43 (not gaps; see 43-VERIFICATION.md): issue #398 (stale lines outside the four QUAL-05 pages), issue #332 (timed lease tests fail under load), a truncated profile file of a killed test child can stop a coverage run (43 `deferred-items.md`), and the fact tables of the 43-07 and 43-08 SUMMARYs cite `content.rs` lines that moved after PR #396.
 
 Pending to the owner's release (not a blocker): the first push run of storage-s3.yml on main after the release merge (S3-02, "on main"). Add its run id to 42-VERIFICATION.md.
 
-Open before Phase 38 can close: the create race (LAB-06), 1 GiB tests and full-size runs. NOT RUN, long tests are postponed by the owner.
-Open before Phase 39 can close: full S3 suite, 1 GiB and full-size runs. The last fix round is done; quick results are in 39-FIX2-RESULTS.md. The owner asked for a quick speed run before the freeze: 39-QUICK-SPEED.md, not used in the score.
-Owner decision 2026-12-03: design C now (docs/design/adr/0001-storage-design-c.md). This replaces the scored comparison (DEC-01) and the freeze (37-09). Owner decision 2026-12-08: QUAL-02 is dropped from v2.5 (no quiet-machine baseline; no rerun), so the baseline is no longer needed for v2.5.
-Open before Phase 37 can close: the rest of the baseline queue, 37-08, the freeze by the owner (37-09), 37-10.
+Phases 37 to 40 are closed by the v2.5 audit (2026-12-09), with the owner decisions of 2026-12-08:
+- Phase 37: done in part. BASE-02 done; BASE-03 done in part (PREREG.md frozen 2026-12-07 at d2eef508), the rest superseded; BASE-01 dropped (the baseline is not run again). `scripts/baseline/check-phase37.sh` and `run-all.sh` are deleted; git keeps them at d2eef508.
+- Phase 38: done. LAB-06 is met by CI run 47226519602 (2026-12-03, create race green on VersityGW and RustFS), accepted by the owner 2026-12-08. The lab 1 GiB and full-size runs are not run (superseded by ADR 0001).
+- Phase 39: superseded by ADR 0001, with records (39-*.md). PROTO-04 done; PROTO-03 and PROTO-05 done in another form; PROTO-01 and PROTO-02 superseded in part.
+- Phase 40: ADR 0001 is the output. DEC-01 superseded; DEC-02 moved to the NVMe backend milestone; DEC-03 accepted with deviations (A and B stay in labs/ on develop with no tags).
+Owner decision 2026-12-03: design C now (docs/design/adr/0001-storage-design-c.md). This replaced the scored comparison (DEC-01). Owner decision 2026-12-08: QUAL-02 is dropped from v2.5 (no quiet-machine baseline; no rerun).
 
-Progress: [█████░░░░░] 50% (4 of 8 phases)
+Progress: [██████████] 100% (8 of 8 phases closed; Phases 37 to 40 by the v2.5 audit)
 
 
 ## Performance Metrics
@@ -214,10 +216,10 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 | Category | Item | Status | Deferred At | Milestone |
 |----------|------|--------|-------------|-----------|
-| phase_37 | BASE-01 baseline: 5 of 11 cells done (chunk macOS/Linux, index1m macOS/Linux, index10m macOS); left: index10m-linux (stopped at warm seq 2), tests macOS/Linux, coverage-linux, crash-linux, boost-linux; then 37-10 BASELINE.md. Needs a quiet machine. Not needed for QUAL-02 any more: QUAL-02 dropped 2026-12-08 | deferred by owner | 2026-12-04 | v2.5 |
-| phase_37 | BASE-03 / 37-09 freeze: replaced by the owner decision "design C now" (2026-12-03). QUAL-02 tolerance kept by owner: median within 2%, p99 within 5%, or 2 x the A/A spread if larger | superseded | 2026-12-04 | v2.5 |
-| phase_38 | LAB-06 create race in CI, 1 GiB tests and full-size runs: not run (long tests postponed by owner) | deferred by owner | 2026-12-04 | v2.5 |
-| phase_39_40 | Prototypes A, B, C built and measured outside GSD plans (39-*.md files); DEC-01 score not computed (replaced by "design C now"); the 1 GiB and full-size S3 runs not done. Not marked complete | superseded | 2026-12-04 | v2.5 |
+| phase_37 | BASE-01 baseline: 8 of 11 cells complete (chunk, index1m and index10m on macOS and Linux, boost-linux, crash-linux; PR #381); not complete: tests-linux, coverage-linux, tests-macos. No BASELINE.md (37-10 not run). Dropped by the owner 2026-12-08 with QUAL-02: the baseline is not run again (v2.5 audit) | dropped | 2026-12-09 | v2.5 |
+| phase_37 | BASE-03 / 37-09: PREREG.md frozen 2026-12-07 at d2eef508 (PREREG.freeze), after the quick prototype speed runs of 2026-12-03. The scored use is superseded by "design C now" (2026-12-03); the QUAL-02 use is gone with QUAL-02 (2026-12-08) | superseded in part | 2026-12-09 | v2.5 |
+| phase_38 | LAB-06 create race: CI run 47226519602 (2026-12-03, 252b4ade) green on VersityGW and RustFS, accepted by the owner 2026-12-08 and recorded in labs/storage-lab/LONG-TESTS.md. Lab 1 GiB tests and full-size runs: not run, superseded by ADR 0001 (v2.5 audit) | LAB-06 done; long runs superseded | 2026-12-09 | v2.5 |
+| phase_39_40 | Prototypes A, B, C built and measured outside GSD plans (39-*.md files); DEC-01 score not computed (replaced by "design C now"); the 1 GiB and full-size S3 runs not done. Closed by the v2.5 audit: DEC-02 moved to the NVMe backend milestone; DEC-03 accepted with deviations (A and B in labs/ with no tags) | superseded | 2026-12-09 | v2.5 |
 | debug_sessions | 170-eio-under-load: fix merged (PR #278); the owner check on a slow Linux disk is open | acknowledged | 2026-12-02 | v2.4 |
 | verification_gaps | 28/28-VERIFICATION.md: CRSH-02 nightly run needs crash.yml on main (next release) | acknowledged | 2026-11-29 | v2.3 |
 | deferred_items | 19/deferred-items.md: From 19-09 | acknowledged | 2026-11-26 | v2.2 |

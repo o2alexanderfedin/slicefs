@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Read the output of one baseline job and make metric lines (Phase 37, BASE-01).
 
-run-all.sh calls this script. Python 3.9, standard library only.
+The baseline driver run-all.sh called this script. That driver is deleted
+(v2.5 audit); git keeps it at commit d2eef508. Python 3.9, standard library
+only.
 
 usage: parsejob.py wrapper FILE [KEY...]
        parsejob.py chunk FILE

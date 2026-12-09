@@ -14,8 +14,8 @@ RustFS 1.0.7 is the second one).
 
 | Id | Requirement | Command | Time guess | Status |
 |---|---|---|---|---|
-| race-versitygw | LAB-06 | `labs/storage-lab/scripts/emulator.sh race versitygw` (it starts and stops the server) | 10 min | NOT RUN |
-| race-rustfs | LAB-06 | `labs/storage-lab/scripts/emulator.sh race rustfs` (it starts and stops the server) | 10 min | NOT RUN |
+| race-versitygw | LAB-06 | `labs/storage-lab/scripts/emulator.sh race versitygw` (it starts and stops the server) | 10 min | PASSED: CI run `47226519602`, 2026-12-03, commit `252b4ade`, CI runner; accepted by the owner 2026-12-08 |
+| race-rustfs | LAB-06 | `labs/storage-lab/scripts/emulator.sh race rustfs` (it starts and stops the server) | 10 min | PASSED: CI run `47226519602`, 2026-12-03, commit `252b4ade`, CI runner; accepted by the owner 2026-12-08 |
 | smoke-versitygw | LAB-06 | `labs/storage-lab/scripts/emulator.sh smoke versitygw` (it starts and stops the server) | 1 min | NOT RUN |
 | smoke-rustfs | LAB-06 | `labs/storage-lab/scripts/emulator.sh smoke rustfs` (it starts and stops the server) | 1 min | NOT RUN |
 | world-versitygw | LAB-06 | The three commands of "The S3 world" below, with `SERVER=versitygw` | 1 min | NOT RUN |
@@ -27,7 +27,14 @@ RustFS 1.0.7 is the second one).
 | bench-s3-80ms | LAB-05, LAB-06 | The command of "The bench on S3" below, with `MS=80`, one time for each workload | 2 days | NOT RUN |
 | bench-local | LAB-05 | The command of "The bench on a real directory" below, one time for each workload and each cache class | not known | NOT RUN |
 
-LAB-06 and criterion 4 of Phase 38 stay open until both race rows have a result; the result chooses the emulator (exactly one winner on each server).
+LAB-06 and criterion 4 of Phase 38 are closed. CI run `47226519602` of
+`storage-lab.yml` (manual start, 2026-12-03, on commit `252b4ade`, the merge of
+PR #294) has the jobs `S3 emulator (versitygw)` and `S3 emulator (rustfs)`. Both
+jobs passed, and the log shows `test create_race ... ok` on each server: exactly
+one winner on each server. The owner accepted this run as the LAB-06 result on
+2026-12-08. The host is a GitHub runner, not a host by hand, so the load of the
+host is not known. Both servers stay in use (VersityGW is the main server,
+RustFS is the second one). The other rows of the table are not run.
 
 The two world rows are NOT RUN as kept runs. A short smoke of the same tests is
 in the summary of plan 38-05; it is not a result.
