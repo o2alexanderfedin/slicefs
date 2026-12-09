@@ -22,9 +22,9 @@ status: complete
 actuals:
   tokens: 31710
   tasks: 3
-  commits: 3
+  commits: 5
 plan_head_before: 5987cc3542e83081c3bdb69a661a5a2874186df8
-plan_head_after: 8c19cbf4377a1714ba96ffb936423388f9a0e916
+plan_head_after: 54ec115d362950b4896d8f4ea97cd8de425773c0
 ---
 
 # Phase 43 Plan 08: store-format.md matches the code Summary
@@ -552,18 +552,25 @@ lines (registry, checkpoint). The plan says these lines are out of scope
    still describes the old `FORMAT` file and in-place rehash. That README is
    not part of this plan; plan 43-09 can list it.
 4. **Measurement history.** The decision tables keep the numbers of the runs,
-   but name the base config and "two real source trees" in place of the old
-   names of the test inputs.
+   but say "one real source (two versions of a public source tree)" in place
+   of the old name of the test input. The old page gave the origin of
+   `NODE_MIN` by an outside name; the page now says that all three configs
+   use the same `NODE_MIN` (commit `54ec115d`).
 5. **Messages.** M8, M13, M14, M15 and M17 are gone from `header.rs`. M12 and
    M21 to M30 are new. M20 is now "the store exists". `seed --hash` on a
    store that exists gets M20, not M22.
-6. **Task commits.** Task 3 has one commit for the af:plain pass and one for
-   this SUMMARY.
+6. **Task commits.** Task 3 has one commit for the af:plain pass, one for
+   this SUMMARY, one page fix after a review (`54ec115d`), and one SUMMARY
+   update. `commits: 5` counts `5987cc35..54ec115d`.
 7. **Workflow steps the user rules override.** No merge, no CI re-run, no
    write to STATE.md, ROADMAP.md or REQUIREMENTS.md. The branch name is
    `docs/43-08-store-format` (the user rule), not an `agent-*` name.
 8. **Long lines.** Line 505 of the page is one code span (a message text); it
    stays one line.
+9. **af:plain method.** The plan asks for one af:plain call per section of
+   about 150 lines. The pass was one skill call, then a script scan of the
+   whole page for -ing forms and perfect tenses, and a read and edit of each
+   section (four parts of about 180 to 400 lines).
 
 ## Known Stubs
 
@@ -572,4 +579,4 @@ None.
 ## Self-Check: PASSED
 
 - Files: `docs/design/store-format.md`, `docs/design/limits.md`, `docs/design/metadata-maps.md` and this SUMMARY exist.
-- Commits on the branch: `3d3b64a7`, `4c8b1b69`, `8c19cbf4` (and the commit of this SUMMARY).
+- Commits on the branch: `3d3b64a7`, `4c8b1b69`, `8c19cbf4`, `972e73d5`, `54ec115d` (and the commit of this update).
