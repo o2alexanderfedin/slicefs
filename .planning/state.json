@@ -1,12 +1,53 @@
 {
   "contract": "1.0.0",
   "flavor": "core",
-  "milestone": "v2.6",
-  "phases": [],
+  "milestone": "v2.6 — Correctness, test quality and release publishing",
+  "phases": [
+    {
+      "number": "44",
+      "name": "Engine correctness",
+      "status": "pending"
+    },
+    {
+      "number": "45",
+      "name": "Virtual time in tests",
+      "status": "pending"
+    },
+    {
+      "number": "46",
+      "name": "In-process crash suite and stable timing tests",
+      "status": "pending"
+    },
+    {
+      "number": "47",
+      "name": "GC policy, index memory and sharding note",
+      "status": "pending"
+    },
+    {
+      "number": "48",
+      "name": "Remote store layout: packs and snapshot metadata",
+      "status": "pending"
+    },
+    {
+      "number": "49",
+      "name": "Remote store use: seed, fixed-commit mount, names and tar view",
+      "status": "pending"
+    },
+    {
+      "number": "50",
+      "name": "Release pipeline, gates and docs fix",
+      "status": "pending"
+    },
+    {
+      "number": "51",
+      "name": "Distribution and the real release",
+      "status": "pending"
+    }
+  ],
   "next": {
-    "command": "/gsd-discuss-phase",
-    "label": "Discuss the first phase",
-    "reason": "Project initialized — plan your first phase"
+    "command": "/gsd-progress --next",
+    "label": "Advance to the next step",
+    "reason": "Phase 1 of 8 · 0% · executing"
   },
-  "updated_at": "2026-12-09T17:39:15.858Z"
+  "updated_at": "2026-12-09T22:09:28.502Z"
 }
