@@ -1,0 +1,6 @@
+# nextest configuration of the coverage run (coverage.sh passes it with
+# --config-file). The run is as long as its longest test if that test starts
+# late, so the slow tests start first.
+[[profile.default.overrides]]
+filter = 'binary(scrub_walk_memory_tests) | test(=tests::order_independence) | test(=file::tests::the_key_is_the_key_of_the_whole_data_for_any_write_sizes_and_steps)'
+priority = 100

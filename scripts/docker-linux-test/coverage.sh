@@ -5,7 +5,11 @@
 # Steps:
 #   1. cargo llvm-cov show-env: the instrumented build goes to
 #      $CARGO_TARGET_DIR/cov, apart from the plain builds of the other modes.
-#   2. cargo llvm-cov clean --workspace, then cargo test --workspace (instrumented).
+#   2. cargo llvm-cov clean --workspace, then cargo nextest run --workspace
+#      (instrumented). nextest runs each test in its own process and the test
+#      binaries at the same time; cargo test ran the binaries one after another,
+#      and the job went over its time limit. Doc tests do not run here: the one
+#      doc test added no line (workspace 95.36 with cargo test, 95.38 with nextest).
 #   3. Report of the tests: COVERAGE tests workspace=<x> <crate>=<y> ... fuse_callbacks=<z>
 #   4. Gate on the tests number: COVERAGE floor=<f> result=<ok|below>, or
 #      COVERAGE floor=unset (no floor: fail closed, exit 3).
@@ -24,9 +28,10 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 IGNORE='/(tests|benches|benchmarks|vendor|examples)/'
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/cov"
-JOBS=()
-[ -n "${CARGO_BUILD_JOBS:-}" ] && JOBS=(-j "$CARGO_BUILD_JOBS")
-echo "coverage: $(cargo llvm-cov --version) $(rustc -V)"
+JOBS=() NJOBS=()
+# nextest -j is the number of tests at a time; --build-jobs is cargo -j.
+[ -n "${CARGO_BUILD_JOBS:-}" ] && JOBS=(-j "$CARGO_BUILD_JOBS") NJOBS=(--build-jobs "$CARGO_BUILD_JOBS")
+echo "coverage: $(cargo llvm-cov --version) $(cargo nextest --version | head -n 1) $(rustc -V)"
 
 source <(cargo llvm-cov show-env --sh 2>/dev/null)
 [ -n "${CARGO_LLVM_COV:-}" ] && [ -n "${LLVM_PROFILE_FILE:-}" ] \
@@ -56,8 +61,11 @@ if [ "${COVERAGE_REPORT_ONLY:-0}" != 1 ]; then
   cargo llvm-cov clean --workspace
   rm -rf "$SIDE"
   rc=0
-  cargo test --workspace ${JOBS[@]+"${JOBS[@]}"} </dev/null || rc=$?
-  [ "$rc" -eq 0 ] || { echo "coverage: cargo test --workspace failed (exit $rc)"; exit "$rc"; }
+  # Two tests per CPU: many tests wait on files and child processes, and
+  # 2 per CPU took 173 s in place of 226 s on 4 CPUs.
+  cargo nextest run --workspace ${NJOBS[@]+"${NJOBS[@]}"} --config-file "$HERE/nextest.toml" \
+    --test-threads $((2 * $(nproc))) --status-level fail --final-status-level slow </dev/null || rc=$?
+  [ "$rc" -eq 0 ] || { echo "coverage: cargo nextest run --workspace failed (exit $rc)"; exit "$rc"; }
 fi
 
 cargo llvm-cov report --json --summary-only --ignore-filename-regex "$IGNORE" --output-path /tmp/cov-tests.json
