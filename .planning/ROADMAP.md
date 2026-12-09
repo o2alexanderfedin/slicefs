@@ -9,6 +9,7 @@
 - ✅ **v2.3 Prolly Metadata & Robustness** - Phases 25-30 (archived 2026-11-29; release `v2.4.0` not tagged yet)
 - ✅ **v2.4 Commits and refs** - Phases 31-36 (archived 2026-12-02; not tagged yet)
 - ✅ **v2.5 Storage backends** - Phases 37-43 (archived 2026-12-09; not tagged yet)
+- 🚧 **v2.6 Correctness, test quality and release publishing** - Phases 44-51 (in progress)
 
 ## Phases
 
@@ -228,6 +229,143 @@ Not tagged (owner decides). Closeout: override_closeout (Phases 37 to 40 have no
 
 </details>
 
+### 🚧 v2.6 Correctness, test quality and release publishing (Phases 44-51)
+
+**Milestone goal:** Fix every open correctness issue and every test-quality issue. Move the GC policy into the composition root. Add the remote object-store layout (#281). Publish a real release from `main` at the end.
+
+**Order of work** (owner, 2026-12-09): correctness first. CORR-01 (#325, a data-loss race) is the first item of the milestone. Then virtual time and test quality. Then the GC policy, the index memory and the sharding note. Then the remote object-store layout. Then release publishing. The docs fix comes before the release. REL-07, the real tagged release from `main`, is the last item of the last phase. No tag is made before it.
+
+**Boundaries between phases:**
+- Phase 44 fixes the engine and the worker pool. CORR-01 is the first plan, and it merges before any other plan of the phase starts. CORR-02 is an owner decision (option 1 of #356: `ro_compat` then allows lease writes; this is a one-way format step). The plan step does not reopen it.
+- Phase 45 puts each wait and each time read behind the `Clock`. It comes after Phase 44, so the lease and collector fixes are in before their time code moves.
+- Phase 46 needs the manual clock of Phase 45. It builds the in-process crash suite and makes the timing tests stable. When the suite runs in CI, its gate rule (VT-05) is in force.
+- Phase 47 changes the GC wiring. It comes after the in-process suite, which is its gate. ARCH-02 and ARCH-03 sit here because they need no other phase and both concern the index and the GC.
+- Phases 48 and 49 split the remote object-store layout (#281) at the decision gate OBJ-08. Phase 48 builds the layout (packs, snapshot metadata object, location table). Phase 49 uses it (seed, fixed-commit mount, names, tar view).
+- Phase 50 builds the release pipeline in `release.yml` and fixes the stale docs lines. No tag is needed: a dry run or a draft shows each result.
+- Phase 51 adds the distribution channels and ends with the real release.
+
+**Gates:** merge on green `gh pr checks` (exit 0). Until the in-process suite runs in CI (Phase 46), a PR that changes lease, GC, journal, commit, shutdown, store-wiring or mount code needs a `crash.yml` run (both modes, 50 rounds) on its branch before merge. This covers Phases 44 and 45, and Phase 46 until the suite is in CI. After that, the VT-05 rule replaces it: such a PR needs the in-process suite, and `crash.yml` runs on `develop` after the merge and before each release. This covers Phases 47 to 51.
+
+**Owner decisions** (REQUIREMENTS.md and PROJECT.md, 2026-12-09): the order above; research only where an issue needs it, in the plan step of its phase; CORR-02 is option 1 of #356; the milestone ends with a real tagged release from `main` through `release.yml`; the release version is set by the owner at that time (the number is not fixed here).
+
+**Research flags** (run `/gsd-plan-phase <N> --research-phase`): Phase 44 (the 5 race points of #325; the lease write of a read-only mount on an `ro_compat` store), Phase 47 (ARCH-02 changes the index design, and its two margins, the RAM margin and the lookup margin, are values that the owner sets), Phase 48 (OBJ-08, the pack retention rule, is an open question of #281; `If-None-Match: *` on the S3 emulators), Phase 49 (OBJ-05 takes no store lock, and CORR-02 gives a read-only mount a hold lease: the plan must show how the two fit; the canonical tar writer), Phase 50 (how the vendored `fuser` links in a static musl build; the macOS universal build; the dry-run mode of `release.yml`), Phase 51 (the tap repository). Skip for Phases 45 and 46: the issues give the method; the plan step may still decide to research.
+
+- [ ] **Phase 44: Engine correctness** - the fork and adopt data-loss race (#325), the lease of a read-only `ro_compat` mount (#356), the worker pool bounds (#174), the check and close of #313
+- [ ] **Phase 45: Virtual time in tests** - one injected `Clock` for each wait and time read in `slicefs` and `storage-engine`, a manual test clock, paused time in the `storage-s3` tests, the #390 tests on that clock
+- [ ] **Phase 46: In-process crash suite and stable timing tests** - two `App` hosts on one store with a shared virtual clock and seeded rounds, the gate rule of #388, the 6 timing tests of #332 made stable
+- [ ] **Phase 47: GC policy, index memory and sharding note** - a `Collector` service of `App` (#389), an index whose RAM does not grow with the object count (#227), a written decision on sharding (#230)
+- [ ] **Phase 48: Remote store layout: packs and snapshot metadata** - the pack retention rule, small-file packs of about 8 MiB, one metadata object with a location table per snapshot, no repeat pack of a known small file (#281)
+- [ ] **Phase 49: Remote store use: seed, fixed-commit mount, names and tar view** - `seed` as a new root in an existing store, a read-only mount of one commit with one GET, a name at create or at commit, a tar view with the same bytes each time (#281)
+- [ ] **Phase 50: Release pipeline, gates and docs fix** - release binaries and archives, version, audit and smoke gates, safety reports, SBOM and provenance, draft-then-publish flow, the stale docs lines of #398
+- [ ] **Phase 51: Distribution and the real release** - Homebrew tap, `.deb` and `.rpm` packages, Docker image, and the real tagged release from `main` (macOS signing #191 deferred to 2027-11-18)
+
+### Phase 44: Engine correctness
+
+**Goal**: The engine has no known data-loss race. A read-only mount is safe from a collector on another machine. The worker pool does not abort a daemon that still makes progress.
+**Depends on**: Phase 43 (v2.5 archived)
+**Requirements**: CORR-01, CORR-02, CORR-03, CORR-04, CORR-05, CORR-06
+**Success Criteria** (what must be TRUE):
+  1. A test stops the collector at each of the 5 race points of #325 during a fork or an adopt (`open_branch_from`, `publish_from`). The new branch or tag reads back all of its data. No read returns `Corrupt`.
+  2. A read-only mount of an `ro_compat` store writes a hold lease and nothing else. A collector on a second host does not delete a pack that the mount needs. The mount shows no read error.
+  3. A daemon on a slow disk that still makes progress does not abort. The bounds of `wait_step`, the busy-store retries, `flush_wal` and the commit gate read lock add up to less than the 200 s submit and drain limits.
+  4. With `--workers 1`, a mount answers other requests while one write waits on a busy store.
+  5. A crashed machine remounts its own branch with no 15-minute wait, shown by a test on `develop`. #313 and #174 are closed with their evidence, and the Linux job of `ci.yml` has a job-level `timeout-minutes`.
+
+**Plans**: TBD
+
+### Phase 45: Virtual time in tests
+
+**Goal**: Tests that depend on time run on a virtual clock. They are fast, and they do not depend on the speed of the machine.
+**Depends on**: Phase 44
+**Requirements**: VT-01, VT-02, VT-03
+**Success Criteria** (what must be TRUE):
+  1. `slicefs` and `storage-engine` read time and wait only through the injected `Clock`. No `std::thread::sleep` and no `Instant::now` stay in their `src`, except a short listed set, each with a reason.
+  2. A manual test clock wakes each sleeper when a test advances it.
+  3. The `storage-s3` tests use `tokio::time::pause()` and `advance()`. No real sleep stays in them.
+  4. The tests of the #390 table run on the manual clock in process through `App`. A test stays on real time only when real processes, signals or a FUSE mount are its point, and then it waits for an event, not for a fixed time.
+
+**Plans**: TBD
+
+### Phase 46: In-process crash suite and stable timing tests
+
+**Goal**: A crash of one host and the takeover by another host is tested in process, in seconds, with many seeds on each PR. No timing test fails because a runner is busy.
+**Depends on**: Phase 45
+**Requirements**: VT-04, VT-05, VT-06
+**Success Criteria** (what must be TRUE):
+  1. A test runs two `App` hosts on one store with one shared virtual clock. A fault hook stops host A at a random point. Host B takes over, recovers and runs GC. The data matches the `crash_load` model.
+  2. Each round has a seed, and the same seed replays the same run. A round takes seconds. CI runs many seeds on each PR.
+  3. The gate rule of #388 is written down and in force. A PR for lease, GC, journal, commit, shutdown, store-wiring or mount code needs the in-process suite. `crash.yml` (both modes, 50 rounds) runs on `develop` after such a merge and before each release.
+  4. No test checks one wall-clock sample against a tight limit. The 6 tests of #332 use the virtual clock, counts or ratios over many runs, or a margin that a loaded runner meets (the strict form is `#[ignore]`d). 10 CI runs in a row on `develop` show none of them red.
+
+**Plans**: TBD
+
+### Phase 47: GC policy, index memory and sharding note
+
+**Goal**: The GC policy is a service of `App`, and only the engine deletes. The chunk index RAM does not grow with the object count. Sharding has a written decision.
+**Depends on**: Phase 46
+**Requirements**: ARCH-01, ARCH-02, ARCH-03
+**Success Criteria** (what must be TRUE):
+  1. A `Collector` trait gets only the safe collect step of the engine. `AppBuilder::collector(...)` sets it. The default has today's behavior, and a `NoCollector` is also available. Contract tests cover each implementation.
+  2. The collector thread of the mount and `slicefs gc` both use the collector of `App`. Nothing calls `crate::collector` directly. A mount test with `NoCollector` shows that the mount runs and that no pack is deleted.
+  3. A memory test at two store sizes shows the same peak index RAM within a fixed margin. The lookups of `benchmarks/index-bench` are not slower than an agreed margin.
+  4. A note in `docs/research/` gives the measurements and a yes, no or later decision for each of the 3 sharding items of #230 (index shards, parallel GC walk, shards across nodes).
+
+**Plans**: TBD
+
+### Phase 48: Remote store layout: packs and snapshot metadata
+
+**Goal**: A remote store keeps small files in few packs and each snapshot in one metadata object. A large tree of small files costs few objects, and a known small file is not stored again.
+**Depends on**: Phase 47
+**Requirements**: OBJ-08, OBJ-01, OBJ-02, OBJ-03
+**Success Criteria** (what must be TRUE):
+  1. The pack retention rule (the open question of #281) is decided and written in the design doc before the pack writer merges.
+  2. Files smaller than the minimum chunk size go into immutable packs of about 8 MiB, with one zstd frame per entry and the BLAKE3 of the pack as its key. A larger file keeps one object per chunk. Every object is written with `If-None-Match: *`. A test on the S3 emulators shows a small count of pack objects for many small files, and no overwrite of an existing key.
+  3. Each snapshot has one metadata object with all tree nodes of the commit and a location table `blake3 -> (pack, offset, length)`. The tree stays content-addressed, so a diff between two snapshots still works.
+  4. A small file that is in the location table of a recent snapshot is not packed again. A test with a removed table entry stores a duplicate and returns the right bytes.
+
+**Plans**: TBD
+
+### Phase 49: Remote store use: seed, fixed-commit mount, names and tar view
+
+**Goal**: A user can add a tree to a remote store as a new root, mount one fixed commit read-only with one metadata read, give a name when a root is created or at commit, and get the same tar bytes each time.
+**Depends on**: Phase 48
+**Requirements**: OBJ-04, OBJ-05, OBJ-06, OBJ-07
+**Success Criteria** (what must be TRUE):
+  1. `seed` writes into an existing store as a new root and commits. The old roots stay readable. It chunks files in parallel.
+  2. A read-only mount of one fixed commit from a remote store reads its metadata with one GET (the request count on the emulator shows it), takes no store lock, and uses kernel caching with no expiry.
+  3. A name can be given when a root is created, or only at commit.
+  4. A `.tar` view of a snapshot gives the same bytes on each read. An imported tar keeps its original headers, padding and end blocks. A tree from a directory uses a canonical tar writer, so two seeds of the same directory give the same tar.
+
+**Plans**: TBD
+
+### Phase 50: Release pipeline, gates and docs fix
+
+**Goal**: A run of `release.yml` builds, checks and uploads a full set of release files as a draft, with no tag needed. The docs have no stale line.
+**Depends on**: Phase 49 (the release notes describe the final store format and features; the order is the owner's)
+**Requirements**: REL-01, REL-02, REL-03, REL-04, REL-05, DOCF-01
+**Success Criteria** (what must be TRUE):
+  1. A dry run of `release.yml` builds a macOS universal binary, static musl binaries and glibc binaries for x86_64 and aarch64, and states the minimum glibc. Each archive has the binary, README, shell completions and a man page. `SHA256SUMS` covers all files and verifies.
+  2. The run stops when the tag, `Cargo.toml` and `slicefs --version` differ, and when `cargo audit` finds a known advisory. A Linux mount smoke test of the release binary passes before upload.
+  3. The run makes `safety-reports-vX.Y.Z.tar.gz`, `SAFETY-REPORT.md`, a CycloneDX SBOM and build provenance attestations that a user can verify.
+  4. The workflow makes a draft release, uploads all files, and has a publish step that can run only after every upload. A dry run stops at the draft. The draft has all files and the release notes (the changes, the store format, the runtime needs and the benchmark results). The publish step runs for the first time in Phase 51.
+  5. Every stale line of #398 is fixed, and `python3 -I scripts/docs-check.py pages` passes.
+
+**Plans**: TBD
+
+### Phase 51: Distribution and the real release
+
+**Goal**: A user can install SliceFS from a Homebrew tap, `.deb` and `.rpm` packages or a Docker image. The milestone ends with a real release from `main`.
+**Depends on**: Phase 50. Owner inputs, needed before the plan step of this phase: the Homebrew tap repository and the release version number. macOS signing and notarization (#191) are deferred by the owner until 2027-11-18, so the macOS binary ships unsigned. Release steps: the merge of `develop` into `main`, and the `crash.yml` run on `develop` that VT-05 names. The first `storage-s3.yml` run on `main` (S3-02 of v2.5) comes with this merge; add its run id to `42-VERIFICATION.md`.
+**Requirements**: REL-06, REL-07
+**Success Criteria** (what must be TRUE):
+  1. The release notes give the `xattr -d com.apple.quarantine` command for the unsigned macOS binary.
+  2. `brew install` from the tap installs the release binary, and it runs.
+  3. The `.deb` and `.rpm` packages install in clean containers, and the Docker image prints the version with `slicefs --version`.
+  4. A real release is tagged and published from `main` through `release.yml`, with the version that the owner sets. It goes through the draft step, and all files of Phase 50 and Phase 51 are on it.
+  5. #178 is closed (with #179 to #195, except #191, which stays open until 2027-11-18), and Product-readiness #162 and #163 are closed as duplicates.
+
+**Plans**: TBD
+
 ## Progress
 
 | Milestone | Phases | Plans | Status | Shipped |
@@ -239,3 +377,17 @@ Not tagged (owner decides). Closeout: override_closeout (Phases 37 to 40 have no
 | v2.3 Prolly Metadata & Robustness | 25-30 | 34 | Complete (archived, not tagged) | 2026-11-29 |
 | v2.4 Commits and refs | 31-36 | 47 | Complete (archived, not tagged) | 2026-12-02 |
 | v2.5 Storage backends | 37-43 | 69 | Complete (archived, not tagged) | 2026-12-09 |
+| v2.6 Correctness, test quality and release publishing | 44-51 | 0 | In progress | - |
+
+**Execution order:** Phases run in numeric order: 44 → 45 → 46 → 47 → 48 → 49 → 50 → 51. CORR-01 is the first plan of Phase 44. REL-07, the real tagged release, is the last item of Phase 51.
+
+| Phase | Plans Complete | Status | Completed |
+|-------|----------------|--------|-----------|
+| 44. Engine correctness | 0/TBD | Not started | - |
+| 45. Virtual time in tests | 0/TBD | Not started | - |
+| 46. In-process crash suite and stable timing tests | 0/TBD | Not started | - |
+| 47. GC policy, index memory and sharding note | 0/TBD | Not started | - |
+| 48. Remote store layout: packs and snapshot metadata | 0/TBD | Not started | - |
+| 49. Remote store use: seed, fixed-commit mount, names and tar view | 0/TBD | Not started | - |
+| 50. Release pipeline, gates and docs fix | 0/TBD | Not started | - |
+| 51. Distribution and the real release | 0/TBD | Not started | - |

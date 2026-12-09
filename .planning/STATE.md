@@ -1,19 +1,16 @@
 ---
 gsd_state_version: "1.0"
-milestone: v2.5
-milestone_name: Storage backends
-status: Awaiting next milestone
-stopped_at: v2.5 milestone archived (override_closeout); next is /gsd-new-milestone
-last_updated: "2026-12-09T08:13:25.311Z"
+milestone: v2.6
+milestone_name: Correctness, test quality and release publishing
+status: planning
+last_updated: "2026-12-09T17:39:15.851Z"
 last_activity: 2026-12-09
-last_activity_desc: Milestone v2.5 completed and archived
-state_head: f82c15d339f8aca248322289a2a74eb382521482
 progress:
   total_phases: 8
-  completed_phases: 8
-  total_plans: 72
-  completed_plans: 69
-  percent: 100
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
 ---
 
 # Project State
@@ -23,14 +20,17 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-09)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Planning the next milestone (`/gsd-new-milestone`)
+**Current focus:** Phase 44: Engine correctness (CORR-01, the #325 data-loss race, is the first plan)
 
 ## Current Position
 
-Phase: Milestone v2.5 complete
-Plan: —
-Status: Awaiting next milestone
-Last activity: 2026-12-09 — Milestone v2.5 completed and archived (override_closeout; not tagged). Archive: `.planning/milestones/v2.5-ROADMAP.md`, `v2.5-REQUIREMENTS.md`, `v2.5-MILESTONE-AUDIT.md`, `v2.5-phases/`. Tech debt to carry forward: see the v2.5 entry of MILESTONES.md.
+Phase: 44 of 51 (Engine correctness)
+Plan: Not started
+Status: Ready to plan
+Last activity: 2026-12-09 — Roadmap v2.6 created (8 phases, 31 of 31 requirements mapped)
+
+Progress: [░░░░░░░░░░] 0%
+
 
 ## Performance Metrics
 
@@ -160,6 +160,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 37]: 37-07: PREREG.md is a draft with open items for the freeze review in its Status section; BASE-03 stays open until the freeze (37-09)
 - [Phase 37]: 37-06: owner accepted the loaded host (answer: Accept loaded host); baseline runs use --accept-loaded, no re-runs, queue about 8.9 h; BASELINE.md records the loaded host
 - [Phase 42]: S3-04 has new words (owner 2026-12-07): GC on S3 uses the engine collector protocol (condemn, wait for each writer lease, wait grace, delete); the run of storage-s3.yml on main is pending to the release merge, not a blocker
+- v2.6 (owner decisions at definition, in .planning/REQUIREMENTS.md and PROJECT.md): serial order is fixed: correctness first (CORR-01, #325, is the first plan), then virtual time and test quality, then GC policy, index memory and the sharding note, then the remote object-store layout (#281), then release publishing; research only in the plan step of the phase that needs it; CORR-02 is option 1 of #356 (`ro_compat` allows lease writes, a one-way format step, not to be reopened); the milestone ends with a real tagged release from `main` through `release.yml`, and no tag is made before it. Track: 44 engine correctness, 45 virtual time, 46 in-process crash suite and stable timing tests, 47 GC policy, index memory and sharding note, 48 remote layout (packs, snapshot metadata), 49 remote use (seed, fixed-commit mount, names, tar view), 50 release pipeline and docs fix, 51 distribution and the real release.
 
 ### Pending Todos
 
@@ -182,6 +183,12 @@ None.
 - v2.4 Phases 31-34: `snapshot` is removed in Phase 31 and tags cannot be mounted before Phase 34, so there is no way to mount a past state in between. No store is in use (no backward compatibility).
 - NVMe backend milestone: the NVMe 2.0 spec facts (KV, Computational Programs, Subsystem Local Memory) came from a lossy text decode of the ratified PDFs; check them again against the ratified texts (DEC-02, moved from v2.5 by the owner on 2026-12-08).
 - v2.5 close: `PREREG.md` line 9 and line 268 (frozen text) need an amendment with a date from the owner.
+- v2.6 Phase 51 (owner inputs, needed before its plan step): the Homebrew tap repository (REL-06) and the release version number. Without them the tap work cannot be tested. macOS signing and notarization (#191) are deferred by the owner until 2027-11-18. Phase 50 needs none of them.
+- v2.6 Phase 49 (research flag): OBJ-05 says a fixed-commit read-only mount takes no store lock, and CORR-02 (Phase 44) gives a read-only mount of an `ro_compat` store a hold lease. The plan must show how the two fit.
+- v2.6 Phase 48 (research flag): OBJ-08, the pack retention rule, is an open question of #281. It is decided and written down before the pack writer merges.
+- v2.6 Phase 47 (research flag): ARCH-02 changes the index design. Its two margins (the RAM margin between two store sizes, and the lookup margin of `benchmarks/index-bench`) are values that the owner sets.
+- v2.6 gates: until the in-process suite runs in CI (Phase 46), lease, GC, journal, commit, shutdown, store-wiring and mount PRs need a `crash.yml` run (both modes, 50 rounds) on the branch; after Phase 46 the VT-05 rule replaces it.
+- v2.6 release merge (Phase 51): the first `storage-s3.yml` run on `main` (S3-02 of v2.5) comes with the merge of `develop` into `main`; add its run id to `42-VERIFICATION.md`.
 
 ### Roadmap Evolution
 
@@ -192,6 +199,7 @@ None.
 - v2.5 roadmap: the research suggested 7 phases; the owner added a reference S3 backend, which is its own phase (43) after the traits exist in the product. 8 phases (37-44) is above the standard band of 4-6: the milestone has three decision gates (37 freeze, 39 equal-effort prototypes, 40 ADR) and two high-risk integration steps (41, 42) that fold badly into neighbors. If fewer phases are wanted, the folds are 37+38 and 41+42. INT-04 (log-side fault mock) is mapped to Phase 42, where the log moves. QUAL-01 and QUAL-03 hold at each merge and are mapped to Phase 44.
 - Phase 41 edited: edited fields: title, goal, requirements, success_criteria (mount SliceFS on storage-engine, local and S3 emulators; takes in Phase 42)
 - Phase 42.1 inserted after Phase 42: Owner request 2026-12-07: DI/IoC composition root in main (Config from clap+env+TOML --config, App owns shared services, one store-open factory, commands take &App, delete global select state); ADR 0002 first, sliced PRs with CI and crash gate
+- v2.6 roadmap: 8 phases (44-51) is above the standard band of 4-6. The owner order is serial and fixed, and each step is a different kind of work: engine fixes, test clock, new test suite, GC and index, remote layout, release. The remote layout (8 requirements) is two phases, split at the OBJ-08 decision gate (the owner allowed one or two). If fewer phases are wanted, the folds are 45+46 (virtual time and the in-process suite), 48+49 (remote layout) and 50+51 (release); the fold of 50+51 puts the owner inputs of REL-06 on the whole release. DOCF-01 (#398) sits in Phase 50, before the release and next to the README and man page that the archives carry.
 
 ## Deferred Items
 
@@ -236,11 +244,11 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-09
-Stopped at: v2.5 milestone archived; next is /gsd-new-milestone
+Stopped at: v2.6 roadmap created (Phases 44-51); next is /gsd-plan-phase 44
 Resume file: None
 
 ## Operator Next Steps
 
 
 
-- Start the next milestone with /gsd-new-milestone
+- Plan Phase 44 with /gsd-plan-phase 44 (research flag: the 5 race points of #325)

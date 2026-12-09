@@ -1,53 +1,12 @@
 {
   "contract": "1.0.0",
   "flavor": "core",
-  "milestone": "v2.5 — Storage backends",
-  "phases": [
-    {
-      "number": "37",
-      "name": "Baseline and pre-registration",
-      "status": "pending"
-    },
-    {
-      "number": "38",
-      "name": "Lab, mocks and conformance suite",
-      "status": "complete"
-    },
-    {
-      "number": "39",
-      "name": "Three prototypes",
-      "status": "pending"
-    },
-    {
-      "number": "40",
-      "name": "Bench, score and ADR",
-      "status": "pending"
-    },
-    {
-      "number": "41",
-      "name": "Mount SliceFS on the new store",
-      "status": "complete"
-    },
-    {
-      "number": "42",
-      "name": "Reference S3 backend",
-      "status": "complete"
-    },
-    {
-      "number": "42.1",
-      "name": "Composition root: DI/IoC wiring in main",
-      "status": "complete"
-    },
-    {
-      "number": "43",
-      "name": "Cleanup, docs and close-out",
-      "status": "complete"
-    }
-  ],
+  "milestone": "v2.6",
+  "phases": [],
   "next": {
-    "command": "/gsd-progress",
-    "label": "Show progress",
-    "reason": "Unsure of state — showing progress"
+    "command": "/gsd-discuss-phase",
+    "label": "Discuss the first phase",
+    "reason": "Project initialized — plan your first phase"
   },
-  "updated_at": "2026-12-09T08:13:25.379Z"
+  "updated_at": "2026-12-09T17:39:15.858Z"
 }
