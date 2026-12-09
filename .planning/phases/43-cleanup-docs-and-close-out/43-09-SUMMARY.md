@@ -296,6 +296,48 @@ Interim: Tasks 1 and 2 are done. Task 3 (the close-out gates and the follow-up i
 
 | file | kind | af:plain | same-facts |
 |---|---|---|---|
+| docs/design/storage-backends.md | rewritten | yes | ok |
+| docs/design/adr/0001-storage-design-c.md | paragraph | yes | ok |
+
+The page went through the af:plain skill in four calls, one for each part: (1) the title to "The guarantees", (2) "The backends", (3) "How SliceFS selects a backend" to "Tests", (4) "NVMe 2.0" to the end. Each call had the full text of its part. The STE edits of each call are in the page. Each draft (the page after the last fact fix, before the af:plain pass) is in the scratch folder and is not committed. After each part, `same-facts` against the draft gave `ok`. The changed Status line of ADR 0001 was checked against the same rules; it needed no change.
+
+## Checks
+
+At the end of Task 2 (base `5987cc35`):
+
+```
+$ python3 -I scripts/docs-check.py facts .planning/phases/43-cleanup-docs-and-close-out/43-09-SUMMARY.md docs/design/storage-backends.md docs/design/adr/0001-storage-design-c.md
+docs/design/storage-backends.md: 261 fact rows
+docs/design/adr/0001-storage-design-c.md: 3 fact rows
+facts: ok                                   (exit 0)
+$ python3 -I scripts/docs-check.py same-facts DRAFT docs/design/storage-backends.md
+same-facts: ok                              (exit 0)
+$ python3 -I scripts/docs-check.py same-facts DRAFT docs/design/adr/0001-storage-design-c.md
+same-facts: ok                              (exit 0)
+$ python3 -I scripts/docs-check.py pages docs/design/storage-backends.md docs/design/adr/0001-storage-design-c.md
+pages: ok                                   (exit 0)
+$ python3 -I scripts/docs-check.py inbound docs/design/storage-backends.md docs/design/store-format.md docs/design/write-log.md docs/design/chunk-store.md
+inbound: ok                                 (exit 0)
+```
+
+`pages` on each page of QUAL-05 alone: `storage-backends.md`, `write-log.md` and `chunk-store.md` give `ok`. `store-format.md` gives `FAILED (51)` (stale terms): plan 43-08 rewrites that page in parallel. The combined `pages` run on the four pages is a Task 3 gate, after 43-08 is merged.
+
+## Deviations from Plan
+
+1. **Launcher rule over the plan: the precondition of Task 1.** `43-08-SUMMARY.md` is not on `develop` at the base. The launcher runs plan 43-08 in parallel and said to start. `crates/slicefs/src/backend/dir.rs` exists at the base.
+2. **Launcher rule over the plan: the four-page `pages` check and the follow-up issue move to Task 3.** See "Checks".
+3. **Branch name.** The launcher named `docs/43-09-backends` (the plan says `docs/43-09-backends-close-out`).
+4. **Launcher rule over the plan: no STATE.md, ROADMAP.md or REQUIREMENTS.md update, no merge.**
+5. **[Rule 1 - Bug] The old page described the one-writer contract as the product path.** At the base the engine uses `SharedPacks` and `Values` for the store, and `Journal` and `Scratch` on the host; it does not use `Packs`, `Roots`, `RetireList` or `open_writer`. The new page says this. The directory backend of the engine is `SharedDir` (`.part`, then `.new`, then the final name), not the hard link of `LocalPacks`. The memory backend of the engine is `MemShared`, which keeps whole packs in RAM. `SharedPacks` and `Values` are durable when the call gives Ok, not after `barrier`.
+6. **[Rule 1 - Bug] The lifecycle rule is scoped.** The engine sends each pack to S3 in one request (`crates/storage-s3/src/shared.rs:90`); only the one-writer `Packs` makes a multipart upload. The section stays, because `crates/storage-s3/src/lib.rs:601` points to it.
+7. **Lines with no source cut.** the line that no test ran against the public S3 service, "7 days is a good value" (now: "The example has 7 days"), and "Parts of one pack go up one after the other". No line of the tree gives them.
+8. **No names of outside servers or companies in the page.** The two S3 servers of `emulator.sh` are "two S3 servers in Docker".
+
+## Follow-up candidates (for the issue of Task 3)
+
+Stale lines found in this plan that are outside the pages that it may edit:
+- `crates/storage-s3/tests/emulator.rs:1` names `scripts/s3-emulator.sh`; the script is `scripts/storage-s3/emulator.sh`.
+- `crates/storage/src/lib.rs:1` says "four small traits and two backends"; the crate also has `SharedPacks`, `Values` and the memory backends.
 
 ## Close-out
 

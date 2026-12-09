@@ -1,9 +1,14 @@
 # Storage backends
 
-A backend is the place that keeps the data of a store: a directory on a local
-disk, the memory of a test, or an S3 bucket. This page tells which traits a
-backend implements, which backends there are, how SliceFS selects one, and how
-an NVMe 2.0 device can be a backend later.
+A backend is the place that keeps the data of a store. It can be a directory
+on a local disk, the memory of a test, or an S3 bucket (S3: an object storage
+API). This page tells:
+
+- which traits a backend implements
+- which backends there are
+- how SliceFS selects a backend
+- how an NVMe 2.0 device (NVMe: Non-Volatile Memory Express) can be a backend
+  later.
 
 | Crate | What it has |
 |---|---|
@@ -15,8 +20,9 @@ an NVMe 2.0 device can be a backend later.
 
 The daemon and `chunk-store` use the engine. `ChunkStore` is a front over the
 engine, and every call site of SliceFS uses it. The engine keeps the packs and
-the values of a store through `SharedPacks` and `Values`. On this host, it keeps
-the journal of a branch in a `Journal` and its index runs in `Scratch` files.
+the values of a store through `SharedPacks` and `Values`. On this host, the
+engine keeps the journal of a branch in a `Journal`. It keeps its index runs in
+`Scratch` files.
 
 ## Many writers
 
@@ -30,8 +36,8 @@ engine keeps all data of a store through these two traits. The protocol is in
 | `Values` | small values by kind and key, with compare and swap, and lists in the order of the keys |
 
 The kinds of values (`Space`) are `name`, `lease`, `gc`, `branch` and `moved`.
-A key has at most 240 bytes (`MAX_KEY`). A value has at most 16 MiB
-(`MAX_ROOT`) and is in RAM as a whole.
+A key has a maximum of 240 bytes (`MAX_KEY`). A value has a maximum of 16 MiB
+(`MAX_ROOT`). The full value is in RAM.
 
 The backends are `SharedDir` (a directory), `MemShared` (memory, for tests) and
 `S3Store`.
@@ -45,41 +51,43 @@ The backends are `SharedDir` (a directory), `MemShared` (memory, for tests) and
 | `Journal` | a write log | always on this host |
 | `Scratch` | files that can be lost | always on this host |
 
-All calls block (D9). `open_writer` opens all four.
+All calls block (D9: the rule that all traits are sync). `open_writer` opens
+all four.
 
 The engine uses `Journal` and `Scratch`. A `FileJournal` is the journal of a
-branch on one machine, and `TempScratch` keeps the index runs. The engine does
-not use `Packs`, `Roots`, `RetireList` or `open_writer`. The conformance tests
-run them on each backend.
+branch on one machine. `TempScratch` keeps the index runs. The engine does not
+use `Packs`, `Roots`, `RetireList` or `open_writer`. The conformance tests run
+them on each backend.
 
 ## The guarantees
 
-- **A pack never changes.** A write of a name that is taken gives
-  `AlreadyExists`. Readers see a whole pack or no pack. A pack name is never
+- **A pack never changes.** A write to a name that is taken gives
+  `AlreadyExists`. Readers see a full pack or no pack. A pack name is never
   used again. A `PackName` (many writers) has the id of its writer. In a
   `PackId` (one writer), the upper 32 bits of the number are the epoch of the
   writer.
-- **A pack has a size limit.** A pack of `SharedPacks` has at most `max_pack()`
-  bytes: 64 MiB in each backend. The engine keeps a pack in RAM while it fills
-  it, at most `Tuning::pack_bytes` (32 MiB by default). `Packs` writes a pack
-  in parts and reads it in ranges. One call holds one part at most (64 MiB). A
-  test writes a pack of 256 MiB in parts of 4 MiB and checks the memory of the
-  process.
+- **A pack has a size limit.** A pack of `SharedPacks` has a maximum of
+  `max_pack()` bytes: 64 MiB in each backend. While the engine fills a pack, it
+  keeps the pack in RAM. The maximum is `Tuning::pack_bytes` (32 MiB by
+  default). `Packs` writes a pack in parts and reads it in ranges. One call
+  holds a maximum of one part (64 MiB). A test writes a pack of 256 MiB in
+  parts of 4 MiB and checks the memory of the process.
 - **A value changes only by compare and swap.** No two writes have the same
   version, also when they write the same bytes.
 - **Errors are exact.** `NotFound`, `AlreadyExists` and `CasConflict` are
-  certain. `Ambiguous` means that the change can be there or not, or can still
-  arrive: the caller reads before it tries again. `Transient` means that nothing
-  changed.
+  certain. `Ambiguous` means that the change can be there or not, or it can
+  still arrive. Then the caller reads before it tries again. `Transient` means
+  that nothing changed.
 - **Durability.** A pack of `SharedPacks` and a change of `Values` are durable
   when the call gives Ok. A pack of `Packs` and a root of `Roots` are durable
-  after `barrier`. On S3 they are durable when the call returns. A journal
+  after `barrier`. On S3, they are durable when the call returns. A journal
   record is durable after `sync`. After a failed sync, each later call that
   changes the journal fails.
 - **Parts that a killed process left.** After an error, `Packs::abort` drops
-  the parts of its own writer. Nobody looks for the parts of others. In a
-  directory, an open of `LocalPacks` removes the part files with no lock: their
-  process is dead. On S3, see [the lifecycle rule](#the-lifecycle-rule).
+  the parts of its own writer. No process looks for the parts of other
+  writers. In a directory, an open of `LocalPacks` removes the part files that
+  have no lock, because their process is dead. For S3, see
+  [the lifecycle rule](#the-lifecycle-rule).
 
 ## The backends
 
@@ -88,109 +96,114 @@ run them on each backend.
 `SharedDir` is the backend of the engine in a directory. Many processes can use
 one directory.
 
-- Each writer has its own directory `pack/<writer>`. A pack is first a `.part`
-  file with a lock. After the sync it gets a name that ends in `.new`, the
-  directory is synced, and then the name loses its `.new`. Only a pack with no
-  `.new` gives dedup hits. See
+- Each writer has its own directory `pack/<writer>`. First, a pack is a `.part`
+  file with a lock. After the sync, the pack gets a name that ends in `.new`.
+  Then the directory is synced, and the name loses its `.new`. Only a pack with
+  no `.new` gives dedup hits (a dedup hit: a write finds that the object is
+  already stored). See
   [storage-many-writers.md](storage-many-writers.md#a-local-directory).
 - A value is a file with its version before the value. A swap holds a file
-  lock, writes a temporary file, syncs it, renames it and syncs the directory.
+  lock. Then it writes a temporary file, syncs it, renames it and syncs the
+  directory.
 
 `LocalPacks` and `LocalRoots` are the one-writer backend. A pack file gets its
-name with a hard link after its bytes are synced. A root is replaced by a
-rename under a file lock.
+name with a hard link after its bytes are synced. A rename under a file lock
+replaces a root.
 
 `FileJournal` is one append file. It starts with the text `slfsjrn1`. Each
-record has a CRC, its length and its position. An open cuts the file at the
-first record that is not right.
+record has a CRC (cyclic redundancy check), its length and its position. An
+open cuts the file at the first record that is not correct.
 
 `TempScratch` makes files that have no name in the directory after the open.
-So nothing stays when the process ends.
+Thus nothing stays when the process ends.
 
 ### Memory
 
-For tests.
+The memory backends are for tests.
 
-- `MemShared` (many writers) keeps whole packs in RAM. Its switches make reads,
+- `MemShared` (many writers) keeps full packs in RAM. Its switches make reads,
   writes and swaps fail, hold them, and limit the free space.
 - `MemStore` (one writer, also a journal) keeps the names and the states in
-  RAM. The bytes of the packs are in one file with no name, so a large pack
-  takes no RAM. Its switches are: torn write, failed sync, lost answer, CAS
-  conflict, and a crash that drops what is not synced.
+  RAM. The bytes of the packs are in one file with no name. Thus a large pack
+  uses no RAM. Its switches are: torn write, failed sync, lost answer, CAS
+  conflict (CAS: compare and swap), and a crash that drops the data that is not
+  synced.
 
 ### S3
 
 `S3Store` (`storage-s3`) implements `SharedPacks`, `Values`, `Packs` and
 `Roots`. Packs and values are objects. The journal and the scratch files stay
-on the host (D1, D2).
+on the host (D1, D2: the owner decisions that keep the write log on each host).
 
 - Writes are conditional. A pack of the engine is one request with
   `If-None-Match: *`. A swap of a value has `If-None-Match: *` for a create and
   `If-Match` for a change. A remove of a value with its version has `If-Match`.
-- The SDK does not retry. The backend does, because only it can tell if an
-  earlier try worked.
-- Each write carries a mark that no other write has. When an answer does not
-  say what happened, the backend reads the object and looks for its mark.
+- The SDK (software development kit) does not retry. The backend retries,
+  because only the backend can tell if an earlier try was successful.
+- Each write has a mark that no other write has. When an answer does not tell
+  what occurred, the backend reads the object and looks for its mark.
 - The async runtime is private. Do not call the backend from a worker thread of
   an async runtime.
 - Plain HTTP is only for this host, or when the caller asks for it
   (`allow_http`).
-- The login is the standard login chain of the SDK: variables, profiles, SSO,
-  web identity, containers and instances. No error text has the login.
+- The login is the standard login chain of the SDK: variables, profiles, SSO
+  (single sign-on), web identity, containers and instances. No error text
+  contains the login.
 
 ### The lifecycle rule
 
-The engine sends each pack in one request, so it leaves no unfinished upload.
-`Packs` of `S3Store` writes a pack in parts (a multipart upload). A lost answer
-or a killed process can leave such an upload in the bucket, and its parts cost
-money. For a bucket that `Packs` writes to, set the rule
-`AbortIncompleteMultipartUpload`, longer than your longest upload. SliceFS does
-not set it. The example has 7 days. When the rule removes the parts of a live
-writer, the next part or the end gives `NotFound`, and nothing is published.
-The writer can start that pack again.
+The engine sends each pack in one request. Thus the engine leaves no upload
+that is not complete. `Packs` of `S3Store` writes a pack in parts (a multipart
+upload). A lost answer or a killed process can leave such an upload in the
+bucket, and its parts cost money. For a bucket that `Packs` writes to, set the
+rule `AbortIncompleteMultipartUpload`. Make it longer than your longest upload.
+SliceFS does not set the rule. The example has 7 days. When the rule removes the
+parts of a live writer, the next part or the end gives `NotFound`, and nothing
+is published. The writer can start that pack again.
 
 ```json
 {"Rules": [{"ID": "unfinished-uploads", "Status": "Enabled", "Filter": {"Prefix": ""},
   "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}}]}
 ```
 
-The S3 backend is a feature (`s3`) of `slicefs` and `slicefs-cli`, off by
-default. The default daemon has no async runtime, no TLS, no HTTP and no S3
-crate. `scripts/storage-s3/check-daemon.sh` checks that.
+The S3 backend is a feature (`s3`) of `slicefs` and `slicefs-cli`. The feature
+is off by default. The default daemon has no async runtime, no TLS, no HTTP and
+no S3 crate. `scripts/storage-s3/check-daemon.sh` checks this.
 
 ## How SliceFS selects a backend
 
-The trait `Backend` (`crates/slicefs/src/backend.rs`) is a kind of storage:
+The trait `Backend` (`crates/slicefs/src/backend.rs`) is a kind of storage. It
+has these methods:
 
 - `scheme()`: the URL scheme that the backend serves (`""` for a directory).
 - `home_key(at)`: the bytes that name the place of the store. A keyed digest of
-  them names the host-local folder of the store.
+  these bytes names the host-local folder of the store.
 - `connect(at, home)`: gives the `Parts` of the store: `packs`
   (`SharedPacks`), `values` (`Values`) and `scratch` (a folder of this host).
 
 `DirBackend` serves a directory. Its `connect` calls
-`chunk_store::engine::dir_store`: one `SharedDir` for the packs and the values,
-and the scratch folder `local/scratch` in the store directory. `S3Backend`
-(`crates/slicefs/src/backend/s3.rs`, feature `s3`) serves `s3://`. It keeps one
-`S3Store` for each bucket and prefix. Its scratch folder is `scratch` in the
-host-local folder of the store.
+`chunk_store::engine::dir_store`. This gives one `SharedDir` for the packs and
+the values, and the scratch folder `local/scratch` in the store directory.
+`S3Backend` (`crates/slicefs/src/backend/s3.rs`, feature `s3`) serves `s3://`.
+It keeps one `S3Store` for each bucket and prefix. Its scratch folder is
+`scratch` in the host-local folder of the store.
 
 `App::open_store` finds the backend for the scheme of the store. An unknown
-scheme gives an error that names it. A store at a URL needs `--local-dir`.
-`AppBuilder::backend` adds a backend, and replaces the backend of the same
-scheme. An `App` has `DirBackend` when no backend of the scheme `""` is given.
-The CLI adds `S3Backend` when it is built with the feature `s3`.
+scheme gives an error that names the scheme. A store at a URL needs
+`--local-dir`. `AppBuilder::backend` adds a backend. It replaces the backend of
+the same scheme. An `App` has `DirBackend` when no backend of the scheme `""` is
+given. The CLI adds `S3Backend` when the CLI is built with the feature `s3`.
 
-The composition root, and how to add a backend, are in
+For the composition root and for the steps to add a backend, see
 [composition-root.md](composition-root.md#location-backend-and-parts) and
 [composition-root.md](composition-root.md#how-to-add-a-backend).
 
 ### The steps that only a directory store has
 
 The module `crates/slicefs/src/backend/dir.rs` has the steps of a store command
-that only a store in a directory has. They are free functions of the directory
-backend, not methods of a backend trait. A command calls them only for a store
-that is a directory.
+that only a store in a directory has. These steps are free functions of the
+directory backend, not methods of a backend trait. A command calls them only
+for a store that is a directory.
 
 | Function | What it does |
 |---|---|
@@ -208,22 +221,22 @@ that is a directory.
 
 ## Retire, then purge
 
-`RetireList` is the primitive for a GC that other writers run at the same time.
-The list is a root, so each step is one swap.
+`RetireList` is the primitive for a GC (garbage collection) that runs at the
+same time as other writers. The list is a root, thus each step is one swap.
 
-1. `retire` puts packs on the list, with a time. They still can be read.
-2. `rescue` takes packs off the list. A writer calls it before it publishes a
-   root that needs an old pack.
+1. `retire` puts packs on the list, with a time. They can still be read.
+2. `rescue` takes packs off the list. Before a writer publishes a root that
+   needs an old pack, the writer calls `rescue`.
 3. `purge` first marks the packs that are on the list for longer than the grace
-   bound. Then it removes them, and then it takes them off the list.
+   bound. Then it removes them. Then it takes them off the list.
 
-A marked pack cannot be rescued. So a rescue and a purge of one pack never both
-work. `claim` fences: after the claim of an epoch, each call of an older epoch
-gives `CasConflict`.
+A marked pack cannot be rescued. Thus a rescue and a purge of one pack never
+both succeed. `claim` fences: after the claim of an epoch, each call of an older
+epoch gives `CasConflict`.
 
 The product does not use `RetireList`. The GC of the product, also on S3, is the
-engine collector. It condemns packs, waits until each writer lease saw the
-round, and then deletes the doomed packs. See
+engine collector. The collector condemns packs and waits until each writer lease
+saw the round. Then it deletes the doomed packs. See
 [storage-many-writers.md](storage-many-writers.md#collect).
 
 ## Tests
@@ -237,30 +250,32 @@ round, and then deletes the doomed packs. See
 - `crates/storage/tests/bounded_memory.rs` writes a large pack and checks the
   memory of the process.
 - `scripts/storage-s3/emulator.sh test` runs the tests on two S3 servers in
-  Docker. `.github/workflows/storage-s3.yml` does that on a push to `main` and
+  Docker. `.github/workflows/storage-s3.yml` does this on a push to `main` and
   by hand.
 - `storage-engine` has a store that plays faults from a seed. See
   [storage-many-writers.md](storage-many-writers.md#tests).
 
 ## NVMe 2.0
 
-No NVMe backend code exists. `Location::parse` knows only the scheme `s3://`,
-and `App::open_store` refuses a scheme that no backend serves (a test does this
-with `nvme`). The code is postponed, but NVMe 2.0 shapes the design. The
+No NVMe backend code exists. `Location::parse` knows only the scheme `s3://`.
+`App::open_store` refuses a scheme that no backend serves (a test does this with
+`nvme`). The code is postponed, but NVMe 2.0 has an effect on the design. The
 research is in [nvme2.md](../research/nvme2.md).
 
 ### What NVMe 2.0 gives
 
-- **The Key-Value command set.** Store, Retrieve, Delete, Exist and List by
-  key. A key has at most 16 bytes; a BLAKE3-256 digest has 32. Retrieve gives
-  the start of a value. A change is atomic for each key, with no order across
-  keys. The order of List is not defined.
+- **The Key-Value (KV) command set.** It has the commands Store, Retrieve,
+  Delete, Exist and List by key. A key has at most 16 bytes, but a BLAKE3-256
+  digest has 32. Retrieve gives the start of a value. A change is atomic for
+  each key, with no order across keys. The order of List is not defined.
 - **Computational programs with subsystem local memory (SLM).** A program runs
   on the drive, on data that is copied into the memory of the device. The
-  programs are specific to a device. No program runs BLAKE3 or FastCDC, and
-  the results must be the same as the hash of the host, bit for bit.
-- **Access.** No drive with the standard command sets was found to buy. macOS
-  has no API to send NVMe commands. On Linux, only raw passthrough is possible.
+  programs are specific to a device. No program runs BLAKE3 or FastCDC (the
+  chunk algorithm of SliceFS). The results must be the same as the hash of the
+  host, bit for bit.
+- **Access.** The research found no drive with the standard command sets to
+  buy. macOS has no API to send NVMe commands. On Linux, only raw passthrough
+  is possible.
 - The limits of the stock KV command set are information, not constraints.
   With computational storage, SliceFS could run its own store logic on the
   device.
@@ -272,16 +287,17 @@ This is the design. No code does it.
 - The engine runs on the host. The device does single steps: check, sweep
   filter, exists, decompress and cut. Nothing moves inside the device, because
   the packs are blobs and not zones.
-- Each step has a host path, and the host checks the results of the device:
-  each id that the device calls dead, each found id, each bad object, all bytes
-  of a get, and a sample of the rest. The host never trusts a device alone
-  (D6).
+- Each step has a host path. The host checks the results of the device: each
+  id that the device calls dead, each found id, each bad object, all bytes of a
+  get, and a sample of the other results. The host never trusts a device alone
+  (D6: an owner decision).
 - The write log stays a local journal on each host (D1, D2). The scratch files
   stay on this host.
-- The contract has no thing that only a host has (N2), and it has a host path
-  and a host check of the device results (N4).
+- The contract has no item that only a host has (N2). It has a host path and a
+  host check of the device results (N4). N2 and N4 are hard gates of the
+  design.
 
-The traits of the engine and the KV command set do not match in these points:
+The traits of the engine and the KV command set are different in these points:
 
 | NVMe 2.0 KV | The engine today |
 |---|---|
@@ -292,7 +308,7 @@ The traits of the engine and the KV command set do not match in these points:
 
 ### What the lab has
 
-The lab has two mocks in memory, not a backend. They have no timing model.
+The lab has two mocks in memory, not a backend. The mocks have no timing model.
 
 - `DeviceMock` has the form of NVMe 2.0 computational storage. Its programs
   (`labs/storage-lab/crates/facade/src/device.rs`) work on range sets of SLM:
@@ -303,8 +319,8 @@ The lab has two mocks in memory, not a backend. They have no timing model.
   `delete`, `list` and `flush`. A store has only the conditions `IfExists` and
   `IfAbsent`. The order of `list` can change at each write.
 
-The facts of the specification that the mocks follow come from the research
-notes. They were not checked again against the text of the specification.
+The mocks follow facts of the specification from the research notes. Nobody
+checked these facts again against the text of the specification.
 
 ### Open points
 
@@ -314,13 +330,13 @@ notes. They were not checked again against the text of the specification.
 - `Values::swap` needs a compare of a version. The KV mock has only the
   conditions `IfExists` and `IfAbsent`.
 - Is a completed KV Store durable before Flush?
-- The NVMe scores (N1 to N5) were not computed, and the NVMe facts were not
-  checked again (DEC-02).
+- The NVMe scores (N1 to N5) were not computed. The NVMe facts were not
+  checked again (DEC-02: the step that checks these facts again).
 
 ## What is not done
 
 - There is no NVMe backend (see [NVMe 2.0](#nvme-20)).
-- There is no local copy of the index: each open makes it again from the pack
-  tables.
+- There is no local copy of the index. Each open makes the index again from
+  the pack tables.
 - A store has one hash for all its life: BLAKE3-256 or SHA-256. The command
   `slicefs rehash` makes a copy with another hash.
