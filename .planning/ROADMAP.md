@@ -251,7 +251,7 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
   3. A pre-registration document is committed and dated before the first prototype measurement (the git history shows the order). It holds the criteria, the weights, the hard gates, the workloads, the run counts, the noise rule, the "no bench loss" tolerance rule, the tie-break, and a decision for each of D3, D5, D6 and D8-D11
   4. After the freeze, a change to the pre-registration is a dated amendment that names its reason; no earlier text is rewritten
 
-**Plans**: 7/10 plans executed; 37-08, 37-09 and 37-10 closed by the v2.5 audit (see below)
+**Plans**: 8/10 (7 plans executed; 37-09 done outside the plan; 37-08 and 37-10 not run, closed by the v2.5 audit, see below)
 
 **Disposition (v2.5 audit, 2026-12-09)**: closed, done in part. BASE-02 is done. BASE-03 is done in part: `PREREG.md` was frozen on 2026-12-07 at `d2eef508`, after the quick prototype speed runs of 2026-12-03; the scored use is superseded by ADR 0001 (owner, 2026-12-03) and the QUAL-02 use by the drop of QUAL-02 (owner, 2026-12-08). BASE-01 is dropped (owner, 2026-12-08; REQUIREMENTS.md, QUAL-02 row: the baseline is not run again); 8 of 11 cells stay as a record in `runs/` (PR #381). `scripts/baseline/check-phase37.sh` and `scripts/baseline/run-all.sh` are deleted (they call the deleted `index-bench`); git keeps them at `d2eef508`. Source: `.planning/v2.5-MILESTONE-AUDIT.md`, evidence in `.planning/v2.5-reconcile-37-40.md`.
 

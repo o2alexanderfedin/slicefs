@@ -6,16 +6,16 @@ current_phase: "43"
 current_phase_name: "Cleanup, docs and close-out"
 status: verifying
 stopped_at: v2.5 milestone audit written (status tech_debt); Phases 37 to 40 closed with owner decisions of 2026-12-08; next is the owner (complete-milestone)
-last_updated: "2026-12-09T06:45:00.000Z"
+last_updated: "2026-12-09T07:39:41.000Z"
 last_activity: 2026-12-09
 last_activity_desc: v2.5 milestone audit (.planning/v2.5-MILESTONE-AUDIT.md, status tech_debt); Phases 37 to 40 closed; next is the owner (complete-milestone)
 state_head: 9397b36598d9ccb27f04e7455c665528b25b85e4
 progress:
   total_phases: 8
-  completed_phases: 4
+  completed_phases: 8
   total_plans: 71
   completed_plans: 67
-  percent: 50
+  percent: 100
 ---
 
 # Project State
@@ -25,14 +25,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-02)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 43 — Cleanup, docs and close-out
+**Current focus:** v2.5 milestone audit done (status tech_debt); the owner decides on complete-milestone
 
 ## Current Position
 
 Phase: 43 — Cleanup, docs and close-out
 Plan: 9 of 9 (all merged into develop; PRs #383 #384 #386 #387 #391 #392 #393 #394 #397, and #396)
 Status: v2.5 milestone audit written (`.planning/v2.5-MILESTONE-AUDIT.md`, status tech_debt). Next is the owner: `/gsd-complete-milestone v2.5`
-Last activity: 2026-12-09 — Phase 43 complete (43-VERIFICATION.md passed at develop 7092b241). The cas-local crate and the dead traits are deleted; `scripts/storage-inventory.sh --gate` exits 0 and runs in CI; the directory-only store steps are in `crates/slicefs/src/backend/dir.rs`; storage-backends.md, write-log.md, chunk-store.md and store-format.md describe the code as built. Coverage at the base 95.34% (floor 95.00). Follow-up: issue #398 (stale lines outside the four pages). Next is the v2.5 milestone audit; Phases 37 to 40 are open items for it
+Last activity: 2026-12-09 — v2.5 milestone audit written (`.planning/v2.5-MILESTONE-AUDIT.md`, status tech_debt); Phases 37 to 40 closed by owner decisions of 2026-12-08. Before that: Phase 43 complete (43-VERIFICATION.md passed at develop 7092b241). The cas-local crate and the dead traits are deleted; `scripts/storage-inventory.sh --gate` exits 0 and runs in CI; the directory-only store steps are in `crates/slicefs/src/backend/dir.rs`; storage-backends.md, write-log.md, chunk-store.md and store-format.md describe the code as built. Coverage at the base 95.34% (floor 95.00). Follow-up: issue #398 (stale lines outside the four pages). The audit is done
 
 Follow-ups from Phase 43 (not gaps; see 43-VERIFICATION.md): issue #398 (stale lines outside the four QUAL-05 pages), issue #332 (timed lease tests fail under load), a truncated profile file of a killed test child can stop a coverage run (43 `deferred-items.md`), and the fact tables of the 43-07 and 43-08 SUMMARYs cite `content.rs` lines that moved after PR #396.
 
