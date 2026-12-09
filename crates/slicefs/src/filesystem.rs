@@ -689,11 +689,17 @@ impl CellGuard<'_> {
     /// (WR-05). The wait for one step goes in slices of `step_wait`: after a
     /// slice in which the step moved its progress count, it waits again;
     /// after a slice with no progress, or `STEP_WAIT_MAX` for that step, it
-    /// gives EIO. The caller checks `retired` and the mode again after it.
+    /// gives EIO. Inside a request (`request::RequestScope`) the wait also
+    /// ends with EIO at the request deadline, and each slice is cut to the
+    /// time left: a second wait in the same request does not restart the
+    /// clock. The caller checks `retired` and the mode again after it.
     fn wait_step(&mut self) -> Result<(), i32> {
-        let slice = self.step_wait;
         let mut since: Option<(Arc<AtomicU64>, std::time::Instant)> = None;
         while let Some(token) = self.stepping.clone() {
+            if crate::request::expired() {
+                return Err(libc::EIO);
+            }
+            let slice = crate::request::clamp(self.step_wait);
             let start = match &since {
                 Some((p, t)) if Arc::ptr_eq(p, &token.progress) => *t,
                 _ => std::time::Instant::now(),
@@ -702,6 +708,9 @@ impl CellGuard<'_> {
             let seen = token.progress.load(Ordering::Relaxed);
             if self.unlocked(|| token.done.wait_timeout(slice)) {
                 continue;
+            }
+            if crate::request::expired() {
+                return Err(libc::EIO);
             }
             if token.progress.load(Ordering::Relaxed) == seen || start.elapsed() >= STEP_WAIT_MAX {
                 return Err(libc::EIO);
@@ -5895,6 +5904,28 @@ mod tests {
         let meta = DictMetadataStore::new(io.clone());
         let fs = SliceFsFilesystem::new(meta, io, None);
         (fs, dir)
+    }
+
+    /// A step in flight that never ends, inside a scope whose deadline has
+    /// passed: `wait_step` gives EIO at once. The slice is one hour, so only
+    /// the deadline can end the wait (with no scope, it would wait the hour).
+    /// A second wait for a new step token in the same scope also gives EIO:
+    /// the clock does not restart.
+    #[test]
+    fn wait_step_ends_at_the_request_deadline() {
+        let (fs, _dir) = fresh_fs();
+        fs.test_set_step_wait(Duration::from_secs(3600));
+        let cell = FileCell::new(5);
+        let mut g = fs.lock_cell(&cell);
+        g.stepping = Some(StepToken::default());
+        {
+            let _scope = crate::request::RequestScope::enter(Duration::ZERO);
+            assert_eq!(g.wait_step(), Err(libc::EIO));
+            g.stepping = Some(StepToken::default());
+            assert_eq!(g.wait_step(), Err(libc::EIO), "a new step token does not restart the clock");
+        }
+        g.stepping = None;
+        assert_eq!(g.wait_step(), Ok(()), "no step in flight: nothing to wait for");
     }
 
     #[test]

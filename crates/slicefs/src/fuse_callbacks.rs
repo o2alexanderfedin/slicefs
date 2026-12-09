@@ -23,6 +23,7 @@ use fuser::{
 
 use crate::filesystem::{SliceFsFilesystem, TTL};
 use crate::pool::{Pool, DRAIN_WAIT};
+use crate::request::{RequestScope, REQUEST_MAX};
 use crate::util::ts;
 use crate::handlers::{
     handle_create, handle_flush, handle_fsync, handle_fsyncdir, handle_getattr, handle_getlk,
@@ -79,7 +80,14 @@ impl MountedFs {
     /// Run a request job: on this (reader) thread with no pool, else on a
     /// worker of the pool. `weight` is the payload bytes that the job owns
     /// (0 for most requests).
+    ///
+    /// The job runs in one `RequestScope` that starts when the job starts
+    /// (not when it waits in the queue): one `REQUEST_MAX` for all its waits.
     fn run(&self, weight: usize, job: impl FnOnce() + Send + 'static) {
+        let job = move || {
+            let _scope = RequestScope::enter(REQUEST_MAX);
+            job();
+        };
         match &self.pool {
             None => job(),
             Some(pool) => pool.submit(weight, Box::new(job)),
@@ -143,6 +151,7 @@ struct WriteReq {
 /// handler inside `serve`, then the reply. With no pool, `data` is the
 /// borrowed request payload (no copy); with a pool, it is the job's copy.
 fn write_job(fs: &SliceFsFilesystem, w: WriteReq, data: &[u8], reply: ReplyWrite) {
+    let _scope = RequestScope::enter(REQUEST_MAX);
     let t_throttle = Instant::now();
     let admit = fs.throttle_write();
     let throttle = t_throttle.elapsed();
