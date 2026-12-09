@@ -244,7 +244,7 @@ fn a_new_branch_is_made_once_and_a_taken_name_is_refused() {
     Writer::open_branch_new(&s, "m", &mut |_, _| Ok(())).unwrap().close().unwrap();
 }
 
-/// What a fork or an adopt makes: the branch `b`, or the tag `pin/x`.
+/// What a fork or an adopt makes: a branch, or a tag.
 #[derive(Clone, Copy)]
 enum Op {
     Fork,
@@ -270,21 +270,22 @@ fn first_commit(s: &Store) {
     w.close().unwrap();
 }
 
-/// A new commit of `a` with tree `D`. All its objects are hits on the packs of
-/// the first commit, so no new pack holds them.
-fn commit_d(s: &Store) {
-    let w = Writer::open_branch(s, "a", &mut |_, _| Ok(())).unwrap();
+/// A new commit of the branch `src` with tree `D`. All its objects are hits on
+/// the packs that the branch has, so no new pack holds them.
+fn commit_d(s: &Store, src: &str) {
+    let w = Writer::open_branch(s, src, &mut |_, _| Ok(())).unwrap();
     let root = put_tree(&w, &shape(&mut Rng::new(TREE_D), 40), &mut || Ok(())).unwrap();
     w.commit(root, 2, b"d").unwrap();
     w.close().unwrap();
 }
 
-fn make(s: &Store, op: Op, from: &Reader) {
+/// A fork (the branch `new`) or an adopt (the tag `new`) of what `from` holds.
+fn make(s: &Store, op: Op, from: &Reader, new: &str) {
     match op {
-        Op::Fork => fork(s, from, "b").unwrap().close().unwrap(),
+        Op::Fork => fork(s, from, new).unwrap().close().unwrap(),
         Op::Adopt => {
             let w = Writer::open(s).unwrap();
-            adopt(&w, from, "pin/x").unwrap();
+            adopt(&w, from, new).unwrap();
             w.close().unwrap();
         }
     }
@@ -314,15 +315,18 @@ fn wait_for(s: &Store, reader: &Option<Reader>, stage: &AtomicU8, ended: &Atomic
     panic!("the collector did not come to stage {at}");
 }
 
-/// The five conditions of #325, in one round of the collector. Each is racy or
-/// safe (`racy[n - 1]`):
+/// The five conditions of #325, in one round of the collector on `sim`. The
+/// source is the branch `src` (it needs a commit with dead bytes in its packs,
+/// see `first_commit`), the new name is `new`. `base` is the number of the
+/// first actor of this run (each run adds two). Each point is racy or safe
+/// (`racy[n - 1]`):
 ///
-/// 1. A new commit of the source `a` after the first read of the live set
-///    (step 4). Safe: before the round.
-/// 2. The delete of `a` before the names of step 8 are listed. Safe: after the
-///    round.
-/// 3. The hold of a reader on `a` after the first read of the leases of step 8.
-///    Safe: before it.
+/// 1. A new commit of the source after the first read of the live set (step
+///    4). Safe: before the round. With `late` false there is no such commit.
+/// 2. The delete of the source before the names of step 8 are listed. Safe:
+///    after the round.
+/// 3. The hold of a reader on the source after the first read of the leases of
+///    step 8. Safe: before it.
 /// 4. The new name (the fork, or the adopted tag) after the name list of step 8
 ///    has passed. Safe: before that list.
 /// 5. The reader ends before the second read of the leases of step 8. Safe:
@@ -332,9 +336,15 @@ fn wait_for(s: &Store, reader: &Option<Reader>, stage: &AtomicU8, ended: &Atomic
 /// there: stage 1 is before the condemn swap of `gc/state` (step 6), stage 2 is
 /// before the list of the names of step 8, stage 3 is before the second read of
 /// the leases of step 8. Stage 4 is the end of the round.
-///
-/// Gives the read of the new name after the round, and what the round did.
-fn race(op: Op, racy: [bool; 5]) -> (storage_engine::Result<usize>, Collected) {
+fn round(
+    sim: &Arc<Sim>,
+    base: usize,
+    op: Op,
+    racy: [bool; 5],
+    late: bool,
+    src: &str,
+    new: &str,
+) -> Collected {
     let stage = Arc::new(AtomicU8::new(0));
     let ended = Arc::new(AtomicBool::new(false));
     let marks = stage.clone();
@@ -343,9 +353,10 @@ fn race(op: Op, racy: [bool; 5]) -> (storage_engine::Result<usize>, Collected) {
     // 4 walks them (the second list of `name`), and step 8 walks them (the
     // third). The first swap of `gc/state` after the second list condemns
     // (step 6). The first list of `lease` after the third list of `name` is the
-    // second read of the leases of step 8.
-    let sim = Sim::new(1, move |c, _| {
-        if c.actor != 1 {
+    // second read of the leases of step 8. The test ends in an error when the
+    // collector does not come to all three places.
+    sim.plan(move |c, _| {
+        if c.actor != base + 1 {
             return Fate::Go;
         }
         if (c.op, c.key) == ("list", "name") {
@@ -364,45 +375,46 @@ fn race(op: Op, racy: [bool; 5]) -> (storage_engine::Result<usize>, Collected) {
         Fate::Stall(30 * S)
     });
     let s = store(&sim.outside());
-    first_commit(&s);
-    if !racy[0] {
-        commit_d(&s);
+    if late && !racy[0] {
+        commit_d(&s, src);
     }
     let (end, flag) = (ended.clone(), stage.clone());
     let done = Arc::new(Mutex::new(Collected::default()));
     let got = done.clone();
+    let (src, new) = (src.to_string(), new.to_string());
     sim.run(vec![
         Box::new(move |h| {
             let s = store(&h);
             let mut reader = None;
             let wait = |reader: &Option<Reader>, at| wait_for(&s, reader, &flag, &end, at);
+            let hold = || Some(Reader::open_branch(&s, &src, true).unwrap());
             wait(&reader, 1);
-            if racy[0] {
-                commit_d(&s);
+            if late && racy[0] {
+                commit_d(&s, &src);
             }
             if !racy[2] {
-                reader = Some(Reader::open_branch(&s, "a", true).unwrap());
+                reader = hold();
             }
             wait(&reader, 2);
             if racy[2] {
-                reader = Some(Reader::open_branch(&s, "a", true).unwrap());
+                reader = hold();
             }
             if racy[1] {
-                s.delete_branch("a").unwrap();
+                s.delete_branch(&src).unwrap();
             }
             if !racy[3] {
-                make(&s, op, reader.as_ref().unwrap());
+                make(&s, op, reader.as_ref().unwrap(), &new);
             }
             wait(&reader, 3);
             if racy[3] {
-                make(&s, op, reader.as_ref().unwrap());
+                make(&s, op, reader.as_ref().unwrap(), &new);
             }
             if racy[4] {
                 reader.take().unwrap().close().unwrap();
             }
             wait(&reader, 4);
             if !racy[1] {
-                s.delete_branch("a").unwrap();
+                s.delete_branch(&src).unwrap();
             }
             if let Some(r) = reader {
                 r.close().unwrap();
@@ -414,24 +426,142 @@ fn race(op: Op, racy: [bool; 5]) -> (storage_engine::Result<usize>, Collected) {
         }),
     ]);
     assert_eq!(stage.load(Ordering::SeqCst), 3, "the collector stopped at all places");
-    let out = store(&sim.outside());
-    let r = match op {
-        Op::Fork => Reader::open_branch(&out, "b", false),
-        Op::Adopt => Reader::open_tag(&out, "pin/x", false),
-    };
-    let read = r.and_then(|r| read_all(&r));
     let did = *done.lock().unwrap();
-    (read, did)
+    did
+}
+
+/// Reads all of the branch or the tag `new`, with no hold.
+fn read_new(s: &Store, op: Op, new: &str) -> storage_engine::Result<usize> {
+    let r = match op {
+        Op::Fork => Reader::open_branch(s, new, false),
+        Op::Adopt => Reader::open_tag(s, new, false),
+    };
+    r.and_then(|r| read_all(&r))
+}
+
+/// One round of the race on a new store: the read of the new name after it,
+/// and what the round did.
+fn race(op: Op, racy: [bool; 5]) -> (storage_engine::Result<usize>, Collected) {
+    let sim = Sim::new(1, |_, _| Fate::Go);
+    let s = store(&sim.outside());
+    first_commit(&s);
+    let new = match op {
+        Op::Fork => "b",
+        Op::Adopt => "pin/x",
+    };
+    let did = round(&sim, 0, op, racy, true, "a", new);
+    (read_new(&s, op, new), did)
 }
 
 #[test]
 fn race_fork_all_five_points() {
-    let (read, _) = race(Op::Fork, [true; 5]);
+    let (read, did) = race(Op::Fork, [true; 5]);
     assert!(read.unwrap() > 0);
+    // The name came while the collector read the names: it doomed no pack.
+    assert_eq!(did.skipped, 1, "{did:?}");
 }
 
 #[test]
 fn race_adopt_all_five_points() {
-    let (read, _) = race(Op::Adopt, [true; 5]);
+    let (read, did) = race(Op::Adopt, [true; 5]);
     assert!(read.unwrap() > 0);
+    // The name came while the collector read the names: it doomed no pack.
+    assert_eq!(did.skipped, 1, "{did:?}");
+}
+
+#[test]
+fn race_fork_point_1_only() {
+    let (read, _) = race(Op::Fork, [true, false, false, false, false]);
+    assert!(read.unwrap() > 0);
+}
+
+#[test]
+fn race_fork_point_2_only() {
+    let (read, _) = race(Op::Fork, [false, true, false, false, false]);
+    assert!(read.unwrap() > 0);
+}
+
+#[test]
+fn race_fork_point_3_only() {
+    let (read, _) = race(Op::Fork, [false, false, true, false, false]);
+    assert!(read.unwrap() > 0);
+}
+
+#[test]
+fn race_fork_point_4_only() {
+    let (read, _) = race(Op::Fork, [false, false, false, true, false]);
+    assert!(read.unwrap() > 0);
+}
+
+#[test]
+fn race_fork_point_5_only() {
+    let (read, _) = race(Op::Fork, [false, false, false, false, true]);
+    assert!(read.unwrap() > 0);
+}
+
+#[test]
+fn race_adopt_point_1_only() {
+    let (read, _) = race(Op::Adopt, [true, false, false, false, false]);
+    assert!(read.unwrap() > 0);
+}
+
+#[test]
+fn race_adopt_point_2_only() {
+    let (read, _) = race(Op::Adopt, [false, true, false, false, false]);
+    assert!(read.unwrap() > 0);
+}
+
+#[test]
+fn race_adopt_point_3_only() {
+    let (read, _) = race(Op::Adopt, [false, false, true, false, false]);
+    assert!(read.unwrap() > 0);
+}
+
+#[test]
+fn race_adopt_point_4_only() {
+    let (read, _) = race(Op::Adopt, [false, false, false, true, false]);
+    assert!(read.unwrap() > 0);
+}
+
+#[test]
+fn race_adopt_point_5_only() {
+    let (read, _) = race(Op::Adopt, [false, false, false, false, true]);
+    assert!(read.unwrap() > 0);
+}
+
+/// How many packs the store has, and their bytes.
+fn pack_sizes(sim: &Sim) -> (usize, u64) {
+    let names = sim.pack_names();
+    (names.len(), names.iter().map(|p| p.len).sum())
+}
+
+/// A round that skips (#325) leaves the state as any other round does: the
+/// next round runs, and skipped rounds do not pile up copies.
+#[test]
+fn a_skipped_round_leaves_a_clean_state() {
+    let sim = Sim::new(1, |_, _| Fate::Go);
+    let s = store(&sim.outside());
+    first_commit(&s);
+    // Round 1 forks `b1` from `a`, round 2 forks `b2` from `b1`: both see a new
+    // name while the collector reads the names. The commit of `a` that names
+    // the tree `D` is made before round 1, so that both rounds have the same
+    // live objects. Round 2 has no late commit: a commit writes packs, and the
+    // test counts only what the collector adds.
+    let one = round(&sim, 0, Op::Fork, [false, true, true, true, true], true, "a", "b1");
+    let after_one = pack_sizes(&sim);
+    let two = round(&sim, 2, Op::Fork, [false, true, true, true, true], false, "b1", "b2");
+    let after_two = pack_sizes(&sim);
+    assert_eq!((one.skipped, one.packs, two.skipped, two.packs), (1, 0, 1, 0));
+    // Round 1 copied the live objects of the condemned packs (so the count
+    // below is not empty), and round 2 uses that copy and makes none.
+    assert!(one.copied > 0, "{one:?}");
+    assert_eq!(two.copied, 0, "{two:?}");
+    assert!(after_two.0 <= after_one.0, "{after_one:?} then {after_two:?}");
+    assert!(after_two.1 <= after_one.1, "{after_one:?} then {after_two:?}");
+    // A round with no new name runs to its end and dooms the dead packs.
+    sim.plan(|_, _| Fate::Go);
+    let three = collect(&s, &TestRefs, &options()).unwrap();
+    assert_eq!(three.skipped, 0, "{three:?}");
+    assert!(three.packs > 0, "{three:?}");
+    assert!(read_new(&s, Op::Fork, "b2").unwrap() > 0);
 }
