@@ -238,7 +238,7 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
 - [x] **Phase 41: Mount SliceFS on the new store** - chunk store, head, segments, FORMAT and mount lock on `storage-engine`, local disk and S3 emulators, one branch per machine, other machines read-only (completed 2026-12-07)
 - [x] **Phase 42: Reference S3 backend** - an optional `aws-sdk-s3` crate that passes the conformance suite against the emulator, with streamed parts and the engine collector as GC (completed 2026-12-07)
 - [x] **Phase 42.1: Composition root: DI/IoC wiring in main** - library API configured in code (builder), one `Config` (code, flags, env, TOML file), one `App`, one store-open factory, no global select state; the CLI is a thin user of the library (completed 2026-12-08)
-- [ ] **Phase 43: Cleanup, docs and close-out** - dead traits and `cas-local` deleted, no `std::fs` storage call outside the local backend, `docs/design/storage-backends.md` and the matching design docs
+- [x] **Phase 43: Cleanup, docs and close-out** - dead traits and `cas-local` deleted, no `std::fs` storage call outside the local backend, `docs/design/storage-backends.md` and the matching design docs (completed 2026-12-09)
 
 ### Phase 37: Baseline and pre-registration
 
@@ -518,31 +518,31 @@ Plans:
   2. The dead `BlockStore` and `DedupIndex` traits and the `cas-local` crate are deleted and the workspace builds without them; a grep finds no `std::fs` storage call outside the local backend, local scratch and tests
   3. `docs/design/storage-backends.md` describes the traits, the backends and the NVMe 2.0 path; `store-format.md`, `write-log.md` and `chunk-store.md` match the code, each fact checked against it
 
-**Plans**: 9 plans
+**Plans**: 9/9 plans complete (43-VERIFICATION.md passed)
 
 Plans:
 **Wave 1**
-- [ ] 43-01-PLAN.md — follow-ups: coverage variables in test children (#376), toolchain 1.85 in the test image (#380), docs-check usage, af:plain tables of 42.1-09/10
+- [x] 43-01-PLAN.md — follow-ups: coverage variables in test children (#376), toolchain 1.85 in the test image (#380), docs-check usage, af:plain tables of 42.1-09/10
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 43-02-PLAN.md — delete `cas-local` and the dead traits of `slicefs-traits`; coverage measured before the merge
+- [x] 43-02-PLAN.md — delete `cas-local` and the dead traits of `slicefs-traits`; coverage measured before the merge
 
 **Wave 3** *(blocked on 43-02)*
-- [ ] 43-03-PLAN.md — `scripts/storage-inventory.sh` for the current tree: classes per hit, default mode, `--gate`, `--self-test`, CI step
-- [ ] 43-04-PLAN.md — delete the probes of the pre-v2 format; the free space of a directory store in `backend/dir.rs` (crash gate)
+- [x] 43-03-PLAN.md — `scripts/storage-inventory.sh` for the current tree: classes per hit, default mode, `--gate`, `--self-test`, CI step
+- [x] 43-04-PLAN.md — delete the probes of the pre-v2 format; the free space of a directory store in `backend/dir.rs` (crash gate)
 
 **Wave 4** *(blocked on 43-03 and 43-04)*
-- [ ] 43-05-PLAN.md — the store-directory steps of header, content, seed and rehash in `backend/dir.rs`; `has_data` on the engine; the inventory gate in CI (crash gate)
+- [x] 43-05-PLAN.md — the store-directory steps of header, content, seed and rehash in `backend/dir.rs`; `has_data` on the engine; the inventory gate in CI (crash gate)
 
 **Wave 5** *(blocked on 43-05)*
-- [ ] 43-06-PLAN.md — `write-log.md` matches the code
-- [ ] 43-07-PLAN.md — `chunk-store.md` matches the code
+- [x] 43-06-PLAN.md — `write-log.md` matches the code
+- [x] 43-07-PLAN.md — `chunk-store.md` matches the code
 
 **Wave 6** *(blocked on 43-06)*
-- [ ] 43-08-PLAN.md — `store-format.md` matches the code; heading names in `limits.md` and `metadata-maps.md`
+- [x] 43-08-PLAN.md — `store-format.md` matches the code; heading names in `limits.md` and `metadata-maps.md`
 
 **Wave 7** *(blocked on 43-07 and 43-08)*
-- [ ] 43-09-PLAN.md — `storage-backends.md` with the NVMe 2.0 path; ADR 0001 status; close-out gates on the closing PR
+- [x] 43-09-PLAN.md — `storage-backends.md` with the NVMe 2.0 path; ADR 0001 status; close-out gates on the closing PR
 
 ## Progress
 
@@ -567,4 +567,4 @@ Plans:
 | 41. Mount SliceFS on the new store | 35/35 | Complete    | 2026-12-07 |
 | 42. Reference S3 backend | 2/2 | Complete    | 2026-12-07 |
 | 42.1. Composition root: DI/IoC wiring in main | 10/10 | Complete    | 2026-12-08 |
-| 43. Cleanup, docs and close-out | 0/TBD | Not started | - |
+| 43. Cleanup, docs and close-out | 9/9 | Complete    | 2026-12-09 |
