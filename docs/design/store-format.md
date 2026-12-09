@@ -95,16 +95,16 @@ Every new header has these lines, in this order:
 - `seed --boundary-salt random` (32 bytes from `/dev/urandom`) or
   `seed --boundary-salt <64 hex digits>` gives the salt.
 
-The hidden option `--format-line` adds lines at the end of the header, for the tests of
-unknown flags. The whole text is parsed before the write, so a bad line
-makes no store. The flags of these lines do not refuse the `seed` that makes
-the store.
+The hidden option `--format-line` adds lines at the end of the header. It
+is for the tests of unknown flags. The whole text is parsed before the
+write, so a bad line makes no store. The flags of these lines do not refuse
+the `seed` that makes the store.
 
 `seed` into a store that has a header and a branch is refused, and nothing
 changes. Another salt (M18) or another profile (M16) is refused first, then
 a header that this build may not write (M1, M5, M6w), then the store itself
 (M20). A store that has the header and no branch is a `seed` that a crash
-stopped: the `seed` goes on.
+stopped: the `seed` continues.
 
 The header of a new store (`seed --branch host-a`; the node ID is a sample
 value):
@@ -159,7 +159,7 @@ ro_compat boundary-salt v2.4
 The salt is an optional key of the boundary hash of the metadata trees (see
 "Boundary salt"). The default is no salt, so equal metadata gives equal tree
 nodes in every store. The salt is fixed when the store is made: SliceFS has
-no command to change it, and an existing store refuses any other salt (M18).
+no command to change it, and a store refuses any other salt (M18).
 The salt is not a secret: it is plain text in the header.
 
 A header with one unknown flag of each class (three `--format-line`
@@ -189,7 +189,7 @@ Lines are split into words at each space.
 | Chunks line | `chunks <min> <avg> <max>` | The FastCDC chunk profile of the store. Exactly four words. The sizes are in bytes, as decimal digits. They are powers of two with min < avg < max, max at most 16 MiB (16777216), and at least the FastCDC minimums (min 64 B, avg 256 B, max 1 KiB). FastCDC must cut a run of zeros at max. At most one chunks line. It always comes with the ro_compat flag `chunk-profile`, and the flag always comes with the line. No chunks line means 4/8/32 KiB. |
 | Boundary-salt line | `boundary-salt <salt>` | The key of the boundary hash of the metadata trees. Exactly two words. `<salt>` is exactly 64 digits of `0-9` and `a-f` (lowercase) and stands for 32 bytes. At most one salt line. It always comes with the ro_compat flag `boundary-salt`, and the flag always comes with the line. No salt line means no salt. Any other line that starts with the word `boundary-salt` is an error (M9). |
 | Rehash-of line | `rehash-of <id>` | The node ID of the source store of a rehash copy. Exactly two words, with an `<id>` as in the node line. At most one. Any other line that starts with the word `rehash-of` is an error (M9). |
-| Other line | any other text | An unknown setting (see the parse order). |
+| Other line | any other text | A line that this SliceFS does not know (see the parse order). |
 
 - `<name>`: 1 to 64 characters; lowercase letters `a-z`, digits `0-9` and
   `-`; it starts and ends with a letter or a digit; no `--` (kebab-case).
@@ -198,8 +198,8 @@ Lines are split into words at each space.
   first SliceFS release that knows the flag. SliceFS shows it in messages
   and in `stats`. SliceFS never compares it.
 - A `hash` line that does not have exactly two words is an other line.
-- The node, hash, chunks, boundary-salt and rehash-of lines are store
-  settings, not flags. A hash name that this SliceFS does not know is
+- The node, hash, chunks, boundary-salt and rehash-of lines are values
+  of the store, not flags. A hash name that this SliceFS does not know is
   refused.
 
 Parse order:
@@ -229,12 +229,12 @@ Parse order:
    The strongest unknown flag decides:
    - an unknown incompat flag: refuse (M5);
    - else an unknown ro_compat flag: read-only;
-   - else an unknown compat flag: go on, read and write.
+   - else an unknown compat flag: continue, read and write.
    When a flag is unknown, other lines are allowed: they belong to the
    unknown feature.
 6. If no flag is unknown, an other line is an error (M9, `unknown setting`).
 
-Rule for later releases: a new setting line always comes with a flag. Thus
+Rule for later releases: a new kind of line always comes with a flag. Thus
 an older SliceFS never finds an unknown line without an unknown flag.
 
 ## Flag classes
@@ -244,7 +244,7 @@ known flag changes nothing in this table):
 
 | Class | Decision | Commands that write (seed, gc, rehash, a ref command that writes) | Commands that read (stats, scrub) | mount |
 |-------|----------|-------------------------------------------------------------------|------------------------------------|-------|
-| compat | go on | run | run | read-write mount |
+| compat | continue | run | run | read-write mount |
 | ro_compat | read-only | refused (M6w) | run | read-only mount (M6), see the read-only mode |
 | incompat | refuse | refused (M5) | refused (M5) | refused (M5) |
 
@@ -368,9 +368,9 @@ Both write nothing to the store but the hold.
 ### Rehash copy
 
 - The new store of `rehash` has the line
-  `rehash-of <node ID of the source>` in its header, from its first write. Until the create-once tag
-  `sys/rehash-done` exists, every open of it is refused (M25). `rehash`
-  makes that tag last.
+  `rehash-of <node ID of the source>` in its header, from its first write.
+  Until the create-once tag `sys/rehash-done` exists, every open of it is
+  refused (M25). `rehash` makes that tag last.
 - `rehash` keeps its temp files in the folder `rehash-tmp` of the new store
   directory (for a store `s3://BUCKET/PREFIX`: in the folder of the store in
   `--local-dir`). It removes the folder at its end, and also on an error
@@ -432,7 +432,7 @@ M10 and M12 name `{store}/FORMAT`: that is the header object.
 | M11 | A read-only mount with the option `--hash`. | `{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so --hash cannot change its write hash.` |
 | M12 | The header object is not UTF-8 text. | `{store}/FORMAT is not UTF-8 text; it is not a SliceFS store header.` |
 | M16 | `seed` or `mount` with `--chunk-profile` that differs from the profile of the store (also a read-only mount). Nothing in the store changes. | `{store} has the chunk profile {have}; --chunk-profile {want} is another profile. The chunk profile of a store is fixed when the store is made.` |
-| M18 | `seed` with `--boundary-salt` on an existing store whose salt differs (also a store with no salt, and always for `random`). Nothing in the store changes. | `{store} has {have}; --boundary-salt {want} is another salt. The boundary salt of a store is fixed when the store is made.` |
+| M18 | `seed` with `--boundary-salt` on a store that exists and has another salt (also a store with no salt, and always for `random`). Nothing in the store changes. | `{store} has {have}; --boundary-salt {want} is another salt. The boundary salt of a store is fixed when the store is made.` |
 | M19 | A mount of a store whose root record fields are not prolly trees (a store of a development build with flat maps). Nothing in the store changes. | `{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 10 only, and no migration tool exists. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
 | M20 | `seed` into a store that has a header and a branch, and a create of a header when the tag is there. Nothing in the store changes. | `{store}: the store exists: sys/format is there. A store is made one time: use a new directory.` |
 | M21 | A directory with a `FORMAT` file whose first line has a number. | `{store}: store format {n} in a FORMAT file is not supported: this SliceFS keeps the format in the store engine; no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md).` |
@@ -715,7 +715,7 @@ of kind `K_ROOT`; the tree field of a commit object names it.
 
 Each of the five 33-byte fields is the `ObjectId` of the root node of its
 prolly tree. The empty tree is the empty leaf, so every field always has a
-root. (Layout b would have had 65 bytes and layout c 98 bytes.)
+root. (The record of layout b would be 65 bytes, and of layout c 98 bytes.)
 
 At load, the root object of each of the five fields must start with the
 node magic `SPT1` (one read per field). A record of another size, or a field
@@ -744,7 +744,7 @@ Internal entry (level 1 and up): key length `u16` LE, the last key of the
 child, the child `ObjectId` (33 bytes), the number of leaf entries under the
 child `u64` LE.
 
-Keys are strictly ascending in every node. A reader checks:
+In every node, each key is larger than the key before it. A reader checks:
 
 - the magic, and the rule version (a node of another version is refused);
 - the node size, up to 32,768 bytes (`MAX_NODE_MAX`); a writer makes nodes
@@ -863,13 +863,13 @@ stored keys do not change.
 - The salt of a store is fixed when the store is made. `slicefs rehash`
   keeps the salt of the source in the copy.
 
-Accepted risk. In an unsalted store, a user who can pick names or keys can
-search for keys with a low boundary hash (grinding) and make many nodes of
-about `NODE_MIN` bytes, so the tree has more nodes than it should. The harm
-has a bound: no node is above `NODE_MAX`, no node is below `NODE_MIN` except
-the last of a level, and the tree never breaks. The salt stops a search made
-ahead of time for all stores. It does not stop a user who can read the header
-of the store.
+Accepted risk. In a store with no salt, a user who can pick names or keys can
+search for keys with a low boundary hash (the attack "grinding") and make
+many nodes of about `NODE_MIN` bytes, so the tree has more nodes than it
+should. The harm has a bound: no node is above `NODE_MAX`, no node is below
+`NODE_MIN` except the last of a level, and the tree never breaks. The salt
+stops a search made ahead of time for all stores. It does not stop a user who
+can read the header of the store.
 
 ### Scale at 1,000,000,000 inodes
 
@@ -904,10 +904,10 @@ read and written; base config: 63).
 
 This build keeps the five maps in the prolly trees of this section
 (`crates/prolly`, used through `crates/metadata/src/pmap.rs`) in the commit,
-read, GC and rehash paths. The pending edits of each map are in an overlay
-in RAM until a flush or a commit applies them to the tree; reads go through
-a node cache with a byte cap (`--meta-cache-size`, default 64 MiB). The
-protocol is in [Metadata maps](metadata-maps.md).
+read, GC and rehash paths. The edits of each map that are not in the tree
+yet are in an overlay in RAM until a flush or a commit applies them to the
+tree; reads go through a node cache with a byte cap (`--meta-cache-size`,
+default 64 MiB). The protocol is in [Metadata maps](metadata-maps.md).
 
 ## Commits and refs
 
