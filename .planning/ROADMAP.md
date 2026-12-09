@@ -215,7 +215,7 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
 <details>
 <summary>✅ v2.5 Storage backends (Phases 37-43) - ARCHIVED 2026-12-09</summary>
 
-- [x] Phase 37: Baseline and pre-registration (7/10 plans with a SUMMARY) — closed 2026-12-09 by the v2.5 audit: done in part (BASE-02 done; BASE-03 done in part, the rest superseded by ADR 0001; BASE-01 dropped)
+- [x] Phase 37: Baseline and pre-registration (8/10 plans) — closed 2026-12-09 by the v2.5 audit: done in part (BASE-02 done; BASE-03 done in part, the rest superseded by ADR 0001; BASE-01 dropped)
 - [x] Phase 38: Lab, mocks and conformance suite (5/5 plans) — closed 2026-12-09 by the v2.5 audit: done (LAB-06 on CI run 47226519602, accepted by the owner)
 - [x] Phase 39: Three prototypes (outside GSD plans; records in `39-*.md`) — closed 2026-12-09 by the v2.5 audit: superseded by ADR 0001
 - [x] Phase 40: Bench, score and ADR (no folder) — closed 2026-12-09 by the v2.5 audit: ADR 0001 is the output (DEC-01 superseded; DEC-02 moved to the NVMe backend milestone; DEC-03 accepted with deviations)
@@ -238,4 +238,4 @@ Not tagged (owner decides). Closeout: override_closeout (Phases 37 to 40 have no
 | v2.2 Concurrency & Store Evolution | 18-24 | 69 | Complete | 2026-11-26 |
 | v2.3 Prolly Metadata & Robustness | 25-30 | 34 | Complete (archived, not tagged) | 2026-11-29 |
 | v2.4 Commits and refs | 31-36 | 47 | Complete (archived, not tagged) | 2026-12-02 |
-| v2.5 Storage backends | 37-43 | 68 | Complete (archived, not tagged) | 2026-12-09 |
+| v2.5 Storage backends | 37-43 | 69 | Complete (archived, not tagged) | 2026-12-09 |

@@ -168,7 +168,7 @@
 ## Milestone: v2.5 — Storage backends
 
 **Archived:** 2026-12-09
-**Phases:** 8 of 8 closed (37 to 40 by owner decisions) | **Plans:** 68 with a SUMMARY (Phase 39 outside GSD plans)
+**Phases:** 8 of 8 closed (37 to 40 by owner decisions) | **Plans:** 69 of 72 (Phase 39 outside GSD plans)
 
 ### What Was Built
 - A lab in `labs/storage-lab/`: a fault world, an NVMe 2.0 device mock, a conformance suite and an S3 emulator lane (VersityGW, RustFS). Three prototypes (A, B, C) on it.
@@ -215,4 +215,4 @@
 | v2.2 | 9 | 69 | 0/37 |
 | v2.3 | 5 (+1 deferred) | 34 | 0/21 (3 deferred) |
 | v2.4 | 6 | 47 | 0/32 |
-| v2.5 | 8 (4 closed by owner decision) | 68 | 4/40 superseded (+2 dropped, 1 moved) |
+| v2.5 | 8 (4 closed by owner decision) | 69 | 4/40 superseded (+2 dropped, 1 moved) |

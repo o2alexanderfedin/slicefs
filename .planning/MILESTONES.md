@@ -2,10 +2,13 @@
 
 ## v2.5 Storage backends (Archived: 2026-12-09)
 
-**Phases:** 8 (37, 38, 39, 40, 41, 42, 42.1, 43). Phases 41, 42, 42.1 and 43 have 56 plans with a SUMMARY (plan 41-05 was superseded and reverted). Phases 37 and 38 have 12 plans with a SUMMARY (plans 37-08 to 37-10 were not run). Phase 39 ran outside GSD plans; the `39-*.md` files are its record. Phase 40 has no folder; ADR 0001 is its output.
+**Delivered:** SliceFS keeps its data through one storage engine (design C, ADR 0001) with a local directory backend and an optional S3 backend, with one composition root.
+
+**Phases:** 8 (37, 38, 39, 40, 41, 42, 42.1, 43). Phases 41, 42, 42.1 and 43 have 56 plans with a SUMMARY (plan 41-05 was superseded and reverted). Phases 37 and 38 have 13 of 15 plans done (37-09 was done outside its plan; 37-08 and 37-10 were not run). In total, 69 of 72 plans are done. Phase 39 ran outside GSD plans; the `39-*.md` files are its record. Phase 40 has no folder; ADR 0001 is its output.
 **Requirements:** 33 of 40 met (30 complete; PROTO-03, PROTO-05 and DEC-03 in another form or with deviations that the owner accepted). Each of the other 7 has a dated owner decision (see Known Gaps).
 **Audit:** `.planning/milestones/v2.5-MILESTONE-AUDIT.md` (status tech_debt; integration 13/13, flows 7/7).
 **Git range:** `9fb077dd` (v2.4 close, PR #287) to the close commit; 839 commits (160 merges). `crates/`: 308 files changed (+54,894 / -49,732 lines). `labs/storage-lab/`: 240 new files (+59,391 lines). About 122,000 lines of Rust in `crates/`.
+**Timeline:** 8 days (2026-12-02 to 2026-12-09).
 **Release:** not tagged (the owner decides; tags only through `release.yml` on `main`).
 
 **Key accomplishments:**
@@ -39,6 +42,8 @@
 - Phase 41 warnings: follow-view holds renew every `renew`, not `renew_every` (no issue yet); the scrub warning "immortal" and the doc comment of `saturated_refcount_count` are false; `41-REVIEW.md` IN-04 and IN-06.
 - `PREREG.md` line 9 and line 268 are frozen text and need an amendment with a date from the owner. Line 9 says that no prototype speed was measured; line 268 names the deleted `scripts/baseline/run-all.sh`.
 - Records: a truncated profile file of a killed test child can stop a coverage run (Phase 43); gaps in the SUMMARY frontmatter. The full list is in the audit.
+
+**What's next:** not defined yet (`/gsd-new-milestone`). See "Next Milestone Goals" in PROJECT.md.
 
 ---
 

@@ -12,7 +12,7 @@ progress:
   total_phases: 8
   completed_phases: 8
   total_plans: 72
-  completed_plans: 68
+  completed_plans: 69
   percent: 100
 ---
 
@@ -35,7 +35,7 @@ Last activity: 2026-12-09 — Milestone v2.5 completed and archived (override_cl
 ## Performance Metrics
 
 **Velocity:**
-- Plans completed in v2.5: 68 of 72 plans in GSD form (Phase 39 ran outside GSD plans)
+- Plans completed in v2.5: 69 of 72 plans in GSD form (Phase 39 ran outside GSD plans)
 - Plans completed in v2.4: 47 (per-plan rows below)
 - Plans completed in v2.3: 34 (per-plan rows are in the v2.3 archive)
 - Plans completed in v2.2: 69 (per-plan rows are in the v2.2 archive)
