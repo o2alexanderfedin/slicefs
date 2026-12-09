@@ -316,17 +316,31 @@ pub fn copy_ref_map(app: &(impl StoreOpener + Hashers), store: &Path) -> io::Res
 /// (`Want::Read`).
 ///
 /// The reader takes no hold (no lease record) and the store has no lease
-/// proof: a mount of a store that this release can only read writes nothing.
-/// The collector does not run beside such a mount
-/// (`header::refuse_beside_readers`), and the reader that follows new commits
-/// (plan 41-24) takes its hold then.
+/// proof. Use it only where the caller is sure that no collector runs, or
+/// reads once and at once. A mount uses [`store_io_read_branch_holding`].
 pub fn store_io_read_branch(app: &(impl StoreOpener + Hashers), store: &Path, branch: &str) -> io::Result<(StoreIo, Option<Commit>)> {
+    read_branch(app, store, branch, false)
+}
+
+/// [`store_io_read_branch`] with a hold: the reader writes a hold lease (the
+/// same record as any reader of a tag or a pin) and the store has a lease
+/// proof, so the collector of any host keeps the head commit while the front
+/// lives. A branch with no commit has nothing to hold. The caller renews the
+/// hold ([`crate::lease::RenewThread::start_hold`]) and closes the front. The
+/// hold lease is the only record that this open writes: it is allowed for a
+/// store that this release can only read (lease records only, never data).
+pub fn store_io_read_branch_holding(app: &(impl StoreOpener + Hashers), store: &Path, branch: &str) -> io::Result<(StoreIo, Option<Commit>)> {
+    read_branch(app, store, branch, true)
+}
+
+fn read_branch(app: &(impl StoreOpener + Hashers), store: &Path, branch: &str, hold: bool) -> io::Result<(StoreIo, Option<Commit>)> {
     let opened = header::check(app, store, Want::Read)?;
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(app, store, opened.header.as_ref())?;
     let opts = front_options(hasher, opened.header.as_ref(), true);
-    let es = app.open_store(&location(store)?, &OpenMode { front: Some(opts.clone()), ..OpenMode::bare() })?;
-    match Reader::open_branch(&es, branch, false) {
+    let lease_proof = if hold { opened.header.as_ref().and_then(Header::node) } else { None };
+    let es = app.open_store(&location(store)?, &OpenMode { front: Some(opts.clone()), lease_proof, ..OpenMode::bare() })?;
+    match Reader::open_branch(&es, branch, hold) {
         Ok(reader) => {
             let commit = reader.commit().clone();
             let cs = ChunkStore::on_reader(es, reader, opts).map_err(io::Error::other)?;

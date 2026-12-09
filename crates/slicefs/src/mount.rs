@@ -358,7 +358,7 @@ pub fn load_store_read_only_with(
     flag: &header::Flag,
     meta_cache_size: usize,
 ) -> Result<ReadOnlyStore, Box<dyn std::error::Error>> {
-    let (io, state) = open_read_only_branch(app, store_path, flag, meta_cache_size, None, None)?;
+    let (io, state) = open_read_only_branch(app, store_path, flag, meta_cache_size, None, None, false)?;
     load_read_only_at(app, store_path, io, &state)
 }
 
@@ -369,8 +369,9 @@ fn no_head(store_path: &Path) -> String {
 /// The refusals of a mount of a store that this release can only read
 /// (a write log that has requests), then
 /// a reader of the head commit of the branch `branch` (`None`: this host).
-/// Reads only. The write log of the branch is not read: this release cannot
-/// replay it.
+/// With `hold` the reader writes its hold lease, the only record that a
+/// read-only open writes (the mount, which renews it). The write log of the
+/// branch is not read: this release cannot replay it.
 fn open_read_only_branch(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
@@ -378,9 +379,14 @@ fn open_read_only_branch(
     meta_cache_size: usize,
     branch: Option<&str>,
     local: Option<&Path>,
+    hold: bool,
 ) -> Result<ReadOnlyBranch, Box<dyn std::error::Error>> {
     let branch = branch_of(app, branch)?;
-    let (mut node_io, commit) = crate::open::store_io_read_branch(app, store_path, &branch)?;
+    let (mut node_io, commit) = if hold {
+        crate::open::store_io_read_branch_holding(app, store_path, &branch)?
+    } else {
+        crate::open::store_io_read_branch(app, store_path, &branch)?
+    };
     node_io.set_node_cache_bytes(meta_cache_size);
     let cs = Arc::clone(node_io.store());
     let mut state = read_branch_state(&cs, commit.as_ref(), None)?;
@@ -410,7 +416,10 @@ fn open_read_only_branch(
 
 /// The mount of a store with the unknown ro_compat flag `flag` on the branch
 /// `branch` (`None`: this host). It loads the head commit of the branch,
-/// read-only: no write log, nothing in the store changes.
+/// read-only: no write log, no data written. The reader holds its commit with
+/// a hold lease (lease records only), so the collector of any host keeps it.
+/// The third value is the branch that the hold is on, for the renew thread:
+/// `None` when the branch has no commit (nothing to hold).
 fn load_store_read_only_on(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
@@ -418,9 +427,11 @@ fn load_store_read_only_on(
     meta_cache_size: usize,
     branch: Option<&str>,
     local: Option<&Path>,
-) -> Result<ReadOnlyStore, Box<dyn std::error::Error>> {
-    let (io, state) = open_read_only_branch(app, store_path, flag, meta_cache_size, branch, local)?;
-    load_read_only_at(app, store_path, io, &state)
+) -> Result<(DictMetadataStore, Arc<Mutex<StoreIo>>, Option<String>), Box<dyn std::error::Error>> {
+    let (io, state) = open_read_only_branch(app, store_path, flag, meta_cache_size, branch, local, true)?;
+    let held = state.head.is_some().then(|| branch_of(app, branch)).transpose()?;
+    let (meta, io) = load_read_only_at(app, store_path, io, &state)?;
+    Ok((meta, io, held))
 }
 
 /// Load the head commit of `state` on the node store `io`, with no write log
@@ -983,8 +994,10 @@ pub fn start<A: MountServices>(
                 .into());
             }
             let lock = header::lock_read_mount(app, store_path)?;
-            let (meta, io) = load_store_read_only_on(app, store_path, flag, meta_cache_size, args.branch.as_deref(), args.local_dir.as_deref())?;
+            let (meta, io, held) = load_store_read_only_on(app, store_path, flag, meta_cache_size, args.branch.as_deref(), args.local_dir.as_deref())?;
             println!("{}", header::msg_mount_read_only(store_path, flag));
+            // The hold of the commit: the renew thread below keeps it alive.
+            held_ref = held;
             reader_lock = Some(lock);
             (meta, io, false, None)
         }
@@ -1926,7 +1939,11 @@ mod tests {
     /// every pack that has a dead byte. The mount must still read every file.
     #[test]
     fn a_ro_compat_mount_keeps_its_commit_against_a_collector_of_another_host() {
-        let app = crate::App::new(crate::Config::default()).unwrap();
+        // Long `expire`: no slow machine ends the hold. The collector of host
+        // 2 waits for one change of each lease record that it sees, so the
+        // test makes that change (a renewal of the hold) itself, below.
+        let tuning = storage_engine::Tuning { poll: Duration::from_millis(20), ..storage_engine::Tuning::default() };
+        let app = crate::App::builder(crate::Config::default()).tuning(tuning.clone()).build().unwrap();
         let dir = ro_fixture();
         let store = dir.path().join("store");
         let s = start(&app, &store, &ro_args(), None).expect("start");
@@ -1935,6 +1952,7 @@ mod tests {
         let other_local = dir.path().join("host2-local");
         let config = crate::Config::builder().branch(crate::host::default_branch().unwrap()).local_dir(other_local).build().unwrap();
         let host2 = crate::App::builder(config)
+            .tuning(tuning)
             .known_flag("test-ro-feature")
             .host_ids(storage_engine::HostIds::new(Some([0x51; 16]), Some([0x52; 16])))
             .build()
@@ -1949,11 +1967,24 @@ mod tests {
         w.stop();
 
         // The collector of host 2: no lease proof of the lock files of host 1,
-        // no grace, and a pack with one dead byte is condemned.
+        // no grace, and a pack with one dead byte is condemned. It runs in a
+        // thread; the mount renews its hold until the round ends (a bounded
+        // loop: the renew thread of the mount does the same every period).
         let collector = crate::open::collector_store(&host2, &store).unwrap();
         let opts = storage_engine::CollectOptions { grace: Duration::ZERO, dead_one_of: u64::MAX, ..storage_engine::CollectOptions::default() };
-        let done = crate::collector::run_collect(&collector, &opts).unwrap();
-        assert!(done.packs >= 1 || done.copied > 0, "the round has work: {done:?}");
+        let done = std::thread::scope(|scope| {
+            let round = scope.spawn(|| crate::collector::run_collect(&collector, &opts));
+            for _ in 0..1000 {
+                if round.is_finished() {
+                    break;
+                }
+                s.fs.content().renew().expect("the hold is renewed");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(round.is_finished(), "the round of host 2 ends after the renewals");
+            round.join().unwrap().unwrap()
+        });
+        assert_eq!(done.packs, 0, "the hold keeps the packs of the commit of the mount: {done:?}");
 
         let mut got = Vec::new();
         read_all(&s.fs, 1, "", &mut got);
