@@ -11,11 +11,21 @@ name: Safety
 # protection (an owner step). Jobs have no `needs:`: they run in parallel,
 # each with its own time limit. Limit rule (Phase 21.2, D-03): twice the
 # longest green runner time of the job, rounded up to 5 minutes, at least 10.
+#
+# Each night the workflow also runs on develop (02:47 UTC, after the crash
+# run of crash.yml starts). A failure then shows the next day, not on the day
+# of a release: on 2026-12-09 a coverage failure was found eight days after
+# the last run. GitHub runs a schedule only from the copy of this file on the
+# default branch (main), so the night run starts after the next release. That
+# run checks out develop. Its cache belongs to main, so every branch can
+# restore it.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
   workflow_call:
+  schedule:
+    - cron: "47 2 * * *"   # each night, 02:47 UTC, on develop
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -38,6 +48,8 @@ jobs:
     # loom models of the real worker pool and lock shim (TSAFE-02).
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
       - run: scripts/safety/model.sh
 
   miri:
@@ -49,6 +61,8 @@ jobs:
     # the lock shim, on the pinned nightly (TSAFE-01, D-12 to D-14).
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
       - run: scripts/safety/miri.sh
 
   tsan:
@@ -59,6 +73,8 @@ jobs:
     # run, on the pinned nightly with -Zbuild-std (TSAFE-01, TSAFE-03, D-15 to D-17).
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
       # Ubuntu kernels with vm.mmap_rnd_bits=32 make TSan abort with
       # "unexpected memory mapping" (RESEARCH Pitfall 8).
       - name: TSan memory layout
@@ -73,6 +89,8 @@ jobs:
     # 8 workers, in release (TSAFE-01, D-30).
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
       - run: scripts/safety/deadlock.sh
 
   kani:
@@ -84,6 +102,8 @@ jobs:
     # Kani proofs of the header core and the size arithmetic (TSAFE-04, D-23).
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
       - run: scripts/safety/kani.sh
 
   coverage:
@@ -97,9 +117,51 @@ jobs:
     # gate is the tests-only workspace number against
     # scripts/safety/coverage-floor.txt; with no floor the job fails.
     # The toolchain is the one of the Docker image (rust:1.100.0-bookworm, the same version as RUST_STABLE).
+    # The instrumented build goes to a host folder that actions/cache keeps,
+    # as in the Linux job of ci.yml. With no cache, the build of the whole
+    # workspace took most of the time limit (9 min 35 s of 10 min in run
+    # 48249157591), and one run with a slow runner went over it.
+    env:
+      SLICEFS_TARGET_VOL: /home/runner/ci-cache/target
+      SLICEFS_CARGO_VOL: /home/runner/ci-cache/registry
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
+
+      # Restore and save are two steps: the save runs also after a failed or
+      # timed-out run, so a cold first build still fills the cache.
+      - name: Restore the build cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/ci-cache
+          key: linux-coverage-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-${{ github.sha }}
+          restore-keys: |
+            linux-coverage-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
+            linux-coverage-
+
       - run: scripts/safety/coverage.sh
+
+      # The containers write the cache folders as root; the cache step saves
+      # them as the runner user. Drop incremental data and the profiles of
+      # this run before the save: the next run must not merge old profiles.
+      - name: Prepare the build cache for saving
+        if: always()
+        run: |
+          sudo rm -rf /home/runner/ci-cache/target/*/incremental /home/runner/ci-cache/target/cov/*/incremental
+          sudo find /home/runner/ci-cache/target -name '*.profraw' -delete 2>/dev/null || true
+          sudo find /home/runner/ci-cache/target -name '*.profdata' -delete 2>/dev/null || true
+          sudo chown -R "$(id -u):$(id -g)" /home/runner/ci-cache 2>/dev/null || true
+          du -sh /home/runner/ci-cache/* 2>/dev/null || true
+
+      - name: Save the build cache
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/ci-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   clippy:
     name: clippy-${{ matrix.name }}
@@ -118,6 +180,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
 
       # The macOS build finds FUSE-T through .pkgconfig/fuse.pc (.cargo/config.toml).
       - name: Install pkg-config and FUSE-T
