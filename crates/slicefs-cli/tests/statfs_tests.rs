@@ -338,8 +338,8 @@ fn test_logical_bytes_decremented_on_delete() {
 // ── The free space of a directory store ───────────────────────────────────────
 
 /// A store in a directory reports the space of the disk that holds the
-/// directory: the numbers of `statvfs` on it (not a size that the packs add up
-/// to).
+/// directory: the numbers of the directory backend for it (not a size that the
+/// packs add up to).
 #[test]
 fn a_directory_store_reports_the_free_space_of_its_disk() {
     let dir = tempfile::tempdir().unwrap();
@@ -348,12 +348,10 @@ fn a_directory_store_reports_the_free_space_of_its_disk() {
     let fs = SliceFsFilesystem::new(meta, io, Some(dir.path().to_path_buf()));
     let (blocks, bfree, bavail, _files, _ffree, bsize) = fs.test_statfs_values();
 
-    // The same call that the sorters use for their temp space: the available
-    // and the total bytes of the file system that holds the directory.
-    let (avail, total) = slicefs_cli::content::fs_space(dir.path()).expect("the disk reports its size");
+    // The numbers of the directory backend for the same directory.
+    let (d_blocks, _, _, d_bsize) = slicefs::backend::dir::space(dir.path()).expect("the disk reports its size");
     assert!(blocks > 0 && bsize >= 512, "{blocks} blocks of {bsize}");
-    assert_eq!(blocks * u64::from(bsize), total, "the size of the disk");
-    assert!(bavail * u64::from(bsize) <= total && avail <= total);
+    assert_eq!((blocks, bsize), (d_blocks, d_bsize), "the size of the disk");
     // The free numbers move a little while the test runs: they stay in range.
     assert!(bfree <= blocks && bavail <= bfree, "{bavail} <= {bfree} <= {blocks}");
 

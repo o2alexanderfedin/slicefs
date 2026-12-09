@@ -1338,7 +1338,7 @@ impl<'a> StoreSpace<'a> {
     /// (the caller then reports no space).
     pub fn space(&self) -> Option<(u64, u64, u64, u32)> {
         match self {
-            StoreSpace::Dir(path) => dir_space(path),
+            StoreSpace::Dir(path) => crate::backend::dir::space(path),
             StoreSpace::S3 => {
                 const BSIZE: u32 = 4096;
                 let blocks = S3_SPACE_BYTES / u64::from(BSIZE);
@@ -1346,35 +1346,6 @@ impl<'a> StoreSpace<'a> {
             }
         }
     }
-}
-
-/// The space of the disk that holds `path`: `statvfs`, and `statfs(2)` when
-/// `statvfs` gives no block count (exFAT on macOS).
-fn dir_space(path: &std::path::Path) -> Option<(u64, u64, u64, u32)> {
-    use std::ffi::CString;
-    let path_cstr = CString::new(path.to_str()?).ok()?;
-    // SAFETY: `statvfs` is a plain C struct; all zero bytes is a valid value.
-    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `path_cstr` is a NUL-terminated path that lives for the call; `sv`
-    // is a valid, writable out pointer.
-    let ret = unsafe { libc::statvfs(path_cstr.as_ptr(), &mut sv) };
-    // Some filesystems (exFAT on macOS) return 0 for block counts via statvfs
-    // even though space is available: they fall through to statfs(2), which
-    // uses a different struct and often works.
-    if ret == 0 && sv.f_blocks as u64 > 0 {
-        let bsize = if sv.f_frsize > 0 { sv.f_frsize as u32 } else { 4096 };
-        return Some((sv.f_blocks as u64, sv.f_bfree as u64, sv.f_bavail as u64, bsize));
-    }
-    // SAFETY: `statfs` is a plain C struct; all zero bytes is a valid value.
-    let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `path_cstr` is a NUL-terminated path that lives for the call; `sf`
-    // is a valid, writable out pointer.
-    let ret2 = unsafe { libc::statfs(path_cstr.as_ptr(), &mut sf) };
-    if ret2 == 0 && sf.f_blocks > 0 {
-        let bsize = if sf.f_bsize > 0 { sf.f_bsize as u32 } else { 4096 };
-        return Some((sf.f_blocks as u64, sf.f_bfree as u64, sf.f_bavail as u64, bsize));
-    }
-    None
 }
 
 impl SliceFsFilesystem {
@@ -4788,7 +4759,8 @@ impl SliceFsFilesystem {
     /// Compute statfs values — extracted so both `statfs()` and unit tests can call it.
     ///
     /// Three-tier space reporting:
-    /// - blocks/bfree/bavail: host disk capacity via `libc::statvfs` on the store path
+    /// - blocks/bfree/bavail: the space of the store ([`StoreSpace::space`]; for a
+    ///   directory, the disk that holds it)
     /// - files: actual live inode count from `inode_count` AtomicU64
     /// - ffree: approximate free inode slots (u64::MAX - inode_count)
     ///

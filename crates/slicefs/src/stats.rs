@@ -236,13 +236,6 @@ pub fn store_stats(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: 
 /// read (a test commits and runs a collector round there).
 #[doc(hidden)]
 pub fn store_stats_after_head(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, after_head: &mut dyn FnMut()) -> Result<StoreStats, Box<dyn std::error::Error>> {
-    // Reject legacy format.
-    if store_path.join("dictionary.bin").exists() {
-        return Err(format!(
-            "legacy store format detected at {}. Re-seed required: slicefs seed <store> <source>",
-            store_path.display()
-        ).into());
-    }
     crate::content::require_store(app, store_path)?;
 
     let opened = crate::header::check(app, store_path, crate::header::Want::Read)?;
@@ -461,20 +454,6 @@ mod tests {
     }
 
     #[test]
-    fn test_stats_legacy_store_returns_error() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("dictionary.bin"), b"").unwrap();
-        let result = run_stats(&app(), dir.path(), false);
-        assert!(result.is_err(), "legacy store should return error");
-        let msg = result.err().unwrap().to_string();
-        assert!(
-            msg.contains("Re-seed required") || msg.contains("legacy"),
-            "error should mention re-seed, got: {}",
-            msg
-        );
-    }
-
-    #[test]
     fn test_stats_segment_store_succeeds() {
         let dir = tempfile::tempdir().unwrap();
         write_segment_store(&dir);
@@ -511,7 +490,7 @@ mod tests {
     #[test]
     fn test_stats_missing_store_returns_error() {
         let dir = tempfile::tempdir().unwrap();
-        // No dictionary.bin, no engine directory — should fail.
+        // No engine directory: it should fail.
         let result = run_stats(&app(), dir.path(), false);
         assert!(result.is_err(), "missing store should return error");
         let msg = result.err().unwrap().to_string();

@@ -3,7 +3,7 @@
 //! Tests the pre-mount and post-mount logic WITHOUT calling mount()
 //! (which requires a live FUSE-T installation). Exercises:
 //!   - Mountpoint auto-creation
-//!   - Store loading edge cases (no commit, stray files, legacy detection)
+//!   - Store loading edge cases (no commit, stray files)
 //!   - Mount options construction invariants
 //!   - WAL config parsing
 //!   - Backend selection (macOS only)
@@ -97,7 +97,7 @@ fn test_load_store_valid_seeded_succeeds() {
 fn test_load_store_missing_store_error() {
     let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
-    // No header, no dictionary.bin — should fail.
+    // No header: it should fail.
     let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
     let msg = match result {
         Err(e) => e.to_string(),
@@ -106,24 +106,6 @@ fn test_load_store_missing_store_error() {
     assert!(
         msg.contains("store not found"),
         "error should say that the store is not found, got: {}",
-        msg
-    );
-}
-
-#[test]
-fn test_load_store_legacy_dictionary_bin_error() {
-    let app = common::app(None);
-    let store_dir = TempDir::new().unwrap();
-    std::fs::write(store_dir.path().join("dictionary.bin"), b"legacy data").unwrap();
-
-    let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
-    let msg = match result {
-        Err(e) => e.to_string(),
-        Ok(_) => panic!("expected error for legacy dictionary.bin"),
-    };
-    assert!(
-        msg.contains("Re-seed") || msg.contains("legacy"),
-        "error should mention re-seed or legacy format, got: {}",
         msg
     );
 }
@@ -504,32 +486,6 @@ fn test_load_store_with_no_wal() {
 
     let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
     assert!(result.is_ok(), "loading with NoWal should succeed");
-}
-
-// ════════════════════════════════════════════════════════════════════════════
-// 9. Legacy format with both dictionary.bin and segments dir
-// ════════════════════════════════════════════════════════════════════════════
-
-/// If dictionary.bin exists (even alongside a branch), it should be rejected
-/// with a re-seed message. The legacy check comes first.
-#[test]
-fn test_load_store_dictionary_bin_takes_precedence() {
-    let app = common::app(None);
-    let store_dir = TempDir::new().unwrap();
-    write_seeded_store_segments(&store_dir);
-    // Also create a dictionary.bin — legacy detection fires first.
-    std::fs::write(store_dir.path().join("dictionary.bin"), b"").unwrap();
-
-    let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
-    let msg = match result {
-        Err(e) => e.to_string(),
-        Ok(_) => panic!("expected error when dictionary.bin exists"),
-    };
-    assert!(
-        msg.contains("legacy") || msg.contains("Re-seed"),
-        "should reject legacy format even if the branch exists, got: {}",
-        msg
-    );
 }
 
 // ════════════════════════════════════════════════════════════════════════════

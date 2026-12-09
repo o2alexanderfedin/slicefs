@@ -468,13 +468,6 @@ fn scrub_with(
     caps: Caps,
     after_head: &mut dyn FnMut(),
 ) -> Result<ScrubReport, Box<dyn std::error::Error>> {
-    // Reject legacy format.
-    if store_path.join("dictionary.bin").exists() {
-        return Err(format!(
-            "legacy store format detected at {}. Re-seed required: slicefs seed <store> <source>",
-            store_path.display()
-        ).into());
-    }
     crate::content::require_store(app, store_path)?;
 
     let opened = crate::header::check(app, store_path, crate::header::Want::Read)?;
@@ -1155,25 +1148,10 @@ mod tests {
     }
 
     #[test]
-    fn test_scrub_legacy_store_returns_error() {
-        let app = crate::App::new(crate::Config::default()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("dictionary.bin"), b"").unwrap();
-        let result = run_scrub(&app, dir.path(), false);
-        assert!(result.is_err(), "legacy store should return error");
-        let msg = result.err().unwrap().to_string();
-        assert!(
-            msg.contains("Re-seed required") || msg.contains("legacy"),
-            "error should mention re-seed, got: {}",
-            msg
-        );
-    }
-
-    #[test]
     fn test_scrub_missing_store_returns_error() {
         let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        // No dictionary.bin, no name/ — should fail.
+        // No name/: it should fail.
         let result = run_scrub(&app, dir.path(), false);
         assert!(result.is_err(), "missing store should return error");
         let msg = result.err().unwrap().to_string();

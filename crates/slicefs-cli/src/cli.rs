@@ -31,8 +31,8 @@ pub const SCRUB_EXIT_HELP: &str = "\
 Exit status:
   0    the store is clean
   1    damage found: a bad object, or a metadata node that cannot be read
-  2    scrub could not run: no store, a legacy store, a refused header,
-       a hold that is lost, or no temp folder below <store>/local
+  2    scrub could not run: no store, a refused header, a hold that is
+       lost, or no temp folder below <store>/local
   101  an internal error (a panic); Rust prints the cause";
 
 /// The strategies of `--wal-strategy` and of the key `mount.wal_strategy`.
