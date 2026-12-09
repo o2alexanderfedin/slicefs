@@ -7,8 +7,8 @@ write log as it is built.
 ## Goal
 
 `fsync` returns only when the change is durable. A crash (also a power
-loss) after `fsync` returns does not lose the change. A crash never makes
-the store unmountable.
+loss) after `fsync` returns does not lose the change. After a crash, it is
+always possible to mount the store.
 
 ## Model
 
@@ -27,19 +27,20 @@ The write log is the journal of the branch on this host
 it writes, in its journal folder: `--local-dir`, default `local/` in the
 store directory. The journal of a branch is the directory `<key>.journal`
 in that folder. The key is the encoded name of the branch (`key_of`). The
-lock of the journal is a flock of the file `<key>.lock` in the same folder.
+lock of the journal is a flock (a file lock of the kernel) of the file
+`<key>.lock` in the same folder.
 
 A writable mount writes one branch: `--branch NAME`, or else the branch of
-the host (its name). The mount opens the branch with its writer lease and
-its journal (`open_branch_io_with`). A live writer of the same branch makes
+the host (its name). The mount opens the branch with its writer lease (the
+claim of the branch in the store) and its journal (`open_branch_io_with`). A live writer of the same branch makes
 the open fail with `BranchBusy`. The lease and the takeover of a branch
 after a crash are in
 [storage-many-writers.md](storage-many-writers.md#the-journal-of-a-machine).
 
 The journal has a note: the id of the journal and the ids of the writers
 that used it, at most 16 (`WRITERS`). When the last writer of the branch is
-not in that list, another machine had the branch in between, and the
-records must not go onto the branch. Then the open sets the journal aside
+not in that list, another machine wrote the branch in the time between.
+Then the records must not go onto the branch. The open sets the journal aside
 as `<key>.aside-<n>` and starts a new one. The mount prints where the old
 journal is (`set_aside_message`).
 
@@ -58,7 +59,8 @@ The journal is one append file, `journal`, in the journal directory
 | floor: the position of the first record | u64 LE |
 | CRC32C over the magic and the floor | u32 LE |
 
-Then the records. Each record has a head of 16 bytes and its data:
+LE is little-endian, and CRC32C is a checksum. The records come after
+the start. Each record has a head of 16 bytes and its data:
 
 | Field | Size |
 |---|---|
@@ -98,14 +100,14 @@ create, mkdir, mknod or symlink keeps the inode number that it got.
 
 A writable mount opens its branch, then reads the journal
 (`read_branch_state`). It counts the `Op` records that no commit covers.
-When there are some, `mount::recover_pending` runs before the mount goes
-on:
+When there are some, `mount::recover_pending` runs before the mount
+continues:
 
 1. Load the head of the branch.
 2. Re-run each record through the same code as the FUSE request
-   (`oplog::replay_log`). The replay streams the journal: it applies each
-   record before it reads the next, so its memory does not grow with the
-   log. A create takes the inode number that it logged, and the clock of
+   (`oplog::replay_log`; FUSE is the kernel interface of the file system). The
+   replay reads the journal one record at a time: it applies each record
+   before it reads the next, so its memory does not grow with the log. A create takes the inode number that it logged, and the clock of
    the request is frozen at the logged time.
 3. Release the replay handles, commit, and sync the log. The commit covers
    the records that the replay read. It always commits, also when no record
@@ -113,11 +115,13 @@ on:
 4. Print the `Replayed` line on stdout, then read the branch again.
 
 A record that does not apply stops the mount with an error that names its
-place: `write log record <n>`. Nothing is lost silently. After a replay or
-commit error, the journal stays as it was, for the next start.
+place: `write log record <n>`. Thus no record is lost without an error.
+After a replay or commit error, the journal stays as it was, for the next
+start.
 
-A store that this release can only read (an unknown ro_compat flag) is not
-replayed. A write log with requests refuses that mount.
+A store that this release can only read (the store header has a
+ro_compat flag, a read-only compatibility flag, that this release does not
+know) is not replayed. A write log with requests refuses that mount.
 
 ### The recovery by `root commit`
 
@@ -207,8 +211,8 @@ A commit has two halves (`commit_cut`):
    clone, as fsync does). An overlay is not hashed. Then
    `begin_commit_with` takes the metadata state and cuts the log: the
    records so far go into the journal, and the cut is the position of the
-   last one. Then the bytes that are only in RAM (pending out-of-order
-   writes, the extents of an overlay) are logged again after the cut, in
+   last one. Then the bytes that are only in RAM (out-of-order writes that
+   wait, and the extents of an overlay) are logged again after the cut, in
    `Write` records of at most 1 MiB (`RELOG_PIECE`).
 2. With the gate released (requests run again): write the nodes of the
    tree and the commit object, then sync the objects. Then `commit_head`
@@ -231,7 +235,7 @@ unmount makes a final commit.
 
 Some writes switch the handle from a stream to an overlay (`to_overlay`):
 a write that does not continue the stream and does not fit in the reorder
-window (64 MiB of pending writes, `REORDER_WINDOW`), and a size change that
+window (64 MiB of writes that wait, `REORDER_WINDOW`), and a size change that
 is not a pure extension. No code reads the whole file into RAM.
 
 - The base is a content root that the manifest of the inode names. At the
@@ -241,15 +245,18 @@ is not a pure extension. No code reads the whole file into RAM.
   extend changes only the sizes and the extents. An extent grows by at most
   1/8 of its length (`GROW_DIV`), so its capacity stays near the written
   bytes.
-- Dirty limit (`DIRTY_LIMIT`, 32 MiB for each open file, `--dirty-limit`):
-  when the RAM of the extents passes it, the write that passed it runs one
+- Dirty limit (`DIRTY_LIMIT`, 32 MiB for each open file, `--dirty-limit`;
+  dirty bytes are bytes in RAM that are not stored yet): when the RAM of the
+  extents passes it, the write that passed it runs one
   rebase step before it returns. A step frees `REBASE_STEP` (1 MiB), or
   the cost that the write added if that is more. The flusher thread also
-  steps quiet files, in the budget of all open files (`DIRTY_BUDGET`,
+  does steps on quiet files (files with no new write), in the budget of all
+  open files (`DIRTY_BUDGET`,
   64 MiB, `--dirty-budget`). A release stores the rest in steps of at most
   8 MiB (`FINAL_STEP`).
 - A rebase stores the base and the extents as a new root through the
-  splice. It cuts again only the chunks near the extents and reuses the
+  splice (a store of a new root that reuses the chunks of the old root). It
+  cuts again only the chunks near the extents and reuses the
   other chunks. The new root goes into the manifest, and a clean overlay
   starts on it. The test hook `test_last_rebase_bytes()` gives the bytes
   that the last splice cut again, not the file size.
@@ -259,7 +266,7 @@ is not a pure extension. No code reads the whole file into RAM.
   `Write` records of at most 1 MiB. It copies, logs and drops each piece
   before the next. So a commit logs again only the bytes changed since the
   last rebase: at most the dirty limit plus one write.
-- No rebase at fsync and no rebase at commit. An fsync syncs the log, and
+- Fsync and commit do no rebase. An fsync syncs the log, and
   the extents are durable through their `Write` records.
 - Replay needs no other record. A `Write` on a file with content switches
   the replay handle to an overlay on the root in the manifest. The
@@ -280,8 +287,8 @@ the rebase.
 
 - `crates/storage/src/journal.rs`: the unit tests of the journal file, for
   example `a_cut_at_any_byte_leaves_the_whole_records_before_it`.
-- `write_log_replay_tests.rs`: write, fsync, crash, remount, and the same
-  content. For example `files_written_and_fsynced_survive_a_crash`,
+- `write_log_replay_tests.rs`: a write, an fsync, a crash and a remount
+  give the same content. For example `files_written_and_fsynced_survive_a_crash`,
   `directories_renames_links_and_unlinks_replay`,
   `a_torn_last_record_does_not_stop_the_mount`,
   `a_crash_between_the_cut_and_the_root_replays` and
@@ -291,11 +298,11 @@ the rebase.
 Overlay tests:
 - `overlay::tests`: `overlay_reads_match_a_vec_model`,
   `a_growing_extent_does_not_double_its_capacity`.
-- Lib tests in `filesystem.rs`: `an_overlay_rebases_when_it_crosses_the_dirty_limit`,
+- Library tests in `filesystem.rs`: `an_overlay_rebases_when_it_crosses_the_dirty_limit`,
   `a_commit_relogs_an_overlay_in_pieces_of_at_most_1_mib`,
   `a_switch_that_moves_pending_writes_over_the_limit_rebases_at_once`.
 - `memory_bound_tests.rs`: `an_open_file_uses_memory_bounded_by_the_dirty_limit_not_the_file_size`
-  (a counting allocator, 16 MiB and 48 MiB files).
+  (an allocator that counts, with files of 16 MiB and 48 MiB).
 - `write_path_tests.rs`: `a_rebase_rechunks_only_near_the_change`,
   `a_small_change_adds_only_the_changed_chunks`,
   `an_extend_without_a_handle_rechunks_little`.
@@ -309,8 +316,8 @@ Overlay tests:
 
 ## Crash tests
 
-A random crash test and a soak of a live mount, on Linux in Docker. The
-parts:
+This part has a random crash test and a soak (a long run with no crash)
+of a live mount, on Linux in Docker. The parts:
 - `crates/slicefs-cli/examples/crash_load/`: the load and the check tool
   (`crash_load`). It keeps an exact model of each subtree.
 - `scripts/docker-linux-test/crash.sh`: the driver in the container.
@@ -332,7 +339,7 @@ parts:
   So small files and files of many chunks are both in the load.
 - The bytes of a write come from a tag. 30 % of the writes use one of 16
   tags that all processes share, so files share content and the dedup
-  paths run.
+  paths (the code that stores one copy of equal data) run.
 - Each process writes a journal of its operations outside the mount, on
   the work volume. It syncs the journal before each operation starts
   (`S <k>`) and after each fsync reply (`F <k>`). After an operation
@@ -343,8 +350,8 @@ parts:
 
 ### The ref actor
 
-In the kill and the stop mode, a ref actor (`crash_load refs`) runs beside
-the load. The soak has no ref actor.
+In the kill and the stop mode, a ref actor (`crash_load refs`, a process
+that runs ref and pin commands) runs beside the load. The soak has no ref actor.
 
 - The commands: `slicefs root create`, `root clone` (a branch, or a tag with
   `--kind tag`; the source is the mounted branch, `t0` or a ref of the
@@ -373,7 +380,7 @@ the load. The soak has no ref actor.
   group is stopped (`T`) or a zombie (`Z`) in `/proc/<pid>/stat`, because
   a process in a system call stops only when the call returns. A group
   that does not stop within 2 s ends the round with `HANG step=refs-freeze`.
-  So no command of the actor starts or goes on after the kill.
+  So no command of the actor starts or continues after the kill.
 - The stop before the remount (kill mode): after the load processes end,
   the driver kills the frozen process group. The actor must end with
   status 137 (that kill). In the stop mode, the actor ends with the
@@ -437,16 +444,18 @@ The rules of the refs (`crash_load refs-check`, after the clean unmount):
    asked for.
 2. A ref with a `D` for `delete` or `pin-rm` is not in `root list`, and the
    `D` names the ID that the command asked for.
-3. The one command in flight (an `S` with no `D` or `E`, or an `S` with an
+3. The one command in progress (an `S` with no `D` or `E`, or an `S` with an
    `E` that has a `Gone` text) can have run or not.
 4. A `root commit` with a `D` printed a commit hash H. The driver copies
    the crashed store before the remount, and the rule reads `root log` of
    the mounted branch in that copy. The rule passes only when H is the
    target of the branch at the crash or an ancestor of it: H is in the
-   chain, or H is the pruned parent at its end, or the parent links of
+   chain, or H is the pruned parent (a parent that is not in the store)
+   at its end, or the parent links of
    `mount.log` lead from that pruned parent to H. Each commit of a mount
    logs its link (`[commit-cut] ... commit=<hash> parent=<hash>`), so the
-   log carries the chain on past a parent that a GC freed (`linked=`
+   log continues the chain past a parent that a GC (garbage collection)
+   freed (`linked=`
    counts the commits that passed this way). The rule fails when the
    target of the branch before the command (in the `S` record) is on the
    way back to H (the branch went back, and the acknowledged commit is
@@ -489,8 +498,8 @@ actor name that the actor did not make.
 8. `slicefs scrub` (exit 0 and `Status : clean`) and `slicefs stats`.
 9. An offline `slicefs gc`, only in a round that passed so far.
 
-The store and the models carry over from round to round. So later rounds
-run on a store that has been through earlier crashes.
+The store and the models stay from one round to the next. So later rounds
+run on a store that went through earlier crashes.
 
 The kill time of a round is random between 3 and 75 s (CRASH_KILL_MAX_MS
 sets the top). So some rounds crash after a timed commit (every 30 s). The
@@ -505,7 +514,7 @@ test mounts give no `--gc-interval`, so no collector runs in a mount.
   checks, then starts the load of the next round. So each round has its
   own wait of 45 s before the first mount (see `run.sh`).
 - What neither mode tests: Docker shares the kernel of the host. The
-  page cache of the backing disk survives both modes. So neither mode is
+  page cache of the disk below the store survives both modes. So neither mode is
   a power loss.
 
 Each round has one result:
@@ -532,7 +541,7 @@ cycles of SOAK_CYCLE_SECS (default 600). Each cycle:
 3. The clean check of each folder.
 4. A clean unmount.
 5. `slicefs scrub` and `slicefs stats`.
-6. The daemon VmHWM.
+6. The daemon VmHWM (the peak RAM of the process).
 
 The VmHWM is read until the daemon exits, so the last commit at the
 unmount is counted. The cap is CRASH_CAP_MIB (default 512 MiB). A cycle
@@ -600,7 +609,7 @@ runner had 4 CPUs:
 
 So a round takes about 44 s in the kill mode and about 88 s in the stop
 mode (each round has its own container and its own wait of 45 s). Add the
-build. The logs of the jobs of the run show these lines.
+time of the build. The logs of the jobs of the run show these lines.
 
 ### How to re-run one round
 
@@ -658,7 +667,7 @@ The run log:
   ctl request, and `liveop=` is the label of that request. `ro=` is `ok`,
   `bad` or `-` (the read-only mount of a tag or pin of the actor).
 - The ref check prints `refs-check: pass d= s= inflight= refs= linked=`
-  (`inflight=` is the label of the command in flight or `-`; `refs=` is the
+  (`inflight=` is the label of the command in progress or `-`; `refs=` is the
   count of all refs; `linked=` counts the commits that passed through the
   links of `mount.log`, past a pruned parent), or one `refs-check: FAIL
   <reason>` line for each rule that does not hold.
@@ -691,7 +700,8 @@ CI uploads `CRASH_OUT` as an artifact of each job.
   the rounds (1 to 50), the seed and the soak hours (1 to 5).
 - Not on PRs. The soak runs only by hand or from a `ci/soak/` branch.
 - The CI jobs build the daemon and `crash_load` in a step before the test,
-  so the 600 s wait of the stop mode does not include a cold build.
+  so the 600 s wait of the stop mode does not include a build with no
+  cache.
 
 ## Write-log RAM
 
@@ -703,9 +713,10 @@ The bounds of the RAM that the write log uses:
   (`BUFFER_CAP_BYTES`), not all bytes written since the last fsync.
 - A journal record has at most 16 MiB (`MAX_RECORD`). `drop_before` copies
   the records that stay in pieces of 64 KiB (`WINDOW`).
-- The replay holds one record at a time, and the mount counts the pending
-  requests with no copy of them.
-- The relog of a commit copies one piece of at most 1 MiB at a time.
+- The replay holds one record at a time, and the mount counts the
+  requests that wait for the replay with no copy of them.
+- The relog of a commit (the records that it logs again after the cut)
+  copies one piece of at most 1 MiB at a time.
 - The extents of an overlay stay near the dirty limit of the file
   (`DIRTY_LIMIT`), and the dirty bytes of all open files near the budget
   (`DIRTY_BUDGET`). See "Overlays".
