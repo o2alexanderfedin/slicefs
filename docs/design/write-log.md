@@ -1,441 +1,294 @@
-# Write log, part 1: durable fsync and replay (#20)
+# Write log: durable fsync and replay
 
-Status: part 1 is done. Part 2 is done for the write path by #98: overlays
-replace the full-file buffer (there is no Buffered mode). The re-chunk is a
-rebase at the dirty limit and at close, not at commit. See "Overlays (#98,
-part 2)".
-
-> Phase 41, plan 41-17: the write log is no longer a set of segment files in
-> `segments/`. It is the journal of the branch that the mount writes
-> (`storage_engine::BranchLog`, a local file journal for each branch in the
-> directory `--local-dir`, default `local/` in the store). The strategies, the
-> queue, the 4 MiB buffer rule and the lock rule (LOCK-04) are as below; their
-> file layer is `BranchLog::append` and `sync`. A commit is the commit of a
-> head record (`metadata::head`, kind `K_HEAD`) to the branch, and it covers the
-> journal up to the cut. A cut is a position in the journal, not a new segment;
-> the records after it are replayed at the next mount. A journal that another
-> machine superseded is set aside and not replayed. The text below that names
-> segments, `RootUpdate` or `Cut` describes the old layer.
+The write log keeps the file system requests of a writable mount on the
+local disk of the host until a commit has them. This page describes the
+write log as it is built.
 
 ## Goal
 
-`fsync` returns only when the change is durable. A crash (including power
-loss) after `fsync` returns does not lose it. A crash never makes the store
-unmountable.
-
-Before part 1, `fsync` synced a WAL that got records only at commit, so the
-metadata of a file reached disk only at the next timer commit (30 s by default).
+`fsync` returns only when the change is durable. A crash (also a power
+loss) after `fsync` returns does not lose the change. A crash never makes
+the store unmountable.
 
 ## Model
 
 ```
 mutating request ──► apply in memory ──► append a log record ──► reply
 fsync            ──► sync the log up to now ──► reply
-commit           ──► (gate held) write open handles into manifests, write
-                     objects, fsync the objects, append RootUpdate, sync
-mount            ──► load the last root ──► re-run the records after the
-                     last RootUpdate, in order
+commit           ──► (gate held) write open handles into manifests, cut
+                     the log; then write the nodes, sync the objects, sync
+                     the log, commit the head to the branch
+mount            ──► open the branch ──► replay the records that no commit
+                     covers ──► commit
 ```
 
-One global log: the existing segment files. A `RootUpdate` record is the
-cut. Every record before the last `RootUpdate` is in that root, because a
-commit holds the gate exclusively (no request is in flight) and first writes
-the content of each open handle into its manifest.
+The write log is the journal of the branch on this host
+(`storage_engine::BranchLog`). A host has one journal for each branch that
+it writes, in its journal folder: `--local-dir`, default `local/` in the
+store directory. The journal of a branch is the directory `<key>.journal`
+in that folder. The key is the encoded name of the branch (`key_of`). The
+lock of the journal is a flock of the file `<key>.lock` in the same folder.
+
+A writable mount writes one branch: `--branch NAME`, or else the branch of
+the host (its name). The mount opens the branch with its writer lease and
+its journal (`open_branch_io_with`). A live writer of the same branch makes
+the open fail with `BranchBusy`. The lease and the takeover of a branch
+after a crash are in
+[storage-many-writers.md](storage-many-writers.md#the-journal-of-a-machine).
+
+The journal has a note: the id of the journal and the ids of the writers
+that used it, at most 16 (`WRITERS`). When the last writer of the branch is
+not in that list, another machine had the branch in between, and the
+records must not go onto the branch. Then the open sets the journal aside
+as `<key>.aside-<n>` and starts a new one. The mount prints where the old
+journal is (`set_aside_message`).
+
+A commit covers the journal up to a position, the cut. The engine commit
+keeps the id of the journal and that position, and a replay starts after
+it.
 
 ## Records
 
-Frame (segment version 2 added it; this release writes segment version 3,
-`SEGMENT_VERSION`, and the frame of `frame_record`):
+The journal is one append file, `journal`, in the journal directory
+(`storage::FileJournal`). It starts with 20 bytes:
 
 | Field | Size |
 |---|---|
-| record type | u8 |
-| payload length | u32 LE |
-| sequence number (the records of the segment, from 0) | u64 LE |
-| payload | n bytes |
-| CRC32C over type, length, sequence number, payload | u32 LE |
+| magic `slfsjrn1` | 8 bytes |
+| floor: the position of the first record | u64 LE |
+| CRC32C over the magic and the floor | u32 LE |
 
-Replay stops at the first record with a bad CRC, a short read, or a sequence
-number that is not the previous one + 1 (a torn tail). The segment is cut there, and
-new records go to a new segment.
+Then the records. Each record has a head of 16 bytes and its data:
 
-Record types (one for each mutating request, with the arguments that the
-request had, after name and permission checks passed):
+| Field | Size |
+|---|---|
+| CRC32C over the length, the position and the data | u32 LE |
+| data length | u32 LE |
+| position | u64 LE |
+| data | at most 16 MiB (`MAX_RECORD`) |
 
-create, mknod, mkdir, symlink, link, unlink, rmdir, rename, setattr (all
-fields), setxattr, removexattr, write (ino, offset, bytes), and truncate as
-part of setattr. Plus the existing RootUpdate and the registry records (RefPut, RefDel).
+- The positions have no gap. An open cuts the file at the first record that
+  is not whole or not correct (a bad CRC, a short read, a wrong position),
+  then syncs the file. A crash can leave such a record only after the last
+  sync.
+- A failed write cuts the part of the record that is there. After a failed
+  sync, each call that changes the journal fails until the next open.
+- `drop_before` copies the records that stay to `journal.new`, syncs it and
+  renames it to `journal`.
 
-Open and release are not logged: replay keeps one internal write handle per
-inode while it re-runs writes, and finalizes all of them at the end.
+The data of a journal record starts with one byte of the branch log:
+`NOTE` (0) or `RECORD` (1). A note holds the id of the journal and the
+writers. A commit writes the note again before it drops the records before
+the cut, so the note is never dropped.
 
-## Segment records (format 9)
+The data of a `RECORD` is one record of the write log: a type byte, then
+the payload. This release writes one type: 0x10, an `Op` (a file system
+request). A replay refuses every other type and an empty record. It never
+skips a record.
 
-The design of commits, refs and the registry is in
-[registry.md](registry.md). The byte layouts of the `RootUpdate`, `RefPut`
-and `RefDel` payloads are in
-[store-format.md](store-format.md#rootupdate-record).
-
-| Type | Name | Payload |
-|---|---|---|
-| 0x02 | RootUpdate | owner ref ID, head commit key, tree root key, registry checkpoint |
-| 0x04 | Cut | the segment and record count that a commit cut |
-| 0x05 | RefPut | one registry entry |
-| 0x06 | RefDel | the ID of the removed ref |
-| 0x10 | Op | one request (the opaque bytes of the write log) |
-| 0xFF | EOF | none |
-
-Type 0x03 (the old snapshot record) is retired. It is an unknown type like any
-other, so a record of that type with a good CRC is a hard error and the store
-is refused; it is never skipped.
-
-The seed of a rotation is one `RootUpdate`: the head commit, the tree root
-and the whole registry checkpoint. A commit writes it as the first record of
-a new segment and then deletes every segment with a lower ID, so the first
-segment of the log always starts with the whole registry. With a cut
-(`install_root`), the new segment is the root segment; its ID is between the
-segment before the cut and the segment that the cut started, and that last
-segment stays. With no cut (`rotate`), the new segment is the next segment
-of the log. `RefPut` and `RefDel` are synced on their own, under every
-`--wal-strategy`, and a replay applies the ones after the last checkpoint on
-top of it. A later `RootUpdate` replaces the whole registry. The segment
-compactor is gone: each commit deletes the segments before its root, so no
-tool compacts segments.
-
-### The owner of the log
-
-A request record has no owner field. The owner of the log is the owner of the
-last `RootUpdate` before the request records. The owner changes only through
-a `RootUpdate`. A mount of a ref that does not own the head writes one switch
-`RootUpdate` (with `write_switch_segment`) for this ref before it creates its
-write log. The switch record holds the commit of the ref, the tree of that
-commit and the registry. A crash after the first request of the mount then
-replays the requests onto the tree of the mounted ref.
-
-`write_switch_segment` removes every older segment, so the switch never runs
-while the log has request records. `recover_pending_log` makes sure of that: a
-mount start replays the log onto its owner and commits it before it resolves
-the ref to open (see "Replay"). The log is then empty when the switch runs.
-`refuse_foreign_log` and `switch_head` stay as two guards: each refuses a switch
-while the log has records, and writes nothing.
-
-The switch leaves the old head behind. When no ref names that head (the head
-owner is NIL, the registry is not empty and no ref has the head commit as its
-target), `rescue_detached_head` first keeps it as a temp ref with an end time of
-24 hours. It runs after the check of the log and before the switch, and the
-switch record holds the registry with the new ref. A store with no refs gets no
-such ref. When the clock is behind the high-water time of the registry (the
-same test as the expiry pass), the rescue ref gets no `expires`: an end time
-from that clock can already be over when the clock is correct again. The ref is
-not the owner after the switch and no process holds its lock, so the sweep of a
-later start with a clock that is not behind gives it its end time (step 9).
-
-`mount --commit <hash> --temp` (TMP-01) opens a new temp ref. `make_temp_ref`
-makes it after the rescue and before the switch: one `put_ref` (protocol C
-checks the commit and, when the head and the refs do not name it, its whole
-closure) through `open_offline` with the lock of the mount, then a new scan. The
-switch record then names the temp ref as the owner, so the log of the mount
-belongs to it. No GC runs at that time: the mount holds the exclusive store
-lock, and its online GC thread and its request server start after the root
-lock. A crash after the `RefPut` and
-before the switch leaves a temp ref with no owner and no end time. The sweep at
-the next writable mount start with a clock that is not behind gives it one (step
-9 of "The order of a mount start").
-
-At the stop of a temp mount, `Started::stop` calls `finish_temp` after it drops
-the file system and before it releases the root lock and the store lock.
-`finish_temp` first scans the store and reads the kind of the ref. When `root
-set <ref> kind branch` made the ref a branch while it was mounted (the request
-server of the mount ran it), the ref stays: no switch record, no removal, and
-the root lock file stays. This occurs at a clean unmount and after a crash,
-because the check comes before the shutdown check (`TempEnd::Promoted`; tests
-`promoted_while_mounted_stays` and `promoted_then_crash_stays`). Else, when
-the file system was shut down and its final commit worked (a clean unmount:
-`destroy` made the final commit, shut down the write log and closed the chunk
-store; `final_commit_ok` keeps the result of that commit), the scan shows no write
-log, and the head is the temp ref at the final commit, `finish_temp` writes one
-switch `RootUpdate` with `write_switch_segment`. Its owner is the default
-branch, and its registry checkpoint leaves the temp ref out. It does not use
-`del_ref`, which refuses the owner ref. A detach (owner NIL) would leave a head
-that no ref names, and the next mount would keep it as a new temp ref. In all
-other cases the temp ref stays, and the next mount replays its log onto it and
-commits. Then the sweep of the next writable mount start with a clock that is
-not behind gives it an end time.
-The mount process prints `temp branch <id> removed; final commit <hash>` (one JSON
-line with `--json`). The tests in `temp_branch_tests.rs` are
-`temp_mount_cleans_up`, `a_temp_mount_with_no_write_cleans_up`,
-`a_temp_mount_that_did_not_shut_down_keeps_its_ref` and
-`a_failed_final_commit_keeps_the_temp_ref`. The last one shows why the shutdown
-flag alone is not enough: under `no-wal` a failed final commit leaves no write
-log, and the head is still the temp ref at its last commit that worked, so the
-scan and the head check pass.
+The payload of an `Op` is one `Record` of `crates/slicefs/src/oplog.rs`:
+the time that the request used, and the request with its arguments. The
+requests are create, mkdir, mknod, symlink, link, unlink, rmdir, rename,
+setattr (all fields; a truncate is a setattr of the size), setxattr,
+removexattr, write (ino, offset, bytes), truncate (`open` with `O_TRUNC`),
+the release of a write handle, and the flush or fsync of a write handle. A
+create, mkdir, mknod or symlink keeps the inode number that it got.
 
 ## Replay
 
-1. Load the last root.
-2. Read the records after the last RootUpdate.
-3. Re-run each one through the same code as the FUSE request. Inode numbers
-   come out the same: allocation is deterministic from `next_ino` in the
-   root plus the same sequence of requests.
-4. Finalize the replay handles, commit, and start the mount.
+A writable mount opens its branch, then reads the journal
+(`read_branch_state`). It counts the `Op` records that no commit covers.
+When there are some, `mount::recover_pending` runs before the mount goes
+on:
 
-A record that fails on replay (it cannot fail if the order is the same) stops
-the mount with an error that names the position of the record in the write
-log (`write log record <n>`, in `oplog::replay_stream`), so that nothing is
-lost silently.
+1. Load the head of the branch.
+2. Re-run each record through the same code as the FUSE request
+   (`oplog::replay_log`). The replay streams the journal: it applies each
+   record before it reads the next, so its memory does not grow with the
+   log. A create takes the inode number that it logged, and the clock of
+   the request is frozen at the logged time.
+3. Release the replay handles, commit, and sync the log. The commit covers
+   the records that the replay read. It always commits, also when no record
+   applied, so the log is closed.
+4. Print the `Replayed` line on stdout, then read the branch again.
 
-### The order of a mount start
+A record that does not apply stops the mount with an error that names its
+place: `write log record <n>`. Nothing is lost silently. After a replay or
+commit error, the journal stays as it was, for the next start.
 
-The log belongs to the owner of the last `RootUpdate`, so the replay runs before
-the mount chooses its ref. The steps of `start`, in order:
-
-1. Take the store lock and `mount.lock`, then scan the segments.
-2. When the scan shows a write log, `recover_pending_log` replays it onto the
-   tree of its owner and commits. It uses the settings of the mount: the write
-   hash, the zstd level, the dirty-data limits and the write-log mode. It always
-   commits, so the log is closed. Then the start scans again. Nothing before
-   this step removes or cuts the log. `recover_pending_log` prints nothing: it
-   returns the `Replayed` line, and the mount prints it on stdout.
-3. Resolve the ref to open (`--root`, or the default branch). For `--commit
-   <hash> --temp` there is no ref yet: step 6 makes it. A store with no refs
-   refuses `--commit --temp` before step 2.
-4. If the ref is a tag or a pin, the mount is read-only and skips steps 5 to 9.
-   It opens the chunk store read-only and loads the tree of the commit of that
-   ref. It makes no temp ref, no switch record and no write log, and the head
-   stays with its owner. The locks of step 1 stay held.
-5. If the head belongs to no ref, keep it as a temp ref (the rescue above).
-6. For `--commit <hash> --temp`, make the temp ref at `<hash>`
-   (`make_temp_ref`) and scan again.
-7. Write the switch record, when the ref is not the owner of the head.
-8. Create the new write log and open the file system.
-9. Run the expiry pass, then `sweep_temp_refs` with the same time (TMP-02).
-   The sweep gives `expires` = now + 24 h to each temp ref that is not the
-   owner, has no `expires` value (also no bad one) and whose lock no process
-   holds: one synced `RefPut` for each ref, which the next commit folds. So a
-   temp ref of a crashed mount gets its end time after step 2 committed its
-   log onto it. The end time is not set when the temp ref is made: a mount
-   that runs longer than 24 h and then crashes would find that time over, and
-   the pass would remove the ref with its committed writes. When the pass
-   reports `clock_behind`, the sweep does not run: an end time from a clock
-   that is behind can already be over when the clock is correct again (for
-   example a device with no RTC that mounts before NTP sets its clock). The
-   refs keep no `expires`, and the sweep of a later start with a clock that is
-   not behind gives the full 24 h. `max(now, high_water)` is not a correct
-   base: the high-water time is the last time the store was used, not the real
-   time.
-10. Start the threads: the flusher, the online GC and the commit timer (a
-    writable mount only), then, last, the request thread of the root and pin
-    commands (also a tag or pin mount). The request server has two parts. Right
-    after the root lock of the ref (after step 8; for a tag or pin mount, after
-    step 4), the start makes `ctl/` (mode 0700) or sets its mode (a `ctl/` of
-    another user refuses the mount), removes every file in it except a regular
-    `server.lock`, and takes `ctl/server.lock`. A refusal
-    there leaves no thread. In this step only the thread starts. A client sends
-    a request only when it sees the server lock, and the thread claims requests
-    only after this step, so no request reaches the steps before the root lock.
-
-A crash at each step leaves a store that the next start handles. Before step 2
-ends, the log is intact and the next start replays it again. After the commit of
-step 2 the log is empty and the head is the owner. A temp file of a switch that
-did not end is ignored by every scan and is removed by the next switch. After
-step 7 the head belongs to the new ref and its log is empty. The tests in
-`mount_roots_tests.rs` run each case: `crash_on_b_then_mount_a_replays_onto_b`,
-`crash_matrix`, `a_detached_head_with_a_log_is_replayed_then_kept`,
-`crash_after_the_recovery_commit`, `a_torn_switch_leaves_the_old_head`,
-`crash_right_after_the_switch`, `an_offline_ref_beside_a_log_then_mount_another_ref`
-and `the_switch_runs_under_no_wal`. The tag cases are `a_tag_mounts_read_only`
-and `a_tag_mount_replays_a_crash_log_first`. The temp cases are in
-`temp_branch_tests.rs`: `temp_mount_writes_to_a_new_temp_branch`,
-`a_temp_mount_writes_its_switch_first` and
-`a_temp_mount_of_a_detached_head_keeps_the_rescue_ref`. The sweep cases are
-`crashed_temp_is_replayed_then_gets_a_ttl`, `orphan_temp_gets_a_ttl`,
-`the_sweep_leaves_held_and_timed_refs`, `ended_temp_is_reaped_unless_held` and
-`a_crashed_temp_can_be_promoted_before_the_next_mount`. The cases of a clock
-that is behind are `a_clock_behind_gives_no_end_time_to_a_left_temp_ref` and
-`a_clock_behind_gives_the_rescue_ref_no_end_time`.
+A store that this release can only read (an unknown ro_compat flag) is not
+replayed. A write log with requests refuses that mount.
 
 ### The recovery by `root commit`
 
-`slicefs root commit` on a store that no mount holds runs the same recovery
-(`recover_pending_log`) under the exclusive store lock. It uses the settings
-of a mount with no options: a write log per operation, the zstd level of the
-`--compression` default, the default dirty-data limits and the write hash that
-the store records. The recovery commit gets the message of the command only
-when the log belongs to the ref of the command; a log of another ref is
-committed with no message. `root commit` prints the `Replayed` line on stderr,
-because its stdout can be one JSON line. With no log, no ref that has
-reached its end time and no `--snapshot`, `root commit` does not open the
-store to write, so it writes no segment and no root record.
+`slicefs root commit` and `slicefs root keep` run the same recovery on a
+branch that no mount holds (`recover_pending_log`). The recovery opens the
+branch with its lease, so a writer of the branch (a mount on this host or
+on another host) makes it fail with `BranchBusy`. It uses the settings of a
+mount with no options: the per-op write log, the default zstd level and the
+default dirty-data limits.
 
-## fsync and group sync
+- `root commit` recovers the branch of this host. The recovery commit gets
+  the message of the command only when the command commits that branch.
+- `root keep` recovers a temporary branch, then keeps it as a branch.
 
-- `fsync` waits until `durable_lsn >= current_lsn` at the time of the call.
-- Version 1: the caller syncs. Version 2: one flusher thread; concurrent
-  `fsync` calls share a sync (needs more than one FUSE thread, #22).
-  Version 2 is not built yet: there is no WAL flusher thread. The caller
-  syncs with no WAL lock held (`sync_current`), and a sync with no new
-  bytes does nothing.
-- macOS: `F_FULLFSYNC` (plain `fsync` does not flush the drive cache). This
-  is configurable; measure both on the Boost tree first.
+Both print the `Replayed` line on stderr, because their stdout can be one
+JSON line.
 
-## Write-behind (#170)
+### The temporary branch at the stop
 
-The log gets the bytes of every write request, and it syncs only at fsync
-and commit. Before the write-behind, the kernel kept up to about 1 GiB of
-them dirty in the page cache, then wrote them back in one burst. On a slow
-disk every other sync waited behind that burst (a pack sync, a seal, the
-commit syncs), and so did the record writes of the log. In Docker with a
-40 MB/s disk limit (S7, 4 writers x 512 MiB) a burst of 1047 MiB took 26 s. The 10 s store wait ended in a busy
-error (the write retry of #170), and the 10 s wait of the log for a record
-write ended in `write log append failed`, so the next `fsync` gave `EIO`.
-With the request records off (`WalConfig::NoWal`) the same run had no
-stall: the pack bytes are already synced every 8 MiB (`KEEP_LIMIT`).
+`mount --commit <hash> --temp` makes a temporary branch from the ref whose
+history has the commit. Its end time is 24 hours after the start
+(`TEMP_TTL_SECS`). At the stop, `Started::stop` drops the file system (the
+writer gives the lease back), then calls `finish_temp`.
 
-The write-behind bounds the unsynced bytes of a segment
-(`segment::writer`):
+- After a clean unmount (the shutdown ran and its final commit worked,
+  `final_commit_ok`), `finish_temp` deletes the temporary branch and gives
+  `TempEnd::Removed` with the final commit. The mount prints
+  `temp branch <id> removed; final commit <hash>` (one JSON line with
+  `--json`).
+- In every other case the branch stays (`TempEnd::Kept`), with a note on
+  stderr. Its write log stays on this host. `root keep` replays it, commits
+  it and keeps the commit as a branch. The expiry pass removes the
+  temporary branch when its end time is over.
 
-- After a record write, with no lock held: when `BEHIND_START` (8 MiB) of
-  record bytes are not covered by a background sync and none runs, a
-  background sync starts (`sync_data` in a `wal-sync` thread). It covers
-  the file up to its end at that time.
-- When one runs and `BEHIND_CAP` (24 MiB) are not covered by a finished
-  one, the write-out of a request waits for it, once, at most
-  `BEHIND_WAIT` (2 s), then goes on. So a writer goes at the speed of the
-  disk, and no burst forms. The 2 s are in the time bound of one request
-  (`pool::SUBMIT_WAIT`, 192.4 s).
-- An fsync, a cut and an install do not wait (they sync the file anyway).
-  The relog of a commit under its exclusive gate runs inside `unpaced`: no
-  background sync starts and nothing waits there (on btrfs a sync holds the
-  inode lock, so the record writes of the relog would wait for it). The
-  relog is at most the dirty budget; the next write-out starts its sync.
-- Linux only. The background sync uses a second open of the segment file,
-  not a clone of the writer's handle. On Linux a writeback error stays
-  visible to every open file description of the file, so the `fsync` of
-  the log still sees it, and the result of the background sync is not
-  used. Other systems have no write-behind.
-- The promise of each `--wal-strategy` mode does not change: a record can be
-  durable earlier, never later.
+The tests are in `temp_branch_tests.rs`:
+`a_clean_unmount_deletes_the_temp_branch_and_prints_its_line`,
+`a_temp_mount_that_did_not_shut_down_keeps_its_branch`,
+`a_temp_mount_that_stopped_with_no_shutdown_is_removed_by_the_sweep` and
+`root_keep_keeps_the_write_log_of_a_crashed_temp_mount`.
 
-With a first form of the write-behind (the relog paced too, a 10 s wait)
-and the same 40 MB/s limit, on a quiet host, the most dirty and writeback
-bytes were 48 MiB (1047 before), the slowest write 1.1 s (26.5 s before),
-and no store wait and no log wait ended in an error. On a fast disk the
-4 x 2048 MiB run with that form was not slower. The numbers below are of
-the final form.
+## Strategies
 
-The cost: every byte of the log now reaches the disk. Before, a segment
-that a commit deleted before the kernel wrote it back cost no disk write.
-One run of each, same limit and sizes, on a host under load (so the times
-vary): with a commit every 30 s the run took 218 s instead of 189 s (on a
-quiet host 156 s both); with a commit every 5 s, 249 s instead of 246 s.
-In the same runs no store wait and no log wait ended in an error (before:
-7 and 3 with 30 s commits), the slowest write fell from 20.4 s to 7.6 s
-(30 s commits) and from 16.9 s to 3.2 s (5 s commits), and the longest
-commit from 23.1 s to 21.4 s and from 21.6 s to 9.5 s. The cost under a
-light load is not measured.
+`--wal-strategy` selects how the log writes and syncs its records:
 
-The write-out of a request that waits `WRITE_WAIT` (10 s) for the record
-write of another thread loses nothing: its record stays queued (or held),
-and the next write-out, fsync or commit writes it
-(`wal::is_write_wait`). Before, that timeout counted as a failure of the
-log, so every fsync failed with `EIO` until the next commit: the fsync
-`EIO` of the 40 MB/s run. A failed write or sync of the log still fails
-every later fsync until the next commit.
+| Strategy | A crash of the daemon keeps | A power loss keeps |
+|---|---|---|
+| `per-op` (default) | each completed request | the requests up to the last fsync or commit |
+| `flush-on-fsync` | all records but at most the last 4 MiB | the requests up to the last fsync or commit |
+| `periodic` | as `flush-on-fsync` | the requests up to the last fsync, commit or timer sync |
+| `no-wal` | the last commit | the last commit |
+
+- `per-op`: each request record goes into the journal at once (a write
+  with no disk sync), before the request replies.
+- `flush-on-fsync` and `periodic`: the records stay in RAM. When they pass
+  4 MiB (`BUFFER_CAP_BYTES`), they go into the journal with no sync, and
+  the RAM is empty again. After a crash with no fsync, these modes can lose
+  up to the last 4 MiB of records. Then a file can come back shorter: a
+  correct first part of the data that was written.
+- `periodic`: a timer thread, `slicefs-wal-sync`, also writes and syncs the
+  records every 5 s. Drop and shutdown stop the thread.
+- `no-wal`: `PerOpWal::without_ops` drops each `Op` record. A crash loses
+  the requests since the last commit.
+
+A request logs in two steps: `append` under the locks of its apply (memory
+only: a copy and a log sequence number), then `write_out` after it
+released them and before it replies. No `BranchLog` call runs while a lock
+of the rank `Rank::Store` is held.
+
+## fsync
+
+- `fsync` writes the manifest of the file (as `flush` does), then syncs the
+  write log (`handle_fsync`). `fsyncdir` syncs the write log.
+- The sync writes the records that RAM holds into the journal, then syncs
+  the journal file (`sync_data`). No lock of the log is held across the
+  disk sync.
+- There is no group sync: each fsync makes its own sync call.
+- After a failed write or sync of the log, every fsync fails with `EIO`
+  until the next commit. A journal whose sync failed stays broken until the
+  next open.
 
 ## Commit changes
 
-1. Under the gate: write the content of each open stream into its manifest
-   (an ended clone, as fsync does). An overlay is not hashed: its base is
-   already in the manifest, and its extents are logged again after the cut
-   (see "Overlays").
-2. Write all objects, then fsync them (or the pack file, after #8).
-3. Append RootUpdate and sync the log. Only then may GC delete objects that
-   the old root used.
-4. Start a new segment; delete the segments before the cut.
+A commit has two halves (`commit_cut`):
 
-## Overlays (#98, part 2)
+1. Under the commit gate, held exclusively (no request runs): write the
+   streamed part of each open write handle into its manifest (an ended
+   clone, as fsync does). An overlay is not hashed. Then
+   `begin_commit_with` takes the metadata state and cuts the log: the
+   records so far go into the journal, and the cut is the position of the
+   last one. Then the bytes that are only in RAM (pending out-of-order
+   writes, the extents of an overlay) are logged again after the cut, in
+   `Write` records of at most 1 MiB (`RELOG_PIECE`).
+2. With the gate released (requests run again): write the nodes of the
+   tree and the commit object, then sync the objects. Then `commit_head`
+   syncs the journal (the records after the cut must be durable first) and
+   commits the head to the branch with `ChunkStore::commit_branch`. The
+   head is an object of the kind `K_COMMIT`. The engine commit covers the
+   records up to the cut, and `BranchLog::commit` drops them from the
+   journal.
 
-A write that does not continue a stream (an out-of-order write past the
-reorder window, a write to a file with content, a truncate that is not a
-pure extension) switches the handle to an overlay. No code reads the whole
-file into RAM.
+A crash before the head commit leaves the old head and the whole log, and
+the next mount replays it. The records after the cut then change nothing
+on the old head.
+
+Each commit of a mount writes the line
+`[commit-cut] finish_ms=<ms> commit=<hash> parent=<hash>` to stderr. The
+commit timer commits every 30 s by default (`--commit-interval`), and the
+unmount makes a final commit.
+
+## Overlays
+
+Some writes switch the handle from a stream to an overlay (`to_overlay`):
+a write that does not continue the stream and does not fit in the reorder
+window (64 MiB of pending writes, `REORDER_WINDOW`), and a size change that
+is not a pure extension. No code reads the whole file into RAM.
 
 - The base is a content root that the manifest of the inode names. At the
-  switch, the base is installed in the manifest at once, and the inode size
-  is stamped. So the base is a GC root through the manifest, and online GC
-  also adds the base of each open overlay to its roots.
-- Extents hold the bytes written since the base: a sparse map from offset to
-  bytes. A read merges the base, zeros and the extents. A truncate or an
+  switch, the base goes into the manifest at once.
+- Extents hold the bytes written since the base: a sparse map from offset
+  to bytes. A read merges the base, zeros and the extents. A truncate or an
   extend changes only the sizes and the extents. An extent grows by at most
-  1/8 of its length, so its capacity stays near the written bytes.
-- Dirty limit (`DIRTY_LIMIT`, per open file): when the RAM of the extents
-  passes it, the write that passed it runs one bounded rebase step
-  (`REBASE_STEP`, or the cost that the write added) before it returns. The
-  flusher thread (Phase 20) also steps quiet files. A
-  rebase also runs at release and at unmount. A size change of a file with
-  no write handle uses the same splice. A rebase stores base plus extents
-  as a new root through the splice (see the chunk-store note): it cuts again
-  only the chunks near the extents and reuses the other chunks and whole
-  old nodes by ID. The new
-  root is installed in the manifest, and a clean overlay starts on it. The
-  test hook `test_last_rebase_bytes()` gives the bytes that the last splice
-  cut again, not the file size.
-- Commit: the cut takes descriptors only under the gate. After the
-  commit, for each overlay it logs a `Setattr` to `visible` if the base was
-  cut off (shrunk), a `Setattr` to the size if the size changed, then the
-  extents in `Write` records of at most 1 MiB each. Each piece is copied,
-  logged and dropped before the next. So a commit logs again only the bytes
-  changed since the last rebase: at most the dirty limit plus one write.
-  This also fixes #93: the old Buffered mode logged the full
-  file again at each commit.
-- No rebase at fsync. An fsync syncs the log; the extents are
-  durable through their `Write` records. A commit does not rebase either.
-- Replay needs no new record. A `Write` on a file with content switches the
-  replay handle to an overlay on the root in the manifest. The `Setattr`
-  records put back the zeros past `visible`.
-- GC: a rebase runs inside a FUSE callback (a write at the limit, release,
-  unmount; a size change with no write handle splices in its setattr), or
-  in a step of the flusher thread. That callback holds the commit gate
-  shared, as every callback does (and as the flusher step does), and
-  `gc_start` takes the gate exclusively. So online GC
-  cannot start while a rebase is in flight, and its mark sees the new root.
-- BUFR-03 reading: the commit gate is never held exclusively (`commit_cut`,
-  `gc_start`) for a hash of file content. A rebase holds the gate shared. On
-  random data the splice cuts again only near the change, so the hold is
-  short. On long repeating non-zero data, canonical chunking (no forced
-  cut) can make the splice cut again up to the end of the file. Then a
-  timed commit or a GC start waits until that callback ends. Memory stays
-  fixed in that case.
-
-The Docker numbers (1 GiB and 4 GiB random writes under one memory cap) are
-in the chunk-store note, under "Splice (#98)".
-
-Follow-up issues (not in #98):
-- One memory limit for all open files (done in Phase 20: `--dirty-budget`).
-  The dirty limit is per open file.
-- The RAM of the flush-on-fsync and periodic log modes, which keep records
-  in RAM until a sync, and the RAM of the pending records that replay
-  loads.
+  1/8 of its length (`GROW_DIV`), so its capacity stays near the written
+  bytes.
+- Dirty limit (`DIRTY_LIMIT`, 32 MiB for each open file, `--dirty-limit`):
+  when the RAM of the extents passes it, the write that passed it runs one
+  rebase step before it returns. A step frees `REBASE_STEP` (1 MiB), or
+  the cost that the write added if that is more. The flusher thread also
+  steps quiet files, in the budget of all open files (`DIRTY_BUDGET`,
+  64 MiB, `--dirty-budget`). A release stores the rest in steps of at most
+  8 MiB (`FINAL_STEP`).
+- A rebase stores the base and the extents as a new root through the
+  splice. It cuts again only the chunks near the extents and reuses the
+  other chunks. The new root goes into the manifest, and a clean overlay
+  starts on it. The test hook `test_last_rebase_bytes()` gives the bytes
+  that the last splice cut again, not the file size.
+- Commit: the cut takes only descriptors under the gate. After the cut,
+  for each overlay it logs a `Setattr` to `visible` if the base was cut
+  off, a `Setattr` to the size if the size changed, then the extents in
+  `Write` records of at most 1 MiB. It copies, logs and drops each piece
+  before the next. So a commit logs again only the bytes changed since the
+  last rebase: at most the dirty limit plus one write.
+- No rebase at fsync and no rebase at commit. An fsync syncs the log, and
+  the extents are durable through their `Write` records.
+- Replay needs no other record. A `Write` on a file with content switches
+  the replay handle to an overlay on the root in the manifest. The
+  `Setattr` records put back the zeros past `visible`.
+- The collector of a mount (`--gc-interval`) runs in its own thread with
+  its own engine store and takes no lock of the file system. How the
+  engine keeps the objects of a live writer is in
+  [storage-many-writers.md](storage-many-writers.md#collect).
 
 ## Cost
 
-Each write is written twice: to the log, and at commit into the store. This
-is the price of a durable fsync without a commit per fsync. With overlays,
-bytes that are overwritten before a rebase are stored once, at the rebase.
+Each write is written two times: to the log, and at commit into the store.
+This is the price of a durable fsync with no commit for each fsync. With
+overlays, bytes that are written again before a rebase are stored once, at
+the rebase.
 
 ## Tests
 
-1. Write, fsync, `kill -9`, remount with `--commit-interval 0`: content is
-   the same. Also for create, rename, unlink, setattr, xattr.
-2. Unit test: `fsync` syncs the log (count real syncs).
-3. A torn last record (cut the file in the middle of a record, and also
-   flip a byte): the mount works and has every record before it.
-4. Replay twice gives the same state (no record is applied twice after the
-   replay commit).
-5. Boost round trip on NFS: speed against today, with plain fsync and with
-   `F_FULLFSYNC`.
+- `crates/storage/src/journal.rs`: the unit tests of the journal file, for
+  example `a_cut_at_any_byte_leaves_the_whole_records_before_it`.
+- `write_log_replay_tests.rs`: write, fsync, crash, remount, and the same
+  content. For example `files_written_and_fsynced_survive_a_crash`,
+  `directories_renames_links_and_unlinks_replay`,
+  `a_torn_last_record_does_not_stop_the_mount`,
+  `a_crash_between_the_cut_and_the_root_replays` and
+  `a_rename_with_no_sync_after_it_is_lost_with_a_buffered_log`.
+- `fsync_tests.rs`: `test_fsync_crash_durability`.
 
-Overlay tests (#98):
+Overlay tests:
 - `overlay::tests`: `overlay_reads_match_a_vec_model`,
   `a_growing_extent_does_not_double_its_capacity`.
 - Lib tests in `filesystem.rs`: `an_overlay_rebases_when_it_crosses_the_dirty_limit`,
@@ -450,9 +303,10 @@ Overlay tests (#98):
   `an_overlay_replays_after_a_crash_with_each_log_mode`,
   `an_overlay_with_more_than_64_mib_of_relog_replays`.
 - `fsync_tests.rs`: `commit_and_fsync_do_not_rebase_an_open_overlay`.
-- Docker, by hand: `scripts/docker-linux-test/run.sh bigwrite 1024 4096`
-  (memory cap); `run.sh verify` checks that a large copy does not switch to
-  an overlay.
+- By hand: `scripts/docker-linux-test/run.sh bigwrite 1024 4096` (a memory
+  cap); `run.sh verify` checks that a large copy does not switch to an
+  overlay.
+
 
 ## Crash tests
 
