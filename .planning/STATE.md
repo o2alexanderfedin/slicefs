@@ -2,19 +2,17 @@
 gsd_state_version: "1.0"
 milestone: v2.5
 milestone_name: Storage backends
-current_phase: "43"
-current_phase_name: "Cleanup, docs and close-out"
-status: verifying
-stopped_at: v2.5 milestone audit written (status tech_debt); Phases 37 to 40 closed with owner decisions of 2026-12-08; next is the owner (complete-milestone)
-last_updated: "2026-12-09T07:39:41.000Z"
+status: Awaiting next milestone
+stopped_at: v2.5 milestone archived (override_closeout); next is /gsd-new-milestone
+last_updated: "2026-12-09T08:13:25.311Z"
 last_activity: 2026-12-09
-last_activity_desc: v2.5 milestone audit (.planning/v2.5-MILESTONE-AUDIT.md, status tech_debt); Phases 37 to 40 closed; next is the owner (complete-milestone)
-state_head: 9397b36598d9ccb27f04e7455c665528b25b85e4
+last_activity_desc: Milestone v2.5 completed and archived
+state_head: f82c15d339f8aca248322289a2a74eb382521482
 progress:
   total_phases: 8
   completed_phases: 8
-  total_plans: 71
-  completed_plans: 67
+  total_plans: 72
+  completed_plans: 68
   percent: 100
 ---
 
@@ -22,36 +20,22 @@ progress:
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-12-02)
+See: .planning/PROJECT.md (updated 2026-12-09)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** v2.5 milestone audit done (status tech_debt); the owner decides on complete-milestone
+**Current focus:** Planning the next milestone (`/gsd-new-milestone`)
 
 ## Current Position
 
-Phase: 43 — Cleanup, docs and close-out
-Plan: 9 of 9 (all merged into develop; PRs #383 #384 #386 #387 #391 #392 #393 #394 #397, and #396)
-Status: v2.5 milestone audit written (`.planning/v2.5-MILESTONE-AUDIT.md`, status tech_debt). Next is the owner: `/gsd-complete-milestone v2.5`
-Last activity: 2026-12-09 — v2.5 milestone audit written (`.planning/v2.5-MILESTONE-AUDIT.md`, status tech_debt); Phases 37 to 40 closed by owner decisions of 2026-12-08. Before that: Phase 43 complete (43-VERIFICATION.md passed at develop 7092b241). The cas-local crate and the dead traits are deleted; `scripts/storage-inventory.sh --gate` exits 0 and runs in CI; the directory-only store steps are in `crates/slicefs/src/backend/dir.rs`; storage-backends.md, write-log.md, chunk-store.md and store-format.md describe the code as built. Coverage at the base 95.34% (floor 95.00). Follow-up: issue #398 (stale lines outside the four pages). The audit is done
-
-Follow-ups from Phase 43 (not gaps; see 43-VERIFICATION.md): issue #398 (stale lines outside the four QUAL-05 pages), issue #332 (timed lease tests fail under load), a truncated profile file of a killed test child can stop a coverage run (43 `deferred-items.md`), and the fact tables of the 43-07 and 43-08 SUMMARYs cite `content.rs` lines that moved after PR #396.
-
-Pending to the owner's release (not a blocker): the first push run of storage-s3.yml on main after the release merge (S3-02, "on main"). Add its run id to 42-VERIFICATION.md.
-
-Phases 37 to 40 are closed by the v2.5 audit (2026-12-09), with the owner decisions of 2026-12-08:
-- Phase 37: done in part. BASE-02 done; BASE-03 done in part (PREREG.md frozen 2026-12-07 at d2eef508), the rest superseded; BASE-01 dropped (the baseline is not run again). `scripts/baseline/check-phase37.sh` and `run-all.sh` are deleted; git keeps them at d2eef508.
-- Phase 38: done. LAB-06 is met by CI run 47226519602 (2026-12-03, create race green on VersityGW and RustFS), accepted by the owner 2026-12-08. The lab 1 GiB and full-size runs are not run (superseded by ADR 0001).
-- Phase 39: superseded by ADR 0001, with records (39-*.md). PROTO-04 done; PROTO-03 and PROTO-05 done in another form; PROTO-01 and PROTO-02 superseded in part.
-- Phase 40: ADR 0001 is the output. DEC-01 superseded; DEC-02 moved to the NVMe backend milestone; DEC-03 accepted with deviations (A and B stay in labs/ on develop with no tags).
-Owner decision 2026-12-03: design C now (docs/design/adr/0001-storage-design-c.md). This replaced the scored comparison (DEC-01). Owner decision 2026-12-08: QUAL-02 is dropped from v2.5 (no quiet-machine baseline; no rerun).
-
-Progress: [██████████] 100% (8 of 8 phases closed; Phases 37 to 40 by the v2.5 audit)
-
+Phase: Milestone v2.5 complete
+Plan: —
+Status: Awaiting next milestone
+Last activity: 2026-12-09 — Milestone v2.5 completed and archived (override_closeout; not tagged). Archive: `.planning/milestones/v2.5-ROADMAP.md`, `v2.5-REQUIREMENTS.md`, `v2.5-MILESTONE-AUDIT.md`, `v2.5-phases/`. Tech debt to carry forward: see the v2.5 entry of MILESTONES.md.
 
 ## Performance Metrics
 
 **Velocity:**
-- Plans completed in v2.5: 0
+- Plans completed in v2.5: 68 of 72 plans in GSD form (Phase 39 ran outside GSD plans)
 - Plans completed in v2.4: 47 (per-plan rows below)
 - Plans completed in v2.3: 34 (per-plan rows are in the v2.3 archive)
 - Plans completed in v2.2: 69 (per-plan rows are in the v2.2 archive)
@@ -196,9 +180,8 @@ None.
 - v2.4 Phase 31: the write log has no root identity today (fixed in Phase 34); until then a crash on one root must not be followed by a mount of another.
 - v2.4 Phase 32: the GC race protocol for a ref made from a raw hash (GC-02) is the only open design choice; a spike decides it. The registry checkpoint is O(refs) per commit; REG-06 and GC-03 measure the breakpoint (soft limit about 10,000 refs).
 - v2.4 Phases 31-34: `snapshot` is removed in Phase 31 and tags cannot be mounted before Phase 34, so there is no way to mount a past state in between. No store is in use (no backward compatibility).
-- v2.5 Phase 37: the pre-registration must be committed before the first measurement; a later change is a dated amendment. D3, D5, D6 and D8-D11 are still open and are settled there.
-- v2.5 Phase 40: the NVMe 2.0 spec facts (KV, Computational Programs, Subsystem Local Memory) came from a lossy text decode of the ratified PDFs; re-check them against the ratified texts before the ADR (DEC-02).
-- v2.5 Phase 43: S3-02 needs the conformance suite on the product traits, but the suite is born in the excluded lab and no requirement names the port; the ADR decides how and Phase 43 plans it.
+- NVMe backend milestone: the NVMe 2.0 spec facts (KV, Computational Programs, Subsystem Local Memory) came from a lossy text decode of the ratified PDFs; check them again against the ratified texts (DEC-02, moved from v2.5 by the owner on 2026-12-08).
+- v2.5 close: `PREREG.md` line 9 and line 268 (frozen text) need an amendment with a date from the owner.
 
 ### Roadmap Evolution
 
@@ -216,6 +199,11 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 | Category | Item | Status | Deferred At | Milestone |
 |----------|------|--------|-------------|-----------|
+| context_questions | 43/43-CONTEXT.md (1 question: the Phase 37 scripts `check-phase37.sh` and `run-all.sh`; deleted by PR #402) | 1 questions | 2026-12-09 | v2.5 |
+| deferred_items | 41/deferred-items.md: Phase 37 scripts that name deleted code (found by plan 41-13) | acknowledged | 2026-12-09 | v2.5 |
+| deferred_items | 41/deferred-items.md: Power-loss lab scripts read the FORMAT file (found by plan 41-16) | acknowledged | 2026-12-09 | v2.5 |
+| deferred_items | 41/deferred-items.md: Found by plan 41-29 (head and write log on the engine branch) | acknowledged | 2026-12-09 | v2.5 |
+| deferred_items | 43/deferred-items.md: Found in 43-05 (a truncated profile file can stop the coverage run) | acknowledged | 2026-12-09 | v2.5 |
 | phase_37 | BASE-01 baseline: 8 of 11 cells complete (chunk, index1m and index10m on macOS and Linux, boost-linux, crash-linux; PR #381); not complete: tests-linux, coverage-linux, tests-macos. No BASELINE.md (37-10 not run). Dropped by the owner 2026-12-08 with QUAL-02: the baseline is not run again (v2.5 audit) | dropped | 2026-12-09 | v2.5 |
 | phase_37 | BASE-03 / 37-09: PREREG.md frozen 2026-12-07 at d2eef508 (PREREG.freeze), after the quick prototype speed runs of 2026-12-03. The scored use is superseded by "design C now" (2026-12-03); the QUAL-02 use is gone with QUAL-02 (2026-12-08) | superseded in part | 2026-12-09 | v2.5 |
 | phase_38 | LAB-06 create race: CI run 47226519602 (2026-12-03, 252b4ade) green on VersityGW and RustFS, accepted by the owner 2026-12-08 and recorded in labs/storage-lab/LONG-TESTS.md. Lab 1 GiB tests and full-size runs: not run, superseded by ADR 0001 (v2.5 audit) | LAB-06 done; long runs superseded | 2026-12-09 | v2.5 |
@@ -247,11 +235,12 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-08T18:29:24.000Z
-Stopped at: Phase 42.1 complete; next is Phase 43 (Cleanup, docs and close-out)
+Last session: 2026-12-09
+Stopped at: v2.5 milestone archived; next is /gsd-new-milestone
 Resume file: None
 
 ## Operator Next Steps
 
 
-- Plan Phase 43 with /gsd-plan-phase 43 (Cleanup, docs and close-out)
+
+- Start the next milestone with /gsd-new-milestone

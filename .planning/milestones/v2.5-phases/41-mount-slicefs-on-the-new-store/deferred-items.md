@@ -41,6 +41,7 @@ are not changed here:
   to before Phase 43; the owner decides then what the baseline measures on the
   engine store. The old `index-bench` is in the history of `develop` before
   the merge of plan 41-13.
+  status: acknowledged
 
 ## Power-loss lab scripts read the FORMAT file (found by plan 41-16)
 
@@ -55,6 +56,7 @@ than this one line. It is not changed here:
 - `scripts/power-loss/README.md:36` says that `FORMAT` records the target.
 - `scripts/baseline/syncshim.c:50` names the file `FORMAT` in a table of
   file kinds for the baseline runs (they are deferred to before Phase 43).
+  status: acknowledged
 
 ## Found by plan 41-29 (head and write log on the engine branch)
 
@@ -80,3 +82,4 @@ than this one line. It is not changed here:
 - **A/B speed lines** (`commit_bench`, `small_file_bench` on `origin/develop`
   and on this branch) were not run for this PR; the owner marked them
   indicative only. Plan 41-27 measures the journal.
+  status: acknowledged

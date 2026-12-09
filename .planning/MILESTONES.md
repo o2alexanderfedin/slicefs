@@ -1,5 +1,47 @@
 # Milestones
 
+## v2.5 Storage backends (Archived: 2026-12-09)
+
+**Phases:** 8 (37, 38, 39, 40, 41, 42, 42.1, 43). Phases 41, 42, 42.1 and 43 have 56 plans with a SUMMARY (plan 41-05 was superseded and reverted). Phases 37 and 38 have 12 plans with a SUMMARY (plans 37-08 to 37-10 were not run). Phase 39 ran outside GSD plans; the `39-*.md` files are its record. Phase 40 has no folder; ADR 0001 is its output.
+**Requirements:** 33 of 40 met (30 complete; PROTO-03, PROTO-05 and DEC-03 in another form or with deviations that the owner accepted). Each of the other 7 has a dated owner decision (see Known Gaps).
+**Audit:** `.planning/milestones/v2.5-MILESTONE-AUDIT.md` (status tech_debt; integration 13/13, flows 7/7).
+**Git range:** `9fb077dd` (v2.4 close, PR #287) to the close commit; 839 commits (160 merges). `crates/`: 308 files changed (+54,894 / -49,732 lines). `labs/storage-lab/`: 240 new files (+59,391 lines). About 122,000 lines of Rust in `crates/`.
+**Release:** not tagged (the owner decides; tags only through `release.yml` on `main`).
+
+**Key accomplishments:**
+- The owner chose design C (ADR 0001, 2026-12-03) after three prototypes in `labs/storage-lab/`. Design C is a batch object engine over blobs, refs with compare-and-swap, and a log. The lab has a fault world, an NVMe 2.0 device mock, a conformance suite (28 properties now) and an S3 emulator lane on VersityGW and RustFS.
+- New product crates: `storage` (the traits and the local backend `SharedDir`), `storage-engine` (packs, index, branch heads, writer leases and the collector), `storage-s3` and `storage-cli`.
+- SliceFS runs on the engine (Phase 41). Store format 10. Pack data is in engine packs; the Idx, Run, Manifest and Trust files left the store. FORMAT is the create-once tag `sys/format`. The mount lock is the branch writer lease. The write log stays a local journal on each host. Each `MemIo` fault switch is kept or re-targeted (20 kept, 2 punch switches retired). Peak RSS is 327 MiB with 16 MiB chunks; a 10 GB store opens in 1.33 s; the crash runs pass 50 kill rounds and 50 stop rounds. A crashed machine remounts its own branch with no 15-minute wait (#313).
+- Reference S3 backend (Phase 42): an optional crate on `aws-sdk-s3` behind the feature `s3`. The default daemon has no S3, tokio or TLS crate. Uploads stream in parts with bounded memory; create and compare-and-swap use conditional writes; GC uses the engine collector protocol. Two machines use one bucket: one writes, the other reads.
+- Composition root (Phase 42.1, ADR 0002): one `Config` from flags, env and a TOML file; one `App`; one store-open factory (`StoreOpener::open_store`); no global select state. A public library crate `slicefs`; the CLI is a thin user of it.
+- Cleanup (Phase 43): `cas-local`, `BlockStore` and `DedupIndex` are deleted. The inventory gate in CI finds no `std::fs` storage call outside the local backend. `storage-backends.md`, `store-format.md`, `write-log.md` and `chunk-store.md` match the code. Coverage is 95.34% (floor 95.00%).
+
+**Closeout type:** override_closeout.
+**Known verification overrides:** 5 newly acknowledged, 24 carried forward from a prior close (see STATE.md Deferred Items).
+- Phases 37 to 40 have no VERIFICATION.md (owner decision). The v2.5 audit closes them with the evidence in `.planning/v2.5-reconcile-37-40.md` and the owner decisions of 2026-12-08. The GSD tool reads Phases 37 and 38 as `partial`, 39 as `empty` and 40 as `no_directory`. The archive step used `--force` because Phase 40 has no folder.
+- The GSD tool reads Phases 41, 42.1 and 43 as `stale`: later commits changed files that their reports cover. For Phase 43 these files are `scripts/baseline/check-phase37.sh` (deleted by PR #402) and `crates/slicefs-traits/Cargo.toml`. The reports say `passed` and were not run again. The results do not change.
+
+### Known Gaps
+
+- BASE-01 (baseline of the unmodified code): dropped (owner, 2026-12-08). 8 of 11 cells stay as a record.
+- BASE-03 (rule frozen before the first prototype measurement): done in part. `PREREG.md` was frozen on 2026-12-07 at `d2eef508`, after the quick speed runs of 2026-12-03. The rest is superseded by ADR 0001.
+- PROTO-01 and PROTO-02 (prototypes A and B pass the suite on three backends): superseded in part by ADR 0001. A and B pass on the fault world and on a real directory, and 4 of 18 S3 properties.
+- DEC-01 (scores of 3 designs on 3 backends with the frozen rule): superseded by ADR 0001. No score was computed.
+- DEC-02 (check the NVMe 2.0 facts again): moved to the NVMe backend milestone (owner, 2026-12-08).
+- QUAL-02 (no bench loss against the baseline): dropped (owner, 2026-12-08).
+
+### Tech debt carried forward
+
+- Issues #398 (stale lines outside the four QUAL-05 pages), #388 (in-process crash suite with a virtual clock), #389 (GC policy as an `App` service), #390 (virtual time in tests), #332 (timing tests fail on busy CI runners), #356 (a read-only mount of an `ro_compat` store writes no lease), #325 (fork or adopt can lose packs in a narrow collector race).
+- Issue #313: the fix is in and proven (41-VERIFICATION, truth 13). The issue can be closed.
+- PR #401 (open): a build cache and a nightly run for the coverage job of `safety.yml` (9 min 35 s of a 10-minute limit).
+- S3-02 "on `main`": the first push run of `storage-s3.yml` on `main` comes with the next release merge. Add its run id to `42-VERIFICATION.md`.
+- Phase 41 warnings: follow-view holds renew every `renew`, not `renew_every` (no issue yet); the scrub warning "immortal" and the doc comment of `saturated_refcount_count` are false; `41-REVIEW.md` IN-04 and IN-06.
+- `PREREG.md` line 9 and line 268 are frozen text and need an amendment with a date from the owner. Line 9 says that no prototype speed was measured; line 268 names the deleted `scripts/baseline/run-all.sh`.
+- Records: a truncated profile file of a killed test child can stop a coverage run (Phase 43); gaps in the SUMMARY frontmatter. The full list is in the audit.
+
+---
+
 ## v2.4 Commits and refs (Shipped: 2026-12-02)
 
 **Phases completed:** 6 phases, 47 plans, 2 tasks

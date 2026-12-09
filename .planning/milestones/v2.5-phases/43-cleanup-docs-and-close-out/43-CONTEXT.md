@@ -1,3 +1,10 @@
+---
+audit_acknowledged:
+  milestone: v2.5
+  at: 2026-12-09
+  questions_digest: debb9c2ca4edc6c8d76f0cbeffd0e0ce1481af210ea1ef8035f68e5abc1cc544
+---
+
 # Phase 43: Cleanup, docs and close-out - Context
 
 **Gathered:** 2026-12-08
