@@ -13,7 +13,7 @@ API). This page tells:
 | Crate | What it has |
 |---|---|
 | `storage` | the traits, the directory backend and the memory backends |
-| `storage-s3` | the S3 backend |
+| `storage-s3` | the S3 backend, on `aws-sdk-s3` |
 | `storage-engine` | the engine: tags, branches, leases, readers, the collector |
 | `storage-cli` | the tool `slicefs-store` |
 | `slicefs` | the trait `Backend` of the composition root, `DirBackend` and `S3Backend` |
@@ -132,21 +132,23 @@ The memory backends are for tests.
 ### S3
 
 `S3Store` (`storage-s3`) implements `SharedPacks`, `Values`, `Packs` and
-`Roots`. Packs and values are objects. The journal and the scratch files stay
-on the host (D1, D2: the owner decisions that keep the write log on each host).
+`Roots`. It uses `aws-sdk-s3`, the SDK (software development kit) of AWS
+(Amazon Web Services) for Rust. Packs and values are objects. The journal and
+the scratch files stay on the host (D1, D2: the owner decisions that keep the
+write log on each host).
 
 - Writes are conditional. A pack of the engine is one request with
   `If-None-Match: *`. A swap of a value has `If-None-Match: *` for a create and
   `If-Match` for a change. A remove of a value with its version has `If-Match`.
-- The SDK (software development kit) does not retry. The backend retries,
-  because only the backend can tell if an earlier try was successful.
+- The SDK does not retry. The backend retries, because only the backend can
+  tell if an earlier try was successful.
 - Each write has a mark that no other write has. When an answer does not tell
   what occurred, the backend reads the object and looks for its mark.
-- The async runtime is private. Do not call the backend from a worker thread of
-  an async runtime.
-- Plain HTTP is only for this host, or when the caller asks for it
-  (`allow_http`).
-- The login is the standard login chain of the SDK: variables, profiles, SSO
+- The `tokio` runtime of the backend is private. Do not call the backend from
+  a `tokio` worker thread.
+- The TLS (Transport Layer Security) library is `rustls`. Plain HTTP is only
+  for this host, or when the caller asks for it (`allow_http`).
+- The login is the standard login chain of AWS: variables, profiles, SSO
   (single sign-on), web identity, containers and instances. No error text
   contains the login.
 
@@ -253,8 +255,8 @@ lease is gone, is ended, or saw the round. Then it deletes the doomed packs. See
 - `crates/storage/tests/bounded_memory.rs` writes a large pack and checks the
   memory of the process.
 - `scripts/storage-s3/emulator.sh test` runs the tests on two S3 servers in
-  Docker. `.github/workflows/storage-s3.yml` does this on a push to `main` and
-  by hand.
+  Docker: VersityGW 1.11.0 and RustFS 1.0.7. `.github/workflows/storage-s3.yml`
+  does this on a push to `main` and by hand.
 - `storage-engine` has a store that plays faults from a seed. See
   [storage-many-writers.md](storage-many-writers.md#tests).
 

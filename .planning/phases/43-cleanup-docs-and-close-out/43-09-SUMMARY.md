@@ -285,13 +285,20 @@ Interim: Tasks 1 and 2 are done. Task 3 (the close-out gates and the follow-up i
 | 256 | docs/design/storage-backends.md | the NVMe facts were not checked again (DEC-02) | docs/design/adr/0001-storage-design-c.md:31 | checked again (DEC-02). |
 | 257 | docs/design/storage-backends.md | no local copy of the index: each open makes it again from the pack tables | crates/storage-engine/src/index.rs:3 | pack tables at each open, so nothing of it must survive. |
 | 258 | docs/design/storage-backends.md | a store has one hash: BLAKE3-256 or SHA-256 | crates/chunk-store/src/lib.rs:3 | hash (BLAKE3-256 or SHA-256) |
-| 259 | docs/design/storage-backends.md | one hash for all its life | crates/slicefs/src/content.rs:275 | One store has one hash for all its life |
-| 260 | docs/design/storage-backends.md | slicefs rehash makes a copy with another hash | crates/slicefs/src/content.rs:276 | `slicefs rehash` makes a copy with another |
+| 259 | docs/design/storage-backends.md | one hash for all its life | crates/slicefs/src/content.rs:271 | One store has one hash for all its life |
+| 260 | docs/design/storage-backends.md | slicefs rehash makes a copy with another hash | crates/slicefs/src/content.rs:272 | `slicefs rehash` makes a copy with another |
 | 261 | docs/design/storage-backends.md | the engine has one hash for the store | crates/storage-engine/src/store.rs:165 | The one hash of this store |
 | 265 | docs/design/storage-backends.md | N2 and N4 are hard gates of the design | .planning/REQUIREMENTS.md:12 | Hard gates: no local bench loss |
 | 266 | docs/design/storage-backends.md | FastCDC is the chunk algorithm of SliceFS | crates/object-core/src/lib.rs:75 | A FastCDC v2020 profile: the min, average and max chunk size in bytes. |
 | 267 | docs/design/storage-backends.md | a store at a URL needs a local folder: --local-dir, or local_dir of the configuration | crates/slicefs/src/app.rs:117 | local.or(self.inner.config.host.local_dir.as_deref()) |
 | 268 | docs/design/storage-backends.md | the check of the local folder of a URL store | crates/slicefs/src/opener.rs:53 | self.local(mode.local.as_deref()).is_none() |
+| 269 | docs/design/storage-backends.md | storage-s3 is on aws-sdk-s3 | crates/storage-s3/Cargo.toml:10 | aws-sdk-s3 = { version = "=1.163.0" |
+| 270 | docs/design/storage-backends.md | the tokio runtime is private; do not call it from a tokio worker | crates/storage-s3/src/lib.rs:3 | The tokio runtime is private. Never call this from a tokio worker. |
+| 271 | docs/design/storage-backends.md | the TLS library is rustls | crates/storage-s3/src/lib.rs:10 | TLS is rustls. |
+| 272 | docs/design/storage-backends.md | the login is the standard chain of AWS | crates/storage-s3/src/lib.rs:12 | The login is the standard chain of AWS |
+| 273 | docs/design/storage-backends.md | the two S3 servers are VersityGW 1.11.0 and RustFS 1.0.7 | scripts/storage-s3/emulator.sh:19 | VersityGW 1.11.0 and RustFS 1.0.7 |
+| 274 | docs/design/storage-backends.md | rustls is a dependency of storage-s3 | crates/storage-s3/Cargo.toml:13 | rustls = { version = "0.23" |
+| 275 | docs/design/storage-backends.md | tokio is a dependency of storage-s3 | crates/storage-s3/Cargo.toml:17 | tokio = { version = "1" |
 | 262 | docs/design/adr/0001-storage-design-c.md | the mount runs on the engine: every call site of SliceFS uses ChunkStore, a front over the engine | crates/chunk-store/src/lib.rs:2 | front over the storage engine |
 | 263 | docs/design/adr/0001-storage-design-c.md | with the directory backend | crates/slicefs/src/backend.rs:47 | pub struct DirBackend; |
 | 264 | docs/design/adr/0001-storage-design-c.md | with the S3 backend | crates/slicefs/src/backend/s3.rs:32 | pub struct S3Backend { |
@@ -307,6 +314,7 @@ The page went through the af:plain skill in two passes.
 
 - First pass, four calls, one for each part: (1) the title to "The guarantees", (2) "The backends", (3) "How SliceFS selects a backend" to "Tests", (4) "NVMe 2.0" to the end. Calls 1 and 2 had the full text of their part (call 2 had a placeholder for the fenced JSON block, which does not change). Calls 3 and 4 had only a pointer to the part in the tree, not the text.
 - Second pass, two calls with the full text inline: part 3 (after the fixes of the `--local-dir` sentence and the collector sentence), and part 4 together with the changed Status line of ADR 0001.
+- Third pass (after the rebase onto `9f466eb8`), one call with the full text of the changed lines: the crate table row of `storage-s3`, the first paragraph and three bullets of the S3 part, and the test bullet with the two S3 servers. DRAFT3 is the page before these edits; `same-facts` gives `ok` against it.
 
 The STE edits of each call are in the page and in the ADR. The drafts are in the scratch folder and are not committed: DRAFT is the page after the last fact fix and before the first pass; DRAFT2 is the page before the second pass. `same-facts` gives `ok` for DRAFT and DRAFT2 against the page, and for the ADR draft against the ADR.
 
@@ -316,7 +324,7 @@ At the end of Task 2 (base `5987cc35`):
 
 ```
 $ python3 -I scripts/docs-check.py facts .planning/phases/43-cleanup-docs-and-close-out/43-09-SUMMARY.md docs/design/storage-backends.md docs/design/adr/0001-storage-design-c.md
-docs/design/storage-backends.md: 265 fact rows
+docs/design/storage-backends.md: 272 fact rows
 docs/design/adr/0001-storage-design-c.md: 3 fact rows
 facts: ok                                   (exit 0)
 $ python3 -I scripts/docs-check.py same-facts DRAFT docs/design/storage-backends.md
@@ -342,16 +350,14 @@ inbound: ok                                 (exit 0)
 5. **[Rule 1 - Bug] The old page described the one-writer contract as the product path.** At the base the engine uses `SharedPacks` and `Values` for the store, and `Journal` and `Scratch` on the host; it does not use `Packs`, `Roots`, `RetireList` or `open_writer`. The new page says this. The directory backend of the engine is `SharedDir` (`.part`, then `.new`, then the final name), not the hard link of `LocalPacks`. The memory backend of the engine is `MemShared`, which keeps whole packs in RAM. `SharedPacks` and `Values` are durable when the call gives Ok, not after `barrier`.
 6. **[Rule 1 - Bug] The lifecycle rule is scoped.** The engine sends each pack to S3 in one request (`crates/storage-s3/src/shared.rs:90`); only the one-writer `Packs` makes a multipart upload. The section stays, because `crates/storage-s3/src/lib.rs:601` points to it.
 7. **Lines with no source cut.** the line that no test ran against the public S3 service, "7 days is a good value" (now: "The example has 7 days"), and "Parts of one pack go up one after the other". No line of the tree gives them.
-8. **No names of outside servers or companies in the page.** The two S3 servers of `emulator.sh` are "two S3 servers in Docker". The old page also named the S3 SDK crate, the async runtime crate and the TLS library ("TLS is rustls"). The new page says "the SDK" and "the async runtime", and the TLS line is cut. This reading is stricter than `chunk-store.md`, which names the `sha2` crate. The owner can decide to put the crate names back.
+8. **Outside names: put back on the coordinator's correction.** The first version of the page cut the names of the two S3 servers, `aws-sdk-s3`, `tokio`, `rustls` and AWS. The coordinator said that the rule covers only the owner's work-side projects, not open-source dependencies or public S3 servers. The names are back where the code gives them (rows 269 to 275), and the changed lines went through af:plain.
 9. **Two facts fixed after the first af:plain pass.** "A store at a URL needs `--local-dir`" now also names `local_dir` of the configuration (`crates/slicefs/src/app.rs:117`). The collector sentence now says "is gone, is ended, or saw the round" (`docs/design/storage-many-writers.md:303`). Rows 265 to 268 are new (hard gates N2 and N4, FastCDC, the local folder).
 
-## Follow-up candidates (for the issue of Task 3)
+## Follow-up issue
 
-Task 3 risk: rows 38, 39 and 58 cite `crates/storage/src/lib.rs:5-11`, and row 196 cites `crates/storage-s3/tests/emulator.rs:1`. The PR for the stale code comments can change or move these lines, so `facts` must run again after the rebase.
+#398: "docs: stale lines outside the store-format, write-log, chunk-store and backends pages" (labels `enhancement`, `documentation`). Each line in it was checked on `develop` at `9f466eb8`. `docs/user/limits.md` has no registry or checkpoint line; the lines of the registry checkpoint are in `docs/design/limits.md`, and the issue names that file.
 
-Stale lines found in this plan that are outside the pages that it may edit:
-- `crates/storage-s3/tests/emulator.rs:1` names `scripts/s3-emulator.sh`; the script is `scripts/storage-s3/emulator.sh`.
-- `crates/storage/src/lib.rs:1` says "four small traits and two backends"; the crate also has `SharedPacks`, `Values` and the memory backends.
+After the rebase onto `9f466eb8`, rows 259 and 260 moved from `crates/slicefs/src/content.rs:275-276` to `:271-272`. Rows 38, 39, 58 and 196 still hold their tokens.
 
 ## Close-out
 
