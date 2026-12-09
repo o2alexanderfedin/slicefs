@@ -48,7 +48,7 @@ pub fn require_store(app: &impl StoreOpener, store: &Path) -> Result<(), String>
     }
     // An old store has a FORMAT file: it is a store, and the header check says
     // that this SliceFS does not read it.
-    if ["pack", "name", "branch"].iter().any(|d| store.join(d).is_dir()) || store.join(FORMAT_FILE).is_file() {
+    if crate::backend::dir::looks_like_store(store) {
         return Ok(());
     }
     Err(format!("store not found at {}: no pack/, name/ or branch/ directory", store.display()))

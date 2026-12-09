@@ -1,6 +1,86 @@
-//! The free space of the disk that holds a store directory: [`space`].
+//! The steps of a store command that only a directory store has: the free
+//! space of its disk ([`space`]), the probes of its directories, the line of
+//! the `FORMAT` file of an older store, the checks of a new target directory
+//! and the compare of two paths. These are free functions of the directory
+//! backend, not methods of a backend trait: a command calls them only for a
+//! store that is a directory, and a URL store does its own step.
 
+use std::io::Read;
 use std::path::Path;
+
+use crate::header::FORMAT_FILE;
+
+/// The directories that the engine makes when it opens a directory store, and
+/// `local` for its scratch space.
+pub const STORE_DIRS: [&str; 8] = ["pack", "name", "lease", "gc", "branch", "moved", "temp", "local"];
+
+/// The first line of the `FORMAT` file in `dir` (the header of an older
+/// SliceFS), from at most 256 bytes of the file. `None` when the file is not
+/// there. Another read error is an error. For the refusal of an older store
+/// (`header::read` and the create of a header).
+pub fn old_format_line(dir: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let f = match std::fs::File::open(dir.join(FORMAT_FILE)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    f.take(256).read_to_end(&mut bytes)?;
+    let end = bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len());
+    bytes.truncate(end);
+    Ok(Some(bytes))
+}
+
+/// True when `dir` has the directory `name/` of the engine: it can hold a
+/// header. A header read of any other directory opens nothing, so it makes
+/// nothing there (`header::read`, `header::rehash_done`).
+pub fn has_names(dir: &Path) -> bool {
+    dir.join("name").is_dir()
+}
+
+/// True when `dir` has the directory `name/` or `branch/`: it can hold a tag
+/// or a branch. With neither, `header::has_data` opens nothing.
+pub fn has_name_or_branch(dir: &Path) -> bool {
+    ["name", "branch"].iter().any(|d| dir.join(d).is_dir())
+}
+
+/// True when `dir` looks like a store: it has `pack/`, `name/` or `branch/`,
+/// or the `FORMAT` file of an older store (the header check then refuses
+/// it). For `content::require_store`, before gc, rehash, stats and scrub.
+pub fn looks_like_store(dir: &Path) -> bool {
+    ["pack", "name", "branch"].iter().any(|d| dir.join(d).is_dir()) || dir.join(FORMAT_FILE).is_file()
+}
+
+/// True when each entry of `dir` is one of the [`STORE_DIRS`] and a
+/// directory. A missing `dir` is an error. For `header::only_engine_leftovers`
+/// (a rehash target that a crash left).
+pub fn only_store_dirs(dir: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || !STORE_DIRS.iter().any(|d| entry.file_name() == *d) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// True when `dir` is not there or has no entry. For the target of a rehash:
+/// such a directory is a new store.
+pub fn missing_or_empty(dir: &Path) -> std::io::Result<bool> {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => Ok(entries.next().is_none()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// True when the paths `a` and `b` are one directory: both resolve to a real
+/// path (with the symlinks and `..` resolved), and the two are equal. A path
+/// that is not there is never the same. For the check of rehash that the
+/// target is not the source.
+pub fn same_place(a: &Path, b: &Path) -> bool {
+    std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
+}
 
 /// The space of the disk that holds `path`: `statvfs`, and `statfs(2)` when
 /// `statvfs` gives no block count (exFAT on macOS).

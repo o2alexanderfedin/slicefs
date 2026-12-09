@@ -179,7 +179,11 @@ fn data_and_no_header_is_refused_at_every_open_point() {
     all.extend(read_commands(dir.path()));
     all.push(("mount", mount(&store, &StartArgs::default())));
     assert_refused(&all, &["sys/format is missing"]);
-    assert_eq!(tree(&store), before, "no header is written");
+    // The check of the data opens the store (it has a branch), and the open
+    // makes the empty engine directory name/ again. Nothing is in it.
+    let mut after = tree(&store);
+    assert_eq!(after.remove("name/").as_deref(), Some(""), "only the empty name/ is new");
+    assert_eq!(after, before, "no header is written");
 }
 
 /// Put a `FORMAT` file of the number `n` into the store `store`: the header of
