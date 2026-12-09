@@ -673,8 +673,9 @@ place of one list object per directory. The longest key is 263 bytes, below
 `MAX_KEY` (1,024). Refcounts are a prolly map like the others.
 
 The rules were fixed before the run, and the run did not change them. Rows:
-two real source trees, and synthetic trees of 1,000,000 and 10,000,000
-files; 10 commits per row, one process per row, on disk-backed storage.
+one real source (two versions of a public source tree), and synthetic
+trees of 1,000,000 and 10,000,000 files; 10 commits per row, one process
+per row, on disk-backed storage.
 Layout b and c were measured against a at the base config (L 4,096,
 `NODE_MAX` 16,384):
 
@@ -840,7 +841,7 @@ differ by 100 nodes, so the smaller `NODE_MAX` wins: 16,384. The price is
 about 68% more bytes and about 64% more CPU for a small commit; the gain is
 half the nodes.
 
-`NODE_MIN` is the value of the base config. `MAX_ENTRY`, `MAX_KEY` and the
+All three configs use the same `NODE_MIN`. `MAX_ENTRY`, `MAX_KEY` and the
 forced cut at `NODE_MAX - MAX_ENTRY` are SliceFS limits: SliceFS never lets a
 node pass `NODE_MAX`. A key with a name suffix (263 bytes) fits under
 `MAX_KEY`, and an internal entry of the longest key is below `MAX_ENTRY`.
