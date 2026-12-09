@@ -1,10 +1,41 @@
 ---
 phase: 43-cleanup-docs-and-close-out
 plan: 08
-status: in-progress
+subsystem: docs
+tags: [docs, store-format, af-plain, QUAL-05]
+requires: [43-05, 43-06]
+provides: [store-format.md as built at format 10]
+affects: [docs/design/store-format.md, docs/design/limits.md, docs/design/metadata-maps.md]
+tech-stack:
+  added: []
+  patterns: [fact rows checked by scripts/docs-check.py]
+key-files:
+  created: [.planning/phases/43-cleanup-docs-and-close-out/43-08-SUMMARY.md]
+  modified: [docs/design/store-format.md, docs/design/limits.md, docs/design/metadata-maps.md]
+decisions:
+  - "Headings are named by what they hold: Header object, Metadata maps, Commits and refs"
+  - "Header samples are real objects read from packs of stores made by slicefs seed"
+metrics:
+  duration: about 80 min
+  completed: 2026-12-09
+status: complete
+actuals:
+  tokens: 31710
+  tasks: 3
+  commits: 3
+plan_head_before: 5987cc3542e83081c3bdb69a661a5a2874186df8
+plan_head_after: 8c19cbf4377a1714ba96ffb936423388f9a0e916
 ---
 
 # Phase 43 Plan 08: store-format.md matches the code Summary
+
+`docs/design/store-format.md` now describes store format 10 as built: the
+header is one `K_FORMAT` object under the create-once tag `sys/format`, with
+the incompat flags `refs` and `engine`. The page gives the grammar, the flags,
+the read-only mode, the store lock, the request spool, the messages of
+`header.rs`, real `stats` output, the metadata maps, the commit object and
+the format policy. 436 fact rows tie each statement to a code line at the
+execution base `642ea89a`.
 
 ## Fact check
 
@@ -453,3 +484,92 @@ Each row is a statement of a page and the line of the code at the execution base
 
 | file | kind | af:plain | same-facts |
 |---|---|---|---|
+| docs/design/store-format.md | rewritten | yes | ok |
+| docs/design/limits.md | paragraph | yes | ok |
+| docs/design/metadata-maps.md | paragraph | yes | ok |
+
+The draft of the page was kept in the scratch folder before the af:plain
+pass. `same-facts DRAFT docs/design/store-format.md` gave `same-facts: ok`.
+The pass removed the -ing forms and the perfect tenses, and rewrapped long
+lines. The lines in `limits.md` and `metadata-maps.md` only change the
+heading name, so the text was already plain.
+
+## Cut sections
+
+- "Registry entry", "Registry checkpoint", "RootUpdate record": the code has
+  no root registry and no RootUpdate record now. Refs are engine names.
+- "Ref files in the store" (the `roots/` part, `mount.lock`, the ref record
+  bytes): refs are engine branches and tags with a note; `refs.md` gives them.
+- "This build and the prolly maps" (the text about flat maps beside the
+  trees): replaced by "The maps in this build", as built.
+- The old pack index and segment formats: the engine owns packs; there is no
+  segment file.
+- The power-loss paragraph: it described the old `FORMAT` file and the
+  in-place rehash of format 9.
+- The comparison with another file system in the scale section: no fact of
+  this build depends on it.
+- The heading suffixes "(phase 41)" and "(store format 9)": the store is
+  format 10.
+
+## Checks
+
+At HEAD of the branch (before the SUMMARY commit):
+
+```
+$ python3 -I scripts/docs-check.py facts .planning/phases/43-cleanup-docs-and-close-out/43-08-SUMMARY.md docs/design/store-format.md
+docs/design/store-format.md: 436 fact rows
+facts: ok                                     (exit 0)
+$ python3 -I scripts/docs-check.py pages docs/design/store-format.md
+pages: ok                                     (exit 0)
+$ python3 -I scripts/docs-check.py inbound docs/design/store-format.md
+inbound: ok                                   (exit 0)
+$ python3 -I scripts/docs-check.py same-facts DRAFT docs/design/store-format.md
+same-facts: ok                                (exit 0)
+$ python3 -I scripts/docs-check.py stale docs/design/store-format.md
+docs/design/store-format.md: 974 lines of text stale or later terms: 0
+```
+
+Acceptance greps: stale terms before "Metadata maps" 0; `K_FORMAT` 1;
+`slicefs-store 10` 6; the removed headings 0; `SFMF`/`SFRN` 0;
+"Metadata maps (store format 9)" in `limits.md` and `metadata-maps.md` 0.
+No `.rs` file changed.
+
+`pages` of `limits.md` and `metadata-maps.md` still fails on their other
+lines (registry, checkpoint). The plan says these lines are out of scope
+(plan 43-09 lists them); `inbound` is the gate, and it passes.
+
+## Deviations from Plan
+
+1. **Rebase.** `develop` moved to `5987cc35` (43-07 merged) during the work.
+   The branch was rebased onto it. The commit count is measured from
+   `5987cc35`; the execution base of the fact rows stays `642ea89a` (the
+   cited code did not change between the two).
+2. **Header samples.** No command prints the header text: it is a
+   zstd-compressed object in a pack. A scratch tool (outside the repository)
+   read the object of real stores made by `slicefs seed`. The node ID and the
+   salt in the samples are sample values.
+3. **Cut text.** The power-loss paragraph is cut: `scripts/power-loss/README.md`
+   still describes the old `FORMAT` file and in-place rehash. That README is
+   not part of this plan; plan 43-09 can list it.
+4. **Measurement history.** The decision tables keep the numbers of the runs,
+   but name the base config and "two real source trees" in place of the old
+   names of the test inputs.
+5. **Messages.** M8, M13, M14, M15 and M17 are gone from `header.rs`. M12 and
+   M21 to M30 are new. M20 is now "the store exists". `seed --hash` on a
+   store that exists gets M20, not M22.
+6. **Task commits.** Task 3 has one commit for the af:plain pass and one for
+   this SUMMARY.
+7. **Workflow steps the user rules override.** No merge, no CI re-run, no
+   write to STATE.md, ROADMAP.md or REQUIREMENTS.md. The branch name is
+   `docs/43-08-store-format` (the user rule), not an `agent-*` name.
+8. **Long lines.** Line 505 of the page is one code span (a message text); it
+   stays one line.
+
+## Known Stubs
+
+None.
+
+## Self-Check: PASSED
+
+- Files: `docs/design/store-format.md`, `docs/design/limits.md`, `docs/design/metadata-maps.md` and this SUMMARY exist.
+- Commits on the branch: `3d3b64a7`, `4c8b1b69`, `8c19cbf4` (and the commit of this SUMMARY).
