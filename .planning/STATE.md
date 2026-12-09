@@ -1,19 +1,16 @@
 ---
 gsd_state_version: "1.0"
-milestone: v2.5
-milestone_name: Storage backends
-status: Awaiting next milestone
-stopped_at: v2.5 milestone archived (override_closeout); next is /gsd-new-milestone
-last_updated: "2026-12-09T08:13:25.311Z"
+milestone: v2.6
+milestone_name: Correctness, test quality and release publishing
+status: planning
+last_updated: "2026-12-09T17:39:15.851Z"
 last_activity: 2026-12-09
-last_activity_desc: Milestone v2.5 completed and archived
-state_head: f82c15d339f8aca248322289a2a74eb382521482
 progress:
-  total_phases: 8
-  completed_phases: 8
-  total_plans: 72
-  completed_plans: 69
-  percent: 100
+  total_phases: 0
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
 ---
 
 # Project State
@@ -27,10 +24,11 @@ See: .planning/PROJECT.md (updated 2026-12-09)
 
 ## Current Position
 
-Phase: Milestone v2.5 complete
+Phase: Not started (defining requirements)
 Plan: —
-Status: Awaiting next milestone
-Last activity: 2026-12-09 — Milestone v2.5 completed and archived (override_closeout; not tagged). Archive: `.planning/milestones/v2.5-ROADMAP.md`, `v2.5-REQUIREMENTS.md`, `v2.5-MILESTONE-AUDIT.md`, `v2.5-phases/`. Tech debt to carry forward: see the v2.5 entry of MILESTONES.md.
+Status: Defining requirements
+Last activity: 2026-12-09 — Milestone v2.6 started
+
 
 ## Performance Metrics
 

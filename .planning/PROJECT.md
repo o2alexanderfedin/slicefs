@@ -21,15 +21,27 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - Workspace line coverage 95.34% (CI floor 95.00%).
 - Design docs: `docs/design/storage-backends.md` (with the NVMe 2.0 path), `store-format.md`, `write-log.md`, `chunk-store.md`, `registry.md`, ADR 0001 and ADR 0002. User docs: `docs/user/roots.md`, `limits.md`, `scrub.md`, `upgrade.md`.
 
-## Next Milestone Goals
+## Current Milestone: v2.6 Correctness, test quality and release publishing
 
-- Not defined yet (`/gsd-new-milestone`).
-- Open from v2.5 (see the v2.5 entry of `.planning/MILESTONES.md`): issues #398, #388, #389, #390, #332, #356, #325; issue #313 can be closed; PR #401 (coverage job speed); the S3-02 run on `main` after the next release; the Phase 41 warnings; an owner-dated amendment of `PREREG.md` line 9 and line 268.
-- Future requirements from v2.5: the NVMe 2.0 backend with a check of the NVMe facts (DEC-02), a remote write log, an S3 read cache, several mounts of one store (#92) and GC by more than one process on S3, runs against real S3 services in CI.
-- Carried forward: the control channel (#87), release publishing (#178, #179-#195), refcount removal (#165), the store migration script (#155, deferred until users need it), the v2.2 audit warnings G1-G3, the Phase 19-21.2 deferred items (see STATE.md), the #170 check on a slow Linux disk, idle-merge control (#141), index layout (#110), GC tuning (#121), adaptive control (#152).
+**Goal:** Fix every open correctness issue and the test-quality issues, move the GC policy into the composition root, add the remote object-store layout (#281), and publish a real release from `main` at the end.
+
+**Target work (in this order):**
+- Engine correctness: #325 (fork or adopt can lose packs in a collector race; data loss, first), #356 (a read-only mount of an `ro_compat` store writes no lease), #174 (the worker pool can block its only worker), #313 (verify the Phase 41 fix and close).
+- Test and CI quality: #390 (virtual time in tests), #388 (in-process crash suite with a virtual clock; `crash.yml` moves to develop), #332 (timing tests fail on busy CI runners).
+- Architecture: #389 (GC policy as an `App` service; only the engine deletes), #227 (chunk index keeps run filters and fences in RAM), #281 (remote object-store backend: pack small files, one metadata object per snapshot, name at commit), #230 (sharding: an investigation with a written decision, no code required).
+- Release publishing: #178 with #179-#195 (binaries, checksums, SBOM, provenance, `cargo audit`, draft-then-publish flow, packages, Homebrew tap, Docker image). Product-readiness #162 and #163 are duplicates of #179-#181 and #192.
+- Docs: #398 (stale lines outside the four pages that v2.5 checked).
+
+**Key context:**
+- Research only where an issue needs it, in the plan step of its phase (owner, 2026-12-09).
+- The milestone ends with a real tagged release from `main` through `release.yml` (owner, 2026-12-09). No tag before that.
+- Gates do not change: merge on green `gh pr checks`; crash gate for lease, GC, journal, commit, shutdown, store-wiring and mount changes.
+- Other open items from v2.5 (Phase 41 warnings, the `PREREG.md` amendment, S3-02 run on `main`) stay in MILESTONES.md; the S3-02 run comes with the release merge.
 
 <details>
 <summary>Earlier milestone goals (archived)</summary>
+
+**After v2.5 (2026-12-09):** future requirements from v2.5 that are not in v2.6: the NVMe 2.0 backend with a check of the NVMe facts (DEC-02), a remote write log, an S3 read cache, several mounts of one store (#92), GC by more than one process on S3, runs against real S3 services in CI. Carried forward: the control channel (#87), refcount removal (#165), the store migration script (#155), the v2.2 audit warnings G1-G3, the Phase 19-21.2 deferred items, the #170 check on a slow Linux disk, #141, #110, #121, #152.
 
 **v2.2:** Handle FUSE requests on more than one thread with fine-grained locks, add `slicefs rehash`, and measure two store-format options (prolly trees, larger FastCDC profiles) before any default changes.
 
@@ -117,6 +129,7 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 
 ### Active
 
+- [ ] v2.6: no known data-loss race; leases correct on read-only mounts; tests on virtual time; GC policy in `App`; remote object-store layout; a published release (see Current Milestone)
 - [ ] Migration path between store formats (#155) — deferred until users need it
 
 ### Out of Scope
@@ -205,4 +218,4 @@ This document evolves at phase transitions and milestone boundaries.
 
 ---
 
-*Last updated: 2026-12-09 after the v2.5 milestone*
+*Last updated: 2026-12-09 at the start of milestone v2.6*
