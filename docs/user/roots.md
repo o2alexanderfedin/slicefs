@@ -285,7 +285,7 @@ Run the collector with `slicefs gc <store> [--grace SECS] [--name-grace SECS] [-
 Each round prints one line:
 
 ```
-gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 2; damaged 0; missing 0
+gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 2; damaged 0; missing 0; skipped 0
 ```
 
 | Field | What it is |
@@ -296,6 +296,7 @@ gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 2; damaged 0;
 | `names freed` | The deleted names that can be used again. |
 | `damaged` | The packs that do not read. |
 | `missing` | The live objects that no pack has. |
+| `skipped` | 1 when a name was made or changed while the round read the names. The round then deleted no pack. The next round tries again. |
 
 - `--grace SECS` is the time between the choice of a pack and its delete. The default is 0.
 - `--name-grace SECS` is the time that a deleted name stays taken, on the clock of the process. The default is 24 hours. A new process starts the count again. So a run of `slicefs gc` frees a name only in one of two cases. The process runs for that time (use `--for SECS`). Or you give a smaller value.
