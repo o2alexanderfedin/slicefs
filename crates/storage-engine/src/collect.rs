@@ -3,7 +3,7 @@
 
 use crate::error::{Error, Result, corrupt};
 use crate::index::Index;
-use crate::pack::{ENTRY, ID, Loc, TAIL, check, u32_at};
+use crate::pack::{ENTRY, ID, Loc, TAIL, check, object_id, u32_at};
 use crate::record::{
     Branch, Commit, Gc, Lease, TOMBSTONE, Tag, Tomb, moved_from_bytes, moved_to_bytes,
 };
@@ -67,6 +67,43 @@ pub struct Collected {
     pub damaged: u64,
     /// Live objects that no pack has.
     pub missing: u64,
+    /// Rounds that doomed nothing because a live name was added or changed
+    /// during step 8 (#325). The next round tries again.
+    pub skipped: u64,
+}
+
+/// What the live names are, in a size that does not grow with their count:
+/// the number of the names and the wrapping sum of a 128-bit hash of each. The
+/// order of the names does not matter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NamesDigest {
+    count: u64,
+    sum: u128,
+}
+
+impl NamesDigest {
+    /// Adds one live name. `head` is the commit that the name has now: a tag
+    /// always has one, a branch can have none. The record of a branch is not
+    /// used: it has the lease of its writer, and each renewal changes it.
+    fn fold(&mut self, space: Space, key: &str, head: Option<&Commit>) {
+        let mut b = Vec::with_capacity(key.len() + 64);
+        b.push(u8::from(space == Space::Branch));
+        b.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        b.extend_from_slice(key.as_bytes());
+        match head {
+            Some(c) => {
+                b.push(1);
+                b.extend_from_slice(&c.mark.to_le_bytes());
+                b.extend_from_slice(&c.number.to_le_bytes());
+                b.extend_from_slice(&c.root.0);
+            }
+            None => b.push(0),
+        }
+        let id = object_id(&b);
+        let h = u128::from_le_bytes(id.0[1..17].try_into().expect("16 bytes"));
+        self.count += 1;
+        self.sum = self.sum.wrapping_add(h);
+    }
 }
 
 /// An id and the kind of its object.
@@ -303,7 +340,7 @@ impl Collector<'_> {
         let mut named = HashSet::new();
         let mut late = BTreeSet::new();
         let mut seeds = self.seeds()?;
-        self.roots(None, &mut seeds, &mut |p| {
+        self.roots(None, &mut seeds, None, &mut |p| {
             if damaged.contains(p) {
                 named.insert(*p);
             }
@@ -358,19 +395,34 @@ impl Collector<'_> {
         // Step 8.
         let mut saved = BTreeSet::new();
         let mut seeds = self.seeds()?;
-        self.roots(Some(&mut saved), &mut seeds, &mut |p| {
+        let mut first = NamesDigest::default();
+        self.roots(Some(&mut saved), &mut seeds, Some(&mut first), &mut |p| {
             if damaged.contains(p) {
                 named.insert(*p);
             }
         })?;
-        saved.extend(named);
-        self.mark(&mut live, seeds.sure, &packs, &index, true)?;
-        self.mark(&mut live, seeds.held, &packs, &index, false)?;
-        // Step 9.
-        let (doomed, moved) = self.decide(&packs, &condemned, &saved, &sorted, &live)?;
-        for (name, to) in moved {
-            self.write_moved(name, to)?;
-        }
+        // #325: a fork or an adopt makes its new name before its reader ends,
+        // so a name that was made after the walk passed its key shows in this
+        // second walk. The names are read again after the second read of the
+        // leases, and when they are not the same, the commit of a new name
+        // can be one that no walk and no lease has seen. Then this round dooms
+        // no pack. It still ends in the normal way (steps 10 and 11), and the
+        // next round tries again.
+        let again = self.live_names_digest()?;
+        let doomed = if again == first {
+            saved.extend(named);
+            self.mark(&mut live, seeds.sure, &packs, &index, true)?;
+            self.mark(&mut live, seeds.held, &packs, &index, false)?;
+            // Step 9.
+            let (doomed, moved) = self.decide(&packs, &condemned, &saved, &sorted, &live)?;
+            for (name, to) in moved {
+                self.write_moved(name, to)?;
+            }
+            doomed
+        } else {
+            self.out.skipped += 1;
+            Vec::new()
+        };
         // Step 10.
         self.gc.condemned = Vec::new();
         self.gc.doomed = doomed;
@@ -733,10 +785,12 @@ impl Collector<'_> {
     /// the branches, then those of leases again. The saved packs come first.
     /// The roots go to sort files and each pack that a commit names to
     /// `on_pack`, so no commit stays in RAM. Names come one page at a time.
+    /// A digest of the live names goes to `names` when it is given.
     fn roots(
         &mut self,
         saved: Option<&mut BTreeSet<PackName>>,
         seeds: &mut Seeds,
+        mut names: Option<&mut NamesDigest>,
         on_pack: &mut dyn FnMut(&PackName),
     ) -> Result<()> {
         let mut add = |c: &Commit, sure: bool, seeds: &mut Seeds| -> Result<()> {
@@ -763,6 +817,25 @@ impl Collector<'_> {
         }
         of_leases(&leases, seeds, &mut add)?;
         drop(leases);
+        self.walk_names(&mut |space, key, head| {
+            if let Some(c) = head {
+                add(c, true, seeds)?;
+            }
+            if let Some(d) = names.as_deref_mut() {
+                d.fold(space, key, head);
+            }
+            Ok(())
+        })?;
+        of_leases(&self.leases()?, seeds, &mut add)
+    }
+
+    /// Calls `each` for each live name, tags first and then branches, with its
+    /// head commit (`None` for a branch with no commit). Names come one page at
+    /// a time. This is the one rule for what a live name is.
+    fn walk_names(
+        &mut self,
+        each: &mut dyn FnMut(Space, &str, Option<&Commit>) -> Result<()>,
+    ) -> Result<()> {
         let page = self.store.t.page.max(1);
         for space in [Space::Name, Space::Branch] {
             let mut after: Option<String> = None;
@@ -776,18 +849,18 @@ impl Collector<'_> {
                     if len <= TOMBSTONE {
                         continue;
                     }
-                    let c = match space {
+                    let head = match space {
                         Space::Name => match self.store.get_tag(&key)? {
-                            Some((Tag::Live(c), _)) => Some(c),
+                            Some((Tag::Live(c), _)) => Some(Some(c)),
                             _ => None,
                         },
                         _ => match self.store.get_branch(&key)? {
-                            Some((Some(b), _)) => b.head,
+                            Some((Some(b), _)) => Some(b.head),
                             _ => None,
                         },
                     };
-                    if let Some(c) = c {
-                        add(&c, true, seeds)?;
+                    if let Some(head) = head {
+                        each(space, &key, head.as_ref())?;
                     }
                 }
                 self.beat()?;
@@ -796,7 +869,17 @@ impl Collector<'_> {
                 }
             }
         }
-        of_leases(&self.leases()?, seeds, &mut add)
+        Ok(())
+    }
+
+    /// The digest of the live names, with no read of the leases.
+    fn live_names_digest(&mut self) -> Result<NamesDigest> {
+        let mut digest = NamesDigest::default();
+        self.walk_names(&mut |space, key, head| {
+            digest.fold(space, key, head);
+            Ok(())
+        })?;
+        Ok(digest)
     }
 
     /// Step 3: the packs, the places of all objects, and an index of them.
@@ -1184,7 +1267,7 @@ impl Collector<'_> {
         let mut need: BTreeSet<PackName> = BTreeSet::new();
         let mut todo: Vec<PackName> = Vec::new();
         let mut seeds = self.seeds()?;
-        self.roots(None, &mut seeds, &mut |p| {
+        self.roots(None, &mut seeds, None, &mut |p| {
             if moved.contains_key(p) {
                 todo.push(*p);
             }

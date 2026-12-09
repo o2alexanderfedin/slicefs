@@ -65,15 +65,16 @@ pub fn round(store: &Store, opts: &CollectOptions) -> Result<Round> {
 /// The line that tells what a round did.
 pub fn round_line(c: &Collected) -> String {
     format!(
-        "gc: freed {} packs, {} bytes; copied {} bytes; expired {}; names freed {}; damaged {}; missing {}",
-        c.packs, c.bytes, c.copied, c.expired, c.tombstones, c.damaged, c.missing
+        "gc: freed {} packs, {} bytes; copied {} bytes; expired {}; names freed {}; damaged {}; missing {}; skipped {}",
+        c.packs, c.bytes, c.copied, c.expired, c.tombstones, c.damaged, c.missing, c.skipped
     )
 }
 
 /// True when a round changed the store (it freed, copied, ended a dead lease
-/// or freed a name). The next round can then find more.
+/// or freed a name), or skipped because a name changed during it (#325). The
+/// next round can then find more.
 fn worked(c: &Collected) -> bool {
-    c.packs > 0 || c.copied > 0 || c.expired > 0 || c.tombstones > 0
+    c.packs > 0 || c.copied > 0 || c.expired > 0 || c.tombstones > 0 || c.skipped > 0
 }
 
 /// Runs rounds until one does nothing, at most [`MOST_ROUNDS`], and then for
@@ -103,6 +104,7 @@ pub fn run_rounds(store: &Store, opts: &CollectOptions, stay: Duration, say: &mu
                 all.copied += c.copied;
                 all.expired += c.expired;
                 all.tombstones += c.tombstones;
+                all.skipped += c.skipped;
                 (all.damaged, all.missing) = (c.damaged, c.missing);
                 !worked(&c)
             }
