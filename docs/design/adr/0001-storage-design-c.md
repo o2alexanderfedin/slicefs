@@ -2,7 +2,8 @@
 
 - Date: 2026-12-03
 - Decided by: the owner ("C now")
-- Status: accepted. The move into SliceFS is not done.
+- Status: accepted. The move into SliceFS is complete. The mount runs on the
+  engine, with the directory backend and the S3 backend.
 
 ## The decision
 
@@ -23,13 +24,15 @@ The engine uses four small parts. Each kind of storage supplies its own version:
 The plan was: freeze the scoring rules (PREREG.md), measure everything, compute
 a score, then choose. The owner chose C earlier than that. So:
 
-- PREREG.md was never frozen, and no score was computed.
+- PREREG.md was frozen on 2026-12-07 (see `PREREG.freeze`). No score was
+  computed.
 - The numbers behind this choice are quick ones: one Mac, local disk, five runs
   (39-QUICK-SPEED.md).
 - The NVMe scores (N1 to N5) were not computed, and the NVMe facts were not
   checked again (DEC-02).
-- The baseline of the old code is still needed, to show that C is not slower
-  than SliceFS is today (QUAL-02).
+- The baseline of the old code is not necessary now. It was for QUAL-02 (the
+  check that C is not slower than the old SliceFS). The owner removed QUAL-02 on
+  2026-12-08.
 
 ## Why not the others
 
@@ -52,3 +55,15 @@ a score, then choose. The owner chose C earlier than that. So:
   service.
 - The state of the known problems of C is in 39-FIX2-RESULTS.md and
   39-FIX3-C.md.
+
+## Note, 2026-12-08
+
+The owner made these decisions on 2026-12-08:
+
+- The prototypes A and B, which were not selected, stay in
+  `labs/storage-lab/crates/proto-a/` and `labs/storage-lab/crates/proto-b/` on
+  `develop`. They have no tags. The owner accepted this as their archive.
+- PREREG.md was frozen on 2026-12-07 at 18:35:02 UTC (Coordinated Universal
+  Time). `PREREG.freeze` records the time and the commit.
+- DEC-02 (the check of the NVMe 2.0 facts again against the ratified texts)
+  moves to the milestone of the NVMe backend.
