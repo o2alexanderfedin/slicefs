@@ -335,8 +335,10 @@ facts were not checked again against the text of the specification.
 - `Values::swap` needs a compare of a version. The KV mock has only the
   conditions `IfExists` and `IfAbsent`.
 - Is a completed KV Store durable before Flush?
-- The NVMe scores (N1 to N5) were not computed. The NVMe facts were not
-  checked again (DEC-02: the step that checks these facts again).
+- The NVMe scores (N1 to N5) were not computed.
+- The facts of [nvme2.md](../research/nvme2.md) were not checked again against
+  the ratified texts yet. This check (DEC-02) is planned for the milestone
+  of the NVMe backend.
 
 ## What is not done
 

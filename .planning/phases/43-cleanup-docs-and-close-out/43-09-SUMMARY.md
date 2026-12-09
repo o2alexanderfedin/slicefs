@@ -299,6 +299,18 @@ Interim: Tasks 1 and 2 are done. Task 3 (the close-out gates and the follow-up i
 | 273 | docs/design/storage-backends.md | the two S3 servers are VersityGW 1.11.0 and RustFS 1.0.7 | scripts/storage-s3/emulator.sh:19 | VersityGW 1.11.0 and RustFS 1.0.7 |
 | 274 | docs/design/storage-backends.md | rustls is a dependency of storage-s3 | crates/storage-s3/Cargo.toml:13 | rustls = { version = "0.23" |
 | 275 | docs/design/storage-backends.md | tokio is a dependency of storage-s3 | crates/storage-s3/Cargo.toml:17 | tokio = { version = "1" |
+| 276 | docs/design/adr/0001-storage-design-c.md | PREREG.md was frozen on 2026-12-07 at 18:35:02 UTC | .planning/phases/37-baseline-and-pre-registration/PREREG.freeze:1 | frozen=2026-12-07T18:35:02Z |
+| 277 | docs/design/adr/0001-storage-design-c.md | PREREG.freeze records the commit | .planning/phases/37-baseline-and-pre-registration/PREREG.freeze:2 | prereg_commit=d2eef50826eb586b43aedccdd771b25a846d2a64 |
+| 278 | docs/design/adr/0001-storage-design-c.md | the baseline was for QUAL-02; the owner removed QUAL-02 on 2026-12-08 | .planning/REQUIREMENTS.md:78 | **Dropped from v2.5** (owner decision, 2026-12-08) |
+| 279 | docs/design/adr/0001-storage-design-c.md | QUAL-02 was the check that C is not slower than the old SliceFS | .planning/v2.5-reconcile-37-40.md:22 | QUAL-02 dropped. QUAL-02 was the "no bench loss against the |
+| 280 | docs/design/adr/0001-storage-design-c.md | prototype A is in labs/storage-lab/crates/proto-a/ | labs/storage-lab/crates/proto-a/Cargo.toml:2 | name = "lab-proto-a" |
+| 281 | docs/design/adr/0001-storage-design-c.md | prototype B is in labs/storage-lab/crates/proto-b/ | labs/storage-lab/crates/proto-b/Cargo.toml:2 | name = "lab-proto-b" |
+| 282 | docs/design/adr/0001-storage-design-c.md | A and B have no tags; keep in the lab on develop is an option for the owner (owner accepted it on 2026-12-08, coordinator message) | .planning/v2.5-reconcile-37-40.md:486 | Or accept "kept in the |
+| 283 | docs/design/adr/0001-storage-design-c.md | A and B are not archived as tags | .planning/v2.5-reconcile-37-40.md:458 | The losers are not archived as tags. |
+| 284 | docs/design/adr/0001-storage-design-c.md | DEC-02 moves to the NVMe backend milestone (owner decision 2026-12-08, coordinator message; the option is in the reconcile file) | .planning/v2.5-reconcile-37-40.md:482 | or move it to the NVMe milestone |
+| 285 | docs/design/adr/0001-storage-design-c.md | DEC-02 is the check of the NVMe 2.0 facts again against the ratified texts | .planning/REQUIREMENTS.md:43 | are checked again against the ratified texts |
+| 286 | docs/design/storage-backends.md | the facts of nvme2.md were not checked again against the ratified texts yet; DEC-02 is planned for the NVMe backend milestone | .planning/v2.5-reconcile-37-40.md:482 | or move it to the NVMe milestone |
+| 287 | docs/design/storage-backends.md | DEC-02: the NVMe 2.0 facts checked again against the ratified texts | .planning/REQUIREMENTS.md:43 | are checked again against the ratified texts |
 | 262 | docs/design/adr/0001-storage-design-c.md | the mount runs on the engine: every call site of SliceFS uses ChunkStore, a front over the engine | crates/chunk-store/src/lib.rs:2 | front over the storage engine |
 | 263 | docs/design/adr/0001-storage-design-c.md | with the directory backend | crates/slicefs/src/backend.rs:47 | pub struct DirBackend; |
 | 264 | docs/design/adr/0001-storage-design-c.md | with the S3 backend | crates/slicefs/src/backend/s3.rs:32 | pub struct S3Backend { |
@@ -315,6 +327,7 @@ The page went through the af:plain skill in two passes.
 - First pass, four calls, one for each part: (1) the title to "The guarantees", (2) "The backends", (3) "How SliceFS selects a backend" to "Tests", (4) "NVMe 2.0" to the end. Calls 1 and 2 had the full text of their part (call 2 had a placeholder for the fenced JSON block, which does not change). Calls 3 and 4 had only a pointer to the part in the tree, not the text.
 - Second pass, two calls with the full text inline: part 3 (after the fixes of the `--local-dir` sentence and the collector sentence), and part 4 together with the changed Status line of ADR 0001.
 - Third pass (after the rebase onto `9f466eb8`), one call with the full text of the changed lines: the crate table row of `storage-s3`, the first paragraph and three bullets of the S3 part, and the test bullet with the two S3 servers. DRAFT3 is the page before these edits; `same-facts` gives `ok` against it.
+- Fourth pass (after the rebase onto `4d0d9579`), one call with the full text of the changed lines: the two fixed lines of "What this replaces" and the new "Note, 2026-12-08" of ADR 0001, and the DEC-02 lines of the NVMe open points. DRAFT4 (page) and the second ADR draft are the texts before these edits; `same-facts` gives `ok` against both.
 
 The STE edits of each call are in the page and in the ADR. The drafts are in the scratch folder and are not committed: DRAFT is the page after the last fact fix and before the first pass; DRAFT2 is the page before the second pass. `same-facts` gives `ok` for DRAFT and DRAFT2 against the page, and for the ADR draft against the ADR.
 
@@ -324,8 +337,8 @@ At the end of Task 2 (base `5987cc35`):
 
 ```
 $ python3 -I scripts/docs-check.py facts .planning/phases/43-cleanup-docs-and-close-out/43-09-SUMMARY.md docs/design/storage-backends.md docs/design/adr/0001-storage-design-c.md
-docs/design/storage-backends.md: 272 fact rows
-docs/design/adr/0001-storage-design-c.md: 3 fact rows
+docs/design/storage-backends.md: 274 fact rows
+docs/design/adr/0001-storage-design-c.md: 13 fact rows
 facts: ok                                   (exit 0)
 $ python3 -I scripts/docs-check.py same-facts DRAFT docs/design/storage-backends.md
 same-facts: ok                              (exit 0)
@@ -352,6 +365,7 @@ inbound: ok                                 (exit 0)
 7. **Lines with no source cut.** the line that no test ran against the public S3 service, "7 days is a good value" (now: "The example has 7 days"), and "Parts of one pack go up one after the other". No line of the tree gives them.
 8. **Outside names: put back on the coordinator's correction.** The first version of the page cut the names of the two S3 servers, `aws-sdk-s3`, `tokio`, `rustls` and AWS. The coordinator said that the rule covers only the owner's work-side projects, not open-source dependencies or public S3 servers. The names are back where the code gives them (rows 269 to 275), and the changed lines went through af:plain.
 9. **Two facts fixed after the first af:plain pass.** "A store at a URL needs `--local-dir`" now also names `local_dir` of the configuration (`crates/slicefs/src/app.rs:117`). The collector sentence now says "is gone, is ended, or saw the round" (`docs/design/storage-many-writers.md:303`). Rows 265 to 268 are new (hard gates N2 and N4, FastCDC, the local folder).
+10. **Owner decisions of 2026-12-08 in ADR 0001 (coordinator addition to Task 3).** ADR 0001 now says that PREREG.md was frozen on 2026-12-07 (`PREREG.freeze`), and that the baseline is not necessary because QUAL-02 was removed. A dated note records three decisions: A and B stay in the lab on `develop` with no tags; the freeze; DEC-02 moves to the milestone of the NVMe backend. The decisions on the tags and on DEC-02 came in the coordinator message; no file in the tree records them as decided. Their fact rows (282, 284) cite the options in `.planning/v2.5-reconcile-37-40.md`. The NVMe section of the backends page says that the facts of `nvme2.md` were not checked again yet, and that DEC-02 is planned for the NVMe backend milestone. The ADR keeps its decision text; only the stale lines and the note changed. This is more than the plan's "change only the Status line".
 
 ## Follow-up issue
 
