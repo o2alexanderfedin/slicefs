@@ -324,6 +324,43 @@ mod tests {
         assert!(!store_dir.path().join("vt0").exists(), "nothing is stored in vt0/ any more");
     }
 
+    /// A seed into a store path whose parent directories are not there makes
+    /// the store (the engine open makes the directories), and the branch of
+    /// this host reads back.
+    #[test]
+    fn test_seed_makes_a_store_whose_parent_is_missing() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let dir = make_tempdir();
+        let store = dir.path().join("a").join("b").join("store");
+        let source_dir = make_tempdir();
+        std::fs::write(source_dir.path().join("f.txt"), b"hello").unwrap();
+        run_seed(&app, &store, source_dir.path(), None).expect("seed failed");
+        drop(seeded(&store));
+        assert!(has_branch(&app, &store).unwrap(), "the branch of this host is there");
+    }
+
+    /// A seed with a bad source fails before the store is made: the store
+    /// path stays missing.
+    #[test]
+    fn test_seed_with_a_bad_source_makes_no_store_directory() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let dir = make_tempdir();
+        let store = dir.path().join("store");
+        let err = run_seed(&app, &store, &dir.path().join("missing"), None).unwrap_err().to_string();
+        assert!(err.contains("missing"), "{err}");
+        assert!(!store.exists(), "a failed seed makes no store directory");
+    }
+
+    /// [`has_branch`]: a store with the header and no branch (a seed that a
+    /// crash stopped) has no branch; through the engine.
+    #[test]
+    fn test_has_branch_of_a_store_with_the_header_only() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let dir = make_tempdir();
+        crate::header::create(&app, dir.path()).unwrap();
+        assert!(!has_branch(&app, dir.path()).unwrap());
+    }
+
     /// Seed commits the commit object to the branch of this host as the root of
     /// its first engine commit, with the properties of the branch in the note:
     /// the ID, the kind and the name of the branch.
