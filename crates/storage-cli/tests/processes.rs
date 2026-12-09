@@ -52,6 +52,14 @@ impl Place {
     fn maybe_killed(&self, args: &[&str], kill: Option<Duration>) -> Option<Output> {
         let mut c = self.command(args);
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        // In a coverage run, a process writes its profile when it exits. A kill
+        // during that write leaves a short file, and the merge of all profiles
+        // then fails. So a process that can be killed writes its profile into
+        // the scratch folder of this test, outside the files that are merged.
+        if kill.is_some() && std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+            fs::create_dir_all(&self.scratch).unwrap();
+            c.env("LLVM_PROFILE_FILE", self.scratch.join("killed-%p-%m.profraw"));
+        }
         let mut child: Child = c.spawn().unwrap();
         if let Some(after) = kill {
             let start = Instant::now();
