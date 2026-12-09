@@ -4,18 +4,18 @@ milestone: v2.5
 milestone_name: Storage backends
 current_phase: "43"
 current_phase_name: "Cleanup, docs and close-out"
-status: ready_to_execute
-stopped_at: Phase 43 planned (9 plans, 7 waves); next is executing 43-01
-last_updated: "2026-12-08T18:29:24.000Z"
-last_activity: 2026-12-08
-last_activity_desc: Phase 42.1 complete (42.1-VERIFICATION.md passed 7/7, DI-01 to DI-07, after gap-closure plan 42.1-10); next is Phase 43
+status: verifying
+stopped_at: Phase 43 complete (43-VERIFICATION.md passed); next is the v2.5 milestone audit
+last_updated: "2026-12-09T06:45:00.000Z"
+last_activity: 2026-12-09
+last_activity_desc: Phase 43 complete (43-VERIFICATION.md passed, QUAL-01, QUAL-03, QUAL-04, QUAL-05; 9/9 plans); next is the v2.5 milestone audit
 state_head: 9397b36598d9ccb27f04e7455c665528b25b85e4
 progress:
   total_phases: 8
-  completed_phases: 3
-  total_plans: 62
-  completed_plans: 58
-  percent: 38
+  completed_phases: 4
+  total_plans: 71
+  completed_plans: 67
+  percent: 50
 ---
 
 # Project State
@@ -30,11 +30,11 @@ See: .planning/PROJECT.md (updated 2026-12-02)
 ## Current Position
 
 Phase: 43 — Cleanup, docs and close-out
-Plan: 0 of 9 (planned 2026-12-08; plan checker passed)
-Status: Ready to execute
-Last activity: 2026-12-08 — Phase 42.1 complete (42.1-VERIFICATION.md passed 7/7 at develop 5baec307; 10 of 10 plans, PRs #367 #369 #370 #371 #372 #373 #374 #375 #377 #379). The first verification found one gap (DI-06: the mount took `&App`); plan 42.1-10 (PR #379) closed it. Next is Phase 43
+Plan: 9 of 9 (all merged into develop; PRs #383 #384 #386 #387 #391 #392 #393 #394 #397, and #396)
+Status: Phase 43 complete; next is the v2.5 milestone audit (`/gsd-audit-milestone`)
+Last activity: 2026-12-09 — Phase 43 complete (43-VERIFICATION.md passed at develop 7092b241). The cas-local crate and the dead traits are deleted; `scripts/storage-inventory.sh --gate` exits 0 and runs in CI; the directory-only store steps are in `crates/slicefs/src/backend/dir.rs`; storage-backends.md, write-log.md, chunk-store.md and store-format.md describe the code as built. Coverage at the base 95.34% (floor 95.00). Follow-up: issue #398 (stale lines outside the four pages). Next is the v2.5 milestone audit; Phases 37 to 40 are open items for it
 
-Follow-ups from Phase 42.1 (not gaps; see 42.1-VERIFICATION.md): issue #376 (one test fails only in coverage mode), issue #332 (timed lease tests fail under load), `scripts/storage-inventory.sh` exit 1 (stale names), `scripts/docs-check.py summary` fails on the 42.1-09 and 42.1-10 SUMMARYs (no `## af:plain` table; CI does not run it), and the Docker test run can stall while rustup downloads toolchain 1.85 for the vendored `fuser` tests.
+Follow-ups from Phase 43 (not gaps; see 43-VERIFICATION.md): issue #398 (stale lines outside the four QUAL-05 pages), issue #332 (timed lease tests fail under load), a truncated profile file of a killed test child can stop a coverage run (43 `deferred-items.md`), and the fact tables of the 43-07 and 43-08 SUMMARYs cite `content.rs` lines that moved after PR #396.
 
 Pending to the owner's release (not a blocker): the first push run of storage-s3.yml on main after the release merge (S3-02, "on main"). Add its run id to 42-VERIFICATION.md.
 
@@ -43,7 +43,7 @@ Open before Phase 39 can close: full S3 suite, 1 GiB and full-size runs. The las
 Owner decision 2026-12-03: design C now (docs/design/adr/0001-storage-design-c.md). This replaces the scored comparison (DEC-01) and the freeze (37-09). Owner decision 2026-12-08: QUAL-02 is dropped from v2.5 (no quiet-machine baseline; no rerun), so the baseline is no longer needed for v2.5.
 Open before Phase 37 can close: the rest of the baseline queue, 37-08, the freeze by the owner (37-09), 37-10.
 
-Progress: [████░░░░░░] 38% (3 of 8 phases)
+Progress: [█████░░░░░] 50% (4 of 8 phases)
 
 
 ## Performance Metrics
