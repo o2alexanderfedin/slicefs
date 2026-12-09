@@ -661,8 +661,7 @@ pub fn rehash_done_on(engine: &Store) -> std::io::Result<bool> {
 /// ro_compat (an older build that does not know it opens the store
 /// read-only and keeps the `chunks` line as a line of its feature). A
 /// `hash sha256` line needs the flag [`HASH_SHA256_FLAG`], and that flag is
-/// incompat; the flag with no `hash sha256` line is valid (the store can
-/// still hold SHA-256 objects after the write hash went back). The `node
+/// incompat; the flag with no `hash sha256` line is not refused. The `node
 /// <32 lowercase hex>` line (at most one) and the flag [`REFS_FLAG`] come
 /// together, the flag is incompat, and a format 10 header has both. A format
 /// 10 header also has the incompat flag [`ENGINE_FLAG`].
@@ -779,8 +778,7 @@ pub fn parse(store: &Path, text: &str) -> std::io::Result<Header> {
         Some(_) => {}
     }
     // A `hash sha256` line needs the `hash-sha256` flag, and the flag is
-    // incompat. The flag with no such line is valid: the store can still
-    // hold SHA-256 objects after the write hash went back.
+    // incompat. The flag with no such line is not refused.
     let sha256 = chunk_store::hash::Sha256.name();
     let hash_at = lines.iter().position(|l| matches!(l, Line::Hash(n) if n == sha256));
     let flag_at = lines.iter().position(|l| matches!(l, Line::Flag(f) if f.name == HASH_SHA256_FLAG));

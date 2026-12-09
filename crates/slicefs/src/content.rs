@@ -1,4 +1,4 @@
-//! File content on the chunk store (docs/design/chunk-store.md, step 2).
+//! File content on the chunk store (docs/design/chunk-store.md).
 //!
 //! File data goes into the engine spaces of the store (`<store>/pack/` and the
 //! others) through `chunk_store`: FastCDC chunks with tagged object IDs (a
@@ -11,8 +11,7 @@
 //! rehash` makes a copy with another one. A line `chunks <min> <avg> <max>`
 //! records the chunk profile of the store; no such line means 4/8/32 KiB.
 //! Every open gives both to the front (`chunk_store::Options`).
-//! The metadata nodes are in the same chunk store (`metadata::store_io`,
-//! step 3).
+//! The metadata nodes are in the same chunk store (`metadata::store_io`).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -199,16 +198,13 @@ pub fn check_write(app: &(impl StoreOpener + Hashers), store: &Path, name: Optio
 /// write hash `name` of `--hash` (`None`: keep the recorded one) and the
 /// chunk profile `profile` of `--chunk-profile` (`None`: the recorded one,
 /// the default for a new store). A store that this build may not write is
-/// refused, and is never rewritten. A new store gets the hash and the
-/// profile in its first header write. On an existing store, another
-/// profile is refused before any rewrite ([`check_profile`]). The hash is
-/// recorded in the header, and the line to print is returned when it
-/// changes the hash of an existing store. The rewrite changes only the hash
-/// line (it is line 2 when there was none); every other line stays in its
-/// order. A hash that needs a flag ([`header::hash_flag`]: SHA-256) gets it
-/// at the end of the lines in the same header write, so the flag is on disk
-/// before the first object of that hash. The flag stays when the hash
-/// changes back.
+/// refused. A new store gets the hash and the profile in its first header
+/// write. A hash that needs a flag ([`header::hash_flag`]: SHA-256) gets it
+/// in the same header write, so the flag is on disk before the first object
+/// of that hash. The header of an existing store is never rewritten: another
+/// profile ([`check_profile`]) or another hash is refused. A store has one
+/// hash for all its life; `slicefs rehash` copies it to a new store with
+/// another hash. Returns `None` when there is no line to print.
 pub fn check_write_with(app: &(impl StoreOpener + Hashers), store: &Path, name: Option<&str>, profile: Option<ChunkProfile>) -> std::io::Result<Option<String>> {
     check_write_with_salt(app, store, name, profile, None)
 }

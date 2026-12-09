@@ -4,9 +4,9 @@
 //! `xattr_data`, `refcounts`) are prolly trees (`pmap`): a read goes to the
 //! pending edits of the map's overlay, then to the tree through the node
 //! cache; no map is held whole in RAM. `commit()` applies the pending edits
-//! to each tree, stores the root record with the five new tree roots, syncs
-//! the chunk store, then writes a `RootUpdate` to the WAL for crash-safe
-//! ordering.
+//! to each tree, stores the root record with the five new tree roots and the
+//! commit object, syncs the chunk store, then commits the head to the branch
+//! (`WalStrategy::commit_head`) for crash-safe ordering.
 //!
 //! Locking order (always acquire in this order to prevent deadlocks):
 //!   `inode_alloc`, then one `inodes` overlay shard, then the `inodes`
@@ -351,8 +351,8 @@ pub struct DictMetadataStore {
     wal: sync::Mutex<Option<Arc<dyn WalStrategy>>>,
     /// Count of failed appends to the write log, and the count that the last
     /// root covers. While they differ, the log may have a torn record, and
-    /// records after it cannot be read. Until the next commit (which starts
-    /// a new segment from the root), every `flush_wal` fails, so an fsync
+    /// records after it cannot be read. Until the next commit (whose head
+    /// covers the records before its cut), every `flush_wal` fails, so an fsync
     /// never reports durable what is not. A commit clears only the failures
     /// before its cut (#108).
     wal_fail_seq: AtomicU64,
@@ -658,8 +658,7 @@ impl DictMetadataStore {
 
     /// Says that every record of the write log up to `upto` was applied by the
     /// caller (see `WalStrategy::replayed`): the next commit covers them. The
-    /// mount calls it after it applied the ref records and the requests of
-    /// the journal. `None` or no write log: nothing.
+    /// mount calls it after it applied the requests of the journal. `None` or no write log: nothing.
     pub fn note_replayed(&self, upto: Option<crate::wal::JournalLsn>) {
         if let (Some(upto), Some(w)) = (upto, self.wal_handle()) {
             w.replayed(upto);
@@ -695,7 +694,7 @@ impl DictMetadataStore {
     }
 
     /// Second half of `log_op`: write the records up to `lsn` out (PerOp:
-    /// into the segment file and the kernel). A request calls it after it
+    /// into the journal of the branch, no disk sync). A request calls it after it
     /// released its apply locks and before it replies. Does nothing for
     /// `None`.
     pub fn log_write_out(&self, lsn: Option<Lsn>) {
@@ -715,7 +714,7 @@ impl DictMetadataStore {
 
     /// The in-memory state is already correct. A failed append or write-out
     /// is reported by every later flush_wal (fsync) until the next commit
-    /// starts a new segment (#20).
+    /// (#20).
     fn note_wal_failure(&self, e: &WalError) {
         eprintln!("write log append failed (fsync fails until the next commit): {e}");
         self.wal_fail_seq.fetch_add(1, Ordering::SeqCst);
@@ -1259,8 +1258,8 @@ impl DictMetadataStore {
     }
 
     /// Second half of a commit (#108); requests may run meanwhile. Writes
-    /// the nodes of `p`, syncs the chunk store, then logs the root
-    /// (`WalStrategy::install_root`). Takes no store lock across a write
+    /// the nodes of `p`, syncs the chunk store, then commits the head to the
+    /// branch (`WalStrategy::commit_head`). Takes no store lock across a write
     /// or a sync of more than one node. On an error before the install, the
     /// edits that `p` took are dirty again.
     pub fn finish_commit(&self, p: PreparedCommit<'_>) -> Result<ObjectKey, MetaError> {
@@ -1336,8 +1335,8 @@ impl DictMetadataStore {
         // The commit object goes in with the nodes, so the syncs below make
         // it durable before the root record that names it. When the tree is
         // the tree of the head commit (CMT-02), there is no new commit object
-        // and the head stays; the root record is still installed, so the log
-        // generation closes and the older segments go.
+        // and the head stays; the branch still gets that head again, so it
+        // covers the records before the cut.
         let (commit_key, commit_time, parent) = {
             let r = self.refs.lock();
             match r.head {
@@ -1375,8 +1374,8 @@ impl DictMetadataStore {
         self.injected_fault(CommitFault::AfterInstall)?;
         let presync_ms = p.begin_ms + finish_started.elapsed().as_secs_f64() * 1000.0;
         // Make every object written since the last commit durable before the
-        // root that refers to them is logged: after that, log rotation deletes
-        // the segments whose records hold the same data (#20). A put error of
+        // head that refers to them is committed: after that, a replay skips
+        // the records before the cut, which hold the same data (#20). A put error of
         // a request since the last commit fails the commit too: hot-path puts
         // (kept in the store) and puts of other `StoreIo` users.
         self.begin_put_sync()

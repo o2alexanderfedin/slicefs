@@ -40,8 +40,9 @@ use crate::oplog::ReplayStats;
 /// does (T-34-10): the same write hash, compression level, dirty-data limits
 /// and write-log mode.
 pub(crate) struct RecoverOpts<'a> {
-    /// `--hash`: the write hash to record before the store opens (`None`:
-    /// keep the recorded one). `start` skips its own record when it ran here.
+    /// `--hash`: the write hash, checked before the store opens (another hash
+    /// is refused; `None`: keep the recorded one). `start` gives `None`: it
+    /// checked the hash before.
     pub(crate) hash: Option<&'a str>,
     /// The write-log mode of the mount.
     pub(crate) wal_config: WalConfig,

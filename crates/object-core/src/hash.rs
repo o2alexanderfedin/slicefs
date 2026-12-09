@@ -1,10 +1,10 @@
 //! Hash strategies for object IDs.
 //!
 //! An `ObjectId` is self-describing: a 1-byte tag names the hash, then the
-//! 32-byte digest. The store writes new objects with one hasher (its write
-//! hasher, injected in `Options`), and verifies each object with the hasher
-//! of the object's own tag. So a store can change its write hash and still
-//! read and verify the objects of the older hash.
+//! 32-byte digest. A store has one hash (BLAKE3-256 or SHA-256), fixed when
+//! the store is made. The store writes all objects with that hasher (injected
+//! in `Options`) and verifies all objects with it. To get another hash,
+//! `slicefs rehash` copies the store to a new store.
 
 use crate::{ObjectId, DIGEST_LEN};
 use sha2::{Digest, Sha256 as Sha2};
