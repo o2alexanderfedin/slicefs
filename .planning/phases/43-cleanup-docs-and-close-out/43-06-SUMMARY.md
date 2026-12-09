@@ -21,21 +21,21 @@ decisions:
   - "The docker run and crash_load check blocks are prose now: pages checks every flag in a fenced block against the slicefs options"
 requirements: [QUAL-05]
 metrics:
-  duration: "about 2 h 30 min"
+  duration: "about 3 h (estimate; the start time was not recorded)"
   completed: 2026-12-08
 actuals:
   tokens: 24000
   tasks: 3
-  commits: 3
+  commits: 5
 plan_head_before: f892e935005c5f473a6bb9a9e1bac2b674c3411f
-plan_head_after: 7bccfd3b
+plan_head_after: 5b3c8220
 ---
 
 # Phase 43 Plan 06: write-log.md matches the code Summary
 
-`docs/design/write-log.md` now describes the write log as built: the journal of each branch on this host (`storage_engine::BranchLog` on `storage::FileJournal`, magic `slfsjrn1`), the one record type that is written (`Op`, 0x10), replay at mount start and by `root commit` and `root keep`, the four strategies, fsync, the commit cut, overlays, the crash tests and the RAM bounds. The page went from 1041 to 730 lines. Every statement with a code item, a number, a file or a flag has a row in the fact table (273 rows). The page went through af:plain in five calls.
+`docs/design/write-log.md` now describes the write log as built: the journal of each branch on this host (`storage_engine::BranchLog` on `storage::FileJournal`, magic `slfsjrn1`), the one record type that is written (`Op`, 0x10), replay at mount start and by `root commit` and `root keep`, the four strategies, fsync, the commit cut, overlays, the crash tests and the RAM bounds. The page went from 1041 to 744 lines. Every statement with a code item, a number, a file or a flag has a row in the fact table (286 rows). The page went through af:plain in five calls, and the lines changed after a review went through a sixth call.
 
-The `commits` count and `plan_head_after` are measured before the commit of this final SUMMARY.
+The `commits` count and `plan_head_after` are measured at the last page commit (`5b3c8220`). The count does not include the commit of this final SUMMARY.
 
 ## Cut sections
 
@@ -68,20 +68,20 @@ From `gh run view 48209823886 --log` (crash.yml, workflow_dispatch, head `7ddf1b
 
 ## Checks
 
-At the head of the page commit (`7bccfd3b`):
+At the last page commit (`5b3c8220`):
 
 ```
 $ python3 -I scripts/docs-check.py pages docs/design/write-log.md
 pages: ok
 $ python3 -I scripts/docs-check.py facts .planning/phases/43-cleanup-docs-and-close-out/43-06-SUMMARY.md docs/design/write-log.md
-docs/design/write-log.md: 273 fact rows
+docs/design/write-log.md: 286 fact rows
 facts: ok
 $ python3 -I scripts/docs-check.py same-facts DRAFT docs/design/write-log.md
 same-facts: ok
 $ python3 -I scripts/docs-check.py inbound docs/design/write-log.md
 inbound: ok
 $ python3 -I scripts/docs-check.py stale docs/design/write-log.md
-docs/design/write-log.md: 731 lines of text stale or later terms: 0
+docs/design/write-log.md: 745 lines of text stale or later terms: 0
 ```
 
 The draft for `same-facts` is the page before the af:plain pass, in the scratch folder (not committed). The heading "Crash tests" stays, so `docs/user/limits.md` still links to `write-log.md#crash-tests`. No Rust file changed.
@@ -92,7 +92,9 @@ The draft for `same-facts` is the page before the af:plain pass, in the scratch 
 2. **[User rule] No STATE.md, ROADMAP.md or REQUIREMENTS.md update.**
 3. **[Rule 3] The branch name.** The user ordered the branch `docs/43-06-write-log`, so the `agent-*` allow-list of the executor does not apply.
 4. **[Rule 1] Fenced blocks with flags.** `pages` checks each flag in a fenced block against the slicefs options, so the `docker run` block and the `crash_load check` block of "How to re-run one round" failed. They are prose now (the same steps, no flags of other programs).
-5. **[Rule 3] Scratch files.** The shared scratch folder had a file of another session with the same name (`tail.md`), and one assembly picked it up. The page was built again from `origin/develop` in a folder of its own (`w43-06/`) before the first commit; no wrong text was committed.
+5. **[Rule 1] Facts fixed after review.** A review of the draft found statements that the checks cannot see: the journal folder with `--local-dir` (a folder of the store in DIR), the overlay switch (a write far after the end is a sparse write; a write before the end or over a waiting write switches), the lease proof of a copy, the `/proc` read of the daemon check, the pick of the read-only mount by the round seed, and the RAM and sync bullets of `no-wal` and `periodic`. Each one now has a row (rows 274 to 286).
+6. **af:plain section sizes.** The calls were lines 1-121, 126-316 (about 190 lines, more than the 150 of rule 3), the crash tests to the check rule, a round to the re-run of one round, and the rest. A sixth call took the lines changed after the review.
+7. **[Rule 3] Scratch files.** The shared scratch folder had a file of another session with the same name (`tail.md`), and one assembly picked it up. The page was built again from `origin/develop` in a folder of its own (`w43-06/`) before the first commit; no wrong text was committed.
 
 ## Known Stubs
 
@@ -396,3 +398,9 @@ Each row is a statement of `docs/design/write-log.md` and the line of the code a
 | file | kind | af:plain | same-facts |
 |---|---|---|---|
 | docs/design/write-log.md | rewritten | yes | ok |
+
+## Self-Check: PASSED
+
+- `docs/design/write-log.md` and this SUMMARY exist.
+- Commits `eff26a42`, `1cea4fab`, `7bccfd3b` and `5b3c8220` are ancestors of HEAD.
+- `summary`, `facts`, `pages`, `same-facts` and `inbound` exit 0.
