@@ -1,159 +1,179 @@
 # Store header and format policy
 
-This document gives the store header, the feature flags, the messages and
-the format policy of a SliceFS store. The format is not frozen yet: it can
-still change before a freeze, which is a later decision.
+This page gives the store header, the feature flags, the messages and the
+format policy of a SliceFS store. It also gives the bytes of the metadata
+maps and of the commit object. The format is not frozen yet: it can still
+change before a freeze, which is a later decision.
 
-The code is `crates/slicefs/src/header.rs`.
+The code of the header is `crates/slicefs/src/header.rs`.
 
-> From FORMAT 10 the text is an object of kind 10, named by the create-once
-> tag `sys/format`. There is no FORMAT file. Phase 43 updates the rest of
-> this page. In this page, "the FORMAT file" means that object. Its object
-> ID is made with the hash of the store, so the first byte of the ID names the
-> hash, and the `hash` line must name the same hash. A directory with a
-> `FORMAT` file is refused with the number in that file. A rehash copy is
-> refused at every open until the create-once tag `sys/rehash-done` exists.
+## Store format 10
 
-## Store format 10 (phase 41)
+The store format of this build is 10 (`FORMAT_NUMBER`). Every object of
+the store is an object of the engine.
 
-Format 10 puts every object in the engine spaces of the store (`pack/`,
-`name/`, `branch/`, `lease/`, `gc/`, `moved/` and `temp/`, and `local/` for
-temporary files). A new store has none of the files of the older formats
-(`packs/`, `index/`, `MANIFEST`, `TRUST`). The head log in `segments/`, `mount.lock`,
-`ctl/` and `roots/` stay as they were.
-
-- The first line is `slicefs-store 10 ...`. Every format 10 header has the
-  incompat flag `engine` (`ENGINE_FLAG`, release word `ENGINE_RELEASE`, now
-  `v2.5`), after the flag `refs`. A header with no `engine` flag, or with
-  another class for it, is refused.
-- A store with a format number below 10 is refused at every open, with the
-  number: `{store}: store format N is not supported: this SliceFS reads
-  format 10, and no migration tool exists. Copy the files out with the older
-  SliceFS, then into a new store (docs/user/upgrade.md).` Nothing in that
-  store changes.
+- A store in a directory has the folders of the engine (`STORE_DIRS` in
+  `crates/slicefs/src/backend/dir.rs`): `pack/`, `name/`, `lease/`, `gc/`,
+  `branch/`, `moved/` and `temp/`, and `local/` for the files of this
+  machine. The engine also makes one lock file `lock-<space>` for each
+  space in the store directory (`crates/storage/src/shared_dir.rs`).
+- `local/` is the default journal folder (`--local-dir`): it holds the
+  write log of each branch on this machine.
+- `ctl/` is the request spool of a mount (see "The request spool").
+- A store `s3://BUCKET/PREFIX` has no directory. Its journal folder, its
+  `ctl/` folder and the file of its store lock are in the folder of the
+  store in `--local-dir`.
+- The first line of the header is `slicefs-store 10 ...`. Every format 10
+  header has the incompat flags `refs` and `engine` (`ENGINE_FLAG`, release
+  word `ENGINE_RELEASE`, now `v2.5`). A header with no `engine` flag, or
+  with another class for it, is refused (M9).
+- A store of an older format is refused at every open, and nothing in it
+  changes. A header object with a format number below 10 gets M2. A
+  directory with a `FORMAT` file (the header file of an older SliceFS) gets
+  M21, with the number in the first line of that file. No migration tool
+  exists.
 - The header keeps the lines `hash <name>` and `chunks <min> <avg> <max>`.
-  Every open gives both to the engine front (`chunk_store::Options`). A
-  store has one hash for all its life: `--hash` with another hash than the
-  recorded one is refused, and `slicefs rehash` makes a copy of the store with
-  another hash or chunk profile. A chunk profile has a max chunk of at most 16
-  MiB.
-- `--compression` sets the zstd level of the engine (the engine has no "no
-  compression": `none` gives the default level). `--cache-size` is accepted and
-  prints that it has no effect.
+  Every open gives both to the engine front (`chunk_store::Options`).
+- A store has one hash and one chunk profile for all its life. `--hash` with
+  another hash than the store has is refused (M22). `--chunk-profile` with
+  another profile is refused (M16). `slicefs rehash` writes a copy of the
+  store with another hash or chunk profile. The max chunk of a profile is at
+  most 16 MiB.
+- `--compression` sets the zstd level of the new data of a mount. The
+  default is `zstd:3` (`DEFAULT_COMPRESSION`). The engine has no "no
+  compression": `none` gives level 0, and level 0 is the default level of
+  zstd (3). A command that sets no level writes with level 3
+  (`DEFAULT_ZSTD_LEVEL`). `--cache-size` is accepted and has no effect.
 
-The rest of this document is the text of format 9; where it names `packs/`,
-read the engine spaces, and where it says that a format 9 header has a
-line or a flag, read format 10.
+## Header object
 
-## Header file
+- The header is one engine object of kind `K_FORMAT` (10). The create-once
+  tag `sys/format` (`FORMAT_TAG`) names it. There is no `FORMAT` file.
+- The ID of the object is made with the hash of the store, so the first
+  byte of the ID (the tag byte) names the hash. An open reads the tag first.
+  It sets the hash of the engine store from that byte, and only then reads
+  the object. A tag of another kind, or a tag byte that names no hash that
+  this SliceFS knows, is refused (M24).
+- The `hash` line of the text must name the hash of the ID (M23). No hash
+  line means `blake3-256`.
+- The header is text, one item on each line, and each line ends with `\n`.
+  It is at most 64 KiB (`MAX_HEADER`); a larger object is refused (M10). An
+  object that is not UTF-8 text is refused (M12).
+- The tag is made one time, so the header of a store never changes. A second
+  create looks at the tag first and changes nothing (M20). A create that
+  loses a race to a parallel create gets `NameTaken` from the engine, and
+  changes nothing too.
+- The header is the first write of a new store: no tree is written before
+  it. The engine open of that write makes the store directory and the
+  directories above it.
+- A read of a directory with no `name/` finds no header and makes nothing
+  there.
+- A store with a tag or a branch but no header is refused (M1). Packs alone
+  are no data: a crash between the write of the header object and the
+  publish of its tag leaves such a pack, and the store is still new.
 
-- The header is the file `<store>/FORMAT` at the store root.
-- It is text, one item on each line, and each line ends with `\n`. SliceFS
-  writes only ASCII. A file that is not UTF-8 text is refused.
-- It is at most 64 KiB (`MAX_HEADER`). A larger file is refused.
-- SliceFS writes it durably: it writes a temp file of its own
-  (`FORMAT.tmp.<pid>.<n>`), syncs it, puts it in place as `FORMAT`, then
-  syncs the store directory. For a new store, the temp file becomes
-  `FORMAT` with a hard link, which never replaces a `FORMAT` that a
-  parallel create wrote first; that create then uses the existing header.
-  On a file system with no hard links, the create falls back to a rename
-  of the temp file to `FORMAT` (only when `FORMAT` does not exist just
-  before). That rename can replace a `FORMAT` that a parallel create wrote
-  at the same moment.
-  A rewrite renames the temp file over `FORMAT`. A crash can leave a temp
-  file; SliceFS does not read it.
-- For a new store, the header is written before `packs/` and `segments/`
-  exist. Thus a crash cannot leave data with no header. With `seed --hash`,
-  the first header has that hash, and SliceFS prints no hash-change line.
-  With `seed --chunk-profile MIN/AVG/MAX` (sizes in KiB) and a profile that
-  is not 4/8/32 KiB, the first header also has the `chunks` line and the
-  flag line `ro_compat chunk-profile <release>`. The default profile writes
-  neither line. With `seed --hash sha256`, the first header has the flag
-  line `incompat hash-sha256 <release>` right after the hash line.
-  With `seed --boundary-salt random` (32 bytes from `/dev/urandom`) or
-  `seed --boundary-salt <64 hex digits>`, the first header also has the
-  `boundary-salt` line and the flag line `ro_compat boundary-salt <release>`
-  (after the `chunks` lines). Without the option a new store has neither
-  line.
-  Every new header has the `node` line and the flag line
-  `incompat refs <release>` right after the first line. The node ID is 16
-  random bytes from `/dev/urandom`, made when the header is made: the
-  store is one node, and every commit object of the store carries the ID.
-  `seed` into a directory whose `segments/` already holds a segment file is
-  refused (M20) after the salt and profile checks and before any write.
-- A rewrite (`--hash` on `mount` or `seed`) changes only the hash line. All
-  other lines stay, in their order, also the `chunks` line, the flag lines
-  and the lines that this SliceFS does not know. If there is no hash line, the new hash line
-  becomes line 2. A rewrite to `sha256` also adds the flag line
-  `incompat hash-sha256 <release>` at the end, in the same header write,
-  when the header does not have it.
+Every new header has these lines, in this order:
 
-The header of a new store (format 9; the node ID is an example, and the
-release word of the flag is the value of `REFS_RELEASE`, now `v2.5`):
+1. the first line;
+2. `node <id>`: the node ID of the store, 16 random bytes from
+   `/dev/urandom`, made with the header. Every commit object of the store
+   carries it;
+3. `incompat refs v2.5` and `incompat engine v2.5`;
+4. `hash <name>`, and for `sha256` the flag line
+   `incompat hash-sha256 v2.3` right after it;
+5. for a chunk profile that is not 4/8/32 KiB: `chunks <min> <avg> <max>`
+   and `ro_compat chunk-profile v2.3`;
+6. for a boundary salt: `boundary-salt <salt>` and
+   `ro_compat boundary-salt v2.4`;
+7. for the new store of `slicefs rehash`: `rehash-of <id>`, the node ID of
+   the source store.
+
+`seed` makes a new store. These options set its header:
+
+- `seed --hash sha256` gives the hash line `sha256`.
+- `seed --chunk-profile MIN/AVG/MAX` (sizes in KiB) gives the profile.
+- `seed --boundary-salt random` (32 bytes from `/dev/urandom`) or
+  `seed --boundary-salt <64 hex digits>` gives the salt.
+
+The hidden option `--format-line` adds lines at the end of the header, for the tests of
+unknown flags. The whole text is parsed before the write, so a bad line
+makes no store. The flags of these lines do not refuse the `seed` that makes
+the store.
+
+`seed` into a store that has a header and a branch is refused, and nothing
+changes. Another salt (M18) or another profile (M16) is refused first, then
+a header that this build may not write (M1, M5, M6w), then the store itself
+(M20). A store that has the header and no branch is a `seed` that a crash
+stopped: the `seed` goes on.
+
+The header of a new store (`seed --branch host-a`; the node ID is a sample
+value):
 
 ```
-slicefs-store 9 (store header with feature flags, commits and refs)
-node 00112233445566778899aabbccddeeff
+slicefs-store 10 (engine store: header with feature flags, commits and refs)
+node 000102030405060708090a0b0c0d0e0f
 incompat refs v2.5
+incompat engine v2.5
 hash blake3-256
 ```
 
 The header of a new store with the chunk profile 16/64/256 KiB
-(`seed --chunk-profile 16/64/256`; `<release>` is the value of
+(`seed --chunk-profile 16/64/256`; the release word is the value of
 `CHUNK_PROFILE_RELEASE`):
 
 ```
-slicefs-store 9 (store header with feature flags, commits and refs)
-node 00112233445566778899aabbccddeeff
+slicefs-store 10 (engine store: header with feature flags, commits and refs)
+node 000102030405060708090a0b0c0d0e0f
 incompat refs v2.5
+incompat engine v2.5
 hash blake3-256
 chunks 16384 65536 262144
-ro_compat chunk-profile <release>
+ro_compat chunk-profile v2.3
 ```
 
-The header of a new store with the write hash SHA-256
-(`seed --hash sha256`; the release word is the value of
-`HASH_SHA256_RELEASE`, now `v2.3`):
+The header of a new store with the hash SHA-256 (`seed --hash sha256`; the
+release word is the value of `HASH_SHA256_RELEASE`):
 
 ```
-slicefs-store 9 (store header with feature flags, commits and refs)
-node 00112233445566778899aabbccddeeff
+slicefs-store 10 (engine store: header with feature flags, commits and refs)
+node 000102030405060708090a0b0c0d0e0f
 incompat refs v2.5
+incompat engine v2.5
 hash sha256
 incompat hash-sha256 v2.3
 ```
 
-The header of a new store with a boundary salt
-(`seed --boundary-salt random`; the digits are an example, and the release
-word is the value of `BOUNDARY_SALT_RELEASE`, now `v2.4`):
+The header of a new store with a boundary salt (`seed --boundary-salt` with
+a sample value; the release word is the value of `BOUNDARY_SALT_RELEASE`):
 
 ```
-slicefs-store 9 (store header with feature flags, commits and refs)
-node 00112233445566778899aabbccddeeff
+slicefs-store 10 (engine store: header with feature flags, commits and refs)
+node 000102030405060708090a0b0c0d0e0f
 incompat refs v2.5
+incompat engine v2.5
 hash blake3-256
 boundary-salt 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
 ro_compat boundary-salt v2.4
 ```
 
-The salt is an optional per-store key of the boundary hash of the metadata
-trees (the boundary rule of the trees). The default is no salt, so equal
-metadata gives equal tree nodes in every store. The salt is fixed when the
-store is made: SliceFS has no command to change it, and an existing store
-refuses any other salt (M18). The salt is not a secret: it is plain text in
-`FORMAT`.
+The salt is an optional key of the boundary hash of the metadata trees (see
+"Boundary salt"). The default is no salt, so equal metadata gives equal tree
+nodes in every store. The salt is fixed when the store is made: SliceFS has
+no command to change it, and an existing store refuses any other salt (M18).
+The salt is not a secret: it is plain text in the header.
 
-A header with one flag of each class (the names are examples, and
-`<release>` is the place of a release name):
+A header with one unknown flag of each class (three `--format-line`
+options; the names and the release `r-test` are samples):
 
 ```
-slicefs-store 9 (store header with feature flags, commits and refs)
-node 00112233445566778899aabbccddeeff
+slicefs-store 10 (engine store: header with feature flags, commits and refs)
+node 000102030405060708090a0b0c0d0e0f
 incompat refs v2.5
+incompat engine v2.5
 hash blake3-256
-compat example-feature <release>
-ro_compat example-read-feature <release>
-incompat example-new-feature <release>
+compat example-feature r-test
+ro_compat example-read-feature r-test
+incompat example-new-feature r-test
 ```
 
 ## Grammar and parse order
@@ -164,108 +184,78 @@ Lines are split into words at each space.
 |------|------|-------|
 | First line | `slicefs-store <number> [free text]` | `<number>` is decimal digits. The free text is optional and SliceFS does not read it. |
 | Flag line | `<class> <name> <release>` | Exactly three words. `<class>` is `compat`, `ro_compat` or `incompat`. |
-| Node line | `node <id>` | The random ID of the store. Exactly two words. `<id>` is exactly 32 digits of `0-9` and `a-f` (lowercase) and stands for 16 bytes. At most one node line. It always comes with the incompat flag `refs`, and the flag always comes with the line. A format 9 header has the line. Any other line that starts with the word `node` is an error (M9), not an other line. |
+| Node line | `node <id>` | The random ID of the store. Exactly two words. `<id>` is exactly 32 digits of `0-9` and `a-f` (lowercase) and stands for 16 bytes. At most one node line. It always comes with the incompat flag `refs`, and the flag always comes with the line. A format 10 header has the line. Any other line that starts with the word `node` is an error (M9). |
 | Hash line | `hash <name>` | Exactly two words. At most one hash line. No hash line means `blake3-256`. |
-| Chunks line | `chunks <min> <avg> <max>` | The FastCDC chunk profile of the store. Exactly four words. The sizes are in bytes, as decimal digits. They are powers of two with min < avg < max, max at most 16 MiB (16777216, the SliceFS limit and the fastcdc v2020 maximum), at least the fastcdc v2020 minimums (min 64 B, avg 256 B, max 1 KiB), and FastCDC must cut a run of zeros at max. At most one chunks line. It always comes with the ro_compat flag `chunk-profile`, and the flag always comes with the line. No chunks line means 4/8/32 KiB. |
-| Boundary-salt line | `boundary-salt <salt>` | The key of the boundary hash of the metadata trees. Exactly two words. `<salt>` is exactly 64 digits of `0-9` and `a-f` (lowercase) and stands for 32 bytes. At most one salt line. It always comes with the ro_compat flag `boundary-salt`, and the flag always comes with the line. No salt line means no salt. Any other line that starts with the word `boundary-salt` is an error (M9), not an other line. |
+| Chunks line | `chunks <min> <avg> <max>` | The FastCDC chunk profile of the store. Exactly four words. The sizes are in bytes, as decimal digits. They are powers of two with min < avg < max, max at most 16 MiB (16777216), and at least the FastCDC minimums (min 64 B, avg 256 B, max 1 KiB). FastCDC must cut a run of zeros at max. At most one chunks line. It always comes with the ro_compat flag `chunk-profile`, and the flag always comes with the line. No chunks line means 4/8/32 KiB. |
+| Boundary-salt line | `boundary-salt <salt>` | The key of the boundary hash of the metadata trees. Exactly two words. `<salt>` is exactly 64 digits of `0-9` and `a-f` (lowercase) and stands for 32 bytes. At most one salt line. It always comes with the ro_compat flag `boundary-salt`, and the flag always comes with the line. No salt line means no salt. Any other line that starts with the word `boundary-salt` is an error (M9). |
+| Rehash-of line | `rehash-of <id>` | The node ID of the source store of a rehash copy. Exactly two words, with an `<id>` as in the node line. At most one. Any other line that starts with the word `rehash-of` is an error (M9). |
 | Other line | any other text | An unknown setting (see the parse order). |
 
 - `<name>`: 1 to 64 characters; lowercase letters `a-z`, digits `0-9` and
   `-`; it starts and ends with a letter or a digit; no `--` (kebab-case).
-  A name occurs at most once in the header.
+  A flag name occurs at most once in the header.
 - `<release>`: 1 to 32 printable ASCII characters, with no space. It is the
   first SliceFS release that knows the flag. SliceFS shows it in messages
   and in `stats`. SliceFS never compares it.
-- An empty line, or a `hash` line that does not have exactly two words, is
-  an other line.
-- The node line is a store setting too. It comes with its flag, by the rule
-  below. SliceFS writes it in every new header.
-- The hash line is a store setting, not a flag. A hash name that this
-  SliceFS does not know is refused.
-- The chunks line is a store setting too. It comes with its flag, by the
-  rule below. SliceFS writes it only for a profile that is not 4/8/32 KiB;
-  a chunks line of 4/8/32 KiB with the flag is accepted.
-- The boundary-salt line is a store setting too. It comes with its flag, by
-  the rule below. SliceFS writes it only when `seed --boundary-salt` makes
-  the store.
+- A `hash` line that does not have exactly two words is an other line.
+- The node, hash, chunks, boundary-salt and rehash-of lines are store
+  settings, not flags. A hash name that this SliceFS does not know is
+  refused.
 
 Parse order:
 
 1. Read the number of the first line. If the first line does not have the
-   form `slicefs-store <number>`, stop (M4). If the number is not 9, stop
-   (M2 for a number from 0 to 6 and for 8, M17 for 7, M3 for a larger
-   number). A store of another
-   number can have another header layout, so SliceFS reads no more lines.
-2. Read all other lines. A bad flag line, a name that occurs two times, two
-   hash lines, a bad chunks line or two chunks lines stop the parse (M9).
-   These errors occur also when a flag is unknown. Then a chunks line with
-   no `chunk-profile` flag, a `chunk-profile` flag with no chunks line, or
-   a `chunk-profile` flag that is not ro_compat stops the parse (M9). A
-   `hash sha256` line with no `hash-sha256` flag, or a `hash-sha256` flag
-   that is not incompat, also stops the parse (M9). A `hash-sha256` flag
-   with no `hash sha256` line is valid: the store can still hold SHA-256
-   objects after the write hash went back. A line that starts with
-   `boundary-salt` and is not two words with a 64-digit lowercase hex
-   value, or a second `boundary-salt` line, stops the parse (M9). Then a
-   `boundary-salt` line with no `boundary-salt` flag, a `boundary-salt` flag
-   with no `boundary-salt` line, or a `boundary-salt` flag that is not
-   ro_compat stops the parse (M9). A line that starts with `node` and is
-   not two words with a 32-digit lowercase hex value, or a second `node`
-   line, stops the parse (M9). Then a `node` line with no `refs` flag, a
-   `refs` flag with no `node` line, a `refs` flag that is not incompat, or
-   a header with neither (a format 9 header needs a node line) stops the
-   parse (M9).
-3. Find the unknown flags: the flags whose name is not in `KNOWN_FLAGS`.
+   form `slicefs-store <number>`, stop (M4). If the number is below 10,
+   stop (M2). If it is above 10, stop (M3). A store of another number can
+   have another header layout, so SliceFS reads no more lines.
+2. Read all other lines in their order. A bad flag line, a flag name that
+   occurs two times, two hash lines, and a bad or second node, rehash-of,
+   chunks or boundary-salt line stop the parse (M9). These errors occur also
+   when a flag is unknown.
+3. Check the pairs, in this order (each failure is M9):
+   - a chunks line with no `chunk-profile` flag, a `chunk-profile` flag
+     with no chunks line, or a `chunk-profile` flag that is not ro_compat;
+   - the same three rules for the boundary-salt line and the flag
+     `boundary-salt`;
+   - a node line with no `refs` flag, a `refs` flag with no node line, a
+     `refs` flag that is not incompat, or a header with neither;
+   - no `engine` flag, or an `engine` flag that is not incompat;
+   - a `hash sha256` line with no `hash-sha256` flag, or a `hash-sha256`
+     flag that is not incompat. A `hash-sha256` flag with no `hash sha256`
+     line is valid.
+4. A rehash copy that is not done (a `rehash-of` line and no tag
+   `sys/rehash-done`) is refused at every open (M25).
+5. Find the unknown flags: the flags whose name is not in `KNOWN_FLAGS`.
    The strongest unknown flag decides:
    - an unknown incompat flag: refuse (M5);
    - else an unknown ro_compat flag: read-only;
    - else an unknown compat flag: go on, read and write.
    When a flag is unknown, other lines are allowed: they belong to the
    unknown feature.
-4. If no flag is unknown, an other line is an error (M9, `unknown setting`).
+6. If no flag is unknown, an other line is an error (M9, `unknown setting`).
 
-Rule for later phases: a new setting line always comes with a flag. Thus an
-older SliceFS never finds an unknown line without an unknown flag.
+Rule for later releases: a new setting line always comes with a flag. Thus
+an older SliceFS never finds an unknown line without an unknown flag.
 
 ## Flag classes
 
 What a SliceFS does when the header has a flag that it does not know (a
 known flag changes nothing in this table):
 
-| Class | Decision | Write commands (seed, gc, rehash) | Read commands (stats, scrub) | mount |
-|-------|----------|-----------------------------------|------------------------------|-------|
+| Class | Decision | Commands that write (seed, gc, rehash, a ref command that writes) | Commands that read (stats, scrub) | mount |
+|-------|----------|-------------------------------------------------------------------|------------------------------------|-------|
 | compat | go on | run | run | read-write mount |
 | ro_compat | read-only | refused (M6w) | run | read-only mount (M6), see the read-only mode |
 | incompat | refuse | refused (M5) | refused (M5) | refused (M5) |
 
 A SliceFS that knows the flag (the name is in its `KNOWN_FLAGS`) opens the
-store for read and write. A SliceFS of store format 8 or older refuses a
-format 9 store, because the first line has another number; a SliceFS that
-reads format 9 but does not know `refs` refuses it by the unknown incompat
-flag (M5).
+store for read and write. `rehash` reads its source, but the source must be
+a store that this build can write: its unknown flags would be lost in the
+copy.
 
 If the header has more than one unknown incompat flag, the message has one
 M5 text for each of them. If it has more than one unknown ro_compat flag,
-the messages name the first of them in the file.
-
-Comparison with ext4. ext4 has three feature masks in its superblock, with
-these meanings (from the kernel ext4 superblock documentation):
-
-- compat: the kernel can still read and write the file system;
-- ro_compat: the kernel can still mount it read-only;
-- incompat: the kernel should stop.
-
-The SliceFS classes use the same meanings. The differences:
-
-- A SliceFS flag is a named text line with a release. Thus a message can
-  name the flag and the release. ext4 has only bit numbers.
-- SliceFS also has a format number, for a change of the header layout
-  itself.
-- A read-only mount of a store with an unknown ro_compat flag never replays
-  the write log. If the store has a write log to replay, or a `mount.lock`,
-  that mount is refused (M7, M8). A store that this release can write has no
-  such limit: its mount replays the log first, also a mount of a tag or a pin
-  (see the end of the read-only mode section).
+the messages name the first of them in the header.
 
 ## Flag list
 
@@ -274,306 +264,307 @@ Store format 10 has five flags: `KNOWN_FLAGS` is `chunk-profile`,
 
 | Name | Class | Release | What it means |
 |------|-------|---------|---------------|
-| chunk-profile | ro_compat | `CHUNK_PROFILE_RELEASE` | The store has a FastCDC chunk profile that is not 4/8/32 KiB, in its `chunks` line. An older SliceFS can read the store: a reader takes each chunk length from the manifest entries, and its zero shortcut matches only zero chunks of its own max length (it reads all other chunks). It must not write the store: it would cut new data with 4/8/32 KiB, so a store would have two profiles, and a spliced file would not have the key of a new write of the same bytes. |
-| hash-sha256 | incompat | `HASH_SHA256_RELEASE` | The store has, or had, objects with SHA-256 IDs (tag 0x12). An older SliceFS cannot verify or read these objects, so it must not open the store. SliceFS writes the flag before the first SHA-256 object: in the first header of `seed --hash sha256`, in the same header write as the hash line of `mount --hash sha256`, and in the first header of the new store of `rehash --to sha256`. The flag stays when the write hash goes back to `blake3-256`, because SHA-256 objects can still be live. Removing it after a GC that proves no SHA-256 object is left is deferred. |
-| boundary-salt | ro_compat | `BOUNDARY_SALT_RELEASE` | The store has a boundary salt, in its `boundary-salt` line. An older SliceFS can read the metadata trees, because a reader follows the node keys and does not cut. It must not write the store: it would cut the trees with another rule (no salt), so equal data would get different tree nodes, and the trees of the store would mix two rules. Same reason as `chunk-profile`. |
-| refs | incompat | `REFS_RELEASE` | The store has a ref registry (the branches and the default ref) and commit objects that carry the node ID of the store, in its `node` line. An older SliceFS would not see the refs, and its GC would free the objects that they keep alive, so it must not open the store. Every new store has the flag, in its first header. |
-| engine | incompat | `ENGINE_RELEASE` | The store keeps its objects in the engine spaces (`pack/` and the others), not in the pack files of the chunk store of older formats. An older SliceFS cannot read them, so it must not open the store. Every format 10 header has the flag. |
+| chunk-profile | ro_compat | `CHUNK_PROFILE_RELEASE` | The store has a FastCDC chunk profile that is not 4/8/32 KiB, in its `chunks` line. A build that does not know the flag can read the store, but it would write it with another profile. |
+| hash-sha256 | incompat | `HASH_SHA256_RELEASE` | The store has objects with SHA-256 IDs (tag 0x12). A build that does not know the flag cannot verify these objects, so it must not open the store. SliceFS writes the flag in the first header of a store with the hash `sha256`: the store of `seed --hash sha256` and the copy of `rehash --to sha256`. |
+| boundary-salt | ro_compat | `BOUNDARY_SALT_RELEASE` | The store has a boundary salt, in its `boundary-salt` line. A build that does not know the flag can read the metadata trees, because a reader follows the node keys and does not cut. It must not write them: it would cut them with another rule (no salt). |
+| refs | incompat | `REFS_RELEASE` | The store has refs (branches, tags and pins) and commit objects that carry the node ID of the store, in its `node` line. A build that does not know refs would not see them, and its collector would free what they keep alive, so it must not open the store. Every new header has the flag. |
+| engine | incompat | `ENGINE_RELEASE` | The store keeps its objects in the engine spaces (`pack/`, `name/`, `branch/` and the others), not in the pack files of older formats. A build that does not know the flag must not open the store. Every format 10 header has the flag. |
 
-The release words are the constants `CHUNK_PROFILE_RELEASE`,
-`HASH_SHA256_RELEASE`, `BOUNDARY_SALT_RELEASE` and `REFS_RELEASE` in
-`header.rs`. The first two are `v2.3`, the first release that writes these
-flags. `BOUNDARY_SALT_RELEASE` is `v2.4` and `REFS_RELEASE` is `v2.5`.
+The release words are constants in `header.rs`. `CHUNK_PROFILE_RELEASE` and
+`HASH_SHA256_RELEASE` are `v2.3`, `BOUNDARY_SALT_RELEASE` is `v2.4`, and
+`REFS_RELEASE` and `ENGINE_RELEASE` are `v2.5`.
 
 Rule to add a flag:
 
-1. Choose the class by what an older SliceFS can do safely with a store
-   that uses the feature:
+1. Choose the class by what a build that does not know the flag can do
+   safely with a store that uses the feature:
    - it can read and write the store: `compat`;
    - it can only read the store: `ro_compat`;
    - it cannot read the store: `incompat`.
 2. Choose a short kebab-case name (see the grammar).
 3. The release is the first release that knows the flag.
 4. Add the name to `KNOWN_FLAGS` in `header.rs`.
-5. Write the flag line when the store first uses the feature.
+5. Write the flag line in the first header of a store that uses the
+   feature. A header is never rewritten.
 6. Add a row to the table above.
 
 ## Read-only mode
 
-A mount of a store with an unknown ro_compat flag is read-only:
+A mount of a store with an unknown ro_compat flag is read-only. The mount
+does these steps in this order:
 
-- The mount has the FUSE `RO` option.
-- It makes no `mount.lock` and no write-log segment.
-- It makes no `roots/` folder and no root lock file. It takes the lock of
-  its ref (`roots/<id>.lock`, shared) only when that file already exists, so
-  `root list` can show such a mount as not mounted (see
-  [docs/user/roots.md](../user/roots.md)).
-- It holds a shared `flock` on the store directory for the life of the
-  mount (the store lock, see below). This writes nothing to the store.
-- It opens the chunk store and the index read-only.
-- It does no write-log replay, and it starts no flusher, no online GC, no
-  segment GC and no commit timer.
-- It makes no `ctl/` folder and starts no request thread, so the root and pin
-  commands do not send requests to it (`root list` and `pin list` read the
-  store).
-- It does no commit at unmount.
-- It prints M6 on stdout, then the line `Ref: <id> (<name>), <kind>,
-  read-only.` for the ref that it opens (no such line for a store with no
-  refs). In place of the chunk store line of a
-  read-write mount, it prints `Chunk store: read-only.` (it runs no GC and
-  does no hole punch probe). The `Workers`, `Allocator`, `Compression of
-  new data` and `SliceFS mounted at` lines are as for every mount. There
-  is no `Replayed` line, because there is no replay.
+1. The header check of a mount.
+2. `--chunk-profile` with another profile than the store has: refused (M16).
+3. `--root`, or `--commit` with `--temp`: refused. These need a store that
+   this release can write.
+4. `--hash`: refused (M11).
+5. `--follow-interval` with a value that is not 0: refused.
+6. The store lock, shared (see "Store lock").
+7. A reader of the head commit of the branch (`--branch`, default the branch
+   of this host). The reader takes no hold and writes no lease record.
+8. The write log of the branch on this machine: when it has requests that
+   no commit covers, the mount is refused (M7). This release cannot replay
+   them.
+9. M6 on stdout, then the line `Chunk store: read-only.`
 
-The mount is refused when (SliceFS does the checks in this order):
+The mount then:
 
-- `--chunk-profile` names another profile than the store has (M16).
-- `--hash` is given (M11).
-- The store lock is held exclusive: a writable mount or a command that
-  needs no live mount runs now (M13).
-- `mount.lock` exists: the last mount did not end cleanly, or a mount runs
-  now (M8).
-- The write log has records to replay (M7).
+- has the FUSE `RO` option;
+- makes no `ctl/` folder and starts no request thread;
+- writes no write log, and starts no flusher, no commit timer, no collector
+  thread and no expiry pass;
+- does no commit at unmount.
 
 Each request that changes the store gets `EROFS` from the daemon, beside the
-kernel `RO` option. A backend may not honour `RO`, so the daemon does not rely
-on it. The requests are `setxattr`, `removexattr`, `write`, `create`, `mkdir`,
-`mknod`, `symlink`, `link`, `unlink`, `rmdir`, `rename` and `setattr`. An `open`
-with a write access mode, or with `O_TRUNC`, gets `EROFS` too. The check comes
-before the request changes anything or adds a record to the write log. Reads
-work as before. `fallocate` keeps its `ENOSYS` reply, as it changes nothing.
+kernel `RO` option. A backend may not honour `RO`, so the daemon does not
+rely on it. The requests are `setxattr`, `removexattr`, `write`, `create`,
+`mkdir`, `mknod`, `symlink`, `link`, `unlink`, `rmdir`, `rename` and
+`setattr`. An `open` with a write access mode, or with `O_TRUNC`, gets
+`EROFS` too. The check comes before the request changes anything or adds a
+record to the write log. Reads work as before.
 
-Commands that read: `stats`, `scrub`, and `mount` in this
-read-only mode. Commands that write: `seed`, `gc`, `rehash`.
+Commands that read: `stats`, `scrub`, and `mount` in this read-only mode.
+Commands that write: `seed`, `gc`, `rehash`, and a ref command that writes.
 
-### Store lock
+Two other mounts of a store that this release can write are read-only too,
+but they are not this mode:
 
-A read-only mount makes no `mount.lock`, so the commands that look for
-`mount.lock` do not see it. The store lock is how they see it:
+- A mount of a tag or a pin (`--root`) is a reader of its commit with a
+  hold, and it has the request thread.
+- A mount with `--read-only` is a reader of the head commit of its branch
+  with a hold. It has no lease, no journal and no `ctl/` folder.
 
-- The lock is a `flock` on the store directory (not on `FORMAT`: a header
-  rewrite replaces the `FORMAT` file, and a lock on the old file then
-  protects nothing).
+Both write nothing to the store but the hold.
+
+## Store lock
+
+- The store lock is a `flock` of the store directory. A store
+  `s3://BUCKET/PREFIX` has no directory: its lock is a `flock` of the file
+  `store.lock` in the folder of the store in `--local-dir`. That lock is a
+  lock of this machine for this store.
+- It is the mark of a reader that holds nothing that the collector respects:
+  a read-only mount of a store that this release can only read, and the
+  source of `rehash`. Each takes it shared, with a short retry (250 ms), and
+  holds it until it ends. Many readers hold it together.
+- It fences no writer. A writer (a mount, `seed`, a command that commits)
+  holds the lease of its branch, and a reader of a tag or a pin has a hold.
+  The engine collector respects both.
+- `slicefs gc` and the collector thread of a mount (`--gc-interval`) look
+  for this mark before a round (`refuse_beside_readers`): they take the lock
+  exclusive and drop it at once. When a reader holds it, `gc` is refused
+  (M27), and the collector thread runs no round and says so once.
+- `stats` and `scrub` show `Mounted` as `yes` when a reader holds the lock.
+- `rehash` takes no lock of the new store: the copy holds the lease of the
+  branch of the new store, so a second run into the same new store stops
+  with the busy text of the lease and changes no file.
 - A `flock` belongs to the open handle, and a child process that another
   thread of the process starts keeps a copy of each open handle until its
-  exec ends (on a busy host a spawn took up to 2 s). So each holder of the
-  store lock, of a root lock and of `ctl/server.lock` unlocks the lock
-  before it closes the handle (`header::Flock`). A close alone leaves the
-  lock to that copy, and the next take is refused.
-- A read-only mount takes it shared, with a short retry (250 ms), and holds it until the
-  mount ends. The order is: the header check reads `FORMAT`, then the
-  `--chunk-profile` check (M16), the `--hash`
-  check (M11), then the store lock
-  (M13), then the `mount.lock` check (M8), the write-log check (M7) and the
-  read-only open of the chunk store and the index. Thus the lock comes
-  after the read of `FORMAT`, and before every other read of the store.
-- The commands that need no live mount (`gc` with no `mount.lock`,
-  `seed`, `rehash`) take it
-  exclusive, with a short retry (250 ms), after their `mount.lock` check
-  (`seed`: first, before the header check). `rehash` takes the shared lock
-  of its source (it only reads it) and the exclusive lock of the new store,
-  and holds them while it runs. If one is held, they are refused (M14).
-- `rehash` keeps its temp files (the old-to-new map and the refcount sort
-  files) in `<new store>/rehash-tmp/`. It removes the directory at its end,
-  and also on an error that is not a crash. The map of `rehash --dry-run`
-  goes to the system temp dir (`TMPDIR`), not to the store.
-  Every writable open of a store removes what a crash left there.
-- The new store of `rehash` has a line `rehash-of <node ID of the source>`
-  in its header. Until the create-once tag `sys/rehash-done` exists, every open
-  of it is refused with `the copy of rehash into <store> is not done: run the
-  same slicefs rehash command again`.
-- A writer (a mount, `seed`, `rehash`) keeps the `.idx` entries of the pack
-  that it fills now in an external sort: 4 MiB in RAM, then sorted temp
-  files in `<store>/idx-tmp/` (#207). The seal of the pack merges them into
-  its `.idx` and removes them. Every writable open removes what a crash
-  left there; the pack then has no `.idx`, and the open scans it.
-- A power loss during `rehash` is tested by `scripts/power-loss/` (see
-  its README). The store is on LazyFS, which drops all unsynced data on
-  `clear-cache`. The rehash process is killed just before each of its
-  sync-type calls (`fsync`, `fdatasync`, `rename`), and at its end, and the
-  unsynced data is then dropped. After each crash the store must open with
-  the old roots or the new roots, scrub must be clean, the files must be
-  equal to the source, and a rerun must finish the job. The test does not
-  model a lost rename or a missing directory sync (LazyFS makes renames
-  durable at once), torn writes, or a crash during the rerun.
-- `stats` shows `Mounted` as `yes` when `mount.lock` exists or the store
-  lock is held, also while an offline `gc` runs. (It takes the lock
-  exclusive and drops it at once, so a mount or a `gc`, `seed` or `rehash`
-  command that starts at the same moment can be refused, M13, M14 or M15.)
-- A writable mount takes it exclusive, with a short retry (250 ms), before it looks at
-  `mount.lock`, and holds it for the life of the daemon: it is released
-  last, after the final commit, the segment clean-up and the removal of
-  `mount.lock`. If it is held, the mount is refused (M15) and `mount.lock`
-  is not touched (it belongs to the holder). With the lock held, an existing
-  `mount.lock` is a crash leftover, and the dirty-mount replay runs. Thus
-  two writable mounts of one store cannot run at the same time (#201).
-  After the store lock, a writable mount takes the root lock of its ref
-  (`roots/<id>.lock`, exclusive; it makes the file). It holds it for the life
-  of the daemon and releases it after the file system ends, before
-  `mount.lock` and the store lock. A held root lock refuses the mount.
-  `slicefs unmount` returns only after the daemon has exited (with
-  `--store`: when the store lock is free), at most 30 s; so a mount or a
-  command right after it is not refused (M15, M14).
+  exec ends (on a busy host a spawn took up to 2 s). So each holder unlocks
+  the lock before it closes the handle (`header::Flock`). A close alone
+  leaves the lock to that copy, and the next take is refused.
 - On a file system with no `flock`, there is no lock, and the commands run
-  as with no read-only mount.
-- A mount of a store that this release can write (a writable mount, and a
-  tag or a pin mount) has a request thread for the root and pin commands.
-  The thread holds an exclusive `flock` on `ctl/server.lock` for its whole
-  life. The mount takes this lock with a short retry (250 ms), right after
-  the root lock of its ref. Before that, it makes `ctl/` (mode 0700) or sets
-  its mode, and removes every other file in `ctl/`. A `ctl/` of another user
-  refuses the mount, and a `server.lock` that is not a regular file is
-  removed. The open of the lock and the writes of the replies follow no
-  symlink. The thread starts last,
-  after the flusher, the online GC and the commit timer. A client probes the
-  lock shared, once, with no retry, and never makes the file: a held lock is
-  a live server. The kernel frees the lock when the process ends, also at a
-  crash. The unmount stops the thread before the final commit, so the lock
-  is free before the store lock. On a file system with no `flock`, the
-  server takes no lock, so no client sees it (see
-  [docs/user/limits.md](../user/limits.md)).
+  as with no reader.
 
-Rule for later releases: only a SliceFS that knows the ro_compat flag can
-write the store. Before it writes a store that a read-only mount can use,
-each of its commands that writes takes the store lock exclusive (or
-refuses), also a read-write mount, `seed` and a header rewrite. In this
-release, `gc`, `seed`, `rehash` and a
-read-write mount take it.
+### Rehash copy
 
-The checks above are the same with `--root <ref>`. The mount then opens the
-commit of that ref (a branch, a tag or a pin) read-only, from the tree of that
-commit and not from the head. Without `--root` it opens the default branch. It
-writes no switch record, so the head stays with its owner. A temp ref is
-refused with the command that keeps it as a branch (`slicefs root set <store>
-<ref> kind branch`). `--commit <hash> --temp` is refused before any lock with
-`a temporary branch needs a store that this release can write`.
+- The new store of `rehash` has the line
+  `rehash-of <node ID of the source>` in its header, from its first write. Until the create-once tag
+  `sys/rehash-done` exists, every open of it is refused (M25). `rehash`
+  makes that tag last.
+- `rehash` keeps its temp files in the folder `rehash-tmp` of the new store
+  directory (for a store `s3://BUCKET/PREFIX`: in the folder of the store in
+  `--local-dir`). It removes the folder at its end, and also on an error
+  that is not a crash. The map of `rehash --dry-run` goes to a new folder in
+  the system temp dir (`TMPDIR`), not to the store.
 
-A mount of a tag or a pin on a store that this release can write is also
-read-only, but it is not this mode. It takes the exclusive store lock and
-`mount.lock`, as a writable mount does, and it holds both until it ends. It
-replays a write log that a crash left onto the ref that owns the log, and
-commits it, so the log is empty before the mount opens the tag. It never
-refuses a store for a write log. Then it opens the chunk store read-only and
-loads the tree of the commit of the tag or the pin. It writes no switch record
-and no write log, runs no commit, and starts no flusher, no online GC, no
-commit timer and no expiry pass. It makes `ctl/` and starts only the request
-thread of the root and pin commands (see the store lock above). It takes the lock of the ref (`roots/<id>.lock`)
-shared, and only when that file exists.
+## The request spool
+
+`ctl/` is the request spool of a mount (`crates/slicefs/src/ctl.rs`). Only
+`root commit` asks a live mount through it; the other ref commands need no
+mount. The folder is `ctl` in the store directory, and for a store
+`s3://BUCKET/PREFIX` it is `ctl` in the folder of the store in
+`--local-dir`.
+
+- A writable mount, and a mount of a tag or a pin of a store that this
+  release can write, make `ctl/` with mode 0700, or set that mode. A `ctl`
+  that is not a directory, or whose owner is not the user of the mount,
+  refuses the mount.
+- The mount refuses to start when a live mount of the store holds
+  `ctl/mounted.lock`. Then it removes every file in `ctl/` except the
+  regular files `server.lock` and `mounted.lock`, and takes both locks
+  exclusive. The open of a lock file follows no symlink.
+- `ctl/mounted.lock` is held from the start of the mount to the end of its
+  stop. It fences no writer. It tells `unmount` and `stats` that a mount of
+  this store runs on this machine.
+- `ctl/server.lock`: the request thread holds an exclusive `flock` on it for
+  its whole life. A client tests it with one shared take and no retry, and
+  never makes the file.
+- A request is one file, named by a UUIDv7. The client writes `<id>.req.tmp`
+  and renames it to `<id>.req`. The server renames `<id>.req` to
+  `<id>.running` (the claim), runs the request, writes `<id>.res.tmp` (mode
+  0600, made new, so a symlink is not followed), renames it to `<id>.res`,
+  and removes `<id>.running`. The client reads `<id>.res` and removes it.
+- A request and a reply are JSON with `schema` 1. The server reads at most
+  1 MiB of a request (`MAX_BODY`). No request file and no reply file is
+  synced: they are not durable state.
+- A mount of a store that this release can only read, and a mount with
+  `--read-only`, make no `ctl/`.
+- On a file system with no `flock`, the server takes no lock, so no client
+  sees it (see [docs/user/limits.md](../user/limits.md)).
 
 ## Messages
 
-`{store}` is the store path as given on the command line.
+`{store}` is the store path as given on the command line. The texts of M9,
+M10 and M12 name `{store}/FORMAT`: that is the header object.
 
 | Id | When | Text |
 |----|------|------|
-| M1 | The store has data in packs/ or segments/, but no FORMAT file. | `{store} has data but no store header (the file FORMAT is missing). This SliceFS does not open a store with no header.` |
-| M2 | The format number is 0 to 6, or 8. | `{store} was made by an older SliceFS ({what}). The store format changed without a migration: copy the files out with the older version, then into a new store` |
-| M3 | The format number is larger than 9. | `{store} was made by a newer SliceFS (store format {n}). This SliceFS reads store format {known} only.` |
-| M4 | The first line does not have the form slicefs-store and a number. | `{store}: unknown store format {line:?}` |
+| M1 | The store has a tag or a branch, but no header. | `{store} has data but no store header (the tag sys/format is missing). This SliceFS does not open a store with no header.` |
+| M2 | The format number of the header is below 10. | `{store}: store format {n} is not supported: this SliceFS reads format {known}, and no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md).` |
+| M3 | The format number is above 10. | `{store} was made by a newer SliceFS (store format {n}). This SliceFS reads store format {known} only.` |
+| M4 | The first line does not have the form slicefs-store and a number. Also the first line of a `FORMAT` file with no number. | `{store}: unknown store format {line:?}` |
 | M5 | An unknown incompat flag, for any command. | `{store} uses the feature {name}, which needs SliceFS {release} or later. This SliceFS cannot open it.` |
 | M6 | An unknown ro_compat flag: the mount is read-only (printed on stdout). | `Mounting read-only: {store} uses the feature {name}, which needs SliceFS {release} or later to write.` |
 | M6w | An unknown ro_compat flag, for a command that writes. | `{store} uses the feature {name}, which needs SliceFS {release} or later to write. This SliceFS can only read it.` |
-| M7 | A read-only mount, and the write log has records to replay. | `{store} has {n} request(s) in its write log. They must be replayed, but this SliceFS can only mount the store read-only (feature {name} needs SliceFS {release} or later). Mount it once with SliceFS {release} or later.` |
-| M8 | A read-only mount, and mount.lock exists. | `{store}/mount.lock exists: the last mount did not end cleanly, or a mount runs now. This SliceFS can only mount the store read-only (feature {name} needs SliceFS {release} or later) and cannot replay the write log.` |
+| M7 | A read-only mount, and the write log has requests to replay. | `{store} has {n} request(s) in its write log. They must be replayed, but this SliceFS can only mount the store read-only (feature {name} needs SliceFS {release} or later). Mount it once with SliceFS {release} or later.` |
 | M9 | A line of the header is bad. | `{store}/FORMAT line {k}: {reason}: {line:?}` |
-| M10 | FORMAT is larger than 64 KiB. | `{store}/FORMAT is larger than 64 KiB; it is not a SliceFS store header.` |
-| M11 | A read-only mount with the option --hash. | `{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so --hash cannot change its write hash.` |
-| M13 | A read-only mount while a writable mount, gc, seed or rehash holds the store lock. | `{store} is in use: it is mounted to write, or a command that writes it (gc, seed or rehash) runs now. Mount it when that mount or command ends.` |
-| M14 | gc (offline), seed or rehash while a mount or another of these commands holds the store lock. | `{store} is in use: it is mounted, or another command (gc, seed or rehash) runs now. Unmount it or let that command end first.` |
-| M15 | A writable mount while another mount, gc, seed or rehash holds the store lock. | `{store} is in use: it is mounted, or a command (gc, seed or rehash) runs now. Unmount it or let that command end first.` |
+| M10 | The header object is larger than 64 KiB. | `{store}/FORMAT is larger than 64 KiB; it is not a SliceFS store header.` |
+| M11 | A read-only mount with the option `--hash`. | `{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so --hash cannot change its write hash.` |
+| M12 | The header object is not UTF-8 text. | `{store}/FORMAT is not UTF-8 text; it is not a SliceFS store header.` |
 | M16 | `seed` or `mount` with `--chunk-profile` that differs from the profile of the store (also a read-only mount). Nothing in the store changes. | `{store} has the chunk profile {have}; --chunk-profile {want} is another profile. The chunk profile of a store is fixed when the store is made.` |
-| M17 | The format number is 7 (a store of release v2.3.0). | `{store} was made by SliceFS v2.3.0 (store format 7, flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
 | M18 | `seed` with `--boundary-salt` on an existing store whose salt differs (also a store with no salt, and always for `random`). Nothing in the store changes. | `{store} has {have}; --boundary-salt {want} is another salt. The boundary salt of a store is fixed when the store is made.` |
-| M19 | A mount (writable or read-only) of a store with a format 9 header whose root record fields are not prolly trees (an interim build with flat maps wrote format 8, so its store gets M2 first). Nothing in the store changes (a mount with `--hash` records that hash in FORMAT before the store loads, as for any store). | `{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
-| M20 | `seed` into a directory whose `segments/` already holds a segment file (an existing store). The salt and profile checks (M18, M16) come first. Nothing in the store changes. | `{store} already holds a store (segments/ has data). seed makes a new store only: seed into a new directory.` |
+| M19 | A mount of a store whose root record fields are not prolly trees (a store of a development build with flat maps). Nothing in the store changes. | `{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 10 only, and no migration tool exists. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
+| M20 | `seed` into a store that has a header and a branch, and a create of a header when the tag is there. Nothing in the store changes. | `{store}: the store exists: sys/format is there. A store is made one time: use a new directory.` |
+| M21 | A directory with a `FORMAT` file whose first line has a number. | `{store}: store format {n} in a FORMAT file is not supported: this SliceFS keeps the format in the store engine; no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md).` |
+| M22 | `--hash` with another hash than the store has (`seed`, `mount`). | `{store} has the hash {have}; --hash {want} is another hash. The hash of a store is fixed when the store is made: copy the store with` `slicefs rehash --to {want}`. |
+| M23 | The `hash` line names another hash than the ID of the header object. | `{store}: the header says hash {line}, but its object id is made with {id}. The store is damaged or was edited.` |
+| M24 | The tag `sys/format` names an object of another kind, or its ID has a tag byte of no known hash. | `{store}: the tag sys/format is not a store header: {what}` |
+| M25 | An open of a rehash copy that is not done. | `the copy of rehash into {store} is not done: run the same slicefs rehash command again` |
+| M26 | A reader cannot take the shared store lock. | `{store} is in use: a command that holds the store lock runs now. Run the command again when it ends.` |
+| M27 | `gc` while a reader holds the store lock. | `{store} is in use: a read-only mount or a rehash reads it and holds nothing that the collector respects. Wait until it ends, then run gc again.` |
+| M28 | The header is not there after its write. | `{store}: the tag sys/format is missing after its write` |
+| M29 | `rehash` opens a copy whose header has no `rehash-of` line. | `{store} is not a copy that slicefs rehash writes (its header has no rehash-of line)` |
+| M30 | A new header with a hash that this SliceFS does not know. | `the hash {name} is not a hash that this SliceFS knows` |
 
 The values in the texts:
 
-- `{name}` and `{release}`: the words of the flag line.
-- `{n}` in M3: the format number of the store. `{known}` in M3: 9, the
-  format number of this SliceFS. `{n}` in M7: the number of records in the
-  write log.
+- `{name}` and `{release}`: the words of the flag line. `{name}` in M30: the
+  name of the hash.
+- `{n}` in M2, M3 and M21: the format number of the store. `{known}` in M2
+  and M3: 10, the format number of this SliceFS. `{n}` in M7: the number of
+  requests in the write log.
 - `{have}` in M16: the profile of the store; `{want}`: the profile of the
-  option. Each is printed as `<min>/<avg>/<max> KiB` (in bytes, with `B`,
-  when a size is not whole KiB).
+  option. Each is printed as `<min>/<avg>/<max> KiB`, or in bytes with `B`
+  when a size is not whole KiB.
 - `{have}` in M18: `a boundary salt` or `no boundary salt`; `{want}`: the
   option as given (`random`, or the 64 hex digits).
+- `{have}` and `{want}` in M22: the hash names. `{line}` in M23: the name in
+  the `hash` line; `{id}`: the hash of the ID.
+- `{what}` in M24: `its kind is {kind}, not 10`, or
+  `the id tag byte {tag} names no hash that this SliceFS knows`.
 - `{k}` in M9: the line number (the first line is 1). `{line:?}` in M4 and
   M9: the line, in double quotes.
 - `{reason}` in M9 is one of:
   - `bad feature flag line`
   - `the feature {name} is listed twice`
   - `two hash lines`
+  - `bad node line`
+  - `two node lines`
+  - `bad rehash-of line`
+  - `two rehash-of lines`
   - `bad chunks line`
   - `two chunks lines`
+  - `bad boundary-salt line`
+  - `two boundary-salt lines`
   - `chunks line with no chunk-profile flag`
   - `chunk-profile flag with no chunks line`
   - `the feature chunk-profile must be ro_compat`
-  - `bad boundary-salt line`
-  - `two boundary-salt lines`
   - `boundary-salt line with no boundary-salt flag`
   - `boundary-salt flag with no boundary-salt line`
   - `the feature boundary-salt must be ro_compat`
-  - `bad node line`
-  - `two node lines`
   - `node line with no refs flag`
   - `refs flag with no node line`
   - `the feature refs must be incompat`
-  - `a format 9 header needs a node line`
+  - `a format 10 header needs a node line` (line 1)
+  - `a format 10 header needs the engine flag` (line 1)
+  - `the feature engine must be incompat`
   - `hash sha256 with no hash-sha256 flag`
   - `the feature hash-sha256 must be incompat`
   - `unknown setting`
-- `{what}` in M2 is one of:
-  - `metadata in vt0/` (format 0 to 4)
-  - `224-bit object IDs` (format 5)
-  - `store format 6, no feature flags` (format 6)
-  - `store format 8, no commits or refs` (format 8)
 
-Other texts:
+Texts of other files:
 
-- FORMAT is not UTF-8 text:
-  `{store}/FORMAT is not UTF-8 text; it is not a SliceFS store header.`
-- `gc` or `rehash` on a path with none of the directories `pack/`, `name/` and
-  `branch/`, and no FORMAT file (the command makes nothing there; the text is
-  in `content.rs`):
+- `gc`, `rehash`, `stats`, `scrub` or a ref command on a directory with none
+  of the folders `pack/`, `name/` and `branch/` and no `FORMAT` file
+  (`content.rs`; the command makes nothing there):
   `store not found at {store}: no pack/, name/ or branch/ directory`
+- The same commands on a store `s3://BUCKET/PREFIX` with no tag and no
+  branch (`content.rs`):
+  `store not found at {store}: it has no tag and no branch`
+- A writable mount of a store with no header (`mount.rs`):
+  `store not found at {store}: it has no header (the tag sys/format); make one with: slicefs seed`
 
 ## Stats
 
-`slicefs stats` shows four lines after the line `Mounted`:
+`slicefs stats` shows the header after the line `Mounted`. A new store
+(`slicefs stats --branch host-a <store>`):
 
 ```
-Store format     : 9
+Mounted          : no
+Store format     : 10
 Chunk profile    : 4/8/32 KiB
 Feature flags    : incompat refs (needs SliceFS v2.5; known here)
+                   incompat engine (needs SliceFS v2.5; known here)
 Access           : read-write
 ```
 
+- `Mounted`: `yes` when a reader holds the store lock, when a mount of the
+  store runs on this machine (`ctl/mounted.lock`), or when a branch has a
+  writer (its lease).
 - `Store format`: the format number, or `none (no store header yet)` for an
   empty store with no header. The read writes nothing.
-- `Chunk profile`: the FastCDC min/avg/max of the store, from the
-  `chunks` line, or 4/8/32 KiB when there is no chunks line (also for an
-  empty store with no header).
-- `Feature flags`: `none` (a store that has no flag; every format 9 store has
-  `refs`), or one line for each flag in the form
+- `Chunk profile`: the FastCDC min/avg/max of the store, from the `chunks`
+  line, or 4/8/32 KiB when there is no chunks line (also for an empty store
+  with no header).
+- `Feature flags`: `none` (a store that has no flag; every format 10 store
+  has `refs` and `engine`), or one line for each flag in the form
   `<class> <name> (needs SliceFS <release>; known here)` or
   `... unknown here)`. The order is compat, then ro_compat, then incompat.
   The first line has the label; the next lines start with 19 spaces.
 - `Access`: `read-write`, or `read-only` for a store with an unknown
   ro_compat flag. (A store with an unknown incompat flag is refused, M5.)
 
-With `--json`, the same data is in four fields:
+With `--json`, the same data is in five fields:
 
 ```
-"format": 9,
-"flags": {"compat": [], "ro_compat": [], "incompat": [{"name": "refs", "release": "v2.5", "known": true}]},
-"chunk_profile": {"min": 4096, "avg": 8192, "max": 32768},
-"access": "read-write"
+  "mounted": false,
+  "format": 10,
+  "flags": {
+    "compat": [],
+    "ro_compat": [],
+    "incompat": [
+      {
+        "name": "refs",
+        "release": "v2.5",
+        "known": true
+      },
+      {
+        "name": "engine",
+        "release": "v2.5",
+        "known": true
+      }
+    ]
+  },
+  "chunk_profile": {
+    "min": 4096,
+    "avg": 8192,
+    "max": 32768
+  },
+  "access": "read-write"
 ```
 
 - `format`: the number, or `null` for an empty store with no header.
-- `flags`: three lists. Each entry is
-  `{"name": "<name>", "release": "<release>", "known": false}`.
+- `flags`: three lists. Each entry has `name`, `release` and `known`.
 - `chunk_profile`: the FastCDC min, avg and max chunk sizes of the store,
   in bytes.
 - `access`: `read-write` or `read-only`.
