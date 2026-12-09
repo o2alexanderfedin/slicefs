@@ -231,10 +231,10 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
 
 **Research flags** (run `/gsd-plan-phase <N> --research-phase`): Phase 38 (the lab uses `aws-sdk-s3`, the same client as the D4 reference backend, so the comparison and the product share one client; conditional-write behavior of the emulators under a threaded race; the C compiler for `aws-lc-rs` in the Docker image; what a faithful device mock needs), Phase 39 (the epoch rule of B, the GC protocol and the `Maintenance` surface of C, part size against the 10,000-part cap), Phase 41 (the crash window of log and head, the CAS cost of a large registry checkpoint (D3)), Phase 42 (conditional writes in the `aws-sdk-s3` version and in both emulators, the sweep of abandoned multipart uploads, the grace bound of the GC, a default build with no tokio or TLS). Skip for Phases 37, 40 and 43: standard patterns.
 
-- [ ] **Phase 37: Baseline and pre-registration** - baseline of the unmodified code with an A/A noise floor, the `std::fs` and `MemIo` inventories, the frozen scoring rule and the open owner decisions
-- [ ] **Phase 38: Lab, mocks and conformance suite** - `labs/storage-lab/`, the fault world, the NVMe 2.0 device mock, 14+ conformance properties, the S3 emulator lane with its create race, the bench driver
-- [ ] **Phase 39: Three prototypes** - A (file-ish), B (blobs, refs with CAS, log), C (batch object engine), each on local FS, the S3 emulator and the fault world, with equal time boxes
-- [ ] **Phase 40: Bench, score and ADR** - 3 designs x 3 backends scored with the frozen rule, NVMe facts re-checked, one ADR, a review of each prototype, the losers archived as tags
+- [x] **Phase 37: Baseline and pre-registration** - baseline of the unmodified code with an A/A noise floor, the `std::fs` and `MemIo` inventories, the frozen scoring rule and the open owner decisions (closed 2026-12-09 by the v2.5 audit: done in part. BASE-02 done; BASE-03 done in part, the rest superseded by ADR 0001; BASE-01 dropped, owner 2026-12-08)
+- [x] **Phase 38: Lab, mocks and conformance suite** - `labs/storage-lab/`, the fault world, the NVMe 2.0 device mock, 14+ conformance properties, the S3 emulator lane with its create race, the bench driver (closed 2026-12-09 by the v2.5 audit: done. LAB-06 on CI run 47226519602, accepted by the owner 2026-12-08; the long runs are not run, superseded by ADR 0001)
+- [x] **Phase 39: Three prototypes** - A (file-ish), B (blobs, refs with CAS, log), C (batch object engine), each on local FS, the S3 emulator and the fault world, with equal time boxes (closed 2026-12-09 by the v2.5 audit: superseded by ADR 0001, with records. PROTO-04 done; PROTO-03 and PROTO-05 done in another form; PROTO-01 and PROTO-02 superseded in part)
+- [x] **Phase 40: Bench, score and ADR** - 3 designs x 3 backends scored with the frozen rule, NVMe facts re-checked, one ADR, a review of each prototype, the losers archived as tags (closed 2026-12-09 by the v2.5 audit: done in another form. ADR 0001 is the output; DEC-01 superseded; DEC-02 moved to the NVMe backend milestone; DEC-03 accepted with deviations, owner 2026-12-08)
 - [x] **Phase 41: Mount SliceFS on the new store** - chunk store, head, segments, FORMAT and mount lock on `storage-engine`, local disk and S3 emulators, one branch per machine, other machines read-only (completed 2026-12-07)
 - [x] **Phase 42: Reference S3 backend** - an optional `aws-sdk-s3` crate that passes the conformance suite against the emulator, with streamed parts and the engine collector as GC (completed 2026-12-07)
 - [x] **Phase 42.1: Composition root: DI/IoC wiring in main** - library API configured in code (builder), one `Config` (code, flags, env, TOML file), one `App`, one store-open factory, no global select state; the CLI is a thin user of the library (completed 2026-12-08)
@@ -251,7 +251,9 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
   3. A pre-registration document is committed and dated before the first prototype measurement (the git history shows the order). It holds the criteria, the weights, the hard gates, the workloads, the run counts, the noise rule, the "no bench loss" tolerance rule, the tie-break, and a decision for each of D3, D5, D6 and D8-D11
   4. After the freeze, a change to the pre-registration is a dated amendment that names its reason; no earlier text is rewritten
 
-**Plans**: 7/10 plans executed
+**Plans**: 8/10 (7 plans executed; 37-09 done outside the plan; 37-08 and 37-10 not run, closed by the v2.5 audit, see below)
+
+**Disposition (v2.5 audit, 2026-12-09)**: closed, done in part. BASE-02 is done. BASE-03 is done in part: `PREREG.md` was frozen on 2026-12-07 at `d2eef508`, after the quick prototype speed runs of 2026-12-03; the scored use is superseded by ADR 0001 (owner, 2026-12-03) and the QUAL-02 use by the drop of QUAL-02 (owner, 2026-12-08). BASE-01 is dropped (owner, 2026-12-08; REQUIREMENTS.md, QUAL-02 row: the baseline is not run again); 8 of 11 cells stay as a record in `runs/` (PR #381). `scripts/baseline/check-phase37.sh` and `scripts/baseline/run-all.sh` are deleted (they call the deleted `index-bench`); git keeps them at `d2eef508`. Source: `.planning/v2.5-MILESTONE-AUDIT.md`, evidence in `.planning/v2.5-reconcile-37-40.md`.
 
 Plans:
 **Wave 1**
@@ -270,11 +272,11 @@ Plans:
 - [x] 37-07-PLAN.md — PREREG.md draft with score formulas, gates, workloads, run counts, noise and tolerance rules
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 37-08-PLAN.md — the full baseline runs (10 warm, 5 cold per cell) and the census
-- [ ] 37-09-PLAN.md — owner review of PREREG.md, freeze commit and PREREG.freeze record
+- [ ] 37-08-PLAN.md — the full baseline runs (10 warm, 5 cold per cell) and the census — NOT RUN as a plan: 8 of 11 cells complete on a loaded host (PR #381); the rest dropped with BASE-01 (owner, 2026-12-08)
+- [x] 37-09-PLAN.md — owner review of PREREG.md, freeze commit and PREREG.freeze record — done outside the plan: frozen 2026-12-07 at `d2eef508` (`PREREG.freeze`)
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 37-10-PLAN.md — BASELINE.md with the generated A/A floor, host state and sync mode; full phase check
+- [ ] 37-10-PLAN.md — BASELINE.md with the generated A/A floor, host state and sync mode; full phase check — NOT RUN: dropped with BASE-01 (owner, 2026-12-08)
 
 ### Phase 38: Lab, mocks and conformance suite
 
@@ -292,17 +294,19 @@ Plans:
 
 Plans:
 **Wave 1**
-- [ ] 38-01-PLAN.md — tracer: the workspace, the whole facade, a first fault world, the stub candidate and the property root_after_objects; isolation check (LAB-01)
+- [x] 38-01-PLAN.md — tracer: the workspace, the whole facade, a first fault world, the stub candidate and the property root_after_objects; isolation check (LAB-01)
 
 **Wave 2** *(after 38-01 Task 2; no shared files)*
-- [ ] 38-02-PLAN.md — crates `world` and `devices`: the whole fault world, the NVMe 2.0 device mock, the stock KV mock (LAB-02, LAB-03)
-- [ ] 38-04-PLAN.md — crate `bench`: workloads W1 to W5, counts first, injected latency, CSV for tolerance.py (LAB-05)
+- [x] 38-02-PLAN.md — crates `world` and `devices`: the whole fault world, the NVMe 2.0 device mock, the stock KV mock (LAB-02, LAB-03)
+- [x] 38-04-PLAN.md — crate `bench`: workloads W1 to W5, counts first, injected latency, CSV for tolerance.py (LAB-05)
 
 **Wave 3**
-- [ ] 38-03-PLAN.md — crates `conformance` and `stub`: 19 properties, each with a broken stub that fails it (LAB-04); Task 1 can start in wave 2
-- [ ] 38-05-PLAN.md — crate `s3-world`, CI lanes, the list of long tests and the LAB-06 record (the crate `s3-lane` is built outside the plans)
+- [x] 38-03-PLAN.md — crates `conformance` and `stub`: 19 properties, each with a broken stub that fails it (LAB-04); Task 1 can start in wave 2
+- [x] 38-05-PLAN.md — crate `s3-world`, CI lanes, the list of long tests and the LAB-06 record (the crate `s3-lane` is built outside the plans)
 
-Written but NOT RUN in these plans: the race on the two S3 servers (criterion 4 stays open), the 1 GiB memory tests (part of criterion 3), the full-size bench runs.
+Written but NOT RUN in these plans: the race on the two S3 servers, the 1 GiB memory tests (part of criterion 3), the full-size bench runs.
+
+**Disposition (v2.5 audit, 2026-12-09)**: closed, done. Criterion 4 is met by CI run `47226519602` of `storage-lab.yml` (2026-12-03, `252b4ade`): `create_race ... ok` on VersityGW and on RustFS. The owner accepted this run as the LAB-06 result on 2026-12-08; `labs/storage-lab/LONG-TESTS.md` records it. The lab 1 GiB run is not run; the product test `big_objects_memory_1gib` covers the memory aim (2026-12-04). The full-size bench runs are not run; ADR 0001 removed the score that needed them. Source: `.planning/v2.5-MILESTONE-AUDIT.md`, evidence in `.planning/v2.5-reconcile-37-40.md`.
 
 ### Phase 39: Three prototypes
 
@@ -315,7 +319,9 @@ Written but NOT RUN in these plans: the race on the two S3 servers (criterion 4 
   3. For each prototype, a table points to a test or to code for each of the contract rules R1-R10 (batch calls, no host-only assumptions, fencing epoch, durability barrier, append returns offset, live set in sorted batches, binary keys, host fallback, limits from `info()`)
   4. The three prototypes had equal time boxes; their lines of code and days spent are recorded in one table
 
-**Plans**: TBD
+**Plans**: none (built outside GSD plans; the brief is `39-BRIEF.md`, the records are the `39-*.md` files)
+
+**Disposition (v2.5 audit, 2026-12-09)**: closed, superseded by ADR 0001 (owner, 2026-12-03, "design C now"), with records. PROTO-04 is done (`RULES.md` of each prototype). PROTO-03 is done in another form: design C was written again in the product and passes the product conformance suite (Phases 41 and 42). PROTO-05 is done in another form (times and lines in more than one file). PROTO-01 and PROTO-02 are superseded in part: A and B pass the fault world and a real directory, and 4 of 18 S3 properties (`39-FIX2-RESULTS.md`). Source: `.planning/v2.5-MILESTONE-AUDIT.md`, evidence in `.planning/v2.5-reconcile-37-40.md`.
 
 ### Phase 40: Bench, score and ADR
 
@@ -328,7 +334,9 @@ Written but NOT RUN in these plans: the race on the two S3 servers (criterion 4 
   3. The ADR names the chosen design and each rejected design with its reasons, lists the owner decisions, and lists the crash checks that were not done per backend
   4. A reviewer other than the prototype author read each prototype against the criteria and the findings are in the ADR; the losing prototypes are archived as git tags
 
-**Plans**: TBD
+**Plans**: none
+
+**Disposition (v2.5 audit, 2026-12-09)**: closed, done in another form. ADR 0001 (`docs/design/adr/0001-storage-design-c.md`) is the output. DEC-01 is superseded by ADR 0001 (no score was computed). DEC-02 moves to the milestone of the NVMe backend (owner, 2026-12-08; dated note in ADR 0001). DEC-03 is accepted with deviations (owner, 2026-12-08): A and B stay in `labs/storage-lab/` on `develop` with no tags; the ADR does not hold the review findings, the list of owner decisions or the crash checks per backend. Source: `.planning/v2.5-MILESTONE-AUDIT.md`, evidence in `.planning/v2.5-reconcile-37-40.md`.
 
 ### Phase 41: Mount SliceFS on the new store
 
@@ -560,10 +568,10 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 37. Baseline and pre-registration | 7/10 | In Progress | - |
-| 38. Lab, mocks and conformance suite | 0/TBD | Not started | - |
-| 39. Three prototypes | 0/TBD | Not started | - |
-| 40. Bench, score and ADR | 0/TBD | Not started | - |
+| 37. Baseline and pre-registration | 8/10 | Closed, done in part (v2.5 audit) | 2026-12-09 |
+| 38. Lab, mocks and conformance suite | 5/5 | Complete (v2.5 audit) | 2026-12-09 |
+| 39. Three prototypes | - | Closed, superseded by ADR 0001 (v2.5 audit) | 2026-12-09 |
+| 40. Bench, score and ADR | - | Closed, ADR 0001 (v2.5 audit) | 2026-12-09 |
 | 41. Mount SliceFS on the new store | 35/35 | Complete    | 2026-12-07 |
 | 42. Reference S3 backend | 2/2 | Complete    | 2026-12-07 |
 | 42.1. Composition root: DI/IoC wiring in main | 10/10 | Complete    | 2026-12-08 |
