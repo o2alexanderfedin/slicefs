@@ -245,20 +245,13 @@ enum Dst {
 /// (unfinished or done), or something else (refused). Writes nothing.
 fn classify_dst(app: &impl StoreOpener, dst: &Path, src: &Path, node: [u8; 16], target: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>) -> Result<Dst, Error> {
     // An S3 store has no folder to list: its header and its data tell.
-    if !crate::store_spec::StoreSpec::is_s3(dst) {
-        let mut entries = match std::fs::read_dir(dst) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Dst::New),
-            Err(e) => return Err(e.into()),
-        };
-        if entries.next().is_none() {
-            return Ok(Dst::New);
-        }
+    if !crate::store_spec::StoreSpec::is_s3(dst) && crate::backend::dir::missing_or_empty(dst)? {
+        return Ok(Dst::New);
     }
     let parsed = header::read(app, dst).ok().flatten().and_then(|text| header::parse(dst, &text).ok());
-    // A directory with engine directories only, and no tag, no branch and no
-    // segment, is what a crash leaves between the first write of the header
-    // and its publish: it is new.
+    // A directory with engine directories only, and no tag and no branch, is
+    // what a crash leaves between the first write of the header and its
+    // publish: it is new.
     if parsed.is_none() && header::only_engine_leftovers(app, dst)? {
         return Ok(Dst::New);
     }
@@ -289,8 +282,9 @@ pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args:
         (false, None) => return Err("rehash writes a new store: give the path of the new store after the path of the source".into()),
         (_, d) => d,
     };
+    // A URL is compared by its text; two directories also by their real path.
     if let Some(d) = dst
-        && (d == src || std::fs::canonicalize(d).is_ok_and(|d| std::fs::canonicalize(src).is_ok_and(|s| s == d)))
+        && (d == src || (!crate::store_spec::StoreSpec::is_s3(d) && !crate::store_spec::StoreSpec::is_s3(src) && crate::backend::dir::same_place(d, src)))
     {
         return Err(format!("{} is the source store: rehash writes a copy, so give another path", d.display()).into());
     }
@@ -357,17 +351,13 @@ pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args:
         ));
     }
 
-    // Step 2: the header of the new store, before its first object.
-    let on_disk = !crate::store_spec::StoreSpec::is_s3(dst);
-    if on_disk {
-        std::fs::create_dir_all(dst)?;
-    }
+    // Step 2: the header of the new store, before its first object. The engine
+    // open of the create makes the directory of a directory store and the
+    // directories above it, and syncs each new name; the publish of the tag
+    // makes the header durable.
     if let Dst::New = kind {
         header::create_copy(app, dst, target, target_profile, tree_salt, node)?;
         progress("rehash: header of the new store written");
-    }
-    if on_disk {
-        std::fs::File::open(dst)?.sync_all()?;
     }
     hook(args, Step::Created)?;
 

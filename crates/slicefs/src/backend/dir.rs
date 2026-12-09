@@ -1,6 +1,86 @@
-//! The free space of the disk that holds a store directory: [`space`].
+//! The steps of a store command that only a directory store has: the free
+//! space of its disk ([`space`]), the probes of its directories, the line of
+//! the `FORMAT` file of an older store, the checks of a new target directory
+//! and the compare of two paths. These are free functions of the directory
+//! backend, not methods of a backend trait: a command calls them only for a
+//! store that is a directory, and a URL store does its own step.
 
+use std::io::Read;
 use std::path::Path;
+
+use crate::header::FORMAT_FILE;
+
+/// The directories that the engine makes when it opens a directory store, and
+/// `local` for its scratch space.
+pub const STORE_DIRS: [&str; 8] = ["pack", "name", "lease", "gc", "branch", "moved", "temp", "local"];
+
+/// The first line of the `FORMAT` file in `dir` (the header of an older
+/// SliceFS), from at most 256 bytes of the file. `None` when the file is not
+/// there. Another read error is an error. For the refusal of an older store
+/// (`header::read` and the create of a header).
+pub fn old_format_line(dir: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let f = match std::fs::File::open(dir.join(FORMAT_FILE)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    f.take(256).read_to_end(&mut bytes)?;
+    let end = bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len());
+    bytes.truncate(end);
+    Ok(Some(bytes))
+}
+
+/// True when `dir` has the directory `name/` of the engine: it can hold a
+/// header. A header read of any other directory opens nothing, so it makes
+/// nothing there (`header::read`, `header::rehash_done`).
+pub fn has_names(dir: &Path) -> bool {
+    dir.join("name").is_dir()
+}
+
+/// True when `dir` has the directory `name/` or `branch/`: it can hold a tag
+/// or a branch. With neither, `header::has_data` opens nothing.
+pub fn has_name_or_branch(dir: &Path) -> bool {
+    ["name", "branch"].iter().any(|d| dir.join(d).is_dir())
+}
+
+/// True when `dir` looks like a store: it has `pack/`, `name/` or `branch/`,
+/// or the `FORMAT` file of an older store (the header check then refuses
+/// it). For `content::require_store`, before gc, rehash, stats and scrub.
+pub fn looks_like_store(dir: &Path) -> bool {
+    ["pack", "name", "branch"].iter().any(|d| dir.join(d).is_dir()) || dir.join(FORMAT_FILE).is_file()
+}
+
+/// True when each entry of `dir` is one of the [`STORE_DIRS`] and a
+/// directory. A missing `dir` is an error. For `header::only_engine_leftovers`
+/// (a rehash target that a crash left).
+pub fn only_store_dirs(dir: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || !STORE_DIRS.iter().any(|d| entry.file_name() == *d) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// True when `dir` is not there or has no entry. For the target of a rehash:
+/// such a directory is a new store.
+pub fn missing_or_empty(dir: &Path) -> std::io::Result<bool> {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => Ok(entries.next().is_none()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// True when the paths `a` and `b` are one directory: both resolve to a real
+/// path (with the symlinks and `..` resolved), and the two are equal. A path
+/// that is not there is never the same. For the check of rehash that the
+/// target is not the source.
+pub fn same_place(a: &Path, b: &Path) -> bool {
+    std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
+}
 
 /// The space of the disk that holds `path`: `statvfs`, and `statfs(2)` when
 /// `statvfs` gives no block count (exFAT on macOS).
@@ -33,7 +113,107 @@ pub fn space(path: &Path) -> Option<(u64, u64, u64, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::space;
+    use super::*;
+    use crate::header::FORMAT_FILE;
+
+    /// The names of the entries of `dir`, sorted.
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    /// The old format line: the first line of the FORMAT file (at most 256
+    /// bytes), `None` with no file; another read error is an error.
+    #[test]
+    fn the_old_format_line_is_the_first_line_of_the_file() {
+        let d = tempfile::TempDir::new().unwrap();
+        assert_eq!(old_format_line(d.path()).unwrap(), None);
+        assert_eq!(old_format_line(&d.path().join("missing")).unwrap(), None, "a missing directory has no file");
+        std::fs::write(d.path().join(FORMAT_FILE), "slicefs-store 9 (x)\nnode y\n").unwrap();
+        assert_eq!(old_format_line(d.path()).unwrap().as_deref(), Some(&b"slicefs-store 9 (x)"[..]));
+        std::fs::write(d.path().join(FORMAT_FILE), vec![b'a'; 300]).unwrap();
+        assert_eq!(old_format_line(d.path()).unwrap().map(|l| l.len()), Some(256), "at most 256 bytes are read");
+        std::fs::write(d.path().join(FORMAT_FILE), "").unwrap();
+        assert_eq!(old_format_line(d.path()).unwrap().as_deref(), Some(&b""[..]));
+        let e = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(e.path().join(FORMAT_FILE)).unwrap();
+        assert!(old_format_line(e.path()).is_err(), "a FORMAT that is a directory is a read error");
+    }
+
+    /// The store probes: `name/`; `name/` or `branch/`; and the probe of
+    /// `require_store` (`pack/`, `name/`, `branch/` or the old FORMAT file).
+    #[test]
+    fn the_store_probes_look_for_the_engine_directories() {
+        let d = tempfile::TempDir::new().unwrap();
+        let missing = d.path().join("missing");
+        for p in [d.path(), missing.as_path()] {
+            assert!(!has_names(p) && !has_name_or_branch(p) && !looks_like_store(p), "{}", p.display());
+        }
+        for dir in ["pack", "name", "branch"] {
+            let s = tempfile::TempDir::new().unwrap();
+            std::fs::create_dir(s.path().join(dir)).unwrap();
+            assert!(looks_like_store(s.path()), "{dir}");
+            assert_eq!(has_names(s.path()), dir == "name", "{dir}");
+            assert_eq!(has_name_or_branch(s.path()), dir != "pack", "{dir}");
+        }
+        let f = tempfile::TempDir::new().unwrap();
+        std::fs::write(f.path().join("name"), b"").unwrap();
+        assert!(!has_names(f.path()) && !looks_like_store(f.path()), "a file name/ is no directory");
+        std::fs::write(f.path().join(FORMAT_FILE), b"x").unwrap();
+        assert!(looks_like_store(f.path()), "an old FORMAT file is a store");
+        assert!(!has_name_or_branch(f.path()));
+        let g = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(g.path().join(FORMAT_FILE)).unwrap();
+        assert!(!looks_like_store(g.path()), "a FORMAT directory is no FORMAT file");
+    }
+
+    /// The engine-dir check: true when each entry is a directory of the
+    /// engine; false for any other entry; a missing directory is an error.
+    #[test]
+    fn only_the_engine_directories_pass_the_leftover_check() {
+        let d = tempfile::TempDir::new().unwrap();
+        assert!(only_store_dirs(d.path()).unwrap(), "an empty directory");
+        for name in STORE_DIRS {
+            std::fs::create_dir(d.path().join(name)).unwrap();
+        }
+        assert!(only_store_dirs(d.path()).unwrap(), "{:?}", entries(d.path()));
+        std::fs::create_dir(d.path().join("mine")).unwrap();
+        assert!(!only_store_dirs(d.path()).unwrap(), "another directory");
+        let f = tempfile::TempDir::new().unwrap();
+        std::fs::write(f.path().join("pack"), b"").unwrap();
+        assert!(!only_store_dirs(f.path()).unwrap(), "a file with the name of an engine directory");
+        assert!(only_store_dirs(&f.path().join("missing")).is_err());
+        assert!(only_store_dirs(&f.path().join("pack")).is_err(), "a file is no directory");
+    }
+
+    /// The empty check: a missing and an empty directory are empty; a
+    /// directory with any entry is not; a file is an error.
+    #[test]
+    fn a_missing_or_empty_directory_is_empty() {
+        let d = tempfile::TempDir::new().unwrap();
+        assert!(missing_or_empty(&d.path().join("missing")).unwrap());
+        assert!(missing_or_empty(d.path()).unwrap());
+        std::fs::write(d.path().join("x"), b"").unwrap();
+        assert!(!missing_or_empty(d.path()).unwrap());
+        assert!(missing_or_empty(&d.path().join("x")).is_err(), "a file is no directory");
+    }
+
+    /// Two paths name the same place when both resolve to one real path: a
+    /// symlink and a `..` path do; a missing path is never the same.
+    #[test]
+    fn the_same_place_resolves_links_and_dots() {
+        let d = tempfile::TempDir::new().unwrap();
+        let a = d.path().join("a");
+        std::fs::create_dir_all(a.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&a, d.path().join("link")).unwrap();
+        assert!(same_place(&a, &a));
+        assert!(same_place(&a, &d.path().join("link")));
+        assert!(same_place(&a, &a.join("sub").join("..")));
+        assert!(!same_place(&a, &a.join("sub")));
+        assert!(!same_place(&a, &d.path().join("missing")));
+        assert!(!same_place(&d.path().join("missing"), &d.path().join("missing")), "a missing path is not a place");
+    }
 
     /// A real directory gives the numbers of the disk that holds it.
     #[test]

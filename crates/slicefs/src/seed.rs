@@ -22,7 +22,7 @@ use slicefs_traits::metadata::{InodeMeta, InodeId, MetadataStore};
 use std::os::unix::fs::PermissionsExt;
 
 /// M20: `seed` into a store that exists (its tag `sys/format` is there and
-/// its `segments/` already holds a segment).
+/// it has a branch).
 pub fn msg_store_has_data(store: &Path) -> String {
     crate::header::msg_store_exists(store)
 }
@@ -92,14 +92,11 @@ pub fn run_seed_full(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Seed takes no store lock: it writes the branch of this host, and it
     // takes the lease of that branch below, so a mount of the branch (or
-    // another seed) makes it fail with `BranchBusy`. The directory is made
-    // first so a new store can be made in it.
-    if !crate::store_spec::StoreSpec::is_s3(store_path) {
-        std::fs::create_dir_all(store_path)?;
-    }
-    // Then the source, before any store write: a bad source path must not
-    // make the header (it fixes the chunk profile) or the packs of a store
-    // with no data.
+    // another seed) makes it fail with `BranchBusy`. The store directory is
+    // not made here: the engine open of the header write makes it.
+    // First the source, before any store write: a bad source path must not
+    // make the header (it fixes the chunk profile), the packs of a store with
+    // no data or the store directory.
     let source_meta = std::fs::metadata(source_dir).map_err(|e| format!("source {}: {e}", source_dir.display()))?;
     if !source_meta.is_dir() {
         return Err(format!("source {} is not a directory", source_dir.display()).into());
@@ -109,8 +106,8 @@ pub fn run_seed_full(
     // `sys/format` is looked at first and read only, so a refused seed writes
     // nothing. A salt or profile that differs is refused first (M18, M16),
     // then a header that this build may not write (M1, M5, M6w), then a store
-    // whose `segments/` holds a segment is refused (M20). A store that has the
-    // header and no segment is a seed that a crash stopped: it goes on.
+    // that has a branch is refused (M20). A store that has the header and no
+    // branch is a seed that a crash stopped: it goes on.
     if crate::header::read(app, store_path)?.is_some() && has_branch(app, store_path)? {
         content::check_seed_options(app, store_path, profile, salt)?;
         crate::header::check(app, store_path, crate::header::Want::Write)?;
@@ -178,17 +175,13 @@ pub fn run_seed_full(
 /// True when the store has a branch: one or more of its branches has a record.
 /// A header with no branch is a seed that a crash stopped (see
 /// `header::has_data`), and the same seed goes on.
+///
+/// It runs after `header::read` found a header, so the store is there; the
+/// branches are listed through the engine for every backend.
 fn has_branch(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool> {
-    if crate::store_spec::StoreSpec::is_s3(store) {
-        let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
-        let engine = crate::store_spec::open_store(app, &spec, &OpenMode::bare())?;
-        return Ok(!engine.list_branches("", None, 1).map_err(|e| std::io::Error::other(chunk_store::engine::map_err(e)))?.is_empty());
-    }
-    match std::fs::read_dir(store.join("branch")) {
-        Ok(mut entries) => Ok(entries.next().transpose()?.is_some()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    }
+    let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
+    let engine = crate::store_spec::open_store(app, &spec, &OpenMode::bare())?;
+    Ok(!engine.list_branches("", None, 1).map_err(|e| std::io::Error::other(chunk_store::engine::map_err(e)))?.is_empty())
 }
 
 /// Recursively walk `dir_path`, creating inodes/dirs/manifests under `parent_ino`.
@@ -322,6 +315,43 @@ mod tests {
         assert!(!store_dir.path().join("segments").exists(), "no segment file: the head is in the engine");
         assert!(store_dir.path().join("pack").is_dir(), "pack/ must exist after seed (metadata nodes)");
         assert!(!store_dir.path().join("vt0").exists(), "nothing is stored in vt0/ any more");
+    }
+
+    /// A seed into a store path whose parent directories are not there makes
+    /// the store (the engine open makes the directories), and the branch of
+    /// this host reads back.
+    #[test]
+    fn test_seed_makes_a_store_whose_parent_is_missing() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let dir = make_tempdir();
+        let store = dir.path().join("a").join("b").join("store");
+        let source_dir = make_tempdir();
+        std::fs::write(source_dir.path().join("f.txt"), b"hello").unwrap();
+        run_seed(&app, &store, source_dir.path(), None).expect("seed failed");
+        drop(seeded(&store));
+        assert!(has_branch(&app, &store).unwrap(), "the branch of this host is there");
+    }
+
+    /// A seed with a bad source fails before the store is made: the store
+    /// path stays missing.
+    #[test]
+    fn test_seed_with_a_bad_source_makes_no_store_directory() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let dir = make_tempdir();
+        let store = dir.path().join("store");
+        let err = run_seed(&app, &store, &dir.path().join("missing"), None).unwrap_err().to_string();
+        assert!(err.contains("missing"), "{err}");
+        assert!(!store.exists(), "a failed seed makes no store directory");
+    }
+
+    /// [`has_branch`]: a store with the header and no branch (a seed that a
+    /// crash stopped) has no branch; through the engine.
+    #[test]
+    fn test_has_branch_of_a_store_with_the_header_only() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let dir = make_tempdir();
+        crate::header::create(&app, dir.path()).unwrap();
+        assert!(!has_branch(&app, dir.path()).unwrap());
     }
 
     /// Seed commits the commit object to the branch of this host as the root of

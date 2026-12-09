@@ -506,6 +506,29 @@ fn refuse_a_new_store_that_is_the_source() {
     let e = err_text(run_rehash(&app, &store, Some(&store), Some("sha256"), None, false));
     assert!(e.contains("is the source store"), "{e}");
     assert_eq!(tree(&store), files);
+    // Other paths of the same directory: a symlink and a `..` path.
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&store, &link).unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    for same in [link, dir.path().join("sub").join("..").join("store")] {
+        let e = err_text(run_rehash(&app, &store, Some(&same), Some("sha256"), None, false));
+        assert!(e.contains("is the source store"), "{}: {e}", same.display());
+    }
+    assert_eq!(tree(&store), files);
+}
+
+/// A copy into a new path whose parent directories are not there: the open
+/// of the copy makes them, and the copy is done and opens.
+#[test]
+fn a_copy_into_a_path_with_a_missing_parent_is_made() {
+    let app = common::app(None);
+    let dir = seeded_small();
+    let store = dir.path().join("store");
+    let dst = dir.path().join("a").join("b").join("copy");
+    rehash_report_with(&app, &args(&store, &dst, "sha256", false), &mut |_| {}).unwrap();
+    assert!(is_done(&dst), "the copy is done");
+    assert_eq!(slicefs_cli::open::open_read_only(&app, &dst).unwrap().hasher().name(), "sha256");
+    assert_eq!(live_tags(&dst), BTreeSet::from([0x12]), "every live id has the SHA-256 tag");
 }
 
 /// A path that exists and is not a copy of this source is refused and not
