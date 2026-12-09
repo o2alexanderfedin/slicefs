@@ -1545,6 +1545,19 @@ mod tests {
             assert!(!d.path().join(FORMAT_FILE).exists(), "{what}: no header is written");
             assert!(read(&app, d.path()).unwrap().is_none(), "{what}: still no header");
         }
+        // A file in name/ or branch/ that is no engine record is no tag and no
+        // branch: the engine does not list it, so it is no data, as for an
+        // S3 store. A write makes the header.
+        for dir in ["name", "branch"] {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(d.path().join(dir)).unwrap();
+            std::fs::write(d.path().join(dir).join("x"), b"").unwrap();
+            assert!(!has_data(&app, d.path()).unwrap(), "{dir}");
+            for want in [Want::Read, Want::Mount] {
+                assert_eq!(check(&app, d.path(), want).unwrap(), Opened { header: None, access: Access::ReadWrite }, "{dir} {want:?}");
+            }
+            assert!(check(&app, d.path(), Want::Write).unwrap().header.is_some(), "{dir}");
+        }
         for dir in [None, Some("pack")] {
             let d = tempfile::tempdir().unwrap();
             if let Some(dir) = dir {
