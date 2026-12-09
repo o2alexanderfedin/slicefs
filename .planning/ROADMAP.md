@@ -271,7 +271,21 @@ Not tagged (owner decides). Closeout: override_closeout (Phases 37 to 40 have no
   4. With `--workers 1`, a mount answers other requests while one write waits on a busy store.
   5. A crashed machine remounts its own branch with no 15-minute wait, shown by a test on `develop`. #313 and #174 are closed with their evidence, and the Linux job of `ci.yml` has a job-level `timeout-minutes`.
 
-**Plans**: TBD
+**Plans**: 5 plans
+
+Plans:
+**Wave 1**
+- [ ] 44-01-PLAN.md — #325 fork/adopt collector race: red race tests at 5 points, live-names digest re-read after the second lease read (wave 1)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 44-02-PLAN.md — #356 ro_compat read-only mount, scrub and stats take a hold lease (wave 2)
+- [ ] 44-03-PLAN.md — #174 one deadline per request, bounded gate read, flush/fsync pause outside the gate, no-progress pool watchdog, --workers limit (wave 2)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 44-04-PLAN.md — #174 busy-store retry parked off the request thread, destroy drain, IN-01/02/04 (wave 3)
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 44-05-PLAN.md — CI Linux job limit from the measured rule; close #313, #174, #325, #356 with evidence; map the #170 items (wave 4)
 
 ### Phase 45: Virtual time in tests
 
