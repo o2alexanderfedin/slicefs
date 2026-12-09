@@ -11,8 +11,8 @@
 #   --gate         the same, and exit 1 also while a prod hit is store-path
 #   --self-test    run the cases of the script on small fixture trees
 # The script can run from any directory. It prints repo-relative paths only.
-# It needs bash, awk (BSD awk or mawk), grep, find and sort. It does not need
-# cargo or rg.
+# It needs bash, awk (BSD awk, mawk or gawk; the GitHub runner has gawk, where
+# RT is a built-in name), grep, find and sort. It does not need cargo or rg.
 #
 # Kinds of hits (from the path and the #[cfg(test)] regions):
 #   prod   a hit in production code
@@ -25,8 +25,8 @@
 #   local-backend  the storage layer and the directory backend of slicefs
 #   host-local     local by contract (D8), or host scratch
 #   not-storage    user files, mount points, mutexes, library lookup
-#   store-path     a std::fs call on a store path; to move behind the
-#                  backend or to delete (plans 43-04 and 43-05)
+#   store-path     a std::fs call on a store path; none is left after plans
+#                  43-04 and 43-05, and the rules of this class stay as guards
 #   unclassified   no rule matches
 # A test hit has the class test, a bench hit the class bench.
 #
@@ -167,10 +167,11 @@ self_test() {
     printf '%s\n' "$2" > "$t/tree/$1"
   }
   # run_case <name> <want default rc> <want gate rc> <want hit class>
+  # The stderr of both runs goes to files; a failed case prints them.
   run_case() {
-    out=$(bash "$t/tree/scripts/storage-inventory.sh" --fixture 2> /dev/null)
+    out=$(bash "$t/tree/scripts/storage-inventory.sh" --fixture 2> "$t/err")
     rc=$?
-    bash "$t/tree/scripts/storage-inventory.sh" --fixture --gate > /dev/null 2>&1
+    bash "$t/tree/scripts/storage-inventory.sh" --fixture --gate > /dev/null 2> "$t/err-gate"
     rcg=$?
     local cls
     cls=$(printf '%s\n' "$out" | awk -F"$TAB" '$1 == "hit" { print $4 }' | sort -u | tr '\n' ' ')
@@ -178,6 +179,8 @@ self_test() {
       echo "ok    $1"
     else
       echo "FAIL  $1: default=$rc (want $2) gate=$rcg (want $3) classes=[$cls] (want [$4 ])"
+      sed 's/^/      stderr: /' "$t/err"
+      sed 's/^/      stderr (--gate): /' "$t/err-gate"
       fails=$((fails + 1))
     fi
   }
