@@ -1,180 +1,142 @@
-# Chunk store: FastCDC + BLAKE3 in pack files (#15, #8, #10, #4)
+# Chunk store: FastCDC chunks and tagged object IDs
 
-Status: historical. Phase 41 deleted the store that this page describes
-(pack files with an LSM index, GC sweep, punch and compaction). The
-`ChunkStore` of SliceFS is now a front over the storage engine (see
-`docs/design/adr/0001-storage-design-c.md` and `crates/chunk-store/src/engine.rs`).
-What follows is the design of the deleted store.
+The `ChunkStore` of SliceFS is a front over the storage engine
+(`crates/chunk-store/src/engine.rs`). Every call site of SliceFS uses it, for
+file content and for metadata nodes. The engine keeps the objects in packs
+(see "Where the objects go" below).
 
-Original status: design. It replaces the blockset store (`data-id`, one file per
-object in `vt0/`). There is no migration: the store format can change
-without backward compatibility (no deployments yet). A store in the old
-format is rejected at open with a clear message.
-
-## Why
-
-Measured on the macOS CI round trip (Boost 1.85, 77,655 files, FSKit):
-
-- `write` takes 4.6 ms and `fsync` 3.35 ms per call in SliceFS. A 28 KB file
-  needs about 7 objects of about 4 KB. Each object is a temporary file, a
-  write, a rename, and at `fsync` an `fsync` of each file. Together these
-  calls take about one third of the copy time; FSKit takes the rest.
-- One file per object: APFS uses 4 KiB units, so a 4,206-byte object uses
-  8 KiB (+50 % on disk). `vt0/` holds more than 100,000 files.
-- blockset chunks at 3.4 MB/s of CPU. FastCDC 8 KiB + BLAKE3 does 530 to
-  910 MB/s, and it stores less data on all three Boost series (#17).
-- Objects are not compressed (#10). On random data the format uses about
-  1.55 bytes for each byte of file data.
+The crate has four parts: the front (`engine`), the file layer (`file`: a
+stream of bytes cut into chunks, and a tree of manifests), the lock shim with
+its rank check (`sync`), and the lock timing recorder (`lock_stats`). The
+hashers, the chunk profile and the external sort are in the crate
+`object-core`. The crate `chunk-store` re-exports them.
 
 ## Goals
 
-- Chunking: FastCDC v2020, average 8 KiB (min 4 KiB, max 32 KiB). The minimum is one
-  4 KiB disk block; min 2 KiB stored less than 1 % less data on source trees and
-  tars, with 5-9 % more chunks.
-  The profile (min/avg/max) is per store: `Options::profile` (a
-  `ChunkProfile`), read back with `ChunkStore::profile()`. It is set at
-  `seed` (`--chunk-profile MIN/AVG/MAX`, in KiB) and kept in FORMAT (the
-  `chunks` line and the ro_compat flag `chunk-profile`, see
-  `docs/design/store-format.md`). The default is 4/8/32 KiB. The max is
-  at most 16 MiB (`ChunkProfile::MAX_LIMIT`), which bounds the stream
-  buffer (see "Memory of a stream" below). The five measured profiles
-  (max up to 512 KiB) are in `docs/research/chunk-profiles.md`. Metadata
-  values (`metadata::store_io`) are cut with the same profile as file
-  data. Manifest node boundaries (`LEAF_ENTRIES`, `NODE_MIN`, `is_cut` on
-  IDs) do not depend on the profile.
-- Object ID: a hash tag byte, then the hash of the uncompressed bytes, the
-  full 256 bits (33 bytes in all, the size of the `ObjectKey` that the
-  metadata uses; collision strength 128 bits). The default hash is BLAKE3.
-  The store is meant to be global and decentralized, so the IDs keep all
-  bits of the hash and name the hash they use (see "Object IDs and the
-  hash"). Dedup does not depend on compression.
-- Objects go into append-only pack files: one `fsync` for each pack and
-  commit, not one for each object.
-- Compression: zstd, per object, only when it makes the object smaller.
-- Crash safety with the write log (`docs/design/write-log.md`): a root never
-  refers to an object that is not durable.
-- Online GC deletes and compacts packs.
-
-Not in scope: overlays and re-chunk at commit (#20 part 2), fine-grained
-locks (#21), and prolly trees for metadata (#19). The format leaves room for
-them.
+- Chunks: FastCDC v2020, average 8 KiB (min 4 KiB, max 32 KiB). The minimum
+  is one 4 KiB disk block. A min of 2 KiB stored less than 1 % less data on
+  source trees and tars, with 5-9 % more chunks.
+- One chunk profile (min/avg/max) for each store: `Options::profile` (a
+  `ChunkProfile`), read back with `ChunkStore::profile`. The command `seed`
+  sets it for a new store (`--chunk-profile MIN/AVG/MAX`, in KiB). The store
+  header keeps it: the line `chunks` and the ro_compat flag `chunk-profile`
+  (see [store-format.md](store-format.md)). The store header is the object
+  under the tag `sys/format`. The default is 4/8/32 KiB. The max is at most
+  16 MiB (`ChunkProfile::MAX_LIMIT`). This limit bounds the stream buffer (see
+  "Memory of a stream" below). The profile is fixed when the store is made:
+  `--chunk-profile` with another profile is refused. The five measured
+  profiles (max up to 512 KiB) are in
+  [chunk-profiles.md](../research/chunk-profiles.md).
+- Metadata values (`metadata::store_io`) are cut with the same profile as
+  file data. The cuts of the manifest nodes (`LEAF_ENTRIES`, `NODE_MIN`,
+  `is_cut` on IDs) do not depend on the profile.
+- Object ID: a hash tag byte, then the hash of the uncompressed bytes, all
+  256 bits (33 bytes in all, the size of the `ObjectKey` of the metadata;
+  collision strength 128 bits). The default hash is BLAKE3. The store is to be
+  global and decentralized, so the IDs keep all bits of the hash and name the
+  hash (see "Object IDs and the hash").
+- One hash for each store, fixed when the store is made.
+- Compression: zstd, per object, only when it makes the object smaller (see
+  "Compression").
+- A commit refers only to objects that are durable (see "Durability").
 
 ## Objects
 
 | Kind | Content | Made by |
 |---|---|---|
 | chunk | file data, one FastCDC chunk | file writes |
-| node | serialized metadata: a tree node of a metadata map, a manifest node, a root record, a commit | commit |
+| node | serialized metadata: a tree node of a metadata map, a manifest node, a page of a manifest list, a root record, a commit | commit |
 
-Both kinds are content-addressed by a tagged hash (33 bytes, type `ObjectId`).
-A chunk and a node with the same bytes are the same object; the kind is not
-part of the ID.
+Both kinds are content-addressed by a tagged hash (33 bytes, type
+`ObjectId`). The ID is the hash of the bytes only. Thus a chunk and a node
+with the same bytes are the same object.
+
+`ChunkStore::put` stores an object with no links. `ChunkStore::put_kind`
+stores an object of a kind and records its links, so that the collector of
+the engine can follow them. Kind 0 is a chunk (no links). Kind 1 is a manifest
+node (`K_SFM`).
 
 ### File manifest
 
 A file is an ordered list of `(ObjectId, length u64)` entries (41 bytes
 each). The file offset of an entry is the sum of the lengths before it.
 
-- The list is split into nodes by content, like the chunks: a node ends
-  after an entry whose ID matches a bit pattern (1 entry in 512), with at
-  least 64 and at most 4,096 entries. An index node holds `(ObjectId of the
-  node, byte length of its range)`, cut the same way. The tree has as many
-  levels as it needs. A read finds its range with a binary search on the
-  lengths at each level.
-- Why by content: with a fixed count per node, a chunk added or removed
-  near the start moves every later entry, so every later node is stored
-  again (about 0.5 % of the file size). With content cuts, the nodes line up
-  again after the next cut. In a test with 200,000 chunks (379 nodes), one
-  entry added or removed at the start gave 2 new nodes: the first leaf and
-  the root.
-- The size of the file is in the inode. An empty file has no manifest.
+- The list is split into nodes by content, like the chunks: a node ends after
+  an entry whose ID matches a bit pattern (1 entry in 512), with at least 64
+  and at most 4,096 entries. An index node holds
+  `(ObjectId of the node, byte length of its range)`, cut the same way. The tree has as many levels as it
+  needs. A read finds its range with a binary search on the start offsets at
+  each level.
+- Why by content: with a fixed count per node, a chunk added or removed near
+  the start moves every later entry, so every later node is stored again. With
+  content cuts, the nodes line up again after the next cut. A test with
+  200,000 chunks checks that one entry added or removed at the start gives at
+  most 6 new nodes.
+- The size of the file is in the inode.
 
-### Splice (#98)
+### Splice
 
-`chunk_store::file::splice` stores a changed file as a new root without a
-read of the whole file. The inputs are the old root, the length `keep` of
-the old bytes that stay, the changed ranges, the new length and a source of
-the new bytes. The overlay of an open file (see the write-log note) gives
-these inputs at a rebase.
+`chunk_store::file::splice` stores a changed file as a new root without a read
+of the whole file. The inputs are the old root, the length `keep` of the old
+bytes that stay, the changed ranges, the new length and a source of the new
+bytes. The overlay of an open file (see [write-log.md](write-log.md)) gives
+these inputs.
 
 - Restart: FastCDC starts again at the largest old cut strictly below the
   first changed byte. An old cut exactly at the first changed byte is not
-  safe: a cut at a byte depends on that byte, so a write that starts there
-  can move it. With "at or below", the oracle test gave a wrong key for
-  about half of the overwrites and for all appends.
+  safe: a cut at a byte depends on that byte, so a write that starts there can
+  move it.
 - Resync: after each new chunk end, the splice goes back to copy mode if the
-  end is past the changed bytes and is a usable old cut (an old cut below
-  `keep`, or the old end when the size and the tail stay). From there, the
-  old entries are copied by ID.
+  end is past the changed bytes and is a usable old cut. The old cut at the
+  end of the old content is usable only if the size and the tail stay. From
+  there, the old entries are copied by ID.
 - Whole-node reuse: in copy mode, a whole old manifest node that ends before
-  the next change is pushed as one entry one level up, so its entries are
-  not read one by one.
-- Exact zero shortcut: a range of the store max (32 KiB at the default
-  profile) that is known to be zeros (past `keep`, or old zero chunks) and
-  has no change is pushed as the zero chunk of the store without a read or
-  a hash.
+  the next change is pushed as one entry one level up, so its entries are not
+  read one by one.
+- Zero shortcut: a range of the max chunk size of the store (32 KiB at the
+  default profile) that is known to be zeros (past `keep`, or old zero chunks)
+  and has no change is pushed as the zero chunk of the store, with no read and
+  no hash. FastCDC cuts a run of zeros into chunks of the max size.
 - The output key is always the key of a full `FileWriter` write of the same
-  bytes (oracle tests). Chunking stays deterministic: the same bytes give
-  the same chunks whatever the write history, so there is no forced cut. On long repeating non-zero data, FastCDC finds no old cut to
-  resync at, so a rebase can cut again up to the end of the file. The CPU
-  then follows the file size, but the memory stays fixed: one piece of at
-  most 2 x max of the store profile and one decoded node per tree level.
-- Memory of a stream: a `FileWriter` keeps the bytes that are not cut yet in blocks of 1 MiB. It cuts a chunk as soon as it holds `max` bytes. The first chunk of FastCDC (the chunk cutter) ends within `max` bytes, and no later byte can move it. So a stream holds less than `max` plus one block. This is about 17 MiB at the 16 MiB limit of `max`. At the default profile, it is less than 64 KiB.
-  A stream step clones the writer. The clone shares the full blocks. It copies only the last block (1 MiB at most). So a step does not double the buffer.
-  A chunk above 1 MiB lies in more than one block. So the cut copies it into one scratch buffer (a temporary buffer) for the whole process. Only one such cut runs at a time.
-  `--dirty-budget` does not count this memory. The memory is bounded. It is not O(file size). The total is N times that for N files that stream at the same time. For example, 8 streams with 16 MiB chunks use about 140 MiB. This is on top of the budget and the pack buffers.
+  bytes. Chunking stays deterministic: the same bytes give the same chunks
+  whatever the write history, so there is no forced cut. On long repeated
+  non-zero data, FastCDC finds no old cut to resync at, so a splice can cut
+  again up to the end of the file. The CPU then follows the file size, but
+  the memory stays fixed: one piece of at most 2 x max of the store profile
+  and one decoded node per tree level.
 
-Small splices (debug build, tests in `file.rs` and `write_path_tests.rs`):
+### Memory of a stream
 
-| Change | Bytes cut again | Other |
-|---|---|---|
-| 4 KiB overwrite in the middle of a 32 MiB random file (splice only) | 35,343 | 1,602 entries and 3 nodes reused, 5 new objects |
-| 4 KiB write at 16 MiB + 1234 in a 32 MiB random file (rebase of an open file) | 38,355 | 5 new objects, 124,310 more store bytes |
-| Extend 1 MiB to 4 GiB with no open handle | 35,628 | 0.14 s (39 s before the splice) |
-| Shrink 4 GiB back to 1 MiB | 2,860 | the same key as before |
+A `FileWriter` keeps the bytes that are not cut yet in blocks of 1 MiB. It
+cuts a chunk as soon as it holds `max` bytes. The first chunk of FastCDC ends
+within `max` bytes, and no later byte can move it. So a stream holds less than
+`max` plus one block. This is about 17 MiB at the 16 MiB limit of `max`. At the
+default profile, it is less than 64 KiB.
 
-Docker, Linux libfuse (OrbStack on macOS, release build, the machine was
-shared, load average 55 to 93). `scripts/docker-linux-test/run.sh bigwrite`
-copies a random file in, then writes 512 MiB of seeded random 1 MiB and
-4 KiB blocks into it, then compares it, and again after a remount. Per-op
-log, GC off, dirty limit 32 MiB. VmHWM is the peak RSS of the daemon in MiB.
+A write step clones the writer. The clone shares the full blocks. It copies
+only the last block (1 MiB at most). So a step does not double the buffer.
 
-| Run | File | VmHWM after cp | after random write | after cmp | Slowest write | Store bytes |
-|---|---|---|---|---|---|---|
-| Before (full-file buffer) | 1 GiB | 81 | 6224 | 6224 | 17,295 ms | 1,912,157,485 |
-| Overlay, measure only | 1 GiB | 30 | 82 | 117 | 5,418 ms | 2,666,083,776 |
-| Overlay, cap 256 MiB | 1 GiB | 30 | 79 | 114 | 5,870 ms | 2,672,373,748 |
-| Overlay, cap 256 MiB | 4 GiB | 82 | 161 | 161 | 7,253 ms | 6,168,209,263 |
-| Overlay, dirty limit 16 MiB | 1 GiB | 31 | 97 | 97 | 7,778 ms | 2,755,445,492 |
-| Overlay, dirty limit 16 MiB | 4 GiB | 84 | 146 | 146 | 5,726 ms | 6,364,447,131 |
+A chunk above 1 MiB lies in more than one block. So the cut copies it into one
+scratch buffer for the whole process. Only one such cut runs at a time.
 
-- The cap is 256 MiB for both sizes, from a fixed rule on the 1 GiB
-  measure-only run (117 MiB is below 170 MiB). All cmp steps passed, and
-  each size switched to an overlay once.
-- The 4 GiB run uses 47 MiB more than the 1 GiB run. The copy step alone
-  has 52 MiB more (82 against 30), so the difference comes before the
-  random writes. The probable cause is the copy path and the chunk index of
-  the larger file. This is not checked.
-- The store holds more bytes than before: each rebase stores new chunks, and
-  GC is off in this test, so the old chunks stay. This is not checked.
-- The slowest write is above 2 s in every run. With a 16 MiB dirty limit,
-  the slowest write of the run was 7,778 ms against 7,253 ms (it was smaller
-  at 4 GiB and larger at 1 GiB), so the dirty limit stays 32 MiB. The cause is not
-  checked (the load of the machine changed from run to run).
+`--dirty-budget` does not count this memory. The memory is bounded. It is not
+O(file size). The total is N times that for N files that stream at the same
+time. For example, 8 streams with 16 MiB chunks use about 140 MiB, on top of
+the dirty budget.
 
-The five metadata maps (inode, directory, manifest, xattr, refcount) are
-prolly trees (see "Metadata maps (store format 9)" in
-`docs/design/store-format.md`). A tree node is one chunk-store object, and
-a commit writes only the changed nodes. The root record is stored like a
-file (`metadata::store_io`): FastCDC chunks under a manifest. Roots and
-commits are 33-byte keys in the `RootUpdate` record and the registry records.
+### Metadata on the chunk store
 
-The metadata and the file content share one `ChunkStore` instance: a commit
-syncs the active pack once, then logs the root. A directory entry key is
-the directory inode number and the name (no object is stored for it). The
-store format number and the store header are in
-`docs/design/store-format.md` (format 9; a store of an older format is
-refused).
+The five metadata maps (manifest, refcount, xattr, inode and directory) are
+prolly trees (see [metadata-maps.md](metadata-maps.md)). A tree node is one
+chunk-store object. A metadata value (`put_value`) is stored like a file:
+FastCDC chunks under a manifest. The root record, the commit and the pages of
+a manifest list are not values: each one is one engine object of its own kind.
+A directory entry key is the directory inode number and the name (no object
+is stored for it).
+
+The metadata and the file content share one `ChunkStore`. A commit of a branch
+(`ChunkStore::commit_branch`) first makes durable each object that the front
+put, then moves the head of the branch (see "Durability").
 
 ## Object IDs and the hash
 
@@ -182,231 +144,214 @@ refused).
 ObjectId = tag (1 byte) | digest (32 bytes)
 ```
 
-- The tag names the hash: `0x1e` is BLAKE3-256 (the multihash code of
-  BLAKE3). Every hash gives 32 bytes; there are no variable-length digests.
-  The metadata key (`ObjectKey`) holds the same 33 bytes, so manifest
-  entries and roots name their hash too, and a peer can verify the content
-  that a key refers to.
-- A hash is an `ObjectHasher` (`chunk_store::hash`: name, tag, digest). The
-  build knows a fixed list of them (`hasher_by_name`, `hasher_by_tag`):
-  `blake3-256` (tag `0x1e`) and `sha256` (tag `0x12`, the multihash code of
-  sha2-256).
-- SHA-256 comes from the RustCrypto `sha2` crate. At run time it uses the
-  SHA-NI instructions on x86_64 or the ARMv8 SHA2 instructions on aarch64,
-  if the CPU has them. On a CPU without them it runs the software code:
-  about 250 MB/s per core on the test machine, about 16 times slower than
-  BLAKE3. A store that can hold SHA-256 objects has the incompat header
-  flag `hash-sha256` (see `docs/design/store-format.md`). The flag is
-  written before the first SHA-256 object, and it stays when the store goes
-  back to BLAKE3-256.
-- Write hash: the store makes the IDs of new objects with one hasher,
-  injected at open (`Options::hasher`, default BLAKE3-256), as the zstd
-  level is. The store records it in its store header (`FORMAT`, see
-  `docs/design/store-format.md`), as a line `hash blake3-256` (a header
-  without that line means blake3-256).
-  `slicefs mount --hash <name>` and `slicefs seed --hash <name>` change it:
-  the new name is recorded and new objects use it. Without `--hash`, the
-  recorded hash stays. An unknown name is refused with the list of the
-  known ones.
-- Verification: each object is verified with the hasher of its own tag
-  (reads, `scrub`, the GC mark, the open scan of a pack without its index).
-  So after a change of the write hash, the old objects stay readable and
-  verifiable. A tag that the build does not know is an error (a damaged or
-  newer store), never a panic.
-- The same bytes under two hashes are two objects: there is no dedup across
-  hashes. `slicefs rehash` writes a copy of a whole store with one other
-  hash (see "Rehash (#62)" below).
-- Keys that are not content addresses do not change with the write hash: a
-  directory entry key is the directory inode number and the name, so
-  lookups keep working for the life of the store.
+- The tag names the hash: `0x1e` is BLAKE3-256 (the multihash code of BLAKE3),
+  and `0x12` is SHA-256 (the multihash code of sha2-256). Every hash gives 32
+  bytes; there are no digests of other lengths. The metadata key (`ObjectKey`)
+  holds the same 33 bytes, so manifest entries and roots name their hash too,
+  and a peer can verify the content that a key refers to.
+- A hash is an `ObjectHasher` (name, tag, digest). The hashers are in
+  `crates/object-core/src/hash.rs`, and `chunk-store` re-exports them as
+  `chunk_store::hash`. The build knows a fixed list of them
+  (`hasher_by_name`, `hasher_by_tag`): `blake3-256` (tag `0x1e`) and `sha256`
+  (tag `0x12`).
+- SHA-256 comes from the `sha2` crate. At run time it uses the SHA-NI
+  instructions on x86_64 or the ARMv8 SHA2 instructions on aarch64, if the CPU
+  has them. On a CPU without them it runs the software code: about 250 MB/s
+  per core.
+- One hash for each store, for all its life. The store header has the line
+  `hash <name>`, and the caller gives that hasher to the front at open
+  (`Options::hasher`, default BLAKE3-256). A store with the hash SHA-256 has
+  the incompat header flag `hash-sha256` (see
+  [store-format.md](store-format.md)). The header is written one time, so the
+  flag is there from the first write of the header.
+- `slicefs mount --hash <name>` and `slicefs seed --hash <name>` with another
+  hash than the hash of the store are refused: "The hash of a store is fixed
+  when the store is made: copy the store with `slicefs rehash --to <name>`". An
+  unknown name is refused with the list of the known names.
+- Verification: the engine checks each object with the hash of the store. An
+  ID with the tag of another hash is never right. An ID with a tag that the
+  build does not know is the error `UnknownHash` (a damaged or newer store),
+  never a panic.
+- To change the hash, `slicefs rehash` writes a copy of the whole store with
+  another hash (see "Rehash" below).
+- Keys that are not content addresses do not depend on the hash: a directory
+  entry key is the directory inode number and the name.
 - The cut of the manifest nodes (`is_cut`) looks at the last 4 digest bytes,
   never at the tag.
 
-## Rehash (#62)
+## Rehash
 
 ```
 slicefs rehash --to <hash> [--chunk-profile MIN/AVG/MAX] [--dry-run] <src> [<dst>]
 ```
 
-A store has one hash and one chunk profile for all its objects. So the
-command does not change a store: it writes a copy `<dst>` of the store
-`<src>` with another hash and/or another chunk profile. `<src>` is opened
-read-only with the shared store lock and is never written. `--to` and
-`--chunk-profile` default to the values of `<src>`, and at least one of them
-must differ (else the command says there is nothing to do). `<dst>` is a new
-path, an empty directory, or the unfinished copy of this `<src>` with the
-same options; it is required unless `--dry-run`.
+A store has one hash and one chunk profile for all its objects. So the command
+does not change a store: it writes a copy `<dst>` of the store `<src>` with
+another hash and/or another chunk profile. `<src>` is opened read-only and is
+never written. `--to` and `--chunk-profile` default to the values of `<src>`,
+and at least one of them must differ (else the command says that `<src>`
+already has them). `<dst>` is a new path, an empty directory, or the
+unfinished copy of this `<src>` with the same options; it is required unless
+`--dry-run`.
 
-The command writes every live object of `<src>` into `<dst>`, for the head
-and for every ref target: the commit that each ref names and the tree of
-that commit. Each live commit gets a new commit object in `<dst>` with its
-new tree, its time, node and message, and its parents. A parent that is a
-live commit gets its new hash: the copy does each live parent before its
-child (parents first). A parent that is not a live commit keeps its old hash;
-that object is not in `<dst>`, so it reads as pruned. The `parent` of a ref
-(the `PARENT` column of `root list`) follows the same rule. After the run
-every live object of `<dst>` has the tag of `<hash>`, its bytes are cut with
-the target profile, and the files and the refs (kind, name, `created_at`,
-content) are the same. `<dst>` keeps the node ID and the boundary salt of
-`<src>`: the commit objects carry the node ID, and the salt is the key of
-the metadata trees. The engine is `metadata::rehash` (it reads one
-`ChunkStore` and writes another), and the command is
-`slicefs/src/rehash.rs`.
+The command writes every live value of `<src>` into `<dst>`: the tree of the
+head commit and the tree of the commit of every kept ref (a branch, a tag or
+a pin; a temporary branch is not kept). Each live commit gets a new commit
+object in `<dst>` with its new tree, its time, node and message, and its
+parents. A parent that is a live commit gets its new hash: the copy does each
+live parent before its child (parents first). A parent that is not a live
+commit keeps its old hash; that object is not in `<dst>`, so it reads as
+pruned. After the run every object of `<dst>` has the tag of `<hash>`, its
+bytes are cut with the target profile, and the files and the refs are the
+same. `<dst>` keeps the node ID and the boundary salt of `<src>`: the commit
+objects carry the node ID, and the salt is the key of the metadata trees. The
+engine of the copy is `metadata::rehash` (it reads one `ChunkStore` and writes
+another), and the command is `crates/slicefs/src/rehash.rs`.
 
 ### Checks
 
-- The command takes the shared store lock of `<src>` (`header::lock_read_mount`)
-  and the exclusive store lock of `<dst>`. It is refused while a mount that
-  writes `<src>` holds the lock.
-- It refuses a `<src>` with a `mount.lock` file (a mount that did not end
-  cleanly) and a `<src>` whose write log has records after the last root. All
-  three refusals say `<src> has changes that are not committed or a mount
-  writes it: commit and unmount first`.
+- The command holds the shared store lock of `<src>` (`header::lock_read_mount`)
+  from the start to the end, so `slicefs gc` and the collector of a mount run
+  no round beside it.
+- It takes no lock of `<dst>`. The copy holds the lease of the branch of
+  `<dst>`, so a second run into the same `<dst>` stops with the busy text of
+  the lease and changes no file.
+- It refuses a `<src>` while a branch of `<src>` has a writer (its lease: a
+  mount holds it, or a mount did not end cleanly), and while the write log of
+  `<src>` has records that no commit has. Both refusals start with
+  `<src> has changes that are not committed or a mount writes it: commit and unmount first`.
 - It refuses a `<src>` that this build may not write (an unknown ro_compat or
   incompat flag): the copy would lose that flag.
-- It refuses an unknown target hash, a path that is not a store, a `<dst>`
-  that is the source, a `<dst>` that exists and is not a copy of `<src>`
-  (`<dst> exists and is not a copy of <src>`), and an unfinished copy with
-  another hash or profile than the ones asked for.
-- A `<dst>` that is a done copy of `<src>` is not changed: the command says
-  so and stops (the copy may have been mounted and written since).
+- It refuses an unknown target hash, a path that is not a store, a `<dst>` that
+  is the source, a `<dst>` that exists and is not a copy of `<src>` 
+  (`<dst> exists and is not a copy of <src>`), and an unfinished copy with another
+  hash or profile than the ones asked for.
+- It holds the commit of each kept ref of `<src>` until the end, so that no
+  collector frees what the run reads. It lists the refs again before the last
+  step; a new ref, a ref that moved or a ref that is gone stops the run.
+- A `<dst>` that is a done copy of `<src>` is not changed: the command says so
+  and stops (the copy may have been mounted and written since).
 
 ### The unfinished copy
 
-The FORMAT of `<dst>` has the line `rehash-of <node ID of src>` from its first
-write, and the create-once tag `sys/rehash-done` is made last. Every open of a store
-with a `rehash-of` line and no `sys/rehash-done` tag (a mount, `scrub`, `stats`,
-a command that writes) is refused with `the copy of rehash into <dst> is not
-done: run the same slicefs rehash command again`. Only the command that
-writes the copy opens it, and it does so with the header rule of the flags
-only.
+The header of `<dst>` has the line `rehash-of <node ID of src>` from its first
+write. The create-once tag `sys/rehash-done` is made last. Each open of a store
+with a `rehash-of` line and no `sys/rehash-done` tag (a mount, `scrub`,
+a command) is refused with
+`the copy of rehash into <dst> is not done: run the same slicefs rehash command again`.
 
 ### Steps and crash states
 
 A run has these steps. Each row says what a crash after the step leaves. In
-every case, a second run of the same command finishes the job.
+each case, a second run of the same command finishes the job.
 
 | Step | What it does | A crash after it leaves |
 |------|--------------|-------------------------|
-| 1. Checks | locks, header, `mount.lock`, write log, the state of `<dst>` | nothing written |
-| 2. Header | the FORMAT of `<dst>` (hash and chunks lines of the target, `rehash-of`), in one durable write | a header and no object; not done |
-| 3. Copy | new objects in `<dst>`; temp files in `<dst>/rehash-tmp/`; then the commit objects | objects in `<dst>`; not done; the next run starts again from the first value, objects that are there are hits |
-| 4. Sync | the packs and the index of the new objects are durable | not done |
-| 5. Switch | one commit of the branch of `<dst>` (`--branch`, default the host name): its head record has the new head commit, its tree and the registry with the new commit keys | not done; the next run commits the branch again |
-| 6. Done | the tag `sys/rehash-done` | a done copy |
-| 7. Report | `rehash-tmp` is removed; the report | done |
+| 1. Checks | lock, header, branch writers, write log, the state of `<dst>` | nothing written |
+| 2. Header | the header of `<dst>` (hash and chunks lines of the target, `rehash-of`), in one durable write | a header and no object; not done |
+| 3. Copy | new objects in `<dst>`, with the temp files in `rehash-tmp`; then the commit objects; then a sync of the new chunk store | objects in `<dst>`; not done; the next run starts again from the first value, and objects that are there are hits |
+| 4. Switch | one commit of the branch of `<dst>` (`--branch`, default this host), whose head is the new head commit; then each other kept ref, made from the commit of the switch | the commit and some of the refs; not done; the next run commits the branch again and makes the refs that are not there |
+| 5. Done | the tag `sys/rehash-done` | a done copy |
+| 6. Report | `rehash-tmp` is removed; the report | done |
+
+The temp files of a directory store are in `<dst>/rehash-tmp/`. The temp files
+of an S3 store are in the folder `rehash-tmp` of that store on this machine.
 
 An error that is not a crash (a damaged object or a failed read in `<src>`, a
-failed write in `<dst>`) removes `rehash-tmp` of
-`<dst>` before the command returns, and says that the copy is not done and
-that the same command finishes it.
+failed write in `<dst>`) removes `rehash-tmp` before the command returns. The
+message says that the copy is not done and that the same command finishes it.
 
 ### Conversion
 
-- Each value (a file content, and a spilled xattr value) is
-  read from `<src>` with verified reads and streamed, in windows of 1 MiB,
-  into a `FileWriter` of `<dst>`. That store is open with the target hash and
-  the target chunk profile. Thus a file gets the key of a fresh
-  write of its bytes under the target hash and profile. The tree
-  is not translated node by node, because the manifest node cuts depend on
-  the IDs (`is_cut`).
-- The key-carrying nodes are translated: the manifest lists and the root
-  record. Each key is replaced by its new key.
-- The five map trees are rebuilt: each old tree is read in key order with
-  a cursor, each value is translated, and the entries go into a
+- Each value (a file content, and a spilled xattr value) is read from `<src>`
+  with verified reads and streamed, in windows of 1 MiB, into a `FileWriter` of
+  `<dst>`. That store is open with the target hash and the target chunk
+  profile. Thus a file gets the key of a fresh write of its bytes under the
+  target hash and profile. The tree is not translated node by node, because
+  the manifest node cuts depend on the IDs (`is_cut`).
+- The objects that hold keys are translated: the pages of the manifest lists
+  and the root record. Each key is replaced by its new key.
+- The five map trees are rebuilt: each old tree is read in key order with a
+  cursor, each value is translated, and the entries go into a
   `prolly::Builder` of `<dst>` with the boundary salt of the store (see
-  "Rehash" in `docs/design/metadata-maps.md`).
+  [metadata-maps.md](metadata-maps.md)).
 - Directory entry keys (the directory inode number and the name) and inode
   records are not content addresses. They are copied and do not change.
-- Every value is written to `<dst>`, also one whose key already has the
-  target tag: `<dst>` has none of them.
-- Every read is verified with the hasher of the tag of the object. A
-  damaged object, a missing object or an unknown tag stops the run before
-  the switch. The error names the node kind and the cause.
-- The refcount rows get the new keys and are sorted by them in temp files
-  (49 bytes per row: new key, count, row index), with fixed RAM (a 4 MiB
-  sort chunk, at most 32 merge inputs of 64 KiB each). Rows that get one
-  new key are merged. A row whose object is missing is dropped, and the
-  report counts it.
-
-### Switch
-
-- The switch is one commit of the branch of `<dst>` (the branch that `--branch`
-  names; default the host name). Its head record holds the new head commit, its
-  tree root and the whole registry, whose ref targets are the new commit keys.
-  The refs keep their ID, kind, name and `created_at`; only the targets
-  change.
-- The commit is one compare-and-swap of the branch record, so it is atomic: a
-  crash leaves no head, or the whole head. The tag `sys/rehash-done` follows it,
-  and the copy is not done before the tag. A second run commits the branch
-  again.
+- Each value is written to `<dst>`, also one whose key already has the target
+  tag: `<dst>` has none of them.
+- Each read is verified with the hasher of the tag of the object. A damaged
+  object, a missing object or an unknown tag stops the run before the switch.
+  The error names the node kind and the cause.
+- The refcount rows get the new keys and are sorted by them in temp files (49
+  bytes per row: new key, count, row index), with fixed RAM (a 4 MiB sort
+  chunk, at most 32 merge inputs of 64 KiB each). Rows that get one new key
+  are merged. A row whose object is missing is dropped, and the report counts
+  it.
+- One new commit object is written for each live commit, parents first.
 
 ### Old-to-new map
 
 - The map gives the new key of a (node kind, old key) that the run already
-  did, so a value that many inodes, roots or refs share is done once.
-  Its keys are files and nodes, not chunks: chunks dedup by themselves
-  under the target hash.
-- A miss only costs a write with the same result. So a map that a crash
-  lost or cut is safe, and each run makes a new map file.
-- On disk: one file in `<dst>/rehash-tmp/`, an open-addressing table of
-  67-byte slots (kind, old key, new key). A new file has 2^16 slots
-  (4.4 MB). At half load it grows to twice the slots. So a distinct key
-  costs 134 to 268 bytes of disk.
-- In RAM: a direct-mapped cache of `CACHE_SLOTS` (2^14) slots, about
-  1.1 MB. It is made once and does not grow with the number of keys.
+  did, so a value that many inodes, roots or refs share is done once. Its keys
+  are files and nodes, not chunks: chunks dedup by themselves under the target
+  hash.
+- A miss only costs a write with the same result. So a map that a crash lost
+  or cut is safe, and each run makes a new map file.
+- On disk: one file in the temp folder of the run, an open-addressing table of
+  67-byte slots (kind, old key, new key). A new file has 2^16 slots (4.4 MB). At
+  half load it grows to twice the slots. So a distinct key costs 134 to 268
+  bytes of disk.
+- In RAM: a direct-mapped cache of `CACHE_SLOTS` (2^14) slots, about 1.1 MB. It
+  is made once and does not grow with the number of keys.
 
 ### Memory and disk
 
-- RAM does not grow with the object count during the copy. One path of
-  nested values is open at a time (root record, map, manifest list,
-  content), with one 1 MiB read window, one reader and one writer each. In
-  addition there are the map cache and the fixed buffers of the refcount
-  sort. No value and no map is read into RAM whole.
-- The live commits (the head commit and each distinct ref target, at most
-  `MAX_REFS` + 1 = 16,385) are in RAM only as their key, their tree and the
-  indices of their live parents: about 100 bytes each, plus 4 bytes per
-  live parent (at most 255 parents). So at most about 20 MB at the
-  registry cap, about 3 MB with one parent each. The copy of the
-  commits reads each commit again, one at a time (up to 74,032 bytes), and
-  keeps only the old-to-new map of the commits (about 70 bytes each). The
-  parents-first walk keeps at most one stack frame of 16 bytes per live
-  commit, whatever the count of parents.
+- RAM does not grow with the object count during the copy. One path of nested
+  values is open at a time (root record, map, manifest list, content), with one
+  1 MiB read window, one reader and one writer each. In addition there are the
+  map cache and the fixed buffers of the refcount sort. No value and no map is
+  read into RAM whole.
+- RAM grows with the count of refs: one live commit for the head and each
+  distinct ref target, about 100 bytes each plus 4 bytes per live parent (at
+  most 255 parents). The listing of the refs holds, for each ref, its name,
+  its note (at most 8 KiB) and its commit record. The copy of the commits
+  reads each commit again, one at a time, and keeps only the old-to-new map
+  of the commits (about 70 bytes each). The parents-first walk keeps at most
+  one stack frame of 16 bytes per live commit, whatever the count of parents.
 - Disk: `<dst>` needs room for a full copy of the live data. `<src>` is not
-  changed, so it keeps its own space. The report shows the disk usage of
-  both.
+  changed, so it keeps its own space. The report shows the disk usage of both.
 - Time: a copy to SHA-256 on a CPU without SHA instructions runs at about
-  250 MB/s per core for the hash, plus zstd. A large store can take hours.
-  The progress lines show where the run is.
+  250 MB/s per core for the hash, plus zstd. A large store can take hours. The
+  progress lines show where the run is.
 
 ### Dry run
 
 `--dry-run` takes the same lock and makes the same checks of `<src>`, so it
-refuses what a real run refuses. Then it reads and verifies the live tree
+refuses what a real run refuses. Then it reads and verifies the live trees
 through a read-only open and writes nothing: no `<dst>`, no temp files in
 `<src>`. Its old-to-new map is the on-disk map of a real run, in a new
-directory of the system temp dir (`TMPDIR`, not the store), removed at the
-end. So a value that files, roots or refs share is read and counted once, as
-in a real run. The map takes about 134 bytes per distinct key there. Where
-the temp dir is a RAM file system (tmpfs), the map is in RAM: for a large
-store, set `TMPDIR` to a directory on a disk. It reports the values read and
-verified, and the objects of another hash with their bytes. That count is an
-estimate of how many objects change their hash; a real run writes every
-value.
+directory of the system temp dir (`TMPDIR`, not the store), removed at the end.
+So a value that files, roots or refs share is read and counted once, as in a
+real run. The map takes about 134 bytes per distinct key there. Where the temp
+dir is a RAM file system (tmpfs), the map is in RAM: for a large store, set
+`TMPDIR` to a directory on a disk. It reports the values read and verified,
+and the objects of another hash with their bytes. That count is an estimate of
+how many objects change their hash; a real run writes each value.
 
 ### Report
 
-Progress lines go to stderr: one line at each step (`rehash: checks
-passed`, `header of the new store written`, `synced`, `switch`, `copy
-done`), and a line of the copy every 5 s
-(`rehash: copy: root i of n: ...`). The report on stdout has these lines:
+Progress lines go to stderr: one line at each step (`rehash: checks passed`,
+`rehash: header of the new store written`, `rehash: synced`, `rehash: switch`,
+`rehash: refs: N more refs copied`, `rehash: copy done`), and a line of the
+copy every 5 s (`rehash: copy: root i of n: ...`). The report on stdout has
+these lines:
 
 - `Rehash to <hash>, chunk profile <profile>: N roots (M refs), copied into <dst>.`
 - `Read: ...`: the values and bytes read. Each object read was verified.
-- `Written: ...; new objects: ...`: the values written, and the new objects
-  with their stored bytes.
+- `Written: ...; objects put: ...`: the values written, and the objects put
+  with their bytes before compression.
 - `Stale refcount rows dropped: ... The source store was not changed.`
-- The store disk usage of the source and of the copy.
+- `store disk usage: ...`: the bytes and packs of the source and of the copy.
 
 ## Pack files
 
