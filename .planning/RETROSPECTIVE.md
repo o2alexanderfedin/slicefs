@@ -165,6 +165,46 @@
 ### Cost Observations
 - Notable: the crash runs (10 to 20 rounds, 7 to 14 minutes) ran in Docker on the Mac; the 50-round runs stay on CI.
 
+## Milestone: v2.5 — Storage backends
+
+**Archived:** 2026-12-09
+**Phases:** 8 of 8 closed (37 to 40 by owner decisions) | **Plans:** 68 with a SUMMARY (Phase 39 outside GSD plans)
+
+### What Was Built
+- A lab in `labs/storage-lab/`: a fault world, an NVMe 2.0 device mock, a conformance suite and an S3 emulator lane (VersityGW, RustFS). Three prototypes (A, B, C) on it.
+- ADR 0001: design C, a batch object engine. The product crates `storage`, `storage-engine`, `storage-s3` and `storage-cli`.
+- SliceFS on the engine (store format 10): engine packs, `sys/format`, the branch writer lease in place of the mount lock, the write log as a local journal, the `MemIo` fault switches kept or re-targeted.
+- A reference S3 backend in an optional crate; two machines on one bucket in CI.
+- A composition root (ADR 0002) and a public `slicefs` library crate.
+- Cleanup: `cas-local` and the dead traits deleted, an inventory gate in CI, four design pages that match the code.
+
+### What Worked
+- The lab and the conformance suite came before the prototypes. The same suite then ran on the product code on two S3 emulators and on the fault backend.
+- The inventories of Phase 37 (`std::fs` call sites, `MemIo` switches) were the checklist of Phase 41. `fault-ledger.sh --strict` proved each switch.
+- A crash run (mode both, 50 rounds) was a gate before each merge of a lease, GC or shutdown change.
+- The S3 crate stayed out of the default build, and `check-daemon.sh` proves it on each PR.
+
+### What Was Inefficient
+- The research track was heavier than the decision needed. The owner chose design C on 2026-12-03, before the rule was frozen and before the baseline was complete. The baseline queue (about 8.9 hours on a loaded host) was never complete, and BASE-01 and QUAL-02 were dropped.
+- Much product code (`storage-engine`, `storage-s3`) was written outside GSD plans. The audit had to reconcile Phases 37 to 40 after the fact (`v2.5-reconcile-37-40.md`, 554 lines).
+- Phase 41 grew to 36 plans after a fold of the old Phase 42 and owner orders on the way.
+- Verification digests went stale again when later phases and the audit touched covered files.
+- The coverage job of `safety.yml` came near its 10-minute limit.
+
+### Patterns Established
+- One store-open factory (`StoreOpener::open_store`) and `A: MountServices` for the mount; only the composition root names concrete types.
+- A fault ledger: each fault switch has a row (kept, re-targeted or retired) and a test that fails when the fault is removed.
+- A long test with a recorded CI run id is the proof when a local run is not possible (LAB-06, S3-02).
+
+### Key Lessons
+- When the owner can decide by judgment, ask for that decision before a long measured comparison starts. Freeze a rule only when a user of the rule exists.
+- Record an owner decision in REQUIREMENTS.md and the roadmap on the day it is made. A late reconcile costs more than the change.
+- Work done outside GSD plans needs a short record (PR, scope, requirement) at merge time, so that the audit can trace it.
+- Frozen documents need a defined path for an amendment with a date, or they keep false lines (`PREREG.md` line 9 and line 268).
+
+### Cost Observations
+- Notable: the S3 emulator lanes and the crash runs ran on CI; the Mac ran the short gates. The coverage job needs a build cache (PR #401).
+
 ## Cross-Milestone Trends
 
 | Milestone | Phases | Plans | Requirements superseded |
@@ -175,3 +215,4 @@
 | v2.2 | 9 | 69 | 0/37 |
 | v2.3 | 5 (+1 deferred) | 34 | 0/21 (3 deferred) |
 | v2.4 | 6 | 47 | 0/32 |
+| v2.5 | 8 (4 closed by owner decision) | 68 | 4/40 superseded (+2 dropped, 1 moved) |
