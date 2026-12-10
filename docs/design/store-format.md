@@ -413,7 +413,13 @@ mount. The folder is `ctl` in the store directory, and for a store
   exclusive. The open of a lock file follows no symlink.
 - `ctl/mounted.lock` is held from the start of the mount to the end of its
   stop. It fences no writer. It tells `unmount` and `stats` that a mount of
-  this store runs on this machine.
+  this store runs on this machine. When the mount takes the lock, it clears
+  the content of the file. Then the process of the `slicefs mount` command
+  writes its pid (process ID) and a line end into the file. This is also
+  true for a program that embeds SliceFS through `slicefs_cli::run_main`.
+  `unmount --store` reads the pid while the lock is held. After the unmount,
+  it waits until that process exits. The process can hold more than the lock
+  until it exits. The pid is valid only while the lock is held.
 - `ctl/server.lock`: the request thread holds an exclusive `flock` on it for
   its whole life. A client tests it with one shared take and no retry, and
   never makes the file.
