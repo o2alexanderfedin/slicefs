@@ -65,13 +65,23 @@ impl LeaseSetup {
     /// The printer of a wait: one line at most every `print_every` of the
     /// time that the open waited (`WaitInfo::waited`, on the clock of the
     /// engine), not of real time. A new open starts with no line printed.
+    /// One open can watch again from zero (a swap that lost a race, the watch
+    /// of `expire` after the watch of a restart): the time counts on over the
+    /// new watch.
     pub fn on_wait(&self) -> storage_engine::OnWait {
         let (sink, every) = (self.sink.clone(), self.print_every);
-        let last: Mutex<Option<Duration>> = Mutex::new(None);
+        let waited = Mutex::new(Waited::default());
         Arc::new(move |info: WaitInfo| {
-            let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
-            if last.is_none_or(|at| info.waited.saturating_sub(at) >= every) {
-                *last = Some(info.waited);
+            let mut guard = waited.lock().unwrap_or_else(PoisonError::into_inner);
+            let w = &mut *guard;
+            if info.waited < w.watch {
+                // A new watch: the old one counts in the whole wait.
+                w.before += w.watch;
+            }
+            w.watch = info.waited;
+            let total = w.before + info.waited;
+            if w.printed.is_none_or(|at| total.saturating_sub(at) >= every) {
+                w.printed = Some(total);
                 sink(&wait_text(&info));
             }
         })
@@ -108,6 +118,17 @@ impl LeaseSetup {
     }
 }
 
+
+/// The time that one open waited, for the printer of [`LeaseSetup::on_wait`].
+#[derive(Default)]
+struct Waited {
+    /// The sum of the watches that ended.
+    before: Duration,
+    /// The time of the last look of this watch.
+    watch: Duration,
+    /// The whole wait at the last line, if there was one.
+    printed: Option<Duration>,
+}
 
 /// `system` with the machine id of `file` when `system` has none (see
 /// [`crate::host::host_ids_from`]).
