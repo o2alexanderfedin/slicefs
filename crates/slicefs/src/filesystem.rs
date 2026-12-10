@@ -2257,13 +2257,14 @@ pub(crate) fn hold_shared(gate: &raw::RwLock<()>) -> GateGuard<'_> {
 /// `hold_shared` that gives up at `deadline`: `None` when the gate is not
 /// free before it (the `Rank::Gate` entry is removed again). With `None` as
 /// the deadline it is `hold_shared`. A reader that waits for a deadline asks
-/// for the gate again after a pause of 1 ms that doubles up to 10 ms; a gate
-/// that is free at the first ask costs no pause. A free function, so the gate
-/// model (`loom_tests`) runs it on a gate of its own.
-pub(crate) fn hold_shared_until(gate: &raw::RwLock<()>, deadline: Option<Instant>) -> Option<GateGuard<'_>> {
+/// for the gate again after a pause of 1 ms that doubles up to 10 ms, on the
+/// clock of the deadline; a gate that is free at the first ask costs no
+/// pause. A free function, so the gate model (`loom_tests`) runs it on a gate
+/// of its own.
+pub(crate) fn hold_shared_until(gate: &raw::RwLock<()>, deadline: Option<crate::request::Deadline>) -> Option<GateGuard<'_>> {
     const PAUSE_FIRST: Duration = Duration::from_millis(1);
     const PAUSE_MAX: Duration = Duration::from_millis(10);
-    let Some(_) = deadline else {
+    let Some(deadline) = deadline else {
         return Some(hold_shared(gate));
     };
     let rank = sync::rank::enter(Rank::Gate);
@@ -2276,11 +2277,11 @@ pub(crate) fn hold_shared_until(gate: &raw::RwLock<()>, deadline: Option<Instant
             }
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
-        if crate::request::passed(deadline) {
+        if deadline.passed() {
             drop(rank);
             return None;
         }
-        crate::request::pause(pause);
+        crate::request::pause(&**deadline.clock(), pause);
         pause = (pause * 2).min(PAUSE_MAX);
     }
 }
@@ -7942,7 +7943,8 @@ mod loom_tests {
     #[test]
     fn loom_gate_bounded_read_gives_up_or_gets_in() {
         loom::model(|| {
-            let past = Instant::now();
+            // A deadline at time zero of its clock: it has passed.
+            let past = crate::request::Deadline::at(Arc::new(storage_engine::SystemClock::default()), Duration::ZERO);
             let gate = Arc::new(raw::RwLock::new(()));
             let xwaiters = Arc::new(ModelUsize::new(0));
             let writing = Arc::new(ModelUsize::new(0));

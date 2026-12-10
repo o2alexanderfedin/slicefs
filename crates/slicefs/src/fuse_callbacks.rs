@@ -12,7 +12,7 @@
 use std::ffi::OsStr;
 use std::io;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use fuser::{
     AccessFlags, BsdFileFlags, Errno, FileHandle, Filesystem, FopenFlags,
@@ -263,7 +263,9 @@ struct WriteReq {
 /// attempt asks for its own budget admission (#174 IN-01): the answer of an
 /// earlier attempt can be 60 s old.
 fn write_job(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, w: WriteReq, data: &[u8], reply: ReplyWrite) {
-    let _scope = RequestScope::enter(fs.clock(), REQUEST_MAX);
+    // The deadline and the times of the slow-write line are on the clock of the mount.
+    let clock = fs.clock();
+    let _scope = RequestScope::enter(Arc::clone(&clock), REQUEST_MAX);
     // The time of the first attempt: the throttle, the gate wait, the handler.
     let mut first = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     retry_or_park(
@@ -273,19 +275,19 @@ fn write_job(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, w: WriteReq, data: &
         w.ino,
         data.len(),
         || {
-            let t_throttle = Instant::now();
+            let t_throttle = clock.now();
             let admit = fs.throttle_write();
-            let throttle = t_throttle.elapsed();
+            let throttle = clock.now().saturating_sub(t_throttle);
             fuse_trace!("[{}][FUSE] write: ENTRY ino={}, fh={}, offset={}, data_len={}, write_flags={:#x}, flags={:#x}, lock_owner={:?}", ts(), w.ino, w.fh, w.offset, data.len(), w.write_flags, w.flags, w.lock_owner);
-            let t_serve = Instant::now();
+            let t_serve = clock.now();
             let (r, handle) = serve(fs, || {
-                let t_handle = Instant::now();
+                let t_handle = clock.now();
                 // The open flags of the request: O_APPEND writes at the end of file.
                 let r = handle_write_admitted(fs, w.fh, w.offset, data, w.flags, admit);
-                (r, t_handle.elapsed())
+                (r, clock.now().saturating_sub(t_handle))
             });
             // The serve time less the handler time: the gate wait (and its release).
-            first = (throttle, t_serve.elapsed().saturating_sub(handle), handle);
+            first = (throttle, clock.now().saturating_sub(t_serve).saturating_sub(handle), handle);
             r
         },
         || {
@@ -1331,12 +1333,13 @@ mod tests {
             let f = Arc::clone(&fs);
             manual.drive(Duration::from_secs(1), REQUEST_MAX + Duration::from_secs(60), || {
                 mfs.run(0, move || {
-                    let r = f.gate_shared_bounded().map(drop);
-                    tx.send(r).unwrap();
+                    // The gate wait of a request goes through `serve` (test `reply_after_locks`).
+                    let r = serve(&f, || EmptyResult::Ok);
+                    tx.send(matches!(r, EmptyResult::Error(libc::EIO))).unwrap();
                 });
             });
             let used = manual.now().saturating_sub(start);
-            assert_eq!(rx.try_recv().expect("the job sent its result"), Err(libc::EIO), "the gate wait ends at the deadline");
+            assert!(rx.try_recv().expect("the job sent its result"), "the gate wait ends at the deadline with EIO");
             assert!(used >= REQUEST_MAX, "the job ended after {used:?} of the mount clock, before REQUEST_MAX");
         });
     }

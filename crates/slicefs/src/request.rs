@@ -13,59 +13,118 @@
 //! Code that runs with no scope (the test harness, the flusher, the commit
 //! timer) has no deadline here and behaves as before.
 //!
-//! Every read of the time for this deadline is in `now`. A virtual clock
-//! (Phase 45) changes that one place.
+//! The deadline is a time on the clock of the mount (Phase 45, VT-01:
+//! `SliceFsFilesystem::clock`), and it carries that clock ([`Deadline`]). A
+//! deadline that a request thread reads and another thread enters (the retry
+//! thread of a parked request) is so read on the same clock. With a clock
+//! that a test moves, the deadline passes when the test moves the clock, and
+//! the pauses of a request wait on that clock ([`pause`]).
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use storage_engine::Clock;
-
-/// The deadline of a request (stub of the red test: still a real instant).
-pub type Deadline = Instant;
 
 /// The most time one request job runs, counted from its start. It is the
 /// same as the 120 s limit of one step wait.
 pub const REQUEST_MAX: Duration = Duration::from_secs(120);
 
+/// The deadline of a request: a time on a clock, with that clock. All reads
+/// of the time for a deadline are on its own clock.
+#[derive(Clone)]
+pub struct Deadline {
+    clock: Arc<dyn Clock>,
+    at: Duration,
+}
+
+impl Deadline {
+    /// The deadline `limit` from now on `clock` (`None`: too far for the
+    /// clock, no limit).
+    pub fn after(clock: Arc<dyn Clock>, limit: Duration) -> Option<Deadline> {
+        let at = clock.now().checked_add(limit)?;
+        Some(Deadline { clock, at })
+    }
+
+    /// The deadline at the time `at` of `clock` (a test builds a deadline that
+    /// has passed with `at` zero).
+    pub fn at(clock: Arc<dyn Clock>, at: Duration) -> Deadline {
+        Deadline { clock, at }
+    }
+
+    /// The clock of the deadline.
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    /// The time of the deadline on its clock.
+    pub fn time(&self) -> Duration {
+        self.at
+    }
+
+    /// The time that is left to the deadline, zero after it.
+    pub fn remaining(&self) -> Duration {
+        self.at.saturating_sub(self.clock.now())
+    }
+
+    /// True when the deadline has passed.
+    pub fn passed(&self) -> bool {
+        self.remaining().is_zero()
+    }
+
+    /// True when `self` and `other` are on one clock.
+    fn same_clock(&self, other: &Deadline) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(&self.clock), Arc::as_ptr(&other.clock))
+    }
+
+    /// The earlier of two deadlines. On one clock it compares the times; on
+    /// two clocks (not in a mount: a mount has one clock) the time left.
+    fn earlier(self, other: Deadline) -> Deadline {
+        let first = if self.same_clock(&other) { self.at <= other.at } else { self.remaining() <= other.remaining() };
+        if first { self } else { other }
+    }
+}
+
+impl PartialEq for Deadline {
+    /// The same time on the same clock.
+    fn eq(&self, other: &Deadline) -> bool {
+        self.same_clock(other) && self.at == other.at
+    }
+}
+
+impl std::fmt::Debug for Deadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Deadline").field("at", &self.at).finish_non_exhaustive()
+    }
+}
+
 thread_local! {
     /// The deadline of the request job that runs on this thread, if any.
-    static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static DEADLINE: RefCell<Option<Deadline>> = const { RefCell::new(None) };
 }
 
-/// The one read of the time of this module.
-fn now() -> Instant {
-    Instant::now()
-}
-
-/// The time that is left from `now` to `deadline`: `None` for no deadline,
-/// zero after it. A pure function, so tests give instants of their own.
-fn remaining_at(deadline: Option<Instant>, now: Instant) -> Option<Duration> {
-    deadline.map(|d| d.saturating_duration_since(now))
-}
-
-/// True when `deadline` is a time that has passed (`None`: never). For code
-/// that holds a deadline that it took earlier (`deadline()`).
-pub fn passed(deadline: Option<Instant>) -> bool {
-    remaining_at(deadline, now()).is_some_and(|left| left.is_zero())
+/// True when `deadline` has passed (`None`: never). For code that holds a
+/// deadline that it took earlier (`deadline()`).
+pub fn passed(deadline: Option<&Deadline>) -> bool {
+    deadline.is_some_and(Deadline::passed)
 }
 
 /// The deadline of this thread's request, if it runs in a scope. Read it
 /// before a request moves work to another thread.
-pub fn deadline() -> Option<Instant> {
-    DEADLINE.with(Cell::get)
+pub fn deadline() -> Option<Deadline> {
+    DEADLINE.with(|c| c.borrow().clone())
 }
 
 /// The time left to the deadline of this thread's request: `None` with no
-/// scope (no limit), zero when the deadline has passed.
+/// scope (no limit, and no read of a clock), zero when the deadline has
+/// passed.
 pub fn remaining() -> Option<Duration> {
-    remaining_at(deadline(), now())
+    DEADLINE.with(|c| c.borrow().as_ref().map(Deadline::remaining))
 }
 
 /// True when this thread runs a request whose deadline has passed.
 pub fn expired() -> bool {
-    passed(deadline())
+    remaining().is_some_and(|left| left.is_zero())
 }
 
 /// `limit`, cut to the time left to the deadline (no cut with no scope).
@@ -73,13 +132,14 @@ pub fn clamp(limit: Duration) -> Duration {
     remaining().map_or(limit, |left| left.min(limit))
 }
 
-/// The one sleep of the backoff of a request. Under `--cfg loom` it yields.
-pub fn pause(d: Duration) {
+/// The one sleep of the backoff of a request, on `clock` (the clock of the
+/// mount, or of the deadline). Under `--cfg loom` it yields.
+pub fn pause(clock: &dyn Clock, d: Duration) {
     #[cfg(not(loom))]
-    std::thread::sleep(d);
+    clock.sleep(d);
     #[cfg(loom)]
     {
-        let _ = d;
+        let _ = (clock, d);
         loom::thread::yield_now();
     }
 }
@@ -89,13 +149,14 @@ pub fn pause(d: Duration) {
 /// kernel does not make the process wait for them, and a skipped one leaks a
 /// handle). The waits in `f` are as for code with no scope.
 pub fn without_deadline<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Instant>);
+    struct Restore(Option<Deadline>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            DEADLINE.with(|c| c.set(self.0));
+            let outer = self.0.take();
+            DEADLINE.with(|c| *c.borrow_mut() = outer);
         }
     }
-    let _restore = Restore(DEADLINE.with(|c| c.replace(None)));
+    let _restore = Restore(DEADLINE.with(|c| c.borrow_mut().take()));
     f()
 }
 
@@ -103,33 +164,33 @@ pub fn without_deadline<R>(f: impl FnOnce() -> R) -> R {
 /// Scopes nest: the drop of the guard restores the outer deadline.
 #[must_use = "the deadline ends when the scope is dropped"]
 pub struct RequestScope {
-    outer: Option<Instant>,
+    outer: Option<Deadline>,
 }
 
 impl RequestScope {
-    /// Enter a scope with a deadline `limit` from now. An outer deadline
-    /// that is earlier stays.
-    pub fn enter(_clock: Arc<dyn Clock>, limit: Duration) -> RequestScope {
-        let own = now().checked_add(limit);
-        RequestScope::enter_until(own)
+    /// Enter a scope with a deadline `limit` from now on `clock` (the clock
+    /// of the mount). An outer deadline that is earlier stays.
+    pub fn enter(clock: Arc<dyn Clock>, limit: Duration) -> RequestScope {
+        RequestScope::enter_until(Deadline::after(clock, limit))
     }
 
     /// Enter a scope with `deadline` (`None`: no new limit; an outer
     /// deadline stays). An outer deadline that is earlier stays.
-    pub fn enter_until(deadline: Option<Instant>) -> RequestScope {
-        let outer = DEADLINE.with(Cell::get);
-        let new = match (outer, deadline) {
-            (Some(o), Some(d)) => Some(o.min(d)),
+    pub fn enter_until(deadline: Option<Deadline>) -> RequestScope {
+        let outer = DEADLINE.with(|c| c.borrow().clone());
+        let new = match (outer.clone(), deadline) {
+            (Some(o), Some(d)) => Some(o.earlier(d)),
             (o, d) => o.or(d),
         };
-        DEADLINE.with(|c| c.set(new));
+        DEADLINE.with(|c| *c.borrow_mut() = new);
         RequestScope { outer }
     }
 }
 
 impl Drop for RequestScope {
     fn drop(&mut self) {
-        DEADLINE.with(|c| c.set(self.outer));
+        let outer = self.outer.take();
+        DEADLINE.with(|c| *c.borrow_mut() = outer);
     }
 }
 
@@ -188,14 +249,21 @@ mod tests {
     }
 
     #[test]
-    fn remaining_at_counts_down_to_zero() {
-        let base = Instant::now();
-        let d = base + Duration::from_secs(10);
-        assert_eq!(remaining_at(None, base), None);
-        assert_eq!(remaining_at(Some(d), base), Some(Duration::from_secs(10)));
-        assert_eq!(remaining_at(Some(d), base + Duration::from_secs(4)), Some(Duration::from_secs(6)));
-        assert_eq!(remaining_at(Some(d), d), Some(Duration::ZERO));
-        assert_eq!(remaining_at(Some(d), d + Duration::from_secs(5)), Some(Duration::ZERO));
+    fn a_deadline_counts_down_to_zero_on_its_clock() {
+        let clock = ManualClock::new();
+        let d = Deadline::after(clock.clone(), Duration::from_secs(10)).unwrap();
+        assert_eq!(d.time(), Duration::from_secs(10));
+        assert_eq!(d.remaining(), Duration::from_secs(10));
+        assert!(!passed(Some(&d)));
+        clock.advance(Duration::from_secs(4));
+        assert_eq!(d.remaining(), Duration::from_secs(6));
+        clock.advance(Duration::from_secs(6));
+        assert_eq!(d.remaining(), Duration::ZERO);
+        assert!(passed(Some(&d)));
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(d.remaining(), Duration::ZERO);
+        assert!(!passed(None), "no deadline never passes");
+        assert!(Deadline::after(clock, Duration::MAX).is_none(), "too far for the clock: no limit");
     }
 
     #[test]

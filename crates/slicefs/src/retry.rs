@@ -55,6 +55,7 @@ use chunk_store::sync::raw::{Condvar, Mutex, MutexGuard, PoisonError};
 use crate::filesystem::{clear_store_busy, take_store_busy, SliceFsFilesystem};
 use crate::handlers::{EmptyResult, Fails, WriteResult};
 use crate::pool::{self, Progress, Verdict, Watch, DRAIN_WAIT, QUEUE_BYTES};
+use crate::request::Deadline;
 
 /// The first pause between two attempts of a parked item.
 pub const PAUSE_MIN: Duration = Duration::from_millis(50);
@@ -74,6 +75,12 @@ fn now() -> Instant {
 /// loom, which has no real time.
 fn over(t: Option<Instant>) -> bool {
     !cfg!(loom) && t.is_some_and(|t| now() >= t)
+}
+
+/// True when the request deadline `d` has passed, on its own clock (`None`:
+/// never). Always false under loom.
+fn passed(d: Option<&Deadline>) -> bool {
+    !cfg!(loom) && crate::request::passed(d)
 }
 
 /// The result of one attempt of a parked item.
@@ -111,14 +118,15 @@ pub struct Item {
     pause: Duration,
     /// The time after which a busy attempt ends the item.
     limit_at: Option<Instant>,
-    /// The deadline of the request, from the request thread.
-    deadline: Option<Instant>,
+    /// The deadline of the request, from the request thread (on the clock of
+    /// the request).
+    deadline: Option<Deadline>,
 }
 
 impl Item {
     /// An item for `p`. `limit_at` is the end of the store-busy limit,
     /// `deadline` the deadline of the request (`request::deadline()`).
-    pub fn new(p: Box<dyn Parked>, limit_at: Option<Instant>, deadline: Option<Instant>) -> Item {
+    pub fn new(p: Box<dyn Parked>, limit_at: Option<Instant>, deadline: Option<Deadline>) -> Item {
         let (ino, weight) = (p.ino(), p.weight());
         Item { p: Some(p), ino, weight, due: now(), pause: PAUSE_MIN, limit_at, deadline }
     }
@@ -217,7 +225,7 @@ impl RetryPark {
         &'a self,
         mut st: MutexGuard<'a, State>,
         weight: usize,
-        deadline: Option<Instant>,
+        deadline: Option<&Deadline>,
     ) -> Result<MutexGuard<'a, State>, MutexGuard<'a, State>> {
         let s = &*self.shared;
         loop {
@@ -229,10 +237,10 @@ impl RetryPark {
             if weight == 0 || st.bytes == 0 || st.bytes.saturating_add(weight) <= s.max_bytes {
                 return Ok(st);
             }
-            if over(deadline) {
+            if passed(deadline) {
                 return Err(st);
             }
-            let left = deadline.map_or(WAIT_SLICE, |d| d.saturating_duration_since(now())).min(WAIT_SLICE);
+            let left = deadline.map_or(WAIT_SLICE, Deadline::remaining).min(WAIT_SLICE);
             #[cfg(test)]
             s.space_waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             st = s.space.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
@@ -254,7 +262,7 @@ impl RetryPark {
         let s = &*self.shared;
         item.due = now() + s.pause_min;
         item.pause = s.pause_min.saturating_mul(2).min(s.pause_max);
-        match self.admit(s.lock(), item.weight, item.deadline) {
+        match self.admit(s.lock(), item.weight, item.deadline.as_ref()) {
             Ok(mut st) => {
                 self.push(&mut st, item);
                 drop(st);
@@ -284,7 +292,7 @@ impl RetryPark {
         debug_assert_eq!(item.ino, ino, "the item is for another inode");
         item.due = now();
         item.pause = s.pause_min;
-        match self.admit(s.lock(), item.weight, item.deadline) {
+        match self.admit(s.lock(), item.weight, item.deadline.as_ref()) {
             Ok(mut st) => {
                 // The queue may have ended while this waited: the item then
                 // starts a new one and is its head.
@@ -340,8 +348,8 @@ impl RetryPark {
 
     /// The deadlines of the items in the park (a test reads them).
     #[cfg(test)]
-    pub(crate) fn deadlines(&self) -> Vec<Option<Instant>> {
-        self.shared.lock().queues.values().flatten().map(|i| i.deadline).collect()
+    pub(crate) fn deadlines(&self) -> Vec<Option<Deadline>> {
+        self.shared.lock().queues.values().flatten().map(|i| i.deadline.clone()).collect()
     }
 
     /// The payload bytes in the park (a test reads them).
@@ -391,7 +399,7 @@ fn retry_thread(s: &Shared) {
 }
 
 /// Run one attempt, in the scope of the deadline of its request.
-fn run_attempt(p: &mut dyn Parked, deadline: Option<Instant>) -> Step {
+fn run_attempt(p: &mut dyn Parked, deadline: Option<Deadline>) -> Step {
     #[cfg(not(loom))]
     let _scope = crate::request::RequestScope::enter_until(deadline);
     #[cfg(loom)]
@@ -444,7 +452,7 @@ fn retry_loop(s: &Shared) {
         if let Some(ino) = pick(&st, at) {
             let head = st.queues.get_mut(&ino).and_then(VecDeque::front_mut).expect("the picked head");
             let mut p = head.p.take().expect("the picked head has its box");
-            let deadline = head.deadline;
+            let deadline = head.deadline.clone();
             drop(st);
             let step = run_attempt(&mut *p, deadline);
             st = s.lock();
@@ -458,7 +466,7 @@ fn retry_loop(s: &Shared) {
                 }
                 Step::Busy => {
                     let head = st.queues.get_mut(&ino).and_then(VecDeque::front_mut).expect("the running head");
-                    if over(head.limit_at) || over(head.deadline) {
+                    if over(head.limit_at) || passed(head.deadline.as_ref()) {
                         pop_head(s, &mut st, ino);
                         drop(st);
                         p.give_up();
@@ -593,7 +601,7 @@ pub fn retry_or_park<R: Retry>(
     let limit_at = start.checked_add(fs.store_busy_limit());
     let build = |attempt: Box<dyn FnMut() -> R + Send>, done: Box<dyn FnOnce(R) + Send>| {
         let req = Req { fs: Arc::clone(fs), what, ino, weight, attempt, done: Some(done), parked_at: now(), busy: 0 };
-        Item::new(Box::new(req), limit_at, deadline)
+        Item::new(Box::new(req), limit_at, deadline.clone())
     };
     let mut parts = Some((make_retry, done));
     let behind = park.park_behind(ino, || {
@@ -611,7 +619,7 @@ pub fn retry_or_park<R: Retry>(
         return;
     }
     fs.count_store_busy_retry();
-    if over(limit_at) || over(deadline) {
+    if over(limit_at) || passed(deadline.as_ref()) {
         eprintln!("[{}][FUSE] {what}: the chunk store stayed busy for {:.1} s; it fails with EIO", crate::util::ts(), start.elapsed().as_secs_f64());
         done(r);
         return;
@@ -641,6 +649,11 @@ mod tests {
             assert!(t.elapsed() < BOUND, "no event: {what}");
             std::thread::yield_now();
         }
+    }
+
+    /// A request deadline that has passed: time zero of a clock.
+    fn passed_deadline() -> Deadline {
+        Deadline::at(Arc::new(storage_engine::SystemClock::default()), Duration::ZERO)
     }
 
     fn park0(max_bytes: usize) -> RetryPark {
@@ -756,7 +769,7 @@ mod tests {
         let past = Instant::now();
         park.park(Item::new(Box::new(Fake::new(1, 7, u32::MAX, &log)), Some(past), None));
         // An item with a passed deadline too.
-        park.park(Item::new(Box::new(Fake::new(2, 8, u32::MAX, &log)), None, Some(past)));
+        park.park(Item::new(Box::new(Fake::new(2, 8, u32::MAX, &log)), None, Some(passed_deadline())));
         drain(&park);
         let mut gave = events(&log, "give_up");
         gave.sort_unstable();
@@ -824,7 +837,7 @@ mod tests {
         // The deadline has passed: the item is given up at once, not queued.
         let mut f = Fake::new(2, 8, 0, &log);
         f.weight = 5;
-        park.park(Item::new(Box::new(f), None, Some(Instant::now())));
+        park.park(Item::new(Box::new(f), None, Some(passed_deadline())));
         assert_eq!(events(&log, "give_up"), vec![2]);
         assert_eq!(park.bytes(), 10);
         open.store(true, StdOrdering::SeqCst);
