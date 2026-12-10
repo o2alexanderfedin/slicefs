@@ -1,0 +1,9 @@
+# The audit config of a fixture.
+[advisories]
+ignore = [
+    # A reason: the code path is not built on our targets.
+    "RUSTSEC-2026-0001",
+    # Two lines
+    # of reason.
+    "RUSTSEC-2026-0002",
+]

@@ -116,3 +116,16 @@ jobs:
 
       - name: slicefs-cli tests with --features s3
         run: cargo test -p slicefs-cli --features s3 --test store_spec_tests --test s3_front_tests
+
+  # The release scripts and the facts they check (the workspace version, the
+  # structure rules of release.yml) are tested on every pull request, so a
+  # release run does not find the break first.
+  release-scripts:
+    name: Release scripts (self-tests)
+    runs-on: ubuntu-latest
+    # Seconds in practice; 30 min is the least limit of this file (Phase 21.2, D-07).
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Self-tests and offline gates of scripts/release
+        run: bash scripts/release/selftest.sh

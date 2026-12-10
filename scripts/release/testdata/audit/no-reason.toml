@@ -1,0 +1,6 @@
+[advisories]
+ignore = [
+    # A reason.
+    "RUSTSEC-2026-0001",
+    "RUSTSEC-2026-0002",
+]

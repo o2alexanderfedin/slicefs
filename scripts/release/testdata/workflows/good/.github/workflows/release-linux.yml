@@ -1,0 +1,27 @@
+name: Release Linux
+
+# Fixture of scripts/release/check-workflow.py: an interface file.
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      full:
+        type: string
+        required: true
+      release:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  not-built:
+    runs-on: ubuntu-latest
+    env:
+      RELEASE: ${{ inputs.release }}
+    steps:
+      - run: |
+          [ "$RELEASE" != true ] || exit 1

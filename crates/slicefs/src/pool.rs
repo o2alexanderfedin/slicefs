@@ -89,7 +89,7 @@ impl Default for Progress {
 
 impl Progress {
     /// The three values for `Watch::check`.
-    fn read(&self) -> (u64, u64, usize) {
+    pub(crate) fn read(&self) -> (u64, u64, usize) {
         (
             self.ticks.load(Ordering::Relaxed),
             self.store_ticks.load(Ordering::Relaxed),
@@ -132,12 +132,12 @@ impl Watch {
     }
 
     /// The time to the abort, if nothing moves from `now`.
-    fn left(&self, now: Instant, limit: Duration) -> Duration {
+    pub(crate) fn left(&self, now: Instant, limit: Duration) -> Duration {
         limit.saturating_sub(now.saturating_duration_since(self.since))
     }
 
     /// `check` with the counts of `p` and the time of the wall clock.
-    fn check_now(&mut self, p: &Progress, limit: Duration) -> (Verdict, Instant) {
+    pub(crate) fn check_now(&mut self, p: &Progress, limit: Duration) -> (Verdict, Instant) {
         let (t, st, u) = p.read();
         let now = Instant::now();
         (self.check(t, st, u, now, limit), now)
@@ -217,8 +217,9 @@ pub fn uninterruptible<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// The name prefixes of request threads: the fuser reader (`fuser-<i>`,
-/// which also runs the requests with one worker) and the pool workers.
-const REQUEST_THREADS: [&str; 2] = ["fuser-", "slicefs-worker-"];
+/// which also runs the requests with one worker), the pool workers, and the
+/// retry thread of the park of busy-store requests (`retry::RetryPark`).
+pub(crate) const REQUEST_THREADS: [&str; 3] = ["fuser-", "slicefs-worker-", "slicefs-retry-"];
 
 /// Install the process-wide panic hook that aborts on a request thread
 /// (POOL-03). Call it once before the mount; a second call does nothing.
@@ -362,7 +363,7 @@ impl Pool {
     }
 
     /// The progress record of this pool. A thread that runs request work for
-    /// the same mount (the retry thread of plan 44-04) runs it inside
+    /// the same mount (the retry thread, `retry::RetryPark`) runs it inside
     /// `with_current_progress` with this record, so the mount has one record.
     pub fn progress(&self) -> Arc<Progress> {
         Arc::clone(&self.shared.progress)

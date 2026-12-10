@@ -1,6 +1,9 @@
 //! The reference S3 backend: packs and roots as objects.
 //!
 //! - The tokio runtime is private. Never call this from a tokio worker.
+//! - The waits between tries are tokio sleeps. `connect_with_timer` puts them
+//!   on a runtime that the caller gives, so a test can pause their time.
+//!   `TokioClock` is a `storage_engine::Clock` on a tokio runtime.
 //! - The SDK does not retry. This crate does, because only it can tell if an
 //!   earlier try worked.
 //! - Each write carries a mark that no other write has. When an answer does
@@ -13,9 +16,11 @@
 //!   identity, containers and instances. It is never in an error text.
 
 mod answer;
+pub mod clock;
 mod shared;
 
 use answer::{failed, Failed, Why};
+pub use clock::TokioClock;
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{
@@ -32,7 +37,7 @@ use std::future::Future;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage::{
     check_write, ErrorKind, PackId, PackLimits, Packs, PartWriter, Result, RootKey, Roots,
@@ -95,6 +100,8 @@ pub struct S3Config {
 /// The packs and the roots of one store.
 pub struct S3Store {
     rt: Runtime,
+    /// The runtime that the waits between tries run on. `None`: `rt`.
+    timer: Option<Arc<Runtime>>,
     client: Client,
     bucket: String,
     prefix: String,
@@ -219,12 +226,18 @@ fn io(op: &'static str) -> impl Fn(std::io::Error) -> StoreError {
     move |e| StoreError::with(ErrorKind::Io, op, e)
 }
 
-fn pause(tried: u32) {
-    std::thread::sleep(WAIT * 4u32.pow(tried));
+/// Waits on a tokio clock before the next try: the one of the timer runtime,
+/// or else the one of the runtime of the store. The wait grows by 4 times with
+/// each try.
+fn pause(s: &S3Store, tried: u32) {
+    let wait = WAIT * 4u32.pow(tried);
+    let rt = s.timer.as_deref().unwrap_or(&s.rt);
+    rt.block_on(async { tokio::time::sleep(wait).await });
 }
 
 /// Makes a call again while that does no harm.
 fn again<T>(
+    s: &S3Store,
     mut f: impl FnMut() -> std::result::Result<T, Failed>,
 ) -> std::result::Result<T, Failed> {
     for tried in 0..TRIES - 1 {
@@ -232,7 +245,7 @@ fn again<T>(
             Err(e) if matches!(e.why, Why::Unknown { .. } | Why::Busy | Why::Conflict) => {}
             r => return r,
         }
-        pause(tried);
+        pause(s, tried);
     }
     f()
 }
@@ -240,6 +253,7 @@ fn again<T>(
 /// Makes a write that works one time at most, and finds out what happened.
 /// `taken` is the kind of the error when another write was first.
 fn settle<T>(
+    s: &S3Store,
     op: &'static str,
     taken: ErrorKind,
     send: impl Fn() -> std::result::Result<T, Failed>,
@@ -273,7 +287,7 @@ fn settle<T>(
                 Ok(Found::Free) => {}
             },
         }
-        pause(tried);
+        pause(s, tried);
     }
     let kind = match unsure {
         true => ErrorKind::Ambiguous,
@@ -286,6 +300,18 @@ impl S3Store {
     /// Makes a handle. It sends nothing to the store. The login chain can ask
     /// its own servers.
     pub fn connect(c: S3Config) -> Result<S3Store> {
+        S3Store::connect_in(c, None)
+    }
+
+    /// Like `connect`, but the waits between tries run on the tokio clock of
+    /// this runtime. A test gives a `current_thread` runtime with paused time
+    /// and moves the clock with no real wait. The calls to the server stay on
+    /// the runtime of the store, in real time.
+    pub fn connect_with_timer(c: S3Config, timer: Arc<Runtime>) -> Result<S3Store> {
+        S3Store::connect_in(c, Some(timer))
+    }
+
+    fn connect_in(c: S3Config, timer: Option<Arc<Runtime>>) -> Result<S3Store> {
         let op = "s3.connect";
         let good = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
         let part = |p: &str| !p.is_empty() && !p.starts_with('.') && p.chars().all(good);
@@ -371,6 +397,7 @@ impl S3Store {
             .build();
         Ok(S3Store {
             rt,
+            timer,
             client: Client::from_conf(config),
             bucket: c.bucket,
             prefix: c.prefix,
@@ -443,7 +470,7 @@ impl S3Store {
             let head = self.client.head_object().bucket(&self.bucket).key(key);
             self.rt.block_on(head.send()).map_err(failed)
         };
-        match again(head) {
+        match again(self, head) {
             Err(e) if e.why == Why::Missing => Ok(Found::Free),
             Err(e) => Err(e.of_read(op)),
             Ok(o) => match o.metadata().and_then(|m| m.get(MARK_KEY)) {
@@ -473,7 +500,7 @@ impl S3Store {
                 }
             })
         };
-        match again(get) {
+        match again(self, get) {
             Err(e) if e.why == Why::Missing => Ok(None),
             Err(e) => Err(e.of_read(op)),
             Ok((v, _)) if v.len() < MARK || v.len() > MARK + MAX_ROOT => {
@@ -525,7 +552,7 @@ impl S3Store {
                 }
             })
         };
-        match again(&mut get) {
+        match again(self, &mut get) {
             Err(e) if e.why == Why::Range => Ok(0),
             r => r.map_err(|e| e.of_read(op)),
         }
@@ -560,7 +587,7 @@ impl S3Store {
                 _ => Found::Other,
             })
         };
-        settle(op, ErrorKind::CasConflict, send, look)
+        settle(self, op, ErrorKind::CasConflict, send, look)
     }
 
     fn root(&self, key: RootKey) -> String {
@@ -594,7 +621,7 @@ impl Packs for S3Store {
             sent.map(drop).map_err(failed)
         };
         let look = || self.look_pack(op, &key, &mark);
-        settle(op, ErrorKind::AlreadyExists, send, look)
+        settle(self, op, ErrorKind::AlreadyExists, send, look)
     }
 
     /// A lost answer, or a killed process, leaves an upload. The lifecycle rule
@@ -610,7 +637,7 @@ impl Packs for S3Store {
             let id = sent.map_err(failed)?.upload_id;
             id.ok_or_else(|| Failed::strange("no upload"))
         };
-        let id = again(begin).map_err(|e| e.of_change(op))?;
+        let id = again(self, begin).map_err(|e| e.of_change(op))?;
         w.upload = format!("{mark}:{id}");
         Ok(w)
     }
@@ -624,7 +651,7 @@ impl Packs for S3Store {
             let tag = self.rt.block_on(part.send()).map_err(failed)?.e_tag;
             tag.ok_or_else(|| Failed::strange("no ETag"))
         };
-        let tag = again(part).map_err(|e| e.of_change("part"))?;
+        let tag = again(self, part).map_err(|e| e.of_change("part"))?;
         w.stored(tag, data.len());
         Ok(())
     }
@@ -647,7 +674,7 @@ impl Packs for S3Store {
             self.rt.block_on(end.send()).map(drop).map_err(failed)
         };
         let look = || self.look_pack(op, &key, mark);
-        settle(op, ErrorKind::AlreadyExists, send, look)
+        settle(self, op, ErrorKind::AlreadyExists, send, look)
     }
 
     fn abort(&self, w: &PartWriter) -> Result<()> {
@@ -657,7 +684,7 @@ impl Packs for S3Store {
             let sent = self.rt.block_on(abort.upload_id(upload(w).1).send());
             sent.map(drop).map_err(failed)
         };
-        match again(abort) {
+        match again(self, abort) {
             Err(e) if e.why == Why::NoUpload => Ok(()),
             r => r.map_err(|e| e.of_change("abort")),
         }
@@ -685,7 +712,7 @@ impl Packs for S3Store {
                     Some(e) => Err(Failed::strange(&format!("{e:?}"))),
                 }
             };
-            again(delete).map_err(|e| e.of_change(op))?;
+            again(self, delete).map_err(|e| e.of_change(op))?;
         }
         Ok(())
     }
@@ -701,7 +728,7 @@ impl Packs for S3Store {
                 let list = list.set_start_after(start.clone());
                 self.rt.block_on(list.send()).map_err(failed)
             };
-            let out = again(list).map_err(|e| e.of_read(op))?;
+            let out = again(self, list).map_err(|e| e.of_read(op))?;
             for o in out.contents() {
                 after = o.key().map(str::to_string);
                 if let (Some(id), Some(len)) = (self.parse(o.key()), o.size()) {

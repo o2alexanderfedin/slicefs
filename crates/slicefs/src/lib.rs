@@ -79,6 +79,7 @@ pub mod mount;
 pub(crate) mod mount_target;
 pub mod rehash;
 pub mod request;
+pub mod retry;
 pub mod roots;
 pub mod scrub;
 pub mod seed;

@@ -128,6 +128,7 @@ fn a_parked_writer_loses_nothing() {
             // Parked: only renew, until the rounds are over.
             let end = Instant::now() + Duration::from_secs(120);
             loop {
+                // real time: event poll: renew until the rounds end; a real S3 server
                 match go_rx.recv_timeout(s.t.renew) {
                     Ok(()) => break,
                     Err(RecvTimeoutError::Timeout) => {

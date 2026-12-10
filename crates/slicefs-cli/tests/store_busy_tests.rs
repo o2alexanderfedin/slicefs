@@ -14,6 +14,10 @@
 //! wait in the held backend; the next put that fills a pack finds no free
 //! slot. No fixed sleeps decide an order: a thread frees the disk when the
 //! file system has tried a write again twice, and the writer must go on after it.
+//!
+//! The last two tests are for the park of the retry (`slicefs_cli::retry`): a
+//! write that meets a busy store does not keep its thread. The test thread
+//! plays the reader thread of a mount with `--workers 1`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -24,6 +28,8 @@ use chunk_store::ChunkStore;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use slicefs_cli::filesystem::SliceFsFilesystem;
+use slicefs_cli::pool::Progress;
+use slicefs_cli::retry::{retry_or_park, RetryPark};
 use slicefs_traits::metadata::MetadataStore;
 use slicefs_cli::handlers::{self as h, CreateResult, DataResult, EmptyResult, WriteResult};
 use storage::mem_shared::{MemShared, Switch};
@@ -39,7 +45,7 @@ const PIECES: usize = PACK / MIB + 6;
 const WAIT: Duration = Duration::from_secs(60);
 
 struct Rig {
-    fs: SliceFsFilesystem,
+    fs: Arc<SliceFsFilesystem>,
     mem: Arc<MemShared>,
 }
 
@@ -51,7 +57,7 @@ fn rig() -> Rig {
     })
     .unwrap();
     let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::new(cs))));
-    let fs = SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None);
+    let fs = Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None));
     fs.meta().commit().unwrap();
     Rig { fs, mem }
 }
@@ -329,5 +335,165 @@ fn a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again() {
         DataResult::Ok(d) => assert!(d == want, "the file differs after the busy step"),
         DataResult::Error(e) => panic!("read: errno {e}"),
     }
+    assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok));
+}
+
+// ── The park: a busy write does not keep its thread (Phase 44, CORR-04) ─────
+
+/// One write request as the FUSE job does it with the park: the first attempt
+/// on this thread; if the store is busy, the request is parked and this
+/// returns. `done` gets the tag and the result, on this thread or on the retry
+/// thread. Each attempt asks for its own budget admission and takes the gate
+/// for its own span, as the callback does.
+fn park_write(
+    fs: &Arc<SliceFsFilesystem>,
+    park: &RetryPark,
+    tag: usize,
+    fh: u64,
+    offset: u64,
+    data: Vec<u8>,
+    done: mpsc::Sender<(usize, WriteResult)>,
+) {
+    let attempt = move |fs: &SliceFsFilesystem, data: &[u8]| {
+        let admit = fs.throttle_write();
+        let _op = fs.gate_shared();
+        h::handle_write_admitted(fs, fh, offset, data, 0, admit)
+    };
+    retry_or_park(
+        fs,
+        park,
+        "write",
+        1,
+        data.len(),
+        || attempt(fs, &data),
+        || {
+            let fs = Arc::clone(fs);
+            let data = data.clone();
+            Box::new(move || attempt(&fs, &data))
+        },
+        move |r| done.send((tag, r)).unwrap(),
+    );
+}
+
+/// Write pieces from `first` on until one write is parked (no reply yet).
+/// Returns the index of the parked piece.
+fn write_until_parked(
+    r: &Rig,
+    park: &RetryPark,
+    fh: u64,
+    first: usize,
+    tx: &mpsc::Sender<(usize, WriteResult)>,
+    rx: &mpsc::Receiver<(usize, WriteResult)>,
+) -> usize {
+    for i in first..PIECES {
+        park_write(&r.fs, park, i, fh, (i * MIB) as u64, piece(i), tx.clone());
+        match rx.try_recv() {
+            Ok((tag, WriteResult::Ok(n))) => assert_eq!((tag, n as usize), (i, MIB), "write {i}"),
+            Ok((_, WriteResult::Error(e))) => panic!("write {i} failed with errno {e}"),
+            Err(mpsc::TryRecvError::Empty) => return i,
+            Err(mpsc::TryRecvError::Disconnected) => panic!("the done channel is closed"),
+        }
+    }
+    panic!("no write of {PIECES} MiB met a busy store: the test did not run the case");
+}
+
+/// With the disk held, a write whose first attempt meets a busy store returns
+/// at once (it is parked). The same thread then answers `getattr` while the
+/// write waits; this is the case of a mount with one worker, where the thread
+/// is the reader. When the disk is free, the write completes with the right
+/// content.
+#[test]
+fn a_parked_write_lets_other_requests_run() {
+    let _dog = watchdog();
+    let r = rig();
+    let park = RetryPark::start(Arc::new(Progress::default())).unwrap();
+    let (ino, fh) = create(&r.fs, "parked", 0);
+    let (tx, rx) = mpsc::channel();
+    let stop = AtomicBool::new(false);
+    let parked = thread::scope(|s| {
+        slow_disk(&r, s, &stop);
+        let parked = write_until_parked(&r, &park, fh, 0, &tx, &rx);
+        // The write has not replied. This thread is free: getattr is answered.
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "the parked write replied while the disk is held");
+        {
+            let _op = r.fs.gate_shared();
+            assert!(matches!(h::handle_getattr(&r.fs, ino), h::AttrResult::Ok(_)), "getattr while a write is parked");
+        }
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "the parked write is still parked");
+        // The disk finishes its writes.
+        stop.store(true, Ordering::SeqCst);
+        r.mem.hold_writes(false);
+        parked
+    });
+    assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
+    match rx.recv_timeout(WAIT).expect("the parked write completes when the store is free") {
+        (tag, WriteResult::Ok(n)) => assert_eq!((tag, n as usize), (parked, MIB)),
+        (tag, WriteResult::Error(e)) => panic!("the parked write {tag} failed with errno {e}"),
+    }
+    assert!(r.fs.store_busy_retries() >= 1, "the write did not meet a busy store");
+    // The rest of the file, then the whole content.
+    for i in parked + 1..PIECES {
+        park_write(&r.fs, &park, i, fh, (i * MIB) as u64, piece(i), tx.clone());
+    }
+    for i in parked + 1..PIECES {
+        match rx.recv_timeout(WAIT).expect("write completes") {
+            (tag, WriteResult::Ok(n)) => assert_eq!((tag, n as usize), (i, MIB)),
+            (tag, WriteResult::Error(e)) => panic!("write {tag} failed with errno {e}"),
+        }
+    }
+    check_content(&r.fs, ino, PIECES);
+    park.close_and_drain(WAIT).expect("the park drains");
+    let _op = r.fs.gate_shared();
+    assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok));
+}
+
+/// A write to a file that has a parked write waits behind it: with the same
+/// range written twice, the file has the bytes of the second write.
+#[test]
+fn two_parked_writes_to_one_file_keep_their_order() {
+    let _dog = watchdog();
+    let r = rig();
+    let park = RetryPark::start(Arc::new(Progress::default())).unwrap();
+    let (ino, fh) = create(&r.fs, "ordered", 0);
+    let (tx, rx) = mpsc::channel();
+    let stop = AtomicBool::new(false);
+    let parked = thread::scope(|s| {
+        slow_disk(&r, s, &stop);
+        let parked = write_until_parked(&r, &park, fh, 0, &tx, &rx);
+        // The second write has the same range and other bytes. It queues
+        // behind the first one: no reply, and its first attempt is not made
+        // here.
+        let retries = r.fs.store_busy_retries();
+        park_write(&r.fs, &park, 1000, fh, (parked * MIB) as u64, piece(1000 + parked), tx.clone());
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "the second write replied before the first");
+        assert_eq!(park.len(), 2, "both writes are in the park");
+        assert_eq!(r.fs.store_busy_retries(), retries, "the second write made an attempt on this thread");
+        stop.store(true, Ordering::SeqCst);
+        r.mem.hold_writes(false);
+        parked
+    });
+    // Both complete, the first one first.
+    let mut tags = Vec::new();
+    for _ in 0..2 {
+        match rx.recv_timeout(WAIT).expect("a parked write completes when the store is free") {
+            (tag, WriteResult::Ok(n)) => {
+                assert_eq!(n as usize, MIB);
+                tags.push(tag);
+            }
+            (tag, WriteResult::Error(e)) => panic!("write {tag} failed with errno {e}"),
+        }
+    }
+    assert_eq!(tags, vec![parked, 1000], "the writes completed out of order");
+    // The pieces before the parked one are as written; its range has the second write.
+    for i in 0..=parked {
+        let want = if i == parked { piece(1000 + parked) } else { piece(i) };
+        let _op = r.fs.gate_shared();
+        match h::handle_read(&r.fs, ino, (i * MIB) as u64, MIB as u32) {
+            DataResult::Ok(d) => assert!(d == want, "MiB {i} differs"),
+            DataResult::Error(e) => panic!("read MiB {i}: errno {e}"),
+        }
+    }
+    park.close_and_drain(WAIT).expect("the park drains");
+    let _op = r.fs.gate_shared();
     assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok));
 }

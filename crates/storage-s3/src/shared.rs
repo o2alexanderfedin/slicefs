@@ -1,7 +1,7 @@
 //! A shared store on S3: see `docs/design/storage-many-writers.md`.
 
 use crate::answer::{failed, Failed, Why};
-use crate::{again, body, Found, S3Store, LIMITS, MARK, MARK_KEY};
+use crate::{again, body, pause, Found, S3Store, LIMITS, MARK, MARK_KEY};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use bytes::Bytes;
@@ -38,7 +38,7 @@ impl S3Store {
             let list = list.set_start_after(after.map(str::to_string));
             self.rt.block_on(list.send()).map_err(failed)
         };
-        let out = again(list).map_err(|e| e.of_read(op))?;
+        let out = again(self, list).map_err(|e| e.of_read(op))?;
         let mut items = Vec::new();
         for o in out.contents() {
             match (o.key(), o.size()) {
@@ -71,7 +71,7 @@ impl S3Store {
                     Some(e) => Err(Failed::strange(&format!("{e:?}"))),
                 }
             };
-            again(delete).map_err(|e| e.of_change(op))?;
+            again(self, delete).map_err(|e| e.of_change(op))?;
         }
         Ok(())
     }
@@ -238,7 +238,7 @@ impl Values for S3Store {
                 }
                 Some(_) => {}
             }
-            std::thread::sleep(std::time::Duration::from_millis(20) * 4u32.pow(tried));
+            pause(self, tried);
         }
         Err(StoreError::new(ErrorKind::Ambiguous, op))
     }
