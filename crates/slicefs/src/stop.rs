@@ -1,11 +1,13 @@
 //! The stop signal of a mount thread that waits between its passes (the
 //! online GC, the commit timer, the FUSE-T unmount watcher): a flag and a
 //! condvar, so a stop wakes the thread at once and does not wait for the
-//! end of its tick. It uses std locks: it is in no loom model.
+//! end of its tick. The wait reads the clock of the signal (the system clock
+//! unless a test gives a [`storage_engine::Clock`] that it moves). It uses std
+//! locks: it is in no loom model.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use storage_engine::{Clock, SystemClock};
 
 /// A stop flag with a wake. [`StopSignal::stop`] sets the flag and wakes
@@ -58,10 +60,13 @@ impl StopSignal {
         &self.flag
     }
 
-    /// Wait for `d` or until the stop, whichever comes first. True when
-    /// stopped. A `d` too large for the clock waits for the stop only.
+    /// Wait for `d` of the clock of this signal or until the stop, whichever
+    /// comes first. True when stopped. A `d` too large for the clock waits for
+    /// the stop only. On the system clock this is one timed wait. On a clock
+    /// that a test moves, the wait reads the clock again after each slice of
+    /// real time (see [`Clock::slice`]), so a test that moves the clock wakes it.
     pub fn wait(&self, d: Duration) -> bool {
-        let deadline = Instant::now().checked_add(d);
+        let deadline = self.clock.now().checked_add(d);
         let mut g = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if self.is_stopped() {
@@ -69,11 +74,11 @@ impl StopSignal {
             }
             g = match deadline {
                 Some(deadline) => {
-                    let now = Instant::now();
-                    if now >= deadline {
+                    let left = deadline.saturating_sub(self.clock.now());
+                    if left.is_zero() {
                         return false;
                     }
-                    self.wake.wait_timeout(g, deadline - now).unwrap_or_else(PoisonError::into_inner).0
+                    self.wake.wait_timeout(g, self.clock.slice(left)).unwrap_or_else(PoisonError::into_inner).0
                 }
                 None => self.wake.wait(g).unwrap_or_else(PoisonError::into_inner),
             };
@@ -85,6 +90,7 @@ impl StopSignal {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    use std::time::Instant;
     use storage_engine::ManualClock;
 
     /// The real time that a test waits for an event that must happen.
