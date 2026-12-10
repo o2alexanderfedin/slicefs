@@ -355,7 +355,7 @@ Plans:
 ### Phase 50: Release pipeline, gates and docs fix
 
 **Goal**: A run of `release.yml` builds, checks and uploads a full set of release files as a draft, with no tag needed. The docs have no stale line.
-**Depends on**: Phase 49 (the release notes describe the final store format and features; the order is the owner's)
+**Depends on**: Phase 44 for the pipeline (REL-01..05). Owner decision 2026-12-10: the pipeline runs in parallel with Phases 45–49. The release notes text and DOCF-01 (the stale doc lines) are done last, after Phase 49, because they describe the final store format and features.
 **Requirements**: REL-01, REL-02, REL-03, REL-04, REL-05, DOCF-01
 **Success Criteria** (what must be TRUE):
   1. A dry run of `release.yml` builds a macOS universal binary, static musl binaries and glibc binaries for x86_64 and aarch64, and states the minimum glibc. Each archive has the binary, README, shell completions and a man page. `SHA256SUMS` covers all files and verifies.
