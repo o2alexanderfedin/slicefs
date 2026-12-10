@@ -510,13 +510,9 @@ pub(crate) const LOCK_WR: i32 = libc::F_WRLCK as i32;
 #[allow(clippy::unnecessary_cast, reason = "c_short on macOS, already i32 on Linux")]
 pub(crate) const LOCK_UN: i32 = libc::F_UNLCK as i32;
 
-/// The first pause between two attempts of a write that met a busy store.
-const BUSY_PAUSE_MIN: Duration = Duration::from_millis(50);
-/// The longest pause between two attempts (the pause doubles for each one).
-const BUSY_PAUSE_MAX: Duration = Duration::from_secs(1);
-
-/// The entry of one write request (the FUSE write job, the S7 harness and the
-/// tests): `attempt` makes one try. It takes the commit gate for its own span
+/// The blocking retry of one write request (the S7 harness and the tests; the
+/// FUSE write job parks its retry instead, `retry::retry_or_park`; the pause
+/// values are `retry::PAUSE_MIN` and `PAUSE_MAX`): `attempt` makes one try. It takes the commit gate for its own span
 /// and returns with the gate released (the FUSE job:
 /// `serve(handle_write_admitted)`), so no lock is held while this waits.
 ///
@@ -534,7 +530,7 @@ pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -
     let start = Instant::now();
     // The retry window is also cut by the request deadline (`request`).
     let limit = crate::request::clamp(fs.store_busy_limit());
-    let mut pause = BUSY_PAUSE_MIN;
+    let mut pause = crate::retry::PAUSE_MIN;
     let mut tries = 0u32;
     loop {
         clear_store_busy();
@@ -558,7 +554,7 @@ pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -
             chunk_store::sync::rank::held()
         );
         crate::request::pause(pause.min(limit - waited));
-        pause = (pause * 2).min(BUSY_PAUSE_MAX);
+        pause = (pause * 2).min(crate::retry::PAUSE_MAX);
     }
 }
 
@@ -572,7 +568,7 @@ pub(crate) fn busy_retrying(fs: &SliceFsFilesystem, what: &str, mut attempt: imp
     let start = Instant::now();
     // The retry window is also cut by the request deadline (`request`).
     let limit = crate::request::clamp(fs.store_busy_limit());
-    let mut pause = BUSY_PAUSE_MIN;
+    let mut pause = crate::retry::PAUSE_MIN;
     let mut tries = 0u32;
     loop {
         clear_store_busy();
@@ -596,7 +592,7 @@ pub(crate) fn busy_retrying(fs: &SliceFsFilesystem, what: &str, mut attempt: imp
             chunk_store::sync::rank::held()
         );
         crate::request::pause(pause.min(limit - waited));
-        pause = (pause * 2).min(BUSY_PAUSE_MAX);
+        pause = (pause * 2).min(crate::retry::PAUSE_MAX);
     }
 }
 

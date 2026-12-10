@@ -1359,16 +1359,28 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     set_test_panic_create(&started.fs, args.test_panic_create);
 
     // The request pool: only for 2 or more workers (1 runs each request on
-    // the reader thread). A spawn error is a mount error, and goes through
-    // the stop steps below.
+    // the reader thread). The retry thread for the requests that meet a busy
+    // store starts with it, in both cases, and counts its work in the record of
+    // the pool (the one record of the mount). A spawn error is a mount error,
+    // and goes through the stop steps below.
+    let started_threads = (n_workers >= 2)
+        .then(|| crate::pool::Pool::new(n_workers))
+        .transpose()
+        .map_err(|e| std::io::Error::other(format!("cannot start {n_workers} request workers: {e}")))
+        .and_then(|pool| {
+            let progress = pool.as_ref().map_or_else(Default::default, crate::pool::Pool::progress);
+            crate::retry::RetryPark::start(progress)
+                .map(|park| (pool, park))
+                .map_err(|e| std::io::Error::other(format!("cannot start the request retry thread: {e}")))
+        });
     #[allow(unused_mut, reason = "only the macOS code changes mounted")]
-    let mut mounted = match (n_workers >= 2).then(|| crate::pool::Pool::new(n_workers)).transpose() {
-        Ok(pool) => mount(
-            crate::fuse_callbacks::MountedFs::new(Arc::clone(&started.fs), pool),
+    let mut mounted = match started_threads {
+        Ok((pool, park)) => mount(
+            crate::fuse_callbacks::MountedFs::with_park(Arc::clone(&started.fs), pool, park),
             mountpoint,
             &started.config,
         ),
-        Err(e) => Err(std::io::Error::other(format!("cannot start {n_workers} request workers: {e}"))),
+        Err(e) => Err(e),
     };
 
     #[cfg(target_os = "macos")]

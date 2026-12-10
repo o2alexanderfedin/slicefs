@@ -235,16 +235,19 @@ object damages. See [Check a store with scrub](scrub.md).
 - [#170](https://github.com/o2alexanderfedin/slicefs/issues/170) and
   [#174](https://github.com/o2alexanderfedin/slicefs/issues/174): a store
   is busy when all its upload slots stay busy for 10 s. For example, a pack
-  upload does not end on a disk that stops. On a busy store, a write, a
-  `flush` (`close`) and an `fsync` wait and try again for up to 60 s. Then
-  they fail with `EIO`. The journal of the write log has no write-behind. On
-  a slow disk, the kernel can keep many unsynced bytes of the journal. The
-  next sync then waits for all of them. A release or a
-  commit that meets a busy store loses no data. The file stays in memory and
-  in the write log, and a later commit stores it. The write waits on its
-  worker. With 1 worker (the macOS default), the mount can give no answer for
-  about 70 s. On a disk that stops, the daemon can stop. The mount then gives
-  `ENOTCONN`.
+  upload does not end on a disk that stops. When the store is busy, a write,
+  a `flush` (`close`) and an `fsync` wait and try again for up to 60 s. Then
+  they fail with `EIO`. The first try can wait up to 10 s on its own thread.
+  After that, the request is parked (put aside). Its thread continues with
+  other requests. This is also true with 1 worker (the macOS default). One
+  retry thread tries the parked request again. Writes to one file keep their
+  order. The parked data is limited to 8 MiB. At unmount, the daemon first
+  finishes every parked request. The journal of the write log has no
+  write-behind. On a slow disk, the kernel can keep many unsynced bytes of the
+  journal. The next sync then waits for all of them. A release or a commit that
+  meets a busy store loses no data. The file stays in memory and in the write
+  log, and a later commit stores it. On a disk that stops, the daemon can stop.
+  The mount then gives `ENOTCONN`.
 - [#166](https://github.com/o2alexanderfedin/slicefs/issues/166): in a
   container or a systemd unit with a low memory limit, the daemon can be
   stopped by the OOM killer. The defaults do not read that limit.
