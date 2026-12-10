@@ -13,7 +13,7 @@ use stub_server::{error, ok, reply, Object, Reply, Store, Stub};
 
 fn setup() -> (Stub, S3Store) {
     let stub = Stub::start();
-    let s = S3Store::connect(config(&stub.url, "a", "b")).unwrap();
+    let (s, _) = paused_store(config(&stub.url, "a", "b"));
     (stub, s)
 }
 
