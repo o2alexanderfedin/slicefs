@@ -282,9 +282,11 @@ fn a_thread_that_waits_in_slices_sees_its_deadline_before_the_clock_goes_on() {
         let m = Mutex::new(());
         let cv = Condvar::new();
         loop {
-            let left = deadline.saturating_sub(c.now());
+            // One read of the clock for each turn, as in every wait.
+            let now = c.now();
+            let left = deadline.saturating_sub(now);
             if left.is_zero() {
-                tx.send(c.now()).unwrap();
+                tx.send(now).unwrap();
                 return;
             }
             let g = m.lock().unwrap();
