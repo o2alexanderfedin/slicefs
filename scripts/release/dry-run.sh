@@ -4,10 +4,14 @@
 # release, no draft and no tag (CONTEXT [Release rule]). It runs on the
 # owner's machine with the owner's gh.
 #   dry-run.sh BRANCH [--version V] [--expect success|failure] [--failed-job NAME]
+#   dry-run.sh BRANCH --resume RUN_ID [--expect ...] [--failed-job NAME]
 #   dry-run.sh --self-test
+# --resume judges a run that was started already (for example after this script
+# died on a network error): it dispatches nothing and needs the *.before.txt
+# files of that run in DRY_RUN_OUT.
 # Env: DRY_RUN_OUT (evidence folder, default a new temp dir), DRY_RUN_POLL_S
 # (default 60), DRY_RUN_WAIT_MIN (default 120), FIND_POLL_S (5), FIND_WAIT_S
-# (180), REPO (owner/name), GH and GIT (replace the tools; the self-test puts
+# (180), RETRY_S (20; pause between the 5 tries of a failed read call), REPO (owner/name), GH and GIT (replace the tools; the self-test puts
 # stubs there). The only call that starts anything is `gh workflow run` with
 # `-f mode=dry-run`. This script never uses mode release, never dispatches on
 # main, and never writes a release or a tag.
@@ -146,25 +150,38 @@ GIT="${GIT:-git}"
 
 fail() { echo "DRYRUN FAILED: $*" >&2; exit 1; }
 
+# A read call of gh, tried up to 5 times: a hosted run of 45 min sees a transient
+# HTTP 5xx now and then, and that must not end the evidence run.
+gh_read() {
+  local k=1 out
+  while :; do
+    if out=$("$GH" "$@" </dev/null); then [ -z "$out" ] || printf '%s\n' "$out"; return 0; fi
+    [ "$k" -lt 5 ] || return 1
+    k=$((k + 1))
+    sleep "${RETRY_S:-20}"
+  done
+}
+
 # The three lists that must not change: releases (gh), the releases API
 # (sees drafts with the owner's token), and the tags of origin.
 snapshot() { # SUFFIX
   local sfx="$1" repo="$2" out="$3"
-  "$GH" release list --limit 1000 --json tagName,isDraft,isPrerelease,name,createdAt </dev/null \
+  gh_read release list --limit 1000 --json tagName,isDraft,isPrerelease,name,createdAt \
     | jq -S -c 'sort_by(.tagName)[]' > "$out/releases.$sfx.txt"
-  "$GH" api "repos/$repo/releases" --paginate --jq '.[] | [.id, .tag_name, .draft] | @tsv' </dev/null \
+  gh_read api "repos/$repo/releases" --paginate --jq '.[] | [.id, .tag_name, .draft] | @tsv' \
     | sort > "$out/api-releases.$sfx.txt"
   "$GIT" ls-remote --tags origin </dev/null | sort > "$out/tags.$sfx.txt"
 }
 
 run_dry_run() {
   [ $# -ge 1 ] || die "usage: dry-run.sh BRANCH [--version V] [--expect success|failure] [--failed-job NAME]"
-  local branch="${1#refs/heads/}" version="" expect=success failed_job=""
+  local branch="${1#refs/heads/}" version="" expect=success failed_job="" resume=""
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
       --version) [ $# -ge 2 ] || die "--version needs a value"; version="$2"; shift 2 ;;
       --expect) [ $# -ge 2 ] || die "--expect needs a value"; expect="$2"; shift 2 ;;
+      --resume) [ $# -ge 2 ] || die "--resume needs a run id"; resume="$2"; shift 2 ;;
       --failed-job) [ $# -ge 2 ] || die "--failed-job needs a value"; failed_job="$2"; shift 2 ;;
       *) die "unknown argument: $1" ;;
     esac
@@ -182,46 +199,56 @@ run_dry_run() {
   out="${DRY_RUN_OUT:-$(new_tmpdir)}"
   mkdir -p "$out"
 
-  # 1. the branch must be pushed: the run uses the pushed copy.
-  head=$("$GIT" rev-parse "refs/heads/$branch" </dev/null) || fail "no local branch $branch"
-  remote_head=$("$GIT" ls-remote origin "refs/heads/$branch" </dev/null | awk '{print $1}')
-  [ -n "$remote_head" ] && [ "$remote_head" = "$head" ] || fail "origin/$branch is not the local head of $branch: push first"
+  local id="" known head=""
+  if [ -n "$resume" ]; then
+    case "$resume" in *[!0-9]*|'') die "--resume needs a numeric run id" ;; esac
+    [ -z "$version" ] || die "--version has no meaning with --resume"
+    for f in releases api-releases tags; do
+      [ -f "$out/$f.before.txt" ] || fail "no $out/$f.before.txt: cannot judge run $resume without the lists from before the dispatch"
+    done
+    id="$resume"
+  else
+    # 1. the branch must be pushed: the run uses the pushed copy.
+    head=$("$GIT" rev-parse "refs/heads/$branch" </dev/null) || fail "no local branch $branch"
+    remote_head=$("$GIT" ls-remote origin "refs/heads/$branch" </dev/null | awk '{print $1}')
+    [ -n "$remote_head" ] && [ "$remote_head" = "$head" ] || fail "origin/$branch is not the local head of $branch: push first"
 
-  # 2. snapshot before, and the ids of the runs that exist now.
-  snapshot before "$repo" "$out"
-  local known
-  known=$("$GH" run list --workflow release.yml --branch "$branch" --event workflow_dispatch --limit 100 --json databaseId </dev/null \
-    | jq -c '[.[].databaseId]')
+    # 2. snapshot before, and the ids of the runs that exist now.
+    snapshot before "$repo" "$out"
+    known=$(gh_read run list --workflow release.yml --branch "$branch" --event workflow_dispatch --limit 100 --json databaseId \
+      | jq -c '[.[].databaseId]')
 
-  # 3. the one call that starts anything. Never mode=release.
-  local ver_args=()
-  [ -z "$version" ] || ver_args=(-f "version=$version")
-  "$GH" workflow run release.yml --ref "$branch" -f mode=dry-run ${ver_args[@]+"${ver_args[@]}"} </dev/null
+    # 3. the one call that starts anything. Never mode=release.
+    local ver_args=()
+    [ -z "$version" ] || ver_args=(-f "version=$version")
+    "$GH" workflow run release.yml --ref "$branch" -f mode=dry-run ${ver_args[@]+"${ver_args[@]}"} </dev/null
 
-  # 4. find the new run: a new id with the head sha, at most FIND_WAIT_S s.
-  local find_poll="${FIND_POLL_S:-5}" find_wait="${FIND_WAIT_S:-180}" t0 id=""
-  t0=$(date +%s)
-  while :; do
-    id=$("$GH" run list --workflow release.yml --branch "$branch" --event workflow_dispatch --limit 30 --json databaseId,headSha </dev/null \
-      | jq -r --argjson known "$known" --arg sha "$head" \
-          '[.[] | select(.headSha == $sha and (.databaseId as $i | $known | index($i) | not))] | sort_by(.databaseId) | last | .databaseId // empty')
-    [ -z "$id" ] || break
-    [ $(( $(date +%s) - t0 )) -lt "$find_wait" ] || fail "no new run of release.yml for $head after ${find_wait}s"
-    sleep "$find_poll"
-  done
-  echo "DRYRUN dispatched run=$id sha=$head branch=$branch" >&2
+    # 4. find the new run: a new id with the head sha, at most FIND_WAIT_S s.
+    local find_poll="${FIND_POLL_S:-5}" find_wait="${FIND_WAIT_S:-180}" t0
+    t0=$(date +%s)
+    while :; do
+      id=$(gh_read run list --workflow release.yml --branch "$branch" --event workflow_dispatch --limit 30 --json databaseId,headSha \
+        | jq -r --argjson known "$known" --arg sha "$head" \
+            '[.[] | select(.headSha == $sha and (.databaseId as $i | $known | index($i) | not))] | sort_by(.databaseId) | last | .databaseId // empty')
+      [ -z "$id" ] || break
+      [ $(( $(date +%s) - t0 )) -lt "$find_wait" ] || fail "no new run of release.yml for $head after ${find_wait}s"
+      sleep "$find_poll"
+    done
+  fi
+  echo "DRYRUN dispatched run=$id sha=${head:-unknown} branch=$branch" >&2
 
   # 5. wait until completed, bounded.
-  local poll="${DRY_RUN_POLL_S:-60}" wait_min="${DRY_RUN_WAIT_MIN:-120}" status
+  local poll="${DRY_RUN_POLL_S:-60}" wait_min="${DRY_RUN_WAIT_MIN:-120}" status t0
   t0=$(date +%s)
   while :; do
-    "$GH" run view "$id" --json status,conclusion,headSha,createdAt,updatedAt,jobs </dev/null > "$out/run.json"
+    gh_read run view "$id" --json status,conclusion,headSha,createdAt,updatedAt,jobs > "$out/run.json" || fail "gh run view $id keeps failing"
     status=$(jq -r '.status' "$out/run.json")
     [ "$status" != completed ] || break
     [ $(( $(date +%s) - t0 )) -lt $(( wait_min * 60 )) ] || fail "run $id not completed after ${wait_min} min (status $status)"
     sleep "$poll"
   done
 
+  head=$(jq -r '.headSha' "$out/run.json")
   # 6. snapshot after; the three lists must be equal.
   snapshot after "$repo" "$out"
   local same=1 f
