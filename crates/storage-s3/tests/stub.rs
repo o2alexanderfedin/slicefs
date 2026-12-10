@@ -1,10 +1,13 @@
 //! The backend on a small S3 server in this process. No Docker is needed.
+//!
+//! The waits between tries run on a runtime with `start_paused`: they cost no
+//! real time.
 
 mod common;
 #[path = "common/stub.rs"]
 mod stub_server;
 
-use common::{config, handle, paused_store, shared, tokio_now};
+use common::{config, paused_handle, paused_shared, paused_store, tokio_now};
 use std::time::Duration;
 use storage::conformance as c;
 use storage::{ErrorKind, PackId, Packs, Result, RetireList, RootKey, Roots, Space, Version};
@@ -49,22 +52,22 @@ fn conformance() {
     let stub = Stub::start();
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&stub.url, "a", "b");
-    handle(&cfg).0.barrier().unwrap();
+    paused_handle(&cfg).0.barrier().unwrap();
     S3Store::connect(cfg.clone())
         .unwrap()
         .create_bucket()
         .unwrap();
-    c::store(&|| handle(&cfg), dir.path(), 3);
+    c::store(&|| paused_handle(&cfg), dir.path(), 3);
     let mut cfg = cfg;
     cfg.prefix.push('x');
-    c::root_create_race(&|| handle(&cfg));
+    c::root_create_race(&|| paused_handle(&cfg));
 }
 
 #[test]
 fn shared_conformance() {
     let stub = Stub::start();
     let cfg = config(&stub.url, "a", "b");
-    c::shared(&|| shared(&cfg), true);
+    c::shared(&|| paused_shared(&cfg), true);
 }
 
 /// A pack name is sent one time, whatever the answer is.
