@@ -10,9 +10,11 @@
 //!
 //! ## How the check works
 //!
-//! Every read goes through a reader that holds the commit that it reads,
-//! when the store can be written: a commit of a mount and a collector round,
-//! on this or another machine, do not free it while scrub runs. The head of
+//! Every read goes through a reader that holds the commit that it reads, also
+//! when the store is read-only for this release (the hold lease is the only
+//! record that it writes: lease records only, never data): a commit of a mount
+//! and a collector round, on this or another machine, do not free it while
+//! scrub runs. The head of
 //! the branch is the one that its front holds from the start to step 4.
 //!
 //! 1. Root nodes: the root node of the head tree (`live`) and of the tree of
@@ -23,9 +25,9 @@
 //!    adds no root: step 2 reports it.
 //! 2. Verify pass (`metadata::scrub_walk::scrub_commit`): each distinct
 //!    commit of the head of the branch and of the refs (a branch, a tag, a pin,
-//!    a temp branch) is read through its own reader. A reader has a hold when
-//!    the store can be written, so a collector does not free the commit during
-//!    the scrub, and the walk renews it. The walk follows the links of
+//!    a temp branch) is read through its own reader. A reader has a hold, so a
+//!    collector does not free the commit during the scrub, and the walk renews
+//!    it. The walk follows the links of
 //!    `SliceRefs` from the commit object: the root record, the nodes of the
 //!    five maps, the manifest pages and the file nodes. The chunk IDs go to an
 //!    external sorter, and each unique chunk is read once in sorted batches. A
@@ -470,10 +472,11 @@ fn scrub_with(
 ) -> Result<ScrubReport, Box<dyn std::error::Error>> {
     crate::content::require_store(app, store_path)?;
 
-    let opened = crate::header::check(app, store_path, crate::header::Want::Read)?;
-    // A store that this release can only read takes no hold: it writes no
-    // lease record.
-    let hold = opened.access.is_read_write();
+    crate::header::check(app, store_path, crate::header::Want::Read)?;
+    // Every access holds, also a store that this release can only read: the
+    // hold lease is the only record that such a reader writes (lease records
+    // only, never data), and a collector of another machine respects it.
+    let hold = true;
     let branch = app.branch()?;
 
     // The head of the branch, through a front that holds it while scrub runs:
@@ -579,8 +582,8 @@ fn scrub_with(
         }
     }
 
-    // Step 2: the verify pass, every object of every commit once. A read-only
-    // store takes no hold (it writes no lease record).
+    // Step 2: the verify pass, every object of every commit once, each commit
+    // through a reader with a hold.
     let scratch = refs.store().scratch.join("scrub");
     let mut objects = 0u64;
     for c in &commits {
@@ -670,8 +673,7 @@ pub(crate) enum Open {
     Tag(String),
 }
 
-/// A front of the commit that a ref names now. With a hold (a store that can
-/// be written), the collector keeps the commit while the front lives, on this
+/// A front of the commit that a ref names now. With a hold, the collector keeps the commit while the front lives, on this
 /// and on every other machine, and a thread renews the hold. Steps 1, 3 and 4
 /// read through such fronts, so a commit of a mount and a collector round
 /// during the scrub do not free what they read (WR-02 of the Phase 41 review).
@@ -712,8 +714,7 @@ pub(crate) fn open_front(app: &(impl StoreOpener + Hashers), store: &Path, open:
     Ok(Front { _renew: renew, io, commit })
 }
 
-/// The verify pass of one commit: a reader of it (with a hold when the store
-/// can be written), then [`scrub_commit`]. A commit that cannot be opened is a
+/// The verify pass of one commit: a reader of it (with a hold), then [`scrub_commit`]. A commit that cannot be opened is a
 /// bad object (its commit object); a ref that is gone is an error line. Returns
 /// the objects read with no error. `Err` only when the pass cannot run.
 fn verify_commit(refs: &metadata::names::RefMap, c: &CommitWalk, hold: bool, scratch: &Path, findings: &mut Findings) -> Result<u64, Box<dyn std::error::Error>> {

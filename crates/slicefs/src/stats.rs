@@ -222,7 +222,8 @@ pub fn run_stats(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &P
     Ok(())
 }
 
-/// The statistics of the store at `store_path` (read only: writes nothing).
+/// The statistics of the store at `store_path` (read only: it writes only the
+/// hold lease of its reader, which ends with the call).
 /// Every open of the store comes from the factory of `app`.
 ///
 /// # Errors
@@ -248,11 +249,12 @@ pub fn store_stats_after_head(app: &(impl StoreOpener + HostPlaces + Hashers), s
     // The head of the branch that `--branch` names (default: this host),
     // through a front that holds it while stats runs: a commit of the branch
     // and a collector round, on this or another machine, do not free what the
-    // walk reads. A thread renews the hold. A store that this release can only
-    // read takes no hold (it writes no lease record); a store with no header
-    // has no branch, and a read makes nothing there.
+    // walk reads. A thread renews the hold. Every access holds, also a store
+    // that this release can only read (the hold lease is the only record that
+    // such a reader writes: lease records only, never data); a store with no
+    // header has no branch, and a read makes nothing there.
     let branch = app.branch()?;
-    let hold = opened.access.is_read_write();
+    let hold = true;
     let lease = crate::lease::LeaseSetup::default();
     let front = match opened.header {
         None => None,

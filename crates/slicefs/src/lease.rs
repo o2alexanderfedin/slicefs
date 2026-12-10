@@ -189,13 +189,18 @@ pub struct RenewThread {
 impl RenewThread {
     /// Starts the thread. It renews every `cs.tuning().renew_every()`.
     pub fn start(cs: Arc<ChunkStore>, branch: String, sink: Sink) -> RenewThread {
-        Self::spawn(cs, branch, sink, lost_text)
+        // Half of `renew`: the record changes in each watch of `renew + poll`
+        // also when a renewal is slow (`Tuning::renew_every`).
+        let every = cs.tuning().renew_every();
+        Self::spawn(cs, branch, sink, lost_text, every)
     }
 
     /// The same for the front of a tag or a pin mount (`ChunkStore::on_reader`):
-    /// it renews the hold of the commit, and `name` is the tag.
+    /// it renews the hold of the commit, and `name` is the tag. A hold renews
+    /// every `Tuning::hold_renew_every` (5 minutes), not as fast as a writer.
     pub fn start_hold(cs: Arc<ChunkStore>, name: String, sink: Sink) -> RenewThread {
-        Self::spawn(cs, name, sink, hold_lost_text)
+        let every = cs.tuning().hold_renew_every();
+        Self::spawn(cs, name, sink, hold_lost_text, every)
     }
 
     /// The same for a following mount: each tick renews the hold of every
@@ -205,7 +210,7 @@ impl RenewThread {
     pub fn start_views(following: Arc<crate::follow::Following>, name: String, sink: Sink) -> RenewThread {
         let stop = StopSignal::new();
         let flag = Arc::clone(&stop);
-        let every = following.current().front().tuning().renew;
+        let every = following.current().front().tuning().hold_renew_every();
         let handle = std::thread::Builder::new()
             .name("lease-renew".into())
             .spawn(move || renew_views_loop(&following, &name, every, &flag, &*sink))
@@ -213,12 +218,9 @@ impl RenewThread {
         RenewThread { stop, handle: Some(handle) }
     }
 
-    fn spawn(cs: Arc<ChunkStore>, branch: String, sink: Sink, lost: fn(&str) -> String) -> RenewThread {
+    fn spawn(cs: Arc<ChunkStore>, branch: String, sink: Sink, lost: fn(&str) -> String, every: Duration) -> RenewThread {
         let stop = StopSignal::new();
         let flag = Arc::clone(&stop);
-        // Half of `renew`: the record changes in each watch of `renew + poll`
-        // also when a renewal is slow (`Tuning::renew_every`).
-        let every = cs.tuning().renew_every();
         let handle = std::thread::Builder::new()
             .name("lease-renew".into())
             .spawn(move || renew_loop(&cs, &branch, every, &flag, &*sink, lost))

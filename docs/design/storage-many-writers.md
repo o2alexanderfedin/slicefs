@@ -269,7 +269,7 @@ When a lease does not change, the collector does these steps:
 | 1 | The owner is dead. The collector ends the lease at once. |
 | 2, 3, a flock that is held, or no lock file | The collector waits for `expire`. |
 
-Row 2 is not a proof for the collector. A clone of a machine (for example a VM from one image) has the same machine id and another boot id. A hold and a follow view renew their lease only one time in each `renew`. Thus the watch of one `renew` and one `poll` can end the lease of a live clone after about 32 s. After `expire`, the collector ends the lease and removes its lock file.
+Row 2 is not a proof for the collector. A clone of a machine (for example a VM from one image) has the same machine id and another boot id. A hold and a follow view renew their lease about every 5 minutes (`Tuning::hold_renew_every`), not in each `renew`. The watch of one `renew` and one `poll` looks only at the lease of a branch writer, never at a hold. So the collector ends a hold in only two cases: the record does not change for `expire`, or row 1 proves that the owner is dead. After `expire`, the collector ends the lease and removes its lock file.
 
 After the collector ends a lease, it removes the lock file. For a branch lease, it also removes the marker of the writer.
 
@@ -308,6 +308,8 @@ time. A new collector drops the condemned list and deletes the doomed packs.
    that no other good pack has. "Good" means: not condemned, and its table reads.
 10. **Doom** the rest: swap. From here there is no way back.
 11. Delete the doomed packs. Then swap the doomed list to empty.
+
+Step 2 waits for each writer lease. The wait ends when the lease changes or counts as dead. Step 2 never waits for a hold (the lease of a reader). A hold keeps its commit while its record is there. Thus a round does not need the hold to change. The collector ends a dead hold in one of two ways. The proof of the same kernel (row 1) ends it at once. Otherwise the collector ends it when its own process saw the record unchanged for `expire`, over several rounds. The collector keeps this data in memory only, on its own clock. A new process starts with nothing. A collector that runs one round (a single `slicefs gc`) sees each hold for the first time. So it does not end a hold, unless row 1 proves that the owner is dead. A mount with `--gc-interval` and `slicefs gc --for` keep what they saw from one round to the next.
 
 An object of a live tag, branch head or tag that is being published that does not
 read stops all deletes: nobody knows what it points to. The collector says which

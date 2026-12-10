@@ -175,8 +175,11 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
   the busy text of the lease. There is one exception.
   A store that this release can only read (it has a `ro_compat` flag that this
   release does not know) mounts read-only with a shared `flock` on the store
-  folder. Thus two such mounts can run at the same time. A file system with no
-  `flock` gives no lock.
+  folder. Thus two such mounts can run at the same time. Such a mount writes
+  one hold lease record for its commit, and no other data. A collector on
+  another machine does not delete what the mount reads, because of this
+  record. The mount renews the record and removes it at the unmount. A file
+  system with no `flock` gives no lock.
   On such a file system, a mount takes no `mounted.lock` and no server lock
   (`ctl/server.lock`). Thus `root commit` does not see the mount. Do not run
   `root commit` on such a store while it is mounted.

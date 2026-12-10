@@ -476,9 +476,13 @@ fn the_hold_of_each_live_view_is_renewed() {
     write_file(&w.fs, "other", &big_v2());
     commit(&w);
     assert!(poll(&f));
+    // The same collector sees the holds before and after `expire * 3`: they
+    // renewed in between, so no round ends them.
+    let es = collector_store(&store);
+    assert_eq!(collect_round(&es).expired, 0);
     std::thread::sleep(EXPIRE * 3);
 
-    let done = collect_now(&store);
+    let done = collect_round(&es);
     assert_eq!((done.expired, done.packs), (0, 0), "both holds are alive, so nothing is freed: {done:?}");
     assert_eq!(read_at(&f.fs, ino, fh, 200_000, 4096).unwrap(), big_v1()[200_000..204_096], "the collector kept the commit that the handle reads");
     close(&f.fs, ino, fh);
@@ -486,15 +490,22 @@ fn the_hold_of_each_live_view_is_renewed() {
     w.stop();
 }
 
-/// One round of the engine collector with no grace, as `slicefs gc` runs it.
-fn collect_now(store: &Path) -> storage_engine::Collected {
+/// The engine store of a collector with the lease times of these tests. One
+/// value of it is one collector process: it keeps what it saw of the holds
+/// from one round to the next.
+fn collector_store(store: &Path) -> storage_engine::Store {
     let opts = chunk_store::Options { read_only: false, ..metadata::refs::options() };
     let mut es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).unwrap(), &opts).unwrap();
     es.t.expire = EXPIRE;
     es.t.renew = RENEW;
     es.t.poll = POLL;
+    es
+}
+
+/// One round of the engine collector with no grace on `es`.
+fn collect_round(es: &storage_engine::Store) -> storage_engine::Collected {
     let collect = storage_engine::CollectOptions { grace: Duration::ZERO, ..storage_engine::CollectOptions::default() };
-    storage_engine::collect(&es, &metadata::refs::SliceRefs, &collect).unwrap()
+    storage_engine::collect(es, &metadata::refs::SliceRefs, &collect).unwrap()
 }
 
 /// A hold that was lost (the collector saw no renew and freed the commit)
@@ -506,8 +517,11 @@ fn a_lost_hold_reads_as_io_not_corrupt() {
     let w = quick_writer(&store, &dir.path().join("local-w"));
     write_file(&w.fs, "big", &big_v1());
     commit(&w);
-    // The renew of this mount is far away: its holds are not renewed in the test.
-    let f = follower_with(&store, 60, times(Duration::from_secs(3600)), LeaseSetup::default());
+    // The renew of this mount is far away: its holds are not renewed in the
+    // test. A hold renews at most each third of `expire` (`hold_renew_every`),
+    // so this mount gets a long `expire`; the collector of the test has its own
+    // short `expire` (`collector_store`) and ends a hold that did not change.
+    let f = follower_with(&store, 60, common::short_lease(Duration::from_secs(3600), POLL, Duration::from_secs(3600)), LeaseSetup::default());
     // The handle reads nothing yet: the front of the follower keeps the pack
     // files that it read open (a deleted file that is open stays readable), so
     // a read through it would not meet the freed pack.
@@ -521,8 +535,14 @@ fn a_lost_hold_reads_as_io_not_corrupt() {
     write_file(&w.fs, "other", &big_v2());
     commit(&w);
     assert!(poll(&f));
+    // The collector sees the hold, which nobody renews, in a first round; a
+    // round never waits for a hold. After `expire` without a change, a later
+    // round of the same collector ends the hold and frees the commit.
+    let es = collector_store(&store);
+    let first = collect_round(&es);
+    assert_eq!((first.expired, first.packs), (0, 0), "the first sight of a hold ends nothing: {first:?}");
     std::thread::sleep(EXPIRE * 3);
-    let done = collect_now(&store);
+    let done = collect_round(&es);
     assert!(done.expired >= 1 && done.packs >= 1, "the collector freed the commit that nobody held: {done:?}");
 
     // The handle reads an offset that it never read. The front of the follower

@@ -19,14 +19,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use storage::mem_shared::MemShared;
 use storage::{ErrorKind, Space, StoreError, Values, Version};
-use storage_engine::conformance::{TestRefs, blob, node};
+use storage_engine::conformance::{TestRefs, VirtualClock, blob, node};
 use storage_engine::liveness::LeaseHome;
-use storage_engine::{CollectOptions, HostIds, Reader, Refs, Store, Writer, collect};
+use storage_engine::{Clock, CollectOptions, HostIds, Reader, Refs, Store, Writer, collect};
 use tempfile::TempDir;
 
 /// Far more than a round takes; a round that waits `expire` fails this.
 const FAST: Duration = Duration::from_secs(10);
 const EXPIRE: Duration = Duration::from_secs(60);
+/// The `expire` of a default `Tuning`.
+const EXPIRE_DEFAULT: Duration = Duration::from_secs(15 * 60);
 
 /// A store in memory with short polls and a long `expire`, with a tag `t`.
 /// With `home`, its leases get a lock file in `dir/leases`.
@@ -66,6 +68,79 @@ fn leases(s: &Store) -> Vec<String> {
 /// The lock files that are left.
 fn locks(dir: &Path) -> usize {
     std::fs::read_dir(dir.join("leases")).map(|d| d.count()).unwrap_or(0)
+}
+
+/// Puts a virtual clock in `s`: only a sleep moves it, so a round that waits
+/// shows as time on the clock, and no test waits.
+fn virtual_time(s: &mut Store) -> Arc<VirtualClock> {
+    let clock = Arc::new(VirtualClock::default());
+    s.clock = clock.clone();
+    clock
+}
+
+/// One round with no grace.
+fn round(s: &Store) -> storage_engine::Collected {
+    collect(s, &TestRefs, &CollectOptions::default()).unwrap()
+}
+
+/// #356: a round never waits for a hold. The first round that sees a hold
+/// counts it live (its record may change later); the same collector (the same
+/// `Store` value in one process) ends it when it saw the record unchanged for
+/// `expire` on its clock, over several rounds.
+/// Here a hold that renews every 5 minutes (a reader of a mount) is seen for
+/// 20 minutes, longer than `expire` (15 minutes): no round waits for it or ends
+/// it, and the pack of its commit stays after the tag is gone.
+#[test]
+fn a_round_does_not_wait_for_a_live_hold() {
+    let dir = TempDir::new().unwrap();
+    let mut s = store(dir.path(), false);
+    let clock = virtual_time(&mut s);
+    s.t.expire = EXPIRE_DEFAULT;
+    let hold = Reader::open_tag(&s, "t", true).unwrap();
+    s.delete_tag("t").unwrap();
+    for n in 0..5 {
+        if n > 0 {
+            clock.sleep(Duration::from_secs(5 * 60));
+            hold.renew().unwrap();
+        }
+        let before = clock.now();
+        let c = round(&s);
+        assert_eq!(clock.now(), before, "round {n} waited for the hold");
+        assert_eq!((c.expired, c.packs), (0, 0), "round {n}: {c:?}");
+        assert_eq!(leases(&s).len(), 1, "round {n}: the hold stays");
+    }
+    hold.close().unwrap();
+    assert!(leases(&s).is_empty(), "a clean close removes the hold");
+    let c = round(&s);
+    assert_eq!(c.packs, 1, "the commit of the closed hold is free now: {c:?}");
+}
+
+/// #356: a hold of a dead reader of another host (no proof) is ended by the
+/// collector that saw its record unchanged for `expire`, across rounds. A
+/// round does not wait for it.
+#[test]
+fn a_dead_hold_with_no_proof_ends_after_expire_across_rounds() {
+    let dir = TempDir::new().unwrap();
+    let mut s = store(dir.path(), false);
+    let clock = virtual_time(&mut s);
+    drop(Reader::open_tag(&s, "t", true).unwrap());
+    s.delete_tag("t").unwrap();
+    let expire = s.t.expire;
+
+    let c = round(&s);
+    assert_eq!(clock.now(), Duration::ZERO, "the first round waited");
+    assert_eq!((c.expired, c.packs), (0, 0), "the first sight does not end a hold: {c:?}");
+    clock.sleep(expire - Duration::from_secs(1));
+    let c = round(&s);
+    assert_eq!((c.expired, c.packs), (0, 0), "just before `expire`: {c:?}");
+    assert_eq!(leases(&s).len(), 1);
+    clock.sleep(Duration::from_secs(2));
+    let before = clock.now();
+    let c = round(&s);
+    assert_eq!(clock.now(), before, "the round waited");
+    assert_eq!(c.expired, 1, "{c:?}");
+    assert!(leases(&s).is_empty(), "{:?}", leases(&s));
+    assert_eq!(c.packs, 1, "the pack of the dead hold is free in the same round: {c:?}");
 }
 
 /// A hold of a reader whose process died (a `root log` or a clone that was
@@ -186,18 +261,20 @@ fn the_next_collector_takes_over_a_dead_one_at_once() {
     assert_eq!(locks(dir.path()), 0);
 }
 
-/// A live owner holds its flock: its lease is not ended by the proof. The
-/// round waits for it as before (here `expire` is short, and the owner does
-/// not renew, so the round ends it after `expire`).
+/// A live owner holds its flock: its lease is not ended by the proof. A round
+/// does not wait for it; the same collector ends it when the owner did not
+/// renew for `expire` (here the owner does not renew).
 #[test]
 fn a_lease_whose_lock_is_held_is_not_ended_at_once() {
     let dir = TempDir::new().unwrap();
     let mut s = store(dir.path(), true);
+    let clock = virtual_time(&mut s);
     s.t.expire = Duration::from_millis(500);
     let live = Reader::open_tag(&s, "t", true).unwrap();
-    let t = Instant::now();
-    let c = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
-    assert!(t.elapsed() >= s.t.expire, "a live hold was ended after {:?}", t.elapsed());
+    let c = round(&s);
+    assert_eq!((c.expired, clock.now()), (0, Duration::ZERO), "the first round: {c:?}");
+    clock.sleep(s.t.expire);
+    let c = round(&s);
     assert_eq!(c.expired, 1, "{c:?}");
     assert_eq!(locks(dir.path()), 1, "the collector did not take the lock file of a live owner");
     live.close().unwrap();
@@ -205,16 +282,18 @@ fn a_lease_whose_lock_is_held_is_not_ended_at_once() {
 }
 
 /// With no lease home the leases have no proof: a dead hold ends only after
-/// `expire`, as before.
+/// `expire` (of rounds of one collector), and no round waits for it.
 #[test]
 fn with_no_lease_home_a_dead_hold_waits_for_expire() {
     let dir = TempDir::new().unwrap();
     let mut s = store(dir.path(), false);
+    let clock = virtual_time(&mut s);
     s.t.expire = Duration::from_millis(500);
     drop(Reader::open_tag(&s, "t", true).unwrap());
-    let t = Instant::now();
-    let c = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
-    assert!(t.elapsed() >= s.t.expire, "a hold with no proof was ended after {:?}", t.elapsed());
+    let c = round(&s);
+    assert_eq!((c.expired, clock.now()), (0, Duration::ZERO), "a hold with no proof, first round: {c:?}");
+    clock.sleep(s.t.expire);
+    let c = round(&s);
     assert_eq!(c.expired, 1, "{c:?}");
     assert_eq!(locks(dir.path()), 0, "no lock file was made");
 }
@@ -225,6 +304,7 @@ fn with_no_lease_home_a_dead_hold_waits_for_expire() {
 fn a_proof_of_another_home_is_not_taken() {
     let dir = TempDir::new().unwrap();
     let mut s = store(dir.path(), true);
+    let clock = virtual_time(&mut s);
     s.t.expire = Duration::from_millis(500);
     drop(Reader::open_tag(&s, "t", true).unwrap());
     // The collector looks in another folder, with other ids.
@@ -235,9 +315,10 @@ fn a_proof_of_another_home_is_not_taken() {
         std::fs::copy(e.path(), other.path().join("leases").join(e.file_name())).unwrap();
     }
     s.lease_home = Some(Arc::new(LeaseHome::new(&other.path().join("leases"), HostIds::new(None, Some([0x22; 16])), [0x33; 16])));
-    let t = Instant::now();
-    let c = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
-    assert!(t.elapsed() >= s.t.expire, "a copied lock file proved a lease dead after {:?}", t.elapsed());
+    let c = round(&s);
+    assert_eq!((c.expired, clock.now()), (0, Duration::ZERO), "a copied lock file proved a lease dead at once: {c:?}");
+    clock.sleep(s.t.expire);
+    let c = round(&s);
     assert_eq!(c.expired, 1, "{c:?}");
 }
 
@@ -256,12 +337,18 @@ fn a_hold_of_another_boot_waits_for_expire() {
     drop(Reader::open_tag(&old, "t", true).unwrap());
     assert_eq!((leases(&old).len(), locks(dir.path())), (1, 1));
     let mut s = store_with(m.clone(), m, dir.path(), false);
+    let clock = virtual_time(&mut s);
     s.lease_home = Some(home(0x23));
     s.t.expire = Duration::from_millis(500);
     assert!(s.t.renew + s.t.poll < s.t.expire);
-    let t = Instant::now();
-    let c = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
-    assert!(t.elapsed() >= s.t.expire, "a hold of another boot was ended after {:?}", t.elapsed());
+    // The first round sees the hold and does not wait for it. After `renew +
+    // poll` it is still there (a live clone could renew only each `renew`).
+    let c = round(&s);
+    assert_eq!((c.expired, clock.now()), (0, Duration::ZERO), "a hold of another boot, first round: {c:?}");
+    clock.sleep(s.t.renew + s.t.poll);
+    assert_eq!(round(&s).expired, 0, "a hold of another boot was ended after one renew and one poll");
+    clock.sleep(s.t.expire);
+    let c = round(&s);
     assert_eq!(c.expired, 1, "{c:?}");
     assert!(leases(&s).is_empty(), "{:?}", leases(&s));
     assert_eq!(locks(dir.path()), 0, "the lock file goes with the lease");
