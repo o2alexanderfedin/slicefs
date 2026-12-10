@@ -336,6 +336,8 @@ fn branch_label(note: &[u8]) -> String {
 
 /// The store of a read-only mount: the metadata and its node store.
 type ReadOnlyStore = (DictMetadataStore, Arc<Mutex<StoreIo>>);
+/// [`ReadOnlyStore`] and the branch that its hold is on (`None`: no hold).
+type HeldReadOnlyStore = (DictMetadataStore, Arc<Mutex<StoreIo>>, Option<String>);
 
 /// Load a store for the read-only daemon mode (a store with the unknown
 /// ro_compat flag `flag`): the head of the branch of this host, a reader of its
@@ -427,7 +429,7 @@ fn load_store_read_only_on(
     meta_cache_size: usize,
     branch: Option<&str>,
     local: Option<&Path>,
-) -> Result<(DictMetadataStore, Arc<Mutex<StoreIo>>, Option<String>), Box<dyn std::error::Error>> {
+) -> Result<HeldReadOnlyStore, Box<dyn std::error::Error>> {
     let (io, state) = open_read_only_branch(app, store_path, flag, meta_cache_size, branch, local, true)?;
     let held = state.head.is_some().then(|| branch_of(app, branch)).transpose()?;
     let (meta, io) = load_read_only_at(app, store_path, io, &state)?;
