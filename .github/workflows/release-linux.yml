@@ -7,7 +7,9 @@ name: Release Linux
 # the shipped binary in Docker. The upload is the last step: a failed check
 # uploads nothing.
 # Artifacts: pkg-linux-x86_64-musl, pkg-linux-aarch64-musl, pkg-linux-x86_64-gnu,
-# pkg-linux-aarch64-gnu (the archive of the leg; a gnu leg also has min-glibc-<platform>.txt).
+# pkg-linux-aarch64-gnu (the archive of the leg; a gnu leg also has min-glibc-<platform>.txt
+# with the minimum glibc of its binary). A musl leg runs the smoke in Debian and in
+# Alpine, a gnu leg in Debian.
 # No job here may have a write permission.
 on:
   workflow_call:
@@ -41,6 +43,20 @@ jobs:
             target: x86_64-unknown-linux-musl
             runner: ubuntu-24.04
             libc: musl
+          - platform: linux-aarch64-musl
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            libc: musl
+          # The gnu rows build on 22.04 (glibc 2.35): the binary then needs at most
+          # glibc 2.35 (scripts/release/glibc-max.txt). Not ubuntu-latest: its glibc moves.
+          - platform: linux-x86_64-gnu
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            libc: gnu
+          - platform: linux-aarch64-gnu
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+            libc: gnu
     env:
       PLATFORM: ${{ matrix.platform }}
       TARGET: ${{ matrix.target }}
@@ -71,6 +87,15 @@ jobs:
           file "$BIN"
           file "$BIN" | grep -Eq 'static-pie linked|statically linked'
 
+      # The value goes into the artifact, for the release notes ("needs glibc x.y or newer").
+      - name: Minimum glibc (gnu)
+        if: matrix.libc == 'gnu'
+        run: |
+          line=$(bash scripts/release/min-glibc.sh "$BIN")
+          echo "$line"
+          mkdir -p dist
+          echo "${line#MINGLIBC }" > "dist/min-glibc-$PLATFORM.txt"
+
       - uses: actions/download-artifact@v4
         with:
           name: assets
@@ -89,6 +114,10 @@ jobs:
         run: |
           if [ "$LIBC" = musl ]; then alloc=none; else alloc=glibc; fi
           bash scripts/release/smoke-linux.sh "$ARCHIVE" debian "$alloc"
+
+      - name: Mount smoke of the shipped binary in Alpine (musl)
+        if: matrix.libc == 'musl'
+        run: bash scripts/release/smoke-linux.sh "$ARCHIVE" alpine none
 
       - uses: actions/upload-artifact@v4
         with:

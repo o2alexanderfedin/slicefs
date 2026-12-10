@@ -40,7 +40,25 @@ self_test() {
 }
 
 min_glibc() {
-  die "not done"
+  local bin="$1" cap_file="${GLIBC_MAX_FILE:-$HERE/glibc-max.txt}" syms max cap
+  [ -f "$bin" ] || die "no such file: $bin"
+  syms=$("${OBJDUMP:-objdump}" -T "$bin" </dev/null) || die "objdump -T failed on $bin"
+  # The highest x.y[.z] of the GLIBC_x.y[.z] versions, compared number by number.
+  max=$(printf '%s\n' "$syms" | { grep -o 'GLIBC_[0-9][0-9.]*' || true; } | sed 's/^GLIBC_//' | awk -F. '
+    { a = $1 + 0; b = $2 + 0; c = $3 + 0
+      if (!seen || a > ma || (a == ma && (b > mb || (b == mb && c > mc)))) { ma = a; mb = b; mc = c; m = $0; seen = 1 } }
+    END { if (seen) print m }')
+  [ -n "$max" ] || die "not a glibc binary (no GLIBC_ symbol version): $bin"
+  [ -f "$cap_file" ] || die "no cap file: $cap_file"
+  cap=$(grep -v -e '^#' -e '^[[:space:]]*$' "$cap_file" | head -n 1)
+  printf '%s\n' "$cap" | grep -Eq '^[0-9]+\.[0-9]+$' || die "no x.y value in $cap_file"
+  if ! printf '%s\n%s\n' "$max" "$cap" | awk -F. '
+      NR == 1 { a = $1 + 0; b = $2 + 0; c = $3 + 0 }
+      NR == 2 { x = $1 + 0; y = $2 + 0 }
+      END { exit !(a < x || (a == x && (b < y || (b == y && c == 0)))) }'; then
+    die "$bin needs glibc $max, above the cap $cap of $(basename "$cap_file")"
+  fi
+  echo "MINGLIBC $max"
 }
 
 case "${1:-}" in

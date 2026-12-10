@@ -1,0 +1,6 @@
+# The highest glibc that a gnu release binary may need (min-glibc.sh).
+# The gnu legs of .github/workflows/release-linux.yml build on ubuntu-22.04
+# and ubuntu-22.04-arm, which have glibc 2.35, so a binary built there needs
+# at most 2.35. Change this value only together with the build runners: a
+# new runner image must be a visible diff here (CONTEXT [glibc], #181).
+2.35
