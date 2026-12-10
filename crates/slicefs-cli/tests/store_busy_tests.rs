@@ -29,10 +29,12 @@ use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::pool::Progress;
+use slicefs_cli::request::{RequestScope, REQUEST_MAX};
 use slicefs_cli::retry::{retry_or_park, RetryPark};
 use slicefs_traits::metadata::MetadataStore;
 use slicefs_cli::handlers::{self as h, CreateResult, DataResult, EmptyResult, WriteResult};
 use storage::mem_shared::{MemShared, Switch};
+use storage_engine::{Clock, ManualClock};
 
 const MIB: usize = 1 << 20;
 /// A put that needs a free upload slot waits this long for one before it gives
@@ -60,6 +62,22 @@ fn rig() -> Rig {
     let fs = Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None));
     fs.meta().commit().unwrap();
     Rig { fs, mem }
+}
+
+/// `rig`, with the engine store on `clock` (it gets the clock before the front
+/// starts). The scratch directory of the store lives as long as the `TempDir`.
+fn rig_on(clock: Arc<dyn Clock>) -> (Rig, tempfile::TempDir) {
+    let mem = Arc::new(MemShared::new());
+    let scratch = tempfile::tempdir().unwrap();
+    let mut store = storage_engine::Store::new(mem.clone(), mem.clone(), scratch.path().to_path_buf());
+    store.t.pack_bytes = PACK;
+    store.t.slot_wait = STORE_WAIT;
+    store.clock = clock;
+    let cs = ChunkStore::new(store, metadata::refs::options()).unwrap();
+    let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::new(cs))));
+    let fs = Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None));
+    fs.meta().commit().unwrap();
+    (Rig { fs, mem }, scratch)
 }
 
 /// No unbounded wait: abort the process if the test does not end.
@@ -496,4 +514,49 @@ fn two_parked_writes_to_one_file_keep_their_order() {
     park.close_and_drain(WAIT).expect("the park drains");
     let _op = r.fs.gate_shared();
     assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok));
+}
+
+/// The park on the clock of the mount (Phase 45, VT-01): a parked write gives
+/// up with EIO when the manual clock passes the store-busy limit, with no real
+/// wait for the limit. The disk stays held, so only the limit ends the write.
+/// Each retry still pays the real slot wait of `rig` (`STORE_WAIT`) until the
+/// engine waits on the clock, so the limit is short (2 s of the clock).
+#[test]
+fn a_parked_write_gives_up_on_the_manual_clock() {
+    let _dog = watchdog();
+    let manual = ManualClock::new();
+    let (r, _scratch) = rig_on(manual.clone());
+    r.fs.test_set_store_busy_limit(Duration::from_secs(2));
+    let park = RetryPark::start(Arc::new(Progress::default())).unwrap();
+    let (_ino, fh) = create(&r.fs, "stuck", 0);
+    let (tx, rx) = mpsc::channel();
+    let stop = AtomicBool::new(false);
+    let mut got = None;
+    let used = thread::scope(|s| {
+        slow_disk(&r, s, &stop);
+        // The helpers stop also when an assert below fails.
+        let _end = SetOnDrop(&stop);
+        let parked = {
+            let _scope = RequestScope::enter(r.fs.clock(), REQUEST_MAX);
+            write_until_parked(&r, &park, fh, 0, &tx, &rx)
+        };
+        manual.advance(Duration::from_secs(1));
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "the parked write ended before the clock passed the busy limit");
+        // A retry pass can wait on the clock: wait for the result, not for one advance.
+        let used = manual.advance_until(Duration::from_millis(50), Duration::from_secs(10), || match rx.try_recv() {
+            Ok(x) => {
+                got = Some(x);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => panic!("the done channel is closed"),
+        });
+        stop.store(true, Ordering::SeqCst);
+        r.mem.hold_writes(false);
+        assert!(matches!(got, Some((tag, WriteResult::Error(libc::EIO))) if tag == parked), "the parked write {parked} must end with EIO: {:?}", got.as_ref().map(|g| g.0));
+        used
+    });
+    assert!(r.fs.store_busy_retries() >= 2, "the write did not try again on the retry thread");
+    eprintln!("manual clock test: the parked write gave up after {used:?} more of the clock");
+    park.close_and_drain(WAIT).expect("the park drains");
 }
