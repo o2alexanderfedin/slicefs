@@ -469,4 +469,26 @@ mod tests {
         assert_eq!(lines.lock().unwrap().len(), 2, "the third look is past the period of the first line");
         assert!(!opts.force_takeover);
     }
+
+    /// One open can watch again from zero (a swap that lost a race, or the
+    /// watch of `expire` after the watch of a restart): the time of the
+    /// printer counts on over the new watch, so the lines stay one for each
+    /// period of the whole wait.
+    #[test]
+    fn a_wait_that_watches_again_prints_once_for_each_period() {
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&lines);
+        let setup = LeaseSetup { print_every: Duration::from_millis(80), sink: Arc::new(move |l| log.lock().unwrap().push(l.to_string())) };
+        let on_wait = setup.open_options(false, &Tuning::default()).on_wait.expect("a printer");
+        let info = |ms| WaitInfo { branch: "b".into(), holder: WriterId(1), waited: Duration::from_millis(ms), most: Duration::from_secs(1) };
+        on_wait(info(1));
+        on_wait(info(81));
+        assert_eq!(lines.lock().unwrap().len(), 2);
+        // The watch starts again: 81 + 5 ms of the whole wait, inside the period.
+        on_wait(info(5));
+        assert_eq!(lines.lock().unwrap().len(), 2, "a new watch inside the period prints no line");
+        // 81 + 80 ms: one period after the second line.
+        on_wait(info(80));
+        assert_eq!(lines.lock().unwrap().len(), 3, "the whole wait is one period past the second line");
+    }
 }
