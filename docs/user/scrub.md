@@ -3,6 +3,11 @@
 `slicefs scrub` checks every stored object and lists the files that a bad
 object damages.
 
+On this page, the **live root** is the last commit of the branch of this host
+(the global option `--branch NAME` names another branch). The **refs** are
+all the branches, tags, pins and temp branches of the store (see
+[Branches, tags and pins](roots.md)).
+
 ## What scrub does
 
 Scrub has two passes.
@@ -36,7 +41,8 @@ store. It does not repair damage. A hold is a lease record in the store.
 When the store header has a node id and this machine has a boot id, the
 hold also has a lock file `lease+<id>.lock` in the journal folder of this
 machine. Scrub removes the record and the file at the end. Its sorter can write temp files below
-`<store>/local/scratch/scrub`. Scrub removes these files at the end.
+`<store>/local/scratch/scrub` (for an S3 store, below the folder of the store
+in `--local-dir`). Scrub removes these files at the end.
 
 ## When to run it
 
@@ -78,6 +84,7 @@ slicefs --json scrub <store>
 |---|---|
 | `<STORE>` | Path to the SliceFS block store directory |
 | `--json` | Output structured JSON instead of human-readable text |
+| `--branch <NAME>` | The branch of the live root (a global option; default: the host name) |
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Scrub takes no lock of the store. Thus you can run it on a mounted store. For
