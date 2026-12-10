@@ -79,6 +79,7 @@ run_all() {
       rm -f "${TMPDIR:-/tmp}/slicefs-st.$$"
     }
     gate "workspace-versions" "$BASH" "$HERE/check-version.sh" members
+    gate "audit-reasons" "$BASH" "$HERE/audit-check.sh" --reasons
   fi
   [ "$bad" = 0 ] || exit 1
   echo "SELFTEST ok files=$n"

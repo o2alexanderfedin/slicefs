@@ -38,7 +38,59 @@ self_test() {
   st_done
 }
 
+# The rule of scripts/safety/tsan.sh for tsan.supp: an id in the ignore list has a
+# comment line directly above it. Ids go on their own lines inside `ignore = [ ... ]`.
+cmd_reasons() {
+  local file="${1:-$REPO_ROOT/.cargo/audit.toml}"
+  [ -f "$file" ] || die "no such file: $file"
+  awk -v F="$(basename "$file")" '
+    /^[[:space:]]*ignore[[:space:]]*=[[:space:]]*\[/ {
+      in_ignore = 1; prev = ""
+      rest = $0; sub(/^[^[]*\[/, "", rest)
+      if (rest ~ /"/) { print F " line " NR ": put each ignored id on its own line, with a # reason line above it: " $0; bad = 1 }
+      if ($0 ~ /\]/) in_ignore = 0
+      next
+    }
+    in_ignore {
+      if ($0 ~ /^[[:space:]]*$/) { prev = ""; next }
+      if ($0 ~ /^[[:space:]]*#/) { prev = "#"; next }
+      if ($0 ~ /^[[:space:]]*\]/) { in_ignore = 0; next }
+      if (prev != "#") { print F " line " NR ": no # reason line directly above: " $0; bad = 1 }
+      prev = "x"
+      if ($0 ~ /\]/) in_ignore = 0
+    }
+    END { exit bad }
+  ' "$file" </dev/null || die "an ignored advisory has no reason (AUDIT FAILED: reasons)"
+  echo "AUDIT reasons ok $file"
+}
+
+audit_cmd() { ${AUDIT_CMD:-cargo audit} "$@"; }
+
+# The gate must be able to fail: cargo audit on a lock with a known vulnerable
+# crate has to report vulnerabilities and exit non-zero. A failure for another
+# reason (no network, no advisory database) is not a proof.
+cmd_planted() {
+  local out rc=0
+  out=$(audit_cmd -f "$HERE/testdata/audit/vulnerable.lock" 2>&1 </dev/null) || rc=$?
+  printf '%s\n' "$out" | tail -n 8
+  if [ "$rc" = 0 ]; then
+    die "AUDIT FAILED: the gate cannot fail: cargo audit passed on the planted vulnerable lock"
+  fi
+  printf '%s\n' "$out" | grep -Eq '[0-9]+ vulnerabilit(y|ies) found' \
+    || die "AUDIT FAILED: cargo audit failed on the planted lock, but not with a vulnerability report (no network?)"
+  echo "AUDIT planted ok: cargo audit fails on the planted lock"
+}
+
+cmd_gate() {
+  cmd_reasons
+  ( cd "$REPO_ROOT" && audit_cmd </dev/null ) || die "AUDIT FAILED: cargo audit found vulnerabilities in Cargo.lock"
+  echo "AUDIT gate ok: 0 vulnerabilities in Cargo.lock"
+}
+
 case "${1:-}" in
   --self-test) self_test ;;
-  *) die "not done" ;;
+  --reasons) cmd_reasons "${2:-}" ;;
+  --planted) cmd_planted ;;
+  --gate) cmd_gate ;;
+  *) die "usage: audit-check.sh --reasons [FILE] | --planted | --gate | --self-test" ;;
 esac

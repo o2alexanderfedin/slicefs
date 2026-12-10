@@ -85,6 +85,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/release/check-version.sh free "$VERSION"
 
+  # REL-03 (#187): the gate must be able to fail. The first step runs cargo audit on a
+  # lock with a known vulnerable crate and needs the failure; only then the real lock counts.
+  audit:
+    needs: [plan, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore cargo-audit
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-0.23.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Install cargo-audit
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-audit --version 0.23.0
+      - name: The audit fails on a planted vulnerable lock
+        run: bash scripts/release/audit-check.sh --planted
+      - name: The audit passes on Cargo.lock
+        run: bash scripts/release/audit-check.sh --gate
+
   tests:
     needs: [plan, check]
     if: needs.plan.outputs.full == 'true'
@@ -96,7 +118,7 @@ jobs:
     uses: ./.github/workflows/safety.yml
 
   tag:
-    needs: [plan, check, tests, safety]
+    needs: [plan, check, tests, safety, audit]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
