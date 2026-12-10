@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use chunk_store::sync::raw::atomic::{AtomicU64, AtomicUsize, Ordering};
 use chunk_store::sync::raw::thread::JoinHandle;
 use chunk_store::sync::raw::{Condvar, Mutex, MutexGuard, PoisonError};
+use storage_engine::{Clock, SystemClock};
 
 /// The most workers by default on Linux (owner answer, 2026-11-23).
 /// CAP_MIB was measured with 4 writers, and each busy worker adds memory.
@@ -108,38 +109,40 @@ pub(crate) enum Verdict {
 }
 
 /// The decision of a wait with no progress: `since` is the last time that
-/// the counts moved. A pure type: the tests give it synthetic instants.
+/// the counts moved. The times are on one clock (the clock of the pool or of
+/// the park). A pure type: the tests give it times of their own.
 pub(crate) struct Watch {
     seen: (u64, u64),
-    since: Instant,
+    since: Duration,
 }
 
 impl Watch {
     /// A watch that starts at `now` with these counts.
-    pub(crate) fn new(ticks: u64, store_ticks: u64, now: Instant) -> Watch {
+    pub(crate) fn new(ticks: u64, store_ticks: u64, now: Duration) -> Watch {
         Watch { seen: (ticks, store_ticks), since: now }
     }
 
     /// A change of a count, or work in flight (`uninterruptible > 0`), is
     /// progress: it moves `since` to `now`. `Abort` only when `limit` has
     /// passed since `since`.
-    pub(crate) fn check(&mut self, ticks: u64, store_ticks: u64, uninterruptible: usize, now: Instant, limit: Duration) -> Verdict {
+    pub(crate) fn check(&mut self, ticks: u64, store_ticks: u64, uninterruptible: usize, now: Duration, limit: Duration) -> Verdict {
         if (ticks, store_ticks) != self.seen || uninterruptible > 0 {
             self.seen = (ticks, store_ticks);
             self.since = now;
         }
-        if now.saturating_duration_since(self.since) >= limit { Verdict::Abort } else { Verdict::Wait }
+        if now.saturating_sub(self.since) >= limit { Verdict::Abort } else { Verdict::Wait }
     }
 
     /// The time to the abort, if nothing moves from `now`.
-    pub(crate) fn left(&self, now: Instant, limit: Duration) -> Duration {
-        limit.saturating_sub(now.saturating_duration_since(self.since))
+    pub(crate) fn left(&self, now: Duration, limit: Duration) -> Duration {
+        limit.saturating_sub(now.saturating_sub(self.since))
     }
 
-    /// `check` with the counts of `p` and the time of the wall clock.
-    pub(crate) fn check_now(&mut self, p: &Progress, limit: Duration) -> (Verdict, Instant) {
+    /// `check` with the counts of `p` and the time of `clock` (the clock that
+    /// the watch started on). It returns the time that it read.
+    pub(crate) fn check_now(&mut self, clock: &dyn Clock, p: &Progress, limit: Duration) -> (Verdict, Duration) {
         let (t, st, u) = p.read();
-        let now = Instant::now();
+        let now = clock.now();
         (self.check(t, st, u, now, limit), now)
     }
 }
@@ -301,6 +304,8 @@ struct Shared {
     max_weight: AtomicUsize,
     max_queue_wait_ms: AtomicU64,
     progress: Arc<Progress>,
+    /// The clock of the no-progress watch.
+    clock: Arc<dyn Clock>,
 }
 
 impl Shared {
@@ -386,6 +391,7 @@ impl Pool {
             max_weight: AtomicUsize::new(0),
             max_queue_wait_ms: AtomicU64::new(0),
             progress: Arc::new(Progress::default()),
+            clock: Arc::new(SystemClock::default()),
         });
         // A spawn error drops `pool`: its Drop stops the workers that started.
         let mut pool = Pool { shared, workers: Vec::with_capacity(n), submit_wait };
@@ -413,13 +419,14 @@ impl Pool {
             chunk_store::sync::rank::held()
         );
         let s = &*self.shared;
-        let start = Instant::now();
+        let submitted = Instant::now();
+        let start = s.clock.now();
         let (t, st, _) = s.progress.read();
         let mut watch = Watch::new(t, st, start);
         let mut last_warn = start;
         let mut q = s.lock();
         while !(q.jobs.is_empty() || (q.jobs.len() < s.slots && q.bytes.saturating_add(weight) <= s.max_bytes)) {
-            let (verdict, now) = watch.check_now(&s.progress, self.submit_wait);
+            let (verdict, now) = watch.check_now(&*s.clock, &s.progress, self.submit_wait);
             if verdict == Verdict::Abort {
                 eprintln!(
                     "[pool] the request queue stayed full for {} s with no progress: abort; the write log replays at the next mount",
@@ -427,14 +434,14 @@ impl Pool {
                 );
                 std::process::abort();
             }
-            if now.saturating_duration_since(last_warn) >= SUBMIT_WARN && now.saturating_duration_since(start) >= SUBMIT_WARN {
-                eprintln!("[pool] WARNING: the request queue is full for {} s", now.saturating_duration_since(start).as_secs());
+            if now.saturating_sub(last_warn) >= SUBMIT_WARN && now.saturating_sub(start) >= SUBMIT_WARN {
+                eprintln!("[pool] WARNING: the request queue is full for {} s", now.saturating_sub(start).as_secs());
                 last_warn = now;
             }
             let left = watch.left(now, self.submit_wait).min(WAIT_SLICE);
             q = s.not_full.wait_timeout(q, left).unwrap_or_else(PoisonError::into_inner).0;
         }
-        q.jobs.push_back(Queued { job, weight, submitted: start });
+        q.jobs.push_back(Queued { job, weight, submitted });
         q.bytes += weight;
         let n = q.jobs.len();
         s.queue_now.store(n, Ordering::Relaxed);
@@ -464,12 +471,12 @@ impl Pool {
         let s = &*self.shared;
         let n = self.workers.len();
         let (t, st, _) = s.progress.read();
-        let mut watch = Watch::new(t, st, Instant::now());
+        let mut watch = Watch::new(t, st, s.clock.now());
         let mut q = s.lock();
         q.closed = true;
         s.not_empty.notify_all();
         while q.exited < n {
-            let (verdict, now) = watch.check_now(&s.progress, limit);
+            let (verdict, now) = watch.check_now(&*s.clock, &s.progress, limit);
             if verdict == Verdict::Abort {
                 return Err(n - q.exited);
             }
@@ -570,7 +577,7 @@ mod tests {
 
     #[test]
     fn watch_ticks_keep_the_pool_alive() {
-        let (base, limit) = (Instant::now(), Duration::from_secs(100));
+        let (base, limit) = (Duration::from_secs(1000), Duration::from_secs(100));
         let mut w = Watch::new(0, 0, base);
         // The ticks change every 90 s: 3 x the limit passes with no abort.
         for i in 1..=3u64 {
@@ -584,7 +591,7 @@ mod tests {
 
     #[test]
     fn watch_no_progress_for_the_limit_aborts() {
-        let (base, limit) = (Instant::now(), Duration::from_secs(100));
+        let (base, limit) = (Duration::from_secs(1000), Duration::from_secs(100));
         let mut w = Watch::new(5, 6, base);
         assert_eq!(w.check(5, 6, 0, base + Duration::from_secs(99), limit), Verdict::Wait);
         assert_eq!(w.check(5, 6, 0, base + Duration::from_secs(100), limit), Verdict::Abort);
@@ -593,7 +600,7 @@ mod tests {
 
     #[test]
     fn watch_a_flush_wal_in_flight_is_progress() {
-        let (base, limit) = (Instant::now(), Duration::from_secs(100));
+        let (base, limit) = (Duration::from_secs(1000), Duration::from_secs(100));
         let mut w = Watch::new(0, 0, base);
         for i in 1..=4u64 {
             assert_eq!(w.check(0, 0, 1, base + Duration::from_secs(50 * i), limit), Verdict::Wait, "step {i}");

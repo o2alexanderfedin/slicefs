@@ -34,7 +34,7 @@ use slicefs_cli::retry::{retry_or_park, RetryPark};
 use slicefs_traits::metadata::MetadataStore;
 use slicefs_cli::handlers::{self as h, CreateResult, DataResult, EmptyResult, WriteResult};
 use storage::mem_shared::{MemShared, Switch};
-use storage_engine::{Clock, ManualClock};
+use storage_engine::{Clock, ManualClock, SystemClock};
 
 const MIB: usize = 1 << 20;
 /// A put that needs a free upload slot waits this long for one before it gives
@@ -424,7 +424,7 @@ fn write_until_parked(
 fn a_parked_write_lets_other_requests_run() {
     let _dog = watchdog();
     let r = rig();
-    let park = RetryPark::start(Arc::new(Progress::default())).unwrap();
+    let park = RetryPark::start(Arc::new(Progress::default()), Arc::new(SystemClock::default())).unwrap();
     let (ino, fh) = create(&r.fs, "parked", 0);
     let (tx, rx) = mpsc::channel();
     let stop = AtomicBool::new(false);
@@ -471,7 +471,7 @@ fn a_parked_write_lets_other_requests_run() {
 fn two_parked_writes_to_one_file_keep_their_order() {
     let _dog = watchdog();
     let r = rig();
-    let park = RetryPark::start(Arc::new(Progress::default())).unwrap();
+    let park = RetryPark::start(Arc::new(Progress::default()), Arc::new(SystemClock::default())).unwrap();
     let (ino, fh) = create(&r.fs, "ordered", 0);
     let (tx, rx) = mpsc::channel();
     let stop = AtomicBool::new(false);
@@ -527,7 +527,8 @@ fn a_parked_write_gives_up_on_the_manual_clock() {
     let manual = ManualClock::new();
     let (r, _scratch) = rig_on(manual.clone());
     r.fs.test_set_store_busy_limit(Duration::from_secs(2));
-    let park = RetryPark::start(Arc::new(Progress::default())).unwrap();
+    // The park on the clock of the mount, as `mount::start` starts it.
+    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock()).unwrap();
     let (_ino, fh) = create(&r.fs, "stuck", 0);
     let (tx, rx) = mpsc::channel();
     let stop = AtomicBool::new(false);

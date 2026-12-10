@@ -1369,7 +1369,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         .map_err(|e| std::io::Error::other(format!("cannot start {n_workers} request workers: {e}")))
         .and_then(|pool| {
             let progress = pool.as_ref().map_or_else(Default::default, crate::pool::Pool::progress);
-            crate::retry::RetryPark::start(progress)
+            crate::retry::RetryPark::start(progress, started.fs.clock())
                 .map(|park| (pool, park))
                 .map_err(|e| std::io::Error::other(format!("cannot start the request retry thread: {e}")))
         });

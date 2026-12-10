@@ -85,7 +85,7 @@ impl MountedFs {
     #[cfg(test)]
     pub fn new(fs: Arc<SliceFsFilesystem>, pool: Option<Pool>) -> Self {
         let progress = pool.as_ref().map_or_else(Default::default, Pool::progress);
-        let park = RetryPark::start(progress).expect("the retry thread starts");
+        let park = RetryPark::start(progress, fs.clock()).expect("the retry thread starts");
         MountedFs::with_park(fs, pool, park)
     }
 
