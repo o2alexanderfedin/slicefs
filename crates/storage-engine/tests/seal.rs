@@ -43,13 +43,20 @@ fn packs_of(m: &MemShared) -> Vec<PackName> {
     names
 }
 
-/// Waits until the test backend has `n` parked pack writes.
-fn wait_held(m: &MemShared, n: usize) {
+/// Waits (real time, at most 5 s) until `cond` is true; else the test fails
+/// with `what`.
+fn until(what: &dyn Fn() -> String, mut cond: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(5);
-    while m.held_writes() != n {
-        assert!(Instant::now() < end, "held writes: {}", m.held_writes());
+    while !cond() {
+        assert!(Instant::now() < end, "{}", what());
+        // real time: event poll: the held-writes count of the test backend, or a slot wait on the clock
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// Waits until the test backend has `n` parked pack writes.
+fn wait_held(m: &MemShared, n: usize) {
+    until(&|| format!("held writes: {}", m.held_writes()), || m.held_writes() == n);
 }
 
 fn pairs(r: &Reader, put: &[(ObjectId, Vec<u8>)]) {
@@ -98,7 +105,7 @@ fn put_passes_a_held_seal() {
 #[test]
 fn a_third_full_pack_waits_for_a_slot() {
     let m = Arc::new(MemShared::new());
-    let s = store(
+    let mut s = store(
         &m,
         Tuning {
             pack_objects: 1,
@@ -106,6 +113,9 @@ fn a_third_full_pack_waits_for_a_slot() {
             ..Tuning::default()
         },
     );
+    // The clock does not move: the slot wait of a put shows on it.
+    let manual = ManualClock::new();
+    s.clock = manual.clone();
     let w = branch(&s);
     let data: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 10, OBJECT)).collect();
     let third = AtomicBool::new(false);
@@ -125,7 +135,10 @@ fn a_third_full_pack_waits_for_a_slot() {
             w.put(&data[3]).unwrap();
             third.store(true, Ordering::SeqCst);
         });
-        std::thread::sleep(Duration::from_millis(300));
+        // The third put waits for a slot on the store clock.
+        until(&|| format!("no put waits for a slot; held writes: {}", m.held_writes()), || {
+            manual.next_deadline().is_some()
+        });
         assert!(!third.load(Ordering::SeqCst), "no slot was free");
         assert_eq!(m.held_writes(), 2, "only two uploads run");
         m.hold_writes(false);
