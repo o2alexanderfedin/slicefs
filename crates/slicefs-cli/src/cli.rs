@@ -48,10 +48,13 @@ pub fn parse_wal_strategy(s: &str) -> Result<String, String> {
     }
 }
 
-/// Parse `--workers` (and the key `mount.workers`): a whole number, at least 1.
+/// Parse `--workers` (and the key `mount.workers`): a whole number, at least
+/// 1 and at most `slicefs::pool::WORKERS_LIMIT`.
 pub fn parse_workers(s: &str) -> Result<usize, String> {
+    let limit = slicefs::pool::WORKERS_LIMIT;
     match s.parse::<usize>() {
         Ok(0) => Err("0 workers; use at least 1".to_string()),
+        Ok(n) if n > limit => Err(format!("{n} workers is too many; use at most {limit}")),
         Ok(n) => Ok(n),
         Err(_) => Err(format!("invalid number {s:?}; use a whole number of at least 1")),
     }
@@ -1333,6 +1336,16 @@ mod tests {
     #[test]
     fn workers_absent_is_none() {
         assert_eq!(workers(&[]).unwrap(), None);
+    }
+
+    #[test]
+    fn workers_above_the_limit_is_refused() {
+        let limit = slicefs::pool::WORKERS_LIMIT;
+        assert_eq!(workers(&["--workers", &limit.to_string()]).unwrap(), Some(limit));
+        let e = workers(&["--workers", &(limit + 1).to_string()]).expect_err("above the limit is refused");
+        assert_eq!(e.kind(), clap::error::ErrorKind::ValueValidation, "{e}");
+        assert!(e.to_string().contains(&limit.to_string()), "the error names the limit: {e}");
+        assert_eq!(parse_workers(&usize::MAX.to_string()).unwrap_err(), format!("{} workers is too many; use at most {limit}", usize::MAX));
     }
 
     #[test]
