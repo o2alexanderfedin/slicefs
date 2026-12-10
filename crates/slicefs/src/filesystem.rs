@@ -711,6 +711,10 @@ impl CellGuard<'_> {
             if self.unlocked(|| token.done.wait_timeout(slice)) {
                 continue;
             }
+            // A step that moved in this slice is progress of the request pool.
+            if token.progress.load(Ordering::Relaxed) != seen {
+                crate::pool::tick();
+            }
             if crate::request::expired() {
                 return Err(libc::EIO);
             }

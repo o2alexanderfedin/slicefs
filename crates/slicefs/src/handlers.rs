@@ -340,7 +340,9 @@ pub fn handle_fsync(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
 /// The durability step of `handle_fsync`: make the write log durable. The
 /// FUSE callback runs it in its own `serve`, after the flush attempts.
 pub(crate) fn fsync_wal(fs: &SliceFsFilesystem) -> EmptyResult {
-    match fs.meta().flush_wal() {
+    // No time limit of its own: it counts as progress for the request pool
+    // while it runs (`pool::uninterruptible`).
+    match crate::pool::uninterruptible(|| fs.meta().flush_wal()) {
         Ok(()) => EmptyResult::Ok,
         Err(_) => EmptyResult::Error(libc::EIO),
     }
@@ -351,7 +353,7 @@ pub(crate) fn fsync_wal(fs: &SliceFsFilesystem) -> EmptyResult {
 /// the kernel took ENOSYS as "nothing to do" and an fsync of a directory
 /// returned 0 with nothing durable.
 pub fn handle_fsyncdir(fs: &SliceFsFilesystem) -> EmptyResult {
-    match fs.meta().flush_wal() {
+    match crate::pool::uninterruptible(|| fs.meta().flush_wal()) {
         Ok(()) => EmptyResult::Ok,
         Err(_) => EmptyResult::Error(libc::EIO),
     }
