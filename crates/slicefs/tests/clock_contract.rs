@@ -81,3 +81,27 @@ fn the_manual_clock_wakes_a_sleeper_on_advance() {
     assert!(slept >= Duration::from_millis(5), "sleep(5 ms) moved now by {slept:?}");
     h.join().unwrap();
 }
+
+/// A new public API: `App::clock()` and `ChunkStore::clock()` are what an
+/// embedder and the mount threads read, and they are the clock that
+/// `AppBuilder::clock` set.
+#[test]
+fn the_app_clock_is_the_clock_of_its_stores() -> Result<(), Box<dyn std::error::Error>> {
+    use slicefs::{App, Config, Location, OpenMode, StoreOpener};
+
+    let dir = tempfile::tempdir()?;
+    let manual = ManualClock::new();
+    let given: Arc<dyn Clock> = manual.clone();
+    let app = App::builder(Config::builder().branch("lib").local_dir(dir.path().join("local")).build()?)
+        .clock(Arc::clone(&given))
+        .build()?;
+    assert!(Arc::ptr_eq(&app.clock(), &given), "App::clock is the clock that the builder got");
+
+    let at = Location::Dir(dir.path().join("store"));
+    let store = app.open_store(&at, &OpenMode::bare())?;
+    assert!(Arc::ptr_eq(&store.clock, &given), "the store of the App has the clock of the App");
+
+    let front = chunk_store::ChunkStore::new(store, chunk_store::Options::default())?;
+    assert!(Arc::ptr_eq(&front.clock(), &given), "the front has the clock of its engine store");
+    Ok(())
+}
