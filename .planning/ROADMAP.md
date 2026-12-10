@@ -298,7 +298,28 @@ Plans:
   3. The `storage-s3` tests use `tokio::time::pause()` and `advance()`. No real sleep stays in them.
   4. The tests of the #390 table run on the manual clock in process through `App`. A test stays on real time only when real processes, signals or a FUSE mount are its point, and then it waits for an event, not for a fixed time.
 
-**Plans**: TBD
+**Plans**: 10 plans
+
+Plans:
+**Wave 1**
+- [ ] 45-01-PLAN.md — clock core: `Clock::slice`/`track`, public `ManualClock` (settle, `drive`, `advance_until`, real-time caps), `StopSignal` on a clock, `App::clock()` public, `ChunkStore::clock()` (wave 1)
+- [ ] 45-02-PLAN.md — `storage-s3`: spike (stop rule), async backoff on paused tokio time, stub tests on paused time, tokio `Clock` adapter (wave 1)
+
+**Wave 2** *(blocked on Wave 1 completion; every 45 PR merges after #411)*
+- [ ] 45-03-PLAN.md — lease renew, collector and follower threads, upload slot wait and `keep_alive` on the store clock; `a_live_mount_keeps_its_lease` on the manual clock (wave 2)
+- [ ] 45-04-PLAN.md — after #411 merges: request `Deadline` with its clock, busy retry and retry park, pool watchdog, commit timer and FUSE-T watcher on the mount clock (wave 2)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 45-05-PLAN.md — flusher clock and wait, throttle, step wait (`SyncWait::wait_on`), time lines on the clock of the file system (wave 3)
+- [ ] 45-06-PLAN.md — lease, collector, follower and ctl spool tests on one manual clock per test (wave 3)
+- [ ] 45-09-PLAN.md — remaining `storage-engine` and `slicefs-cli` test waits: manual clock or a `// real time:` reason (wave 3)
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 45-07-PLAN.md — store-busy, lock-free I/O, pool and ctime tests off real waits (wave 4)
+- [ ] 45-08-PLAN.md — in-src tests and flusher tests on the manual clock; the flusher clock test hook removed (wave 4)
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 45-10-PLAN.md — `scripts/time-inventory.sh` gate in `ci.yml`; clock section of the composition-root ADR; #390 evidence (wave 5)
 
 ### Phase 46: In-process crash suite and stable timing tests
 
@@ -361,7 +382,7 @@ Plans:
   1. A dry run of `release.yml` builds a macOS universal binary, static musl binaries and glibc binaries for x86_64 and aarch64, and states the minimum glibc. Each archive has the binary, README, shell completions and a man page. `SHA256SUMS` covers all files and verifies.
   2. The run stops when the tag, `Cargo.toml` and `slicefs --version` differ, and when `cargo audit` finds a known advisory. A Linux mount smoke test of the release binary passes before upload.
   3. The run makes `safety-reports-vX.Y.Z.tar.gz`, `SAFETY-REPORT.md`, a CycloneDX SBOM and build provenance attestations that a user can verify.
-  4. The workflow makes a draft release, uploads all files, and has a publish step that can run only after every upload. A dry run stops at the draft. The draft has all files and the release notes (the changes, the store format, the runtime needs and the benchmark results). The publish step runs for the first time in Phase 51.
+  4. The workflow makes a draft release, uploads all files, and has a publish step that can run only after every upload. A dry run stops before the draft (no release object, owner rule). The draft has all files and the release notes (the changes, the store format, the runtime needs and the benchmark results). The publish step runs for the first time in Phase 51.
   5. Every stale line of #398 is fixed, and `python3 -I scripts/docs-check.py pages` passes.
 
 **Plans**: TBD
