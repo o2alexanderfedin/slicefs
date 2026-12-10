@@ -2186,6 +2186,13 @@ impl SliceFsFilesystem {
         &self.content
     }
 
+    /// The clock of the mount: the clock of the content store (for a store
+    /// that an `App` opened, the clock of the `App`). The request deadline,
+    /// the busy retries and the pauses of the gate wait read it.
+    pub fn clock(&self) -> Arc<dyn storage_engine::Clock> {
+        self.content.clock()
+    }
+
     /// All bytes of the content `key` (for tests and tools).
     pub fn read_content(&self, key: &ObjectKey) -> Option<Vec<u8>> {
         content::get_all(&self.content, key)
@@ -2250,13 +2257,14 @@ pub(crate) fn hold_shared(gate: &raw::RwLock<()>) -> GateGuard<'_> {
 /// `hold_shared` that gives up at `deadline`: `None` when the gate is not
 /// free before it (the `Rank::Gate` entry is removed again). With `None` as
 /// the deadline it is `hold_shared`. A reader that waits for a deadline asks
-/// for the gate again after a pause of 1 ms that doubles up to 10 ms; a gate
-/// that is free at the first ask costs no pause. A free function, so the gate
-/// model (`loom_tests`) runs it on a gate of its own.
-pub(crate) fn hold_shared_until(gate: &raw::RwLock<()>, deadline: Option<Instant>) -> Option<GateGuard<'_>> {
+/// for the gate again after a pause of 1 ms that doubles up to 10 ms, on the
+/// clock of the deadline; a gate that is free at the first ask costs no
+/// pause. A free function, so the gate model (`loom_tests`) runs it on a gate
+/// of its own.
+pub(crate) fn hold_shared_until(gate: &raw::RwLock<()>, deadline: Option<crate::request::Deadline>) -> Option<GateGuard<'_>> {
     const PAUSE_FIRST: Duration = Duration::from_millis(1);
     const PAUSE_MAX: Duration = Duration::from_millis(10);
-    let Some(_) = deadline else {
+    let Some(deadline) = deadline else {
         return Some(hold_shared(gate));
     };
     let rank = sync::rank::enter(Rank::Gate);
@@ -2269,11 +2277,11 @@ pub(crate) fn hold_shared_until(gate: &raw::RwLock<()>, deadline: Option<Instant
             }
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
-        if crate::request::passed(deadline) {
+        if deadline.passed() {
             drop(rank);
             return None;
         }
-        crate::request::pause(pause);
+        crate::request::pause(&**deadline.clock(), pause);
         pause = (pause * 2).min(PAUSE_MAX);
     }
 }
@@ -5964,7 +5972,7 @@ mod tests {
         let mut g = fs.lock_cell(&cell);
         g.stepping = Some(StepToken::default());
         {
-            let _scope = crate::request::RequestScope::enter(Duration::ZERO);
+            let _scope = crate::request::RequestScope::enter(fs.clock(), Duration::ZERO);
             assert_eq!(g.wait_step(), Err(libc::EIO));
             g.stepping = Some(StepToken::default());
             assert_eq!(g.wait_step(), Err(libc::EIO), "a new step token does not restart the clock");
@@ -5989,7 +5997,7 @@ mod tests {
             });
             held.wait();
             {
-                let _scope = crate::request::RequestScope::enter(Duration::ZERO);
+                let _scope = crate::request::RequestScope::enter(fs.clock(), Duration::ZERO);
                 assert_eq!(fs.gate_shared_bounded().err(), Some(libc::EIO));
                 assert!(chunk_store::sync::rank::held().is_empty(), "the failed wait left no rank entry");
             }
@@ -7935,7 +7943,8 @@ mod loom_tests {
     #[test]
     fn loom_gate_bounded_read_gives_up_or_gets_in() {
         loom::model(|| {
-            let past = Instant::now();
+            // A deadline at time zero of its clock: it has passed.
+            let past = crate::request::Deadline::at(Arc::new(storage_engine::SystemClock::default()), Duration::ZERO);
             let gate = Arc::new(raw::RwLock::new(()));
             let xwaiters = Arc::new(ModelUsize::new(0));
             let writing = Arc::new(ModelUsize::new(0));
