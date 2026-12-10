@@ -42,11 +42,18 @@
 //! at the end of this file run the real code. [`retry_or_park`] is the layer that
 //! knows the file system; it builds the items. A loom run has no real time: the
 //! pauses and limits are not modeled there, and every item is due at once.
+//!
+//! The park runs on the clock of the mount (Phase 45, VT-01): the due times,
+//! the store-busy limit, the waits and the no-progress watch of the drain read
+//! the clock that `RetryPark::start` got. The retry thread is a tracked loop
+//! of that clock, so a test that moves a manual clock waits for its passes.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use storage_engine::{Clock, LoopTrack};
 
 use chunk_store::sync::raw::atomic::{AtomicUsize, Ordering};
 use chunk_store::sync::raw::thread::JoinHandle;
@@ -55,6 +62,7 @@ use chunk_store::sync::raw::{Condvar, Mutex, MutexGuard, PoisonError};
 use crate::filesystem::{clear_store_busy, take_store_busy, SliceFsFilesystem};
 use crate::handlers::{EmptyResult, Fails, WriteResult};
 use crate::pool::{self, Progress, Verdict, Watch, DRAIN_WAIT, QUEUE_BYTES};
+use crate::request::Deadline;
 
 /// The first pause between two attempts of a parked item.
 pub const PAUSE_MIN: Duration = Duration::from_millis(50);
@@ -64,16 +72,16 @@ pub const PAUSE_MAX: Duration = Duration::from_secs(1);
 /// A waiter wakes at least this often.
 const WAIT_SLICE: Duration = Duration::from_secs(1);
 
-/// The one read of the time of this module (a seam for the virtual clock of
-/// Phase 45). Under `--cfg loom` nothing in the models reads it.
-fn now() -> Instant {
-    Instant::now()
+/// True when `t`, a time of `clock`, has passed (`None`: never). Always
+/// false under loom, which has no real time.
+fn over(clock: &dyn Clock, t: Option<Duration>) -> bool {
+    !cfg!(loom) && t.is_some_and(|t| clock.now() >= t)
 }
 
-/// True when `t` is a time that has passed (`None`: never). Always false under
-/// loom, which has no real time.
-fn over(t: Option<Instant>) -> bool {
-    !cfg!(loom) && t.is_some_and(|t| now() >= t)
+/// True when the request deadline `d` has passed, on its own clock (`None`:
+/// never). Always false under loom.
+fn passed(d: Option<&Deadline>) -> bool {
+    !cfg!(loom) && crate::request::passed(d)
 }
 
 /// The result of one attempt of a parked item.
@@ -105,22 +113,24 @@ pub struct Item {
     p: Option<Box<dyn Parked>>,
     ino: u64,
     weight: usize,
-    /// The first time that the next attempt may start.
-    due: Instant,
+    /// The first time that the next attempt may start (on the park clock).
+    due: Duration,
     /// The pause after the next busy attempt.
     pause: Duration,
-    /// The time after which a busy attempt ends the item.
-    limit_at: Option<Instant>,
-    /// The deadline of the request, from the request thread.
-    deadline: Option<Instant>,
+    /// The time after which a busy attempt ends the item (on the park clock).
+    limit_at: Option<Duration>,
+    /// The deadline of the request, from the request thread (on the clock of
+    /// the request).
+    deadline: Option<Deadline>,
 }
 
 impl Item {
-    /// An item for `p`. `limit_at` is the end of the store-busy limit,
-    /// `deadline` the deadline of the request (`request::deadline()`).
-    pub fn new(p: Box<dyn Parked>, limit_at: Option<Instant>, deadline: Option<Instant>) -> Item {
+    /// An item for `p`. `limit_at` is the end of the store-busy limit, a
+    /// time on the clock of the park; `deadline` the deadline of the request
+    /// (`request::deadline()`). The park sets its due time.
+    pub fn new(p: Box<dyn Parked>, limit_at: Option<Duration>, deadline: Option<Deadline>) -> Item {
         let (ino, weight) = (p.ino(), p.weight());
-        Item { p: Some(p), ino, weight, due: now(), pause: PAUSE_MIN, limit_at, deadline }
+        Item { p: Some(p), ino, weight, due: Duration::ZERO, pause: PAUSE_MIN, limit_at, deadline }
     }
 
     /// End the item with EIO.
@@ -154,6 +164,13 @@ struct Shared {
     /// The items in the park: 0 is the lock-free fast path of `park_behind`.
     count: AtomicUsize,
     progress: Arc<Progress>,
+    /// The clock of the park (the clock of the mount).
+    clock: Arc<dyn Clock>,
+    /// The track of the retry thread on `clock`, if the clock tracks loops.
+    /// The thread owns the track; this is only a handle to it, so that a
+    /// thread that gives the loop work can tell the clock (see `has_work`).
+    /// A std mutex: it is not in a loom model (a loom run has no track).
+    track: std::sync::Mutex<Option<std::sync::Weak<dyn LoopTrack>>>,
     pause_min: Duration,
     pause_max: Duration,
     max_bytes: usize,
@@ -165,6 +182,19 @@ struct Shared {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.st.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tell the clock that the retry thread has work now (an item was parked,
+    /// or the park closed). Call it with the state lock held, before the
+    /// notify. A clock that a test moves then waits for the pass of the loop:
+    /// without it, the loop shows as "waits for an event" until the woken
+    /// thread runs, and a test can move the clock past the due time of the
+    /// item before the thread looks at it.
+    fn has_work(&self) {
+        let track = self.track.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(std::sync::Weak::upgrade);
+        if let Some(t) = track {
+            t.runs();
+        }
     }
 }
 
@@ -178,14 +208,17 @@ impl RetryPark {
     /// Start the retry thread `slicefs-retry-0`. `progress` is the record of
     /// the mount (`Pool::progress`, or a new one with no pool): the thread
     /// counts its work in it, so the pool watch and `close_and_drain` see it.
-    pub fn start(progress: Arc<Progress>) -> io::Result<RetryPark> {
-        RetryPark::with_limits(progress, PAUSE_MIN, PAUSE_MAX, QUEUE_BYTES)
+    /// `clock` is the clock of the mount (`SliceFsFilesystem::clock`): the
+    /// pauses, the store-busy limit and all waits of the park are on it.
+    pub fn start(progress: Arc<Progress>, clock: Arc<dyn Clock>) -> io::Result<RetryPark> {
+        RetryPark::with_limits(progress, clock, PAUSE_MIN, PAUSE_MAX, QUEUE_BYTES)
     }
 
     /// `start` with the pauses and the byte bound of your choice (the tests use
     /// zero pauses and a small bound).
     pub fn with_limits(
         progress: Arc<Progress>,
+        clock: Arc<dyn Clock>,
         pause_min: Duration,
         pause_max: Duration,
         max_bytes: usize,
@@ -197,6 +230,8 @@ impl RetryPark {
             ended: Condvar::new(),
             count: AtomicUsize::new(0),
             progress,
+            clock,
+            track: std::sync::Mutex::new(None),
             pause_min,
             pause_max,
             max_bytes,
@@ -204,9 +239,19 @@ impl RetryPark {
             space_waits: std::sync::atomic::AtomicUsize::new(0),
         });
         let s = Arc::clone(&shared);
+        // The thread tells when it has its track on the clock: a park that
+        // comes after `start` then always finds the track (`has_work`). Not
+        // under loom: a model has no track, and a std channel wait would
+        // block the model.
+        let (started, ready) = std::sync::mpsc::channel::<()>();
         let h = chunk_store::sync::raw::thread::Builder::new()
             .name("slicefs-retry-0".to_string())
-            .spawn(move || retry_thread(&s))?;
+            .spawn(move || retry_thread(&s, started))?;
+        #[cfg(not(loom))]
+        // Err: the thread ended before it sent (a panic); there is no track to wait for.
+        let _ = ready.recv();
+        #[cfg(loom)]
+        drop(ready);
         Ok(RetryPark { shared, thread: Mutex::new(Some(h)) })
     }
 
@@ -217,7 +262,7 @@ impl RetryPark {
         &'a self,
         mut st: MutexGuard<'a, State>,
         weight: usize,
-        deadline: Option<Instant>,
+        deadline: Option<&Deadline>,
     ) -> Result<MutexGuard<'a, State>, MutexGuard<'a, State>> {
         let s = &*self.shared;
         loop {
@@ -229,13 +274,16 @@ impl RetryPark {
             if weight == 0 || st.bytes == 0 || st.bytes.saturating_add(weight) <= s.max_bytes {
                 return Ok(st);
             }
-            if over(deadline) {
+            if passed(deadline) {
                 return Err(st);
             }
-            let left = deadline.map_or(WAIT_SLICE, |d| d.saturating_duration_since(now())).min(WAIT_SLICE);
+            // One read of the clock for each turn; the deadline is on the same
+            // clock in a mount. With no deadline the wait is for an event.
+            let now = s.clock.now();
+            let left = deadline.map_or(WAIT_SLICE, |d| d.time().saturating_sub(now));
             #[cfg(test)]
             s.space_waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            st = s.space.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
+            st = s.space.wait_timeout(st, s.clock.slice(left).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 
@@ -252,11 +300,12 @@ impl RetryPark {
     /// deadline passes, the item ends with EIO at once.
     pub fn park(&self, mut item: Item) {
         let s = &*self.shared;
-        item.due = now() + s.pause_min;
+        item.due = s.clock.now().saturating_add(s.pause_min);
         item.pause = s.pause_min.saturating_mul(2).min(s.pause_max);
-        match self.admit(s.lock(), item.weight, item.deadline) {
+        match self.admit(s.lock(), item.weight, item.deadline.as_ref()) {
             Ok(mut st) => {
                 self.push(&mut st, item);
+                s.has_work();
                 drop(st);
                 s.wake.notify_one();
             }
@@ -282,13 +331,14 @@ impl RetryPark {
         // The copy of the payload is made with no lock held.
         let mut item = make();
         debug_assert_eq!(item.ino, ino, "the item is for another inode");
-        item.due = now();
+        item.due = s.clock.now();
         item.pause = s.pause_min;
-        match self.admit(s.lock(), item.weight, item.deadline) {
+        match self.admit(s.lock(), item.weight, item.deadline.as_ref()) {
             Ok(mut st) => {
                 // The queue may have ended while this waited: the item then
                 // starts a new one and is its head.
                 self.push(&mut st, item);
+                s.has_work();
                 drop(st);
                 s.wake.notify_one();
             }
@@ -318,17 +368,18 @@ impl RetryPark {
     pub fn close_and_drain(&self, limit: Duration) -> Result<(), usize> {
         let s = &*self.shared;
         let (t, store, _) = s.progress.read();
-        let mut watch = Watch::new(t, store, Instant::now());
+        let mut watch = Watch::new(t, store, s.clock.now());
         let mut st = s.lock();
         st.closed = true;
+        s.has_work();
         s.wake.notify_all();
         s.space.notify_all();
         while !st.exited {
-            let (verdict, at) = watch.check_now(&s.progress, limit);
+            let (verdict, at) = watch.check_now(&*s.clock, &s.progress, limit);
             if verdict == Verdict::Abort {
                 return Err(st.queues.values().map(VecDeque::len).sum());
             }
-            st = s.ended.wait_timeout(st, watch.left(at, limit).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
+            st = s.ended.wait_timeout(st, s.clock.slice(watch.left(at, limit)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
         }
         drop(st);
         // The thread is at its end, so the join returns at once.
@@ -340,8 +391,8 @@ impl RetryPark {
 
     /// The deadlines of the items in the park (a test reads them).
     #[cfg(test)]
-    pub(crate) fn deadlines(&self) -> Vec<Option<Instant>> {
-        self.shared.lock().queues.values().flatten().map(|i| i.deadline).collect()
+    pub(crate) fn deadlines(&self) -> Vec<Option<Deadline>> {
+        self.shared.lock().queues.values().flatten().map(|i| i.deadline.clone()).collect()
     }
 
     /// The payload bytes in the park (a test reads them).
@@ -381,17 +432,17 @@ impl Drop for Exit<'_> {
 }
 
 /// The retry thread.
-fn retry_thread(s: &Shared) {
+fn retry_thread(s: &Shared, started: std::sync::mpsc::Sender<()>) {
     // As on the workers and the flusher: a cell or stripe lock taken outside
     // the commit gate panics (debug builds; a no-op in a release build).
     chunk_store::sync::rank::require_gate(true);
     let _exit = Exit(s);
     // Its store work and its ticks count as progress of the mount.
-    pool::with_current_progress(&s.progress, || retry_loop(s));
+    pool::with_current_progress(&s.progress, || retry_loop(s, started));
 }
 
 /// Run one attempt, in the scope of the deadline of its request.
-fn run_attempt(p: &mut dyn Parked, deadline: Option<Instant>) -> Step {
+fn run_attempt(p: &mut dyn Parked, deadline: Option<Deadline>) -> Step {
     #[cfg(not(loom))]
     let _scope = crate::request::RequestScope::enter_until(deadline);
     #[cfg(loom)]
@@ -404,7 +455,7 @@ fn run_attempt(p: &mut dyn Parked, deadline: Option<Instant>) -> Step {
 /// The head of the queue that is due first, if one is due at `at`: its inode.
 /// A head whose attempt runs has no box and is not chosen (one thread runs the
 /// attempts, so there is none when this looks; the check is for clarity).
-fn pick(st: &State, at: Instant) -> Option<u64> {
+fn pick(st: &State, at: Duration) -> Option<u64> {
     st.queues
         .iter()
         .filter_map(|(ino, q)| {
@@ -417,8 +468,8 @@ fn pick(st: &State, at: Instant) -> Option<u64> {
 }
 
 /// The time to the earliest due head, if no head is due now.
-fn next_due(st: &State, at: Instant) -> Option<Duration> {
-    st.queues.values().filter_map(|q| q.front()).map(|h| h.due.saturating_duration_since(at)).min()
+fn next_due(st: &State, at: Duration) -> Option<Duration> {
+    st.queues.values().filter_map(|q| q.front()).map(|h| h.due.saturating_sub(at)).min()
 }
 
 /// Remove the head of the queue of `ino` (the caller holds the lock) and give
@@ -430,21 +481,27 @@ fn pop_head(s: &Shared, st: &mut State, ino: u64) {
     s.count.fetch_sub(1, Ordering::SeqCst);
     match st.queues.get_mut(&ino).and_then(VecDeque::front_mut) {
         // The next item makes its first attempt now.
-        Some(next) => next.due = now(),
+        Some(next) => next.due = s.clock.now(),
         None => {
             st.queues.remove(&ino);
         }
     }
 }
 
-fn retry_loop(s: &Shared) {
+fn retry_loop(s: &Shared, started: std::sync::mpsc::Sender<()>) {
+    // A clock that a test moves waits for each pass of this loop (`Clock::track`).
+    // The thread owns the track: it ends when this returns.
+    let track: Option<Arc<dyn LoopTrack>> = s.clock.track("slicefs-retry-0").map(Arc::from);
+    *s.track.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = track.as_ref().map(Arc::downgrade);
+    let _ = started.send(());
+    drop(started);
     let mut st = s.lock();
     loop {
-        let at = now();
+        let at = s.clock.now();
         if let Some(ino) = pick(&st, at) {
             let head = st.queues.get_mut(&ino).and_then(VecDeque::front_mut).expect("the picked head");
             let mut p = head.p.take().expect("the picked head has its box");
-            let deadline = head.deadline;
+            let deadline = head.deadline.clone();
             drop(st);
             let step = run_attempt(&mut *p, deadline);
             st = s.lock();
@@ -458,7 +515,7 @@ fn retry_loop(s: &Shared) {
                 }
                 Step::Busy => {
                     let head = st.queues.get_mut(&ino).and_then(VecDeque::front_mut).expect("the running head");
-                    if over(head.limit_at) || over(head.deadline) {
+                    if over(&*s.clock, head.limit_at) || passed(head.deadline.as_ref()) {
                         pop_head(s, &mut st, ino);
                         drop(st);
                         p.give_up();
@@ -466,7 +523,7 @@ fn retry_loop(s: &Shared) {
                         st = s.lock();
                     } else {
                         head.p = Some(p);
-                        head.due = now() + head.pause;
+                        head.due = s.clock.now().saturating_add(head.pause);
                         head.pause = head.pause.saturating_mul(2).min(s.pause_max);
                     }
                 }
@@ -477,9 +534,22 @@ fn retry_loop(s: &Shared) {
             return;
         }
         st = match next_due(&st, at) {
-            Some(left) if !cfg!(loom) => s.wake.wait_timeout(st, left.min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0,
-            _ => s.wake.wait(st).unwrap_or_else(PoisonError::into_inner),
+            Some(left) if !cfg!(loom) => {
+                if let Some(t) = &track {
+                    t.waits(Some(at.saturating_add(left)));
+                }
+                s.wake.wait_timeout(st, s.clock.slice(left).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0
+            }
+            _ => {
+                if let Some(t) = &track {
+                    t.waits(None);
+                }
+                s.wake.wait(st).unwrap_or_else(PoisonError::into_inner)
+            }
         };
+        if let Some(t) = &track {
+            t.runs();
+        }
     }
 }
 
@@ -512,7 +582,9 @@ struct Req<R: Retry> {
     weight: usize,
     attempt: Box<dyn FnMut() -> R + Send>,
     done: Option<Box<dyn FnOnce(R) + Send>>,
-    parked_at: Instant,
+    /// The clock of the park, and the time of the park on it.
+    clock: Arc<dyn Clock>,
+    parked_at: Duration,
     /// The attempts on the retry thread that ended busy.
     busy: u32,
 }
@@ -520,7 +592,7 @@ struct Req<R: Retry> {
 impl<R: Retry> Req<R> {
     /// Run the reply of the request once, and print the wait time.
     fn finish(&mut self, r: R) {
-        let waited = self.parked_at.elapsed();
+        let waited = self.clock.now().saturating_sub(self.parked_at);
         eprintln!("[t={}][slow-{}] ino={} busy_wait_ms={}", crate::util::epoch(), self.what, self.ino, waited.as_millis());
         if let Some(done) = self.done.take() {
             done(r);
@@ -546,7 +618,7 @@ impl<R: Retry> Parked for Req<R> {
             "[{}][FUSE] {}: the chunk store stayed busy for {:.1} s ({} new tries); it fails with EIO",
             crate::util::ts(),
             self.what,
-            self.parked_at.elapsed().as_secs_f64(),
+            self.clock.now().saturating_sub(self.parked_at).as_secs_f64(),
             self.busy
         );
         self.finish(R::fails(libc::EIO));
@@ -588,12 +660,24 @@ pub fn retry_or_park<R: Retry>(
     make_retry: impl FnOnce() -> Box<dyn FnMut() -> R + Send>,
     done: impl FnOnce(R) + Send + 'static,
 ) {
-    let start = now();
+    // The times of the park are on its clock (the clock of the mount).
+    let clock = Arc::clone(&park.shared.clock);
+    let start = clock.now();
     let deadline = crate::request::deadline();
     let limit_at = start.checked_add(fs.store_busy_limit());
     let build = |attempt: Box<dyn FnMut() -> R + Send>, done: Box<dyn FnOnce(R) + Send>| {
-        let req = Req { fs: Arc::clone(fs), what, ino, weight, attempt, done: Some(done), parked_at: now(), busy: 0 };
-        Item::new(Box::new(req), limit_at, deadline)
+        let req = Req {
+            fs: Arc::clone(fs),
+            what,
+            ino,
+            weight,
+            attempt,
+            done: Some(done),
+            clock: Arc::clone(&clock),
+            parked_at: clock.now(),
+            busy: 0,
+        };
+        Item::new(Box::new(req), limit_at, deadline.clone())
     };
     let mut parts = Some((make_retry, done));
     let behind = park.park_behind(ino, || {
@@ -611,8 +695,12 @@ pub fn retry_or_park<R: Retry>(
         return;
     }
     fs.count_store_busy_retry();
-    if over(limit_at) || over(deadline) {
-        eprintln!("[{}][FUSE] {what}: the chunk store stayed busy for {:.1} s; it fails with EIO", crate::util::ts(), start.elapsed().as_secs_f64());
+    if over(&*clock, limit_at) || passed(deadline.as_ref()) {
+        eprintln!(
+            "[{}][FUSE] {what}: the chunk store stayed busy for {:.1} s; it fails with EIO",
+            crate::util::ts(),
+            clock.now().saturating_sub(start).as_secs_f64()
+        );
         done(r);
         return;
     }
@@ -629,6 +717,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize as StdUsize, Ordering as StdOrdering};
     use std::sync::{mpsc, Mutex as StdMutex};
+    use std::time::Instant;
 
     /// How long a test waits for an event before it fails (no wait is
     /// unbounded). Nothing sleeps: the waits yield.
@@ -643,8 +732,14 @@ mod tests {
         }
     }
 
+    /// A request deadline that has passed: time zero of a clock.
+    fn passed_deadline() -> Deadline {
+        Deadline::at(Arc::new(storage_engine::SystemClock::default()), Duration::ZERO)
+    }
+
     fn park0(max_bytes: usize) -> RetryPark {
-        RetryPark::with_limits(Arc::new(Progress::default()), Duration::ZERO, Duration::ZERO, max_bytes).unwrap()
+        let clock = Arc::new(storage_engine::SystemClock::default());
+        RetryPark::with_limits(Arc::new(Progress::default()), clock, Duration::ZERO, Duration::ZERO, max_bytes).unwrap()
     }
 
     /// An item for a test: `busy` busy attempts, then done. It logs its events
@@ -753,10 +848,10 @@ mod tests {
     fn an_item_gives_up_when_its_limit_has_passed() {
         let log = Arc::new(StdMutex::new(Vec::new()));
         let park = park0(1 << 20);
-        let past = Instant::now();
-        park.park(Item::new(Box::new(Fake::new(1, 7, u32::MAX, &log)), Some(past), None));
+        // Time zero of the park clock has passed.
+        park.park(Item::new(Box::new(Fake::new(1, 7, u32::MAX, &log)), Some(Duration::ZERO), None));
         // An item with a passed deadline too.
-        park.park(Item::new(Box::new(Fake::new(2, 8, u32::MAX, &log)), None, Some(past)));
+        park.park(Item::new(Box::new(Fake::new(2, 8, u32::MAX, &log)), None, Some(passed_deadline())));
         drain(&park);
         let mut gave = events(&log, "give_up");
         gave.sort_unstable();
@@ -824,7 +919,7 @@ mod tests {
         // The deadline has passed: the item is given up at once, not queued.
         let mut f = Fake::new(2, 8, 0, &log);
         f.weight = 5;
-        park.park(Item::new(Box::new(f), None, Some(Instant::now())));
+        park.park(Item::new(Box::new(f), None, Some(passed_deadline())));
         assert_eq!(events(&log, "give_up"), vec![2]);
         assert_eq!(park.bytes(), 10);
         open.store(true, StdOrdering::SeqCst);
@@ -887,6 +982,35 @@ mod tests {
         drain(&park);
     }
 
+    /// A parked item makes its first attempt at its due time on a manual
+    /// clock: the park tells the clock that the retry thread has work, so an
+    /// `advance` that starts right after the park does not move the clock
+    /// past the due time before the thread looks at the item.
+    #[test]
+    fn a_parked_item_runs_at_its_due_time_on_a_manual_clock() {
+        let clock = storage_engine::ManualClock::new();
+        let park = RetryPark::with_limits(Arc::new(Progress::default()), clock.clone(), PAUSE_MIN, PAUSE_MAX, 1 << 20).unwrap();
+        struct At(Arc<storage_engine::ManualClock>, mpsc::Sender<Duration>);
+        impl Parked for At {
+            fn attempt(&mut self) -> Step {
+                let _ = self.1.send(storage_engine::Clock::now(&*self.0));
+                Step::Done
+            }
+            fn give_up(self: Box<Self>) {}
+            fn ino(&self) -> u64 {
+                1
+            }
+            fn weight(&self) -> usize {
+                0
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        park.park(Item::new(Box::new(At(clock.clone(), tx)), None, None));
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(rx.recv_timeout(BOUND).unwrap(), PAUSE_MIN, "the first attempt runs at its due time");
+        drain(&park);
+    }
+
     // ── retry_or_park with a file system ────────────────────────────────────
 
     use crate::filesystem::mark_store_busy_for_test;
@@ -911,7 +1035,7 @@ mod tests {
         let fs = make_fs(&dir);
         let park = Arc::new(park0(1 << 20));
         let (tx, rx) = mpsc::channel();
-        let _scope = RequestScope::enter(REQUEST_MAX);
+        let _scope = RequestScope::enter(fs.clock(), REQUEST_MAX);
         let want = request::deadline();
         assert!(want.is_some());
         // Hold the retry thread's first attempt: it ends busy until `open`.
@@ -1067,7 +1191,8 @@ mod loom_tests {
     const LONG: Duration = Duration::from_secs(3600);
 
     fn park() -> RetryPark {
-        RetryPark::with_limits(Arc::new(Progress::default()), Duration::ZERO, Duration::ZERO, 1 << 20).unwrap()
+        let clock = Arc::new(storage_engine::SystemClock::default());
+        RetryPark::with_limits(Arc::new(Progress::default()), clock, Duration::ZERO, Duration::ZERO, 1 << 20).unwrap()
     }
 
     /// Two items of one inode: the first is busy once, then done; the second

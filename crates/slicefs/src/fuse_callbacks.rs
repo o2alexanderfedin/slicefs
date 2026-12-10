@@ -12,7 +12,7 @@
 use std::ffi::OsStr;
 use std::io;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use fuser::{
     AccessFlags, BsdFileFlags, Errno, FileHandle, Filesystem, FopenFlags,
@@ -85,7 +85,7 @@ impl MountedFs {
     #[cfg(test)]
     pub fn new(fs: Arc<SliceFsFilesystem>, pool: Option<Pool>) -> Self {
         let progress = pool.as_ref().map_or_else(Default::default, Pool::progress);
-        let park = RetryPark::start(progress).expect("the retry thread starts");
+        let park = RetryPark::start(progress, fs.clock()).expect("the retry thread starts");
         MountedFs::with_park(fs, pool, park)
     }
 
@@ -96,8 +96,9 @@ impl MountedFs {
     /// The job runs in one `RequestScope` that starts when the job starts
     /// (not when it waits in the queue): one `REQUEST_MAX` for all its waits.
     fn run(&self, weight: usize, job: impl FnOnce() + Send + 'static) {
+        let clock = self.fs.clock();
         let job = move || {
-            let _scope = RequestScope::enter(REQUEST_MAX);
+            let _scope = RequestScope::enter(clock, REQUEST_MAX);
             job();
         };
         match &self.pool {
@@ -262,7 +263,9 @@ struct WriteReq {
 /// attempt asks for its own budget admission (#174 IN-01): the answer of an
 /// earlier attempt can be 60 s old.
 fn write_job(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, w: WriteReq, data: &[u8], reply: ReplyWrite) {
-    let _scope = RequestScope::enter(REQUEST_MAX);
+    // The deadline and the times of the slow-write line are on the clock of the mount.
+    let clock = fs.clock();
+    let _scope = RequestScope::enter(Arc::clone(&clock), REQUEST_MAX);
     // The time of the first attempt: the throttle, the gate wait, the handler.
     let mut first = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     retry_or_park(
@@ -272,19 +275,19 @@ fn write_job(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, w: WriteReq, data: &
         w.ino,
         data.len(),
         || {
-            let t_throttle = Instant::now();
+            let t_throttle = clock.now();
             let admit = fs.throttle_write();
-            let throttle = t_throttle.elapsed();
+            let throttle = clock.now().saturating_sub(t_throttle);
             fuse_trace!("[{}][FUSE] write: ENTRY ino={}, fh={}, offset={}, data_len={}, write_flags={:#x}, flags={:#x}, lock_owner={:?}", ts(), w.ino, w.fh, w.offset, data.len(), w.write_flags, w.flags, w.lock_owner);
-            let t_serve = Instant::now();
+            let t_serve = clock.now();
             let (r, handle) = serve(fs, || {
-                let t_handle = Instant::now();
+                let t_handle = clock.now();
                 // The open flags of the request: O_APPEND writes at the end of file.
                 let r = handle_write_admitted(fs, w.fh, w.offset, data, w.flags, admit);
-                (r, t_handle.elapsed())
+                (r, clock.now().saturating_sub(t_handle))
             });
             // The serve time less the handler time: the gate wait (and its release).
-            first = (throttle, t_serve.elapsed().saturating_sub(handle), handle);
+            first = (throttle, clock.now().saturating_sub(t_serve).saturating_sub(handle), handle);
             r
         },
         || {
@@ -1277,6 +1280,7 @@ mod tests {
     use metadata::wal::{create_wal, WalConfig};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
+    use storage_engine::Clock as _;
     use tempfile::TempDir;
 
     /// A file system on a new per-op write-log store in `dir`.
@@ -1287,6 +1291,57 @@ mod tests {
         let mut meta = DictMetadataStore::new(io.clone());
         meta.set_wal(wal);
         Arc::new(SliceFsFilesystem::new(meta, io, Some(dir.path().to_path_buf())))
+    }
+
+    /// A file system as `make_fs` builds it, but with no write log, whose
+    /// content store runs on `clock`: the engine store is made as
+    /// `ChunkStore::open` makes it, and gets the clock before the front starts.
+    fn make_fs_on(dir: &TempDir, clock: Arc<dyn storage_engine::Clock>) -> Arc<SliceFsFilesystem> {
+        let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
+        store.clock = clock;
+        let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
+        let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
+        Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, Some(dir.path().to_path_buf())))
+    }
+
+    /// Tracer of VT-01: the deadline of a request is a time on the clock of
+    /// the mount. Another thread holds the commit gate; a request job (one
+    /// worker: it runs on this thread) waits for the gate. The job ends with
+    /// EIO when the manual clock has passed `REQUEST_MAX`, with no real wait
+    /// of 120 s: `drive` moves the clock while the job waits on it.
+    #[test]
+    fn a_request_ends_at_its_deadline_on_the_mount_clock() {
+        let dir = TempDir::new().unwrap();
+        let manual = storage_engine::ManualClock::new();
+        let fs = make_fs_on(&dir, manual.clone());
+        let mfs = MountedFs::new(Arc::clone(&fs), None);
+        let held = std::sync::Barrier::new(2);
+        let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|sc| {
+            // Dropped at the end of this closure, also on a panic: the holder ends.
+            let _end = end_tx;
+            let (fs2, held2) = (&fs, &held);
+            sc.spawn(move || {
+                let _x = fs2.gate_exclusive();
+                held2.wait();
+                // A bound of real time only for a test that fails.
+                let _ = end_rx.recv_timeout(Duration::from_secs(600));
+            });
+            held.wait();
+            let start = manual.now();
+            let f = Arc::clone(&fs);
+            manual.drive(Duration::from_secs(1), REQUEST_MAX + Duration::from_secs(60), || {
+                mfs.run(0, move || {
+                    // The gate wait of a request goes through `serve` (test `reply_after_locks`).
+                    let r = serve(&f, || EmptyResult::Ok);
+                    tx.send(matches!(r, EmptyResult::Error(libc::EIO))).unwrap();
+                });
+            });
+            let used = manual.now().saturating_sub(start);
+            assert!(rx.try_recv().expect("the job sent its result"), "the gate wait ends at the deadline with EIO");
+            assert!(used >= REQUEST_MAX, "the job ended after {used:?} of the mount clock, before REQUEST_MAX");
+        });
     }
 
     #[test]
@@ -1392,7 +1447,7 @@ mod tests {
                 release.wait();
             });
             gate.wait();
-            let _scope = RequestScope::enter(Duration::ZERO);
+            let _scope = RequestScope::enter(fs.clock(), Duration::ZERO);
             let mut ran = false;
             let r = serve(&fs, || {
                 ran = true;
@@ -1430,7 +1485,7 @@ mod tests {
             });
             held.wait();
             let releaser = sc.spawn(move || {
-                let _scope = RequestScope::enter(Duration::ZERO);
+                let _scope = RequestScope::enter(fs.clock(), Duration::ZERO);
                 let dh = fs.alloc_dir_handle();
                 let r = release_request(fs, ino, fh);
                 let dir_r = releasedir_request(fs, dh);

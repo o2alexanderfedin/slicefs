@@ -16,8 +16,10 @@ jobs:
   linux:
     name: Linux (tests, FUSE smoke, live checks, pjdfstest — in Docker)
     runs-on: ubuntu-latest
-    # The longest of the last 10 successful runs was 9.9 min; 1.5 times that,
-    # rounded up to 5 min, with 30 min as the least limit (Phase 21.2, D-07).
+    # The slowest successful Linux job from 2026-11-15 to 2026-12-10 (691
+    # successful runs) took 21.5 min: run 47541659624. The limit of 30 min
+    # (set in Phase 21.2) is above it, so it stays. Do not raise it without
+    # a run that failed on it.
     timeout-minutes: 30
     # POOL-04: the Linux mounts run with 4 request workers; each step fails
     # without the Workers line of that value.

@@ -79,6 +79,8 @@ pub fn spawn_unmount_watcher(
     std::thread::Builder::new()
         .name("slicefs-unmount-watch".into())
         .spawn(move || {
+            // A clock that a test moves waits for each pass of this loop.
+            let _track = shutdown.track("fuset-watch");
             let mut seen = false;
             loop {
                 let stop = shutdown.is_stopped();
