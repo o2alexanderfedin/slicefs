@@ -73,3 +73,7 @@ storage = { path = "../storage" }
 storage-engine = { path = "../storage-engine", features = ["conformance"] }
 # Latency histograms of the stress harness (`tests/stress_harness.rs`).
 hdrhistogram = { version = "7.6", default-features = false }
+# The shell completions and the man pages of the release archives. Only the
+# example `gen_assets` uses them; they are not in the binary `slicefs`.
+clap_complete = "4.6"
+clap_mangen   = "0.3"

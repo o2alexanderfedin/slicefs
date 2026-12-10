@@ -15,10 +15,13 @@
 //!
 //! Exit status: 0 done, 1 a write failed, 2 a usage error.
 
+use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+use clap::CommandFactory;
 use clap_complete::Shell;
+use slicefs_cli::cli::Cli;
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
@@ -36,9 +39,19 @@ fn main() -> ExitCode {
 }
 
 /// Write the completions and the man pages into `out`.
-fn write_assets(_out: &Path) -> std::io::Result<()> {
-    let _ = Shell::Bash;
-    Err(std::io::Error::other("not done"))
+fn write_assets(out: &Path) -> std::io::Result<()> {
+    let completions = out.join("completions");
+    let man = out.join("man");
+    fs::create_dir_all(&completions)?;
+    fs::create_dir_all(&man)?;
+    let mut cmd = Cli::command();
+    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+        clap_complete::generate_to(shell, &mut cmd, "slicefs", &completions)?;
+    }
+    // slicefs.1 and one page per subcommand (slicefs-mount.1, ...); the page
+    // of the program goes to the top of the archive.
+    clap_mangen::generate_to(Cli::command(), &man)?;
+    fs::rename(man.join("slicefs.1"), out.join("slicefs.1"))
 }
 
 #[cfg(test)]
