@@ -95,7 +95,11 @@ impl App {
         &self.inner.config
     }
 
-    pub(crate) fn clock(&self) -> Arc<dyn Clock> {
+    /// The clock that [`AppBuilder::clock`] set (default: `SystemClock`). It is
+    /// the clock of every store that this `App` opens. A program that embeds
+    /// SliceFS gives it to its own threads, so that one clock moves all waits;
+    /// a test sets a `ManualClock` and advances it.
+    pub fn clock(&self) -> Arc<dyn Clock> {
         Arc::clone(&self.inner.clock)
     }
 

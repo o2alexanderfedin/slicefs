@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use storage::mem_shared::MemShared;
 use storage::{ErrorKind, Lsn, SharedDir};
-use storage_engine::{BranchLog, Commit, Reader, Store, Tuning, Writer};
+use storage_engine::{BranchLog, Clock, Commit, Reader, Store, Tuning, Writer};
 
 /// The text of each write after the lease was lost.
 const LOST: &str = "the lease of the store is lost, so it writes no more; open the store again";
@@ -627,6 +627,13 @@ impl ChunkStore {
     /// The tuning of the engine store of this front.
     pub fn tuning(&self) -> &Tuning {
         &self.store.t
+    }
+
+    /// The clock of the engine store of this front: for a store that was opened
+    /// through an `App`, the clock of the `App`. The mount threads read it, so
+    /// that a clock that a test moves reaches each of their waits.
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.store.clock)
     }
 
     /// A run of zeros of the largest chunk of the profile, and its ID for the
