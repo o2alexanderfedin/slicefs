@@ -88,6 +88,22 @@ self_test() {
   st_line "names the completion" "missing member: $n/completions/_slicefs"
 
   st_run "no such archive" 1 "$BASH" "$self" "$tmp/none/$n.tar.gz" linux-x86_64-musl v0.1.0
+
+  # A listing larger than a pipe buffer, with slicefs first: the check must read
+  # all of the output of tar -tv. GNU tar fails ("stdout: write error") when its
+  # reader stops early, and the first release run failed so.
+  local i files
+  mkdir -p "$tmp/long" "$tmp/arc-long"
+  make_tree "$tmp/long" "$n"
+  i=0
+  while [ "$i" -lt 3000 ]; do
+    : > "$tmp/long/$n/man/slicefs-page-with-a-long-name-for-the-listing-$i.1"
+    i=$((i + 1))
+  done
+  files=$(cd "$tmp/long" && find "$n" -type f ! -name slicefs | sort)
+  (cd "$tmp/long" && COPYFILE_DISABLE=1 tar --no-recursion -czf "$tmp/arc-long/$n.tar.gz" "$n/slicefs" "$n" "$n/completions" "$n/man" $files)
+  st_run "a long listing with slicefs first" 0 ca long
+  st_line "counts every member" "ARCHIVE ok $n.tar.gz members=3010"
   st_done
 }
 
