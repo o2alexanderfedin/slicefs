@@ -948,7 +948,7 @@ mod tests {
     #[test]
     fn a_busy_retry_stops_at_the_request_deadline() {
         let (fs, _dir) = fresh_fs();
-        let _scope = crate::request::RequestScope::enter(std::time::Duration::ZERO);
+        let _scope = crate::request::RequestScope::enter(fs.clock(), std::time::Duration::ZERO);
         let mut n = 0;
         let r = busy_retrying(&fs, "flush", || {
             n += 1;

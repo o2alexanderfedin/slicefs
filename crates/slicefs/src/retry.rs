@@ -911,7 +911,7 @@ mod tests {
         let fs = make_fs(&dir);
         let park = Arc::new(park0(1 << 20));
         let (tx, rx) = mpsc::channel();
-        let _scope = RequestScope::enter(REQUEST_MAX);
+        let _scope = RequestScope::enter(fs.clock(), REQUEST_MAX);
         let want = request::deadline();
         assert!(want.is_some());
         // Hold the retry thread's first attempt: it ends busy until `open`.

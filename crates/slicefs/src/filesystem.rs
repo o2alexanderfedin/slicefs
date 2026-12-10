@@ -2186,6 +2186,13 @@ impl SliceFsFilesystem {
         &self.content
     }
 
+    /// The clock of the mount: the clock of the content store (for a store
+    /// that an `App` opened, the clock of the `App`). The request deadline,
+    /// the busy retries and the pauses of the gate wait read it.
+    pub fn clock(&self) -> Arc<dyn storage_engine::Clock> {
+        self.content.clock()
+    }
+
     /// All bytes of the content `key` (for tests and tools).
     pub fn read_content(&self, key: &ObjectKey) -> Option<Vec<u8>> {
         content::get_all(&self.content, key)
@@ -5964,7 +5971,7 @@ mod tests {
         let mut g = fs.lock_cell(&cell);
         g.stepping = Some(StepToken::default());
         {
-            let _scope = crate::request::RequestScope::enter(Duration::ZERO);
+            let _scope = crate::request::RequestScope::enter(fs.clock(), Duration::ZERO);
             assert_eq!(g.wait_step(), Err(libc::EIO));
             g.stepping = Some(StepToken::default());
             assert_eq!(g.wait_step(), Err(libc::EIO), "a new step token does not restart the clock");
@@ -5989,7 +5996,7 @@ mod tests {
             });
             held.wait();
             {
-                let _scope = crate::request::RequestScope::enter(Duration::ZERO);
+                let _scope = crate::request::RequestScope::enter(fs.clock(), Duration::ZERO);
                 assert_eq!(fs.gate_shared_bounded().err(), Some(libc::EIO));
                 assert!(chunk_store::sync::rank::held().is_empty(), "the failed wait left no rank entry");
             }

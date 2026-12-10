@@ -17,7 +17,13 @@
 //! (Phase 45) changes that one place.
 
 use std::cell::Cell;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use storage_engine::Clock;
+
+/// The deadline of a request (stub of the red test: still a real instant).
+pub type Deadline = Instant;
 
 /// The most time one request job runs, counted from its start. It is the
 /// same as the 120 s limit of one step wait.
@@ -103,7 +109,7 @@ pub struct RequestScope {
 impl RequestScope {
     /// Enter a scope with a deadline `limit` from now. An outer deadline
     /// that is earlier stays.
-    pub fn enter(limit: Duration) -> RequestScope {
+    pub fn enter(_clock: Arc<dyn Clock>, limit: Duration) -> RequestScope {
         let own = now().checked_add(limit);
         RequestScope::enter_until(own)
     }
@@ -130,6 +136,16 @@ impl Drop for RequestScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use storage_engine::{ManualClock, SystemClock};
+
+    /// How long a test waits in real time for another thread.
+    const BOUND: Duration = Duration::from_secs(60);
+
+    /// The system clock, for the tests that need real time to pass nothing.
+    fn sys() -> Arc<dyn Clock> {
+        Arc::new(SystemClock::default())
+    }
 
     #[test]
     fn no_scope_has_no_limit() {
@@ -142,7 +158,7 @@ mod tests {
     #[test]
     fn a_scope_gives_a_deadline_and_the_drop_removes_it() {
         {
-            let _s = RequestScope::enter(Duration::from_secs(3600));
+            let _s = RequestScope::enter(sys(), Duration::from_secs(3600));
             assert!(deadline().is_some());
             assert!(!expired());
             assert!(clamp(Duration::from_secs(7200)) <= Duration::from_secs(3600));
@@ -153,16 +169,16 @@ mod tests {
 
     #[test]
     fn nested_scopes_restore_the_outer_deadline() {
-        let outer = RequestScope::enter(Duration::from_secs(3600));
+        let outer = RequestScope::enter(sys(), Duration::from_secs(3600));
         let d = deadline();
         {
             // A later inner limit does not move the deadline out.
-            let _inner = RequestScope::enter(Duration::from_secs(7200));
+            let _inner = RequestScope::enter(sys(), Duration::from_secs(7200));
             assert_eq!(deadline(), d);
         }
         {
             // An earlier inner limit does.
-            let _inner = RequestScope::enter(Duration::ZERO);
+            let _inner = RequestScope::enter(sys(), Duration::ZERO);
             assert!(expired());
             assert_ne!(deadline(), d);
         }
@@ -184,14 +200,14 @@ mod tests {
 
     #[test]
     fn a_passed_deadline_clamps_every_wait_to_zero() {
-        let _s = RequestScope::enter(Duration::ZERO);
+        let _s = RequestScope::enter(sys(), Duration::ZERO);
         assert!(expired());
         assert_eq!(clamp(Duration::from_secs(15)), Duration::ZERO);
     }
 
     #[test]
     fn without_deadline_clears_it_and_restores_it() {
-        let _s = RequestScope::enter(Duration::from_secs(3600));
+        let _s = RequestScope::enter(sys(), Duration::from_secs(3600));
         let d = deadline();
         assert!(d.is_some());
         without_deadline(|| assert_eq!(deadline(), None));
@@ -200,9 +216,74 @@ mod tests {
 
     #[test]
     fn enter_until_none_keeps_the_outer_deadline() {
-        let _outer = RequestScope::enter(Duration::from_secs(3600));
+        let _outer = RequestScope::enter(sys(), Duration::from_secs(3600));
         let d = deadline();
         let _inner = RequestScope::enter_until(None);
         assert_eq!(deadline(), d);
+    }
+
+    /// A scope on a manual clock: not expired before the clock has moved by
+    /// the limit, expired with nothing left after it.
+    #[test]
+    fn a_scope_on_a_manual_clock_expires_when_the_clock_passes_its_limit() {
+        let clock = ManualClock::new();
+        let _s = RequestScope::enter(clock.clone(), Duration::from_secs(10));
+        assert!(!expired());
+        assert_eq!(remaining(), Some(Duration::from_secs(10)));
+        clock.advance(Duration::from_secs(9));
+        assert!(!expired());
+        assert_eq!(remaining(), Some(Duration::from_secs(1)));
+        clock.advance(Duration::from_secs(1));
+        assert!(expired());
+        assert_eq!(remaining(), Some(Duration::ZERO));
+        assert_eq!(clamp(Duration::from_secs(5)), Duration::ZERO);
+    }
+
+    /// Nested scopes on a manual clock keep the earlier deadline, and the
+    /// drop of the inner scope gives the outer one back.
+    #[test]
+    fn nested_scopes_on_a_manual_clock_keep_the_earlier_deadline() {
+        let clock = ManualClock::new();
+        let _outer = RequestScope::enter(clock.clone(), Duration::from_secs(10));
+        {
+            let _inner = RequestScope::enter(clock.clone(), Duration::from_secs(20));
+            assert_eq!(remaining(), Some(Duration::from_secs(10)), "a later inner limit does not move the deadline out");
+        }
+        {
+            let _inner = RequestScope::enter(clock.clone(), Duration::from_secs(4));
+            assert_eq!(remaining(), Some(Duration::from_secs(4)), "an earlier inner limit does");
+            clock.advance(Duration::from_secs(4));
+            assert!(expired());
+        }
+        assert_eq!(remaining(), Some(Duration::from_secs(6)), "the outer deadline is back");
+    }
+
+    /// A deadline that a request thread reads and another thread enters (the
+    /// retry thread of a parked request) is the same time on the same clock:
+    /// it expires on the other thread when the clock of the request passes it.
+    #[test]
+    fn a_deadline_entered_on_another_thread_has_the_same_clock_and_time() {
+        let clock = ManualClock::new();
+        let _s = RequestScope::enter(clock.clone(), Duration::from_secs(10));
+        let d = deadline();
+        assert!(d.is_some());
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        std::thread::scope(|sc| {
+            let d = d.clone();
+            let h = sc.spawn(move || {
+                let _s = RequestScope::enter_until(d.clone());
+                assert_eq!(deadline(), d, "the other thread has the same deadline");
+                assert_eq!(remaining(), Some(Duration::from_secs(10)));
+                ready_tx.send(()).unwrap();
+                go_rx.recv_timeout(BOUND).expect("the test moves the clock");
+                assert!(expired(), "the deadline passed on the clock of the request");
+            });
+            ready_rx.recv_timeout(BOUND).expect("the other thread entered the deadline");
+            clock.advance(Duration::from_secs(10));
+            go_tx.send(()).unwrap();
+            h.join().unwrap();
+        });
+        assert!(expired());
     }
 }
