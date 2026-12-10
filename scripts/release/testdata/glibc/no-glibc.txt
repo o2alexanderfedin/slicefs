@@ -1,0 +1,5 @@
+
+slicefs:     file format elf64-x86-64
+
+DYNAMIC SYMBOL TABLE:
+0000000000000000      DF *UND*	0000000000000000 (GCC_3.0) _Unwind_Resume
