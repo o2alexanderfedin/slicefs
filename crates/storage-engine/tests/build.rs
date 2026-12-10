@@ -3,13 +3,15 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage::{SharedDir, Space};
-use storage_engine::build::{BuildRefs, DIR, FILE, get_dir, put_dir, put_stream, read_stream};
+use storage_engine::build::{BuildRefs, DIR, FILE, get_dir, keep_alive, put_dir, put_stream, read_stream};
 use storage_engine::conformance::Rng;
 use storage_engine::{
-    BranchLog, Clock, CollectOptions, Error, Reader, Store, Tuning, Writer, collect, read_aside,
+    BranchLog, Clock, CollectOptions, Error, ManualClock, Reader, Store, Tuning, Writer, collect,
+    read_aside,
 };
 
 /// Time that only sleeps move, so no test waits. Each sleep gives the live
@@ -435,4 +437,33 @@ fn a_commit_hides_its_records_also_when_they_stay() {
     fs::write(&file, before).unwrap();
     let (_w, log) = BranchLog::open(&s, "main", &one).unwrap();
     assert_eq!(records(&log), [b"b"]);
+}
+
+/// `keep_alive` renews on the clock that its caller gives: each `every` of
+/// that clock gives one renewal, and a lost lease ends the renewals.
+#[test]
+fn keep_alive_renews_on_the_clock() {
+    let manual = ManualClock::new();
+    let every = Duration::from_secs(60);
+    let count = AtomicUsize::new(0);
+    let renew = || {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let seen = keep_alive(&*manual, every, &renew, || {
+        // The renewer is tracked: advance waits for each renewal.
+        manual.advance(Duration::from_secs(300));
+        count.load(Ordering::SeqCst)
+    });
+    assert_eq!(seen, 5, "one renewal for each period");
+    assert_eq!(count.load(Ordering::SeqCst), 5, "no renewal after f");
+
+    // A lost lease: the renewer stops at once.
+    let lost = AtomicUsize::new(0);
+    let renew = || {
+        lost.fetch_add(1, Ordering::SeqCst);
+        Err(Error::LeaseLost)
+    };
+    keep_alive(&*manual, every, &renew, || manual.advance(Duration::from_secs(300)));
+    assert_eq!(lost.load(Ordering::SeqCst), 1, "no renewal after LeaseLost");
 }
