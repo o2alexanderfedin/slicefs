@@ -405,7 +405,7 @@ Plans:
 ### Phase 51: Distribution and the real release
 
 **Goal**: A user can install SliceFS from a Homebrew tap, `.deb` and `.rpm` packages or a Docker image. The milestone ends with a real release from `main`.
-**Depends on**: Phase 50. Owner inputs, needed before the plan step of this phase: the Homebrew tap repository and the release version number. macOS signing and notarization (#191) are deferred by the owner until 2027-11-18, so the macOS binary ships unsigned. Release steps: the merge of `develop` into `main`, and the `crash.yml` run on `develop` that VT-05 names. The first `storage-s3.yml` run on `main` (S3-02 of v2.5) comes with this merge; add its run id to `42-VERIFICATION.md`.
+**Depends on**: Phase 50. GitHub tag ruleset 29175082 ("No v* release tags until the v2.6 close", added 2026-12-10) blocks the creation, update and deletion of `v*` tags for everyone; the release step must turn it off with the owner, and turn it on again after the release. Owner inputs, needed before the plan step of this phase: the Homebrew tap repository and the release version number. macOS signing and notarization (#191) are deferred by the owner until 2027-11-18, so the macOS binary ships unsigned. Release steps: the merge of `develop` into `main`, and the `crash.yml` run on `develop` that VT-05 names. The first `storage-s3.yml` run on `main` (S3-02 of v2.5) comes with this merge; add its run id to `42-VERIFICATION.md`.
 **Requirements**: REL-06, REL-07
 **Success Criteria** (what must be TRUE):
   1. The release notes give the `xattr -d com.apple.quarantine` command for the unsigned macOS binary.
