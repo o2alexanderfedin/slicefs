@@ -82,3 +82,35 @@ st_done() {
   fi
   echo "SELFTEST $(basename "$0") ok cases=$ST_COUNT"
 }
+
+# The cargo workspace to read: WORKSPACE_DIR, else the repo (self-tests set it to a fixture).
+workspace_dir() { echo "${WORKSPACE_DIR:-$REPO_ROOT}"; }
+
+# "name version" of every workspace member, one per line.
+workspace_versions() {
+  need cargo; need jq
+  cargo metadata --no-deps --format-version 1 --locked --manifest-path "$(workspace_dir)/Cargo.toml" </dev/null \
+    | jq -r '.packages[] | "\(.name) \(.version)"'
+}
+
+# The version of the crate slicefs-cli (what `slicefs --version` prints).
+cli_version() {
+  local v
+  v=$(workspace_versions | awk '$1 == "slicefs-cli" {print $2}')
+  [ -n "$v" ] || die "no crate slicefs-cli in $(workspace_dir)"
+  echo "$v"
+}
+
+# The cargo feature list of the release binaries: the first line of
+# features.txt that is not a comment.
+release_features() {
+  grep -v -e '^#' -e '^[[:space:]]*$' "$REPO_ROOT/scripts/release/features.txt" | head -n 1
+}
+
+# owner/name of the GitHub repository: REPO, GITHUB_REPOSITORY, else gh.
+repo_name() {
+  if [ -n "${REPO:-}" ]; then echo "$REPO"
+  elif [ -n "${GITHUB_REPOSITORY:-}" ]; then echo "$GITHUB_REPOSITORY"
+  else ${GH:-gh} repo view --json nameWithOwner --jq .nameWithOwner </dev/null
+  fi
+}

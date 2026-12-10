@@ -1,57 +1,103 @@
 name: Release
 
-# The release gate. Run it by hand (Actions > Release > Run workflow): pick
-# main in "Use workflow from" (other refs fail) and give the new version.
-# It runs the full test workflow (ci.yml) and every safety gate (safety.yml)
-# on the head commit of that branch at start time, and it creates and pushes
-# the annotated tag on that same commit only when all of them pass. A failed
-# gate means no tag.
+# The release gate. Two modes, picked by the job "plan" (one script in scripts/release):
+#
+# - dry-run (the default of a manual run, any branch): runs the gates and
+#   writes nothing. No tag, no release, not even a draft. Use
+#   scripts/release/dry-run.sh to start one and to prove that nothing was written.
+# - release (a manual run on main only): the same gates, then the tag. Any
+#   other ref with mode release stops in "plan".
+#
+# A pull request that changes the release files runs the cheap jobs only
+# (plan, check and what later plans add); tests and safety run in the manual runs.
+# Only the job "tag" has the write permission, and it runs only when
+# "plan" says release is true; scripts/release/check-workflow.py checks this
+# on every pull request (CI job release-scripts).
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "dry-run writes nothing; release (main only) makes the tag"
+        type: choice
+        options:
+          - dry-run
+          - release
+        default: dry-run
       version:
-        description: "New tag, for example v2.3.0"
-        required: true
+        description: "Tag, for example v2.3.0. Empty in a dry run: v plus the version of slicefs-cli."
+        required: false
+        default: ""
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - ".github/workflows/release*.yml"
+      - "scripts/release/**"
+      - ".cargo/audit.toml"
+      - "crates/slicefs-cli/examples/gen_assets.rs"
+      - "scripts/docker-linux-test/mt-linux.sh"
 
 permissions:
   contents: read
 
-# One release at a time; a second run waits, it does not cancel the first.
+# The event name is in the group name: safety.yml, when this workflow calls it,
+# has the group "<workflow name>-<ref>", and an equal group would cancel one of the two.
+# A manual run queues behind another one; a new push cancels the pull request run.
 concurrency:
-  group: release
-  cancel-in-progress: false
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.p.outputs.release }}
+      full: ${{ steps.p.outputs.full }}
+      version: ${{ steps.p.outputs.version }}
+      mode: ${{ steps.p.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        name: Decide the mode
+        env:
+          EVENT: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
+          REF: ${{ github.ref }}
+          IN_VERSION: ${{ inputs.version }}
+        run: bash scripts/release/plan.sh
+
   check:
-    name: check version
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Release only from main
-        run: |
-          [ "$GITHUB_REF" = refs/heads/main ] || { echo "release from main only, not $GITHUB_REF"; exit 1; }
-      - name: Version format and tag not taken
+      - name: The tag matches the version of every workspace crate
         env:
-          VERSION: ${{ inputs.version }}
-        run: |
-          echo "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
-            || { echo "bad version: $VERSION"; exit 1; }
-          if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null; then
-            echo "tag $VERSION exists"; exit 1
-          fi
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: bash scripts/release/check-version.sh tag "$VERSION"
+      # In a pull request or a dry run a taken tag is no error, so a dry run of a
+      # version that is released already still runs.
+      - name: Tag and release not taken
+        if: needs.plan.outputs.release == 'true'
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release/check-version.sh free "$VERSION"
 
   tests:
-    needs: check
+    needs: [plan, check]
+    if: needs.plan.outputs.full == 'true'
     uses: ./.github/workflows/ci.yml
 
   safety:
-    needs: check
+    needs: [plan, check]
+    if: needs.plan.outputs.full == 'true'
     uses: ./.github/workflows/safety.yml
 
   tag:
-    name: create tag
-    needs: [tests, safety]
+    needs: [plan, check, tests, safety]
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -62,7 +108,7 @@ jobs:
           ref: ${{ github.sha }}
       - name: Tag the checked commit
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
           SHA: ${{ github.sha }}
         run: |
           git config user.name "github-actions[bot]"

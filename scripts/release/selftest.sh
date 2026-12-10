@@ -12,7 +12,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 self_test() {
   local tmp; tmp=$(new_tmpdir)
-  trap 'rm -rf "$tmp"' EXIT
+  trap "rm -rf '$tmp'" EXIT
   echo "selftest.sh self-test"
   mkdir "$tmp/none" "$tmp/nohdr" "$tmp/bad"
   printf '#!/bin/bash\n# self-test: none (a fixture)\n' > "$tmp/none/a.sh"
@@ -26,7 +26,66 @@ self_test() {
   st_done
 }
 
+run_all() {
+  local dir="${RELEASE_DIR:-$HERE}" n=0 bad=0 f name hdr kind out
+  # 1. every script has a header; collect the files first.
+  local files=()
+  for f in "$dir"/*.sh "$dir"/*.py; do
+    [ -f "$f" ] || continue
+    files+=("$f")
+    hdr=$(sed -n '2,3p' "$f" | grep -E '^# self-test: (offline|macos|none \(.+\))$' | head -n 1 || true)
+    if [ -z "$hdr" ]; then
+      echo "SELFTEST FAILED: $(basename "$f") has no header line '# self-test: offline|macos|none (<reason>)' on line 2 or 3" >&2
+      bad=1
+    fi
+  done
+  [ "$bad" = 0 ] || exit 1
+  # 2. the runner's own cases, only for the real folder.
+  if [ -z "${RELEASE_DIR:-}" ]; then
+    "$BASH" "$HERE/selftest.sh" --self-test || exit 1
+  fi
+  # 3. each self-test.
+  for f in ${files[@]+"${files[@]}"}; do
+    name=$(basename "$f")
+    kind=$(sed -n '2,3p' "$f" | sed -n -E 's/^# self-test: (offline|macos|none).*$/\1/p' | head -n 1)
+    n=$((n + 1))
+    case "$kind" in
+      none) echo "SELFTEST $name none"; continue ;;
+      macos) if [ "$(uname -s)" != Darwin ]; then echo "SELFTEST $name macos-only"; continue; fi ;;
+    esac
+    if [ "$name" = selftest.sh ]; then echo "SELFTEST $name ok"; continue; fi
+    case "$name" in
+      *.py) python3 -I "$f" --self-test > "${TMPDIR:-/tmp}/slicefs-st.$$" 2>&1 </dev/null && out=0 || out=$? ;;
+      *) "$BASH" "$f" --self-test > "${TMPDIR:-/tmp}/slicefs-st.$$" 2>&1 </dev/null && out=0 || out=$? ;;
+    esac
+    if [ "$out" = 0 ]; then
+      echo "SELFTEST $name ok"
+    else
+      cat "${TMPDIR:-/tmp}/slicefs-st.$$"
+      echo "SELFTEST FAILED: $name"
+      bad=1
+    fi
+    rm -f "${TMPDIR:-/tmp}/slicefs-st.$$"
+  done
+  # 4. the offline gates on the real repo files.
+  if [ -z "${RELEASE_DIR:-}" ] && [ -z "${SELFTEST_NO_GATES:-}" ]; then
+    gate() { # NAME CMD...
+      local g="$1"; shift
+      if "$@" > "${TMPDIR:-/tmp}/slicefs-st.$$" 2>&1 </dev/null; then
+        echo "SELFTEST gate $g ok"
+      else
+        cat "${TMPDIR:-/tmp}/slicefs-st.$$"; echo "SELFTEST FAILED: gate $g"; bad=1
+      fi
+      rm -f "${TMPDIR:-/tmp}/slicefs-st.$$"
+    }
+    gate "workspace-versions" "$BASH" "$HERE/check-version.sh" members
+  fi
+  [ "$bad" = 0 ] || exit 1
+  echo "SELFTEST ok files=$n"
+}
+
 case "${1:-}" in
   --self-test) self_test ;;
-  *) die "not done" ;;
+  '') run_all ;;
+  *) die "usage: selftest.sh | selftest.sh --self-test" ;;
 esac

@@ -14,7 +14,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 self_test() {
   local tmp; tmp=$(new_tmpdir)
-  trap 'rm -rf "$tmp"' EXIT
+  trap "rm -rf '$tmp'" EXIT
   make_fixture_ws "$tmp/ok" 0.1.0
   make_fixture_ws "$tmp/mixed" 0.1.0 0.1.1
   local self="$HERE/check-version.sh"
@@ -66,7 +66,85 @@ STUB
   st_done
 }
 
+VERSION_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+
+check_form() {
+  printf '%s\n' "$1" | grep -Eq "$VERSION_RE" || die "bad version (want vX.Y.Z or vX.Y.Z-pre): '$1'"
+}
+
+# Every member must have the version $1 (no v). Prints each mismatch.
+check_members() {
+  local want="$1" bad=0 name ver list
+  list=$(workspace_versions)
+  [ -n "$list" ] || die "no workspace members found"
+  while read -r name ver; do
+    if [ "$ver" != "$want" ]; then
+      echo "version mismatch: crate $name has $ver, the tag has $want" >&2
+      bad=1
+    fi
+  done <<EOF2
+$list
+EOF2
+  [ "$bad" = 0 ] || exit 1
+}
+
+cmd_members() {
+  local first="" name ver bad=0 list
+  list=$(workspace_versions)
+  [ -n "$list" ] || die "no workspace members found"
+  while read -r name ver; do
+    [ -n "$first" ] || first="$ver"
+    if [ "$ver" != "$first" ]; then
+      echo "version mismatch: crate $name has $ver, the first crate has $first" >&2
+      bad=1
+    fi
+  done <<EOF2
+$list
+EOF2
+  [ "$bad" = 0 ] || exit 1
+  echo "VERSION members ok version=$first"
+}
+
+cmd_tag() {
+  check_form "$1"
+  check_members "${1#v}"
+  echo "VERSION tag ok version=$1"
+}
+
+cmd_binary() {
+  local v="$1" bin="$2" got
+  check_form "$v"
+  [ -x "$bin" ] || die "not an executable file: $bin"
+  got=$("$bin" --version </dev/null) || die "$bin --version failed"
+  [ "$got" = "slicefs ${v#v}" ] || die "binary version mismatch: it prints '$got', the tag wants 'slicefs ${v#v}'"
+  echo "VERSION binary ok version=$v"
+}
+
+# A taken tag or a published release stops a release run. A draft release is not
+# visible to a read-only token, so this check cannot see one; the first step of
+# the write job (plan 50-05) checks drafts with the write token.
+cmd_free() {
+  local v="$1" git="${GIT:-git}" gh="${GH:-gh}" repo out
+  check_form "$v"
+  repo=$(repo_name)
+  if "$git" ls-remote --exit-code --tags origin "refs/tags/$v" >/dev/null 2>&1; then
+    die "tag exists: $v"
+  fi
+  if out=$("$gh" api "repos/$repo/releases/tags/$v" 2>&1 </dev/null); then
+    die "release exists: $v"
+  fi
+  case "$out" in
+    *"HTTP 404"*) ;;
+    *) die "cannot tell whether release $v exists: $out" ;;
+  esac
+  echo "VERSION free ok version=$v"
+}
+
 case "${1:-}" in
   --self-test) self_test ;;
-  *) die "not done" ;;
+  tag) [ $# = 2 ] || die "usage: check-version.sh tag V"; cmd_tag "$2" ;;
+  members) cmd_members ;;
+  binary) [ $# = 3 ] || die "usage: check-version.sh binary V BIN"; cmd_binary "$2" "$3" ;;
+  free) [ $# = 2 ] || die "usage: check-version.sh free V"; cmd_free "$2" ;;
+  *) die "usage: check-version.sh tag V | members | binary V BIN | free V | --self-test" ;;
 esac

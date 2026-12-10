@@ -13,7 +13,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 self_test() {
   local tmp; tmp=$(new_tmpdir)
-  trap 'rm -rf "$tmp"' EXIT
+  trap "rm -rf '$tmp'" EXIT
   make_fixture_ws "$tmp/ws" 0.1.0
   local self="$HERE/plan.sh"
   run_plan() { # DESC RC EVENT MODE REF VERSION
@@ -58,7 +58,43 @@ self_test() {
   st_done
 }
 
+decide() {
+  local event="${EVENT:-}" mode="${MODE:-}" ref="${REF:-}" in_version="${IN_VERSION:-}"
+  local re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+  case "$mode" in
+    ''|dry-run|release) ;;
+    *) die "mode must be dry-run or release" ;;
+  esac
+  local release=false full=false out_mode=pr
+  if [ "$mode" = release ]; then
+    [ "$ref" = refs/heads/main ] || die "mode release is allowed from refs/heads/main only, not from '$ref'"
+    # A push or pull_request event has no mode input; if one is set, it still writes nothing.
+    [ "$event" = workflow_dispatch ] && release=true
+  fi
+  if [ "$event" = workflow_dispatch ]; then
+    full=true
+    out_mode=dry-run
+    [ "$release" = true ] && out_mode=release
+  fi
+  [ "$release" != true ] || [ "$full" = true ] || die "internal error: release without full"
+  local version="$in_version"
+  if [ -n "$version" ]; then
+    printf '%s\n' "$version" | grep -Eq "$re" || die "bad version (want vX.Y.Z or vX.Y.Z-pre): '$version'"
+  elif [ "$release" = true ]; then
+    die "a release needs the input version"
+  else
+    version="v$(cli_version)"
+  fi
+  {
+    echo "release=$release"
+    echo "full=$full"
+    echo "version=$version"
+    echo "mode=$out_mode"
+  } >> "${GITHUB_OUTPUT:-/dev/stdout}"
+}
+
 case "${1:-}" in
   --self-test) self_test ;;
-  *) die "not done" ;;
+  '') decide ;;
+  *) die "usage: plan.sh | plan.sh --self-test" ;;
 esac

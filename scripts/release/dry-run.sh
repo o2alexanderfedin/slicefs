@@ -17,7 +17,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 self_test() {
   local tmp; tmp=$(new_tmpdir)
-  trap 'rm -rf "$tmp"' EXIT
+  trap "rm -rf '$tmp'" EXIT
   local self="$HERE/dry-run.sh" n=0 sha=1111111111111111111111111111111111111111
   for t in gh git; do
     printf '#!/bin/bash\nexec "%s" "%s" "$@"\n' "$BASH" "$HERE/testdata/dry-run/$t-stub.sh" > "$tmp/$t"
@@ -26,7 +26,7 @@ self_test() {
   # mkcase NAME: a fixture folder in which every snapshot is the same and the run is good.
   mkcase() {
     local d="$tmp/$1"; mkdir -p "$d/out"
-    : > "$d/release-list.before"; : > "$d/release-list.after"
+    echo '[]' > "$d/release-list.before"; echo '[]' > "$d/release-list.after"
     : > "$d/api-releases.before"; : > "$d/api-releases.after"
     printf 'aaaa\trefs/tags/v2.0.0\n' > "$d/tags.before"; cp "$d/tags.before" "$d/tags.after"
     echo "$sha" > "$d/local-head"
@@ -39,6 +39,7 @@ self_test() {
   }
   dr() { # CASEDIR ARGS...  (env from CASEDIR; extra env in DR_ENV)
     local d="$1"; shift
+    rm -f "$d/dispatched"; : > "$d/log"
     env GH="$tmp/gh" GIT="$tmp/git" STUB_DIR="$d" STUB_LOG="$d/log" REPO=selftest/selftest \
       DRY_RUN_OUT="$d/out" DRY_RUN_POLL_S=0 DRY_RUN_WAIT_MIN="${DRY_RUN_WAIT_MIN:-1}" FIND_POLL_S=0 FIND_WAIT_S=1 \
       "$BASH" "$self" "$@"
@@ -74,7 +75,7 @@ self_test() {
   st_run "a draft appears" 1 dr "$d" feature/x
   st_has "says what changed" "DRYRUN FAILED: releases or tags changed"
   d=$(mkcase release)
-  echo '{"tagName":"v9.9.9","isDraft":false}' > "$d/release-list.after"
+  echo '[{"tagName":"v9.9.9","isDraft":false,"isPrerelease":false,"name":"x","createdAt":"2026-12-10T00:00:00Z"}]' > "$d/release-list.after"
   st_run "a release appears" 1 dr "$d" feature/x
   d=$(mkcase tag)
   printf 'bbbb\trefs/tags/v9.9.9\n' >> "$d/tags.after"
@@ -115,7 +116,117 @@ self_test() {
   st_done
 }
 
+GH="${GH:-gh}"
+GIT="${GIT:-git}"
+
+fail() { echo "DRYRUN FAILED: $*" >&2; exit 1; }
+
+# The three lists that must not change: releases (gh), the releases API
+# (sees drafts with the owner's token), and the tags of origin.
+snapshot() { # SUFFIX
+  local sfx="$1" repo="$2" out="$3"
+  "$GH" release list --limit 1000 --json tagName,isDraft,isPrerelease,name,createdAt </dev/null \
+    | jq -S -c 'sort_by(.tagName)[]' > "$out/releases.$sfx.txt"
+  "$GH" api "repos/$repo/releases" --paginate --jq '.[] | [.id, .tag_name, .draft] | @tsv' </dev/null \
+    | sort > "$out/api-releases.$sfx.txt"
+  "$GIT" ls-remote --tags origin </dev/null | sort > "$out/tags.$sfx.txt"
+}
+
+run_dry_run() {
+  [ $# -ge 1 ] || die "usage: dry-run.sh BRANCH [--version V] [--expect success|failure] [--failed-job NAME]"
+  local branch="${1#refs/heads/}" version="" expect=success failed_job=""
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --version) [ $# -ge 2 ] || die "--version needs a value"; version="$2"; shift 2 ;;
+      --expect) [ $# -ge 2 ] || die "--expect needs a value"; expect="$2"; shift 2 ;;
+      --failed-job) [ $# -ge 2 ] || die "--failed-job needs a value"; failed_job="$2"; shift 2 ;;
+      *) die "unknown argument: $1" ;;
+    esac
+  done
+  case "$branch" in
+    main|ci/*|'') fail "refusing branch '$branch' (never main, never ci/*)" ;;
+  esac
+  case "$expect" in success|failure) ;; *) die "--expect is success or failure" ;; esac
+  if [ -n "$version" ]; then
+    printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || die "bad version: $version"
+  fi
+  need jq
+  local repo out head remote_head
+  repo=$(repo_name)
+  out="${DRY_RUN_OUT:-$(new_tmpdir)}"
+  mkdir -p "$out"
+
+  # 1. the branch must be pushed: the run uses the pushed copy.
+  head=$("$GIT" rev-parse "refs/heads/$branch" </dev/null) || fail "no local branch $branch"
+  remote_head=$("$GIT" ls-remote origin "refs/heads/$branch" </dev/null | awk '{print $1}')
+  [ -n "$remote_head" ] && [ "$remote_head" = "$head" ] || fail "origin/$branch is not the local head of $branch: push first"
+
+  # 2. snapshot before, and the ids of the runs that exist now.
+  snapshot before "$repo" "$out"
+  local known
+  known=$("$GH" run list --workflow release.yml --branch "$branch" --event workflow_dispatch --limit 100 --json databaseId </dev/null \
+    | jq -c '[.[].databaseId]')
+
+  # 3. the one call that starts anything. Never mode=release.
+  local ver_args=()
+  [ -z "$version" ] || ver_args=(-f "version=$version")
+  "$GH" workflow run release.yml --ref "$branch" -f mode=dry-run ${ver_args[@]+"${ver_args[@]}"} </dev/null
+
+  # 4. find the new run: a new id with the head sha, at most FIND_WAIT_S s.
+  local find_poll="${FIND_POLL_S:-5}" find_wait="${FIND_WAIT_S:-180}" t0 id=""
+  t0=$(date +%s)
+  while :; do
+    id=$("$GH" run list --workflow release.yml --branch "$branch" --event workflow_dispatch --limit 30 --json databaseId,headSha </dev/null \
+      | jq -r --argjson known "$known" --arg sha "$head" \
+          '[.[] | select(.headSha == $sha and (.databaseId as $i | $known | index($i) | not))] | sort_by(.databaseId) | last | .databaseId // empty')
+    [ -z "$id" ] || break
+    [ $(( $(date +%s) - t0 )) -lt "$find_wait" ] || fail "no new run of release.yml for $head after ${find_wait}s"
+    sleep "$find_poll"
+  done
+  echo "DRYRUN dispatched run=$id sha=$head branch=$branch" >&2
+
+  # 5. wait until completed, bounded.
+  local poll="${DRY_RUN_POLL_S:-60}" wait_min="${DRY_RUN_WAIT_MIN:-120}" status
+  t0=$(date +%s)
+  while :; do
+    "$GH" run view "$id" --json status,conclusion,headSha,createdAt,updatedAt,jobs </dev/null > "$out/run.json"
+    status=$(jq -r '.status' "$out/run.json")
+    [ "$status" != completed ] || break
+    [ $(( $(date +%s) - t0 )) -lt $(( wait_min * 60 )) ] || fail "run $id not completed after ${wait_min} min (status $status)"
+    sleep "$poll"
+  done
+
+  # 6. snapshot after; the three lists must be equal.
+  snapshot after "$repo" "$out"
+  local same=1 f
+  for f in releases api-releases tags; do
+    cmp -s "$out/$f.before.txt" "$out/$f.after.txt" || { same=0; diff "$out/$f.before.txt" "$out/$f.after.txt" >&2 || true; }
+  done
+  [ "$same" = 1 ] || fail "releases or tags changed (run $id; files in $out)"
+
+  # 7. the write jobs: every job named draft, tag or publish is skipped; at least one exists.
+  local nwrite nbad
+  nwrite=$(jq '[.jobs[] | select(.name == "draft" or .name == "tag" or .name == "publish")] | length' "$out/run.json")
+  [ "$nwrite" -ge 1 ] || fail "run $id has no job named draft, tag or publish: cannot show that the write jobs were skipped"
+  nbad=$(jq -r '[.jobs[] | select((.name == "draft" or .name == "tag" or .name == "publish") and .conclusion != "skipped")] | map("write job \(.name) is \(.conclusion)") | join("; ")' "$out/run.json")
+  [ -z "$nbad" ] || fail "$nbad (run $id)"
+
+  # 8. the conclusion, and the named failed job.
+  local conclusion
+  conclusion=$(jq -r '.conclusion' "$out/run.json")
+  [ "$conclusion" = "$expect" ] || fail "run $id ended with '$conclusion', expected '$expect'"
+  if [ -n "$failed_job" ]; then
+    [ "$(jq --arg n "$failed_job" '[.jobs[] | select(.name == $n and .conclusion == "failure")] | length' "$out/run.json")" -ge 1 ] \
+      || fail "no job named '$failed_job' failed in run $id"
+  fi
+  jq -r '.jobs[] | "DRYRUN job \(.name): \(.conclusion) \(.startedAt // "") \(.completedAt // "")"' "$out/run.json"
+
+  # 9. the evidence line.
+  echo "DRYRUN ok run=$id sha=$head conclusion=$conclusion releases=unchanged tags=unchanged write-jobs=skipped out=$out"
+}
+
 case "${1:-}" in
   --self-test) self_test ;;
-  *) die "not done" ;;
+  *) run_dry_run "$@" ;;
 esac
