@@ -53,7 +53,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use storage_engine::Clock;
+use storage_engine::{Clock, LoopTrack};
 
 use chunk_store::sync::raw::atomic::{AtomicUsize, Ordering};
 use chunk_store::sync::raw::thread::JoinHandle;
@@ -166,6 +166,11 @@ struct Shared {
     progress: Arc<Progress>,
     /// The clock of the park (the clock of the mount).
     clock: Arc<dyn Clock>,
+    /// The track of the retry thread on `clock`, if the clock tracks loops.
+    /// The thread owns the track; this is only a handle to it, so that a
+    /// thread that gives the loop work can tell the clock (see `has_work`).
+    /// A std mutex: it is not in a loom model (a loom run has no track).
+    track: std::sync::Mutex<Option<std::sync::Weak<dyn LoopTrack>>>,
     pause_min: Duration,
     pause_max: Duration,
     max_bytes: usize,
@@ -177,6 +182,19 @@ struct Shared {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.st.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tell the clock that the retry thread has work now (an item was parked,
+    /// or the park closed). Call it with the state lock held, before the
+    /// notify. A clock that a test moves then waits for the pass of the loop:
+    /// without it, the loop shows as "waits for an event" until the woken
+    /// thread runs, and a test can move the clock past the due time of the
+    /// item before the thread looks at it.
+    fn has_work(&self) {
+        let track = self.track.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(std::sync::Weak::upgrade);
+        if let Some(t) = track {
+            t.runs();
+        }
     }
 }
 
@@ -213,6 +231,7 @@ impl RetryPark {
             count: AtomicUsize::new(0),
             progress,
             clock,
+            track: std::sync::Mutex::new(None),
             pause_min,
             pause_max,
             max_bytes,
@@ -220,9 +239,19 @@ impl RetryPark {
             space_waits: std::sync::atomic::AtomicUsize::new(0),
         });
         let s = Arc::clone(&shared);
+        // The thread tells when it has its track on the clock: a park that
+        // comes after `start` then always finds the track (`has_work`). Not
+        // under loom: a model has no track, and a std channel wait would
+        // block the model.
+        let (started, ready) = std::sync::mpsc::channel::<()>();
         let h = chunk_store::sync::raw::thread::Builder::new()
             .name("slicefs-retry-0".to_string())
-            .spawn(move || retry_thread(&s))?;
+            .spawn(move || retry_thread(&s, started))?;
+        #[cfg(not(loom))]
+        // Err: the thread ended before it sent (a panic); there is no track to wait for.
+        let _ = ready.recv();
+        #[cfg(loom)]
+        drop(ready);
         Ok(RetryPark { shared, thread: Mutex::new(Some(h)) })
     }
 
@@ -276,6 +305,7 @@ impl RetryPark {
         match self.admit(s.lock(), item.weight, item.deadline.as_ref()) {
             Ok(mut st) => {
                 self.push(&mut st, item);
+                s.has_work();
                 drop(st);
                 s.wake.notify_one();
             }
@@ -308,6 +338,7 @@ impl RetryPark {
                 // The queue may have ended while this waited: the item then
                 // starts a new one and is its head.
                 self.push(&mut st, item);
+                s.has_work();
                 drop(st);
                 s.wake.notify_one();
             }
@@ -340,6 +371,7 @@ impl RetryPark {
         let mut watch = Watch::new(t, store, s.clock.now());
         let mut st = s.lock();
         st.closed = true;
+        s.has_work();
         s.wake.notify_all();
         s.space.notify_all();
         while !st.exited {
@@ -400,13 +432,13 @@ impl Drop for Exit<'_> {
 }
 
 /// The retry thread.
-fn retry_thread(s: &Shared) {
+fn retry_thread(s: &Shared, started: std::sync::mpsc::Sender<()>) {
     // As on the workers and the flusher: a cell or stripe lock taken outside
     // the commit gate panics (debug builds; a no-op in a release build).
     chunk_store::sync::rank::require_gate(true);
     let _exit = Exit(s);
     // Its store work and its ticks count as progress of the mount.
-    pool::with_current_progress(&s.progress, || retry_loop(s));
+    pool::with_current_progress(&s.progress, || retry_loop(s, started));
 }
 
 /// Run one attempt, in the scope of the deadline of its request.
@@ -456,9 +488,13 @@ fn pop_head(s: &Shared, st: &mut State, ino: u64) {
     }
 }
 
-fn retry_loop(s: &Shared) {
+fn retry_loop(s: &Shared, started: std::sync::mpsc::Sender<()>) {
     // A clock that a test moves waits for each pass of this loop (`Clock::track`).
-    let track = s.clock.track("slicefs-retry-0");
+    // The thread owns the track: it ends when this returns.
+    let track: Option<Arc<dyn LoopTrack>> = s.clock.track("slicefs-retry-0").map(Arc::from);
+    *s.track.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = track.as_ref().map(Arc::downgrade);
+    let _ = started.send(());
+    drop(started);
     let mut st = s.lock();
     loop {
         let at = s.clock.now();
