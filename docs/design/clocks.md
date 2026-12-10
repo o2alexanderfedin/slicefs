@@ -1,7 +1,8 @@
 # Clocks
 
 The lease times, the waits of the collector and the time limits of a mount
-read one clock: a value of the trait `Clock`. A program or a test can give
+read one clock: a value of the trait `Clock`. (A lease is the record that
+tells the store that a writer or a reader is alive.) A program or a test can give
 its own clock, so that one clock moves all these waits. This page tells what
 the trait is, which clocks exist, and which waits read the clock.
 
@@ -13,10 +14,10 @@ exports it again.
 | Method | What it does |
 |---|---|
 | `now()` | The time of the clock, as a `Duration` from the start of the clock. |
-| `sleep(d)` | Blocks the calling thread until the clock moved by `d`. |
+| `sleep(d)` | Stops the thread that calls it until the clock moves by `d`. |
 | `slice(left)` | The real time that one condvar wait may block while `left` of the clock time is left. The default is `left` or 5 ms (`TICK`), whichever is less. A clock on real time returns `left`. |
-| `wait_starts()`, `wait_ends()` | The calling thread starts or ends a condvar wait in slices. Code calls them through a `SliceScope`, not directly. The default does nothing. |
-| `track(name)` | Starts to track the calling thread as a periodic loop (`LoopTrack`). The default tracks nothing. |
+| `wait_starts()`, `wait_ends()` | The thread that calls it starts or ends a condvar wait in slices (a wait on a condition variable, in short real-time parts). Code calls them through a `SliceScope`, not directly. The default does nothing. |
+| `track(name)` | Starts to track the thread that calls it as a periodic loop (`LoopTrack`). The default tracks nothing. |
 
 A condvar wait cannot wake when a test moves a clock. So a wait on a condvar
 blocks for one slice, reads `now()` again, and waits again. A wait in slices
@@ -44,7 +45,7 @@ and until when.
   `SliceScope`. Thus a test that reads the result of a loop after `advance`
   needs no other wait.
 - `run_for(total, step)` calls `advance(step)` until `total` passed.
-- `drive(step, limit, f)` runs `f` on the calling thread while a pump thread
+- `drive(step, limit, f)` runs `f` on the thread that calls it while a pump thread
   advances the clock. It is for a test whose own thread blocks in a clock
   wait.
 - `advance_until(step, limit, cond)` advances until `cond()` is true.
@@ -60,7 +61,7 @@ and until when.
 ### TokioClock
 
 - `now()` is the tokio time since `TokioClock::new`.
-- `sleep` blocks the calling thread until a tokio timer ends. Call it from a
+- `sleep` stops the thread that calls it until a tokio timer ends. Call it from a
   thread that is not a tokio worker: on a worker it panics, because it could
   stop the runtime.
 - The runtime must run and must have its time driver. A `current_thread`

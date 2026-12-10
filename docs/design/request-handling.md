@@ -1,6 +1,6 @@
 # Request handling in a mount
 
-This page tells how a writable mount runs the FUSE requests: the threads,
+This page tells how a writable mount runs the FUSE requests (FUSE: file system in user space, the kernel interface of SliceFS): the threads,
 the time limit of a request, the retry of a request that meets a busy store,
 and the commit gate. The code is in `crates/slicefs/src`: `fuse_callbacks.rs`
 (the FUSE side), `pool.rs` (the workers), `request.rs` (the deadline),
@@ -40,7 +40,7 @@ log, which has only the records of finished requests.
   Progress is any of these: a job ends, a store put or read on a worker, a
   step wait that saw the step move, or a write-log sync in flight. When
   nothing moves for 200 s (`SUBMIT_WAIT`), the daemon aborts: the workers
-  are stuck. The reader prints one warning after it waits 10 s.
+  are stuck. After a wait of 10 s, the reader prints one line of warning.
 - At unmount the pool runs every queued job and joins the workers. The
   same rule applies: the daemon aborts only after 200 s with no progress
   (`DRAIN_WAIT`).

@@ -68,10 +68,10 @@ record (see [refs.md](refs.md)).
   number and the entry name. One directory can have any number of entries,
   and one change in a directory touches one path of nodes. `.` and `..` are
   stored as entries. Readdir is a range scan in name byte order.
-- **Readdir paging:** each open directory handle keeps a resume cursor: the
+- **Readdir in pages:** each open directory handle keeps a resume cursor: the
   offset and the name of each entry of its last reply. The next readdir at
   one of those offsets resumes the range scan after that name. So a full
-  listing reads each entry once, and a name that is created or removed
+  list reads each entry once, and a name that is created or removed
   between two replies does not make another entry come twice or not at all.
 - **Cost to note:** an offset other than 0 that is not in the last reply of
   the handle (for example a seekdir to an older offset) is an entry index:
