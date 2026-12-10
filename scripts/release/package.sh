@@ -26,7 +26,7 @@ self_test() {
   chmod 700 "$tmp/bin"
   echo "package.sh self-test"
   st_run "package the fixtures" 0 "$BASH" "$self" v0.1.0 linux-x86_64-musl "$tmp/bin" "$fx/assets" "$tmp/out"
-  st_line "prints the archive path" "$tmp/out/slicefs-v0.1.0-linux-x86_64-musl.tar.gz"
+  st_line "prints the archive path" "$(cd "$tmp/out" && pwd)/slicefs-v0.1.0-linux-x86_64-musl.tar.gz"
   st_run "check-archive.sh accepts it" 0 "$BASH" "$HERE/check-archive.sh" \
     "$tmp/out/slicefs-v0.1.0-linux-x86_64-musl.tar.gz" linux-x86_64-musl v0.1.0
   st_has "archive ok" "ARCHIVE ok"
@@ -53,8 +53,42 @@ self_test() {
   st_done
 }
 
+PLATFORMS="linux-x86_64-musl linux-aarch64-musl linux-x86_64-gnu linux-aarch64-gnu macos-universal"
+VERSION_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+
 package() {
-  die "not done"
+  local v="$1" platform="$2" bin="$3" assets="$4" out="$5" p ok=0 f
+  printf '%s\n' "$v" | grep -Eq "$VERSION_RE" || die "bad version (want vX.Y.Z or vX.Y.Z-pre): '$v'"
+  for p in $PLATFORMS; do [ "$p" = "$platform" ] && ok=1; done
+  [ "$ok" = 1 ] || die "unknown platform: $platform (known: $PLATFORMS)"
+  [ -f "$bin" ] && [ -x "$bin" ] || die "not an executable file: $bin"
+  for f in slicefs.1 completions/slicefs.bash completions/_slicefs completions/slicefs.fish; do
+    [ -s "$assets/$f" ] || die "missing or empty asset: $assets/$f"
+  done
+  ls "$assets/man/"*.1 >/dev/null 2>&1 || die "no page in $assets/man/"
+  for f in README.md LICENSE-MIT LICENSE-APACHE; do
+    [ -f "$REPO_ROOT/$f" ] || die "missing file of the repo root: $f"
+  done
+  [ -d "$out" ] || die "no output folder: $out"
+  out="$(cd "$out" && pwd)"
+
+  local name="slicefs-$v-$platform" stage
+  stage=$(new_tmpdir)
+  trap "rm -rf '$stage'" EXIT
+  local top="$stage/$name"
+  mkdir -p "$top/completions" "$top/man"
+  cp "$bin" "$top/slicefs"
+  cp "$REPO_ROOT/README.md" "$REPO_ROOT/LICENSE-MIT" "$REPO_ROOT/LICENSE-APACHE" "$top/"
+  cp "$assets/slicefs.1" "$top/"
+  cp "$assets/completions/slicefs.bash" "$assets/completions/_slicefs" "$assets/completions/slicefs.fish" "$top/completions/"
+  cp "$assets/man/"*.1 "$top/man/"
+  # Fixed modes, whatever the umask and the modes of the inputs were.
+  find "$top" -type d -exec chmod 755 {} +
+  find "$top" -type f -exec chmod 644 {} +
+  chmod 755 "$top/slicefs"
+  # COPYFILE_DISABLE: BSD tar on macOS adds no ._* files.
+  (cd "$stage" && COPYFILE_DISABLE=1 tar -czf "$out/$name.tar.gz" "$name")
+  echo "$out/$name.tar.gz"
 }
 
 case "${1:-}" in

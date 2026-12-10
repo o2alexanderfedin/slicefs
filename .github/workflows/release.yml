@@ -117,8 +117,27 @@ jobs:
     if: needs.plan.outputs.full == 'true'
     uses: ./.github/workflows/safety.yml
 
-  linux:
+  # The shell completions and the man pages (REL-02, #190), made once from the clap
+  # CLI with the release features; every build leg packs them into its archive.
+  assets:
     needs: [plan, check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-assets
+      - name: Completions and man pages
+        run: bash scripts/release/assets.sh assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets
+          path: assets
+          if-no-files-found: error
+
+  linux:
+    needs: [plan, check, assets]
     uses: ./.github/workflows/release-linux.yml
     with:
       version: ${{ needs.plan.outputs.version }}
@@ -126,7 +145,7 @@ jobs:
       release: ${{ needs.plan.outputs.release }}
 
   macos:
-    needs: [plan, check]
+    needs: [plan, check, assets]
     uses: ./.github/workflows/release-macos.yml
     with:
       version: ${{ needs.plan.outputs.version }}
@@ -145,7 +164,7 @@ jobs:
       release: ${{ needs.plan.outputs.release }}
 
   tag:
-    needs: [plan, check, tests, safety, audit, linux, macos, reports]
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, reports]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5

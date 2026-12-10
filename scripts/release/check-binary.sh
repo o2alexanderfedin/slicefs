@@ -41,7 +41,18 @@ self_test() {
 }
 
 check_binary() {
-  die "not done"
+  local bin="$1" v="$2" out
+  "$BASH" "$HERE/check-version.sh" binary "$v" "$bin" >/dev/null || exit 1
+  "$bin" --help >/dev/null 2>&1 </dev/null || die "$bin --help failed"
+  if out=$("$bin" stats s3://release-check/x 2>&1 </dev/null); then
+    die "the S3 check did not fail: stats of an s3:// store with no --local-dir exited 0"
+  fi
+  case "$out" in
+    *"$NO_FEATURE_TEXT"*) die "no S3 code: the binary was built without the s3 feature ($out)" ;;
+    *"$NEEDS_LOCAL_TEXT"*) ;;
+    *) die "the S3 check gave an unexpected answer: $out" ;;
+  esac
+  echo "BINARY ok version=$v s3=yes"
 }
 
 case "${1:-}" in

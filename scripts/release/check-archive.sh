@@ -91,8 +91,59 @@ self_test() {
   st_done
 }
 
+# The files of the top folder, except the man pages (man/*.1, one or more).
+REQUIRED="slicefs README.md LICENSE-MIT LICENSE-APACHE slicefs.1 completions/slicefs.bash completions/_slicefs completions/slicefs.fish"
+
 check_archive() {
-  die "not done"
+  local arc="$1" platform="$2" v="$3" name list e top rest req
+  local bad=0 n=0 pages=0 found="|" tops="|" mode
+  name="slicefs-$v-$platform"
+  [ -f "$arc" ] || die "no such archive: $arc"
+  [ "$(basename "$arc")" = "$name.tar.gz" ] || die "the archive is $(basename "$arc"), want $name.tar.gz"
+  list=$(tar -tzf "$arc" </dev/null) || die "cannot list $arc"
+  problem() { echo "$1" >&2; bad=$((bad + 1)); }
+  while IFS= read -r e; do
+    e="${e#./}"
+    [ -n "$e" ] || continue
+    top="${e%%/*}"
+    if [ "$top" != "$name" ]; then
+      case "$tops" in *"|$top|"*) continue ;; esac
+      tops="$tops$top|"
+      if [ "$e" = "$top" ]; then problem "extra top-level name: $top"; else problem "second top folder: $top"; fi
+      continue
+    fi
+    rest="${e#"$name"}"
+    rest="${rest#/}"
+    case "$rest" in
+      ''|completions/|man/) continue ;;
+      */) problem "extra member: $name/$rest"; continue ;;
+    esac
+    n=$((n + 1))
+    case " $REQUIRED " in
+      *" $rest "*) found="$found$rest|" ;;
+      *)
+        case "$rest" in
+          man/*/*) problem "extra member: $name/$rest" ;;
+          man/*.1) pages=$((pages + 1)) ;;
+          *) problem "extra member: $name/$rest" ;;
+        esac
+        ;;
+    esac
+  done <<EOF2
+$list
+EOF2
+  for req in $REQUIRED; do
+    case "$found" in *"|$req|"*) ;; *) problem "missing member: $name/$req" ;; esac
+  done
+  [ "$pages" -ge 1 ] || problem "missing member: $name/man/*.1"
+  case "$found" in
+    *"|slicefs|"*)
+      mode=$(tar -tvzf "$arc" </dev/null | awk -v a="$name/slicefs" -v b="./$name/slicefs" '$NF == a || $NF == b {print $1; exit}')
+      [ "$mode" = "-rwxr-xr-x" ] || problem "slicefs is not executable (mode $mode, want -rwxr-xr-x)"
+      ;;
+  esac
+  [ "$bad" = 0 ] || die "$bad problem(s) in $(basename "$arc")"
+  echo "ARCHIVE ok $(basename "$arc") members=$n"
 }
 
 case "${1:-}" in

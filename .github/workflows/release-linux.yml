@@ -1,10 +1,14 @@
 name: Release Linux
 
-# Interface file of release.yml (plan 50-01); plan 50-02 fills it.
-# It is called by the job linux of release.yml with the three inputs of the plan job.
-# Contract of the artifacts it must upload: pkg-linux-x86_64-musl, pkg-linux-aarch64-musl, pkg-linux-x86_64-gnu, pkg-linux-aarch64-gnu (the five archives of the manifest are the files inside)
-# Until plan 50-02 fills it, the job not-built stops a release run (fail closed)
-# and passes in a pull request or a dry run. No job here may have a write permission.
+# The Linux legs of release.yml (plan 50-02; REL-01 #180 #181, REL-02 #190, REL-03 #183).
+# Each leg builds slicefs natively on its own runner with the release features
+# (scripts/release/features.txt), checks it, packs the archive with the assets of
+# the job assets of release.yml, checks the archive, and runs the mount smoke of
+# the shipped binary in Docker. The upload is the last step: a failed check
+# uploads nothing.
+# Artifacts: pkg-linux-x86_64-musl, pkg-linux-aarch64-musl, pkg-linux-x86_64-gnu,
+# pkg-linux-aarch64-gnu (the archive of the leg; a gnu leg also has min-glibc-<platform>.txt).
+# No job here may have a write permission.
 on:
   workflow_call:
     inputs:
@@ -25,13 +29,69 @@ permissions:
   contents: read
 
 jobs:
-  not-built:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  leg:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64-musl
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            libc: musl
     env:
-      RELEASE: ${{ inputs.release }}
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+      LIBC: ${{ matrix.libc }}
+      VERSION: ${{ inputs.version }}
     steps:
-      - name: Stop a release run until this file is filled
+      - uses: actions/checkout@v4
+
+      - name: Install musl-tools (musl-gcc for the C code of ring and zstd)
+        if: matrix.libc == 'musl'
         run: |
-          echo "release-linux.yml: the jobs of plan 50-02 are not in this tree yet"
-          [ "$RELEASE" != true ] || exit 1
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build
+        run: |
+          bin=$(bash scripts/release/build.sh "$TARGET")
+          echo "BIN=$bin" >> "$GITHUB_ENV"
+          ls -l "$bin"
+
+      - name: The binary is static (musl)
+        if: matrix.libc == 'musl'
+        run: |
+          file "$BIN"
+          file "$BIN" | grep -Eq 'static-pie linked|statically linked'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: assets
+          path: assets
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          archive=$(bash scripts/release/package.sh "$VERSION" "$PLATFORM" "$BIN" assets dist)
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+
+      - name: Check the archive layout
+        run: bash scripts/release/check-archive.sh "$ARCHIVE" "$PLATFORM" "$VERSION"
+
+      - name: Mount smoke of the shipped binary in Debian
+        run: |
+          if [ "$LIBC" = musl ]; then alloc=none; else alloc=glibc; fi
+          bash scripts/release/smoke-linux.sh "$ARCHIVE" debian "$alloc"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.platform }}
+          path: dist
+          if-no-files-found: error
