@@ -6,16 +6,38 @@
 //! deadline. No call moves the clock by itself: a test that does not advance
 //! the clock does not see time pass.
 //!
-//! A real-time cap ends every wait that nobody ends: a sleep that no test
-//! advances panics after `sleep_cap`, so a mistake fails a test and does not
-//! hang CI.
+//! # What `advance` waits for
+//!
+//! `advance` does not return when the clock has moved. It moves the clock in
+//! steps, one step to each deadline on its way, and after each step it waits
+//! (in real time) until each thread that this step woke has come back to a
+//! wait:
+//!
+//! - a sleeper has left [`ManualClock::sleep`];
+//! - a periodic loop that has a track (see [`Clock::track`]) waits again for a
+//!   later deadline, or runs its pass inside a clock wait (a collector round
+//!   that waits for its grace);
+//! - a thread that waits on a condvar in slices (see [`Clock::slice`]) has read
+//!   a time at or after its deadline.
+//!
+//! So a big advance renews each lease on its way, and a test that reads the
+//! result of a loop after `advance` does not need an event wait.
+//!
+//! # Hang guard
+//!
+//! A real-time cap ends every wait that nobody ends. A sleep that no test
+//! advances panics after `sleep_cap`; an `advance` whose woken threads do not
+//! come back panics after `settle_cap`. Both messages name the thread. The
+//! clock never moves by itself.
 //!
 //! It uses std locks and no feature gate, so a program that embeds SliceFS
 //! can use it in its own tests.
 
-use crate::store::{Clock, TICK};
+use crate::store::{Clock, LoopTrack, TICK};
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -37,6 +59,7 @@ struct Sleeper {
 /// [`Clock::slice`]). The record is live while its thread calls `slice` again:
 /// a thread that left its wait stops calling.
 struct SliceWait {
+    name: String,
     deadline: Duration,
     /// The real time of the last call of `slice`.
     at: Instant,
@@ -48,21 +71,106 @@ impl SliceWait {
     }
 }
 
+/// What a tracked loop does now.
+#[derive(Clone, Copy)]
+enum Phase {
+    /// It runs its pass. It is settled only in a clock wait.
+    Running,
+    /// It waits until the deadline (`None`: for an event that is not time).
+    Waiting(Option<Duration>),
+}
+
+struct LoopRec {
+    name: String,
+    phase: Phase,
+}
+
 #[derive(Default)]
 struct State {
     now: Duration,
     sleepers: HashMap<ThreadId, Sleeper>,
     slices: HashMap<ThreadId, SliceWait>,
+    loops: HashMap<ThreadId, LoopRec>,
     /// For each thread, the virtual time that its last `now()` returned.
     seen: HashMap<ThreadId, Duration>,
+    /// Set when a `drive` fails: each wait of the clock panics with it, so
+    /// the closure of `drive` does not wait on.
+    failed: Option<String>,
+}
+
+impl State {
+    /// What is not settled at `now`; empty when `advance` may go on.
+    fn unsettled(&self) -> Vec<String> {
+        let now = self.now;
+        let mut out = Vec::new();
+        for s in self.sleepers.values().filter(|s| s.deadline <= now) {
+            out.push(format!("{} has not left its sleep (deadline {:?})", s.name, s.deadline));
+        }
+        for (id, l) in &self.loops {
+            match l.phase {
+                Phase::Waiting(None) => {}
+                Phase::Waiting(Some(dl)) if dl > now => {}
+                Phase::Waiting(Some(dl)) => {
+                    out.push(format!("loop {} still waits for {dl:?}, which has passed", l.name));
+                }
+                Phase::Running => {
+                    let in_sleep = self.sleepers.get(id).is_some_and(|s| s.deadline > now);
+                    let in_slice = self.slices.get(id).is_some_and(|w| w.live() && w.deadline > now);
+                    if !in_sleep && !in_slice {
+                        out.push(format!("loop {} has not finished its pass", l.name));
+                    }
+                }
+            }
+        }
+        for (id, w) in &self.slices {
+            if w.live() && w.deadline <= now && self.seen.get(id).is_none_or(|t| *t < w.deadline) {
+                out.push(format!("{} has not seen that its deadline {:?} passed", w.name, w.deadline));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The time of the next stop of `advance`: the least deadline in
+    /// `(now, target]`, else `target`.
+    fn next_stop(&self, target: Duration) -> Duration {
+        self.deadlines().filter(|dl| *dl > self.now && *dl <= target).min().unwrap_or(target)
+    }
+
+    /// Each deadline that a thread waits for now.
+    fn deadlines(&self) -> impl Iterator<Item = Duration> + '_ {
+        let loops = self.loops.values().filter_map(|l| match l.phase {
+            Phase::Waiting(Some(dl)) => Some(dl),
+            _ => None,
+        });
+        self.sleepers
+            .values()
+            .map(|s| s.deadline)
+            .chain(self.slices.values().filter(|w| w.live()).map(|w| w.deadline))
+            .chain(loops)
+    }
+}
+
+fn thread_name() -> String {
+    let t = std::thread::current();
+    t.name().map_or_else(|| format!("{:?}", t.id()), str::to_string)
+}
+
+fn panic_text(err: &(dyn std::any::Any + Send)) -> String {
+    err.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| err.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_else(|| "a panic with no text".to_string())
 }
 
 /// A clock that a test moves. See the module doc.
 pub struct ManualClock {
+    me: Weak<ManualClock>,
     state: Mutex<State>,
     /// Wakes the sleepers, after the clock moved.
     due: Condvar,
-    /// Wakes the thread in [`ManualClock::advance`], after a sleeper left.
+    /// Wakes the thread in [`ManualClock::advance`], after a thread changed
+    /// what it waits for.
     changed: Condvar,
     /// One `advance` at a time.
     driver: Mutex<()>,
@@ -80,7 +188,8 @@ impl ManualClock {
     /// `sleep_cap` of real time; an `advance` whose woken threads do not
     /// come back panics after `settle_cap` of real time.
     pub fn with_caps(sleep_cap: Duration, settle_cap: Duration) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             state: Mutex::new(State::default()),
             due: Condvar::new(),
             changed: Condvar::new(),
@@ -94,97 +203,236 @@ impl ManualClock {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Panic with the failure of a `drive`, if there is one. The lock is not
+    /// held while it panics.
+    fn check<'a>(&'a self, st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        match st.failed.clone() {
+            None => st,
+            Some(msg) => {
+                drop(st);
+                panic!("{msg}")
+            }
+        }
+    }
+
     /// The number of threads that are in `sleep` now.
     pub fn sleepers(&self) -> usize {
         self.lock().sleepers.len()
     }
 
-    /// The least deadline after `now` of a thread that is in `sleep`, or of a
-    /// thread that waits in slices, if there is one.
+    /// The least deadline after `now` that a thread waits for (in `sleep`, in a
+    /// wait of slices, or as a tracked loop), if there is one.
     pub fn next_deadline(&self) -> Option<Duration> {
         let st = self.lock();
-        st.sleepers
-            .values()
-            .map(|s| s.deadline)
-            .chain(st.slices.values().filter(|w| w.live()).map(|w| w.deadline))
-            .filter(|dl| *dl > st.now)
-            .min()
+        st.deadlines().filter(|dl| *dl > st.now).min()
     }
 
-    /// Move the clock by `d`. It stops at the deadline of each sleeper on its
-    /// way, wakes the sleepers that are due, and waits (in real time, at most
-    /// the settle cap) until they have left `sleep`, before it goes on. So the
-    /// sleepers wake in the order of their deadlines.
+    /// Move the clock by `d`. It waits (in real time, at most the settle cap)
+    /// until the threads that it knows are settled; then it stops at the next
+    /// deadline on its way, wakes the sleepers that are due, and waits again
+    /// (see the module doc). It panics at the settle cap, and names each
+    /// thread that did not come back.
     pub fn advance(&self, d: Duration) {
         let _driver = self.driver.lock().unwrap_or_else(PoisonError::into_inner);
-        let target = self.lock().now.saturating_add(d);
-        loop {
-            let mut st = self.lock();
-            let next = st
-                .sleepers
-                .values()
-                .map(|s| s.deadline)
-                .filter(|dl| *dl > st.now && *dl <= target)
-                .min()
-                .unwrap_or(target);
-            if next > st.now {
-                st.now = next;
-            }
+        // Before the first step: a loop that was just started has not yet
+        // reached its first wait, and its deadline is from the clock as it is.
+        let mut st = self.settle(self.lock());
+        let target = st.now.saturating_add(d);
+        while st.now < target {
+            st.now = st.next_stop(target);
             self.due.notify_all();
             st = self.settle(st);
-            if st.now >= target {
-                return;
-            }
         }
     }
 
-    /// Stub: moves the clock by `total` in one step.
-    pub fn run_for(&self, total: Duration, _step: Duration) {
-        self.advance(total);
-    }
-
-    /// Stub.
-    pub fn drive<T>(&self, _step: Duration, _limit: Duration, _f: impl FnOnce() -> T) -> T {
-        unimplemented!("stub")
-    }
-
-    /// Stub.
-    pub fn advance_until(&self, _step: Duration, _limit: Duration, _cond: impl FnMut() -> bool) -> Duration {
-        unimplemented!("stub")
-    }
-
-    /// Wait (real time, bounded) until no sleeper is due.
+    /// Wait (real time, bounded) until `State::unsettled` is empty.
     fn settle<'a>(&'a self, mut st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
         let start = Instant::now();
         loop {
-            let now = st.now;
-            if st.sleepers.values().all(|s| s.deadline > now) {
+            let open = st.unsettled();
+            if open.is_empty() {
                 return st;
             }
             let left = self.settle_cap.saturating_sub(start.elapsed());
             if left.is_zero() {
-                let who: Vec<String> = st
-                    .sleepers
-                    .values()
-                    .filter(|s| s.deadline <= now)
-                    .map(|s| format!("{} (sleeps until {:?})", s.name, s.deadline))
-                    .collect();
+                let now = st.now;
                 drop(st);
                 panic!(
-                    "ManualClock::advance: after {:?} of real time these threads did not leave their sleep at {:?}: {}",
+                    "ManualClock::advance: after {:?} of real time, at {now:?}: {}",
                     self.settle_cap,
-                    now,
-                    who.join(", ")
+                    open.join("; ")
                 );
             }
-            st = self.changed.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
+            // A slice record goes stale with real time, and no thread tells
+            // it: poll, and do not wait for a notify only.
+            st = self.changed.wait_timeout(st, left.min(TICK)).unwrap_or_else(PoisonError::into_inner).0;
         }
+    }
+
+    /// `advance(step)` until `total` has passed (for waits that the clock
+    /// cannot see). The last step is cut so that the sum is `total`.
+    pub fn run_for(&self, total: Duration, step: Duration) {
+        assert!(!step.is_zero() || total.is_zero(), "ManualClock::run_for: the step is zero");
+        let mut left = total;
+        while !left.is_zero() {
+            let s = step.min(left);
+            self.advance(s);
+            left -= s;
+        }
+    }
+
+    /// Run `f` on the calling thread, while a pump thread calls
+    /// `advance(step)` until `f` returns. While `f` runs, the calling thread is
+    /// a tracked loop in the running state, so the pump moves on only when `f`
+    /// blocks again in a clock wait (a sleep, or a condvar wait in slices of
+    /// this clock) or returns. It is for a test whose own thread blocks in
+    /// code that waits on the clock. `f` must block only in clock waits; for a
+    /// condition that another thread makes true, use [`ManualClock::advance_until`].
+    ///
+    /// It panics when `limit` of virtual time passes before `f` returns: the
+    /// next clock wait of `f` panics with the message, or, if `f` does not
+    /// wait on the clock any more, `drive` panics after `f` returns.
+    pub fn drive<T>(&self, step: Duration, limit: Duration, f: impl FnOnce() -> T) -> T {
+        assert!(!step.is_zero(), "ManualClock::drive: the step is zero");
+        let done = AtomicBool::new(false);
+        let start = self.lock().now;
+        let caller = self.start_loop("the closure of drive");
+        let (out, failure) = std::thread::scope(|scope| {
+            let pump = scope.spawn(|| self.pump(step, limit, start, &done));
+            let out = {
+                let _end = DriveEnd { clock: self, done: &done, caller };
+                f()
+            };
+            (out, pump.join().unwrap_or_else(|_| Some("the pump of drive panicked".to_string())))
+        });
+        if let Some(msg) = failure {
+            panic!("{msg}");
+        }
+        out
+    }
+
+    /// The pump of `drive`: it returns the failure, if there is one.
+    fn pump(&self, step: Duration, limit: Duration, start: Duration, done: &AtomicBool) -> Option<String> {
+        let run = catch_unwind(AssertUnwindSafe(|| loop {
+            // Let the closure block or return before the clock moves.
+            drop(self.settle(self.lock()));
+            if done.load(Ordering::SeqCst) {
+                return None;
+            }
+            let now = self.lock().now;
+            if now.saturating_sub(start) >= limit {
+                return Some(format!(
+                    "ManualClock::drive: the closure still waits after the limit of {limit:?} of virtual time (now {now:?})"
+                ));
+            }
+            self.advance(step);
+        }));
+        let failure = run.unwrap_or_else(|e| Some(panic_text(e.as_ref())));
+        if let Some(msg) = &failure {
+            self.lock().failed = Some(msg.clone());
+            self.due.notify_all();
+        }
+        failure
+    }
+
+    /// `advance(step)` on the calling thread until `cond()` is true; it
+    /// returns the virtual time used. `cond` is checked before the first step
+    /// and after each step (and its settle). It panics when `limit` of virtual
+    /// time has passed and `cond` is still false. It is for a result of
+    /// another thread: a loop whose pass can itself sleep on the clock counts
+    /// as settled while it sleeps inside its pass, so one `advance` can return
+    /// before the pass has ended; the condition is the end of the pass.
+    pub fn advance_until(&self, step: Duration, limit: Duration, mut cond: impl FnMut() -> bool) -> Duration {
+        assert!(!step.is_zero(), "ManualClock::advance_until: the step is zero");
+        let start = self.lock().now;
+        loop {
+            let used = self.lock().now.saturating_sub(start);
+            if cond() {
+                return used;
+            }
+            if used >= limit {
+                panic!("ManualClock::advance_until: the condition is still false after {used:?} of virtual time (limit {limit:?})");
+            }
+            self.advance(step.min(limit - used));
+        }
+    }
+
+    /// Track the calling thread as a loop in the running state.
+    fn start_loop(&self, name: &str) -> ManualLoop {
+        let clock = self.me.upgrade().expect("a ManualClock is always in an Arc");
+        let id = std::thread::current().id();
+        let rec = LoopRec { name: format!("{name} (thread {})", thread_name()), phase: Phase::Running };
+        self.lock().loops.insert(id, rec);
+        self.changed.notify_all();
+        ManualLoop { clock, id }
+    }
+}
+
+/// The end of a `drive`: it stops the pump and ends the track of the caller,
+/// also when the closure panics.
+struct DriveEnd<'a> {
+    clock: &'a ManualClock,
+    done: &'a AtomicBool,
+    caller: ManualLoop,
+}
+
+impl Drop for DriveEnd<'_> {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        // The pump may wait for the caller to settle: end its track first.
+        self.caller.end();
+        self.clock.lock().failed = None;
+    }
+}
+
+/// The track of one thread: see [`Clock::track`].
+struct ManualLoop {
+    clock: Arc<ManualClock>,
+    id: ThreadId,
+}
+
+impl ManualLoop {
+    fn end(&self) {
+        let mut st = self.clock.lock();
+        st.loops.remove(&self.id);
+        st.slices.remove(&self.id);
+        drop(st);
+        self.clock.changed.notify_all();
+    }
+
+    fn set(&self, phase: Phase) {
+        let mut st = self.clock.lock();
+        if let Some(l) = st.loops.get_mut(&self.id) {
+            l.phase = phase;
+        }
+        if matches!(phase, Phase::Running) {
+            // The thread left its wait: a record of it is not a wait now.
+            st.slices.remove(&self.id);
+        }
+        drop(st);
+        self.clock.changed.notify_all();
+    }
+}
+
+impl LoopTrack for ManualLoop {
+    fn waits(&self, deadline: Option<Duration>) {
+        self.set(Phase::Waiting(deadline));
+    }
+
+    fn runs(&self) {
+        self.set(Phase::Running);
+    }
+}
+
+impl Drop for ManualLoop {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
 impl Clock for ManualClock {
     fn now(&self) -> Duration {
-        let mut st = self.lock();
+        let mut st = self.check(self.lock());
         let now = st.now;
         st.seen.insert(std::thread::current().id(), now);
         now
@@ -195,27 +443,27 @@ impl Clock for ManualClock {
     /// thread and the deadline.
     fn sleep(&self, d: Duration) {
         let me = std::thread::current();
-        let mut st = self.lock();
-        let deadline = st.now.saturating_add(d);
+        let mut st = self.check(self.lock());
         let now = st.now;
+        let deadline = now.saturating_add(d);
         st.seen.insert(me.id(), now);
         if now >= deadline {
             return;
         }
-        let name = me.name().unwrap_or("unnamed thread").to_string();
+        let name = thread_name();
         st.sleepers.insert(me.id(), Sleeper { name: name.clone(), deadline });
         self.changed.notify_all();
         let start = Instant::now();
         loop {
-            if st.now >= deadline {
+            if st.failed.is_some() || st.now >= deadline {
                 break;
             }
             let left = self.sleep_cap.saturating_sub(start.elapsed());
             if left.is_zero() {
                 let now = st.now;
                 st.sleepers.remove(&me.id());
-                self.changed.notify_all();
                 drop(st);
+                self.changed.notify_all();
                 panic!(
                     "ManualClock::sleep: thread {name} waited {:?} of real time for the clock to reach {deadline:?} (now {now:?}); no test advanced it",
                     self.sleep_cap
@@ -226,18 +474,27 @@ impl Clock for ManualClock {
         st.sleepers.remove(&me.id());
         let now = st.now;
         st.seen.insert(me.id(), now);
+        drop(st);
         self.changed.notify_all();
+        let st = self.lock();
+        drop(self.check(st));
     }
 
     /// At most one [`TICK`]. It also records that the calling thread waits for
     /// `left` after the time that its last `now()` read.
     fn slice(&self, left: Duration) -> Duration {
         let id = std::thread::current().id();
-        let mut st = self.lock();
+        let mut st = self.check(self.lock());
         let base = st.seen.get(&id).copied().unwrap_or(st.now);
-        st.slices.insert(id, SliceWait { deadline: base.saturating_add(left), at: Instant::now() });
+        let w = SliceWait { name: thread_name(), deadline: base.saturating_add(left), at: Instant::now() };
+        st.slices.insert(id, w);
+        drop(st);
         self.changed.notify_all();
         left.min(TICK)
+    }
+
+    fn track(&self, name: &str) -> Option<Box<dyn LoopTrack>> {
+        Some(Box::new(self.start_loop(name)))
     }
 }
 

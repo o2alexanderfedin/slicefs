@@ -5,10 +5,12 @@
 //! unless a test gives a [`storage_engine::Clock`] that it moves). It uses std
 //! locks: it is in no loom model.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::ThreadId;
 use std::time::Duration;
-use storage_engine::{Clock, SystemClock};
+use storage_engine::{Clock, LoopTrack, SystemClock};
 
 /// A stop flag with a wake. [`StopSignal::stop`] sets the flag and wakes
 /// every [`StopSignal::wait`].
@@ -17,11 +19,25 @@ pub struct StopSignal {
     lock: Mutex<()>,
     wake: Condvar,
     clock: Arc<dyn Clock>,
+    /// True once a loop has a track: a signal on the system clock never has
+    /// one, so its `wait` reads this flag and no more.
+    tracked: AtomicBool,
+    /// The track of each loop thread that waits on this signal.
+    tracks: Mutex<HashMap<ThreadId, Arc<dyn LoopTrack>>>,
 }
 
-/// Stub.
+/// The track of a loop thread, from [`StopSignal::track`]. Dropping it ends
+/// the track: at a stop, at an early return, and at a panic.
 pub struct LoopGuard<'a> {
-    _signal: &'a StopSignal,
+    signal: &'a StopSignal,
+    id: ThreadId,
+}
+
+impl Drop for LoopGuard<'_> {
+    fn drop(&mut self) {
+        let track = self.signal.tracks.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.id);
+        drop(track);
+    }
 }
 
 impl std::fmt::Debug for StopSignal {
@@ -43,6 +59,8 @@ impl StopSignal {
             lock: Mutex::new(()),
             wake: Condvar::new(),
             clock,
+            tracked: AtomicBool::new(false),
+            tracks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -51,9 +69,28 @@ impl StopSignal {
         &self.clock
     }
 
-    /// Stub.
-    pub fn track(&self, _name: &str) -> LoopGuard<'_> {
-        LoopGuard { _signal: self }
+    /// Track the calling thread as a periodic loop on the clock of this signal
+    /// (see [`Clock::track`]): [`StopSignal::wait`] tells the clock when the
+    /// loop waits and when it runs its pass. A clock that a test moves waits,
+    /// before it moves on, until the loop has done its pass. A clock that
+    /// does not track makes this a no-op. Keep the guard for the life of the
+    /// loop.
+    pub fn track(&self, name: &str) -> LoopGuard<'_> {
+        let id = std::thread::current().id();
+        if let Some(t) = self.clock.track(name) {
+            self.tracks.lock().unwrap_or_else(PoisonError::into_inner).insert(id, Arc::from(t));
+            self.tracked.store(true, Ordering::Release);
+        }
+        LoopGuard { signal: self, id }
+    }
+
+    /// The track of the calling thread, if it has one.
+    fn my_track(&self) -> Option<Arc<dyn LoopTrack>> {
+        if !self.tracked.load(Ordering::Acquire) {
+            return None;
+        }
+        let id = std::thread::current().id();
+        self.tracks.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned()
     }
 
     /// Set the flag and wake the waiters.
@@ -81,6 +118,15 @@ impl StopSignal {
     /// that a test moves, the wait reads the clock again after each slice of
     /// real time (see [`Clock::slice`]), so a test that moves the clock wakes it.
     pub fn wait(&self, d: Duration) -> bool {
+        let track = self.my_track();
+        let stopped = self.wait_on(d, track.as_deref());
+        if let Some(t) = &track {
+            t.runs();
+        }
+        stopped
+    }
+
+    fn wait_on(&self, d: Duration, track: Option<&dyn LoopTrack>) -> bool {
         let deadline = self.clock.now().checked_add(d);
         let mut g = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
@@ -93,9 +139,17 @@ impl StopSignal {
                     if left.is_zero() {
                         return false;
                     }
+                    if let Some(t) = track {
+                        t.waits(Some(deadline));
+                    }
                     self.wake.wait_timeout(g, self.clock.slice(left)).unwrap_or_else(PoisonError::into_inner).0
                 }
-                None => self.wake.wait(g).unwrap_or_else(PoisonError::into_inner),
+                None => {
+                    if let Some(t) = track {
+                        t.waits(None);
+                    }
+                    self.wake.wait(g).unwrap_or_else(PoisonError::into_inner)
+                }
             };
         }
     }
