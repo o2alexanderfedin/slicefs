@@ -1,0 +1,37 @@
+name: Release Linux
+
+# Interface file of release.yml (plan 50-01); plan 50-02 fills it.
+# It is called by the job linux of release.yml with the three inputs of the plan job.
+# Contract of the artifacts it must upload: pkg-linux-x86_64-musl, pkg-linux-aarch64-musl, pkg-linux-x86_64-gnu, pkg-linux-aarch64-gnu (the five archives of the manifest are the files inside)
+# Until plan 50-02 fills it, the job not-built stops a release run (fail closed)
+# and passes in a pull request or a dry run. No job here may have a write permission.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Tag, for example v2.3.0"
+        type: string
+        required: true
+      full:
+        description: "true for a manual run (tests, safety and attestations run)"
+        type: string
+        required: true
+      release:
+        description: "true only for a release from main"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  not-built:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RELEASE: ${{ inputs.release }}
+    steps:
+      - name: Stop a release run until this file is filled
+        run: |
+          echo "release-linux.yml: the jobs of plan 50-02 are not in this tree yet"
+          [ "$RELEASE" != true ] || exit 1
