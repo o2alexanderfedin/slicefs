@@ -47,9 +47,22 @@ pub trait Clock: Send + Sync {
     /// test moves is read again each tick. A clock that runs on real time
     /// (the system clock, or the clock of an embedder) overrides this to
     /// return `left`, so that a wait stays one timed wait.
+    ///
+    /// Put the wait loop in a [`SliceScope`], so that a clock that a test
+    /// moves knows when the wait ends.
     fn slice(&self, left: Duration) -> Duration {
         left.min(TICK)
     }
+
+    /// The calling thread starts a condvar wait in slices (see
+    /// [`Clock::slice`]). Use [`SliceScope`], not this call. The default does
+    /// nothing.
+    fn wait_starts(&self) {}
+
+    /// The calling thread left its condvar wait in slices, by its condition
+    /// or by the time. Use [`SliceScope`], not this call. The default does
+    /// nothing. It must not panic: a drop calls it.
+    fn wait_ends(&self) {}
 
     /// Start to track the calling thread as a periodic loop (the renew, the
     /// collector, the follower, the commit timer, the watcher). A clock that a
@@ -58,6 +71,33 @@ pub trait Clock: Send + Sync {
     /// has no use for it.
     fn track(&self, _name: &str) -> Option<Box<dyn LoopTrack>> {
         None
+    }
+}
+
+/// One condvar wait in slices (see [`Clock::slice`]), from its start to its
+/// end. Make it before the wait loop, and keep it until the thread leaves the
+/// loop, by the condition or by the time; the drop tells the clock that the
+/// wait ended (also at an early return and at a panic).
+///
+/// A clock that a test moves sees the wait by its slices. Without a scope, it
+/// cannot tell a thread that left the wait from a thread that the OS runs
+/// late, so it guesses from real time. With a scope, it waits for the thread
+/// until the thread has read its deadline or has left the wait.
+pub struct SliceScope<'a> {
+    clock: &'a dyn Clock,
+}
+
+impl<'a> SliceScope<'a> {
+    /// Start the wait of the calling thread on `clock`.
+    pub fn new(clock: &'a dyn Clock) -> Self {
+        clock.wait_starts();
+        SliceScope { clock }
+    }
+}
+
+impl Drop for SliceScope<'_> {
+    fn drop(&mut self) {
+        self.clock.wait_ends();
     }
 }
 
