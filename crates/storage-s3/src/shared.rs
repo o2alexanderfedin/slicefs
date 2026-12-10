@@ -1,7 +1,7 @@
 //! A shared store on S3: see `docs/design/storage-many-writers.md`.
 
 use crate::answer::{failed, Failed, Why};
-use crate::{again, body, Found, S3Store, LIMITS, MARK, MARK_KEY};
+use crate::{again, body, pause, Found, S3Store, LIMITS, MARK, MARK_KEY};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use bytes::Bytes;
@@ -238,7 +238,7 @@ impl Values for S3Store {
                 }
                 Some(_) => {}
             }
-            std::thread::sleep(std::time::Duration::from_millis(20) * 4u32.pow(tried));
+            pause(self, tried);
         }
         Err(StoreError::new(ErrorKind::Ambiguous, op))
     }
