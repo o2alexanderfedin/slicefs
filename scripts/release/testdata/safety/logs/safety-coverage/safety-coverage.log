@@ -1,0 +1,6 @@
+coverage.sh: floor 90
+coverage: cargo-llvm-cov 0.6.21 cargo-nextest 0.9.100 rustc 1.100.0 (abcdef012 2026-11-20)
+COVERAGE tests workspace=95.10 chunk-store=96.00 metadata=94.20 fuse_callbacks=80.00
+TOTAL                          1000    49     95.10%
+COVERAGE floor=90 result=ok
+COVERAGE merged workspace=96.00 fuse_callbacks=91.00

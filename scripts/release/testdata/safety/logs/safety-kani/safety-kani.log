@@ -1,0 +1,5 @@
+TOOLCHAINS stable=1.100.0 nightly=nightly-2026-02-11 kani=0.68.0
+KANI version=0.68.0 (Kani uses its own bundled nightly, not NIGHTLY=nightly-2026-02-11)
+KANI harness=header::proofs::size_fits result=SUCCESSFUL secs=0.40
+KANI harness=header::proofs::parse_roundtrip result=SUCCESSFUL secs=1.20
+KANI ok harnesses=2

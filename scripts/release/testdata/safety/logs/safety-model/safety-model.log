@@ -1,0 +1,7 @@
+TOOLCHAINS stable=1.100.0 nightly=nightly-2026-02-11 kani=0.68.0
+MODEL bound=3
+test sync::tests::loom_lock_order ... ok
+MODEL crate=chunk-store passed=4
+test pool::tests::loom_pool_all_orders ... ok
+MODEL crate=slicefs passed=6
+MODEL ok
