@@ -1,6 +1,9 @@
 //! The reference S3 backend: packs and roots as objects.
 //!
 //! - The tokio runtime is private. Never call this from a tokio worker.
+//! - The waits between tries are tokio sleeps. `connect_with_timer` puts them
+//!   on a runtime that the caller gives, so a test can pause their time.
+//!   `TokioClock` is a `storage_engine::Clock` on a tokio runtime.
 //! - The SDK does not retry. This crate does, because only it can tell if an
 //!   earlier try worked.
 //! - Each write carries a mark that no other write has. When an answer does
@@ -13,9 +16,11 @@
 //!   identity, containers and instances. It is never in an error text.
 
 mod answer;
+pub mod clock;
 mod shared;
 
 use answer::{failed, Failed, Why};
+pub use clock::TokioClock;
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{
