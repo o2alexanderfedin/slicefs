@@ -659,6 +659,23 @@ mod tests {
         assert!(c.lock().unsettled().is_empty(), "the wait ended: nothing holds the clock");
     }
 
+    /// #431: a slice wait with no scope is the late-thread hole of #429. The
+    /// clock must hold it at its deadline, as a scoped wait, and not guess
+    /// from real time that the thread left.
+    #[test]
+    fn an_unscoped_slice_wait_holds_the_clock_while_its_thread_is_late() {
+        let c = ManualClock::new();
+        let now = c.now();
+        let deadline = now + Duration::from_secs(1);
+        c.slice(deadline - now);
+        backdate(&c, TICK * 20);
+        assert_eq!(c.next_deadline(), Some(deadline), "a late thread still waits");
+        let mut st = c.lock();
+        assert_eq!(st.next_stop(Duration::from_secs(2)), deadline, "advance stops at the deadline");
+        st.now = deadline;
+        assert_eq!(st.unsettled().len(), 1, "advance waits until the thread has read its deadline");
+    }
+
     #[test]
     fn a_sleep_that_nobody_advances_panics_and_names_the_thread() {
         let c = ManualClock::with_caps(Duration::from_millis(50), SETTLE_CAP);
