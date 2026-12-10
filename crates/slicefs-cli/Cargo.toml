@@ -19,6 +19,14 @@ name = "crash_load"
 path = "examples/crash_load/main.rs"
 test = true
 
+# The shell completions and the man pages of the release archives (#190,
+# scripts/release/assets.sh). `test = true` makes `cargo test` check that
+# the man page names every subcommand.
+[[example]]
+name = "gen_assets"
+path = "examples/gen_assets.rs"
+test = true
+
 [features]
 # Lock hold and wait times in the stress harness report.
 lock-stats = ["slicefs/lock-stats"]

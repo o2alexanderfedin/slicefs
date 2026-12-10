@@ -1,0 +1,8 @@
+#!/bin/sh
+# A fake slicefs binary of the check-binary.sh self-test (--help exits 1).
+case "$1" in
+  --version) echo "slicefs 0.1.0" ;;
+  --help) echo "Usage: slicefs <COMMAND>"; exit 1 ;;
+  stats) echo "slicefs error: an s3:// store needs --local-dir DIR: the write log and the temporary files of this machine are kept there" >&2; exit 1 ;;
+  *) echo "fake: unexpected: $*" >&2; exit 99 ;;
+esac
