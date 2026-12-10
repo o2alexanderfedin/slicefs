@@ -151,7 +151,8 @@ pub(crate) fn flusher_loop(ctl: &FlushCtl, mut pass: impl FnMut() -> bool) {
 /// chunk store (a store wait ended in a busy error, `FlushStep::Busy`, issue
 /// #170) is no failure: it gets the same back-off and counts as `busy`, not
 /// as an error. A stop ends the pass. At
-/// its end the pass records whether no step published although the total
+/// its end (`FlushCtl::end_pass`, under the flags lock) the pass records
+/// whether no step published although the total
 /// was at or above half the budget (`FlushCtl::empty_pass`):
 /// then writes below the budget do not kick the flusher until a later
 /// pass sets it again. It also records whether it could not free memory
@@ -216,16 +217,8 @@ pub fn flush_pass(fs: &SliceFsFilesystem) -> PassStats {
             step(fs, &target, &mut st, &mut tried);
         }
     }
-    ctl.empty_pass.store(st.published == 0 && last_full, Ordering::Relaxed);
     let stuck = st.published == 0 && (st.errors > 0 || st.busy > 0 || last_at_budget);
-    {
-        let mut f = ctl.flags.lock();
-        if seq > f.pass_done {
-            (f.pass_done, f.pass_stuck) = (seq, stuck);
-        }
-    }
-    // A throttled writer checks `pass_stuck` under the flags lock.
-    ctl.freed.notify_all();
+    ctl.end_pass(seq, st.published == 0 && last_full, stuck);
     st
 }
 
