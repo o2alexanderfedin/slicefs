@@ -94,3 +94,4 @@ pub use backend::{Backend, DirBackend, Parts};
 pub use config::{Config, ConfigBuilder, ConfigError, GcConfig, HostConfig, MountConfig, S3Config};
 pub use location::Location;
 pub use opener::OpenMode;
+pub use storage_engine::{Clock, LoopTrack, ManualClock, SystemClock};
