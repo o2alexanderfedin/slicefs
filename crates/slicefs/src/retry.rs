@@ -946,6 +946,35 @@ mod tests {
         drain(&park);
     }
 
+    /// A parked item makes its first attempt at its due time on a manual
+    /// clock: the park tells the clock that the retry thread has work, so an
+    /// `advance` that starts right after the park does not move the clock
+    /// past the due time before the thread looks at the item.
+    #[test]
+    fn a_parked_item_runs_at_its_due_time_on_a_manual_clock() {
+        let clock = storage_engine::ManualClock::new();
+        let park = RetryPark::with_limits(Arc::new(Progress::default()), clock.clone(), PAUSE_MIN, PAUSE_MAX, 1 << 20).unwrap();
+        struct At(Arc<storage_engine::ManualClock>, mpsc::Sender<Duration>);
+        impl Parked for At {
+            fn attempt(&mut self) -> Step {
+                let _ = self.1.send(storage_engine::Clock::now(&*self.0));
+                Step::Done
+            }
+            fn give_up(self: Box<Self>) {}
+            fn ino(&self) -> u64 {
+                1
+            }
+            fn weight(&self) -> usize {
+                0
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        park.park(Item::new(Box::new(At(clock.clone(), tx)), None, None));
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(rx.recv_timeout(BOUND).unwrap(), PAUSE_MIN, "the first attempt runs at its due time");
+        drain(&park);
+    }
+
     // ── retry_or_park with a file system ────────────────────────────────────
 
     use crate::filesystem::mark_store_busy_for_test;
