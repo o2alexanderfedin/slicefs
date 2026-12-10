@@ -11,6 +11,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use slicefs_cli::filesystem::SliceFsFilesystem;
@@ -19,6 +20,7 @@ use slicefs_cli::lease::LeaseSetup;
 use slicefs_cli::mount::{start, StartArgs, Started};
 use slicefs_cli::seed::run_seed;
 use slicefs_traits::metadata::MetadataStore;
+use storage_engine::{Clock, ManualClock};
 use tempfile::TempDir;
 
 /// The branch that the writer mount writes.
@@ -26,20 +28,48 @@ const BRANCH: &str = "m1";
 
 /// A seeded store (the writer mount makes the branch `m1` itself).
 fn seeded() -> (TempDir, PathBuf) {
-    let app = common::app(None);
+    seeded_on(&common::app(None))
+}
+
+/// [`seeded`] through `app` (an `App` on the clock of the test).
+fn seeded_on(app: &slicefs::App) -> (TempDir, PathBuf) {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    run_seed(app, &store, &src, None).unwrap();
     (dir, store)
+}
+
+/// The `App` of a test on the clock `clock`: every store that it opens waits
+/// on it. A test builds each `App` of its stores with the same clock.
+fn manual_app(clock: &Arc<ManualClock>) -> slicefs::App {
+    common::builder(slicefs::Config::default()).clock(Arc::clone(clock) as Arc<dyn Clock>).build().unwrap()
+}
+
+/// A real-time watchdog: the process aborts when the test has not dropped the
+/// returned sender after `limit`. A test on a [`ManualClock`] that waits on
+/// another thread has one, so a hang fails CI and does not block it.
+fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
+            std::process::abort();
+        }
+    });
+    tx
 }
 
 /// The writer mount: the branch `m1`, its journal in its own folder.
 fn writer(store: &Path, local: &Path) -> Started {
-    let app = common::app(None);
-    start(&app, store, &StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), ..StartArgs::default() }, None).expect("the writer mount starts")
+    writer_on(&common::app(None), store, local)
+}
+
+/// [`writer`] through `app`.
+fn writer_on(app: &slicefs::App, store: &Path, local: &Path) -> Started {
+    start(app, store, &StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), ..StartArgs::default() }, None).expect("the writer mount starts")
 }
 
 /// The arguments of the follower mount.
@@ -48,8 +78,12 @@ fn follower_args(secs: Option<u64>) -> StartArgs {
 }
 
 fn follower(store: &Path, secs: u64) -> Started {
-    let app = common::app(None);
-    start(&app, store, &follower_args(Some(secs)), None).expect("the follower mount starts")
+    follower_on(&common::app(None), store, secs)
+}
+
+/// [`follower`] through `app`.
+fn follower_on(app: &slicefs::App, store: &Path, secs: u64) -> Started {
+    start(app, store, &follower_args(Some(secs)), None).expect("the follower mount starts")
 }
 
 /// Create `name` in the root directory with `bytes`.
@@ -283,6 +317,30 @@ fn a_follower_sees_the_next_commit() {
     listed.sort();
     assert!(listed.contains(&"b".to_owned()) && listed.contains(&"a".to_owned()), "{listed:?}");
     assert!(matches!(handlers::handle_create(&f.fs, 1, "x", 0o100_644, 0o022, 501, 20, libc::O_RDWR), handlers::CreateResult::Error(e) if e == libc::EROFS));
+
+    f.stop();
+    w.stop();
+}
+
+/// The follower waits on the clock of its store: on a `ManualClock` with an
+/// interval of 2 s, a new commit shows when the test moves the clock by the
+/// interval, not after 2 s of real time.
+#[test]
+fn a_follower_polls_on_the_manual_clock() {
+    let _dog = watchdog("a_follower_polls_on_the_manual_clock", Duration::from_secs(60));
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
+    let (dir, store) = seeded_on(&app);
+    let w = writer_on(&app, &store, &dir.path().join("local-w"));
+    first_commit(&w);
+    let f = follower_on(&app, &store, 2);
+    assert!(!sees(&f.fs, "b"));
+
+    second_commit(&w);
+    clock.advance(Duration::from_millis(1900));
+    assert!(!sees(&f.fs, "b"), "no poll before the interval");
+    clock.advance_until(Duration::from_millis(100), Duration::from_secs(10), || sees(&f.fs, "b"));
+    assert_eq!(read_all(&f.fs, "b").as_deref(), Some(&b"new file"[..]));
 
     f.stop();
     w.stop();
