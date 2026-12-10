@@ -84,8 +84,10 @@ slicefs --json scrub <store>
 |---|---|
 | `<STORE>` | Path to the SliceFS block store directory |
 | `--json` | Output structured JSON instead of human-readable text |
-| `--branch <NAME>` | The branch of the live root (a global option; default: the host name) |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+The global option `--branch NAME` sets the branch of the live root. The other
+global options of `slicefs --help` also apply.
 
 Scrub takes no lock of the store. Thus you can run it on a mounted store. For
 each branch that has a writer (a lease), scrub prints this warning on stderr:

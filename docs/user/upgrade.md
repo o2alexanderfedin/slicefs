@@ -22,8 +22,8 @@ A store of a newer format is also refused:
 ## Feature flags
 
 A store of format 10 can also have feature flags. The `Feature flags` row of
-`slicefs stats` shows them. Each flag has a class, and the class tells what a
-release that does not know the flag does:
+`slicefs stats` shows them. Each flag has a class. The class tells what a release
+that does not know the flag does:
 
 | Class | What a release that does not know the flag does |
 |---|---|

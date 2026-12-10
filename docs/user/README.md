@@ -27,9 +27,9 @@ This page lists the pages of the user guide. It also tells you how to make a sto
 slicefs seed [OPTIONS] <STORE> <SOURCE_DIR>
 ```
 
-`seed` makes a new store and copies the files of `SOURCE_DIR` into it. It makes the first commit on the branch of this host (`--branch` names another). It prints nothing when it works. To make an empty store, give an empty directory as `SOURCE_DIR`.
+`seed` makes a new store and copies the files of `SOURCE_DIR` into it. It makes the first commit on the branch of this host (`--branch` names another). If it is successful, it prints nothing. To make an empty store, give an empty directory as `SOURCE_DIR`.
 
-- A store is made one time. `seed` into a store that is there is refused: `<store>: the store exists: sys/format is there. A store is made one time: use a new directory.`
+- A store is made one time. If the store is there, `seed` is refused: `<store>: the store exists: sys/format is there. A store is made one time: use a new directory.`
 - `--hash NAME` sets the hash of the object IDs: `blake3-256` (the default) or `sha256`.
 - `--chunk-profile MIN/AVG/MAX` sets the FastCDC chunk sizes (the sizes of the content-defined chunks) in KiB. Each value is a power of two, and `MAX` is at most 16384 (16 MiB). The default is `4/8/32`.
 - `--boundary-salt random|HEX` sets a salt for the cut points of the metadata trees: `random`, or 64 lowercase hex digits. The default is no salt.
@@ -46,10 +46,11 @@ The mount writes the branch of this host, or the branch of `--branch`. If the br
 
 The command stays in the foreground until the unmount. It does these steps:
 
-1. It makes the directory `MOUNTPOINT` if it is not there. A mount point that a mount uses now is refused: `mountpoint <path> is already in use: ...`.
-2. It checks the store. A store with no header is refused: `store not found at <store>: it has no header (the tag sys/format); make one with: slicefs seed`.
-3. It opens the branch and takes the writer lease of the branch (see [refs-overview.md](refs-overview.md#writer-leases)). If a crash left requests in the journal of the branch, the mount replays them and commits them.
-4. It prints `Workers: <n> (default)` (or `(set)`), an `Allocator:` line, and `SliceFS mounted at <mountpoint>`. On macOS, the last line also gives the backend and the FUSE-T version.
+1. It prints `Workers: <n> (default)` (or `(set)`) and an `Allocator:` line.
+2. It makes the directory `MOUNTPOINT` if it is not there. A mount point that a mount uses now is refused: `mountpoint <path> is already in use: ...`.
+3. It checks the store. A store with no header is refused: `store not found at <store>: it has no header (the tag sys/format); make one with: slicefs seed`.
+4. It opens the branch and takes the writer lease of the branch (see [refs-overview.md](refs-overview.md#writer-leases)). If a crash left requests in the journal of the branch, the mount replays them and commits them.
+5. It prints `SliceFS mounted at <mountpoint>`. On macOS, this line also gives the backend and the FUSE-T version.
 
 A SIGTERM, a SIGINT (Ctrl+C) or a SIGHUP to the mount process unmounts the mount cleanly. A clean unmount makes a last commit and gives the lease back. Then the command prints `SliceFS unmounted.` and stops.
 
@@ -85,7 +86,7 @@ The command does these steps:
 3. Then it tries a force unmount: on macOS `diskutil unmount force`, then `umount -f`; on Linux `fusermount3 -uz`, `fusermount -uz`, then `umount -l`. If one works, it prints `Force-unmounted <mountpoint>`.
 4. It waits until the mount process stops, at most 30 s. The mount process stops after its last commit and after it gives back the lease of its branch.
 
-Step 2 stops the programs that use the mount. Close them before you unmount, if you can.
+Step 2 stops the programs that use the mount. If possible, close them before you unmount.
 
 With `--store`, the command waits until no mount of this machine uses the store. This is the reliable form. Without `--store`, it waits for the `slicefs mount` processes whose command line has the mount point. A mount point that you gave in another form at the mount (for example a relative path) is not found.
 
@@ -122,7 +123,7 @@ Access           : read-write
 
 - `Logical bytes` and the ratios are for the files of that one branch. A branch that is not in the store gives `0 B`. `CAS bytes` (the bytes of the content-addressed store) is the size of all packs of the store.
 - `Mounted` is `yes` when a mount of this machine uses the store, or when a writer (of any machine) has the lease of the branch.
-- `Access` is `read-only` for a store that has a feature flag that this release does not know (see [upgrade.md](upgrade.md)).
+- `Access` is `read-only` for a store that has a `ro_compat` feature flag that this release does not know (see [upgrade.md](upgrade.md#feature-flags)).
 
 With `--json`, the command prints one object with the fields `logical_bytes`, `unique_content_bytes`, `physical_bytes`, `packs`, `file_dedup_ratio`, `overall_ratio`, `refcount_distribution`, `mounted`, `format`, `flags`, `chunk_profile` and `access`.
 
@@ -156,7 +157,7 @@ store disk usage: source 203556 bytes (3 packs), copy 203623 bytes (3 packs)
 
 ## S3 stores
 
-A store can be in an S3 bucket: give `s3://BUCKET/PREFIX` (or `s3://BUCKET`) in place of the store directory. The S3 store keeps the same objects and refs as a directory store.
+A store can be in an S3 bucket: give `s3://BUCKET/PREFIX` (or `s3://BUCKET`) in place of the store directory. An S3 store keeps the same objects and refs as a directory store.
 
 - The S3 code is in the cargo feature `s3`. The release binaries have it. A build without it refuses an S3 store: `s3:// stores need the s3 feature: build slicefs with --features s3`.
 - An S3 store needs `--local-dir DIR`, else the command stops: `an s3:// store needs --local-dir DIR: the write log and the temporary files of this machine are kept there`. The journals, the temporary files and the `ctl/` folder of a mount go into a folder of that store in `DIR`.
