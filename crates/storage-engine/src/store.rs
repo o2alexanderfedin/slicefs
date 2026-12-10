@@ -17,10 +17,28 @@ use storage::{
 /// The one key of the state of the collector.
 pub const GC_KEY: &str = "state";
 
+/// The real time that one condvar wait blocks, at most, on a clock that is not
+/// the system clock (see [`Clock::slice`]).
+pub const TICK: Duration = Duration::from_millis(5);
+
 /// Time that only goes up. Two processes never compare it.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Duration;
     fn sleep(&self, d: Duration);
+
+    /// The real time that one condvar wait may block while `left` of the time
+    /// of this clock is left. A wait on a condvar cannot wake when a test
+    /// moves a clock, so it waits one slice, then reads [`Clock::now`] again.
+    /// Give it the true `left` (the deadline minus `now`); if the wait has a
+    /// cap of its own, apply the cap to the result.
+    ///
+    /// The default is `left` or [`TICK`], whichever is less: a clock that a
+    /// test moves is read again each tick. A clock that runs on real time
+    /// (the system clock, or the clock of an embedder) overrides this to
+    /// return `left`, so that a wait stays one timed wait.
+    fn slice(&self, left: Duration) -> Duration {
+        left.min(TICK)
+    }
 }
 
 /// The clock of this process.
@@ -39,6 +57,12 @@ impl Clock for SystemClock {
 
     fn sleep(&self, d: Duration) {
         std::thread::sleep(d);
+    }
+
+    /// One timed wait for the whole time that is left: a wait on the system
+    /// clock does not wake to read the clock again.
+    fn slice(&self, left: Duration) -> Duration {
+        left
     }
 }
 
