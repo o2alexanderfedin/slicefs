@@ -1,0 +1,24 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "application",
+      "bom-ref": "path+file:///src/crates/slicefs-cli#0.1.0",
+      "name": "slicefs-cli",
+      "version": "0.1.0",
+      "components": [
+        { "type": "application", "bom-ref": "path+file:///src/crates/slicefs-cli#0.1.0 bin-target-0", "name": "slicefs", "version": "0.1.0" }
+      ]
+    }
+  },
+  "components": [
+    { "type": "library", "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#anyhow@1.0.100", "name": "anyhow", "version": "1.0.100", "purl": "pkg:cargo/anyhow@1.0.100" },
+    { "type": "library", "bom-ref": "path+file:///src/crates/chunk-store#0.1.0", "name": "chunk-store", "version": "0.1.0", "purl": "pkg:cargo/chunk-store@0.1.0?download_url=file://../chunk-store" },
+    { "type": "library", "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.180", "name": "libc", "version": "0.2.180", "purl": "pkg:cargo/libc@0.2.180" },
+    { "type": "library", "bom-ref": "path+file:///src/vendor/fuser#0.19.0", "name": "fuser", "version": "0.19.0", "purl": "pkg:cargo/fuser@0.19.0?download_url=file://../../vendor/fuser" },
+    { "type": "library", "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.230", "name": "serde_derive", "version": "1.0.230", "purl": "pkg:cargo/serde_derive@1.0.230" },
+    { "type": "library", "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#cc@1.2.58", "name": "cc", "version": "1.2.58", "purl": "pkg:cargo/cc@1.2.58" }
+  ]
+}
