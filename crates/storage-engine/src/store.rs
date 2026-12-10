@@ -119,6 +119,21 @@ impl Tuning {
         self.renew / 2
     }
 
+    /// The time between two renewals of a reader hold: 5 minutes, and at most
+    /// a third of `expire`, so that a short `expire` (a test) stays safe.
+    ///
+    /// A hold may renew slowly because nobody watches it. The watch of a
+    /// restarted machine (row 2, `renew + poll`) looks only at the lease of a
+    /// branch writer. The collector ends a hold only when its record does
+    /// not change for `expire`, or at once when the lock file of its owner
+    /// proves the owner dead. Each renewal is calls of the backend (on S3, paid
+    /// requests), so a slow period costs less. A writer lease may not renew
+    /// slowly: the takeover watch of a restarted machine (#313) needs
+    /// [`Tuning::renew_every`]. A clean close removes the hold record at once.
+    pub fn hold_renew_every(&self) -> Duration {
+        Duration::from_secs(5 * 60).min(self.expire / 3)
+    }
+
     /// The most bytes of an object that any store holds: 16 MiB. A bigger
     /// `max_object` is refused at the first put.
     pub const MAX_OBJECT_LIMIT: usize = 16 << 20;
@@ -491,4 +506,31 @@ pub(crate) fn key_of(name: &str) -> Result<String> {
         ));
     }
     Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Owner decision of 2026-12-09: a reader hold renews about every 5
+    /// minutes, and always at least three times inside `expire`, so a hold
+    /// that lives is never near the end of its `expire`.
+    #[test]
+    fn hold_renewal_is_slow_but_inside_expire() {
+        assert_eq!(Tuning::default().hold_renew_every(), Duration::from_secs(5 * 60));
+        for expire in [Duration::from_millis(1), Duration::from_millis(500), Duration::from_secs(3), Duration::from_secs(60), Duration::from_secs(15 * 60), Duration::from_secs(3600)] {
+            let t = Tuning { expire, ..Tuning::default() };
+            assert!(t.hold_renew_every() * 3 <= t.expire, "{expire:?}: {:?}", t.hold_renew_every());
+            assert!(t.hold_renew_every() <= Duration::from_secs(5 * 60), "{expire:?}");
+        }
+    }
+
+    /// A writer lease keeps its fast renewal: the takeover watch of a
+    /// restarted machine (#313) needs it.
+    #[test]
+    fn writer_renewal_is_unchanged() {
+        assert_eq!(Tuning::default().renew_every(), Duration::from_secs(15));
+        let t = Tuning { renew: Duration::from_millis(200), ..Tuning::default() };
+        assert_eq!(t.renew_every(), Duration::from_millis(100));
+    }
 }

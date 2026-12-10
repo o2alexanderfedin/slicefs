@@ -506,8 +506,11 @@ fn a_lost_hold_reads_as_io_not_corrupt() {
     let w = quick_writer(&store, &dir.path().join("local-w"));
     write_file(&w.fs, "big", &big_v1());
     commit(&w);
-    // The renew of this mount is far away: its holds are not renewed in the test.
-    let f = follower_with(&store, 60, times(Duration::from_secs(3600)), LeaseSetup::default());
+    // The renew of this mount is far away: its holds are not renewed in the
+    // test. A hold renews at most each third of `expire` (`hold_renew_every`),
+    // so this mount gets a long `expire`; the collector of the test has its own
+    // short `expire` (`collect_now`) and ends a hold that did not change.
+    let f = follower_with(&store, 60, common::short_lease(Duration::from_secs(3600), POLL, Duration::from_secs(3600)), LeaseSetup::default());
     // The handle reads nothing yet: the front of the follower keeps the pack
     // files that it read open (a deleted file that is open stays readable), so
     // a read through it would not meet the freed pack.

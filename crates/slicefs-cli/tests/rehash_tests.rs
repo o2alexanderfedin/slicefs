@@ -1731,7 +1731,9 @@ fn collect_now(store: &Path) -> storage_engine::Collected {
 /// moved (the refs are the refs of the start), and it never fails on a read.
 #[test]
 fn a_collector_round_during_the_copy_frees_nothing_that_the_run_reads() {
-    let app = common::app(None);
+    // A short `expire`: a hold renews each third of it (at most 5 minutes), and
+    // the round of the collector waits for one change of the hold record.
+    let app = common::app_with(common::short_lease(std::time::Duration::from_secs(1), std::time::Duration::from_millis(20), std::time::Duration::from_secs(3)));
     let dir = seeded_store();
     let store = dir.path().join("store");
     let dst = copy_path(&store);
