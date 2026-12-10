@@ -1,7 +1,6 @@
 # The composition root
 
-This page shows how SliceFS builds its services, as Phase 42.1 built them.
-The decision is in [ADR 0002](adr/0002-composition-root.md) (ADR: architecture
+This page shows how SliceFS builds its services. The decision is in [ADR 0002](adr/0002-composition-root.md) (ADR: architecture
 decision record). This page shows the result.
 
 One place builds the services. In the binary, that place is `main`. In a
@@ -49,7 +48,7 @@ module of the store backends. `slicefs_cli::backend` is the FUSE-T module.
 
 | `AppBuilder` method | The service | Default |
 |---|---|---|
-| `clock` | the clock of each store | `SystemClock` |
+| `clock` | the clock of each store, and so of each mount (see [clocks.md](clocks.md)) | `SystemClock` |
 | `tuning` | the sizes and the times of each store, and the lease times | `Tuning::default()` |
 | `backend` | a store backend; it replaces the backend of the same scheme | `DirBackend` for a directory |
 | `host_ids` | the base ids of this host | `HostIds::system()` |
@@ -65,7 +64,7 @@ A function takes only the traits that it uses. It does not take all of `App`.
 
 | Trait | Methods |
 |---|---|
-| `StoreOpener` | `open_store(at, mode)`: the one function that builds an engine `Store` |
+| `StoreOpener` | `open_store(at, mode)`: the one function that builds an engine `Store`; `knows_flag(name)`: a header flag that this program knows (default: none; a test sets one with the hidden `AppBuilder::known_flag`) |
 | `HostPlaces` | `branch`, `journal_dir`, `ctl_dir`, `host_ids` |
 | `Hashers` | `hasher_by_name`, `hasher_by_tag` |
 | `MountServices` | No methods. The three traits, and `Clone + Send + Sync + 'static`. |
@@ -189,11 +188,12 @@ each rule:
   parses the flags, the variables and the file. `App` owns the services. The
   factory builds the stores.
 - **O (open for extension).** A new backend is a new `impl Backend` that you
-  give to `AppBuilder::backend`. A new clock is a new `impl Clock`. A new
+  give to `AppBuilder::backend`. A new clock is a new `impl Clock` (see
+  [clocks.md](clocks.md)). A new
   hasher goes to `AppBuilder::hasher`. You do not change `App` or a command.
 - **L (substitution).** `DirBackend` passes the conformance suite of the
   storage layer (`crates/slicefs/tests/backend_conformance.rs`). The system
-  clock and the virtual clock pass one clock contract
+  clock and a virtual clock pass one clock contract
   (`crates/slicefs/tests/clock_contract.rs`).
 - **I (small interfaces).** A function takes the traits that it uses
   (`StoreOpener`, `HostPlaces`, `Hashers`). The mount takes `MountServices`.
