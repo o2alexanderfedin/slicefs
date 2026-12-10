@@ -44,6 +44,13 @@ self_test() {
       DRY_RUN_OUT="$d/out" DRY_RUN_POLL_S=0 DRY_RUN_WAIT_MIN="${DRY_RUN_WAIT_MIN:-1}" FIND_POLL_S=0 FIND_WAIT_S=1 \
       "$BASH" "$self" "$@"
   }
+  dr_resume() { # CASEDIR RUN_ID: like dr, but attach to a run and keep the dispatched marker
+    local d="$1" id="$2"
+    : > "$d/log"; : > "$d/dispatched"
+    env GH="$tmp/gh" GIT="$tmp/git" STUB_DIR="$d" STUB_LOG="$d/log" REPO=selftest/selftest \
+      DRY_RUN_OUT="$d/out" DRY_RUN_POLL_S=0 DRY_RUN_WAIT_MIN=1 FIND_POLL_S=0 FIND_WAIT_S=1 RETRY_S=0 \
+      "$BASH" "$self" feature/x --resume "$id"
+  }
   echo "dry-run.sh self-test"
   local d
   d=$(mkcase good)
@@ -70,6 +77,24 @@ self_test() {
   st_run "a bad version is refused before any gh call" 1 dr "$d" feature/x --version 1.2
   [ ! -s "$d/log" ] && { ST_COUNT=$((ST_COUNT + 1)); echo "  ok: no tool call"; } || { ST_COUNT=$((ST_COUNT + 1)); st_fail "tool call before the refusal"; }
 
+  d=$(mkcase transient)
+  echo 2 > "$d/fail-view"
+  RETRY_S=0 st_run "two transient gh failures while waiting" 0 dr "$d" feature/x
+  st_has "still the ok line" "DRYRUN ok run=2"
+  d=$(mkcase transient-many)
+  echo 99 > "$d/fail-view"
+  RETRY_S=0 st_run "gh keeps failing" 1 dr "$d" feature/x
+  st_has "says so" "DRYRUN FAILED"
+  d=$(mkcase resume)
+  echo "$sha" > "$d/local-head"
+  cp "$d/release-list.before" "$d/out/releases.before.txt"; : > "$d/out/releases.before.txt"
+  : > "$d/out/api-releases.before.txt"; cp "$d/tags.before" "$d/out/tags.before.txt"
+  : > "$d/dispatched"
+  st_run "resume attaches to a run, no dispatch" 0 dr_resume "$d" 2
+  st_has "ok line for run 2" "DRYRUN ok run=2 sha=$sha conclusion=success"
+  if ! grep -q '^gh workflow run' "$d/log"; then ST_COUNT=$((ST_COUNT + 1)); echo "  ok: resume does not dispatch"; else ST_COUNT=$((ST_COUNT + 1)); st_fail "resume dispatched"; fi
+  d=$(mkcase resume-nobefore)
+  st_run "resume with no before files" 1 dr_resume "$d" 2
   d=$(mkcase draft)
   printf '77\tv9.9.9\ttrue\n' > "$d/api-releases.after"
   st_run "a draft appears" 1 dr "$d" feature/x
