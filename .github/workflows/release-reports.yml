@@ -2,6 +2,9 @@ name: Release reports
 
 # Called by the job reports of release.yml with the three inputs of the plan job (plan 50-04).
 # It uploads the artifacts report-sbom and report-safety. No job here has a write permission.
+# - sbom (every run): slicefs-<version>.cdx.json, the CycloneDX SBOM of the binary slicefs
+#   with the features of the release binaries (scripts/release/features.txt), made and
+#   checked against cargo tree by scripts/release/sbom.sh.
 # - safety-report (full runs only: a manual run or a release; safety.yml ran in the same
 #   run): SAFETY-REPORT.md and safety-reports-<version>.tar.gz from the logs of the
 #   safety jobs (artifacts safety-*), made by scripts/release/safety-report.sh.
@@ -25,6 +28,31 @@ permissions:
   contents: read
 
 jobs:
+  sbom:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore cargo-cyclonedx
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-cyclonedx
+          key: cargo-cyclonedx-0.5.10-${{ runner.os }}-${{ runner.arch }}
+      - name: Install cargo-cyclonedx
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-cyclonedx --version 0.5.10
+      - name: The SBOM of the shipped binary
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash scripts/release/sbom.sh make "$VERSION" "$RUNNER_TEMP/report-sbom"
+      - name: Keep the SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-sbom
+          path: ${{ runner.temp }}/report-sbom/slicefs-${{ inputs.version }}.cdx.json
+          if-no-files-found: error
+
   safety-report:
     if: inputs.full == 'true'
     runs-on: ubuntu-24.04

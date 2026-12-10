@@ -7,3 +7,4 @@ fuser v0.19.0 (/src/vendor/fuser)
 libc v0.2.180 (*)
 serde_derive v1.0.230 (proc-macro)
 cc v1.2.58
+tracing-core v0.1.36
