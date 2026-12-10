@@ -30,7 +30,7 @@ created: "2026-12-09"
 
 - **After every task commit:** the test target of the task (the `<automated>` lines of the plan), and for a test-only change the mutation check of that file (the test must fail with the clock on `SystemClock` or the event removed)
 - **After every plan wave:** `cargo test -p storage-engine -p slicefs -p chunk-store` and the `slicefs-cli` test files of the wave; `bash scripts/storage-inventory.sh --gate`
-- **Before `/gsd-verify-work`:** CI green (`gh pr checks N` exits 0) for every plan PR; `crash.yml` both modes 50 rounds green on the PR head for 45-01, 45-03, 45-04, 45-05; `crash.yml` on `develop` after 45-03 and 45-04 both merged; loom `MODEL ok` for 45-04, 45-05, 45-08; `scripts/time-inventory.sh --gate` green in CI (45-10)
+- **Before `/gsd-verify-work`:** CI green (`gh pr checks N` exits 0) for every plan PR; `crash.yml` both modes 50 rounds green on the PR head for 45-01, 45-03, 45-04, 45-05, 45-08, 45-11; `crash.yml` on `develop` after 45-03, 45-04 and 45-11 merged (orchestrator, before 45-05 merges) and again at phase close (45-10 Task 3); loom `MODEL ok` for 45-04, 45-05, 45-08; `scripts/time-inventory.sh --gate` green in CI (45-10)
 - **Repeat runs:** each converted lease, collector, follower and request test passes 200 runs in a row (45-03, 45-06, 45-07); the storage-s3 spike test passes 200 runs with no spurious timeout (45-02)
 - **Max feedback latency:** 120 seconds
 
@@ -46,9 +46,10 @@ created: "2026-12-09"
 | VT-01 | the clock of App is the clock of its stores | integration | `cargo test -p slicefs --test clock_contract the_app_clock_is_the_clock_of_its_stores` | ❌ W0 (45-01) | ⬜ pending |
 | VT-01 | renew threads on the store clock; a live mount keeps its lease on a ManualClock | integration | `cargo test -p slicefs-cli --test lease_tests a_live_mount_keeps_its_lease` | file yes, conversion W0 (45-03) | ⬜ pending |
 | VT-01 | collector and follower threads run on the manual clock | integration | `cargo test -p slicefs-cli --test collector_tests a_collector_thread_runs_on_the_manual_clock`; `--test follow_tests a_follower_polls_on_the_manual_clock` | ❌ W0 (45-03) | ⬜ pending |
-| VT-01 | upload slot wait and `keep_alive` on the store clock | integration | `cargo test -p storage-engine --test seal --test build` | file yes, cases W0 (45-03) | ⬜ pending |
+| VT-01 | upload slot wait and `keep_alive` on the store clock | integration | `cargo test -p storage-engine --test seal` and `cargo test -p storage-engine --test build` | file yes, cases W0 (45-11) | ⬜ pending |
 | VT-01 | a parked busy write gives up at the busy limit of the mount clock | integration | `cargo test -p slicefs-cli --test store_busy_tests a_parked_write_gives_up_on_the_manual_clock` | ❌ W0 (45-04, after #411) | ⬜ pending |
 | VT-01 | request deadline carries its clock | unit | `cargo test -p slicefs --lib request::` | file yes, cases W0 (45-04) | ⬜ pending |
+| VT-01 | a request on a ManualClock file system ends at its deadline (tracer) | unit | `cargo test -p slicefs --lib fuse_callbacks::` | file yes, case W0 (45-04, after #411) | ⬜ pending |
 | VT-01 | commit timer commits on the manual clock | integration | `cargo test -p slicefs-cli --test mount_clock_tests a_commit_timer_commits_on_the_manual_clock` | ❌ W0 (45-04) | ⬜ pending |
 | VT-01 | pool, retry park, request deadline and gate models still pass | loom | `MODEL_CRATES=slicefs scripts/safety/model.sh` | yes | ⬜ pending |
 | VT-01 | an idle dirty file is saved when the manual clock passes the idle time | integration | `cargo test -p slicefs-cli --test mount_clock_tests an_idle_file_is_saved_on_the_manual_clock` | ❌ W0 (45-05) | ⬜ pending |
@@ -64,7 +65,7 @@ created: "2026-12-09"
 | VT-03 | store-busy, lock-free I/O, pool and ctime tests off real waits | integration | `cargo test -p slicefs-cli --test store_busy_tests --test lock_free_io --test pool_tests --test coverage_boost_tests` | files yes, conversion W0 (45-07) | ⬜ pending |
 | VT-03 | flusher tests and in-src tests on the manual clock; reasons on the rest | integration + unit | `cargo test -p slicefs-cli --test flusher_tests`; `cargo test -p slicefs --lib` | files yes, conversion W0 (45-08) | ⬜ pending |
 | VT-03 | remaining storage-engine and slicefs-cli test waits: manual clock or a reason | integration | `cargo test -p storage-engine --test takeover --test stop`; `cargo test -p slicefs-cli --test mount_roots_tests` | files yes, conversion W0 (45-09) | ⬜ pending |
-| VT-03 | every real sleep in a test of the converted crates has a `// real time:` reason | script gate | `bash scripts/time-inventory.sh --gate` (test rule) | ❌ W0 (45-10) | ⬜ pending |
+| VT-03 | every real sleep in a test of the converted crates is an event poll (`// real time: event poll: ..` in a loop) or a fixed wait that names an open issue or a listed exception (`// real time: fixed wait (#N or other-process, real-latency, watchdog): ..`) | script gate | `bash scripts/time-inventory.sh --gate` (test rule) | ❌ W0 (45-10) | ⬜ pending |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -75,7 +76,8 @@ created: "2026-12-09"
 - [ ] `crates/storage-engine/tests/manual_clock.rs` and the `stop::tests` case (45-01), red before the clock wait
 - [ ] the split `crates/slicefs/tests/clock_contract.rs` (45-01)
 - [ ] `a_busy_server_waits_on_paused_time`, `a_busy_swap_waits_on_paused_time`, `crates/storage-s3/tests/clock_adapter.rs` (45-02)
-- [ ] the red tests of 45-03 (lease tracer, collector, follower, slot wait, `keep_alive`, `on_wait` throttle)
+- [ ] the red tests of 45-03 (lease tracer, collector, follower, `on_wait` throttle)
+- [ ] the red tests of 45-11 (slot wait, `keep_alive`)
 - [ ] `crates/slicefs-cli/tests/mount_clock_tests.rs` (45-04, extended by 45-05) and `a_parked_write_gives_up_on_the_manual_clock` (45-04)
 - [ ] `scripts/time-inventory.sh` with its self-test fixtures (45-10)
 - [ ] for each test-only conversion (45-06, 45-07, 45-08, 45-09): a mutation check per file, recorded in the SUMMARY

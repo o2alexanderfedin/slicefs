@@ -298,7 +298,7 @@ Plans:
   3. The `storage-s3` tests use `tokio::time::pause()` and `advance()`. No real sleep stays in them.
   4. The tests of the #390 table run on the manual clock in process through `App`. A test stays on real time only when real processes, signals or a FUSE mount are its point, and then it waits for an event, not for a fixed time.
 
-**Plans**: 10 plans
+**Plans**: 11 plans
 
 Plans:
 **Wave 1**
@@ -306,20 +306,21 @@ Plans:
 - [ ] 45-02-PLAN.md — `storage-s3`: spike (stop rule), async backoff on paused tokio time, stub tests on paused time, tokio `Clock` adapter (wave 1)
 
 **Wave 2** *(blocked on Wave 1 completion; every 45 PR merges after #411)*
-- [ ] 45-03-PLAN.md — lease renew, collector and follower threads, upload slot wait and `keep_alive` on the store clock; `a_live_mount_keeps_its_lease` on the manual clock (wave 2)
+- [ ] 45-03-PLAN.md — lease renew, collector and follower threads on the store clock; `a_live_mount_keeps_its_lease` on the manual clock (wave 2)
 - [ ] 45-04-PLAN.md — after #411 merges: request `Deadline` with its clock, busy retry and retry park, pool watchdog, commit timer and FUSE-T watcher on the mount clock (wave 2)
+- [ ] 45-11-PLAN.md — engine upload slot wait and `keep_alive` on the store clock; `seal.rs` off fixed real waits (wave 2)
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 45-05-PLAN.md — flusher clock and wait, throttle, step wait (`SyncWait::wait_on`), time lines on the clock of the file system (wave 3)
 - [ ] 45-06-PLAN.md — lease, collector, follower and ctl spool tests on one manual clock per test (wave 3)
-- [ ] 45-09-PLAN.md — remaining `storage-engine` and `slicefs-cli` test waits: manual clock or a `// real time:` reason (wave 3)
+- [ ] 45-09-PLAN.md — remaining `storage-engine` and `slicefs-cli` test waits: manual clock, event poll, or a fixed wait that names an issue or a listed exception (wave 3)
 
 **Wave 4** *(blocked on Wave 3 completion)*
 - [ ] 45-07-PLAN.md — store-busy, lock-free I/O, pool and ctime tests off real waits (wave 4)
 - [ ] 45-08-PLAN.md — in-src tests and flusher tests on the manual clock; the flusher clock test hook removed (wave 4)
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 45-10-PLAN.md — `scripts/time-inventory.sh` gate in `ci.yml`; clock section of the composition-root ADR; #390 evidence (wave 5)
+- [ ] 45-10-PLAN.md — `scripts/time-inventory.sh` gate in `ci.yml` (event poll vs fixed wait in tests); phase-close crash.yml run on `develop`; clock section of the composition-root ADR; #390 evidence (wave 5)
 
 ### Phase 46: In-process crash suite and stable timing tests
 
@@ -419,7 +420,7 @@ Plans:
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 44. Engine correctness | 0/TBD | Not started | - |
-| 45. Virtual time in tests | 0/TBD | Not started | - |
+| 45. Virtual time in tests | 0/11 | Not started | - |
 | 46. In-process crash suite and stable timing tests | 0/TBD | Not started | - |
 | 47. GC policy, index memory and sharding note | 0/TBD | Not started | - |
 | 48. Remote store layout: packs and snapshot metadata | 0/TBD | Not started | - |

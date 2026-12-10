@@ -464,15 +464,22 @@ Phase 44 follow-ups on `develop`: `fuse_callbacks.rs:1266` (50 ms real pause) an
 | A6 | `ManualClock` can ship ungated (std only) as `storage_engine::ManualClock`; `conformance` is a dev-feature (`storage-engine/Cargo.toml` `conformance = []`) used in dev-dependencies by `slicefs`, `metadata`, `slicefs-cli` | Standard Stack | If an embedder cannot enable `conformance`, an ungated type is needed; if the owner prefers the feature gate, move it |
 | A7 | The 7 `thread::sleep` and 27 `Instant::now` counts are exact within a few lines: the script cuts at the first `#[cfg(test)]`/`#[cfg(all(test` module that follows an attribute; files with test items before the module, or `#[cfg(test)]` functions, are not cut separately | Section 1 | A few misclassified lines; the gate script (plan 45-05) computes the exact list with its own `--self-test` |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
 1. **Does "in `src`" include `#[cfg(test)]` modules inside `src`?** What we know: criterion 1 and #390 say "in `slicefs` or `storage-engine` outside `SystemClock`"; 47 + 2 hits are in in-`src` unit tests. What's unclear: whether the gate covers them. Recommendation: the gate covers production code only (like `storage-inventory.sh`'s `prod` kind); in-`src` tests with real waits are converted in 45-05 where cheap (the 50 ms and 200 ms Phase 44 tests) and each remaining one gets a one-line reason. Ask the owner to confirm.
+   RESOLVED: CONTEXT "[Scope of \"in src\"]": in-`src` `#[cfg(test)]` modules count as tests and move to the virtual clock in the last conversion wave (plan 45-08); the test rule of the gate covers them (plan 45-10).
 2. **Add wall time to `Clock`?** What we know: 7 `SystemTime::now` sites; `coverage_boost_tests` sleep 2 ms for ctime ordering; `Clock::now` says processes never compare it. Recommendation: no, list wall time as one exception group "wall clock for file times and ref ids" (criterion 1 names only `thread::sleep` and `Instant::now`) and use `oplog::Clock::freeze_at` in tests.
+   RESOLVED: CONTEXT "[Wall time]": `Clock` gets no wall-clock read; wall-clock reads are one listed exception group of the time inventory (plan 45-10); the ctime tests use `oplog::Clock::freeze_at` (plan 45-07).
 3. **Contract of `ManualClock::sleep` versus `clock_contract.rs`.** The shared test requires `sleep(d)` to move `now` by at least `d` when called alone; a blocking manual clock fails that from one thread. Recommendation: split the contract (monotonic `now` for all; "sleep advances" for self-driving clocks) and add a manual-clock contract with a driver thread.
+   RESOLVED: CONTEXT "Claude's Discretion" (the exact `Clock` API additions): plan 45-01 splits the contract into `contract_all` and `contract_self_driving` and adds the manual-clock tests with a driver thread.
 4. **Scope of VT-01 for waits outside the two crates** (`metadata` WAL timer `periodic.rs:53`, `scrub_walk.rs:309`, `rehash/mod.rs:194`, `storage/journal.rs:130`, chunk-store lock timing). Recommendation: out of Phase 45; list them in the gate allow-list with the reason "outside VT-01 crates" and open one issue. `chunk-store/src/sync.rs` `SyncWait` is in because `wait_step` needs it.
+   RESOLVED: CONTEXT "[Crate scope]": waits in `metadata` and `storage` (and the `chunk-store` lock timing) stay, as listed exceptions of the inventory (plan 45-10); `chunk-store` `SyncWait::wait_timeout` is in scope (plan 45-05).
 5. **Tokio adapter and the VT-02 wording.** The roadmap does not name the adapter; the #390 comment does. Recommendation: include it as the last task of 45-02, with its own test; if the spike fails, ask the owner to accept Option B for the backoff.
+   RESOLVED: CONTEXT "[Tokio adapter]" (the adapter is in scope, the last task of 45-02) and "[storage-s3 spike]" (if the spike fails, stop and report; no Option B and no change of the VT-02 wording without the owner).
 6. **Where does `ManualClock` live and what is its public path?** Recommendation: `storage_engine::ManualClock`, re-exported from `slicefs` so an embedder needs one dependency; confirm with the owner.
+   RESOLVED: CONTEXT "[ManualClock home]": `storage_engine::ManualClock`, re-exported from `slicefs`; `App::clock()` becomes public (plan 45-01).
 7. **PR #411 timing.** If #411 is not merged when 45-04 starts, 45-04 must include `retry.rs`; otherwise a later rebase adds a second `now()` seam.
+   RESOLVED: CONTEXT phase boundary ("Precondition: PR #411 (44-04, `retry.rs`) is merged before any 45 PR merges"): plan 45-04 starts after #411 merges and converts `retry.rs` itself.
 
 ## Environment Availability
 
