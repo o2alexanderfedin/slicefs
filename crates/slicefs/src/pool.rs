@@ -19,7 +19,7 @@ use std::time::Duration;
 use chunk_store::sync::raw::atomic::{AtomicU64, AtomicUsize, Ordering};
 use chunk_store::sync::raw::thread::JoinHandle;
 use chunk_store::sync::raw::{Condvar, Mutex, MutexGuard, PoisonError};
-use storage_engine::{Clock, SystemClock};
+use storage_engine::{Clock, SliceScope, SystemClock};
 
 /// The most workers by default on Linux (owner answer, 2026-11-23).
 /// CAP_MIB was measured with 4 writers, and each busy worker adds memory.
@@ -439,6 +439,7 @@ impl Pool {
         let mut watch = Watch::new(t, st, start);
         let mut last_warn = start;
         let mut q = s.lock();
+        let scope = SliceScope::new(&*s.clock);
         while !(q.jobs.is_empty() || (q.jobs.len() < s.slots && q.bytes.saturating_add(weight) <= s.max_bytes)) {
             let (verdict, now) = watch.check_now(&*s.clock, &s.progress, self.submit_wait);
             if verdict == Verdict::Abort {
@@ -452,8 +453,9 @@ impl Pool {
                 eprintln!("[pool] WARNING: the request queue is full for {} s", now.saturating_sub(start).as_secs());
                 last_warn = now;
             }
-            q = s.not_full.wait_timeout(q, s.clock.slice(watch.left(now, self.submit_wait)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
+            q = s.not_full.wait_timeout(q, scope.slice(watch.left(now, self.submit_wait)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
         }
+        drop(scope);
         q.jobs.push_back(Queued { job, weight, submitted: start });
         q.bytes += weight;
         let n = q.jobs.len();
@@ -488,13 +490,15 @@ impl Pool {
         let mut q = s.lock();
         q.closed = true;
         s.not_empty.notify_all();
+        let scope = SliceScope::new(&*s.clock);
         while q.exited < n {
             let (verdict, now) = watch.check_now(&*s.clock, &s.progress, limit);
             if verdict == Verdict::Abort {
                 return Err(n - q.exited);
             }
-            q = s.done.wait_timeout(q, s.clock.slice(watch.left(now, limit)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
+            q = s.done.wait_timeout(q, scope.slice(watch.left(now, limit)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
         }
+        drop(scope);
         Ok(())
     }
 

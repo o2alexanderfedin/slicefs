@@ -40,7 +40,7 @@
 //! It uses std locks and no feature gate, so a program that embeds SliceFS
 //! can use it in its own tests.
 
-use crate::store::{Clock, LoopTrack, TICK};
+use crate::store::{Clock, InScope, LoopTrack, TICK};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -496,7 +496,7 @@ impl Clock for ManualClock {
 
     /// At most one [`TICK`]. It also records that the calling thread waits for
     /// `left` after the time that its last `now()` read.
-    fn slice(&self, left: Duration) -> Duration {
+    fn slice_in(&self, left: Duration, _: InScope) -> Duration {
         let id = std::thread::current().id();
         let mut st = self.check(self.lock());
         let base = st.seen.get(&id).copied().unwrap_or(st.now);
@@ -510,13 +510,13 @@ impl Clock for ManualClock {
 
     /// The slices of the calling thread count, from now on, until the scope
     /// ends; real time does not end them.
-    fn wait_starts(&self) {
+    fn wait_starts(&self, _: InScope) {
         *self.lock().scopes.entry(std::thread::current().id()).or_insert(0) += 1;
     }
 
     /// At the end of the last open scope, the slice record of the calling
     /// thread ends: the thread does not wait now.
-    fn wait_ends(&self) {
+    fn wait_ends(&self, _: InScope) {
         let id = std::thread::current().id();
         let mut st = self.lock();
         let open = st.scopes.get_mut(&id).map(|n| {
@@ -615,8 +615,9 @@ mod tests {
     #[test]
     fn a_slice_is_at_most_one_tick() {
         let c = ManualClock::new();
-        assert_eq!(c.slice(Duration::from_millis(10)), TICK);
-        assert_eq!(c.slice(Duration::from_millis(1)), Duration::from_millis(1));
+        let scope = crate::SliceScope::new(c.as_ref());
+        assert_eq!(scope.slice(Duration::from_millis(10)), TICK);
+        assert_eq!(scope.slice(Duration::from_millis(1)), Duration::from_millis(1));
     }
 
     #[test]
@@ -625,10 +626,13 @@ mod tests {
         c.advance(Duration::from_millis(100));
         assert_eq!(c.next_deadline(), None);
         let at = c.now();
-        c.slice(Duration::from_millis(300));
+        let scope = crate::SliceScope::new(c.as_ref());
+        scope.slice(Duration::from_millis(300));
         assert_eq!(c.next_deadline(), Some(at + Duration::from_millis(300)));
-        c.advance(Duration::from_millis(300));
+        // The thread that waits is this thread: move the time with no settle.
+        c.lock().now = at + Duration::from_millis(300);
         assert_eq!(c.next_deadline(), None, "a deadline that has passed is not next");
+        drop(scope);
     }
 
     /// Make the slice record of the calling thread look as if the OS ran the
@@ -646,7 +650,7 @@ mod tests {
         let scope = crate::SliceScope::new(c.as_ref());
         let now = c.now();
         let deadline = now + Duration::from_secs(1);
-        c.slice(deadline - now);
+        scope.slice(deadline - now);
         backdate(&c, TICK * 20);
         assert_eq!(c.next_deadline(), Some(deadline), "a late thread still waits");
         let mut st = c.lock();

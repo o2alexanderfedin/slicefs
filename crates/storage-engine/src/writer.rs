@@ -20,7 +20,7 @@ use crate::liveness::{Alive, Verdict, judge};
 use crate::pack::{self, ENTRY, Loc, TAIL};
 use crate::reader::{Places, Reader, read_located};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
-use crate::store::{Store, Tuning, key_of};
+use crate::store::{SliceScope, Store, Tuning, key_of};
 use object_core::ObjectId;
 use object_core::hash::ObjectHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -889,6 +889,9 @@ impl Writer {
         // The end of the wait for a slot, on the store clock: a put does not
         // wait for more than `slot_wait` in all.
         let mut deadline: Option<Duration> = None;
+        // The wait for a slot, from its first turn to its end (see
+        // `SliceScope`); `wait_slot` ends it before an upload.
+        let mut waiting: Option<SliceScope<'_>> = None;
         loop {
             let mut open = lock(&self.open);
             // Another thread can have put it.
@@ -904,7 +907,7 @@ impl Writer {
                 let mut fl = lock(&self.flight);
                 if fl.packs.len() >= t.seals_in_flight.max(1) {
                     drop(open);
-                    // One read of the clock for each turn: `slice` counts
+                    // One read of the clock for each turn: the slice counts
                     // from it.
                     let now = self.store.clock.now();
                     let end = *deadline.get_or_insert_with(|| now.saturating_add(t.slot_wait));
@@ -912,11 +915,13 @@ impl Writer {
                     if left.is_zero() {
                         return Err(Error::Busy(t.slot_wait));
                     }
-                    self.wait_slot(fl, Some(left))?;
+                    self.wait_slot(fl, Some((&mut waiting, left)))?;
                     continue;
                 }
                 job = Some(self.detach(&mut open, &mut fl));
             }
+            // A slot is free, or the pack is not full: the wait has ended.
+            drop(waiting.take());
             let loc = Loc {
                 pack: 0,
                 off: open.data.len() as u32,
@@ -968,19 +973,32 @@ impl Writer {
     /// All slots are taken. Uploads again a pack that failed, or waits until
     /// an upload ends. The caller tests the slots again after it.
     ///
-    /// `left` is the time on the store clock that the caller still waits
-    /// (`None`: until an upload ends). With a limit, this waits one slice of
-    /// the clock (see [`crate::Clock::slice`]) and returns: the caller reads
-    /// the clock again and gives `Busy` when its time has passed. The end of a
-    /// slice is not the end of the wait.
-    fn wait_slot(&self, mut fl: MutexGuard<'_, Flight>, left: Option<Duration>) -> Result<()> {
+    /// `limit` has the scope of the wait of the caller and the time on the
+    /// store clock that the caller still waits (`None`: until an upload
+    /// ends). With a limit, this waits one slice of the clock (see
+    /// [`SliceScope::slice`]) and returns: the caller reads the clock again
+    /// and gives `Busy` when its time has passed. The end of a slice is not
+    /// the end of the wait, so the scope stays with the caller. It starts the
+    /// scope at the first slice, and ends it before an upload: an upload is
+    /// work, and a clock that a test moves must not wait for it.
+    fn wait_slot<'s>(
+        &'s self,
+        mut fl: MutexGuard<'_, Flight>,
+        limit: Option<(&mut Option<SliceScope<'s>>, Duration)>,
+    ) -> Result<()> {
         if let Some(job) = Self::claim(&mut fl, |_| true) {
             drop(fl);
+            if let Some((scope, _)) = limit {
+                drop(scope.take());
+            }
             return self.upload(job);
         }
-        match left {
+        match limit {
             None => drop(self.slot.wait(fl).unwrap_or_else(|e| e.into_inner())),
-            Some(d) => drop(self.slot.wait_timeout(fl, self.store.clock.slice(d)).unwrap_or_else(|e| e.into_inner())),
+            Some((scope, d)) => {
+                let scope = scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock));
+                drop(self.slot.wait_timeout(fl, scope.slice(d)).unwrap_or_else(|e| e.into_inner()));
+            }
         }
         Ok(())
     }

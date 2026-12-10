@@ -53,7 +53,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use storage_engine::{Clock, LoopTrack};
+use storage_engine::{Clock, LoopTrack, SliceScope};
 
 use chunk_store::sync::raw::atomic::{AtomicUsize, Ordering};
 use chunk_store::sync::raw::thread::JoinHandle;
@@ -265,6 +265,7 @@ impl RetryPark {
         deadline: Option<&Deadline>,
     ) -> Result<MutexGuard<'a, State>, MutexGuard<'a, State>> {
         let s = &*self.shared;
+        let scope = SliceScope::new(&*s.clock);
         loop {
             if st.closed {
                 return Err(st);
@@ -283,7 +284,7 @@ impl RetryPark {
             let left = deadline.map_or(WAIT_SLICE, |d| d.time().saturating_sub(now));
             #[cfg(test)]
             s.space_waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            st = s.space.wait_timeout(st, s.clock.slice(left).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
+            st = s.space.wait_timeout(st, scope.slice(left).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 
@@ -374,13 +375,15 @@ impl RetryPark {
         s.has_work();
         s.wake.notify_all();
         s.space.notify_all();
+        let scope = SliceScope::new(&*s.clock);
         while !st.exited {
             let (verdict, at) = watch.check_now(&*s.clock, &s.progress, limit);
             if verdict == Verdict::Abort {
                 return Err(st.queues.values().map(VecDeque::len).sum());
             }
-            st = s.ended.wait_timeout(st, s.clock.slice(watch.left(at, limit)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
+            st = s.ended.wait_timeout(st, scope.slice(watch.left(at, limit)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
         }
+        drop(scope);
         drop(st);
         // The thread is at its end, so the join returns at once.
         if let Some(h) = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
@@ -538,7 +541,10 @@ fn retry_loop(s: &Shared, started: std::sync::mpsc::Sender<()>) {
                 if let Some(t) = &track {
                     t.waits(Some(at.saturating_add(left)));
                 }
-                s.wake.wait_timeout(st, s.clock.slice(left).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0
+                // A scope for this turn only: the track holds the clock
+                // between the turns, and an attempt is not a wait.
+                let scope = SliceScope::new(&*s.clock);
+                s.wake.wait_timeout(st, scope.slice(left).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0
             }
             _ => {
                 if let Some(t) = &track {

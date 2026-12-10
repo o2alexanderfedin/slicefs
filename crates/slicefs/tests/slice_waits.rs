@@ -10,7 +10,7 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use slicefs::stop::StopSignal;
-use slicefs::{Clock, LoopTrack, ManualClock};
+use slicefs::{Clock, InScope, LoopTrack, ManualClock};
 
 /// The real time that a test waits for an event that must happen.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -54,20 +54,20 @@ impl Clock for Spy {
         self.clock.sleep(d);
     }
 
-    fn slice(&self, left: Duration) -> Duration {
-        let got = self.clock.slice(left);
+    fn slice_in(&self, left: Duration, s: InScope) -> Duration {
+        let got = self.clock.slice_in(left, s);
         // Mark only after the clock has the record of the wait: a test that
         // sees the mark moves the clock at once.
         self.sliced.lock().unwrap().insert(std::thread::current().id());
         got
     }
 
-    fn wait_starts(&self) {
-        self.clock.wait_starts();
+    fn wait_starts(&self, s: InScope) {
+        self.clock.wait_starts(s);
     }
 
-    fn wait_ends(&self) {
-        self.clock.wait_ends();
+    fn wait_ends(&self, s: InScope) {
+        self.clock.wait_ends(s);
     }
 
     fn track(&self, name: &str) -> Option<Box<dyn LoopTrack>> {
