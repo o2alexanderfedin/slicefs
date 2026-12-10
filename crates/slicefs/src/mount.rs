@@ -1082,7 +1082,8 @@ pub fn start<A: MountServices>(
     });
 
     // Commit metadata periodically, so a crash does not lose everything since mount (#18).
-    let commit_shutdown = crate::stop::StopSignal::new();
+    // On the clock of the mount: a clock that a test moves wakes the timer.
+    let commit_shutdown = crate::stop::StopSignal::with_clock(fs.clock());
     let commit_timer = (mount_writable && args.commit_interval_secs > 0).then(|| {
         crate::commit_timer::spawn_commit_timer(
             Arc::downgrade(&fs),
@@ -1344,7 +1345,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // the session would never end (no destroy, no final commit): end it when
     // the mount is gone.
     #[cfg(target_os = "macos")]
-    let unmount_watch_shutdown = crate::stop::StopSignal::new();
+    let unmount_watch_shutdown = crate::stop::StopSignal::with_clock(started.fs.clock());
     #[cfg(target_os = "macos")]
     let unmount_watch =
         crate::fuset_watch::spawn_unmount_watcher(mountpoint, mounted_msg, Arc::clone(&unmount_watch_shutdown));
@@ -1364,12 +1365,12 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // the pool (the one record of the mount). A spawn error is a mount error,
     // and goes through the stop steps below.
     let started_threads = (n_workers >= 2)
-        .then(|| crate::pool::Pool::new(n_workers))
+        .then(|| crate::pool::Pool::with_clock(n_workers, started.fs.clock()))
         .transpose()
         .map_err(|e| std::io::Error::other(format!("cannot start {n_workers} request workers: {e}")))
         .and_then(|pool| {
             let progress = pool.as_ref().map_or_else(Default::default, crate::pool::Pool::progress);
-            crate::retry::RetryPark::start(progress)
+            crate::retry::RetryPark::start(progress, started.fs.clock())
                 .map(|park| (pool, park))
                 .map_err(|e| std::io::Error::other(format!("cannot start the request retry thread: {e}")))
         });

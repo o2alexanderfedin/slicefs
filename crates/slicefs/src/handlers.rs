@@ -11,7 +11,7 @@
 //! without requiring fuser types (which cannot be constructed in unit tests).
 
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use fuser::FileAttr;
 
@@ -527,7 +527,9 @@ pub(crate) const LOCK_UN: i32 = libc::F_UNLCK as i32;
 /// deadline of the request (`request::RequestScope`), the last EIO goes to
 /// the caller. Any other result goes to the caller at once.
 pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -> WriteResult) -> WriteResult {
-    let start = Instant::now();
+    // The retry window and the pauses are on the clock of the mount.
+    let clock = fs.clock();
+    let start = clock.now();
     // The retry window is also cut by the request deadline (`request`).
     let limit = crate::request::clamp(fs.store_busy_limit());
     let mut pause = crate::retry::PAUSE_MIN;
@@ -538,7 +540,7 @@ pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -
         if !matches!(r, WriteResult::Error(libc::EIO)) || !take_store_busy() {
             return r;
         }
-        let waited = start.elapsed();
+        let waited = clock.now().saturating_sub(start);
         if waited >= limit || crate::request::expired() || fs.is_shut_down() {
             eprintln!("[{}][FUSE] write: the chunk store stayed busy for {:.1} s ({tries} new tries); the write fails with EIO", ts(), waited.as_secs_f64());
             return r;
@@ -553,7 +555,7 @@ pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -
             "a write pause with a lock held: {:?}",
             chunk_store::sync::rank::held()
         );
-        crate::request::pause(pause.min(limit - waited));
+        crate::request::pause(&*clock, pause.min(limit - waited));
         pause = (pause * 2).min(crate::retry::PAUSE_MAX);
     }
 }
@@ -565,7 +567,9 @@ pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -
 /// leaves the stream and the manifest as they were. Any other result goes
 /// to the caller at once.
 pub(crate) fn busy_retrying(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut() -> EmptyResult) -> EmptyResult {
-    let start = Instant::now();
+    // The retry window and the pauses are on the clock of the mount.
+    let clock = fs.clock();
+    let start = clock.now();
     // The retry window is also cut by the request deadline (`request`).
     let limit = crate::request::clamp(fs.store_busy_limit());
     let mut pause = crate::retry::PAUSE_MIN;
@@ -576,7 +580,7 @@ pub(crate) fn busy_retrying(fs: &SliceFsFilesystem, what: &str, mut attempt: imp
         if !matches!(r, EmptyResult::Error(libc::EIO)) || !take_store_busy() {
             return r;
         }
-        let waited = start.elapsed();
+        let waited = clock.now().saturating_sub(start);
         if waited >= limit || crate::request::expired() || fs.is_shut_down() {
             eprintln!("[{}][FUSE] {what}: the chunk store stayed busy for {:.1} s ({tries} new tries); it fails with EIO", ts(), waited.as_secs_f64());
             return r;
@@ -591,7 +595,7 @@ pub(crate) fn busy_retrying(fs: &SliceFsFilesystem, what: &str, mut attempt: imp
             "a {what} pause with a lock held: {:?}",
             chunk_store::sync::rank::held()
         );
-        crate::request::pause(pause.min(limit - waited));
+        crate::request::pause(&*clock, pause.min(limit - waited));
         pause = (pause * 2).min(crate::retry::PAUSE_MAX);
     }
 }
@@ -948,7 +952,7 @@ mod tests {
     #[test]
     fn a_busy_retry_stops_at_the_request_deadline() {
         let (fs, _dir) = fresh_fs();
-        let _scope = crate::request::RequestScope::enter(std::time::Duration::ZERO);
+        let _scope = crate::request::RequestScope::enter(fs.clock(), std::time::Duration::ZERO);
         let mut n = 0;
         let r = busy_retrying(&fs, "flush", || {
             n += 1;
