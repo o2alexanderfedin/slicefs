@@ -327,8 +327,8 @@ The lab has two mocks in memory, not a backend. The mocks have no timing model.
   `Chunk`.
 - `KvLowerMock` has the limits of a stock NVMe KV device. Its trait `KvSpace`
   (`labs/storage-lab/crates/facade/src/kv.rs`) has `store`, `retrieve`, `exist`,
-  `delete`, `list` and `flush`. A store has only the conditions `IfExists` and
-  `IfAbsent`. The order of `list` can change at each write.
+  `delete`, `list` and `flush`. A store has no condition (`Always`), or only
+  the conditions `IfExists` and `IfAbsent`. The order of `list` can change at each write.
 
 The mocks follow facts of the specification from the research notes. These
 facts were not checked again against the text of the specification.

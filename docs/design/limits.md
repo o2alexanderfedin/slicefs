@@ -111,7 +111,7 @@ and the collector is in [storage-many-writers.md](storage-many-writers.md).
   into the writer of the new ref, so the collector keeps the pack of each
   object. The walk streams: one path of nodes at a time, so RAM does not grow
   with the state. The time grows with the state: the walk reads every node.
-  When a round of the collector has condemned or doomed the pack of an
+  When a round of the collector condemned or doomed the pack of an
   object, that object gives no hit, and the call is refused.
 - A temporary branch of `--commit <hash> --temp` has an end time 24 hours
   after the start of the mount (`TEMP_TTL_SECS` in

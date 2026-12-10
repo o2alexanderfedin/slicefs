@@ -39,9 +39,9 @@ and until when.
   No call moves the clock by itself.
 - `advance(d)` moves the clock in steps, one step to each deadline on its
   way. After each step it waits, in real time, until each thread that the
-  step woke has come back to a wait: a sleeper has left `sleep`, a tracked
+  step woke is in a wait again: a sleeper is out of `sleep`, a tracked
   loop waits again or runs its pass inside a clock wait, and a wait in
-  slices has read a time at or after its deadline or has left its
+  slices read a time at or after its deadline or is out of its
   `SliceScope`. Thus a test that reads the result of a loop after `advance`
   needs no other wait.
 - `run_for(total, step)` calls `advance(step)` until `total` passed.
@@ -107,6 +107,9 @@ and until when.
   requests.
 - The throttle wait of a writer over the dirty budget (200 ms) and the
   passes of the flusher.
+- The slices of the wait for a step of a file (15 s each,
+  `CellGuard::wait_step`). The wait reads the request deadline on the clock,
+  but each slice blocks in real time.
 - The timer of the `periodic` write log (5 s).
 - The polls of the `ctl/` spool (200 ms) and the short retry of a lock file
   (250 ms).
