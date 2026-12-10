@@ -1,6 +1,8 @@
 TOOLCHAINS stable=1.100.0 nightly=nightly-2026-02-11 kani=0.68.0
 DEADLOCK STRESS_SECS=20 STRESS_THREADS=8 STRESS_SERIALIZE=0 STRESS_MODE=both STRESS_FILE_MIB=16 STRESS_SEED=2102
-DEADLOCK build secs=120 exit=0
-DEADLOCK long_run=ok max_inflight=8 secs=31
-DEADLOCK serialize_off_target=ok secs=4
+DEADLOCK build secs=72 exit=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 40.47s
+DEADLOCK long_run=ok max_inflight=8 secs=40
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 5.17s
+DEADLOCK serialize_off_target=ok secs=6
 DEADLOCK ok
