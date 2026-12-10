@@ -94,11 +94,11 @@ impl StopSignal {
         let (ready, tracked) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::Builder::new().name(name.into()).spawn(move || {
             let _track = signal.track(&track_name);
-            drop(ready.send(()));
+            let _ = ready.send(());
             body(&signal);
         })?;
         // An error: the thread ended (a panic) before its track.
-        drop(tracked.recv());
+        let _ = tracked.recv();
         Ok(handle)
     }
 
