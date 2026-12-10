@@ -1,0 +1,44 @@
+#!/bin/bash
+# self-test: offline
+# The one list of release file names (RESEARCH Pattern 3). assemble and draft
+# (plan 50-05) fail when the files differ from this list.
+#   manifest.sh vX.Y.Z          the 9 names, one per line
+#   manifest.sh vX.Y.Z --pr     the same without the two safety files (a pull request run has no safety logs)
+#   manifest.sh --self-test
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$HERE/common.sh"
+
+self_test() {
+  local self="$HERE/manifest.sh"
+  echo "manifest.sh self-test"
+  local want="slicefs-v1.2.3-macos-universal.tar.gz
+slicefs-v1.2.3-linux-x86_64-musl.tar.gz
+slicefs-v1.2.3-linux-aarch64-musl.tar.gz
+slicefs-v1.2.3-linux-x86_64-gnu.tar.gz
+slicefs-v1.2.3-linux-aarch64-gnu.tar.gz
+safety-reports-v1.2.3.tar.gz
+SAFETY-REPORT.md
+slicefs-v1.2.3.cdx.json
+SHA256SUMS"
+  st_run "the full list" 0 "$BASH" "$self" v1.2.3
+  ST_COUNT=$((ST_COUNT + 1))
+  if [ "$ST_OUT" = "$want" ]; then echo "  ok: the 9 names in order"; else st_fail "the 9 names in order"; printf '%s\n' "$ST_OUT" | sed 's/^/      | /'; fi
+  st_run "the pull request list" 0 "$BASH" "$self" v1.2.3 --pr
+  st_has "has the archive" "slicefs-v1.2.3-macos-universal.tar.gz"
+  st_has "has the SBOM" "slicefs-v1.2.3.cdx.json"
+  st_has "has the sums" "SHA256SUMS"
+  st_hasnt "no safety tarball" "safety-reports-v1.2.3.tar.gz"
+  st_hasnt "no safety report" "SAFETY-REPORT.md"
+  st_run "a bad version" 1 "$BASH" "$self" 1.2.3
+  st_run "a bad version, two parts" 1 "$BASH" "$self" v1.2
+  st_run "a prerelease version" 0 "$BASH" "$self" v1.2.3-rc.1
+  st_has "has the name" "slicefs-v1.2.3-rc.1-linux-x86_64-gnu.tar.gz"
+  st_run "a shell word as version" 1 "$BASH" "$self" 'v1.2.3;id'
+  st_done
+}
+
+case "${1:-}" in
+  --self-test) self_test ;;
+  *) die "not done" ;;
+esac
