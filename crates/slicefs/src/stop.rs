@@ -19,6 +19,11 @@ pub struct StopSignal {
     clock: Arc<dyn Clock>,
 }
 
+/// Stub.
+pub struct LoopGuard<'a> {
+    _signal: &'a StopSignal,
+}
+
 impl std::fmt::Debug for StopSignal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StopSignal").field("stopped", &self.is_stopped()).finish_non_exhaustive()
@@ -39,6 +44,16 @@ impl StopSignal {
             wake: Condvar::new(),
             clock,
         })
+    }
+
+    /// The clock of this signal.
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    /// Stub.
+    pub fn track(&self, _name: &str) -> LoopGuard<'_> {
+        LoopGuard { _signal: self }
     }
 
     /// Set the flag and wake the waiters.
@@ -132,6 +147,57 @@ mod tests {
         // The sender is dropped when the loop ends: no value, and no timeout.
         assert_eq!(rx.recv_timeout(LIMIT), Err(mpsc::RecvTimeoutError::Disconnected));
         h.join().unwrap();
+    }
+
+    #[test]
+    fn a_tracked_loop_has_run_its_pass_when_advance_returns() {
+        let period = Duration::from_millis(200);
+        let manual = ManualClock::new();
+        let s = StopSignal::with_clock(manual.clone());
+        let passes = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (s2, p2) = (Arc::clone(&s), Arc::clone(&passes));
+        let h = std::thread::spawn(move || {
+            let _track = s2.track("pass-counter");
+            ready_tx.send(()).unwrap();
+            while !s2.wait(period) {
+                p2.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        ready_rx.recv_timeout(LIMIT).unwrap();
+        for i in 1..=5u32 {
+            manual.advance(period);
+            assert_eq!(passes.load(Ordering::SeqCst), i, "no event wait: the pass is done at the return");
+        }
+        manual.advance(period * 10);
+        assert_eq!(passes.load(Ordering::SeqCst), 15);
+        s.stop();
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn a_loop_that_returns_early_ends_its_track() {
+        let period = Duration::from_millis(200);
+        // A short settle cap: a track that stays makes the later advance panic.
+        let manual = ManualClock::with_caps(Duration::from_secs(30), Duration::from_millis(300));
+        let s = StopSignal::with_clock(manual.clone());
+        let passes = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (s2, p2) = (Arc::clone(&s), Arc::clone(&passes));
+        let h = std::thread::spawn(move || {
+            let _track = s2.track("early");
+            ready_tx.send(()).unwrap();
+            if !s2.wait(period) {
+                p2.fetch_add(1, Ordering::SeqCst);
+            }
+            // Returns here, not by a stop.
+        });
+        ready_rx.recv_timeout(LIMIT).unwrap();
+        manual.advance(period);
+        assert_eq!(passes.load(Ordering::SeqCst), 1);
+        h.join().unwrap();
+        manual.advance(period * 5);
+        assert_eq!(manual.now(), period * 6);
     }
 
     #[test]

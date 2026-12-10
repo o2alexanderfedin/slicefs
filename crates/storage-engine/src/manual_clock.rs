@@ -138,6 +138,21 @@ impl ManualClock {
         }
     }
 
+    /// Stub: moves the clock by `total` in one step.
+    pub fn run_for(&self, total: Duration, _step: Duration) {
+        self.advance(total);
+    }
+
+    /// Stub.
+    pub fn drive<T>(&self, _step: Duration, _limit: Duration, _f: impl FnOnce() -> T) -> T {
+        unimplemented!("stub")
+    }
+
+    /// Stub.
+    pub fn advance_until(&self, _step: Duration, _limit: Duration, _cond: impl FnMut() -> bool) -> Duration {
+        unimplemented!("stub")
+    }
+
     /// Wait (real time, bounded) until no sleeper is due.
     fn settle<'a>(&'a self, mut st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
         let start = Instant::now();

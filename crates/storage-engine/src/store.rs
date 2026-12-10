@@ -21,6 +21,17 @@ pub const GC_KEY: &str = "state";
 /// the system clock (see [`Clock::slice`]).
 pub const TICK: Duration = Duration::from_millis(5);
 
+/// What a periodic loop tells a clock about itself, so that a clock that a test
+/// moves knows when the loop has finished its pass (see [`Clock::track`]).
+/// Dropping the handle ends the track.
+pub trait LoopTrack: Send + Sync {
+    /// The loop blocks now until `deadline` of the clock (`None`: until an
+    /// event that is not time).
+    fn waits(&self, deadline: Option<Duration>);
+    /// The loop runs its pass now.
+    fn runs(&self);
+}
+
 /// Time that only goes up. Two processes never compare it.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Duration;
@@ -38,6 +49,15 @@ pub trait Clock: Send + Sync {
     /// return `left`, so that a wait stays one timed wait.
     fn slice(&self, left: Duration) -> Duration {
         left.min(TICK)
+    }
+
+    /// Start to track the calling thread as a periodic loop (the renew, the
+    /// collector, the follower, the commit timer, the watcher). A clock that a
+    /// test moves uses it to wait, before it moves on, until the loop has done
+    /// its pass. The default does not track: a clock that runs on real time
+    /// has no use for it.
+    fn track(&self, _name: &str) -> Option<Box<dyn LoopTrack>> {
+        None
     }
 }
 
