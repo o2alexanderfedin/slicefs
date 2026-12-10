@@ -33,9 +33,326 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+class Unsupported(Exception):
+    """The file uses YAML outside the supported subset (exit 2)."""
+
+
+class Parser:
+    """A parser for the constrained YAML of the workflow files."""
+
+    def __init__(self, text, name):
+        self.name = name
+        self.lines = text.split("\n")
+        for n, ln in enumerate(self.lines, 1):
+            if "\t" in ln:
+                raise Unsupported("%s line %d: tab" % (name, n))
+
+    def fail(self, n, why):
+        raise Unsupported("%s line %d: %s" % (self.name, n + 1, why))
+
+    @staticmethod
+    def indent_of(ln):
+        return len(ln) - len(ln.lstrip(" "))
+
+    def skip(self, i):
+        while i < len(self.lines):
+            t = self.lines[i].strip()
+            if t and not t.startswith("#"):
+                break
+            i += 1
+        return i
+
+    @staticmethod
+    def strip_comment(v):
+        """Cut a ' #' comment that is outside quotes."""
+        quote = None
+        for k, ch in enumerate(v):
+            if quote:
+                if ch == quote:
+                    quote = None
+            elif ch in "\"'":
+                quote = ch
+            elif ch == "#" and (k == 0 or v[k - 1] == " "):
+                return v[:k].rstrip()
+        return v.rstrip()
+
+    @staticmethod
+    def split_key(content):
+        """(key, rest) when content is 'key: rest' or 'key:'; else None."""
+        quote = None
+        for k, ch in enumerate(content):
+            if quote:
+                if ch == quote:
+                    quote = None
+            elif ch in "\"'":
+                quote = ch
+            elif ch == ":" and (k + 1 == len(content) or content[k + 1] == " "):
+                key = content[:k].strip()
+                if len(key) >= 2 and key[0] == key[-1] and key[0] in "\"'":
+                    key = key[1:-1]
+                return key, content[k + 1:].strip()
+        return None
+
+    def scalar(self, v, n):
+        v = self.strip_comment(v)
+        if not v:
+            return ""
+        if v[0] in "&*!":
+            self.fail(n, "anchor, alias or tag")
+        if v[0] == "{":
+            self.fail(n, "flow mapping")
+        if v[0] == "[":
+            if not v.endswith("]"):
+                self.fail(n, "flow list over several lines")
+            inner = v[1:-1].strip()
+            if "[" in inner or "{" in inner:
+                self.fail(n, "nested flow collection")
+            if not inner:
+                return []
+            return [self.scalar(x.strip(), n) for x in inner.split(",")]
+        if v[0] in "\"'":
+            if len(v) < 2 or v[-1] != v[0]:
+                self.fail(n, "bad quoted string")
+            return v[1:-1]
+        return v
+
+    def block_scalar(self, i, parent_indent, style):
+        """Lines after a '|' or '>' header: deeper than parent_indent, or blank."""
+        j = i
+        body = []
+        while j < len(self.lines):
+            ln = self.lines[j]
+            if ln.strip() == "" or self.indent_of(ln) > parent_indent:
+                body.append(ln)
+                j += 1
+            else:
+                break
+        while body and body[-1].strip() == "":
+            body.pop()
+        inds = [self.indent_of(b) for b in body if b.strip()]
+        cut = min(inds) if inds else 0
+        text = "\n".join(b[cut:] for b in body)
+        if style.startswith(">"):
+            text = " ".join(x.strip() for x in text.split("\n"))
+        return text, j
+
+    def parse_block(self, i, min_indent):
+        i = self.skip(i)
+        if i >= len(self.lines):
+            return None, i
+        ln = self.lines[i]
+        ind = self.indent_of(ln)
+        if ind < min_indent:
+            return None, i
+        content = ln.strip()
+        if content == "-" or content.startswith("- "):
+            return self.parse_list(i, ind)
+        return self.parse_map(i, ind)
+
+    def parse_list(self, i, ind):
+        items = []
+        while True:
+            i = self.skip(i)
+            if i >= len(self.lines):
+                break
+            ln = self.lines[i]
+            if self.indent_of(ln) != ind or not (ln.strip() == "-" or ln.strip().startswith("- ")):
+                break
+            rest = ln.strip()[1:].strip()
+            if rest == "":
+                val, i = self.parse_block(i + 1, ind + 1)
+                items.append(val)
+            elif self.split_key(self.strip_comment(rest)) and not rest.startswith(('"', "'", "[", "{")):
+                # a mapping inside the list item: its keys sit in the column after "- "
+                col = len(ln.rstrip()) - len(rest)
+                self.lines[i] = " " * col + rest
+                val, i = self.parse_map(i, col)
+                items.append(val)
+            else:
+                items.append(self.scalar(rest, i))
+                i += 1
+        return items, i
+
+    def parse_map(self, i, ind):
+        out = {}
+        while True:
+            i = self.skip(i)
+            if i >= len(self.lines):
+                break
+            ln = self.lines[i]
+            cur = self.indent_of(ln)
+            if cur != ind:
+                if cur > ind:
+                    self.fail(i, "unexpected indentation")
+                break
+            content = ln.strip()
+            if content == "-" or content.startswith("- "):
+                break
+            kv = self.split_key(content)
+            if kv is None:
+                self.fail(i, "not a 'key: value' line")
+            key, rest = kv
+            if key and key[0] in "&*!{[":
+                self.fail(i, "anchor, alias, tag or flow key")
+            if key in out:
+                self.fail(i, "duplicate key " + key)
+            rest_nc = self.strip_comment(rest)
+            if rest_nc == "":
+                nxt = self.skip(i + 1)
+                if nxt < len(self.lines):
+                    nl = self.lines[nxt]
+                    nind = self.indent_of(nl)
+                    is_item = nl.strip() == "-" or nl.strip().startswith("- ")
+                    if nind > ind or (nind == ind and is_item):
+                        out[key], i = self.parse_block(nxt, ind if is_item else ind + 1)
+                        continue
+                out[key] = None
+                i += 1
+            elif rest_nc[0] in "|>":
+                out[key], i = self.block_scalar(i + 1, ind, rest_nc)
+            else:
+                out[key] = self.scalar(rest, i)
+                i += 1
+        return out, i
+
+
+def load(path):
+    with open(path) as f:
+        text = f.read()
+    p = Parser(text, os.path.basename(path))
+    doc, _ = p.parse_block(0, 0)
+    if not isinstance(doc, dict):
+        raise Unsupported("%s: not a mapping" % os.path.basename(path))
+    return doc
+
+
+WRITE_JOBS = ("draft", "tag", "publish")
+RELEASE_IF = "needs.plan.outputs.release == 'true'"
+
+
+def as_list(v):
+    if v is None:
+        return []
+    if isinstance(v, list):
+        return [str(x) for x in v]
+    return [str(v)]
+
+
+def strip_expr(v):
+    v = str(v).strip()
+    if v.startswith("${{") and v.endswith("}}"):
+        v = v[3:-2].strip()
+    return v
+
+
+def write_perms(job):
+    """The permissions of a job that are write (or write-all)."""
+    perms = job.get("permissions")
+    if perms is None:
+        return {}
+    if isinstance(perms, str):
+        return {"*": perms} if "write" in perms else {}
+    return {k: v for k, v in perms.items() if str(v) == "write"}
+
+
+def check_file(doc, fname, is_main, errs):
+    """Rules that apply to every file: R1, R2 (no write in an interface file), R7."""
+    if doc.get("permissions") != {"contents": "read"}:
+        errs.append("WORKFLOW FAILED: R1 %s: top-level permissions must be exactly contents: read" % fname)
+    jobs = doc.get("jobs") or {}
+    for name, job in jobs.items():
+        wp = write_perms(job)
+        if not is_main and wp:
+            errs.append("WORKFLOW FAILED: R2 %s: job of %s has a write permission: %s" % (name, fname, ",".join(sorted(wp))))
+        for k, step in enumerate(job.get("steps") or []):
+            run = step.get("run") if isinstance(step, dict) else None
+            if run and "${{" in str(run):
+                errs.append("WORKFLOW FAILED: R7 %s: step %d of %s has ${{ in its run block (use env:)" % (name, k + 1, fname))
+    return jobs
+
+
 def check(path):
     """Return (exit code, list of output lines) for the workflow file at path."""
-    return 1, ["WORKFLOW FAILED: not done"]
+    errs = []
+    try:
+        doc = load(path)
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(path))))
+        jobs = check_file(doc, os.path.basename(path), True, errs)
+        names = list(jobs)
+        write_names = [n for n in names if n in WRITE_JOBS]
+        non_write = [n for n in names if n not in WRITE_JOBS]
+        # R2 in the main file
+        for n in names:
+            wp = write_perms(jobs[n])
+            if not wp:
+                continue
+            if n in WRITE_JOBS:
+                if set(wp) != {"contents"}:
+                    errs.append("WORKFLOW FAILED: R2 %s: a write job may have contents: write only" % n)
+            elif n == "attest":
+                if set(wp) != {"id-token", "attestations"}:
+                    errs.append("WORKFLOW FAILED: R2 attest: write permissions must be exactly id-token and attestations, got %s" % ",".join(sorted(wp)))
+            else:
+                errs.append("WORKFLOW FAILED: R2 %s: only draft, tag, publish (and attest, for id-token) may write: %s" % (n, ",".join(sorted(wp))))
+        # R3
+        for n in write_names:
+            cond = strip_expr(jobs[n].get("if", ""))
+            if cond != RELEASE_IF:
+                errs.append("WORKFLOW FAILED: R3 %s: if must be exactly %s, got '%s'" % (n, RELEASE_IF, cond))
+        # R4
+        for n in write_names:
+            need = set(as_list(jobs[n].get("needs")))
+            want = set(non_write)
+            if n in ("tag", "publish") and "draft" in jobs:
+                want.add("draft")
+            if n == "publish" and "tag" in jobs:
+                want.add("tag")
+            missing = sorted(want - need)
+            if missing:
+                errs.append("WORKFLOW FAILED: R4 %s: needs must include %s" % (n, ", ".join(missing)))
+        # R5
+        if "attest" in jobs and "needs.plan.outputs.full == 'true'" not in strip_expr(jobs["attest"].get("if", "")):
+            errs.append("WORKFLOW FAILED: R5 attest: if must name needs.plan.outputs.full == 'true'")
+        # R6
+        on = doc.get("on") or {}
+        inputs = ((on.get("workflow_dispatch") or {}).get("inputs") or {}) if isinstance(on, dict) else {}
+        mode = inputs.get("mode") or {}
+        if (mode.get("type") != "choice" or sorted(as_list(mode.get("options"))) != ["dry-run", "release"]
+                or mode.get("default") != "dry-run"):
+            errs.append("WORKFLOW FAILED: R6 mode: must be a choice of exactly dry-run and release, default dry-run")
+        if str((inputs.get("version") or {}).get("required", "false")) == "true":
+            errs.append("WORKFLOW FAILED: R6 version: the input must not be required")
+        # R8 and the called files
+        for n in names:
+            uses = str(jobs[n].get("uses", ""))
+            if not uses.startswith("./.github/workflows/"):
+                continue
+            target = os.path.join(root, uses[2:])
+            if not os.path.isfile(target):
+                errs.append("WORKFLOW FAILED: R8 %s: %s does not exist" % (n, uses))
+                continue
+            sub = load(target)
+            subon = sub.get("on") or {}
+            if not (isinstance(subon, dict) and "workflow_call" in subon):
+                errs.append("WORKFLOW FAILED: R8 %s: %s has no workflow_call" % (n, uses))
+            if os.path.basename(target).startswith("release-"):
+                check_file(sub, os.path.basename(target), False, errs)
+        # R9
+        group = str((doc.get("concurrency") or {}).get("group", ""))
+        if "github.event_name" not in group:
+            errs.append("WORKFLOW FAILED: R9 concurrency: the group must contain github.event_name, got '%s'" % group)
+        # R10
+        paths = as_list(((on.get("pull_request") or {}).get("paths")) if isinstance(on, dict) else None)
+        for want in ("scripts/release/**", ".github/workflows/release*.yml"):
+            if want not in paths:
+                errs.append("WORKFLOW FAILED: R10 pull_request: paths must contain %s" % want)
+    except Unsupported as e:
+        return 2, ["WORKFLOW UNSUPPORTED: %s" % e]
+    except OSError as e:
+        return 2, ["WORKFLOW UNSUPPORTED: %s" % e]
+    if errs:
+        return 1, errs
+    return 0, ["WORKFLOW ok jobs=%d write=%s" % (len(names), ",".join(sorted(write_names)))]
 
 
 def self_test():

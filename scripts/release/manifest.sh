@@ -38,7 +38,29 @@ SHA256SUMS"
   st_done
 }
 
+manifest() {
+  local v="$1" pr="$2"
+  printf '%s\n' "$v" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || die "bad version (want vX.Y.Z or vX.Y.Z-pre): '$v'"
+  echo "slicefs-$v-macos-universal.tar.gz"
+  echo "slicefs-$v-linux-x86_64-musl.tar.gz"
+  echo "slicefs-$v-linux-aarch64-musl.tar.gz"
+  echo "slicefs-$v-linux-x86_64-gnu.tar.gz"
+  echo "slicefs-$v-linux-aarch64-gnu.tar.gz"
+  if [ "$pr" != 1 ]; then
+    echo "safety-reports-$v.tar.gz"
+    echo "SAFETY-REPORT.md"
+  fi
+  echo "slicefs-$v.cdx.json"
+  echo "SHA256SUMS"
+}
+
 case "${1:-}" in
   --self-test) self_test ;;
-  *) die "not done" ;;
+  v*)
+    case "${2:-}" in
+      '') manifest "$1" 0 ;;
+      --pr) manifest "$1" 1 ;;
+      *) die "usage: manifest.sh vX.Y.Z [--pr]" ;;
+    esac ;;
+  *) die "usage: manifest.sh vX.Y.Z [--pr] | --self-test" ;;
 esac

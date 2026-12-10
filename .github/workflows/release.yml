@@ -117,8 +117,35 @@ jobs:
     if: needs.plan.outputs.full == 'true'
     uses: ./.github/workflows/safety.yml
 
+  linux:
+    needs: [plan, check]
+    uses: ./.github/workflows/release-linux.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      full: ${{ needs.plan.outputs.full }}
+      release: ${{ needs.plan.outputs.release }}
+
+  macos:
+    needs: [plan, check]
+    uses: ./.github/workflows/release-macos.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      full: ${{ needs.plan.outputs.full }}
+      release: ${{ needs.plan.outputs.release }}
+
+  # The safety report part needs the logs of the safety jobs, so this job waits for
+  # them. In a pull request safety is skipped, and that is no failure.
+  reports:
+    needs: [plan, check, safety]
+    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.safety.result == 'success' || (needs.safety.result == 'skipped' && needs.plan.outputs.full != 'true')) }}
+    uses: ./.github/workflows/release-reports.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      full: ${{ needs.plan.outputs.full }}
+      release: ${{ needs.plan.outputs.release }}
+
   tag:
-    needs: [plan, check, tests, safety, audit]
+    needs: [plan, check, tests, safety, audit, linux, macos, reports]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5

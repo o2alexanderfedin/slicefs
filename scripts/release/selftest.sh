@@ -80,6 +80,7 @@ run_all() {
     }
     gate "workspace-versions" "$BASH" "$HERE/check-version.sh" members
     gate "audit-reasons" "$BASH" "$HERE/audit-check.sh" --reasons
+    gate "workflow-structure" python3 -I "$HERE/check-workflow.py" "$REPO_ROOT/.github/workflows/release.yml"
   fi
   [ "$bad" = 0 ] || exit 1
   echo "SELFTEST ok files=$n"
