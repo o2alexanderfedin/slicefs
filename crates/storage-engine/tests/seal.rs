@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use storage::mem_shared::{MemShared, Switch};
 use storage::{PackName, SharedPacks};
-use storage_engine::{Error, ObjectId, Reader, Store, Tuning, Writer};
+use storage_engine::{Clock, Error, ManualClock, ObjectId, Reader, Store, Tuning, Writer};
 
 const OBJECT: usize = 1500;
 
@@ -333,4 +333,41 @@ fn a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy() {
     for d in &data {
         assert_eq!(&w.get(&storage_engine::object_id(d)).unwrap(), d);
     }
+}
+
+/// The slot wait reads the store clock: on a `ManualClock` store, a put that
+/// waits for a slot gives `Busy` when the test moves the clock past
+/// `slot_wait`, with no real wait. The held uploads never end.
+#[test]
+fn a_slot_wait_ends_on_the_store_clock() {
+    let m = Arc::new(MemShared::new());
+    let wait = Duration::from_secs(600);
+    let mut s = store(&m, Tuning { pack_objects: 1, seals_in_flight: 2, slot_wait: wait, ..Tuning::default() });
+    let manual = ManualClock::new();
+    s.clock = manual.clone();
+    let w = branch(&s);
+    let data: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 50, OBJECT)).collect();
+    m.hold_writes(true);
+    std::thread::scope(|sc| {
+        // Each put after the first fills a pack, and its upload waits.
+        let a = sc.spawn(|| {
+            w.put(&data[0]).unwrap();
+            w.put(&data[1]).unwrap();
+        });
+        wait_held(&m, 1);
+        let b = sc.spawn(|| {
+            w.put(&data[2]).unwrap();
+        });
+        wait_held(&m, 2);
+        let start = manual.now();
+        let step = Duration::from_secs(60);
+        let got = manual.drive(step, Duration::from_secs(1200), || w.put(&data[3]));
+        assert!(matches!(got, Err(Error::Busy(d)) if d == wait), "{got:?}");
+        assert!(manual.now() - start >= wait, "the clock moved {:?}", manual.now() - start);
+        assert_eq!(m.held_writes(), 2, "the held uploads did not end");
+        m.hold_writes(false);
+        a.join().unwrap();
+        b.join().unwrap();
+    });
+    w.flush().unwrap();
 }
