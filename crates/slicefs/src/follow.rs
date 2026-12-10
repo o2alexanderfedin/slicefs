@@ -348,9 +348,11 @@ impl Follower {
     pub fn start(src: Source, following: Arc<Following>, sink: Sink) -> io::Result<Follower> {
         let every = following.interval();
         let shared = Arc::new(Shared { src, following, sink, last_note: Mutex::new(None), one: Mutex::new(()) });
-        let stop = StopSignal::new();
-        let (work, flag) = (Arc::clone(&shared), Arc::clone(&stop));
-        let handle = std::thread::Builder::new().name("follow".into()).spawn(move || {
+        // The clock of the store: a test that moves it moves this loop.
+        let stop = StopSignal::with_clock(shared.following.current().front().clock());
+        let work = Arc::clone(&shared);
+        // The thread has its track before the start returns.
+        let handle = stop.spawn_loop("follow", move |flag| {
             while !flag.wait(every) {
                 work.poll();
             }

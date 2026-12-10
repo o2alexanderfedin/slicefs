@@ -257,6 +257,7 @@ pub(crate) fn start_server<A: MountServices>(app: &A, fs: &Arc<SliceFsFilesystem
     let weak: Weak<SliceFsFilesystem> = Arc::downgrade(fs);
     let store = store.to_path_buf();
     let app = app.clone();
+    // real time: real client processes (slicefs root ...) write this spool; a manual clock would never serve them
     let stop = StopSignal::new();
     let signal = Arc::clone(&stop);
     let h = std::thread::Builder::new().name("slicefs-ctl".into()).spawn(move || {
