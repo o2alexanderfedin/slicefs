@@ -545,13 +545,15 @@ mod tests {
     const LIMIT: Duration = Duration::from_secs(10);
 
     fn sleeper(clock: &Arc<ManualClock>, d: Duration, tx: mpsc::Sender<Duration>) {
+        // The thread is in `sleep` when the count of sleepers has grown. Count
+        // before the spawn: the thread can be in `sleep` before this thread
+        // runs again.
+        let want = clock.sleepers() + 1;
         let c = Arc::clone(clock);
         std::thread::spawn(move || {
             c.sleep(d);
             tx.send(c.now()).unwrap();
         });
-        // The thread is in `sleep` when the count of sleepers has grown.
-        let want = clock.sleepers() + 1;
         let start = Instant::now();
         while clock.sleepers() < want {
             assert!(start.elapsed() < LIMIT, "the sleeper did not start");
