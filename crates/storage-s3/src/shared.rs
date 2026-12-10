@@ -38,7 +38,7 @@ impl S3Store {
             let list = list.set_start_after(after.map(str::to_string));
             self.rt.block_on(list.send()).map_err(failed)
         };
-        let out = again(list).map_err(|e| e.of_read(op))?;
+        let out = again(self, list).map_err(|e| e.of_read(op))?;
         let mut items = Vec::new();
         for o in out.contents() {
             match (o.key(), o.size()) {
@@ -71,7 +71,7 @@ impl S3Store {
                     Some(e) => Err(Failed::strange(&format!("{e:?}"))),
                 }
             };
-            again(delete).map_err(|e| e.of_change(op))?;
+            again(self, delete).map_err(|e| e.of_change(op))?;
         }
         Ok(())
     }
