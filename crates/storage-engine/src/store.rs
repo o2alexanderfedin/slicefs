@@ -5,8 +5,9 @@ use crate::pack::{self, Loc};
 use crate::record::{Branch, Commit, Gc, TOMBSTONE, Tag, moved_from_bytes};
 use object_core::ObjectId;
 use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use storage::{
     ErrorKind, MAX_KEY, PackName, SharedPacks, Space, Values, Version, WriterId, decode, encode,
@@ -40,6 +41,19 @@ impl Clock for SystemClock {
         std::thread::sleep(d);
     }
 }
+
+/// What a collector process saw of the hold records (the leases of readers):
+/// for each one, the version of its record and the time on the clock of this
+/// process when it was first seen with that version. It is in memory only: it is
+/// not in the store, and a new process starts with none. The clones of a
+/// [`Store`] share it, so the rounds of one collector that uses one `Store`
+/// value see a hold more than one time. A round never waits for a hold: it ends
+/// a hold that did not change for `expire` over several rounds.
+#[derive(Clone, Default)]
+pub struct HoldWatch(pub(crate) Arc<Mutex<HashMap<HoldKey, (Version, Duration)>>>);
+
+/// The key of a hold record: its space, its key and the id of its lease.
+pub(crate) type HoldKey = (Space, String, WriterId);
 
 /// Sizes and times. None of them is in the store.
 #[derive(Clone, Debug)]
@@ -187,6 +201,8 @@ pub struct Store {
     /// killed process at once. `None`: those leases have no proof, and a dead
     /// one is ended after `expire`.
     pub lease_home: Option<Arc<crate::liveness::LeaseHome>>,
+    /// What this process saw of the holds; see [`HoldWatch`].
+    pub holds: HoldWatch,
 }
 
 /// Takes a pack and its table.
@@ -207,6 +223,7 @@ impl Store {
             t: Tuning::default(),
             hasher: DEFAULT_HASHER,
             lease_home: None,
+            holds: HoldWatch::default(),
         }
     }
 

@@ -474,9 +474,7 @@ fn freed_after(store: &Path) {
 /// clean.
 #[test]
 fn scrub_holds_the_head_that_it_reads() {
-    // A short renew: the round of the collector waits for one change of the
-    // hold record, and a hold renews each 5 minutes by default.
-    let app = common::app_with(quick_renew());
+    let app = common::app(None);
     let (_dir, store) = seeded_with_big(&data(7, 3 << 20));
     let mut ran = false;
     let report = slicefs_cli::scrub::scrub_after_head(&app, &store, false, &mut || {
@@ -494,7 +492,7 @@ fn scrub_holds_the_head_that_it_reads() {
 fn stats_holds_the_head_that_it_reads() {
     let big = data(8, 3 << 20);
     let (_dir, store) = seeded_with_big(&big);
-    let stats = slicefs_cli::stats::store_stats_after_head(&common::app_with(quick_renew()), &store, &mut || commit_and_collect(&store)).unwrap();
+    let stats = slicefs_cli::stats::store_stats_after_head(&common::app(None), &store, &mut || commit_and_collect(&store)).unwrap();
     assert_eq!(stats.logical_bytes, big.len() as u64, "the stats of the head that was read at the start");
     freed_after(&store);
 }
@@ -513,15 +511,6 @@ fn seeded_ro_with_big(big: &[u8]) -> (TempDir, std::path::PathBuf) {
     let store = dir.path().join("store");
     slicefs_cli::seed::run_seed_full(&app, &store, &src, None, None, None, &[RO_FLAG.to_string()]).unwrap();
     (dir, store)
-}
-
-/// Short lease times for the `App` of the command: its hold renews every
-/// `expire / 3` (1 s). The round of the collector of another host waits for one
-/// change of each lease record that it sees, so a hold that renews each 5
-/// minutes (the default) would hold the round for 5 minutes. The collector
-/// has its own `expire`: this one decides only the renew period of the command.
-fn quick_renew() -> storage_engine::Tuning {
-    common::short_lease(std::time::Duration::from_secs(1), std::time::Duration::from_millis(20), std::time::Duration::from_secs(3))
 }
 
 /// Another host: a SliceFS that knows the flag, with its own local folder and
@@ -549,7 +538,7 @@ fn commit_and_collect_on_another_host(store: &Path) {
 /// scrub reads. The report has no read error.
 #[test]
 fn scrub_of_a_ro_compat_store_holds_against_a_collector_of_another_host() {
-    let app = common::app_with(quick_renew());
+    let app = common::app(None);
     let (_dir, store) = seeded_ro_with_big(&data(17, 3 << 20));
     let mut ran = false;
     let report = slicefs_cli::scrub::scrub_after_head(&app, &store, false, &mut || {
@@ -567,7 +556,7 @@ fn scrub_of_a_ro_compat_store_holds_against_a_collector_of_another_host() {
 fn stats_of_a_ro_compat_store_holds_against_a_collector_of_another_host() {
     let big = data(18, 3 << 20);
     let (_dir, store) = seeded_ro_with_big(&big);
-    let stats = slicefs_cli::stats::store_stats_after_head(&common::app_with(quick_renew()), &store, &mut || commit_and_collect_on_another_host(&store)).unwrap();
+    let stats = slicefs_cli::stats::store_stats_after_head(&common::app(None), &store, &mut || commit_and_collect_on_another_host(&store)).unwrap();
     assert_eq!(stats.logical_bytes, big.len() as u64, "the stats of the head that was read at the start");
     freed_after(&store);
 }

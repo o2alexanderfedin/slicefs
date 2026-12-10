@@ -1955,11 +1955,7 @@ mod tests {
     /// every pack that has a dead byte. The mount must still read every file.
     #[test]
     fn a_ro_compat_mount_keeps_its_commit_against_a_collector_of_another_host() {
-        // Long `expire`: no slow machine ends the hold. The collector of host
-        // 2 waits for one change of each lease record that it sees, so the
-        // test makes that change (a renewal of the hold) itself, below.
-        let tuning = storage_engine::Tuning { poll: Duration::from_millis(20), ..storage_engine::Tuning::default() };
-        let app = crate::App::builder(crate::Config::default()).tuning(tuning.clone()).build().unwrap();
+        let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = ro_fixture();
         let store = dir.path().join("store");
         let s = start(&app, &store, &ro_args(), None).expect("start");
@@ -1968,7 +1964,6 @@ mod tests {
         let other_local = dir.path().join("host2-local");
         let config = crate::Config::builder().branch(crate::host::default_branch().unwrap()).local_dir(other_local).build().unwrap();
         let host2 = crate::App::builder(config)
-            .tuning(tuning)
             .known_flag("test-ro-feature")
             .host_ids(storage_engine::HostIds::new(Some([0x51; 16]), Some([0x52; 16])))
             .build()
@@ -1983,23 +1978,11 @@ mod tests {
         w.stop();
 
         // The collector of host 2: no lease proof of the lock files of host 1,
-        // no grace, and a pack with one dead byte is condemned. It runs in a
-        // thread; the mount renews its hold until the round ends (a bounded
-        // loop: the renew thread of the mount does the same every period).
+        // no grace, and a pack with one dead byte is condemned. It does not
+        // wait for the hold of the mount and does not end it.
         let collector = crate::open::collector_store(&host2, &store).unwrap();
         let opts = storage_engine::CollectOptions { grace: Duration::ZERO, dead_one_of: u64::MAX, ..storage_engine::CollectOptions::default() };
-        let done = std::thread::scope(|scope| {
-            let round = scope.spawn(|| crate::collector::run_collect(&collector, &opts));
-            for _ in 0..1000 {
-                if round.is_finished() {
-                    break;
-                }
-                s.fs.content().renew().expect("the hold is renewed");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            assert!(round.is_finished(), "the round of host 2 ends after the renewals");
-            round.join().unwrap().unwrap()
-        });
+        let done = crate::collector::run_collect(&collector, &opts).unwrap();
         assert_eq!(done.packs, 0, "the hold keeps the packs of the commit of the mount: {done:?}");
 
         let mut got = Vec::new();

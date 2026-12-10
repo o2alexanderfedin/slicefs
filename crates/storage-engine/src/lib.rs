@@ -32,5 +32,5 @@ pub use pack::{object_id, BIG_OBJECT};
 pub use storage::WriterId;
 pub use reader::{Reader, walk};
 pub use record::Commit;
-pub use store::{Clock, Refs, Store, SystemClock, Tuning};
+pub use store::{Clock, HoldWatch, Refs, Store, SystemClock, Tuning};
 pub use writer::{Stream, Take, Writer};

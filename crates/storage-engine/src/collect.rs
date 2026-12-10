@@ -576,15 +576,26 @@ impl Collector<'_> {
     fn look(&mut self, f: &Found) -> Result<bool> {
         let now = self.store.clock.now();
         let id = (f.space, f.key.clone(), f.lease.id);
-        let w = self.watch.entry(id).or_insert_with(|| Watch {
-            version: f.version.clone(),
-            since: now,
-        });
-        if w.version != f.version {
-            w.version = f.version.clone();
-            w.since = now;
-        }
-        let since = w.since;
+        let since = if f.lease.reader {
+            // A hold: the time is kept in the store value of this process, so
+            // that it counts over rounds (see [`crate::HoldWatch`]).
+            let mut seen = self.store.holds.0.lock().unwrap();
+            let w = seen.entry(id).or_insert_with(|| (f.version.clone(), now));
+            if w.0 != f.version {
+                *w = (f.version.clone(), now);
+            }
+            w.1
+        } else {
+            let w = self.watch.entry(id).or_insert_with(|| Watch {
+                version: f.version.clone(),
+                since: now,
+            });
+            if w.version != f.version {
+                w.version = f.version.clone();
+                w.since = now;
+            }
+            w.since
+        };
         let (verdict, proof) = match &self.store.lease_home {
             Some(home) => home.judge(f.lease.id, f.lease.alive.as_ref()),
             None => (Verdict::Unknown, None),
@@ -722,11 +733,26 @@ impl Collector<'_> {
         Ok(true)
     }
 
-    /// Step 2. Waits until each lease that is there now did something, or
-    /// counts as dead.
+    /// Step 2. Waits until each writer lease that is there now did something,
+    /// or counts as dead. A hold (the lease of a reader) is never waited for:
+    /// a hold keeps its commit as long as it is there (step 4 and step 8 read
+    /// it), so nothing here depends on it, and a live hold of a mount renews
+    /// only each 5 minutes. A dead hold is ended when this process saw its
+    /// record unchanged for `expire` over several rounds, or at once with the
+    /// proof of the same kernel (see [`Collector::look`]). A process that sees
+    /// a hold for the first time (a single `slicefs gc`) does not end it.
     fn expire(&mut self) -> Result<()> {
-        let mut left = self.leases()?;
+        let all = self.leases()?;
+        let (holds, mut left): (Vec<Found>, Vec<Found>) =
+            all.into_iter().partition(|f| f.lease.reader);
         left.retain(|f| f.lease.id != self.writer.id());
+        let mut present = HashSet::new();
+        for f in &holds {
+            present.insert((f.space, f.key.clone(), f.lease.id));
+            self.look(f)?;
+        }
+        // A hold that is gone (ended, or closed by its owner) is forgotten.
+        self.store.holds.0.lock().unwrap().retain(|k, _| present.contains(k));
         loop {
             let mut still = Vec::new();
             for f in left {

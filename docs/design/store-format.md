@@ -345,11 +345,12 @@ A hold lease is renewed about every 5 minutes. The period is
 `Tuning::hold_renew_every`: 5 minutes, or one third of `expire` when that
 value is less. A writer lease is renewed every 15 seconds with the default
 values. The takeover watch of a restarted machine needs this fast renewal. A
-clean close removes the hold record at once. The collector ends a hold only in
-these two cases: the record does not change for `expire` (15 minutes), or the
-lock file of its owner shows that the owner is dead. A collector round that
-starts while a hold is live waits for the next change of the record of that
-hold. Thus the round can wait up to 5 minutes.
+clean close removes the hold record at once. The collector ends a hold in two
+cases: its own process saw the record unchanged for `expire` (15 minutes) over
+several rounds, or the lock file of its owner shows that the owner is dead. A
+collector round never waits for a hold. A single `slicefs gc` that sees a hold
+for the first time does not end it, unless the lock file of its owner shows
+that the owner is dead.
 
 ## Store lock
 
