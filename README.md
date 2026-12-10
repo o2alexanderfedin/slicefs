@@ -41,7 +41,8 @@ Linux and macOS, and you use it as a normal POSIX file system.
   writes stores of format 10 only. See [docs/user/upgrade.md](docs/user/upgrade.md).
 - No release is published yet. See [Releases](#releases).
 - A file can be at most 1 TiB.
-- On one machine, only one writable mount of a store can run at a time.
+- On one machine, only one mount of a store can run at a time. A
+  `--read-only` mount is not counted.
 - SliceFS runs in user space, so each request costs more than in a kernel
   file system.
 - For all guarantees and limits, see [docs/user/limits.md](docs/user/limits.md).
@@ -50,7 +51,7 @@ Linux and macOS, and you use it as a normal POSIX file system.
 
 | Platform | FUSE | Notes |
 |---|---|---|
-| Linux | libfuse, through the `fuser` crate | Needs `/dev/fuse`. |
+| Linux | The `fuser` crate, which mounts through `fusermount3` or `fusermount` | Needs `/dev/fuse`. |
 | macOS 26 or later | [FUSE-T](https://www.fuse-t.org/) 1.2 or later, FSKit backend only | Enable FUSE-T in System Settings > General > Login Items & Extensions > File System Extensions. |
 
 Other platforms are not supported. SliceFS builds against a patched copy of
@@ -60,13 +61,13 @@ Other platforms are not supported. SliceFS builds against a patched copy of
 ## Build
 
 The repository has no pinned toolchain file. The crates use Rust edition
-2024. CI builds with Rust 1.100.0 on Linux (the Docker image of
+2021 or 2024. CI builds with Rust 1.100.0 on Linux (the Docker image of
 `scripts/docker-linux-test/Dockerfile`).
 
 Install the platform parts first:
 
 ```sh
-# Linux (Debian or Ubuntu)
+# Linux (Debian or Ubuntu; the packages of the CI image)
 sudo apt-get install libfuse-dev fuse pkg-config
 
 # macOS
@@ -107,6 +108,7 @@ slicefs seed ./store ./src
 # Mount it (the command stays in the foreground; it makes ./mnt if needed)
 slicefs mount --store ./store ./mnt &
 
+# When the mount is ready:
 ls ./mnt
 cp file.bin ./mnt/
 
@@ -139,6 +141,7 @@ Example of refs (output of a real run, IDs shortened by the tool):
 
 ```sh
 $ slicefs root commit ./store -m "first" --snapshot --name v1
+note: ref 01a2623b-2fe2-7cd2-89b9-7e96925ad39f has no change since commit 1eabc4245b94eb92ca838db74027d00762a763f4a94b6f483ae424d00f5acff138; the message is not stored
 1eabc4245b94eb92ca838db74027d00762a763f4a94b6f483ae424d00f5acff138
 01a2623b-3169-7b3f-ac6c-6deed70f3fa8
 $ slicefs pin add ./store --ref v1 --name keep-v1 --ttl 7d
@@ -151,12 +154,13 @@ ID          KIND    NAME     TARGET        PARENT        CREATED               E
 01a2623b31  tag     v1       abc4245b94eb  01a2623b2fe2  2026-12-10T23:12:56Z  -                     -       -      -
 01a2623b32  pin     keep-v1  abc4245b94eb  01a2623b3169  2026-12-10T23:12:56Z  2026-12-17T23:12:56Z  -       -      -
 01a2623b33  branch  dev      abc4245b94eb  01a2623b3169  2026-12-10T23:12:56Z  -                     -       -      -
-$ slicefs mount --store ./store --root v1 ./mnt-v1 &     # read-only
 $ slicefs gc ./store
 expiry: no ended ref
 gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
 store disk usage: before 908381 bytes (2 packs), after 908381 bytes (2 packs)
 ```
+
+To mount the tag `v1` read-only: `slicefs mount --store ./store --root v1 ./mnt-v1`.
 
 ## Main mount options
 
@@ -182,8 +186,7 @@ memory.
 | `--dirty-expire SECS` | `30` | Store dirty data that is SECS seconds old. |
 
 SIZE is bytes, or a number with K, M or G (1024-based). Each dirty SIZE must
-be at least `4M`. SECS must be at least 1. The memory of a mount for dirty
-data and metadata is about `--dirty-budget` plus `--meta-cache-size`.
+be at least `4M`. SECS must be at least 1.
 
 Each option in these tables also has a `SLICEFS_MOUNT_*` variable and a key in the
 `--config` file. See [docs/user/config.md](docs/user/config.md).
