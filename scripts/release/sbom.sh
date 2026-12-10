@@ -14,12 +14,12 @@
 #          metadata.component with the name of its binary, slicefs, and not in
 #          components. The check wants that name and the version of slicefs-cli.
 #   unified  cargo-cyclonedx 0.5.10 reads the resolve graph of cargo metadata. That
-#          graph turns on each feature for the whole workspace (also features that
-#          dev-dependencies and other members turn on), so it has more optional
-#          crates than the build, which uses feature resolver 2 (what cargo tree shows).
-#          Such crates are in Cargo.lock but not in the binary. The check allows an
-#          extra crate only when it is in that graph (normal and build edges from
-#          slicefs-cli), and the SBOM must have each crate of that graph.
+#          graph, like Cargo.lock, has optional crates that the feature resolver
+#          does not turn on (cargo tree, the build, does not show them; for
+#          slicefs 0.1.0: 25 crates, for example js-sys, valuable, wit-parser).
+#          They are not in the binary. The check allows an extra crate only when
+#          it is in that graph (normal and build edges from slicefs-cli), and the
+#          SBOM must have each crate of that graph.
 # Every crate of cargo tree must be in the SBOM; there is no class for a missing crate.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -83,8 +83,8 @@ tree_set() {
   fi | awk 'NF >= 2 { v = $2; sub(/^v/, "", v); print $1 " " v }' | LC_ALL=C sort -u
 }
 
-# A home or user path at the start of a path (the rule of safety-report.sh).
-HOME_PATH_RE='(^|[^[:alnum:]_.}-])/(home|Users|root)/'
+# A home or user path (the rule of safety-report.sh for the logs).
+HOME_PATH_RE='/home/|/Users/|/root/'
 esc_ere() { printf '%s' "$1" | sed -e 's/[][\.*^$+?(){}|]/\\&/g'; }
 
 # "name version" of every top-level component of the SBOM (the root is metadata.component).
@@ -130,7 +130,7 @@ cmd_check() {
   jq -e '.components // [] | any(.name == "fuser")' "$f" >/dev/null || die "$f: no fuser component (the vendored FUSE crate must be listed)"
   if grep -qE "$HOME_PATH_RE" "$f"; then
     echo "SBOM FAILED: a home or user path is in the SBOM:" >&2
-    grep -oE ".{0,40}$HOME_PATH_RE[^\"]{0,40}" "$f" | head -n 5 | sed 's/^/  /' >&2
+    grep -oE ".{0,40}($HOME_PATH_RE)[^\"]{0,40}" "$f" | head -n 5 | sed 's/^/  /' >&2
     exit 1
   fi
   tmp=$(new_tmpdir)

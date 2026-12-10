@@ -129,6 +129,15 @@ self_test() {
   copy_logs htmlroot
   printf '<pre>/root/src/crates/a.rs</pre>\n' >> "$tmp/htmlroot/safety-coverage/coverage/html/index.html"
   st_run "a /root/ path in the HTML" 1 run v1.2.3 "$tmp/htmlroot" "$tmp/out-htmlroot"
+  copy_logs linkroot
+  printf 'note: link arguments -L/root/x/lib\n' >> "$tmp/linkroot/safety-tsan/safety-tsan.log"
+  st_run "a /root/ path after a letter in a log" 1 run v1.2.3 "$tmp/linkroot" "$tmp/out-linkroot"
+  st_has "names it" "-L/root/x/lib"
+  copy_logs htmlname
+  mkdir -p "$tmp/htmlname/safety-coverage/coverage/html/coverage/home/u"
+  printf '<html></html>\n' > "$tmp/htmlname/safety-coverage/coverage/html/coverage/home/u/a.rs.html"
+  st_run "a home path as an HTML folder name" 1 run v1.2.3 "$tmp/htmlname" "$tmp/out-htmlname"
+  st_has "names the file" "coverage/home/u"
 
   # Missing and failed tools.
   copy_logs nokani
@@ -323,10 +332,12 @@ tsan_skips() {
     END { if (!found) exit 3 }' "$SRC/scripts/safety/tsan.sh"
 }
 
-# A home or user path: /home/, /Users/ or /root/ at the start of a path. The
-# character before it is not part of a name, so the source text
-# format!("{}/root/{}") in the coverage HTML pages is no home path.
-HOME_PATH_RE='(^|[^[:alnum:]_.}-])/(home|Users|root)/'
+# A home or user path. The check of the logs, the report and all file names
+# uses HOME_PATH_RE. The coverage HTML pages hold the source text, which can
+# have such a word inside code, for example format!("{}/root/{}"); there the
+# check uses HTML_HOME_PATH_RE, which matches only at the start of a path.
+HOME_PATH_RE='/home/|/Users/|/root/'
+HTML_HOME_PATH_RE='(^|[^[:alnum:]_.}-])/(home|Users|root)/'
 
 # The sed program that replaces runner and home paths.
 esc_ere() { printf '%s' "$1" | sed -e 's/[][\.*^$+?(){}|]/\\&/g'; }
@@ -476,7 +487,8 @@ main() {
 
   scrub_setup
   scrub_tree "$pack"
-  bad=$(grep -rnE "$HOME_PATH_RE" "$pack" | sed "s|^$tmpd/||" | cut -c 1-300 | head -n 20 || true)
+  bad=$( { grep -rnE "$HOME_PATH_RE" --exclude-dir=html "$pack" || true; grep -rnE "$HTML_HOME_PATH_RE" "$pack/coverage/html" || true; } \
+    | sed "s|^$tmpd/||" | cut -c 1-300 | head -n 20)
   names=$(cd "$tmpd" && find "safety-reports-$version" | grep -E "$HOME_PATH_RE" | head -n 20 || true)
   if [ -n "$bad$names" ]; then
     echo "SAFETY-REPORT FAILED: a home or user path is left after the scrub:" >&2
