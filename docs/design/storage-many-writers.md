@@ -34,11 +34,11 @@ a branch is only a pointer to a hash. So:
 | find a copy (dedup) | none | the tables of the packs, read at the open |
 | read an object | none | the hash is checked |
 | open a writer | 1 create of its lease, 1 read of `gc/state` | 3 |
-| renew (each 30 s) | 1 read of `gc/state`, 1 swap of the lease | 3 |
+| renew (a writer: 15 s after the end of the last renewal) | 1 read of `gc/state`, 1 swap of the lease | 3 |
 | commit to a branch | 1 swap of the branch record; 1 read for each pack that the collector moved | 1, and the check before publish (3) |
 | publish a tag | 2 swaps of the lease, 1 create-once of the tag | 2, and 3: the collector sees the tag while it is not there yet |
 | open a branch | 1 swap of its record | 1 |
-| read a tag or a head | 1 read of its pointer; with a hold also 1 create of a lease, 1 second read, and 1 swap each 30 s | 3: a long read keeps its commit |
+| read a tag or a head | 1 read of its pointer; with a hold also 1 create of a lease, 1 second read, and 1 swap each 5 minutes | 3: a long read keeps its commit |
 | collect | its own state, the leases, all pointers, and the doomed list | 3 |
 
 ## Words
@@ -304,6 +304,10 @@ time. A new collector drops the condemned list and deletes the doomed packs.
    ended, or says that it saw this round.
 8. Read all leases (saved packs, `Committing`, holds), **then** all tags and branch
    heads, **then** all leases again. Follow only what step 4 did not have.
+   Then read the live names again. When they are not the same as in this step
+   (a name was made or changed), doom nothing in this round: step 10 swaps an
+   empty doomed list, and the next round tries again. The round counts as
+   `skipped`.
 9. A condemned pack stays when a lease saved it, or when it has a live object
    that no other good pack has. "Good" means: not condemned, and its table reads.
 10. **Doom** the rest: swap. From here there is no way back.
@@ -394,7 +398,7 @@ So there is no such P.
 | B14 | A tombstone is removed while a create runs. | The removal is of its version only, so the create wins. |
 | B15 | A journal folder is copied to a second place or host while its writer lives. | The copy has another lock file, so it is row 3 (the digest `kernel_file` is not equal). The open waits, sees the renewal, and gives BranchBusy. Force evicts the live writer. The next swap of that writer fails (LeaseLost), so there is no double commit. |
 | B16 | A journal folder is copied while its writer is dead. | This is row 3 again. The copy has another lock file, so it never takes the branch at once. It waits for `expire`. |
-| B17 | A fork or an adopt occurs after the collector read the names, and the source is deleted. | The hold of the reader is in a lease. The collector reads the leases again after the names (B8). Thus the packs stay. This is true while the reader keeps its hold: the caller closes the reader after the call. One gap is left: a hold that ends before the second read, with a name that came after the read of the names. A pin, a tag or a temporary branch of an older commit (not the head of the source) has no hold of its root. The writer of the new ref pins each object of the closure of that commit. Thus each object is a hit (A20). A pack that a round condemned or doomed gives no hit. Then the call is refused. |
+| B17 | A fork or an adopt occurs after the collector read the names, and the source is deleted. | The hold of the reader is in a lease. The collector reads the leases again after the names (B8). Thus the packs stay. This is true while the reader keeps its hold: the caller closes the reader after the call. A hold can end before the second read of the leases, with a name that came after the read of the names. The collector reads the live names again after step 8. A new or changed name then makes the round doom nothing (#325). A pin, a tag or a temporary branch of an older commit (not the head of the source) has no hold of its root. The writer of the new ref pins each object of the closure of that commit. Thus each object is a hit (A20). A pack that a round condemned or doomed gives no hit. Then the call is refused. |
 | B18 | A writer hangs (`SIGSTOP`). It is not dead. | It holds its flock. So an open of the same home gives BranchBusy, also after `expire`. The sweep, `root keep` and `root delete` keep its branch. Force is the explicit way out. |
 | B19 | The machine restarts, and a mount lived there. | This is row 2: the machine id is the same and the boot id is another. The open watches for one `renew` and one `poll`. Then it takes the branch. |
 | B20 | The machine id is cloned (a golden image, a VM template, or one configured file on two hosts), and the clone lives. | The watch of row 2 sees the renewal of the live clone. A live writer starts a renewal half a `renew` after the end of the last renewal. No tag call holds the lock of its lease record. Thus its record changes in each watch, also when a renewal takes seconds. So the open gives BranchBusy, and the delete paths keep the branch. A clone that is paused for more than one `renew` can be evicted. Its next swap fails with LeaseLost, so there is no second commit. Each machine needs its own id. |
@@ -486,24 +490,31 @@ commit that cannot be read is an error "damaged", never "does not exist".
 
 | Setting | Value | Why |
 |---|---|---|
-| `renew` | 30 s | a renewal also answers the collector |
+| `renew` | 30 s | the watch of a restarted machine waits `renew` and one `poll` for a change of the record |
+| renewal of a writer | 15 s after the end of the last one (`renew_every`, half of `renew`) | a renewal also answers the collector; a renewal that takes up to half of `renew` still lands in the watch |
+| renewal of a hold | 5 min, or a third of `expire` when that is less (`hold_renew_every`) | nobody watches a hold for a takeover; each renewal is paid requests on S3 |
+| `poll` | 2 s | the time between two looks of somebody who waits |
 | `expire` | 15 min | must be longer than a request can take (2 min, and 4 tries) |
 | `grace` | 0 | more than 0 only helps readers with no hold |
+| tombstone grace | 24 h | `--name-grace` of `slicefs gc` |
 
 All users of a store take the same `expire`. A collector that takes a shorter one
 ends writers that are only slow. They get a clear error, and no data is lost.
 
 A collection waits for a sign of life of each writer. When all writers live, it
-takes one `renew`. When one writer is dead, the time depends on its proof:
+takes about one renewal period of a writer. When one writer is dead, the time depends on its proof:
 
 - row 1: no wait,
 - row 2 and no proof: one `expire`.
 
 ## The mount and the lease
 
-A writable mount (`slicefs mount`) renews the lease of its branch every `renew`
-from a thread that holds no SliceFS lock (`slicefs_cli::lease::RenewThread`). It
-stops at the unmount, before the writer gives the lease back.
+A writable mount (`slicefs mount`) renews the lease of its branch every
+`renew_every` (15 s) from a thread that holds no SliceFS lock
+(`slicefs::lease::RenewThread`). A reader with a hold (a mount of a tag or a
+pin, a `--read-only` mount, a read-only mount of a store that this release can
+only read) renews every `hold_renew_every` (5 min). The thread stops at the
+unmount, before the writer gives the lease back.
 
 - **Lease lost.** Another writer took the branch (a `--force-takeover`, or a stall
   longer than `expire`). The next renew gets `LeaseLost`; the front is failed, and
@@ -524,12 +535,12 @@ stops at the unmount, before the writer gives the lease back.
 
 | Test | What it does |
 |---|---|
-| `storage-engine/tests/each_step.rs` | one fault at each single call of one actor: killed before, killed after, killed while the request is on its way, no answer, late, short sleep, long sleep |
-| `storage-engine/tests/model.rs` | 4 tag writers, 3 branch writers, 2 collectors, 2 readers, 1 deleter, faults from a seed |
-| `storage-cli/tests/processes.rs` | real processes, and some are killed |
-| `storage-engine/tests/takeover.rs` | the three rows of the takeover of the own branch, the delete paths, force, and the progress of a wait, on a clock that no test waits for |
-| `storage-engine/tests/branch_log_faults.rs` | faults of the journal (torn tail, failed sync, another machine had the branch) on a journal in RAM |
-| `slicefs-cli/tests/lease_tests.rs` | the mount: the renew thread keeps the lease, a lost lease turns changes into EIO and keeps reads, the busy, wait and force messages, a killed writer (a child process) and the remount on the same home, with and without force |
+| `crates/storage-engine/tests/each_step.rs` | one fault at each single call of one actor: killed before, killed after, killed while the request is on its way, no answer, late, short sleep, long sleep |
+| `crates/storage-engine/tests/model.rs` | 4 tag writers, 3 branch writers, 2 collectors, 2 readers, 1 deleter, faults from a seed |
+| `crates/storage-cli/tests/processes.rs` | real processes, and some are killed |
+| `crates/storage-engine/tests/takeover.rs` | the three rows of the takeover of the own branch, the delete paths, force, and the progress of a wait, on a clock that no test waits for |
+| `crates/storage-engine/tests/branch_log_faults.rs` | faults of the journal (torn tail, failed sync, another machine had the branch) on a journal in RAM |
+| `crates/slicefs-cli/tests/lease_tests.rs` | the mount: the renew thread keeps the lease, a lost lease turns changes into EIO and keeps reads, the busy, wait and force messages, a killed writer (a child process) and the remount on the same home, with and without force |
 
 After each run a checker looks at the store: each tag and each head reads back
 whole, each tag has one winner, no commit with Ok is lost, and in the end only
