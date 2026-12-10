@@ -138,6 +138,7 @@ crates/slicefs/src/signals[.]rs@*@libc::fcntl@not-storage@fd flags
 crates/chunk-store/src/sync[.]rs|crates/chunk-store/src/lock_stats[.]rs@*@try_lock|TryLockError@not-storage@a std::sync mutex
 crates/metadata/src/store[.]rs@*@apply_lock[.]try_lock@not-storage@a std::sync mutex
 crates/slicefs/src/filesystem[.]rs@*@shared[.]try_lock@not-storage@a std::sync mutex
+crates/slicefs/src/filesystem[.]rs@hold_shared_until@TryLockError@not-storage@a std::sync lock of the commit gate (a bounded wait)
 crates/slicefs/src/header[.]rs@refuse_format_file|has_engine_dirs|has_data|only_engine_leftovers|install_new@*@store-path@the store dir checks and create of header.rs (43-05)
 crates/slicefs/src/content[.]rs@require_store@*@store-path@the store dir probes of require_store (43-05)
 crates/slicefs/src/content[.]rs@fs_space@*@store-path@the free space of the store dir (43-04)
