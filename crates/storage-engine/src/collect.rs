@@ -860,7 +860,7 @@ impl Collector<'_> {
     /// a time. This is the one rule for what a live name is.
     fn walk_names(
         &mut self,
-        each: &mut dyn FnMut(Space, &str, Option<&Commit>) -> Result<()>,
+        each: &mut OnName<'_>,
     ) -> Result<()> {
         let page = self.store.t.page.max(1);
         for space in [Space::Name, Space::Branch] {
@@ -1459,6 +1459,10 @@ fn has<const N: usize>(files: &mut [Cursor<N>], rec: &[u8; N]) -> Result<bool> {
 }
 
 /// Takes a live id and its places.
+/// What `walk_names` calls for each live name: its space, its name and its
+/// head commit (`None` for a branch with no commit).
+type OnName<'a> = dyn FnMut(Space, &str, Option<&Commit>) -> Result<()> + 'a;
+
 type OnPlaces<'a> = dyn FnMut(&[u8; ID], &[(u8, usize, u32)]) -> Result<()> + 'a;
 
 /// Gives each live id, one time, with its places: how good, the pack and the

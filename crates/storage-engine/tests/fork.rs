@@ -426,8 +426,7 @@ fn round(
         }),
     ]);
     assert_eq!(stage.load(Ordering::SeqCst), 3, "the collector stopped at all places");
-    let did = *done.lock().unwrap();
-    did
+    *done.lock().unwrap()
 }
 
 /// Reads all of the branch or the tag `new`, with no hold.
