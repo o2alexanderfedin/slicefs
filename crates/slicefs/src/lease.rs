@@ -463,9 +463,10 @@ mod tests {
         on_wait(info(1));
         on_wait(info(2));
         assert_eq!(lines.lock().unwrap().len(), 1, "the second look is inside the period");
-        std::thread::sleep(Duration::from_millis(120));
-        on_wait(info(3));
-        assert_eq!(lines.lock().unwrap().len(), 2);
+        // The period is on the time that the open waited (the engine clock),
+        // not on real time: a look past the period prints at once.
+        on_wait(info(81));
+        assert_eq!(lines.lock().unwrap().len(), 2, "the third look is past the period of the first line");
         assert!(!opts.force_takeover);
     }
 }
