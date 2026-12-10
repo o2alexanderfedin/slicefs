@@ -24,14 +24,15 @@ use fuser::{
 use crate::filesystem::{SliceFsFilesystem, TTL};
 use crate::pool::{Pool, DRAIN_WAIT};
 use crate::request::{RequestScope, REQUEST_MAX};
+use crate::retry::{retry_or_park, RetryPark};
 use crate::util::ts;
 use crate::handlers::{
     handle_create, handle_fsyncdir, handle_getattr, handle_getlk,
     handle_getxattr, handle_link, handle_listxattr, handle_lookup, handle_mkdir,
     handle_mknod, handle_open, handle_read_fh, handle_readlink,
     handle_release, handle_removexattr, handle_rename, handle_rmdir, handle_setattr,
-    handle_setxattr_flags, handle_statfs, handle_symlink, handle_unlink, handle_write_admitted, handle_write_retrying,
-    busy_retrying, flush_once, fsync_wal, AttrResult, CreateResult, DataResult, EmptyResult, EntryResult, Fails,
+    handle_setxattr_flags, handle_statfs, handle_symlink, handle_unlink, handle_write_admitted,
+    flush_once, fsync_wal, AttrResult, CreateResult, DataResult, EmptyResult, EntryResult, Fails,
     LockResult, OpenResult, StatfsResult, WriteResult, XattrResult,
 };
 
@@ -58,10 +59,12 @@ macro_rules! fuse_trace {
 /// The file system as the FUSE session owns it. fuser takes the file system
 /// by value; this shares it, so the GC thread of the mount can reach it too.
 /// With a pool, the request jobs run on its workers; with none (one
-/// worker), they run on the FUSE reader thread.
+/// worker), they run on the FUSE reader thread. A write, flush or fsync that
+/// meets a busy store is parked (`retry::RetryPark`) and the thread goes on.
 pub struct MountedFs {
     fs: Arc<SliceFsFilesystem>,
     pool: Option<Pool>,
+    park: Arc<RetryPark>,
 }
 
 impl std::ops::Deref for MountedFs {
@@ -72,9 +75,18 @@ impl std::ops::Deref for MountedFs {
 }
 
 impl MountedFs {
-    /// The session value of `fs`; `pool` is `None` for one worker.
+    /// The session value of `fs`. `pool` is `None` for one worker; `park` is
+    /// the retry thread of the mount (started with the pool).
+    pub fn with_park(fs: Arc<SliceFsFilesystem>, pool: Option<Pool>, park: RetryPark) -> Self {
+        MountedFs { fs, pool, park: Arc::new(park) }
+    }
+
+    /// `with_park` with a park of its own, for the tests.
+    #[cfg(test)]
     pub fn new(fs: Arc<SliceFsFilesystem>, pool: Option<Pool>) -> Self {
-        MountedFs { fs, pool }
+        let progress = pool.as_ref().map_or_else(Default::default, Pool::progress);
+        let park = RetryPark::start(progress).expect("the retry thread starts");
+        MountedFs::with_park(fs, pool, park)
     }
 
     /// Run a request job: on this (reader) thread with no pool, else on a
@@ -89,7 +101,13 @@ impl MountedFs {
             job();
         };
         match &self.pool {
-            None => job(),
+            None => {
+                // The reader thread runs the job: as on a worker, a cell or
+                // stripe lock taken outside the commit gate panics (debug
+                // builds; #174 IN-04).
+                chunk_store::sync::rank::require_gate(true);
+                job()
+            }
             Some(pool) => pool.submit(weight, Box::new(job)),
         }
     }
@@ -135,26 +153,68 @@ fn releasedir_request(fs: &SliceFsFilesystem, fh: u64) -> Result<(), i32> {
     })
 }
 
-/// One `flush` request: each attempt runs in its own `serve`, so the pause
-/// between two attempts after a busy store (`busy_retrying`) holds no commit
-/// gate.
-fn flush_request(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
-    flush_attempts(fs, || flush_once(fs, ino, fh))
+/// One `flush` request. Each attempt runs in its own `serve`, so no commit
+/// gate is held between two attempts. If the first attempt meets a busy store,
+/// the request is parked and the thread goes on (`retry::retry_or_park`); the
+/// retry thread sends the reply.
+fn flush_request(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u64, reply: ReplyEmpty) {
+    retry_or_park(
+        fs,
+        park,
+        "flush",
+        ino,
+        0,
+        || serve(fs, || flush_once(fs, ino, fh)),
+        || {
+            let fs = Arc::clone(fs);
+            Box::new(move || serve(&fs, || flush_once(&fs, ino, fh)))
+        },
+        move |r| match r {
+            EmptyResult::Ok => {
+                fuse_trace!("[{}][FUSE] flush: EXIT ino={}, fh={} -> ok", ts(), ino, fh);
+                reply.ok();
+            }
+            EmptyResult::Error(e) => {
+                fuse_trace!("[{}][FUSE] flush: EXIT ino={}, fh={} -> error {}", ts(), ino, fh, e);
+                reply.error(Errno::EIO);
+            }
+        },
+    );
 }
 
-/// The attempts of `flush_request`, each in its own `serve` (`once` is one
-/// try of the flush).
-fn flush_attempts(fs: &SliceFsFilesystem, mut once: impl FnMut() -> EmptyResult) -> EmptyResult {
-    busy_retrying(fs, "flush", || serve(fs, &mut once))
-}
-
-/// One `fsync` request: the flush attempts as in `flush_request`, then the
-/// durability step (`flush_wal`) in its own `serve`.
-fn fsync_request(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
-    match flush_request(fs, ino, fh) {
-        EmptyResult::Ok => serve(fs, || fsync_wal(fs)),
-        failed => failed,
-    }
+/// One `fsync` request: the flush as in `flush_request`, then the durability
+/// step (`flush_wal`) in its own `serve`, on the thread that completed the
+/// flush (the request thread, or the retry thread for a parked request).
+fn fsync_request(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u64, reply: ReplyEmpty) {
+    let wal_fs = Arc::clone(fs);
+    retry_or_park(
+        fs,
+        park,
+        "fsync",
+        ino,
+        0,
+        || serve(fs, || flush_once(fs, ino, fh)),
+        || {
+            let fs = Arc::clone(fs);
+            Box::new(move || serve(&fs, || flush_once(&fs, ino, fh)))
+        },
+        move |r| match r {
+            EmptyResult::Ok => match serve(&wal_fs, || fsync_wal(&wal_fs)) {
+                EmptyResult::Ok => {
+                    fuse_trace!("[{}][FUSE] fsync: EXIT ino={}, fh={} -> ok", ts(), ino, fh);
+                    reply.ok();
+                }
+                EmptyResult::Error(e) => {
+                    fuse_trace!("[{}][FUSE] fsync: EXIT ino={}, fh={} -> error {}", ts(), ino, fh, e);
+                    reply.error(Errno::EIO);
+                }
+            },
+            EmptyResult::Error(e) => {
+                fuse_trace!("[{}][FUSE] fsync: EXIT ino={}, fh={} -> error {}", ts(), ino, fh, e);
+                reply.error(Errno::EIO);
+            }
+        },
+    );
 }
 
 /// The rename flags in the encoding of `handle_rename` and the write log:
@@ -193,39 +253,63 @@ struct WriteReq {
 /// One WRITE: the budget admission with no lock held (Phase 20), then the
 /// handler inside `serve`, then the reply. With no pool, `data` is the
 /// borrowed request payload (no copy); with a pool, it is the job's copy.
-fn write_job(fs: &SliceFsFilesystem, w: WriteReq, data: &[u8], reply: ReplyWrite) {
+///
+/// The first attempt runs here. If it meets a busy store, the request is
+/// parked with a copy of the payload and this returns at once: the retry
+/// thread tries again and sends the reply (`retry::retry_or_park`). The time
+/// from the park to the reply is printed as `busy_wait_ms` (IN-02), apart from
+/// the `gate_wait_ms` of the first attempt. Each
+/// attempt asks for its own budget admission (#174 IN-01): the answer of an
+/// earlier attempt can be 60 s old.
+fn write_job(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, w: WriteReq, data: &[u8], reply: ReplyWrite) {
     let _scope = RequestScope::enter(REQUEST_MAX);
-    let t_throttle = Instant::now();
-    let admit = fs.throttle_write();
-    let throttle = t_throttle.elapsed();
-    fuse_trace!("[{}][FUSE] write: ENTRY ino={}, fh={}, offset={}, data_len={}, write_flags={:#x}, flags={:#x}, lock_owner={:?}", ts(), w.ino, w.fh, w.offset, data.len(), w.write_flags, w.flags, w.lock_owner);
-    let t_serve = Instant::now();
-    let mut handle = Duration::ZERO;
-    let handled = handle_write_retrying(fs, || {
-        let (r, handled_in) = serve(fs, || {
-            let t_handle = Instant::now();
-            // The open flags of the request: O_APPEND writes at the end of file.
-            let r = handle_write_admitted(fs, w.fh, w.offset, data, w.flags, admit);
-            (r, t_handle.elapsed())
-        });
-        handle += handled_in;
-        r
-    });
-    // The serve time less the handler time: the gate wait (and its release).
-    let gate_wait = t_serve.elapsed().saturating_sub(handle);
+    // The time of the first attempt: the throttle, the gate wait, the handler.
+    let mut first = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+    retry_or_park(
+        fs,
+        park,
+        "write",
+        w.ino,
+        data.len(),
+        || {
+            let t_throttle = Instant::now();
+            let admit = fs.throttle_write();
+            let throttle = t_throttle.elapsed();
+            fuse_trace!("[{}][FUSE] write: ENTRY ino={}, fh={}, offset={}, data_len={}, write_flags={:#x}, flags={:#x}, lock_owner={:?}", ts(), w.ino, w.fh, w.offset, data.len(), w.write_flags, w.flags, w.lock_owner);
+            let t_serve = Instant::now();
+            let (r, handle) = serve(fs, || {
+                let t_handle = Instant::now();
+                // The open flags of the request: O_APPEND writes at the end of file.
+                let r = handle_write_admitted(fs, w.fh, w.offset, data, w.flags, admit);
+                (r, t_handle.elapsed())
+            });
+            // The serve time less the handler time: the gate wait (and its release).
+            first = (throttle, t_serve.elapsed().saturating_sub(handle), handle);
+            r
+        },
+        || {
+            let fs = Arc::clone(fs);
+            let data = data.to_vec();
+            Box::new(move || {
+                let admit = fs.throttle_write();
+                serve(&fs, || handle_write_admitted(&fs, w.fh, w.offset, &data, w.flags, admit))
+            })
+        },
+        move |r| match r {
+            WriteResult::Ok(n) => {
+                fuse_trace!("[{}][FUSE] write: EXIT ino={}, fh={} -> ok, written={} bytes", ts(), w.ino, w.fh, n);
+                reply.written(n);
+            }
+            WriteResult::Error(e) => {
+                fuse_trace!("[{}][FUSE] write: EXIT ino={}, fh={} -> error {}", ts(), w.ino, w.fh, e);
+                reply.error(Errno::from_i32(e));
+            }
+        },
+    );
+    let (throttle, gate_wait, handle) = first;
     if (throttle + gate_wait + handle).as_millis() >= 50 {
         eprintln!("[t={}][slow-write] ino={} offset={} len={} throttle_ms={} gate_wait_ms={} handle_ms={}",
             crate::util::epoch(), w.ino, w.offset, data.len(), throttle.as_millis(), gate_wait.as_millis(), handle.as_millis());
-    }
-    match handled {
-        WriteResult::Ok(n) => {
-            fuse_trace!("[{}][FUSE] write: EXIT ino={}, fh={} -> ok, written={} bytes", ts(), w.ino, w.fh, n);
-            reply.written(n);
-        }
-        WriteResult::Error(e) => {
-            fuse_trace!("[{}][FUSE] write: EXIT ino={}, fh={} -> error {}", ts(), w.ino, w.fh, e);
-            reply.error(Errno::from_i32(e));
-        }
     }
 }
 
@@ -263,6 +347,17 @@ impl Filesystem for MountedFs {
                     std::process::abort();
                 }
             }
+        }
+        // Then the park of the requests that wait for a busy store: run each
+        // one to its end and join the retry thread. It gives up only when no
+        // progress shows for DRAIN_WAIT.
+        if let Err(left) = self.park.close_and_drain(DRAIN_WAIT) {
+            eprintln!(
+                "[{}][FUSE] destroy: {left} parked request(s) not finished after {} s with no progress: abort; the write log replays at the next mount",
+                ts(),
+                DRAIN_WAIT.as_secs()
+            );
+            std::process::abort();
         }
         // Stop and join the flusher before the gate, then the destroy work.
         let ok = self.shutdown();
@@ -492,19 +587,10 @@ impl Filesystem for MountedFs {
         reply: ReplyEmpty,
     ) {
         let (ino, fh, owner) = (ino.0, fh.0, _lock_owner.0);
-        let fs = Arc::clone(&self.fs);
+        let (fs, park) = (Arc::clone(&self.fs), Arc::clone(&self.park));
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] flush: ENTRY ino={}, fh={}, lock_owner={}", ts(), ino, fh, owner);
-            match flush_request(&fs, ino, fh) {
-                EmptyResult::Ok => {
-                    fuse_trace!("[{}][FUSE] flush: EXIT ino={}, fh={} -> ok", ts(), ino, fh);
-                    reply.ok();
-                }
-                EmptyResult::Error(e) => {
-                    fuse_trace!("[{}][FUSE] flush: EXIT ino={}, fh={} -> error {}", ts(), ino, fh, e);
-                    reply.error(Errno::EIO);
-                }
-            }
+            flush_request(&fs, &park, ino, fh, reply);
         });
     }
 
@@ -544,21 +630,12 @@ impl Filesystem for MountedFs {
         reply: ReplyEmpty,
     ) {
         let (ino, fh) = (ino.0, fh.0);
-        let fs = Arc::clone(&self.fs);
+        let (fs, park) = (Arc::clone(&self.fs), Arc::clone(&self.park));
         // `flush_wal` runs in its own `serve`, after the flush attempts
         // (`fsync_request`), so no attempt pause holds the commit gate.
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] fsync: ENTRY ino={}, fh={}, datasync={}", ts(), ino, fh, _datasync);
-            match fsync_request(&fs, ino, fh) {
-                EmptyResult::Ok => {
-                    fuse_trace!("[{}][FUSE] fsync: EXIT ino={}, fh={} -> ok", ts(), ino, fh);
-                    reply.ok();
-                }
-                EmptyResult::Error(e) => {
-                    fuse_trace!("[{}][FUSE] fsync: EXIT ino={}, fh={} -> error {}", ts(), ino, fh, e);
-                    reply.error(Errno::EIO);
-                }
-            }
+            fsync_request(&fs, &park, ino, fh, reply);
         });
     }
 
@@ -737,12 +814,16 @@ impl Filesystem for MountedFs {
         };
         match &self.pool {
             // One worker: on this thread, with the borrowed payload (no copy).
-            None => write_job(&self.fs, w, data, reply),
+            None => {
+                // As in `run` (#174 IN-04).
+                chunk_store::sync::rank::require_gate(true);
+                write_job(&self.fs, &self.park, w, data, reply)
+            }
             // A pool: the job owns a copy of the payload and weighs its length.
             Some(pool) => {
                 let data = data.to_vec();
-                let fs = Arc::clone(&self.fs);
-                pool.submit(data.len(), Box::new(move || write_job(&fs, w, &data, reply)));
+                let (fs, park) = (Arc::clone(&self.fs), Arc::clone(&self.park));
+                pool.submit(data.len(), Box::new(move || write_job(&fs, &park, w, &data, reply)));
             }
         }
     }
@@ -1258,26 +1339,42 @@ mod tests {
         assert!(fs.is_shut_down(), "destroy shut the file system down");
     }
 
-    /// A flush that meets a busy store pauses with no gate held: the debug
-    /// assert of `busy_retrying` at the pause (no ranked lock held, the gate
-    /// has a rank) passes, and the second attempt gives Ok. With the attempt
-    /// and the pause in one `serve`, that assert panics.
+    /// `destroy` runs every parked request to its end before it returns: the
+    /// reply of a flush that was parked is sent by then.
     #[test]
-    fn a_busy_flush_pauses_with_no_gate_held() {
+    fn destroy_drains_the_park() {
         let dir = TempDir::new().unwrap();
         let fs = make_fs(&dir);
-        let mut tries = 0;
-        let r = flush_attempts(&fs, || {
-            tries += 1;
-            if tries == 1 {
+        let mut mfs = MountedFs::new(Arc::clone(&fs), None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let t2 = Arc::clone(&tries);
+        retry_or_park(
+            &fs,
+            &mfs.park,
+            "flush",
+            5,
+            0,
+            || {
                 crate::filesystem::mark_store_busy_for_test();
                 EmptyResult::Error(libc::EIO)
-            } else {
-                EmptyResult::Ok
-            }
-        });
-        assert!(matches!(r, EmptyResult::Ok), "the second attempt gives Ok");
-        assert_eq!(tries, 2);
+            },
+            move || {
+                Box::new(move || {
+                    if t2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                        crate::filesystem::mark_store_busy_for_test();
+                        EmptyResult::Error(libc::EIO)
+                    } else {
+                        EmptyResult::Ok
+                    }
+                })
+            },
+            move |r| tx.send(r).unwrap(),
+        );
+        Filesystem::destroy(&mut mfs);
+        assert!(matches!(rx.try_recv(), Ok(EmptyResult::Ok)), "the parked flush was finished by destroy");
+        assert!(mfs.park.is_empty());
+        assert!(fs.is_shut_down());
     }
 
     /// A request whose deadline has passed gets the failed result from
