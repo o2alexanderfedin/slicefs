@@ -6,20 +6,37 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use storage_engine::{Clock, SystemClock};
 
 /// A stop flag with a wake. [`StopSignal::stop`] sets the flag and wakes
 /// every [`StopSignal::wait`].
-#[derive(Debug)]
 pub struct StopSignal {
     flag: AtomicBool,
     lock: Mutex<()>,
     wake: Condvar,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for StopSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StopSignal").field("stopped", &self.is_stopped()).finish_non_exhaustive()
+    }
 }
 
 impl StopSignal {
-    /// A new signal, not stopped.
+    /// A new signal, not stopped, that waits on the system clock.
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { flag: AtomicBool::new(false), lock: Mutex::new(()), wake: Condvar::new() })
+        Self::with_clock(Arc::new(SystemClock::default()))
+    }
+
+    /// A new signal, not stopped, that waits on `clock`.
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Arc<Self> {
+        Arc::new(Self {
+            flag: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            wake: Condvar::new(),
+            clock,
+        })
     }
 
     /// Set the flag and wake the waiters.
@@ -67,6 +84,49 @@ impl StopSignal {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use storage_engine::ManualClock;
+
+    /// The real time that a test waits for an event that must happen.
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    /// Wait (real time, bounded) until a thread waits on `clock` for `want`.
+    fn until_waiting_for(clock: &ManualClock, want: Duration) {
+        let start = Instant::now();
+        while clock.next_deadline() != Some(want) {
+            assert!(
+                start.elapsed() < LIMIT,
+                "no thread waits on the clock for {want:?}; next deadline: {:?}",
+                clock.next_deadline()
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_loop_on_a_manual_clock_passes_once_per_period() {
+        let period = Duration::from_millis(200);
+        let manual = ManualClock::new();
+        let s = StopSignal::with_clock(manual.clone());
+        let (tx, rx) = mpsc::channel::<u32>();
+        let s2 = Arc::clone(&s);
+        let h = std::thread::spawn(move || {
+            let mut passes = 0;
+            while !s2.wait(period) {
+                passes += 1;
+                tx.send(passes).unwrap();
+            }
+        });
+        for i in 1..=15u32 {
+            until_waiting_for(&manual, period * i);
+            manual.advance(period);
+            assert_eq!(rx.recv_timeout(LIMIT), Ok(i), "the loop did not pass once after advance {i}");
+        }
+        s.stop();
+        // The sender is dropped when the loop ends: no value, and no timeout.
+        assert_eq!(rx.recv_timeout(LIMIT), Err(mpsc::RecvTimeoutError::Disconnected));
+        h.join().unwrap();
+    }
 
     #[test]
     fn a_wait_ends_at_the_stop_or_at_its_time() {
