@@ -23,7 +23,12 @@
 //! its branch). It is host-local and it fences no writer: the engine lease does
 //! that. It tells `unmount` and `stats` that a mount of this store still runs
 //! on this machine, and it keeps a second mount of another branch off the
-//! store on this machine.
+//! store on this machine. The mount clears the content of `mounted.lock` when
+//! it takes the lock. A process that ends when its mount ends (the `slicefs
+//! mount` command) then writes its pid and a line end into the file
+//! ([`record_pid`]). `unmount --store` reads the pid while the lock is held
+//! ([`mount_pid`]) and waits until that process exits: the process can hold
+//! more than the lock until it exits (#433).
 //!
 //! A mount start (a writable mount, and a tag or pin mount of a writable
 //! store) does these steps in this order, after the open of its branch and
@@ -141,6 +146,14 @@ pub(crate) struct Prepared {
     mounted: Option<header::Flock>,
 }
 
+#[cfg(test)]
+impl Prepared {
+    /// `ctl/mounted.lock`, held (`None` on a file system with no `flock`).
+    pub(crate) fn mounted_lock(&self) -> Option<&header::Flock> {
+        self.mounted.as_ref()
+    }
+}
+
 /// The first part of a server start: `ctl/` with mode 0700, every file in
 /// it except the regular files `server.lock` and `mounted.lock` removed, then
 /// the exclusive locks on both. A `ctl` that is not a directory, or that
@@ -181,7 +194,37 @@ pub(crate) fn prepare(places: &impl HostPlaces, store: &Path) -> Result<Prepared
     }
     let lock = take_lock(&dir, SERVER_LOCK, store)?;
     let mounted = take_lock(&dir, MOUNTED_LOCK, store)?;
+    // The pid of a mount before this one is not the pid of this mount
+    // ([`record_pid`]).
+    if let Some(m) = &mounted {
+        m.0.set_len(0)?;
+    }
     Ok(Prepared { dir, lock, mounted })
+}
+
+/// Write `pid` into `ctl/mounted.lock`, which `lock` holds: the pid in
+/// decimal and a line end, as the whole content of the file. Only a process
+/// that ends when its mount ends records its pid: [`mount_pid`] gives it to
+/// `unmount`, which then waits until that process has exited (#433). The
+/// content is valid only while the lock is held; [`prepare`] clears it.
+pub(crate) fn record_pid(lock: &header::Flock, pid: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    // Clear first: a reader never sees a part of an old pid.
+    lock.0.set_len(0)?;
+    lock.0.write_all_at(format!("{pid}\n").as_bytes(), 0)
+}
+
+/// The pid that the mount of `store` recorded in `ctl/mounted.lock`
+/// ([`record_pid`]), while the mount holds that lock. `None` when no mount
+/// holds the lock (the content is then old), when the mount recorded no pid,
+/// when the content is not complete, or when the file cannot be read. The
+/// `ctl/` folder is the one of `places`.
+pub(crate) fn mount_pid(places: &impl HostPlaces, store: &Path) -> Option<u32> {
+    let path = ctl_dir_in(places, store).ok()?.join(MOUNTED_LOCK);
+    let mut text = String::new();
+    File::open(&path).ok()?.take(32).read_to_string(&mut text).ok()?;
+    let pid = text.strip_suffix('\n')?.parse().ok()?;
+    probe_file(&path).is_live().then_some(pid)
 }
 
 /// The `ctl/` folder of `store` on this machine, from `places`.
@@ -976,4 +1019,34 @@ mod tests {
         assert_eq!(listing(dir), vec![(format!("{a}.res.tmp"), false)], "no reply, no claim");
     }
 
+    /// #433: `unmount` gets the recorded pid only while the mount holds
+    /// `mounted.lock`. A free lock means an old pid, and a new mount clears
+    /// the pid of the mount before it.
+    #[test]
+    fn the_recorded_pid_is_read_only_while_the_mount_holds_its_lock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let prepared = prepare(&app(), tmp.path()).unwrap();
+        assert_eq!(mount_pid(&app(), tmp.path()), None, "no pid recorded");
+        record_pid(prepared.mounted.as_ref().unwrap(), 4242).unwrap();
+        assert_eq!(mount_pid(&app(), tmp.path()), Some(4242));
+        record_pid(prepared.mounted.as_ref().unwrap(), 77).unwrap();
+        assert_eq!(mount_pid(&app(), tmp.path()), Some(77), "a shorter pid replaces all of the longer one");
+        drop(prepared);
+        assert_eq!(mount_pid(&app(), tmp.path()), None, "the lock is free: the pid is old");
+        let again = prepare(&app(), tmp.path()).unwrap();
+        assert_eq!(mount_pid(&app(), tmp.path()), None, "the new mount cleared the old pid");
+        drop(again);
+    }
+
+    /// #433: a pid with no line end (a write that is not complete) is not
+    /// used.
+    #[test]
+    fn a_pid_with_no_line_end_is_not_used() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let prepared = prepare(&app(), tmp.path()).unwrap();
+        prepared.mounted.as_ref().unwrap().0.set_len(0).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&prepared.mounted.as_ref().unwrap().0, b"4242", 0).unwrap();
+        assert_eq!(mount_pid(&app(), tmp.path()), None);
+        drop(prepared);
+    }
 }
