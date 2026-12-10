@@ -416,12 +416,26 @@ mount. The folder is `ctl` in the store directory, and for a store
 - `ctl/mounted.lock` is held from the start of the mount to the end of its
   stop, after the writer gave back the lease of its branch. It fences no
   writer: the lease does that. It tells `unmount` and `stats` that a mount of
-  this store runs on this machine, and it keeps a second mount of the store
-  (also of another branch) off this machine. The file is empty: SliceFS
-  writes nothing into `server.lock` or `mounted.lock`, and only the `flock`
-  counts.
+  this store runs on this machine. It also keeps a second mount of the store
+  (also of another branch) off this machine.
+- The file contains the pid (process ID) of the mount, or nothing. When the
+  mount takes the lock, it clears the file. Then a process that ends when
+  its mount ends writes its pid and a line end into the file
+  (`ctl::record_pid`, with `MountOptions::record_pid`). The `slicefs mount`
+  command does this. A program that embeds SliceFS through
+  `slicefs_cli::run_main` also does this. A program that runs on after its
+  mount (a test, a host of mounts) writes no pid.
+- `unmount --store` reads the pid while a mount holds the lock
+  (`ctl::mount_pid`). When the lock is free, the content is old, and it reads
+  no pid. After the unmount, it waits until the lock is free. Then it waits
+  until that process exits. The two waits are at most 30 s in all
+  (`EXIT_WAIT`). The process can hold more than the lock until it exits.
+  `unmount` also waits for the `mount` daemons of the mount point that `ps`
+  shows before the unmount. The program name of such a daemon is `slicefs`
+  or the file name of this program (`argv[0]`, and the path of the binary
+  that runs). Without `--store`, `unmount` waits only for these daemons.
 - `ctl/server.lock`: the request thread holds an exclusive `flock` on it for
-  its whole life. A client tests it with one shared take and no retry, and
+  its whole life. The file is empty: only the `flock` counts. A client tests it with one shared take and no retry, and
   never makes the file.
 - A request is one file, named by a UUIDv7. The client writes `<id>.req.tmp`
   and renames it to `<id>.req`. The server renames `<id>.req` to

@@ -9,9 +9,12 @@
 //! 4. **Wait for the daemon** — until the SliceFS daemon of the mount has
 //!    exited (its final commit is done and its writer has given back the
 //!    lease of its branch), at most 30 s: with `--store`, until the lock of
-//!    the mount (`ctl/mounted.lock`) is free; without, until the
-//!    `slicefs mount` processes of the mount point (found before the
-//!    unmount) have exited
+//!    the mount (`ctl/mounted.lock`) is free; then, also without `--store`,
+//!    until the daemon processes (found before the unmount) have exited.
+//!    With `--store`, the daemon is the process whose pid the mount recorded
+//!    in `ctl/mounted.lock` (#433). Also, the `mount` processes of the mount
+//!    point are found by the name of their program: `slicefs`, or the name of
+//!    the program that runs `unmount` (a program that embeds SliceFS)
 //!
 //! Returns `Ok(())` on successful unmount, `Err` with actionable message otherwise.
 
@@ -37,7 +40,7 @@ pub fn run_unmount(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // The daemons of the mount point, found before the unmount: the wait
     // after the unmount needs them.
-    let daemons = mount_daemons(mountpoint);
+    let daemons = daemons(places, mountpoint, store_path);
 
     // Step 1 — Soft unmount.
     if try_soft_unmount(mountpoint) {
@@ -242,17 +245,37 @@ fn points_of(mountpoint: &Path) -> Vec<String> {
     points
 }
 
-/// PIDs of the `slicefs mount` daemons in `ps -o pid=,command=` output
-/// whose mount point is one of `points`; `own` (this process) is left out.
-/// The subcommand is the first word after the program that is not a flag.
-fn daemons_of(ps: &str, points: &[String], own: i32) -> Vec<i32> {
+/// The names that the program of a mount daemon can have: `slicefs`, and
+/// the file names of this program (`argv[0]`, and the path of the running
+/// binary: they are not the same through a symlink). A program that embeds
+/// SliceFS has its own name, and its `unmount` finds its own daemons (#433).
+fn program_names() -> Vec<String> {
+    let mut names = vec!["slicefs".to_string()];
+    let argv0 = std::env::args_os().next().map(std::path::PathBuf::from);
+    for path in [argv0, std::env::current_exe().ok()].into_iter().flatten() {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && !names.iter().any(|n| n == name)
+        {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// PIDs of the `mount` daemons in `ps -o pid=,command=` output whose
+/// program has one of `names` (the file name of the program, with or with no
+/// folder) and whose mount point is one of `points`; `own` (this process) is
+/// left out. The subcommand is the first word after the program that is not
+/// a flag.
+fn daemons_of(ps: &str, points: &[String], own: i32, names: &[String]) -> Vec<i32> {
     let points: Vec<&str> = points.iter().map(|p| p.trim_end_matches('/')).collect();
+    let named = |prog: &str| names.iter().any(|n| prog == n || prog.strip_suffix(n.as_str()).is_some_and(|dir| dir.ends_with('/')));
     ps.lines()
         .filter_map(|line| {
             let mut words = line.split_whitespace();
             let pid: i32 = words.next()?.parse().ok()?;
             let prog = words.next()?;
-            if pid == own || (prog != "slicefs" && !prog.ends_with("/slicefs")) {
+            if pid == own || !named(prog) {
                 return None;
             }
             let args: Vec<&str> = words.collect();
@@ -263,12 +286,31 @@ fn daemons_of(ps: &str, points: &[String], own: i32) -> Vec<i32> {
         .collect()
 }
 
-/// The `slicefs mount` daemons of `mountpoint` that run now.
+/// The `mount` daemons of `mountpoint` that run now, found by the name of
+/// their program ([`program_names`]).
 fn mount_daemons(mountpoint: &Path) -> Vec<i32> {
     match Command::new("ps").args(["-axww", "-o", "pid=,command="]).output() {
-        Ok(out) => daemons_of(&String::from_utf8_lossy(&out.stdout), &points_of(mountpoint), std::process::id() as i32),
+        Ok(out) => daemons_of(&String::from_utf8_lossy(&out.stdout), &points_of(mountpoint), std::process::id() as i32, &program_names()),
         Err(_) => Vec::new(),
     }
+}
+
+/// The daemons to wait for after the unmount, found before it: the `mount`
+/// processes of `mountpoint` ([`mount_daemons`]), and with `store`, the
+/// process whose pid the mount recorded in `ctl/mounted.lock`
+/// ([`crate::ctl::mount_pid`]). The pid does not depend on the name of the
+/// program or on the text of its arguments. This process is left out: a
+/// program that runs the mount on one of its threads gives no pid to wait for.
+fn daemons(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>) -> Vec<i32> {
+    let mut pids = mount_daemons(mountpoint);
+    let recorded = store.and_then(|s| crate::ctl::mount_pid(places, s)).and_then(|p| i32::try_from(p).ok());
+    if let Some(pid) = recorded
+        && is_single_other_pid(pid)
+        && !pids.contains(&pid)
+    {
+        pids.push(pid);
+    }
+    pids
 }
 
 /// True while `pid` runs. A zombie (exited, not reaped yet) does not run.
@@ -315,14 +357,16 @@ fn wait_store_free(places: &impl HostPlaces, store: &Path, limit: Duration) -> b
 }
 
 /// After the unmount: wait until the daemon has exited. With `store`, first
-/// until the lock of the mount is free (the daemon releases it last);
-/// then, also without `store`, until the
-/// `daemons` found before the unmount have exited (this covers a file
-/// system with no `flock`). An error after `EXIT_WAIT` in all.
+/// until the lock of the mount is free (the mount releases it at the end of
+/// its stop); then, also without `store`, until the `daemons` found before
+/// the unmount have exited: the process can hold more after the stop, until
+/// it exits (#433), and this also covers a file system with no `flock`. An
+/// error after `EXIT_WAIT` in all.
 ///
-/// The daemons are found by the text of their arguments, so a mount point
-/// spelled otherwise at mount time (relative, or with spaces) is not
-/// found; `--store` is the reliable form.
+/// With no `store`, the daemons are found by the text of their arguments, so
+/// a mount point spelled otherwise at mount time (relative, or with spaces)
+/// is not found; `--store` is the reliable form: the mount records its pid
+/// in the lock of the mount.
 fn wait_daemon(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>, daemons: &[i32]) -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
     if let Some(store) = store
@@ -413,8 +457,60 @@ mod tests {
                   206 slicefs mount --store /s /tmp/a/mnt\n\
                   207 slicefs --json mount /tmp/a/mnt\n";
         let pts = vec!["/tmp/a/mnt".to_string(), "/private/tmp/a/mnt".to_string()];
-        assert_eq!(daemons_of(ps, &pts, 206), vec![201, 202, 207]);
-        assert!(daemons_of(ps, &["/nowhere".to_string()], 0).is_empty());
+        let names = vec!["slicefs".to_string()];
+        assert_eq!(daemons_of(ps, &pts, 206, &names), vec![201, 202, 207]);
+        assert!(daemons_of(ps, &["/nowhere".to_string()], 0, &names).is_empty());
+    }
+
+    /// #433: the program name of a daemon must be one of the names, as the
+    /// whole name or as the file name after a folder.
+    #[test]
+    fn a_mount_daemon_is_selected_by_one_of_the_names_of_its_program() {
+        let ps = "  211 /opt/x/myfs mount --store /s /tmp/a/mnt
+                  212 myfs mount /tmp/a/mnt
+                  213 /opt/x/notmyfs mount /tmp/a/mnt
+                  214 /opt/x/myfs-2 mount /tmp/a/mnt
+                  215 /usr/local/bin/slicefs mount /tmp/a/mnt
+";
+        let pts = vec!["/tmp/a/mnt".to_string()];
+        let names = vec!["slicefs".to_string(), "myfs".to_string()];
+        assert_eq!(daemons_of(ps, &pts, 0, &names), vec![211, 212, 215]);
+        assert_eq!(daemons_of(ps, &pts, 0, &names[..1]), vec![215], "slicefs only");
+    }
+
+    /// #433: a program that embeds SliceFS has its own name. Its mount
+    /// daemon is found when the program that runs `unmount` has that name.
+    /// The test binary is such a program: its name is not `slicefs`.
+    #[test]
+    fn a_mount_daemon_of_this_program_under_another_name_is_selected() {
+        let exe = std::env::current_exe().unwrap();
+        assert_ne!(exe.file_name().unwrap(), "slicefs");
+        let ps = format!(
+            "  301 {} mount --store /s /tmp/a/mnt\n\
+             302 /opt/other/program mount --store /s /tmp/a/mnt\n",
+            exe.display()
+        );
+        let pts = vec!["/tmp/a/mnt".to_string()];
+        assert_eq!(daemons_of(&ps, &pts, 0, &program_names()), vec![301]);
+    }
+
+    /// #433: with `--store`, the daemon is the process whose pid the mount
+    /// recorded in `ctl/mounted.lock`, whatever the name of its program.
+    /// This process is not a daemon to wait for: it would wait for itself.
+    #[test]
+    fn with_a_store_the_recorded_pid_is_a_daemon_to_wait_for() {
+        let dir = TempDir::new().unwrap();
+        let held = crate::ctl::prepare(&app(), dir.path()).unwrap();
+        let mp = Path::new("/nonexistent/no/mount/here");
+        assert!(daemons(&app(), mp, Some(dir.path())).is_empty(), "no pid recorded");
+        // A pid that is not the pid of this process (no process needs to run).
+        let other = std::process::id() + 1;
+        crate::ctl::record_pid(held.mounted_lock().unwrap(), other).unwrap();
+        assert_eq!(daemons(&app(), mp, Some(dir.path())), vec![other as i32]);
+        assert!(daemons(&app(), mp, None).is_empty(), "no store: no recorded pid");
+        crate::ctl::record_pid(held.mounted_lock().unwrap(), std::process::id()).unwrap();
+        assert!(daemons(&app(), mp, Some(dir.path())).is_empty(), "this process is left out");
+        drop(held);
     }
 
     /// A daemon that exited but is not reaped yet (a zombie) counts as
