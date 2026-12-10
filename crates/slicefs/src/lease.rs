@@ -213,23 +213,18 @@ impl RenewThread {
         let view = following.current();
         // The clock of the store: a test that moves it moves this loop.
         let stop = StopSignal::with_clock(view.front().clock());
-        let flag = Arc::clone(&stop);
         let every = view.front().tuning().hold_renew_every();
-        let handle = std::thread::Builder::new()
-            .name("lease-renew".into())
-            .spawn(move || renew_views_loop(&following, &name, every, &flag, &*sink))
-            .expect("the renew thread starts");
+        // The thread has its track before the start returns.
+        let handle = stop.spawn_loop("lease-renew-views", move |flag| renew_views_loop(&following, &name, every, flag, &*sink)).expect("the renew thread starts");
         RenewThread { stop, handle: Some(handle) }
     }
 
     fn spawn(cs: Arc<ChunkStore>, branch: String, sink: Sink, lost: fn(&str) -> String, every: Duration) -> RenewThread {
         // The clock of the store: a test that moves it moves this loop.
         let stop = StopSignal::with_clock(cs.clock());
-        let flag = Arc::clone(&stop);
-        let handle = std::thread::Builder::new()
-            .name("lease-renew".into())
-            .spawn(move || renew_loop(&cs, &branch, every, &flag, &*sink, lost))
-            .expect("the renew thread starts");
+        // The thread has its track before the start returns; an early return
+        // on a lost lease ends the track.
+        let handle = stop.spawn_loop("lease-renew", move |flag| renew_loop(&cs, &branch, every, flag, &*sink, lost)).expect("the renew thread starts");
         RenewThread { stop, handle: Some(handle) }
     }
 
@@ -253,9 +248,6 @@ impl Drop for RenewThread {
 }
 
 fn renew_loop(cs: &ChunkStore, branch: &str, every: Duration, stop: &StopSignal, sink: &dyn Fn(&str), lost: fn(&str) -> String) {
-    // The clock knows each pass; the early return on a lost lease ends the
-    // track when the guard drops.
-    let _track = stop.track("lease-renew");
     let mut failing = false;
     while !stop.wait(every) {
         match cs.renew() {
@@ -280,7 +272,6 @@ fn renew_loop(cs: &ChunkStore, branch: &str, every: Duration, stop: &StopSignal,
 /// tick. A view that lost its hold is told once; a view whose renew failed for
 /// another reason (a backend that is down) is tried again at the next tick.
 fn renew_views_loop(following: &crate::follow::Following, name: &str, every: Duration, stop: &StopSignal, sink: &dyn Fn(&str)) {
-    let _track = stop.track("lease-renew-views");
     let mut failing = false;
     while !stop.wait(every) {
         let mut failed = false;
