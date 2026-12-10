@@ -20,7 +20,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chunk_store::ChunkStore;
 use storage_engine::{HostIds, OpenOptions, Tuning, Verdict, WaitInfo, WriterId};
@@ -62,14 +62,16 @@ impl std::fmt::Debug for LeaseSetup {
 }
 
 impl LeaseSetup {
-    /// The printer of a wait: one line at most every `print_every`.
+    /// The printer of a wait: one line at most every `print_every` of the
+    /// time that the open waited (`WaitInfo::waited`, on the clock of the
+    /// engine), not of real time. A new open starts with no line printed.
     pub fn on_wait(&self) -> storage_engine::OnWait {
         let (sink, every) = (self.sink.clone(), self.print_every);
-        let last: Mutex<Option<Instant>> = Mutex::new(None);
+        let last: Mutex<Option<Duration>> = Mutex::new(None);
         Arc::new(move |info: WaitInfo| {
             let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
-            if last.is_none_or(|at| at.elapsed() >= every) {
-                *last = Some(Instant::now());
+            if last.is_none_or(|at| info.waited.saturating_sub(at) >= every) {
+                *last = Some(info.waited);
                 sink(&wait_text(&info));
             }
         })
@@ -208,9 +210,11 @@ impl RenewThread {
     /// is told once (`name` is the branch) and is not renewed again; the
     /// thread goes on for the other views.
     pub fn start_views(following: Arc<crate::follow::Following>, name: String, sink: Sink) -> RenewThread {
-        let stop = StopSignal::new();
+        let view = following.current();
+        // The clock of the store: a test that moves it moves this loop.
+        let stop = StopSignal::with_clock(view.front().clock());
         let flag = Arc::clone(&stop);
-        let every = following.current().front().tuning().hold_renew_every();
+        let every = view.front().tuning().hold_renew_every();
         let handle = std::thread::Builder::new()
             .name("lease-renew".into())
             .spawn(move || renew_views_loop(&following, &name, every, &flag, &*sink))
@@ -219,7 +223,8 @@ impl RenewThread {
     }
 
     fn spawn(cs: Arc<ChunkStore>, branch: String, sink: Sink, lost: fn(&str) -> String, every: Duration) -> RenewThread {
-        let stop = StopSignal::new();
+        // The clock of the store: a test that moves it moves this loop.
+        let stop = StopSignal::with_clock(cs.clock());
         let flag = Arc::clone(&stop);
         let handle = std::thread::Builder::new()
             .name("lease-renew".into())
@@ -248,6 +253,9 @@ impl Drop for RenewThread {
 }
 
 fn renew_loop(cs: &ChunkStore, branch: &str, every: Duration, stop: &StopSignal, sink: &dyn Fn(&str), lost: fn(&str) -> String) {
+    // The clock knows each pass; the early return on a lost lease ends the
+    // track when the guard drops.
+    let _track = stop.track("lease-renew");
     let mut failing = false;
     while !stop.wait(every) {
         match cs.renew() {
@@ -272,6 +280,7 @@ fn renew_loop(cs: &ChunkStore, branch: &str, every: Duration, stop: &StopSignal,
 /// tick. A view that lost its hold is told once; a view whose renew failed for
 /// another reason (a backend that is down) is tried again at the next tick.
 fn renew_views_loop(following: &crate::follow::Following, name: &str, every: Duration, stop: &StopSignal, sink: &dyn Fn(&str)) {
+    let _track = stop.track("lease-renew-views");
     let mut failing = false;
     while !stop.wait(every) {
         let mut failed = false;
