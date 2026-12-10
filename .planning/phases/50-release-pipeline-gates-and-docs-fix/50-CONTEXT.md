@@ -28,6 +28,8 @@ REL-01..REL-05 now, in parallel with Phases 45-49 (owner decision 2026-12-10). D
 - [Triggers] PR runs via a path filter (as `fuse-t-smoke.yml`); no `ci/**` branches.
 - [Safety reports] `safety.yml` logs are kept as artifacts (`tee`, `upload-artifact`, lcov/HTML) for #186.
 
+- [SBOM scope, #188] The SBOM lists the crates of the shipped binary (with its features), not every crate in `Cargo.lock`. Decided autonomously; reversible.
+
 ### Claude's Discretion
 - Script layout under `scripts/release/`, job names, caching.
 </decisions>
