@@ -154,7 +154,8 @@ EOF2
   [ "$pages" -ge 1 ] || problem "missing member: $name/man/*.1"
   case "$found" in
     *"|slicefs|"*)
-      mode=$(tar -tvzf "$arc" </dev/null | awk -v a="$name/slicefs" -v b="./$name/slicefs" '$NF == a || $NF == b {print $1; exit}')
+      # awk reads to the end: GNU tar fails when its reader stops early.
+      mode=$(tar -tvzf "$arc" </dev/null | awk -v a="$name/slicefs" -v b="./$name/slicefs" '!m && ($NF == a || $NF == b) {m = $1} END {print m}')
       [ "$mode" = "-rwxr-xr-x" ] || problem "slicefs is not executable (mode $mode, want -rwxr-xr-x)"
       ;;
   esac
