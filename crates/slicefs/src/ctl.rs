@@ -23,7 +23,12 @@
 //! its branch). It is host-local and it fences no writer: the engine lease does
 //! that. It tells `unmount` and `stats` that a mount of this store still runs
 //! on this machine, and it keeps a second mount of another branch off the
-//! store on this machine.
+//! store on this machine. The mount clears the content of `mounted.lock` when
+//! it takes the lock. A process that ends when its mount ends (the `slicefs
+//! mount` command) then writes its pid and a line end into the file
+//! ([`record_pid`]). `unmount --store` reads the pid while the lock is held
+//! ([`mount_pid`]) and waits until that process exits: the process can hold
+//! more than the lock until it exits (#433).
 //!
 //! A mount start (a writable mount, and a tag or pin mount of a writable
 //! store) does these steps in this order, after the open of its branch and

@@ -503,8 +503,10 @@ mod tests {
         let held = crate::ctl::prepare(&app(), dir.path()).unwrap();
         let mp = Path::new("/nonexistent/no/mount/here");
         assert!(daemons(&app(), mp, Some(dir.path())).is_empty(), "no pid recorded");
-        crate::ctl::record_pid(held.mounted_lock().unwrap(), 4242).unwrap();
-        assert_eq!(daemons(&app(), mp, Some(dir.path())), vec![4242]);
+        // A pid that is not the pid of this process (no process needs to run).
+        let other = std::process::id() + 1;
+        crate::ctl::record_pid(held.mounted_lock().unwrap(), other).unwrap();
+        assert_eq!(daemons(&app(), mp, Some(dir.path())), vec![other as i32]);
         assert!(daemons(&app(), mp, None).is_empty(), "no store: no recorded pid");
         crate::ctl::record_pid(held.mounted_lock().unwrap(), std::process::id()).unwrap();
         assert!(daemons(&app(), mp, Some(dir.path())).is_empty(), "this process is left out");
