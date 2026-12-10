@@ -519,8 +519,10 @@ fn two_parked_writes_to_one_file_keep_their_order() {
 /// The park on the clock of the mount (Phase 45, VT-01): a parked write gives
 /// up with EIO when the manual clock passes the store-busy limit, with no real
 /// wait for the limit. The disk stays held, so only the limit ends the write.
-/// Each retry still pays the real slot wait of `rig` (`STORE_WAIT`) until the
-/// engine waits on the clock, so the limit is short (2 s of the clock).
+/// The engine store is on the same clock: a put waits for an upload slot for
+/// `STORE_WAIT` of the clock, also in the first attempt on this thread. So the
+/// clock must move while that attempt waits (#434); else the attempt waits
+/// until the held pack writes let go by themselves, and no write is parked.
 #[test]
 fn a_parked_write_gives_up_on_the_manual_clock() {
     let _dog = watchdog();
@@ -539,7 +541,9 @@ fn a_parked_write_gives_up_on_the_manual_clock() {
         let _end = SetOnDrop(&stop);
         let parked = {
             let _scope = RequestScope::enter(r.fs.clock(), REQUEST_MAX);
-            write_until_parked(&r, &park, fh, 0, &tx, &rx)
+            // The first attempt waits for a slot on the clock: a pump moves
+            // the clock until the write is parked.
+            manual.drive(Duration::from_millis(50), STORE_WAIT * 2, || write_until_parked(&r, &park, fh, 0, &tx, &rx))
         };
         manual.advance(Duration::from_secs(1));
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "the parked write ended before the clock passed the busy limit");
