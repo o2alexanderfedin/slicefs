@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use storage_engine::{Clock, ManualClock, LoopTrack};
+use storage_engine::{Clock, LoopTrack, ManualClock, SliceScope};
 
 /// The real time that a test waits for an event that must happen.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -276,8 +276,11 @@ fn a_thread_that_waits_in_slices_sees_its_deadline_before_the_clock_goes_on() {
     let clock = ManualClock::new();
     let (tx, rx) = mpsc::channel();
     let c = Arc::clone(&clock);
-    // Not tracked, like a put that waits for a free slot.
+    // Not tracked, like a put that waits for a free slot. The scope tells the
+    // clock when the wait ends, so a thread that the OS runs late still
+    // holds the clock at its deadline.
     let h = std::thread::spawn(move || {
+        let _scope = SliceScope::new(c.as_ref());
         let deadline = c.now() + Duration::from_secs(1);
         let m = Mutex::new(());
         let cv = Condvar::new();
@@ -302,4 +305,40 @@ fn a_thread_that_waits_in_slices_sees_its_deadline_before_the_clock_goes_on() {
     let seen = rx.recv_timeout(LIMIT).unwrap();
     assert_eq!(seen, Duration::from_secs(1), "the clock waited for the thread at its deadline");
     h.join().unwrap();
+}
+
+#[test]
+fn a_scoped_wait_that_ends_by_its_condition_does_not_hold_the_clock() {
+    let _dog = watchdog("a_scoped_wait_that_ends_by_its_condition", Duration::from_secs(60));
+    // A short settle cap: a wait record that stays makes the advance panic.
+    let clock = ManualClock::with_caps(Duration::from_secs(30), Duration::from_millis(300));
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let (c, p) = (Arc::clone(&clock), Arc::clone(&pair));
+    let h = std::thread::spawn(move || {
+        let _scope = SliceScope::new(c.as_ref());
+        let deadline = c.now() + Duration::from_secs(1);
+        let (m, cv) = &*p;
+        let mut g = m.lock().unwrap();
+        loop {
+            if *g {
+                return true;
+            }
+            let left = deadline.saturating_sub(c.now());
+            if left.is_zero() {
+                return false;
+            }
+            g = cv.wait_timeout(g, c.slice(left)).unwrap().0;
+        }
+    });
+    let start = Instant::now();
+    while clock.next_deadline().is_none() {
+        assert!(start.elapsed() < LIMIT, "the thread did not wait");
+        std::thread::yield_now();
+    }
+    *pair.0.lock().unwrap() = true;
+    pair.1.notify_all();
+    assert!(h.join().unwrap(), "the wait ended by its condition");
+    assert_eq!(clock.next_deadline(), None, "the wait ended: no deadline stays");
+    clock.advance(Duration::from_secs(2));
+    assert_eq!(clock.now(), Duration::from_secs(2));
 }
