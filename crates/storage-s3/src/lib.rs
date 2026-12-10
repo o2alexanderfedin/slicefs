@@ -32,7 +32,7 @@ use std::future::Future;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage::{
     check_write, ErrorKind, PackId, PackLimits, Packs, PartWriter, Result, RootKey, Roots,
@@ -95,6 +95,8 @@ pub struct S3Config {
 /// The packs and the roots of one store.
 pub struct S3Store {
     rt: Runtime,
+    /// The runtime that the waits between tries run on. `None`: `rt`.
+    timer: Option<Arc<Runtime>>,
     client: Client,
     bucket: String,
     prefix: String,
@@ -286,6 +288,18 @@ impl S3Store {
     /// Makes a handle. It sends nothing to the store. The login chain can ask
     /// its own servers.
     pub fn connect(c: S3Config) -> Result<S3Store> {
+        S3Store::connect_in(c, None)
+    }
+
+    /// Like `connect`, but the waits between tries run on the tokio clock of
+    /// this runtime. A test gives a `current_thread` runtime with paused time
+    /// and moves the clock with no real wait. The calls to the server stay on
+    /// the runtime of the store, in real time.
+    pub fn connect_with_timer(c: S3Config, timer: Arc<Runtime>) -> Result<S3Store> {
+        S3Store::connect_in(c, Some(timer))
+    }
+
+    fn connect_in(c: S3Config, timer: Option<Arc<Runtime>>) -> Result<S3Store> {
         let op = "s3.connect";
         let good = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
         let part = |p: &str| !p.is_empty() && !p.starts_with('.') && p.chars().all(good);
@@ -371,6 +385,7 @@ impl S3Store {
             .build();
         Ok(S3Store {
             rt,
+            timer,
             client: Client::from_conf(config),
             bucket: c.bucket,
             prefix: c.prefix,

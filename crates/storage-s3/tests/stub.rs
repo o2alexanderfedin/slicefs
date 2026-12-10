@@ -4,7 +4,7 @@ mod common;
 #[path = "common/stub.rs"]
 mod stub_server;
 
-use common::{config, handle, shared};
+use common::{config, handle, paused_store, shared, tokio_now};
 use std::time::Duration;
 use storage::conformance as c;
 use storage::{ErrorKind, PackId, Packs, Result, RetireList, RootKey, Roots, Version};
@@ -332,21 +332,20 @@ fn another_writer_of_a_pack_is_found_by_its_mark() {
     fails(s.finish(&w), ErrorKind::AlreadyExists);
 }
 
-#[test]
-fn a_busy_server_gets_more_tries_and_then_nothing_has_changed() {
-    let busy = |stub: &Stub, what: &str, n| {
+/// The steps of a busy, conflicting and silent server.
+fn busy_server(stub: &Stub, s: &S3Store) {
+    let busy = |what: &str, n| {
         for _ in 0..n {
             stub.fault(what, |_, _| {
                 Some(error("503 Service Unavailable", "SlowDown"))
             });
         }
     };
-    let (stub, s) = setup();
-    busy(&stub, "PUT ", 2);
+    busy("PUT ", 2);
     s.write(id(1, 1), b"a").unwrap();
-    busy(&stub, "PUT ", 4);
+    busy("PUT ", 4);
     fails(s.write(id(2, 1), b"a"), ErrorKind::Transient);
-    busy(&stub, "PUT ", 4);
+    busy("PUT ", 4);
     fails(s.swap(RootKey::Head, None, b"1"), ErrorKind::Transient);
     assert_eq!(s.get(RootKey::Head).unwrap(), None);
     // A server that only says 409 did nothing.
@@ -364,6 +363,28 @@ fn a_busy_server_gets_more_tries_and_then_nothing_has_changed() {
     stub.fault("PUT ", |_, _| Some(error("403 Forbidden", "AccessDenied")));
     fails(s.write(id(3, 1), b"a"), ErrorKind::Io);
     assert_eq!(stub.faults_left(), 0);
+}
+
+#[test]
+fn a_busy_server_gets_more_tries_and_then_nothing_has_changed() {
+    let (stub, s) = setup();
+    busy_server(&stub, &s);
+}
+
+#[test]
+fn a_busy_server_waits_on_paused_time() {
+    let stub = Stub::start();
+    let (s, rt) = paused_store(config(&stub.url, "a", "b"));
+    let before = tokio_now(&rt);
+    busy_server(&stub, &s);
+    // Two waits of the first write: 20 ms and 80 ms. Four calls end with no
+    // more tries: 20 + 80 + 320 + 1280 ms each.
+    let least = Duration::from_millis(100 + 4 * 1700);
+    let waited = tokio_now(&rt) - before;
+    assert!(
+        waited >= least,
+        "the backoff did not wait on tokio time: {waited:?} is less than {least:?}"
+    );
 }
 
 #[test]

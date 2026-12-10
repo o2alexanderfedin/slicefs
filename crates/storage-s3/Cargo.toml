@@ -21,3 +21,5 @@ storage = { path = "../storage", features = ["conformance"] }
 storage-engine = { path = "../storage-engine", features = ["conformance"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 tempfile.workspace = true
+# `test-util` gives `start_paused` and `advance`; the tests run on paused time.
+tokio = { version = "1", default-features = false, features = ["rt", "time", "test-util"] }
