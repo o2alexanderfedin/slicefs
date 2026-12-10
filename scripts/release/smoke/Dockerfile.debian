@@ -1,0 +1,8 @@
+# The image of the Linux mount smoke of a release binary (scripts/release/smoke-linux.sh):
+# a clean Debian 12 with no Rust and no libfuse, only the tools that the
+# binary and scripts/docker-linux-test/mt-linux.sh need at run time
+# (fusermount3, setfattr, perl, mountpoint, ps).
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends fuse3 attr perl util-linux procps \
+ && rm -rf /var/lib/apt/lists/*

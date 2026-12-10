@@ -19,6 +19,14 @@ name = "crash_load"
 path = "examples/crash_load/main.rs"
 test = true
 
+# The shell completions and the man pages of the release archives (#190,
+# scripts/release/assets.sh). `test = true` makes `cargo test` check that
+# the man page names every subcommand.
+[[example]]
+name = "gen_assets"
+path = "examples/gen_assets.rs"
+test = true
+
 [features]
 # Lock hold and wait times in the stress harness report.
 lock-stats = ["slicefs/lock-stats"]
@@ -65,3 +73,7 @@ storage = { path = "../storage" }
 storage-engine = { path = "../storage-engine", features = ["conformance"] }
 # Latency histograms of the stress harness (`tests/stress_harness.rs`).
 hdrhistogram = { version = "7.6", default-features = false }
+# The shell completions and the man pages of the release archives. Only the
+# example `gen_assets` uses them; they are not in the binary `slicefs`.
+clap_complete = "4.6"
+clap_mangen   = "0.3"
