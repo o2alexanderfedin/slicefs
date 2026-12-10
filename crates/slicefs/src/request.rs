@@ -78,6 +78,21 @@ pub fn pause(d: Duration) {
     }
 }
 
+/// Run `f` with no deadline on this thread, then restore it. For a request
+/// that must finish its work whatever the time (`release`, `releasedir`: the
+/// kernel does not make the process wait for them, and a skipped one leaks a
+/// handle). The waits in `f` are as for code with no scope.
+pub fn without_deadline<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEADLINE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(DEADLINE.with(|c| c.replace(None)));
+    f()
+}
+
 /// The deadline of the request job on this thread, while the guard lives.
 /// Scopes nest: the drop of the guard restores the outer deadline.
 #[must_use = "the deadline ends when the scope is dropped"]
@@ -172,6 +187,15 @@ mod tests {
         let _s = RequestScope::enter(Duration::ZERO);
         assert!(expired());
         assert_eq!(clamp(Duration::from_secs(15)), Duration::ZERO);
+    }
+
+    #[test]
+    fn without_deadline_clears_it_and_restores_it() {
+        let _s = RequestScope::enter(Duration::from_secs(3600));
+        let d = deadline();
+        assert!(d.is_some());
+        without_deadline(|| assert_eq!(deadline(), None));
+        assert_eq!(deadline(), d);
     }
 
     #[test]

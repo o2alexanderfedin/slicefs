@@ -116,6 +116,25 @@ fn serve<T: Fails>(fs: &SliceFsFilesystem, f: impl FnOnce() -> T) -> T {
     r
 }
 
+/// One `release` request. It has no deadline: the kernel does not make the
+/// process wait for it, and a release that gives up at the deadline would
+/// leave the handle and its write state open. It waits for the gate as
+/// `gate_shared` does.
+fn release_request(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
+    crate::request::without_deadline(|| serve(fs, || handle_release(fs, ino, fh)))
+}
+
+/// One `releasedir` request: no deadline, for the same reason as
+/// `release_request`.
+fn releasedir_request(fs: &SliceFsFilesystem, fh: u64) -> Result<(), i32> {
+    crate::request::without_deadline(|| {
+        serve(fs, || {
+            fs.release_dir_handle(fh);
+            Ok(())
+        })
+    })
+}
+
 /// One `flush` request: each attempt runs in its own `serve`, so the pause
 /// between two attempts after a busy store (`busy_retrying`) holds no commit
 /// gate.
@@ -422,7 +441,7 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] release: ENTRY ino={}, fh={}, flush={}, flags={:#x}, lock_owner={:?}", ts(), ino, fh, flush, flags, owner);
-            match serve(&fs, || handle_release(&fs, ino, fh)) {
+            match release_request(&fs, ino, fh) {
                 EmptyResult::Ok => {
                     fuse_trace!("[{}][FUSE] release: EXIT ino={}, fh={} -> ok", ts(), ino, fh);
                     reply.ok();
@@ -447,7 +466,7 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] releasedir: ENTRY ino={}, fh={}, flags={:#x}", ts(), ino, fh, flags);
-            serve(&fs, || fs.release_dir_handle(fh));
+            let _ = releasedir_request(&fs, fh);
             fuse_trace!("[{}][FUSE] releasedir: EXIT ino={} -> ok", ts(), ino);
             reply.ok();
         });
@@ -1286,6 +1305,46 @@ mod tests {
             assert!(!ran, "the handler did not run");
             release.wait();
         });
+    }
+
+    /// A release after a passed deadline still finishes: with the gate held
+    /// by another thread for a short while, `release_request` waits for it,
+    /// returns Ok, and the write handle is gone (a deadline-bound `serve`
+    /// would give EIO at once and leave the handle open). The holder gives the
+    /// gate up when the releaser reports it is done, or after 200 ms.
+    #[test]
+    fn a_release_after_a_passed_deadline_still_frees_its_handle() {
+        use crate::handlers::{handle_create, CreateResult};
+        let dir = TempDir::new().unwrap();
+        let fs = make_fs(&dir);
+        let (ino, fh) = match handle_create(&fs, 1, "f", 0o644, 0, 0, 0, libc::O_WRONLY) {
+            CreateResult::Ok(ino, fh, _) => (ino, fh),
+            CreateResult::Error(e) => panic!("create failed: {e}"),
+        };
+        assert!(fs.handle(fh).is_some(), "the write handle is open");
+        let held = std::sync::Barrier::new(2);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (r, dir_r) = std::thread::scope(|sc| {
+            let (fs, held) = (&fs, &held);
+            sc.spawn(move || {
+                let _x = fs.gate_exclusive();
+                held.wait();
+                let _ = done_rx.recv_timeout(Duration::from_millis(200));
+            });
+            held.wait();
+            let releaser = sc.spawn(move || {
+                let _scope = RequestScope::enter(Duration::ZERO);
+                let dh = fs.alloc_dir_handle();
+                let r = release_request(fs, ino, fh);
+                let dir_r = releasedir_request(fs, dh);
+                let _ = done_tx.send(());
+                (r, dir_r)
+            });
+            releaser.join().unwrap()
+        });
+        assert!(matches!(r, EmptyResult::Ok), "release finished: {r:?}");
+        assert_eq!(dir_r, Ok(()), "releasedir finished");
+        assert!(fs.handle(fh).is_none(), "the write handle is freed");
     }
 
     /// A result that keeps a ranked entry alive (for the test below).
