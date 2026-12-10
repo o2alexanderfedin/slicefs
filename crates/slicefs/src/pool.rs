@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64 as StdU64, AtomicUsize as StdUsize};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chunk_store::sync::raw::atomic::{AtomicU64, AtomicUsize, Ordering};
 use chunk_store::sync::raw::thread::JoinHandle;
@@ -280,7 +280,8 @@ pub fn default_workers() -> usize {
 struct Queued {
     job: Job,
     weight: usize,
-    submitted: Instant,
+    /// The time of the submit on the pool clock.
+    submitted: Duration,
 }
 
 struct Queue {
@@ -304,7 +305,8 @@ struct Shared {
     max_weight: AtomicUsize,
     max_queue_wait_ms: AtomicU64,
     progress: Arc<Progress>,
-    /// The clock of the no-progress watch.
+    /// The clock of the mount: the no-progress watch, the waits and the
+    /// queue wait metric read it.
     clock: Arc<dyn Clock>,
 }
 
@@ -361,10 +363,17 @@ impl Pool {
     /// `SUBMIT_WAIT`. A count whose slots do not fit in a `usize` is an error
     /// (no thread starts).
     pub fn new(n: usize) -> std::io::Result<Pool> {
+        Pool::with_clock(n, Arc::new(SystemClock::default()))
+    }
+
+    /// `new` on `clock`, the clock of the mount (`SliceFsFilesystem::clock`):
+    /// the no-progress watch of `submit` and of the drain, their waits and the
+    /// queue wait metric read it. The limits are the same.
+    pub fn with_clock(n: usize, clock: Arc<dyn Clock>) -> std::io::Result<Pool> {
         let Some(slots) = n.checked_mul(2) else {
             return Err(std::io::Error::other(format!("cannot start {n} request workers: the queue size does not fit in a number")));
         };
-        Pool::with_limits(n, slots.max(4), QUEUE_BYTES, SUBMIT_WAIT)
+        Pool::build(n, slots.max(4), QUEUE_BYTES, SUBMIT_WAIT, clock)
     }
 
     /// The progress record of this pool. A thread that runs request work for
@@ -374,8 +383,14 @@ impl Pool {
         Arc::clone(&self.shared.progress)
     }
 
-    /// A pool of `n` workers (at least 1) with the given queue limits.
+    /// A pool of `n` workers (at least 1) with the given queue limits, on the
+    /// system clock.
     pub fn with_limits(n: usize, slots: usize, bytes: usize, submit_wait: Duration) -> std::io::Result<Pool> {
+        Pool::build(n, slots, bytes, submit_wait, Arc::new(SystemClock::default()))
+    }
+
+    /// `with_limits` on `clock`.
+    fn build(n: usize, slots: usize, bytes: usize, submit_wait: Duration, clock: Arc<dyn Clock>) -> std::io::Result<Pool> {
         assert!(n >= 1 && slots >= 1, "a pool needs at least one worker and one slot");
         let shared = Arc::new(Shared {
             q: Mutex::new(Queue { jobs: VecDeque::new(), bytes: 0, closed: false, exited: 0 }),
@@ -391,7 +406,7 @@ impl Pool {
             max_weight: AtomicUsize::new(0),
             max_queue_wait_ms: AtomicU64::new(0),
             progress: Arc::new(Progress::default()),
-            clock: Arc::new(SystemClock::default()),
+            clock,
         });
         // A spawn error drops `pool`: its Drop stops the workers that started.
         let mut pool = Pool { shared, workers: Vec::with_capacity(n), submit_wait };
@@ -419,7 +434,6 @@ impl Pool {
             chunk_store::sync::rank::held()
         );
         let s = &*self.shared;
-        let submitted = Instant::now();
         let start = s.clock.now();
         let (t, st, _) = s.progress.read();
         let mut watch = Watch::new(t, st, start);
@@ -438,10 +452,9 @@ impl Pool {
                 eprintln!("[pool] WARNING: the request queue is full for {} s", now.saturating_sub(start).as_secs());
                 last_warn = now;
             }
-            let left = watch.left(now, self.submit_wait).min(WAIT_SLICE);
-            q = s.not_full.wait_timeout(q, left).unwrap_or_else(PoisonError::into_inner).0;
+            q = s.not_full.wait_timeout(q, s.clock.slice(watch.left(now, self.submit_wait)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
         }
-        q.jobs.push_back(Queued { job, weight, submitted });
+        q.jobs.push_back(Queued { job, weight, submitted: start });
         q.bytes += weight;
         let n = q.jobs.len();
         s.queue_now.store(n, Ordering::Relaxed);
@@ -480,7 +493,7 @@ impl Pool {
             if verdict == Verdict::Abort {
                 return Err(n - q.exited);
             }
-            q = s.done.wait_timeout(q, watch.left(now, limit).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
+            q = s.done.wait_timeout(q, s.clock.slice(watch.left(now, limit)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
         }
         Ok(())
     }
@@ -561,7 +574,7 @@ fn worker_loop(s: &Shared, k: usize) {
         };
         let Some(it) = item else { return };
         s.not_full.notify_all();
-        let wait_ms = u64::try_from(it.submitted.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let wait_ms = u64::try_from(s.clock.now().saturating_sub(it.submitted).as_millis()).unwrap_or(u64::MAX);
         s.max_queue_wait_ms.fetch_max(wait_ms, Ordering::Relaxed);
         s.max_weight.fetch_max(it.weight, Ordering::Relaxed);
         with_current_progress(&s.progress, it.job);
