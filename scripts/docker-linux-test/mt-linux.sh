@@ -2,6 +2,13 @@
 # Mount smoke test inside the container. Usage: mt-linux.sh <slicefs-binary>
 # SLICEFS_WORKERS=N mounts with --workers N, and the Workers line of the mount
 # must then be "Workers: N (set)"; for N >= 2 the pool line must show jobs.
+# EXPECT_ALLOCATOR is the Allocator line the mount must print: glibc (the
+# default; a gnu build sets the mmap threshold) or none (a musl build keeps
+# the system allocator: "Allocator: system default"). Another value fails.
+case "${EXPECT_ALLOCATOR:-glibc}" in
+  glibc|none) ;;
+  *) echo "mt-linux.sh: EXPECT_ALLOCATOR must be glibc or none, not '$EXPECT_ALLOCATOR'"; exit 1 ;;
+esac
 B=$1; R=/tmp/run; rm -rf $R; mkdir -p $R/src $R/mnt; echo seed-file > $R/src/seed.txt
 $B seed $R/store $R/src >/dev/null 2>&1
 $B mount --store $R/store ${SLICEFS_WORKERS:+--workers $SLICEFS_WORKERS} $R/mnt </dev/null > $R/mount.log 2>&1 &
@@ -51,7 +58,10 @@ echo "  pool-line: ${PL:-none}"
 if [ "${SLICEFS_WORKERS:-0}" -ge 2 ] 2>/dev/null && ! grep -qE 'pool: workers=[0-9]+ jobs=[1-9]' $R/mount.log; then echo "  pool-line: FAIL"; F=1; fi
 AL=$(grep -m1 '^Allocator:' $R/mount.log)
 echo "  allocator-line: ${AL:-none}"
-if [ "$AL" != "Allocator: mmap threshold 131072 bytes (fixed)" ]; then echo "  allocator-line: FAIL (glibc daemon start)"; F=1; fi
+case "${EXPECT_ALLOCATOR:-glibc}" in
+  glibc) [ "$AL" = "Allocator: mmap threshold 131072 bytes (fixed)" ] || { echo "  allocator-line: FAIL (glibc daemon start)"; F=1; } ;;
+  none) [ "$AL" = "Allocator: system default" ] || { echo "  allocator-line: FAIL (EXPECT_ALLOCATOR=none wants the system default)"; F=1; } ;;
+esac
 SL=$(grep -m1 -o 'steps: save_steps=.*' $R/mount.log)
 echo "  steps-line: ${SL:-none}"
 $B stats $R/store 2>/dev/null | grep -iE "dedup|CAS" | head -3
