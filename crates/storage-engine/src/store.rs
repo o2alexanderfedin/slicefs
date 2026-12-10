@@ -52,21 +52,9 @@ pub trait Clock: Send + Sync {
     /// Only a [`SliceScope`] calls it (see [`SliceScope::slice`]): code
     /// outside a scope cannot make an [`InScope`]. So a clock that a test
     /// moves always knows when a wait in slices ends.
-    fn slice_in(&self, left: Duration, _: InScope) -> Duration {
+    fn slice(&self, left: Duration, _: InScope) -> Duration {
         left.min(TICK)
     }
-
-    /// TEMPORARY (#431): a slice with no scope, only for `slicefs::stop`
-    /// until PR #428 changes that file. The next commit puts that wait in a
-    /// scope, removes this call, and names `slice_in` `slice`.
-    #[doc(hidden)]
-    fn slice(&self, left: Duration) -> Duration {
-        self.slice_in(left, InScope(()))
-    }
-
-    /// The calling thread starts a condvar wait in slices. A
-    /// [`SliceScope`] calls it. The default does nothing.
-    fn wait_starts(&self, _: InScope) {}
 
     /// The calling thread left its condvar wait in slices, by its condition
     /// or by the time. The drop of a [`SliceScope`] calls it. The default
@@ -96,6 +84,41 @@ pub struct InScope(());
 /// thread until the thread has read its deadline or has left the wait, also
 /// when the OS runs the thread late.
 ///
+/// ```
+/// use std::sync::{Condvar, Mutex};
+/// use std::time::Duration;
+/// use storage_engine::{Clock, ManualClock, SliceScope};
+///
+/// let clock = ManualClock::new();
+/// let (m, cv) = (Mutex::new(()), Condvar::new());
+/// let scope = SliceScope::new(clock.as_ref());
+/// let g = m.lock().unwrap();
+/// let _ = cv.wait_timeout(g, scope.slice(Duration::from_millis(1))).unwrap();
+/// ```
+///
+/// A wait in slices with no scope does not compile (#431):
+///
+/// ```compile_fail,E0061
+/// use std::sync::{Condvar, Mutex};
+/// use std::time::Duration;
+/// use storage_engine::{Clock, ManualClock, SliceScope};
+///
+/// let clock = ManualClock::new();
+/// let (m, cv) = (Mutex::new(()), Condvar::new());
+/// let g = m.lock().unwrap();
+/// let _ = cv.wait_timeout(g, clock.slice(Duration::from_millis(1))).unwrap();
+/// ```
+///
+/// Code outside this crate cannot make the proof of a scope:
+///
+/// ```compile_fail,E0423
+/// use std::time::Duration;
+/// use storage_engine::{Clock, InScope, ManualClock};
+///
+/// let clock = ManualClock::new();
+/// let _ = clock.slice(Duration::from_millis(1), InScope(()));
+/// ```
+///
 /// Make the scope before the wait loop, and keep it until the thread leaves
 /// the loop, by its condition or by the time. Do not make a scope for each
 /// turn of the loop: between the end of a turn and the next read of the
@@ -113,14 +136,13 @@ pub struct SliceScope<'a> {
 impl<'a> SliceScope<'a> {
     /// Start the wait of the calling thread on `clock`.
     pub fn new(clock: &'a dyn Clock) -> Self {
-        clock.wait_starts(InScope(()));
         SliceScope { clock, _thread: PhantomData }
     }
 
     /// The real time that one condvar wait of this scope may block while
     /// `left` of the time of the clock is left (see [`Clock::slice`]).
     pub fn slice(&self, left: Duration) -> Duration {
-        self.clock.slice_in(left, InScope(()))
+        self.clock.slice(left, InScope(()))
     }
 }
 
@@ -150,7 +172,7 @@ impl Clock for SystemClock {
 
     /// One timed wait for the whole time that is left: a wait on the system
     /// clock does not wake to read the clock again.
-    fn slice_in(&self, left: Duration, _: InScope) -> Duration {
+    fn slice(&self, left: Duration, _: InScope) -> Duration {
         left
     }
 }

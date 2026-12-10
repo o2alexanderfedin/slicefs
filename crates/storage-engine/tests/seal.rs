@@ -420,16 +420,12 @@ impl Clock for Spy {
         self.clock.sleep(d);
     }
 
-    fn slice_in(&self, left: Duration, s: InScope) -> Duration {
-        let got = self.clock.slice_in(left, s);
+    fn slice(&self, left: Duration, s: InScope) -> Duration {
+        let got = self.clock.slice(left, s);
         // Mark only after the clock has the record of the wait: a test that
         // sees the mark moves the clock at once.
         self.sliced.lock().unwrap().insert(std::thread::current().id());
         got
-    }
-
-    fn wait_starts(&self, s: InScope) {
-        self.clock.wait_starts(s);
     }
 
     fn wait_ends(&self, s: InScope) {

@@ -17,15 +17,13 @@
 //! - a periodic loop that has a track (see [`Clock::track`]) waits again for a
 //!   later deadline, or runs its pass inside a clock wait (a collector round
 //!   that waits for its grace);
-//! - a thread that waits on a condvar in slices (see [`Clock::slice`]) in a
-//!   [`SliceScope`](crate::SliceScope) has read a time at or after its
+//! - a thread that waits on a condvar in slices (see
+//!   [`SliceScope`](crate::SliceScope)) has read a time at or after its
 //!   deadline, or has left the wait (the scope ended).
 //!
-//! A slice wait without a scope counts only while its thread calls `slice`
-//! again within two ticks of real time: the clock cannot tell a thread that
-//! left the wait from a thread that the OS runs late. So when the OS runs the
-//! thread late, `advance` can go past its deadline. Put each slice wait in a
-//! scope.
+//! Only a scope gives slices, so the clock knows when each slice wait ends,
+//! and it never uses real time to find if a thread waits. A thread that the
+//! OS runs late still holds the clock at its deadline.
 //!
 //! So a big advance renews each lease on its way, and a test that reads the
 //! result of a loop after `advance` does not need an event wait.
@@ -63,23 +61,12 @@ struct Sleeper {
 }
 
 /// A thread that waits on a condvar in slices of this clock (see
-/// [`Clock::slice`]). A record from a [`SliceScope`](crate::SliceScope) is
-/// live until the scope ends. A record without a scope is live while its
-/// thread calls `slice` again: a thread that left its wait stops calling, but
-/// so does a thread that the OS runs late.
+/// [`SliceScope`](crate::SliceScope)). The next slice of the thread replaces
+/// it; the end of the scope, or the next pass of the loop of the thread,
+/// removes it. Real time does not end it.
 struct SliceWait {
     name: String,
     deadline: Duration,
-    /// The real time of the last call of `slice`.
-    at: Instant,
-    /// Made in a scope: the end of the scope ends it, not real time.
-    scoped: bool,
-}
-
-impl SliceWait {
-    fn live(&self) -> bool {
-        self.scoped || self.at.elapsed() < TICK * 2
-    }
 }
 
 /// What a tracked loop does now.
@@ -104,9 +91,6 @@ struct State {
     loops: HashMap<ThreadId, LoopRec>,
     /// For each thread, the virtual time that its last `now()` returned.
     seen: HashMap<ThreadId, Duration>,
-    /// For each thread in a [`SliceScope`](crate::SliceScope), the number of
-    /// open scopes.
-    scopes: HashMap<ThreadId, usize>,
     /// Set when a `drive` fails: each wait of the clock panics with it, so
     /// the closure of `drive` does not wait on.
     failed: Option<String>,
@@ -129,7 +113,7 @@ impl State {
                 }
                 Phase::Running => {
                     let in_sleep = self.sleepers.get(id).is_some_and(|s| s.deadline > now);
-                    let in_slice = self.slices.get(id).is_some_and(|w| w.live() && w.deadline > now);
+                    let in_slice = self.slices.get(id).is_some_and(|w| w.deadline > now);
                     if !in_sleep && !in_slice {
                         out.push(format!("loop {} has not finished its pass", l.name));
                     }
@@ -137,7 +121,7 @@ impl State {
             }
         }
         for (id, w) in &self.slices {
-            if w.live() && w.deadline <= now && self.seen.get(id).is_none_or(|t| *t < w.deadline) {
+            if w.deadline <= now && self.seen.get(id).is_none_or(|t| *t < w.deadline) {
                 out.push(format!("{} has not seen that its deadline {:?} passed", w.name, w.deadline));
             }
         }
@@ -160,7 +144,7 @@ impl State {
         self.sleepers
             .values()
             .map(|s| s.deadline)
-            .chain(self.slices.values().filter(|w| w.live()).map(|w| w.deadline))
+            .chain(self.slices.values().map(|w| w.deadline))
             .chain(loops)
     }
 }
@@ -277,8 +261,8 @@ impl ManualClock {
                     open.join("; ")
                 );
             }
-            // A slice record goes stale with real time, and no thread tells
-            // it: poll, and do not wait for a notify only.
+            // A thread that reads the clock (`now`) does not notify: poll,
+            // and do not wait for a notify only.
             st = self.changed.wait_timeout(st, left.min(TICK)).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
@@ -496,37 +480,23 @@ impl Clock for ManualClock {
 
     /// At most one [`TICK`]. It also records that the calling thread waits for
     /// `left` after the time that its last `now()` read.
-    fn slice_in(&self, left: Duration, _: InScope) -> Duration {
+    fn slice(&self, left: Duration, _: InScope) -> Duration {
         let id = std::thread::current().id();
         let mut st = self.check(self.lock());
         let base = st.seen.get(&id).copied().unwrap_or(st.now);
-        let scoped = st.scopes.contains_key(&id);
-        let w = SliceWait { name: thread_name(), deadline: base.saturating_add(left), at: Instant::now(), scoped };
+        let w = SliceWait { name: thread_name(), deadline: base.saturating_add(left) };
         st.slices.insert(id, w);
         drop(st);
         self.changed.notify_all();
         left.min(TICK)
     }
 
-    /// The slices of the calling thread count, from now on, until the scope
-    /// ends; real time does not end them.
-    fn wait_starts(&self, _: InScope) {
-        *self.lock().scopes.entry(std::thread::current().id()).or_insert(0) += 1;
-    }
-
-    /// At the end of the last open scope, the slice record of the calling
-    /// thread ends: the thread does not wait now.
+    /// The slice record of the calling thread ends: the thread does not wait
+    /// now. Also at the end of an inner scope: the outer wait reads the clock
+    /// and makes a new record before it waits again.
     fn wait_ends(&self, _: InScope) {
-        let id = std::thread::current().id();
-        let mut st = self.lock();
-        let open = st.scopes.get_mut(&id).map(|n| {
-            *n = n.saturating_sub(1);
-            *n
-        });
-        if open == Some(0) {
-            st.scopes.remove(&id);
-            st.slices.remove(&id);
-            drop(st);
+        let removed = self.lock().slices.remove(&std::thread::current().id());
+        if removed.is_some() {
             self.changed.notify_all();
         }
     }
@@ -635,49 +605,44 @@ mod tests {
         drop(scope);
     }
 
-    /// Make the slice record of the calling thread look as if the OS ran the
-    /// thread `late` after its last `slice`, with no real wait.
-    fn backdate(c: &ManualClock, late: Duration) {
-        let id = std::thread::current().id();
-        let mut st = c.lock();
-        let w = st.slices.get_mut(&id).expect("the thread has a slice record");
-        w.at = Instant::now().checked_sub(late).expect("the real clock started long ago");
-    }
-
+    /// #429, #431: a thread that the OS runs late holds the clock at the
+    /// deadline of its slice wait until it reads the deadline or its scope
+    /// ends. Nothing ends the record by real time, so this test has no real
+    /// wait: the thread "is late" for as long as it does not read the clock.
     #[test]
-    fn a_scoped_slice_wait_holds_the_clock_while_its_thread_is_late() {
+    fn a_slice_wait_holds_the_clock_while_its_thread_is_late() {
         let c = ManualClock::new();
         let scope = crate::SliceScope::new(c.as_ref());
         let now = c.now();
         let deadline = now + Duration::from_secs(1);
         scope.slice(deadline - now);
-        backdate(&c, TICK * 20);
         assert_eq!(c.next_deadline(), Some(deadline), "a late thread still waits");
         let mut st = c.lock();
         assert_eq!(st.next_stop(Duration::from_secs(2)), deadline, "advance stops at the deadline");
         st.now = deadline;
         assert_eq!(st.unsettled().len(), 1, "advance waits until the thread has read its deadline");
         drop(st);
+        assert_eq!(c.now(), deadline);
+        assert!(c.lock().unsettled().is_empty(), "the thread read its deadline");
         drop(scope);
-        assert_eq!(c.next_deadline(), None, "the wait ended: no deadline stays");
-        assert!(c.lock().unsettled().is_empty(), "the wait ended: nothing holds the clock");
     }
 
-    /// #431: a slice wait with no scope is the late-thread hole of #429. The
-    /// clock must hold it at its deadline, as a scoped wait, and not guess
-    /// from real time that the thread left.
+    /// A wait that ends by its condition, before its deadline, does not hold
+    /// the clock. Also the end of an inner scope ends the wait: the outer
+    /// wait makes a new record before it waits again.
     #[test]
-    fn an_unscoped_slice_wait_holds_the_clock_while_its_thread_is_late() {
+    fn the_end_of_a_slice_scope_ends_its_wait() {
         let c = ManualClock::new();
-        let now = c.now();
-        let deadline = now + Duration::from_secs(1);
-        c.slice(deadline - now);
-        backdate(&c, TICK * 20);
-        assert_eq!(c.next_deadline(), Some(deadline), "a late thread still waits");
-        let mut st = c.lock();
-        assert_eq!(st.next_stop(Duration::from_secs(2)), deadline, "advance stops at the deadline");
-        st.now = deadline;
-        assert_eq!(st.unsettled().len(), 1, "advance waits until the thread has read its deadline");
+        let deadline = c.now() + Duration::from_secs(1);
+        let outer = crate::SliceScope::new(c.as_ref());
+        for scope in [crate::SliceScope::new(c.as_ref()), outer] {
+            scope.slice(Duration::from_secs(1));
+            assert_eq!(c.next_deadline(), Some(deadline));
+            drop(scope);
+            assert_eq!(c.next_deadline(), None, "the wait ended: no deadline stays");
+        }
+        c.lock().now = deadline;
+        assert!(c.lock().unsettled().is_empty(), "the wait ended: nothing holds the clock");
     }
 
     #[test]
