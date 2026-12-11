@@ -11,7 +11,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use metadata::names::RefInfo;
@@ -23,6 +23,7 @@ use slicefs_cli::mount::{start, StartArgs, Started};
 use slicefs_cli::seed::run_seed;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
+use storage_engine::{Clock, ManualClock};
 use tempfile::TempDir;
 
 /// A random-looking file: the same bytes for the same `seed`.
@@ -291,13 +292,41 @@ const RENEW: Duration = Duration::from_millis(100);
 const POLL: Duration = Duration::from_millis(50);
 const EXPIRE: Duration = Duration::from_secs(1);
 
+/// The `App` of the short lease times on the clock `clock`: every store that
+/// it opens waits on it.
+fn manual_app(clock: &Arc<ManualClock>) -> slicefs::App {
+    common::builder(slicefs::Config::default())
+        .tuning(common::short_lease(RENEW, POLL, EXPIRE))
+        .clock(Arc::clone(clock) as Arc<dyn Clock>)
+        .build()
+        .unwrap()
+}
+
+/// A real-time watchdog: the process aborts when the test has not dropped the
+/// returned sender after `limit`. A test on a [`ManualClock`] that waits on
+/// another thread has one, so a hang fails CI and does not block it.
+fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        // real time: fixed wait (watchdog): the bound of a hung test
+        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
+            std::process::abort();
+        }
+    });
+    tx
+}
+
 /// The reader of a tag mount holds the commit, and the renew thread keeps the
 /// hold: the collector, which frees what no ref and no live hold reaches,
 /// keeps the data of the tag after the tag was deleted and more than `expire`
-/// passed. Only the tag has `big.bin`: the host branch dropped it.
+/// passed. Only the tag has `big.bin`: the host branch dropped it. The mount
+/// and the collector are on one `ManualClock`.
 #[test]
 fn a_reader_mount_renews_its_hold() {
-    let app = common::app_with(common::short_lease(RENEW, POLL, EXPIRE));
+    let _dog = watchdog("a_reader_mount_renews_its_hold", Duration::from_secs(120));
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
     let (_dir, store) = seeded();
     clone_ref(&store, &host(), "v1", Some("tag"));
     host_drops_the_big_file(&store);
@@ -310,15 +339,20 @@ fn a_reader_mount_renews_its_hold() {
     // The tag goes. Its name was the only ref to the commit; the hold is what keeps it.
     let out = root("delete", &store, &["v1"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    std::thread::sleep(EXPIRE * 3);
 
-    let opts = chunk_store::Options { read_only: false, ..metadata::refs::options() };
-    let mut es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(&store).unwrap(), &opts).unwrap();
-    es.t.expire = EXPIRE;
-    es.t.renew = RENEW;
-    es.t.poll = POLL;
+    // The collector store of the App: the lease times and the clock of the mount.
+    let es = slicefs_cli::open::collector_store(&app, &store).unwrap();
+    assert_eq!((es.t.expire, es.t.renew, es.t.poll), (EXPIRE, RENEW, POLL));
     let collect = storage_engine::CollectOptions { grace: Duration::ZERO, ..storage_engine::CollectOptions::default() };
-    let done = storage_engine::collect(&es, &metadata::refs::SliceRefs, &collect).unwrap();
+    // A round waits on the clock until each live writer saw it. The store
+    // value keeps the time at which it saw each hold, over rounds: the first
+    // round notes the hold, and a later round ends it only when its record
+    // did not change for `expire` since then.
+    let first = clock.drive(POLL, EXPIRE * 10, || storage_engine::collect(&es, &metadata::refs::SliceRefs, &collect)).unwrap();
+    assert_eq!((first.expired, first.packs), (0, 0), "the hold is new, so nothing is freed: {first:?}");
+    // More than `expire` passes on the clock; the renew threads renew at each step.
+    clock.advance(EXPIRE * 3);
+    let done = clock.drive(POLL, EXPIRE * 10, || storage_engine::collect(&es, &metadata::refs::SliceRefs, &collect)).unwrap();
     // Without the renew the hold expires: the collector would count one dead
     // reader and delete the pack that has `big.bin`.
     assert_eq!((done.expired, done.packs), (0, 0), "the hold is alive, so nothing is freed: {done:?}");
