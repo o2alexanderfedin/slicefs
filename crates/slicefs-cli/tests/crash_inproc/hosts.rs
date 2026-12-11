@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use slicefs::{App, Clock, HostPlaces, Location};
+use slicefs::{App, Clock, FileSync, HostPlaces, Location};
 use slicefs_cli::filesystem::{DirtyConfig, SliceFsFilesystem};
 use slicefs_cli::lease::{LeaseSetup, RenewThread};
 use slicefs_cli::mount::{self, Started, StartArgs};
@@ -47,10 +47,13 @@ pub fn tuning() -> Tuning {
 
 /// An `App` of a round: the branch `BRANCH`, the lease times of a round, the
 /// shared clock and the boot id `boot` (no machine id, so the liveness judge
-/// of another host gives `Unknown`, and it waits the full `expire`).
+/// of another host gives `Unknown`, and it waits the full `expire`). Its
+/// store and its journals make no sync call (`FileSync::Skip`): a round
+/// stops no system, and on macOS each full sync costs 20-35 ms (#490).
 pub fn app(clock: &Arc<ManualClock>, boot: u8, fault: Option<&Arc<HostFault>>) -> App {
     let config = slicefs::Config::builder().branch(BRANCH).build().unwrap();
     let mut b = slicefs::App::builder(config)
+        .file_sync(FileSync::Skip)
         .tuning(tuning())
         .clock(Arc::clone(clock) as Arc<dyn Clock>)
         .host_ids(HostIds::new(None, Some([boot; 16])));

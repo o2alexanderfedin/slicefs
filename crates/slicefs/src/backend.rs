@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use storage::{SharedPacks, Values};
+use storage::{FileSync, SharedPacks, Values};
 
 use crate::location::{self, Location};
 
@@ -58,12 +58,38 @@ impl Backend for DirBackend {
         }
     }
 
-    fn connect(&self, at: &Location, _home: &Path) -> io::Result<Parts> {
+    fn connect(&self, at: &Location, home: &Path) -> io::Result<Parts> {
+        self.connect_with(at, home, FileSync::Full)
+    }
+}
+
+impl DirBackend {
+    /// [`Backend::connect`] with the sync `sync` of the store files
+    /// (`FileSync::Skip` only for a test in a temporary folder).
+    pub fn connect_with(&self, at: &Location, _home: &Path, sync: FileSync) -> io::Result<Parts> {
         let Location::Dir(dir) = at else {
             return Err(io::Error::other(format!("{} is not a directory", at.path().display())));
         };
-        let store = chunk_store::engine::dir_store(dir).map_err(io::Error::other)?;
+        let store = chunk_store::engine::dir_store_with(dir, sync).map_err(io::Error::other)?;
         Ok(Parts { packs: store.packs, values: store.values, scratch: store.scratch })
+    }
+}
+
+/// The directory backend of an [`App`](crate::App) with a `FileSync` that
+/// is not the default ([`AppBuilder::file_sync`](crate::AppBuilder::file_sync)).
+pub(crate) struct DirBackendWith(pub(crate) FileSync);
+
+impl Backend for DirBackendWith {
+    fn scheme(&self) -> &str {
+        DirBackend.scheme()
+    }
+
+    fn home_key(&self, at: &Location) -> Vec<u8> {
+        DirBackend.home_key(at)
+    }
+
+    fn connect(&self, at: &Location, home: &Path) -> io::Result<Parts> {
+        DirBackend.connect_with(at, home, self.0)
     }
 }
 

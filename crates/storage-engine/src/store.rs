@@ -31,6 +31,14 @@ pub trait LoopTrack: Send + Sync {
     fn waits(&self, deadline: Option<Duration>);
     /// The loop runs its pass now.
     fn runs(&self);
+    /// The loop gives the clock the way to end its wait early: a clock that
+    /// a test moves calls `wake` (with no lock of the clock held) when it has
+    /// moved to or past the deadline that the loop waits for. A loop that
+    /// waits on a condvar in slices ([`SliceScope`]) gives a `wake` that
+    /// takes the lock of the condvar and notifies it, so the loop reads the
+    /// clock at once and not at the end of its slice (#490). The default does
+    /// nothing: then the loop sees the deadline at the end of its slice.
+    fn on_due(&self, _wake: Arc<dyn Fn() + Send + Sync>) {}
 }
 
 /// Time that only goes up. Two processes never compare it.

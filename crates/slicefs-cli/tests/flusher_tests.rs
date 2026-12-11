@@ -357,6 +357,10 @@ fn a_throttled_writer_writes_after_the_limit() {
         let (tx, rx) = mpsc::channel();
         let (fs_ref, data, clock) = (&fs, &data, &manual);
         s.spawn(move || {
+            // A track: after the limit the writer pays with a step of its own
+            // file, which is work and no clock wait. The clock waits for it,
+            // and the send comes before the track ends (as in #488).
+            let _track = clock.track("the throttled writer");
             let start = clock.now();
             let r = throttled_write(fs_ref, w_fh, off, data);
             tx.send((r, clock.now().saturating_sub(start))).unwrap();

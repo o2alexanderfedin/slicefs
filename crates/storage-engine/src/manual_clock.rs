@@ -25,6 +25,12 @@
 //! and it never uses real time to find if a thread waits. A thread that the
 //! OS runs late still holds the clock at its deadline.
 //!
+//! A tracked loop that waits on a condvar of its own can give the clock a
+//! wake ([`LoopTrack::on_due`]). After each step, `advance` calls the wake of
+//! each loop whose deadline has passed, so the loop does not wait until its
+//! slice ends. On a slow timer (a macOS CI runner) one slice can last 25 ms
+//! and more, and a round of the crash suite makes about 1000 steps (#490).
+//!
 //! So a big advance renews each lease on its way, and a test that reads the
 //! result of a loop after `advance` does not need an event wait.
 //!
@@ -81,7 +87,12 @@ enum Phase {
 struct LoopRec {
     name: String,
     phase: Phase,
+    /// The wake of the loop ([`LoopTrack::on_due`]), if it gave one.
+    wake: Option<Wake>,
 }
+
+/// A way to end the wait of a loop (see [`LoopTrack::on_due`]).
+type Wake = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct State {
@@ -127,6 +138,12 @@ impl State {
         }
         out.sort();
         out
+    }
+
+    /// The wakes of the loops that wait for a deadline at or before `now`.
+    fn due_wakes(&self) -> Vec<Wake> {
+        let due = |l: &&LoopRec| matches!(l.phase, Phase::Waiting(Some(dl)) if dl <= self.now);
+        self.loops.values().filter(due).filter_map(|l| l.wake.clone()).collect()
     }
 
     /// The time of the next stop of `advance`: the least deadline in
@@ -239,6 +256,15 @@ impl ManualClock {
         while st.now < target {
             st.now = st.next_stop(target);
             self.due.notify_all();
+            // A loop that waits on a condvar of its own does not see the
+            // clock move until its slice ends: wake it now. With no lock of
+            // the clock held, as the loop takes its own lock first.
+            let wakes = st.due_wakes();
+            if !wakes.is_empty() {
+                drop(st);
+                wakes.iter().for_each(|w| w());
+                st = self.lock();
+            }
             st = self.settle(st);
         }
     }
@@ -359,7 +385,7 @@ impl ManualClock {
     fn start_loop(&self, name: &str) -> ManualLoop {
         let clock = self.me.upgrade().expect("a ManualClock is always in an Arc");
         let id = std::thread::current().id();
-        let rec = LoopRec { name: format!("{name} (thread {})", thread_name()), phase: Phase::Running };
+        let rec = LoopRec { name: format!("{name} (thread {})", thread_name()), phase: Phase::Running, wake: None };
         self.lock().loops.insert(id, rec);
         self.changed.notify_all();
         ManualLoop { clock, id }
@@ -419,6 +445,12 @@ impl LoopTrack for ManualLoop {
 
     fn runs(&self) {
         self.set(Phase::Running);
+    }
+
+    fn on_due(&self, wake: Wake) {
+        if let Some(l) = self.clock.lock().loops.get_mut(&self.id) {
+            l.wake = Some(wake);
+        }
     }
 }
 
@@ -643,6 +675,40 @@ mod tests {
         }
         c.lock().now = deadline;
         assert!(c.lock().unsettled().is_empty(), "the wait ended: nothing holds the clock");
+    }
+
+    /// A loop that waits on a condvar of its own gets its wake when the
+    /// clock passes its deadline (#490). The loop waits with no slice and no
+    /// timeout of its own, so only the wake ends the wait: without it the
+    /// advance would panic at the settle cap.
+    #[test]
+    fn an_advance_wakes_a_loop_whose_deadline_passed() {
+        let c = ManualClock::new();
+        let pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let (tx, rx) = mpsc::channel();
+        let (c2, pair2) = (Arc::clone(&c), Arc::clone(&pair));
+        let h = std::thread::spawn(move || {
+            let track = c2.track("waker").unwrap();
+            let wake_pair = Arc::clone(&pair2);
+            track.on_due(Arc::new(move || {
+                let (m, cv) = &*wake_pair;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }));
+            let deadline = c2.now() + Duration::from_secs(1);
+            let (m, cv) = &*pair2;
+            let mut woken = m.lock().unwrap();
+            track.waits(Some(deadline));
+            tx.send(()).unwrap();
+            while !*woken {
+                woken = cv.wait(woken).unwrap();
+            }
+            track.runs();
+            c2.now()
+        });
+        rx.recv_timeout(LIMIT).expect("the loop did not start its wait");
+        c.advance(Duration::from_secs(1));
+        assert_eq!(h.join().unwrap(), Duration::from_secs(1));
     }
 
     #[test]

@@ -228,7 +228,8 @@ fn start_load(a: &HostA, clock: &Arc<ManualClock>, round: &Round, journal: &Path
     let load = std::thread::Builder::new()
         .name(LOAD.into())
         .spawn(move || {
-            let mut w = journal::Writer::create(&path, 0, seed, "none").unwrap();
+            // No sync: the round stops no system (#490).
+            let mut w = journal::Writer::create_with(&path, 0, seed, "none", false).unwrap();
             let mut k = 0;
             for op in &ops {
                 if fault.label().is_some() {
