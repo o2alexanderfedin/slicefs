@@ -70,6 +70,11 @@ jobs:
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # actions: read for the list of the crash.yml runs. Job permissions replace
+    # the top-level set, so contents: read is here again.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
       - name: The tag matches the version of every workspace crate
@@ -84,6 +89,16 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/release/check-version.sh free "$VERSION"
+      # Owner rule (2026-12-10): crash.yml is not needed before a merge, but it
+      # must pass on develop before the real release. A release run stops here;
+      # the other runs only print a note.
+      - name: The crash tests passed on develop
+        env:
+          ENFORCE: ${{ needs.plan.outputs.release }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release/crash-gate.sh develop "$SHA"
 
   # REL-03 (#187): the gate must be able to fail. The first step runs cargo audit on a
   # lock with a known vulnerable crate and needs the failure; only then the real lock counts.

@@ -61,7 +61,34 @@ STUB
   st_done
 }
 
-gate() { die "not done"; }
+# A failed check: exit 1 in a release run, else a note.
+miss() {
+  if [ "${ENFORCE:-}" = true ]; then die "$*"; fi
+  echo "CRASH note: $* (not a release run: no stop)"
+  exit 0
+}
+
+gate() {
+  local branch="$1" sha="$2" gh="${GH:-gh}" repo runs id conclusion head status
+  printf '%s\n' "$sha" | grep -Eq '^[0-9a-f]{40}$' || die "SHA must be 40 hex digits: '$sha'"
+  printf '%s\n' "$branch" | grep -Eq '^[A-Za-z0-9._/-]+$' || die "bad branch name: '$branch'"
+  repo=$(repo_name)
+  runs=$("$gh" run list --repo "$repo" --workflow crash.yml --branch "$branch" --status completed --limit 1 \
+    --json databaseId,conclusion,headSha 2>&1 </dev/null) || miss "cannot read the crash.yml runs on $branch: $runs"
+  [ "$(printf '%s\n' "$runs" | jq 'length')" -ge 1 ] || miss "no completed crash.yml run on $branch"
+  id=$(printf '%s\n' "$runs" | jq -r '.[0].databaseId')
+  conclusion=$(printf '%s\n' "$runs" | jq -r '.[0].conclusion')
+  head=$(printf '%s\n' "$runs" | jq -r '.[0].headSha')
+  [ "$conclusion" = success ] || miss "the newest completed crash.yml run on $branch (run $id, $head) has the conclusion '$conclusion'"
+  status=$("$gh" api "repos/$repo/compare/$head...$sha" 2>&1 </dev/null) \
+    || miss "cannot compare $head with $sha: $status"
+  status=$(printf '%s\n' "$status" | jq -r .status) || miss "no status in the compare answer"
+  case "$status" in
+    identical|ahead) ;;
+    *) miss "the crash.yml run $id tested $head, which is not in $sha (compare: $status)" ;;
+  esac
+  echo "CRASH ok run=$id sha=$head branch=$branch"
+}
 
 case "${1:-}" in
   --self-test) self_test ;;
