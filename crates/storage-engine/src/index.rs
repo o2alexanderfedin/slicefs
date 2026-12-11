@@ -21,7 +21,8 @@
 
 use crate::pack::{ID, Loc, corrupt, id_at, short_hash, u32_at, u64_at};
 use object_core::ObjectId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::BuildHasherDefault;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -158,7 +159,11 @@ fn level_bases(most: u64) -> Vec<u64> {
 }
 
 /// Pages read from scratch files, at most `budget` bytes. The page that was
-/// used last goes last. There is no read under the lock.
+/// used least recently goes first. There is no read under the lock.
+///
+/// A warm lookup reads its pages under the lock and does not clone them, and
+/// the use order is a list in a slab, so a hit takes one lock, one hash
+/// lookup and a few index writes (#496).
 pub struct PageCache {
     budget: usize,
     pages: Mutex<Pages>,
@@ -167,30 +172,133 @@ pub struct PageCache {
 /// A page in the cache: the run and the offset of the page in its file.
 type Key = (u64, u64);
 
+/// No slot.
+const NIL: usize = usize::MAX;
+
+/// Mixes the words of a key. A fixed hash: the keys come from this process,
+/// not from a peer. The offsets are multiples of [`PAGE`], so `finish` mixes
+/// all bits into the low bits.
 #[derive(Default)]
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u64(u64::from(*b));
+        }
+    }
+
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(29) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn finish(&self) -> u64 {
+        // The finish of murmur3.
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^ (h >> 33)
+    }
+}
+
+/// A page and its place in the use order.
+struct Slot {
+    key: Key,
+    /// None when the slot is free.
+    page: Option<Arc<[u8]>>,
+    /// The slot used before this one.
+    prev: usize,
+    /// The slot used after this one.
+    next: usize,
+}
+
+/// The pages, and their use order as a list through the slots. The slots
+/// are at most the pages that the budget holds at one time.
 struct Pages {
-    /// The page and its tick.
-    map: BTreeMap<Key, (Arc<[u8]>, u64)>,
-    /// The ticks, the oldest first.
-    order: BTreeMap<u64, Key>,
-    tick: u64,
+    map: HashMap<Key, usize, BuildHasherDefault<KeyHasher>>,
+    slots: Vec<Slot>,
+    /// The free slots.
+    free: Vec<usize>,
+    /// The slot used least recently.
+    head: usize,
+    /// The slot used last.
+    tail: usize,
     bytes: usize,
 }
 
+impl Default for Pages {
+    fn default() -> Self {
+        Pages {
+            map: HashMap::default(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: NIL,
+            tail: NIL,
+            bytes: 0,
+        }
+    }
+}
+
 impl Pages {
-    fn get(&mut self, key: Key) -> Option<Arc<[u8]>> {
-        let (page, tick) = self.map.get_mut(&key)?;
-        self.order.remove(tick);
-        self.tick += 1;
-        *tick = self.tick;
-        self.order.insert(self.tick, key);
-        Some(page.clone())
+    /// Takes a slot out of the use order.
+    fn unlink(&mut self, i: usize) {
+        let (prev, next) = (self.slots[i].prev, self.slots[i].next);
+        match prev {
+            NIL => self.head = next,
+            p => self.slots[p].next = next,
+        }
+        match next {
+            NIL => self.tail = prev,
+            n => self.slots[n].prev = prev,
+        }
+    }
+
+    /// Puts a slot at the end of the use order.
+    fn push_back(&mut self, i: usize) {
+        self.slots[i].prev = self.tail;
+        self.slots[i].next = NIL;
+        match self.tail {
+            NIL => self.head = i,
+            t => self.slots[t].next = i,
+        }
+        self.tail = i;
+    }
+
+    /// The page of a key, which becomes the page used last.
+    fn get(&mut self, key: Key) -> Option<&[u8]> {
+        let i = *self.map.get(&key)?;
+        if self.tail != i {
+            self.unlink(i);
+            self.push_back(i);
+        }
+        self.slots[i].page.as_deref()
+    }
+
+    fn insert(&mut self, key: Key, page: Arc<[u8]>) {
+        self.bytes += page.len();
+        let slot = Slot { key, page: Some(page), prev: NIL, next: NIL };
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.slots[i] = slot;
+                i
+            }
+            None => {
+                self.slots.push(slot);
+                self.slots.len() - 1
+            }
+        };
+        self.push_back(i);
+        self.map.insert(key, i);
     }
 
     fn remove(&mut self, key: Key) {
-        if let Some((page, tick)) = self.map.remove(&key) {
-            self.order.remove(&tick);
+        if let Some(i) = self.map.remove(&key) {
+            self.unlink(i);
+            let page = self.slots[i].page.take().expect("a used slot has a page");
             self.bytes -= page.len();
+            self.free.push(i);
         }
     }
 }
@@ -203,36 +311,39 @@ impl PageCache {
         }
     }
 
-    /// The page at an offset of a run. On a miss `load` reads it, with no
-    /// lock held; a page that is larger than the budget is not kept.
-    fn get(&self, key: Key, load: impl FnOnce() -> Result<Arc<[u8]>>) -> Result<Arc<[u8]>> {
-        if let Some(page) = self.pages.lock().unwrap().get(key) {
-            return Ok(page);
+    /// Gives `f` of the page at an offset of a run. On a hit `f` runs under
+    /// the lock. On a miss `load` reads the page with no lock held, and `f`
+    /// runs after the page is in the cache. A page that is larger than the
+    /// budget is not kept.
+    fn with<R>(&self, key: Key, load: impl FnOnce() -> Result<Arc<[u8]>>, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        let mut p = self.pages.lock().unwrap();
+        if let Some(page) = p.get(key) {
+            return Ok(f(page));
         }
+        drop(p);
         let page = load()?;
         if page.len() <= self.budget {
             let mut p = self.pages.lock().unwrap();
             // Another thread can have loaded it.
             p.remove(key);
-            p.tick += 1;
-            let tick = p.tick;
-            p.bytes += page.len();
-            p.order.insert(tick, key);
-            p.map.insert(key, (page.clone(), tick));
-            while p.bytes > self.budget {
-                let Some((_, old)) = p.order.first_key_value().map(|(t, k)| (*t, *k)) else {
+            // Room first, so the slots are at most the pages of the budget.
+            while p.bytes + page.len() > self.budget {
+                let old = p.head;
+                if old == NIL {
                     break;
-                };
-                p.remove(old);
+                }
+                let k = p.slots[old].key;
+                p.remove(k);
             }
+            p.insert(key, page.clone());
         }
-        Ok(page)
+        Ok(f(&page))
     }
 
     /// Removes the pages of a run.
     fn remove_run(&self, run: u64) {
         let mut p = self.pages.lock().unwrap();
-        let keys: Vec<_> = p.map.range((run, 0)..=(run, u64::MAX)).map(|(k, _)| *k).collect();
+        let keys: Vec<_> = p.map.keys().filter(|k| k.0 == run).copied().collect();
         for k in keys {
             p.remove(k);
         }
@@ -281,22 +392,17 @@ impl FileRun {
         self.bases.capacity() * 8
     }
 
-    /// The page at an offset of the side region, from the cache or from the
-    /// file.
-    fn cached(&self, off: u64, op: &'static str) -> Result<Arc<[u8]>> {
-        self.cache.get((self.id, off), || read_page(&*self.scratch, &self.name, off, op).map(Into::into))
-    }
-
-    /// Page `p` of fence level `l`.
-    fn page(&self, l: usize, p: u64) -> Result<Arc<[u8]>> {
-        self.cached(self.bases[l - 1] + p * PAGE as u64, "index.fence")
+    /// Gives `f` of the page at an offset of the side region, from the cache
+    /// or from the file.
+    fn cached<R>(&self, off: u64, op: &'static str, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        let load = || read_page(&*self.scratch, &self.name, off, op).map(Into::into);
+        self.cache.with((self.id, off), load, f)
     }
 
     /// False when the run does not have the id: its filter part says so.
     fn may_have(&self, id: &ObjectId) -> Result<bool> {
         let off = self.side + part_of(id, self.parts) * PAGE as u64;
-        let part = self.cached(off, "index.filter")?;
-        Ok(probes(id).all(|(byte, mask)| part[byte] & mask != 0))
+        self.cached(off, "index.filter", |part| probes(id).all(|(byte, mask)| part[byte] & mask != 0))
     }
 
     fn block(&self, b: usize) -> Result<Vec<(ObjectId, Loc)>> {
@@ -332,11 +438,15 @@ impl FileRun {
         let b = blocks(self.count);
         let mut at = 0;
         for l in (1..=self.depth).rev() {
-            let page = self.page(l, at)?;
             let n = (units(b, l - 1) - at * FAN as u64).min(FAN as u64) as usize;
-            let fences = page[..n * ID].as_chunks::<ID>().0;
+            // Page `at` of fence level `l`.
+            let off = self.bases[l - 1] + at * PAGE as u64;
+            let below = self.cached(off, "index.fence", |page| {
+                let fences = page[..n * ID].as_chunks::<ID>().0;
+                fences.partition_point(|f| f <= &id.0)
+            })?;
             // None at the root: the id is below the run.
-            let Some(i) = fences.partition_point(|f| f <= &id.0).checked_sub(1) else {
+            let Some(i) = below.checked_sub(1) else {
                 return Ok(None);
             };
             at = at * FAN as u64 + i as u64;
@@ -1142,5 +1252,37 @@ mod tests {
         let ix = two_levels(Arc::new(TempScratch::new(dir.path())), 0);
         assert!(ix.held_bytes() < 4096 + ix.mem.len() * MEM_ENTRY, "{}", ix.held_bytes());
         assert_eq!(ix.max_depth(), 2);
+    }
+
+    /// The cache drops the page used least recently, keeps its budget, uses
+    /// its free slots again, and drops all pages of a run (#496).
+    #[test]
+    fn the_cache_drops_the_page_used_least_recently() {
+        let cache = PageCache::new(3 * PAGE);
+        let loads = std::cell::Cell::new(0);
+        let get = |run: u64, p: u64| {
+            let load = || {
+                loads.set(loads.get() + 1);
+                Ok(Arc::from(vec![p as u8; PAGE]))
+            };
+            cache.with((run, p * PAGE as u64), load, |page| page[0]).unwrap()
+        };
+        for p in 0..3 {
+            assert_eq!(get(1, p), p as u8);
+        }
+        // Page 0 is used again, so page 1 is the one used least recently.
+        get(1, 0);
+        get(2, 3);
+        assert_eq!((loads.get(), cache.bytes()), (4, 3 * PAGE));
+        get(1, 0);
+        get(1, 2);
+        assert_eq!(loads.get(), 4, "pages 0 and 2 stay");
+        get(1, 1);
+        assert_eq!(loads.get(), 5, "page 1 was dropped");
+        cache.remove_run(1);
+        assert_eq!(cache.bytes(), 0, "page 3 of run 2 was dropped for page 1");
+        let p = cache.pages.lock().unwrap();
+        assert!(p.map.is_empty() && p.head == NIL && p.tail == NIL);
+        assert_eq!((p.slots.len(), p.free.len()), (3, 3), "the slots stay at the budget");
     }
 }
