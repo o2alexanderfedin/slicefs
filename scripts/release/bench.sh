@@ -50,8 +50,47 @@ self_test() {
   st_done
 }
 
+# kv LINE KEY: the value of KEY=VALUE in LINE.
+kv() { printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -n 1; }
+
+# num WHAT VALUE: VALUE is a number, else stop and name WHAT.
+num() { printf '%s\n' "$2" | grep -Eqx '[0-9]+(\.[0-9]+)?' || die "missing value: $1 ('$2')"; echo "$2"; }
+
 table() { # POOL_LOG DEDUP_LOG RUNNER_LINE
-  die "not done"
+  local pool="$1" dedup="$2" runner="$3" n line k rss r v seeded a b ratio
+  [ -n "$runner" ] || die "no runner line"
+  [ -f "$pool" ] || die "no such file: $pool"
+  [ -f "$dedup" ] || die "no such file: $dedup"
+  echo "Runner: $runner (indicative: shared runner)"
+  echo
+  echo "| Workers | Write MiB/s | Read MiB/s | Random write MiB/s | Random check MiB/s | Metadata files/s | Peak RSS MiB |"
+  echo "|---|---|---|---|---|---|---|"
+  for n in 1 2; do
+    line=$(grep -E "^bench n=$n round=1 trace=off arena=default " "$pool" | head -n 1 || true)
+    [ -n "$line" ] || die "no bench line for $n workers in $pool"
+    r="| $n |"
+    for k in write_mbs read_mbs rand_mbs randcheck_mbs meta_fps; do
+      v=$(num "$k ($n workers)" "$(kv "$line" "$k")") || exit 1
+      r="$r $v |"
+    done
+    rss=0
+    for k in vmhwm_a_mib vmhwm_b_mib vmhwm_m_mib vmhwm_v_mib; do
+      v=$(num "$k ($n workers)" "$(kv "$line" "$k")") || exit 1
+      [ "$v" -le "$rss" ] || rss=$v
+    done
+    echo "$r $rss |"
+  done
+  # The CAS bytes (the bytes of the content store) after each step of dedup-probe.sh.
+  cas() { awk -v s="$1" 'index($0, "== " s) == 1 { f = 1; next } /^== / { f = 0 }
+    f && /^CAS bytes/ { if (match($0, /\([0-9]+ bytes\)/)) print substr($0, RSTART + 1, RLENGTH - 8) }' "$dedup" | head -n 1; }
+  seeded=$(num "CAS bytes after the seed" "$(cas seeded)") || exit 1
+  a=$(num "CAS bytes after the first copy" "$(cas "after a.bin")") || exit 1
+  b=$(num "CAS bytes after the second copy" "$(cas "after b.bin")") || exit 1
+  ratio=$(awk 'index($0, "== after b.bin") == 1 { f = 1; next } f && /^File dedup ratio/ { print $5; exit }' "$dedup")
+  [ -n "$ratio" ] || die "missing value: the file dedup ratio after the second copy"
+  grep -qx 'content ok' "$dedup" || die "the dedup log has no line 'content ok'"
+  echo
+  echo "Dedup: the second copy of the same 3000000-byte file added $((b - a)) bytes to the store; the first copy added $((a - seeded)) bytes. File dedup ratio after the second copy: $ratio."
 }
 
 run_bench() { # ARCHIVE OUT_DIR

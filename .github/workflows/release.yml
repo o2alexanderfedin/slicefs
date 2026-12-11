@@ -175,21 +175,47 @@ jobs:
   # them. In a pull request safety is skipped, and that is no failure.
   reports:
     needs: [plan, check, safety]
-    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.safety.result == 'success' || (needs.safety.result == 'skipped' && needs.plan.outputs.full != 'true')) }}
+    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.safety.result == 'success' || (needs.safety.result == 'skipped' && needs.plan.outputs.full != 'true')) && (needs.bench.result == 'success' || (needs.bench.result == 'skipped' && needs.plan.outputs.full != 'true')) }}
     uses: ./.github/workflows/release-reports.yml
     with:
       version: ${{ needs.plan.outputs.version }}
       full: ${{ needs.plan.outputs.full }}
       release: ${{ needs.plan.outputs.release }}
 
+  # The indicative benchmark table of the release notes (#195), full runs only:
+  # dedup-probe.sh and pool-bench.sh (POOL_BENCH_QUICK=1) on the shipped x86_64
+  # glibc binary, in Docker on a shared runner. It fails on a missing value or a
+  # failed script, never on a slow number.
+  bench:
+    needs: [plan, check, linux]
+    if: needs.plan.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-linux-x86_64-gnu
+          path: pkg
+      - name: Benchmark of the shipped x86_64 glibc binary
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: bash scripts/release/bench.sh "pkg/slicefs-$VERSION-linux-x86_64-gnu.tar.gz" "$RUNNER_TEMP/report-bench"
+      - name: Keep the table and the logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-bench
+          path: ${{ runner.temp }}/report-bench
+          if-no-files-found: error
+
   # The one release file set (REL-02 #182, REL-05 #185), in every run: the
   # archives, the SBOM and (full runs) the safety files, with SHA256SUMS; the
   # release notes; the draft payload, checked by publish.sh check-only with the
-  # read token (no write call). tests and safety are skipped in a pull request,
+  # read token (no write call). tests, safety and bench are skipped in a pull request,
   # and that is no failure.
   assemble:
-    needs: [plan, check, tests, safety, audit, assets, linux, macos, reports]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.check.result == 'success' && needs.audit.result == 'success' && needs.assets.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success' && needs.reports.result == 'success' && (needs.tests.result == 'success' || (needs.tests.result == 'skipped' && needs.plan.outputs.full != 'true')) && (needs.safety.result == 'success' || (needs.safety.result == 'skipped' && needs.plan.outputs.full != 'true')) }}
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, reports, bench]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.check.result == 'success' && needs.audit.result == 'success' && needs.assets.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success' && needs.reports.result == 'success' && (needs.tests.result == 'success' || (needs.tests.result == 'skipped' && needs.plan.outputs.full != 'true')) && (needs.safety.result == 'success' || (needs.safety.result == 'skipped' && needs.plan.outputs.full != 'true')) && (needs.bench.result == 'success' || (needs.bench.result == 'skipped' && needs.plan.outputs.full != 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -260,7 +286,7 @@ jobs:
   # in mode release. A failure leaves at most a draft (and after the tag job,
   # the tag): see the recovery steps in docs/design/release-pipeline.md.
   draft:
-    needs: [plan, check, tests, safety, audit, assets, linux, macos, reports, assemble, attest]
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, reports, bench, assemble, attest]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -288,7 +314,7 @@ jobs:
         run: DIST="$RUNNER_TEMP/dist" META="$RUNNER_TEMP/meta" bash scripts/release/publish.sh draft
 
   tag:
-    needs: [plan, check, tests, safety, audit, assets, linux, macos, reports, assemble, attest, draft]
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, reports, bench, assemble, attest, draft]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -316,7 +342,7 @@ jobs:
         run: DIST="$RUNNER_TEMP/dist" META="$RUNNER_TEMP/meta" bash scripts/release/publish.sh tag
 
   publish:
-    needs: [plan, check, tests, safety, audit, assets, linux, macos, reports, assemble, attest, draft, tag]
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, reports, bench, assemble, attest, draft, tag]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
