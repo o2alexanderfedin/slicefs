@@ -58,14 +58,34 @@
 #                  real-time measure of lock waits
 #   unclassified   no rule matches
 #
+# Classes of test hits (from the "// real time:" line in the comment lines
+# right above the sleep):
+#   test-event-poll  "// real time: event poll: <what>", and a loop, while or
+#                    for line is in the 6 lines above the sleep: a bounded
+#                    poll of a condition (an event, not a fixed time)
+#   test-fixed-wait  "// real time: fixed wait (<tag>): <reason>", where the
+#                    tag is an issue number #N or a name of TEST_EXCEPTIONS
+#   test-unmarked    any other sleep: no reason, an event poll with no loop,
+#                    an unknown tag, or the old form "// real time: <reason>"
+# TEST_EXCEPTIONS (the tags of a fixed wait that need no issue):
+#   other-process  the wait orders the test against a real child process, a
+#                  FUSE mount or a lock of another holder
+#                  (CONTEXT "[Cross-process waits]")
+#   real-latency   the real time is what the test measures: the real time of
+#                  a stop, the lock-stats rows, the pace of the stress harness
+#   watchdog       a real-time bound that fails a hung test (CONTEXT
+#                  "[Hang guard]")
+#
 # Output records, separated by a tab, in this order:
 #   hit <kind> <file>:<line> <class> <fn> <text>     (fn is - outside a fn)
 #   scope <path> deferred <reason>                   (one for each path)
 #   rule <class> <hits> <reason>                     (one for each rule)
+#   exception <name> <hits> <reason>                 (one for each exception)
+#   fixed <tag> <file>:<line>                        (one for each fixed wait)
 #   total prod=<n> test=<n> out-of-scope=<n> bench=<n> <class>=<n> ...
 #
 # Exit code: 0 when complete. 1 when a prod hit is unclassified or awk fails.
-# 2 on a usage error.
+# With --gate, also 1 while a test hit is test-unmarked. 2 on a usage error.
 
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.." || exit 2
@@ -98,6 +118,14 @@ crates/metadata/tests@[Crate scope]: not converted in Phase 45
 crates/chunk-store/tests@[Crate scope]: not converted in Phase 45
 crates/storage-cli/tests@[Crate scope]: not converted in Phase 45
 DEFERRED_END
+
+# The tags of a fixed wait in a test that need no issue. One on each line:
+# <name>@<reason>.
+read -r -d '' TEST_EXCEPTIONS <<'EXCEPTIONS_END'
+other-process@the wait orders the test against a real child process, a FUSE mount or a lock of another holder
+real-latency@the real time is what the test measures: the real time of a stop, the lock-stats rows, the pace of the stress harness
+watchdog@a real-time bound that fails a hung test
+EXCEPTIONS_END
 
 # The classes of prod hits. One rule on each line:
 #   <file ERE> @ <fn ERE> @ <text ERE> @ <class> @ <reason>
@@ -351,6 +379,7 @@ SCR=$(mktemp -d "${TMPDIR:-/tmp}/time-inv.XXXXXX") || exit 2
 trap 'rm -rf "$SCR"' EXIT
 RC=0
 printf '%s\n' "$RULES" > "$SCR/rules"
+printf '%s\n' "$TEST_EXCEPTIONS" > "$SCR/exceptions"
 
 # One awk program for each file. It finds the test regions and the enclosing
 # fn of each line and prints the raw hits. A test region is the item after a
@@ -362,6 +391,8 @@ printf '%s\n' "$RULES" > "$SCR/rules"
 #   kind      the kind of a hit outside a test region
 #   tkind     the kind of a hit in a test region
 #   testfile  1 for a test file: only its sleeps count
+# The mark of a test sleep is from the "// real time:" line in the comment
+# lines right above it: poll, poll-noloop, fixed:<tag> or none.
 read -r -d '' AWKPROG <<'AWK_END'
 function strip(s) {
   sub(/[ \t]\/\/.*$/, "", s)
@@ -425,20 +456,54 @@ END {
     if (w == "") continue
     k = (TI[i] ? tkind : kind)
     if ((TI[i] || testfile) && w != "sleep") continue
+    mark = "-"
+    if (TI[i] || testfile) {
+      mark = "none"
+      for (j = i - 1; j >= 1 && L[j] ~ /^[ \t]*\/\//; j--) {
+        c = L[j]
+        if (c !~ /^[ \t]*\/\/[ \t]*real time:/) continue
+        sub(/^[ \t]*\/\/[ \t]*real time:[ \t]*/, "", c)
+        if (c ~ /^event poll:[ \t]*[^ \t]/) {
+          mark = "poll-noloop"
+          for (q = i - 1; q >= 1 && q >= i - 6; q--) {
+            if (S[q] ~ /(^|[^A-Za-z0-9_])(loop|while|for)([^A-Za-z0-9_]|$)/) { mark = "poll"; break }
+          }
+        } else if (c ~ /^fixed wait [(][^()]+[)]:[ \t]*[^ \t]/) {
+          tag = c
+          sub(/^fixed wait [(]/, "", tag)
+          sub(/[)].*$/, "", tag)
+          mark = "fixed:" tag
+        }
+        break
+      }
+    }
     x = L[i]
     gsub(/\t/, " ", x)
     sub(/^ +/, "", x)
-    printf "raw\t%s\t%s:%d\t%s\t%s\t%s\n", k, f, i, FN[i], w, x
+    printf "raw\t%s\t%s:%d\t%s\t%s\t%s\t%s\n", k, f, i, FN[i], w, mark, x
   }
   if (bad) exit 1
 }
 AWK_END
 
-# The classes. The rules file comes first; then the raw hits. Each prod hit
-# gets the class of the first rule that matches. The output is the hit
-# records and the rule records, then one line "counts <class>=<n> ...".
+# The classes. The rules file comes first, then the exceptions file, then the
+# raw hits. Each prod hit gets the class of the first rule that matches; each
+# test hit gets the class of its mark. The output is the hit records, the
+# rule, exception and fixed records, then one line "counts <class>=<n> ...".
 read -r -d '' CLASSPROG <<'CLASS_END'
-FNR == NR {
+FNR == 1 { part++ }
+part == 2 {
+  if ($0 == "") next
+  n = split($0, P, "@")
+  if (n != 2) {
+    printf "time-inventory: bad exception (%d fields): %s\n", n, $0 > "/dev/stderr"
+    bad = 1
+    next
+  }
+  ne++; ENAME[ne] = P[1]; EWHY[ne] = P[2]; EXC[P[1]] = ne; EHITS[ne] = 0
+  next
+}
+part == 1 {
   if ($0 == "") next
   n = split($0, P, "@")
   if (n != 5) {
@@ -453,7 +518,7 @@ FNR == NR {
   next
 }
 $1 == "raw" {
-  kind = $2; loc = $3; fn = $4; text = $6
+  kind = $2; loc = $3; fn = $4; mark = $6; text = $7
   file = loc; sub(/:[0-9]+$/, "", file)
   if (kind == "prod") {
     cls = "unclassified"
@@ -464,6 +529,17 @@ $1 == "raw" {
       cls = RCLS[r]; RHITS[r]++
       break
     }
+  } else if (kind == "test") {
+    cls = "test-unmarked"
+    if (mark == "poll") cls = "test-event-poll"
+    else if (mark ~ /^fixed:/) {
+      tag = substr(mark, 7)
+      if (tag ~ /^#[0-9]+$/ || (tag in EXC)) {
+        cls = "test-fixed-wait"
+        if (tag in EXC) EHITS[EXC[tag]]++
+        NFX++; FXTAG[NFX] = tag; FXLOC[NFX] = loc
+      }
+    }
   } else cls = kind
   printf "hit\t%s\t%s\t%s\t%s\t%s\n", kind, loc, cls, fn, text
   CNT[kind]++
@@ -471,9 +547,12 @@ $1 == "raw" {
 }
 END {
   for (r = 1; r <= nr; r++) printf "rule\t%s\t%d\t%s\n", RCLS[r], RHITS[r], RWHY[r]
-  printf "counts\tprod=%d\ttest=%d\tout-of-scope=%d\tbench=%d\tclock=%d\tclock-impl=%d\tprimitive=%d\twall=%d\tother-process=%d\tlock-stats=%d\tunclassified=%d\n",
+  for (e = 1; e <= ne; e++) printf "exception\t%s\t%d\t%s\n", ENAME[e], EHITS[e], EWHY[e]
+  for (x = 1; x <= NFX; x++) printf "fixed\t%s\t%s\n", FXTAG[x], FXLOC[x]
+  printf "counts\tprod=%d\ttest=%d\tout-of-scope=%d\tbench=%d\tclock=%d\tclock-impl=%d\tprimitive=%d\twall=%d\tother-process=%d\tlock-stats=%d\tunclassified=%d\ttest-event-poll=%d\ttest-fixed-wait=%d\ttest-unmarked=%d\n",
     CNT["prod"], CNT["test"], CNT["out-of-scope"], CNT["bench"], CNT["clock"], CNT["clock-impl"],
-    CNT["primitive"], CNT["wall"], CNT["other-process"], CNT["lock-stats"], CNT["unclassified"]
+    CNT["primitive"], CNT["wall"], CNT["other-process"], CNT["lock-stats"], CNT["unclassified"],
+    CNT["test-event-poll"], CNT["test-fixed-wait"], CNT["test-unmarked"]
   if (bad) exit 1
 }
 CLASS_END
@@ -522,10 +601,10 @@ while IFS= read -r f; do
 done < "$SCR/files"
 
 awk -F"$TAB" '$1 == "raw"' "$SCR/all" > "$SCR/raw"
-awk -F"$TAB" "$CLASSPROG" "$SCR/rules" "$SCR/raw" > "$SCR/classed" || RC=1
+awk -F"$TAB" "$CLASSPROG" "$SCR/rules" "$SCR/exceptions" "$SCR/raw" > "$SCR/classed" || RC=1
 awk -F"$TAB" '$1 == "hit"' "$SCR/classed"
 printf '%s\n' "$DEFERRED" | awk -F@ -v t="$TAB" 'NF >= 2 { print "scope" t $1 t "deferred" t $2 }'
-awk -F"$TAB" '$1 == "rule"' "$SCR/classed"
+awk -F"$TAB" '$1 == "rule" || $1 == "exception" || $1 == "fixed"' "$SCR/classed"
 COUNTS=$(awk -F"$TAB" '$1 == "counts"' "$SCR/classed" | cut -f2-)
 printf 'total\t%s\n' "$COUNTS"
 
@@ -535,6 +614,11 @@ if [ "$NUNCL" -gt 0 ]; then
   awk -F"$TAB" '$1 == "hit" && $2 == "prod" && $4 == "unclassified" { print "  " $3 " fn " $5 }' "$SCR/classed" >&2
   RC=1
 fi
-: "$GATE"
+NUNM=$(awk -F"$TAB" '$1 == "hit" && $2 == "test" && $4 == "test-unmarked"' "$SCR/classed" | wc -l | tr -d ' ')
+if [ "$GATE" = 1 ] && [ "$NUNM" -gt 0 ]; then
+  echo "time-inventory: gate: $NUNM test sleep(s) with no reason (see the classes of test hits in the header):" >&2
+  awk -F"$TAB" '$1 == "hit" && $2 == "test" && $4 == "test-unmarked" { print "  " $3 " fn " $5 }' "$SCR/classed" >&2
+  RC=1
+fi
 
 exit "$RC"
