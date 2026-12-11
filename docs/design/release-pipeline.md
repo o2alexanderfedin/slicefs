@@ -139,8 +139,8 @@ hour.
   stops unless the newest completed `crash.yml` run on `develop` passed and
   its commit is in the release commit.
 - The tag ruleset of the repository blocks `v*` tags. The stage `tag`
-  fails while the ruleset blocks the workflow token. Change the ruleset
-  only for the real release.
+  fails while the ruleset blocks the workflow token. The owner decides
+  about the ruleset.
 
 ## After a failed real run
 
