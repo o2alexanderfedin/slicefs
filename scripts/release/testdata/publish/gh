@@ -1,0 +1,110 @@
+#!/bin/bash
+# A stub of gh for publish.sh --self-test. It never reaches the network. It
+# keeps the release state in STUB_STATE and writes one line per call to
+# STUB_LOG. When GH_TOKEN or GITHUB_TOKEN is in its environment, it writes
+# "TOKEN-SEEN" and exits 97 (the self-test fails on that line).
+# State: STUB_STATE/releases/<id>/{tag,draft} and assets/<name> (the size).
+# Switches: STUB_FAIL_UPLOAD=<n> (the n-th upload fails), STUB_SKEW_NAME=<name>
+# (the read-back size of that asset is one byte more), STUB_API_DOWN=1 (every
+# api call fails with HTTP 500), STUB_BARE (the bare repo: edit --verify-tag
+# needs the tag there).
+log() { echo "$*" >> "$STUB_LOG"; }
+if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
+  log "TOKEN-SEEN gh $*"
+  exit 97
+fi
+log "gh $*"
+S="$STUB_STATE/releases"
+mkdir -p "$S"
+
+release_json() { # ID
+  local d="$S/$1"
+  jq -n --argjson id "$1" --arg tag "$(cat "$d/tag")" --argjson draft "$(cat "$d/draft")" \
+    '{id: $id, tag_name: $tag, draft: $draft}'
+}
+assets_json() { # ID
+  local d="$S/$1/assets" f n sz
+  mkdir -p "$d"
+  for f in "$d"/*; do
+    [ -f "$f" ] || continue
+    n=$(basename "$f"); sz=$(cat "$f")
+    [ "$n" = "${STUB_SKEW_NAME:-}" ] && sz=$((sz + 1))
+    jq -n --arg n "$n" --argjson s "$sz" '{name: $n, size: $s}'
+  done | jq -s .
+}
+find_by_tag() { # TAG [draft-only]: the id of the release with this tag
+  local d
+  for d in "$S"/*; do
+    [ -d "$d" ] || continue
+    [ "$(cat "$d/tag")" = "$1" ] || continue
+    [ "${2:-}" = draft-only ] && [ "$(cat "$d/draft")" != true ] && continue
+    basename "$d"; return 0
+  done
+  return 1
+}
+
+if [ "${1:-}" = api ]; then
+  shift
+  method=GET path="" input=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -X) method="$2"; shift 2 ;;
+      --input) input="$2"; shift 2 ;;
+      --paginate) shift ;;
+      repos/*) path="$1"; shift ;;
+      *) log "UNKNOWN api argument $1"; exit 99 ;;
+    esac
+  done
+  if [ -n "${STUB_API_DOWN:-}" ]; then echo "gh: Internal Server Error (HTTP 500)" >&2; exit 1; fi
+  rest="${path#repos/*/*/}"
+  case "$method $rest" in
+    "GET releases")
+      for d in "$S"/*; do [ -d "$d" ] && release_json "$(basename "$d")"; done | jq -s .
+      ;;
+    "GET releases/tags/"*)
+      id=$(find_by_tag "${rest#releases/tags/}") && [ "$(cat "$S/$id/draft")" = false ] \
+        || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+      release_json "$id"
+      ;;
+    "GET releases/"*/assets)
+      id="${rest#releases/}"; id="${id%/assets}"
+      [ -d "$S/$id" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+      assets_json "$id"
+      ;;
+    "POST releases")
+      [ -f "$input" ] || { echo "stub: no --input file" >&2; exit 1; }
+      id=$(( $(cat "$STUB_STATE/next-id" 2>/dev/null || echo 100) + 1 ))
+      echo "$id" > "$STUB_STATE/next-id"
+      mkdir -p "$S/$id/assets"
+      jq -r .tag_name "$input" > "$S/$id/tag"
+      jq -r .draft "$input" > "$S/$id/draft"
+      release_json "$id"
+      ;;
+    *) log "UNKNOWN api $method $path"; exit 99 ;;
+  esac
+  exit 0
+fi
+
+if [ "${1:-} ${2:-}" = "release upload" ]; then
+  tag="$3" file="$4"
+  n=$(( $(cat "$STUB_STATE/uploads" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" > "$STUB_STATE/uploads"
+  if [ "$n" = "${STUB_FAIL_UPLOAD:-}" ]; then echo "HTTP 502: upload failed" >&2; exit 1; fi
+  id=$(find_by_tag "$tag") || { echo "release not found" >&2; exit 1; }
+  wc -c < "$file" | tr -d ' ' > "$S/$id/assets/$(basename "$file")"
+  exit 0
+fi
+
+if [ "${1:-} ${2:-}" = "release edit" ]; then
+  tag="$3"; shift 3
+  case " $* " in *" --verify-tag "*) ;; *) echo "stub: edit without --verify-tag" >&2; exit 1 ;; esac
+  case " $* " in *" --draft=false "*) ;; *) echo "stub: edit without --draft=false" >&2; exit 1 ;; esac
+  git --git-dir="$STUB_BARE" rev-parse -q --verify "refs/tags/$tag" >/dev/null \
+    || { echo "tag $tag does not exist in the remote (--verify-tag)" >&2; exit 1; }
+  id=$(find_by_tag "$tag" draft-only) || { echo "release not found" >&2; exit 1; }
+  echo false > "$S/$id/draft"
+  exit 0
+fi
+
+log "UNKNOWN $*"
+exit 99

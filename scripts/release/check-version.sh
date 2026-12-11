@@ -42,6 +42,7 @@ self_test() {
   cat > "$tmp/git" <<'STUB'
 #!/bin/bash
 [ "$1" = ls-remote ] || { echo "git stub: unexpected: $*" >&2; exit 99; }
+[ -z "${STUB_GIT_DOWN:-}" ] || { echo "fatal: unable to access the remote" >&2; exit 128; }
 tag="${@: -1}"
 if grep -F "$tag" "$STUB_TAGS"; then exit 0; fi
 exit 2
@@ -63,6 +64,8 @@ STUB
   V=v2.0.0;  st_run "release exists" 1 cv_free
   st_has "says release exists" "release exists"
   V=v9.9.9;  st_run "gh down is not 'free'" 1 cv_free STUB_GH_DOWN=1
+  V=v9.9.9;  st_run "git ls-remote fails: not 'free'" 1 cv_free STUB_GIT_DOWN=1
+  st_has "says so" "cannot tell whether tag"
   st_done
 }
 
@@ -127,9 +130,14 @@ cmd_free() {
   local v="$1" git="${GIT:-git}" gh="${GH:-gh}" repo out
   check_form "$v"
   repo=$(repo_name)
-  if "$git" ls-remote --exit-code --tags origin "refs/tags/$v" >/dev/null 2>&1; then
-    die "tag exists: $v"
-  fi
+  # Exit 2 of --exit-code means "no such ref"; any other failure is no answer.
+  local rc=0
+  "$git" ls-remote --exit-code --tags origin "refs/tags/$v" >/dev/null 2>&1 </dev/null || rc=$?
+  case "$rc" in
+    0) die "tag exists: $v" ;;
+    2) ;;
+    *) die "cannot tell whether tag $v exists (git ls-remote exit $rc)" ;;
+  esac
   if out=$("$gh" api "repos/$repo/releases/tags/$v" 2>&1 </dev/null); then
     die "release exists: $v"
   fi

@@ -45,6 +45,8 @@ FLAGS_OTHER = {
     "--reflink": "cp",
     "--release": "cargo",
     "--workspace": "cargo",
+    "--verify-tag": "gh release edit",
+    "--tags": "git ls-remote",
 }
 
 FENCE = re.compile(r"^\s*(```|~~~)")

@@ -232,10 +232,18 @@ scripts/docker-linux-test/run.sh pjdfstest   # POSIX conformance
 There is no published release with binaries yet. Version tags exist (the
 newest is `v2.3.0`). Build from source.
 
-The release pipeline is in progress. `release.yml` runs by hand, as a dry run
-(the default) or as a release from `main`. It runs the CI and safety gates
-and builds Linux archives (x86_64 and aarch64, musl and glibc). The macOS and
-report parts are not built yet, and they stop a release run.
+`release.yml` makes the release files: four Linux archives, one universal
+macOS archive, the SBOM, the safety report and `SHA256SUMS`. It runs by hand,
+as a dry run (the default) or as a release from `main`. A dry run makes no
+release, no draft and no tag. See
+[docs/design/release-pipeline.md](docs/design/release-pipeline.md).
+
+On Linux, use the glibc archives, `linux-x86_64-gnu` and `linux-aarch64-gnu`.
+They need glibc 2.34 or later. Use the musl archives only on Alpine or on a
+host with an older glibc. The musl build is slower: with 2 workers, it reads
+at about 0.16 of the glibc speed, and random checks and metadata operations
+run at about half of the glibc speed. Writes run at about the same speed.
+(Measured on x86_64 in Docker on one host, 3 rounds.)
 
 ## Repository layout
 
