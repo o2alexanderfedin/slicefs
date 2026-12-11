@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use storage::mem_shared::{MemShared, Switch};
 use storage::{PackName, SharedPacks};
-use storage_engine::{Clock, Error, ManualClock, ObjectId, Reader, Store, Tuning, Writer};
+use storage_engine::{Clock, Error, InScope, ManualClock, ObjectId, Reader, Store, Tuning, Writer};
 
 const OBJECT: usize = 1500;
 
@@ -378,6 +378,98 @@ fn a_slot_wait_ends_on_the_store_clock() {
         assert!(matches!(got, Err(Error::Busy(d)) if d == wait), "{got:?}");
         assert!(manual.now() - start >= wait, "the clock moved {:?}", manual.now() - start);
         assert_eq!(m.held_writes(), 2, "the held uploads did not end");
+        m.hold_writes(false);
+        a.join().unwrap();
+        b.join().unwrap();
+    });
+    w.flush().unwrap();
+}
+
+/// A store clock for a test: it passes each call to a `ManualClock`, and keeps
+/// each time that each thread read.
+struct Spy {
+    clock: Arc<ManualClock>,
+    reads: std::sync::Mutex<std::collections::HashMap<std::thread::ThreadId, Vec<Duration>>>,
+    sliced: std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>,
+}
+
+impl Spy {
+    fn new(clock: Arc<ManualClock>) -> Arc<Spy> {
+        Arc::new(Spy { clock, reads: Default::default(), sliced: Default::default() })
+    }
+
+    /// The first time at or after `t` that `id` read, if there is one.
+    fn first_read_from(&self, id: std::thread::ThreadId, t: Duration) -> Option<Duration> {
+        self.reads.lock().unwrap().get(&id)?.iter().copied().find(|r| *r >= t)
+    }
+
+    /// True when `id` has waited in slices.
+    fn has_sliced(&self, id: std::thread::ThreadId) -> bool {
+        self.sliced.lock().unwrap().contains(&id)
+    }
+}
+
+impl Clock for Spy {
+    fn now(&self) -> Duration {
+        let t = self.clock.now();
+        self.reads.lock().unwrap().entry(std::thread::current().id()).or_default().push(t);
+        t
+    }
+
+    fn sleep(&self, d: Duration) {
+        self.clock.sleep(d);
+    }
+
+    fn slice(&self, left: Duration, s: InScope) -> Duration {
+        let got = self.clock.slice(left, s);
+        // Mark only after the clock has the record of the wait: a test that
+        // sees the mark moves the clock at once.
+        self.sliced.lock().unwrap().insert(std::thread::current().id());
+        got
+    }
+
+    fn wait_ends(&self, s: InScope) {
+        self.clock.wait_ends(s);
+    }
+
+    fn track(&self, name: &str) -> Option<Box<dyn storage_engine::LoopTrack>> {
+        self.clock.track(name)
+    }
+}
+
+/// #431: a put that waits for a slot on a thread with no track (a request of
+/// a mount) reads the clock at its deadline before the clock goes on, also
+/// when the OS runs the thread late. One advance goes past the deadline.
+#[test]
+fn a_put_that_waits_for_a_slot_reads_its_deadline_before_the_clock_goes_on() {
+    let m = Arc::new(MemShared::new());
+    let wait = Duration::from_secs(600);
+    let mut s = store(&m, Tuning { pack_objects: 1, seals_in_flight: 2, slot_wait: wait, ..Tuning::default() });
+    let manual = ManualClock::new();
+    let spy = Spy::new(manual.clone());
+    s.clock = spy.clone();
+    let w = branch(&s);
+    let data: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 70, OBJECT)).collect();
+    m.hold_writes(true);
+    std::thread::scope(|sc| {
+        // Each put after the first fills a pack, and its upload waits.
+        let a = sc.spawn(|| {
+            w.put(&data[0]).unwrap();
+            w.put(&data[1]).unwrap();
+        });
+        wait_held(&m, 1);
+        let b = sc.spawn(|| {
+            w.put(&data[2]).unwrap();
+        });
+        wait_held(&m, 2);
+        let deadline = manual.now() + wait;
+        let c = sc.spawn(|| w.put(&data[3]));
+        let id = c.thread().id();
+        until(&|| "the put does not wait for a slot".to_string(), || spy.has_sliced(id));
+        manual.advance(wait * 2);
+        let got = c.join().unwrap();
+        assert!(matches!(got, Err(Error::Busy(d)) if d == wait), "{got:?}");
+        assert_eq!(spy.first_read_from(id, deadline), Some(deadline), "the clock went on before the put read its deadline");
         m.hold_writes(false);
         a.join().unwrap();
         b.join().unwrap();

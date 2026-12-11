@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use storage_engine::conformance::VirtualClock;
-use storage_engine::{Clock, ManualClock, SystemClock};
+use storage_engine::{Clock, ManualClock, SliceScope, SystemClock};
 
 fn contract_all(clock: &dyn Clock) {
     let mut last = clock.now();
@@ -25,7 +25,7 @@ fn contract_all(clock: &dyn Clock) {
         last = now;
     }
     for left in [Duration::from_nanos(1), Duration::from_millis(1), Duration::from_millis(10), Duration::from_secs(3600)] {
-        let s = clock.slice(left);
+        let s = SliceScope::new(clock).slice(left);
         assert!(s <= left, "slice({left:?}) is {s:?}, more than the time that is left");
         assert!(!s.is_zero(), "slice({left:?}) is zero: a wait would spin");
     }

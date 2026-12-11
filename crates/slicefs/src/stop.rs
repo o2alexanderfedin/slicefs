@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::ThreadId;
 use std::time::Duration;
-use storage_engine::{Clock, LoopTrack, SystemClock};
+use storage_engine::{Clock, LoopTrack, SliceScope, SystemClock};
 
 /// A stop flag with a wake. [`StopSignal::stop`] sets the flag and wakes
 /// every [`StopSignal::wait`].
@@ -134,7 +134,7 @@ impl StopSignal {
     /// comes first. True when stopped. A `d` too large for the clock waits for
     /// the stop only. On the system clock this is one timed wait. On a clock
     /// that a test moves, the wait reads the clock again after each slice of
-    /// real time (see [`Clock::slice`]), so a test that moves the clock wakes it.
+    /// real time (see [`SliceScope`]), so a test that moves the clock wakes it.
     pub fn wait(&self, d: Duration) -> bool {
         let track = self.my_track();
         let stopped = self.wait_on(d, track.as_deref());
@@ -145,6 +145,8 @@ impl StopSignal {
     }
 
     fn wait_on(&self, d: Duration, track: Option<&dyn LoopTrack>) -> bool {
+        // The whole wait, also for a thread with no track (see `SliceScope`).
+        let scope = SliceScope::new(&*self.clock);
         let deadline = self.clock.now().checked_add(d);
         let mut g = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
@@ -160,7 +162,7 @@ impl StopSignal {
                     if let Some(t) = track {
                         t.waits(Some(deadline));
                     }
-                    self.wake.wait_timeout(g, self.clock.slice(left)).unwrap_or_else(PoisonError::into_inner).0
+                    self.wake.wait_timeout(g, scope.slice(left)).unwrap_or_else(PoisonError::into_inner).0
                 }
                 None => {
                     if let Some(t) = track {
