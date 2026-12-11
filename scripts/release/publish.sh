@@ -354,9 +354,85 @@ stage_check_only() {
   echo "PUBLISH check-only ok tag=$TAG mode=$MODE files=$n"
 }
 
-stage_draft() { guard; stage_check_only; die "not done"; }
-stage_tag() { guard; die "not done"; }
-stage_publish() { guard; die "not done"; }
+# All releases (drafts too, with a write token) as one JSON array.
+releases_json() {
+  "$GH" api --paginate "repos/$REPO/releases" </dev/null | jq -s 'add // []'
+}
+
+# check_assets ID: the asset names and sizes of release ID equal the DIST files.
+check_assets() {
+  local got want
+  got=$("$GH" api --paginate "repos/$REPO/releases/$1/assets" </dev/null \
+    | jq -s -r 'add // [] | .[] | "\(.name) \(.size)"' | LC_ALL=C sort) || die "cannot read the assets of release $1"
+  want=$(dist_sizes)
+  if [ "$got" != "$want" ]; then
+    echo "want (name size):" >&2; printf '%s\n' "$want" | sed 's/^/  /' >&2
+    echo "got:" >&2; printf '%s\n' "$got" | sed 's/^/  /' >&2
+    die "the assets of release $1 differ from $DIST (the draft stays; nothing is published)"
+  fi
+}
+
+# The id of the one draft with the tag TAG; it stops on none, a published one or two.
+draft_id() {
+  local rel n
+  rel=$(releases_json) || die "cannot list the releases"
+  n=$(printf '%s\n' "$rel" | jq --arg t "$TAG" '[.[] | select(.tag_name == $t)] | length')
+  [ "$n" = 1 ] || die "want exactly one release with the tag $TAG (the draft), found $n"
+  [ "$(printf '%s\n' "$rel" | jq -r --arg t "$TAG" '.[] | select(.tag_name == $t) | .draft')" = true ] \
+    || die "the release $TAG is not a draft"
+  printf '%s\n' "$rel" | jq -r --arg t "$TAG" '.[] | select(.tag_name == $t) | .id'
+}
+
+stage_draft() {
+  guard
+  stage_check_only
+  local rel id f n=0
+  # A draft is seen only with a write token: this is the check that check-only cannot make.
+  rel=$(releases_json) || die "cannot list the releases"
+  [ "$(printf '%s\n' "$rel" | jq --arg t "$TAG" '[.[] | select(.tag_name == $t)] | length')" = 0 ] \
+    || die "a release or draft with the tag $TAG exists: delete it first (docs/design/release-pipeline.md)"
+  id=$("$GH" api -X POST "repos/$REPO/releases" --input "$META/payload.json" </dev/null | jq -r .id) \
+    || die "creating the draft failed"
+  printf '%s\n' "$id" | grep -Eq '^[0-9]+$' || die "no release id from the create call: '$id'"
+  for f in $(manifest_list); do
+    "$GH" release upload "$TAG" "$DIST/$f" --repo "$REPO" </dev/null \
+      || die "the upload of $f failed: the draft $id stays, nothing is published"
+    n=$((n + 1))
+  done
+  check_assets "$id"
+  echo "PUBLISH draft ok id=$id files=$n"
+}
+
+stage_tag() {
+  guard
+  setup
+  local id t
+  printf '%s\n' "$SHA" | grep -Eq '^[0-9a-f]{40}$' || die "SHA must be 40 hex digits: '$SHA'"
+  id=$(draft_id)
+  check_assets "$id"
+  "$GIT" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+    tag -a "$TAG" "$SHA" -m "Release $TAG" </dev/null || die "git tag failed"
+  t=$("$GIT" cat-file -t "refs/tags/$TAG" </dev/null) || die "no local tag $TAG"
+  [ "$t" = tag ] || die "the tag $TAG is not annotated ($t)"
+  "$GIT" push origin "refs/tags/$TAG" </dev/null \
+    || die "the tag push failed: the draft $id stays, nothing is published"
+  echo "PUBLISH tag ok tag=$TAG sha=$SHA"
+}
+
+stage_publish() {
+  guard
+  setup
+  local peeled rel
+  peeled=$("$GIT" ls-remote --tags origin </dev/null | awk -v r="refs/tags/$TAG^{}" '$2 == r { print $1 }') \
+    || die "cannot read the tags of origin"
+  [ "$peeled" = "$SHA" ] || die "the remote tag $TAG is not an annotated tag on $SHA (got '$peeled'): run the stage tag first"
+  "$GH" release edit "$TAG" --draft=false --verify-tag --repo "$REPO" </dev/null || die "publishing the draft failed"
+  rel=$("$GH" api "repos/$REPO/releases/tags/$TAG" </dev/null) || die "cannot read the release $TAG"
+  printf '%s\n' "$rel" | jq -e --arg t "$TAG" '.draft == false and .tag_name == $t' >/dev/null \
+    || die "the release $TAG is not published"
+  check_assets "$(printf '%s\n' "$rel" | jq -r .id)"
+  echo "PUBLISH publish ok tag=$TAG"
+}
 
 case "${1:-}" in
   --self-test) self_test ;;
