@@ -1,0 +1,180 @@
+#!/bin/bash
+# self-test: offline
+# The only code that calls a release write API (REL-05 #185). One stage per call:
+#   publish.sh check-only   build META/payload.json and check it, the files and the
+#                           notes; read-only checks that the tag and the release are
+#                           free; print the write calls. No write call. No guard.
+#   publish.sh draft        guard; check-only; no release (drafts too) with the tag;
+#                           create the draft; upload every file in manifest order;
+#                           read back the asset names and sizes
+#   publish.sh tag          guard; exactly one draft with the tag and all files;
+#                           annotated tag on SHA; push it
+#   publish.sh publish      guard; the remote tag points at SHA; publish the draft
+#                           with --verify-tag; read back
+#   publish.sh --self-test  a stub gh (testdata/publish/) and a local bare repo
+# Env: REPO (owner/name), TAG, SHA (40 hex), DIST (the release files), META
+# (RELEASE-NOTES.md; payload.json goes there), MODE (pr, dry-run or release:
+# the output "mode" of the job plan), GH and GIT (default gh and git).
+# The guard (owner rule) is the first code of draft, tag and publish: it exits 1
+# unless GITHUB_ACTIONS=true, GITHUB_EVENT_NAME=workflow_dispatch,
+# GITHUB_REF=refs/heads/main and MODE=release. The only other way through is the
+# self-test: PUBLISH_SELFTEST=1 with GH = the stub of testdata/publish/,
+# REPO=selftest/selftest and a local path as origin; then it unsets the tokens.
+# Any failure exits 1 and runs nothing after it, so a failed run leaves at most
+# a draft (never a published release with missing files).
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$HERE/common.sh"
+
+MAX_NOTES=120000
+MAX_FILE=2147483648
+NOTES_HEADINGS="## Store format|## Runtime needs|## Build|## Verify|## Safety gates|## Benchmarks"
+# A call that writes: the stub log of the self-test must not have one in check-only.
+WRITE_RE='-X (POST|PATCH|PUT|DELETE)|release (upload|edit|create|delete)|^git push|^git (-c [^ ]+ )*tag'
+
+self_test() {
+  local tmp; tmp=$(new_tmpdir)
+  trap "rm -rf '$tmp'" EXIT
+  local self="$HERE/publish.sh" v=v1.2.3 real_git sha f stage
+  real_git=$(command -v git)
+  echo "publish.sh self-test"
+  # A repo with one commit: SHA. Each case clones a bare repo (the origin) and a work tree.
+  "$real_git" init -q "$tmp/src"
+  echo one > "$tmp/src/a.txt"
+  "$real_git" -C "$tmp/src" add a.txt
+  "$real_git" -C "$tmp/src" -c user.name=t -c user.email=t@t commit -q -m one
+  sha=$("$real_git" -C "$tmp/src" rev-parse HEAD)
+  # DIST of a full run and of a pull request run; the notes.
+  mkdist() { # DIR [--pr]
+    mkdir -p "$1"
+    for f in $("$BASH" "$HERE/manifest.sh" "$v" ${2:+"$2"} | grep -vx SHA256SUMS); do echo "file $f" > "$1/$f"; done
+    (cd "$1" && for f in $(ls | LC_ALL=C sort); do echo "$(sha256_of "$f")  $f"; done) > "$tmp/sums.$$"
+    mv "$tmp/sums.$$" "$1/SHA256SUMS"
+  }
+  mkdist "$tmp/dist"
+  mkdist "$tmp/dist-pr" --pr
+  mkdir -p "$tmp/meta0"
+  printf '# SliceFS %s\n\n## Store format\n\n## Runtime needs\n\n## Build\n\n## Verify\n\n## Safety gates\n\n## Benchmarks\n' "$v" > "$tmp/meta0/RELEASE-NOTES.md"
+  # One clone pair as a template; each case copies it (a git call can take seconds
+  # on a dev Mac) and points the origin of the copy at its own bare repo.
+  "$real_git" clone -q --bare "$tmp/src" "$tmp/tpl/bare"
+  "$real_git" clone -q "$tmp/tpl/bare" "$tmp/tpl/work"
+  fresh() { # NAME: a new case folder: state, log, bare origin, work tree, meta
+    local c="$tmp/$1"
+    mkdir -p "$c/state"; : > "$c/log"
+    cp -R "$tmp/tpl/bare" "$c/bare"
+    cp -R "$tmp/tpl/work" "$c/work"
+    sed "s#$tmp/tpl/bare#$c/bare#" "$tmp/tpl/work/.git/config" > "$c/work/.git/config"
+    cp -R "$tmp/meta0" "$c/meta"
+  }
+  # pub NAME STAGE [VAR=VALUE...]: publish.sh STAGE in the work tree of NAME, as a
+  # correct self-test run (MODE=release); the VAR=VALUE words change it.
+  pub() {
+    local c="$tmp/$1" st="$2"; shift 2
+    ( cd "$c/work" && env -u GH_TOKEN -u GITHUB_TOKEN -u GITHUB_ACTIONS -u GITHUB_EVENT_NAME -u GITHUB_REF -u GITHUB_SHA \
+        PUBLISH_SELFTEST=1 GH="$HERE/testdata/publish/gh" GIT="$HERE/testdata/publish/git" STUB_REAL_GIT="$real_git" \
+        STUB_STATE="$c/state" STUB_LOG="$c/log" STUB_BARE="$c/bare" \
+        REPO=selftest/selftest TAG="$v" SHA="$sha" DIST="$tmp/dist" META="$c/meta" MODE=release \
+        "$@" "$BASH" "$self" "$st" )
+  }
+  log_empty() { # NAME
+    ST_COUNT=$((ST_COUNT + 1))
+    if [ -s "$tmp/$1/log" ]; then st_fail "$1: the stub log is empty"; sed 's/^/      | /' "$tmp/$1/log" | head -n 5; else echo "  ok: $1: the stub log is empty"; fi
+  }
+  no_write() { # NAME
+    ST_COUNT=$((ST_COUNT + 1))
+    if grep -Eq -- "$WRITE_RE" "$tmp/$1/log"; then st_fail "$1: no write call"; grep -E -- "$WRITE_RE" "$tmp/$1/log" | sed 's/^/      | /'; else echo "  ok: $1: no write call"; fi
+  }
+  publish_state() { # NAME TAG DRAFT: a release in the stub state
+    mkdir -p "$tmp/$1/state/releases/7/assets"
+    echo "$2" > "$tmp/$1/state/releases/7/tag"; echo "$3" > "$tmp/$1/state/releases/7/draft"
+  }
+
+  # --- the guard (owner rule): each refusal leaves the stub log empty ---
+  fresh guard
+  for stage in draft tag publish; do
+    : > "$tmp/guard/log"
+    st_run "$stage: a dispatch on main in mode dry-run" 1 pub guard "$stage" PUBLISH_SELFTEST= GITHUB_ACTIONS=true GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF=refs/heads/main MODE=dry-run
+    st_has "names MODE" "MODE"
+    st_run "$stage: not in GitHub Actions" 1 pub guard "$stage" PUBLISH_SELFTEST= GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF=refs/heads/main
+    st_has "names GITHUB_ACTIONS" "GITHUB_ACTIONS"
+    st_run "$stage: a pull request" 1 pub guard "$stage" PUBLISH_SELFTEST= GITHUB_ACTIONS=true GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/heads/main
+    st_has "names GITHUB_EVENT_NAME" "GITHUB_EVENT_NAME"
+    st_run "$stage: a dispatch on develop" 1 pub guard "$stage" PUBLISH_SELFTEST= GITHUB_ACTIONS=true GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF=refs/heads/develop
+    st_has "names GITHUB_REF" "GITHUB_REF"
+    st_run "$stage: self-test with GH unset" 1 pub guard "$stage" GH=
+    mkdir -p "$tmp/elsewhere"; cp "$HERE/testdata/publish/gh" "$tmp/elsewhere/gh"; chmod +x "$tmp/elsewhere/gh"
+    st_run "$stage: self-test with a copy of the stub elsewhere" 1 pub guard "$stage" GH="$tmp/elsewhere/gh"
+    st_run "$stage: self-test with the real repository name" 1 pub guard "$stage" REPO=o2alexanderfedin/slicefs
+    st_has "names REPO" "REPO"
+    log_empty guard
+  done
+  fresh remote
+  "$real_git" -C "$tmp/remote/work" remote set-url origin https://example.invalid/x.git
+  st_run "draft: self-test with a network origin" 1 pub remote draft
+  st_has "names origin" "origin"
+  log_empty remote
+  fresh token
+  ST_COUNT=$((ST_COUNT + 1))
+  pub token draft GH_TOKEN=dummy GITHUB_TOKEN=dummy >/dev/null 2>&1 </dev/null || true
+  if grep -q '^gh ' "$tmp/token/log" && ! grep -q TOKEN-SEEN "$tmp/token/log"; then
+    echo "  ok: the stub sees no token"; else st_fail "the stub sees no token"; sed 's/^/      | /' "$tmp/token/log" | head -n 5; fi
+
+  # --- check-only ---
+  fresh co
+  st_run "check-only on a valid set (dry-run)" 0 pub co check-only MODE=dry-run
+  st_has "last line" "PUBLISH check-only ok tag=$v mode=dry-run files=9"
+  st_has "prints the create call" "api -X POST repos/selftest/selftest/releases"
+  st_run "the payload" 0 jq -e --arg t "$v" --arg s "$sha" '.draft == true and .tag_name == $t and .target_commitish == $s and .prerelease == false and .generate_release_notes == false and (.body | test("## Store format"))' "$tmp/co/meta/payload.json"
+  st_run "check-only in release mode on a clean state" 0 pub co check-only
+  no_write co
+  fresh copr
+  st_run "check-only of a pull request set" 0 pub copr check-only MODE=pr DIST="$tmp/dist-pr"
+  st_run "a pull request set in dry-run mode" 1 pub copr check-only MODE=dry-run DIST="$tmp/dist-pr"
+  st_has "names a missing file" "missing: SAFETY-REPORT.md"
+  st_run "a SHA of 39 characters" 1 pub co check-only SHA="${sha%?}"
+  st_run "a SHA other than GITHUB_SHA" 1 pub co check-only GITHUB_SHA=1111111111111111111111111111111111111111
+  cp -R "$tmp/dist" "$tmp/dist-miss"; rm "$tmp/dist-miss/slicefs-$v-linux-aarch64-musl.tar.gz"
+  st_run "a DIST with one file missing" 1 pub co check-only DIST="$tmp/dist-miss"
+  st_has "names it" "slicefs-$v-linux-aarch64-musl.tar.gz"
+  cp -R "$tmp/dist" "$tmp/dist-bad"; echo changed > "$tmp/dist-bad/SAFETY-REPORT.md"
+  st_run "a file that does not match SHA256SUMS" 1 pub co check-only DIST="$tmp/dist-bad"
+  mkdir -p "$tmp/meta-short"; echo "# SliceFS" > "$tmp/meta-short/RELEASE-NOTES.md"
+  st_run "notes with no headings" 1 pub co check-only META="$tmp/meta-short"
+  st_run "a bad tag" 1 pub co check-only TAG=1.2.3
+  no_write co
+  fresh pubd; publish_state pubd "$v" false
+  st_run "release mode: a published release with the tag" 1 pub pubd check-only
+  st_has "says release exists" "release exists"
+  st_run "dry-run mode: the same state is a note" 0 pub pubd check-only MODE=dry-run
+  st_has "the note" "note: release exists"
+  no_write pubd
+  fresh tagd; "$real_git" -C "$tmp/src" tag "$v" "$sha"; "$real_git" -C "$tmp/src" push -q "$tmp/tagd/bare" "refs/tags/$v"; "$real_git" -C "$tmp/src" tag -d "$v" >/dev/null
+  st_run "release mode: a tag with the name" 1 pub tagd check-only
+  st_has "says tag exists" "tag exists"
+  st_run "dry-run mode: the same state is a note" 0 pub tagd check-only MODE=dry-run
+  st_has "the note" "note: tag exists"
+  no_write tagd
+  fresh down
+  st_run "release mode: the API is down" 1 pub down check-only STUB_API_DOWN=1
+  st_has "cannot tell" "cannot tell"
+  "$real_git" -C "$tmp/down/work" remote set-url origin "$tmp/nowhere"
+  st_run "release mode: git ls-remote fails" 1 pub down check-only
+  st_has "cannot tell" "cannot tell"
+  no_write down
+  st_done
+}
+
+stage_check_only() { die "not done"; }
+stage_draft() { die "not done"; }
+stage_tag() { die "not done"; }
+stage_publish() { die "not done"; }
+
+case "${1:-}" in
+  --self-test) self_test ;;
+  check-only) stage_check_only ;;
+  draft) stage_draft ;;
+  tag) stage_tag ;;
+  publish) stage_publish ;;
+  *) die "usage: publish.sh check-only|draft|tag|publish | --self-test" ;;
+esac
