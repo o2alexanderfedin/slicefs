@@ -50,8 +50,8 @@
 //!    path and the xattr name). Each name of a hard-linked file is its own
 //!    path. A metadata node that cannot be read is an `unreadable metadata`
 //!    entry at the path where the walk stops.
-//! 4. The head tree is loaded again, and its saturated refcounts are
-//!    counted.
+//! 4. The head tree is loaded again: a tree that does not load is an
+//!    error.
 //!
 //! ## Memory
 //!
@@ -155,11 +155,6 @@ pub struct ScrubReport {
     /// At most [`ERROR_CAP`] lines, then one line with the count of the
     /// lines not listed.
     pub errors: Vec<String>,
-    /// Number of blocks with saturated refcounts (u64::MAX).
-    ///
-    /// The collector does not read refcounts: it removes a block when no file
-    /// or ref reaches it, also when its count is saturated. A non-zero value is a warning.
-    pub saturated_blocks: usize,
     /// The unique objects read with no error.
     pub objects_verified: u64,
     /// The bad objects found (also those above [`BAD_CAP`]).
@@ -618,23 +613,13 @@ fn scrub_with(
     }
 
     // Step 4: the head tree is loaded again from its root through the front of
-    // the start, and its saturated refcounts are counted.
-    let mut saturated_blocks = 0usize;
+    // the start.
     if let (Some(root), Some(f)) = (root_opt, live.as_ref()) {
         let mut sio = StoreIo::new(store_path, f.cs());
         sio.set_node_cache_bytes(NODE_CACHE);
-        match DictMetadataStore::load_from_root(Arc::new(Mutex::new(sio)), &root) {
-            Ok(meta) => match meta.saturated_refcount_count() {
-                Ok(n) => saturated_blocks = n,
-                Err(e) => {
-                    findings.error(format!("refcount tree corrupt: {e}"));
-                    bad_root[0] = true;
-                }
-            },
-            Err(e) => {
-                findings.error(format!("metadata tree corrupt: {}", e));
-                bad_root[0] = true;
-            }
+        if let Err(e) = DictMetadataStore::load_from_root(Arc::new(Mutex::new(sio)), &root) {
+            findings.error(format!("metadata tree corrupt: {}", e));
+            bad_root[0] = true;
         }
     }
     drop(live);
@@ -647,7 +632,6 @@ fn scrub_with(
         status: String::new(),
         mounted,
         errors,
-        saturated_blocks,
         objects_verified: objects,
         bad_objects,
         damaged,
@@ -1030,16 +1014,8 @@ fn print_human_report(report: &ScrubReport) {
     println!("Corrupted roots  : {}", report.corrupted_roots);
     println!("Status           : {}", report.status);
     println!("Mounted          : {}", if report.mounted { "yes" } else { "no" });
-    println!("Saturated blocks : {}", report.saturated_blocks);
     println!("Objects verified : {}", report.objects_verified);
     println!("Bad objects      : {}", report.bad_objects);
-
-    if report.saturated_blocks > 0 {
-        eprintln!(
-            "Warning: {} block(s) have saturated refcounts (GC does not use refcounts; it removes a block that no file or ref reaches)",
-            report.saturated_blocks
-        );
-    }
 
     if !report.damaged.is_empty() {
         println!();
@@ -1163,39 +1139,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_scrub_saturated_blocks_zero_for_clean_store() {
-        let app = crate::App::new(crate::Config::default()).unwrap();
-        // A freshly seeded store should have 0 saturated blocks.
-        // This test verifies the saturated_blocks field is populated by run_scrub().
-        let dir = tempfile::tempdir().unwrap();
-        write_segment_store(&dir);
-
-        // Capture the report via JSON output to inspect the field.
-        // run_scrub succeeds (clean store) and saturated_blocks should be 0.
-        let result = run_scrub(&app, dir.path(), false);
-        assert!(result.is_ok(), "clean store scrub should succeed: {:?}", result);
-    }
-
-    #[test]
-    fn test_scrub_report_saturated_blocks_field_exists() {
-        // Verify the saturated_blocks field is part of ScrubReport struct (compile-time).
-        let report = ScrubReport {
-            roots_verified: 3,
-            corrupted_roots: 0,
-            status: "clean".to_string(),
-            mounted: false,
-            errors: vec![],
-            saturated_blocks: 5, // non-zero to verify the field is read correctly
-            objects_verified: 0,
-            bad_objects: 0,
-            damaged: vec![],
-            damaged_truncated: false,
-        };
-        assert_eq!(report.saturated_blocks, 5,
-            "saturated_blocks field must be present and readable in ScrubReport");
-    }
-
     // ── mounted store warning path ────────────────────────────────────────────
 
     #[test]
@@ -1233,7 +1176,6 @@ mod tests {
             status: "corrupted (1 error(s))".to_string(),
             mounted: true,
             errors: vec!["missing or corrupt root abcdef01234567".to_string()],
-            saturated_blocks: 0,
             objects_verified: 7,
             bad_objects: 0,
             damaged: vec![],
@@ -1242,7 +1184,6 @@ mod tests {
         let json = serde_json::to_string(&report).expect("ScrubReport should serialize to JSON");
         assert!(json.contains("roots_verified"), "JSON should contain roots_verified");
         assert!(json.contains("corrupted_roots"), "JSON should contain corrupted_roots");
-        assert!(json.contains("saturated_blocks"), "JSON should contain saturated_blocks");
     }
 
     // ── scrub segment store json output ──────────────────────────────────────
