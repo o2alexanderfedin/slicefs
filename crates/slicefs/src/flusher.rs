@@ -17,6 +17,8 @@ use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use storage_engine::SliceScope;
+
 use crate::filesystem::{FlushCtl, FlushStep, FlushTarget, SliceFsFilesystem, FLUSH_STEP};
 use crate::util::ts;
 
@@ -91,25 +93,44 @@ pub fn spawn_flusher(fs: Weak<SliceFsFilesystem>) -> JoinHandle<()> {
 /// with a pass closure on a flush control block of its own.
 pub(crate) fn flusher_loop(ctl: &FlushCtl, mut pass: impl FnMut() -> bool) {
     chunk_store::sync::rank::require_gate(true);
+    // A clock that a test moves waits for each pass of this loop
+    // (`Clock::track`). The track ends when this returns.
+    let track = ctl.clock.track("slicefs-flusher");
     ctl.started_ms.store(ctl.now_ms(), Ordering::Relaxed);
     ctl.running.store(true, Ordering::Release);
     let _running = Running(ctl);
     loop {
-        {
+        let run = {
             let mut f = ctl.flags.lock();
-            if !f.stop && !f.kicked {
-                let pass = Duration::from_millis(ctl.pass_ms.load(Ordering::Relaxed));
-                ctl.wake.wait_for(&mut f, pass);
+            // The pass interval on the clock of the file system. Any wakeup
+            // ends the wait (a kick, a stop, a resumed flusher), as does the
+            // deadline; a slice that ends by time reads the clock again.
+            let deadline = ctl.clock.now().saturating_add(Duration::from_millis(ctl.pass_ms.load(Ordering::Relaxed)));
+            while !f.stop && !f.kicked {
+                let left = deadline.saturating_sub(ctl.clock.now());
+                if left.is_zero() {
+                    break;
+                }
+                if let Some(t) = &track {
+                    t.waits(Some(deadline));
+                }
+                // A scope for this turn only: the track holds the clock
+                // between the turns.
+                let scope = SliceScope::new(&*ctl.clock);
+                if !ctl.wake.wait_for(&mut f, scope.slice(left)).timed_out() {
+                    break;
+                }
             }
             if f.stop {
                 return;
             }
             f.kicked = false;
-            if f.paused {
-                continue;
-            }
+            !f.paused
+        };
+        if let Some(t) = &track {
+            t.runs();
         }
-        if !pass() {
+        if run && !pass() {
             return;
         }
     }
