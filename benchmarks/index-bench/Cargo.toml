@@ -1,0 +1,13 @@
+[package]
+name = "index-bench"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Measure the lookups and the RAM of the engine index (#227)"
+
+[dependencies]
+storage-engine = { path = "../../crates/storage-engine", features = ["index-internals"] }
+storage = { path = "../../crates/storage" }
+tempfile.workspace = true
+serde_json.workspace = true

@@ -136,10 +136,42 @@ Random read:
 Small file create:
 ```
 
+## Engine index: `benchmarks/index-bench`
+
+The tool measures the index of the storage engine
+(`crates/storage-engine/src/index.rs`, #227). For each size, the tool adds
+that number of ids to a new index. Then it prints these values:
+
+- The heap peak. An allocator in the tool binary counts the heap bytes.
+- The model peak, from `Index::peak_bytes`.
+- The time in ns and the scratch reads of one lookup. The tool measures a
+  hit and a miss, warm and cold. "Cold" means an empty index cache. It does
+  not mean a cold OS cache.
+
+The tool checks each answer. `--json FILE` writes the numbers to a file.
+`--compare BASE.json` compares the run with an earlier run on the same
+machine. The tool exits 2 in these conditions:
+
+- A warm lookup is slower than `INDEX_LOOKUP_MARGIN` times the base.
+- The model peak ratio is more than `INDEX_RAM_MARGIN`.
+
+Run the tool by hand. CI (the automatic test system) runs only the smoke
+test of the tool. The smoke test does not check time.
+
+```bash
+cargo run --release -p index-bench -- --sizes 1000000,4000000 --in-ram 32768 --cache 16777216 --json run.json
+```
+
+The numbers of the index before the redesign are in
+[index-bench/BASELINE.md](index-bench/BASELINE.md). The numbers after the
+redesign go in `index-bench/RESULTS.md`.
+
 ## Removed benchmarks
 
-The LSM index of the old chunk store and its tool `benchmarks/index-bench`
-(modes `create`, `run`, `lookup`, `gc`, `rewrite`; `run.sh index-bench` and
-`run.sh index-bench-cold`) are gone (Phase 41). The engine has no index. Its
-put path is measured by `crates/storage-engine/tests/put_bench.rs`. The
-results of the old tool stay in `docs/design/chunk-store.md` as history.
+The LSM index (log-structured merge index) of the old chunk store is gone.
+Its tool `benchmarks/index-bench` is also gone (modes `create`, `run`,
+`lookup`, `gc`, `rewrite`; `run.sh index-bench` and `run.sh
+index-bench-cold`). The index of the engine now has its own tool with the
+same name (see the section above). `crates/storage-engine/tests/put_bench.rs`
+measures the put path of the engine. The results of the old tool stay in
+`docs/design/chunk-store.md` as history.
