@@ -1,0 +1,395 @@
+#!/bin/bash
+# Time inventory: the checker of VT-01 and VT-03 (Phase 45).
+#
+# VT-01: the production code of slicefs and storage-engine (and the SyncWait
+# of chunk-store) sleeps, reads the time and makes timed waits only through
+# the injected Clock, except a listed few with a reason. VT-03: a test stays
+# on real time only with a reason. The script finds every sleep, time read and
+# timed wait in that code, gives each prod hit one class with a reason, and
+# checks that each real sleep in a test has a "// real time:" reason.
+#
+# Usage: scripts/time-inventory.sh [--gate | --self-test]
+#   (no argument)  print the inventory; exit 1 on an unclassified prod hit
+#   --gate         the same, and exit 1 also on a test sleep with no reason
+#   --self-test    run the cases of the script on small fixture trees
+# The script can run from any directory. It prints repo-relative paths only.
+# It needs bash, awk (BSD awk, mawk or gawk), grep, find and sort. It does not
+# need cargo or rg.
+#
+# Hits (one for each source line; a comment line is no hit, and the text of a
+# string is not read):
+#   sleep    thread::sleep(, time::sleep(, or a bare sleep( call (fn sleep( is
+#            the declaration of a clock, no hit)
+#   wait     a timed wait: recv_timeout(, .wait_timeout(, .wait_for(,
+#            wait_timeout_while(, park_timeout(, recv_deadline(
+#   wall     a wall-clock read: SystemTime::now(
+#   now      a monotonic time read: Instant::now(
+#   elapsed  .elapsed()
+#
+# Kinds of hits (from the path and the #[cfg(test)] regions):
+#   prod          a hit in the production code of crates/slicefs/src,
+#                 crates/storage-engine/src or crates/chunk-store/src/sync.rs
+#   test          a sleep in a #[cfg(test)] region of that code, in the
+#                 conformance module of storage-engine, or in a test file of
+#                 crates/slicefs-cli/tests, crates/storage-engine/tests,
+#                 crates/storage-s3/tests or crates/slicefs/tests
+#   out-of-scope  a hit in a crate that Phase 45 does not convert (the scope
+#                 records list each path and its reason): printed, not gated
+#   bench         a hit under benchmarks/: printed, not gated
+# Only a sleep counts in a test region or a test file: the tests read the time
+# and make timed waits for their own bounds. A #[cfg(test)] item is a region
+# from its line to its closing brace, so a test helper before the test module
+# does not make the code after it a test.
+#
+# Classes of prod hits (from the RULES table below; the first rule that
+# matches the file, the enclosing fn and the text of a hit wins):
+#   unclassified   no rule matches
+#
+# Output records, separated by a tab, in this order:
+#   hit <kind> <file>:<line> <class> <fn> <text>     (fn is - outside a fn)
+#   scope <path> deferred <reason>                   (one for each path)
+#   rule <class> <hits> <reason>                     (one for each rule)
+#   total prod=<n> test=<n> out-of-scope=<n> bench=<n> <class>=<n> ...
+#
+# Exit code: 0 when complete. 1 when a prod hit is unclassified or awk fails.
+# 2 on a usage error.
+
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+cd "$(dirname "$0")/.." || exit 2
+export LC_ALL=C
+
+TAB=$(printf '\t')
+
+GATE=0
+MODE=run
+for arg in "$@"; do
+  case "$arg" in
+    --gate) GATE=1 ;;
+    --self-test) MODE=self-test ;;
+    *)
+      echo "usage: time-inventory.sh [--gate | --self-test]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+# The paths that Phase 45 does not convert (CONTEXT "[Crate scope]"). One on
+# each line: <path>@<reason>. A hit under such a path is out-of-scope. The
+# tests of crates/chunk-store/src/sync.rs are out-of-scope too.
+read -r -d '' DEFERRED <<'DEFERRED_END'
+crates/metadata/src@[Crate scope]: not converted in Phase 45 (the WAL timer and the waits of metadata)
+crates/storage/src@[Crate scope]: not converted in Phase 45 (scrub_walk, journal.rs)
+crates/chunk-store/src@[Crate scope]: not converted in Phase 45 (only the SyncWait of sync.rs is in scope)
+crates/storage/tests@[Crate scope]: not converted in Phase 45
+crates/metadata/tests@[Crate scope]: not converted in Phase 45
+crates/chunk-store/tests@[Crate scope]: not converted in Phase 45
+crates/storage-cli/tests@[Crate scope]: not converted in Phase 45
+DEFERRED_END
+
+# The classes of prod hits. One rule on each line:
+#   <file ERE> @ <fn ERE> @ <text ERE> @ <class> @ <reason>
+# The file and fn EREs match the whole name; * matches any fn or any text.
+# The text ERE matches a part of the source line. The first rule that matches
+# wins, so a rule for some lines of a fn comes before the rule for that fn.
+RULES=
+
+# The cases of --self-test. Each case writes fixtures into a fresh tree that
+# holds a copy of this script, runs the copy and checks the exit codes and
+# the classes.
+self_test() {
+  local t fails=0 out rc rcg
+  t=$(mktemp -d "${TMPDIR:-/tmp}/time-inv-self.XXXXXX") || exit 2
+  trap 'rm -rf "$t"' EXIT
+  fresh() {
+    rm -rf "$t/tree"
+    mkdir -p "$t/tree/scripts" "$t/tree/crates"
+    cp "$SELF" "$t/tree/scripts/time-inventory.sh"
+  }
+  # fixture <file> <content>: one fixture file in the tree.
+  fixture() {
+    mkdir -p "$t/tree/$(dirname "$1")"
+    printf '%s\n' "$2" > "$t/tree/$1"
+  }
+  # run_case <name> <want default rc> <want gate rc> <want hit classes>
+  # The stderr of both runs goes to files; a failed case prints them.
+  run_case() {
+    out=$(bash "$t/tree/scripts/time-inventory.sh" 2> "$t/err")
+    rc=$?
+    bash "$t/tree/scripts/time-inventory.sh" --gate > /dev/null 2> "$t/err-gate"
+    rcg=$?
+    local cls
+    cls=$(printf '%s\n' "$out" | awk -F"$TAB" '$1 == "hit" { print $4 }' | sort -u | tr '\n' ' ')
+    if [ "$rc" = "$2" ] && [ "$rcg" = "$3" ] && [ "$cls" = "$4 " ]; then
+      echo "ok    $1"
+    else
+      echo "FAIL  $1: default=$rc (want $2) gate=$rcg (want $3) classes=[$cls] (want [$4 ])"
+      sed 's/^/      stderr: /' "$t/err"
+      sed 's/^/      stderr (--gate): /' "$t/err-gate"
+      fails=$((fails + 1))
+    fi
+  }
+
+  # A: a real sleep in a production fn with no rule.
+  fresh
+  fixture crates/slicefs/src/work.rs 'pub fn work(d: Duration) {
+    std::thread::sleep(d);
+}'
+  run_case "A: a real sleep in a prod fn is unclassified" 1 1 unclassified
+
+  # B: the clock gives the time of the wait on the line of the wait.
+  fresh
+  fixture crates/slicefs/src/work.rs 'pub fn wait(s: &S, scope: &SliceScope, left: Duration) {
+    let g = s.m.lock().unwrap();
+    let _ = s.cv.wait_timeout(g, scope.slice(left)).unwrap();
+}'
+  run_case "B: a condvar wait with .slice( on its line is clock" 0 0 clock
+
+  # B2: the time comes from an earlier line: the wait line decides.
+  fresh
+  fixture crates/slicefs/src/work.rs 'pub fn wait(s: &S, clock: &dyn Clock, left: Duration) {
+    let g = s.m.lock().unwrap();
+    let d = clock.slice(left);
+    let _ = s.cv.wait_timeout(g, d).unwrap();
+}'
+  run_case "B2: a wait whose time comes from an earlier line is unclassified" 1 1 unclassified
+
+  # H: a wall-clock read is wall only in a fn that has a wall rule.
+  fresh
+  fixture crates/slicefs/src/roots.rs 'pub fn new_name() -> u64 {
+    std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}'
+  run_case "H: a wall-clock read in a fn with no wall rule is unclassified" 1 1 unclassified
+  fresh
+  fixture crates/slicefs/src/util.rs 'pub(crate) fn epoch() -> u64 {
+    let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    now.as_secs()
+}'
+  run_case "H: a wall-clock read in a fn with a wall rule is wall" 0 0 wall
+
+  # C: a sleep in a #[cfg(test)] fn before a later test module is test; the
+  # prod fn between them has no hit.
+  fresh
+  fixture crates/slicefs/src/work.rs '#[cfg(test)]
+fn settle() {
+    std::thread::sleep(Duration::from_millis(5));
+}
+
+pub fn add(a: u32) -> u32 {
+    a + 1
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn adds() {
+        assert_eq!(super::add(1), 2);
+    }
+}'
+  run_case "C: a sleep in a cfg(test) fn before the test module is test" 0 0 test
+
+  # C2: the code after a #[cfg(test)] impl block is prod again.
+  fresh
+  fixture crates/slicefs/src/work.rs '#[cfg(test)]
+impl Prepared {
+    pub(crate) fn held(&self) -> bool {
+        true
+    }
+}
+
+pub fn retry(d: Duration) {
+    std::thread::sleep(d);
+}'
+  run_case "C2: a sleep after a cfg(test) impl block is prod" 1 1 unclassified
+
+  # D: a usage error.
+  fresh
+  bash "$t/tree/scripts/time-inventory.sh" --bogus > /dev/null 2>&1
+  rc=$?
+  if [ "$rc" = 2 ]; then
+    echo "ok    D: a usage error exits 2"
+  else
+    echo "FAIL  D: a usage error: exit $rc (want 2)"
+    fails=$((fails + 1))
+  fi
+
+  if [ "$fails" -gt 0 ]; then
+    echo "TIME INVENTORY self-test FAILED: $fails case(s)"
+    exit 1
+  fi
+  echo "TIME INVENTORY self-test ok"
+  exit 0
+}
+
+if [ "$MODE" = self-test ]; then
+  self_test
+fi
+
+SCR=$(mktemp -d "${TMPDIR:-/tmp}/time-inv.XXXXXX") || exit 2
+trap 'rm -rf "$SCR"' EXIT
+RC=0
+printf '%s\n' "$RULES" > "$SCR/rules"
+
+# One awk program for each file. It finds the test regions and the enclosing
+# fn of each line and prints the raw hits. A test region is the item after a
+# #[cfg(test)] or #[cfg(all(test, ...))] line (a block to its closing brace,
+# or a single line item). cfg(any(test, ...)) and cfg(not(test)) are not
+# test-only. The enclosing fn ends when the brace depth comes back to the
+# depth of its fn line, so a line after a fn has no fn name (or the name of
+# the outer fn).
+#   kind      the kind of a hit outside a test region
+#   tkind     the kind of a hit in a test region
+#   testfile  1 for a test file: only its sleeps count
+read -r -d '' AWKPROG <<'AWK_END'
+function strip(s) {
+  sub(/[ \t]\/\/.*$/, "", s)
+  gsub(/"([^"\\]|\\.)*"/, "\"\"", s)
+  gsub(/'[^'\\]'/, "''", s)
+  gsub(/'\\.'/, "''", s)
+  return s
+}
+# The kind of time call on a stripped line, or "" for none.
+function what(s) {
+  gsub(/(^|[^A-Za-z0-9_])fn[ \t]+sleep[ \t]*[(]/, " fn _(", s)
+  if (s ~ /thread::sleep[(]|time::sleep[(]|(^|[^A-Za-z0-9_.:])sleep[(]/) return "sleep"
+  if (s ~ /recv_timeout[(]|[.]wait_timeout[(]|[.]wait_for[(]|wait_timeout_while[(]|park_timeout[(]|recv_deadline[(]/) return "wait"
+  if (s ~ /SystemTime::now[(]/) return "wall"
+  if (s ~ /Instant::now[(]/) return "now"
+  if (s ~ /[.]elapsed[(][)]/) return "elapsed"
+  return ""
+}
+{ L[NR] = $0 }
+END {
+  depth = 0; armed = 0; intest = 0; tstart = 0; sawopen = 0; sp = 0
+  for (i = 1; i <= NR; i++) {
+    line = L[i]
+    cmt = (line ~ /^[ \t]*\/\//)
+    s = strip(line)
+    S[i] = (cmt ? "" : s)
+    if (!cmt && s ~ /^[ \t]*#\[/) {
+      if (s ~ /#\[cfg\((all\()?test[,)]/ && !intest) armed = 1
+    } else if (!cmt && armed && s !~ /^[ \t]*$/) {
+      armed = 0; intest = 1; tstart = depth; sawopen = 0
+    }
+    TI[i] = intest
+    if (!cmt && match(s, /(^|[^A-Za-z0-9_])fn[ \t]+[A-Za-z_][A-Za-z0-9_]*/)) {
+      piece = substr(s, RSTART, RLENGTH)
+      sub(/^.*fn[ \t]+/, "", piece)
+      sp++; SN[sp] = piece; SD[sp] = depth; SO[sp] = 0
+    }
+    FN[i] = (sp > 0 ? SN[sp] : "-")
+    if (!cmt) {
+      t = s
+      o = gsub(/[{]/, "{", t)
+      c = gsub(/[}]/, "}", t)
+      depth += o - c
+      if (sp > 0 && !SO[sp] && o > 0) SO[sp] = 1
+      while (sp > 0 && SO[sp] && depth <= SD[sp]) sp--
+      if (sp > 0 && !SO[sp] && s ~ /;[ \t]*$/) sp--
+      if (intest) {
+        if (o > 0) sawopen = 1
+        if (sawopen && depth <= tstart) intest = 0
+        else if (!sawopen && s ~ /;[ \t]*$/) intest = 0
+      }
+    }
+  }
+  if (depth != 0) {
+    printf "time-inventory: unbalanced braces in %s (depth %d at the end)\n", f, depth > "/dev/stderr"
+    bad = 1
+  }
+  for (i = 1; i <= NR; i++) {
+    if (S[i] == "") continue
+    w = what(S[i])
+    if (w == "") continue
+    k = (TI[i] ? tkind : kind)
+    if ((TI[i] || testfile) && w != "sleep") continue
+    x = L[i]
+    gsub(/\t/, " ", x)
+    sub(/^ +/, "", x)
+    printf "raw\t%s\t%s:%d\t%s\t%s\t%s\n", k, f, i, FN[i], w, x
+  }
+  if (bad) exit 1
+}
+AWK_END
+
+# The classes. The rules file comes first; then the raw hits. Each prod hit
+# gets the class of the first rule that matches. The output is the hit
+# records and the rule records, then one line "counts <class>=<n> ...".
+read -r -d '' CLASSPROG <<'CLASS_END'
+FNR == NR {
+  next
+}
+$1 == "raw" {
+  kind = $2; loc = $3; fn = $4; text = $6
+  if (kind == "prod") cls = "unclassified"
+  else cls = kind
+  printf "hit\t%s\t%s\t%s\t%s\t%s\n", kind, loc, cls, fn, text
+  CNT[kind]++
+  if (kind == "prod" || kind == "test") CNT[cls]++
+}
+END {
+  printf "counts\tprod=%d\ttest=%d\tout-of-scope=%d\tbench=%d\tunclassified=%d\n",
+    CNT["prod"], CNT["test"], CNT["out-of-scope"], CNT["bench"], CNT["unclassified"]
+  if (bad) exit 1
+}
+CLASS_END
+
+# The kind of each file from its path: prod, test, out-of-scope or bench, and
+# the kind of its test regions. A file of no kind is not read.
+: > "$SCR/all"
+ROOTS=
+for d in crates benchmarks; do
+  [ -d "$d" ] && ROOTS="$ROOTS $d"
+done
+if [ -z "$ROOTS" ]; then
+  echo "time-inventory: no crates/ or benchmarks/ dir" >&2
+  exit 1
+fi
+# shellcheck disable=SC2086
+find $ROOTS \( -name target -o -name node_modules \) -prune -o -name '*.rs' -print \
+  | sort > "$SCR/files"
+
+printf '%s\n' "$DEFERRED" | cut -d@ -f1 > "$SCR/deferred"
+while IFS= read -r f; do
+  testfile=0
+  case "$f" in
+    benchmarks/*) kind=bench tkind=bench ;;
+    crates/chunk-store/src/sync.rs) kind=prod tkind=out-of-scope ;;
+    crates/storage-engine/src/conformance.rs | crates/storage-engine/src/conformance/*)
+      kind=test tkind=test testfile=1 ;;
+    crates/slicefs/src/* | crates/storage-engine/src/*) kind=prod tkind=test ;;
+    crates/slicefs-cli/tests/* | crates/storage-engine/tests/* | crates/storage-s3/tests/* | crates/slicefs/tests/*)
+      kind=test tkind=test testfile=1 ;;
+    *)
+      kind=
+      while IFS= read -r p; do
+        case "$f" in
+          "$p"/*) kind=out-of-scope tkind=out-of-scope ;;
+        esac
+      done < "$SCR/deferred"
+      [ -z "$kind" ] && continue
+      case "$f" in
+        */tests/*) testfile=1 ;;
+      esac
+      ;;
+  esac
+  awk -v f="$f" -v kind="$kind" -v tkind="$tkind" -v testfile="$testfile" \
+    "$AWKPROG" "$f" >> "$SCR/all" || RC=1
+done < "$SCR/files"
+
+awk -F"$TAB" '$1 == "raw"' "$SCR/all" > "$SCR/raw"
+awk -F"$TAB" "$CLASSPROG" "$SCR/rules" "$SCR/raw" > "$SCR/classed" || RC=1
+awk -F"$TAB" '$1 == "hit"' "$SCR/classed"
+printf '%s\n' "$DEFERRED" | awk -F@ -v t="$TAB" 'NF >= 2 { print "scope" t $1 t "deferred" t $2 }'
+awk -F"$TAB" '$1 == "rule"' "$SCR/classed"
+COUNTS=$(awk -F"$TAB" '$1 == "counts"' "$SCR/classed" | cut -f2-)
+printf 'total\t%s\n' "$COUNTS"
+
+NUNCL=$(awk -F"$TAB" '$1 == "hit" && $2 == "prod" && $4 == "unclassified"' "$SCR/classed" | wc -l | tr -d ' ')
+if [ "$NUNCL" -gt 0 ]; then
+  echo "time-inventory: $NUNCL prod hit(s) unclassified:" >&2
+  awk -F"$TAB" '$1 == "hit" && $2 == "prod" && $4 == "unclassified" { print "  " $3 " fn " $5 }' "$SCR/classed" >&2
+  RC=1
+fi
+: "$GATE"
+
+exit "$RC"
