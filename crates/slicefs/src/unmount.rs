@@ -514,13 +514,14 @@ mod tests {
     }
 
     /// A daemon that exited but is not reaped yet (a zombie) counts as
-    /// exited; one that still runs is reported after the limit.
+    /// exited; one that still runs is reported after the limit. The test
+    /// reaps the quick child only after the wait, so it is a zombie in the
+    /// wait: a zombie that counted as running would be in the list at the limit.
     #[test]
     fn the_wait_ends_when_the_process_exits() {
         let mut quick = Command::new("sleep").arg("0.2").spawn().unwrap();
-        let t = std::time::Instant::now();
-        assert!(wait_exit(&[quick.id() as i32], Duration::from_secs(10)).is_empty(), "the process exited");
-        assert!(t.elapsed() < Duration::from_secs(5), "a zombie counts as exited ({:?})", t.elapsed());
+        let left = wait_exit(&[quick.id() as i32], Duration::from_secs(10));
+        assert!(left.is_empty(), "the process exited, and a zombie counts as exited: {left:?}");
         quick.wait().unwrap();
 
         let mut slow = Command::new("sleep").arg("30").spawn().unwrap();
