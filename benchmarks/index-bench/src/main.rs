@@ -201,11 +201,14 @@ fn run(a: &Args, n: u64) -> Value {
     let t = Instant::now();
     let s = Arc::new(CountReads { inner: TempScratch::new(dir.path()), reads: AtomicU64::new(0) });
     let mut ix = Index::new(s.clone(), a.in_ram, a.cache);
-    for (id, l) in entries {
+    // By reference: the list stays alive until the report, so its free does
+    // not hide the bytes that the index takes after the build.
+    for &(id, l) in &entries {
         ix.add(id, l).unwrap_or_else(|e| bad(&format!("add: {e:?}")));
     }
     let build_ms = t.elapsed().as_millis() as u64;
 
+    let mut model_peak = ix.peak_bytes();
     let mut lookups = serde_json::Map::new();
     let mut lines = Vec::new();
     for kind in KINDS {
@@ -215,11 +218,14 @@ fn run(a: &Args, n: u64) -> Value {
             time(&ix, &s, ids, false);
         }
         let (ns, reads) = time(&ix, &s, ids, cold);
+        // The cache is full after the warm kinds and empty after the cold
+        // ones, so the model peak is read after each kind.
+        model_peak = model_peak.max(ix.peak_bytes());
         lines.push(format!("lookup ids={n} kind={kind} ns_per_op={ns:.1} reads_per_op={reads:.3}"));
         lookups.insert(kind.to_string(), json!({"ns": ns, "reads": reads}));
     }
     let heap_peak = PEAK.load(Relaxed).saturating_sub(base);
-    let (model_peak, held) = (ix.peak_bytes(), ix.held_bytes());
+    let (model_peak, held) = (model_peak.max(ix.peak_bytes()), ix.held_bytes());
     println!(
         "size ids={n} in_ram={} cache={} build_ms={build_ms} heap_peak={heap_peak} model_peak={model_peak} held={held}",
         a.in_ram, a.cache

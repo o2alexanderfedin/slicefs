@@ -126,11 +126,27 @@ and the collector is in [storage-many-writers.md](storage-many-writers.md).
   to the cost.
 - **Collector memory.** The live set and the places of the objects are in
   sorted temp files (`object_core::extsort`: sort chunks of 4 MiB, at most 32
-  merge inputs). The pack index keeps a fixed number of entries in RAM
-  (`Tuning::index_in_ram`, 32,768) and the rest in temp files. The check of
-  the live names after step 8 keeps one count and one 128-bit sum, not a
-  list. One collector process keeps one entry in RAM for each hold that it
-  saw (`HoldWatch`).
+  merge inputs). The pack index of a round has a fixed RAM budget (see
+  "Pack index memory"). The check of the live names after step 8 keeps one
+  count and one 128-bit sum, not a list. One collector process keeps one
+  entry in RAM for each hold that it saw (`HoldWatch`).
+- **Pack index memory.** Each writer, each reader and each round of the
+  collector has a pack index. One index keeps at most `Tuning::index_in_ram`
+  entries (32,768) in a map in RAM. It also keeps a page cache of at most
+  `Tuning::index_cache` bytes (16 MiB). The other entries are in sorted runs
+  in a temp file of this host. Each run has filter parts (the parts of a
+  filter that tell if an id can be in the run) and fence pages (the first ids
+  of the blocks, which send a lookup to the correct block). They are in the
+  same temp file, and a lookup reads them through the page cache. A run in a
+  temp file keeps only a few fixed bytes in RAM. The budget is for one index,
+  not for one process. A process has one index for each writer, one for each
+  reader, and one or two in a round of the collector. Thus the RAM of the
+  indexes is the budget times the live indexes. It does not grow with the
+  count of objects. Some lists have one entry for each pack (the packs that
+  a reader knows, the pack list of a round). These lists still grow with the
+  store, but much more slowly. `benchmarks/index-bench` measures the RAM and
+  the lookup time of the index; see
+  [RESULTS.md](../../benchmarks/index-bench/RESULTS.md).
 - **Collector rounds.** One `run_rounds` call does rounds until one round
   does nothing, and at most 16 rounds (`MOST_ROUNDS` in
   `crates/slicefs/src/collector.rs`).
