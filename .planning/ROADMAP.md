@@ -333,7 +333,29 @@ Plans:
   3. The gate rule of #388 is written down and in force. A PR for lease, GC, journal, commit, shutdown, store-wiring or mount code needs the in-process suite. `crash.yml` (both modes, 50 rounds) runs on `develop` after such a merge and before each release.
   4. No test checks one wall-clock sample against a tight limit. The 6 tests of #332 use the virtual clock, counts or ratios over many runs, or a margin that a loaded runner meets (the strict form is `#[ignore]`d). 10 CI runs in a row on `develop` show none of them red.
 
-**Plans**: TBD
+**Plans**: 13 plans
+
+Plans:
+**Wave 1** *(each VT-06 plan starts after its Phase 45 owner plan is merged: a precondition check, not a Phase 46 dependency)*
+- [ ] 46-01-PLAN.md — #388 tracer: test-side fault backend, host A halted at a store call, host B takes over, recovers, runs GC; oracle of the `crash_load` model (wave 1, after 45-05)
+- [ ] 46-05-PLAN.md — #332 gc_clock_tests and the rehash kill test on the manual clock; `Bucket::wait_for` of the `crash_load` load (wave 1)
+- [ ] 46-06-PLAN.md — dead_leases, seal, front_faults and the store-lock test: virtual time or an event in place of a wall-clock bound (wave 1)
+- [ ] 46-07-PLAN.md — #332/#426 lease kill, restart, gc-after-kill and busy tests: real children, pass on lease lines and a still clock (wave 1, after 45-06)
+- [ ] 46-08-PLAN.md — #332 flusher throttle and shutdown tests, commit timer test on the manual clock (wave 1, after 45-08)
+- [ ] 46-09-PLAN.md — in-src stop signal, mount stop, watcher, unmount wait and server-lock tests (wave 1, after 45-08)
+- [ ] 46-10-PLAN.md — gc and `root keep` after a killed child on a manual-clock App (wave 1, after 45-09)
+- [ ] 46-11-PLAN.md — storage-engine takeover and collector-stop tests (wave 1, after 45-09)
+- [ ] 46-12-PLAN.md — pool submit and drain, store-busy limit tests on the manual clock (wave 1, after 45-07)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 46-02-PLAN.md — #388 seeds: the six stop classes, all ten load ops, replay by `SLICEFS_CRASH_SEED`, parallel rounds (wave 2)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 46-03-PLAN.md — #388 control round (a live host A keeps the branch busy) and the mutation-red evidence (wave 3)
+- [ ] 46-04-PLAN.md — #388 suite steps in `ci.yml` (linux, macos), the gate rule in `crash.yml` and `write-log.md` (wave 3, after 45-10)
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 46-13-PLAN.md — closing inventory of the VT-06 class, 10 green `ci.yml` runs on `develop`; close #332, #410, #426, #388 with evidence (wave 4)
 
 ### Phase 47: GC policy, index memory and sharding note
 
