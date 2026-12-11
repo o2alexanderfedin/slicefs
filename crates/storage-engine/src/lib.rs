@@ -12,6 +12,9 @@ mod branch_log;
 pub mod build;
 mod collect;
 mod error;
+#[cfg(feature = "index-internals")]
+pub mod index;
+#[cfg(not(feature = "index-internals"))]
 mod index;
 mod manual_clock;
 pub mod liveness;
@@ -30,6 +33,10 @@ pub use error::{Error, Result};
 pub use liveness::{Alive, HostIds, Verdict, judge};
 pub use object_core::ObjectId;
 pub use pack::{object_id, BIG_OBJECT};
+/// The place of an entry of the index, for `benchmarks/index-bench`.
+#[cfg(feature = "index-internals")]
+#[doc(hidden)]
+pub use pack::Loc;
 pub use storage::WriterId;
 pub use reader::{Reader, walk};
 pub use record::Commit;
