@@ -269,4 +269,3 @@ jobs:
               break
             fi
           done
-          exit 1
