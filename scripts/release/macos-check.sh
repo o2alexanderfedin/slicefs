@@ -76,7 +76,47 @@ self_test() {
   st_done
 }
 
+RPATH_WANT=/usr/local/lib
+
+# check MODE BIN WANT_ARCHS: WANT_ARCHS is the sorted list, one space between.
+check() {
+  local mode="$1" bin="$2" want="$3" archs a paths n bad=0
+  need lipo; need otool
+  [ -f "$bin" ] || die "no file: $bin"
+  archs=$(lipo -archs "$bin" 2>/dev/null </dev/null) || die "lipo cannot read $bin"
+  archs=$(printf '%s\n' $archs | sort | tr '\n' ' ' | sed 's/ $//')
+  if [ "$archs" != "$want" ]; then
+    echo "$(basename "$0"): $bin has the slices '$archs', want '$want'" >&2
+    bad=1
+  fi
+  for a in $archs; do
+    if ! otool -arch "$a" -L "$bin" </dev/null | grep -Eq '^[[:space:]]+@rpath/libfuse-t\.dylib '; then
+      echo "$(basename "$0"): slice $a does not load @rpath/libfuse-t.dylib" >&2
+      bad=1
+    fi
+    paths=$(otool -arch "$a" -l "$bin" </dev/null \
+      | awk '$1 == "cmd" && $2 == "LC_RPATH" {r = 1; next} r && $1 == "path" {print $2; r = 0}')
+    n=$(printf '%s' "$paths" | grep -c . || true)
+    if [ "$n" != 1 ]; then
+      echo "$(basename "$0"): slice $a has $n LC_RPATH, want exactly 1 ($RPATH_WANT):" $paths >&2
+      bad=1
+    elif [ "$paths" != "$RPATH_WANT" ]; then
+      echo "$(basename "$0"): slice $a has the LC_RPATH $paths, want $RPATH_WANT" >&2
+      bad=1
+    fi
+  done
+  [ "$bad" = 0 ] || exit 1
+  echo "MACOS ok mode=$mode archs=$archs rpath=$RPATH_WANT"
+}
+
 case "${1:-}" in
   --self-test) self_test ;;
-  *) die "not done" ;;
+  thin)
+    [ $# = 3 ] || die "usage: macos-check.sh thin BIN ARCH | universal BIN | --self-test"
+    case "$3" in arm64|x86_64) ;; *) die "ARCH must be arm64 or x86_64, not '$3'" ;; esac
+    check thin "$2" "$3" ;;
+  universal)
+    [ $# = 2 ] || die "usage: macos-check.sh thin BIN ARCH | universal BIN | --self-test"
+    check universal "$2" "arm64 x86_64" ;;
+  *) die "usage: macos-check.sh thin BIN ARCH | universal BIN | --self-test" ;;
 esac
