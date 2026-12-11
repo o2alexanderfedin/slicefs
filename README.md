@@ -262,6 +262,7 @@ docs/              user, design and research pages
 
 User pages:
 
+- [docs/user/README.md](docs/user/README.md): the index of the user pages; seed, mount, unmount, stats, rehash, S3 stores and exit codes
 - [docs/user/roots.md](docs/user/roots.md): branches, tags and pins
 - [docs/user/refs-overview.md](docs/user/refs-overview.md): refs, leases, holds and journals
 - [docs/user/config.md](docs/user/config.md): flags, variables and the config file
