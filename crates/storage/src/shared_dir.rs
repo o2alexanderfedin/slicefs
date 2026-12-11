@@ -112,7 +112,7 @@ impl SharedDir {
 
     fn open_with(dir: &Path, sync: fn(&File) -> io::Result<()>, mode: FileSync) -> Result<Self> {
         for d in ["pack", "name", "lease", "gc", "branch", "moved", "temp"] {
-            make_dir_with(&dir.join(d), sync).map_err(io_err("open"))?;
+            make_dir_with(&dir.join(d), mode.all_fn()).map_err(io_err("open"))?;
         }
         Ok(SharedDir {
             dir: dir.to_path_buf(),
