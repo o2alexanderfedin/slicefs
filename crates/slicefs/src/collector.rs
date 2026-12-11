@@ -1,8 +1,12 @@
 //! The engine collector in SliceFS.
 //!
-//! `slicefs gc` and the collector thread of a mount call [`run_collect`]. It is
-//! [`storage_engine::collect`] with [`metadata::refs::SliceRefs`], so the
-//! collector and the writers of the nodes agree on the links of each object.
+//! The GC policy is the [`Collector`] of `App` ([`crate::AppBuilder::collector`],
+//! default [`EngineCollector`]). `slicefs gc` ([`run_rounds`]) and the collector
+//! thread of a mount ([`CollectorThread::start_with`]) run each round through
+//! it, with [`collect_with`]: they get to the engine only through a
+//! [`CollectStep`]. The step is [`storage_engine::collect_until`] with
+//! [`metadata::refs::SliceRefs`], so the collector and the writers of the nodes
+//! agree on the links of each object.
 //! Only the engine deletes objects. It does so by the protocol of
 //! `docs/design/storage-many-writers.md` (condemn, doom, grace, lease checks),
 //! which is safe beside live writers of this and of other machines. This module
@@ -14,8 +18,8 @@
 //! nothing.
 //!
 //! A mount runs one round every `--gc-interval` seconds in a [`CollectorThread`].
-//! The thread holds no lock of SliceFS: it has its own engine store and calls
-//! the engine only through [`storage_engine::collect_until`].
+//! The thread holds no lock of SliceFS: it has its own engine store and gets to
+//! the engine only through the step of its collector.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -139,9 +143,10 @@ pub enum Round {
     Busy,
 }
 
-/// [`run_collect`], with a busy collector as a result and not as an error.
-pub fn round(store: &Store, opts: &CollectOptions) -> Result<Round> {
-    match run_collect(store, opts) {
+/// One round of `collector` ([`collect_with`], no stop flag), with a busy
+/// collector as a result and not as an error.
+pub fn round(collector: &dyn Collector, store: &Store, opts: &CollectOptions) -> Result<Round> {
+    match collect_with(collector, store, opts, &AtomicBool::new(false)) {
         Ok(c) => Ok(Round::Done(c)),
         Err(Error::CollectorBusy) => Ok(Round::Busy),
         Err(e) => Err(e),
@@ -163,7 +168,7 @@ fn worked(c: &Collected) -> bool {
     c.packs > 0 || c.copied > 0 || c.expired > 0 || c.tombstones > 0 || c.skipped > 0
 }
 
-/// Runs rounds until one does nothing, at most [`MOST_ROUNDS`], and then for
+/// Runs rounds of `collector` until one does nothing, at most [`MOST_ROUNDS`], and then for
 /// `stay` more (a round that does nothing waits `Tuning::poll` first). Each
 /// round says one line. A busy collector says [`BUSY_NOTE`] and counts as a
 /// round that did nothing. The result has the sums; `damaged` and `missing`
@@ -172,13 +177,13 @@ fn worked(c: &Collected) -> bool {
 /// # Errors
 ///
 /// The first error of a round. The store is whole after it.
-pub fn run_rounds(store: &Store, opts: &CollectOptions, stay: Duration, say: &mut dyn FnMut(&str)) -> Result<Collected> {
+pub fn run_rounds(collector: &dyn Collector, store: &Store, opts: &CollectOptions, stay: Duration, say: &mut dyn FnMut(&str)) -> Result<Collected> {
     let start = store.clock.now();
     let mut all = Collected::default();
     let mut rounds = 0;
     loop {
         rounds += 1;
-        let idle = match round(store, opts)? {
+        let idle = match round(collector, store, opts)? {
             Round::Busy => {
                 say(BUSY_NOTE);
                 true
