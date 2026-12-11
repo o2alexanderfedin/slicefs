@@ -87,8 +87,8 @@ impl CollectStep<'_> {
 /// The GC policy: it decides whether a round runs the [`CollectStep`], and with
 /// which options. Set it with [`crate::AppBuilder::collector`].
 ///
-/// From plan 47-04 on, the collector thread of a mount calls it once each
-/// `--gc-interval`, and `slicefs gc` calls it once for each round of its loop.
+/// The collector thread of a mount calls it once each `--gc-interval`, and
+/// `slicefs gc` calls it once for each round of its loop.
 /// The errors keep their meaning: `Error::Stopped` ends the thread of a mount,
 /// and `Error::CollectorBusy` is a skipped round.
 pub trait Collector: Send + Sync {
@@ -237,10 +237,17 @@ impl CollectorThread {
     /// has a hold lease (lease records only, never data), which a collector of
     /// any machine respects.
     pub fn start_beside(store: Store, every: Duration, opts: CollectOptions, sink: Sink, readers: Option<ReaderCheck>) -> CollectorThread {
+        Self::start_with(Arc::new(EngineCollector), store, every, opts, sink, readers)
+    }
+
+    /// [`start_beside`](Self::start_beside), and each round runs through
+    /// `collector` ([`collect_with`] with the stop flag of the thread). A
+    /// mount gives the collector of its `App`.
+    pub fn start_with(collector: Arc<dyn Collector>, store: Store, every: Duration, opts: CollectOptions, sink: Sink, readers: Option<ReaderCheck>) -> CollectorThread {
         // The clock of the store: a test that moves it moves this loop.
         let stop = StopSignal::with_clock(Arc::clone(&store.clock));
         // The thread has its track before the start returns.
-        let handle = stop.spawn_loop("collector", move |flag| collect_loop(&store, every, &opts, flag, &*sink, readers.as_deref())).expect("the collector thread starts");
+        let handle = stop.spawn_loop("collector", move |flag| collect_loop(&*collector, &store, every, &opts, flag, &*sink, readers.as_deref())).expect("the collector thread starts");
         CollectorThread { stop, handle: Some(handle) }
     }
 
@@ -268,7 +275,7 @@ impl Drop for CollectorThread {
 /// [`crate::header::refuse_beside_readers`]).
 pub type ReaderCheck = Box<dyn Fn() -> std::io::Result<()> + Send>;
 
-fn collect_loop(store: &Store, every: Duration, opts: &CollectOptions, stop: &StopSignal, sink: &dyn Fn(&str), readers: Option<&(dyn Fn() -> std::io::Result<()> + Send)>) {
+fn collect_loop(collector: &dyn Collector, store: &Store, every: Duration, opts: &CollectOptions, stop: &StopSignal, sink: &dyn Fn(&str), readers: Option<&(dyn Fn() -> std::io::Result<()> + Send)>) {
     // True after a round that a reader stopped, so the note comes once for each stop.
     let mut refused = false;
     while !stop.wait(every) {
@@ -284,7 +291,7 @@ fn collect_loop(store: &Store, every: Duration, opts: &CollectOptions, stop: &St
                 }
             }
         }
-        match storage_engine::collect_until(store, &metadata::refs::SliceRefs, opts, stop.flag()) {
+        match collect_with(collector, store, opts, stop.flag()) {
             // A round that did nothing says nothing: it comes every few seconds.
             Ok(c) if worked(&c) || c.damaged > 0 || c.missing > 0 => sink(&round_line(&c)),
             Ok(_) => {}

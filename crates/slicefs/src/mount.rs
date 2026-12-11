@@ -1117,10 +1117,10 @@ pub fn start<A: MountServices>(
     };
 
     // The collector thread (`--gc-interval`): own engine store, no lock of
-    // SliceFS. A round waits for the lease of this mount to see it, so the
+    // SliceFS; each round runs through the collector of the app. A round waits for the lease of this mount to see it, so the
     // renew thread above is what lets a round end.
     let collector = collector_store.map(|store| {
-        crate::collector::CollectorThread::start_beside(store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), args.lease.sink.clone(), Some(readers_of(app, store_path)))
+        crate::collector::CollectorThread::start_with(app.collector(), store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), args.lease.sink.clone(), Some(readers_of(app, store_path)))
     });
 
     let mut started = Started {
@@ -1459,6 +1459,7 @@ fn print_lock_rows() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CollectorService;
     use metadata::store::DictMetadataStore;
     use metadata::store_io::StoreIo;
     use metadata::wal::WalConfig;
@@ -2394,6 +2395,13 @@ mod tests {
         fn hasher_by_tag(&self, tag: u8) -> Option<&'static dyn object_core::hash::ObjectHasher> {
             self.note();
             self.app.hasher_by_tag(tag)
+        }
+    }
+
+    impl CollectorService for Recorder {
+        fn collector(&self) -> Arc<dyn crate::collector::Collector> {
+            self.note();
+            self.app.collector()
         }
     }
 
