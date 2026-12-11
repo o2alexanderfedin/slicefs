@@ -1,10 +1,13 @@
 name: Release reports
 
-# Interface file of release.yml (plan 50-01); plan 50-04 fills it.
-# It is called by the job reports of release.yml with the three inputs of the plan job.
-# Contract of the artifacts it must upload: report-sbom, report-safety
-# Until plan 50-04 fills it, the job not-built stops a release run (fail closed)
-# and passes in a pull request or a dry run. No job here may have a write permission.
+# Called by the job reports of release.yml with the three inputs of the plan job (plan 50-04).
+# It uploads the artifacts report-sbom and report-safety. No job here has a write permission.
+# - sbom (every run): slicefs-<version>.cdx.json, the CycloneDX SBOM of the binary slicefs
+#   with the features of the release binaries (scripts/release/features.txt), made and
+#   checked against cargo tree by scripts/release/sbom.sh.
+# - safety-report (full runs only: a manual run or a release; safety.yml ran in the same
+#   run): SAFETY-REPORT.md and safety-reports-<version>.tar.gz from the logs of the
+#   safety jobs (artifacts safety-*), made by scripts/release/safety-report.sh.
 on:
   workflow_call:
     inputs:
@@ -25,13 +28,52 @@ permissions:
   contents: read
 
 jobs:
-  not-built:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    env:
-      RELEASE: ${{ inputs.release }}
+  sbom:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - name: Stop a release run until this file is filled
-        run: |
-          echo "release-reports.yml: the jobs of plan 50-04 are not in this tree yet"
-          [ "$RELEASE" != true ] || exit 1
+      - uses: actions/checkout@v4
+      - name: Restore cargo-cyclonedx
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-cyclonedx
+          key: cargo-cyclonedx-0.5.10-${{ runner.os }}-${{ runner.arch }}
+      - name: Install cargo-cyclonedx
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-cyclonedx --version 0.5.10
+      - name: The SBOM of the shipped binary
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash scripts/release/sbom.sh make "$VERSION" "$RUNNER_TEMP/report-sbom"
+      - name: Keep the SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-sbom
+          path: ${{ runner.temp }}/report-sbom/slicefs-${{ inputs.version }}.cdx.json
+          if-no-files-found: error
+
+  safety-report:
+    if: inputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # One folder per artifact: <path>/safety-<job>/.
+      - name: Download the logs of the safety jobs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: safety-*
+          path: ${{ runner.temp }}/safety-logs
+      - name: SAFETY-REPORT.md and the safety tarball
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash scripts/release/safety-report.sh "$VERSION" "$RUNNER_TEMP/safety-logs" "$RUNNER_TEMP/report-safety"
+      - name: Keep the report
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-safety
+          path: |
+            ${{ runner.temp }}/report-safety/SAFETY-REPORT.md
+            ${{ runner.temp }}/report-safety/safety-reports-${{ inputs.version }}.tar.gz
+          if-no-files-found: error
