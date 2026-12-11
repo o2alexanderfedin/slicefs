@@ -317,6 +317,10 @@ impl FileRun {
     fn depth(&self) -> usize {
         self.depth
     }
+
+    fn bases(&self) -> &[u64] {
+        &self.bases
+    }
 }
 
 /// Sorted entries that do not change.
@@ -907,5 +911,32 @@ mod tests {
             assert_eq!(ix.find(&id).unwrap(), Some(l));
         }
         assert_eq!(ix.held_bytes(), held);
+    }
+
+    /// The scratch and an index of 20,000 ids (2 levels of fences) with an
+    /// empty cache, after `damage` wrote into its run.
+    fn damaged(damage: impl Fn(&Arc<dyn Scratch>, &FileRun)) -> (tempfile::TempDir, Index) {
+        let dir = tempfile::tempdir().unwrap();
+        let s: Arc<dyn Scratch> = Arc::new(TempScratch::new(dir.path()));
+        let ix = two_levels(s.clone(), 1 << 20);
+        let Run::File(f) = &*ix.runs[0] else { panic!("a file") };
+        damage(&s, f);
+        (dir, ix)
+    }
+
+    #[test]
+    fn a_damaged_fence_page_is_corrupt() {
+        // The first page of level 1: the first id of the run goes through it.
+        let (_dir, ix) = damaged(|s, f| s.write(&f.name, f.bases()[0] + 5, b"x").unwrap());
+        let first = (0..20_000).map(|n| entry(n, 1).0).min().unwrap();
+        assert_eq!(ix.find(&first).unwrap_err().kind, ErrorKind::Corrupt);
+    }
+
+    #[test]
+    fn a_damaged_root_is_corrupt() {
+        let (_dir, ix) = damaged(|s, f| s.write(&f.name, f.bases()[f.depth() - 1] + 5, b"x").unwrap());
+        for n in [0, 9_999, 19_999] {
+            assert_eq!(ix.find(&entry(n, 1).0).unwrap_err().kind, ErrorKind::Corrupt);
+        }
     }
 }
