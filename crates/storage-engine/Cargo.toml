@@ -17,7 +17,10 @@ libc.workspace = true
 [features]
 # The backend with faults and the tests that every backend must pass.
 conformance = []
+# The index module is public, for benchmarks/index-bench and the tests of this
+# crate only, like `conformance`.
+index-internals = []
 
 [dev-dependencies]
-storage-engine = { path = ".", features = ["conformance"] }
+storage-engine = { path = ".", features = ["conformance", "index-internals"] }
 tempfile.workspace = true

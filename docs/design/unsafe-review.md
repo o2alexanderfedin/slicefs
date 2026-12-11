@@ -560,6 +560,7 @@ calls none of them: it makes no `BackingId` and does not set `clone_fd`.
 These tools run by hand only. They are not part of the daemon.
 
 - `benchmarks/chunk-bench/src/main.rs`: a zeroed `rusage` and `getrusage`.
+- `benchmarks/index-bench/src/main.rs`: a counting `GlobalAlloc` that passes each call to `System`.
 - `benchmarks/prolly-bench/src/main.rs`: a zeroed `rusage` and `getrusage` in one helper (`rusage`).
 
 ## Follow-ups
@@ -578,6 +579,7 @@ and `vendor/fuser`, sorted by path. `scripts/safety/unsafe-count.sh`
 compares these lines with the code.
 
 - count: benchmarks/chunk-bench/src/main.rs 2
+- count: benchmarks/index-bench/src/main.rs 9
 - count: benchmarks/prolly-bench/src/main.rs 2
 - count: crates/metadata/src/store.rs 2
 - count: crates/metadata/tests/commit_bench.rs 1
