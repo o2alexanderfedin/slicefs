@@ -15,7 +15,7 @@ mod common;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use metadata::store::DictMetadataStore;
@@ -24,6 +24,7 @@ use metadata::wal::WalConfig;
 use slicefs_cli::filesystem::{RebaseHook, SliceFsFilesystem};
 use slicefs_cli::handlers::{self as h, CreateResult, EmptyResult, OpenResult, WriteResult};
 use slicefs_traits::metadata::MetadataStore;
+use storage_engine::{Clock, ManualClock};
 use tempfile::TempDir;
 
 const S_IFREG: u32 = 0o100_000;
@@ -251,20 +252,57 @@ fn a_dropped_step_is_retried_unlocked() {
     assert!(fs.test_read(ino, 0, 2 << 20).unwrap() == model, "content after release");
 }
 
-/// A rebase hook that parks every call until `release` is set (at most
+/// A latch: closed until `open`, then open for good.
+#[derive(Default)]
+struct Latch {
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Latch {
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+
+    /// Wait until the latch is open (at most 10 s).
+    fn wait(&self) {
+        let g = self.open.lock().unwrap();
+        let _ = self.opened.wait_timeout_while(g, Duration::from_secs(10), |open| !*open).unwrap();
+    }
+}
+
+/// A rebase hook that parks every call until `release` opens (at most
 /// 10 s each); `parked` gets a message at each call.
-fn park_all(fs: &SliceFsFilesystem) -> (Receiver<()>, Arc<AtomicBool>) {
+fn park_all(fs: &SliceFsFilesystem) -> (Receiver<()>, Arc<Latch>) {
     let (parked_tx, parked_rx) = channel();
-    let release = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(Latch::default());
     let r = Arc::clone(&release);
     fs.test_set_rebase_hook(Some(Arc::new(move || {
         parked_tx.send(()).ok();
-        let t0 = std::time::Instant::now();
-        while !r.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        r.wait();
     })));
     (parked_rx, release)
+}
+
+/// The most yields of a hook that widens the window for concurrent writes.
+const WIDEN: usize = 1000;
+
+/// A rebase hook that widens the window for concurrent writes, with no wait
+/// for a time: the I/O phase stays open until `landed` moves (a write of
+/// another thread landed in it), or for `WIDEN` yields when no other writer
+/// writes.
+fn widen(landed: &Arc<AtomicUsize>) -> RebaseHook {
+    let landed = Arc::clone(landed);
+    Arc::new(move || {
+        let seen = landed.load(Ordering::SeqCst);
+        for _ in 0..WIDEN {
+            if landed.load(Ordering::SeqCst) != seen {
+                break;
+            }
+            std::thread::yield_now();
+        }
+    })
 }
 
 /// The hard cap (#98, T-19-20): while one step is parked in its I/O phase,
@@ -324,7 +362,7 @@ fn a_writer_at_the_hard_cap_waits_without_the_cell() {
             let read = rrx.recv_timeout(WAIT).expect("the read waited for the writer at the cap");
             assert!(read.unwrap() == big[..4096], "the read sees the first write");
         }));
-        release.store(true, Ordering::SeqCst);
+        release.open();
         if let Err(e) = r {
             std::panic::resume_unwind(e);
         }
@@ -431,11 +469,12 @@ fn dirty_cost_stays_under_the_hard_cap() {
     fs.test_write(fh, 0, &model).unwrap();
     fs.test_release(ino, fh).unwrap();
     fs.test_set_dirty_limit(LIMIT);
-    // A short sleep in each I/O phase widens the window for concurrent writes.
-    fs.test_set_rebase_hook(Some(Arc::new(|| std::thread::sleep(Duration::from_millis(2)))));
+    // Each I/O phase waits for a concurrent write (see `widen`).
+    let landed = Arc::new(AtomicUsize::new(0));
+    fs.test_set_rebase_hook(Some(widen(&landed)));
     let handles: Vec<u64> = (0..4).map(|_| fs.test_open(ino, libc::O_RDWR).unwrap().0).collect();
     let last: Vec<Vec<(usize, Vec<u8>)>> = std::thread::scope(|s| {
-        let fs = &fs;
+        let (fs, landed) = (&fs, &landed);
         let runs: Vec<_> = handles.iter().enumerate().map(|(t, &h)| s.spawn(move || {
             // Thread t owns the blocks b with b % 4 == t.
             let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ t as u64;
@@ -447,6 +486,7 @@ fn dirty_cost_stays_under_the_hard_cap() {
                 let b = (x as usize % (BLOCKS / 4)) * 4 + t;
                 let data = seeded(1000 * t as u64 + i, BLOCK);
                 assert_eq!(fs.test_write(h, (b * BLOCK) as u64, &data), Ok(BLOCK as u32));
+                landed.fetch_add(1, Ordering::SeqCst);
                 let cost = fs.test_dirty_cost(ino);
                 assert!(cost <= cap, "thread {t} write {i}: dirty cost {cost} > cap {cap}");
                 done.push((b, data));
@@ -483,8 +523,9 @@ fn forced_drops_keep_content_and_the_cap() {
     fs.test_write(fh, 0, &base).unwrap();
     fs.test_release(ino, fh).unwrap();
     fs.test_set_dirty_limit(LIMIT);
-    // A short sleep in each I/O phase widens the window for concurrent writes.
-    fs.test_set_rebase_hook(Some(Arc::new(|| std::thread::sleep(Duration::from_millis(2)))));
+    // Each I/O phase waits for a concurrent write (see `widen`).
+    let landed = Arc::new(AtomicUsize::new(0));
+    fs.test_set_rebase_hook(Some(widen(&landed)));
     // The block of write i of thread t; its bytes are `version(t, i)`.
     let plan: Vec<Vec<usize>> = (0..4)
         .map(|t| {
@@ -505,12 +546,13 @@ fn forced_drops_keep_content_and_the_cap() {
     let deadline = std::time::Instant::now() + Duration::from_millis(400);
     let stop = AtomicBool::new(false);
     let counts: Vec<usize> = std::thread::scope(|s| {
-        let (fs, plan, version, stop, base) = (&fs, &plan, &version, &stop, &base);
+        let (fs, plan, version, stop, base, landed) = (&fs, &plan, &version, &stop, &base, &landed);
         let writers: Vec<_> = handles.iter().enumerate().map(|(t, &h)| s.spawn(move || {
             let mut n = 0;
             while n < PER_THREAD && std::time::Instant::now() < deadline {
                 let b = plan[t][n];
                 assert_eq!(fs.test_write(h, (b * BLOCK) as u64, &version(t, n)), Ok(BLOCK as u32), "thread {t} write {n}");
+                landed.fetch_add(1, Ordering::SeqCst);
                 let cost = fs.test_dirty_cost(ino);
                 assert!(cost <= cap, "thread {t} write {n}: dirty cost {cost} > cap {cap}");
                 n += 1;
@@ -574,14 +616,15 @@ fn overwriters_do_not_starve_a_writer_at_the_cap() {
     fs.test_write(fh, 0, &seeded(110, 2 * PIECE)).unwrap();
     fs.test_release(ino, fh).unwrap();
     fs.test_set_dirty_limit(LIMIT);
-    // A short sleep in each I/O phase widens the window for the overwrites.
-    fs.test_set_rebase_hook(Some(Arc::new(|| std::thread::sleep(Duration::from_millis(2)))));
+    // Each I/O phase waits for an overwrite (see `widen`).
+    let landed = Arc::new(AtomicUsize::new(0));
+    fs.test_set_rebase_hook(Some(widen(&landed)));
     let hs: Vec<u64> = (0..3).map(|_| fs.test_open(ino, libc::O_RDWR).unwrap().0).collect();
     let version = |t: usize, i: usize| seeded(((t as u64 + 1) << 32) | i as u64, PIECE);
     let grow = |i: usize| seeded(1000 + i as u64, PIECE);
     let done = AtomicBool::new(false);
     let (grown, counts) = std::thread::scope(|s| {
-        let (fs, done, version) = (&fs, &done, &version);
+        let (fs, done, version, landed) = (&fs, &done, &version, &landed);
         let over: Vec<_> = (0..2)
             .map(|t| {
                 let h = hs[t];
@@ -589,6 +632,7 @@ fn overwriters_do_not_starve_a_writer_at_the_cap() {
                     let (mut i, t0) = (0, std::time::Instant::now());
                     while !done.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(60) {
                         assert_eq!(fs.test_write(h, (t * PIECE) as u64, &version(t, i)), Ok(PIECE as u32), "overwriter {t} write {i}");
+                        landed.fetch_add(1, Ordering::SeqCst);
                         i += 1;
                     }
                     i
@@ -801,40 +845,77 @@ fn a_read_of_pending_writes_runs_no_stream_step() {
     assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "content after release");
 }
 
+/// A file system on a store of `app` in a new directory: the store waits on
+/// the clock of the `App`.
+fn fs_of(app: &slicefs::App) -> (SliceFsFilesystem, TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let io = Arc::new(Mutex::new(slicefs_cli::open::store_io(app, dir.path()).unwrap()));
+    let fs = SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None);
+    (fs, dir)
+}
+
 /// WR-05: a stream writer waits for the step in flight while the step makes
 /// progress (store work on its thread), and gets EIO only after a slice of
-/// the wait with no progress. The slice is 200 ms here.
+/// the wait with no progress. The slice is 200 ms here. The step, the slice
+/// and the wait are on a `ManualClock` (Phase 45, VT-03): the step sleeps on
+/// the clock, and the test moves the clock only while the waiting writer and
+/// the step wait on it.
 #[test]
 fn a_writer_waits_for_a_step_while_it_makes_progress() {
-    let (fs, _dir) = fresh_fs();
+    /// One round of the step: a store put (or none), then a sleep of the clock.
+    const ROUND: Duration = Duration::from_millis(20);
+    /// The rounds of the step: 1 s of the clock.
+    const ROUNDS: u64 = 50;
+    /// The most virtual time that the test lets pass for one step.
+    const LIMIT: Duration = Duration::from_secs(10);
+    let _dog = common::watchdog("a_writer_waits_for_a_step_while_it_makes_progress", Duration::from_secs(60));
+    let manual = ManualClock::new();
+    let app = common::manual_app(Arc::clone(&manual), storage_engine::Tuning::default());
+    let (fs, _dir) = fs_of(&app);
     fs.test_set_step_wait(Duration::from_millis(200));
     let (ino, fh) = fs.test_create(1, "s", 0o644, 0, 0, 0).unwrap();
     let mut model = seeded(130, 64 * KIB);
     fs.test_write(fh, 0, &model).unwrap();
     let (other, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
-    // A step of 1 s: with a store put each 20 ms (progress), or none.
+    // A step of 1 s of the clock: with a store put each 20 ms (progress), or none.
     let run = |fs: &SliceFsFilesystem, at: usize, puts: bool| {
         let (parked_tx, parked) = channel();
-        let (once, cs) = (AtomicBool::new(true), Arc::clone(fs.content()));
+        let (once, cs, clock) = (AtomicBool::new(true), Arc::clone(fs.content()), fs.clock());
         fs.test_set_push_hook(Some(Arc::new(move || {
             if once.swap(false, Ordering::SeqCst) {
                 parked_tx.send(()).ok();
-                let (t0, mut i) = (std::time::Instant::now(), 0u64);
-                while t0.elapsed() < Duration::from_secs(1) {
+                for i in 0..ROUNDS {
                     if puts {
                         cs.put(&(at as u64 * 1000 + i).to_le_bytes()).unwrap();
-                        i += 1;
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    clock.sleep(ROUND);
                 }
             }
         })));
         let (a, b) = (seeded(at as u64, 64 * KIB), seeded(at as u64 + 1, 64 * KIB));
         let r = std::thread::scope(|s| {
-            let w = s.spawn(|| fs.test_write(fh, at as u64, &a));
+            let (done_tx, done) = channel();
+            let (a, clock) = (&a, fs.clock());
+            s.spawn(move || {
+                // The clock waits for this writer while it runs (also after
+                // the hook, until its step is published), not only while it
+                // sleeps in the hook.
+                let r = {
+                    let _track = clock.track("the writer of the step");
+                    fs.test_write(fh, at as u64, a)
+                };
+                done_tx.send(r).ok();
+            });
             parked.recv_timeout(WAIT).expect("the step reached its I/O phase");
-            let r = fs.test_write(other, (at + 64 * KIB) as u64, &b);
-            assert_eq!(w.join().unwrap(), Ok(a.len() as u32));
+            // The clock moves only while this writer waits for the step.
+            let r = manual.drive(ROUND, LIMIT, || fs.test_write(other, (at + 64 * KIB) as u64, &b));
+            // The step goes on to its end on the clock.
+            let mut first = None;
+            manual.advance_until(ROUND, LIMIT, || {
+                first = first.take().or_else(|| done.try_recv().ok());
+                first.is_some()
+            });
+            assert_eq!(first.unwrap(), Ok(a.len() as u32));
             r
         });
         fs.test_set_push_hook(None);
@@ -842,6 +923,7 @@ fn a_writer_waits_for_a_step_while_it_makes_progress() {
     };
     let (a, b, r) = run(&fs, 64 * KIB, true);
     assert_eq!(r, Ok(b.len() as u32), "the writer waits while the step makes progress");
+    assert!(manual.now() >= ROUND * ROUNDS as u32, "the step did not run on the manual clock: {:?}", manual.now());
     put(&mut model, 64 * KIB, &a);
     put(&mut model, 128 * KIB, &b);
     let (a, _, r) = run(&fs, 192 * KIB, false);
