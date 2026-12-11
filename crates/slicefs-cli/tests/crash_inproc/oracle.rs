@@ -70,6 +70,7 @@ pub fn check_tree(fs: &SliceFsFilesystem, journal: &Journal, stop: &Stop<'_>) ->
     if out.pass {
         Ok(out)
     } else {
-        Err(fail(out.lines(journal.proc).join("\n")))
+        let lines: Vec<String> = out.lines(journal.proc).iter().map(|l| l.trim().to_string()).collect();
+        Err(fail(lines.join("; ")))
     }
 }
