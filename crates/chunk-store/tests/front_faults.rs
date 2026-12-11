@@ -4,7 +4,7 @@
 //! that does nothing fails its own test. The switches themselves are tested in
 //! `crates/storage/tests/mem_shared.rs`.
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use chunk_store::{Blake3_256, ChunkStore, Error, ObjectHasher, ObjectId, Options};
@@ -39,8 +39,28 @@ fn wait_held(held: impl Fn() -> usize, n: usize) {
     let end = Instant::now() + Duration::from_secs(5);
     while held() != n {
         assert!(Instant::now() < end, "parked calls: {}", held());
+        // real time: event poll: the parked-call count of the test backend
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// The real time after which the watchdog of a test aborts the process.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// A real-time watchdog: the process aborts when the test has not dropped the
+/// returned sender after `limit`. A call that waits for a parked backend call
+/// never returns (the test lets the parked call go only after it), so the
+/// watchdog turns that hang into a failure.
+fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        // real time: fixed wait (watchdog): a hang guard, not a check of how long a call takes
+        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
+            std::process::abort();
+        }
+    });
+    tx
 }
 
 /// A full disk fails the put that seals a pack, with an error of kind
@@ -185,9 +205,10 @@ fn a_failed_pack_write_fails_the_sync_and_a_later_sync_succeeds_only_when_durabl
 }
 
 /// A full pack whose upload is parked in the backend does not stop puts and
-/// reads of other threads.
+/// reads of other threads: they return while the upload is still parked.
 #[test]
 fn put_and_read_pass_a_held_seal() {
+    let _dog = watchdog("put_and_read_pass_a_held_seal", LIMIT);
     let mem = Arc::new(MemShared::new());
     let s = small_front(&mem, 2);
     let data: Vec<Vec<u8>> = (0..4).map(|n| noise(n, 3000)).collect();
@@ -197,12 +218,11 @@ fn put_and_read_pass_a_held_seal() {
         // The third put fills the pack, and its upload waits in the backend.
         let a = sc.spawn(|| data[..3].iter().map(|d| s.put(d).unwrap()).collect::<Vec<_>>());
         wait_held(|| mem.held_writes(), 1);
-        let start = Instant::now();
         let id4 = s.put(&data[3]).unwrap();
         assert_eq!(s.read(&id4).unwrap(), data[3], "from the open pack");
         let first = Blake3_256.id(&data[0]);
         assert_eq!(s.read(&first).unwrap(), data[0], "from the pack that waits");
-        assert!(start.elapsed() < Duration::from_secs(2), "a put or a read waited");
+        assert_eq!(mem.held_writes(), 1, "the calls returned while the upload is parked");
         mem.hold_writes(false);
         ids.extend(a.join().unwrap());
         ids.push(id4);
@@ -214,9 +234,11 @@ fn put_and_read_pass_a_held_seal() {
     }
 }
 
-/// A lease renewal that is parked in a swap does not stop puts and reads.
+/// A lease renewal that is parked in a swap does not stop puts and reads:
+/// they return while the swap is still parked.
 #[test]
 fn reads_pass_a_held_swap() {
+    let _dog = watchdog("reads_pass_a_held_swap", LIMIT);
     let mem = Arc::new(MemShared::new());
     let s = small_front(&mem, 64);
     let kept = s.put(&noise(1, 4000)).unwrap();
@@ -225,20 +247,21 @@ fn reads_pass_a_held_swap() {
     std::thread::scope(|sc| {
         let renew = sc.spawn(|| s.renew());
         wait_held(|| mem.held_swaps(), 1);
-        let start = Instant::now();
         let id = s.put(&noise(2, 4000)).unwrap();
         assert_eq!(s.read(&id).unwrap(), noise(2, 4000));
         assert_eq!(s.read(&kept).unwrap(), noise(1, 4000), "a read of a pack");
-        assert!(start.elapsed() < Duration::from_secs(2), "a put or a read waited");
+        assert_eq!(mem.held_swaps(), 1, "the calls returned while the swap is parked");
         mem.hold_swaps(false);
         renew.join().unwrap().unwrap();
     });
     assert!(mem.fired(Switch::HoldSwaps) > 0, "a swap was parked");
 }
 
-/// A read of a pack that is parked in the backend does not stop puts.
+/// A read of a pack that is parked in the backend does not stop puts: they
+/// return while the read is still parked.
 #[test]
 fn a_cold_read_does_not_block_puts() {
+    let _dog = watchdog("a_cold_read_does_not_block_puts", LIMIT);
     let mem = Arc::new(MemShared::new());
     let s = small_front(&mem, 64);
     let cold = s.put(&noise(1, 4000)).unwrap();
@@ -247,12 +270,11 @@ fn a_cold_read_does_not_block_puts() {
     std::thread::scope(|sc| {
         let read = sc.spawn(|| s.read(&cold));
         wait_held(|| mem.held_reads(), 1);
-        let start = Instant::now();
         for i in 10..20 {
             let id = s.put(&noise(i, 4000)).unwrap();
             assert_eq!(s.read(&id).unwrap(), noise(i, 4000), "a read of the open pack");
         }
-        assert!(start.elapsed() < Duration::from_secs(2), "a put waited for the cold read");
+        assert_eq!(mem.held_reads(), 1, "the puts returned while the cold read is parked");
         mem.hold_reads(false);
         assert_eq!(read.join().unwrap().unwrap(), noise(1, 4000));
     });

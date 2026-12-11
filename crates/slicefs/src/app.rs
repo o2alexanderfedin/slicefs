@@ -8,6 +8,7 @@ use object_core::hash::ObjectHasher;
 use storage_engine::{Clock, HostIds, Store, SystemClock, Tuning};
 
 use crate::backend::{Backend, DirBackend};
+use crate::collector::{Collector, EngineCollector};
 use crate::config::Config;
 use crate::location::{self, Location};
 use crate::opener::OpenMode;
@@ -53,6 +54,12 @@ pub trait Hashers {
     fn hasher_by_tag(&self, tag: u8) -> Option<&'static dyn ObjectHasher>;
 }
 
+/// The accessor of the GC policy of an [`App`] (see [`AppBuilder::collector`]).
+/// Plan 47-04 adds it to the bounds of [`MountServices`].
+pub trait CollectorService {
+    fn collector(&self) -> Arc<dyn Collector>;
+}
+
 /// The services of a mount: the three small traits, and a cheap clone that
 /// the threads of the mount keep (the request thread, the collector check, the
 /// follower). It is only a name for these bounds: each type that has them has
@@ -79,6 +86,8 @@ struct Inner {
     hashers: Vec<&'static dyn ObjectHasher>,
     /// The header flags that a test says this program knows.
     known_flags: Vec<String>,
+    /// The GC policy.
+    collector: Arc<dyn Collector>,
 }
 
 impl App {
@@ -88,7 +97,7 @@ impl App {
     }
 
     pub fn builder(config: Config) -> AppBuilder {
-        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new() }
+        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None }
     }
 
     pub fn config(&self) -> &Config {
@@ -176,6 +185,12 @@ impl HostPlaces for App {
     }
 }
 
+impl CollectorService for App {
+    fn collector(&self) -> Arc<dyn Collector> {
+        Arc::clone(&self.inner.collector)
+    }
+}
+
 impl Hashers for App {
     fn hasher_by_name(&self, name: &str) -> Option<&'static dyn ObjectHasher> {
         self.inner.hashers.iter().copied().find(|h| h.name() == name)
@@ -195,6 +210,7 @@ pub struct AppBuilder {
     host_ids: Option<HostIds>,
     hashers: Vec<&'static dyn ObjectHasher>,
     known_flags: Vec<String>,
+    collector: Option<Arc<dyn Collector>>,
 }
 
 impl AppBuilder {
@@ -231,6 +247,13 @@ impl AppBuilder {
         self
     }
 
+    /// The GC policy of the collector thread of a mount and of `slicefs gc`
+    /// (default: [`EngineCollector`], the rounds of today).
+    pub fn collector(mut self, c: Arc<dyn Collector>) -> Self {
+        self.collector = Some(c);
+        self
+    }
+
     /// For a test only: this program knows the header flag `name`, as a newer
     /// release that knows it would ([`StoreOpener::knows_flag`]). A header is
     /// a create-once tag, so a test cannot take a flag out of it; it gives the
@@ -262,6 +285,7 @@ impl AppBuilder {
                 host_ids,
                 hashers,
                 known_flags: self.known_flags,
+                collector: self.collector.unwrap_or_else(|| Arc::new(EngineCollector)),
             }),
         })
     }

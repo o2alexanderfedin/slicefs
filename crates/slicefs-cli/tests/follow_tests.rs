@@ -11,8 +11,8 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::handlers;
@@ -20,7 +20,7 @@ use slicefs_cli::lease::LeaseSetup;
 use slicefs_cli::mount::{start, StartArgs, Started};
 use slicefs_cli::seed::run_seed;
 use slicefs_traits::metadata::MetadataStore;
-use storage_engine::{Clock, ManualClock};
+use storage_engine::ManualClock;
 use tempfile::TempDir;
 
 /// The branch that the writer mount writes.
@@ -42,25 +42,16 @@ fn seeded_on(app: &slicefs::App) -> (TempDir, PathBuf) {
     (dir, store)
 }
 
-/// The `App` of a test on the clock `clock`: every store that it opens waits
-/// on it. A test builds each `App` of its stores with the same clock.
+/// The `App` of a test on the clock `clock`, with the default times: every
+/// store that it opens waits on it. A test builds each `App` of its stores
+/// with the same clock.
 fn manual_app(clock: &Arc<ManualClock>) -> slicefs::App {
-    common::builder(slicefs::Config::default()).clock(Arc::clone(clock) as Arc<dyn Clock>).build().unwrap()
+    common::manual_app(Arc::clone(clock), storage_engine::Tuning::default())
 }
 
-/// A real-time watchdog: the process aborts when the test has not dropped the
-/// returned sender after `limit`. A test on a [`ManualClock`] that waits on
-/// another thread has one, so a hang fails CI and does not block it.
-fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
-    let (tx, rx) = mpsc::channel::<()>();
-    std::thread::spawn(move || {
-        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
-            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
-            std::process::abort();
-        }
-    });
-    tx
-}
+/// No test waits longer than this for a thing that must happen (real time for
+/// the watchdog, virtual time for a wait on the clock).
+const LIMIT: Duration = Duration::from_secs(60);
 
 /// The writer mount: the branch `m1`, its journal in its own folder.
 fn writer(store: &Path, local: &Path) -> Started {
@@ -178,17 +169,17 @@ fn times(renew: Duration) -> storage_engine::Tuning {
     common::short_lease(renew, POLL, EXPIRE)
 }
 
-/// `follower_args` on an `App` with the lease times `t`, and the lines of the
-/// lease to `lease`.
-fn follower_with(store: &Path, secs: u64, t: storage_engine::Tuning, lease: LeaseSetup) -> Started {
-    let app = common::app_with(t);
+/// `follower_args` on an `App` on the clock `clock` with the lease times `t`,
+/// and the lines of the lease to `lease`.
+fn follower_with(clock: &Arc<ManualClock>, store: &Path, secs: u64, t: storage_engine::Tuning, lease: LeaseSetup) -> Started {
+    let app = common::manual_app(Arc::clone(clock), t);
     start(&app, store, &StartArgs { lease, ..follower_args(Some(secs)) }, None).expect("the follower mount starts")
 }
 
-/// The writer mount with short lease times, so a collector that runs beside it
-/// sees it alive.
-fn quick_writer(store: &Path, local: &Path) -> Started {
-    let app = common::app_with(times(RENEW));
+/// The writer mount on the clock `clock` with short lease times, so a
+/// collector that runs beside it sees it alive.
+fn quick_writer(clock: &Arc<ManualClock>, store: &Path, local: &Path) -> Started {
+    let app = common::manual_app(Arc::clone(clock), times(RENEW));
     let args = StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), ..StartArgs::default() };
     start(&app, store, &args, None).expect("the writer mount starts")
 }
@@ -257,18 +248,6 @@ fn commit(w: &Started) {
     w.fs.commit_cut().expect("the writer commits");
 }
 
-/// Wait up to `most` for `ok`. Every wait of this file is bounded.
-fn wait_for(most: Duration, mut ok: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + most;
-    while Instant::now() < end {
-        if ok() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    ok()
-}
-
 /// The first commit of the writer: `a` (version one), a symlink, an xattr.
 fn first_commit(w: &Started) {
     write_file(&w.fs, "a", b"version one");
@@ -296,11 +275,14 @@ fn second_commit(w: &Started) {
 /// attribute that is stored in the tree.
 #[test]
 fn a_follower_sees_the_next_commit() {
-    let (dir, store) = seeded();
-    let w = writer(&store, &dir.path().join("local-w"));
+    let _dog = common::watchdog("a_follower_sees_the_next_commit", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
+    let (dir, store) = seeded_on(&app);
+    let w = writer_on(&app, &store, &dir.path().join("local-w"));
     first_commit(&w);
 
-    let f = follower(&store, 1);
+    let f = follower_on(&app, &store, 1);
     assert!(f.fs.is_read_only() && f.fs.is_following());
     assert_eq!(read_all(&f.fs, "a").as_deref(), Some(&b"version one"[..]));
     assert_eq!(link_target(&f.fs, "l").as_deref(), Some("target-v1"));
@@ -308,7 +290,8 @@ fn a_follower_sees_the_next_commit() {
     assert!(!sees(&f.fs, "b"));
 
     second_commit(&w);
-    assert!(wait_for(Duration::from_secs(5), || sees(&f.fs, "b")), "the follower shows the new commit");
+    // The follower shows the new commit within a few intervals.
+    clock.advance_until(Duration::from_millis(100), Duration::from_secs(5), || sees(&f.fs, "b"));
     assert_eq!(read_all(&f.fs, "a").as_deref(), Some(&b"version two, a longer text"[..]));
     assert_eq!(read_all(&f.fs, "b").as_deref(), Some(&b"new file"[..]));
     assert_eq!(link_target(&f.fs, "l").as_deref(), Some("target-v2"), "a link target of the new commit");
@@ -327,7 +310,7 @@ fn a_follower_sees_the_next_commit() {
 /// interval, not after 2 s of real time.
 #[test]
 fn a_follower_polls_on_the_manual_clock() {
-    let _dog = watchdog("a_follower_polls_on_the_manual_clock", Duration::from_secs(60));
+    let _dog = common::watchdog("a_follower_polls_on_the_manual_clock", LIMIT);
     let clock = ManualClock::new();
     let app = manual_app(&clock);
     let (dir, store) = seeded_on(&app);
@@ -452,11 +435,14 @@ fn one_reader_per_commit() {
 /// (no lease record of it).
 #[test]
 fn a_view_ends_with_its_last_handle() {
-    let (dir, store) = seeded();
-    let w = writer(&store, &dir.path().join("local-w"));
+    let _dog = common::watchdog("a_view_ends_with_its_last_handle", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
+    let (dir, store) = seeded_on(&app);
+    let w = writer_on(&app, &store, &dir.path().join("local-w"));
     first_commit(&w);
     let held = leases(&store);
-    let f = follower(&store, 60);
+    let f = follower_on(&app, &store, 60);
     let (ino, fh) = open_read(&f.fs, "a");
     let (ino2, fh2) = open_read(&f.fs, "a");
     assert_eq!(leases(&store).len(), held.len() + 1);
@@ -469,10 +455,13 @@ fn a_view_ends_with_its_last_handle() {
     assert_eq!(live_views(&f), 2, "one handle of the first commit is open still");
     assert_eq!(leases(&store).len(), held.len() + 2);
     close(&f.fs, ino2, fh2);
-    assert!(wait_for(Duration::from_secs(5), || live_views(&f) == 1 && leases(&store).len() == held.len() + 1), "the hold of the first commit ended with its last handle");
+    // The hold of the first commit ends with its last handle (the renew
+    // thread of the views can hold the view for its pass; the move of the
+    // clock waits until that pass ended).
+    clock.advance_until(POLL, Duration::from_secs(5), || live_views(&f) == 1 && leases(&store).len() == held.len() + 1);
     // With no handle, a swap drops the old view at once.
     third_commit_swap(&w, &f);
-    assert!(wait_for(Duration::from_secs(5), || live_views(&f) == 1 && leases(&store).len() == held.len() + 1));
+    clock.advance_until(POLL, Duration::from_secs(5), || live_views(&f) == 1 && leases(&store).len() == held.len() + 1);
     f.stop();
     assert_eq!(leases(&store).len(), held.len(), "the stop of the mount ends the last hold");
     w.stop();
@@ -489,10 +478,13 @@ fn third_commit_swap(w: &Started, f: &Started) {
 /// with that commit, and the view ends with the handle.
 #[test]
 fn a_directory_handle_keeps_its_commit() {
-    let (dir, store) = seeded();
-    let w = writer(&store, &dir.path().join("local-w"));
+    let _dog = common::watchdog("a_directory_handle_keeps_its_commit", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
+    let (dir, store) = seeded_on(&app);
+    let w = writer_on(&app, &store, &dir.path().join("local-w"));
     first_commit(&w);
-    let f = follower(&store, 60);
+    let f = follower_on(&app, &store, 60);
     let dh = f.fs.alloc_dir_handle();
     second_commit(&w);
     assert!(poll(&f));
@@ -505,7 +497,7 @@ fn a_directory_handle_keeps_its_commit() {
     assert!(seen.contains(&"a".to_owned()) && !seen.contains(&"b".to_owned()), "the listing of the first commit: {seen:?}");
     assert_eq!(live_views(&f), 2);
     f.fs.release_dir_handle(dh);
-    assert!(wait_for(Duration::from_secs(5), || live_views(&f) == 1));
+    clock.advance_until(POLL, Duration::from_secs(5), || live_views(&f) == 1);
     // A directory handle that is not known lists the current commit.
     let mut seen = Vec::new();
     f.fs.readdir_handle(1, 987_654, 0, &mut |_, _, name, _| {
@@ -524,46 +516,48 @@ fn a_directory_handle_keeps_its_commit() {
 /// commit while a handle reads it, after more than `expire` passed.
 #[test]
 fn the_hold_of_each_live_view_is_renewed() {
-    let (dir, store) = seeded();
-    let w = quick_writer(&store, &dir.path().join("local-w"));
+    let _dog = common::watchdog("the_hold_of_each_live_view_is_renewed", LIMIT);
+    let clock = ManualClock::new();
+    let app = common::manual_app(Arc::clone(&clock), times(RENEW));
+    let (dir, store) = seeded_on(&app);
+    let w = quick_writer(&clock, &store, &dir.path().join("local-w"));
     write_file(&w.fs, "big", &big_v1());
     commit(&w);
-    let f = follower_with(&store, 60, times(RENEW), LeaseSetup::default());
+    let f = follower_with(&clock, &store, 60, times(RENEW), LeaseSetup::default());
     let (ino, fh) = open_read(&f.fs, "big");
     assert!(matches!(handlers::handle_unlink(&w.fs, 1, "big"), handlers::EmptyResult::Ok));
     write_file(&w.fs, "other", &big_v2());
     commit(&w);
     assert!(poll(&f));
+    // The writer is not needed any more. Its stop now spares the renewals of
+    // its lease (one store write each) in the move of the clock below.
+    w.stop();
     // The same collector sees the holds before and after `expire * 3`: they
     // renewed in between, so no round ends them.
-    let es = collector_store(&store);
-    assert_eq!(collect_round(&es).expired, 0);
-    std::thread::sleep(EXPIRE * 3);
+    let es = collector_store(&app, &store);
+    assert_eq!(collect_round(&clock, &es).expired, 0);
+    clock.advance(EXPIRE * 3);
 
-    let done = collect_round(&es);
+    let done = collect_round(&clock, &es);
     assert_eq!((done.expired, done.packs), (0, 0), "both holds are alive, so nothing is freed: {done:?}");
     assert_eq!(read_at(&f.fs, ino, fh, 200_000, 4096).unwrap(), big_v1()[200_000..204_096], "the collector kept the commit that the handle reads");
     close(&f.fs, ino, fh);
     f.stop();
-    w.stop();
 }
 
-/// The engine store of a collector with the lease times of these tests. One
-/// value of it is one collector process: it keeps what it saw of the holds
-/// from one round to the next.
-fn collector_store(store: &Path) -> storage_engine::Store {
-    let opts = chunk_store::Options { read_only: false, ..metadata::refs::options() };
-    let mut es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).unwrap(), &opts).unwrap();
-    es.t.expire = EXPIRE;
-    es.t.renew = RENEW;
-    es.t.poll = POLL;
-    es
+/// The engine store of a collector through `app` (an `App` on the clock of
+/// the test with the lease times `times(RENEW)`). One value of it is one
+/// collector process: it keeps what it saw of the holds from one round to the
+/// next.
+fn collector_store(app: &slicefs::App, store: &Path) -> storage_engine::Store {
+    slicefs_cli::open::collector_store(app, store).unwrap()
 }
 
-/// One round of the engine collector with no grace on `es`.
-fn collect_round(es: &storage_engine::Store) -> storage_engine::Collected {
+/// One round of the engine collector with no grace on `es`; `clock` moves
+/// while the round waits on it.
+fn collect_round(clock: &ManualClock, es: &storage_engine::Store) -> storage_engine::Collected {
     let collect = storage_engine::CollectOptions { grace: Duration::ZERO, ..storage_engine::CollectOptions::default() };
-    storage_engine::collect(es, &metadata::refs::SliceRefs, &collect).unwrap()
+    clock.drive(POLL, LIMIT, || storage_engine::collect(es, &metadata::refs::SliceRefs, &collect).unwrap())
 }
 
 /// A hold that was lost (the collector saw no renew and freed the commit)
@@ -571,15 +565,18 @@ fn collect_round(es: &storage_engine::Store) -> storage_engine::Collected {
 /// front and EIO at the handle, and the bytes that were freed are never given.
 #[test]
 fn a_lost_hold_reads_as_io_not_corrupt() {
-    let (dir, store) = seeded();
-    let w = quick_writer(&store, &dir.path().join("local-w"));
+    let _dog = common::watchdog("a_lost_hold_reads_as_io_not_corrupt", LIMIT);
+    let clock = ManualClock::new();
+    let app = common::manual_app(Arc::clone(&clock), times(RENEW));
+    let (dir, store) = seeded_on(&app);
+    let w = quick_writer(&clock, &store, &dir.path().join("local-w"));
     write_file(&w.fs, "big", &big_v1());
     commit(&w);
     // The renew of this mount is far away: its holds are not renewed in the
     // test. A hold renews at most each third of `expire` (`hold_renew_every`),
     // so this mount gets a long `expire`; the collector of the test has its own
     // short `expire` (`collector_store`) and ends a hold that did not change.
-    let f = follower_with(&store, 60, common::short_lease(Duration::from_secs(3600), POLL, Duration::from_secs(3600)), LeaseSetup::default());
+    let f = follower_with(&clock, &store, 60, common::short_lease(Duration::from_secs(3600), POLL, Duration::from_secs(3600)), LeaseSetup::default());
     // The handle reads nothing yet: the front of the follower keeps the pack
     // files that it read open (a deleted file that is open stays readable), so
     // a read through it would not meet the freed pack.
@@ -593,14 +590,17 @@ fn a_lost_hold_reads_as_io_not_corrupt() {
     write_file(&w.fs, "other", &big_v2());
     commit(&w);
     assert!(poll(&f));
+    // The writer is not needed any more. Its stop now spares the renewals of
+    // its lease (one store write each) in the move of the clock below.
+    w.stop();
     // The collector sees the hold, which nobody renews, in a first round; a
     // round never waits for a hold. After `expire` without a change, a later
     // round of the same collector ends the hold and frees the commit.
-    let es = collector_store(&store);
-    let first = collect_round(&es);
+    let es = collector_store(&app, &store);
+    let first = collect_round(&clock, &es);
     assert_eq!((first.expired, first.packs), (0, 0), "the first sight of a hold ends nothing: {first:?}");
-    std::thread::sleep(EXPIRE * 3);
-    let done = collect_round(&es);
+    clock.advance(EXPIRE * 3);
+    let done = collect_round(&clock, &es);
     assert!(done.expired >= 1 && done.packs >= 1, "the collector freed the commit that nobody held: {done:?}");
 
     // The handle reads an offset that it never read. The front of the follower
@@ -631,24 +631,26 @@ fn a_lost_hold_reads_as_io_not_corrupt() {
     assert_eq!(read_all(&f.fs, "other").unwrap(), big_v2());
     close(&f.fs, ino, fh);
     f.stop();
-    w.stop();
 }
 
 /// A renew that finds the hold gone says so once, with the branch, and the
 /// other views are renewed on.
 #[test]
 fn a_hold_that_was_lost_is_told_once() {
-    let (dir, store) = seeded();
-    let w = quick_writer(&store, &dir.path().join("local-w"));
+    let _dog = common::watchdog("a_hold_that_was_lost_is_told_once", LIMIT);
+    let clock = ManualClock::new();
+    let (dir, store) = seeded_on(&manual_app(&clock));
+    let w = quick_writer(&clock, &store, &dir.path().join("local-w"));
     first_commit(&w);
     let before = leases(&store);
     let (lines, lease) = sink_of();
-    let f = follower_with(&store, 60, times(RENEW), lease);
+    let f = follower_with(&clock, &store, 60, times(RENEW), lease);
     let ours: Vec<String> = leases(&store).into_iter().filter(|n| !before.contains(n)).collect();
     assert_eq!(ours.len(), 1, "the follower has one hold");
     std::fs::remove_file(store.join("lease").join(&ours[0])).unwrap();
-    assert!(wait_for(Duration::from_secs(5), || lines.lock().unwrap().iter().any(|l| l.contains("lost"))), "the renew thread tells it: {:?}", lines.lock().unwrap());
-    std::thread::sleep(RENEW * 5);
+    // The renew thread tells it.
+    clock.advance_until(RENEW, Duration::from_secs(5), || lines.lock().unwrap().iter().any(|l| l.contains("lost")));
+    clock.advance(RENEW * 5);
     let lost: Vec<String> = lines.lock().unwrap().iter().filter(|l| l.contains("lost")).cloned().collect();
     assert_eq!(lost.len(), 1, "once: {lost:?}");
     assert!(lost[0].contains(&format!("the hold on {BRANCH} is lost")), "{lost:?}");
@@ -663,23 +665,25 @@ fn a_hold_that_was_lost_is_told_once() {
 /// interval; a mount that does not follow has the plain time.
 #[test]
 fn ttl_is_at_most_the_interval() {
-    let app = common::app(None);
-    let (dir, store) = seeded();
-    let w = writer(&store, &dir.path().join("local-w"));
+    let _dog = common::watchdog("ttl_is_at_most_the_interval", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
+    let (dir, store) = seeded_on(&app);
+    let w = writer_on(&app, &store, &dir.path().join("local-w"));
     first_commit(&w);
     assert_eq!(w.fs.ttl(), Duration::from_secs(1), "a writable mount");
     assert!(!w.fs.is_following() && w.fs.following().is_none());
     for secs in [1, 5, 600] {
-        let f = follower(&store, secs);
+        let f = follower_on(&app, &store, secs);
         assert!(f.fs.ttl() <= Duration::from_secs(secs) && f.fs.ttl() > Duration::ZERO, "{secs}: {:?}", f.fs.ttl());
         f.stop();
     }
     // Interval 0: no follower thread, the commit that was opened for ever, the plain time.
-    let f = follower(&store, 0);
+    let f = follower_on(&app, &store, 0);
     assert!(f.follower().is_none() && !f.fs.is_following());
     assert_eq!(f.fs.ttl(), Duration::from_secs(1));
     second_commit(&w);
-    std::thread::sleep(Duration::from_millis(1500));
+    clock.advance(Duration::from_millis(1500));
     assert!(!sees(&f.fs, "b"), "no poll: the mount shows the commit that it opened");
     assert_eq!(read_all(&f.fs, "a").as_deref(), Some(&b"version one"[..]));
     f.stop();
@@ -814,11 +818,14 @@ fn a_follower_runs_beside_a_writer_and_another_follower() {
 #[test]
 fn the_live_views_stay_at_most_max_views() {
     use slicefs_cli::follow::MAX_VIEWS;
-    let (dir, store) = seeded();
-    let w = writer(&store, &dir.path().join("local-w"));
+    let _dog = common::watchdog("the_live_views_stay_at_most_max_views", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
+    let (dir, store) = seeded_on(&app);
+    let w = writer_on(&app, &store, &dir.path().join("local-w"));
     first_commit(&w);
     let (lines, lease) = sink_of();
-    let f = follower_with(&store, 60, times(RENEW), lease);
+    let f = follower_with(&clock, &store, 60, times(RENEW), lease);
     let first = open_read(&f.fs, "a");
     let mut handles = Vec::new();
     for i in 0..MAX_VIEWS + 2 {
@@ -838,7 +845,8 @@ fn the_live_views_stay_at_most_max_views() {
     // The handle of the first commit closes: its view ends, and the next poll
     // moves on to the last commit.
     close(&f.fs, first.0, first.1);
-    assert!(wait_for(Duration::from_secs(5), || live_views(&f) < MAX_VIEWS), "the view of the first commit ended with its handle");
+    // The view of the first commit ends with its handle.
+    clock.advance_until(POLL, Duration::from_secs(5), || live_views(&f) < MAX_VIEWS);
     assert!(poll(&f));
     assert!(sees(&f.fs, &format!("n{}", MAX_VIEWS + 1)));
     assert!(live_views(&f) <= MAX_VIEWS);
