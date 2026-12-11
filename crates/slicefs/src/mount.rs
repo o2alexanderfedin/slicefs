@@ -2186,22 +2186,37 @@ mod tests {
     }
 
     /// A stop with nothing to write does not wait for a tick of a thread
-    /// (the commit timer polls every 100 ms): the thread wakes at once. The bound has a wide slack; the stop
-    /// takes a few ms.
+    /// (the commit timer waits 10 s and the lease renew 15 s on the clock):
+    /// the stop wakes the threads at once. The mount runs on a manual clock
+    /// that nobody moves, so only the stop can end the waits.
     #[test]
     fn a_stop_does_not_wait_for_a_thread_tick() {
         let dir = ro_fixture();
         let store = dir.path().join("store");
-        let args = StartArgs { commit_interval_secs: 30, ..Default::default() };
-        let s = start_known(&store, &args).expect("start");
-        // The threads are now in their waits.
-        // real time: fixed wait (real-latency): lets the threads reach their waits; the test checks the real time of a stop
-        std::thread::sleep(Duration::from_millis(50));
+        let args = StartArgs { commit_interval_secs: 10, ..Default::default() };
+        let manual = storage_engine::ManualClock::new();
+        let app = crate::App::builder(crate::Config::default()).known_flag("test-ro-feature").clock(manual.clone()).build().unwrap();
+        let s = start(&app, &store, &args, None).expect("start");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
-        let t = std::time::Instant::now();
-        s.stop();
-        let took = t.elapsed();
-        assert!(took < Duration::from_millis(200), "stop took {took:?}");
+        // The commit timer is in its wait for the tick at 10 s (the least
+        // deadline: the lease renew waits for 15 s).
+        let hang_guard = std::time::Instant::now() + Duration::from_secs(10);
+        while manual.next_deadline() != Some(Duration::from_secs(10)) {
+            assert!(std::time::Instant::now() < hang_guard, "the commit timer is not in its wait: {:?}", manual.next_deadline());
+            // real time: event poll: the commit timer thread reaches its wait on the clock
+            std::thread::yield_now();
+        }
+        // An advance of zero moves no time: it returns when each tracked
+        // loop of the clock (commit timer, lease renew) is in its wait.
+        manual.advance(Duration::ZERO);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            s.stop();
+            let _ = done_tx.send(());
+        });
+        // real time: fixed wait (watchdog): the real-time bound of a stop that waits for a tick
+        done_rx.recv_timeout(Duration::from_secs(10)).expect("the stop ends with no move of the clock");
+        assert_eq!(storage_engine::Clock::now(&*manual), Duration::ZERO, "the stop used no time of the clock");
     }
 
     /// Control of the tracer: the same steps on a normal store change its
