@@ -197,6 +197,25 @@ impl Index {
     }
 }
 
+#[doc(hidden)]
+impl Index {
+    pub fn held_bytes(&self) -> usize {
+        0
+    }
+
+    pub fn peak_bytes(&self) -> usize {
+        0
+    }
+
+    pub fn reset_peak(&mut self) {}
+
+    pub fn clear_cache(&self) {}
+
+    pub fn run_count(&self) -> usize {
+        self.runs.len()
+    }
+}
+
 /// Walks one run. It holds one block.
 struct Cursor {
     run: Arc<Run>,
@@ -468,5 +487,25 @@ mod tests {
         s.write(&f.name, 5, b"x").unwrap();
         let e = (0..200).find_map(|n| run.find(&entry(n, 1).0).err());
         assert_eq!(e.unwrap().kind, ErrorKind::Corrupt);
+    }
+
+    /// The bytes that the index reports cover what it holds.
+    #[test]
+    fn the_peak_holds_what_the_index_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ix = Index::new(Arc::new(TempScratch::new(dir.path())), 64);
+        for n in 0..5_000 {
+            let (id, l) = entry(n, 1);
+            ix.add(id, l).unwrap();
+        }
+        assert!(ix.run_count() >= 1);
+        assert!(ix.held_bytes() > 0);
+        assert!(ix.peak_bytes() >= ix.held_bytes());
+        ix.reset_peak();
+        assert_eq!(ix.peak_bytes(), ix.held_bytes());
+        let (id, l) = entry(4_321, 1);
+        assert_eq!(ix.find(&id).unwrap(), Some(l));
+        ix.clear_cache();
+        assert_eq!(ix.find(&id).unwrap(), Some(l));
     }
 }
