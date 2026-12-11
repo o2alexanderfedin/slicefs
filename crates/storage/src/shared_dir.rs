@@ -23,7 +23,7 @@
 //! that does no harm.
 
 use crate::error::io_err;
-use crate::local::{make_dir, new_locked, random, remove_dead};
+use crate::local::{make_dir_with, new_locked, random, remove_dead, FileSync};
 use crate::shared::{check_key, check_pack, check_value, decode};
 use crate::{
     ErrorKind, Listed, PackName, Result, SharedPacks, Space, StoreError, Values, Version, WriterId,
@@ -65,6 +65,8 @@ pub struct SharedDir {
     /// for open files of removed packs.
     uses: AtomicUsize,
     sync: fn(&File) -> io::Result<()>,
+    /// The `FileSync` of [`SharedDir::shared_with`]; `Full` for the others.
+    mode: FileSync,
 }
 
 fn missing(e: &io::Error) -> bool {
@@ -84,12 +86,20 @@ impl SharedDir {
     /// pack that one of them removes is closed for all. A broken handle (a sync
     /// failed) is not given out again: the caller gets a new one.
     pub fn shared(dir: &Path) -> Result<Arc<Self>> {
-        let made = Arc::new(Self::open(dir)?);
+        Self::shared_with(dir, FileSync::Full)
+    }
+
+    /// [`SharedDir::shared`] with the sync `sync` (`FileSync::Skip` only for a
+    /// test in a temporary folder). A handle with another sync is not given
+    /// out: the caller gets a new one, which replaces it in the map.
+    pub fn shared_with(dir: &Path, sync: FileSync) -> Result<Arc<Self>> {
+        let made = Arc::new(Self::open_with(dir, sync.all_fn(), sync)?);
         let key = fs::canonicalize(dir).map_err(io_err("open"))?;
         let mut handles = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
         let handles = handles.get_or_insert_with(HashMap::new);
         handles.retain(|_, h| h.strong_count() > 0);
-        if let Some(h) = handles.get(&key).and_then(Weak::upgrade).filter(|h| !h.broken.load(Ordering::SeqCst)) {
+        let usable = |h: &Arc<SharedDir>| !h.broken.load(Ordering::SeqCst) && h.mode == sync;
+        if let Some(h) = handles.get(&key).and_then(Weak::upgrade).filter(usable) {
             return Ok(h);
         }
         handles.insert(key, Arc::downgrade(&made));
@@ -97,8 +107,12 @@ impl SharedDir {
     }
 
     fn with_sync(dir: &Path, sync: fn(&File) -> io::Result<()>) -> Result<Self> {
+        Self::open_with(dir, sync, FileSync::Full)
+    }
+
+    fn open_with(dir: &Path, sync: fn(&File) -> io::Result<()>, mode: FileSync) -> Result<Self> {
         for d in ["pack", "name", "lease", "gc", "branch", "moved", "temp"] {
-            make_dir(&dir.join(d)).map_err(io_err("open"))?;
+            make_dir_with(&dir.join(d), sync).map_err(io_err("open"))?;
         }
         Ok(SharedDir {
             dir: dir.to_path_buf(),
@@ -107,6 +121,7 @@ impl SharedDir {
             open: Mutex::new(Vec::new()),
             uses: AtomicUsize::new(0),
             sync,
+            mode,
         })
     }
 

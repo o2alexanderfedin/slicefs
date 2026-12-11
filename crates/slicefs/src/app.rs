@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use object_core::hash::ObjectHasher;
+use storage::FileSync;
 use storage_engine::{Clock, HostIds, Store, SystemClock, Tuning};
 
-use crate::backend::{Backend, DirBackend};
+use crate::backend::{Backend, DirBackend, DirBackendWith};
 use crate::collector::{Collector, EngineCollector};
 use crate::config::Config;
 use crate::location::{self, Location};
@@ -45,6 +46,11 @@ pub trait HostPlaces {
     /// machine id of `machine_id_file` of the config when they have none
     /// ([`crate::host::host_ids_from`]).
     fn host_ids(&self, at: &Location, local: Option<&Path>) -> io::Result<HostIds>;
+    /// How the journals of the branches make their files durable (default
+    /// `FileSync::Full`).
+    fn file_sync(&self) -> FileSync {
+        FileSync::Full
+    }
 }
 
 /// The hashers that this program knows. The header check and the open take
@@ -90,6 +96,8 @@ struct Inner {
     known_flags: Vec<String>,
     /// The GC policy.
     collector: Arc<dyn Collector>,
+    /// The sync of the journals and of the directory backend.
+    file_sync: FileSync,
 }
 
 impl App {
@@ -99,7 +107,7 @@ impl App {
     }
 
     pub fn builder(config: Config) -> AppBuilder {
-        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None }
+        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full }
     }
 
     pub fn config(&self) -> &Config {
@@ -185,6 +193,10 @@ impl HostPlaces for App {
         let base = self.inner.host_ids.get_or_init(HostIds::system).clone();
         crate::host::host_ids_from(base, self.inner.config.host.machine_id_file.as_deref(), &at.path(), &self.machine_dir(at, local))
     }
+
+    fn file_sync(&self) -> FileSync {
+        self.inner.file_sync
+    }
 }
 
 impl CollectorService for App {
@@ -213,6 +225,7 @@ pub struct AppBuilder {
     hashers: Vec<&'static dyn ObjectHasher>,
     known_flags: Vec<String>,
     collector: Option<Arc<dyn Collector>>,
+    file_sync: FileSync,
 }
 
 impl AppBuilder {
@@ -266,10 +279,25 @@ impl AppBuilder {
         self
     }
 
+    /// For a test only: how the journals and the directory backend make
+    /// their files durable (default `FileSync::Full`). `FileSync::Skip` makes
+    /// no sync call, so it is only for a store in a temporary folder of a test
+    /// that does not crash the system: there a full sync on macOS costs much
+    /// and proves nothing (#490). A backend given to [`AppBuilder::backend`]
+    /// has its own sync.
+    #[doc(hidden)]
+    pub fn file_sync(mut self, sync: FileSync) -> Self {
+        self.file_sync = sync;
+        self
+    }
+
     pub fn build(self) -> io::Result<App> {
         let mut backends: Vec<Arc<dyn Backend>> = Vec::new();
         if !self.backends.iter().any(|b| b.scheme().is_empty()) {
-            backends.push(Arc::new(DirBackend));
+            backends.push(match self.file_sync {
+                FileSync::Full => Arc::new(DirBackend),
+                sync => Arc::new(DirBackendWith(sync)),
+            });
         }
         backends.extend(self.backends);
         let mut hashers = object_core::hash::hashers().to_vec();
@@ -288,6 +316,7 @@ impl AppBuilder {
                 hashers,
                 known_flags: self.known_flags,
                 collector: self.collector.unwrap_or_else(|| Arc::new(EngineCollector)),
+                file_sync: self.file_sync,
             }),
         })
     }

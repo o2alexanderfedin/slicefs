@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use storage::mem_shared::MemShared;
-use storage::{ErrorKind, Lsn, SharedDir};
+use storage::{ErrorKind, FileSync, Lsn, SharedDir};
 use storage_engine::{BranchLog, Clock, Commit, Reader, Store, Tuning, Writer};
 
 /// The text of each write after the lease was lost.
@@ -207,7 +207,13 @@ fn unlock<T>(r: std::sync::LockResult<T>) -> T {
 /// one bounded set of open pack files for the mount, its collector and its
 /// views, and a pack that one of them removes is closed for all.
 pub fn dir_store(path: &Path) -> Result<Store> {
-    let shared = SharedDir::shared(path).map_err(|e| map_err(e.into()))?;
+    dir_store_with(path, FileSync::Full)
+}
+
+/// [`dir_store`] with the sync `sync` of the [`SharedDir`] (`FileSync::Skip`
+/// only for a test in a temporary folder).
+pub fn dir_store_with(path: &Path, sync: FileSync) -> Result<Store> {
+    let shared = SharedDir::shared_with(path, sync).map_err(|e| map_err(e.into()))?;
     Ok(Store::new(shared.clone(), shared, path.join("local").join("scratch")))
 }
 

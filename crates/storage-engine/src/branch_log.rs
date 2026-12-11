@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use storage::{FileJournal, Journal, Lsn, WriterId};
+use storage::{FileJournal, FileSync, Journal, Lsn, WriterId};
 
 /// A note of the journal: its id and the writers.
 const NOTE: u8 = 0;
@@ -60,6 +60,7 @@ pub trait LogHome {
 pub struct DirHome {
     dir: PathBuf,
     ids: HostIds,
+    sync: FileSync,
 }
 
 impl DirHome {
@@ -74,7 +75,16 @@ impl DirHome {
         DirHome {
             dir: dir.to_path_buf(),
             ids,
+            sync: FileSync::Full,
         }
+    }
+
+    /// The same journals, with the sync `sync` of their files (default
+    /// `FileSync::Full`; `FileSync::Skip` only for a test in a temporary
+    /// folder).
+    pub fn with_sync(mut self, sync: FileSync) -> DirHome {
+        self.sync = sync;
+        self
     }
 
     /// The directory of the journal of `branch`. It is not made by this call.
@@ -99,14 +109,15 @@ impl LogHome for DirHome {
     }
 
     fn journal(&self, key: &str) -> Result<Arc<dyn Journal>> {
-        Ok(Arc::new(FileJournal::open(
+        Ok(Arc::new(FileJournal::open_with(
             &self.dir.join(format!("{key}.journal")),
+            self.sync,
         )?))
     }
 
     fn set_aside(&self, key: &str) -> Result<String> {
         let dir = self.dir.join(format!("{key}.journal"));
-        let to = put_aside(&self.dir, key, &dir)?;
+        let to = put_aside(&self.dir, key, &dir, self.sync)?;
         Ok(to.to_string_lossy().into_owned())
     }
 
@@ -477,12 +488,12 @@ fn alive_of(home: &dyn LogHome, file: Option<(u64, u64)>, store_id: Option<[u8; 
 }
 
 /// Gives the journal another name.
-fn put_aside(local: &Path, key: &str, dir: &Path) -> Result<PathBuf> {
+fn put_aside(local: &Path, key: &str, dir: &Path, sync: FileSync) -> Result<PathBuf> {
     for n in 1u32.. {
         let to = local.join(format!("{key}.aside-{n}"));
         if !to.exists() {
             fs::rename(dir, &to)?;
-            File::open(local)?.sync_all()?;
+            sync.all(&File::open(local)?)?;
             return Ok(to);
         }
     }

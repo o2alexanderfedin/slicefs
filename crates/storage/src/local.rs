@@ -41,8 +41,54 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// How a store makes its files and directories durable.
+///
+/// `Full` is the default and the only value of a program: on macOS a sync is
+/// `F_FULLFSYNC`, which writes the cache of the disk too. `Skip` makes no sync
+/// call: after a power loss or a crash of the system the data can be lost. It
+/// is for a test whose store is in a temporary folder and whose process does
+/// not crash the system (the in-process crash suite, #490): there a full sync
+/// costs about 20-35 ms on macOS and proves nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileSync {
+    #[default]
+    Full,
+    Skip,
+}
+
+impl FileSync {
+    /// Syncs the data and the metadata of `f` (a file or a directory).
+    pub fn all(self, f: &File) -> io::Result<()> {
+        match self {
+            FileSync::Full => f.sync_all(),
+            FileSync::Skip => Ok(()),
+        }
+    }
+
+    /// Syncs the data of `f`.
+    pub fn data(self, f: &File) -> io::Result<()> {
+        match self {
+            FileSync::Full => f.sync_data(),
+            FileSync::Skip => Ok(()),
+        }
+    }
+
+    /// [`FileSync::all`] as a function.
+    pub(crate) fn all_fn(self) -> fn(&File) -> io::Result<()> {
+        match self {
+            FileSync::Full => File::sync_all,
+            FileSync::Skip => |_| Ok(()),
+        }
+    }
+}
+
 /// Makes a directory and those above it, and syncs the new names.
 pub(crate) fn make_dir(path: &Path) -> io::Result<()> {
+    make_dir_with(path, File::sync_all)
+}
+
+/// [`make_dir`] with the sync `sync`.
+pub(crate) fn make_dir_with(path: &Path, sync: fn(&File) -> io::Result<()>) -> io::Result<()> {
     if path.is_dir() {
         return Ok(());
     }
@@ -50,12 +96,12 @@ pub(crate) fn make_dir(path: &Path) -> io::Result<()> {
         Some(p) if p != Path::new("") => p,
         _ => Path::new("."),
     };
-    make_dir(above)?;
+    make_dir_with(above, sync)?;
     match fs::create_dir(path) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
         r => r?,
     }
-    File::open(above)?.sync_all()
+    sync(&File::open(above)?)
 }
 
 /// A new file that others see as one of a live process.

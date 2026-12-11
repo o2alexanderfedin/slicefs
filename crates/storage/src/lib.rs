@@ -27,7 +27,7 @@ mod shared_dir;
 
 pub use error::{ErrorKind, Result, StoreError};
 pub use journal::{try_lock_brief, FileJournal};
-pub use local::{LocalPacks, LocalRoots};
+pub use local::{FileSync, LocalPacks, LocalRoots};
 pub use retire::RetireList;
 pub use scratch::TempScratch;
 pub use shared::{

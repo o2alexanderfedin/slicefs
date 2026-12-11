@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use slicefs::{Backend, DirBackend, Location, Parts};
+use slicefs::{Backend, DirBackend, FileSync, Location, Parts};
 use storage::{ErrorKind, Listed, PackName, SharedPacks, Space, StoreError, Values, Version};
 use storage_engine::{Clock, ManualClock};
 
@@ -251,7 +251,8 @@ impl Backend for FaultBackend {
     }
 
     fn connect(&self, at: &Location, home: &Path) -> io::Result<Parts> {
-        let inner = DirBackend.connect(at, home)?;
+        // No sync, as the `App` of a round (`hosts::app`).
+        let inner = DirBackend.connect_with(at, home, FileSync::Skip)?;
         Ok(Parts {
             packs: Arc::new(FaultPacks { inner: inner.packs, fault: Arc::clone(&self.fault) }),
             values: Arc::new(FaultValues { inner: inner.values, fault: Arc::clone(&self.fault) }),
