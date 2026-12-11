@@ -1,10 +1,21 @@
 name: Release macOS
 
-# Interface file of release.yml (plan 50-01); plan 50-03 fills it.
-# It is called by the job macos of release.yml with the three inputs of the plan job.
-# Contract of the artifacts it must upload: pkg-macos-universal
-# Until plan 50-03 fills it, the job not-built stops a release run (fail closed)
-# and passes in a pull request or a dry run. No job here may have a write permission.
+# The macOS leg of release.yml (plan 50-03; REL-01 #179, REL-02 #190, REL-03 #183).
+# - build: slicefs is built natively on an arm64 and on an x86_64 runner with the
+#   release features (scripts/release/features.txt); macos-check.sh checks each
+#   thin binary (slice, @rpath/libfuse-t.dylib, one LC_RPATH /usr/local/lib).
+# - universal: lipo joins the two thin binaries into one; macos-check.sh checks it;
+#   it is packed with the assets of the job assets of release.yml and the archive
+#   is checked. Artifact: pkg-macos-universal.
+# - test: the binary of that archive runs (version, --help, S3 code) on an arm64
+#   and on an x86_64 runner. A failure here fails the caller job macos, so the
+#   archive cannot go into a release.
+# - mount-smoke: an FSKit mount of the binary of that archive on macos-26. It is
+#   reported, not a gate: FUSE-T on hosted runners is not reliable. Its result is
+#   in the job summary; a failure or a time-out does not fail the caller job.
+# The binary is not signed (signing, #191, is for a later release). It loads
+# FUSE-T from /usr/local/lib at start, so each runner that runs it installs FUSE-T.
+# No job here may have a write permission.
 on:
   workflow_call:
     inputs:
@@ -25,13 +36,236 @@ permissions:
   contents: read
 
 jobs:
-  not-built:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  build:
+    name: build-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            runner: macos-latest
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            runner: macos-15-intel
     env:
-      RELEASE: ${{ inputs.release }}
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
     steps:
-      - name: Stop a release run until this file is filled
+      - uses: actions/checkout@v4
+
+      # The build finds FUSE-T through .pkgconfig/fuse.pc (.cargo/config.toml).
+      - name: Install pkg-config and FUSE-T
         run: |
-          echo "release-macos.yml: the jobs of plan 50-03 are not in this tree yet"
-          [ "$RELEASE" != true ] || exit 1
+          brew install pkg-config
+          brew install --cask macos-fuse-t/cask/fuse-t
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build
+        run: |
+          bin=$(bash scripts/release/build.sh "$TARGET")
+          echo "BIN=$bin" >> "$GITHUB_ENV"
+          ls -l "$bin"
+          file "$bin"
+
+      - name: Check the thin binary
+        run: bash scripts/release/macos-check.sh thin "$BIN" "$ARCH"
+
+      - name: Keep the thin binary for the universal job
+        run: |
+          mkdir -p thin
+          cp "$BIN" thin/slicefs
+
+      # An internal name, not pkg-*: only the universal archive goes into a release.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-macos-${{ matrix.arch }}
+          path: thin
+          if-no-files-found: error
+
+  universal:
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-macos-arm64
+          path: thin/arm64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-macos-x86_64
+          path: thin/x86_64
+
+      - name: Join the two slices
+        run: |
+          mkdir -p universal
+          lipo -create -output universal/slicefs thin/arm64/slicefs thin/x86_64/slicefs
+          chmod 0755 universal/slicefs
+          lipo -info universal/slicefs
+          file universal/slicefs
+
+      - name: Check the universal binary
+        run: bash scripts/release/macos-check.sh universal universal/slicefs
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: assets
+          path: assets
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          archive=$(bash scripts/release/package.sh "$VERSION" macos-universal universal/slicefs assets dist)
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+
+      - name: Check the archive layout
+        run: bash scripts/release/check-archive.sh "$ARCHIVE" macos-universal "$VERSION"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-macos-universal
+          path: dist
+          if-no-files-found: error
+
+  # The shipped file: the binary from the archive, on each architecture.
+  test:
+    name: test-${{ matrix.arch }}
+    needs: universal
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-latest
+          - arch: x86_64
+            runner: macos-15-intel
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # dyld must find @rpath/libfuse-t.dylib even for --version.
+      - name: Install FUSE-T
+        run: brew install --cask macos-fuse-t/cask/fuse-t
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-macos-universal
+          path: pkg
+
+      - name: Extract the archive
+        run: |
+          mkdir -p x
+          tar -xzf "pkg/slicefs-$VERSION-macos-universal.tar.gz" -C x
+          echo "BIN=$PWD/x/slicefs-$VERSION-macos-universal/slicefs" >> "$GITHUB_ENV"
+
+      - name: The runner has the architecture of the row
+        run: |
+          echo "uname -m: $(uname -m)"
+          [ "$(uname -m)" = "$ARCH" ]
+
+      - name: Check the shipped binary
+        run: bash scripts/release/check-binary.sh "$BIN" "$VERSION"
+
+  # Reported, not a gate. The job-level continue-on-error keeps a failed or
+  # timed-out job from failing the caller job macos. Each step after the checkout
+  # also continues on error and has its own time limit (sum 31 min, below the
+  # job limit), so the summary step always runs.
+  mount-smoke:
+    needs: universal
+    runs-on: macos-26
+    timeout-minutes: 40
+    continue-on-error: true
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: cask
+        name: Install FUSE-T
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          brew install --cask macos-fuse-t/cask/fuse-t
+          sw_vers
+
+      - id: fskit
+        name: Enable the FUSE-T FSKit extension
+        continue-on-error: true
+        timeout-minutes: 4
+        run: scripts/macos-mount-test/enable-fskit.sh
+
+      - id: download
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-macos-universal
+          path: pkg
+
+      - id: extract
+        name: Extract the archive
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          mkdir -p x
+          tar -xzf "pkg/slicefs-$VERSION-macos-universal.tar.gz" -C x
+          echo "BIN=$PWD/x/slicefs-$VERSION-macos-universal/slicefs" >> "$GITHUB_ENV"
+
+      # 64 MiB: copy, renames, cmp, unmount, remount, cmp.
+      - id: copy
+        name: Mount, copy and remount the shipped binary (FSKit)
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          WORK: ${{ runner.temp }}/work
+          SIZE: "67108864"
+          STEP_TIMEOUT: "600"
+        run: |
+          set -o pipefail
+          SLICEFS="$BIN" scripts/macos-mount-test/large-copy.sh fskit 2>&1 | tee "$RUNNER_TEMP/large-copy.log"
+
+      - name: Report the result
+        if: always()
+        timeout-minutes: 2
+        env:
+          CASK: ${{ steps.cask.outcome }}
+          FSKIT: ${{ steps.fskit.outcome }}
+          DOWNLOAD: ${{ steps.download.outcome }}
+          EXTRACT: ${{ steps.extract.outcome }}
+          COPY: ${{ steps.copy.outcome }}
+        run: |
+          result=$(grep '^RESULT' "$RUNNER_TEMP/large-copy.log" 2>/dev/null | tail -n 1 || true)
+          {
+            echo "## macOS mount smoke (reported, not a gate)"
+            echo
+            echo "| Step | Outcome |"
+            echo "|---|---|"
+            echo "| install FUSE-T | $CASK |"
+            echo "| enable FSKit | $FSKIT |"
+            echo "| download the archive | $DOWNLOAD |"
+            echo "| extract the archive | $EXTRACT |"
+            echo "| mount, copy, remount | $COPY |"
+            echo
+            echo "Result line: ${result:-none}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for o in "$CASK" "$FSKIT" "$DOWNLOAD" "$EXTRACT" "$COPY"; do
+            if [ "$o" != success ]; then
+              echo "::warning::macOS mount smoke failed (not a gate): install=$CASK fskit=$FSKIT download=$DOWNLOAD extract=$EXTRACT copy=$COPY"
+              break
+            fi
+          done
