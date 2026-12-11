@@ -128,6 +128,7 @@ mod tests {
     fn the_watcher_ends_at_once_on_stop() {
         let stop = StopSignal::new();
         let h = spawn_unmount_watcher(Path::new("/"), String::new(), Arc::clone(&stop));
+        // real time: fixed wait (real-latency): lets the watcher reach its wait; the test checks the real time of a stop
         std::thread::sleep(Duration::from_millis(50));
         let t = std::time::Instant::now();
         stop.stop();

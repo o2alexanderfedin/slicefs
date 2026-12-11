@@ -540,8 +540,10 @@ mod tests {
         let server = crate::ctl::prepare(&app, dir.path()).unwrap();
         assert!(!wait_store_free(&app, dir.path(), Duration::from_millis(300)), "held: not free after the limit");
         let h = std::thread::spawn(move || {
+            // real time: fixed wait (other-process): frees the lock of another holder after the wait began (flock waits are real time)
             std::thread::sleep(Duration::from_millis(200));
             drop(server);
+            // real time: fixed wait (other-process): frees the lock of another holder after the wait began (flock waits are real time)
             std::thread::sleep(Duration::from_millis(200));
             drop(reader);
         });
