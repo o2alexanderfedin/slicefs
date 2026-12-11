@@ -17,8 +17,9 @@ SliceFS looks in this order. It uses the first id that it finds.
 1. The system. On Linux it is `/etc/machine-id` (or else `/var/lib/dbus/machine-id`). On macOS it is the platform UUID (a unique id of the hardware).
 2. The file that `--machine-id-file PATH` names.
 3. The file that the variable `SLICEFS_MACHINE_ID_FILE` names.
+4. The file that the key `machine_id_file` of the configuration file names (see [config.md](config.md)).
 
-The option wins over the variable. The system id wins over both. Many containers have no system machine id. For such a container, a takeover after a restart does not work until you set a file. A takeover after `kill -9` needs no id.
+The option wins over the variable, and the variable wins over the key. The system id wins over all of them. SliceFS checks the file also when the system id wins. A bad file stops the command in both cases. Many containers have no system machine id. For such a container, a takeover after a restart does not work until you set a file. A takeover after `kill -9` needs no id.
 
 ## The file
 
