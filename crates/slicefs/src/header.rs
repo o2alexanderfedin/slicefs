@@ -1322,16 +1322,20 @@ mod tests {
 
     /// A copy of the handle of the store lock, as a child process that
     /// another thread starts holds until its exec ends, does not keep the
-    /// lock after the drop: the next take works at once.
+    /// lock after the drop: the next take works at once. One `try_lock` on a
+    /// new handle of the lock file proves it with no retry loop: a lock that
+    /// the copy kept gives `WouldBlock`.
     #[test]
     fn a_copy_of_the_handle_does_not_keep_the_store_lock() {
         let d = tempfile::TempDir::new().unwrap();
         let lock = try_store_lock(&test_app(), d.path(), false).unwrap().unwrap();
         let copy = lock._dir.as_ref().unwrap().0.try_clone().unwrap();
         drop(lock);
-        let t = std::time::Instant::now();
+        let probe = lock_file(&test_app(), d.path()).unwrap();
+        probe.try_lock().expect("one try: the lock is free after the drop, while the copy lives");
+        probe.unlock().unwrap();
+        drop(probe);
         try_store_lock(&test_app(), d.path(), false).unwrap().expect("the lock is free after the drop");
-        assert!(t.elapsed() < std::time::Duration::from_millis(100), "no retry: {:?}", t.elapsed());
         drop(copy);
     }
 
