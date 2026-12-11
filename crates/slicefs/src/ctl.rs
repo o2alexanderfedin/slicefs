@@ -942,12 +942,16 @@ mod tests {
     fn a_copy_of_the_handle_does_not_keep_the_server_lock() {
         let tmp = tempfile::TempDir::new().unwrap();
         let prepared = prepare(&app(), tmp.path()).unwrap();
+        let path = prepared.dir.join(SERVER_LOCK);
         let copy = prepared.lock.as_ref().unwrap().0.try_clone().unwrap();
         drop(prepared);
+        // One try on a new open: the lock is free at once, with no retry.
+        let probe = File::open(&path).unwrap();
+        probe.try_lock().expect("the server lock is free at once after the drop");
+        probe.unlock().unwrap();
+        drop(probe);
         assert!(!server_live(&app(), tmp.path()), "no server after the drop");
-        let t = Instant::now();
         prepare(&app(), tmp.path()).expect("the lock is free");
-        assert!(t.elapsed() < Duration::from_millis(100), "no retry: {:?}", t.elapsed());
         drop(copy);
     }
 

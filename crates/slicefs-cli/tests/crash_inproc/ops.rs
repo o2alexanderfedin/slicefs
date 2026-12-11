@@ -2,7 +2,7 @@
 //! system, as a FUSE request would make them (no mount).
 
 use slicefs_cli::filesystem::SliceFsFilesystem;
-use slicefs_cli::handlers::{self as h, CreateResult, EmptyResult, EntryResult, OpenResult, WriteResult};
+use slicefs_cli::handlers::{self as h, AttrResult, CreateResult, EmptyResult, EntryResult, OpenResult, WriteResult};
 
 use crate::content::fill;
 use crate::model::{parent, Op};
@@ -39,8 +39,23 @@ fn open(fs: &SliceFsFilesystem, ino: u64, flags: i32) -> Result<u64, i32> {
     }
 }
 
-/// Run `op` on `fs`. `Err` is the errno of the first call that failed. Only
-/// the kinds of operation that the rounds use now are here.
+/// Write `len` bytes of `tag` at `off` of `path` on a handle opened with
+/// `flags`, then release the handle.
+fn write(fs: &SliceFsFilesystem, path: &str, off: u64, len: u64, tag: u64, flags: i32) -> Result<(), i32> {
+    let ino = ino_of(fs, path)?;
+    let fh = open(fs, ino, flags)?;
+    let mut buf = vec![0u8; len as usize];
+    fill(tag, off, &mut buf);
+    let wrote = match h::handle_write_flags(fs, fh, off, &buf, flags & libc::O_APPEND) {
+        WriteResult::Ok(n) if u64::from(n) == len => Ok(()),
+        WriteResult::Ok(_) => Err(libc::EIO),
+        WriteResult::Error(e) => Err(e),
+    };
+    let released = empty(h::handle_release(fs, ino, fh));
+    wrote.and(released)
+}
+
+/// Run `op` on `fs`. `Err` is the errno of the first call that failed.
 pub fn exec_fs(fs: &SliceFsFilesystem, op: &Op) -> Result<(), i32> {
     match op {
         Op::Mkdir(p) => {
@@ -57,18 +72,26 @@ pub fn exec_fs(fs: &SliceFsFilesystem, op: &Op) -> Result<(), i32> {
                 CreateResult::Error(e) => Err(e),
             }
         }
-        Op::Write { path, off, len, tag } => {
-            let ino = ino_of(fs, path)?;
-            let fh = open(fs, ino, libc::O_WRONLY)?;
-            let mut buf = vec![0u8; *len as usize];
-            fill(*tag, *off, &mut buf);
-            let wrote = match h::handle_write(fs, fh, *off, &buf) {
-                WriteResult::Ok(n) if n as u64 == *len => Ok(()),
-                WriteResult::Ok(_) => Err(libc::EIO),
-                WriteResult::Error(e) => Err(e),
-            };
-            let released = empty(h::handle_release(fs, ino, fh));
-            wrote.and(released)
+        Op::Write { path, off, len, tag } => write(fs, path, *off, *len, *tag, libc::O_WRONLY),
+        // An append goes to the end of the file; the model has that end in `off`.
+        Op::Append { path, off, len, tag } => write(fs, path, *off, *len, *tag, libc::O_WRONLY | libc::O_APPEND),
+        Op::Truncate { path, size } => match h::handle_setattr(fs, ino_of(fs, path)?, None, None, None, Some(*size), None, None, None) {
+            AttrResult::Ok(_) => Ok(()),
+            AttrResult::Error(e) => Err(e),
+        },
+        // A rename onto a file that exists replaces it (flags 0).
+        Op::Rename { from, to } => {
+            let (dir, name) = parent_of(fs, from)?;
+            let (new_dir, new_name) = parent_of(fs, to)?;
+            empty(h::handle_rename(fs, dir, name, new_dir, new_name, 0))
+        }
+        Op::Unlink(p) => {
+            let (dir, name) = parent_of(fs, p)?;
+            empty(h::handle_unlink(fs, dir, name))
+        }
+        Op::Rmdir(p) => {
+            let (dir, name) = parent_of(fs, p)?;
+            empty(h::handle_rmdir(fs, dir, name))
         }
         Op::Fsync(p) => {
             let ino = ino_of(fs, p)?;
@@ -77,6 +100,8 @@ pub fn exec_fs(fs: &SliceFsFilesystem, op: &Op) -> Result<(), i32> {
             let released = empty(h::handle_release(fs, ino, fh));
             synced.and(released)
         }
-        other => panic!("exec_fs: the operation {} is not in this suite yet", other.text()),
+        // The sync of a folder makes the whole write log durable: the path
+        // ("." is the root) does not change the call.
+        Op::Fsyncdir(_) => empty(h::handle_fsyncdir(fs)),
     }
 }
