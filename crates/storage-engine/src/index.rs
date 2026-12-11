@@ -2,12 +2,22 @@
 //! becomes a sorted run in a scratch file. The index is made again from the
 //! pack tables at each open, so nothing of it must survive.
 //!
-//! A run in a file has blocks of [`BLOCK`] entries, then a side region with
-//! a static tree of fence pages: level 1 holds the first id of each block,
-//! level L+1 the first id of each page of level L. A lookup reads the pages
-//! of the tree through a page cache with a byte budget, which each index
-//! owns. RAM for a run in a file: 10 bits per id (a bloom filter) and a few
-//! numbers.
+//! A run in a file has three regions, and all their offsets come from the
+//! most entries that the run can get:
+//!
+//! - The data: blocks of [`BLOCK`] entries, block `b` at `b * FULL`.
+//! - The filter: `parts(most)` pages of a bloom filter, from the side base
+//!   `blocks(most) * FULL`. The part of an id is a range of its first digest
+//!   bytes, and its 7 bits are in that part.
+//! - The fences: a static tree of pages after the filter. Level 1 holds the
+//!   first id of each block, level L+1 the first id of each page of level L.
+//!
+//! A lookup reads the filter part of the id; when the part says "maybe", it
+//! goes down the tree and reads the block. It reads the filter parts and the
+//! fence pages through a page cache with a byte budget, which each index
+//! owns. So the RAM of an index is its map in RAM, its cache budget, and a
+//! few numbers for each run in a file. The bound is for each index, not for
+//! the process.
 
 use crate::pack::{ID, Loc, corrupt, id_at, short_hash, u32_at, u64_at};
 use object_core::ObjectId;
@@ -29,8 +39,11 @@ const WRITE: usize = 256 << 10;
 const PAGE: usize = 4096;
 /// The ids of a fence page.
 const FAN: usize = (PAGE - HASH) / ID;
+/// The bits of the filter for each id that a run can get.
 const BITS: u64 = 10;
-const PROBES: usize = 7;
+const PROBES: u64 = 7;
+/// The bits of a filter part: the bytes of a page before its hash.
+const PART_BITS: u64 = ((PAGE - HASH) * 8) as u64;
 
 /// The RAM margin of #227 (an owner value; Phase 47 research flag): the
 /// structural peak of the index at 10 times the ids is at most this times
@@ -89,11 +102,52 @@ fn depth(blocks: u64) -> usize {
     (1..).find(|&d| units(blocks, d) <= 1).expect("a level")
 }
 
+/// The offset of the side region of a run of at most `most` entries: the
+/// first filter part. It comes after the blocks.
+fn side_base(most: u64) -> u64 {
+    blocks(most) * FULL as u64
+}
+
+/// The filter parts of a run of at most `most` entries.
+fn parts(most: u64) -> u64 {
+    (most * BITS).div_ceil(PART_BITS).max(1)
+}
+
+/// The filter part of an id: a range of its first 8 digest bytes, read as a
+/// big-endian number. The ids of a run come in order, so for ids of one tag
+/// the part never goes down.
+fn part_of(id: &ObjectId, parts: u64) -> u64 {
+    let prefix = u64::from_be_bytes(id.0[1..9].try_into().expect("8 bytes"));
+    ((u128::from(prefix) * u128::from(parts)) >> 64) as u64
+}
+
+/// The bits of an id in its filter part: the byte and the mask. Double
+/// hashing on other bytes than those of the part. An id is a hash, so its
+/// own bytes are random.
+fn probes(id: &ObjectId) -> impl Iterator<Item = (usize, u8)> + use<> {
+    let (a, b) = (u64_at(&id.0, 9), u64_at(&id.0, 17) | 1);
+    (0..PROBES).map(move |i| {
+        let bit = a.wrapping_add(b.wrapping_mul(i)) % PART_BITS;
+        ((bit / 8) as usize, 1 << (bit % 8))
+    })
+}
+
+/// Reads a page of a run file and checks its hash.
+fn read_page(scratch: &dyn Scratch, name: &str, off: u64, op: &'static str) -> Result<Vec<u8>> {
+    let mut buf = vec![0; PAGE];
+    scratch.read(name, off, &mut buf)?;
+    let (data, hash) = buf.split_at(PAGE - HASH);
+    if short_hash(data) != *hash {
+        return Err(corrupt(op));
+    }
+    Ok(buf)
+}
+
 /// The offset of the first page of each level, from level 1 up, for a run of
-/// at most `most` entries. The levels come after the blocks.
+/// at most `most` entries. The levels come after the filter parts.
 fn level_bases(most: u64) -> Vec<u64> {
     let b = blocks(most);
-    let mut at = b * FULL as u64;
+    let mut at = side_base(most) + parts(most) * PAGE as u64;
     (1..=depth(b))
         .map(|l| {
             let base = at;
@@ -194,34 +248,6 @@ impl PageCache {
     }
 }
 
-struct Bloom(Vec<u64>);
-
-impl Bloom {
-    fn new(ids: u64) -> Self {
-        Bloom(vec![0; (ids * BITS).div_ceil(64).max(1) as usize])
-    }
-
-    /// The bits of an id. An id is a hash, so its own bytes are random.
-    fn bits(&self, id: &ObjectId) -> impl Iterator<Item = (usize, u64)> + use<> {
-        let n = self.0.len() as u64 * 64;
-        let (a, b) = (u64_at(&id.0, 1), u64_at(&id.0, 9) | 1);
-        (0..PROBES as u64).map(move |i| {
-            let bit = a.wrapping_add(b.wrapping_mul(i)) % n;
-            ((bit / 64) as usize, 1 << (bit % 64))
-        })
-    }
-
-    fn add(&mut self, id: &ObjectId) {
-        for (w, bit) in self.bits(id) {
-            self.0[w] |= bit;
-        }
-    }
-
-    fn may_have(&self, id: &ObjectId) -> bool {
-        self.bits(id).all(|(w, bit)| self.0[w] & bit != 0)
-    }
-}
-
 /// A sorted run in a scratch file, which is removed with it.
 pub struct FileRun {
     scratch: Arc<dyn Scratch>,
@@ -233,7 +259,10 @@ pub struct FileRun {
     bases: Vec<u64>,
     /// The levels of fences: the root is the one page of the top level.
     depth: usize,
-    bloom: Bloom,
+    /// The offset of the first filter part.
+    side: u64,
+    /// The filter parts.
+    parts: u64,
     cache: Arc<PageCache>,
 }
 
@@ -247,23 +276,27 @@ impl Drop for FileRun {
 }
 
 impl FileRun {
-    /// The bytes of the filter and of the level offsets.
+    /// The bytes of the level offsets: a few numbers.
     fn held_bytes(&self) -> usize {
-        self.bloom.0.capacity() * 8 + self.bases.capacity() * 8
+        self.bases.capacity() * 8
     }
 
-    /// Page `p` of fence level `l`, from the cache or from the file.
+    /// The page at an offset of the side region, from the cache or from the
+    /// file.
+    fn cached(&self, off: u64, op: &'static str) -> Result<Arc<[u8]>> {
+        self.cache.get((self.id, off), || read_page(&*self.scratch, &self.name, off, op).map(Into::into))
+    }
+
+    /// Page `p` of fence level `l`.
     fn page(&self, l: usize, p: u64) -> Result<Arc<[u8]>> {
-        let off = self.bases[l - 1] + p * PAGE as u64;
-        self.cache.get((self.id, off), || {
-            let mut buf = vec![0; PAGE];
-            self.scratch.read(&self.name, off, &mut buf)?;
-            let (data, hash) = buf.split_at(PAGE - HASH);
-            if short_hash(data) != *hash {
-                return Err(corrupt("index.fence"));
-            }
-            Ok(buf.into())
-        })
+        self.cached(self.bases[l - 1] + p * PAGE as u64, "index.fence")
+    }
+
+    /// False when the run does not have the id: its filter part says so.
+    fn may_have(&self, id: &ObjectId) -> Result<bool> {
+        let off = self.side + part_of(id, self.parts) * PAGE as u64;
+        let part = self.cached(off, "index.filter")?;
+        Ok(probes(id).all(|(byte, mask)| part[byte] & mask != 0))
     }
 
     fn block(&self, b: usize) -> Result<Vec<(ObjectId, Loc)>> {
@@ -293,7 +326,7 @@ impl FileRun {
 
     /// The block that can have the id: down the tree from the root.
     fn block_of(&self, id: &ObjectId) -> Result<Option<usize>> {
-        if !self.bloom.may_have(id) {
+        if !self.may_have(id)? {
             return Ok(None);
         }
         let b = blocks(self.count);
@@ -320,6 +353,11 @@ impl FileRun {
 
     fn bases(&self) -> &[u64] {
         &self.bases
+    }
+
+    /// The offset of the filter part of an id.
+    fn part_at(&self, id: &ObjectId) -> u64 {
+        self.side + part_of(id, self.parts) * PAGE as u64
     }
 }
 
@@ -377,7 +415,7 @@ pub fn find(runs: &[Arc<Run>], id: &ObjectId) -> Result<Option<Loc>> {
 pub struct Index {
     scratch: Arc<dyn Scratch>,
     in_ram: usize,
-    /// The fence pages of the runs.
+    /// The filter parts and the fence pages of the runs.
     cache: Arc<PageCache>,
     mem: BTreeMap<ObjectId, Loc>,
     runs: Runs,
@@ -427,7 +465,7 @@ impl Index {
 #[cfg_attr(not(feature = "index-internals"), allow(dead_code, reason = "used by index-bench and the tests through the feature"))]
 impl Index {
     /// The pages of the cache, the map entries, and for each run its fixed
-    /// bytes and its filter.
+    /// bytes and its level offsets.
     pub fn held_bytes(&self) -> usize {
         self.cache.bytes() + self.mem.len() * MEM_ENTRY + runs_bytes(&self.runs)
     }
@@ -449,6 +487,15 @@ impl Index {
 
     pub fn run_count(&self) -> usize {
         self.runs.len()
+    }
+
+    /// The most levels of fences of a run in a file; 0 when there is none.
+    pub fn max_depth(&self) -> usize {
+        let depth = |r: &Arc<Run>| match &**r {
+            Run::File(f) => f.depth,
+            Run::Mem(_) => 0,
+        };
+        self.runs.iter().map(depth).max().unwrap_or(0)
     }
 }
 
@@ -539,8 +586,9 @@ impl Merge {
     }
 }
 
-/// Makes a run in a file of entries that come in order. The fence tree is
-/// written while the entries come: the builder holds one page of each level.
+/// Makes a run in a file of entries that come in order. The filter and the
+/// fence tree are written while the entries come: the builder holds one
+/// filter part and one page of each level of fences.
 pub struct Builder {
     scratch: Arc<dyn Scratch>,
     cache: Arc<PageCache>,
@@ -554,6 +602,12 @@ pub struct Builder {
     open: Vec<Vec<u8>>,
     /// The pages written at each level.
     pages: Vec<u64>,
+    /// The bits of the open filter part.
+    part: Vec<u8>,
+    /// The number of the open filter part.
+    part_no: u64,
+    /// The filter parts before this one are in the file.
+    parts_done: u64,
     /// How many entries can come at the most.
     most: u64,
 }
@@ -569,15 +623,18 @@ impl Builder {
             block_at: 0,
             open: Vec::new(),
             pages: Vec::new(),
+            part: Vec::new(),
+            part_no: 0,
+            parts_done: 0,
             most,
         }
     }
 
-    /// The bytes that the builder holds: its buffer, its open pages, and the
-    /// filter of its run.
+    /// The bytes that the builder holds: its buffer, its open pages, its
+    /// filter part, and the numbers of its run.
     fn held_bytes(&self) -> usize {
         let open: usize = self.open.iter().map(Vec::capacity).sum();
-        self.buf.capacity() + open + self.file.as_ref().map_or(0, FileRun::held_bytes)
+        self.buf.capacity() + open + self.part.capacity() + self.file.as_ref().map_or(0, FileRun::held_bytes)
     }
 
     pub fn add(&mut self, id: ObjectId, l: Loc) -> Result<()> {
@@ -590,14 +647,16 @@ impl Builder {
                 count: 0,
                 bases: level_bases(self.most),
                 depth: 0,
-                bloom: Bloom::new(self.most),
+                side: side_base(self.most),
+                parts: parts(self.most),
                 cache: self.cache.clone(),
             });
+            self.part = vec![0; PAGE - HASH];
         }
+        self.filter(&id)?;
         let f = self.file.as_mut().expect("a file");
         let new_block = f.count.is_multiple_of(BLOCK as u64);
         f.count += 1;
-        f.bloom.add(&id);
         let full = f.count.is_multiple_of(BLOCK as u64);
         if new_block {
             self.fence(0, &id.0)?;
@@ -615,6 +674,62 @@ impl Builder {
                 self.write()?;
             }
         }
+        Ok(())
+    }
+
+    /// Sets the bits of an id in its filter part. When the id is in another
+    /// part than the open one, the open part goes to the file first.
+    fn filter(&mut self, id: &ObjectId) -> Result<()> {
+        let f = self.file.as_ref().expect("a file");
+        let (side, p) = (f.side, part_of(id, f.parts));
+        if p != self.part_no {
+            self.write_part()?;
+            self.empty_parts(p)?;
+            if p < self.parts_done {
+                // The part went down: the ids have another tag now. The part
+                // is in the file; its bits stay.
+                let f = self.file.as_ref().expect("a file");
+                let mut page = read_page(&*self.scratch, &f.name, side + p * PAGE as u64, "index.filter")?;
+                page.truncate(PAGE - HASH);
+                self.part = page;
+            }
+            self.part_no = p;
+        }
+        for (byte, mask) in probes(id) {
+            self.part[byte] |= mask;
+        }
+        Ok(())
+    }
+
+    /// Writes the open filter part with its hash, and empties the buffer.
+    fn write_part(&mut self) -> Result<()> {
+        let f = self.file.as_ref().expect("a file");
+        let mut page = std::mem::take(&mut self.part);
+        let hash = short_hash(&page);
+        page.extend_from_slice(&hash);
+        self.scratch.write(&f.name, f.side + self.part_no * PAGE as u64, &page)?;
+        page.truncate(PAGE - HASH);
+        page.fill(0);
+        self.part = page;
+        self.parts_done = self.parts_done.max(self.part_no + 1);
+        Ok(())
+    }
+
+    /// Writes empty filter parts from the first part that is not in the file
+    /// up to part `end`. A lookup must never read a part that is not written:
+    /// past the end of the file, a read fails.
+    fn empty_parts(&mut self, end: u64) -> Result<()> {
+        if self.parts_done >= end {
+            return Ok(());
+        }
+        let f = self.file.as_ref().expect("a file");
+        let mut empty = vec![0; PAGE - HASH];
+        let hash = short_hash(&empty);
+        empty.extend_from_slice(&hash);
+        for p in self.parts_done..end {
+            self.scratch.write(&f.name, f.side + p * PAGE as u64, &empty)?;
+        }
+        self.parts_done = end;
         Ok(())
     }
 
@@ -674,6 +789,10 @@ impl Builder {
         if !self.buf.is_empty() {
             self.write()?;
         }
+        // The open filter part, and every part after it.
+        self.write_part()?;
+        let parts = self.file.as_ref().map_or(0, |f| f.parts);
+        self.empty_parts(parts)?;
         // The open pages up to the root; a full page is written already.
         let depth = depth(blocks(count));
         for l in 0..depth {
@@ -876,8 +995,8 @@ mod tests {
         }
     }
 
-    /// A warm hit reads the block only; a cold hit also reads the fence
-    /// pages, one for each level.
+    /// A warm hit reads the block only; a cold hit also reads the filter part
+    /// and the fence pages, one for each level.
     #[test]
     fn a_warm_hit_reads_one_block() {
         let dir = tempfile::tempdir().unwrap();
@@ -898,7 +1017,7 @@ mod tests {
         ix.clear_cache();
         let before = s.reads.load(Ordering::Relaxed);
         assert!(ix.find(&ids[0]).unwrap().is_some());
-        assert_eq!(s.reads.load(Ordering::Relaxed) - before, 3);
+        assert_eq!(s.reads.load(Ordering::Relaxed) - before, 4);
     }
 
     #[test]
@@ -938,5 +1057,87 @@ mod tests {
         for n in [0, 9_999, 19_999] {
             assert_eq!(ix.find(&entry(n, 1).0).unwrap_err().kind, ErrorKind::Corrupt);
         }
+    }
+
+    #[test]
+    fn a_damaged_filter_part_is_corrupt() {
+        let first = entry(0, 1).0;
+        let (_dir, ix) = damaged(|s, f| {
+            // A byte with other bits: the damage cannot write what is there.
+            let at = f.part_at(&first) + 5;
+            let mut byte = [0];
+            s.read(&f.name, at, &mut byte).unwrap();
+            s.write(&f.name, at, &[!byte[0]]).unwrap();
+        });
+        assert_eq!(ix.find(&first).unwrap_err().kind, ErrorKind::Corrupt);
+    }
+
+    /// Two runs with the same ids merge into a run with `count < most`. Its
+    /// ids are all in the middle filter part, so no id writes the first part
+    /// or the last part: the builder must write them as empty parts.
+    #[test]
+    fn a_short_run_writes_every_filter_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let s: Arc<dyn Scratch> = Arc::new(TempScratch::new(dir.path()));
+        let cache = Arc::new(PageCache::new(DEFAULT_CACHE));
+        let (count, most) = (3_300, 6_600);
+        assert_eq!(parts(most), 3);
+        let ns: Vec<u64> = (0..).filter(|n| part_of(&entry(*n, 1).0, 3) == 1).take(count).collect();
+        let map = |pack| ns.iter().map(|n| entry(*n, pack)).collect();
+        let runs = [Arc::new(Run::Mem(map(1))), Arc::new(Run::Mem(map(2)))];
+        let run = merged(&s, &cache, &runs).unwrap();
+        let Run::File(f) = &run else { panic!("a file") };
+        assert_eq!((f.count, f.parts), (count as u64, 3));
+        for n in &ns {
+            cache.clear();
+            let (id, l) = entry(*n, 2);
+            assert_eq!(run.find(&id).unwrap(), Some(l));
+        }
+        assert!(ns.iter().all(|n| *n < 1_000_000));
+        let mut in_part = [0; 3];
+        for n in 1_000_000..1_003_000 {
+            cache.clear();
+            let id = entry(n, 1).0;
+            in_part[part_of(&id, 3) as usize] += 1;
+            assert_eq!(run.find(&id).unwrap(), None);
+        }
+        // The absent ids read every part.
+        assert!(in_part.iter().all(|&n| n > 0), "{in_part:?}");
+    }
+
+    /// The ids of a run sort by their tag first, so at a new tag the part
+    /// number goes down. The builder keeps the bits of the parts that it
+    /// wrote.
+    #[test]
+    fn ids_of_two_tags_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let s: Arc<dyn Scratch> = Arc::new(TempScratch::new(dir.path()));
+        let cache = Arc::new(PageCache::new(DEFAULT_CACHE));
+        let id = |n: u64, tag: u8| {
+            let digest = entry(n, 1).0.0[1..].try_into().unwrap();
+            ObjectId::new(tag, digest)
+        };
+        let tag = entry(0, 1).0.tag();
+        let mut map = BTreeMap::new();
+        for n in 0..8_000 {
+            let (_, l) = entry(n, 1);
+            map.insert(id(n, if n % 2 == 0 { tag } else { tag ^ 1 }), l);
+        }
+        let run = merged(&s, &cache, &[Arc::new(Run::Mem(map.clone()))]).unwrap();
+        let Run::File(f) = &run else { panic!("a file") };
+        assert!(f.parts >= 3);
+        for (id, l) in &map {
+            cache.clear();
+            assert_eq!(run.find(id).unwrap(), Some(*l));
+        }
+    }
+
+    /// A run in a file holds a few numbers in RAM, not bits for each id.
+    #[test]
+    fn a_run_in_a_file_holds_few_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = two_levels(Arc::new(TempScratch::new(dir.path())), 0);
+        assert!(ix.held_bytes() < 4096 + ix.mem.len() * MEM_ENTRY, "{}", ix.held_bytes());
+        assert_eq!(ix.max_depth(), 2);
     }
 }
