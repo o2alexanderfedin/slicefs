@@ -184,20 +184,31 @@ fn slow_disk<'s>(r: &'s Rig, s: &'s thread::Scope<'s, '_>, stop: &'s AtomicBool)
 /// not a timer, so a slow machine cannot miss the busy case. Until then a
 /// thread moves the clock; if that never happens, the disk is freed after
 /// `LIMIT` of the clock (the test then fails on its own checks).
+///
+/// The thread that moves the clock starts inside the closure of `drive`, when
+/// `drive` already tracks the body as running. If it started before `drive`,
+/// no thread would hold the clock, and it could move the clock to `LIMIT` and
+/// free the disk before the first write (issue #492).
 fn with_slow_disk<R>(r: &Rig, body: impl FnOnce() -> R) -> R {
     let done = AtomicBool::new(false);
     let out = thread::scope(|s| {
         slow_disk(r, s, &done);
-        s.spawn(|| {
-            // The clock moves only while the body waits on it (`drive` tracks it).
-            let start = r.manual.now();
-            while r.fs.store_busy_retries() < 2 && !done.load(Ordering::SeqCst) && r.manual.now() - start < LIMIT {
-                r.manual.advance(STEP);
-            }
-            r.mem.hold_writes(false);
-        });
         let _end = SetOnDrop(&done);
-        r.manual.drive(STEP, LIMIT, body)
+        let before = r.manual.now();
+        let done = &done;
+        r.manual.drive(STEP, LIMIT, || {
+            s.spawn(move || {
+                // The clock moves only while the body waits on it (`drive` tracks it).
+                let start = r.manual.now();
+                while r.fs.store_busy_retries() < 2 && !done.load(Ordering::SeqCst) && r.manual.now() - start < LIMIT {
+                    r.manual.advance(STEP);
+                }
+                r.mem.hold_writes(false);
+            });
+            // The body runs: no thread can move the clock until it waits on it.
+            assert_eq!(r.manual.now(), before, "the clock moved before the body ran");
+            body()
+        })
     });
     assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
     // A busy write waited one slot wait of the manual clock at least.
