@@ -342,20 +342,31 @@ fn renew_runs_with_no_store_lock() {
 
 // ── Task 2: busy, wait, force ───────────────────────────────────────────────
 
+/// The mount and the second open run on a `ManualClock`: a wait for a renew
+/// or for `expire` moves the clock and prints waiting lines. The check is the
+/// busy text, no waiting line and less than one renew of the clock, not a
+/// sample of the wall clock.
 #[test]
 fn a_busy_branch_gives_the_busy_message_at_once() {
-    let app = short_app();
+    let _dog = common::watchdog("a_busy_branch_gives_the_busy_message_at_once", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
     let dir = TempDir::new().unwrap();
-    let store = seeded(dir.path());
+    let store = seeded_on(&app, dir.path());
     let lines = Lines::default();
     let started = start(&app, &store, &args(&lines), None).unwrap();
     // The journal of the branch of this machine is locked by the live mount:
     // a second open with the same local directory is refused at once.
-    let t = Instant::now();
-    let err = slicefs_cli::open::store_io_on_branch_with(&app, &store, &host(), None, None, &lines.setup(), false).err().expect("the branch is busy").to_string();
+    let before = clock.now();
+    let err = clock
+        .drive(POLL, LIMIT, || slicefs_cli::open::store_io_on_branch_with(&app, &store, &host(), None, None, &lines.setup(), false))
+        .err()
+        .expect("the branch is busy")
+        .to_string();
+    let used = clock.now() - before;
     assert_eq!(err, format!("branch {} is held by a live writer; use --branch to mount another branch, or stop that mount", host()));
-    // "At once" is the 200 ms of the journal lock (`try_lock_brief`), not a wait for a renew or `expire`; the limit is loose for a loaded host.
-    assert!(t.elapsed() < Duration::from_secs(10), "the busy message came after {:?}", t.elapsed());
+    // "At once" is the journal lock (`try_lock_brief`), not a wait for a renew or `expire`.
+    assert!(used < RENEW, "the busy message came after {used:?} of the clock: {:?}", lines.all());
     assert!(lines.with("waiting").eq(&0), "no wait: {:?}", lines.all());
     started.stop();
 }
@@ -735,9 +746,16 @@ impl Drop for Reaper {
     }
 }
 
+/// The child is a real process that SIGSTOP stops; its flock is real. The
+/// opens of the parent run on a `ManualClock`, and the clock moves past
+/// `expire` between the two rounds (the stopped child renews nothing in
+/// either case). The check of each round is the busy text, no waiting line
+/// and less than one renew of the clock, not a sample of the wall clock.
 #[test]
 fn a_stopped_writer_stays_busy() {
-    let app = short_app();
+    let _dog = common::watchdog("a_stopped_writer_stays_busy", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
     let dir = TempDir::new().unwrap();
     let store = seeded(dir.path());
     let child = Reaper(Some(spawn_writer(dir.path(), &store, &store.join("local"))));
@@ -747,14 +765,18 @@ fn a_stopped_writer_stays_busy() {
     // The hung writer holds its flock: the open is busy at once, also after `expire`.
     for round in 0..2 {
         let lines = Lines::default();
-        let t = Instant::now();
+        let before = clock.now();
         // Below the store lock of `start`, which the hung mount holds.
-        let e = slicefs_cli::open::store_io_on_branch_with(&app, &store, &host(), Some(&store.join("local")), None, &lines.setup(), false).err().expect("a hung writer holds the branch").to_string();
+        let e = clock
+            .drive(POLL, LIMIT, || slicefs_cli::open::store_io_on_branch_with(&app, &store, &host(), Some(&store.join("local")), None, &lines.setup(), false))
+            .err()
+            .expect("a hung writer holds the branch")
+            .to_string();
+        let used = clock.now() - before;
         assert_eq!(e, slicefs_cli::lease::busy_text(&host()), "round {round}");
-        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        assert!(used < RENEW, "round {round}: the busy message came after {used:?} of the clock: {:?}", lines.all());
         assert_eq!(lines.with("waiting"), 0, "{:?}", lines.all());
-        // real time: fixed wait (other-process): the stopped child renews nothing for more than `expire` of real time
-        std::thread::sleep(EXPIRE + Duration::from_millis(500));
+        clock.advance(EXPIRE + Duration::from_millis(500));
     }
     drop(child);
 }
