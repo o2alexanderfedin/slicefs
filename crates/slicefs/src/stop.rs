@@ -89,13 +89,17 @@ impl StopSignal {
     /// before this returns, and keeps it while `body` runs: a test that moves
     /// the clock at once after the start does not run ahead of the loop. A
     /// thread that ends before its track does not block the return.
-    pub fn spawn_loop(self: &Arc<Self>, name: &str, body: impl FnOnce(&StopSignal) + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
+    pub fn spawn_loop<T: Send + 'static>(
+        self: &Arc<Self>,
+        name: &str,
+        body: impl FnOnce(&StopSignal) -> T + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<T>> {
         let (signal, track_name) = (Arc::clone(self), name.to_owned());
         let (ready, tracked) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::Builder::new().name(name.into()).spawn(move || {
             let _track = signal.track(&track_name);
             let _ = ready.send(());
-            body(&signal);
+            body(&signal)
         })?;
         // An error: the thread ended (a panic) before its track.
         let _ = tracked.recv();

@@ -76,11 +76,10 @@ pub fn spawn_unmount_watcher(
 ) -> std::thread::JoinHandle<bool> {
     // The kernel mount table holds the resolved path (/tmp -> /private/tmp).
     let path: PathBuf = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf());
-    std::thread::Builder::new()
-        .name("slicefs-unmount-watch".into())
-        .spawn(move || {
-            // A clock that a test moves waits for each pass of this loop.
-            let _track = shutdown.track("fuset-watch");
+    // The thread takes its track before this returns: a clock that a test
+    // moves waits for each pass of this loop, also the first (#489).
+    shutdown
+        .spawn_loop("slicefs-unmount-watch", move |shutdown| {
             let mut seen = false;
             loop {
                 let stop = shutdown.is_stopped();
