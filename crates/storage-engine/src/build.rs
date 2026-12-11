@@ -11,7 +11,7 @@
 //! directory at a time.
 
 use crate::error::{Error, Result, bad, corrupt};
-use crate::{Clock, ObjectId, Reader, Refs, Writer};
+use crate::{Clock, ObjectId, Reader, Refs, SliceScope, Writer};
 use object_core::{CHUNK_MAX, ChunkProfile, ID_LEN};
 use std::collections::VecDeque;
 use std::fs::{self, File};
@@ -579,7 +579,7 @@ impl Renewer {
                 g = self.wake.wait(g).unwrap_or_else(PoisonError::into_inner);
                 continue;
             };
-            // One read of the clock for each turn: `slice` counts from it.
+            // One read of the clock for each turn: the slice counts from it.
             let now = clock.now();
             let left = end.saturating_sub(now);
             if left.is_zero() {
@@ -597,7 +597,11 @@ impl Renewer {
             if let Some(t) = &track {
                 t.waits(Some(end));
             }
-            g = self.wake.wait_timeout(g, clock.slice(left)).unwrap_or_else(PoisonError::into_inner).0;
+            // A scope for this turn only: the track holds the clock between
+            // the turns, and the renew is not a wait.
+            let scope = SliceScope::new(clock);
+            g = self.wake.wait_timeout(g, scope.slice(left)).unwrap_or_else(PoisonError::into_inner).0;
+            drop(scope);
         }
     }
 }

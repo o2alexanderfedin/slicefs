@@ -4,18 +4,20 @@
 
 This document is the written review of the `unsafe` code of SliceFS that
 Miri does not execute. It covers every crate of the build: metadata,
-slicefs-cli, the benchmark tools and the vendored fuser.
+storage-engine, slicefs, slicefs-cli, the benchmark tools and the vendored
+fuser.
 
 Miri runs the lib tests of chunk-store and metadata (Safety job `miri`,
 script `scripts/safety/miri.sh`). The Safety workflow is the release gate:
 `release.yml` calls it before it makes a `v*` tag. It also runs on a `v*`
-tag and when a person starts it by hand. A developer can run each
-script locally. Miri cannot run a foreign
+tag, each night on `develop`, and when a person starts it by hand. A
+developer can run each script locally. Miri cannot run a foreign
 function that it does not model, a file-backed `mmap` or a FUSE mount. For
 that code, this review gives the safety argument in words.
 
 Other Safety jobs check the same code from other sides: `clippy`
-(rows `clippy-linux`, `clippy-macos`), `model`, `tsan` and `deadlock`. The
+(rows `clippy-linux`, `clippy-macos`), `model`, `tsan`, `deadlock`, `kani`
+and `coverage`. The
 CI workflow (pushes and PRs to `main` and `develop`) runs the tests on
 Linux (job `linux`, in Docker, with a FUSE
 smoke test and pjdfstest) and on macOS (job `macos`, `cargo test` and the
@@ -51,9 +53,8 @@ the count line.
 ## chunk-store
 
 chunk-store `src` has no `unsafe`. The file layer of the old store
-(`pack_io.rs`: the `mmap` and `madvise` of index run files, the hole punch
-and `F_FULLFSYNC`) was deleted with that store in Phase 41, and its entries
-went with it. The Miri gate for this crate runs the lock shim tests
+(the `mmap` and `madvise` of index run files, the hole punch and
+`F_FULLFSYNC`) was deleted with that store, and its entries went with it. The Miri gate for this crate runs the lock shim tests
 (`sync::tests::`).
 
 ## metadata
@@ -97,7 +98,10 @@ went with it. The Miri gate for this crate runs the lock shim tests
   with the value that `ioreg` prints. Miri (a checker for memory errors in
   Rust code) does not run this crate.
 
-## slicefs-cli
+## slicefs
+
+The daemon code is in the crate `slicefs`. The crate `slicefs-cli` is a thin
+binary and has no `unsafe` in `src`.
 
 ### alloc_tune.rs: `mallopt` in `tune_at_start`
 
@@ -151,8 +155,8 @@ went with it. The Miri gate for this crate runs the lock shim tests
 
 - **File and item**: `crates/slicefs/src/host.rs`, `host_name`.
 - **What it does**: reads the host name of the machine. A writable mount
-  writes the branch with that name, made a valid branch name by `branch_of`
-  (plan 41-17).
+  writes the branch with that name, made a valid branch name by
+  `branch_of`.
 - **Safety argument**: the call gets a pointer to a buffer of 256 bytes that
   this function owns and the length of it. `gethostname` writes at most that
   many bytes and, when the name is as long as the buffer, may leave out the
@@ -317,7 +321,7 @@ The `unsafe` in test code is listed here with one line per file.
 `vendor/fuser` is outside the workspace, so clippy does not check it
 (decision D-11). This review covers it.
 
-**What SliceFS compiles.** `slicefs-cli` uses `fuser` with no features
+**What SliceFS compiles.** `slicefs` and `slicefs-cli` use `fuser` with no features
 (`default = []`). `vendor/fuser/build.rs` sets the cfg `fuser_mount_impl`:
 
 - Linux (no `libfuse` feature): `pure-rust`. `src/mnt/mod.rs` then compiles
@@ -329,8 +333,8 @@ The `unsafe` in test code is listed here with one line per file.
   Thus SliceFS compiles `mnt/fuse3.rs` and `mnt/fuse3_sys.rs` on no target.
 
 **How it is tested.** The CI job `linux` runs the vendored fuser lib tests
-(`scripts/docker-linux-test/run.sh all`, a copy of `vendor/fuser`,
-`cargo test --lib`), the Linux FUSE smoke test and pjdfstest. These run as
+(`scripts/docker-linux-test/run.sh all` runs the lib tests of a copy of
+`vendor/fuser`), the Linux FUSE smoke test and pjdfstest. These run as
 root in Docker, so the mount is the direct `mount(2)` path, not the
 `fusermount` path. The CI job `macos` builds and links the libfuse2 path
 but does not mount. The FUSE-T mount runs only in the by-hand runs.

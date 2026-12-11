@@ -44,6 +44,7 @@ impl Stop {
     /// `now`, the condition, the time left, one wait of `slice(left)`. True
     /// when stopped.
     fn wait(&self, clock: &ManualClock, track: &dyn LoopTrack, period: Duration) -> bool {
+        let scope = SliceScope::new(clock);
         let deadline = clock.now() + period;
         let mut g = self.flag.lock().unwrap();
         loop {
@@ -57,7 +58,7 @@ impl Stop {
                 return false;
             }
             track.waits(Some(deadline));
-            g = self.wake.wait_timeout(g, clock.slice(left)).unwrap().0;
+            g = self.wake.wait_timeout(g, scope.slice(left)).unwrap().0;
         }
     }
 }
@@ -187,6 +188,7 @@ fn drive_does_not_run_ahead_of_a_timed_wait_on_a_condvar() {
         let step = Duration::from_secs(1);
         let c = Arc::clone(&clock);
         let timed_out = clock.drive(step, Duration::from_secs(20 * 60), move || {
+            let scope = SliceScope::new(c.as_ref());
             let deadline = c.now() + Duration::from_secs(10 * 60);
             let m = Mutex::new(());
             let cv = Condvar::new();
@@ -196,7 +198,7 @@ fn drive_does_not_run_ahead_of_a_timed_wait_on_a_condvar() {
                     return true;
                 }
                 let g = m.lock().unwrap();
-                let _ = cv.wait_timeout(g, c.slice(left)).unwrap();
+                let _ = cv.wait_timeout(g, scope.slice(left)).unwrap();
             }
         });
         assert!(timed_out);
@@ -280,7 +282,7 @@ fn a_thread_that_waits_in_slices_sees_its_deadline_before_the_clock_goes_on() {
     // clock when the wait ends, so a thread that the OS runs late still
     // holds the clock at its deadline.
     let h = std::thread::spawn(move || {
-        let _scope = SliceScope::new(c.as_ref());
+        let scope = SliceScope::new(c.as_ref());
         let deadline = c.now() + Duration::from_secs(1);
         let m = Mutex::new(());
         let cv = Condvar::new();
@@ -293,7 +295,7 @@ fn a_thread_that_waits_in_slices_sees_its_deadline_before_the_clock_goes_on() {
                 return;
             }
             let g = m.lock().unwrap();
-            let _ = cv.wait_timeout(g, c.slice(left)).unwrap();
+            let _ = cv.wait_timeout(g, scope.slice(left)).unwrap();
         }
     });
     let start = Instant::now();
@@ -315,7 +317,7 @@ fn a_scoped_wait_that_ends_by_its_condition_does_not_hold_the_clock() {
     let pair = Arc::new((Mutex::new(false), Condvar::new()));
     let (c, p) = (Arc::clone(&clock), Arc::clone(&pair));
     let h = std::thread::spawn(move || {
-        let _scope = SliceScope::new(c.as_ref());
+        let scope = SliceScope::new(c.as_ref());
         let deadline = c.now() + Duration::from_secs(1);
         let (m, cv) = &*p;
         let mut g = m.lock().unwrap();
@@ -327,7 +329,7 @@ fn a_scoped_wait_that_ends_by_its_condition_does_not_hold_the_clock() {
             if left.is_zero() {
                 return false;
             }
-            g = cv.wait_timeout(g, c.slice(left)).unwrap().0;
+            g = cv.wait_timeout(g, scope.slice(left)).unwrap().0;
         }
     });
     let start = Instant::now();

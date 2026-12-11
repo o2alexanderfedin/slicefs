@@ -933,7 +933,9 @@ pub(crate) struct FlushCtl {
     /// a candidate again (the timed pass). A pass below
     /// half the budget leaves it false, so the first write that finds the
     /// total at half kicks. The next pass sets it again: a timed pass, or
-    /// a pass kicked at the budget.
+    /// a pass kicked at the budget. Only `end_pass` stores it, under the
+    /// flags lock; a write reads it with no lock first and again under that
+    /// lock before it kicks (`kick_for`).
     pub(crate) empty_pass: raw::atomic::AtomicBool,
     /// Writers in a throttle wait now.
     pub(crate) throttled_now: raw::atomic::AtomicUsize,
@@ -1002,6 +1004,49 @@ impl FlushCtl {
     /// the new total or waits already and gets the notify.
     pub(crate) fn notify_freed(&self) {
         drop(self.flags.lock());
+        self.freed.notify_all();
+    }
+
+    /// The kick of a write that found the shared total `total` with the
+    /// budget `budget` (`SliceFsFilesystem::throttle_write`): wake the
+    /// flusher for a pass now at or above the budget, and at or above half
+    /// the budget unless `empty_pass` is set. Takes no lock when no flusher
+    /// runs or when the write does not kick. Two rules stop a kick that
+    /// comes late from causing one more empty pass (issue #437). Below the
+    /// budget it reads `empty_pass` again under the flags lock, where
+    /// `end_pass` stores it: a write that read it before an empty pass
+    /// ended must not set `kicked` after the flusher took the kick of its
+    /// next pass. And it notifies with the lock still held: the flusher
+    /// takes a kick under this lock, and it makes a pass after each wakeup,
+    /// so a notify after the unlock could wake it again for a kick it took
+    /// already.
+    pub(crate) fn kick_for(&self, total: usize, budget: usize) {
+        let at_budget = total >= budget;
+        let quiet = || !at_budget && self.empty_pass.load(Ordering::Relaxed);
+        if total < budget / 2 || quiet() || !self.running.load(Ordering::Acquire) {
+            return;
+        }
+        let mut f = self.flags.lock();
+        if quiet() {
+            return;
+        }
+        f.kicked = true;
+        self.wake.notify_all();
+    }
+
+    /// The end of flusher pass `seq` (`flusher::flush_pass`): under the
+    /// flags lock, store `empty` in `empty_pass` (`kick_for` reads it again
+    /// under this lock) and, if no later pass ended first, `stuck` in
+    /// `pass_stuck`. Then wake the throttled writers: a throttled writer
+    /// checks `pass_stuck` under the flags lock.
+    pub(crate) fn end_pass(&self, seq: u64, empty: bool, stuck: bool) {
+        {
+            let mut f = self.flags.lock();
+            self.empty_pass.store(empty, Ordering::Relaxed);
+            if seq > f.pass_done {
+                (f.pass_done, f.pass_stuck) = (seq, stuck);
+            }
+        }
         self.freed.notify_all();
     }
 
@@ -3713,7 +3758,7 @@ impl SliceFsFilesystem {
     /// pass begins after its wait began. A total at or
     /// above half the budget wakes the flusher at once, unless the last
     /// pass published no step at half the budget or more and the total is
-    /// below the budget (`FlushCtl::empty_pass`). In a debug build it panics when the
+    /// below the budget (`FlushCtl::empty_pass`, `FlushCtl::kick_for`). In a debug build it panics when the
     /// thread holds any ranked lock (the gate too).
     pub fn throttle_write(&self) -> Admit {
         debug_assert!(
@@ -3723,9 +3768,7 @@ impl SliceFsFilesystem {
         );
         let ctl = &*self.flush_ctl;
         let (total, budget) = self.dirty_now();
-        if total >= budget || (total >= budget / 2 && !ctl.empty_pass.load(Ordering::Relaxed)) {
-            self.kick_flusher();
-        }
+        ctl.kick_for(total, budget);
         if total < budget {
             return Admit { pay: false };
         }
@@ -3733,18 +3776,6 @@ impl SliceFsFilesystem {
             return Admit { pay: true };
         }
         Admit { pay: throttle_wait(ctl, || self.dirty_now()) }
-    }
-
-    /// Wake the flusher for a pass now (the background threshold, half the
-    /// budget, was reached, see `throttle_write`). Takes no lock when no
-    /// flusher runs.
-    fn kick_flusher(&self) {
-        let ctl = &*self.flush_ctl;
-        if !ctl.running.load(Ordering::Acquire) {
-            return;
-        }
-        ctl.flags.lock().kicked = true;
-        ctl.wake.notify_all();
     }
 
     /// Start the flusher thread of a mount (`flusher::spawn_flusher`). It
@@ -7975,7 +8006,7 @@ mod loom_tests {
     /// finds it before the wait: the flusher is marked as running (the
     /// writer enters the wait only after it saw `running`) and kicked (a
     /// write at or above the budget kicks the flusher before its wait,
-    /// `kick_flusher`). Real time is not modeled: the wait limit and the
+    /// `FlushCtl::kick_for`). Real time is not modeled: the wait limit and the
     /// pass interval are one hour, so no wait ends by time, and under loom
     /// `wait_for` never times out anyway. So a lost wakeup shows as a
     /// deadlock report, not as a slow pass (RESEARCH Pitfall 4).
@@ -8055,6 +8086,52 @@ mod loom_tests {
             }
             assert_eq!(ctl.stop_exits.load(Ordering::Relaxed), 2);
             flusher.join().unwrap();
+        });
+    }
+
+    /// The kick after an empty pass (issue #437): one writer makes two
+    /// writes with the total between half the budget and the budget, each
+    /// with the real `FlushCtl::kick_for`, against the real `flusher_loop`
+    /// with a pass that finds no candidate (one hot file) and ends with the
+    /// real `FlushCtl::end_pass`, empty. The flusher starts kicked (by the
+    /// write that began pass 1). Threads: 3 (main, writer, flusher). Bound:
+    /// the `LOOM_MAX_PREEMPTIONS` of model.sh (default 3). Invariant: at
+    /// most 2 passes. A write that kicks in pass 1 can cause pass 2. A write
+    /// that read `empty_pass` before pass 1 ended must not set `kicked`
+    /// after the flusher took the kick of pass 2: that is a third empty pass.
+    #[test]
+    fn loom_a_kick_from_before_an_empty_pass_makes_no_third_pass() {
+        loom::model(|| {
+            let ctl = model_ctl();
+            let passes = Arc::new(ModelUsize::new(0));
+            let flusher = {
+                let (ctl, passes) = (Arc::clone(&ctl), Arc::clone(&passes));
+                raw::thread::spawn(move || {
+                    crate::flusher::flusher_loop(&ctl, || {
+                        let seq = {
+                            let mut f = ctl.flags.lock();
+                            f.pass_begun += 1;
+                            f.pass_begun
+                        };
+                        passes.fetch_add(1, Ordering::Relaxed);
+                        ctl.end_pass(seq, true, false);
+                        true
+                    })
+                })
+            };
+            let writer = {
+                let ctl = Arc::clone(&ctl);
+                raw::thread::spawn(move || {
+                    for _ in 0..2 {
+                        ctl.kick_for(BUDGET * 3 / 4, BUDGET);
+                    }
+                })
+            };
+            writer.join().unwrap();
+            ctl.request_stop();
+            flusher.join().unwrap();
+            let n = passes.load(Ordering::Relaxed);
+            assert!(n <= 2, "{n} passes after an empty pass (at most 2)");
         });
     }
 }

@@ -8,7 +8,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chunk_store::ChunkStore;
@@ -24,7 +24,7 @@ use slicefs_cli::lease::LeaseSetup;
 use slicefs_cli::mount::{start, StartArgs, Started};
 use slicefs_traits::metadata::MetadataStore;
 use storage::mem_shared::{MemShared, Switch};
-use storage_engine::{CollectOptions, Error, Reader, Store};
+use storage_engine::{Clock, CollectOptions, Error, ManualClock, Reader, Store};
 use tempfile::TempDir;
 
 const RENEW: Duration = Duration::from_millis(200);
@@ -40,6 +40,25 @@ fn short() -> storage_engine::Tuning {
 /// use the short lease times.
 fn short_app() -> slicefs::App {
     common::app_with(short())
+}
+
+/// [`short_app`] on the clock `clock`: every store that it opens waits on it.
+fn manual_app(clock: &Arc<ManualClock>) -> slicefs::App {
+    common::builder(slicefs::Config::default()).tuning(short()).clock(Arc::clone(clock) as Arc<dyn Clock>).build().unwrap()
+}
+
+/// A real-time watchdog: the process aborts when the test has not dropped the
+/// returned sender after `limit`. A test on a [`ManualClock`] that waits on
+/// another thread has one, so a hang fails CI and does not block it.
+fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
+            std::process::abort();
+        }
+    });
+    tx
 }
 /// No test waits longer than this for a thing that must happen.
 const LIMIT: Duration = Duration::from_secs(60);
@@ -129,8 +148,12 @@ fn unmount(started: Started) {
 
 /// Mounts `args`, runs `f`, and unmounts clean.
 fn mounted<T>(store: &Path, args: StartArgs, f: impl FnOnce(&Started) -> T) -> T {
-    let app = common::app(None);
-    let started = start(&app, store, &args, None).unwrap_or_else(|e| panic!("start: {e}"));
+    mounted_on(&common::app(None), store, args, f)
+}
+
+/// [`mounted`] through `app` (an `App` on the clock of the test).
+fn mounted_on<T>(app: &slicefs::App, store: &Path, args: StartArgs, f: impl FnOnce(&Started) -> T) -> T {
+    let started = start(app, store, &args, None).unwrap_or_else(|e| panic!("start: {e}"));
     let out = f(&started);
     unmount(started);
     out
@@ -158,20 +181,29 @@ fn pack_bytes_now(store: &Path) -> u64 {
 }
 
 fn seeded(dir: &Path) -> PathBuf {
-    let app = common::app(None);
+    seeded_on(&common::app(None), dir)
+}
+
+/// [`seeded`] through `app` (an `App` on the clock of the test).
+fn seeded_on(app: &slicefs::App, dir: &Path) -> PathBuf {
     let src = dir.join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.join("store");
-    slicefs_cli::seed::run_seed(&app, &store, &src, None).unwrap();
+    slicefs_cli::seed::run_seed(app, &store, &src, None).unwrap();
     store
 }
 
 /// A store whose branch of this host has `live.bin` and whose pack of `gone.bin`
 /// is garbage. Nothing is mounted.
 fn with_garbage(dir: &Path) -> PathBuf {
-    let store = seeded(dir);
-    mounted(&store, StartArgs::default(), |s| {
+    with_garbage_on(&common::app(None), dir)
+}
+
+/// [`with_garbage`] through `app` (an `App` on the clock of the test).
+fn with_garbage_on(app: &slicefs::App, dir: &Path) -> PathBuf {
+    let store = seeded_on(app, dir);
+    mounted_on(app, &store, StartArgs::default(), |s| {
         write_big(&s.fs, "live.bin", &data(1, 2 * MIB));
         write_big(&s.fs, "gone.bin", &data(2, 2 * MIB));
         s.fs.meta().commit().unwrap();
@@ -226,6 +258,27 @@ fn a_mount_collects_while_it_writes() {
     });
     let now = pack_bytes(&store);
     assert!(now < written as u64, "the packs hold {now} bytes of {written} that were written: {:?}", lines.all());
+}
+
+/// The collector thread waits on the clock of its store: on a `ManualClock`
+/// a round runs when the test moves the clock by `every` (2 s), not after 2 s
+/// of real time. A round can sleep on the clock inside its pass, so the test
+/// moves the clock in steps until the line of the round is there.
+#[test]
+fn a_collector_thread_runs_on_the_manual_clock() {
+    let _dog = watchdog("a_collector_thread_runs_on_the_manual_clock", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
+    let dir = TempDir::new().unwrap();
+    let store = with_garbage_on(&app, dir.path());
+    let lines = Lines::default();
+    let thread = CollectorThread::start(slicefs_cli::open::collector_store(&app, &store).unwrap(), Duration::from_secs(2), CollectOptions::default(), lines.setup().sink);
+    let round = || lines.all().iter().any(|l| l.starts_with("gc: freed ") && !l.starts_with("gc: freed 0 packs"));
+    clock.advance(Duration::from_millis(1900));
+    assert!(!round(), "no round before `every`: {:?}", lines.all());
+    clock.advance_until(Duration::from_millis(100), Duration::from_secs(10), round);
+    thread.stop();
+    assert_eq!(lines.with("this round failed"), 0, "{:?}", lines.all());
 }
 
 /// A mount with no `--gc-interval` runs no collector, and one that only reads
