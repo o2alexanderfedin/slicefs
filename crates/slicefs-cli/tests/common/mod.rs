@@ -64,6 +64,29 @@ pub fn short_lease(renew: std::time::Duration, poll: std::time::Duration, expire
     storage_engine::Tuning { renew, poll, expire, ..storage_engine::Tuning::default() }
 }
 
+/// The `App` of a test on the clock `clock`, with the sizes and the lease
+/// times of `tuning` and the default `Config`: every store that it opens waits
+/// on `clock`. A test builds each `App` of its stores, mounts and collectors
+/// with the same clock, so the test has one clock.
+pub fn manual_app(clock: Arc<storage_engine::ManualClock>, tuning: storage_engine::Tuning) -> slicefs::App {
+    builder(slicefs::Config::default()).tuning(tuning).clock(clock as Arc<dyn storage_engine::Clock>).build().unwrap()
+}
+
+/// A real-time watchdog: the process aborts when the test has not dropped the
+/// returned sender after `limit`. A test on a `ManualClock` that waits on
+/// another thread has one, so a hang fails CI and does not block it.
+pub fn watchdog(name: &'static str, limit: std::time::Duration) -> std::sync::mpsc::Sender<()> {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        // real time: fixed wait (watchdog): the real-time bound of a test that hangs
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
+            std::process::abort();
+        }
+    });
+    tx
+}
+
 /// The writer that holds the lease of the branch `name` of `store` now (`None`:
 /// the branch is free, or it is not in the store). A mount, a seed or a command
 /// that writes the branch holds the lease; a clean end gives it back.
