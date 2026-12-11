@@ -135,11 +135,10 @@ pub fn spawn_commit_timer(
     interval: Duration,
     shutdown: Arc<StopSignal>,
 ) -> JoinHandle<()> {
-    std::thread::Builder::new()
-        .name("slicefs-commit".into())
-        .spawn(move || {
-            // A clock that a test moves waits for each pass of this loop.
-            let _track = shutdown.track("slicefs-commit");
+    // The thread takes its track before this returns: a clock that a test
+    // moves waits for each pass of this loop, also the first (#489).
+    shutdown
+        .spawn_loop("slicefs-commit", move |shutdown| {
             loop {
                 // A stop wakes the wait at once.
                 if shutdown.wait(interval) {
