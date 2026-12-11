@@ -388,7 +388,7 @@ The settings (environment variables):
 
 ```
 cargo test -p slicefs-cli --test crash_inproc
-SLICEFS_CRASH_SEEDS=24 scripts/docker-linux-test/run.sh crash-inproc --exact crash_rounds --nocapture
+SLICEFS_CRASH_SEEDS=18 scripts/docker-linux-test/run.sh crash-inproc --exact crash_rounds --nocapture
 SLICEFS_CRASH_SEED=<16 hex> cargo test -p slicefs-cli --test crash_inproc -- --exact one_seed --nocapture
 ```
 
@@ -400,7 +400,7 @@ error before the lease ends. After that, A must still write and commit.
 Thus a takeover of a live host makes the suite fail.
 
 In CI, the step "In-process crash suite (VT-04)" of the linux and the
-macos job of `ci.yml` runs `crash_rounds` with 24 seeds on each PR.
+macos job of `ci.yml` runs `crash_rounds` with 18 seeds on each PR.
 `cargo test --workspace` runs the whole target with the default count.
 
 The suite does not cover these cases:

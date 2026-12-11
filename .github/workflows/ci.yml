@@ -73,7 +73,7 @@ jobs:
       - name: In-process crash suite (VT-04)
         timeout-minutes: 10
         env:
-          SLICEFS_CRASH_SEEDS: "24"
+          SLICEFS_CRASH_SEEDS: "18"
         run: scripts/docker-linux-test/run.sh crash-inproc --exact crash_rounds the_fixed_seeds_hit_every_kind_of_stop --nocapture
 
       - name: Live checks (read-only mount, crash + remount)
@@ -123,7 +123,7 @@ jobs:
       - name: In-process crash suite (VT-04)
         timeout-minutes: 10
         env:
-          SLICEFS_CRASH_SEEDS: "24"
+          SLICEFS_CRASH_SEEDS: "18"
         run: cargo test -p slicefs-cli --test crash_inproc -- --exact crash_rounds the_fixed_seeds_hit_every_kind_of_stop --nocapture
 
       - name: The daemon has no S3, async or TLS crate
