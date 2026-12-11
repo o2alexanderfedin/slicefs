@@ -433,7 +433,8 @@ fn gc_does_not_wait_for_a_killed_rehash_scrub_or_stats_hold() {
 }
 
 /// A child holds a commit by the way `via` ([`gc_hold_child`]) and is killed
-/// with SIGKILL; then gc runs with `expire` 60 s and must not wait for it.
+/// with SIGKILL; then gc runs with `expire` 60 s on a `ManualClock` and must
+/// not wait for it: the virtual time that gc uses is less than `expire`.
 fn gc_after_a_killed_hold(via: &str) {
     let app = common::app(None);
     use std::process::{Command, Stdio};
@@ -475,10 +476,17 @@ fn gc_after_a_killed_hold(via: &str) {
     child.wait().unwrap();
     assert_eq!(entries(&store.join("lease")), before + 1, "the hold of the killed process stays");
 
-    let slow = common::app_with(common::short_lease(std::time::Duration::from_millis(200), std::time::Duration::from_millis(50), std::time::Duration::from_secs(60)));
-    let t = std::time::Instant::now();
-    let report = slicefs_cli::gc::gc_report(&slow, &store, &GcOptions::default()).unwrap();
-    assert!(t.elapsed() < std::time::Duration::from_secs(20), "gc waited {:?} for a dead hold:\n{report}", t.elapsed());
+    // gc runs on a clock that only this test moves: a wait for `expire` shows
+    // as virtual time, and the load of the host does not change it.
+    use storage_engine::Clock as _;
+    let poll = std::time::Duration::from_millis(50);
+    let expire = std::time::Duration::from_secs(60);
+    let clock = storage_engine::ManualClock::new();
+    let slow = common::manual_app(Arc::clone(&clock), common::short_lease(std::time::Duration::from_millis(200), poll, expire));
+    let start = clock.now();
+    let report = clock.drive(poll, expire * 2, || slicefs_cli::gc::gc_report(&slow, &store, &GcOptions::default()).unwrap());
+    let waited = clock.now() - start;
+    assert!(waited < expire, "gc waited {waited:?} of virtual time (expire {expire:?}) for a dead hold:\n{report}");
     assert!(report.contains("expired 1;"), "the hold of the killed process ends:\n{report}");
     assert_eq!(entries(&store.join("lease")), before, "no lease record of the child or of gc stays");
     let locks = std::fs::read_dir(slicefs::HostPlaces::journal_dir(&app, &slicefs::Location::Dir(store.clone()), None)).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(storage_engine::liveness::LOCK_PREFIX)).count();
