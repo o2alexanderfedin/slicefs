@@ -54,8 +54,8 @@ These numbers are from commit `875df4a8`, before PR #499. A cell has the ns
 - A warm lookup reads the same count of scratch pages as before (hit: about
   1, miss: about 0.03 to 0.04).
 - At commit `875df4a8`, a warm miss took more than
-  `INDEX_LOOKUP_MARGIN` (2.0) times the old time. Issue #496 records this. PR #499 (open,
-  it fixes #496) changes the use order of the page cache to a linked list in
+  `INDEX_LOOKUP_MARGIN` (2.0) times the old time. Issue #496 records this. PR #499 (open on
+  2026-12-11, it fixes #496) changes the use order of the page cache to a linked list in
   a slab with a hash map. With PR #499, a warm miss takes 1.12 to 1.63 times
   the old time at 1,000,000 and 4,000,000 ids. This is below
   `INDEX_LOOKUP_MARGIN`. See PR #499 for the numbers of each run.
@@ -85,7 +85,7 @@ for each object:
 - A reader keeps the packs that it knows (`known.packs`) and the packs that it
   saw (`seen`).
 - A round of the collector keeps the list of packs (`packs`) and a map from
-  each pack to its place (`at`).
+  each pack to its place in that list (`at`).
 - A writer keeps the packs of its index (`packs`).
 
 A pack holds at most 32 MiB or 16,384 objects (the `Tuning` defaults). With
@@ -140,16 +140,11 @@ Trigger: multi-node work starts.
 
 A sketch, not a design:
 
-- Each node owns a range of ids, by the first bytes of the BLAKE3 digest.
-- The index of a node holds the ids of its range and the place of each id. A
-  place can be a pack on a different node. Thus the index shards follow the
-  id ranges, not the packs.
-- The packs stay in write order on the node that wrote them (no pack shards).
-- A GC walk sends each id that it reaches to the node that owns the id. Each
-  node keeps the mark of its range.
-- A pack can be deleted only when all nodes that own its ids say that the
-  ids are not live.
-- Open question for the store layout: today each open makes the index again
-  from all pack tables. Across nodes, no node reads all pack tables. Thus the
-  index shards, or a map of the packs, must stay on disk. This is a change of
-  the store layout.
+- A node owns a range of ids (the first bytes of the BLAKE3 digest).
+- Its index shard maps the ids of its range to packs on any node.
+- The packs stay in write order on the node that wrote them.
+- A GC walk sends each id to the node that owns it. That node keeps the mark.
+- A pack can be deleted only when all owners of its ids say "not live".
+- Open question: today each open makes the index again from all pack tables.
+  Across nodes, no node reads all pack tables, so the index shards must stay
+  on disk. This changes the store layout.
