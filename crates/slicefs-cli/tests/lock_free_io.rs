@@ -899,12 +899,12 @@ fn a_writer_waits_for_a_step_while_it_makes_progress() {
             s.spawn(move || {
                 // The clock waits for this writer while it runs (also after
                 // the hook, until its step is published), not only while it
-                // sleeps in the hook.
-                let r = {
-                    let _track = clock.track("the writer of the step");
-                    fs.test_write(fh, at as u64, a)
-                };
-                done_tx.send(r).ok();
+                // sleeps in the hook. The writer sends its result before it
+                // ends its track: after the end of the track the clock counts
+                // the writer as settled, so `advance_until` can use all of
+                // its limit before a late send (#486).
+                let _track = clock.track("the writer of the step");
+                done_tx.send(fs.test_write(fh, at as u64, a)).ok();
             });
             parked.recv_timeout(WAIT).expect("the step reached its I/O phase");
             // The clock moves only while this writer waits for the step.
