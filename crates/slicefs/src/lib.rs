@@ -90,7 +90,7 @@ pub mod store_spec;
 pub(crate) mod util;
 pub mod unmount;
 
-pub use app::{App, AppBuilder, Hashers, HostPlaces, MountServices, StoreOpener};
+pub use app::{App, AppBuilder, CollectorService, Hashers, HostPlaces, MountServices, StoreOpener};
 pub use backend::{Backend, DirBackend, Parts};
 pub use config::{Config, ConfigBuilder, ConfigError, GcConfig, HostConfig, MountConfig, S3Config};
 pub use location::Location;
