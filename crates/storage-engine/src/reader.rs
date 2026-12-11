@@ -146,7 +146,7 @@ impl Reader {
         let r = Reader {
             store: store.clone(),
             known: Mutex::new(Known {
-                index: Index::new(scratch, store.t.index_in_ram),
+                index: Index::new(scratch, store.t.index_in_ram, crate::index::DEFAULT_CACHE),
                 packs: Vec::new(),
                 seen: HashSet::new(),
             }),

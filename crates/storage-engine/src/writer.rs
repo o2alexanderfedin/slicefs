@@ -1549,7 +1549,7 @@ fn held_key(held: &Held) -> &str {
 
 fn new_index(store: &Store) -> Index {
     let scratch = Arc::new(TempScratch::new(&store.scratch));
-    Index::new(scratch, store.t.index_in_ram)
+    Index::new(scratch, store.t.index_in_ram, crate::index::DEFAULT_CACHE)
 }
 
 /// Fills `out` with the objects of `ids` that the entries of a pack buffer have.
