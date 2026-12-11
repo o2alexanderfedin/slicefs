@@ -113,7 +113,6 @@ Roots verified   : 1
 Corrupted roots  : 0
 Status           : clean
 Mounted          : no
-Saturated blocks : 0
 Objects verified : 42
 Bad objects      : 0
 ```
@@ -127,7 +126,6 @@ Roots verified   : 1
 Corrupted roots  : 1
 Status           : damaged
 Mounted          : no
-Saturated blocks : 0
 Objects verified : 41
 Bad objects      : 1
 
@@ -148,7 +146,6 @@ Roots verified   : 2
 Corrupted roots  : 1
 Status           : damaged
 Mounted          : no
-Saturated blocks : 0
 Objects verified : 37
 Bad objects      : 1
 
@@ -196,7 +193,6 @@ With `--json`, scrub prints one JSON object to stdout.
 | `status` | string | `clean` or `damaged` |
 | `mounted` | bool | True if the store was mounted |
 | `errors` | list of strings | Other errors; at most 1,000 lines, then one line with the count not listed |
-| `saturated_blocks` | number | Blocks whose refcount is at its highest value. GC does not use refcounts. GC removes a block when no file or ref uses it |
 | `objects_verified` | number | The objects read with no error |
 | `bad_objects` | number | All bad objects found, also the ones not listed |
 | `damaged` | list | The bad objects (at most 10,000), then the metadata entries (at most 1,000) |

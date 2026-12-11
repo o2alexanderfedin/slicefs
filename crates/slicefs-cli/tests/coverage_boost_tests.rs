@@ -322,7 +322,7 @@ fn test_release_after_fsync_skips_redundant_commit() {
     let manifest_after_fsync = fs.meta().get_manifest(ino).unwrap();
     assert!(!manifest_after_fsync.is_empty(), "manifest must be set after fsync");
 
-    // Now release — should not increment refcount again (digest already committed)
+    // Now release — the digest is already committed
     fs.test_release(ino, fh).unwrap();
 
     // Manifest should be the same after release
@@ -353,27 +353,6 @@ fn test_fsync_buffered_mode_flushes_to_cas() {
     let content = fs.read_content(&manifest[0]).unwrap();
     assert_eq!(&content[..5], b"hello");
     assert_eq!(&content[5..], b"world");
-}
-
-#[test]
-fn test_fsync_twice_with_same_content_skips_refcount_increment() {
-    let (fs, _dir) = fresh_fs();
-    let (ino, fh) = fs.test_create(1, "double_fsync.txt", S_IFREG | 0o644, 0o022, 0, 0)
-        .unwrap();
-    fs.test_write(fh, 0, b"test data").unwrap();
-    fs.test_fsync(ino, fh).unwrap();
-
-    let manifest_1 = fs.meta().get_manifest(ino).unwrap();
-    let rc_after_first = fs.meta().get_refcount(&manifest_1[0]);
-
-    // Second fsync — same state, should not bump refcount
-    fs.test_fsync(ino, fh).unwrap();
-
-    let manifest_2 = fs.meta().get_manifest(ino).unwrap();
-    let rc_after_second = fs.meta().get_refcount(&manifest_2[0]);
-
-    assert_eq!(manifest_1, manifest_2, "manifests must match");
-    assert_eq!(rc_after_first, rc_after_second, "refcount must not increase on redundant fsync");
 }
 
 #[test]
@@ -1028,7 +1007,7 @@ fn test_link_updates_ctime() {
     assert_eq!(ctime_after, CTIME_T + 1, "the link takes the frozen wall time");
 }
 
-// ── test_setattr_size: closed file with content (refcount management) ─────────
+// ── test_setattr_size: closed file with content ──────────────────────────────
 
 #[test]
 fn test_setattr_size_zero_on_closed_file_clears_manifest() {
@@ -1040,18 +1019,12 @@ fn test_setattr_size_zero_on_closed_file_clears_manifest() {
 
     let manifest_before = fs.meta().get_manifest(ino).unwrap();
     assert!(!manifest_before.is_empty(), "must have manifest before truncate");
-    let rc_before = fs.meta().get_refcount(&manifest_before[0]);
-    assert_eq!(rc_before, 1, "refcount must be 1");
 
     // Truncate to zero (closed file path)
     fs.test_setattr_size(ino, None, 0).unwrap();
 
     let manifest_after = fs.meta().get_manifest(ino).unwrap();
     assert!(manifest_after.is_empty(), "manifest must be empty after truncate to zero");
-
-    // Refcount must be decremented
-    let rc_after = fs.meta().get_refcount(&manifest_before[0]);
-    assert_eq!(rc_after, 0, "refcount must be decremented after truncate-to-zero");
 }
 
 // ── test_create: duplicate name fails ────────────────────────────────────────
@@ -1129,12 +1102,11 @@ fn test_statfs_with_store_path_and_written_data() {
     assert!(bfree <= blocks || blocks == 0, "bfree must be <= blocks");
 }
 
-// ── test_write: fallback with prior fsync'd root (decrement_refcount path) ────
+// ── test_write: fallback with prior fsync'd root ─────────────────────────────
 
 #[test]
-fn test_write_fallback_with_prior_committed_root_decrements_refcount() {
+fn test_write_fallback_with_prior_committed_root() {
     // Streaming write → fsync (commits root) → non-sequential write (switch to an overlay)
-    // This exercises: decrement_refcount on the old_root at the switch to an overlay
     let (fs, _dir) = fresh_fs();
     let (ino, fh) = fs.test_create(1, "fallback_root.txt", S_IFREG | 0o644, 0, 0, 0)
         .unwrap();
@@ -1146,20 +1118,17 @@ fn test_write_fallback_with_prior_committed_root_decrements_refcount() {
     let manifest_after_fsync = fs.meta().get_manifest(ino).unwrap();
     assert!(!manifest_after_fsync.is_empty());
     let committed_digest = manifest_after_fsync[0];
-    let rc_before = fs.meta().get_refcount(&committed_digest);
-    assert_eq!(rc_before, 1, "refcount must be 1 after fsync");
 
     // Non-sequential write triggers the switch from streaming to an overlay
     // (write at offset 0 again while next_expected_offset is 5). The
-    // committed root is the overlay base and the manifest still names it,
-    // so its refcount stays (#98, Phase 14 pitfall 5).
+    // committed root is the overlay base and the manifest still names it
+    // (#98, Phase 14 pitfall 5).
     fs.test_write(fh, 0, b"world").unwrap();
-    let rc_after_fallback = fs.meta().get_refcount(&committed_digest);
-    assert_eq!(rc_after_fallback, 1, "the manifest still names the old root: refcount stays");
+    assert_eq!(fs.meta().get_manifest(ino).unwrap(), vec![committed_digest], "the manifest still names the old root");
 
-    // Release stores the new content and releases the old root.
+    // Release stores the new content in place of the old root.
     fs.test_release(ino, fh).unwrap();
-    assert_eq!(fs.meta().get_refcount(&committed_digest), 0, "refcount must be decremented when a new root replaces it");
+    assert_ne!(fs.meta().get_manifest(ino).unwrap(), vec![committed_digest], "a new root replaces the old one");
     assert_eq!(fs.test_read(ino, 0, 100).unwrap(), b"world");
 }
 
@@ -1210,7 +1179,7 @@ fn test_write_fallback_loads_from_manifest_when_streaming_empty() {
 
 #[test]
 fn test_setattr_size_zero_buffered_with_prior_committed_root() {
-    // Exercises: decrement_refcount in an overlay zero-truncate
+    // Exercises: an overlay zero-truncate with a committed root
     let (fs, _dir) = fresh_fs();
     let (ino, fh) = fs.test_create(1, "buf_committed_zero.txt", S_IFREG | 0o644, 0, 0, 0)
         .unwrap();
@@ -1222,15 +1191,9 @@ fn test_setattr_size_zero_buffered_with_prior_committed_root() {
 
     let manifest = fs.meta().get_manifest(ino).unwrap();
     assert!(!manifest.is_empty());
-    let digest = manifest[0];
-    let rc_before = fs.meta().get_refcount(&digest);
-    assert!(rc_before >= 1, "refcount must be >= 1 after fsync");
 
-    // Truncate to zero — this should decrement the committed root
+    // Truncate to zero: the manifest no longer names the committed root
     fs.test_setattr_size(ino, Some(fh), 0).unwrap();
-
-    let rc_after = fs.meta().get_refcount(&digest);
-    assert!(rc_after < rc_before, "refcount must be decremented on truncate-to-zero of buffered with prior root");
 
     fs.test_release(ino, fh).unwrap();
     let meta = fs.meta().get_inode(ino).unwrap();
@@ -1241,7 +1204,7 @@ fn test_setattr_size_zero_buffered_with_prior_committed_root() {
 
 #[test]
 fn test_setattr_size_streaming_resize_with_prior_committed_root() {
-    // Exercises: decrement_refcount in Streaming non-zero resize with prior root
+    // Exercises: a Streaming non-zero resize with a committed root
     let (fs, _dir) = fresh_fs();
     let (ino, fh) = fs.test_create(1, "strm_committed_resize.txt", S_IFREG | 0o644, 0, 0, 0)
         .unwrap();
@@ -1252,19 +1215,12 @@ fn test_setattr_size_streaming_resize_with_prior_committed_root() {
 
     let manifest = fs.meta().get_manifest(ino).unwrap();
     assert!(!manifest.is_empty());
-    let digest = manifest[0];
-    let rc_before = fs.meta().get_refcount(&digest);
-    assert!(rc_before >= 1);
 
     // Continue writing sequentially to advance streaming state
     fs.test_write(fh, 11, b"more").unwrap();
 
     // Non-zero resize (truncate the streaming state to 5 bytes)
-    // This should decrement the old committed root
     fs.test_setattr_size(ino, Some(fh), 5).unwrap();
-
-    let rc_after = fs.meta().get_refcount(&digest);
-    assert!(rc_after < rc_before, "refcount must be decremented on streaming resize with prior committed root");
 
     fs.test_release(ino, fh).unwrap();
     let content = read_content(&fs, ino);
