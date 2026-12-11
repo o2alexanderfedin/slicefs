@@ -17,6 +17,7 @@
 //! The thread holds no lock of SliceFS: it has its own engine store and calls
 //! the engine only through [`storage_engine::collect_until`].
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -36,12 +37,97 @@ const MOST_ROUNDS: usize = 16;
 
 /// Runs one round of the engine collector with the links of SliceFS.
 ///
+/// It stays for tests and as the round of today: [`EngineCollector`] runs the
+/// same round through a [`CollectStep`].
+///
 /// # Errors
 ///
 /// `CollectorBusy` when another collector runs. After each error the store is
 /// whole, and the next call goes on.
 pub fn run_collect(store: &Store, opts: &CollectOptions) -> Result<Collected> {
     storage_engine::collect(store, &metadata::refs::SliceRefs, opts)
+}
+
+/// The one safe step of the engine that a [`Collector`] gets: one round of
+/// [`storage_engine::collect_until`] with the links of SliceFS
+/// ([`metadata::refs::SliceRefs`]) and the stop flag of the caller.
+///
+/// This is the only way of a collector to the engine. Only the engine deletes,
+/// by its protocol (condemn, leases, grace; `docs/design/storage-many-writers.md`
+/// "Collect"). The step gives no way to delete an object or a pack, and a
+/// collector cannot choose other links (#389). Only [`collect_with`] makes a
+/// step: code outside this crate cannot make one.
+///
+/// ```compile_fail,E0451
+/// fn make<'a>(store: &'a storage_engine::Store, stop: &'a std::sync::atomic::AtomicBool) -> slicefs::collector::CollectStep<'a> {
+///     slicefs::collector::CollectStep { store, stop }
+/// }
+/// ```
+pub struct CollectStep<'a> {
+    store: &'a Store,
+    stop: &'a AtomicBool,
+}
+
+impl CollectStep<'_> {
+    /// Runs one engine round with `opts`.
+    ///
+    /// # Errors
+    ///
+    /// `Stopped` when the stop flag is set. `CollectorBusy` when another
+    /// collector runs. After each error the store is whole.
+    pub fn run(&self, opts: &CollectOptions) -> Result<Collected> {
+        storage_engine::collect_until(self.store, &metadata::refs::SliceRefs, opts, self.stop)
+    }
+}
+
+/// The GC policy: it decides whether a round runs the [`CollectStep`], and with
+/// which options. Set it with [`crate::AppBuilder::collector`].
+///
+/// From plan 47-04 on, the collector thread of a mount calls it once each
+/// `--gc-interval`, and `slicefs gc` calls it once for each round of its loop.
+/// The errors keep their meaning: `Error::Stopped` ends the thread of a mount,
+/// and `Error::CollectorBusy` is a skipped round.
+pub trait Collector: Send + Sync {
+    /// One round.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`CollectStep::run`], or an error of the collector.
+    fn collect(&self, step: &CollectStep<'_>, opts: &CollectOptions) -> Result<Collected>;
+}
+
+/// The default collector: each round runs the step with the options that it
+/// gets. This is the behavior of today ([`run_collect`]).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct EngineCollector;
+
+impl Collector for EngineCollector {
+    fn collect(&self, step: &CollectStep<'_>, opts: &CollectOptions) -> Result<Collected> {
+        step.run(opts)
+    }
+}
+
+/// A collector that never runs the step: each round gives an empty
+/// [`Collected`]. With it, a mount runs and deletes nothing, and `slicefs gc`
+/// ends after its first idle round. The expiry pass and the end of dead leases
+/// of `slicefs gc` still run: they change refs and leases, not packs.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoCollector;
+
+impl Collector for NoCollector {
+    fn collect(&self, _step: &CollectStep<'_>, _opts: &CollectOptions) -> Result<Collected> {
+        Ok(Collected::default())
+    }
+}
+
+/// Runs one round of `collector` on `store`. This is the only public way to
+/// make a [`CollectStep`]; the caller names the collector.
+///
+/// # Errors
+///
+/// The errors of the collector (see [`Collector::collect`]).
+pub fn collect_with(collector: &dyn Collector, store: &Store, opts: &CollectOptions, stop: &AtomicBool) -> Result<Collected> {
+    collector.collect(&CollectStep { store, stop }, opts)
 }
 
 /// The result of one round that did not fail.
