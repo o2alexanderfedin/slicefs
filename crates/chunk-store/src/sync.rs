@@ -26,6 +26,7 @@ use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
 use crate::lock_stats::Site;
+use storage_engine::{Clock, SliceScope, SystemClock};
 
 #[cfg(not(loom))]
 pub use parking_lot::WaitTimeoutResult;
@@ -718,18 +719,28 @@ impl SyncWait {
         }
     }
 
-    /// Wait until the sync has ended, at most `limit`. True if it ended.
-    pub fn wait_timeout(&self, limit: Duration) -> bool {
-        let until = std::time::Instant::now() + limit;
+    /// Wait until the sync has ended, at most `limit` of `clock`. True if it
+    /// ended. On a clock that a test moves, the wait reads the clock again
+    /// after each slice (see [`SliceScope`]).
+    pub fn wait_on(&self, clock: &dyn Clock, limit: Duration) -> bool {
+        // The whole wait in one scope.
+        let scope = SliceScope::new(clock);
+        let until = clock.now().saturating_add(limit);
         let mut d = self.0 .0.lock();
         while !*d {
-            let left = until.saturating_duration_since(std::time::Instant::now());
+            let left = until.saturating_sub(clock.now());
             if left.is_zero() {
                 return false;
             }
-            self.0 .1.wait_for(&mut d, left);
+            self.0 .1.wait_for(&mut d, scope.slice(left));
         }
         true
+    }
+
+    /// Wait until the sync has ended, at most `limit` of the system clock.
+    /// True if it ended.
+    pub fn wait_timeout(&self, limit: Duration) -> bool {
+        self.wait_on(&SystemClock::default(), limit)
     }
 }
 
@@ -739,6 +750,47 @@ mod tests {
     use std::sync::Arc;
 
     const BAD: &str = "lock rank violation";
+
+    /// Marks a `SyncWait` as ended when dropped, also at a failed assert: a
+    /// waiter thread of a test does not wait on.
+    struct DoneOnDrop<'a>(&'a SyncWait);
+
+    impl Drop for DoneOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.done();
+        }
+    }
+
+    /// `wait_on` waits on the given clock: with no `done`, it returns false
+    /// when the manual clock passes the limit, with no real wait of the
+    /// limit; after `done` it returns true at once. `wait_timeout` (the
+    /// system clock) is unchanged.
+    #[test]
+    fn wait_on_ends_at_the_limit_of_the_clock() {
+        use std::time::Instant;
+        use storage_engine::ManualClock;
+        let manual = ManualClock::new();
+        let w = SyncWait::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let _end = DoneOnDrop(&w);
+            let (w, manual) = (&w, &manual);
+            s.spawn(move || tx.send(w.wait_on(manual.as_ref(), Duration::from_secs(1))).unwrap());
+            // The waiter has its deadline on the clock before the clock moves.
+            let start = Instant::now();
+            while manual.next_deadline() != Some(Duration::from_secs(1)) {
+                assert!(start.elapsed() < Duration::from_secs(5), "the waiter does not wait on the manual clock");
+                std::thread::yield_now();
+            }
+            manual.advance(Duration::from_secs(1));
+            let r = rx.recv_timeout(Duration::from_secs(5)).expect("the wait ends when the clock passes its limit");
+            assert!(!r, "no done: the wait timed out");
+        });
+        // `_end` marked it done.
+        assert!(w.wait_on(manual.as_ref(), Duration::from_secs(1)), "after done the wait ends at once");
+        assert!(w.wait_timeout(Duration::from_secs(1)), "wait_timeout sees done");
+        assert!(!SyncWait::default().wait_timeout(Duration::ZERO), "a zero limit with no done is false");
+    }
 
     #[test]
     fn short_then_store_passes() {
