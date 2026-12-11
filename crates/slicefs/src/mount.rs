@@ -2143,15 +2143,28 @@ mod tests {
     /// A writable mount with `--gc-interval 1` runs the engine collector in a
     /// thread. The collector keeps its state in the engine, so the mount writes
     /// no `gc.*` file, in the store or in `ctl/` (the files of the old online
-    /// collector).
+    /// collector). The mount runs on a manual clock. The first round meets a
+    /// reader lock of the test and says that it skips: so the rounds run on
+    /// that clock. The next round, with no reader, runs the collector.
     #[test]
     fn a_mount_with_a_gc_interval_writes_no_gc_file() {
         let dir = ro_fixture();
         let store = dir.path().join("store");
-        let args = StartArgs { gc_interval_secs: 1, ..ro_args() };
-        let s = start_known(&store, &args).expect("start");
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink_lines = Arc::clone(&lines);
+        let lease = crate::lease::LeaseSetup { sink: Arc::new(move |l: &str| sink_lines.lock().unwrap().push(l.to_string())), ..Default::default() };
+        let args = StartArgs { gc_interval_secs: 1, lease, ..ro_args() };
+        let manual = storage_engine::ManualClock::new();
+        let app = crate::App::builder(crate::Config::default()).known_flag("test-ro-feature").clock(manual.clone()).build().unwrap();
+        let s = start(&app, &store, &args, None).expect("start");
         assert_eq!(s.access, header::Access::ReadWrite);
-        std::thread::sleep(Duration::from_millis(1200));
+        let reader = header::lock_read_mount(&app, &store).expect("the test takes the reader lock");
+        manual.advance(Duration::from_millis(1200));
+        let skipped = lines.lock().unwrap().iter().any(|l| l.starts_with("gc: this round is skipped"));
+        assert!(skipped, "the first round ran on the clock of the mount: {:?}", lines.lock().unwrap());
+        drop(reader);
+        // The second round starts at 2 s; it waits on the clock in its round.
+        manual.advance(Duration::from_secs(1));
         let names = |p: &Path| -> Vec<String> {
             std::fs::read_dir(p).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default()
         };
@@ -2160,7 +2173,15 @@ mod tests {
             assert!(!names(&store.join("ctl")).iter().any(|n| n == name), "{name} in ctl/");
         }
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
-        s.stop();
+        // The collector sees the stop after its sleep on the clock in the
+        // round: the clock moves until no thread of the mount waits on it.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            s.stop();
+            let _ = done_tx.send(());
+        });
+        manual.advance_until(Duration::from_secs(1), Duration::from_secs(60), || manual.next_deadline().is_none());
+        done_rx.recv_timeout(Duration::from_secs(60)).expect("the stop ends after the threads of the mount");
     }
 
     /// A stop with nothing to write does not wait for a tick of a thread
@@ -2173,6 +2194,7 @@ mod tests {
         let args = StartArgs { commit_interval_secs: 30, ..Default::default() };
         let s = start_known(&store, &args).expect("start");
         // The threads are now in their waits.
+        // real time: fixed wait (real-latency): lets the threads reach their waits; the test checks the real time of a stop
         std::thread::sleep(Duration::from_millis(50));
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         let t = std::time::Instant::now();
