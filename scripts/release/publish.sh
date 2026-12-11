@@ -162,6 +162,79 @@ self_test() {
   st_run "release mode: git ls-remote fails" 1 pub down check-only
   st_has "cannot tell" "cannot tell"
   no_write down
+  # --- the write path: draft, tag, publish (a stub gh and a local bare repo) ---
+  # keys NAME: the key calls of the log, with counts of repeats.
+  keys() {
+    awk '/^gh api -X POST/ { print "create"; next }
+         /^gh release upload/ { print "upload"; next }
+         /^gh api .*releases\/[0-9]+\/assets/ { print "read-back"; next }
+         /^git push/ { print "push"; next }
+         /^gh release edit/ { print "edit"; next }' "$tmp/$1/log" | uniq -c | awk '{ printf "%s%s ", $2, ($1 > 1 ? "x" $1 : "") }'
+  }
+  last_write() { grep -E -- "$WRITE_RE" "$tmp/$1/log" | tail -n 1; }
+  no_push_no_edit() { # NAME
+    ST_COUNT=$((ST_COUNT + 1))
+    if grep -Eq '^git push|^gh release edit' "$tmp/$1/log"; then st_fail "$1: no push and no edit"; else echo "  ok: $1: no push and no edit"; fi
+  }
+  fresh seq
+  st_run "draft on a clean state" 0 pub seq draft
+  st_has "last line" "PUBLISH draft ok"
+  st_run "tag" 0 pub seq tag
+  st_has "last line" "PUBLISH tag ok tag=$v sha=$sha"
+  st_run "publish" 0 pub seq publish
+  st_has "last line" "PUBLISH publish ok tag=$v"
+  st_run "the call order" 0 keys seq
+  st_line "create, 9 uploads, read-back, push, edit" "create uploadx9 read-backx2 push edit read-back "
+  st_run "the last write call" 0 last_write seq
+  st_has "is the edit" "gh release edit $v"
+  st_has "with --verify-tag" "--verify-tag"
+  st_run "the remote tag" 0 "$real_git" --git-dir="$tmp/seq/bare" cat-file -t "refs/tags/$v"
+  st_line "is annotated" "tag"
+  st_run "the remote tag" 0 "$real_git" --git-dir="$tmp/seq/bare" rev-parse "refs/tags/$v^{commit}"
+  st_line "points at SHA" "$sha"
+  ST_COUNT=$((ST_COUNT + 1))
+  if [ "$(cat "$tmp/seq/state/releases"/*/draft)" = false ]; then echo "  ok: the release is published"; else st_fail "the release is published"; fi
+  for k in 1 5 9; do
+    fresh "up$k"
+    st_run "upload $k of 9 fails: draft" 1 pub "up$k" draft STUB_FAIL_UPLOAD="$k"
+    st_has "says the draft stays" "nothing is published"
+    st_run "then tag" 1 pub "up$k" tag
+    st_run "then publish" 1 pub "up$k" publish
+    no_push_no_edit "up$k"
+    st_run "the last write" 0 last_write "up$k"
+    st_has "is an upload" "gh release upload"
+  done
+  fresh skew
+  st_run "a read-back with one size changed: draft" 1 pub skew draft STUB_SKEW_NAME=SHA256SUMS
+  st_has "names the file" "SHA256SUMS"
+  st_run "then tag" 1 pub skew tag STUB_SKEW_NAME=SHA256SUMS
+  st_run "then publish" 1 pub skew publish STUB_SKEW_NAME=SHA256SUMS
+  no_push_no_edit skew
+  fresh refuse
+  printf '#!/bin/sh\necho "push refused by the test" >&2\nexit 1\n' > "$tmp/refuse/bare/hooks/pre-receive"
+  chmod +x "$tmp/refuse/bare/hooks/pre-receive"
+  st_run "the bare repo refuses the push: draft" 0 pub refuse draft
+  st_run "tag" 1 pub refuse tag
+  st_has "says the draft stays" "nothing is published"
+  st_run "publish" 1 pub refuse publish
+  ST_COUNT=$((ST_COUNT + 1))
+  if grep -q '^gh release edit' "$tmp/refuse/log"; then st_fail "refuse: no edit"; else echo "  ok: refuse: no edit"; fi
+  fresh old-draft; publish_state old-draft "$v" true
+  st_run "a draft with the tag exists: draft" 1 pub old-draft draft
+  st_has "says so" "a release or draft with the tag $v exists"
+  st_run "check-only cannot see the draft (read token)" 0 pub old-draft check-only
+  fresh old-pub; publish_state old-pub "$v" false
+  st_run "a published release with the tag exists: draft" 1 pub old-pub draft
+  fresh old-tag; "$real_git" -C "$tmp/src" tag "$v" "$sha"; "$real_git" -C "$tmp/src" push -q "$tmp/old-tag/bare" "refs/tags/$v"; "$real_git" -C "$tmp/src" tag -d "$v" >/dev/null
+  st_run "a tag with the name exists: draft" 1 pub old-tag draft
+  for c in old-draft old-pub old-tag; do
+    ST_COUNT=$((ST_COUNT + 1))
+    if grep -Eq -- "$WRITE_RE" "$tmp/$c/log"; then st_fail "$c: no write call"; else echo "  ok: $c: no write call (stopped before the create)"; fi
+  done
+  fresh nodraft
+  st_run "tag with no draft" 1 pub nodraft tag
+  st_run "publish with no tag" 1 pub nodraft publish
+  no_write nodraft
   st_done
 }
 
