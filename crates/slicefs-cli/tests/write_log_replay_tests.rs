@@ -1541,6 +1541,7 @@ fn a_size_change_of_a_new_file_comes_after_its_create_record() {
             // during the park; with it, it waits. Look for at most 2 s.
             let t0 = Instant::now();
             while fs.meta().get_inode(f).unwrap().size == 0 && t0.elapsed() < Duration::from_secs(2) {
+                // real time: event poll: the size change of the other thread (no event; the test checks that it waits for the park)
                 std::thread::sleep(Duration::from_millis(5));
             }
             release_tx.send(()).unwrap();

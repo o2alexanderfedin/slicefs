@@ -10,7 +10,7 @@ use std::ops::{ControlFlow, Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chunk_store::lock_stats::Site;
 use chunk_store::sync::SyncWait;
@@ -268,9 +268,6 @@ impl DirtyConfig {
         Ok(())
     }
 }
-
-/// The start of the flusher clock (`FlushCtl::now_ms`).
-static CLOCK_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 /// One slice of a wait for the step in flight of a cell (with the cell
 /// unlocked; see `CellGuard::wait_step`). The waiter waits another slice
@@ -696,7 +693,10 @@ impl CellGuard<'_> {
     /// time left: a second wait in the same request does not restart the
     /// clock. The caller checks `retired` and the mode again after it.
     fn wait_step(&mut self) -> Result<(), i32> {
-        let mut since: Option<(Arc<AtomicU64>, std::time::Instant)> = None;
+        // The clock of the request deadline, else the clock of the file
+        // system (in a mount they are the same).
+        let clock = crate::request::deadline().map_or_else(|| Arc::clone(&self.ctl.clock), |d| Arc::clone(d.clock()));
+        let mut since: Option<(Arc<AtomicU64>, Duration)> = None;
         while let Some(token) = self.stepping.clone() {
             if crate::request::expired() {
                 return Err(libc::EIO);
@@ -704,11 +704,11 @@ impl CellGuard<'_> {
             let slice = crate::request::clamp(self.step_wait);
             let start = match &since {
                 Some((p, t)) if Arc::ptr_eq(p, &token.progress) => *t,
-                _ => std::time::Instant::now(),
+                _ => clock.now(),
             };
             since = Some((Arc::clone(&token.progress), start));
             let seen = token.progress.load(Ordering::Relaxed);
-            if self.unlocked(|| token.done.wait_timeout(slice)) {
+            if self.unlocked(|| token.done.wait_on(&*clock, slice)) {
                 continue;
             }
             // A step that moved in this slice is progress of the request pool.
@@ -718,7 +718,7 @@ impl CellGuard<'_> {
             if crate::request::expired() {
                 return Err(libc::EIO);
             }
-            if token.progress.load(Ordering::Relaxed) == seen || start.elapsed() >= STEP_WAIT_MAX {
+            if token.progress.load(Ordering::Relaxed) == seen || clock.now().saturating_sub(start) >= STEP_WAIT_MAX {
                 return Err(libc::EIO);
             }
         }
@@ -920,10 +920,9 @@ pub(crate) struct FlushCtl {
     pub(crate) expire_ms: AtomicU64,
     /// The hot window, in ms (`HOT_WINDOW`).
     pub(crate) hot_ms: AtomicU64,
-    /// Added to the flusher clock (`test_advance_clock`); 0 in production.
-    /// It is per file system, so tests that run in parallel do not move
-    /// the clock of each other.
-    clock_offset_ms: AtomicU64,
+    /// The clock of the file system (`SliceFsFilesystem::clock`): the
+    /// flusher clock (`now_ms`) and the flusher wait read it.
+    pub(crate) clock: Arc<dyn storage_engine::Clock>,
     /// The last pass published no step, and its last pick found no
     /// candidate with the total at or above half the budget. While it is
     /// true, a write below the budget does not kick the flusher: with one
@@ -960,7 +959,7 @@ pub(crate) struct FlushCtl {
 }
 
 impl FlushCtl {
-    fn new() -> Self {
+    fn new(clock: Arc<dyn storage_engine::Clock>) -> Self {
         FlushCtl {
             flags: sync::Mutex::new(Rank::Short, FlushFlags::default()),
             wake: sync::Condvar::new(),
@@ -971,7 +970,7 @@ impl FlushCtl {
             idle_ms: AtomicU64::new(DIRTY_IDLE.as_millis() as u64),
             expire_ms: AtomicU64::new(DIRTY_EXPIRE.as_millis() as u64),
             hot_ms: AtomicU64::new(HOT_WINDOW.as_millis() as u64),
-            clock_offset_ms: AtomicU64::new(0),
+            clock,
             empty_pass: raw::atomic::AtomicBool::new(false),
             throttled_now: raw::atomic::AtomicUsize::new(0),
             passes: AtomicU64::new(0),
@@ -992,11 +991,13 @@ impl FlushCtl {
         }
     }
 
-    /// The flusher clock: ms since a process epoch plus the test offset,
-    /// always at least 1 (0 means "none" in the cell times).
+    /// The flusher clock: ms of the clock of the file system plus 1, so it
+    /// is always at least 1 (0 means "none" in the cell times). With the
+    /// system clock it starts at the store open; the cell times are only
+    /// compared with each other. A test moves it with the clock of the
+    /// file system (a `ManualClock`).
     pub(crate) fn now_ms(&self) -> u64 {
-        let base = CLOCK_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
-        base + 1 + self.clock_offset_ms.load(Ordering::Relaxed)
+        self.clock.now().as_millis() as u64 + 1
     }
 
     /// Wake throttled writers after the total fell. The lock is taken and
@@ -1427,6 +1428,7 @@ impl SliceFsFilesystem {
         let content = Arc::clone(io.lock().unwrap().store());
         let cs = Arc::clone(&content);
         meta.set_pre_root_sync(Arc::new(move || cs.sync().map_err(std::io::Error::other)));
+        let clock = content.clock();
         Self {
             meta: Arc::new(meta),
             io,
@@ -1460,7 +1462,7 @@ impl SliceFsFilesystem {
             step_wait_ms: AtomicU64::new(STEP_WAIT.as_millis() as u64),
             store_busy_limit_ms: AtomicU64::new(STORE_BUSY_RETRY_MAX.as_millis() as u64),
             store_busy_retries: AtomicU64::new(0),
-            flush_ctl: Arc::new(FlushCtl::new()),
+            flush_ctl: Arc::new(FlushCtl::new(clock)),
             shut_down: AtomicBool::new(false),
             final_commit_ok: AtomicBool::new(false),
             gate_xwaiters: raw::atomic::AtomicUsize::new(0),
@@ -1647,9 +1649,16 @@ impl SliceFsFilesystem {
     }
 
     /// Test hook: pause (`true`) or resume the flusher. A paused flusher
-    /// makes no pass; a resumed one makes a pass at once.
+    /// makes no pass; a resumed one makes a pass at once. The resume is a
+    /// kick: a flusher that is not in its wait at the notify sees it at its
+    /// next wait, and does not wait for its timed pass (on a manual clock
+    /// that pass does not come).
     pub fn test_pause_flusher(&self, paused: bool) {
-        self.flush_ctl.flags.lock().paused = paused;
+        let mut f = self.flush_ctl.flags.lock();
+        f.paused = paused;
+        if !paused {
+            f.kicked = true;
+        }
         self.flush_ctl.wake.notify_all();
     }
 
@@ -1676,11 +1685,6 @@ impl SliceFsFilesystem {
     /// Test hook: set the hot window (`HOT_WINDOW`).
     pub fn test_set_hot_window(&self, ms: u64) {
         self.flush_ctl.hot_ms.store(ms, Ordering::Relaxed);
-    }
-
-    /// Test hook: move the flusher clock of this file system forward.
-    pub fn test_advance_clock(&self, ms: u64) {
-        self.flush_ctl.clock_offset_ms.fetch_add(ms, Ordering::Relaxed);
     }
 
     /// Test hook: the writers in a throttle wait now.
@@ -2253,10 +2257,14 @@ impl SliceFsFilesystem {
 /// passed (returns true: the writer pays). A free function, so the dirty
 /// budget model (`loom_tests`) runs it with a model total.
 pub(crate) fn throttle_wait(ctl: &FlushCtl, now: impl Fn() -> (usize, usize)) -> bool {
+    // The start is read before the writer shows in `throttled_now`: a test
+    // that moves the clock when it sees the writer does not move the limit.
+    let start = ctl.clock.now();
+    let deadline = start.saturating_add(Duration::from_millis(ctl.throttle_wait_ms.load(Ordering::Relaxed)));
     ctl.throttled.fetch_add(1, Ordering::Relaxed);
     let _now = ThrottledNow::enter(&ctl.throttled_now);
-    let start = Instant::now();
-    let deadline = start + Duration::from_millis(ctl.throttle_wait_ms.load(Ordering::Relaxed));
+    // The whole wait in one scope (see `SliceScope`).
+    let scope = storage_engine::SliceScope::new(&*ctl.clock);
     let mut flags = ctl.flags.lock();
     // Only a pass with a higher number began after this point.
     let seen = flags.pass_begun;
@@ -2277,15 +2285,16 @@ pub(crate) fn throttle_wait(ctl: &FlushCtl, now: impl Fn() -> (usize, usize)) ->
             ctl.no_room_exits.fetch_add(1, Ordering::Relaxed);
             break true;
         }
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = deadline.saturating_sub(ctl.clock.now());
         if left.is_zero() {
             ctl.timeouts.fetch_add(1, Ordering::Relaxed);
             break true;
         }
-        ctl.freed.wait_for(&mut flags, left.min(THROTTLE_SLICE));
+        ctl.freed.wait_for(&mut flags, scope.slice(left).min(THROTTLE_SLICE));
     };
     drop(flags);
-    ctl.max_wait_ms.fetch_max(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    drop(scope);
+    ctl.max_wait_ms.fetch_max(ctl.clock.now().saturating_sub(start).as_millis() as u64, Ordering::Relaxed);
     pay
 }
 
@@ -3063,7 +3072,8 @@ impl SliceFsFilesystem {
             libc::EIO
         };
         let size = plan.size;
-        let t0 = std::time::Instant::now();
+        let clock = self.clock();
+        let t0 = clock.now();
         let ranges = src.extent_ranges();
         let (taken_n, taken_bytes) = (ranges.len(), ranges.iter().map(|r| r.end - r.start).sum::<u64>());
         let (root, stats, base_bytes) = if size == 0 {
@@ -3074,7 +3084,7 @@ impl SliceFsFilesystem {
                 .map_err(store_err)?;
             (Some(k), stats, src_io.base_bytes)
         };
-        let splice_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let splice_ms = clock.now().saturating_sub(t0).as_secs_f64() * 1000.0;
         // A size-0 root gets the empty manifest node here too, so Phase C
         // only swaps digests.
         let digest = self.meta.prepare_manifest(root.as_slice()).map_err(|_| libc::EIO)?;
@@ -4209,9 +4219,10 @@ impl SliceFsFilesystem {
     /// Each commit of a mount goes through here, so its log line names the
     /// commit and its parent ([`commit_cut_line`]).
     pub fn commit_cut_finish_outcome(&self, cut: CommitCut<'_>) -> Result<metadata::store::CommitOutcome, MetaError> {
-        let t = std::time::Instant::now();
+        let clock = self.clock();
+        let t = clock.now();
         let outcome = self.meta.finish_commit_outcome(cut.prepared)?;
-        eprintln!("[t={}]{}", crate::util::epoch(), commit_cut_line(t.elapsed().as_millis(), &outcome));
+        eprintln!("[t={}]{}", crate::util::epoch(), commit_cut_line(clock.now().saturating_sub(t).as_millis(), &outcome));
         Ok(outcome)
     }
 
@@ -4281,10 +4292,11 @@ impl SliceFsFilesystem {
                 items.push(Item { ino, time, ctime, what });
             }
         }
-        let t_commit = std::time::Instant::now();
+        let clock = self.clock();
+        let t_commit = clock.now();
         let prepared = self.meta.begin_commit_with(message)?;
-        let commit_ms = t_commit.elapsed().as_millis();
-        let t_relog = std::time::Instant::now();
+        let commit_ms = clock.now().saturating_sub(t_commit).as_millis();
+        let t_relog = clock.now();
         // These records go into the new generation of the log, after the cut
         // and before any later request. When the head is committed, the journal
         // drops the records before the cut, so these are then the only copy of
@@ -4348,7 +4360,7 @@ impl SliceFsFilesystem {
             Ok(relog_bytes)
         })()?;
         self.last_relog_bytes.store(relog_bytes, Ordering::Relaxed);
-        let relog_ms = t_relog.elapsed().as_millis();
+        let relog_ms = clock.now().saturating_sub(t_relog).as_millis();
         eprintln!("[t={}][commit-cut] begin_ms={commit_ms} relog_bytes={relog_bytes} relog_ms={relog_ms}",
             crate::util::epoch());
         Ok(CommitCut { prepared })
@@ -5965,6 +5977,7 @@ mod tests {
     use super::*;
     use metadata::store::DictMetadataStore;
     use metadata::store_io::StoreIo;
+    use std::time::Instant;
     use slicefs_traits::metadata::{InodeMeta, MetadataStore};
     use tempfile::TempDir;
 
@@ -6010,6 +6023,55 @@ mod tests {
         }
         g.stepping = None;
         assert_eq!(g.wait_step(), Ok(()), "no step in flight: nothing to wait for");
+    }
+
+    /// A file system whose content store is on `clock`.
+    fn fs_on(dir: &TempDir, clock: Arc<dyn storage_engine::Clock>) -> SliceFsFilesystem {
+        let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
+        store.clock = clock;
+        let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
+        let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
+        SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None)
+    }
+
+    /// A step in flight with no progress, a step slice of one hour, and a
+    /// request of 10 s on a manual clock: the waiter gets EIO when the
+    /// clock passes the request deadline, with no real wait of 10 s.
+    #[test]
+    fn wait_step_ends_at_the_deadline_of_the_manual_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = storage_engine::ManualClock::new();
+        let fs = fs_on(&dir, manual.clone());
+        fs.test_set_step_wait(Duration::from_secs(3600));
+        let cell = FileCell::new(5);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let (fs, cell, manual) = (&fs, &cell, &manual);
+            s.spawn(move || {
+                let mut g = fs.lock_cell(cell);
+                g.stepping = Some(StepToken::default());
+                let r = {
+                    let _scope = crate::request::RequestScope::enter(manual.clone(), Duration::from_secs(10));
+                    // The deadline is set before the clock moves.
+                    ready_tx.send(()).unwrap();
+                    g.wait_step()
+                };
+                g.stepping = None;
+                tx.send(r).unwrap();
+            });
+            ready_rx.recv_timeout(Duration::from_secs(10)).expect("the waiter is in its request");
+            // The waiter waits on the clock before the clock moves: an
+            // advance before its wait would only make the request expired.
+            let start = Instant::now();
+            while manual.next_deadline() != Some(Duration::from_secs(10)) {
+                assert!(start.elapsed() < Duration::from_secs(5), "the step waiter does not wait on the manual clock");
+                std::thread::yield_now();
+            }
+            manual.advance(Duration::from_secs(10));
+            let r = rx.recv_timeout(Duration::from_secs(5)).expect("the waiter ends at the deadline of the manual clock");
+            assert_eq!(r, Err(libc::EIO));
+        });
     }
 
     /// With the gate held exclusive by another thread, a reader in a scope
@@ -8011,7 +8073,7 @@ mod loom_tests {
     /// `wait_for` never times out anyway. So a lost wakeup shows as a
     /// deadlock report, not as a slow pass (RESEARCH Pitfall 4).
     fn model_ctl() -> Arc<FlushCtl> {
-        let ctl = FlushCtl::new();
+        let ctl = FlushCtl::new(Arc::new(storage_engine::SystemClock::default()));
         ctl.throttle_wait_ms.store(3_600_000, Ordering::Relaxed);
         ctl.pass_ms.store(3_600_000, Ordering::Relaxed);
         ctl.running.store(true, Ordering::Release);

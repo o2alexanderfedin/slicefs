@@ -1,10 +1,10 @@
 //! The takeover of a branch by the machine that had it (issue #313).
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use storage::SharedDir;
-use storage_engine::{BranchLog, DirHome, HostIds, OpenOptions, Store, Tuning, Verdict};
+use storage_engine::{BranchLog, Clock, DirHome, HostIds, ManualClock, OpenOptions, Store, Tuning, Verdict};
 
 /// The id of the store of these tests.
 const STORE: [u8; 16] = [0x5e; 16];
@@ -643,12 +643,31 @@ fn ids(boot: u8) -> HostIds {
     HostIds::new(Some([1; 16]), Some([boot; 16]))
 }
 
+/// A real-time watchdog: the process aborts when the test has not dropped the
+/// returned sender after `limit`. A test on a [`ManualClock`] that waits on
+/// another thread has one, so a hang fails CI and does not block it.
+fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        // real time: fixed wait (watchdog): the bound of a hung test
+        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
+            std::process::abort();
+        }
+    });
+    tx
+}
+
 /// What the open of a copy of the journal folder does with a live and a dead
-/// writer of the original: it never counts as the same kernel and file.
+/// writer of the original: it never counts as the same kernel and file. The
+/// store, the renew thread and the opens run on one `ManualClock`.
 #[test]
 fn a_copied_journal_folder_waits_for_expire() {
+    let _dog = watchdog("a_copied_journal_folder_waits_for_expire", Duration::from_secs(120));
+    let clock = ManualClock::new();
     let dir = tempfile::tempdir().unwrap();
-    let s = dir_store(dir.path(), quick());
+    let mut s = dir_store(dir.path(), quick());
+    s.clock = clock.clone();
     let (local, copy) = (dir.path().join("local"), dir.path().join("copy"));
     let (opts, told) = {
         let (o, t) = no_wait();
@@ -660,33 +679,44 @@ fn a_copied_journal_folder_waits_for_expire() {
     log.commit(&w, root, 0, b"", Some(a)).unwrap();
     copy_dir(&local, &copy);
     // The writer lives and renews: the open from the copy is busy, not a takeover.
+    // The renew thread has a track before the test moves the clock, so each
+    // step of the clock waits until its renewal is done.
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let w = Arc::new(w);
+    let (ready, started) = mpsc::channel();
     let renewer = {
-        let (w, stop) = (w.clone(), stop.clone());
-        std::thread::spawn(move || {
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                w.renew().unwrap();
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        })
+        let (w, stop, clock) = (w.clone(), stop.clone(), clock.clone());
+        std::thread::Builder::new()
+            .name("renewer".into())
+            .spawn(move || {
+                let _track = clock.track("renewer");
+                ready.send(()).unwrap();
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    w.renew().unwrap();
+                    clock.sleep(Duration::from_millis(50));
+                }
+            })
+            .unwrap()
     };
+    started.recv().unwrap();
     let waits = Arc::new(Mutex::new(0usize));
     let counting = {
         let waits = waits.clone();
         OpenOptions { on_wait: Some(Arc::new(move |_| *waits.lock().unwrap() += 1)), ..opts.clone() }
     };
-    let e = BranchLog::open_with(&s, "b", &DirHome::with_ids(&copy, ids(7)), &counting);
+    let e = clock.drive(s.t.poll, s.t.expire * 4, || BranchLog::open_with(&s, "b", &DirHome::with_ids(&copy, ids(7)), &counting));
     assert!(matches!(e, Err(storage_engine::Error::BranchBusy)), "{:?}", e.map(|_| ()));
     // No count of looks here: a live writer can renew before the first look.
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    // The renew thread sleeps on the clock: one more step wakes it, and it sees the flag.
+    clock.advance(Duration::from_millis(50));
     renewer.join().unwrap();
     // The writer dies: the copy waits the whole `expire`, and it is no row 1.
     drop((w, log));
-    let start = Instant::now();
+    let start = clock.now();
     *waits.lock().unwrap() = 0;
-    let (_w, _log) = BranchLog::open_with(&s, "b", &DirHome::with_ids(&copy, ids(7)), &counting).unwrap();
-    assert!(start.elapsed() >= s.t.expire, "{:?}", start.elapsed());
+    let (_w, _log) = clock.drive(s.t.poll, s.t.expire * 4, || BranchLog::open_with(&s, "b", &DirHome::with_ids(&copy, ids(7)), &counting)).unwrap();
+    assert!(clock.now() - start >= s.t.expire, "{:?}", clock.now() - start);
     assert!(*waits.lock().unwrap() > 0);
     assert!(told.lock().unwrap().is_empty(), "no verdict for a copy");
 }

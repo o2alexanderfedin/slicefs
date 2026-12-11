@@ -915,16 +915,16 @@ mod tests {
             let _ = tx.send(send(&app(), &s, commit_op()).map(|_| ()).map_err(|e| e.to_string()));
         });
         let t = Instant::now();
-        loop {
-            let req = std::fs::read_dir(&ctl).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|x| x == "req"));
-            if let Some(req) = req {
-                // The cleanup of a new mount start.
-                std::fs::remove_file(req).unwrap();
-                break;
+        let req = loop {
+            if let Some(req) = std::fs::read_dir(&ctl).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|x| x == "req")) {
+                break req;
             }
             assert!(t.elapsed() < Duration::from_secs(10), "the client wrote no request");
+            // real time: event poll: the in-process ctl client writes its request file on real time
             std::thread::sleep(Duration::from_millis(5));
-        }
+        };
+        // The cleanup of a new mount start.
+        std::fs::remove_file(req).unwrap();
         let err = rx.recv_timeout(Duration::from_secs(5)).expect("send stopped").unwrap_err();
         let prefix = format!("the files of request {}/", ctl.display());
         assert!(err.starts_with(&prefix), "{err}");

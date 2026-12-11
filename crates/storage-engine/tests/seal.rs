@@ -1,8 +1,8 @@
 //! A full pack uploads with no writer lock held, and at most
 //! `seals_in_flight` packs upload at the same time.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use storage::mem_shared::{MemShared, Switch};
 use storage::{PackName, SharedPacks};
@@ -54,6 +54,25 @@ fn until(what: &dyn Fn() -> String, mut cond: impl FnMut() -> bool) {
     }
 }
 
+/// The real time after which the watchdog of a test aborts the process.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// A real-time watchdog: the process aborts when the test has not dropped the
+/// returned sender after `limit`. A call that waits for a parked upload never
+/// returns (the test lets the upload go only after the call), so the watchdog
+/// turns that hang into a failure.
+fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        // real time: fixed wait (watchdog): a hang guard, not a check of how long a call takes
+        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
+            std::process::abort();
+        }
+    });
+    tx
+}
+
 /// Waits until the test backend has `n` parked pack writes.
 fn wait_held(m: &MemShared, n: usize) {
     until(&|| format!("held writes: {}", m.held_writes()), || m.held_writes() == n);
@@ -65,8 +84,12 @@ fn pairs(r: &Reader, put: &[(ObjectId, Vec<u8>)]) {
     }
 }
 
+/// The put and the gets return while the upload of the full pack is still
+/// parked: the test lets the upload go only after them, so a call that waited
+/// for it would never return, and the watchdog fails the test.
 #[test]
 fn put_passes_a_held_seal() {
+    let _dog = watchdog("put_passes_a_held_seal", LIMIT);
     let m = Arc::new(MemShared::new());
     let s = store(
         &m,
@@ -83,14 +106,12 @@ fn put_passes_a_held_seal() {
         // The third put fills the pack, and its upload waits in the backend.
         let a = sc.spawn(|| data[..3].iter().map(|d| w.put(d).unwrap()).collect::<Vec<_>>());
         wait_held(&m, 1);
-        let start = Instant::now();
         let id4 = w.put(&data[3]).unwrap();
         assert_eq!(w.get(&id4).unwrap(), data[3], "from the open pack");
         let first = storage_engine::object_id(&data[0]);
         assert_eq!(w.get(&first).unwrap(), data[0], "from the pack that waits");
         assert!(w.contains(&first).unwrap());
-        assert!(start.elapsed() < Duration::from_secs(2), "a put waited");
-        assert_eq!(m.held_writes(), 1);
+        assert_eq!(m.held_writes(), 1, "the calls returned while the upload is parked");
         m.hold_writes(false);
         let ids = a.join().unwrap();
         put.extend(ids.into_iter().chain([id4]).zip(data.iter().cloned()));
@@ -310,12 +331,16 @@ fn a_zstd_level_that_zstd_does_not_know_is_refused() {
 
 /// A put that needs a slot, when every slot waits in the backend, gives
 /// `Busy` after `slot_wait`. Nothing is lost: the writer works, and the same
-/// put works after the uploads end.
+/// put works after the uploads end. The store runs on a `ManualClock`: the
+/// wait is virtual time, and the limit of the drive is the upper check.
 #[test]
 fn a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy() {
+    let _dog = watchdog("a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy", LIMIT);
     let m = Arc::new(MemShared::new());
     let wait = Duration::from_millis(100);
-    let s = store(&m, Tuning { pack_objects: 2, seals_in_flight: 2, slot_wait: wait, ..Tuning::default() });
+    let mut s = store(&m, Tuning { pack_objects: 2, seals_in_flight: 2, slot_wait: wait, ..Tuning::default() });
+    let manual = ManualClock::new();
+    s.clock = manual.clone();
     let w = branch(&s);
     let data: Vec<Vec<u8>> = (0..7).map(|n| noise(n, OBJECT)).collect();
     m.hold_writes(true);
@@ -331,11 +356,14 @@ fn a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy() {
         }));
         wait_held(&m, 2);
         w.put(&data[5]).unwrap();
-        let start = Instant::now();
-        let err = w.put(&data[6]).unwrap_err();
-        let took = start.elapsed();
+        let start = manual.now();
+        let step = Duration::from_millis(10);
+        // A drive can pass a deadline by up to one step: the limit is
+        // `slot_wait` and a few steps.
+        let err = manual.drive(step, wait + 5 * step, || w.put(&data[6])).unwrap_err();
         assert!(matches!(err, Error::Busy(d) if d == wait), "{err:?}");
-        assert!(took >= wait && took < Duration::from_secs(5), "{took:?}");
+        let waited = manual.now() - start;
+        assert!(waited >= wait, "the clock moved {waited:?}");
         m.hold_writes(false);
         a.join().unwrap();
         b.join().unwrap();

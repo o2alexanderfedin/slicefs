@@ -82,6 +82,7 @@ fn wait_container_age() {
     }
     let age = up - start_ticks / hz;
     if age < 45.0 {
+        // real time: fixed wait (other-process): the container must be 45 s old before a FUSE mount (OrbStack holds new mounts)
         thread::sleep(Duration::from_secs_f64((45.0 - age).min(45.0)));
     }
 }
@@ -131,6 +132,7 @@ fn mount(store: &Path, mp: &Path, workers: usize) -> Mounted {
             panic!("run_mount ended before the mount appeared: {r:?}");
         }
         assert!(Instant::now() < deadline, "no mount at {} after {WAIT:?}", mp.display());
+        // real time: event poll: the FUSE mount appears in the mount table (no event; a real mount)
         thread::sleep(Duration::from_millis(20));
     }
     Mounted { mp: mp.to_path_buf(), store: store.to_path_buf(), done, thread: Some(thread) }
@@ -167,6 +169,7 @@ impl Mounted {
             }
             // EBUSY just after the last close: try again, bounded.
             assert!(Instant::now() < deadline, "cannot unmount {}", mp.display());
+            // real time: fixed wait (other-process): the pause of an unmount retry while the FUSE mount is busy (EBUSY)
             thread::sleep(Duration::from_millis(50));
         }
         let r = self
