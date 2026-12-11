@@ -334,7 +334,8 @@ Overlay tests:
 ## Crash tests
 
 This part has a random crash test and a soak (a long run with no crash)
-of a live mount, on Linux in Docker. The parts:
+of a live mount, on Linux in Docker. It also has an in-process crash suite
+with no mount. The parts:
 - `crates/slicefs-cli/examples/crash_load/`: the load and the check tool
   (`crash_load`). It keeps an exact model of each subtree.
 - `scripts/docker-linux-test/crash.sh`: the driver in the container.
@@ -342,7 +343,74 @@ of a live mount, on Linux in Docker. The parts:
   sets the seed and starts the containers.
 - `run.sh crash kill`, `run.sh crash stop` and `run.sh soak`: the cases of
   `scripts/docker-linux-test/run.sh` that start `crash-host.sh`.
+- `crates/slicefs-cli/tests/crash_inproc/`: the in-process suite (the test
+  target `crash_inproc`). It has two hosts in one process, a fault backend
+  and a manual clock. See "The in-process suite".
 - `.github/workflows/crash.yml`: the CI jobs.
+
+### The in-process suite
+
+The test target `crash_inproc` of `slicefs-cli` is a crash test with no
+mount and no Docker. The two hosts are in one process and use one
+`ManualClock` (a clock that moves only when the test moves it). Thus the
+wait for the end of a lease takes no real time.
+
+A round:
+1. Host A opens the store through a fault backend (a test wrapper around
+   the store). It runs a load of 16 to 40 operations from the generator of
+   `crash_load`. During the load, the test moves the clock in 3 to 5 steps
+   of 6 s. Thus the commit timer (each 5.5 s) and the lease renewal (each
+   5 s) run.
+2. Host A halts at the stop that the seed selects. A halted call waits on
+   the clock and makes no more store calls.
+3. Host B opens the same store with a copy of the journal folder of A. It
+   gets the branch only after the lease of A ends (60 s of virtual time).
+   Then it replays the write log and runs GC.
+4. The check of `crash_load` runs on the tree of B in the crashed mode.
+
+The stop class of a seed is the seed modulo 6:
+
+| Class | Where host A halts |
+|---|---|
+| `any` | at the n-th call that changes the store |
+| `pack-write` | at the n-th pack write |
+| `commit-swap` | at the n-th branch swap of the commit thread |
+| `renew-swap` | at the n-th branch swap of the lease renewal thread |
+| `after-op` | after operation k of the load |
+| `end` | after the last operation |
+
+The settings (environment variables):
+
+| Setting | Default | Use |
+|---|---|---|
+| `SLICEFS_CRASH_SEEDS` | 6 | The round count of the test `crash_rounds` (1 to 1000). |
+| `SLICEFS_CRASH_SEED` | - | The seed of the test `one_seed` (16 hex digits). It replays one round. |
+
+```
+cargo test -p slicefs-cli --test crash_inproc
+SLICEFS_CRASH_SEEDS=18 scripts/docker-linux-test/run.sh crash-inproc --exact crash_rounds --nocapture
+SLICEFS_CRASH_SEED=<16 hex> cargo test -p slicefs-cli --test crash_inproc -- --exact one_seed --nocapture
+```
+
+Each failed round prints its seed and the command that replays it.
+
+The control round `a_live_host_a_keeps_the_branch_busy_for_host_b`: host A
+stays alive and renews its lease. The open of host B must fail with a busy
+error before the lease ends. After that, A must still write and commit.
+Thus a takeover of a live host makes the suite fail.
+
+In CI, the step "In-process crash suite (VT-04)" of the linux and the
+macos job of `ci.yml` runs `crash_rounds` with 18 seeds on each PR.
+`cargo test --workspace` runs the whole target with the default count.
+
+The suite does not cover these cases:
+- a stop between a journal append and its sync;
+- a torn journal tail;
+- the loss of bytes that only the cache of the OS held;
+- real file descriptors and the FUSE connection at a kill.
+
+`crash.yml` covers them with a real `kill -9` and a `docker kill`. For torn
+tails, there is also `crates/storage-engine/tests/branch_log_faults.rs`.
 
 ### The load
 
@@ -727,7 +795,13 @@ CI uploads `CRASH_OUT` as an artifact of each job.
   checks out `develop`.
 - By hand in Actions ("Run workflow"): the mode (both, kill, stop or soak),
   the rounds (1 to 50), the seed and the soak hours (1 to 5).
-- Not on PRs. The soak runs only by hand or from a `ci/soak/` branch.
+- `crash.yml` does not run on PRs. The in-process suite runs in `ci.yml`
+  on each PR, thus it is part of `gh pr checks`. A `crash.yml` run on a PR
+  head is optional and does not gate the merge (owner decision
+  2026-12-10). The nightly run on `develop` is the safety check. Before the
+  real release, a `crash.yml` run on `develop` must pass: `release.yml`
+  checks it with `scripts/release/crash-gate.sh`. The soak runs only by
+  hand or from a `ci/soak/` branch.
 - The CI jobs build the daemon and `crash_load` in a step before the test,
   so the 600 s wait of the stop mode does not include a build with no
   cache.

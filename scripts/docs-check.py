@@ -45,6 +45,9 @@ FLAGS_OTHER = {
     "--reflink": "cp",
     "--release": "cargo",
     "--workspace": "cargo",
+    "--test": "cargo",
+    "--exact": "cargo test (the test binary)",
+    "--nocapture": "cargo test (the test binary)",
     "--verify-tag": "gh release edit",
     "--tags": "git ls-remote",
 }

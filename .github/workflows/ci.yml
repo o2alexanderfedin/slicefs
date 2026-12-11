@@ -74,6 +74,17 @@ jobs:
           scripts/docker-linux-test/run.sh all 2>&1 | tee "$RUNNER_TEMP/all.log"
           grep -q 'Workers: 4 (set)' "$RUNNER_TEMP/all.log" || { echo "no 'Workers: 4 (set)' line in the output"; exit 1; }
 
+      # VT-04: the seeded rounds of the in-process crash suite
+      # (crates/slicefs-cli/tests/crash_inproc) with a fixed round count, set
+      # here and in the macos job. The step before built the test and ran the
+      # whole target with the default count. A failed round prints the command
+      # that replays it (SLICEFS_CRASH_SEED). Larger counts run by hand.
+      - name: In-process crash suite (VT-04)
+        timeout-minutes: 10
+        env:
+          SLICEFS_CRASH_SEEDS: "18"
+        run: scripts/docker-linux-test/run.sh crash-inproc --exact crash_rounds the_fixed_seeds_hit_every_kind_of_stop --nocapture
+
       - name: Live checks (read-only mount, crash + remount)
         run: |
           set -o pipefail
@@ -115,6 +126,14 @@ jobs:
       # The build finds FUSE-T through .pkgconfig/fuse.pc (.cargo/config.toml).
       - name: cargo test --workspace
         run: cargo test --workspace
+
+      # VT-04: the seeded rounds of the in-process crash suite with the round
+      # count of the linux job (see the comment there).
+      - name: In-process crash suite (VT-04)
+        timeout-minutes: 10
+        env:
+          SLICEFS_CRASH_SEEDS: "18"
+        run: cargo test -p slicefs-cli --test crash_inproc -- --exact crash_rounds the_fixed_seeds_hit_every_kind_of_stop --nocapture
 
       - name: The daemon has no S3, async or TLS crate
         run: scripts/storage-s3/check-daemon.sh
