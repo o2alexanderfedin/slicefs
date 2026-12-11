@@ -527,6 +527,7 @@ fn client(dir: &Path, tag: &str, args: &[&OsStr]) -> Run {
             let _ = child.wait();
             panic!("the client ran for more than {DEADLINE:?}; stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
         }
+        // real time: fixed wait (other-process): the pause of a poll for the end of the client child process
         std::thread::sleep(Duration::from_millis(20));
     };
     Run { code: status.code(), stdout: std::fs::read_to_string(&out).unwrap(), stderr: std::fs::read_to_string(&err).unwrap() }

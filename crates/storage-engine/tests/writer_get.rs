@@ -179,6 +179,7 @@ fn put_passes_a_held_read() {
     let end = Instant::now() + Duration::from_secs(20);
     while m.held_reads() == 0 {
         assert!(Instant::now() < end, "the read never reached the backend");
+        // real time: event poll: the held count of the test backend (no event; storage is out of Phase 45 scope)
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(m.fired(Switch::HoldReads) > 0);
