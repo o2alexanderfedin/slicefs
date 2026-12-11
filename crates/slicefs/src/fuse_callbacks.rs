@@ -1375,6 +1375,7 @@ mod tests {
         fs.start_flusher();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !fs.test_flusher_running() && Instant::now() < deadline {
+            // real time: event poll: the start of the flusher thread
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(fs.test_flusher_running(), "the flusher runs");
@@ -1382,6 +1383,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (s, f) = (Arc::clone(&seen), Arc::clone(&fs));
         mfs.run(0, move || {
+            // real time: fixed wait (#466): keeps the job in flight while destroy drains; needs an event for "destroy waits"
             std::thread::sleep(Duration::from_millis(100));
             s.lock().unwrap().push((f.is_shut_down(), f.test_flusher_running()));
         });
