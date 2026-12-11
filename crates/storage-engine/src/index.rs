@@ -531,6 +531,45 @@ mod tests {
     use crate::pack::object_id;
     use storage::TempScratch;
 
+    /// A scratch that counts its reads.
+    struct CountReads {
+        inner: TempScratch,
+        reads: AtomicU64,
+    }
+
+    impl Scratch for CountReads {
+        fn create(&self, name: &str) -> Result<()> {
+            self.inner.create(name)
+        }
+
+        fn write(&self, name: &str, off: u64, data: &[u8]) -> Result<()> {
+            self.inner.write(name, off, data)
+        }
+
+        fn read(&self, name: &str, off: u64, buf: &mut [u8]) -> Result<()> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read(name, off, buf)
+        }
+
+        fn remove(&self, name: &str) -> Result<()> {
+            self.inner.remove(name)
+        }
+    }
+
+    /// An index with one file run of 20,000 ids: 313 blocks, so 2 levels of
+    /// fences.
+    fn two_levels(s: Arc<dyn Scratch>, cache: usize) -> Index {
+        let mut ix = Index::new(s, 20_000, cache);
+        for n in 0..20_000 {
+            let (id, l) = entry(n, 1);
+            ix.add(id, l).unwrap();
+        }
+        assert_eq!(ix.run_count(), 1);
+        let Run::File(f) = &*ix.runs[0] else { panic!("a file") };
+        assert_eq!(f.depth(), 2);
+        ix
+    }
+
     fn entry(n: u64, pack: u64) -> (ObjectId, Loc) {
         let loc = Loc {
             pack,
@@ -547,7 +586,7 @@ mod tests {
     fn the_newest_place_counts() {
         let dir = tempfile::tempdir().unwrap();
         for in_ram in [1, 7, 10_000] {
-            let mut ix = Index::new(Arc::new(TempScratch::new(dir.path())), in_ram);
+            let mut ix = Index::new(Arc::new(TempScratch::new(dir.path())), in_ram, DEFAULT_CACHE);
             let mut want = BTreeMap::new();
             for (pack, range) in [(1, 0..500u64), (2, 300..431), (3, 900..901)] {
                 for n in range {
@@ -570,7 +609,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s: Arc<dyn Scratch> = Arc::new(TempScratch::new(dir.path()));
         let map = (0..200).map(|n| entry(n, 1)).collect();
-        let run = merged(&s, &[Arc::new(Run::Mem(map))]).unwrap();
+        let cache = Arc::new(PageCache::new(DEFAULT_CACHE));
+        let run = merged(&s, &cache, &[Arc::new(Run::Mem(map))]).unwrap();
         let Run::File(f) = &run else { panic!("a file") };
         s.write(&f.name, 5, b"x").unwrap();
         let e = (0..200).find_map(|n| run.find(&entry(n, 1).0).err());
@@ -581,7 +621,7 @@ mod tests {
     #[test]
     fn the_peak_holds_what_the_index_holds() {
         let dir = tempfile::tempdir().unwrap();
-        let mut ix = Index::new(Arc::new(TempScratch::new(dir.path())), 64);
+        let mut ix = Index::new(Arc::new(TempScratch::new(dir.path())), 64, DEFAULT_CACHE);
         for n in 0..5_000 {
             let (id, l) = entry(n, 1);
             ix.add(id, l).unwrap();
@@ -595,5 +635,68 @@ mod tests {
         assert_eq!(ix.find(&id).unwrap(), Some(l));
         ix.clear_cache();
         assert_eq!(ix.find(&id).unwrap(), Some(l));
+    }
+
+    #[test]
+    fn a_two_level_fence_tree_finds_every_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = two_levels(Arc::new(TempScratch::new(dir.path())), 1 << 20);
+        for n in 0..20_000 {
+            let (id, l) = entry(n, 1);
+            assert_eq!(ix.find(&id).unwrap(), Some(l));
+        }
+        for n in 20_000..21_000 {
+            assert_eq!(ix.find(&entry(n, 1).0).unwrap(), None);
+        }
+        // At the edge of a level: 123 blocks have 1 level, 124 blocks have 2.
+        let s: Arc<dyn Scratch> = Arc::new(TempScratch::new(dir.path()));
+        let cache = Arc::new(PageCache::new(DEFAULT_CACHE));
+        for (count, depth) in [(123 * 64, 1), (123 * 64 + 1, 2)] {
+            let map = (0..count).map(|n| entry(n, 1)).collect();
+            let run = merged(&s, &cache, &[Arc::new(Run::Mem(map))]).unwrap();
+            let Run::File(f) = &run else { panic!("a file") };
+            assert_eq!(f.depth(), depth);
+            for n in 0..count {
+                let (id, l) = entry(n, 1);
+                assert_eq!(run.find(&id).unwrap(), Some(l));
+            }
+        }
+    }
+
+    /// A warm hit reads the block only; a cold hit also reads the fence
+    /// pages, one for each level.
+    #[test]
+    fn a_warm_hit_reads_one_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(CountReads {
+            inner: TempScratch::new(dir.path()),
+            reads: AtomicU64::new(0),
+        });
+        let ix = two_levels(s.clone(), 1 << 20);
+        let ids: Vec<_> = (0..20_000).map(|n| entry(n, 1).0).collect();
+        for id in &ids {
+            assert!(ix.find(id).unwrap().is_some());
+        }
+        let before = s.reads.load(Ordering::Relaxed);
+        for id in &ids {
+            assert!(ix.find(id).unwrap().is_some());
+        }
+        assert_eq!(s.reads.load(Ordering::Relaxed) - before, 20_000);
+        ix.clear_cache();
+        let before = s.reads.load(Ordering::Relaxed);
+        assert!(ix.find(&ids[0]).unwrap().is_some());
+        assert_eq!(s.reads.load(Ordering::Relaxed) - before, 3);
+    }
+
+    #[test]
+    fn a_zero_budget_still_finds() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = two_levels(Arc::new(TempScratch::new(dir.path())), 0);
+        let held = ix.held_bytes();
+        for n in 0..20_000 {
+            let (id, l) = entry(n, 1);
+            assert_eq!(ix.find(&id).unwrap(), Some(l));
+        }
+        assert_eq!(ix.held_bytes(), held);
     }
 }
