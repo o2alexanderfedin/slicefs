@@ -506,6 +506,7 @@ fn temp_child() {
     let parent = std::os::unix::process::parent_id();
     let begin = Instant::now();
     while begin.elapsed() < LIMIT && std::os::unix::process::parent_id() == parent {
+        // real time: event poll: the end of the parent test process (no event; a real process)
         std::thread::sleep(Duration::from_millis(100));
     }
     // The parent is gone or too slow: end with no clean stop, like a kill.
@@ -538,6 +539,7 @@ fn spawn_temp_mount(dir: &Path, store: &Path, hash: &str) -> Child {
             let _ = child.wait();
             panic!("the child was not ready after {LIMIT:?}");
         }
+        // real time: fixed wait (other-process): the pause of a poll for the READY line of the child process
         std::thread::sleep(Duration::from_millis(50));
     }
 }

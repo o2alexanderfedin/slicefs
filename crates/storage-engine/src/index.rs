@@ -23,6 +23,26 @@ const WRITE: usize = 256 << 10;
 const BITS: u64 = 10;
 const PROBES: usize = 7;
 
+/// The RAM margin of #227 (an owner value; Phase 47 research flag): the
+/// structural peak of the index at 10 times the ids is at most this times
+/// the peak at 1 times. `tests/index_memory.rs` and `index-bench --compare`
+/// read it from here; there is no copy of the value. The recommended default
+/// stays until the owner sets it.
+#[cfg_attr(not(feature = "index-internals"), allow(dead_code, reason = "used by index-bench and the tests through the feature"))]
+pub const INDEX_RAM_MARGIN: f64 = 1.25;
+/// The lookup margin of #227 (an owner value; Phase 47 research flag): a
+/// warm lookup of the new index takes at most this times the ns of the
+/// baseline. `index-bench --compare` reads it from here; there is no copy of
+/// the value. The recommended default stays until the owner sets it.
+#[cfg_attr(not(feature = "index-internals"), allow(dead_code, reason = "used by index-bench and the tests through the feature"))]
+pub const INDEX_LOOKUP_MARGIN: f64 = 2.0;
+/// The bytes of one entry of a map in RAM: an estimate, which index-bench
+/// checks against the heap.
+const MEM_ENTRY: usize = 96;
+/// The bytes of one run besides its buffers: an estimate, which index-bench
+/// checks against the heap.
+const RUN_FIXED: usize = 192;
+
 /// Makes scratch names that no other session of this process takes.
 static NAMES: AtomicU64 = AtomicU64::new(0);
 
@@ -85,6 +105,11 @@ impl Drop for FileRun {
 }
 
 impl FileRun {
+    /// The bytes of the filter and of the first ids.
+    fn held_bytes(&self) -> usize {
+        self.bloom.0.capacity() * 8 + self.first.capacity() * size_of::<ObjectId>()
+    }
+
     fn block(&self, b: usize) -> Result<Vec<(ObjectId, Loc)>> {
         let n = (self.count - (b * BLOCK) as u64).min(BLOCK as u64) as usize;
         let mut buf = vec![0; n * ENTRY + HASH];
@@ -128,6 +153,15 @@ pub enum Run {
 pub type Runs = Vec<Arc<Run>>;
 
 impl Run {
+    /// The bytes that the run holds in RAM.
+    fn held_bytes(&self) -> usize {
+        RUN_FIXED
+            + match self {
+                Run::Mem(m) => m.len() * MEM_ENTRY,
+                Run::File(f) => f.held_bytes(),
+            }
+    }
+
     pub fn count(&self) -> u64 {
         match self {
             Run::Mem(m) => m.len() as u64,
@@ -166,6 +200,9 @@ pub struct Index {
     in_ram: usize,
     mem: BTreeMap<ObjectId, Loc>,
     runs: Runs,
+    /// The most bytes held since `new` or `reset_peak`, with the merges.
+    #[cfg_attr(not(feature = "index-internals"), allow(dead_code, reason = "read by index-bench and the tests through the feature"))]
+    peak: usize,
 }
 
 impl Index {
@@ -175,6 +212,7 @@ impl Index {
             in_ram,
             mem: BTreeMap::new(),
             runs: Vec::new(),
+            peak: 0,
         }
     }
 
@@ -184,7 +222,8 @@ impl Index {
         if self.mem.len() >= self.in_ram {
             let full = std::mem::take(&mut self.mem);
             self.runs.push(Arc::new(Run::Mem(full)));
-            settle(&self.scratch, &mut self.runs)?;
+            let peak = settle(&self.scratch, &mut self.runs)?;
+            self.peak = self.peak.max(peak);
         }
         Ok(())
     }
@@ -197,12 +236,44 @@ impl Index {
     }
 }
 
+/// What the index holds in RAM, for index-bench and the tests. A model of
+/// the structures, not a heap count.
+#[doc(hidden)]
+#[cfg_attr(not(feature = "index-internals"), allow(dead_code, reason = "used by index-bench and the tests through the feature"))]
+impl Index {
+    /// The map entries, and for each run its fixed bytes, its filter and its
+    /// first ids. The cache bytes are 0: today there is no cache.
+    pub fn held_bytes(&self) -> usize {
+        self.mem.len() * MEM_ENTRY + runs_bytes(&self.runs)
+    }
+
+    /// The most of `held_bytes` since `new` or `reset_peak`, with the bytes
+    /// that a merge holds while it runs.
+    pub fn peak_bytes(&self) -> usize {
+        self.peak.max(self.held_bytes())
+    }
+
+    pub fn reset_peak(&mut self) {
+        self.peak = self.held_bytes();
+    }
+
+    /// Today there is no cache, so this does nothing. From plan 47-03 on it
+    /// empties the page cache.
+    pub fn clear_cache(&self) {}
+
+    pub fn run_count(&self) -> usize {
+        self.runs.len()
+    }
+}
+
 /// Walks one run. It holds one block.
 struct Cursor {
     run: Arc<Run>,
     /// For a map: give ids after this one.
     after: Option<ObjectId>,
     block: std::vec::IntoIter<(ObjectId, Loc)>,
+    /// The bytes of the block that it holds.
+    block_bytes: usize,
     next_block: usize,
     now: Option<(ObjectId, Loc)>,
 }
@@ -220,6 +291,7 @@ impl Cursor {
             run: run.clone(),
             after,
             block: Vec::new().into_iter(),
+            block_bytes: 0,
             next_block,
             now: None,
         };
@@ -241,7 +313,9 @@ impl Cursor {
             Run::File(f) => {
                 self.now = self.block.next();
                 if self.now.is_none() && self.next_block < f.first.len() {
-                    self.block = f.block(self.next_block)?.into_iter();
+                    let block = f.block(self.next_block)?;
+                    self.block_bytes = block.capacity() * size_of::<(ObjectId, Loc)>();
+                    self.block = block.into_iter();
                     self.next_block += 1;
                     self.now = self.block.next();
                 }
@@ -266,6 +340,12 @@ impl Merge {
         })
     }
 
+    /// The bytes of the blocks that the cursors hold.
+    fn held_bytes(&self) -> usize {
+        self.cursors.iter().map(|c| c.block_bytes).sum()
+    }
+
+    #[allow(clippy::should_implement_trait, reason = "a fallible step, not an Iterator; the lint fires when index-internals makes the module public")]
     pub fn next(&mut self) -> Result<Option<(ObjectId, Loc)>> {
         let Some(least) = self.cursors.iter().filter_map(|c| c.now).map(|e| e.0).min() else {
             return Ok(None);
@@ -310,6 +390,12 @@ impl Builder {
             block_at: 0,
             most,
         }
+    }
+
+    /// The bytes that the builder holds: its buffer, its map, and the filter
+    /// and the first ids of its run.
+    fn held_bytes(&self) -> usize {
+        self.buf.capacity() + self.ram.len() * MEM_ENTRY + self.file.as_ref().map_or(0, FileRun::held_bytes)
     }
 
     pub fn add(&mut self, id: ObjectId, loc: Loc) -> Result<()> {
@@ -388,13 +474,21 @@ impl Builder {
     }
 }
 
-/// Moves maps to files and puts small files together.
-pub fn settle(scratch: &Arc<dyn Scratch>, runs: &mut Runs) -> Result<()> {
+fn runs_bytes(runs: &[Arc<Run>]) -> usize {
+    runs.iter().map(|r| r.held_bytes()).sum()
+}
+
+/// Moves maps to files and puts small files together. Gives the most bytes
+/// that the runs and the merges held.
+pub fn settle(scratch: &Arc<dyn Scratch>, runs: &mut Runs) -> Result<usize> {
+    let mut peak = runs_bytes(runs);
     while let Some(at) = unsettled(runs) {
-        let new = Arc::new(merged(scratch, &runs[at.clone()])?);
-        runs.splice(at, [new]);
+        let (new, merging) = merged_peak(scratch, &runs[at.clone()])?;
+        peak = peak.max(runs_bytes(runs) + merging);
+        runs.splice(at, [Arc::new(new)]);
+        peak = peak.max(runs_bytes(runs));
     }
-    Ok(())
+    Ok(peak)
 }
 
 /// The runs that become one run next.
@@ -408,14 +502,27 @@ pub fn unsettled(runs: &[Arc<Run>]) -> Option<std::ops::Range<usize>> {
 }
 
 /// Puts runs together. The newer ones are later in the list.
+#[cfg_attr(not(feature = "index-internals"), allow(dead_code, reason = "settle uses merged_peak; the tests use this through the feature"))]
 pub fn merged(scratch: &Arc<dyn Scratch>, runs: &[Arc<Run>]) -> Result<Run> {
+    merged_peak(scratch, runs).map(|(run, _)| run)
+}
+
+/// Like [`merged`], and gives the most bytes that the merge held besides
+/// its runs, seen at each block end.
+fn merged_peak(scratch: &Arc<dyn Scratch>, runs: &[Arc<Run>]) -> Result<(Run, usize)> {
     let most = runs.iter().map(|r| r.count()).sum();
     let mut b = Builder::new(scratch, 0, most);
     let mut m = Merge::new(runs, None)?;
+    let (mut n, mut peak) = (0usize, 0);
     while let Some((id, l)) = m.next()? {
         b.add(id, l)?;
+        n += 1;
+        if n.is_multiple_of(BLOCK) {
+            peak = peak.max(b.held_bytes() + m.held_bytes());
+        }
     }
-    b.finish()
+    peak = peak.max(b.held_bytes() + m.held_bytes());
+    Ok((b.finish()?, peak))
 }
 
 #[cfg(test)]
@@ -468,5 +575,25 @@ mod tests {
         s.write(&f.name, 5, b"x").unwrap();
         let e = (0..200).find_map(|n| run.find(&entry(n, 1).0).err());
         assert_eq!(e.unwrap().kind, ErrorKind::Corrupt);
+    }
+
+    /// The bytes that the index reports cover what it holds.
+    #[test]
+    fn the_peak_holds_what_the_index_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ix = Index::new(Arc::new(TempScratch::new(dir.path())), 64);
+        for n in 0..5_000 {
+            let (id, l) = entry(n, 1);
+            ix.add(id, l).unwrap();
+        }
+        assert!(ix.run_count() >= 1);
+        assert!(ix.held_bytes() > 0);
+        assert!(ix.peak_bytes() >= ix.held_bytes());
+        ix.reset_peak();
+        assert_eq!(ix.peak_bytes(), ix.held_bytes());
+        let (id, l) = entry(4_321, 1);
+        assert_eq!(ix.find(&id).unwrap(), Some(l));
+        ix.clear_cache();
+        assert_eq!(ix.find(&id).unwrap(), Some(l));
     }
 }

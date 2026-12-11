@@ -44,6 +44,7 @@ fn wait_held(m: &MemShared, n: usize) {
     let end = Instant::now() + Duration::from_secs(30);
     while m.held_writes() != n {
         assert!(Instant::now() < end, "held writes: {}", m.held_writes());
+        // real time: event poll: the held count of the test backend (no event; storage is out of Phase 45 scope)
         std::thread::sleep(Duration::from_millis(2));
     }
 }
