@@ -320,6 +320,7 @@ mod tests {
             if f() {
                 return true;
             }
+            // real time: event poll: the start of the flusher thread (no clock drives it)
             std::thread::sleep(Duration::from_millis(10));
         }
         f()
