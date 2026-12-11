@@ -161,7 +161,7 @@ impl HostA {
     pub fn teardown_with(self, clock: &ManualClock, load: Option<JoinHandle<()>>) -> bool {
         let HostA { app, fs, fault, commit_stop, commit_timer, renew } = self;
         let helper = move || {
-            let load_ok = load.map_or(true, |h| h.join().is_ok());
+            let load_ok = load.is_none_or(|h| h.join().is_ok());
             fs.stop_flusher();
             commit_stop.stop();
             let _ = commit_timer.join();

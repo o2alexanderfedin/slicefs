@@ -201,10 +201,11 @@ impl HostFault {
             let label = label_of(thread, call, space);
             self.visits.fetch_add(1, Ordering::SeqCst);
             *self.per_label.lock().unwrap_or_else(PoisonError::into_inner).entry(label.clone()).or_default() += 1;
-            if let StopAt::Visit { class, n } = self.stop {
-                if class.holds(thread, call, space) && self.hits.fetch_add(1, Ordering::SeqCst) + 1 == n {
-                    let _ = self.fired.set(label);
-                }
+            if let StopAt::Visit { class, n } = self.stop
+                && class.holds(thread, call, space)
+                && self.hits.fetch_add(1, Ordering::SeqCst) + 1 == n
+            {
+                let _ = self.fired.set(label);
             }
         }
         self.before_any(call, space)

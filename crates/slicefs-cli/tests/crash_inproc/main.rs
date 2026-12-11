@@ -115,6 +115,10 @@ impl Round {
     }
 }
 
+/// The bytes B read back of the `read_back` write (or the errno), and the
+/// bytes it must read.
+type ReadBack = (Result<Vec<u8>, i32>, Vec<u8>);
+
 /// What a round saw. All facts come before the teardown, and the asserts
 /// come after it, so a red assert does not leave host A halted.
 struct Seen {
@@ -127,8 +131,7 @@ struct Seen {
     open_used: Duration,
     lines: Vec<String>,
     report: Result<String, String>,
-    /// The bytes B read back of the `read_back` write, and the bytes it must read.
-    synced: Option<(Result<Vec<u8>, i32>, Vec<u8>)>,
+    synced: Option<ReadBack>,
     journal: Option<Journal>,
     checked: Result<Vec<String>, String>,
     b_ended: bool,
@@ -210,10 +213,10 @@ fn start_load(a: &HostA, clock: &Arc<ManualClock>, round: &Round, journal: &Path
                 if op.is_sync() {
                     w.fsynced(k).unwrap();
                 }
-                if let Some((at, d)) = advance {
-                    if at == k {
-                        clock.advance(d);
-                    }
+                if let Some((at, d)) = advance
+                    && at == k
+                {
+                    clock.advance(d);
                 }
             }
             if fault.stop_at() == StopAt::AfterOp {
