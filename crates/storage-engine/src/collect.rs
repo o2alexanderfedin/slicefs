@@ -939,7 +939,7 @@ impl Collector<'_> {
             });
         }
         let scratch = Arc::new(TempScratch::new(&self.store.scratch));
-        let mut index = Index::new(scratch, self.store.t.index_in_ram, crate::index::DEFAULT_CACHE);
+        let mut index = Index::new(scratch, self.store.t.index_in_ram, self.store.t.index_cache);
         let mut places = self.sorter("places")?;
         // In parts, so that this collector can show that it lives.
         let names: Vec<PackName> = listed.iter().map(|l| l.name).collect();
@@ -1348,7 +1348,7 @@ impl Nodes<'_> {
         }
         // A commit that came after the list, or one wrong copy.
         let scratch = Arc::new(TempScratch::new(&self.store.scratch));
-        let mut index = Index::new(scratch, self.store.t.index_in_ram, crate::index::DEFAULT_CACHE);
+        let mut index = Index::new(scratch, self.store.t.index_in_ram, self.store.t.index_cache);
         let mut names = Vec::new();
         self.store.packs.each(&mut |l| {
             names.push(l.name);
