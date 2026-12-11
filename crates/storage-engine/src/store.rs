@@ -201,6 +201,12 @@ pub struct Tuning {
     pub max_object: usize,
     /// The index entries that stay in RAM.
     pub index_in_ram: usize,
+    /// The most bytes of the page cache of one index: the fence pages of its
+    /// runs, read from scratch. The budget is for each index, not for the
+    /// process: a process has one index for each writer, for each reader and
+    /// one or two in a round of the collector, so the bound is this value
+    /// times the live indexes.
+    pub index_cache: usize,
     /// How many requests run at the same time when tables are read.
     pub parallel: usize,
     /// Objects of a pack that are this near are one read.
@@ -240,6 +246,7 @@ impl Default for Tuning {
             pack_objects: 16 << 10,
             max_object: 1 << 20,
             index_in_ram: 32 << 10,
+            index_cache: crate::index::DEFAULT_CACHE,
             parallel: 16,
             read_gap: 64 << 10,
             read_bytes: 8 << 20,
