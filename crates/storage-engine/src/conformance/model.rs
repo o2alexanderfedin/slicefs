@@ -23,6 +23,8 @@ pub fn tuning() -> Tuning {
         max_object: 400,
         pack_objects: 8,
         index_in_ram: 9,
+        // Four pages, so that the suites evict.
+        index_cache: 16 << 10,
         parallel: 1,
         read_gap: 50,
         read_bytes: 300,
