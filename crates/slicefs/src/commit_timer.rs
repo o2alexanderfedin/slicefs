@@ -23,7 +23,7 @@
 
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chunk_store::sync::raw::RwLock;
 use chunk_store::sync::MutexGuard;
@@ -102,7 +102,9 @@ fn commit(
     // seen again by that sync, which fails the commit.
     let _ = fs.content().sync();
     fs.pause(Pause::CommitGateWait);
-    let w = Instant::now();
+    // The times of the log line are on the clock of the mount.
+    let clock = fs.clock();
+    let w = clock.now();
     // The gate's rank entry, for the span of the hold (D-16).
     let rank = chunk_store::sync::rank::enter(chunk_store::sync::Rank::Gate);
     // Counted while it waits for the gate (a test hook sees the queued commit).
@@ -112,17 +114,17 @@ fn commit(
     if fs.is_shut_down() {
         return Ok(None);
     }
-    let gate_wait = w.elapsed();
-    let t = Instant::now();
+    let gate_wait = clock.now().saturating_sub(w);
+    let t = clock.now();
     // Only the generation switch runs under the gate (#108).
     let cut = fs.commit_cut_begin_with(message);
     drop(all);
     drop(rank);
-    let hold = t.elapsed();
+    let hold = clock.now().saturating_sub(t);
     let cut = cut?;
     fs.pause(Pause::CommitGateReleased);
     let outcome = fs.commit_cut_finish_outcome(cut)?;
-    Ok(Some((CommitTimes { gate_wait, hold, total: w.elapsed() }, outcome)))
+    Ok(Some((CommitTimes { gate_wait, hold, total: clock.now().saturating_sub(w) }, outcome)))
 }
 
 /// Start the timer thread. It stops at once when `shutdown` is stopped, the store is
@@ -135,25 +137,29 @@ pub fn spawn_commit_timer(
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("slicefs-commit".into())
-        .spawn(move || loop {
-            // A stop wakes the wait at once.
-            if shutdown.wait(interval) {
-                return;
-            }
-            let Some(fs) = fs.upgrade() else { return };
-            if shutdown.is_stopped() {
-                return;
-            }
-            if !fs.meta().has_uncommitted_changes() {
-                continue;
-            }
-            match timed_commit(&fs, &gate) {
-                // The file system is shut down: no commit is left to do.
-                Ok(None) => return,
-                Ok(Some(t)) => eprintln!("[{}][t={}][commit-timer] committed: gate_wait_ms={} hold_ms={} total_ms={} relog_bytes={}",
-                    ts(), crate::util::epoch(), t.gate_wait.as_millis(), t.hold.as_millis(), t.total.as_millis(),
-                    fs.test_last_relog_bytes()),
-                Err(e) => eprintln!("[{}][commit-timer] commit failed: {}", ts(), e),
+        .spawn(move || {
+            // A clock that a test moves waits for each pass of this loop.
+            let _track = shutdown.track("slicefs-commit");
+            loop {
+                // A stop wakes the wait at once.
+                if shutdown.wait(interval) {
+                    return;
+                }
+                let Some(fs) = fs.upgrade() else { return };
+                if shutdown.is_stopped() {
+                    return;
+                }
+                if !fs.meta().has_uncommitted_changes() {
+                    continue;
+                }
+                match timed_commit(&fs, &gate) {
+                    // The file system is shut down: no commit is left to do.
+                    Ok(None) => return,
+                    Ok(Some(t)) => eprintln!("[{}][t={}][commit-timer] committed: gate_wait_ms={} hold_ms={} total_ms={} relog_bytes={}",
+                        ts(), crate::util::epoch(), t.gate_wait.as_millis(), t.hold.as_millis(), t.total.as_millis(),
+                        fs.test_last_relog_bytes()),
+                    Err(e) => eprintln!("[{}][commit-timer] commit failed: {}", ts(), e),
+                }
             }
         })
         .expect("spawn commit timer thread")
@@ -162,6 +168,7 @@ pub fn spawn_commit_timer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
     use crate::filesystem::SliceFsFilesystem;
     use metadata::store::DictMetadataStore;
     use slicefs_traits::metadata::MetadataStore;

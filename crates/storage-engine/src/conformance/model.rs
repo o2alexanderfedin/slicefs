@@ -60,6 +60,7 @@ pub fn store(host: &Arc<Host>) -> Store {
         t: tuning(),
         hasher: host.hasher(),
         lease_home: None,
+        holds: Default::default(),
     }
 }
 
@@ -311,6 +312,9 @@ pub fn check_end(sim: &Arc<Sim>, log: &Shared) -> Vec<String> {
             if let Err(e) = collect(&store, &TestRefs, &options()) {
                 wrong.push(format!("{when}: collect: {e}"));
             }
+            // A round never waits for a hold: a hold of a dead reader ends in
+            // the round that sees its record unchanged for `expire`.
+            store.clock.sleep(store.t.expire + store.t.poll);
         }
     }
     // Only live objects are left.

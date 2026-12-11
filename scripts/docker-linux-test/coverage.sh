@@ -10,7 +10,9 @@
 #      binaries at the same time; cargo test ran the binaries one after another,
 #      and the job went over its time limit. Doc tests do not run here: the one
 #      doc test added no line (workspace 95.36 with cargo test, 95.38 with nextest).
-#   3. Report of the tests: COVERAGE tests workspace=<x> <crate>=<y> ... fuse_callbacks=<z>
+#   3. Report of the tests: COVERAGE tests workspace=<x> <crate>=<y> ... fuse_callbacks=<z>.
+#      The same tests-only numbers also go to $CARGO_TARGET_DIR/coverage as
+#      lcov.info and html/index.html (the safety report of a release keeps them).
 #   4. Gate on the tests number: COVERAGE floor=<f> result=<ok|below>, or
 #      COVERAGE floor=unset (no floor: fail closed, exit 3).
 #   5. The instrumented daemon through the FUSE smoke (mt-linux.sh); its profiles
@@ -72,6 +74,11 @@ cargo llvm-cov report --json --summary-only --ignore-filename-regex "$IGNORE" --
 summary /tmp/cov-tests.json tests 1
 # Keep the JSON in the target volume: scripts/coverage-delta.py reads it from the host side.
 mkdir -p "$CARGO_TARGET_DIR/coverage" && cp /tmp/cov-tests.json "$CARGO_TARGET_DIR/coverage/cov-tests.json"
+# The lcov file and the HTML pages of the tests-only numbers, before the smoke
+# profiles are added (scripts/release/safety-report.sh packs them).
+rm -rf "$CARGO_TARGET_DIR/coverage/html" "$CARGO_TARGET_DIR/coverage/lcov.info"
+cargo llvm-cov report --lcov --ignore-filename-regex "$IGNORE" --output-path "$CARGO_TARGET_DIR/coverage/lcov.info"
+cargo llvm-cov report --html --ignore-filename-regex "$IGNORE" --output-dir "$CARGO_TARGET_DIR/coverage"
 
 gate=0
 if [ -z "${COVERAGE_FLOOR:-}" ]; then

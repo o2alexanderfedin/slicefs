@@ -91,31 +91,38 @@ pub fn is_store_busy(e: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 thread_local! {
-    /// The progress count of the caller on this thread (see `with_progress`).
-    static PROGRESS: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicU64>>> =
-        const { std::cell::RefCell::new(None) };
+    /// The progress counts of the callers on this thread, the outer one
+    /// first (see `with_progress`).
+    static PROGRESS: std::cell::RefCell<Vec<Arc<std::sync::atomic::AtomicU64>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Run `f` with `count` as the progress count of this thread: each put and
+/// Run `f` with `count` as a progress count of this thread: each put and
 /// each read of a [`ChunkStore`] on this thread adds 1 to it. Another thread
 /// that waits for `f` can so tell a slow `f` (the count moves) from a stuck
 /// one. Every store wait ends within the `slot_wait` of the engine.
+///
+/// Calls nest, and an outer count stays: a put or read in the inner call adds
+/// 1 to each count of the thread. So the count of one write step and the
+/// count of the request pool both see the same store work.
 pub fn with_progress<R>(count: &Arc<std::sync::atomic::AtomicU64>, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Arc<std::sync::atomic::AtomicU64>>);
+    struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
-            let old = self.0.take();
-            PROGRESS.with(|p| *p.borrow_mut() = old);
+            PROGRESS.with(|p| {
+                p.borrow_mut().pop();
+            });
         }
     }
-    let _restore = Restore(PROGRESS.with(|p| p.borrow_mut().replace(Arc::clone(count))));
+    PROGRESS.with(|p| p.borrow_mut().push(Arc::clone(count)));
+    let _restore = Restore;
     f()
 }
 
-/// Add 1 to the progress count of this thread, if it has one.
+/// Add 1 to each progress count of this thread.
 pub(crate) fn note_progress() {
     PROGRESS.with(|p| {
-        if let Some(c) = &*p.borrow() {
+        for c in p.borrow().iter() {
             c.fetch_add(1, Ordering::Relaxed);
         }
     });
@@ -144,5 +151,42 @@ pub(crate) fn log(what: &str) {
     if LOG_SYNCS.load(Ordering::Relaxed) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         eprintln!("[t={}.{:03}][pack] {what}", now.as_secs(), now.subsec_millis());
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    fn count() -> Arc<AtomicU64> {
+        Arc::new(AtomicU64::new(0))
+    }
+
+    #[test]
+    fn nested_with_progress_adds_to_both_counts() {
+        let (a, b) = (count(), count());
+        with_progress(&a, || {
+            note_progress();
+            with_progress(&b, note_progress);
+            // The inner call has ended: only the outer count moves.
+            note_progress();
+        });
+        assert_eq!(a.load(Ordering::Relaxed), 3, "the outer count sees all three notes");
+        assert_eq!(b.load(Ordering::Relaxed), 1, "the inner count sees only its own note");
+        note_progress();
+        assert_eq!(a.load(Ordering::Relaxed), 3, "no count after the calls: nothing moves");
+    }
+
+    #[test]
+    fn a_panic_in_with_progress_removes_its_count() {
+        let (a, b) = (count(), count());
+        with_progress(&a, || {
+            let r = std::panic::catch_unwind(|| with_progress(&b, || panic!("planted")));
+            assert!(r.is_err());
+            note_progress();
+        });
+        assert_eq!(a.load(Ordering::Relaxed), 1);
+        assert_eq!(b.load(Ordering::Relaxed), 0);
     }
 }

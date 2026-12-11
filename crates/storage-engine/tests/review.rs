@@ -109,8 +109,11 @@ fn a_reader_whose_hold_ended() {
             let s = store(&h);
             s.clock.sleep(5 * S);
             s.delete_tag("t").unwrap();
+            // A round never waits for a hold: the hold of the sleeping reader
+            // ends in the round that sees it unchanged for `expire`.
             for _ in 0..3 {
                 collect(&s, &TestRefs, &options()).unwrap();
+                s.clock.sleep(s.t.expire);
             }
         }),
     ]);

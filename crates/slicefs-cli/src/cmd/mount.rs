@@ -61,7 +61,8 @@ pub fn options(command: Cmd, host: &HostConfig, json: bool) -> MountOptions {
         #[cfg(debug_assertions)]
         test_panic_create,
     };
-    MountOptions { store, mountpoint, start, workers, backend, force, cache_size, json }
+    // The process ends when the mount ends: `unmount --store` waits for it.
+    MountOptions { store, mountpoint, start, workers, backend, force, cache_size, json, record_pid: true }
 }
 
 /// `command` with the keys of `c` in place of the values that the user did
@@ -182,6 +183,15 @@ mod tests {
         let o = options(mount_cmd(&["--read-only", "--follow-interval", "4"]), &HostConfig::default(), false);
         assert_eq!((o.start.read_only, o.start.follow_interval_secs, o.start.branch), (true, Some(4), None));
         assert_eq!(o.start.meta_cache_size, Some(64 << 20), "the default of --meta-cache-size");
+    }
+
+    /// #433: the process of the command ends when the mount ends, so the
+    /// mount records its pid for `unmount --store`. The default (a program
+    /// that runs on after the mount) records none.
+    #[test]
+    fn the_mount_command_records_its_pid() {
+        assert!(options(mount_cmd(&[]), &HostConfig::default(), false).record_pid);
+        assert!(!MountOptions::default().record_pid);
     }
 
     /// `--test-panic-create K` (debug builds only) takes a number of 1 or

@@ -188,7 +188,7 @@ fn put(store: &Store, name: &str, path: &Path) -> Result<()> {
         Err(e) => return Err(e),
     }
     let w = Writer::open(store)?;
-    let done = keep_alive(store.t.renew, &|| w.renew(), || {
+    let done = keep_alive(&*store.clock, store.t.renew, &|| w.renew(), || {
         let (root, kind) = if path == Path::new("-") {
             (put_stream(&w, &mut io::stdin().lock())?.0, FILE)
         } else if fs::metadata(path)?.is_dir() {
@@ -220,7 +220,7 @@ fn put(store: &Store, name: &str, path: &Path) -> Result<()> {
 
 fn get(store: &Store, name: &str, path: &Path, read_only: bool) -> Result<()> {
     let r = Reader::open_tag(store, name, !read_only)?;
-    let done = keep_alive(store.t.renew, &|| r.renew(), || {
+    let done = keep_alive(&*store.clock, store.t.renew, &|| r.renew(), || {
         let root = r.commit().root;
         match r.commit().kind {
             DIR => get_dir(&r, &root, path, 16),

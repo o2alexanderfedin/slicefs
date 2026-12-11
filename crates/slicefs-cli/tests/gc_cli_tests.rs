@@ -146,7 +146,7 @@ fn test_gc_report_has_the_expiry_line_the_round_lines_and_the_store_size() {
     assert!(report.starts_with("expiry: no ended ref\n"), "{report}");
     let rounds: Vec<&str> = report.lines().filter(|l| l.starts_with("gc: ")).collect();
     assert!(rounds.len() >= 2 && rounds[0].starts_with("gc: freed 1 packs, "), "the first round frees the pack of the dead entry: {report}");
-    assert_eq!(rounds.last(), Some(&"gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0"), "{report}");
+    assert_eq!(rounds.last(), Some(&"gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0"), "{report}");
     let line = report.lines().find(|l| l.starts_with("store disk usage: before ")).unwrap_or_else(|| panic!("{report}"));
     // The size comes from the pack list of the engine: bytes and packs. The
     // first round freed the pack of the dead entry and copied what was live, so

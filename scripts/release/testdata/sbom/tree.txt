@@ -1,0 +1,10 @@
+slicefs-cli v0.1.0 (/src/crates/slicefs-cli)
+anyhow v1.0.100
+chunk-store v0.1.0 (/src/crates/chunk-store)
+anyhow v1.0.100 (*)
+libc v0.2.180
+fuser v0.19.0 (/src/vendor/fuser)
+libc v0.2.180 (*)
+serde_derive v1.0.230 (proc-macro)
+cc v1.2.58
+tracing-core v0.1.36

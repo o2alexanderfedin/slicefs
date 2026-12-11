@@ -204,12 +204,17 @@ of the rank `Rank::Store` is held.
 - After a failed write or sync of the log, every fsync fails with `EIO`
   until the next commit. A journal whose sync failed stays broken until the
   next open.
+- When the flush part of an fsync meets a busy store, the request is parked
+  and tried again on the retry thread. The sync of the log then runs on that
+  thread, before the reply. See
+  [request-handling.md](request-handling.md#the-retry-park).
 
 ## Commit changes
 
 A commit has two halves (`commit_cut`):
 
-1. Under the commit gate, held exclusively (no request runs): write the
+1. Under the commit gate, held exclusively (no request runs; see
+   [request-handling.md](request-handling.md#the-commit-gate)): write the
    streamed part of each open write handle into its manifest (an ended
    clone, as fsync does). An overlay is not hashed. Then
    `begin_commit_with` takes the metadata state and cuts the log: the
@@ -384,8 +389,11 @@ that runs ref and pin commands) runs beside the load. The soak has no ref actor.
   the ID and the target of a new ref, the ID of a removed ref, the commit
   hash, or the commit hash and the tag ID of a snapshot.
   `E <k> <status> <text>` after a failure; then the actor stops.
-- The model (`refs.model`): one line `<ref ID> <name> <kind> <target>` for
-  each ref of the actor that the check of the last round found.
+- The model (`refs.model`) has one line `<ref ID> <name> <kind> <target>`
+  for each ref of the actor that the check of the last round found. It also
+  has one line `maybe <kind> <name>` for each tag or pin that no check found
+  yet. Such a tag or pin comes from a command that was in progress at an
+  earlier crash.
 - The freeze before the kill (kill mode): just before `kill -9` of the
   daemon, the driver sends SIGSTOP to the process group of the actor
   (`freeze_actor` in `crash.sh`). It then waits until each process of the
@@ -458,6 +466,12 @@ The rules of the refs (`crash_load refs-check`, after the clean unmount):
    `D` names the ID that the command asked for.
 3. The one command in progress (an `S` with no `D` or `E`, or an `S` with an
    `E` that has a `Gone` text) possibly ran, or possibly did not run.
+   If that command makes a tag or a pin and `root list` does not show it,
+   the tag or pin can come in a later round. Before the create-once swap,
+   the writer saved the tag in the `committing` field of its lease. A later
+   end of the dead lease makes the tag (`finish_tag`). In the crash run, the
+   offline `gc` after the ref check does this. The check keeps the tag or
+   pin as a `maybe` line until `root list` shows it with that name and kind.
 4. A `root commit` with a `D` printed a commit hash H. The driver copies
    the crashed store before the remount, and the rule reads `root log` of
    the mounted branch in that copy. The rule passes only when H is the
@@ -484,7 +498,8 @@ The rules of the refs (`crash_load refs-check`, after the clean unmount):
 
 Also: each ref of the actor from earlier rounds is still there with its
 kind and target, unless the round removed it, and there is no ref with an
-actor name that the actor did not make.
+actor name that the actor did not make (a ref with the name and kind of a
+`maybe` line counts as made by the actor).
 
 ### A round
 
@@ -679,10 +694,11 @@ The run log:
   of the journal of the ref actor. `live=yes` when the kill came during a
   ctl request, and `liveop=` is the label of that request. `ro=` is `ok`,
   `bad` or `-` (the read-only mount of a tag or pin of the actor).
-- The ref check prints `refs-check: pass d= s= inflight= refs= linked=`
+- The ref check prints `refs-check: pass d= s= inflight= refs= linked= maybe=`
   (`inflight=` is the label of the command in progress or `-`; `refs=` is the
   count of all refs; `linked=` counts the commits that passed through the
-  links of `mount.log`, past a pruned parent), or one `refs-check: FAIL
+  links of `mount.log`, past a pruned parent; `maybe=` is the count of
+  `maybe` lines in the new model), or one `refs-check: FAIL
   <reason>` line for each rule that does not hold.
 - The soak: a `steps cycle=<C> ...` line with the step times in ms, a
   `cycle <C>/<n> ... vmhwm_mib= store_mib= ... result=` line, and at the

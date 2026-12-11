@@ -291,8 +291,10 @@ const STEP_TRIES: usize = 16;
 /// The longest time that one write request keeps trying again after the
 /// chunk store was busy (a wait of `STORE_WAIT` 10 s for a slow seal or
 /// background sync ended with a busy error, issue #170), then EIO. A new
-/// attempt starts only before this time has passed since the first one, so
-/// one request ends within this + 132.4 s (the sum that `pool::SUBMIT_WAIT` covers).
+/// attempt starts only before this time has passed since the first one. The
+/// retry window is also cut by the deadline of the request
+/// (`request::REQUEST_MAX`, 120 s from the start of the job), which is the
+/// bound that `pool::SUBMIT_WAIT` relies on.
 pub const STORE_BUSY_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// Unlocked attempts of the rebase step of a write over the dirty limit. If
@@ -689,11 +691,17 @@ impl CellGuard<'_> {
     /// (WR-05). The wait for one step goes in slices of `step_wait`: after a
     /// slice in which the step moved its progress count, it waits again;
     /// after a slice with no progress, or `STEP_WAIT_MAX` for that step, it
-    /// gives EIO. The caller checks `retired` and the mode again after it.
+    /// gives EIO. Inside a request (`request::RequestScope`) the wait also
+    /// ends with EIO at the request deadline, and each slice is cut to the
+    /// time left: a second wait in the same request does not restart the
+    /// clock. The caller checks `retired` and the mode again after it.
     fn wait_step(&mut self) -> Result<(), i32> {
-        let slice = self.step_wait;
         let mut since: Option<(Arc<AtomicU64>, std::time::Instant)> = None;
         while let Some(token) = self.stepping.clone() {
+            if crate::request::expired() {
+                return Err(libc::EIO);
+            }
+            let slice = crate::request::clamp(self.step_wait);
             let start = match &since {
                 Some((p, t)) if Arc::ptr_eq(p, &token.progress) => *t,
                 _ => std::time::Instant::now(),
@@ -702,6 +710,13 @@ impl CellGuard<'_> {
             let seen = token.progress.load(Ordering::Relaxed);
             if self.unlocked(|| token.done.wait_timeout(slice)) {
                 continue;
+            }
+            // A step that moved in this slice is progress of the request pool.
+            if token.progress.load(Ordering::Relaxed) != seen {
+                crate::pool::tick();
+            }
+            if crate::request::expired() {
+                return Err(libc::EIO);
             }
             if token.progress.load(Ordering::Relaxed) == seen || start.elapsed() >= STEP_WAIT_MAX {
                 return Err(libc::EIO);
@@ -918,7 +933,9 @@ pub(crate) struct FlushCtl {
     /// a candidate again (the timed pass). A pass below
     /// half the budget leaves it false, so the first write that finds the
     /// total at half kicks. The next pass sets it again: a timed pass, or
-    /// a pass kicked at the budget.
+    /// a pass kicked at the budget. Only `end_pass` stores it, under the
+    /// flags lock; a write reads it with no lock first and again under that
+    /// lock before it kicks (`kick_for`).
     pub(crate) empty_pass: raw::atomic::AtomicBool,
     /// Writers in a throttle wait now.
     pub(crate) throttled_now: raw::atomic::AtomicUsize,
@@ -987,6 +1004,49 @@ impl FlushCtl {
     /// the new total or waits already and gets the notify.
     pub(crate) fn notify_freed(&self) {
         drop(self.flags.lock());
+        self.freed.notify_all();
+    }
+
+    /// The kick of a write that found the shared total `total` with the
+    /// budget `budget` (`SliceFsFilesystem::throttle_write`): wake the
+    /// flusher for a pass now at or above the budget, and at or above half
+    /// the budget unless `empty_pass` is set. Takes no lock when no flusher
+    /// runs or when the write does not kick. Two rules stop a kick that
+    /// comes late from causing one more empty pass (issue #437). Below the
+    /// budget it reads `empty_pass` again under the flags lock, where
+    /// `end_pass` stores it: a write that read it before an empty pass
+    /// ended must not set `kicked` after the flusher took the kick of its
+    /// next pass. And it notifies with the lock still held: the flusher
+    /// takes a kick under this lock, and it makes a pass after each wakeup,
+    /// so a notify after the unlock could wake it again for a kick it took
+    /// already.
+    pub(crate) fn kick_for(&self, total: usize, budget: usize) {
+        let at_budget = total >= budget;
+        let quiet = || !at_budget && self.empty_pass.load(Ordering::Relaxed);
+        if total < budget / 2 || quiet() || !self.running.load(Ordering::Acquire) {
+            return;
+        }
+        let mut f = self.flags.lock();
+        if quiet() {
+            return;
+        }
+        f.kicked = true;
+        self.wake.notify_all();
+    }
+
+    /// The end of flusher pass `seq` (`flusher::flush_pass`): under the
+    /// flags lock, store `empty` in `empty_pass` (`kick_for` reads it again
+    /// under this lock) and, if no later pass ended first, `stuck` in
+    /// `pass_stuck`. Then wake the throttled writers: a throttled writer
+    /// checks `pass_stuck` under the flags lock.
+    pub(crate) fn end_pass(&self, seq: u64, empty: bool, stuck: bool) {
+        {
+            let mut f = self.flags.lock();
+            self.empty_pass.store(empty, Ordering::Relaxed);
+            if seq > f.pass_done {
+                (f.pass_done, f.pass_stuck) = (seq, stuck);
+            }
+        }
         self.freed.notify_all();
     }
 
@@ -2142,6 +2202,14 @@ impl SliceFsFilesystem {
         hold_shared(&self.commit_gate)
     }
 
+    /// `gate_shared` for a request job: the wait for the gate ends at the
+    /// deadline of the request (`request::RequestScope`) with `Err(EIO)`, and
+    /// the job is not run. With no scope it waits as `gate_shared` does. The
+    /// FUSE `serve` takes the gate through this.
+    pub(crate) fn gate_shared_bounded(&self) -> Result<GateGuard<'_>, i32> {
+        hold_shared_until(&self.commit_gate, crate::request::deadline()).ok_or(libc::EIO)
+    }
+
     /// Hold the commit gate exclusively (a commit, the start of a GC), with
     /// its `Rank::Gate` entry (see `gate_shared`).
     pub fn gate_exclusive(&self) -> GateGuard<'_> {
@@ -2161,6 +2229,13 @@ impl SliceFsFilesystem {
     /// The file content store.
     pub fn content(&self) -> &Content {
         &self.content
+    }
+
+    /// The clock of the mount: the clock of the content store (for a store
+    /// that an `App` opened, the clock of the `App`). The request deadline,
+    /// the busy retries and the pauses of the gate wait read it.
+    pub fn clock(&self) -> Arc<dyn storage_engine::Clock> {
+        self.content.clock()
     }
 
     /// All bytes of the content `key` (for tests and tools).
@@ -2222,6 +2297,38 @@ pub(crate) fn hold_shared(gate: &raw::RwLock<()>) -> GateGuard<'_> {
     let rank = sync::rank::enter(Rank::Gate);
     let hold = GateHold::Shared { _g: gate.read().unwrap_or_else(|e| e.into_inner()) };
     GateGuard { _hold: hold, _rank: rank }
+}
+
+/// `hold_shared` that gives up at `deadline`: `None` when the gate is not
+/// free before it (the `Rank::Gate` entry is removed again). With `None` as
+/// the deadline it is `hold_shared`. A reader that waits for a deadline asks
+/// for the gate again after a pause of 1 ms that doubles up to 10 ms, on the
+/// clock of the deadline; a gate that is free at the first ask costs no
+/// pause. A free function, so the gate model (`loom_tests`) runs it on a gate
+/// of its own.
+pub(crate) fn hold_shared_until(gate: &raw::RwLock<()>, deadline: Option<crate::request::Deadline>) -> Option<GateGuard<'_>> {
+    const PAUSE_FIRST: Duration = Duration::from_millis(1);
+    const PAUSE_MAX: Duration = Duration::from_millis(10);
+    let Some(deadline) = deadline else {
+        return Some(hold_shared(gate));
+    };
+    let rank = sync::rank::enter(Rank::Gate);
+    let mut pause = PAUSE_FIRST;
+    loop {
+        match gate.try_read() {
+            Ok(g) => return Some(GateGuard { _hold: GateHold::Shared { _g: g }, _rank: rank }),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                return Some(GateGuard { _hold: GateHold::Shared { _g: e.into_inner() }, _rank: rank });
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if deadline.passed() {
+            drop(rank);
+            return None;
+        }
+        crate::request::pause(&**deadline.clock(), pause);
+        pause = (pause * 2).min(PAUSE_MAX);
+    }
 }
 
 /// Hold `gate` exclusively with its `Rank::Gate` entry, counted in
@@ -3651,7 +3758,7 @@ impl SliceFsFilesystem {
     /// pass begins after its wait began. A total at or
     /// above half the budget wakes the flusher at once, unless the last
     /// pass published no step at half the budget or more and the total is
-    /// below the budget (`FlushCtl::empty_pass`). In a debug build it panics when the
+    /// below the budget (`FlushCtl::empty_pass`, `FlushCtl::kick_for`). In a debug build it panics when the
     /// thread holds any ranked lock (the gate too).
     pub fn throttle_write(&self) -> Admit {
         debug_assert!(
@@ -3661,9 +3768,7 @@ impl SliceFsFilesystem {
         );
         let ctl = &*self.flush_ctl;
         let (total, budget) = self.dirty_now();
-        if total >= budget || (total >= budget / 2 && !ctl.empty_pass.load(Ordering::Relaxed)) {
-            self.kick_flusher();
-        }
+        ctl.kick_for(total, budget);
         if total < budget {
             return Admit { pay: false };
         }
@@ -3671,18 +3776,6 @@ impl SliceFsFilesystem {
             return Admit { pay: true };
         }
         Admit { pay: throttle_wait(ctl, || self.dirty_now()) }
-    }
-
-    /// Wake the flusher for a pass now (the background threshold, half the
-    /// budget, was reached, see `throttle_write`). Takes no lock when no
-    /// flusher runs.
-    fn kick_flusher(&self) {
-        let ctl = &*self.flush_ctl;
-        if !ctl.running.load(Ordering::Acquire) {
-            return;
-        }
-        ctl.flags.lock().kicked = true;
-        ctl.wake.notify_all();
     }
 
     /// Start the flusher thread of a mount (`flusher::spawn_flusher`). It
@@ -5897,6 +5990,53 @@ mod tests {
         (fs, dir)
     }
 
+    /// A step in flight that never ends, inside a scope whose deadline has
+    /// passed: `wait_step` gives EIO at once. The slice is one hour, so only
+    /// the deadline can end the wait (with no scope, it would wait the hour).
+    /// A second wait for a new step token in the same scope also gives EIO:
+    /// the clock does not restart.
+    #[test]
+    fn wait_step_ends_at_the_request_deadline() {
+        let (fs, _dir) = fresh_fs();
+        fs.test_set_step_wait(Duration::from_secs(3600));
+        let cell = FileCell::new(5);
+        let mut g = fs.lock_cell(&cell);
+        g.stepping = Some(StepToken::default());
+        {
+            let _scope = crate::request::RequestScope::enter(fs.clock(), Duration::ZERO);
+            assert_eq!(g.wait_step(), Err(libc::EIO));
+            g.stepping = Some(StepToken::default());
+            assert_eq!(g.wait_step(), Err(libc::EIO), "a new step token does not restart the clock");
+        }
+        g.stepping = None;
+        assert_eq!(g.wait_step(), Ok(()), "no step in flight: nothing to wait for");
+    }
+
+    /// With the gate held exclusive by another thread, a reader in a scope
+    /// whose deadline has passed gets `Err(EIO)` and does not block. With no
+    /// scope, and after the other thread releases, it gets the gate.
+    #[test]
+    fn the_gate_wait_ends_at_the_request_deadline() {
+        let (fs, _dir) = fresh_fs();
+        let held = std::sync::Barrier::new(2);
+        let release = std::sync::Barrier::new(2);
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let _x = fs.gate_exclusive();
+                held.wait();
+                release.wait();
+            });
+            held.wait();
+            {
+                let _scope = crate::request::RequestScope::enter(fs.clock(), Duration::ZERO);
+                assert_eq!(fs.gate_shared_bounded().err(), Some(libc::EIO));
+                assert!(chunk_store::sync::rank::held().is_empty(), "the failed wait left no rank entry");
+            }
+            release.wait();
+        });
+        assert!(fs.gate_shared_bounded().is_ok(), "no scope, the gate is free");
+    }
+
     #[test]
     fn test_inode_to_file_attr_directory() {
         let meta = InodeMeta::new_directory(1, 0, 0, S_IFDIR_TEST | 0o755);
@@ -7819,6 +7959,46 @@ mod loom_tests {
         });
     }
 
+    /// M3b, the bounded read of the commit gate (`hold_shared_until`, the body
+    /// of `gate_shared_bounded`) against an exclusive hold, with the real
+    /// `hold_shared_until` and `hold_exclusive`. Threads: 3 (main, a writer
+    /// and a reader with no deadline). Bound: the `LOOM_MAX_PREEMPTIONS` of
+    /// model.sh (default 3).
+    ///
+    /// The main thread asks with a deadline that has passed: it gets the gate
+    /// (and then no writer holds it) or `None`, and it never blocks. The
+    /// reader with no deadline always gets in, after the writer drops. No
+    /// deadlock in any order, and no reader holds the gate while the writer
+    /// does. The model passes the deadline as an argument: the thread-local
+    /// deadline of `request` is not shared between model threads.
+    #[test]
+    fn loom_gate_bounded_read_gives_up_or_gets_in() {
+        loom::model(|| {
+            // A deadline at time zero of its clock: it has passed.
+            let past = crate::request::Deadline::at(Arc::new(storage_engine::SystemClock::default()), Duration::ZERO);
+            let gate = Arc::new(raw::RwLock::new(()));
+            let xwaiters = Arc::new(ModelUsize::new(0));
+            let writing = Arc::new(ModelUsize::new(0));
+            let (g, x, w) = (Arc::clone(&gate), Arc::clone(&xwaiters), Arc::clone(&writing));
+            let writer = raw::thread::spawn(move || {
+                let _gate = hold_exclusive(&g, &x);
+                w.fetch_add(1, Ordering::SeqCst);
+                w.fetch_sub(1, Ordering::SeqCst);
+            });
+            let (g, w) = (Arc::clone(&gate), Arc::clone(&writing));
+            let patient = raw::thread::spawn(move || {
+                let hold = hold_shared_until(&g, None);
+                assert!(hold.is_some(), "a reader with no deadline gets in");
+                assert_eq!(w.load(Ordering::SeqCst), 0, "a reader holds the gate while the writer does");
+            });
+            if let Some(_hold) = hold_shared_until(&gate, Some(past)) {
+                assert_eq!(writing.load(Ordering::SeqCst), 0, "a reader holds the gate while the writer does");
+            }
+            writer.join().unwrap();
+            patient.join().unwrap();
+        });
+    }
+
     /// The budget of the M2 models (the total starts at or above it).
     const BUDGET: usize = 100;
 
@@ -7826,7 +8006,7 @@ mod loom_tests {
     /// finds it before the wait: the flusher is marked as running (the
     /// writer enters the wait only after it saw `running`) and kicked (a
     /// write at or above the budget kicks the flusher before its wait,
-    /// `kick_flusher`). Real time is not modeled: the wait limit and the
+    /// `FlushCtl::kick_for`). Real time is not modeled: the wait limit and the
     /// pass interval are one hour, so no wait ends by time, and under loom
     /// `wait_for` never times out anyway. So a lost wakeup shows as a
     /// deadlock report, not as a slow pass (RESEARCH Pitfall 4).
@@ -7906,6 +8086,52 @@ mod loom_tests {
             }
             assert_eq!(ctl.stop_exits.load(Ordering::Relaxed), 2);
             flusher.join().unwrap();
+        });
+    }
+
+    /// The kick after an empty pass (issue #437): one writer makes two
+    /// writes with the total between half the budget and the budget, each
+    /// with the real `FlushCtl::kick_for`, against the real `flusher_loop`
+    /// with a pass that finds no candidate (one hot file) and ends with the
+    /// real `FlushCtl::end_pass`, empty. The flusher starts kicked (by the
+    /// write that began pass 1). Threads: 3 (main, writer, flusher). Bound:
+    /// the `LOOM_MAX_PREEMPTIONS` of model.sh (default 3). Invariant: at
+    /// most 2 passes. A write that kicks in pass 1 can cause pass 2. A write
+    /// that read `empty_pass` before pass 1 ended must not set `kicked`
+    /// after the flusher took the kick of pass 2: that is a third empty pass.
+    #[test]
+    fn loom_a_kick_from_before_an_empty_pass_makes_no_third_pass() {
+        loom::model(|| {
+            let ctl = model_ctl();
+            let passes = Arc::new(ModelUsize::new(0));
+            let flusher = {
+                let (ctl, passes) = (Arc::clone(&ctl), Arc::clone(&passes));
+                raw::thread::spawn(move || {
+                    crate::flusher::flusher_loop(&ctl, || {
+                        let seq = {
+                            let mut f = ctl.flags.lock();
+                            f.pass_begun += 1;
+                            f.pass_begun
+                        };
+                        passes.fetch_add(1, Ordering::Relaxed);
+                        ctl.end_pass(seq, true, false);
+                        true
+                    })
+                })
+            };
+            let writer = {
+                let ctl = Arc::clone(&ctl);
+                raw::thread::spawn(move || {
+                    for _ in 0..2 {
+                        ctl.kick_for(BUDGET * 3 / 4, BUDGET);
+                    }
+                })
+            };
+            writer.join().unwrap();
+            ctl.request_stop();
+            flusher.join().unwrap();
+            let n = passes.load(Ordering::Relaxed);
+            assert!(n <= 2, "{n} passes after an empty pass (at most 2)");
         });
     }
 }

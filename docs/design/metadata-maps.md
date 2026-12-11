@@ -15,8 +15,10 @@ the store uses the trees.
 - `dir_data`: directory inode number and name -> child inode number and
   type byte. One entry per name; `.` and `..` are entries of every
   directory; a hard link is one more entry with the same child.
-- `manifest_data`: inode number -> the key of the file's manifest (a
-  content-cut tree of chunk keys, `crates/chunk-store/src/file.rs`).
+- `manifest_data`: inode number -> the key of the root page of the manifest
+  list of the file (`crates/metadata/src/manifest_pages.rs`). The list holds
+  the content keys of the file: each one is the root of an SFM1 tree of chunk
+  keys (`crates/chunk-store/src/file.rs`).
 - `xattr_data`: inode number and xattr name -> tag 0 and the value bytes
   (inline), or tag 1 and the key of a spilled value. A spilled value is
   stored like file content (chunks and a manifest) and read by range.
@@ -54,20 +56,25 @@ edits since the last flush or commit.
    is read. The inode allocator value is read after the takes.
 4. `finish_commit` applies each batch to its cut root (only the changed
    nodes are written), puts the root record with the five new roots,
-   `next_ino` and the counts, then under the apply lock installs each new
-   root and settles the overlays.
-5. The chunk store is synced, the file content (pre-root sync) is synced,
-   and the root is logged in the `RootUpdate`, together with its commit
-   and the registry checkpoint.
+   `next_ino` and the counts, and puts a commit object that names the root
+   record (see "Commit object" in [store-format.md](store-format.md#commit-object)).
+   When the root record is the tree of the head commit, it puts no new
+   commit object. Then under the apply lock it installs each new root and
+   settles the overlays.
+5. The objects are synced, and the file content (pre-root sync) is synced.
+   Then the journal of the branch is synced, and one engine commit moves the
+   head of the branch to the commit object (`commit_head`, which calls
+   `ChunkStore::commit_branch`). The engine commit covers the write-log
+   records up to the cut.
 
 Failure rules:
 
 - A failure before the install, or a dropped unfinished commit, requeues
   every taken entry: nothing is lost, the next commit writes it.
 - After the install the edits are in the working roots: a failure of a
-  later step loses nothing, and the next commit syncs and logs them.
-- A crash before the root is logged leaves the last logged root; the write
-  log replays the requests after it.
+  later step loses nothing, and the next commit syncs and commits them.
+- A crash before the engine commit leaves the last head of the branch; the
+  write log replays the requests after it.
 
 `last_commit_stats` gives the nodes read and written per tree for the last
 commit.
@@ -103,41 +110,35 @@ inode hold as the set: `XATTR_CREATE` on a name that exists is EEXIST,
 and both flags at once are EINVAL. So two creates of one name cannot both
 succeed.
 
-## GC mark
+## The trees and the collector
 
-The mark walks each tree of the head and of every ref target (the tree of
-the commit that the ref names) with a
-stack of one node path per tree. The node IDs of a tree go straight to the
-live set. The leaves give the values they refer to: the manifests of
-`manifest_data` and the content they list, and the spilled values of
-`xattr_data`. These keys go to an external sorter (a key that many roots
-give is expanded once), and each sorted key is then expanded to its
-objects. The leaf keys of `refcounts` are not live references. Many refs
-on one commit give one root. A commit's parents are never read, so the
-length of the history does not add to the cost.
+SliceFS has no collector of its own. The engine collector
+(`storage_engine::collect`, see
+[storage-many-writers.md](storage-many-writers.md#collect)) walks the live
+objects from the commit of each ref and each hold. It gets the links of each
+object from `metadata::refs::SliceRefs`
+(`crates/metadata/src/refs.rs`), by the kind of the object (see "Object
+kinds" in [store-format.md](store-format.md#object-kinds)):
 
-Since Phase 32 the mark keeps a visited set of tree nodes (`Seen` in
-`crates/metadata/src/gc/mod.rs`), with a cap of 262,144 entries. A node that an
-earlier root of the same mark has walked is skipped before it is read. So
-roots that share most of their trees cost one walk plus their changed
-paths (`tag_roots_share_walked_subtrees` pins this rule). Past the cap,
-the cost grows toward one walk per root. The caps and the measured times
-are in `docs/design/limits.md`, "Roots and refs".
+- A commit links to its root record. Its parents are weak links: the
+  collector does not follow them, so the length of a history does not add
+  to the cost.
+- The root record links to the five map roots, each with the kind of its
+  map.
+- An internal node of a map links to its children.
+- A leaf of `manifest_data` links to the root page of a manifest list, and a
+  page links to the pages below it or, at level 0, to the SFM1 roots of the
+  content. A leaf of `xattr_data` links to each spilled value.
+- The leaves of `inode_data`, `dir_data` and `refcounts` have no links. A
+  key in `refcounts` keeps nothing alive.
 
-Measured in plan 26-11, before the visited set (debug build, macOS):
+The front uses the same `SliceRefs` when it writes a node
+(`ChunkStore::put_kind`), so the writer of a node and the collector agree on
+its links. An object of a kind that `SliceRefs` does not know is `Corrupt`:
+the collector stops, and it does not delete.
 
-| Measure | Value |
-|---------|-------|
-| Tree nodes the mark visits, 3,000 files, 1 root | 89 |
-| Same store, 4 roots that share almost all nodes (measured in 26-11) | 356 (95 distinct) |
-| Peak heap of a full mark, 50,000 files | 2,086,967 bytes |
-| Peak heap of a full mark, 200,000 files | 2,641,095 bytes |
-
-The walk of 4 roots visited 4 x the nodes of one root, although they have
-only 6 more distinct nodes. The visited set of Phase 32 removed this full
-walk per root. The peak heap is measured with
-sort chunks of 4,096 keys, so the keys of both stores spill to temp files
-(`gc_prolly_memory_tests`): 4 x the map adds about 0.55 MB, not the map.
+The collector keeps its live set in sorted temp files, so its RAM does not
+grow with the store (see [limits.md](limits.md)).
 
 ## Rehash
 
@@ -152,8 +153,7 @@ content keys, so they are sorted by the new key first.
 
 `slicefs stats` (`content_stats` in `crates/slicefs/src/stats.rs`)
 keeps a set of the inodes it has seen and a map by content. This memory
-grows with the file count. It was there before Phase 26 and is not changed
-by it.
+grows with the file count.
 
 ## Metadata maps: prolly-tree decision
 
@@ -193,8 +193,8 @@ run gives the same answer, with one row that is not better, see below):
 The full report, with the method, the tables, the boundary rule and the
 crate survey: [Prolly trees for the metadata maps](../research/prolly-trees.md).
 
-What adoption would change: the root record, all five maps, the GC mark,
-rehash, refs and the format number (a store format change).
+What adoption would change: the root record, all five maps, the walk of the
+collector, rehash, refs and the format number (a store format change).
 
 Owner questions (one-way doors; Q-2 and Q-3 are answered):
 
@@ -208,5 +208,5 @@ Owner questions (one-way doors; Q-2 and Q-3 are answered):
   of the float test and a version byte for the rule. Same section.
 
 The crate is `crates/prolly`. Its node format, rule and constants are part of
-store format 9 (unchanged since format 8). Since Phase 26 the store keeps all five maps in its trees
-(issue #215).
+store format 10 (unchanged since format 8). The store keeps all five maps in
+its trees (issue #215).

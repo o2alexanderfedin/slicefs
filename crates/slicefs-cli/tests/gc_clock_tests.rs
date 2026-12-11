@@ -1,15 +1,17 @@
 //! `slicefs gc` on an `App` with a virtual clock (DI-07).
 //!
-//! A lease with no proof (no lock file) ends only when its record does not
-//! change for `expire`: 15 min with the default `Tuning`. The clock of the
-//! `App` goes into `Store::clock` of each store that gc opens, so the wait of
-//! the collector runs on that clock. `VirtualClock` moves only when the
-//! collector sleeps, so the 15 min wait ends in seconds of wall time. The test
+//! A hold with no proof (no lock file) ends only when the collector saw its
+//! record unchanged for `expire`: 15 min with the default `Tuning`. A round
+//! never waits for a hold, so one round does not end it; `--for` keeps the
+//! rounds of one gc going. The clock of the `App` goes into `Store::clock` of
+//! each store that gc opens, so that time runs on that clock. `VirtualClock`
+//! moves only when the collector sleeps, so the 15 min ends in seconds of wall
+//! time. The test
 //! gives no lease times and reads no environment variable: it changes only the
 //! services of the `App`.
 //!
-//! The `Tuning` of the `App` has the default `expire` and `poll`. Its `renew`
-//! is [`RENEW`]: while it waits, the collector writes its state and renews its
+//! The `Tuning` of the `App` has the default `expire`, a `poll` of 1 min and a
+//! `renew` of [`RENEW`]: while it waits, the collector writes its state and renews its
 //! own lease once each `renew`, and each of these writes is durable (a sync of
 //! the file). With the default `renew` (30 s), a wait of 15 min is 30 such
 //! pairs, which take 6 s to 10 s on a busy machine (measured). The other polls
@@ -35,9 +37,11 @@ const FAST: Duration = Duration::from_secs(20);
 /// text).
 const RENEW: Duration = Duration::from_secs(3 * 60);
 
-/// The default `Tuning`, with [`RENEW`].
+/// The default `Tuning`, with [`RENEW`] and a `poll` of 1 min: `--for` runs one
+/// round for each `poll` (each round writes the state of the collector and
+/// renews its lease, durably), so the 15 min are 16 rounds and not 450.
 fn tuning() -> Tuning {
-    Tuning { renew: RENEW, ..Tuning::default() }
+    Tuning { renew: RENEW, poll: Duration::from_secs(60), ..Tuning::default() }
 }
 
 /// The keys of the lease records of the store.
@@ -72,16 +76,28 @@ fn gc_waits_for_a_dead_lease_with_no_proof_on_the_clock_of_the_app() {
     assert_eq!(leases(&bare).len(), 1, "the hold leaves one lease record");
 
     assert_eq!(bare.t.expire, Duration::from_secs(15 * 60), "the default expire");
+
+    // One gc sees the hold for the first time: it does not wait for it and does
+    // not end it (a round never waits for a hold).
+    let start = clock.now();
+    let report = gc_report(&app, &store, &GcOptions::default()).unwrap();
+    assert!(report.contains("expired 0;"), "the first sight of a hold ends nothing:\n{report}");
+    assert_eq!(clock.now() - start, Duration::ZERO, "gc waited for a hold:\n{report}");
+    assert_eq!(leases(&bare).len(), 1, "the hold stays");
+
+    // `--for` keeps the rounds of one gc going on the clock of the App: after
+    // `expire` with no change, a later round of the same gc ends the hold.
     let start = clock.now();
     let wall = Instant::now();
-    let report = gc_report(&app, &store, &GcOptions::default()).unwrap();
+    let options = GcOptions { stay: Tuning::default().expire + Duration::from_secs(10), ..GcOptions::default() };
+    let report = gc_report(&app, &store, &options).unwrap();
     let took = wall.elapsed();
 
     assert!(took < FAST, "gc took {took:?} of wall time:\n{report}");
     assert!(report.contains("expired 1;"), "the lease with no proof ends:\n{report}");
     assert!(
         clock.now() - start >= Tuning::default().expire,
-        "the collector waited {:?} on the clock of the App, less than the default expire:\n{report}",
+        "the collector stayed {:?} on the clock of the App, less than the default expire:\n{report}",
         clock.now() - start
     );
     assert!(leases(&bare).is_empty(), "no lease record stays: {:?}", leases(&bare));

@@ -11,9 +11,9 @@ and the limits of a store. The design source of the limits is
 - There is no backward compatibility of stores. This release reads and
   writes store format 10 only. It refuses a store of an older format and
   changes nothing in it. See [Upgrade a store](upgrade.md).
-- There is no migration tool yet
-  ([#155](https://github.com/o2alexanderfedin/slicefs/issues/155)). Keep a
-  copy of your files outside the store.
+- There is no migration tool
+  ([#155](https://github.com/o2alexanderfedin/slicefs/issues/155) is open).
+  Keep a copy of your files outside the store.
 
 ## Crash guarantees
 
@@ -67,22 +67,22 @@ A mount can be killed with `kill -9`. The next mount of the same branch on the s
 The crash tests run a live mount on Linux in Docker, with the default
 settings. Four processes change the files at the same
 time. They use create, write in place, append, truncate, rename, unlink, mkdir,
-rmdir and fsync. At the same time, a ref actor (a test process) runs ref and pin commands
-through the mount: `root create`, `root clone` (a branch or a tag),
-`root delete`, `root commit -m` (half of them with `--snapshot`),
-`pin add --ref main`, `pin add <hash>` and `pin rm`. Then the test stops the
-daemon at a random time. In half of the rounds of the `kill` mode, the
-test first waits (at most 20 s) for a `root clone`, `root commit`,
-`root commit --snapshot`, `pin add` or `pin rm` (one kind per round). It
-then stops the daemon while the mount runs that command. The test does not wait for
-`root create` or `root delete`. After the remount, it checks:
+rmdir and fsync. At the same time, a ref actor (a test process) runs ref and pin
+commands beside the mount: `root create`, `root clone` (a branch or a tag),
+`root delete`, `root commit` (half of them with `--snapshot --name`),
+`pin add --ref <branch>`, `pin add <hash>` and `pin rm`. Only `root commit`
+goes through the mount. Then the test stops the daemon at a random time. In
+half of the rounds of the `kill` mode, the test first waits (at most 20 s)
+until the mount runs a `root commit` or a `root commit --snapshot` (one kind
+per round). It then stops the daemon while the mount runs that command.
+After the remount, it checks:
 
 - Each change before the last `fsync` reply is there.
 - There is no file, size or byte that a process did not make.
 - Each ref that a command made and acknowledged is there, with its name,
-  kind and commit. Each acknowledged `root commit` is the commit of
-  `main` at the crash, or an ancestor of it. The test follows the history
-  of `main` in the store. After a commit that a GC freed, the test follows the
+  kind and commit. Each acknowledged `root commit` is the commit of the
+  mounted branch at the crash, or an ancestor of it. The test follows the
+  history of that branch in the store. After a commit that a GC freed, the test follows the
   parent links that the mount writes to its log for each commit.
 - No ref that a command removed and acknowledged comes back.
 - `slicefs root log` reads every ref.
@@ -94,34 +94,18 @@ Two modes:
 - `kill`: `kill -9` of the daemon.
 - `stop`: `docker kill` of the whole container.
 
-Results on a Mac with OrbStack (Docker, 32 CPUs), on a store of format 9,
-with the ref actor:
+CI runs 50 rounds of the `kill` mode and 50 rounds of the `stop` mode
+(`.github/workflows/crash.yml`):
 
-| Run | Build | Result | Time | Rounds with a stop during a ref command |
-|---|---|---|---|---|
-| `crash kill`, 20 rounds | 2026-12-01, before the Phase 36 review fixes | PASS | 813 s | 8 of 20 |
-| `crash stop`, 5 rounds | 2026-12-01, before the Phase 36 review fixes | PASS | 374 s | - |
-| `crash kill`, 10 rounds | 2026-12-02, `bb5ca82` | PASS | 441 s | 5 of 10 |
-| `crash stop`, 3 rounds | 2026-12-02, `bb5ca82` | PASS | 247 s | - |
+- on each push to the `main` branch and to a branch whose name starts with
+  `ci/`;
+- each night, on the `develop` branch;
+- by hand, with 1 to 50 rounds.
 
-The runs before the review fixes did not have all of the checks above.
-The parent links in the mount log and the freeze of the ref actor before
-the stop came with the fixes. In the 20-round `kill` run, the test stopped
-each of the five kinds of command that it waits for at least once while
-the command ran: `root clone` (2), `root commit` (2), `root commit --snapshot` (1),
-`pin add` (1) and `pin rm` (2). In the 10-round `kill` run on `bb5ca82`,
-the stops came during `root clone` (a tag), `root commit`,
-`root commit --snapshot`, `pin add --ref` and `pin rm`, one each.
-CI runs 50 rounds of each mode on the
-`main` branch and on `ci/` branches.
-
-The soak test runs the same load for a long time, with a clean unmount and a
-check every 600 s. It reads the peak memory of the daemon (VmHWM):
-
-- A soak of 2 hours (12 cycles, 7231 s, GitHub `ubuntu-latest` runner,
-  2026-11-29, an older store format before format 9, no ref actor) passes.
-  The peak memory of the daemon per cycle was 68 to
-  88 MiB (first 76, last 82). This is below the cap of 512 MiB.
+The soak test runs the same load for a long time (2 hours by default), with a
+clean unmount and a check every 600 s. It also reads the peak memory of the
+daemon (VmHWM). It runs only by hand or from a branch whose name starts with
+`ci/soak/`. The soak has no ref actor.
 
 What the tests do not check:
 
@@ -152,7 +136,7 @@ For the details, see "Crash tests" in
 | `--dirty-budget` | `64M` | Data written but not stored yet, of all open files together. At least `4M`. |
 | `--dirty-limit` | `32M`, or `--dirty-budget` if that is less | The same, for one file that is changed in place. Not above `--dirty-budget`. |
 | `--meta-cache-size` | `64M` | The node cache of the metadata trees. A small cache makes the reads of metadata slower. It does not change a result. |
-| `--workers` | Linux: half the CPUs, at least 1 and at most 8. macOS: 1. | Request worker threads. Each worker adds some memory. |
+| `--workers` | Linux: half the CPUs, at least 1 and at most 8. macOS: 1. | Request worker threads. Each worker adds some memory. A value that you give can be from 1 to 65536. |
 
 - A file that is written from start to end (a stream) can also hold
   writes that come out of order. The limit is a fixed window of 64 MiB. The
@@ -161,8 +145,8 @@ For the details, see "Crash tests" in
 - The default limits do not change with the memory limit of a container
   ([#166](https://github.com/o2alexanderfedin/slicefs/issues/166)).
 
-More about these options: "Dirty data", "Metadata cache" and "Request
-workers" in the [README](../../README.md#dirty-data-mount-options).
+More about these options: the mount options in [README.md](README.md#mount-a-store-slicefs-mount)
+and `slicefs mount --help`.
 
 ### Mounts and refs
 
@@ -175,8 +159,11 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
   the busy text of the lease. There is one exception.
   A store that this release can only read (it has a `ro_compat` flag that this
   release does not know) mounts read-only with a shared `flock` on the store
-  folder. Thus two such mounts can run at the same time. A file system with no
-  `flock` gives no lock.
+  folder. Thus two such mounts can run at the same time. Such a mount writes
+  one hold lease record for its commit, and no other data. A collector on
+  another machine does not delete what the mount reads, because of this
+  record. The mount renews the record and removes it at the unmount. A file
+  system with no `flock` gives no lock.
   On such a file system, a mount takes no `mounted.lock` and no server lock
   (`ctl/server.lock`). Thus `root commit` does not see the mount. Do not run
   `root commit` on such a store while it is mounted.
@@ -229,19 +216,22 @@ object damages. See [Check a store with scrub](scrub.md).
 
 ## Known issues
 
-- [#170](https://github.com/o2alexanderfedin/slicefs/issues/170) and
-  [#174](https://github.com/o2alexanderfedin/slicefs/issues/174): a store
+- [#170](https://github.com/o2alexanderfedin/slicefs/issues/170): a store
   is busy when all its upload slots stay busy for 10 s. For example, a pack
-  upload does not end on a disk that stops. On a busy store, a write, a
-  `flush` (`close`) and an `fsync` wait and try again for up to 60 s. Then
-  they fail with `EIO`. The journal of the write log has no write-behind. On
-  a slow disk, the kernel can keep many unsynced bytes of the journal. The
-  next sync then waits for all of them. A release or a
-  commit that meets a busy store loses no data. The file stays in memory and
-  in the write log, and a later commit stores it. The write waits on its
-  worker. With 1 worker (the macOS default), the mount can give no answer for
-  about 70 s. On a disk that stops, the daemon can stop. The mount then gives
-  `ENOTCONN`.
+  upload does not end on a disk that stops. When the store is busy, a write,
+  a `flush` (`close`) and an `fsync` wait and try again for up to 60 s. Then
+  they fail with `EIO`. The first try can wait up to 10 s on its own thread.
+  After that, the request is parked (put aside; this came with
+  [#174](https://github.com/o2alexanderfedin/slicefs/issues/174), which is closed). Its thread continues with
+  other requests. This is also true with 1 worker (the macOS default). One
+  retry thread tries the parked request again. Writes to one file keep their
+  order. The parked data is limited to 8 MiB. At unmount, the daemon first
+  finishes every parked request. The journal of the write log has no
+  write-behind. On a slow disk, the kernel can keep many unsynced bytes of the
+  journal. The next sync then waits for all of them. A release or a commit that
+  meets a busy store loses no data. The file stays in memory and in the write
+  log, and a later commit stores it. On a disk that stops, the daemon can stop.
+  The mount then gives `ENOTCONN`.
 - [#166](https://github.com/o2alexanderfedin/slicefs/issues/166): in a
   container or a systemd unit with a low memory limit, the daemon can be
   stopped by the OOM killer. The defaults do not read that limit.

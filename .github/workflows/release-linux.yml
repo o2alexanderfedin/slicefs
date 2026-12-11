@@ -1,0 +1,126 @@
+name: Release Linux
+
+# The Linux legs of release.yml (plan 50-02; REL-01 #180 #181, REL-02 #190, REL-03 #183).
+# Each leg builds slicefs natively on its own runner with the release features
+# (scripts/release/features.txt), checks it, packs the archive with the assets of
+# the job assets of release.yml, checks the archive, and runs the mount smoke of
+# the shipped binary in Docker. The upload is the last step: a failed check
+# uploads nothing.
+# Artifacts: pkg-linux-x86_64-musl, pkg-linux-aarch64-musl, pkg-linux-x86_64-gnu,
+# pkg-linux-aarch64-gnu (the archive of the leg; a gnu leg also has min-glibc-<platform>.txt
+# with the minimum glibc of its binary). A musl leg runs the smoke in Debian and in
+# Alpine, a gnu leg in Debian.
+# No job here may have a write permission.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Tag, for example v2.3.0"
+        type: string
+        required: true
+      full:
+        description: "true for a manual run (tests, safety and attestations run)"
+        type: string
+        required: true
+      release:
+        description: "true only for a release from main"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  leg:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64-musl
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            libc: musl
+          - platform: linux-aarch64-musl
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            libc: musl
+          # The gnu rows build on 22.04 (glibc 2.35): the binary then needs at most
+          # glibc 2.35 (scripts/release/glibc-max.txt). Not ubuntu-latest: its glibc moves.
+          - platform: linux-x86_64-gnu
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            libc: gnu
+          - platform: linux-aarch64-gnu
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+            libc: gnu
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+      LIBC: ${{ matrix.libc }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl-tools (musl-gcc for the C code of ring and zstd)
+        if: matrix.libc == 'musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build
+        run: |
+          bin=$(bash scripts/release/build.sh "$TARGET")
+          echo "BIN=$bin" >> "$GITHUB_ENV"
+          ls -l "$bin"
+
+      - name: The binary is static (musl)
+        if: matrix.libc == 'musl'
+        run: |
+          file "$BIN"
+          file "$BIN" | grep -Eq 'static-pie linked|statically linked'
+
+      # The value goes into the artifact, for the release notes ("needs glibc x.y or newer").
+      - name: Minimum glibc (gnu)
+        if: matrix.libc == 'gnu'
+        run: |
+          line=$(bash scripts/release/min-glibc.sh "$BIN")
+          echo "$line"
+          mkdir -p dist
+          echo "${line#MINGLIBC }" > "dist/min-glibc-$PLATFORM.txt"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: assets
+          path: assets
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          archive=$(bash scripts/release/package.sh "$VERSION" "$PLATFORM" "$BIN" assets dist)
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+
+      - name: Check the archive layout
+        run: bash scripts/release/check-archive.sh "$ARCHIVE" "$PLATFORM" "$VERSION"
+
+      - name: Mount smoke of the shipped binary in Debian
+        run: |
+          if [ "$LIBC" = musl ]; then alloc=none; else alloc=glibc; fi
+          bash scripts/release/smoke-linux.sh "$ARCHIVE" debian "$alloc"
+
+      - name: Mount smoke of the shipped binary in Alpine (musl)
+        if: matrix.libc == 'musl'
+        run: bash scripts/release/smoke-linux.sh "$ARCHIVE" alpine none
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.platform }}
+          path: dist
+          if-no-files-found: error

@@ -1,19 +1,22 @@
 //! The backend on a small S3 server in this process. No Docker is needed.
+//!
+//! The waits between tries run on a runtime with `start_paused`: they cost no
+//! real time.
 
 mod common;
 #[path = "common/stub.rs"]
 mod stub_server;
 
-use common::{config, handle, shared};
+use common::{config, paused_handle, paused_shared, paused_store, tokio_now};
 use std::time::Duration;
 use storage::conformance as c;
-use storage::{ErrorKind, PackId, Packs, Result, RetireList, RootKey, Roots, Version};
+use storage::{ErrorKind, PackId, Packs, Result, RetireList, RootKey, Roots, Space, Version};
 use storage_s3::{S3Config, S3Store};
 use stub_server::{error, ok, reply, Object, Reply, Store, Stub};
 
 fn setup() -> (Stub, S3Store) {
     let stub = Stub::start();
-    let s = S3Store::connect(config(&stub.url, "a", "b")).unwrap();
+    let (s, _) = paused_store(config(&stub.url, "a", "b"));
     (stub, s)
 }
 
@@ -49,22 +52,22 @@ fn conformance() {
     let stub = Stub::start();
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&stub.url, "a", "b");
-    handle(&cfg).0.barrier().unwrap();
+    paused_handle(&cfg).0.barrier().unwrap();
     S3Store::connect(cfg.clone())
         .unwrap()
         .create_bucket()
         .unwrap();
-    c::store(&|| handle(&cfg), dir.path(), 3);
+    c::store(&|| paused_handle(&cfg), dir.path(), 3);
     let mut cfg = cfg;
     cfg.prefix.push('x');
-    c::root_create_race(&|| handle(&cfg));
+    c::root_create_race(&|| paused_handle(&cfg));
 }
 
 #[test]
 fn shared_conformance() {
     let stub = Stub::start();
     let cfg = config(&stub.url, "a", "b");
-    c::shared(&|| shared(&cfg), true);
+    c::shared(&|| paused_shared(&cfg), true);
 }
 
 /// A pack name is sent one time, whatever the answer is.
@@ -332,21 +335,20 @@ fn another_writer_of_a_pack_is_found_by_its_mark() {
     fails(s.finish(&w), ErrorKind::AlreadyExists);
 }
 
-#[test]
-fn a_busy_server_gets_more_tries_and_then_nothing_has_changed() {
-    let busy = |stub: &Stub, what: &str, n| {
+/// The steps of a busy, conflicting and silent server.
+fn busy_server(stub: &Stub, s: &S3Store) {
+    let busy = |what: &str, n| {
         for _ in 0..n {
             stub.fault(what, |_, _| {
                 Some(error("503 Service Unavailable", "SlowDown"))
             });
         }
     };
-    let (stub, s) = setup();
-    busy(&stub, "PUT ", 2);
+    busy("PUT ", 2);
     s.write(id(1, 1), b"a").unwrap();
-    busy(&stub, "PUT ", 4);
+    busy("PUT ", 4);
     fails(s.write(id(2, 1), b"a"), ErrorKind::Transient);
-    busy(&stub, "PUT ", 4);
+    busy("PUT ", 4);
     fails(s.swap(RootKey::Head, None, b"1"), ErrorKind::Transient);
     assert_eq!(s.get(RootKey::Head).unwrap(), None);
     // A server that only says 409 did nothing.
@@ -363,6 +365,62 @@ fn a_busy_server_gets_more_tries_and_then_nothing_has_changed() {
     fails(s.swap(RootKey::Head, None, b"1"), ErrorKind::Ambiguous);
     stub.fault("PUT ", |_, _| Some(error("403 Forbidden", "AccessDenied")));
     fails(s.write(id(3, 1), b"a"), ErrorKind::Io);
+    assert_eq!(stub.faults_left(), 0);
+}
+
+#[test]
+fn a_busy_server_gets_more_tries_and_then_nothing_has_changed() {
+    let (stub, s) = setup();
+    busy_server(&stub, &s);
+}
+
+#[test]
+fn a_busy_server_waits_on_paused_time() {
+    let stub = Stub::start();
+    let (s, rt) = paused_store(config(&stub.url, "a", "b"));
+    let before = tokio_now(&rt);
+    busy_server(&stub, &s);
+    // Two waits of the first write: 20 ms and 80 ms. Four calls end with no
+    // more tries: 20 + 80 + 320 + 1280 ms each.
+    let least = Duration::from_millis(100 + 4 * 1700);
+    let waited = tokio_now(&rt) - before;
+    assert!(
+        waited >= least,
+        "the backoff did not wait on tokio time: {waited:?} is less than {least:?}"
+    );
+}
+
+#[test]
+fn a_busy_swap_waits_on_paused_time() {
+    // `Roots` has `swap` and `get` too: the calls use the path `Values::`.
+    use storage::Values;
+    let stub = Stub::start();
+    let (s, rt) = paused_store(config(&stub.url, "a", "b"));
+    let busy = |n| {
+        for _ in 0..n {
+            stub.fault("DELETE ", |_, _| {
+                Some(error("503 Service Unavailable", "SlowDown"))
+            });
+        }
+    };
+    let v = Values::swap(&s, Space::Name, "k", None, b"1").unwrap();
+    // Two busy answers: waits of 20 ms and 80 ms, then the delete works.
+    let before = tokio_now(&rt);
+    busy(2);
+    Values::remove_if(&s, Space::Name, "k", &v).unwrap();
+    let waited = tokio_now(&rt) - before;
+    let least = Duration::from_millis(100);
+    assert!(waited >= least, "{waited:?} is less than {least:?}");
+    // Four busy answers: all four waits (20 + 80 + 320 + 1280 ms), no more
+    // tries, and the value is still there.
+    let v = Values::swap(&s, Space::Name, "k", None, b"2").unwrap();
+    let before = tokio_now(&rt);
+    busy(4);
+    fails(Values::remove_if(&s, Space::Name, "k", &v), ErrorKind::Ambiguous);
+    let waited = tokio_now(&rt) - before;
+    let least = Duration::from_millis(1700);
+    assert!(waited >= least, "{waited:?} is less than {least:?}");
+    assert_eq!(Values::get(&s, Space::Name, "k").unwrap().unwrap().0, b"2");
     assert_eq!(stub.faults_left(), 0);
 }
 

@@ -18,7 +18,7 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use slicefs_cli::handlers::{self as h, CreateResult, EmptyResult, WriteResult};
@@ -26,7 +26,7 @@ use slicefs::App;
 use slicefs_cli::lease::LeaseSetup;
 use slicefs_cli::mount::{start, Started, StartArgs};
 use slicefs_cli::seed;
-use storage_engine::{HostIds, Tuning};
+use storage_engine::{Clock, HostIds, ManualClock, Tuning};
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
 
@@ -58,6 +58,26 @@ fn app_of(t: Tuning, ids: Option<HostIds>, file: Option<PathBuf>) -> App {
 /// [`app_of`] with the short lease times and the ids of this host.
 fn short_app() -> App {
     app_of(short(), None, None)
+}
+
+/// [`short_app`] on the clock `clock`: every store that it opens waits on it.
+/// A test builds each `App` of its stores with the same clock.
+fn manual_app(clock: &Arc<ManualClock>) -> App {
+    common::builder(slicefs::Config::builder().build().unwrap()).tuning(short()).clock(Arc::clone(clock) as Arc<dyn Clock>).build().unwrap()
+}
+
+/// A real-time watchdog: the process aborts when the test has not dropped the
+/// returned sender after `limit`. A test on a [`ManualClock`] that waits on
+/// another thread has one, so a hang fails CI and does not block it.
+fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
+            std::process::abort();
+        }
+    });
+    tx
 }
 
 /// The lines that the lease printed.
@@ -93,13 +113,17 @@ fn data(seed: u64, n: usize) -> Vec<u8> {
 
 /// A seeded store in `dir/store` with the files `a.txt` (a few bytes) and `big.bin`.
 fn seeded(dir: &Path) -> PathBuf {
-    let app = common::app(None);
+    seeded_on(&common::app(None), dir)
+}
+
+/// [`seeded`] through `app` (an `App` on the clock of the test).
+fn seeded_on(app: &App, dir: &Path) -> PathBuf {
     let src = dir.join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"committed by the seed").unwrap();
     std::fs::write(src.join("big.bin"), data(1, 300_000)).unwrap();
     let store = dir.join("store");
-    seed::run_seed(&app, &store, &src, None).unwrap();
+    seed::run_seed(app, &store, &src, None).unwrap();
     store
 }
 
@@ -153,8 +177,12 @@ fn wait_until(what: &str, cond: impl Fn() -> bool) {
 /// Opens the branch of this host as a writer of "another machine" (another
 /// local directory), below the store lock of `start`.
 fn open_elsewhere(store: &Path, local: &Path, lines: &Lines, force: bool) -> std::io::Result<slicefs_cli::open::BranchOpen> {
-    let app = short_app();
-    slicefs_cli::open::open_branch(&app, store, &host(), Some(local), None, true, &lines.setup().open_options(force, &short()))
+    open_elsewhere_with(&short_app(), store, local, lines, force)
+}
+
+/// [`open_elsewhere`] through `app` (an `App` on the clock of the test).
+fn open_elsewhere_with(app: &App, store: &Path, local: &Path, lines: &Lines, force: bool) -> std::io::Result<slicefs_cli::open::BranchOpen> {
+    slicefs_cli::open::open_branch(app, store, &host(), Some(local), None, true, &lines.setup().open_options(force, &short()))
 }
 
 /// `slicefs <args>` to its end (at most `LIMIT`): its exit code and its stderr.
@@ -186,19 +214,28 @@ fn slicefs_client(dir: &Path, args: &[&str]) -> (Option<i32>, String) {
 
 #[test]
 fn a_live_mount_keeps_its_lease() {
-    let app = short_app();
+    let _dog = watchdog("a_live_mount_keeps_its_lease", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
     let dir = TempDir::new().unwrap();
-    let store = seeded(dir.path());
+    let store = seeded_on(&app, dir.path());
     let lines = Lines::default();
     let started = start(&app, &store, &args(&lines), None).unwrap();
     // Another machine finds the branch held. Its open watches the record for
     // `expire` (3 s) when the record does not change; the renew thread changes
-    // it every 200 ms, so the open must end as BranchBusy, and sooner.
-    let err = open_elsewhere(&store, &dir.path().join("m2"), &lines, false).err().expect("a live writer holds the branch").to_string();
-    // BranchBusy, not a takeover after `expire`: the renewals changed the record. No wall-clock bound: a slow host must not fail this.
+    // it every 100 ms of the clock, so the open must end as BranchBusy, and
+    // sooner. The open runs on the same clock; `drive` moves it in steps of
+    // `poll`, and each step lets the renew thread do its pass.
+    let other = manual_app(&clock);
+    let err = clock
+        .drive(POLL, EXPIRE * 4, || open_elsewhere_with(&other, &store, &dir.path().join("m2"), &lines, false))
+        .err()
+        .expect("a live writer holds the branch")
+        .to_string();
+    // BranchBusy, not a takeover after `expire`: the renewals changed the record.
     assert_eq!(err, slicefs_cli::lease::busy_text(&host()));
     // The mount lives on for more than `expire` and is still the writer.
-    std::thread::sleep(EXPIRE + Duration::from_millis(500));
+    clock.advance(EXPIRE + Duration::from_millis(500));
     assert!(!started.fs.content().is_failed());
     write_synced(&started.fs, "after-expire.txt", b"still the writer").unwrap();
     started.fs.meta().commit().unwrap();

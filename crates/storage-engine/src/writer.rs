@@ -20,12 +20,12 @@ use crate::liveness::{Alive, Verdict, judge};
 use crate::pack::{self, ENTRY, Loc, TAIL};
 use crate::reader::{Places, Reader, read_located};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
-use crate::store::{Store, Tuning, key_of};
+use crate::store::{SliceScope, Store, Tuning, key_of};
 use object_core::ObjectId;
 use object_core::hash::ObjectHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use storage::{ErrorKind, Listed, PackName, Space, TempScratch, Version, WriterId, swap_sure};
 
 /// The value that the lease is in.
@@ -886,9 +886,12 @@ impl Writer {
     ) -> Result<()> {
         let t = &self.store.t;
         let most = (t.pack_bytes as u64).min(self.store.packs.max_pack()) as usize;
-        // The time of the first wait for a slot: a put does not wait for more
-        // than `slot_wait` in all.
-        let mut waiting: Option<Instant> = None;
+        // The end of the wait for a slot, on the store clock: a put does not
+        // wait for more than `slot_wait` in all.
+        let mut deadline: Option<Duration> = None;
+        // The wait for a slot, from its first turn to its end (see
+        // `SliceScope`); `wait_slot` ends it before an upload.
+        let mut waiting: Option<SliceScope<'_>> = None;
         loop {
             let mut open = lock(&self.open);
             // Another thread can have put it.
@@ -904,13 +907,21 @@ impl Writer {
                 let mut fl = lock(&self.flight);
                 if fl.packs.len() >= t.seals_in_flight.max(1) {
                     drop(open);
-                    let since = *waiting.get_or_insert_with(Instant::now);
-                    let left = t.slot_wait.checked_sub(since.elapsed());
-                    self.wait_slot(fl, Some(left.ok_or(Error::Busy(t.slot_wait))?))?;
+                    // One read of the clock for each turn: the slice counts
+                    // from it.
+                    let now = self.store.clock.now();
+                    let end = *deadline.get_or_insert_with(|| now.saturating_add(t.slot_wait));
+                    let left = end.saturating_sub(now);
+                    if left.is_zero() {
+                        return Err(Error::Busy(t.slot_wait));
+                    }
+                    self.wait_slot(fl, Some((&mut waiting, left)))?;
                     continue;
                 }
                 job = Some(self.detach(&mut open, &mut fl));
             }
+            // A slot is free, or the pack is not full: the wait has ended.
+            drop(waiting.take());
             let loc = Loc {
                 pack: 0,
                 off: open.data.len() as u32,
@@ -962,20 +973,31 @@ impl Writer {
     /// All slots are taken. Uploads again a pack that failed, or waits until
     /// an upload ends. The caller tests the slots again after it.
     ///
-    /// `limit` is the most time of this wait (`None`: until an upload ends). A
-    /// wait that ends by the limit with every slot still taken is `Busy`.
-    fn wait_slot(&self, mut fl: MutexGuard<'_, Flight>, limit: Option<Duration>) -> Result<()> {
+    /// `limit` has the scope of the wait of the caller and the time on the
+    /// store clock that the caller still waits (`None`: until an upload
+    /// ends). With a limit, this waits one slice of the clock (see
+    /// [`SliceScope::slice`]) and returns: the caller reads the clock again
+    /// and gives `Busy` when its time has passed. The end of a slice is not
+    /// the end of the wait, so the scope stays with the caller. It starts the
+    /// scope at the first slice, and ends it before an upload: an upload is
+    /// work, and a clock that a test moves must not wait for it.
+    fn wait_slot<'s>(
+        &'s self,
+        mut fl: MutexGuard<'_, Flight>,
+        limit: Option<(&mut Option<SliceScope<'s>>, Duration)>,
+    ) -> Result<()> {
         if let Some(job) = Self::claim(&mut fl, |_| true) {
             drop(fl);
+            if let Some((scope, _)) = limit {
+                drop(scope.take());
+            }
             return self.upload(job);
         }
         match limit {
             None => drop(self.slot.wait(fl).unwrap_or_else(|e| e.into_inner())),
-            Some(d) => {
-                let (fl, out) = self.slot.wait_timeout(fl, d).unwrap_or_else(|e| e.into_inner());
-                if out.timed_out() && fl.packs.len() >= self.store.t.seals_in_flight.max(1) {
-                    return Err(Error::Busy(self.store.t.slot_wait));
-                }
+            Some((scope, d)) => {
+                let scope = scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock));
+                drop(self.slot.wait_timeout(fl, scope.slice(d)).unwrap_or_else(|e| e.into_inner()));
             }
         }
         Ok(())

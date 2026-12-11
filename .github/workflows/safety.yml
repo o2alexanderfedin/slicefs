@@ -6,6 +6,10 @@ name: Safety
 # checks any branch earlier. A v* tag pushed by hand, not by release.yml,
 # also runs it, but then the tag exists already. Each job runs one
 # script of scripts/safety/, so a developer runs the same command locally.
+# Each job keeps the full output of its script as the artifact safety-<job>
+# (safety-clippy-linux, safety-clippy-macos), also when the job fails; the
+# coverage artifact also has the lcov file and the HTML pages. The release
+# run makes SAFETY-REPORT.md from them (scripts/release/safety-report.sh).
 # The tool pins are only in the `env:` block below (scripts/safety/toolchains.sh
 # reads them from here). The job names are the check names for branch
 # protection (an owner step). Jobs have no `needs:`: they run in parallel,
@@ -50,7 +54,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
-      - run: scripts/safety/model.sh
+      - name: model
+        run: |
+          set -o pipefail
+          scripts/safety/model.sh 2>&1 | tee "$RUNNER_TEMP/safety-model.log"
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-model
+          path: ${{ runner.temp }}/safety-model.log
+          if-no-files-found: error
 
   miri:
     name: miri
@@ -63,7 +77,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
-      - run: scripts/safety/miri.sh
+      - name: miri
+        run: |
+          set -o pipefail
+          scripts/safety/miri.sh 2>&1 | tee "$RUNNER_TEMP/safety-miri.log"
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-miri
+          path: ${{ runner.temp }}/safety-miri.log
+          if-no-files-found: error
 
   tsan:
     name: tsan
@@ -79,7 +103,17 @@ jobs:
       # "unexpected memory mapping" (RESEARCH Pitfall 8).
       - name: TSan memory layout
         run: sudo sysctl vm.mmap_rnd_bits=28
-      - run: scripts/safety/tsan.sh
+      - name: tsan
+        run: |
+          set -o pipefail
+          scripts/safety/tsan.sh 2>&1 | tee "$RUNNER_TEMP/safety-tsan.log"
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-tsan
+          path: ${{ runner.temp }}/safety-tsan.log
+          if-no-files-found: error
 
   deadlock:
     name: deadlock
@@ -91,7 +125,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
-      - run: scripts/safety/deadlock.sh
+      - name: deadlock
+        run: |
+          set -o pipefail
+          scripts/safety/deadlock.sh 2>&1 | tee "$RUNNER_TEMP/safety-deadlock.log"
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-deadlock
+          path: ${{ runner.temp }}/safety-deadlock.log
+          if-no-files-found: error
 
   kani:
     name: kani
@@ -104,7 +148,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
-      - run: scripts/safety/kani.sh
+      - name: kani
+        run: |
+          set -o pipefail
+          scripts/safety/kani.sh 2>&1 | tee "$RUNNER_TEMP/safety-kani.log"
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-kani
+          path: ${{ runner.temp }}/safety-kani.log
+          if-no-files-found: error
 
   coverage:
     name: coverage
@@ -143,7 +197,31 @@ jobs:
             linux-coverage-
 
       - id: coverage
-        run: scripts/safety/coverage.sh
+        name: coverage
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/safety-coverage"
+          scripts/safety/coverage.sh 2>&1 | tee "$RUNNER_TEMP/safety-coverage/safety-coverage.log"
+
+      # The lcov file and the HTML pages of the tests-only coverage go into the
+      # artifact, not into the build cache. A failed run keeps at least its log.
+      - name: Take the coverage report out of the cache folder
+        if: always()
+        run: |
+          src="$SLICEFS_TARGET_VOL/cov/coverage"
+          mkdir -p "$RUNNER_TEMP/safety-coverage/coverage"
+          for f in lcov.info html; do
+            if sudo test -e "$src/$f"; then sudo cp -r "$src/$f" "$RUNNER_TEMP/safety-coverage/coverage/"; fi
+          done
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/safety-coverage"
+          sudo rm -rf "$src/html" "$src/lcov.info"
+      - name: Keep the log and the coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-coverage
+          path: ${{ runner.temp }}/safety-coverage/
+          if-no-files-found: error
 
       # The containers write the cache folders as root; the cache step saves
       # them as the runner user. Drop incremental data and the profiles of
@@ -198,4 +276,16 @@ jobs:
           brew install pkg-config
           brew install --cask macos-fuse-t/cask/fuse-t
 
-      - run: scripts/safety/clippy.sh
+      - name: clippy
+        env:
+          LOG_NAME: safety-clippy-${{ matrix.name }}
+        run: |
+          set -o pipefail
+          scripts/safety/clippy.sh 2>&1 | tee "$RUNNER_TEMP/$LOG_NAME.log"
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-clippy-${{ matrix.name }}
+          path: ${{ runner.temp }}/safety-clippy-${{ matrix.name }}.log
+          if-no-files-found: error

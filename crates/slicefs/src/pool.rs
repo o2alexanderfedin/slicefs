@@ -12,30 +12,43 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::atomic::{AtomicU64 as StdU64, AtomicUsize as StdUsize};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chunk_store::sync::raw::atomic::{AtomicU64, AtomicUsize, Ordering};
 use chunk_store::sync::raw::thread::JoinHandle;
 use chunk_store::sync::raw::{Condvar, Mutex, MutexGuard, PoisonError};
+use storage_engine::{Clock, SliceScope, SystemClock};
 
 /// The most workers by default on Linux (owner answer, 2026-11-23).
 /// CAP_MIB was measured with 4 writers, and each busy worker adds memory.
 /// An explicit `--workers` value may be higher.
 pub const DEFAULT_WORKERS_MAX: usize = 8;
 
-/// The longest time that `submit` waits for space in the queue; then the
-/// daemon aborts. A slot frees only when a job ends, and one request ends
-/// within `STORE_BUSY_RETRY_MAX` 60 s (a write that meets a busy store tries
-/// again, issue #170) + `STEP_WAIT_MAX` 120 s + `STORE_WAIT` 10 s + the
-/// 200 ms throttle wait + the 200 ms step-slot wait + the 2 s write-log
-/// pace wait (`BEHIND_WAIT`, #170) (192.4 s), so a full
-/// queue for this long means that the workers are stuck.
+/// The longest time that `submit` waits for space in the queue with no
+/// progress of the workers; then the daemon aborts. A slot frees only when a
+/// job ends, so a full queue with no progress for this long means that the
+/// workers are stuck.
+///
+/// Progress is any of these (see [`Progress`]): a job ends; a store put or
+/// read on a worker; a step wait that saw the step move; a `flush_wal` in
+/// flight (`uninterruptible`). A slow daemon that still moves does not
+/// abort. This value is not raised: one request ends by itself within
+/// `request::REQUEST_MAX` 120 s + one store wait of 10 s (`STORE_WAIT`) + the
+/// 0.2 s throttle wait = 130.2 s, plus its store work and its `flush_wal`,
+/// which count as progress. The margin to this limit is 69.8 s.
 pub const SUBMIT_WAIT: Duration = Duration::from_secs(200);
 
-/// The longest time that the drain at unmount waits for the workers; then
-/// the daemon aborts. It covers the same sum as `SUBMIT_WAIT` (192.4 s).
+/// The longest time that the drain at unmount waits for the workers with no
+/// progress; then the daemon aborts. The same progress and the same sum as
+/// `SUBMIT_WAIT`.
 pub const DRAIN_WAIT: Duration = Duration::from_secs(200);
+
+/// The most `--workers` that the CLI accepts: a value that no system can
+/// run. The real worker count has no other limit (owner decision). A larger
+/// value is refused before anything starts (issue #174, IN-05).
+pub const WORKERS_LIMIT: usize = 65_536;
 
 /// The most payload bytes in the queue. One job that is larger is
 /// admitted when the queue is empty.
@@ -50,9 +63,166 @@ const SUBMIT_WARN: Duration = Duration::from_secs(10);
 /// One request job. It sends its own reply.
 pub type Job = Box<dyn FnOnce() + Send + 'static>;
 
+/// What shows that the workers of one mount are alive. `submit` and the
+/// drain abort only when none of it moves for `SUBMIT_WAIT` / `DRAIN_WAIT`.
+/// One mount has one record (`Pool::progress`).
+///
+/// The counts are std atomics also under `--cfg loom`: they only feed the
+/// no-progress decision, which the models do not cover (they have no real
+/// time), and a modeled atomic here would add switch points to every model
+/// of the pool.
+pub struct Progress {
+    /// Ticks: a job ended, a step wait saw the step move, a `flush_wal` ended.
+    ticks: StdU64,
+    /// Store puts and reads on the threads that run jobs
+    /// (`chunk_store::with_progress`).
+    store_ticks: Arc<StdU64>,
+    /// Calls of work with no time limit of its own that are in flight now
+    /// (`uninterruptible`, `flush_wal`): while it is above 0 there is progress.
+    uninterruptible: StdUsize,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Progress { ticks: StdU64::new(0), store_ticks: Arc::new(StdU64::new(0)), uninterruptible: StdUsize::new(0) }
+    }
+}
+
+impl Progress {
+    /// The three values for `Watch::check`.
+    pub(crate) fn read(&self) -> (u64, u64, usize) {
+        (
+            self.ticks.load(Ordering::Relaxed),
+            self.store_ticks.load(Ordering::Relaxed),
+            self.uninterruptible.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// What `Watch::check` says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Keep waiting.
+    Wait,
+    /// No progress for the whole limit: stop waiting (the caller aborts).
+    Abort,
+}
+
+/// The decision of a wait with no progress: `since` is the last time that
+/// the counts moved. The times are on one clock (the clock of the pool or of
+/// the park). A pure type: the tests give it times of their own.
+pub(crate) struct Watch {
+    seen: (u64, u64),
+    since: Duration,
+}
+
+impl Watch {
+    /// A watch that starts at `now` with these counts.
+    pub(crate) fn new(ticks: u64, store_ticks: u64, now: Duration) -> Watch {
+        Watch { seen: (ticks, store_ticks), since: now }
+    }
+
+    /// A change of a count, or work in flight (`uninterruptible > 0`), is
+    /// progress: it moves `since` to `now`. `Abort` only when `limit` has
+    /// passed since `since`.
+    pub(crate) fn check(&mut self, ticks: u64, store_ticks: u64, uninterruptible: usize, now: Duration, limit: Duration) -> Verdict {
+        if (ticks, store_ticks) != self.seen || uninterruptible > 0 {
+            self.seen = (ticks, store_ticks);
+            self.since = now;
+        }
+        if now.saturating_sub(self.since) >= limit { Verdict::Abort } else { Verdict::Wait }
+    }
+
+    /// The time to the abort, if nothing moves from `now`.
+    pub(crate) fn left(&self, now: Duration, limit: Duration) -> Duration {
+        limit.saturating_sub(now.saturating_sub(self.since))
+    }
+
+    /// `check` with the counts of `p` and the time of `clock` (the clock that
+    /// the watch started on). It returns the time that it read.
+    pub(crate) fn check_now(&mut self, clock: &dyn Clock, p: &Progress, limit: Duration) -> (Verdict, Duration) {
+        let (t, st, u) = p.read();
+        let now = clock.now();
+        (self.check(t, st, u, now, limit), now)
+    }
+}
+
+#[cfg(not(loom))]
+thread_local! {
+    /// The progress record of the pool whose job runs on this thread.
+    static CURRENT: std::cell::RefCell<Option<Arc<Progress>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` as a job of the pool with the record `p`: store puts and reads
+/// on this thread count in it (`chunk_store::with_progress`), and `tick` and
+/// `uninterruptible` find it. The outer record comes back when `f` returns,
+/// also on a panic. Under `--cfg loom` it runs `f` only: loom threads can
+/// share one OS thread, so a thread-local is not a per-thread value there.
+pub fn with_current_progress<R>(p: &Arc<Progress>, f: impl FnOnce() -> R) -> R {
+    #[cfg(loom)]
+    {
+        let _ = p;
+        f()
+    }
+    #[cfg(not(loom))]
+    {
+        struct Restore(Option<Arc<Progress>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let old = self.0.take();
+                CURRENT.with(|c| *c.borrow_mut() = old);
+            }
+        }
+        let _restore = Restore(CURRENT.with(|c| c.borrow_mut().replace(Arc::clone(p))));
+        chunk_store::with_progress(&p.store_ticks, f)
+    }
+}
+
+/// The record of the job that runs on this thread, if any.
+fn current() -> Option<Arc<Progress>> {
+    #[cfg(loom)]
+    {
+        None
+    }
+    #[cfg(not(loom))]
+    {
+        CURRENT.with(|c| c.borrow().clone())
+    }
+}
+
+/// Count one tick of progress for the job on this thread (nothing, if this
+/// thread runs no job of a pool).
+pub fn tick() {
+    if let Some(p) = current() {
+        p.ticks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Run `f`, a call with no time limit of its own (`flush_wal`), as progress:
+/// while it runs, the watch of the pool does not count the time. It ticks when
+/// it ends, also on a panic. A thread that runs no job of a pool: just `f`.
+pub fn uninterruptible<R>(f: impl FnOnce() -> R) -> R {
+    struct End(Option<Arc<Progress>>);
+    impl Drop for End {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                p.ticks.fetch_add(1, Ordering::Relaxed);
+                p.uninterruptible.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+    let cur = current();
+    if let Some(p) = &cur {
+        p.uninterruptible.fetch_add(1, Ordering::Relaxed);
+    }
+    let _end = End(cur);
+    f()
+}
+
 /// The name prefixes of request threads: the fuser reader (`fuser-<i>`,
-/// which also runs the requests with one worker) and the pool workers.
-const REQUEST_THREADS: [&str; 2] = ["fuser-", "slicefs-worker-"];
+/// which also runs the requests with one worker), the pool workers, and the
+/// retry thread of the park of busy-store requests (`retry::RetryPark`).
+pub(crate) const REQUEST_THREADS: [&str; 3] = ["fuser-", "slicefs-worker-", "slicefs-retry-"];
 
 /// Install the process-wide panic hook that aborts on a request thread
 /// (POOL-03). Call it once before the mount; a second call does nothing.
@@ -110,7 +280,8 @@ pub fn default_workers() -> usize {
 struct Queued {
     job: Job,
     weight: usize,
-    submitted: Instant,
+    /// The time of the submit on the pool clock.
+    submitted: Duration,
 }
 
 struct Queue {
@@ -133,6 +304,10 @@ struct Shared {
     jobs_per_worker: Vec<AtomicU64>,
     max_weight: AtomicUsize,
     max_queue_wait_ms: AtomicU64,
+    progress: Arc<Progress>,
+    /// The clock of the mount: the no-progress watch, the waits and the
+    /// queue wait metric read it.
+    clock: Arc<dyn Clock>,
 }
 
 impl Shared {
@@ -185,13 +360,37 @@ pub struct Pool {
 
 impl Pool {
     /// A pool of `n` workers with max(2 x n, 4) slots, `QUEUE_BYTES` and
-    /// `SUBMIT_WAIT`.
+    /// `SUBMIT_WAIT`. A count whose slots do not fit in a `usize` is an error
+    /// (no thread starts).
     pub fn new(n: usize) -> std::io::Result<Pool> {
-        Pool::with_limits(n, (2 * n).max(4), QUEUE_BYTES, SUBMIT_WAIT)
+        Pool::with_clock(n, Arc::new(SystemClock::default()))
     }
 
-    /// A pool of `n` workers (at least 1) with the given queue limits.
+    /// `new` on `clock`, the clock of the mount (`SliceFsFilesystem::clock`):
+    /// the no-progress watch of `submit` and of the drain, their waits and the
+    /// queue wait metric read it. The limits are the same.
+    pub fn with_clock(n: usize, clock: Arc<dyn Clock>) -> std::io::Result<Pool> {
+        let Some(slots) = n.checked_mul(2) else {
+            return Err(std::io::Error::other(format!("cannot start {n} request workers: the queue size does not fit in a number")));
+        };
+        Pool::build(n, slots.max(4), QUEUE_BYTES, SUBMIT_WAIT, clock)
+    }
+
+    /// The progress record of this pool. A thread that runs request work for
+    /// the same mount (the retry thread, `retry::RetryPark`) runs it inside
+    /// `with_current_progress` with this record, so the mount has one record.
+    pub fn progress(&self) -> Arc<Progress> {
+        Arc::clone(&self.shared.progress)
+    }
+
+    /// A pool of `n` workers (at least 1) with the given queue limits, on the
+    /// system clock.
     pub fn with_limits(n: usize, slots: usize, bytes: usize, submit_wait: Duration) -> std::io::Result<Pool> {
+        Pool::build(n, slots, bytes, submit_wait, Arc::new(SystemClock::default()))
+    }
+
+    /// `with_limits` on `clock`.
+    fn build(n: usize, slots: usize, bytes: usize, submit_wait: Duration, clock: Arc<dyn Clock>) -> std::io::Result<Pool> {
         assert!(n >= 1 && slots >= 1, "a pool needs at least one worker and one slot");
         let shared = Arc::new(Shared {
             q: Mutex::new(Queue { jobs: VecDeque::new(), bytes: 0, closed: false, exited: 0 }),
@@ -206,6 +405,8 @@ impl Pool {
             jobs_per_worker: (0..n).map(|_| AtomicU64::new(0)).collect(),
             max_weight: AtomicUsize::new(0),
             max_queue_wait_ms: AtomicU64::new(0),
+            progress: Arc::new(Progress::default()),
+            clock,
         });
         // A spawn error drops `pool`: its Drop stops the workers that started.
         let mut pool = Pool { shared, workers: Vec::with_capacity(n), submit_wait };
@@ -223,8 +424,9 @@ impl Pool {
     /// owns (0 for most requests). Block while the queue has no free slot
     /// or the bytes would go above the bound; an empty queue always admits
     /// the job. The caller must hold no ranked lock. After `submit_wait`
-    /// with no space, the daemon aborts (the write log replays at the next
-    /// mount); a valid request never gets an error from here.
+    /// with no space and no progress of the workers (`Progress`), the daemon
+    /// aborts (the write log replays at the next mount); a valid request
+    /// never gets an error from here.
     pub fn submit(&self, weight: usize, job: Job) {
         debug_assert!(
             chunk_store::sync::rank::held().is_empty(),
@@ -232,25 +434,28 @@ impl Pool {
             chunk_store::sync::rank::held()
         );
         let s = &*self.shared;
-        let start = Instant::now();
-        let mut warned = false;
+        let start = s.clock.now();
+        let (t, st, _) = s.progress.read();
+        let mut watch = Watch::new(t, st, start);
+        let mut last_warn = start;
         let mut q = s.lock();
+        let scope = SliceScope::new(&*s.clock);
         while !(q.jobs.is_empty() || (q.jobs.len() < s.slots && q.bytes.saturating_add(weight) <= s.max_bytes)) {
-            let waited = start.elapsed();
-            if waited >= self.submit_wait {
+            let (verdict, now) = watch.check_now(&*s.clock, &s.progress, self.submit_wait);
+            if verdict == Verdict::Abort {
                 eprintln!(
-                    "[pool] the request queue stayed full for {} s: abort; the write log replays at the next mount",
+                    "[pool] the request queue stayed full for {} s with no progress: abort; the write log replays at the next mount",
                     self.submit_wait.as_secs()
                 );
                 std::process::abort();
             }
-            if !warned && waited >= SUBMIT_WARN {
-                eprintln!("[pool] WARNING: the request queue is full for {} s", waited.as_secs());
-                warned = true;
+            if now.saturating_sub(last_warn) >= SUBMIT_WARN && now.saturating_sub(start) >= SUBMIT_WARN {
+                eprintln!("[pool] WARNING: the request queue is full for {} s", now.saturating_sub(start).as_secs());
+                last_warn = now;
             }
-            let left = (self.submit_wait - waited).min(WAIT_SLICE);
-            q = s.not_full.wait_timeout(q, left).unwrap_or_else(PoisonError::into_inner).0;
+            q = s.not_full.wait_timeout(q, scope.slice(watch.left(now, self.submit_wait)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
         }
+        drop(scope);
         q.jobs.push_back(Queued { job, weight, submitted: start });
         q.bytes += weight;
         let n = q.jobs.len();
@@ -274,22 +479,26 @@ impl Pool {
         }
     }
 
-    /// Close the queue and wait until every worker has exited or `limit`
-    /// passed. Return the workers still busy at the limit.
+    /// Close the queue and wait until every worker has exited, or until
+    /// `limit` has passed with no progress of the workers (`Progress`).
+    /// Return the workers still busy at the limit.
     fn close_and_wait(&self, limit: Duration) -> Result<(), usize> {
         let s = &*self.shared;
-        let deadline = Instant::now() + limit;
         let n = self.workers.len();
+        let (t, st, _) = s.progress.read();
+        let mut watch = Watch::new(t, st, s.clock.now());
         let mut q = s.lock();
         q.closed = true;
         s.not_empty.notify_all();
+        let scope = SliceScope::new(&*s.clock);
         while q.exited < n {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            let (verdict, now) = watch.check_now(&*s.clock, &s.progress, limit);
+            if verdict == Verdict::Abort {
                 return Err(n - q.exited);
             }
-            q = s.done.wait_timeout(q, left.min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
+            q = s.done.wait_timeout(q, scope.slice(watch.left(now, limit)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
         }
+        drop(scope);
         Ok(())
     }
 
@@ -369,10 +578,11 @@ fn worker_loop(s: &Shared, k: usize) {
         };
         let Some(it) = item else { return };
         s.not_full.notify_all();
-        let wait_ms = u64::try_from(it.submitted.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let wait_ms = u64::try_from(s.clock.now().saturating_sub(it.submitted).as_millis()).unwrap_or(u64::MAX);
         s.max_queue_wait_ms.fetch_max(wait_ms, Ordering::Relaxed);
         s.max_weight.fetch_max(it.weight, Ordering::Relaxed);
-        (it.job)();
+        with_current_progress(&s.progress, it.job);
+        s.progress.ticks.fetch_add(1, Ordering::Relaxed);
         s.jobs_per_worker[k].fetch_add(1, Ordering::Relaxed);
         s.jobs.fetch_add(1, Ordering::Relaxed);
     }
@@ -381,6 +591,83 @@ fn worker_loop(s: &Shared, k: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_ticks_keep_the_pool_alive() {
+        let (base, limit) = (Duration::from_secs(1000), Duration::from_secs(100));
+        let mut w = Watch::new(0, 0, base);
+        // The ticks change every 90 s: 3 x the limit passes with no abort.
+        for i in 1..=3u64 {
+            let now = base + Duration::from_secs(90 * i);
+            assert_eq!(w.check(i, 0, 0, now, limit), Verdict::Wait, "tick {i}");
+        }
+        // The store count alone is progress too.
+        let now = base + Duration::from_secs(90 * 4);
+        assert_eq!(w.check(3, 7, 0, now, limit), Verdict::Wait);
+    }
+
+    #[test]
+    fn watch_no_progress_for_the_limit_aborts() {
+        let (base, limit) = (Duration::from_secs(1000), Duration::from_secs(100));
+        let mut w = Watch::new(5, 6, base);
+        assert_eq!(w.check(5, 6, 0, base + Duration::from_secs(99), limit), Verdict::Wait);
+        assert_eq!(w.check(5, 6, 0, base + Duration::from_secs(100), limit), Verdict::Abort);
+        assert_eq!(w.check(5, 6, 0, base + Duration::from_secs(500), limit), Verdict::Abort);
+    }
+
+    #[test]
+    fn watch_a_flush_wal_in_flight_is_progress() {
+        let (base, limit) = (Duration::from_secs(1000), Duration::from_secs(100));
+        let mut w = Watch::new(0, 0, base);
+        for i in 1..=4u64 {
+            assert_eq!(w.check(0, 0, 1, base + Duration::from_secs(50 * i), limit), Verdict::Wait, "step {i}");
+        }
+        // When it ends, the limit counts from the last time that it was seen.
+        assert_eq!(w.check(1, 0, 0, base + Duration::from_secs(250), limit), Verdict::Wait);
+        assert_eq!(w.check(1, 0, 0, base + Duration::from_secs(349), limit), Verdict::Wait);
+        assert_eq!(w.check(1, 0, 0, base + Duration::from_secs(350), limit), Verdict::Abort);
+    }
+
+    #[test]
+    fn uninterruptible_counts_while_it_runs_and_ticks_after() {
+        let p = Arc::new(Progress::default());
+        with_current_progress(&p, || {
+            let r = uninterruptible(|| {
+                assert_eq!(p.read().2, 1, "in flight");
+                7
+            });
+            assert_eq!(r, 7);
+            assert_eq!(p.read().2, 0, "ended");
+            assert_eq!(p.read().0, 1, "one tick at the end");
+            tick();
+            assert_eq!(p.read().0, 2);
+        });
+        // No job on this thread: nothing counts.
+        tick();
+        assert_eq!(uninterruptible(|| 1), 1);
+        assert_eq!(p.read(), (2, 0, 0));
+    }
+
+    #[test]
+    fn a_job_end_is_progress_of_the_pool() {
+        let pool = Pool::with_limits(1, 1, 1 << 20, Duration::from_secs(60)).unwrap();
+        let p = pool.progress();
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.submit(0, Box::new(move || {
+            tx.send(()).unwrap();
+        }));
+        rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let st = pool.drain_and_join(Duration::from_secs(30)).expect("drain");
+        assert_eq!(st.jobs, 1);
+        let (ticks, store, running) = p.read();
+        assert_eq!((ticks, store, running), (1, 0, 0), "one job end");
+    }
+
+    #[test]
+    fn pool_new_with_a_count_that_overflows_is_an_error() {
+        let e = Pool::new(usize::MAX / 2 + 1).err().expect("an overflowing count is refused");
+        assert!(e.to_string().contains("request workers"), "{e}");
+    }
 
     #[test]
     fn workers_for_cpus_halves_and_clamps() {

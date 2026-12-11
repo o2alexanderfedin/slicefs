@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use storage::mem_shared::{MemShared, Switch};
 use storage::{PackName, SharedPacks};
-use storage_engine::{Error, ObjectId, Reader, Store, Tuning, Writer};
+use storage_engine::{Clock, Error, InScope, ManualClock, ObjectId, Reader, Store, Tuning, Writer};
 
 const OBJECT: usize = 1500;
 
@@ -43,13 +43,20 @@ fn packs_of(m: &MemShared) -> Vec<PackName> {
     names
 }
 
-/// Waits until the test backend has `n` parked pack writes.
-fn wait_held(m: &MemShared, n: usize) {
+/// Waits (real time, at most 5 s) until `cond` is true; else the test fails
+/// with `what`.
+fn until(what: &dyn Fn() -> String, mut cond: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(5);
-    while m.held_writes() != n {
-        assert!(Instant::now() < end, "held writes: {}", m.held_writes());
+    while !cond() {
+        assert!(Instant::now() < end, "{}", what());
+        // real time: event poll: the held-writes count of the test backend, or a slot wait on the clock
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// Waits until the test backend has `n` parked pack writes.
+fn wait_held(m: &MemShared, n: usize) {
+    until(&|| format!("held writes: {}", m.held_writes()), || m.held_writes() == n);
 }
 
 fn pairs(r: &Reader, put: &[(ObjectId, Vec<u8>)]) {
@@ -98,7 +105,7 @@ fn put_passes_a_held_seal() {
 #[test]
 fn a_third_full_pack_waits_for_a_slot() {
     let m = Arc::new(MemShared::new());
-    let s = store(
+    let mut s = store(
         &m,
         Tuning {
             pack_objects: 1,
@@ -106,6 +113,9 @@ fn a_third_full_pack_waits_for_a_slot() {
             ..Tuning::default()
         },
     );
+    // The clock does not move: the slot wait of a put shows on it.
+    let manual = ManualClock::new();
+    s.clock = manual.clone();
     let w = branch(&s);
     let data: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 10, OBJECT)).collect();
     let third = AtomicBool::new(false);
@@ -125,7 +135,10 @@ fn a_third_full_pack_waits_for_a_slot() {
             w.put(&data[3]).unwrap();
             third.store(true, Ordering::SeqCst);
         });
-        std::thread::sleep(Duration::from_millis(300));
+        // The third put waits for a slot on the store clock.
+        until(&|| format!("no put waits for a slot; held writes: {}", m.held_writes()), || {
+            manual.next_deadline().is_some()
+        });
         assert!(!third.load(Ordering::SeqCst), "no slot was free");
         assert_eq!(m.held_writes(), 2, "only two uploads run");
         m.hold_writes(false);
@@ -333,4 +346,133 @@ fn a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy() {
     for d in &data {
         assert_eq!(&w.get(&storage_engine::object_id(d)).unwrap(), d);
     }
+}
+
+/// The slot wait reads the store clock: on a `ManualClock` store, a put that
+/// waits for a slot gives `Busy` when the test moves the clock past
+/// `slot_wait`, with no real wait. The held uploads never end.
+#[test]
+fn a_slot_wait_ends_on_the_store_clock() {
+    let m = Arc::new(MemShared::new());
+    let wait = Duration::from_secs(600);
+    let mut s = store(&m, Tuning { pack_objects: 1, seals_in_flight: 2, slot_wait: wait, ..Tuning::default() });
+    let manual = ManualClock::new();
+    s.clock = manual.clone();
+    let w = branch(&s);
+    let data: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 50, OBJECT)).collect();
+    m.hold_writes(true);
+    std::thread::scope(|sc| {
+        // Each put after the first fills a pack, and its upload waits.
+        let a = sc.spawn(|| {
+            w.put(&data[0]).unwrap();
+            w.put(&data[1]).unwrap();
+        });
+        wait_held(&m, 1);
+        let b = sc.spawn(|| {
+            w.put(&data[2]).unwrap();
+        });
+        wait_held(&m, 2);
+        let start = manual.now();
+        let step = Duration::from_secs(60);
+        let got = manual.drive(step, Duration::from_secs(1200), || w.put(&data[3]));
+        assert!(matches!(got, Err(Error::Busy(d)) if d == wait), "{got:?}");
+        assert!(manual.now() - start >= wait, "the clock moved {:?}", manual.now() - start);
+        assert_eq!(m.held_writes(), 2, "the held uploads did not end");
+        m.hold_writes(false);
+        a.join().unwrap();
+        b.join().unwrap();
+    });
+    w.flush().unwrap();
+}
+
+/// A store clock for a test: it passes each call to a `ManualClock`, and keeps
+/// each time that each thread read.
+struct Spy {
+    clock: Arc<ManualClock>,
+    reads: std::sync::Mutex<std::collections::HashMap<std::thread::ThreadId, Vec<Duration>>>,
+    sliced: std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>,
+}
+
+impl Spy {
+    fn new(clock: Arc<ManualClock>) -> Arc<Spy> {
+        Arc::new(Spy { clock, reads: Default::default(), sliced: Default::default() })
+    }
+
+    /// The first time at or after `t` that `id` read, if there is one.
+    fn first_read_from(&self, id: std::thread::ThreadId, t: Duration) -> Option<Duration> {
+        self.reads.lock().unwrap().get(&id)?.iter().copied().find(|r| *r >= t)
+    }
+
+    /// True when `id` has waited in slices.
+    fn has_sliced(&self, id: std::thread::ThreadId) -> bool {
+        self.sliced.lock().unwrap().contains(&id)
+    }
+}
+
+impl Clock for Spy {
+    fn now(&self) -> Duration {
+        let t = self.clock.now();
+        self.reads.lock().unwrap().entry(std::thread::current().id()).or_default().push(t);
+        t
+    }
+
+    fn sleep(&self, d: Duration) {
+        self.clock.sleep(d);
+    }
+
+    fn slice(&self, left: Duration, s: InScope) -> Duration {
+        let got = self.clock.slice(left, s);
+        // Mark only after the clock has the record of the wait: a test that
+        // sees the mark moves the clock at once.
+        self.sliced.lock().unwrap().insert(std::thread::current().id());
+        got
+    }
+
+    fn wait_ends(&self, s: InScope) {
+        self.clock.wait_ends(s);
+    }
+
+    fn track(&self, name: &str) -> Option<Box<dyn storage_engine::LoopTrack>> {
+        self.clock.track(name)
+    }
+}
+
+/// #431: a put that waits for a slot on a thread with no track (a request of
+/// a mount) reads the clock at its deadline before the clock goes on, also
+/// when the OS runs the thread late. One advance goes past the deadline.
+#[test]
+fn a_put_that_waits_for_a_slot_reads_its_deadline_before_the_clock_goes_on() {
+    let m = Arc::new(MemShared::new());
+    let wait = Duration::from_secs(600);
+    let mut s = store(&m, Tuning { pack_objects: 1, seals_in_flight: 2, slot_wait: wait, ..Tuning::default() });
+    let manual = ManualClock::new();
+    let spy = Spy::new(manual.clone());
+    s.clock = spy.clone();
+    let w = branch(&s);
+    let data: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 70, OBJECT)).collect();
+    m.hold_writes(true);
+    std::thread::scope(|sc| {
+        // Each put after the first fills a pack, and its upload waits.
+        let a = sc.spawn(|| {
+            w.put(&data[0]).unwrap();
+            w.put(&data[1]).unwrap();
+        });
+        wait_held(&m, 1);
+        let b = sc.spawn(|| {
+            w.put(&data[2]).unwrap();
+        });
+        wait_held(&m, 2);
+        let deadline = manual.now() + wait;
+        let c = sc.spawn(|| w.put(&data[3]));
+        let id = c.thread().id();
+        until(&|| "the put does not wait for a slot".to_string(), || spy.has_sliced(id));
+        manual.advance(wait * 2);
+        let got = c.join().unwrap();
+        assert!(matches!(got, Err(Error::Busy(d)) if d == wait), "{got:?}");
+        assert_eq!(spy.first_read_from(id, deadline), Some(deadline), "the clock went on before the put read its deadline");
+        m.hold_writes(false);
+        a.join().unwrap();
+        b.join().unwrap();
+    });
+    w.flush().unwrap();
 }

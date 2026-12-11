@@ -11,7 +11,7 @@
 //! without requiring fuser types (which cannot be constructed in unit tests).
 
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use fuser::FileAttr;
 
@@ -105,6 +105,78 @@ pub enum XattrResult {
 pub enum LockResult {
     /// Returns `(start, end, typ, pid)` describing the lock.
     Ok(u64, u64, i32, u32),
+}
+
+// ── Results at the request deadline ─────────────────────────────────────────
+
+/// A result that says "this request failed with `errno`". `serve` returns
+/// it, with no handler call, when the request deadline has passed before it
+/// got the commit gate (`SliceFsFilesystem::gate_shared_bounded`).
+pub trait Fails {
+    /// The failed result of a request, with `errno`.
+    fn fails(errno: i32) -> Self;
+}
+
+impl<T> Fails for Result<T, i32> {
+    fn fails(errno: i32) -> Self {
+        Err(errno)
+    }
+}
+/// A request with no result (`releasedir`, `access`, `setlk`, `fallocate`):
+/// at the deadline its body is skipped.
+impl Fails for () {
+    fn fails(_errno: i32) -> Self {}
+}
+/// The result of one write attempt with the time of its handler.
+impl Fails for (WriteResult, Duration) {
+    fn fails(errno: i32) -> Self {
+        (WriteResult::Error(errno), Duration::ZERO)
+    }
+}
+impl Fails for AttrResult {
+    fn fails(errno: i32) -> Self {
+        AttrResult::Error(errno)
+    }
+}
+impl Fails for EntryResult {
+    fn fails(errno: i32) -> Self {
+        EntryResult::Error(errno)
+    }
+}
+impl Fails for ReaddirResult {
+    fn fails(errno: i32) -> Self {
+        ReaddirResult::Error(errno)
+    }
+}
+impl Fails for DataResult {
+    fn fails(errno: i32) -> Self {
+        DataResult::Error(errno)
+    }
+}
+impl Fails for OpenResult {
+    fn fails(errno: i32) -> Self {
+        OpenResult::Error(errno)
+    }
+}
+impl Fails for EmptyResult {
+    fn fails(errno: i32) -> Self {
+        EmptyResult::Error(errno)
+    }
+}
+impl Fails for WriteResult {
+    fn fails(errno: i32) -> Self {
+        WriteResult::Error(errno)
+    }
+}
+impl Fails for CreateResult {
+    fn fails(errno: i32) -> Self {
+        CreateResult::Error(errno)
+    }
+}
+impl Fails for XattrResult {
+    fn fails(errno: i32) -> Self {
+        XattrResult::Error(errno)
+    }
 }
 
 // ── Handler functions ─────────────────────────────────────────────────────────
@@ -244,7 +316,7 @@ pub fn handle_flush(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
 }
 
 /// One try of `handle_flush`.
-fn flush_once(fs: &SliceFsFilesystem, _ino: u64, fh: u64) -> EmptyResult {
+pub(crate) fn flush_once(fs: &SliceFsFilesystem, _ino: u64, fh: u64) -> EmptyResult {
     let l = logged();
     let (r, lsn) = fs.flush_logged(fh, Some(l.time));
     fs.log_write_out(lsn);
@@ -262,7 +334,15 @@ pub fn handle_fsync(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
     if let EmptyResult::Error(e) = handle_flush(fs, ino, fh) {
         return EmptyResult::Error(e);
     }
-    match fs.meta().flush_wal() {
+    fsync_wal(fs)
+}
+
+/// The durability step of `handle_fsync`: make the write log durable. The
+/// FUSE callback runs it in its own `serve`, after the flush attempts.
+pub(crate) fn fsync_wal(fs: &SliceFsFilesystem) -> EmptyResult {
+    // No time limit of its own: it counts as progress for the request pool
+    // while it runs (`pool::uninterruptible`).
+    match crate::pool::uninterruptible(|| fs.meta().flush_wal()) {
         Ok(()) => EmptyResult::Ok,
         Err(_) => EmptyResult::Error(libc::EIO),
     }
@@ -273,7 +353,7 @@ pub fn handle_fsync(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
 /// the kernel took ENOSYS as "nothing to do" and an fsync of a directory
 /// returned 0 with nothing durable.
 pub fn handle_fsyncdir(fs: &SliceFsFilesystem) -> EmptyResult {
-    match fs.meta().flush_wal() {
+    match crate::pool::uninterruptible(|| fs.meta().flush_wal()) {
         Ok(()) => EmptyResult::Ok,
         Err(_) => EmptyResult::Error(libc::EIO),
     }
@@ -430,13 +510,9 @@ pub(crate) const LOCK_WR: i32 = libc::F_WRLCK as i32;
 #[allow(clippy::unnecessary_cast, reason = "c_short on macOS, already i32 on Linux")]
 pub(crate) const LOCK_UN: i32 = libc::F_UNLCK as i32;
 
-/// The first pause between two attempts of a write that met a busy store.
-const BUSY_PAUSE_MIN: Duration = Duration::from_millis(50);
-/// The longest pause between two attempts (the pause doubles for each one).
-const BUSY_PAUSE_MAX: Duration = Duration::from_secs(1);
-
-/// The entry of one write request (the FUSE write job, the S7 harness and the
-/// tests): `attempt` makes one try. It takes the commit gate for its own span
+/// The blocking retry of one write request (the S7 harness and the tests; the
+/// FUSE write job parks its retry instead, `retry::retry_or_park`; the pause
+/// values are `retry::PAUSE_MIN` and `PAUSE_MAX`): `attempt` makes one try. It takes the commit gate for its own span
 /// and returns with the gate released (the FUSE job:
 /// `serve(handle_write_admitted)`), so no lock is held while this waits.
 ///
@@ -447,12 +523,16 @@ const BUSY_PAUSE_MAX: Duration = Duration::from_secs(1);
 /// pauses, with no lock held, and calls `attempt` again, as long as a new try
 /// starts before `SliceFsFilesystem::store_busy_limit` has passed since the
 /// first one and the file system is not shut down. Each try waits for the
-/// store itself, up to the store wait limit. After that limit the last EIO
-/// goes to the caller. Any other result goes to the caller at once.
+/// store itself, up to the store wait limit. After that limit, or at the
+/// deadline of the request (`request::RequestScope`), the last EIO goes to
+/// the caller. Any other result goes to the caller at once.
 pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -> WriteResult) -> WriteResult {
-    let start = Instant::now();
-    let limit = fs.store_busy_limit();
-    let mut pause = BUSY_PAUSE_MIN;
+    // The retry window and the pauses are on the clock of the mount.
+    let clock = fs.clock();
+    let start = clock.now();
+    // The retry window is also cut by the request deadline (`request`).
+    let limit = crate::request::clamp(fs.store_busy_limit());
+    let mut pause = crate::retry::PAUSE_MIN;
     let mut tries = 0u32;
     loop {
         clear_store_busy();
@@ -460,8 +540,8 @@ pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -
         if !matches!(r, WriteResult::Error(libc::EIO)) || !take_store_busy() {
             return r;
         }
-        let waited = start.elapsed();
-        if waited >= limit || fs.is_shut_down() {
+        let waited = clock.now().saturating_sub(start);
+        if waited >= limit || crate::request::expired() || fs.is_shut_down() {
             eprintln!("[{}][FUSE] write: the chunk store stayed busy for {:.1} s ({tries} new tries); the write fails with EIO", ts(), waited.as_secs_f64());
             return r;
         }
@@ -475,8 +555,8 @@ pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -
             "a write pause with a lock held: {:?}",
             chunk_store::sync::rank::held()
         );
-        std::thread::sleep(pause.min(limit - waited));
-        pause = (pause * 2).min(BUSY_PAUSE_MAX);
+        crate::request::pause(&*clock, pause.min(limit - waited));
+        pause = (pause * 2).min(crate::retry::PAUSE_MAX);
     }
 }
 
@@ -486,10 +566,13 @@ pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -
 /// ends a clone of the stream (Phase B of `flush_cell`), so a failed try
 /// leaves the stream and the manifest as they were. Any other result goes
 /// to the caller at once.
-fn busy_retrying(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut() -> EmptyResult) -> EmptyResult {
-    let start = Instant::now();
-    let limit = fs.store_busy_limit();
-    let mut pause = BUSY_PAUSE_MIN;
+pub(crate) fn busy_retrying(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut() -> EmptyResult) -> EmptyResult {
+    // The retry window and the pauses are on the clock of the mount.
+    let clock = fs.clock();
+    let start = clock.now();
+    // The retry window is also cut by the request deadline (`request`).
+    let limit = crate::request::clamp(fs.store_busy_limit());
+    let mut pause = crate::retry::PAUSE_MIN;
     let mut tries = 0u32;
     loop {
         clear_store_busy();
@@ -497,8 +580,8 @@ fn busy_retrying(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut() -
         if !matches!(r, EmptyResult::Error(libc::EIO)) || !take_store_busy() {
             return r;
         }
-        let waited = start.elapsed();
-        if waited >= limit || fs.is_shut_down() {
+        let waited = clock.now().saturating_sub(start);
+        if waited >= limit || crate::request::expired() || fs.is_shut_down() {
             eprintln!("[{}][FUSE] {what}: the chunk store stayed busy for {:.1} s ({tries} new tries); it fails with EIO", ts(), waited.as_secs_f64());
             return r;
         }
@@ -512,8 +595,8 @@ fn busy_retrying(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut() -
             "a {what} pause with a lock held: {:?}",
             chunk_store::sync::rank::held()
         );
-        std::thread::sleep(pause.min(limit - waited));
-        pause = (pause * 2).min(BUSY_PAUSE_MAX);
+        crate::request::pause(&*clock, pause.min(limit - waited));
+        pause = (pause * 2).min(crate::retry::PAUSE_MAX);
     }
 }
 
@@ -861,6 +944,32 @@ mod tests {
             EmptyResult::Error(libc::EIO)
         });
         assert!(matches!(r, EmptyResult::Error(libc::EIO)), "a store busy past the limit gives EIO");
+    }
+
+    /// At the request deadline both retry loops stop after the attempt that
+    /// is running: an attempt that always meets a busy store runs once, not
+    /// for the store busy limit of 60 s.
+    #[test]
+    fn a_busy_retry_stops_at_the_request_deadline() {
+        let (fs, _dir) = fresh_fs();
+        let _scope = crate::request::RequestScope::enter(fs.clock(), std::time::Duration::ZERO);
+        let mut n = 0;
+        let r = busy_retrying(&fs, "flush", || {
+            n += 1;
+            crate::filesystem::mark_store_busy_for_test();
+            EmptyResult::Error(libc::EIO)
+        });
+        assert!(matches!(r, EmptyResult::Error(libc::EIO)));
+        assert_eq!(n, 1, "busy_retrying made one attempt");
+
+        let mut n = 0;
+        let r = handle_write_retrying(&fs, || {
+            n += 1;
+            crate::filesystem::mark_store_busy_for_test();
+            WriteResult::Error(libc::EIO)
+        });
+        assert!(matches!(r, WriteResult::Error(libc::EIO)));
+        assert_eq!(n, 1, "handle_write_retrying made one attempt");
     }
 
     // ── handle_getattr ────────────────────────────────────────────────────────

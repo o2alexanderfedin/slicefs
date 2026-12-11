@@ -11,6 +11,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use slicefs_cli::filesystem::SliceFsFilesystem;
@@ -19,6 +20,7 @@ use slicefs_cli::lease::LeaseSetup;
 use slicefs_cli::mount::{start, StartArgs, Started};
 use slicefs_cli::seed::run_seed;
 use slicefs_traits::metadata::MetadataStore;
+use storage_engine::{Clock, ManualClock};
 use tempfile::TempDir;
 
 /// The branch that the writer mount writes.
@@ -26,20 +28,48 @@ const BRANCH: &str = "m1";
 
 /// A seeded store (the writer mount makes the branch `m1` itself).
 fn seeded() -> (TempDir, PathBuf) {
-    let app = common::app(None);
+    seeded_on(&common::app(None))
+}
+
+/// [`seeded`] through `app` (an `App` on the clock of the test).
+fn seeded_on(app: &slicefs::App) -> (TempDir, PathBuf) {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    run_seed(app, &store, &src, None).unwrap();
     (dir, store)
+}
+
+/// The `App` of a test on the clock `clock`: every store that it opens waits
+/// on it. A test builds each `App` of its stores with the same clock.
+fn manual_app(clock: &Arc<ManualClock>) -> slicefs::App {
+    common::builder(slicefs::Config::default()).clock(Arc::clone(clock) as Arc<dyn Clock>).build().unwrap()
+}
+
+/// A real-time watchdog: the process aborts when the test has not dropped the
+/// returned sender after `limit`. A test on a [`ManualClock`] that waits on
+/// another thread has one, so a hang fails CI and does not block it.
+fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
+            std::process::abort();
+        }
+    });
+    tx
 }
 
 /// The writer mount: the branch `m1`, its journal in its own folder.
 fn writer(store: &Path, local: &Path) -> Started {
-    let app = common::app(None);
-    start(&app, store, &StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), ..StartArgs::default() }, None).expect("the writer mount starts")
+    writer_on(&common::app(None), store, local)
+}
+
+/// [`writer`] through `app`.
+fn writer_on(app: &slicefs::App, store: &Path, local: &Path) -> Started {
+    start(app, store, &StartArgs { branch: Some(BRANCH.into()), local_dir: Some(local.to_path_buf()), ..StartArgs::default() }, None).expect("the writer mount starts")
 }
 
 /// The arguments of the follower mount.
@@ -48,8 +78,12 @@ fn follower_args(secs: Option<u64>) -> StartArgs {
 }
 
 fn follower(store: &Path, secs: u64) -> Started {
-    let app = common::app(None);
-    start(&app, store, &follower_args(Some(secs)), None).expect("the follower mount starts")
+    follower_on(&common::app(None), store, secs)
+}
+
+/// [`follower`] through `app`.
+fn follower_on(app: &slicefs::App, store: &Path, secs: u64) -> Started {
+    start(app, store, &follower_args(Some(secs)), None).expect("the follower mount starts")
 }
 
 /// Create `name` in the root directory with `bytes`.
@@ -288,6 +322,30 @@ fn a_follower_sees_the_next_commit() {
     w.stop();
 }
 
+/// The follower waits on the clock of its store: on a `ManualClock` with an
+/// interval of 2 s, a new commit shows when the test moves the clock by the
+/// interval, not after 2 s of real time.
+#[test]
+fn a_follower_polls_on_the_manual_clock() {
+    let _dog = watchdog("a_follower_polls_on_the_manual_clock", Duration::from_secs(60));
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
+    let (dir, store) = seeded_on(&app);
+    let w = writer_on(&app, &store, &dir.path().join("local-w"));
+    first_commit(&w);
+    let f = follower_on(&app, &store, 2);
+    assert!(!sees(&f.fs, "b"));
+
+    second_commit(&w);
+    clock.advance(Duration::from_millis(1900));
+    assert!(!sees(&f.fs, "b"), "no poll before the interval");
+    clock.advance_until(Duration::from_millis(100), Duration::from_secs(10), || sees(&f.fs, "b"));
+    assert_eq!(read_all(&f.fs, "b").as_deref(), Some(&b"new file"[..]));
+
+    f.stop();
+    w.stop();
+}
+
 // ── Task 2: handles keep their commit; views end with their last user ────────
 
 /// A handle that was opened on the first commit reads the first commit after
@@ -476,9 +534,13 @@ fn the_hold_of_each_live_view_is_renewed() {
     write_file(&w.fs, "other", &big_v2());
     commit(&w);
     assert!(poll(&f));
+    // The same collector sees the holds before and after `expire * 3`: they
+    // renewed in between, so no round ends them.
+    let es = collector_store(&store);
+    assert_eq!(collect_round(&es).expired, 0);
     std::thread::sleep(EXPIRE * 3);
 
-    let done = collect_now(&store);
+    let done = collect_round(&es);
     assert_eq!((done.expired, done.packs), (0, 0), "both holds are alive, so nothing is freed: {done:?}");
     assert_eq!(read_at(&f.fs, ino, fh, 200_000, 4096).unwrap(), big_v1()[200_000..204_096], "the collector kept the commit that the handle reads");
     close(&f.fs, ino, fh);
@@ -486,15 +548,22 @@ fn the_hold_of_each_live_view_is_renewed() {
     w.stop();
 }
 
-/// One round of the engine collector with no grace, as `slicefs gc` runs it.
-fn collect_now(store: &Path) -> storage_engine::Collected {
+/// The engine store of a collector with the lease times of these tests. One
+/// value of it is one collector process: it keeps what it saw of the holds
+/// from one round to the next.
+fn collector_store(store: &Path) -> storage_engine::Store {
     let opts = chunk_store::Options { read_only: false, ..metadata::refs::options() };
     let mut es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).unwrap(), &opts).unwrap();
     es.t.expire = EXPIRE;
     es.t.renew = RENEW;
     es.t.poll = POLL;
+    es
+}
+
+/// One round of the engine collector with no grace on `es`.
+fn collect_round(es: &storage_engine::Store) -> storage_engine::Collected {
     let collect = storage_engine::CollectOptions { grace: Duration::ZERO, ..storage_engine::CollectOptions::default() };
-    storage_engine::collect(&es, &metadata::refs::SliceRefs, &collect).unwrap()
+    storage_engine::collect(es, &metadata::refs::SliceRefs, &collect).unwrap()
 }
 
 /// A hold that was lost (the collector saw no renew and freed the commit)
@@ -506,8 +575,11 @@ fn a_lost_hold_reads_as_io_not_corrupt() {
     let w = quick_writer(&store, &dir.path().join("local-w"));
     write_file(&w.fs, "big", &big_v1());
     commit(&w);
-    // The renew of this mount is far away: its holds are not renewed in the test.
-    let f = follower_with(&store, 60, times(Duration::from_secs(3600)), LeaseSetup::default());
+    // The renew of this mount is far away: its holds are not renewed in the
+    // test. A hold renews at most each third of `expire` (`hold_renew_every`),
+    // so this mount gets a long `expire`; the collector of the test has its own
+    // short `expire` (`collector_store`) and ends a hold that did not change.
+    let f = follower_with(&store, 60, common::short_lease(Duration::from_secs(3600), POLL, Duration::from_secs(3600)), LeaseSetup::default());
     // The handle reads nothing yet: the front of the follower keeps the pack
     // files that it read open (a deleted file that is open stays readable), so
     // a read through it would not meet the freed pack.
@@ -521,8 +593,14 @@ fn a_lost_hold_reads_as_io_not_corrupt() {
     write_file(&w.fs, "other", &big_v2());
     commit(&w);
     assert!(poll(&f));
+    // The collector sees the hold, which nobody renews, in a first round; a
+    // round never waits for a hold. After `expire` without a change, a later
+    // round of the same collector ends the hold and frees the commit.
+    let es = collector_store(&store);
+    let first = collect_round(&es);
+    assert_eq!((first.expired, first.packs), (0, 0), "the first sight of a hold ends nothing: {first:?}");
     std::thread::sleep(EXPIRE * 3);
-    let done = collect_now(&store);
+    let done = collect_round(&es);
     assert!(done.expired >= 1 && done.packs >= 1, "the collector freed the commit that nobody held: {done:?}");
 
     // The handle reads an offset that it never read. The front of the follower

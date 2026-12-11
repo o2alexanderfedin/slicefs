@@ -5,8 +5,10 @@ use crate::pack::{self, Loc};
 use crate::record::{Branch, Commit, Gc, TOMBSTONE, Tag, moved_from_bytes};
 use object_core::ObjectId;
 use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
+use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use storage::{
     ErrorKind, MAX_KEY, PackName, SharedPacks, Space, Values, Version, WriterId, decode, encode,
@@ -16,10 +18,138 @@ use storage::{
 /// The one key of the state of the collector.
 pub const GC_KEY: &str = "state";
 
+/// The real time that one condvar wait blocks, at most, on a clock that is not
+/// the system clock (see [`Clock::slice`]).
+pub const TICK: Duration = Duration::from_millis(5);
+
+/// What a periodic loop tells a clock about itself, so that a clock that a test
+/// moves knows when the loop has finished its pass (see [`Clock::track`]).
+/// Dropping the handle ends the track.
+pub trait LoopTrack: Send + Sync {
+    /// The loop blocks now until `deadline` of the clock (`None`: until an
+    /// event that is not time).
+    fn waits(&self, deadline: Option<Duration>);
+    /// The loop runs its pass now.
+    fn runs(&self);
+}
+
 /// Time that only goes up. Two processes never compare it.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Duration;
     fn sleep(&self, d: Duration);
+
+    /// The real time that one condvar wait may block while `left` of the time
+    /// of this clock is left. A wait on a condvar cannot wake when a test
+    /// moves a clock, so it waits one slice, then reads [`Clock::now`] again.
+    /// Give it the true `left` (the deadline minus `now`); if the wait has a
+    /// cap of its own, apply the cap to the result.
+    ///
+    /// The default is `left` or [`TICK`], whichever is less: a clock that a
+    /// test moves is read again each tick. A clock that runs on real time
+    /// (the system clock, or the clock of an embedder) overrides this to
+    /// return `left`, so that a wait stays one timed wait.
+    ///
+    /// Only a [`SliceScope`] calls it (see [`SliceScope::slice`]): code
+    /// outside a scope cannot make an [`InScope`]. So a clock that a test
+    /// moves always knows when a wait in slices ends.
+    fn slice(&self, left: Duration, _: InScope) -> Duration {
+        left.min(TICK)
+    }
+
+    /// The calling thread left its condvar wait in slices, by its condition
+    /// or by the time. The drop of a [`SliceScope`] calls it. The default
+    /// does nothing. It must not panic: a drop calls it.
+    fn wait_ends(&self, _: InScope) {}
+
+    /// Start to track the calling thread as a periodic loop (the renew, the
+    /// collector, the follower, the commit timer, the watcher). A clock that a
+    /// test moves uses it to wait, before it moves on, until the loop has done
+    /// its pass. The default does not track: a clock that runs on real time
+    /// has no use for it.
+    fn track(&self, _name: &str) -> Option<Box<dyn LoopTrack>> {
+        None
+    }
+}
+
+/// The proof that a call of [`Clock::slice`] or [`Clock::wait_ends`] comes
+/// from a [`SliceScope`]. Only this crate makes one. A clock that overrides
+/// these calls names it in its signature, and a clock that wraps another
+/// clock gives it on to the inner clock.
+pub struct InScope(());
+
+/// One condvar wait in slices of a clock, from its start to its end. Only a
+/// scope gives slices ([`SliceScope::slice`]), so each wait in slices has a
+/// scope, and the drop of the scope tells the clock that the wait ended (also
+/// at an early return and at a panic). A clock that a test moves waits for the
+/// thread until the thread has read its deadline or has left the wait, also
+/// when the OS runs the thread late.
+///
+/// ```
+/// use std::sync::{Condvar, Mutex};
+/// use std::time::Duration;
+/// use storage_engine::{Clock, ManualClock, SliceScope};
+///
+/// let clock = ManualClock::new();
+/// let (m, cv) = (Mutex::new(()), Condvar::new());
+/// let scope = SliceScope::new(clock.as_ref());
+/// let g = m.lock().unwrap();
+/// let _ = cv.wait_timeout(g, scope.slice(Duration::from_millis(1))).unwrap();
+/// ```
+///
+/// A wait in slices with no scope does not compile (#431):
+///
+/// ```compile_fail,E0061
+/// use std::sync::{Condvar, Mutex};
+/// use std::time::Duration;
+/// use storage_engine::{Clock, ManualClock, SliceScope};
+///
+/// let clock = ManualClock::new();
+/// let (m, cv) = (Mutex::new(()), Condvar::new());
+/// let g = m.lock().unwrap();
+/// let _ = cv.wait_timeout(g, clock.slice(Duration::from_millis(1))).unwrap();
+/// ```
+///
+/// Code outside this crate cannot make the proof of a scope:
+///
+/// ```compile_fail,E0423
+/// use std::time::Duration;
+/// use storage_engine::{Clock, InScope, ManualClock};
+///
+/// let clock = ManualClock::new();
+/// let _ = clock.slice(Duration::from_millis(1), InScope(()));
+/// ```
+///
+/// Make the scope before the wait loop, and keep it until the thread leaves
+/// the loop, by its condition or by the time. Do not make a scope for each
+/// turn of the loop: between the end of a turn and the next read of the
+/// clock, the clock does not know the thread, and it can go past the
+/// deadline. The exception is a loop with a track (see [`Clock::track`]): its
+/// track holds the clock between the turns. Do no other work in the scope: a
+/// clock that a test moves waits until the thread reads the clock again.
+#[must_use = "the drop of the scope ends the wait"]
+pub struct SliceScope<'a> {
+    clock: &'a dyn Clock,
+    /// A clock keeps the wait of each thread: the scope stays on its thread.
+    _thread: PhantomData<*const ()>,
+}
+
+impl<'a> SliceScope<'a> {
+    /// Start the wait of the calling thread on `clock`.
+    pub fn new(clock: &'a dyn Clock) -> Self {
+        SliceScope { clock, _thread: PhantomData }
+    }
+
+    /// The real time that one condvar wait of this scope may block while
+    /// `left` of the time of the clock is left (see [`Clock::slice`]).
+    pub fn slice(&self, left: Duration) -> Duration {
+        self.clock.slice(left, InScope(()))
+    }
+}
+
+impl Drop for SliceScope<'_> {
+    fn drop(&mut self) {
+        self.clock.wait_ends(InScope(()));
+    }
 }
 
 /// The clock of this process.
@@ -39,7 +169,26 @@ impl Clock for SystemClock {
     fn sleep(&self, d: Duration) {
         std::thread::sleep(d);
     }
+
+    /// One timed wait for the whole time that is left: a wait on the system
+    /// clock does not wake to read the clock again.
+    fn slice(&self, left: Duration, _: InScope) -> Duration {
+        left
+    }
 }
+
+/// What a collector process saw of the hold records (the leases of readers):
+/// for each one, the version of its record and the time on the clock of this
+/// process when it was first seen with that version. It is in memory only: it is
+/// not in the store, and a new process starts with none. The clones of a
+/// [`Store`] share it, so the rounds of one collector that uses one `Store`
+/// value see a hold more than one time. A round never waits for a hold: it ends
+/// a hold that did not change for `expire` over several rounds.
+#[derive(Clone, Default)]
+pub struct HoldWatch(pub(crate) Arc<Mutex<HashMap<HoldKey, (Version, Duration)>>>);
+
+/// The key of a hold record: its space, its key and the id of its lease.
+pub(crate) type HoldKey = (Space, String, WriterId);
 
 /// Sizes and times. None of them is in the store.
 #[derive(Clone, Debug)]
@@ -119,6 +268,21 @@ impl Tuning {
         self.renew / 2
     }
 
+    /// The time between two renewals of a reader hold: 5 minutes, and at most
+    /// a third of `expire`, so that a short `expire` (a test) stays safe.
+    ///
+    /// A hold may renew slowly because nobody watches it. The watch of a
+    /// restarted machine (row 2, `renew + poll`) looks only at the lease of a
+    /// branch writer. The collector ends a hold only when its record does
+    /// not change for `expire`, or at once when the lock file of its owner
+    /// proves the owner dead. Each renewal is calls of the backend (on S3, paid
+    /// requests), so a slow period costs less. A writer lease may not renew
+    /// slowly: the takeover watch of a restarted machine (#313) needs
+    /// [`Tuning::renew_every`]. A clean close removes the hold record at once.
+    pub fn hold_renew_every(&self) -> Duration {
+        Duration::from_secs(5 * 60).min(self.expire / 3)
+    }
+
     /// The most bytes of an object that any store holds: 16 MiB. A bigger
     /// `max_object` is refused at the first put.
     pub const MAX_OBJECT_LIMIT: usize = 16 << 20;
@@ -172,6 +336,8 @@ pub struct Store {
     /// killed process at once. `None`: those leases have no proof, and a dead
     /// one is ended after `expire`.
     pub lease_home: Option<Arc<crate::liveness::LeaseHome>>,
+    /// What this process saw of the holds; see [`HoldWatch`].
+    pub holds: HoldWatch,
 }
 
 /// Takes a pack and its table.
@@ -192,6 +358,7 @@ impl Store {
             t: Tuning::default(),
             hasher: DEFAULT_HASHER,
             lease_home: None,
+            holds: HoldWatch::default(),
         }
     }
 
@@ -491,4 +658,31 @@ pub(crate) fn key_of(name: &str) -> Result<String> {
         ));
     }
     Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Owner decision of 2026-12-09: a reader hold renews about every 5
+    /// minutes, and always at least three times inside `expire`, so a hold
+    /// that lives is never near the end of its `expire`.
+    #[test]
+    fn hold_renewal_is_slow_but_inside_expire() {
+        assert_eq!(Tuning::default().hold_renew_every(), Duration::from_secs(5 * 60));
+        for expire in [Duration::from_millis(1), Duration::from_millis(500), Duration::from_secs(3), Duration::from_secs(60), Duration::from_secs(15 * 60), Duration::from_secs(3600)] {
+            let t = Tuning { expire, ..Tuning::default() };
+            assert!(t.hold_renew_every() * 3 <= t.expire, "{expire:?}: {:?}", t.hold_renew_every());
+            assert!(t.hold_renew_every() <= Duration::from_secs(5 * 60), "{expire:?}");
+        }
+    }
+
+    /// A writer lease keeps its fast renewal: the takeover watch of a
+    /// restarted machine (#313) needs it.
+    #[test]
+    fn writer_renewal_is_unchanged() {
+        assert_eq!(Tuning::default().renew_every(), Duration::from_secs(15));
+        let t = Tuning { renew: Duration::from_millis(200), ..Tuning::default() };
+        assert_eq!(t.renew_every(), Duration::from_millis(100));
+    }
 }

@@ -336,6 +336,8 @@ fn branch_label(note: &[u8]) -> String {
 
 /// The store of a read-only mount: the metadata and its node store.
 type ReadOnlyStore = (DictMetadataStore, Arc<Mutex<StoreIo>>);
+/// [`ReadOnlyStore`] and the branch that its hold is on (`None`: no hold).
+type HeldReadOnlyStore = (DictMetadataStore, Arc<Mutex<StoreIo>>, Option<String>);
 
 /// Load a store for the read-only daemon mode (a store with the unknown
 /// ro_compat flag `flag`): the head of the branch of this host, a reader of its
@@ -358,7 +360,7 @@ pub fn load_store_read_only_with(
     flag: &header::Flag,
     meta_cache_size: usize,
 ) -> Result<ReadOnlyStore, Box<dyn std::error::Error>> {
-    let (io, state) = open_read_only_branch(app, store_path, flag, meta_cache_size, None, None)?;
+    let (io, state) = open_read_only_branch(app, store_path, flag, meta_cache_size, None, None, false)?;
     load_read_only_at(app, store_path, io, &state)
 }
 
@@ -369,8 +371,9 @@ fn no_head(store_path: &Path) -> String {
 /// The refusals of a mount of a store that this release can only read
 /// (a write log that has requests), then
 /// a reader of the head commit of the branch `branch` (`None`: this host).
-/// Reads only. The write log of the branch is not read: this release cannot
-/// replay it.
+/// With `hold` the reader writes its hold lease, the only record that a
+/// read-only open writes (the mount, which renews it). The write log of the
+/// branch is not read: this release cannot replay it.
 fn open_read_only_branch(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
@@ -378,9 +381,14 @@ fn open_read_only_branch(
     meta_cache_size: usize,
     branch: Option<&str>,
     local: Option<&Path>,
+    hold: bool,
 ) -> Result<ReadOnlyBranch, Box<dyn std::error::Error>> {
     let branch = branch_of(app, branch)?;
-    let (mut node_io, commit) = crate::open::store_io_read_branch(app, store_path, &branch)?;
+    let (mut node_io, commit) = if hold {
+        crate::open::store_io_read_branch_holding(app, store_path, &branch)?
+    } else {
+        crate::open::store_io_read_branch(app, store_path, &branch)?
+    };
     node_io.set_node_cache_bytes(meta_cache_size);
     let cs = Arc::clone(node_io.store());
     let mut state = read_branch_state(&cs, commit.as_ref(), None)?;
@@ -410,7 +418,10 @@ fn open_read_only_branch(
 
 /// The mount of a store with the unknown ro_compat flag `flag` on the branch
 /// `branch` (`None`: this host). It loads the head commit of the branch,
-/// read-only: no write log, nothing in the store changes.
+/// read-only: no write log, no data written. The reader holds its commit with
+/// a hold lease (lease records only), so the collector of any host keeps it.
+/// The third value is the branch that the hold is on, for the renew thread:
+/// `None` when the branch has no commit (nothing to hold).
 fn load_store_read_only_on(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
@@ -418,9 +429,11 @@ fn load_store_read_only_on(
     meta_cache_size: usize,
     branch: Option<&str>,
     local: Option<&Path>,
-) -> Result<ReadOnlyStore, Box<dyn std::error::Error>> {
-    let (io, state) = open_read_only_branch(app, store_path, flag, meta_cache_size, branch, local)?;
-    load_read_only_at(app, store_path, io, &state)
+) -> Result<HeldReadOnlyStore, Box<dyn std::error::Error>> {
+    let (io, state) = open_read_only_branch(app, store_path, flag, meta_cache_size, branch, local, true)?;
+    let held = state.head.is_some().then(|| branch_of(app, branch)).transpose()?;
+    let (meta, io) = load_read_only_at(app, store_path, io, &state)?;
+    Ok((meta, io, held))
 }
 
 /// Load the head commit of `state` on the node store `io`, with no write log
@@ -672,6 +685,13 @@ pub struct MountOptions {
     pub cache_size: usize,
     /// `--json`: the line of a removed temp ref is one JSON line.
     pub json: bool,
+    /// The process ends when the mount ends (the `slicefs` program, and a
+    /// program that embeds SliceFS through `slicefs_cli::run_main`): the
+    /// mount records the pid of the process in `ctl/mounted.lock`, so
+    /// `unmount --store` waits until the process has exited (#433). A program
+    /// that runs on after the mount (a test, a host of mounts) keeps it
+    /// false: an `unmount` in another process would wait for it to exit.
+    pub record_pid: bool,
 }
 
 /// The end of a temp mount ([`crate::mount_target::finish_temp`]) with the
@@ -708,9 +728,10 @@ pub struct Started {
     /// services of the mount, the store path and the temporary branch.
     temp_end: Option<TempFinish>,
     /// The shared store lock of a mount of a store that this release can only
-    /// read (`None`: every mount of a store that it can write). The mount
-    /// holds no hold of the engine, so this lock keeps `slicefs gc` and a
-    /// collector thread off the store while the mount runs.
+    /// read (`None`: every mount of a store that it can write). The mount has
+    /// a hold lease for a collector of another machine (lease records only,
+    /// never data); this lock keeps `slicefs gc` and a collector thread of
+    /// this machine off the store while the mount runs.
     reader_lock: Option<header::StoreLock>,
     /// The lock `ctl/mounted.lock`: host-local, held until the very end of the
     /// stop, after the writer has given back its lease. `unmount` and `stats`
@@ -847,7 +868,7 @@ pub fn start<A: MountServices>(
     if (temp_commit.is_some() || args.root.is_some()) && matches!(access, header::Access::ReadOnly(_)) {
         return Err("a mount of a ref (--root) or of a temporary branch (--commit --temp) needs a store that this release can write; mount a branch with --branch NAME".into());
     }
-    // A read-only mount writes nothing: refuse the options that write.
+    // A read-only mount writes no data (lease records only): refuse the options that write.
     if let header::Access::ReadOnly(flag) = &access
         && args.hash.is_some()
     {
@@ -983,8 +1004,10 @@ pub fn start<A: MountServices>(
                 .into());
             }
             let lock = header::lock_read_mount(app, store_path)?;
-            let (meta, io) = load_store_read_only_on(app, store_path, flag, meta_cache_size, args.branch.as_deref(), args.local_dir.as_deref())?;
+            let (meta, io, held) = load_store_read_only_on(app, store_path, flag, meta_cache_size, args.branch.as_deref(), args.local_dir.as_deref())?;
             println!("{}", header::msg_mount_read_only(store_path, flag));
+            // The hold of the commit: the renew thread below keeps it alive.
+            held_ref = held;
             reader_lock = Some(lock);
             (meta, io, false, None)
         }
@@ -992,7 +1015,7 @@ pub fn start<A: MountServices>(
     // The request server, first part (LIVE-01): `ctl/`, the cleanup and the
     // server lock, before any thread starts, so a refusal here leaves no
     // thread. A store that this release can only read gets no server (F7):
-    // the mount writes nothing. The thread starts last, below.
+    // the mount writes no data (its hold lease only). The thread starts last, below.
     // A read-only mount of a branch takes no `ctl/` lock either: it serves no
     // request, it fences no writer, and a writer of the same store may run
     // beside it on this machine.
@@ -1066,7 +1089,8 @@ pub fn start<A: MountServices>(
     });
 
     // Commit metadata periodically, so a crash does not lose everything since mount (#18).
-    let commit_shutdown = crate::stop::StopSignal::new();
+    // On the clock of the mount: a clock that a test moves wakes the timer.
+    let commit_shutdown = crate::stop::StopSignal::with_clock(fs.clock());
     let commit_timer = (mount_writable && args.commit_interval_secs > 0).then(|| {
         crate::commit_timer::spawn_commit_timer(
             Arc::downgrade(&fs),
@@ -1231,7 +1255,7 @@ pub const CACHE_SIZE_NOTE: &str = "--cache-size has no effect: the store keeps n
 /// often it looks for a new commit (see [`crate::follow`]). The store opens go
 /// through `app`.
 pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<dyn std::error::Error>> {
-    let MountOptions { store, mountpoint, start: args, workers, backend, force, cache_size, json } = opts;
+    let MountOptions { store, mountpoint, start: args, workers, backend, force, cache_size, json, record_pid } = opts;
     let (store_path, mountpoint, json) = (store.as_path(), mountpoint.as_path(), *json);
     // The allocator first, before any thread of the mount starts (Phase 21 [Allocator]).
     let mmap_threshold = crate::alloc_tune::tune_at_start();
@@ -1298,6 +1322,15 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     let started = start(app, store_path, args, Some(&selected_backend))?;
     #[cfg(not(target_os = "macos"))]
     let started = start(app, store_path, args, None)?;
+    // #433: the pid of the process, for the wait of `unmount --store`. The
+    // process can hold more after the stop (the services of `app`), until it
+    // exits. With no pid, `unmount` waits until the lock is free.
+    if *record_pid
+        && let Some(lock) = started.ctl_lock.as_ref()
+        && let Err(e) = crate::ctl::record_pid(lock, std::process::id())
+    {
+        eprintln!("[{}] WARNING: cannot write the pid into ctl/mounted.lock ({e}); `unmount --store` waits only until the mount has released the lock", ts());
+    }
 
     // ── Mount + startup log ────────────────────────────────────────────────────
 
@@ -1328,7 +1361,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // the session would never end (no destroy, no final commit): end it when
     // the mount is gone.
     #[cfg(target_os = "macos")]
-    let unmount_watch_shutdown = crate::stop::StopSignal::new();
+    let unmount_watch_shutdown = crate::stop::StopSignal::with_clock(started.fs.clock());
     #[cfg(target_os = "macos")]
     let unmount_watch =
         crate::fuset_watch::spawn_unmount_watcher(mountpoint, mounted_msg, Arc::clone(&unmount_watch_shutdown));
@@ -1343,16 +1376,28 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     set_test_panic_create(&started.fs, args.test_panic_create);
 
     // The request pool: only for 2 or more workers (1 runs each request on
-    // the reader thread). A spawn error is a mount error, and goes through
-    // the stop steps below.
+    // the reader thread). The retry thread for the requests that meet a busy
+    // store starts with it, in both cases, and counts its work in the record of
+    // the pool (the one record of the mount). A spawn error is a mount error,
+    // and goes through the stop steps below.
+    let started_threads = (n_workers >= 2)
+        .then(|| crate::pool::Pool::with_clock(n_workers, started.fs.clock()))
+        .transpose()
+        .map_err(|e| std::io::Error::other(format!("cannot start {n_workers} request workers: {e}")))
+        .and_then(|pool| {
+            let progress = pool.as_ref().map_or_else(Default::default, crate::pool::Pool::progress);
+            crate::retry::RetryPark::start(progress, started.fs.clock())
+                .map(|park| (pool, park))
+                .map_err(|e| std::io::Error::other(format!("cannot start the request retry thread: {e}")))
+        });
     #[allow(unused_mut, reason = "only the macOS code changes mounted")]
-    let mut mounted = match (n_workers >= 2).then(|| crate::pool::Pool::new(n_workers)).transpose() {
-        Ok(pool) => mount(
-            crate::fuse_callbacks::MountedFs::new(Arc::clone(&started.fs), pool),
+    let mut mounted = match started_threads {
+        Ok((pool, park)) => mount(
+            crate::fuse_callbacks::MountedFs::with_park(Arc::clone(&started.fs), pool, park),
             mountpoint,
             &started.config,
         ),
-        Err(e) => Err(std::io::Error::other(format!("cannot start {n_workers} request workers: {e}"))),
+        Err(e) => Err(e),
     };
 
     #[cfg(target_os = "macos")]
@@ -1872,12 +1917,15 @@ mod tests {
     }
 
     /// FMT-02 tracer: a store with an unknown ro_compat flag goes through
-    /// the real mount setup, reads of every file, `destroy` and `stop`, and
-    /// its tree does not change (names, sizes, content hashes). The tree is
-    /// taken after the setup and reads too, so a write that `stop` undoes
+    /// the real mount setup, reads of every file, `destroy` and `stop`. During
+    /// the mount the tree has only the hold lease of the reader (its record in
+    /// the store, and its lock file in the local folder) as new entries, and
+    /// no entry changed; after `stop` the tree is the same as before (names,
+    /// sizes, content hashes): lease records only, never data (#356). The tree
+    /// is taken after the setup and reads too, so a write that `stop` undoes
     /// is seen.
     #[test]
-    fn ro_compat_mount_writes_nothing() {
+    fn ro_compat_mount_writes_only_its_hold_lease() {
         let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = ro_fixture();
         let store = dir.path().join("store");
@@ -1908,19 +1956,75 @@ mod tests {
             "mkdir on a ro_compat mount gives EROFS"
         );
         let t1 = tree(&store);
-        assert!(t1 == t0, "the setup, the reads and the refused changes changed the store tree:\n{}", diff(&t0, &t1));
+        let renew = s.renew.is_some();
+        // No entry went away or changed. The new entries are the hold lease
+        // record and its lock file, with the same lease id (random: pinned by
+        // the folder and the name form).
+        let changed: Vec<&String> = t0.iter().filter(|(k, v)| t1.get(*k) != Some(*v)).map(|(k, _)| k).collect();
+        assert!(changed.is_empty(), "the mount changed or removed entries of the store tree: {changed:?}\n{}", diff(&t0, &t1));
+        let added: Vec<&String> = t1.keys().filter(|k| !t0.contains_key(*k)).collect();
+        let ids: Vec<&str> = added.iter().filter_map(|k| k.strip_prefix("lease/")).collect();
+        let locks: Vec<&str> = added.iter().filter_map(|k| k.strip_prefix("local/lease+")?.strip_suffix(".lock")).collect();
+        assert!(ids.len() == 1 && locks == ids && added.len() == 2, "only the hold lease and its lock file are new:\n{}", diff(&t0, &t1));
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         s.stop();
         let t2 = tree(&store);
         assert!(t2 == t0, "destroy and stop changed the store tree:\n{}", diff(&t0, &t2));
         assert_eq!(threads, [false; 2], "no thread started (flusher, commit timer)");
+        assert!(renew, "the renew thread keeps the hold alive");
         assert!(!lock, "no mounted lock held");
         assert!(!store.join("ctl").exists(), "no ctl/ and no request thread (F7)");
     }
 
-    /// A store that this release can only read takes no hold, so it cannot
-    /// follow: a poll interval that is not zero is refused, with nothing
-    /// changed; `--follow-interval 0` and no value mount as before.
+    /// #356: a collector of another host does not see the host-local store
+    /// lock of a read-only mount. Only the hold lease of the mount keeps its
+    /// commit alive. The second host is a second `App` with its own local
+    /// folder and other host ids: it writes a new head on the same branch (the
+    /// old head is dead), and its collector runs with no grace and deletes
+    /// every pack that has a dead byte. The mount must still read every file.
+    #[test]
+    fn a_ro_compat_mount_keeps_its_commit_against_a_collector_of_another_host() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let dir = ro_fixture();
+        let store = dir.path().join("store");
+        let s = start(&app, &store, &ro_args(), None).expect("start");
+        assert_eq!(s.access, ro_access(), "the access is read-only, by the test flag");
+
+        let other_local = dir.path().join("host2-local");
+        let config = crate::Config::builder().branch(crate::host::default_branch().unwrap()).local_dir(other_local).build().unwrap();
+        let host2 = crate::App::builder(config)
+            .known_flag("test-ro-feature")
+            .host_ids(storage_engine::HostIds::new(Some([0x51; 16]), Some([0x52; 16])))
+            .build()
+            .unwrap();
+        // Host 2 makes a new head that has none of the old files.
+        let w = start(&host2, &store, &ro_args(), None).expect("the second host mounts the branch for writing");
+        assert_eq!(w.access, header::Access::ReadWrite);
+        let EntryResult::Ok(sub, _) = handlers::handle_lookup(&w.fs, 1, "sub") else { panic!("lookup sub") };
+        assert!(matches!(handlers::handle_unlink(&w.fs, sub, "b.bin"), EmptyResult::Ok));
+        assert!(matches!(handlers::handle_unlink(&w.fs, 1, "a.txt"), EmptyResult::Ok));
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&w.fs), None));
+        w.stop();
+
+        // The collector of host 2: no lease proof of the lock files of host 1,
+        // no grace, and a pack with one dead byte is condemned. It does not
+        // wait for the hold of the mount and does not end it.
+        let collector = crate::open::collector_store(&host2, &store).unwrap();
+        let opts = storage_engine::CollectOptions { grace: Duration::ZERO, dead_one_of: u64::MAX, ..storage_engine::CollectOptions::default() };
+        let done = crate::collector::run_collect(&collector, &opts).unwrap();
+        assert_eq!(done.packs, 0, "the hold keeps the packs of the commit of the mount: {done:?}");
+
+        let mut got = Vec::new();
+        read_all(&s.fs, 1, "", &mut got);
+        got.sort();
+        assert!(got == source_files(), "the mount reads every file of its commit after the collector of another host ran");
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
+        s.stop();
+    }
+
+    /// A store that this release can only read does not follow (a follow mount
+    /// is a separate feature, with a hold for each live view): a poll interval
+    /// that is not zero is refused, with nothing changed; `--follow-interval 0` and no value mount as before.
     #[test]
     fn a_ro_compat_store_does_not_follow() {
         let app = crate::App::new(crate::Config::default()).unwrap();

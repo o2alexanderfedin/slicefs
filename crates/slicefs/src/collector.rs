@@ -65,15 +65,16 @@ pub fn round(store: &Store, opts: &CollectOptions) -> Result<Round> {
 /// The line that tells what a round did.
 pub fn round_line(c: &Collected) -> String {
     format!(
-        "gc: freed {} packs, {} bytes; copied {} bytes; expired {}; names freed {}; damaged {}; missing {}",
-        c.packs, c.bytes, c.copied, c.expired, c.tombstones, c.damaged, c.missing
+        "gc: freed {} packs, {} bytes; copied {} bytes; expired {}; names freed {}; damaged {}; missing {}; skipped {}",
+        c.packs, c.bytes, c.copied, c.expired, c.tombstones, c.damaged, c.missing, c.skipped
     )
 }
 
 /// True when a round changed the store (it freed, copied, ended a dead lease
-/// or freed a name). The next round can then find more.
+/// or freed a name), or skipped because a name changed during it (#325). The
+/// next round can then find more.
 fn worked(c: &Collected) -> bool {
-    c.packs > 0 || c.copied > 0 || c.expired > 0 || c.tombstones > 0
+    c.packs > 0 || c.copied > 0 || c.expired > 0 || c.tombstones > 0 || c.skipped > 0
 }
 
 /// Runs rounds until one does nothing, at most [`MOST_ROUNDS`], and then for
@@ -103,6 +104,7 @@ pub fn run_rounds(store: &Store, opts: &CollectOptions, stay: Duration, say: &mu
                 all.copied += c.copied;
                 all.expired += c.expired;
                 all.tombstones += c.tombstones;
+                all.skipped += c.skipped;
                 (all.damaged, all.missing) = (c.damaged, c.missing);
                 !worked(&c)
             }
@@ -137,16 +139,17 @@ impl CollectorThread {
     }
 
     /// [`start`](Self::start), and with `readers` each round first looks for
-    /// a reader that holds nothing that the collector respects, as `slicefs
+    /// a reader of this machine that holds the store lock (a read-only mount
+    /// of a store that this release can only read, or `rehash`), as `slicefs
     /// gc` does ([`crate::header::refuse_beside_readers`]): a round does
-    /// not run beside one, and the thread says so once.
+    /// not run beside one, and the thread says so once. A read-only mount also
+    /// has a hold lease (lease records only, never data), which a collector of
+    /// any machine respects.
     pub fn start_beside(store: Store, every: Duration, opts: CollectOptions, sink: Sink, readers: Option<ReaderCheck>) -> CollectorThread {
-        let stop = StopSignal::new();
-        let flag = Arc::clone(&stop);
-        let handle = std::thread::Builder::new()
-            .name("collector".into())
-            .spawn(move || collect_loop(&store, every, &opts, &flag, &*sink, readers.as_deref()))
-            .expect("the collector thread starts");
+        // The clock of the store: a test that moves it moves this loop.
+        let stop = StopSignal::with_clock(Arc::clone(&store.clock));
+        // The thread has its track before the start returns.
+        let handle = stop.spawn_loop("collector", move |flag| collect_loop(&store, every, &opts, flag, &*sink, readers.as_deref())).expect("the collector thread starts");
         CollectorThread { stop, handle: Some(handle) }
     }
 
@@ -170,8 +173,8 @@ impl Drop for CollectorThread {
 }
 
 /// The check of [`CollectorThread::start_beside`] before each round: an error
-/// when a reader that holds nothing that the collector respects runs (for a
-/// store, [`crate::header::refuse_beside_readers`]).
+/// when a reader of this machine that holds the store lock runs (for a store,
+/// [`crate::header::refuse_beside_readers`]).
 pub type ReaderCheck = Box<dyn Fn() -> std::io::Result<()> + Send>;
 
 fn collect_loop(store: &Store, every: Duration, opts: &CollectOptions, stop: &StopSignal, sink: &dyn Fn(&str), readers: Option<&(dyn Fn() -> std::io::Result<()> + Send)>) {

@@ -1,0 +1,7 @@
+TOOLCHAINS stable=1.100.0 nightly=nightly-2026-02-11 kani=0.68.0
+MODEL bound=3
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.00s
+MODEL crate=chunk-store passed=1
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 502 filtered out; finished in 11.93s
+MODEL crate=slicefs passed=10
+MODEL ok

@@ -11,7 +11,7 @@
 //! directory at a time.
 
 use crate::error::{Error, Result, bad, corrupt};
-use crate::{ObjectId, Reader, Refs, Writer};
+use crate::{Clock, ObjectId, Reader, Refs, SliceScope, Writer};
 use object_core::{CHUNK_MAX, ChunkProfile, ID_LEN};
 use std::collections::VecDeque;
 use std::fs::{self, File};
@@ -19,8 +19,8 @@ use std::io::{Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{RecvTimeoutError, channel, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// The kind of an object with no references.
@@ -502,26 +502,108 @@ fn get_file(r: &Reader, path: &Path, id: &ObjectId, size: u64, mode: u32) -> Res
     Ok(file.set_permissions(fs::Permissions::from_mode(mode))?)
 }
 
-/// Runs `f`, and beside it renews a writer or a reader. An error of a renewal
-/// is seen by the next publish, commit or read.
+/// Runs `f`, and beside it renews a writer or a reader once for each `every`
+/// of `clock`. Give the clock of the store whose lease it renews: the store
+/// judges the lease on that clock, so the renewals and the expiry use one
+/// clock. An error of a renewal is seen by the next publish, commit or read;
+/// `LeaseLost` ends the renewals. The renewer ends at once when `f` returns
+/// or panics.
 pub fn keep_alive<T>(
+    clock: &dyn Clock,
     every: Duration,
     renew: &(dyn Fn() -> Result<()> + Sync),
     f: impl FnOnce() -> T,
 ) -> T {
+    let sync = Renewer::default();
     std::thread::scope(|sc| {
-        let (stop, stopped) = channel::<()>();
-        sc.spawn(move || {
-            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+        sc.spawn(|| sync.run(clock, every, renew));
+        // The renewer has its track and its start time before `f` can move
+        // the clock.
+        let mut g = sync.lock();
+        while !g.started {
+            g = sync.wake.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(g);
+        let _stop = Raise(&sync, |k| k.stop = true);
+        f()
+    })
+}
+
+/// The flags of the renewer of [`keep_alive`].
+#[derive(Default)]
+struct Flags {
+    /// The renewer has its track and its start time.
+    started: bool,
+    /// `f` has returned: the renewer ends.
+    stop: bool,
+}
+
+#[derive(Default)]
+struct Renewer {
+    flags: Mutex<Flags>,
+    wake: Condvar,
+}
+
+/// Sets a flag under the lock and wakes the other thread when it is dropped,
+/// also at a panic.
+struct Raise<'a>(&'a Renewer, fn(&mut Flags));
+
+impl Drop for Raise<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.lock();
+        (self.1)(&mut g);
+        self.0.wake.notify_all();
+    }
+}
+
+impl Renewer {
+    fn lock(&self) -> MutexGuard<'_, Flags> {
+        self.flags.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn run(&self, clock: &dyn Clock, every: Duration, renew: &(dyn Fn() -> Result<()> + Sync)) {
+        let started = Raise(self, |k| k.started = true);
+        let track = clock.track("keep-alive");
+        let mut deadline = clock.now().checked_add(every);
+        drop(started);
+        let mut g = self.lock();
+        loop {
+            if g.stop {
+                return;
+            }
+            let Some(end) = deadline else {
+                // An `every` too large for the clock: wait for the stop only.
+                if let Some(t) = &track {
+                    t.waits(None);
+                }
+                g = self.wake.wait(g).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            // One read of the clock for each turn: the slice counts from it.
+            let now = clock.now();
+            let left = end.saturating_sub(now);
+            if left.is_zero() {
+                drop(g);
+                if let Some(t) = &track {
+                    t.runs();
+                }
                 if let Err(Error::LeaseLost) = renew() {
                     return;
                 }
+                deadline = now.checked_add(every);
+                g = self.lock();
+                continue;
             }
-        });
-        let out = f();
-        drop(stop);
-        out
-    })
+            if let Some(t) = &track {
+                t.waits(Some(end));
+            }
+            // A scope for this turn only: the track holds the clock between
+            // the turns, and the renew is not a wait.
+            let scope = SliceScope::new(clock);
+            g = self.wake.wait_timeout(g, scope.slice(left)).unwrap_or_else(PoisonError::into_inner).0;
+            drop(scope);
+        }
+    }
 }
 
 #[cfg(test)]

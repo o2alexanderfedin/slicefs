@@ -11,7 +11,10 @@
 //! (see [`crate::collector`]). The steps:
 //!
 //! 1. Check that the store exists and that its header allows a write. Refuse
-//!    when a reader that holds nothing runs ([`crate::header::refuse_beside_readers`]).
+//!    when a reader of this machine that holds the store lock runs
+//!    ([`crate::header::refuse_beside_readers`]). A read-only mount of an
+//!    `ro_compat` store has a hold lease too (lease records only, never data),
+//!    so a collector of another machine does not delete what it reads.
 //! 2. Run the expiry pass (PIN-02): delete each pin and each temporary branch
 //!    whose `expires` time has passed (by name; the engine leaves a
 //!    tombstone). End the lease of each branch whose writer is dead on this
@@ -113,7 +116,7 @@ pub fn usage_line(before: StoreSize, after: StoreSize) -> String {
 ///
 /// Returns an error if:
 /// - The store is missing, or its header refuses a write.
-/// - A reader that holds nothing runs on the store.
+/// - A reader of this machine that holds the store lock runs on the store.
 /// - A round fails, or shows a damaged pack or a missing live object.
 pub fn run_gc(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, opts: &GcOptions) -> Result<(), Box<dyn std::error::Error>> {
     gc_with(app, store_path, opts, &mut |line| println!("{line}"))

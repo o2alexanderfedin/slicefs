@@ -19,8 +19,9 @@
 //!
 //! The open decision ([`decide`]) collects the flags first. The strongest
 //! unknown flag decides: an unknown incompat flag refuses the store, an
-//! unknown ro_compat flag gives read-only access (a write is refused), an
-//! unknown compat flag changes nothing. A line of an unknown kind is
+//! unknown ro_compat flag gives read-only access (a write is refused; the
+//! only thing that such a reader writes is its hold lease: lease records only,
+//! never data), an unknown compat flag changes nothing. A line of an unknown kind is
 //! allowed only next to an unknown flag (it belongs to that feature).
 //!
 //! A tag is made one time, so the header of a store never changes. A directory
@@ -989,12 +990,14 @@ pub fn only_engine_leftovers(app: &impl StoreOpener, store: &Path) -> std::io::R
 // ── Store lock ────────────────────────────────────────────────────────────────
 
 /// A shared `flock` on the store directory, held until the drop. It is the
-/// mark of a reader that holds nothing that the collector respects: a
-/// read-only mount of a store that this release can only read, and the source
-/// of `rehash`. It fences no writer: a writer has the lease of its branch, and
-/// the engine collector respects the lease. `slicefs gc` and the collector
-/// thread of a mount look for this mark ([`refuse_beside_readers`]) and run no
-/// round beside it.
+/// mark of a reader on this machine: a read-only mount of a store that this
+/// release can only read, and the source of `rehash`. It fences no writer: a
+/// writer has the lease of its branch, and the engine collector respects the
+/// lease. A read-only mount also has a hold lease (lease records only, never
+/// data), which a collector of any machine respects; `rehash` holds nothing,
+/// so this lock is its only mark. `slicefs gc` and the collector thread of a
+/// mount look for this mark ([`refuse_beside_readers`]) and run no round
+/// beside it.
 /// The lock is on the directory and not on FORMAT, because a header
 /// rewrite replaces the FORMAT file. A file system with no `flock` gives no
 /// lock (the commands run as before).
@@ -1078,9 +1081,10 @@ fn lock_result(dir: Flock, r: Result<(), std::fs::TryLockError>) -> std::io::Res
     }
 }
 
-/// The shared store lock of a reader that holds nothing that the collector
-/// respects: a read-only mount of a store that this release can only read, and
-/// the source of `rehash`. Many readers hold it together.
+/// The shared store lock of a reader on this machine: a read-only mount of a
+/// store that this release can only read (it also has a hold lease), and the
+/// source of `rehash` (it holds nothing that the collector respects). Many
+/// readers hold it together.
 ///
 /// The folder of an S3 store comes from `places`.
 pub fn lock_read_mount(places: &impl HostPlaces, store: &Path) -> std::io::Result<StoreLock> {
@@ -1089,10 +1093,12 @@ pub fn lock_read_mount(places: &impl HostPlaces, store: &Path) -> std::io::Resul
     })
 }
 
-/// Refuses when a reader that holds nothing runs: a read-only mount of a store
+/// Refuses when a reader of this machine runs: a read-only mount of a store
 /// that this release can only read, or `rehash` (it reads its source by commit
-/// key). Such a reader takes no hold, so a collector round could delete a pack
-/// under it. A writer (a mount, `seed`, a command that commits) has a lease of
+/// key and holds nothing, so a collector round could delete a pack under it).
+/// A read-only mount also has a hold lease (lease records only, never data),
+/// which a collector of another machine respects; this machine still waits for
+/// its lock. A writer (a mount, `seed`, a command that commits) has a lease of
 /// its branch, and a reader of a tag or a pin has a hold of the engine: the
 /// collector respects both, so they do not stop a round. Nothing holds the
 /// store lock exclusive, so any holder is such a reader.
@@ -1100,14 +1106,13 @@ pub fn lock_read_mount(places: &impl HostPlaces, store: &Path) -> std::io::Resul
 /// lock themselves.
 pub fn refuse_beside_readers(places: &impl HostPlaces, store: &Path) -> std::io::Result<()> {
     if store_lock_held(places, store) {
-        return Err(refuse(format!("{} is in use: a read-only mount or a rehash reads it and holds nothing that the collector respects. Wait until it ends, then run gc again.", store.display())));
+        return Err(refuse(format!("{} is in use: a read-only mount or a rehash reads it. Wait until it ends, then run gc again.", store.display())));
     }
     Ok(())
 }
 
-/// True when a reader that holds nothing (a read-only mount of a store that
-/// this release can only read, or `rehash`) holds the store lock of `store`
-/// now. Takes the exclusive lock and drops it at once.
+/// True when a reader of this machine (a read-only mount of a store that this
+/// release can only read, or `rehash`) holds the store lock of `store` now. Takes the exclusive lock and drops it at once.
 pub fn store_lock_held(places: &impl HostPlaces, store: &Path) -> bool {
     matches!(try_store_lock(places, store, false), Ok(None))
 }

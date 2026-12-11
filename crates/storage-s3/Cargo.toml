@@ -13,6 +13,7 @@ aws-smithy-http-client = { version = "=1.5.3", default-features = false, feature
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8"
 storage = { path = "../storage" }
+storage-engine = { path = "../storage-engine" }
 bytes = "1.9"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time"] }
 
@@ -21,3 +22,5 @@ storage = { path = "../storage", features = ["conformance"] }
 storage-engine = { path = "../storage-engine", features = ["conformance"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 tempfile.workspace = true
+# The stub tests run on paused time (`start_paused`, `advance`).
+tokio = { version = "1", default-features = false, features = ["rt", "time", "test-util"] }

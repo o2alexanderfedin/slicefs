@@ -20,7 +20,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chunk_store::ChunkStore;
 use storage_engine::{HostIds, OpenOptions, Tuning, Verdict, WaitInfo, WriterId};
@@ -62,14 +62,26 @@ impl std::fmt::Debug for LeaseSetup {
 }
 
 impl LeaseSetup {
-    /// The printer of a wait: one line at most every `print_every`.
+    /// The printer of a wait: one line at most every `print_every` of the
+    /// time that the open waited (`WaitInfo::waited`, on the clock of the
+    /// engine), not of real time. A new open starts with no line printed.
+    /// One open can watch again from zero (a swap that lost a race, the watch
+    /// of `expire` after the watch of a restart): the time counts on over the
+    /// new watch.
     pub fn on_wait(&self) -> storage_engine::OnWait {
         let (sink, every) = (self.sink.clone(), self.print_every);
-        let last: Mutex<Option<Instant>> = Mutex::new(None);
+        let waited = Mutex::new(Waited::default());
         Arc::new(move |info: WaitInfo| {
-            let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
-            if last.is_none_or(|at| at.elapsed() >= every) {
-                *last = Some(Instant::now());
+            let mut guard = waited.lock().unwrap_or_else(PoisonError::into_inner);
+            let w = &mut *guard;
+            if info.waited < w.watch {
+                // A new watch: the old one counts in the whole wait.
+                w.before += w.watch;
+            }
+            w.watch = info.waited;
+            let total = w.before + info.waited;
+            if w.printed.is_none_or(|at| total.saturating_sub(at) >= every) {
+                w.printed = Some(total);
                 sink(&wait_text(&info));
             }
         })
@@ -106,6 +118,17 @@ impl LeaseSetup {
     }
 }
 
+
+/// The time that one open waited, for the printer of [`LeaseSetup::on_wait`].
+#[derive(Default)]
+struct Waited {
+    /// The sum of the watches that ended.
+    before: Duration,
+    /// The time of the last look of this watch.
+    watch: Duration,
+    /// The whole wait at the last line, if there was one.
+    printed: Option<Duration>,
+}
 
 /// `system` with the machine id of `file` when `system` has none (see
 /// [`crate::host::host_ids_from`]).
@@ -189,13 +212,18 @@ pub struct RenewThread {
 impl RenewThread {
     /// Starts the thread. It renews every `cs.tuning().renew_every()`.
     pub fn start(cs: Arc<ChunkStore>, branch: String, sink: Sink) -> RenewThread {
-        Self::spawn(cs, branch, sink, lost_text)
+        // Half of `renew`: the record changes in each watch of `renew + poll`
+        // also when a renewal is slow (`Tuning::renew_every`).
+        let every = cs.tuning().renew_every();
+        Self::spawn(cs, branch, sink, lost_text, every)
     }
 
     /// The same for the front of a tag or a pin mount (`ChunkStore::on_reader`):
-    /// it renews the hold of the commit, and `name` is the tag.
+    /// it renews the hold of the commit, and `name` is the tag. A hold renews
+    /// every `Tuning::hold_renew_every` (5 minutes), not as fast as a writer.
     pub fn start_hold(cs: Arc<ChunkStore>, name: String, sink: Sink) -> RenewThread {
-        Self::spawn(cs, name, sink, hold_lost_text)
+        let every = cs.tuning().hold_renew_every();
+        Self::spawn(cs, name, sink, hold_lost_text, every)
     }
 
     /// The same for a following mount: each tick renews the hold of every
@@ -203,26 +231,21 @@ impl RenewThread {
     /// is told once (`name` is the branch) and is not renewed again; the
     /// thread goes on for the other views.
     pub fn start_views(following: Arc<crate::follow::Following>, name: String, sink: Sink) -> RenewThread {
-        let stop = StopSignal::new();
-        let flag = Arc::clone(&stop);
-        let every = following.current().front().tuning().renew;
-        let handle = std::thread::Builder::new()
-            .name("lease-renew".into())
-            .spawn(move || renew_views_loop(&following, &name, every, &flag, &*sink))
-            .expect("the renew thread starts");
+        let view = following.current();
+        // The clock of the store: a test that moves it moves this loop.
+        let stop = StopSignal::with_clock(view.front().clock());
+        let every = view.front().tuning().hold_renew_every();
+        // The thread has its track before the start returns.
+        let handle = stop.spawn_loop("lease-renew-views", move |flag| renew_views_loop(&following, &name, every, flag, &*sink)).expect("the renew thread starts");
         RenewThread { stop, handle: Some(handle) }
     }
 
-    fn spawn(cs: Arc<ChunkStore>, branch: String, sink: Sink, lost: fn(&str) -> String) -> RenewThread {
-        let stop = StopSignal::new();
-        let flag = Arc::clone(&stop);
-        // Half of `renew`: the record changes in each watch of `renew + poll`
-        // also when a renewal is slow (`Tuning::renew_every`).
-        let every = cs.tuning().renew_every();
-        let handle = std::thread::Builder::new()
-            .name("lease-renew".into())
-            .spawn(move || renew_loop(&cs, &branch, every, &flag, &*sink, lost))
-            .expect("the renew thread starts");
+    fn spawn(cs: Arc<ChunkStore>, branch: String, sink: Sink, lost: fn(&str) -> String, every: Duration) -> RenewThread {
+        // The clock of the store: a test that moves it moves this loop.
+        let stop = StopSignal::with_clock(cs.clock());
+        // The thread has its track before the start returns; an early return
+        // on a lost lease ends the track.
+        let handle = stop.spawn_loop("lease-renew", move |flag| renew_loop(&cs, &branch, every, flag, &*sink, lost)).expect("the renew thread starts");
         RenewThread { stop, handle: Some(handle) }
     }
 
@@ -461,9 +484,32 @@ mod tests {
         on_wait(info(1));
         on_wait(info(2));
         assert_eq!(lines.lock().unwrap().len(), 1, "the second look is inside the period");
-        std::thread::sleep(Duration::from_millis(120));
-        on_wait(info(3));
-        assert_eq!(lines.lock().unwrap().len(), 2);
+        // The period is on the time that the open waited (the engine clock),
+        // not on real time: a look past the period prints at once.
+        on_wait(info(81));
+        assert_eq!(lines.lock().unwrap().len(), 2, "the third look is past the period of the first line");
         assert!(!opts.force_takeover);
+    }
+
+    /// One open can watch again from zero (a swap that lost a race, or the
+    /// watch of `expire` after the watch of a restart): the time of the
+    /// printer counts on over the new watch, so the lines stay one for each
+    /// period of the whole wait.
+    #[test]
+    fn a_wait_that_watches_again_prints_once_for_each_period() {
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&lines);
+        let setup = LeaseSetup { print_every: Duration::from_millis(80), sink: Arc::new(move |l| log.lock().unwrap().push(l.to_string())) };
+        let on_wait = setup.open_options(false, &Tuning::default()).on_wait.expect("a printer");
+        let info = |ms| WaitInfo { branch: "b".into(), holder: WriterId(1), waited: Duration::from_millis(ms), most: Duration::from_secs(1) };
+        on_wait(info(1));
+        on_wait(info(81));
+        assert_eq!(lines.lock().unwrap().len(), 2);
+        // The watch starts again: 81 + 5 ms of the whole wait, inside the period.
+        on_wait(info(5));
+        assert_eq!(lines.lock().unwrap().len(), 2, "a new watch inside the period prints no line");
+        // 81 + 80 ms: one period after the second line.
+        on_wait(info(80));
+        assert_eq!(lines.lock().unwrap().len(), 3, "the whole wait is one period past the second line");
     }
 }
