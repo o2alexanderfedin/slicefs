@@ -174,16 +174,20 @@ mod tests {
     use slicefs_traits::metadata::MetadataStore;
     use metadata::store_io::StoreIo;
     use std::sync::Mutex;
+    use storage_engine::ManualClock;
 
-    fn wait_until(limit: Duration, f: impl Fn() -> bool) -> bool {
-        let t = Instant::now();
-        while t.elapsed() < limit {
-            if f() {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+    /// The real time that a test waits for an event of another thread.
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    /// Wait (real time, bounded) until `f` is true. It is for an event of
+    /// another thread (the timer in its wait, a queued commit), not for time
+    /// on the clock: that moves only by `advance`.
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !f() {
+            assert!(start.elapsed() < LIMIT, "{what}: not seen in {LIMIT:?}");
+            std::thread::yield_now();
         }
-        f()
     }
 
     // The timer commits a change, and it waits for an operation in progress.
@@ -191,28 +195,38 @@ mod tests {
     // before the operation, and the test sees the timer queued for the
     // exclusive gate (no fixed sleep). Issue #332: the timer started first,
     // and a test thread that did not run for one interval (200 ms) before
-    // its gate hold let the timer commit the create first.
+    // its gate hold let the timer commit the create first. The timer waits
+    // on a manual clock: its interval passes only by `advance`.
     #[test]
     fn timer_commits_changes_and_waits_for_the_gate() {
+        let interval = Duration::from_millis(200);
         let dir = tempfile::tempdir().unwrap();
         let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
         let fs = Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io.clone(), None));
-        let stop = crate::stop::StopSignal::new();
+        let manual = ManualClock::new();
+        let stop = crate::stop::StopSignal::with_clock(manual.clone());
 
         let (ino, fh) = fs.test_create(1, "f", 0o100_644, 0o022, 0, 0).unwrap();
         // An operation in progress holds the gate: no commit may happen meanwhile.
         let h = {
             let gate = fs.commit_gate();
-            let _op = gate.read().unwrap();
-            let h = spawn_commit_timer(Arc::downgrade(&fs), fs.commit_gate(), Duration::from_millis(200), stop.clone());
+            let op = gate.read().unwrap();
+            let h = spawn_commit_timer(Arc::downgrade(&fs), fs.commit_gate(), interval, stop.clone());
             fs.test_write(fh, 0, b"timer").unwrap();
             fs.test_release(ino, fh).unwrap();
-            assert!(wait_until(Duration::from_secs(10), || fs.test_gate_exclusive_waiters() == 1),
-                "the timer tries a commit and waits for the gate");
-            assert!(fs.meta().current_root().is_none(), "commit must wait for the operation");
+            until("the timer waits on the clock", || manual.next_deadline() == Some(interval));
+            std::thread::scope(|sc| {
+                // The pass of the timer waits for the gate, and the advance
+                // waits for the pass: it returns after the commit.
+                let adv = sc.spawn(|| manual.advance(interval));
+                until("the timer tries a commit and waits for the gate", || fs.test_gate_exclusive_waiters() == 1);
+                assert!(fs.meta().current_root().is_none(), "commit must wait for the operation");
+                drop(op);
+                adv.join().unwrap();
+            });
             h
         };
-        assert!(wait_until(Duration::from_secs(5), || !fs.meta().has_uncommitted_changes()), "no timed commit");
+        assert!(!fs.meta().has_uncommitted_changes(), "the pass of the timer committed");
         let root = fs.meta().current_root().unwrap();
 
         // The committed root has the file, as a reload after a crash would see it.
@@ -221,8 +235,8 @@ mod tests {
         assert_eq!(fs2.meta().lookup(1, "f").unwrap(), ino);
         assert_eq!(fs2.test_read(ino, 0, 16).unwrap(), b"timer");
 
-        // No change: no new commit.
-        std::thread::sleep(Duration::from_millis(500));
+        // No change: no new commit in three more passes.
+        manual.advance(interval * 3);
         assert_eq!(fs.meta().current_root(), Some(root));
         stop.stop();
         h.join().unwrap();
@@ -284,9 +298,15 @@ mod tests {
         let root = fs.meta().current_root();
         fs.test_create(1, "late", 0o100_644, 0o022, 0, 0).unwrap();
         assert!(fs.meta().has_uncommitted_changes(), "a change after the destroy work");
-        let stop = crate::stop::StopSignal::new();
-        let h = spawn_commit_timer(Arc::downgrade(&fs), fs.commit_gate(), Duration::from_millis(50), stop.clone());
-        let ended = wait_until(Duration::from_secs(10), || h.is_finished());
+        let interval = Duration::from_millis(50);
+        let manual = ManualClock::new();
+        let stop = crate::stop::StopSignal::with_clock(manual.clone());
+        let h = spawn_commit_timer(Arc::downgrade(&fs), fs.commit_gate(), interval, stop.clone());
+        until("the timer waits on the clock", || manual.next_deadline() == Some(interval));
+        // The advance waits for the pass. When the pass ends the loop, its
+        // track ends: no wait of the timer is left on the clock.
+        manual.advance(interval);
+        let ended = manual.next_deadline().is_none();
         stop.stop();
         h.join().unwrap();
         assert!(ended, "the timer ended when it found the file system shut down");

@@ -923,10 +923,6 @@ pub(crate) struct FlushCtl {
     /// The clock of the file system (`SliceFsFilesystem::clock`): the
     /// flusher clock (`now_ms`) and the flusher wait read it.
     pub(crate) clock: Arc<dyn storage_engine::Clock>,
-    /// Added to the flusher clock (`test_advance_clock`); 0 in production.
-    /// It is per file system, so tests that run in parallel do not move
-    /// the clock of each other.
-    clock_offset_ms: AtomicU64,
     /// The last pass published no step, and its last pick found no
     /// candidate with the total at or above half the budget. While it is
     /// true, a write below the budget does not kick the flusher: with one
@@ -975,7 +971,6 @@ impl FlushCtl {
             expire_ms: AtomicU64::new(DIRTY_EXPIRE.as_millis() as u64),
             hot_ms: AtomicU64::new(HOT_WINDOW.as_millis() as u64),
             clock,
-            clock_offset_ms: AtomicU64::new(0),
             empty_pass: raw::atomic::AtomicBool::new(false),
             throttled_now: raw::atomic::AtomicUsize::new(0),
             passes: AtomicU64::new(0),
@@ -996,13 +991,13 @@ impl FlushCtl {
         }
     }
 
-    /// The flusher clock: ms of the clock of the file system plus the test
-    /// offset, always at least 1 (0 means "none" in the cell times). With
-    /// the system clock it starts at the store open; the cell times are
-    /// only compared with each other.
+    /// The flusher clock: ms of the clock of the file system plus 1, so it
+    /// is always at least 1 (0 means "none" in the cell times). With the
+    /// system clock it starts at the store open; the cell times are only
+    /// compared with each other. A test moves it with the clock of the
+    /// file system (a `ManualClock`).
     pub(crate) fn now_ms(&self) -> u64 {
-        let base = self.clock.now().as_millis() as u64;
-        base + 1 + self.clock_offset_ms.load(Ordering::Relaxed)
+        self.clock.now().as_millis() as u64 + 1
     }
 
     /// Wake throttled writers after the total fell. The lock is taken and
@@ -1654,9 +1649,16 @@ impl SliceFsFilesystem {
     }
 
     /// Test hook: pause (`true`) or resume the flusher. A paused flusher
-    /// makes no pass; a resumed one makes a pass at once.
+    /// makes no pass; a resumed one makes a pass at once. The resume is a
+    /// kick: a flusher that is not in its wait at the notify sees it at its
+    /// next wait, and does not wait for its timed pass (on a manual clock
+    /// that pass does not come).
     pub fn test_pause_flusher(&self, paused: bool) {
-        self.flush_ctl.flags.lock().paused = paused;
+        let mut f = self.flush_ctl.flags.lock();
+        f.paused = paused;
+        if !paused {
+            f.kicked = true;
+        }
         self.flush_ctl.wake.notify_all();
     }
 
@@ -1683,11 +1685,6 @@ impl SliceFsFilesystem {
     /// Test hook: set the hot window (`HOT_WINDOW`).
     pub fn test_set_hot_window(&self, ms: u64) {
         self.flush_ctl.hot_ms.store(ms, Ordering::Relaxed);
-    }
-
-    /// Test hook: move the flusher clock of this file system forward.
-    pub fn test_advance_clock(&self, ms: u64) {
-        self.flush_ctl.clock_offset_ms.fetch_add(ms, Ordering::Relaxed);
     }
 
     /// Test hook: the writers in a throttle wait now.

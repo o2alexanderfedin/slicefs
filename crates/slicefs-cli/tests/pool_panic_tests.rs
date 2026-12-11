@@ -88,6 +88,8 @@ fn run_child(mode: &str, store: &Path) -> Child {
         if let Some(s) = child.try_wait().unwrap() {
             break s;
         }
+        // real time: event poll: a real child process
+        std::thread::sleep(Duration::from_millis(20));
         if start.elapsed() >= CHILD_LIMIT {
             let _ = child.kill();
             let _ = child.wait();
@@ -97,7 +99,6 @@ fn run_child(mode: &str, store: &Path) -> Child {
                 std::fs::read_to_string(&err).unwrap_or_default()
             );
         }
-        std::thread::sleep(Duration::from_millis(20));
     };
     Child {
         status,
