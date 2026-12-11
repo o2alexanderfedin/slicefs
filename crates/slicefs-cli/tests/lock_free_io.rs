@@ -286,7 +286,7 @@ fn park_all(fs: &SliceFsFilesystem) -> (Receiver<()>, Arc<Latch>) {
 }
 
 /// The most yields of a hook that widens the window for concurrent writes.
-const WIDEN: usize = 1000;
+const WIDEN: usize = 64;
 
 /// A rebase hook that widens the window for concurrent writes, with no wait
 /// for a time: the I/O phase stays open until `landed` moves (a write of
