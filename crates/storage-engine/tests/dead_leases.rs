@@ -11,12 +11,13 @@
 //!
 //! A test makes a dead owner with no kill: a dropped reader or writer keeps
 //! its record and lets its flock go, as a killed process does. `expire` is
-//! 60 s here, so a round that waits for it fails the time check.
+//! 60 s here, and the store runs on a virtual clock: a round that waits for
+//! `expire` shows that wait as time on the clock and fails the check.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use storage::mem_shared::MemShared;
 use storage::{ErrorKind, Space, StoreError, Values, Version};
 use storage_engine::conformance::{TestRefs, VirtualClock, blob, node};
@@ -24,8 +25,6 @@ use storage_engine::liveness::LeaseHome;
 use storage_engine::{Clock, CollectOptions, HostIds, Reader, Refs, Store, Writer, collect};
 use tempfile::TempDir;
 
-/// Far more than a round takes; a round that waits `expire` fails this.
-const FAST: Duration = Duration::from_secs(10);
 const EXPIRE: Duration = Duration::from_secs(60);
 /// The `expire` of a default `Tuning`.
 const EXPIRE_DEFAULT: Duration = Duration::from_secs(15 * 60);
@@ -148,14 +147,16 @@ fn a_dead_hold_with_no_proof_ends_after_expire_across_rounds() {
 #[test]
 fn the_hold_of_a_dead_reader_ends_at_once() {
     let dir = TempDir::new().unwrap();
-    let s = store(dir.path(), true);
+    let mut s = store(dir.path(), true);
+    let clock = virtual_time(&mut s);
     drop(Reader::open_tag(&s, "t", true).unwrap());
     assert_eq!(leases(&s).len(), 1, "the dead hold stays");
     assert_eq!(locks(dir.path()), 1, "its lock file stays");
 
-    let t = Instant::now();
+    let before = clock.now();
     let c = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
-    assert!(t.elapsed() < FAST, "the round waited {:?}", t.elapsed());
+    let waited = clock.now() - before;
+    assert!(waited < EXPIRE, "the round waited {waited:?} on the clock");
     assert_eq!(c.expired, 1, "{c:?}");
     assert!(leases(&s).is_empty(), "{:?}", leases(&s));
     assert_eq!(locks(dir.path()), 0, "the lock file goes with the lease");
@@ -166,15 +167,17 @@ fn the_hold_of_a_dead_reader_ends_at_once() {
 #[test]
 fn the_lease_of_a_dead_tag_writer_ends_at_once() {
     let dir = TempDir::new().unwrap();
-    let s = store(dir.path(), true);
+    let mut s = store(dir.path(), true);
+    let clock = virtual_time(&mut s);
     s.delete_tag("t").unwrap();
     drop(Writer::open_bare(&s).unwrap());
     drop(Writer::open(&s).unwrap());
     assert_eq!(leases(&s).len(), 2);
 
-    let t = Instant::now();
+    let before = clock.now();
     let c = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
-    assert!(t.elapsed() < FAST, "the round waited {:?}", t.elapsed());
+    let waited = clock.now() - before;
+    assert!(waited < EXPIRE, "the round waited {waited:?} on the clock");
     assert_eq!((c.expired, c.packs), (2, 1), "both leases end, and the pack of the deleted tag goes: {c:?}");
     assert!(leases(&s).is_empty(), "{:?}", leases(&s));
     assert_eq!(locks(dir.path()), 0);
@@ -215,7 +218,8 @@ fn a_dead_writer_in_the_middle_of_a_tag_gets_its_tag_at_once() {
     let dir = TempDir::new().unwrap();
     let m = Arc::new(MemShared::new());
     let values = Arc::new(NoTags { inner: m.clone(), fail: AtomicBool::new(false) });
-    let s = store_with(values.clone(), m, dir.path(), true);
+    let mut s = store_with(values.clone(), m, dir.path(), true);
+    let clock = virtual_time(&mut s);
     let w = Writer::open(&s).unwrap();
     let root = w.put(&blob(7)).unwrap();
     values.fail.store(true, Ordering::SeqCst);
@@ -224,9 +228,10 @@ fn a_dead_writer_in_the_middle_of_a_tag_gets_its_tag_at_once() {
     drop(w);
     assert!(s.tag("late").is_err(), "no tag yet");
 
-    let t = Instant::now();
+    let before = clock.now();
     let c = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
-    assert!(t.elapsed() < FAST, "the round waited {:?}", t.elapsed());
+    let waited = clock.now() - before;
+    assert!(waited < EXPIRE, "the round waited {waited:?} on the clock");
     assert_eq!(c.expired, 1, "{c:?}");
     assert_eq!(s.tag("late").unwrap().root, root, "the collector made the tag of the dead writer");
     assert_eq!(locks(dir.path()), 0);
@@ -247,15 +252,17 @@ impl Refs for Dies {
 #[test]
 fn the_next_collector_takes_over_a_dead_one_at_once() {
     let dir = TempDir::new().unwrap();
-    let s = store(dir.path(), true);
+    let mut s = store(dir.path(), true);
+    let clock = virtual_time(&mut s);
     let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| collect(&s, &Dies, &CollectOptions::default())));
     assert!(died.is_err(), "the first collector dies");
     assert!(s.values.get(Space::Gc, "state").unwrap().is_some(), "the dead collector left its state");
     assert_eq!(leases(&s).len(), 1, "its lease stays");
 
-    let t = Instant::now();
+    let before = clock.now();
     let c = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
-    assert!(t.elapsed() < FAST, "the round waited {:?}", t.elapsed());
+    let waited = clock.now() - before;
+    assert!(waited < EXPIRE, "the round waited {waited:?} on the clock");
     assert_eq!(c.expired, 1, "the lease of the dead collector ends: {c:?}");
     assert!(leases(&s).is_empty(), "{:?}", leases(&s));
     assert_eq!(locks(dir.path()), 0);
