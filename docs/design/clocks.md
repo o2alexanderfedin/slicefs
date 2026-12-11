@@ -112,4 +112,5 @@ and until when.
   retry of a lock file (250 ms).
 - The command `slicefs unmount`, which runs in its own process.
 
-CI checks these lists with `scripts/time-inventory.sh`.
+In CI, `scripts/time-inventory.sh` checks the waits and time reads of
+`slicefs` and `storage-engine` against these lists.

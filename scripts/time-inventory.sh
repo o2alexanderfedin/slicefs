@@ -83,6 +83,8 @@
 #   exception <name> <hits> <reason>                 (one for each exception)
 #   fixed <tag> <file>:<line>                        (one for each fixed wait)
 #   total prod=<n> test=<n> out-of-scope=<n> bench=<n> <class>=<n> ...
+#         (the counts of the test classes have the labels event-poll=,
+#         fixed-wait= and unmarked=)
 #
 # Exit code: 0 when complete. 1 when a prod hit is unclassified or awk fails.
 # With --gate, also 1 while a test hit is test-unmarked. 2 on a usage error.
@@ -549,7 +551,7 @@ END {
   for (r = 1; r <= nr; r++) printf "rule\t%s\t%d\t%s\n", RCLS[r], RHITS[r], RWHY[r]
   for (e = 1; e <= ne; e++) printf "exception\t%s\t%d\t%s\n", ENAME[e], EHITS[e], EWHY[e]
   for (x = 1; x <= NFX; x++) printf "fixed\t%s\t%s\n", FXTAG[x], FXLOC[x]
-  printf "counts\tprod=%d\ttest=%d\tout-of-scope=%d\tbench=%d\tclock=%d\tclock-impl=%d\tprimitive=%d\twall=%d\tother-process=%d\tlock-stats=%d\tunclassified=%d\ttest-event-poll=%d\ttest-fixed-wait=%d\ttest-unmarked=%d\n",
+  printf "counts\tprod=%d\ttest=%d\tout-of-scope=%d\tbench=%d\tclock=%d\tclock-impl=%d\tprimitive=%d\twall=%d\tother-process=%d\tlock-stats=%d\tunclassified=%d\tevent-poll=%d\tfixed-wait=%d\tunmarked=%d\n",
     CNT["prod"], CNT["test"], CNT["out-of-scope"], CNT["bench"], CNT["clock"], CNT["clock-impl"],
     CNT["primitive"], CNT["wall"], CNT["other-process"], CNT["lock-stats"], CNT["unclassified"],
     CNT["test-event-poll"], CNT["test-fixed-wait"], CNT["test-unmarked"]
