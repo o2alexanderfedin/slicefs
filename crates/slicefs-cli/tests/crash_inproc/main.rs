@@ -23,6 +23,7 @@ mod check;
 #[path = "../../examples/crash_load/load.rs"]
 mod load;
 
+mod control;
 mod fault;
 mod hosts;
 mod ops;
@@ -617,6 +618,21 @@ fn the_env_values_parse_strictly() {
     for bad in ["", "0", "1001", "+5", "-1", "5 ", "abc", "99999"] {
         assert_eq!(seeds::parse_count(bad), None, "{bad:?}");
     }
+}
+
+/// The seed of the control round.
+const CONTROL_SEED: u64 = 0x4603_0000_0000_0001;
+
+/// The control round (D-04, D-10): a live host A that renews on the shared
+/// clock keeps host B out. The open of B ends with the busy error before
+/// `expire` of virtual time (it saw a renewal change the record), and A
+/// still writes, fsyncs and commits after it.
+#[test]
+fn a_live_host_a_keeps_the_branch_busy_for_host_b() {
+    let _dog = watchdog("a_live_host_a_keeps_the_branch_busy_for_host_b", WATCHDOG);
+    let live = control::live_round(CONTROL_SEED);
+    live.print();
+    control::assert_kept(&live);
 }
 
 /// The seed of `a_seed_replays_the_same_round`: a stop at a renewal.
