@@ -157,8 +157,8 @@ fn a_halted_host_a_is_taken_over_by_host_b() {
     eprintln!("round: gc {report:?}");
     eprintln!("round: check {:?}", checked.as_ref().map(|o| o.lines(journal.proc)));
 
-    let _b_ended = b.teardown(&clock);
-    let _a_ended = a.teardown(&clock);
+    let b_ended = b.teardown(&clock);
+    let a_ended = a.teardown(&clock);
 
     assert!(open_used >= EXPIRE, "B took the branch after {open_used:?} of virtual time (expire {EXPIRE:?})");
     assert!(lines.with("waiting") > 0, "no waiting line: {:?}", lines.all());
@@ -169,4 +169,11 @@ fn a_halted_host_a_is_taken_over_by_host_b() {
     content::fill(tag, off, &mut want);
     assert!(synced.expect("read of the fsynced write on B") == want, "the fsynced write reads back other bytes on B");
     checked.unwrap_or_else(|e| panic!("{e}"));
+    // The teardown leaves no thread: each stop helper ended, and no thread
+    // of A or B waits on the clock.
+    assert!(b_ended, "the stop helper of host B did not end cleanly");
+    assert!(a_ended, "the stop helper of host A did not end cleanly");
+    assert_eq!(fault.parked(), 0, "a thread of host A is still halted");
+    assert_eq!(clock.sleepers(), 0, "a thread still sleeps on the clock");
+    assert_eq!(clock.next_deadline(), None, "a thread still waits on the clock");
 }
