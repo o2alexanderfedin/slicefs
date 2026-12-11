@@ -114,6 +114,10 @@ pub(crate) fn flusher_loop(ctl: &FlushCtl, pass: impl FnMut() -> bool) {
 /// returns.
 fn tracked_loop(ctl: &FlushCtl, track: Option<Box<dyn LoopTrack>>, mut pass: impl FnMut() -> bool) {
     chunk_store::sync::rank::require_gate(true);
+    // A kick marks the track as running (`FlushFlags::kick`). The `Weak`
+    // fails to upgrade after this returns.
+    let track: Option<Arc<dyn LoopTrack>> = track.map(Arc::from);
+    ctl.flags.lock().track = track.as_ref().map(Arc::downgrade);
     ctl.started_ms.store(ctl.now_ms(), Ordering::Relaxed);
     ctl.running.store(true, Ordering::Release);
     let _running = Running(ctl);
@@ -367,6 +371,34 @@ mod tests {
     /// passes. This test does not wait for `test_flusher_running`.
     #[test]
     fn an_advance_at_once_after_the_start_waits_for_the_first_pass() {
+        let (_dir, manual, fs) = manual_fs();
+        fs.start_flusher();
+        manual.advance(Duration::from_millis(fs.flush_ctl().pass_ms.load(Ordering::Relaxed)));
+        assert_eq!(fs.test_flusher_stats().passes, 1, "the advance waited for the first pass");
+        fs.stop_flusher();
+    }
+
+    /// #489: a kick marks the flusher as running on the clock, until its
+    /// pass ends. Before, the clock saw the woken flusher as "waits for its
+    /// timed pass" (one hour away here) until the OS ran it, so an advance
+    /// at once after the kick returned before the pass of the kick.
+    #[test]
+    fn an_advance_at_once_after_a_kick_waits_for_the_pass_of_the_kick() {
+        let (_dir, manual, fs) = manual_fs();
+        fs.test_set_flush_pass(3_600_000);
+        fs.start_flusher();
+        // The advance waits until the flusher waits for its timed pass.
+        manual.advance(Duration::from_millis(1));
+        assert_eq!(fs.test_flusher_stats().passes, 0, "no timed pass in the first ms");
+        // A write at the budget kicks the flusher.
+        fs.flush_ctl().kick_for(1, 1);
+        manual.advance(Duration::from_millis(1));
+        assert_eq!(fs.test_flusher_stats().passes, 1, "the advance waited for the pass of the kick");
+        fs.stop_flusher();
+    }
+
+    /// A file system on a new directory store with a `ManualClock`.
+    fn manual_fs() -> (tempfile::TempDir, Arc<storage_engine::ManualClock>, Arc<SliceFsFilesystem>) {
         let dir = tempfile::tempdir().unwrap();
         let manual = storage_engine::ManualClock::new();
         let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
@@ -374,10 +406,7 @@ mod tests {
         let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
         let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
         let fs = Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None));
-        fs.start_flusher();
-        manual.advance(Duration::from_millis(fs.flush_ctl().pass_ms.load(Ordering::Relaxed)));
-        assert_eq!(fs.test_flusher_stats().passes, 1, "the advance waited for the first pass");
-        fs.stop_flusher();
+        (dir, manual, fs)
     }
 
     #[test]

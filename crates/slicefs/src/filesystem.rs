@@ -890,11 +890,31 @@ pub(crate) struct FlushFlags {
     pub(crate) pass_begun: u64,
     /// The number of the last pass that came to its normal end.
     pub(crate) pass_done: u64,
+    /// The clock track of the flusher loop, while it runs (`Clock::track`;
+    /// `None` on a clock that does not track). A kick marks it as running
+    /// (`FlushFlags::kick`).
+    pub(crate) track: Option<std::sync::Weak<dyn storage_engine::LoopTrack>>,
     /// The pass `pass_done` could not free memory: it published no step,
     /// and a step failed or its last pick found no candidate with the
     /// total at or above the budget. A throttled writer then does not wait
     /// for the limit (`throttle_write`).
     pub(crate) pass_stuck: bool,
+}
+
+impl FlushFlags {
+    /// Ask the flusher for a pass now; the caller notifies `FlushCtl::wake`
+    /// after it. It also tells the clock that the flusher runs now (as the
+    /// retry thread does in `has_work`): else a clock that a test moves
+    /// sees the flusher as "waits for its timed pass" until the woken thread
+    /// runs, and an `advance` does not wait for the pass of the kick. Under
+    /// the flags lock: the flusher marks its wait under this lock too, so
+    /// the mark of the kick comes after the mark of the wait.
+    pub(crate) fn kick(&mut self) {
+        self.kicked = true;
+        if let Some(t) = self.track.as_ref().and_then(std::sync::Weak::upgrade) {
+            t.runs();
+        }
+    }
 }
 
 /// The flush control block (Phase 20): the flusher thread and throttled
@@ -1031,7 +1051,7 @@ impl FlushCtl {
         if quiet() {
             return;
         }
-        f.kicked = true;
+        f.kick();
         self.wake.notify_all();
     }
 
@@ -1657,7 +1677,7 @@ impl SliceFsFilesystem {
         let mut f = self.flush_ctl.flags.lock();
         f.paused = paused;
         if !paused {
-            f.kicked = true;
+            f.kick();
         }
         self.flush_ctl.wake.notify_all();
     }
@@ -2268,7 +2288,7 @@ pub(crate) fn throttle_wait(ctl: &FlushCtl, now: impl Fn() -> (usize, usize)) ->
     let mut flags = ctl.flags.lock();
     // Only a pass with a higher number began after this point.
     let seen = flags.pass_begun;
-    flags.kicked = true;
+    flags.kick();
     ctl.wake.notify_all();
     let pay = loop {
         // Under the flags lock: the flusher lowers the total before it
