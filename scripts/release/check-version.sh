@@ -130,9 +130,14 @@ cmd_free() {
   local v="$1" git="${GIT:-git}" gh="${GH:-gh}" repo out
   check_form "$v"
   repo=$(repo_name)
-  if "$git" ls-remote --exit-code --tags origin "refs/tags/$v" >/dev/null 2>&1; then
-    die "tag exists: $v"
-  fi
+  # Exit 2 of --exit-code means "no such ref"; any other failure is no answer.
+  local rc=0
+  "$git" ls-remote --exit-code --tags origin "refs/tags/$v" >/dev/null 2>&1 </dev/null || rc=$?
+  case "$rc" in
+    0) die "tag exists: $v" ;;
+    2) ;;
+    *) die "cannot tell whether tag $v exists (git ls-remote exit $rc)" ;;
+  esac
   if out=$("$gh" api "repos/$repo/releases/tags/$v" 2>&1 </dev/null); then
     die "release exists: $v"
   fi
