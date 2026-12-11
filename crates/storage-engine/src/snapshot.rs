@@ -732,7 +732,7 @@ fn last_le(b: &[u8], n: usize, key: &[u8; ID]) -> Option<usize> {
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let at = mid * INDEX_ENTRY;
-        if &b[at..at + ID] <= &key[..] {
+        if b[at..at + ID] <= key[..] {
             lo = mid + 1;
         } else {
             hi = mid;
