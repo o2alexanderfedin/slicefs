@@ -104,7 +104,7 @@ pub fn spawn_flusher(fs: Weak<SliceFsFilesystem>) -> JoinHandle<()> {
 /// `pass` returns false. A paused flusher (a test hook) makes no pass.
 /// `pub(crate)`: the dirty budget model (`filesystem::loom_tests`) runs it
 /// with a pass closure on a flush control block of its own.
-pub(crate) fn flusher_loop(ctl: &FlushCtl, pass: impl FnMut() -> bool) {
+pub(crate) fn flusher_loop(ctl: &Arc<FlushCtl>, pass: impl FnMut() -> bool) {
     tracked_loop(ctl, ctl.clock.track("slicefs-flusher"), pass);
 }
 
@@ -112,11 +112,24 @@ pub(crate) fn flusher_loop(ctl: &FlushCtl, pass: impl FnMut() -> bool) {
 /// takes it before the spawn returns). A clock that a test moves waits for
 /// each pass of this loop (`Clock::track`). The track ends when this
 /// returns.
-fn tracked_loop(ctl: &FlushCtl, track: Option<Box<dyn LoopTrack>>, mut pass: impl FnMut() -> bool) {
+fn tracked_loop(ctl: &Arc<FlushCtl>, track: Option<Box<dyn LoopTrack>>, mut pass: impl FnMut() -> bool) {
     chunk_store::sync::rank::require_gate(true);
     // A kick marks the track as running (`FlushFlags::kick`). The `Weak`
     // fails to upgrade after this returns.
     let track: Option<Arc<dyn LoopTrack>> = track.map(Arc::from);
+    if let Some(t) = &track {
+        // A clock that a test moves ends the wait below when it passes the
+        // deadline, so the wait does not last to the end of its slice (#490).
+        // Notify under the flags lock: the loop marks its wait under that
+        // lock and keeps it until it waits on `wake`, so no notify is lost.
+        let weak = Arc::downgrade(ctl);
+        t.on_due(Arc::new(move || {
+            if let Some(ctl) = weak.upgrade() {
+                let _f = ctl.flags.lock();
+                ctl.wake.notify_all();
+            }
+        }));
+    }
     ctl.flags.lock().track = track.as_ref().map(Arc::downgrade);
     ctl.started_ms.store(ctl.now_ms(), Ordering::Relaxed);
     ctl.running.store(true, Ordering::Release);
