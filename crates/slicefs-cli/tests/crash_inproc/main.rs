@@ -372,5 +372,11 @@ fn a_halt_inside_a_store_call_is_taken_over() {
         seen.assert_taken_over();
         let label = seen.label.as_deref().unwrap_or_default();
         assert!(label.starts_with(&format!("{thread}:{call}")), "round {name}: the stop is at {label}, not at {thread}:{call}");
+        if thread == LOAD {
+            // The load halted inside an op: the model journal has S and no D
+            // for it.
+            let j = seen.journal.as_ref().expect("the model journal");
+            assert!(j.hi() > 0 && !j.done[j.hi() as usize - 1], "round {name}: op {} of the load has a D record", j.hi());
+        }
     }
 }
