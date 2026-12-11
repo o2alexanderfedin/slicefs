@@ -246,21 +246,31 @@ impl Bucket {
         Bucket { tokens: cap, cap, rate: rate_kib as f64 * 1024.0, last: Instant::now() }
     }
 
-    fn refill(&mut self) {
-        let now = Instant::now();
+    fn refill(&mut self, now: Instant) {
         self.tokens = (self.tokens + now.duration_since(self.last).as_secs_f64() * self.rate).min(self.cap);
         self.last = now;
     }
 
+    /// Refills the bucket at `now` and gives the time until `n` bytes are in
+    /// it (zero if they are, or if the rate is zero).
+    fn wait_for(&mut self, n: u64, now: Instant) -> Duration {
+        let n = (n as f64).min(self.cap);
+        self.refill(now);
+        if self.tokens < n && self.rate > 0.0 {
+            Duration::from_secs_f64((n - self.tokens) / self.rate)
+        } else {
+            Duration::ZERO
+        }
+    }
+
     /// Waits until `n` bytes are in the bucket, then takes them.
     pub fn take(&mut self, n: u64) {
-        let n = (n as f64).min(self.cap);
-        self.refill();
-        if self.tokens < n && self.rate > 0.0 {
-            std::thread::sleep(Duration::from_secs_f64((n - self.tokens) / self.rate));
-            self.refill();
+        let wait = self.wait_for(n, Instant::now());
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+            self.refill(Instant::now());
         }
-        self.tokens = (self.tokens - n).max(0.0);
+        self.tokens = (self.tokens - (n as f64).min(self.cap)).max(0.0);
     }
 }
 
@@ -395,13 +405,17 @@ mod tests {
         assert_eq!(crate::check::walk(dir.path()).unwrap(), m.digest());
     }
 
+    /// The wait of `take` is the missing bytes over the rate, from instants
+    /// that the test builds: no real time.
     #[test]
-    fn bucket_waits_when_empty() {
+    fn bucket_wait_is_the_missing_bytes_over_the_rate() {
         let mut b = Bucket::new(64 * 1024); // 64 MiB/s
-        let t = Instant::now();
-        b.take(8 << 20);
-        assert!(t.elapsed() < Duration::from_millis(50), "the bucket starts full");
-        b.take(4 << 20);
-        assert!(t.elapsed() >= Duration::from_millis(40), "4 MiB at 64 MiB/s waits about 62 ms");
+        let t0 = b.last;
+        assert_eq!(b.wait_for(8 << 20, t0), Duration::ZERO, "the bucket starts full");
+        b.tokens -= (8 << 20) as f64; // `take` takes the 8 MiB
+        let wait = b.wait_for(4 << 20, t0);
+        let want = Duration::from_micros(62_500); // 4 MiB at 64 MiB/s
+        assert!(wait.abs_diff(want) <= Duration::from_micros(1), "4 MiB at 64 MiB/s waits {wait:?}, not {want:?}");
+        assert_eq!(b.wait_for(4 << 20, t0 + want), Duration::ZERO, "after the wait the 4 MiB are in the bucket");
     }
 }

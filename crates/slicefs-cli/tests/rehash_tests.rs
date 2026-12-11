@@ -25,6 +25,7 @@ use slicefs_cli::rehash::{rehash_report_with, run_rehash, RehashArgs, Step};
 use slicefs_cli::seed::{run_seed, run_seed_with};
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
+use storage_engine::{Clock, ManualClock};
 use tempfile::TempDir;
 fn data(seed: u64, n: usize) -> Vec<u8> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -1641,11 +1642,18 @@ fn gc_of_a_copy_does_not_wait_for_the_hold_of_a_killed_rehash() {
     rehash(&store, "sha256", false);
     assert!(is_done(&dst), "the rerun finishes the copy");
 
-    let slow = common::app_with(common::short_lease(Duration::from_millis(200), Duration::from_millis(50), Duration::from_secs(60)));
+    // The gc runs on a ManualClock: the drive moves it one `poll` each time gc
+    // waits on it, and fails at `expire`. The virtual time shows that gc did
+    // not wait for the hold to expire.
+    let tuning = common::short_lease(Duration::from_millis(200), Duration::from_millis(50), Duration::from_secs(60));
+    let (poll, expire) = (tuning.poll, tuning.expire);
+    let clock = ManualClock::new();
+    let slow = common::builder(slicefs::Config::default()).tuning(tuning).clock(Arc::clone(&clock) as Arc<dyn Clock>).build().unwrap();
     let opts = slicefs_cli::gc::GcOptions::default();
-    let t = std::time::Instant::now();
-    let report = slicefs_cli::gc::gc_report(&slow, &dst, &opts).unwrap();
-    assert!(t.elapsed() < Duration::from_secs(20), "gc of the copy waited {:?} for a dead hold:\n{report}", t.elapsed());
+    let start = clock.now();
+    let report = clock.drive(poll, expire, || slicefs_cli::gc::gc_report(&slow, &dst, &opts)).unwrap();
+    let used = clock.now() - start;
+    assert!(used < expire, "gc of the copy waited {used:?} of the clock for a dead hold:\n{report}");
     assert!(report.contains("expired 1;"), "the dead hold of the copy ends:\n{report}");
 }
 
