@@ -1649,9 +1649,16 @@ impl SliceFsFilesystem {
     }
 
     /// Test hook: pause (`true`) or resume the flusher. A paused flusher
-    /// makes no pass; a resumed one makes a pass at once.
+    /// makes no pass; a resumed one makes a pass at once. The resume is a
+    /// kick: a flusher that is not in its wait at the notify sees it at its
+    /// next wait, and does not wait for its timed pass (on a manual clock
+    /// that pass does not come).
     pub fn test_pause_flusher(&self, paused: bool) {
-        self.flush_ctl.flags.lock().paused = paused;
+        let mut f = self.flush_ctl.flags.lock();
+        f.paused = paused;
+        if !paused {
+            f.kicked = true;
+        }
         self.flush_ctl.wake.notify_all();
     }
 
