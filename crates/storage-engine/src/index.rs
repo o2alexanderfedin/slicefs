@@ -1005,6 +1005,9 @@ mod tests {
             reads: AtomicU64::new(0),
         });
         let ix = two_levels(s.clone(), 1 << 20);
+        // The ids of one tag come in the order of their filter parts, so the
+        // builder never reads a part back.
+        assert_eq!(s.reads.load(Ordering::Relaxed), 0);
         let ids: Vec<_> = (0..20_000).map(|n| entry(n, 1).0).collect();
         for id in &ids {
             assert!(ix.find(id).unwrap().is_some());
