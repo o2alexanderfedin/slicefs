@@ -529,6 +529,9 @@ fn the_hold_of_each_live_view_is_renewed() {
     write_file(&w.fs, "other", &big_v2());
     commit(&w);
     assert!(poll(&f));
+    // The writer is not needed any more. Its stop now spares the renewals of
+    // its lease (one store write each) in the move of the clock below.
+    w.stop();
     // The same collector sees the holds before and after `expire * 3`: they
     // renewed in between, so no round ends them.
     let es = collector_store(&app, &store);
@@ -540,7 +543,6 @@ fn the_hold_of_each_live_view_is_renewed() {
     assert_eq!(read_at(&f.fs, ino, fh, 200_000, 4096).unwrap(), big_v1()[200_000..204_096], "the collector kept the commit that the handle reads");
     close(&f.fs, ino, fh);
     f.stop();
-    w.stop();
 }
 
 /// The engine store of a collector through `app` (an `App` on the clock of
@@ -588,6 +590,9 @@ fn a_lost_hold_reads_as_io_not_corrupt() {
     write_file(&w.fs, "other", &big_v2());
     commit(&w);
     assert!(poll(&f));
+    // The writer is not needed any more. Its stop now spares the renewals of
+    // its lease (one store write each) in the move of the clock below.
+    w.stop();
     // The collector sees the hold, which nobody renews, in a first round; a
     // round never waits for a hold. After `expire` without a change, a later
     // round of the same collector ends the hold and frees the commit.
@@ -626,7 +631,6 @@ fn a_lost_hold_reads_as_io_not_corrupt() {
     assert_eq!(read_all(&f.fs, "other").unwrap(), big_v2());
     close(&f.fs, ino, fh);
     f.stop();
-    w.stop();
 }
 
 /// A renew that finds the hold gone says so once, with the branch, and the

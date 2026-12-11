@@ -256,7 +256,8 @@ fn stale_spool_files_are_removed_at_mount_start() {
     // run if it were still in the spool.
     let probe = v7(9);
     std::fs::write(ctl.join(format!("{probe}.req")), format!(r#"{{"schema":999,"id":"{probe}","op":{{"commit":{{"sel":null,"message":null,"snapshot":false,"name":null}}}}}}"#)).unwrap();
-    wait_for("the reply to the probe request", || ctl.join(format!("{probe}.res")).exists());
+    // The server writes the reply, then removes the claimed request.
+    wait_for("the reply to the probe request", || ctl.join(format!("{probe}.res")).exists() && !ctl.join(format!("{probe}.running")).exists());
     assert!(!ctl.join(format!("{id}.res")).exists(), "the planted request did not run");
     std::fs::remove_file(ctl.join(format!("{probe}.res"))).unwrap();
     assert_eq!(spool_files(&store), Vec::<String>::new());
