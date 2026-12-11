@@ -53,19 +53,21 @@ fn manual_builder(clock: &Arc<ManualClock>) -> slicefs::AppBuilder {
     common::builder(slicefs::Config::default()).tuning(short()).clock(Arc::clone(clock) as Arc<dyn Clock>)
 }
 
-/// A collector that gives each round to `inner` and counts the round when it
-/// ends. A round can sleep on the clock, and `advance_until` can return while
-/// it sleeps; a count at the end lets a test wait for the end of the round, so
-/// no round is in flight when the test goes on.
+/// A collector that gives each round to `inner`. `calls` counts a round when
+/// it starts, `ended` when it ends. A round can sleep on the clock, and
+/// `advance_until` can return while it sleeps; a test that waits on `ended`
+/// goes on only when no round is in flight.
 struct Counting {
     inner: Arc<dyn Collector>,
     calls: Arc<AtomicUsize>,
+    ended: Arc<AtomicUsize>,
 }
 
 impl Collector for Counting {
     fn collect(&self, step: &CollectStep<'_>, opts: &CollectOptions) -> storage_engine::Result<Collected> {
-        let out = self.inner.collect(step, opts);
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let out = self.inner.collect(step, opts);
+        self.ended.fetch_add(1, Ordering::SeqCst);
         out
     }
 }
@@ -73,7 +75,8 @@ impl Collector for Counting {
 /// An `App` on `clock` whose collector is a `Counting` around the engine round,
 /// and the counter of that collector.
 fn counting_app(clock: &Arc<ManualClock>) -> (slicefs::App, Arc<AtomicUsize>) {
-    app_around(clock, Arc::new(EngineCollector))
+    let (app, calls, _) = app_around(clock, Arc::new(EngineCollector));
+    (app, calls)
 }
 
 /// The lines that the lease and the collector printed.
@@ -146,11 +149,12 @@ fn gone(before: &[String], after: &[String]) -> Vec<String> {
 }
 
 /// An `App` on `clock` whose collector is a `Counting` around `inner`, and the
-/// counter of that collector.
-fn app_around(clock: &Arc<ManualClock>, inner: Arc<dyn Collector>) -> (slicefs::App, Arc<AtomicUsize>) {
+/// two counters of that collector (`calls`, `ended`).
+fn app_around(clock: &Arc<ManualClock>, inner: Arc<dyn Collector>) -> (slicefs::App, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
-    let app = manual_builder(clock).collector(Arc::new(Counting { inner, calls: Arc::clone(&calls) })).build().unwrap();
-    (app, calls)
+    let ended = Arc::new(AtomicUsize::new(0));
+    let app = manual_builder(clock).collector(Arc::new(Counting { inner, calls: Arc::clone(&calls), ended: Arc::clone(&ended) })).build().unwrap();
+    (app, calls, ended)
 }
 
 /// The arguments of a mount whose collector thread runs every 2 s and prints
@@ -243,7 +247,7 @@ fn the_mount_thread_uses_the_collector_of_the_app() {
 fn a_mount_with_the_default_collector_frees_packs() {
     let _dog = common::watchdog("a_mount_with_the_default_collector_frees_packs", LIMIT);
     let clock = ManualClock::new();
-    let (app, calls) = app_around(&clock, Arc::new(EngineCollector));
+    let (app, calls, _) = app_around(&clock, Arc::new(EngineCollector));
     let dir = TempDir::new().unwrap();
     let store = with_garbage_on(&app, dir.path());
     let before = packs(&store);
@@ -262,22 +266,22 @@ fn a_mount_with_the_default_collector_frees_packs() {
 }
 
 /// D-07, D-10: with `NoCollector` a mount runs for several collector intervals
-/// (the thread asks the collector each time), a file written through it reads
+/// (3 rounds of the thread end), a file written through it reads
 /// back, and no pack of the store goes. The positive control is
 /// `a_mount_with_the_default_collector_frees_packs`.
 #[test]
 fn a_mount_with_no_collector_deletes_nothing() {
     let _dog = common::watchdog("a_mount_with_no_collector_deletes_nothing", LIMIT);
     let clock = ManualClock::new();
-    let (app, calls) = app_around(&clock, Arc::new(NoCollector));
+    let (app, _, ended) = app_around(&clock, Arc::new(NoCollector));
     let dir = TempDir::new().unwrap();
     let store = with_garbage_on(&app, dir.path());
     let before = packs(&store);
-    let calls_before = calls.load(Ordering::SeqCst);
+    let ended_before = ended.load(Ordering::SeqCst);
 
     let lines = Lines::default();
     let started = start(&app, &store, &every_2s(&lines), None).unwrap_or_else(|e| panic!("start: {e}"));
-    clock.advance_until(Duration::from_millis(100), Duration::from_secs(30), || calls.load(Ordering::SeqCst) >= calls_before + 3);
+    clock.advance_until(Duration::from_millis(100), Duration::from_secs(30), || ended.load(Ordering::SeqCst) >= ended_before + 3);
     let bytes = data(3, 2 * MIB);
     write_big(&started.fs, "new.bin", &bytes);
     started.fs.meta().commit().unwrap();
@@ -299,7 +303,7 @@ fn a_mount_with_no_collector_deletes_nothing() {
 fn gc_with_no_collector_ends_after_one_idle_round_and_still_ends_a_pin() {
     let _dog = common::watchdog("gc_with_no_collector_ends_after_one_idle_round_and_still_ends_a_pin", LIMIT);
     let clock = ManualClock::new();
-    let (app, calls) = app_around(&clock, Arc::new(NoCollector));
+    let (app, calls, _) = app_around(&clock, Arc::new(NoCollector));
     let dir = TempDir::new().unwrap();
     let store = with_garbage_on(&app, dir.path());
     {
