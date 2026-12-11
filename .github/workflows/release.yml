@@ -175,7 +175,7 @@ jobs:
   # them. In a pull request safety is skipped, and that is no failure.
   reports:
     needs: [plan, check, safety]
-    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.safety.result == 'success' || (needs.safety.result == 'skipped' && needs.plan.outputs.full != 'true')) && (needs.bench.result == 'success' || (needs.bench.result == 'skipped' && needs.plan.outputs.full != 'true')) }}
+    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.safety.result == 'success' || (needs.safety.result == 'skipped' && needs.plan.outputs.full != 'true')) }}
     uses: ./.github/workflows/release-reports.yml
     with:
       version: ${{ needs.plan.outputs.version }}
