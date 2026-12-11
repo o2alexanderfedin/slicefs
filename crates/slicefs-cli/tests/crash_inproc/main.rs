@@ -20,11 +20,14 @@ mod model;
 mod journal;
 #[path = "../../examples/crash_load/check.rs"]
 mod check;
+#[path = "../../examples/crash_load/load.rs"]
+mod load;
 
 mod fault;
 mod hosts;
 mod ops;
 mod oracle;
+mod seeds;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -39,7 +42,8 @@ use tempfile::TempDir;
 use crate::fault::{Class, HostFault, StopAt, COMMIT_THREAD, RENEW_THREAD};
 use crate::hosts::{HostA, HostB, Lines, COMMIT_INTERVAL, EXPIRE, LIMIT, POLL, RENEW, TEARDOWN_PACE};
 use crate::journal::Journal;
-use crate::model::Op;
+use crate::model::{Digest, Op};
+use crate::seeds::{RoundPlan, Stop};
 
 /// The real time that a test may take; then the process aborts.
 const WATCHDOG: Duration = Duration::from_secs(300);
@@ -102,16 +106,40 @@ struct Round {
     stop: StopAt,
     /// The commit interval of the commit timer of host A.
     commit_interval: Duration,
-    /// The load moves the clock by `.1` after op `.0`, so that the background
-    /// threads of host A make their store calls during the load.
-    advance: Option<(u64, Duration)>,
+    /// The load moves the clock by `.1` after op `.0` (the clock script), so
+    /// that the background threads of host A make their store calls during
+    /// the load.
+    script: Vec<(u64, Duration)>,
     /// The index in `ops` of a write that B must read back (inside an fsync).
     read_back: Option<usize>,
+    /// With the after-op stop: the load fires the stop after op `k`, not
+    /// after its last op.
+    after: Option<u64>,
+    /// With the after-op stop: the label of the stop after the last op
+    /// (`None`: `after-op:<k>`).
+    end_label: Option<&'static str>,
+    /// The name of the stop in the failure line.
+    kind: &'static str,
 }
 
 impl Round {
     fn new(seed: u64, ops: Vec<Op>, stop: StopAt) -> Round {
-        Round { seed, ops, stop, commit_interval: COMMIT_INTERVAL, advance: None, read_back: None }
+        let kind = if stop == StopAt::AfterOp { "after-op" } else { "visit" };
+        Round { seed, ops, stop, commit_interval: COMMIT_INTERVAL, script: Vec::new(), read_back: None, after: None, end_label: None, kind }
+    }
+
+    /// The round of a seeded plan.
+    fn of(plan: &RoundPlan) -> Round {
+        let mut round = Round::new(plan.seed, plan.ops.clone(), plan.stop.at());
+        round.commit_interval = plan.commit_interval;
+        round.script = plan.script.clone();
+        round.kind = plan.stop.name();
+        match plan.stop {
+            Stop::AfterOp { k } => round.after = Some(k),
+            Stop::End => round.end_label = Some("end"),
+            _ => {}
+        }
+        round
     }
 }
 
@@ -133,7 +161,11 @@ struct Seen {
     report: Result<String, String>,
     synced: Option<ReadBack>,
     journal: Option<Journal>,
+    /// The text of the model journal.
+    journal_text: Option<String>,
     checked: Result<Vec<String>, String>,
+    /// The tree of B that the check read.
+    tree: Option<Digest>,
     b_ended: bool,
     a_ended: bool,
     parked: usize,
@@ -189,7 +221,7 @@ impl Seen {
 /// at an op boundary.
 fn start_load(a: &HostA, clock: &Arc<ManualClock>, round: &Round, journal: &Path) -> (JoinHandle<()>, mpsc::Receiver<u64>) {
     let (fs, fault, path, clock) = (Arc::clone(&a.fs), Arc::clone(&a.fault), journal.to_path_buf(), Arc::clone(clock));
-    let (ops, seed, advance) = (round.ops.clone(), round.seed, round.advance);
+    let (ops, seed, script, after, end_label) = (round.ops.clone(), round.seed, round.script.clone(), round.after, round.end_label);
     let (tx, rx) = mpsc::channel::<u64>();
     let load = std::thread::Builder::new()
         .name(LOAD.into())
@@ -213,14 +245,15 @@ fn start_load(a: &HostA, clock: &Arc<ManualClock>, round: &Round, journal: &Path
                 if op.is_sync() {
                     w.fsynced(k).unwrap();
                 }
-                if let Some((at, d)) = advance
-                    && at == k
-                {
+                for &(_, d) in script.iter().filter(|(at, _)| *at == k) {
                     clock.advance(d);
+                }
+                if after == Some(k) && fault.stop_at() == StopAt::AfterOp {
+                    fault.fire(&format!("after-op:{k}"));
                 }
             }
             if fault.stop_at() == StopAt::AfterOp {
-                fault.fire(&format!("after-op:{k}"));
+                fault.fire(&end_label.map_or_else(|| format!("after-op:{k}"), str::to_string));
             }
             let _ = tx.send(k);
         })
@@ -270,7 +303,9 @@ fn run_round(round: &Round) -> Seen {
         report: Err("B did not start".into()),
         synced: None,
         journal: None,
+        journal_text: None,
         checked: Err("B did not start".into()),
+        tree: None,
         b_ended: true,
         a_ended: false,
         parked: 0,
@@ -296,15 +331,23 @@ fn run_round(round: &Round) -> Seen {
             content::fill(tag, off, &mut want);
             seen.synced = Some((read_range(&b.started.fs, path, off, len), want));
         }
-        let journal = journal::parse(&std::fs::read_to_string(&journal_path).unwrap()).unwrap();
+        let text = std::fs::read_to_string(&journal_path).unwrap();
+        let journal = journal::parse(&text).unwrap();
         let label = seen.label.clone().unwrap_or_default();
-        let (kind, visit) = match round.stop {
-            StopAt::AfterOp => ("after-op", journal.hi()),
-            StopAt::Visit { n, .. } => ("visit", n),
+        let visit = match round.stop {
+            StopAt::AfterOp => journal.hi(),
+            StopAt::Visit { n, .. } => n,
         };
-        let stop = oracle::Stop { seed: round.seed, kind, visit, label: &label };
-        seen.checked = oracle::check_tree(&b.started.fs, &journal, &stop).map(|o| o.lines(journal.proc));
+        let stop = oracle::Stop { seed: round.seed, kind: round.kind, visit, label: &label };
+        seen.checked = match oracle::check_tree(&b.started.fs, &journal, &stop) {
+            Ok((out, tree)) => {
+                seen.tree = Some(tree);
+                Ok(out.lines(journal.proc))
+            }
+            Err(e) => Err(e),
+        };
         seen.journal = Some(journal);
+        seen.journal_text = Some(text);
         seen.lines = lines.all();
         seen.b_ended = b.teardown(&clock);
     }
@@ -348,12 +391,12 @@ fn a_halt_inside_a_store_call_is_taken_over() {
     // The first renewal of the lease: the load moves the clock past
     // `renew / 2` after the fsync.
     let mut renew = Round::new(seed, tracer_ops(seed), StopAt::Visit { class: Class::RenewSwap, n: 1 });
-    renew.advance = Some((5, RENEW / 2 + POLL));
+    renew.script = vec![(5, RENEW / 2 + POLL)];
     // The first timed commit: a commit interval inside the round, and the
     // load moves the clock past it after the fsync (before the first renewal).
     let mut commit = Round::new(seed, tracer_ops(seed), StopAt::Visit { class: Class::CommitSwap, n: 1 });
     commit.commit_interval = Duration::from_secs(3);
-    commit.advance = Some((5, Duration::from_secs(4)));
+    commit.script = vec![(5, Duration::from_secs(4))];
     // The first pack write: a file larger than one pack.
     let f = "d1/f2".to_string();
     let big = vec![
@@ -405,11 +448,75 @@ fn a_halted_host_settles_the_clock_and_ends() {
         let _dog = watchdog("a_halted_host_settles_the_clock_and_ends", WATCHDOG);
         let seed = SEED + 0x100 + i;
         let mut round = Round::new(seed, tracer_ops(seed), StopAt::Visit { class: Class::RenewSwap, n: 1 });
-        round.advance = Some((5, RENEW / 2 + POLL));
+        round.script = vec![(5, RENEW / 2 + POLL)];
         let seen = run_round(&round);
         fds.push(open_fds());
         eprintln!("rounds: round {} stop {:?}; real time {:?}; open fds {}", i + 1, seen.label, seen.real, fds[i as usize]);
         seen.assert_taken_over();
     }
     assert!(fds[ROUNDS as usize - 1] <= fds[1], "open file descriptors grew over the rounds: {fds:?}");
+}
+
+/// The text of a panic payload.
+fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
+    e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "a panic with no text".into())
+}
+
+/// `f`, with a panic as its text.
+fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|e| panic_text(&*e))
+}
+
+/// The failure line of the round of `plan`: the seed, the stop, the label
+/// and the command that runs the round again. A line of the oracle has them.
+fn failure(plan: &RoundPlan, label: Option<&str>, why: String) -> String {
+    if why.contains("run it again:") {
+        return why;
+    }
+    format!(
+        "crash round FAIL seed={:016x} stop={} visit={} label={}: {why}; run it again: {}={:016x} cargo test -p slicefs-cli --test crash_inproc -- --exact one_seed --nocapture",
+        plan.seed,
+        plan.stop.name(),
+        plan.stop.count(),
+        label.unwrap_or("-"),
+        seeds::SEED_VAR,
+        plan.seed
+    )
+}
+
+/// Run and check the round of `seed` (D-02, D-06). `Err` is its failure line.
+fn seeded(seed: u64) -> Result<Seen, String> {
+    let plan = seeds::plan(seed);
+    let name = format!("seed {seed:016x}");
+    eprintln!(
+        "{name}: {} ops; clock script {:?}; stop {:?}; sure {:?}",
+        plan.ops.len(),
+        plan.script.iter().map(|(k, d)| (k, d.as_secs_f64())).collect::<Vec<_>>(),
+        plan.stop,
+        plan.sure
+    );
+    // A watchdog for each round: a round that hangs fails the test.
+    let _dog = watchdog("crash round", WATCHDOG);
+    let seen = caught(|| run_round(&Round::of(&plan))).map_err(|e| failure(&plan, None, e))?;
+    seen.print(&name);
+    let Some(label) = seen.label.as_deref() else {
+        let why = format!("stop target not reached: class {} n {}; visits per label {:?}", plan.stop.name(), plan.stop.count(), seen.per_label);
+        return Err(failure(&plan, None, why));
+    };
+    caught(|| seen.assert_taken_over()).map_err(|e| failure(&plan, Some(label), e))?;
+    Ok(seen)
+}
+
+/// The seed of `one_seed` when `SLICEFS_CRASH_SEED` is not set: a stop at
+/// a commit swap.
+const ONE_SEED: u64 = 0x4602_0000_0000_0002;
+
+/// One seeded round: the seed of `SLICEFS_CRASH_SEED`, or `ONE_SEED`. A
+/// failed round prints the command that runs it again (D-06).
+#[test]
+fn one_seed() {
+    let seed = seeds::seed_from_env().unwrap_or(ONE_SEED);
+    if let Err(line) = seeded(seed) {
+        panic!("{line}");
+    }
 }
