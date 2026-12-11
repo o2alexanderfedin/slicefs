@@ -4,6 +4,11 @@
 //! sees each round; on the old wiring it saw none, because both paths called
 //! the engine round themselves.
 //!
+//! With `NoCollector` (D-07, D-23) a mount runs for several intervals and
+//! deletes no pack, and `slicefs gc` ends after one idle round but still runs
+//! the expiry pass. A positive control on the same setup shows that the
+//! default collector frees packs there (D-10).
+//!
 //! Each test builds its `App` on a `ManualClock`, makes every store through that
 //! `App`, and moves time with `drive` or `advance`. No test sleeps in real time;
 //! each one has a real-time watchdog that fails it and does not let it hang.
@@ -15,7 +20,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use slicefs_cli::collector::{CollectStep, Collector, EngineCollector};
+use metadata::names::Fresh;
+use slicefs_cli::collector::{CollectStep, Collector, EngineCollector, NoCollector};
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::gc::{gc_report, GcOptions};
 use slicefs_cli::handlers as h;
@@ -47,7 +53,10 @@ fn manual_builder(clock: &Arc<ManualClock>) -> slicefs::AppBuilder {
     common::builder(slicefs::Config::default()).tuning(short()).clock(Arc::clone(clock) as Arc<dyn Clock>)
 }
 
-/// A collector that counts its rounds and gives each one to `inner`.
+/// A collector that gives each round to `inner` and counts the round when it
+/// ends. A round can sleep on the clock, and `advance_until` can return while
+/// it sleeps; a count at the end lets a test wait for the end of the round, so
+/// no round is in flight when the test goes on.
 struct Counting {
     inner: Arc<dyn Collector>,
     calls: Arc<AtomicUsize>,
@@ -55,17 +64,16 @@ struct Counting {
 
 impl Collector for Counting {
     fn collect(&self, step: &CollectStep<'_>, opts: &CollectOptions) -> storage_engine::Result<Collected> {
+        let out = self.inner.collect(step, opts);
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.collect(step, opts)
+        out
     }
 }
 
 /// An `App` on `clock` whose collector is a `Counting` around the engine round,
 /// and the counter of that collector.
 fn counting_app(clock: &Arc<ManualClock>) -> (slicefs::App, Arc<AtomicUsize>) {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let app = manual_builder(clock).collector(Arc::new(Counting { inner: Arc::new(EngineCollector), calls: Arc::clone(&calls) })).build().unwrap();
-    (app, calls)
+    app_around(clock, Arc::new(EngineCollector))
 }
 
 /// The lines that the lease and the collector printed.
@@ -107,8 +115,48 @@ fn write_big(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
     assert!(matches!(h::handle_release(fs, ino, fh), h::EmptyResult::Ok), "release {name}");
 }
 
+fn read_big(fs: &SliceFsFilesystem, name: &str) -> Vec<u8> {
+    let ino = match h::handle_lookup(fs, 1, name) {
+        h::EntryResult::Ok(ino, _) => ino,
+        _ => panic!("lookup {name}"),
+    };
+    let mut out = Vec::new();
+    loop {
+        match h::handle_read(fs, ino, out.len() as u64, MIB as u32) {
+            h::DataResult::Ok(block) if block.is_empty() => return out,
+            h::DataResult::Ok(block) => out.extend_from_slice(&block),
+            h::DataResult::Error(e) => panic!("read {name}: errno {e}"),
+        }
+    }
+}
+
 fn unlink(fs: &SliceFsFilesystem, name: &str) {
     assert!(matches!(h::handle_unlink(fs, 1, name), h::EmptyResult::Ok), "unlink {name}");
+}
+
+/// The names of the pack files of `store`. Call it only while no collector
+/// round runs.
+fn packs(store: &Path) -> Vec<String> {
+    common::pack_state(store).into_iter().map(|(name, _)| name).collect()
+}
+
+/// The packs of `before` that are not in `after`.
+fn gone(before: &[String], after: &[String]) -> Vec<String> {
+    before.iter().filter(|p| !after.contains(p)).cloned().collect()
+}
+
+/// An `App` on `clock` whose collector is a `Counting` around `inner`, and the
+/// counter of that collector.
+fn app_around(clock: &Arc<ManualClock>, inner: Arc<dyn Collector>) -> (slicefs::App, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = manual_builder(clock).collector(Arc::new(Counting { inner, calls: Arc::clone(&calls) })).build().unwrap();
+    (app, calls)
+}
+
+/// The arguments of a mount whose collector thread runs every 2 s and prints
+/// to `lines`.
+fn every_2s(lines: &Lines) -> StartArgs {
+    StartArgs { gc_interval_secs: 2, lease: lines.setup(), ..StartArgs::default() }
 }
 
 /// A clean unmount: the final commit, then stop.
@@ -186,4 +234,90 @@ fn the_mount_thread_uses_the_collector_of_the_app() {
     clock.advance_until(Duration::from_millis(100), Duration::from_secs(10), freed);
     unmount(started);
     assert!(lines.all().iter().all(|l| !l.contains("this round failed")), "{:?}", lines.all());
+}
+
+/// The positive control of the `NoCollector` mount test (D-10): on the same
+/// store and the same clock steps, the default collector of the mount frees
+/// the garbage pack.
+#[test]
+fn a_mount_with_the_default_collector_frees_packs() {
+    let _dog = common::watchdog("a_mount_with_the_default_collector_frees_packs", LIMIT);
+    let clock = ManualClock::new();
+    let (app, calls) = app_around(&clock, Arc::new(EngineCollector));
+    let dir = TempDir::new().unwrap();
+    let store = with_garbage_on(&app, dir.path());
+    let before = packs(&store);
+    let calls_before = calls.load(Ordering::SeqCst);
+
+    let lines = Lines::default();
+    let started = start(&app, &store, &every_2s(&lines), None).unwrap_or_else(|e| panic!("start: {e}"));
+    let freed = || lines.all().iter().any(|l| l.starts_with("gc: freed ") && !l.starts_with("gc: freed 0 packs"));
+    clock.advance_until(Duration::from_millis(100), Duration::from_secs(30), freed);
+    // The round is done and the clock stands still: no collector deletes now.
+    let after = packs(&store);
+    unmount(started);
+    assert!(calls.load(Ordering::SeqCst) > calls_before, "the thread asked the collector");
+    assert!(after.len() < before.len(), "the default collector frees packs: {} packs before, {} after\n{:?}", before.len(), after.len(), lines.all());
+    assert!(lines.all().iter().all(|l| !l.contains("this round failed")), "{:?}", lines.all());
+}
+
+/// D-07, D-10: with `NoCollector` a mount runs for several collector intervals
+/// (the thread asks the collector each time), a file written through it reads
+/// back, and no pack of the store goes. The positive control is
+/// `a_mount_with_the_default_collector_frees_packs`.
+#[test]
+fn a_mount_with_no_collector_deletes_nothing() {
+    let _dog = common::watchdog("a_mount_with_no_collector_deletes_nothing", LIMIT);
+    let clock = ManualClock::new();
+    let (app, calls) = app_around(&clock, Arc::new(NoCollector));
+    let dir = TempDir::new().unwrap();
+    let store = with_garbage_on(&app, dir.path());
+    let before = packs(&store);
+    let calls_before = calls.load(Ordering::SeqCst);
+
+    let lines = Lines::default();
+    let started = start(&app, &store, &every_2s(&lines), None).unwrap_or_else(|e| panic!("start: {e}"));
+    clock.advance_until(Duration::from_millis(100), Duration::from_secs(30), || calls.load(Ordering::SeqCst) >= calls_before + 3);
+    let bytes = data(3, 2 * MIB);
+    write_big(&started.fs, "new.bin", &bytes);
+    started.fs.meta().commit().unwrap();
+    let read = read_big(&started.fs, "new.bin");
+    // The asserts come after the unmount: a failed assert must not leave a
+    // mount up. The write adds packs, so the check is by name, not by count.
+    unmount(started);
+    assert!(read == bytes, "the file reads back through the mount");
+    let after = packs(&store);
+    assert!(gone(&before, &after).is_empty(), "no pack goes: {:?}\n{:?}", gone(&before, &after), lines.all());
+    assert!(after.len() >= before.len(), "the pack count is not lower: {} packs before, {} after", before.len(), after.len());
+    assert!(lines.all().iter().all(|l| !l.contains("this round failed")), "{:?}", lines.all());
+}
+
+/// D-07, D-23: `slicefs gc` with `NoCollector` ends after one idle round
+/// (`gc: freed 0 packs`) and deletes no pack, but its expiry pass still
+/// removes an ended pin.
+#[test]
+fn gc_with_no_collector_ends_after_one_idle_round_and_still_ends_a_pin() {
+    let _dog = common::watchdog("gc_with_no_collector_ends_after_one_idle_round_and_still_ends_a_pin", LIMIT);
+    let clock = ManualClock::new();
+    let (app, calls) = app_around(&clock, Arc::new(NoCollector));
+    let dir = TempDir::new().unwrap();
+    let store = with_garbage_on(&app, dir.path());
+    {
+        let map = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap();
+        let host_ref = map.resolve(&common::branch(), |_| true).unwrap();
+        // An end time of 10 s after the epoch: the pin has ended.
+        map.pin(host_ref.commit_key(), &host_ref, Some("ended"), Some(10), Fresh { ms: 1_000, rand: [1; 10] }).unwrap();
+    }
+    let before = packs(&store);
+    let calls_before = calls.load(Ordering::SeqCst);
+
+    let report = clock.drive(STEP, LIMIT, || gc_report(&app, &store, &GcOptions::default())).unwrap_or_else(|e| panic!("gc: {e}"));
+    assert!(report.lines().any(|l| l == "expiry: removed 1 ended ref(s)"), "the expiry pass runs:\n{report}");
+    let rounds: Vec<&str> = report.lines().filter(|l| l.starts_with("gc: freed ")).collect();
+    assert_eq!(rounds.len(), 1, "one idle round:\n{report}");
+    assert!(rounds[0].starts_with("gc: freed 0 packs"), "the round frees nothing:\n{report}");
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before + 1, "gc asked the collector once");
+    let after = packs(&store);
+    assert!(gone(&before, &after).is_empty(), "no pack goes: {:?}\n{report}", gone(&before, &after));
+    assert_eq!(after.len(), before.len(), "the pack count is unchanged:\n{report}");
 }
