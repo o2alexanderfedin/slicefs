@@ -86,31 +86,30 @@ and until when.
 
 - The engine: the expiry of a lease; the wait of a takeover (`renew`,
   `poll`, `expire`); the steps 1, 2 and 7 of the collector, its grace and
-  its tombstone grace; what one collector process saw of the holds
+  its tombstone grace; the holds that one collector process saw
   (`HoldWatch`); the wait for a free upload slot (`Tuning::slot_wait`); the
   retries of a call that changed nothing; the renewals of `keep_alive`.
 - A mount: the deadline of a request, the retry park, the no-progress watch
   of the pool and of the drain, the commit timer, and the unmount watcher of
   FUSE-T. See [request-handling.md](request-handling.md).
+- The threads of a mount: the period of the `lease-renew` threads, of the
+  `collector` thread and of the `follow` thread. Each thread waits on a
+  `StopSignal` of the clock of its store.
+- The file system: the passes of the flusher, the throttle wait of a writer
+  that is over the dirty budget, and the slices of the wait for a step of a
+  file (`CellGuard::wait_step`).
 - The S3 store waits between two tries of a call on a tokio timer, not on
-  the `Clock`. `S3Store::connect_with_timer` gives it a runtime of its own,
-  for a test with paused tokio time.
+  the `Clock`. `S3Store::connect_with_timer` gives the store a runtime of
+  its own, for a test with paused tokio time.
 
 ## What does not read the clock
 
-- In a mount, the period of the `lease-renew` thread, of the `collector`
-  thread and of the `follow` thread: each one waits on a `StopSignal` of the
-  system clock. The calls that these threads make to the engine read the
-  clock of the store.
 - The wall time: file times, the time in a commit object, the end time of a
   ref and of a temporary branch, the UUIDv7 IDs of refs and of `ctl/`
   requests.
-- The throttle wait of a writer over the dirty budget (200 ms) and the
-  passes of the flusher.
-- The slices of the wait for a step of a file (15 s each,
-  `CellGuard::wait_step`). The wait reads the request deadline on the clock,
-  but each slice blocks in real time.
 - The timer of the `periodic` write log (5 s).
-- The polls of the `ctl/` spool (200 ms) and the short retry of a lock file
-  (250 ms).
+- The `ctl/` server, the polls of the `ctl/` spool (200 ms), and the short
+  retry of a lock file (250 ms).
 - The command `slicefs unmount`, which runs in its own process.
+
+CI checks these lists with `scripts/time-inventory.sh`.
