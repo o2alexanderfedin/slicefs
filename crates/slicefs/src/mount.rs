@@ -2181,6 +2181,7 @@ mod tests {
             let _ = done_tx.send(());
         });
         manual.advance_until(Duration::from_secs(1), Duration::from_secs(60), || manual.next_deadline().is_none());
+        // real time: fixed wait (watchdog): the real-time bound of a stop that hangs
         done_rx.recv_timeout(Duration::from_secs(60)).expect("the stop ends after the threads of the mount");
     }
 

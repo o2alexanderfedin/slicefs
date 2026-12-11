@@ -63,6 +63,7 @@ fn fresh_fs() -> (SliceFsFilesystem, TempDir, Arc<ManualClock>) {
 fn watchdog(limit: Duration) -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
+        // real time: fixed wait (watchdog): the real-time bound of a test that hangs
         if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
             eprintln!("FLUSHER watchdog: no finish after {} s", limit.as_secs());
             std::process::abort();
