@@ -322,12 +322,10 @@ fn a_pass_ends_when_no_step_frees() {
     fs.test_set_dirty_expire(HOUR_MS);
     manual.advance(Duration::from_millis(1_000));
     fs.test_drop_every(1);
-    let st = std::thread::scope(|s| {
-        let (tx, rx) = mpsc::channel();
-        let fs_ref = &fs;
-        s.spawn(move || tx.send(flusher::flush_pass(fs_ref)).unwrap());
-        rx.recv_timeout(WAIT).expect("the pass returns")
-    });
+    // The pass runs to its end on the test thread. Its time is real CPU and
+    // I/O time, so it has no time limit (#481); the watchdog stops a pass
+    // that does not end. The step count shows that the pass did not loop.
+    let st = flusher::flush_pass(&fs);
     assert_eq!(st.published, 0, "no step published: {st:?}");
     assert!(st.drops >= 1, "the dropped steps were counted: {st:?}");
     assert!(st.steps <= 2, "at most one try per dirty cell: {st:?}");
