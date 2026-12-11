@@ -26,6 +26,7 @@ use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
 use crate::lock_stats::Site;
+use storage_engine::{Clock, SliceScope, SystemClock};
 
 #[cfg(not(loom))]
 pub use parking_lot::WaitTimeoutResult;
@@ -719,23 +720,27 @@ impl SyncWait {
     }
 
     /// Wait until the sync has ended, at most `limit` of `clock`. True if it
-    /// ended.
-    pub fn wait_on(&self, _clock: &dyn storage_engine::Clock, limit: Duration) -> bool {
-        self.wait_timeout(limit)
-    }
-
-    /// Wait until the sync has ended, at most `limit`. True if it ended.
-    pub fn wait_timeout(&self, limit: Duration) -> bool {
-        let until = std::time::Instant::now() + limit;
+    /// ended. On a clock that a test moves, the wait reads the clock again
+    /// after each slice (see [`SliceScope`]).
+    pub fn wait_on(&self, clock: &dyn Clock, limit: Duration) -> bool {
+        // The whole wait in one scope.
+        let scope = SliceScope::new(clock);
+        let until = clock.now().saturating_add(limit);
         let mut d = self.0 .0.lock();
         while !*d {
-            let left = until.saturating_duration_since(std::time::Instant::now());
+            let left = until.saturating_sub(clock.now());
             if left.is_zero() {
                 return false;
             }
-            self.0 .1.wait_for(&mut d, left);
+            self.0 .1.wait_for(&mut d, scope.slice(left));
         }
         true
+    }
+
+    /// Wait until the sync has ended, at most `limit` of the system clock.
+    /// True if it ended.
+    pub fn wait_timeout(&self, limit: Duration) -> bool {
+        self.wait_on(&SystemClock::default(), limit)
     }
 }
 
