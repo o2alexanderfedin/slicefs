@@ -55,18 +55,20 @@ pub trait Hashers {
 }
 
 /// The accessor of the GC policy of an [`App`] (see [`AppBuilder::collector`]).
-/// Plan 47-04 adds it to the bounds of [`MountServices`].
+/// It is one of the bounds of [`MountServices`]: the collector thread of a
+/// mount runs its rounds through it.
 pub trait CollectorService {
     fn collector(&self) -> Arc<dyn Collector>;
 }
 
-/// The services of a mount: the three small traits, and a cheap clone that
+/// The services of a mount: the four small traits ([`StoreOpener`],
+/// [`HostPlaces`], [`Hashers`], [`CollectorService`]), and a cheap clone that
 /// the threads of the mount keep (the request thread, the collector check, the
 /// follower). It is only a name for these bounds: each type that has them has
 /// it.
-pub trait MountServices: StoreOpener + HostPlaces + Hashers + Clone + Send + Sync + 'static {}
+pub trait MountServices: StoreOpener + HostPlaces + Hashers + CollectorService + Clone + Send + Sync + 'static {}
 
-impl<T: StoreOpener + HostPlaces + Hashers + Clone + Send + Sync + 'static> MountServices for T {}
+impl<T: StoreOpener + HostPlaces + Hashers + CollectorService + Clone + Send + Sync + 'static> MountServices for T {}
 
 /// Owns the shared services. Cheap to clone (one `Arc`).
 #[derive(Clone)]

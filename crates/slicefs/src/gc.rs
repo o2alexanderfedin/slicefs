@@ -19,10 +19,12 @@
 //!    whose `expires` time has passed (by name; the engine leaves a
 //!    tombstone). End the lease of each branch whose writer is dead on this
 //!    machine, so that a round does not wait for it.
-//! 3. Run collector rounds until one does nothing, and then for `--for`
-//!    seconds more. `--grace` is the time between condemn and doom (default
-//!    0). `--name-grace` is the time that a deleted name stays taken (default
-//!    24 h). A round says one line ([`crate::collector::round_line`]).
+//! 3. Run rounds of the collector of `App` ([`crate::CollectorService`],
+//!    [`crate::collector::run_rounds`]) until one does nothing, and then for
+//!    `--for` seconds more. With [`crate::collector::NoCollector`] the command
+//!    ends after its first idle round; steps 2 and 4 still run. `--grace` is
+//!    the time between condemn and doom (default 0). `--name-grace` is the
+//!    time that a deleted name stays taken (default 24 h). A round says one line ([`crate::collector::round_line`]).
 //! 4. Print the disk usage of the store before and after.
 //!
 //! Exit status 1 when a round shows a pack that does not read (`damaged`) or a
@@ -33,7 +35,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use metadata::names::RefKind;
-use crate::{Hashers, HostPlaces, OpenMode, StoreOpener};
+use crate::{CollectorService, Hashers, HostPlaces, OpenMode, StoreOpener};
 
 /// The options of `slicefs gc`.
 #[derive(Debug, Clone)]
@@ -118,7 +120,7 @@ pub fn usage_line(before: StoreSize, after: StoreSize) -> String {
 /// - The store is missing, or its header refuses a write.
 /// - A reader of this machine that holds the store lock runs on the store.
 /// - A round fails, or shows a damaged pack or a missing live object.
-pub fn run_gc(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, opts: &GcOptions) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_gc(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService), store_path: &Path, opts: &GcOptions) -> Result<(), Box<dyn std::error::Error>> {
     gc_with(app, store_path, opts, &mut |line| println!("{line}"))
 }
 
@@ -127,13 +129,13 @@ pub fn run_gc(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path
 /// # Errors
 ///
 /// See [`run_gc`].
-pub fn gc_report(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, opts: &GcOptions) -> Result<String, Box<dyn std::error::Error>> {
+pub fn gc_report(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService), store_path: &Path, opts: &GcOptions) -> Result<String, Box<dyn std::error::Error>> {
     let mut lines = Vec::new();
     gc_with(app, store_path, opts, &mut |line| lines.push(line.to_owned()))?;
     Ok(lines.join("\n"))
 }
 
-fn gc_with(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, opts: &GcOptions, say: &mut dyn FnMut(&str)) -> Result<(), Box<dyn std::error::Error>> {
+fn gc_with(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService), store_path: &Path, opts: &GcOptions, say: &mut dyn FnMut(&str)) -> Result<(), Box<dyn std::error::Error>> {
     // An existing store only, then the store header, before anything writes.
     crate::content::require_store(app, store_path)?;
     crate::header::check(app, store_path, crate::header::Want::Write)?;
@@ -163,7 +165,7 @@ fn gc_with(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, o
     say(&expiry);
 
     let store = crate::open::collector_store(app, store_path)?;
-    let total = crate::collector::run_rounds(&store, &opts.collect_options(), opts.stay, say).map_err(|e| format!("gc: {e}"))?;
+    let total = crate::collector::run_rounds(&*app.collector(), &store, &opts.collect_options(), opts.stay, say).map_err(|e| format!("gc: {e}"))?;
     say(&usage_line(before, store_usage(app, store_path)?));
     if total.damaged > 0 || total.missing > 0 {
         return Err(format!("gc: {} packs do not read and {} live objects have no pack: run slicefs scrub", total.damaged, total.missing).into());
