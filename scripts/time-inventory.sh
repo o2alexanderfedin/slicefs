@@ -43,6 +43,19 @@
 #
 # Classes of prod hits (from the RULES table below; the first rule that
 # matches the file, the enclosing fn and the text of a hit wins):
+#   clock          a timed condvar wait whose time the injected clock gives on
+#                  the same line (the .slice( call of a SliceScope); a time
+#                  from an earlier line does not count
+#   clock-impl     the clock types themselves: SystemClock of store.rs and the
+#                  real-time caps and waits inside ManualClock
+#   primitive      a pass-through timed wait (the lock-ranked condvar wrapper
+#                  of sync.rs); its callers are scanned
+#   wall           a wall-clock read for a timestamp (file times, root times,
+#                  request ids, log lines), not a wait
+#   other-process  a wait on another process or its lock (flock retries, the
+#                  ctl client poll, the waits of unmount)
+#   lock-stats     the lock-stats recorder of sync.rs (feature lock-stats): a
+#                  real-time measure of lock waits
 #   unclassified   no rule matches
 #
 # Output records, separated by a tab, in this order:
@@ -91,7 +104,28 @@ DEFERRED_END
 # The file and fn EREs match the whole name; * matches any fn or any text.
 # The text ERE matches a part of the source line. The first rule that matches
 # wins, so a rule for some lines of a fn comes before the rule for that fn.
-RULES=
+# Each rule names a file, a fn and a text, except the clock rule, which
+# matches the shape of the wait line: a new wait or time read in a file with
+# rules must come out unclassified.
+read -r -d '' RULES <<'RULES_END'
+crates/slicefs/src/.*|crates/storage-engine/src/.*|crates/chunk-store/src/sync[.]rs@*@[.]wait_(timeout|for)[(].*[.]slice[(]@clock@the clock gives the time of the wait on its line, so a test that moves the clock wakes it
+crates/storage-engine/src/store[.]rs@default@SystemClock[(]Instant::now[(][)][)]@clock-impl@SystemClock: the start of the system clock
+crates/storage-engine/src/store[.]rs@now@self[.]0[.]elapsed[(][)]@clock-impl@SystemClock: the time of the system clock
+crates/storage-engine/src/store[.]rs@sleep@std::thread::sleep[(]d[)]@clock-impl@SystemClock: the sleep of the system clock
+crates/storage-engine/src/manual_clock[.]rs@settle|sleep@Instant::now[(]|[.]elapsed[(][)]|[.]wait_timeout[(]@clock-impl@ManualClock: the real-time cap of advance and sleep (a hang guard) and its internal condvar waits
+crates/chunk-store/src/sync[.]rs@wait_for@self[.]0[.]wait_for[(]&mut guard[.]g, timeout[)]@primitive@the lock-ranked condvar wrapper: a pass-through wait; its callers are scanned
+crates/chunk-store/src/sync[.]rs@drop|acquire|try_lock@Instant::now[(]|[.]elapsed[(][)]@lock-stats@the lock-stats recorder (feature lock-stats): a real-time measure of lock waits and holds
+crates/slicefs/src/util[.]rs@epoch|ts@SystemTime::now[(]@wall@the wall time of a log or probe line
+crates/slicefs/src/roots[.]rs@read@SystemTime::now[(]@wall@the wall time of a root, a pin or a gc age
+crates/slicefs/src/ctl[.]rs@send@SystemTime::now[(]@wall@the time part of the id of a ctl request (UUIDv7)
+crates/slicefs/src/filesystem[.]rs@now_pair|system_now@SystemTime::now[(]@wall@the wall time of a file time (mtime, ctime)
+crates/slicefs/src/fuse_callbacks[.]rs@setattr@SystemTime::now[(]@wall@a timestamp, not a wait: the wall time that a touch sets as a file time
+crates/slicefs/src/ctl[.]rs@take_lock@Instant::now[(]|thread::sleep[(]LOCK_STEP[)]@other-process@the flock retry of a ctl lock that another process holds
+crates/slicefs/src/ctl[.]rs@send@thread::sleep[(]POLL[)]@other-process@the ctl client poll of the reply file that the server process writes
+crates/slicefs/src/header[.]rs@try_store_lock@Instant::now[(]|thread::sleep[(]LOCK_POLL[)]@other-process@the flock retry of store.lock that another process holds
+crates/slicefs/src/unmount[.]rs@run_unmount@thread::sleep[(]Duration::from_secs[(]1[)][)]@other-process@the pause after the kill of the processes that hold a mount
+crates/slicefs/src/unmount[.]rs@wait_exit|wait_store_free|wait_daemon@Instant::now[(]|[.]elapsed[(][)]|thread::sleep[(]EXIT_POLL[)]@other-process@the wait for daemon processes to end and to free their locks
+RULES_END
 
 # The cases of --self-test. Each case writes fixtures into a fresh tree that
 # holds a copy of this script, runs the copy and checks the exit codes and
@@ -316,19 +350,41 @@ AWK_END
 # records and the rule records, then one line "counts <class>=<n> ...".
 read -r -d '' CLASSPROG <<'CLASS_END'
 FNR == NR {
+  if ($0 == "") next
+  n = split($0, P, "@")
+  if (n != 5) {
+    printf "time-inventory: bad rule (%d fields): %s\n", n, $0 > "/dev/stderr"
+    bad = 1
+    next
+  }
+  nr++
+  RFILE[nr] = "^(" P[1] ")$"; RFN[nr] = P[2]; RTEXT[nr] = P[3]; RCLS[nr] = P[4]; RWHY[nr] = P[5]
+  if (RFN[nr] != "*") RFN[nr] = "^(" RFN[nr] ")$"
+  RHITS[nr] = 0
   next
 }
 $1 == "raw" {
   kind = $2; loc = $3; fn = $4; text = $6
-  if (kind == "prod") cls = "unclassified"
-  else cls = kind
+  file = loc; sub(/:[0-9]+$/, "", file)
+  if (kind == "prod") {
+    cls = "unclassified"
+    for (r = 1; r <= nr; r++) {
+      if (file !~ RFILE[r]) continue
+      if (RFN[r] != "*" && fn !~ RFN[r]) continue
+      if (RTEXT[r] != "*" && text !~ RTEXT[r]) continue
+      cls = RCLS[r]; RHITS[r]++
+      break
+    }
+  } else cls = kind
   printf "hit\t%s\t%s\t%s\t%s\t%s\n", kind, loc, cls, fn, text
   CNT[kind]++
   if (kind == "prod" || kind == "test") CNT[cls]++
 }
 END {
-  printf "counts\tprod=%d\ttest=%d\tout-of-scope=%d\tbench=%d\tunclassified=%d\n",
-    CNT["prod"], CNT["test"], CNT["out-of-scope"], CNT["bench"], CNT["unclassified"]
+  for (r = 1; r <= nr; r++) printf "rule\t%s\t%d\t%s\n", RCLS[r], RHITS[r], RWHY[r]
+  printf "counts\tprod=%d\ttest=%d\tout-of-scope=%d\tbench=%d\tclock=%d\tclock-impl=%d\tprimitive=%d\twall=%d\tother-process=%d\tlock-stats=%d\tunclassified=%d\n",
+    CNT["prod"], CNT["test"], CNT["out-of-scope"], CNT["bench"], CNT["clock"], CNT["clock-impl"],
+    CNT["primitive"], CNT["wall"], CNT["other-process"], CNT["lock-stats"], CNT["unclassified"]
   if (bad) exit 1
 }
 CLASS_END
