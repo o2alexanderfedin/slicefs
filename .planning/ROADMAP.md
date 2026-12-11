@@ -386,7 +386,7 @@ Plans:
   4. The workflow makes a draft release, uploads all files, and has a publish step that can run only after every upload. A dry run stops before the draft (no release object, owner rule). The draft has all files and the release notes (the changes, the store format, the runtime needs and the benchmark results). The publish step runs for the first time in Phase 51.
   5. Every stale line of #398 is fixed, and `python3 -I scripts/docs-check.py pages` passes.
 
-**Plans**: 5 plans (pipeline part, REL-01..05; DOCF-01 and the release-notes text are planned after Phase 49)
+**Plans**: 6 plans (pipeline part, REL-01..05; DOCF-01 and the release-notes text are planned after Phase 49)
 
 Plans:
 **Wave 1**
@@ -398,6 +398,7 @@ Plans:
 
 **Wave 3** *(blocked on 50-02)*
 - [ ] 50-03-PLAN.md — macOS universal binary: native thin builds, `lipo`, `otool` checks, test on arm64 and x86_64 runners, FSKit mount smoke reported only (wave 3)
+- [ ] 50-06-PLAN.md — musl allocator: mimalloc as the global allocator of musl builds only (`cfg(target_env = "musl")` in `alloc_tune.rs`), same-session spike against glibc before any push (each phase >= 0.80, VmHWM <= 1.5x; else stop with the numbers), `EXPECT_ALLOCATOR=mimalloc` in the musl smokes, gnu and macOS unchanged, crash gate (wave 3)
 
 **Wave 4** *(blocked on Waves 2 and 3)*
 - [ ] 50-05-PLAN.md — assemble with `SHA256SUMS`, release notes, provenance attestations (full runs), `draft`/`tag`/`publish` through `publish.sh` with stub-`gh` self-test, benchmark table, pipeline docs page, dispatch dry run with no release object and no tag (wave 4)
