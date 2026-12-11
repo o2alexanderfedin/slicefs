@@ -543,6 +543,7 @@ fn slicefs(lane: &Lane, local: &Path, args: &[&str]) -> std::process::Output {
             child.kill().expect("stop the child");
             break;
         }
+        // real time: event poll: the end of the slicefs child process (no event; a real process)
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     child.wait_with_output().expect("output")
