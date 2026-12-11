@@ -9,8 +9,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use slicefs_cli::pool::{Job, Pool};
-use storage_engine::ManualClock;
+use slicefs_cli::pool::{Job, Pool, QUEUE_BYTES};
+use storage_engine::{Clock, ManualClock};
 
 /// A job parks on this until `open` (or for 10 s at most).
 #[derive(Clone, Default)]
@@ -177,16 +177,22 @@ fn submit_blocks_at_the_byte_bound() {
     assert_eq!(st.max_weight, 600);
 }
 
+/// A job heavier than the byte bound goes into an empty queue at once. The
+/// pool is on a `ManualClock` that nobody moves: a wait for space waits on
+/// that clock and never ends, so the watchdog fails the test. A submit that
+/// returns did not wait.
 #[test]
 fn an_oversize_job_passes_when_the_queue_is_empty() {
-    let pool = Pool::with_limits(1, 16, 1000, Duration::from_secs(10)).unwrap();
+    let _dog = common::watchdog("an_oversize_job_passes_when_the_queue_is_empty", Duration::from_secs(60));
+    let manual = ManualClock::new();
+    let pool = Pool::with_clock(1, manual.clone()).unwrap();
     let ran = Arc::new(Ran::default());
-    let t = Instant::now();
-    pool.submit(5000, count(&ran));
-    assert!(t.elapsed() < Duration::from_secs(1), "the submit returned at once: {:?}", t.elapsed());
+    let weight = QUEUE_BYTES + 1;
+    pool.submit(weight, count(&ran));
+    assert_eq!(manual.now(), Duration::ZERO, "the clock did not move");
     assert_eq!(wait_count(&ran, 1), 1, "the oversize job ran");
     let st = pool.drain_and_join(Duration::from_secs(5)).expect("drain");
-    assert_eq!(st.max_weight, 5000);
+    assert_eq!(st.max_weight, weight, "the job over the byte bound is the heaviest job");
 }
 
 /// The drain starts while a job is parked and 4 jobs wait in the queue (the
@@ -220,17 +226,25 @@ fn drain_runs_every_queued_job() {
     assert_eq!(ran.load(), 4, "every queued job ran");
 }
 
+/// The drain of a pool whose worker stays parked ends at its limit with
+/// `Err(1)`. The pool is on a `ManualClock`; the drain runs in `drive`, so
+/// the clock moves only while the drain waits. A drain that does not end at
+/// its limit reaches the limit of the drive (the limit and a few steps).
 #[test]
 fn drain_limit_reports_a_stuck_worker() {
-    let pool = Pool::with_limits(1, 8, LARGE, Duration::from_secs(10)).unwrap();
+    let _dog = common::watchdog("drain_limit_reports_a_stuck_worker", Duration::from_secs(60));
+    let manual = ManualClock::new();
+    let pool = Pool::with_clock(1, manual.clone()).unwrap();
     let rel = Release::default();
     started(&park(&pool, &rel));
-    let t = Instant::now();
-    let r = pool.drain_and_join(Duration::from_millis(200));
-    let took = t.elapsed();
+    let limit = Duration::from_millis(200);
+    let step = Duration::from_millis(10);
+    let begin = manual.now();
+    let r = manual.drive(step, limit + step * 4, || pool.drain_and_join(limit));
+    let used = manual.now() - begin;
     rel.open();
     assert!(matches!(r, Err(1)), "one worker is still busy: {r:?}");
-    assert!(took < Duration::from_secs(2), "the drain ended at its limit: {took:?}");
+    assert!(used >= limit, "the drain gave up after {used:?} of the clock, before its limit {limit:?}");
 }
 
 #[test]

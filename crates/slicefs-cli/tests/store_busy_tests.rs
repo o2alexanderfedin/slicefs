@@ -266,19 +266,22 @@ fn a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit() {
     let (_ino, fh) = create(&r.fs, "stuck", 0);
     let limit = Duration::from_millis(500);
     r.fs.test_set_store_busy_limit(limit);
+    // The upper bound: the limit, one more attempt that waits `STORE_WAIT` for
+    // a slot, and the steps of the clock. A write that the limit does not end
+    // reaches it, and `drive` fails the test.
+    let drive_limit = limit + STORE_WAIT * 2 + STEP * 2;
     let stop = AtomicBool::new(false);
-    let t = Instant::now();
     let failed = thread::scope(|s| {
         slow_disk(&r, s, &stop);
         // The helpers stop also when an assert below fails.
         let _end = SetOnDrop(&stop);
         // The hold ends only when this test ends it: only the limit ends the
         // write. The times are on the manual clock.
-        let failed = r.manual.drive(STEP, LIMIT, || {
+        let failed = r.manual.drive(STEP, drive_limit, || {
             for i in 0..PIECES {
                 let started = r.manual.now();
                 if let WriteResult::Error(e) = request_write(&r.fs, fh, (i * MIB) as u64, &piece(i), 0) {
-                    return Some((i, e, r.manual.now() - started));
+                    return Some((i, e, started, r.manual.now() - started));
                 }
             }
             None
@@ -288,13 +291,11 @@ fn a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit() {
         failed
     });
     assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
-    let (i, e, took) = failed.expect("every write passed with a store that stays busy: the cap was not met");
+    let (i, e, at, took) = failed.expect("every write passed with a store that stays busy: the cap was not met");
     assert_eq!(e, libc::EIO, "write {i}: the errno at the limit");
     assert!(took >= limit, "write {i} gave up after {took:?} of the clock, before the limit {limit:?}");
-    // The held sync never ends: only the limit can end the write, so a wide bound is enough.
-    assert!(took < limit + Duration::from_secs(10), "write {i} took {took:?} of the clock: the limit does not bound it");
     assert!(r.fs.store_busy_retries() >= 1, "the write did not try again before the limit");
-    eprintln!("limit test: write {i} gave up after {took:?} of the clock, total {:?} of real time", t.elapsed());
+    eprintln!("limit test: write {i} started at {at:?} and gave up after {took:?} of the clock (drive limit {drive_limit:?})");
 }
 
 /// Fill the open pack with small objects while the uploads of two packs wait:
