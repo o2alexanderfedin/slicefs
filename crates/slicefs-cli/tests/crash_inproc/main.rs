@@ -380,3 +380,33 @@ fn a_halt_inside_a_store_call_is_taken_over() {
         }
     }
 }
+
+/// The count of the open file descriptors of this process.
+fn open_fds() -> usize {
+    std::fs::read_dir("/dev/fd").map_or(0, Iterator::count)
+}
+
+/// The rounds of `a_halted_host_settles_the_clock_and_ends`.
+const ROUNDS: u64 = 20;
+
+/// Rounds with a halt on the renew thread end with no thread and no open
+/// file left (D-03, T-46-31): after each teardown each stop helper ended and
+/// nothing waits on the clock of the round, and the count of open file
+/// descriptors after the last round is at most the count after round 2. No
+/// wall-clock value is asserted (D-08); the real time is printed.
+#[test]
+fn a_halted_host_settles_the_clock_and_ends() {
+    let mut fds = Vec::new();
+    for i in 0..ROUNDS {
+        // A watchdog for each round: a round that hangs fails the test.
+        let _dog = watchdog("a_halted_host_settles_the_clock_and_ends", WATCHDOG);
+        let seed = SEED + 0x100 + i;
+        let mut round = Round::new(seed, tracer_ops(seed), StopAt::Visit { class: Class::RenewSwap, n: 1 });
+        round.advance = Some((5, RENEW / 2 + POLL));
+        let seen = run_round(&round);
+        fds.push(open_fds());
+        eprintln!("rounds: round {} stop {:?}; real time {:?}; open fds {}", i + 1, seen.label, seen.real, fds[i as usize]);
+        seen.assert_taken_over();
+    }
+    assert!(fds[ROUNDS as usize - 1] <= fds[1], "open file descriptors grew over the rounds: {fds:?}");
+}
