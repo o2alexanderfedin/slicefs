@@ -4,7 +4,14 @@
 //! of host A that change the shared store (`SharedPacks::write`,
 //! `write_shared`, `remove`; `Values::swap`, `remove`, `remove_if`). Reads and
 //! lists do not count: a background reader would make the count change from
-//! run to run.
+//! run to run. The label of a call is `<thread name>:<call>:<Space>` (`Pack`
+//! for a pack call); the hook counts the calls of each label.
+//!
+//! The stop fires in one of two ways (`StopAt`). After an op: the load calls
+//! `fire` (D-02, plan 46-01). At a visit: the n-th call of a class
+//! (`Class`) fires the stop, and that call halts before it reaches the store
+//! (D-02, D-03). The thread name tells a renewal of the lease from a commit:
+//! both swap `Space::Branch`.
 //!
 //! After the stop fired, each call of host A halts, reads too. The halt is a
 //! loop of sleeps of `poll` on the shared `ManualClock`, so the clock sees a
@@ -14,6 +21,7 @@
 //! close), as a crashed process. At the release, each halted call and each
 //! later call fails at once with an I/O error.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -24,13 +32,68 @@ use slicefs::{Backend, DirBackend, Location, Parts};
 use storage::{ErrorKind, Listed, PackName, SharedPacks, Space, StoreError, Values, Version};
 use storage_engine::{Clock, ManualClock};
 
+/// The name of the renew thread of a writer lease (`slicefs::lease`).
+pub const RENEW_THREAD: &str = "lease-renew";
+/// The name of the commit timer thread (`slicefs::commit_timer`).
+pub const COMMIT_THREAD: &str = "slicefs-commit";
+
+/// A class of the calls that change the store (D-02).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// Each call that changes the store.
+    Any,
+    /// A pack write (`write`, `write_shared`), on any thread.
+    PackWrite,
+    /// A swap of `Space::Branch` on the commit timer thread.
+    CommitSwap,
+    /// A swap of `Space::Branch` on the renew thread.
+    RenewSwap,
+}
+
+impl Class {
+    /// True when the call `call` on `space` of the thread `thread` is of this class.
+    pub fn holds(self, thread: &str, call: &str, space: Option<Space>) -> bool {
+        let branch_swap = call == "values.swap" && space == Some(Space::Branch);
+        match self {
+            Class::Any => true,
+            Class::PackWrite => matches!(call, "packs.write" | "packs.write_shared"),
+            Class::CommitSwap => branch_swap && thread == COMMIT_THREAD,
+            Class::RenewSwap => branch_swap && thread == RENEW_THREAD,
+        }
+    }
+}
+
+/// Where the stop of a round fires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopAt {
+    /// The load calls `HostFault::fire` after its last op.
+    AfterOp,
+    /// The n-th (from 1) call of `class` fires the stop and halts.
+    Visit { class: Class, n: u64 },
+}
+
+/// The label of a call: `<thread name>:<call>:<Space>`, `Pack` for a pack.
+fn label_of(thread: &str, call: &str, space: Option<Space>) -> String {
+    let place = space.map_or_else(|| "Pack".to_string(), |s| format!("{s:?}"));
+    format!("{thread}:{call}:{place}")
+}
+
 /// The fault state of one host. All the stores that the host opens share it.
 pub struct HostFault {
     clock: Arc<ManualClock>,
     /// The length of one clock sleep of a halted thread.
     poll: Duration,
+    /// Where the stop fires.
+    stop: StopAt,
+    /// The count of the calls of the class of a `StopAt::Visit` stop.
+    hits: AtomicU64,
     /// The count of the calls that change the store, before the stop.
     visits: AtomicU64,
+    /// The count of the calls that change the store of each label, before
+    /// the stop.
+    per_label: Mutex<BTreeMap<String, u64>>,
+    /// The names of the threads that called the store (all calls).
+    threads: Mutex<BTreeSet<String>>,
     /// The label of the stop, once it fired.
     fired: OnceLock<String>,
     /// The count of the threads that are halted now.
@@ -43,11 +106,21 @@ pub struct HostFault {
 }
 
 impl HostFault {
+    /// A fault with the after-op stop.
     pub fn new(clock: Arc<ManualClock>, poll: Duration) -> Arc<HostFault> {
+        Self::with_stop(clock, poll, StopAt::AfterOp)
+    }
+
+    /// A fault whose stop fires at `stop`.
+    pub fn with_stop(clock: Arc<ManualClock>, poll: Duration, stop: StopAt) -> Arc<HostFault> {
         Arc::new(HostFault {
             clock,
             poll,
+            stop,
+            hits: AtomicU64::new(0),
             visits: AtomicU64::new(0),
+            per_label: Mutex::new(BTreeMap::new()),
+            threads: Mutex::new(BTreeSet::new()),
             fired: OnceLock::new(),
             parked: AtomicUsize::new(0),
             halted: Mutex::new(Vec::new()),
@@ -65,9 +138,24 @@ impl HostFault {
         self.fired.get().map(String::as_str)
     }
 
+    /// Where the stop fires.
+    pub fn stop_at(&self) -> StopAt {
+        self.stop
+    }
+
     /// The count of the calls that changed the store before the stop.
     pub fn visits(&self) -> u64 {
         self.visits.load(Ordering::SeqCst)
+    }
+
+    /// The count of the calls that changed the store before the stop, by label.
+    pub fn per_label(&self) -> BTreeMap<String, u64> {
+        self.per_label.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The names of the threads that called the store.
+    pub fn threads(&self) -> BTreeSet<String> {
+        self.threads.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The count of the threads that are halted now.
@@ -90,30 +178,53 @@ impl HostFault {
         self.released.load(Ordering::SeqCst)
     }
 
-    /// Before a call that changes the store.
+    /// Halt the calling thread at `label` until the release: a loop of clock
+    /// sleeps. The load thread calls it at an op boundary after the stop fired.
+    pub fn halt(&self, label: &str) {
+        if self.is_released() {
+            return;
+        }
+        self.halted.lock().unwrap_or_else(PoisonError::into_inner).push(label.to_string());
+        self.parked.fetch_add(1, Ordering::SeqCst);
+        while !self.is_released() {
+            self.clock.sleep(self.poll);
+        }
+        self.parked.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Before a call that changes the store: count it, and fire the stop at
+    /// the n-th call of the class of a `StopAt::Visit` stop.
     fn before_change(&self, call: &'static str, space: Option<Space>) -> storage::Result<()> {
         if self.fired.get().is_none() {
+            let me = std::thread::current();
+            let thread = me.name().unwrap_or("unnamed");
+            let label = label_of(thread, call, space);
             self.visits.fetch_add(1, Ordering::SeqCst);
+            *self.per_label.lock().unwrap_or_else(PoisonError::into_inner).entry(label.clone()).or_default() += 1;
+            if let StopAt::Visit { class, n } = self.stop
+                && class.holds(thread, call, space)
+                && self.hits.fetch_add(1, Ordering::SeqCst) + 1 == n
+            {
+                let _ = self.fired.set(label);
+            }
         }
         self.before_any(call, space)
     }
 
     /// Before each call: a stopped host halts here, before the inner object.
     fn before_any(&self, call: &'static str, space: Option<Space>) -> storage::Result<()> {
+        let me = std::thread::current();
+        let thread = me.name().unwrap_or("unnamed");
+        {
+            let mut seen = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
+            if !seen.contains(thread) {
+                seen.insert(thread.to_string());
+            }
+        }
         if self.fired.get().is_none() {
             return Ok(());
         }
-        if !self.is_released() {
-            let me = std::thread::current();
-            let place = space.map_or_else(|| "Pack".to_string(), |s| format!("{s:?}"));
-            let label = format!("{}:{call}:{place}", me.name().unwrap_or("unnamed"));
-            self.halted.lock().unwrap_or_else(PoisonError::into_inner).push(label);
-            self.parked.fetch_add(1, Ordering::SeqCst);
-            while !self.is_released() {
-                self.clock.sleep(self.poll);
-            }
-            self.parked.fetch_sub(1, Ordering::SeqCst);
-        }
+        self.halt(&label_of(thread, call, space));
         Err(StoreError::with(ErrorKind::Io, call, "host crashed"))
     }
 }
