@@ -31,7 +31,8 @@ mod seeds;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -518,5 +519,127 @@ fn one_seed() {
     let seed = seeds::seed_from_env().unwrap_or(ONE_SEED);
     if let Err(line) = seeded(seed) {
         panic!("{line}");
+    }
+}
+
+/// The most rounds that `crash_rounds` runs at a time.
+const WORKERS: usize = 4;
+
+/// A stop label with no op or call number at its end, for the counts of a run.
+fn label_kind(label: &str) -> String {
+    label.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches(':').to_string()
+}
+
+/// `SLICEFS_CRASH_SEEDS` rounds (6 when it is not set), at most `WORKERS`
+/// at a time, each on its own `ManualClock` and its own temp folders (D-07).
+/// Each failed round gives its failure line, and the test fails at the end
+/// with all of them. No wall-clock value is asserted (D-08); the real time
+/// and the stop labels of the run are printed.
+#[test]
+fn crash_rounds() {
+    let seeds = seeds::seed_list(seeds::count_from_env());
+    let t0 = Instant::now();
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<(u64, Result<(String, Duration), String>)>> = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for w in 0..WORKERS.min(seeds.len()) {
+            let (seeds, next, results) = (&seeds, &next, &results);
+            std::thread::Builder::new()
+                .name(format!("crash-round-{w}"))
+                .spawn_scoped(s, move || {
+                    while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::SeqCst)) {
+                        let r = seeded(seed).map(|seen| (seen.label.unwrap_or_default(), seen.real));
+                        results.lock().unwrap_or_else(PoisonError::into_inner).push((seed, r));
+                    }
+                })
+                .unwrap();
+        }
+    });
+    let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
+    let mut fails = Vec::new();
+    let mut slowest = (0, Duration::ZERO);
+    for (seed, r) in results {
+        match r {
+            Ok((label, real)) => {
+                *kinds.entry(label_kind(&label)).or_default() += 1;
+                if real > slowest.1 {
+                    slowest = (seed, real);
+                }
+            }
+            Err(line) => fails.push(line),
+        }
+    }
+    eprintln!(
+        "crash_rounds: {} rounds in {:?} of real time; slowest round seed {:016x} {:?}; open fds {}",
+        seeds.len(),
+        t0.elapsed(),
+        slowest.0,
+        slowest.1,
+        open_fds()
+    );
+    eprintln!("crash_rounds: stop labels {kinds:?}");
+    assert!(fails.is_empty(), "{} of {} crash rounds failed:\n{}", fails.len(), seeds.len(), fails.join("\n"));
+}
+
+/// The seeds of a run hit each stop class: the 6 default seeds, and the
+/// seeds of the count of this run (`SLICEFS_CRASH_SEEDS`). The plan of a
+/// seed is a pure function of it, for many seeds. Plans only: no store.
+#[test]
+fn the_fixed_seeds_hit_every_kind_of_stop() {
+    for count in [seeds::DEFAULT_ROUNDS, seeds::count_from_env()] {
+        let classes: Vec<&str> = seeds::seed_list(count).iter().map(|&s| seeds::plan(s).stop.name()).collect();
+        let hit: BTreeSet<&str> = classes.iter().copied().collect();
+        assert_eq!(hit.len() as u64, count.min(seeds::CLASSES), "the {count} seeds of a run have the stop classes {classes:?}");
+    }
+    let others = (0..600).map(|i| content::splitmix(i ^ 0x4602));
+    for seed in seeds::seed_list(600).into_iter().chain(others) {
+        let plan = seeds::plan(seed);
+        assert_eq!(plan, seeds::plan(seed), "seed {seed:016x}: two plans differ");
+        assert_eq!(plan.stop.index(), seeds::class_of(seed), "seed {seed:016x}");
+    }
+}
+
+/// The env values parse strictly (T-46-04).
+#[test]
+fn the_env_values_parse_strictly() {
+    assert_eq!(seeds::parse_seed("4602000000000002"), Some(0x4602_0000_0000_0002));
+    assert_eq!(seeds::parse_seed("FFFFFFFFFFFFFFFF"), Some(u64::MAX));
+    for bad in ["", "xyz", "460200000000002", "46020000000000020", "+602000000000002", " 602000000000002", "0x02000000000002"] {
+        assert_eq!(seeds::parse_seed(bad), None, "{bad:?}");
+    }
+    assert_eq!(seeds::parse_count("1"), Some(1));
+    assert_eq!(seeds::parse_count("1000"), Some(1000));
+    for bad in ["", "0", "1001", "+5", "-1", "5 ", "abc", "99999"] {
+        assert_eq!(seeds::parse_count(bad), None, "{bad:?}");
+    }
+}
+
+/// The seed of `a_seed_replays_the_same_round`: a stop at a renewal.
+const REPLAY_SEED: u64 = 0x4602_0000_0000_0003;
+
+/// The same seed run twice gives the same ops, the same stop target and the
+/// same model journal. The tree of B is compared when the two stop labels
+/// are equal (D-02: a store call that the flusher makes can change which
+/// thread makes the n-th call). The two rounds run at the same time.
+#[test]
+fn a_seed_replays_the_same_round() {
+    let (one, two) = (seeds::plan(REPLAY_SEED), seeds::plan(REPLAY_SEED));
+    let texts = |p: &RoundPlan| p.ops.iter().map(Op::text).collect::<Vec<_>>();
+    assert_eq!(texts(&one), texts(&two), "the ops of the seed");
+    assert_eq!((one.stop, &one.script), (two.stop, &two.script), "the stop and the clock script of the seed");
+    let (a, b) = std::thread::scope(|s| {
+        let run = |name: &str| std::thread::Builder::new().name(name.into()).spawn_scoped(s, || seeded(REPLAY_SEED)).unwrap();
+        let (a, b) = (run("replay-1"), run("replay-2"));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let (a, b) = (a.unwrap_or_else(|e| panic!("{e}")), b.unwrap_or_else(|e| panic!("{e}")));
+    assert!(a.journal_text.is_some(), "no model journal");
+    assert_eq!(a.journal_text, b.journal_text, "the model journals of two runs of seed {REPLAY_SEED:016x}");
+    if a.label == b.label {
+        assert!(a.tree.is_some(), "no tree of B");
+        assert_eq!(a.tree, b.tree, "the trees of B of two runs of seed {REPLAY_SEED:016x} (stop {:?})", a.label);
+    } else {
+        eprintln!("replay: the stop labels differ ({:?}, {:?}): the trees are not compared", a.label, b.label);
     }
 }

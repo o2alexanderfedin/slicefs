@@ -199,3 +199,33 @@ pub fn seed_from_env() -> Option<u64> {
     let seed = value.to_str().and_then(parse_seed);
     Some(seed.unwrap_or_else(|| panic!("{SEED_VAR}={value:?}: use exactly 16 hex digits, for example {SEED_VAR}=4602000000000002")))
 }
+
+/// The env value with the count of the rounds of `crash_rounds`.
+pub const COUNT_VAR: &str = "SLICEFS_CRASH_SEEDS";
+/// The count of rounds when `SLICEFS_CRASH_SEEDS` is not set: one of each
+/// class, so `cargo test --workspace` stays fast.
+pub const DEFAULT_ROUNDS: u64 = 6;
+/// The most rounds of one run.
+pub const MAX_ROUNDS: u64 = 1000;
+/// The base of the seed list.
+const BASE: u64 = 0x4602_0000_5eed_0000;
+
+/// The seeds of a run of `count` rounds: round `i` has the class `i % 6`,
+/// so each run of at least 6 rounds has each class.
+pub fn seed_list(count: u64) -> Vec<u64> {
+    (0..count).map(|i| (splitmix(BASE ^ i) >> 4) * CLASSES).collect()
+}
+
+/// `Some(count)` of a value of decimal digits from 1 to `MAX_ROUNDS`.
+pub fn parse_count(value: &str) -> Option<u64> {
+    let digits = !value.is_empty() && value.len() <= 4 && value.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| value.parse().ok()).flatten().filter(|n| (1..=MAX_ROUNDS).contains(n))
+}
+
+/// The count of `SLICEFS_CRASH_SEEDS`, or `DEFAULT_ROUNDS` when it is not
+/// set. Any other value than a count from 1 to 1000 panics with the usage line.
+pub fn count_from_env() -> u64 {
+    let Some(value) = std::env::var_os(COUNT_VAR) else { return DEFAULT_ROUNDS };
+    let count = value.to_str().and_then(parse_count);
+    count.unwrap_or_else(|| panic!("{COUNT_VAR}={value:?}: use a count from 1 to {MAX_ROUNDS} in decimal digits, for example {COUNT_VAR}=30"))
+}
