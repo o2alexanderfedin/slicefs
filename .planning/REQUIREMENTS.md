@@ -21,7 +21,7 @@
 - [ ] **VT-02**: `storage-s3` tests use `tokio::time::pause()` and `advance()` in place of real sleeps. (#390)
 - [ ] **VT-03**: The tests in the #390 table run on the manual clock in process through `App`. A test stays on real time only when real processes, signals or a FUSE mount are its point, and then it waits for an event, not for a fixed time. (#390)
 - [ ] **VT-04**: An in-process crash suite runs two `App` hosts on one store with a shared virtual clock, stops host A at a random point by a fault hook, lets host B take over, recover and run GC, and checks the data against the `crash_load` model. Each round has a seed and takes seconds; CI runs many seeds on each PR. (#388)
-- [ ] **VT-05**: When VT-04 is in CI, the gate rule of #388 applies: lease, GC, journal, commit, shutdown, store-wiring and mount PRs need the in-process suite, and `crash.yml` (both, 50 rounds) runs on `develop` after such merges and before each release. (#388)
+- [ ] **VT-05**: When VT-04 is in CI, the gate rule of #388 applies: the in-process suite runs in `ci.yml` on every PR, so lease, GC, journal, commit, shutdown, store-wiring and mount PRs run it as part of `gh pr checks`. `crash.yml` (both, 50 rounds) is optional before a merge (owner decision 2026-12-10); a green `crash.yml` run on `develop` is needed before each release. (#388)
 - [ ] **VT-06**: No test checks one wall-clock sample against a tight limit. The 6 tests named in #332 use the virtual clock, counts or ratios over many runs, or a margin that a loaded runner meets (with the strict form `#[ignore]`d). 10 CI runs in a row on `develop` show none of them red. (#332)
 
 ### GC policy and index memory (ARCH)
