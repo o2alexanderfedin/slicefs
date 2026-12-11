@@ -685,6 +685,13 @@ pub struct MountOptions {
     pub cache_size: usize,
     /// `--json`: the line of a removed temp ref is one JSON line.
     pub json: bool,
+    /// The process ends when the mount ends (the `slicefs` program, and a
+    /// program that embeds SliceFS through `slicefs_cli::run_main`): the
+    /// mount records the pid of the process in `ctl/mounted.lock`, so
+    /// `unmount --store` waits until the process has exited (#433). A program
+    /// that runs on after the mount (a test, a host of mounts) keeps it
+    /// false: an `unmount` in another process would wait for it to exit.
+    pub record_pid: bool,
 }
 
 /// The end of a temp mount ([`crate::mount_target::finish_temp`]) with the
@@ -1248,7 +1255,7 @@ pub const CACHE_SIZE_NOTE: &str = "--cache-size has no effect: the store keeps n
 /// often it looks for a new commit (see [`crate::follow`]). The store opens go
 /// through `app`.
 pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<dyn std::error::Error>> {
-    let MountOptions { store, mountpoint, start: args, workers, backend, force, cache_size, json } = opts;
+    let MountOptions { store, mountpoint, start: args, workers, backend, force, cache_size, json, record_pid } = opts;
     let (store_path, mountpoint, json) = (store.as_path(), mountpoint.as_path(), *json);
     // The allocator first, before any thread of the mount starts (Phase 21 [Allocator]).
     let mmap_threshold = crate::alloc_tune::tune_at_start();
@@ -1315,6 +1322,15 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     let started = start(app, store_path, args, Some(&selected_backend))?;
     #[cfg(not(target_os = "macos"))]
     let started = start(app, store_path, args, None)?;
+    // #433: the pid of the process, for the wait of `unmount --store`. The
+    // process can hold more after the stop (the services of `app`), until it
+    // exits. With no pid, `unmount` waits until the lock is free.
+    if *record_pid
+        && let Some(lock) = started.ctl_lock.as_ref()
+        && let Err(e) = crate::ctl::record_pid(lock, std::process::id())
+    {
+        eprintln!("[{}] WARNING: cannot write the pid into ctl/mounted.lock ({e}); `unmount --store` waits only until the mount has released the lock", ts());
+    }
 
     // ── Mount + startup log ────────────────────────────────────────────────────
 
