@@ -111,12 +111,13 @@ fn wait(mut child: Child, out: &Path, err: &Path, limit: Duration) -> Run {
         if let Some(s) = child.try_wait().unwrap() {
             break s;
         }
+        // real time: event poll: the end of a real client process
+        std::thread::sleep(Duration::from_millis(20));
         if t.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
             panic!("the client ran for more than {limit:?}; stderr: {}", std::fs::read_to_string(err).unwrap_or_default());
         }
-        std::thread::sleep(Duration::from_millis(20));
     };
     Run { code: status.code(), stdout: std::fs::read_to_string(out).unwrap(), stderr: std::fs::read_to_string(err).unwrap() }
 }
@@ -175,7 +176,10 @@ fn take_server_lock(store: &Path) -> Option<Held> {
     loop {
         match file.try_lock() {
             Ok(()) => return Some(Held(file)),
-            Err(std::fs::TryLockError::WouldBlock) if t.elapsed() < Duration::from_millis(250) => std::thread::sleep(Duration::from_millis(10)),
+            Err(std::fs::TryLockError::WouldBlock) if t.elapsed() < Duration::from_millis(250) => {
+                // real time: event poll: the flock of another holder (a client probe holds it for a moment)
+                std::thread::sleep(Duration::from_millis(10));
+            }
             Err(std::fs::TryLockError::WouldBlock) => return None,
             Err(e) => panic!("flock of server.lock: {e:?}"),
         }
@@ -200,11 +204,12 @@ fn run_while_the_server_goes(dir: &Path, store: &Path, started: &Started, tag: &
         if let Some(name) = spool_files(store).into_iter().find(|n| n.ends_with(".req")) {
             break name;
         }
+        // real time: event poll: the request file of a real client process
+        std::thread::sleep(Duration::from_millis(20));
         if let Some(s) = child.try_wait().unwrap() {
             panic!("the client ended ({s}) before it wrote a request: {}", std::fs::read_to_string(&err).unwrap_or_default());
         }
         assert!(t.elapsed() < DEADLINE, "the client wrote no request");
-        std::thread::sleep(Duration::from_millis(20));
     };
     drop(held);
     (wait(child, &out, &err, Duration::from_secs(2)), req)
@@ -245,8 +250,15 @@ fn stale_spool_files_are_removed_at_mount_start() {
 
     let started = mount(&store);
     assert_eq!(spool_files(&store), Vec::<String>::new(), "only server.lock stays");
-    std::thread::sleep(Duration::from_secs(1));
+    // A later request with a schema that the server does not know gets an
+    // error reply and changes nothing. The server takes the requests in the
+    // order of their IDs, so after this reply the planted request would have
+    // run if it were still in the spool.
+    let probe = v7(9);
+    std::fs::write(ctl.join(format!("{probe}.req")), format!(r#"{{"schema":999,"id":"{probe}","op":{{"commit":{{"sel":null,"message":null,"snapshot":false,"name":null}}}}}}"#)).unwrap();
+    wait_for("the reply to the probe request", || ctl.join(format!("{probe}.res")).exists());
     assert!(!ctl.join(format!("{id}.res")).exists(), "the planted request did not run");
+    std::fs::remove_file(ctl.join(format!("{probe}.res"))).unwrap();
     assert_eq!(spool_files(&store), Vec::<String>::new());
     started.stop();
 }
@@ -298,6 +310,7 @@ fn wait_for(what: &str, f: impl Fn() -> bool) {
     let t = Instant::now();
     while !f() {
         assert!(t.elapsed() < DEADLINE, "timed out: {what}");
+        // real time: event poll: a state of the real-time ctl server
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -322,6 +335,7 @@ fn a_stop_with_no_shutdown_claims_no_more_requests() {
     let fs = std::sync::Arc::clone(&started.fs);
     let stopper = std::thread::spawn(move || fs.stop_ctl());
     // The stop sets its signal before it joins; give it that moment.
+    // real time: fixed wait (#451): no API shows that stop_ctl has set its signal
     std::thread::sleep(Duration::from_millis(300));
     drop(gate);
     stopper.join().unwrap();
