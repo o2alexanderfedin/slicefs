@@ -26,7 +26,7 @@ use slicefs::App;
 use slicefs_cli::lease::LeaseSetup;
 use slicefs_cli::mount::{start, Started, StartArgs};
 use slicefs_cli::seed;
-use storage_engine::{HostIds, ManualClock, Tuning};
+use storage_engine::{Clock, HostIds, ManualClock, Tuning};
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
 
@@ -35,6 +35,8 @@ const POLL: Duration = Duration::from_millis(50);
 const EXPIRE: Duration = Duration::from_secs(3);
 /// No test waits longer than this for a thing that must happen.
 const LIMIT: Duration = Duration::from_secs(60);
+/// The `expire` of a test that shows that an open does not wait for it.
+const LONG_EXPIRE: Duration = Duration::from_secs(60);
 
 /// The default `Tuning` with the lease times of this file.
 fn short() -> Tuning {
@@ -44,6 +46,16 @@ fn short() -> Tuning {
 /// The `App` of a mount or an open of this file: the lease times `t`, the base
 /// ids `ids` (`None`: the system's) and the machine id file `file`.
 fn app_of(t: Tuning, ids: Option<HostIds>, file: Option<PathBuf>) -> App {
+    builder_of(t, ids, file).build().unwrap()
+}
+
+/// [`app_of`] on the clock `clock`: the kill tests keep their host ids and
+/// their machine id file, and each wait of the open is on the clock.
+fn manual_app_of(clock: &Arc<ManualClock>, t: Tuning, ids: Option<HostIds>, file: Option<PathBuf>) -> App {
+    builder_of(t, ids, file).clock(Arc::clone(clock) as Arc<dyn Clock>).build().unwrap()
+}
+
+fn builder_of(t: Tuning, ids: Option<HostIds>, file: Option<PathBuf>) -> slicefs::AppBuilder {
     let mut config = slicefs::Config::builder();
     if let Some(f) = file {
         config = config.machine_id_file(f);
@@ -52,7 +64,7 @@ fn app_of(t: Tuning, ids: Option<HostIds>, file: Option<PathBuf>) -> App {
     if let Some(ids) = ids {
         builder = builder.host_ids(ids);
     }
-    builder.build().unwrap()
+    builder
 }
 
 /// [`app_of`] with the short lease times and the ids of this host.
@@ -523,8 +535,14 @@ fn kill(mut child: Child) {
 /// Issue #313: after `kill -9` the same kernel and the same lock file prove
 /// that the old writer is dead, so the remount waits for nothing. A long
 /// `expire` shows that the open does not wait for it.
+///
+/// The child writer is a real process and is really killed. The open of the
+/// parent runs on a `ManualClock`: a wait for `expire` moves the clock past
+/// `expire`, so the check is the virtual time that the open used and the
+/// lease lines, not a sample of the wall clock.
 #[test]
 fn a_same_host_remount_after_a_kill_is_fast() {
+    let _dog = common::watchdog("a_same_host_remount_after_a_kill_is_fast", LIMIT);
     let dir = TempDir::new().unwrap();
     let store = seeded(dir.path());
     let local = store.join("local");
@@ -532,10 +550,13 @@ fn a_same_host_remount_after_a_kill_is_fast() {
 
     // The same branch, the same local directory, no force.
     let lines = Lines::default();
-    let app = app_of(Tuning { expire: Duration::from_secs(60), ..short() }, None, None);
-    let t = Instant::now();
-    let started = start(&app, &store, &StartArgs { lease: lines.setup(), ..StartArgs::default() }, None).unwrap();
-    assert!(t.elapsed() < Duration::from_secs(2), "the remount took {:?}", t.elapsed());
+    let clock = ManualClock::new();
+    let expire = LONG_EXPIRE;
+    let app = manual_app_of(&clock, Tuning { expire, ..short() }, None, None);
+    let before = clock.now();
+    let started = clock.drive(POLL, expire + LIMIT, || start(&app, &store, &StartArgs { lease: lines.setup(), ..StartArgs::default() }, None).unwrap());
+    let used = clock.now() - before;
+    assert!(used < expire, "the remount used {used:?} of the clock: {:?}", lines.all());
     assert_eq!(lines.with("waiting"), 0, "{:?}", lines.all());
     assert_eq!(lines.with("taking it at once"), 1, "{:?}", lines.all());
     // The commit and the synced log are there.
