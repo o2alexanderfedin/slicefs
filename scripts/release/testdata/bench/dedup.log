@@ -1,0 +1,57 @@
+== seeded
+Logical bytes    : 2 B
+Unique content   : 2 B (each distinct file content once)
+CAS bytes        : 1.19 KiB (1214 bytes) (2 packs)
+File dedup ratio : 1.00x (logical / unique content; whole-file duplicates)
+260	branch
+0	gc
+0	lease
+244	local
+0	lock-branch
+0	lock-lease
+0	lock-name
+0	lock-pack
+0	moved
+183	name
+1420	pack
+0	temp
+  workers-line: Workers: 8 (default)
+== after a.bin
+Logical bytes    : 2.86 MiB (3000002 bytes)
+Unique content   : 2.86 MiB (3000002 bytes) (each distinct file content once)
+CAS bytes        : 2.88 MiB (3024508 bytes) (3 packs)
+File dedup ratio : 1.00x (logical / unique content; whole-file duplicates)
+298	branch
+49	ctl
+0	gc
+0	lease
+211	local
+0	lock-branch
+0	lock-lease
+0	lock-name
+0	lock-pack
+0	moved
+183	name
+3024824	pack
+0	temp
+  workers-line: Workers: 8 (default)
+== after b.bin (same content)
+Logical bytes    : 5.72 MiB (6000002 bytes)
+Unique content   : 2.86 MiB (3000002 bytes) (each distinct file content once)
+CAS bytes        : 2.89 MiB (3025497 bytes) (4 packs)
+File dedup ratio : 2.00x (logical / unique content; whole-file duplicates)
+334	branch
+50	ctl
+0	gc
+0	lease
+227	local
+0	lock-branch
+0	lock-lease
+0	lock-name
+0	lock-pack
+0	moved
+183	name
+3025917	pack
+0	temp
+  workers-line: Workers: 8 (default)
+content ok
