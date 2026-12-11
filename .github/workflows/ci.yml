@@ -57,6 +57,15 @@ jobs:
           bash scripts/storage-inventory.sh --self-test
           bash scripts/storage-inventory.sh --gate > /dev/null
 
+      # VT-01, VT-03: the self-test proves the exit codes of the checker,
+      # then every prod sleep, time read and timed wait of slicefs and
+      # storage-engine must go through the clock or have a listed class,
+      # and every real sleep in a test must have a "// real time:" reason.
+      - name: Time inventory (VT-01, VT-03)
+        run: |
+          bash scripts/time-inventory.sh --self-test
+          bash scripts/time-inventory.sh --gate > /dev/null
+
       # The harness runs in a container with /dev/fuse, so a hung mount dies
       # with the container (see scripts/docker-linux-test/run.sh).
       - name: Unit tests and Linux FUSE smoke test
