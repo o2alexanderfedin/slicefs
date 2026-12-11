@@ -278,19 +278,26 @@ mod tests {
     /// stop wakes a waiter at once with no move of the clock.
     #[test]
     fn a_wait_ends_at_the_stop_or_at_its_time() {
-        assert!(!StopSignal::new().wait(Duration::ZERO), "no stop: a wait of zero ends at once");
         let manual = ManualClock::new();
         let s = StopSignal::with_clock(manual.clone());
+        assert!(!s.wait(Duration::ZERO), "no stop: a wait of zero ends at once");
         let stopped = manual.drive(Duration::from_millis(10), Duration::from_secs(1), || s.wait(Duration::from_millis(20)));
         assert!(!stopped, "no stop: the wait times out");
         let at = Duration::from_millis(20);
         assert_eq!(manual.now(), at, "the wait ended at its time on the clock");
         let s2 = Arc::clone(&s);
-        let h = std::thread::spawn(move || s2.wait(Duration::from_secs(30)));
+        let (tx, rx) = mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let _ = tx.send(s2.wait(Duration::from_secs(30)));
+        });
         // The waiter is in its wait before the stop.
         until_waiting_for(&manual, at + Duration::from_secs(30));
         s.stop();
-        assert!(h.join().unwrap(), "the stop woke the wait");
+        // Nobody moves the clock: only the stop can end the wait.
+        // real time: fixed wait (watchdog): the real-time bound of a stop that does not end the wait
+        let woke = rx.recv_timeout(LIMIT).expect("the stop ends the wait with no move of the clock");
+        assert!(woke, "the stop woke the wait");
+        h.join().unwrap();
         assert_eq!(manual.now(), at, "the stop used no time of the clock");
         assert!(s.wait(Duration::from_secs(30)), "a wait after the stop returns at once");
     }
