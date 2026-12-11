@@ -330,7 +330,7 @@ Plans:
 **Success Criteria** (what must be TRUE):
   1. A test runs two `App` hosts on one store with one shared virtual clock. A fault hook stops host A at a random point. Host B takes over, recovers and runs GC. The data matches the `crash_load` model.
   2. Each round has a seed, and the same seed replays the same run. A round takes seconds. CI runs many seeds on each PR.
-  3. The gate rule of #388 is written down and in force. A PR for lease, GC, journal, commit, shutdown, store-wiring or mount code needs the in-process suite. `crash.yml` (both modes, 50 rounds) runs on `develop` after such a merge and before each release.
+  3. The gate rule of #388 is written down and in force. The in-process suite runs in `ci.yml` on every PR, so a PR for lease, GC, journal, commit, shutdown, store-wiring or mount code runs it. `crash.yml` (both modes, 50 rounds) is optional before a merge (owner decision 2026-12-10), and a green run on `develop` is needed before each release.
   4. No test checks one wall-clock sample against a tight limit. The 6 tests of #332 use the virtual clock, counts or ratios over many runs, or a margin that a loaded runner meets (the strict form is `#[ignore]`d). 10 CI runs in a row on `develop` show none of them red.
 
 **Plans**: 14 plans
