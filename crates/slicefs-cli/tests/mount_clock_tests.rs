@@ -114,3 +114,67 @@ fn an_idle_file_is_saved_on_the_manual_clock() {
     assert!(matches!(h::handle_release(fs, ino, fh), EmptyResult::Ok));
     started.stop();
 }
+
+/// A throttled writer waits on the mount clock (VT-01): with a throttle
+/// limit of 60 s and a paused flusher (no pass frees memory), the writer
+/// still waits when the clock has moved by 59 s, and it pays and writes
+/// when the clock passes 60 s, with no real wait of 60 s.
+#[test]
+fn a_throttled_writer_pays_at_the_limit_of_the_manual_clock() {
+    let _dog = watchdog();
+    let dir = TempDir::new().unwrap();
+    let manual = ManualClock::new();
+    let started = mount_on(&dir, &manual);
+    let fs = &started.fs;
+    // A writer waits only while a flusher runs.
+    let t = std::time::Instant::now();
+    while !fs.test_flusher_running() {
+        assert!(t.elapsed() < Duration::from_secs(10), "the flusher of the mount runs");
+        std::thread::yield_now();
+    }
+    let (ino, fh) = match h::handle_create(fs, 1, "throttled.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        CreateResult::Ok(ino, fh, _) => (ino, fh),
+        CreateResult::Error(e) => panic!("create: errno {e}"),
+    };
+    assert!(matches!(h::handle_write(fs, fh, 0, &[7u8; 4096]), WriteResult::Ok(4096)));
+    assert!(matches!(h::handle_release(fs, ino, fh), EmptyResult::Ok));
+    let fh = fs.test_open(ino, libc::O_RDWR).unwrap().0;
+    assert!(matches!(h::handle_write(fs, fh, 0, &[9u8; 512]), WriteResult::Ok(512)));
+    assert!(fs.test_dirty_cost(ino) > 0, "the write is dirty");
+    // A paused flusher still wakes each pass: a long pass keeps the steps of the advance few.
+    fs.test_pause_flusher(true);
+    fs.test_set_flush_pass(60_000);
+    fs.test_set_throttle_wait(60_000);
+    fs.test_set_dirty_budget(1);
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let admit = fs.throttle_write();
+            let r = {
+                let _gate = fs.gate_shared();
+                h::handle_write_admitted(fs, fh, 512, &[1u8; 512], 0, admit)
+            };
+            tx.send((admit, r)).unwrap();
+        });
+        let t = std::time::Instant::now();
+        while fs.test_throttled_now() != 1 {
+            assert!(t.elapsed() < Duration::from_secs(10), "the writer waits in the throttle");
+            std::thread::yield_now();
+        }
+        manual.advance(Duration::from_secs(59));
+        assert!(rx.try_recv().is_err(), "the writer left the throttle before its limit on the mount clock");
+        manual.advance(Duration::from_secs(1));
+        let got = rx.recv_timeout(Duration::from_secs(5));
+        // Let the writer end on a failure: the stop of the flusher wakes it.
+        if got.is_err() {
+            started.fs.stop_flusher();
+        }
+        let (admit, r) = got.expect("the writer returns when the mount clock passes the limit");
+        assert!(admit.pay, "the writer pays after the limit");
+        assert!(matches!(r, WriteResult::Ok(512)), "the write is in: {r:?}");
+    });
+    assert_eq!(fs.test_flusher_stats().timeouts, 1, "one throttle wait reached the limit");
+    assert!(matches!(h::handle_release(fs, ino, fh), EmptyResult::Ok));
+    started.stop();
+}

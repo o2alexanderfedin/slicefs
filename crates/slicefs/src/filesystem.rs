@@ -6016,6 +6016,55 @@ mod tests {
         assert_eq!(g.wait_step(), Ok(()), "no step in flight: nothing to wait for");
     }
 
+    /// A file system whose content store is on `clock`.
+    fn fs_on(dir: &TempDir, clock: Arc<dyn storage_engine::Clock>) -> SliceFsFilesystem {
+        let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
+        store.clock = clock;
+        let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
+        let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
+        SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None)
+    }
+
+    /// A step in flight with no progress, a step slice of one hour, and a
+    /// request of 10 s on a manual clock: the waiter gets EIO when the
+    /// clock passes the request deadline, with no real wait of 10 s.
+    #[test]
+    fn wait_step_ends_at_the_deadline_of_the_manual_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = storage_engine::ManualClock::new();
+        let fs = fs_on(&dir, manual.clone());
+        fs.test_set_step_wait(Duration::from_secs(3600));
+        let cell = FileCell::new(5);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let (fs, cell, manual) = (&fs, &cell, &manual);
+            s.spawn(move || {
+                let mut g = fs.lock_cell(cell);
+                g.stepping = Some(StepToken::default());
+                let r = {
+                    let _scope = crate::request::RequestScope::enter(manual.clone(), Duration::from_secs(10));
+                    // The deadline is set before the clock moves.
+                    ready_tx.send(()).unwrap();
+                    g.wait_step()
+                };
+                g.stepping = None;
+                tx.send(r).unwrap();
+            });
+            ready_rx.recv_timeout(Duration::from_secs(10)).expect("the waiter is in its request");
+            // The waiter waits on the clock before the clock moves: an
+            // advance before its wait would only make the request expired.
+            let start = std::time::Instant::now();
+            while manual.next_deadline() != Some(Duration::from_secs(10)) {
+                assert!(start.elapsed() < Duration::from_secs(5), "the step waiter does not wait on the manual clock");
+                std::thread::yield_now();
+            }
+            manual.advance(Duration::from_secs(10));
+            let r = rx.recv_timeout(Duration::from_secs(5)).expect("the waiter ends at the deadline of the manual clock");
+            assert_eq!(r, Err(libc::EIO));
+        });
+    }
+
     /// With the gate held exclusive by another thread, a reader in a scope
     /// whose deadline has passed gets `Err(EIO)` and does not block. With no
     /// scope, and after the other thread releases, it gets the gate.
