@@ -213,7 +213,7 @@ const BASE: u64 = 0x4602_0000_5eed_0000;
 /// The seeds of a run of `count` rounds: round `i` has the class `i % 6`,
 /// so each run of at least 6 rounds has each class.
 pub fn seed_list(count: u64) -> Vec<u64> {
-    (0..count).map(|i| (splitmix(BASE ^ i) >> 4) * CLASSES).collect()
+    (0..count).map(|i| (splitmix(BASE ^ i) >> 4) * CLASSES + i % CLASSES).collect()
 }
 
 /// `Some(count)` of a value of decimal digits from 1 to `MAX_ROUNDS`.

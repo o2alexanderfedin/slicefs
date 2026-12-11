@@ -525,6 +525,10 @@ fn one_seed() {
 /// The most rounds that `crash_rounds` runs at a time.
 const WORKERS: usize = 4;
 
+/// The end of one round of `crash_rounds`: its seed, and its stop label and
+/// real time, or its failure line.
+type Ended = (u64, Result<(String, Duration), String>);
+
 /// A stop label with no op or call number at its end, for the counts of a run.
 fn label_kind(label: &str) -> String {
     label.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches(':').to_string()
@@ -540,7 +544,7 @@ fn crash_rounds() {
     let seeds = seeds::seed_list(seeds::count_from_env());
     let t0 = Instant::now();
     let next = AtomicUsize::new(0);
-    let results: Mutex<Vec<(u64, Result<(String, Duration), String>)>> = Mutex::new(Vec::new());
+    let results: Mutex<Vec<Ended>> = Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for w in 0..WORKERS.min(seeds.len()) {
             let (seeds, next, results) = (&seeds, &next, &results);
