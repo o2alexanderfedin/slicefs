@@ -200,7 +200,7 @@ fn run(a: &Args, n: u64) -> Value {
     PEAK.store(base, Relaxed);
     let t = Instant::now();
     let s = Arc::new(CountReads { inner: TempScratch::new(dir.path()), reads: AtomicU64::new(0) });
-    let mut ix = Index::new(s.clone(), a.in_ram);
+    let mut ix = Index::new(s.clone(), a.in_ram, a.cache);
     for (id, l) in entries {
         ix.add(id, l).unwrap_or_else(|e| bad(&format!("add: {e:?}")));
     }
