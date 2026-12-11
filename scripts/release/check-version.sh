@@ -42,6 +42,7 @@ self_test() {
   cat > "$tmp/git" <<'STUB'
 #!/bin/bash
 [ "$1" = ls-remote ] || { echo "git stub: unexpected: $*" >&2; exit 99; }
+[ -z "${STUB_GIT_DOWN:-}" ] || { echo "fatal: unable to access the remote" >&2; exit 128; }
 tag="${@: -1}"
 if grep -F "$tag" "$STUB_TAGS"; then exit 0; fi
 exit 2
@@ -63,6 +64,8 @@ STUB
   V=v2.0.0;  st_run "release exists" 1 cv_free
   st_has "says release exists" "release exists"
   V=v9.9.9;  st_run "gh down is not 'free'" 1 cv_free STUB_GH_DOWN=1
+  V=v9.9.9;  st_run "git ls-remote fails: not 'free'" 1 cv_free STUB_GIT_DOWN=1
+  st_has "says so" "cannot tell whether tag"
   st_done
 }
 
