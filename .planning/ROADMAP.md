@@ -373,7 +373,26 @@ Plans:
   3. A memory test at two store sizes shows the same peak index RAM within a fixed margin. The lookups of `benchmarks/index-bench` are not slower than an agreed margin.
   4. A note in `docs/research/` gives the measurements and a yes, no or later decision for each of the 3 sharding items of #230 (index shards, parallel GC walk, shards across nodes).
 
-**Plans**: TBD
+**Plans**: 8 plans
+
+Plans:
+**Wave 1**
+- [ ] 47-01-PLAN.md — `Collector` trait, `CollectStep`, `EngineCollector`, `NoCollector`, `collect_with`; `CollectorService` and `AppBuilder::collector`; contract tests; no call-site change (wave 1)
+- [ ] 47-02-PLAN.md — `index-internals` feature, index accessors and the two margin constants, `benchmarks/index-bench`, baseline of today's index (wave 1)
+
+**Wave 2** *(blocked on Wave 1 completion; 47-04 also waits for the Phase 46 in-process crash suite and its CI job on `develop`)*
+- [ ] 47-03-PLAN.md — index step A: fence tree in the scratch file of each run, byte-bounded page cache per index, `Tuning::index_cache` (wave 2)
+- [ ] 47-04-PLAN.md — GC wiring: `slicefs gc` and the mount collector thread use the collector of `App`; `MountServices` gets `CollectorService`; no direct round call in production (wave 2)
+
+**Wave 3** *(blocked on Wave 2 completion; 47-05 needs only 47-03, 47-06 only 47-04)*
+- [ ] 47-05-PLAN.md — index step B: filter parts in the scratch file; CI gate on reads per lookup (wave 3)
+- [ ] 47-06-PLAN.md — `NoCollector` tests of the mount and `slicefs gc` with positive controls; composition-root page; #389 evidence (wave 3)
+
+**Wave 4** *(blocked on 47-05)*
+- [ ] 47-07-PLAN.md — memory test at two sizes in CI, bench before and after, limits page; owner decision on the two margins (defaults stay until the owner answers) (wave 4)
+
+**Wave 5** *(blocked on 47-07)*
+- [ ] 47-08-PLAN.md — sharding note in `docs/research/` with a decision for each item of #230 (wave 5)
 
 ### Phase 48: Remote store layout: packs and snapshot metadata
 
