@@ -241,7 +241,7 @@ Not tagged (owner decides). Closeout: override_closeout (Phases 37 to 40 have no
 - Phase 46 needs the manual clock of Phase 45. It builds the in-process crash suite and makes the timing tests stable. When the suite runs in CI, its gate rule (VT-05) is in force.
 - Phase 47 changes the GC wiring. It comes after the in-process suite, which is its gate. ARCH-02 and ARCH-03 sit here because they need no other phase and both concern the index and the GC.
 - Phases 48 and 49 split the remote object-store layout (#281) at the decision gate OBJ-08. Phase 48 builds the layout (packs, snapshot metadata object, location table). Phase 49 uses it (seed, fixed-commit mount, names, tar view).
-- Phase 50 builds the release pipeline in `release.yml` and fixes the stale docs lines. No tag is needed: a dry run or a draft shows each result.
+- Phase 50 builds the release pipeline in `release.yml` and fixes the stale docs lines. No tag and no release object are needed: a dry run keeps each result as workflow artifacts (owner rule: no draft before Phase 51).
 - Phase 51 adds the distribution channels and ends with the real release.
 
 **Gates:** merge on green `gh pr checks` (exit 0). Until the in-process suite runs in CI (Phase 46), a PR that changes lease, GC, journal, commit, shutdown, store-wiring or mount code needs a `crash.yml` run (both modes, 50 rounds) on its branch before merge. This covers Phases 44 and 45, and Phase 46 until the suite is in CI. After that, the VT-05 rule replaces it: such a PR needs the in-process suite, and `crash.yml` runs on `develop` after the merge and before each release. This covers Phases 47 to 51.
@@ -298,7 +298,29 @@ Plans:
   3. The `storage-s3` tests use `tokio::time::pause()` and `advance()`. No real sleep stays in them.
   4. The tests of the #390 table run on the manual clock in process through `App`. A test stays on real time only when real processes, signals or a FUSE mount are its point, and then it waits for an event, not for a fixed time.
 
-**Plans**: TBD
+**Plans**: 11 plans
+
+Plans:
+**Wave 1**
+- [ ] 45-01-PLAN.md — clock core: `Clock::slice`/`track`, public `ManualClock` (settle, `drive`, `advance_until`, real-time caps), `StopSignal` on a clock, `App::clock()` public, `ChunkStore::clock()` (wave 1)
+- [ ] 45-02-PLAN.md — `storage-s3`: spike (stop rule), async backoff on paused tokio time, stub tests on paused time, tokio `Clock` adapter (wave 1)
+
+**Wave 2** *(blocked on Wave 1 completion; every 45 PR merges after #411)*
+- [ ] 45-03-PLAN.md — lease renew, collector and follower threads on the store clock; `a_live_mount_keeps_its_lease` on the manual clock (wave 2)
+- [ ] 45-04-PLAN.md — after #411 merges: request `Deadline` with its clock, busy retry and retry park, pool watchdog, commit timer and FUSE-T watcher on the mount clock (wave 2)
+- [ ] 45-11-PLAN.md — engine upload slot wait and `keep_alive` on the store clock; `seal.rs` off fixed real waits (wave 2)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 45-05-PLAN.md — flusher clock and wait, throttle, step wait (`SyncWait::wait_on`), time lines on the clock of the file system (wave 3)
+- [ ] 45-06-PLAN.md — lease, collector, follower and ctl spool tests on one manual clock per test (wave 3)
+- [ ] 45-09-PLAN.md — remaining `storage-engine` and `slicefs-cli` test waits: manual clock, event poll, or a fixed wait that names an issue or a listed exception (wave 3)
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 45-07-PLAN.md — store-busy, lock-free I/O, pool and ctime tests off real waits (wave 4)
+- [ ] 45-08-PLAN.md — in-src tests and flusher tests on the manual clock; the flusher clock test hook removed (wave 4)
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 45-10-PLAN.md — `scripts/time-inventory.sh` gate in `ci.yml` (event poll vs fixed wait in tests); phase-close crash.yml run on `develop`; clock section of the composition-root ADR; #390 evidence (wave 5)
 
 ### Phase 46: In-process crash suite and stable timing tests
 
@@ -354,22 +376,37 @@ Plans:
 
 ### Phase 50: Release pipeline, gates and docs fix
 
-**Goal**: A run of `release.yml` builds, checks and uploads a full set of release files as a draft, with no tag needed. The docs have no stale line.
-**Depends on**: Phase 49 (the release notes describe the final store format and features; the order is the owner's)
+**Goal**: A run of `release.yml` builds, checks and keeps a full set of release files as workflow artifacts in a dry run, with no tag and no release object (owner rule: no draft before Phase 51). The docs have no stale line.
+**Depends on**: Phase 44 for the pipeline (REL-01..05). Owner decision 2026-12-10: the pipeline runs in parallel with Phases 45–49. The release notes text and DOCF-01 (the stale doc lines) are done last, after Phase 49, because they describe the final store format and features.
 **Requirements**: REL-01, REL-02, REL-03, REL-04, REL-05, DOCF-01
 **Success Criteria** (what must be TRUE):
   1. A dry run of `release.yml` builds a macOS universal binary, static musl binaries and glibc binaries for x86_64 and aarch64, and states the minimum glibc. Each archive has the binary, README, shell completions and a man page. `SHA256SUMS` covers all files and verifies.
   2. The run stops when the tag, `Cargo.toml` and `slicefs --version` differ, and when `cargo audit` finds a known advisory. A Linux mount smoke test of the release binary passes before upload.
   3. The run makes `safety-reports-vX.Y.Z.tar.gz`, `SAFETY-REPORT.md`, a CycloneDX SBOM and build provenance attestations that a user can verify.
-  4. The workflow makes a draft release, uploads all files, and has a publish step that can run only after every upload. A dry run stops at the draft. The draft has all files and the release notes (the changes, the store format, the runtime needs and the benchmark results). The publish step runs for the first time in Phase 51.
+  4. The workflow makes a draft release, uploads all files, and has a publish step that can run only after every upload. A dry run stops before the draft (no release object, owner rule). The draft has all files and the release notes (the changes, the store format, the runtime needs and the benchmark results). The publish step runs for the first time in Phase 51.
   5. Every stale line of #398 is fixed, and `python3 -I scripts/docs-check.py pages` passes.
 
-**Plans**: TBD
+**Plans**: 6 plans (pipeline part, REL-01..05; DOCF-01 and the release-notes text are planned after Phase 49)
+
+Plans:
+**Wave 1**
+- [ ] 50-01-PLAN.md — fail-closed `release.yml`: `plan` mode job, version and tag checks, `cargo audit` gate with planted-lock test and lock bump, manifest, `check-workflow.py`, `dry-run.sh` with no-write snapshots, `ci.yml` job `release-scripts` (wave 1)
+
+**Wave 2** *(blocked on Wave 1 completion; 50-02 and 50-04 share no file)*
+- [ ] 50-02-PLAN.md — Linux legs: static musl and glibc for x86_64 and aarch64 with feature `s3`, man page and completions, archive layout, min glibc, Docker mount smoke of the shipped binary, musl allocator spike (wave 2)
+- [ ] 50-04-PLAN.md — safety logs as artifacts, `SAFETY-REPORT.md` and safety tarball (coverage HTML and lcov), CycloneDX SBOM of the shipped binary (wave 2)
+
+**Wave 3** *(blocked on 50-02)*
+- [ ] 50-03-PLAN.md — macOS universal binary: native thin builds, `lipo`, `otool` checks, test on arm64 and x86_64 runners, FSKit mount smoke reported only (wave 3)
+- [ ] 50-06-PLAN.md — musl allocator: mimalloc as the global allocator of musl builds only (`cfg(target_env = "musl")` in `alloc_tune.rs`), same-session spike against glibc before any push (each phase >= 0.80, VmHWM <= 1.5x; else stop with the numbers), `EXPECT_ALLOCATOR=mimalloc` in the musl smokes, gnu and macOS unchanged, crash gate (wave 3)
+
+**Wave 4** *(blocked on Waves 2 and 3)*
+- [ ] 50-05-PLAN.md — assemble with `SHA256SUMS`, release notes, provenance attestations (full runs), `draft`/`tag`/`publish` through `publish.sh` with stub-`gh` self-test, benchmark table, pipeline docs page, dispatch dry run with no release object and no tag (wave 4)
 
 ### Phase 51: Distribution and the real release
 
 **Goal**: A user can install SliceFS from a Homebrew tap, `.deb` and `.rpm` packages or a Docker image. The milestone ends with a real release from `main`.
-**Depends on**: Phase 50. Owner inputs, needed before the plan step of this phase: the Homebrew tap repository and the release version number. macOS signing and notarization (#191) are deferred by the owner until 2027-11-18, so the macOS binary ships unsigned. Release steps: the merge of `develop` into `main`, and the `crash.yml` run on `develop` that VT-05 names. The first `storage-s3.yml` run on `main` (S3-02 of v2.5) comes with this merge; add its run id to `42-VERIFICATION.md`.
+**Depends on**: Phase 50. GitHub tag ruleset 29175082 ("No v* release tags until the v2.6 close", added 2026-12-10) blocks the creation, update and deletion of `v*` tags for everyone; the release step must turn it off with the owner, and turn it on again after the release. Owner inputs, needed before the plan step of this phase: the Homebrew tap repository and the release version number. macOS signing and notarization (#191) are deferred by the owner until 2027-11-18, so the macOS binary ships unsigned. Release steps: the merge of `develop` into `main`, and the `crash.yml` run on `develop` that VT-05 names. The first `storage-s3.yml` run on `main` (S3-02 of v2.5) comes with this merge; add its run id to `42-VERIFICATION.md`.
 **Requirements**: REL-06, REL-07
 **Success Criteria** (what must be TRUE):
   1. The release notes give the `xattr -d com.apple.quarantine` command for the unsigned macOS binary.
@@ -398,10 +435,10 @@ Plans:
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 44. Engine correctness | 0/TBD | Not started | - |
-| 45. Virtual time in tests | 0/TBD | Not started | - |
+| 45. Virtual time in tests | 0/11 | Not started | - |
 | 46. In-process crash suite and stable timing tests | 0/TBD | Not started | - |
 | 47. GC policy, index memory and sharding note | 0/TBD | Not started | - |
 | 48. Remote store layout: packs and snapshot metadata | 0/TBD | Not started | - |
 | 49. Remote store use: seed, fixed-commit mount, names and tar view | 0/TBD | Not started | - |
-| 50. Release pipeline, gates and docs fix | 0/TBD | Not started | - |
+| 50. Release pipeline, gates and docs fix | 0/5 | Not started | - |
 | 51. Distribution and the real release | 0/TBD | Not started | - |
