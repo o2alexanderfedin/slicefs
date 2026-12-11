@@ -17,7 +17,7 @@ use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use storage_engine::SliceScope;
+use storage_engine::{LoopTrack, SliceScope};
 
 use crate::filesystem::{FlushCtl, FlushStep, FlushTarget, SliceFsFilesystem, FLUSH_STEP};
 use crate::util::ts;
@@ -69,13 +69,23 @@ pub fn run_flusher(fs: &SliceFsFilesystem) {
 /// file system: it sleeps with no `Arc` of the file system, upgrades the
 /// `Weak` for one pass only, and ends when the upgrade fails or at
 /// `stop_flusher`.
+///
+/// The thread takes its track (`Clock::track`) before this returns. Else a
+/// test that moves a `ManualClock` at once after the start can move it
+/// before the OS runs the new thread: the clock does not know the flusher
+/// yet, so it does not stop for its passes (#489). A thread that ends
+/// before its track does not block the return.
 pub fn spawn_flusher(fs: Weak<SliceFsFilesystem>) -> JoinHandle<()> {
     let ctl = fs.upgrade().map(|fs| Arc::clone(fs.flush_ctl()));
-    std::thread::Builder::new()
+    let (ready, tracked) = std::sync::mpsc::channel::<()>();
+    let handle = std::thread::Builder::new()
         .name("slicefs-flusher".into())
         .spawn(move || {
             let Some(ctl) = ctl else { return };
-            flusher_loop(&ctl, || match fs.upgrade() {
+            let track = ctl.clock.track("slicefs-flusher");
+            let _ = ready.send(());
+            drop(ready);
+            tracked_loop(&ctl, track, || match fs.upgrade() {
                 Some(fs) => {
                     flush_pass(&fs);
                     true
@@ -83,7 +93,10 @@ pub fn spawn_flusher(fs: Weak<SliceFsFilesystem>) -> JoinHandle<()> {
                 None => false,
             });
         })
-        .expect("spawn flusher thread")
+        .expect("spawn flusher thread");
+    // An error: the thread ended before its track.
+    let _ = tracked.recv();
+    handle
 }
 
 /// Wait for the pass interval, a kick or a stop (the first wait comes
@@ -91,11 +104,16 @@ pub fn spawn_flusher(fs: Weak<SliceFsFilesystem>) -> JoinHandle<()> {
 /// `pass` returns false. A paused flusher (a test hook) makes no pass.
 /// `pub(crate)`: the dirty budget model (`filesystem::loom_tests`) runs it
 /// with a pass closure on a flush control block of its own.
-pub(crate) fn flusher_loop(ctl: &FlushCtl, mut pass: impl FnMut() -> bool) {
+pub(crate) fn flusher_loop(ctl: &FlushCtl, pass: impl FnMut() -> bool) {
+    tracked_loop(ctl, ctl.clock.track("slicefs-flusher"), pass);
+}
+
+/// `flusher_loop` with the track of the calling thread (`spawn_flusher`
+/// takes it before the spawn returns). A clock that a test moves waits for
+/// each pass of this loop (`Clock::track`). The track ends when this
+/// returns.
+fn tracked_loop(ctl: &FlushCtl, track: Option<Box<dyn LoopTrack>>, mut pass: impl FnMut() -> bool) {
     chunk_store::sync::rank::require_gate(true);
-    // A clock that a test moves waits for each pass of this loop
-    // (`Clock::track`). The track ends when this returns.
-    let track = ctl.clock.track("slicefs-flusher");
     ctl.started_ms.store(ctl.now_ms(), Ordering::Relaxed);
     ctl.running.store(true, Ordering::Release);
     let _running = Running(ctl);
@@ -340,6 +358,26 @@ mod tests {
         });
         rx.recv_timeout(WAIT).expect("stop_flusher returns within 5 s (the join ended)");
         assert!(!fs.test_flusher_running(), "no flusher runs after the join");
+    }
+
+    /// #489: the flusher thread takes its track before `start_flusher`
+    /// returns, so an advance at once after the start stops for the first
+    /// pass. Before, the advance could run before the OS ran the new
+    /// thread: the clock did not know the flusher and moved past its
+    /// passes. This test does not wait for `test_flusher_running`.
+    #[test]
+    fn an_advance_at_once_after_the_start_waits_for_the_first_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = storage_engine::ManualClock::new();
+        let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
+        store.clock = manual.clone();
+        let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
+        let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
+        let fs = Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None));
+        fs.start_flusher();
+        manual.advance(Duration::from_millis(fs.flush_ctl().pass_ms.load(Ordering::Relaxed)));
+        assert_eq!(fs.test_flusher_stats().passes, 1, "the advance waited for the first pass");
+        fs.stop_flusher();
     }
 
     #[test]
