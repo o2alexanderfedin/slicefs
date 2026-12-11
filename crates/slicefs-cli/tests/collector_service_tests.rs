@@ -10,17 +10,17 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use slicefs_cli::collector::{collect_with, NoCollector};
+use slicefs_cli::collector::{collect_with, run_collect, CollectStep, Collector, EngineCollector, NoCollector};
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::handlers as h;
 use slicefs_cli::mount::{start, StartArgs, Started};
 use slicefs_cli::CollectorService;
 use slicefs_traits::metadata::MetadataStore;
-use storage_engine::{Clock, CollectOptions, Collected, ManualClock};
+use storage_engine::{Clock, CollectOptions, Collected, Error, ManualClock};
 use tempfile::TempDir;
 
 const RENEW: Duration = Duration::from_millis(200);
@@ -84,6 +84,22 @@ fn write_big(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
 
 fn unlink(fs: &SliceFsFilesystem, name: &str) {
     assert!(matches!(h::handle_unlink(fs, 1, name), h::EmptyResult::Ok), "unlink {name}");
+}
+
+/// The bytes of the file `name` of the root directory (`None`: no such file).
+fn read_big(fs: &SliceFsFilesystem, name: &str) -> Option<Vec<u8>> {
+    let ino = match h::handle_lookup(fs, 1, name) {
+        h::EntryResult::Ok(ino, _) => ino,
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    loop {
+        match h::handle_read(fs, ino, out.len() as u64, MIB as u32) {
+            h::DataResult::Ok(block) if block.is_empty() => return Some(out),
+            h::DataResult::Ok(block) => out.extend_from_slice(&block),
+            h::DataResult::Error(e) => panic!("read {name}: errno {e}"),
+        }
+    }
 }
 
 /// A clean unmount: the final commit, then stop.
@@ -158,4 +174,86 @@ fn the_default_collector_of_app_is_the_engine_round() {
     let before = packs(&store);
     assert_eq!(round_of(&b, &clock, &store, false).unwrap(), Collected::default());
     assert_eq!(packs(&store), before, "NoCollector frees no pack");
+}
+
+/// A collector that counts its rounds and gives each one to `inner`: the
+/// outcome of a round is the decision of the collector of the `App`.
+struct Counting {
+    inner: Arc<dyn Collector>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Collector for Counting {
+    fn collect(&self, step: &CollectStep<'_>, opts: &CollectOptions) -> storage_engine::Result<Collected> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.collect(step, opts)
+    }
+}
+
+/// The contract of a collector of the crate, through an `App` on its own
+/// `ManualClock`: (a) a round is `Ok`, and it frees the garbage pack when
+/// `frees`, else it gives an empty result and the packs stay; (b) the live file
+/// reads back whole; (c) a round with the stop flag set changes no pack; (d)
+/// each round went through the collector of the `App`.
+fn contract(name: &'static str, inner: Arc<dyn Collector>, frees: bool) {
+    let _dog = watchdog(name, LIMIT);
+    let clock = ManualClock::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = manual_builder(&clock).collector(Arc::new(Counting { inner, calls: Arc::clone(&calls) })).build().unwrap();
+    let dir = TempDir::new().unwrap();
+    let store = with_garbage_on(&app, dir.path());
+
+    let before = packs(&store);
+    let c = round_of(&app, &clock, &store, false).unwrap_or_else(|e| panic!("{name}: a round fails: {e}"));
+    if frees {
+        assert!(c.packs >= 1, "{name}: the garbage pack is freed: {c:?}");
+        assert!(packs(&store) < before, "{name}: a pack went away");
+    } else {
+        assert_eq!(c, Collected::default(), "{name}: an empty round");
+        assert_eq!(packs(&store), before, "{name}: no pack went away");
+    }
+
+    let live = mounted_on(&app, &store, StartArgs::default(), |s| read_big(&s.fs, "live.bin"));
+    assert!(live.as_deref() == Some(&data(1, 2 * MIB)[..]), "{name}: live.bin reads back whole");
+
+    let after = common::pack_state(&store);
+    match round_of(&app, &clock, &store, true) {
+        Ok(_) | Err(Error::Stopped) => {}
+        Err(e) => panic!("{name}: a stopped round gives {e}"),
+    }
+    assert_eq!(common::pack_state(&store), after, "{name}: a stopped round changes no pack");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "{name}: each round went through the collector of the App");
+}
+
+/// Each collector of the crate keeps the one contract (D-10).
+#[test]
+fn every_collector_keeps_the_contract() {
+    contract("EngineCollector", Arc::new(EngineCollector), true);
+    contract("NoCollector", Arc::new(NoCollector), false);
+}
+
+/// The default collector of an `App` frees the same packs as `run_collect`,
+/// the round of today (D-07), on two stores made the same way. The freed bytes
+/// are not compared: the records keep the times of the files from the wall
+/// clock, and two such stores differ by a byte or two before any round.
+#[test]
+fn the_default_frees_what_run_collect_frees() {
+    let _dog = watchdog("the_default_frees_what_run_collect_frees", LIMIT);
+
+    let clock = ManualClock::new();
+    let app = manual_builder(&clock).build().unwrap();
+    let dir = TempDir::new().unwrap();
+    let store = with_garbage_on(&app, dir.path());
+    let engine = slicefs_cli::open::collector_store(&app, &store).unwrap();
+    let today = clock.drive(STEP, LIMIT, || run_collect(&engine, &CollectOptions::default())).unwrap();
+
+    let clock = ManualClock::new();
+    let app = manual_builder(&clock).build().unwrap();
+    let dir = TempDir::new().unwrap();
+    let store = with_garbage_on(&app, dir.path());
+    let now = round_of(&app, &clock, &store, false).unwrap();
+
+    assert!(today.packs >= 1, "the round of today frees the garbage pack: {today:?}");
+    assert_eq!(now.packs, today.packs, "the default is the round of today: {now:?} and {today:?}");
 }
