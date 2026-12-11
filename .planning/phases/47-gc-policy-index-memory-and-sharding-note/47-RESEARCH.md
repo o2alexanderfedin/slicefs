@@ -69,7 +69,7 @@ There is no `CLAUDE.md` in the repo. The owner's global `CLAUDE.md` says "Avoid 
 - Tests use an injected clock (`ManualClock`) or tokio pause, no real sleeps; a once-seen flake gets a fix the same day. (D-21)
 - No whole file in RAM; per-file daemon memory is bounded. (D-18)
 - Every docs page goes through the `af:plain` skill (STE). (D-11, D-19)
-- Never write about licensing in public GitHub text; never name the owner's work-side projects in SliceFS text.
+- Never name the owner's work-side projects in SliceFS text.
 - Every commit ends with the trailer from the attribution reminder; a PR merges only when `gh pr checks N` exits 0 and its head contains current `develop`.
 - Lease/hold/GC/shutdown PRs: dispatch the crash workflow (both modes, 50 rounds) on the branch before merge, until the Phase 46 suite is in CI (STATE.md "v2.6 gates").
 - Huge `target/` dir (840k files) makes each test binary start take 16 s: `cargo clean` before suspecting a hang. Parallel agents use their own worktree.
@@ -612,7 +612,7 @@ Waves: **1** = {47-01, 47-02}; **2** = {47-03, 47-04}; **3** = {47-05, 47-06}; *
 ## Sources
 
 ### Primary (HIGH confidence)
-- Files read this session in `/Users/alexanderfedin/projects/slicefs-plan-47`: `crates/storage-engine/src/index.rs` (whole), `crates/slicefs/src/collector.rs` (whole), `app.rs` (whole), `gc.rs` (whole), `mount.rs` (ranges 700-860, 1040-1150, 1980-2175, 2290-2420), `storage-engine/src/store.rs` (190-260, 299-310), `collect.rs` (25-75, 100-200, 900-1010, 1315-1380), `reader.rs`, `writer.rs` (ranges), `pack.rs`, `crates/storage/src/scratch.rs`, `crates/storage/src/lib.rs:244-255`, `crates/slicefs-cli/tests/collector_tests.rs`, `lease_tests.rs`, `mount_clock_tests.rs`, `follow_tests.rs`.
+- Files read this session in the worktree: `crates/storage-engine/src/index.rs` (whole), `crates/slicefs/src/collector.rs` (whole), `app.rs` (whole), `gc.rs` (whole), `mount.rs` (ranges 700-860, 1040-1150, 1980-2175, 2290-2420), `storage-engine/src/store.rs` (190-260, 299-310), `collect.rs` (25-75, 100-200, 900-1010, 1315-1380), `reader.rs`, `writer.rs` (ranges), `pack.rs`, `crates/storage/src/scratch.rs`, `crates/storage/src/lib.rs:244-255`, `crates/slicefs-cli/tests/collector_tests.rs`, `lease_tests.rs`, `mount_clock_tests.rs`, `follow_tests.rs`.
 - `.planning/` CONTEXT, REQUIREMENTS, ROADMAP, STATE, config; issues #389, #227, #230 (scratch `issues.txt`); #388 text (`plan-46-scratch/issue-388.md`).
 - `docs/research/gc-memory.md`, `docs/design/composition-root.md`, `docs/design/limits.md`, `benchmarks/BENCHMARKS.md`.
 - Measurements: a scratch harness on a copy of `index.rs` (release, counting allocator), and `cargo test -p storage-engine --lib index::` (7.4 s alone, 70 s under load).
