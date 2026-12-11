@@ -27,8 +27,9 @@ use crate::fault::{FaultBackend, HostFault};
 pub const RENEW: Duration = Duration::from_secs(10);
 pub const POLL: Duration = Duration::from_secs(1);
 pub const EXPIRE: Duration = Duration::from_secs(60);
-/// The commit interval of host A: far longer than a round, so host A makes
-/// no timed commit in a round.
+/// The default commit interval of host A: far longer than a round, so host A
+/// makes no timed commit in a round. A round that stops a commit gives a
+/// short interval to `HostA::start_with`.
 pub const COMMIT_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// The most virtual time of one clock-driven step of a round (the open of B,
 /// the GC, a teardown).
@@ -121,6 +122,11 @@ impl HostA {
     /// Open the branch `BRANCH` of `store` with its journal in `a_local`;
     /// start the flusher, the commit timer and the renew thread.
     pub fn start(clock: &Arc<ManualClock>, store: &Path, a_local: &Path, fault: &Arc<HostFault>) -> HostA {
+        Self::start_with(clock, store, a_local, fault, COMMIT_INTERVAL)
+    }
+
+    /// `start` with the commit interval `commit_interval` of the commit timer.
+    pub fn start_with(clock: &Arc<ManualClock>, store: &Path, a_local: &Path, fault: &Arc<HostFault>, commit_interval: Duration) -> HostA {
         let app = app(clock, 0xa1, Some(fault));
         let (meta, io, _log) = mount::load_store_on(
             &app,
@@ -137,7 +143,7 @@ impl HostA {
         let fs = Arc::new(fs);
         fs.start_flusher();
         let commit_stop = StopSignal::with_clock(fs.clock());
-        let commit_timer = slicefs_cli::commit_timer::spawn_commit_timer(Arc::downgrade(&fs), fs.commit_gate(), COMMIT_INTERVAL, Arc::clone(&commit_stop));
+        let commit_timer = slicefs_cli::commit_timer::spawn_commit_timer(Arc::downgrade(&fs), fs.commit_gate(), commit_interval, Arc::clone(&commit_stop));
         let renew = RenewThread::start(Arc::clone(fs.content()), BRANCH.to_string(), Arc::new(|_: &str| {}));
         HostA { app, fs, fault: Arc::clone(fault), commit_stop, commit_timer, renew }
     }
@@ -147,14 +153,22 @@ impl HostA {
     /// dropped on the helper, after its threads. Each store call fails after
     /// the release, so the drop writes nothing to the store of B.
     pub fn teardown(self, clock: &ManualClock) -> bool {
+        self.teardown_with(clock, None)
+    }
+
+    /// `teardown` that first joins the load thread `load` on the helper: a
+    /// load that is halted ends after the release.
+    pub fn teardown_with(self, clock: &ManualClock, load: Option<JoinHandle<()>>) -> bool {
         let HostA { app, fs, fault, commit_stop, commit_timer, renew } = self;
         let helper = move || {
+            let load_ok = load.map_or(true, |h| h.join().is_ok());
             fs.stop_flusher();
             commit_stop.stop();
             let _ = commit_timer.join();
             renew.stop();
             drop(fs);
             drop(app);
+            assert!(load_ok, "the load thread of host A panicked");
         };
         fault.release();
         run_helper(clock, "host-a-stop", helper)
