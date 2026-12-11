@@ -12,13 +12,14 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use slicefs_cli::collector::{CollectStep, Collector, EngineCollector};
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::gc::{gc_report, GcOptions};
 use slicefs_cli::handlers as h;
+use slicefs_cli::lease::LeaseSetup;
 use slicefs_cli::mount::{start, StartArgs, Started};
 use slicefs_traits::metadata::MetadataStore;
 use storage_engine::{Clock, CollectOptions, Collected, ManualClock};
@@ -65,6 +66,21 @@ fn counting_app(clock: &Arc<ManualClock>) -> (slicefs::App, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let app = manual_builder(clock).collector(Arc::new(Counting { inner: Arc::new(EngineCollector), calls: Arc::clone(&calls) })).build().unwrap();
     (app, calls)
+}
+
+/// The lines that the lease and the collector printed.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<String>>>);
+
+impl Lines {
+    fn setup(&self) -> LeaseSetup {
+        let list = Arc::clone(&self.0);
+        LeaseSetup { print_every: Duration::from_secs(1), sink: Arc::new(move |l| list.lock().unwrap().push(l.to_string())) }
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
 }
 
 /// Bytes that do not repeat, so they neither compress nor dedup.
@@ -146,4 +162,28 @@ fn gc_uses_the_collector_of_the_app() {
     let report = clock.drive(STEP, LIMIT, || gc_report(&app, &store, &GcOptions::default())).unwrap_or_else(|e| panic!("gc: {e}"));
     assert!(calls.load(Ordering::SeqCst) >= 1, "each round of gc goes through the collector of the App: {} calls\n{report}", calls.load(Ordering::SeqCst));
     assert!(report.lines().any(|l| l.starts_with("gc: freed ") && !l.starts_with("gc: freed 0 packs")), "a round frees the garbage pack:\n{report}");
+}
+
+/// The collector thread of a mount (`--gc-interval 2`) asks the collector of
+/// the `App` for its round once the clock passes the interval, and not before.
+/// The test waits for the line of that round before the unmount, so no round
+/// is in flight when the mount stops.
+#[test]
+fn the_mount_thread_uses_the_collector_of_the_app() {
+    let _dog = common::watchdog("the_mount_thread_uses_the_collector_of_the_app", LIMIT);
+    let clock = ManualClock::new();
+    let (app, calls) = counting_app(&clock);
+    let dir = TempDir::new().unwrap();
+    let store = with_garbage_on(&app, dir.path());
+    let before = calls.load(Ordering::SeqCst);
+
+    let lines = Lines::default();
+    let started = start(&app, &store, &StartArgs { gc_interval_secs: 2, lease: lines.setup(), ..StartArgs::default() }, None).unwrap_or_else(|e| panic!("start: {e}"));
+    clock.advance(Duration::from_millis(1900));
+    assert_eq!(calls.load(Ordering::SeqCst), before, "no round before the interval: {:?}", lines.all());
+    clock.advance_until(Duration::from_millis(100), Duration::from_secs(10), || calls.load(Ordering::SeqCst) > before);
+    let freed = || lines.all().iter().any(|l| l.starts_with("gc: freed ") && !l.starts_with("gc: freed 0 packs"));
+    clock.advance_until(Duration::from_millis(100), Duration::from_secs(10), freed);
+    unmount(started);
+    assert!(lines.all().iter().all(|l| !l.contains("this round failed")), "{:?}", lines.all());
 }
