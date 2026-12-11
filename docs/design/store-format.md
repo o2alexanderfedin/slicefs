@@ -47,9 +47,7 @@ the store is an object of the engine.
 
 ## Store layout (format 11)
 
-Status: provisional. These names wait for the owner decision on the pack key
-and the store layout. The next change of this page removes this line or
-changes the names.
+Status: provisional. These names wait for the owner decision on the pack key and the store layout. The next change of this page removes this line or changes the names.
 
 This section gives the names that format 11 will use in a store. This build
 does not write them yet: it writes the names of format 10 (see "Format 10
@@ -96,8 +94,10 @@ a copy of a store does not copy them.
   - `temp/`: the temporary file of a value, one for each space
     (`temp/<space>`).
   - The lock files `lock-pack` and `lock-<space>` in the store directory.
-  - In format 10, a pack file that is not complete has the suffix `.part` or
-    `.new`. Such a file is not a pack of the store.
+  - In format 10, a pack file that is not complete has the suffix `.part`.
+    Such a file is not a pack of the store. A pack file with the suffix
+    `.new` is a complete pack before its last rename. It is a pack of the
+    store, not a per-medium part.
   - `local/`: the default local folder. It holds `scratch` and the write log
     of each branch on this machine. The write log is the folder
     `<key>.journal/` with `journal`, `journal.new` and `journal.lock`, the
