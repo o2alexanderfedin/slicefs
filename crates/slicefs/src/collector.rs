@@ -146,12 +146,10 @@ impl CollectorThread {
     /// has a hold lease (lease records only, never data), which a collector of
     /// any machine respects.
     pub fn start_beside(store: Store, every: Duration, opts: CollectOptions, sink: Sink, readers: Option<ReaderCheck>) -> CollectorThread {
-        let stop = StopSignal::new();
-        let flag = Arc::clone(&stop);
-        let handle = std::thread::Builder::new()
-            .name("collector".into())
-            .spawn(move || collect_loop(&store, every, &opts, &flag, &*sink, readers.as_deref()))
-            .expect("the collector thread starts");
+        // The clock of the store: a test that moves it moves this loop.
+        let stop = StopSignal::with_clock(Arc::clone(&store.clock));
+        // The thread has its track before the start returns.
+        let handle = stop.spawn_loop("collector", move |flag| collect_loop(&store, every, &opts, flag, &*sink, readers.as_deref())).expect("the collector thread starts");
         CollectorThread { stop, handle: Some(handle) }
     }
 

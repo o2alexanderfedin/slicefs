@@ -67,3 +67,11 @@ The owner made these decisions on 2026-12-08:
   Time). `PREREG.freeze` records the time and the commit.
 - DEC-02 (the check of the NVMe 2.0 facts again against the ratified texts)
   moves to the milestone of the NVMe backend.
+
+## Note, 2026-12-10
+
+The engine as built keeps the data of a store through `SharedPacks` (packs
+by writer and number) and `Values` (small values with compare and swap), the
+traits for many writers. It does not use `Packs` and `Roots`. It still uses
+`Journal` and `Scratch` on this host. See
+[storage-backends.md](../storage-backends.md).

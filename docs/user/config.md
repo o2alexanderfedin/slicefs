@@ -67,7 +67,7 @@ The name of a variable is `SLICEFS_` and the name of the key in upper case, with
 | `mount.noatime` | `SLICEFS_MOUNT_NOATIME` | `--noatime` | `true` |
 | `mount.allow_other` | `SLICEFS_MOUNT_ALLOW_OTHER` | `--allow-other` | `false` |
 | `mount.wal_strategy` | `SLICEFS_MOUNT_WAL_STRATEGY` | `--wal-strategy` | `per-op` |
-| `mount.backend` | `SLICEFS_MOUNT_BACKEND` | `--backend` | automatic (macOS) |
+| `mount.backend` | `SLICEFS_MOUNT_BACKEND` | `--backend` | `fskit` (macOS only; the only backend) |
 | `mount.commit_interval` | `SLICEFS_MOUNT_COMMIT_INTERVAL` | `--commit-interval` | `30` |
 | `mount.gc_interval` | `SLICEFS_MOUNT_GC_INTERVAL` | `--gc-interval` | `0` |
 | `mount.compression` | `SLICEFS_MOUNT_COMPRESSION` | `--compression` | `zstd:3` |
@@ -85,6 +85,8 @@ The times are in seconds. The sizes are bytes, or a whole number with `K`, `M` o
 
 Some keys apply only to one command. The `mount.*` keys apply only to `slicefs mount`. The `gc.*` keys apply only to `slicefs gc`. SliceFS still checks all keys of the file for each command.
 
+The flag `--noatime` can only set the value on. To set it off, use `mount.noatime = false` in the file, or `SLICEFS_MOUNT_NOATIME=false`.
+
 The flag `--follow-interval` needs `--read-only`. The key `mount.follow_interval` applies only to a mount with `--read-only`. A writable mount ignores the key, and the key is not an error there.
 
 The variable `SLICEFS_MACHINE_ID_FILE` has the same function as in earlier releases. The page [The machine id](machine-id.md) tells you when SliceFS uses this file.
@@ -93,8 +95,8 @@ The variable `SLICEFS_MACHINE_ID_FILE` has the same function as in earlier relea
 
 These settings are not in the file and not in the environment:
 
-- `--hash`, `--chunk-profile` and `--boundary-salt`. These settings change a store for all time. A value in a file that you forgot must not change a store.
-- The settings of one run: the store path, the mount point, `--root`, `--commit`, `--temp`, `--read-only`, `--force-takeover`, `--force`, `--json` and `gc --for`.
+- `--hash`, `--chunk-profile` and `--boundary-salt`. These settings are fixed for the life of a store. A value in a file that you forgot must not change a store.
+- The settings of one run: the store path, the mount point, `--root`, `--commit`, `--temp`, `--read-only`, `--force-takeover`, `--force`, `--cache-size`, `--json`, `gc --for`, and the options of `seed`, `rehash` and `unmount`.
 - The lease times. A program that uses SliceFS as a library sets them in its code. A wrong lease time on one machine can let a collector delete data that a live writer needs.
 
 ## Errors

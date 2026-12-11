@@ -141,7 +141,13 @@ write log on each host).
   `If-None-Match: *`. A swap of a value has `If-None-Match: *` for a create and
   `If-Match` for a change. A remove of a value with its version has `If-Match`.
 - The SDK does not retry. The backend retries, because only the backend can
-  tell if an earlier try was successful.
+  tell if an earlier try was successful. It makes at most 4 tries. The wait
+  before a try is 20 ms and grows 4 times with each try. The wait is on a
+  tokio timer of the backend. `S3Store::connect_with_timer` gives the waits a
+  runtime of their own, so a test with paused tokio time moves them with no
+  real wait. One call to the server has a limit of 120 s (`CALL_LIMIT`).
+- `TokioClock` (`crates/storage-s3/src/clock.rs`) is a `Clock` on a tokio
+  runtime, for a program that has one (see [clocks.md](clocks.md)).
 - Each write has a mark that no other write has. When an answer does not tell
   what occurred, the backend reads the object and looks for its mark.
 - The `tokio` runtime of the backend is private. Do not call the backend from
@@ -321,8 +327,8 @@ The lab has two mocks in memory, not a backend. The mocks have no timing model.
   `Chunk`.
 - `KvLowerMock` has the limits of a stock NVMe KV device. Its trait `KvSpace`
   (`labs/storage-lab/crates/facade/src/kv.rs`) has `store`, `retrieve`, `exist`,
-  `delete`, `list` and `flush`. A store has only the conditions `IfExists` and
-  `IfAbsent`. The order of `list` can change at each write.
+  `delete`, `list` and `flush`. A store has no condition (`Always`), or only
+  the conditions `IfExists` and `IfAbsent`. The order of `list` can change at each write.
 
 The mocks follow facts of the specification from the research notes. These
 facts were not checked again against the text of the specification.

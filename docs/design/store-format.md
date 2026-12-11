@@ -337,7 +337,9 @@ but they are not this mode:
 - A mount of a tag or a pin (`--root`) is a reader of its commit with a
   hold, and it has the request thread.
 - A mount with `--read-only` is a reader of the head commit of its branch
-  with a hold. It has no lease, no journal and no `ctl/` folder.
+  with a hold. Every `--follow-interval` seconds (default 10) it reads the
+  branch record, and a new head gets a new view with its own hold. It has no
+  writer lease, no journal and no `ctl/` folder.
 
 Both write nothing to the store but the hold.
 
@@ -412,10 +414,28 @@ mount. The folder is `ctl` in the store directory, and for a store
   regular files `server.lock` and `mounted.lock`, and takes both locks
   exclusive. The open of a lock file follows no symlink.
 - `ctl/mounted.lock` is held from the start of the mount to the end of its
-  stop. It fences no writer. It tells `unmount` and `stats` that a mount of
-  this store runs on this machine.
+  stop, after the writer gave back the lease of its branch. It fences no
+  writer: the lease does that. It tells `unmount` and `stats` that a mount of
+  this store runs on this machine. It also keeps a second mount of the store
+  (also of another branch) off this machine.
+- The file contains the pid (process ID) of the mount, or nothing. When the
+  mount takes the lock, it clears the file. Then a process that ends when
+  its mount ends writes its pid and a line end into the file
+  (`ctl::record_pid`, with `MountOptions::record_pid`). The `slicefs mount`
+  command does this. A program that embeds SliceFS through
+  `slicefs_cli::run_main` also does this. A program that runs on after its
+  mount (a test, a host of mounts) writes no pid.
+- `unmount --store` reads the pid while a mount holds the lock
+  (`ctl::mount_pid`). When the lock is free, the content is old, and it reads
+  no pid. After the unmount, it waits until the lock is free. Then it waits
+  until that process exits. The two waits are at most 30 s in all
+  (`EXIT_WAIT`). The process can hold more than the lock until it exits.
+  `unmount` also waits for the `mount` daemons of the mount point that `ps`
+  shows before the unmount. The program name of such a daemon is `slicefs`
+  or the file name of this program (`argv[0]`, and the path of the binary
+  that runs). Without `--store`, `unmount` waits only for these daemons.
 - `ctl/server.lock`: the request thread holds an exclusive `flock` on it for
-  its whole life. A client tests it with one shared take and no retry, and
+  its whole life. The file is empty: only the `flock` counts. A client tests it with one shared take and no retry, and
   never makes the file.
 - A request is one file, named by a UUIDv7. The client writes `<id>.req.tmp`
   and renames it to `<id>.req`. The server renames `<id>.req` to
@@ -619,7 +639,7 @@ Key grammar and value encodings (`||` joins bytes; the code is
 | --- | --- | --- |
 | `inode_data` | `ino`, 8 bytes, big endian | the inode record, inline, no tag byte (see below) |
 | `dir_data` | `ino` of the directory, 8 bytes, big endian, `\|\|` the entry name bytes | child `ino` (8 bytes, little endian) `\|\|` type (1 byte, see below) |
-| `manifest_data` | `ino`, 8 bytes, big endian | the 33-byte `ObjectKey` of the file's manifest |
+| `manifest_data` | `ino`, 8 bytes, big endian | the 33-byte `ObjectKey` of the root page of the manifest list of the file (see "Object kinds") |
 | `xattr_data` | `ino`, 8 bytes, big endian, `\|\|` the xattr name bytes | tag (1 byte) `\|\|` the inline value or the 33-byte `ObjectKey` of a spilled value (see below) |
 | `refcounts` | the 33-byte content key | count, `u64`, 8 bytes, little endian |
 
@@ -927,6 +947,60 @@ read, GC and rehash paths. The edits of each map that are not in the tree
 yet are in an overlay in RAM until a flush or a commit applies them to the
 tree; reads go through a node cache with a byte cap (`--meta-cache-size`,
 default 64 MiB). The protocol is in [Metadata maps](metadata-maps.md).
+
+## Object kinds
+
+The engine stores no kind with an object. The kind of an object comes from
+the object that links to it: the record of a ref has the kind of its root (a
+commit), a commit links to a root record, and the root record names the kind
+of each map. `metadata::refs::SliceRefs` gives the links of an object from its
+kind and its bytes. The front uses it when it writes a node, and the
+collector uses it when it walks. The code is `crates/metadata/src/kinds.rs`.
+
+The kind numbers are part of the store format: they are in the links that
+the collector follows and in the `kind` field of each branch and tag record.
+The test `the_kind_numbers_are_fixed` fails when one of them changes.
+
+| Kind | Object | Links (kind of the target) |
+| --- | --- | --- |
+| 0 | a chunk of file data | none |
+| 1 | an SFM1 node of a file (`chunk_store::file`) | level 0: chunks (0); higher levels: SFM1 nodes (1) |
+| 2 | a commit object | the root record (3); the parents are weak links and are not followed |
+| 3 | the root record | the five map roots: inode (7), dir (8), manifest (4), xattr (6), refcount (5) |
+| 4 | a prolly node of `manifest_data` | internal: children (4); leaf: the value of each entry, the root page of a manifest list (9) |
+| 5 | a prolly node of `refcounts` | internal: children (5); leaf: none |
+| 6 | a prolly node of `xattr_data` | internal: children (6); leaf: each spilled value (1) |
+| 7 | a prolly node of `inode_data` | internal: children (7); leaf: none |
+| 8 | a prolly node of `dir_data` | internal: children (8); leaf: none |
+| 9 | a page of a manifest list | level 0: each content key (1); higher levels: the pages of the level below (9) |
+| 10 | the store header (the tag `sys/format`) | none |
+| 11 | retired; the number is not used again | an object of this kind is damaged data |
+
+An object of a kind that `SliceRefs` does not know, or bytes that do not
+parse as their kind, give `Corrupt`. The collector then stops and deletes
+nothing.
+
+### Manifest list
+
+The manifest list of a file holds the content keys of the file, 33 bytes
+each. Each key is the root of an SFM1 tree (kind 1). The list is a paged tree
+of objects of kind 9 (`crates/metadata/src/manifest_pages.rs`). Integers are
+little endian.
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 1 | level |
+| 1 | 4 | count, `u32` |
+| 5 | 33 × count | the keys |
+
+- A page has at most 64 KiB (`MAX_PAGE_BYTES`), so at most 1,985 keys
+  (`MAX_PAGE_KEYS`).
+- Level 0 holds content keys. A page of level `n > 0` holds the keys of
+  pages of level `n - 1`. The highest level is 8 (`MAX_LEVEL`); a page above
+  it is damaged.
+- The root of the list is one page. The empty list is one level 0 page with
+  count 0. A list of one full level 0 page has no parent page.
+- The key `ObjectKey::ZERO` (all zero bytes) names no object. It is no link.
 
 ## Commits and refs
 
