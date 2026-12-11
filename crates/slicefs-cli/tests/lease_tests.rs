@@ -571,9 +571,15 @@ fn a_same_host_remount_after_a_kill_is_fast() {
 /// log. `slicefs gc` runs and frees what no ref reaches; the lease of the dead
 /// writer and its marker end by the proof, so the round does not wait. The remount replays the log
 /// and every file reads back: the collector does not free what the log needs.
+///
+/// The gc and the remount run on a `ManualClock`: a wait for the lease of the
+/// dead writer moves the clock past `expire`. The check is the virtual time,
+/// `expired 0;` and no waiting line, not a sample of the wall clock.
 #[test]
 fn gc_after_a_kill_keeps_what_only_the_write_log_names() {
-    let app = short_app();
+    let _dog = common::watchdog("gc_after_a_kill_keeps_what_only_the_write_log_names", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
     let dir = TempDir::new().unwrap();
     let store = seeded(dir.path());
     let local = store.join("local");
@@ -581,13 +587,15 @@ fn gc_after_a_kill_keeps_what_only_the_write_log_names() {
 
     let lines = Lines::default();
     let opts = slicefs_cli::gc::GcOptions::default();
-    let begin = Instant::now();
-    let report = slicefs_cli::gc::gc_report(&app, &store, &opts).unwrap_or_else(|e| panic!("gc after the kill: {e}"));
-    // The proof ends the lease and its marker, so the round does not wait for `expire` (3 s here).
-    assert!(begin.elapsed() < EXPIRE, "gc took {:?}:\n{report}", begin.elapsed());
+    let before = clock.now();
+    let report = clock.drive(POLL, EXPIRE + LIMIT, || slicefs_cli::gc::gc_report(&app, &store, &opts)).unwrap_or_else(|e| panic!("gc after the kill: {e}"));
+    // The proof ends the lease and its marker, so the round does not wait for `expire`.
     assert!(report.lines().any(|l| l.starts_with("gc: freed ") && l.contains("expired 0;")), "{report}");
-
-    let started = start(&app, &store, &args(&lines), None).unwrap();
+    let started = clock.drive(POLL, EXPIRE + LIMIT, || start(&app, &store, &args(&lines), None).unwrap());
+    // Nothing waited for the lease of the dead writer: not the gc, not the remount.
+    let used = clock.now() - before;
+    assert!(used < EXPIRE, "the gc and the remount used {used:?} of the clock:\n{report}\n{:?}", lines.all());
+    assert_eq!(lines.with("waiting"), 0, "{:?}", lines.all());
     for i in 0..COMMITTED + LOGGED {
         assert_eq!(read_file(&started, &file_name(i)), data(10 + i as u64, 50_000), "{}", file_name(i));
     }
@@ -639,14 +647,18 @@ fn no_machine() -> HostIds {
 
 #[test]
 fn a_remount_after_a_kill_needs_no_machine_id() {
+    let _dog = common::watchdog("a_remount_after_a_kill_needs_no_machine_id", LIMIT);
     let dir = TempDir::new().unwrap();
     let store = seeded(dir.path());
     kill(spawn_writer_with(dir.path(), &store, &store.join("local"), &Extra { ids: Some("system-no-machine"), ..Extra::default() }));
     let lines = Lines::default();
-    let app = app_of(Tuning { expire: Duration::from_secs(60), ..short() }, Some(no_machine()), None);
-    let t = Instant::now();
-    let started = start(&app, &store, &StartArgs { lease: lines.setup(), ..StartArgs::default() }, None).unwrap();
-    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    let clock = ManualClock::new();
+    let expire = LONG_EXPIRE;
+    let app = manual_app_of(&clock, Tuning { expire, ..short() }, Some(no_machine()), None);
+    let before = clock.now();
+    let started = clock.drive(POLL, expire + LIMIT, || start(&app, &store, &StartArgs { lease: lines.setup(), ..StartArgs::default() }, None).unwrap());
+    let used = clock.now() - before;
+    assert!(used < expire, "the remount used {used:?} of the clock: {:?}", lines.all());
     assert_eq!(lines.with("waiting"), 0, "{:?}", lines.all());
     assert_eq!(lines.with("taking it at once"), 1, "{:?}", lines.all());
     assert_eq!(read_file(&started, "a.txt"), b"committed by the seed");
@@ -655,17 +667,20 @@ fn a_remount_after_a_kill_needs_no_machine_id() {
 
 #[test]
 fn a_restart_with_a_configured_machine_id_is_taken_after_one_renew() {
+    let _dog = common::watchdog("a_restart_with_a_configured_machine_id_is_taken_after_one_renew", LIMIT);
     let dir = TempDir::new().unwrap();
     let store = seeded(dir.path());
     let file = machine_file(dir.path(), "a1b2c3d4e5f60718293a4b5c6d7e8f90");
     kill(spawn_writer_with(dir.path(), &store, &store.join("local"), &Extra { ids: Some("none-boot-a1"), id_file: Some(&file) }));
     // The machine restarted: another boot id, and the same machine id from the same file.
     let lines = Lines::default();
-    let app = app_of(short(), Some(HostIds::new(None, Some([0xb2; 16]))), Some(file));
-    let t = Instant::now();
-    let started = start(&app, &store, &StartArgs { lease: lines.setup(), ..StartArgs::default() }, None).unwrap();
-    let took = t.elapsed();
-    assert!(took >= RENEW + POLL && took < EXPIRE, "{took:?}");
+    let clock = ManualClock::new();
+    let app = manual_app_of(&clock, short(), Some(HostIds::new(None, Some([0xb2; 16]))), Some(file));
+    let before = clock.now();
+    let started = clock.drive(POLL, EXPIRE + LIMIT, || start(&app, &store, &StartArgs { lease: lines.setup(), ..StartArgs::default() }, None).unwrap());
+    // One watch of `renew + poll` on the clock, not a wait for `expire`.
+    let used = clock.now() - before;
+    assert!(used >= RENEW + POLL && used < EXPIRE, "the open used {used:?} of the clock: {:?}", lines.all());
     let waiting: Vec<String> = lines.all().into_iter().filter(|l| l.contains("waiting")).collect();
     assert!(!waiting.is_empty(), "no progress line: {:?}", lines.all());
     assert!(waiting[0].contains("waiting up to 250 ms for it to renew"), "{}", waiting[0]);
