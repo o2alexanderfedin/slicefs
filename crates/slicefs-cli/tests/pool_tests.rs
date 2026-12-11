@@ -3,12 +3,14 @@
 //! the counters. No fuser type and no file system: only `pool` and std.
 //! Every wait has a deadline; a parked job ends after 10 s at most.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
+
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use slicefs_cli::pool::{Job, Pool};
+use storage_engine::ManualClock;
 
 /// A job parks on this until `open` (or for 10 s at most).
 #[derive(Clone, Default)]
@@ -46,21 +48,32 @@ fn started(rx: &Receiver<()>) {
     rx.recv_timeout(Duration::from_secs(5)).expect("the parked job started");
 }
 
+/// The count of the jobs that ran; each job tells a waiter.
+#[derive(Default)]
+struct Ran {
+    n: Mutex<usize>,
+    more: Condvar,
+}
+
+impl Ran {
+    fn load(&self) -> usize {
+        *self.n.lock().unwrap()
+    }
+}
+
 /// A job that adds 1 to `ran`.
-fn count(ran: &Arc<AtomicUsize>) -> Job {
+fn count(ran: &Arc<Ran>) -> Job {
     let ran = Arc::clone(ran);
     Box::new(move || {
-        ran.fetch_add(1, Ordering::SeqCst);
+        *ran.n.lock().unwrap() += 1;
+        ran.more.notify_all();
     })
 }
 
 /// Wait until `ran` is `n` (2 s at most); return the last value.
-fn wait_count(ran: &AtomicUsize, n: usize) -> usize {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while ran.load(Ordering::SeqCst) < n && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    ran.load(Ordering::SeqCst)
+fn wait_count(ran: &Ran, n: usize) -> usize {
+    let g = ran.n.lock().unwrap();
+    *ran.more.wait_timeout_while(g, Duration::from_secs(2), |got| *got < n).unwrap().0
 }
 
 const LARGE: usize = 1 << 30;
@@ -111,7 +124,7 @@ fn jobs_run_on_named_workers() {
 fn submit_blocks_at_the_slot_bound() {
     let pool = Pool::with_limits(1, 2, LARGE, Duration::from_secs(10)).unwrap();
     let rel = Release::default();
-    let ran = Arc::new(AtomicUsize::new(0));
+    let ran = Arc::new(Ran::default());
     started(&park(&pool, &rel));
     pool.submit(0, count(&ran));
     pool.submit(0, count(&ran));
@@ -140,7 +153,7 @@ fn submit_blocks_at_the_slot_bound() {
 fn submit_blocks_at_the_byte_bound() {
     let pool = Pool::with_limits(1, 16, 1000, Duration::from_secs(10)).unwrap();
     let rel = Release::default();
-    let ran = Arc::new(AtomicUsize::new(0));
+    let ran = Arc::new(Ran::default());
     started(&park(&pool, &rel));
     pool.submit(600, count(&ran));
     std::thread::scope(|s| {
@@ -167,7 +180,7 @@ fn submit_blocks_at_the_byte_bound() {
 #[test]
 fn an_oversize_job_passes_when_the_queue_is_empty() {
     let pool = Pool::with_limits(1, 16, 1000, Duration::from_secs(10)).unwrap();
-    let ran = Arc::new(AtomicUsize::new(0));
+    let ran = Arc::new(Ran::default());
     let t = Instant::now();
     pool.submit(5000, count(&ran));
     assert!(t.elapsed() < Duration::from_secs(1), "the submit returned at once: {:?}", t.elapsed());
@@ -176,24 +189,35 @@ fn an_oversize_job_passes_when_the_queue_is_empty() {
     assert_eq!(st.max_weight, 5000);
 }
 
+/// The drain starts while a job is parked and 4 jobs wait in the queue (the
+/// 4 slots of a pool with one worker); it runs them all. The pool is on a
+/// `ManualClock`: the drain waits in slices of it, so the clock shows when
+/// the drain is in its wait. The clock does not move.
 #[test]
 fn drain_runs_every_queued_job() {
-    let pool = Pool::with_limits(1, 8, LARGE, Duration::from_secs(10)).unwrap();
+    let _dog = common::watchdog("drain_runs_every_queued_job", Duration::from_secs(60));
+    let manual = ManualClock::new();
+    let pool = Pool::with_clock(1, manual.clone()).unwrap();
     let rel = Release::default();
-    let ran = Arc::new(AtomicUsize::new(0));
+    let ran = Arc::new(Ran::default());
     started(&park(&pool, &rel));
-    for _ in 0..5 {
+    for _ in 0..4 {
         pool.submit(0, count(&ran));
     }
     let r = std::thread::scope(|s| {
         let h = s.spawn(move || pool.drain_and_join(Duration::from_secs(5)));
-        std::thread::sleep(Duration::from_millis(50));
+        // The drain waits (a slice of the clock) with the queue closed.
+        let t = Instant::now();
+        while manual.next_deadline().is_none() {
+            assert!(t.elapsed() < Duration::from_secs(5), "the drain did not start its wait");
+            std::thread::yield_now();
+        }
         rel.open();
         h.join().unwrap()
     });
     let st = r.expect("the drain ends in its limit");
-    assert_eq!(st.jobs, 6, "the drain returned after all 6 jobs");
-    assert_eq!(ran.load(Ordering::SeqCst), 5, "every queued job ran");
+    assert_eq!(st.jobs, 5, "the drain returned after all 5 jobs");
+    assert_eq!(ran.load(), 4, "every queued job ran");
 }
 
 #[test]
@@ -213,7 +237,7 @@ fn drain_limit_reports_a_stuck_worker() {
 fn stats_count_the_queue_and_the_jobs_per_worker() {
     let pool = Pool::with_limits(2, 8, LARGE, Duration::from_secs(10)).unwrap();
     let rel = Release::default();
-    let ran = Arc::new(AtomicUsize::new(0));
+    let ran = Arc::new(Ran::default());
     let a = park(&pool, &rel);
     let b = park(&pool, &rel);
     started(&a);
