@@ -53,10 +53,38 @@ module of the store backends. `slicefs_cli::backend` is the FUSE-T module.
 | `backend` | a store backend; it replaces the backend of the same scheme | `DirBackend` for a directory |
 | `host_ids` | the base ids of this host | `HostIds::system()` |
 | `hasher` | one more hasher | the hashers of `object_core::hash::hashers()` |
+| `collector` | the GC policy: when a round of the engine collector runs (see [The collector](#the-collector)) | `EngineCollector` |
 
 The lease times are in the code only. No file key and no variable sets them.
 A wrong `expire` value on one machine can cause a collector to delete data
 that a live writer needs.
+
+### The collector
+
+The `Collector` trait (`collector.rs`) is the GC policy of an `App`. It has one
+method, `collect`. Each call gets a `CollectStep` and the options of the round.
+`CollectStep::run` is the only way to start a round of the engine collector. A
+collector cannot make a step or change a step. The fields of `CollectStep` are
+private, and only `collect_with` makes a step.
+
+The library has two collectors:
+
+- `EngineCollector` is the default. Each round runs the step with the options
+  that the round gets.
+- `NoCollector` runs no step. When the `App` has `NoCollector`, `slicefs gc`
+  stops after one idle round, and a mount deletes nothing.
+
+The limit is "only the engine deletes". The collector decides when a round
+runs and which options the round uses. The engine round decides what to
+delete. It uses its protocol of condemn, leases and grace (see
+[storage-many-writers.md](storage-many-writers.md#collect)). Thus a collector cannot
+delete an object or a pack.
+
+The collector thread of a mount and `slicefs gc` call the collector of the
+`App`. For all collectors, `slicefs gc` also runs the expiry pass and ends
+the dead leases. These steps change refs and leases. They do not change
+packs. A program that embeds SliceFS sets its own collector with
+`AppBuilder::collector`.
 
 ### The traits that the code uses
 
@@ -67,9 +95,10 @@ A function takes only the traits that it uses. It does not take all of `App`.
 | `StoreOpener` | `open_store(at, mode)`: the one function that builds an engine `Store`; `knows_flag(name)`: a header flag that this program knows (default: none; a test sets one with the hidden `AppBuilder::known_flag`) |
 | `HostPlaces` | `branch`, `journal_dir`, `ctl_dir`, `host_ids` |
 | `Hashers` | `hasher_by_name`, `hasher_by_tag` |
-| `MountServices` | No methods. The three traits, and `Clone + Send + Sync + 'static`. |
+| `CollectorService` | `collector()`: the GC policy of this `App` (see [The collector](#the-collector)) |
+| `MountServices` | No methods. The four traits, and `Clone + Send + Sync + 'static`. |
 
-`App` implements all three traits. Thus `App` is also a `MountServices`.
+`App` implements all four traits. Thus `App` is also a `MountServices`.
 
 The mount (`run_mount`, `mount::start`) takes `MountServices`. Its threads
 keep a clone of the services. These threads are the request thread of
@@ -190,13 +219,16 @@ each rule:
 - **O (open for extension).** A new backend is a new `impl Backend` that you
   give to `AppBuilder::backend`. A new clock is a new `impl Clock` (see
   [clocks.md](clocks.md)). A new
-  hasher goes to `AppBuilder::hasher`. You do not change `App` or a command.
+  hasher goes to `AppBuilder::hasher`. A new GC policy is a new
+  `impl Collector` that you give to `AppBuilder::collector`. You do not change
+  `App` or a command.
 - **L (substitution).** `DirBackend` passes the conformance suite of the
   storage layer (`crates/slicefs/tests/backend_conformance.rs`). The system
   clock and a virtual clock pass one clock contract
   (`crates/slicefs/tests/clock_contract.rs`).
-- **I (small interfaces).** A function takes the traits that it uses
-  (`StoreOpener`, `HostPlaces`, `Hashers`). The mount takes `MountServices`.
+- **I (small interfaces).** A function takes only the traits that it uses
+  (`StoreOpener`, `HostPlaces`, `Hashers`, `CollectorService`). The mount
+  takes `MountServices`.
   A test can give a fake. The test
   `mount::tests::the_mount_runs_on_a_double_of_the_services` starts a mount
   with a fake that is not `App`. Then it sends a commit request.
