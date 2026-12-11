@@ -8,7 +8,7 @@ use slicefs_cli::filesystem::SliceFsFilesystem;
 
 use crate::check::{self, Mode};
 use crate::journal::Journal;
-use crate::model::Model;
+use crate::model::{Digest, Model};
 
 const S_IFMT: u32 = 0o170_000;
 const S_IFDIR: u32 = 0o040_000;
@@ -19,7 +19,7 @@ const PIECE: u64 = 1 << 20;
 /// Where a round stopped host A: for the failure line.
 pub struct Stop<'a> {
     pub seed: u64,
-    /// `after-op` (this plan), later also the stops inside a store call.
+    /// The name of the stop: `after-op`, `visit`, or the class of a seeded round.
     pub kind: &'a str,
     /// The op (after-op) or the store call (inside a call) of the stop.
     pub visit: u64,
@@ -57,7 +57,8 @@ fn materialize(fs: &SliceFsFilesystem, ino: u64, to: &Path) -> Result<(), String
 
 /// Check the tree of host B against the journal of the load. `Err` is one
 /// line with the seed, the stop and the command that runs the round again.
-pub fn check_tree(fs: &SliceFsFilesystem, journal: &Journal, stop: &Stop<'_>) -> Result<check::Outcome, String> {
+/// On a pass it also gives the tree of `fs` (`check::walk`).
+pub fn check_tree(fs: &SliceFsFilesystem, journal: &Journal, stop: &Stop<'_>) -> Result<(check::Outcome, Digest), String> {
     let fail = |why: String| {
         format!(
             "crash round FAIL seed={:016x} stop={} visit={} label={}: {why}; run it again: SLICEFS_CRASH_SEED={:016x} cargo test -p slicefs-cli --test crash_inproc -- --exact one_seed --nocapture",
@@ -68,7 +69,8 @@ pub fn check_tree(fs: &SliceFsFilesystem, journal: &Journal, stop: &Stop<'_>) ->
     materialize(fs, 1, tmp.path()).map_err(fail)?;
     let out = check::check(tmp.path(), journal, &Model::empty(), Mode::Crashed).map_err(fail)?;
     if out.pass {
-        Ok(out)
+        let tree = check::walk(tmp.path()).map_err(|e| fail(format!("walk of the tree: {e}")))?;
+        Ok((out, tree))
     } else {
         let lines: Vec<String> = out.lines(journal.proc).iter().map(|l| l.trim().to_string()).collect();
         Err(fail(lines.join("; ")))

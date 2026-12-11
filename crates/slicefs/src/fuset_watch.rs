@@ -123,17 +123,28 @@ mod tests {
     }
 
     /// The watcher of a mounted path ends at once on its stop, not after
-    /// its 500 ms poll.
+    /// its poll. The watcher runs on a manual clock that nobody moves, so
+    /// only the stop can end its wait.
     #[test]
     fn the_watcher_ends_at_once_on_stop() {
-        let stop = StopSignal::new();
+        let manual = storage_engine::ManualClock::new();
+        let stop = StopSignal::with_clock(manual.clone());
         let h = spawn_unmount_watcher(Path::new("/"), String::new(), Arc::clone(&stop));
-        // real time: fixed wait (real-latency): lets the watcher reach its wait; the test checks the real time of a stop
-        std::thread::sleep(Duration::from_millis(50));
-        let t = std::time::Instant::now();
+        // The watcher is in its wait for the next poll of a mounted path.
+        let hang_guard = std::time::Instant::now() + Duration::from_secs(5);
+        while manual.next_deadline() != Some(POLL_MOUNTED) {
+            assert!(std::time::Instant::now() < hang_guard, "the watcher is not in its wait: {:?}", manual.next_deadline());
+            // real time: event poll: the watcher thread reaches its wait on the clock
+            std::thread::yield_now();
+        }
         stop.stop();
-        assert!(h.join().unwrap(), "the root is mounted");
-        let took = t.elapsed();
-        assert!(took < Duration::from_millis(200), "the watcher took {took:?}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(h.join().unwrap());
+        });
+        // real time: fixed wait (watchdog): the real-time bound of a stop that waits for a poll
+        let seen = rx.recv_timeout(Duration::from_secs(5)).expect("the watcher ends with no move of the clock");
+        assert!(seen, "the root is mounted");
+        assert_eq!(storage_engine::Clock::now(&*manual), Duration::ZERO, "the stop used no time of the clock");
     }
 }
