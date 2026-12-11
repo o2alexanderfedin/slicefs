@@ -210,6 +210,7 @@ fn start_deadlock_watchdog() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
         std::thread::spawn(|| loop {
+            // real time: fixed wait (watchdog): the deadlock check runs once each second of real time
             std::thread::sleep(Duration::from_secs(1));
             let cycles = parking_lot::deadlock::check_deadlock();
             if cycles.is_empty() {
@@ -902,6 +903,7 @@ impl Ctx {
                     stopped = true;
                     break;
                 }
+                // real time: fixed wait (real-latency): the pace of the timed commit of the load
                 std::thread::sleep(Duration::from_millis(10));
             }
             let tail = self.cfg.crash && (stopped || self.deadline.is_some_and(|d| Instant::now() + every > d));
@@ -1624,6 +1626,7 @@ mod s7mem {
             if m.rss > by_rss.rss {
                 by_rss = m;
             }
+            // real time: fixed wait (real-latency): the pace of the memory sample of the real load
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         Some((by_live, by_rss))
@@ -1876,9 +1879,11 @@ fn s5_gate_fairness() {
                     i += 1;
                     let g = ctx.gate.read().unwrap_or_else(|e| e.into_inner());
                     let t = Instant::now();
+                    // real time: fixed wait (real-latency): the real hold time of the gate that the harness measures
                     std::thread::sleep(hold);
                     longest_hold.fetch_max(ns(t.elapsed()), Ordering::SeqCst);
                     drop(g);
+                    // real time: fixed wait (real-latency): the pause of the gate holder between its real hold times
                     std::thread::sleep(Duration::from_millis(2));
                 }
             });
@@ -1908,6 +1913,7 @@ fn s5_gate_fairness() {
                 if !matches!(ctx.gated(&mut hs, Kind::Release, || h::handle_release(&ctx.fs, ino, fh)), EmptyResult::Ok) {
                     errs.push(mm("release", format!("{name} failed")));
                 }
+                // real time: fixed wait (real-latency): the pace of the write load
                 std::thread::sleep(Duration::from_millis(5));
             }
             errs
@@ -1922,6 +1928,7 @@ fn s5_gate_fairness() {
                     if stop.load(Ordering::SeqCst) {
                         break 'outer;
                     }
+                    // real time: fixed wait (real-latency): the pace of the timed commit (one each second of real time)
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 let _ = ctx.fs.content().sync();
@@ -1950,12 +1957,14 @@ fn s5_gate_fairness() {
                 let waited = ns(t.elapsed());
                 drop(g);
                 if was_active { &mut active } else { &mut idle }.saturating_record(waited);
+                // real time: fixed wait (real-latency): the pace of the probe that measures the real wait of the gate
                 std::thread::sleep(Duration::from_millis(10));
             }
             (active, idle)
         });
         let t0 = Instant::now();
         while t0.elapsed() < Duration::from_secs(secs) {
+            // real time: fixed wait (real-latency): the load runs for its real time
             std::thread::sleep(Duration::from_millis(50));
         }
         stop.store(true, Ordering::SeqCst);
@@ -2107,6 +2116,7 @@ fn s7_budget_baseline() {
             let t = Instant::now();
             while !ctx.fs.test_flusher_running() {
                 assert!(t.elapsed() < Duration::from_secs(10), "seed={seed}: the S7 flusher does not run");
+                // real time: event poll: the flusher thread starts (no event; the filesystem gives only test_flusher_running)
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
