@@ -269,9 +269,6 @@ impl DirtyConfig {
     }
 }
 
-/// The start of the flusher clock (`FlushCtl::now_ms`).
-static CLOCK_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-
 /// One slice of a wait for the step in flight of a cell (with the cell
 /// unlocked; see `CellGuard::wait_step`). The waiter waits another slice
 /// only if the step made progress in this one (a store put or read of the
@@ -920,6 +917,9 @@ pub(crate) struct FlushCtl {
     pub(crate) expire_ms: AtomicU64,
     /// The hot window, in ms (`HOT_WINDOW`).
     pub(crate) hot_ms: AtomicU64,
+    /// The clock of the file system (`SliceFsFilesystem::clock`): the
+    /// flusher clock (`now_ms`) and the flusher wait read it.
+    pub(crate) clock: Arc<dyn storage_engine::Clock>,
     /// Added to the flusher clock (`test_advance_clock`); 0 in production.
     /// It is per file system, so tests that run in parallel do not move
     /// the clock of each other.
@@ -960,7 +960,7 @@ pub(crate) struct FlushCtl {
 }
 
 impl FlushCtl {
-    fn new() -> Self {
+    fn new(clock: Arc<dyn storage_engine::Clock>) -> Self {
         FlushCtl {
             flags: sync::Mutex::new(Rank::Short, FlushFlags::default()),
             wake: sync::Condvar::new(),
@@ -971,6 +971,7 @@ impl FlushCtl {
             idle_ms: AtomicU64::new(DIRTY_IDLE.as_millis() as u64),
             expire_ms: AtomicU64::new(DIRTY_EXPIRE.as_millis() as u64),
             hot_ms: AtomicU64::new(HOT_WINDOW.as_millis() as u64),
+            clock,
             clock_offset_ms: AtomicU64::new(0),
             empty_pass: raw::atomic::AtomicBool::new(false),
             throttled_now: raw::atomic::AtomicUsize::new(0),
@@ -992,10 +993,12 @@ impl FlushCtl {
         }
     }
 
-    /// The flusher clock: ms since a process epoch plus the test offset,
-    /// always at least 1 (0 means "none" in the cell times).
+    /// The flusher clock: ms of the clock of the file system plus the test
+    /// offset, always at least 1 (0 means "none" in the cell times). With
+    /// the system clock it starts at the store open; the cell times are
+    /// only compared with each other.
     pub(crate) fn now_ms(&self) -> u64 {
-        let base = CLOCK_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        let base = self.clock.now().as_millis() as u64;
         base + 1 + self.clock_offset_ms.load(Ordering::Relaxed)
     }
 
@@ -1427,6 +1430,7 @@ impl SliceFsFilesystem {
         let content = Arc::clone(io.lock().unwrap().store());
         let cs = Arc::clone(&content);
         meta.set_pre_root_sync(Arc::new(move || cs.sync().map_err(std::io::Error::other)));
+        let clock = content.clock();
         Self {
             meta: Arc::new(meta),
             io,
@@ -1460,7 +1464,7 @@ impl SliceFsFilesystem {
             step_wait_ms: AtomicU64::new(STEP_WAIT.as_millis() as u64),
             store_busy_limit_ms: AtomicU64::new(STORE_BUSY_RETRY_MAX.as_millis() as u64),
             store_busy_retries: AtomicU64::new(0),
-            flush_ctl: Arc::new(FlushCtl::new()),
+            flush_ctl: Arc::new(FlushCtl::new(clock)),
             shut_down: AtomicBool::new(false),
             final_commit_ok: AtomicBool::new(false),
             gate_xwaiters: raw::atomic::AtomicUsize::new(0),
@@ -8011,7 +8015,7 @@ mod loom_tests {
     /// `wait_for` never times out anyway. So a lost wakeup shows as a
     /// deadlock report, not as a slow pass (RESEARCH Pitfall 4).
     fn model_ctl() -> Arc<FlushCtl> {
-        let ctl = FlushCtl::new();
+        let ctl = FlushCtl::new(Arc::new(storage_engine::SystemClock::default()));
         ctl.throttle_wait_ms.store(3_600_000, Ordering::Relaxed);
         ctl.pass_ms.store(3_600_000, Ordering::Relaxed);
         ctl.running.store(true, Ordering::Release);
