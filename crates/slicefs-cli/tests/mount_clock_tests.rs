@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use slicefs::{Config, ManualClock};
-use slicefs_cli::handlers::{self as h, CreateResult, EmptyResult};
+use slicefs_cli::handlers::{self as h, CreateResult, EmptyResult, WriteResult};
 use slicefs_cli::mount::{start, StartArgs};
 use slicefs_cli::seed;
 use tempfile::TempDir;
@@ -66,5 +66,51 @@ fn a_commit_timer_commits_on_the_manual_clock() {
     // A commit can wait on the clock (a store retry): wait for the result, not for one advance.
     let used = manual.advance_until(Duration::from_millis(100), Duration::from_secs(10), || !fs.meta().has_uncommitted_changes());
     eprintln!("the commit timer committed {used:?} of the clock after the first 4 s");
+    started.stop();
+}
+
+/// A mount with no commit timer on a new store, on `manual`.
+fn mount_on(dir: &TempDir, manual: &std::sync::Arc<ManualClock>) -> slicefs_cli::mount::Started {
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let store = dir.path().join("store");
+    seed::run_seed(&common::app(None), &store, &src, None).unwrap();
+    let app = common::builder(Config::default()).clock(manual.clone()).build().unwrap();
+    start(&app, &store, &StartArgs::default(), None).unwrap()
+}
+
+/// The flusher of a mount reads the mount clock (VT-01): a small file with
+/// no more writes is not saved while the clock is below the idle time, and
+/// it is saved when the clock passes the idle time, with no real wait of
+/// the idle time. The mount has no commit timer: only the flusher can save
+/// the file. The second handle stays open (a release would save it).
+#[test]
+fn an_idle_file_is_saved_on_the_manual_clock() {
+    let _dog = watchdog();
+    let dir = TempDir::new().unwrap();
+    let manual = ManualClock::new();
+    let started = mount_on(&dir, &manual);
+    let fs = &started.fs;
+    let idle = Duration::from_secs(fs.test_dirty_config().idle_secs);
+
+    let (ino, fh) = match h::handle_create(fs, 1, "idle.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        CreateResult::Ok(ino, fh, _) => (ino, fh),
+        CreateResult::Error(e) => panic!("create: errno {e}"),
+    };
+    let data = vec![7u8; 4096];
+    assert!(matches!(h::handle_write(fs, fh, 0, &data), WriteResult::Ok(n) if n as usize == data.len()));
+    assert!(matches!(h::handle_release(fs, ino, fh), EmptyResult::Ok));
+    // A write to a file that has content makes an overlay with dirty data.
+    let fh = fs.test_open(ino, libc::O_RDWR).unwrap().0;
+    assert!(matches!(h::handle_write(fs, fh, 0, &[9u8; 512]), WriteResult::Ok(512)));
+    assert!(!fs.test_is_streaming(fh), "the file is an overlay");
+    assert!(fs.test_dirty_cost(ino) > 0, "the write is dirty");
+
+    manual.advance(idle - Duration::from_secs(1));
+    assert!(fs.test_dirty_cost(ino) > 0, "the flusher saved the file before its idle time on the mount clock");
+    // A pass can wait on the clock in a store call: wait for the result, not for one advance.
+    let used = manual.advance_until(Duration::from_millis(100), Duration::from_secs(10), || fs.test_dirty_cost(ino) == 0);
+    eprintln!("the flusher saved the idle file {used:?} of the clock after the first {:?}", idle - Duration::from_secs(1));
+    assert!(matches!(h::handle_release(fs, ino, fh), EmptyResult::Ok));
     started.stop();
 }
