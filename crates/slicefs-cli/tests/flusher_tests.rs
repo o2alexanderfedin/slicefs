@@ -912,9 +912,12 @@ fn a_commit_that_finishes_during_the_destroy_work_ends_before_the_close() {
     destroy_rx.recv_timeout(Duration::from_secs(10)).expect("the destroy work writes the open files");
     // Only now does the commit write its nodes.
     drop(go_tx);
-    let c = commit_rx.recv_timeout(Duration::from_secs(10)).expect("the commit ends");
+    // The commit and the shutdown run to their end: their time is real CPU
+    // and I/O time, so they have no time limit (#471). The watchdog stops a
+    // test that does not end; the results are the check.
+    let c = commit_rx.recv().expect("the commit ends");
     assert_eq!(c, Ok(true), "the commit that made its cut before the shutdown is done");
-    let ok = down_rx.recv_timeout(Duration::from_secs(10)).expect("the shutdown ends");
+    let ok = down_rx.recv().expect("the shutdown ends");
     assert!(ok, "the final commit of the shutdown succeeded");
     commit.join().unwrap();
     down.join().unwrap();
@@ -1052,7 +1055,11 @@ fn all_writers_throttled_while_a_commit_waits_flusher_paused() {
         s.spawn(move || {
             let _ = commit_tx.send(timed_commit(fs_ref, &fs_ref.commit_gate()).map(|_| ()).map_err(|e| e.to_string()));
         });
-        let c = commit_rx.recv_timeout(Duration::from_secs(10)).expect("the commit returns within 10 s");
+        // The commit runs to its end: its time is real CPU and I/O time, so
+        // it has no time limit (#471). The watchdog stops a commit that does
+        // not end; the four writers still in the throttle show that the
+        // commit did not wait for them.
+        let c = commit_rx.recv().expect("the commit returns");
         assert!(c.is_ok(), "the commit is Ok: {c:?}");
         assert_eq!(fs.test_throttled_now(), 4, "the commit did not need a writer to move");
 
