@@ -31,6 +31,7 @@ use slicefs_cli::filesystem::{DirtyConfig, Pause, SliceFsFilesystem, REBASE_STEP
 use slicefs_cli::flusher;
 use slicefs_cli::handlers::{self as h, WriteResult};
 use slicefs_cli::overlay::EXTENT_OVERHEAD;
+use slicefs_cli::{Clock, Config, ManualClock};
 use tempfile::TempDir;
 
 const KIB: usize = 1 << 10;
@@ -42,12 +43,19 @@ const PIECE: usize = 32 * KIB;
 const GRID: usize = 64 * KIB;
 const WAIT: Duration = Duration::from_secs(5);
 
-fn fresh_fs() -> (SliceFsFilesystem, TempDir) {
+/// A file system on a new store, opened through an `App` whose clock is a
+/// `ManualClock`. The flusher clock, the pass wait of the flusher and the
+/// throttle wait read the clock of the file system, so time moves for them
+/// only when the test calls `advance` on the returned clock.
+fn fresh_fs() -> (SliceFsFilesystem, TempDir, Arc<ManualClock>) {
     let dir = tempfile::tempdir().unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+    let manual = ManualClock::new();
+    let app = common::builder(Config::default()).clock(manual.clone()).build().unwrap();
+    let cs = slicefs_cli::open::open(&app, dir.path()).unwrap();
+    let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), cs)));
     let meta = DictMetadataStore::new(io.clone());
     let fs = SliceFsFilesystem::new(meta, io, None);
-    (fs, dir)
+    (fs, dir, manual)
 }
 
 /// No unbounded wait: if the test does not end in `limit`, abort the
@@ -63,18 +71,19 @@ fn watchdog(limit: Duration) -> mpsc::Sender<()> {
     tx
 }
 
-/// True when `f` became true within `limit`.
+/// True when `f` became true within `limit` of real time. It is for an
+/// event that another thread makes (a thread start, a kick, a writer in
+/// its wait), not for time on the clock: that moves only by `advance`.
 fn wait_until(limit: Duration, f: impl Fn() -> bool) -> bool {
     let start = Instant::now();
-    loop {
-        if f() {
-            return true;
-        }
+    while !f() {
         if start.elapsed() >= limit {
             return false;
         }
+        // real time: event poll: a condition that another thread makes true
         std::thread::sleep(Duration::from_millis(5));
     }
+    true
 }
 
 /// Stops the flusher when the scope ends. On a failed assert it also lifts
@@ -218,7 +227,7 @@ fn dirty_file(fs: &SliceFsFilesystem, file: u64, size: usize, pieces: usize) -> 
 #[test]
 fn a_writer_over_the_budget_waits_for_the_flusher() {
     let _dog = watchdog(Duration::from_secs(90));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, _clock) = fresh_fs();
     fs.test_set_dirty_limit(2 * MIB);
     // With the default budget: Q 1.5 MiB dirty, W 256 KiB.
     let q = dirty_file(&fs, 1, 4 * MIB, 48);
@@ -263,7 +272,7 @@ fn a_writer_over_the_budget_waits_for_the_flusher() {
 #[test]
 fn the_flusher_lowers_the_total() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, manual) = fresh_fs();
     fs.test_set_dirty_limit(2 * MIB);
     let a = dirty_file(&fs, 1, 4 * MIB, 48);
     let b = dirty_file(&fs, 2, 4 * MIB, 32);
@@ -273,7 +282,7 @@ fn the_flusher_lowers_the_total() {
     // past the hot window) and neither idle nor old.
     fs.test_set_dirty_idle(HOUR_MS);
     fs.test_set_dirty_expire(HOUR_MS);
-    fs.test_advance_clock(1_000);
+    manual.advance(Duration::from_millis(1_000));
     assert!(fs.test_dirty_total() >= 2 * MIB, "the total is at or above half the budget");
     let s0 = fs.test_flusher_stats();
     let st = flusher::flush_pass(&fs);
@@ -300,7 +309,7 @@ fn the_flusher_lowers_the_total() {
 #[test]
 fn a_pass_ends_when_no_step_frees() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, manual) = fresh_fs();
     fs.test_set_dirty_limit(2 * MIB);
     let a = dirty_file(&fs, 1, 4 * MIB, 48);
     let b = dirty_file(&fs, 2, 4 * MIB, 32);
@@ -310,7 +319,7 @@ fn a_pass_ends_when_no_step_frees() {
     // past the hot window) and neither idle nor old.
     fs.test_set_dirty_idle(HOUR_MS);
     fs.test_set_dirty_expire(HOUR_MS);
-    fs.test_advance_clock(1_000);
+    manual.advance(Duration::from_millis(1_000));
     fs.test_drop_every(1);
     let st = std::thread::scope(|s| {
         let (tx, rx) = mpsc::channel();
@@ -333,7 +342,7 @@ fn a_pass_ends_when_no_step_frees() {
 #[test]
 fn a_throttled_writer_writes_after_the_limit() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, manual) = fresh_fs();
     fs.test_set_dirty_limit(2 * MIB);
     let mut w = dirty_file(&fs, 1, 4 * MIB, 48);
     fs.test_pause_flusher(true);
@@ -347,15 +356,23 @@ fn a_throttled_writer_writes_after_the_limit() {
         assert!(wait_until(WAIT, || fs.test_flusher_running()), "the flusher runs");
         fs.test_set_dirty_budget(MIB);
         let (tx, rx) = mpsc::channel();
-        let (fs_ref, data) = (&fs, &data);
+        let (fs_ref, data, clock) = (&fs, &data, &manual);
         s.spawn(move || {
-            let start = Instant::now();
+            let start = clock.now();
             let r = throttled_write(fs_ref, w_fh, off, data);
-            tx.send((r, start.elapsed())).unwrap();
+            tx.send((r, clock.now().saturating_sub(start))).unwrap();
         });
-        let ((r, rebase), took) = rx.recv_timeout(Duration::from_secs(10)).expect("the writer returns");
+        // The limit of the throttle wait is on the clock of the file
+        // system: it passes only when the test moves the clock.
+        assert!(wait_until(WAIT, || fs.test_throttled_now() == 1), "the writer waits in the throttle");
+        let mut got = None;
+        manual.advance_until(Duration::from_millis(100), Duration::from_secs(10), || {
+            got = got.take().or_else(|| rx.try_recv().ok());
+            got.is_some()
+        });
+        let ((r, rebase), took) = got.expect("the writer returns");
         assert!(matches!(r, WriteResult::Ok(n) if n as usize == PIECE), "the write is in: {r:?}");
-        assert!(took >= Duration::from_millis(300), "the writer waited for the limit: {took:?}");
+        assert!(took >= Duration::from_millis(300), "the writer waited for the limit of the clock: {took:?}");
         assert_eq!(fs.test_flusher_stats().timeouts, 1, "one throttle wait reached the limit");
         assert!(rebase > 0, "the writer paid with a step of its own file");
     });
@@ -374,7 +391,7 @@ fn a_throttled_writer_writes_after_the_limit() {
 #[test]
 fn a_throttled_writer_does_not_wait_when_the_flusher_cannot_free() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, _clock) = fresh_fs();
     fs.test_set_dirty_limit(2 * MIB);
     // One dirty file only: a second file would let the flusher free memory.
     let mut w = dirty_file(&fs, 1, 4 * MIB, 48);
@@ -418,7 +435,7 @@ fn a_throttled_writer_does_not_wait_when_the_flusher_cannot_free() {
 #[test]
 fn a_write_past_half_the_budget_kicks_the_flusher() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, _clock) = fresh_fs();
     fs.test_set_dirty_limit(2 * MIB);
     let mut a = dirty_file(&fs, 1, 4 * MIB, 16);
     // With a pass interval of 60 s the flusher makes no pass by itself.
@@ -464,7 +481,7 @@ fn a_hot_file_above_half_the_budget_does_not_kick_after_an_empty_pass() {
     const WRITES: usize = 200;
     const SLOTS: usize = 16;
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, _clock) = fresh_fs();
     fs.test_set_dirty_limit(2 * MIB);
     let mut a = dirty_file(&fs, 1, 4 * MIB, SLOTS);
     fs.test_set_flush_pass(60_000);
@@ -557,7 +574,7 @@ fn spawn_writes<'s, 'e: 's>(
 #[test]
 fn stop_wakes_throttled_writers() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, _clock) = fresh_fs();
     fs.test_set_dirty_limit(2 * MIB);
     let mut files = four_writers(&fs);
     fs.test_pause_flusher(true);
@@ -600,7 +617,7 @@ fn stop_wakes_throttled_writers() {
 fn a_flusher_panic_wakes_throttled_writers() {
     const NAME: &str = "test-flusher";
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, _clock) = fresh_fs();
     fs.test_set_dirty_limit(2 * MIB);
     // Q is the largest dirty file, so the first flusher step is on Q.
     let mut q = dirty_file(&fs, 5, 4 * MIB, 24);
@@ -667,7 +684,7 @@ fn panic_text(e: Box<dyn std::any::Any + Send>) -> String {
 #[cfg(debug_assertions)]
 #[test]
 fn a_throttle_with_a_lock_held_panics() {
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, _clock) = fresh_fs();
     let r = {
         let _gate = fs.gate_shared();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fs.throttle_write()))
@@ -680,7 +697,7 @@ fn a_throttle_with_a_lock_held_panics() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_stop_with_a_lock_held_panics() {
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, _clock) = fresh_fs();
     let r = {
         let _gate = fs.gate_shared();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fs.stop_flusher()))
@@ -693,7 +710,7 @@ fn a_stop_with_a_lock_held_panics() {
 #[test]
 fn a_queued_commit_is_seen() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, _clock) = fresh_fs();
     let (ino, fh) = fs.test_create(1, "c", 0o644, 0, 0, 0).unwrap();
     fs.test_write(fh, 0, b"commit").unwrap();
     fs.test_release(ino, fh).unwrap();
@@ -1104,7 +1121,7 @@ fn all_writers_throttled_while_a_commit_waits_flusher_in_a_step() {
 #[test]
 fn the_flusher_skips_a_cell_with_a_step_in_flight() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, manual) = fresh_fs();
     fs.test_set_dirty_limit(2 * MIB);
     // With the default budget: X about 1.9 MiB dirty in its first half
     // (slots 1 to 60 of 128), Y 1 MiB. Neither passes its limit.
@@ -1139,7 +1156,7 @@ fn the_flusher_skips_a_cell_with_a_step_in_flight() {
         // token, not by the hot rule.
         fs.test_set_dirty_idle(HOUR_MS);
         fs.test_set_dirty_expire(HOUR_MS);
-        fs.test_advance_clock(1_000);
+        manual.advance(Duration::from_millis(1_000));
 
         let (p_tx, p_rx) = mpsc::channel();
         s.spawn(move || {
@@ -1168,8 +1185,8 @@ fn the_flusher_skips_a_cell_with_a_step_in_flight() {
 }
 
 // The flusher policy (plan 20-05): the idle, maximum-age and buffer-full
-// triggers, with the hot rule. The tests use the test clock of the file
-// system and one-pass calls (`flush_pass`): no flusher thread, no sleep.
+// triggers, with the hot rule. The tests move the manual clock of the file
+// system and use one-pass calls (`flush_pass`): no flusher thread, no sleep.
 
 /// The file size of the policy tests: 32 KiB pieces on a 64 KiB grid dirty
 /// at most half of a file, and these tests need up to 6.5 MiB of dirty
@@ -1182,7 +1199,7 @@ const HOUR_MS: u64 = 3_600_000;
 #[test]
 fn an_idle_file_is_flushed() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, manual) = fresh_fs();
     fs.test_set_dirty_idle(5_000);
     fs.test_set_dirty_expire(HOUR_MS);
     // 512 KiB of dirty data; the default budget is far above it.
@@ -1191,7 +1208,7 @@ fn an_idle_file_is_flushed() {
     assert!(cost >= 512 * KIB, "F is dirty: {cost}");
     let st = flusher::flush_pass(&fs);
     assert_eq!(fs.test_dirty_cost(f.ino), cost, "a pass before the idle time leaves F: {st:?}");
-    fs.test_advance_clock(6_000);
+    manual.advance(Duration::from_millis(6_000));
     let st = flusher::flush_pass(&fs);
     assert_eq!(fs.test_dirty_cost(f.ino), 0, "F's cost is 0 after the idle time: {st:?}");
     f.check(&fs, "handle open");
@@ -1201,11 +1218,11 @@ fn an_idle_file_is_flushed() {
 
 /// The idle time of the mount options reaches the flusher (plan 20-06).
 /// The clock moves past the hot window, so the hot rule does not act. The
-/// first pass is 10 s before the idle time (real time also moves the clock).
+/// first pass is 10 s before the idle time.
 #[test]
 fn a_configured_idle_time_is_used() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, manual) = fresh_fs();
     // Values that the config must replace: with them, F stays dirty.
     fs.test_set_dirty_idle(HOUR_MS);
     fs.test_set_dirty_expire(HOUR_MS);
@@ -1216,10 +1233,10 @@ fn a_configured_idle_time_is_used() {
     let f = dirty_file(&fs, 1, BIG, 16);
     let cost = fs.test_dirty_cost(f.ino);
     assert!(cost >= 512 * KIB, "F is dirty: {cost}");
-    fs.test_advance_clock(50_000);
+    manual.advance(Duration::from_millis(50_000));
     let st = flusher::flush_pass(&fs);
     assert_eq!(fs.test_dirty_cost(f.ino), cost, "a pass at 50 s leaves F (idle time 60 s): {st:?}");
-    fs.test_advance_clock(20_000);
+    manual.advance(Duration::from_millis(20_000));
     let st = flusher::flush_pass(&fs);
     assert_eq!(fs.test_dirty_cost(f.ino), 0, "F's cost is 0 at 70 s (idle time 60 s): {st:?}");
     assert_eq!(fs.test_dirty_config(), cfg, "the config reads back");
@@ -1233,10 +1250,10 @@ const FAILS: usize = 10;
 
 /// Fail the next `FAILS` flusher steps of the one dirty file, one step per
 /// pass, with the test clock moved past each back-off (at most 30 s).
-fn fail_to_the_cap(fs: &SliceFsFilesystem) {
+fn fail_to_the_cap(fs: &SliceFsFilesystem, manual: &ManualClock) {
     fs.test_fail_steps(FAILS);
     for i in 0..FAILS {
-        fs.test_advance_clock(31_000);
+        manual.advance(Duration::from_millis(31_000));
         let st = flusher::flush_pass(fs);
         assert_eq!(st.errors, 1, "pass {i}: the step failed: {st:?}");
     }
@@ -1249,25 +1266,25 @@ fn fail_to_the_cap(fs: &SliceFsFilesystem) {
 #[test]
 fn a_failed_step_backs_off() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, manual) = fresh_fs();
     fs.test_set_dirty_idle(1_000);
     fs.test_set_dirty_expire(HOUR_MS);
     // About 7.8 MiB of dirty data, more than one flusher step (4 MiB). The
     // default budget is far above it, so only the idle mode acts.
     let f = dirty_file(&fs, 1, BIG, 250);
-    fail_to_the_cap(&fs);
-    fs.test_advance_clock(15_000);
+    fail_to_the_cap(&fs, &manual);
+    manual.advance(Duration::from_millis(15_000));
     let st = flusher::flush_pass(&fs);
     assert_eq!(st.steps, 0, "15 s after the last failure the cell is in its back-off of 30 s: {st:?}");
-    fs.test_advance_clock(20_000);
+    manual.advance(Duration::from_millis(20_000));
     let st = flusher::flush_pass(&fs);
     assert_eq!(st.published, 1, "after the back-off the flusher steps the cell: {st:?}");
     // The freed step ended the back-off: a new failure gives 100 ms.
     fs.test_fail_steps(1);
-    fs.test_advance_clock(1_000);
+    manual.advance(Duration::from_millis(1_000));
     let st = flusher::flush_pass(&fs);
     assert_eq!(st.errors, 1, "the next step fails: {st:?}");
-    fs.test_advance_clock(1_000);
+    manual.advance(Duration::from_millis(1_000));
     let st = flusher::flush_pass(&fs);
     assert_eq!(st.published, 1, "1 s after that failure the flusher steps the cell again: {st:?}");
     f.check(&fs, "handle open");
@@ -1282,11 +1299,11 @@ fn a_failed_step_backs_off() {
 #[test]
 fn a_write_does_not_wait_for_a_cell_in_its_back_off() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, manual) = fresh_fs();
     fs.test_set_dirty_idle(1_000);
     fs.test_set_dirty_expire(HOUR_MS);
     let mut f = dirty_file(&fs, 1, BIG, 64);
-    fail_to_the_cap(&fs);
+    fail_to_the_cap(&fs, &manual);
     fs.test_set_flush_pass(60_000);
     fs.test_set_throttle_wait(10_000);
     let (off, data) = f.piece(100);
@@ -1312,25 +1329,25 @@ fn a_write_does_not_wait_for_a_cell_in_its_back_off() {
 #[test]
 fn an_expired_file_is_flushed() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, manual) = fresh_fs();
     fs.test_set_dirty_idle(HOUR_MS);
     fs.test_set_dirty_expire(30_000);
     // The first dirty write (slot 1) starts the age of F's dirty data.
     let mut f = overlay_file(&fs, 1, BIG);
-    fs.test_advance_clock(10_000);
+    manual.advance(Duration::from_millis(10_000));
     f.write(&fs, 2);
     let cost = fs.test_dirty_cost(f.ino);
     let st = flusher::flush_pass(&fs);
     assert_eq!(fs.test_dirty_cost(f.ino), cost, "a pass at the age of 10 s leaves F: {st:?}");
     // The age is 35 s; the last write is 25 s old.
-    fs.test_advance_clock(25_000);
+    manual.advance(Duration::from_millis(25_000));
     let st = flusher::flush_pass(&fs);
     assert_eq!(fs.test_dirty_cost(f.ino), 0, "a pass lowers F's cost to 0 at the age of 35 s: {st:?}");
     // F is dirty again: its age starts again from this write.
     f.write(&fs, 3);
     let cost = fs.test_dirty_cost(f.ino);
     assert!(cost > 0, "F is dirty again");
-    fs.test_advance_clock(10_000);
+    manual.advance(Duration::from_millis(10_000));
     let st = flusher::flush_pass(&fs);
     assert_eq!(fs.test_dirty_cost(f.ino), cost, "the age started again when F was clean: {st:?}");
     f.check(&fs, "handle open");
@@ -1341,13 +1358,13 @@ fn an_expired_file_is_flushed() {
 #[test]
 fn the_flusher_steps_the_quiet_file_first() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, manual) = fresh_fs();
     fs.test_set_dirty_idle(HOUR_MS);
     fs.test_set_dirty_expire(HOUR_MS);
     fs.test_set_hot_window(60_000);
     fs.test_set_dirty_limit(4 * MIB);
     let q = dirty_file(&fs, 1, BIG, 48);
-    fs.test_advance_clock(120_000);
+    manual.advance(Duration::from_millis(120_000));
     // H is written after the clock move: it is hot, Q is quiet.
     let h = dirty_file(&fs, 2, BIG, 96);
     let (q_cost, h_cost) = (fs.test_dirty_cost(q.ino), fs.test_dirty_cost(h.ino));
@@ -1369,7 +1386,7 @@ fn the_flusher_steps_the_quiet_file_first() {
 #[test]
 fn a_hot_file_is_left_to_its_own_writer() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, manual) = fresh_fs();
     fs.test_set_dirty_idle(HOUR_MS);
     fs.test_set_dirty_expire(HOUR_MS);
     fs.test_set_hot_window(60_000);
@@ -1387,7 +1404,8 @@ fn a_hot_file_is_left_to_its_own_writer() {
     assert_eq!(st.steps, 0, "5 passes made 0 steps on the hot file: {st:?}");
     assert_eq!(st.drops, 0, "0 drops: {st:?}");
     assert_eq!(fs.test_dirty_cost(h.ino), h_cost, "H's cost is the same after 5 passes");
-    // H's dirty data is older than 1 ms: H is expired, and still hot.
+    // H's dirty data is 1 ms old: H is expired, and still hot.
+    manual.advance(Duration::from_millis(1));
     fs.test_set_dirty_expire(1);
     flusher::flush_pass(&fs);
     let st = fs.test_flusher_stats();
@@ -1418,14 +1436,14 @@ fn a_hot_file_is_left_to_its_own_writer() {
 #[test]
 fn a_quiet_file_over_its_limit_is_flushed() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, manual) = fresh_fs();
     fs.test_set_dirty_idle(HOUR_MS);
     fs.test_set_dirty_expire(HOUR_MS);
     fs.test_set_dirty_limit(4 * MIB);
     let q = dirty_file(&fs, 1, BIG, 96);
     let cost = fs.test_dirty_cost(q.ino);
     assert!(cost >= 3 * MIB, "Q has 3 MiB dirty: {cost}");
-    fs.test_advance_clock(120_000);
+    manual.advance(Duration::from_millis(120_000));
     // Q is quiet and over its new limit; the total is far below half the
     // default budget.
     fs.test_set_dirty_limit(2 * MIB);
@@ -1441,7 +1459,7 @@ fn a_quiet_file_over_its_limit_is_flushed() {
 #[test]
 fn at_the_budget_a_hot_file_is_stepped() {
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, _clock) = fresh_fs();
     fs.test_set_dirty_idle(HOUR_MS);
     fs.test_set_dirty_expire(HOUR_MS);
     fs.test_set_hot_window(60_000);
@@ -1474,7 +1492,7 @@ fn dirty_total_stays_bounded_with_parallel_writers() {
     const FILE: usize = 8 * MIB;
     const WRITES_EACH: usize = 200;
     let _dog = watchdog(Duration::from_secs(60));
-    let (fs, _dir) = fresh_fs();
+    let (fs, _dir, _clock) = fresh_fs();
     fs.test_set_dirty_limit(2 * MIB);
     // With the default budget: about 0.9 MiB dirty per file.
     let files: Vec<Model> = (1..=WRITERS).map(|f| dirty_file(&fs, f, FILE, 28)).collect();
