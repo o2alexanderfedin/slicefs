@@ -1,177 +1,288 @@
 # SliceFS
 
-**A content-addressed, deduplicating POSIX filesystem in Rust — mountable via FUSE on macOS and Linux.**
+SliceFS is a file system in Rust with deduplication: it stores each unique
+piece of data one time. You mount it with FUSE (Filesystem in Userspace) on
+Linux and macOS, and you use it as a normal POSIX file system.
 
-SliceFS splits files into variable-sized content-addressed blocks, stores each unique block once, and presents the result as a full POSIX filesystem. Dedup is transparent: it's a daily-driver filesystem, not a backup format.
+## What it does
 
-- **Content-addressable storage** in the `chunk-store` crate: FastCDC content-defined chunking (average 8 KiB; boundaries come from the data, so a byte inserted or removed only changes the chunks near it), self-describing object IDs (a hash tag + the full 256-bit digest, BLAKE3 by default), and append-only pack files. File content and metadata nodes are both stored this way (`docs/design/chunk-store.md`).
-- **Full POSIX semantics** via [`fuser`](https://crates.io/crates/fuser) — FUSE-T on macOS, libfuse on Linux.
-- **Crash-safe**: write log with crash replay, scrub, and online and offline GC (it deletes, compacts, or punches holes in pack files).
-- **Commits and refs**: every commit is an immutable, content-addressed object. A branch is an engine branch, a tag is an engine tag, and a pin is a tag that can have an end time. `slicefs root` and `slicefs pin` make and remove branches, tags and pins, also on a mounted store ([docs/user/roots.md](docs/user/roots.md)). `slicefs mount --root <ref>` mounts a branch writable, or a tag or a pin read-only. How refs, writer leases, reader holds and local journals fit together: [docs/user/refs-overview.md](docs/user/refs-overview.md). How refs are stored: [docs/design/refs.md](docs/design/refs.md).
-- **Compression**: zstd per object (dedup works on the original bytes, before compression). `slicefs mount --compression zstd[:LEVEL]|none` sets it for the new data of a mount. 8 Boost releases (1.80 to 1.87, as tars) in one store: 6,222 MiB of data in 891 MiB (6.99x).
-- **Hash agility**: an object ID names its hash (a tag byte, then a 32-byte digest). The hashes are BLAKE3-256 (the default) and SHA-256 (`--hash sha256`). A store has one hash for all its life: `slicefs seed --hash NAME` sets it when it makes a new store, and a `mount --hash` or `seed --hash` with another hash on an existing store is refused. `slicefs rehash --to <hash> [--chunk-profile MIN/AVG/MAX] <store> <new-store>` writes a copy of a whole store with another hash and/or chunk profile: the source is not changed, a crash is finished by running the same command again, and `--dry-run` only reads (`docs/design/chunk-store.md`).
-- **Chunk profile**: `slicefs seed --chunk-profile 16/64/256 ./my-store DIR` fixes the FastCDC min/avg/max (KiB, powers of two, max at most 1024) of a new store; the default is 4/8/32. A `seed` or `mount` with another profile is refused (`docs/research/chunk-profiles.md`).
+- **Content-defined chunks.** SliceFS cuts file data into chunks with FastCDC (content-defined chunking).
+  The data sets the chunk boundaries, so an insert changes only the chunks
+  near it. The default chunk profile is 4/8/32 KiB (MIN/AVG/MAX). You set
+  another profile when you make a store (`seed --chunk-profile`, MAX at most
+  16384 KiB).
+- **One hash for each store.** An object ID is a tag byte and a 32-byte
+  digest. A store uses BLAKE3-256 (the default) or SHA-256 (`--hash sha256`).
+  The hash and the chunk profile are fixed when the store is made.
+  `slicefs rehash` writes a copy of a store with another hash or profile.
+- **Pack store.** Objects go into append-only pack files, compressed with
+  zstd (Zstandard; default `zstd:3`). File data and metadata are both objects. The
+  metadata maps are prolly trees (probabilistic B-trees).
+- **Write log.** With the default strategy `per-op`, each completed request
+  goes into the write log at once. `fsync` syncs the log. After a crash, the
+  next mount replays the log.
+- **Branches, tags and pins.** Each commit is an immutable object. A branch
+  is writable and has one writer at a time. A tag and a pin are read-only. A
+  pin can have an end time. `slicefs root` and `slicefs pin` manage them,
+  also on a mounted store.
+- **Leases.** A writer holds a lease on its branch. Another writer of the
+  same branch is refused while the lease is valid. A read-only mount holds
+  its commit, so the collector keeps it.
+- **Online GC (garbage collection).** `slicefs gc` runs beside mounts of this and of other
+  machines. A mount can also run the collector itself (`--gc-interval`).
+  `slicefs scrub` checks every object.
+- **Many writers.** Many machines can write to one store, each on its own
+  branch. A store is a local directory, or an S3 bucket (Amazon S3 or a server
+  that speaks S3) in a build with the `s3` feature.
 
-## Why SliceFS (compared with dedup in other file systems)
+## Status
 
-SliceFS is a normal mountable POSIX file system with transparent dedup, not a backup tool or an archive format. It runs on top of any existing file system on Linux and macOS: the store is a directory, with no kernel module, no own disk and no reformat.
-
-| | SliceFS | Other file systems |
-|---|---|---|
-| Block boundaries | Content-defined (FastCDC, 4-32 KiB): after an insert, the boundaries move with the data, so duplicates are still found | ZFS dedup, VDO and similar use fixed-size blocks: one byte inserted near the start shifts all later blocks, so they no longer match |
-| When dedup runs | Inline, at write, always | btrfs and XFS share data only for explicit copies (`cp --reflink`) or after an offline pass (for example `duperemove`); APFS shares only clones |
-| RAM for dedup | The chunk index is on disk (sorted runs and Bloom filters): 2.2-3.3 bytes of RAM per object; a store of 100 million objects opens in 0.49 s | Classic ZFS dedup keeps its dedup table (DDT) in RAM, commonly cited at hundreds of bytes per block, so it is often not recommended (OpenZFS 2.3 "fast dedup" lowers the cost) |
-| Compression | zstd per object, after dedup (dedup works on the original bytes) | Varies |
-| Object IDs | Content addresses (BLAKE3-256 by default): the same block has the same ID in every store, for later sync and distributed use | Block pointers local to one pool or volume |
-
-Example: 8 Boost releases (1.80 to 1.87, as tars), 6,222 MiB of data, take 891 MiB in one store (6.99x).
-
-Best fit: many similar versions of data (source trees, build output, releases, archives), and machines where ZFS dedup costs too much RAM and reflink copies are not practical.
-
-## Status and limits
-
-- Status is preview: the store format can change until the format freeze (#156). This release opens only stores of format 10; see [docs/user/upgrade.md](docs/user/upgrade.md).
-- `fsync` makes every earlier change durable, metadata included. The crash tests (50 rounds of `kill -9` and 50 rounds of container stop, Linux in Docker) pass. They do not test a power loss.
-- A file can be at most 1 TiB (`EFBIG`). One mount per store at a time.
-- SliceFS is a FUSE file system in user space. Each request has a cost, so it is slower than an in-kernel file system. Request workers: on Linux up to 8 by default, on macOS 1.
-- It is not yet a good fit for databases or VM images with heavy random I/O.
-- All guarantees, limits and known issues: [docs/user/limits.md](docs/user/limits.md).
-
-Planning artifacts live in `.planning/` (PROJECT.md, ROADMAP.md, phase plans).
+- SliceFS is a preview. The store format can change. This build reads and
+  writes stores of format 10 only. See [docs/user/upgrade.md](docs/user/upgrade.md).
+- No release is published yet. See [Releases](#releases).
+- A file can be at most 1 TiB.
+- On one machine, only one mount of a store can run at a time. A
+  `--read-only` mount is not counted.
+- SliceFS runs in user space, so each request costs more than in a kernel
+  file system.
+- For all guarantees and limits, see [docs/user/limits.md](docs/user/limits.md).
 
 ## Platforms
 
-| Platform | Status | FUSE backend |
-|----------|--------|--------------|
-| macOS (Apple Silicon / Intel) | Supported | [FUSE-T](https://www.fuse-t.org/) 1.2.x with its FSKit backend (macOS 26+; enable FUSE-T in System Settings > General > Login Items & Extensions > File System Extensions) |
-| Linux | Supported | libfuse (`fuse`, `libfuse-dev`) |
-| Windows | Deferred (v2.x+) | — |
+| Platform | FUSE | Notes |
+|---|---|---|
+| Linux | The `fuser` crate, which mounts through `fusermount3` or `fusermount` | Needs `/dev/fuse`. |
+| macOS 26 or later | [FUSE-T](https://www.fuse-t.org/) 1.2 or later, FSKit backend only | Enable FUSE-T in System Settings > General > Login Items & Extensions > File System Extensions. |
 
-Windows is not supported yet.
-
-## Repo layout
-
-```
-.
-├── crates/
-│   ├── slicefs-traits/        # The metadata traits (MetadataStore, MetaError, InodeMeta, DirEntry) and ObjectKey
-│   ├── chunk-store/           # FastCDC + BLAKE3 objects in pack files: index, zstd, crash scan, GC
-│   ├── prolly/                # Prolly trees of the metadata maps: node format, boundary rule, cursor, builder
-│   ├── metadata/              # Inodes, directories, manifests, xattrs, WAL, segments, commits, refs on engine names, GC mark
-│   └── slicefs-cli/           # `slicefs` binary — mount, unmount, seed, gc, rehash, stats, scrub, root
-├── benchmarks/
-├── .github/workflows/ci.yml   # CI: cargo test + pjdfstest (Linux), cargo test (macOS)
-└── .planning/                 # Design docs, roadmap, phase artifacts
-```
+Other platforms are not supported. SliceFS builds against a patched copy of
+`fuser` 0.19.0 in `vendor/fuser` (see
+[vendor/fuser/PATCHES.md](vendor/fuser/PATCHES.md)).
 
 ## Build
 
-Requires Rust **1.95+** (edition 2024).
+The repository has no pinned toolchain file. The crates use Rust edition
+2021 or 2024. CI builds with Rust 1.100.0 on Linux (the Docker image of
+`scripts/docker-linux-test/Dockerfile`).
+
+Install the platform parts first:
 
 ```sh
-git clone https://github.com/o2alexanderfedin/slicefs.git
-cd slicefs
-cargo build --release
-```
+# Linux (Debian or Ubuntu; the packages of the CI image)
+sudo apt-get install libfuse-dev fuse pkg-config
 
-### Platform prerequisites
-
-**macOS** — install `pkg-config` and [FUSE-T](https://www.fuse-t.org/) 1.2.x (tested with 1.2.9):
-
-```sh
+# macOS
 brew install pkg-config
 brew install macos-fuse-t/cask/fuse-t
 ```
 
-The build finds FUSE-T through the bundled `.pkgconfig/fuse.pc` shim (set in `.cargo/config.toml`); no extra environment is needed.
+On macOS the build finds FUSE-T through `.pkgconfig/fuse.pc`
+(`.cargo/config.toml` sets `PKG_CONFIG_PATH`).
 
-SliceFS builds against a patched copy of `fuser` in `vendor/fuser` (see `vendor/fuser/PATCHES.md`). Stock `fuser` 0.17 to 0.19 cannot mount on FUSE-T 1.2.x, and with older FUSE-T, `cp` into the mount hangs.
-
-**Linux** — install libfuse:
+Build the `slicefs` binary:
 
 ```sh
-sudo apt-get install libfuse-dev fuse
-sudo modprobe fuse
+git clone https://github.com/o2alexanderfedin/slicefs.git
+cd slicefs
+cargo build --release -p slicefs-cli
+# With S3 stores:
+cargo build --release -p slicefs-cli --features s3
 ```
+
+The binary is `target/release/slicefs`. Cargo features of `slicefs-cli`:
+
+| Feature | Effect |
+|---|---|
+| `s3` | Adds the S3 backend (`s3://BUCKET/PREFIX` stores). Off by default: the default binary has no S3, TLS (Transport Layer Security) or async code. |
+| `lock-stats` | Lock statistics, for tests and measurements. |
+| `deadlock-detect` | The deadlock detector of `parking_lot`, for tests. |
 
 ## Quick start
 
 ```sh
-# Create a store and seed it from an existing directory
-slicefs seed ./my-store ~/Documents
+# With no --branch, the branch name is the host name; these examples use "main"
+export SLICEFS_BRANCH=main
 
-# Mount the store
-slicefs mount --store ./my-store /tmp/sfs   # creates /tmp/sfs if missing
+# Make a store from a directory
+slicefs seed ./store ./src
 
-# Use it like any filesystem
-ls /tmp/sfs
-cp file.bin /tmp/sfs/
+# Mount it (the command stays in the foreground; it makes ./mnt if needed)
+slicefs mount --store ./store ./mnt &
 
-# Inspect
-slicefs stats ./my-store
-slicefs root list ./my-store
+# When the mount is ready:
+ls ./mnt
+cp file.bin ./mnt/
 
-# Unmount (returns when the daemon has exited and the store is free)
-slicefs unmount /tmp/sfs
+# Unmount (returns when the daemon has stopped and the store is free)
+slicefs unmount ./mnt --store ./store
 ```
 
-Run `slicefs --help` (and `slicefs <subcommand> --help`) for the full CLI.
+SIGTERM, SIGINT or SIGHUP also stop a mount cleanly. At start, the mount
+prints its worker count, for example `Workers: 4 (default)`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `slicefs mount --store STORE MOUNTPOINT` | Mount a store. `--root REF` mounts a branch writable, or a tag or a pin read-only. `--read-only` follows a branch that another machine writes. `--commit HASH --temp` mounts a commit through a temporary branch. |
+| `slicefs unmount MOUNTPOINT [--store STORE]` | Unmount. With `--store`, wait until no mount uses the store. |
+| `slicefs seed STORE SOURCE_DIR` | Copy a directory tree into a store. Makes the store if it does not exist (`--hash`, `--chunk-profile`, `--boundary-salt`). |
+| `slicefs stats STORE` | Show sizes, deduplication ratios, the store format and the chunk profile. |
+| `slicefs scrub STORE` | Read and check every object. List the files that a bad object damages. Exit status 0 when the store is clean, 1 on damage. |
+| `slicefs gc STORE` | Delete ended pins and temporary branches, then free the packs that no ref and no lease reaches. |
+| `slicefs rehash [--to HASH] [--chunk-profile P] SRC DST` | Write a copy of a store with another hash or chunk profile. `--dry-run` writes nothing. |
+| `slicefs root list\|create\|clone\|keep\|delete\|log\|commit STORE ...` | Manage branches and tags. `root commit --snapshot` also makes a tag. |
+| `slicefs pin add\|list\|rm STORE ...` | Manage pins. `pin add --ttl 7d` sets an end time (TTL, time to live). |
+
+Global options: `--branch NAME` (default: the host name), `--local-dir DIR`
+(the place of the write log), `--json`, `--config FILE`, and the `--s3-*`
+options. Run `slicefs <command> --help` for all options.
+
+Example of refs (output of a real run, IDs shortened by the tool):
+
+```sh
+$ slicefs root commit ./store -m "first" --snapshot --name v1
+note: ref 01a2623b-2fe2-7cd2-89b9-7e96925ad39f has no change since commit 1eabc4245b94eb92ca838db74027d00762a763f4a94b6f483ae424d00f5acff138; the message is not stored
+1eabc4245b94eb92ca838db74027d00762a763f4a94b6f483ae424d00f5acff138
+01a2623b-3169-7b3f-ac6c-6deed70f3fa8
+$ slicefs pin add ./store --ref v1 --name keep-v1 --ttl 7d
+01a2623b-3287-7caf-b69f-fafff6e7b008
+$ slicefs root clone ./store v1 --name dev
+01a2623b-338e-7a46-a883-4bcc64f7b2eb
+$ slicefs root list ./store
+ID          KIND    NAME     TARGET        PARENT        CREATED               EXPIRES               WRITER  FLAGS  PROPS
+01a2623b2   branch  main     abc4245b94eb  -             2026-12-10T23:12:55Z  -                     -       -      -
+01a2623b31  tag     v1       abc4245b94eb  01a2623b2fe2  2026-12-10T23:12:56Z  -                     -       -      -
+01a2623b32  pin     keep-v1  abc4245b94eb  01a2623b3169  2026-12-10T23:12:56Z  2026-12-17T23:12:56Z  -       -      -
+01a2623b33  branch  dev      abc4245b94eb  01a2623b3169  2026-12-10T23:12:56Z  -                     -       -      -
+$ slicefs gc ./store
+expiry: no ended ref
+gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
+store disk usage: before 908381 bytes (2 packs), after 908381 bytes (2 packs)
+```
+
+To mount the tag `v1` read-only: `slicefs mount --store ./store --root v1 ./mnt-v1`.
+
+## Main mount options
+
+| Option | Default | Function |
+|---|---|---|
+| `--workers N` | Linux: half the CPUs, at least 1, at most 8. macOS: 1. | Request worker threads. An explicit value can be up to 65536. |
+| `--wal-strategy S` | `per-op` | `per-op`, `flush-on-fsync`, `periodic` or `no-wal`. |
+| `--commit-interval SECS` | `30` | Commit every SECS seconds when something changed (0: only at unmount). |
+| `--gc-interval SECS` | `0` (off) | Run the collector in the mount every SECS seconds. |
+| `--compression SPEC` | `zstd:3` | `zstd`, `zstd:LEVEL` (1-22) or `none`. `none` gives the default zstd level. |
+| `--meta-cache-size SIZE` | `64M` | The maximum size in bytes of the cache of metadata nodes. |
 
 ### Dirty data (mount options)
 
-Dirty data is written file data that is not stored yet. It is kept in memory. Four `slicefs mount` options control it:
+Dirty data is file data that is written and not stored yet. It is kept in
+memory.
 
-| Option | Default | Meaning |
+| Option | Default | Function |
 |---|---|---|
-| `--dirty-budget <SIZE>` | `64M` | The most dirty data of all open files together. This is memory that the daemon may use for it. |
-| `--dirty-limit <SIZE>` | `32M`, or `--dirty-budget` if that is less | The most dirty data of one file. It must not be above `--dirty-budget`. |
-| `--dirty-idle <SECS>` | `5` | Store the dirty data of a file after this time with no write to it. |
-| `--dirty-expire <SECS>` | `30` | Store dirty data that is this old. |
+| `--dirty-budget SIZE` | `64M` | The maximum dirty data of all open files together. |
+| `--dirty-limit SIZE` | `32M`, or the budget if less | The maximum dirty data of one file. It must not be more than `--dirty-budget`. |
+| `--dirty-idle SECS` | `5` | Store the dirty data of a file after SECS seconds with no write to it. |
+| `--dirty-expire SECS` | `30` | Store dirty data that is SECS seconds old. |
 
-- SIZE is bytes, or a number with K, M or G. The units are 1024-based, so `64M` is 67108864 bytes. Each SIZE must be at least `4M`. There is no upper bound.
-- SECS must be at least 1.
-- A background flusher stores dirty data when a file is idle, when its data is old, or when the total is at half the budget or more.
-- A writer over the budget waits up to 200 ms for the flusher. Then it writes, and stores part of its own file. The write does not fail. When the flusher cannot store data (for example, after a store error), the writer stops its wait after that flusher pass.
-- A file that is written with no pause of 300 ms or more is kept under its limit by its own writer.
-- `--dirty-limit` applies to a file that is changed in place (an overlay). A file that is written from start to end (a stream) can also hold writes that come out of order. These writes can use up to 64 MiB (a fixed window), whatever the limit is.
-- With a `--dirty-budget` below 64M, a stream with out-of-order writes can become an overlay when the total reaches the budget. The file then does not go back to a stream.
+SIZE is bytes, or a number with K, M or G (1024-based). Each dirty SIZE must
+be at least `4M`. SECS must be at least 1.
 
-### Metadata cache (mount option)
+Each option in these tables also has a `SLICEFS_MOUNT_*` variable and a key in the
+`--config` file. See [docs/user/config.md](docs/user/config.md).
 
-| Option | Default | Meaning |
-|---|---|---|
-| `--meta-cache-size <SIZE>` | `64M` | The byte cap of the cache of metadata tree nodes. This is memory that the daemon may use for it, beside `--dirty-budget`. |
+## Storage backends
 
-- SIZE is bytes, or a number with K, M or G (1024-based). Any size above 0 is allowed, also below `4M`. A small cache makes metadata reads slower. It does not change any result.
-- The daemon's memory for metadata and dirty data is about `--dirty-budget` plus `--meta-cache-size`, plus small fixed buffers.
-- `--cache-size` is still accepted and has no effect.
+- **Local directory** (the default): the store is a directory. Keep the
+  write log on a local file system (`--local-dir`, default `local` in the
+  store).
+- **S3** (`--features s3`): the store is `s3://BUCKET/PREFIX`. It needs
+  `--local-dir`. The login is the standard AWS chain; other S3 servers use
+  `--s3-endpoint` and `--s3-path-style`.
 
-### Request workers (mount option)
+The `slicefs-store` binary (crate `storage-cli`) puts directories and files
+into a shared store under a name and gets them back, on a directory or on S3.
 
-| Option | Default | Meaning |
-|---|---|---|
-| `--workers <N>` | Linux: half the CPUs, at least 1 and at most 8. macOS: 1. | Request worker threads. With 1, each request runs on the FUSE reader thread. |
+More: [docs/design/storage-backends.md](docs/design/storage-backends.md).
 
-- N must be at least 1. An explicit value above 8 is allowed.
-- At start, the daemon prints the count: `Workers: <N> (set)` or `Workers: <N> (default)`.
-- More workers help parallel reads of different files. In a Linux test with 16 clients on different files, reads with 4 workers were 2.7 times as fast as with 1 worker. Writes gain little after 2 workers (1.3 times with 4 workers).
-- Each worker adds some memory. In the same test, the peak memory of the daemon was 124 MiB with 1 worker and 178 MiB with 8 workers. On Linux the daemon sets a fixed glibc mmap threshold (128 KiB) at start, so that freed memory goes back to the system. It prints `Allocator: mmap threshold 131072 bytes (fixed)`.
-- On macOS the default stays 1 until a test shows a gain on FSKit.
-- Request trace: set `SLICEFS_FUSE_TRACE=1` in the environment of `slicefs mount` to print one ENTRY line and one EXIT line on stderr for each request. It is a debug aid and is off by default (no value, or `0`). The lines slow every request, and with more than 1 worker the workers wait for each other at stderr.
-
-## Test
+## Tests and CI (continuous integration)
 
 ```sh
 cargo test --workspace
 ```
 
-Linux users can also run the POSIX conformance suite (pjdfstest) — see `.github/workflows/ci.yml` for the exact recipe.
+The FUSE tests for Linux run in Docker. They also run on macOS with a Docker VM (virtual machine):
 
-## Architecture (one paragraph)
+```sh
+scripts/docker-linux-test/run.sh all         # unit tests and FUSE smoke tests
+scripts/docker-linux-test/run.sh pjdfstest   # POSIX conformance
+```
 
-The `slicefs` binary is built from `slicefs-traits`, `metadata`, `prolly`, and `chunk-store`. The FUSE layer (`fuser`) maps VFS operations onto `DictMetadataStore`, which keeps inodes, directories, file manifests, xattrs, and refcounts in five prolly trees (store format 9); none is held whole in RAM. On write, file bytes are cut into FastCDC chunks; each chunk is stored once, under its ID (the hash tag + BLAKE3-256 digest by default), in an append-only pack file, and a file is a manifest tree of chunk IDs. At a commit, the changed tree nodes of the metadata maps are stored in the same packs (each node is stored as one value of the chunk store, so a large map costs only its changed nodes), the active pack is synced once, and a `RootUpdate` is appended to the write log in the segment files. A crash replays the log after the last root. Each commit is a content-addressed object that names its tree root; the refs (branches, tags, pins) and the leases point at commits and decide what the collector keeps.
+| Workflow | When | What |
+|---|---|---|
+| `ci.yml` | Push and pull request to `main` and `develop` | Linux in Docker: tests, FUSE smoke, live checks, pjdfstest. macOS: `cargo test --workspace`, a build with `--features s3`. Self-tests of the release scripts. |
+| `crash.yml` | Push to `main` or `ci/**`, on a schedule, by hand | Crash tests on a live mount: 50 rounds of `kill -9` and 50 rounds of container stop. A soak by hand. |
+| `safety.yml` | From `release.yml`, by hand, on a schedule | loom models, Miri, TSan (ThreadSanitizer), deadlock detection, Kani, coverage and Clippy. |
+| `fuse-t-smoke.yml` | Pull requests that change the FUSE code | A real FUSE-T mount on macOS. |
+| `macos-mounts.yml` | Push to `main` or `ci/**`, by hand | Long FUSE-T mount tests on macOS. |
+| `storage-s3.yml` | Push to `main`, by hand | The S3 backend on S3 servers in Docker, and a two-machine test. |
 
-For deep detail, see `.planning/PROJECT.md` and the per-phase artifacts under `.planning/phases/`.
+## Releases
+
+There is no published release with binaries yet. Version tags exist (the
+newest is `v2.3.0`). Build from source.
+
+The release pipeline is in progress. `release.yml` runs by hand, as a dry run
+(the default) or as a release from `main`. It runs the CI and safety gates
+and builds Linux archives (x86_64 and aarch64, musl and glibc). The macOS and
+report parts are not built yet, and they stop a release run.
+
+## Repository layout
+
+```
+crates/
+  slicefs-cli/     the `slicefs` binary: flags, config file, commands
+  slicefs/         the file system as a library: mount, commands, backends
+  metadata/        inodes, directories, manifests, write log, commits, refs
+  prolly/          prolly trees of the metadata maps
+  chunk-store/     FastCDC chunks and per-store hashes over the engine
+  object-core/     object IDs, hashers, chunk profile
+  storage-engine/  the store that many writers share: tags, branches, leases, collector
+  storage/         storage traits, local and in-memory backends
+  storage-s3/      the S3 backend
+  storage-cli/     the `slicefs-store` binary
+  slicefs-traits/  metadata traits and the object key
+benchmarks/        chunk and prolly benchmarks, fio jobs
+scripts/           Docker tests, crash tests, safety and release scripts
+vendor/fuser/      the patched fuser
+docs/              user, design and research pages
+```
+
+## Documentation
+
+User pages:
+
+- [docs/user/roots.md](docs/user/roots.md): branches, tags and pins
+- [docs/user/refs-overview.md](docs/user/refs-overview.md): refs, leases, holds and journals
+- [docs/user/config.md](docs/user/config.md): flags, variables and the config file
+- [docs/user/limits.md](docs/user/limits.md): status, crash guarantees and limits
+- [docs/user/scrub.md](docs/user/scrub.md): check a store
+- [docs/user/upgrade.md](docs/user/upgrade.md): upgrade a store
+- [docs/user/machine-id.md](docs/user/machine-id.md): the machine id
+
+Design pages:
+
+- [docs/design/chunk-store.md](docs/design/chunk-store.md): chunks and object IDs
+- [docs/design/metadata-maps.md](docs/design/metadata-maps.md): metadata maps
+- [docs/design/write-log.md](docs/design/write-log.md): write log, replay, crash tests
+- [docs/design/refs.md](docs/design/refs.md): how refs are stored
+- [docs/design/storage-many-writers.md](docs/design/storage-many-writers.md): many writers in one store
+- [docs/design/storage-backends.md](docs/design/storage-backends.md): storage backends
+- [docs/design/store-format.md](docs/design/store-format.md): store header and format policy
+- [docs/design/limits.md](docs/design/limits.md): limits of a store
+- [docs/design/composition-root.md](docs/design/composition-root.md): the composition root
+
+Research notes are in [docs/research/](docs/research/).
 
 ## License
 
