@@ -67,9 +67,11 @@ fn a_stop_ends_a_round_that_waits_for_its_grace() {
     let clock = ManualClock::new();
     let s = Arc::new(garbage_on(clock.clone()));
     let stop = Arc::new(AtomicBool::new(false));
+    // Set by the round thread right after `collect_until` returns.
+    let ended = Arc::new(AtomicBool::new(false));
     let (ready, started) = mpsc::channel();
     let round = {
-        let (s, stop, clock) = (Arc::clone(&s), Arc::clone(&stop), clock.clone());
+        let (s, stop, clock, ended) = (Arc::clone(&s), Arc::clone(&stop), clock.clone(), Arc::clone(&ended));
         std::thread::Builder::new()
             .name("collect".into())
             .spawn(move || {
@@ -79,8 +81,13 @@ fn a_stop_ends_a_round_that_waits_for_its_grace() {
                 ready.send(()).unwrap();
                 let o = CollectOptions { grace: Duration::from_secs(120), ..CollectOptions::default() };
                 let e = collect_until(&s, &TestRefs, &o, &stop);
+                // The virtual time at the end of the round. The track is still
+                // there, so the clock cannot move between the return and this
+                // read; the real-time exit of the thread is not counted.
+                let end = clock.now();
+                ended.store(true, Ordering::SeqCst);
                 drop(track);
-                e
+                (e, end)
             })
             .unwrap()
     };
@@ -88,10 +95,14 @@ fn a_stop_ends_a_round_that_waits_for_its_grace() {
     // An advance of zero returns when the round sleeps on the clock (it
     // settles the tracked thread first); then the flag is set.
     clock.advance(Duration::ZERO);
+    let before = clock.now();
     stop.store(true, Ordering::SeqCst);
-    let used = clock.advance_until(s.t.poll, Duration::from_secs(60), || round.is_finished());
-    let e = round.join().unwrap().unwrap_err();
+    // Move the clock until the round returns, not until its thread exits.
+    clock.advance_until(s.t.poll, Duration::from_secs(60), || ended.load(Ordering::SeqCst));
+    let (e, end) = round.join().unwrap();
+    let e = e.unwrap_err();
     assert!(matches!(e, Error::Stopped), "{e}");
+    let used = end.saturating_sub(before);
     assert!(used < Duration::from_secs(1), "the stop did not wait for the grace of 120 s: {used:?}");
     let done = clock.drive(s.t.poll, Duration::from_secs(60), || collect(&s, &TestRefs, &CollectOptions::default())).unwrap();
     assert_eq!(done.packs, 1, "the next round frees the pack: {done:?}");
