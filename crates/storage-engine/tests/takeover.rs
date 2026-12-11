@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use storage::SharedDir;
 use storage_engine::{BranchLog, Clock, DirHome, HostIds, ManualClock, OpenOptions, Store, Tuning, Verdict};
 
@@ -54,9 +54,8 @@ fn same_host_remount_after_a_crash_is_fast() {
     drop((w, log));
     assert!(dead.lock().unwrap().is_empty(), "the branch had no lease");
     assert!(marker.exists(), "the marker of the writer is there");
-    let start = Instant::now();
+    // The no-wait check is the hook of `no_wait()`: it panics when the open waits.
     let (w, _log) = BranchLog::open_with(&s, "b", &home(), &opts).unwrap();
-    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
     assert_eq!(*dead.lock().unwrap(), vec![Verdict::SameKernel]);
     // The takeover knows that the old writer is dead: no collector needs to wait for `expire` to see it.
     assert!(!marker.exists(), "the marker of the dead writer is gone");
@@ -721,8 +720,12 @@ fn a_copied_journal_folder_waits_for_expire() {
     assert!(told.lock().unwrap().is_empty(), "no verdict for a copy");
 }
 
+/// The store is on a `ManualClock`: the watch of one renew and one poll is
+/// checked in virtual time, not in wall time.
 #[test]
 fn a_restart_is_taken_over_on_a_dir_home() {
+    let _dog = watchdog("a_restart_is_taken_over_on_a_dir_home", Duration::from_secs(120));
+    let clock = ManualClock::new();
     let dir = tempfile::tempdir().unwrap();
     let t = Tuning {
         renew: Duration::from_secs(1),
@@ -730,7 +733,8 @@ fn a_restart_is_taken_over_on_a_dir_home() {
         expire: Duration::from_secs(60),
         ..Tuning::default()
     };
-    let s = dir_store(dir.path(), t);
+    let mut s = dir_store(dir.path(), t);
+    s.clock = clock.clone();
     let local = dir.path().join("local");
     let (opts, dead) = no_wait();
     let (w, log) = BranchLog::open_with(&s, "b", &DirHome::with_ids(&local, ids(7)), &opts).unwrap();
@@ -748,10 +752,11 @@ fn a_restart_is_taken_over_on_a_dir_home() {
             *waits.lock().unwrap() += 1;
         })), ..opts }
     };
-    let start = Instant::now();
-    let (w, _log) = BranchLog::open_with(&s, "b", &DirHome::with_ids(&local, ids(8)), &counting).unwrap();
-    assert!(start.elapsed() >= Duration::from_millis(1100), "{:?}", start.elapsed());
-    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    let start = clock.now();
+    let (w, _log) = clock.drive(s.t.poll, s.t.expire * 2, || BranchLog::open_with(&s, "b", &DirHome::with_ids(&local, ids(8)), &counting)).unwrap();
+    let used = clock.now() - start;
+    assert!(used >= s.t.renew + s.t.poll, "the open watched one renew and one poll: {used:?}");
+    assert!(used < s.t.expire, "the open did not wait for expire: {used:?}");
     assert!(*waits.lock().unwrap() > 0);
     assert_eq!(*dead.lock().unwrap(), vec![Verdict::Restarted]);
     assert_eq!(w.head().unwrap().root, commit.root);
