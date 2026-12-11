@@ -244,15 +244,56 @@ test that wants short times builds an `App` with a short `Tuning`.
 
 ### The clock
 
-The `Clock` of `App` goes into `Store::clock` of each store. So it controls the
-monotonic time of the engine: lease renewal checks, the waits for a lease,
-`expire`, and the waits of the collector.
+The `Clock` of `App` goes into `Store::clock` of each store, and so into
+the file system of each mount. After Phase 45, the clock controls each wait
+and each read of the monotonic time in `slicefs` and `storage-engine`:
 
-The `Clock` does not control these times in this phase:
+- The engine: the expiry of a lease, the wait of a takeover, the steps and
+  graces of the collector, the wait for a free upload slot, the retries of a
+  call that changed nothing, and the renewals of `build::keep_alive`.
+- The threads of a mount: the lease renew threads (writer, hold, views), the
+  collector thread, the follower, and the progress lines of a lease wait.
+- The request layer: the deadline of a request, the busy retry, the retry
+  park, the worker pool and its watchdog, the commit timer, and the unmount
+  watcher of FUSE-T.
+- The file system: the passes of the flusher, the throttle wait, and the
+  waits for a step of a file.
 
-- wall clock time: the expiry of pins, `RefId::new_v7`, commit times;
-- the `Instant::now()` that limits the progress lines of `LeaseSetup::open_options`;
-- the real sleeps of `RenewThread`, the flusher and the commit timer.
+A thread that waits between its passes waits on a `StopSignal` of the clock.
+A condvar wait gets each slice of its time from `Clock::slice` on the line of
+the wait. Thus, when a test moves the clock, the wait wakes.
+
+The `Clock` does not control these times:
+
+- The wall time: file times, the times of roots and pins, the UUIDv7 IDs
+  (unique IDs that start with a time) of refs and of `ctl/` requests, and
+  the times in log lines. A test sets the wall time of a file operation with
+  `oplog::Clock::freeze_at`.
+- Waits on other processes: the `flock` retries (`flock` is the file lock
+  call of the OS) of `store.lock` and of the `ctl/` locks, the poll of the
+  `ctl/` client for its reply, and the waits of `slicefs unmount` for the
+  daemon processes.
+- The `ctl/` server. Real client processes write its spool, so the server
+  waits on the system clock.
+- The crates `metadata`, `storage` and `chunk-store` (but not `SyncWait`).
+  Phase 45 does not change them.
+
+The API for tests:
+
+- `ManualClock` (in `storage-engine`, also exported by `slicefs`): a clock
+  that only the test moves (`advance`, `run_for`, `advance_until`, `drive`).
+  It has limits of real time. Thus a test that hangs fails and does not
+  block CI (the checks that run on each push and pull request).
+- `App::clock` gives the clock of an `App`. `AppBuilder::clock` sets it.
+- `StopSignal::with_clock` gives a stop signal on a clock.
+  `StopSignal::new` uses the system clock.
+- `TokioClock` and `S3Store::connect_with_timer` (in `storage-s3`): between
+  two tries, the S3 store waits on a tokio runtime that a test can pause.
+
+`scripts/time-inventory.sh` keeps this list, and CI runs it. The script
+fails when a new wait or time read in the production code does not use the
+clock and has no rule with a reason. It also fails when a real sleep in a
+test has no `// real time:` reason.
 
 ## The configuration keys
 
@@ -469,6 +510,6 @@ current state is in [the composition root](../composition-root.md) and in
   mount. `ManualClock` (in `storage-engine`, exported again by `slicefs`) and
   `TokioClock` (in `storage-s3`) are clocks that a test or a program can
   give to `AppBuilder::clock`.
-- The wall clock is still not virtual. The flusher, and the periods of the
-  renew thread, the collector thread and the follower of a mount, still wait
-  in real time.
+- The wall clock is still not virtual. After Phase 45, the flusher and the
+  periods of the renew threads, the collector thread and the follower of a
+  mount also wait on the clock (see [The clock](#the-clock)).
