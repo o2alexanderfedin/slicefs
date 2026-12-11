@@ -982,23 +982,33 @@ fn test_mkdir_applies_umask() {
 
 // ── simulate_rename: ctime updated ───────────────────────────────────────────
 
+/// The wall time (in seconds) of the ctime tests. The wall time is frozen
+/// (`oplog::Clock`), so a change of ctime does not need a real wait.
+const CTIME_T: i64 = 1_700_000_000;
+
+/// A new file `name` in the root, made at the wall time `CTIME_T` (its
+/// ctime); the caller keeps the guard of that freeze.
+fn file_at_t(fs: &SliceFsFilesystem, name: &str) -> (u64, slicefs_cli::oplog::Clock) {
+    let at_t = slicefs_cli::oplog::Clock::freeze_at((CTIME_T, 0));
+    let (ino, fh) = fs.test_create(1, name, S_IFREG | 0o644, 0o022, 0, 0).unwrap();
+    fs.test_release(ino, fh).unwrap();
+    assert_eq!(fs.meta().get_inode(ino).unwrap().ctime_sec, CTIME_T, "the create takes the frozen wall time");
+    (ino, at_t)
+}
+
 #[test]
 fn test_rename_updates_ctime_of_moved_inode() {
     let (fs, _dir) = fresh_fs();
-    let meta = InodeMeta::new_file(0, 0, 0, S_IFREG | 0o644);
-    let ino = fs.meta().create_inode(&meta).unwrap();
-    fs.meta().link(1, "before_rename.txt", ino).unwrap();
-
+    let (ino, _at_t) = file_at_t(&fs, "before_rename.txt");
     let ctime_before = fs.meta().get_inode(ino).unwrap().ctime_sec;
 
-    // Wait to ensure ctime changes
-    std::thread::sleep(std::time::Duration::from_millis(2));
-
+    // The rename is one second later on the wall clock.
+    let _at_t1 = slicefs_cli::oplog::Clock::freeze_at((CTIME_T + 1, 0));
     fs.simulate_rename(1, "before_rename.txt", 1, "after_rename.txt", 0).unwrap();
 
     let ctime_after = fs.meta().get_inode(ino).unwrap().ctime_sec;
-    // ctime_after should be >= ctime_before (might be equal in fast test environments)
-    assert!(ctime_after >= ctime_before, "ctime must not decrease after rename");
+    assert!(ctime_after > ctime_before, "ctime must go up after rename: {ctime_before} -> {ctime_after}");
+    assert_eq!(ctime_after, CTIME_T + 1, "the rename takes the frozen wall time");
 }
 
 // ── simulate_link: ctime updated ─────────────────────────────────────────────
@@ -1006,19 +1016,16 @@ fn test_rename_updates_ctime_of_moved_inode() {
 #[test]
 fn test_link_updates_ctime() {
     let (fs, _dir) = fresh_fs();
-    let meta = InodeMeta::new_file(0, 0, 0, S_IFREG | 0o644);
-    let ino = fs.meta().create_inode(&meta).unwrap();
-    fs.meta().link(1, "orig_link.txt", ino).unwrap();
-
+    let (ino, _at_t) = file_at_t(&fs, "orig_link.txt");
     let ctime_before = fs.meta().get_inode(ino).unwrap().ctime_sec;
 
-    // Wait to ensure ctime changes
-    std::thread::sleep(std::time::Duration::from_millis(2));
-
+    // The link is one second later on the wall clock.
+    let _at_t1 = slicefs_cli::oplog::Clock::freeze_at((CTIME_T + 1, 0));
     fs.simulate_link(ino, 1, "hard_link.txt").unwrap();
 
     let ctime_after = fs.meta().get_inode(ino).unwrap().ctime_sec;
-    assert!(ctime_after >= ctime_before, "ctime must not decrease after link");
+    assert!(ctime_after > ctime_before, "ctime must go up after link: {ctime_before} -> {ctime_after}");
+    assert_eq!(ctime_after, CTIME_T + 1, "the link takes the frozen wall time");
 }
 
 // ── test_setattr_size: closed file with content (refcount management) ─────────
