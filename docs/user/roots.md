@@ -1,6 +1,6 @@
 # Branches, tags and pins
 
-A ref is a name for one commit. This page is a manual of the `slicefs root` and `slicefs pin` commands and of the mount options that take a ref. How refs, leases, holds and journals fit together is in [refs-overview.md](refs-overview.md). How the store keeps refs is in [refs.md](../design/refs.md).
+A ref is a name for one commit. This page is a manual of the `slicefs root` and `slicefs pin` commands and of the mount options that take a ref. The basic mount and unmount steps are in [README.md](README.md). How refs, leases, holds and journals fit together is in [refs-overview.md](refs-overview.md). How the store keeps refs is in [refs.md](../design/refs.md).
 
 | Kind | Engine name | Who writes it | End time | Mount |
 |---|---|---|---|---|
@@ -124,7 +124,8 @@ Keeps a temp branch as a branch. It makes the branch `N` (or a branch with a new
 
 - `<ref>` must be a temp branch. A branch, a tag or a pin is refused.
 - A temp branch that a live writer has is refused: `... is held by a writer (a mount): unmount it first`. A refused `root keep` makes no branch.
-- A change that a crash left only in the journal of the temp branch is not in the new branch. No mount opens a temp branch again.
+- If a crash left requests in the journal of the temp branch on this machine, the command first replays them onto the temp branch and commits them. It prints the `Replayed` line on stderr. Thus the new branch has each write that the mount acknowledged. If the journal does not replay, the command stops and makes nothing: `the write log of <name> did not replay, so nothing was kept: ...`.
+- The new branch has a new ID, also without `--name`. Its parent ref is the temp branch.
 
 ## `slicefs root delete <store> <ref> [--force]`
 
@@ -212,7 +213,7 @@ Notes on the third way:
 - Without `--root`, the mount writes the branch of this host. The mount makes the branch if it is not there.
 - A mount of a tag, a pin or a temp branch prints one line at its start: `Ref: <id> (<name>), tag, read-only.` or `Ref: <id> (-), temp, writable.` (`<name>` is `-` for a ref with no name).
 - A thread of the mount renews the hold of a tag or a pin. If the hold is lost, the mount prints `the hold on <name> is lost: reads of data that the collector freed fail with an error; unmount this mount`.
-- A mount takes the lock `ctl/mounted.lock`, except a `--read-only` mount. A second mount of the same store on the same machine is refused with `<store>/ctl/mounted.lock is held by another process: another mount of this store runs on this machine`. The lock is local to one machine. A second writer of the same branch on another machine is stopped by the lease of the branch.
+- A mount takes the lock `ctl/mounted.lock`, except a `--read-only` mount. For an S3 store, the folder `ctl` is in the folder of the store in `--local-dir`. A second mount of the same store on the same machine is refused with `<store>/ctl/mounted.lock is held by another process: another mount of this store runs on this machine`. The lock is local to one machine. A second writer of the same branch on another machine is stopped by the lease of the branch.
 
 ### A temp branch: `--commit HASH --temp`
 
@@ -249,6 +250,7 @@ The mount shows a branch read-only, through a reader that holds its newest commi
 - `--follow-interval SECS` is the time between two looks at the head of the branch. The default is 10. One look reads one small record. The value 0 shows only the commit that the mount opened.
 - A new commit shows for new opens and new lookups, within the interval and the attribute time of one second.
 - A file or a folder that is open keeps its commit. A reader never sees a file change under an open handle.
+- The mount keeps at most 4 commits open at a time. When open handles use older commits and the limit is reached, the mount keeps the commit that it shows. It prints a note, and it shows the new commit after some of the old handles close.
 - A read-only mount does not take `ctl/mounted.lock`, so a writable mount of the same store can run on the same machine.
 - The mount refuses a branch that has no commit, `--follow-interval` without `--read-only`, and `--read-only` together with `--root`, `--commit`, `--temp` or `--force-takeover`.
 - If the branch is deleted, the mount keeps its last commit and prints `branch <name> has no commit now; the mount keeps the last commit that it has`.
@@ -280,13 +282,21 @@ Run the collector with `slicefs gc <store> [--grace SECS] [--name-grace SECS] [-
 
 1. It runs the expiry pass.
 2. It ends the lease of each branch whose writer is dead on this machine. Only the proof of the same boot counts. A lease of an earlier boot stays, also when the machine id is the same. The collector ends that lease after `expire` (15 minutes).
-3. It runs rounds of the collector until one round does nothing. With `--for`, it then runs rounds for that number of seconds more.
+3. It runs rounds of the collector until one round does nothing, at most 16 rounds. With `--for`, it then runs rounds for that number of seconds more.
+4. It prints the size of all packs before and after.
 
-Each round prints one line:
+A round frees the packs that no ref and no lease reaches. It also copies the live part of a pack that is one fifth dead to a new pack, and puts small packs together.
+
+The output looks like this:
 
 ```
-gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 2; damaged 0; missing 0; skipped 0
+expiry: no ended ref
+gc: freed 1 packs, 540 bytes; copied 0 bytes; expired 0; names freed 3; damaged 0; missing 0; skipped 0
+gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
+store disk usage: before 203556 bytes (3 packs), after 203016 bytes (2 packs)
 ```
+
+The first line is `expiry: removed <n> ended ref(s)` when the expiry pass deletes refs. Each round prints one `gc:` line:
 
 | Field | What it is |
 |---|---|
@@ -301,7 +311,8 @@ gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 2; damaged 0;
 - `--grace SECS` is the time between the choice of a pack and its delete. The default is 0.
 - `--name-grace SECS` is the time that a deleted name stays taken, on the clock of the process. The default is 24 hours. A new process starts the count again. So a run of `slicefs gc` frees a name only in one of two cases. The process runs for that time (use `--for SECS`). Or you give a smaller value.
 - The command takes no lock. It is safe beside mounts of this machine and of other machines. If another collector runs, the round prints `gc: another collector runs; this round is skipped`. That is not an error.
-- The exit status is 1 when a pack does not read or a live object has no pack. Run `slicefs scrub`.
+- Two readers of this machine stop the command: a mount of a store that this release can only read (see [upgrade.md](upgrade.md)), and a `slicefs rehash` that copies the store. The message is `<store> is in use: a read-only mount or a rehash reads it. Wait until it ends, then run gc again.`
+- The exit status is 1 when a pack does not read or a live object has no pack. The message is `gc: <n> packs do not read and <m> live objects have no pack: run slicefs scrub`. Run `slicefs scrub`.
 
 A writable mount can run the collector in a thread: `slicefs mount --gc-interval SECS` runs one round every SECS seconds. The default is 0 (off). A mount of a tag, a pin or a branch that is read-only does not run it.
 

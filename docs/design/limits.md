@@ -2,11 +2,11 @@
 
 This page lists the size and count limits of a SliceFS store and the code
 that sets each one. It is the design source for the user page
-`docs/user/limits.md` (milestone v2.3, issue #158).
+[docs/user/limits.md](../user/limits.md).
 
-Status: the numbers are true for store format 9 with the prolly metadata
-maps of Phase 26 (#215). The five metadata maps are prolly trees; none is
-held whole in RAM.
+Status: the numbers are true for store format 10. The five metadata maps are
+prolly trees, and none of them is held whole in RAM. Each ref is one engine
+record (see [refs.md](refs.md)).
 
 ## Summary
 
@@ -18,16 +18,24 @@ held whole in RAM.
 | Entries in one directory | no limit (one tree entry per name) | `dir_data` key grammar |
 | Length of one name | 255 bytes | `NAME_MAX` in `crates/metadata/src/store.rs` |
 | Depth checked by a rename | 2^20 ancestor levels | `MAX_ANCESTOR_STEPS` in `crates/slicefs/src/filesystem.rs` |
-| Head per store | 1: the last `RootUpdate` names one head commit and the ref that owns it (no ref after a delete of that ref) | `RootState` in `crates/metadata/src/segment/mod.rs` |
-| Mounts of one store at a time | 1; mounts of a store that this release can only read share the lock | the store lock (`lock_write_mount`, `lock_read_mount` in `crates/slicefs/src/header.rs`) |
-| Refs per store (branches, tags, pins, temp) | 16,384 (`MAX_REFS`); soft limit 10,000, measured ([ref-scale.md](../research/ref-scale.md)); see "Roots and refs" below | `crates/metadata/src/registry.rs` |
-| Registry checkpoint | 32 MiB | `MAX_CHECKPOINT_BYTES` in `crates/metadata/src/registry.rs` |
-| Stores | no limit (each store is its own folder) | — |
+| Mounts of one store on one machine | 1 writable mount or mount of a tag or a pin; a `--read-only` mount and a mount of a store that this release can only read take no `mounted.lock` | `ctl/mounted.lock` (`crates/slicefs/src/ctl.rs`); the store lock (`lock_read_mount` in `crates/slicefs/src/header.rs`) |
+| Writers of one branch | 1 at a time, on all machines | the lease in the branch record (`crates/storage-engine/src/record.rs`) |
+| Refs per store (branches, tags, pins, temp branches) | no limit in the code; `root list` and `pin list` keep every ref in RAM | `RefMap::list` in `crates/metadata/src/names.rs` |
+| Name of a ref | 255 bytes, and 240 bytes when it is encoded as a key | `MAX_NAME` in `crates/metadata/src/names.rs`, `MAX_KEY` in `crates/storage/src/shared.rs` |
+| Note of a ref | 8,192 bytes; 64 properties, a key of 64 bytes, a value of 1,024 bytes | `MAX_NOTE`, `MAX_PROPS`, `MAX_PROP_KEY`, `MAX_PROP_VALUE` in `crates/metadata/src/names.rs` |
+| End time of a ref (`--ttl`) | 3,650 days | `MAX_TTL_SECS` in `crates/metadata/src/names.rs` |
+| Commit message | 64 KiB | `MAX_MESSAGE` in `crates/metadata/src/commit.rs` |
+| Small value (a record in `name/`, `branch/`, `lease/`, `gc/`, `moved/`) | 16 MiB | `MAX_ROOT` in `crates/storage/src/lib.rs` |
+| Object | 1 MiB, or the max chunk of the profile when that is more; at most 16 MiB | `Tuning::max_object`, `Tuning::MAX_OBJECT_LIMIT` in `crates/storage-engine/src/store.rs` |
+| Pack | 32 MiB, or 4 x the max chunk; at most 64 MiB | `Tuning::for_chunk_max` in `crates/storage-engine/src/store.rs` |
+| Max chunk of a chunk profile | 16 MiB | `ChunkProfile::MAX_LIMIT` in `crates/object-core/src/lib.rs` |
+| Stores | no limit (each store is its own folder or S3 prefix) | — |
 | Prolly tree entry (key and value) | 2,048 bytes | `MAX_ENTRY` in `crates/prolly/src/lib.rs` |
 | Prolly key | 1,024 bytes | `MAX_KEY` |
 | Prolly node | 16 KiB when written; readers accept up to 32 KiB | `NODE_MAX`, `MAX_NODE_MAX` |
 | Root record | 197 bytes | `crates/metadata/src/store.rs` |
-| Store header (`FORMAT` file) | 64 KiB | `MAX_HEADER` in `crates/slicefs/src/header.rs` |
+| Page of a manifest list | 64 KiB | `MAX_PAGE_BYTES` in `crates/metadata/src/manifest_pages.rs` |
+| Store header (the object of the tag `sys/format`) | 64 KiB | `MAX_HEADER` in `crates/slicefs/src/header.rs` |
 | Length of one xattr name | 1 to 255 bytes | `XATTR_NAME_MAX` in `crates/metadata/src/xattr.rs` |
 | Xattrs per file, and their total size | no limit; memory per call is bounded | "Xattrs" below |
 
@@ -38,12 +46,12 @@ held whole in RAM.
   `MAX_FILE_SIZE`, else the call fails with `EFBIG`. A Kani proof covers the
   check on all inputs.
 - The content of a file is cut into chunks with FastCDC (default 4/8/32 KiB:
-  minimum, average, maximum). The chunk list of a file (its manifest) is a
-  content-cut tree, so the daemon memory per file stays bounded at any file
-  size (#98).
-- The manifest grows with the file at about 33 bytes per chunk. With the
-  default average chunk of 8 KiB, a 1 TiB file has about 4 GB of manifest
-  nodes. They are read and written node by node.
+  minimum, average, maximum). The chunk list of a file is a content-cut tree,
+  so the daemon memory per file stays bounded at any file size (#98).
+- The manifest grows with the file at about 41 bytes per chunk (an
+  `ObjectId` and a length). With the default average chunk of 8 KiB, a 1 TiB
+  file has about 5 GB of manifest nodes. They are read and written node by
+  node.
 
 ## Files and directories in a store
 
@@ -60,10 +68,10 @@ held whole in RAM.
   number and the entry name. One directory can have any number of entries,
   and one change in a directory touches one path of nodes. `.` and `..` are
   stored as entries. Readdir is a range scan in name byte order.
-- **Readdir paging:** each open directory handle keeps a resume cursor: the
+- **Readdir in pages:** each open directory handle keeps a resume cursor: the
   offset and the name of each entry of its last reply. The next readdir at
   one of those offsets resumes the range scan after that name. So a full
-  listing reads each entry once, and a name that is created or removed
+  list reads each entry once, and a name that is created or removed
   between two replies does not make another entry come twice or not at all.
 - **Cost to note:** an offset other than 0 that is not in the last reply of
   the handle (for example a seekdir to an older offset) is an entry index:
@@ -71,82 +79,71 @@ held whole in RAM.
   directory changed since that offset was given, an entry can be skipped or
   repeated. Memory stays bounded: one reply of names per open handle.
 
-## Roots and refs
+## Refs, mounts and the collector
 
-The design is in [registry.md](registry.md).
+The design of refs is in [refs.md](refs.md). The protocol of leases, holds
+and the collector is in [storage-many-writers.md](storage-many-writers.md).
 
-- A store has one head: the commit of the last `RootUpdate` record and the
-  ref that owns it (no ref after an offline delete of that ref). A mount that opens another branch first moves the head
-  to that branch (a switch record). GC keeps the head and the commit of
-  every ref, with their trees.
-- One mount at a time can use a store: a writable mount, and a tag or a pin
-  mount, hold the exclusive store lock. The one exception is a store that
-  this release can only read: its mounts are read-only and share the lock.
-- A tag is a ref to a commit. A commit names its tree root, and trees
-  share nodes with each other until they change. `slicefs root` and
-  `slicefs pin` make and remove refs, offline or through the mount of the
-  store (the `ctl/` spool). `slicefs mount --root <ref>`
-  mounts a branch writable, and a tag or a pin read-only.
-- **Limit to note:** the ref registry is held whole in RAM
-  (`Registry` in `crates/metadata/src/registry.rs`). It is stored whole in
-  each `RootUpdate` record of the write log (the registry checkpoint). The
-  soft limit is 10,000 refs, measured in
-  [docs/research/ref-scale.md](../research/ref-scale.md): with 10,000 refs
-  that have short names a commit takes 95 to 104 ms (85 ms with 1 ref). The
-  run measured a checkpoint of 768,900 bytes with the checkpoint version 1;
-  version 2 has a fixed part 7 bytes larger, so the same refs now give
-  768,907 bytes. The hard caps are 16,384 refs and a 32 MiB checkpoint. More refs would break the rule that no list grows without
-  limit in RAM. A registry as a prolly tree is later work.
-- GC gets its roots from the registry, plus the head. The mark keeps an
-  exact visited set of tree nodes for each map (internal nodes and leaves,
-  with leaves at most a quarter of it), at most 262,144 entries. That is
-  about 18 MiB of RAM when full, and up to about 27 MiB for a short time
-  while a hash table grows (the old and the new table exist together). A node that
-  an earlier root of the same mark has walked is skipped before it is read.
-  So refs whose trees share nodes cost one walk plus their changed paths.
-  Measured on a 1,000,000-file state whose files share their content (so
-  the time is the tree walk): the mark takes 3.95 s with 1 root,
-  4.03 s with 100 roots and 11.24 s with 10,000 roots, which is less than
-  1 ms for each extra root. The leaves fit in the set only up to about
-  2,000,000 files, and all refs of one mark share that leaf quota. Past it,
-  an extra ref reads again the leaves under the level-1 nodes that its
-  changes reach. The temp-space check of the mark counts the leaves of the
-  largest ref and about 3 new leaves for each other ref. The refs that fit
-  in the quota count 4,096 sorter keys each, and the other refs count about
-  131,072 each. At 1,000,000 files, 10,908 extra refs fit.
-  Past the caps of the set, the cost grows toward one walk per ref. Scrub
-  does not skip nodes.
-- A GC copies the registry once for each part, inside the gate hold of its
-  start. It keeps the first copy for the whole run, so a ref that is deleted
-  during a GC keeps its objects until the run ends. A ref or a head commit
-  that is made between parts is rooted too.
-- A ref made from a raw commit hash is verified first (its commit and the
-  whole state it names must read). It is refused while a GC runs
-  (`GcRunning`; retry after the GC). If a GC began during each of its two
-  verifies and none runs at the end, it is refused with
-  `GcChangedDuringVerify` (retry later). A target that is not whole is refused
-  (`TargetUnresolved`). A ref to the head or to a commit that a ref already
-  names is made as before. `root create` makes its commit after it reads the
-  GC state, and it writes the ref only when the GC state is the same
-  (`put_ref_fresh`), so it works during a GC; when a GC began in between, it
-  makes the commit again once. The verify of a state of 1,000,000 files took
-  7142.1 ms (a ref at the head: 19.9 ms); see
-  [Raw-hash ref verify](../research/ref-scale.md#raw-hash-ref-verify).
-- `GcRoots::push_commit` is quadratic in the number of distinct commits:
-  445 ms for 10,000 and 1,193 ms for 16,384 synthetic pairs (measured). It
-  runs once for each GC part. It is not fixed; the hard cap of 16,384 refs
-  bounds it.
-- One namespace over many stores (a global root) does not exist yet.
+- Each ref is one record in the store: a branch in the space `branch/`, a
+  tag or a pin in the space `name/`. Each branch has its own head. A commit
+  changes only the record of its branch, with one compare and swap. There is
+  no head of the whole store.
+- **One mount of a store on one machine.** A writable mount, and a mount of
+  a tag or a pin, hold an exclusive `flock` on `ctl/mounted.lock` from the
+  start to the end of the stop. A second such mount of the same store on the
+  same machine is refused while that lock is held, also for another branch.
+  A `--read-only` mount takes no `mounted.lock`: it serves no request and
+  fences no writer, so it can run beside a writer of the same store. A mount
+  of a store that this release can only read (an unknown `ro_compat` flag)
+  makes no `ctl/` folder. It holds the store lock shared, so many such mounts
+  can run together. On a file system with no `flock`, there is no lock.
+- **One writer of a branch on all machines.** The lease of the writer is in
+  the branch record. A second writer of the same branch gets `BranchBusy`.
+  Two branches share no value, so their writers on other machines never wait
+  for each other.
+- **Refs have no count limit in the code.** `RefMap::list` gives every ref in
+  one vector, so `root list`, `pin list` and the ref checks of `rehash` keep
+  every ref in RAM.
+- A ref is made from a commit with one create-once (a tag or a pin) or one
+  create of a branch record. A pin, a tag or a temporary branch of a commit
+  that is not the head of its source walks the closure of that commit
+  (`keep_closure` in `crates/metadata/src/closure.rs`). It pins each object
+  into the writer of the new ref, so the collector keeps the pack of each
+  object. The walk streams: one path of nodes at a time, so RAM does not grow
+  with the state. The time grows with the state: the walk reads every node.
+  When a round of the collector condemned or doomed the pack of an
+  object, that object gives no hit, and the call is refused.
+- A temporary branch of `--commit <hash> --temp` has an end time 24 hours
+  after the start of the mount (`TEMP_TTL_SECS` in
+  `crates/slicefs/src/mount_target.rs`).
+- **The collector.** `slicefs gc` and the collector thread of a mount
+  (`--gc-interval`) run the engine collector (`storage_engine::collect`)
+  with the links of SliceFS (`metadata::refs::SliceRefs`). It walks the
+  commit of each tag, each branch head, each tag that a writer publishes now,
+  and each hold. It follows the links of each object by its kind (see
+  "Object kinds" in [store-format.md](store-format.md#object-kinds)). It does
+  not follow the parents of a commit, so the length of a history does not add
+  to the cost.
+- **Collector memory.** The live set and the places of the objects are in
+  sorted temp files (`object_core::extsort`: sort chunks of 4 MiB, at most 32
+  merge inputs). The pack index keeps a fixed number of entries in RAM
+  (`Tuning::index_in_ram`, 32,768) and the rest in temp files. The check of
+  the live names after step 8 keeps one count and one 128-bit sum, not a
+  list. One collector process keeps one entry in RAM for each hold that it
+  saw (`HoldWatch`).
+- **Collector rounds.** One `run_rounds` call does rounds until one round
+  does nothing, and at most 16 rounds (`MOST_ROUNDS` in
+  `crates/slicefs/src/collector.rs`).
 
 ## Metadata entries
 
-Store format 9 keeps five metadata maps, each a prolly tree (layout a):
+Store format 10 keeps five metadata maps, each a prolly tree (layout a):
 
 | Map | Key | Value |
 | --- | --- | --- |
 | `inode_data` | inode number (8 bytes, big endian) | the inode record, inline (56 or 72 bytes) |
 | `dir_data` | directory inode number + entry name | child inode number + file type (9 bytes) |
-| `manifest_data` | inode number | 33-byte `ObjectKey` of the file's manifest |
+| `manifest_data` | inode number | 33-byte `ObjectKey` of the root page of the manifest list of the file |
 | `xattr_data` | inode number + xattr name | tag byte + inline value or `ObjectKey` of a spilled value |
 | `refcounts` | 33-byte content key | 8-byte count |
 
@@ -156,8 +153,7 @@ the tree holds the key of an object that holds the value.
 
 ## Xattrs
 
-Each xattr is its own entry in `xattr_data` (owner decision of Phase 26,
-2026-11-27):
+Each xattr is its own entry in `xattr_data`:
 
 - Key: the inode number (8 bytes, big endian) and then the xattr name.
 - Value: one tag byte, then either the value bytes (when key and value fit in
@@ -177,10 +173,6 @@ What this gives:
   total size of the file's xattrs. So SliceFS needs no limit of its own on
   xattrs for memory safety. On Linux the kernel limits one value to 64 KiB and
   one name list to 64 KiB.
-
-This replaces the earlier design, where all xattrs of a file were one
-serialized set, inline or spilled as one object. With that design a file with
-many or large xattrs had to be read and written whole in RAM.
 
 setxattr checks the flags `XATTR_CREATE` and `XATTR_REPLACE` in the same
 inode hold as the set: `XATTR_CREATE` on a name that exists is EEXIST,

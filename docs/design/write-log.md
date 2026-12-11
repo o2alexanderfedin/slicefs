@@ -204,12 +204,17 @@ of the rank `Rank::Store` is held.
 - After a failed write or sync of the log, every fsync fails with `EIO`
   until the next commit. A journal whose sync failed stays broken until the
   next open.
+- When the flush part of an fsync meets a busy store, the request is parked
+  and tried again on the retry thread. The sync of the log then runs on that
+  thread, before the reply. See
+  [request-handling.md](request-handling.md#the-retry-park).
 
 ## Commit changes
 
 A commit has two halves (`commit_cut`):
 
-1. Under the commit gate, held exclusively (no request runs): write the
+1. Under the commit gate, held exclusively (no request runs; see
+   [request-handling.md](request-handling.md#the-commit-gate)): write the
    streamed part of each open write handle into its manifest (an ended
    clone, as fsync does). An overlay is not hashed. Then
    `begin_commit_with` takes the metadata state and cuts the log: the

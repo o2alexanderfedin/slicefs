@@ -70,7 +70,10 @@ A mount of a tag or a pin, and each command that reads a commit, holds the commi
 
 ## Local journals
 
-The journal of a branch is a directory and a lock file in the folder that `--local-dir` names. The default folder is `local` in the store folder. One `--local-dir` can serve many stores. Each store gets its own subfolder `store-<digest>` in it. The digest is a keyed digest of the place of the store (the path, or the S3 server, bucket and prefix). Thus the stores share no file.
+The journal of a branch is the directory `<branch>.journal` and the lock file `<branch>.lock` on this machine. Their folder is:
+
+- Without `--local-dir`: the folder `local` in the store folder. An S3 store has no store folder, so it needs `--local-dir`.
+- With `--local-dir DIR`: the subfolder `store-<digest>` of `DIR`. The digest is a keyed digest of the place of the store (the path, or the S3 server, bucket and prefix). Thus one `DIR` can serve many stores, and the stores share no file. If `DIR` is the folder `local` of the store, there is no subfolder.
 
 - The mount writes each request to the journal at once (the default `--wal-strategy` is `per-op`). A call of `fsync` or a commit makes it survive a power loss.
 - The next mount of the branch replays the requests that no commit covers.

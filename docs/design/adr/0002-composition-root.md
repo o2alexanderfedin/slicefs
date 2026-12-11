@@ -454,3 +454,21 @@ globals. Plan 08 deletes it.
 - A `fuse` feature that removes the FUSE code from the library.
 - The NVMe backend (it will be a new `impl Backend`).
 - A `SLICEFS_CONFIG` variable or a default path of the config file.
+
+## Note, 2026-12-10
+
+This record is the decision as it was made. The code moved on after it. The
+current state is in [the composition root](../composition-root.md) and in
+[clocks.md](../clocks.md). The main changes:
+
+- The library modules are in the crate `slicefs` (`crates/slicefs/src`), not
+  in `crates/slicefs-cli/src`. The file paths with line numbers above are of
+  the code before the move.
+- The `Clock` of `App` now also controls the deadline of a request, the
+  retry park, the worker pool, the commit timer and the unmount watcher of a
+  mount. `ManualClock` (in `storage-engine`, exported again by `slicefs`) and
+  `TokioClock` (in `storage-s3`) are clocks that a test or a program can
+  give to `AppBuilder::clock`.
+- The wall clock is still not virtual. The flusher, and the periods of the
+  renew thread, the collector thread and the follower of a mount, still wait
+  in real time.
