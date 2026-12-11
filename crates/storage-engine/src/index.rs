@@ -110,18 +110,21 @@ pub struct PageCache {
     pages: Mutex<Pages>,
 }
 
+/// A page in the cache: the run and the offset of the page in its file.
+type Key = (u64, u64);
+
 #[derive(Default)]
 struct Pages {
-    /// (run, offset) to the page and its tick.
-    map: BTreeMap<(u64, u64), (Arc<[u8]>, u64)>,
+    /// The page and its tick.
+    map: BTreeMap<Key, (Arc<[u8]>, u64)>,
     /// The ticks, the oldest first.
-    order: BTreeMap<u64, (u64, u64)>,
+    order: BTreeMap<u64, Key>,
     tick: u64,
     bytes: usize,
 }
 
 impl Pages {
-    fn get(&mut self, key: (u64, u64)) -> Option<Arc<[u8]>> {
+    fn get(&mut self, key: Key) -> Option<Arc<[u8]>> {
         let (page, tick) = self.map.get_mut(&key)?;
         self.order.remove(tick);
         self.tick += 1;
@@ -130,7 +133,7 @@ impl Pages {
         Some(page.clone())
     }
 
-    fn remove(&mut self, key: (u64, u64)) {
+    fn remove(&mut self, key: Key) {
         if let Some((page, tick)) = self.map.remove(&key) {
             self.order.remove(&tick);
             self.bytes -= page.len();
@@ -148,7 +151,7 @@ impl PageCache {
 
     /// The page at an offset of a run. On a miss `load` reads it, with no
     /// lock held; a page that is larger than the budget is not kept.
-    fn get(&self, key: (u64, u64), load: impl FnOnce() -> Result<Arc<[u8]>>) -> Result<Arc<[u8]>> {
+    fn get(&self, key: Key, load: impl FnOnce() -> Result<Arc<[u8]>>) -> Result<Arc<[u8]>> {
         if let Some(page) = self.pages.lock().unwrap().get(key) {
             return Ok(page);
         }
