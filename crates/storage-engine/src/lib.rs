@@ -21,6 +21,7 @@ pub mod liveness;
 mod pack;
 mod reader;
 mod record;
+pub mod snapshot;
 mod store;
 mod writer;
 
@@ -33,9 +34,8 @@ pub use error::{Error, Result};
 pub use liveness::{Alive, HostIds, Verdict, judge};
 pub use object_core::ObjectId;
 pub use pack::{object_id, BIG_OBJECT};
-/// The place of an entry of the index, for `benchmarks/index-bench`.
-#[cfg(feature = "index-internals")]
-#[doc(hidden)]
+/// The place of an object in a pack: in the index, in
+/// `benchmarks/index-bench`, and in the location table of a snapshot object.
 pub use pack::Loc;
 pub use storage::WriterId;
 pub use reader::{Reader, walk};
