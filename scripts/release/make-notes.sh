@@ -112,9 +112,115 @@ self_test() {
   st_done
 }
 
+# The musl speed (owner decision 2026-12-10: glibc is the Linux build to use).
+# Source: the allocator spike of plan 50-06 (x86_64, local Docker, 3 rounds,
+# median of each phase): with 2 workers, read 0.16 of glibc, random check
+# 0.50, metadata 0.51, writes about the same. Change it only with a new
+# measurement.
+MUSL_SPEED="It is slower than the glibc build. With 2 workers, the musl build reads at about 0.16 of the glibc speed, and random checks and metadata operations run at about half of the glibc speed. Writes run at about the same speed. (Measured on x86_64 in Docker on one host, 3 rounds.)"
+
 notes() {
-  die "not done"
+  local v="$1" sha="$2" mode="$3" dist="$4" meta="$5" root="${NOTES_ROOT:-$REPO_ROOT}"
+  local out="$meta/RELEASE-NOTES.md" fmt n glibc features rust body repo h bytes p
+  printf '%s\n' "$v" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || die "bad version: '$v'"
+  printf '%s\n' "$sha" | grep -Eq '^[0-9a-f]{40}$' || die "SHA must be 40 hex digits: '$sha'"
+  case "$mode" in pr|dry-run|release) ;; *) die "MODE must be pr, dry-run or release, not '$mode'" ;; esac
+  [ -d "$dist" ] || die "no such folder: $dist"
+  [ -d "$meta" ] || die "no such folder: $meta"
+  # The store format: exactly one line.
+  n=$(grep -Ec '^pub const FORMAT_NUMBER: u32 = [0-9]+;$' "$root/crates/slicefs/src/header.rs" || true)
+  [ "$n" = 1 ] || die "want exactly one 'pub const FORMAT_NUMBER: u32 = N;' line in crates/slicefs/src/header.rs, found $n"
+  fmt=$(sed -n -E 's/^pub const FORMAT_NUMBER: u32 = ([0-9]+);$/\1/p' "$root/crates/slicefs/src/header.rs")
+  # The macOS needs of the notes must be those of the README platform table.
+  grep -Eq '^\| macOS 26 or later \|.*FUSE-T.* 1\.2 or later, FSKit backend only' "$root/README.md" \
+    || die "README.md no longer says macOS 26 or later with FUSE-T 1.2 or later (FSKit): change the runtime needs of make-notes.sh too"
+  glibc=$(cat "$meta/min-glibc.txt" 2>/dev/null || true)
+  printf '%s\n' "$glibc" | grep -Eqx '[0-9]+\.[0-9]+' || die "no valid $meta/min-glibc.txt (assemble.sh writes it): '$glibc'"
+  features=$(grep -v -e '^#' -e '^[[:space:]]*$' "$root/scripts/release/features.txt" | head -n 1)
+  [ -n "$features" ] || die "no feature line in scripts/release/features.txt"
+  rust=$(sed -n -E 's/^  RUST_STABLE: *"?([^" ]+)"? *$/\1/p' "$root/.github/workflows/safety.yml" | head -n 1)
+  [ -n "$rust" ] || die "no RUST_STABLE pin in .github/workflows/safety.yml"
+  if [ -f "$root/docs/releases/$v.md" ]; then
+    body=$(cat "$root/docs/releases/$v.md")
+  elif [ "$mode" = release ]; then
+    die "release mode needs the release text docs/releases/$v.md"
+  else
+    body="Dry run of $(printf '%s' "$sha" | cut -c1-7): the release text is written before the real release."
+  fi
+  if [ "$mode" != pr ]; then
+    [ -f "$dist/SAFETY-REPORT.md" ] || die "$mode mode needs SAFETY-REPORT.md in $dist"
+    [ -f "$meta/bench.md" ] || die "$mode mode needs bench.md in $meta"
+  fi
+  repo="${GITHUB_REPOSITORY:-o2alexanderfedin/slicefs}"
+  p="slicefs-$v"
+  {
+    echo "# SliceFS $v"
+    echo
+    printf '%s\n' "$body"
+    echo
+    echo "## Store format"
+    echo
+    echo "This release reads and writes store format $fmt only."
+    echo
+    echo "## Runtime needs"
+    echo
+    echo "Linux: use the glibc build, \`$p-linux-x86_64-gnu.tar.gz\` or \`$p-linux-aarch64-gnu.tar.gz\`. It needs glibc $glibc or later."
+    echo
+    echo "Use the musl build, \`$p-linux-x86_64-musl.tar.gz\` or \`$p-linux-aarch64-musl.tar.gz\`, only on Alpine or on a host with an older glibc. The musl binary is static. $MUSL_SPEED"
+    echo
+    echo "Each Linux build needs \`fuse3\` (\`fusermount3\`) and \`/dev/fuse\`."
+    echo
+    echo "macOS: \`$p-macos-universal.tar.gz\` needs macOS 26 or later and FUSE-T 1.2 or later with its FSKit backend. The binary is not signed."
+    echo
+    echo "## Build"
+    echo
+    echo "- Commit: \`$sha\`"
+    echo "- Targets: \`x86_64-unknown-linux-gnu\`, \`aarch64-unknown-linux-gnu\`, \`x86_64-unknown-linux-musl\`, \`aarch64-unknown-linux-musl\`, macOS universal (\`aarch64-apple-darwin\` and \`x86_64-apple-darwin\`)"
+    echo "- Cargo features: \`$features\`"
+    echo "- Rust: $rust"
+    echo
+    echo "## Verify"
+    echo
+    echo "Check the files against \`SHA256SUMS\` (on macOS: \`shasum -a 256 -c SHA256SUMS\`):"
+    echo
+    echo '```'
+    echo "sha256sum -c SHA256SUMS"
+    echo '```'
+    echo
+    echo "Check the build provenance of an archive:"
+    echo
+    echo '```'
+    echo "gh attestation verify $p-linux-x86_64-gnu.tar.gz -R $repo"
+    echo '```'
+    echo
+    echo "## Safety gates"
+    echo
+    if [ -f "$dist/SAFETY-REPORT.md" ]; then
+      # One level down for each heading outside a code block.
+      awk '/^(```|~~~)/ { f = !f } !f && /^#/ { $0 = "##" $0 } { print }' "$dist/SAFETY-REPORT.md"
+    else
+      echo "A pull request check runs no safety gate."
+    fi
+    echo
+    echo "## Benchmarks"
+    echo
+    if [ -f "$meta/bench.md" ]; then
+      cat "$meta/bench.md"
+    else
+      echo "A pull request check runs no benchmark."
+    fi
+  } > "$out"
+  local IFS='|'
+  for h in $NOTES_HEADINGS; do
+    grep -Fxq -- "$h" "$out" || die "the notes have no heading '$h'"
+  done
+  unset IFS
+  bytes=$(LC_ALL=C wc -c < "$out" | tr -d ' ')
+  [ "$bytes" -le 120000 ] || die "the notes have $bytes bytes, more than 120000 (the release body limit)"
+  echo "NOTES ok file=$out bytes=$bytes format=$fmt"
 }
+
+NOTES_HEADINGS="## Store format|## Runtime needs|## Build|## Verify|## Safety gates|## Benchmarks"
 
 case "${1:-}" in
   --self-test) self_test ;;

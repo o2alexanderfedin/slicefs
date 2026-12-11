@@ -163,8 +163,59 @@ jobs:
       full: ${{ needs.plan.outputs.full }}
       release: ${{ needs.plan.outputs.release }}
 
-  tag:
+  # The one release file set (REL-02 #182, REL-05 #185), in every run: the
+  # archives, the SBOM and (full runs) the safety files, with SHA256SUMS; the
+  # release notes; the draft payload, checked by publish.sh check-only with the
+  # read token (no write call). tests and safety are skipped in a pull request,
+  # and that is no failure.
+  assemble:
     needs: [plan, check, tests, safety, audit, assets, linux, macos, reports]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.check.result == 'success' && needs.audit.result == 'success' && needs.assets.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success' && needs.reports.result == 'success' && (needs.tests.result == 'success' || (needs.tests.result == 'skipped' && needs.plan.outputs.full != 'true')) && (needs.safety.result == 'success' || (needs.safety.result == 'skipped' && needs.plan.outputs.full != 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # One folder per artifact: in/pkg-<platform>/, in/report-<name>/.
+      - name: Download the archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: ${{ runner.temp }}/in
+      - name: Download the reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: report-*
+          path: ${{ runner.temp }}/in
+      - name: The file set, SHA256SUMS, the notes and the payload check
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pr=""
+          if [ "$MODE" = pr ]; then pr=--pr; fi
+          bash scripts/release/assemble.sh "$VERSION" "$RUNNER_TEMP/in" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/meta" $pr
+          bash scripts/release/make-notes.sh "$VERSION" "$SHA" "$MODE" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/meta"
+          TAG="$VERSION" DIST="$RUNNER_TEMP/dist" META="$RUNNER_TEMP/meta" bash scripts/release/publish.sh check-only
+      - name: Keep the file set
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+      - name: Keep the notes and the payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-meta
+          path: |
+            ${{ runner.temp }}/meta/RELEASE-NOTES.md
+            ${{ runner.temp }}/meta/payload.json
+          if-no-files-found: error
+
+  tag:
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, reports, assemble]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5

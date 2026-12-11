@@ -165,10 +165,125 @@ self_test() {
   st_done
 }
 
-stage_check_only() { die "not done"; }
-stage_draft() { die "not done"; }
-stage_tag() { die "not done"; }
-stage_publish() { die "not done"; }
+refuse() { echo "publish.sh: refused: $*" >&2; exit 1; }
+
+# The owner rule: no write outside a release run from main. Only gh and git calls
+# that come after this function can write.
+guard() {
+  if [ "${PUBLISH_SELFTEST:-}" = 1 ]; then
+    local p d want url
+    [ -n "${GH:-}" ] || refuse "self-test: GH is not set"
+    p=$(command -v "$GH") || refuse "self-test: GH not found: $GH"
+    d=$(cd "$(dirname "$p")" && pwd -P)
+    want=$(cd "$HERE/testdata/publish" && pwd -P)
+    [ "$d" = "$want" ] || refuse "self-test: GH must be the stub in scripts/release/testdata/publish, not $p"
+    [ "${REPO:-}" = selftest/selftest ] || refuse "self-test: REPO must be selftest/selftest, not '${REPO:-}'"
+    url=$(git remote get-url origin 2>/dev/null) || refuse "self-test: no origin remote"
+    case "$url" in /*) ;; *) refuse "self-test: origin must be a local path, not $url" ;; esac
+    unset GH_TOKEN GITHUB_TOKEN
+    return 0
+  fi
+  [ "${GITHUB_ACTIONS:-}" = true ] || refuse "GITHUB_ACTIONS is not true (only GitHub Actions can write a release)"
+  [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] || refuse "GITHUB_EVENT_NAME is '${GITHUB_EVENT_NAME:-}', not workflow_dispatch"
+  [ "${GITHUB_REF:-}" = refs/heads/main ] || refuse "GITHUB_REF is '${GITHUB_REF:-}', not refs/heads/main"
+  [ "${MODE:-}" = release ] || refuse "MODE is '${MODE:-}', not release"
+}
+
+setup() {
+  GH="${GH:-gh}"; GIT="${GIT:-git}"
+  local k
+  for k in REPO TAG SHA DIST META MODE; do
+    [ -n "${!k:-}" ] || die "$k is not set"
+  done
+  case "$MODE" in pr|dry-run|release) ;; *) die "MODE must be pr, dry-run or release, not '$MODE'" ;; esac
+}
+
+# The release file names of this mode, in manifest order.
+manifest_list() {
+  if [ "$MODE" = pr ]; then "$BASH" "$HERE/manifest.sh" "$TAG" --pr; else "$BASH" "$HERE/manifest.sh" "$TAG"; fi
+}
+
+# "name size" of each DIST file, sorted.
+dist_sizes() {
+  local f
+  for f in $(manifest_list); do echo "$f $(wc -c < "$DIST/$f" | tr -d ' ')"; done | LC_ALL=C sort
+}
+
+# A precondition: fatal in release mode, a note in the other modes.
+taken() {
+  if [ "$MODE" = release ]; then die "$*"; fi
+  echo "note: $* (MODE=$MODE: no stop)"
+}
+
+stage_check_only() {
+  setup
+  local f n=0 bad=0 want got sz sum name bytes h out rc
+  printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || die "bad tag: '$TAG'"
+  printf '%s\n' "$SHA" | grep -Eq '^[0-9a-f]{40}$' || die "SHA must be 40 hex digits: '$SHA'"
+  if [ -n "${GITHUB_SHA:-}" ] && [ "$GITHUB_SHA" != "$SHA" ]; then die "SHA $SHA is not GITHUB_SHA $GITHUB_SHA"; fi
+  [ -d "$DIST" ] || die "no such folder: $DIST"
+  # 1. the files: the list of the manifest, each below 2 GiB, SHA256SUMS checks.
+  want=$(manifest_list | LC_ALL=C sort) || exit 1
+  got=$(cd "$DIST" && ls | LC_ALL=C sort)
+  for name in $want; do
+    printf '%s\n' "$got" | grep -Fxq -- "$name" || { echo "missing: $name" >&2; bad=1; }
+  done
+  for name in $got; do
+    printf '%s\n' "$want" | grep -Fxq -- "$name" || { echo "extra: $name" >&2; bad=1; }
+  done
+  [ "$bad" = 0 ] || die "the files of $DIST differ from manifest.sh $TAG (MODE=$MODE)"
+  for name in $want; do
+    [ -f "$DIST/$name" ] || die "not a file: $name"
+    sz=$(wc -c < "$DIST/$name" | tr -d ' ')
+    [ "$sz" -lt "$MAX_FILE" ] || die "$name has $sz bytes, the limit of a release file is 2 GiB"
+    n=$((n + 1))
+  done
+  while read -r sum name; do
+    [ "$(sha256_of "$DIST/$name")" = "$sum" ] || die "SHA256SUMS does not match: $name"
+  done < "$DIST/SHA256SUMS"
+  [ "$(wc -l < "$DIST/SHA256SUMS" | tr -d ' ')" = $((n - 1)) ] || die "SHA256SUMS does not have one line for each other file"
+  # 2. the notes.
+  [ -f "$META/RELEASE-NOTES.md" ] || die "no $META/RELEASE-NOTES.md"
+  bytes=$(LC_ALL=C wc -c < "$META/RELEASE-NOTES.md" | tr -d ' ')
+  [ "$bytes" -le "$MAX_NOTES" ] || die "the notes have $bytes bytes, more than $MAX_NOTES"
+  local IFS='|'
+  for h in $NOTES_HEADINGS; do
+    grep -Fxq -- "$h" "$META/RELEASE-NOTES.md" || die "the notes have no heading '$h'"
+  done
+  unset IFS
+  # 3. the payload of the draft.
+  jq -n --arg tag "$TAG" --arg sha "$SHA" --arg name "SliceFS $TAG" --rawfile body "$META/RELEASE-NOTES.md" \
+    '{tag_name: $tag, target_commitish: $sha, name: $name, body: $body, draft: true,
+      prerelease: ($tag | test("-")), generate_release_notes: false}' > "$META/payload.json"
+  jq -e --arg tag "$TAG" --arg sha "$SHA" '
+      (keys == ["body","draft","generate_release_notes","name","prerelease","tag_name","target_commitish"])
+      and .tag_name == $tag and .target_commitish == $sha and (.name | type) == "string"
+      and (.body | type) == "string" and .draft == true and (.prerelease | type) == "boolean"
+      and .generate_release_notes == false' "$META/payload.json" >/dev/null \
+    || die "payload.json is not valid"
+  # 4. read-only: no published release and no tag with this name. A failed call
+  # is no "free" (a draft is seen only by a write token: the draft stage checks it).
+  rc=0; out=$("$GH" api "repos/$REPO/releases/tags/$TAG" 2>&1 </dev/null) || rc=$?
+  if [ "$rc" = 0 ]; then taken "release exists: $TAG"
+  else case "$out" in *"HTTP 404"*) ;; *) die "cannot tell whether release $TAG exists: $out" ;; esac
+  fi
+  rc=0; "$GIT" ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1 </dev/null || rc=$?
+  case "$rc" in
+    0) taken "tag exists: $TAG" ;;
+    2) ;;
+    *) die "cannot tell whether tag $TAG exists (git ls-remote exit $rc)" ;;
+  esac
+  echo "write calls of a release run (not made here):"
+  echo "  $GH api -X POST repos/$REPO/releases --input $META/payload.json"
+  for f in $(manifest_list); do echo "  $GH release upload $TAG $DIST/$f --repo $REPO"; done
+  echo "  $GIT tag -a $TAG $SHA -m 'Release $TAG'; $GIT push origin refs/tags/$TAG"
+  echo "  $GH release edit $TAG --draft=false --verify-tag --repo $REPO"
+  echo "PUBLISH check-only ok tag=$TAG mode=$MODE files=$n"
+}
+
+stage_draft() { guard; stage_check_only; die "not done"; }
+stage_tag() { guard; die "not done"; }
+stage_publish() { guard; die "not done"; }
 
 case "${1:-}" in
   --self-test) self_test ;;

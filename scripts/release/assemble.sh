@@ -88,7 +88,50 @@ self_test() {
 }
 
 assemble() {
-  die "not done"
+  local v="$1" in="$2" dist="$3" meta="$4" pr="${5:-}" src f d name n=0 bad=0 g want got
+  want=$("$BASH" "$HERE/manifest.sh" "$v" ${pr:+--pr} | LC_ALL=C sort) || exit 1
+  [ -d "$in" ] || die "no such folder: $in"
+  for d in "$dist" "$meta"; do
+    if [ -e "$d" ] && [ -n "$(ls -A "$d")" ]; then die "not empty: $d"; fi
+    mkdir -p "$d"
+  done
+  # 1. copy; a name that comes twice stops the run.
+  for src in "$in"/pkg-* "$in"/report-sbom "$in"/report-safety; do
+    [ -d "$src" ] || continue
+    for f in "$src"/*; do
+      [ -f "$f" ] || continue
+      name=$(basename "$f")
+      case "$name" in min-glibc-*.txt) continue ;; esac
+      [ ! -e "$dist/$name" ] || die "doubled: $name (also in $(basename "$src"))"
+      cp "$f" "$dist/$name"
+    done
+  done
+  # 2. META: the minimum glibc of the gnu legs (the highest), the bench table.
+  g=$(cat "$in"/pkg-*/min-glibc-*.txt 2>/dev/null | sort -t. -k1,1n -k2,2n | tail -n 1)
+  printf '%s\n' "$g" | grep -Eq '^[0-9]+\.[0-9]+$' || die "no valid min-glibc-*.txt in $in/pkg-*: '$g'"
+  for f in "$in"/pkg-*/min-glibc-*.txt; do
+    grep -Eqx '[0-9]+\.[0-9]+' "$f" || die "bad value in $(basename "$f"): $(cat "$f")"
+  done
+  echo "$g" > "$meta/min-glibc.txt"
+  [ ! -f "$in/report-bench/bench.md" ] || cp "$in/report-bench/bench.md" "$meta/bench.md"
+  # 3. SHA256SUMS over every other file, sorted by name; then check each line.
+  (cd "$dist" && for f in $(ls | LC_ALL=C sort); do echo "$(sha256_of "$f")  $f"; done) > "$meta/SHA256SUMS.tmp"
+  mv "$meta/SHA256SUMS.tmp" "$dist/SHA256SUMS"
+  while read -r sum name; do
+    [ "$(sha256_of "$dist/$name")" = "$sum" ] || die "SHA256SUMS does not match: $name"
+  done < "$dist/SHA256SUMS"
+  # 4. the file list equals the manifest.
+  got=$(cd "$dist" && ls | LC_ALL=C sort)
+  for name in $want; do
+    printf '%s\n' "$got" | grep -Fxq -- "$name" || { echo "missing: $name" >&2; bad=1; }
+  done
+  for name in $got; do
+    [ -f "$dist/$name" ] || { echo "not a file: $name" >&2; bad=1; }
+    printf '%s\n' "$want" | grep -Fxq -- "$name" || { echo "extra: $name" >&2; bad=1; }
+    n=$((n + 1))
+  done
+  [ "$bad" = 0 ] || die "the files of $dist differ from manifest.sh $v${pr:+ --pr}"
+  echo "ASSEMBLE ok version=$v files=$n min-glibc=$g"
 }
 
 case "${1:-}" in
