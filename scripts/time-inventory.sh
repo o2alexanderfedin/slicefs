@@ -200,8 +200,9 @@ self_test() {
 }'
   run_case "H: a wall-clock read in a fn with a wall rule is wall" 0 0 wall
 
-  # C: a sleep in a #[cfg(test)] fn before a later test module is test; the
-  # prod fn between them has no hit.
+  # C: a sleep in a #[cfg(test)] fn before a later test module is a test hit
+  # (the default mode passes); the prod fn between them has no hit. The sleep
+  # has no reason, so the gate fails.
   fresh
   fixture crates/slicefs/src/work.rs '#[cfg(test)]
 fn settle() {
@@ -219,7 +220,7 @@ mod tests {
         assert_eq!(super::add(1), 2);
     }
 }'
-  run_case "C: a sleep in a cfg(test) fn before the test module is test" 0 0 test
+  run_case "C: a sleep in a cfg(test) fn before the test module is a test hit" 0 1 test-unmarked
 
   # C2: the code after a #[cfg(test)] impl block is prod again.
   fresh
@@ -234,6 +235,94 @@ pub fn retry(d: Duration) {
     std::thread::sleep(d);
 }'
   run_case "C2: a sleep after a cfg(test) impl block is prod" 1 1 unclassified
+
+  # E: a bounded poll of a condition in a test.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_for_the_child() {
+    let mut child = spawn();
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "E: an event poll in a loop is test-event-poll" 0 0 test-event-poll
+
+  # E2: a fixed wait cannot call itself a poll.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_for_the_child() {
+    let _child = spawn();
+    // real time: event poll: a child process
+    std::thread::sleep(Duration::from_millis(20));
+    check();
+}'
+  run_case "E2: an event poll with no loop is test-unmarked" 0 1 test-unmarked
+
+  # F: a test sleep with no reason; the gate names its file and line.
+  fresh
+  fixture crates/storage-engine/tests/pause.rs '#[test]
+fn waits() {
+    std::thread::sleep(Duration::from_millis(20));
+}'
+  run_case "F: a test sleep with no reason is test-unmarked" 0 1 test-unmarked
+  if grep -q 'crates/storage-engine/tests/pause.rs:3' "$t/err-gate"; then
+    echo "ok    F: the gate names the file and line"
+  else
+    echo "FAIL  F: the gate does not name crates/storage-engine/tests/pause.rs:3"
+    sed 's/^/      stderr (--gate): /' "$t/err-gate"
+    fails=$((fails + 1))
+  fi
+
+  # F2, F3: a fixed wait that names an issue or a listed exception.
+  fresh
+  fixture crates/slicefs/tests/drain.rs '#[test]
+fn drains() {
+    // real time: fixed wait (#123): no event for the drain wait
+    std::thread::sleep(Duration::from_millis(20));
+}'
+  run_case "F2: a fixed wait with an issue number is test-fixed-wait" 0 0 test-fixed-wait
+  fresh
+  fixture crates/slicefs/src/work.rs 'pub fn add(a: u32) -> u32 {
+    a + 1
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn waits_for_the_lock() {
+        // real time: fixed wait (other-process): a child holds the flock
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "F3: a fixed wait with a listed exception is test-fixed-wait" 0 0 test-fixed-wait
+
+  # F4: a tag that is no issue and no exception, and the old form.
+  fresh
+  fixture crates/storage-s3/tests/later.rs '#[test]
+fn later() {
+    // real time: fixed wait (later): the fix comes later
+    std::thread::sleep(Duration::from_millis(20));
+}'
+  run_case "F4: a fixed wait with an unknown tag is test-unmarked" 0 1 test-unmarked
+  fresh
+  fixture crates/storage-s3/tests/old.rs '#[test]
+fn old() {
+    // real time: the child needs time
+    std::thread::sleep(Duration::from_millis(20));
+}'
+  run_case "F4: the old form of the reason is test-unmarked" 0 1 test-unmarked
+
+  # G: a test of a crate that Phase 45 does not convert.
+  fresh
+  fixture crates/storage/tests/journal.rs '#[test]
+fn replays() {
+    std::thread::sleep(Duration::from_millis(20));
+}'
+  run_case "G: a test sleep under a deferred path is out-of-scope" 0 0 out-of-scope
 
   # D: a usage error.
   fresh
