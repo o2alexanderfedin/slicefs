@@ -51,6 +51,10 @@ Not in scope: sharding the packs (out of scope in #230), a parallel GC walk buil
 - **D-21:** Tests use virtual time (`ManualClock`, `SliceScope`/`InScope`), no real sleep. Every test on a `ManualClock` has a real-time watchdog that fails, not hangs. DI is through `App`/`AppBuilder`; no global (a counting allocator is allowed only in the bench binary, which is a tool).
 - **D-22:** Plans are small (2 or 3 tasks each), and plans of the same wave own different files.
 
+- **D-23 (after research):** With `NoCollector`, `slicefs gc` still runs the expiry pass (PIN-02) and `end_dead_leases`. Reason: these change refs and leases, not packs; the `Collector` decides only the engine rounds (#389 scope). Reversible: a later owner wish can move them behind the collector.
+- **D-24 (after research, owner rule of 2026-12-10 wins over older STATE.md text):** `crash.yml` is optional before a merge for every Phase 47 PR. The gate is `gh pr checks` exit 0 and a PR head that contains `develop`. The in-process crash suite of Phase 46, once in CI, covers GC and index changes on each PR.
+- **D-25 (after research):** The CI test of lookup cost counts scratch reads (deterministic), not time. The ns comparison of `benchmarks/index-bench` is run by hand and recorded; the margin check of ns applies to warm lookups, and cold numbers are reported.
+
 ### Claude's Discretion
 - Exact type and trait names beyond `Collector`, `NoCollector`, `CollectStep`, `EngineCollector`.
 - The part size of the filter and the fences, the cache policy, and the default RAM budget (from research).
