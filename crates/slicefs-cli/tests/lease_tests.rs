@@ -18,7 +18,7 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use slicefs_cli::handlers::{self as h, CreateResult, EmptyResult, WriteResult};
@@ -26,7 +26,7 @@ use slicefs::App;
 use slicefs_cli::lease::LeaseSetup;
 use slicefs_cli::mount::{start, Started, StartArgs};
 use slicefs_cli::seed;
-use storage_engine::{Clock, HostIds, ManualClock, Tuning};
+use storage_engine::{HostIds, ManualClock, Tuning};
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
 
@@ -63,21 +63,7 @@ fn short_app() -> App {
 /// [`short_app`] on the clock `clock`: every store that it opens waits on it.
 /// A test builds each `App` of its stores with the same clock.
 fn manual_app(clock: &Arc<ManualClock>) -> App {
-    common::builder(slicefs::Config::builder().build().unwrap()).tuning(short()).clock(Arc::clone(clock) as Arc<dyn Clock>).build().unwrap()
-}
-
-/// A real-time watchdog: the process aborts when the test has not dropped the
-/// returned sender after `limit`. A test on a [`ManualClock`] that waits on
-/// another thread has one, so a hang fails CI and does not block it.
-fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
-    let (tx, rx) = mpsc::channel::<()>();
-    std::thread::spawn(move || {
-        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
-            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
-            std::process::abort();
-        }
-    });
-    tx
+    common::manual_app(Arc::clone(clock), short())
 }
 
 /// The lines that the lease printed.
@@ -165,22 +151,9 @@ fn read_file(started: &Started, name: &str) -> Vec<u8> {
     out
 }
 
-/// Waits until `cond` holds, at most `LIMIT`.
-fn wait_until(what: &str, cond: impl Fn() -> bool) {
-    let start = Instant::now();
-    while !cond() {
-        assert!(start.elapsed() < LIMIT, "no {what} after {LIMIT:?}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 /// Opens the branch of this host as a writer of "another machine" (another
-/// local directory), below the store lock of `start`.
-fn open_elsewhere(store: &Path, local: &Path, lines: &Lines, force: bool) -> std::io::Result<slicefs_cli::open::BranchOpen> {
-    open_elsewhere_with(&short_app(), store, local, lines, force)
-}
-
-/// [`open_elsewhere`] through `app` (an `App` on the clock of the test).
+/// local directory), below the store lock of `start`, through `app` (an `App`
+/// on the clock of the test).
 fn open_elsewhere_with(app: &App, store: &Path, local: &Path, lines: &Lines, force: bool) -> std::io::Result<slicefs_cli::open::BranchOpen> {
     slicefs_cli::open::open_branch(app, store, &host(), Some(local), None, true, &lines.setup().open_options(force, &short()))
 }
@@ -200,12 +173,13 @@ fn slicefs_client(dir: &Path, args: &[&str]) -> (Option<i32>, String) {
         if let Some(s) = child.try_wait().unwrap() {
             break s;
         }
+        // real time: event poll: the end of a real child process
+        std::thread::sleep(Duration::from_millis(20));
         if begin.elapsed() >= LIMIT {
             let _ = child.kill();
             let _ = child.wait();
             panic!("the client ran for more than {LIMIT:?}");
         }
-        std::thread::sleep(Duration::from_millis(20));
     };
     (status.code(), std::fs::read_to_string(&err).unwrap_or_default())
 }
@@ -214,7 +188,7 @@ fn slicefs_client(dir: &Path, args: &[&str]) -> (Option<i32>, String) {
 
 #[test]
 fn a_live_mount_keeps_its_lease() {
-    let _dog = watchdog("a_live_mount_keeps_its_lease", LIMIT);
+    let _dog = common::watchdog("a_live_mount_keeps_its_lease", LIMIT);
     let clock = ManualClock::new();
     let app = manual_app(&clock);
     let dir = TempDir::new().unwrap();
@@ -249,47 +223,54 @@ fn a_live_mount_keeps_its_lease() {
 /// machine.
 #[test]
 fn a_tag_mount_keeps_its_lease() {
-    let app = short_app();
+    let _dog = common::watchdog("a_tag_mount_keeps_its_lease", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
     let dir = TempDir::new().unwrap();
-    let store = seeded(dir.path());
+    let store = seeded_on(&app, dir.path());
     let made = slicefs_client(dir.path(), &["root", "clone", store.to_str().unwrap(), &host(), "--kind", "tag", "--name", "v1"]);
     assert_eq!(made.0, Some(0), "{}", made.1);
     let lines = Lines::default();
     let started = start(&app, &store, &StartArgs { root: Some("v1".into()), ..args(&lines) }, None).unwrap();
     assert!(started.fs.is_read_only());
-    // More than `expire` passes: the hold lives only because it is renewed.
-    std::thread::sleep(EXPIRE + Duration::from_millis(500));
-    let opts = chunk_store::Options { read_only: false, ..metadata::refs::options() };
-    let mut es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(&store).unwrap(), &opts).unwrap();
-    let t = short();
-    (es.t.renew, es.t.poll, es.t.expire) = (t.renew, t.poll, t.expire);
-    let done = storage_engine::collect(&es, &metadata::refs::SliceRefs, &storage_engine::CollectOptions::default()).unwrap();
+    // One collector sees the hold before and after more than `expire`: the
+    // hold lives only because it is renewed. A first sight of a hold ends
+    // nothing, so the first round only shows the hold to the collector.
+    let es = slicefs_cli::open::collector_store(&app, &store).unwrap();
+    let collect = || clock.drive(POLL, LIMIT, || storage_engine::collect(&es, &metadata::refs::SliceRefs, &storage_engine::CollectOptions::default()).unwrap());
+    assert_eq!(collect().expired, 0, "the first sight of the hold");
+    clock.advance(EXPIRE + Duration::from_millis(500));
+    let done = collect();
     assert_eq!(done.expired, 0, "the hold of the mount was renewed: {done:?}");
     assert_eq!(lines.with("lost"), 0, "{:?}", lines.all());
     assert_eq!(lines.with("cannot renew"), 0, "{:?}", lines.all());
     assert!(!started.fs.content().is_failed());
     // The tag mount is no writer: another machine takes the host branch at once.
-    let other = open_elsewhere(&store, &dir.path().join("m2"), &lines, false).expect("no writer holds the host branch");
+    let other = manual_app(&clock);
+    let other = clock.drive(POLL, LIMIT, || open_elsewhere_with(&other, &store, &dir.path().join("m2"), &lines, false)).expect("no writer holds the host branch");
     other.content.close().unwrap();
     started.stop();
 }
 
 #[test]
 fn a_lost_lease_makes_writes_eio_and_keeps_reads() {
-    let app = short_app();
+    let _dog = common::watchdog("a_lost_lease_makes_writes_eio_and_keeps_reads", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
     let dir = TempDir::new().unwrap();
-    let store = seeded(dir.path());
+    let store = seeded_on(&app, dir.path());
     let lines = Lines::default();
     let started = start(&app, &store, &args(&lines), None).unwrap();
     write_synced(&started.fs, "before.txt", b"committed before the takeover").unwrap();
     started.fs.meta().commit().unwrap();
 
     // Another machine forces the branch.
-    let other = open_elsewhere(&store, &dir.path().join("m2"), &lines, true).unwrap();
+    let elsewhere = manual_app(&clock);
+    let other = clock.drive(POLL, LIMIT, || open_elsewhere_with(&elsewhere, &store, &dir.path().join("m2"), &lines, true)).unwrap();
     assert_eq!(lines.with("--force-takeover: taking branch"), 1, "{:?}", lines.all());
 
     // Within a few renews the mount knows, and says it once, with the branch.
-    wait_until("lost-lease line", || lines.with("lost") >= 1);
+    clock.advance_until(RENEW, LIMIT, || lines.with("lost") >= 1);
     let lost: Vec<String> = lines.all().into_iter().filter(|l| l.contains("lost")).collect();
     assert_eq!(lost, vec![slicefs_cli::lease::lost_text(&host())]);
     assert!(started.fs.content().is_failed());
@@ -322,7 +303,7 @@ fn a_lost_lease_makes_writes_eio_and_keeps_reads() {
     assert_eq!(read_file(&started, "before.txt"), b"committed before the takeover");
     assert_eq!(read_file(&started, "big.bin"), data(1, 300_000));
     // The line did not repeat.
-    std::thread::sleep(RENEW * 3);
+    clock.advance(RENEW * 3);
     assert_eq!(lines.with("lost"), 1);
 
     drop(other);
@@ -468,6 +449,7 @@ fn lease_child() {
     let parent = std::os::unix::process::parent_id();
     let begin = Instant::now();
     while begin.elapsed() < LIMIT && std::os::unix::process::parent_id() == parent {
+        // real time: event poll: the end of the parent process (this is the child)
         std::thread::sleep(Duration::from_millis(100));
     }
     // The parent is gone or too slow: end with no clean stop, like a kill.
@@ -519,6 +501,8 @@ fn spawn_writer_with(dir: &Path, store: &Path, local: &Path, extra: &Extra) -> C
         if std::fs::read_to_string(&out).unwrap_or_default().contains("READY") {
             return child;
         }
+        // real time: event poll: the READY line of a real child process
+        std::thread::sleep(Duration::from_millis(50));
         if let Some(status) = child.try_wait().unwrap() {
             panic!("the child ended with {status} before it was ready:\n{}", std::fs::read_to_string(&out).unwrap_or_default());
         }
@@ -527,7 +511,6 @@ fn spawn_writer_with(dir: &Path, store: &Path, local: &Path, extra: &Extra) -> C
             let _ = child.wait();
             panic!("the child was not ready after {LIMIT:?}");
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -734,6 +717,7 @@ fn a_stopped_writer_stays_busy() {
         assert_eq!(e, slicefs_cli::lease::busy_text(&host()), "round {round}");
         assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
         assert_eq!(lines.with("waiting"), 0, "{:?}", lines.all());
+        // real time: fixed wait (other-process): the stopped child renews nothing for more than `expire` of real time
         std::thread::sleep(EXPIRE + Duration::from_millis(500));
     }
     drop(child);

@@ -44,22 +44,9 @@ fn short_app() -> slicefs::App {
 
 /// [`short_app`] on the clock `clock`: every store that it opens waits on it.
 fn manual_app(clock: &Arc<ManualClock>) -> slicefs::App {
-    common::builder(slicefs::Config::default()).tuning(short()).clock(Arc::clone(clock) as Arc<dyn Clock>).build().unwrap()
+    common::manual_app(Arc::clone(clock), short())
 }
 
-/// A real-time watchdog: the process aborts when the test has not dropped the
-/// returned sender after `limit`. A test on a [`ManualClock`] that waits on
-/// another thread has one, so a hang fails CI and does not block it.
-fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
-    let (tx, rx) = mpsc::channel::<()>();
-    std::thread::spawn(move || {
-        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
-            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
-            std::process::abort();
-        }
-    });
-    tx
-}
 /// No test waits longer than this for a thing that must happen.
 const LIMIT: Duration = Duration::from_secs(60);
 const MIB: usize = 1 << 20;
@@ -80,15 +67,6 @@ impl Lines {
 
     fn with(&self, part: &str) -> usize {
         self.all().iter().filter(|l| l.contains(part)).count()
-    }
-}
-
-/// Waits until `cond` holds, at most `LIMIT`.
-fn wait_until(what: &str, cond: impl Fn() -> bool) {
-    let start = Instant::now();
-    while !cond() {
-        assert!(start.elapsed() < LIMIT, "no {what} after {LIMIT:?}");
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -195,12 +173,8 @@ fn seeded_on(app: &slicefs::App, dir: &Path) -> PathBuf {
 }
 
 /// A store whose branch of this host has `live.bin` and whose pack of `gone.bin`
-/// is garbage. Nothing is mounted.
-fn with_garbage(dir: &Path) -> PathBuf {
-    with_garbage_on(&common::app(None), dir)
-}
-
-/// [`with_garbage`] through `app` (an `App` on the clock of the test).
+/// is garbage, made through `app` (an `App` on the clock of the test). Nothing
+/// is mounted.
 fn with_garbage_on(app: &slicefs::App, dir: &Path) -> PathBuf {
     let store = seeded_on(app, dir);
     mounted_on(app, &store, StartArgs::default(), |s| {
@@ -215,37 +189,43 @@ fn with_garbage_on(app: &slicefs::App, dir: &Path) -> PathBuf {
 
 // ── The collector thread of a mount ─────────────────────────────────────────
 
-/// `--gc-interval 1`: a mount that writes and deletes files for 5 s. The
-/// collector thread frees the dead packs while the mount runs. After the
+/// `--gc-interval 1`: a mount that writes and deletes files, and the clock
+/// moves by the interval between the writes. The collector thread frees the
+/// dead packs while the mount runs. After the
 /// unmount the files of the head read back and the store holds less than the
 /// bytes that were written.
 #[test]
 fn a_mount_collects_while_it_writes() {
-    let app = short_app();
+    let _dog = common::watchdog("a_mount_collects_while_it_writes", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
     let dir = TempDir::new().unwrap();
-    let store = seeded(dir.path());
+    let store = seeded_on(&app, dir.path());
     let lines = Lines::default();
     let args = StartArgs { gc_interval_secs: 1, lease: lines.setup(), ..StartArgs::default() };
     let started = start(&app, &store, &args, None).unwrap();
-    let begin = Instant::now();
+    // Six passes of writes. After each third pass the clock moves by one
+    // `--gc-interval`, so a round runs while the mount writes.
     let mut written = 0usize;
-    let mut n = 0u64;
-    while (begin.elapsed() < Duration::from_secs(5) || n < 6) && begin.elapsed() < LIMIT {
-        n += 1;
-        write_big(&started.fs, &name_of(n), &data(n, 2 * MIB));
+    let n = 6u64;
+    for i in 1..=n {
+        write_big(&started.fs, &name_of(i), &data(i, 2 * MIB));
         written += 2 * MIB;
         started.fs.meta().commit().unwrap();
-        if n > 2 {
-            unlink(&started.fs, &name_of(n - 2));
+        if i > 2 {
+            unlink(&started.fs, &name_of(i - 2));
             started.fs.meta().commit().unwrap();
         }
-        std::thread::sleep(Duration::from_millis(100));
+        if i % 3 == 0 {
+            clock.advance(Duration::from_secs(1));
+        }
     }
-    assert!(n >= 6, "the loop wrote {n} files");
     // The writes ended. The rounds go on while the mount runs, and free the dead packs.
     // (The line of a round comes when the round ends, a moment after its deletes.)
+    // No round sleeps on the clock at the end, so the stop of the unmount does
+    // not wait for the clock.
     let freed_line = || lines.all().iter().any(|l| l.starts_with("gc: freed ") && !l.starts_with("gc: freed 0 packs"));
-    wait_until("a store that is smaller than the bytes written, and the line of the round", || pack_bytes_now(&store) < written as u64 / 2 && freed_line());
+    clock.advance_until(POLL, LIMIT, || pack_bytes_now(&store) < written as u64 / 2 && freed_line() && clock.sleepers() == 0);
     unmount(started);
     assert_eq!(lines.with("this round failed"), 0, "{:?}", lines.all());
 
@@ -266,7 +246,7 @@ fn a_mount_collects_while_it_writes() {
 /// moves the clock in steps until the line of the round is there.
 #[test]
 fn a_collector_thread_runs_on_the_manual_clock() {
-    let _dog = watchdog("a_collector_thread_runs_on_the_manual_clock", LIMIT);
+    let _dog = common::watchdog("a_collector_thread_runs_on_the_manual_clock", LIMIT);
     let clock = ManualClock::new();
     let app = manual_app(&clock);
     let dir = TempDir::new().unwrap();
@@ -285,19 +265,21 @@ fn a_collector_thread_runs_on_the_manual_clock() {
 /// runs none either: no round, no line.
 #[test]
 fn no_gc_interval_and_a_read_only_mount_run_no_collector() {
-    let app = short_app();
+    let _dog = common::watchdog("no_gc_interval_and_a_read_only_mount_run_no_collector", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
     let dir = TempDir::new().unwrap();
-    let store = with_garbage(dir.path());
+    let store = with_garbage_on(&app, dir.path());
     let lines = Lines::default();
     let started = start(&app, &store, &StartArgs { lease: lines.setup(), ..StartArgs::default() }, None).unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
+    clock.advance(Duration::from_millis(1500));
     unmount(started);
     let before = pack_bytes(&store);
     let made = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).args(["root", "clone"]).arg(&store).args([&common::branch(), "--kind", "tag", "--name", "t"]).output().unwrap();
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
     let args = StartArgs { gc_interval_secs: 1, root: Some("t".into()), lease: lines.setup(), ..StartArgs::default() };
     let started = start(&app, &store, &args, None).unwrap();
-    std::thread::sleep(Duration::from_millis(2500));
+    clock.advance(Duration::from_millis(2500));
     started.stop();
     assert_eq!(pack_bytes(&store), before, "nothing was freed");
     assert!(lines.all().iter().all(|l| !l.starts_with("gc:")), "{:?}", lines.all());
@@ -310,26 +292,42 @@ fn no_gc_interval_and_a_read_only_mount_run_no_collector() {
 /// end with no error, and the first one frees the garbage.
 #[test]
 fn a_second_collector_is_skipped_with_a_note() {
-    let app = short_app();
+    let _dog = common::watchdog("a_second_collector_is_skipped_with_a_note", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
     let dir = TempDir::new().unwrap();
-    let store = with_garbage(dir.path());
+    let store = with_garbage_on(&app, dir.path());
     let lines = Lines::default();
+    // The first collector runs on a thread that the clock tracks, so a move of
+    // the clock waits until it is back in a clock wait.
+    let (done_tx, done_rx) = mpsc::channel();
     let first = {
         let es = slicefs_cli::open::collector_store(&app, &store).unwrap();
-        std::thread::spawn(move || collector::run_collect(&es, &CollectOptions { grace: Duration::from_secs(3), ..CollectOptions::default() }))
+        let signal = slicefs::stop::StopSignal::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        signal
+            .spawn_loop("first-collector", move |_| {
+                let _ = done_tx.send(collector::run_collect(&es, &CollectOptions { grace: Duration::from_secs(3), ..CollectOptions::default() }));
+            })
+            .unwrap()
     };
-    // The first collector holds the state and beats every `renew`.
-    std::thread::sleep(Duration::from_millis(700));
+    // The first collector sleeps in its grace: it holds the state and beats every `renew`.
+    clock.advance_until(POLL, LIMIT, || clock.sleepers() >= 1);
 
-    let report = gc_report(&app, &store, &GcOptions::default()).unwrap_or_else(|e| panic!("the second gc ends with no error: {e}"));
+    let report = clock.drive(POLL, LIMIT, || gc_report(&app, &store, &GcOptions::default())).unwrap_or_else(|e| panic!("the second gc ends with no error: {e}"));
     assert!(report.lines().any(|l| l == BUSY_NOTE), "{report}");
     assert!(!report.contains("gc: freed"), "the skipped round freed nothing: {report}");
 
     let thread = CollectorThread::start(slicefs_cli::open::collector_store(&app, &store).unwrap(), Duration::from_millis(100), CollectOptions::default(), lines.setup().sink);
-    wait_until("the busy note of the thread", || lines.with(BUSY_NOTE) > 0);
+    clock.advance_until(Duration::from_millis(100), LIMIT, || lines.with(BUSY_NOTE) > 0);
     thread.stop();
 
-    let done = first.join().unwrap().unwrap();
+    let mut done = None;
+    clock.advance_until(POLL, LIMIT, || {
+        done = done_rx.try_recv().ok();
+        done.is_some()
+    });
+    first.join().unwrap();
+    let done = done.unwrap().unwrap();
     assert!(done.packs >= 1, "the first collector freed the garbage: {done:?}");
 }
 
@@ -340,26 +338,28 @@ fn a_second_collector_is_skipped_with_a_note() {
 /// frees the garbage.
 #[test]
 fn the_collector_thread_runs_no_round_beside_a_reader_that_holds_nothing() {
-    let app = short_app();
+    let _dog = common::watchdog("the_collector_thread_runs_no_round_beside_a_reader_that_holds_nothing", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
     let dir = TempDir::new().unwrap();
-    let store = with_garbage(dir.path());
+    let store = with_garbage_on(&app, dir.path());
     let lines = Lines::default();
     let before = pack_bytes(&store);
     let reader = slicefs_cli::header::lock_read_mount(&app, &store).unwrap();
-    let thread = CollectorThread::start_beside(slicefs_cli::open::collector_store(&app, &store).unwrap(), Duration::from_millis(100), CollectOptions::default(), lines.setup().sink, Some(readers(&store)));
-    wait_until("the note of the skipped round", || lines.with("this round is skipped") > 0);
-    std::thread::sleep(Duration::from_millis(600));
+    let thread = CollectorThread::start_beside(slicefs_cli::open::collector_store(&app, &store).unwrap(), Duration::from_millis(100), CollectOptions::default(), lines.setup().sink, Some(readers(&app, &store)));
+    clock.advance_until(Duration::from_millis(100), LIMIT, || lines.with("this round is skipped") > 0);
+    clock.advance(Duration::from_millis(600));
     assert_eq!(lines.with("this round is skipped"), 1, "the note comes once: {:?}", lines.all());
     assert_eq!(pack_bytes(&store), before, "no round ran beside the reader");
     drop(reader);
-    wait_until("a round that frees the garbage", || lines.with("gc: freed") > 0);
+    clock.advance_until(Duration::from_millis(100), LIMIT, || lines.with("gc: freed") > 0);
     thread.stop();
 }
 
 /// The reader check of a collector thread of the store `store`, with the
-/// default services.
-fn readers(store: &Path) -> collector::ReaderCheck {
-    let (app, store) = (slicefs::App::new(slicefs::Config::default()).unwrap(), store.to_path_buf());
+/// services of `app`.
+fn readers(app: &slicefs::App, store: &Path) -> collector::ReaderCheck {
+    let (app, store) = (app.clone(), store.to_path_buf());
     Box::new(move || slicefs_cli::header::refuse_beside_readers(&app, &store))
 }
 
@@ -368,21 +368,28 @@ fn readers(store: &Path) -> collector::ReaderCheck {
 /// the next round frees the garbage.
 #[test]
 fn a_stop_does_not_wait_for_a_round_that_runs() {
-    let app = short_app();
+    let _dog = common::watchdog("a_stop_does_not_wait_for_a_round_that_runs", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
     let dir = TempDir::new().unwrap();
-    let store = with_garbage(dir.path());
+    let store = with_garbage_on(&app, dir.path());
     let lines = Lines::default();
     let opts = CollectOptions { grace: Duration::from_secs(120), ..CollectOptions::default() };
     let thread = CollectorThread::start(slicefs_cli::open::collector_store(&app, &store).unwrap(), Duration::from_millis(50), opts, lines.setup().sink);
     // The round has chosen the garbage and waits for the grace.
-    std::thread::sleep(Duration::from_millis(1500));
-    let begin = Instant::now();
-    thread.stop();
-    assert!(begin.elapsed() < Duration::from_secs(20), "the stop took {:?}", begin.elapsed());
+    clock.advance_until(Duration::from_millis(50), LIMIT, || clock.sleepers() >= 1);
+    // The round looks at the stop between its sleeps on the clock: the stop
+    // runs on a helper thread, and the test moves the clock until the round
+    // has left its sleep. Then the join of the helper ends (the watchdog
+    // bounds it in real time).
+    let stopper = std::thread::spawn(move || thread.stop());
+    let used = clock.advance_until(POLL, LIMIT, || clock.sleepers() == 0);
+    stopper.join().unwrap();
+    assert!(used < Duration::from_secs(20), "the stop took {used:?} of the clock");
     assert_eq!(lines.with("this round failed"), 0, "{:?}", lines.all());
 
     let es = slicefs_cli::open::collector_store(&app, &store).unwrap();
-    let done = collector::run_collect(&es, &CollectOptions::default()).unwrap();
+    let done = clock.drive(POLL, LIMIT, || collector::run_collect(&es, &CollectOptions::default())).unwrap();
     assert!(done.packs >= 1, "the next round frees the garbage: {done:?}");
 }
 
@@ -468,13 +475,17 @@ fn a_collect_with_a_failed_remove_leaves_the_store_whole() {
 /// switch off the next round frees the garbage.
 #[test]
 fn the_collector_thread_says_a_failed_round_and_goes_on() {
+    let _dog = common::watchdog("the_collector_thread_says_a_failed_round_and_goes_on", LIMIT);
+    let clock = ManualClock::new();
     let rig = Rig::new();
     let lines = Lines::default();
     rig.mem.fail_removes(true);
-    let thread = CollectorThread::start(rig.store("scratch-thread", &metadata::refs::options()), Duration::from_millis(100), CollectOptions::default(), lines.setup().sink);
-    wait_until("the line of a failed round", || lines.with("gc: this round failed, the next one goes on") > 0);
+    let mut es = rig.store("scratch-thread", &metadata::refs::options());
+    es.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+    let thread = CollectorThread::start(es, Duration::from_millis(100), CollectOptions::default(), lines.setup().sink);
+    clock.advance_until(Duration::from_millis(100), LIMIT, || lines.with("gc: this round failed, the next one goes on") > 0);
     rig.mem.fail_removes(false);
-    wait_until("the line of a round that freed", || lines.with("gc: freed ") > 0);
+    clock.advance_until(Duration::from_millis(100), LIMIT, || lines.with("gc: freed ") > 0);
     thread.stop();
     assert!(rig.read("live.bin").as_deref() == Some(&data(1, 2 * MIB)[..]), "the file reads back");
 }
