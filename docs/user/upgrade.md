@@ -1,27 +1,33 @@
 # Upgrade a store
 
-This release reads and writes store format 10 only. There is no migration
+This release reads and writes store format 11 only. There is no migration
 tool.
 
 A store of an older format is refused at open. The message names the format
 number of the store and this page, and nothing in the store changes. Every
-command does this: mount, stats, scrub, gc, seed and rehash.
+command does this: mount, stats, scrub, gc, seed and rehash. A store of
+format 10 gets this message:
+`<store>: store format 10 is not supported: this SliceFS reads format 11, and no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md).`
+A format 10 store needs the copy steps in
+[What to do with an older store](#what-to-do-with-an-older-store).
 
 A store of a newer format is also refused:
-`<store> was made by a newer SliceFS (store format <n>). This SliceFS reads store format 10 only.`
+`<store> was made by a newer SliceFS (store format <n>). This SliceFS reads store format 11 only.`
 
 ## See the format of a store
 
 - Run `slicefs stats <store>` and read the `Store format` row. A store of
-  format 10 keeps its format in the store engine (the tag `sys/format`).
-- A store of an older format has a file `FORMAT` in the store directory. Its
-  first line starts with `slicefs-store` and the number, for example
-  `slicefs-store 9`. This release refuses such a directory, and the message
+  format 10 or 11 keeps its format in the store engine (the tag
+  `sys/format`). For a format 10 store, `stats` gives the message above,
+  and the message names the number 10.
+- A store of a format from before the store engine has a file `FORMAT` in
+  the store directory. Its first line starts with `slicefs-store` and the
+  number, for example `slicefs-store 9`. This release refuses such a directory, and the message
   names that number.
 
 ## Feature flags
 
-A store of format 10 can also have feature flags. The `Feature flags` row of
+A store of format 11 can also have feature flags. The `Feature flags` row of
 `slicefs stats` shows them. Each flag has a class. The class tells what a release
 that does not know the flag does:
 
@@ -47,6 +53,6 @@ store:
 The old store does not change. The commits, refs and pins of the old store
 are not copied: the new store starts with one commit of the files.
 
-`slicefs rehash` does not help here. It copies a store of format 10 to
+`slicefs rehash` does not help here. It copies a store of format 11 to
 another hash or another chunk profile, and it refuses an older store as
 every command does.

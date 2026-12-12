@@ -1,6 +1,6 @@
 # How refs are stored
 
-This page describes how a SliceFS store keeps refs (branches, tags, pins and temp branches). It is for store format 10. The commands are in [roots.md](../user/roots.md). The parts that work together (leases, holds, journals, cleanup) are in [refs-overview.md](../user/refs-overview.md). The protocol that makes many writers safe is in [storage-many-writers.md](storage-many-writers.md). This page does not repeat that proof.
+This page describes how a SliceFS store keeps refs (branches, tags, pins and temp branches). It is for store format 11. The commands are in [roots.md](../user/roots.md). The parts that work together (leases, holds, journals, cleanup) are in [refs-overview.md](../user/refs-overview.md). The protocol that makes many writers safe is in [storage-many-writers.md](storage-many-writers.md). This page does not repeat that proof.
 
 ## Where the code is
 

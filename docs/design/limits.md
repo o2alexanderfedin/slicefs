@@ -4,7 +4,7 @@ This page lists the size and count limits of a SliceFS store and the code
 that sets each one. It is the design source for the user page
 [docs/user/limits.md](../user/limits.md).
 
-Status: the numbers are true for store format 10. The five metadata maps are
+Status: the numbers are true for store format 11. The four metadata maps are
 prolly trees, and none of them is held whole in RAM. Each ref is one engine
 record (see [refs.md](refs.md)).
 
@@ -153,7 +153,7 @@ and the collector is in [storage-many-writers.md](storage-many-writers.md).
 
 ## Metadata entries
 
-Store format 10 keeps five metadata maps, each a prolly tree (layout a):
+Store format 11 keeps four metadata maps, each a prolly tree (layout a):
 
 | Map | Key | Value |
 | --- | --- | --- |
@@ -161,7 +161,6 @@ Store format 10 keeps five metadata maps, each a prolly tree (layout a):
 | `dir_data` | directory inode number + entry name | child inode number + file type (9 bytes) |
 | `manifest_data` | inode number | 33-byte `ObjectKey` of the root page of the manifest list of the file |
 | `xattr_data` | inode number + xattr name | tag byte + inline value or `ObjectKey` of a spilled value |
-| `refcounts` | 33-byte content key | 8-byte count |
 
 Every entry (key and value) is at most 2,048 bytes, and every key at most
 1,024 bytes. A value that does not fit in one entry is not put in the tree:
