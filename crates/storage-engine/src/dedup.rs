@@ -99,6 +99,11 @@ impl DedupMap {
             if loc.raw as usize >= small {
                 return;
             }
+            // Room for the entry first: a pack with no entry is no use.
+            if !self.room(budget, false) {
+                self.dropped += 1;
+                return;
+            }
             let index = loc.pack as u32;
             let slot = match slots.get(&index) {
                 Some(s) => Some(*s),
@@ -111,8 +116,8 @@ impl DedupMap {
                 None => None,
             };
             match slot {
-                Some(pack) if self.room(budget, false) => self.entries.push(Entry { id: *id, pack }),
-                _ => self.dropped += 1,
+                Some(pack) => self.entries.push(Entry { id: *id, pack }),
+                None => self.dropped += 1,
             }
         })?;
         let mut named = 0;
