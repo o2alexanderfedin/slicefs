@@ -53,8 +53,7 @@ pub enum Kind {
     Root = 7,
     /// The prolly tree of manifest lists (`manifest_data`).
     ManifestTree = 8,
-    /// The prolly tree of refcounts (`refcounts`).
-    RefcountTree = 9,
+    // 9 is not used (it was the prolly tree of the reference counts, removed by #165).
     /// The prolly tree of xattrs by name (`xattr_data`).
     XattrTree = 10,
     /// The prolly tree of inline inode records (`inode_data`).

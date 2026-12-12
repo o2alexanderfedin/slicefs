@@ -114,7 +114,7 @@ impl TreeKey for u64 {
     }
 }
 
-/// A content key (`refcounts`): its 33 bytes (tag, then digest). The shard
+/// A content key: its 33 bytes (tag, then digest). The shard
 /// comes from the first digest bytes (the tag byte is the same for most keys).
 impl TreeKey for ObjectKey {
     fn encode(&self) -> Vec<u8> {
@@ -126,7 +126,7 @@ impl TreeKey for ObjectKey {
     }
 }
 
-/// A count (`refcounts`): 8 bytes little endian.
+/// A number value (a count in the tests): 8 bytes little endian.
 impl TreeValue for u64 {
     fn encode(&self) -> Vec<u8> {
         self.to_le_bytes().to_vec()
@@ -609,10 +609,11 @@ mod tests {
         TreeIo::new(Arc::new(cs), Arc::new(prolly::NodeCache::new(1 << 20)), prolly::Config::DEFAULT)
     }
 
-    /// The values are made-up keys that no store has, so the map is a refcount
-    /// map: its leaves have no links, and the engine pins nothing.
+    /// The values are made-up keys that no store has, so the map has the
+    /// node kind of the inode map: its leaves have no links, and the engine
+    /// pins nothing.
     fn map(io: &TreeIo) -> MapTree<u64, ObjectKey> {
-        MapTree::new("test", Site::Refcounts, prolly::empty_root(&io.cs).unwrap())
+        MapTree::new("test", Site::InodeData, prolly::empty_root(&io.cs).unwrap())
     }
 
     fn lock() -> sync::Mutex<()> {
@@ -711,7 +712,7 @@ mod tests {
     #[test]
     fn modify_retries_after_an_install() {
         let io = io();
-        let m: MapTree<ObjectKey, u64> = MapTree::new("test", Site::Refcounts, prolly::empty_root(&io.cs).unwrap());
+        let m: MapTree<ObjectKey, u64> = MapTree::new("test", Site::InodeData, prolly::empty_root(&io.cs).unwrap());
         let apply = lock();
         let k = ObjectKey::example(7);
         let add = |c: Option<u64>| (Some(Some(c.unwrap_or(0) + 1)), ());

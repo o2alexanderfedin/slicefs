@@ -740,7 +740,7 @@ fn copy_and_switch(
         format!("Rehash to {name}, chunk profile {profile}: {} roots ({} refs), copied into {}.", stats.roots_total, infos.len(), dst.display()),
         format!("Read: {} values, {} bytes; each object read was verified.", stats.values_read, stats.bytes_read),
         format!("Written: {} values; objects put: {} ({} bytes before compression).", stats.values_written, stats.objects_written, stats.stored_bytes_written),
-        format!("Stale refcount rows dropped: {}. The source store was not changed.", stats.stale_refcounts),
+        "The source store was not changed.".to_string(),
         format!(
             "store disk usage: source {} bytes ({} packs), copy {} bytes ({} packs)",
             before.bytes, before.packs, after.bytes, after.packs

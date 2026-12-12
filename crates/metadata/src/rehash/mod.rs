@@ -22,8 +22,8 @@
 //!   read one page at a time; each key is replaced by its new key, and the
 //!   object is written again with `put_kind`. They are always translated, also
 //!   when their own key has the target tag: they can list keys of another tag.
-//! - **Rebuild of a map tree** (the `manifest_data`, `refcounts`,
-//!   `xattr_data`, `inode_data` and `dir_data` prolly trees). A tree
+//! - **Rebuild of a map tree** (the `manifest_data`, `xattr_data`,
+//!   `inode_data` and `dir_data` prolly trees). A tree
 //!   node holds the IDs of its children, so every node ID changes with the
 //!   hash. The old tree is read in key order with a cursor (one path of
 //!   nodes, no cache; every object read is verified with the hasher of its
@@ -34,9 +34,7 @@
 //!   target store with the store's boundary salt (`RehashOptions::tree_salt`).
 //!   The manifest and inode keys (inode numbers) and the xattr and
 //!   directory keys (inode number and name) do not change, so their order
-//!   does not either. The refcount keys are content keys and do change: the rows
-//!   are sorted by their new keys with the external sorter of the chunk
-//!   store, and rows that get one new key are merged (saturating sum).
+//!   does not either.
 //!   A tree is always rebuilt, also when every node already has the target
 //!   tag (the build then gives the same IDs): to know that its values need
 //!   no translation, all of its leaves must be read anyway, and the rebuild
@@ -55,17 +53,13 @@
 //! reader and one writer (one path of nested values at a time: root record,
 //! manifest list, content), and one page for each level of a manifest list; per tree one path of the cursor and one
 //! node per level of the builder; the map cache of
-//! `map::CACHE_SLOTS * map::SLOT` bytes (about 1.1 MB); the fixed buffers
-//! of the sorter (a 4 MiB sort chunk, 32 merge inputs of 64 KiB). No value
-//! and no map is read into RAM whole (only the root record, which has a
-//! fixed size). Disk: the map file (about 134 bytes per distinct key at
-//! half load) and the sorted refcount rows of one root at a time.
+//! `map::CACHE_SLOTS * map::SLOT` bytes (about 1.1 MB). No value and no map
+//! is read into RAM whole (only the root record, which has a fixed size).
+//! Disk: the map file (about 134 bytes per distinct key at half load).
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chunk_store::extsort::{self, SortCfg, Sorter, TmpDir};
 use chunk_store::file::{for_each_file_object, FileReader, FileWriter};
 use chunk_store::{ChunkStore, ObjectHasher};
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
@@ -139,9 +133,6 @@ pub struct Stats {
     /// the bytes of those values (an estimate of the work; dry-run only).
     pub other_tag_objects: u64,
     pub other_tag_bytes: u64,
-    /// Refcount rows dropped: their object is missing and no manifest of
-    /// the root uses it.
-    pub stale_refcounts: u64,
 }
 
 /// Why a run stopped.
@@ -161,19 +152,12 @@ pub enum RehashError {
     Stopped(u64),
 }
 
-/// A refcount sort row: new key, count (big-endian), row index
-/// (big-endian). The index keeps two equal rows apart: the sorter removes
-/// identical rows.
-const REF_ROW: usize = KEY_BYTES + 16;
-
 struct Walker<'c, 'a> {
     /// The store that is read.
     src: &'c ChunkStore,
     /// The store that is written (in a dry run it is not used).
     dst: &'c ChunkStore,
     target: &'static dyn ObjectHasher,
-    /// The directory of the map file (and in a real run of the sort files).
-    map_dir: PathBuf,
     dry: bool,
     map: KeyMap,
     stats: Stats,
@@ -522,103 +506,7 @@ impl Walker<'_, '_> {
         self.done_pages(kind, old, len, new, other)
     }
 
-    /// The new root of the refcount tree `old`: read in key order with a
-    /// cursor, each content key translated (a row whose content is missing
-    /// is stale and dropped), the rows sorted by their new keys with the
-    /// external sorter, the counts of one new key summed (saturating), and
-    /// the rows pushed into a `prolly::Builder` of the target store. In a
-    /// dry run the old root, with the tree nodes of another tag counted.
-    fn refcount_tree(&mut self, old: ObjectKey) -> Result<ObjectKey, RehashError> {
-        let kind = Kind::RefcountTree;
-        if let Some(new) = self.hit(kind, &old)? {
-            return Ok(new);
-        }
-        let (src, dst) = (self.src, self.dst);
-        let what = "refcount tree";
-        let err = |e: prolly::Error| match e {
-            prolly::Error::Store(source) => RehashError::Read { what, key: old, source },
-            e => RehashError::Corrupt(format!("{what} {}: {e}", old.to_hex())),
-        };
-        let werr = |e: prolly::Error| match e {
-            prolly::Error::Store(e) => RehashError::Write(e),
-            e => RehashError::Corrupt(format!("{what} {}: {e}", old.to_hex())),
-        };
-        let ctx = prolly::Ctx::uncached(src);
-        let mut sorter = if self.dry() {
-            None
-        } else {
-            let tmp = Arc::new(TmpDir::new(&self.map_dir)?);
-            let cfg = SortCfg { chunk_records: extsort::SORT_CHUNK_BYTES / REF_ROW, fan_in: extsort::MERGE_FAN_IN };
-            Some(Sorter::<REF_ROW>::new(tmp, "refcounts", cfg))
-        };
-        let mut row = 0u64;
-        for e in prolly::iter_in(&ctx, &to_id(&old)).map_err(err)? {
-            let (k, v) = e.map_err(err)?;
-            if k.len() != KEY_BYTES || v.len() != 8 {
-                return Err(RehashError::Corrupt(format!(
-                    "{what} {}: entry of a {}-byte key and a {}-byte value", old.to_hex(), k.len(), v.len()
-                )));
-            }
-            let new = match self.value("file content", ObjectKey::read(&k, 0)) {
-                Ok(new) => new,
-                // No manifest of this root uses it (the manifests were
-                // translated first): a stale count.
-                Err(RehashError::Read { source: chunk_store::Error::Missing(_), .. }) => {
-                    self.stats.stale_refcounts += 1;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            if let Some(s) = sorter.as_mut() {
-                let mut rec = [0u8; REF_ROW];
-                rec[..KEY_BYTES].copy_from_slice(&new.0);
-                rec[KEY_BYTES..KEY_BYTES + 8].copy_from_slice(&u64::from_le_bytes(v[..8].try_into().unwrap()).to_be_bytes());
-                rec[KEY_BYTES + 8..].copy_from_slice(&row.to_be_bytes());
-                s.push(rec)?;
-            }
-            row += 1;
-        }
-        self.stats.values_read += 1;
-        let Some(sorter) = sorter else {
-            let tag = self.target.tag();
-            let mut other = 0u64;
-            prolly::visit(&ctx, &to_id(&old), &mut |n| {
-                other += u64::from(n.id.tag() != tag);
-                true
-            })
-            .map_err(err)?;
-            self.stats.other_tag_objects += other;
-            return self.mapped(kind, old, old);
-        };
-        // One pass: the rows of one new key are next to each other.
-        let sorted = sorter.finish()?;
-        let mut b = prolly::Builder::new(dst, prolly::Config::DEFAULT.with_salt(self.tree_salt)).with_kind(crate::kinds::K_MAP_REFCOUNT);
-        let mut cur: Option<([u8; KEY_BYTES], u64)> = None;
-        let mut rd = sorted.reader()?;
-        loop {
-            let next = rd.next_rec()?.map(|rec| {
-                let k: [u8; KEY_BYTES] = rec[..KEY_BYTES].try_into().unwrap();
-                (k, u64::from_be_bytes(rec[KEY_BYTES..KEY_BYTES + 8].try_into().unwrap()))
-            });
-            match (cur, next) {
-                (Some((k, sum)), Some((nk, c))) if k == nk => cur = Some((k, sum.saturating_add(c))),
-                (c, n) => {
-                    if let Some((k, sum)) = c {
-                        b.push(&k, &sum.to_le_bytes()).map_err(werr)?;
-                    }
-                    if n.is_none() {
-                        break;
-                    }
-                    cur = n;
-                }
-            }
-        }
-        let (root, _) = b.finish().map_err(werr)?;
-        self.stats.values_written += 1;
-        self.mapped(kind, old, to_key(root))
-    }
-
-    /// The new key of a root record: its five keys translated, the other
+    /// The new key of a root record: its four keys translated, the other
     /// fields copied.
     fn root(&mut self, old: ObjectKey) -> Result<ObjectKey, RehashError> {
         if let Some(new) = self.hit(Kind::Root, &old)? {
@@ -633,7 +521,6 @@ impl Walker<'_, '_> {
         let at = |rec: &[u8], o: usize| ObjectKey::read(rec, o);
         enum Field {
             Manifest,
-            Refcount,
             Xattr,
             Inode,
             Dir,
@@ -642,20 +529,16 @@ impl Walker<'_, '_> {
         let inode_ok = |k: &[u8], v: &[u8]| k.len() == 8 && (v.len() == 56 || v.len() == 72);
         // A directory entry: a directory ino and a name, a 9-byte value.
         let dir_ok = |k: &[u8], v: &[u8]| k.len() >= 9 && v.len() == 9;
-        // The manifests before the refcounts: a refcount row that no
-        // manifest uses is stale.
         let fields = [
             (root_rec::INODE_DATA, Field::Inode),
             (root_rec::DIR_DATA, Field::Dir),
             (root_rec::XATTR_DATA, Field::Xattr),
             (root_rec::MANIFEST_DATA, Field::Manifest),
-            (root_rec::REFCOUNTS, Field::Refcount),
         ];
         for (o, f) in fields {
             let key = at(&rec, o);
             let new = match f {
                 Field::Manifest => self.manifest_tree(key)?,
-                Field::Refcount => self.refcount_tree(key)?,
                 Field::Xattr => self.xattr_tree(key)?,
                 Field::Inode => self.copy_tree(Kind::InodeTree, "inode tree", inode_ok, key)?,
                 Field::Dir => self.copy_tree(Kind::DirTree, "directory tree", dir_ok, key)?,
@@ -693,7 +576,6 @@ pub fn rehash_roots(src: &ChunkStore, dst: &ChunkStore, roots: &RootSet, opts: R
         src,
         dst,
         target: opts.target,
-        map_dir,
         dry,
         map,
         stats: Stats { roots_total: roots.roots.len() as u64, ..Stats::default() },

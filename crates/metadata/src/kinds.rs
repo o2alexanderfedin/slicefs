@@ -17,9 +17,9 @@
 //! | 0 | a chunk of user data | none |
 //! | 1 | an SFM1 node of a file | level 0: chunks (0). Higher levels: SFM1 nodes (1) |
 //! | 2 | a commit (`slicefs-commit-v1`), one object | the root record (3). Parents are weak links and are not followed |
-//! | 3 | the root record, one object | the five map roots: inode (7), dir (8), manifest (4), xattr (6), refcount (5), in the order of the record |
+//! | 3 | the root record, one object | the four map roots: inode (7), dir (8), manifest (4), xattr (6), in the order of the record |
 //! | 4 | a prolly node of the manifest map | internal: children (4). Leaf: the value of each entry (9), the root page of a manifest list |
-//! | 5 | a prolly node of the refcount map | internal: children (5). Leaf: none |
+//! | 5 | retired: a prolly node of the reference-count map, removed by #165. The number is never used again | an object of this kind is `Corrupt` (unknown kind) |
 //! | 6 | a prolly node of the xattr map | internal: children (6). Leaf: the key of each spilled value (1) |
 //! | 7 | a prolly node of the inode map | internal: children (7). Leaf: none |
 //! | 8 | a prolly node of the dir map | internal: children (8). Leaf: none |
@@ -34,12 +34,11 @@ pub const K_CHUNK: u8 = 0;
 pub const K_SFM: u8 = 1;
 /// A commit object (`slicefs-commit-v1`).
 pub const K_COMMIT: u8 = 2;
-/// The root record: the roots of the five maps.
+/// The root record: the roots of the four maps.
 pub const K_ROOT: u8 = 3;
 /// A prolly node of the manifest map.
 pub const K_MAP_MANIFEST: u8 = 4;
-/// A prolly node of the refcount map.
-pub const K_MAP_REFCOUNT: u8 = 5;
+// 5 is not used: it was the prolly node of the reference-count map (#165).
 /// A prolly node of the xattr map.
 pub const K_MAP_XATTR: u8 = 6;
 /// A prolly node of the inode map.
@@ -59,7 +58,6 @@ pub(crate) fn map_kind(site: chunk_store::lock_stats::Site) -> u8 {
     use chunk_store::lock_stats::Site;
     match site {
         Site::ManifestData => K_MAP_MANIFEST,
-        Site::Refcounts => K_MAP_REFCOUNT,
         Site::XattrData => K_MAP_XATTR,
         Site::InodeData => K_MAP_INODE,
         Site::DirData => K_MAP_DIR,
