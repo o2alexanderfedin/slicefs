@@ -87,6 +87,7 @@ pub mod signals;
 pub mod stats;
 pub mod stop;
 pub mod store_spec;
+pub mod tar;
 pub(crate) mod util;
 pub mod unmount;
 
