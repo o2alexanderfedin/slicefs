@@ -1082,7 +1082,7 @@ impl RefMap {
     /// the tag only, with no walk of its tree.
     pub fn same_tree_tag(&self, engine_name: &str, tree: &ObjectKey) -> Result<Option<RefInfo>, RefError> {
         match self.taken_tag(engine_name, tree)? {
-            Taken::Same(info) => Ok(Some(info)),
+            Taken::Same(info) => Ok(Some(*info)),
             Taken::Free | Taken::Other => Ok(None),
         }
     }
@@ -1104,7 +1104,7 @@ impl RefMap {
         let theirs = tree_of(&reader, &info.commit_key());
         let _ = reader.close();
         match theirs? == *tree {
-            true => Ok(Taken::Same(info)),
+            true => Ok(Taken::Same(Box::new(info))),
             false => Ok(Taken::Other),
         }
     }
@@ -1116,14 +1116,14 @@ impl RefMap {
     /// same look. `None`: `make` made the tag.
     fn same_or_new(&self, engine_name: &str, tree: &ObjectKey, make: impl FnOnce() -> Result<(), RefError>) -> Result<Option<RefInfo>, RefError> {
         match self.taken_tag(engine_name, tree)? {
-            Taken::Same(info) => return Ok(Some(info)),
+            Taken::Same(info) => return Ok(Some(*info)),
             Taken::Other => return Err(RefError::NameTaken(engine_name.to_owned())),
             Taken::Free => {}
         }
         match make() {
             Ok(()) => Ok(None),
             Err(RefError::NameTaken(n)) => match self.taken_tag(engine_name, tree)? {
-                Taken::Same(info) => Ok(Some(info)),
+                Taken::Same(info) => Ok(Some(*info)),
                 Taken::Free | Taken::Other => Err(RefError::NameTaken(n)),
             },
             Err(e) => Err(e),
@@ -1410,7 +1410,7 @@ enum Taken {
     /// No live tag has the name (a deleted tag can still hold it).
     Free,
     /// A live tag of the same tree.
-    Same(RefInfo),
+    Same(Box<RefInfo>),
     /// A ref of another kind or of another tree.
     Other,
 }
