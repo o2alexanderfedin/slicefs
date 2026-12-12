@@ -651,3 +651,66 @@ fn adopted_snapshot_tag_keeps_its_packs() {
     assert!(read_all(&r).unwrap() > 0);
     assert!(source.packs.iter().any(|p| dict.contains(p)), "the tag names a pack of the source");
 }
+
+/// #531, a pack that a round condemned before the writer held it: the writer
+/// cannot save it, so the build waits for the end of the round and uses the
+/// packs of its moved/ record. The tag names no pack of a moved/ record.
+#[test]
+fn an_adopted_snapshot_tag_waits_for_a_round_that_condemned_its_pack() {
+    let _dog = watchdog("an_adopted_snapshot_tag_waits_for_a_round_that_condemned_its_pack", LIMIT);
+    const S: Duration = Duration::from_secs(1);
+    // The writer starts after the round has condemned; the round waits 20 s
+    // between its condemn and its doom.
+    let sim = Sim::new(1, move |c, _| match c.actor {
+        0 if c.number == 0 => Fate::Stall(5 * S),
+        _ => Fate::Go,
+    });
+    let s = sim_store(&sim.outside());
+    let w = Writer::open_branch(&s, "a", &mut |_, _| Ok(())).unwrap();
+    for n in 0..30 {
+        w.put(&blob(1000 + n)).unwrap();
+    }
+    let root = put_tree(&w, &shape(&mut Rng::new(16), 40), &mut || Ok(())).unwrap();
+    let source = w.commit(root, 2, b"source").unwrap();
+    w.close().unwrap();
+
+    let opts = CollectOptions { grace: 20 * S, ..model::options() };
+    let done = Arc::new(std::sync::Mutex::new(Collected::default()));
+    let got = done.clone();
+    let took = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+    let time = took.clone();
+    sim.run(vec![
+        Box::new(move |h| {
+            let s = sim_store(&h);
+            let from = Reader::open_branch(&s, "a", true).unwrap();
+            let w = Writer::open_bare(&s).unwrap();
+            let start = s.clock.now();
+            w.publish_from_with_snapshot("t", &from, root, 2, b"tag", &TestRefs).unwrap();
+            *time.lock().unwrap() = s.clock.now() - start;
+            w.close().unwrap();
+            from.close().unwrap();
+        }),
+        Box::new(move |h| {
+            *got.lock().unwrap() = collect(&sim_store(&h), &TestRefs, &opts).unwrap();
+        }),
+    ]);
+    let round = *done.lock().unwrap();
+    assert!(round.copied > 0 && round.packs > 0, "the round moved a pack of the source: {round:?}");
+    let moved = |p: &PackName| s.values.get(Space::Moved, &p.key.to_string()).unwrap().is_some();
+    assert!(source.packs.iter().any(moved), "a pack of the source has a moved/ record");
+    let took = *took.lock().unwrap();
+    assert!(took >= 10 * S, "the publish waited for the round: {took:?}");
+
+    let tag = s.tag("t").unwrap();
+    let object = open_snap(&*s.packs, &s, tag.snap.expect("the tag has a snapshot object"));
+    let dict = dictionary(&object);
+    assert_eq!(tag.packs, dict);
+    for p in &dict {
+        assert!(storage_engine::read_table(&*s.packs, *p).is_ok(), "the pack {p} of the dictionary is gone");
+        assert!(!moved(p), "the pack {p} of the dictionary has a moved/ record");
+    }
+    s.delete_branch("a").unwrap();
+    collect(&s, &TestRefs, &model::options()).unwrap();
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    assert!(read_all(&r).unwrap() > 0);
+}
