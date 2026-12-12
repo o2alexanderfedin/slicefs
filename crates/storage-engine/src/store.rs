@@ -271,6 +271,16 @@ pub struct Tuning {
     /// of each external sort of the build and of the walk of the tree. The
     /// RAM of a build does not grow with the tree; these sizes set it.
     pub snapshot: crate::snapshot::SnapshotCfg,
+    /// A reader of a snapshot commit reads a snapshot object of at most this
+    /// many bytes whole, with one GET, into a scratch file on the local disk
+    /// (not into RAM), and reads all its pages from that file. A longer
+    /// object is read by ranges: one GET of its tail and roots at the open,
+    /// then the pages that a lookup needs (D-7, #524).
+    pub snapshot_whole_max: u64,
+    /// The most bytes of the page cache of one open snapshot object: pages
+    /// after their check and their unpack, so a walk of a tree does not read
+    /// or unpack one page again and again.
+    pub snapshot_cache: usize,
     /// The advisory dedup map of a lean writer (a writer that reads no pack
     /// table at its open; see [`crate::DedupMap`]): the number of snapshot
     /// objects that it reads, the first of the list that its caller gives
@@ -307,6 +317,8 @@ impl Default for Tuning {
             slot_wait: Duration::from_secs(10),
             zstd_level: 1,
             snapshot: crate::snapshot::SnapshotCfg::default(),
+            snapshot_whole_max: 64 << 20,
+            snapshot_cache: 8 << 20,
             dedup_snapshots: 2,
             dedup_map_bytes: 16 << 20,
         }
