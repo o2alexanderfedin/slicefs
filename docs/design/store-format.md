@@ -47,8 +47,6 @@ the store is an object of the engine.
 
 ## Store layout (format 11)
 
-Status: provisional. These names wait for the owner decision on the pack key and the store layout. The next change of this page removes this line or changes the names.
-
 This section gives the names that format 11 will use in a store. This build
 does not write them yet: it writes the names of format 10 (see "Format 10
 names" below). The work of #419 changes the code to these names. This change
@@ -64,7 +62,7 @@ The store root is the store directory, or `PREFIX/` of a store
 
 | Name | What it holds |
 |---|---|
-| `pack/<h2>/<hex>` | All packs of the store. The kinds of packs wait for the same owner decision. |
+| `pack/<h2>/<hex>` | All packs of the store: small packs, ordinary packs and one-entry packs (see "Object classes" below). |
 | `snap/<h2>/<hex>` | The snapshot metadata objects (#281). |
 | `name/`, `lease/`, `gc/`, `branch/`, `moved/` | The values. The names and the key text are the same as in format 10. A `moved/` key is the `<hex>` of a pack. |
 | the tag `sys/format` in `name/` | The header, as in format 10. The header has no new key. |
@@ -124,6 +122,164 @@ same as the prefix of the format 11 pack names.
 
 Format 11 replaces the two pack forms with `pack/<h2>/<hex>` and removes the
 old layer.
+
+## Pack retention and the format 11 rules
+
+This section gives the rules of format 11 for packs, snapshot objects and
+the collector. The owner decided these rules on 2026-12-11 (#281). This
+build does not use them yet: it writes format 10.
+
+### Owner decisions
+
+Each line below records one owner decision. Later work finds these lines by
+their text. Thus the text of a line must not change.
+
+- `decision retention = O1`
+- `decision pack-key = B`
+- `decision large-chunk = one-entry-pack`
+- `decision snapshot-object = seed-tag-snapshot`
+- `decision tiers = three-class`
+- `decision large_object_min = 1 MiB`
+- `decision d17 = accepted`
+
+The last line accepts these points:
+
+- The key of a snapshot object is the hash of all its bytes.
+- The directory backend and the S3 backend use one layout (see "Store layout
+  (format 11)" above).
+- The length of a pack is in the commit record and in the pack dictionary.
+  It is not in the key.
+- When a snapshot object has more than about 64,000 pages, its page index
+  has two levels.
+- Format 11 removes the `REFCOUNTS` slot of the root record. It does not set
+  the slot to zero.
+- A snapshot has one snapshot object, also at 1,000,000,000 files. The store
+  keeps the node bytes of the snapshot two times (see "Snapshot object"
+  below).
+- The format number changes from 10 to 11. Only the number changes. This
+  change is not the format freeze of #156.
+
+### Kept snapshots
+
+A kept snapshot is a snapshot object that a live commit names. A live commit
+is the commit of a tag, of a hold, or of a branch head.
+
+### Retention
+
+- A pack stays whole when the pack dictionary of a kept snapshot names it.
+  The collector does not copy objects out of this pack. It writes no
+  `moved/` record for this pack.
+- The collector deletes this pack only when no kept snapshot and no live
+  commit names it.
+- Thus the dead bytes in this pack stay until then. In the worst case, one
+  live object keeps one full pack of dead bytes. A small pack has about
+  8 MiB. The size of a pack is a `Tuning` value.
+- When no kept snapshot names a pack, the rules of format 10 apply to it. The
+  collector can copy its live objects into a new pack and write a `moved/`
+  record.
+- Thus the location table of a kept snapshot is always correct. A reader of
+  this snapshot never reads a `moved/` record.
+- A pack never changes, and its key is the hash of its bytes. Thus another
+  host can keep a copy of a pack and check it with no other record.
+- A later rule by live ratio (the part of the bytes of a pack that is live)
+  needs no format change. Such a rule keeps a pack whole while most of its
+  bytes are live. It copies the live objects when few bytes are live.
+
+Options not taken:
+
+- Retention O2 (redirect): the collector copies the live objects out of a
+  sparse pack and writes `moved/<pack>`. The tables of old snapshots still
+  name the old pack.
+- Retention O3 (rewrite tables): the collector writes a new snapshot object.
+  The key of the snapshot changes.
+- Retention O4 (hybrid): O1 while the live ratio of a pack is at or above a
+  limit, O2 below the limit. This option stays possible later.
+- Pack key variant A (hash of the content only): two writers that write the
+  same bytes get the same key. Also, a deleted key can come back.
+- A large chunk as a raw object, with the chunk id as its key: this has the
+  same problem as variant A.
+- A snapshot object at each commit: about 1.5 GB at each commit of 30 s, at
+  10,000,000 files (an estimate).
+- A separate key for each chunk from the minimum chunk of the profile: about
+  131,072 packs for each GiB.
+
+### Pack keys
+
+- The key of a pack is the hash of the store over all bytes of the pack. The
+  key is a 33-byte tagged id (see `<hex>` above).
+- The tail of a pack holds the writer id (16 bytes) and a number (8 bytes).
+  Thus two writers that write the same objects make two different packs with
+  two different keys.
+- After an unclear answer, the writer reads the key back. When it finds its
+  own mark, its own request landed, and the write is complete. If not, it
+  sends the same objects again with a new number. The new number gives new
+  bytes, and thus a new key. If the first request lands later, its pack has
+  no user. The collector deletes that pack, as today.
+- Any other 412 on a pack key is an error. (A 412 is the HTTP answer
+  "precondition failed". With `If-None-Match: *`, it tells that the key is
+  already there.) This error cannot occur unless somebody wrote our bytes or
+  the hash is broken. A 412 never means "the same bytes are there". The
+  values keep the mark rule.
+- A snapshot object also holds a writer id and a number in its tail. These
+  two values are its origin. The same rules apply to `snap/` keys.
+- A large chunk is a pack with one entry: a one-entry pack. It has the same
+  key rule and the same reader as all other packs.
+
+### Object classes
+
+| Class | Objects | Where they go |
+|---|---|---|
+| small | objects below `small_object_max` (default: the minimum chunk of the profile, 4 KiB in the default 4/8/32 KiB profile) | small packs of about 8 MiB |
+| middle | the other objects below `large_object_min`, and the tree nodes of a branch commit | ordinary packs, as today (up to 32 MiB) |
+| large | chunks of at least `large_object_min` (default 1 MiB) | one one-entry pack for each chunk |
+
+Tree nodes go into packs by object kind. They never go into one-entry packs.
+To change the costs later, change `small_object_max`, `large_object_min` or
+the profile. This needs no format change.
+
+### Which commits get a snapshot object
+
+Only these write a snapshot object: `seed`, a tag, and
+`slicefs root commit --snapshot` (this command makes a tag). A pin, a clone
+and a timed branch commit (each `--commit-interval`) do not write one. A
+branch commit writes only the nodes that it changed, into packs by object
+kind.
+
+### Snapshot object
+
+A snapshot object has these parts, in this order:
+
+| Part | What it holds |
+|---|---|
+| head | the magic, the format number, the tag byte of the hash, the page size, the counts |
+| node pages | the tree nodes, sorted by node id, compressed page by page |
+| location pages | the location table, sorted by object id |
+| pack dictionary | the key and the length of each pack that the location table names |
+| page index | the first id, the offset and the length of each page; two levels above about 64,000 pages |
+| tail | the offsets of the indexes, their hash, the origin (writer id and number), the magic |
+
+- **Key.** The key is the hash of the store over all bytes of the object.
+  The writer first writes the object to a scratch file and calculates the
+  hash during this write. Then it sends the file. RAM holds one page at a
+  time.
+- **Location table.** The table lists each packed object that the snapshot
+  reaches: small and large file chunks, and also the nodes. An entry has the
+  object id, the index of its pack in the pack dictionary, the offset and the
+  length (45 bytes). Thus the pack dictionary keeps the packs that hold the
+  nodes. A branch that starts at the tag can read and change its nodes.
+- **Nodes stored two times.** The nodes of the snapshot are in packs. A copy
+  of each node is also in the object.
+- **Authority.** For a reader of the snapshot, the location table tells where
+  an object is. The reader checks the bytes by their hash. A wrong hash is
+  damage, never "does not exist". Each writer makes its index from the tables
+  of the packs. This index stays the source of dedup (the reuse of an object
+  that is already in the store) for that writer.
+- **Size.** At 1,000,000,000 files the nodes are about 150 to 200 GB (an
+  estimate). The location table adds 45 bytes for each entry. One object
+  stays below the S3 limit of 5 TiB for one object.
+- **Open point.** A size limit for one object, with more than one object for
+  each snapshot, is a later owner decision.
+- The byte table of the snapshot object comes with its code.
 
 ## Header object
 

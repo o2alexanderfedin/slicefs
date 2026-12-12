@@ -57,6 +57,11 @@ a branch is only a pointer to a hash. So:
 | collector | the process that deletes what nobody needs |
 | condemned | a pack that the collector wants to delete; it still can be saved |
 | doomed | a pack that will be deleted for sure; nobody may use it again |
+| pack key (format 11) | the 33-byte hash of the store over all bytes of a pack; the key of the pack in the store |
+| snapshot object (format 11) | one object with the nodes and the location table of a snapshot; `seed`, a tag and `slicefs root commit --snapshot` write one |
+| location table (format 11) | the list in a snapshot object that gives the pack, the offset and the length of each packed object |
+| origin (format 11) | the writer id and the number in the tail of a pack or of a snapshot object |
+| kept snapshot (format 11) | a snapshot object that a live commit names |
 
 ## What is in the store
 
@@ -78,6 +83,10 @@ log of a machine is not in the store.
 
 A pack is written with one request, so there are no unfinished uploads.
 
+**Format 11.** A pack is at `pack/<h2>/<hex>`, and a snapshot object is at
+`snap/<h2>/<hex>` (see [the layout of format 11](store-format.md#store-layout-format-11)).
+This build still writes the pack key of the table above.
+
 ## What the backend gives
 
 1. **Create** and **swap** are atomic. Exactly one of many wins.
@@ -94,6 +103,17 @@ A pack is written with one request, so there are no unfinished uploads.
    certain. A lost answer is never called "somebody else".
 
 No rule here says how long a request can take.
+
+**Format 11.** The writer writes each pack and each snapshot object one time,
+with `If-None-Match: *`. After an unclear answer, the writer reads its own
+mark back, as today. When it finds its own mark, its own request landed, and
+the write is complete. Any other 412 on a pack key or a snapshot key is an
+error. (A 412 is the HTTP answer "precondition failed": the key is already
+there.) This error cannot occur unless somebody wrote our bytes or the hash
+is broken. A 412 never means "the same bytes are there". The values
+(`name/`, `branch/`, `lease/`, `gc/`) keep the mark rule and the read-back
+rule of rule 6. Rule 5 stays true: a retry takes a new number, thus new bytes
+and a new key.
 
 ## Tags
 
@@ -335,6 +355,15 @@ A hit notes its pack under the same lock, so no hit falls between 1 and 2.
 
 **A new writer** creates its lease first, then reads `gc/state`, then lists packs.
 
+**Format 11.** The collector lists the packs and the snapshot objects. A hash
+key does not name a writer. Thus the collector reads the writer id and the
+number of each object from its tail (its origin). In step 3 it uses these
+values as it uses the name of a format 10 pack. A snapshot object that a live
+commit names is a kept snapshot. A kept snapshot keeps itself and each pack
+that its pack dictionary names. Step 5 never picks such a pack (see
+[the retention rule](store-format.md#retention)). A snapshot object that
+nothing names goes through condemn, doom and delete, as a pack does.
+
 ## Why this is safe
 
 Let P be a pack that is deleted. Let X be an object in P that a published build
@@ -352,6 +381,13 @@ needs, with no other copy. The build was published by writer W.
   listed packs, so it had no hit in P.
 
 So there is no such P.
+
+**Format 11.** The key of a pack or of a snapshot object is the hash of its
+bytes. These bytes include the writer id and the number. A retry takes a new
+number. Thus the writer still sends a key one time only, and a doomed key
+never comes back: the fixes of A2 and A3 stay correct. The test "a pack of a
+live writer" in step 3 reads the writer and the number from the tail. A kept
+snapshot only adds packs that stay. It removes no step of the proof.
 
 ## Attacks on the first proposal, and what changed
 
@@ -450,6 +486,13 @@ the open one and 2 in flight, 64 MiB each, and a test checks that the peak stays
 RAM: two packs, a fixed number of index entries, 10 bits per object, and
 about 100 bytes per pack. The rest of the index is in temporary files.
 
+**Format 11.** With the default profile (4/8/32 KiB), 1 GiB of data gives
+about 32 ordinary packs of 32 MiB. Small objects go into small packs of about
+8 MiB. Each chunk of at least `large_object_min` (default 1 MiB) is one
+one-entry pack. Thus 1 GiB gives at most 1,024 one-entry packs. The largest
+chunk of the default profile is 32 KiB. Thus this profile makes no one-entry
+packs.
+
 ## Lists
 
 Rule 3 says that a list shows each key that was there before it started. S3 gives
@@ -485,6 +528,14 @@ Order of a publish: packs with their tables, then the proof that each referenced
 object is there (`put_node` and `pin` look for each one), then the one swap. Only
 the swap makes anything visible. A reader stays at its commit. An object of a
 commit that cannot be read is an error "damaged", never "does not exist".
+
+**Format 11.** A reader of a published snapshot finds an object through the
+location table of the snapshot. It checks the bytes by their hash. The index
+of the engine of a writer stays the source of dedup for that writer. An
+advisory dedup map (a hint only) is made from the location tables of the
+snapshots that its caller gives, newest first. The code that picks the recent
+snapshots when a writer opens comes later, with `seed` into a store that
+already has data.
 
 ## Times
 
