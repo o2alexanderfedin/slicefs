@@ -315,3 +315,95 @@ fn a_directory_store_moves_to_s3_and_back_by_copy() {
     reads_all(&d, &r, &objects(9_000, 20, 0));
     r.close().unwrap();
 }
+
+/// The files of the OBJ-01 tests: `n` files of 2 KiB of random bytes.
+fn small_files(n: u64) -> Vec<Vec<u8>> {
+    (0..n).map(|i| noise(70_000 + i, 2 << 10)).collect()
+}
+
+/// A snapshot object of `len` bytes, from a spool file.
+fn spool(len: usize) -> (std::fs::File, Vec<u8>) {
+    let data = noise(99, len);
+    let mut f = tempfile::tempfile().unwrap();
+    f.write_all(&data).unwrap();
+    (f, data)
+}
+
+/// OBJ-01, D-07, D-08: 5,000 files of 2 KiB through the engine (the default
+/// tiers) go into a few small packs, not one object for each file. Each PUT
+/// of a pack or a snapshot object, and each complete of a multipart upload,
+/// has `If-None-Match: *`; each other PUT has `If-None-Match` or `If-Match`.
+#[test]
+fn small_files_go_into_a_few_packs() {
+    let _dog = watchdog("small_files_go_into_a_few_packs", LIMIT);
+    let clock = ManualClock::new();
+    let stub = Stub::start();
+    let cfg = config(&stub.url, "ACCESSKEYTEXT", "SECRETKEYTEXT");
+    let scratch = tempfile::tempdir().unwrap();
+    let s = engine(paused_shared(&cfg), scratch.path(), &clock, 1);
+    let files = small_files(5_000);
+    let w = Writer::open(&s).unwrap();
+    let root = put_tree(&w, &files);
+    let tag = w.publish_with_snapshot("t", root, 1, b"", &TestRefs).unwrap();
+    w.close().unwrap();
+
+    let names = s3_names(&stub, &cfg.prefix);
+    let packs: Vec<&String> = names.iter().filter(|n| part_of(n) == "pack").collect();
+    eprintln!("5,000 files of 2 KiB: {} objects under pack/: {packs:?}", packs.len());
+    assert!(!packs.is_empty() && packs.len() <= 4, "{} pack objects, not a few", packs.len());
+    assert_eq!(packs.len(), tag.packs.len(), "each pack object is a pack of the tag");
+
+    // A snapshot object above one part goes up as a multipart upload.
+    let (f, data) = spool((16 << 20) + 1000);
+    let big = storage::SnapName { key: storage::conformance::test_key(1, b"big"), len: data.len() as u64 };
+    s.packs.snap_write(big, &f).unwrap();
+
+    let puts = stub.puts();
+    let start = format!("{}/", cfg.prefix);
+    let once = Some("*".to_string());
+    let mut create_once = 0;
+    for p in &puts {
+        let name = p.key.strip_prefix(&start).unwrap_or_else(|| panic!("{}: not of the store", p.key));
+        match part_of(name) {
+            "pack" | "snap" => {
+                assert_eq!(p.if_none_match, once, "{name}: a pack or snapshot PUT has If-None-Match: *");
+                create_once += 1;
+            }
+            _ => assert!(p.if_none_match.is_some() || p.if_match.is_some(), "{name}: an unconditional PUT"),
+        }
+    }
+    assert!(puts.iter().any(|p| p.key.starts_with(&format!("{start}snap/"))), "the tag wrote a snapshot object");
+    assert_eq!(create_once, packs.len() + 1, "one PUT for each pack and for the snapshot object of the tag");
+    let completes = stub.completes();
+    assert_eq!(completes, vec![once], "one multipart complete, with If-None-Match: *");
+}
+
+/// OBJ-01, D-08: a second PUT to a pack key with `If-None-Match: *` and other
+/// bytes gets 412, and the engine reads every file back with its bytes.
+#[test]
+fn a_second_put_keeps_the_first_bytes() {
+    let _dog = watchdog("a_second_put_keeps_the_first_bytes", LIMIT);
+    let clock = ManualClock::new();
+    let stub = Stub::start();
+    let cfg = config(&stub.url, "ACCESSKEYTEXT", "SECRETKEYTEXT");
+    let scratch = tempfile::tempdir().unwrap();
+    let s = engine(paused_shared(&cfg), scratch.path(), &clock, 1);
+    let files = small_files(500);
+    let w = Writer::open(&s).unwrap();
+    let root = put_tree(&w, &files);
+    w.publish("t", root, 1, b"").unwrap();
+    w.close().unwrap();
+
+    let start = format!("{}/", cfg.prefix);
+    let packs: Vec<String> = stub.keys().into_iter().filter(|k| k.starts_with(&format!("{start}pack/"))).collect();
+    assert!(!packs.is_empty());
+    for key in &packs {
+        let first = stub.object(key).unwrap();
+        let other = noise(1, first.len());
+        assert_eq!(raw_put(&stub, key, &other, true), 412, "{key}");
+        assert!(stub.object(key).unwrap() == first, "{key}: the first bytes stay");
+    }
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    reads_all(&s, &r, &files);
+    r.close().unwrap();
+}

@@ -8,12 +8,12 @@ use common::{config, shared};
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
-use storage::PackName;
+use storage::{PackKey, PackName, SharedPacks, SnapName};
 use storage::conformance as c;
 use storage_engine::conformance::model::{options, tuning};
-use storage_engine::conformance::{TestRefs, blob};
-use storage_engine::{Collected, Reader, Store, Tuning, Writer, collect};
-use storage_s3::{S3Config, S3Store};
+use storage_engine::conformance::{TestRefs, blob, node};
+use storage_engine::{Collected, ObjectId, Reader, Store, Tuning, Writer, collect};
+use storage_s3::{Login, S3Config, S3Store};
 
 fn server() -> S3Config {
     let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
@@ -71,12 +71,20 @@ fn shared_store() {
 #[test]
 #[ignore = "needs an S3 server"]
 fn snapshot_objects() {
-    use std::io::Write;
-    use storage::SnapName;
     let s = server();
     let (p, _) = shared(&s);
     let spools = tempfile::tempdir().unwrap();
     c::snap_objects(&*p, spools.path(), &|| {});
+    let name = big_snapshot_once(&*p, 200);
+    p.snap_remove(&[name]).unwrap();
+    p.snap_each(&mut |n| panic!("{n}")).unwrap();
+}
+
+/// A snapshot object of 20 MiB goes up as a multipart upload, reads back by
+/// ranges, and a second upload of other bytes to its key gives
+/// `AlreadyExists` and changes nothing (If-None-Match: * on the complete).
+fn big_snapshot_once(p: &dyn SharedPacks, n: u64) -> SnapName {
+    use std::io::Write;
     let spool = |seed: u64| {
         let data: Vec<u8> = (0..20u64 << 20).map(|i| ((i / 7) ^ seed).wrapping_mul(31) as u8).collect();
         let mut f = tempfile::tempfile().unwrap();
@@ -84,7 +92,7 @@ fn snapshot_objects() {
         (f, data)
     };
     let (f, data) = spool(1);
-    let name = SnapName { key: c::test_key(200, &[]), len: data.len() as u64 };
+    let name = SnapName { key: c::test_key(n, &[]), len: data.len() as u64 };
     p.snap_write(name, &f).unwrap();
     for off in [0, (16 << 20) - 500, data.len() - 700] {
         let mut b = vec![0; 1000];
@@ -97,8 +105,89 @@ fn snapshot_objects() {
     let mut b = vec![0; 100];
     assert_eq!(p.snap_read(name, 0, &mut b).unwrap(), 100);
     assert_eq!(b, data[..100]);
-    p.snap_remove(&[name]).unwrap();
-    p.snap_each(&mut |n| panic!("{n}")).unwrap();
+    name
+}
+
+/// All keys under the prefix of the store, with no prefix: a plain list of
+/// the server, not a list of the backend, which skips names of another form.
+fn raw_keys(c: &S3Config) -> Vec<String> {
+    use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+    let Login::Keys { access_key, secret_key } = &c.login else { panic!("test keys") };
+    let conf = aws_sdk_s3::Config::builder()
+        .behavior_version(BehaviorVersion::latest())
+        .endpoint_url(c.endpoint.clone().unwrap())
+        .region(Region::new("us-east-1"))
+        .credentials_provider(Credentials::new(access_key, secret_key, None, None, "test"))
+        .force_path_style(true)
+        .http_client(aws_smithy_http_client::Builder::new().build_http())
+        .build();
+    let client = aws_sdk_s3::Client::from_conf(conf);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let start = format!("{}/", c.prefix);
+    let mut keys = Vec::new();
+    let mut token = None;
+    loop {
+        let list = client.list_objects_v2().bucket(&c.bucket).prefix(&start);
+        let out = rt.block_on(list.set_continuation_token(token).send()).unwrap();
+        keys.extend(out.contents().iter().map(|o| o.key().unwrap()[start.len()..].to_string()));
+        token = out.next_continuation_token().map(str::to_string);
+        if token.is_none() {
+            return keys;
+        }
+    }
+}
+
+/// OBJ-01, D-07, D-08 on a real server (ROADMAP criterion 2): 1,000 files of
+/// 2 KiB go into a few packs at `pack/<h2>/<hex>`; a second write of other
+/// bytes to a pack key gives `AlreadyExists` and the first bytes read back;
+/// a snapshot object above one part goes up once as a multipart upload.
+#[test]
+#[ignore = "needs an S3 server"]
+fn pack_layout_on_a_server() {
+    let c = server();
+    let (p, v) = shared(&c);
+    let scratch = tempfile::tempdir().unwrap();
+    let s = Store::new(p.clone(), v, scratch.path().to_path_buf());
+    // Random bytes, which do not compress.
+    let files: Vec<Vec<u8>> = (0..1000u64).map(|i| storage_engine::conformance::Rng::new(i).bytes(2 << 10)).collect();
+    let w = Writer::open(&s).unwrap();
+    let ids: Vec<ObjectId> = files.iter().map(|f| w.put(f).unwrap()).collect();
+    let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
+    let root = w.put_node(&node(&ids), &refs).unwrap();
+    let tag = w.publish_with_snapshot("t", root, 1, b"", &TestRefs).unwrap();
+    w.close().unwrap();
+
+    let keys = raw_keys(&c);
+    println!("PACKS keys on the server: {keys:?}");
+    let packs: Vec<&String> = keys.iter().filter(|k| k.starts_with("pack/")).collect();
+    for k in &keys {
+        let (first, rest) = k.split_once('/').unwrap();
+        match first {
+            "pack" | "snap" => assert!(PackKey::of_path(rest).is_some(), "{k}: not of the form {first}/<h2>/<hex>"),
+            "name" | "lease" | "gc" | "branch" | "moved" => storage::check_key("layout", rest).unwrap(),
+            _ => panic!("{k}: no part of the layout"),
+        }
+    }
+    assert!(!packs.is_empty() && packs.len() <= 4, "{} pack objects, not a few", packs.len());
+    assert_eq!(packs.len(), tag.packs.len(), "each pack object is a pack of the tag");
+    assert_eq!(keys.iter().filter(|k| k.starts_with("snap/")).count(), 1, "one snapshot object");
+
+    // No overwrite: a second write of other bytes to a pack key.
+    let first = tag.packs[0];
+    let mut want = vec![0; first.len as usize];
+    assert_eq!(p.read(first, 0, &mut want).unwrap(), want.len());
+    let e = p.write(first, &vec![7; first.len as usize]).unwrap_err();
+    assert_eq!(e.kind, storage::ErrorKind::AlreadyExists, "{e}");
+    let mut got = vec![0; first.len as usize];
+    assert_eq!(p.read(first, 0, &mut got).unwrap(), got.len());
+    assert!(got == want, "the first bytes stay");
+
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    for (id, f) in ids.iter().zip(&files) {
+        assert!(r.get(id).unwrap() == *f, "a file reads back");
+    }
+    r.close().unwrap();
+    big_snapshot_once(&*p, 300);
 }
 
 /// The packs on the server now.
