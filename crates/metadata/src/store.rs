@@ -58,7 +58,7 @@ use crate::pmap::{MapTree, Taken, TreeIo};
 use crate::wal::{Lsn, WalCut, WalEntry, WalError, WalStrategy};
 
 use crate::inode_alloc::InodeAlloc;
-use crate::dirent::{dir_range, entry_key, kind_of, DirKey, DirValue, KIND_DIR};
+use crate::dirent::{dir_range, entry_key, entry_key_bytes, kind_of, DirKey, DirValue, KIND_DIR};
 use crate::manifest::{intern_manifest, load_manifest};
 use crate::xattr::{fits_inline, xattr_range, XattrKey, XattrValue};
 
@@ -230,21 +230,30 @@ impl Drop for PreparedCommit<'_> {
     }
 }
 
-/// The name of a new entry: not empty, at most `NAME_MAX` bytes (so its key
-/// is at most 263 bytes, below `prolly::MAX_KEY`).
-fn check_name(name: &str) -> Result<(), MetaError> {
+/// The name bytes of a new entry (D-4 of phase 49: a name is raw bytes,
+/// UTF-8 or not): not empty, at most `NAME_MAX` bytes (so its key is at
+/// most 263 bytes, below `prolly::MAX_KEY`), not `.` or `..`.
+fn check_name_bytes(name: &[u8]) -> Result<(), MetaError> {
     if name.is_empty() {
         return Err(MetaError::InvalidName("empty name".into()));
     }
     if name.len() > NAME_MAX {
         return Err(MetaError::NameTooLong(name.len()));
     }
+    if name == b"." || name == b".." {
+        return Err(MetaError::InvalidName(shown(name)));
+    }
     Ok(())
 }
-/// RED stub (plan 49-05).
-fn utf8(name: &[u8]) -> Result<&str, MetaError> {
-    std::str::from_utf8(name).map_err(|_| MetaError::InvalidName("not UTF-8".into()))
+
+/// The name bytes `name` as text for an error (bytes that are not
+/// printable ASCII as `\xNN`).
+fn shown(name: &[u8]) -> String {
+    name.escape_ascii().to_string()
 }
+/// The callback of the byte listing: name bytes, child ino, type byte.
+pub type NameVisit<'a> = dyn FnMut(&[u8], InodeId, u8) -> ControlFlow<()> + 'a;
+
 const S_IFDIR: u32 = 0o0_040_000;
 
 /// Concrete `MetadataStore`; its nodes are in the chunk store (`StoreIo`).
@@ -645,8 +654,8 @@ impl DictMetadataStore {
     /// Add the entry `name -> value` to directory `parent` if the name is
     /// free (a read-modify-write: `AlreadyExists(value.ino)` if the name is
     /// pending or in the tree). The caller checks the name and the parent.
-    fn add_entry(&self, parent: InodeId, name: &str, value: DirValue) -> Result<(), MetaError> {
-        self.dirs.read_modify_write(&self.trees, &entry_key(parent, name), |cur| match cur {
+    fn add_entry(&self, parent: InodeId, name: &[u8], value: DirValue) -> Result<(), MetaError> {
+        self.dirs.read_modify_write(&self.trees, &entry_key_bytes(parent, name), |cur| match cur {
             Some(_) => (None, Err(MetaError::AlreadyExists(value.ino))),
             None => (Some(Some(value)), Ok(())),
         })??;
@@ -672,24 +681,52 @@ impl DictMetadataStore {
 
     /// `for_each_dir_entry` from the first name after `after` in name byte
     /// order (`None`: from the start). `after` need not be an entry any
-    /// more: a resumed readdir goes on after the last name it gave.
+    /// more: a resumed readdir goes on after the last name it gave. A name
+    /// that is not UTF-8 stops the listing with `InvalidName` (the name is
+    /// valid: list it with [`Self::for_each_dir_entry_after_name`]).
     pub fn for_each_dir_entry_after(
         &self,
         ino: InodeId,
         after: Option<&str>,
         f: &mut dyn FnMut(&str, InodeId, u8) -> ControlFlow<()>,
     ) -> Result<(), MetaError> {
+        let mut bad = None;
+        self.for_each_dir_entry_after_name(ino, after.map(str::as_bytes), &mut |name, child, kind| {
+            match crate::dirent::utf8_name(name) {
+                Ok(name) => f(name, child, kind),
+                Err(e) => {
+                    bad = Some(e);
+                    ControlFlow::Break(())
+                }
+            }
+        })?;
+        bad.map_or(Ok(()), Err)
+    }
+
+    /// The core of the listing (D-4): call `f` with the name bytes (UTF-8 or
+    /// not), child ino and type byte of each entry of directory `ino` (`.`
+    /// and `..` too) after the name bytes `after` (`None`: from the start),
+    /// in name byte order. One name is held at a time: a range scan of the
+    /// keys merged with the pending edits, each entry read with no lock held
+    /// (an entry removed meanwhile is skipped). `Break` stops it.
+    /// `NotADirectory` if `ino` has no `.` entry.
+    pub fn for_each_dir_entry_after_name(
+        &self,
+        ino: InodeId,
+        after: Option<&[u8]>,
+        f: &mut NameVisit<'_>,
+    ) -> Result<(), MetaError> {
         self.check_dir(ino)?;
         let (mut start, end) = dir_range(ino);
         if let Some(name) = after {
             // The smallest key after the name (a name has no 0 byte).
-            start = crate::pmap::TreeKey::encode(&entry_key(ino, name));
+            start = crate::pmap::TreeKey::encode(&entry_key_bytes(ino, name));
             start.push(0);
         }
         let mut bad = None;
         self.dirs.scan_keys(&self.trees, crate::pmap::shard_of(ino), &start, end.as_deref(), &mut |k| {
-            let got = crate::dirent::name_of(k).and_then(|name| {
-                Ok(self.dirs.read(&self.trees, &entry_key(ino, name))?.map(|v| (name, v)))
+            let got = crate::dirent::name_bytes_of(k).and_then(|name| {
+                Ok(self.dirs.read(&self.trees, &entry_key_bytes(ino, name))?.map(|v| (name, v)))
             });
             match got {
                 Ok(Some((name, v))) => f(name, v.ino, v.kind),
@@ -703,35 +740,57 @@ impl DictMetadataStore {
         bad.map_or(Ok(()), Err)
     }
 
-    /// RED stub (plan 49-05): the byte API, refusing a name that is not UTF-8.
-    pub fn for_each_dir_entry_after_name(
-        &self,
-        ino: InodeId,
-        after: Option<&[u8]>,
-        f: &mut dyn FnMut(&[u8], InodeId, u8) -> ControlFlow<()>,
-    ) -> Result<(), MetaError> {
-        let after = after.map(utf8).transpose()?;
-        self.for_each_dir_entry_after(ino, after, &mut |n, c, k| f(n.as_bytes(), c, k))
-    }
-
-    /// RED stub (plan 49-05).
+    /// `create_directory` with the name bytes `name` (D-4: UTF-8 or not).
     pub fn create_directory_name(&self, parent_ino: InodeId, name: &[u8], meta: &InodeMeta) -> Result<InodeId, MetaError> {
-        self.create_directory(parent_ino, utf8(name)?, meta)
+        self.make_directory(parent_ino, name, None, meta)
     }
 
-    /// RED stub (plan 49-05).
-    pub fn link_name(&self, parent_ino: InodeId, name: &[u8], ino: InodeId) -> Result<(), MetaError> {
-        self.link(parent_ino, utf8(name)?, ino)
-    }
-
-    /// RED stub (plan 49-05).
+    /// One read of the entry with the name bytes `name`; on a miss, one read
+    /// of the parent's `.` tells `NotADirectory` from `NotFound(0)`.
     pub fn lookup_name(&self, parent_ino: InodeId, name: &[u8]) -> Result<InodeId, MetaError> {
-        self.lookup(parent_ino, utf8(name)?)
+        if name.len() > NAME_MAX {
+            return Err(MetaError::NameTooLong(name.len()));
+        }
+        if name.is_empty() {
+            return Err(self.missing_entry(parent_ino));
+        }
+        match self.dirs.read(&self.trees, &entry_key_bytes(parent_ino, name))? {
+            Some(v) => Ok(v.ino),
+            None => Err(self.missing_entry(parent_ino)),
+        }
     }
 
-    /// RED stub (plan 49-05).
+    /// A new name (bytes, UTF-8 or not) for `ino` in `parent_ino`
+    /// (`AlreadyExists` if taken; the name rule of `check_name_bytes`). The
+    /// type byte comes from the mode of `ino`, read before the insert (0 if
+    /// it has no inode). The link count of `ino` is the caller's.
+    pub fn link_name(&self, parent_ino: InodeId, name: &[u8], ino: InodeId) -> Result<(), MetaError> {
+        self.changes.fetch_add(1, Ordering::Relaxed);
+        check_name_bytes(name)?;
+        self.check_dir(parent_ino)?;
+        let kind = checked_inode(ino, self.inodes.read(&self.trees, &ino)?)?.map_or(0, |m| kind_of(m.mode));
+        self.add_entry(parent_ino, name, DirValue { ino, kind })
+    }
+
+    /// Remove the name bytes `name` (`NotFound(0)` if absent; `.` and `..`
+    /// are refused).
     pub fn unlink_name(&self, parent_ino: InodeId, name: &[u8]) -> Result<(), MetaError> {
-        self.unlink(parent_ino, utf8(name)?)
+        self.changes.fetch_add(1, Ordering::Relaxed);
+        if name == b"." || name == b".." {
+            return Err(MetaError::InvalidName(shown(name)));
+        }
+        if name.is_empty() || name.len() > NAME_MAX {
+            return Err(self.missing_entry(parent_ino));
+        }
+        let found = self.dirs.read_modify_write(&self.trees, &entry_key_bytes(parent_ino, name), |cur| match cur {
+            None => (None, false),
+            Some(_) => (Some(None), true),
+        })?;
+        if !found {
+            return Err(self.missing_entry(parent_ino));
+        }
+        self.flush_trees();
+        Ok(())
     }
 
     /// True if directory `ino` has no entry but `.` and `..`: the scan of
@@ -739,8 +798,8 @@ impl DictMetadataStore {
     /// read, not a listing). `NotADirectory` if `ino` is not a directory.
     pub fn dir_is_empty(&self, ino: InodeId) -> Result<bool, MetaError> {
         let mut empty = true;
-        self.for_each_dir_entry(ino, &mut |name, _, _| {
-            if name == "." || name == ".." {
+        self.for_each_dir_entry_after_name(ino, None, &mut |name, _, _| {
+            if name == b"." || name == b".." {
                 ControlFlow::Continue(())
             } else {
                 empty = false;
@@ -870,16 +929,13 @@ impl DictMetadataStore {
     fn make_directory(
         &self,
         parent_ino: InodeId,
-        name: &str,
+        name: &[u8],
         at: Option<InodeId>,
         meta: &InodeMeta,
     ) -> Result<InodeId, MetaError> {
         self.changes.fetch_add(1, Ordering::Relaxed);
+        check_name_bytes(name)?;
         // Validate parent exists and is a directory
-        check_name(name)?;
-        if name == "." || name == ".." {
-            return Err(MetaError::InvalidName(name.to_string()));
-        }
         let parent_meta = self.get_inode(parent_ino)?;
         if parent_meta.mode & S_IFMT != S_IFDIR {
             return Err(MetaError::NotADirectory(parent_ino));
@@ -1622,7 +1678,7 @@ impl MetadataStore for DictMetadataStore {
         name: &str,
         meta: &InodeMeta,
     ) -> Result<InodeId, MetaError> {
-        self.make_directory(parent_ino, name, None, meta)
+        self.make_directory(parent_ino, name.as_bytes(), None, meta)
     }
 
     fn create_directory_at(
@@ -1632,7 +1688,7 @@ impl MetadataStore for DictMetadataStore {
         ino: InodeId,
         meta: &InodeMeta,
     ) -> Result<InodeId, MetaError> {
-        self.make_directory(parent_ino, name, Some(ino), meta)
+        self.make_directory(parent_ino, name.as_bytes(), Some(ino), meta)
     }
 
     /// Every entry in name byte order (a list: the file system streams its
@@ -1646,53 +1702,19 @@ impl MetadataStore for DictMetadataStore {
         Ok(out)
     }
 
-    /// One read of the entry; on a miss, one read of the parent's `.` tells
-    /// `NotADirectory` from `NotFound(0)`.
+    /// `lookup_name` of the name bytes.
     fn lookup(&self, parent_ino: InodeId, name: &str) -> Result<InodeId, MetaError> {
-        if name.len() > NAME_MAX {
-            return Err(MetaError::NameTooLong(name.len()));
-        }
-        if name.is_empty() {
-            return Err(self.missing_entry(parent_ino));
-        }
-        match self.dirs.read(&self.trees, &entry_key(parent_ino, name))? {
-            Some(v) => Ok(v.ino),
-            None => Err(self.missing_entry(parent_ino)),
-        }
+        self.lookup_name(parent_ino, name.as_bytes())
     }
 
-    /// A new name for `ino` in `parent_ino` (`AlreadyExists` if taken; `.`
-    /// and `..` are refused). The type byte comes from the mode of `ino`,
-    /// read before the insert (0 if it has no inode).
+    /// `link_name` of the name bytes.
     fn link(&self, parent_ino: InodeId, name: &str, ino: InodeId) -> Result<(), MetaError> {
-        self.changes.fetch_add(1, Ordering::Relaxed);
-        check_name(name)?;
-        if name == "." || name == ".." {
-            return Err(MetaError::InvalidName(name.to_string()));
-        }
-        self.check_dir(parent_ino)?;
-        let kind = checked_inode(ino, self.inodes.read(&self.trees, &ino)?)?.map_or(0, |m| kind_of(m.mode));
-        self.add_entry(parent_ino, name, DirValue { ino, kind })
+        self.link_name(parent_ino, name.as_bytes(), ino)
     }
 
-    /// Remove the name (`NotFound(0)` if absent; `.` and `..` are refused).
+    /// `unlink_name` of the name bytes.
     fn unlink(&self, parent_ino: InodeId, name: &str) -> Result<(), MetaError> {
-        self.changes.fetch_add(1, Ordering::Relaxed);
-        if name == "." || name == ".." {
-            return Err(MetaError::InvalidName(name.to_string()));
-        }
-        if name.is_empty() || name.len() > NAME_MAX {
-            return Err(self.missing_entry(parent_ino));
-        }
-        let found = self.dirs.read_modify_write(&self.trees, &entry_key(parent_ino, name), |cur| match cur {
-            None => (None, false),
-            Some(_) => (Some(None), true),
-        })?;
-        if !found {
-            return Err(self.missing_entry(parent_ino));
-        }
-        self.flush_trees();
-        Ok(())
+        self.unlink_name(parent_ino, name.as_bytes())
     }
 
     fn set_manifest(&self, ino: InodeId, blocks: &[ObjectKey]) -> Result<(), MetaError> {
