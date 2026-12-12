@@ -34,6 +34,7 @@ pub use error::{Error, Result};
 pub use liveness::{Alive, HostIds, Verdict, judge};
 pub use object_core::ObjectId;
 pub use pack::{object_id, BIG_OBJECT};
+pub use pack::{Origin, Table, key_of, read_table};
 /// The place of an object in a pack: in the index, in
 /// `benchmarks/index-bench`, and in the location table of a snapshot object.
 pub use pack::Loc;
