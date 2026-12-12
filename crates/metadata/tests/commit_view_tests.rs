@@ -13,7 +13,7 @@ use chunk_store::file::{FileReader, FileWriter, file_objects, for_each_entry};
 use chunk_store::{ChunkStore, ObjectId, Options};
 use metadata::commit::{COMMIT_PREFIX, COMMIT_VERSION_VIEW, Commit, CommitError, Head, VIEW_TAR_V1, View, read_head};
 use metadata::kinds::K_COMMIT;
-use metadata::names::{Fresh, Props, RefId, RefKind, RefMap};
+use metadata::names::{Fresh, LogItem, Props, RefId, RefInfo, RefKind, RefMap};
 use metadata::refs::SliceRefs;
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::{StoreIo, put_object, put_value, to_id};
@@ -407,4 +407,58 @@ fn a_tag_has_the_view_in_its_snapshot_object() {
     assert!(read_all(&cs, made.root) == made.bytes, "the view reads back whole from the tag");
     cs.close().unwrap();
     assert_eq!(counting.table_reads.load(Ordering::SeqCst), 0, "a reader of the tag reads no pack table");
+}
+/// The commits of a branch, newest first.
+fn commits(refs: &RefMap, src: &RefInfo) -> Vec<ObjectKey> {
+    let mut out = Vec::new();
+    refs.log(src, &mut |item| {
+        if let LogItem::Commit(key, _) = item {
+            out.push(key);
+        }
+        Ok(true)
+    })
+    .unwrap();
+    out
+}
+
+/// D-2, T-49-08: a tag of an older commit (the `adopt_older` path of
+/// `RefMap::tag`) pins the objects of its view, so a collector round after
+/// the tag keeps them, and the tag reads the whole view. The view is in a
+/// pack of its own (a session that writes only the view), so no pin of the
+/// tree or of the commit object keeps it by chance.
+#[test]
+fn a_tag_of_an_older_commit_pins_its_view() {
+    let _dog = watchdog("a_tag_of_an_older_commit_pins_its_view", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let bytes = noise(2, 200 << 10);
+    let file = session(dir.path(), "src", true, |meta, cs| add_file(meta, cs, "f", &bytes));
+    // The view alone in one session, the commit that links it in the next.
+    let made = session(dir.path(), "src", false, |_, cs| make_view(cs, &file, &bytes, 200));
+    let (io, log) = StoreIo::open_on(dir.path(), "src").unwrap();
+    let cs = Arc::clone(io.store());
+    let engine_head = cs.branch_head().unwrap();
+    let head = read_head(&cs, &engine_head).unwrap();
+    let older = commit_view(&cs, &log, head, &engine_head.note, made.root);
+    drop((io, log));
+    cs.close().unwrap();
+    // A newer commit with no view.
+    session(dir.path(), "src", true, |meta, cs| {
+        add_file(meta, cs, "g", b"one more file");
+    });
+
+    let (refs, _) = map(dir.path());
+    let src = refs.resolve("src", |_| true).unwrap();
+    assert_ne!(src.commit_key(), older);
+    assert!(commits(&refs, &src).contains(&older));
+    let tag = refs.tag(Some("older"), older, &src, fresh(2)).unwrap();
+    collect_all(refs.store());
+
+    let after = reader(dir.path());
+    for id in file_objects(&after, made.root).unwrap() {
+        assert!(after.contains(&id), "the view object {id:?} is kept");
+    }
+    drop(after);
+    let cs = refs.open_front(&tag).unwrap();
+    assert!(read_all(&cs, made.root) == made.bytes, "the tag reads the whole view");
+    let _ = cs.close();
 }
