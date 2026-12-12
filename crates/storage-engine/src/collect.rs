@@ -3,7 +3,7 @@
 
 use crate::error::{Error, Result, corrupt};
 use crate::index::Index;
-use crate::pack::{ENTRY, ID, Loc, TAIL, check, object_id, u32_at};
+use crate::pack::{ENTRY, ID, Loc, TAIL, Table, check, object_id, u32_at};
 use crate::record::{
     Branch, Commit, Gc, Lease, TOMBSTONE, Tag, Tomb, moved_from_bytes, moved_to_bytes,
 };
@@ -947,7 +947,7 @@ impl Collector<'_> {
             let mut damaged = 0;
             self.store.tables(part, &mut |name, table| {
                 let n = at[&name];
-                let Some(entries) = table else {
+                let Some(Table { entries, .. }) = table else {
                     if packs[n].look != Look::OfWriter {
                         packs[n].look = Look::Damaged;
                         damaged += 1;
@@ -984,7 +984,7 @@ impl Collector<'_> {
         for part in late.chunks(64) {
             self.store.tables(part, &mut |name, table| {
                 // One that is gone was moved.
-                let Some(entries) = table else { return Ok(()) };
+                let Some(Table { entries, .. }) = table else { return Ok(()) };
                 let n = packs.len();
                 packs.push(Pack {
                     name,
@@ -1164,7 +1164,7 @@ impl Collector<'_> {
                 continue;
             }
             if table.as_ref().is_none_or(|t| t.0 != n) {
-                let entries = self.store.table(packs[n].name)?.unwrap_or_default();
+                let entries = self.store.table(packs[n].name)?.map(|t| t.entries).unwrap_or_default();
                 table = Some((n, entries.into_iter().collect()));
                 self.beat()?;
             }
@@ -1185,7 +1185,7 @@ impl Collector<'_> {
         let mut out = Vec::new();
         for name in self.writer.own_packs() {
             let t = self.store.table(name)?;
-            out.push((name, t.ok_or_else(|| corrupt("a new pack is gone"))?));
+            out.push((name, t.ok_or_else(|| corrupt("a new pack is gone"))?.entries));
         }
         Ok(out)
     }
@@ -1357,7 +1357,7 @@ impl Nodes<'_> {
         let mut packs = Vec::new();
         let mut found = None;
         self.store.tables(&names, &mut |name, table| {
-            for (i, l) in table.unwrap_or_default() {
+            for (i, l) in table.map(|t| t.entries).unwrap_or_default() {
                 let pack = packs.len() as u64;
                 index.add(i, Loc { pack, ..l })?;
                 if i == *id && found.is_none() {

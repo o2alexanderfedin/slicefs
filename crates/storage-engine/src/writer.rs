@@ -696,7 +696,7 @@ impl Writer {
         let mut packs: Vec<PackName> = Vec::new();
         self.store.tables(&names, &mut |name, table| {
             // A pack that does not read gives no hits.
-            for (id, l) in table.unwrap_or_default() {
+            for (id, l) in table.map(|t| t.entries).unwrap_or_default() {
                 let pack = packs.len() as u64;
                 index.add(id, Loc { pack, ..l })?;
             }
@@ -708,7 +708,7 @@ impl Writer {
         let late: Vec<PackName> = st.own.values().map(|o| o.1).collect();
         for p in late {
             if !packs.contains(&p) {
-                for (id, l) in self.store.table(p)?.unwrap_or_default() {
+                for (id, l) in self.store.table(p)?.map(|t| t.entries).unwrap_or_default() {
                     let pack = packs.len() as u64;
                     index.add(id, Loc { pack, ..l })?;
                 }

@@ -1,12 +1,17 @@
 //! A full pack uploads with no writer lock held, and at most
 //! `seals_in_flight` packs upload at the same time.
 
+use object_core::hash::{Blake3_256, ObjectHasher, Sha256};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use storage::mem_shared::{MemShared, Switch};
-use storage::{PackName, SharedPacks};
-use storage_engine::{Clock, Error, InScope, ManualClock, ObjectId, Reader, Store, Tuning, Writer};
+use storage::{ErrorKind, PackName, SharedPacks, StoreError};
+use storage_engine::{
+    Clock, Error, InScope, ManualClock, ObjectId, Origin, Reader, Store, Tuning, Writer, key_of,
+    read_table,
+};
 
 const OBJECT: usize = 1500;
 
@@ -503,4 +508,159 @@ fn a_put_that_waits_for_a_slot_reads_its_deadline_before_the_clock_goes_on() {
         b.join().unwrap();
     });
     w.flush().unwrap();
+}
+
+/// The real time after which the watchdog of a tail test aborts the process.
+const TAIL_LIMIT: Duration = Duration::from_secs(60);
+
+/// A store on `packs` and `m`, with a `ManualClock`.
+fn manual_store(
+    packs: Arc<dyn SharedPacks>,
+    m: &Arc<MemShared>,
+    hasher: &'static dyn ObjectHasher,
+) -> (Store, Arc<ManualClock>) {
+    let mut s = Store::new(packs, m.clone(), std::env::temp_dir());
+    s.hasher = hasher;
+    let manual = ManualClock::new();
+    s.clock = manual.clone();
+    (s, manual)
+}
+
+/// All bytes of a pack.
+fn bytes_of(m: &MemShared, name: PackName) -> Vec<u8> {
+    let mut buf = vec![0; name.len as usize];
+    assert_eq!(m.read(name, 0, &mut buf).unwrap(), buf.len());
+    buf
+}
+
+/// The packs of one writer.
+fn packs_of_writer(m: &MemShared, w: &Writer) -> Vec<PackName> {
+    packs_of(m).into_iter().filter(|p| p.writer == w.id()).collect()
+}
+
+/// D-16: the table read gives the writer and the number of a pack from its
+/// tail, with all objects of the pack.
+#[test]
+fn the_tail_names_the_writer_and_the_number() {
+    let _dog = watchdog("the_tail_names_the_writer_and_the_number", TAIL_LIMIT);
+    let m = Arc::new(MemShared::new());
+    let (s, _clock) = manual_store(m.clone(), &m, &Blake3_256);
+    let w = branch(&s);
+    let data: Vec<Vec<u8>> = (0..10).map(|n| noise(n + 70, OBJECT)).collect();
+    let ids: BTreeSet<ObjectId> = data.iter().map(|d| w.put(d).unwrap()).collect();
+    w.flush().unwrap();
+    let packs = packs_of_writer(&m, &w);
+    assert_eq!(packs.len(), 1, "{packs:?}");
+    let t = read_table(&*m, packs[0]).unwrap();
+    let want = Origin {
+        writer: w.id(),
+        num: packs[0].num,
+    };
+    assert_eq!(t.origin, want);
+    let got: BTreeSet<ObjectId> = t.entries.iter().map(|(id, _)| *id).collect();
+    assert_eq!(got, ids);
+    assert_eq!(t.entries.len(), 10);
+}
+
+/// D-16: two writers that seal the same objects in the same order make two
+/// packs with the same data and table, but another origin, so another key.
+/// The key is the hash of the store over all bytes of the pack.
+#[test]
+fn equal_objects_of_two_writers_get_two_keys() {
+    let _dog = watchdog("equal_objects_of_two_writers_get_two_keys", TAIL_LIMIT);
+    let hashers: [&'static dyn ObjectHasher; 2] = [&Blake3_256, &Sha256];
+    for hasher in hashers {
+        let m = Arc::new(MemShared::new());
+        let (s, _clock) = manual_store(m.clone(), &m, hasher);
+        // Both writers are open before a pack is there, so no put is a hit.
+        let a = Writer::open_branch(&s, "a", &mut |_, _| Ok(())).unwrap();
+        let b = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+        let data: Vec<Vec<u8>> = (0..5).map(|n| noise(n + 90, OBJECT)).collect();
+        for w in [&a, &b] {
+            for d in &data {
+                w.put(d).unwrap();
+            }
+            w.flush().unwrap();
+        }
+        let (pa, pb) = (packs_of_writer(&m, &a), packs_of_writer(&m, &b));
+        assert_eq!((pa.len(), pb.len()), (1, 1), "{pa:?} {pb:?}");
+        let (ta, tb) = (read_table(&*m, pa[0]).unwrap(), read_table(&*m, pb[0]).unwrap());
+        assert_eq!(ta.entries, tb.entries, "the same table");
+        assert_ne!(ta.origin, tb.origin);
+        assert_eq!(ta.origin.writer, a.id());
+        assert_eq!(tb.origin.writer, b.id());
+        let (ba, bb) = (bytes_of(&m, pa[0]), bytes_of(&m, pb[0]));
+        let data_len = ta.entries.iter().map(|(_, l)| l.end()).max().unwrap() as usize;
+        assert_eq!(ba[..data_len], bb[..data_len], "the same data");
+        let (ka, kb) = (key_of(hasher, &ba), key_of(hasher, &bb));
+        assert_ne!(ka, kb, "{}", hasher.name());
+        assert_eq!(ka, s.object_id(&ba), "the key is the store hash of the pack");
+        assert_eq!(kb, s.object_id(&bb));
+        assert_eq!(ka.tag(), hasher.tag());
+    }
+}
+
+/// A pack backend that stores the first pack write and loses its answer: the
+/// writer gets Ambiguous for a pack that is there.
+struct LoseFirstAnswer {
+    m: Arc<MemShared>,
+    lost: AtomicBool,
+}
+
+impl SharedPacks for LoseFirstAnswer {
+    fn max_pack(&self) -> u64 {
+        self.m.max_pack()
+    }
+
+    fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        self.m.write(name, data)?;
+        if self.lost.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        Err(StoreError::with(ErrorKind::Ambiguous, "write", "the answer is lost"))
+    }
+
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.m.read(name, off, buf)
+    }
+
+    fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+        self.m.remove(names)
+    }
+
+    fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.each(f)
+    }
+}
+
+/// D-16: after an unclear answer the writer writes the pack again under a
+/// new number, so with another tail and another key. The flush gives Ok.
+#[test]
+fn a_retry_gets_a_new_key() {
+    let _dog = watchdog("a_retry_gets_a_new_key", TAIL_LIMIT);
+    let m = Arc::new(MemShared::new());
+    let lose = Arc::new(LoseFirstAnswer {
+        m: m.clone(),
+        lost: AtomicBool::new(false),
+    });
+    let (s, clock) = manual_store(lose.clone(), &m, &Blake3_256);
+    let w = branch(&s);
+    let data: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 110, OBJECT)).collect();
+    for d in &data {
+        w.put(d).unwrap();
+    }
+    // The retry waits on the store clock.
+    let step = Duration::from_millis(20);
+    clock.drive(step, Duration::from_secs(10), || w.flush()).unwrap();
+    assert!(lose.lost.load(Ordering::SeqCst), "the first answer was lost");
+    let packs = packs_of_writer(&m, &w);
+    assert_eq!(packs.len(), 2, "the lost one and the retry: {packs:?}");
+    let (t0, t1) = (read_table(&*m, packs[0]).unwrap(), read_table(&*m, packs[1]).unwrap());
+    assert_eq!(t0.entries, t1.entries, "the same objects");
+    assert_ne!(t0.origin.num, t1.origin.num, "a new number");
+    for (p, t) in [(packs[0], &t0), (packs[1], &t1)] {
+        assert_eq!(t.origin, Origin { writer: w.id(), num: p.num });
+    }
+    let keys: BTreeSet<ObjectId> = packs.iter().map(|p| key_of(s.hasher, &bytes_of(&m, *p))).collect();
+    assert_eq!(keys.len(), 2, "a new key");
 }

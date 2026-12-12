@@ -334,7 +334,7 @@ pub fn check_end(sim: &Arc<Sim>, log: &Shared) -> Vec<String> {
     let mut left = BTreeSet::new();
     for p in sim.pack_names() {
         match store.table(p) {
-            Ok(Some(t)) => left.extend(t.into_iter().map(|(id, _)| id)),
+            Ok(Some(t)) => left.extend(t.entries.into_iter().map(|(id, _)| id)),
             _ => wrong.push(format!("{p} does not read")),
         }
     }

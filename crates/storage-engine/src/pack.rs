@@ -11,7 +11,7 @@
 use object_core::ObjectId;
 use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
 use std::sync::Mutex;
-use storage::{ErrorKind, PackName, Result, SharedPacks, StoreError};
+use storage::{ErrorKind, PackName, Result, SharedPacks, StoreError, WriterId};
 
 pub const ID: usize = 33;
 /// The bytes of a table entry.
@@ -20,6 +20,27 @@ pub const TAIL: usize = 32;
 const MAGIC: &[u8; 8] = b"slfspak1";
 /// The bytes that the first read of a table takes.
 const FIRST_READ: u64 = 64 << 10;
+
+/// The writer of a pack and the number that it gave the pack.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Origin {
+    pub writer: WriterId,
+    pub num: u64,
+}
+
+/// The table of a pack and its origin.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Table {
+    pub origin: Origin,
+    pub entries: Vec<(ObjectId, Loc)>,
+}
+
+/// The key of a pack: the hash of the store over all bytes of the pack. The
+/// tail holds the origin, so two packs never have the same key (plan 48-08
+/// makes this the name of a pack in the backend).
+pub fn key_of(hasher: &dyn ObjectHasher, bytes: &[u8]) -> ObjectId {
+    hasher.id(bytes)
+}
 
 /// Where an object is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -154,7 +175,7 @@ pub fn seal(data: &mut Vec<u8>, entries: &[(ObjectId, Loc)]) {
 }
 
 /// Reads the table of a pack.
-pub fn read_table(packs: &dyn SharedPacks, name: PackName) -> Result<Vec<(ObjectId, Loc)>> {
+pub fn read_table(packs: &dyn SharedPacks, name: PackName) -> Result<Table> {
     let len = name.len;
     let bad = || corrupt("pack.table");
     let read = |n: u64| -> Result<Vec<u8>> {
@@ -183,8 +204,15 @@ pub fn read_table(packs: &dyn SharedPacks, name: PackName) -> Result<Vec<(Object
         return Err(bad());
     }
     let all: Vec<_> = (0..count).map(|i| loc_at(table, i * ENTRY)).collect();
+    let origin = Origin {
+        writer: WriterId(0),
+        num: 0,
+    };
     match all.iter().all(|(_, l)| l.end() <= u64::from(data)) {
-        true => Ok(all),
+        true => Ok(Table {
+            origin,
+            entries: all,
+        }),
         false => Err(bad()),
     }
 }
