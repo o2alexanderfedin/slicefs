@@ -265,7 +265,8 @@ impl ChunkStore {
     /// The store of a front: the scratch directory is there, the hasher is
     /// the one of `opts`, and the sizes of the tuning follow the max chunk of
     /// the profile (`Tuning::for_chunk_max`; a size that the caller changed
-    /// from the default stays). The zstd level of `opts` is set too, when the
+    /// from the default stays). `small_object_max` is the minimum chunk of the
+    /// profile, at most `large_object_min`, when the caller left the default. The zstd level of `opts` is set too, when the
     /// front writes. A caller that opens a branch of its own
     /// (`BranchLog::open_with`) takes the store from here, so that the writer
     /// has the hash, the sizes and the level of the store, and then gives the
@@ -279,6 +280,12 @@ impl ChunkStore {
         }
         if store.t.pack_bytes == default.pack_bytes {
             store.t.pack_bytes = sized.pack_bytes;
+        }
+        // The small class holds the objects below the minimum chunk: small
+        // files and the last short chunk of a file. A profile minimum can be
+        // 1 MiB, so it is capped at the start of the large class.
+        if store.t.small_object_max == default.small_object_max {
+            store.t.small_object_max = (opts.profile.min() as usize).min(store.t.large_object_min);
         }
         if !opts.read_only {
             if !level_ok(opts.zstd_level) {
@@ -725,5 +732,130 @@ impl Drop for ChunkStore {
         if let Some(dir) = &self.owned_scratch {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file::{FileReader, FileWriter};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use storage::SharedPacks;
+    use storage_engine::{Clock, ManualClock, Table, read_table};
+
+    const KIB: usize = 1 << 10;
+    const MIB: usize = 1 << 20;
+
+    /// A real-time watchdog: the process aborts when the test has not dropped
+    /// the returned sender after `limit`, so a hang fails CI and does not
+    /// block it.
+    fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
+        let (tx, rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+                eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
+                std::process::abort();
+            }
+        });
+        tx
+    }
+
+    /// A store in RAM on a `ManualClock`, with a scratch directory of the test.
+    fn mem_store(m: &Arc<MemShared>, scratch: &Path) -> Store {
+        let mut s = Store::new(m.clone(), m.clone(), scratch.to_path_buf());
+        let c: Arc<dyn Clock> = ManualClock::new();
+        s.clock = c;
+        s
+    }
+
+    /// `n` xorshift64 bytes from the start state `seed`.
+    fn xorshift(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn prepare_sets_the_small_class_from_the_profile_minimum() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Arc::new(MemShared::new());
+        let opts = |min, avg, max| Options {
+            profile: ChunkProfile::new(min, avg, max).unwrap(),
+            ..Options::default()
+        };
+        let prepared = |t: Tuning, o: &Options| ChunkStore::prepare(Store { t, ..mem_store(&m, dir.path()) }, o).unwrap().t;
+
+        // The default: the profile minimum.
+        let t = prepared(Tuning::default(), &opts(16 << 10, 64 << 10, 256 << 10));
+        assert_eq!(t.small_object_max, 16 * KIB);
+        assert_eq!(prepared(Tuning::default(), &Options::default()).small_object_max, 4 * KIB);
+        // A minimum of 1 MiB is capped at the start of the large class.
+        let capped = Tuning { large_object_min: 512 * KIB, ..Tuning::default() };
+        assert_eq!(prepared(capped, &opts(1 << 20, 2 << 20, 4 << 20)).small_object_max, 512 * KIB);
+        // A value of the caller stays.
+        let own = Tuning { small_object_max: 777, ..Tuning::default() };
+        assert_eq!(prepared(own, &opts(16 << 10, 64 << 10, 256 << 10)).small_object_max, 777);
+    }
+
+    /// A profile of 1/2/4 MiB: each chunk of 1 MiB or more is a pack of its
+    /// own, the last short chunk is in a small pack, and the file reads back.
+    #[test]
+    fn a_large_chunk_profile_puts_and_reads() {
+        let _dog = watchdog("a_large_chunk_profile_puts_and_reads", Duration::from_secs(300));
+        let dir = tempfile::tempdir().unwrap();
+        let m = Arc::new(MemShared::new());
+        let profile = ChunkProfile::new(1 << 20, 2 << 20, 4 << 20).unwrap();
+        let opts = Options { profile, scratch: Some(dir.path().to_path_buf()), ..Options::default() };
+
+        // About 9 MiB, cut 300 KiB after a chunk end, so the last chunk is
+        // short. A prefix that ends after a cut has the same cuts before it.
+        let full = xorshift(12 * MIB, 0x4809_c0de_5eed_0001);
+        let cut = profile.ranges(&full).iter().map(|r| r.end).filter(|e| *e <= 9 * MIB - 300 * KIB).max().unwrap();
+        let data = &full[..cut + 300 * KIB];
+        let chunks = profile.ranges(data);
+        assert!(chunks.len() >= 3, "{} chunks", chunks.len());
+        assert_eq!(chunks.last().unwrap().len(), 300 * KIB);
+
+        let s = ChunkStore::new(mem_store(&m, dir.path()), opts.clone()).unwrap();
+        let t = s.tuning();
+        assert_eq!((t.small_object_max, t.large_object_min), (MIB, MIB));
+        let mut f = FileWriter::new();
+        f.write(&s, data).unwrap();
+        let key = f.finish(&s).unwrap();
+        s.sync().unwrap();
+        s.close().unwrap();
+
+        let mut tables: Vec<Table> = Vec::new();
+        let mut names = Vec::new();
+        m.each(&mut |l| {
+            names.push(l.name);
+            Ok(())
+        })
+        .unwrap();
+        for n in names {
+            tables.push(read_table(&*m, n).unwrap());
+        }
+        let pack_of = |id: &ObjectId| tables.iter().find(|t| t.entries.iter().any(|(o, _)| o == id)).unwrap();
+        for r in &chunks {
+            let id = opts.hasher.id(&data[r.clone()]);
+            let t = pack_of(&id);
+            if r.len() >= MIB {
+                assert_eq!(t.entries.len(), 1, "a chunk of {} bytes is a pack of its own", r.len());
+            } else {
+                assert!(t.entries.iter().all(|(_, l)| (l.raw as usize) < MIB), "the short chunk is in a small pack");
+                assert!(t.entries.iter().all(|(o, _)| *o != key), "the node is not in the small pack");
+            }
+        }
+
+        let r = ChunkStore::new(mem_store(&m, dir.path()), Options { read_only: true, ..opts }).unwrap();
+        let mut back = FileReader::open(&r, key).unwrap();
+        assert_eq!(back.read(&r, 0, data.len()).unwrap(), data);
     }
 }
