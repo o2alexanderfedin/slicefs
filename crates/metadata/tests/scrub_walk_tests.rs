@@ -38,6 +38,18 @@ impl SharedPacks for Counting {
     fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
         self.inner.each(f)
     }
+    fn snap_write(&self, name: storage::SnapName, from: &std::fs::File) -> storage::Result<()> {
+        storage::SharedPacks::snap_write(&*self.inner, name, from)
+    }
+    fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        storage::SharedPacks::snap_read(&*self.inner, name, off, buf)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(storage::SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        storage::SharedPacks::snap_each(&*self.inner, f)
+    }
+    fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
+        storage::SharedPacks::snap_remove(&*self.inner, names)
+    }
 }
 
 struct Fixture {

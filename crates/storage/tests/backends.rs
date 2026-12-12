@@ -12,6 +12,28 @@ fn shared_directory() {
     c::shared(&|| (open(), open()), true);
 }
 
+/// The directory backend skips files of another form in `snap/`.
+#[test]
+fn snapshot_objects_in_a_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let spools = tempfile::tempdir().unwrap();
+    let d = SharedDir::open(dir.path()).unwrap();
+    let snap = dir.path().join("snap");
+    let stray = || {
+        let key = c::test_key(7, b"stray").to_string();
+        std::fs::write(snap.join("zz"), b"x").unwrap();
+        let wrong = if &key[2..4] == "00" { "01" } else { "00" };
+        for (sub, file) in [("ab", "x"), (wrong, key.as_str()), (&key[2..4], &key.to_uppercase()[..])] {
+            std::fs::create_dir_all(snap.join(sub)).unwrap();
+            std::fs::write(snap.join(sub).join(file), b"x").unwrap();
+        }
+        std::fs::write(snap.join(&key[2..4]).join(format!("{key}.part")), b"x").unwrap();
+    };
+    c::snap_objects(&d, spools.path(), &stray);
+    // The copies left no part in `temp/`.
+    assert_eq!(std::fs::read_dir(dir.path().join("temp")).unwrap().count(), 0);
+}
+
 #[test]
 fn journals() {
     let dir = tempfile::tempdir().unwrap();

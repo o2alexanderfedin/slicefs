@@ -90,6 +90,11 @@ one directory.
   no `.new` gives dedup hits (a dedup hit: a write finds that the object is
   already stored). See
   [storage-many-writers.md](storage-many-writers.md#a-local-directory).
+- A snapshot object is at `snap/<h2>/<hex>`. The backend copies it from the
+  spool file into `temp/` with a 1 MiB buffer, and then syncs the copy. Then
+  the backend gets the lock `lock-snap`, moves the copy to its name and syncs
+  the directory. If the name is already there, the write gives
+  `AlreadyExists`.
 - A value is a file with its version before the value. A swap holds a file
   lock. Then it writes a temporary file, syncs it, renames it and syncs the
   directory.
@@ -105,8 +110,9 @@ Thus nothing stays when the process ends.
 
 The memory backends are for tests.
 
-- `MemShared` (many writers) keeps full packs in RAM. Its switches make reads,
-  writes and swaps fail, hold them, and limit the free space.
+- `MemShared` (many writers) keeps full packs and snapshot objects in RAM. Its
+  switches can make reads, writes and swaps fail, can hold them, and can limit
+  the free space.
 - `MemStore` is a journal in RAM. It has these switches: failed sync, lost
   answer, and crash. A crash drops the records that are not synced.
 
@@ -118,8 +124,11 @@ the scratch files stay on the host (D1, D2: the owner decisions that keep the
 write log on each host).
 
 - Writes are conditional. A pack of the engine is one request with
-  `If-None-Match: *`. A swap of a value has `If-None-Match: *` for a create and
-  `If-Match` for a change. A remove of a value with its version has `If-Match`.
+  `If-None-Match: *`. A snapshot object of 16 MiB or less is also one such
+  request. A larger snapshot object goes in a multipart upload. The last
+  request of the upload (the complete) has `If-None-Match: *`. A swap of a
+  value has `If-None-Match: *` for a create and `If-Match` for a change. A
+  remove of a value with its version has `If-Match`.
 - The SDK does not retry. The backend retries, because only the backend can
   tell if an earlier try was successful. It makes at most 4 tries. The wait
   before a try is 20 ms and grows 4 times with each try. The wait is on a
@@ -140,14 +149,20 @@ write log on each host).
 
 ### The lifecycle rule
 
-The engine sends each pack in one request. Thus the engine does not leave an
-incomplete upload. A multipart upload sends one object in parts. A lost answer
-or a killed process can leave such an upload in the bucket. Its parts cost
-money. For a bucket that gets multipart uploads, set the rule
-`AbortIncompleteMultipartUpload`. Make the time longer than your longest
-upload. SliceFS does not set the rule. The example uses 7 days. If the rule
-removes the parts of a live upload, the next part or the end gives `NotFound`.
-Then nothing is published. The writer can start that upload again.
+The engine sends each pack in one request. A snapshot object of 16 MiB or
+less also goes in one request. A larger snapshot object goes in a multipart
+upload. The backend reads the spool file one part at a time, so an upload holds
+only one part in RAM. Parts 1 to 1,000 have 16 MiB. After each 1,000 parts, the
+part size doubles. Thus 10,000 parts (the S3 limit) hold more than 5 TiB (the
+S3 limit for one object), and no part is larger than 4 GiB. Each part must
+arrive in 120 s (`CALL_LIMIT`). Thus a part of 1 GiB needs approximately
+9 MB/s. When an upload fails, the backend aborts it. But a lost answer or a
+stopped process can leave an incomplete upload in the bucket. Its parts cost
+money. Set the rule `AbortIncompleteMultipartUpload` on the bucket. Make the
+time longer than your longest upload. SliceFS does not set the rule. The
+example uses 7 days. If the rule removes the parts of an upload that is not
+finished, the next part or the complete gives `NotFound`. Then nothing is
+published, and the writer can start that upload again.
 
 ```json
 {"Rules": [{"ID": "unfinished-uploads", "Status": "Enabled", "Filter": {"Prefix": ""},

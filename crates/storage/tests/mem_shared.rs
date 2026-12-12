@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use storage::conformance::{shared, test_key};
+use storage::conformance::{shared, snap_objects, test_key};
 use storage::mem_shared::{MemShared, Switch};
 use storage::{ErrorKind, PackName, SharedPacks, Space, Values};
 
@@ -55,6 +55,13 @@ fn mem_shared_passes_the_shared_conformance() {
     // One store, many handles, as the conformance run wants.
     let m = Arc::new(MemShared::new());
     shared(&|| (m.clone(), m.clone()), true);
+}
+
+/// A map of keys can hold no name of another form, so `stray` does nothing.
+#[test]
+fn mem_shared_passes_the_snapshot_object_conformance() {
+    let dir = tempfile::tempdir().unwrap();
+    snap_objects(&MemShared::new(), dir.path(), &|| {});
 }
 
 #[test]

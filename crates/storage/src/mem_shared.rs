@@ -24,8 +24,8 @@
 //! the count is above 0, so a switch that does nothing fails its own test.
 
 use crate::{
-    check_key, check_pack, check_value, ErrorKind, Listed, PackKey, PackName, Result, SharedPacks,
-    Space, StoreError, Values, Version,
+    check_key, check_pack, check_snap, check_value, read_snap, ErrorKind, Listed, PackKey,
+    PackName, Result, SharedPacks, SnapName, Space, StoreError, Values, Version,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,6 +72,8 @@ const SWITCHES: usize = Switch::Damage as usize + 1;
 #[derive(Default)]
 struct State {
     packs: BTreeMap<PackKey, Vec<u8>>,
+    /// The snapshot objects.
+    snaps: BTreeMap<PackKey, Vec<u8>>,
     values: BTreeMap<(Space, String), (Vec<u8>, Version)>,
     /// The last version that was given.
     count: u64,
@@ -418,6 +420,52 @@ impl SharedPacks for MemShared {
             })
             .collect();
         all.into_iter().try_for_each(f)
+    }
+
+    /// Reads the file first, with no lock: a test object is small.
+    fn snap_write(&self, name: SnapName, from: &std::fs::File) -> Result<()> {
+        check_snap(name, from)?;
+        let len = usize::try_from(name.len)
+            .map_err(|_| StoreError::unsupported("snap_write", "too long for this host"))?;
+        let mut data = vec![0; len];
+        read_snap(from, 0, &mut data)?;
+        let mut s = self.lock();
+        if s.snaps.contains_key(&name.key) {
+            return Err(StoreError::new(ErrorKind::AlreadyExists, "snap_write"));
+        }
+        s.snaps.insert(name.key, data);
+        Ok(())
+    }
+
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> Result<usize> {
+        let s = self.lock();
+        let data = s
+            .snaps
+            .get(&name.key)
+            .ok_or_else(|| StoreError::new(ErrorKind::NotFound, "snap_read"))?;
+        let from = usize::try_from(off).unwrap_or(usize::MAX).min(data.len());
+        let n = buf.len().min(data.len() - from);
+        buf[..n].copy_from_slice(&data[from..from + n]);
+        Ok(n)
+    }
+
+    /// Gives a copy of the names first, so the callback runs with no lock.
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> Result<()>) -> Result<()> {
+        let all: Vec<SnapName> = self
+            .lock()
+            .snaps
+            .iter()
+            .map(|(key, d)| SnapName { key: *key, len: d.len() as u64 })
+            .collect();
+        all.into_iter().try_for_each(f)
+    }
+
+    fn snap_remove(&self, names: &[SnapName]) -> Result<()> {
+        let mut s = self.lock();
+        for name in names {
+            s.snaps.remove(&name.key);
+        }
+        Ok(())
     }
 }
 

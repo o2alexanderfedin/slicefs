@@ -5,6 +5,8 @@
 
 use crate::{ErrorKind, Result, StoreError, Version};
 use std::fmt;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 
 /// The id of a writer: random, and never used again.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
@@ -107,7 +109,34 @@ pub struct Listed {
     pub sure: bool,
 }
 
-/// Packs of many writers. A pack is durable when its write gives Ok.
+/// The most bytes of a snapshot object: the limit of one S3 object (5 TiB).
+pub const MAX_SNAP: u64 = 5 << 40;
+
+/// A snapshot metadata object: its key and its length. The key is the store
+/// hash of all its bytes, which the engine makes while it spools the object.
+/// The object has the writer and a number in its tail, so no two writers make
+/// one key.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct SnapName {
+    pub key: PackKey,
+    /// The bytes of the object.
+    pub len: u64,
+}
+
+/// The text of the key (`<hex>`); the length is not in it.
+impl fmt::Display for SnapName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.key.fmt(f)
+    }
+}
+
+/// Packs of many writers, and the snapshot objects. A pack is durable when its
+/// write gives Ok.
+///
+/// A snapshot object is at `snap/<h2>/<hex>` ([`PackKey::path`]) under the
+/// root of the store. It can be much larger than a pack, so a backend writes it
+/// as a stream from a file, with a fixed buffer, and a reader reads it by
+/// ranges. The `snap_` methods are required, so each wrapper must pass them on.
 pub trait SharedPacks: Send + Sync {
     /// The most bytes of a pack.
     fn max_pack(&self) -> u64;
@@ -131,6 +160,42 @@ pub trait SharedPacks: Send + Sync {
     /// Gives all packs, with one page in memory at a time. A pack that comes
     /// or goes during the call can be in it or not.
     fn each(&self, f: &mut dyn FnMut(Listed) -> Result<()>) -> Result<()>;
+    /// Writes a snapshot object once from the bytes `0..name.len` of `from`.
+    /// Readers see it as a whole or not at all. The RAM of the call does not
+    /// grow with the object. A key that is there already gives
+    /// `AlreadyExists` and changes nothing. After an unclear answer the
+    /// backend looks for its own mark: its own write is Ok, another one is
+    /// `AlreadyExists`, and no object is `Ambiguous`. A file that is not
+    /// `name.len` bytes long, a length of 0 or one above [`MAX_SNAP`] gives
+    /// `Unsupported` before anything is sent.
+    fn snap_write(&self, name: SnapName, from: &File) -> Result<()>;
+    /// Fills the buffer from `off`, or gives fewer bytes at the end. NotFound
+    /// is certain.
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> Result<usize>;
+    /// Gives all snapshot objects, with one page in memory at a time. Names of
+    /// another form are skipped. An object that comes or goes during the call
+    /// can be in it or not.
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> Result<()>) -> Result<()>;
+    /// Removes snapshot objects. One that is not there is no error.
+    fn snap_remove(&self, names: &[SnapName]) -> Result<()>;
+}
+
+/// For a backend: a snapshot object whose file has the length of its name, not
+/// 0 and not above [`MAX_SNAP`].
+pub fn check_snap(name: SnapName, from: &File) -> Result<()> {
+    let op = "snap_write";
+    let len = from.metadata().map_err(crate::error::io_err(op))?.len();
+    if name.len == 0 || name.len > MAX_SNAP || len != name.len {
+        let why = "the length is 0, over the limit or not the one of the file";
+        return Err(StoreError::unsupported(op, why));
+    }
+    Ok(())
+}
+
+/// For a backend: fills `buf` from the bytes at `off` of a snapshot file. A
+/// file that ends before gives an error.
+pub fn read_snap(from: &File, off: u64, buf: &mut [u8]) -> Result<()> {
+    from.read_exact_at(buf, off).map_err(crate::error::io_err("snap_write"))
 }
 
 /// The kinds of small values.

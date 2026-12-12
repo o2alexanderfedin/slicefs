@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use storage::{
-    ErrorKind, Listed, PackName, Result, SharedPacks, Space, StoreError, Values, Version,
-    check_key, check_pack, check_value,
+    ErrorKind, Listed, PackKey, PackName, Result, SharedPacks, SnapName, Space, StoreError, Values,
+    Version, check_key, check_pack, check_snap, check_value, read_snap,
 };
 
 /// What happens to a call.
@@ -55,6 +55,9 @@ type Plan = Box<dyn FnMut(&Call<'_>, &mut Rng) -> Fate + Send>;
 enum Work {
     Write(PackName, Arc<Vec<u8>>),
     Remove(Vec<PackName>),
+    /// Writes a snapshot object once.
+    SnapWrite(PackKey, Arc<Vec<u8>>),
+    SnapRemove(Vec<PackKey>),
     Swap(Space, String, Option<u64>, Vec<u8>),
     Clear(Space, String),
     /// Removes a value of this version.
@@ -80,6 +83,7 @@ struct State {
     now: Duration,
     packs: BTreeMap<PackName, Arc<Vec<u8>>>,
     sent: BTreeSet<PackName>,
+    snaps: BTreeMap<PackKey, Arc<Vec<u8>>>,
     values: BTreeMap<(Space, String), (Vec<u8>, u64)>,
     versions: u64,
     late: Vec<(Duration, Work)>,
@@ -121,6 +125,15 @@ impl State {
             }
             Work::Remove(names) => {
                 names.iter().for_each(|n| drop(self.packs.remove(n)));
+            }
+            Work::SnapWrite(key, data) => {
+                if self.snaps.contains_key(&key) {
+                    return Err(StoreError::new(ErrorKind::AlreadyExists, "snap_write"));
+                }
+                self.snaps.insert(key, data);
+            }
+            Work::SnapRemove(keys) => {
+                keys.iter().for_each(|k| drop(self.snaps.remove(k)));
             }
             Work::Swap(space, key, expected, new) => {
                 let at = (space, key);
@@ -186,6 +199,7 @@ impl Sim {
                 now: Duration::from_secs(1),
                 packs: BTreeMap::new(),
                 sent: BTreeSet::new(),
+                snaps: BTreeMap::new(),
                 values: BTreeMap::new(),
                 versions: 0,
                 late: Vec::new(),
@@ -510,6 +524,43 @@ impl SharedPacks for Host {
             })?;
         }
     }
+
+    /// Reads the file before the call: a test object is small.
+    fn snap_write(&self, name: SnapName, from: &std::fs::File) -> Result<()> {
+        check_snap(name, from)?;
+        let mut data = vec![0; name.len as usize];
+        read_snap(from, 0, &mut data)?;
+        let data = Arc::new(data);
+        self.change("snap_write", &name.to_string(), |_| Work::SnapWrite(name.key, data))
+            .map(drop)
+    }
+
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> Result<usize> {
+        let s = self.look("snap_read", &name.to_string())?;
+        let Some(data) = s.snaps.get(&name.key) else {
+            return Err(StoreError::new(ErrorKind::NotFound, "snap_read"));
+        };
+        let from = data.get(off as usize..).unwrap_or(&[]);
+        let n = from.len().min(buf.len());
+        buf[..n].copy_from_slice(&from[..n]);
+        Ok(n)
+    }
+
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> Result<()>) -> Result<()> {
+        let all: Vec<SnapName> = {
+            let s = self.look("snap_each", "")?;
+            let all = s.snaps.iter();
+            all.map(|(key, d)| SnapName { key: *key, len: d.len() as u64 }).collect()
+        };
+        all.into_iter().try_for_each(f)
+    }
+
+    fn snap_remove(&self, names: &[SnapName]) -> Result<()> {
+        let key = format!("{} snapshot objects", names.len());
+        let keys = names.iter().map(|n| n.key).collect();
+        self.change("snap_remove", &key, |_| Work::SnapRemove(keys))
+            .map(drop)
+    }
 }
 
 impl Values for Host {
@@ -600,6 +651,40 @@ mod tests {
         };
         assert!(one(7) == one(7));
         assert!(one(7).0 != one(8).0);
+    }
+
+    /// A snapshot object is written once, read by ranges, listed and
+    /// removed; a lost answer leaves it there.
+    #[test]
+    fn snapshot_objects_in_the_sim() {
+        let sim = Sim::new(1, |c, _| match c.number {
+            0 => Fate::Lost,
+            _ => Fate::Go,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool");
+        std::fs::write(&path, b"snapshot").unwrap();
+        let name = SnapName { key: PackKey([7; storage::PACK_KEY]), len: 8 };
+        let file = std::fs::File::open(&path).unwrap();
+        let mut got = Vec::new();
+        sim.run(vec![Box::new(|h: Arc<Host>| {
+            let e = h.snap_write(name, &file).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Ambiguous);
+            let e = h.snap_write(name, &file).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::AlreadyExists);
+            let mut b = [0; 4];
+            assert_eq!(h.snap_read(name, 4, &mut b).unwrap(), 4);
+            assert_eq!(&b, b"shot");
+            h.snap_each(&mut |n| {
+                got.push(n);
+                Ok(())
+            })
+            .unwrap();
+            h.snap_remove(&[name]).unwrap();
+            let e = h.snap_read(name, 0, &mut b).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::NotFound);
+        })]);
+        assert_eq!(got, [name]);
     }
 
     #[test]

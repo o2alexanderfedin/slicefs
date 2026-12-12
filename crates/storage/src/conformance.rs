@@ -3,8 +3,8 @@
 //! The tests use pack numbers of their own, so one store can run all of them.
 
 use crate::{
-    encode, ErrorKind, Journal, Lsn, PackKey, PackName, Result, Scratch, SharedPacks, Space,
-    Values, Version, PACK_KEY,
+    encode, ErrorKind, Journal, Lsn, PackKey, PackName, Result, Scratch, SharedPacks, SnapName,
+    Space, Values, Version, PACK_KEY,
 };
 use std::sync::{Arc, Barrier};
 
@@ -134,6 +134,105 @@ fn shared_packs(p: &dyn SharedPacks) {
     p.remove(&[]).unwrap();
     assert_eq!(all(), []);
     fails(p.read(a, 0, &mut [0; 4]), ErrorKind::NotFound);
+}
+
+/// The snapshot objects of a store that has none (D-02, D-08, D-09): write
+/// once from a file, list, read by ranges, remove. `dir` is a folder for the
+/// spool files. `stray` puts names of another form in the area of the
+/// snapshot objects of this store (a backend that cannot have such names does
+/// nothing); the list must skip them.
+pub fn snap_objects(p: &dyn SharedPacks, dir: &std::path::Path, stray: &dyn Fn()) {
+    let spool = |n: u64, data: &[u8]| {
+        let path = dir.join(format!("spool-{n}"));
+        std::fs::write(&path, data).unwrap();
+        std::fs::File::open(path).unwrap()
+    };
+    let all = || {
+        let mut out = Vec::new();
+        p.snap_each(&mut |n| {
+            out.push(n);
+            Ok(())
+        })
+        .unwrap();
+        out.sort();
+        out
+    };
+    let data = pattern(51, 0, 50_000);
+    let a = SnapName {
+        key: test_key(100, &data),
+        len: data.len() as u64,
+    };
+    assert_eq!(all(), []);
+    fails(p.snap_read(a, 0, &mut [0; 4]), ErrorKind::NotFound);
+    p.snap_write(a, &spool(1, &data)).unwrap();
+    assert_eq!(all(), [a]);
+    // Ranges: the start, the middle, the end, past the end.
+    let mut b = vec![0; 1000];
+    assert_eq!(p.snap_read(a, 0, &mut b).unwrap(), 1000);
+    assert_eq!(b, data[..1000]);
+    assert_eq!(p.snap_read(a, 24_500, &mut b).unwrap(), 1000);
+    assert_eq!(b, data[24_500..25_500]);
+    assert_eq!(p.snap_read(a, 49_990, &mut b).unwrap(), 10);
+    assert_eq!(b[..10], data[49_990..]);
+    assert_eq!(p.snap_read(a, 50_000, &mut b).unwrap(), 0);
+    // A key is written once: a second write is refused and changes nothing.
+    fails(p.snap_write(a, &spool(2, &data)), ErrorKind::AlreadyExists);
+    let other = pattern(52, 0, 50_000);
+    fails(p.snap_write(a, &spool(3, &other)), ErrorKind::AlreadyExists);
+    assert_eq!(p.snap_read(a, 0, &mut b).unwrap(), 1000);
+    assert_eq!(b, data[..1000]);
+    // A length that is not the one of the file, and an empty object.
+    let c = SnapName {
+        key: test_key(101, b"four"),
+        len: 5,
+    };
+    fails(p.snap_write(c, &spool(4, b"four")), ErrorKind::Unsupported);
+    let empty = SnapName { len: 0, ..c };
+    fails(p.snap_write(empty, &spool(5, b"")), ErrorKind::Unsupported);
+    // Snapshot objects and packs do not share names: a pack of the same key
+    // is another thing.
+    let pack = PackName {
+        key: a.key,
+        len: 4,
+    };
+    p.write(pack, b"pack").unwrap();
+    let mut four = [0; 4];
+    assert_eq!(p.snap_read(a, 0, &mut four).unwrap(), 4);
+    assert_eq!(four, data[..4]);
+    let mut packs = Vec::new();
+    p.each(&mut |l| {
+        packs.push(l.name);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(packs, [pack]);
+    // Names of another form are skipped; more than one `<h2>`.
+    stray();
+    let mut names = vec![a];
+    for n in 102..106 {
+        let d = pattern(n, 0, 100 + n as usize);
+        let name = SnapName {
+            key: test_key(n, &d),
+            len: d.len() as u64,
+        };
+        p.snap_write(name, &spool(n, &d)).unwrap();
+        names.push(name);
+    }
+    let mut subs: Vec<String> = names.iter().map(|n| n.key.path()[..2].to_string()).collect();
+    subs.sort();
+    subs.dedup();
+    assert!(subs.len() > 1);
+    names.sort();
+    assert_eq!(all(), names);
+    names.push(c);
+    p.snap_remove(&names).unwrap();
+    p.snap_remove(&names).unwrap();
+    p.snap_remove(&[]).unwrap();
+    assert_eq!(all(), []);
+    fails(p.snap_read(a, 0, &mut four), ErrorKind::NotFound);
+    assert_eq!(p.read(pack, 0, &mut four).unwrap(), 4);
+    assert_eq!(&four, b"pack");
+    p.remove(&[pack]).unwrap();
 }
 
 fn values(v: &dyn Values, conditional_delete: bool) {
