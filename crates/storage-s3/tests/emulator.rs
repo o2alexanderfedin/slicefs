@@ -65,6 +65,42 @@ fn shared_store() {
     c::shared(&|| shared(&s), true);
 }
 
+/// D-09, D-18: snapshot objects on a real server: the conformance group
+/// (the stub tests put the names of another form), and one object of 20 MiB
+/// that goes up as a multipart upload, once.
+#[test]
+#[ignore = "needs an S3 server"]
+fn snapshot_objects() {
+    use std::io::Write;
+    use storage::SnapName;
+    let s = server();
+    let (p, _) = shared(&s);
+    let spools = tempfile::tempdir().unwrap();
+    c::snap_objects(&*p, spools.path(), &|| {});
+    let spool = |seed: u64| {
+        let data: Vec<u8> = (0..20u64 << 20).map(|i| ((i / 7) ^ seed).wrapping_mul(31) as u8).collect();
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(&data).unwrap();
+        (f, data)
+    };
+    let (f, data) = spool(1);
+    let name = SnapName { key: c::test_key(200, &[]), len: data.len() as u64 };
+    p.snap_write(name, &f).unwrap();
+    for off in [0, (16 << 20) - 500, data.len() - 700] {
+        let mut b = vec![0; 1000];
+        let n = p.snap_read(name, off as u64, &mut b).unwrap();
+        assert_eq!(b[..n], data[off..(off + 1000).min(data.len())], "at {off}");
+    }
+    let (other, _) = spool(2);
+    let e = p.snap_write(name, &other).unwrap_err();
+    assert_eq!(e.kind, storage::ErrorKind::AlreadyExists, "{e}");
+    let mut b = vec![0; 100];
+    assert_eq!(p.snap_read(name, 0, &mut b).unwrap(), 100);
+    assert_eq!(b, data[..100]);
+    p.snap_remove(&[name]).unwrap();
+    p.snap_each(&mut |n| panic!("{n}")).unwrap();
+}
+
 /// The packs on the server now.
 fn packs(s: &Store) -> BTreeSet<PackName> {
     let mut all = BTreeSet::new();

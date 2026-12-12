@@ -1,15 +1,29 @@
 //! A shared store on S3: see `docs/design/storage-many-writers.md`.
 
 use crate::answer::{failed, Failed, Why};
-use crate::{again, body, pause, Found, S3Store, LIMITS, MARK, MARK_KEY};
+use crate::{again, body, pause, settle, Found, S3Store, LIMITS, MARK, MARK_KEY};
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier};
 use bytes::Bytes;
 use std::sync::Arc;
 use storage::{
-    check_key, check_pack, check_value, ErrorKind, Listed, PackKey, PackName, Result, SharedPacks,
-    Space, StoreError, Values, Version,
+    check_key, check_pack, check_snap, check_value, read_snap, ErrorKind, Listed, PackKey,
+    PackName, Result, SharedPacks, SnapName, Space, StoreError, Values, Version,
 };
+
+/// The bytes of the parts 1 to 1,000 of the upload of a snapshot object. An
+/// object of at most these bytes goes up with one PUT.
+const PART: u64 = 16 << 20;
+/// The most parts of one upload on S3.
+const MAX_PARTS: u32 = 10_000;
+
+/// The bytes of part `n` (from 1) of the upload of a snapshot object: 16 MiB
+/// for the parts 1 to 1,000, and two times more after each 1,000 parts. So
+/// 10,000 parts hold more than 5 TiB, and an object of at most 5 TiB has no
+/// part above 4 GiB (the S3 limit is 5 GiB). The RAM of an upload is one part.
+fn part_size(n: u32) -> u64 {
+    PART << ((n.max(1) - 1) / 1000)
+}
 
 impl S3Store {
     /// The prefix of all packs: `PREFIX/pack/`.
@@ -20,6 +34,16 @@ impl S3Store {
     /// `PREFIX/pack/<h2>/<hex>`.
     fn shared_pack(&self, name: PackName) -> String {
         format!("{}{}", self.shared_packs(), name.key.path())
+    }
+
+    /// The prefix of all snapshot objects: `PREFIX/snap/`.
+    fn snaps(&self) -> String {
+        format!("{}/snap/", self.prefix)
+    }
+
+    /// `PREFIX/snap/<h2>/<hex>`.
+    fn snap(&self, name: SnapName) -> String {
+        format!("{}{}", self.snaps(), name.key.path())
     }
 
     fn value(&self, space: Space, key: &str) -> String {
@@ -89,12 +113,12 @@ impl AsRef<[u8]> for Shared {
 }
 
 impl S3Store {
-    /// Sends the pack with one request. The request is sent one time. When the
-    /// answer does not say what happened, it looks for its own mark.
-    fn put_pack(&self, name: PackName, body: ByteStream) -> Result<()> {
-        let op = "write";
-        let (key, mark) = (self.shared_pack(name), self.mark_text());
-        let put = self.client.put_object().bucket(&self.bucket).key(&key);
+    /// Sends a pack or a small snapshot object with one request, which is sent
+    /// one time. When the answer does not say what happened, it looks for its
+    /// own mark.
+    fn put_once(&self, op: &'static str, key: &str, body: ByteStream) -> Result<()> {
+        let mark = self.mark_text();
+        let put = self.client.put_object().bucket(&self.bucket).key(key);
         let put = put.if_none_match("*").metadata(MARK_KEY, &mark);
         let Err(e) = self.rt.block_on(put.body(body).send()) else {
             return Ok(());
@@ -106,13 +130,89 @@ impl S3Store {
             Why::Busy => return Err(StoreError::with(ErrorKind::Transient, op, e.text)),
             _ => {}
         }
-        match self.look_pack(op, &key, &mark) {
+        match self.look_pack(op, key, &mark) {
             Ok(Found::Mine(())) => Ok(()),
             Ok(Found::Other) => Err(StoreError::with(ErrorKind::AlreadyExists, op, e.text)),
             // It can come later.
             Ok(Found::Free) => Err(StoreError::with(ErrorKind::Ambiguous, op, e.text)),
             Err(l) => Err(StoreError::with(ErrorKind::Ambiguous, op, l)),
         }
+    }
+}
+
+impl S3Store {
+    /// Sends a snapshot object above one part as a multipart upload from its
+    /// file, one part at a time. On an error it aborts the upload (best
+    /// effort; a lifecycle rule takes away an upload that stays).
+    fn upload_snap(&self, key: &str, name: SnapName, from: &std::fs::File) -> Result<()> {
+        let op = "snap_write";
+        let mark = self.mark_text();
+        let begin = || {
+            let begin = self.client.create_multipart_upload().bucket(&self.bucket).key(key);
+            let sent = self.rt.block_on(begin.metadata(MARK_KEY, &mark).send());
+            let id = sent.map_err(failed)?.upload_id;
+            id.ok_or_else(|| Failed::strange("no upload"))
+        };
+        // No upload makes an object before its complete.
+        let id = again(self, begin).map_err(|e| e.of_read(op))?;
+        let done = self.send_parts(key, &id, &mark, name, from);
+        if done.is_err() {
+            let abort = || {
+                let abort = self.client.abort_multipart_upload().bucket(&self.bucket);
+                let sent = self.rt.block_on(abort.key(key).upload_id(&id).send());
+                sent.map(drop).map_err(failed)
+            };
+            // The error of the write stays the result.
+            let _ = again(self, abort);
+        }
+        done
+    }
+
+    /// The parts and the complete of an upload. The complete has
+    /// `If-None-Match: *`. When its answer does not say what happened, the
+    /// writer looks for its own mark.
+    fn send_parts(
+        &self,
+        key: &str,
+        id: &str,
+        mark: &str,
+        name: SnapName,
+        from: &std::fs::File,
+    ) -> Result<()> {
+        let op = "snap_write";
+        let mut parts = Vec::new();
+        let (mut off, mut n) = (0, 1);
+        while off < name.len {
+            if n > MAX_PARTS {
+                return Err(StoreError::unsupported(op, "too many parts"));
+            }
+            let size = (name.len - off).min(part_size(n));
+            let mut buf = vec![0; size as usize];
+            read_snap(from, off, &mut buf)?;
+            // A new try sends the same bytes with no copy.
+            let data = Bytes::from(buf);
+            let number = n as i32;
+            let part = || {
+                let part = self.client.upload_part().bucket(&self.bucket).key(key);
+                let part = part.upload_id(id).part_number(number);
+                let sent = self.rt.block_on(part.body(ByteStream::from(data.clone())).send());
+                let tag = sent.map_err(failed)?.e_tag;
+                tag.ok_or_else(|| Failed::strange("no ETag"))
+            };
+            let tag = again(self, part).map_err(|e| e.of_read(op))?;
+            parts.push(CompletedPart::builder().part_number(number).e_tag(tag).build());
+            off += size;
+            n += 1;
+        }
+        let parts = CompletedMultipartUpload::builder().set_parts(Some(parts)).build();
+        let send = || {
+            let end = self.client.complete_multipart_upload().bucket(&self.bucket);
+            let end = end.key(key).upload_id(id).if_none_match("*");
+            let sent = self.rt.block_on(end.multipart_upload(parts.clone()).send());
+            sent.map(drop).map_err(failed)
+        };
+        let look = || self.look_pack(op, key, mark);
+        settle(self, op, ErrorKind::AlreadyExists, send, look)
     }
 }
 
@@ -125,14 +225,15 @@ impl SharedPacks for S3Store {
     /// it looks for its own mark.
     fn write(&self, name: PackName, data: &[u8]) -> Result<()> {
         check_pack(LIMITS.max_write, name, data)?;
-        self.put_pack(name, body(data))
+        self.put_once("write", &self.shared_pack(name), body(data))
     }
 
     /// The body is the buffer of the caller: no copy, so two uploads at the same
     /// time hold no more memory than the packs themselves.
     fn write_shared(&self, name: PackName, data: Arc<Vec<u8>>) -> Result<()> {
         check_pack(LIMITS.max_write, name, &data)?;
-        self.put_pack(name, ByteStream::from(Bytes::from_owner(Shared(data))))
+        let body = ByteStream::from(Bytes::from_owner(Shared(data)));
+        self.put_once("write", &self.shared_pack(name), body)
     }
 
     fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> Result<usize> {
@@ -162,6 +263,47 @@ impl SharedPacks for S3Store {
                 return Ok(());
             }
         }
+    }
+
+    /// An object of at most one part goes up with one PUT, a bigger one as a
+    /// multipart upload. The RAM of the call is one part.
+    fn snap_write(&self, name: SnapName, from: &std::fs::File) -> Result<()> {
+        check_snap(name, from)?;
+        let key = self.snap(name);
+        if name.len > PART {
+            return self.upload_snap(&key, name, from);
+        }
+        let mut data = vec![0; name.len as usize];
+        read_snap(from, 0, &mut data)?;
+        self.put_once("snap_write", &key, ByteStream::from(data))
+    }
+
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> Result<usize> {
+        self.read_object("snap_read", &self.snap(name), off, buf)
+    }
+
+    /// Gives only keys of the form `PREFIX/snap/<h2>/<hex>`
+    /// ([`PackKey::path`]); it skips all other keys.
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> Result<()>) -> Result<()> {
+        let prefix = self.snaps();
+        let mut after: Option<String> = None;
+        loop {
+            let (items, more) = self.page("snap_each", &prefix, after.as_deref(), self.page.into())?;
+            after = items.last().map(|i| i.0.clone());
+            for (key, len) in items {
+                if let Some(key) = key.strip_prefix(&prefix).and_then(PackKey::of_path) {
+                    f(SnapName { key, len })?;
+                }
+            }
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+
+    fn snap_remove(&self, names: &[SnapName]) -> Result<()> {
+        let keys: Vec<String> = names.iter().map(|n| self.snap(*n)).collect();
+        self.delete("snap_remove", &keys)
     }
 }
 
@@ -271,5 +413,30 @@ impl Values for S3Store {
                 return Ok(out);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D-18: 16 MiB parts that double every 1,000 parts reach the 5 TiB of
+    /// one object in 10,000 parts, and no part of such an object is above
+    /// the 5 GiB part limit of S3.
+    #[test]
+    fn the_part_size_doubles_every_1000_parts() {
+        assert_eq!(part_size(1), 16 << 20);
+        assert_eq!(part_size(1000), 16 << 20);
+        assert_eq!(part_size(1001), 32 << 20);
+        assert_eq!(part_size(2001), 64 << 20);
+        let all: u64 = (1..=MAX_PARTS).map(part_size).sum();
+        assert!(all >= storage::MAX_SNAP, "{all}");
+        let (mut sum, mut n) = (0, 0);
+        while sum < storage::MAX_SNAP {
+            n += 1;
+            sum += part_size(n);
+        }
+        assert!(n <= MAX_PARTS, "{n} parts");
+        assert!(part_size(n) <= 5 << 30, "the last part is {} bytes", part_size(n));
     }
 }

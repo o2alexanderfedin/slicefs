@@ -90,6 +90,10 @@ pub struct Store {
     seen: Vec<String>,
     /// Each PUT of an object, with its conditions. `seen` stays as it is.
     puts: Vec<Put>,
+    /// The bytes of each part that an upload got.
+    parts: Vec<usize>,
+    /// The `If-None-Match` of each complete of an upload.
+    completes: Vec<Option<String>>,
 }
 
 /// The texts between `<tag>` and `</`.
@@ -222,6 +226,7 @@ impl Store {
                     reply("204 No Content")
                 }
                 "PUT" => {
+                    self.parts.push(data.len());
                     let part = Object { data, mark: None };
                     let headers = vec![("etag", part.tag())];
                     u.parts.insert(r.query["partNumber"].parse().unwrap(), part);
@@ -230,7 +235,10 @@ impl Store {
                         ..reply("200 OK")
                     }
                 }
-                _ => self.complete(r, &at),
+                _ => {
+                    self.completes.push(r.headers.get("if-none-match").cloned());
+                    self.complete(r, &at)
+                }
             };
         }
         match (r.method.as_str(), r.key.is_empty()) {
@@ -393,6 +401,30 @@ impl Stub {
     #[allow(dead_code, reason = "not each test file uses it")]
     pub fn objects_have(&self, key: &str) -> bool {
         self.store.lock().unwrap().objects.contains_key(key)
+    }
+
+    /// The uploads that are open: not complete and not aborted.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn open_uploads(&self) -> usize {
+        self.store.lock().unwrap().uploads.len()
+    }
+
+    /// The bytes of each part that an upload got, since the start.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn parts(&self) -> Vec<usize> {
+        self.store.lock().unwrap().parts.clone()
+    }
+
+    /// The `If-None-Match` of each complete of an upload, since the start.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn completes(&self) -> Vec<Option<String>> {
+        self.store.lock().unwrap().completes.clone()
+    }
+
+    /// The bytes of an object.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn object(&self, key: &str) -> Option<Vec<u8>> {
+        self.store.lock().unwrap().objects.get(key).map(|o| o.data.clone())
     }
 
     /// The PUTs of objects that the store answered, since the start.

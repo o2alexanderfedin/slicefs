@@ -86,8 +86,8 @@ A pack is written with one request, so there are no unfinished uploads.
 **Format 11.** A pack is at `pack/<h2>/<hex>` (see
 [the layout of format 11](store-format.md#store-layout-format-11)). This build
 writes packs there. The tail of a pack holds its writer and its number. The key
-does not hold them. A snapshot object will be at `snap/<h2>/<hex>`. This build
-does not write snapshot objects yet.
+does not hold them. A snapshot object is at `snap/<h2>/<hex>`. The backends can
+store snapshot objects, but this build does not write them yet.
 
 ## What the backend gives
 

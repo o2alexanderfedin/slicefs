@@ -11,7 +11,7 @@ use common::{config, paused_shared, paused_store, tokio_now};
 use std::time::Duration;
 use storage::conformance as c;
 use std::io::{Read, Write};
-use storage::{ErrorKind, PackName, Result, SharedPacks, Space, Values, Version};
+use storage::{ErrorKind, PackName, Result, SharedPacks, SnapName, Space, Values, Version};
 use storage_s3::{S3Config, S3Store};
 use stub_server::{error, ok, reply, Object, Reply, Store, Stub};
 
@@ -62,6 +62,31 @@ fn shared_conformance() {
         assert!(!p.stored || stored.insert(p.key.clone()), "a second PUT stored {p:?}");
     }
     assert!(packs.iter().any(|p| !p.stored), "the conformance writes a key twice");
+}
+
+/// The S3 backend skips keys of another form under `PREFIX/snap/`.
+#[test]
+fn snapshot_object_conformance() {
+    let stub = Stub::start();
+    let cfg = config(&stub.url, "a", "b");
+    let (s, _) = paused_store(cfg.clone());
+    let spools = tempfile::tempdir().unwrap();
+    let stray = || {
+        let key = c::test_key(7, b"stray").to_string();
+        let wrong = if &key[2..4] == "00" { "01" } else { "00" };
+        for bad in [
+            "x".to_string(),
+            "ab/x".to_string(),
+            format!("{wrong}/{key}"),
+            format!("{}/{}", &key[2..4], key.to_uppercase()),
+            format!("{}/{key}/x", &key[2..4]),
+        ] {
+            let at = format!("{}/snap/{bad}", cfg.prefix);
+            let status = raw_put(&stub.url, &cfg.bucket, &at, b"x");
+            assert!(status.contains(" 200 "), "{status}");
+        }
+    };
+    c::snap_objects(&s, spools.path(), &stray);
 }
 
 /// Sends a PUT of `body` to `key` with `If-None-Match: *`, past the client,
@@ -537,4 +562,123 @@ fn each_call_sends_what_it_should() {
         ErrorKind::CasConflict,
     );
     assert_eq!(stub.seen().len(), 2, "the write and the look");
+}
+
+const MIB: usize = 1 << 20;
+
+/// A spool file of `len` bytes that depend on `seed`, its name and its bytes.
+fn spool(seed: u64, len: usize) -> (std::fs::File, SnapName, Vec<u8>) {
+    let data: Vec<u8> = (0..len).map(|i| ((i as u64 / 7) ^ seed).wrapping_mul(31) as u8).collect();
+    let mut f = tempfile::tempfile().unwrap();
+    f.write_all(&data).unwrap();
+    let name = SnapName {
+        key: c::test_key(seed, &[]),
+        len: len as u64,
+    };
+    (f, name, data)
+}
+
+/// Reads `len` bytes at `off` of a snapshot object.
+fn snap_bytes(s: &S3Store, name: SnapName, off: usize, len: usize) -> Vec<u8> {
+    let mut b = vec![0; len];
+    let n = SharedPacks::snap_read(s, name, off as u64, &mut b).unwrap();
+    b.truncate(n);
+    b
+}
+
+/// D-09, D-18: an object above one part goes up as a multipart upload from
+/// its spool file: parts of 16 MiB and the rest, one complete with
+/// `If-None-Match: *`, no upload left open.
+#[test]
+fn a_big_snapshot_object_goes_up_in_parts() {
+    let stub = Stub::start();
+    let cfg = config(&stub.url, "a", "b");
+    let (s, _) = paused_store(cfg.clone());
+    let (f, name, data) = spool(1, 40 * MIB);
+    SharedPacks::snap_write(&s, name, &f).unwrap();
+    assert_eq!(stub.parts(), [16 * MIB, 16 * MIB, 8 * MIB]);
+    assert_eq!(stub.completes(), [Some("*".to_string())]);
+    assert_eq!(stub.open_uploads(), 0);
+    let key = format!("{}/snap/{}", cfg.prefix, name.key.path());
+    assert!(stub.objects_have(&key), "the key is PREFIX/snap/<h2>/<hex>");
+    for (off, len) in [(0, 1000), (16 * MIB - 500, 1000), (40 * MIB - 700, 1000)] {
+        let got = snap_bytes(&s, name, off, len);
+        assert_eq!(got, data[off..(off + len).min(data.len())], "at {off}");
+    }
+    let mut all = Vec::new();
+    SharedPacks::snap_each(&s, &mut |n| {
+        all.push(n);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(all, [name]);
+    // A small object goes up with one PUT with the condition.
+    let (f, small, _) = spool(2, 1000);
+    SharedPacks::snap_write(&s, small, &f).unwrap();
+    let puts = stub.puts();
+    assert_eq!(puts.len(), 1, "{puts:?}");
+    assert!(puts[0].stored && puts[0].if_none_match.as_deref() == Some("*"));
+    assert_eq!(stub.parts().len(), 3, "no part for a small object");
+}
+
+/// D-08, D-16: a second write of a snapshot key with other bytes is refused
+/// on the complete, its upload is aborted, and the first bytes stay.
+#[test]
+fn a_snapshot_key_is_created_once() {
+    let (stub, s) = setup();
+    let (f, name, data) = spool(3, 17 * MIB);
+    SharedPacks::snap_write(&s, name, &f).unwrap();
+    let (other, _, _) = spool(4, 17 * MIB);
+    fails(SharedPacks::snap_write(&s, name, &other), ErrorKind::AlreadyExists);
+    assert_eq!(stub.completes().len(), 2);
+    assert_eq!(stub.open_uploads(), 0, "the refused upload is aborted");
+    assert_eq!(snap_bytes(&s, name, 17 * MIB - 100, 100), data[17 * MIB - 100..]);
+    assert_eq!(snap_bytes(&s, name, 0, 100), data[..100]);
+    // The small path is create-once too.
+    let (f, small, first) = spool(5, 100);
+    SharedPacks::snap_write(&s, small, &f).unwrap();
+    let (other, _, _) = spool(6, 100);
+    fails(SharedPacks::snap_write(&s, small, &other), ErrorKind::AlreadyExists);
+    assert_eq!(snap_bytes(&s, small, 0, 100), first);
+}
+
+/// D-16: the answer of the complete is lost after the store took it. The
+/// writer finds its own mark and gives Ok.
+#[test]
+fn a_lost_complete_is_found_by_its_mark() {
+    let (stub, s) = setup();
+    let (f, name, data) = spool(7, 20 * MIB);
+    // The first POST makes the upload; the second one is the complete.
+    stub.fault("POST ", |s, r| Some(s.answer(r)));
+    stub.fault("POST ", |s, r| {
+        s.answer(r);
+        None
+    });
+    SharedPacks::snap_write(&s, name, &f).unwrap();
+    assert_eq!(stub.faults_left(), 0);
+    assert_eq!(stub.completes().len(), 1, "the complete is sent one time");
+    assert_eq!(stub.open_uploads(), 0);
+    assert_eq!(snap_bytes(&s, name, 20 * MIB - 10, 10), data[20 * MIB - 10..]);
+}
+
+/// T-48-15: a failed part aborts the upload, and nothing is at the key. An
+/// object above 5 TiB is refused before a request.
+#[test]
+fn a_failed_part_aborts_the_upload() {
+    let (stub, s) = setup();
+    let (f, name, _) = spool(8, 20 * MIB);
+    stub.fault("PUT ", |_, _| Some(error("403 Forbidden", "AccessDenied")));
+    fails(SharedPacks::snap_write(&s, name, &f), ErrorKind::Io);
+    assert_eq!(stub.open_uploads(), 0, "the upload is aborted");
+    assert!(stub.completes().is_empty());
+    fails(SharedPacks::snap_read(&s, name, 0, &mut [0; 4]), ErrorKind::NotFound);
+    stub.seen();
+    let big = tempfile::tempfile().unwrap();
+    big.set_len(storage::MAX_SNAP + 1).unwrap();
+    let name = SnapName {
+        key: c::test_key(9, &[]),
+        len: storage::MAX_SNAP + 1,
+    };
+    fails(SharedPacks::snap_write(&s, name, &big), ErrorKind::Unsupported);
+    assert_eq!(stub.seen(), Vec::<String>::new(), "no request");
 }
