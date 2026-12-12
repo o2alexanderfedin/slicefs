@@ -46,7 +46,11 @@
 //!
 //! # Checks
 //!
-//! The tail hash covers the head, the roots and the tail. A root entry has
+//! The tail hash covers the head, the roots and the tail. An open that reads
+//! the object by ranges does not read the head of an object longer than its
+//! first read: the head has fixed bytes that follow from the tail, so the hash
+//! is of the head that the object must have, and no lookup uses the head
+//! bytes. A root entry has
 //! the hash of the page or the index page it points to, and an index page
 //! entry the hash of its page, so a changed byte anywhere in the head, an
 //! index or a page gives `Corrupt`. A node read back is also checked against
@@ -71,8 +75,9 @@
 //! buffers in a merge), one page and its compressed form, and a few file
 //! buffers. Node bytes, sort runs and index entries go to scratch files in
 //! the spool folder. The reader holds the roots (at most [`MAX_ROOTS`]), and
-//! in a lookup at most one index page and one page. Both report a model of
-//! these buffers as `peak_bytes`.
+//! in a lookup at most one index page and one page; with
+//! [`SnapshotReader::with_cache`] also the kept pages, up to the byte limit of
+//! the cache. Both report a model of these buffers as `peak_bytes`.
 //!
 //! # Sizes (D-18)
 //!
@@ -770,11 +775,19 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
     /// Opens an object of `len` bytes, made with `hasher`. It reads the tail
     /// and the roots (one read for a small object), and checks them.
     pub fn open(read: R, len: u64, hasher: &'static dyn ObjectHasher) -> Result<Self> {
+        Self::open_with(read, len, hasher, FIRST_READ)
+    }
+
+    /// [`SnapshotReader::open`] with a first read of up to `first` bytes (at
+    /// least the first read of `open`). The roots of a large object can be
+    /// longer than 64 KiB; when they are in the first read, the open is one
+    /// read. When they are not, a second read gets them.
+    pub fn open_with(read: R, len: u64, hasher: &'static dyn ObjectHasher, first: u64) -> Result<Self> {
         let bad = || Error::Store(corrupt("snapshot.tail"));
         if len < (HEAD + TAIL) as u64 {
             return Err(bad());
         }
-        let first = len.min(FIRST_READ);
+        let first = len.min(first.max(FIRST_READ));
         let mut buf = vec![0u8; first as usize];
         read(len - first, &mut buf)?;
         let tail: [u8; TAIL] = buf[buf.len() - TAIL..].try_into().expect("a tail");

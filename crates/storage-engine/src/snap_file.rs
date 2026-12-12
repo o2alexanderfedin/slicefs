@@ -29,6 +29,16 @@ use storage::{Scratch, SnapName, TempScratch};
 /// The name of the copy in its own scratch folder.
 const COPY: &str = "snap";
 
+/// The first read of an object that is read by ranges: a 32nd of the
+/// object, at most 4 MiB (and at least the 64 KiB of an open). The roots are
+/// 65 bytes for each page of a part in one level, so they are in this read
+/// for pages of 2 KiB or more (the default is 256 KiB); a part gets a second
+/// level above 64,000 pages, which makes its roots short again. Only roots of
+/// more than 4 MiB need a second read.
+fn first_read(len: u64) -> u64 {
+    (len / 32).min(4 << 20)
+}
+
 /// A read of the object: fills all of the buffer from the offset, or fails.
 pub(crate) type SnapRead = Box<dyn Fn(u64, &mut [u8]) -> Result<()> + Send + Sync>;
 
@@ -115,7 +125,8 @@ impl SnapFile {
                 }
             })
         };
-        let reader = SnapshotReader::open(read, name.len, store.hasher)?.with_cache(store.t.snapshot_cache);
+        let reader = SnapshotReader::open_with(read, name.len, store.hasher, first_read(name.len))?;
+        let reader = reader.with_cache(store.t.snapshot_cache);
         Ok(SnapFile { reader })
     }
 }

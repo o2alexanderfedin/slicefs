@@ -682,6 +682,28 @@ fn a_big_object_reads_pages_on_demand() {
     assert!(!bad.get());
 }
 
+/// D-7: roots of more than the 64 KiB of the first read of `open` (here
+/// 1,300 pages of 4 KiB) are in the first read of a reader of a commit, so
+/// the open is still one read.
+#[test]
+fn long_roots_are_in_the_first_read() {
+    let scratch = tempfile::tempdir().unwrap();
+    let packs = Watched::new();
+    let s = mem_store(&packs, scratch.path(), ranged_tuning());
+    let (_, nodes, _) = tag_tree(&s, 60_000, 100, |i| 20 + (i % 20) as usize);
+    let name = s.tag("t").unwrap().snap.unwrap();
+    let mut bytes = vec![0; name.len as usize];
+    assert_eq!(packs.m.snap_read(name, 0, &mut bytes).unwrap(), bytes.len());
+    let reads = Cell::new(0);
+    let roots = reader(&bytes, &reads, &Blake3_256).unwrap().root_bytes();
+    assert!(roots > 64 << 10, "the roots are longer than 64 KiB: {roots} bytes of {}", bytes.len());
+    packs.reads();
+
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    r.get(&nodes[0]).unwrap();
+    assert_eq!(packs.reads(), (2, 0), "the first lookup: one read at the open, one page");
+}
+
 /// D-8, 49-06: the pack of a place comes from the dictionary page of its
 /// index, also when the dictionary has many more pages than the cache holds.
 #[test]

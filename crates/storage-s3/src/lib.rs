@@ -548,7 +548,9 @@ impl S3Store {
     /// One GET of the bytes `0..len` of an object; each piece of the body goes
     /// to `to` with its offset. A new try starts again at offset 0. An error
     /// of `to` ends the call with no new try. An object that is shorter than
-    /// `len` is Corrupt.
+    /// `len` is Corrupt. The time limit is for the answer and for each piece
+    /// of the body, not for the whole body: a large object on a slow link
+    /// ends, but only a stall fails.
     fn copy_object(
         &self,
         op: &'static str,
@@ -560,17 +562,22 @@ impl S3Store {
             return Err(StoreError::new(ErrorKind::Corrupt, op));
         };
         let range = format!("bytes=0-{last}");
+        let late = || Failed {
+            why: Why::Unknown { timed_out: true },
+            text: "the body takes too long".into(),
+        };
         let mut get = || {
-            self.read_it(async {
+            self.rt.block_on(async {
                 let get = self.client.get_object().bucket(&self.bucket);
-                let mut out = get.key(key).range(&range).send().await.map_err(failed)?;
+                let send = get.key(key).range(&range).send();
+                let mut out = tokio::time::timeout(CALL_LIMIT, send).await.map_err(|_| late())?.map_err(failed)?;
                 match out.content_range().and_then(span) {
                     Some((0, all)) if all >= len => {}
                     Some((0, _)) => return Err(Failed { why: Why::Fatal(ErrorKind::Corrupt), text: "the object is short".into() }),
                     _ => return Err(Failed::strange("not the range of the request")),
                 }
                 let mut n = 0u64;
-                while let Some(piece) = out.body.next().await {
+                while let Some(piece) = tokio::time::timeout(CALL_LIMIT, out.body.next()).await.map_err(|_| late())? {
                     let piece = piece.map_err(|e| Failed::strange(&e.to_string()))?;
                     if n + piece.len() as u64 > len {
                         return Err(Failed::strange("more bytes than the range"));
