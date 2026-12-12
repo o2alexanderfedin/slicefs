@@ -24,8 +24,8 @@
 //! the count is above 0, so a switch that does nothing fails its own test.
 
 use crate::{
-    check_key, check_pack, check_value, ErrorKind, Listed, PackName, Result, SharedPacks, Space,
-    StoreError, Values, Version,
+    check_key, check_pack, check_value, ErrorKind, Listed, PackKey, PackName, Result, SharedPacks,
+    Space, StoreError, Values, Version,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,7 +71,7 @@ const SWITCHES: usize = Switch::Damage as usize + 1;
 
 #[derive(Default)]
 struct State {
-    packs: BTreeMap<PackName, Vec<u8>>,
+    packs: BTreeMap<PackKey, Vec<u8>>,
     values: BTreeMap<(Space, String), (Vec<u8>, Version)>,
     /// The last version that was given.
     count: u64,
@@ -266,7 +266,7 @@ impl MemShared {
     /// When the pack or the offset is not there.
     pub fn damage(&self, name: PackName, offset: u64) {
         let mut s = self.lock();
-        let data = s.packs.get_mut(&name).expect("the pack is there");
+        let data = s.packs.get_mut(&name.key).expect("the pack is there");
         data[offset as usize] ^= 0xff;
         drop(s);
         self.fire(Switch::Damage);
@@ -342,6 +342,10 @@ impl SharedPacks for MemShared {
             self.fire(Switch::FailWrites);
             return Err(test_says(ErrorKind::Io, op));
         }
+        // A key is written once.
+        if s.packs.contains_key(&name.key) {
+            return Err(StoreError::new(ErrorKind::AlreadyExists, op));
+        }
         if let Some(left) = s.space_left.as_mut() {
             if data.len() as u64 > *left {
                 drop(s);
@@ -350,7 +354,7 @@ impl SharedPacks for MemShared {
             }
             *left -= data.len() as u64;
         }
-        s.packs.insert(name, data.to_vec());
+        s.packs.insert(name.key, data.to_vec());
         Ok(())
     }
 
@@ -380,7 +384,7 @@ impl SharedPacks for MemShared {
         }
         let data = s
             .packs
-            .get(&name)
+            .get(&name.key)
             .ok_or_else(|| StoreError::new(ErrorKind::NotFound, op))?;
         let from = usize::try_from(off).unwrap_or(usize::MAX).min(data.len());
         let n = buf.len().min(data.len() - from);
@@ -396,7 +400,7 @@ impl SharedPacks for MemShared {
             return Err(test_says(ErrorKind::Io, "remove"));
         }
         for name in names {
-            s.packs.remove(name);
+            s.packs.remove(&name.key);
         }
         Ok(())
     }
@@ -407,10 +411,10 @@ impl SharedPacks for MemShared {
             .lock()
             .packs
             .iter()
-            .map(|(name, d)| Listed {
-                name: *name,
-                len: d.len() as u64,
-                sure: true,
+            .map(|(key, d)| {
+                let len = d.len() as u64;
+                let name = PackName { key: *key, len };
+                Listed { name, len, sure: true }
             })
             .collect();
         all.into_iter().try_for_each(f)

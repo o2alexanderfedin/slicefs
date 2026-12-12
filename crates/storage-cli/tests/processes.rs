@@ -287,9 +287,13 @@ fn directory(time: Duration, writers: u64) {
         expire: 4,
     };
     run(&place, dir.path(), time, writers);
-    // Nothing is left but tombstones.
+    // Nothing is left but tombstones. The `pack/<h2>` folders stay empty.
     let count = |d: &str| fs::read_dir(store.join(d)).unwrap().count();
-    assert_eq!((count("pack"), count("lease")), (0, 0));
+    let packs: usize = fs::read_dir(store.join("pack"))
+        .unwrap()
+        .map(|sub| fs::read_dir(sub.unwrap().path()).unwrap().count())
+        .sum();
+    assert_eq!((packs, count("lease")), (0, 0));
 }
 
 #[test]

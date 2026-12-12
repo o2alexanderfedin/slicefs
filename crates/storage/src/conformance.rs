@@ -3,8 +3,8 @@
 //! The tests use pack numbers of their own, so one store can run all of them.
 
 use crate::{
-    encode, ErrorKind, Journal, Lsn, PackName, Result, Scratch, SharedPacks, Space, Values,
-    Version, WriterId,
+    encode, ErrorKind, Journal, Lsn, PackKey, PackName, Result, Scratch, SharedPacks, Space,
+    Values, Version, PACK_KEY,
 };
 use std::sync::{Arc, Barrier};
 
@@ -42,6 +42,17 @@ fn pattern(seed: u64, off: u64, len: usize) -> Vec<u8> {
     out
 }
 
+/// A key of a test pack: a tag byte, then 32 bytes that depend on `n` and on
+/// the bytes. The engine makes the real key (the store hash of the pack); a
+/// backend does not look into a key.
+pub fn test_key(n: u64, data: &[u8]) -> PackKey {
+    let mut key = [0; PACK_KEY];
+    key[0] = 1;
+    let seed = n.wrapping_mul(0x1_0000_0001) ^ u64::from(crc32c::crc32c(data));
+    fill(seed, 0, &mut key[1..]);
+    PackKey(key)
+}
+
 /// The number and the result of the one winner. All others got `lost`.
 #[track_caller]
 fn one_winner<T>(results: Vec<Result<T>>, lost: ErrorKind) -> (usize, T) {
@@ -70,10 +81,9 @@ pub fn shared(handle: &(dyn Fn() -> Shared + Sync), conditional_delete: bool) {
 }
 
 fn shared_packs(p: &dyn SharedPacks) {
-    let name = |w: u128, num, len: usize| PackName {
-        writer: WriterId(w),
-        num,
-        len: len as u64,
+    let name = |n: u64, data: &[u8]| PackName {
+        key: test_key(n, data),
+        len: data.len() as u64,
     };
     let all = || {
         let mut out = Vec::new();
@@ -87,7 +97,7 @@ fn shared_packs(p: &dyn SharedPacks) {
         out
     };
     let data = pattern(41, 0, 10_000);
-    let a = name(1, 1, data.len());
+    let a = name(1, &data);
     fails(p.read(a, 0, &mut [0; 4]), ErrorKind::NotFound);
     p.write(a, &data).unwrap();
     let mut b = vec![0; 20_000];
@@ -96,17 +106,29 @@ fn shared_packs(p: &dyn SharedPacks) {
     assert_eq!(p.read(a, 9_990, &mut b).unwrap(), 10);
     assert_eq!(b[..10], data[9_990..]);
     assert_eq!(p.read(a, 10_000, &mut b).unwrap(), 0);
-    fails(p.write(name(1, 2, 5), b"four"), ErrorKind::Unsupported);
-    fails(p.write(name(1, 2, 0), b""), ErrorKind::Unsupported);
-    // More than a page, of more than one writer.
-    let mut names: Vec<PackName> = (2..9).map(|n| name(1 + n as u128 % 2, n, 1)).collect();
+    // A key is written once: a second write is refused and changes nothing.
+    fails(p.write(a, &data), ErrorKind::AlreadyExists);
+    fails(p.write(a, &pattern(42, 0, 10_000)), ErrorKind::AlreadyExists);
+    assert_eq!(p.read(a, 0, &mut b).unwrap(), data.len());
+    assert_eq!(b[..data.len()], data);
+    let wrong = |len| PackName {
+        key: test_key(2, b"four"),
+        len,
+    };
+    fails(p.write(wrong(5), b"four"), ErrorKind::Unsupported);
+    fails(p.write(wrong(0), b""), ErrorKind::Unsupported);
+    // More than a page, in more than one `<h2>`.
+    let mut names: Vec<PackName> = (2..9).map(|n| name(n, b"x")).collect();
+    let mut subs: Vec<String> = names.iter().map(|n| n.key.path()[..2].to_string()).collect();
+    subs.dedup();
+    assert!(subs.len() > 1);
     for n in &names {
         p.write(*n, b"x").unwrap();
     }
     names.push(a);
     names.sort();
     assert_eq!(all(), names);
-    names.push(name(9, 9, 9));
+    names.push(name(9, b"nine"));
     p.remove(&names).unwrap();
     p.remove(&names).unwrap();
     p.remove(&[]).unwrap();

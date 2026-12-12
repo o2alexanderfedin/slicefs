@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use storage::conformance as c;
 use storage::mem::MemStore;
-use storage::{ErrorKind, FileJournal, PackName, SharedDir, SharedPacks, TempScratch, WriterId};
+use storage::{ErrorKind, FileJournal, PackName, SharedDir, SharedPacks, TempScratch};
 
 #[test]
 fn shared_directory() {
@@ -31,14 +31,12 @@ fn scratch_files() {
 fn shared_dir_reads_many_packs_with_a_bounded_file_cache() {
     let dir = tempfile::tempdir().unwrap();
     let d = SharedDir::open(dir.path()).unwrap();
-    let writer = WriterId(7);
     // More packs than the cache has files; each pack has its own bytes.
     let packs: Vec<(PackName, Vec<u8>)> = (0..100u64)
         .map(|n| {
             let data: Vec<u8> = (0..200 + n).map(|i| (i + n) as u8).collect();
             let name = PackName {
-                writer,
-                num: n,
+                key: c::test_key(n, &data),
                 len: data.len() as u64,
             };
             (name, data)

@@ -26,7 +26,7 @@ use object_core::hash::ObjectHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
-use storage::{ErrorKind, Listed, PackName, Space, TempScratch, Version, WriterId, swap_sure};
+use storage::{ErrorKind, Listed, PackKey, PackName, Space, TempScratch, Version, WriterId, swap_sure};
 
 /// The value that the lease is in.
 #[allow(clippy::large_enum_variant, reason = "a writer has one of them")]
@@ -69,6 +69,8 @@ struct State {
     keep: u64,
     /// The own packs that can have unpublished data, and their generation.
     own: BTreeMap<u64, (u64, PackName)>,
+    /// The number of each pack in `own`, by its key.
+    own_nums: HashMap<PackKey, u64>,
     /// The generations of streams that run.
     streams: BTreeMap<u64, usize>,
     /// The number of the next pack, and those that are being written.
@@ -232,14 +234,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl State {
     /// The packs that must stay when the collector has condemned them.
-    fn saved(&self, id: WriterId, keep: u64) -> Vec<PackName> {
+    fn saved(&self, keep: u64) -> Vec<PackName> {
         let hit = |p: &PackName| self.hits.range(keep..).any(|(_, h)| h.contains(p));
-        let own = |p: &PackName| {
-            p.writer == id
-                && (p.num >= self.next || self.own.get(&p.num).is_some_and(|o| o.0 >= keep))
-        };
+        let own = |p: &PackName| self.own_of(p).is_some_and(|o| o.0 >= keep);
         let all = self.condemned.iter().filter(|p| hit(p) || own(p));
         all.copied().collect()
+    }
+
+    /// The generation of an own pack, and its name.
+    fn own_of(&self, pack: &PackName) -> Option<&(u64, PackName)> {
+        let num = self.own_nums.get(&pack.key)?;
+        self.own.get(num).filter(|o| o.1 == *pack)
     }
 
     /// The first own pack that can have unpublished data.
@@ -290,9 +295,9 @@ impl State {
 
     /// The pack has data of this writer that no commit covers.
     fn noted(&self, pack: &PackName) -> bool {
-        let own = |o: &(u64, PackName)| o.1 == *pack && o.0 >= self.keep;
         let hits = self.hits.range(self.keep..);
-        hits.into_iter().any(|(_, h)| h.contains(pack)) || self.own.get(&pack.num).is_some_and(own)
+        let own = self.own_of(pack).is_some_and(|o| o.0 >= self.keep);
+        hits.into_iter().any(|(_, h)| h.contains(pack)) || own
     }
 
     /// Adds a pack to the index.
@@ -642,6 +647,7 @@ impl Writer {
                 hits: BTreeMap::new(),
                 keep: 0,
                 own: BTreeMap::new(),
+                own_nums: HashMap::new(),
                 streams: BTreeMap::new(),
                 next: 0,
                 writing: BTreeSet::new(),
@@ -1081,11 +1087,8 @@ impl Writer {
                     (num, Arc::new(copy))
                 }
             };
-            let name = PackName {
-                writer: self.id,
-                num,
-                len,
-            };
+            let key = PackKey(pack::key_of(self.store.hasher, &data).0);
+            let name = PackName { key, len };
             let wrote = self.store.packs.write_shared(name, data);
             let mut st = self.state();
             st.writing.remove(&num);
@@ -1093,6 +1096,7 @@ impl Writer {
                 Ok(()) => {
                     let generation = st.generation;
                     st.own.insert(num, (generation, name));
+                    st.own_nums.insert(key, num);
                     st.add(name, &job.entries)?;
                     for (id, _) in job.entries.iter() {
                         st.fresh.remove(id);
@@ -1162,7 +1166,7 @@ impl Writer {
                 st.see(gc);
             }
             held.lease.saw = st.round;
-            held.lease.saved = st.saved(self.id, 0);
+            held.lease.saved = st.saved(0);
             held.lease.floor = st.floor(0);
         }
         self.swap(&mut held)
@@ -1296,6 +1300,8 @@ impl Writer {
         let keep = st.keep_from(cut);
         st.hits = st.hits.split_off(&keep);
         st.own.retain(|_, o| o.0 >= keep);
+        let State { own, own_nums, .. } = &mut *st;
+        own_nums.retain(|_, n| own.contains_key(n));
         st
     }
 
@@ -1448,7 +1454,7 @@ impl Writer {
         held.lease.committing = None;
         {
             let st = self.state();
-            held.lease.saved = st.saved(self.id, 0);
+            held.lease.saved = st.saved(0);
             held.lease.floor = st.floor(0);
         }
         self.swap(held)
@@ -1509,7 +1515,7 @@ impl Writer {
         let before = {
             let mut st = self.state();
             let keep = st.keep_from(cut);
-            held.lease.saved = st.saved(self.id, keep);
+            held.lease.saved = st.saved(keep);
             held.lease.floor = st.floor(keep);
             // From now on a hit counts only when this lease saves its pack.
             std::mem::replace(&mut st.keep, keep)

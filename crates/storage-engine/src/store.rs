@@ -442,7 +442,7 @@ impl Store {
 
     /// Where the objects of a deleted pack are now.
     pub(crate) fn moved(&self, pack: PackName) -> Result<Option<Vec<PackName>>> {
-        match self.get(Space::Moved, &encode(&pack.to_string()))? {
+        match self.get(Space::Moved, &pack.key.to_string())? {
             None => Ok(None),
             Some((v, _)) => Ok(Some(moved_from_bytes(&v)?)),
         }

@@ -60,6 +60,17 @@ pub fn ok(xml: &str) -> Reply {
     }
 }
 
+/// A PUT of an object that the store answered (not a part of an upload):
+/// its key, its conditions, and if it stored the object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "not each test file reads it")]
+pub struct Put {
+    pub key: String,
+    pub if_none_match: Option<String>,
+    pub if_match: Option<String>,
+    pub stored: bool,
+}
+
 struct Upload {
     mark: Option<String>,
     parts: BTreeMap<u32, Object>,
@@ -77,6 +88,8 @@ pub struct Store {
     /// The start of `method key`, and the fault.
     faults: VecDeque<(String, Fault)>,
     seen: Vec<String>,
+    /// Each PUT of an object, with its conditions. `seen` stays as it is.
+    puts: Vec<Put>,
 }
 
 /// The texts between `<tag>` and `</`.
@@ -185,6 +198,15 @@ impl Store {
         ok("<CompleteMultipartUploadResult><ETag>x</ETag></CompleteMultipartUploadResult>")
     }
 
+    fn put(&mut self, r: &Request, stored: bool) {
+        self.puts.push(Put {
+            key: r.key.clone(),
+            if_none_match: r.headers.get("if-none-match").cloned(),
+            if_match: r.headers.get("if-match").cloned(),
+            stored,
+        });
+    }
+
     /// The answer with no fault.
     pub fn answer(&mut self, r: &Request) -> Reply {
         let mark = r.headers.get("x-amz-meta-slicefs-mark").cloned();
@@ -239,8 +261,12 @@ impl Store {
                 }
             },
             ("PUT", false) => match self.condition(r) {
-                Some(bad) => bad,
+                Some(bad) => {
+                    self.put(r, false);
+                    bad
+                }
                 None => {
+                    self.put(r, true);
                     let o = Object { data, mark };
                     let headers = vec![("etag", o.tag())];
                     self.objects.insert(r.key.clone(), o);
@@ -361,5 +387,17 @@ impl Stub {
     /// The requests since the last look.
     pub fn seen(&self) -> Vec<String> {
         std::mem::take(&mut self.store.lock().unwrap().seen)
+    }
+
+    /// The key is there.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn objects_have(&self, key: &str) -> bool {
+        self.store.lock().unwrap().objects.contains_key(key)
+    }
+
+    /// The PUTs of objects that the store answered, since the start.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn puts(&self) -> Vec<Put> {
+        self.store.lock().unwrap().puts.clone()
     }
 }

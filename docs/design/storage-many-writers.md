@@ -67,7 +67,7 @@ a branch is only a pointer to a hash. So:
 
 | Key | Value | Who changes it |
 |---|---|---|
-| `pack/<writer>/<number>-<length>` | a pack | created once by its writer, deleted by the collector |
+| `pack/<h2>/<hex>` | a pack, under the hash of its bytes (the pack key) | its writer creates it one time; the collector deletes it |
 | `lease/<id>` | the lease of a writer of tags, or of a reader | its owner; the collector can end it |
 | `name/<tag>` | a tag, or a tombstone | created once; deleted by swapping in a tombstone |
 | `branch/<branch>` | the head, and the lease of the writer of this branch | its writer; a new writer or the collector can end the lease part |
@@ -83,9 +83,11 @@ log of a machine is not in the store.
 
 A pack is written with one request, so there are no unfinished uploads.
 
-**Format 11.** A pack is at `pack/<h2>/<hex>`, and a snapshot object is at
-`snap/<h2>/<hex>` (see [the layout of format 11](store-format.md#store-layout-format-11)).
-This build still writes the pack key of the table above.
+**Format 11.** A pack is at `pack/<h2>/<hex>` (see
+[the layout of format 11](store-format.md#store-layout-format-11)). This build
+writes packs there. The tail of a pack holds its writer and its number. The key
+does not hold them. A snapshot object will be at `snap/<h2>/<hex>`. This build
+does not write snapshot objects yet.
 
 ## What the backend gives
 
@@ -341,8 +343,11 @@ object it is, and tries again in each round. It goes on when the object reads
 again, or when its name is deleted. A hold of a reader that points to a commit
 that is gone stops nothing: its owner finds that out by itself.
 
-A pack whose table does not read is damaged. It goes only when no live object is
-missing and no live commit names it. Damage never stops the deletion of packs that read well.
+A pack is damaged when its table does not read. The collector gets the writer of
+a pack only from the pack tail. Thus the collector does not know the writer of a
+damaged pack, and it keeps the pack. The collector never condemns or dooms a
+damaged pack. Each round counts it as damaged. Damage never stops the deletion of
+packs that read correctly.
 
 **A writer that sees a round** (in its renewal, under its own lock):
 
@@ -447,18 +452,25 @@ Many processes can use one directory.
 
 - **Values.** Each swap holds a file lock, syncs the file and then its directory.
   The lock is free again when its process is killed.
-- **Packs.** Each writer has a directory of its own. A pack first gets a name that
-  ends in `.new`, the directory is synced, and then the name loses its `.new`.
-  Only a pack without `.new` gives dedup hits, so a hit is always durable. After
-  a power loss a pack can have its `.new` name. It is read like the others, but it
-  gives no hits.
+- **Packs.** All writers use the same 256 directories `pack/<h2>`. A writer
+  first writes a pack into `temp/` and syncs the file. Then the writer gets the
+  lock `lock-pack`. While it has the lock, it does three steps: it makes sure
+  that no pack has the key, it moves the file to its name with `.new` at the
+  end, and it syncs the directory. Then the name loses its `.new`. When a pack
+  has the key already, the write gives an error. No write replaces a pack. Only
+  a pack without `.new` gives dedup hits. Thus each hit is durable. After a
+  power loss, a pack can have its `.new` name. Readers read it like the other
+  packs, but it gives no hits.
 
-**Why the failed-sync marks of design C are not needed here.** A failed sync can
-lose what others wrote into the same directory. Here no two live processes sync
-one directory at the same time: a pack directory has one owner, and a value
-directory has the lock. A failed sync breaks only the handle that saw it. A value
-that such a sync may have lost can be seen, but nobody got an Ok for it. Each
-later change of that value writes it again as a whole.
+**Why the failed-sync marks of design C are not necessary here.** A failed sync
+can lose the changes of other processes in the same directory. Here, two live
+processes never sync one directory at the same time. A writer moves a pack into
+a `pack/<h2>` directory and syncs it only while it has `lock-pack`. Each value
+directory has its own lock. A failed sync breaks only the handle that got the
+failure. Such a sync can lose a pack or a value. Readers can see that pack or
+value, but no caller got Ok for it. The writer writes the pack again under a
+new number, thus under a new key. Each later change of a value writes the full
+value again.
 
 ## Costs
 
