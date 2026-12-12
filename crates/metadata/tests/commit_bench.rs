@@ -57,7 +57,6 @@ fn commit_time_vs_file_count() {
             meta.link(dirs[(i % dirs.len() as u64) as usize], &format!("f{i}"), ino).unwrap();
             let d = slicefs_traits::key::ObjectKey::example((i as u32).wrapping_mul(2654435761));
             meta.set_manifest(ino, &[d]).unwrap();
-            meta.increment_refcount(&d);
         }
         let t = Instant::now();
         meta.commit().unwrap();
@@ -98,7 +97,6 @@ fn one_change_commit_at_scale() {
         meta.link(dirs[(i % dirs.len() as u64) as usize], &format!("f{i}"), ino).unwrap();
         let d = slicefs_traits::key::ObjectKey::example((i as u32).wrapping_mul(2654435761));
         meta.set_manifest(ino, &[d]).unwrap();
-        meta.increment_refcount(&d);
     }
     let seed_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();

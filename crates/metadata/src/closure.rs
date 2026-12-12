@@ -132,7 +132,6 @@ mod tests {
         m.link(parent, name, ino).unwrap();
         let key = put_value(cs, bytes).unwrap();
         m.set_manifest(ino, &[key]).unwrap();
-        m.increment_refcount(&key);
     }
 
     /// Four roots (one twice) of one tree: shared values, a removed file, a

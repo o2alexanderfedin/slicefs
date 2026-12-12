@@ -20,14 +20,13 @@
 //!   ([`content`]); the file size is the length of that content.
 //! - every `xattr_every`-th file (`i % xattr_every == 0`) has the inline
 //!   xattr [`XATTR_NAME`] with the value [`xattr_value`].
-//! - `refcounts_per_file` refcount entries per file, count 1, under the
-//!   keys [`refcount_key`] (not real objects: the GC does not read them).
+//! - the count map (`REFCOUNTS` slot) is empty (#165: no code reads it).
 
 use std::sync::{Arc, Mutex};
 
 use chunk_store::lock_stats::{self, Site};
 use chunk_store::ChunkStore;
-use slicefs_traits::key::{ObjectKey, DIGEST_BYTES, KEY_BYTES};
+use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use slicefs_traits::metadata::{InodeMeta, MetaError};
 
 use crate::dirent::{entry_key, kind_of, DirValue, KIND_DIR};
@@ -57,8 +56,6 @@ pub struct BulkSpec {
     pub dirs: u64,
     /// One file in this many has an xattr (0: none).
     pub xattr_every: u64,
-    /// Refcount entries per file.
-    pub refcounts_per_file: u64,
 }
 
 impl BulkSpec {
@@ -133,14 +130,6 @@ pub fn xattr_value(i: u64) -> Vec<u8> {
     format!("bulk xattr {i}").into_bytes()
 }
 
-/// The refcount key `n` (0-based over the store): tag `tag`, then `n` big
-/// endian, so the keys come in tree order.
-pub fn refcount_key(tag: u8, n: u64) -> ObjectKey {
-    let mut d = [0u8; DIGEST_BYTES];
-    d[..8].copy_from_slice(&n.to_be_bytes());
-    ObjectKey::new(tag, d)
-}
-
 /// The I/O error of a chunk-store error.
 fn io_err(e: impl std::fmt::Display) -> MetaError {
     MetaError::Io(std::io::Error::other(e.to_string()))
@@ -197,14 +186,12 @@ pub fn bulk_store(io: &Arc<Mutex<StoreIo>>, spec: &BulkSpec) -> Result<ObjectKey
     // manifest_data: one manifest and one content object per group.
     let mut w = NodeWriter::new(Arc::clone(&cs));
     let mut group: Option<(u64, ObjectKey)> = None;
-    let mut content_tag = None;
     let manifest_data = build(&cs, cfg, crate::kinds::K_MAP_MANIFEST, "manifest_data", (0..spec.files).map(|i| {
         let g = group_of(i);
         let manifest = match group {
             Some((at, m)) if at == g => m,
             _ => {
                 let c = put_value(&cs, &content(g)).map_err(io_err)?;
-                content_tag = Some(c.tag());
                 let m = intern_manifest(&mut w, &[c]);
                 group = Some((g, m));
                 m
@@ -219,11 +206,8 @@ pub fn bulk_store(io: &Arc<Mutex<StoreIo>>, spec: &BulkSpec) -> Result<ObjectKey
         ok(XattrKey::new(spec.file_ino(i), XATTR_NAME).encode(), XattrValue::Inline(xattr_value(i)).encode())
     }))?;
 
-    // refcounts: the keys of the real content tag (any tag if no file).
-    let tag = content_tag.unwrap_or(1);
-    let refcounts = build(&cs, cfg, crate::kinds::K_MAP_REFCOUNT, "refcounts", (0..spec.files * spec.refcounts_per_file).map(|n| {
-        ok(TreeKey::encode(&refcount_key(tag, n)), TreeValue::encode(&1u64))
-    }))?;
+    // refcounts: an empty map (its slot goes in plan 48-18).
+    let refcounts = build(&cs, cfg, crate::kinds::K_MAP_REFCOUNT, "refcounts", std::iter::empty())?;
 
     // The root record at the `root_rec` offsets.
     let logical: u64 = (0..spec.files).map(|i| content(group_of(i)).len() as u64).sum();
