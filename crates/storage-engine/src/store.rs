@@ -333,7 +333,9 @@ impl Tuning {
     /// The sizes for chunks of at most `max_chunk` bytes: an object can be a
     /// whole chunk (at least 1 MiB), and a pack is four times the biggest
     /// chunk (at least 32 MiB, at most 64 MiB), so it holds three of them
-    /// with their table. So 16 MiB chunks give 64 MiB packs.
+    /// with their table. So 16 MiB chunks give 64 MiB packs. A put sends a
+    /// chunk of `large_object_min` or more to a pack of its own; an ordinary
+    /// pack holds such a chunk only as a copy of the collector.
     /// `seals_in_flight` stays 2. A `max_chunk` above `MAX_OBJECT_LIMIT`
     /// gives a `max_object` that the first put refuses.
     pub fn for_chunk_max(max_chunk: u32) -> Tuning {

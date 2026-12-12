@@ -82,11 +82,43 @@ struct State {
     base: BTreeSet<PackName>,
 }
 
-/// The open pack.
+/// The open pack of a class.
 #[derive(Default)]
 struct Open {
     data: Vec<u8>,
     entries: Vec<(ObjectId, Loc)>,
+}
+
+/// The size class of an object: the kind of pack that it goes to (format 11,
+/// three classes; see [`Tuning::small_object_max`] and
+/// [`Tuning::large_object_min`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Class {
+    /// A small pack of at most `small_pack_bytes`.
+    Small,
+    /// An ordinary pack of at most `pack_bytes`: objects of the middle size,
+    /// tree nodes, and the copies of the collector.
+    Ordinary,
+    /// A pack of its own, with one entry.
+    Large,
+}
+
+/// The open packs: one for each class that has many objects in a pack.
+#[derive(Default)]
+struct Opens {
+    small: Open,
+    ordinary: Open,
+}
+
+impl Opens {
+    /// The open pack of a class. A large object has no open pack: it is
+    /// sealed at once.
+    fn of(&mut self, class: Class) -> &mut Open {
+        match class {
+            Class::Small => &mut self.small,
+            Class::Ordinary | Class::Large => &mut self.ordinary,
+        }
+    }
 }
 
 /// A full pack, with its table, that waits for its upload or is in it.
@@ -109,7 +141,8 @@ struct Flight {
     /// The buffer of the last pack that went out, empty. The next open pack
     /// uses it, so the memory of a pack is made once and not for each pack.
     /// Packs in flight and the spare are at most `seals_in_flight`, so with
-    /// the open pack they are at most `1 + seals_in_flight` buffers. A new try
+    /// the two open packs (small and ordinary) they are at most
+    /// `2 + seals_in_flight` buffers. A new try
     /// of a pack writes a copy with a new origin (see `Writer::write_pack`):
     /// one more buffer for each such try while it runs.
     spare: Vec<u8>,
@@ -175,7 +208,7 @@ pub struct Writer {
     /// Phase 41 review). `tag` is held across a whole publish of a tag: the
     /// lease has one `committing` slot.
     tag: Mutex<()>,
-    open: Mutex<Open>,
+    open: Mutex<Opens>,
     flight: Mutex<Flight>,
     /// Tells that a sealed pack ended its upload, or failed.
     slot: Condvar,
@@ -754,8 +787,16 @@ impl Writer {
         self.store.hasher
     }
 
-    /// Stores an object. It is durable after a publish or a commit.
+    /// Stores an object. It is durable after a publish or a commit. Its raw
+    /// size sets the kind of pack that it goes to (see
+    /// [`Tuning::small_object_max`] and [`Tuning::large_object_min`]).
     pub fn put(&self, data: &[u8]) -> Result<ObjectId> {
+        self.put_as(data, false)
+    }
+
+    /// [`Writer::put`]. A node goes to an ordinary pack at each size: a timed
+    /// commit of a branch keeps its nodes there.
+    fn put_as(&self, data: &[u8], node: bool) -> Result<ObjectId> {
         self.check_tuning()?;
         if data.len() > self.store.t.max_object {
             return Err(bad("the object is too long"));
@@ -773,7 +814,14 @@ impl Writer {
             Some(z) => (z.as_slice(), 1),
             None => (data, 0),
         };
-        self.store_new(id, stored, data.len() as u32, kind, true)?;
+        let t = &self.store.t;
+        let class = match data.len() {
+            _ if node => Class::Ordinary,
+            n if n >= t.large_object_min => Class::Large,
+            n if n < t.small_object_max => Class::Small,
+            _ => Class::Ordinary,
+        };
+        self.store_in(class, id, stored, data.len() as u32, kind, true)?;
         Ok(id)
     }
 
@@ -803,6 +851,20 @@ impl Writer {
                 t.max_object, t.pack_bytes
             )));
         }
+        if t.small_object_max > t.large_object_min {
+            return Err(Error::BadInput(format!(
+                "small_object_max {} is above large_object_min {}",
+                t.small_object_max, t.large_object_min
+            )));
+        }
+        let small = t.small_object_max + ENTRY + TAIL;
+        if small > t.small_pack_bytes {
+            return Err(Error::BadInput(format!(
+                "an object of small_object_max {} needs {small} bytes in a pack, \
+                 but small_pack_bytes is {}",
+                t.small_object_max, t.small_pack_bytes
+            )));
+        }
         Ok(())
     }
 
@@ -815,7 +877,7 @@ impl Writer {
             }
             self.pin(id)?;
         }
-        self.put(data)
+        self.put_as(data, true)
     }
 
     /// Makes an object that is in the store a part of the next commit, as a put
@@ -850,8 +912,10 @@ impl Writer {
         // The open pack first, and under its lock only. An object that is not
         // in it is in a pack that waits for its upload, or the index has it.
         {
-            let open = lock(&self.open);
-            from_buffer(self.store.hasher, &open.data, &open.entries, ids, &mut out)?;
+            let opens = lock(&self.open);
+            for open in [&opens.small, &opens.ordinary] {
+                from_buffer(self.store.hasher, &open.data, &open.entries, ids, &mut out)?;
+            }
         }
         // The sealed packs: the object is in one of them or in the index,
         // because an upload adds to the index before it leaves the list.
@@ -885,9 +949,9 @@ impl Writer {
         Ok(st.fresh.contains(id) || st.index.find(id)?.is_some())
     }
 
-    /// Adds stored bytes to the open pack. A full pack is uploaded here, with
-    /// no lock held. The error of that upload is the error of this call, but
-    /// the object stays and the pack waits for the next `flush`.
+    /// Adds stored bytes to the open ordinary pack: the copies of the
+    /// collector. They do not go by size: a copy of a large object in a pack
+    /// of its own would be a small pack for the next round again.
     pub(crate) fn store_new(
         &self,
         id: ObjectId,
@@ -896,8 +960,29 @@ impl Writer {
         kind: u8,
         dedup: bool,
     ) -> Result<()> {
+        self.store_in(Class::Ordinary, id, stored, raw, kind, dedup)
+    }
+
+    /// Adds stored bytes to the open pack of `class`, or to a sealed pack of
+    /// its own for a large object. A full pack is uploaded here, with no lock
+    /// held. The error of that upload is the error of this call, but the
+    /// object stays and the pack waits for the next `flush`.
+    fn store_in(
+        &self,
+        class: Class,
+        id: ObjectId,
+        stored: &[u8],
+        raw: u32,
+        kind: u8,
+        dedup: bool,
+    ) -> Result<()> {
         let t = &self.store.t;
-        let most = (t.pack_bytes as u64).min(self.store.packs.max_pack()) as usize;
+        let limit = match class {
+            Class::Small => t.small_pack_bytes.min(t.pack_bytes),
+            Class::Ordinary | Class::Large => t.pack_bytes,
+        };
+        let most = (limit as u64).min(self.store.packs.max_pack()) as usize;
+        let large = class == Class::Large;
         // The end of the wait for a slot, on the store clock: a put does not
         // wait for more than `slot_wait` in all.
         let mut deadline: Option<Duration> = None;
@@ -905,20 +990,22 @@ impl Writer {
         // `SliceScope`); `wait_slot` ends it before an upload.
         let mut waiting: Option<SliceScope<'_>> = None;
         loop {
-            let mut open = lock(&self.open);
+            let mut opens = lock(&self.open);
             // Another thread can have put it.
             if dedup && self.state().hit(&id)? {
                 return Ok(());
             }
+            let open = opens.of(class);
             let with =
                 |o: &Open| o.data.len() + stored.len() + (o.entries.len() + 1) * ENTRY + TAIL;
             let full = !open.entries.is_empty()
-                && (with(&open) > most || open.entries.len() >= t.pack_objects);
+                && (with(open) > most || open.entries.len() >= t.pack_objects);
             let mut job = None;
-            if full {
+            // A large object is a full pack of its own: it needs a slot too.
+            if full || large {
                 let mut fl = lock(&self.flight);
                 if fl.packs.len() >= t.seals_in_flight.max(1) {
-                    drop(open);
+                    drop(opens);
                     // One read of the clock for each turn: the slice counts
                     // from it.
                     let now = self.store.clock.now();
@@ -930,7 +1017,27 @@ impl Writer {
                     self.wait_slot(fl, Some((&mut waiting, left)))?;
                     continue;
                 }
-                job = Some(self.detach(&mut open, &mut fl));
+                // A slot is free: the wait has ended.
+                drop(waiting.take());
+                if large {
+                    // The object goes to the list of sealed packs before the
+                    // locks are let go, so a get finds it there.
+                    let mut data = Vec::with_capacity(stored.len() + ENTRY + TAIL);
+                    data.extend_from_slice(stored);
+                    let loc = Loc {
+                        pack: 0,
+                        off: 0,
+                        stored: stored.len() as u32,
+                        raw,
+                        kind,
+                    };
+                    let job = self.seal(data, vec![(id, loc)], &mut fl);
+                    self.state().fresh.insert(id);
+                    drop(fl);
+                    drop(opens);
+                    return self.upload(job);
+                }
+                job = Some(self.detach(open, &mut fl));
             }
             // A slot is free, or the pack is not full: the wait has ended.
             drop(waiting.take());
@@ -944,7 +1051,7 @@ impl Writer {
             open.data.extend_from_slice(stored);
             open.entries.push((id, loc));
             self.state().fresh.insert(id);
-            drop(open);
+            drop(opens);
             return job.map_or(Ok(()), |j| self.upload(j));
         }
     }
@@ -952,8 +1059,15 @@ impl Writer {
     /// Moves the open pack to the list of sealed packs. The caller holds both
     /// locks and has checked that there is a free slot.
     fn detach(&self, open: &mut Open, fl: &mut Flight) -> Job {
-        let mut data = std::mem::replace(&mut open.data, std::mem::take(&mut fl.spare));
+        let data = std::mem::replace(&mut open.data, std::mem::take(&mut fl.spare));
         let entries = std::mem::take(&mut open.entries);
+        self.seal(data, entries, fl)
+    }
+
+    /// Seals the bytes and the table of a pack, and adds it to the list of
+    /// sealed packs. The caller holds the lock of `fl` and has checked that
+    /// there is a free slot.
+    fn seal(&self, mut data: Vec<u8>, entries: Vec<(ObjectId, Loc)>, fl: &mut Flight) -> Job {
         // The tail holds the number, so the number is taken now. It is in
         // `writing` from here to the end of the first try to write the pack.
         // That can only lower `State::floor` (the collector keeps more of
@@ -1120,28 +1234,33 @@ impl Writer {
         self.state().own.values().map(|o| o.1).collect()
     }
 
-    /// After Ok each earlier put is in a durable pack. It waits for uploads
-    /// of other threads, and it makes again an upload that failed.
+    /// After Ok each earlier put is in a durable pack. It seals the open pack
+    /// of each class, waits for uploads of other threads, and makes again an
+    /// upload that failed.
     pub fn flush(&self) -> Result<()> {
         let limit = self.store.t.seals_in_flight.max(1);
-        let upto = loop {
-            let mut open = lock(&self.open);
-            let mut fl = lock(&self.flight);
-            if open.entries.is_empty() {
-                break fl.next;
-            }
-            if fl.packs.len() >= limit {
-                drop(open);
-                self.wait_slot(fl, None)?;
-                continue;
-            }
-            let job = self.detach(&mut open, &mut fl);
-            let upto = fl.next;
-            drop(fl);
-            drop(open);
-            self.upload(job)?;
-            break upto;
-        };
+        let mut upto = 0;
+        for class in [Class::Small, Class::Ordinary] {
+            upto = loop {
+                let mut opens = lock(&self.open);
+                let mut fl = lock(&self.flight);
+                let open = opens.of(class);
+                if open.entries.is_empty() {
+                    break fl.next;
+                }
+                if fl.packs.len() >= limit {
+                    drop(opens);
+                    self.wait_slot(fl, None)?;
+                    continue;
+                }
+                let job = self.detach(open, &mut fl);
+                let upto = fl.next;
+                drop(fl);
+                drop(opens);
+                self.upload(job)?;
+                break upto;
+            };
+        }
         let mut fl = lock(&self.flight);
         while fl.packs.iter().any(|s| s.seq < upto) {
             if let Some(job) = Self::claim(&mut fl, |s| s.seq < upto) {
