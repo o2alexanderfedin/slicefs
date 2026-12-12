@@ -17,7 +17,7 @@
 use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
 use crate::liveness::{Alive, Verdict, judge};
-use crate::pack::{self, ENTRY, Loc, TAIL};
+use crate::pack::{self, ENTRY, Loc, Origin, TAIL};
 use crate::reader::{Places, Reader, read_located};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::store::{SliceScope, Store, Tuning, key_of};
@@ -90,6 +90,8 @@ struct Open {
 /// A full pack, with its table, that waits for its upload or is in it.
 struct Sealed {
     seq: u64,
+    /// The number in the tail of `data`, until the first try to write it.
+    num: Option<u64>,
     data: Arc<Vec<u8>>,
     entries: Arc<Vec<(ObjectId, Loc)>>,
     /// A thread uploads it now. When it is false, the last upload failed.
@@ -105,13 +107,17 @@ struct Flight {
     /// The buffer of the last pack that went out, empty. The next open pack
     /// uses it, so the memory of a pack is made once and not for each pack.
     /// Packs in flight and the spare are at most `seals_in_flight`, so with
-    /// the open pack they are at most `1 + seals_in_flight` buffers.
+    /// the open pack they are at most `1 + seals_in_flight` buffers. A new try
+    /// of a pack writes a copy with a new origin (see `Writer::write_pack`):
+    /// one more buffer for each such try while it runs.
     spare: Vec<u8>,
 }
 
 /// A sealed pack that one thread uploads.
 struct Job {
     seq: u64,
+    /// The number in the tail of `data`, when no try used it yet.
+    num: Option<u64>,
     data: Arc<Vec<u8>>,
     entries: Arc<Vec<(ObjectId, Loc)>>,
 }
@@ -942,15 +948,28 @@ impl Writer {
     fn detach(&self, open: &mut Open, fl: &mut Flight) -> Job {
         let mut data = std::mem::replace(&mut open.data, std::mem::take(&mut fl.spare));
         let entries = std::mem::take(&mut open.entries);
-        pack::seal(&mut data, &entries);
+        // The tail holds the number, so the number is taken now. It is in
+        // `writing` from here to the end of the first try to write the pack.
+        // That can only lower `State::floor` (the collector keeps more of
+        // this writer), never raise it: the floor is the lowest number that
+        // can have unpublished data, and this number has such data until its
+        // write ends.
+        let num = self.take_num();
+        let origin = Origin {
+            writer: self.id,
+            num,
+        };
+        pack::seal(&mut data, &entries, origin);
         let job = Job {
             seq: fl.next,
+            num: Some(num),
             data: Arc::new(data),
             entries: Arc::new(entries),
         };
         fl.next += 1;
         fl.packs.push(Sealed {
             seq: job.seq,
+            num: job.num,
             data: job.data.clone(),
             entries: job.entries.clone(),
             busy: true,
@@ -965,6 +984,7 @@ impl Writer {
         s.busy = true;
         Some(Job {
             seq: s.seq,
+            num: s.num,
             data: s.data.clone(),
             entries: s.entries.clone(),
         })
@@ -1021,6 +1041,8 @@ impl Writer {
                 Err(_) => {
                     if let Some(s) = fl.packs.iter_mut().find(|s| s.seq == job.seq) {
                         s.busy = false;
+                        // A try used the number of the seal.
+                        s.num = None;
                     }
                 }
             }
@@ -1029,26 +1051,42 @@ impl Writer {
         done
     }
 
+    /// A new pack number, held in `writing` until the caller's write ends.
+    fn take_num(&self) -> u64 {
+        let mut st = self.state();
+        let num = st.next;
+        st.next += 1;
+        st.writing.insert(num);
+        num
+    }
+
     /// Writes the bytes of a sealed pack. The pack is the own one of this
     /// writer only after the backend said Ok.
     fn write_pack(&self, job: &Job) -> Result<()> {
         let len = job.data.len() as u64;
         let mut done = Err(Error::LeaseLost);
-        // After an unclear answer the same bytes go out under a new number.
+        // The number of the seal goes out with the first try only. Each later
+        // try (after an unclear answer, or a new upload of a pack that
+        // failed) takes a new number and writes a copy with that origin in
+        // its tail: other bytes under another name, so a name and a key are
+        // sent one time only.
+        let mut first = job.num;
         for _ in 0..4 {
-            let num = {
-                let mut st = self.state();
-                let num = st.next;
-                st.next += 1;
-                st.writing.insert(num);
-                num
+            let (num, data) = match first.take() {
+                Some(num) => (num, Arc::clone(&job.data)),
+                None => {
+                    let num = self.take_num();
+                    let mut copy = job.data.to_vec();
+                    pack::set_origin(&mut copy, Origin { writer: self.id, num });
+                    (num, Arc::new(copy))
+                }
             };
             let name = PackName {
                 writer: self.id,
                 num,
                 len,
             };
-            let wrote = self.store.packs.write_shared(name, Arc::clone(&job.data));
+            let wrote = self.store.packs.write_shared(name, data);
             let mut st = self.state();
             st.writing.remove(&num);
             match wrote {

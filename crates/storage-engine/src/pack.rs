@@ -3,10 +3,15 @@
 //!
 //! ```text
 //! table: per object, id 33, offset u32, stored u32, raw u32, kind u8
-//! tail:  magic 8, count u32, data length u32, hash of the table 16
+//! tail:  magic 8, count u32, data length u32, hash 16, writer 16, number u64
 //! ```
 //!
 //! An object is stored as it is, or as one zstd frame when that is smaller.
+//!
+//! The writer and the number are the origin of the pack. The hash of the tail
+//! covers the table and the origin, so a changed origin gives `Corrupt`. Two
+//! packs never have the same origin, so the hash of all bytes of a pack (its
+//! key, see [`key_of`]) is unique also when two packs hold the same objects.
 
 use object_core::ObjectId;
 use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
@@ -16,8 +21,11 @@ use storage::{ErrorKind, PackName, Result, SharedPacks, StoreError, WriterId};
 pub const ID: usize = 33;
 /// The bytes of a table entry.
 pub const ENTRY: usize = ID + 13;
-pub const TAIL: usize = 32;
-const MAGIC: &[u8; 8] = b"slfspak1";
+pub const TAIL: usize = 56;
+const MAGIC: &[u8; 8] = b"slfspak2";
+/// The offsets in the tail: the hash and the origin.
+const T_HASH: usize = 16;
+const T_ORIGIN: usize = 32;
 /// The bytes that the first read of a table takes.
 const FIRST_READ: u64 = 64 << 10;
 
@@ -26,6 +34,33 @@ const FIRST_READ: u64 = 64 << 10;
 pub struct Origin {
     pub writer: WriterId,
     pub num: u64,
+}
+
+impl Origin {
+    fn bytes(&self) -> [u8; TAIL - T_ORIGIN] {
+        let mut b = [0; TAIL - T_ORIGIN];
+        b[..16].copy_from_slice(&self.writer.0.to_le_bytes());
+        b[16..].copy_from_slice(&self.num.to_le_bytes());
+        b
+    }
+
+    fn of(b: &[u8]) -> Origin {
+        let writer = u128::from_le_bytes(b[..16].try_into().expect("16 bytes"));
+        Origin {
+            writer: WriterId(writer),
+            num: u64_at(b, 16),
+        }
+    }
+}
+
+/// The hash of the tail: the table, then the origin.
+fn tail_hash(table: &[u8], origin: &[u8]) -> [u8; 16] {
+    let mut h = blake3::Hasher::new();
+    h.update(table);
+    h.update(origin);
+    let mut out = [0; 16];
+    out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    out
 }
 
 /// The table of a pack and its origin.
@@ -157,7 +192,7 @@ fn loc_at(b: &[u8], at: usize) -> (ObjectId, Loc) {
 }
 
 /// Adds the table and the tail to the data of a pack.
-pub fn seal(data: &mut Vec<u8>, entries: &[(ObjectId, Loc)]) {
+pub fn seal(data: &mut Vec<u8>, entries: &[(ObjectId, Loc)], origin: Origin) {
     let objects = data.len() as u32;
     let start = data.len();
     for (id, l) in entries {
@@ -167,11 +202,24 @@ pub fn seal(data: &mut Vec<u8>, entries: &[(ObjectId, Loc)]) {
         }
         data.push(l.kind);
     }
-    let hash = short_hash(&data[start..]);
+    let origin = origin.bytes();
+    let hash = tail_hash(&data[start..], &origin);
     data.extend_from_slice(MAGIC);
     data.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     data.extend_from_slice(&objects.to_le_bytes());
     data.extend_from_slice(&hash);
+    data.extend_from_slice(&origin);
+}
+
+/// Puts another origin into a sealed pack, with the hash of the tail that
+/// goes with it. The data and the table do not change.
+pub fn set_origin(pack: &mut [u8], origin: Origin) {
+    let tail = pack.len() - TAIL;
+    let table = tail - u32_at(pack, tail + 8) as usize * ENTRY;
+    let origin = origin.bytes();
+    let hash = tail_hash(&pack[table..tail], &origin);
+    pack[tail + T_HASH..tail + T_ORIGIN].copy_from_slice(&hash);
+    pack[tail + T_ORIGIN..].copy_from_slice(&origin);
 }
 
 /// Reads the table of a pack.
@@ -200,14 +248,11 @@ pub fn read_table(packs: &dyn SharedPacks, name: PackName) -> Result<Table> {
         buf = read(want)?;
     }
     let table = &buf[buf.len() - want as usize..buf.len() - TAIL];
-    if short_hash(table) != tail[16..] {
+    if tail_hash(table, &tail[T_ORIGIN..]) != tail[T_HASH..T_ORIGIN] {
         return Err(bad());
     }
     let all: Vec<_> = (0..count).map(|i| loc_at(table, i * ENTRY)).collect();
-    let origin = Origin {
-        writer: WriterId(0),
-        num: 0,
-    };
+    let origin = Origin::of(&tail[T_ORIGIN..]);
     match all.iter().all(|(_, l)| l.end() <= u64::from(data)) {
         true => Ok(Table {
             origin,
@@ -244,6 +289,75 @@ mod tests {
                 ..loc
             };
             assert_eq!(check(DEFAULT_HASHER, &object_id(b"x"), &l, stored), None);
+        }
+    }
+
+    fn origin(num: u64) -> Origin {
+        Origin {
+            writer: WriterId(0xab_cdef),
+            num,
+        }
+    }
+
+    /// A pack of three objects, sealed with `origin`.
+    fn sealed(origin: Origin) -> (Vec<u8>, Vec<(ObjectId, Loc)>) {
+        let mut data = Vec::new();
+        let mut entries = Vec::new();
+        for n in 0..3u8 {
+            let obj = vec![n; 100 + n as usize];
+            let loc = Loc {
+                pack: 0,
+                off: data.len() as u32,
+                stored: obj.len() as u32,
+                raw: obj.len() as u32,
+                kind: 0,
+            };
+            entries.push((object_id(&obj), loc));
+            data.extend_from_slice(&obj);
+        }
+        seal(&mut data, &entries, origin);
+        (data, entries)
+    }
+
+    fn put(m: &storage::mem_shared::MemShared, num: u64, bytes: &[u8]) -> PackName {
+        let name = PackName {
+            writer: WriterId(1),
+            num,
+            len: bytes.len() as u64,
+        };
+        m.write(name, bytes).unwrap();
+        name
+    }
+
+    #[test]
+    fn the_table_read_gives_the_origin_of_the_tail() {
+        let m = storage::mem_shared::MemShared::new();
+        let (bytes, entries) = sealed(origin(7));
+        let t = read_table(&m, put(&m, 1, &bytes)).unwrap();
+        assert_eq!(t.origin, origin(7));
+        assert_eq!(t.entries, entries);
+        // Another origin: the same data and table, a good tail, another key.
+        let mut other = bytes.clone();
+        set_origin(&mut other, origin(8));
+        assert_eq!(other, sealed(origin(8)).0);
+        let t = read_table(&m, put(&m, 2, &other)).unwrap();
+        assert_eq!((t.origin, t.entries), (origin(8), entries));
+        assert_ne!(key_of(DEFAULT_HASHER, &bytes), key_of(DEFAULT_HASHER, &other));
+    }
+
+    #[test]
+    fn a_changed_byte_of_the_tail_is_corrupt() {
+        let m = storage::mem_shared::MemShared::new();
+        let (bytes, _) = sealed(origin(7));
+        let tail = bytes.len() - TAIL;
+        for (n, at) in [tail, tail + T_HASH, tail + T_ORIGIN, tail + T_ORIGIN + 16, bytes.len() - 1]
+            .into_iter()
+            .enumerate()
+        {
+            let mut b = bytes.clone();
+            b[at] ^= 1;
+            let e = read_table(&m, put(&m, n as u64, &b)).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Corrupt, "a change at {at}");
         }
     }
 
