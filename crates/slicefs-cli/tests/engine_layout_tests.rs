@@ -117,19 +117,19 @@ fn a_new_store_has_engine_spaces_and_no_old_files() {
 }
 
 #[test]
-fn a_new_store_says_format_10_with_the_engine_flag() {
+fn a_new_store_says_format_11_with_the_engine_flag() {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
     source(dir.path());
     let store = dir.path().join("store");
     seed::run_seed(&app, &store, &dir.path().join("src"), None).unwrap();
     let text = format_text(&store);
-    assert!(text.starts_with("slicefs-store 10 "), "{text}");
+    assert!(text.starts_with("slicefs-store 11 "), "{text}");
     let flag = format!("incompat {} {}", header::ENGINE_FLAG, header::ENGINE_RELEASE);
     assert!(text.lines().any(|l| l == flag), "no line {flag:?} in {text}");
-    assert_eq!(header::FORMAT_NUMBER, 10);
+    assert_eq!(header::FORMAT_NUMBER, 11);
     let h = header::parse(&store, &text).unwrap();
-    assert_eq!((h.format, h.hash()), (10, Some("blake3-256")));
+    assert_eq!((h.format, h.hash()), (11, Some("blake3-256")));
 }
 
 /// The ids of the objects of a file.
