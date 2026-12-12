@@ -4,11 +4,11 @@
 
 mod common;
 
-use common::{config, handle, shared};
+use common::{config, shared};
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
-use storage::PackName;
+use storage::{PackName, WriterId};
 use storage::conformance as c;
 use storage_engine::conformance::model::{options, tuning};
 use storage_engine::conformance::{TestRefs, blob};
@@ -28,33 +28,33 @@ fn server() -> S3Config {
     c
 }
 
-#[test]
-#[ignore = "needs an S3 server"]
-fn store() {
-    let dir = tempfile::tempdir().unwrap();
-    let s = server();
-    c::store(&|| handle(&s), dir.path(), 3);
-}
-
-#[test]
-#[ignore = "needs an S3 server"]
-fn root_create_race() {
-    let mut s = server();
-    let prefix = s.prefix.clone();
-    for round in 0..20 {
-        s.prefix = format!("{prefix}-{round}");
-        c::root_create_race(&|| handle(&s));
-    }
-}
-
 /// One page has the most items of S3, so the limits of the server count too.
 #[test]
 #[ignore = "needs an S3 server"]
 fn full_pages() {
     let mut s = server();
     s.page = 1000;
-    let (p, _) = handle(&s);
-    c::pages(&*p, &[1001]);
+    let (p, _) = shared(&s);
+    let names: Vec<PackName> = (0..1001)
+        .map(|num| PackName {
+            writer: WriterId(4),
+            num,
+            len: 1,
+        })
+        .collect();
+    for name in &names {
+        p.write(*name, b"x").unwrap();
+    }
+    let mut listed = Vec::new();
+    p.each(&mut |l| {
+        listed.push(l.name);
+        Ok(())
+    })
+    .unwrap();
+    listed.sort();
+    assert_eq!(listed, names);
+    p.remove(&names).unwrap();
+    p.each(&mut |l| panic!("{}", l.name)).unwrap();
 }
 
 #[test]

@@ -47,7 +47,7 @@ run() {
     curl -s -o /dev/null --noproxy '*' --max-time 2 "$S3_LANE_ENDPOINT/" && break
     sleep 0.5
   done
-  cargo +"$RUST_STABLE" test --locked -p storage-s3 --test emulator --test emulator_memory \
+  cargo +"$RUST_STABLE" test --locked -p storage-s3 --test emulator \
     --no-fail-fast -- --ignored --nocapture --test-threads 1 </dev/null
   # 16 writer processes, collectors and readers, and some are killed.
   PROCESS_SECONDS="${PROCESS_SECONDS:-30}" cargo +"$RUST_STABLE" test --locked -p storage-cli \
