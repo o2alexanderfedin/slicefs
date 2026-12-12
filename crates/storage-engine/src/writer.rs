@@ -2169,6 +2169,7 @@ mod tests {
             condemned: vec![p],
             doomed: Vec::new(),
             tombs: Vec::new(),
+            ..Gc::default()
         };
         set_gc(&s, &state(5, 1, packs[0]));
         let (read, wait) = channel();

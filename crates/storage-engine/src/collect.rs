@@ -9,6 +9,7 @@ use crate::record::{
 };
 use crate::store::{GC_KEY, Refs, Store};
 use crate::liveness::Verdict;
+use crate::snapshot::{Origin, SnapshotReader};
 use crate::writer::{Writer, drop_marker, finish_tag};
 use object_core::ObjectId;
 use object_core::extsort::{
@@ -19,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use storage::{
-    ErrorKind, PackKey, PackName, Space, TempScratch, Version, WriterId, swap_sure,
+    ErrorKind, PackKey, PackName, SnapName, Space, TempScratch, Version, WriterId, swap_sure,
 };
 
 /// How much a collector does.
@@ -75,6 +76,12 @@ pub struct Collected {
     /// does not condemn them, copy from them or doom them.
     pub frozen: u64,
     pub frozen_bytes: u64,
+    /// Deleted snapshot objects and their bytes.
+    pub snaps: u64,
+    pub snap_bytes: u64,
+    /// Snapshot objects that no live commit names and whose tail does not
+    /// read. They stay: their writer is not known.
+    pub snaps_damaged: u64,
 }
 
 /// What the live names are, in a size that does not grow with their count:
@@ -198,6 +205,8 @@ pub fn collect_until(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &
         beaten: store.clock.now(),
         watch: HashMap::new(),
         writers: BTreeSet::new(),
+        floors: HashMap::new(),
+        snaps: Vec::new(),
         out: Collected::default(),
     };
     let mut done = c.run();
@@ -254,6 +263,8 @@ fn acquire(store: &Store, me: WriterId) -> Result<(Gc, Version)> {
         round: gc.round,
         condemned: Vec::new(),
         doomed: gc.doomed,
+        condemned_snaps: Vec::new(),
+        doomed_snaps: gc.doomed_snaps,
         tombs: gc.tombs,
     };
     let bytes = new.to_bytes();
@@ -294,6 +305,11 @@ struct Collector<'a> {
     watch: HashMap<(Space, String, WriterId), Watch>,
     /// The writers of the listed packs, from their tails.
     writers: BTreeSet<WriterId>,
+    /// The floors of the writers that step 3 read after its lists (`None`:
+    /// no writer lease).
+    floors: HashMap<WriterId, Option<u64>>,
+    /// The snapshot objects that step 3 listed.
+    snaps: Vec<SnapName>,
     out: Collected,
 }
 
@@ -322,6 +338,9 @@ struct Kept {
     /// The packs that a live snapshot commit names (its pack list is the
     /// dictionary of its object). They stay whole.
     packs: HashSet<PackName>,
+    /// The snapshot objects that a live commit, a lease (`committing`) or a
+    /// hold names.
+    snaps: HashSet<SnapName>,
 }
 
 /// The live set of a round.
@@ -373,7 +392,8 @@ impl Collector<'_> {
         let (bytes, _) = self.count(&packs, &sorted, &live, Some(&full))?;
         self.out.missing = missing;
         let mut condemned = self.pick(&packs, &bytes, &kept.packs);
-        if condemned.is_empty() {
+        let snaps = self.unnamed_snaps(&kept)?;
+        if condemned.is_empty() && snaps.is_empty() {
             return Ok(());
         }
         let copied = self.copy(&packs, &mut condemned, &sorted, &live)?;
@@ -399,6 +419,7 @@ impl Collector<'_> {
         let names: Vec<PackName> = condemned.iter().map(|n| packs[*n].name).collect();
         self.gc.round += 1;
         self.gc.condemned = names;
+        self.gc.condemned_snaps = snaps.clone();
         self.swap()?;
         let start = self.store.clock.now();
         // Step 7.
@@ -425,7 +446,7 @@ impl Collector<'_> {
         // no pack. It still ends in the normal way (steps 10 and 11), and the
         // next round tries again.
         let again = self.live_names_digest()?;
-        let doomed = if again == first {
+        let (doomed, doomed_snaps) = if again == first {
             self.mark(&mut live, seeds.sure, &packs, &index, true)?;
             self.mark(&mut live, seeds.held, &packs, &index, false)?;
             // Step 9.
@@ -433,14 +454,19 @@ impl Collector<'_> {
             for (name, to) in moved {
                 self.write_moved(name, to)?;
             }
-            doomed
+            // A snapshot object that a commit, a lease or a hold of step 8
+            // names stays.
+            let snaps = snaps.into_iter().filter(|s| !kept.snaps.contains(s)).collect();
+            (doomed, snaps)
         } else {
             self.out.skipped += 1;
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         // Step 10.
         self.gc.condemned = Vec::new();
+        self.gc.condemned_snaps = Vec::new();
         self.gc.doomed = doomed;
+        self.gc.doomed_snaps = doomed_snaps;
         self.swap()?;
         // Step 11.
         self.delete_doomed()
@@ -488,9 +514,11 @@ impl Collector<'_> {
         // The state is only of use when the swaps before worked.
         self.gc.owner = 0;
         self.gc.condemned = Vec::new();
+        self.gc.condemned_snaps = Vec::new();
         match self.store.gc_state()? {
             Some((now, v)) if v == self.version => {
                 self.gc.doomed = now.doomed;
+                self.gc.doomed_snaps = now.doomed_snaps;
                 self.swap()
             }
             // Somebody took over, or a swap has an unknown result.
@@ -500,7 +528,7 @@ impl Collector<'_> {
 
     /// Step 11, and what an earlier collector left.
     fn delete_doomed(&mut self) -> Result<()> {
-        if self.gc.doomed.is_empty() {
+        if self.gc.doomed.is_empty() && self.gc.doomed_snaps.is_empty() {
             return Ok(());
         }
         for part in self.gc.doomed.clone().chunks(256) {
@@ -517,8 +545,81 @@ impl Collector<'_> {
             self.out.bytes += part.iter().map(|p| p.len).sum::<u64>();
             self.beat()?;
         }
+        for part in self.gc.doomed_snaps.clone().chunks(256) {
+            self.store
+                .again(|| self.store.packs.snap_remove(part))
+                .or_else(|e| match e.kind {
+                    ErrorKind::Ambiguous => self.store.packs.snap_remove(part),
+                    _ => Err(e),
+                })?;
+            self.out.snaps += part.len() as u64;
+            self.out.snap_bytes += part.iter().map(|p| p.len).sum::<u64>();
+            self.beat()?;
+        }
         self.gc.doomed = Vec::new();
+        self.gc.doomed_snaps = Vec::new();
         self.swap()
+    }
+
+    /// Step 5 for snapshot objects (D-16, D-08): the listed objects that no
+    /// live commit, lease or hold names (`kept`, step 4). Of these, one
+    /// stays when its writer writes it now: the origin in its tail is of a
+    /// live writer at its floor or above. One whose tail does not read stays
+    /// too, and is counted.
+    ///
+    /// The floor is from a lease read after the list. A writer keeps the
+    /// number of an object at its floor or above until the commit that names
+    /// the object is in its lease. So an object that is not of a live writer
+    /// here is named by a lease or a name that step 8 reads, or by nothing.
+    fn unnamed_snaps(&mut self, kept: &Kept) -> Result<Vec<SnapName>> {
+        let mut out = Vec::new();
+        for name in std::mem::take(&mut self.snaps) {
+            if kept.snaps.contains(&name) {
+                continue;
+            }
+            let Some(origin) = self.snap_origin(name)? else {
+                continue;
+            };
+            let floor = match self.floors.get(&origin.writer) {
+                Some(f) => *f,
+                None => {
+                    let f = self.floor_of(origin.writer)?;
+                    self.floors.insert(origin.writer, f);
+                    f
+                }
+            };
+            if floor.is_none_or(|f| origin.num < f) {
+                out.push(name);
+            }
+            self.beat()?;
+        }
+        Ok(out)
+    }
+
+    /// The origin in the tail of a snapshot object. `None`: it is gone, or
+    /// its tail does not read (counted in `snaps_damaged`).
+    fn snap_origin(&mut self, name: SnapName) -> Result<Option<Origin>> {
+        let store = self.store;
+        let read = |off: u64, buf: &mut [u8]| -> Result<()> {
+            let n = store.again(|| store.packs.snap_read(name, off, buf))?;
+            match n == buf.len() {
+                true => Ok(()),
+                false => Err(corrupt(format_args!("the snapshot object {name} is short"))),
+            }
+        };
+        match SnapshotReader::open(read, name.len, store.hasher) {
+            Ok(object) => Ok(Some(object.origin())),
+            Err(Error::Store(e)) if e.kind == ErrorKind::NotFound => Ok(None),
+            Err(Error::Store(e)) if e.kind == ErrorKind::Corrupt => {
+                self.out.snaps_damaged += 1;
+                Ok(None)
+            }
+            Err(Error::Corrupt(_)) => {
+                self.out.snaps_damaged += 1;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// The floor of a writer from a read of its lease. `None`: it has no
@@ -851,7 +952,8 @@ impl Collector<'_> {
     ) -> Result<()> {
         let mut add = |c: &Commit, sure: bool, seeds: &mut Seeds| -> Result<()> {
             c.packs.iter().for_each(&mut *on_pack);
-            if c.snap.is_some() {
+            if let Some(snap) = c.snap {
+                kept.snaps.insert(snap);
                 kept.packs.extend(c.packs.iter().copied());
                 if c.packs.iter().all(listed) {
                     return Ok(());
@@ -952,7 +1054,14 @@ impl Collector<'_> {
             listed.push(l);
             Ok(())
         })?;
-        // After the list: the leases. A list can leave a lease out, a read
+        // The snapshot objects, also before the leases (D-16).
+        let mut snaps = Vec::new();
+        self.store.packs.snap_each(&mut |n| {
+            snaps.push(n);
+            Ok(())
+        })?;
+        self.snaps = snaps;
+        // After the lists: the leases. A list can leave a lease out, a read
         // cannot, so the lease of a writer that a tail names and that is not
         // in the list is read when the tail is read (also after the list).
         let leases = self.leases()?;
@@ -1019,6 +1128,7 @@ impl Collector<'_> {
             self.out.damaged += unread;
             self.beat()?;
         }
+        self.floors = floors;
         Ok((packs, index, places))
     }
 
@@ -1679,6 +1789,8 @@ mod tests {
             beaten: s.clock.now(),
             watch: HashMap::new(),
             writers: BTreeSet::new(),
+            floors: HashMap::new(),
+            snaps: Vec::new(),
             out: Collected::default(),
         };
         assert!(c.leases().unwrap().iter().all(|f| f.lease.id != x), "no list shows the lease");

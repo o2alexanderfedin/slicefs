@@ -95,6 +95,10 @@ pub struct Gc {
     pub round: u64,
     pub condemned: Vec<PackName>,
     pub doomed: Vec<PackName>,
+    /// The snapshot objects that no live commit names, as the packs above
+    /// (D-16): condemned in step 6, doomed in step 10.
+    pub condemned_snaps: Vec<SnapName>,
+    pub doomed_snaps: Vec<SnapName>,
     /// The tombstones that the collector watches.
     pub tombs: Vec<Tomb>,
 }
@@ -156,6 +160,12 @@ impl Out {
             self.0.extend_from_slice(&p.key.0);
             self.short(p.len);
         }
+    }
+
+    /// Snapshot objects, coded as packs: a key and a length.
+    fn snaps(&mut self, snaps: &[SnapName]) {
+        let all: Vec<PackName> = snaps.iter().map(|s| PackName { key: s.key, len: s.len }).collect();
+        self.packs(&all);
     }
 
     fn commit(&mut self, c: &Commit) {
@@ -284,6 +294,10 @@ impl<'a> In<'a> {
             out.push(PackName { key, len });
         }
         Ok(out)
+    }
+
+    fn snaps(&mut self) -> Result<Vec<SnapName>> {
+        Ok(self.packs()?.into_iter().map(|p| SnapName { key: p.key, len: p.len }).collect())
     }
 
     fn commit(&mut self) -> Result<Commit> {
@@ -447,6 +461,8 @@ impl Gc {
         o.u64(self.round);
         o.packs(&self.condemned);
         o.packs(&self.doomed);
+        o.snaps(&self.condemned_snaps);
+        o.snaps(&self.doomed_snaps);
         o.short(self.tombs.len() as u64);
         for t in &self.tombs {
             o.0.push(t.space);
@@ -468,6 +484,8 @@ impl Gc {
             round: i.u64()?,
             condemned: i.packs()?,
             doomed: i.packs()?,
+            condemned_snaps: i.snaps()?,
+            doomed_snaps: i.snaps()?,
             tombs: Vec::new(),
         };
         let mut g = g;
@@ -518,6 +536,12 @@ mod tests {
             key: PackKey(key),
             len: 1 << 25,
         }
+    }
+
+    /// A snapshot object of a test, with the key of a pack of a test.
+    fn snap(writer: u128, num: u64) -> SnapName {
+        let p = pack(writer, num);
+        SnapName { key: p.key, len: 1 << 30 }
     }
 
     fn proof(machine: bool) -> Alive {
@@ -621,6 +645,8 @@ mod tests {
             round: 3,
             condemned: vec![pack(1, 1)],
             doomed: vec![pack(3, 1), pack(3, 2)],
+            condemned_snaps: vec![snap(4, 1)],
+            doomed_snaps: vec![snap(5, 1), snap(5, 2)],
             tombs: vec![Tomb {
                 space: 1,
                 key: "k".into(),

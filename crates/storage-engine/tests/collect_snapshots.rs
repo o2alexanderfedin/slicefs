@@ -12,9 +12,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use storage::mem_shared::MemShared;
-use storage::{Listed, PackName, SharedPacks, SnapName, Space, Values};
+use storage::{Listed, PackKey, PackName, SharedPacks, SnapName, Space, Values};
 use storage_engine::build::{BuildRefs, DIR, get_dir, put_dir};
-use storage_engine::{Clock, CollectOptions, Collected, ManualClock, Reader, Store, Writer, collect, read_table};
+use storage_engine::snapshot::{Origin, SnapshotBuilder, SnapshotCfg};
+use storage_engine::{
+    Clock, CollectOptions, Collected, ManualClock, Reader, Store, Writer, collect, key_of, object_id, read_table,
+};
 
 const LIMIT: Duration = Duration::from_secs(300);
 const STEP: Duration = Duration::from_secs(1);
@@ -258,4 +261,147 @@ fn the_collector_reads_no_node_of_a_snapshot_tag() {
     eprintln!("round: {done:?}; reads of objects of the tag: {reads}");
     assert_eq!(reads, 0, "the collector reads no object of a snapshot tag");
     assert!(read_tag(&s, "t") == files(src.path()), "a reader of the tag reads every file");
+}
+
+/// The snapshot objects of the store.
+fn snaps(p: &dyn SharedPacks) -> Vec<SnapName> {
+    let mut out = Vec::new();
+    p.snap_each(&mut |n| {
+        out.push(n);
+        Ok(())
+    })
+    .unwrap();
+    out.sort();
+    out
+}
+
+/// D-01, D-16: when the last commit that names a snapshot object goes, the
+/// object and the packs that nothing else needs are deleted by the normal
+/// steps. Another snapshot tag that shares some packs keeps them.
+#[test]
+fn a_deleted_snapshot_tag_frees_its_object_and_packs() {
+    let _dog = watchdog("a_deleted_snapshot_tag_frees_its_object_and_packs", LIMIT);
+    let src = tempfile::tempdir().unwrap();
+    make_tree(&src.path().join("shared"), 100);
+    make_tree(&src.path().join("only"), 100);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let s = store(m.clone(), &m, &clock);
+
+    // The shared part first, in packs of its own.
+    let w = Writer::open(&s).unwrap();
+    put_dir(&w, &src.path().join("shared")).unwrap();
+    w.flush().unwrap();
+    let root = put_dir(&w, src.path()).unwrap();
+    let t = w.publish_with_snapshot("t", root, DIR, b"", &BuildRefs).unwrap();
+    w.close().unwrap();
+    let w = Writer::open(&s).unwrap();
+    let root = put_dir(&w, &src.path().join("shared")).unwrap();
+    let u = w.publish_with_snapshot("u", root, DIR, b"", &BuildRefs).unwrap();
+    w.close().unwrap();
+    let (t_snap, u_snap) = (t.snap.unwrap(), u.snap.unwrap());
+    let only_t: Vec<PackName> = t.packs.iter().filter(|p| !u.packs.contains(p)).copied().collect();
+    assert!(!only_t.is_empty(), "the tag t has packs of its own");
+    assert!(u.packs.iter().all(|p| t.packs.contains(p)), "the tag u shares its packs with t");
+
+    let o = CollectOptions { grace: Duration::from_secs(30), ..CollectOptions::default() };
+    let done = round(&s, &clock, &o);
+    assert_eq!(snaps(&*m), { let mut both = vec![t_snap, u_snap]; both.sort(); both }, "both objects stay");
+    assert_eq!((done.snaps, done.packs), (0, 0), "{done:?}");
+
+    s.delete_tag("t").unwrap();
+    let mut all = Vec::new();
+    for _ in 0..3 {
+        all.push(round(&s, &clock, &o));
+    }
+    eprintln!("rounds: {all:?}");
+    assert_eq!(snaps(&*m), vec![u_snap], "the object of the deleted tag is gone");
+    assert_eq!(all.iter().map(|c| c.snaps).sum::<u64>(), 1, "one round deletes it");
+    assert_eq!(all.iter().map(|c| c.snap_bytes).sum::<u64>(), t_snap.len);
+    let there = listed(&*m);
+    for p in &only_t {
+        assert!(!there.contains(p), "the pack {p} that only t needs is gone");
+    }
+    for p in &u.packs {
+        assert!(there.contains(p), "the pack {p} of u stays");
+    }
+    let mut want = files(&src.path().join("shared"));
+    want.sort();
+    assert!(read_tag(&s, "u") == want, "a reader of u reads every file");
+}
+
+/// Stores a snapshot object with one node and this origin, that no commit
+/// names.
+fn put_object(s: &Store, origin: Origin, seed: u64) -> SnapName {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = SnapshotBuilder::new(dir.path(), s.hasher, SnapshotCfg::default(), origin).unwrap();
+    let bytes = noise(seed, 100);
+    b.add_node(object_id(&bytes), 1, &bytes).unwrap();
+    let spool = b.finish().unwrap();
+    let name = SnapName { key: PackKey(spool.key.0), len: spool.len };
+    s.packs.snap_write(name, &fs::File::open(spool.path()).unwrap()).unwrap();
+    name
+}
+
+/// D-16, D-08: an object that no commit names stays while its origin is of a
+/// live writer at its floor or above (the writer builds and publishes it
+/// now). When that writer ends, the object is condemned and deleted.
+#[test]
+fn an_object_of_a_live_writer_is_kept() {
+    let _dog = watchdog("an_object_of_a_live_writer_is_kept", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let s = store(m.clone(), &m, &clock);
+    let w = Writer::open(&s).unwrap();
+    // A number far above the floor of the writer: an object in flight.
+    let name = put_object(&s, Origin { writer: w.id(), num: 1 << 40 }, 1);
+    let o = CollectOptions { grace: Duration::from_secs(30), ..CollectOptions::default() };
+
+    // The writer renews on the clock while each round runs.
+    for _ in 0..2 {
+        let stop = AtomicBool::new(false);
+        let ended = AtomicBool::new(false);
+        let done = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    s.clock.sleep(Duration::from_secs(5));
+                    w.renew().unwrap();
+                }
+                ended.store(true, Ordering::SeqCst);
+            });
+            let done = round(&s, &clock, &o);
+            stop.store(true, Ordering::SeqCst);
+            clock.advance_until(STEP, ROUND, || ended.load(Ordering::SeqCst));
+            done
+        });
+        assert_eq!(done.snaps, 0, "{done:?}");
+        assert_eq!(snaps(&*m), vec![name], "the object of a live writer stays");
+    }
+    w.close().unwrap();
+    let done = round(&s, &clock, &o);
+    assert_eq!((done.snaps, done.snap_bytes), (1, name.len), "{done:?}");
+    assert!(snaps(&*m).is_empty(), "the object goes when its writer has ended");
+}
+
+/// D-16: an object under a valid key whose tail does not read has no known
+/// writer. It stays, and each round counts it.
+#[test]
+fn an_unreadable_snapshot_object_is_kept_and_counted() {
+    let _dog = watchdog("an_unreadable_snapshot_object_is_kept_and_counted", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let s = store(m.clone(), &m, &clock);
+    let bytes = noise(7, 4000);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad");
+    fs::write(&path, &bytes).unwrap();
+    let name = SnapName { key: PackKey(key_of(s.hasher, &bytes).0), len: bytes.len() as u64 };
+    s.packs.snap_write(name, &fs::File::open(&path).unwrap()).unwrap();
+
+    let o = CollectOptions { grace: Duration::from_secs(30), ..CollectOptions::default() };
+    for _ in 0..3 {
+        let done = round(&s, &clock, &o);
+        assert_eq!((done.snaps_damaged, done.snaps), (1, 0), "{done:?}");
+        assert_eq!(snaps(&*m), vec![name], "the object stays");
+    }
 }
