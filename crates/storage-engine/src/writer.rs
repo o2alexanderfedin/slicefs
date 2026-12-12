@@ -87,6 +87,9 @@ struct State {
 struct Open {
     data: Vec<u8>,
     entries: Vec<(ObjectId, Loc)>,
+    /// The place in `entries` of each id (of its last put), so that a get
+    /// does not look at each entry of the pack (#514).
+    at: HashMap<ObjectId, u32>,
 }
 
 /// The size class of an object: the kind of pack that it goes to (format 11,
@@ -128,6 +131,8 @@ struct Sealed {
     num: Option<u64>,
     data: Arc<Vec<u8>>,
     entries: Arc<Vec<(ObjectId, Loc)>>,
+    /// The place in `entries` of each id, as in [`Open`].
+    at: Arc<HashMap<ObjectId, u32>>,
     /// A thread uploads it now. When it is false, the last upload failed.
     busy: bool,
 }
@@ -144,7 +149,9 @@ struct Flight {
     /// the two open packs (small and ordinary) they are at most
     /// `2 + seals_in_flight` buffers. A new try
     /// of a pack writes a copy with a new origin (see `Writer::write_pack`):
-    /// one more buffer for each such try while it runs.
+    /// one more buffer for each such try while it runs. Each open pack and each
+    /// sealed pack also have their map of places (`at`), of at most
+    /// `pack_objects` ids each.
     spare: Vec<u8>,
 }
 
@@ -914,7 +921,7 @@ impl Writer {
         {
             let opens = lock(&self.open);
             for open in [&opens.small, &opens.ordinary] {
-                from_buffer(self.store.hasher, &open.data, &open.entries, ids, &mut out)?;
+                from_buffer(self.store.hasher, &open.data, &open.entries, &open.at, ids, &mut out)?;
             }
         }
         // The sealed packs: the object is in one of them or in the index,
@@ -924,11 +931,11 @@ impl Writer {
                 let fl = lock(&self.flight);
                 fl.packs
                     .iter()
-                    .map(|s| (s.data.clone(), s.entries.clone()))
+                    .map(|s| (s.data.clone(), s.entries.clone(), s.at.clone()))
                     .collect()
             };
-            for (data, entries) in sealed {
-                from_buffer(self.store.hasher, &data, &entries, ids, &mut out)?;
+            for (data, entries, at) in sealed {
+                from_buffer(self.store.hasher, &data, &entries, &at, ids, &mut out)?;
             }
         }
         let rest: Vec<usize> = (0..ids.len()).filter(|i| out[*i].is_none()).collect();
@@ -1031,7 +1038,8 @@ impl Writer {
                         raw,
                         kind,
                     };
-                    let job = self.seal(data, vec![(id, loc)], &mut fl);
+                    let at = HashMap::from([(id, 0)]);
+                    let job = self.seal(data, vec![(id, loc)], at, &mut fl);
                     self.state().fresh.insert(id);
                     drop(fl);
                     drop(opens);
@@ -1049,7 +1057,10 @@ impl Writer {
                 kind,
             };
             open.data.extend_from_slice(stored);
+            // `pack_objects` and the pack size keep the count far below u32::MAX.
+            let place = open.entries.len() as u32;
             open.entries.push((id, loc));
+            open.at.insert(id, place);
             self.state().fresh.insert(id);
             drop(opens);
             return job.map_or(Ok(()), |j| self.upload(j));
@@ -1061,13 +1072,20 @@ impl Writer {
     fn detach(&self, open: &mut Open, fl: &mut Flight) -> Job {
         let data = std::mem::replace(&mut open.data, std::mem::take(&mut fl.spare));
         let entries = std::mem::take(&mut open.entries);
-        self.seal(data, entries, fl)
+        let at = std::mem::take(&mut open.at);
+        self.seal(data, entries, at, fl)
     }
 
     /// Seals the bytes and the table of a pack, and adds it to the list of
     /// sealed packs. The caller holds the lock of `fl` and has checked that
     /// there is a free slot.
-    fn seal(&self, mut data: Vec<u8>, entries: Vec<(ObjectId, Loc)>, fl: &mut Flight) -> Job {
+    fn seal(
+        &self,
+        mut data: Vec<u8>,
+        entries: Vec<(ObjectId, Loc)>,
+        at: HashMap<ObjectId, u32>,
+        fl: &mut Flight,
+    ) -> Job {
         // The tail holds the number, so the number is taken now. It is in
         // `writing` from here to the end of the first try to write the pack.
         // That can only lower `State::floor` (the collector keeps more of
@@ -1092,6 +1110,7 @@ impl Writer {
             num: job.num,
             data: job.data.clone(),
             entries: job.entries.clone(),
+            at: Arc::new(at),
             busy: true,
         });
         job
@@ -1716,31 +1735,30 @@ fn new_index(store: &Store) -> Index {
 }
 
 /// Fills `out` with the objects of `ids` that the entries of a pack buffer have.
+/// `at` gives the place of an id in `entries`: the work is for each id, not
+/// for each entry of the pack (#514).
 fn from_buffer(
     hasher: &dyn ObjectHasher,
     data: &[u8],
     entries: &[(ObjectId, Loc)],
+    at: &HashMap<ObjectId, u32>,
     ids: &[ObjectId],
     out: &mut [Option<Vec<u8>>],
 ) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
-    let mut want: HashMap<&ObjectId, Vec<usize>> = HashMap::new();
     for (i, id) in ids.iter().enumerate() {
-        if out[i].is_none() {
-            want.entry(id).or_default().push(i);
+        if out[i].is_some() {
+            continue;
         }
-    }
-    for (id, l) in entries {
-        let Some(at) = want.get(id) else { continue };
+        let Some((_, l)) = at.get(id).and_then(|k| entries.get(*k as usize)) else {
+            continue;
+        };
         let from = l.off as usize;
         let stored = data.get(from..from + l.stored as usize);
         let found = stored.and_then(|s| pack::check(hasher, id, l, s));
-        let found = found.ok_or_else(|| corrupt(format_args!("object {}", id.to_hex())))?;
-        for i in at {
-            out[*i] = Some(found.clone());
-        }
+        out[i] = Some(found.ok_or_else(|| corrupt(format_args!("object {}", id.to_hex())))?);
     }
     Ok(())
 }
