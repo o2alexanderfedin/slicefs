@@ -67,6 +67,9 @@ pub const BLOCK: usize = 512;
 /// The end of an archive: two 512-byte zero blocks (rule 7).
 pub const END_BLOCKS: [u8; 2 * BLOCK] = [0; 2 * BLOCK];
 
+/// The name of a pax extended header (rule 2).
+const PAX_NAME: &[u8] = b"././@PaxHeader";
+
 /// The width of the `name` and `linkname` fields.
 const NAME_LEN: usize = 100;
 
@@ -166,10 +169,12 @@ pub enum TarError {
     /// A device number does not fit in 7 octal digits.
     #[error("device number {0} does not fit in 7 octal digits")]
     DeviceNumber(u32),
-    /// A value does not fit in its ustar field (version 1 of this writer has
-    /// no pax records yet).
-    #[error("the value {value} of {field} does not fit in the ustar header")]
+    /// A value does not fit in its field (a pax header larger than 8 GiB).
+    #[error("the value {value} of {field} does not fit in the tar header")]
     DoesNotFit { field: &'static str, value: i128 },
+    /// A pax record would hold a value that is not UTF-8.
+    #[error("the pax {0} value is not UTF-8")]
+    NonUtf8Pax(&'static str),
     /// A file has data of `size` bytes and no data source was given.
     #[error("no data for a file of {0} bytes")]
     MissingData(u64),
@@ -218,39 +223,94 @@ pub fn header_bytes(e: &TarEntry) -> Result<Vec<u8>, TarError> {
         }
     }
     let size = e.kind.size();
-    let does_not_fit = |field, value: i128| Err(TarError::DoesNotFit { field, value });
+
+    // Rule 1: a pax record for each value that does not fit; rule 10: the
+    // ustar field under it holds the first 100 bytes or octal zeros.
+    let mut records = Vec::new();
     if path.len() > NAME_LEN {
-        return does_not_fit("path", path.len() as i128);
+        pax_record(&mut records, "path", &path)?;
     }
     if target.len() > NAME_LEN {
-        return does_not_fit("linkpath", target.len() as i128);
+        pax_record(&mut records, "linkpath", target)?;
     }
-    if size > MAX11 {
-        return does_not_fit("size", i128::from(size));
-    }
-    if e.uid > MAX7 {
-        return does_not_fit("uid", i128::from(e.uid));
-    }
-    if e.gid > MAX7 {
-        return does_not_fit("gid", i128::from(e.gid));
-    }
-    let mtime = match u64::try_from(e.mtime) {
+    let size_field = fits_or_pax(&mut records, "size", size, MAX11)?;
+    let uid_field = fits_or_pax(&mut records, "uid", e.uid, MAX7)?;
+    let gid_field = fits_or_pax(&mut records, "gid", e.gid, MAX7)?;
+    let mtime_field = match u64::try_from(e.mtime) {
         Ok(t) if t <= MAX11 => t,
-        _ => return does_not_fit("mtime", i128::from(e.mtime)),
+        _ => {
+            pax_record(&mut records, "mtime", e.mtime.to_string().as_bytes())?;
+            0
+        }
     };
+
+    let mut out = Vec::with_capacity(2 * BLOCK + records.len() + padding(records.len() as u64));
+    if !records.is_empty() {
+        let pax = ustar_block(&Fields {
+            name: PAX_NAME,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            size: records.len() as u64,
+            mtime: 0,
+            typeflag: b'x',
+            linkname: b"",
+            devmajor: 0,
+            devminor: 0,
+        })?;
+        out.extend_from_slice(&pax);
+        out.extend_from_slice(&records);
+        out.extend_from_slice(&END_BLOCKS[..padding(records.len() as u64)]);
+    }
     let block = ustar_block(&Fields {
         name: &path,
         mode: u64::from(e.mode & 0o7777),
-        uid: e.uid,
-        gid: e.gid,
-        size,
-        mtime,
+        uid: uid_field,
+        gid: gid_field,
+        size: size_field,
+        mtime: mtime_field,
         typeflag: e.kind.typeflag(),
         linkname: target,
         devmajor: u64::from(major),
         devminor: u64::from(minor),
     })?;
-    Ok(block.to_vec())
+    out.extend_from_slice(&block);
+    Ok(out)
+}
+
+/// `value` when it is at most `max`; else a pax record of `key` and 0 for the
+/// ustar field (rules 1 and 10).
+fn fits_or_pax(records: &mut Vec<u8>, key: &'static str, value: u64, max: u64) -> Result<u64, TarError> {
+    if value <= max {
+        return Ok(value);
+    }
+    pax_record(records, key, value.to_string().as_bytes())?;
+    Ok(0)
+}
+
+/// Adds the pax record `"<len> <key>=<value>\n"` to `records` (rule 2).
+/// `<len>` is the length of the whole record, its own digits included.
+fn pax_record(records: &mut Vec<u8>, key: &'static str, value: &[u8]) -> Result<(), TarError> {
+    if std::str::from_utf8(value).is_err() {
+        return Err(TarError::NonUtf8Pax(key));
+    }
+    // " key=value\n" without the length digits.
+    let base = 1 + key.len() + 1 + value.len() + 1;
+    let mut len = base;
+    loop {
+        let next = base + len.to_string().len();
+        if next == len {
+            break;
+        }
+        len = next;
+    }
+    records.extend_from_slice(len.to_string().as_bytes());
+    records.push(b' ');
+    records.extend_from_slice(key.as_bytes());
+    records.push(b'=');
+    records.extend_from_slice(value);
+    records.push(b'\n');
+    Ok(())
 }
 
 /// The NUL bytes after data of `size` bytes, to the next 512-byte boundary.
