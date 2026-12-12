@@ -4,9 +4,13 @@
 
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use chunk_store::{Blake3_256, ChunkStore, ObjectHasher, Options};
+use metadata::rehash::{rehash_roots, Mode, RehashOptions, RootSet};
 use metadata::store::DictMetadataStore;
-use metadata::store_io::StoreIo;
+use metadata::store_io::{get_value, put_value, StoreIo};
+use storage::mem_shared::MemShared;
 use slicefs_traits::metadata::{InodeMeta, MetaError, MetadataStore};
 use tempfile::TempDir;
 
@@ -195,4 +199,59 @@ fn a_large_raw_directory_streams() {
         })
         .unwrap();
     assert_eq!(count, N + 2, "every name and the dot entries");
+}
+
+/// A store on `mem` that writes with `hasher` (`read_only`: no writes).
+fn mem_store(mem: &Arc<MemShared>, hasher: &'static dyn ObjectHasher, read_only: bool) -> Arc<ChunkStore> {
+    let opts = Options { hasher, read_only, ..metadata::refs::options() };
+    Arc::new(ChunkStore::on_mem(Arc::clone(mem), opts).unwrap())
+}
+
+fn mem_io(cs: &Arc<ChunkStore>) -> Arc<Mutex<StoreIo>> {
+    Arc::new(Mutex::new(StoreIo::new("/unused", Arc::clone(cs))))
+}
+
+/// The metadata rehash copies a BLAKE3-256 store with a raw directory name
+/// and a raw file name into a SHA-256 store: the copy lists the same name
+/// bytes, a lookup by the raw bytes finds each one, and the file reads
+/// back.
+#[test]
+fn rehash_keeps_raw_names() {
+    const CONTENT: &[u8] = b"the bytes of a file with a raw name";
+    let sha256 = chunk_store::hasher_by_name("sha256").unwrap();
+    let src = Arc::new(MemShared::new());
+    let (root, d, f) = {
+        let cs = mem_store(&src, &Blake3_256, false);
+        let m = DictMetadataStore::new(mem_io(&cs));
+        let d = m.create_directory_name(1, RAW_DIR, &dir_meta()).unwrap();
+        let f = file(&m);
+        m.link_name(d, RAW_FILE, f).unwrap();
+        m.set_manifest(f, &[put_value(&cs, CONTENT).unwrap()]).unwrap();
+        (m.commit().unwrap(), d, f)
+    };
+    let dst = Arc::new(MemShared::new());
+    let cs = mem_store(&dst, sha256, false);
+    let map = TempDir::new().unwrap();
+    let opts = RehashOptions {
+        target: sha256,
+        mode: Mode::Rewrite { map_dir: map.path().join("rehash-tmp") },
+        progress_every: Duration::from_secs(3600),
+        progress: None,
+        stop_after_values: None,
+        tree_salt: None,
+    };
+    let src_cs = mem_store(&src, &Blake3_256, true);
+    let (roots, _) = rehash_roots(&src_cs, &cs, &RootSet { roots: vec![root] }, opts).unwrap();
+    assert_ne!(roots.roots[0], root, "a root of the other hash");
+    let m = DictMetadataStore::load_from_root(mem_io(&cs), &roots.roots[0]).unwrap();
+    assert_eq!(entries(&m, 1), vec![(b".".to_vec(), 1), (b"..".to_vec(), 1), (RAW_DIR.to_vec(), d)]);
+    assert_eq!(entries(&m, d), vec![(b".".to_vec(), d), (b"..".to_vec(), 1), (RAW_FILE.to_vec(), f)]);
+    assert_eq!(m.lookup_name(1, RAW_DIR).unwrap(), d);
+    assert_eq!(m.lookup_name(d, RAW_FILE).unwrap(), f);
+    let mut back = Vec::new();
+    for k in m.get_manifest(f).unwrap() {
+        assert_eq!(k.tag(), sha256.tag(), "content of the new hash");
+        back.extend(get_value(&cs, &k).unwrap());
+    }
+    assert_eq!(back, CONTENT);
 }
