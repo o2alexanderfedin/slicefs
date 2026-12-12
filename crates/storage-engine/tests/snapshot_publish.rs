@@ -12,12 +12,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use storage::mem_shared::MemShared;
-use storage::{Listed, PackKey, PackName, SharedPacks, SnapName};
+use storage::{Listed, PackKey, PackName, SharedPacks, SnapName, Space};
 use storage_engine::build::{BuildRefs, DIR, get_dir, put_dir};
-use storage_engine::conformance::{TestRefs, move_pack, node};
+use storage_engine::conformance::model;
+use storage_engine::conformance::sim::{Fate, Host, Sim};
+use storage_engine::conformance::{Rng, TestRefs, blob, move_pack, node, put_tree, read_all, shape};
 use storage_engine::snap_make;
 use storage_engine::snapshot::{Origin, SnapshotCfg, SnapshotReader};
-use storage_engine::{Clock, CollectOptions, ManualClock, ObjectId, Reader, Store, Take, Tuning, Writer, WriterId, collect};
+use storage_engine::{Clock, CollectOptions, Collected, ManualClock, ObjectId, Reader, Store, Take, Tuning, Writer, WriterId, collect};
 
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -543,4 +545,109 @@ fn the_build_ram_does_not_grow_with_the_nodes() {
     let ratio = peaks[1] as f64 / peaks[0] as f64;
     eprintln!("build peak bytes: {} at 2,000 nodes, {} at 20,000 nodes, ratio {ratio:.3}", peaks[0], peaks[1]);
     assert!(ratio < 1.25, "the build RAM grew {ratio:.3} times");
+}
+
+/// A store of the simulator, with packs that hold many objects: the dead
+/// objects and the tree of a commit share a pack, so a round copies the live
+/// objects out of it and condemns it.
+fn sim_store(host: &Arc<Host>) -> Store {
+    let mut s = model::store(host);
+    s.t = Tuning {
+        pack_bytes: 1 << 20,
+        max_object: 64 << 10,
+        large_object_min: 64 << 10,
+        small_pack_bytes: 512 << 10,
+        parallel: 1,
+        expire: Duration::from_secs(60),
+        renew: Duration::from_secs(5),
+        poll: Duration::from_secs(1),
+        ..Tuning::default()
+    };
+    s
+}
+
+/// #531: a snapshot tag made from a held plain commit
+/// (`publish_from_with_snapshot`) names no pack that a collector round dooms.
+/// The round condemns a pack of the source while the build reads the tree.
+/// The writer answers the round from the beat of the build; then the round
+/// dooms what no lease saved, and deletes it, before the tag is there. The
+/// writer holds the packs of the source from the build to the tag swap, so
+/// the pack stays, and later rounds keep it whole.
+#[test]
+fn adopted_snapshot_tag_keeps_its_packs() {
+    let _dog = watchdog("adopted_snapshot_tag_keeps_its_packs", LIMIT);
+    const S: Duration = Duration::from_secs(1);
+    let go = Arc::new(AtomicBool::new(false));
+    let started = go.clone();
+    let (mut stalled, mut removed) = (false, false);
+    // Actor 0 publishes, actor 1 collects. The first read of the build stalls,
+    // so the round condemns meanwhile and waits for the writer. The delete of
+    // the doomed packs stalls until the build has read the tables, and the
+    // write of the snapshot object stalls until the round has deleted them.
+    let sim = Sim::new(1, move |c, _| match c.actor {
+        0 if started.load(Ordering::SeqCst) => match c.op {
+            "read" if !stalled => {
+                stalled = true;
+                Fate::Stall(45 * S)
+            }
+            "snap_write" => Fate::Stall(40 * S),
+            _ => Fate::Go,
+        },
+        1 if c.op == "delete" && !removed => {
+            removed = true;
+            Fate::Stall(30 * S)
+        }
+        _ => Fate::Go,
+    });
+    let s = sim_store(&sim.outside());
+    let w = Writer::open_branch(&s, "a", &mut |_, _| Ok(())).unwrap();
+    for n in 0..30 {
+        w.put(&blob(1000 + n)).unwrap();
+    }
+    let root = put_tree(&w, &shape(&mut Rng::new(15), 40), &mut || Ok(())).unwrap();
+    let source = w.commit(root, 2, b"source").unwrap();
+    w.close().unwrap();
+
+    let done = Arc::new(std::sync::Mutex::new(Collected::default()));
+    let got = done.clone();
+    sim.run(vec![
+        Box::new(move |h| {
+            let s = sim_store(&h);
+            let from = Reader::open_branch(&s, "a", true).unwrap();
+            let w = Writer::open_bare(&s).unwrap();
+            go.store(true, Ordering::SeqCst);
+            w.publish_from_with_snapshot("t", &from, root, 2, b"tag", &TestRefs).unwrap();
+            w.close().unwrap();
+            from.close().unwrap();
+        }),
+        Box::new(move |h| {
+            *got.lock().unwrap() = collect(&sim_store(&h), &TestRefs, &model::options()).unwrap();
+        }),
+    ]);
+    let round = *done.lock().unwrap();
+    assert!(round.copied > 0, "the round copied the live objects of a pack of the source: {round:?}");
+
+    let tag = s.tag("t").unwrap();
+    let name = tag.snap.expect("the tag has a snapshot object");
+    let object = open_snap(&*s.packs, &s, name);
+    let dict = dictionary(&object);
+    assert_eq!(tag.packs, dict, "the packs of the tag are the dictionary of the object");
+    let whole = |when: &str| {
+        for p in &dict {
+            assert!(storage_engine::read_table(&*s.packs, *p).is_ok(), "{when}: the pack {p} of the dictionary is gone");
+            let moved = s.values.get(Space::Moved, &p.key.to_string()).unwrap();
+            assert!(moved.is_none(), "{when}: the pack {p} of the dictionary has a moved/ record");
+        }
+    };
+    whole("after the round");
+    // The source goes; the tag alone keeps its packs over more rounds.
+    s.delete_branch("a").unwrap();
+    for n in 0..2 {
+        collect(&s, &TestRefs, &model::options()).unwrap();
+        s.clock.sleep(s.t.expire + s.t.poll);
+        whole(&format!("after round {}", n + 2));
+    }
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    assert!(read_all(&r).unwrap() > 0);
+    assert!(source.packs.iter().any(|p| dict.contains(p)), "the tag names a pack of the source");
 }
