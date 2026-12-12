@@ -1,15 +1,15 @@
 # Metadata maps
 
-The metadata of a store has five maps: `inode_data`, `dir_data`,
-`manifest_data`, `xattr_data` and `refcounts`
-(`crates/metadata/src/store.rs`). Each map is a prolly tree
+The metadata of a store has four maps: `inode_data`, `dir_data`,
+`manifest_data` and `xattr_data` (`crates/metadata/src/store.rs`). Store
+format 11 removed a fifth map of counts (#165). Each map is a prolly tree
 (`crates/prolly`), one tree per map (layout a). The key grammar, the value
 encodings and the node format are in
 [Metadata maps](store-format.md#metadata-maps). The tree protocol is the
 module doc of `crates/metadata/src/pmap.rs`. This page is a summary of how
 the store uses the trees.
 
-## The five trees
+## The four trees
 
 - `inode_data`: inode number -> the inode record, inline (56 or 72 bytes).
 - `dir_data`: directory inode number and name -> child inode number and
@@ -22,7 +22,6 @@ the store uses the trees.
 - `xattr_data`: inode number and xattr name -> tag 0 and the value bytes
   (inline), or tag 1 and the key of a spilled value. A spilled value is
   stored like file content (chunks and a manifest) and read by range.
-- `refcounts`: content key -> count.
 
 No map is held whole in RAM, and no operation loads one: mount reads the
 root record, one object per tree field and the root inode; counts come from
@@ -33,8 +32,8 @@ the root record or the counts in the internal tree entries.
 Each tree has a working root (the root and a generation) and an overlay of
 the pending edits (a value, or a delete), in shards by key. A read looks at
 the key's overlay shard first, then at the tree through the node cache. A
-write goes to the overlay only. A read-modify-write (a refcount change, an
-inode change, a name link) reads the tree with no lock held, then checks the
+write goes to the overlay only. A read-modify-write (an inode change, a
+name link) reads the tree with no lock held, then checks the
 overlay and the generation under the shard lock and retries on a change.
 
 When one tree has `TREE_FLUSH` (16,384) dirty entries, a flush on the hot
@@ -55,7 +54,7 @@ edits since the last flush or commit.
 3. Per tree, the dirty entries are taken (with new tickets) and the cut root
    is read. The inode allocator value is read after the takes.
 4. `finish_commit` applies each batch to its cut root (only the changed
-   nodes are written), puts the root record with the five new roots,
+   nodes are written), puts the root record with the four new roots,
    `next_ino` and the counts, and puts a commit object that names the root
    record (see "Commit object" in [store-format.md](store-format.md#commit-object)).
    When the root record is the tree of the head commit, it puts no new
@@ -123,14 +122,13 @@ kinds" in [store-format.md](store-format.md#object-kinds)):
 - A commit links to its root record. Its parents are weak links: the
   collector does not follow them, so the length of a history does not add
   to the cost.
-- The root record links to the five map roots, each with the kind of its
+- The root record links to the four map roots, each with the kind of its
   map.
 - An internal node of a map links to its children.
 - A leaf of `manifest_data` links to the root page of a manifest list, and a
   page links to the pages below it or, at level 0, to the SFM1 roots of the
   content. A leaf of `xattr_data` links to each spilled value.
-- The leaves of `inode_data`, `dir_data` and `refcounts` have no links. A
-  key in `refcounts` keeps nothing alive.
+- The leaves of `inode_data` and `dir_data` have no links.
 
 The front uses the same `SliceRefs` when it writes a node
 (`ChunkStore::put_kind`), so the writer of a node and the collector agree on
@@ -146,8 +144,7 @@ grow with the store (see [limits.md](limits.md)).
 the IDs of its children, so every node ID changes. Each old tree is read in
 key order with a cursor, the values that hold keys are translated (a
 manifest key, a spilled xattr value), and the entries go into a
-`prolly::Builder` with the store's boundary salt. The refcount rows get new
-content keys, so they are sorted by the new key first.
+`prolly::Builder` with the store's boundary salt.
 
 ## Known O(files) memory outside the maps
 
@@ -193,20 +190,22 @@ run gives the same answer, with one row that is not better, see below):
 The full report, with the method, the tables, the boundary rule and the
 crate survey: [Prolly trees for the metadata maps](../research/prolly-trees.md).
 
-What adoption would change: the root record, all five maps, the walk of the
-collector, rehash, refs and the format number (a store format change).
+What adoption would change: the root record, all five maps of that time,
+the walk of the collector, rehash, refs and the format number (a store
+format change).
 
 Owner questions (one-way doors; Q-2 and Q-3 are answered):
 
 - Q-1: adopt prolly maps, and in which milestone? Phase 24 recommended
   later. Answered by the v2.3 milestone: adoption is issue #215.
 - Q-2: one prolly map per metadata map, or one combined namespace map?
-  Answered in Phase 25: one prolly tree per map (five trees). See
+  Answered in Phase 25: one prolly tree per map (five trees then, four
+  since format 11). See
   `docs/design/store-format.md`, section "Metadata maps".
 - Q-3: do the boundary rule and its constants become part of the frozen
   store format? Answered in Phase 25: yes, with a fixed-point table in place
   of the float test and a version byte for the rule. Same section.
 
 The crate is `crates/prolly`. Its node format, rule and constants are part of
-store format 10 (unchanged since format 8). The store keeps all five maps in
+store format 11 (unchanged since format 8). The store keeps all four maps in
 its trees (issue #215).

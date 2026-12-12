@@ -7,28 +7,32 @@ change before a freeze, which is a later decision.
 
 The code of the header is `crates/slicefs/src/header.rs`.
 
-## Store format 10
+## Store format 11
 
-The store format of this build is 10 (`FORMAT_NUMBER`). Every object of
-the store is an object of the engine.
+The store format of this build is 11 (`FORMAT_NUMBER`). Every object of
+the store is an object of the engine. The names of the store are in "Store
+layout (format 11)" below.
 
 - A store in a directory has the folders of the engine (`STORE_DIRS` in
-  `crates/slicefs/src/backend/dir.rs`): `pack/`, `name/`, `lease/`, `gc/`,
-  `branch/`, `moved/` and `temp/`, and `local/` for the files of this
-  machine. The engine also makes one lock file `lock-<space>` for each
-  space in the store directory (`crates/storage/src/shared_dir.rs`).
+  `crates/slicefs/src/backend/dir.rs`): `pack/`, `snap/`, `name/`, `lease/`,
+  `gc/`, `branch/`, `moved/` and `temp/`, and `local/` for the files of this
+  machine. The engine also makes the lock files `lock-pack`, `lock-snap` and
+  one `lock-<space>` for each space of values in the store directory
+  (`crates/storage/src/shared_dir.rs`).
 - `local/` is the default journal folder (`--local-dir`): it holds the
   write log of each branch on this machine.
 - `ctl/` is the request spool of a mount (see "The request spool").
 - A store `s3://BUCKET/PREFIX` has no directory. Its journal folder, its
   `ctl/` folder and the file of its store lock are in the folder of the
   store in `--local-dir`.
-- The first line of the header is `slicefs-store 10 ...`. Every format 10
+- The first line of the header is `slicefs-store 11 ...`. Every format 11
   header has the incompat flags `refs` and `engine` (`ENGINE_FLAG`, release
   word `ENGINE_RELEASE`, now `v2.5`). A header with no `engine` flag, or
   with another class for it, is refused (M9).
 - A store of an older format is refused at every open, and nothing in it
-  changes. A header object with a format number below 10 gets M2. A
+  changes. A header object with a format number below 11 gets M2. Thus a
+  format 10 store gets M2 too: its header object has the first line
+  `slicefs-store 10 ...`. A
   directory with a `FORMAT` file (the header file of an older SliceFS) gets
   M21, with the number in the first line of that file. No migration tool
   exists.
@@ -45,17 +49,32 @@ the store is an object of the engine.
   zstd (3). A command that sets no level writes with level 3
   (`DEFAULT_ZSTD_LEVEL`). `--cache-size` is accepted and has no effect.
 
+### Changes from format 10
+
+| Change | Issue | Where on this page |
+|---|---|---|
+| The reference-count map is gone. The root record has four map roots and 164 bytes. | #165 | "Root record", "Layout" |
+| The old S3 keys `PREFIX/pack/<id>` and `PREFIX/root/<key>` are gone. | #419 | "Old names" |
+| The tail of a pack holds its origin (the writer id and a number) under the tail hash. | #281 | "Pack tail" |
+| The key of a pack is the store hash of all bytes of the pack. Packs are at `pack/<h2>/<hex>` on all backends. A record codes a pack as its key and its length. | #281, #419 | "Store layout (format 11)", "Records" |
+| Snapshot objects are at `snap/<h2>/<hex>`. `snap/` is in `STORE_DIRS`. | #281, #419 | "Snapshot object" |
+| A commit record has the field `snap`. A tag and the last commit of a `seed` have a snapshot object. | #281 | "Records", "Which commits get a snapshot object" |
+| The `gc/state` record has two lists of snapshot objects after `doomed`. | #281 | "Records" |
+
+A format 10 store does not open in this build (M2). No migration tool
+exists: [docs/user/upgrade.md](../user/upgrade.md) gives the steps to copy
+the files into a new store.
+
 ## Store layout (format 11)
 
-This section gives the names that format 11 will use in a store. This build
-does not write them yet: it writes the names of format 10 (see "Format 10
-names" below). The work of #419 changes the code to these names. This change
-is in the same format bump as the new pack key of #281.
-
-The directory backend and the S3 backend will use the same names under the
-store root for every shared part. Thus a plain copy of the files or objects
-moves a store from one backend to the other. #419 adds a test of this copy.
-The store root is the store directory, or `PREFIX/` of a store
+This section gives the names of a format 11 store. The directory backend,
+the memory backend and the S3 backend use the same names under the store
+root for every shared part (#419). Thus a plain copy of the files or objects
+moves a store from one backend to the other. The test
+`a_directory_store_moves_to_s3_and_back_by_copy`
+(`crates/storage-s3/tests/layout.rs`) does this copy, and the test
+`the_same_workload_gives_the_same_names` compares the names of the two
+backends. The store root is the store directory, or `PREFIX/` of a store
 `s3://BUCKET/PREFIX`.
 
 ### Shared names
@@ -64,7 +83,7 @@ The store root is the store directory, or `PREFIX/` of a store
 |---|---|
 | `pack/<h2>/<hex>` | All packs of the store: small packs, ordinary packs and one-entry packs (see "Object classes" below). |
 | `snap/<h2>/<hex>` | The snapshot metadata objects (#281). |
-| `name/`, `lease/`, `gc/`, `branch/`, `moved/` | The values. The names and the key text are the same as in format 10. A `moved/` key is the `<hex>` of a pack. |
+| `name/`, `lease/`, `gc/`, `branch/`, `moved/` | The values. The names and the key text are the same as in format 10. A `moved/` key is the `<hex>` of a pack (in format 10 it was `<writer>/<num>-<len>`). |
 | the tag `sys/format` in `name/` | The header, as in format 10. The header has no new key. |
 
 - `<hex>` is the lowercase hex of the 33-byte tagged id. It has 66
@@ -91,11 +110,20 @@ a copy of a store does not copy them.
 - Directory backend:
   - `temp/`: the temporary file of a value, one for each space
     (`temp/<space>`).
-  - The lock files `lock-pack` and `lock-<space>` in the store directory.
-  - In format 10, a pack file that is not complete has the suffix `.part`.
-    Such a file is not a pack of the store. A pack file with the suffix
-    `.new` is a complete pack before its last rename. It is a pack of the
-    store, not a per-medium part.
+  - The lock files `lock-pack`, `lock-snap` and `lock-<space>` in the store
+    directory.
+  - `temp/<hex>.part`: a pack that a writer writes now.
+    `temp/snap-<hex>.part`: a snapshot object that a writer writes now.
+    Such a file is not a pack or a snapshot object of the store. The writer
+    holds a lock on its part file. When the lock of a part is free, the
+    process of that part is dead. A later remove of packs or snapshot
+    objects removes such a part.
+  - A pack file `pack/<h2>/<hex>.new` is a complete pack before its last
+    rename. It is a pack of the store, not a per-medium part. A reader reads
+    it, but it gives no dedup hits (see
+    [storage-many-writers.md](storage-many-writers.md#a-local-directory)).
+    A snapshot object has no `.new` name: its move into `snap/<h2>/` is its
+    last rename.
   - `local/`: the default local folder. It holds `scratch` and the write log
     of each branch on this machine. The write log is the folder
     `<key>.journal/` with `journal`, `journal.new` and `journal.lock`, the
@@ -108,12 +136,12 @@ a copy of a store does not copy them.
     `scratch`, `ctl/`, and the same write log files as `local/` of a
     directory store.
 
-### Format 10 names
+### Old names
 
-Today the directory backend writes a pack as `pack/<writer>/<num>-<len>`.
-The S3 backend writes a pack as `PREFIX/packs/<writer>/<num>-<len>`. The
-only difference between the two forms is `pack` and `packs`. In format 10, a
-`moved/` key is the encoded text `<writer>/<num>-<len>`.
+In format 10, the directory backend wrote a pack as
+`pack/<writer>/<num>-<len>`, and the S3 backend wrote a pack as
+`PREFIX/packs/<writer>/<num>-<len>`. Format 11 replaces the two forms with
+`pack/<h2>/<hex>` on all backends.
 
 The storage crates had an old layer. No command of SliceFS used it. On S3,
 it wrote `PREFIX/pack/<id>` and `PREFIX/root/<key>`. In a directory, it
@@ -121,13 +149,11 @@ wrote `packs/`, `parts/` and `roots/`. On S3, its `pack/` prefix was the
 same as the prefix of the format 11 pack names. #419 removed the old layer.
 Thus no build writes these names now.
 
-Format 11 replaces the two pack forms with `pack/<h2>/<hex>`.
-
 ## Pack retention and the format 11 rules
 
 This section gives the rules of format 11 for packs, snapshot objects and
 the collector. The owner decided these rules on 2026-12-11 (#281). This
-build does not use them yet: it writes format 10.
+build writes format 11 and uses these rules.
 
 ### Owner decisions
 
@@ -151,8 +177,9 @@ The last line accepts these points:
   It is not in the key.
 - When a snapshot object has more than about 64,000 pages, its page index
   has two levels.
-- Format 11 removes the `REFCOUNTS` slot of the root record. It does not set
-  the slot to zero.
+- Format 11 removes the slot of the reference-count map from the root
+  record. It does not set the slot to zero. (See "Root record" below: 164
+  bytes, four map roots.)
 - A snapshot has one snapshot object, also at 1,000,000,000 files. The store
   keeps the node bytes of the snapshot two times (see "Snapshot object"
   below).
@@ -162,7 +189,10 @@ The last line accepts these points:
 ### Kept snapshots
 
 A kept snapshot is a snapshot object that a live commit names. A live commit
-is the commit of a tag, of a hold, or of a branch head.
+is the commit of a tag, of a branch head, of a hold, or of a tag that a lease
+publishes now (`Committing`). The collector finds them in step 4 and again
+in step 8 of its round (see
+[storage-many-writers.md](storage-many-writers.md#collect)).
 
 ### Retention
 
@@ -178,7 +208,16 @@ is the commit of a tag, of a hold, or of a branch head.
   collector can copy its live objects into a new pack and write a `moved/`
   record.
 - Thus the location table of a kept snapshot is always correct. A reader of
-  this snapshot never reads a `moved/` record.
+  this snapshot never reads a `moved/` record. This rule has one exception
+  now (#531). `publish_from_with_snapshot` makes a snapshot tag from the
+  packs of a held commit. When that commit is a plain commit (a commit with
+  no snapshot object), the collector does not keep its packs whole, and the
+  writer does not save them. A collector round can doom such a pack
+  between its condemn step and the swap of the tag. Then the new snapshot
+  object names a pack that is gone. The data is not lost: a reader finds it
+  through the `moved/` record, and the collector walks a snapshot commit when a pack of its
+  dictionary is not in its list. Until #531 is fixed, a reader of a
+  snapshot must follow `moved/` records for this case.
 - A pack never changes, and its key is the hash of its bytes. Thus another
   host can keep a copy of a pack and check it with no other record.
 - A later rule by live ratio (the part of the bytes of a pack that is live)
@@ -207,9 +246,9 @@ Options not taken:
 
 - The key of a pack is the hash of the store over all bytes of the pack. The
   key is a 33-byte tagged id (see `<hex>` above).
-- The tail of a pack holds the writer id (16 bytes) and a number (8 bytes).
-  Thus two writers that write the same objects make two different packs with
-  two different keys.
+- The tail of a pack holds the writer id (16 bytes) and a number (8 bytes)
+  (see "Pack tail" below). Thus two writers that write the same objects make
+  two different packs with two different keys.
 - After an unclear answer, the writer reads the key back. When it finds its
   own mark, its own request landed, and the write is complete. If not, it
   sends the same objects again with a new number. The new number gives new
@@ -225,25 +264,73 @@ Options not taken:
 - A large chunk is a pack with one entry: a one-entry pack. It has the same
   key rule and the same reader as all other packs.
 
+### Pack tail
+
+A pack has the stored objects, one after the other, then a table of them,
+then a tail of 56 bytes (`TAIL`). The code is
+`crates/storage-engine/src/pack.rs`. All integers are little endian.
+
+An object is stored as it is, or as one zstd frame when that is shorter. A
+table entry has 46 bytes (`ENTRY`):
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 33 | object id |
+| 33 | 4 | offset of the stored bytes in the pack, `u32` |
+| 37 | 4 | stored length, `u32` |
+| 41 | 4 | raw length (the bytes of the object), `u32` |
+| 45 | 1 | kind: 0 as it is, 1 one zstd frame |
+
+The tail, at the end of the pack:
+
+| Offset in the tail | Bytes | Field |
+| --- | --- | --- |
+| 0 | 8 | magic `slfspak2` |
+| 8 | 4 | count of table entries, `u32` |
+| 12 | 4 | data length: the bytes of the stored objects, `u32` |
+| 16 | 16 | tail hash: the first 16 bytes of BLAKE3 over the table and then the origin |
+| 32 | 16 | origin: writer id, `u128` |
+| 48 | 8 | origin: number, `u64` |
+
+- The pack length is the data length + 46 × count + 56. A reader refuses a
+  pack with another length, another magic, another tail hash, or an entry
+  that ends after the data (`Corrupt`).
+- The tail hash is BLAKE3 also in a SHA-256 store. A changed origin gives
+  another tail hash. The key of the pack (the store hash of all its bytes)
+  covers the tail too.
+- A reader of a table reads the last 64 KiB of the pack first, and a second
+  range only when the table is longer.
+- A writer fixes the number when it seals the pack. A retry gets a new
+  number: the writer puts the new origin and its tail hash into the same
+  data and table (`set_origin`), so the retry has new bytes and a new key.
+
 ### Object classes
 
 | Class | Objects | Where they go |
 |---|---|---|
-| small | objects below `small_object_max` (default: the minimum chunk of the profile, 4 KiB in the default 4/8/32 KiB profile) | small packs of about 8 MiB |
-| middle | the other objects below `large_object_min`, and the tree nodes of a branch commit | ordinary packs, as today (up to 32 MiB) |
-| large | chunks of at least `large_object_min` (default 1 MiB) | one one-entry pack for each chunk |
+| small | objects below `small_object_max` (default: the minimum chunk of the profile, 4 KiB in the default 4/8/32 KiB profile) | small packs of up to `small_pack_bytes` (default 8 MiB) |
+| middle | the other objects below `large_object_min`, and all tree nodes | ordinary packs of up to `pack_bytes` (default 32 MiB) |
+| large | objects of at least `large_object_min` (default 1 MiB) | one one-entry pack for each object |
 
-Tree nodes go into packs by object kind. They never go into one-entry packs.
-To change the costs later, change `small_object_max`, `large_object_min` or
-the profile. This needs no format change.
+The limits are fields of `Tuning` (`crates/storage-engine/src/store.rs`):
+`small_object_max`, `large_object_min`, `small_pack_bytes` and `pack_bytes`.
+The writer picks the class by the raw size of the object
+(`Writer::put_as` in `crates/storage-engine/src/writer.rs`). When
+`small_object_max` has its default value, the chunk store sets it to the
+minimum chunk of the profile, at most `large_object_min`
+(`crates/chunk-store/src/engine.rs`). A tree node goes into an ordinary pack
+at each size. It never goes into a small pack or a one-entry pack. A copy
+of the collector also goes into an ordinary pack. To change the costs later,
+change these values or the profile. This needs no format change.
 
 ### Which commits get a snapshot object
 
 Only these write a snapshot object: `seed`, a tag, and
 `slicefs root commit --snapshot` (this command makes a tag). A pin, a clone
 and a timed branch commit (each `--commit-interval`) do not write one. A
-branch commit writes only the nodes that it changed, into packs by object
-kind.
+branch commit writes only the nodes that it changed, into ordinary packs.
+The commit record of a commit with a snapshot object has the field `snap`
+(see "Records" below).
 
 ### Snapshot object
 
@@ -251,12 +338,12 @@ A snapshot object has these parts, in this order:
 
 | Part | What it holds |
 |---|---|
-| head | the magic, the format number, the tag byte of the hash, the page size, the counts |
+| head | the magic, the format number, the tag byte of the hash, the page size |
 | node pages | the tree nodes, sorted by node id, compressed page by page |
 | location pages | the location table, sorted by object id |
 | pack dictionary | the key and the length of each pack that the location table names |
-| page index | the first id, the offset and the length of each page; two levels above about 64,000 pages |
-| tail | the offsets of the indexes, their hash, the origin (writer id and number), the magic |
+| roots | for each part: its page index, or its top index when the part has two levels |
+| tail | the counts and the root of each part, the origin (writer id and number), the hash, the magic |
 
 - **Key.** The key is the hash of the store over all bytes of the object.
   The writer first writes the object to a scratch file and calculates the
@@ -264,9 +351,10 @@ A snapshot object has these parts, in this order:
   time.
 - **Location table.** The table lists each packed object that the snapshot
   reaches: small and large file chunks, and also the nodes. An entry has the
-  object id, the index of its pack in the pack dictionary, the offset and the
-  length (45 bytes). Thus the pack dictionary keeps the packs that hold the
-  nodes. A branch that starts at the tag can read and change its nodes.
+  object id, the index of its pack in the pack dictionary, the offset, the
+  two lengths and the kind (50 bytes). Thus the pack dictionary keeps the
+  packs that hold the nodes. A branch that starts at the tag can read and
+  change its nodes.
 - **Nodes stored two times.** The nodes of the snapshot are in packs. A copy
   of each node is also in the object.
 - **Authority.** For a reader of the snapshot, the location table tells where
@@ -275,11 +363,163 @@ A snapshot object has these parts, in this order:
   of the packs. This index stays the source of dedup (the reuse of an object
   that is already in the store) for that writer.
 - **Size.** At 1,000,000,000 files the nodes are about 150 to 200 GB (an
-  estimate). The location table adds 45 bytes for each entry. One object
-  stays below the S3 limit of 5 TiB for one object.
+  estimate, not measured), less after zstd. The location table adds 50 bytes
+  for each entry. With pages of 256 KiB, 200 GB is about 800,000 node pages:
+  a two-level index with a top index of about 200 entries. One object stays
+  below the S3 limit of 5 TiB for one object (`MAX_SNAP`).
 - **Open point.** A size limit for one object, with more than one object for
   each snapshot, is a later owner decision.
-- The byte table of the snapshot object comes with its code.
+
+#### Snapshot object bytes
+
+The code is `crates/storage-engine/src/snapshot.rs`. All integers are little
+endian. A short hash is the first 16 bytes of BLAKE3 (also in a SHA-256
+store).
+
+The head (64 bytes, `HEAD`):
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 8 | magic `slfssnap` |
+| 8 | 4 | format, `u32`: 11 (`snapshot::FORMAT`) |
+| 12 | 1 | tag byte of the store hash |
+| 13 | 3 | zero |
+| 16 | 4 | page size, `u32` |
+| 20 | 44 | zero |
+
+The entries of the three parts:
+
+| Part | Entry | Bytes |
+| --- | --- | --- |
+| node pages | node id 33, kind `u8` (the object kind of the node, see "Object kinds"), length `u32`, the bytes of the node | 38 + the node |
+| location pages | object id 33, pack index `u32`, offset `u32`, stored length `u32`, raw length `u32`, kind `u8` (the stored form, as in a pack table: 0 as it is, 1 one zstd frame) | 50 |
+| dictionary pages | pack key 33, pack length `u64`; the index of an entry is its place in the order of the keys | 41 |
+
+- A page holds only whole entries and at most the page size of raw bytes.
+  The page size is 256 KiB by default (`PAGE_BYTES`), at least 256 bytes
+  and at most 16 MiB. A page is stored as one zstd frame when that is
+  shorter, else as it is.
+- An index entry has 65 bytes (`INDEX_ENTRY`): the first id of the page 33,
+  offset `u64`, stored length `u32`, raw length `u32`, and the short hash of
+  the stored bytes 16. An index page holds `page size / 65` entries and is
+  never compressed.
+- A part with more pages than the top limit (`TOP_AFTER`, 64,000) has two
+  levels: its index pages come right after its pages, and its root is a top
+  index with one entry for each index page. A part with fewer pages has one
+  level: its root is the index of all its pages.
+- The roots of the three parts (nodes, locations, dictionary) come after the
+  last page, in this order, and end at the tail. They have at most 32 MiB in
+  all (`MAX_ROOTS`).
+
+The tail (164 bytes, `TAIL`):
+
+| Offset in the tail | Bytes | Field |
+| --- | --- | --- |
+| 0 | 33 | node part: entries `u64`, pages `u64`, root offset `u64`, root length `u64`, levels `u8` (1 or 2) |
+| 33 | 33 | location part, as above |
+| 66 | 33 | dictionary part, as above |
+| 99 | 16 | origin: writer id, `u128` |
+| 115 | 8 | origin: number, `u64` |
+| 123 | 4 | page size, `u32` |
+| 127 | 1 | tag byte of the store hash |
+| 128 | 4 | format, `u32`: 11 |
+| 132 | 8 | object length, `u64` |
+| 140 | 16 | short hash of the head, the roots and the tail up to this field |
+| 156 | 8 | magic `slfssnap` |
+
+- A reader reads the last 64 KiB first: the tail and the roots of a small
+  object, or all of it. Then it reads only the pages that a lookup needs.
+- The tail hash covers the head, the roots and the tail. A root entry has the
+  hash of the page or the index page that it points to, and an index entry
+  the hash of its page. Thus a changed byte in the head, an index or a page
+  gives `Corrupt`. A node is also checked against its id.
+- A reader checks each offset and length against the object length, the page
+  size and the index before a read or an allocation.
+
+### Records
+
+The values of the store (`name/`, `branch/`, `lease/`, `gc/`, `moved/`) are
+records of the engine. The code is `crates/storage-engine/src/record.rs`.
+All integers are little endian.
+
+- A record is a magic of 8 bytes, the fields, and a short hash of 16 bytes
+  (the first 16 bytes of BLAKE3 over the magic and the fields). A reader
+  refuses a record with another magic, another hash or bytes after the last
+  field.
+- A short number is 1 to 10 bytes: 7 bits in each byte, the low bits first.
+  A byte of 0x80 or more has a next byte.
+- A byte string is its length (`u64`) and its bytes.
+- A pack list is a short count, then for each pack its key (33 bytes) and its
+  length (a short number). The writer sorts the packs by key and writes each
+  pack one time. A list of snapshot objects has the same form.
+
+| Record | Magic | Fields |
+| --- | --- | --- |
+| tag (`name/<tag>`) | `slfstag1` | one commit |
+| branch (`branch/<branch>`) | `slfsbrn2` | last writer `u128`; a flag `u8` and a lease; a flag `u8` and the head commit; a short count and the marks of the last commits, `u128` each |
+| lease (`lease/<id>`) | `slfslse2` | one lease |
+| state of the collector (`gc/state`) | `slfsgc01` | see "Gc" below |
+| moved pack (`moved/<hex>`) | `slfsmov1` | a pack list: the packs that hold the objects of the deleted pack now |
+
+A tombstone of a tag or a branch is 24 bytes with no hash: `slfsdead` and
+a mark (`u128`). For a tag, it is the mark of the commit that was there. An empty lease value is a lease that
+ended.
+
+**Commit** (in a tag, a branch, and the holds and the `Committing` tag of a
+lease):
+
+| Field | Bytes |
+| --- | --- |
+| mark: random, no two commits have the same | 16 (`u128`) |
+| number: the count of the commits of a branch, from 1; 1 for a tag | 8 (`u64`) |
+| root: the id of the root object | 33 |
+| kind of the root | 1 |
+| note: bytes of the caller | byte string |
+| journal of the writer (0: no journal) | 16 (`u128`) |
+| position in the journal that the commit covers | 8 (`u64`) |
+| packs: the packs that hold all objects of the commit | pack list |
+| `snap` flag: 0 no snapshot object, 1 a snapshot object | 1 |
+| `snap`, only with the flag 1: the key and the length of the snapshot object | 33 and a short number |
+
+With a snapshot object, the packs of the commit are the packs of the
+dictionary of the snapshot object.
+
+**Lease:**
+
+| Field | Bytes |
+| --- | --- |
+| writer id | 16 (`u128`) |
+| seq: each swap raises it | 8 (`u64`) |
+| reader: 1 for a reader | 1 |
+| saw: the last round of the collector that the owner saw | 8 (`u64`) |
+| floor: the first own pack number that can have unpublished data | 8 (`u64`) |
+| saved: the condemned packs that must stay | pack list |
+| holds: a short count, then each commit | short number and commits |
+| `Committing` flag `u8`; with 1: the tag key (byte string) and its commit | 1 and more |
+| branch flag `u8`; with 1: the branch key (byte string) | 1 and more |
+| proof of liveness: 0 none, 1 `kernel_file` and `kernel`, 2 also `machine`; each digest 32 bytes | 1 and 0, 64 or 96 |
+
+**Gc** (the record `gc/state`):
+
+| Field | Bytes |
+| --- | --- |
+| owner: the collector that runs, or 0 | 16 (`u128`) |
+| seq: each swap raises it | 8 (`u64`) |
+| round | 8 (`u64`) |
+| condemned packs | pack list |
+| doomed packs | pack list |
+| condemned snapshot objects | list of snapshot objects |
+| doomed snapshot objects | list of snapshot objects |
+| tombstones: a short count, then each tombstone | see below |
+
+A tombstone of the collector has: the space (`u8`, 0 a tag, 1 a branch), the
+key (byte string), the version (byte string), a short count and the writers
+that lived when a collector first saw it (`u128` each), the collector
+process that counts the time (`u128`), and the time when it first saw it, in
+milliseconds on its own clock (`u64`).
+
+The two lists of snapshot objects are new in format 11. A `gc/state` of a
+format 10 store does not parse in this build.
 
 ## Header object
 
@@ -346,7 +586,7 @@ The header of a new store (`seed --branch host-a`; the node ID is a sample
 value):
 
 ```
-slicefs-store 10 (engine store: header with feature flags, commits and refs)
+slicefs-store 11 (engine store: hash-keyed packs, snapshot objects, commits and refs)
 node 000102030405060708090a0b0c0d0e0f
 incompat refs v2.5
 incompat engine v2.5
@@ -358,7 +598,7 @@ The header of a new store with the chunk profile 16/64/256 KiB
 `CHUNK_PROFILE_RELEASE`):
 
 ```
-slicefs-store 10 (engine store: header with feature flags, commits and refs)
+slicefs-store 11 (engine store: hash-keyed packs, snapshot objects, commits and refs)
 node 000102030405060708090a0b0c0d0e0f
 incompat refs v2.5
 incompat engine v2.5
@@ -371,7 +611,7 @@ The header of a new store with the hash SHA-256 (`seed --hash sha256`; the
 release word is the value of `HASH_SHA256_RELEASE`):
 
 ```
-slicefs-store 10 (engine store: header with feature flags, commits and refs)
+slicefs-store 11 (engine store: hash-keyed packs, snapshot objects, commits and refs)
 node 000102030405060708090a0b0c0d0e0f
 incompat refs v2.5
 incompat engine v2.5
@@ -383,7 +623,7 @@ The header of a new store with a boundary salt (`seed --boundary-salt` with
 a sample value; the release word is the value of `BOUNDARY_SALT_RELEASE`):
 
 ```
-slicefs-store 10 (engine store: header with feature flags, commits and refs)
+slicefs-store 11 (engine store: hash-keyed packs, snapshot objects, commits and refs)
 node 000102030405060708090a0b0c0d0e0f
 incompat refs v2.5
 incompat engine v2.5
@@ -402,7 +642,7 @@ A header with one unknown flag of each class (three `--format-line`
 options; the names and the release `r-test` are samples):
 
 ```
-slicefs-store 10 (engine store: header with feature flags, commits and refs)
+slicefs-store 11 (engine store: hash-keyed packs, snapshot objects, commits and refs)
 node 000102030405060708090a0b0c0d0e0f
 incompat refs v2.5
 incompat engine v2.5
@@ -420,7 +660,7 @@ Lines are split into words at each space.
 |------|------|-------|
 | First line | `slicefs-store <number> [free text]` | `<number>` is decimal digits. The free text is optional and SliceFS does not read it. |
 | Flag line | `<class> <name> <release>` | Exactly three words. `<class>` is `compat`, `ro_compat` or `incompat`. |
-| Node line | `node <id>` | The random ID of the store. Exactly two words. `<id>` is exactly 32 digits of `0-9` and `a-f` (lowercase) and stands for 16 bytes. At most one node line. It always comes with the incompat flag `refs`, and the flag always comes with the line. A format 10 header has the line. Any other line that starts with the word `node` is an error (M9). |
+| Node line | `node <id>` | The random ID of the store. Exactly two words. `<id>` is exactly 32 digits of `0-9` and `a-f` (lowercase) and stands for 16 bytes. At most one node line. It always comes with the incompat flag `refs`, and the flag always comes with the line. A format 11 header has the line. Any other line that starts with the word `node` is an error (M9). |
 | Hash line | `hash <name>` | Exactly two words. At most one hash line. No hash line means `blake3-256`. |
 | Chunks line | `chunks <min> <avg> <max>` | The FastCDC chunk profile of the store. Exactly four words. The sizes are in bytes, as decimal digits. They are powers of two with min < avg < max, max at most 16 MiB (16777216), and at least the FastCDC minimums (min 64 B, avg 256 B, max 1 KiB). FastCDC must cut a run of zeros at max. At most one chunks line. It always comes with the ro_compat flag `chunk-profile`, and the flag always comes with the line. No chunks line means 4/8/32 KiB. |
 | Boundary-salt line | `boundary-salt <salt>` | The key of the boundary hash of the metadata trees. Exactly two words. `<salt>` is exactly 64 digits of `0-9` and `a-f` (lowercase) and stands for 32 bytes. At most one salt line. It always comes with the ro_compat flag `boundary-salt`, and the flag always comes with the line. No salt line means no salt. Any other line that starts with the word `boundary-salt` is an error (M9). |
@@ -441,8 +681,8 @@ Lines are split into words at each space.
 Parse order:
 
 1. Read the number of the first line. If the first line does not have the
-   form `slicefs-store <number>`, stop (M4). If the number is below 10,
-   stop (M2). If it is above 10, stop (M3). A store of another number can
+   form `slicefs-store <number>`, stop (M4). If the number is below 11,
+   stop (M2). If it is above 11, stop (M3). A store of another number can
    have another header layout, so SliceFS reads no more lines.
 2. Read all other lines in their order. A bad flag line, a flag name that
    occurs two times, two hash lines, and a bad or second node, rehash-of,
@@ -495,7 +735,7 @@ the messages name the first of them in the header.
 
 ## Flag list
 
-Store format 10 has five flags: `KNOWN_FLAGS` is `chunk-profile`,
+Store format 11 has five flags: `KNOWN_FLAGS` is `chunk-profile`,
 `hash-sha256`, `boundary-salt`, `refs` and `engine`.
 
 | Name | Class | Release | What it means |
@@ -504,7 +744,7 @@ Store format 10 has five flags: `KNOWN_FLAGS` is `chunk-profile`,
 | hash-sha256 | incompat | `HASH_SHA256_RELEASE` | The store has objects with SHA-256 IDs (tag 0x12). A build that does not know the flag cannot verify these objects, so it must not open the store. SliceFS writes the flag in the first header of a store with the hash `sha256`: the store of `seed --hash sha256` and the copy of `rehash --to sha256`. |
 | boundary-salt | ro_compat | `BOUNDARY_SALT_RELEASE` | The store has a boundary salt, in its `boundary-salt` line. A build that does not know the flag can read the metadata trees, because a reader follows the node keys and does not cut. It must not write them: it would cut them with another rule (no salt). |
 | refs | incompat | `REFS_RELEASE` | The store has refs (branches, tags and pins) and commit objects that carry the node ID of the store, in its `node` line. A build that does not know refs would not see them, and its collector would free what they keep alive, so it must not open the store. Every new header has the flag. |
-| engine | incompat | `ENGINE_RELEASE` | The store keeps its objects in the engine spaces (`pack/`, `name/`, `branch/` and the others), not in the pack files of older formats. A build that does not know the flag must not open the store. Every format 10 header has the flag. |
+| engine | incompat | `ENGINE_RELEASE` | The store keeps its objects in the engine spaces (`pack/`, `name/`, `branch/` and the others), not in the pack files of older formats. A build that does not know the flag must not open the store. Every format 11 header has the flag. |
 
 The release words are constants in `header.rs`. `CHUNK_PROFILE_RELEASE` and
 `HASH_SHA256_RELEASE` are `v2.3`, `BOUNDARY_SALT_RELEASE` is `v2.4`, and
@@ -694,8 +934,8 @@ M10 and M12 name `{store}/FORMAT`: that is the header object.
 | Id | When | Text |
 |----|------|------|
 | M1 | The store has a tag or a branch, but no header. | `{store} has data but no store header (the tag sys/format is missing). This SliceFS does not open a store with no header.` |
-| M2 | The format number of the header is below 10. | `{store}: store format {n} is not supported: this SliceFS reads format {known}, and no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md).` |
-| M3 | The format number is above 10. | `{store} was made by a newer SliceFS (store format {n}). This SliceFS reads store format {known} only.` |
+| M2 | The format number of the header is below 11 (also a format 10 store). | `{store}: store format {n} is not supported: this SliceFS reads format {known}, and no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md).` |
+| M3 | The format number is above 11. | `{store} was made by a newer SliceFS (store format {n}). This SliceFS reads store format {known} only.` |
 | M4 | The first line does not have the form slicefs-store and a number. Also the first line of a `FORMAT` file with no number. | `{store}: unknown store format {line:?}` |
 | M5 | An unknown incompat flag, for any command. | `{store} uses the feature {name}, which needs SliceFS {release} or later. This SliceFS cannot open it.` |
 | M6 | An unknown ro_compat flag: the mount is read-only (printed on stdout). | `Mounting read-only: {store} uses the feature {name}, which needs SliceFS {release} or later to write.` |
@@ -707,7 +947,7 @@ M10 and M12 name `{store}/FORMAT`: that is the header object.
 | M12 | The header object is not UTF-8 text. | `{store}/FORMAT is not UTF-8 text; it is not a SliceFS store header.` |
 | M16 | `seed` or `mount` with `--chunk-profile` that differs from the profile of the store (also a read-only mount). Nothing in the store changes. | `{store} has the chunk profile {have}; --chunk-profile {want} is another profile. The chunk profile of a store is fixed when the store is made.` |
 | M18 | `seed` with `--boundary-salt` on a store that exists and has another salt (also a store with no salt, and always for `random`). Nothing in the store changes. | `{store} has {have}; --boundary-salt {want} is another salt. The boundary salt of a store is fixed when the store is made.` |
-| M19 | A mount of a store whose root record fields are not prolly trees (a store of a development build with flat maps). Nothing in the store changes. | `{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 10 only, and no migration tool exists. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
+| M19 | A mount of a store whose root record fields are not prolly trees (a store of a development build with flat maps). Nothing in the store changes. | `{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 11 only, and no migration tool exists. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
 | M20 | `seed` into a store that has a header and a branch, and a create of a header when the tag is there. Nothing in the store changes. | `{store}: the store exists: sys/format is there. A store is made one time: use a new directory.` |
 | M21 | A directory with a `FORMAT` file whose first line has a number. | `{store}: store format {n} in a FORMAT file is not supported: this SliceFS keeps the format in the store engine; no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md).` |
 | M22 | `--hash` with another hash than the store has (`seed`, `mount`). | `{store} has the hash {have}; --hash {want} is another hash. The hash of a store is fixed when the store is made: copy the store with` `slicefs rehash --to {want}`. |
@@ -725,7 +965,7 @@ The values in the texts:
 - `{name}` and `{release}`: the words of the flag line. `{name}` in M30: the
   name of the hash.
 - `{n}` in M2, M3 and M21: the format number of the store. `{known}` in M2
-  and M3: 10, the format number of this SliceFS. `{n}` in M7: the number of
+  and M3: 11, the format number of this SliceFS (`FORMAT_NUMBER`). `{n}` in M7: the number of
   requests in the write log.
 - `{have}` in M16: the profile of the store; `{want}`: the profile of the
   option. Each is printed as `<min>/<avg>/<max> KiB`, or in bytes with `B`
@@ -759,8 +999,8 @@ The values in the texts:
   - `node line with no refs flag`
   - `refs flag with no node line`
   - `the feature refs must be incompat`
-  - `a format 10 header needs a node line` (line 1)
-  - `a format 10 header needs the engine flag` (line 1)
+  - `a format 11 header needs a node line` (line 1)
+  - `a format 11 header needs the engine flag` (line 1)
   - `the feature engine must be incompat`
   - `hash sha256 with no hash-sha256 flag`
   - `the feature hash-sha256 must be incompat`
@@ -785,7 +1025,7 @@ Texts of other files:
 
 ```
 Mounted          : no
-Store format     : 10
+Store format     : 11
 Chunk profile    : 4/8/32 KiB
 Feature flags    : incompat refs (needs SliceFS v2.5; known here)
                    incompat engine (needs SliceFS v2.5; known here)
@@ -800,7 +1040,7 @@ Access           : read-write
 - `Chunk profile`: the FastCDC min/avg/max of the store, from the `chunks`
   line, or 4/8/32 KiB when there is no chunks line (also for an empty store
   with no header).
-- `Feature flags`: `none` (a store that has no flag; every format 10 store
+- `Feature flags`: `none` (a store that has no flag; every format 11 store
   has `refs` and `engine`), or one line for each flag in the form
   `<class> <name> (needs SliceFS <release>; known here)` or
   `... unknown here)`. The order is compat, then ro_compat, then incompat.
@@ -812,7 +1052,7 @@ With `--json`, the same data is in five fields:
 
 ```
   "mounted": false,
-  "format": 10,
+  "format": 11,
   "flags": {
     "compat": [],
     "ro_compat": [],
@@ -864,9 +1104,13 @@ is `crates/prolly`. The numbers of the choices below come from runs of
 
 ### Layout
 
-The layout is **a: five maps, five prolly trees.** The maps are
-`inode_data`, `dir_data`, `manifest_data`, `xattr_data` and `refcounts`.
-Each map key of the root record points to the root of its own tree.
+The layout is **a: one prolly tree for each map.** Format 11 has four maps:
+`inode_data`, `dir_data`, `manifest_data` and `xattr_data`. Each map key of
+the root record points to the root of its own tree. Before format 11, the
+store had a fifth map, `refcounts` (a count for each content key). Format 11 removed it
+(#165): no code reads or writes a count. The text below about layouts b and
+c and the scale table are the record of the choice of Phase 25, when the
+store had five maps.
 
 Key grammar and value encodings (`||` joins bytes; the code is
 `crates/metadata/src/inode.rs`, `dirent.rs`, `xattr.rs` and `store.rs`):
@@ -877,7 +1121,6 @@ Key grammar and value encodings (`||` joins bytes; the code is
 | `dir_data` | `ino` of the directory, 8 bytes, big endian, `\|\|` the entry name bytes | child `ino` (8 bytes, little endian) `\|\|` type (1 byte, see below) |
 | `manifest_data` | `ino`, 8 bytes, big endian | the 33-byte `ObjectKey` of the root page of the manifest list of the file (see "Object kinds") |
 | `xattr_data` | `ino`, 8 bytes, big endian, `\|\|` the xattr name bytes | tag (1 byte) `\|\|` the inline value or the 33-byte `ObjectKey` of a spilled value (see below) |
-| `refcounts` | the 33-byte content key | count, `u64`, 8 bytes, little endian |
 
 All keys of one map compare as bytes, so the entries of one directory (or
 the xattrs of one inode) are one key range: `ino BE .. (ino + 1) BE`.
@@ -933,18 +1176,19 @@ value is a tag byte, then:
 The tag depends only on the name and value lengths, so equal xattrs give
 equal trees. listxattr is a range scan of the inode prefix, in name byte
 order. A spilled value is metadata: the collector reaches it through the
-xattr tree, and it has no `refcounts` row.
+xattr tree.
 
 The choice came from three layouts, tested on the same edit scripts:
 
-- **a:** five trees, as above.
+- **a:** one tree for each map (then five trees).
 - **b:** one namespace tree, keys `0x01 || ino || kind` (kind 0 inode, 1 dir,
   2 manifest, 3 xattr) and `0x02 || content key` for refcounts.
 - **c:** the same namespace tree, but the refcounts in their own tree.
 
 Directory entries are stored by name (issue #215): one entry per name, in
 place of one list object per directory. The longest key is 263 bytes, below
-`MAX_KEY` (1,024). Refcounts are a prolly map like the others.
+`MAX_KEY` (1,024). In Phase 25, the refcounts were a prolly map like the
+others.
 
 The rules were fixed before the run, and the run did not change them. Rows:
 one real source (two versions of a public source tree), and synthetic
@@ -967,14 +1211,16 @@ the rule decided. The refcount signal comes from the synthetic rows only (2
 refcount keys per file). The CPU columns are noisy: the host had a high load
 during the run. They only guard; the node and byte counts decided.
 
-Effect on the collector: one walk per tree, five walks in all. Each tree has
+Effect on the collector: one walk per tree, four walks in all (five
+before format 11). Each tree has
 one value type, so there is no dispatch on a kind byte. Memory stays one
 path of nodes per tree.
 
 ### Root record
 
-The root record has 197 bytes (little endian, fixed width). It is one object
-of kind `K_ROOT`; the tree field of a commit object names it.
+The root record has 164 bytes (little endian, fixed width). It is one object
+of kind `K_ROOT`; the tree field of a commit object names it. The offsets are
+`root_rec` in `crates/metadata/src/store.rs`.
 
 | Offset | Bytes | Field |
 | --- | --- | --- |
@@ -984,17 +1230,19 @@ of kind `K_ROOT`; the tree field of a commit object names it.
 | 49 | 33 | `DIR_DATA` |
 | 82 | 33 | `MANIFEST_DATA` |
 | 115 | 33 | `XATTR_DATA` |
-| 148 | 33 | `REFCOUNTS` |
-| 181 | 8 | `LOGICAL_BYTES` |
-| 189 | 8 | `INODE_COUNT` |
+| 148 | 8 | `LOGICAL_BYTES` |
+| 156 | 8 | `INODE_COUNT` |
 
-Each of the five 33-byte fields is the `ObjectId` of the root node of its
+Each of the four 33-byte fields is the `ObjectId` of the root node of its
 prolly tree. The empty tree is the empty leaf, so every field always has a
-root. (The record of layout b would be 65 bytes, and of layout c 98 bytes.)
+root. (Before format 11, with five maps, the record of layout a had 197
+bytes. The Phase 25 study gives 65 bytes for layout b and 98 bytes for
+layout c.)
 
-At load, the root object of each of the five fields must start with the
-node magic `SPT1` (one read per field). A record of another size, or a field
-that is not a tree root, is refused. A mount of a store whose fields are not
+At load, the root object of each of the four fields must start with the
+node magic `SPT1` (one read per field). A record of another size (also the
+197-byte record of format 10), or a field that is not a tree root, is
+refused. A mount of a store whose fields are not
 tree roots (a development build wrote flat maps) is refused with M19, and
 nothing in the store changes. There is no read path for flat maps.
 
@@ -1155,7 +1403,8 @@ are `ceil(entries / e)`, and each level above is `ceil(previous / f)` until
 one node is left. The nodes are the sum of the levels, and the depth is the
 number of levels. No tree of 100,000,000 or 1,000,000,000 entries was built.
 
-Result for layout a at L 8,192 and `NODE_MAX` 16,384:
+Result for layout a at L 8,192 and `NODE_MAX` 16,384 (measured in Phase 25,
+with the five maps of that time):
 
 | Map | Entries | Depth | Levels, leaves to root | Nodes |
 | --- | --- | --- | --- | --- |
@@ -1172,12 +1421,16 @@ per file). The table was measured with an earlier key grammar (one
 entry per name, inline inode records) the node counts differ. They were not
 measured again. At the base config the same method gives 47,291,816 nodes.
 
+Format 11 has no `refcounts` map. The sum of the four rows that stay is
+12,488,589 nodes. This sum comes from the same measurement; no new run was
+made. The choice of L and `NODE_MAX` used the total with `refcounts`.
+
 One change at 10,000,000 files touches 52 nodes (median of 10 commits, nodes
 read and written; base config: 63).
 
 ### The maps in this build
 
-This build keeps the five maps in the prolly trees of this section
+This build keeps the four maps in the prolly trees of this section
 (`crates/prolly`, used through `crates/metadata/src/pmap.rs`) in the commit,
 read, GC and rehash paths. The edits of each map that are not in the tree
 yet are in an overlay in RAM until a flush or a commit applies them to the
@@ -1202,9 +1455,9 @@ The test `the_kind_numbers_are_fixed` fails when one of them changes.
 | 0 | a chunk of file data | none |
 | 1 | an SFM1 node of a file (`chunk_store::file`) | level 0: chunks (0); higher levels: SFM1 nodes (1) |
 | 2 | a commit object | the root record (3); the parents are weak links and are not followed |
-| 3 | the root record | the five map roots: inode (7), dir (8), manifest (4), xattr (6), refcount (5) |
+| 3 | the root record | the four map roots: inode (7), dir (8), manifest (4), xattr (6) |
 | 4 | a prolly node of `manifest_data` | internal: children (4); leaf: the value of each entry, the root page of a manifest list (9) |
-| 5 | a prolly node of `refcounts` | internal: children (5); leaf: none |
+| 5 | retired: a prolly node of the reference-count map, removed in format 11 (#165); the number is not used again | an object of this kind is damaged data |
 | 6 | a prolly node of `xattr_data` | internal: children (6); leaf: each spilled value (1) |
 | 7 | a prolly node of `inode_data` | internal: children (7); leaf: none |
 | 8 | a prolly node of `dir_data` | internal: children (8); leaf: none |
@@ -1296,7 +1549,9 @@ object. The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
   (`RULE_VERSION`), and the note of a ref has its own version
   (`NOTE_VERSION`). They are part of the store format. Thus a change of one
   of them needs a flag or a new format number, by this policy.
-- Store format 10 puts every object into the engine spaces and the header
-  into the tag `sys/format`. Every format 10 header has the incompat flag
-  `engine`.
+- Store format 10 put every object into the engine spaces and the header
+  into the tag `sys/format`. Store format 11 keeps this. It adds the pack
+  key, the one layout of all backends, the snapshot objects and the root
+  record of four maps (see "Changes from format 10"). Every format 11
+  header has the incompat flag `engine`.
 - The format is not frozen yet.
