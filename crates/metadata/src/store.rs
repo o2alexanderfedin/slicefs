@@ -21,9 +21,6 @@
 //!   (`try_lock`) across its node reads and puts. `apply_lock` has `Rank::Apply`,
 //!   below `Rank::Store`, so the engine front (`assert_none_at_least(Rank::Store)`)
 //!   can run under it; no front call runs under a `Rank::Store` lock.
-//!   A refcount change (read-modify-write) holds one `refcounts` overlay
-//!   shard only for its check and edit (`MapTree::modify`); its tree read
-//!   runs with no lock held.
 //!   An inode change (`modify_inode`, `delete_inode`) is a
 //!   read-modify-write of the `inodes` tree: one overlay shard only for its
 //!   check and edit, the tree read with no lock held. `create_inode_at`
@@ -278,11 +275,6 @@ pub struct DictMetadataStore {
     /// (`TREE_FLUSH`; tests lower it with `test_set_tree_flush`).
     tree_flush: AtomicUsize,
     put_error: sync::Mutex<Option<std::io::Error>>,
-    /// The first refcount change that a tree read error dropped (never
-    /// cleared): every later commit of this store fails before its install,
-    /// so no root holds the wrong count. A reload replays the write log on
-    /// the last good root, which applies the change again.
-    refcount_error: sync::Mutex<Option<String>>,
     /// Inode-number allocator.
     inode_alloc: sync::Mutex<InodeAlloc>,
     /// The inodes: a prolly tree (key: the ino, 8 bytes big endian; value:
@@ -447,7 +439,6 @@ impl DictMetadataStore {
             unsynced_puts: AtomicU64::new(0),
             tree_flush: AtomicUsize::new(TREE_FLUSH),
             put_error: lk(put_error),
-            refcount_error: lk(None),
             inode_alloc: lk(InodeAlloc::new()).timed(Site::InodeAlloc),
             inodes,
             dirs,
@@ -486,99 +477,6 @@ impl DictMetadataStore {
     /// Those methods acquire the same lock internally; double-locking will deadlock.
     pub fn io(&self) -> &Arc<Mutex<StoreIo>> {
         &self.io
-    }
-
-    /// Increment the reference count for `digest` by 1.
-    ///
-    /// Creates the entry (starting at 1) if it does not yet exist.
-    ///
-    /// Saturates at `u64::MAX`: the count stays there. The collector does not
-    /// read refcounts, so the block is still removed when no file or ref
-    /// reaches it. A tracing warning is emitted when a block reaches saturation.
-    pub fn increment_refcount(&self, digest: &ObjectKey) {
-        self.changes.fetch_add(1, Ordering::Relaxed);
-        // A saturated count does not change.
-        if self.change_refcount(digest, |c| (c != u64::MAX).then(|| c + 1)) == Some(u64::MAX) {
-            tracing::warn!(
-                "refcount saturated for block — the count stays at its highest value"
-            );
-        }
-    }
-
-    /// Decrement the reference count for `digest` by 1.
-    ///
-    /// Removes the entry entirely when the count reaches 0.
-    /// Does nothing if `digest` is not tracked (no edit is written).
-    ///
-    /// If the current count is `u64::MAX` (saturated), this is a no-op: the
-    /// count stays saturated (the collector does not read it).
-    pub fn decrement_refcount(&self, digest: &ObjectKey) {
-        self.changes.fetch_add(1, Ordering::Relaxed);
-        self.change_refcount(digest, |c| (c != u64::MAX && c != 0).then(|| c - 1));
-    }
-
-    /// The read-modify-write of a count (the `pmap` protocol): `step` gets
-    /// the count of `digest` (0: no entry) and gives the new count, or
-    /// `None` to change nothing. A count of 0 is deleted. Gives the new
-    /// count if it changed. A tree read error is logged and the count does
-    /// not change; the error is kept in `refcount_error`, so no later
-    /// commit of this store succeeds.
-    fn change_refcount(&self, digest: &ObjectKey, step: impl Fn(u64) -> Option<u64>) -> Option<u64> {
-        let mut tree = None;
-        loop {
-            let done = self.refcounts.modify(*digest, tree.take(), |cur| match step(cur.unwrap_or(0)) {
-                Some(0) => (Some(None), Some(0)),
-                Some(n) => (Some(Some(n)), Some(n)),
-                None => (None, None),
-            });
-            if let Some(changed) = done {
-                if changed.is_some() {
-                    self.flush_trees();
-                }
-                return changed;
-            }
-            // Not in the overlay: read the tree with no lock held, then
-            // check again (a flush or commit between them retries).
-            match self.refcounts.read_with_generation(&self.trees, digest) {
-                Ok(t) => tree = Some(t),
-                Err(e) => {
-                    tracing::warn!("refcount of {digest:?}: {e}");
-                    let mut k = self.refcount_error.lock();
-                    if k.is_none() {
-                        *k = Some(format!("refcount of {digest:?}: {e}"));
-                    }
-                    return None;
-                }
-            }
-        }
-    }
-
-    /// Return the current reference count for `digest`, or `0` if not
-    /// tracked (or if the tree read fails: the error is logged).
-    pub fn get_refcount(&self, digest: &ObjectKey) -> u64 {
-        match self.refcounts.read(&self.trees, digest) {
-            Ok(c) => c.unwrap_or(0),
-            Err(e) => {
-                tracing::warn!("refcount of {digest:?}: {e}");
-                0
-            }
-        }
-    }
-
-    /// Return the number of blocks whose reference count has saturated at `u64::MAX`.
-    ///
-    /// The collector does not read refcounts: it removes a block when no file
-    /// or ref reaches it, also when its count is saturated. A non-zero count is
-    /// shown as a warning in `slicefs scrub`.
-    ///
-    /// A scrub-time scan: one cursor over the whole refcount tree plus the
-    /// pending edits (`MapTree::for_each_value`), O(map) time and bounded
-    /// memory. Exact when no refcount changes meanwhile (a flush or a
-    /// commit during the scan does not change the result).
-    pub fn saturated_refcount_count(&self) -> Result<usize, MetaError> {
-        let mut n = 0;
-        self.refcounts.for_each_value(&self.trees, |c| n += usize::from(c == u64::MAX))?;
-        Ok(n)
     }
 
     /// Return the current logical byte total — the sum of all inode `size` fields.
@@ -1276,11 +1174,6 @@ impl DictMetadataStore {
 
     fn finish_inner(&self, p: &mut PreparedCommit<'_>) -> Result<CommitOutcome, MetaError> {
         let finish_started = std::time::Instant::now();
-        // A dropped refcount change: the trees lack it, so no root may be
-        // installed (the edits of `p` are dirty again).
-        if let Some(e) = self.refcount_error.lock().clone() {
-            return Err(MetaError::Corrupted(format!("commit: a refcount change was lost ({e}); reload the store")));
-        }
         let cs = Arc::clone(&self.cs);
         let mut w = NodeWriter::new(Arc::clone(&cs));
 
@@ -1523,8 +1416,7 @@ impl DictMetadataStore {
     /// The manifest digest of `ino`, if it has one: the overlay, else a
     /// read of the manifest tree (often a cached node). Callers may hold
     /// namespace stripes across it. A read error is logged and gives
-    /// `None` (a release that is lost so only leaks a refcount; GC is
-    /// mark-based).
+    /// `None` (GC is mark-based: it finds liveness by a walk of the trees).
     pub fn manifest_digest(&self, ino: InodeId) -> Option<ObjectKey> {
         match self.manifest.read(&self.trees, &ino) {
             Ok(d) => d,
@@ -1861,7 +1753,7 @@ impl MetadataStore for DictMetadataStore {
 }
 
 /// The metadata values that the root record `root` refers to, each a file
-/// value: the spilled xattr values (metadata, with no refcount). The root
+/// value: the spilled xattr values (metadata). The root
 /// record, the nodes of the map trees and the pages of the manifest lists are
 /// single objects and are not here (see [`tree_nodes`]); nor are file content
 /// keys (see [`content_keys`]).
@@ -2228,7 +2120,6 @@ impl DictMetadataStore {
             unsynced_puts: AtomicU64::new(0),
             tree_flush: AtomicUsize::new(TREE_FLUSH),
             put_error: lk(None),
-            refcount_error: lk(None),
             inode_alloc: lk(inode_alloc).timed(Site::InodeAlloc),
             inodes,
             dirs,
@@ -3383,117 +3274,6 @@ mod tests {
         assert_eq!(read_back, content.as_slice());
     }
 
-    // ── Saturating refcount tests (FIX-01) ────────────────────────────────────
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_refcount_saturates() {
-        let (_dir, store) = make_store();
-        let digest: ObjectKey = ObjectKey::example(0xDE);
-
-        // Manually set refcount to u64::MAX - 1
-        store.refcounts.write(digest, Some(u64::MAX - 1));
-
-        // One more increment brings it to u64::MAX
-        store.increment_refcount(&digest);
-        assert_eq!(store.get_refcount(&digest), u64::MAX,
-            "refcount should be u64::MAX after increment from MAX-1");
-
-        // Another increment must stay at u64::MAX (not wrap to 0)
-        store.increment_refcount(&digest);
-        assert_eq!(store.get_refcount(&digest), u64::MAX,
-            "refcount at u64::MAX must not wrap on increment");
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_refcount_decrement_saturated() {
-        let (_dir, store) = make_store();
-        let digest: ObjectKey = ObjectKey::example(0xAB);
-
-        // Set refcount to u64::MAX directly
-        store.refcounts.write(digest, Some(u64::MAX));
-
-        // Decrement must be a no-op for saturated blocks
-        store.decrement_refcount(&digest);
-        assert_eq!(store.get_refcount(&digest), u64::MAX,
-            "decrement on saturated (u64::MAX) refcount must be a no-op — the count stays saturated");
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_saturated_refcount_count() {
-        let (_dir, store) = make_store();
-        let d1: ObjectKey = ObjectKey::example(0x01);
-        let d2: ObjectKey = ObjectKey::example(0x02);
-        let d3: ObjectKey = ObjectKey::example(0x03);
-        let d4: ObjectKey = ObjectKey::example(0x04);
-        let d5: ObjectKey = ObjectKey::example(0x05);
-
-        store.refcounts.write(d1, Some(u64::MAX)); // saturated
-        store.refcounts.write(d2, Some(u64::MAX)); // saturated
-        store.refcounts.write(d3, Some(5));        // normal
-        store.refcounts.write(d4, Some(2));        // normal
-        store.refcounts.write(d5, Some(1));        // normal
-
-        assert_eq!(store.saturated_refcount_count().unwrap(), 2,
-            "should count exactly 2 saturated refcounts");
-        // The same from the tree after a commit, and with pending edits on
-        // top: d1 is hidden by a delete, d2 by a normal count, d3 saturates
-        // in the overlay only.
-        store.commit().unwrap();
-        assert_eq!(store.refcounts.dirty(), 0);
-        assert_eq!(store.saturated_refcount_count().unwrap(), 2, "from the tree");
-        store.refcounts.write(d1, None);
-        store.refcounts.write(d2, Some(7));
-        store.refcounts.write(d3, Some(u64::MAX));
-        assert_eq!(store.saturated_refcount_count().unwrap(), 1, "pending edits hide tree entries");
-        let d6 = ObjectKey::example(0x06);
-        store.refcounts.write(d6, Some(u64::MAX));
-        assert_eq!(store.saturated_refcount_count().unwrap(), 2);
-    }
-
-    /// A refcount change reads the tree once and writes one edit; a
-    /// decrement of an absent key, or of a saturated one, writes none; a
-    /// count of 0 is deleted from the tree.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn refcount_changes_follow_the_tree() {
-        let (_dir, store) = make_store();
-        store.test_set_tree_flush(usize::MAX);
-        let (a, b) = (ObjectKey::example(0x10), ObjectKey::example(0x11));
-        store.decrement_refcount(&a);
-        assert_eq!(store.refcounts.dirty(), 0, "no edit for an absent key");
-        store.increment_refcount(&a);
-        store.increment_refcount(&a);
-        store.increment_refcount(&b);
-        store.commit().unwrap();
-        assert_eq!(store.refcounts.dirty(), 0);
-        let rec = store.io().lock().unwrap().get_object(&store.current_root().unwrap()).unwrap();
-        let tree = crate::store_io::to_id(&parse_key(&rec[root_rec::REFCOUNTS..root_rec::REFCOUNTS + KEY_BYTES]));
-        let cs = Arc::clone(&store.cs);
-        assert_eq!(prolly::get(&cs, &tree, &a.0).unwrap(), Some(2u64.to_le_bytes().to_vec()), "8 bytes LE");
-        // From the tree: one edit each.
-        store.decrement_refcount(&a);
-        store.decrement_refcount(&b);
-        assert_eq!(store.refcounts.dirty(), 2);
-        assert_eq!((store.get_refcount(&a), store.get_refcount(&b)), (1, 0));
-        // A tombstone counts as 0: a decrement changes nothing.
-        store.decrement_refcount(&b);
-        assert_eq!(store.get_refcount(&b), 0);
-        store.commit().unwrap();
-        let rec = store.io().lock().unwrap().get_object(&store.current_root().unwrap()).unwrap();
-        let tree = crate::store_io::to_id(&parse_key(&rec[root_rec::REFCOUNTS..root_rec::REFCOUNTS + KEY_BYTES]));
-        assert_eq!(prolly::count(&prolly::Ctx::uncached(&cs), &tree).unwrap(), 1, "the count of 0 is deleted");
-        // Saturated in the tree: a decrement writes nothing.
-        store.refcounts.write(b, Some(u64::MAX));
-        store.commit().unwrap();
-        store.decrement_refcount(&b);
-        store.increment_refcount(&b);
-        assert_eq!(store.refcounts.dirty(), 0);
-        assert_eq!(store.get_refcount(&b), u64::MAX);
-    }
-
     // ── inode_count AtomicU64 tests (FIX-02 store layer) ─────────────────────
 
     #[test]
@@ -3983,34 +3763,6 @@ mod tests {
         assert_eq!(reloaded.get_manifest(f).unwrap(), vec![ObjectKey::example(2)]);
     }
 
-    // Review 26 A-WR-02: a refcount change that a tree read error dropped
-    // is never saved as a wrong count: no later commit of this store
-    // succeeds (a reload replays the write log on the last good root).
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
-    fn a_dropped_refcount_change_is_never_committed() {
-        let mem = Arc::new(storage::mem_shared::MemShared::new());
-        let (io, store) = mem_store(&mem);
-        let k = ObjectKey::example(5);
-        store.increment_refcount(&k);
-        let root = store.commit().unwrap();
-        // A new store from the root, with an empty node cache.
-        let cs = Arc::clone(lock_stats::lock(&io, Site::Io).store());
-        let io = Arc::new(Mutex::new(StoreIo::new("mem", cs)));
-        let store = DictMetadataStore::load_from_root(Arc::clone(&io), &root).unwrap();
-        mem.fail_reads(true);
-        store.increment_refcount(&k);
-        mem.fail_reads(false);
-        assert!(mem.fired(storage::mem_shared::Switch::FailReads) > 0, "the failed pack read was the cause");
-        for i in 0..3 {
-            if let Ok(r) = store.commit() {
-                let saved = DictMetadataStore::load_from_root(Arc::clone(&io), &r).unwrap().get_refcount(&k);
-                panic!("commit {i} after the dropped change saved the count {saved}");
-            }
-        }
-        assert_eq!(store.get_refcount(&k), 1, "the dropped change is not in the store");
-    }
-
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
     fn test_inode_count_after_reload() {
@@ -4048,9 +3800,6 @@ mod tests {
             if i % 5 == 0 {
                 // A spilled value: a file value of the xattr tree.
                 store.set_xattr(ino, "user.big", &vec![i as u8; 3000]).unwrap();
-            }
-            for p in &parts {
-                store.increment_refcount(p);
             }
         }
         let root = store.commit().unwrap();
@@ -4099,21 +3848,16 @@ mod tests {
         assert_eq!(all, tree_nodes(&mut io, &root).unwrap());
         assert_eq!(all[0], root, "the root record first");
         assert_eq!(all[1], at(root_rec::MANIFEST_DATA), "then the manifest tree root");
-        // The refcount tree root is a tree node, not a file value.
-        let refcounts = at(root_rec::REFCOUNTS);
-        assert!(prolly::count(&prolly::Ctx::uncached(&cs), &crate::store_io::to_id(&refcounts)).unwrap() > 100);
-        assert!(trees.contains(&refcounts), "the refcount tree is in the tree nodes");
-        assert!(!nodes.contains(&refcounts), "and not a file value");
-        // The xattr tree root too, after the refcount tree nodes.
+        // The xattr tree root is a tree node, after the manifest tree nodes.
         let xattrs = at(root_rec::XATTR_DATA);
         let xi = trees.iter().position(|k| *k == xattrs).expect("the xattr tree is in the tree nodes");
-        assert!(trees.iter().position(|k| *k == refcounts).unwrap() < xi, "manifest, refcounts, then xattrs");
+        assert!(trees.iter().position(|k| *k == at(root_rec::MANIFEST_DATA)).unwrap() < xi, "manifest, then xattrs");
         assert!(!nodes.contains(&xattrs));
         // Then the inode tree: its nodes are tree nodes, its records inline.
         let inodes = at(root_rec::INODE_DATA);
         assert_eq!(prolly::count(&prolly::Ctx::uncached(&cs), &crate::store_io::to_id(&inodes)).unwrap(), 41);
         let ii = trees.iter().position(|k| *k == inodes).expect("the inode tree is in the tree nodes");
-        assert!(xi < ii, "manifest, refcounts, xattrs, then inodes");
+        assert!(xi < ii, "manifest, xattrs, then inodes");
         assert!(!nodes.contains(&inodes), "and not a file value");
         // The directory tree last (`.`, `..` and 40 names of the root).
         let dirs = at(root_rec::DIR_DATA);
@@ -4254,10 +3998,6 @@ mod tests {
             store.link(1, "new", new).unwrap();
             crate::testkit::set_raw_manifest(&store, new, &[mkey(new, 1)]).unwrap();
             store.modify_inode(files[7], |m| m.size = 77).unwrap();
-            let (rc_a, rc_b) = (mkey(1, 9), mkey(2, 9));
-            store.increment_refcount(&rc_a);
-            store.increment_refcount(&rc_a);
-            store.increment_refcount(&rc_b);
             // An inline and a spilled xattr.
             store.set_xattr(files[3], "user.small", b"inline").unwrap();
             store.set_xattr(files[4], "user.big", &vec![9u8; 3000]).unwrap();
@@ -4266,7 +4006,6 @@ mod tests {
             assert!(store.commit().is_err(), "{fault:?}");
             assert!(store.has_uncommitted_changes(), "{fault:?}");
             assert!(store.manifest.dirty() > 0, "{fault:?}: the manifest overlay is dirty again");
-            assert!(store.refcounts.dirty() > 0, "{fault:?}: the refcount overlay is dirty again");
             assert!(store.xattrs.dirty() > 0, "{fault:?}: the xattr overlay is dirty again");
             assert!(store.inodes.dirty() > 0, "{fault:?}: the inode overlay is dirty again");
             assert!(store.dirs.dirty() > 0, "{fault:?}: the directory overlay is dirty again");
@@ -4289,7 +4028,6 @@ mod tests {
             assert_eq!(re.lookup(1, "new").unwrap(), new, "{fault:?}");
             assert_eq!(re.get_manifest(new).unwrap(), vec![mkey(new, 1)], "{fault:?}");
             assert_eq!(re.get_inode(files[7]).unwrap().size, 77, "{fault:?}");
-            assert_eq!((re.get_refcount(&rc_a), re.get_refcount(&rc_b)), (2, 1), "{fault:?}");
             assert_eq!(re.get_xattr(files[3], "user.small").unwrap(), b"inline", "{fault:?}");
             assert_eq!(re.get_xattr(files[4], "user.big").unwrap(), vec![9u8; 3000], "{fault:?}");
         }
@@ -4314,10 +4052,6 @@ mod tests {
             let new = store.create_inode(&new_file_meta()).unwrap();
             store.link(1, "new", new).unwrap();
             store.modify_inode(files[7], |m| m.size = 77).unwrap();
-            let (rc_a, rc_b) = (mkey(1, 9), mkey(2, 9));
-            store.increment_refcount(&rc_a);
-            store.increment_refcount(&rc_a);
-            store.increment_refcount(&rc_b);
             store.set_xattr(files[3], "user.small", b"inline").unwrap();
             store.set_xattr(files[4], "user.big", &vec![9u8; 3000]).unwrap();
 
@@ -4326,7 +4060,6 @@ mod tests {
             assert!(store.has_uncommitted_changes(), "{fault:?}: no root was logged");
             assert!(!store.prepared.load(Ordering::Relaxed), "{fault:?}");
             assert_eq!(store.manifest.dirty(), 0, "{fault:?}: the edits are in the tree");
-            assert_eq!(store.refcounts.dirty(), 0, "{fault:?}: the counts are in the tree");
             assert_eq!(store.xattrs.dirty(), 0, "{fault:?}: the xattrs are in the tree");
             assert_eq!(store.inodes.dirty(), 0, "{fault:?}: the inodes are in the tree");
             assert_eq!(store.dirs.dirty(), 0, "{fault:?}: the entries are in the tree");
@@ -4344,7 +4077,6 @@ mod tests {
             assert!(re.get_manifest(files[11]).is_err(), "{fault:?}");
             assert_eq!(re.lookup(1, "new").unwrap(), new, "{fault:?}");
             assert_eq!(re.get_inode(files[7]).unwrap().size, 77, "{fault:?}");
-            assert_eq!((re.get_refcount(&rc_a), re.get_refcount(&rc_b)), (2, 1), "{fault:?}");
             assert_eq!(re.get_xattr(files[3], "user.small").unwrap(), b"inline", "{fault:?}");
             assert_eq!(re.get_xattr(files[4], "user.big").unwrap(), vec![9u8; 3000], "{fault:?}");
         }

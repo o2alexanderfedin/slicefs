@@ -777,13 +777,12 @@ mod tests {
         RootSet { roots: vec![root] }
     }
 
-    /// A file `name` in `parent` with `bytes` as its content and a refcount.
+    /// A file `name` in `parent` with `bytes` as its content.
     fn add_file(m: &DictMetadataStore, cs: &ChunkStore, parent: u64, name: &str, bytes: &[u8]) -> (u64, ObjectKey) {
         let ino = m.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100644)).unwrap();
         m.link(parent, name, ino).unwrap();
         let key = put_value(cs, bytes).unwrap();
         m.set_manifest(ino, &[key]).unwrap();
-        m.increment_refcount(&key);
         let mut meta = m.get_inode(ino).unwrap();
         meta.size = bytes.len() as u64;
         m.update_inode(&meta).unwrap();
@@ -809,10 +808,9 @@ mod tests {
         m.commit().unwrap()
     }
 
-    type Node = (InodeMeta, Vec<(String, Vec<u8>)>, String, u64);
+    type Node = (InodeMeta, Vec<(String, Vec<u8>)>, String);
 
-    /// Each path with its inode, xattrs, a digest of its bytes and the
-    /// refcount of its content.
+    /// Each path with its inode, xattrs and a digest of its bytes.
     fn tree(m: &DictMetadataStore, cs: &ChunkStore) -> BTreeMap<String, Node> {
         let mut out = BTreeMap::new();
         let mut todo = vec![(String::new(), m.root_ino())];
@@ -828,23 +826,22 @@ mod tests {
                 })
                 .collect();
             xattrs.sort();
-            let (digest, count) = if meta.mode & 0o170_000 == 0o040_000 {
+            let digest = if meta.mode & 0o170_000 == 0o040_000 {
                 for e in m.list_directory(ino).unwrap() {
                     if e.name != "." && e.name != ".." {
                         todo.push((format!("{path}/{}", e.name), e.ino));
                     }
                 }
-                (String::new(), 0)
+                String::new()
             } else {
                 let keys = m.get_manifest(ino).unwrap();
                 let mut all = Vec::new();
                 for k in &keys {
                     all.extend(get_value(cs, k).unwrap());
                 }
-                let d: String = Blake3_256.digest(&all).iter().map(|b| format!("{b:02x}")).collect();
-                (d, keys.first().map_or(0, |k| m.get_refcount(k)))
+                Blake3_256.digest(&all).iter().map(|b| format!("{b:02x}")).collect()
             };
-            out.insert(path, (meta, xattrs, digest, count));
+            out.insert(path, (meta, xattrs, digest));
         }
         out
     }
@@ -994,25 +991,6 @@ mod tests {
             assert_eq!(keys[0].tag(), KEYED.tag());
             assert_eq!(get_value(&c.cs, &keys[0]).unwrap(), format!("{i}").into_bytes());
         }
-    }
-
-    #[test]
-    fn a_stale_refcount_is_dropped_and_counted() {
-        let mem = Arc::new(MemShared::new());
-        let stale = ObjectKey::new(0x1e, [9; 32]);
-        let root = {
-            let cs = open(&mem, BLAKE3);
-            let m = DictMetadataStore::new(io(&cs));
-            add_file(&m, &cs, m.root_ino(), "f", b"data");
-            m.increment_refcount(&stale);
-            m.commit().unwrap()
-        };
-        let c = copy_of(&mem, one(root), KEYED);
-        assert_eq!(c.stats.stale_refcounts, 1);
-        let m = load(&c.cs, &c.roots.roots[0]);
-        assert_eq!(m.get_refcount(&stale), 0);
-        let k = m.get_manifest(m.lookup(m.root_ino(), "f").unwrap()).unwrap()[0];
-        assert_eq!(m.get_refcount(&k), 1);
     }
 
     /// A root R1 of a store and a root R2 with one more file. The same bytes each call.
