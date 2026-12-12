@@ -352,7 +352,7 @@ pub fn first_differences(a: &BTreeMap<String, String>, b: &BTreeMap<String, Stri
         .collect()
 }
 
-/// The pack files of the store at `store` (`pack/<writer>/<number>-<length>`):
+/// The pack files of the store at `store` (`pack/<h2>/<hex>`):
 /// each path below `pack/` and its size, sorted. A command that writes no
 /// object makes and changes no pack file, so a test compares this before and
 /// after it (the engine front has no object count of a store that is only

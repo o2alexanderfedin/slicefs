@@ -63,7 +63,8 @@
 //!    The other refs follow the switch: each is made under its engine name,
 //!    from a held reader of the commit of the switch (a branch by a fork at
 //!    the new commit, a tag or a pin by a publish), so it takes the packs of
-//!    the copy and no object is written. A name that is there with the new
+//!    the copy. A branch or a pin writes no object; a tag writes one new
+//!    snapshot object under the hash of the copy (D-06). A name that is there with the new
 //!    commit and the same note counts as done; a name with another commit or
 //!    note stops the run (the directory is not a copy of this source). A
 //!    crash leaves some of the refs; the copy is not done.

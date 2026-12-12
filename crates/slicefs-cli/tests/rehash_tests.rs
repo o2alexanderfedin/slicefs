@@ -64,7 +64,7 @@ fn is_done(dst: &Path) -> bool {
 }
 
 /// The first line of the header, the node line and the `refs` flag of the
-/// store `store` (what `FORMAT` starts with in a format 10 store).
+/// store `store` (what `FORMAT` starts with in a format 11 store).
 fn head(store: &Path) -> String {
     format!(
         "{FORMAT}node {}\nincompat {} {}\nincompat {} {}\n",
