@@ -397,11 +397,10 @@ fn a_map_hit_keeps_its_pack() {
     r.close().unwrap();
 }
 
-/// A7 for a lean writer: the tag of S1 is deleted and a whole round deleted
-/// its packs before the lean writer opens, so `gc/state` names them no more.
-/// The map can still name the pack of F (from S1, or from no object when the
-/// collector also deleted S1). The read of the table at the first hit finds
-/// the pack gone: no hit, F is stored again, and the new tag reads F.
+/// A7 for a lean writer: the pack of F is gone before the lean writer opens,
+/// and `gc/state` does not name it (as after a whole round). The map still
+/// names that pack. The read of the table at the first hit finds the pack
+/// gone: no hit, F is stored again, and the new tag reads F.
 #[test]
 fn a_map_entry_of_a_gone_pack_gives_no_hit() {
     let _dog = watchdog("a_map_entry_of_a_gone_pack_gives_no_hit", LIMIT);
@@ -412,14 +411,16 @@ fn a_map_entry_of_a_gone_pack_gives_no_hit() {
     let f = objects[4].clone();
     let f_id = s.object_id(&f);
     let s1 = publish_snapshot(&s, "s1", &objects);
+    let name = s1.snap.unwrap();
     let old = packs_with(&*m, &f_id);
+    assert_eq!(old.len(), 1, "F is in one pack");
     s.delete_tag("s1").unwrap();
-    for _ in 0..2 {
-        collect(&s, &TestRefs, &options()).unwrap();
-    }
-    assert!(packs_with(&*m, &f_id).is_empty(), "the round deleted the pack of F");
+    m.remove(&old).unwrap();
+    assert!(packs_with(&*m, &f_id).is_empty(), "the pack of F is gone");
+    let map = DedupMap::build(&s, &[name], &s.t).unwrap();
+    assert_eq!(map.find(&f_id), Some(old[0]), "the map still names the gone pack");
 
-    let lean = Writer::open_lean(&s, &[s1.snap.unwrap()]).unwrap();
+    let lean = Writer::open_lean(&s, &[name]).unwrap();
     assert_eq!(lean.put(&f).unwrap(), f_id);
     let root = lean.put_node(&node(&[f_id]), &[(f_id, 0)]).unwrap();
     let t = lean.publish("t", root, 1, b"").unwrap();
@@ -429,4 +430,41 @@ fn a_map_entry_of_a_gone_pack_gives_no_hit() {
     let r = Reader::open_tag(&s, "t", false).unwrap();
     assert_eq!(r.get(&f_id).unwrap(), f);
     r.close().unwrap();
+}
+
+/// D-11: the map reads only the first `dedup_snapshots` objects of the list,
+/// joins them (an id of two snapshots is one entry), and skips a snapshot
+/// object that is gone (counted in `unread`).
+#[test]
+fn the_map_reads_the_first_snapshots_and_skips_a_gone_one() {
+    let _dog = watchdog("the_map_reads_the_first_snapshots_and_skips_a_gone_one", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let s = store(m.clone(), &m, &clock);
+    let set = |r: std::ops::Range<u64>| -> Vec<Vec<u8>> { r.map(small).collect() };
+    let id = |n: u64| s.object_id(&small(n));
+    let s1 = publish_snapshot(&s, "s1", &set(0..10)).snap.unwrap();
+    let s2 = publish_snapshot(&s, "s2", &set(5..15)).snap.unwrap();
+    let s3 = publish_snapshot(&s, "s3", &set(20..25)).snap.unwrap();
+    assert_eq!(s.t.dedup_snapshots, 2);
+
+    let map = DedupMap::build(&s, &[s2, s1, s3], &s.t).unwrap();
+    for n in 0..15 {
+        assert!(map.find(&id(n)).is_some(), "object {n} of s1 or s2 is in the map");
+    }
+    for n in 20..25 {
+        assert!(map.find(&id(n)).is_none(), "object {n} is only in s3, the third snapshot");
+    }
+    // 15 objects and the root nodes of s2 and s1 (small nodes are in the
+    // location table too): an object of s1 and s2 is one entry.
+    assert_eq!(map.len(), 15 + 2, "an object of s1 and s2 is one entry");
+    assert_eq!((map.dropped(), map.unread()), (0, 0));
+
+    let gone = SnapName { key: PackKey([7; storage::PACK_KEY]), len: 4096 };
+    let map = DedupMap::build(&s, &[gone, s1], &s.t).unwrap();
+    assert_eq!(map.unread(), 1, "the gone snapshot object is counted");
+    assert_eq!(map.len(), 10 + 1, "the objects and the root node of s1 are there");
+    for n in 0..10 {
+        assert!(map.find(&id(n)).is_some(), "object {n} of s1 is in the map");
+    }
 }

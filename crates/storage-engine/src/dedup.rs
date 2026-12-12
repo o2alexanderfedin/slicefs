@@ -73,8 +73,10 @@ impl DedupMap {
                 Err(e) => return Err(e),
             }
         }
-        // Two snapshots can have the same object: one entry is enough.
-        map.entries.sort_unstable_by_key(|e| e.id);
+        // Two snapshots can have the same object: one entry is enough. The
+        // packs get their places in the order of the list, so the first entry
+        // of an id is that of the newest snapshot.
+        map.entries.sort_unstable_by_key(|e| (e.id, e.pack));
         map.entries.dedup_by(|a, b| a.id == b.id);
         Ok(map)
     }
