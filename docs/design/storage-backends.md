@@ -292,6 +292,66 @@ The traits of the engine and the KV command set are different in these points:
 | the order of List is not defined | `Values::list` gives the keys in order |
 | atomic for each key, with no order across keys | `Values::swap` compares a version |
 
+### Keys of format 11 on NVMe KV
+
+This is the design. No code does it.
+
+A pack key and a snapshot key have 33 bytes: the tag byte of the hash, then
+the 32 bytes of the digest. A key of the NVMe KV (key-value) command set has
+at most 16 bytes. Thus the full id does not fit in a KV key.
+
+- **The KV key.** Byte 0 is the class of the value: a pack, a snapshot
+  object, a value of a space, or a segment (see below). Bytes 1 to 15 are
+  bytes 1 to 15 of the id: the first 15 bytes of the digest. The KV key does
+  not contain the tag byte, because a store has one hash for all its life.
+- **The full id in the value.** Each KV value starts with a head: the full
+  33-byte id, the length of the object and the segment size. A reader reads
+  the head first. It compares the id in the head with the id that it wants.
+  A different id is a key clash.
+- **Create once.** A writer stores a pack or a snapshot object with the
+  condition IfAbsent. When the KV key is there, the writer reads the head.
+  If the id is the same, the object is there (as `AlreadyExists` on S3). If
+  the id is different, the write gives the error "key clash" and writes
+  nothing. The design does not try a second key. The KV key has 120 bits of
+  the digest. Thus the chance of a clash among 10^9 keys is approximately
+  10^-18. A clash stops a write. But it never gives incorrect bytes, because
+  each read checks the id in the head.
+- **Delete.** A delete reads the head first. It deletes the KV key only when
+  the id is the same. One KV key holds one id, because a clash writes
+  nothing.
+- **A value of a space.** A value at `<space dir>/<key>` (`name/`, `lease/`,
+  `gc/`, `branch/`, `moved/`) gets a KV key with the class "value" and 15
+  bytes of the store hash of the name text. The head holds the full name,
+  and a reader compares it. `Values::swap` still needs a compare of a
+  version (see "Open points").
+
+The cost of large values:
+
+- A pack has at most 64 MiB. A snapshot object can have many GB (at most
+  5 TiB). A device has a limit for one KV value. The research notes give no
+  number for this limit. Thus the design reads the limit from the device.
+- An object above the limit is divided into segments. Each segment has at
+  most the limit. The first segment is the value at the key of the object.
+  Segment `n` (from 1) is a value of the class "segment". Its KV key has 15
+  bytes of the store hash of the id and `n`. Its head has the id and `n`,
+  and a reader checks the two.
+- Retrieve gives the start of a value. Thus a read at an offset reads all
+  bytes from the start of its segment to the end of the range. A small
+  segment costs more commands. A large segment costs more bytes for each
+  read.
+- A snapshot object uses its page index as the map. Each page of the object
+  is one segment. Thus a lookup reads one page with one Retrieve, and it
+  reads no bytes before the page. By default, a page has 256 KiB of raw
+  bytes.
+- A pack uses segments of one fixed size. On average, a read of one object
+  of a pack reads approximately half a segment more than the object. The
+  table at the end of a pack is in the last segment.
+- A write of an object with many segments is not atomic, because a KV
+  command is atomic for one key only. The writer stores the other segments
+  first and the first segment last. A reader finds the object only when its
+  first segment is there. A segment with no first segment is a dead value.
+  The collector deletes it.
+
 ### What the lab has
 
 The lab has two mocks in memory, not a backend. The mocks have no timing model.
@@ -312,7 +372,8 @@ facts were not checked again against the text of the specification.
 
 - No source maps the KV commands or the programs onto `SharedPacks` and
   `Values`. The lab maps them onto its own contract.
-- A key of 16 bytes cannot hold an object id of 33 bytes.
+- A key of 16 bytes cannot hold an object id of 33 bytes. "Keys of format 11
+  on NVMe KV" gives a design for this. No test checks it.
 - `Values::swap` needs a compare of a version. The KV mock has only the
   conditions `IfExists` and `IfAbsent`.
 - Is a completed KV Store durable before Flush?
