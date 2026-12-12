@@ -23,6 +23,62 @@ pub trait ObjectHasher: Send + Sync {
     fn id(&self, data: &[u8]) -> ObjectId {
         ObjectId::new(self.tag(), self.digest(data))
     }
+
+    /// A digest that takes the bytes in parts, for data too long to hold in
+    /// RAM at one time (a snapshot metadata object, D-17). Its result is
+    /// equal to [`ObjectHasher::id`] of all the parts in order.
+    fn stream(&self) -> Box<dyn StreamDigest>;
+}
+
+/// The state of a hash over bytes that come in parts (see
+/// [`ObjectHasher::stream`]). Its RAM does not grow with the bytes.
+pub trait StreamDigest: Send {
+    /// Adds the next part.
+    fn update(&mut self, data: &[u8]);
+    /// The tagged ID of all the parts.
+    fn finish(self: Box<Self>) -> ObjectId;
+}
+
+/// The stream digest of a BLAKE3 hasher (plain or keyed) with this tag.
+pub struct Blake3Stream {
+    tag: u8,
+    h: blake3::Hasher,
+}
+
+impl Blake3Stream {
+    /// A plain BLAKE3 stream whose IDs have the tag `tag`.
+    pub fn new(tag: u8) -> Self {
+        Blake3Stream { tag, h: blake3::Hasher::new() }
+    }
+
+    /// A keyed BLAKE3 stream whose IDs have the tag `tag`.
+    pub fn keyed(tag: u8, key: &[u8; 32]) -> Self {
+        Blake3Stream { tag, h: blake3::Hasher::new_keyed(key) }
+    }
+}
+
+impl StreamDigest for Blake3Stream {
+    fn update(&mut self, data: &[u8]) {
+        self.h.update(data);
+    }
+    fn finish(self: Box<Self>) -> ObjectId {
+        ObjectId::new(self.tag, *self.h.finalize().as_bytes())
+    }
+}
+
+/// The stream digest of SHA-256.
+struct Sha256Stream {
+    tag: u8,
+    h: Sha2,
+}
+
+impl StreamDigest for Sha256Stream {
+    fn update(&mut self, data: &[u8]) {
+        self.h.update(data);
+    }
+    fn finish(self: Box<Self>) -> ObjectId {
+        ObjectId::new(self.tag, self.h.finalize().into())
+    }
 }
 
 impl std::fmt::Debug for dyn ObjectHasher {
@@ -45,6 +101,9 @@ impl ObjectHasher for Blake3_256 {
     fn digest(&self, data: &[u8]) -> [u8; DIGEST_LEN] {
         *blake3::hash(data).as_bytes()
     }
+    fn stream(&self) -> Box<dyn StreamDigest> {
+        Box::new(Blake3Stream::new(self.tag()))
+    }
 }
 
 /// SHA-256. Tag 0x12: the multihash code of sha2-256. The `sha2` crate
@@ -62,6 +121,9 @@ impl ObjectHasher for Sha256 {
     }
     fn digest(&self, data: &[u8]) -> [u8; DIGEST_LEN] {
         Sha2::digest(data).into()
+    }
+    fn stream(&self) -> Box<dyn StreamDigest> {
+        Box::new(Sha256Stream { tag: self.tag(), h: Sha2::new() })
     }
 }
 
@@ -81,9 +143,16 @@ impl ObjectHasher for TestKeyedBlake3 {
         0xf0
     }
     fn digest(&self, data: &[u8]) -> [u8; DIGEST_LEN] {
-        *blake3::keyed_hash(b"slicefs test hasher, not for use", data).as_bytes()
+        *blake3::keyed_hash(TEST_KEY, data).as_bytes()
+    }
+    fn stream(&self) -> Box<dyn StreamDigest> {
+        Box::new(Blake3Stream::keyed(self.tag(), TEST_KEY))
     }
 }
+
+/// The key of [`TestKeyedBlake3`].
+#[cfg(any(test, feature = "test-hasher"))]
+const TEST_KEY: &[u8; 32] = b"slicefs test hasher, not for use";
 
 /// The default write hasher.
 pub const DEFAULT_HASHER: &dyn ObjectHasher = &Blake3_256;
@@ -156,6 +225,26 @@ mod tests {
         }
         assert_eq!(Sha256.id(b"abc").tag(), 0x12);
         assert_eq!(Sha256.name(), "sha256");
+    }
+
+    /// D-17: a stream of a split input gives the id of the whole input, for
+    /// every hasher, with any split points (none, empty parts, one byte).
+    #[test]
+    fn a_stream_of_parts_gives_the_id_of_the_whole() {
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+        for h in hashers() {
+            for cuts in [&[][..], &[0, 0, 1][..], &[1, 2, 3][..], &[4096, 65_536, 99_999][..], &[100_000][..]] {
+                let mut s = h.stream();
+                let mut at = 0;
+                for &c in cuts {
+                    s.update(&data[at..c]);
+                    at = c;
+                }
+                s.update(&data[at..]);
+                assert_eq!(s.finish(), h.id(&data), "{} cut at {cuts:?}", h.name());
+            }
+            assert_eq!(h.stream().finish(), h.id(b""), "{} of no bytes", h.name());
+        }
     }
 
     /// A hasher in an error or log line (`{:?}` of `dyn ObjectHasher`) is

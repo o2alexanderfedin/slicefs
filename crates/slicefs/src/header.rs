@@ -1276,6 +1276,9 @@ mod tests {
             fn digest(&self, data: &[u8]) -> [u8; 32] {
                 *blake3::hash(data).as_bytes()
             }
+            fn stream(&self) -> Box<dyn object_core::hash::StreamDigest> {
+                Box::new(object_core::hash::Blake3Stream::new(self.tag()))
+            }
         }
         let (_mem, mut store, _scratch) = mem_engine();
         store.hasher = &Odd;

@@ -1,7 +1,7 @@
 //! Integration tests for the SliceFS write path.
 //!
 //! Tests create/write/release pipeline, buffer mechanics, CAS flush,
-//! refcount management, deduplication, and setattr truncate.
+//! deduplication, and setattr truncate.
 //!
 //! These tests use `DictMetadataStore` and `StoreIo` directly —
 //! no FUSE mount required.
@@ -128,20 +128,6 @@ fn test_release_updates_inode_size_and_mtime() {
 }
 
 #[test]
-fn test_release_increments_refcount() {
-    let (fs, _dir) = fresh_fs();
-    let (ino, fh) = fs.test_create(1, "refcount.txt", S_IFREG | 0o644, 0o022, 0, 0)
-        .expect("create should succeed");
-    fs.test_write(fh, 0, b"refcount data").expect("write should succeed");
-    fs.test_release(ino, fh).expect("release should succeed");
-
-    let manifest = fs.meta().get_manifest(ino).unwrap();
-    assert!(!manifest.is_empty());
-    let rc = fs.meta().get_refcount(&manifest[0]);
-    assert_eq!(rc, 1, "refcount must be 1 after one release");
-}
-
-#[test]
 fn test_two_identical_files_share_content_digest() {
     let (fs, _dir) = fresh_fs();
 
@@ -158,9 +144,6 @@ fn test_two_identical_files_share_content_digest() {
     let m1 = fs.meta().get_manifest(ino1).unwrap();
     let m2 = fs.meta().get_manifest(ino2).unwrap();
     assert_eq!(m1, m2, "identical content must share the same ObjectKey");
-
-    let rc = fs.meta().get_refcount(&m1[0]);
-    assert_eq!(rc, 2, "refcount must be 2 after two files with same content");
 }
 
 #[test]

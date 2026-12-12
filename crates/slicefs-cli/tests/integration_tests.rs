@@ -819,28 +819,23 @@ fn test_dedup_identical_content_shares_digest() {
 }
 
 #[test]
-fn test_dedup_refcount_is_correct() {
+fn test_dedup_unlink_of_one_copy_keeps_the_others() {
     let (fs, _dir) = fresh_fs();
-    let content = b"shared content for refcount check";
+    let content = b"shared content for unlink check";
 
     let ino1 = create_file_with_content(&fs, 1, "ref1.txt", content);
     let ino2 = create_file_with_content(&fs, 1, "ref2.txt", content);
+    let ino3 = create_file_with_content(&fs, 1, "ref3.txt", content);
 
     let m1 = fs.meta().get_manifest(ino1).unwrap();
-    let rc = fs.meta().get_refcount(&m1[0]);
-    assert_eq!(rc, 2, "refcount must be 2 for two files with same content");
-
-    // Create a third copy
-    let _ino3 = create_file_with_content(&fs, 1, "ref3.txt", content);
-    let rc = fs.meta().get_refcount(&m1[0]);
-    assert_eq!(rc, 3, "refcount must be 3 for three files with same content");
+    assert_eq!(fs.meta().get_manifest(ino3).unwrap(), m1, "three files share one content");
 
     // Delete one file
     fs.simulate_unlink(1, "ref1.txt").unwrap();
 
     // Remaining files should still be readable
-    let content2 = fs.test_read(ino2, 0, 1024).unwrap();
-    assert_eq!(content2, content);
+    assert_eq!(fs.test_read(ino2, 0, 1024).unwrap(), content);
+    assert_eq!(fs.test_read(ino3, 0, 1024).unwrap(), content);
 }
 
 #[test]

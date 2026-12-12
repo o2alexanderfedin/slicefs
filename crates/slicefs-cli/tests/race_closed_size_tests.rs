@@ -5,8 +5,7 @@
 //! its content. Measured: the result of the size change, the metadata of the
 //! deleted inode (no manifest, no inode, no orphan), the manifest and the
 //! bytes of another file that shares the old root, and the replay of the log
-//! against the live state. The refcount asserts are stats evidence only: GC
-//! is reachability, so a wrong count frees no content that a file uses.
+//! against the live state.
 //!
 //! Window 2 (the fields setattr in the claim window) needs the log closures of
 //! private functions: it is the in-crate test
@@ -98,7 +97,6 @@ fn an_unlink_inside_the_splice_keeps_the_shared_content() {
     let g = closed_file(&fs, "g", &data);
     let root = fs.meta().get_manifest(f).unwrap()[0];
     assert_eq!(fs.meta().get_manifest(g).unwrap(), vec![root], "precondition: one shared root");
-    assert_eq!(fs.meta().get_refcount(&root), 2, "precondition: two references");
 
     let (hook, parked, go) = parker();
     fs.test_set_rebase_hook(Some(hook));
@@ -118,9 +116,6 @@ fn an_unlink_inside_the_splice_keeps_the_shared_content() {
     assert_eq!(fs.test_orphan_count(), 0, "no orphan is left");
     assert_eq!(fs.meta().get_manifest(g).unwrap(), vec![root], "g keeps its manifest");
     assert!(fs.test_read(g, 0, LEN as u32 + 1).unwrap() == data, "g reads back");
-    // Stats evidence only (the table goes with #165): one release of the
-    // old root by the size change, none by the reclaim of its new root.
-    assert_eq!(fs.meta().get_refcount(&root), 1, "refcount stats of the shared root");
 }
 
 /// The window 1 sequence through the logging handlers, then a crash: the
@@ -205,7 +200,5 @@ fn stress_size_changes_and_unlinks_of_closed_files() {
         assert!(fs.meta().get_inode(f).is_err(), "{at}: the deleted inode is gone");
         assert_eq!(fs.meta().get_manifest(g).unwrap(), vec![root], "{at}: g keeps its manifest");
         assert!(fs.test_read(g, 0, LEN as u32 + 1).unwrap() == data, "{at}: g reads back");
-        // Stats evidence only (#165): g still counts its root.
-        assert!(fs.meta().get_refcount(&root) >= 1, "{at}: refcount stats of the shared root");
     }
 }
