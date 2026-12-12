@@ -653,6 +653,40 @@ mod tests {
         assert!(one(7).0 != one(8).0);
     }
 
+    /// A snapshot object is written once, read by ranges, listed and
+    /// removed; a lost answer leaves it there.
+    #[test]
+    fn snapshot_objects_in_the_sim() {
+        let sim = Sim::new(1, |c, _| match c.number {
+            0 => Fate::Lost,
+            _ => Fate::Go,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool");
+        std::fs::write(&path, b"snapshot").unwrap();
+        let name = SnapName { key: PackKey([7; storage::PACK_KEY]), len: 8 };
+        let file = std::fs::File::open(&path).unwrap();
+        let mut got = Vec::new();
+        sim.run(vec![Box::new(|h: Arc<Host>| {
+            let e = h.snap_write(name, &file).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Ambiguous);
+            let e = h.snap_write(name, &file).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::AlreadyExists);
+            let mut b = [0; 4];
+            assert_eq!(h.snap_read(name, 4, &mut b).unwrap(), 4);
+            assert_eq!(&b, b"shot");
+            h.snap_each(&mut |n| {
+                got.push(n);
+                Ok(())
+            })
+            .unwrap();
+            h.snap_remove(&[name]).unwrap();
+            let e = h.snap_read(name, 0, &mut b).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::NotFound);
+        })]);
+        assert_eq!(got, [name]);
+    }
+
     #[test]
     fn a_killed_process_does_nothing_more() {
         let sim = Sim::new(1, |c, _| match c.number {

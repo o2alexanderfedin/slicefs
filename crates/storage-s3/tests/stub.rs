@@ -64,6 +64,31 @@ fn shared_conformance() {
     assert!(packs.iter().any(|p| !p.stored), "the conformance writes a key twice");
 }
 
+/// The S3 backend skips keys of another form under `PREFIX/snap/`.
+#[test]
+fn snapshot_object_conformance() {
+    let stub = Stub::start();
+    let cfg = config(&stub.url, "a", "b");
+    let (s, _) = paused_store(cfg.clone());
+    let spools = tempfile::tempdir().unwrap();
+    let stray = || {
+        let key = c::test_key(7, b"stray").to_string();
+        let wrong = if &key[2..4] == "00" { "01" } else { "00" };
+        for bad in [
+            "x".to_string(),
+            "ab/x".to_string(),
+            format!("{wrong}/{key}"),
+            format!("{}/{}", &key[2..4], key.to_uppercase()),
+            format!("{}/{key}/x", &key[2..4]),
+        ] {
+            let at = format!("{}/snap/{bad}", cfg.prefix);
+            let status = raw_put(&stub.url, &cfg.bucket, &at, b"x");
+            assert!(status.contains(" 200 "), "{status}");
+        }
+    };
+    c::snap_objects(&s, spools.path(), &stray);
+}
+
 /// Sends a PUT of `body` to `key` with `If-None-Match: *`, past the client,
 /// and gives the status line of the answer.
 fn raw_put(url: &str, bucket: &str, key: &str, body: &[u8]) -> String {
@@ -543,7 +568,7 @@ const MIB: usize = 1 << 20;
 
 /// A spool file of `len` bytes that depend on `seed`, its name and its bytes.
 fn spool(seed: u64, len: usize) -> (std::fs::File, SnapName, Vec<u8>) {
-    let data: Vec<u8> = (0..len).map(|i| (i as u64 / 7 ^ seed).wrapping_mul(31) as u8).collect();
+    let data: Vec<u8> = (0..len).map(|i| ((i as u64 / 7) ^ seed).wrapping_mul(31) as u8).collect();
     let mut f = tempfile::tempfile().unwrap();
     f.write_all(&data).unwrap();
     let name = SnapName {
