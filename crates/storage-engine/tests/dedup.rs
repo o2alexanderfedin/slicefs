@@ -6,15 +6,19 @@
 //! Each test runs on the memory backend, on a `ManualClock` (or on the
 //! simulator, which has its own time), and has a real-time watchdog.
 
+use std::collections::HashMap;
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use storage::mem_shared::MemShared;
 use storage::{Listed, PackKey, PackName, SharedPacks, SnapName};
-use storage_engine::conformance::{TestRefs, node};
+use storage_engine::conformance::model::{Shared, check_end, options};
+use storage_engine::conformance::sim::{Fate, Host, Sim};
+use storage_engine::conformance::{TestRefs, blob, node};
+use storage_engine::dedup::{ENTRY_BYTES, PACK_BYTES};
 use storage_engine::snapshot::{Origin, SnapshotBuilder, SnapshotCfg, SnapshotReader};
-use storage_engine::{Clock, Commit, ManualClock, ObjectId, Reader, Store, Writer, WriterId, read_table};
+use storage_engine::{Clock, Commit, DedupMap, ManualClock, ObjectId, Reader, Store, Tuning, Writer, WriterId, collect, read_table};
 
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -224,5 +228,205 @@ fn dedup_advisory() {
     assert_eq!(now.len(), 2, "a cut entry stores a duplicate of F");
     let r = Reader::open_tag(&s, "b", false).unwrap();
     assert_eq!(r.get(&f_id).unwrap(), f, "a reader reads F's exact bytes");
+    r.close().unwrap();
+}
+
+/// The number of packs that list each id.
+fn census(p: &dyn SharedPacks) -> HashMap<ObjectId, usize> {
+    let mut names = Vec::new();
+    p.each(&mut |l: Listed| {
+        names.push(l.name);
+        Ok(())
+    })
+    .unwrap();
+    let mut out = HashMap::new();
+    for n in names {
+        for (id, _) in read_table(p, n).unwrap().entries {
+            *out.entry(id).or_insert(0) += 1;
+        }
+    }
+    out
+}
+
+/// D-11, T-48-22: a map whose budget fits about 500 entries of 2,000 small
+/// objects holds at most its budget and counts the dropped entries. A lean
+/// writer that puts all 2,000 again stores a duplicate exactly for each
+/// dropped entry (each small pack has one object, so the table of a hit pack
+/// adds no other object), and every object reads back right.
+#[test]
+fn the_map_stays_in_its_budget() {
+    let _dog = watchdog("the_map_stays_in_its_budget", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let mut s = store(m.clone(), &m, &clock);
+    let budget = 500 * (ENTRY_BYTES + PACK_BYTES);
+    s.t = Tuning { pack_objects: 1, dedup_map_bytes: budget, ..Tuning::default() };
+    let objects: Vec<Vec<u8>> = (0..2_000).map(|n| small(1_000 + n)).collect();
+    let ids: Vec<ObjectId> = objects.iter().map(|o| s.object_id(o)).collect();
+    let s1 = publish_snapshot(&s, "s1", &objects);
+    let name = s1.snap.unwrap();
+
+    let map = DedupMap::build(&s, &[name], &s.t).unwrap();
+    eprintln!(
+        "map: {} entries, {} packs, {} dropped, {} of {budget} bytes ({ENTRY_BYTES} B an entry, {PACK_BYTES} B a pack)",
+        map.len(),
+        map.pack_count(),
+        map.dropped(),
+        map.bytes()
+    );
+    assert!(map.bytes() <= budget, "the map holds {} bytes, more than its budget {budget}", map.bytes());
+    assert!((400..=500).contains(&map.len()), "about 500 entries, not {}", map.len());
+    assert_eq!(map.len() as u64 + map.dropped(), 2_000, "each small object is an entry or is dropped");
+    assert_eq!(map.unread(), 0);
+
+    let lean = Writer::open_lean(&s, &[name]).unwrap();
+    let root = put_tree(&lean, &objects);
+    lean.publish("again", root, 1, b"").unwrap();
+    lean.close().unwrap();
+    let copies = census(&*m);
+    let mut duplicates = 0;
+    for id in &ids {
+        let want = if map.find(id).is_some() { 1 } else { 2 };
+        assert_eq!(copies[id], want, "a map entry stores no copy, a dropped one stores one");
+        duplicates += copies[id] - 1;
+    }
+    assert_eq!(duplicates as u64, map.dropped(), "duplicates only for dropped entries");
+    let r = Reader::open_tag(&s, "again", false).unwrap();
+    for (id, o) in ids.iter().zip(&objects) {
+        assert_eq!(&r.get(id).unwrap(), o, "every object reads back right");
+    }
+    r.close().unwrap();
+}
+
+/// One second of the simulator.
+const SEC: Duration = Duration::from_secs(1);
+
+/// D-10, D-11, T-48-21: the collector has condemned the pack of F (the tag
+/// of S1 is deleted, and its doom waits). A lean writer that opens then sees
+/// that in `gc/state`: its map hit into that pack is refused, it stores F
+/// again, and its commit does not name the condemned pack.
+#[test]
+fn a_map_hit_into_a_condemned_pack_is_refused() {
+    let _dog = watchdog("a_map_hit_into_a_condemned_pack_is_refused", LIMIT);
+    // The collector lists the packs (step 3), condemns (step 6, a swap of
+    // `gc/state`) and dooms (step 10, the next swap). The doom sleeps: until
+    // then the packs are condemned.
+    let (mut listed, mut swaps) = (false, 0);
+    let sim = Sim::new(1, move |c, _| {
+        if c.actor == 1 && c.op == "each" {
+            listed = true;
+        }
+        if c.actor == 1 && listed && c.op == "swap" && c.key == "gc/state" {
+            swaps += 1;
+            if swaps == 2 {
+                return Fate::Stall(60 * SEC);
+            }
+        }
+        Fate::Go
+    });
+    let objects: Vec<Vec<u8>> = (0..8).map(blob).collect();
+    let f = objects[3].clone();
+    let (name, old, f_id) = {
+        let s = storage_engine::conformance::model::store(&sim.outside());
+        let c = publish_snapshot(&s, "s1", &objects);
+        s.delete_tag("s1").unwrap();
+        let f_id = s.object_id(&f);
+        let old = packs_with(&*s.packs, &f_id);
+        assert_eq!(old.len(), 1, "F is in one pack");
+        (c.snap.unwrap(), old[0], f_id)
+    };
+    let f2 = f.clone();
+    sim.run(vec![
+        Box::new(move |h: Arc<Host>| {
+            let s = storage_engine::conformance::model::store(&h);
+            // The collector has condemned the packs of S1 by now.
+            s.clock.sleep(10 * SEC);
+            let lean = Writer::open_lean(&s, &[name]).unwrap();
+            assert_eq!(lean.put(&f2).unwrap(), f_id);
+            let root = lean.put_node(&node(&[f_id]), &[(f_id, 0)]).unwrap();
+            let t = lean.publish("t", root, 1, b"").unwrap();
+            lean.close().unwrap();
+            assert!(!t.packs.contains(&old), "no hit on the condemned pack");
+        }),
+        Box::new(|h: Arc<Host>| {
+            collect(&storage_engine::conformance::model::store(&h), &TestRefs, &options()).unwrap();
+        }),
+    ]);
+    let wrong = check_end(&sim, &Shared::default());
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let s = storage_engine::conformance::model::store(&sim.outside());
+    let now = packs_with(&*s.packs, &f_id);
+    assert!(!now.is_empty() && !now.contains(&old), "F has a new copy, and the condemned pack is gone");
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    assert_eq!(r.get(&f_id).unwrap(), f);
+    r.close().unwrap();
+}
+
+/// D-10, D-11: the pack of a map hit is kept by the commit that used it.
+/// After S1 is deleted, collector rounds may copy F out of that pack (the
+/// pack has dead objects), and a reader of the new commit still reads F's
+/// exact bytes.
+#[test]
+fn a_map_hit_keeps_its_pack() {
+    let _dog = watchdog("a_map_hit_keeps_its_pack", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let s = store(m.clone(), &m, &clock);
+    let objects: Vec<Vec<u8>> = (0..50).map(|n| small(5_000 + n)).collect();
+    let f = objects[11].clone();
+    let f_id = s.object_id(&f);
+    let s1 = publish_snapshot(&s, "s1", &objects);
+    let old = packs_with(&*m, &f_id);
+
+    let lean = Writer::open_lean(&s, &[s1.snap.unwrap()]).unwrap();
+    assert_eq!(lean.put(&f).unwrap(), f_id);
+    let root = lean.put_node(&node(&[f_id]), &[(f_id, 0)]).unwrap();
+    let t = lean.publish("t", root, 1, b"").unwrap();
+    lean.close().unwrap();
+    assert!(t.packs.contains(&old[0]), "the commit names the pack of the hit");
+    assert_eq!(packs_with(&*m, &f_id), old, "the hit stored no copy");
+
+    s.delete_tag("s1").unwrap();
+    for _ in 0..3 {
+        collect(&s, &TestRefs, &options()).unwrap();
+    }
+    let now = packs_with(&*m, &f_id);
+    eprintln!("F was in {} pack(s), is now in {} pack(s); moved: {}", old.len(), now.len(), !now.contains(&old[0]));
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    assert_eq!(r.get(&f_id).unwrap(), f, "a reader of the new commit reads F's exact bytes");
+    r.close().unwrap();
+}
+
+/// A7 for a lean writer: the tag of S1 is deleted and a whole round deleted
+/// its packs before the lean writer opens, so `gc/state` names them no more.
+/// The map can still name the pack of F (from S1, or from no object when the
+/// collector also deleted S1). The read of the table at the first hit finds
+/// the pack gone: no hit, F is stored again, and the new tag reads F.
+#[test]
+fn a_map_entry_of_a_gone_pack_gives_no_hit() {
+    let _dog = watchdog("a_map_entry_of_a_gone_pack_gives_no_hit", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let s = store(m.clone(), &m, &clock);
+    let objects: Vec<Vec<u8>> = (0..20).map(|n| small(9_000 + n)).collect();
+    let f = objects[4].clone();
+    let f_id = s.object_id(&f);
+    let s1 = publish_snapshot(&s, "s1", &objects);
+    let old = packs_with(&*m, &f_id);
+    s.delete_tag("s1").unwrap();
+    for _ in 0..2 {
+        collect(&s, &TestRefs, &options()).unwrap();
+    }
+    assert!(packs_with(&*m, &f_id).is_empty(), "the round deleted the pack of F");
+
+    let lean = Writer::open_lean(&s, &[s1.snap.unwrap()]).unwrap();
+    assert_eq!(lean.put(&f).unwrap(), f_id);
+    let root = lean.put_node(&node(&[f_id]), &[(f_id, 0)]).unwrap();
+    let t = lean.publish("t", root, 1, b"").unwrap();
+    lean.close().unwrap();
+    assert!(!t.packs.contains(&old[0]), "the commit does not name the gone pack");
+    assert_eq!(packs_with(&*m, &f_id).len(), 1, "F is stored again");
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    assert_eq!(r.get(&f_id).unwrap(), f);
     r.close().unwrap();
 }
