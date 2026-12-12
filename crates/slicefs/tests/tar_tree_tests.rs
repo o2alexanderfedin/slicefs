@@ -557,3 +557,27 @@ fn devices_follow_the_rdev_rule() {
     assert!(lines[1].starts_with('b') && lines[1].contains("8,1048575"), "{listing}");
     assert!(lines[2].starts_with('c') && lines[2].contains("1,3"), "{listing}");
 }
+
+#[test]
+fn a_size_that_differs_from_the_content_is_an_error() {
+    use slicefs::tar::canon::TarError;
+    use slicefs::tar::tree::WalkError;
+    for (stored, content) in [(10u64, 5usize), (3, 5)] {
+        let t = Tree::new();
+        let ino = t.file(1, b"f", 0o644, T, &data(2, content));
+        let mut m = t.meta.get_inode(ino).unwrap();
+        m.size = stored;
+        t.meta.update_inode(&m).unwrap();
+        let t = t.stored();
+        let cs = t.cs();
+        let mut sink = StreamSink::new(Vec::new(), &cs);
+        let err = walk_tree(&t.meta, &cs, &mut sink).unwrap_err();
+        match err {
+            WalkError::Tar(TarError::ShortData { expected, got }) => assert_eq!((expected, got), (10, 5)),
+            WalkError::Tar(TarError::LongData { expected }) => assert_eq!(expected, 3),
+            e => panic!("size {stored}, content {content}: {e:?}"),
+        }
+        // The header only: no data byte after it.
+        assert_eq!(sink.into_inner().unwrap().len(), 512, "size {stored}, content {content}");
+    }
+}
