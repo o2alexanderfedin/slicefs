@@ -4,7 +4,7 @@ use crate::error::{Result, corrupt};
 use crate::liveness::Alive;
 use crate::pack::{ID, id_at, short_hash, u64_at};
 use object_core::ObjectId;
-use storage::{PACK_KEY, PackKey, PackName, WriterId};
+use storage::{PACK_KEY, PackKey, PackName, SnapName, WriterId};
 
 const TAG: &[u8; 8] = b"slfstag1";
 const DEAD: &[u8; 8] = b"slfsdead";
@@ -32,8 +32,12 @@ pub struct Commit {
     /// The journal of the writer, and the position that the commit covers.
     pub cover: Option<(u128, u64)>,
     /// The packs that have all objects of the commit. A pack that is gone has
-    /// a record that says where its objects are now.
+    /// a record that says where its objects are now. With `snap` these are
+    /// the packs of the dictionary of the snapshot object, in its order.
     pub packs: Vec<PackName>,
+    /// The snapshot metadata object of the commit (D-09, D-17): its key and
+    /// its length. Only a tag, a seed and an explicit snapshot have one.
+    pub snap: Option<SnapName>,
 }
 
 /// The lease of a writer or of a reader.
@@ -74,6 +78,7 @@ pub struct Branch {
 
 /// The value of a tag or of a branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant, reason = "a short-lived value of one record; a tombstone is rare")]
 pub enum Tag {
     Live(Commit),
     /// The mark of the commit that was there.
@@ -163,6 +168,15 @@ impl Out {
         self.u128(journal);
         self.u64(upto);
         self.packs(&c.packs);
+        // 0: no snapshot object. 1: its key (33 bytes) and its length.
+        match &c.snap {
+            None => self.0.push(0),
+            Some(s) => {
+                self.0.push(1);
+                self.0.extend_from_slice(&s.key.0);
+                self.short(s.len);
+            }
+        }
     }
 
     fn lease(&mut self, l: &Lease) {
@@ -281,6 +295,14 @@ impl<'a> In<'a> {
             note: self.bytes()?,
             cover: Some((self.u128()?, self.u64()?)).filter(|c| c.0 != 0),
             packs: self.packs()?,
+            snap: match self.u8()? {
+                0 => None,
+                1 => Some(SnapName {
+                    key: PackKey(self.take(PACK_KEY)?.try_into().expect("33 bytes")),
+                    len: self.short()?,
+                }),
+                _ => return Err(corrupt(self.what)),
+            },
         })
     }
 
@@ -517,7 +539,48 @@ mod tests {
             note: b"note".to_vec(),
             cover: Some((3, 4)),
             packs: vec![pack(1, 2), pack(1, 900), pack(7, 0)],
+            snap: None,
         }
+    }
+
+    /// A commit with a snapshot object of `len` bytes.
+    fn with_snap(len: u64) -> Commit {
+        let mut key = [0x5a; PACK_KEY];
+        key[0] = 1;
+        Commit { snap: Some(SnapName { key: PackKey(key), len }), ..commit() }
+    }
+
+    /// D-17: a commit with and without a snapshot object reads back, in a tag,
+    /// a lease and a branch, and each changed byte is seen.
+    #[test]
+    fn a_commit_with_a_snapshot_object_has_its_bytes() {
+        for c in [commit(), with_snap(1), with_snap(5 << 40)] {
+            let tag = Tag::Live(c.clone());
+            assert_eq!(Tag::from_bytes(&tag.to_bytes()).unwrap(), tag);
+            tight(&tag.to_bytes(), &|v| Tag::from_bytes(v).is_ok());
+            let lease = Lease { holds: vec![c.clone()], committing: Some(("t".into(), c.clone())), ..Lease::default() };
+            assert_eq!(Lease::from_bytes(&lease.to_bytes()).unwrap(), Some(lease));
+            let branch = Branch { head: Some(c.clone()), ..Branch::default() };
+            assert_eq!(Branch::from_bytes(&branch.to_bytes()).unwrap(), Some(branch));
+        }
+        // The key (33 bytes) and a short length (7 bytes for 5 TiB); the flag
+        // byte is there with no object too.
+        let len = |c: Commit| Tag::Live(c).to_bytes().len();
+        assert_eq!(len(with_snap(5 << 40)) - len(commit()), 33 + 7);
+    }
+
+    /// A flag of the snapshot object other than 0 and 1 is corrupt.
+    #[test]
+    fn an_unknown_flag_of_the_snapshot_object_is_corrupt() {
+        let mut v = Tag::Live(commit()).to_bytes();
+        // The flag is the last byte before the hash at the end.
+        let at = v.len() - 16 - 1;
+        assert_eq!(v[at], 0);
+        v[at] = 2;
+        let h = short_hash(&v[..v.len() - 16]);
+        let end = v.len() - 16;
+        v[end..].copy_from_slice(&h);
+        assert!(Tag::from_bytes(&v).is_err());
     }
 
     /// Each byte that changes, and each cut, is seen.

@@ -166,7 +166,9 @@ pub fn run_seed_full(
 
     // The commit object is the root of the first commit of the branch.
     let commit = meta_store.head_commit().ok_or("seed: the commit wrote no commit object")?;
-    cs.commit_branch(&log, chunk_store::ObjectId(commit.0), metadata::kinds::K_COMMIT, &note, None)?;
+    // The end of a seed is a published snapshot: its commit gets a snapshot
+    // metadata object (D-16).
+    cs.commit_branch_with_snapshot(&log, chunk_store::ObjectId(commit.0), metadata::kinds::K_COMMIT, &note, None)?;
     cs.close()?;
 
     Ok(())

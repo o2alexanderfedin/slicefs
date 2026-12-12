@@ -452,9 +452,35 @@ impl BranchLog {
         note: &[u8],
         last: Option<Lsn>,
     ) -> Result<Commit> {
+        self.commit_with(w, root, kind, note, last, None)
+    }
+
+    /// [`BranchLog::commit`] with a snapshot metadata object (the end of a
+    /// seed, D-16): see [`Writer::commit_with_snapshot`].
+    pub fn commit_with_snapshot(
+        &self,
+        w: &Writer,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        last: Option<Lsn>,
+        refs: &dyn crate::Refs,
+    ) -> Result<Commit> {
+        self.commit_with(w, root, kind, note, last, Some(refs))
+    }
+
+    fn commit_with(
+        &self,
+        w: &Writer,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        last: Option<Lsn>,
+        refs: Option<&dyn crate::Refs>,
+    ) -> Result<Commit> {
         let before = self.covered.load(Ordering::SeqCst);
         let upto = last.map_or(Lsn(before), |l| Lsn(l.0 + 1));
-        let c = w.commit_at(root, kind, note, Some((self.id, upto.0)))?;
+        let c = w.commit_with(root, kind, note, Some((self.id, upto.0)), refs)?;
         self.covered.store(upto.0, Ordering::SeqCst);
         // The commit is there, so an error here loses nothing: the records
         // stay a little longer.

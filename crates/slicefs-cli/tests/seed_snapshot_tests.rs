@@ -1,0 +1,60 @@
+//! The end of a seed is a published snapshot: the head commit of the seeded
+//! branch has a snapshot metadata object, and the store header (the tag
+//! `sys/format`) has none (OBJ-02, D-16).
+
+mod common;
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use slicefs_cli::seed;
+use tempfile::TempDir;
+
+const LIMIT: Duration = Duration::from_secs(120);
+
+/// A real-time watchdog: the process aborts when the test has not dropped the
+/// returned sender after `limit`, so a hang fails CI and does not block it.
+fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
+            std::process::abort();
+        }
+    });
+    tx
+}
+
+#[test]
+fn seed_ends_with_a_snapshot_object() {
+    let _dog = watchdog("seed_ends_with_a_snapshot_object", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("a.txt"), b"hello").unwrap();
+    std::fs::write(src.join("sub").join("b.bin"), vec![7u8; 100_000]).unwrap();
+    let store = dir.path().join("store");
+    seed::run_seed(&app, &store, &src, None).unwrap();
+
+    let es = chunk_store::engine::dir_store(&store).unwrap();
+    let host = slicefs_cli::host::default_branch().unwrap();
+    let head = es.branch(&host).unwrap();
+    let snap = head.snap.expect("the seeded head has a snapshot object");
+    assert_eq!(es.tag("sys/format").unwrap().snap, None, "the store header has none");
+    let mut listed = Vec::new();
+    es.packs
+        .snap_each(&mut |n| {
+            listed.push(n);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(listed, vec![snap], "one snapshot object, the one of the head");
+
+    // The seeded head reads back through its snapshot object.
+    let r = storage_engine::Reader::open_branch(&es, &host, false).unwrap();
+    let cs = slicefs_cli::open::open_read_only(&app, &store).unwrap();
+    let head = metadata::commit::read_head(&cs, r.commit()).unwrap();
+    assert_eq!(head.commit.0, r.commit().root.0);
+    assert!(r.get(&r.commit().root).is_ok(), "the commit object reads from the snapshot object");
+}

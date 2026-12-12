@@ -267,6 +267,10 @@ pub struct Tuning {
     /// The zstd level of the stored objects. A level that zstd does not know
     /// makes each put fail with `BadInput`.
     pub zstd_level: i32,
+    /// The sizes of the build of a snapshot object: its pages, and the buffer
+    /// of each external sort of the build and of the walk of the tree. The
+    /// RAM of a build does not grow with the tree; these sizes set it.
+    pub snapshot: crate::snapshot::SnapshotCfg,
 }
 
 impl Default for Tuning {
@@ -290,6 +294,7 @@ impl Default for Tuning {
             small_pack_bytes: 8 << 20,
             slot_wait: Duration::from_secs(10),
             zstd_level: 1,
+            snapshot: crate::snapshot::SnapshotCfg::default(),
         }
     }
 }
