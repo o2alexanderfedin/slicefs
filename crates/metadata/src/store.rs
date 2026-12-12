@@ -241,6 +241,10 @@ fn check_name(name: &str) -> Result<(), MetaError> {
     }
     Ok(())
 }
+/// RED stub (plan 49-05).
+fn utf8(name: &[u8]) -> Result<&str, MetaError> {
+    std::str::from_utf8(name).map_err(|_| MetaError::InvalidName("not UTF-8".into()))
+}
 const S_IFDIR: u32 = 0o0_040_000;
 
 /// Concrete `MetadataStore`; its nodes are in the chunk store (`StoreIo`).
@@ -697,6 +701,37 @@ impl DictMetadataStore {
             }
         })?;
         bad.map_or(Ok(()), Err)
+    }
+
+    /// RED stub (plan 49-05): the byte API, refusing a name that is not UTF-8.
+    pub fn for_each_dir_entry_after_name(
+        &self,
+        ino: InodeId,
+        after: Option<&[u8]>,
+        f: &mut dyn FnMut(&[u8], InodeId, u8) -> ControlFlow<()>,
+    ) -> Result<(), MetaError> {
+        let after = after.map(utf8).transpose()?;
+        self.for_each_dir_entry_after(ino, after, &mut |n, c, k| f(n.as_bytes(), c, k))
+    }
+
+    /// RED stub (plan 49-05).
+    pub fn create_directory_name(&self, parent_ino: InodeId, name: &[u8], meta: &InodeMeta) -> Result<InodeId, MetaError> {
+        self.create_directory(parent_ino, utf8(name)?, meta)
+    }
+
+    /// RED stub (plan 49-05).
+    pub fn link_name(&self, parent_ino: InodeId, name: &[u8], ino: InodeId) -> Result<(), MetaError> {
+        self.link(parent_ino, utf8(name)?, ino)
+    }
+
+    /// RED stub (plan 49-05).
+    pub fn lookup_name(&self, parent_ino: InodeId, name: &[u8]) -> Result<InodeId, MetaError> {
+        self.lookup(parent_ino, utf8(name)?)
+    }
+
+    /// RED stub (plan 49-05).
+    pub fn unlink_name(&self, parent_ino: InodeId, name: &[u8]) -> Result<(), MetaError> {
+        self.unlink(parent_ino, utf8(name)?)
     }
 
     /// True if directory `ino` has no entry but `.` and `..`: the scan of
