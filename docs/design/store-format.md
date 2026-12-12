@@ -7,28 +7,32 @@ change before a freeze, which is a later decision.
 
 The code of the header is `crates/slicefs/src/header.rs`.
 
-## Store format 10
+## Store format 11
 
-The store format of this build is 10 (`FORMAT_NUMBER`). Every object of
-the store is an object of the engine.
+The store format of this build is 11 (`FORMAT_NUMBER`). Every object of
+the store is an object of the engine. The names of the store are in "Store
+layout (format 11)" below.
 
 - A store in a directory has the folders of the engine (`STORE_DIRS` in
-  `crates/slicefs/src/backend/dir.rs`): `pack/`, `name/`, `lease/`, `gc/`,
-  `branch/`, `moved/` and `temp/`, and `local/` for the files of this
-  machine. The engine also makes one lock file `lock-<space>` for each
-  space in the store directory (`crates/storage/src/shared_dir.rs`).
+  `crates/slicefs/src/backend/dir.rs`): `pack/`, `snap/`, `name/`, `lease/`,
+  `gc/`, `branch/`, `moved/` and `temp/`, and `local/` for the files of this
+  machine. The engine also makes the lock files `lock-pack`, `lock-snap` and
+  one `lock-<space>` for each space of values in the store directory
+  (`crates/storage/src/shared_dir.rs`).
 - `local/` is the default journal folder (`--local-dir`): it holds the
   write log of each branch on this machine.
 - `ctl/` is the request spool of a mount (see "The request spool").
 - A store `s3://BUCKET/PREFIX` has no directory. Its journal folder, its
   `ctl/` folder and the file of its store lock are in the folder of the
   store in `--local-dir`.
-- The first line of the header is `slicefs-store 10 ...`. Every format 10
+- The first line of the header is `slicefs-store 11 ...`. Every format 11
   header has the incompat flags `refs` and `engine` (`ENGINE_FLAG`, release
   word `ENGINE_RELEASE`, now `v2.5`). A header with no `engine` flag, or
   with another class for it, is refused (M9).
 - A store of an older format is refused at every open, and nothing in it
-  changes. A header object with a format number below 10 gets M2. A
+  changes. A header object with a format number below 11 gets M2. Thus a
+  format 10 store gets M2 too: its header object has the first line
+  `slicefs-store 10 ...`. A
   directory with a `FORMAT` file (the header file of an older SliceFS) gets
   M21, with the number in the first line of that file. No migration tool
   exists.
@@ -44,6 +48,22 @@ the store is an object of the engine.
   compression": `none` gives level 0, and level 0 is the default level of
   zstd (3). A command that sets no level writes with level 3
   (`DEFAULT_ZSTD_LEVEL`). `--cache-size` is accepted and has no effect.
+
+### Changes from format 10
+
+| Change | Issue | Where on this page |
+|---|---|---|
+| The reference-count map is gone. The root record has four map roots and 164 bytes. | #165 | "Root record", "Layout" |
+| The old S3 keys `PREFIX/pack/<id>` and `PREFIX/root/<key>` are gone. | #419 | "Old names" |
+| The tail of a pack holds its origin (the writer id and a number) under the tail hash. | #281 | "Pack tail" |
+| The key of a pack is the store hash of all bytes of the pack. Packs are at `pack/<h2>/<hex>` on all backends. A record codes a pack as its key and its length. | #281, #419 | "Store layout (format 11)", "Records" |
+| Snapshot objects are at `snap/<h2>/<hex>`. `snap/` is in `STORE_DIRS`. | #281, #419 | "Snapshot object" |
+| A commit record has the field `snap`. A tag and the last commit of a `seed` have a snapshot object. | #281 | "Records", "Which commits get a snapshot object" |
+| The `gc/state` record has two lists of snapshot objects after `doomed`. | #281 | "Records" |
+
+A format 10 store does not open in this build (M2). No migration tool
+exists: [docs/user/upgrade.md](../user/upgrade.md) gives the steps to copy
+the files into a new store.
 
 ## Store layout (format 11)
 
@@ -151,8 +171,9 @@ The last line accepts these points:
   It is not in the key.
 - When a snapshot object has more than about 64,000 pages, its page index
   has two levels.
-- Format 11 removes the `REFCOUNTS` slot of the root record. It does not set
-  the slot to zero.
+- Format 11 removes the slot of the reference-count map from the root
+  record. It does not set the slot to zero. (See "Root record" below: 164
+  bytes, four map roots.)
 - A snapshot has one snapshot object, also at 1,000,000,000 files. The store
   keeps the node bytes of the snapshot two times (see "Snapshot object"
   below).
@@ -346,7 +367,7 @@ The header of a new store (`seed --branch host-a`; the node ID is a sample
 value):
 
 ```
-slicefs-store 10 (engine store: header with feature flags, commits and refs)
+slicefs-store 11 (engine store: hash-keyed packs, snapshot objects, commits and refs)
 node 000102030405060708090a0b0c0d0e0f
 incompat refs v2.5
 incompat engine v2.5
@@ -358,7 +379,7 @@ The header of a new store with the chunk profile 16/64/256 KiB
 `CHUNK_PROFILE_RELEASE`):
 
 ```
-slicefs-store 10 (engine store: header with feature flags, commits and refs)
+slicefs-store 11 (engine store: hash-keyed packs, snapshot objects, commits and refs)
 node 000102030405060708090a0b0c0d0e0f
 incompat refs v2.5
 incompat engine v2.5
@@ -371,7 +392,7 @@ The header of a new store with the hash SHA-256 (`seed --hash sha256`; the
 release word is the value of `HASH_SHA256_RELEASE`):
 
 ```
-slicefs-store 10 (engine store: header with feature flags, commits and refs)
+slicefs-store 11 (engine store: hash-keyed packs, snapshot objects, commits and refs)
 node 000102030405060708090a0b0c0d0e0f
 incompat refs v2.5
 incompat engine v2.5
@@ -383,7 +404,7 @@ The header of a new store with a boundary salt (`seed --boundary-salt` with
 a sample value; the release word is the value of `BOUNDARY_SALT_RELEASE`):
 
 ```
-slicefs-store 10 (engine store: header with feature flags, commits and refs)
+slicefs-store 11 (engine store: hash-keyed packs, snapshot objects, commits and refs)
 node 000102030405060708090a0b0c0d0e0f
 incompat refs v2.5
 incompat engine v2.5
@@ -402,7 +423,7 @@ A header with one unknown flag of each class (three `--format-line`
 options; the names and the release `r-test` are samples):
 
 ```
-slicefs-store 10 (engine store: header with feature flags, commits and refs)
+slicefs-store 11 (engine store: hash-keyed packs, snapshot objects, commits and refs)
 node 000102030405060708090a0b0c0d0e0f
 incompat refs v2.5
 incompat engine v2.5
@@ -420,7 +441,7 @@ Lines are split into words at each space.
 |------|------|-------|
 | First line | `slicefs-store <number> [free text]` | `<number>` is decimal digits. The free text is optional and SliceFS does not read it. |
 | Flag line | `<class> <name> <release>` | Exactly three words. `<class>` is `compat`, `ro_compat` or `incompat`. |
-| Node line | `node <id>` | The random ID of the store. Exactly two words. `<id>` is exactly 32 digits of `0-9` and `a-f` (lowercase) and stands for 16 bytes. At most one node line. It always comes with the incompat flag `refs`, and the flag always comes with the line. A format 10 header has the line. Any other line that starts with the word `node` is an error (M9). |
+| Node line | `node <id>` | The random ID of the store. Exactly two words. `<id>` is exactly 32 digits of `0-9` and `a-f` (lowercase) and stands for 16 bytes. At most one node line. It always comes with the incompat flag `refs`, and the flag always comes with the line. A format 11 header has the line. Any other line that starts with the word `node` is an error (M9). |
 | Hash line | `hash <name>` | Exactly two words. At most one hash line. No hash line means `blake3-256`. |
 | Chunks line | `chunks <min> <avg> <max>` | The FastCDC chunk profile of the store. Exactly four words. The sizes are in bytes, as decimal digits. They are powers of two with min < avg < max, max at most 16 MiB (16777216), and at least the FastCDC minimums (min 64 B, avg 256 B, max 1 KiB). FastCDC must cut a run of zeros at max. At most one chunks line. It always comes with the ro_compat flag `chunk-profile`, and the flag always comes with the line. No chunks line means 4/8/32 KiB. |
 | Boundary-salt line | `boundary-salt <salt>` | The key of the boundary hash of the metadata trees. Exactly two words. `<salt>` is exactly 64 digits of `0-9` and `a-f` (lowercase) and stands for 32 bytes. At most one salt line. It always comes with the ro_compat flag `boundary-salt`, and the flag always comes with the line. No salt line means no salt. Any other line that starts with the word `boundary-salt` is an error (M9). |
@@ -441,8 +462,8 @@ Lines are split into words at each space.
 Parse order:
 
 1. Read the number of the first line. If the first line does not have the
-   form `slicefs-store <number>`, stop (M4). If the number is below 10,
-   stop (M2). If it is above 10, stop (M3). A store of another number can
+   form `slicefs-store <number>`, stop (M4). If the number is below 11,
+   stop (M2). If it is above 11, stop (M3). A store of another number can
    have another header layout, so SliceFS reads no more lines.
 2. Read all other lines in their order. A bad flag line, a flag name that
    occurs two times, two hash lines, and a bad or second node, rehash-of,
@@ -495,7 +516,7 @@ the messages name the first of them in the header.
 
 ## Flag list
 
-Store format 10 has five flags: `KNOWN_FLAGS` is `chunk-profile`,
+Store format 11 has five flags: `KNOWN_FLAGS` is `chunk-profile`,
 `hash-sha256`, `boundary-salt`, `refs` and `engine`.
 
 | Name | Class | Release | What it means |
@@ -504,7 +525,7 @@ Store format 10 has five flags: `KNOWN_FLAGS` is `chunk-profile`,
 | hash-sha256 | incompat | `HASH_SHA256_RELEASE` | The store has objects with SHA-256 IDs (tag 0x12). A build that does not know the flag cannot verify these objects, so it must not open the store. SliceFS writes the flag in the first header of a store with the hash `sha256`: the store of `seed --hash sha256` and the copy of `rehash --to sha256`. |
 | boundary-salt | ro_compat | `BOUNDARY_SALT_RELEASE` | The store has a boundary salt, in its `boundary-salt` line. A build that does not know the flag can read the metadata trees, because a reader follows the node keys and does not cut. It must not write them: it would cut them with another rule (no salt). |
 | refs | incompat | `REFS_RELEASE` | The store has refs (branches, tags and pins) and commit objects that carry the node ID of the store, in its `node` line. A build that does not know refs would not see them, and its collector would free what they keep alive, so it must not open the store. Every new header has the flag. |
-| engine | incompat | `ENGINE_RELEASE` | The store keeps its objects in the engine spaces (`pack/`, `name/`, `branch/` and the others), not in the pack files of older formats. A build that does not know the flag must not open the store. Every format 10 header has the flag. |
+| engine | incompat | `ENGINE_RELEASE` | The store keeps its objects in the engine spaces (`pack/`, `name/`, `branch/` and the others), not in the pack files of older formats. A build that does not know the flag must not open the store. Every format 11 header has the flag. |
 
 The release words are constants in `header.rs`. `CHUNK_PROFILE_RELEASE` and
 `HASH_SHA256_RELEASE` are `v2.3`, `BOUNDARY_SALT_RELEASE` is `v2.4`, and
@@ -694,8 +715,8 @@ M10 and M12 name `{store}/FORMAT`: that is the header object.
 | Id | When | Text |
 |----|------|------|
 | M1 | The store has a tag or a branch, but no header. | `{store} has data but no store header (the tag sys/format is missing). This SliceFS does not open a store with no header.` |
-| M2 | The format number of the header is below 10. | `{store}: store format {n} is not supported: this SliceFS reads format {known}, and no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md).` |
-| M3 | The format number is above 10. | `{store} was made by a newer SliceFS (store format {n}). This SliceFS reads store format {known} only.` |
+| M2 | The format number of the header is below 11 (also a format 10 store). | `{store}: store format {n} is not supported: this SliceFS reads format {known}, and no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md).` |
+| M3 | The format number is above 11. | `{store} was made by a newer SliceFS (store format {n}). This SliceFS reads store format {known} only.` |
 | M4 | The first line does not have the form slicefs-store and a number. Also the first line of a `FORMAT` file with no number. | `{store}: unknown store format {line:?}` |
 | M5 | An unknown incompat flag, for any command. | `{store} uses the feature {name}, which needs SliceFS {release} or later. This SliceFS cannot open it.` |
 | M6 | An unknown ro_compat flag: the mount is read-only (printed on stdout). | `Mounting read-only: {store} uses the feature {name}, which needs SliceFS {release} or later to write.` |
@@ -707,7 +728,7 @@ M10 and M12 name `{store}/FORMAT`: that is the header object.
 | M12 | The header object is not UTF-8 text. | `{store}/FORMAT is not UTF-8 text; it is not a SliceFS store header.` |
 | M16 | `seed` or `mount` with `--chunk-profile` that differs from the profile of the store (also a read-only mount). Nothing in the store changes. | `{store} has the chunk profile {have}; --chunk-profile {want} is another profile. The chunk profile of a store is fixed when the store is made.` |
 | M18 | `seed` with `--boundary-salt` on a store that exists and has another salt (also a store with no salt, and always for `random`). Nothing in the store changes. | `{store} has {have}; --boundary-salt {want} is another salt. The boundary salt of a store is fixed when the store is made.` |
-| M19 | A mount of a store whose root record fields are not prolly trees (a store of a development build with flat maps). Nothing in the store changes. | `{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 10 only, and no migration tool exists. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
+| M19 | A mount of a store whose root record fields are not prolly trees (a store of a development build with flat maps). Nothing in the store changes. | `{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 11 only, and no migration tool exists. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
 | M20 | `seed` into a store that has a header and a branch, and a create of a header when the tag is there. Nothing in the store changes. | `{store}: the store exists: sys/format is there. A store is made one time: use a new directory.` |
 | M21 | A directory with a `FORMAT` file whose first line has a number. | `{store}: store format {n} in a FORMAT file is not supported: this SliceFS keeps the format in the store engine; no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md).` |
 | M22 | `--hash` with another hash than the store has (`seed`, `mount`). | `{store} has the hash {have}; --hash {want} is another hash. The hash of a store is fixed when the store is made: copy the store with` `slicefs rehash --to {want}`. |
@@ -725,7 +746,7 @@ The values in the texts:
 - `{name}` and `{release}`: the words of the flag line. `{name}` in M30: the
   name of the hash.
 - `{n}` in M2, M3 and M21: the format number of the store. `{known}` in M2
-  and M3: 10, the format number of this SliceFS. `{n}` in M7: the number of
+  and M3: 11, the format number of this SliceFS (`FORMAT_NUMBER`). `{n}` in M7: the number of
   requests in the write log.
 - `{have}` in M16: the profile of the store; `{want}`: the profile of the
   option. Each is printed as `<min>/<avg>/<max> KiB`, or in bytes with `B`
@@ -759,8 +780,8 @@ The values in the texts:
   - `node line with no refs flag`
   - `refs flag with no node line`
   - `the feature refs must be incompat`
-  - `a format 10 header needs a node line` (line 1)
-  - `a format 10 header needs the engine flag` (line 1)
+  - `a format 11 header needs a node line` (line 1)
+  - `a format 11 header needs the engine flag` (line 1)
   - `the feature engine must be incompat`
   - `hash sha256 with no hash-sha256 flag`
   - `the feature hash-sha256 must be incompat`
@@ -785,7 +806,7 @@ Texts of other files:
 
 ```
 Mounted          : no
-Store format     : 10
+Store format     : 11
 Chunk profile    : 4/8/32 KiB
 Feature flags    : incompat refs (needs SliceFS v2.5; known here)
                    incompat engine (needs SliceFS v2.5; known here)
@@ -800,7 +821,7 @@ Access           : read-write
 - `Chunk profile`: the FastCDC min/avg/max of the store, from the `chunks`
   line, or 4/8/32 KiB when there is no chunks line (also for an empty store
   with no header).
-- `Feature flags`: `none` (a store that has no flag; every format 10 store
+- `Feature flags`: `none` (a store that has no flag; every format 11 store
   has `refs` and `engine`), or one line for each flag in the form
   `<class> <name> (needs SliceFS <release>; known here)` or
   `... unknown here)`. The order is compat, then ro_compat, then incompat.
@@ -812,7 +833,7 @@ With `--json`, the same data is in five fields:
 
 ```
   "mounted": false,
-  "format": 10,
+  "format": 11,
   "flags": {
     "compat": [],
     "ro_compat": [],
@@ -864,9 +885,13 @@ is `crates/prolly`. The numbers of the choices below come from runs of
 
 ### Layout
 
-The layout is **a: five maps, five prolly trees.** The maps are
-`inode_data`, `dir_data`, `manifest_data`, `xattr_data` and `refcounts`.
-Each map key of the root record points to the root of its own tree.
+The layout is **a: one prolly tree for each map.** Format 11 has four maps:
+`inode_data`, `dir_data`, `manifest_data` and `xattr_data`. Each map key of
+the root record points to the root of its own tree. Formats 8 to 10 had a
+fifth map, `refcounts` (a count for each content key). Format 11 removed it
+(#165): no code reads or writes a count. The text below about layouts b and
+c and the scale table are the record of the choice of Phase 25, when the
+store had five maps.
 
 Key grammar and value encodings (`||` joins bytes; the code is
 `crates/metadata/src/inode.rs`, `dirent.rs`, `xattr.rs` and `store.rs`):
@@ -877,7 +902,6 @@ Key grammar and value encodings (`||` joins bytes; the code is
 | `dir_data` | `ino` of the directory, 8 bytes, big endian, `\|\|` the entry name bytes | child `ino` (8 bytes, little endian) `\|\|` type (1 byte, see below) |
 | `manifest_data` | `ino`, 8 bytes, big endian | the 33-byte `ObjectKey` of the root page of the manifest list of the file (see "Object kinds") |
 | `xattr_data` | `ino`, 8 bytes, big endian, `\|\|` the xattr name bytes | tag (1 byte) `\|\|` the inline value or the 33-byte `ObjectKey` of a spilled value (see below) |
-| `refcounts` | the 33-byte content key | count, `u64`, 8 bytes, little endian |
 
 All keys of one map compare as bytes, so the entries of one directory (or
 the xattrs of one inode) are one key range: `ino BE .. (ino + 1) BE`.
@@ -933,18 +957,19 @@ value is a tag byte, then:
 The tag depends only on the name and value lengths, so equal xattrs give
 equal trees. listxattr is a range scan of the inode prefix, in name byte
 order. A spilled value is metadata: the collector reaches it through the
-xattr tree, and it has no `refcounts` row.
+xattr tree.
 
 The choice came from three layouts, tested on the same edit scripts:
 
-- **a:** five trees, as above.
+- **a:** one tree for each map (then five trees).
 - **b:** one namespace tree, keys `0x01 || ino || kind` (kind 0 inode, 1 dir,
   2 manifest, 3 xattr) and `0x02 || content key` for refcounts.
 - **c:** the same namespace tree, but the refcounts in their own tree.
 
 Directory entries are stored by name (issue #215): one entry per name, in
 place of one list object per directory. The longest key is 263 bytes, below
-`MAX_KEY` (1,024). Refcounts are a prolly map like the others.
+`MAX_KEY` (1,024). In Phase 25, the refcounts were a prolly map like the
+others.
 
 The rules were fixed before the run, and the run did not change them. Rows:
 one real source (two versions of a public source tree), and synthetic
@@ -967,14 +992,16 @@ the rule decided. The refcount signal comes from the synthetic rows only (2
 refcount keys per file). The CPU columns are noisy: the host had a high load
 during the run. They only guard; the node and byte counts decided.
 
-Effect on the collector: one walk per tree, five walks in all. Each tree has
+Effect on the collector: one walk per tree, four walks in all (five
+before format 11). Each tree has
 one value type, so there is no dispatch on a kind byte. Memory stays one
 path of nodes per tree.
 
 ### Root record
 
-The root record has 197 bytes (little endian, fixed width). It is one object
-of kind `K_ROOT`; the tree field of a commit object names it.
+The root record has 164 bytes (little endian, fixed width). It is one object
+of kind `K_ROOT`; the tree field of a commit object names it. The offsets are
+`root_rec` in `crates/metadata/src/store.rs`.
 
 | Offset | Bytes | Field |
 | --- | --- | --- |
@@ -984,17 +1011,18 @@ of kind `K_ROOT`; the tree field of a commit object names it.
 | 49 | 33 | `DIR_DATA` |
 | 82 | 33 | `MANIFEST_DATA` |
 | 115 | 33 | `XATTR_DATA` |
-| 148 | 33 | `REFCOUNTS` |
-| 181 | 8 | `LOGICAL_BYTES` |
-| 189 | 8 | `INODE_COUNT` |
+| 148 | 8 | `LOGICAL_BYTES` |
+| 156 | 8 | `INODE_COUNT` |
 
-Each of the five 33-byte fields is the `ObjectId` of the root node of its
+Each of the four 33-byte fields is the `ObjectId` of the root node of its
 prolly tree. The empty tree is the empty leaf, so every field always has a
-root. (The record of layout b would be 65 bytes, and of layout c 98 bytes.)
+root. (In Phase 25, with five maps, the record of layout a had 197 bytes,
+of layout b 65 bytes, and of layout c 98 bytes.)
 
-At load, the root object of each of the five fields must start with the
-node magic `SPT1` (one read per field). A record of another size, or a field
-that is not a tree root, is refused. A mount of a store whose fields are not
+At load, the root object of each of the four fields must start with the
+node magic `SPT1` (one read per field). A record of another size (also the
+197-byte record of format 10), or a field that is not a tree root, is
+refused. A mount of a store whose fields are not
 tree roots (a development build wrote flat maps) is refused with M19, and
 nothing in the store changes. There is no read path for flat maps.
 
@@ -1155,7 +1183,8 @@ are `ceil(entries / e)`, and each level above is `ceil(previous / f)` until
 one node is left. The nodes are the sum of the levels, and the depth is the
 number of levels. No tree of 100,000,000 or 1,000,000,000 entries was built.
 
-Result for layout a at L 8,192 and `NODE_MAX` 16,384:
+Result for layout a at L 8,192 and `NODE_MAX` 16,384 (measured in Phase 25,
+with the five maps of that time):
 
 | Map | Entries | Depth | Levels, leaves to root | Nodes |
 | --- | --- | --- | --- | --- |
@@ -1172,12 +1201,16 @@ per file). The table was measured with an earlier key grammar (one
 entry per name, inline inode records) the node counts differ. They were not
 measured again. At the base config the same method gives 47,291,816 nodes.
 
+Format 11 has no `refcounts` map. The sum of the four rows that stay is
+12,488,589 nodes. This sum comes from the same measurement; no new run was
+made. The choice of L and `NODE_MAX` used the total with `refcounts`.
+
 One change at 10,000,000 files touches 52 nodes (median of 10 commits, nodes
 read and written; base config: 63).
 
 ### The maps in this build
 
-This build keeps the five maps in the prolly trees of this section
+This build keeps the four maps in the prolly trees of this section
 (`crates/prolly`, used through `crates/metadata/src/pmap.rs`) in the commit,
 read, GC and rehash paths. The edits of each map that are not in the tree
 yet are in an overlay in RAM until a flush or a commit applies them to the
@@ -1202,9 +1235,9 @@ The test `the_kind_numbers_are_fixed` fails when one of them changes.
 | 0 | a chunk of file data | none |
 | 1 | an SFM1 node of a file (`chunk_store::file`) | level 0: chunks (0); higher levels: SFM1 nodes (1) |
 | 2 | a commit object | the root record (3); the parents are weak links and are not followed |
-| 3 | the root record | the five map roots: inode (7), dir (8), manifest (4), xattr (6), refcount (5) |
+| 3 | the root record | the four map roots: inode (7), dir (8), manifest (4), xattr (6) |
 | 4 | a prolly node of `manifest_data` | internal: children (4); leaf: the value of each entry, the root page of a manifest list (9) |
-| 5 | a prolly node of `refcounts` | internal: children (5); leaf: none |
+| 5 | retired: a prolly node of the reference-count map, removed in format 11 (#165); the number is not used again | an object of this kind is damaged data |
 | 6 | a prolly node of `xattr_data` | internal: children (6); leaf: each spilled value (1) |
 | 7 | a prolly node of `inode_data` | internal: children (7); leaf: none |
 | 8 | a prolly node of `dir_data` | internal: children (8); leaf: none |
@@ -1296,7 +1329,9 @@ object. The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
   (`RULE_VERSION`), and the note of a ref has its own version
   (`NOTE_VERSION`). They are part of the store format. Thus a change of one
   of them needs a flag or a new format number, by this policy.
-- Store format 10 puts every object into the engine spaces and the header
-  into the tag `sys/format`. Every format 10 header has the incompat flag
-  `engine`.
+- Store format 10 put every object into the engine spaces and the header
+  into the tag `sys/format`. Store format 11 keeps this. It adds the pack
+  key, the one layout of all backends, the snapshot objects and the root
+  record of four maps (see "Changes from format 10"). Every format 11
+  header has the incompat flag `engine`.
 - The format is not frozen yet.
