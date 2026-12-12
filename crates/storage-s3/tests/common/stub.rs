@@ -427,6 +427,12 @@ impl Stub {
         self.store.lock().unwrap().objects.get(key).map(|o| o.data.clone())
     }
 
+    /// The keys of all objects, in order.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn keys(&self) -> Vec<String> {
+        self.store.lock().unwrap().objects.keys().cloned().collect()
+    }
+
     /// The PUTs of objects that the store answered, since the start.
     #[allow(dead_code, reason = "not each test file uses it")]
     pub fn puts(&self) -> Vec<Put> {

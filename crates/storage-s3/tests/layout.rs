@@ -1,0 +1,317 @@
+//! One layout on all backends (#419, D-02, D-04): one engine workload gives
+//! the same names under the store root on the directory backend and on S3,
+//! and a store moves between the two by a plain copy of its files.
+//!
+//! The S3 side is the stub of `common/stub.rs`: its waits run on paused
+//! tokio time. The engine runs on a `ManualClock`. Each test has a real-time
+//! watchdog.
+
+mod common;
+#[path = "common/stub.rs"]
+#[allow(dead_code, reason = "these tests use a part of the stub")]
+mod stub_server;
+
+use common::{config, paused_shared};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+use storage::{check_key, PackKey, SharedDir, Space};
+use storage_engine::conformance::{node, TestRefs};
+use storage_engine::{collect, Clock, CollectOptions, ManualClock, ObjectId, Reader, Store, Writer};
+use stub_server::Stub;
+
+const LIMIT: Duration = Duration::from_secs(300);
+/// The bucket of `common::config`.
+const BUCKET: &str = "storage-s3";
+/// The spaces of the values.
+const SPACES: [Space; 5] = [Space::Name, Space::Lease, Space::Gc, Space::Branch, Space::Moved];
+
+/// A real-time watchdog: the process aborts when the test has not dropped the
+/// returned sender after `limit`, so a hang fails CI and does not block it.
+fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
+            std::process::abort();
+        }
+    });
+    tx
+}
+
+/// An engine store on these backends, on `clock`, whose writer ids come from
+/// a counter that starts at `base`: one workload gives the same ids on each
+/// backend.
+fn engine(shared: storage::conformance::Shared, scratch: &Path, clock: &Arc<ManualClock>, base: u64) -> Store {
+    let (packs, values) = shared;
+    let mut s = Store::new(packs, values, scratch.to_path_buf());
+    let c: Arc<dyn Clock> = clock.clone();
+    s.clock = c;
+    let next = Arc::new(AtomicU64::new(base));
+    s.ids = Arc::new(move || Ok((1u128 << 100) | u128::from(next.fetch_add(1, Ordering::SeqCst))));
+    s
+}
+
+/// A directory store at `dir`.
+fn dir_store(dir: &Path, scratch: &Path, clock: &Arc<ManualClock>, base: u64) -> Store {
+    let d = SharedDir::shared(dir).unwrap();
+    engine((d.clone(), d), scratch, clock, base)
+}
+
+/// Bytes that do not compress.
+fn noise(n: u64, len: usize) -> Vec<u8> {
+    let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// The objects of one tree: `small` objects of 100 to 3,000 bytes and
+/// `large` objects of 1 MiB (each in a pack of its own), from `seed`.
+fn objects(seed: u64, small: u64, large: u64) -> Vec<Vec<u8>> {
+    let small = (0..small).map(|n| noise(seed + n, 100 + (n as usize * 37) % 2900));
+    let large = (0..large).map(|n| noise(seed + 1_000_000 + n, 1 << 20));
+    small.chain(large).collect()
+}
+
+/// Puts the objects and one node over them: the root, of kind 1.
+fn put_tree(w: &Writer, objects: &[Vec<u8>]) -> ObjectId {
+    let ids: Vec<ObjectId> = objects.iter().map(|o| w.put(o).unwrap()).collect();
+    let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
+    w.put_node(&node(&ids), &refs).unwrap()
+}
+
+/// Every object of the tree of `r` reads back with its bytes.
+fn reads_all(s: &Store, r: &Reader, objects: &[Vec<u8>]) {
+    let ids: Vec<ObjectId> = objects.iter().map(|o| s.object_id(o)).collect();
+    let root = r.commit().root;
+    assert_eq!(r.get(&root).unwrap(), node(&ids), "the root reads back");
+    for (id, want) in ids.iter().zip(objects) {
+        assert!(r.get(id).unwrap() == *want, "object {id:?} reads back");
+    }
+}
+
+/// The workload of the parity tests: an old tag; a branch with 200 small and
+/// 3 large objects; a tag with a snapshot object over the same tree; the old
+/// tag deleted; one round of the collector.
+fn workload(s: &Store) -> Vec<Vec<u8>> {
+    let w = Writer::open(s).unwrap();
+    let old = put_tree(&w, &objects(5_000, 30, 0));
+    w.publish("old", old, 1, b"").unwrap();
+    w.close().unwrap();
+
+    let tree = objects(0, 200, 3);
+    let b = Writer::open_branch(s, "b", &mut |_, _| Ok(())).unwrap();
+    let root = put_tree(&b, &tree);
+    b.commit(root, 1, b"").unwrap();
+    b.close().unwrap();
+
+    let w = Writer::open(s).unwrap();
+    let root = put_tree(&w, &tree);
+    let tag = w.publish_with_snapshot("t", root, 1, b"", &TestRefs).unwrap();
+    w.close().unwrap();
+    assert!(tag.snap.is_some(), "the tag has a snapshot object");
+
+    s.delete_tag("old").unwrap();
+    collect(s, &TestRefs, &CollectOptions::default()).unwrap();
+    tree
+}
+
+/// The files of a directory store, as names relative to its root, without
+/// the per-medium parts (`temp/`, `local/`, `ctl/`, the lock files). Folders
+/// are not names: `open` makes the folders of the spaces, and the `<h2>`
+/// folders stay.
+fn dir_names(root: &Path) -> BTreeSet<String> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+        for e in fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            let rel = p.strip_prefix(base).unwrap().to_str().unwrap().replace('\\', "/");
+            let medium = ["temp", "local", "ctl"].contains(&rel.as_str()) || rel.starts_with("lock-");
+            if medium {
+                continue;
+            }
+            match p.is_dir() {
+                true => walk(base, &p, out),
+                false => {
+                    out.insert(rel);
+                }
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// The keys of the store at `prefix` on the stub, relative to `prefix/`. S3
+/// has no per-medium part under the prefix, so nothing is taken out.
+fn s3_names(stub: &Stub, prefix: &str) -> BTreeSet<String> {
+    let start = format!("{prefix}/");
+    let keys: Vec<String> = stub.keys();
+    keys.iter().filter_map(|k| k.strip_prefix(&start)).map(str::to_string).collect()
+}
+
+/// The part of a shared name: `pack`, `snap` or the folder of a space. Panics
+/// on a name of another form.
+fn part_of(name: &str) -> &'static str {
+    let (first, rest) = name.split_once('/').unwrap_or_else(|| panic!("{name}: not in a part"));
+    match first {
+        "pack" | "snap" => {
+            assert!(PackKey::of_path(rest).is_some(), "{name}: not of the form {first}/<h2>/<hex>");
+            if first == "pack" { "pack" } else { "snap" }
+        }
+        _ => {
+            let space = SPACES.iter().find(|s| s.dir() == first);
+            let space = space.unwrap_or_else(|| panic!("{name}: no shared part"));
+            check_key("layout", rest).unwrap_or_else(|e| panic!("{name}: not a key of a value: {e}"));
+            space.dir()
+        }
+    }
+}
+
+/// The count of names in each part.
+fn parts(names: &BTreeSet<String>) -> BTreeMap<&'static str, usize> {
+    let mut out = BTreeMap::new();
+    for n in names {
+        *out.entry(part_of(n)).or_insert(0) += 1;
+    }
+    out
+}
+
+/// The text of a key in the path of a request.
+fn escape(key: &str) -> String {
+    key.bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// One plain PUT of `data` at `key` (the whole key, with the prefix), with no
+/// signature and no mark; with `If-None-Match: *` when `once`. Gives the
+/// status code.
+fn raw_put(stub: &Stub, key: &str, data: &[u8], once: bool) -> u16 {
+    let addr = stub.url.trim_start_matches("http://");
+    let mut conn = TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let cond = if once { "if-none-match: *\r\n" } else { "" };
+    let head = format!(
+        "PUT /{BUCKET}/{} HTTP/1.1\r\nhost: {addr}\r\ncontent-length: {}\r\n{cond}\r\n",
+        escape(key),
+        data.len()
+    );
+    conn.write_all(head.as_bytes()).unwrap();
+    conn.write_all(data).unwrap();
+    let mut status = String::new();
+    BufReader::new(conn).read_line(&mut status).unwrap();
+    status.split(' ').nth(1).unwrap().parse().unwrap()
+}
+
+/// D-04, D-02: one workload through the engine gives the same names under the
+/// store root on the directory backend and on S3 (the stub), after the
+/// per-medium parts are taken out.
+#[test]
+fn the_same_workload_gives_the_same_names() {
+    let _dog = watchdog("the_same_workload_gives_the_same_names", LIMIT);
+    let clock = ManualClock::new();
+
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let d = dir_store(dir.path(), scratch.path(), &clock, 1);
+    workload(&d);
+    let on_dir = dir_names(dir.path());
+
+    let stub = Stub::start();
+    let cfg = config(&stub.url, "ACCESSKEYTEXT", "SECRETKEYTEXT");
+    let scratch = tempfile::tempdir().unwrap();
+    let s = engine(paused_shared(&cfg), scratch.path(), &clock, 1);
+    workload(&s);
+    let on_s3 = s3_names(&stub, &cfg.prefix);
+
+    // No pack file stops before its last rename: a copy would take it as it
+    // is, and the S3 names do not have the `.new` form.
+    assert!(on_dir.iter().all(|n| !n.ends_with(".new") && !n.ends_with(".part")), "{on_dir:?}");
+    let (dir_parts, s3_parts) = (parts(&on_dir), parts(&on_s3));
+    eprintln!("directory: {dir_parts:?}");
+    eprintln!("S3:        {s3_parts:?}");
+    for part in ["pack", "snap", "name", "branch", "gc"] {
+        assert!(dir_parts.get(part).is_some_and(|n| *n > 0), "the workload wrote no {part}/ name");
+    }
+    assert_eq!(dir_parts, s3_parts, "the same parts with the same count of names");
+    let only_dir: Vec<_> = on_dir.difference(&on_s3).collect();
+    let only_s3: Vec<_> = on_s3.difference(&on_dir).collect();
+    assert!(only_dir.is_empty() && only_s3.is_empty(), "only on the directory: {only_dir:?}\nonly on S3: {only_s3:?}");
+}
+
+/// D-04: a directory store with a branch and a snapshot tag goes to S3 by a
+/// plain copy (one PUT per file, at the same relative key), and an engine
+/// store on S3 reads all of it. The S3 objects go back to a new folder by a
+/// plain copy, and that store reads all of it too.
+#[test]
+fn a_directory_store_moves_to_s3_and_back_by_copy() {
+    let _dog = watchdog("a_directory_store_moves_to_s3_and_back_by_copy", LIMIT);
+    let clock = ManualClock::new();
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let tree = workload(&dir_store(dir.path(), scratch.path(), &clock, 1));
+    let names = dir_names(dir.path());
+
+    let stub = Stub::start();
+    let cfg = config(&stub.url, "ACCESSKEYTEXT", "SECRETKEYTEXT");
+    for name in &names {
+        let data = fs::read(dir.path().join(name)).unwrap();
+        assert_eq!(raw_put(&stub, &format!("{}/{name}", cfg.prefix), &data, false), 200, "{name}");
+    }
+    assert_eq!(s3_names(&stub, &cfg.prefix), names);
+
+    // The ids of new writers do not meet those of the source store.
+    let read = |s: &Store, more_tag: &str| {
+        let r = Reader::open_tag(s, "t", false).unwrap();
+        assert!(r.commit().snap.is_some(), "the tag of the copy has its snapshot object");
+        reads_all(s, &r, &tree);
+        r.close().unwrap();
+        let r = Reader::open_branch(s, "b", false).unwrap();
+        reads_all(s, &r, &tree);
+        r.close().unwrap();
+        // The copy also takes new writes and a round of the collector.
+        let w = Writer::open(s).unwrap();
+        let more = objects(9_000, 20, 0);
+        let root = put_tree(&w, &more);
+        w.publish(more_tag, root, 1, b"").unwrap();
+        w.close().unwrap();
+        collect(s, &TestRefs, &CollectOptions::default()).unwrap();
+        let r = Reader::open_tag(s, more_tag, false).unwrap();
+        reads_all(s, &r, &more);
+        r.close().unwrap();
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let s3 = engine(paused_shared(&cfg), scratch.path(), &clock, 1_000);
+    read(&s3, "more-s3");
+
+    let back = tempfile::tempdir().unwrap();
+    let start = format!("{}/", cfg.prefix);
+    for key in stub.keys() {
+        let Some(name) = key.strip_prefix(&start) else { continue };
+        let to = back.path().join(name);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::write(&to, stub.object(&key).unwrap()).unwrap();
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    // The copy back has the tag that the S3 store published too.
+    let d = dir_store(back.path(), scratch.path(), &clock, 2_000);
+    read(&d, "more-dir");
+    let r = Reader::open_tag(&d, "more-s3", false).unwrap();
+    reads_all(&d, &r, &objects(9_000, 20, 0));
+    r.close().unwrap();
+}
