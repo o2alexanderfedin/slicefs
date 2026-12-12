@@ -7,8 +7,9 @@ use crate::pack::{ENTRY, ID, Loc, TAIL, Table, check, object_id, u32_at};
 use crate::record::{
     Branch, Commit, Gc, Lease, TOMBSTONE, Tag, Tomb, moved_from_bytes, moved_to_bytes,
 };
-use crate::store::{GC_KEY, Refs, Store};
+use crate::store::{GC_KEY, Refs, Store, Tuning};
 use crate::liveness::Verdict;
+use crate::snapshot::{Origin, SnapshotReader};
 use crate::writer::{Writer, drop_marker, finish_tag};
 use object_core::ObjectId;
 use object_core::extsort::{
@@ -19,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use storage::{
-    ErrorKind, PackKey, PackName, Space, TempScratch, Version, WriterId, swap_sure,
+    ErrorKind, PackKey, PackName, SnapName, Space, TempScratch, Version, WriterId, swap_sure,
 };
 
 /// How much a collector does.
@@ -70,6 +71,17 @@ pub struct Collected {
     /// Rounds that doomed nothing because a live name was added or changed
     /// during step 8 (#325). The next round tries again.
     pub skipped: u64,
+    /// Packs that a live snapshot commit names, and their bytes. They stay
+    /// whole with their dead bytes (D-01, owner answer O1): the collector
+    /// does not condemn them, copy from them or doom them.
+    pub frozen: u64,
+    pub frozen_bytes: u64,
+    /// Deleted snapshot objects and their bytes.
+    pub snaps: u64,
+    pub snap_bytes: u64,
+    /// Snapshot objects that no live commit names and whose tail does not
+    /// read. They stay: their writer is not known.
+    pub snaps_damaged: u64,
 }
 
 /// What the live names are, in a size that does not grow with their count:
@@ -132,6 +144,17 @@ enum Look {
 struct Pack {
     name: PackName,
     look: Look,
+    /// Full for its size class (#521), see [`full_class`]: its size is no reason to
+    /// merge it.
+    full: bool,
+}
+
+/// A pack is full for its class when it has one entry of a large object (a
+/// one-entry pack, `large_object_min` or more), or `pack_objects` entries.
+/// A merge of such packs gives as many packs as before.
+fn full_class(t: &Tuning, entries: &[(ObjectId, Loc)]) -> bool {
+    let large = |l: &Loc| l.raw as usize >= t.large_object_min;
+    entries.len() >= t.pack_objects || matches!(entries, [(_, l)] if large(l))
 }
 
 /// A lease and where it is.
@@ -193,6 +216,8 @@ pub fn collect_until(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &
         beaten: store.clock.now(),
         watch: HashMap::new(),
         writers: BTreeSet::new(),
+        floors: HashMap::new(),
+        snaps: Vec::new(),
         out: Collected::default(),
     };
     let mut done = c.run();
@@ -249,6 +274,8 @@ fn acquire(store: &Store, me: WriterId) -> Result<(Gc, Version)> {
         round: gc.round,
         condemned: Vec::new(),
         doomed: gc.doomed,
+        condemned_snaps: Vec::new(),
+        doomed_snaps: gc.doomed_snaps,
         tombs: gc.tombs,
     };
     let bytes = new.to_bytes();
@@ -289,6 +316,11 @@ struct Collector<'a> {
     watch: HashMap<(Space, String, WriterId), Watch>,
     /// The writers of the listed packs, from their tails.
     writers: BTreeSet<WriterId>,
+    /// The floors of the writers that step 3 read after its lists (`None`:
+    /// no writer lease).
+    floors: HashMap<WriterId, Option<u64>>,
+    /// The snapshot objects that step 3 listed.
+    snaps: Vec<SnapName>,
     out: Collected,
 }
 
@@ -308,6 +340,18 @@ impl Seeds {
         nodes.push(node(&c.root, c.kind))?;
         Ok(())
     }
+}
+
+/// What the live snapshot commits keep (D-01, owner answer O1). One entry
+/// for each pack, as for the listed packs.
+#[derive(Default)]
+struct Kept {
+    /// The packs that a live snapshot commit names (its pack list is the
+    /// dictionary of its object). They stay whole.
+    packs: HashSet<PackName>,
+    /// The snapshot objects that a live commit, a lease (`committing`) or a
+    /// hold names.
+    snaps: HashSet<SnapName>,
 }
 
 /// The live set of a round.
@@ -335,14 +379,20 @@ impl Collector<'_> {
         let mut late = BTreeSet::new();
         // The packs that live commits name.
         let mut named = HashSet::new();
+        let mut kept = Kept::default();
         let mut seeds = self.seeds()?;
-        self.roots(None, &mut seeds, None, &mut |p| {
+        let listed = |p: &PackName| known.contains(p);
+        self.roots(None, &mut seeds, None, &listed, &mut kept, &mut |p| {
             if !known.contains(p) {
                 late.insert(*p);
             }
             named.insert(*p);
         })?;
         self.late_packs(&mut packs, &mut places, late)?;
+        for p in packs.iter().filter(|p| kept.packs.contains(&p.name)) {
+            self.out.frozen += 1;
+            self.out.frozen_bytes += p.name.len;
+        }
         self.mark(&mut live, seeds.sure, &packs, &index, true)?;
         let mut sorted = places.finish()?;
         let (_, missing) = self.count(&packs, &sorted, &live, None)?;
@@ -352,8 +402,9 @@ impl Collector<'_> {
         drop(named);
         let (bytes, _) = self.count(&packs, &sorted, &live, Some(&full))?;
         self.out.missing = missing;
-        let mut condemned = self.pick(&packs, &bytes);
-        if condemned.is_empty() {
+        let mut condemned = self.pick(&packs, &bytes, &kept.packs);
+        let snaps = self.unnamed_snaps(&kept)?;
+        if condemned.is_empty() && snaps.is_empty() {
             return Ok(());
         }
         let copied = self.copy(&packs, &mut condemned, &sorted, &live)?;
@@ -368,6 +419,7 @@ impl Collector<'_> {
                 packs.push(Pack {
                     name,
                     look: Look::Good,
+                    full: full_class(&self.store.t, &entries),
                 });
                 for (id, l) in entries {
                     places.push(place(&id, GOOD, n, l.stored))?;
@@ -379,6 +431,7 @@ impl Collector<'_> {
         let names: Vec<PackName> = condemned.iter().map(|n| packs[*n].name).collect();
         self.gc.round += 1;
         self.gc.condemned = names;
+        self.gc.condemned_snaps = snaps.clone();
         self.swap()?;
         let start = self.store.clock.now();
         // Step 7.
@@ -391,7 +444,12 @@ impl Collector<'_> {
         let mut saved = BTreeSet::new();
         let mut seeds = self.seeds()?;
         let mut first = NamesDigest::default();
-        self.roots(Some(&mut saved), &mut seeds, Some(&mut first), &mut |_| {})?;
+        // The packs that step 4 has: a snapshot commit that came after it is
+        // seen here, and its packs stay too.
+        let have: HashSet<PackName> = packs.iter().map(|p| p.name).collect();
+        let listed = |p: &PackName| have.contains(p);
+        let mut kept = Kept::default();
+        self.roots(Some(&mut saved), &mut seeds, Some(&mut first), &listed, &mut kept, &mut |_| {})?;
         // #325: a fork or an adopt makes its new name before its reader ends,
         // so a name that was made after the walk passed its key shows in this
         // second walk. The names are read again after the second read of the
@@ -400,22 +458,27 @@ impl Collector<'_> {
         // no pack. It still ends in the normal way (steps 10 and 11), and the
         // next round tries again.
         let again = self.live_names_digest()?;
-        let doomed = if again == first {
+        let (doomed, doomed_snaps) = if again == first {
             self.mark(&mut live, seeds.sure, &packs, &index, true)?;
             self.mark(&mut live, seeds.held, &packs, &index, false)?;
             // Step 9.
-            let (doomed, moved) = self.decide(&packs, &condemned, &saved, &sorted, &live)?;
+            let (doomed, moved) = self.decide(&packs, &condemned, &saved, &kept.packs, &sorted, &live)?;
             for (name, to) in moved {
                 self.write_moved(name, to)?;
             }
-            doomed
+            // A snapshot object that a commit, a lease or a hold of step 8
+            // names stays.
+            let snaps = snaps.into_iter().filter(|s| !kept.snaps.contains(s)).collect();
+            (doomed, snaps)
         } else {
             self.out.skipped += 1;
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         // Step 10.
         self.gc.condemned = Vec::new();
+        self.gc.condemned_snaps = Vec::new();
         self.gc.doomed = doomed;
+        self.gc.doomed_snaps = doomed_snaps;
         self.swap()?;
         // Step 11.
         self.delete_doomed()
@@ -463,9 +526,11 @@ impl Collector<'_> {
         // The state is only of use when the swaps before worked.
         self.gc.owner = 0;
         self.gc.condemned = Vec::new();
+        self.gc.condemned_snaps = Vec::new();
         match self.store.gc_state()? {
             Some((now, v)) if v == self.version => {
                 self.gc.doomed = now.doomed;
+                self.gc.doomed_snaps = now.doomed_snaps;
                 self.swap()
             }
             // Somebody took over, or a swap has an unknown result.
@@ -475,7 +540,7 @@ impl Collector<'_> {
 
     /// Step 11, and what an earlier collector left.
     fn delete_doomed(&mut self) -> Result<()> {
-        if self.gc.doomed.is_empty() {
+        if self.gc.doomed.is_empty() && self.gc.doomed_snaps.is_empty() {
             return Ok(());
         }
         for part in self.gc.doomed.clone().chunks(256) {
@@ -492,8 +557,81 @@ impl Collector<'_> {
             self.out.bytes += part.iter().map(|p| p.len).sum::<u64>();
             self.beat()?;
         }
+        for part in self.gc.doomed_snaps.clone().chunks(256) {
+            self.store
+                .again(|| self.store.packs.snap_remove(part))
+                .or_else(|e| match e.kind {
+                    ErrorKind::Ambiguous => self.store.packs.snap_remove(part),
+                    _ => Err(e),
+                })?;
+            self.out.snaps += part.len() as u64;
+            self.out.snap_bytes += part.iter().map(|p| p.len).sum::<u64>();
+            self.beat()?;
+        }
         self.gc.doomed = Vec::new();
+        self.gc.doomed_snaps = Vec::new();
         self.swap()
+    }
+
+    /// Step 5 for snapshot objects (D-16, D-08): the listed objects that no
+    /// live commit, lease or hold names (`kept`, step 4). Of these, one
+    /// stays when its writer writes it now: the origin in its tail is of a
+    /// live writer at its floor or above. One whose tail does not read stays
+    /// too, and is counted.
+    ///
+    /// The floor is from a lease read after the list. A writer keeps the
+    /// number of an object at its floor or above until the commit that names
+    /// the object is in its lease. So an object that is not of a live writer
+    /// here is named by a lease or a name that step 8 reads, or by nothing.
+    fn unnamed_snaps(&mut self, kept: &Kept) -> Result<Vec<SnapName>> {
+        let mut out = Vec::new();
+        for name in std::mem::take(&mut self.snaps) {
+            if kept.snaps.contains(&name) {
+                continue;
+            }
+            let Some(origin) = self.snap_origin(name)? else {
+                continue;
+            };
+            let floor = match self.floors.get(&origin.writer) {
+                Some(f) => *f,
+                None => {
+                    let f = self.floor_of(origin.writer)?;
+                    self.floors.insert(origin.writer, f);
+                    f
+                }
+            };
+            if floor.is_none_or(|f| origin.num < f) {
+                out.push(name);
+            }
+            self.beat()?;
+        }
+        Ok(out)
+    }
+
+    /// The origin in the tail of a snapshot object. `None`: it is gone, or
+    /// its tail does not read (counted in `snaps_damaged`).
+    fn snap_origin(&mut self, name: SnapName) -> Result<Option<Origin>> {
+        let store = self.store;
+        let read = |off: u64, buf: &mut [u8]| -> Result<()> {
+            let n = store.again(|| store.packs.snap_read(name, off, buf))?;
+            match n == buf.len() {
+                true => Ok(()),
+                false => Err(corrupt(format_args!("the snapshot object {name} is short"))),
+            }
+        };
+        match SnapshotReader::open(read, name.len, store.hasher) {
+            Ok(object) => Ok(Some(object.origin())),
+            Err(Error::Store(e)) if e.kind == ErrorKind::NotFound => Ok(None),
+            Err(Error::Store(e)) if e.kind == ErrorKind::Corrupt => {
+                self.out.snaps_damaged += 1;
+                Ok(None)
+            }
+            Err(Error::Corrupt(_)) => {
+                self.out.snaps_damaged += 1;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// The floor of a writer from a read of its lease. `None`: it has no
@@ -809,15 +947,30 @@ impl Collector<'_> {
     /// The roots go to sort files and each pack that a commit names to
     /// `on_pack`, so no commit stays in RAM. Names come one page at a time.
     /// A digest of the live names goes to `names` when it is given.
+    ///
+    /// D-01 (O1): the packs of a commit with a snapshot object go to `kept`.
+    /// They stay whole, and each object that the commit reaches is in one of
+    /// them, so the walk does not read the nodes of that commit. A snapshot
+    /// commit with a pack that `listed` does not have (a pack that was moved
+    /// before, or that came after the list) is walked as any other commit.
     fn roots(
         &mut self,
         saved: Option<&mut BTreeSet<PackName>>,
         seeds: &mut Seeds,
         mut names: Option<&mut NamesDigest>,
+        listed: &dyn Fn(&PackName) -> bool,
+        kept: &mut Kept,
         on_pack: &mut dyn FnMut(&PackName),
     ) -> Result<()> {
         let mut add = |c: &Commit, sure: bool, seeds: &mut Seeds| -> Result<()> {
             c.packs.iter().for_each(&mut *on_pack);
+            if let Some(snap) = c.snap {
+                kept.snaps.insert(snap);
+                kept.packs.extend(c.packs.iter().copied());
+                if c.packs.iter().all(listed) {
+                    return Ok(());
+                }
+            }
             seeds.add(c, sure)
         };
         type Add<'a> = dyn FnMut(&Commit, bool, &mut Seeds) -> Result<()> + 'a;
@@ -913,7 +1066,14 @@ impl Collector<'_> {
             listed.push(l);
             Ok(())
         })?;
-        // After the list: the leases. A list can leave a lease out, a read
+        // The snapshot objects, also before the leases (D-16).
+        let mut snaps = Vec::new();
+        self.store.packs.snap_each(&mut |n| {
+            snaps.push(n);
+            Ok(())
+        })?;
+        self.snaps = snaps;
+        // After the lists: the leases. A list can leave a lease out, a read
         // cannot, so the lease of a writer that a tail names and that is not
         // in the list is read when the tail is read (also after the list).
         let leases = self.leases()?;
@@ -929,6 +1089,7 @@ impl Collector<'_> {
             packs.push(Pack {
                 name: l.name,
                 look: if l.sure { Look::Good } else { Look::NotSure },
+                full: false,
             });
         }
         let scratch = Arc::new(TempScratch::new(&self.store.scratch));
@@ -969,6 +1130,7 @@ impl Collector<'_> {
                     Look::NotSure => NOT_SURE,
                     _ => GOOD,
                 };
+                packs[n].full = full_class(&this.store.t, &entries);
                 for (id, l) in entries {
                     places.push(place(&id, good, n, l.stored))?;
                     let pack = n as u64;
@@ -980,6 +1142,7 @@ impl Collector<'_> {
             self.out.damaged += unread;
             self.beat()?;
         }
+        self.floors = floors;
         Ok((packs, index, places))
     }
 
@@ -1000,6 +1163,7 @@ impl Collector<'_> {
                 packs.push(Pack {
                     name,
                     look: Look::OfWriter,
+                    full: full_class(&self.store.t, &entries),
                 });
                 for (id, l) in entries {
                     places.push(place(&id, OF_WRITER, n, l.stored))?;
@@ -1144,13 +1308,25 @@ impl Collector<'_> {
         Ok(Full { bytes, named })
     }
 
-    /// Step 5: the packs to condemn.
-    fn pick(&self, packs: &[Pack], live: &[u64]) -> Vec<usize> {
-        let small = |p: &Pack| p.name.len < self.store.t.pack_bytes as u64 / 8;
-        let good = |p: &&Pack| p.look == Look::Good;
-        let merge = packs.iter().filter(good).filter(|p| small(p)).count() >= self.o.small_packs;
+    /// Step 5: the packs to condemn. A frozen pack (one that a live snapshot
+    /// commit names) is never one of them.
+    ///
+    /// Small packs are merged when there are `small_packs` of them. A small
+    /// pack is below an eighth of `pack_bytes` and below half of the limit of
+    /// the small class, and is not full for its class (#521). The small class
+    /// fills a pack to about its limit, so a full small pack is not small.
+    fn pick(&self, packs: &[Pack], live: &[u64], frozen: &HashSet<PackName>) -> Vec<usize> {
+        let t = &self.store.t;
+        let class = (t.small_pack_bytes.min(t.pack_bytes) as u64).min(self.store.packs.max_pack());
+        let line = (t.pack_bytes as u64 / 8).min(class / 2);
+        let small = |p: &Pack| !p.full && p.name.len < line;
+        let free = |p: &&Pack| p.look == Look::Good && !frozen.contains(&p.name);
+        let merge = packs.iter().filter(free).filter(|p| small(p)).count() >= self.o.small_packs;
         let mut out = Vec::new();
         for (n, p) in packs.iter().enumerate() {
+            if frozen.contains(&p.name) {
+                continue;
+            }
             let dead = p.name.len.saturating_sub(live[n] + TAIL as u64);
             let many = dead > 0 && dead.saturating_mul(self.o.dead_one_of) >= p.name.len;
             let take = match p.look {
@@ -1232,18 +1408,21 @@ impl Collector<'_> {
         Ok(out)
     }
 
-    /// Step 9: the packs to doom, and where the live objects of them are.
+    /// Step 9: the packs to doom, and where the live objects of them are. A
+    /// pack that a lease saved or that a live snapshot commit names (`frozen`,
+    /// from step 8) stays.
     #[allow(clippy::type_complexity, reason = "the packs and their places")]
     fn decide(
         &self,
         packs: &[Pack],
         condemned: &[usize],
         saved: &BTreeSet<PackName>,
+        frozen: &HashSet<PackName>,
         places: &SortedFile<PLACE>,
         live: &Live,
     ) -> Result<(Vec<PackName>, BTreeMap<PackName, BTreeSet<PackName>>)> {
         let mut go: BTreeSet<usize> = condemned.iter().copied().collect();
-        go.retain(|n| !saved.contains(&packs[*n].name));
+        go.retain(|n| !saved.contains(&packs[*n].name) && !frozen.contains(&packs[*n].name));
         // A pack that stays counts for all objects, so more than one look can
         // be needed until nothing changes. Each look can only let more stay.
         loop {
@@ -1330,7 +1509,8 @@ impl Collector<'_> {
         let mut need: BTreeSet<PackKey> = BTreeSet::new();
         let mut todo: Vec<PackKey> = Vec::new();
         let mut seeds = self.seeds()?;
-        self.roots(None, &mut seeds, None, &mut |p| {
+        let mut kept = Kept::default();
+        self.roots(None, &mut seeds, None, &|_| false, &mut kept, &mut |p| {
             if moved.contains_key(&p.key) {
                 todo.push(p.key);
             }
@@ -1632,6 +1812,8 @@ mod tests {
             beaten: s.clock.now(),
             watch: HashMap::new(),
             writers: BTreeSet::new(),
+            floors: HashMap::new(),
+            snaps: Vec::new(),
             out: Collected::default(),
         };
         assert!(c.leases().unwrap().iter().all(|f| f.lease.id != x), "no list shows the lease");
@@ -1645,7 +1827,7 @@ mod tests {
         assert!(c.writers.contains(&x), "the writer of the tails");
         assert_eq!(c.out.damaged, 2);
         let live = vec![0; packs.len()];
-        let picked = c.pick(&packs, &live);
+        let picked = c.pick(&packs, &live, &HashSet::new());
         let name = |n: &usize| packs[*n].name;
         assert!(picked.iter().map(name).all(|p| p != bad_below && p != bad_above), "an unread pack is never condemned");
         assert!(picked.iter().map(name).any(|p| p == below), "a dead pack below the floor is condemned");
@@ -1662,6 +1844,7 @@ mod tests {
         let pack = |n: u8, len: u64| Pack {
             name: PackName { key: PackKey([n; storage::PACK_KEY]), len },
             look: Look::Good,
+            full: false,
         };
         let (live, copy, source) = (414, 470, 607);
         for flip in [false, true] {

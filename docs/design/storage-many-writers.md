@@ -369,6 +369,26 @@ that its pack dictionary names. Step 5 never picks such a pack (see
 [the retention rule](store-format.md#retention)). A snapshot object that
 nothing names goes through condemn, doom and delete, as a pack does.
 
+The collector does not walk the nodes of a commit that has a snapshot object.
+Each object of this commit is in a pack of its dictionary (the list of packs
+in the snapshot object), and these packs stay. Sometimes a pack of the
+dictionary is not in the list of step 3, because it was moved before or it
+came later. Then the collector walks the commit as it walks any other commit.
+
+A snapshot object that nothing names stays while its origin is of a live
+writer at its floor or above. The origin is the writer id and the number in
+the tail of the object. Such a writer builds the object now. A snapshot object
+whose tail does not read stays, and each round counts it.
+
+Step 5 merges small packs. A pack is small when it is below one eighth of the
+pack size and below half of the limit of small packs. Some packs are never
+small:
+
+- a pack with one entry of a large object
+- a pack with the maximum number of entries that a pack can have
+
+A merge of such packs gives the same number of packs as before.
+
 ## Why this is safe
 
 Let P be a pack that is deleted. Let X be an object in P that a published build

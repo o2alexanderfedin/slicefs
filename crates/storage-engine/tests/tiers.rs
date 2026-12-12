@@ -195,9 +195,9 @@ fn pack_counts_per_class() {
     assert_eq!(all.len(), small + one, "no other pack");
 }
 
-/// A round of the collector does not copy one-entry packs again and again:
-/// the first round merges them into an ordinary pack, the second round copies
-/// nothing, and all objects read back.
+/// #521: a round of the collector does not merge one-entry packs of large
+/// objects because of their size (each is below `pack_bytes / 8`). Both
+/// rounds copy nothing and leave the packs, and all objects read back.
 #[test]
 fn a_second_round_copies_no_large_object() {
     let _dog = watchdog("a_second_round_copies_no_large_object", Duration::from_secs(120));
@@ -215,13 +215,11 @@ fn a_second_round_copies_no_large_object() {
     let one = tables(&m).iter().filter(|(_, t)| t.entries.len() == 1).count();
     assert!(one >= 9, "{one} one-entry packs");
 
-    // Round 1 merges the one-entry packs (each is below `pack_bytes / 8`)
-    // into an ordinary pack (#521).
+    let before: BTreeSet<PackName> = tables(&m).into_iter().map(|(n, _)| n).collect();
     let one = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
-    assert!(one.copied > 0, "round 1 merges the small packs: {one:?}");
-    let left = tables(&m).iter().filter(|(_, t)| t.entries.len() == 1).count();
-    assert_eq!(left, 0, "no one-entry pack is left after round 1");
     let after_one: BTreeSet<PackName> = tables(&m).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(one.copied, 0, "round 1 does not merge the one-entry packs: {one:?}");
+    assert_eq!(before, after_one, "round 1 leaves the packs");
     let two = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
     let after_two: BTreeSet<PackName> = tables(&m).into_iter().map(|(n, _)| n).collect();
     assert_eq!(two.copied, 0, "the second round copies nothing");
@@ -230,6 +228,75 @@ fn a_second_round_copies_no_large_object() {
     let r = Reader::open_branch(&s, "b", false).unwrap();
     for (o, id) in objects.iter().zip(&ids) {
         assert_eq!(r.get(id).unwrap(), *o);
+    }
+    r.close().unwrap();
+}
+
+/// #521: when the small class fills packs near `pack_bytes / 8` (as with
+/// 64 MiB packs and 8 MiB small packs), a full small pack is not merged
+/// because of its size. Small packs that a flush sealed early are still
+/// merged, and a second round copies nothing. The sizes are scaled down:
+/// 512 KiB packs, 64 KiB small packs.
+#[test]
+fn full_small_packs_stay_and_early_ones_merge() {
+    let _dog = watchdog("full_small_packs_stay_and_early_ones_merge", Duration::from_secs(120));
+    let t = Tuning {
+        small_object_max: 4 * KIB,
+        large_object_min: 128 * KIB,
+        small_pack_bytes: 64 * KIB,
+        pack_bytes: 512 * KIB,
+        max_object: 256 * KIB,
+        ..Tuning::default()
+    };
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let s = store(&m, &clock, t.clone());
+    let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+    let mut objects: Vec<(ObjectId, Vec<u8>)> = Vec::new();
+    // About ten full small packs of 3 KiB objects.
+    for n in 0..200 {
+        let data = noise(5000 + n, 3 * KIB);
+        objects.push((w.put(&data).unwrap(), data));
+    }
+    w.flush().unwrap();
+    let full: BTreeSet<PackName> = tables(&m)
+        .into_iter()
+        .filter(|(n, _)| n.len as usize > 32 * KIB)
+        .map(|(n, _)| n)
+        .collect();
+    assert!(full.len() >= 8, "{} full small packs", full.len());
+    // Eight small packs that a flush sealed early.
+    for n in 0..16 {
+        let data = noise(6000 + n, 3 * KIB);
+        objects.push((w.put(&data).unwrap(), data));
+        if n % 2 == 1 {
+            w.flush().unwrap();
+        }
+    }
+    let ids: Vec<ObjectId> = objects.iter().map(|(id, _)| *id).collect();
+    let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
+    let root = w.put_node(&node(&ids), &refs).unwrap();
+    w.flush().unwrap();
+    w.commit(root, 1, b"").unwrap();
+    w.close().unwrap();
+    let early = tables(&m).into_iter().filter(|(n, _)| n.len as usize <= 8 * KIB).count();
+    assert!(early >= 8, "{early} early small packs");
+
+    let one = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
+    let after_one: BTreeSet<PackName> = tables(&m).into_iter().map(|(n, _)| n).collect();
+    assert!(one.copied > 0, "round 1 merges the early small packs: {one:?}");
+    assert!(full.is_subset(&after_one), "round 1 leaves the full small packs");
+    let early = tables(&m).into_iter().filter(|(n, _)| n.len as usize <= 8 * KIB).count();
+    assert!(early < 8, "{early} early small packs are left");
+    let two = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
+    let after_two: BTreeSet<PackName> = tables(&m).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(two.copied, 0, "the second round copies nothing");
+    assert_eq!(after_one, after_two, "the second round leaves the packs");
+
+    let again = store(&m, &clock, t);
+    let r = Reader::open_branch(&again, "b", false).unwrap();
+    for (id, data) in &objects {
+        assert_eq!(r.get(id).unwrap(), *data);
     }
     r.close().unwrap();
 }

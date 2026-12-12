@@ -1657,7 +1657,19 @@ impl Writer {
             }
             Ok(())
         };
-        let built = snap_make::make(&self.store, origin, root, kind, refs, packs, get, &mut beat)?;
+        let built = match snap_make::make(&self.store, origin, root, kind, refs, packs, get, &mut beat) {
+            // A long stop of this process can end its lease (or the hold of
+            // `from`), and then a collector can delete the packs that it
+            // needs. That is a lost lease, not a missing object.
+            Err(Error::Missing(what)) => {
+                self.renew()?;
+                if let Some(r) = from {
+                    r.renew()?;
+                }
+                return Err(Error::Missing(what));
+            }
+            r => r?,
+        };
         Ok((built, flight))
     }
 
@@ -2249,6 +2261,7 @@ mod tests {
             condemned: vec![p],
             doomed: Vec::new(),
             tombs: Vec::new(),
+            ..Gc::default()
         };
         set_gc(&s, &state(5, 1, packs[0]));
         let (read, wait) = channel();
