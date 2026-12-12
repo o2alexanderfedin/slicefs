@@ -333,11 +333,14 @@ impl Collector<'_> {
         };
         let known: HashSet<PackName> = packs.iter().map(|p| p.name).collect();
         let mut late = BTreeSet::new();
+        // The packs that live commits name.
+        let mut named = HashSet::new();
         let mut seeds = self.seeds()?;
         self.roots(None, &mut seeds, None, &mut |p| {
             if !known.contains(p) {
                 late.insert(*p);
             }
+            named.insert(*p);
         })?;
         self.late_packs(&mut packs, &mut places, late)?;
         self.mark(&mut live, seeds.sure, &packs, &index, true)?;
@@ -345,7 +348,8 @@ impl Collector<'_> {
         let (_, missing) = self.count(&packs, &sorted, &live, None)?;
         self.mark(&mut live, seeds.held, &packs, &index, false)?;
         // Step 5.
-        let full = self.full(&packs, &sorted, &live)?;
+        let full = self.full(&packs, &sorted, &live, &named)?;
+        drop(named);
         let (bytes, _) = self.count(&packs, &sorted, &live, Some(&full))?;
         self.out.missing = missing;
         let mut condemned = self.pick(&packs, &bytes);
@@ -1100,7 +1104,7 @@ impl Collector<'_> {
         packs: &[Pack],
         places: &SortedFile<PLACE>,
         live: &Live,
-        full: Option<&[u64]>,
+        full: Option<&Full>,
     ) -> Result<(Vec<u64>, u64)> {
         let mut bytes = vec![0u64; packs.len()];
         let mut missing = 0;
@@ -1121,17 +1125,23 @@ impl Collector<'_> {
         Ok((bytes, missing))
     }
 
-    /// The live bytes of each pack when each live object counts for every
-    /// pack that has it.
-    fn full(&self, packs: &[Pack], places: &SortedFile<PLACE>, live: &Live) -> Result<Vec<u64>> {
-        let mut full = vec![0u64; packs.len()];
+    /// What [`holder`] needs of each pack.
+    fn full(
+        &self,
+        packs: &[Pack],
+        places: &SortedFile<PLACE>,
+        live: &Live,
+        named: &HashSet<PackName>,
+    ) -> Result<Full> {
+        let mut bytes = vec![0u64; packs.len()];
         join(places, live, &mut |_, at| {
             for (_, n, stored) in at {
-                full[*n] += u64::from(*stored) + ENTRY as u64;
+                bytes[*n] += u64::from(*stored) + ENTRY as u64;
             }
             Ok(())
         })?;
-        Ok(full)
+        let named = packs.iter().map(|p| named.contains(&p.name)).collect();
+        Ok(Full { bytes, named })
     }
 
     /// Step 5: the packs to condemn.
@@ -1343,15 +1353,27 @@ impl Collector<'_> {
     }
 }
 
-/// The pack that a live object counts for: of the best class, the one with
-/// the fewest dead bytes, then the longer one, then the first one. A copy that
-/// the collector made holds only live objects, so it wins over the pack that
-/// it copied from, in any order of the list: that pack then has nothing live,
-/// and a later round does not copy the same objects again (#325).
-fn holder(packs: &[Pack], full: &[u64], at: &[(u8, usize, u32)]) -> Option<usize> {
+/// Of each pack: its live bytes when each live object counts for every pack
+/// that has it, and if a live commit names it.
+struct Full {
+    bytes: Vec<u64>,
+    named: Vec<bool>,
+}
+
+/// The pack that a live object counts for, so that the count does not depend
+/// on the order of the list (the order of the keys). Of the best class:
+///
+/// 1. the one with the fewest dead bytes. A copy that the collector made holds
+///    only live objects, so it wins over the pack that it copied from: that
+///    pack then has nothing live, and a later round does not copy the same
+///    objects again (#325);
+/// 2. one that a live commit names. Two writers that stored equal objects
+///    have two equal packs (K1): the one of the live commit stays;
+/// 3. the longer one (a merge of small packs wins over them), then the first.
+fn holder(packs: &[Pack], full: &Full, at: &[(u8, usize, u32)]) -> Option<usize> {
     let best = at.first()?.0;
-    let dead = |n: usize| packs[n].name.len.saturating_sub(full[n] + TAIL as u64);
-    let rank = |n: usize| (dead(n), std::cmp::Reverse(packs[n].name.len), n);
+    let dead = |n: usize| packs[n].name.len.saturating_sub(full.bytes[n] + TAIL as u64);
+    let rank = |n: usize| (dead(n), !full.named[n], std::cmp::Reverse(packs[n].name.len), n);
     at.iter().take_while(|a| a.0 == best).map(|a| a.1).min_by_key(|n| rank(*n))
 }
 
@@ -1628,9 +1650,10 @@ mod tests {
         c.writer.close().unwrap();
     }
 
-    /// #325 with pack keys: the list order is the order of the hashes. A live
-    /// object that is in a copy and in the pack it came from counts for the
-    /// copy in both orders; full small packs count for their longer merge.
+    /// #325 and K1 with pack keys: the list order is the order of the hashes.
+    /// A live object that is in a copy and in the pack it came from counts for
+    /// the copy in both orders; of two equal packs, for the one that a live
+    /// commit names; full small packs count for their longer merge.
     #[test]
     fn a_live_object_counts_for_its_copy_in_any_order() {
         let pack = |n: u8, len: u64| Pack {
@@ -1644,12 +1667,22 @@ mod tests {
                 packs.reverse();
             }
             let at_copy = usize::from(!flip);
-            let full = vec![live; 2];
+            // A live commit names the source, not the copy: fewer dead bytes
+            // come first.
+            let named = (0..2).map(|n| n != at_copy).collect();
+            let full = Full { bytes: vec![live; 2], named };
             let at = [(GOOD, 0, 100), (GOOD, 1, 100)];
             assert_eq!(holder(&packs, &full, &at), Some(at_copy), "flip {flip}");
             // A better class wins first.
             let at = [(GOOD, 1 - at_copy, 100), (OF_WRITER, at_copy, 100)];
             assert_eq!(holder(&packs, &full, &at), Some(1 - at_copy), "flip {flip}");
+        }
+        // K1: two equal packs; the one that a live commit names wins.
+        for named in [0, 1] {
+            let packs = vec![pack(1, copy), pack(2, copy)];
+            let full = Full { bytes: vec![live; 2], named: vec![named == 0, named == 1] };
+            let at = [(GOOD, 0, 100), (GOOD, 1, 100)];
+            assert_eq!(holder(&packs, &full, &at), Some(named), "named {named}");
         }
         // Two small packs with only live objects, and their merge.
         let fits = |len: u64| len - TAIL as u64;
@@ -1658,12 +1691,14 @@ mod tests {
             if flip {
                 packs.reverse();
             }
-            let full: Vec<u64> = packs.iter().map(|p| fits(p.name.len)).collect();
+            let bytes = packs.iter().map(|p| fits(p.name.len)).collect();
+            let full = Full { bytes, named: vec![true; 3] };
             let merge = if flip { 0 } else { 2 };
             let at = [(GOOD, 0, 10), (GOOD, 1, 10), (GOOD, 2, 10)];
             assert_eq!(holder(&packs, &full, &at), Some(merge), "flip {flip}");
         }
-        assert_eq!(holder(&[], &[], &[]), None);
+        let none = Full { bytes: Vec::new(), named: Vec::new() };
+        assert_eq!(holder(&[], &none, &[]), None);
     }
 
     /// Finding 5. Holds of commits that are gone: the collector lists the
