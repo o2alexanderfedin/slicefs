@@ -92,9 +92,9 @@ use metadata::testkit::{self, BulkSpec};
 const TREE_FIELDS: [usize; 5] = [16, 16 + 33, 16 + 2 * 33, 16 + 3 * 33, 16 + 4 * 33];
 
 /// The spec of a bulk store of `files` files: 100 files per directory, an
-/// xattr on one file in ten, one refcount entry per file.
+/// xattr on one file in ten.
 fn spec(files: u64) -> BulkSpec {
-    BulkSpec { files, dirs: (files / 100).max(1), xattr_every: 10, refcounts_per_file: 1 }
+    BulkSpec { files, dirs: (files / 100).max(1), xattr_every: 10 }
 }
 
 /// A bulk store of `spec` in a new directory: the directory, its node
@@ -124,12 +124,11 @@ fn heights(cs: &chunk_store::ChunkStore, root: &ObjectKey) -> Vec<u8> {
 #[test]
 #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
 fn a_bulk_store_is_the_store_of_the_product_calls() {
-    let spec = BulkSpec { files: 2_000, dirs: 20, xattr_every: 7, refcounts_per_file: 2 };
+    let spec = BulkSpec { files: 2_000, dirs: 20, xattr_every: 7 };
     let (_dir, io, root) = bulk(&spec);
     let cs = Arc::clone(io.lock().unwrap().store());
     let store = DictMetadataStore::load_from_root(Arc::clone(&io), &root).unwrap();
     assert_eq!(store.inode_count(), spec.inode_count());
-    let tag = put_value(&cs, &testkit::content(0)).unwrap().tag();
     let names: Vec<String> = store.list_directory(1).unwrap().into_iter().map(|e| e.name).collect();
     assert_eq!(names.len() as u64, 2 + spec.dirs);
     let mut seen = 0u64;
@@ -147,7 +146,6 @@ fn a_bulk_store_is_the_store_of_the_product_calls() {
                 true => assert_eq!(store.get_xattr(e.ino, testkit::XATTR_NAME).unwrap(), testkit::xattr_value(i)),
                 false => assert!(store.get_xattr(e.ino, testkit::XATTR_NAME).is_err()),
             }
-            assert_eq!(store.get_refcount(&testkit::refcount_key(tag, i * 2 + 1)), 1);
             seen += 1;
         }
     }
@@ -170,9 +168,6 @@ fn a_bulk_store_is_the_store_of_the_product_calls() {
         if spec.has_xattr(i) {
             api.set_xattr(ino, testkit::XATTR_NAME, &testkit::xattr_value(i)).unwrap();
         }
-        for r in 0..2 {
-            api.increment_refcount(&testkit::refcount_key(tag, i * 2 + r));
-        }
     }
     for ino in 1..spec.next_ino() {
         api.update_inode(&spec.inode_meta(ino)).unwrap();
@@ -181,12 +176,14 @@ fn a_bulk_store_is_the_store_of_the_product_calls() {
     assert_eq!(get_object(&cs2, &api_root).unwrap(), get_object(&cs, &root).unwrap(), "the same root record");
 }
 
-/// Bulk stores of `sizes` files: one change in every tree (create, link,
-/// set_manifest, set_xattr, increment_refcount), then a commit. Each tree
-/// writes at most 2h + 1 and reads at most 3h nodes; at least two trees are
-/// higher in the larger store, and the total grows at most with the heights
-/// (plus 2 nodes per tree, as in `one_change_manifest_commit_grows_with_height`:
-/// the reads of a tree are about 3(h - 1), not a fixed share of h).
+/// Bulk stores of `sizes` files: one change in every tree that the file
+/// system writes (create, link, set_manifest, set_xattr), then a commit.
+/// The count tree (empty, #165) gets no change and writes no node. Each other
+/// tree writes at most 2h + 1 and reads at most 3h nodes; at least two trees
+/// are higher in the larger store, and the total grows at most with the
+/// heights (plus 2 nodes per tree, as in
+/// `one_change_manifest_commit_grows_with_height`: the reads of a tree are
+/// about 3(h - 1), not a fixed share of h).
 fn one_change_in_every_tree(sizes: [u64; 2]) {
     let mut seen = Vec::new();
     for n in sizes {
@@ -199,21 +196,25 @@ fn one_change_in_every_tree(sizes: [u64; 2]) {
         let content = put_value(&cs, b"new content").unwrap();
         store.set_manifest(ino, &[content]).unwrap();
         store.set_xattr(ino, "user.new", b"new value").unwrap();
-        store.increment_refcount(&content);
         store.commit().unwrap();
         let stats = store.last_commit_stats();
         assert_eq!(stats.trees.len(), 5);
         let mut hs = Vec::new();
+        let mut work = 0;
         for t in &stats.trees {
             let h = u64::from(t.height);
             let a = &t.apply;
             println!("n={n} {}: height {h}, entries {}, read {}, written {}", t.name, t.entries, a.nodes_read, a.nodes_written);
+            if t.name == "refcounts" {
+                assert_eq!((t.entries, a.nodes_written), (0, 0), "n={n}: the count tree is empty and gets no change");
+                continue;
+            }
             assert!(a.nodes_written >= 1, "n={n} {}: the change writes a node", t.name);
             assert!(a.nodes_written <= 2 * h + 1, "n={n} {}: wrote {} nodes, height {h}", t.name, a.nodes_written);
             assert!(a.nodes_read <= 3 * h, "n={n} {}: read {} nodes, height {h}", t.name, a.nodes_read);
             hs.push(h);
+            work += a.nodes_read + a.nodes_written;
         }
-        let work: u64 = stats.trees.iter().map(|t| t.apply.nodes_read + t.apply.nodes_written).sum();
         seen.push((hs, work));
     }
     let ((h_small, work_small), (h_large, work_large)) = (&seen[0], &seen[1]);
@@ -222,7 +223,7 @@ fn one_change_in_every_tree(sizes: [u64; 2]) {
     let (sum_small, sum_large) = (h_small.iter().sum::<u64>(), h_large.iter().sum::<u64>());
     println!("total work: {work_small} at heights {h_small:?}, {work_large} at heights {h_large:?}");
     assert!(
-        *work_large <= work_small * sum_large / sum_small + 2 * 5,
+        *work_large <= work_small * sum_large / sum_small + 2 * h_small.len() as u64,
         "work grew faster than the heights: {work_small} at {h_small:?}, {work_large} at {h_large:?}"
     );
 }

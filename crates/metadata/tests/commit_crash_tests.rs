@@ -3,12 +3,12 @@
 //! `MemStore::crash(true)` of the journal of the machine keeps only the
 //! records that a sync made durable, and half of the next one): the head of
 //! the branch is the last commit that returned, and its root loads
-//! to five consistent trees that hold exactly the state of that root
+//! to four consistent trees that hold exactly the state of that root
 //! (PMAP-08, plans 26-05 and 26-12). No sync runs between the node puts of
 //! one commit, so a crash at `AfterApply` or `BeforeSync` drops all of them;
 //! a small pack makes packs seal in the middle of the commit.
 //!
-//! `check_tree` walks the five trees of a root record and checks the rules
+//! `check_tree` walks the four trees of a root record and checks the rules
 //! between them, then compares them with a model that the test keeps (it is
 //! never read back from the store). `random_cuts_replay_to_consistent_trees`
 //! runs seeded random schedules: `PMAP08_SEED` and `PMAP08_CASES` set the
@@ -34,12 +34,11 @@ use storage_engine::{BranchLog, OpenOptions, Store};
 
 /// Offsets of the tree roots in the root record (pinned by the
 /// `root_record_layout` unit test): root dir ino and next ino, then the
-/// five trees.
+/// trees. The empty count map after them is not checked (#165).
 const INODE_DATA: usize = 8 + 8;
 const DIR_DATA: usize = INODE_DATA + KEY_BYTES;
 const MANIFEST_DATA: usize = DIR_DATA + KEY_BYTES;
 const XATTR_DATA: usize = MANIFEST_DATA + KEY_BYTES;
-const REFCOUNTS: usize = XATTR_DATA + KEY_BYTES;
 
 const S_IFMT: u32 = 0o170_000;
 const S_IFDIR: u32 = 0o040_000;
@@ -54,7 +53,8 @@ const FAULTS: [CommitFault; 6] = [
     CommitFault::BeforeRoot,
 ];
 
-const TREES: [TestTree; 5] = [TestTree::Inode, TestTree::Dir, TestTree::Manifest, TestTree::Xattr, TestTree::Refcount];
+/// The trees that the file system changes (no code changes a count, #165).
+const TREES: [TestTree; 4] = [TestTree::Inode, TestTree::Dir, TestTree::Manifest, TestTree::Xattr];
 
 /// Seed of `random_cuts_replay_to_consistent_trees` when `PMAP08_SEED` is not set.
 const DEFAULT_SEED: u64 = 0x2612_0808_5EED;
@@ -162,7 +162,6 @@ struct Model {
     parent: BTreeMap<u64, u64>,
     manifests: BTreeMap<u64, Vec<ObjectKey>>,
     xattrs: Xattrs,
-    refcounts: BTreeMap<ObjectKey, u64>,
 }
 
 /// The (key, value) entries of a tree, in key order.
@@ -204,7 +203,7 @@ fn name_of(k: &[u8], tree: &str) -> Result<String, String> {
     String::from_utf8(k[8..].to_vec()).map_err(|_| format!("{tree}: a name is not UTF-8: {k:?}"))
 }
 
-/// Validate the five trees of `root`, as loaded by `meta`.
+/// Validate the four trees of `root`, as loaded by `meta`.
 ///
 /// The rules between the trees first: every inode record is 56 or 72 bytes
 /// and holds its own ino; every directory has `.` (itself) and `..` (a
@@ -212,7 +211,7 @@ fn name_of(k: &[u8], tree: &str) -> Result<String, String> {
 /// an inode and its type byte is the child's type; every manifest ino and
 /// the ino of every xattr entry (the first 8 key bytes) is an inode; an
 /// xattr is inline exactly when it fits, and every value reads
-/// (`xattr_len`, `read_xattr`); every refcount is at least 1;
+/// (`xattr_len`, `read_xattr`);
 /// `inode_count` is the entry count of the inode tree and `logical_bytes`
 /// the sum of the sizes; `list_directory` gives the entries of the tree.
 /// Then the state equals `want`.
@@ -222,7 +221,6 @@ fn check_tree(meta: &DictMetadataStore, cs: &ChunkStore, root: &ObjectKey, want:
     let dir_entries = walk(cs, &rec, DIR_DATA, "dir_data")?;
     let manifest_entries = walk(cs, &rec, MANIFEST_DATA, "manifest_data")?;
     let xattr_entries = walk(cs, &rec, XATTR_DATA, "xattr_data")?;
-    let refcount_entries = walk(cs, &rec, REFCOUNTS, "refcounts")?;
 
     // inode_data.
     let mut inodes: BTreeMap<u64, Node> = BTreeMap::new();
@@ -303,17 +301,6 @@ fn check_tree(meta: &DictMetadataStore, cs: &ChunkStore, root: &ObjectKey, want:
         xattrs.insert((ino, name), value);
     }
 
-    // refcounts.
-    let mut refcounts: BTreeMap<ObjectKey, u64> = BTreeMap::new();
-    for (k, v) in &refcount_entries {
-        ensure!(k.len() == KEY_BYTES && v.len() == 8, "refcounts: an entry of {} and {} bytes", k.len(), v.len());
-        let key = ObjectKey(k.as_slice().try_into().unwrap());
-        let n = u64::from_le_bytes(v.as_slice().try_into().unwrap());
-        ensure!(n >= 1, "refcounts: {key:?} counts {n}");
-        ensure!(meta.get_refcount(&key) == n, "refcounts: the store reads {} for {key:?}, the tree {n}", meta.get_refcount(&key));
-        refcounts.insert(key, n);
-    }
-
     // The state equals the model.
     ensure!(inodes == want.inodes, "the inodes: tree {inodes:?}\nmodel {:?}", want.inodes);
     let names: BTreeMap<(u64, String), u64> = dirs
@@ -343,7 +330,6 @@ fn check_tree(meta: &DictMetadataStore, cs: &ChunkStore, root: &ObjectKey, want:
         let expect: Vec<String> = want.xattrs.keys().filter(|(i, _)| i == ino).map(|(_, n)| n.clone()).collect();
         ensure!(got == expect, "the xattr names of {ino}: {got:?}, model {expect:?}");
     }
-    ensure!(refcounts == want.refcounts, "the refcounts: tree {refcounts:?}\nmodel {:?}", want.refcounts);
     Ok(())
 }
 
@@ -561,27 +547,10 @@ impl World {
         self.m.xattrs.retain(|(i, _), _| *i != ino);
     }
 
-    fn inc(&mut self, k: u32) {
-        let key = ObjectKey::example(k);
-        self.store.increment_refcount(&key);
-        *self.m.refcounts.entry(key).or_insert(0) += 1;
-    }
-
-    fn dec(&mut self, k: u32) {
-        let key = ObjectKey::example(k);
-        self.store.decrement_refcount(&key);
-        if let Some(n) = self.m.refcounts.get_mut(&key) {
-            *n -= 1;
-            if *n == 0 {
-                self.m.refcounts.remove(&key);
-            }
-        }
-    }
-
-    /// Changes in each of the five trees: a directory with files, xattrs
-    /// (inline, spilled, a replace that spills and a remove), a hard link
-    /// across directories, renames of a file and of an empty directory
-    /// across directories, an rmdir, refcounts up and down.
+    /// Changes in each tree that the file system writes: a directory with
+    /// files, xattrs (inline, spilled, a replace that spills and a remove),
+    /// a hard link across directories, renames of a file and of an empty
+    /// directory across directories, an rmdir.
     fn every_tree(&mut self) {
         let d = self.mkdir(1);
         let e = self.mkdir(d);
@@ -604,12 +573,6 @@ impl World {
         let gone = self.mkdir(e);
         let (p, n) = self.name_of(gone).unwrap();
         self.rmdir(p, &n);
-        for k in [1, 2, 2, 3] {
-            self.inc(k);
-        }
-        self.dec(2);
-        self.dec(3);
-        self.dec(99); // absent: nothing changes
     }
 
     /// `changed` writes, `deleted` unlinks and `created` new files in the
@@ -637,7 +600,7 @@ impl World {
         let dirs = self.dirs();
         let file_names: Vec<(u64, String)> =
             self.m.names.iter().filter(|(_, c)| files.contains(c)).map(|(k, _)| k.clone()).collect();
-        let roll = r.below(100);
+        let roll = r.below(82);
         let done = match roll {
             0..=14 => {
                 let d = r.pick(&dirs).unwrap();
@@ -697,15 +660,7 @@ impl World {
                 let empty: Vec<(u64, String)> = self.empty_dirs().into_iter().filter_map(|e| self.name_of(e)).collect();
                 r.pick(&empty).map(|(p, n)| self.rmdir(p, &n)).is_some()
             }
-            74..=81 => r.pick(&file_names).map(|(p, n)| self.unlink(p, &n)).is_some(),
-            82..=91 => {
-                self.inc(r.range(1, 16) as u32);
-                true
-            }
-            _ => {
-                self.dec(r.range(1, 16) as u32);
-                true
-            }
+            _ => r.pick(&file_names).map(|(p, n)| self.unlink(p, &n)).is_some(),
         };
         if !done {
             self.file(1);
@@ -720,7 +675,7 @@ impl World {
 
     /// Edits of `tree` only (and of the inode tree, for `nlinks`), on `n`
     /// distinct keys: the first key is `files[0]` (with the name `t0` for
-    /// the directory tree, `user.t0` for the xattr tree, refcount key 1000).
+    /// the directory tree, `user.t0` for the xattr tree).
     fn touch(&mut self, tree: TestTree, files: &[u64], n: usize) {
         for (i, f) in files.iter().take(n).enumerate() {
             match tree {
@@ -732,14 +687,14 @@ impl World {
                     self.m.names.insert((1, format!("t{i}")), *f);
                     self.nlinks(*f, true);
                 }
-                TestTree::Refcount => self.inc(1000 + i as u32),
+                TestTree::Refcount => unreachable!("not in TREES: no code changes a count (#165)"),
             }
         }
     }
 }
 
 /// The scenario of the matrix at one fault: a committed root A; changes in
-/// all five trees; the commit fails at `fault`; a power loss; A reloads to
+/// all four trees; the commit fails at `fault`; a power loss; A reloads to
 /// its state; then, on that reloaded store, new changes and a good commit
 /// B; a power loss; B reloads to its state. Returns how many packs the
 /// failed commit sealed.
@@ -911,7 +866,7 @@ fn a_change_in_the_flush_window_of_each_tree_is_kept() {
                             st.unlink(1, "t0").unwrap();
                             st.modify_inode(f0, |m| m.nlinks -= 1).unwrap();
                         }
-                        TestTree::Refcount => st.increment_refcount(&ObjectKey::example(1000)),
+                        TestTree::Refcount => unreachable!("not in TREES (#165)"),
                     }
                 })),
             );
@@ -932,7 +887,7 @@ fn a_change_in_the_flush_window_of_each_tree_is_kept() {
                 w.m.names.remove(&(1, "t0".into()));
                 w.m.inodes.get_mut(&f0).unwrap().nlinks -= 1;
             }
-            TestTree::Refcount => *w.m.refcounts.get_mut(&ObjectKey::example(1000)).unwrap() += 1,
+            TestTree::Refcount => unreachable!("not in TREES (#165)"),
         }
         let b = w.store.commit().unwrap();
         let want = w.m.clone();
@@ -1007,7 +962,7 @@ fn env_u64(name: &str, default: u64) -> u64 {
 }
 
 // Seeded random schedules (create, write, xattr set and remove, hard link,
-// rename across directories, mkdir, rmdir, unlink, refcount changes) with a
+// rename across directories, mkdir, rmdir, unlink) with a
 // random fault point per case. A failure names the case and its seed; run
 // one case again with PMAP08_SEED=<case seed> PMAP08_CASES=1.
 #[test]
