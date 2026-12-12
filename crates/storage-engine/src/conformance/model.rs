@@ -257,18 +257,20 @@ pub fn collector(host: Arc<Host>, log: Shared, rounds: u64) {
             Err(e) => check(&log, &host, "collector", &e),
         }
         for (name, c, packs) in before {
-            if !matches!(store.tag(&name), Ok(now) if now.mark == c.mark) {
-                continue;
-            }
-            for p in packs {
-                if matches!(store.table(p), Ok(None)) {
-                    note(&log, |l| l.wrong.push(format!("a round deleted the pack {p} of the snapshot tag {name}")));
-                }
-            }
+            let mut gone: Vec<String> = packs
+                .into_iter()
+                .filter(|p| matches!(store.table(*p), Ok(None)))
+                .map(|p| format!("a round deleted the pack {p} of the snapshot tag {name}"))
+                .collect();
             if let Some(s) = c.snap
                 && matches!(snap_there(&store, s), Ok(false))
             {
-                note(&log, |l| l.wrong.push(format!("a round deleted the snapshot object of the tag {name}")));
+                gone.push(format!("a round deleted the snapshot object of the tag {name}"));
+            }
+            // Only a tag that has the same commit after these reads was live
+            // all the time: a read can stall while the tag is deleted.
+            if !gone.is_empty() && matches!(store.tag(&name), Ok(now) if now.mark == c.mark) {
+                note(&log, |l| l.wrong.extend(gone));
             }
         }
         store.clock.sleep(Duration::from_secs(3));
