@@ -3,17 +3,21 @@
 //! - Each tag and each head that somebody can see reads back whole.
 //! - Each tag has one winner, and a publish with Ok is there.
 //! - A commit with Ok is never lost, and no number of a branch has two.
-//! - Nothing live is deleted. Dead data is gone in the end.
+//! - Nothing live is deleted. Dead data is gone in the end, except dead
+//!   objects in the packs of a live snapshot tag (they stay whole, O1).
+//! - A collector round deletes no pack and no snapshot object of a snapshot
+//!   tag that is live over the whole round.
 
 use super::sim::{Fate, Host, Sim};
 use super::{Rng, TestRefs, put_tree, read_all, root_of_with, shape};
+use crate::record::Commit;
 use crate::store::{Clock, Store, Tuning};
 use crate::{CollectOptions, Error, Reader, Writer, collect};
 use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use storage::{SharedPacks, Values};
+use storage::{ErrorKind, PackName, SharedPacks, SnapName, Values};
 
 /// Very small sizes, and a list page of two keys.
 pub fn tuning() -> Tuning {
@@ -78,6 +82,8 @@ pub struct Log {
     /// What must not happen.
     pub wrong: Vec<String>,
     pub published: u64,
+    /// Tags published with a snapshot object.
+    pub snapshots: u64,
     pub taken: u64,
     pub reads: u64,
     pub rounds: u64,
@@ -123,16 +129,23 @@ pub fn tag_writer(host: Arc<Host>, log: Shared, seed: u64, builds: u64) {
                     store.clock.sleep(Duration::from_secs(rng.below(20)));
                     w.renew()?;
                 }
-                let mut done = w.publish(&name, root, 2, b"");
+                // D-14: one tag of three gets a snapshot object.
+                let snapshot = rng.below(3) == 0;
+                let publish = || match snapshot {
+                    true => w.publish_with_snapshot(&name, root, 2, b"", &TestRefs),
+                    false => w.publish(&name, root, 2, b""),
+                };
+                let mut done = publish();
                 for _ in 0..4 {
                     if !matches!(done, Err(Error::Unfinished(_))) {
                         break;
                     }
-                    done = w.publish(&name, root, 2, b"");
+                    done = publish();
                 }
                 match done {
                     Ok(c) => note(&log, |l| {
                         l.published += 1;
+                        l.snapshots += u64::from(c.snap.is_some());
                         if let Some(old) = l.tags.insert(name.clone(), c.mark)
                             && old != c.mark
                         {
@@ -229,10 +242,13 @@ fn commit(
     Ok(())
 }
 
-/// Collects, again and again.
+/// Collects, again and again. After each round: a snapshot tag that has the
+/// same commit before and after the round still has its object and each of
+/// its packs that was there before the round (O1).
 pub fn collector(host: Arc<Host>, log: Shared, rounds: u64) {
     let store = store(&host);
     for _ in 0..rounds {
+        let before = snapshot_tags(&store);
         match collect(&store, &TestRefs, &options()) {
             Ok(c) => note(&log, |l| {
                 l.rounds += 1;
@@ -240,7 +256,47 @@ pub fn collector(host: Arc<Host>, log: Shared, rounds: u64) {
             }),
             Err(e) => check(&log, &host, "collector", &e),
         }
+        for (name, c, packs) in before {
+            if !matches!(store.tag(&name), Ok(now) if now.mark == c.mark) {
+                continue;
+            }
+            for p in packs {
+                if matches!(store.table(p), Ok(None)) {
+                    note(&log, |l| l.wrong.push(format!("a round deleted the pack {p} of the snapshot tag {name}")));
+                }
+            }
+            if let Some(s) = c.snap
+                && matches!(snap_there(&store, s), Ok(false))
+            {
+                note(&log, |l| l.wrong.push(format!("a round deleted the snapshot object of the tag {name}")));
+            }
+        }
         store.clock.sleep(Duration::from_secs(3));
+    }
+}
+
+/// The live tags with a snapshot object: the name, the commit, and the packs
+/// of the commit that are there now. A read that fails leaves a tag out.
+fn snapshot_tags(store: &Store) -> Vec<(String, Commit, Vec<PackName>)> {
+    let mut out = Vec::new();
+    for name in store.list_tags("", None, 100).unwrap_or_default() {
+        let Ok(c) = store.tag(&name) else { continue };
+        if c.snap.is_none() {
+            continue;
+        }
+        let there = c.packs.iter().filter(|p| matches!(store.table(**p), Ok(Some(_)))).copied().collect();
+        out.push((name, c, there));
+    }
+    out
+}
+
+/// True when the snapshot object is there.
+fn snap_there(store: &Store, name: SnapName) -> crate::Result<bool> {
+    let mut b = [0u8; 1];
+    match store.again(|| store.packs.snap_read(name, 0, &mut b)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -319,10 +375,18 @@ pub fn check_end(sim: &Arc<Sim>, log: &Shared) -> Vec<String> {
             store.clock.sleep(store.t.expire + store.t.poll);
         }
     }
-    // Only live objects are left.
+    // Only live objects are left, and dead objects in the packs of live
+    // snapshot commits (they stay whole). Only named snapshot objects are
+    // left.
     let mut live = BTreeSet::new();
+    let mut frozen = BTreeSet::new();
+    let mut named = BTreeSet::new();
     let refs = all_readers(&store, "leak", &mut wrong);
     for r in refs {
+        if let Some(s) = r.commit().snap {
+            named.insert(s);
+            frozen.extend(r.commit().packs.iter().copied());
+        }
         let mut add = |id: &crate::ObjectId, _: u8, _: &[u8]| {
             live.insert(*id);
             Ok(())
@@ -334,13 +398,37 @@ pub fn check_end(sim: &Arc<Sim>, log: &Shared) -> Vec<String> {
     let mut left = BTreeSet::new();
     for p in sim.pack_names() {
         match store.table(p) {
+            Ok(Some(_)) if frozen.contains(&p) => {}
             Ok(Some(t)) => left.extend(t.entries.into_iter().map(|(id, _)| id)),
             _ => wrong.push(format!("{p} does not read")),
         }
     }
-    if left != live {
-        let (l, n) = (left.len(), live.len());
-        wrong.push(format!("{l} objects are left, {n} are live"));
+    if !left.is_subset(&live) {
+        let dead = left.difference(&live).count();
+        wrong.push(format!("{dead} dead objects are left outside the packs of snapshot tags"));
+    }
+    let mut kept = BTreeSet::new();
+    for p in &frozen {
+        match store.table(*p) {
+            Ok(Some(t)) => kept.extend(t.entries.into_iter().map(|(id, _)| id)),
+            r => wrong.push(format!("the pack {p} of a snapshot tag: {r:?}")),
+        }
+    }
+    let missing = live.iter().filter(|id| !left.contains(*id) && !kept.contains(*id)).count();
+    if missing > 0 {
+        wrong.push(format!("{missing} live objects are in no pack"));
+    }
+    let mut objects = BTreeSet::new();
+    let each = store.packs.snap_each(&mut |n| {
+        objects.insert(n);
+        Ok(())
+    });
+    if let Err(e) = each {
+        wrong.push(format!("the end: snap_each: {e}"));
+    }
+    if objects != named {
+        let (o, n) = (objects.len(), named.len());
+        wrong.push(format!("{o} snapshot objects are left, live commits name {n}"));
     }
     for (space, what) in [
         (storage::Space::Lease, "lease"),

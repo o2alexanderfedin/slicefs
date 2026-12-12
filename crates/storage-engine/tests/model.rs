@@ -19,11 +19,12 @@ fn nothing_published_is_lost_and_nothing_dead_stays() {
     }
     let runs = var("MODEL_RUNS").unwrap_or(12);
     let first = var("MODEL_FIRST").unwrap_or(0);
-    let (mut published, mut taken, mut reads, mut rounds, mut removed) = (0, 0, 0, 0, 0);
+    let (mut published, mut snapshots, mut taken, mut reads, mut rounds, mut removed) = (0, 0, 0, 0, 0, 0);
     let mut bad = Vec::new();
     for seed in first..first + runs {
         let (wrong, _, log) = random_run(seed, rates_of(seed));
         published += log.published;
+        snapshots += log.snapshots;
         taken += log.taken;
         reads += log.reads;
         rounds += log.rounds;
@@ -37,10 +38,11 @@ fn nothing_published_is_lost_and_nothing_dead_stays() {
         }
     }
     println!(
-        "seeds {first}..{}: {published} published, {taken} taken, {reads} reads, \
-         {rounds} rounds, {removed} packs removed",
+        "seeds {first}..{}: {published} published ({snapshots} with a snapshot object), \
+         {taken} taken, {reads} reads, {rounds} rounds, {removed} packs removed",
         first + runs
     );
     assert!(bad.is_empty(), "seeds {bad:?}");
     assert!(published > runs && reads > 0 && rounds > 0 && removed > 0);
+    assert!(snapshots > 0, "no tag with a snapshot object");
 }
