@@ -1811,3 +1811,79 @@ fn a_collector_round_during_the_copy_frees_nothing_that_the_run_reads() {
     let done = collect_now(&store);
     assert!(done.packs >= 1, "a round after the run frees the old head: {done:?}");
 }
+
+/// The chunks of the content `key`, in order.
+fn entries_of(cs: &chunk_store::ChunkStore, key: ObjectId) -> Vec<ObjectId> {
+    let mut out = Vec::new();
+    chunk_store::file::for_each_entry(cs, key, |id, _| out.push(id)).unwrap();
+    out
+}
+
+/// The content key of `/sub/a.bin` in the tree `root` of `cs`.
+fn sub_a(store: &Path, cs: &Arc<chunk_store::ChunkStore>, root: &ObjectKey) -> ObjectKey {
+    let io = Arc::new(Mutex::new(metadata::store_io::StoreIo::new(store, Arc::clone(cs))));
+    let meta = DictMetadataStore::load_from_root(io, root).unwrap();
+    let sub = meta.lookup(1, "sub").unwrap();
+    let ino = meta.lookup(sub, "a.bin").unwrap();
+    let keys = meta.get_manifest(ino).unwrap();
+    assert_eq!(keys.len(), 1);
+    keys[0]
+}
+
+/// A commit on the branch of `store` with the tree of its head and a tar
+/// view: literal bytes, the chunks of `/sub/a.bin`, literal bytes. Returns
+/// the bytes of the view.
+fn commit_with_a_view(store: &Path) -> Vec<u8> {
+    use metadata::commit::{Commit, View, VIEW_TAR_V1};
+    let (io, log) = common::branch_io(store);
+    let cs = Arc::clone(io.store());
+    let engine = cs.branch_head().unwrap();
+    let head = metadata::commit::read_head(&cs, &engine).unwrap();
+    let file = sub_a(store, &cs, &head.root);
+    let (lead, tail) = (data(21, 1536), data(22, 700));
+    let mut w = chunk_store::file::FileWriter::new();
+    w.write(&cs, &lead).unwrap();
+    chunk_store::file::for_each_entry(&cs, content::to_id(&file), |id, len| w.push_chunk(&cs, id, len).unwrap()).unwrap();
+    w.write(&cs, &tail).unwrap();
+    let root = w.finish(&cs).unwrap();
+    let view = Some(View { kind: VIEW_TAR_V1, root: ObjectKey(root.0) });
+    let c = Commit { tree: head.root, parents: vec![head.commit], time: 1_765_500_000, node: node(store), message: None, view };
+    let key = metadata::store_io::put_object(&cs, metadata::kinds::K_COMMIT, &c.encode()).unwrap();
+    cs.commit_branch(&log, content::to_id(&key), metadata::kinds::K_COMMIT, &engine.note, None).unwrap();
+    drop((io, log));
+    cs.close().unwrap();
+    [lead.as_slice(), &data(13, 30 << 10), &tail].concat()
+}
+
+/// D-2 of Phase 49: rehash copies the tar view of a commit under the new
+/// hash with the same bytes. The copied view has the BLAKE3 tag, no object
+/// of the source hash, and names the same chunk objects as the copied file
+/// (same profile and salt: no second copy of the file data).
+#[test]
+fn rehash_copies_the_tar_view() {
+    let app = common::app(None);
+    let dir = rich_store(Some("sha256"), None);
+    let store = dir.path().join("store");
+    let bytes = commit_with_a_view(&store);
+    let src_head = scan_store(&store).head.unwrap();
+    let src_view = commit_of(&store, &src_head.commit).view.expect("the source commit has a view");
+    assert_eq!(src_view.root.tag(), 0x12);
+
+    let dst = rehash_and_check(&store, "blake3-256", 0x1e);
+    let head = scan_store(&dst).head.unwrap();
+    let view = commit_of(&dst, &head.commit).view.expect("the copy keeps the view");
+    assert_eq!(view.kind, metadata::commit::VIEW_TAR_V1);
+    assert_eq!(view.root.tag(), 0x1e);
+    let io = slicefs_cli::open::store_io_read_only(&app, &dst).unwrap();
+    let cs = Arc::clone(io.store());
+    let ids = file_objects(&cs, content::to_id(&view.root)).unwrap();
+    assert!(ids.iter().all(|id| id.tag() == 0x1e), "no object of the source hash in the copied view");
+    let mut r = chunk_store::file::FileReader::open(&cs, content::to_id(&view.root)).unwrap();
+    assert!(r.read(&cs, 0, bytes.len() + 1).unwrap() == bytes, "the copied view has the bytes of the source view");
+    // The middle entries of the view are the chunks of the copied file.
+    let file = entries_of(&cs, content::to_id(&sub_a(&dst, &cs, &head.root)));
+    let entries = entries_of(&cs, content::to_id(&view.root));
+    assert!(file.len() > 1, "{} chunks", file.len());
+    assert_eq!(entries.len(), file.len() + 2);
+    assert_eq!(&entries[1..=file.len()], &file[..], "the view and the file share their chunk objects");
+}
