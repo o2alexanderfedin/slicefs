@@ -22,6 +22,7 @@ mod pack;
 mod reader;
 mod record;
 pub mod snapshot;
+pub mod snap_make;
 mod store;
 mod writer;
 

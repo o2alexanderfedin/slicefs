@@ -1329,7 +1329,7 @@ mod tests {
     fn info(n: u8, kind: RefKind, name: Option<&str>) -> RefInfo {
         let mut p = Props::new(RefId([n; 16]), kind, 1);
         p.name = name.map(str::to_owned);
-        let head = Commit { mark: 0, number: 1, root: ObjectId([0; slicefs_traits::key::KEY_BYTES]), kind: K_COMMIT, note: Vec::new(), cover: None, packs: Vec::new() };
+        let head = Commit { mark: 0, number: 1, root: ObjectId([0; slicefs_traits::key::KEY_BYTES]), kind: K_COMMIT, note: Vec::new(), cover: None, packs: Vec::new(), snap: None };
         RefInfo { kind, engine_name: name.unwrap_or("x").to_owned(), id: p.id, props: p, head, damaged: None }
     }
 

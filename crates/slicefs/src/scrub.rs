@@ -1663,7 +1663,7 @@ mod tests {
     fn a_ref_label_has_the_name_only_when_the_ref_has_one() {
         use metadata::names::{Props, RefId, RefKind};
         let id = RefId([0xab; 16]);
-        let head = storage_engine::Commit { mark: 0, number: 1, root: chunk_store::ObjectId(ObjectKey::example(1).0), kind: 2, note: Vec::new(), cover: None, packs: Vec::new() };
+        let head = storage_engine::Commit { mark: 0, number: 1, root: chunk_store::ObjectId(ObjectKey::example(1).0), kind: 2, note: Vec::new(), cover: None, packs: Vec::new(), snap: None };
         let mut entry = RefInfo { kind: RefKind::Pin, engine_name: format!("pin/{id}"), id, props: Props::new(id, RefKind::Pin, 0), head, damaged: None };
         let label = RootLabel::of_ref(&entry, 6);
         assert_eq!((label.root(), label.text()), ("ref", "ref ababab"));

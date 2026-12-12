@@ -1,22 +1,120 @@
 //! A reader of one commit. It stays at this commit, also when the branch
 //! moves. It never lists the store: the commit names its packs, and a pack that
 //! the collector deleted has a record that says where its objects are.
+//!
+//! A commit with a snapshot object (D-09) is read from that object: a node
+//! from its node pages, any other object from its pack at the place that the
+//! location table gives. The reader reads no pack table, but those of the
+//! packs that a moved/ record names when a pack of the table is gone.
 
 use crate::error::{Error, Result, corrupt};
 use crate::index::Index;
 use crate::pack::{Loc, check};
 use crate::record::{Commit, Lease};
+use crate::snapshot::SnapshotReader;
 use crate::store::Store;
 use object_core::ObjectId;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use storage::{ErrorKind, Listed, PackName, Space, TempScratch, Version, WriterId, swap_sure};
+use storage::{ErrorKind, Listed, PackName, SharedPacks, SnapName, Space, TempScratch, Version, WriterId, swap_sure};
 
 struct Known {
     index: Index,
     packs: Vec<PackName>,
     /// The packs that were looked at.
     seen: HashSet<PackName>,
+    /// With a snapshot object: the packs of its table that are gone. Their
+    /// objects are found in `index`, which has the tables of the packs that
+    /// their moved/ records name.
+    gone: HashSet<PackName>,
+}
+
+/// The reads of a snapshot object, with the last pages in RAM: a walk of a
+/// tree reads one page many times.
+struct SnapPages {
+    packs: Arc<dyn SharedPacks>,
+    name: SnapName,
+    store: Store,
+    last: Mutex<VecDeque<(u64, Vec<u8>)>>,
+}
+
+/// The pages that a reader of a snapshot object keeps, and the most bytes of
+/// one kept page: at most 8 MiB in all.
+const KEPT_PAGES: usize = 8;
+const KEPT_PAGE: usize = 1 << 20;
+
+impl SnapPages {
+    fn read(&self, off: u64, buf: &mut [u8]) -> Result<()> {
+        if let Some((_, b)) = lock(&self.last).iter().find(|(o, b)| *o == off && b.len() == buf.len()) {
+            buf.copy_from_slice(b);
+            return Ok(());
+        }
+        let n = self.store.again(|| self.packs.snap_read(self.name, off, buf))?;
+        if n != buf.len() {
+            return Err(corrupt(format_args!("the snapshot object {} is short", self.name)));
+        }
+        if buf.len() <= KEPT_PAGE {
+            let mut last = lock(&self.last);
+            if last.len() == KEPT_PAGES {
+                last.pop_front();
+            }
+            last.push_back((off, buf.to_vec()));
+        }
+        Ok(())
+    }
+}
+
+type SnapRead = Box<dyn Fn(u64, &mut [u8]) -> Result<()> + Send + Sync>;
+
+/// The snapshot object of a commit, and the packs of its dictionary.
+struct Snap {
+    /// A `SnapshotReader` is not `Sync`; one call at a time.
+    object: Mutex<SnapshotReader<SnapRead>>,
+    packs: Vec<PackName>,
+}
+
+/// A store error of a snapshot object: Corrupt (or an object that is gone)
+/// is the damage of a commit, as a pack read gives it.
+fn damage(e: Error) -> Error {
+    match e {
+        Error::Store(s) if matches!(s.kind, ErrorKind::Corrupt | ErrorKind::NotFound) => corrupt(s),
+        e => e,
+    }
+}
+
+impl Snap {
+    fn open(store: &Store, name: SnapName, packs: &[PackName]) -> Result<Snap> {
+        let pages = SnapPages {
+            packs: Arc::clone(&store.packs),
+            name,
+            store: store.clone(),
+            last: Mutex::new(VecDeque::new()),
+        };
+        let read: SnapRead = Box::new(move |off, buf| pages.read(off, buf));
+        let object = SnapshotReader::open(read, name.len, store.hasher).map_err(damage)?;
+        // The packs of the commit are the dictionary, in its order (the
+        // record keeps them sorted, as the dictionary is).
+        if object.pack_count() != packs.len() as u64 {
+            return Err(corrupt(format_args!("the snapshot object {name} does not have the packs of its commit")));
+        }
+        Ok(Snap { object: Mutex::new(object), packs: packs.to_vec() })
+    }
+
+    /// The kind and the bytes of a node, checked against its id.
+    fn node(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
+        Ok(lock(&self.object).node(id).map_err(damage)?.map(|(_, b)| b))
+    }
+
+    /// The pack and the place of an object in the table.
+    fn place(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
+        let Some(loc) = lock(&self.object).place(id).map_err(damage)? else {
+            return Ok(None);
+        };
+        match self.packs.get(loc.pack as usize) {
+            Some(p) => Ok(Some((*p, loc))),
+            None => Err(corrupt("a place of the snapshot object has no pack")),
+        }
+    }
 }
 
 /// The lease of a reader, which keeps the commit.
@@ -36,6 +134,8 @@ pub struct Reader {
     hold: Option<Mutex<Hold>>,
     /// Reads every pack, not one commit: an object that is not there is Missing.
     every: bool,
+    /// The snapshot object of the commit, when it has one.
+    snap: Option<Snap>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -79,6 +179,7 @@ impl Reader {
             note: Vec::new(),
             cover: None,
             packs,
+            snap: None,
         };
         let mut r = Self::at(store, commit, None)?;
         r.every = true;
@@ -143,18 +244,27 @@ impl Reader {
 
     fn at(store: &Store, commit: Commit, hold: Option<Mutex<Hold>>) -> Result<Reader> {
         let scratch = Arc::new(TempScratch::new(&store.scratch));
+        let snap = match commit.snap {
+            Some(name) => Some(Snap::open(store, name, &commit.packs)?),
+            None => None,
+        };
         let r = Reader {
             store: store.clone(),
             known: Mutex::new(Known {
                 index: Index::new(scratch, store.t.index_in_ram, store.t.index_cache),
                 packs: Vec::new(),
                 seen: HashSet::new(),
+                gone: HashSet::new(),
             }),
             commit,
             hold,
             every: false,
+            snap,
         };
-        r.load(&mut lock(&r.known), r.commit.packs.clone())?;
+        // A reader of a snapshot object reads no pack table.
+        if r.snap.is_none() {
+            r.load(&mut lock(&r.known), r.commit.packs.clone())?;
+        }
         Ok(r)
     }
 
@@ -199,7 +309,7 @@ impl Reader {
     /// Reads objects, in the order of the ids. The caller bounds the bytes.
     /// An object that is not there is Corrupt: the commit needs it.
     pub fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
-        match read_located(&self.store, self, ids) {
+        match self.read(ids) {
             // With no lease the collector could delete the commit: that is no
             // damage.
             Err(Error::Corrupt(_)) if !self.hold_alive()? => Err(Error::LeaseLost),
@@ -207,11 +317,38 @@ impl Reader {
         }
     }
 
+    /// Reads objects: a node of a snapshot object from the object, the rest
+    /// from the packs.
+    fn read(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
+        let Some(snap) = &self.snap else {
+            return read_located(&self.store, self, ids);
+        };
+        let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(ids.len());
+        let mut rest = Vec::new();
+        for id in ids {
+            let node = snap.node(id)?;
+            if node.is_none() {
+                rest.push(*id);
+            }
+            out.push(node);
+        }
+        if !rest.is_empty() {
+            let mut got = read_located(&self.store, self, &rest)?.into_iter();
+            for o in out.iter_mut().filter(|o| o.is_none()) {
+                *o = got.next();
+            }
+        }
+        Ok(out.into_iter().flatten().collect())
+    }
+
     /// The bytes of the object before compression, as the table of its pack
     /// says, or `None` when no pack of the commit has it. No read of the data,
     /// so a caller can bound the bytes of a batch before it reads, and can tell
     /// an object that no pack has from one whose bytes are bad.
     pub fn len_of(&self, id: &ObjectId) -> Result<Option<u32>> {
+        if let Some(snap) = &self.snap {
+            return Ok(snap.place(id)?.map(|(_, l)| l.raw));
+        }
         Ok(lock(&self.known).index.find(id)?.map(|l| l.raw))
     }
 
@@ -222,6 +359,9 @@ impl Reader {
 
     /// The object is in one of the packs of the commit. No read of the data.
     pub(crate) fn has(&self, id: &ObjectId) -> Result<bool> {
+        if let Some(snap) = &self.snap {
+            return Ok(snap.place(id)?.is_some());
+        }
         Ok(lock(&self.known).index.find(id)?.is_some())
     }
 
@@ -329,6 +469,18 @@ impl Reader {
 
 impl Places for Reader {
     fn place(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
+        if let Some(snap) = &self.snap {
+            let Some((pack, loc)) = snap.place(id)? else {
+                return Ok(None);
+            };
+            let known = lock(&self.known);
+            if !known.gone.contains(&pack) {
+                return Ok(Some((pack, loc)));
+            }
+            // The pack is gone: its moved/ record named the packs of `index`.
+            let found = known.index.find(id)?;
+            return Ok(found.map(|l| (known.packs[l.pack as usize], l)));
+        }
         let known = lock(&self.known);
         let found = known.index.find(id)?;
         Ok(found.map(|l| (known.packs[l.pack as usize], l)))
@@ -337,6 +489,7 @@ impl Places for Reader {
     fn relocate(&self, gone: &[PackName]) -> Result<bool> {
         let moved = self.moved(gone)?;
         let mut known = lock(&self.known);
+        known.gone.extend(gone.iter().copied());
         // The newer place of an object counts, so a pack that is known
         // already is read again.
         for m in &moved {

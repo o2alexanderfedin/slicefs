@@ -20,7 +20,8 @@ use crate::liveness::{Alive, Verdict, judge};
 use crate::pack::{self, ENTRY, Loc, Origin, TAIL};
 use crate::reader::{Places, Reader, read_located};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
-use crate::store::{SliceScope, Store, Tuning, key_of};
+use crate::snap_make::{self, Built, GetMany};
+use crate::store::{Refs, SliceScope, Store, Tuning, key_of};
 use object_core::ObjectId;
 use object_core::hash::ObjectHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -270,6 +271,20 @@ impl Drop for Stream<'_> {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The number of a snapshot object in the in-flight set of its writer
+/// (`State::writing`): the floor rule of the collector keeps the object while
+/// it is there. It leaves the set on drop, on each path.
+struct InFlight<'a> {
+    w: &'a Writer,
+    num: u64,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.w.state().writing.remove(&self.num);
+    }
 }
 
 impl State {
@@ -541,6 +556,7 @@ impl Writer {
             note: note.to_vec(),
             cover: None,
             packs: from.commit().packs.clone(),
+            snap: None,
         })
     }
 
@@ -1460,6 +1476,7 @@ impl Writer {
             note: note.to_vec(),
             cover: None,
             packs,
+            snap: None,
         };
         self.make_tag(&key, commit, Some(cut))
     }
@@ -1482,6 +1499,86 @@ impl Writer {
         }
         let commit = Self::adopted(&self.store, from, root, kind, note)?;
         self.make_tag(&key, commit, None)
+    }
+
+    /// [`Writer::publish`] with a snapshot metadata object (OBJ-02, D-09): the
+    /// object has every tree node of the commit and the place of every packed
+    /// object that it reaches; the commit names it, and its packs are the
+    /// dictionary of the object. `refs` gives the links of the nodes.
+    pub fn publish_with_snapshot(&self, tag: &str, root: ObjectId, kind: u8, note: &[u8], refs: &dyn Refs) -> Result<Commit> {
+        let key = key_of(tag)?;
+        let _one = lock(&self.tag);
+        if let Some(done) = self.settle(&key, root, kind, note)? {
+            return Ok(done);
+        }
+        let (cut, packs) = self.prepare(&root)?;
+        let (built, _flight) = self.build_snapshot(root, kind, refs, &packs, &|ids| self.get_many(ids), None)?;
+        let commit = Commit {
+            mark: self.store.random()?,
+            number: 1,
+            root,
+            kind,
+            note: note.to_vec(),
+            cover: None,
+            packs: built.packs,
+            snap: Some(built.name),
+        };
+        self.make_tag(&key, commit, Some(cut))
+    }
+
+    /// [`Writer::publish_from`] with a snapshot metadata object, as
+    /// [`Writer::publish_with_snapshot`]. The nodes are read through `from`.
+    pub fn publish_from_with_snapshot(
+        &self,
+        tag: &str,
+        from: &Reader,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        refs: &dyn Refs,
+    ) -> Result<Commit> {
+        let key = key_of(tag)?;
+        let _one = lock(&self.tag);
+        if let Some(done) = self.settle(&key, root, kind, note)? {
+            return Ok(done);
+        }
+        let commit = Self::adopted(&self.store, from, root, kind, note)?;
+        let (built, _flight) = self.build_snapshot(root, kind, refs, &commit.packs, &|ids| from.get_many(ids), Some(from))?;
+        let commit = Commit { packs: built.packs, snap: Some(built.name), ..commit };
+        self.make_tag(&key, commit, None)
+    }
+
+    /// Builds and stores the snapshot object of a commit (`snap_make`). Its
+    /// origin number comes from the pack number counter and stays in the
+    /// in-flight set until the returned guard is dropped: the caller drops it
+    /// after the commit is in the lease (D-16). The build renews the lease of
+    /// this writer, and the hold of `from`, every `Tuning::renew_every`.
+    fn build_snapshot(
+        &self,
+        root: ObjectId,
+        kind: u8,
+        refs: &dyn Refs,
+        packs: &[PackName],
+        get: &GetMany<'_>,
+        from: Option<&Reader>,
+    ) -> Result<(Built, InFlight<'_>)> {
+        let flight = InFlight { w: self, num: self.take_num() };
+        let origin = crate::snapshot::Origin { writer: self.id, num: flight.num };
+        let every = self.store.t.renew_every();
+        let mut renewed = self.store.clock.now();
+        let mut beat = || -> Result<()> {
+            let now = self.store.clock.now();
+            if now.saturating_sub(renewed) >= every {
+                self.renew()?;
+                if let Some(r) = from {
+                    r.renew()?;
+                }
+                renewed = now;
+            }
+            Ok(())
+        };
+        let built = snap_make::make(&self.store, origin, root, kind, refs, packs, get, &mut beat)?;
+        Ok((built, flight))
     }
 
     /// Finishes an earlier tag with an unknown result. Gives its commit when it
@@ -1605,6 +1702,13 @@ impl Writer {
         self.commit_at(root, kind, note, None)
     }
 
+    /// [`Writer::commit`] with a snapshot metadata object, as
+    /// [`Writer::publish_with_snapshot`]: for the end of a seed. A timed
+    /// commit of a branch gets none (D-16).
+    pub fn commit_with_snapshot(&self, root: ObjectId, kind: u8, note: &[u8], refs: &dyn Refs) -> Result<Commit> {
+        self.commit_with(root, kind, note, None, Some(refs))
+    }
+
     /// The same, with the position of the journal that the commit covers.
     pub(crate) fn commit_at(
         &self,
@@ -1613,7 +1717,27 @@ impl Writer {
         note: &[u8],
         cover: Option<(u128, u64)>,
     ) -> Result<Commit> {
+        self.commit_with(root, kind, note, cover, None)
+    }
+
+    /// A commit, with a snapshot object when `refs` is given. The object is
+    /// built before `held` is taken: the build reads the store for a long time.
+    pub(crate) fn commit_with(
+        &self,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        cover: Option<(u128, u64)>,
+        refs: Option<&dyn Refs>,
+    ) -> Result<Commit> {
         let (cut, packs) = self.prepare(&root)?;
+        let (packs, snap, _flight) = match refs {
+            None => (packs, None, None),
+            Some(refs) => {
+                let (built, flight) = self.build_snapshot(root, kind, refs, &packs, &|ids| self.get_many(ids), None)?;
+                (built.packs, Some(built.name), Some(flight))
+            }
+        };
         let mut held = lock(&self.held);
         let before = match (&held.place, held.unsure) {
             (Place::Branch(b), true) => Some(b.marks.last().copied()),
@@ -1645,6 +1769,7 @@ impl Writer {
             note: note.to_vec(),
             cover,
             packs,
+            snap,
         };
         let mut marks = old.marks.clone();
         marks.push(mark);

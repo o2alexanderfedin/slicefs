@@ -5,7 +5,8 @@
 //! the object to a local spool file. A [`SnapshotReader`] reads the object by
 //! ranges: one read for the tail and the roots of the indexes (for a small
 //! object, the whole object), then only the pages that a lookup needs.
-//! Nothing in the store writes this object yet (plan 48-11 does).
+//! The engine writes one at a tag, a seed and an explicit snapshot
+//! (`snap_make`), and a reader of such a commit reads from it.
 //!
 //! # The parts, in order
 //!
@@ -1044,6 +1045,15 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
     /// if it is not in the object. `Loc::pack` is the index of the pack in
     /// the dictionary.
     pub fn location(&self, id: &ObjectId) -> Result<Option<(ObjectId, u64, Loc)>> {
+        let Some(loc) = self.place(id)? else { return Ok(None) };
+        let (key, len) = self.pack(loc.pack as u32)?;
+        Ok(Some((key, len, loc)))
+    }
+
+    /// The place of an object with no read of the dictionary, or `None` if it
+    /// is not in the object. `Loc::pack` is the index of the pack in the
+    /// dictionary (checked against the count of the dictionary).
+    pub fn place(&self, id: &ObjectId) -> Result<Option<Loc>> {
         let s = self.secs[LOCS];
         let mut cache = None;
         let Some((p, e)) = self.find(&s, &id.0, &mut cache)? else { return Ok(None) };
@@ -1053,9 +1063,7 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
         let found = (0..n).find(|i| page[i * LOC_ENTRY..i * LOC_ENTRY + ID] == id.0);
         let Some(i) = found else { return Ok(None) };
         let (_, loc) = self.loc_at(&page, i)?;
-        drop(page);
-        let (key, len) = self.pack(loc.pack as u32)?;
-        Ok(Some((key, len, loc)))
+        Ok(Some(loc))
     }
 
     fn loc_at(&self, page: &[u8], i: usize) -> Result<(ObjectId, Loc)> {

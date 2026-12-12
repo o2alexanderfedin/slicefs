@@ -159,7 +159,7 @@ fn snaps(p: &dyn SharedPacks) -> Vec<SnapName> {
 }
 
 /// A reader of a stored snapshot object.
-fn open_snap(p: &dyn SharedPacks, s: &Store, name: SnapName) -> SnapshotReader<impl Fn(u64, &mut [u8]) -> storage_engine::Result<()> + '_> {
+fn open_snap<'a>(p: &'a dyn SharedPacks, s: &Store, name: SnapName) -> SnapshotReader<impl Fn(u64, &mut [u8]) -> storage_engine::Result<()> + 'a> {
     let read = move |off: u64, buf: &mut [u8]| -> storage_engine::Result<()> {
         let n = p.snap_read(name, off, buf)?;
         assert_eq!(n, buf.len(), "a short read of a snapshot object");

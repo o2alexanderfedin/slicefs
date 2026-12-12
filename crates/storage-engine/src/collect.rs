@@ -1726,6 +1726,7 @@ mod tests {
             note: Vec::new(),
             cover: None,
             packs: Vec::new(),
+            snap: None,
         };
         let lease = Lease {
             id: WriterId(77),
