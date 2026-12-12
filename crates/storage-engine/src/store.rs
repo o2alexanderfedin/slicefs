@@ -1,7 +1,7 @@
 //! A store, and what all its users share: limits, retries, tables, tags.
 
 use crate::error::{Error, Result, bad, corrupt};
-use crate::pack::{self, Loc};
+use crate::pack::{self, Table};
 use crate::record::{Branch, Commit, Gc, TOMBSTONE, Tag, moved_from_bytes};
 use object_core::ObjectId;
 use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
@@ -356,7 +356,7 @@ pub struct Store {
 }
 
 /// Takes a pack and its table.
-type OnTable<'a> = dyn FnMut(PackName, Option<Vec<(ObjectId, Loc)>>) -> Result<()> + 'a;
+type OnTable<'a> = dyn FnMut(PackName, Option<Table>) -> Result<()> + 'a;
 
 /// The tries of a call that changed nothing.
 const TRIES: u32 = 4;
@@ -448,9 +448,9 @@ impl Store {
         }
     }
 
-    /// The table of a pack. `None`: the pack is gone. One wrong read is no
-    /// damage.
-    pub(crate) fn table(&self, name: PackName) -> Result<Option<Vec<(ObjectId, Loc)>>> {
+    /// The table of a pack and its origin. `None`: the pack is gone. One wrong
+    /// read is no damage.
+    pub(crate) fn table(&self, name: PackName) -> Result<Option<Table>> {
         let read = || self.again(|| pack::read_table(&*self.packs, name));
         for _ in 0..2 {
             match read() {

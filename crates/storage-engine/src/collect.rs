@@ -3,7 +3,7 @@
 
 use crate::error::{Error, Result, corrupt};
 use crate::index::Index;
-use crate::pack::{ENTRY, ID, Loc, TAIL, check, object_id, u32_at};
+use crate::pack::{ENTRY, ID, Loc, Origin, TAIL, Table, check, object_id, u32_at};
 use crate::record::{
     Branch, Commit, Gc, Lease, TOMBSTONE, Tag, Tomb, moved_from_bytes, moved_to_bytes,
 };
@@ -285,7 +285,7 @@ struct Collector<'a> {
     /// The time of the last renewal.
     beaten: Duration,
     watch: HashMap<(Space, String, WriterId), Watch>,
-    /// The writers of the listed packs.
+    /// The writers of the listed packs, from their tails.
     writers: BTreeSet<WriterId>,
     out: Collected,
 }
@@ -504,6 +504,13 @@ impl Collector<'_> {
         }
         self.gc.doomed = Vec::new();
         self.swap()
+    }
+
+    /// The floor of a writer from a read of its lease. `None`: it has no
+    /// lease, or it is a reader.
+    fn floor_of(&self, writer: WriterId) -> Result<Option<u64>> {
+        let found = self.lease(Space::Lease, writer.to_string())?;
+        Ok(found.filter(|f| !f.lease.reader).map(|f| f.lease.floor))
     }
 
     /// All leases, also those in branches.
@@ -916,26 +923,22 @@ impl Collector<'_> {
             listed.push(l);
             Ok(())
         })?;
-        // A list can leave a lease out, a read cannot.
-        self.writers.extend(listed.iter().map(|l| l.name.writer));
+        // After the list: the leases. A list can leave a lease out, a read
+        // cannot, so the lease of a writer that a tail names and that is not
+        // in the list is read when the tail is read (also after the list).
         let leases = self.leases()?;
-        let floors: HashMap<WriterId, u64> = leases
+        let mut floors: HashMap<WriterId, Option<u64>> = leases
             .iter()
             .filter(|f| !f.lease.reader)
-            .map(|f| (f.lease.id, f.lease.floor))
+            .map(|f| (f.lease.id, Some(f.lease.floor)))
             .collect();
         let mut packs = Vec::new();
         let mut at = HashMap::new();
         for l in &listed {
-            let of_writer = floors.get(&l.name.writer).is_some_and(|f| l.name.num >= *f);
             at.insert(l.name, packs.len());
             packs.push(Pack {
                 name: l.name,
-                look: match (of_writer, l.sure) {
-                    (true, _) => Look::OfWriter,
-                    (_, false) => Look::NotSure,
-                    _ => Look::Good,
-                },
+                look: if l.sure { Look::Good } else { Look::NotSure },
             });
         }
         let scratch = Arc::new(TempScratch::new(&self.store.scratch));
@@ -945,9 +948,43 @@ impl Collector<'_> {
         let names: Vec<PackName> = listed.iter().map(|l| l.name).collect();
         for part in names.chunks(64) {
             let mut damaged = 0;
-            self.store.tables(part, &mut |name, table| {
+            let mut seen = BTreeSet::new();
+            let this = &*self;
+            this.store.tables(part, &mut |name, table| {
                 let n = at[&name];
-                let Some(entries) = table else {
+                // The writer and the number of the pack come from its tail (a
+                // hash key names no writer). A pack whose table does not read
+                // has only its name for now; plan 48-08 removes the name
+                // fields.
+                let origin = match &table {
+                    Some(t) => {
+                        let named = Origin {
+                            writer: name.writer,
+                            num: name.num,
+                        };
+                        debug_assert_eq!(t.origin, named, "the tail and the name of a pack");
+                        t.origin
+                    }
+                    None => Origin {
+                        writer: name.writer,
+                        num: name.num,
+                    },
+                };
+                seen.insert(origin.writer);
+                let floor = match floors.get(&origin.writer) {
+                    Some(f) => *f,
+                    None => {
+                        let f = this.floor_of(origin.writer)?;
+                        floors.insert(origin.writer, f);
+                        f
+                    }
+                };
+                // A pack of a live writer is not looked at when its number is
+                // at the floor or higher.
+                if floor.is_some_and(|f| origin.num >= f) {
+                    packs[n].look = Look::OfWriter;
+                }
+                let Some(Table { entries, .. }) = table else {
                     if packs[n].look != Look::OfWriter {
                         packs[n].look = Look::Damaged;
                         damaged += 1;
@@ -966,6 +1003,7 @@ impl Collector<'_> {
                 }
                 Ok(())
             })?;
+            self.writers.extend(seen);
             self.out.damaged += damaged;
             self.beat()?;
         }
@@ -984,7 +1022,7 @@ impl Collector<'_> {
         for part in late.chunks(64) {
             self.store.tables(part, &mut |name, table| {
                 // One that is gone was moved.
-                let Some(entries) = table else { return Ok(()) };
+                let Some(Table { entries, .. }) = table else { return Ok(()) };
                 let n = packs.len();
                 packs.push(Pack {
                     name,
@@ -1164,7 +1202,7 @@ impl Collector<'_> {
                 continue;
             }
             if table.as_ref().is_none_or(|t| t.0 != n) {
-                let entries = self.store.table(packs[n].name)?.unwrap_or_default();
+                let entries = self.store.table(packs[n].name)?.map(|t| t.entries).unwrap_or_default();
                 table = Some((n, entries.into_iter().collect()));
                 self.beat()?;
             }
@@ -1185,7 +1223,7 @@ impl Collector<'_> {
         let mut out = Vec::new();
         for name in self.writer.own_packs() {
             let t = self.store.table(name)?;
-            out.push((name, t.ok_or_else(|| corrupt("a new pack is gone"))?));
+            out.push((name, t.ok_or_else(|| corrupt("a new pack is gone"))?.entries));
         }
         Ok(out)
     }
@@ -1357,7 +1395,7 @@ impl Nodes<'_> {
         let mut packs = Vec::new();
         let mut found = None;
         self.store.tables(&names, &mut |name, table| {
-            for (i, l) in table.unwrap_or_default() {
+            for (i, l) in table.map(|t| t.entries).unwrap_or_default() {
                 let pack = packs.len() as u64;
                 index.add(i, Loc { pack, ..l })?;
                 if i == *id && found.is_none() {
@@ -1505,6 +1543,84 @@ mod tests {
     use crate::conformance::sim::{Fate, Sim};
     use crate::conformance::{TestRefs, blob};
     use crate::pack::object_id;
+
+    /// Writes a pack of one object with this origin, under a name with the
+    /// same writer and number. `bad`: a pack whose table does not read.
+    fn put_pack(s: &Store, origin: Origin, bad: bool) -> PackName {
+        let obj = blob(origin.num + 1000);
+        let mut data = obj.clone();
+        let loc = Loc {
+            pack: 0,
+            off: 0,
+            stored: obj.len() as u32,
+            raw: obj.len() as u32,
+            kind: 0,
+        };
+        crate::pack::seal(&mut data, &[(object_id(&obj), loc)], origin);
+        if bad {
+            *data.last_mut().unwrap() ^= 1;
+        }
+        let name = PackName {
+            writer: origin.writer,
+            num: origin.num,
+            len: data.len() as u64,
+        };
+        s.packs.write(name, &data).unwrap();
+        name
+    }
+
+    /// D-16, step 3: the collector finds the writer and the number of a pack
+    /// in its tail, and reads the lease of that writer also when no list
+    /// shows it. A pack at the floor or above is of the writer; one below is
+    /// judged as any other. A pack whose table does not read keeps the rule
+    /// of its name.
+    #[test]
+    fn a_pack_of_a_live_writer_is_kept_by_its_tail() {
+        let sim = Sim::new(1, |_, _| Fate::Go);
+        let s = store(&sim.outside());
+        let x = WriterId(0x5eed);
+        let lease = Lease {
+            id: x,
+            floor: 5,
+            ..Lease::default()
+        };
+        swap_sure(&*s.values, Space::Lease, &x.to_string(), None, &lease.to_bytes()).unwrap();
+        sim.hide(&format!("lease/{x}"));
+        let origin = |num| Origin { writer: x, num };
+        let below = put_pack(&s, origin(4), false);
+        let at = put_pack(&s, origin(5), false);
+        let above = put_pack(&s, origin(6), false);
+        let bad_below = put_pack(&s, origin(3), true);
+        let bad_above = put_pack(&s, origin(7), true);
+        let writer = Writer::open_bare(&s).unwrap();
+        let gc = acquire(&s, writer.id()).unwrap();
+        let (stop, o) = (AtomicBool::new(false), options());
+        let mut c = Collector {
+            store: &s,
+            refs: &TestRefs,
+            o: &o,
+            stop: &stop,
+            gc: gc.0,
+            version: gc.1,
+            writer,
+            beaten: s.clock.now(),
+            watch: HashMap::new(),
+            writers: BTreeSet::new(),
+            out: Collected::default(),
+        };
+        assert!(c.leases().unwrap().iter().all(|f| f.lease.id != x), "no list shows the lease");
+        let (packs, _, _) = c.packs().unwrap();
+        let look = |name: PackName| packs.iter().find(|p| p.name == name).unwrap().look;
+        assert!(look(below) == Look::Good, "below the floor");
+        assert!(look(at) == Look::OfWriter, "at the floor");
+        assert!(look(above) == Look::OfWriter, "above the floor");
+        assert!(look(bad_below) == Look::Damaged, "a damaged pack below the floor");
+        assert!(look(bad_above) == Look::OfWriter, "a damaged pack above the floor");
+        assert!(c.writers.contains(&x), "the writer of the tails");
+        assert_eq!(c.out.damaged, 1);
+        c.free().unwrap();
+        c.writer.close().unwrap();
+    }
 
     /// Finding 5. Holds of commits that are gone: the collector lists the
     /// packs one time in a walk, not one time for each of them.
