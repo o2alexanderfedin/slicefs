@@ -19,8 +19,8 @@
 //!    `prefix` field is never used (all NUL).
 //! 2. The pax header: name `././@PaxHeader`, uid 0, gid 0, mode 0o644,
 //!    mtime 0, size = the byte count of its records. The records come in
-//!    this order, each only when needed: `path`, `linkpath`, `size`, `uid`,
-//!    `gid`, `mtime`. Never `atime`, `ctime` or a `SCHILY` key. A record is
+//!    this order, each only when needed: `hdrcharset` (rule 14), `path`,
+//!    `linkpath`, `size`, `uid`, `gid`, `mtime`. Never `atime`, `ctime` or a `SCHILY` key. A record is
 //!    `"<len> <key>=<value>\n"`, where `<len>` is the decimal length of the
 //!    whole record, its own digits included. NUL bytes pad the records to a
 //!    512-byte boundary.
@@ -55,9 +55,13 @@
 //! 12. mtime is whole seconds: the caller gives the stored seconds and drops
 //!     the stored nanoseconds (option M1).
 //! 13. A name field of exactly 100 bytes has no NUL at its end.
-//!
-//! Names and targets are bytes, never `String` (D-4: a name that is not
-//! UTF-8 is kept as raw bytes).
+//! 14. Names and targets are bytes, never `String` (D-4: a name that is not
+//!     UTF-8 is kept as raw bytes). A name of at most 100 bytes goes raw in
+//!     the ustar field, with no pax record. When a `path` or `linkpath`
+//!     record holds a value that is not UTF-8, the pax header gets one
+//!     `hdrcharset=BINARY` record as its first record (before `path`), and
+//!     the values are the raw bytes (Q-49-1, the POSIX rule). A pax header
+//!     with UTF-8 values only has no `hdrcharset` record.
 
 use std::io::{ErrorKind, Read, Write};
 
@@ -172,9 +176,6 @@ pub enum TarError {
     /// A value does not fit in its field (a pax header larger than 8 GiB).
     #[error("the value {value} of {field} does not fit in the tar header")]
     DoesNotFit { field: &'static str, value: i128 },
-    /// A pax record would hold a value that is not UTF-8.
-    #[error("the pax {0} value is not UTF-8")]
-    NonUtf8Pax(&'static str),
     /// A file has data of `size` bytes and no data source was given.
     #[error("no data for a file of {0} bytes")]
     MissingData(u64),
@@ -227,19 +228,27 @@ pub fn header_bytes(e: &TarEntry) -> Result<Vec<u8>, TarError> {
     // Rule 1: a pax record for each value that does not fit; rule 10: the
     // ustar field under it holds the first 100 bytes or octal zeros.
     let mut records = Vec::new();
-    if path.len() > NAME_LEN {
-        pax_record(&mut records, "path", &path)?;
+    let pax_path = path.len() > NAME_LEN;
+    let pax_link = target.len() > NAME_LEN;
+    // Rule 14 (Q-49-1): raw bytes that are not UTF-8 in a pax value.
+    if (pax_path && std::str::from_utf8(&path).is_err())
+        || (pax_link && std::str::from_utf8(target).is_err())
+    {
+        pax_record(&mut records, "hdrcharset", b"BINARY");
     }
-    if target.len() > NAME_LEN {
-        pax_record(&mut records, "linkpath", target)?;
+    if pax_path {
+        pax_record(&mut records, "path", &path);
     }
-    let size_field = fits_or_pax(&mut records, "size", size, MAX11)?;
-    let uid_field = fits_or_pax(&mut records, "uid", e.uid, MAX7)?;
-    let gid_field = fits_or_pax(&mut records, "gid", e.gid, MAX7)?;
+    if pax_link {
+        pax_record(&mut records, "linkpath", target);
+    }
+    let size_field = fits_or_pax(&mut records, "size", size, MAX11);
+    let uid_field = fits_or_pax(&mut records, "uid", e.uid, MAX7);
+    let gid_field = fits_or_pax(&mut records, "gid", e.gid, MAX7);
     let mtime_field = match u64::try_from(e.mtime) {
         Ok(t) if t <= MAX11 => t,
         _ => {
-            pax_record(&mut records, "mtime", e.mtime.to_string().as_bytes())?;
+            pax_record(&mut records, "mtime", e.mtime.to_string().as_bytes());
             0
         }
     };
@@ -280,20 +289,18 @@ pub fn header_bytes(e: &TarEntry) -> Result<Vec<u8>, TarError> {
 
 /// `value` when it is at most `max`; else a pax record of `key` and 0 for the
 /// ustar field (rules 1 and 10).
-fn fits_or_pax(records: &mut Vec<u8>, key: &'static str, value: u64, max: u64) -> Result<u64, TarError> {
+fn fits_or_pax(records: &mut Vec<u8>, key: &str, value: u64, max: u64) -> u64 {
     if value <= max {
-        return Ok(value);
+        return value;
     }
-    pax_record(records, key, value.to_string().as_bytes())?;
-    Ok(0)
+    pax_record(records, key, value.to_string().as_bytes());
+    0
 }
 
 /// Adds the pax record `"<len> <key>=<value>\n"` to `records` (rule 2).
-/// `<len>` is the length of the whole record, its own digits included.
-fn pax_record(records: &mut Vec<u8>, key: &'static str, value: &[u8]) -> Result<(), TarError> {
-    if std::str::from_utf8(value).is_err() {
-        return Err(TarError::NonUtf8Pax(key));
-    }
+/// `<len>` is the length of the whole record, its own digits included. The
+/// value is written as raw bytes (rule 14).
+fn pax_record(records: &mut Vec<u8>, key: &str, value: &[u8]) {
     // " key=value\n" without the length digits.
     let base = 1 + key.len() + 1 + value.len() + 1;
     let mut len = base;
@@ -310,7 +317,6 @@ fn pax_record(records: &mut Vec<u8>, key: &'static str, value: &[u8]) -> Result<
     records.push(b'=');
     records.extend_from_slice(value);
     records.push(b'\n');
-    Ok(())
 }
 
 /// The NUL bytes after data of `size` bytes, to the next 512-byte boundary.
