@@ -56,7 +56,7 @@ fn one_change_manifest_commit_grows_with_height() {
         // The commit totals hold the tree work plus the root record.
         assert_eq!(stats.nodes_written, t.apply.nodes_written + 1);
         assert_eq!(stats.nodes_read, t.apply.nodes_read);
-        assert!(stats.bytes_written >= 197 + t.apply.bytes_written);
+        assert!(stats.bytes_written >= 164 + t.apply.bytes_written);
         assert!(stats.presync_ms >= 0.0);
         seen.push((h, t.apply.nodes_read + t.apply.nodes_written));
     }
@@ -82,14 +82,14 @@ fn a_commit_without_change_keeps_the_root() {
     assert!(stats.nodes_written >= 1, "the root record counts");
 }
 
-// ─── Bulk stores (plan 26-11): all five trees at two sizes ───────────────────
+// ─── Bulk stores (plan 26-11): all four trees at two sizes ───────────────────
 
 use metadata::store_io::{get_object, put_value};
 use metadata::testkit::{self, BulkSpec};
 
-/// Offsets of the five tree roots in the root record (pinned by the
+/// Offsets of the four tree roots in the root record (pinned by the
 /// `root_record_layout` unit test).
-const TREE_FIELDS: [usize; 5] = [16, 16 + 33, 16 + 2 * 33, 16 + 3 * 33, 16 + 4 * 33];
+const TREE_FIELDS: [usize; 4] = [16, 16 + 33, 16 + 2 * 33, 16 + 3 * 33];
 
 /// The spec of a bulk store of `files` files: 100 files per directory, an
 /// xattr on one file in ten.
@@ -108,7 +108,7 @@ fn bulk(spec: &BulkSpec) -> (tempfile::TempDir, Arc<Mutex<StoreIo>>, ObjectKey) 
     (dir, io, root)
 }
 
-/// The heights of the five trees of the root record `root`.
+/// The heights of the four trees of the root record `root`.
 fn heights(cs: &chunk_store::ChunkStore, root: &ObjectKey) -> Vec<u8> {
     let rec = get_object(cs, root).unwrap();
     let ctx = prolly::Ctx::uncached(cs);
@@ -178,10 +178,9 @@ fn a_bulk_store_is_the_store_of_the_product_calls() {
 
 /// Bulk stores of `sizes` files: one change in every tree that the file
 /// system writes (create, link, set_manifest, set_xattr), then a commit.
-/// The count tree (empty, #165) gets no change and writes no node. Each other
-/// tree writes at most 2h + 1 and reads at most 3h nodes; at least two trees
-/// are higher in the larger store, and the total grows at most with the
-/// heights (plus 2 nodes per tree, as in
+/// Each of the four trees writes at most 2h + 1 and reads at most 3h nodes;
+/// at least two trees are higher in the larger store, and the total grows at
+/// most with the heights (plus 2 nodes per tree, as in
 /// `one_change_manifest_commit_grows_with_height`: the reads of a tree are
 /// about 3(h - 1), not a fixed share of h).
 fn one_change_in_every_tree(sizes: [u64; 2]) {
@@ -198,17 +197,13 @@ fn one_change_in_every_tree(sizes: [u64; 2]) {
         store.set_xattr(ino, "user.new", b"new value").unwrap();
         store.commit().unwrap();
         let stats = store.last_commit_stats();
-        assert_eq!(stats.trees.len(), 5);
+        assert_eq!(stats.trees.len(), 4);
         let mut hs = Vec::new();
         let mut work = 0;
         for t in &stats.trees {
             let h = u64::from(t.height);
             let a = &t.apply;
             println!("n={n} {}: height {h}, entries {}, read {}, written {}", t.name, t.entries, a.nodes_read, a.nodes_written);
-            if t.name == "refcounts" {
-                assert_eq!((t.entries, a.nodes_written), (0, 0), "n={n}: the count tree is empty and gets no change");
-                continue;
-            }
             assert!(a.nodes_written >= 1, "n={n} {}: the change writes a node", t.name);
             assert!(a.nodes_written <= 2 * h + 1, "n={n} {}: wrote {} nodes, height {h}", t.name, a.nodes_written);
             assert!(a.nodes_read <= 3 * h, "n={n} {}: read {} nodes, height {h}", t.name, a.nodes_read);
@@ -243,8 +238,8 @@ fn one_change_at_one_million_files() {
 }
 
 /// PMAP-03: a load reads a few nodes, not the maps. On a new node cache, the
-/// load of a 300,000-file store misses at most 5 x (h + 1) nodes (h the
-/// highest tree). The five root checks of the load read the chunk store
+/// load of a 300,000-file store misses at most 4 x (h + 1) nodes (h the
+/// highest tree). The four root checks of the load read the chunk store
 /// directly, not through the cache; they are added to the count.
 #[test]
 #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
@@ -256,6 +251,6 @@ fn loading_a_large_store_reads_a_few_nodes() {
     let store = DictMetadataStore::load_from_root(Arc::clone(&fresh), &root).unwrap();
     let st = fresh.lock().unwrap().node_cache().stats();
     println!("load of 300,000 files: {} cache misses, {} hits, highest tree {h}", st.misses, st.hits);
-    assert!(st.misses + 5 <= 5 * (h + 1), "{} misses, height {h}", st.misses);
+    assert!(st.misses + 4 <= 4 * (h + 1), "{} misses, height {h}", st.misses);
     assert_eq!(store.inode_count(), spec(300_000).inode_count());
 }

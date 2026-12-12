@@ -15,11 +15,11 @@
 //!   what it links to, and a collector that stops is safe.
 //! - Kind confusion. The collector parses one object under every kind that
 //!   reaches it, and the same bytes can come under two kinds (the empty leaf
-//!   of a prolly map has one id in all five maps). So the leaf of each map has a
+//!   of a prolly map has one id in all four maps). So the leaf of each map has a
 //!   shape that no other map has, or it gives no links: the manifest leaf is a
 //!   key of 8 bytes and a value of 33 bytes (a manifest page), the xattr leaf is a key of at least
-//!   9 bytes and a value that decodes as an xattr value, and the refcount,
-//!   inode and dir leaves give no links and are not parsed beyond the node.
+//!   9 bytes and a value that decodes as an xattr value, and the inode and
+//!   dir leaves give no links and are not parsed beyond the node.
 
 use crate::kinds::*;
 use crate::manifest_pages;
@@ -82,13 +82,13 @@ fn leaf_refs(kind: u8, entries: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<(ObjectId, 
                 }
             }
         }
-        // The refcount, inode and dir leaves hold no key that is kept alive.
+        // The inode and dir leaves hold no key that is kept alive.
         _ => {}
     }
     Ok(out)
 }
 
-/// The five map roots of a root record, each with the kind of its map.
+/// The four map roots of a root record, each with the kind of its map.
 fn root_refs(data: &[u8]) -> Result<Vec<(ObjectId, u8)>> {
     if data.len() != root_rec::SIZE {
         return Err(corrupt(format!("a root record of {} bytes, not {}", data.len(), root_rec::SIZE)));
@@ -102,7 +102,6 @@ fn root_refs(data: &[u8]) -> Result<Vec<(ObjectId, u8)>> {
         at(root_rec::DIR_DATA, K_MAP_DIR),
         at(root_rec::MANIFEST_DATA, K_MAP_MANIFEST),
         at(root_rec::XATTR_DATA, K_MAP_XATTR),
-        at(root_rec::REFCOUNTS, K_MAP_REFCOUNT),
     ])
 }
 
@@ -127,7 +126,7 @@ impl storage_engine::Refs for SliceRefs {
         match kind {
             K_CHUNK | K_FORMAT => Ok(Vec::new()),
             K_SFM => chunk_store::file::sfm_refs(data),
-            K_MAP_MANIFEST | K_MAP_REFCOUNT | K_MAP_XATTR | K_MAP_INODE | K_MAP_DIR => node_refs(kind, data),
+            K_MAP_MANIFEST | K_MAP_XATTR | K_MAP_INODE | K_MAP_DIR => node_refs(kind, data),
             K_ROOT => root_refs(data),
             K_COMMIT => commit_refs(data),
             K_MANIFEST_PAGE => page_refs(data),

@@ -1,10 +1,10 @@
 //! `DictMetadataStore` — MetadataStore whose nodes are in the chunk store.
 //!
-//! The five metadata maps (`inode_data`, `dir_data`, `manifest_data`,
-//! `xattr_data`, `refcounts`) are prolly trees (`pmap`): a read goes to the
+//! The four metadata maps (`inode_data`, `dir_data`, `manifest_data`,
+//! `xattr_data`) are prolly trees (`pmap`): a read goes to the
 //! pending edits of the map's overlay, then to the tree through the node
 //! cache; no map is held whole in RAM. `commit()` applies the pending edits
-//! to each tree, stores the root record with the five new tree roots and the
+//! to each tree, stores the root record with the four new tree roots and the
 //! commit object, syncs the chunk store, then commits the head to the branch
 //! (`WalStrategy::commit_head`) for crash-safe ordering.
 //!
@@ -66,8 +66,8 @@ use crate::xattr::{fits_inline, xattr_range, XattrKey, XattrValue};
 const S_IFMT: u32 = 0o0_170_000;
 
 /// Byte layout of the root record that `commit` writes: fixed-width fields,
-/// little-endian. Each `*_DATA` field (and `REFCOUNTS`) is the root of the
-/// prolly tree of a map.
+/// little-endian. Each `*_DATA` field is the root of the prolly tree of a
+/// map.
 pub(crate) mod root_rec {
     use super::KEY_BYTES as D;
     pub const ROOT_DIR_INO: usize = 0;
@@ -76,10 +76,9 @@ pub(crate) mod root_rec {
     pub const DIR_DATA: usize = INODE_DATA + D;
     pub const MANIFEST_DATA: usize = DIR_DATA + D;
     pub const XATTR_DATA: usize = MANIFEST_DATA + D;
-    pub const REFCOUNTS: usize = XATTR_DATA + D;
-    pub const LOGICAL_BYTES: usize = REFCOUNTS + D;
+    pub const LOGICAL_BYTES: usize = XATTR_DATA + D;
     pub const INODE_COUNT: usize = LOGICAL_BYTES + 8;
-    /// Total size in bytes (197 with 33-byte keys).
+    /// Total size in bytes (164 with 33-byte keys).
     pub const SIZE: usize = INODE_COUNT + 8;
 }
 
@@ -127,7 +126,6 @@ pub enum TestTree {
     Dir,
     Manifest,
     Xattr,
-    Refcount,
 }
 
 /// The work one commit did on one map tree (see [`CommitStats`]).
@@ -152,7 +150,7 @@ pub struct CommitStats {
     pub nodes_read: u64,
     /// Nodes written: the tree applies plus the root record.
     pub nodes_written: u64,
-    /// Bytes written: the tree applies plus the 197-byte root record.
+    /// Bytes written: the tree applies plus the 164-byte root record.
     pub bytes_written: u64,
     /// Of `nodes_read`, the nodes the cache gave.
     pub cache_hits: u64,
@@ -186,9 +184,6 @@ pub struct PreparedCommit<'a> {
     /// The manifest tree at the cut and the edits taken from its overlay.
     manifest_root: chunk_store::ObjectId,
     manifest: Taken<u64, ObjectKey>,
-    /// The refcount tree at the cut and the edits taken from its overlay.
-    refcount_root: chunk_store::ObjectId,
-    refcounts: Taken<ObjectKey, u64>,
     /// The xattr tree at the cut and the edits taken from its overlay.
     xattr_root: chunk_store::ObjectId,
     xattrs: Taken<XattrKey, XattrValue>,
@@ -320,12 +315,6 @@ pub struct DictMetadataStore {
     /// Called in `commit()` after the metadata objects are synced and before
     /// the root is logged: makes the file content (chunk store) durable.
     pre_root_sync: sync::Mutex<Option<PreRootSync>>,
-    /// Reference counts for content `ObjectKey`s: a prolly tree (key: the
-    /// 33-byte content key; value: the count, 8 bytes little endian) and an
-    /// overlay (see `pmap`). Incremented when a manifest references a block;
-    /// decremented on manifest replacement or inode deletion. Its locks are
-    /// timed as `Site::Refcounts`.
-    refcounts: MapTree<ObjectKey, u64>,
     /// Running total of logical bytes — sum of all inode `size` fields.
     ///
     /// Updated atomically in `create_inode` (+size), `update_inode` (delta),
@@ -450,7 +439,6 @@ impl DictMetadataStore {
             prepared: AtomicBool::new(false),
             xattrs: MapTree::new("xattr_data", Site::XattrData, empty),
             pre_root_sync: lk(None),
-            refcounts: MapTree::new("refcounts", Site::Refcounts, empty),
             logical_bytes: AtomicU64::new(0),
             inode_count: AtomicU64::new(1),
             wal: lk(None).timed(Site::Wal),
@@ -953,7 +941,6 @@ impl DictMetadataStore {
             TestTree::Dir => self.dirs.fail_next_flush(),
             TestTree::Manifest => self.manifest.fail_next_flush(),
             TestTree::Xattr => self.xattrs.fail_next_flush(),
-            TestTree::Refcount => self.refcounts.fail_next_flush(),
         }
     }
 
@@ -978,7 +965,6 @@ impl DictMetadataStore {
             TestTree::Dir => self.dirs.set_flush_hook(f),
             TestTree::Manifest => self.manifest.set_flush_hook(f),
             TestTree::Xattr => self.xattrs.set_flush_hook(f),
-            TestTree::Refcount => self.refcounts.set_flush_hook(f),
         }
     }
 
@@ -1004,7 +990,6 @@ impl DictMetadataStore {
     fn requeue_all(&self, trees_installed: bool) {
         if !trees_installed {
             self.manifest.requeue();
-            self.refcounts.requeue();
             self.xattrs.requeue();
             self.inodes.requeue();
             self.dirs.requeue();
@@ -1026,7 +1011,6 @@ impl DictMetadataStore {
     fn flush_trees(&self) {
         let limit = self.tree_flush.load(Ordering::Relaxed);
         if self.manifest.dirty() < limit
-            && self.refcounts.dirty() < limit
             && self.xattrs.dirty() < limit
             && self.inodes.dirty() < limit
             && self.dirs.dirty() < limit
@@ -1037,12 +1021,9 @@ impl DictMetadataStore {
         if self.prepared.load(Ordering::Relaxed) {
             return;
         }
-        let mut results = Vec::with_capacity(5);
+        let mut results = Vec::with_capacity(4);
         if self.manifest.dirty() >= limit {
             results.push(self.manifest.flush(&self.trees, &apply));
-        }
-        if self.refcounts.dirty() >= limit {
-            results.push(self.refcounts.flush(&self.trees, &apply));
         }
         if self.xattrs.dirty() >= limit {
             results.push(self.xattrs.flush(&self.trees, &apply));
@@ -1126,7 +1107,6 @@ impl DictMetadataStore {
         let (manifest_root, manifest) = self.manifest.take_for_commit();
         // After the takes (IN-01).
         let next_ino = self.inode_alloc.lock().next_ino();
-        let (refcount_root, refcounts) = self.refcounts.take_for_commit();
         let (xattr_root, xattrs) = self.xattrs.take_for_commit();
         Ok(PreparedCommit {
             _serial: serial,
@@ -1138,8 +1118,6 @@ impl DictMetadataStore {
             next_ino,
             manifest_root,
             manifest,
-            refcount_root,
-            refcounts,
             xattr_root,
             xattrs,
             inode_root,
@@ -1179,13 +1157,12 @@ impl DictMetadataStore {
 
         // Serialize the state into a root record (layout: `root_rec`):
         //   root_dir_ino (u64), next_ino (u64), the keys of the
-        //   inode, dir, manifest, xattr and refcount maps, logical_bytes (u64)
+        //   inode, dir, manifest and xattr maps, logical_bytes (u64)
         //   and inode_count (u64).
         let next_ino = p.next_ino;
         // The map trees: the taken edits on the cut roots (no flush ran
         // since the cut, so the cut roots are still the working roots).
         let (manifest_root, manifest_apply) = self.manifest.apply_batch(&self.trees, &p.manifest_root, &p.manifest)?;
-        let (refcount_root, refcount_apply) = self.refcounts.apply_batch(&self.trees, &p.refcount_root, &p.refcounts)?;
         let (xattr_root, xattr_apply) = self.xattrs.apply_batch(&self.trees, &p.xattr_root, &p.xattrs)?;
         let (inode_root, inode_apply) = self.inodes.apply_batch(&self.trees, &p.inode_root, &p.inodes)?;
         let (dir_root, dir_apply) = self.dirs.apply_batch(&self.trees, &p.dir_root, &p.dirs)?;
@@ -1200,7 +1177,6 @@ impl DictMetadataStore {
             })
         };
         let manifest_stats = tree_stats("manifest_data", &manifest_root, manifest_apply)?;
-        let refcount_stats = tree_stats("refcounts", &refcount_root, refcount_apply)?;
         let xattr_stats = tree_stats("xattr_data", &xattr_root, xattr_apply)?;
         let inode_stats = tree_stats("inode_data", &inode_root, inode_apply)?;
         let dir_stats = tree_stats("dir_data", &dir_root, dir_apply)?;
@@ -1209,14 +1185,12 @@ impl DictMetadataStore {
         let dir_data_digest = crate::store_io::to_key(dir_root);
         let manifest_data_digest = crate::store_io::to_key(manifest_root);
         let xattr_data_digest = crate::store_io::to_key(xattr_root);
-        let refcount_data_digest = crate::store_io::to_key(refcount_root);
 
         let mut root_bytes = Vec::with_capacity(root_rec::SIZE);
         // root_dir_ino: always 1
         root_bytes.extend_from_slice(&1u64.to_le_bytes());
         root_bytes.extend_from_slice(&next_ino.to_le_bytes());
-        for d in [&inode_data_digest, &dir_data_digest, &manifest_data_digest,
-                  &xattr_data_digest, &refcount_data_digest] {
+        for d in [&inode_data_digest, &dir_data_digest, &manifest_data_digest, &xattr_data_digest] {
             put_digest(&mut root_bytes, d);
         }
         // logical_bytes + inode_count: without them, loading would read every
@@ -1256,7 +1230,6 @@ impl DictMetadataStore {
         {
             let apply = self.apply_lock.lock();
             self.manifest.install_and_settle(manifest_root, &p.manifest, &apply);
-            self.refcounts.install_and_settle(refcount_root, &p.refcounts, &apply);
             self.xattrs.install_and_settle(xattr_root, &p.xattrs, &apply);
             self.inodes.install_and_settle(inode_root, &p.inodes, &apply);
             self.dirs.install_and_settle(dir_root, &p.dirs, &apply);
@@ -1313,7 +1286,7 @@ impl DictMetadataStore {
             r.head = Some((commit_key, root_digest));
         }
         self.committed_changes.store(p.changes, Ordering::Relaxed);
-        let trees = vec![manifest_stats, refcount_stats, xattr_stats, inode_stats, dir_stats];
+        let trees = vec![manifest_stats, xattr_stats, inode_stats, dir_stats];
         let stats = CommitStats {
             nodes_read: trees.iter().map(|t| t.apply.nodes_read).sum(),
             nodes_written: trees.iter().map(|t| t.apply.nodes_written).sum::<u64>() + 1,
@@ -1819,11 +1792,10 @@ pub fn tree_nodes(io: &mut impl crate::store_io::NodeRead, root: &ObjectKey) -> 
     let at = |o: usize| parse_key(&bytes[o..o + KEY_BYTES]);
     // The root record, then the objects of the trees in the order of
     // `for_each_referenced`: the manifest tree (its nodes and its manifest
-    // pages), the refcounts, the xattrs, the inodes, then the directories.
+    // pages), the xattrs, the inodes, then the directories.
     let mut out = vec![*root];
     for (name, o) in [
         ("manifest_data", root_rec::MANIFEST_DATA),
-        ("refcounts", root_rec::REFCOUNTS),
         ("xattr_data", root_rec::XATTR_DATA),
         ("inode_data", root_rec::INODE_DATA),
         ("dir_data", root_rec::DIR_DATA),
@@ -1888,17 +1860,6 @@ fn manifest_leaf(k: &[u8], v: &[u8]) -> Result<ObjectKey, MetaError> {
         )));
     }
     Ok(parse_key(v))
-}
-
-/// Check a leaf entry of the refcount tree (a 33-byte key and an 8-byte
-/// count, else corrupt).
-fn refcount_leaf(k: &[u8], v: &[u8]) -> Result<(), MetaError> {
-    if k.len() != KEY_BYTES || v.len() != 8 {
-        return Err(MetaError::Corrupted(format!(
-            "refcounts tree: entry of a {}-byte key and a {}-byte value", k.len(), v.len()
-        )));
-    }
-    Ok(())
 }
 
 /// Check a leaf entry of the inode tree (an 8-byte ino and an inline
@@ -1985,9 +1946,6 @@ fn for_each_referenced_with(
         )
         .or_else(|e| (bad.borrow_mut())(e))
     }))?;
-    // The refcount tree: its nodes only (a counted content key is not a
-    // reference; the manifests give the live content).
-    map(walk_tree(cs, "refcounts", &at(root_rec::REFCOUNTS), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut refcount_leaf))?;
     // The xattr tree: its nodes, and each spilled value.
     map(walk_tree(cs, "xattr_data", &at(root_rec::XATTR_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
         match xattr_leaf(k, v)? {
@@ -2015,7 +1973,7 @@ fn read_root(cs: &ChunkStore, root: &ObjectKey) -> Result<Vec<u8>, MetaError> {
 pub const FLAT_MAPS_REFUSED: &str = "root record: the metadata maps are not prolly trees";
 
 /// Error (starting with [`FLAT_MAPS_REFUSED`]) unless the root object of
-/// each of the five map fields of the root record `bytes` is a prolly node:
+/// each of the four map fields of the root record `bytes` is a prolly node:
 /// one verified read of one object per field, nothing else.
 fn check_tree_fields(cs: &ChunkStore, bytes: &[u8]) -> Result<(), MetaError> {
     let fields = [
@@ -2023,7 +1981,6 @@ fn check_tree_fields(cs: &ChunkStore, bytes: &[u8]) -> Result<(), MetaError> {
         ("dir_data", root_rec::DIR_DATA),
         ("manifest_data", root_rec::MANIFEST_DATA),
         ("xattr_data", root_rec::XATTR_DATA),
-        ("refcounts", root_rec::REFCOUNTS),
     ];
     for (name, off) in fields {
         let key = parse_key(&bytes[off..off + KEY_BYTES]);
@@ -2060,13 +2017,13 @@ impl DictMetadataStore {
     /// Reconstruct a `DictMetadataStore` from the node store and a root key
     /// previously returned by `commit()`.
     ///
-    /// Restores the working roots of the inode, directory, manifest,
-    /// refcount and xattr trees and the inode numbering state so that
+    /// Restores the working roots of the inode, directory, manifest and
+    /// xattr trees and the inode numbering state so that
     /// subsequent operations continue seamlessly.
     /// The counts come from the root record; the root inode is checked with
     /// one tree read (no walk).
     ///
-    /// Each of the five map fields must be the root of a prolly tree (one
+    /// Each of the four map fields must be the root of a prolly tree (one
     /// read per field): else the error is `MetaError::Corrupted` that starts
     /// with [`FLAT_MAPS_REFUSED`] (an interim build of store format 8 wrote
     /// flat maps there; they are refused, never read).
@@ -2087,7 +2044,6 @@ impl DictMetadataStore {
         let dir_data_digest = digest_at(root_rec::DIR_DATA);
         let manifest_data_digest = digest_at(root_rec::MANIFEST_DATA);
         let xattr_data_digest = digest_at(root_rec::XATTR_DATA);
-        let refcount_data_digest = digest_at(root_rec::REFCOUNTS);
         let initial_logical_bytes = u64_at(root_rec::LOGICAL_BYTES);
         let initial_inode_count = u64_at(root_rec::INODE_COUNT);
 
@@ -2133,7 +2089,6 @@ impl DictMetadataStore {
             // The working root; no xattr is read here.
             xattrs: MapTree::new("xattr_data", Site::XattrData, crate::store_io::to_id(&xattr_data_digest)),
             pre_root_sync: lk(None),
-            refcounts: MapTree::new("refcounts", Site::Refcounts, crate::store_io::to_id(&refcount_data_digest)),
             logical_bytes: AtomicU64::new(initial_logical_bytes),
             inode_count: AtomicU64::new(initial_inode_count),
             wal: lk(None).timed(Site::Wal),
@@ -3041,7 +2996,7 @@ mod tests {
         assert!(next_ino > max_ino, "next_ino {} not > max_ino {}", next_ino, max_ino);
     }
 
-    /// The root record is 197 bytes, its five map fields are tree roots
+    /// The root record is 164 bytes, its four map fields are tree roots
     /// (each object starts with the prolly node magic), and `next_ino` in it
     /// is the allocator value.
     #[test]
@@ -3053,10 +3008,9 @@ mod tests {
         assert_eq!(root_rec::DIR_DATA, 49);
         assert_eq!(root_rec::MANIFEST_DATA, 82);
         assert_eq!(root_rec::XATTR_DATA, 115);
-        assert_eq!(root_rec::REFCOUNTS, 148);
-        assert_eq!(root_rec::LOGICAL_BYTES, 181);
-        assert_eq!(root_rec::INODE_COUNT, 189);
-        assert_eq!(root_rec::SIZE, 197);
+        assert_eq!(root_rec::LOGICAL_BYTES, 148);
+        assert_eq!(root_rec::INODE_COUNT, 156);
+        assert_eq!(root_rec::SIZE, 164);
 
         let (_dir, store) = make_store();
         let ino = store.create_inode(&new_file_meta()).unwrap();
@@ -3064,19 +3018,18 @@ mod tests {
         let root = store.commit().unwrap();
         let mut io = NodeReader(Arc::clone(store.io().lock().unwrap().store()));
         let bytes = io.get_object(&root).unwrap();
-        assert_eq!(bytes.len(), 197);
+        assert_eq!(bytes.len(), 164);
         let next = u64::from_le_bytes(bytes[root_rec::NEXT_INO..root_rec::NEXT_INO + 8].try_into().unwrap());
         assert_eq!(next, store.inode_alloc.lock().next_ino());
         assert!(next > ino);
         let cs = Arc::clone(store.io().lock().unwrap().store());
-        for off in [root_rec::INODE_DATA, root_rec::DIR_DATA, root_rec::MANIFEST_DATA,
-                    root_rec::XATTR_DATA, root_rec::REFCOUNTS] {
+        for off in [root_rec::INODE_DATA, root_rec::DIR_DATA, root_rec::MANIFEST_DATA, root_rec::XATTR_DATA] {
             let node = cs.read(&crate::store_io::to_id(&parse_key(&bytes[off..off + KEY_BYTES]))).unwrap();
             assert_eq!(node[..4], prolly::NODE_MAGIC, "field at {off}");
         }
     }
 
-    /// The root record of an interim build of format 8 (its five fields are
+    /// The root record of an interim build of format 8 (its map fields are
     /// flat maps: plain values) is refused with `FLAT_MAPS_REFUSED`, also
     /// when only one field is flat, and also for an empty flat map.
     #[test]
@@ -3088,8 +3041,7 @@ mod tests {
         let good = store.commit().unwrap();
         let cs = Arc::clone(store.io().lock().unwrap().store());
         let tree_root = crate::store_io::get_object(&cs, &good).unwrap();
-        let fields = [root_rec::INODE_DATA, root_rec::DIR_DATA, root_rec::MANIFEST_DATA,
-                      root_rec::XATTR_DATA, root_rec::REFCOUNTS];
+        let fields = [root_rec::INODE_DATA, root_rec::DIR_DATA, root_rec::MANIFEST_DATA, root_rec::XATTR_DATA];
         let flat = |i: usize| crate::store_io::put_value(&cs, format!("flat map {i}: 8-byte rows").as_bytes()).unwrap();
         let refused = |bytes: &[u8], field: &str| {
             let root = crate::store_io::put_object(&cs, crate::kinds::K_ROOT, bytes).unwrap();
@@ -3100,7 +3052,7 @@ mod tests {
             );
         };
 
-        // All five fields flat (the interim build).
+        // All four fields flat (the interim build).
         let mut all = tree_root.clone();
         for (i, off) in fields.iter().enumerate() {
             all[*off..*off + KEY_BYTES].copy_from_slice(&flat(i).0);
@@ -3108,8 +3060,8 @@ mod tests {
         assert_eq!(all.len(), root_rec::SIZE);
         refused(&all, "inode_data");
 
-        // One flat field, four tree fields: each field is checked.
-        for (name, off) in ["inode_data", "dir_data", "manifest_data", "xattr_data", "refcounts"].iter().zip(fields) {
+        // One flat field, three tree fields: each field is checked.
+        for (name, off) in ["inode_data", "dir_data", "manifest_data", "xattr_data"].iter().zip(fields) {
             let mut one = tree_root.clone();
             one[off..off + KEY_BYTES].copy_from_slice(&flat(9).0);
             refused(&one, name);
@@ -3125,14 +3077,18 @@ mod tests {
         DictMetadataStore::load_from_root(Arc::clone(store.io()), &good).unwrap();
     }
 
-    /// A root record of the old size (two inode maps) is refused, not misread.
+    /// A root record of an old size is refused, not misread: 230 bytes (two
+    /// inode maps) and 197 bytes (with the slot of the count map, #165).
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn a_230_byte_root_record_is_refused() {
+    fn a_root_record_of_an_old_size_is_refused() {
         let (_dir, store) = make_store();
-        let old = crate::store_io::to_key(store.io().lock().unwrap().store().put(&[0u8; 230]).unwrap());
-        let r = DictMetadataStore::load_from_root(Arc::clone(store.io()), &old);
-        assert!(matches!(&r, Err(MetaError::Corrupted(m)) if m.contains("expected 197 bytes, got 230")));
+        for len in [230usize, 197] {
+            let old = crate::store_io::to_key(store.io().lock().unwrap().store().put(&vec![0u8; len]).unwrap());
+            let r = DictMetadataStore::load_from_root(Arc::clone(store.io()), &old);
+            let want = format!("expected 164 bytes, got {len}");
+            assert!(matches!(&r, Err(MetaError::Corrupted(m)) if m.contains(&want)), "{len}: {:?}", r.err());
+        }
     }
 
     #[test]

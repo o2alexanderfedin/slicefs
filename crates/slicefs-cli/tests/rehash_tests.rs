@@ -635,7 +635,7 @@ fn report_has_the_counts() {
     let dir = seeded_store();
     let store = dir.path().join("store");
     let report = rehash(&store, "sha256", false);
-    for prefix in ["Rehash to sha256, chunk profile 4/8/32 KiB:", "Read:", "Written:", "Stale refcount rows dropped:", "store disk usage: source"] {
+    for prefix in ["Rehash to sha256, chunk profile 4/8/32 KiB:", "Read:", "Written:", "The source store was not changed.", "store disk usage: source"] {
         assert!(report.lines().any(|l| l.starts_with(prefix)), "no {prefix:?} line in:\n{report}");
     }
 }

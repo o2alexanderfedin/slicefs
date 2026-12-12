@@ -854,7 +854,7 @@ struct CutMap {
 }
 
 /// Requests that touch every map (named `cutmap-<tag>-*`): a mkdir with a
-/// written file in it (inode, dir, manifest and refcount entries), xattrs
+/// written file in it (inode, dir and manifest entries), xattrs
 /// (inline, spilled, one set then removed, one on the directory), a hard
 /// link, a rename across directories, a mkdir then an rmdir of an empty
 /// directory.

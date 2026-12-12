@@ -1,7 +1,7 @@
 //! Test-only helpers (hidden from the docs): a bulk loader that makes a
 //! committed store of many files without one product call per file.
 //!
-//! [`bulk_store`] writes the five map trees with `prolly::Builder` (each
+//! [`bulk_store`] writes the four map trees with `prolly::Builder` (each
 //! tree from one stream of entries in key order) and then the root record.
 //! Every key and value goes through the encoders of the store (`TreeKey`,
 //! `TreeValue`, `intern_manifest`, the `root_rec` offsets) and the tree
@@ -20,7 +20,6 @@
 //!   ([`content`]); the file size is the length of that content.
 //! - every `xattr_every`-th file (`i % xattr_every == 0`) has the inline
 //!   xattr [`XATTR_NAME`] with the value [`xattr_value`].
-//! - the count map (`REFCOUNTS` slot) is empty (#165: no code reads it).
 
 use std::sync::{Arc, Mutex};
 
@@ -206,9 +205,6 @@ pub fn bulk_store(io: &Arc<Mutex<StoreIo>>, spec: &BulkSpec) -> Result<ObjectKey
         ok(XattrKey::new(spec.file_ino(i), XATTR_NAME).encode(), XattrValue::Inline(xattr_value(i)).encode())
     }))?;
 
-    // refcounts: an empty map (its slot goes in plan 48-18).
-    let refcounts = build(&cs, cfg, crate::kinds::K_MAP_REFCOUNT, "refcounts", std::iter::empty())?;
-
     // The root record at the `root_rec` offsets.
     let logical: u64 = (0..spec.files).map(|i| content(group_of(i)).len() as u64).sum();
     let mut rec = vec![0u8; root_rec::SIZE];
@@ -220,7 +216,6 @@ pub fn bulk_store(io: &Arc<Mutex<StoreIo>>, spec: &BulkSpec) -> Result<ObjectKey
         (root_rec::DIR_DATA, &dir_data),
         (root_rec::MANIFEST_DATA, &manifest_data),
         (root_rec::XATTR_DATA, &xattr_data),
-        (root_rec::REFCOUNTS, &refcounts),
     ] {
         debug_assert_eq!(k.0.len(), KEY_BYTES);
         put(at, &k.0);
