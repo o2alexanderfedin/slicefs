@@ -1042,6 +1042,9 @@ impl RefMap {
     /// Makes a branch (or, with `kind` `Tag`, a tag) at the last commit of
     /// `src`, with `src` as its parent. No object is copied: the new name
     /// takes the packs of the commit that a hold of the source keeps.
+    ///
+    /// A tag gets a snapshot metadata object, as each tag does (#525); a
+    /// branch stays plain.
     pub fn clone_ref(&self, src: &RefInfo, kind: RefKind, name: Option<&str>, fresh: Fresh) -> Result<RefInfo, RefError> {
         if !matches!(kind, RefKind::Branch | RefKind::Tag) {
             return Err(RefError::Failed("a clone is a branch or a tag".into()));
@@ -1050,7 +1053,7 @@ impl RefMap {
         let engine_name = engine_name_of(&props);
         let reader = self.hold(src)?;
         let root = reader.commit().root;
-        let made = props.encode().map_err(RefError::from).and_then(|note| self.adopt(&reader, root, reader.commit().kind, kind == RefKind::Branch, false, &engine_name, &note));
+        let made = props.encode().map_err(RefError::from).and_then(|note| self.adopt(&reader, root, reader.commit().kind, kind == RefKind::Branch, kind == RefKind::Tag, &engine_name, &note));
         let _ = reader.close();
         made?;
         self.get(kind, &engine_name)
@@ -1069,7 +1072,7 @@ impl RefMap {
     /// Makes a tag at the commit `commit` of the history of `from`. `name` is
     /// the engine name (`None`: the text of the ID). The tag commit gets a
     /// snapshot metadata object (D-16: a tag is a published snapshot; a pin
-    /// and a clone are not).
+    /// is not).
     pub fn tag(&self, name: Option<&str>, commit: ObjectKey, from: &RefInfo, fresh: Fresh) -> Result<RefInfo, RefError> {
         let props = self.new_props(RefKind::Tag, name, BTreeMap::new(), None, Some(from.id), fresh)?;
         let engine_name = engine_name_of(&props);
