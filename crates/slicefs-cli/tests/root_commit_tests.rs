@@ -808,6 +808,12 @@ fn online_snapshot_tags_the_reply_commit() {
     let j: serde_json::Value = serde_json::from_str(online_ok(&list)).expect("the JSON of root list");
     let row = j["refs"].as_array().unwrap().iter().find(|r| r["name"] == "s1").expect("the mount lists s1").clone();
     assert_eq!((row["kind"].as_str(), row["id"].as_str(), row["target"].as_str()), (Some("tag"), Some(tag.to_string().as_str()), Some(lines[0])));
+    // D-6 (Phase 49): the same name again with no change gives the tag, a
+    // note and `existed` in the JSON.
+    let again = online(dir.path(), "again", true, "commit", &store, &["--snapshot", "--name", "s1"]);
+    let j: serde_json::Value = serde_json::from_str(online_ok(&again)).expect("the JSON of root commit");
+    assert_eq!((j["tag"].as_str(), j["existed"].as_bool()), (Some(tag.to_string().as_str()), Some(true)), "{j}");
+    assert!(again.stderr.contains("the tag s1 exists with the same tree"), "{}", again.stderr);
     unmount(started);
 
     let row = listed(&store).into_iter().find(|r| r["name"] == "s1").expect("s1 stays after the unmount");
