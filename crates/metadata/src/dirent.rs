@@ -2,8 +2,9 @@
 //! (store format 9).
 //!
 //! - **Key:** the directory inode number (8 bytes, big endian), then the
-//!   name bytes (UTF-8, 1 to 255 bytes, so a key is at most 263 bytes). The
-//!   names of one directory are the key range `dir BE .. (dir + 1) BE`
+//!   name bytes (1 to 255 bytes, no NUL, no '/'; UTF-8 or not: a name is
+//!   raw bytes, D-4 of phase 49), so a key is at most 263 bytes. The names
+//!   of one directory are the key range `dir BE .. (dir + 1) BE`
 //!   ([`dir_range`]), in name byte order.
 //! - **Value:** 9 bytes: the child inode number (8 bytes, little endian),
 //!   then the file type of the child ([`kind_of`]: the Linux `DT_*` number,
@@ -57,7 +58,12 @@ impl TreeKey for DirKey {
 
 /// The key of the entry `name` of directory `dir`.
 pub(crate) fn entry_key(dir: u64, name: &str) -> DirKey {
-    DirKey { dir, name: name.as_bytes().into() }
+    entry_key_bytes(dir, name.as_bytes())
+}
+
+/// The key of the entry with the name bytes `name` of directory `dir`.
+pub(crate) fn entry_key_bytes(dir: u64, name: &[u8]) -> DirKey {
+    DirKey { dir, name: name.into() }
 }
 
 /// The tree key range of the entries of `dir`: `dir BE .. (dir + 1) BE`
@@ -66,13 +72,22 @@ pub(crate) fn dir_range(dir: u64) -> (Vec<u8>, Option<Vec<u8>>) {
     (dir.to_be_bytes().to_vec(), dir.checked_add(1).map(|n| n.to_be_bytes().to_vec()))
 }
 
-/// The name of the encoded tree key `k`: at least 9 bytes, valid UTF-8
-/// after the 8-byte directory number, else corrupt.
-pub(crate) fn name_of(k: &[u8]) -> Result<&str, MetaError> {
+/// The name bytes of the encoded tree key `k`: the bytes after the 8-byte
+/// directory number, with no UTF-8 check (corrupt if `k` has less than 9
+/// bytes).
+pub(crate) fn name_bytes_of(k: &[u8]) -> Result<&[u8], MetaError> {
     if k.len() < 9 {
         return Err(MetaError::Corrupted(format!("dir_data tree: key of {} bytes", k.len())));
     }
-    std::str::from_utf8(&k[8..]).map_err(|_| MetaError::Corrupted("dir_data tree: name not UTF-8".into()))
+    Ok(&k[8..])
+}
+
+/// The name bytes `name` as UTF-8, for the `&str` API: `InvalidName` if
+/// they are not UTF-8 (a raw name is valid; read it with the byte API).
+pub(crate) fn utf8_name(name: &[u8]) -> Result<&str, MetaError> {
+    std::str::from_utf8(name).map_err(|_| {
+        MetaError::InvalidName(format!("{}: the name is not UTF-8: use the byte API", name.escape_ascii()))
+    })
 }
 
 /// The type byte of a child with mode `mode`: `(mode & S_IFMT) >> 12`, the
@@ -119,8 +134,12 @@ mod tests {
         assert_eq!(dir_range(u64::MAX).1, None);
         assert_eq!(DirKey::from_encoded(&k(7, "name")).unwrap(), entry_key(7, "name"));
         assert!(DirKey::from_encoded(&[0u8; 8]).is_err(), "no name");
-        assert_eq!(name_of(&k(7, "name")).unwrap(), "name");
-        assert!(name_of(&[0, 0, 0, 0, 0, 0, 0, 7, 0xff]).is_err(), "not UTF-8");
+        assert_eq!(utf8_name(name_bytes_of(&k(7, "name")).unwrap()).unwrap(), "name");
+        let raw = [0, 0, 0, 0, 0, 0, 0, 7, 0xff];
+        assert_eq!(name_bytes_of(&raw).unwrap(), [0xff], "raw bytes, no UTF-8 check");
+        assert!(matches!(utf8_name(&[0xff]), Err(MetaError::InvalidName(_))), "not UTF-8");
+        assert!(matches!(name_bytes_of(&[0u8; 8]), Err(MetaError::Corrupted(_))), "no name");
+        assert_eq!(entry_key_bytes(7, &[0xff]).encode(), raw);
     }
 
     #[test]
