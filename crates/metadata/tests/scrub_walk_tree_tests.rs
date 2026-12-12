@@ -1,4 +1,4 @@
-//! The scrub walk on real SliceFS trees (plan 41-22): the five maps, the
+//! The scrub walk on real SliceFS trees (plan 41-22): the four maps, the
 //! manifest pages and the SFM1 nodes of files, linked by `SliceRefs`. The walk
 //! must read the same objects as the engine's own walk (`storage_engine::walk`,
 //! which keeps a set of every id and so is only a test oracle here).

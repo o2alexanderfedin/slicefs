@@ -5,7 +5,7 @@
 //! does not use `storage_engine::walk`, which keeps a set of every id and so
 //! grows with the object count. Here the memory is fixed:
 //!
-//! - The node objects (the commit, the root record, the prolly nodes of the five
+//! - The node objects (the commit, the root record, the prolly nodes of the four
 //!   maps, the manifest pages and the SFM1 nodes of the files) are walked depth
 //!   first. A set of the ids that were visited keeps a node that many parents
 //!   link to from being read again. The set holds at most [`MAX_VISITED`] ids

@@ -264,19 +264,19 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
     let dir = seeded();
     let store = dir.path().join("store");
     {
-        // A 197-byte root record whose five map fields are plain values,
+        // A 164-byte root record whose four map fields are plain values,
         // committed as the head of the branch.
         let (meta, io, _log) = load_store(&app, &store, WalConfig::PerOp, None).unwrap();
         let cs = std::sync::Arc::clone(io.lock().unwrap().store());
         let mut root = Vec::new();
         root.extend_from_slice(&1u64.to_le_bytes());
         root.extend_from_slice(&3u64.to_le_bytes());
-        for i in 0..5 {
+        for i in 0..4 {
             root.extend_from_slice(&put_value(&cs, format!("flat map {i}").as_bytes()).unwrap().0);
         }
         root.extend_from_slice(&5u64.to_le_bytes());
         root.extend_from_slice(&2u64.to_le_bytes());
-        assert_eq!(root.len(), 197);
+        assert_eq!(root.len(), 164);
         let key = metadata::store_io::put_object(&cs, metadata::kinds::K_ROOT, &root).unwrap();
         // A commit object whose tree is the planted root, durable before the
         // head record that names it.

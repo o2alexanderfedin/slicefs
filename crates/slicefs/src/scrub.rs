@@ -29,7 +29,7 @@
 //!    collector does not free the commit during the scrub, and the walk renews
 //!    it. The walk follows the links of
 //!    `SliceRefs` from the commit object: the root record, the nodes of the
-//!    five maps, the manifest pages and the file nodes. The chunk IDs go to an
+//!    four maps, the manifest pages and the file nodes. The chunk IDs go to an
 //!    external sorter, and each unique chunk is read once in sorted batches. A
 //!    read checks the record CRC and the hash of the object. A commit that two
 //!    refs name is walked once and the report names both refs. An object that

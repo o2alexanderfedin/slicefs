@@ -63,9 +63,6 @@ pub enum Site {
     /// The overlay shards and the root lock of the `xattr_data` tree of the
     /// metadata store (inode and name -> inline or spilled value).
     XattrData,
-    /// The overlay shards and the root lock of the `refcounts` tree of the
-    /// metadata store (content key -> reference count).
-    Refcounts,
 }
 
 impl Site {
@@ -89,7 +86,6 @@ impl Site {
         Site::DirData,
         Site::ManifestData,
         Site::XattrData,
-        Site::Refcounts,
     ];
 
     pub fn label(self) -> &'static str {
@@ -112,7 +108,6 @@ impl Site {
             Site::DirData => "dir_data",
             Site::ManifestData => "manifest_data",
             Site::XattrData => "xattr_data",
-            Site::Refcounts => "refcounts",
         }
     }
 }

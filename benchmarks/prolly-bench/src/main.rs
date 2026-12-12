@@ -39,7 +39,7 @@ const USAGE: &str = "usage: prolly-bench gen tree --dir D --files N --seed S [--
 // Root record layout: a copy of `root_rec` in crates/metadata/src/store.rs
 // (it is `pub(crate)`), with 33-byte keys.
 /// Size of the root record.
-pub(crate) const ROOT_REC_SIZE: usize = 197;
+pub(crate) const ROOT_REC_SIZE: usize = 164;
 /// Offset of `next_ino` (u64 LE).
 pub(crate) const RR_NEXT_INO: usize = 8;
 /// Offset of the `inode_data` key.
@@ -50,10 +50,8 @@ pub(crate) const RR_DIR_DATA: usize = 49;
 pub(crate) const RR_MANIFEST_DATA: usize = 82;
 /// Offset of the `xattr_data` key.
 pub(crate) const RR_XATTR_DATA: usize = 115;
-/// Offset of the `refcounts` key.
-pub(crate) const RR_REFCOUNTS: usize = 148;
 /// Offset of `inode_count` (u64 LE).
-pub(crate) const RR_INODE_COUNT: usize = 189;
+pub(crate) const RR_INODE_COUNT: usize = 156;
 /// Bytes of an `ObjectKey` (tag and digest).
 pub(crate) const KEY_LEN: usize = 33;
 /// One map entry: ino u64 LE and a key (`MAP_ENTRY` of store.rs).
@@ -326,9 +324,9 @@ pub(crate) fn segment_root(store: &Path) -> Res<ObjectKey> {
 
 /// The fields of a root record that the bench reads.
 pub(crate) struct RootRec {
-    /// The keys of the five maps: inode_data, dir_data, manifest_data,
-    /// xattr_data, refcounts.
-    pub(crate) maps: [ObjectKey; 5],
+    /// The keys of the four maps: inode_data, dir_data, manifest_data,
+    /// xattr_data.
+    pub(crate) maps: [ObjectKey; 4],
     pub(crate) next_ino: u64,
     pub(crate) inode_count: u64,
 }
@@ -345,7 +343,7 @@ pub(crate) fn root_record(cs: &ChunkStore, root: &ObjectKey) -> Res<RootRec> {
         return run_fail(format!("root record of {} bytes, want {ROOT_REC_SIZE}", b.len()));
     }
     let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"));
-    let maps = [RR_INODE_DATA, RR_DIR_DATA, RR_MANIFEST_DATA, RR_XATTR_DATA, RR_REFCOUNTS]
+    let maps = [RR_INODE_DATA, RR_DIR_DATA, RR_MANIFEST_DATA, RR_XATTR_DATA]
         .map(|at| ObjectKey::read(&b, at));
     Ok(RootRec { maps, next_ino: u64_at(RR_NEXT_INO), inode_count: u64_at(RR_INODE_COUNT) })
 }
@@ -356,7 +354,7 @@ pub(crate) fn map_len(cs: &ChunkStore, key: &ObjectKey) -> Res<u64> {
 }
 
 /// The names of the root-record map fields, in the order of `RootRec::maps`.
-pub(crate) const MAP_NAMES: [&str; 5] = ["inode_data", "dir_data", "manifest_data", "xattr_data", "refcounts"];
+pub(crate) const MAP_NAMES: [&str; 4] = ["inode_data", "dir_data", "manifest_data", "xattr_data"];
 
 /// True when the map field `key` is a prolly tree: its object starts with
 /// `prolly::NODE_MAGIC` (one verified read). A flat map is a file value,

@@ -153,8 +153,8 @@ pub struct Ctx<'s> {
     pub(crate) store: &'s ChunkStore,
     pub(crate) cache: Option<&'s NodeCache>,
     /// The engine kind of the nodes that a write makes (`ChunkStore::put_kind`).
-    /// 0 is a plain tree, as in the tests of this crate; the five maps of
-    /// `metadata` have kinds 4 to 8.
+    /// 0 is a plain tree, as in the tests of this crate; the four maps of
+    /// `metadata` have kinds 4, 6, 7 and 8.
     pub(crate) kind: u8,
 }
 
