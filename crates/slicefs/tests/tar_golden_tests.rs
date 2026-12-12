@@ -311,6 +311,21 @@ fn bad_input_is_an_error_not_bytes() {
     let err = w.entry(&short, Some(&mut &b"123"[..])).unwrap_err();
     assert!(matches!(err, TarError::ShortData { expected: 10, got: 3 }), "{err:?}");
 
+    for bad in [&b""[..], b"/abs", b"f/", b"a\0b"] {
+        let err = header_bytes(&file(bad, 0o100644, T, 0)).unwrap_err();
+        assert!(matches!(err, TarError::BadPath(_)), "{bad:?}: {err:?}");
+    }
+    for bad in [&b"/"[..], b"d//"] {
+        let err = header_bytes(&dir(bad, 0o40755, T)).unwrap_err();
+        assert!(matches!(err, TarError::BadPath(_)), "{bad:?}: {err:?}");
+    }
+    // A directory path with or without its `/` gives the same bytes.
+    assert_eq!(header_bytes(&dir(b"d/", 0o40755, T)).unwrap(), header_bytes(&dir(b"d", 0o40755, T)).unwrap());
+    for bad in [&b""[..], b"a\0b"] {
+        let err = header_bytes(&symlink(b"s", bad, T)).unwrap_err();
+        assert!(matches!(err, TarError::BadTarget(_)), "{bad:?}: {err:?}");
+    }
+
     let long = file(b"f", 0o100644, T, 2);
     let mut w = TarWriter::new(Vec::new());
     let err = w.entry(&long, Some(&mut &b"123"[..])).unwrap_err();

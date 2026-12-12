@@ -34,8 +34,8 @@
 //! 5. Order: the caller gives the entries in canonical order (depth first;
 //!    the entries of a directory in byte order of their names; a directory
 //!    before its children; no entry for the root). Paths are relative, with
-//!    no `./` at the start. A directory path ends with `/`: the caller gives
-//!    the path without it, and the writer adds it. The writer does not check
+//!    no `./` at the start. A directory path ends with `/`: the writer adds
+//!    it when the caller gives the path without it. The writer does not check
 //!    the order; the walker of the stored tree owns it.
 //! 6. Types: file `0`, hard link `1`, symlink `2`, char device `3`, block
 //!    device `4`, directory `5`, FIFO `6`. There is no type for a socket.
@@ -91,7 +91,7 @@ const COPY_BUF: usize = 64 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TarEntry {
     /// The relative path, with no `./` at the start. For a directory, the
-    /// path without the `/` at the end (the writer adds it).
+    /// path with or without the `/` at the end (the writer adds it).
     pub path: Vec<u8>,
     /// The type of the entry and its type data.
     pub kind: EntryKind,
@@ -164,7 +164,8 @@ impl EntryKind {
 /// output holds a part of an entry: drop it.
 #[derive(Debug, thiserror::Error)]
 pub enum TarError {
-    /// The path is empty, starts with `/`, ends with `/`, or holds a NUL.
+    /// The path is empty, starts with `/`, holds a NUL, or ends with `/` (a
+    /// directory path may end with one `/`).
     #[error("bad tar entry path {0:?}")]
     BadPath(String),
     /// The link target is empty or holds a NUL.
@@ -327,12 +328,17 @@ pub fn padding(size: u64) -> usize {
 
 /// The path as it is written: a directory gets a `/` at its end (rule 5).
 fn entry_path(e: &TarEntry) -> Result<Vec<u8>, TarError> {
-    let p = &e.path;
+    let is_dir = e.kind == EntryKind::Dir;
+    // A directory path may come with its `/`; the bytes are the same.
+    let p = match e.path.strip_suffix(b"/") {
+        Some(p) if is_dir => p,
+        _ => &e.path[..],
+    };
     if p.is_empty() || p[0] == b'/' || p[p.len() - 1] == b'/' || p.contains(&0) {
-        return Err(TarError::BadPath(String::from_utf8_lossy(p).into_owned()));
+        return Err(TarError::BadPath(String::from_utf8_lossy(&e.path).into_owned()));
     }
-    let mut path = p.clone();
-    if e.kind == EntryKind::Dir {
+    let mut path = p.to_vec();
+    if is_dir {
         path.push(b'/');
     }
     Ok(path)
