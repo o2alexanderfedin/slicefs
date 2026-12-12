@@ -42,52 +42,40 @@ A key has a maximum of 240 bytes (`MAX_KEY`). A value has a maximum of 16 MiB
 The backends are `SharedDir` (a directory), `MemShared` (memory, for tests) and
 `S3Store`.
 
-## The traits for one writer
+The GC (garbage collection) of a store is the engine collector. This is also
+true on S3. See [storage-many-writers.md](storage-many-writers.md#collect).
 
-| Trait | What it holds | Where |
-|---|---|---|
-| `Packs` | packs, by a number | directory, memory or S3 |
-| `Roots` | small values with compare and swap | directory, memory or S3 |
-| `Journal` | a write log | always on this host |
-| `Scratch` | files that can be lost | always on this host |
+## The traits of this host
 
-All calls block (D9: the rule that all traits are sync). `open_writer` opens
-all four.
+| Trait | What it holds |
+|---|---|
+| `Journal` | a write log |
+| `Scratch` | files that can be lost |
+
+All calls block (D9: the rule that all traits are sync).
 
 The engine uses `Journal` and `Scratch`. A `FileJournal` is the journal of a
-branch on one machine. `TempScratch` keeps the index runs. The engine does not
-use `Packs`, `Roots`, `RetireList` or `open_writer`. The conformance tests run
-them on each backend.
+branch on one machine. `TempScratch` keeps the index runs.
 
 ## The guarantees
 
 - **A pack never changes.** A write to a name that is taken gives
   `AlreadyExists`. Readers see a full pack or no pack. A pack name is never
-  used again. A `PackName` (many writers) has the id of its writer. In a
-  `PackId` (one writer), the upper 32 bits of the number are the epoch of the
-  writer.
+  used again. A `PackName` contains the id of its writer.
 - **A pack has a size limit.** A pack of `SharedPacks` has a maximum of
   `max_pack()` bytes: 64 MiB in each backend. While the engine fills a pack, it
   keeps the pack in RAM. The maximum is `Tuning::pack_bytes` (32 MiB by
-  default). `Packs` writes a pack in parts and reads it in ranges. One call
-  holds a maximum of one part (64 MiB). A test writes a pack of 256 MiB in
-  parts of 4 MiB and checks the memory of the process.
+  default).
 - **A value changes only by compare and swap.** No two writes have the same
   version, also when they write the same bytes.
 - **Errors are exact.** `NotFound`, `AlreadyExists` and `CasConflict` are
   certain. `Ambiguous` means that the change can be there or not, or it can
   still arrive. Then the caller reads before it tries again. `Transient` means
   that nothing changed.
-- **Durability.** A pack of `SharedPacks` and a change of `Values` are durable
-  when the call gives Ok. A pack of `Packs` and a root of `Roots` are durable
-  after `barrier`. On S3, they are durable when the call returns. A journal
-  record is durable after `sync`. After a failed sync, each later call that
-  changes the journal fails.
-- **Parts that a killed process left.** After an error, `Packs::abort` drops
-  the parts of its own writer. No process looks for the parts of other
-  writers. In a directory, an open of `LocalPacks` removes the part files that
-  have no lock, because their process is dead. For S3, see
-  [the lifecycle rule](#the-lifecycle-rule).
+- **Durability.** A pack of `SharedPacks` is durable when the call gives Ok. A
+  change of `Values` is also durable when the call gives Ok. A journal record is
+  durable after `sync`. After a sync fails, each later call that changes the
+  journal also fails.
 
 ## The backends
 
@@ -106,10 +94,6 @@ one directory.
   lock. Then it writes a temporary file, syncs it, renames it and syncs the
   directory.
 
-`LocalPacks` and `LocalRoots` are the one-writer backend. A pack file gets its
-name with a hard link after its bytes are synced. A rename under a file lock
-replaces a root.
-
 `FileJournal` is one append file. It starts with the text `slfsjrn1`. Each
 record has a CRC (cyclic redundancy check), its length and its position. An
 open cuts the file at the first record that is not correct.
@@ -123,16 +107,12 @@ The memory backends are for tests.
 
 - `MemShared` (many writers) keeps full packs in RAM. Its switches make reads,
   writes and swaps fail, hold them, and limit the free space.
-- `MemStore` (one writer, also a journal) keeps the names and the states in
-  RAM. The bytes of the packs are in one file with no name. Thus a large pack
-  uses no RAM. Its switches are: torn write, failed sync, lost answer, CAS
-  conflict (CAS: compare and swap), and a crash that drops the data that is not
-  synced.
+- `MemStore` is a journal in RAM. It has these switches: failed sync, lost
+  answer, and crash. A crash drops the records that are not synced.
 
 ### S3
 
-`S3Store` (`storage-s3`) implements `SharedPacks`, `Values`, `Packs` and
-`Roots`. It uses `aws-sdk-s3`, the SDK (software development kit) of AWS
+`S3Store` (`storage-s3`) implements `SharedPacks` and `Values`. It uses `aws-sdk-s3`, the SDK (software development kit) of AWS
 (Amazon Web Services) for Rust. Packs and values are objects. The journal and
 the scratch files stay on the host (D1, D2: the owner decisions that keep the
 write log on each host).
@@ -160,14 +140,14 @@ write log on each host).
 
 ### The lifecycle rule
 
-The engine sends each pack in one request. Thus the engine leaves no upload
-that is not complete. `Packs` of `S3Store` writes a pack in parts (a multipart
-upload). A lost answer or a killed process can leave such an upload in the
-bucket, and its parts cost money. For a bucket that `Packs` writes to, set the
-rule `AbortIncompleteMultipartUpload`. Make it longer than your longest upload.
-SliceFS does not set the rule. The example has 7 days. When the rule removes the
-parts of a live writer, the next part or the end gives `NotFound`, and nothing
-is published. The writer can start that pack again.
+The engine sends each pack in one request. Thus the engine does not leave an
+incomplete upload. A multipart upload sends one object in parts. A lost answer
+or a killed process can leave such an upload in the bucket. Its parts cost
+money. For a bucket that gets multipart uploads, set the rule
+`AbortIncompleteMultipartUpload`. Make the time longer than your longest
+upload. SliceFS does not set the rule. The example uses 7 days. If the rule
+removes the parts of a live upload, the next part or the end gives `NotFound`.
+Then nothing is published. The writer can start that upload again.
 
 ```json
 {"Rules": [{"ID": "unfinished-uploads", "Status": "Enabled", "Filter": {"Prefix": ""},
@@ -230,26 +210,6 @@ rehash: a copy of a store with another hash.)
 `STORE_DIRS` are `pack`, `name`, `lease`, `gc`, `branch`, `moved`, `temp` and
 `local`.
 
-## Retire, then purge
-
-`RetireList` is the basic part for a GC (garbage collection) that runs at the
-same time as other writers. The list is a root, thus each step is one swap.
-
-1. `retire` puts packs on the list, with a time. They can still be read.
-2. `rescue` takes packs off the list. Before a writer publishes a root that
-   needs an old pack, the writer calls `rescue`.
-3. `purge` first marks the packs that are on the list for longer than the grace
-   bound. Then it removes them. Then it takes them off the list.
-
-A marked pack cannot be rescued. Thus a rescue and a purge of one pack never
-both succeed. `claim` fences: after the claim of an epoch, each call of an older
-epoch gives `CasConflict`.
-
-The product does not use `RetireList`. The GC of the product, also on S3, is the
-engine collector. The collector condemns packs. Then it waits until each writer
-lease is gone, is ended, or saw the round. Then it deletes the doomed packs. See
-[storage-many-writers.md](storage-many-writers.md#collect).
-
 ## Tests
 
 - `storage::conformance` is one set of tests for each backend. It runs on
@@ -258,8 +218,8 @@ lease is gone, is ended, or saw the round. Then it deletes the doomed packs. See
   servers (`crates/storage-s3/tests/emulator.rs`).
 - `crates/slicefs/tests/backend_conformance.rs` runs the suite of the shared
   store on the `Parts` of `DirBackend`.
-- `crates/storage/tests/bounded_memory.rs` writes a large pack and checks the
-  memory of the process.
+- `crates/chunk-store/tests/front_bounded_memory.rs` sends a stream of data
+  through `ChunkStore`. Then it checks the memory of the process.
 - `scripts/storage-s3/emulator.sh test` runs the tests on two S3 servers in
   Docker: VersityGW 1.11.0 and RustFS 1.0.7. `.github/workflows/storage-s3.yml`
   does this on a push to `main` and by hand.

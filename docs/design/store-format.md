@@ -115,13 +115,13 @@ The S3 backend writes a pack as `PREFIX/packs/<writer>/<num>-<len>`. The
 only difference between the two forms is `pack` and `packs`. In format 10, a
 `moved/` key is the encoded text `<writer>/<num>-<len>`.
 
-The storage crates also have an old layer that no command of SliceFS uses.
-On S3 it writes `PREFIX/pack/<id>` and `PREFIX/root/<key>`. In a directory
-it writes `packs/`, `parts/` and `roots/`. On S3, its `pack/` prefix is the
-same as the prefix of the format 11 pack names.
+The storage crates had an old layer. No command of SliceFS used it. On S3,
+it wrote `PREFIX/pack/<id>` and `PREFIX/root/<key>`. In a directory, it
+wrote `packs/`, `parts/` and `roots/`. On S3, its `pack/` prefix was the
+same as the prefix of the format 11 pack names. #419 removed the old layer.
+Thus no build writes these names now.
 
-Format 11 replaces the two pack forms with `pack/<h2>/<hex>` and removes the
-old layer.
+Format 11 replaces the two pack forms with `pack/<h2>/<hex>`.
 
 ## Pack retention and the format 11 rules
 

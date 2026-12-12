@@ -1,7 +1,6 @@
 //! Shared by the test files.
 
 use std::sync::Arc;
-use storage::conformance::Handle;
 use storage_s3::{Login, S3Config, S3Store};
 
 /// A config with a prefix that no other run uses, and small pages.
@@ -26,24 +25,10 @@ pub fn config(endpoint: &str, access_key: &str, secret_key: &str) -> S3Config {
     }
 }
 
-/// A new handle, in real time. The tests on a real S3 server use it.
-#[allow(dead_code, reason = "not each test file uses it")]
-pub fn handle(c: &S3Config) -> Handle {
-    let s = Arc::new(S3Store::connect(c.clone()).unwrap());
-    (s.clone(), s)
-}
-
 /// A new handle of a shared store, in real time.
 #[allow(dead_code, reason = "not each test file uses it")]
 pub fn shared(c: &S3Config) -> storage::conformance::Shared {
     let s = Arc::new(S3Store::connect(c.clone()).unwrap());
-    (s.clone(), s)
-}
-
-/// A new handle whose waits between tries run on paused time.
-#[allow(dead_code, reason = "not each test file uses it")]
-pub fn paused_handle(c: &S3Config) -> Handle {
-    let s = Arc::new(S3Store::connect_with_timer(c.clone(), paused()).unwrap());
     (s.clone(), s)
 }
 

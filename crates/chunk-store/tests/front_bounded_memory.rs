@@ -1,6 +1,6 @@
 //! INT-07 for the engine front: the memory of the process does not depend on
-//! the size of the data that goes through it. The old test targets the `Packs`
-//! trait only; these tests put the data through `ChunkStore`.
+//! the size of the data that goes through it. These tests put the data
+//! through `ChunkStore`.
 //!
 //! - `front_streams_64mib_with_bounded_memory`: the gate twin (4 MiB packs).
 //! - `front_streams_1gib_with_bounded_memory`: the long test (see
