@@ -68,8 +68,12 @@ type SnapRead = Box<dyn Fn(u64, &mut [u8]) -> Result<()> + Send + Sync>;
 
 /// The snapshot object of a commit, and the packs of its dictionary.
 struct Snap {
-    /// A `SnapshotReader` is not `Sync`; one call at a time.
-    object: Mutex<SnapshotReader<SnapRead>>,
+    store: Store,
+    name: SnapName,
+    /// Opened at the first lookup, so a reader that reads only its commit
+    /// reads nothing of the object. A `SnapshotReader` is not `Sync`: one
+    /// call at a time.
+    object: Mutex<Option<SnapshotReader<SnapRead>>>,
     packs: Vec<PackName>,
 }
 
@@ -83,31 +87,41 @@ fn damage(e: Error) -> Error {
 }
 
 impl Snap {
-    fn open(store: &Store, name: SnapName, packs: &[PackName]) -> Result<Snap> {
-        let pages = SnapPages {
-            packs: Arc::clone(&store.packs),
-            name,
-            store: store.clone(),
-            last: Mutex::new(VecDeque::new()),
-        };
-        let read: SnapRead = Box::new(move |off, buf| pages.read(off, buf));
-        let object = SnapshotReader::open(read, name.len, store.hasher).map_err(damage)?;
-        // The packs of the commit are the dictionary, in its order (the
-        // record keeps them sorted, as the dictionary is).
-        if object.pack_count() != packs.len() as u64 {
-            return Err(corrupt(format_args!("the snapshot object {name} does not have the packs of its commit")));
+    fn new(store: &Store, name: SnapName, packs: &[PackName]) -> Snap {
+        Snap { store: store.clone(), name, object: Mutex::new(None), packs: packs.to_vec() }
+    }
+
+    /// Calls `f` with the open object; opens it at the first call.
+    fn with<T>(&self, f: impl FnOnce(&SnapshotReader<SnapRead>) -> Result<T>) -> Result<T> {
+        let mut object = lock(&self.object);
+        if object.is_none() {
+            let pages = SnapPages {
+                packs: Arc::clone(&self.store.packs),
+                name: self.name,
+                store: self.store.clone(),
+                last: Mutex::new(VecDeque::new()),
+            };
+            let read: SnapRead = Box::new(move |off, buf| pages.read(off, buf));
+            let opened = SnapshotReader::open(read, self.name.len, self.store.hasher).map_err(damage)?;
+            // The packs of the commit are the dictionary, in its order (the
+            // record keeps them sorted, as the dictionary is).
+            if opened.pack_count() != self.packs.len() as u64 {
+                let name = self.name;
+                return Err(corrupt(format_args!("the snapshot object {name} does not have the packs of its commit")));
+            }
+            *object = Some(opened);
         }
-        Ok(Snap { object: Mutex::new(object), packs: packs.to_vec() })
+        f(object.as_ref().expect("an open object")).map_err(damage)
     }
 
     /// The kind and the bytes of a node, checked against its id.
     fn node(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
-        Ok(lock(&self.object).node(id).map_err(damage)?.map(|(_, b)| b))
+        Ok(self.with(|o| o.node(id))?.map(|(_, b)| b))
     }
 
     /// The pack and the place of an object in the table.
     fn place(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
-        let Some(loc) = lock(&self.object).place(id).map_err(damage)? else {
+        let Some(loc) = self.with(|o| o.place(id))? else {
             return Ok(None);
         };
         match self.packs.get(loc.pack as usize) {
@@ -244,10 +258,7 @@ impl Reader {
 
     fn at(store: &Store, commit: Commit, hold: Option<Mutex<Hold>>) -> Result<Reader> {
         let scratch = Arc::new(TempScratch::new(&store.scratch));
-        let snap = match commit.snap {
-            Some(name) => Some(Snap::open(store, name, &commit.packs)?),
-            None => None,
-        };
+        let snap = commit.snap.map(|name| Snap::new(store, name, &commit.packs));
         let r = Reader {
             store: store.clone(),
             known: Mutex::new(Known {
