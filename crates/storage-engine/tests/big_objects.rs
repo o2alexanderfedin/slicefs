@@ -39,6 +39,16 @@ fn store(m: &Arc<MemShared>, t: Tuning, hasher: &'static dyn ObjectHasher) -> St
     s
 }
 
+/// The tuning for chunks of 16 MiB, with no object in a pack of its own
+/// (`large_object_min` above each object): these tests are about big objects
+/// in a pack that they share. `tiers.rs` tests the packs of one object.
+fn shared_packs() -> Tuning {
+    Tuning {
+        large_object_min: Tuning::MAX_OBJECT_LIMIT + 1,
+        ..Tuning::for_chunk_max(16 << 20)
+    }
+}
+
 /// Waits until the test backend has `n` parked pack writes.
 fn wait_held(m: &MemShared, n: usize) {
     let end = Instant::now() + Duration::from_secs(30);
@@ -56,7 +66,7 @@ fn wait_held(m: &MemShared, n: usize) {
 /// reader that opens later.
 fn round_trip(hasher: &'static dyn ObjectHasher) {
     let m = Arc::new(MemShared::new());
-    let t = Tuning::for_chunk_max(16 << 20);
+    let t = shared_packs();
     assert_eq!((t.max_object, t.pack_bytes), (16 * MIB, 64 * MIB));
     let s = store(&m, t, hasher);
     let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
@@ -242,7 +252,7 @@ fn an_object_larger_than_read_bytes_reads_whole() {
 #[test]
 fn a_collect_copies_big_objects() {
     let m = Arc::new(MemShared::new());
-    let s = store(&m, Tuning::for_chunk_max(16 << 20), &Blake3_256);
+    let s = store(&m, shared_packs(), &Blake3_256);
     let w = Writer::open(&s).unwrap();
     // One pack: a dead object, two live ones (one compresses) and the node.
     let dead = big(100, 16 * MIB);

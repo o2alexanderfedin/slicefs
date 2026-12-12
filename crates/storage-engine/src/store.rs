@@ -235,8 +235,30 @@ pub struct Tuning {
     /// The keys of one page of a list.
     pub page: usize,
     /// How many full packs upload at the same time. A put that fills one more
-    /// waits. RAM holds at most one more pack than this, for the open one.
+    /// waits. A one-entry pack of a large object (see `large_object_min`) is a
+    /// full pack too: it takes a slot. So RAM holds at most one open pack for
+    /// each class that has many objects (small and ordinary), plus this many
+    /// full packs.
     pub seals_in_flight: usize,
+    /// The size classes (format 11, three classes). An object whose raw size is
+    /// below this value goes to a small pack (see `small_pack_bytes`). A chunk
+    /// store sets it to the minimum chunk size of its profile, so the small
+    /// class holds small files and the last short chunk of each file. It must
+    /// not be above `large_object_min`; when the two are equal, the middle
+    /// class is empty.
+    pub small_object_max: usize,
+    /// An object whose raw size is at or above this value goes to a pack of its
+    /// own, with one entry. So it has a key of its own: the hash of that pack.
+    /// An object between `small_object_max` and this value goes to an ordinary
+    /// pack of `pack_bytes`. A tree node (`Writer::put_node`) goes to an
+    /// ordinary pack at each size. A copy of the collector goes to an ordinary
+    /// pack too.
+    pub large_object_min: usize,
+    /// The most bytes of a small pack. The limit that a put uses is the
+    /// smallest of this value, `pack_bytes` and the most of a pack of the
+    /// backend: a test that makes `pack_bytes` small makes the small packs
+    /// small too. It must hold an object of `small_object_max` with its table.
+    pub small_pack_bytes: usize,
     /// The most time that a put waits for a free upload slot (all
     /// `seals_in_flight` slots are taken). After it the put gives
     /// [`crate::Error::Busy`]; nothing is lost, and the caller can call again.
@@ -263,6 +285,9 @@ impl Default for Tuning {
             poll: Duration::from_secs(2),
             page: 1000,
             seals_in_flight: 2,
+            small_object_max: 4 << 10,
+            large_object_min: 1 << 20,
+            small_pack_bytes: 8 << 20,
             slot_wait: Duration::from_secs(10),
             zstd_level: 1,
         }
@@ -308,7 +333,9 @@ impl Tuning {
     /// The sizes for chunks of at most `max_chunk` bytes: an object can be a
     /// whole chunk (at least 1 MiB), and a pack is four times the biggest
     /// chunk (at least 32 MiB, at most 64 MiB), so it holds three of them
-    /// with their table. So 16 MiB chunks give 64 MiB packs.
+    /// with their table. So 16 MiB chunks give 64 MiB packs. A put sends a
+    /// chunk of `large_object_min` or more to a pack of its own; an ordinary
+    /// pack holds such a chunk only as a copy of the collector.
     /// `seals_in_flight` stays 2. A `max_chunk` above `MAX_OBJECT_LIMIT`
     /// gives a `max_object` that the first put refuses.
     pub fn for_chunk_max(max_chunk: u32) -> Tuning {
