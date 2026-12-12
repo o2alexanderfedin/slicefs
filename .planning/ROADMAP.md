@@ -254,7 +254,7 @@ Not tagged (owner decides). Closeout: override_closeout (Phases 37 to 40 have no
 - [ ] **Phase 45: Virtual time in tests** - one injected `Clock` for each wait and time read in `slicefs` and `storage-engine`, a manual test clock, paused time in the `storage-s3` tests, the #390 tests on that clock
 - [ ] **Phase 46: In-process crash suite and stable timing tests** - two `App` hosts on one store with a shared virtual clock and seeded rounds, the gate rule of #388, the 6 timing tests of #332 made stable
 - [ ] **Phase 47: GC policy, index memory and sharding note** - a `Collector` service of `App` (#389), an index whose RAM does not grow with the object count (#227), a written decision on sharding (#230)
-- [ ] **Phase 48: Remote store layout: packs and snapshot metadata** - the pack retention rule, small-file packs of about 8 MiB, one metadata object with a location table per snapshot, no repeat pack of a known small file (#281)
+- [ ] **Phase 48: Remote store layout: packs and snapshot metadata** - the pack retention rule, small-file packs of about 8 MiB, one metadata object with a location table for each seed, tag and explicit snapshot, no repeat pack of a known small file (#281)
 - [ ] **Phase 49: Remote store use: seed, fixed-commit mount, names and tar view** - `seed` as a new root in an existing store, a read-only mount of one commit with one GET, a name at create or at commit, a tar view with the same bytes each time (#281)
 - [ ] **Phase 50: Release pipeline, gates and docs fix** - release binaries and archives, version, audit and smoke gates, safety reports, SBOM and provenance, draft-then-publish flow, the stale docs lines of #398
 - [ ] **Phase 51: Distribution and the real release** - Homebrew tap, `.deb` and `.rpm` packages, Docker image, and the real tagged release from `main` (macOS signing #191 deferred to 2027-11-18)
@@ -396,7 +396,7 @@ Plans:
 
 ### Phase 48: Remote store layout: packs and snapshot metadata
 
-**Goal**: A remote store keeps small files in few packs and each snapshot in one metadata object. A large tree of small files costs few objects, and a known small file is not stored again.
+**Goal**: A remote store keeps small files in few packs, and each seed, tag and explicit snapshot in one metadata object. A large tree of small files costs few objects, and a known small file is not stored again.
 **Depends on**: Phase 47
 **Requirements**: OBJ-08, OBJ-01, OBJ-02, OBJ-03
 **Success Criteria** (what must be TRUE):
