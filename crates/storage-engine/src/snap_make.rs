@@ -253,7 +253,9 @@ fn places(
             }
         }
     }
-    let ram = sort_ram(pushed, cfg, PLACE) + table_ram * store.t.parallel.max(1) + (cfg.fan_in + 2) * READ_BUF;
+    // Each thread of `Store::tables` reads one table, and its channel holds
+    // as many more.
+    let ram = sort_ram(pushed, cfg, PLACE) + 2 * table_ram * store.t.parallel.max(1) + (cfg.fan_in + 2) * READ_BUF;
     Ok((loaded, sorter.finish()?, ram))
 }
 

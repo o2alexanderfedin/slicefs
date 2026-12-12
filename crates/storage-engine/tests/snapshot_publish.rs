@@ -13,9 +13,11 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use storage::mem_shared::MemShared;
 use storage::{Listed, PackKey, PackName, SharedPacks, SnapName};
-use storage_engine::build::{BuildRefs, get_dir, put_dir};
-use storage_engine::snapshot::SnapshotReader;
-use storage_engine::{Clock, CollectOptions, ManualClock, Reader, Store, Writer, collect};
+use storage_engine::build::{BuildRefs, DIR, get_dir, put_dir};
+use storage_engine::conformance::{TestRefs, node};
+use storage_engine::snap_make;
+use storage_engine::snapshot::{Origin, SnapshotCfg, SnapshotReader};
+use storage_engine::{Clock, CollectOptions, ManualClock, ObjectId, Reader, Store, Take, Tuning, Writer, WriterId, collect};
 
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -196,7 +198,7 @@ fn a_tag_reader_reads_from_the_snapshot_object() {
 
     let w = Writer::open(&s).unwrap();
     let root = put_dir(&w, src.path()).unwrap();
-    let tag = w.publish_with_snapshot("t", root, storage_engine::build::DIR, b"", &BuildRefs).unwrap();
+    let tag = w.publish_with_snapshot("t", root, DIR, b"", &BuildRefs).unwrap();
     w.close().unwrap();
 
     let name = tag.snap.expect("the tag has a snapshot object");
@@ -232,16 +234,85 @@ fn a_branch_commit_has_no_snapshot_object() {
 
     let b = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
     let root = put_dir(&b, src.path()).unwrap();
-    let head = b.commit(root, storage_engine::build::DIR, b"").unwrap();
+    let head = b.commit(root, DIR, b"").unwrap();
     b.close().unwrap();
     assert_eq!(head.snap, None);
 
     let w = Writer::open(&s).unwrap();
     let root = put_dir(&w, src.path()).unwrap();
-    let tag = w.publish("plain", root, storage_engine::build::DIR, b"").unwrap();
+    let tag = w.publish("plain", root, DIR, b"").unwrap();
     w.close().unwrap();
     assert_eq!(tag.snap, None);
     assert!(snaps(&*m).is_empty(), "no snapshot object");
+}
+
+/// The memory backend, where each read of a snapshot object gives one byte
+/// changed at `at`.
+struct Flip {
+    m: Arc<MemShared>,
+    at: u64,
+}
+
+impl SharedPacks for Flip {
+    fn max_pack(&self) -> u64 {
+        self.m.max_pack()
+    }
+    fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        self.m.write(name, data)
+    }
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.m.read(name, off, buf)
+    }
+    fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+        self.m.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.each(f)
+    }
+    fn snap_write(&self, name: SnapName, from: &fs::File) -> storage::Result<()> {
+        self.m.snap_write(name, from)
+    }
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        let n = self.m.snap_read(name, off, buf)?;
+        if (off..off + n as u64).contains(&self.at) {
+            buf[(self.at - off) as usize] ^= 0x5a;
+        }
+        Ok(n)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[SnapName]) -> storage::Result<()> {
+        self.m.snap_remove(names)
+    }
+}
+
+/// T-48-17: a changed byte in a node page of the stored object makes the read
+/// of a node of that page `Corrupt`, never other bytes. (A node whose bytes
+/// do not match its id in a well-made object: the unit test
+/// `snap_make::tests::a_bad_node_in_the_object_is_damaged`.)
+#[test]
+fn a_bad_node_in_the_object_is_damaged() {
+    let _dog = watchdog("a_bad_node_in_the_object_is_damaged", LIMIT);
+    let src = tempfile::tempdir().unwrap();
+    make_tree(src.path(), 5, 0);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let s = store(m.clone(), &m, &clock);
+    let w = Writer::open(&s).unwrap();
+    let root = put_dir(&w, src.path()).unwrap();
+    w.publish_with_snapshot("t", root, DIR, b"", &BuildRefs).unwrap();
+    w.close().unwrap();
+
+    // The first node page starts after the head of 64 bytes.
+    let bad = store(Arc::new(Flip { m: m.clone(), at: 64 + 40 }), &m, &clock);
+    let r = Reader::open_tag(&bad, "t", false).unwrap();
+    match r.get(&root) {
+        Err(storage_engine::Error::Corrupt(_)) => {}
+        other => panic!("a changed node page gives Corrupt, not {:?}", other.map(|b| b.len())),
+    }
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    assert!(r.get(&root).is_ok(), "the stored object is whole");
 }
 
 /// D-01, D-10: a pack of the location table that the collector moved is found
@@ -266,7 +337,7 @@ fn a_moved_pack_is_found_through_its_record() {
     for n in 200..400 {
         b.put(&noise(50_000 + n, 2000)).unwrap();
     }
-    let tag = b.publish_with_snapshot("t", root, storage_engine::build::DIR, b"", &BuildRefs).unwrap();
+    let tag = b.publish_with_snapshot("t", root, DIR, b"", &BuildRefs).unwrap();
     b.close().unwrap();
     s.delete_branch("b").unwrap();
 
@@ -288,4 +359,157 @@ fn a_moved_pack_is_found_through_its_record() {
     let got = read_back(&r, out.path());
     r.close().unwrap();
     assert!(got == want, "the files read back the same through the moved records");
+}
+
+/// The node ids of a snapshot object, in order.
+fn node_ids<R: Fn(u64, &mut [u8]) -> storage_engine::Result<()>>(r: &SnapshotReader<R>) -> Vec<ObjectId> {
+    let mut out = Vec::new();
+    r.each_node_id(|id| out.push(*id)).unwrap();
+    out
+}
+
+/// The ids of `a` that `b` does not have (both sorted).
+fn minus(a: &[ObjectId], b: &[ObjectId]) -> Vec<ObjectId> {
+    a.iter().filter(|id| b.binary_search(id).is_err()).copied().collect()
+}
+
+/// A tree of 3 levels of folders (2 at each level) with 25 files in each of
+/// the 8 lowest folders: 200 files.
+fn deep_tree(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut leaves = Vec::new();
+    for a in 0..2 {
+        for b in 0..2 {
+            for c in 0..2 {
+                let d = dir.join(format!("a{a}")).join(format!("b{b}")).join(format!("c{c}"));
+                fs::create_dir_all(&d).unwrap();
+                for f in 0..25 {
+                    let n = (a * 4 + b * 2 + c) * 25 + f;
+                    let p = d.join(format!("f{f}"));
+                    fs::write(&p, noise(n, 200 + n as usize)).unwrap();
+                    leaves.push(p);
+                }
+            }
+        }
+    }
+    leaves
+}
+
+/// D-09: the tree is content-addressed. Two snapshots of a tree with one
+/// changed file differ only in the nodes on the path of that file: its file
+/// node and each folder above it (3 levels and the root).
+#[test]
+fn two_snapshots_differ_only_on_the_changed_path() {
+    let _dog = watchdog("two_snapshots_differ_only_on_the_changed_path", LIMIT);
+    let src = tempfile::tempdir().unwrap();
+    let leaves = deep_tree(src.path());
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let s = store(m.clone(), &m, &clock);
+
+    let w = Writer::open(&s).unwrap();
+    let one = w.publish_with_snapshot("s1", put_dir(&w, src.path()).unwrap(), DIR, b"", &BuildRefs).unwrap();
+    // The same length, other bytes, deep in the tree.
+    let changed = &leaves[leaves.len() - 3];
+    let len = fs::metadata(changed).unwrap().len() as usize;
+    fs::write(changed, noise(99_999, len)).unwrap();
+    let two = w.publish_with_snapshot("s2", put_dir(&w, src.path()).unwrap(), DIR, b"", &BuildRefs).unwrap();
+    w.close().unwrap();
+
+    let a = node_ids(&open_snap(&*m, &s, one.snap.unwrap()));
+    let b = node_ids(&open_snap(&*m, &s, two.snap.unwrap()));
+    assert_eq!(a.len(), b.len());
+    // The file node, its 3 folders and the root.
+    let depth = 4;
+    assert_eq!(minus(&b, &a).len(), depth + 1, "new nodes of s2");
+    assert_eq!(minus(&a, &b).len(), depth + 1, "old nodes of s1");
+    assert!(minus(&b, &a).contains(&two.root) && minus(&a, &b).contains(&one.root));
+}
+
+/// D-10: a branch that starts at a snapshot tag writes on: its commit has the
+/// packs of the tag (the dictionary) and its own, and no snapshot object.
+#[test]
+fn a_branch_from_a_snapshot_tag_writes_on() {
+    let _dog = watchdog("a_branch_from_a_snapshot_tag_writes_on", LIMIT);
+    let src = tempfile::tempdir().unwrap();
+    make_tree(src.path(), 60, 0);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let s = store(m.clone(), &m, &clock);
+    let w = Writer::open(&s).unwrap();
+    let root = put_dir(&w, src.path()).unwrap();
+    w.publish_with_snapshot("s2", root, DIR, b"", &BuildRefs).unwrap();
+    w.close().unwrap();
+
+    let held = Reader::open_tag(&s, "s2", true).unwrap();
+    let b = Writer::open_branch_from(&s, "b", &held, root, DIR, b"fork", &mut |_, _| Ok(()), &Take::plain()).unwrap();
+    held.close().unwrap();
+    fs::write(src.path().join("new"), noise(77, 5000)).unwrap();
+    let head = b.commit(put_dir(&b, src.path()).unwrap(), DIR, b"").unwrap();
+    b.close().unwrap();
+    assert_eq!(head.snap, None, "a branch commit has no snapshot object");
+
+    let r = Reader::open_branch(&s, "b", true).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let got = read_back(&r, out.path());
+    r.close().unwrap();
+    assert!(got == files(src.path()), "the branch reads all files, the new one too");
+    assert_eq!(snaps(&*m).len(), 1, "only the tag has an object");
+}
+
+/// A tree of `nodes` nodes of `TestRefs`: a root, nodes of 100 leaf nodes,
+/// and leaf nodes of one blob each. Gives the root, its kind, the count of
+/// nodes and the count of blobs.
+fn wide_tree(w: &Writer, nodes: u64) -> (ObjectId, u8, u64, u64) {
+    let leaves = nodes - 1 - nodes / 101;
+    let mut mids = Vec::new();
+    let mut part = Vec::new();
+    for n in 0..leaves {
+        let blob = w.put(&noise(n, 40)).unwrap();
+        part.push(w.put_node(&node(&[blob]), &[(blob, 0)]).unwrap());
+        if part.len() == 100 || n + 1 == leaves {
+            let refs: Vec<(ObjectId, u8)> = part.iter().map(|id| (*id, 1)).collect();
+            mids.push(w.put_node(&node(&part), &refs).unwrap());
+            part.clear();
+        }
+    }
+    let refs: Vec<(ObjectId, u8)> = mids.iter().map(|id| (*id, 2)).collect();
+    let count = 1 + mids.len() as u64 + leaves;
+    (w.put_node(&node(&mids), &refs).unwrap(), 3, count, leaves)
+}
+
+/// D-18: the RAM of a build does not grow with the nodes. The sort buffers
+/// are small (64 KiB, 8 runs in a merge) and the packs are full, so both
+/// trees fill each buffer; the peak of the RAM model of the build of a tree
+/// of 20,000 nodes is less than 1.25 times that of 2,000 nodes.
+#[test]
+fn the_build_ram_does_not_grow_with_the_nodes() {
+    let _dog = watchdog("the_build_ram_does_not_grow_with_the_nodes", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let mut s = store(m.clone(), &m, &clock);
+    s.t = Tuning {
+        pack_objects: 512,
+        snapshot: SnapshotCfg { sort_bytes: 64 << 10, fan_in: 8, ..SnapshotCfg::default() },
+        ..Tuning::default()
+    };
+    let mut peaks = Vec::new();
+    for (n, nodes) in [2_000u64, 20_000].into_iter().enumerate() {
+        let branch = format!("b{n}");
+        let w = Writer::open_branch(&s, &branch, &mut |_, _| Ok(())).unwrap();
+        let (root, kind, count, blobs) = wide_tree(&w, nodes);
+        assert!(count.abs_diff(nodes) <= 1, "{count} nodes");
+        w.commit(root, kind, b"").unwrap();
+        w.close().unwrap();
+        let r = Reader::open_branch(&s, &branch, true).unwrap();
+        let origin = Origin { writer: WriterId(7), num: n as u64 };
+        let get = |ids: &[ObjectId]| r.get_many(ids);
+        let built = snap_make::make(&s, origin, root, kind, &TestRefs, &r.commit().packs, &get, &mut || Ok(())).unwrap();
+        r.close().unwrap();
+        assert_eq!(built.nodes, count);
+        assert_eq!(built.locations, count + blobs, "each node and each blob has a place");
+        peaks.push(built.peak_bytes);
+    }
+    let ratio = peaks[1] as f64 / peaks[0] as f64;
+    eprintln!("build peak bytes: {} at 2,000 nodes, {} at 20,000 nodes, ratio {ratio:.3}", peaks[0], peaks[1]);
+    assert!(ratio < 1.25, "the build RAM grew {ratio:.3} times");
 }
