@@ -51,6 +51,7 @@ use storage_engine::{BranchLog, Commit, LogHome, OnWait, Reader, Store, Take, Wr
 use thiserror::Error;
 
 use crate::kinds::K_COMMIT;
+use crate::refs::SliceRefs;
 use crate::store::{DictMetadataStore, RefsInit};
 use crate::store_io::{NodeReader, StoreIo};
 
@@ -998,7 +999,7 @@ impl RefMap {
     pub fn fork_temp(&self, commit: ObjectKey, from: &RefInfo, expires: Option<u64>, fresh: Fresh) -> Result<RefInfo, RefError> {
         let props = self.new_props(RefKind::Temp, None, BTreeMap::new(), expires, Some(from.id), fresh)?;
         let engine_name = format!("tmp/{}", props.id);
-        self.adopt_commit(from, commit, true, &engine_name, &props)?;
+        self.adopt_commit(from, commit, true, false, &engine_name, &props)?;
         self.get(RefKind::Temp, &engine_name)
     }
 
@@ -1049,7 +1050,7 @@ impl RefMap {
         let engine_name = engine_name_of(&props);
         let reader = self.hold(src)?;
         let root = reader.commit().root;
-        let made = props.encode().map_err(RefError::from).and_then(|note| self.adopt(&reader, root, reader.commit().kind, kind == RefKind::Branch, &engine_name, &note));
+        let made = props.encode().map_err(RefError::from).and_then(|note| self.adopt(&reader, root, reader.commit().kind, kind == RefKind::Branch, false, &engine_name, &note));
         let _ = reader.close();
         made?;
         self.get(kind, &engine_name)
@@ -1061,22 +1062,26 @@ impl RefMap {
     pub fn pin(&self, commit: ObjectKey, from: &RefInfo, name: Option<&str>, expires: Option<u64>, fresh: Fresh) -> Result<RefInfo, RefError> {
         let props = self.new_props(RefKind::Pin, name, BTreeMap::new(), expires, Some(from.id), fresh)?;
         let engine_name = format!("pin/{}", props.id);
-        self.adopt_commit(from, commit, false, &engine_name, &props)?;
+        self.adopt_commit(from, commit, false, false, &engine_name, &props)?;
         self.get(RefKind::Pin, &engine_name)
     }
 
     /// Makes a tag at the commit `commit` of the history of `from`. `name` is
-    /// the engine name (`None`: the text of the ID).
+    /// the engine name (`None`: the text of the ID). The tag commit gets a
+    /// snapshot metadata object (D-16: a tag is a published snapshot; a pin
+    /// and a clone are not).
     pub fn tag(&self, name: Option<&str>, commit: ObjectKey, from: &RefInfo, fresh: Fresh) -> Result<RefInfo, RefError> {
         let props = self.new_props(RefKind::Tag, name, BTreeMap::new(), None, Some(from.id), fresh)?;
         let engine_name = engine_name_of(&props);
-        self.adopt_commit(from, commit, false, &engine_name, &props)?;
+        self.adopt_commit(from, commit, false, true, &engine_name, &props)?;
         self.get(RefKind::Tag, &engine_name)
     }
 
     /// Checks that `commit` reads from a hold of `from` and that the root
-    /// record of its tree is there, then makes the name.
-    fn adopt_commit(&self, from: &RefInfo, commit: ObjectKey, branch: bool, engine_name: &str, props: &Props) -> Result<(), RefError> {
+    /// record of its tree is there, then makes the name. `snapshot`: a tag
+    /// with a snapshot metadata object.
+    #[allow(clippy::too_many_arguments, reason = "the ref, the commit and what the engine makes of it")]
+    fn adopt_commit(&self, from: &RefInfo, commit: ObjectKey, branch: bool, snapshot: bool, engine_name: &str, props: &Props) -> Result<(), RefError> {
         let reader = self.hold(from)?;
         let checked = (|| {
             let bytes = reader
@@ -1091,9 +1096,9 @@ impl RefMap {
             let note = note?;
             // The head of the source is held whole by the engine (B17).
             if commit == from.commit_key() {
-                return self.adopt(&reader, ObjectId(commit.0), K_COMMIT, branch, engine_name, &note);
+                return self.adopt(&reader, ObjectId(commit.0), K_COMMIT, branch, snapshot, engine_name, &note);
             }
-            self.adopt_older(from, commit, &c.tree, branch, engine_name, &note)
+            self.adopt_older(from, commit, &c.tree, branch, snapshot, engine_name, &note)
         });
         let _ = reader.close();
         made
@@ -1114,7 +1119,8 @@ impl RefMap {
     /// Then the writer publishes the tag, or makes the first commit of the new
     /// branch, with the packs of its hits. A commit that is not whole, or whose
     /// packs a round is taking away, is refused, and nothing is made.
-    fn adopt_older(&self, from: &RefInfo, commit: ObjectKey, tree: &ObjectKey, branch: bool, engine_name: &str, note: &[u8]) -> Result<(), RefError> {
+    #[allow(clippy::too_many_arguments, reason = "the ref, the commit and what the engine makes of it")]
+    fn adopt_older(&self, from: &RefInfo, commit: ObjectKey, tree: &ObjectKey, branch: bool, snapshot: bool, engine_name: &str, note: &[u8]) -> Result<(), RefError> {
         let front = self.open_front(from)?;
         let w = match branch {
             true => Writer::open_branch_new(&self.store, engine_name, &mut |_, _| Ok(())).map_err(|e| engine_err(e, engine_name)),
@@ -1149,7 +1155,11 @@ impl RefMap {
         let _ = front.close();
         let root = ObjectId(commit.0);
         let made = kept.and_then(|()| {
-            let done = if branch { w.commit(root, K_COMMIT, note) } else { w.publish(engine_name, root, K_COMMIT, note) };
+            let done = match (branch, snapshot) {
+                (true, _) => w.commit(root, K_COMMIT, note),
+                (false, true) => w.publish_with_snapshot(engine_name, root, K_COMMIT, note, &SliceRefs),
+                (false, false) => w.publish(engine_name, root, K_COMMIT, note),
+            };
             done.map(drop).map_err(|e| engine_err(e, engine_name))
         });
         let closed = w.close().map_err(|e| RefError::Failed(format!("closing the writer of {engine_name} failed: {e}")));
@@ -1162,8 +1172,10 @@ impl RefMap {
     }
 
     /// The engine step of a clone, a pin and a tag: a branch from a held
-    /// reader (`branch`), or a tag. `reader` must stay open until it returns.
-    fn adopt(&self, reader: &Reader, root: ObjectId, kind: u8, branch: bool, engine_name: &str, note: &[u8]) -> Result<(), RefError> {
+    /// reader (`branch`), or a tag (with a snapshot object for `snapshot`).
+    /// `reader` must stay open until it returns.
+    #[allow(clippy::too_many_arguments, reason = "the source, the commit and what the engine makes of it")]
+    fn adopt(&self, reader: &Reader, root: ObjectId, kind: u8, branch: bool, snapshot: bool, engine_name: &str, note: &[u8]) -> Result<(), RefError> {
         if kind != K_COMMIT {
             return Err(RefError::Failed(format!("the root of the commit has the kind {kind}, not {K_COMMIT}")));
         }
@@ -1173,7 +1185,11 @@ impl RefMap {
             w.close().map_err(|e| RefError::Failed(format!("closing the new branch {engine_name} failed: {e}")))
         } else {
             let w = Writer::open_bare(&self.store).map_err(|e| RefError::Failed(e.to_string()))?;
-            let made = w.publish_from(engine_name, reader, root, kind, note).map(|_| ()).map_err(|e| engine_err(e, engine_name));
+            let made = match snapshot {
+                true => w.publish_from_with_snapshot(engine_name, reader, root, kind, note, &SliceRefs),
+                false => w.publish_from(engine_name, reader, root, kind, note),
+            };
+            let made = made.map(|_| ()).map_err(|e| engine_err(e, engine_name));
             let closed = w.close().map_err(|e| RefError::Failed(format!("closing the tag writer failed: {e}")));
             made.and(closed)
         }
@@ -1280,7 +1296,8 @@ impl RefCopy<'_> {
             let same = there.commit_key() == commit && there.head.note == src.head.note;
             return Ok(if same { Copied::Same } else { Copied::Differs });
         }
-        self.map.adopt(&self.reader, ObjectId(commit.0), K_COMMIT, branch, &src.engine_name, &src.head.note)?;
+        // A copied tag keeps the plain form: the copy is no new snapshot.
+        self.map.adopt(&self.reader, ObjectId(commit.0), K_COMMIT, branch, false, &src.engine_name, &src.head.note)?;
         Ok(Copied::Made)
     }
 

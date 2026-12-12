@@ -487,6 +487,22 @@ impl ChunkStore {
         })
     }
 
+    /// [`ChunkStore::commit_branch`] with a snapshot metadata object, for the
+    /// end of a seed (D-16): the commit names one object with every tree node
+    /// and the place of every packed object it reaches. It needs the `Refs`
+    /// of the front (`Options::refs`).
+    pub fn commit_branch_with_snapshot(&self, log: &BranchLog, root: ObjectId, kind: u8, note: &[u8], last: Option<Lsn>) -> Result<Commit> {
+        assert_none_at_least(Rank::Store);
+        self.check_write()?;
+        let Some(refs) = self.refs.clone() else {
+            return Err(Error::Io(io::Error::other("a snapshot object needs the Refs of the front")));
+        };
+        self.with_writer(|w| {
+            w.flush()?;
+            log.commit_with_snapshot(w, root, kind, note, last, &*refs)
+        })
+    }
+
     /// Commits `root` to the branch of this front with no journal: for a
     /// branch that a command made (`Writer::open_branch_new`) and that has no
     /// write log. Objects first, as in [`ChunkStore::commit_branch`]. No lock
