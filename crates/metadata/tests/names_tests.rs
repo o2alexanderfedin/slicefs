@@ -138,9 +138,10 @@ fn clone_reads_back_whole() {
     refs.delete(&src).unwrap();
     assert_eq!(files_of(&refs, &branch), ["a", "b", "c"]);
     assert_eq!(files_of(&refs, &tag), ["a", "b", "c"]);
-    // A clone of a name that is taken is refused, also a tag.
+    // A clone of a branch name that is taken is refused. A tag name of the
+    // same tree gives the existing tag (D-6 of Phase 49).
     assert!(matches!(refs.clone_ref(&branch, RefKind::Branch, Some("copy"), fresh(3)), Err(RefError::NameTaken(_))));
-    assert!(matches!(refs.clone_ref(&branch, RefKind::Tag, Some("v1"), fresh(4)), Err(RefError::NameTaken(_))));
+    assert_eq!(refs.clone_ref(&branch, RefKind::Tag, Some("v1"), fresh(4)).unwrap().id, tag.id);
 }
 
 #[test]

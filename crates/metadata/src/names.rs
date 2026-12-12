@@ -733,7 +733,9 @@ pub struct Fresh {
 }
 
 impl Fresh {
-    fn id(&self) -> RefId {
+    /// The ID of the ref that the command makes with this value. A call that
+    /// gives an existing tag (D-6, [`RefMap::tag`]) gives another ID.
+    pub fn id(&self) -> RefId {
         RefId::new_v7(self.ms, self.rand)
     }
     fn secs(&self) -> u64 {
@@ -1044,7 +1046,8 @@ impl RefMap {
     /// takes the packs of the commit that a hold of the source keeps.
     ///
     /// A tag gets a snapshot metadata object, as each tag does (#525); a
-    /// branch stays plain.
+    /// branch stays plain. A tag name that a tag of the same tree has already
+    /// is a success, and gives that tag (D-6, see [`RefMap::same_tree_tag`]).
     pub fn clone_ref(&self, src: &RefInfo, kind: RefKind, name: Option<&str>, fresh: Fresh) -> Result<RefInfo, RefError> {
         if !matches!(kind, RefKind::Branch | RefKind::Tag) {
             return Err(RefError::Failed("a clone is a branch or a tag".into()));
@@ -1053,10 +1056,78 @@ impl RefMap {
         let engine_name = engine_name_of(&props);
         let reader = self.hold(src)?;
         let root = reader.commit().root;
-        let made = props.encode().map_err(RefError::from).and_then(|note| self.adopt(&reader, root, reader.commit().kind, kind == RefKind::Branch, kind == RefKind::Tag, &engine_name, &note));
+        let made = props.encode().map_err(RefError::from).and_then(|note| {
+            let branch = kind == RefKind::Branch;
+            let adopt = || self.adopt(&reader, root, reader.commit().kind, branch, !branch, &engine_name, &note);
+            match branch {
+                true => adopt().map(|()| None),
+                false => {
+                    let tree = tree_of(&reader, &ObjectKey(root.0))?;
+                    self.same_or_new(&engine_name, &tree, adopt)
+                }
+            }
+        });
         let _ = reader.close();
-        made?;
-        self.get(kind, &engine_name)
+        match made? {
+            Some(existing) => Ok(existing),
+            None => self.get(kind, &engine_name),
+        }
+    }
+
+    /// D-6 (Phase 49): a tag name that is taken is a success when it is the
+    /// name of a live tag whose commit has the tree `tree`: then this gives
+    /// that tag. `None` when the name is free, is of a deleted tag (also in
+    /// its grace time, when the name stays taken), is of a ref of another
+    /// kind, or names a commit of another tree. It reads the commit object of
+    /// the tag only, with no walk of its tree.
+    pub fn same_tree_tag(&self, engine_name: &str, tree: &ObjectKey) -> Result<Option<RefInfo>, RefError> {
+        match self.taken_tag(engine_name, tree)? {
+            Taken::Same(info) => Ok(Some(info)),
+            Taken::Free | Taken::Other => Ok(None),
+        }
+    }
+
+    /// What the live tag `engine_name` is to a new tag of the tree `tree`.
+    fn taken_tag(&self, engine_name: &str, tree: &ObjectKey) -> Result<Taken, RefError> {
+        let Some(info) = self.info(false, engine_name)? else {
+            return Ok(Taken::Free);
+        };
+        if info.kind != RefKind::Tag || info.damaged.is_some() {
+            return Ok(Taken::Other);
+        }
+        let reader = match Reader::open_tag(&self.store, engine_name, false) {
+            Ok(r) => r,
+            // It was deleted after the look: the name stays taken.
+            Err(storage_engine::Error::NotFound) => return Ok(Taken::Other),
+            Err(e) => return Err(RefError::Failed(format!("the tag {engine_name}: {e}"))),
+        };
+        let theirs = tree_of(&reader, &info.commit_key());
+        let _ = reader.close();
+        match theirs? == *tree {
+            true => Ok(Taken::Same(info)),
+            false => Ok(Taken::Other),
+        }
+    }
+
+    /// The D-6 rule around `make`, which makes the tag `engine_name` of the
+    /// tree `tree`. A live tag of the name is looked at first, so nothing is
+    /// built for a taken name: the same tree gives that tag, another tree is
+    /// `NameTaken`. A tag that `make` finds taken (made meanwhile) gets the
+    /// same look. `None`: `make` made the tag.
+    fn same_or_new(&self, engine_name: &str, tree: &ObjectKey, make: impl FnOnce() -> Result<(), RefError>) -> Result<Option<RefInfo>, RefError> {
+        match self.taken_tag(engine_name, tree)? {
+            Taken::Same(info) => return Ok(Some(info)),
+            Taken::Other => return Err(RefError::NameTaken(engine_name.to_owned())),
+            Taken::Free => {}
+        }
+        match make() {
+            Ok(()) => Ok(None),
+            Err(RefError::NameTaken(n)) => match self.taken_tag(engine_name, tree)? {
+                Taken::Same(info) => Ok(Some(info)),
+                Taken::Free | Taken::Other => Err(RefError::NameTaken(n)),
+            },
+            Err(e) => Err(e),
+        }
     }
 
     /// Makes a pin (`pin/<uuid>`) at the commit `commit`, which the history of
@@ -1073,18 +1144,29 @@ impl RefMap {
     /// the engine name (`None`: the text of the ID). The tag commit gets a
     /// snapshot metadata object (D-16: a tag is a published snapshot; a pin
     /// is not).
+    ///
+    /// D-6 (Phase 49): a name that a live tag of the same tree has is a
+    /// success, and gives that tag (its ID is not the one of `fresh`); a name
+    /// of another tree, or of a deleted tag in its grace time, is
+    /// `NameTaken`. Nothing is made for a taken name.
     pub fn tag(&self, name: Option<&str>, commit: ObjectKey, from: &RefInfo, fresh: Fresh) -> Result<RefInfo, RefError> {
         let props = self.new_props(RefKind::Tag, name, BTreeMap::new(), None, Some(from.id), fresh)?;
         let engine_name = engine_name_of(&props);
-        self.adopt_commit(from, commit, false, true, &engine_name, &props)?;
-        self.get(RefKind::Tag, &engine_name)
+        match self.adopt_commit(from, commit, false, true, &engine_name, &props)? {
+            Some(existing) => Ok(existing),
+            None => self.get(RefKind::Tag, &engine_name),
+        }
     }
 
     /// Checks that `commit` reads from a hold of `from` and that the root
     /// record of its tree is there, then makes the name. `snapshot`: a tag
     /// with a snapshot metadata object.
+    ///
+    /// A tag with a snapshot object (`snapshot`) has the D-6 rule of
+    /// [`RefMap::tag`]: `Some` is the live tag of the same tree that has the
+    /// name already, and nothing is made.
     #[allow(clippy::too_many_arguments, reason = "the ref, the commit and what the engine makes of it")]
-    fn adopt_commit(&self, from: &RefInfo, commit: ObjectKey, branch: bool, snapshot: bool, engine_name: &str, props: &Props) -> Result<(), RefError> {
+    fn adopt_commit(&self, from: &RefInfo, commit: ObjectKey, branch: bool, snapshot: bool, engine_name: &str, props: &Props) -> Result<Option<RefInfo>, RefError> {
         let reader = self.hold(from)?;
         let checked = (|| {
             let bytes = reader
@@ -1097,11 +1179,17 @@ impl RefMap {
         let note = props.encode();
         let made = checked.and_then(|c| {
             let note = note?;
-            // The head of the source is held whole by the engine (B17).
-            if commit == from.commit_key() {
-                return self.adopt(&reader, ObjectId(commit.0), K_COMMIT, branch, snapshot, engine_name, &note);
+            let make = || {
+                // The head of the source is held whole by the engine (B17).
+                if commit == from.commit_key() {
+                    return self.adopt(&reader, ObjectId(commit.0), K_COMMIT, branch, snapshot, engine_name, &note);
+                }
+                self.adopt_older(from, commit, &c.tree, branch, snapshot, engine_name, &note)
+            };
+            match !branch && snapshot {
+                true => self.same_or_new(engine_name, &c.tree, make),
+                false => make().map(|()| None),
             }
-            self.adopt_older(from, commit, &c.tree, branch, snapshot, engine_name, &note)
         });
         let _ = reader.close();
         made
@@ -1315,6 +1403,23 @@ impl RefCopy<'_> {
 /// The engine name of a new branch or tag: its name, else the text of its ID.
 fn engine_name_of(props: &Props) -> String {
     props.name.clone().unwrap_or_else(|| props.id.to_string())
+}
+
+/// What the live tag of a name is to a new tag of a tree (D-6).
+enum Taken {
+    /// No live tag has the name (a deleted tag can still hold it).
+    Free,
+    /// A live tag of the same tree.
+    Same(RefInfo),
+    /// A ref of another kind or of another tree.
+    Other,
+}
+
+/// The tree of the commit object `commit`, read through `reader`.
+fn tree_of(reader: &Reader, commit: &ObjectKey) -> Result<ObjectKey, RefError> {
+    let bytes = reader.get(&ObjectId(commit.0)).map_err(|e| RefError::Failed(format!("the commit {} cannot be read: {e}", commit.to_hex())))?;
+    let c = crate::commit::Commit::decode(&bytes).map_err(|e| RefError::Failed(format!("the object {} is not a commit: {e}", commit.to_hex())))?;
+    Ok(c.tree)
 }
 
 /// The properties of a ref whose note does not read: the ID that its name

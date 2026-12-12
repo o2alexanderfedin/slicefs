@@ -260,6 +260,10 @@ pub(crate) fn check_name(name: &str) -> Result<(), Box<dyn Error>> {
 pub(crate) struct Created {
     pub id: String,
     pub target: String,
+    /// The tag of the name was there with the same tree, and nothing was made
+    /// (D-6 of Phase 49). In the JSON only when it is true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub existed: bool,
 }
 
 /// Print the output of `root create` and `root clone`: the ID, or with
@@ -285,7 +289,7 @@ pub fn create(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, nam
     let now = Now::read();
     let refs = changing(app, store, now)?;
     let info = refs.create_branch(name, BTreeMap::new(), None, now.fresh()?)?;
-    print_created(&Created { id: info.id.to_string(), target: info.commit_key().to_hex() }, json)
+    print_created(&Created { id: info.id.to_string(), target: info.commit_key().to_hex(), existed: false }, json)
 }
 
 // ── root set, root unset ──────────────────────────────────────────────────────
@@ -303,6 +307,10 @@ pub fn refuse_set() -> Result<(), Box<dyn Error>> {
 /// parent. No object is copied: a held reader of the source keeps its packs
 /// until the new name has them (`Writer::open_branch_from`). `kind` is the
 /// kind of the new ref: a branch or a tag.
+///
+/// A tag gets a snapshot object (#525). A tag name that a tag of the same
+/// tree has already is a success (D-6 of Phase 49): it prints the ID of that
+/// tag and a note, and makes nothing.
 pub fn clone(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, source: &str, name: Option<&str>, kind: RefKind, json: bool) -> Result<(), Box<dyn Error>> {
     if let Some(n) = name {
         check_name(n)?;
@@ -310,8 +318,18 @@ pub fn clone(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sour
     let now = Now::read();
     let refs = changing(app, store, now)?;
     let src = refs.resolve(source, |_| true)?;
-    let info = refs.clone_ref(&src, kind, name, now.fresh()?)?;
-    print_created(&Created { id: info.id.to_string(), target: info.commit_key().to_hex() }, json)
+    let fresh = now.fresh()?;
+    let info = refs.clone_ref(&src, kind, name, fresh)?;
+    let existed = info.id != fresh.id();
+    if existed {
+        eprintln!("{}", existed_note(&info));
+    }
+    print_created(&Created { id: info.id.to_string(), target: info.commit_key().to_hex(), existed }, json)
+}
+
+/// The note of a tag name that a tag of the same tree has already (D-6).
+pub(crate) fn existed_note(info: &RefInfo) -> String {
+    format!("note: the tag {} exists with the same tree; nothing was made", printable(&info.engine_name))
 }
 
 // ── root keep ─────────────────────────────────────────────────────────────────
@@ -358,7 +376,7 @@ pub fn keep(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: 
     }
     let info = refs.clone_ref(&temp, RefKind::Branch, name, now.fresh()?)?;
     refs.delete(&temp).map_err(|e| format!("the branch {} was made, but the temporary branch {} was not deleted: {e}", info.id, temp.id))?;
-    print_created(&Created { id: info.id.to_string(), target: info.commit_key().to_hex() }, json)
+    print_created(&Created { id: info.id.to_string(), target: info.commit_key().to_hex(), existed: false }, json)
 }
 
 // ── root delete ───────────────────────────────────────────────────────────────
@@ -493,6 +511,10 @@ struct Committed {
     new: bool,
     /// The ID of the tag of `--snapshot` (none without it).
     tag: Option<String>,
+    /// The tag of the name was there with the same tree, and nothing was made
+    /// (D-6 of Phase 49). In the JSON only when it is true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    existed: bool,
 }
 
 /// The checks of the arguments of `root commit`, before any write: the
@@ -580,8 +602,8 @@ pub fn commit(
             for note in notes {
                 eprintln!("{note}");
             }
-            let crate::ctl::Reply::Committed { r#ref, commit, new, tag } = reply;
-            return print_committed(&Committed { id: r#ref, commit, new, tag }, message.is_some(), json);
+            let crate::ctl::Reply::Committed { r#ref, commit, new, tag, existed } = reply;
+            return print_committed(&Committed { id: r#ref, commit, new, tag, existed }, message.is_some(), json);
         }
     }
     // The header for the recovery (`ctl::mode` checked it for a write).
@@ -628,13 +650,19 @@ pub fn commit(
         }
     }
 
+    let mut existed = false;
     let tag = if snapshot {
-        let tag = refs.tag(name, info.commit_key(), &info, now.fresh()?)?;
+        let fresh = now.fresh()?;
+        let tag = refs.tag(name, info.commit_key(), &info, fresh)?;
+        existed = tag.id != fresh.id();
+        if existed {
+            eprintln!("{}", existed_note(&tag));
+        }
         Some(tag.id.to_string())
     } else {
         None
     };
-    print_committed(&Committed { id: info.id.to_string(), commit: info.commit_key().to_hex(), new, tag }, message.is_some(), json)
+    print_committed(&Committed { id: info.id.to_string(), commit: info.commit_key().to_hex(), new, tag, existed }, message.is_some(), json)
 }
 
 // ── root list ─────────────────────────────────────────────────────────────────
