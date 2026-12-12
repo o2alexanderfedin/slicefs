@@ -61,6 +61,9 @@ impl ObjectHasher for Unknown {
     fn digest(&self, data: &[u8]) -> [u8; DIGEST_LEN] {
         *blake3::hash(data).as_bytes()
     }
+    fn stream(&self) -> Box<dyn object_core::hash::StreamDigest> {
+        Box::new(object_core::hash::Blake3Stream::new(self.tag()))
+    }
 }
 
 fn open(mem: &Arc<MemShared>, hasher: &'static dyn ObjectHasher) -> ChunkStore {

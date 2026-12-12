@@ -111,6 +111,7 @@ crates/slicefs/src/header[.]rs@try_store_lock|lock_file|lock_file_in|lock_file_i
 crates/storage-engine/src/liveness[.]rs@*@*@host-local@the liveness files of the host
 crates/storage-engine/src/branch_log[.]rs@*@*@host-local@the branch journal in the host home
 crates/object-core/src/extsort[.]rs@*@*@host-local@the run files of the external sort, host scratch (D8)
+crates/storage-engine/src/snapshot[.]rs@*@*@host-local@the spool file and scratch files of a snapshot object build, host scratch
 crates/metadata/src/rehash/map[.]rs@*@*@host-local@the rehash map, host scratch
 crates/chunk-store/src/engine[.]rs@prepare@create_dir_all[(]&store[.]scratch[)]@host-local@the scratch dir of the chunk store
 crates/chunk-store/src/engine[.]rs@drop@remove_dir_all[(]dir[)]@host-local@the scratch dir of the chunk store
