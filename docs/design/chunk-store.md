@@ -136,7 +136,7 @@ times that memory. For example, 8 streams with 16 MiB chunks use about
 
 ### Metadata on the chunk store
 
-The five metadata maps (manifest, refcount, xattr, inode and directory) are
+The four metadata maps (manifest, xattr, inode and directory) are
 prolly trees (search trees whose node cuts come from the content, see
 [metadata-maps.md](metadata-maps.md)). A tree node is one
 object of the chunk store. SliceFS stores a metadata value (`put_value`) as a
@@ -216,8 +216,13 @@ commit keeps its old hash. That object is not in `<dst>`, so a read shows it
 as pruned. After the run, each object of `<dst>` has the tag of `<hash>`, its
 bytes are cut with the target profile, and the files and the refs are the
 same. `<dst>` keeps the node ID and the boundary salt of `<src>`: the commit
-objects carry the node ID, and the salt is the key of the metadata trees. The
-engine of the copy is `metadata::rehash` (it reads one `ChunkStore` and writes
+objects carry the node ID, and the salt is the key of the metadata trees.
+
+The copy writes new packs and new snapshot objects under the hash of
+`<dst>`. Each copied tag gets a new snapshot object (see "Snapshot object" in
+[store-format.md](store-format.md)). A copied pin or branch gets no snapshot
+object. No key of the old hash stays in `<dst>`: no name under `pack/` or
+`snap/` of `<dst>` is a name of `<src>`. The engine of the copy is `metadata::rehash` (it reads one `ChunkStore` and writes
 another), and the command is `crates/slicefs/src/rehash.rs`.
 
 ### Checks
@@ -264,7 +269,7 @@ job.
 | 1. Checks | lock, header, branch writers, write log, the state of `<dst>` | nothing written |
 | 2. Header | the header of `<dst>` (hash and chunks lines of the target, `rehash-of`), in one durable write | a header and no object; not done |
 | 3. Copy | new objects in `<dst>`, with the temp files in `rehash-tmp`; then the commit objects; then a sync of the new chunk store | objects in `<dst>`; not done; the next run starts again from the first value, and the store keeps the objects that are there (a dedup hit) |
-| 4. Switch | one commit of the branch of `<dst>` (`--branch`, default this host), whose head is the new head commit; then each other kept ref, made from the commit of the switch | the commit and some of the refs; not done; the next run commits the branch again and makes the refs that are not there |
+| 4. Switch | one commit of the branch of `<dst>` (`--branch`, default this host), whose head is the new head commit; then each other kept ref, made from the commit of the switch; a tag writes one new snapshot object | the commit and some of the refs; not done; the next run commits the branch again and makes the refs that are not there |
 | 5. Done | the tag `sys/rehash-done` | a done copy |
 | 6. Report | `rehash-tmp` is removed; the report | done |
 
@@ -288,7 +293,7 @@ it.
   (`is_cut`).
 - The run translates the objects that hold keys: the pages of the manifest
   lists and the root record. It replaces each key with its new key.
-- The run builds the five map trees again: it reads each old tree in key
+- The run builds the four map trees again: it reads each old tree in key
   order with a cursor, translates each value, and puts the entries into a
   `prolly::Builder` of `<dst>` with the boundary salt of the store (see
   [metadata-maps.md](metadata-maps.md)).
@@ -300,11 +305,6 @@ it.
 - The run verifies each read with the hasher of the tag of the object. A
   damaged object, an object that is not there, or an unknown tag stops the run
   before the switch. The error names the node kind and the cause.
-- The refcount rows get the new keys and are sorted by them in temp files (49
-  bytes per row: new key, count, row index), with fixed RAM (a 4 MiB sort
-  chunk, at most 32 merge inputs of 64 KiB each). Rows that get one new key
-  are merged. The run drops a row whose object is not there, and the report
-  counts it.
 - The run writes one new commit object for each live commit, parents first.
 
 ### Old-to-new map
@@ -327,9 +327,10 @@ it.
 
 - RAM does not grow with the object count during the copy. One path of nested
   values is open at a time (root record, map, manifest list, content), with one
-  1 MiB read window, one reader and one writer each. In addition there are the
-  map cache and the fixed buffers of the refcount sort. No value and no map is
-  read into RAM as a whole.
+  1 MiB read window, one reader and one writer each. In addition there is the
+  map cache. The build of the snapshot object of a tag uses the fixed
+  buffers of `Tuning::snapshot` (its pages and its external sorts). They do
+  not grow with the tree. No value and no map is read into RAM as a whole.
 - RAM grows with the count of refs: one live commit for the head and each
   distinct ref target, about 100 bytes each plus 4 bytes per live parent (at
   most 255 parents). The list of the refs holds, for each ref, its name, its
@@ -371,7 +372,7 @@ these lines:
   object that it read.
 - `Written: ...; objects put: ...`: the values that the run wrote, and the
   objects that it put, with their bytes before compression.
-- `Stale refcount rows dropped: ... The source store was not changed.`
+- `The source store was not changed.`
 - `store disk usage: ...`: the bytes and packs of the source and of the copy.
 
 ## Where the objects go

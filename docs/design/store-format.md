@@ -67,15 +67,14 @@ the files into a new store.
 
 ## Store layout (format 11)
 
-This section gives the names that format 11 will use in a store. This build
-does not write them yet: it writes the names of format 10 (see "Format 10
-names" below). The work of #419 changes the code to these names. This change
-is in the same format bump as the new pack key of #281.
-
-The directory backend and the S3 backend will use the same names under the
-store root for every shared part. Thus a plain copy of the files or objects
-moves a store from one backend to the other. #419 adds a test of this copy.
-The store root is the store directory, or `PREFIX/` of a store
+This section gives the names of a format 11 store. The directory backend,
+the memory backend and the S3 backend use the same names under the store
+root for every shared part (#419). Thus a plain copy of the files or objects
+moves a store from one backend to the other. The test
+`a_directory_store_moves_to_s3_and_back_by_copy`
+(`crates/storage-s3/tests/layout.rs`) does this copy, and the test
+`the_same_workload_gives_the_same_names` compares the names of the two
+backends. The store root is the store directory, or `PREFIX/` of a store
 `s3://BUCKET/PREFIX`.
 
 ### Shared names
@@ -84,7 +83,7 @@ The store root is the store directory, or `PREFIX/` of a store
 |---|---|
 | `pack/<h2>/<hex>` | All packs of the store: small packs, ordinary packs and one-entry packs (see "Object classes" below). |
 | `snap/<h2>/<hex>` | The snapshot metadata objects (#281). |
-| `name/`, `lease/`, `gc/`, `branch/`, `moved/` | The values. The names and the key text are the same as in format 10. A `moved/` key is the `<hex>` of a pack. |
+| `name/`, `lease/`, `gc/`, `branch/`, `moved/` | The values. The names and the key text are the same as in format 10. A `moved/` key is the `<hex>` of a pack (in format 10 it was `<writer>/<num>-<len>`). |
 | the tag `sys/format` in `name/` | The header, as in format 10. The header has no new key. |
 
 - `<hex>` is the lowercase hex of the 33-byte tagged id. It has 66
@@ -111,11 +110,19 @@ a copy of a store does not copy them.
 - Directory backend:
   - `temp/`: the temporary file of a value, one for each space
     (`temp/<space>`).
-  - The lock files `lock-pack` and `lock-<space>` in the store directory.
-  - In format 10, a pack file that is not complete has the suffix `.part`.
-    Such a file is not a pack of the store. A pack file with the suffix
-    `.new` is a complete pack before its last rename. It is a pack of the
-    store, not a per-medium part.
+  - The lock files `lock-pack`, `lock-snap` and `lock-<space>` in the store
+    directory.
+  - `temp/<hex>.part`: a pack that a writer writes now.
+    `temp/snap-<hex>.part`: a snapshot object that a writer writes now.
+    Such a file is not a pack or a snapshot object of the store. The writer
+    holds a lock on its part file. A part whose lock is free is of a dead
+    process, and a later remove of packs or snapshot objects removes it.
+  - A pack file `pack/<h2>/<hex>.new` is a complete pack before its last
+    rename. It is a pack of the store, not a per-medium part. A reader reads
+    it, but it gives no dedup hits (see
+    [storage-many-writers.md](storage-many-writers.md#a-local-directory)).
+    A snapshot object has no `.new` name: its move into `snap/<h2>/` is its
+    last rename.
   - `local/`: the default local folder. It holds `scratch` and the write log
     of each branch on this machine. The write log is the folder
     `<key>.journal/` with `journal`, `journal.new` and `journal.lock`, the
@@ -128,12 +135,12 @@ a copy of a store does not copy them.
     `scratch`, `ctl/`, and the same write log files as `local/` of a
     directory store.
 
-### Format 10 names
+### Old names
 
-Today the directory backend writes a pack as `pack/<writer>/<num>-<len>`.
-The S3 backend writes a pack as `PREFIX/packs/<writer>/<num>-<len>`. The
-only difference between the two forms is `pack` and `packs`. In format 10, a
-`moved/` key is the encoded text `<writer>/<num>-<len>`.
+In format 10, the directory backend wrote a pack as
+`pack/<writer>/<num>-<len>`, and the S3 backend wrote a pack as
+`PREFIX/packs/<writer>/<num>-<len>`. Format 11 replaces the two forms with
+`pack/<h2>/<hex>` on all backends.
 
 The storage crates had an old layer. No command of SliceFS used it. On S3,
 it wrote `PREFIX/pack/<id>` and `PREFIX/root/<key>`. In a directory, it
@@ -141,13 +148,11 @@ wrote `packs/`, `parts/` and `roots/`. On S3, its `pack/` prefix was the
 same as the prefix of the format 11 pack names. #419 removed the old layer.
 Thus no build writes these names now.
 
-Format 11 replaces the two pack forms with `pack/<h2>/<hex>`.
-
 ## Pack retention and the format 11 rules
 
 This section gives the rules of format 11 for packs, snapshot objects and
 the collector. The owner decided these rules on 2026-12-11 (#281). This
-build does not use them yet: it writes format 10.
+build writes format 11 and uses these rules.
 
 ### Owner decisions
 
@@ -183,7 +188,10 @@ The last line accepts these points:
 ### Kept snapshots
 
 A kept snapshot is a snapshot object that a live commit names. A live commit
-is the commit of a tag, of a hold, or of a branch head.
+is the commit of a tag, of a branch head, of a hold, or of a tag that a lease
+publishes now (`Committing`). The collector finds them in step 4 and again
+in step 8 of its round (see
+[storage-many-writers.md](storage-many-writers.md#collect)).
 
 ### Retention
 
@@ -199,7 +207,16 @@ is the commit of a tag, of a hold, or of a branch head.
   collector can copy its live objects into a new pack and write a `moved/`
   record.
 - Thus the location table of a kept snapshot is always correct. A reader of
-  this snapshot never reads a `moved/` record.
+  this snapshot never reads a `moved/` record. This rule has one exception
+  now (#531). `publish_from_with_snapshot` makes a snapshot tag from the
+  packs of a held commit. That commit is a plain commit, so the collector
+  does not keep its packs whole, and the writer does not save them. A
+  collector round can doom such a pack between its condemn step and the
+  swap of the tag. Then the new snapshot object names a pack that is gone.
+  The data does not get lost: a reader finds it through the `moved/`
+  record, and the collector walks a snapshot commit when a pack of its
+  dictionary is not in its list. Until #531 is fixed, a reader of a
+  snapshot must follow `moved/` records for this case.
 - A pack never changes, and its key is the hash of its bytes. Thus another
   host can keep a copy of a pack and check it with no other record.
 - A later rule by live ratio (the part of the bytes of a pack that is live)
@@ -228,9 +245,9 @@ Options not taken:
 
 - The key of a pack is the hash of the store over all bytes of the pack. The
   key is a 33-byte tagged id (see `<hex>` above).
-- The tail of a pack holds the writer id (16 bytes) and a number (8 bytes).
-  Thus two writers that write the same objects make two different packs with
-  two different keys.
+- The tail of a pack holds the writer id (16 bytes) and a number (8 bytes)
+  (see "Pack tail" below). Thus two writers that write the same objects make
+  two different packs with two different keys.
 - After an unclear answer, the writer reads the key back. When it finds its
   own mark, its own request landed, and the write is complete. If not, it
   sends the same objects again with a new number. The new number gives new
@@ -246,25 +263,73 @@ Options not taken:
 - A large chunk is a pack with one entry: a one-entry pack. It has the same
   key rule and the same reader as all other packs.
 
+### Pack tail
+
+A pack has the stored objects, one after the other, then a table of them,
+then a tail of 56 bytes (`TAIL`). The code is
+`crates/storage-engine/src/pack.rs`. All integers are little endian.
+
+An object is stored as it is, or as one zstd frame when that is shorter. A
+table entry has 46 bytes (`ENTRY`):
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 33 | object id |
+| 33 | 4 | offset of the stored bytes in the pack, `u32` |
+| 37 | 4 | stored length, `u32` |
+| 41 | 4 | raw length (the bytes of the object), `u32` |
+| 45 | 1 | kind: 0 as it is, 1 one zstd frame |
+
+The tail, at the end of the pack:
+
+| Offset in the tail | Bytes | Field |
+| --- | --- | --- |
+| 0 | 8 | magic `slfspak2` |
+| 8 | 4 | count of table entries, `u32` |
+| 12 | 4 | data length: the bytes of the stored objects, `u32` |
+| 16 | 16 | tail hash: the first 16 bytes of BLAKE3 over the table and then the origin |
+| 32 | 16 | origin: writer id, `u128` |
+| 48 | 8 | origin: number, `u64` |
+
+- The pack length is the data length + 46 × count + 56. A reader refuses a
+  pack with another length, another magic, another tail hash, or an entry
+  that ends after the data (`Corrupt`).
+- The tail hash is BLAKE3 also in a SHA-256 store. A changed origin gives
+  another tail hash. The key of the pack (the store hash of all its bytes)
+  covers the tail too.
+- A reader of a table reads the last 64 KiB of the pack first, and a second
+  range only when the table is longer.
+- A writer fixes the number when it seals the pack. A retry gets a new
+  number: the writer puts the new origin and its tail hash into the same
+  data and table (`set_origin`), so the retry has new bytes and a new key.
+
 ### Object classes
 
 | Class | Objects | Where they go |
 |---|---|---|
-| small | objects below `small_object_max` (default: the minimum chunk of the profile, 4 KiB in the default 4/8/32 KiB profile) | small packs of about 8 MiB |
-| middle | the other objects below `large_object_min`, and the tree nodes of a branch commit | ordinary packs, as today (up to 32 MiB) |
-| large | chunks of at least `large_object_min` (default 1 MiB) | one one-entry pack for each chunk |
+| small | objects below `small_object_max` (default: the minimum chunk of the profile, 4 KiB in the default 4/8/32 KiB profile) | small packs of up to `small_pack_bytes` (default 8 MiB) |
+| middle | the other objects below `large_object_min`, and all tree nodes | ordinary packs of up to `pack_bytes` (default 32 MiB) |
+| large | objects of at least `large_object_min` (default 1 MiB) | one one-entry pack for each object |
 
-Tree nodes go into packs by object kind. They never go into one-entry packs.
-To change the costs later, change `small_object_max`, `large_object_min` or
-the profile. This needs no format change.
+The limits are fields of `Tuning` (`crates/storage-engine/src/store.rs`):
+`small_object_max`, `large_object_min`, `small_pack_bytes` and `pack_bytes`.
+The writer picks the class by the raw size of the object
+(`Writer::put_as` in `crates/storage-engine/src/writer.rs`). When
+`small_object_max` has its default value, the chunk store sets it to the
+minimum chunk of the profile, at most `large_object_min`
+(`crates/chunk-store/src/engine.rs`). A tree node goes into an ordinary pack
+at each size. It never goes into a small pack or a one-entry pack. A copy
+of the collector also goes into an ordinary pack. To change the costs later,
+change these values or the profile. This needs no format change.
 
 ### Which commits get a snapshot object
 
 Only these write a snapshot object: `seed`, a tag, and
 `slicefs root commit --snapshot` (this command makes a tag). A pin, a clone
 and a timed branch commit (each `--commit-interval`) do not write one. A
-branch commit writes only the nodes that it changed, into packs by object
-kind.
+branch commit writes only the nodes that it changed, into ordinary packs.
+The commit record of a commit with a snapshot object has the field `snap`
+(see "Records" below).
 
 ### Snapshot object
 
@@ -272,12 +337,12 @@ A snapshot object has these parts, in this order:
 
 | Part | What it holds |
 |---|---|
-| head | the magic, the format number, the tag byte of the hash, the page size, the counts |
+| head | the magic, the format number, the tag byte of the hash, the page size |
 | node pages | the tree nodes, sorted by node id, compressed page by page |
 | location pages | the location table, sorted by object id |
 | pack dictionary | the key and the length of each pack that the location table names |
-| page index | the first id, the offset and the length of each page; two levels above about 64,000 pages |
-| tail | the offsets of the indexes, their hash, the origin (writer id and number), the magic |
+| roots | for each part: its page index, or its top index when the part has two levels |
+| tail | the counts and the root of each part, the origin (writer id and number), the hash, the magic |
 
 - **Key.** The key is the hash of the store over all bytes of the object.
   The writer first writes the object to a scratch file and calculates the
@@ -285,9 +350,10 @@ A snapshot object has these parts, in this order:
   time.
 - **Location table.** The table lists each packed object that the snapshot
   reaches: small and large file chunks, and also the nodes. An entry has the
-  object id, the index of its pack in the pack dictionary, the offset and the
-  length (45 bytes). Thus the pack dictionary keeps the packs that hold the
-  nodes. A branch that starts at the tag can read and change its nodes.
+  object id, the index of its pack in the pack dictionary, the offset, the
+  two lengths and the kind (50 bytes). Thus the pack dictionary keeps the
+  packs that hold the nodes. A branch that starts at the tag can read and
+  change its nodes.
 - **Nodes stored two times.** The nodes of the snapshot are in packs. A copy
   of each node is also in the object.
 - **Authority.** For a reader of the snapshot, the location table tells where
@@ -296,11 +362,163 @@ A snapshot object has these parts, in this order:
   of the packs. This index stays the source of dedup (the reuse of an object
   that is already in the store) for that writer.
 - **Size.** At 1,000,000,000 files the nodes are about 150 to 200 GB (an
-  estimate). The location table adds 45 bytes for each entry. One object
-  stays below the S3 limit of 5 TiB for one object.
+  estimate, not measured), less after zstd. The location table adds 50 bytes
+  for each entry. With pages of 256 KiB, 200 GB is about 800,000 node pages:
+  a two-level index with a top index of about 200 entries. One object stays
+  below the S3 limit of 5 TiB for one object (`MAX_SNAP`).
 - **Open point.** A size limit for one object, with more than one object for
   each snapshot, is a later owner decision.
-- The byte table of the snapshot object comes with its code.
+
+#### Snapshot object bytes
+
+The code is `crates/storage-engine/src/snapshot.rs`. All integers are little
+endian. A short hash is the first 16 bytes of BLAKE3 (also in a SHA-256
+store).
+
+The head (64 bytes, `HEAD`):
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 8 | magic `slfssnap` |
+| 8 | 4 | format, `u32`: 11 (`snapshot::FORMAT`) |
+| 12 | 1 | tag byte of the store hash |
+| 13 | 3 | zero |
+| 16 | 4 | page size, `u32` |
+| 20 | 44 | zero |
+
+The entries of the three parts:
+
+| Part | Entry | Bytes |
+| --- | --- | --- |
+| node pages | node id 33, kind `u8`, length `u32`, the bytes of the node | 38 + the node |
+| location pages | object id 33, pack index `u32`, offset `u32`, stored length `u32`, raw length `u32`, kind `u8` | 50 |
+| dictionary pages | pack key 33, pack length `u64`; the index of an entry is its place in the order of the keys | 41 |
+
+- A page holds only whole entries and at most the page size of raw bytes.
+  The page size is 256 KiB by default (`PAGE_BYTES`), at least 256 bytes
+  and at most 16 MiB. A page is stored as one zstd frame when that is
+  shorter, else as it is.
+- An index entry has 65 bytes (`INDEX_ENTRY`): the first id of the page 33,
+  offset `u64`, stored length `u32`, raw length `u32`, and the short hash of
+  the stored bytes 16. An index page holds `page size / 65` entries and is
+  never compressed.
+- A part with more pages than the top limit (`TOP_AFTER`, 64,000) has two
+  levels: its index pages come right after its pages, and its root is a top
+  index with one entry for each index page. A part with fewer pages has one
+  level: its root is the index of all its pages.
+- The roots of the three parts (nodes, locations, dictionary) come after the
+  last page, in this order, and end at the tail. They have at most 32 MiB in
+  all (`MAX_ROOTS`).
+
+The tail (164 bytes, `TAIL`):
+
+| Offset in the tail | Bytes | Field |
+| --- | --- | --- |
+| 0 | 33 | node part: entries `u64`, pages `u64`, root offset `u64`, root length `u64`, levels `u8` (1 or 2) |
+| 33 | 33 | location part, as above |
+| 66 | 33 | dictionary part, as above |
+| 99 | 16 | origin: writer id, `u128` |
+| 115 | 8 | origin: number, `u64` |
+| 123 | 4 | page size, `u32` |
+| 127 | 1 | tag byte of the store hash |
+| 128 | 4 | format, `u32`: 11 |
+| 132 | 8 | object length, `u64` |
+| 140 | 16 | short hash of the head, the roots and the tail up to this field |
+| 156 | 8 | magic `slfssnap` |
+
+- A reader reads the last 64 KiB first: the tail and the roots of a small
+  object, or all of it. Then it reads only the pages that a lookup needs.
+- The tail hash covers the head, the roots and the tail. A root entry has the
+  hash of the page or the index page that it points to, and an index entry
+  the hash of its page. Thus a changed byte in the head, an index or a page
+  gives `Corrupt`. A node is also checked against its id.
+- A reader checks each offset and length against the object length, the page
+  size and the index before a read or an allocation.
+
+### Records
+
+The values of the store (`name/`, `branch/`, `lease/`, `gc/`, `moved/`) are
+records of the engine. The code is `crates/storage-engine/src/record.rs`.
+All integers are little endian.
+
+- A record is a magic of 8 bytes, the fields, and a short hash of 16 bytes
+  (the first 16 bytes of BLAKE3 over the magic and the fields). A reader
+  refuses a record with another magic, another hash or bytes after the last
+  field.
+- A short number is 1 to 10 bytes: 7 bits in each byte, the low bits first.
+  A byte of 0x80 or more has a next byte.
+- A byte string is its length (`u64`) and its bytes.
+- A pack list is a short count, then for each pack its key (33 bytes) and its
+  length (a short number). The writer sorts the packs by key and writes each
+  pack one time. A list of snapshot objects has the same form.
+
+| Record | Magic | Fields |
+| --- | --- | --- |
+| tag (`name/<tag>`) | `slfstag1` | one commit |
+| branch (`branch/<branch>`) | `slfsbrn2` | last writer `u128`; a flag `u8` and a lease; a flag `u8` and the head commit; a short count and the marks of the last commits, `u128` each |
+| lease (`lease/<id>`) | `slfslse2` | one lease |
+| state of the collector (`gc/state`) | `slfsgc01` | see "Gc" below |
+| moved pack (`moved/<hex>`) | `slfsmov1` | a pack list: the packs that hold the objects of the deleted pack now |
+
+A tombstone of a tag or a branch is 24 bytes with no hash: `slfsdead` and
+a mark (`u128`). For a tag, it is the mark of the commit that was there. An empty lease value is a lease that
+ended.
+
+**Commit** (in a tag, a branch, and the holds and the `Committing` tag of a
+lease):
+
+| Field | Bytes |
+| --- | --- |
+| mark: random, no two commits have the same | 16 (`u128`) |
+| number: the count of the commits of a branch, from 1; 1 for a tag | 8 (`u64`) |
+| root: the id of the root object | 33 |
+| kind of the root | 1 |
+| note: bytes of the caller | byte string |
+| journal of the writer (0: no journal) | 16 (`u128`) |
+| position in the journal that the commit covers | 8 (`u64`) |
+| packs: the packs that hold all objects of the commit | pack list |
+| `snap` flag: 0 no snapshot object, 1 a snapshot object | 1 |
+| `snap`, only with the flag 1: the key and the length of the snapshot object | 33 and a short number |
+
+With a snapshot object, the packs of the commit are the packs of the
+dictionary of the snapshot object.
+
+**Lease:**
+
+| Field | Bytes |
+| --- | --- |
+| writer id | 16 (`u128`) |
+| seq: each swap raises it | 8 (`u64`) |
+| reader: 1 for a reader | 1 |
+| saw: the last round of the collector that the owner saw | 8 (`u64`) |
+| floor: the first own pack number that can have unpublished data | 8 (`u64`) |
+| saved: the condemned packs that must stay | pack list |
+| holds: a short count, then each commit | short number and commits |
+| `Committing` flag `u8`; with 1: the tag key (byte string) and its commit | 1 and more |
+| branch flag `u8`; with 1: the branch key (byte string) | 1 and more |
+| proof of liveness: 0 none, 1 `kernel_file` and `kernel`, 2 also `machine`; each digest 32 bytes | 1 and 0, 64 or 96 |
+
+**Gc** (the record `gc/state`):
+
+| Field | Bytes |
+| --- | --- |
+| owner: the collector that runs, or 0 | 16 (`u128`) |
+| seq: each swap raises it | 8 (`u64`) |
+| round | 8 (`u64`) |
+| condemned packs | pack list |
+| doomed packs | pack list |
+| condemned snapshot objects | list of snapshot objects |
+| doomed snapshot objects | list of snapshot objects |
+| tombstones: a short count, then each tombstone | see below |
+
+A tombstone of the collector has: the space (`u8`, 0 a tag, 1 a branch), the
+key (byte string), the version (byte string), a short count and the writers
+that lived when a collector first saw it (`u128` each), the collector
+process that counts the time (`u128`), and the time when it first saw it, in
+milliseconds on its own clock (`u64`).
+
+The two lists of snapshot objects are new in format 11. A `gc/state` of a
+format 10 store does not parse in this build.
 
 ## Header object
 

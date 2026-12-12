@@ -71,7 +71,9 @@ a branch is only a pointer to a hash. So:
 | `lease/<id>` | the lease of a writer of tags, or of a reader | its owner; the collector can end it |
 | `name/<tag>` | a tag, or a tombstone | created once; deleted by swapping in a tombstone |
 | `branch/<branch>` | the head, and the lease of the writer of this branch | its writer; a new writer or the collector can end the lease part |
-| `gc/state` | collector, round, condemned and doomed packs | the collector |
+| `snap/<h2>/<hex>` | a snapshot object, under the hash of its bytes | its writer creates it one time; the collector deletes it |
+| `moved/<hex>` | the packs that hold the objects of a deleted pack now | the collector |
+| `gc/state` | collector, round, condemned and doomed packs, condemned and doomed snapshot objects | the collector |
 
 A store has one hash, SHA-256 or BLAKE3. The first byte of an object id names
 it. A reader checks each object with the hash of the store; an id of another
@@ -86,8 +88,11 @@ A pack is written with one request, so there are no unfinished uploads.
 **Format 11.** A pack is at `pack/<h2>/<hex>` (see
 [the layout of format 11](store-format.md#store-layout-format-11)). This build
 writes packs there. The tail of a pack holds its writer and its number. The key
-does not hold them. A snapshot object is at `snap/<h2>/<hex>`. The backends can
-store snapshot objects, but this build does not write them yet.
+does not hold them. A snapshot object is at `snap/<h2>/<hex>`. The engine
+writes one for a tag, for the last commit of `seed`, and for
+`slicefs root commit --snapshot` (`snap_make`). The byte tables of packs,
+snapshot objects and records are in
+[store-format.md](store-format.md#records).
 
 ## What the backend gives
 
@@ -360,10 +365,30 @@ A hit notes its pack under the same lock, so no hit falls between 1 and 2.
 
 **A new writer** creates its lease first, then reads `gc/state`, then lists packs.
 
+**A lean writer** (`Writer::open_lean`) lists no packs and reads no table of
+a pack at its open. Its order is:
+
+1. It creates its lease.
+2. It reads `gc/state`. Condemned and doomed packs give no hit, as for each
+   writer.
+3. It reads the location tables of the snapshot objects that its caller
+   gives (newest first) and makes an advisory dedup map (a hint only) of a
+   fixed size (`Tuning::dedup_snapshots`, `Tuning::dedup_map_bytes`).
+4. A put that its index does not find asks the map. At the first hit in a
+   pack, the writer reads the table of that pack one time, with no lock
+   held, and adds it to its index. The lease is there before this read, so
+   the pack is there too (A7). Then the hit has the rules of each hit: a
+   pack that the collector condemned or doomed gives no hit unless this
+   writer noted it.
+
+A miss of the map stores the object again; it loses no data. No command
+opens a lean writer yet. The code that picks the snapshots comes later,
+with `seed` into a store that already has data.
+
 **Format 11.** The collector lists the packs and the snapshot objects. A hash
 key does not name a writer. Thus the collector reads the writer id and the
 number of each object from its tail (its origin). In step 3 it uses these
-values as it uses the name of a format 10 pack. A snapshot object that a live
+values to find the objects of a live writer at its floor or above. A snapshot object that a live
 commit names is a kept snapshot. A kept snapshot keeps itself and each pack
 that its pack dictionary names. Step 5 never picks such a pack (see
 [the retention rule](store-format.md#retention)). A snapshot object that
@@ -374,6 +399,8 @@ Each object of this commit is in a pack of its dictionary (the list of packs
 in the snapshot object), and these packs stay. Sometimes a pack of the
 dictionary is not in the list of step 3, because it was moved before or it
 came later. Then the collector walks the commit as it walks any other commit.
+This also covers the exception of #531 (see "Where objects are found"
+below).
 
 A snapshot object that nothing names stays while its origin is of a live
 writer at its floor or above. The origin is the writer id and the number in
@@ -565,9 +592,20 @@ commit that cannot be read is an error "damaged", never "does not exist".
 location table of the snapshot. It checks the bytes by their hash. The index
 of the engine of a writer stays the source of dedup for that writer. An
 advisory dedup map (a hint only) is made from the location tables of the
-snapshots that its caller gives, newest first. The code that picks the recent
-snapshots when a writer opens comes later, with `seed` into a store that
-already has data.
+snapshots that its caller gives, newest first (see "A lean writer" in
+"Collect" above). The code that picks the recent snapshots when a writer
+opens comes later, with `seed` into a store that already has data.
+
+The rule "a reader of a snapshot never reads a `moved/` record" (see
+[the retention rule](store-format.md#retention)) has one exception now
+(#531). `publish_from_with_snapshot` makes a snapshot tag from the packs of
+a held commit. That commit is a plain commit: the collector does not keep
+its packs whole, and the writer does not save them. A round can doom such a
+pack between its condemn step and the swap of the tag. Then the new snapshot
+object names a pack that is gone. The data does not get lost: the reader
+finds it through the `moved/` record, and the collector walks the commit.
+Until #531 is fixed, a reader of a snapshot must follow `moved/` records for
+this case.
 
 ## Times
 
