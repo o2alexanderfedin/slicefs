@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use storage::mem_shared::{MemShared, Switch};
 use storage::{ErrorKind, PackName, SharedPacks, StoreError};
 use storage_engine::{
-    Clock, Error, InScope, ManualClock, ObjectId, Origin, Reader, Store, Tuning, Writer, key_of,
+    Clock, Error, InScope, ManualClock, ObjectId, Reader, Store, Tuning, Writer, key_of,
     read_table,
 };
 
@@ -533,9 +533,10 @@ fn bytes_of(m: &MemShared, name: PackName) -> Vec<u8> {
     buf
 }
 
-/// The packs of one writer.
+/// The packs of one writer: the writer of a pack is in its tail.
 fn packs_of_writer(m: &MemShared, w: &Writer) -> Vec<PackName> {
-    packs_of(m).into_iter().filter(|p| p.writer == w.id()).collect()
+    let mine = |p: &PackName| read_table(m, *p).is_ok_and(|t| t.origin.writer == w.id());
+    packs_of(m).into_iter().filter(mine).collect()
 }
 
 /// D-16: the table read gives the writer and the number of a pack from its
@@ -552,11 +553,8 @@ fn the_tail_names_the_writer_and_the_number() {
     let packs = packs_of_writer(&m, &w);
     assert_eq!(packs.len(), 1, "{packs:?}");
     let t = read_table(&*m, packs[0]).unwrap();
-    let want = Origin {
-        writer: w.id(),
-        num: packs[0].num,
-    };
-    assert_eq!(t.origin, want);
+    assert_eq!(t.origin.writer, w.id());
+    assert_eq!(packs[0].key.0, key_of(s.hasher, &bytes_of(&m, packs[0])).0, "the key is the hash");
     let got: BTreeSet<ObjectId> = t.entries.iter().map(|(id, _)| *id).collect();
     assert_eq!(got, ids);
     assert_eq!(t.entries.len(), 10);
@@ -659,7 +657,8 @@ fn a_retry_gets_a_new_key() {
     assert_eq!(t0.entries, t1.entries, "the same objects");
     assert_ne!(t0.origin.num, t1.origin.num, "a new number");
     for (p, t) in [(packs[0], &t0), (packs[1], &t1)] {
-        assert_eq!(t.origin, Origin { writer: w.id(), num: p.num });
+        assert_eq!(t.origin.writer, w.id());
+        assert_eq!(p.key.0, key_of(s.hasher, &bytes_of(&m, p)).0, "the key is the hash");
     }
     let keys: BTreeSet<ObjectId> = packs.iter().map(|p| key_of(s.hasher, &bytes_of(&m, *p))).collect();
     assert_eq!(keys.len(), 2, "a new key");

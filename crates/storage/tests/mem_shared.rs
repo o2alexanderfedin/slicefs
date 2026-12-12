@@ -5,14 +5,13 @@
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use storage::conformance::shared;
+use storage::conformance::{shared, test_key};
 use storage::mem_shared::{MemShared, Switch};
-use storage::{ErrorKind, PackName, SharedPacks, Space, Values, WriterId};
+use storage::{ErrorKind, PackName, SharedPacks, Space, Values};
 
 fn name(num: u64, len: usize) -> PackName {
     PackName {
-        writer: WriterId(1),
-        num,
+        key: test_key(num, &[]),
         len: len as u64,
     }
 }
