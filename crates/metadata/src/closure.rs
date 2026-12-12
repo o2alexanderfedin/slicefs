@@ -18,7 +18,7 @@ use crate::store_io::{to_id, NodeReader};
 
 /// The closure check of a raw-hash ref (protocol C step 3, phase 32): every
 /// object that a GC mark of `commit` would keep exists. That is the commit
-/// object, each node of the five map trees, each page of each manifest list,
+/// object, each node of the four map trees, each page of each manifest list,
 /// spilled value and content object, and each chunk those list (checked with
 /// `ChunkStore::try_contains`: a read of the leaf chunks is not needed and would
 /// not show a missing one). An error names the missing object and its value.

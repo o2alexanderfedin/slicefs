@@ -344,7 +344,7 @@ mod typed {
     use chunk_store::file::FileWriter;
     use chunk_store::{ChunkStore, Options};
     use metadata::commit::{write_commit, Commit};
-    use metadata::kinds::{K_COMMIT, K_MAP_DIR, K_MAP_INODE, K_MAP_MANIFEST, K_MAP_REFCOUNT, K_MAP_XATTR, K_ROOT};
+    use metadata::kinds::{K_COMMIT, K_MAP_DIR, K_MAP_INODE, K_MAP_MANIFEST, K_MAP_XATTR, K_ROOT};
     use metadata::refs::SliceRefs;
     use metadata::store_io::{get_object, to_id, to_key};
     use storage::mem_shared::MemShared;
@@ -437,27 +437,26 @@ mod typed {
         assert!(loaded.lookup(1, "a").is_err() && loaded.lookup(1, "b").is_err());
     }
 
-    /// The five fields of a root record are the roots of the five maps, each
+    /// The four fields of a root record are the roots of the four maps, each
     /// with the kind of its map. A swap would lose data without a sign, so the
     /// order of the kinds is fixed here.
     #[test]
-    fn the_root_record_links_the_five_map_roots() {
+    fn the_root_record_links_the_four_map_roots() {
         let fx = fx();
         file(&fx, "a", b"x");
         let root = fx.meta.commit().unwrap();
         let rec = get_object(&fx.front, &root).unwrap();
         let at = |o: usize| chunk_store::ObjectId(rec[o..o + 33].try_into().unwrap());
-        // The record: two numbers of 8 bytes, then the keys of inode, dir,
-        // manifest, xattr and refcount maps.
+        // The record: two numbers of 8 bytes, then the keys of the inode,
+        // dir, manifest and xattr maps.
         let want = vec![
             (at(16), K_MAP_INODE),
             (at(49), K_MAP_DIR),
             (at(82), K_MAP_MANIFEST),
             (at(115), K_MAP_XATTR),
-            (at(148), K_MAP_REFCOUNT),
         ];
         assert_eq!(SliceRefs.refs(K_ROOT, &rec).unwrap(), want);
-        assert!(SliceRefs.refs(K_ROOT, &rec[..196]).is_err(), "a short record is corrupt");
+        assert!(SliceRefs.refs(K_ROOT, &rec[..163]).is_err(), "a short record is corrupt");
         let mut long = rec.clone();
         long.push(0);
         assert!(SliceRefs.refs(K_ROOT, &long).is_err(), "a long record is corrupt");
@@ -474,7 +473,7 @@ mod typed {
         let commit = fx.meta.head_commit().unwrap();
         let rec = get_object(&fx.front, &root).unwrap();
         let obj = get_object(&fx.front, &commit).unwrap();
-        assert_eq!(rec.len(), 197, "the root record is its own bytes");
+        assert_eq!(rec.len(), 164, "the root record is its own bytes");
         assert_eq!(Commit::decode(&obj).unwrap().tree, root, "the commit is its own bytes");
         let max = fx.front.tuning().max_object;
         assert!(rec.len() < max && obj.len() < max);

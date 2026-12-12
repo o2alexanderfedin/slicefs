@@ -108,6 +108,11 @@ fn the_root_record_has_four_maps() {
     let at = |o: usize| chunk_store::ObjectId(rec[o..o + 33].try_into().unwrap());
     let want = vec![(at(16), K_MAP_INODE), (at(49), K_MAP_DIR), (at(82), K_MAP_MANIFEST), (at(115), K_MAP_XATTR)];
     assert_eq!(SliceRefs.refs(K_ROOT, &rec).unwrap(), want, "four map roots and no other link");
+    // A record of the old size (with the count slot) is corrupt, not misread.
+    let mut old = rec.clone();
+    old.extend_from_slice(&[0u8; 33]);
+    assert_eq!(old.len(), 164 + 33);
+    assert!(SliceRefs.refs(K_ROOT, &old).is_err(), "a record with the count slot is corrupt");
     front.sync().unwrap();
     front.close().unwrap();
     drop(meta);

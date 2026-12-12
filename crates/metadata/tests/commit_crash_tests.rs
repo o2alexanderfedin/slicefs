@@ -34,7 +34,7 @@ use storage_engine::{BranchLog, OpenOptions, Store};
 
 /// Offsets of the tree roots in the root record (pinned by the
 /// `root_record_layout` unit test): root dir ino and next ino, then the
-/// trees. The empty count map after them is not checked (#165).
+/// trees.
 const INODE_DATA: usize = 8 + 8;
 const DIR_DATA: usize = INODE_DATA + KEY_BYTES;
 const MANIFEST_DATA: usize = DIR_DATA + KEY_BYTES;
@@ -687,7 +687,6 @@ impl World {
                     self.m.names.insert((1, format!("t{i}")), *f);
                     self.nlinks(*f, true);
                 }
-                TestTree::Refcount => unreachable!("not in TREES: no code changes a count (#165)"),
             }
         }
     }
@@ -866,7 +865,6 @@ fn a_change_in_the_flush_window_of_each_tree_is_kept() {
                             st.unlink(1, "t0").unwrap();
                             st.modify_inode(f0, |m| m.nlinks -= 1).unwrap();
                         }
-                        TestTree::Refcount => unreachable!("not in TREES (#165)"),
                     }
                 })),
             );
@@ -887,7 +885,6 @@ fn a_change_in_the_flush_window_of_each_tree_is_kept() {
                 w.m.names.remove(&(1, "t0".into()));
                 w.m.inodes.get_mut(&f0).unwrap().nlinks -= 1;
             }
-            TestTree::Refcount => unreachable!("not in TREES (#165)"),
         }
         let b = w.store.commit().unwrap();
         let want = w.m.clone();

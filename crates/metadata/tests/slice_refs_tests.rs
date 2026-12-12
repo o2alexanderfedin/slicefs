@@ -125,8 +125,8 @@ fn a_file_keeps_every_chunk_through_collect() {
 #[test]
 fn the_kind_numbers_are_fixed() {
     assert_eq!(
-        [K_CHUNK, K_SFM, K_COMMIT, K_ROOT, K_MAP_MANIFEST, K_MAP_REFCOUNT, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR, K_MANIFEST_PAGE, K_FORMAT, K_HEAD],
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        [K_CHUNK, K_SFM, K_COMMIT, K_ROOT, K_MAP_MANIFEST, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR, K_MANIFEST_PAGE, K_FORMAT, K_HEAD],
+        [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11]
     );
     // `chunk-store` cannot name the kinds of this crate.
     assert_eq!(chunk_store::file::K_CHUNK, K_CHUNK);
@@ -184,7 +184,7 @@ fn a_metadata_tree_keeps_every_node_through_collect() {
     let fx = Fixture::new();
     let t = tree_on(Arc::new(fx.front()));
     let root = t.store.commit().unwrap();
-    // One tag on the root record keeps the five maps, the manifest lists and
+    // One tag on the root record keeps the four maps, the manifest lists and
     // every file.
     t.front.publish_tag("root", to_id(&root), K_ROOT).unwrap();
     let mut rng = Rng(11);
@@ -324,7 +324,6 @@ fn map_of(front: &ChunkStore, kind: u8, n: u64) -> (ObjectId, Vec<ObjectId>) {
                 linked.push(target);
                 (key, v)
             }
-            K_MAP_REFCOUNT => ([vec![0x1e], i.to_be_bytes().repeat(4)].concat(), 1u64.to_le_bytes().to_vec()),
             _ => (i.to_be_bytes().to_vec(), vec![9u8; 20]),
         };
         b.push(&key, &value).unwrap();
@@ -347,7 +346,7 @@ fn chunk_store_node(front: &ChunkStore, i: u64) -> Vec<u8> {
 fn internal_nodes_give_children_of_their_own_kind_and_leaves_the_kinds_of_the_table() {
     let fx = Fixture::new();
     let front = fx.front();
-    for kind in [K_MAP_MANIFEST, K_MAP_REFCOUNT, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR] {
+    for kind in [K_MAP_MANIFEST, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR] {
         let (root, linked) = map_of(&front, kind, 400);
         let mut leaves = Vec::new();
         let mut nodes = 0;
@@ -380,7 +379,7 @@ fn the_empty_leaf_has_no_refs_under_every_map_kind() {
     let front = fx.front();
     let empty = prolly::empty_root(&front).unwrap();
     let bytes = front.read(&empty).unwrap();
-    for kind in [K_MAP_MANIFEST, K_MAP_REFCOUNT, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR] {
+    for kind in [K_MAP_MANIFEST, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR] {
         assert_eq!(SliceRefs.refs(kind, &bytes).unwrap(), vec![], "kind {kind}");
         // Written under each kind: the same object, put with no links.
         assert_eq!(prolly::Builder::new(&front, prolly::Config::SMALL).with_kind(kind).finish().unwrap().0, empty);
@@ -436,12 +435,12 @@ fn real_nodes(front: &ChunkStore) -> Vec<(u8, Vec<u8>)> {
         K_COMMIT,
         metadata::commit::Commit { tree: content[0], parents: vec![content[1]], time: 5, node: [1; 16], message: Some("m".into()) }.encode(),
     ));
-    let mut record = vec![0u8; 197];
+    let mut record = vec![0u8; 164];
     for (i, b) in record.iter_mut().enumerate() {
         *b = (i % 251) as u8;
     }
     out.push((K_ROOT, record));
-    for kind in [K_MAP_MANIFEST, K_MAP_REFCOUNT, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR] {
+    for kind in [K_MAP_MANIFEST, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR] {
         let (root, _) = map_of(front, kind, 400);
         let mut todo = vec![root];
         let (mut leaf, mut internal) = (false, false);
@@ -474,7 +473,7 @@ fn a_real_node_under_a_wrong_kind_is_ok_or_corrupt() {
     let fx = Fixture::new();
     let front = fx.front();
     let nodes = real_nodes(&front);
-    assert!(nodes.len() >= 18, "a node of each kind: {}", nodes.len());
+    assert!(nodes.len() >= 16, "a node of each kind: {}", nodes.len());
     assert!(nodes.iter().any(|(k, b)| *k == K_SFM && b[4] > 0), "an SFM1 node above level 0");
     assert!(nodes.iter().any(|(k, b)| *k == K_SFM && b[4] == 0), "an SFM1 leaf");
     for (own, bytes) in &nodes {
@@ -489,7 +488,8 @@ fn a_real_node_under_a_wrong_kind_is_ok_or_corrupt() {
 
 #[test]
 fn an_unknown_kind_is_corrupt() {
-    for kind in 12..=u8::MAX {
+    // 5 was the kind of the reference-count map (#165): it is not used again.
+    for kind in std::iter::once(5).chain(12..=u8::MAX) {
         for data in [&b""[..], b"SFM1", &[0u8; 100]] {
             assert!(matches!(SliceRefs.refs(kind, data), Err(storage_engine::Error::Corrupt(_))), "kind {kind}");
         }
@@ -564,8 +564,6 @@ fn the_writers_of_the_maps_files_lists_roots_and_commits_write_their_kinds() {
     let t = tree_on(Arc::clone(&front));
     t.store.commit().unwrap();
     let kinds: Vec<u8> = seen.lock().unwrap().iter().copied().collect();
-    // No code changes a count (#165): the count map stays empty and no
-    // node of its kind is put.
     assert_eq!(
         kinds,
         [K_SFM, K_COMMIT, K_ROOT, K_MAP_MANIFEST, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR, K_MANIFEST_PAGE],
