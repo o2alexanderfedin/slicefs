@@ -684,7 +684,7 @@ fn copy_and_switch(
         let key = &old.commits[i].key;
         let c = read_commit(&mut io, key).map_err(|e| fail(&format!("commit {} does not read again: {e}", key.to_hex())))?;
         let parents: Vec<ObjectKey> = c.parents.iter().map(|p| commit_map.get(p).copied().unwrap_or(*p)).collect();
-        let moved = Commit { tree: trees[&c.tree], parents, time: c.time, node: c.node, message: c.message };
+        let moved = Commit { tree: trees[&c.tree], parents, time: c.time, node: c.node, message: c.message, view: None };
         commit_map.insert(*key, write_commit(&mut w, &moved));
     }
     w.result().map_err(|e| fail(&format!("commit object write failed: {e}")))?;

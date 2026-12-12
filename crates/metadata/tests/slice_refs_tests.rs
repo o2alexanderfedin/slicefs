@@ -433,7 +433,7 @@ fn real_nodes(front: &ChunkStore) -> Vec<(u8, Vec<u8>)> {
     out.push((K_MANIFEST_PAGE, metadata::manifest_pages::encode_page(1, &[leaf])));
     out.push((
         K_COMMIT,
-        metadata::commit::Commit { tree: content[0], parents: vec![content[1]], time: 5, node: [1; 16], message: Some("m".into()) }.encode(),
+        metadata::commit::Commit { tree: content[0], parents: vec![content[1]], time: 5, node: [1; 16], message: Some("m".into()), view: None }.encode(),
     ));
     let mut record = vec![0u8; 164];
     for (i, b) in record.iter_mut().enumerate() {

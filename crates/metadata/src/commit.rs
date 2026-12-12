@@ -31,8 +31,16 @@ use crate::store_io::{NodeRead, NodeWrite};
 /// The first bytes of every commit object: the domain tag and a zero byte.
 pub const COMMIT_PREFIX: &[u8; 18] = b"slicefs-commit-v1\0";
 
-/// The layout version that follows the prefix.
+/// The layout version that follows the prefix: a commit with no view.
 pub const COMMIT_VERSION: u8 = 1;
+
+/// The layout version of a commit with a view (D-2 of Phase 49): the fields
+/// of version 1, then the view kind and the view root.
+pub const COMMIT_VERSION_VIEW: u8 = 2;
+
+/// The view kind of a tar view: an SFM1 manifest whose bytes are a tar
+/// archive of the tree (D-1 of Phase 49).
+pub const VIEW_TAR_V1: u8 = 1;
 
 /// Largest message, in bytes.
 pub const MAX_MESSAGE: usize = 64 * 1024;
@@ -44,8 +52,19 @@ const FIXED: usize = COMMIT_PREFIX.len() + 1 + KEY_BYTES + 1 + 8 + 16 + 4;
 /// `read_commit` refuses a larger object before it reads it.
 pub const MAX_COMMIT_BYTES: usize = FIXED + u8::MAX as usize * KEY_BYTES + MAX_MESSAGE;
 
-/// A commit. `tree` is a strong link (GC keeps it); `parents` are weak
-/// links (GC never follows them, CMT-03).
+/// A view of the tree of a commit: one more content of the commit, stored as
+/// an SFM1 manifest (`chunk_store::file`). The root is a strong link: the
+/// collector, the closure walk, scrub and rehash follow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    /// What the bytes of the view are ([`VIEW_TAR_V1`]).
+    pub kind: u8,
+    /// The root node of the SFM1 manifest of the view.
+    pub root: ObjectKey,
+}
+
+/// A commit. `tree` and the root of `view` are strong links (GC keeps them);
+/// `parents` are weak links (GC never follows them, CMT-03).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
     /// Root record of the tree this commit holds.
@@ -58,6 +77,9 @@ pub struct Commit {
     pub node: [u8; 16],
     /// An optional message; an empty one is the same as none.
     pub message: Option<String>,
+    /// An optional view of the tree (a tar view). A commit with no view is
+    /// written as version 1, with the same bytes as before views.
+    pub view: Option<View>,
 }
 
 /// Errors of reading a commit object.
@@ -148,7 +170,7 @@ impl Commit {
         if r.left() != 0 {
             return Err(CommitError::Bad("trailing bytes".into()));
         }
-        Ok(Commit { tree, parents, time, node, message })
+        Ok(Commit { tree, parents, time, node, message, view: None })
     }
 }
 
@@ -231,6 +253,7 @@ mod tests {
             time: 1_700_000_000,
             node: [7; 16],
             message: message.map(str::to_owned),
+            view: None,
         }
     }
 

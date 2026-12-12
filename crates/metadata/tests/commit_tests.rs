@@ -496,6 +496,7 @@ mod typed {
             time: CLOCK,
             node: [3; 16],
             message: Some("m".repeat(metadata::commit::MAX_MESSAGE)),
+            view: None,
         };
         let mut io = fx.meta.io().lock().unwrap();
         let key = write_commit(&mut *io, &largest);
