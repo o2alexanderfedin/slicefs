@@ -28,12 +28,14 @@ record (see [refs.md](refs.md)).
 | Small value (a record in `name/`, `branch/`, `lease/`, `gc/`, `moved/`) | 16 MiB | `MAX_ROOT` in `crates/storage/src/lib.rs` |
 | Object | 1 MiB, or the max chunk of the profile when that is more; at most 16 MiB | `Tuning::max_object`, `Tuning::MAX_OBJECT_LIMIT` in `crates/storage-engine/src/store.rs` |
 | Pack | 32 MiB, or 4 x the max chunk; at most 64 MiB | `Tuning::for_chunk_max` in `crates/storage-engine/src/store.rs` |
+| Small pack | 8 MiB by default, and at most the size of a pack | `Tuning::small_pack_bytes` in `crates/storage-engine/src/store.rs` |
+| Snapshot object | 5 TiB (the limit of one S3 object) | `MAX_SNAP` in `crates/storage/src/shared.rs` |
 | Max chunk of a chunk profile | 16 MiB | `ChunkProfile::MAX_LIMIT` in `crates/object-core/src/lib.rs` |
 | Stores | no limit (each store is its own folder or S3 prefix) | — |
 | Prolly tree entry (key and value) | 2,048 bytes | `MAX_ENTRY` in `crates/prolly/src/lib.rs` |
 | Prolly key | 1,024 bytes | `MAX_KEY` |
 | Prolly node | 16 KiB when written; readers accept up to 32 KiB | `NODE_MAX`, `MAX_NODE_MAX` |
-| Root record | 197 bytes | `crates/metadata/src/store.rs` |
+| Root record | 164 bytes | `root_rec::SIZE` in `crates/metadata/src/store.rs` |
 | Page of a manifest list | 64 KiB | `MAX_PAGE_BYTES` in `crates/metadata/src/manifest_pages.rs` |
 | Store header (the object of the tag `sys/format`) | 64 KiB | `MAX_HEADER` in `crates/slicefs/src/header.rs` |
 | Length of one xattr name | 1 to 255 bytes | `XATTR_NAME_MAX` in `crates/metadata/src/xattr.rs` |

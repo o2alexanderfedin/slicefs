@@ -22,8 +22,8 @@ A store of a newer format is also refused:
   and the message names the number 10.
 - A store of a format from before the store engine has a file `FORMAT` in
   the store directory. Its first line starts with `slicefs-store` and the
-  number, for example `slicefs-store 9`. This release refuses such a directory, and the message
-  names that number.
+  number, for example `slicefs-store 9`. This release refuses such a
+  directory, and the message names that number.
 
 ## Feature flags
 

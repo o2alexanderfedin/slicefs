@@ -371,25 +371,29 @@ a pack at its open. Its order is:
 1. It creates its lease.
 2. It reads `gc/state`. Condemned and doomed packs give no hit, as for each
    writer.
-3. It reads the location tables of the snapshot objects that its caller
-   gives (newest first) and makes an advisory dedup map (a hint only) of a
-   fixed size (`Tuning::dedup_snapshots`, `Tuning::dedup_map_bytes`).
+3. It reads the location tables of the first `Tuning::dedup_snapshots`
+   snapshot objects that its caller gives (newest first). It makes an
+   advisory dedup map (a hint only) of the objects below
+   `Tuning::small_object_max`. The map has at most
+   `Tuning::dedup_map_bytes` of RAM. An entry that does not fit is dropped.
 4. A put that its index does not find asks the map. At the first hit in a
    pack, the writer reads the table of that pack one time, with no lock
-   held, and adds it to its index. The lease is there before this read, so
-   the pack is there too (A7). Then the hit has the rules of each hit: a
-   pack that the collector condemned or doomed gives no hit unless this
-   writer noted it.
+   held, and adds it to its index. The lease is there before this read.
+   Thus, when the writer can read the table, the pack is there, and a later
+   condemn of the pack waits for this lease (A7). A pack that is gone or
+   damaged gives no hit, and the put stores the object. Then the hit has the
+   rules of each hit: a pack that the collector condemned or doomed gives no
+   hit unless this writer noted it.
 
-A miss of the map stores the object again; it loses no data. No command
-opens a lean writer yet. The code that picks the snapshots comes later,
+When the map has no entry for an object, the put stores the object. No data
+is lost. No command opens a lean writer yet. The code that picks the snapshots comes later,
 with `seed` into a store that already has data.
 
 **Format 11.** The collector lists the packs and the snapshot objects. A hash
 key does not name a writer. Thus the collector reads the writer id and the
 number of each object from its tail (its origin). In step 3 it uses these
-values to find the objects of a live writer at its floor or above. A snapshot object that a live
-commit names is a kept snapshot. A kept snapshot keeps itself and each pack
+values to find the objects of a live writer at its floor or above. A
+snapshot object that a live commit names is a kept snapshot. A kept snapshot keeps itself and each pack
 that its pack dictionary names. Step 5 never picks such a pack (see
 [the retention rule](store-format.md#retention)). A snapshot object that
 nothing names goes through condemn, doom and delete, as a pack does.
@@ -599,11 +603,12 @@ opens comes later, with `seed` into a store that already has data.
 The rule "a reader of a snapshot never reads a `moved/` record" (see
 [the retention rule](store-format.md#retention)) has one exception now
 (#531). `publish_from_with_snapshot` makes a snapshot tag from the packs of
-a held commit. That commit is a plain commit: the collector does not keep
-its packs whole, and the writer does not save them. A round can doom such a
-pack between its condemn step and the swap of the tag. Then the new snapshot
-object names a pack that is gone. The data does not get lost: the reader
-finds it through the `moved/` record, and the collector walks the commit.
+a held commit. When that commit is a plain commit (a commit with no snapshot
+object), the collector does not keep its packs whole, and the writer does
+not save them. A round can doom such a pack between its condemn step and
+the swap of the tag. Then the new snapshot
+object names a pack that is gone. The data is not lost: the reader finds
+it through the `moved/` record, and the collector walks the commit.
 Until #531 is fixed, a reader of a snapshot must follow `moved/` records for
 this case.
 

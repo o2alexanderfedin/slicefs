@@ -115,8 +115,9 @@ a copy of a store does not copy them.
   - `temp/<hex>.part`: a pack that a writer writes now.
     `temp/snap-<hex>.part`: a snapshot object that a writer writes now.
     Such a file is not a pack or a snapshot object of the store. The writer
-    holds a lock on its part file. A part whose lock is free is of a dead
-    process, and a later remove of packs or snapshot objects removes it.
+    holds a lock on its part file. When the lock of a part is free, the
+    process of that part is dead. A later remove of packs or snapshot
+    objects removes such a part.
   - A pack file `pack/<h2>/<hex>.new` is a complete pack before its last
     rename. It is a pack of the store, not a per-medium part. A reader reads
     it, but it gives no dedup hits (see
@@ -209,12 +210,12 @@ in step 8 of its round (see
 - Thus the location table of a kept snapshot is always correct. A reader of
   this snapshot never reads a `moved/` record. This rule has one exception
   now (#531). `publish_from_with_snapshot` makes a snapshot tag from the
-  packs of a held commit. That commit is a plain commit, so the collector
-  does not keep its packs whole, and the writer does not save them. A
-  collector round can doom such a pack between its condemn step and the
-  swap of the tag. Then the new snapshot object names a pack that is gone.
-  The data does not get lost: a reader finds it through the `moved/`
-  record, and the collector walks a snapshot commit when a pack of its
+  packs of a held commit. When that commit is a plain commit (a commit with
+  no snapshot object), the collector does not keep its packs whole, and the
+  writer does not save them. A collector round can doom such a pack
+  between its condemn step and the swap of the tag. Then the new snapshot
+  object names a pack that is gone. The data is not lost: a reader finds it
+  through the `moved/` record, and the collector walks a snapshot commit when a pack of its
   dictionary is not in its list. Until #531 is fixed, a reader of a
   snapshot must follow `moved/` records for this case.
 - A pack never changes, and its key is the hash of its bytes. Thus another
@@ -390,8 +391,8 @@ The entries of the three parts:
 
 | Part | Entry | Bytes |
 | --- | --- | --- |
-| node pages | node id 33, kind `u8`, length `u32`, the bytes of the node | 38 + the node |
-| location pages | object id 33, pack index `u32`, offset `u32`, stored length `u32`, raw length `u32`, kind `u8` | 50 |
+| node pages | node id 33, kind `u8` (the object kind of the node, see "Object kinds"), length `u32`, the bytes of the node | 38 + the node |
+| location pages | object id 33, pack index `u32`, offset `u32`, stored length `u32`, raw length `u32`, kind `u8` (the stored form, as in a pack table: 0 as it is, 1 one zstd frame) | 50 |
 | dictionary pages | pack key 33, pack length `u64`; the index of an entry is its place in the order of the keys | 41 |
 
 - A page holds only whole entries and at most the page size of raw bytes.
@@ -1105,8 +1106,8 @@ is `crates/prolly`. The numbers of the choices below come from runs of
 
 The layout is **a: one prolly tree for each map.** Format 11 has four maps:
 `inode_data`, `dir_data`, `manifest_data` and `xattr_data`. Each map key of
-the root record points to the root of its own tree. Formats 8 to 10 had a
-fifth map, `refcounts` (a count for each content key). Format 11 removed it
+the root record points to the root of its own tree. Before format 11, the
+store had a fifth map, `refcounts` (a count for each content key). Format 11 removed it
 (#165): no code reads or writes a count. The text below about layouts b and
 c and the scale table are the record of the choice of Phase 25, when the
 store had five maps.
@@ -1234,8 +1235,9 @@ of kind `K_ROOT`; the tree field of a commit object names it. The offsets are
 
 Each of the four 33-byte fields is the `ObjectId` of the root node of its
 prolly tree. The empty tree is the empty leaf, so every field always has a
-root. (In Phase 25, with five maps, the record of layout a had 197 bytes,
-of layout b 65 bytes, and of layout c 98 bytes.)
+root. (Before format 11, with five maps, the record of layout a had 197
+bytes. The Phase 25 study gives 65 bytes for layout b and 98 bytes for
+layout c.)
 
 At load, the root object of each of the four fields must start with the
 node magic `SPT1` (one read per field). A record of another size (also the

@@ -222,7 +222,8 @@ The copy writes new packs and new snapshot objects under the hash of
 `<dst>`. Each copied tag gets a new snapshot object (see "Snapshot object" in
 [store-format.md](store-format.md)). A copied pin or branch gets no snapshot
 object. No key of the old hash stays in `<dst>`: no name under `pack/` or
-`snap/` of `<dst>` is a name of `<src>`. The engine of the copy is `metadata::rehash` (it reads one `ChunkStore` and writes
+`snap/` of `<dst>` is a name of `<src>`. The engine of the copy is
+`metadata::rehash` (it reads one `ChunkStore` and writes
 another), and the command is `crates/slicefs/src/rehash.rs`.
 
 ### Checks
