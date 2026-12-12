@@ -401,8 +401,8 @@ Plans:
 **Requirements**: OBJ-08, OBJ-01, OBJ-02, OBJ-03
 **Success Criteria** (what must be TRUE):
   1. The pack retention rule (the open question of #281) is decided and written in the design doc before the pack writer merges.
-  2. Files smaller than the minimum chunk size go into immutable packs of about 8 MiB, with one zstd frame per entry and the BLAKE3 of the pack as its key. A larger file keeps one object per chunk. Every object is written with `If-None-Match: *`. A test on the S3 emulators shows a small count of pack objects for many small files, and no overwrite of an existing key.
-  3. Each snapshot has one metadata object with all tree nodes of the commit and a location table `blake3 -> (pack, offset, length)`. The tree stays content-addressed, so a diff between two snapshots still works.
+  2. Files smaller than the minimum chunk size go into immutable packs of about 8 MiB, with one zstd frame per entry and the BLAKE3 of the pack as its key. A chunk of at least `large_object_min` (default 1 MiB) keeps one object (a one-entry pack); smaller chunks go into packs. Every object is written with `If-None-Match: *`. A test on the S3 emulators shows a small count of pack objects for many small files, and no overwrite of an existing key.
+  3. A seed, a tag and an explicit snapshot (`slicefs root commit --snapshot`) each have one metadata object with all tree nodes of the commit and a location table `blake3 -> (pack, offset, length)`. A timed branch commit writes only its changed nodes, into packs by object kind. The tree stays content-addressed, so a diff between two snapshots still works.
   4. A small file that is in the location table of a recent snapshot is not packed again. A test with a removed table entry stores a duplicate and returns the right bytes.
 
 **Plans**: TBD
