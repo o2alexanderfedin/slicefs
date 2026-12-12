@@ -164,7 +164,6 @@ fn tree_on(front: Arc<ChunkStore>) -> Tree {
                 w.write(&front, &data).unwrap();
                 let key = to_key(w.finish(&front).unwrap());
                 store.set_manifest(ino, &[key]).unwrap();
-                store.increment_refcount(&key);
                 if n.is_multiple_of(10) {
                     store.set_xattr(ino, "user.small", b"inline").unwrap();
                 }
@@ -202,7 +201,6 @@ fn a_metadata_tree_keeps_every_node_through_collect() {
     for (ino, data) in &t.files {
         let key = loaded.get_manifest(*ino).unwrap()[0];
         assert!(same_content(&after, to_id(&key), data), "the content of inode {ino}");
-        assert_eq!(loaded.get_refcount(&key), 1, "the refcount of inode {ino}");
     }
     for (ino, value) in &t.spilled {
         assert_eq!(&loaded.get_xattr(*ino, "user.big").unwrap(), value, "the spilled xattr of inode {ino}");
@@ -566,9 +564,11 @@ fn the_writers_of_the_maps_files_lists_roots_and_commits_write_their_kinds() {
     let t = tree_on(Arc::clone(&front));
     t.store.commit().unwrap();
     let kinds: Vec<u8> = seen.lock().unwrap().iter().copied().collect();
+    // No code changes a count (#165): the count map stays empty and no
+    // node of its kind is put.
     assert_eq!(
         kinds,
-        [K_SFM, K_COMMIT, K_ROOT, K_MAP_MANIFEST, K_MAP_REFCOUNT, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR, K_MANIFEST_PAGE],
-        "an object of each map, of each file, of each manifest list, the root record and the commit is put with the kind of its table row"
+        [K_SFM, K_COMMIT, K_ROOT, K_MAP_MANIFEST, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR, K_MANIFEST_PAGE],
+        "an object of each map that changes, of each file, of each manifest list, the root record and the commit is put with the kind of its table row"
     );
 }

@@ -76,7 +76,7 @@ pub fn reload(dir: &Path) -> DictMetadataStore {
 pub fn commit_for(meta: &DictMetadataStore, n: u8) -> slicefs_traits::key::ObjectKey {
     use metadata::commit::{write_commit, Commit};
     use metadata::testkit::BulkSpec;
-    let spec = BulkSpec { files: 1, dirs: 1, xattr_every: 10, refcounts_per_file: 1 };
+    let spec = BulkSpec { files: 1, dirs: 1, xattr_every: 10 };
     let tree = metadata::testkit::bulk_store(meta.io(), &spec).unwrap();
     let c = Commit { tree, parents: vec![], time: n as u64, node: [n; 16], message: None };
     write_commit(&mut *meta.io().lock().unwrap(), &c)
