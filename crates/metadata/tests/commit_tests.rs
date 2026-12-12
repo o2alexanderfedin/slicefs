@@ -483,20 +483,23 @@ mod typed {
         assert_eq!(SliceRefs.refs(K_COMMIT, &obj).unwrap(), vec![(to_id(&root), K_ROOT)]);
     }
 
-    /// A commit with 255 parents and a message of 64 KiB is stored and read
-    /// back.
+    /// A commit with 255 parents, a message of 64 KiB and a view is stored
+    /// and read back.
     #[test]
     fn a_commit_of_the_largest_size_is_stored() {
         let fx = fx();
         file(&fx, "a", b"x");
         let root = fx.meta.commit().unwrap();
+        let mut view = FileWriter::new();
+        view.write(&fx.front, b"a view").unwrap();
+        let view = to_key(view.finish(&fx.front).unwrap());
         let largest = Commit {
             tree: root,
             parents: (0..255).map(ObjectKey::example).collect(),
             time: CLOCK,
             node: [3; 16],
             message: Some("m".repeat(metadata::commit::MAX_MESSAGE)),
-            view: None,
+            view: Some(metadata::commit::View { kind: metadata::commit::VIEW_TAR_V1, root: view }),
         };
         let mut io = fx.meta.io().lock().unwrap();
         let key = write_commit(&mut *io, &largest);

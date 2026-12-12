@@ -19,6 +19,13 @@
 //! | node         | 16                                                |
 //! | message len  | 4 (0: no message)                                 |
 //! | message      | UTF-8                                             |
+//! | view kind    | 1, version 2 only ([`VIEW_TAR_V1`])               |
+//! | view root    | 33, version 2 only                                |
+//!
+//! Version 1 is a commit with no view; version 2 is a commit with a view (D-2
+//! of Phase 49): the fields of version 1, then the view. A commit with no
+//! view is always written as version 1, so its bytes did not change when
+//! views came.
 //!
 //! The prefix separates commit bytes from every other object kind: a node
 //! of another kind never decodes as a commit.
@@ -48,9 +55,12 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 /// Bytes of an encoding with no parent and no message.
 const FIXED: usize = COMMIT_PREFIX.len() + 1 + KEY_BYTES + 1 + 8 + 16 + 4;
 
-/// Bytes of the largest commit: 255 parents and a message of [`MAX_MESSAGE`].
-/// `read_commit` refuses a larger object before it reads it.
-pub const MAX_COMMIT_BYTES: usize = FIXED + u8::MAX as usize * KEY_BYTES + MAX_MESSAGE;
+/// Bytes of the view fields of version 2: the kind and the root.
+const VIEW_BYTES: usize = 1 + KEY_BYTES;
+
+/// Bytes of the largest commit: 255 parents, a message of [`MAX_MESSAGE`] and
+/// a view. `read_commit` refuses a larger object before it reads it.
+pub const MAX_COMMIT_BYTES: usize = FIXED + u8::MAX as usize * KEY_BYTES + MAX_MESSAGE + VIEW_BYTES;
 
 /// A view of the tree of a commit: one more content of the commit, stored as
 /// an SFM1 manifest (`chunk_store::file`). The root is a strong link: the
@@ -120,9 +130,9 @@ impl Commit {
         assert!(self.parents.len() <= u8::MAX as usize, "a commit has at most 255 parents");
         let msg = self.message.as_deref().unwrap_or("").as_bytes();
         assert!(msg.len() <= MAX_MESSAGE, "a commit message is at most MAX_MESSAGE bytes");
-        let mut out = Vec::with_capacity(FIXED + self.parents.len() * KEY_BYTES + msg.len());
+        let mut out = Vec::with_capacity(FIXED + self.parents.len() * KEY_BYTES + msg.len() + VIEW_BYTES);
         out.extend_from_slice(COMMIT_PREFIX);
-        out.push(COMMIT_VERSION);
+        out.push(if self.view.is_some() { COMMIT_VERSION_VIEW } else { COMMIT_VERSION });
         out.extend_from_slice(&self.tree.0);
         out.push(self.parents.len() as u8);
         for p in &self.parents {
@@ -132,21 +142,25 @@ impl Commit {
         out.extend_from_slice(&self.node);
         out.extend_from_slice(&(msg.len() as u32).to_le_bytes());
         out.extend_from_slice(msg);
+        if let Some(v) = &self.view {
+            out.push(v.kind);
+            out.extend_from_slice(&v.root.0);
+        }
         out
     }
 
     /// Parse the canonical bytes. Total: every length is checked against
     /// the rest of the input before a read, so it never panics and never
     /// allocates more than the input is long. A wrong prefix or version,
-    /// a message over [`MAX_MESSAGE`], bad UTF-8 and trailing bytes are
-    /// errors.
+    /// a message over [`MAX_MESSAGE`], bad UTF-8, a view kind that is not
+    /// known and trailing bytes are errors.
     pub fn decode(bytes: &[u8]) -> Result<Commit, CommitError> {
         let mut r = Cursor { bytes, at: 0 };
         if r.take(COMMIT_PREFIX.len())? != COMMIT_PREFIX {
             return Err(CommitError::Bad("wrong prefix".into()));
         }
         let version = r.take(1)?[0];
-        if version != COMMIT_VERSION {
+        if version != COMMIT_VERSION && version != COMMIT_VERSION_VIEW {
             return Err(CommitError::Bad(format!("version {version}")));
         }
         let tree = ObjectKey::read(r.take(KEY_BYTES)?, 0);
@@ -167,10 +181,21 @@ impl Commit {
             let m = std::str::from_utf8(r.take(len)?).map_err(|_| CommitError::Bad("message is not UTF-8".into()))?;
             Some(m.to_owned())
         };
+        let view = if version == COMMIT_VERSION_VIEW {
+            // A kind that this release does not know is no reason to drop
+            // the link: the commit does not decode, and a collector stops.
+            let kind = r.take(1)?[0];
+            if kind != VIEW_TAR_V1 {
+                return Err(CommitError::Bad(format!("view kind {kind}")));
+            }
+            Some(View { kind, root: ObjectKey::read(r.take(KEY_BYTES)?, 0) })
+        } else {
+            None
+        };
         if r.left() != 0 {
             return Err(CommitError::Bad("trailing bytes".into()));
         }
-        Ok(Commit { tree, parents, time, node, message, view: None })
+        Ok(Commit { tree, parents, time, node, message, view })
     }
 }
 
@@ -288,8 +313,8 @@ mod tests {
         b[0] ^= 1;
         assert!(Commit::decode(&b).is_err(), "prefix");
         let mut b = good.clone();
-        b[COMMIT_PREFIX.len()] = COMMIT_VERSION + 1;
-        assert!(Commit::decode(&b).is_err(), "version");
+        b[COMMIT_PREFIX.len()] = COMMIT_VERSION_VIEW + 1;
+        assert!(matches!(Commit::decode(&b), Err(CommitError::Bad(m)) if m.contains("version")), "version");
         let mut b = good.clone();
         b.push(0);
         assert!(Commit::decode(&b).is_err(), "trailing");
@@ -308,13 +333,14 @@ mod tests {
         (dir, crate::store_io::NodeReader(cs), keys)
     }
 
-    /// The largest commit reads back; an object over the commit size is
-    /// refused for its size (review WR-05).
+    /// The largest commit (with a view) reads back; an object over the
+    /// commit size is refused for its size (review WR-05).
     #[test]
     fn read_commit_refuses_an_object_over_the_commit_size() {
         let largest = Commit {
             parents: (0..255).map(ObjectKey::example).collect(),
             message: Some("m".repeat(MAX_MESSAGE)),
+            view: Some(View { kind: VIEW_TAR_V1, root: ObjectKey::example(9) }),
             ..sample(0, None)
         };
         let bytes = largest.encode();
@@ -361,9 +387,9 @@ mod tests {
         }
 
         #[test]
-        fn random_bytes_after_the_prefix_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
+        fn random_bytes_after_the_prefix_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..512), view in any::<bool>()) {
             let mut v = COMMIT_PREFIX.to_vec();
-            v.push(COMMIT_VERSION);
+            v.push(if view { COMMIT_VERSION_VIEW } else { COMMIT_VERSION });
             v.extend_from_slice(&bytes);
             let _ = Commit::decode(&v);
         }

@@ -350,8 +350,8 @@ impl FileWriter {
     /// the chunks that are written before keep their cut. A tar view uses it
     /// to name the chunks of the files that it holds (D-1 of Phase 49).
     pub fn push_chunk(&mut self, store: &ChunkStore, id: ObjectId, len: u64) -> Result<()> {
-        let _ = (store, id, len);
-        Ok(())
+        self.cut(store, true)?;
+        self.push_entry(store, 0, Entry { id, len })
     }
 
     fn put_node(&self, store: &ChunkStore, level: usize, entries: &[Entry]) -> Result<Entry> {
@@ -514,8 +514,27 @@ pub fn for_each_file_object(store: &ChunkStore, key: ObjectId, mut f: impl FnMut
 /// Calls `f` with each level-0 entry of the content `key` (a chunk ID and its
 /// length), in the order of the bytes. RAM is one path of nodes (depth x one
 /// node), not the file size.
-pub fn for_each_entry(store: &ChunkStore, key: ObjectId, f: impl FnMut(ObjectId, u64)) -> Result<()> {
-    let _ = (store, key, f);
+pub fn for_each_entry(store: &ChunkStore, key: ObjectId, mut f: impl FnMut(ObjectId, u64)) -> Result<()> {
+    // The path from the root: each node and the index of its next entry.
+    let mut path: Vec<(Node, usize)> = vec![(load_node(store, &key)?, 0)];
+    while let Some((node, next)) = path.last_mut() {
+        let Some(e) = node.entries.get(*next).copied() else {
+            path.pop();
+            continue;
+        };
+        *next += 1;
+        let level = node.level;
+        if level == 0 {
+            f(e.id, e.len);
+            continue;
+        }
+        // Each step goes one level down, so a crafted tree cannot loop.
+        let child = load_node(store, &e.id)?;
+        if child.level.checked_add(1) != Some(level) || child.len != e.len {
+            return Err(Error::Corrupt(format!("manifest node {:?}: not a child of level {} and {} bytes", e.id, level - 1, e.len)));
+        }
+        path.push((child, 0));
+    }
     Ok(())
 }
 
@@ -1663,21 +1682,30 @@ mod tests {
     }
 
     /// `for_each_entry` gives the level-0 entries in byte order, with their
-    /// lengths, also through more than one level of nodes.
+    /// lengths, through three levels of nodes (a tree made by hand: 3 nodes
+    /// of level 1 with 3 leaves of 5 entries each), and a node of the wrong
+    /// level is `Corrupt`.
     #[test]
     fn for_each_entry_gives_the_chunks_in_order_through_levels() {
         let s = fake_store();
-        let mut base = fake(20_000);
+        let mut base = fake(45);
         for (i, e) in base.iter_mut().enumerate() {
-            e.len = 1 + i as u64 % 97;
+            e.len = 1 + i as u64 % 7;
         }
-        let root = build(&s, &base);
-        let top = load_node(&s, &root).unwrap();
-        assert!(top.level >= 2, "a tree of 3 levels or more: level {}", top.level);
+        let node = |level: u8, entries: &[Entry]| {
+            let id = s.put(&encode_node(level, entries)).unwrap();
+            Entry { id, len: entries.iter().map(|e| e.len).sum() }
+        };
+        let leaves: Vec<Entry> = base.chunks(5).map(|c| node(0, c)).collect();
+        let mids: Vec<Entry> = leaves.chunks(3).map(|c| node(1, c)).collect();
+        let root = node(2, &mids).id;
         let mut got = Vec::new();
         for_each_entry(&s, root, |id, len| got.push((id, len))).unwrap();
         let want: Vec<(ObjectId, u64)> = base.iter().map(|e| (e.id, e.len)).collect();
-        assert!(got == want, "{} entries, want {}", got.len(), want.len());
+        assert_eq!(got, want);
+        // A level-2 node that names a leaf skips a level.
+        let bad = node(2, &leaves[..2]).id;
+        assert!(matches!(for_each_entry(&s, bad, |_, _| {}), Err(Error::Corrupt(_))));
     }
 
     /// `push_chunk` names a chunk that is in the store: the bytes read back

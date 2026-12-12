@@ -435,6 +435,9 @@ fn real_nodes(front: &ChunkStore) -> Vec<(u8, Vec<u8>)> {
         K_COMMIT,
         metadata::commit::Commit { tree: content[0], parents: vec![content[1]], time: 5, node: [1; 16], message: Some("m".into()), view: None }.encode(),
     ));
+    // A commit with a view (version 2, D-2 of Phase 49).
+    let view = Some(metadata::commit::View { kind: metadata::commit::VIEW_TAR_V1, root: content[2] });
+    out.push((K_COMMIT, metadata::commit::Commit { tree: content[0], parents: vec![], time: 6, node: [1; 16], message: None, view }.encode()));
     let mut record = vec![0u8; 164];
     for (i, b) in record.iter_mut().enumerate() {
         *b = (i % 251) as u8;
