@@ -50,7 +50,6 @@ fn store_with_tree() -> (Arc<MemShared>, Store, tempfile::TempDir) {
             w.write(&front, &xorshift(seed, 20_000 + (seed as usize % 5) * 30_000)).unwrap();
             let key = to_key(w.finish(&front).unwrap());
             meta.set_manifest(ino, &[key]).unwrap();
-            meta.increment_refcount(&key);
             if k == 0 {
                 meta.set_xattr(ino, "user.big", &xorshift(900 + d, 40_000)).unwrap();
             }

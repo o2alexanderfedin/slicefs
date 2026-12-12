@@ -379,7 +379,6 @@ mod typed {
         w.write(&fx.front, bytes).unwrap();
         let key = to_key(w.finish(&fx.front).unwrap());
         fx.meta.set_manifest(ino, &[key]).unwrap();
-        fx.meta.increment_refcount(&key);
         ino
     }
 
