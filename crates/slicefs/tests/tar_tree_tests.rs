@@ -251,3 +251,238 @@ fn a_deep_tree_holds_one_level_per_depth() {
     let names: Vec<String> = (0..5_000).map(|i| format!("w/f{i:05}")).collect();
     assert_eq!(&lines[201..], &names[..], "the wide directory in byte order");
 }
+
+const S_IFLNK: u32 = 0o120_000;
+const S_IFIFO: u32 = 0o010_000;
+const S_IFSOCK: u32 = 0o140_000;
+
+/// One entry of a tar stream as a reader sees it: the path, the typeflag,
+/// the link target (pax values applied) and the mode bits.
+#[derive(Debug, PartialEq, Eq)]
+struct Seen {
+    path: Vec<u8>,
+    typeflag: u8,
+    link: Vec<u8>,
+    mode: u32,
+    devmajor: u32,
+    devminor: u32,
+}
+
+/// The value of the octal field `f` (digits up to the first NUL).
+fn octal(f: &[u8]) -> u64 {
+    f.iter().take_while(|&&b| b != 0 && b != b' ').fold(0, |v, &b| v * 8 + u64::from(b - b'0'))
+}
+
+/// The bytes of a NUL-padded name field.
+fn field(f: &[u8]) -> Vec<u8> {
+    f[..f.iter().position(|&b| b == 0).unwrap_or(f.len())].to_vec()
+}
+
+/// The entries of a tar stream; a small reader of ustar headers and pax
+/// `path` and `linkpath` records, independent of the writer.
+fn read_entries(bytes: &[u8]) -> Vec<Seen> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    let (mut pax_path, mut pax_link) = (None, None);
+    loop {
+        let h = &bytes[at..at + 512];
+        if h.iter().all(|&b| b == 0) {
+            assert!(bytes[at..].iter().all(|&b| b == 0) && bytes.len() - at == 1024, "two end blocks");
+            return out;
+        }
+        let size = octal(&h[124..136]) as usize;
+        let data = &bytes[at + 512..at + 512 + size];
+        at += 512 + size.div_ceil(512) * 512;
+        if h[156] == b'x' {
+            let mut rest = data;
+            while !rest.is_empty() {
+                let sp = rest.iter().position(|&b| b == b' ').unwrap();
+                let len: usize = std::str::from_utf8(&rest[..sp]).unwrap().parse().unwrap();
+                let rec = &rest[sp + 1..len - 1];
+                let eq = rec.iter().position(|&b| b == b'=').unwrap();
+                match &rec[..eq] {
+                    b"path" => pax_path = Some(rec[eq + 1..].to_vec()),
+                    b"linkpath" => pax_link = Some(rec[eq + 1..].to_vec()),
+                    _ => {}
+                }
+                rest = &rest[len..];
+            }
+            continue;
+        }
+        out.push(Seen {
+            path: pax_path.take().unwrap_or_else(|| field(&h[0..100])),
+            typeflag: h[156],
+            link: pax_link.take().unwrap_or_else(|| field(&h[157..257])),
+            mode: octal(&h[100..108]) as u32,
+            devmajor: octal(&h[329..337]) as u32,
+            devminor: octal(&h[337..345]) as u32,
+        });
+    }
+}
+
+impl Tree {
+    /// A link `name` in `parent` of the inode `ino`, and its link count one
+    /// more (the metadata API leaves the count to the caller).
+    fn link(&self, parent: u64, name: &[u8], ino: u64) {
+        self.meta.link_name(parent, name, ino).unwrap();
+        let mut m = self.meta.get_inode(ino).unwrap();
+        m.nlinks += 1;
+        self.meta.update_inode(&m).unwrap();
+    }
+
+    /// A symlink `name` in `parent` to `target` (the target bytes are its
+    /// content, as the file system stores them).
+    fn symlink(&self, parent: u64, name: &[u8], target: &[u8]) -> u64 {
+        let ino = self.inode(S_IFLNK | 0o777, T, target);
+        self.meta.link_name(parent, name, ino).unwrap();
+        ino
+    }
+
+    /// An inode of `mode` with no content (a FIFO, a socket) in `parent`.
+    fn special(&self, parent: u64, name: &[u8], mode: u32) -> u64 {
+        let ino = self.inode(mode, T, b"");
+        self.meta.link_name(parent, name, ino).unwrap();
+        ino
+    }
+}
+
+#[test]
+fn hard_links_follow_tar_order() {
+    let t = Tree::new();
+    let z = t.dir(1, b"z", 0o755, T);
+    let a = t.dir(1, b"a", 0o755, T);
+    let m = t.dir(1, b"m", 0o755, T);
+    let f = t.file(z, b"f", 0o640, T + 5, &data(9, 1_000));
+    t.link(a, b"f", f);
+    t.link(m, b"f", f);
+    let t = t.stored();
+    let (bytes, stats) = t.tar();
+    assert_eq!((stats.files, stats.hard_links), (1, 2), "{stats:?}");
+
+    let seen: Vec<(Vec<u8>, u8, Vec<u8>)> = read_entries(&bytes).into_iter().map(|e| (e.path, e.typeflag, e.link)).collect();
+    let want: Vec<(Vec<u8>, u8, Vec<u8>)> = vec![
+        (b"a/".to_vec(), b'5', vec![]),
+        (b"a/f".to_vec(), b'0', vec![]),
+        (b"m/".to_vec(), b'5', vec![]),
+        (b"m/f".to_vec(), b'1', b"a/f".to_vec()),
+        (b"z/".to_vec(), b'5', vec![]),
+        (b"z/f".to_vec(), b'1', b"a/f".to_vec()),
+    ];
+    assert_eq!(seen, want);
+
+    let tmp = TempDir::new().unwrap();
+    let ar = archive(tmp.path(), "links.tar", &bytes);
+    let out = tmp.path().join("x");
+    std::fs::create_dir(&out).unwrap();
+    system_tar(&["-xpf".as_ref(), ar.as_os_str()], &out);
+    let first = std::fs::metadata(out.join("a/f")).unwrap();
+    assert_eq!(first.nlink(), 3, "one inode with three links");
+    for p in ["m/f", "z/f"] {
+        assert_eq!(std::fs::metadata(out.join(p)).unwrap().ino(), first.ino(), "{p}");
+    }
+    assert!(std::fs::read(out.join("z/f")).unwrap() == data(9, 1_000));
+}
+
+#[test]
+fn hard_links_past_the_budget() {
+    let t = Tree::new();
+    let a = t.dir(1, b"a", 0o755, T);
+    let b = t.dir(1, b"b", 0o755, T);
+    let n = 10_000;
+    for i in 0..n {
+        let name = format!("f{i:05}");
+        let body = if i % 1_000 == 0 { data(i as u8, 600) } else { Vec::new() };
+        let ino = t.file(a, name.as_bytes(), 0o644, T, &body);
+        t.link(b, name.as_bytes(), ino);
+    }
+    let t = t.stored();
+    let scratch = TempDir::new().unwrap();
+    // About 40 records in RAM: the first paths come from spilled runs.
+    let opts = WalkOptions { scratch: scratch.path().to_path_buf(), link_budget: 1 << 10 };
+    let (bytes, stats) = t.tar_with(&opts);
+    assert_eq!((stats.files, stats.hard_links), (n, n), "{stats:?}");
+    assert!(stats.link_spills > 100, "{stats:?}");
+
+    let seen = read_entries(&bytes);
+    assert_eq!(seen.len() as u64, 2 + 2 * n);
+    for (i, e) in seen[2 + n as usize..].iter().enumerate() {
+        assert_eq!(e.path, format!("b/f{i:05}").into_bytes());
+        assert_eq!((e.typeflag, &e.link[..]), (b'1', format!("a/f{i:05}").as_bytes()));
+    }
+    // A walk with the default budget gives the same bytes.
+    assert!(t.tar().0 == bytes, "the bytes do not depend on the RAM budget");
+
+    let tmp = TempDir::new().unwrap();
+    let ar = archive(tmp.path(), "many.tar", &bytes);
+    let out = tmp.path().join("x");
+    std::fs::create_dir(&out).unwrap();
+    system_tar(&["-xpf".as_ref(), ar.as_os_str()], &out);
+    for i in [0, 1, 4_999, 9_000, 9_999] {
+        let x = std::fs::metadata(out.join(format!("a/f{i:05}"))).unwrap();
+        let y = std::fs::metadata(out.join(format!("b/f{i:05}"))).unwrap();
+        assert_eq!((x.ino(), x.nlink()), (y.ino(), 2), "f{i:05}");
+    }
+}
+
+#[test]
+fn symlinks_fifos_and_sockets() {
+    let t = Tree::new();
+    let d = t.dir(1, b"d", 0o755, T);
+    t.file(d, b"f", 0o644, T, b"data");
+    let long: Vec<u8> = [&b"d/"[..], &[b'x'; 150]].concat();
+    t.symlink(1, b"long", &long);
+    t.symlink(1, b"s", b"d/f");
+    t.special(1, b"p", S_IFIFO | 0o640);
+    t.special(1, b"sock", S_IFSOCK | 0o755);
+    let t = t.stored();
+    let (bytes, stats) = t.tar();
+    assert_eq!((stats.symlinks, stats.fifos, stats.sockets_skipped), (2, 1, 1), "{stats:?}");
+
+    let seen: Vec<(Vec<u8>, u8, Vec<u8>, u32)> =
+        read_entries(&bytes).into_iter().map(|e| (e.path, e.typeflag, e.link, e.mode)).collect();
+    let want: Vec<(Vec<u8>, u8, Vec<u8>, u32)> = vec![
+        (b"d/".to_vec(), b'5', vec![], 0o755),
+        (b"d/f".to_vec(), b'0', vec![], 0o644),
+        (b"long".to_vec(), b'2', long.clone(), 0o777),
+        (b"p".to_vec(), b'6', vec![], 0o640),
+        (b"s".to_vec(), b'2', b"d/f".to_vec(), 0o777),
+    ];
+    assert_eq!(seen, want, "no entry for the socket");
+
+    let tmp = TempDir::new().unwrap();
+    let ar = archive(tmp.path(), "special.tar", &bytes);
+    let out = tmp.path().join("x");
+    std::fs::create_dir(&out).unwrap();
+    system_tar(&["-xpf".as_ref(), ar.as_os_str()], &out);
+    assert_eq!(std::fs::read_link(out.join("s")).unwrap().as_os_str().as_bytes(), b"d/f");
+    assert_eq!(std::fs::read_link(out.join("long")).unwrap().as_os_str().as_bytes(), &long[..]);
+    use std::os::unix::fs::FileTypeExt;
+    assert!(std::fs::symlink_metadata(out.join("p")).unwrap().file_type().is_fifo());
+    assert!(!out.join("sock").exists());
+}
+
+#[test]
+fn raw_names_are_bytes() {
+    let t = Tree::new();
+    t.file(1, b"r\xff.bin", 0o644, T, b"raw");
+    t.symlink(1, b"l\xfe", b"t\xfd");
+    let t = t.stored();
+    let (bytes, _) = t.tar();
+    let seen: Vec<(Vec<u8>, u8, Vec<u8>)> = read_entries(&bytes).into_iter().map(|e| (e.path, e.typeflag, e.link)).collect();
+    assert_eq!(seen, vec![(b"l\xfe".to_vec(), b'2', b"t\xfd".to_vec()), (b"r\xff.bin".to_vec(), b'0', vec![])]);
+
+    let tmp = TempDir::new().unwrap();
+    let ar = archive(tmp.path(), "raw.tar", &bytes);
+    let listing = system_tar(&["-tf".as_ref(), ar.as_os_str()], tmp.path());
+    assert_eq!(listing.lines().count(), 2);
+    if cfg!(target_os = "macos") {
+        // APFS refuses a name that is not UTF-8 (EILSEQ): the macOS check is
+        // the listing; Linux extracts the names.
+        return;
+    }
+    let out = tmp.path().join("x");
+    std::fs::create_dir(&out).unwrap();
+    system_tar(&["-xpf".as_ref(), ar.as_os_str()], &out);
+    assert_eq!(std::fs::read(out.join(OsStr::from_bytes(b"r\xff.bin"))).unwrap(), b"raw");
+    assert_eq!(std::fs::read_link(out.join(OsStr::from_bytes(b"l\xfe"))).unwrap().as_os_str().as_bytes(), b"t\xfd");
+}

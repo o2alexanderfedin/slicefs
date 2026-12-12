@@ -138,6 +138,8 @@ pub struct WalkStats {
     /// level and the name of the visited entry. It does not grow with the
     /// size of a directory.
     pub max_names_held: u64,
+    /// Runs that the hard-link map wrote to scratch files.
+    pub link_spills: u64,
     /// Directory listings started (one for each directory and one more each
     /// time the walk comes back from a child directory).
     pub listings: u64,
