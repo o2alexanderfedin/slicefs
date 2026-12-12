@@ -64,7 +64,7 @@ fn is_done(dst: &Path) -> bool {
 }
 
 /// The first line of the header, the node line and the `refs` flag of the
-/// store `store` (what `FORMAT` starts with in a format 10 store).
+/// store `store` (what `FORMAT` starts with in a format 11 store).
 fn head(store: &Path) -> String {
     format!(
         "{FORMAT}node {}\nincompat {} {}\nincompat {} {}\n",
@@ -1183,6 +1183,55 @@ fn seeded_with_tag() -> TempDir {
     write_file(&fs, 1, "new.bin", &data(5, 100 << 10));
     close_fs(fs);
     dir
+}
+
+/// The paths below `pack/` and `snap/` of the store tree `root` (relative to
+/// the store).
+fn object_names(root: &Path) -> BTreeSet<String> {
+    tree(root).into_keys().filter(|k| (k.starts_with("pack/") || k.starts_with("snap/")) && !k.ends_with('/')).collect()
+}
+
+/// D-06: `slicefs rehash` copies a snapshot tag as a snapshot tag. A SHA-256
+/// store with a small file has a tag (`RefMap::tag`: a snapshot object), a pin
+/// and a second branch. In the BLAKE3-256 copy the tag has a new snapshot
+/// object whose key has the BLAKE3 tag byte; the pin and the branch have
+/// none; no `pack/` or `snap/` name of the source is in the copy; the small
+/// file reads back through the tag.
+#[test]
+fn rehash_writes_new_snapshot_objects() {
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("small.txt"), b"ten bytes!").unwrap();
+    let store = dir.path().join("store");
+    run_seed_with(&app, &store, &src, Some("sha256"), None).unwrap();
+    let refs = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap();
+    let host = refs.resolve(&common::branch(), |_| true).unwrap();
+    let tag = refs.tag(Some("snap1"), host.commit_key(), &host, fresh(1_700_000_000_000, 7)).unwrap();
+    let pin = refs.pin(host.commit_key(), &host, Some("p1"), None, fresh(1_700_000_000_001, 8)).unwrap();
+    let branch = refs.clone_ref(&host, RefKind::Branch, Some("b2"), fresh(1_700_000_000_002, 9)).unwrap();
+    drop(refs);
+    let old_snap = kept(&store).into_iter().find(|i| i.id == tag.id).unwrap().head.snap.expect("the source tag has a snapshot object");
+    assert_eq!(old_snap.key.0[0], 0x12, "the source object has the SHA-256 tag byte");
+    let old_files = ref_files(&store, &kept(&store).into_iter().find(|i| i.id == tag.id).unwrap());
+    assert!(old_files.contains_key("/small.txt"), "{old_files:?}");
+    let old_names = object_names(&store);
+    assert!(old_names.iter().any(|n| n.starts_with("snap/")), "the source has a snapshot object: {old_names:?}");
+
+    let dst = copy(&store, "blake3-256");
+    let copied = kept(&dst);
+    let by_id = |id: RefId| copied.iter().find(|i| i.id == id).unwrap_or_else(|| panic!("the copy has the ref {id}"));
+    let new_snap = by_id(tag.id).head.snap.expect("the copied tag has a snapshot object");
+    assert_eq!(new_snap.key.0[0], 0x1e, "the new object has the BLAKE3 tag byte");
+    assert_ne!(new_snap, old_snap);
+    assert_eq!(by_id(pin.id).head.snap, None, "a copied pin has no snapshot object");
+    assert_eq!(by_id(branch.id).head.snap, None, "a copied branch has no snapshot object");
+    let new_names = object_names(&dst);
+    assert!(new_names.iter().any(|n| n.starts_with("snap/") && n.ends_with(&new_snap.to_string())), "the object is in snap/: {new_names:?}");
+    let shared: Vec<&String> = old_names.intersection(&new_names).collect();
+    assert!(shared.is_empty(), "the copy keeps no name of the source: {shared:?}");
+    assert_eq!(ref_files(&dst, by_id(tag.id)), old_files, "the small file reads back through the tag");
 }
 
 /// One kept ref of a store as a test compares it: the ref, its commit, and the

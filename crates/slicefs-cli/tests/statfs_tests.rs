@@ -184,7 +184,7 @@ fn test_physical_bytes_nonzero_after_write() {
     // Physical bytes: actual bytes in the pack files on disk. The engine
     // writes a pack at the sync, not at each put.
     fs.content().sync().expect("sync");
-    // The pack files are `pack/<writer>/<number>-<length>`.
+    // The pack files are `pack/<h2>/<hex>`.
     let mut physical_bytes = 0u64;
     let mut todo = vec![dir.path().join("pack")];
     while let Some(d) = todo.pop() {

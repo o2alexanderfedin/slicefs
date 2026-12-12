@@ -318,7 +318,7 @@ fn seed_write_commit_reopen_on_s3() {
     let ma = lane.machine(&a);
     seed::run_seed_full(&ma, &store, &source(dir.path()), None, None, None, &[]).unwrap();
     let text = header::read(&ma, &store).unwrap().expect("sys/format is there");
-    assert!(text.starts_with("slicefs-store 10 "), "{text}");
+    assert!(text.starts_with("slicefs-store 11 "), "{text}");
 
     let files: Vec<(String, Vec<u8>)> = (0..20u64).map(|i| (format!("f{i:02}"), stream_block(i + 1, 0, 1000 + 40_000 * i as usize))).collect();
     let w = writer(&ma, &store, &a, StartArgs::default());

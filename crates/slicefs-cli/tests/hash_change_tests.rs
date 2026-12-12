@@ -66,7 +66,7 @@ fn marker(store: &Path) -> String {
 }
 
 /// The first line of the header, the node line and the `refs` flag of the
-/// store `store` (what `FORMAT` starts with in a format 10 store).
+/// store `store` (what `FORMAT` starts with in a format 11 store).
 fn head(store: &Path) -> String {
     format!("{FORMAT}node {}\nincompat {REFS_FLAG} {REFS_RELEASE}\nincompat {ENGINE_FLAG} {ENGINE_RELEASE}\n", node_hex(&node(store)))
 }
@@ -76,7 +76,7 @@ fn node(store: &Path) -> [u8; 16] {
     header::parse(store, &marker(store)).unwrap().node().expect("a node line")
 }
 
-/// A header with the node, refs and engine lines of a format 10 store and no
+/// A header with the node, refs and engine lines of a format 11 store and no
 /// hash line.
 fn plain_header() -> String {
     format!("{FORMAT}node {}\nincompat {REFS_FLAG} {REFS_RELEASE}\nincompat {ENGINE_FLAG} {ENGINE_RELEASE}\n", node_hex(&[7u8; 16]))

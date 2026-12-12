@@ -6,7 +6,7 @@
 //! names the hash: an open reads the tag, sets the hash of the engine store
 //! from that byte, and only then reads the object and any other object.
 //!
-//! The first line of the text names the store format (`slicefs-store 10 ...`).
+//! The first line of the text names the store format (`slicefs-store 11 ...`).
 //! Each later line is one item: the store setting `node <hex>` (the random ID
 //! of the store, 16 bytes, with the incompat flag `refs`), the store setting
 //! `hash <name>` (the hash of the store; it must be the hash of the id of the
@@ -49,9 +49,9 @@ pub const FORMAT_TAG: &str = "sys/format";
 /// and does not open.
 pub const REHASH_DONE_TAG: &str = "sys/rehash-done";
 /// The store format number that this build reads and writes.
-pub const FORMAT_NUMBER: u32 = 10;
+pub const FORMAT_NUMBER: u32 = 11;
 /// The first line that this build writes.
-pub const FORMAT: &str = "slicefs-store 10 (engine store: header with feature flags, commits and refs)\n";
+pub const FORMAT: &str = "slicefs-store 11 (engine store: hash-keyed packs, snapshot objects, commits and refs)\n";
 /// The largest header that [`read`] accepts, in bytes.
 pub const MAX_HEADER: usize = 64 * 1024;
 /// The ro_compat flag of a store with a non-default chunk profile (the
@@ -85,8 +85,8 @@ pub const REFS_FLAG: &str = "refs";
 pub const REFS_RELEASE: &str = "v2.5";
 /// The incompat flag of a store that keeps its objects in the engine spaces
 /// (`pack/`, `name/`, `branch/` and the others), not in the chunk-store pack
-/// files of older formats. Every format 10 header has it; an older build must
-/// not open the store.
+/// files of older formats. Every header of format 10 and later has it; an
+/// older build must not open the store.
 pub const ENGINE_FLAG: &str = "engine";
 /// The release word of the `engine` flag: the first release that writes it
 /// (the milestone v2.5). Tests use this constant, never its text.
@@ -443,8 +443,8 @@ fn msg_older(store: &Path, n: u32) -> String {
 /// The refusal of a store of an interim build: a format 8 header, but the
 /// root record fields are flat maps, not prolly trees (M19).
 pub fn msg_interim_flat_maps(store: &Path) -> String {
-    let store = store.display();
-    format!("{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 10 only, and no migration tool exists. Copy the files into a new store with the steps in docs/user/upgrade.md.")
+    let (store, known) = (store.display(), FORMAT_NUMBER);
+    format!("{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format {known} only, and no migration tool exists. Copy the files into a new store with the steps in docs/user/upgrade.md.")
 }
 
 fn msg_newer(store: &Path, n: u32) -> String {
@@ -664,8 +664,8 @@ pub fn rehash_done_on(engine: &Store) -> std::io::Result<bool> {
 /// `hash sha256` line needs the flag [`HASH_SHA256_FLAG`], and that flag is
 /// incompat; the flag with no `hash sha256` line is not refused. The `node
 /// <32 lowercase hex>` line (at most one) and the flag [`REFS_FLAG`] come
-/// together, the flag is incompat, and a format 10 header has both. A format
-/// 10 header also has the incompat flag [`ENGINE_FLAG`].
+/// together, the flag is incompat, and a header of this format has both. It
+/// also has the incompat flag [`ENGINE_FLAG`].
 pub fn parse(store: &Path, text: &str) -> std::io::Result<Header> {
     let mut pieces: Vec<&str> = text.split('\n').collect();
     if text.ends_with('\n') {
@@ -767,12 +767,12 @@ pub fn parse(store: &Path, text: &str) -> std::io::Result<Header> {
         (Some(_), Some(j)) if !matches!(&lines[j], Line::Flag(f) if f.class == Class::Incompat) => {
             return Err(bad_at(j, "the feature refs must be incompat"));
         }
-        (None, None) => return Err(refuse(msg_bad_line(store, 1, "a format 10 header needs a node line", first))),
+        (None, None) => return Err(refuse(msg_bad_line(store, 1, &format!("a format {FORMAT_NUMBER} header needs a node line"), first))),
         _ => {}
     }
-    // The `engine` flag is in every format 10 header, and it is incompat.
+    // The `engine` flag is in every header of this format, and it is incompat.
     match lines.iter().position(|l| matches!(l, Line::Flag(f) if f.name == ENGINE_FLAG)) {
-        None => return Err(refuse(msg_bad_line(store, 1, "a format 10 header needs the engine flag", first))),
+        None => return Err(refuse(msg_bad_line(store, 1, &format!("a format {FORMAT_NUMBER} header needs the engine flag"), first))),
         Some(j) if !matches!(&lines[j], Line::Flag(f) if f.class == Class::Incompat) => {
             return Err(bad_at(j, "the feature engine must be incompat"));
         }
@@ -1352,7 +1352,7 @@ mod tests {
     /// The first line and [`NODES`]: the start of every test header (so
     /// the line numbers in the messages are 2 more than the line of a
     /// setting in the text after it).
-    const FORMAT: &str = "slicefs-store 10 (engine store: header with feature flags, commits and refs)\nnode 000102030405060708090a0b0c0d0e0f\nincompat refs v2.5\nincompat engine v2.5\n";
+    const FORMAT: &str = "slicefs-store 11 (engine store: hash-keyed packs, snapshot objects, commits and refs)\nnode 000102030405060708090a0b0c0d0e0f\nincompat refs v2.5\nincompat engine v2.5\n";
     const HASH: &str = "hash blake3-256\n";
     const RO: &str = "ro_compat test-ro-feature r-test\n";
     const COMPAT: &str = "compat test-compat-feature r-test\n";
@@ -1432,8 +1432,8 @@ mod tests {
         let h = parse(&store, &text).unwrap();
         let node = h.node().expect("a node line");
         assert_eq!(text, marker(DEFAULT_HASHER, node));
-        assert_eq!(text, format!("slicefs-store 10 (engine store: header with feature flags, commits and refs)\nnode {}\nincompat {REFS_FLAG} {REFS_RELEASE}\nincompat {ENGINE_FLAG} {ENGINE_RELEASE}\n{HASH}", node_hex(&node)));
-        assert_eq!((h.format, h.flags().count(), h.hash()), (10, 2, Some("blake3-256")));
+        assert_eq!(text, format!("slicefs-store 11 (engine store: hash-keyed packs, snapshot objects, commits and refs)\nnode {}\nincompat {REFS_FLAG} {REFS_RELEASE}\nincompat {ENGINE_FLAG} {ENGINE_RELEASE}\n{HASH}", node_hex(&node)));
+        assert_eq!((h.format, h.flags().count(), h.hash()), (11, 2, Some("blake3-256")));
 
         let other = d.path().join("other");
         create(&app, &other).unwrap();
@@ -1452,14 +1452,14 @@ mod tests {
     #[test]
     fn the_number_is_parsed_not_the_line() {
         let app = crate::App::new(crate::Config::default()).unwrap();
-        let h = parse(Path::new(STORE), &format!("slicefs-store 10 other free text\n{NODES}{HASH}")).unwrap();
-        assert_eq!(h.format, 10);
+        let h = parse(Path::new(STORE), &format!("slicefs-store 11 other free text\n{NODES}{HASH}")).unwrap();
+        assert_eq!(h.format, 11);
         assert_eq!(decide(&app, Path::new(STORE), &h, Want::Write).unwrap(), Access::ReadWrite);
-        assert_eq!(parse(Path::new(STORE), &format!("slicefs-store 10\n{NODES}")).unwrap().format, 10);
+        assert_eq!(parse(Path::new(STORE), &format!("slicefs-store 11\n{NODES}")).unwrap().format, 11);
         let err = parse(Path::new(STORE), &format!("slicefs-store x\n{HASH}")).expect_err("x").to_string();
         assert!(err.contains("unknown store format") && err.contains("slicefs-store x"), "{err}");
-        let err = parse(Path::new(STORE), &format!("slicefs-store 11 (x)\n{HASH}")).expect_err("11").to_string();
-        assert!(err.contains("newer SliceFS (store format 11)") && err.contains("reads store format 10 only"), "{err}");
+        let err = parse(Path::new(STORE), &format!("slicefs-store 12 (x)\n{HASH}")).expect_err("12").to_string();
+        assert!(err.contains("newer SliceFS (store format 12)") && err.contains("reads store format 11 only"), "{err}");
     }
 
     /// [Flags]: an unknown ro_compat flag gives read-only access; a write is
@@ -1664,8 +1664,8 @@ mod tests {
         msg.contains("no migration tool exists") && msg.contains("keeps the format in the store engine")
     }
 
-    /// [Number]: every format below 10 gets one text: it names the number and
-    /// says that no migration tool exists. Above 10 the newer-SliceFS text;
+    /// [Number]: every format below 11 gets one text: it names the number and
+    /// says that no migration tool exists. Above 11 the newer-SliceFS text;
     /// another first line `unknown store format`. The lines after another
     /// number are not read.
     #[test]
@@ -1677,7 +1677,8 @@ mod tests {
             ("slicefs-store 7 (store header with feature flags)", "store format 7 is not supported"),
             ("slicefs-store 8 (store header with feature flags, prolly metadata maps)", "store format 8 is not supported"),
             ("slicefs-store 9 (store header with feature flags, commits and refs)", "store format 9 is not supported"),
-            ("slicefs-store 11 (x)", "newer SliceFS (store format 11)"),
+            ("slicefs-store 10 (engine store: header with feature flags, commits and refs)", "store format 10 is not supported"),
+            ("slicefs-store 12 (x)", "newer SliceFS (store format 12)"),
             ("slicefs-store", "unknown store format"),
             ("slicefs-store +7", "unknown store format"),
             ("hello", "unknown store format"),
@@ -1686,7 +1687,7 @@ mod tests {
             let err = parse(Path::new(STORE), &format!("{first}\nany other layout\n")).expect_err(first).to_string();
             assert!(err.contains(want), "{first}: {err}");
             if want.contains("is not supported") {
-                assert!(err.contains("this SliceFS reads format 10") && err.contains("no migration tool exists"), "{first}: {err}");
+                assert!(err.contains("this SliceFS reads format 11") && err.contains("no migration tool exists"), "{first}: {err}");
             }
         }
     }
@@ -1995,7 +1996,7 @@ mod tests {
         assert_eq!(h.to_text(), text);
     }
 
-    const FIRST: &str = "slicefs-store 10 (x)\n";
+    const FIRST: &str = "slicefs-store 11 (x)\n";
     const NODE_LINE: &str = "node 000102030405060708090a0b0c0d0e0f\n";
 
     /// The `refs` flag line of this build, of the class `class`.
@@ -2004,13 +2005,13 @@ mod tests {
     }
 
     /// REG-03: the node line and the incompat `refs` flag come together, and
-    /// a format 10 header has both, and the incompat `engine` flag (M9 with
+    /// a format 11 header has both, and the incompat `engine` flag (M9 with
     /// the line number).
     #[test]
     fn the_node_line_and_the_refs_flag_come_together() {
         let app = crate::App::new(crate::Config::default()).unwrap();
         let cases = [
-            (format!("{FIRST}{HASH}"), "line 1: a format 10 header needs a node line"),
+            (format!("{FIRST}{HASH}"), "line 1: a format 11 header needs a node line"),
             (format!("{FIRST}{NODE_LINE}{HASH}"), "line 2: node line with no refs flag"),
             (format!("{FIRST}{}{HASH}", refs_flag("incompat")), "line 2: refs flag with no node line"),
             (format!("{FIRST}{NODE_LINE}{}", refs_flag("ro_compat")), "line 3: the feature refs must be incompat"),
@@ -2031,14 +2032,14 @@ mod tests {
         }
     }
 
-    /// A format 10 header has the incompat flag `engine`: without it, or with
+    /// A format 11 header has the incompat flag `engine`: without it, or with
     /// another class, the header is refused (M9 with the line number).
     #[test]
-    fn the_engine_flag_is_in_every_format_10_header_and_is_incompat() {
+    fn the_engine_flag_is_in_every_format_11_header_and_is_incompat() {
         let refs = refs_flag("incompat");
         let none = format!("{FIRST}{NODE_LINE}{refs}{HASH}");
         let err = parse(Path::new(STORE), &none).expect_err("no engine flag").to_string();
-        assert!(err.contains("line 1: a format 10 header needs the engine flag"), "{err}");
+        assert!(err.contains("line 1: a format 11 header needs the engine flag"), "{err}");
         for class in ["ro_compat", "compat"] {
             let text = format!("{FIRST}{NODE_LINE}{refs}{class} {ENGINE_FLAG} {ENGINE_RELEASE}\n{HASH}");
             let err = parse(Path::new(STORE), &text).expect_err(class).to_string();

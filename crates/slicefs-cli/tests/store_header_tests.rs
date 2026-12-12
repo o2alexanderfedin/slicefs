@@ -224,7 +224,7 @@ fn a_format_7_store_is_refused() {
 
 /// REG-03, D9: a format-8 store (no commits, no refs) is refused by every
 /// command with a text that names its format; no file changes and no lock
-/// file is left. A format 10 header with no node line, no refs flag or no
+/// file is left. A format 11 header with no node line, no refs flag or no
 /// engine flag is refused too.
 #[test]
 fn a_format_8_store_is_refused() {
@@ -239,7 +239,7 @@ fn a_format_8_store_is_refused() {
     assert_refused(&all, &["store format 8 in a FORMAT file is not supported"]);
     assert_eq!(tree(&store), before, "the store tree does not change");
 
-    // A format 10 header without its node line, and one without each flag.
+    // A format 11 header without its node line, and one without each flag.
     for drop_prefix in ["node ", "incompat refs", "incompat engine"] {
         let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with(drop_prefix)).collect();
         let other = TempDir::new().unwrap();
@@ -247,6 +247,36 @@ fn a_format_8_store_is_refused() {
         let results = [("mount", mount(other.path(), &StartArgs::default())), ("stats", stats::run_stats(&common::app(None), other.path(), false).map_err(|e| e.to_string()))];
         assert_refused(&results, &["FORMAT line"]);
     }
+}
+
+/// D-03: a store of format 10 (the format before the Phase 48 layout) is
+/// refused by every command with M2: it names the number 10 and the number
+/// 11 of this build, says that no migration tool exists and points to
+/// docs/user/upgrade.md. No file of the store changes.
+#[test]
+fn a_format_10_store_is_refused() {
+    let new = seeded();
+    let text = common::header_text(&new.path().join("store"));
+    assert!(text.starts_with(&format!("slicefs-store {} ", header::FORMAT_NUMBER)), "{text}");
+    assert_eq!(header::FORMAT_NUMBER, 11);
+    let (_, rest) = text.split_once('\n').unwrap();
+    let old = format!("slicefs-store 10 (engine store: header with feature flags, commits and refs)\n{rest}");
+
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    common::make_header(&store, &old);
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src").join("a.txt"), b"hello").unwrap();
+    // The empty `lock-<space>` files of the directory medium are left out: a
+    // command can make one before it reads the header (they hold no data).
+    let data = |t: BTreeMap<String, String>| -> BTreeMap<String, String> { t.into_iter().filter(|(k, _)| !k.starts_with("lock-")).collect() };
+    let before = data(tree(&store));
+    let mut all = write_commands(dir.path());
+    all.extend(read_commands(dir.path()));
+    all.push(("mount", mount(&store, &StartArgs::default())));
+    assert_refused(&all, &["store format 10 is not supported: this SliceFS reads format 11", "no migration tool exists", "docs/user/upgrade.md"]);
+    assert_eq!(data(tree(&store)), before, "the store tree does not change");
+    assert!(!dir.path().join("copy").exists(), "rehash makes no copy");
 }
 
 /// [IN-02]: a format 8 store whose root record fields are flat maps (a
@@ -323,7 +353,7 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
 }
 
 /// [Durable first]: seed into a new directory writes the header of a new
-/// store (format 10, a random node ID, the refs and engine flags, the default
+/// store (format 11, a random node ID, the refs and engine flags, the default
 /// hash).
 #[test]
 fn seed_writes_the_header_first() {
@@ -391,7 +421,7 @@ fn the_format_lives_in_the_sys_format_tag() {
 
     // The open that a mount uses reads the header from the tag.
     let opened = header::check(&app, &store, header::Want::Mount).unwrap();
-    assert_eq!(opened.header.expect("a header").format, 10);
+    assert_eq!(opened.header.expect("a header").format, 11);
     let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     assert_eq!(started.fs.content().hasher().name(), "blake3-256");
     started.stop();

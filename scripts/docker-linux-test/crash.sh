@@ -220,7 +220,7 @@ setup(){
   # The format number is in the header object (tag sys/format), not in a file:
   # `slicefs stats` prints it on the line "Store format : N".
   FMT=$(timeout 30 $B stats $W/store 2>/dev/null | sed -n 's/^Store format  *: *//p')
-  case "$FMT" in 10) ;; *) echo "format: $FMT" >>$LOG; die "the store is not of format 10: $FMT" ;; esac
+  case "$FMT" in 11) ;; *) echo "format: $FMT" >>$LOG; die "the store is not of format 11: $FMT" ;; esac
   mnt $W/mnt $LIM_MOUNT || die "the first mount ($(tail -3 $W/mount.log | tr '\n' ' '))"
   MP=$DPID
   WL=$(grep -m1 -o 'Workers: [0-9]* ([a-z]*)' $W/mount.log | sed 's/Workers: //; s/ //')

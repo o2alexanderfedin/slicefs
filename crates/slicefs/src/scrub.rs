@@ -1294,7 +1294,7 @@ mod tests {
     /// put back as it was.
     fn damage(store: &Path, id: &ObjectId) {
         let app = crate::App::new(crate::Config::default()).unwrap();
-        // A pack is `pack/<writer>/<number>-<length>`.
+        // A pack is `pack/<h2>/<hex>`.
         let mut packs: Vec<std::path::PathBuf> = Vec::new();
         for writer in std::fs::read_dir(store.join("pack")).unwrap() {
             let writer = writer.unwrap().path();

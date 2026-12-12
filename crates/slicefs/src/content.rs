@@ -295,7 +295,7 @@ pub fn ensure_hash_flag(app: &impl StoreOpener, store: &Path, hasher: &dyn Objec
 }
 
 /// The temp files of `slicefs rehash` (`<store>/rehash-tmp`): the
-/// old-to-new map and the refcount sort files. A writable open removes what
+/// old-to-new map. A writable open removes what
 /// a crash left. It is not under `gc-tmp`, which a second open in one
 /// process would remove.
 pub const REHASH_TMP_DIR: &str = "rehash-tmp";
