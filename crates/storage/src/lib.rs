@@ -28,8 +28,8 @@ pub use journal::{try_lock_brief, FileJournal};
 pub use local::FileSync;
 pub use scratch::TempScratch;
 pub use shared::{
-    check_key, check_pack, check_value, decode, encode, swap_sure, Listed, PackName, SharedPacks,
-    Space, Values, WriterId, MAX_KEY,
+    check_key, check_pack, check_value, decode, encode, swap_sure, Listed, PackKey, PackName,
+    SharedPacks, Space, Values, WriterId, MAX_KEY, PACK_KEY,
 };
 pub use shared_dir::SharedDir;
 

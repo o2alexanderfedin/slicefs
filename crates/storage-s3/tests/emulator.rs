@@ -8,7 +8,7 @@ use common::{config, shared};
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
-use storage::{PackName, WriterId};
+use storage::PackName;
 use storage::conformance as c;
 use storage_engine::conformance::model::{options, tuning};
 use storage_engine::conformance::{TestRefs, blob};
@@ -35,13 +35,14 @@ fn full_pages() {
     let mut s = server();
     s.page = 1000;
     let (p, _) = shared(&s);
-    let names: Vec<PackName> = (0..1001)
+    let mut names: Vec<PackName> = (0..1001)
         .map(|num| PackName {
-            writer: WriterId(4),
-            num,
+            key: c::test_key(num, b"x"),
             len: 1,
         })
         .collect();
+    // The keys are not in the order of the numbers.
+    names.sort();
     for name in &names {
         p.write(*name, b"x").unwrap();
     }

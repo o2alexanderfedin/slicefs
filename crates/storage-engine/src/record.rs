@@ -4,7 +4,7 @@ use crate::error::{Result, corrupt};
 use crate::liveness::Alive;
 use crate::pack::{ID, id_at, short_hash, u64_at};
 use object_core::ObjectId;
-use storage::{PackName, WriterId};
+use storage::{PACK_KEY, PackKey, PackName, WriterId};
 
 const TAG: &[u8; 8] = b"slfstag1";
 const DEAD: &[u8; 8] = b"slfsdead";
@@ -140,22 +140,16 @@ impl Out {
         self.0.push(n as u8);
     }
 
-    /// Packs in order. Those of one writer share its id.
+    /// Packs in order: the count, then for each pack its key (33 bytes) and
+    /// its length (a short number).
     fn packs(&mut self, packs: &[PackName]) {
         let mut all = packs.to_vec();
         all.sort_unstable();
         all.dedup();
-        let groups: Vec<&[PackName]> = all.chunk_by(|a, b| a.writer == b.writer).collect();
-        self.short(groups.len() as u64);
-        for g in groups {
-            self.u128(g[0].writer.0);
-            self.short(g.len() as u64);
-            let mut last = 0;
-            for p in g {
-                self.short(p.num - last);
-                self.short(p.len);
-                last = p.num;
-            }
+        self.short(all.len() as u64);
+        for p in all {
+            self.0.extend_from_slice(&p.key.0);
+            self.short(p.len);
         }
     }
 
@@ -271,13 +265,9 @@ impl<'a> In<'a> {
     fn packs(&mut self) -> Result<Vec<PackName>> {
         let mut out = Vec::new();
         for _ in 0..self.short()? {
-            let writer = WriterId(self.u128()?);
-            let mut num = 0u64;
-            for _ in 0..self.short()? {
-                num = num.wrapping_add(self.short()?);
-                let len = self.short()?;
-                out.push(PackName { writer, num, len });
-            }
+            let key = PackKey(self.take(PACK_KEY)?.try_into().expect("33 bytes"));
+            let len = self.short()?;
+            out.push(PackName { key, len });
         }
         Ok(out)
     }
@@ -496,10 +486,14 @@ mod tests {
     use crate::liveness::HostIds;
     use crate::pack::object_id;
 
+    /// A pack with a key made of `writer` and `num`.
     fn pack(writer: u128, num: u64) -> PackName {
+        let mut key = [0; PACK_KEY];
+        key[0] = 1;
+        key[1..17].copy_from_slice(&writer.to_le_bytes());
+        key[17..25].copy_from_slice(&num.to_le_bytes());
         PackName {
-            writer: WriterId(writer),
-            num,
+            key: PackKey(key),
             len: 1 << 25,
         }
     }
@@ -679,11 +673,24 @@ mod tests {
         assert!(Branch::default().to_bytes().len() as u64 > TOMBSTONE);
     }
 
+    /// A pack costs 37 bytes in a record: its key (33) and its length (4 for
+    /// a pack of 2 to 256 MiB). So one commit names at most about 450,000
+    /// packs under `MAX_ROOT`: about 14 TiB of packs of 32 MiB.
     #[test]
-    fn many_packs_are_few_bytes() {
-        let all: Vec<PackName> = (0..10_000).map(|n| pack(n as u128 / 100, n)).collect();
-        let mut o = Out::new(GC);
-        o.packs(&all);
-        assert!(o.0.len() < 80_000, "{}", o.0.len());
+    fn a_pack_costs_37_bytes_in_a_record() {
+        let with = |n: u64| {
+            let packs = (0..n).map(|k| pack(k as u128, k)).collect();
+            Tag::Live(Commit { packs, ..commit() }).to_bytes().len()
+        };
+        let (none, some) = (with(0), with(1000));
+        // The count is a short number too: 1 byte for 0, 2 for 1000.
+        assert_eq!(some - none, 1000 * 37 + 1);
+        let most = (storage::MAX_ROOT - none) / 37;
+        assert!((450_000..460_000).contains(&most), "{most}");
+        assert!(with(most as u64 - 10) <= storage::MAX_ROOT);
+        let mut p: Vec<PackName> = (0..1000).map(|k| pack(1, k)).collect();
+        p.sort();
+        let m = moved_to_bytes(&p);
+        assert_eq!(moved_from_bytes(&m).unwrap(), p);
     }
 }

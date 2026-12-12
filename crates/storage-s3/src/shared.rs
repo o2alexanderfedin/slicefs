@@ -7,17 +7,19 @@ use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use bytes::Bytes;
 use std::sync::Arc;
 use storage::{
-    check_key, check_pack, check_value, ErrorKind, Listed, PackName, Result, SharedPacks, Space,
-    StoreError, Values, Version,
+    check_key, check_pack, check_value, ErrorKind, Listed, PackKey, PackName, Result, SharedPacks,
+    Space, StoreError, Values, Version,
 };
 
 impl S3Store {
+    /// The prefix of all packs: `PREFIX/pack/`.
     fn shared_packs(&self) -> String {
-        format!("{}/packs/", self.prefix)
+        format!("{}/pack/", self.prefix)
     }
 
+    /// `PREFIX/pack/<h2>/<hex>`.
     fn shared_pack(&self, name: PackName) -> String {
-        format!("{}{name}", self.shared_packs())
+        format!("{}{}", self.shared_packs(), name.key.path())
     }
 
     fn value(&self, space: Space, key: &str) -> String {
@@ -142,6 +144,8 @@ impl SharedPacks for S3Store {
         self.delete("remove", &keys)
     }
 
+    /// Gives only keys of the form `PREFIX/pack/<h2>/<hex>`
+    /// ([`PackKey::path`]); it skips all other keys.
     fn each(&self, f: &mut dyn FnMut(Listed) -> Result<()>) -> Result<()> {
         let prefix = self.shared_packs();
         let mut after: Option<String> = None;
@@ -149,12 +153,9 @@ impl SharedPacks for S3Store {
             let (items, more) = self.page("each", &prefix, after.as_deref(), self.page.into())?;
             after = items.last().map(|i| i.0.clone());
             for (key, len) in items {
-                if let Some(name) = key.strip_prefix(&prefix).and_then(PackName::parse) {
-                    f(Listed {
-                        name,
-                        len,
-                        sure: true,
-                    })?;
+                if let Some(key) = key.strip_prefix(&prefix).and_then(PackKey::of_path) {
+                    let name = PackName { key, len };
+                    f(Listed { name, len, sure: true })?;
                 }
             }
             if !more {

@@ -71,8 +71,8 @@ pub struct Table {
 }
 
 /// The key of a pack: the hash of the store over all bytes of the pack. The
-/// tail holds the origin, so two packs never have the same key (plan 48-08
-/// makes this the name of a pack in the backend).
+/// tail holds the origin, so two packs never have the same key. The backend
+/// stores a pack under this key (`pack/<h2>/<hex>`).
 pub fn key_of(hasher: &dyn ObjectHasher, bytes: &[u8]) -> ObjectId {
     hasher.id(bytes)
 }
@@ -319,10 +319,9 @@ mod tests {
         (data, entries)
     }
 
-    fn put(m: &storage::mem_shared::MemShared, num: u64, bytes: &[u8]) -> PackName {
+    fn put(m: &storage::mem_shared::MemShared, bytes: &[u8]) -> PackName {
         let name = PackName {
-            writer: WriterId(1),
-            num,
+            key: storage::PackKey(key_of(DEFAULT_HASHER, bytes).0),
             len: bytes.len() as u64,
         };
         m.write(name, bytes).unwrap();
@@ -333,14 +332,14 @@ mod tests {
     fn the_table_read_gives_the_origin_of_the_tail() {
         let m = storage::mem_shared::MemShared::new();
         let (bytes, entries) = sealed(origin(7));
-        let t = read_table(&m, put(&m, 1, &bytes)).unwrap();
+        let t = read_table(&m, put(&m, &bytes)).unwrap();
         assert_eq!(t.origin, origin(7));
         assert_eq!(t.entries, entries);
         // Another origin: the same data and table, a good tail, another key.
         let mut other = bytes.clone();
         set_origin(&mut other, origin(8));
         assert_eq!(other, sealed(origin(8)).0);
-        let t = read_table(&m, put(&m, 2, &other)).unwrap();
+        let t = read_table(&m, put(&m, &other)).unwrap();
         assert_eq!((t.origin, t.entries), (origin(8), entries));
         assert_ne!(key_of(DEFAULT_HASHER, &bytes), key_of(DEFAULT_HASHER, &other));
     }
@@ -350,13 +349,10 @@ mod tests {
         let m = storage::mem_shared::MemShared::new();
         let (bytes, _) = sealed(origin(7));
         let tail = bytes.len() - TAIL;
-        for (n, at) in [tail, tail + T_HASH, tail + T_ORIGIN, tail + T_ORIGIN + 16, bytes.len() - 1]
-            .into_iter()
-            .enumerate()
-        {
+        for at in [tail, tail + T_HASH, tail + T_ORIGIN, tail + T_ORIGIN + 16, bytes.len() - 1] {
             let mut b = bytes.clone();
             b[at] ^= 1;
-            let e = read_table(&m, put(&m, n as u64, &b)).unwrap_err();
+            let e = read_table(&m, put(&m, &b)).unwrap_err();
             assert_eq!(e.kind, ErrorKind::Corrupt, "a change at {at}");
         }
     }

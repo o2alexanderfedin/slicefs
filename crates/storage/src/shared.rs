@@ -31,51 +31,77 @@ impl fmt::Display for WriterId {
     }
 }
 
-/// The name of a pack. It is never used again.
+/// The bytes of a pack key: the tag byte of the store hash and its digest.
+pub const PACK_KEY: usize = 33;
+
+/// The key of a pack: the store hash of all bytes of the pack. The text is
+/// 66 lowercase hex characters. The `storage` crate does not hash: the engine
+/// makes the key.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PackKey(pub [u8; PACK_KEY]);
+
+impl PackKey {
+    /// The key of a text that [`fmt::Display`] gave. Other text gives `None`.
+    pub fn parse(text: &str) -> Option<PackKey> {
+        let b = text.as_bytes();
+        if b.len() != 2 * PACK_KEY {
+            return None;
+        }
+        let digit = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        };
+        let mut key = [0; PACK_KEY];
+        for (i, k) in key.iter_mut().enumerate() {
+            *k = digit(b[2 * i])? << 4 | digit(b[2 * i + 1])?;
+        }
+        Some(PackKey(key))
+    }
+
+    /// `<h2>/<hex>`: `<h2>` is characters 3 and 4 of `<hex>`, the first byte
+    /// after the tag byte.
+    pub fn path(&self) -> String {
+        let hex = self.to_string();
+        format!("{}/{hex}", &hex[2..4])
+    }
+
+    /// The key of a text that [`PackKey::path`] gave. Other text gives `None`.
+    pub fn of_path(text: &str) -> Option<PackKey> {
+        let (_, hex) = text.split_once('/')?;
+        let key = PackKey::parse(hex)?;
+        (key.path() == text).then_some(key)
+    }
+}
+
+impl fmt::Display for PackKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+/// A pack: its key and its length. The key does not hold the length; the
+/// records that name a pack hold both.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct PackName {
-    pub writer: WriterId,
-    /// The count of the writer.
-    pub num: u64,
+    pub key: PackKey,
     /// The bytes of the pack.
     pub len: u64,
 }
 
-impl PackName {
-    /// The part after the writer.
-    pub fn tail(self) -> String {
-        format!("{:016x}-{:x}", self.num, self.len)
-    }
-
-    /// The pack of a writer and of a text that [`PackName::tail`] gave.
-    pub fn of_tail(writer: WriterId, tail: &str) -> Option<PackName> {
-        let (num, len) = tail.split_once('-')?;
-        let name = PackName {
-            writer,
-            num: u64::from_str_radix(num, 16).ok()?,
-            len: u64::from_str_radix(len, 16).ok()?,
-        };
-        (name.tail() == tail).then_some(name)
-    }
-
-    /// The pack of `<writer>/<tail>`.
-    pub fn parse(text: &str) -> Option<PackName> {
-        let (writer, tail) = text.split_once('/')?;
-        PackName::of_tail(WriterId::parse(writer)?, tail)
-    }
-}
-
+/// The text of the key (`<hex>`); the length is not in it.
 impl fmt::Display for PackName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.writer, self.tail())
+        self.key.fmt(f)
     }
 }
 
 /// A pack of a list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Listed {
+    /// The key, and the length that is there.
     pub name: PackName,
-    /// The bytes that are there. Damage can make it differ from the name.
+    /// The bytes that are there: the same as `name.len`.
     pub len: u64,
     /// It is durable for sure.
     pub sure: bool,
@@ -282,18 +308,43 @@ mod tests {
         assert_ne!(a, WriterId::random().unwrap());
         assert_eq!(WriterId::parse(&a.to_string()), Some(a));
         assert_eq!(WriterId::parse("7"), None);
-        let p = PackName {
-            writer: WriterId(0xab),
-            num: 9,
-            len: 0x1f,
-        };
-        let text = format!("{}ab/0000000000000009-1f", "0".repeat(30));
-        assert_eq!(p.to_string(), text);
-        assert_eq!(PackName::parse(&text), Some(p));
-        for wrong in ["", "x", "ab/0000000000000009-1f", "/0000000000000009-1f"] {
-            assert_eq!(PackName::parse(wrong), None, "{wrong}");
+        let mut b = [0; PACK_KEY];
+        b[0] = 0x01;
+        b[1] = 0xab;
+        b[PACK_KEY - 1] = 0x7f;
+        let key = PackKey(b);
+        let text = key.to_string();
+        assert_eq!(text.len(), 66);
+        assert_eq!(text, format!("01ab{}7f", "0".repeat(60)));
+        assert_eq!(PackKey::parse(&text), Some(key));
+        assert_eq!(key.path(), format!("ab/{text}"));
+        assert_eq!(PackKey::of_path(&key.path()), Some(key));
+        let upper = text.replace("ab", "AB");
+        let slash = format!("{}/{}", &text[..32], &text[33..]);
+        let non_hex = format!("{}g", &text[..65]);
+        for wrong in [
+            String::new(),
+            upper,
+            text[..64].to_string(),
+            format!("{text}0"),
+            format!("{text}0")[1..].to_string() + "/",
+            slash,
+            non_hex,
+            format!("+{}", &text[1..]),
+        ] {
+            assert_eq!(PackKey::parse(&wrong), None, "{wrong}");
         }
-        assert_eq!(PackName::of_tail(p.writer, "9-1f"), None);
+        for wrong in [
+            text.clone(),
+            format!("ac/{text}"),
+            format!("AB/{text}"),
+            format!("ab/{text}/"),
+            format!("/ab/{text}"),
+            format!("ab//{text}"),
+            format!("ab/{}", text.replace("ab", "AB")),
+        ] {
+            assert_eq!(PackKey::of_path(&wrong), None, "{wrong}");
+        }
     }
 
     #[test]
@@ -317,8 +368,7 @@ mod tests {
     #[test]
     fn lengths() {
         let name = |len| PackName {
-            writer: WriterId(1),
-            num: 1,
+            key: PackKey([1; PACK_KEY]),
             len,
         };
         assert!(check_pack(4, name(4), b"abcd").is_ok());

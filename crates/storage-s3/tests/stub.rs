@@ -10,7 +10,8 @@ mod stub_server;
 use common::{config, paused_shared, paused_store, tokio_now};
 use std::time::Duration;
 use storage::conformance as c;
-use storage::{ErrorKind, PackName, Result, SharedPacks, Space, Values, Version, WriterId};
+use std::io::{Read, Write};
+use storage::{ErrorKind, PackName, Result, SharedPacks, Space, Values, Version};
 use storage_s3::{S3Config, S3Store};
 use stub_server::{error, ok, reply, Object, Reply, Store, Stub};
 
@@ -30,8 +31,7 @@ fn fails<T>(r: Result<T>, kind: ErrorKind) {
 
 fn name(num: u64, len: u64) -> PackName {
     PackName {
-        writer: WriterId(1),
-        num,
+        key: c::test_key(num, &[]),
         len,
     }
 }
@@ -49,6 +49,80 @@ fn shared_conformance() {
     let stub = Stub::start();
     let cfg = config(&stub.url, "a", "b");
     c::shared(&|| paused_shared(&cfg), true);
+    // D-08, D-16: each PUT of a pack is create-once, at `PREFIX/pack/<h2>/<hex>`,
+    // and no pack key got two PUTs that stored.
+    let packs: Vec<_> = stub.puts().into_iter().filter(|p| p.key.contains("/pack/")).collect();
+    assert!(packs.len() > 5, "{packs:?}");
+    let mut stored = std::collections::BTreeSet::new();
+    for p in &packs {
+        assert_eq!(p.if_none_match.as_deref(), Some("*"), "{p:?}");
+        assert_eq!(p.if_match, None, "{p:?}");
+        let path = p.key.strip_prefix(&format!("{}/pack/", cfg.prefix)).unwrap();
+        assert!(storage::PackKey::of_path(path).is_some(), "{p:?}");
+        assert!(!p.stored || stored.insert(p.key.clone()), "a second PUT stored {p:?}");
+    }
+    assert!(packs.iter().any(|p| !p.stored), "the conformance writes a key twice");
+}
+
+/// Sends a PUT of `body` to `key` with `If-None-Match: *`, past the client,
+/// and gives the status line of the answer.
+fn raw_put(url: &str, bucket: &str, key: &str, body: &[u8]) -> String {
+    let addr = url.strip_prefix("http://").unwrap();
+    let mut conn = std::net::TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let head = format!(
+        "PUT /{bucket}/{key} HTTP/1.1\r\nhost: {addr}\r\nif-none-match: *\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    conn.write_all(head.as_bytes()).unwrap();
+    conn.write_all(body).unwrap();
+    let mut answer = String::new();
+    conn.read_to_string(&mut answer).unwrap();
+    answer.lines().next().unwrap_or_default().to_string()
+}
+
+/// D-08, D-16: a pack key is written once. A second PUT of the key with other
+/// bytes gets 412, and the first bytes stay. A second write through the
+/// backend gives an error, not Ok: its read-back finds no mark of its own.
+#[test]
+fn a_second_put_of_a_pack_key_is_refused() {
+    let stub = Stub::start();
+    let cfg = config(&stub.url, "a", "b");
+    let (s, _) = paused_store(cfg.clone());
+    let p = name(1, 3);
+    SharedPacks::write(&s, p, b"abc").unwrap();
+    let key = format!("{}/pack/{}", cfg.prefix, p.key.path());
+    assert!(stub.objects_have(&key), "the key is PREFIX/pack/<h2>/<hex>");
+    let status = raw_put(&stub.url, &cfg.bucket, &key, b"xyz");
+    assert!(status.contains(" 412 "), "{status}");
+    let mut b = [0; 3];
+    assert_eq!(SharedPacks::read(&s, p, 0, &mut b).unwrap(), 3);
+    assert_eq!(&b, b"abc");
+    fails(SharedPacks::write(&s, p, b"xyz"), ErrorKind::AlreadyExists);
+    assert_eq!(SharedPacks::read(&s, p, 0, &mut b).unwrap(), 3);
+    assert_eq!(&b, b"abc");
+    let stored: Vec<bool> = stub.puts().iter().filter(|q| q.key == key).map(|q| q.stored).collect();
+    assert_eq!(stored, [true, false, false]);
+}
+
+/// D-16: the answer of a pack PUT is lost after the store took it. The
+/// read-back finds the mark of this write, so the write gives Ok.
+#[test]
+fn a_lost_answer_on_a_pack_is_found_by_its_mark() {
+    let (stub, s) = setup();
+    let p = name(2, 3);
+    stub.fault("PUT ", |s, r| {
+        s.answer(r);
+        None
+    });
+    SharedPacks::write(&s, p, b"abc").unwrap();
+    assert_eq!(stub.faults_left(), 0);
+    let mut b = [0; 3];
+    assert_eq!(SharedPacks::read(&s, p, 0, &mut b).unwrap(), 3);
+    assert_eq!(&b, b"abc");
+    let puts = stub.puts();
+    assert_eq!(puts.len(), 1, "the request is sent one time: {puts:?}");
+    assert!(puts[0].stored && puts[0].if_none_match.as_deref() == Some("*"));
 }
 
 /// A pack name is sent one time, whatever the answer is.
