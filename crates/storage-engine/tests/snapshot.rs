@@ -442,3 +442,302 @@ fn two_snapshots_differ_only_in_changed_ids() {
     assert_eq!(diff, want);
     assert!(!bad.get());
 }
+
+// ---- #524, D-7: the reader of a snapshot commit (SnapFile) ----
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+use storage::mem_shared::MemShared;
+use storage::{Listed, PackName, SharedPacks, SnapName};
+use storage_engine::conformance::{TestRefs, node as node_bytes};
+use storage_engine::{Clock, ManualClock, Reader, Store, Tuning, Writer};
+
+/// The longest real time that a test waits for another thread. Only a broken
+/// reader makes a test wait so long.
+const WAIT: Duration = Duration::from_secs(30);
+
+/// The memory backend, with a count of the reads of snapshot objects and of
+/// pack tables (a read that ends at the end of a pack), and a gate: when set,
+/// the next snapshot read says so on its first channel and waits for the
+/// second one.
+struct Watched {
+    m: Arc<MemShared>,
+    snap_reads: AtomicUsize,
+    table_reads: AtomicUsize,
+    gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+}
+
+impl Watched {
+    fn new() -> Arc<Watched> {
+        Arc::new(Watched {
+            m: Arc::new(MemShared::new()),
+            snap_reads: AtomicUsize::new(0),
+            table_reads: AtomicUsize::new(0),
+            gate: Mutex::new(None),
+        })
+    }
+
+    /// The snapshot and table reads since the last call.
+    fn reads(&self) -> (usize, usize) {
+        (self.snap_reads.swap(0, Ordering::SeqCst), self.table_reads.swap(0, Ordering::SeqCst))
+    }
+}
+
+impl SharedPacks for Watched {
+    fn max_pack(&self) -> u64 {
+        self.m.max_pack()
+    }
+    fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        self.m.write(name, data)
+    }
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        if off + buf.len() as u64 >= name.len {
+            self.table_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        self.m.read(name, off, buf)
+    }
+    fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+        self.m.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.each(f)
+    }
+    fn snap_write(&self, name: SnapName, from: &std::fs::File) -> storage::Result<()> {
+        self.m.snap_write(name, from)
+    }
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.snap_reads.fetch_add(1, Ordering::SeqCst);
+        let gate = self.gate.lock().unwrap().take();
+        if let Some((entered, open)) = gate {
+            entered.send(()).unwrap();
+            // A bound, so that a broken test ends.
+            open.recv_timeout(WAIT).unwrap();
+        }
+        self.m.snap_read(name, off, buf)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[SnapName]) -> storage::Result<()> {
+        self.m.snap_remove(names)
+    }
+}
+
+/// A store on `packs` and the values of its memory backend, on a manual clock.
+fn mem_store(packs: &Arc<Watched>, scratch: &std::path::Path, t: Tuning) -> Store {
+    let p: Arc<dyn SharedPacks> = packs.clone();
+    let mut s = Store::new(p, packs.m.clone(), scratch.to_path_buf());
+    let c: Arc<dyn Clock> = ManualClock::new();
+    s.clock = c;
+    s.t = t;
+    s
+}
+
+/// The objects (id and bytes), the nodes from the leaves up, and the root.
+type Tree = (Vec<(ObjectId, Vec<u8>)>, Vec<ObjectId>, ObjectId);
+
+/// A tag `t` with a snapshot object over `n` objects, under nodes of at
+/// most `fan` ids.
+fn tag_tree(s: &Store, n: u64, fan: usize, size: impl Fn(u64) -> usize) -> Tree {
+    let mut rng = Rng(0x5eed_0524);
+    let w = Writer::open(s).unwrap();
+    let objects: Vec<(ObjectId, Vec<u8>)> = (0..n)
+        .map(|i| {
+            let b = rng.bytes(size(i));
+            (w.put(&b).unwrap(), b)
+        })
+        .collect();
+    let mut level: Vec<ObjectId> = objects.iter().map(|(id, _)| *id).collect();
+    let (mut kind, mut nodes) = (0u8, Vec::new());
+    let root = loop {
+        let next: Vec<ObjectId> = level
+            .chunks(fan)
+            .map(|c| {
+                let refs: Vec<(ObjectId, u8)> = c.iter().map(|id| (*id, kind)).collect();
+                w.put_node(&node_bytes(c), &refs).unwrap()
+            })
+            .collect();
+        kind += 1;
+        nodes.extend(&next);
+        if next.len() == 1 {
+            break next[0];
+        }
+        level = next;
+    };
+    let tag = w.publish_with_snapshot("t", root, kind, b"", &TestRefs).unwrap();
+    w.close().unwrap();
+    assert!(tag.snap.is_some(), "the tag has a snapshot object");
+    (objects, nodes, root)
+}
+
+/// The tuning of the tests below: snapshot pages of 4 KiB (one node of 100
+/// ids each), a ranged read of the object.
+fn ranged_tuning() -> Tuning {
+    Tuning {
+        snapshot: SnapshotCfg { page_bytes: 4096, ..SnapshotCfg::default() },
+        snapshot_whole_max: 0,
+        ..Tuning::default()
+    }
+}
+
+/// #524: a lookup that waits for a page read of the backend does not stop a
+/// lookup of a kept page in another thread of the same reader.
+#[test]
+fn a_slow_page_read_does_not_block_other_reads() {
+    let scratch = tempfile::tempdir().unwrap();
+    let packs = Watched::new();
+    let s = mem_store(&packs, scratch.path(), ranged_tuning());
+    let (_, nodes, _) = tag_tree(&s, 1600, 100, |i| 50 + (i % 50) as usize);
+    let (a, b) = (nodes[0], nodes[1]);
+    let want_b = Reader::open_tag(&s, "t", false).unwrap().get(&b).unwrap();
+    // A new reader: the first lookup opens the object and keeps the page of
+    // `a`. Each node fills a page of its own, so the page of `b` is not kept.
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    let want_a = r.get(&a).unwrap();
+
+    let (entered_tx, entered) = mpsc::channel();
+    let (open, open_rx) = mpsc::channel();
+    *packs.gate.lock().unwrap() = Some((entered_tx, open_rx));
+    let (done_tx, done) = mpsc::channel();
+    let (slow, other) = std::thread::scope(|sc| {
+        let slow = sc.spawn(|| r.get(&b));
+        // The read of the page of `b` waits at the gate now.
+        entered.recv_timeout(WAIT).expect("the page read of b reached the backend");
+        let r = &r;
+        sc.spawn(move || done_tx.send(r.get(&a)).unwrap());
+        let other = done.recv_timeout(WAIT);
+        open.send(()).unwrap();
+        (slow.join().unwrap(), other)
+    });
+    let other = other.expect("a lookup of a kept page returns while a page read waits");
+    assert_eq!(other.unwrap(), want_a, "the kept page gives the right bytes");
+    assert_eq!(slow.unwrap(), want_b, "the slow read gives the right bytes");
+}
+
+/// D-7, #524: an object above `Tuning::snapshot_whole_max` opens with one
+/// ranged read (tail and roots) and then reads only the pages that a lookup
+/// needs; a kept page is not read again, and the cache holds at most its
+/// byte limit. At or below the limit, the open and all lookups are one read.
+#[test]
+fn a_big_object_reads_pages_on_demand() {
+    let scratch = tempfile::tempdir().unwrap();
+    let packs = Watched::new();
+    let s = mem_store(&packs, scratch.path(), ranged_tuning());
+    let (objects, nodes, root) = tag_tree(&s, 1600, 100, |i| 50 + (i % 50) as usize);
+    let len = s.tag("t").unwrap().snap.unwrap().len;
+    assert!(len > 64 << 10, "the object is longer than the first read: {len}");
+    packs.reads();
+
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    assert_eq!(packs.reads(), (0, 0), "the open of a reader reads nothing of the object");
+    r.get(&nodes[0]).unwrap();
+    assert_eq!(packs.reads(), (2, 0), "the first lookup: one read at the open, one page");
+    r.get(&nodes[0]).unwrap();
+    assert_eq!(packs.reads(), (0, 0), "a kept page is not read again");
+    r.get(&nodes[1]).unwrap();
+    assert_eq!(packs.reads(), (1, 0), "another node: its page only");
+    let (id, want) = &objects[7];
+    assert_eq!(r.len_of(id).unwrap(), Some(want.len() as u32));
+    assert_eq!(packs.reads(), (2, 0), "a place: its location page and its dictionary page, no pack table");
+    assert!(r.get(id).unwrap() == *want, "an object reads back");
+    let (snap, tables) = packs.reads();
+    assert!(snap <= 1 && tables == 0, "a read of the object: at most the node page that can hold its id ({snap}), no table ({tables})");
+    r.get(id).unwrap();
+    assert_eq!(packs.reads(), (0, 0), "the pages are kept");
+
+    // At or below the limit: one read of the whole object, then none.
+    let mut t = ranged_tuning();
+    t.snapshot_whole_max = len;
+    let s = mem_store(&packs, scratch.path(), t);
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    assert_eq!(r.get(&root).unwrap().len() % 33, 0);
+    for (id, want) in &objects {
+        assert!(r.get(id).unwrap() == *want, "an object reads back from the local copy");
+    }
+    for id in &nodes {
+        r.get(id).unwrap();
+    }
+    assert_eq!(packs.reads().0, 1, "one read of the whole object for the open and all lookups");
+
+    // The cache never holds more than its limit.
+    let cfg = SnapshotCfg { page_bytes: 4096, ..SnapshotCfg::default() };
+    let all: Vec<Node> = (0..3000).map(node).collect();
+    let mut rng = Rng(0x5eed_0005);
+    let dir = tempfile::tempdir().unwrap();
+    let spool = build(dir.path(), &Blake3_256, cfg, &all, &[], &mut rng);
+    let bytes = std::fs::read(spool.path()).unwrap();
+    let (reads, bad) = (Cell::new(0), Cell::new(false));
+    let limit = 5 * 4096;
+    let r = ranged(&bytes, &reads, &bad, 4096).unwrap().with_cache(limit);
+    for (id, kind, data) in &all {
+        assert_eq!(r.node(id).unwrap(), Some((*kind, data.clone())));
+        assert!(r.cache_bytes() <= limit, "the cache holds {} bytes, limit {limit}", r.cache_bytes());
+    }
+    assert!(r.cache_bytes() > 0);
+    let before = reads.get();
+    let (id, kind, data) = all.last().unwrap();
+    assert_eq!(r.node(id).unwrap(), Some((*kind, data.clone())));
+    assert_eq!(reads.get(), before, "the last page is kept");
+    assert!(!bad.get());
+}
+
+/// D-7: roots of more than the 64 KiB of the first read of `open` (here
+/// 1,300 pages of 4 KiB) are in the first read of a reader of a commit, so
+/// the open is still one read.
+#[test]
+fn long_roots_are_in_the_first_read() {
+    let scratch = tempfile::tempdir().unwrap();
+    let packs = Watched::new();
+    let s = mem_store(&packs, scratch.path(), ranged_tuning());
+    let (_, nodes, _) = tag_tree(&s, 60_000, 100, |i| 20 + (i % 20) as usize);
+    let name = s.tag("t").unwrap().snap.unwrap();
+    let mut bytes = vec![0; name.len as usize];
+    assert_eq!(packs.m.snap_read(name, 0, &mut bytes).unwrap(), bytes.len());
+    let reads = Cell::new(0);
+    let roots = reader(&bytes, &reads, &Blake3_256).unwrap().root_bytes();
+    assert!(roots > 64 << 10, "the roots are longer than 64 KiB: {roots} bytes of {}", bytes.len());
+    packs.reads();
+
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    r.get(&nodes[0]).unwrap();
+    assert_eq!(packs.reads(), (2, 0), "the first lookup: one read at the open, one page");
+}
+
+/// D-8, 49-06: the pack of a place comes from the dictionary page of its
+/// index, also when the dictionary has many more pages than the cache holds.
+#[test]
+fn place_finds_the_pack_from_the_dictionary() {
+    let scratch = tempfile::tempdir().unwrap();
+    let packs = Watched::new();
+    // Each object of 64 bytes or more is a pack of its own; pages of 512
+    // bytes hold 12 dictionary entries (125 pages); the cache holds 4 pages.
+    let t = Tuning {
+        small_object_max: 32,
+        large_object_min: 64,
+        snapshot: SnapshotCfg { page_bytes: 512, ..SnapshotCfg::default() },
+        snapshot_whole_max: 0,
+        snapshot_cache: 2048,
+        ..Tuning::default()
+    };
+    let s = mem_store(&packs, scratch.path(), t);
+    let (objects, _, _) = tag_tree(&s, 1500, 12, |i| 100 + (i % 200) as usize);
+    let commit = s.tag("t").unwrap();
+    assert!(commit.packs.len() >= 1500, "{} packs", commit.packs.len());
+    // Above the first read of an open, so pages are read on demand.
+    let len = commit.snap.unwrap().len;
+    assert!(len > 64 << 10, "{len} bytes");
+    packs.reads();
+
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    for (id, want) in objects.iter().rev() {
+        assert_eq!(r.len_of(id).unwrap(), Some(want.len() as u32), "the raw length from the table");
+        assert!(r.get(id).unwrap() == *want, "the object reads back from its pack");
+    }
+    let ids: Vec<ObjectId> = objects.iter().map(|(id, _)| *id).collect();
+    let want: Vec<Vec<u8>> = objects.iter().map(|(_, b)| b.clone()).collect();
+    assert!(r.get_many(&ids).unwrap() == want, "a batch reads back");
+    let (snap, tables) = packs.reads();
+    assert_eq!(tables, 0, "no pack table is read");
+    assert!(snap > 125, "the 125 dictionary pages are read again when the cache is full: {snap} reads");
+}

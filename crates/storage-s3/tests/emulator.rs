@@ -289,3 +289,108 @@ fn a_parked_writer_loses_nothing() {
     let r = Reader::open_tag(&s, "t", false).unwrap();
     assert_eq!(r.get(&r.commit().root).unwrap(), blob(3));
 }
+
+/// The S3 backend, with a count of each call that sends a GET of a snapshot
+/// object (`snap_read`, `snap_copy`) and of each read of a pack table (a read
+/// that ends at the end of the pack). The client has no request counters, so
+/// the test counts the calls of the backend: on a server that answers each
+/// request, one call is one GET (`snap_copy` is one GET of the whole object).
+struct Counted {
+    s: std::sync::Arc<dyn SharedPacks>,
+    snap_gets: std::sync::atomic::AtomicUsize,
+    table_gets: std::sync::atomic::AtomicUsize,
+    data_gets: std::sync::atomic::AtomicUsize,
+}
+
+impl Counted {
+    fn add(n: &std::sync::atomic::AtomicUsize) {
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn take(n: &std::sync::atomic::AtomicUsize) -> usize {
+        n.swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl SharedPacks for Counted {
+    fn max_pack(&self) -> u64 {
+        self.s.max_pack()
+    }
+    fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        self.s.write(name, data)
+    }
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        match off + buf.len() as u64 >= name.len {
+            true => Self::add(&self.table_gets),
+            false => Self::add(&self.data_gets),
+        }
+        self.s.read(name, off, buf)
+    }
+    fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+        self.s.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.s.each(f)
+    }
+    fn snap_write(&self, name: SnapName, from: &std::fs::File) -> storage::Result<()> {
+        self.s.snap_write(name, from)
+    }
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        Self::add(&self.snap_gets);
+        self.s.snap_read(name, off, buf)
+    }
+    fn snap_copy(&self, name: SnapName, to: &mut dyn FnMut(u64, &[u8]) -> storage::Result<()>) -> storage::Result<()> {
+        Self::add(&self.snap_gets);
+        self.s.snap_copy(name, to)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.s.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[SnapName]) -> storage::Result<()> {
+        self.s.snap_remove(names)
+    }
+}
+
+/// OBJ-05, D-7 (49-OWNER-DECISIONS) on a real server: a tag with a snapshot
+/// object of more than 64 KiB and less than `Tuning::snapshot_whole_max`. The
+/// open of a reader of the tag and the reads of its root node and of every
+/// object make one GET of the snapshot object and no GET of a pack table.
+/// The test prints the counts of the calls of the backend (see `Counted`).
+#[test]
+#[ignore = "needs an S3 server"]
+fn fixed_commit_one_get() {
+    let c = server();
+    let (p, v) = shared(&c);
+    let counted = std::sync::Arc::new(Counted {
+        s: p,
+        snap_gets: Default::default(),
+        table_gets: Default::default(),
+        data_gets: Default::default(),
+    });
+    let scratch = tempfile::tempdir().unwrap();
+    let packs: std::sync::Arc<dyn SharedPacks> = counted.clone();
+    let s = Store::new(packs, v, scratch.path().to_path_buf());
+    let files: Vec<Vec<u8>> = (0..2000u64).map(|i| storage_engine::conformance::Rng::new(i).bytes(100 + (i as usize * 37) % 2900)).collect();
+    let w = Writer::open(&s).unwrap();
+    let ids: Vec<ObjectId> = files.iter().map(|f| w.put(f).unwrap()).collect();
+    let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
+    let root = w.put_node(&node(&ids), &refs).unwrap();
+    let tag = w.publish_with_snapshot("t", root, 1, b"", &TestRefs).unwrap();
+    w.close().unwrap();
+    let len = tag.snap.expect("a snapshot object").len;
+    assert!(len > 64 << 10 && len <= Tuning::default().snapshot_whole_max, "{len} bytes");
+    for n in [&counted.snap_gets, &counted.table_gets, &counted.data_gets] {
+        Counted::take(n);
+    }
+
+    let r = Reader::open_tag(&s, "t", true).unwrap();
+    assert_eq!(r.get(&root).unwrap(), node(&ids), "the root reads back");
+    for (chunk, want) in ids.chunks(500).zip(files.chunks(500)) {
+        assert!(r.get_many(chunk).unwrap() == want, "the files read back");
+    }
+    let (snap, table, data) = (Counted::take(&counted.snap_gets), Counted::take(&counted.table_gets), Counted::take(&counted.data_gets));
+    println!("FIXED-COMMIT object {len} bytes: snap_get={snap} pack_table_get={table} pack_data_get={data}");
+    assert_eq!(snap, 1, "one GET of the snapshot object");
+    assert_eq!(table, 0, "no GET of a pack table");
+    r.close().unwrap();
+}

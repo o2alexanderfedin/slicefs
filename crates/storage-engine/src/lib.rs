@@ -24,6 +24,7 @@ mod reader;
 mod record;
 pub mod snapshot;
 pub mod snap_make;
+mod snap_file;
 mod store;
 mod writer;
 

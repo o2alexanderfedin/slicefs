@@ -109,6 +109,9 @@ pub struct Listed {
     pub sure: bool,
 }
 
+/// The bytes of one read of the default [`SharedPacks::snap_copy`].
+pub const SNAP_COPY_BUF: u64 = 1 << 20;
+
 /// The most bytes of a snapshot object: the limit of one S3 object (5 TiB).
 pub const MAX_SNAP: u64 = 5 << 40;
 
@@ -172,6 +175,27 @@ pub trait SharedPacks: Send + Sync {
     /// Fills the buffer from `off`, or gives fewer bytes at the end. NotFound
     /// is certain.
     fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> Result<usize>;
+    /// Gives all `name.len` bytes of a snapshot object to `to`, in pieces,
+    /// each with its offset. The RAM of the call does not grow with the
+    /// object. A backend sends one request when it can (S3: one GET). After a
+    /// failed try it can start again at offset 0, so `to` writes each piece
+    /// at its offset. An object that is shorter than `name.len` gives
+    /// `Corrupt`; NotFound is certain. The default reads ranges of
+    /// [`SNAP_COPY_BUF`] bytes with [`SharedPacks::snap_read`], so a wrapper
+    /// that passes `snap_read` on sees each read.
+    fn snap_copy(&self, name: SnapName, to: &mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
+        let mut buf = vec![0; name.len.min(SNAP_COPY_BUF) as usize];
+        let mut off = 0;
+        while off < name.len {
+            let n = (name.len - off).min(buf.len() as u64) as usize;
+            if self.snap_read(name, off, &mut buf[..n])? != n {
+                return Err(StoreError::new(ErrorKind::Corrupt, "snap_copy"));
+            }
+            to(off, &buf[..n])?;
+            off += n as u64;
+        }
+        Ok(())
+    }
     /// Gives all snapshot objects, with one page in memory at a time. Names of
     /// another form are skipped. An object that comes or goes during the call
     /// can be in it or not.
