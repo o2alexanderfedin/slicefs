@@ -35,6 +35,18 @@ use slicefs_traits::metadata::{InodeId, InodeMeta, MetaError, MetadataStore};
 use super::canon::{header_bytes, padding, EntryKind, TarEntry, TarError, END_BLOCKS};
 use crate::spill_map::SpillMap;
 
+/// The major and minor numbers of the stored device number `rdev` (Q-49-2).
+///
+/// The store keeps `rdev` in the form of the Linux kernel `new_encode_dev`
+/// (the form that FUSE gives; a seed on macOS stores `major()` and `minor()`
+/// of the host value in this form): bits 8 to 19 hold the 12-bit major
+/// number; bits 0 to 7 and 20 to 31 hold the 20-bit minor number (its low 8
+/// bits and its high 12 bits). This is `new_decode_dev`.
+pub fn rdev_numbers(rdev: u32) -> (u32, u32) {
+    let _ = rdev;
+    (0, 0)
+}
+
 /// The root directory of a stored tree.
 const ROOT: InodeId = 1;
 
@@ -443,6 +455,37 @@ impl Walk<'_> {
             Ok(m) => Ok(m.first().copied()),
             Err(MetaError::NotFound(_)) => Ok(None),
             Err(e) => Err(e.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rdev_numbers;
+
+    /// `new_encode_dev` of the Linux kernel, the other way.
+    fn encode(major: u32, minor: u32) -> u32 {
+        (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
+    }
+
+    /// The numbers at the edges of each field of the stored form.
+    #[test]
+    fn rdev_numbers_at_the_field_edges() {
+        let cases = [
+            (0x0000_0000, (0, 0)),
+            (0x0000_00ff, (0, 0xff)),
+            (0x0000_0100, (1, 0)),
+            (0x0000_0103, (1, 3)),
+            (0x0000_0800, (8, 0)),
+            (0x000f_ff00, (0xfff, 0)),
+            (0x0010_0000, (0, 0x100)),
+            (0xfff0_0000, (0, 0xf_ff00)),
+            (0xfff0_00ff, (0, 0xf_ffff)),
+            (0xffff_ffff, (0xfff, 0xf_ffff)),
+        ];
+        for (rdev, want) in cases {
+            assert_eq!(rdev_numbers(rdev), want, "rdev {rdev:#x}");
+            assert_eq!(encode(want.0, want.1), rdev, "encode {want:?}");
         }
     }
 }

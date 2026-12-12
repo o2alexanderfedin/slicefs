@@ -493,3 +493,67 @@ fn raw_names_are_bytes() {
     assert_eq!(std::fs::read(out.join(OsStr::from_bytes(b"r\xff.bin"))).unwrap(), b"raw");
     assert_eq!(std::fs::read_link(out.join(OsStr::from_bytes(b"l\xfe"))).unwrap().as_os_str().as_bytes(), b"t\xfd");
 }
+
+const S_IFCHR: u32 = 0o020_000;
+const S_IFBLK: u32 = 0o060_000;
+
+/// The stored form of a device number (Linux `new_encode_dev`, Q-49-2).
+fn encode_dev(major: u32, minor: u32) -> u32 {
+    (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
+}
+
+#[test]
+fn devices_follow_the_rdev_rule() {
+    use slicefs::tar::canon::{header_bytes, EntryKind, TarEntry};
+    let t = Tree::new();
+    // Owner 0 and mtime T, as the device entries of links.tar.
+    let device = |name: &[u8], mode: u32, major: u32, minor: u32| {
+        let mut m = InodeMeta::new_file(0, 0, 0, mode);
+        m.mtime_sec = T;
+        m.rdev = encode_dev(major, minor);
+        let ino = t.meta.create_inode(&m).unwrap();
+        t.meta.link_name(1, name, ino).unwrap();
+    };
+    // The largest major number, and the largest minor number of the
+    // stored form (20 bits).
+    device(b"dev-big", S_IFBLK | 0o660, 0xfff, 0);
+    device(b"dev-block", S_IFBLK | 0o660, 8, 0xf_ffff);
+    device(b"dev-char", S_IFCHR | 0o666, 1, 3);
+    let t = t.stored();
+    let (bytes, stats) = t.tar();
+    assert_eq!(stats.devices, 3, "{stats:?}");
+
+    let seen: Vec<(Vec<u8>, u8, u32, u32)> =
+        read_entries(&bytes).into_iter().map(|e| (e.path, e.typeflag, e.devmajor, e.devminor)).collect();
+    assert_eq!(
+        seen,
+        vec![
+            (b"dev-big".to_vec(), b'4', 0xfff, 0),
+            (b"dev-block".to_vec(), b'4', 8, 0xf_ffff),
+            (b"dev-char".to_vec(), b'3', 1, 3),
+        ]
+    );
+    // dev-char: the same bytes as the char device header of links.tar (at
+    // 1,536: after the file "a" and its data block, and dev-block).
+    let golden = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tar-v1/links.tar")).unwrap();
+    let fixture = &golden[1536..2048];
+    assert_eq!(&fixture[..9], b"dev-char");
+    assert!(&bytes[1024..1536] == fixture, "the dev-char header of links.tar");
+    // The block device of links.tar has a minor number of 21 bits, which no
+    // stored rdev gives; the block headers equal the writer's for the same
+    // numbers.
+    let block = |path: &[u8], major, minor| {
+        header_bytes(&TarEntry { path: path.to_vec(), kind: EntryKind::Block { major, minor }, mode: 0o60660, uid: 0, gid: 0, mtime: T }).unwrap()
+    };
+    assert!(bytes[..512] == block(b"dev-big", 0xfff, 0)[..]);
+    assert!(bytes[512..1024] == block(b"dev-block", 8, 0xf_ffff)[..]);
+
+    let tmp = TempDir::new().unwrap();
+    let ar = archive(tmp.path(), "dev.tar", &bytes);
+    let listing = system_tar(&["-tvf".as_ref(), ar.as_os_str()], tmp.path());
+    let lines: Vec<&str> = listing.lines().collect();
+    assert_eq!(lines.len(), 3, "{listing}");
+    assert!(lines[0].starts_with('b') && lines[0].contains("4095,0"), "{listing}");
+    assert!(lines[1].starts_with('b') && lines[1].contains("8,1048575"), "{listing}");
+    assert!(lines[2].starts_with('c') && lines[2].contains("1,3"), "{listing}");
+}
