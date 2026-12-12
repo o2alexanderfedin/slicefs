@@ -271,6 +271,18 @@ pub struct Tuning {
     /// of each external sort of the build and of the walk of the tree. The
     /// RAM of a build does not grow with the tree; these sizes set it.
     pub snapshot: crate::snapshot::SnapshotCfg,
+    /// The advisory dedup map of a lean writer (a writer that reads no pack
+    /// table at its open; see [`crate::DedupMap`]): the number of snapshot
+    /// objects that it reads, the first of the list that its caller gives
+    /// (newest first). More snapshots give more hits, but each hit keeps an
+    /// old pack for one more commit.
+    pub dedup_snapshots: usize,
+    /// The most bytes of RAM of that map. An entry costs
+    /// [`crate::dedup::ENTRY_BYTES`] bytes, a pack of an entry
+    /// [`crate::dedup::PACK_BYTES`] bytes. The map never grows past this
+    /// value: an entry that does not fit is dropped, and a dropped entry only
+    /// stores a duplicate.
+    pub dedup_map_bytes: usize,
 }
 
 impl Default for Tuning {
@@ -295,6 +307,8 @@ impl Default for Tuning {
             slot_wait: Duration::from_secs(10),
             zstd_level: 1,
             snapshot: crate::snapshot::SnapshotCfg::default(),
+            dedup_snapshots: 2,
+            dedup_map_bytes: 16 << 20,
         }
     }
 }
