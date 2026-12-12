@@ -251,6 +251,8 @@ fn a_branch_commit_has_no_snapshot_object() {
 struct Flip {
     m: Arc<MemShared>,
     at: u64,
+    /// Changes the byte in this many reads (that hold it), then no more.
+    times: AtomicUsize,
 }
 
 impl SharedPacks for Flip {
@@ -274,7 +276,7 @@ impl SharedPacks for Flip {
     }
     fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
         let n = self.m.snap_read(name, off, buf)?;
-        if (off..off + n as u64).contains(&self.at) {
+        if (off..off + n as u64).contains(&self.at) && self.times.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |t| t.checked_sub(1)).is_ok() {
             buf[(self.at - off) as usize] ^= 0x5a;
         }
         Ok(n)
@@ -288,7 +290,8 @@ impl SharedPacks for Flip {
 }
 
 /// T-48-17: a changed byte in a node page of the stored object makes the read
-/// of a node of that page `Corrupt`, never other bytes. (A node whose bytes
+/// of a node of that page `Corrupt`, never other bytes; one wrong read alone
+/// is no damage. (A node whose bytes
 /// do not match its id in a well-made object: the unit test
 /// `snap_make::tests::a_bad_node_in_the_object_is_damaged`.)
 #[test]
@@ -305,14 +308,17 @@ fn a_bad_node_in_the_object_is_damaged() {
     w.close().unwrap();
 
     // The first node page starts after the head of 64 bytes.
-    let bad = store(Arc::new(Flip { m: m.clone(), at: 64 + 40 }), &m, &clock);
+    let bad = store(Arc::new(Flip { m: m.clone(), at: 64 + 40, times: AtomicUsize::new(usize::MAX) }), &m, &clock);
     let r = Reader::open_tag(&bad, "t", false).unwrap();
     match r.get(&root) {
         Err(storage_engine::Error::Corrupt(_)) => {}
         other => panic!("a changed node page gives Corrupt, not {:?}", other.map(|b| b.len())),
     }
-    let r = Reader::open_tag(&s, "t", false).unwrap();
-    assert!(r.get(&root).is_ok(), "the stored object is whole");
+    // One wrong read is no damage: the reader reads the object again.
+    let once = store(Arc::new(Flip { m: m.clone(), at: 64 + 40, times: AtomicUsize::new(1) }), &m, &clock);
+    let r = Reader::open_tag(&once, "t", false).unwrap();
+    let good = Reader::open_tag(&s, "t", false).unwrap().get(&root).unwrap();
+    assert_eq!(r.get(&root).unwrap(), good, "one wrong read gives the right bytes");
 }
 
 /// D-01, D-10: a pack of the location table that the collector moved is found

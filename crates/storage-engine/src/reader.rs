@@ -91,9 +91,21 @@ impl Snap {
         Snap { store: store.clone(), name, object: Mutex::new(None), packs: packs.to_vec() }
     }
 
-    /// Calls `f` with the open object; opens it at the first call.
-    fn with<T>(&self, f: impl FnOnce(&SnapshotReader<SnapRead>) -> Result<T>) -> Result<T> {
+    /// Calls `f` with the open object; opens it at the first call. One wrong
+    /// read is no damage, as for a pack: after Corrupt the object is opened
+    /// again (with no kept pages) and `f` is called one more time.
+    fn with<T>(&self, f: impl Fn(&SnapshotReader<SnapRead>) -> Result<T>) -> Result<T> {
         let mut object = lock(&self.object);
+        match self.call(&mut object, &f) {
+            Err(Error::Corrupt(_)) => {
+                *object = None;
+                self.call(&mut object, &f)
+            }
+            r => r,
+        }
+    }
+
+    fn call<T>(&self, object: &mut Option<SnapshotReader<SnapRead>>, f: &impl Fn(&SnapshotReader<SnapRead>) -> Result<T>) -> Result<T> {
         if object.is_none() {
             let pages = SnapPages {
                 packs: Arc::clone(&self.store.packs),
