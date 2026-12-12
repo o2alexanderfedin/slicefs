@@ -76,6 +76,31 @@ fn get_many_keeps_the_order_and_mixes_open_and_sealed() {
     assert!(w.get_many(&[]).unwrap().is_empty());
 }
 
+/// A get finds each object of an open pack with many objects by its id
+/// (#514: the open pack keeps the place of each id), also an id asked twice.
+#[test]
+fn get_many_finds_each_object_of_a_large_open_pack() {
+    let m = Arc::new(MemShared::new());
+    let w = branch(&mem_store(&m), "b");
+    let data: Vec<Vec<u8>> = (0..2000).map(|n| noise(n, 64 + (n % 7) as usize)).collect();
+    let ids: Vec<ObjectId> = data.iter().map(|d| w.put(d).unwrap()).collect();
+    // Each object again: a hit, so no second entry.
+    for d in &data {
+        w.put(d).unwrap();
+    }
+    let mut ask: Vec<usize> = (0..data.len()).rev().step_by(3).collect();
+    ask.push(1999);
+    ask.push(0);
+    ask.push(0);
+    let asked: Vec<ObjectId> = ask.iter().map(|i| ids[*i]).collect();
+    let got = w.get_many(&asked).unwrap();
+    assert_eq!(got.len(), ask.len());
+    for (g, i) in got.iter().zip(&ask) {
+        assert_eq!(g, &data[*i], "object {i}");
+    }
+    assert!(matches!(w.get(&unknown()), Err(Error::Missing(_))));
+}
+
 #[test]
 fn contains_sees_open_sealed_and_hit_objects() {
     let m = Arc::new(MemShared::new());
