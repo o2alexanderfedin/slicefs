@@ -430,7 +430,7 @@ enum WriteMode {
 /// - `cas_committed` set to `true` after fsync/flush commits to CAS.
 /// - `cas_committed` set to `false` when new writes arrive (dirty again).
 /// - `last_committed_root` tracks the most recently committed ObjectKey
-///   for refcount decrement-on-overwrite.
+///   (the root that the manifest names).
 struct OpenFileState {
     ino: u64,
     /// Write mode — Streaming (sequential, O(log N)) or Overlay (non-sequential).
@@ -440,8 +440,8 @@ struct OpenFileState {
     /// True if the manifest was committed to CAS by a prior flush/fsync and the
     /// state has not been dirtied by subsequent writes.
     cas_committed: bool,
-    /// The most recently committed ObjectKey root. Used to decrement refcount
-    /// when a new root is committed (fsync or release), preventing refcount leaks.
+    /// The most recently committed ObjectKey root: the root that the
+    /// manifest names. An install is skipped when the new root is this one.
     last_committed_root: Option<ObjectKey>,
     /// Size set by setattr while streaming (macOS cp extends the file before
     /// writing it). Bytes between the stream end and this size are zeros;
@@ -1338,10 +1338,6 @@ pub struct SliceFsFilesystem {
     /// and before its record is appended, with its stripes held (for
     /// tests: a parked mkdir or create).
     mkdir_hook: sync::Mutex<Option<RebaseHook>>,
-    /// Run in each release of the content of a reclaimed inode, before its
-    /// manifest node is read, with no stripe held (for tests: a parked
-    /// unlink).
-    reclaim_hook: sync::Mutex<Option<RebaseHook>>,
     /// Run at each `Pause` point (for tests: a request parked at a known
     /// step of a race).
     pause_hook: sync::Mutex<Option<PauseHook>>,
@@ -1473,7 +1469,6 @@ impl SliceFsFilesystem {
             read_hook: sync::Mutex::new(Rank::Short, None),
             push_hook: sync::Mutex::new(Rank::Short, None),
             mkdir_hook: sync::Mutex::new(Rank::Short, None),
-            reclaim_hook: sync::Mutex::new(Rank::Short, None),
             pause_hook: sync::Mutex::new(Rank::Short, None),
             drop_steps: AtomicUsize::new(0),
             drop_every: AtomicUsize::new(0),
@@ -1621,12 +1616,6 @@ impl SliceFsFilesystem {
     /// held (`None`: no hook).
     pub fn test_set_mkdir_hook(&self, hook: Option<RebaseHook>) {
         *self.mkdir_hook.lock() = hook;
-    }
-
-    /// Test hook: run `hook` in each release of the content of a reclaimed
-    /// inode, before its manifest node is read (`None`: no hook).
-    pub fn test_set_reclaim_hook(&self, hook: Option<RebaseHook>) {
-        *self.reclaim_hook.lock() = hook;
     }
 
     /// Test hook: run `hook` at each `Pause` point, with the locks that the
@@ -2596,35 +2585,30 @@ impl SliceFsFilesystem {
 
     /// One handle of `ino` is gone. If it was the last one of an orphaned
     /// inode, reclaim the inode. Locks `stripe(ino)`, so the last-close and
-    /// the last-unlink decisions of one inode cannot interleave; the content
-    /// is released after the stripe (IN-01).
+    /// the last-unlink decisions of one inode cannot interleave.
     fn uncount(&self, ino: u64) {
-        let freed = {
-            let _ns = self.ns.lock(&[ino]);
-            let reclaim = {
-                let mut t = self.handles.lock();
-                let n = t.open_count.get_mut(&ino).expect("an open handle is counted");
-                *n -= 1;
-                *n == 0 && {
-                    t.open_count.remove(&ino);
-                    t.orphans.remove(&ino)
-                }
-            };
-            // The store work runs after the table lock is released.
-            if reclaim { self.reclaim_inode(ino) } else { None }
+        let _ns = self.ns.lock(&[ino]);
+        let reclaim = {
+            let mut t = self.handles.lock();
+            let n = t.open_count.get_mut(&ino).expect("an open handle is counted");
+            *n -= 1;
+            *n == 0 && {
+                t.open_count.remove(&ino);
+                t.orphans.remove(&ino)
+            }
         };
-        self.release_content(freed);
+        // The store work runs after the table lock is released.
+        if reclaim {
+            self.reclaim_inode(ino);
+        }
     }
 
     /// Delete a non-directory inode that has no links left, in memory only
     /// (IN-01), so its caller can hold its stripes. A cell left with no
     /// write handle by a failed last release (WR-04) goes too: its bytes
-    /// belong to a deleted inode. Returns the manifest digest of the inode:
-    /// the caller passes it to `release_content` after its stripes are
-    /// released, inside the same shared commit gate (no commit cut and no
-    /// GC start fall between; a replay of the request's record reclaims
-    /// the inode from the old root again).
-    fn reclaim_inode(&self, ino: u64) -> Option<ObjectKey> {
+    /// belong to a deleted inode. Its content is garbage for the GC once no
+    /// root reaches it.
+    fn reclaim_inode(&self, ino: u64) {
         if let Some(cell) = self.cells.get(ino).filter(|c| !c.transient) {
             let mut g = self.lock_cell(&cell);
             if !g.retired && g.write_handles == 0 {
@@ -2632,41 +2616,17 @@ impl SliceFsFilesystem {
                 self.cells.remove(&cell);
             }
         }
-        let digest = self.meta.manifest_digest(ino);
         self.readers.lock().remove(&ino);
         match self.meta.delete_inode(ino) {
-            Ok(()) | Err(MetaError::NotFound(_)) => digest,
-            Err(e) => {
-                eprintln!("[{}][FUSE] reclaim of inode {ino}: {e}", ts());
-                // The error came after the delete (leftover entries only):
-                // the content is released. Else the inode keeps it.
-                matches!(self.meta.get_inode(ino), Err(MetaError::NotFound(_))).then_some(digest).flatten()
-            }
-        }
-    }
-
-    /// Release the content of a reclaimed inode (see `reclaim_inode`): read
-    /// the manifest node `digest` and drop one reference of each entry.
-    /// With no stripe held: the node read can take a while (IN-01). The
-    /// decrements commute with the refcount changes of other requests.
-    fn release_content(&self, digest: Option<ObjectKey>) {
-        let Some(digest) = digest else { return };
-        let hook = self.reclaim_hook.lock().clone();
-        if let Some(hook) = hook {
-            hook();
-        }
-        if let Ok(manifest) = self.meta.manifest_entries(&digest) {
-            for key in &manifest {
-                self.meta.decrement_refcount(key);
-            }
+            Ok(()) | Err(MetaError::NotFound(_)) => {}
+            Err(e) => eprintln!("[{}][FUSE] reclaim of inode {ino}: {e}", ts()),
         }
     }
 
     /// The last link of a non-directory inode was removed: reclaim it now, or
     /// keep it as an orphan (nlink 0) while handles are still open. The
-    /// caller holds `stripe(ino)` (open and last close take it too), and
-    /// passes the result to `release_content` after its stripes (IN-01).
-    fn drop_last_link(&self, inode: InodeMeta) -> Result<Option<ObjectKey>, i32> {
+    /// caller holds `stripe(ino)` (open and last close take it too).
+    fn drop_last_link(&self, inode: InodeMeta) -> Result<(), i32> {
         let ino = inode.ino;
         if self.handles.lock().open_count.contains_key(&ino) {
             self.meta.modify_inode(ino, |m| m.nlinks = 0).map_err(|e| meta_error_to_errno(&e))?;
@@ -2674,10 +2634,11 @@ impl SliceFsFilesystem {
             let mut t = self.handles.lock();
             if t.open_count.contains_key(&ino) {
                 t.orphans.insert(ino);
-                return Ok(None);
+                return Ok(());
             }
         }
-        Ok(self.reclaim_inode(ino))
+        self.reclaim_inode(ino);
+        Ok(())
     }
 
     /// End a clone of a streaming state as a stored root, first appending
@@ -2736,14 +2697,6 @@ impl SliceFsFilesystem {
         let WriteMode::Streaming { pending, .. } = &mut s.write_mode else { return Ok(false) };
         if base != old || base.is_none() {
             self.meta.set_manifest_digest(ino, digest).map_err(|_| libc::EIO)?;
-        }
-        if base != old {
-            if let Some(k) = &base {
-                self.meta.increment_refcount(k);
-            }
-            if let Some(o) = &old {
-                self.meta.decrement_refcount(o);
-            }
         }
         let pending = std::mem::take(pending);
         let size = base_len.max(s.byte_count).max(s.min_size);
@@ -3126,7 +3079,7 @@ impl SliceFsFilesystem {
 
     /// Phase C of a rebase step (cell locked, memory only, also for a
     /// size-0 root): if the overlay is still at the generation of `plan`,
-    /// install the digest of the new root (refcounts from
+    /// install the digest of the new root (skipped when it is
     /// `last_committed_root` as it is now; for an overlay it is the root
     /// the manifest names),
     /// remove the stored pieces, and go on with an overlay on the new root
@@ -3145,14 +3098,6 @@ impl SliceFsFilesystem {
         let old = s.last_committed_root;
         if root != old || root.is_none() {
             self.meta.set_manifest_digest(ino, digest).map_err(|_| libc::EIO)?;
-        }
-        if root != old {
-            if let Some(k) = &root {
-                self.meta.increment_refcount(k);
-            }
-            if let Some(o) = &old {
-                self.meta.decrement_refcount(o);
-            }
         }
         // The manifest names the new root now: the overlay follows it even
         // if the stamp below fails.
@@ -3315,8 +3260,7 @@ impl SliceFsFilesystem {
     fn reclaim_all_orphans(&self) {
         let orphans: Vec<u64> = self.handles.lock().orphans.drain().collect();
         for ino in orphans {
-            let freed = self.reclaim_inode(ino);
-            self.release_content(freed);
+            self.reclaim_inode(ino);
         }
     }
 
@@ -4004,10 +3948,9 @@ impl SliceFsFilesystem {
     ///
     /// Consumes the State via `state.end()` (this is release — handle is closing).
     /// If the final digest matches `last_committed_root` (fsync already committed this
-    /// exact state), skips redundant manifest write and refcount increment.
+    /// exact state), skips the redundant manifest write.
     ///
-    /// Refcount lifecycle: decrements old committed root if different from new digest,
-    /// increments new digest. Empty files (byte_count==0) set empty manifest without CAS push.
+    /// Empty files (byte_count==0) set empty manifest without CAS push.
     ///
     /// The handle leaves the table first, so a write handle is counted out
     /// of its cell exactly once; only the last write handle of the inode
@@ -4191,8 +4134,8 @@ impl SliceFsFilesystem {
     /// alive for further writes. After fsync, subsequent writes continue appending
     /// to the same State accumulator.
     ///
-    /// Refcount lifecycle: decrements old committed root (if any and different),
-    /// increments new root. Tracks `last_committed_root` for next decrement.
+    /// Tracks `last_committed_root`: a later flush of the same root skips
+    /// the install.
     ///
     /// For a read-only or unknown handle it returns Ok and does nothing.
     /// The content of `ino` is now `size` bytes, last changed at `modified`
@@ -4423,9 +4366,10 @@ impl SliceFsFilesystem {
     /// ends the clone, zero-padded to `min_size`, and stores the manifest
     /// node. Phase C installs it only if no newer snapshot, and no
     /// other install (a switch to an overlay, a truncate to 0), came first
-    /// (`last_published_gen`); the refcounts use `last_committed_root` as
-    /// it is then. The state is clean (`cas_committed`) only if the stream
-    /// did not change after the snapshot.
+    /// (`last_published_gen`); the install is skipped when the new root is
+    /// `last_committed_root` as it is then. The state is clean
+    /// (`cas_committed`) only if the stream did not change after the
+    /// snapshot.
     ///
     /// Pending (out-of-order) bytes stay pending: settling them here would
     /// stream zeros for the gaps, and the late writes that fill the gaps
@@ -4475,10 +4419,6 @@ impl SliceFsFilesystem {
         let old = s.last_committed_root;
         if old != Some(new) {
             self.meta.set_manifest_digest(ino, digest).map_err(|_| libc::EIO)?;
-            self.meta.increment_refcount(&new);
-            if let Some(o) = old {
-                self.meta.decrement_refcount(&o);
-            }
             s.last_committed_root = Some(new);
         }
         s.cas_committed = s.generation == generation;
@@ -4597,18 +4537,12 @@ impl SliceFsFilesystem {
     /// zero-extended. NotFound from get_manifest means the inode exists but
     /// has no content yet (brand-new file created by create() before any
     /// write/release). Treat as empty content. The rebase hook runs after
-    /// the splice, before the install (for tests). The old root is released
-    /// once, after the new manifest is set (no release on an error path).
+    /// the splice, before the install (for tests).
     fn setattr_size_closed(&self, ino: u64, new_size: u64) -> Result<(), i32> {
         let old_manifest = match self.meta.get_manifest(ino) {
             Ok(m) => m,
             Err(MetaError::NotFound(_)) => vec![],
             Err(_) => return Err(libc::EIO),
-        };
-        let release_old = || {
-            if let Some(old) = old_manifest.first() {
-                self.meta.decrement_refcount(old);
-            }
         };
 
         // Splice the old content to the new size: only the chunks near the
@@ -4617,7 +4551,6 @@ impl SliceFsFilesystem {
         // zero chunks without a hash. Same key as a full write.
         if new_size == 0 {
             self.meta.set_manifest(ino, &[]).map_err(|_| libc::EIO)?;
-            release_old();
         } else {
             let cs = &*self.content;
             let store_err = |e: std::io::Error| {
@@ -4640,9 +4573,6 @@ impl SliceFsFilesystem {
                 hook();
             }
             self.meta.set_manifest(ino, &[new_digest]).map_err(|_| libc::EIO)?;
-            // The new root first: it can be the old one.
-            self.meta.increment_refcount(&new_digest);
-            release_old();
         }
 
         // Update inode
@@ -4707,16 +4637,13 @@ impl SliceFsFilesystem {
             }
             if new_size == 0 {
                 // Back to an empty stream (a new state: a new generation).
-                // The committed root and the empty manifest node come from a
-                // step with the cell unlocked; they are still right if the
-                // state did not change (the manifest of an open inode
-                // changes only under its cell lock, with a new generation or
-                // a new `last_committed_root`).
+                // The empty manifest node comes from a step with the cell
+                // unlocked; it is still right to install if the state did
+                // not change (the manifest of an open inode changes only
+                // under its cell lock, with a new generation or a new
+                // `last_committed_root`).
                 let (generation, committed) = (g.file.generation, g.file.last_committed_root);
-                let (root, digest) = g.run_step(|| -> Result<(Option<ObjectKey>, ObjectKey), i32> {
-                    let root = self.meta.get_manifest(ino).ok().and_then(|m| m.first().copied());
-                    Ok((root, self.meta.prepare_manifest(&[]).map_err(|_| libc::EIO)?))
-                })?;
+                let digest = g.run_step(|| self.meta.prepare_manifest(&[]).map_err(|_| libc::EIO))?;
                 if g.retired {
                     return Ok(false);
                 }
@@ -4727,12 +4654,6 @@ impl SliceFsFilesystem {
                 g.file = OpenFileState { modified: Some(now_pair()), ..OpenFileState::new(ino) };
                 // No flush snapshot of the old content installs after this.
                 g.last_published_gen = g.file.generation;
-                if let Some(old) = &committed {
-                    self.meta.decrement_refcount(old);
-                }
-                if let Some(r) = root.filter(|r| Some(*r) != committed) {
-                    self.meta.decrement_refcount(&r);
-                }
                 self.meta.set_manifest_digest(ino, digest).map_err(|_| libc::EIO)?;
                 return self.stamp_size(ino, 0).map(|_| true);
             }
@@ -5008,7 +4929,7 @@ impl SliceFsFilesystem {
     ///
     /// Manages nlinks lifecycle:
     /// - Decrements nlinks.
-    /// - When nlinks reaches 0: decrements content refcounts and deletes inode.
+    /// - When nlinks reaches 0: deletes the inode (its content is garbage for the GC).
     /// - When nlinks > 0: updates inode (hard link still exists elsewhere).
     ///
     /// Returns EISDIR if the target is a directory (use rmdir instead).
@@ -5017,18 +4938,7 @@ impl SliceFsFilesystem {
     }
 
     /// `simulate_unlink` that logs its record in the stripe hold (D-08).
-    /// The content of a reclaimed inode is released after the stripes
-    /// (IN-01).
     pub(crate) fn unlink_logged(&self, parent_ino: u64, name: &str, log: LogOp<'_>) -> Result<(), i32> {
-        let mut freed = None;
-        let r = self.unlink_held(parent_ino, name, log, &mut freed);
-        self.release_content(freed);
-        r
-    }
-
-    /// The body of `unlink_logged`, with the stripes held; `freed` gets the
-    /// manifest of an inode it reclaimed.
-    fn unlink_held(&self, parent_ino: u64, name: &str, log: LogOp<'_>, freed: &mut Option<ObjectKey>) -> Result<(), i32> {
         // Resolve name, with the parent and child stripes held.
         let (_ns, found) = self.lock_namespace(false, &[parent_ino], &[(parent_ino, name)]);
         let ino = found[0].as_ref().map_err(meta_error_to_errno).copied()?;
@@ -5047,7 +4957,7 @@ impl SliceFsFilesystem {
         let inode = self.drop_link(ino)?;
         if inode.nlinks == 0 {
             // Reclaim now, or keep as an orphan while handles are open.
-            *freed = self.drop_last_link(inode)?;
+            self.drop_last_link(inode)?;
         }
         self.touch_dir(parent_ino)?;
         log(crate::oplog::Op::Unlink { parent: parent_ino, name: name.to_string() });
@@ -5121,24 +5031,6 @@ impl SliceFsFilesystem {
         self.rename_logged(parent_ino, name, newparent_ino, newname, flags, &mut |_| {})
     }
 
-    /// `simulate_rename` that logs its record in the stripe hold (D-08).
-    /// The content of a replaced file that is reclaimed is released after
-    /// the stripes (IN-01).
-    pub(crate) fn rename_logged(
-        &self,
-        parent_ino: u64,
-        name: &str,
-        newparent_ino: u64,
-        newname: &str,
-        flags: u32,
-        log: LogOp<'_>,
-    ) -> Result<(), i32> {
-        let mut freed = None;
-        let r = self.rename_held(parent_ino, name, newparent_ino, newname, flags, log, &mut freed);
-        self.release_content(freed);
-        r
-    }
-
     /// Refuse to move the directory `dir` into `target_parent` when `dir` is
     /// `target_parent` or one of its ancestors: that move would detach `dir`
     /// and its subtree from the tree as a cycle (race (b) of Phase 19).
@@ -5167,10 +5059,8 @@ impl SliceFsFilesystem {
         Err(libc::ELOOP)
     }
 
-    /// The body of `rename_logged`, with the stripes held; `freed` gets the
-    /// manifest of a replaced inode it reclaimed.
-    #[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
-    fn rename_held(
+    /// `simulate_rename` that logs its record in the stripe hold (D-08).
+    pub(crate) fn rename_logged(
         &self,
         parent_ino: u64,
         name: &str,
@@ -5178,7 +5068,6 @@ impl SliceFsFilesystem {
         newname: &str,
         flags: u32,
         log: LogOp<'_>,
-        freed: &mut Option<ObjectKey>,
     ) -> Result<(), i32> {
         let op = || crate::oplog::Op::Rename {
             parent: parent_ino, name: name.to_string(), newparent: newparent_ino, newname: newname.to_string(), flags,
@@ -5246,7 +5135,7 @@ impl SliceFsFilesystem {
                 let left = self.drop_link(dst_ino)?;
                 if left.nlinks == 0 {
                     // Reclaim now, or keep as an orphan while handles are open.
-                    *freed = self.drop_last_link(left)?;
+                    self.drop_last_link(left)?;
                 }
             }
         }
@@ -5336,7 +5225,6 @@ impl SliceFsFilesystem {
         self.meta
             .set_manifest(ino, &[content_digest])
             .map_err(|_| libc::EIO)?;
-        self.meta.increment_refcount(&content_digest);
 
         // Update inode size to raw target length (uncompressed)
         let len = target_bytes.len() as u64;
@@ -7830,16 +7718,14 @@ mod tests {
         fs.test_write(fh, 0, &old).unwrap();
         fs.test_release(ino, fh).unwrap();
         let root = fs.meta.get_manifest(ino).unwrap()[0];
-        assert_eq!(fs.meta.get_refcount(&root), 1);
 
         let (fh, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
         assert!(fs.test_is_streaming(fh));
         let n = 100_000usize;
         fs.test_setattr_size(ino, Some(fh), n as u64).unwrap();
         assert!(!fs.test_is_streaming(fh), "a shrink of a stored file switches to an overlay");
-        // The base is the stored root: it stays in the manifest with its count.
+        // The base is the stored root: it stays in the manifest.
         assert_eq!(fs.meta.get_manifest(ino).unwrap(), vec![root]);
-        assert_eq!(fs.meta.get_refcount(&root), 1);
         assert_eq!(fs.test_getattr(ino).unwrap().size, n as u64);
         let tail = seeded(2, 5000);
         fs.test_write(fh, 200_000, &tail).unwrap();
@@ -7850,9 +7736,7 @@ mod tests {
         model.extend_from_slice(&tail);
         assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "first n bytes, zeros, the write");
         assert_eq!(fs.test_getattr(ino).unwrap().size, model.len() as u64);
-        let new_root = fs.meta.get_manifest(ino).unwrap()[0];
-        assert_eq!(fs.meta.get_refcount(&new_root), 1);
-        assert_eq!(fs.meta.get_refcount(&root), 0, "the replaced root is released once");
+        assert_ne!(fs.meta.get_manifest(ino).unwrap(), vec![root], "a new root replaces the old one");
 
         // A handle that streamed bytes: a shrink keeps the first n of them.
         let (ino2, fh2) = fs.test_create(1, "g", 0o644, 0, 0, 0).unwrap();

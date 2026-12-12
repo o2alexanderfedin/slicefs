@@ -194,37 +194,6 @@ fn test_unlink_removes_entry_and_decrements_nlinks() {
 }
 
 #[test]
-fn test_unlink_with_nlinks_1_deletes_inode_and_decrements_refcount() {
-    let (fs, _dir) = fresh_fs();
-    // Create file with content
-    let meta = InodeMeta::new_file(0, 0, 0, S_IFREG | 0o644);
-    let ino = fs.meta().create_inode(&meta).unwrap();
-    fs.meta().link(1, "reftest.txt", ino).unwrap();
-
-    // Push content and set manifest with refcount
-    let content = b"hello refcount";
-    let digest = slicefs_cli::content::put_all(fs.content(), content).unwrap();
-    fs.meta().set_manifest(ino, &[digest]).unwrap();
-    fs.meta().increment_refcount(&digest);
-
-    let rc_before = fs.meta().get_refcount(&digest);
-    assert_eq!(rc_before, 1);
-
-    fs.simulate_unlink(1, "reftest.txt")
-        .expect("unlink should succeed");
-
-    // Inode deleted (nlinks was 1)
-    assert!(
-        fs.meta().get_inode(ino).is_err(),
-        "inode must be deleted at nlinks==0"
-    );
-
-    // Refcount decremented to 0
-    let rc_after = fs.meta().get_refcount(&digest);
-    assert_eq!(rc_after, 0, "refcount must reach 0 after unlink with nlinks==1");
-}
-
-#[test]
 fn test_unlink_with_nlinks_2_keeps_inode() {
     let (fs, _dir) = fresh_fs();
     let ino = make_file(&fs, 1, "shared.txt");

@@ -9,7 +9,7 @@
 //!   1. Full file lifecycle (append, multi-write, reopen-read)
 //!   2. POSIX compliance (permissions after create, timestamp semantics, rename-overwrite)
 //!   3. Extended attributes on directories, binary xattr edge cases
-//!   4. Deduplication refcount tracking (5 copies, delete 3, verify refcount=2)
+//!   4. Deduplication (5 copies, delete 3, the other 2 read back)
 //!   5. Concurrent multi-file open/write/read
 //!   6. Edge cases (1-byte, max filename, deep nesting 20+, 500+ entries, rapid create/delete)
 //!   7. Error handling (read non-existent, write to closed handle, create in missing dir, double-close)
@@ -387,11 +387,11 @@ fn test_xattr_remove_nonexistent_returns_error() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// 4. Deduplication Refcount Tracking
+// 4. Deduplication
 // ════════════════════════════════════════════════════════════════════════════
 
 #[test]
-fn test_dedup_5_copies_delete_3_verify_refcount_2() {
+fn test_dedup_5_copies_delete_3_keeps_2() {
     let (fs, _dir) = fresh_fs();
     let content = b"deduplicated across five files";
 
@@ -409,10 +409,6 @@ fn test_dedup_5_copies_delete_3_verify_refcount_2() {
         assert_eq!(m0, mi, "file {} must share digest with file 0", i);
     }
 
-    // Refcount must be 5
-    let rc = fs.meta().get_refcount(&m0[0]);
-    assert_eq!(rc, 5, "refcount must be 5 for 5 identical files");
-
     // Delete 3 copies
     for i in 0..3 {
         let name = format!("dedup_{}.txt", i);
@@ -424,10 +420,6 @@ fn test_dedup_5_copies_delete_3_verify_refcount_2() {
         let content_read = fs.test_read(ino, 0, 1024).unwrap();
         assert_eq!(content_read, content, "file {} must still be readable", i);
     }
-
-    // Refcount must be 2
-    let rc_after = fs.meta().get_refcount(&m0[0]);
-    assert_eq!(rc_after, 2, "refcount must be 2 after deleting 3 of 5");
 }
 
 #[test]
@@ -439,7 +431,7 @@ fn test_dedup_overwrite_one_copy_does_not_affect_others() {
     let ino_b = create_file(&fs, 1, "shared_b.txt", content);
 
     let m_before = fs.meta().get_manifest(ino_a).unwrap();
-    assert_eq!(fs.meta().get_refcount(&m_before[0]), 2);
+    assert_eq!(fs.meta().get_manifest(ino_b).unwrap(), m_before, "one shared content");
 
     // Overwrite file A with different content
     let (fh, _) = fs.test_open(ino_a, libc::O_WRONLY | libc::O_TRUNC).unwrap();
@@ -454,15 +446,8 @@ fn test_dedup_overwrite_one_copy_does_not_affect_others() {
     let a_content = fs.test_read(ino_a, 0, 1024).unwrap();
     assert_eq!(a_content, b"different content now");
 
-    // Old digest refcount: overwrite via O_TRUNC opens a new handle and replaces
-    // content. The old refcount depends on whether truncate decrements it.
-    // With the current implementation, O_TRUNC truncate may not decrement
-    // the old digest refcount until the handle is released with new content.
-    // After release of the overwritten file, the new digest is committed.
-    // The old digest's refcount may remain at 2 if the truncate path
-    // does not explicitly decrement it (file B still holds one ref).
-    let rc = fs.meta().get_refcount(&m_before[0]);
-    assert!(rc >= 1, "old digest refcount must be at least 1 (B still uses it)");
+    // B keeps the old content.
+    assert_eq!(fs.meta().get_manifest(ino_b).unwrap(), m_before, "B keeps the old content");
 }
 
 // ════════════════════════════════════════════════════════════════════════════
