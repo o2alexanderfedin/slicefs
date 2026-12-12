@@ -1,6 +1,6 @@
 # How refs are stored
 
-This page describes how a SliceFS store keeps refs (branches, tags, pins and temp branches). It is for store format 10. The commands are in [roots.md](../user/roots.md). The parts that work together (leases, holds, journals, cleanup) are in [refs-overview.md](../user/refs-overview.md). The protocol that makes many writers safe is in [storage-many-writers.md](storage-many-writers.md). This page does not repeat that proof.
+This page describes how a SliceFS store keeps refs (branches, tags, pins and temp branches). It is for store format 11. The commands are in [roots.md](../user/roots.md). The parts that work together (leases, holds, journals, cleanup) are in [refs-overview.md](../user/refs-overview.md). The protocol that makes many writers safe is in [storage-many-writers.md](storage-many-writers.md). This page does not repeat that proof.
 
 ## Where the code is
 
@@ -55,8 +55,8 @@ The engine keeps small values in five spaces. A value has a version. A swap of a
 | `name/` | the encoded name of a tag | a Tag record: the commit, or a tombstone |
 | `branch/` | the encoded name of a branch | a Branch record: the head and the lease, or a tombstone |
 | `lease/` | the ID of a writer or of a reader | a Lease record. It is the hold of a reader, or the marker of a branch writer. A branch writer keeps its lease inside the Branch record. |
-| `gc/` | the key `state` | one record: the state of the collector |
-| `moved/` | the encoded name of a deleted pack | the packs where its objects are now |
+| `gc/` | the key `state` | one record: the state of the collector, with its lists of condemned and doomed packs and snapshot objects |
+| `moved/` | the key of a deleted pack (`<hex>`, 66 characters) | the packs where its objects are now |
 
 A value is at most 16 MiB. A key is at most 240 bytes.
 
@@ -78,12 +78,18 @@ encode("ab/cd")   starts with  encode("ab/")
 The store is a folder. Each space is a folder with one file for each value. The file holds 24 bytes of version, and then the value. This is the layout:
 
 ```
-pack/<writer>/<pack>        a pack
+pack/<h2>/<hex>             a pack
+snap/<h2>/<hex>             a snapshot object
 name/ branch/ lease/ gc/ moved/
                             values, each with its version before it
-temp/                       values that are being written
-lock-pack lock-name ...     held by one change at a time
+temp/                       values, packs and snapshot objects before their last rename
+lock-pack lock-snap lock-name ...
+                            held by one change at a time
 ```
+
+The S3 backend uses the same names for packs, snapshot objects and values.
+The names, the per-medium parts and the byte tables are in
+[store-format.md](store-format.md#store-layout-format-11).
 
 A swap does these steps:
 
@@ -133,6 +139,7 @@ A tag and a branch point to a Commit. The commit is in the record.
 | `note` | The bytes of the caller: the note of the ref. |
 | `cover` | The journal of the writer and the position that the commit covers. |
 | `packs` | The packs that have all objects of the commit. |
+| `snap` | The key and the length of the snapshot object of the commit, or none. Only a tag, the last commit of `seed` and `root commit --snapshot` have one. |
 
 ### Branch
 

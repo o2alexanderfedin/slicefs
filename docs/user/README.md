@@ -114,7 +114,7 @@ File dedup ratio : 2.00x (logical / unique content; whole-file duplicates)
 Overall ratio    : 1.97x (logical / CAS bytes; block dedup and format cost included)
 Content sharing  : 1 unique, 1 shared by 2, 0 shared by 3+
 Mounted          : no
-Store format     : 10
+Store format     : 11
 Chunk profile    : 4/8/32 KiB
 Feature flags    : incompat refs (needs SliceFS v2.5; known here)
                    incompat engine (needs SliceFS v2.5; known here)
@@ -146,7 +146,7 @@ The last lines of a run look like this:
 Rehash to sha256, chunk profile 4/8/32 KiB: 2 roots (3 refs), copied into st3.
 Read: 14 values, 200466 bytes; each object read was verified.
 Written: 14 values; objects put: 33 (202136 bytes before compression).
-Stale refcount rows dropped: 0. The source store was not changed.
+The source store was not changed.
 store disk usage: source 203556 bytes (3 packs), copy 203623 bytes (3 packs)
 ```
 
