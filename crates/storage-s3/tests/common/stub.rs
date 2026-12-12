@@ -88,6 +88,8 @@ pub struct Store {
     /// The start of `method key`, and the fault.
     faults: VecDeque<(String, Fault)>,
     seen: Vec<String>,
+    /// The class of each request in `seen` (see [`Stub::seen_by_class`]).
+    classes: Vec<&'static str>,
     /// Each PUT of an object, with its conditions. `seen` stays as it is.
     puts: Vec<Put>,
     /// The bytes of each part that an upload got.
@@ -102,6 +104,35 @@ fn tags(xml: &str, tag: &str) -> Vec<String> {
         .skip(1)
         .map(|s| s.split("</").next().unwrap().replace("&quot;", "\""))
         .collect()
+}
+
+/// The classes of [`Stub::seen_by_class`].
+const CLASSES: [&str; 7] = ["header", "value", "lease", "snap_get", "pack_table_get", "pack_data_get", "other"];
+
+/// The class of a request, from its key, its range and the object that is
+/// there now.
+fn class(s: &Store, r: &Request) -> &'static str {
+    let part = |p: &str| r.key.contains(&format!("/{p}/"));
+    let last = r.key.rsplit('/').next().unwrap_or("");
+    let get = r.method == "GET";
+    if part("lease") {
+        "lease"
+    } else if part("name") && last.starts_with("sys") {
+        "header"
+    } else if part("name") || part("branch") {
+        "value"
+    } else if part("snap") && get {
+        "snap_get"
+    } else if part("pack") && get {
+        let len = s.objects.get(&r.key).map_or(0, |o| o.data.len());
+        let end = r.headers.get("range").and_then(|v| v["bytes=".len()..].split_once('-')).and_then(|(_, b)| b.parse::<usize>().ok());
+        match end {
+            Some(b) if len > 0 && b + 1 >= len => "pack_table_get",
+            _ => "pack_data_get",
+        }
+    } else {
+        "other"
+    }
 }
 
 fn decode(text: &str) -> String {
@@ -336,6 +367,8 @@ fn serve(conn: TcpStream, store: &Mutex<Store>) {
         let mut s = store.lock().unwrap();
         let what = format!("{} {}", r.method, r.key);
         s.seen.push(what.clone());
+        let c = class(&s, &r);
+        s.classes.push(c);
         let fault = s.faults.iter().position(|(w, _)| what.starts_with(w));
         match fault.and_then(|i| s.faults.remove(i)) {
             Some((_, fault)) => fault(&mut s, &r),
@@ -394,7 +427,26 @@ impl Stub {
 
     /// The requests since the last look.
     pub fn seen(&self) -> Vec<String> {
-        std::mem::take(&mut self.store.lock().unwrap().seen)
+        let mut s = self.store.lock().unwrap();
+        s.classes.clear();
+        std::mem::take(&mut s.seen)
+    }
+
+    /// The requests since the last look, counted by the class of their key
+    /// and range: `header` (the `sys/` tags), `value` (name and branch
+    /// records), `lease`, `snap_get` (a GET of a snapshot object),
+    /// `pack_table_get` (a GET of a pack whose range ends at the end of the
+    /// pack: the read of its table), `pack_data_get` (any other GET of a
+    /// pack) and `other`. Each class is in the map, also with a count of 0.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn seen_by_class(&self) -> BTreeMap<&'static str, usize> {
+        let mut s = self.store.lock().unwrap();
+        s.seen.clear();
+        let mut out: BTreeMap<&'static str, usize> = CLASSES.iter().map(|c| (*c, 0)).collect();
+        for c in std::mem::take(&mut s.classes) {
+            *out.entry(c).or_default() += 1;
+        }
+        out
     }
 
     /// The key is there.
