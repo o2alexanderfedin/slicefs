@@ -32,14 +32,14 @@
 
 ### Remote object-store layout (OBJ)
 
-- [ ] **OBJ-01**: Files smaller than the minimum chunk size go into immutable packs of about 8 MiB on the remote store, one zstd frame per entry, pack key = BLAKE3 of the pack; larger files keep one object per chunk. Every object is written with `If-None-Match: *`. (#281)
-- [ ] **OBJ-02**: Each snapshot has one metadata object with all tree nodes of the commit and a location table `blake3 → (pack, offset, length)`. The tree stays content-addressed, so a diff between snapshots still works. (#281)
+- [ ] **OBJ-01**: Files smaller than the minimum chunk size go into immutable packs of about 8 MiB on the remote store, one zstd frame per entry, pack key = BLAKE3 of the pack. A chunk of at least `large_object_min` (default 1 MiB) keeps one object (a one-entry pack); smaller chunks go into packs. Every object is written with `If-None-Match: *`. (#281)
+- [ ] **OBJ-02**: A seed, a tag and an explicit snapshot (`slicefs root commit --snapshot`) each have one metadata object with all tree nodes of the commit and a location table `blake3 → (pack, offset, length)`. A timed branch commit writes only its changed nodes, into packs by object kind. The tree stays content-addressed, so a diff between snapshots still works. (#281)
 - [ ] **OBJ-03**: A small file that is already in a recent snapshot's location table is not packed again. The map is advisory: a missing entry stores a duplicate, never wrong bytes. (#281)
 - [ ] **OBJ-04**: `seed` can write into an existing store as a new root and commit, and chunks files in parallel. (#281)
 - [ ] **OBJ-05**: A read-only mount of one fixed commit from a remote store reads its metadata with one GET, takes no store lock, and uses kernel caching with no expiry. (#281)
 - [ ] **OBJ-06**: A name can be given when a root is created or only at commit. (#281)
 - [ ] **OBJ-07**: A `.tar` view of a snapshot gives the same bytes every time: an imported tar keeps its original headers, padding and end blocks; a tree from a directory uses a canonical tar writer. (#281)
-- [ ] **OBJ-08**: The pack retention rule (open question of #281) is decided and written down before OBJ-01 ships. (#281)
+- [ ] **OBJ-08**: The pack retention rule (open question of #281) is decided and written down before OBJ-01 ships. Decided 2026-12-11: O1 Freeze. A pack stays whole while a kept snapshot names it; the collector never moves or rewrites it. (#281)
 
 ### Release publishing (REL)
 

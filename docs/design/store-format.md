@@ -45,6 +45,86 @@ the store is an object of the engine.
   zstd (3). A command that sets no level writes with level 3
   (`DEFAULT_ZSTD_LEVEL`). `--cache-size` is accepted and has no effect.
 
+## Store layout (format 11)
+
+Status: provisional. These names wait for the owner decision on the pack key and the store layout. The next change of this page removes this line or changes the names.
+
+This section gives the names that format 11 will use in a store. This build
+does not write them yet: it writes the names of format 10 (see "Format 10
+names" below). The work of #419 changes the code to these names. This change
+is in the same format bump as the new pack key of #281.
+
+The directory backend and the S3 backend will use the same names under the
+store root for every shared part. Thus a plain copy of the files or objects
+moves a store from one backend to the other. #419 adds a test of this copy.
+The store root is the store directory, or `PREFIX/` of a store
+`s3://BUCKET/PREFIX`.
+
+### Shared names
+
+| Name | What it holds |
+|---|---|
+| `pack/<h2>/<hex>` | All packs of the store. The kinds of packs wait for the same owner decision. |
+| `snap/<h2>/<hex>` | The snapshot metadata objects (#281). |
+| `name/`, `lease/`, `gc/`, `branch/`, `moved/` | The values. The names and the key text are the same as in format 10. A `moved/` key is the `<hex>` of a pack. |
+| the tag `sys/format` in `name/` | The header, as in format 10. The header has no new key. |
+
+- `<hex>` is the lowercase hex of the 33-byte tagged id. It has 66
+  characters. The first byte of the id is the tag byte, which names the hash
+  of the store.
+- `<h2>` is the 2 hex characters after the tag byte (characters 3 and 4 of
+  `<hex>`). This gives 256 sub-folders. Thus no folder becomes very large on
+  a file system, or on an S3 server that keeps each object as a file.
+- A name under `pack/` or `snap/` has exactly this form: the prefix, `<h2>`,
+  `/`, and 66 characters of `0-9a-f`. `<h2>` is equal to characters 3 and 4
+  of `<hex>`. A name with a different form is not a pack or a snapshot
+  object of the store, and the code does not read it as one.
+- The key does not contain the pack length. The records that name a pack
+  contain its length.
+- `pack/<h2>/<hex>` and `snap/<h2>/<hex>` have 74 characters (5 + 2 + 1 +
+  66). On S3, `PREFIX/` comes before them. A `moved/` key has 66 characters.
+  This is much less than `MAX_KEY` (240), the maximum length of a value key.
+
+### Per-medium parts
+
+These parts exist only because of the medium. They are not shared names, and
+a copy of a store does not copy them.
+
+- Directory backend:
+  - `temp/`: the temporary file of a value, one for each space
+    (`temp/<space>`).
+  - The lock files `lock-pack` and `lock-<space>` in the store directory.
+  - In format 10, a pack file that is not complete has the suffix `.part`.
+    Such a file is not a pack of the store. A pack file with the suffix
+    `.new` is a complete pack before its last rename. It is a pack of the
+    store, not a per-medium part.
+  - `local/`: the default local folder. It holds `scratch` and the write log
+    of each branch on this machine. The write log is the folder
+    `<key>.journal/` with `journal`, `journal.new` and `journal.lock`, the
+    lock file `<key>.lock`, and an old log that was put aside as
+    `<key>.aside-<n>`.
+  - `ctl/`: the request spool of a mount.
+  - The store lock is a lock on the store directory. It is not a file.
+- S3 backend:
+  - The folder of the store in `--local-dir`. It holds `store.lock`,
+    `scratch`, `ctl/`, and the same write log files as `local/` of a
+    directory store.
+
+### Format 10 names
+
+Today the directory backend writes a pack as `pack/<writer>/<num>-<len>`.
+The S3 backend writes a pack as `PREFIX/packs/<writer>/<num>-<len>`. The
+only difference between the two forms is `pack` and `packs`. In format 10, a
+`moved/` key is the encoded text `<writer>/<num>-<len>`.
+
+The storage crates also have an old layer that no command of SliceFS uses.
+On S3 it writes `PREFIX/pack/<id>` and `PREFIX/root/<key>`. In a directory
+it writes `packs/`, `parts/` and `roots/`. On S3, its `pack/` prefix is the
+same as the prefix of the format 11 pack names.
+
+Format 11 replaces the two pack forms with `pack/<h2>/<hex>` and removes the
+old layer.
+
 ## Header object
 
 - The header is one engine object of kind `K_FORMAT` (10). The create-once
