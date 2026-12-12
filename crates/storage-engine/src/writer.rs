@@ -14,6 +14,7 @@
 //! The caller calls [`Writer::renew`] each [`crate::Tuning::renew`], also while
 //! other calls run. No thread is made here.
 
+use crate::dedup::DedupMap;
 use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
 use crate::liveness::{Alive, Verdict, judge};
@@ -27,7 +28,7 @@ use object_core::hash::ObjectHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
-use storage::{ErrorKind, Listed, PackKey, PackName, Space, TempScratch, Version, WriterId, swap_sure};
+use storage::{ErrorKind, Listed, PackKey, PackName, SnapName, Space, TempScratch, Version, WriterId, swap_sure};
 
 /// The value that the lease is in.
 #[allow(clippy::large_enum_variant, reason = "a writer has one of them")]
@@ -81,6 +82,10 @@ struct State {
     fresh: HashSet<ObjectId>,
     /// The packs of the last commit.
     base: BTreeSet<PackName>,
+    /// The packs of the dedup map whose table this writer read: true when the
+    /// table is in the index, false when the pack gives no hits (it is gone
+    /// or damaged). A new list of all packs ([`Writer::refresh`]) clears it.
+    mapped: HashMap<PackName, bool>,
 }
 
 /// The open pack of a class.
@@ -230,6 +235,9 @@ pub struct Writer {
     /// (`Store::lease_home`). Kept while the writer lives; [`Writer::close`]
     /// removes the file after the record.
     own: Option<crate::liveness::LeaseLock>,
+    /// The advisory dedup map of a lean writer ([`Writer::open_lean`]). It
+    /// does not change after the open, so a put reads it with no lock.
+    map: Option<DedupMap>,
 }
 
 impl Places for Writer {
@@ -402,6 +410,30 @@ impl Writer {
         let version = swap_sure(&*store.values, Space::Lease, &key, None, &new)?;
         let mut w = Self::new(store, id, key, lease, Place::Lease, version);
         w.own = own;
+        Ok(w)
+    }
+
+    /// A writer of tags that reads no table of a pack at its open, as
+    /// [`Writer::open_bare`], but finds the small objects of recent snapshots
+    /// (OBJ-03, D-11). The caller gives the snapshot objects, newest first;
+    /// the first [`Tuning::dedup_snapshots`] of them make an advisory map of
+    /// at most [`Tuning::dedup_map_bytes`] (see [`DedupMap`]).
+    ///
+    /// A put that its index does not find asks the map. At the first hit in a
+    /// pack, the writer reads the table of that pack one time, with no lock
+    /// held, and adds it to its index: so the pack is there after the lease
+    /// (A7). The hit then has the rules of each hit: a pack that the
+    /// collector condemned or doomed gives no hit unless this writer noted it,
+    /// and the pack of a hit is kept by the lease and the commit. A miss of
+    /// the map stores the object, as a put of a new object does.
+    pub fn open_lean(store: &Store, snaps: &[SnapName]) -> Result<Writer> {
+        let mut w = Self::open_bare(store)?;
+        // Only after the lease is there: the lease, then `gc/state`, then the
+        // packs (A7). The snapshot objects name the packs here.
+        if let Some((gc, _)) = store.gc_state()? {
+            w.state().see(&gc);
+        }
+        w.map = Some(DedupMap::build(store, snaps, &store.t)?);
         Ok(w)
     }
 
@@ -709,9 +741,11 @@ impl Writer {
                 writing: BTreeSet::new(),
                 fresh: HashSet::new(),
                 base: BTreeSet::new(),
+                mapped: HashMap::new(),
             }),
             lock: None,
             own: None,
+            map: None,
         }
     }
 
@@ -790,6 +824,8 @@ impl Writer {
         }
         st.index = index;
         st.packs = packs;
+        // The index has no table that the map added.
+        st.mapped.clear();
         Ok(())
     }
 
@@ -825,7 +861,7 @@ impl Writer {
             return Err(bad("the object is too long"));
         }
         let id = self.store.object_id(data);
-        if self.state().hit(&id)? {
+        if self.state().hit(&id)? || self.map_hit(&id)? {
             return Ok(id);
         }
         let level = self.store.t.zstd_level;
@@ -846,6 +882,50 @@ impl Writer {
         };
         self.store_in(class, id, stored, data.len() as u32, kind, true)?;
         Ok(id)
+    }
+
+    /// The object is in a pack of the dedup map, and that pack gives a hit
+    /// (see [`Writer::open_lean`]). False with no map. The lookup holds no
+    /// lock; the read of the table of a pack runs with no lock held, one time
+    /// for each pack.
+    fn map_hit(&self, id: &ObjectId) -> Result<bool> {
+        let Some(pack) = self.map.as_ref().and_then(|m| m.find(id)) else {
+            return Ok(false);
+        };
+        {
+            let mut st = self.state();
+            match st.mapped.get(&pack) {
+                Some(true) => return st.hit(id),
+                Some(false) => return Ok(false),
+                // No read of a pack that gives no hit.
+                None if st.excluded.contains_key(&pack) && !st.noted(&pack) => return Ok(false),
+                None => {}
+            }
+        }
+        let table = match self.store.table(pack) {
+            Ok(t) => t,
+            // A pack that does not read gives no hits, as in a refresh.
+            Err(Error::Store(e)) if e.kind == ErrorKind::Corrupt => None,
+            Err(e) => return Err(e),
+        };
+        let mut st = self.state();
+        // Another thread can have read it in the meantime.
+        let entries = table.map(|t| t.entries);
+        let known = match st.mapped.entry(pack) {
+            std::collections::hash_map::Entry::Occupied(o) => *o.get(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let known = entries.is_some();
+                v.insert(known);
+                if let Some(entries) = &entries {
+                    st.add(pack, entries)?;
+                }
+                known
+            }
+        };
+        if known {
+            return st.hit(id);
+        }
+        Ok(false)
     }
 
     /// Refuses a `Tuning` that cannot hold its largest object, or that is
@@ -909,7 +989,7 @@ impl Writer {
     /// of a commit that a hold keeps: this looks at the object only.
     pub fn pin(&self, id: &ObjectId) -> Result<()> {
         for again in [true, false] {
-            if self.state().hit(id)? {
+            if self.state().hit(id)? || self.map_hit(id)? {
                 return Ok(());
             }
             if again {
