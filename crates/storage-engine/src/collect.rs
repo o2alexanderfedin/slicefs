@@ -7,7 +7,7 @@ use crate::pack::{ENTRY, ID, Loc, TAIL, Table, check, object_id, u32_at};
 use crate::record::{
     Branch, Commit, Gc, Lease, TOMBSTONE, Tag, Tomb, moved_from_bytes, moved_to_bytes,
 };
-use crate::store::{GC_KEY, Refs, Store};
+use crate::store::{GC_KEY, Refs, Store, Tuning};
 use crate::liveness::Verdict;
 use crate::snapshot::{Origin, SnapshotReader};
 use crate::writer::{Writer, drop_marker, finish_tag};
@@ -144,6 +144,17 @@ enum Look {
 struct Pack {
     name: PackName,
     look: Look,
+    /// Full for its size class (#521), see [`full_class`]: its size is no reason to
+    /// merge it.
+    full: bool,
+}
+
+/// A pack is full for its class when it has one entry of a large object (a
+/// one-entry pack, `large_object_min` or more), or `pack_objects` entries.
+/// A merge of such packs gives as many packs as before.
+fn full_class(t: &Tuning, entries: &[(ObjectId, Loc)]) -> bool {
+    let large = |l: &Loc| l.raw as usize >= t.large_object_min;
+    entries.len() >= t.pack_objects || matches!(entries, [(_, l)] if large(l))
 }
 
 /// A lease and where it is.
@@ -408,6 +419,7 @@ impl Collector<'_> {
                 packs.push(Pack {
                     name,
                     look: Look::Good,
+                    full: full_class(&self.store.t, &entries),
                 });
                 for (id, l) in entries {
                     places.push(place(&id, GOOD, n, l.stored))?;
@@ -1077,6 +1089,7 @@ impl Collector<'_> {
             packs.push(Pack {
                 name: l.name,
                 look: if l.sure { Look::Good } else { Look::NotSure },
+                full: false,
             });
         }
         let scratch = Arc::new(TempScratch::new(&self.store.scratch));
@@ -1117,6 +1130,7 @@ impl Collector<'_> {
                     Look::NotSure => NOT_SURE,
                     _ => GOOD,
                 };
+                packs[n].full = full_class(&this.store.t, &entries);
                 for (id, l) in entries {
                     places.push(place(&id, good, n, l.stored))?;
                     let pack = n as u64;
@@ -1149,6 +1163,7 @@ impl Collector<'_> {
                 packs.push(Pack {
                     name,
                     look: Look::OfWriter,
+                    full: full_class(&self.store.t, &entries),
                 });
                 for (id, l) in entries {
                     places.push(place(&id, OF_WRITER, n, l.stored))?;
@@ -1295,8 +1310,16 @@ impl Collector<'_> {
 
     /// Step 5: the packs to condemn. A frozen pack (one that a live snapshot
     /// commit names) is never one of them.
+    ///
+    /// Small packs are merged when there are `small_packs` of them. A small
+    /// pack is below an eighth of `pack_bytes` and below half of the limit of
+    /// the small class, and is not full for its class (#521). The small class
+    /// fills a pack to about its limit, so a full small pack is not small.
     fn pick(&self, packs: &[Pack], live: &[u64], frozen: &HashSet<PackName>) -> Vec<usize> {
-        let small = |p: &Pack| p.name.len < self.store.t.pack_bytes as u64 / 8;
+        let t = &self.store.t;
+        let class = (t.small_pack_bytes.min(t.pack_bytes) as u64).min(self.store.packs.max_pack());
+        let line = (t.pack_bytes as u64 / 8).min(class / 2);
+        let small = |p: &Pack| !p.full && p.name.len < line;
         let free = |p: &&Pack| p.look == Look::Good && !frozen.contains(&p.name);
         let merge = packs.iter().filter(free).filter(|p| small(p)).count() >= self.o.small_packs;
         let mut out = Vec::new();
@@ -1821,6 +1844,7 @@ mod tests {
         let pack = |n: u8, len: u64| Pack {
             name: PackName { key: PackKey([n; storage::PACK_KEY]), len },
             look: Look::Good,
+            full: false,
         };
         let (live, copy, source) = (414, 470, 607);
         for flip in [false, true] {
