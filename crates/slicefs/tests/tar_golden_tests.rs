@@ -129,6 +129,16 @@ fn vectors() -> Vec<(&'static str, Vec<TarEntry>)> {
             "rawname.tar",
             vec![file(b"f\xff.bin", 0o100644, T, 4), symlink(b"l\xfe", b"f\xff.bin", T)],
         ),
+        // Names that are not UTF-8 and longer than 100 bytes (Q-49-1): one
+        // `hdrcharset=BINARY` record before the `path` and `linkpath` records,
+        // whose values are the raw bytes.
+        (
+            "rawlong.tar",
+            vec![
+                symlink(&bytes(&[b"raw\xfe", &[b'y'; 116]]), &bytes(&[b"tgt\xfd", &[b'z'; 116]]), T),
+                file(&bytes(&[b"raw\xff", &[b'x'; 116]]), 0o100644, T, 5),
+            ],
+        ),
     ]
 }
 
