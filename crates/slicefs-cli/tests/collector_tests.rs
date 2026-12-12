@@ -539,7 +539,9 @@ fn gc_keeps_every_ref_on_a_sha256_store_with_16mib_chunks() {
     let (freed, copied) = (sum(2), sum(5));
     let after = pack_bytes(&store);
     assert!(before - after >= 20 * MIB as u64, "the packs went from {before} to {after} bytes: {text}");
-    assert!(freed >= 40 * MIB as u64 && copied > 0, "freed {freed}, copied {copied}: {text}");
+    // #521: the one-entry packs of the large chunks of the live files stay
+    // (they are not merged), so the freed bytes are about those of file 2.
+    assert!(freed >= before - after && copied > 0, "freed {freed}, copied {copied}: {text}");
 
     // The head of `a` has file 3 only; the tag and the pin have file 1.
     mounted(&store, on_a(), |s| {
