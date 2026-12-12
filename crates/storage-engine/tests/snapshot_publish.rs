@@ -14,7 +14,7 @@ use std::time::Duration;
 use storage::mem_shared::MemShared;
 use storage::{Listed, PackKey, PackName, SharedPacks, SnapName};
 use storage_engine::build::{BuildRefs, DIR, get_dir, put_dir};
-use storage_engine::conformance::{TestRefs, node};
+use storage_engine::conformance::{TestRefs, move_pack, node};
 use storage_engine::snap_make;
 use storage_engine::snapshot::{Origin, SnapshotCfg, SnapshotReader};
 use storage_engine::{Clock, CollectOptions, ManualClock, ObjectId, Reader, Store, Take, Tuning, Writer, WriterId, collect};
@@ -321,9 +321,12 @@ fn a_bad_node_in_the_object_is_damaged() {
     assert_eq!(r.get(&root).unwrap(), good, "one wrong read gives the right bytes");
 }
 
-/// D-01, D-10: a pack of the location table that the collector moved is found
-/// through its moved/ record. The branch of the tag has dead objects in the
-/// packs of the tag, so a round copies the live objects and deletes the packs.
+/// D-01, D-10: a pack of the location table that was moved is found through
+/// its moved/ record. The collector does not move a pack of a live snapshot
+/// (O1, plan 48-12), so a test seam moves it: it writes a copy under another
+/// key and a moved/ record, and removes the pack. The collector then walks the
+/// tag (its packs are not all there), so the objects of the copy stay live
+/// over rounds.
 #[test]
 fn a_moved_pack_is_found_through_its_record() {
     let _dog = watchdog("a_moved_pack_is_found_through_its_record", LIMIT);
@@ -340,31 +343,39 @@ fn a_moved_pack_is_found_through_its_record() {
         b.put(&noise(50_000 + n, 2000)).unwrap();
     }
     let root = put_dir(&b, src.path()).unwrap();
-    for n in 200..400 {
-        b.put(&noise(50_000 + n, 2000)).unwrap();
-    }
     let tag = b.publish_with_snapshot("t", root, DIR, b"", &BuildRefs).unwrap();
     b.close().unwrap();
     s.delete_branch("b").unwrap();
 
-    let before: Vec<PackName> = tag.packs.clone();
-    let opts = CollectOptions { dead_one_of: u64::MAX, ..CollectOptions::default() };
-    let done = collect(&s, &BuildRefs, &opts).unwrap();
-    assert!(done.copied > 0, "the round copied the live objects: {done:?}");
-    let mut there = Vec::new();
-    m.each(&mut |l| {
-        there.push(l.name);
-        Ok(())
-    })
-    .unwrap();
-    let gone = before.iter().filter(|p| !there.contains(p)).count();
-    assert!(gone > 0, "a pack of the location table is gone");
+    // The pack of the tag with the most objects.
+    let entries = |p: &PackName| storage_engine::read_table(&*m, *p).unwrap().entries.len();
+    let from = *tag.packs.iter().max_by_key(|p| entries(p)).unwrap();
+    let to = move_pack(&s, from, storage_engine::Origin { writer: WriterId(0x5eed), num: 1 }).unwrap();
+    let there = || {
+        let mut there = Vec::new();
+        m.each(&mut |l| {
+            there.push(l.name);
+            Ok(())
+        })
+        .unwrap();
+        there
+    };
+    assert!(!there().contains(&from) && there().contains(&to), "the pack is moved");
 
-    let r = Reader::open_tag(&s, "t", true).unwrap();
-    let out = tempfile::tempdir().unwrap();
-    let got = read_back(&r, out.path());
-    r.close().unwrap();
-    assert!(got == want, "the files read back the same through the moved records");
+    let read = || {
+        let r = Reader::open_tag(&s, "t", true).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let got = read_back(&r, out.path());
+        r.close().unwrap();
+        got
+    };
+    assert!(read() == want, "the files read back the same through the moved record");
+    for _ in 0..2 {
+        clock.drive(Duration::from_secs(1), Duration::from_secs(3600), || collect(&s, &BuildRefs, &CollectOptions::default()).unwrap());
+    }
+    // The copy is not in the pack list of the tag, so a round can move it
+    // again (it has dead objects); its objects stay live by the walk.
+    assert!(read() == want, "the files read back the same after the rounds");
 }
 
 /// The node ids of a snapshot object, in order.

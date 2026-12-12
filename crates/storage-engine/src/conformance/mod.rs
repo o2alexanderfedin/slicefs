@@ -119,3 +119,24 @@ pub fn read_all(r: &Reader) -> Result<usize> {
     })?;
     Ok(n)
 }
+
+/// A test seam: moves the pack `from` as a round of the format 10 rules does.
+/// It writes a copy with the same objects at the same places under another
+/// origin (thus another key), a `moved/` record from `from` to the copy, and
+/// then removes `from`. It gives the name of the copy.
+pub fn move_pack(store: &crate::Store, from: storage::PackName, origin: crate::Origin) -> Result<storage::PackName> {
+    let mut data = vec![0; from.len as usize];
+    let n = store.again(|| store.packs.read(from, 0, &mut data))?;
+    if n != data.len() {
+        return Err(crate::error::corrupt("a short pack"));
+    }
+    crate::pack::set_origin(&mut data, origin);
+    let key = storage::PackKey(crate::pack::key_of(store.hasher, &data).0);
+    let to = storage::PackName { key, len: data.len() as u64 };
+    store.again(|| store.packs.write(to, &data))?;
+    let record = crate::record::moved_to_bytes(&[to]);
+    let key = from.key.to_string();
+    storage::swap_sure(&*store.values, storage::Space::Moved, &key, None, &record)?;
+    store.again(|| store.packs.remove(&[from]))?;
+    Ok(to)
+}

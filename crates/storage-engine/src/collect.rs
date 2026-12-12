@@ -70,6 +70,11 @@ pub struct Collected {
     /// Rounds that doomed nothing because a live name was added or changed
     /// during step 8 (#325). The next round tries again.
     pub skipped: u64,
+    /// Packs that a live snapshot commit names, and their bytes. They stay
+    /// whole with their dead bytes (D-01, owner answer O1): the collector
+    /// does not condemn them, copy from them or doom them.
+    pub frozen: u64,
+    pub frozen_bytes: u64,
 }
 
 /// What the live names are, in a size that does not grow with their count:
@@ -310,6 +315,15 @@ impl Seeds {
     }
 }
 
+/// What the live snapshot commits keep (D-01, owner answer O1). One entry
+/// for each pack, as for the listed packs.
+#[derive(Default)]
+struct Kept {
+    /// The packs that a live snapshot commit names (its pack list is the
+    /// dictionary of its object). They stay whole.
+    packs: HashSet<PackName>,
+}
+
 /// The live set of a round.
 struct Live {
     /// Sorted ids.
@@ -335,14 +349,20 @@ impl Collector<'_> {
         let mut late = BTreeSet::new();
         // The packs that live commits name.
         let mut named = HashSet::new();
+        let mut kept = Kept::default();
         let mut seeds = self.seeds()?;
-        self.roots(None, &mut seeds, None, &mut |p| {
+        let listed = |p: &PackName| known.contains(p);
+        self.roots(None, &mut seeds, None, &listed, &mut kept, &mut |p| {
             if !known.contains(p) {
                 late.insert(*p);
             }
             named.insert(*p);
         })?;
         self.late_packs(&mut packs, &mut places, late)?;
+        for p in packs.iter().filter(|p| kept.packs.contains(&p.name)) {
+            self.out.frozen += 1;
+            self.out.frozen_bytes += p.name.len;
+        }
         self.mark(&mut live, seeds.sure, &packs, &index, true)?;
         let mut sorted = places.finish()?;
         let (_, missing) = self.count(&packs, &sorted, &live, None)?;
@@ -352,7 +372,7 @@ impl Collector<'_> {
         drop(named);
         let (bytes, _) = self.count(&packs, &sorted, &live, Some(&full))?;
         self.out.missing = missing;
-        let mut condemned = self.pick(&packs, &bytes);
+        let mut condemned = self.pick(&packs, &bytes, &kept.packs);
         if condemned.is_empty() {
             return Ok(());
         }
@@ -391,7 +411,12 @@ impl Collector<'_> {
         let mut saved = BTreeSet::new();
         let mut seeds = self.seeds()?;
         let mut first = NamesDigest::default();
-        self.roots(Some(&mut saved), &mut seeds, Some(&mut first), &mut |_| {})?;
+        // The packs that step 4 has: a snapshot commit that came after it is
+        // seen here, and its packs stay too.
+        let have: HashSet<PackName> = packs.iter().map(|p| p.name).collect();
+        let listed = |p: &PackName| have.contains(p);
+        let mut kept = Kept::default();
+        self.roots(Some(&mut saved), &mut seeds, Some(&mut first), &listed, &mut kept, &mut |_| {})?;
         // #325: a fork or an adopt makes its new name before its reader ends,
         // so a name that was made after the walk passed its key shows in this
         // second walk. The names are read again after the second read of the
@@ -404,7 +429,7 @@ impl Collector<'_> {
             self.mark(&mut live, seeds.sure, &packs, &index, true)?;
             self.mark(&mut live, seeds.held, &packs, &index, false)?;
             // Step 9.
-            let (doomed, moved) = self.decide(&packs, &condemned, &saved, &sorted, &live)?;
+            let (doomed, moved) = self.decide(&packs, &condemned, &saved, &kept.packs, &sorted, &live)?;
             for (name, to) in moved {
                 self.write_moved(name, to)?;
             }
@@ -809,15 +834,29 @@ impl Collector<'_> {
     /// The roots go to sort files and each pack that a commit names to
     /// `on_pack`, so no commit stays in RAM. Names come one page at a time.
     /// A digest of the live names goes to `names` when it is given.
+    ///
+    /// D-01 (O1): the packs of a commit with a snapshot object go to `kept`.
+    /// They stay whole, and each object that the commit reaches is in one of
+    /// them, so the walk does not read the nodes of that commit. A snapshot
+    /// commit with a pack that `listed` does not have (a pack that was moved
+    /// before, or that came after the list) is walked as any other commit.
     fn roots(
         &mut self,
         saved: Option<&mut BTreeSet<PackName>>,
         seeds: &mut Seeds,
         mut names: Option<&mut NamesDigest>,
+        listed: &dyn Fn(&PackName) -> bool,
+        kept: &mut Kept,
         on_pack: &mut dyn FnMut(&PackName),
     ) -> Result<()> {
         let mut add = |c: &Commit, sure: bool, seeds: &mut Seeds| -> Result<()> {
             c.packs.iter().for_each(&mut *on_pack);
+            if c.snap.is_some() {
+                kept.packs.extend(c.packs.iter().copied());
+                if c.packs.iter().all(listed) {
+                    return Ok(());
+                }
+            }
             seeds.add(c, sure)
         };
         type Add<'a> = dyn FnMut(&Commit, bool, &mut Seeds) -> Result<()> + 'a;
@@ -1144,13 +1183,17 @@ impl Collector<'_> {
         Ok(Full { bytes, named })
     }
 
-    /// Step 5: the packs to condemn.
-    fn pick(&self, packs: &[Pack], live: &[u64]) -> Vec<usize> {
+    /// Step 5: the packs to condemn. A frozen pack (one that a live snapshot
+    /// commit names) is never one of them.
+    fn pick(&self, packs: &[Pack], live: &[u64], frozen: &HashSet<PackName>) -> Vec<usize> {
         let small = |p: &Pack| p.name.len < self.store.t.pack_bytes as u64 / 8;
-        let good = |p: &&Pack| p.look == Look::Good;
-        let merge = packs.iter().filter(good).filter(|p| small(p)).count() >= self.o.small_packs;
+        let free = |p: &&Pack| p.look == Look::Good && !frozen.contains(&p.name);
+        let merge = packs.iter().filter(free).filter(|p| small(p)).count() >= self.o.small_packs;
         let mut out = Vec::new();
         for (n, p) in packs.iter().enumerate() {
+            if frozen.contains(&p.name) {
+                continue;
+            }
             let dead = p.name.len.saturating_sub(live[n] + TAIL as u64);
             let many = dead > 0 && dead.saturating_mul(self.o.dead_one_of) >= p.name.len;
             let take = match p.look {
@@ -1232,18 +1275,21 @@ impl Collector<'_> {
         Ok(out)
     }
 
-    /// Step 9: the packs to doom, and where the live objects of them are.
+    /// Step 9: the packs to doom, and where the live objects of them are. A
+    /// pack that a lease saved or that a live snapshot commit names (`frozen`,
+    /// from step 8) stays.
     #[allow(clippy::type_complexity, reason = "the packs and their places")]
     fn decide(
         &self,
         packs: &[Pack],
         condemned: &[usize],
         saved: &BTreeSet<PackName>,
+        frozen: &HashSet<PackName>,
         places: &SortedFile<PLACE>,
         live: &Live,
     ) -> Result<(Vec<PackName>, BTreeMap<PackName, BTreeSet<PackName>>)> {
         let mut go: BTreeSet<usize> = condemned.iter().copied().collect();
-        go.retain(|n| !saved.contains(&packs[*n].name));
+        go.retain(|n| !saved.contains(&packs[*n].name) && !frozen.contains(&packs[*n].name));
         // A pack that stays counts for all objects, so more than one look can
         // be needed until nothing changes. Each look can only let more stay.
         loop {
@@ -1330,7 +1376,8 @@ impl Collector<'_> {
         let mut need: BTreeSet<PackKey> = BTreeSet::new();
         let mut todo: Vec<PackKey> = Vec::new();
         let mut seeds = self.seeds()?;
-        self.roots(None, &mut seeds, None, &mut |p| {
+        let mut kept = Kept::default();
+        self.roots(None, &mut seeds, None, &|_| false, &mut kept, &mut |p| {
             if moved.contains_key(&p.key) {
                 todo.push(p.key);
             }
@@ -1645,7 +1692,7 @@ mod tests {
         assert!(c.writers.contains(&x), "the writer of the tails");
         assert_eq!(c.out.damaged, 2);
         let live = vec![0; packs.len()];
-        let picked = c.pick(&packs, &live);
+        let picked = c.pick(&packs, &live, &HashSet::new());
         let name = |n: &usize| packs[*n].name;
         assert!(picked.iter().map(name).all(|p| p != bad_below && p != bad_above), "an unread pack is never condemned");
         assert!(picked.iter().map(name).any(|p| p == below), "a dead pack below the floor is condemned");

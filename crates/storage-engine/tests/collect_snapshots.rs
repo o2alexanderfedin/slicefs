@@ -156,6 +156,11 @@ fn a_snapshot_tag_keeps_its_packs_whole() {
         all.push(round(&s, &clock, &o));
     }
     eprintln!("rounds: {all:?}");
+    let bytes: u64 = tag.packs.iter().map(|p| p.len).sum();
+    for c in &all {
+        assert_eq!((c.frozen, c.frozen_bytes), (tag.packs.len() as u64, bytes), "each round counts the frozen packs");
+        assert_eq!(c.copied, 0, "no round copies objects out of a frozen pack");
+    }
     let there = listed(&*m);
     for p in &tag.packs {
         assert!(there.contains(p), "the pack {p} of the tag is still there");
@@ -169,7 +174,7 @@ fn a_snapshot_tag_keeps_its_packs_whole() {
 
 /// The memory backend, with a count of the reads that touch the bytes of the
 /// objects of `ranges` (pack, start, end), when armed. A read of a pack table
-/// touches no such range.
+/// (a read that ends at the end of the pack) does not count.
 struct Counting {
     m: Arc<MemShared>,
     armed: AtomicBool,
@@ -187,8 +192,10 @@ impl SharedPacks for Counting {
     fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
         if self.armed.load(Ordering::SeqCst) {
             let end = off + buf.len() as u64;
+            // A table read ends at the end of the pack.
+            let table = end == name.len;
             let ranges = self.ranges.lock().unwrap();
-            if ranges.iter().any(|(p, a, b)| *p == name && off < *b && *a < end) {
+            if !table && ranges.iter().any(|(p, a, b)| *p == name && off < *b && *a < end) {
                 self.object_reads.fetch_add(1, Ordering::SeqCst);
             }
         }
