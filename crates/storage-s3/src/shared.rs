@@ -7,9 +7,13 @@ use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use bytes::Bytes;
 use std::sync::Arc;
 use storage::{
-    check_key, check_pack, check_value, ErrorKind, Listed, PackKey, PackName, Result, SharedPacks,
-    Space, StoreError, Values, Version,
+    check_key, check_pack, check_snap, check_value, read_snap, ErrorKind, Listed, PackKey,
+    PackName, Result, SharedPacks, SnapName, Space, StoreError, Values, Version,
 };
+
+/// The bytes of the parts 1 to 1,000 of the upload of a snapshot object. An
+/// object of at most these bytes goes up with one PUT.
+const PART: u64 = 16 << 20;
 
 impl S3Store {
     /// The prefix of all packs: `PREFIX/pack/`.
@@ -20,6 +24,16 @@ impl S3Store {
     /// `PREFIX/pack/<h2>/<hex>`.
     fn shared_pack(&self, name: PackName) -> String {
         format!("{}{}", self.shared_packs(), name.key.path())
+    }
+
+    /// The prefix of all snapshot objects: `PREFIX/snap/`.
+    fn snaps(&self) -> String {
+        format!("{}/snap/", self.prefix)
+    }
+
+    /// `PREFIX/snap/<h2>/<hex>`.
+    fn snap(&self, name: SnapName) -> String {
+        format!("{}{}", self.snaps(), name.key.path())
     }
 
     fn value(&self, space: Space, key: &str) -> String {
@@ -89,12 +103,12 @@ impl AsRef<[u8]> for Shared {
 }
 
 impl S3Store {
-    /// Sends the pack with one request. The request is sent one time. When the
-    /// answer does not say what happened, it looks for its own mark.
-    fn put_pack(&self, name: PackName, body: ByteStream) -> Result<()> {
-        let op = "write";
-        let (key, mark) = (self.shared_pack(name), self.mark_text());
-        let put = self.client.put_object().bucket(&self.bucket).key(&key);
+    /// Sends a pack or a small snapshot object with one request, which is sent
+    /// one time. When the answer does not say what happened, it looks for its
+    /// own mark.
+    fn put_once(&self, op: &'static str, key: &str, body: ByteStream) -> Result<()> {
+        let mark = self.mark_text();
+        let put = self.client.put_object().bucket(&self.bucket).key(key);
         let put = put.if_none_match("*").metadata(MARK_KEY, &mark);
         let Err(e) = self.rt.block_on(put.body(body).send()) else {
             return Ok(());
@@ -106,7 +120,7 @@ impl S3Store {
             Why::Busy => return Err(StoreError::with(ErrorKind::Transient, op, e.text)),
             _ => {}
         }
-        match self.look_pack(op, &key, &mark) {
+        match self.look_pack(op, key, &mark) {
             Ok(Found::Mine(())) => Ok(()),
             Ok(Found::Other) => Err(StoreError::with(ErrorKind::AlreadyExists, op, e.text)),
             // It can come later.
@@ -125,14 +139,15 @@ impl SharedPacks for S3Store {
     /// it looks for its own mark.
     fn write(&self, name: PackName, data: &[u8]) -> Result<()> {
         check_pack(LIMITS.max_write, name, data)?;
-        self.put_pack(name, body(data))
+        self.put_once("write", &self.shared_pack(name), body(data))
     }
 
     /// The body is the buffer of the caller: no copy, so two uploads at the same
     /// time hold no more memory than the packs themselves.
     fn write_shared(&self, name: PackName, data: Arc<Vec<u8>>) -> Result<()> {
         check_pack(LIMITS.max_write, name, &data)?;
-        self.put_pack(name, ByteStream::from(Bytes::from_owner(Shared(data))))
+        let body = ByteStream::from(Bytes::from_owner(Shared(data)));
+        self.put_once("write", &self.shared_pack(name), body)
     }
 
     fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> Result<usize> {
@@ -162,6 +177,46 @@ impl SharedPacks for S3Store {
                 return Ok(());
             }
         }
+    }
+
+    /// An object of at most one part goes up with one PUT. The RAM of the call
+    /// is one part.
+    fn snap_write(&self, name: SnapName, from: &std::fs::File) -> Result<()> {
+        check_snap(name, from)?;
+        if name.len > PART {
+            return Err(StoreError::unsupported("snap_write", "no multipart upload yet"));
+        }
+        let mut data = vec![0; name.len as usize];
+        read_snap(from, 0, &mut data)?;
+        self.put_once("snap_write", &self.snap(name), ByteStream::from(data))
+    }
+
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> Result<usize> {
+        self.read_object("snap_read", &self.snap(name), off, buf)
+    }
+
+    /// Gives only keys of the form `PREFIX/snap/<h2>/<hex>`
+    /// ([`PackKey::path`]); it skips all other keys.
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> Result<()>) -> Result<()> {
+        let prefix = self.snaps();
+        let mut after: Option<String> = None;
+        loop {
+            let (items, more) = self.page("snap_each", &prefix, after.as_deref(), self.page.into())?;
+            after = items.last().map(|i| i.0.clone());
+            for (key, len) in items {
+                if let Some(key) = key.strip_prefix(&prefix).and_then(PackKey::of_path) {
+                    f(SnapName { key, len })?;
+                }
+            }
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+
+    fn snap_remove(&self, names: &[SnapName]) -> Result<()> {
+        let keys: Vec<String> = names.iter().map(|n| self.snap(*n)).collect();
+        self.delete("snap_remove", &keys)
     }
 }
 

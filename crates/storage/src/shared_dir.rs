@@ -2,14 +2,18 @@
 //!
 //! ```text
 //! pack/<h2>/<hex>             a pack; with `.new` at the end it gives no hits
+//! snap/<h2>/<hex>             a snapshot object
 //! name/ branch/ lease/ gc/ moved/
 //!                             values, each with its version before it
 //! temp/<space>                a value that is being written
 //! temp/<hex>.part             a pack that is being written
-//! lock-pack lock-name ...     held by one change at a time
+//! temp/snap-<hex>.part        a snapshot object that is being written
+//! lock-pack lock-snap lock-name ...
+//!                             held by one change at a time
 //! ```
 //!
-//! `<hex>` is the key of the pack ([`PackKey`]), `<h2>` its characters 3 and 4.
+//! `<hex>` is the key of the pack or of the snapshot object ([`PackKey`]),
+//! `<h2>` its characters 3 and 4.
 //!
 //! Who syncs a directory:
 //!
@@ -17,6 +21,8 @@
 //! |---|---|
 //! | `pack/<h2>` | a writer that moves a pack into it, with the lock `lock-pack` |
 //! | `pack` | a writer that makes a `<h2>` directory, with the lock `lock-pack` |
+//! | `snap/<h2>` | a writer that moves a snapshot object into it, with the lock `lock-snap` |
+//! | `snap` | a writer that makes a `<h2>` directory, with the lock `lock-snap` |
 //! | the directories of values | the caller of a swap, with the lock |
 //!
 //! So no two live processes sync one directory at the same time, and a failed
@@ -26,9 +32,10 @@
 
 use crate::error::io_err;
 use crate::local::{make_dir_with, new_locked, random, remove_dead, FileSync};
-use crate::shared::{check_key, check_pack, check_value, decode};
+use crate::shared::{check_key, check_pack, check_snap, check_value, decode};
 use crate::{
-    ErrorKind, Listed, PackKey, PackName, Result, SharedPacks, Space, StoreError, Values, Version,
+    ErrorKind, Listed, PackKey, PackName, Result, SharedPacks, SnapName, Space, StoreError, Values,
+    Version,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -43,6 +50,8 @@ const VERSION: usize = 24;
 const MAX_PACK: u64 = 64 << 20;
 const NEW: &str = ".new";
 const PART: &str = ".part";
+/// The bytes of one step of the copy of a snapshot object: the RAM of a write.
+const COPY: u64 = 1 << 20;
 /// The pack files that one handle keeps open, so random reads do not open and
 /// close a file for each object. A process has one handle for each store
 /// directory ([`SharedDir::shared`]), so this bounds the open pack files of a
@@ -113,7 +122,7 @@ impl SharedDir {
     }
 
     fn open_with(dir: &Path, sync: fn(&File) -> io::Result<()>, mode: FileSync) -> Result<Self> {
-        for d in ["pack", "name", "lease", "gc", "branch", "moved", "temp"] {
+        for d in ["pack", "snap", "name", "lease", "gc", "branch", "moved", "temp"] {
             make_dir_with(&dir.join(d), mode.all_fn()).map_err(io_err("open"))?;
         }
         Ok(SharedDir {
@@ -220,8 +229,8 @@ impl SharedDir {
         open.retain(|(n, _)| !names.contains(n));
     }
 
-    /// Makes a `<h2>` directory. Its name is durable before a pack is in it.
-    /// The caller has the lock.
+    /// Makes a `<h2>` directory of `pack` or `snap`. Its name is durable
+    /// before a file is in it. The caller has the lock of the area.
     fn make_sub(&self, dir: &Path) -> io::Result<()> {
         if dir.is_dir() {
             return Ok(());
@@ -230,7 +239,70 @@ impl SharedDir {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             r => r?,
         }
-        self.sync_dir(&self.dir.join("pack"))
+        self.sync_dir(dir.parent().expect("pack or snap"))
+    }
+
+    /// The path of a snapshot object.
+    fn snap_path(&self, key: PackKey) -> PathBuf {
+        self.dir.join("snap").join(key.path())
+    }
+
+    /// Writes a snapshot object once: a copy into `temp/` with a fixed buffer,
+    /// a sync, and a move that refuses a key that is there. Only the look for
+    /// the key, the move and the sync of the directory hold `lock-snap`.
+    fn write_snap(&self, name: SnapName, from: &File) -> Result<()> {
+        let op = "snap_write";
+        let plain = |e: io::Error| match e.kind() {
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => io_err(op)(e),
+            io::ErrorKind::AlreadyExists => StoreError::with(ErrorKind::AlreadyExists, op, e),
+            _ => StoreError::with(ErrorKind::Io, op, e),
+        };
+        let last = self.snap_path(name.key);
+        let dir = last.parent().expect("snap/<h2>").to_path_buf();
+        let temp = self.dir.join("temp");
+        let part = temp.join(format!("snap-{}{PART}", name.key));
+        let file = match new_locked(&part) {
+            // A killed writer of the same key can have left it.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                remove_dead(&temp, PART).map_err(plain)?;
+                new_locked(&part).map_err(plain)?
+            }
+            f => f.map_err(plain)?,
+        };
+        let moved = (|| {
+            let mut buf = vec![0; COPY.min(name.len) as usize];
+            let mut off = 0;
+            while off < name.len {
+                let n = (name.len - off).min(COPY) as usize;
+                from.read_exact_at(&mut buf[..n], off)?;
+                file.write_all_at(&buf[..n], off)?;
+                off += n as u64;
+            }
+            self.synced(&file)?;
+            let lock = self.lock("snap")?;
+            match fs::symlink_metadata(&last) {
+                Err(e) if missing(&e) => {}
+                Err(e) => return Err(e),
+                Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+            }
+            self.make_sub(&dir)?;
+            fs::rename(&part, &last)?;
+            Ok(lock)
+        })();
+        let lock = match moved {
+            Ok(lock) => lock,
+            Err(e) => {
+                match fs::remove_file(&part) {
+                    Err(r) if !missing(&r) => return Err(plain(r)),
+                    _ => {}
+                }
+                return Err(plain(e));
+            }
+        };
+        // Others can see it now, but it is durable only after the sync.
+        let synced = self.sync_dir(&dir);
+        drop(lock);
+        synced.map_err(|e| StoreError::with(ErrorKind::Ambiguous, op, e))
     }
 
     /// Writes a pack once: a key that is there already gives `AlreadyExists`
@@ -407,6 +479,69 @@ impl SharedPacks for SharedDir {
             }
         }
         Ok(())
+    }
+
+    fn snap_write(&self, name: SnapName, from: &File) -> Result<()> {
+        check_snap(name, from)?;
+        self.alive("snap_write")?;
+        self.write_snap(name, from)
+    }
+
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> Result<usize> {
+        let op = "snap_read";
+        let file = File::open(self.snap_path(name.key)).map_err(io_err(op))?;
+        let mut n = 0;
+        while n < buf.len() {
+            match file.read_at(&mut buf[n..], off.saturating_add(n as u64)) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(io_err(op)(e)),
+            }
+        }
+        Ok(n)
+    }
+
+    /// Gives only names of the form `<h2>/<hex>` ([`PackKey::path`]); it skips
+    /// all other names.
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> Result<()>) -> Result<()> {
+        let op = "snap_each";
+        for entry in fs::read_dir(self.dir.join("snap")).map_err(io_err(op))? {
+            let entry = entry.map_err(io_err(op))?;
+            let sub = entry.file_name();
+            let Some(sub) = sub.to_str() else { continue };
+            let dir = match fs::read_dir(entry.path()) {
+                // It is a file, or it went.
+                Err(e) if missing(&e) || e.kind() == io::ErrorKind::NotADirectory => continue,
+                r => r.map_err(io_err(op))?,
+            };
+            for e in dir {
+                let e = e.map_err(io_err(op))?;
+                let text = e.file_name();
+                let Some(text) = text.to_str() else { continue };
+                let Some(key) = PackKey::of_path(&format!("{sub}/{text}")) else {
+                    continue;
+                };
+                match e.metadata() {
+                    // It went during the list.
+                    Err(e) if missing(&e) => {}
+                    m => f(SnapName { key, len: m.map_err(io_err(op))?.len() })?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes away too what killed writers left in `temp/`.
+    fn snap_remove(&self, names: &[SnapName]) -> Result<()> {
+        let op = "snap_remove";
+        for name in names {
+            match fs::remove_file(self.snap_path(name.key)) {
+                Err(e) if missing(&e) => {}
+                r => r.map_err(io_err(op))?,
+            }
+        }
+        remove_dead(&self.dir.join("temp"), PART).map_err(io_err(op))
     }
 }
 

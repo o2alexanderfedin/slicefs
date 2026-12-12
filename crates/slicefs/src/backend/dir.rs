@@ -12,7 +12,7 @@ use crate::header::FORMAT_FILE;
 
 /// The directories that the engine makes when it opens a directory store, and
 /// `local` for its scratch space.
-pub const STORE_DIRS: [&str; 8] = ["pack", "name", "lease", "gc", "branch", "moved", "temp", "local"];
+pub const STORE_DIRS: [&str; 9] = ["pack", "snap", "name", "lease", "gc", "branch", "moved", "temp", "local"];
 
 /// The first line of the `FORMAT` file in `dir` (the header of an older
 /// SliceFS), from at most 256 bytes of the file. `None` when the file is not
