@@ -1367,13 +1367,16 @@ struct Full {
 ///    only live objects, so it wins over the pack that it copied from: that
 ///    pack then has nothing live, and a later round does not copy the same
 ///    objects again (#325);
-/// 2. one that a live commit names. Two writers that stored equal objects
-///    have two equal packs (K1): the one of the live commit stays;
-/// 3. the longer one (a merge of small packs wins over them), then the first.
+/// 2. the longer one. A merge of small packs that the collector made wins
+///    over the small packs, also when live commits name them and not the
+///    merge;
+/// 3. one that a live commit names. Two writers that stored equal objects
+///    have two packs of equal length (K1): the one of the live commit stays;
+/// 4. the first one.
 fn holder(packs: &[Pack], full: &Full, at: &[(u8, usize, u32)]) -> Option<usize> {
     let best = at.first()?.0;
     let dead = |n: usize| packs[n].name.len.saturating_sub(full.bytes[n] + TAIL as u64);
-    let rank = |n: usize| (dead(n), !full.named[n], std::cmp::Reverse(packs[n].name.len), n);
+    let rank = |n: usize| (dead(n), std::cmp::Reverse(packs[n].name.len), !full.named[n], n);
     at.iter().take_while(|a| a.0 == best).map(|a| a.1).min_by_key(|n| rank(*n))
 }
 
@@ -1692,8 +1695,10 @@ mod tests {
                 packs.reverse();
             }
             let bytes = packs.iter().map(|p| fits(p.name.len)).collect();
-            let full = Full { bytes, named: vec![true; 3] };
             let merge = if flip { 0 } else { 2 };
+            // Live commits name the small packs, not the merge.
+            let named = (0..3).map(|n| n != merge).collect();
+            let full = Full { bytes, named };
             let at = [(GOOD, 0, 10), (GOOD, 1, 10), (GOOD, 2, 10)];
             assert_eq!(holder(&packs, &full, &at), Some(merge), "flip {flip}");
         }

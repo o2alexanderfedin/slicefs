@@ -343,8 +343,11 @@ object it is, and tries again in each round. It goes on when the object reads
 again, or when its name is deleted. A hold of a reader that points to a commit
 that is gone stops nothing: its owner finds that out by itself.
 
-A pack whose table does not read is damaged. It goes only when no live object is
-missing and no live commit names it. Damage never stops the deletion of packs that read well.
+A pack is damaged when its table does not read. The collector gets the writer of
+a pack only from the pack tail. Thus the collector does not know the writer of a
+damaged pack, and it keeps the pack. The collector never condemns or dooms a
+damaged pack. Each round counts it as damaged. Damage never stops the deletion of
+packs that read correctly.
 
 **A writer that sees a round** (in its renewal, under its own lock):
 
