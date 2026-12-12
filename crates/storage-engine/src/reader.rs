@@ -171,11 +171,11 @@ impl Reader {
             let mut gone = Vec::new();
             self.store.tables(&names, &mut |name, table| {
                 match table {
-                    Some(entries) => {
+                    Some(t) => {
                         any = true;
                         let pack = known.packs.len() as u64;
                         known.packs.push(name);
-                        for (id, l) in entries {
+                        for (id, l) in t.entries {
                             known.index.add(id, Loc { pack, ..l })?;
                         }
                     }
