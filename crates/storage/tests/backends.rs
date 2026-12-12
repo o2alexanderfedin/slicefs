@@ -1,50 +1,9 @@
-//! The conformance tests on the memory backend and on a directory.
+//! The conformance tests on the memory journal and on a directory.
 
-use std::path::Path;
 use std::sync::Arc;
 use storage::conformance as c;
 use storage::mem::MemStore;
-use storage::{
-    ErrorKind, FileJournal, LocalPacks, LocalRoots, PackName, SharedDir, SharedPacks, TempScratch,
-    WriterId,
-};
-
-fn local(dir: &Path) -> c::Handle {
-    (
-        Arc::new(LocalPacks::open(dir).unwrap()),
-        Arc::new(LocalRoots::open(dir).unwrap()),
-    )
-}
-
-#[test]
-fn local_store() {
-    let dir = tempfile::tempdir().unwrap();
-    // A relative name of the directory of the host part is made too.
-    c::store(&|| local(dir.path()), &dir.path().join("host/a"), 3);
-}
-
-#[test]
-fn local_root_create_race() {
-    for _ in 0..10 {
-        let dir = tempfile::tempdir().unwrap();
-        c::root_create_race(&|| local(dir.path()));
-    }
-}
-
-#[test]
-fn mem_store() {
-    let dir = tempfile::tempdir().unwrap();
-    let m = Arc::new(MemStore::new().unwrap());
-    c::store(&|| (m.clone(), m.clone()), dir.path(), 3);
-}
-
-#[test]
-fn mem_root_create_race() {
-    for _ in 0..10 {
-        let m = Arc::new(MemStore::new().unwrap());
-        c::root_create_race(&|| (m.clone(), m.clone()));
-    }
-}
+use storage::{ErrorKind, FileJournal, PackName, SharedDir, SharedPacks, TempScratch, WriterId};
 
 #[test]
 fn shared_directory() {

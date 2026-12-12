@@ -1,4 +1,5 @@
-//! The reference S3 backend: packs and roots as objects.
+//! The reference S3 backend: the packs and the values of a shared store as
+//! objects.
 //!
 //! - The tokio runtime is private. Never call this from a tokio worker.
 //! - The waits between tries are tokio sleeps. `connect_with_timer` puts them
@@ -8,8 +9,8 @@
 //!   earlier try worked.
 //! - Each write carries a mark that no other write has. When an answer does
 //!   not say what happened, this crate reads the object and looks for its mark.
-//! - A pack or a root that a call wrote is durable when the call returns.
-//! - A call holds one copy of its part in memory, and nothing larger.
+//! - A pack or a value that a call wrote is durable when the call returns.
+//! - A call holds at most one copy of its pack or value in memory.
 //! - TLS is rustls. Plain HTTP is only for this host, or when the caller asks
 //!   for it.
 //! - The login is the standard chain of AWS: variables, profiles, SSO, web
@@ -28,7 +29,6 @@ use aws_sdk_s3::config::{
     SharedCredentialsProvider, SharedHttpClient, StalledStreamProtectionConfig,
 };
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier};
 use aws_sdk_s3::Client;
 use aws_smithy_http_client::tls::{rustls_provider::CryptoMode, Provider, TlsContext, TrustStore};
 use rustls::pki_types::{pem::PemObject, CertificateDer};
@@ -39,18 +39,18 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use storage::{
-    check_write, ErrorKind, PackId, PackLimits, Packs, PartWriter, Result, RootKey, Roots,
-    StoreError, Version, MAX_ROOT,
-};
+use storage::{ErrorKind, Result, StoreError, Version, MAX_ROOT};
 use tokio::runtime::Runtime;
 
-/// The limits of S3, and a bound for the memory of one call.
-const LIMITS: PackLimits = PackLimits {
+/// The limits that this crate uses.
+struct Limits {
+    /// The most bytes of one pack.
+    max_write: u64,
+}
+
+/// A bound for the memory of one call.
+const LIMITS: Limits = Limits {
     max_write: 64 << 20,
-    min_part: 5 << 20,
-    max_parts: 10_000,
-    durable_on_return: true,
 };
 /// The bytes of a mark. A root starts with it.
 const MARK: usize = 24;
@@ -97,7 +97,7 @@ pub struct S3Config {
     pub page: u16,
 }
 
-/// The packs and the roots of one store.
+/// The packs and the values of one store.
 pub struct S3Store {
     rt: Runtime,
     /// The runtime that the waits between tries run on. `None`: `rt`.
@@ -437,19 +437,6 @@ impl S3Store {
         self.mark().iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    fn packs(&self) -> String {
-        format!("{}/pack/", self.prefix)
-    }
-
-    fn pack(&self, id: PackId) -> String {
-        format!("{}/pack/{}", self.prefix, id.name())
-    }
-
-    /// The pack of a key.
-    fn parse(&self, key: Option<&str>) -> Option<PackId> {
-        PackId::parse(key?.strip_prefix(&self.packs())?)
-    }
-
     /// Runs a request that reads. The limit also holds for the body.
     fn read_it<T>(
         &self,
@@ -589,183 +576,11 @@ impl S3Store {
         };
         settle(self, op, ErrorKind::CasConflict, send, look)
     }
-
-    fn root(&self, key: RootKey) -> String {
-        format!("{}/root/{}", self.prefix, key.name())
-    }
 }
 
 /// The body of a request: the one copy of the bytes.
 fn body(data: &[u8]) -> ByteStream {
     data.to_vec().into()
-}
-
-/// The mark and the upload of a writer.
-fn upload(w: &PartWriter) -> (&str, &str) {
-    w.upload.split_once(':').expect("an upload of this backend")
-}
-
-impl Packs for S3Store {
-    fn limits(&self) -> PackLimits {
-        LIMITS
-    }
-
-    fn write(&self, id: PackId, data: &[u8]) -> Result<()> {
-        let op = "write";
-        check_write(&LIMITS, id, data)?;
-        let (key, mark) = (self.pack(id), self.mark_text());
-        let send = || {
-            let put = self.client.put_object().bucket(&self.bucket).key(&key);
-            let put = put.if_none_match("*").metadata(MARK_KEY, &mark);
-            let sent = self.rt.block_on(put.body(body(data)).send());
-            sent.map(drop).map_err(failed)
-        };
-        let look = || self.look_pack(op, &key, &mark);
-        settle(self, op, ErrorKind::AlreadyExists, send, look)
-    }
-
-    /// A lost answer, or a killed process, leaves an upload. The lifecycle rule
-    /// of the bucket removes it, see `docs/design/storage-backends.md`.
-    fn begin(&self, id: PackId) -> Result<PartWriter> {
-        let op = "begin";
-        let mut w = PartWriter::start(id, String::new())?;
-        let mark = self.mark_text();
-        let begin = || {
-            let begin = self.client.create_multipart_upload();
-            let begin = begin.bucket(&self.bucket).key(self.pack(id));
-            let sent = self.rt.block_on(begin.metadata(MARK_KEY, &mark).send());
-            let id = sent.map_err(failed)?.upload_id;
-            id.ok_or_else(|| Failed::strange("no upload"))
-        };
-        let id = again(self, begin).map_err(|e| e.of_change(op))?;
-        w.upload = format!("{mark}:{id}");
-        Ok(w)
-    }
-
-    fn part(&self, w: &mut PartWriter, data: &[u8]) -> Result<()> {
-        let number = w.next(&LIMITS, data.len())?;
-        let part = || {
-            let part = self.client.upload_part().bucket(&self.bucket);
-            let part = part.key(self.pack(w.id)).upload_id(upload(w).1);
-            let part = part.part_number(number as i32).body(body(data));
-            let tag = self.rt.block_on(part.send()).map_err(failed)?.e_tag;
-            tag.ok_or_else(|| Failed::strange("no ETag"))
-        };
-        let tag = again(self, part).map_err(|e| e.of_change("part"))?;
-        w.stored(tag, data.len());
-        Ok(())
-    }
-
-    fn finish(&self, w: &PartWriter) -> Result<()> {
-        let op = "finish";
-        w.check_finish()?;
-        let (key, (mark, id)) = (self.pack(w.id), upload(w));
-        let parts = w.tags.iter().zip(1..).map(|(tag, n)| {
-            let part = CompletedPart::builder().part_number(n);
-            part.e_tag(tag).build()
-        });
-        let parts = CompletedMultipartUpload::builder()
-            .set_parts(Some(parts.collect()))
-            .build();
-        let send = || {
-            let end = self.client.complete_multipart_upload();
-            let end = end.bucket(&self.bucket).key(&key).upload_id(id);
-            let end = end.if_none_match("*").multipart_upload(parts.clone());
-            self.rt.block_on(end.send()).map(drop).map_err(failed)
-        };
-        let look = || self.look_pack(op, &key, mark);
-        settle(self, op, ErrorKind::AlreadyExists, send, look)
-    }
-
-    fn abort(&self, w: &PartWriter) -> Result<()> {
-        let abort = || {
-            let abort = self.client.abort_multipart_upload();
-            let abort = abort.bucket(&self.bucket).key(self.pack(w.id));
-            let sent = self.rt.block_on(abort.upload_id(upload(w).1).send());
-            sent.map(drop).map_err(failed)
-        };
-        match again(self, abort) {
-            Err(e) if e.why == Why::NoUpload => Ok(()),
-            r => r.map_err(|e| e.of_change("abort")),
-        }
-    }
-
-    fn read(&self, id: PackId, off: u64, buf: &mut [u8]) -> Result<usize> {
-        self.read_object("read", &self.pack(id), off, buf)
-    }
-
-    fn remove(&self, ids: &[PackId]) -> Result<()> {
-        let op = "remove";
-        for ids in ids.chunks(self.page.into()) {
-            let mut list = Delete::builder().quiet(true);
-            for id in ids {
-                let o = ObjectIdentifier::builder().key(self.pack(*id)).build();
-                list = list.objects(o.expect("it has a key"));
-            }
-            let list = list.build().expect("it has an object");
-            let delete = || {
-                let delete = self.client.delete_objects().bucket(&self.bucket);
-                let sent = self.rt.block_on(delete.delete(list.clone()).send());
-                let out = sent.map_err(failed)?;
-                match out.errors().iter().find(|e| e.code() != Some("NoSuchKey")) {
-                    None => Ok(()),
-                    Some(e) => Err(Failed::strange(&format!("{e:?}"))),
-                }
-            };
-            again(self, delete).map_err(|e| e.of_change(op))?;
-        }
-        Ok(())
-    }
-
-    fn each(&self, f: &mut dyn FnMut(PackId, u64) -> Result<()>) -> Result<()> {
-        let op = "each";
-        let mut after: Option<String> = None;
-        loop {
-            let start = after.take();
-            let list = || {
-                let list = self.client.list_objects_v2().bucket(&self.bucket);
-                let list = list.prefix(self.packs()).max_keys(self.page.into());
-                let list = list.set_start_after(start.clone());
-                self.rt.block_on(list.send()).map_err(failed)
-            };
-            let out = again(self, list).map_err(|e| e.of_read(op))?;
-            for o in out.contents() {
-                after = o.key().map(str::to_string);
-                if let (Some(id), Some(len)) = (self.parse(o.key()), o.size()) {
-                    f(id, len as u64)?;
-                }
-            }
-            if out.is_truncated() != Some(true) {
-                return Ok(());
-            }
-            if after.is_none() {
-                return Err(Failed::strange("an empty page that goes on").of_read(op));
-            }
-        }
-    }
-
-    /// Does nothing: a pack is durable when its call returns.
-    fn barrier(&self) -> Result<()> {
-        Ok(())
-    }
-}
-
-impl Roots for S3Store {
-    fn get(&self, key: RootKey) -> Result<Option<(Vec<u8>, Version)>> {
-        self.get_value(&self.root(key))
-    }
-
-    fn swap(&self, key: RootKey, expected: Option<&Version>, new: &[u8]) -> Result<Version> {
-        if new.len() > MAX_ROOT {
-            return Err(StoreError::unsupported("swap", "the value is too long"));
-        }
-        self.swap_value(&self.root(key), expected, new)
-    }
-
-    /// Does nothing: a root is durable when its call returns.
-    fn barrier(&self) -> Result<()> {
-        Ok(())
-    }
 }
 
 #[cfg(test)]
