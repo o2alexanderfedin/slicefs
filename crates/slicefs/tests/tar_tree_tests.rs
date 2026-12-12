@@ -414,10 +414,17 @@ fn hard_links_past_the_budget() {
 
     let tmp = TempDir::new().unwrap();
     let ar = archive(tmp.path(), "many.tar", &bytes);
+    let listing = system_tar(&["-tf".as_ref(), ar.as_os_str()], tmp.path());
+    assert_eq!(listing.lines().count() as u64, 2 + 2 * n);
+    // Some pairs only: an extract of 20,000 files is slow on some file systems.
     let out = tmp.path().join("x");
     std::fs::create_dir(&out).unwrap();
-    system_tar(&["-xpf".as_ref(), ar.as_os_str()], &out);
-    for i in [0, 1, 4_999, 9_000, 9_999] {
+    let picks = [0, 1, 4_999, 9_000, 9_999];
+    let members: Vec<String> = picks.iter().flat_map(|i| [format!("a/f{i:05}"), format!("b/f{i:05}")]).collect();
+    let mut args: Vec<&OsStr> = vec!["-xpf".as_ref(), ar.as_os_str()];
+    args.extend(members.iter().map(OsStr::new));
+    system_tar(&args, &out);
+    for i in picks {
         let x = std::fs::metadata(out.join(format!("a/f{i:05}"))).unwrap();
         let y = std::fs::metadata(out.join(format!("b/f{i:05}"))).unwrap();
         assert_eq!((x.ino(), x.nlink()), (y.ino(), 2), "f{i:05}");

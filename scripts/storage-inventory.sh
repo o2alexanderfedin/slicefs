@@ -111,6 +111,8 @@ crates/slicefs/src/header[.]rs@try_store_lock|lock_file|lock_file_in|lock_file_i
 crates/storage-engine/src/liveness[.]rs@*@*@host-local@the liveness files of the host
 crates/storage-engine/src/branch_log[.]rs@*@*@host-local@the branch journal in the host home
 crates/object-core/src/extsort[.]rs@*@*@host-local@the run files of the external sort, host scratch (D8)
+crates/slicefs/src/spill_map[.]rs@*@*@host-local@the run files of a spill map, host scratch
+crates/slicefs/src/tar/tree[.]rs@-|flush|read@*@host-local@the path log of the hard links of a tar walk, host scratch
 crates/storage-engine/src/snapshot[.]rs@*@*@host-local@the spool file and scratch files of a snapshot object build, host scratch
 crates/storage-engine/src/snap_make[.]rs@make@*@host-local@the spool file of the snapshot object of a commit, host scratch, read back and sent to the backend
 crates/storage-s3/src/shared[.]rs|crates/storage-engine/src/conformance/sim[.]rs@snap_write|upload_snap|send_parts@std::fs::File@host-local@the spool file of a snapshot object that a backend stores, host scratch

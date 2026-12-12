@@ -27,15 +27,12 @@
 use std::collections::{BTreeMap, BinaryHeap};
 use std::cmp::Reverse;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
 /// A level with more runs than this merges into one run of the next level.
 pub const MAX_RUNS: usize = 8;
-
-/// RED stub switch (plan 49-08 Task 2): the map keeps nothing yet.
-const STUB: bool = true;
 
 /// The write buffer of a run file.
 const RUN_BUF: usize = 64 << 10;
@@ -96,9 +93,6 @@ impl<const K: usize, const V: usize> SpillMap<K, V> {
 
     /// The value of `key`, from RAM or from a run.
     pub fn get(&self, key: &[u8; K]) -> io::Result<Option<[u8; V]>> {
-        if STUB {
-            return Ok(None);
-        }
         if let Some(v) = self.ram.get(key) {
             return Ok(Some(*v));
         }
@@ -116,9 +110,6 @@ impl<const K: usize, const V: usize> SpillMap<K, V> {
     /// Adds `key` with `value` when the map does not hold `key`; gives true.
     /// When it holds `key`, the first value stays and it gives false.
     pub fn insert(&mut self, key: [u8; K], value: [u8; V]) -> io::Result<bool> {
-        if STUB {
-            return Ok(true);
-        }
         if self.get(&key)?.is_some() {
             return Ok(false);
         }
@@ -210,6 +201,8 @@ impl<const K: usize, const V: usize> SpillMap<K, V> {
         let mut values = vec![[0u8; V]; inputs.len()];
         let mut heap = BinaryHeap::with_capacity(inputs.len());
         for (i, (run, _, _)) in inputs.iter().enumerate() {
+            // The write left the file position at the end.
+            (&run.file).seek(SeekFrom::Start(0))?;
             let mut r = BufReader::with_capacity(MERGE_READ_BUF, &run.file);
             let mut n = run.records;
             if n > 0 {
@@ -344,8 +337,7 @@ mod tests {
     fn spill_map_keys_in_no_order() {
         let dir = tempfile::tempdir().unwrap();
         let mut m = SpillMap::<8, 16>::new(dir.path(), 1 << 10);
-        // A permutation of 0..5,000 (5,003 is prime, 2 a generator mod it is
-        // not needed: multiply by a unit).
+        // A permutation of 0..5,000: 2,741 has no common factor with 5,000.
         let n = 5_000u64;
         let order: Vec<u64> = (0..n).map(|i| (i * 2_741) % n).collect();
         for &i in &order {

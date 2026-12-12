@@ -11,9 +11,19 @@
 //!   never a list of a directory or of the tree: a directory listing resumes
 //!   after the last visited name;
 //! - writes the first path of an inode with more than one link as a full
-//!   entry, and each later path as a hard link entry to the first path.
+//!   entry, and each later path as a hard link entry to the first path. The
+//!   map of first paths has no count limit: past a RAM budget it spills to
+//!   sorted scratch files ([`SpillMap`]), so the tar never depends on a RAM
+//!   limit;
+//! - writes names and link targets as bytes (D-4: a name that is not UTF-8
+//!   stays as its bytes);
+//! - skips sockets (tar has no type for them) and counts them.
 
+use std::fs::File;
+use std::io::Write;
 use std::ops::ControlFlow;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
 
 use chunk_store::file::FileReader;
 use chunk_store::ChunkStore;
@@ -23,6 +33,7 @@ use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::{InodeId, InodeMeta, MetaError, MetadataStore};
 
 use super::canon::{header_bytes, padding, EntryKind, TarEntry, TarError, END_BLOCKS};
+use crate::spill_map::SpillMap;
 
 /// The root directory of a stored tree.
 const ROOT: InodeId = 1;
@@ -34,6 +45,16 @@ const COPY_BUF: usize = 64 * 1024;
 const S_IFMT: u32 = 0o170_000;
 const S_IFDIR: u32 = 0o040_000;
 const S_IFREG: u32 = 0o100_000;
+const S_IFLNK: u32 = 0o120_000;
+const S_IFIFO: u32 = 0o010_000;
+const S_IFSOCK: u32 = 0o140_000;
+
+/// The longest symlink target the walk reads (the path limit of Linux).
+const TARGET_MAX: u64 = 4096;
+
+/// The bytes of first paths that the path log keeps in RAM before it
+/// writes them to its scratch file.
+const PATH_TAIL: usize = 64 * 1024;
 
 /// The output of a walk. The walker gives the literal bytes (headers,
 /// padding, end blocks) and, for each file with data, its content key; the
@@ -155,9 +176,15 @@ pub enum WalkError {
     /// The tar writer or the sink failed.
     #[error(transparent)]
     Tar(#[from] TarError),
+    /// A scratch file of the hard-link map failed.
+    #[error("tar walk scratch file: {0}")]
+    Scratch(#[from] std::io::Error),
     /// A file of `size` bytes has no content.
     #[error("inode {ino}: a file of {size} bytes has no content")]
     MissingContent { ino: InodeId, size: u64 },
+    /// A symlink target is longer than the path limit.
+    #[error("inode {ino}: a symlink target of {len} bytes is longer than {TARGET_MAX}")]
+    LongTarget { ino: InodeId, len: u64 },
     /// The inode has a type that the walk does not write.
     #[error("inode {ino}: the mode {mode:o} has no tar entry type")]
     UnknownType { ino: InodeId, mode: u32 },
@@ -181,9 +208,13 @@ pub fn walk_tree_with(
     meta: &DictMetadataStore,
     content: &ChunkStore,
     sink: &mut dyn TarSink,
-    _opts: &WalkOptions,
+    opts: &WalkOptions,
 ) -> Result<WalkStats, WalkError> {
-    let mut w = Walk { meta, content, sink, stats: WalkStats::default() };
+    let links = Links {
+        map: SpillMap::new(opts.scratch.clone(), opts.link_budget),
+        paths: PathLog { scratch: opts.scratch.clone(), file: None, tail: Vec::new(), flushed: 0 },
+    };
+    let mut w = Walk { meta, content, sink, links, stats: WalkStats::default() };
     let mut stack = vec![Frame { ino: ROOT, path: Vec::new(), after: None }];
     while let Some(top) = stack.last_mut() {
         let after = top.after.take();
@@ -227,6 +258,7 @@ pub fn walk_tree_with(
         }
     }
     w.sink.literal(&END_BLOCKS)?;
+    w.stats.link_spills = w.links.map.stats().spills;
     Ok(w.stats)
 }
 
@@ -256,10 +288,82 @@ fn child_path(dir: &[u8], name: &[u8]) -> Vec<u8> {
 struct Walk<'a> {
     meta: &'a DictMetadataStore,
     /// The chunk store of the contents (symlink targets).
-    #[allow(dead_code)]
     content: &'a ChunkStore,
     sink: &'a mut dyn TarSink,
+    links: Links,
     stats: WalkStats,
+}
+
+/// The first path of each inode with more than one link: inode number to
+/// the place of its path in the path log.
+struct Links {
+    map: SpillMap<8, 16>,
+    paths: PathLog,
+}
+
+impl Links {
+    /// The first path of `ino` when the walk wrote it before; else `path`
+    /// becomes its first path and the result is `None`.
+    fn first_path(&mut self, ino: InodeId, path: &[u8]) -> Result<Option<Vec<u8>>, WalkError> {
+        let key = ino.to_be_bytes();
+        if let Some(at) = self.map.get(&key)? {
+            return Ok(Some(self.paths.read(at)?));
+        }
+        let at = self.paths.append(path)?;
+        self.map.insert(key, at)?;
+        Ok(None)
+    }
+}
+
+/// An append-only log of paths: the last [`PATH_TAIL`] bytes in RAM, the
+/// rest in an anonymous scratch file (host scratch, made at the first
+/// write). A place is 8 bytes of offset and 8 bytes of length.
+struct PathLog {
+    scratch: PathBuf,
+    file: Option<File>,
+    tail: Vec<u8>,
+    /// The bytes in the file; the tail starts here.
+    flushed: u64,
+}
+
+impl PathLog {
+    fn append(&mut self, path: &[u8]) -> std::io::Result<[u8; 16]> {
+        if !self.tail.is_empty() && self.tail.len() + path.len() > PATH_TAIL {
+            self.flush()?;
+        }
+        let at = self.flushed + self.tail.len() as u64;
+        self.tail.extend_from_slice(path);
+        let mut place = [0u8; 16];
+        place[..8].copy_from_slice(&at.to_be_bytes());
+        place[8..].copy_from_slice(&(path.len() as u64).to_be_bytes());
+        Ok(place)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.file.is_none() {
+            std::fs::create_dir_all(&self.scratch)?;
+            self.file = Some(tempfile::tempfile_in(&self.scratch)?);
+        }
+        let f = self.file.as_mut().expect("made above");
+        f.write_all(&self.tail)?;
+        self.flushed += self.tail.len() as u64;
+        self.tail.clear();
+        Ok(())
+    }
+
+    fn read(&self, place: [u8; 16]) -> std::io::Result<Vec<u8>> {
+        let at = u64::from_be_bytes(place[..8].try_into().expect("8 bytes"));
+        let len = u64::from_be_bytes(place[8..].try_into().expect("8 bytes"));
+        let bad = || std::io::Error::other(format!("path log: no path of {len} bytes at {at}"));
+        let n = usize::try_from(len).map_err(|_| bad())?;
+        if at >= self.flushed {
+            let from = usize::try_from(at - self.flushed).map_err(|_| bad())?;
+            return self.tail.get(from..from + n).map(<[u8]>::to_vec).ok_or_else(bad);
+        }
+        let mut out = vec![0u8; n];
+        self.file.as_ref().ok_or_else(bad)?.read_exact_at(&mut out, at)?;
+        Ok(out)
+    }
 }
 
 impl Walk<'_> {
@@ -267,17 +371,41 @@ impl Walk<'_> {
     /// (the walk goes into it).
     fn visit(&mut self, path: &[u8], ino: InodeId) -> Result<bool, WalkError> {
         let m = self.meta.get_inode(ino)?;
-        let kind = match m.mode & S_IFMT {
-            S_IFDIR => {
-                self.entry(path, ino, &m, EntryKind::Dir)?;
-                self.stats.dirs += 1;
-                return Ok(true);
+        let ty = m.mode & S_IFMT;
+        if ty == S_IFDIR {
+            self.entry(path, ino, &m, EntryKind::Dir)?;
+            self.stats.dirs += 1;
+            return Ok(true);
+        }
+        if ty == S_IFSOCK {
+            self.stats.sockets_skipped += 1;
+            return Ok(false);
+        }
+        // Each later path of an inode with more than one link is a hard
+        // link to its first path in tar order.
+        if m.nlinks > 1
+            && let Some(first) = self.links.first_path(ino, path)?
+        {
+            self.entry(path, ino, &m, EntryKind::HardLink { target: first })?;
+            self.stats.hard_links += 1;
+            return Ok(false);
+        }
+        let kind = match ty {
+            S_IFREG => {
+                self.stats.files += 1;
+                EntryKind::File { size: m.size }
             }
-            S_IFREG => EntryKind::File { size: m.size },
-            mode => return Err(WalkError::UnknownType { ino, mode }),
+            S_IFLNK => {
+                self.stats.symlinks += 1;
+                EntryKind::Symlink { target: self.target(ino)? }
+            }
+            S_IFIFO => {
+                self.stats.fifos += 1;
+                EntryKind::Fifo
+            }
+            _ => return Err(WalkError::UnknownType { ino, mode: m.mode }),
         };
         self.entry(path, ino, &m, kind)?;
-        self.stats.files += 1;
         Ok(false)
     }
 
@@ -295,6 +423,18 @@ impl Walk<'_> {
         }
         self.sink.literal(&END_BLOCKS[..padding(size)])?;
         Ok(())
+    }
+
+    /// The target bytes of the symlink `ino`: its content, read whole after
+    /// a check of its length.
+    fn target(&self, ino: InodeId) -> Result<Vec<u8>, WalkError> {
+        let Some(key) = self.content_key(ino)? else { return Ok(Vec::new()) };
+        let io = |e| TarError::Io(std::io::Error::other(e));
+        let mut r = FileReader::open(self.content, to_id(&key)).map_err(io)?;
+        if r.len() > TARGET_MAX {
+            return Err(WalkError::LongTarget { ino, len: r.len() });
+        }
+        Ok(r.read(self.content, 0, r.len() as usize).map_err(io)?)
     }
 
     /// The content key of `ino`, if it has one.
