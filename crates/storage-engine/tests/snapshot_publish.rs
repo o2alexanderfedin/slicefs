@@ -276,7 +276,7 @@ impl SharedPacks for Flip {
     }
     fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
         let n = self.m.snap_read(name, off, buf)?;
-        if (off..off + n as u64).contains(&self.at) && self.times.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |t| t.checked_sub(1)).is_ok() {
+        if (off..off + n as u64).contains(&self.at) && take_one(&self.times) {
             buf[(self.at - off) as usize] ^= 0x5a;
         }
         Ok(n)
@@ -287,6 +287,20 @@ impl SharedPacks for Flip {
     fn snap_remove(&self, names: &[SnapName]) -> storage::Result<()> {
         self.m.snap_remove(names)
     }
+}
+
+/// Takes one from `times` if it is above zero, with no lock. (`fetch_update`
+/// is deprecated on the pinned toolchain, and `try_update` is not on older
+/// toolchains, so this is a plain compare-exchange loop.)
+fn take_one(times: &AtomicUsize) -> bool {
+    let mut t = times.load(Ordering::SeqCst);
+    while t > 0 {
+        match times.compare_exchange(t, t - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(now) => t = now,
+        }
+    }
+    false
 }
 
 /// T-48-17: a changed byte in a node page of the stored object makes the read
