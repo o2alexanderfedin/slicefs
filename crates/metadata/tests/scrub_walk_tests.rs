@@ -93,6 +93,21 @@ fn put_node(w: &Writer, kind: u8, ids: &[ObjectId]) -> ObjectId {
 
 /// A commit with three leaf nodes of chunks. Two of them share chunks.
 /// Returns the chunks (the first chunk is the first object of the pack).
+/// The pack whose first object is `id`. The chunks of `tree` are in a small
+/// pack, and its nodes in an ordinary pack; the list order of the two packs
+/// follows their keys, which change from run to run.
+fn pack_that_starts_with(f: &Fixture, id: ObjectId) -> PackName {
+    let mut names = Vec::new();
+    f.mem
+        .each(&mut |l| {
+            names.push(l.name);
+            Ok(())
+        })
+        .unwrap();
+    let first = |n: &PackName| storage_engine::read_table(&*f.mem, *n).unwrap().entries[0].0;
+    names.into_iter().find(|n| first(n) == id).expect("a pack that starts with the object")
+}
+
 fn tree(f: &Fixture) -> Vec<ObjectId> {
     let w = f.writer();
     let chunks: Vec<ObjectId> = (0..7).map(|n| w.put(&noise(n, 3000)).unwrap()).collect();
@@ -164,22 +179,14 @@ fn a_missing_object_is_missing_not_damaged() {
     assert_eq!(counts, ScrubCounts { nodes: 1, chunks: 1 });
 }
 
-/// A flipped byte in the first object of the pack: that object is `Damaged`,
-/// and the objects that are near it in the same read are still read.
+/// A flipped byte in the first object of the pack of the chunks: that object
+/// is `Damaged`, and the objects that are near it in the same read are still
+/// read.
 #[test]
 fn a_damaged_chunk_is_damaged_and_the_others_are_read() {
     let f = Fixture::new();
     let chunks = tree(&f);
-    let pack = {
-        let mut names = Vec::new();
-        f.mem
-            .each(&mut |l| {
-                names.push(l.name);
-                Ok(())
-            })
-            .unwrap();
-        names[0]
-    };
+    let pack = pack_that_starts_with(&f, chunks[0]);
     f.mem.damage(pack, 0);
     let r = f.reader(true);
     let (counts, found) = f.scrub(&r);
@@ -265,16 +272,7 @@ fn the_walk_renews_the_hold() {
 fn a_small_visited_set_walks_a_node_again_and_misses_nothing() {
     let f = Fixture::new();
     let chunks = tree(&f);
-    let pack = {
-        let mut names = Vec::new();
-        f.mem
-            .each(&mut |l| {
-                names.push(l.name);
-                Ok(())
-            })
-            .unwrap();
-        names[0]
-    };
+    let pack = pack_that_starts_with(&f, chunks[0]);
     f.mem.damage(pack, 0);
     let r = f.reader(false);
     let mut found = Vec::new();
