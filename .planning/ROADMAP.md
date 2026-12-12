@@ -254,7 +254,7 @@ Not tagged (owner decides). Closeout: override_closeout (Phases 37 to 40 have no
 - [ ] **Phase 45: Virtual time in tests** - one injected `Clock` for each wait and time read in `slicefs` and `storage-engine`, a manual test clock, paused time in the `storage-s3` tests, the #390 tests on that clock
 - [ ] **Phase 46: In-process crash suite and stable timing tests** - two `App` hosts on one store with a shared virtual clock and seeded rounds, the gate rule of #388, the 6 timing tests of #332 made stable
 - [ ] **Phase 47: GC policy, index memory and sharding note** - a `Collector` service of `App` (#389), an index whose RAM does not grow with the object count (#227), a written decision on sharding (#230)
-- [ ] **Phase 48: Remote store layout: packs and snapshot metadata** - the pack retention rule, small-file packs of about 8 MiB, one metadata object with a location table for each seed, tag and explicit snapshot, no repeat pack of a known small file (#281)
+- [x] **Phase 48: Remote store layout: packs and snapshot metadata** - the pack retention rule, small-file packs of about 8 MiB, one metadata object with a location table for each seed, tag and explicit snapshot, no repeat pack of a known small file (#281)
 - [ ] **Phase 49: Remote store use: seed, fixed-commit mount, names and tar view** - `seed` as a new root in an existing store, a read-only mount of one commit with one GET, a name at create or at commit, a tar view with the same bytes each time (#281)
 - [ ] **Phase 50: Release pipeline, gates and docs fix** - release binaries and archives, version, audit and smoke gates, safety reports, SBOM and provenance, draft-then-publish flow, the stale docs lines of #398
 - [ ] **Phase 51: Distribution and the real release** - Homebrew tap, `.deb` and `.rpm` packages, Docker image, and the real tagged release from `main` (macOS signing #191 deferred to 2027-11-18)
@@ -405,7 +405,7 @@ Plans:
   3. A seed, a tag and an explicit snapshot (`slicefs root commit --snapshot`) each have one metadata object with all tree nodes of the commit and a location table `blake3 -> (pack, offset, length)`. A timed branch commit writes only its changed nodes, into packs by object kind. The tree stays content-addressed, so a diff between two snapshots still works.
   4. A small file that is in the location table of a recent snapshot is not packed again. A test with a removed table entry stores a duplicate and returns the right bytes.
 
-**Plans**: TBD
+**Plans**: 18 plans (48-01 to 48-18), complete 2026-12-12
 
 ### Phase 49: Remote store use: seed, fixed-commit mount, names and tar view
 
@@ -418,7 +418,7 @@ Plans:
   3. A name can be given when a root is created, or only at commit.
   4. A `.tar` view of a snapshot gives the same bytes on each read. An imported tar keeps its original headers, padding and end blocks. A tree from a directory uses a canonical tar writer, so two seeds of the same directory give the same tar.
 
-**Plans**: TBD
+**Plans**: 20 plans in 8 waves (49-01 to 49-20); #515 for all commits (D-10) in 49-06, 49-10, 49-13
 
 ### Phase 50: Release pipeline, gates and docs fix
 
