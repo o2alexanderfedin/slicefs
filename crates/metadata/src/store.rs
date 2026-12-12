@@ -230,15 +230,23 @@ impl Drop for PreparedCommit<'_> {
     }
 }
 
-/// The name bytes of a new entry (D-4 of phase 49: a name is raw bytes,
-/// UTF-8 or not): not empty, at most `NAME_MAX` bytes (so its key is at
-/// most 263 bytes, below `prolly::MAX_KEY`), not `.` or `..`.
+/// The name rule (D-4 of phase 49, format 11): a name is raw bytes, UTF-8
+/// or not, and the rule is on bytes: 1 to `NAME_MAX` bytes (so its key is
+/// at most 263 bytes, below `prolly::MAX_KEY`), no 0 byte and no `/` byte
+/// (a name is one path part), not `.` or `..`. Every entry point that makes
+/// a name (the byte API and the `&str` API) checks it.
 fn check_name_bytes(name: &[u8]) -> Result<(), MetaError> {
     if name.is_empty() {
         return Err(MetaError::InvalidName("empty name".into()));
     }
     if name.len() > NAME_MAX {
         return Err(MetaError::NameTooLong(name.len()));
+    }
+    if name.contains(&0) {
+        return Err(MetaError::InvalidName(format!("{}: a name has no 0 byte", shown(name))));
+    }
+    if name.contains(&b'/') {
+        return Err(MetaError::InvalidName(format!("{}: a name has no '/'", shown(name))));
     }
     if name == b"." || name == b".." {
         return Err(MetaError::InvalidName(shown(name)));
