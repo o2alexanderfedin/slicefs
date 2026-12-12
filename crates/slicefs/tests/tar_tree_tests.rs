@@ -537,7 +537,7 @@ fn devices_follow_the_rdev_rule() {
     // 1,536: after the file "a" and its data block, and dev-block).
     let golden = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tar-v1/links.tar")).unwrap();
     let fixture = &golden[1536..2048];
-    assert_eq!(&fixture[..9], b"dev-char");
+    assert_eq!(&fixture[..9], b"dev-char\0");
     assert!(&bytes[1024..1536] == fixture, "the dev-char header of links.tar");
     // The block device of links.tar has a minor number of 21 bits, which no
     // stored rdev gives; the block headers equal the writer's for the same

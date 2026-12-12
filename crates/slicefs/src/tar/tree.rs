@@ -17,6 +17,8 @@
 //!   limit;
 //! - writes names and link targets as bytes (D-4: a name that is not UTF-8
 //!   stays as its bytes);
+//! - writes char and block devices with the major and minor numbers of the
+//!   stored `rdev` ([`rdev_numbers`], Q-49-2);
 //! - skips sockets (tar has no type for them) and counts them.
 
 use std::fs::File;
@@ -43,8 +45,9 @@ use crate::spill_map::SpillMap;
 /// number; bits 0 to 7 and 20 to 31 hold the 20-bit minor number (its low 8
 /// bits and its high 12 bits). This is `new_decode_dev`.
 pub fn rdev_numbers(rdev: u32) -> (u32, u32) {
-    let _ = rdev;
-    (0, 0)
+    let major = (rdev & 0x000f_ff00) >> 8;
+    let minor = (rdev & 0xff) | ((rdev >> 12) & 0x000f_ff00);
+    (major, minor)
 }
 
 /// The root directory of a stored tree.
@@ -60,6 +63,8 @@ const S_IFREG: u32 = 0o100_000;
 const S_IFLNK: u32 = 0o120_000;
 const S_IFIFO: u32 = 0o010_000;
 const S_IFSOCK: u32 = 0o140_000;
+const S_IFCHR: u32 = 0o020_000;
+const S_IFBLK: u32 = 0o060_000;
 
 /// The longest symlink target the walk reads (the path limit of Linux).
 const TARGET_MAX: u64 = 4096;
@@ -414,6 +419,16 @@ impl Walk<'_> {
             S_IFIFO => {
                 self.stats.fifos += 1;
                 EntryKind::Fifo
+            }
+            S_IFCHR => {
+                self.stats.devices += 1;
+                let (major, minor) = rdev_numbers(m.rdev);
+                EntryKind::Char { major, minor }
+            }
+            S_IFBLK => {
+                self.stats.devices += 1;
+                let (major, minor) = rdev_numbers(m.rdev);
+                EntryKind::Block { major, minor }
             }
             _ => return Err(WalkError::UnknownType { ino, mode: m.mode }),
         };
