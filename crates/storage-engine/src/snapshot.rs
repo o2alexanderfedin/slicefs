@@ -88,12 +88,12 @@ use crate::pack::{ID, Loc, corrupt, id_at, short_hash, u32_at, u64_at};
 use object_core::ObjectId;
 use object_core::extsort::{MERGE_FAN_IN, READ_BUF, SORT_CHUNK_BYTES, SortCfg, Sorter, TmpDir};
 use object_core::hash::{ObjectHasher, StreamDigest};
-use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use storage::WriterId;
 
 /// The magic of a snapshot object (not the magic of a pack).
@@ -743,10 +743,13 @@ fn last_le(b: &[u8], n: usize, key: &[u8; ID]) -> Option<usize> {
 }
 
 /// An index page cached in a walk: its number and its bytes.
-type IndexPage = Option<(u64, Vec<u8>)>;
+type IndexPage = Option<(u64, Arc<Vec<u8>>)>;
 
 /// Reads a snapshot object by ranges. `read(off, buf)` fills all of `buf`
 /// with the bytes of the object at `off`, or fails.
+///
+/// A reader is `Sync` when `read` is: many threads can look up at the same
+/// time, and no lock of the reader is held over a call of `read` (#524).
 pub struct SnapshotReader<R> {
     read: R,
     len: u64,
@@ -758,7 +761,9 @@ pub struct SnapshotReader<R> {
     roots_start: u64,
     /// The whole object, when it is not longer than the first read.
     whole: Option<Vec<u8>>,
-    peak: Cell<usize>,
+    /// The pages after their check and unpack, when the caller set a cache.
+    cache: Option<crate::snap_file::PageCache>,
+    peak: AtomicUsize,
 }
 
 impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
@@ -830,23 +835,22 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
             read(roots_start, &mut r)?;
             r
         };
-        let head: [u8; HEAD] = if first == len {
-            buf[..HEAD].try_into().expect("a head")
-        } else {
-            let mut h = [0u8; HEAD];
-            read(0, &mut h)?;
-            h
-        };
-        let mut check = blake3::Hasher::new();
-        check.update(&head);
-        check.update(&roots);
-        check.update(&tail[..T_HASH]);
         let mut want = [0u8; HEAD];
         want[..8].copy_from_slice(MAGIC);
         want[8..12].copy_from_slice(&FORMAT.to_le_bytes());
         want[12] = hasher.tag();
         want[16..20].copy_from_slice(&(page_bytes as u32).to_le_bytes());
-        if check.finalize().as_bytes()[..16] != tail[T_HASH..T_MAGIC] || head != want {
+        // The head of an object that the first read does not hold is not
+        // read: its bytes follow from the tail, and no lookup uses them. So
+        // the open of a large object is one read (#524, D-7).
+        if first == len && buf[..HEAD] != want {
+            return Err(bad());
+        }
+        let mut check = blake3::Hasher::new();
+        check.update(&want);
+        check.update(&roots);
+        check.update(&tail[..T_HASH]);
+        if check.finalize().as_bytes()[..16] != tail[T_HASH..T_MAGIC] {
             return Err(bad());
         }
         let origin = Origin {
@@ -865,8 +869,22 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
             roots,
             roots_start,
             whole,
-            peak: Cell::new(held),
+            cache: None,
+            peak: AtomicUsize::new(held),
         })
+    }
+
+    /// Keeps the pages that lookups read, after their check and unpack, up to
+    /// `bytes` in all. A lookup of a kept page reads nothing; the lock of the
+    /// cache covers only its map.
+    pub fn with_cache(mut self, bytes: usize) -> Self {
+        self.cache = Some(crate::snap_file::PageCache::new(bytes));
+        self
+    }
+
+    /// The bytes of the pages in the cache now (0 with no cache).
+    pub fn cache_bytes(&self) -> usize {
+        self.cache.as_ref().map_or(0, crate::snap_file::PageCache::bytes)
     }
 
     /// The origin in the tail.
@@ -897,12 +915,12 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
     /// The peak of the RAM model of the reader: the roots (and the whole
     /// object when it is small), and the pages a call held at one time.
     pub fn peak_bytes(&self) -> usize {
-        self.peak.get()
+        self.peak.load(Ordering::Relaxed)
     }
 
     fn note(&self, transient: usize) {
-        let held = self.roots.len() + self.whole.as_ref().map_or(0, Vec::len);
-        self.peak.set(self.peak.get().max(held + transient));
+        let held = self.roots.len() + self.whole.as_ref().map_or(0, Vec::len) + self.cache_bytes();
+        self.peak.fetch_max(held + transient, Ordering::Relaxed);
     }
 
     /// The bytes at `off`; the range is checked before the allocation.
@@ -920,7 +938,18 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
 
     /// The raw bytes of the page or the index page of `e`. Its range and its
     /// sizes are checked before the read, its hash after it.
-    fn fetch(&self, e: &Entry, index: bool, held: usize) -> Result<Vec<u8>> {
+    fn fetch(&self, e: &Entry, index: bool, held: usize) -> Result<Arc<Vec<u8>>> {
+        if let Some(kept) = self.cache.as_ref().and_then(|c| c.get(e.off, &e.hash)) {
+            return Ok(kept);
+        }
+        let page = Arc::new(self.fetch_new(e, index, held)?);
+        if let Some(c) = &self.cache {
+            c.put(e.off, e.hash, Arc::clone(&page));
+        }
+        Ok(page)
+    }
+
+    fn fetch_new(&self, e: &Entry, index: bool, held: usize) -> Result<Vec<u8>> {
         let bad = || Error::Store(corrupt("snapshot.page"));
         let (stored, raw) = (e.stored as usize, e.raw as usize);
         if raw > self.page_bytes
@@ -966,7 +995,7 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
     }
 
     /// Index page `q` of a two-level part, checked.
-    fn index_page(&self, s: &Sec, q: u64) -> Result<Vec<u8>> {
+    fn index_page(&self, s: &Sec, q: u64) -> Result<Arc<Vec<u8>>> {
         let per = (self.page_bytes / INDEX_ENTRY) as u64;
         let top = entry_at(&self.roots[s.root.0..s.root.1], q as usize);
         let want = (s.pages - q * per).min(per) as usize * INDEX_ENTRY;
@@ -999,7 +1028,7 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
 
     /// The raw bytes of page `p` of part `part`, checked: it starts with the
     /// first id of its entry, and a page of fixed entries has its count.
-    fn page(&self, part: usize, p: u64, e: &Entry, held: usize) -> Result<Vec<u8>> {
+    fn page(&self, part: usize, p: u64, e: &Entry, held: usize) -> Result<Arc<Vec<u8>>> {
         let bad = || Error::Store(corrupt("snapshot.page"));
         let s = &self.secs[part];
         let b = self.fetch(e, false, held)?;
@@ -1136,7 +1165,7 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
     /// The node ids in order, as a cursor (for a merge walk of two objects).
     /// It holds one page and one index page.
     pub fn node_ids(&self) -> NodeIds<'_, R> {
-        NodeIds { r: self, walk: Walk::new(NODES), page: Vec::new(), at: 0, last: None }
+        NodeIds { r: self, walk: Walk::new(NODES), page: Arc::new(Vec::new()), at: 0, last: None }
     }
 }
 
@@ -1165,7 +1194,7 @@ impl Walk {
         Walk { part, p: 0, cache: None }
     }
 
-    fn next<R: Fn(u64, &mut [u8]) -> Result<()>>(&mut self, r: &SnapshotReader<R>) -> Result<Option<Vec<u8>>> {
+    fn next<R: Fn(u64, &mut [u8]) -> Result<()>>(&mut self, r: &SnapshotReader<R>) -> Result<Option<Arc<Vec<u8>>>> {
         let s = r.secs[self.part];
         if self.p >= s.pages {
             return Ok(None);
@@ -1182,7 +1211,7 @@ impl Walk {
 pub struct NodeIds<'a, R> {
     r: &'a SnapshotReader<R>,
     walk: Walk,
-    page: Vec<u8>,
+    page: Arc<Vec<u8>>,
     at: usize,
     last: Option<ObjectId>,
 }
@@ -1192,7 +1221,7 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> NodeIds<'_, R> {
     #[allow(clippy::should_implement_trait, reason = "a fallible cursor: next gives a Result, so it is not an Iterator")]
     pub fn next(&mut self) -> Result<Option<ObjectId>> {
         while self.at >= self.page.len() {
-            self.page = Vec::new();
+            self.page = Arc::new(Vec::new());
             match self.walk.next(self.r)? {
                 Some(p) => self.page = p,
                 None => return Ok(None),

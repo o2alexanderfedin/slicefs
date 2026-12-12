@@ -545,6 +545,51 @@ impl S3Store {
         }
     }
 
+    /// One GET of the bytes `0..len` of an object; each piece of the body goes
+    /// to `to` with its offset. A new try starts again at offset 0. An error
+    /// of `to` ends the call with no new try. An object that is shorter than
+    /// `len` is Corrupt.
+    fn copy_object(
+        &self,
+        op: &'static str,
+        key: &str,
+        len: u64,
+        to: &mut dyn FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let Some(last) = len.checked_sub(1) else {
+            return Err(StoreError::new(ErrorKind::Corrupt, op));
+        };
+        let range = format!("bytes=0-{last}");
+        let mut get = || {
+            self.read_it(async {
+                let get = self.client.get_object().bucket(&self.bucket);
+                let mut out = get.key(key).range(&range).send().await.map_err(failed)?;
+                match out.content_range().and_then(span) {
+                    Some((0, all)) if all >= len => {}
+                    Some((0, _)) => return Err(Failed { why: Why::Fatal(ErrorKind::Corrupt), text: "the object is short".into() }),
+                    _ => return Err(Failed::strange("not the range of the request")),
+                }
+                let mut n = 0u64;
+                while let Some(piece) = out.body.next().await {
+                    let piece = piece.map_err(|e| Failed::strange(&e.to_string()))?;
+                    if n + piece.len() as u64 > len {
+                        return Err(Failed::strange("more bytes than the range"));
+                    }
+                    to(n, &piece).map_err(|e| Failed { why: Why::Fatal(e.kind), text: e.to_string() })?;
+                    n += piece.len() as u64;
+                }
+                match n == len {
+                    true => Ok(()),
+                    false => Err(Failed::strange("the body ends before the range")),
+                }
+            })
+        };
+        match again(self, &mut get) {
+            Err(e) if e.why == Why::Range => Err(StoreError::new(ErrorKind::Corrupt, op)),
+            r => r.map_err(|e| e.of_read(op)),
+        }
+    }
+
     fn swap_value(&self, key: &str, expected: Option<&Version>, new: &[u8]) -> Result<Version> {
         let op = "swap";
         // A version that is no text is not of this backend.
