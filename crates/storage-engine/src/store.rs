@@ -279,7 +279,10 @@ pub struct Tuning {
     pub snapshot_whole_max: u64,
     /// The most bytes of the page cache of one open snapshot object: pages
     /// after their check and their unpack, so a walk of a tree does not read
-    /// or unpack one page again and again.
+    /// or unpack one page again and again. The pool bench of a read-only
+    /// mount of a seed of 1 GiB (#524) read 37 to 83 MB/s with 8 MiB (the
+    /// cache let pages go that the next lookups needed) and 511 to 730 MB/s
+    /// with 64 MiB, at a peak RSS of 27 MiB.
     pub snapshot_cache: usize,
     /// The advisory dedup map of a lean writer (a writer that reads no pack
     /// table at its open; see [`crate::DedupMap`]): the number of snapshot
@@ -318,7 +321,7 @@ impl Default for Tuning {
             zstd_level: 1,
             snapshot: crate::snapshot::SnapshotCfg::default(),
             snapshot_whole_max: 64 << 20,
-            snapshot_cache: 8 << 20,
+            snapshot_cache: 64 << 20,
             dedup_snapshots: 2,
             dedup_map_bytes: 16 << 20,
         }
