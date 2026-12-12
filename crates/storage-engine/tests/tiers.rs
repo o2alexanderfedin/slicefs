@@ -195,8 +195,9 @@ fn pack_counts_per_class() {
     assert_eq!(all.len(), small + one, "no other pack");
 }
 
-/// A round of the collector does not copy one-entry packs again and again: the
-/// second round copies nothing, and all objects read back.
+/// A round of the collector does not copy one-entry packs again and again:
+/// the first round merges them into an ordinary pack, the second round copies
+/// nothing, and all objects read back.
 #[test]
 fn a_second_round_copies_no_large_object() {
     let _dog = watchdog("a_second_round_copies_no_large_object", Duration::from_secs(120));
@@ -214,7 +215,12 @@ fn a_second_round_copies_no_large_object() {
     let one = tables(&m).iter().filter(|(_, t)| t.entries.len() == 1).count();
     assert!(one >= 9, "{one} one-entry packs");
 
-    collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
+    // Round 1 merges the one-entry packs (each is below `pack_bytes / 8`)
+    // into an ordinary pack (#521).
+    let one = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
+    assert!(one.copied > 0, "round 1 merges the small packs: {one:?}");
+    let left = tables(&m).iter().filter(|(_, t)| t.entries.len() == 1).count();
+    assert_eq!(left, 0, "no one-entry pack is left after round 1");
     let after_one: BTreeSet<PackName> = tables(&m).into_iter().map(|(n, _)| n).collect();
     let two = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
     let after_two: BTreeSet<PackName> = tables(&m).into_iter().map(|(n, _)| n).collect();
