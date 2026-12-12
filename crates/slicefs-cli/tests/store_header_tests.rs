@@ -267,12 +267,15 @@ fn a_format_10_store_is_refused() {
     common::make_header(&store, &old);
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(dir.path().join("src").join("a.txt"), b"hello").unwrap();
-    let before = tree(&store);
+    // The empty `lock-<space>` files of the directory medium are left out: a
+    // command can make one before it reads the header (they hold no data).
+    let data = |t: BTreeMap<String, String>| -> BTreeMap<String, String> { t.into_iter().filter(|(k, _)| !k.starts_with("lock-")).collect() };
+    let before = data(tree(&store));
     let mut all = write_commands(dir.path());
     all.extend(read_commands(dir.path()));
     all.push(("mount", mount(&store, &StartArgs::default())));
     assert_refused(&all, &["store format 10 is not supported: this SliceFS reads format 11", "no migration tool exists", "docs/user/upgrade.md"]);
-    assert_eq!(tree(&store), before, "the store tree does not change");
+    assert_eq!(data(tree(&store)), before, "the store tree does not change");
     assert!(!dir.path().join("copy").exists(), "rehash makes no copy");
 }
 
@@ -418,7 +421,7 @@ fn the_format_lives_in_the_sys_format_tag() {
 
     // The open that a mount uses reads the header from the tag.
     let opened = header::check(&app, &store, header::Want::Mount).unwrap();
-    assert_eq!(opened.header.expect("a header").format, 10);
+    assert_eq!(opened.header.expect("a header").format, 11);
     let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     assert_eq!(started.fs.content().hasher().name(), "blake3-256");
     started.stop();

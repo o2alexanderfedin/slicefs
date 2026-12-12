@@ -219,9 +219,9 @@ fn a_format_9_store_is_refused_by_number() {
     }
     // A header in the tag with a newer number has its own text.
     let dir = TempDir::new().unwrap();
-    common::make_header(dir.path(), "slicefs-store 11 (x)\nany other layout\n");
+    common::make_header(dir.path(), "slicefs-store 12 (x)\nany other layout\n");
     let err = slicefs_cli::open::open(&app, dir.path()).err().expect("refused").to_string();
-    assert!(err.contains("newer SliceFS") && err.contains("store format 11"), "{err}");
+    assert!(err.contains("newer SliceFS") && err.contains("store format 12"), "{err}");
     // And an older number in the tag is refused with the number.
     let dir = TempDir::new().unwrap();
     common::make_header(dir.path(), "slicefs-store 9 (x)\nany other layout\n");
