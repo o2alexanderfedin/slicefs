@@ -210,7 +210,8 @@ pub struct FileUse {
     /// The full ID of the ref, for `root: "ref"`; not in the JSON for `live`.
     #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
     pub ref_id: Option<String>,
-    /// The path from the root directory, starting with `/`.
+    /// The path from the root directory, starting with `/`; for the view
+    /// of a commit, `(tar view of commit <first 16 hex digits>)`.
     pub path: String,
     /// The xattr whose spilled value uses the object (not in the JSON for
     /// a file content).
@@ -510,10 +511,16 @@ fn scrub_with(
     let shorts = metadata::names::short_prefix_lens(&infos);
     let mut commits: Vec<CommitWalk> = Vec::new();
     if let Some(head) = &head {
-        commits.push(CommitWalk { commit: head.commit, open: Open::Branch(branch.clone()), labels: vec![RootLabel::Live.text().to_string()] });
+        commits.push(CommitWalk {
+            commit: head.commit,
+            open: Open::Branch(branch.clone()),
+            labels: vec![RootLabel::Live.text().to_string()],
+            first: RootLabel::Live,
+        });
     }
     for (entry, short) in infos.iter().zip(&shorts) {
-        let label = RootLabel::of_ref(entry, *short).text().to_string();
+        let first = RootLabel::of_ref(entry, *short);
+        let label = first.text().to_string();
         let target = entry.commit_key();
         match commits.iter_mut().find(|c| c.commit == target) {
             Some(c) => c.labels.push(label),
@@ -522,7 +529,7 @@ fn scrub_with(
                     RefKind::Branch | RefKind::Temp => Open::Branch(entry.engine_name.clone()),
                     RefKind::Tag | RefKind::Pin => Open::Tag(entry.engine_name.clone()),
                 };
-                commits.push(CommitWalk { commit: target, open, labels: vec![label] });
+                commits.push(CommitWalk { commit: target, open, labels: vec![label], first });
             }
         }
     }
@@ -610,6 +617,26 @@ fn scrub_with(
                 bad_root[i] = true;
             }
         }
+        // The view of each commit (a tar view, D-2 of Phase 49) is one use,
+        // named "tar view of commit <ID>", under the first ref that names the
+        // commit. A commit is walked once, also when its tree is the tree of
+        // another commit.
+        for c in &commits {
+            if findings.recorded >= findings.caps.paths {
+                findings.truncated = true;
+                break;
+            }
+            let Ok(mut f) = open_front(app, store_path, &c.open, hold) else { continue };
+            // A branch that moved on has a new head: its view is not this one.
+            if f.commit_key() != c.commit {
+                continue;
+            }
+            let Ok(Some(view)) = f.view() else { continue };
+            seq += 1;
+            let path = view_path(&c.commit);
+            let at = Use { label: &c.first, path: &path, xattr: None, seq };
+            check_value(&f.cs(), &view.root, at, &mut findings, "tar view");
+        }
     }
 
     // Step 4: the head tree is loaded again from its root through the front of
@@ -647,6 +674,13 @@ struct CommitWalk {
     open: Open,
     /// The refs that name the commit, as the report shows them.
     labels: Vec<String>,
+    /// The first of them: the root of a use of the view of the commit.
+    first: RootLabel,
+}
+
+/// The path of a use of the view of the commit `commit` in the report.
+fn view_path(commit: &ObjectKey) -> String {
+    format!("(tar view of commit {})", &commit.to_hex()[..16])
 }
 
 /// The name that a reader of a commit opens: a branch has a head that moves, a
@@ -682,6 +716,12 @@ impl Front {
     fn tree(&mut self) -> Result<ObjectKey, metadata::commit::CommitError> {
         let key = ObjectKey(self.commit.root.0);
         read_commit(&mut self.io, &key).map(|c| c.tree)
+    }
+
+    /// The view of the commit that the front holds, if it has one.
+    fn view(&mut self) -> Result<Option<metadata::commit::View>, metadata::commit::CommitError> {
+        let key = ObjectKey(self.commit.root.0);
+        read_commit(&mut self.io, &key).map(|c| c.view)
     }
 }
 
@@ -1581,6 +1621,62 @@ mod tests {
         assert_eq!(metas.len(), 1, "{report:?}");
         assert_eq!(metas[0].files, vec![incomplete("/d1/up")]);
         assert!(metas[0].detail.contains("loop"), "{}", metas[0].detail);
+    }
+
+    /// A commit of the branch of this host with the tree of the head and a
+    /// tar view of the content `file`: literal bytes, then the chunks of the
+    /// file. Returns the commit and the first literal chunk of the view.
+    fn commit_view(store: &Path, file: &ObjectKey) -> (ObjectKey, ObjectId) {
+        use metadata::commit::{Commit, View, VIEW_TAR_V1};
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let branch = crate::host::default_branch().unwrap();
+        let (node_io, log) = crate::open::store_io_on_branch(&app, store, &branch, None, None).unwrap();
+        let cs = Arc::clone(node_io.store());
+        let engine = cs.branch_head().unwrap();
+        let head = metadata::commit::read_head(&cs, &engine).unwrap();
+        let mut w = chunk_store::file::FileWriter::new();
+        w.write(&cs, &data(71, 3000)).unwrap();
+        let mut entries = Vec::new();
+        chunk_store::file::for_each_entry(&cs, to_id(file), |id, len| entries.push((id, len))).unwrap();
+        for (id, len) in entries {
+            w.push_chunk(&cs, id, len).unwrap();
+        }
+        let root = w.finish(&cs).unwrap();
+        let mut literal = None;
+        chunk_store::file::for_each_entry(&cs, root, |id, _| {
+            literal.get_or_insert(id);
+        })
+        .unwrap();
+        let view = Some(View { kind: VIEW_TAR_V1, root: ObjectKey(root.0) });
+        let c = Commit { tree: head.root, parents: vec![head.commit], time: 1, node: [0; 16], message: None, view };
+        let key = metadata::store_io::put_object(&cs, metadata::kinds::K_COMMIT, &c.encode()).unwrap();
+        cs.commit_branch(&log, to_id(&key), metadata::kinds::K_COMMIT, &engine.note, None).unwrap();
+        drop((node_io, log));
+        cs.close().unwrap();
+        (key, literal.unwrap())
+    }
+
+    /// D-2 of Phase 49: scrub reads every object of the view of a commit (the
+    /// verify pass follows the view link), and a damaged chunk of the view
+    /// is reported with the view named as its use.
+    #[test]
+    fn scrub_checks_the_tar_view_of_a_commit() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let dir = new_store();
+        let store = dir.path();
+        let file = commit_file(store, 1, "f", &data(70, 100_000));
+        let (commit, literal) = commit_view(store, &file);
+        let clean = scrub(&app, store, false).unwrap();
+        assert!(clean.is_clean(), "{clean:?}");
+
+        damage(store, &literal);
+        let report = scrub(&app, store, false).unwrap();
+        assert_eq!(report.bad_objects, 1, "{report:?}");
+        let e = entry_of(&report, &literal);
+        assert_eq!(e.error, "damaged");
+        assert_eq!(e.via.first().map(String::as_str), Some("live"), "{:?}", e.via);
+        assert_eq!(e.files, [FileUse { path: view_path(&commit), ..live("") }], "the use is the view of the commit");
+        assert!(view_path(&commit).starts_with("(tar view of commit "));
     }
 
     /// A tag on the head commit of the branch of this host, with the name

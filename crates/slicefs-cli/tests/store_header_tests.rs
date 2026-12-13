@@ -310,7 +310,7 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
         let key = metadata::store_io::put_object(&cs, metadata::kinds::K_ROOT, &root).unwrap();
         // A commit object whose tree is the planted root, durable before the
         // head record that names it.
-        let commit = Commit { tree: key, parents: vec![], time: 0, node: [0; 16], message: None };
+        let commit = Commit { tree: key, parents: vec![], time: 0, node: [0; 16], message: None, view: None };
         let mut w = NodeWriter::new(std::sync::Arc::clone(&cs));
         let commit_key = write_commit(&mut w, &commit);
         w.result().unwrap();
