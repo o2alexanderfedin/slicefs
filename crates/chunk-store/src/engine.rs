@@ -658,6 +658,14 @@ impl ChunkStore {
         })
     }
 
+    /// The counts of the base lookup of a lean writer (D-9 of Phase 49): the
+    /// reads of its base snapshot objects from the backend (on S3, GETs),
+    /// the bases that did not read, and the lookups that found a pack.
+    /// `None` for a front that is not a lean writer, or that is closed.
+    pub fn base_counts(&self) -> Option<storage_engine::dedup::BaseCounts> {
+        self.with_writer(|w| Ok(w.base_lookup().map(storage_engine::dedup::BaseLookup::counts))).ok().flatten()
+    }
+
     /// Renews the lease of the writer, or the hold of a reader. Call it at a
     /// fixed time. A lost lease is an error, and stops all later writes.
     pub fn renew(&self) -> Result<()> {
@@ -849,6 +857,52 @@ mod tests {
                 x as u8
             })
             .collect()
+    }
+
+    /// No links: each object is a leaf.
+    struct NoLinks;
+
+    impl storage_engine::Refs for NoLinks {
+        fn refs(&self, _kind: u8, _data: &[u8]) -> storage_engine::Result<Vec<(ObjectId, u8)>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// D-9 of Phase 49: a lean front finds a chunk of 1 MiB (a pack of its
+    /// own) in its base snapshot, stores no copy, and gives the counts of the
+    /// lookup; another front gives none.
+    #[test]
+    fn a_lean_front_counts_its_base_lookups() {
+        let _dog = watchdog("a_lean_front_counts_its_base_lookups", Duration::from_secs(120));
+        let dir = tempfile::tempdir().unwrap();
+        let m = Arc::new(MemShared::new());
+        let s = mem_store(&m, dir.path());
+        let big = xorshift(MIB, 0x5eed);
+        let w = Writer::open(&s).unwrap();
+        let id = w.put(&big).unwrap();
+        let base = w.publish_with_snapshot("base", id, 0, b"", &NoLinks).unwrap().snap.expect("a snapshot object");
+        w.close().unwrap();
+        let packs = || {
+            let mut n = 0;
+            m.each(&mut |_| {
+                n += 1;
+                Ok(())
+            })
+            .unwrap();
+            n
+        };
+        let before = packs();
+
+        let cs = ChunkStore::open_lean(s.clone(), &[base], Options::default()).unwrap();
+        assert_eq!(cs.put(&big).unwrap(), id);
+        let counts = cs.base_counts().expect("a lean front has counts");
+        assert_eq!(counts, storage_engine::dedup::BaseCounts { reads: 1, unread: 0, found: 1 });
+        cs.close().unwrap();
+        assert_eq!(packs(), before, "the chunk is not stored again");
+
+        let plain = ChunkStore::new(s, Options::default()).unwrap();
+        assert_eq!(plain.base_counts(), None, "a front that is not lean has no base lookup");
+        plain.close().unwrap();
     }
 
     #[test]

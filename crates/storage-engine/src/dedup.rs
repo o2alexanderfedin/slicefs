@@ -246,6 +246,18 @@ pub struct BaseLookup {
     cache_peak: AtomicUsize,
 }
 
+/// The counts of a [`BaseLookup`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BaseCounts {
+    /// The reads of the base snapshot objects from the backend (on S3, the
+    /// GETs): see [`BaseLookup::reads`].
+    pub reads: u64,
+    /// The bases that were gone or damaged.
+    pub unread: u64,
+    /// The lookups that found a pack.
+    pub found: u64,
+}
+
 impl BaseLookup {
     /// Opens a reader of each of `snaps` (newest first). Each base gets an
     /// equal part of `t.base_page_cache_bytes` for its page cache. A base
@@ -329,6 +341,11 @@ impl BaseLookup {
     /// The lookups that found a pack.
     pub fn found(&self) -> u64 {
         self.found.load(Ordering::Relaxed)
+    }
+
+    /// The counts of the lookup, for a report (`seed` prints them).
+    pub fn counts(&self) -> BaseCounts {
+        BaseCounts { reads: self.reads(), unread: self.unread(), found: self.found() }
     }
 
     /// The bytes of the pages in the caches of all bases now.
