@@ -236,6 +236,34 @@ fn hold_writes_parks_pack_writes_until_released() {
     assert_eq!(m.fired(Switch::HoldWrites), 1);
 }
 
+/// With no cap, the end of the hold or a crash ends a held call.
+#[test]
+fn hold_with_no_cap_ends_only_at_release_or_crash() {
+    let m = Arc::new(MemShared::new());
+    let a = put(&m, 1, 4);
+    m.hold_with_no_cap(true);
+    m.hold_writes(true);
+    let write = |n| {
+        let m = m.clone();
+        std::thread::spawn(move || m.write(name(n, 4), &[n as u8; 4]))
+    };
+    let t = write(2);
+    wait_for(|| m.held_writes(), 1);
+    m.hold_writes(false);
+    t.join().unwrap().unwrap();
+    assert_eq!(packs(&m), [a, name(2, 4)]);
+    // A crash also ends a held call with no cap.
+    m.hold_writes(true);
+    let t = write(3);
+    wait_for(|| m.held_writes(), 1);
+    m.crash();
+    assert_eq!(kind(t.join().unwrap()), ErrorKind::Io);
+    assert_eq!(m.held_writes(), 0);
+    m.hold_writes(false);
+    m.hold_with_no_cap(false);
+    assert_eq!(packs(&m), [a, name(2, 4)]);
+}
+
 #[test]
 fn hold_swaps_parks_swaps_until_released() {
     let m = Arc::new(MemShared::new());
