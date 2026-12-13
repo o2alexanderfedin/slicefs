@@ -2445,4 +2445,48 @@ mod tests {
         let r = Reader::open_tag(&s, "t", false).unwrap();
         assert!(read_all(&r).unwrap() > 0);
     }
+
+    /// #540, a pack of the source that moved before the hold (it is gone,
+    /// with a `moved/` record), and the copy of the record that a dead
+    /// collector condemned: the build follows the record, cannot hold the
+    /// copy, and copies what it needs to a new pack, with no wait.
+    #[test]
+    fn a_snapshot_tag_copies_from_a_condemned_pack_of_a_moved_record() {
+        use crate::conformance::{Rng, TestRefs, blob, move_pack, put_tree, read_all, shape};
+        use crate::manual_clock::ManualClock;
+        let m = Arc::new(storage::mem_shared::MemShared::new());
+        let mut s = Store::new(m.clone(), m.clone(), std::env::temp_dir());
+        let clock: Arc<dyn crate::store::Clock> = ManualClock::new();
+        s.clock = clock;
+        let w = Writer::open_branch(&s, "a", &mut |_, _| Ok(())).unwrap();
+        for n in 0..30 {
+            w.put(&blob(1000 + n)).unwrap();
+        }
+        let root = put_tree(&w, &shape(&mut Rng::new(16), 40), &mut || Ok(())).unwrap();
+        let source = w.commit(root, 2, b"source").unwrap();
+        w.close().unwrap();
+        let moved: Vec<PackName> = source
+            .packs
+            .iter()
+            .map(|p| move_pack(&s, *p, crate::Origin { writer: WriterId(0x5eed), num: 1 }).unwrap())
+            .collect();
+        set_gc(&s, &Gc { owner: 77, seq: 1, round: 1, condemned: moved.clone(), ..Gc::default() });
+
+        let from = Reader::open_branch(&s, "a", true).unwrap();
+        let w = Writer::open_bare(&s).unwrap();
+        let start = s.clock.now();
+        let tag = w.publish_from_with_snapshot("t", &from, root, 2, b"tag", &TestRefs).unwrap();
+        assert_eq!(s.clock.now(), start, "the tag did not wait");
+        for p in &tag.packs {
+            assert!(!moved.contains(p), "the tag names the condemned pack {p}");
+            assert!(!source.packs.contains(p), "the tag names the gone pack {p}");
+            assert_eq!(s.table(*p).unwrap().expect("a pack of the tag is there").origin.writer, w.id());
+        }
+        w.close().unwrap();
+        from.close().unwrap();
+        s.delete_branch("a").unwrap();
+        s.packs.remove(&moved).unwrap();
+        let r = Reader::open_tag(&s, "t", false).unwrap();
+        assert!(read_all(&r).unwrap() > 0);
+    }
 }
