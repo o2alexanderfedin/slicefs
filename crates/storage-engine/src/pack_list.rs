@@ -722,7 +722,7 @@ pub fn find_in(store: &Store, list: SnapName, want: &[PackName]) -> Result<Vec<P
 /// All packs of the list `base` with `added` and without `removed` (each in
 /// rising order of the key), in RAM. Only for the build of a snapshot
 /// object, which holds the packs of its dictionary (`snap_make`).
-pub fn merged_vec(store: &Store, base: Option<SnapName>, added: &[PackName], removed: &[PackName]) -> Result<Vec<PackName>> {
+pub fn changed_vec(store: &Store, base: Option<SnapName>, added: &[PackName], removed: &[PackName]) -> Result<Vec<PackName>> {
     let gone = |p: &PackName| removed.binary_search(p).is_ok();
     let mut packs = Vec::new();
     if let Some(name) = base {

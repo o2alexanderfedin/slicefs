@@ -19,7 +19,7 @@ use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
 use crate::liveness::{Alive, Verdict, judge};
 use crate::pack::{self, ENTRY, Loc, Origin, TAIL};
-use crate::pack_list::{ListBuilder, Merged, commit_packs, find_in, list_of, merged_vec};
+use crate::pack_list::{ListBuilder, Merged, commit_packs, find_in, list_of, changed_vec};
 use crate::reader::{Places, Reader, read_located};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::snap_make::{self, Built, GetMany};
@@ -1803,7 +1803,7 @@ impl Writer {
             let base = self.head_list()?;
             let d = self.delta(base, &fresh)?;
             // The build holds the packs of its dictionary (`snap_make`).
-            merged_vec(&self.store, base, &d.added, &d.removed)?
+            changed_vec(&self.store, base, &d.added, &d.removed)?
         };
         let (built, _flight) = self.build_snapshot(root, kind, refs, &packs, &|ids| self.get_many(ids), None, None)?;
         let commit = Commit {
@@ -2171,7 +2171,7 @@ impl Writer {
             Some(refs) => {
                 // The build of a snapshot object holds the packs of its
                 // dictionary (`snap_make`), so here the list is in RAM.
-                let packs = merged_vec(&self.store, base, &d.added, &d.removed)?;
+                let packs = changed_vec(&self.store, base, &d.added, &d.removed)?;
                 let (built, flight) = self.build_snapshot(root, kind, refs, &packs, &|ids| self.get_many(ids), None, None)?;
                 (Some(built.name), None, flight)
             }
