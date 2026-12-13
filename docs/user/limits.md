@@ -243,8 +243,16 @@ object damages. See [Check a store with scrub](scrub.md).
   writable mount refuses a new name that is not UTF-8 (see "Files and
   names" above).
 - [#547](https://github.com/o2alexanderfedin/slicefs/issues/547): the open
-  of a mount on S3 reads the store header 5 times. A tag mount still reads
-  its snapshot object with one GET.
+  of a mount on S3 reads the store header 5 times. Each header read also
+  reads the pack list of the header commit (one more GET). A tag mount
+  still reads its snapshot object with one GET.
+- A seed keeps its sort files and its hard-link map in the scratch folder
+  `slicefs-seed` in the temporary folder of the system. Where that folder is
+  in RAM (tmpfs), these files stay in RAM. On a host with many users, the
+  first user makes the folder. A seed of another user that needs the folder
+  can then fail with a permission error. Nothing removes the files that a
+  crash leaves there. A `--tar-view` build uses a new folder for each run
+  and removes it at the end.
 - [#566](https://github.com/o2alexanderfedin/slicefs/issues/566): each put
   makes a new zstd context. This uses most of the time of a seed, so
   `seed --jobs` gives only a small gain.

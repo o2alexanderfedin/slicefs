@@ -227,7 +227,7 @@ Notes on the third way:
 - A store that this release can only read refuses `--root` and `--commit --temp`.
 - Without `--root`, the mount writes the branch of this host. The mount makes the branch if it is not there.
 - A mount of a tag, a pin or a temp branch prints one line at its start: `Ref: <id> (<name>), tag, read-only.` or `Ref: <id> (-), temp, writable.` (`<name>` is `-` for a ref with no name).
-- A mount of a tag or a pin tells the kernel to keep the attributes, the names, the directory listings and the file data with no expiry (a time to live of 365 days). The commit of a tag never changes. A second read of a file, a `stat` or an `ls` then sends no request to the mount. The mount takes no store lock (it still takes `ctl/mounted.lock` of this machine), and it writes only its hold lease.
+- A mount of a tag or a pin tells the kernel to keep these items with no expiry (a time to live of 365 days): the attributes, the names, the directory listings and the file data. The commit of a tag never changes. A second read of a file, a `stat` or an `ls` then sends no request to the mount. A test checked this on Linux FUSE. It was not tested on macOS with FUSE-T. The mount takes no store lock (it still takes `ctl/mounted.lock` of this machine), and it writes only its hold lease.
 - A thread of the mount renews the hold of a tag or a pin. If the hold is lost, the mount prints `the hold on <name> is lost: reads of data that the collector freed fail with an error; unmount this mount`.
 - A mount takes the lock `ctl/mounted.lock`, except a `--read-only` mount. For an S3 store, the folder `ctl` is in the folder of the store in `--local-dir`. A second mount of the same store on the same machine is refused with `<store>/ctl/mounted.lock is held by another process: another mount of this store runs on this machine`. The lock is local to one machine. A second writer of the same branch on another machine is stopped by the lease of the branch.
 
@@ -239,7 +239,7 @@ slicefs mount <mountpoint> --store <store> --root <tag> --tar
 
 This shows the stored tar view of a tag or a pin as one read-only file.
 
-- The file is `<name>.tar`, where `<name>` is the name of the tag or the pin. When the ref has no name, or the name has a `/`, or the name with `.tar` is longer than 255 bytes, the file is `<id>.tar` with the ID of the ref.
+- The file is `<name>.tar`, where `<name>` is the name of the tag or the pin. The file is `<id>.tar`, with the ID of the ref, in these cases: the ref has no name, the name has a `/`, or the name with `.tar` is longer than 255 bytes.
 - The bytes are the same as the output of `slicefs root tar`. A read reads only the chunks that it needs, and the kernel keeps what it read.
 - The file has mode 0444. A write gives "Read-only file system".
 - At the start, the mount prints `Tar view: <name>.tar (<n> bytes), read-only.`

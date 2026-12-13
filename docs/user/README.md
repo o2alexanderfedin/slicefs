@@ -56,7 +56,7 @@ With `--dedup-from`, `seed` writes the counts of the lookups on stderr: `dedup-f
 slicefs import [OPTIONS] <STORE> <INPUT>
 ```
 
-`import` reads a tar archive (ustar, GNU or pax) and stores its tree as a new tag with a snapshot object and no parent, as a seed into a store with data does. `INPUT` is a file, or `-` for stdin: the command reads the archive in one pass. If the store is not there, `import` makes it with the default header (hash `blake3-256`, chunk profile 4/8/32 KiB). `import` has no `--hash` and no `--chunk-profile`. The command prints the ID of the tag, and the name if the tag has one.
+`import` reads a tar archive (ustar, GNU or pax). It stores the tree of the archive as a new tag with a snapshot object and no parent, as a seed into a store with data does. `INPUT` is a file, or `-` for stdin: the command reads the archive in one pass. If the store is not there, `import` makes it with the default header (hash `blake3-256`, chunk profile 4/8/32 KiB). `import` has no `--hash` and no `--chunk-profile`. The command prints the ID of the tag, and the name if the tag has one.
 
 - `--name NAME`, `--dedup-from REF` and the name rule are the same as for `seed`.
 - `--tar-view` also keeps the bytes of the archive as the tar view of the commit. `slicefs root tar` then writes the input bytes again, also the bytes after the end blocks. No file data is stored two times.

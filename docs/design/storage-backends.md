@@ -371,9 +371,8 @@ same form and the same key space `snap/<h2>/<hex>` (see
   list object that is not there.
 - **Reads.** A reader reads the index, then one page at a time. A lookup in
   a page needs one Retrieve of that page.
-- **Collector.** The collector deletes a list object as a snapshot object.
-  The device step "exists" can check the pages of a list in a batch. The
-  host checks each result, as for each device step.
+- **Collector.** The collector deletes a list object as it deletes a
+  snapshot object.
 - No code does this. The NVMe backend is #558. It is not in v2.6.
 
 ### What the lab has

@@ -439,9 +439,9 @@ collector treats these objects as it treats snapshot objects:
   delete. The origin floor keeps the objects of a list that a writer makes
   now, also when the writer stops between its list write and its swap.
 - The collector reads a list one page at a time. It puts the packs that live
-  commits name into an external sort (sorted runs in the scratch folder) and
-  joins the sort with the stored packs in one merge walk. Thus no set of
-  named packs stays in RAM.
+  commits name into an external sort (sorted runs in the scratch folder).
+  Then it joins the sort with the stored packs in one merge walk. Thus no
+  set of named packs stays in RAM.
 - A read of the list of a live commit that gives damage is counted
   (`lists_damaged`). The list objects stay, and the collector walks that
   commit as any other commit.
@@ -642,12 +642,12 @@ snapshots that its caller gives, newest first (see "A lean writer" in
 snapshots.
 
 A reader of a snapshot commit (a tag mount, for example) copies a small
-snapshot object (at most `Tuning::snapshot_whole_max`, 64 MiB by default)
-whole into a local scratch file with one GET. It opens a
-large object with one ranged GET. It reads no pack table of the commit
-(`decision one-get = snapshot-object`). It keeps the pages that it read in
-a page cache of `Tuning::snapshot_cache` bytes (64 MiB by default), and it
-holds no lock over a backend read. The cache drops the oldest page first
+snapshot object whole into a local scratch file with one GET. A small object
+has at most `Tuning::snapshot_whole_max` bytes (64 MiB by default). The
+reader opens a large object with one ranged GET. It reads no pack table of
+the commit (`decision one-get = snapshot-object`). It keeps the pages that
+it read in a page cache of `Tuning::snapshot_cache` bytes (64 MiB by
+default). It holds no lock over a backend read. The cache drops the oldest page first
 (FIFO), so a page that each lookup uses can be read again (#573).
 
 A snapshot tag that `publish_from_with_snapshot` makes from a held plain

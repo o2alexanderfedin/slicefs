@@ -74,7 +74,7 @@ needs a version 2 writer. Version 1 never changes.
     name of at most 100 bytes goes into the ustar field as it is, with no
     pax record. When a `path` or `linkpath` record holds a value that is not
     UTF-8, the pax header gets one `hdrcharset=BINARY` record as its first
-    record, and the values are the raw bytes. A pax header with only UTF-8
+    record. The values are then the raw bytes. A pax header with only UTF-8
     values has no `hdrcharset` record.
 
 GNU tar 1.34 and bsdtar 3.5.3 read the golden vectors (the test
@@ -226,9 +226,9 @@ ref.
 of a tag or a pin as a fixed-commit mount and shows one read-only file.
 
 - The file is `NAME.tar`, where `NAME` is the name of the tag or pin.
-  When the ref has no name, or the name has a `/`, or the name with `.tar`
-  is longer than 255 bytes, the file is `ID.tar` with the ID text of the
-  ref.
+  The file is `ID.tar`, with the ID text of the ref, in these cases: the
+  ref has no name, the name has a `/`, or the name with `.tar` is longer
+  than 255 bytes.
 - The bytes of the file are the stored view of the commit: the same bytes as
   `slicefs root tar`. A read at an offset reads only the chunks of the view
   that it needs. Nothing reads the whole view, and nothing makes a view at
@@ -242,6 +242,8 @@ of a tag or a pin as a fixed-commit mount and shows one read-only file.
 - The mount takes the hold lease of a fixed-commit mount and no store lock.
 - The open of the mount reads one snapshot object with one GET and reads no
   pack table. On S3 the open also reads the store header 5 times (#547).
+  Each header read also does one GET of the pack-list object of the commit
+  of `sys/format`.
 
 The mount refuses these cases, with exit status 1, and writes nothing:
 

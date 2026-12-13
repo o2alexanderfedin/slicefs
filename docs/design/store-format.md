@@ -219,13 +219,16 @@ These lines accept these points:
   already is a success only when its tree is the same.
 - `one-get`: a reader of a snapshot commit does exactly one GET of the
   snapshot object and reads no pack table. The read of the tag record
-  counts separately.
+  counts separately. The reads of the store header also count separately.
+  On S3, the open of a mount reads the header 5 times (#547). Each header
+  read also does one GET of the pack-list object of the commit of
+  `sys/format` (in `snap/`).
 - `snapshot-pack-list`: a snapshot commit keeps only the name of its
   snapshot object in its record. The dictionary of the snapshot object is
   its pack list.
-- `seed-dedup`: a seed into a store with data looks up an object that its
-  dedup map does not have in the location tables of the snapshot objects of
-  `--dedup-from`.
+- `seed-dedup`: a seed into a store with data can miss an object in its
+  dedup map. Then it looks up the object in the location tables of the
+  snapshot objects of `--dedup-from`.
 - `commit-pack-list`: no commit record holds a pack list. A plain commit
   names a paged pack-list object. Two consecutive commits share the pages
   that did not change. One-entry packs for objects of 1 MiB or more do not
@@ -482,8 +485,13 @@ The tail (164 bytes, `TAIL`):
 | 140 | 16 | short hash of the head, the roots and the tail up to this field |
 | 156 | 8 | magic `slfssnap` |
 
-- A reader reads the last 64 KiB first: the tail and the roots of a small
-  object, or all of it. Then it reads only the pages that a lookup needs.
+- A reader (`SnapFile`) copies a small object whole into a scratch file of
+  the local disk, with one GET. A small object has at most
+  `Tuning::snapshot_whole_max` bytes (64 MiB by default).
+- A reader opens a longer object by ranges. First it does one GET of the
+  tail and the roots. This first read is 1/32 of the object length, at
+  least 64 KiB (`FIRST_READ`) and at most 4 MiB. Then it reads only the
+  pages that a lookup needs.
 - The tail hash covers the head, the roots and the tail. A root entry has the
   hash of the page or the index page that it points to, and an index entry
   the hash of its page. Thus a changed byte in the head, an index or a page
