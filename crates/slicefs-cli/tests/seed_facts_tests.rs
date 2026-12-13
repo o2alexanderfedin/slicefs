@@ -103,6 +103,13 @@ fn make_raw_name(dir: &Path, name: &[u8], data: &[u8]) -> bool {
     }
 }
 
+/// Run the system tool `tool` with `args`, then `path`, then `tail` (no
+/// `unsafe` libc call in the test). It must succeed.
+fn run_tool(tool: &str, args: &[&str], path: &Path, tail: &[&str]) {
+    let out = std::process::Command::new(tool).args(args).arg(path).args(tail).output().unwrap_or_else(|e| panic!("{tool}: {e}"));
+    assert!(out.status.success(), "{tool} {}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
+}
+
 /// Set the mtime of `path` (a file or a directory) to `secs` after the epoch.
 fn set_mtime(path: &Path, secs: u64) {
     let f = std::fs::File::open(path).unwrap();
@@ -257,9 +264,7 @@ fn fifos_are_stored_and_sockets_skipped() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("f"), b"a file").unwrap();
     let fifo = src.join("fifo");
-    let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-    // SAFETY: `c` is a valid NUL-terminated path that lives for the call.
-    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o640) }, 0, "mkfifo: {}", std::io::Error::last_os_error());
+    run_tool("mkfifo", &["-m", "640"], &fifo, &[]);
     let perms = std::os::unix::fs::PermissionsExt::mode(&std::fs::symlink_metadata(&fifo).unwrap().permissions()) & 0o7777;
     let _sock = std::os::unix::net::UnixListener::bind(src.join("sock")).unwrap();
     let store = dir.path().join("store");
@@ -306,4 +311,33 @@ fn a_huge_directory_is_sorted_in_scratch() {
     let names: Vec<Vec<u8>> = children(&meta, 1).into_iter().map(|(n, _)| n).collect();
     assert_eq!(names.len(), N + 1);
     assert_eq!(meta.get_inode(ino_at(&meta, b"n")).unwrap().ino, 2, "the first name in byte order is the first inode");
+}
+
+const S_IFCHR: u32 = 0o020_000;
+const S_IFBLK: u32 = 0o060_000;
+
+/// Devices follow the owner answer to Q-49-2: the stored `rdev` is the
+/// Linux kernel `new_encode_dev` form of the major and minor numbers. Only
+/// root can make a device, so it runs in Docker as root.
+#[test]
+#[ignore = "needs root: run.sh seed-root"]
+fn devices_are_stored_by_the_rdev_rule() {
+    let _dog = common::watchdog("devices_are_stored_by_the_rdev_rule", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    run_tool("mknod", &["-m", "644"], &src.join("char"), &["c", "1", "3"]);
+    run_tool("mknod", &["-m", "640"], &src.join("block"), &["b", "7", "0"]);
+    let store = dir.path().join("store");
+    let stats = seed_opts(&app, &store, &src, &seed::SeedOptions::default());
+    assert_eq!(stats.devices, 2, "{stats:?}");
+
+    let (meta, _, _) = stored(&app, &store);
+    let c = meta.get_inode(ino_at(&meta, b"char")).unwrap();
+    assert_eq!((c.mode, c.rdev), (S_IFCHR | 0o644, 0x103), "char (1, 3): mode {:o} rdev {:#x}", c.mode, c.rdev);
+    let b = meta.get_inode(ino_at(&meta, b"block")).unwrap();
+    assert_eq!((b.mode, b.rdev), (S_IFBLK | 0o640, 0x700), "block (7, 0): mode {:o} rdev {:#x}", b.mode, b.rdev);
+    assert_eq!(slicefs::tar::tree::rdev_numbers(c.rdev), (1, 3), "the tar walk reads the numbers back");
+    assert_eq!(counts(&meta, 1), (0, 0, 2));
 }

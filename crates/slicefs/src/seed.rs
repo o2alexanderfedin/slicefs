@@ -686,6 +686,18 @@ impl Walk<'_> {
     }
 }
 
+/// The stored `rdev` of the host device number `host` (`st_rdev`), by the
+/// owner answer to Q-49-2: the Linux kernel `new_encode_dev` form (the form
+/// that FUSE gives; [`crate::tar::tree::rdev_numbers`] reads it back). Bits
+/// 8 to 19 hold the 12-bit major number; bits 0 to 7 and 20 to 31 hold the
+/// 20-bit minor number. A seed on macOS reads the major and minor numbers of
+/// the host value and stores them in this form. `Err((major, minor))` when a
+/// number does not fit (major above 4095, minor above 1048575).
+pub fn stored_rdev(host: u64) -> Result<u32, (u64, u64)> {
+    let _ = host;
+    Err((0, 0))
+}
+
 /// The key of a source inode in the hard-link map: its device and inode
 /// numbers.
 fn link_key(fs_meta: &std::fs::Metadata) -> [u8; 16] {
@@ -821,6 +833,35 @@ mod tests {
 
     fn make_tempdir() -> TempDir {
         tempfile::tempdir().expect("failed to create tempdir")
+    }
+
+    /// [`stored_rdev`] is the inverse of the decode of the tar walk at the
+    /// edges of each field, for the host form of this OS.
+    #[test]
+    fn stored_rdev_at_the_field_edges() {
+        let host = |major: u64, minor: u64| -> u64 {
+            if cfg!(target_os = "macos") {
+                (major << 24) | minor
+            } else {
+                // The glibc `makedev`.
+                ((major & 0xfff) << 8) | ((major & !0xfff) << 32) | (minor & 0xff) | ((minor & !0xff) << 12)
+            }
+        };
+        let cases = [(0, 0, 0x0000_0000), (0, 0xff, 0x0000_00ff), (1, 0, 0x0000_0100), (1, 3, 0x0000_0103), (7, 0, 0x0000_0700), (0xff, 0, 0x0000_ff00), (0, 0x100, 0x0010_0000), (0, 0xf_ffff, 0xfff0_00ff), (0xff, 0xf_ffff, 0xfff0_ffff)];
+        for (major, minor, want) in cases {
+            assert_eq!(stored_rdev(host(major, minor)), Ok(want), "({major}, {minor})");
+            assert_eq!(crate::tar::tree::rdev_numbers(want), (major as u32, minor as u32));
+        }
+        if cfg!(target_os = "macos") {
+            // A macOS minor has 24 bits: past 20 bits it does not fit.
+            assert_eq!(stored_rdev(host(1, 0x10_0000)), Err((1, 0x10_0000)));
+            // A negative dev_t (sign-extended to 64 bits) is read as 32 bits.
+            assert_eq!(stored_rdev(0xffff_ffff_ff00_0003), Ok(0x0000_ff03));
+        } else {
+            assert_eq!(stored_rdev(host(0xfff, 0xf_ffff)), Ok(0xffff_ffff));
+            assert_eq!(stored_rdev(host(0x1000, 0)), Err((0x1000, 0)), "a major of 13 bits does not fit");
+            assert_eq!(stored_rdev(host(0, 0x10_0000)), Err((0, 0x10_0000)), "a minor of 21 bits does not fit");
+        }
     }
 
     /// Seed an empty directory — store/pack/ and the branch of this host are made.
