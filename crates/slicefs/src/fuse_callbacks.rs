@@ -10,6 +10,7 @@
 //! (`tests/fuse_mount_tests.rs`) covers these callbacks.
 
 use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::io;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -427,7 +428,7 @@ impl Filesystem for MountedFs {
             // the directory is built).
             let r = serve(&fs, || {
                 fs.readdir_handle(ino, fh, offset, &mut |entry_ino, kind, name, next_offset| {
-                    if reply.add(INodeNo(entry_ino), next_offset, kind, name) {
+                    if reply.add(INodeNo(entry_ino), next_offset, kind, OsStr::from_bytes(name)) {
                         return std::ops::ControlFlow::Break(());
                     }
                     std::ops::ControlFlow::Continue(())

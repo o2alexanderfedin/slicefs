@@ -490,7 +490,7 @@ fn a_directory_handle_keeps_its_commit() {
     assert!(poll(&f));
     let mut seen = Vec::new();
     f.fs.readdir_handle(1, dh, 0, &mut |_, _, name, _| {
-        seen.push(name.to_owned());
+        seen.push(String::from_utf8_lossy(name).into_owned());
         std::ops::ControlFlow::Continue(())
     })
     .unwrap();
@@ -501,7 +501,7 @@ fn a_directory_handle_keeps_its_commit() {
     // A directory handle that is not known lists the current commit.
     let mut seen = Vec::new();
     f.fs.readdir_handle(1, 987_654, 0, &mut |_, _, name, _| {
-        seen.push(name.to_owned());
+        seen.push(String::from_utf8_lossy(name).into_owned());
         std::ops::ControlFlow::Continue(())
     })
     .unwrap();

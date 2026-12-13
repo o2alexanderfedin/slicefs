@@ -5303,6 +5303,16 @@ impl SliceFsFilesystem {
         String::from_utf8(raw_bytes).map_err(|_| libc::EINVAL)
     }
 
+    /// RED stub (plan 49-15): the target of a symbolic link as bytes.
+    pub fn readlink_bytes(&self, ino: u64) -> Result<Vec<u8>, i32> {
+        self.simulate_readlink(ino).map(String::into_bytes)
+    }
+
+    /// RED stub (plan 49-15): lookup of the name bytes `name`.
+    pub fn lookup_bytes(&self, parent: u64, name: &[u8]) -> Result<(u64, InodeMeta), i32> {
+        self.test_lookup(parent, std::str::from_utf8(name).unwrap_or(""))
+    }
+
     // ── Testable wrappers for FUSE callbacks ─────────────────────────────────
 
     /// Get inode attributes. Returns `InodeMeta` on success.
@@ -5354,7 +5364,7 @@ impl SliceFsFilesystem {
     pub fn test_readdir(&self, ino: u64, offset: u64) -> Result<Vec<(u64, FileType, String)>, i32> {
         let mut result = Vec::new();
         self.readdir_entries(ino, offset, &mut |child, kind, name, _| {
-            result.push((child, kind, name.to_string()));
+            result.push((child, kind, String::from_utf8_lossy(name).into_owned()));
             ControlFlow::Continue(())
         })?;
         Ok(result)
@@ -5372,12 +5382,12 @@ impl SliceFsFilesystem {
         &self,
         ino: u64,
         offset: u64,
-        f: &mut dyn FnMut(u64, FileType, &str, u64) -> ControlFlow<()>,
+        f: &mut dyn FnMut(u64, FileType, &[u8], u64) -> ControlFlow<()>,
     ) -> Result<(), i32> {
         if let Some(v) = self.served() {
             return v.fs().readdir_entries(ino, offset, f);
         }
-        self.dir_page(ino, None, 0, offset, f)
+        self.dir_page(ino, None, 0, offset, &mut |c, k, n, o| f(c, k, n.as_bytes(), o))
 
     }
 
@@ -5421,7 +5431,7 @@ impl SliceFsFilesystem {
         ino: u64,
         fh: u64,
         offset: u64,
-        f: &mut dyn FnMut(u64, FileType, &str, u64) -> ControlFlow<()>,
+        f: &mut dyn FnMut(u64, FileType, &[u8], u64) -> ControlFlow<()>,
     ) -> Result<(), i32> {
         // The directory handle keeps the view that it was opened on, so the
         // pages of one listing come from one commit.
@@ -5437,7 +5447,7 @@ impl SliceFsFilesystem {
         };
         let mut page = Vec::new();
         let mut keep = |child: u64, kind: FileType, name: &str, next: u64| {
-            let r = f(child, kind, name, next);
+            let r = f(child, kind, name.as_bytes(), next);
             if r.is_continue() {
                 page.push((next, name.to_string()));
             }
@@ -6288,7 +6298,7 @@ mod tests {
                 if got.len() == room {
                     return ControlFlow::Break(());
                 }
-                got.push((name.to_string(), next));
+                got.push((String::from_utf8(name.to_vec()).unwrap(), next));
                 ControlFlow::Continue(())
             })
             .unwrap();
@@ -6329,7 +6339,7 @@ mod tests {
                 if got.len() == 4 {
                     return ControlFlow::Break(());
                 }
-                got.push((name.to_string(), next));
+                got.push((String::from_utf8(name.to_vec()).unwrap(), next));
                 ControlFlow::Continue(())
             })
             .unwrap();
@@ -6385,7 +6395,7 @@ mod tests {
                 if got.len() == 4 {
                     return ControlFlow::Break(());
                 }
-                got.push((name.to_string(), next));
+                got.push((String::from_utf8(name.to_vec()).unwrap(), next));
                 ControlFlow::Continue(())
             })
             .unwrap();
