@@ -113,6 +113,7 @@ crates/storage-engine/src/branch_log[.]rs@*@*@host-local@the branch journal in t
 crates/object-core/src/extsort[.]rs@*@*@host-local@the run files of the external sort, host scratch (D8)
 crates/slicefs/src/spill_map[.]rs@*@*@host-local@the run files of a spill map, host scratch
 crates/slicefs/src/tar/tree[.]rs@-|flush|read@*@host-local@the path log of the hard links of a tar walk, host scratch
+crates/slicefs/src/seed[.]rs@store_view@*@host-local@the scratch folder of the tar walk of a seed view (removed at the end), host scratch
 crates/storage-engine/src/snapshot[.]rs@*@*@host-local@the spool file and scratch files of a snapshot object build, host scratch
 crates/storage-engine/src/snap_make[.]rs@make_keeping@*@host-local@the spool file of the snapshot object of a commit, host scratch, read back and sent to the backend
 crates/storage-engine/src/pack_list[.]rs@*@*@host-local@the index entries of a pack-list build, host scratch, read back into the index object

@@ -165,6 +165,7 @@ fn content_key(io: StoreIo, commit: &Commit, path: &[u8]) -> ObjectKey {
 /// The system tar extracts `archive` into `dir/out`; the files there have the
 /// bytes of the source.
 fn extract_and_check(dir: &Path, archive: &[u8], src: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
     let file = dir.join("view.tar");
     std::fs::write(&file, archive).unwrap();
     let out = dir.join("out");

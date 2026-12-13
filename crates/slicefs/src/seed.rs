@@ -178,6 +178,8 @@ pub struct SeedStats {
     pub jobs_in_flight_high_water: usize,
     /// The most results that waited in the reorder buffer at one time.
     pub reorder_high_water: usize,
+    /// The counts of the tar view (`--tar-view`), or `None`.
+    pub view: Option<crate::tar::view::ViewStats>,
 }
 
 /// Import a directory tree rooted at `source_dir` into a CAS store at `store_path`.
@@ -457,11 +459,34 @@ fn fill(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, io: &Arc<Mutex
     // Walk the source: its root maps to inode 1 (the pre-created root dir).
     let opts = seed.opts;
     let scratch = opts.scratch.clone().unwrap_or_else(|| std::env::temp_dir().join("slicefs-seed"));
-    let stats = seed_tree(seed.source, &meta_store, cs, opts, scratch)?;
+    let base = scratch.clone();
+    let mut stats = seed_tree(seed.source, &meta_store, cs, opts, scratch)?;
+
+    // The tar view (D-1 of Phase 49): the canonical tar of the tree that was
+    // just stored, made before the commit, so the commit object links it.
+    if opts.tar_view {
+        stats.view = Some(store_view(&meta_store, cs, &base, opts.link_budget.unwrap_or(DEFAULT_LINK_BUDGET))?);
+    }
 
     // Commit the metadata nodes into the chunk store; get the root key.
     meta_store.commit()?;
     Ok((meta_store.head_commit().ok_or("seed: the commit wrote no commit object")?, stats))
+}
+
+/// Stores the tar view of the tree of `meta` and sets it as the view of the
+/// next commit. The hard-link map of the walk spills into a folder of its
+/// own in `base` (its files have no name), and the folder goes when the view
+/// is made.
+fn store_view(meta: &DictMetadataStore, cs: &Content, base: &Path, link_budget: usize) -> SeedResult<crate::tar::view::ViewStats> {
+    std::fs::create_dir_all(base).map_err(|e| format!("seed: scratch folder {}: {e}", base.display()))?;
+    let scratch = tempfile::Builder::new()
+        .prefix("view-")
+        .tempdir_in(base)
+        .map_err(|e| format!("seed: scratch folder in {}: {e}", base.display()))?;
+    let walk = crate::tar::tree::WalkOptions { scratch: scratch.path().to_path_buf(), link_budget };
+    let (root, _, view) = crate::tar::view::build_view(meta, cs, &walk).map_err(|e| format!("seed: the tar view: {e}"))?;
+    meta.set_next_view(Some(metadata::commit::View { kind: metadata::commit::VIEW_TAR_V1, root }));
+    Ok(view)
 }
 
 /// The snapshot objects of the refs of `--dedup-from`, in their order. A ref

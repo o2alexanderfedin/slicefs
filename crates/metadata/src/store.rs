@@ -1307,7 +1307,9 @@ impl DictMetadataStore {
         // and the head stays; the branch still gets that head again, so it
         // covers the records before the cut.
         let (commit_key, commit_time, parent) = {
-            let r = self.refs.lock();
+            let mut r = self.refs.lock();
+            // The view is for this commit only: an unchanged tree drops it.
+            let view = r.next_view.take();
             match r.head {
                 Some((c, t)) if t == root_digest => (c, None, None),
                 head => {
@@ -1317,7 +1319,7 @@ impl DictMetadataStore {
                         time: self.now_secs(),
                         node: r.node_id,
                         message: p.message.take(),
-                        view: None,
+                        view,
                     };
                     drop(r);
                     let parent = commit.parents.first().copied();
@@ -1444,7 +1446,7 @@ impl DictMetadataStore {
     /// next commit writes no commit object (its tree is the tree of the
     /// head, CMT-02), the view is dropped, as the message is.
     pub fn set_next_view(&self, view: Option<View>) {
-        let _ = view;
+        self.refs.lock().next_view = view;
     }
 
     /// Make this store the state of a branch with head `init.head`, node id
