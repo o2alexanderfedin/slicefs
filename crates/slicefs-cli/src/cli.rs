@@ -371,6 +371,12 @@ pub enum Cmd {
         /// does not depend on it.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
         jobs: Option<u16>,
+        /// Also store the canonical tar of the seeded tree (a tar view) and
+        /// link it from the commit. The view holds the tar headers and the
+        /// IDs of the file chunks, so no file data is stored twice.
+        /// `slicefs root tar` then writes these bytes with no tar work.
+        #[arg(long)]
+        tar_view: bool,
     },
 
     /// Run the ref expiry pass on a SliceFS block store.
@@ -671,6 +677,28 @@ pub enum RootCmd {
         #[arg(long, value_name = "N", requires = "snapshot", allow_hyphen_values = true)]
         name: Option<String>,
     },
+    /// Write the canonical tar of the commit of a ref.
+    ///
+    /// When the commit has a tar view (`seed --tar-view`), the command writes
+    /// the stored bytes of the view. Else it makes the canonical tar of the
+    /// tree of the commit (POSIX ustar, entries in byte order of names). The
+    /// two give the same bytes for the same tree. The command holds the
+    /// commit while it reads, so a collector keeps it, also when the ref is
+    /// deleted. For a branch it writes the last commit, not the changes of a
+    /// mount that are not committed yet. It takes no lock, so it also runs
+    /// while the store is mounted.
+    Tar {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The ref: a full ID, a name, or an ID prefix of at least 6 hex
+        /// digits.
+        #[arg(value_name = "REF", allow_hyphen_values = true)]
+        target: String,
+        /// The output file (default, or `-`: stdout). On an error the command
+        /// removes the file.
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
 }
 
 /// The `slicefs pin` subcommands.
@@ -779,7 +807,8 @@ impl Cmd {
             | RootCmd::Keep { store, .. }
             | RootCmd::Delete { store, .. }
             | RootCmd::Log { store, .. }
-            | RootCmd::Commit { store, .. } => store.as_path(),
+            | RootCmd::Commit { store, .. }
+            | RootCmd::Tar { store, .. } => store.as_path(),
             }
         }
         match self {
@@ -887,8 +916,9 @@ mod tests {
     fn test_seed() {
         let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src"]).unwrap();
         match cli.command {
-            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from, jobs } => {
+            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from, jobs, tar_view } => {
                 assert!(jobs.is_none(), "no --jobs: the default count");
+                assert!(!tar_view, "no --tar-view: no view");
                 assert!(format_line.is_empty(), "no --format-line: the header has no extra line");
                 assert!(name.is_none(), "no --name: a new store gets the branch of this host");
                 assert!(dedup_from.is_empty(), "no --dedup-from: no dedup bases");
@@ -912,6 +942,15 @@ mod tests {
                 assert_eq!(name.as_deref(), Some("-rel"));
                 assert_eq!(dedup_from, ["t2", "t1"]);
             }
+            _ => panic!("expected Seed"),
+        }
+    }
+
+    /// `seed --tar-view` is a switch (D-1 of Phase 49).
+    #[test]
+    fn test_seed_tar_view() {
+        match Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--tar-view"]).unwrap().command {
+            Cmd::Seed { tar_view, .. } => assert!(tar_view),
             _ => panic!("expected Seed"),
         }
     }
@@ -1190,6 +1229,24 @@ mod tests {
             }
             _ => panic!("expected Stats after --json"),
         }
+    }
+
+    /// `root tar STORE REF [-o FILE]`: no `-o` is stdout.
+    #[test]
+    fn test_root_tar_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "tar", "S", "v1"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Tar { store, target, out } } => assert_eq!((store, target, out), (PathBuf::from("S"), "v1".to_owned(), None)),
+            _ => panic!("expected Root Tar"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "tar", "S", "-v", "-o", "x.tar"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Tar { target, out, .. } } => assert_eq!((target, out), ("-v".to_owned(), Some(PathBuf::from("x.tar")))),
+            _ => panic!("expected Root Tar"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "tar", "S", "v1", "--output", "-"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Tar { out, .. } } => assert_eq!(out, Some(PathBuf::from("-"))),
+            _ => panic!("expected Root Tar"),
+        }
+        Cli::try_parse_from(["slicefs", "root", "tar", "S"]).expect_err("the ref is needed");
     }
 
     #[test]
