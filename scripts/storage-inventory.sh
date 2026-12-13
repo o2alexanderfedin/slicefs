@@ -135,6 +135,7 @@ crates/slicefs/src/seed[.]rs@-@source_meta: &'a std::fs::Metadata@not-storage@th
 crates/slicefs/src/seed[.]rs@run|list|entry|link_key|store_file|file_inode_meta|dir_inode_meta|dir_mtime|set_dir_mtime|special_inode_meta@*@not-storage@the source tree of a seed (user files)
 crates/storage-engine/src/build[.]rs@*@*@not-storage@import from and export to a user directory
 crates/slicefs-cli/src/config_file[.]rs@*@*@not-storage@the config file of the user
+crates/slicefs-cli/src/cmd/offline[.]rs@run@File::open[(]&input[)]|BufReader::with_capacity[(]IMPORT_READ_BUF@not-storage@the input tar file of import (a user file)
 crates/slicefs/src/roots[.]rs@tar|write|-@File::create[(]self[.]path[)]|remove_file[(]path[)]|file: Option<std::fs::File>@not-storage@the output file of root tar (a user file)
 crates/storage-cli/src/main[.]rs@*@*@not-storage@the user files of the storage CLI
 crates/slicefs/src/content[.]rs@*@/dev/urandom@not-storage@a read of /dev/urandom

@@ -51,7 +51,7 @@ use slicefs_traits::metadata::{InodeMeta, InodeId, MetadataStore};
 use std::os::unix::fs::PermissionsExt;
 
 /// The error type of a seed.
-type SeedResult<T> = Result<T, Box<dyn std::error::Error>>;
+pub(crate) type SeedResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 // POSIX type bits
 const S_IFREG: u32 = 0o100_000;
@@ -265,6 +265,30 @@ pub fn run_seed_opts(app: &(impl StoreOpener + HostPlaces + Hashers), store_path
         return Err(format!("source {} is not a directory", source_dir.display()).into());
     }
     std::fs::read_dir(source_dir).map_err(|e| format!("source {}: {e}", source_dir.display()))?;
+    let Prepared { has_data, snaps, node_id } = prepare_store(app, store_path, opts)?;
+
+    let seed = Seed { app, store: store_path, source: source_dir, source_meta: &source_meta, node_id, opts };
+    let stats = match has_data || opts.name.is_some() {
+        true => seed_new_root(&seed, &snaps)?,
+        false => seed_on_branch(&seed)?,
+    };
+    if let Some(line) = skipped_note(&stats) {
+        eprintln!("{line}");
+    }
+    Ok(stats)
+}
+
+/// What [`prepare_store`] found: the store has data, the snapshot objects
+/// of `--dedup-from`, and the node ID of the store header.
+pub(crate) struct Prepared {
+    pub(crate) has_data: bool,
+    pub(crate) snaps: Vec<storage::SnapName>,
+    pub(crate) node_id: [u8; 16],
+}
+
+/// The checks of a seed or an import before its first write of a tree, and
+/// the header of a new store (`seed` and `import` share them).
+pub(crate) fn prepare_store(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, opts: &SeedOptions) -> SeedResult<Prepared> {
     if let Some(n) = &opts.name {
         crate::roots::check_name(n)?;
     }
@@ -298,16 +322,7 @@ pub fn run_seed_opts(app: &(impl StoreOpener + HostPlaces + Hashers), store_path
         .transpose()?
         .and_then(|h| h.node())
         .ok_or("the store header has no node line")?;
-
-    let seed = Seed { app, store: store_path, source: source_dir, source_meta: &source_meta, node_id, opts };
-    let stats = match has_data || opts.name.is_some() {
-        true => seed_new_root(&seed, &snaps)?,
-        false => seed_on_branch(&seed)?,
-    };
-    if let Some(line) = skipped_note(&stats) {
-        eprintln!("{line}");
-    }
-    Ok(stats)
+    Ok(Prepared { has_data, snaps, node_id })
 }
 
 /// The note line of the files that a seed skipped (sockets: a socket has
@@ -372,34 +387,59 @@ fn finish<T>(cs: &Content, renew: Option<RenewThread>, target: &str, made: SeedR
     Ok(out)
 }
 
-/// A new root (R-1): a lean writer puts the tree and publishes one tag with a
-/// snapshot object. No branch, no journal, no parent. The tag is `--name`,
-/// else the text of its ID. A taken name is a success only when it is a live
-/// tag of the same tree (D-6); else it is `NameTaken`, and no tag is made.
-/// It prints the ID of the tag (and its name) on stdout.
+/// A new root of a seed: see [`new_root`].
 fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps: &[storage::SnapName]) -> SeedResult<SeedStats> {
+    new_root(seed.app, seed.store, seed.opts, snaps, |io, cs, note| fill(seed, io, cs, note))
+}
+
+/// A new root (R-1), for a seed and an import: a lean writer puts the tree
+/// that `build` makes (it gets the node store, its front and the note of the
+/// commit, and gives the commit object) and publishes one tag with a
+/// snapshot object. No branch, no journal, no parent. The tag is
+/// `opts.name`, else the text of its ID. A taken name is a success only when
+/// it is a live tag of the same tree (D-6); else it is `NameTaken`, and no
+/// tag is made. With `opts.tar_view`, that tag must also have the same view
+/// (a tag never changes, so it cannot get the view). It prints the ID of the
+/// tag (and its name) on stdout.
+pub(crate) fn new_root<T>(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
+    store: &Path,
+    opts: &SeedOptions,
+    snaps: &[storage::SnapName],
+    build: impl FnOnce(&Arc<Mutex<metadata::store_io::StoreIo>>, &Content, &[u8]) -> SeedResult<(ObjectKey, T)>,
+) -> SeedResult<T> {
     let now = crate::roots::Now::read();
     let mut props = Props::new(RefId::new_v7(now.ms, content::random_bytes::<10>()?), RefKind::Tag, now.secs);
-    props.name = seed.opts.name.clone();
+    props.name = opts.name.clone();
     let note = props.encode()?;
     let engine_name = props.name.clone().unwrap_or_else(|| props.id.to_string());
-    let refs = crate::open::ref_map(seed.app, seed.store)?;
-    let io = Arc::new(Mutex::new(crate::open::store_io_lean(seed.app, seed.store, snaps)?));
+    let refs = crate::open::ref_map(app, store)?;
+    let io = Arc::new(Mutex::new(crate::open::store_io_lean(app, store, snaps)?));
     let cs = Arc::clone(io.lock().unwrap().store());
     cs.wait_for_upload_slots()?;
     let target = format!("the tag {}", crate::roots::printable(&engine_name));
-    let renew = start_renew(&cs, &target, &seed.opts.hooks);
-    let made = fill(seed, &io, &cs, &note).and_then(|(commit, stats)| Ok((publish_root(&refs, &cs, &engine_name, commit, &note)?, stats)));
-    let (existing, stats) = finish(&cs, renew, &target, made)?;
+    let renew = start_renew(&cs, &target, &opts.hooks);
+    let made = build(&io, &cs, &note).and_then(|(commit, out)| {
+        let made = metadata::commit::Commit::decode(&cs.read(&ObjectId(commit.0))?)?;
+        Ok((publish_root(&refs, &cs, &engine_name, commit, &made.tree, &note)?, made.view, out))
+    });
+    let (existing, view, out) = finish(&cs, renew, &target, made)?;
     match existing {
-        // A tag never changes: a tag of the same tree with no view cannot
-        // get the view that `--tar-view` asks for.
-        Some(info) if seed.opts.tar_view && !tag_has_view(seed.app, seed.store, &info)? => {
-            return Err(format!(
-                "the tag {} exists with the same tree but has no tar view; use another name",
-                crate::roots::printable(&engine_name)
-            )
-            .into());
+        // A tag never changes: a tag of the same tree with no view, or with
+        // another view (an import of other tar bytes of the same tree),
+        // cannot get the view that `--tar-view` asks for.
+        Some(info) if opts.tar_view => {
+            let theirs = tag_view(app, store, &info)?;
+            let why = match theirs {
+                None => Some("has no tar view"),
+                Some(v) if Some(v.root) != view.map(|w| w.root) => Some("has another tar view"),
+                Some(_) => None,
+            };
+            if let Some(why) = why {
+                return Err(format!("the tag {} exists with the same tree but {why}; use another name", crate::roots::printable(&engine_name)).into());
+            }
+            eprintln!("{}", crate::roots::existed_note(&info));
+            println!("{}", tag_line(&info.id, info.props.name.as_deref()));
         }
         Some(info) => {
             eprintln!("{}", crate::roots::existed_note(&info));
@@ -407,32 +447,31 @@ fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps
         }
         None => println!("{}", tag_line(&props.id, props.name.as_deref())),
     }
-    Ok(stats)
+    Ok(out)
 }
 
-/// True when the commit of the tag `info` links a tar view. A short read of
-/// the tag (no hold): it reads the commit object only.
-fn tag_has_view(app: &(impl StoreOpener + Hashers), store: &Path, info: &metadata::names::RefInfo) -> SeedResult<bool> {
+/// The view of the commit of the tag `info`, or `None`. A short read of the
+/// tag (no hold): it reads the commit object only.
+fn tag_view(app: &(impl StoreOpener + Hashers), store: &Path, info: &metadata::names::RefInfo) -> SeedResult<Option<metadata::commit::View>> {
     let (io, engine) = crate::open::store_io_read_tag(app, store, &info.engine_name, false)?;
     let head = metadata::commit::read_head(io.store(), &engine)?;
     let bytes = metadata::store_io::get_object(io.store(), &head.commit)?;
-    Ok(metadata::commit::Commit::decode(&bytes)?.view.is_some())
+    Ok(metadata::commit::Commit::decode(&bytes)?.view)
 }
 
-/// The tag `engine_name` of the commit object `commit` (note `note`) from the
-/// lean front `cs`, with the D-6 rule: `Some` is the live tag of the same
-/// tree that has the name already, and nothing is made.
-fn publish_root(refs: &metadata::names::RefMap, cs: &Content, engine_name: &str, commit: ObjectKey, note: &[u8]) -> SeedResult<Option<metadata::names::RefInfo>> {
-    let tree = metadata::commit::Commit::decode(&cs.read(&ObjectId(commit.0))?)?.tree;
+/// The tag `engine_name` of the commit object `commit` (tree `tree`, note
+/// `note`) from the lean front `cs`, with the D-6 rule: `Some` is the live
+/// tag of the same tree that has the name already, and nothing is made.
+fn publish_root(refs: &metadata::names::RefMap, cs: &Content, engine_name: &str, commit: ObjectKey, tree: &ObjectKey, note: &[u8]) -> SeedResult<Option<metadata::names::RefInfo>> {
     // Look first, so that a live tag of the same tree builds nothing.
-    if let Some(info) = refs.same_tree_tag(engine_name, &tree)? {
+    if let Some(info) = refs.same_tree_tag(engine_name, tree)? {
         return Ok(Some(info));
     }
     match cs.publish_snapshot_tag(engine_name, ObjectId(commit.0), metadata::kinds::K_COMMIT, note) {
         Ok(_) => Ok(None),
         // Made meanwhile, or of another tree, or a deleted name in its grace
         // time.
-        Err(chunk_store::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => match refs.same_tree_tag(engine_name, &tree)? {
+        Err(chunk_store::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => match refs.same_tree_tag(engine_name, tree)? {
             Some(info) => Ok(Some(info)),
             None => Err(RefError::NameTaken(engine_name.to_owned()).into()),
         },
@@ -516,7 +555,7 @@ fn store_view(meta: &DictMetadataStore, cs: &Content, base: &Path, link_budget: 
 /// The snapshot objects of the refs of `--dedup-from`, in their order. A ref
 /// that does not resolve, or whose commit has no snapshot object, is refused.
 /// It reads the refs only.
-fn dedup_bases(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sels: &[String]) -> SeedResult<Vec<storage::SnapName>> {
+pub(crate) fn dedup_bases(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sels: &[String]) -> SeedResult<Vec<storage::SnapName>> {
     if sels.is_empty() {
         return Ok(Vec::new());
     }

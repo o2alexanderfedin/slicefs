@@ -379,6 +379,38 @@ pub enum Cmd {
         tar_view: bool,
     },
 
+    /// Import a tar archive into a SliceFS block store as a new root.
+    ///
+    /// The archive (a ustar, GNU or pax tar) is read in one pass, so `-`
+    /// (stdin) works. Its tree is stored as a new tag with no parent, as a
+    /// seed into a store with data makes. A later member at the same path
+    /// wins. An absolute path, a `..` part, or a hard link to a path that is
+    /// not in the tree yet makes the import fail, and no tag is made. The
+    /// command prints the ID of the tag (and its name).
+    Import {
+        /// Path to the SliceFS block store directory (a new store is made).
+        store: PathBuf,
+        /// The tar archive to read, or `-` for stdin.
+        input: PathBuf,
+        /// The name of the tag that the import makes. With no name the tag
+        /// is named by the text of its ID. A name that a tag of the same tree
+        /// has already is a success: the import prints the ID of that tag.
+        /// Any other taken name is refused, and no tag is made.
+        #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
+        name: Option<String>,
+        /// Also keep the bytes of the archive as a tar view of the commit:
+        /// `slicefs root tar` then writes the input bytes again, the bytes
+        /// after the end blocks too. The view holds the tar headers and the
+        /// IDs of the file chunks, so no file data is stored twice.
+        #[arg(long)]
+        tar_view: bool,
+        /// A ref (a tag, or a branch whose head a seed made) whose snapshot
+        /// object the import reads to find objects of the store again
+        /// (dedup). Repeat it for more refs, newest first. Default: none.
+        #[arg(long = "dedup-from", value_name = "REF", allow_hyphen_values = true)]
+        dedup_from: Vec<String>,
+    },
+
     /// Run the ref expiry pass on a SliceFS block store.
     ///
     /// Free the space of deleted data with the engine collector.
@@ -812,7 +844,7 @@ impl Cmd {
             }
         }
         match self {
-            Cmd::Mount { store, .. } | Cmd::Seed { store, .. } | Cmd::Gc { store, .. } | Cmd::Stats { store } | Cmd::Scrub { store } => vec![store.as_path()],
+            Cmd::Mount { store, .. } | Cmd::Seed { store, .. } | Cmd::Import { store, .. } | Cmd::Gc { store, .. } | Cmd::Stats { store } | Cmd::Scrub { store } => vec![store.as_path()],
             Cmd::Unmount { store, .. } => store.iter().map(PathBuf::as_path).collect(),
             Cmd::Rehash { src, dst, .. } => std::iter::once(src.as_path()).chain(dst.iter().map(PathBuf::as_path)).collect(),
             Cmd::Root { cmd } => vec![root(cmd)],
