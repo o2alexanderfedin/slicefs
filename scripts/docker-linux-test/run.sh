@@ -11,7 +11,7 @@
 #        scripts/docker-linux-test/run.sh tag-cache   (OBJ-05: a tag mount keeps pages, attributes and listings in the kernel, and gc runs beside it; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh raw-names   (D-4: a tag mount and a branch mount show raw byte names and a raw symlink target (find, ls, cat, readlink, stat); a new raw name on the branch mount is refused; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh tar-view   (OBJ-07: mount --root TAG --tar shows one file whose SHA-256 equals root tar; tar -tf lists it, dd reads at offsets match, a write and a tag with no view are refused; by hand, and in CI through all and smoke)
-#        scripts/docker-linux-test/run.sh seed-root   (D-4: the seed facts tests as root, with the ignored device test (mknod) and the raw-name case that APFS refuses; by hand)
+#        scripts/docker-linux-test/run.sh seed-root   (D-4: the seed facts tests as root, with the device test (mknod) and the raw-name case that APFS refuses; by hand)
 #        scripts/docker-linux-test/run.sh bigwrite [size-MiB ...]   (#98 memory check; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh limits dir|versitygw|verdict   (plan 41-27: the owner limits on the real mount, 10 GiB; LIMITS_GIB, LIMITS_PROFILE, LIMITS_WRITERS, LIMITS_FILES; by hand, not in CI; see limits.sh)
 #        scripts/docker-linux-test/run.sh s1   (spike S1 control: the probe shows request overlap on Linux; by hand)

@@ -318,15 +318,22 @@ const S_IFBLK: u32 = 0o060_000;
 
 /// Devices follow the owner answer to Q-49-2: the stored `rdev` is the
 /// Linux kernel `new_encode_dev` form of the major and minor numbers. Only
-/// root can make a device, so it runs in Docker as root.
+/// root can make a device: the test runs in the Linux Docker runs (as root,
+/// the coverage run too); with no right to make a device it prints a skip
+/// line.
 #[test]
-#[ignore = "needs root: run.sh seed-root"]
 fn devices_are_stored_by_the_rdev_rule() {
     let _dog = common::watchdog("devices_are_stored_by_the_rdev_rule", LIMIT);
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
+    let probe = std::ffi::CString::new(dir.path().join("probe").as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid C string; mknod has no other preconditions.
+    if unsafe { libc::mknod(probe.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(1, 3)) } != 0 {
+        println!("SKIP devices_are_stored_by_the_rdev_rule: mknod: {}", std::io::Error::last_os_error());
+        return;
+    }
     run_tool("mknod", &["-m", "644"], &src.join("char"), &["c", "1", "3"]);
     run_tool("mknod", &["-m", "640"], &src.join("block"), &["b", "7", "0"]);
     let store = dir.path().join("store");
@@ -341,3 +348,4 @@ fn devices_are_stored_by_the_rdev_rule() {
     assert_eq!(slicefs::tar::tree::rdev_numbers(c.rdev), (1, 3), "the tar walk reads the numbers back");
     assert_eq!(counts(&meta, 1), (0, 0, 2));
 }
+

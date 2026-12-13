@@ -268,6 +268,13 @@ fn dedup_from_finds_the_small_objects_of_a_base() {
         assert!(err.contains(want) && err.contains(&format!("--dedup-from {base}")), "{err}");
         assert_eq!((pack_bytes(&store), refs(&app, &store).len()), before, "a refused base writes nothing");
     }
+
+    // A new store has no refs: a base is refused, and no store is made.
+    let fresh = dir.path().join("fresh");
+    let opts = seed::SeedOptions { dedup_from: vec!["t1".into()], ..seed::SeedOptions::default() };
+    let err = seed::run_seed_opts(&app, &fresh, &src, &opts).unwrap_err().to_string();
+    assert!(err.contains("--dedup-from t1") && err.contains("has no refs"), "{err}");
+    assert!(!fresh.join("pack").exists(), "a refused base writes no pack");
 }
 
 // ── R-2: a long seed keeps its packs ─────────────────────────────────────────
