@@ -5,46 +5,31 @@ store after the crash. It runs in a Linux Docker container. It answers
 review item IN-04 of Phase 23: the unit tests stop the process, but they
 do not drop the data that was written and not synced.
 
-## What it proves
+## Status: the script does not run now
+
+The script was written for the old `slicefs rehash`. That command changed
+the store in place. The current `slicefs rehash` does not change the source
+store. It writes a copy with another hash into a new store, and it needs
+the path of that new store. The script does not give that path. Thus the
+script stops in its setup step, before the first crash point. Also, the
+script reads a `FORMAT` file and a `segments` folder. A store has neither
+now. Issue #586 tracks the port of the test to the copy model (`rehash`
+writes a new store and does not change the source).
+
+## How it works
 
 The store is on [LazyFS](https://github.com/dsrhaslab/lazyfs) (release
-0.3.1, pinned by commit in the `Dockerfile`). LazyFS is a FUSE file system
-that keeps written data in its own cache until `fsync`. Its `clear-cache`
+0.3.1, pinned by commit in the `Dockerfile`). LazyFS is a FUSE file system.
+It keeps written data in its own cache until `fsync`. Its `clear-cache`
 command drops all data that is not synced, as a power loss does.
 
-A small store is made first: one current root and a value shared by two
-files, about 0.6 MB in total. A clean
-rehash under the shim `plshim.c` counts the sync-type calls of the run
-(`fsync`, `fdatasync`, `rename`, `renameat`, `renameat2`). With N calls
-there are N + 1 crash points: just before each call, and after the end.
-
-For each point the script:
-
-1. Copies the store into the LazyFS root and mounts LazyFS.
-2. Runs `slicefs rehash --to sha256` with the shim. The shim kills the
-   process with SIGKILL just before its N-th sync-type call. A point where
-   the kill does not fire is a failure.
-3. Sends `lazyfs::clear-cache` (the power loss), then unmounts and mounts
-   LazyFS again.
-4. Checks the store: `slicefs scrub` is clean, and the root is the old
-   root or the new root of a clean run. The count of live objects of the
-   old hash (from `rehash --dry-run`) decides. A mix is a failure.
-5. Mounts a copy of the store with slicefs and compares the current tree
-   byte for byte with the source files.
-6. Runs rehash again with no fault. It must exit 0. Then: scrub is clean,
-   the root is the new root, no live object has the old hash, the GC
-   keeps the same object count as a clean run, `FORMAT` records the target
-   hash, and no `rehash-tmp` or segment temp file is left. The files are
-   compared again.
-
-Each point prints one line, and the run ends with
-`POWERLOSS points=N ok=N fail=0 old_root=A new_root=B`. The exit code is
-not 0 if a point fails.
-
-The test can find a real defect: with the chunk-store sync before the
-switch removed from `rehash.rs` (a test change, not committed), 6 of 46
-points failed. They were the points after the switch rename and before the
-next pack sync, and scrub found 4 errors at each of them.
+A clean run under the shim `plshim.c` counts the sync-type calls of the
+run (`fsync`, `fdatasync`, `rename`, `renameat`, `renameat2`). With N
+calls, there are N + 1 crash points: one just before each call, and one
+after the end. For each point, the script runs the command again with the shim. The
+shim kills the process with SIGKILL just before its N-th sync-type call.
+Then the script sends `lazyfs::clear-cache` (the power loss), mounts
+LazyFS again, and checks the store.
 
 ## How to run
 
@@ -54,7 +39,8 @@ scripts/power-loss/run.sh
 
 It needs Docker with `/dev/fuse` (OrbStack or Docker Desktop on macOS). All
 mounts are in the container. The first run builds the image and slicefs
-(a few minutes); then a run takes about 5 minutes for 49 points.
+(a few minutes). Then the run stops in the setup step (see "Status"
+above), with the exit code 2.
 
 Variables: `PL_TO` (target hash, default `sha256`), `PL_ONLY=N` (one point),
 `PL_DEADLINE` (time limit of the loop in seconds, default 900),
@@ -77,8 +63,7 @@ Variables: `PL_TO` (target hash, default `sha256`), `PL_ONLY=N` (one point),
   between is not synced; only the metadata changes in between differ (see
   the first item).
 - One small store and one direction (`blake3-256` to `sha256`). No large
-  store, no store with a mixed hash at the start, no crash during the
-  rerun (one crash per point).
+  store, and no crash during the rerun (one crash per point).
 - `rename` calls that do not go through the C library (a raw system call)
   are not counted as points. The slicefs code uses the standard library,
   which calls the C library.

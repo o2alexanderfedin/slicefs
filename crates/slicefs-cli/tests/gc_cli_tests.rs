@@ -11,7 +11,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use common::load_store_from_segments;
+use common::head_root;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
@@ -98,9 +98,8 @@ fn test_run_gc_with_dead_entries_compacts() {
     assert!(result.is_ok(), "run_gc should succeed on store with dead entries: {:?}", result.err());
 
     // After GC, store should still be loadable and the live file still reachable
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _snapshots) = load_store_from_segments(&segs_dir)
-        .expect("segments should be loadable after GC");
+    let root_opt = head_root(store_dir.path())
+        .expect("the branch should be readable after GC");
     let root = root_opt.expect("root should be present after GC");
 
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));

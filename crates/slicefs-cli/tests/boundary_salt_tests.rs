@@ -7,7 +7,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use chunk_store::{ChunkStore, DEFAULT_HASHER, ObjectId, Options};
-use common::load_store_from_segments;
+use common::head_root;
 use metadata::store_io::get_object;
 use slicefs_cli::open::{store_io, store_io_read_only};
 use slicefs_cli::rehash::{rehash_report_with, RehashArgs};
@@ -204,7 +204,7 @@ type Entries = Vec<(Vec<u8>, Vec<u8>)>;
 /// entries in key order.
 fn manifest_tree(store: &Path) -> (ObjectId, Entries) {
     let app = common::app(None);
-    let (root, _) = load_store_from_segments(&store.join("segments")).unwrap();
+    let root = head_root(store).unwrap();
     let cs = slicefs_cli::open::open_read_only(&app, store).unwrap();
     let rec = get_object(&cs, &root.unwrap()).unwrap();
     let tree = ObjectId(rec[MANIFEST_DATA..MANIFEST_DATA + KEY_BYTES].try_into().unwrap());

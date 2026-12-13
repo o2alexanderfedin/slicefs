@@ -16,7 +16,7 @@
 
 mod common;
 
-use common::load_store_from_segments;
+use common::head_root;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
@@ -102,10 +102,9 @@ fn test_seed_roundtrip_various_file_types() {
     // Seed
     run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed should succeed");
 
-    // Load the store from segments
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _snapshots) =
-        load_store_from_segments(&segs_dir).expect("should load segments");
+    // Read the head of the branch
+    let root_opt =
+        head_root(store_dir.path()).expect("should read the branch");
     let root = root_opt.expect("root should exist after seed");
 
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
@@ -177,8 +176,7 @@ fn test_seed_preserves_directory_structure() {
 
     run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed should succeed");
 
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _) = load_store_from_segments(&segs_dir).unwrap();
+    let root_opt = head_root(store_dir.path()).unwrap();
     let root = root_opt.unwrap();
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     let store = DictMetadataStore::load_from_root(io, &root).unwrap();
@@ -755,8 +753,7 @@ fn test_crash_recovery_committed_data_survives() {
     }
 
     // Reload
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _) = load_store_from_segments(&segs_dir).unwrap();
+    let root_opt = head_root(store_dir.path()).unwrap();
     let root = root_opt.expect("committed root must exist");
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     let rebuilt = DictMetadataStore::load_from_root(io, &root).unwrap();
@@ -790,8 +787,7 @@ fn test_crash_recovery_fsynced_data_survives() {
         drop(fs);
     }
 
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _) = load_store_from_segments(&segs_dir).unwrap();
+    let root_opt = head_root(store_dir.path()).unwrap();
     let root = root_opt.unwrap();
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     let rebuilt = DictMetadataStore::load_from_root(io, &root).unwrap();
@@ -1259,8 +1255,7 @@ fn test_seed_then_mount_and_modify() {
     run_seed(&app, store_dir.path(), source_dir.path(), None).unwrap();
 
     // Load store (simulating mount)
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _) = load_store_from_segments(&segs_dir).unwrap();
+    let root_opt = head_root(store_dir.path()).unwrap();
     let root = root_opt.unwrap();
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     let store = DictMetadataStore::load_from_root(io.clone(), &root).unwrap();
