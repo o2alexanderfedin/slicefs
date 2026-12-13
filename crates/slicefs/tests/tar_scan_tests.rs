@@ -386,6 +386,10 @@ fn normalize_path_applies_the_d5_rules() {
 
 // Hand-packed headers for the cases that need no committed fixture.
 
+/// A bad-input case: its name, the bytes after a good first member, and a
+/// check of the error kind.
+type Case = (&'static str, Vec<u8>, fn(&ScanError) -> bool);
+
 /// One ustar header block with a right checksum.
 fn hdr(name: &[u8], typeflag: u8, size: u64) -> Vec<u8> {
     let mut h = vec![0u8; BLOCK as usize];
@@ -462,7 +466,7 @@ impl Read for Endless<'_> {
 #[test]
 fn metadata_above_1_mib_fails_before_it_is_read() {
     let big = MAX_META as u64 + 1;
-    for flag in [b'x', b'g', b'L', b'K'] {
+    for &flag in b"xgLK" {
         let head = hdr(b"././@LongLink", flag, big);
         let mut r = Endless { head: &head, read: 0 };
         let mut s = Scanner::new(&mut r);
@@ -548,7 +552,7 @@ fn a_gnu_volume_label_is_skipped_into_the_next_header_span() {
 fn bad_pax_and_refused_members_fail_with_their_offset() {
     let a = file_member(b"a", b"1");
     let at = a.len() as u64;
-    let cases: Vec<(&str, Vec<u8>, fn(&ScanError) -> bool)> = vec![
+    let cases: Vec<Case> = vec![
         ("empty value", meta(b'x', &rec("uid", b"")), |e| matches!(e, ScanError::BadPax { .. })),
         ("empty path", meta(b'x', &rec("path", b"")), |e| matches!(e, ScanError::BadPax { .. })),
         ("bad length", meta(b'x', b"99 path=a\n"), |e| matches!(e, ScanError::BadPax { .. })),
@@ -604,7 +608,7 @@ fn bad_headers_fail_with_the_offset_of_the_header() {
     let mut bad_sum = hdr(b"b", b'0', 0);
     bad_sum[0] = b'c';
     let mut signed = hdr(b"b\xe9", b'0', 0);
-    let cases: Vec<(&str, Vec<u8>, fn(&ScanError) -> bool)> = vec![
+    let cases: Vec<Case> = vec![
         ("bad checksum", [bad_sum, end()].concat(), |e| matches!(e, ScanError::BadChecksum { .. })),
         ("non-octal size", [hdr_with(b"b", b'0', 0, 124, b"0000000009x\0"), end()].concat(), |e| {
             matches!(e, ScanError::BadNumber { field: "size", .. })
