@@ -366,6 +366,11 @@ pub enum Cmd {
         /// snapshot object is refused before anything is written.
         #[arg(long = "dedup-from", value_name = "REF", allow_hyphen_values = true)]
         dedup_from: Vec<String>,
+        /// The files whose content the seed chunks and stores at the same
+        /// time (at least 1). Default: the CPU count, at most 8. The root ID
+        /// does not depend on it.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
+        jobs: Option<u16>,
     },
 
     /// Run the ref expiry pass on a SliceFS block store.
@@ -882,7 +887,8 @@ mod tests {
     fn test_seed() {
         let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src"]).unwrap();
         match cli.command {
-            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from } => {
+            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from, jobs } => {
+                assert!(jobs.is_none(), "no --jobs: the default count");
                 assert!(format_line.is_empty(), "no --format-line: the header has no extra line");
                 assert!(name.is_none(), "no --name: a new store gets the branch of this host");
                 assert!(dedup_from.is_empty(), "no --dedup-from: no dedup bases");
@@ -908,6 +914,23 @@ mod tests {
             }
             _ => panic!("expected Seed"),
         }
+    }
+
+    /// `seed --jobs` takes a count of at least 1; 0 is refused at parse.
+    #[test]
+    fn test_seed_jobs() {
+        let jobs = |args: &[&str]| match Cli::try_parse_from([&["slicefs", "seed", "/data", "/src"][..], args].concat()).unwrap().command {
+            Cmd::Seed { jobs, .. } => jobs,
+            _ => panic!("expected Seed"),
+        };
+        assert_eq!(jobs(&["--jobs", "8"]), Some(8));
+        assert_eq!(jobs(&["--jobs", "1"]), Some(1));
+        assert_eq!(jobs(&[]), None);
+        for bad in ["0", "x"] {
+            let err = Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--jobs", bad]).map(|_| ()).expect_err(bad);
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
+        }
+        assert!(Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--jobs", "-1"]).is_err(), "a negative count is refused");
     }
 
     /// `--hash` takes a known hash name; an unknown one is refused with the

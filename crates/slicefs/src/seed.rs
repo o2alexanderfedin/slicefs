@@ -23,8 +23,10 @@
 //!
 //! Metadata nodes and file content go to `pack/`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 
 use crate::content::{self, Content};
 use crate::lease::RenewThread;
@@ -430,26 +432,9 @@ fn fill(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, io: &Arc<Mutex
     meta_store.update_inode(&root_inode)?;
 
     // Walk the source: its root maps to inode 1 (the pre-created root dir).
-    let after_file = seed.opts.hooks.after_file.clone();
-    let after_file = || {
-        if let Some(f) = &after_file {
-            f();
-        }
-    };
     let opts = seed.opts;
     let scratch = opts.scratch.clone().unwrap_or_else(|| std::env::temp_dir().join("slicefs-seed"));
-    let mut walk = Walk {
-        meta: &meta_store,
-        cs,
-        after_file: &after_file,
-        name_budget: opts.name_budget.unwrap_or(DEFAULT_NAME_BUDGET).max(1),
-        links: SpillMap::new(scratch.clone(), opts.link_budget.unwrap_or(DEFAULT_LINK_BUDGET)),
-        scratch,
-        stats: SeedStats::default(),
-    };
-    walk.run(seed.source)?;
-    let mut stats = walk.stats;
-    stats.links = walk.links.stats();
+    let stats = seed_tree(seed.source, &meta_store, cs, opts, scratch)?;
 
     // Commit the metadata nodes into the chunk store; get the root key.
     meta_store.commit()?;
@@ -516,7 +501,7 @@ const NAME_REC: usize = 256;
 
 /// The sort record of the name bytes `name` of an entry of `dir` (at most
 /// 255 bytes: the name rule of the store).
-fn name_record(name: &[u8], dir: &Path) -> SeedResult<[u8; NAME_REC]> {
+fn name_record(name: &[u8], dir: &Path) -> WalkResult<[u8; NAME_REC]> {
     if name.len() >= NAME_REC {
         return Err(format!("{}: a name of {} bytes is longer than 255 bytes", dir.display(), name.len()).into());
     }
@@ -536,7 +521,7 @@ enum Names {
 
 impl Names {
     /// The next name, or `None` at the end.
-    fn next(&mut self) -> SeedResult<Option<Vec<u8>>> {
+    fn next(&mut self) -> WalkResult<Option<Vec<u8>>> {
         match self {
             Names::Ram(v) => Ok(v.pop()),
             Names::Disk { reader, .. } => Ok(reader.next_rec()?.map(|r| r[..r[NAME_REC - 1] as usize].to_vec())),
@@ -552,26 +537,304 @@ impl Names {
     }
 }
 
-/// One open directory of the walk: the source path, the stored inode, the
-/// source mtime (set when the level ends; `None` for the root, whose times
-/// `fill` sets) and the names not yet visited.
+/// One open directory of the walk: the source path, the source mtime (sent
+/// when the level ends; `None` for the root, whose times `fill` sets) and
+/// the names not yet visited.
 struct Level {
     path: PathBuf,
-    ino: InodeId,
     mtime: Option<(i64, u32)>,
     names: Names,
 }
 
-/// The walk of a seed (D-4 of Phase 49): depth first, names in byte order,
-/// so two seeds of one tree give one root ID.
+/// The error type of the walk thread and the workers (it crosses threads).
+type WalkResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The error of a walk whose apply thread stopped first (the apply error is
+/// the one that the seed gives).
+const STOPPED: &str = "seed: the apply thread stopped";
+
+/// The ops that the walk may be ahead of the apply thread, past the files
+/// in flight: directories, symlinks and other names.
+const OPS_AHEAD: usize = 64;
+
+/// The key of a source inode in the hard-link maps: its device and inode
+/// numbers.
+type LinkKey = [u8; 16];
+
+/// One step of the walk, sent to the apply thread in walk order.
+enum Op {
+    /// A directory in the open directory; it opens.
+    Dir { name: Vec<u8>, meta: InodeMeta },
+    /// The open directory ends: its source mtime.
+    DirEnd { mtime: (i64, u32) },
+    /// A regular file whose content is the file job `seq`; `meta` has no
+    /// size yet. `key`: the first name of a source inode with more links.
+    File { name: Vec<u8>, meta: InodeMeta, key: Option<LinkKey>, seq: u64 },
+    /// A symlink (D-4) with its target bytes.
+    Symlink { name: Vec<u8>, meta: InodeMeta, target: Vec<u8>, key: Option<LinkKey> },
+    /// A FIFO, or a char or block device (`device`): no content.
+    Special { name: Vec<u8>, meta: InodeMeta, key: Option<LinkKey>, device: bool },
+    /// A further name of a source inode that an op before it stored.
+    Link { name: Vec<u8>, key: LinkKey },
+}
+
+/// A file job of a worker: the content of the file `path`.
+struct Job {
+    seq: u64,
+    path: PathBuf,
+}
+
+/// The result of a file job: its sequence number, and the content key and
+/// size, or the error text (with the path).
+type Done = (u64, Result<(ObjectKey, u64), String>);
+
+/// The tree of `source` into `meta` (front `cs`), with
+/// [`SeedOptions::jobs`] workers (OBJ-04):
+///
+/// - the walk thread ([`Walk`]) lists the tree in order and sends each step
+///   to the apply thread, and each regular file as a job to the workers;
+/// - each worker streams the content of one file at a time through the
+///   chunker (fixed buffer) into the chunk store;
+/// - the apply thread (this thread, [`apply_in_order`]) makes every metadata
+///   change in walk order.
+///
+/// So the root ID does not depend on the job count. At most 2 * jobs files
+/// are in flight (sent to a worker, not yet applied): the reorder buffer
+/// holds results only (content key and size), never data. The first error
+/// stops the seed; every thread is joined, and nothing is published.
+fn seed_tree(source: &Path, meta: &DictMetadataStore, cs: &Content, opts: &SeedOptions, scratch: PathBuf) -> SeedResult<SeedStats> {
+    let jobs = opts.jobs.unwrap_or_else(default_jobs).max(1);
+    let window = 2 * jobs;
+    // The link budget is for both hard-link maps: the walk keeps the source
+    // inodes that it saw (16-byte records), the apply thread the stored
+    // inode of each (24-byte records).
+    let link_budget = opts.link_budget.unwrap_or(DEFAULT_LINK_BUDGET);
+    let seen_budget = link_budget * 2 / 5;
+    let (op_tx, op_rx) = mpsc::sync_channel::<Op>(window + OPS_AHEAD);
+    // The slots of the window: the walk puts one in before each file job,
+    // the apply thread takes it out when it has applied the file.
+    let (slot_tx, slot_rx) = mpsc::sync_channel::<()>(window);
+    // No bound needed: the slots hold the jobs and the results to 2 * jobs.
+    let (job_tx, job_rx) = mpsc::channel::<Job>();
+    let (done_tx, done_rx) = mpsc::channel::<Done>();
+    let job_rx = Mutex::new(job_rx);
+    let applied = AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let workers = AtomicUsize::new(0);
+    let hooks = &opts.hooks;
+    let walk = Walk {
+        ops: op_tx,
+        jobs: job_tx,
+        slots: slot_tx,
+        applied: &applied,
+        name_budget: opts.name_budget.unwrap_or(DEFAULT_NAME_BUDGET).max(1),
+        seen: SpillMap::new(scratch.clone(), seen_budget),
+        scratch: scratch.clone(),
+        issued: 0,
+        stats: SeedStats::default(),
+    };
+    let mut apply = Apply { meta, cs, stop: &stop, after_file: hooks.after_file.as_deref(), links: SpillMap::new(scratch, link_budget - seen_budget), stats: SeedStats::default() };
+    let (walked, made) = std::thread::scope(|s| {
+        let walker = s.spawn(move || {
+            let mut walk = walk;
+            walk.run(source).map(|()| walk.stats)
+        });
+        for _ in 0..jobs {
+            let done = done_tx.clone();
+            let (job_rx, stop, workers) = (&job_rx, &stop, &workers);
+            s.spawn(move || work(job_rx, done, cs, stop, workers));
+        }
+        drop(done_tx);
+        // The receivers drop when it returns: a walk that waits on a full
+        // channel then stops, and the workers end with the jobs.
+        let made = apply_in_order(&mut apply, op_rx, done_rx, slot_rx, &applied);
+        if made.is_err() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        (walker.join(), made)
+    });
+    made?;
+    let walked = walked.unwrap_or_else(|p| std::panic::resume_unwind(p)).map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    let mut stats = apply.stats;
+    (stats.dirs, stats.sockets, stats.names_in_ram_high_water, stats.name_spills) = (walked.dirs, walked.sockets, walked.names_in_ram_high_water, walked.name_spills);
+    stats.jobs_in_flight_high_water = walked.jobs_in_flight_high_water;
+    stats.links = apply.links.stats();
+    stats.workers = workers.load(Ordering::Relaxed);
+    Ok(stats)
+}
+
+/// A worker: it takes file jobs until the walk ends, and sends each result.
+/// After an error of the seed (`stop`) it drops its jobs.
+fn work(jobs: &Mutex<mpsc::Receiver<Job>>, done: mpsc::Sender<Done>, cs: &Content, stop: &AtomicBool, workers: &AtomicUsize) {
+    workers.fetch_add(1, Ordering::Relaxed);
+    loop {
+        let next = jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
+        let Ok(job) = next else { return };
+        if stop.load(Ordering::Relaxed) {
+            continue;
+        }
+        // A panic is an error of this file: the apply thread must not wait
+        // for a result that never comes.
+        let stored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store_file(&job.path, cs, stop)))
+            .unwrap_or_else(|_| Err(format!("{}: the seed worker panicked", job.path.display())));
+        if done.send((job.seq, stored)).is_err() {
+            return;
+        }
+    }
+}
+
+/// The content of the file `path` into the chunk store: streamed through
+/// the chunker (FastCDC chunks) with a fixed buffer, so the memory does not
+/// depend on the file size. On a busy store the file starts again (see
+/// [`retry_busy`]); the chunks stored before are found again. An error names
+/// the path.
+fn store_file(path: &Path, cs: &Content, stop: &AtomicBool) -> Result<(ObjectKey, u64), String> {
+    retry_busy(stop, || {
+        let mut file = std::fs::File::open(path)?;
+        content::put_reader(cs, &mut file)
+    })
+    .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The most tries of one store call of a seed on a busy store: each busy
+/// try is a put that waited `Tuning::slot_wait` (10 s by default) for a free
+/// upload slot of a pack, so this is about 10 minutes of a store that frees
+/// no slot.
+const BUSY_TRIES: u32 = 60;
+
+/// `call` again while it fails on a busy store (`chunk_store::is_store_busy`:
+/// nothing was lost, and the same call can be tried again), at most
+/// [`BUSY_TRIES`] tries in all, and not after an error of the seed (`stop`).
+/// The workers of a seed can be more than the upload slots of the store, so
+/// for a seed a busy store is a wait, not an error. The put itself waits:
+/// no pause here.
+fn retry_busy<T>(stop: &AtomicBool, mut call: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tries = 1;
+    loop {
+        match call() {
+            Err(e) if tries < BUSY_TRIES && chunk_store::is_store_busy(&e) && !stop.load(Ordering::Relaxed) => tries += 1,
+            done => return done,
+        }
+    }
+}
+
+/// The metadata side of a seed: the apply thread.
+struct Apply<'a> {
+    meta: &'a DictMetadataStore,
+    cs: &'a Content,
+    stop: &'a AtomicBool,
+    after_file: Option<&'a (dyn Fn() + Send + Sync)>,
+    /// The source inodes with more links (key) to the stored inode.
+    links: SpillMap<16, 8>,
+    stats: SeedStats,
+}
+
+impl Apply<'_> {
+    /// Keep the stored inode `ino` of the source inode `key` (more links).
+    fn remember(&mut self, key: Option<LinkKey>, ino: InodeId) -> SeedResult<()> {
+        if let Some(k) = key {
+            self.links.insert(k, ino.to_be_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// A new inode `meta` named `name` in `parent`.
+    fn create(&self, parent: InodeId, name: &[u8], meta: &InodeMeta) -> SeedResult<InodeId> {
+        let ino = self.meta.create_inode(meta)?;
+        self.meta.link_name(parent, name, ino)?;
+        Ok(ino)
+    }
+}
+
+/// Apply the ops of the walk strictly in walk order, so the tree (and its
+/// root ID) does not depend on the job count. The op of a file waits for the
+/// result of its job; results of later jobs wait in the reorder buffer
+/// ([`result_of`]). When a file is applied, its slot of the window is free.
+/// The ops are the order of the serial walk: each inode is made at the same
+/// point, so it gets the same inode number.
+fn apply_in_order(a: &mut Apply<'_>, ops: mpsc::Receiver<Op>, done: mpsc::Receiver<Done>, slots: mpsc::Receiver<()>, applied: &AtomicU64) -> SeedResult<()> {
+    let mut open: Vec<InodeId> = vec![1];
+    let mut early = HashMap::new();
+    for op in ops {
+        let parent = *open.last().ok_or("seed: no open directory")?;
+        match op {
+            Op::Dir { name, meta } => open.push(a.meta.create_directory_name(parent, &name, &meta)?),
+            Op::DirEnd { mtime } => {
+                if open.len() < 2 {
+                    return Err("seed: a directory end with no open directory".into());
+                }
+                set_dir_mtime(a.meta, parent, mtime)?;
+                open.pop();
+            }
+            Op::File { name, mut meta, key, seq } => {
+                let (content, size) = result_of(seq, &mut early, &done, &mut a.stats)??;
+                // First the count, then the slot: the walk never sees more
+                // than 2 * jobs in flight.
+                applied.fetch_add(1, Ordering::Release);
+                let _ = slots.recv();
+                meta.size = size;
+                let ino = a.create(parent, &name, &meta)?;
+                a.meta.set_manifest(ino, &[content])?;
+                a.stats.files += 1;
+                if let Some(f) = a.after_file {
+                    f();
+                }
+                a.remember(key, ino)?;
+            }
+            Op::Symlink { name, mut meta, target, key } => {
+                let content = retry_busy(a.stop, || content::put_all(a.cs, &target))?;
+                meta.size = target.len() as u64;
+                let ino = a.create(parent, &name, &meta)?;
+                a.meta.set_manifest(ino, &[content])?;
+                a.stats.symlinks += 1;
+                a.remember(key, ino)?;
+            }
+            Op::Special { name, meta, key, device } => {
+                let ino = a.create(parent, &name, &meta)?;
+                match device {
+                    true => a.stats.devices += 1,
+                    false => a.stats.fifos += 1,
+                }
+                a.remember(key, ino)?;
+            }
+            Op::Link { name, key } => {
+                let ino = a.links.get(&key)?.map(u64::from_be_bytes).ok_or("seed: a further name of an inode that was not stored")?;
+                a.meta.link_name(parent, &name, ino)?;
+                a.meta.modify_inode(ino, |m| m.nlinks += 1)?;
+                a.stats.hard_links += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The result of the file job `seq`: from the reorder buffer `early`, else
+/// from `done`; a result of a later job waits in `early` (at most 2 * jobs).
+fn result_of(seq: u64, early: &mut HashMap<u64, Result<(ObjectKey, u64), String>>, done: &mpsc::Receiver<Done>, stats: &mut SeedStats) -> SeedResult<Result<(ObjectKey, u64), String>> {
+    loop {
+        if let Some(r) = early.remove(&seq) {
+            return Ok(r);
+        }
+        let (s, r) = done.recv().map_err(|_| "seed: the workers stopped before the last file")?;
+        if s == seq {
+            return Ok(r);
+        }
+        early.insert(s, r);
+        stats.reorder_high_water = stats.reorder_high_water.max(early.len());
+    }
+}
+
+/// The walk of a seed (D-4 of Phase 49), on its own thread: depth first,
+/// names in byte order. It sends each step to the apply thread in walk
+/// order, so two seeds of one tree give one root ID.
 ///
 /// - Below the source root no symlink is followed (`lstat`); a symlink is
 ///   stored as a symlink with its target bytes.
 /// - A name is stored as its raw bytes (UTF-8 or not).
 /// - A directory keeps its mtime, set after its last child.
 /// - A file with more than one link is stored once; each further name of it
-///   in the tree is a link to the stored inode (the map of (dev, ino) to the
-///   stored inode spills past its RAM budget).
+///   in the tree is a link to the stored inode (the maps of (dev, ino)
+///   spill past their RAM budget).
 /// - A FIFO is stored (mode, no content); a char or block device is stored
 ///   with its `rdev` in the stored form ([`stored_rdev`], Q-49-2); a socket
 ///   is skipped and counted.
@@ -579,49 +842,60 @@ struct Level {
 /// RAM: an explicit stack of open levels (no recursion); each holds its
 /// names in RAM up to the name budget, else in a sorted scratch file. So RAM
 /// is at most the depth times the budget, and never grows with the entry
-/// count of a directory.
+/// count of a directory. The channels to the apply thread and the workers
+/// are bounded (see [`seed_tree`]).
 struct Walk<'a> {
-    meta: &'a DictMetadataStore,
-    cs: &'a Content,
-    after_file: &'a dyn Fn(),
+    ops: mpsc::SyncSender<Op>,
+    jobs: mpsc::Sender<Job>,
+    slots: mpsc::SyncSender<()>,
+    /// The files that the apply thread applied (for the in-flight count).
+    applied: &'a AtomicU64,
     scratch: PathBuf,
     name_budget: usize,
-    links: SpillMap<16, 8>,
+    /// The source inodes with more links that the walk saw.
+    seen: SpillMap<16, 0>,
+    /// The file jobs sent.
+    issued: u64,
     stats: SeedStats,
 }
 
 impl Walk<'_> {
     /// Walk the source root `root` into the stored root (inode 1).
-    fn run(&mut self, root: &Path) -> SeedResult<()> {
+    fn run(&mut self, root: &Path) -> WalkResult<()> {
         let names = self.list(root, 0)?;
-        let mut stack = vec![Level { path: root.to_path_buf(), ino: 1, mtime: None, names }];
+        let mut stack = vec![Level { path: root.to_path_buf(), mtime: None, names }];
         while let Some(top) = stack.last_mut() {
             let Some(name) = top.names.next()? else {
                 if let Some(mtime) = top.mtime {
-                    set_dir_mtime(self.meta, top.ino, mtime)?;
+                    self.send(Op::DirEnd { mtime })?;
                 }
                 stack.pop();
                 continue;
             };
-            let (parent, path) = (top.ino, top.path.join(std::ffi::OsStr::from_bytes(&name)));
-            let fs_meta = std::fs::symlink_metadata(&path)?;
+            let path = top.path.join(std::ffi::OsStr::from_bytes(&name));
+            let fs_meta = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             if fs_meta.is_dir() {
-                let ino = self.meta.create_directory_name(parent, &name, &dir_inode_meta(&fs_meta))?;
+                self.send(Op::Dir { name, meta: dir_inode_meta(&fs_meta) })?;
                 self.stats.dirs += 1;
                 let held = stack.iter().map(|l| l.names.in_ram()).sum();
                 let names = self.list(&path, held)?;
-                stack.push(Level { path, ino, mtime: Some(dir_mtime(&fs_meta)), names });
+                stack.push(Level { path, mtime: Some(dir_mtime(&fs_meta)), names });
             } else {
-                self.entry(parent, &name, &path, &fs_meta)?;
+                self.entry(name, &path, &fs_meta)?;
             }
         }
         Ok(())
     }
 
+    /// Send `op` to the apply thread (it waits when the channel is full).
+    fn send(&self, op: Op) -> WalkResult<()> {
+        self.ops.send(op).map_err(|_| STOPPED.into())
+    }
+
     /// The names of the source directory `dir` in byte order: in RAM up to
     /// the name budget, else sorted in scratch files. `held` is the count of
     /// names that the open levels hold in RAM (for the high-water count).
-    fn list(&mut self, dir: &Path, held: usize) -> SeedResult<Names> {
+    fn list(&mut self, dir: &Path, held: usize) -> WalkResult<Names> {
         let budget = self.name_budget;
         let mut ram: Vec<Vec<u8>> = Vec::new();
         let mut sorter: Option<Sorter<NAME_REC>> = None;
@@ -665,63 +939,59 @@ impl Walk<'_> {
         self.stats.names_in_ram_high_water = self.stats.names_in_ram_high_water.max(n);
     }
 
-    /// The entry `name` (source `path`, `lstat` meta `fs_meta`) of the stored
-    /// directory `parent`: anything but a directory.
-    fn entry(&mut self, parent: InodeId, name: &[u8], path: &Path, fs_meta: &std::fs::Metadata) -> SeedResult<()> {
+    /// The entry `name` (source `path`, `lstat` meta `fs_meta`) of the open
+    /// directory: anything but a directory.
+    fn entry(&mut self, name: Vec<u8>, path: &Path, fs_meta: &std::fs::Metadata) -> WalkResult<()> {
         let ty = fs_meta.file_type();
         if ty.is_socket() {
             self.stats.sockets += 1;
             return Ok(());
         }
-        // A further name of an inode stored before: a link, no new inode.
-        let key = (fs_meta.nlink() > 1).then(|| link_key(fs_meta));
-        if let Some(k) = &key
-            && let Some(v) = self.links.get(k)?
-        {
-            let ino = u64::from_be_bytes(v);
-            self.meta.link_name(parent, name, ino)?;
-            self.meta.modify_inode(ino, |m| m.nlinks += 1)?;
-            self.stats.hard_links += 1;
+        if !(ty.is_file() || ty.is_symlink() || ty.is_fifo() || ty.is_char_device() || ty.is_block_device()) {
             return Ok(());
         }
-        let ino = if ty.is_file() {
-            let (ino, content_digest) = seed_file(path, fs_meta, self.meta, self.cs)?;
-            self.meta.link_name(parent, name, ino)?;
-            self.meta.set_manifest(ino, &[content_digest])?;
-            self.stats.files += 1;
-            (self.after_file)();
-            ino
+        // A further name of a source inode seen before: a link, no new
+        // inode and no file job.
+        let key = (fs_meta.nlink() > 1).then(|| link_key(fs_meta));
+        if let Some(k) = key
+            && !self.seen.insert(k, [])?
+        {
+            return self.send(Op::Link { name, key: k });
+        }
+        let op = if ty.is_file() {
+            let seq = self.issue(path)?;
+            Op::File { name, meta: file_inode_meta(fs_meta, 0), key, seq }
         } else if ty.is_symlink() {
-            self.stats.symlinks += 1;
-            seed_symlink(path, fs_meta, parent, name, self.meta, self.cs)?
+            let target = std::fs::read_link(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Op::Symlink { name, meta: special_inode_meta(fs_meta, S_IFLNK | 0o777), target: target.into_os_string().into_vec(), key }
         } else if ty.is_fifo() {
-            self.stats.fifos += 1;
-            self.special(parent, name, special_inode_meta(fs_meta, S_IFIFO | (fs_meta.mode() & 0o7777)))?
-        } else if ty.is_char_device() || ty.is_block_device() {
+            Op::Special { name, meta: special_inode_meta(fs_meta, S_IFIFO | (fs_meta.mode() & 0o7777)), key, device: false }
+        } else {
             let kind = if ty.is_char_device() { S_IFCHR } else { S_IFBLK };
             let rdev = stored_rdev(fs_meta.rdev()).map_err(|(major, minor)| {
                 format!("{}: the device numbers ({major}, {minor}) do not fit the stored form (major up to 4095, minor up to 1048575)", path.display())
             })?;
             let mut meta = special_inode_meta(fs_meta, kind | (fs_meta.mode() & 0o7777));
             meta.rdev = rdev;
-            self.stats.devices += 1;
-            self.special(parent, name, meta)?
-        } else {
-            return Ok(());
+            Op::Special { name, meta, key, device: true }
         };
-        if let Some(k) = key {
-            self.links.insert(k, ino.to_be_bytes())?;
-        }
-        Ok(())
+        self.send(op)
     }
 
-    /// A new inode `meta` with no content, named `name` in `parent`.
-    fn special(&self, parent: InodeId, name: &[u8], meta: InodeMeta) -> SeedResult<InodeId> {
-        let ino = self.meta.create_inode(&meta)?;
-        self.meta.link_name(parent, name, ino)?;
-        Ok(ino)
+    /// Send the file `path` to the workers as the next job: first a free
+    /// slot of the window (it waits while 2 * jobs files are in flight).
+    /// Returns the sequence number of the job.
+    fn issue(&mut self, path: &Path) -> WalkResult<u64> {
+        self.slots.send(()).map_err(|_| STOPPED)?;
+        let seq = self.issued;
+        self.issued += 1;
+        let in_flight = self.issued - self.applied.load(Ordering::Acquire);
+        self.stats.jobs_in_flight_high_water = self.stats.jobs_in_flight_high_water.max(in_flight as usize);
+        self.jobs.send(Job { seq, path: path.to_path_buf() }).map_err(|_| STOPPED)?;
+        Ok(seq)
     }
 }
+
 
 /// The stored `rdev` of the host device number `host` (`st_rdev`), by the
 /// owner answer to Q-49-2: the Linux kernel `new_encode_dev` form (the form
@@ -772,21 +1042,6 @@ fn set_dir_mtime(meta_store: &DictMetadataStore, ino: InodeId, (secs, nsecs): (i
     Ok(())
 }
 
-/// A symlink as a symlink (D-4): its target bytes are its content, mode
-/// `S_IFLNK | 0o777`, size the target length (as `symlink` of the file
-/// system stores one), the owner and mtime of the link itself.
-fn seed_symlink(path: &Path, fs_meta: &std::fs::Metadata, parent_ino: InodeId, name: &[u8], meta_store: &DictMetadataStore, cs: &Content) -> SeedResult<InodeId> {
-    let target = std::fs::read_link(path)?;
-    let target = target.as_os_str().as_bytes();
-    let key = content::put_all(cs, target)?;
-    let mut meta = special_inode_meta(fs_meta, S_IFLNK | 0o777);
-    meta.size = target.len() as u64;
-    let ino = meta_store.create_inode(&meta)?;
-    meta_store.link_name(parent_ino, name, ino)?;
-    meta_store.set_manifest(ino, &[key])?;
-    Ok(ino)
-}
-
 /// The inode of a file that is not a regular file or a directory, with the
 /// mode `mode`, and the owner and the mtime of `fs_meta` (no content).
 fn special_inode_meta(fs_meta: &std::fs::Metadata, mode: u32) -> InodeMeta {
@@ -794,25 +1049,6 @@ fn special_inode_meta(fs_meta: &std::fs::Metadata, mode: u32) -> InodeMeta {
     meta.mtime_sec = fs_meta.mtime();
     meta.mtime_nsec = fs_meta.mtime_nsec() as u32;
     meta
-}
-
-/// Create an inode for a regular file and write its content into the chunk store.
-/// Returns (ino, content_digest).
-fn seed_file(
-    path: &Path,
-    fs_meta: &std::fs::Metadata,
-    meta_store: &DictMetadataStore,
-    cs: &Content,
-) -> Result<(InodeId, ObjectKey), Box<dyn std::error::Error>> {
-    // Stream the content into the chunk store (FastCDC chunks): the memory
-    // does not depend on the file size.
-    let mut file = std::fs::File::open(path)?;
-    let (content_digest, size) = content::put_reader(cs, &mut file)?;
-
-    let inode_meta = file_inode_meta(fs_meta, size);
-    let ino = meta_store.create_inode(&inode_meta)?;
-
-    Ok((ino, content_digest))
 }
 
 /// Build an `InodeMeta` for a regular file.
