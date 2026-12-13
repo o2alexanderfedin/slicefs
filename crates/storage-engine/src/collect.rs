@@ -39,6 +39,10 @@ pub struct CollectOptions {
     /// How long a tombstone of a tag or a branch stays before its name is
     /// free again, on the clock of one collector process.
     pub tombstone_grace: Duration,
+    /// The bytes of records in the buffer of each sort of a round: the RAM
+    /// of one sort. The packs that live commits name are in such a sort
+    /// (D-10), so this bounds them too, whatever the length of the lists.
+    pub sort_bytes: usize,
 }
 
 impl Default for CollectOptions {
@@ -49,6 +53,7 @@ impl Default for CollectOptions {
             small_packs: 8,
             max_packs: 4096,
             tombstone_grace: Duration::from_secs(24 * 60 * 60),
+            sort_bytes: SORT_CHUNK_BYTES,
         }
     }
 }
@@ -196,6 +201,18 @@ pub fn collect(store: &Store, refs: &dyn Refs, o: &CollectOptions) -> Result<Col
 /// `Stopped` when the flag was set. `CollectorBusy` when another collector
 /// runs.
 pub fn collect_until(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &AtomicBool) -> Result<Collected> {
+    Ok(round(store, refs, o, stop)?.0)
+}
+
+/// [`collect`], and the most names of named packs that the round held in RAM
+/// at one time (D-10). For tests.
+#[cfg(feature = "conformance")]
+pub(crate) fn collect_peak(store: &Store, refs: &dyn Refs, o: &CollectOptions) -> Result<(Collected, usize)> {
+    round(store, refs, o, &AtomicBool::new(false))
+}
+
+/// [`collect_until`], and the most names of named packs in RAM.
+fn round(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &AtomicBool) -> Result<(Collected, usize)> {
     if stop.load(Ordering::SeqCst) {
         return Err(Error::Stopped);
     }
@@ -224,6 +241,7 @@ pub fn collect_until(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &
         floors: HashMap::new(),
         snaps: Vec::new(),
         out: Collected::default(),
+        named_peak: 0,
     };
     let mut done = c.run();
     if matches!(done, Err(Error::Corrupt(_)))
@@ -239,7 +257,7 @@ pub fn collect_until(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &
     done?;
     freed?;
     match closed {
-        Ok(()) | Err(Error::LeaseLost) => Ok(c.out),
+        Ok(()) | Err(Error::LeaseLost) => Ok((c.out, c.named_peak)),
         Err(e) => Err(e),
     }
 }
@@ -327,6 +345,9 @@ struct Collector<'a> {
     /// The snapshot objects that step 3 listed.
     snaps: Vec<SnapName>,
     out: Collected,
+    /// The most names of named packs that the round held in RAM at one time
+    /// (D-10). For tests.
+    named_peak: usize,
 }
 
 /// The roots of a walk, in sort files: those that must read, and holds.
@@ -393,6 +414,7 @@ impl Collector<'_> {
             }
             named.insert(*p);
         })?;
+        self.named_peak = self.named_peak.max(named.len() + kept.packs.len());
         self.late_packs(&mut packs, &mut places, late)?;
         for p in packs.iter().filter(|p| kept.packs.contains(&p.name)) {
             self.out.frozen += 1;
@@ -491,7 +513,7 @@ impl Collector<'_> {
 
     fn sorter<const N: usize>(&self, name: &'static str) -> Result<Sorter<N>> {
         let cfg = SortCfg {
-            chunk_records: SORT_CHUNK_BYTES / N,
+            chunk_records: (self.o.sort_bytes / N).max(1),
             fan_in: MERGE_FAN_IN,
         };
         // The files of two sorts must not meet.
@@ -1865,6 +1887,7 @@ mod tests {
             floors: HashMap::new(),
             snaps: Vec::new(),
             out: Collected::default(),
+            named_peak: 0,
         };
         assert!(c.leases().unwrap().iter().all(|f| f.lease.id != x), "no list shows the lease");
         let (packs, _, _) = c.packs().unwrap();
