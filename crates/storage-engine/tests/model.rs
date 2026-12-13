@@ -20,6 +20,7 @@ fn nothing_published_is_lost_and_nothing_dead_stays() {
     let runs = var("MODEL_RUNS").unwrap_or(12);
     let first = var("MODEL_FIRST").unwrap_or(0);
     let (mut published, mut snapshots, mut adopted, mut copied, mut taken, mut reads, mut rounds, mut removed) = (0, 0, 0, 0, 0, 0, 0, 0);
+    let mut list_crashes = 0;
     let mut bad = Vec::new();
     for seed in first..first + runs {
         let (wrong, _, log) = random_run(seed, rates_of(seed));
@@ -31,6 +32,7 @@ fn nothing_published_is_lost_and_nothing_dead_stays() {
         reads += log.reads;
         rounds += log.rounds;
         removed += log.removed;
+        list_crashes += log.list_crashes;
         if !wrong.is_empty() {
             println!("seed {seed}: {wrong:#?}");
             bad.push(seed);
@@ -42,7 +44,7 @@ fn nothing_published_is_lost_and_nothing_dead_stays() {
     println!(
         "seeds {first}..{}: {published} published ({snapshots} with a snapshot object, \
          {adopted} of them from a held commit, {copied} of these with copies), {taken} taken, {reads} reads, {rounds} rounds, \
-         {removed} packs removed",
+         {removed} packs removed, {list_crashes} branch writers died after a list write",
         first + runs
     );
     assert!(bad.is_empty(), "seeds {bad:?}");
@@ -51,4 +53,6 @@ fn nothing_published_is_lost_and_nothing_dead_stays() {
     assert!(adopted > 0, "no snapshot tag from a held commit");
     // #540: the copy path of a tag from a held commit ran.
     assert!(runs < 100 || copied > 0, "no snapshot tag from a held commit copied objects");
+    // D-10: a branch writer died between its list write and its swap.
+    assert!(runs < 100 || list_crashes > 0, "no branch writer died after a list write");
 }

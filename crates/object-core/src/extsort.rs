@@ -127,6 +127,11 @@ impl<const N: usize> Sorter<N> {
         }
     }
 
+    /// The records in the buffer now: the records of this sort in RAM.
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+
     pub fn push(&mut self, r: [u8; N]) -> io::Result<()> {
         self.buf.push(r);
         if self.buf.len() >= self.cfg.chunk_records {
