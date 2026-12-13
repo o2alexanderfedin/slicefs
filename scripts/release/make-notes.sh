@@ -6,8 +6,10 @@
 #     DIST_DIR  the files of assemble.sh (SAFETY-REPORT.md in full runs)
 #     META_DIR  min-glibc.txt and (full runs) bench.md of assemble.sh
 #   make-notes.sh --self-test
-# Sources (never typed in this script): the body is docs/releases/VERSION.md
-# (required in release mode; other modes use a fixed line); the store format
+# Sources (never typed in this script): the section "## What is new" is the
+# text of docs/releases/whats-new.md (required in every mode; no version
+# number in it; only headings of level 3 or more, so that it cannot hide a
+# missing generated heading; rewrite it for each release); the store format
 # is the one FORMAT_NUMBER line of crates/slicefs/src/header.rs; the macOS
 # needs are checked against the platform table of README.md; the minimum
 # glibc comes from the build; the features from features.txt; the Rust
@@ -33,6 +35,8 @@ self_test() {
     printf '| Platform | FUSE | Notes |\n|---|---|---|\n| macOS 26 or later | [FUSE-T](https://www.fuse-t.org/) 1.2 or later, FSKit backend only | x |\n' > "$d/README.md"
     printf '# features\ns3\n' > "$d/scripts/release/features.txt"
     printf 'env:\n  RUST_STABLE: "1.100.0"\n' > "$d/.github/workflows/safety.yml"
+    mkdir -p "$d/docs/releases"
+    printf '### Fixes\n\nThe text of the release.\n' > "$d/docs/releases/whats-new.md"
   }
   mkdist() { # DIR: DIST with the safety report
     mkdir -p "$1"
@@ -53,7 +57,9 @@ self_test() {
   st_has "last line" "NOTES ok file=$tmp/meta/RELEASE-NOTES.md"
   st_run "read the notes" 0 notes "$tmp/meta"
   st_has "the store format" "store format 10"
-  st_has "the dry-run body" "Dry run of 1234567: the release text is written before the real release."
+  st_has "the release text" "The text of the release."
+  st_has "the release text heading" "### Fixes"
+  st_hasnt "no dry-run line" "Dry run of"
   st_has "the minimum glibc" "glibc 2.34 or later"
   st_has "the glibc archive" "slicefs-v1.2.3-linux-x86_64-gnu.tar.gz"
   st_has "the musl speed" "0.16"
@@ -67,6 +73,7 @@ self_test() {
   st_has "the safety report" "| miri | pass |"
   st_has "the bench table" "| 20.1 | 400.2 |"
   st_has "the runner" "indicative: shared runner"
+  st_line "heading what is new" "## What is new"
   st_line "heading store format" "## Store format"
   st_line "heading runtime needs" "## Runtime needs"
   st_line "heading build" "## Build"
@@ -76,6 +83,9 @@ self_test() {
   ST_COUNT=$((ST_COUNT + 1))
   if printf '%s\n' "$ST_OUT" | grep -q '^#\{1,2\} Safety report'; then st_fail "the safety title is no top heading"; else echo "  ok: the safety title is no top heading"; fi
   ST_COUNT=$((ST_COUNT + 1))
+  if [ "$(printf '%s\n' "$ST_OUT" | grep -n -x '## What is new' | cut -d: -f1)" -lt "$(printf '%s\n' "$ST_OUT" | grep -n -x '## Store format' | cut -d: -f1)" ]; then
+    echo "  ok: what is new comes before the store format"; else st_fail "what is new comes before the store format"; fi
+  ST_COUNT=$((ST_COUNT + 1))
   if [ "$(printf '%s\n' "$ST_OUT" | grep -n 'linux-x86_64-gnu' | head -n 1 | cut -d: -f1)" -lt "$(printf '%s\n' "$ST_OUT" | grep -n 'linux-x86_64-musl' | head -n 1 | cut -d: -f1)" ]; then
     echo "  ok: the glibc build comes first"; else st_fail "the glibc build comes first"; fi
 
@@ -83,10 +93,19 @@ self_test() {
   st_run "no FORMAT_NUMBER line" 1 mn "$tmp/r0" dry-run "$tmp/dist" "$tmp/meta"
   mkroot "$tmp/r2"; printf 'pub const FORMAT_NUMBER: u32 = 10;\npub const FORMAT_NUMBER: u32 = 11;\n' > "$tmp/r2/crates/slicefs/src/header.rs"
   st_run "two FORMAT_NUMBER lines" 1 mn "$tmp/r2" dry-run "$tmp/dist" "$tmp/meta"
-  st_run "release mode with no docs/releases/v1.2.3.md" 1 mn "$tmp/root" release "$tmp/dist" "$tmp/meta"
-  st_has "names the file" "docs/releases/v1.2.3.md"
-  mkroot "$tmp/rel"; mkdir -p "$tmp/rel/docs/releases"; echo "The text of the release." > "$tmp/rel/docs/releases/v1.2.3.md"
-  st_run "release mode with the text" 0 mn "$tmp/rel" release "$tmp/dist" "$tmp/meta"
+  mkroot "$tmp/nobody"; rm "$tmp/nobody/docs/releases/whats-new.md"
+  st_run "release mode with no docs/releases/whats-new.md" 1 mn "$tmp/nobody" release "$tmp/dist" "$tmp/meta"
+  st_has "names the file" "docs/releases/whats-new.md"
+  st_run "dry-run mode with no docs/releases/whats-new.md" 1 mn "$tmp/nobody" dry-run "$tmp/dist" "$tmp/meta"
+  st_run "pr mode with no docs/releases/whats-new.md" 1 mn "$tmp/nobody" pr "$tmp/dist" "$tmp/meta"
+  mkroot "$tmp/empty"; : > "$tmp/empty/docs/releases/whats-new.md"
+  st_run "an empty docs/releases/whats-new.md" 1 mn "$tmp/empty" dry-run "$tmp/dist" "$tmp/meta"
+  mkroot "$tmp/h2"; printf '### Fixes\n\n## Store format\n\nx\n' > "$tmp/h2/docs/releases/whats-new.md"
+  st_run "a level 2 heading in the release text" 1 mn "$tmp/h2" dry-run "$tmp/dist" "$tmp/meta"
+  st_has "names the heading" "## Store format"
+  mkroot "$tmp/h1"; printf '# SliceFS\n\nx\n' > "$tmp/h1/docs/releases/whats-new.md"
+  st_run "a level 1 heading in the release text" 1 mn "$tmp/h1" dry-run "$tmp/dist" "$tmp/meta"
+  st_run "release mode with the text" 0 mn "$tmp/root" release "$tmp/dist" "$tmp/meta"
   st_run "read the notes" 0 notes "$tmp/meta"
   st_has "the body" "The text of the release."
   st_hasnt "no dry-run line" "Dry run of"
@@ -97,8 +116,8 @@ self_test() {
   st_run "read the notes" 0 notes "$tmp/meta-pr"
   st_has "the safety line" "A pull request check runs no safety gate."
   st_has "the bench line" "A pull request check runs no benchmark."
-  mkroot "$tmp/big"; mkdir -p "$tmp/big/docs/releases"
-  awk 'BEGIN { for (i = 0; i < 1300; i++) printf "%099d\n", i }' > "$tmp/big/docs/releases/v1.2.3.md"
+  mkroot "$tmp/big"
+  awk 'BEGIN { for (i = 0; i < 1300; i++) printf "%099d\n", i }' > "$tmp/big/docs/releases/whats-new.md"
   st_run "notes above 120,000 bytes" 1 mn "$tmp/big" release "$tmp/dist" "$tmp/meta"
   st_has "says the size" "120000"
   mkroot "$tmp/rm"; printf '| macOS 26 or later | [FUSE-T](https://www.fuse-t.org/) 1.3 or later, FSKit backend only | x |\n' > "$tmp/rm/README.md"
@@ -109,6 +128,14 @@ self_test() {
   st_run "no min-glibc.txt" 1 mn "$tmp/root" dry-run "$tmp/dist" "$tmp/meta-nog"
   st_run "a bad mode" 1 mn "$tmp/root" both "$tmp/dist" "$tmp/meta"
   st_run "a short SHA" 1 mn "$tmp/root" dry-run "$tmp/dist" "$tmp/meta" 1234567
+  # The checked-in release text of this tree.
+  mkdir -p "$tmp/meta-real"; echo 2.34 > "$tmp/meta-real/min-glibc.txt"
+  st_run "the release text of the repo" 0 env NOTES_ROOT="$REPO_ROOT" "$BASH" "$self" "$v" "$sha" pr "$tmp/dist-pr" "$tmp/meta-real"
+  st_run "read the notes of the repo" 0 notes "$tmp/meta-real"
+  st_line "the repo: heading what is new" "## What is new"
+  st_line "the repo: breaking changes" "### Breaking changes"
+  st_line "the repo: known limits" "### Known limits"
+  st_has "the repo: no backward compatibility" "There is no backward compatibility"
   st_done
 }
 
@@ -140,13 +167,12 @@ notes() {
   [ -n "$features" ] || die "no feature line in scripts/release/features.txt"
   rust=$(sed -n -E 's/^  RUST_STABLE: *"?([^" ]+)"? *$/\1/p' "$root/.github/workflows/safety.yml" | head -n 1)
   [ -n "$rust" ] || die "no RUST_STABLE pin in .github/workflows/safety.yml"
-  if [ -f "$root/docs/releases/$v.md" ]; then
-    body=$(cat "$root/docs/releases/$v.md")
-  elif [ "$mode" = release ]; then
-    die "release mode needs the release text docs/releases/$v.md"
-  else
-    body="Dry run of $(printf '%s' "$sha" | cut -c1-7): the release text is written before the real release."
-  fi
+  [ -f "$root/docs/releases/whats-new.md" ] || die "the notes need the release text docs/releases/whats-new.md"
+  body=$(cat "$root/docs/releases/whats-new.md")
+  [ -n "$(printf '%s' "$body" | tr -d '[:space:]')" ] || die "docs/releases/whats-new.md is empty"
+  # The whole input is read (no early exit), so the printf gets no SIGPIPE.
+  h=$(printf '%s\n' "$body" | awk '/^(```|~~~)/ { f = !f } !f && !h && /^#{1,2}[ \t]/ { h = $0 } END { print h }')
+  [ -z "$h" ] || die "docs/releases/whats-new.md has the heading '$h': use headings of level 3 or more only"
   if [ "$mode" != pr ]; then
     [ -f "$dist/SAFETY-REPORT.md" ] || die "$mode mode needs SAFETY-REPORT.md in $dist"
     [ -f "$meta/bench.md" ] || die "$mode mode needs bench.md in $meta"
@@ -155,6 +181,8 @@ notes() {
   p="slicefs-$v"
   {
     echo "# SliceFS $v"
+    echo
+    echo "## What is new"
     echo
     printf '%s\n' "$body"
     echo
@@ -220,7 +248,7 @@ notes() {
   echo "NOTES ok file=$out bytes=$bytes format=$fmt"
 }
 
-NOTES_HEADINGS="## Store format|## Runtime needs|## Build|## Verify|## Safety gates|## Benchmarks"
+NOTES_HEADINGS="## What is new|## Store format|## Runtime needs|## Build|## Verify|## Safety gates|## Benchmarks"
 
 case "${1:-}" in
   --self-test) self_test ;;
