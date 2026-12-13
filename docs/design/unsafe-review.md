@@ -585,7 +585,7 @@ compares these lines with the code.
 - count: crates/metadata/tests/commit_bench.rs 1
 - count: crates/metadata/tests/xattr_memory_tests.rs 9
 - count: crates/slicefs-cli/tests/dirty_budget_tests.rs 9
-- count: crates/slicefs-cli/tests/fuse_mount_tests.rs 12
+- count: crates/slicefs-cli/tests/fuse_mount_tests.rs 13
 - count: crates/slicefs-cli/tests/memory_bound_tests.rs 9
 - count: crates/slicefs-cli/tests/no_take_out.rs 3
 - count: crates/slicefs-cli/tests/replay_memory_tests.rs 9
