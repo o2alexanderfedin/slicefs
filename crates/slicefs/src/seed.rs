@@ -226,14 +226,29 @@ fn seed_on_branch(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>) -> S
     let (node_io, log) = crate::open::store_io_on_branch_unchecked(seed.app, seed.store, &branch, None)?;
     let io = Arc::new(Mutex::new(node_io));
     let cs = Arc::clone(io.lock().unwrap().store());
-    let renew = start_renew(&cs, &format!("the branch {branch}"), &seed.opts.hooks);
-    let commit = fill(seed, &io, &cs, &note)?;
-    // The end of a seed is a published snapshot: its commit gets a snapshot
-    // metadata object (D-16).
-    cs.commit_branch_with_snapshot(&log, ObjectId(commit.0), metadata::kinds::K_COMMIT, &note, None)?;
+    let target = format!("the branch {branch}");
+    let renew = start_renew(&cs, &target, &seed.opts.hooks);
+    let made = fill(seed, &io, &cs, &note).and_then(|commit| {
+        // The end of a seed is a published snapshot: its commit gets a
+        // snapshot metadata object (D-16).
+        cs.commit_branch_with_snapshot(&log, ObjectId(commit.0), metadata::kinds::K_COMMIT, &note, None)?;
+        Ok(())
+    });
+    finish(&cs, renew, &target, made)
+}
+
+/// The end of each seed: the renew thread stops, then the front gives its
+/// lease back, also after an error. A lost lease ends the seed with
+/// [`crate::lease::seed_lost_text`]: the seed has published nothing.
+fn finish<T>(cs: &Content, renew: Option<RenewThread>, target: &str, made: SeedResult<T>) -> SeedResult<T> {
     drop(renew);
-    cs.close()?;
-    Ok(())
+    let closed = cs.close();
+    if cs.is_failed() {
+        return Err(crate::lease::seed_lost_text(target).into());
+    }
+    let out = made?;
+    closed?;
+    Ok(out)
 }
 
 /// A new root (R-1): a lean writer puts the tree and publishes one tag with a
@@ -250,25 +265,10 @@ fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps
     let refs = crate::open::ref_map(seed.app, seed.store)?;
     let io = Arc::new(Mutex::new(crate::open::store_io_lean(seed.app, seed.store, snaps)?));
     let cs = Arc::clone(io.lock().unwrap().store());
-    let renew = start_renew(&cs, &format!("the tag {}", crate::roots::printable(&engine_name)), &seed.opts.hooks);
-    let commit = fill(seed, &io, &cs, &note)?;
-    let tree = metadata::commit::Commit::decode(&cs.read(&ObjectId(commit.0))?)?.tree;
-    // D-6: look first, so that a live tag of the same tree builds nothing.
-    let existing = match refs.same_tree_tag(&engine_name, &tree)? {
-        Some(info) => Some(info),
-        None => match cs.publish_snapshot_tag(&engine_name, ObjectId(commit.0), metadata::kinds::K_COMMIT, &note) {
-            Ok(_) => None,
-            // Made meanwhile, or of another tree, or a deleted name in its
-            // grace time.
-            Err(chunk_store::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => match refs.same_tree_tag(&engine_name, &tree)? {
-                Some(info) => Some(info),
-                None => return Err(RefError::NameTaken(engine_name).into()),
-            },
-            Err(e) => return Err(e.into()),
-        },
-    };
-    drop(renew);
-    cs.close()?;
+    let target = format!("the tag {}", crate::roots::printable(&engine_name));
+    let renew = start_renew(&cs, &target, &seed.opts.hooks);
+    let made = fill(seed, &io, &cs, &note).and_then(|commit| publish_root(&refs, &cs, &engine_name, commit, &note));
+    let existing = finish(&cs, renew, &target, made)?;
     match existing {
         Some(info) => {
             eprintln!("{}", crate::roots::existed_note(&info));
@@ -277,6 +277,27 @@ fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps
         None => println!("{}", tag_line(&props.id, props.name.as_deref())),
     }
     Ok(())
+}
+
+/// The tag `engine_name` of the commit object `commit` (note `note`) from the
+/// lean front `cs`, with the D-6 rule: `Some` is the live tag of the same
+/// tree that has the name already, and nothing is made.
+fn publish_root(refs: &metadata::names::RefMap, cs: &Content, engine_name: &str, commit: ObjectKey, note: &[u8]) -> SeedResult<Option<metadata::names::RefInfo>> {
+    let tree = metadata::commit::Commit::decode(&cs.read(&ObjectId(commit.0))?)?.tree;
+    // Look first, so that a live tag of the same tree builds nothing.
+    if let Some(info) = refs.same_tree_tag(engine_name, &tree)? {
+        return Ok(Some(info));
+    }
+    match cs.publish_snapshot_tag(engine_name, ObjectId(commit.0), metadata::kinds::K_COMMIT, note) {
+        Ok(_) => Ok(None),
+        // Made meanwhile, or of another tree, or a deleted name in its grace
+        // time.
+        Err(chunk_store::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => match refs.same_tree_tag(engine_name, &tree)? {
+            Some(info) => Ok(Some(info)),
+            None => Err(RefError::NameTaken(engine_name.to_owned()).into()),
+        },
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The output line of a new root: the ID of the tag, then its name.
