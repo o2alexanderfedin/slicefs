@@ -475,22 +475,23 @@ fn a_hash_line_that_does_not_match_the_id_is_refused_at_every_open() {
     assert_eq!(tree(&store), before, "the store tree does not change");
 }
 
-/// A second seed of a store is refused because the tag exists, and it changes
-/// nothing: the tree of files is the same before and after.
+/// A second seed of a store with data makes a new root (OBJ-04, plan 49-07):
+/// the header bytes stay. A seed with another hash is refused and changes
+/// nothing. The create of the header itself is create-once.
 #[test]
-fn a_second_seed_is_refused() {
+fn a_second_seed_keeps_the_header() {
     let app = common::app(None);
     let dir = seeded();
     let (store, src) = (dir.path().join("store"), dir.path().join("src"));
-    let before = tree(&store);
     let header_before = common::header_text(&store);
-    let err = seed::run_seed(&app, &store, &src, None).unwrap_err().to_string();
-    assert!(err.contains("the store exists: sys/format is there"), "{err}");
-    let err = seed::run_seed_with(&app, &store, &src, Some("blake3-256"), None).unwrap_err().to_string();
-    assert!(err.contains("the store exists: sys/format is there"), "{err}");
+    seed::run_seed(&app, &store, &src, None).expect("a seed into a store with data makes a new root");
+    seed::run_seed_with(&app, &store, &src, Some("blake3-256"), None).expect("the hash of the store is accepted");
+    assert_eq!(common::header_text(&store), header_before, "the header does not change");
+    let before = tree(&store);
+    let err = seed::run_seed_with(&app, &store, &src, Some("sha256"), None).unwrap_err().to_string();
+    assert_eq!(err, header::msg_hash_differs(&store, "blake3-256", "sha256"));
     assert_eq!(tree(&store), before, "a refused seed changes nothing");
-    assert_eq!(common::header_text(&store), header_before);
-    // The create of the header itself is create-once too.
+    // The create of the header itself is create-once.
     let err = header::create(&app, &store).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(tree(&store), before, "a refused create changes nothing");

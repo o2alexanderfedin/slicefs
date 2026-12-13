@@ -189,6 +189,12 @@ pub fn hold_lost_text(name: &str) -> String {
     format!("the hold on {name} is lost: reads of data that the collector freed fail with an error; unmount this mount")
 }
 
+/// The lease of a seed was lost (R-2 of Phase 49): a collector may have freed
+/// the data that it wrote, so the seed publishes nothing.
+pub fn seed_lost_text(target: &str) -> String {
+    format!("the lease of the seed of {target} is lost: a collector may have freed its data; the seed publishes nothing; run it again")
+}
+
 /// A renew failed for another reason; it is tried again.
 pub fn renew_failed_text(branch: &str, why: &dyn std::fmt::Display) -> String {
     let mut s = String::new();
@@ -216,6 +222,14 @@ impl RenewThread {
         // also when a renewal is slow (`Tuning::renew_every`).
         let every = cs.tuning().renew_every();
         Self::spawn(cs, branch, sink, lost_text, every)
+    }
+
+    /// The same for the writer of a seed (R-2 of Phase 49): `target` is the
+    /// branch or the tag that the seed makes, and a lost lease is told with
+    /// [`seed_lost_text`].
+    pub fn start_seed(cs: Arc<ChunkStore>, target: String, sink: Sink) -> RenewThread {
+        let every = cs.tuning().renew_every();
+        Self::spawn(cs, target, sink, seed_lost_text, every)
     }
 
     /// The same for the front of a tag or a pin mount (`ChunkStore::on_reader`):
