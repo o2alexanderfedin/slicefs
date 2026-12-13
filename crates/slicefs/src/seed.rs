@@ -309,6 +309,11 @@ fn fill(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, io: &Arc<Mutex
     root_inode.mode = root_inode_meta.mode;
     root_inode.uid = root_inode_meta.uid;
     root_inode.gid = root_inode_meta.gid;
+    // The time of the root is the mtime of the source directory, not the
+    // time of the seed: a seed of the same directory gives the same tree, so
+    // a taken name of the same tree is a success (D-6).
+    let (secs, nsecs) = dir_mtime(seed.source_meta);
+    (root_inode.mtime_sec, root_inode.mtime_nsec, root_inode.ctime_sec, root_inode.ctime_nsec) = (secs, nsecs, secs, nsecs);
     meta_store.update_inode(&root_inode)?;
 
     // Walk the source: its root maps to inode 1 (the pre-created root dir).
@@ -456,6 +461,20 @@ fn file_inode_meta(fs_meta: &std::fs::Metadata, size: u64) -> InodeMeta {
     meta
 }
 
+/// The mtime of a directory, in seconds and nanoseconds.
+fn dir_mtime(fs_meta: &std::fs::Metadata) -> (i64, u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (fs_meta.mtime(), fs_meta.mtime_nsec() as u32)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fs_meta;
+        (0, 0)
+    }
+}
+
 /// Build an `InodeMeta` for a directory.
 fn dir_inode_meta(fs_meta: &std::fs::Metadata) -> InodeMeta {
     #[cfg(unix)]
@@ -547,6 +566,27 @@ mod tests {
         let dir = make_tempdir();
         crate::header::create(&app, dir.path()).unwrap();
         assert!(!has_refs(&app, dir.path()).unwrap());
+    }
+
+    /// [`dedup_bases`] gives the snapshot objects of the refs in the order
+    /// of the refs (newest first), and none for no ref.
+    #[test]
+    fn test_dedup_bases_keep_the_order_of_the_refs() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let store_dir = make_tempdir();
+        let source_dir = make_tempdir();
+        std::fs::write(source_dir.path().join("f"), b"one").unwrap();
+        let named = |n: &str| SeedOptions { name: Some(n.into()), ..SeedOptions::default() };
+        run_seed_opts(&app, store_dir.path(), source_dir.path(), &named("t1")).unwrap();
+        std::fs::write(source_dir.path().join("g"), b"two").unwrap();
+        run_seed_opts(&app, store_dir.path(), source_dir.path(), &named("t2")).unwrap();
+        let es = chunk_store::engine::dir_store(store_dir.path()).unwrap();
+        let snap = |t: &str| es.tag(t).unwrap().snap.expect("a seed tag has a snapshot object");
+        let (s1, s2) = (snap("t1"), snap("t2"));
+        assert_ne!(s1, s2);
+        let got = dedup_bases(&app, store_dir.path(), &["t2".into(), "t1".into()]).unwrap();
+        assert_eq!(got, vec![s2, s1]);
+        assert!(dedup_bases(&app, store_dir.path(), &[]).unwrap().is_empty());
     }
 
     /// Seed commits the commit object to the branch of this host as the root of
