@@ -17,6 +17,8 @@ Every command in this page takes a store as its first argument. A store is a fol
 - The prefixes `pin/`, `tmp/` and `sys/` are reserved. The store uses `sys/` for itself.
 - A name that a ref has is taken. A deleted name is also taken, until a collector run frees it (see [Space and cleanup](#space-and-cleanup)). The message is `the name feature is taken: a ref has this name, or it was deleted and the collector has not freed the name yet`.
 - A branch and a tag can have the same name. Then a command that takes a ref stops, and it lists the matches.
+- A command that makes a named tag (`root commit --snapshot --name N`, `root clone --kind tag --name N`, `slicefs seed --name N`, `slicefs import --name N`) is successful when the tag `N` has the same tree. It makes nothing, it prints the ID of that tag, and it writes `note: the tag N exists with the same tree; nothing was made` on stderr. A tag `N` of another tree gives the message of a taken name.
+- `slicefs seed` into a store with data and `slicefs import` make a new tag with no parent. Without `--name`, the name of the tag is the text of its ID. See [README.md](README.md#make-a-store-slicefs-seed).
 - A mount writes the branch that is named after the host. There is no default branch. The global option `--branch NAME` names the branch that a command works on.
 
 ### The `<ref>` argument
@@ -101,6 +103,7 @@ Makes a new ref at the last commit of `<source>`. The default kind is `branch`. 
 - No property of the source is copied. Only `--name` is set.
 - A clone of a mounted branch takes the last commit of the branch. It does not take a change that the mount did not commit. The command runs beside the mount.
 - A clone of a tag or a pin makes a branch that you can mount and write.
+- A clone of kind `tag` gets a snapshot object (one object with the metadata of the commit). Thus a mount of the new tag reads its metadata with one request. With `--json`, a clone that found a tag of the same name and tree prints `"existed": true`.
 
 ## `slicefs root commit <store> [<ref>] [-m MSG] [--snapshot [--name N]]`
 
@@ -151,6 +154,18 @@ $ slicefs root log <store> host-a
 ```
 
 The chain ends at the first parent that the collector freed (a parent is a weak link). The last line is then `older commits were removed by the collector`, and the command works. A parent whose objects are in the store but do not read is an error. With `--json`, the command prints `schema`, `ref`, a list `commits` (`commit`, `time`, `node`, `message`) and `gone`. `gone` is the hash of the first commit that is gone, or `null`. The command takes no lock.
+
+## `slicefs root tar <store> <ref> [-o FILE]`
+
+Writes a tar archive of the commit of a ref.
+
+- When the commit has a tar view (from `slicefs seed --tar-view` or `slicefs import --tar-view`), the command writes the stored bytes of the view. For a view of `slicefs import`, these are the bytes of the archive that was imported.
+- Else it makes the canonical tar of the tree of the commit (POSIX ustar, entries in byte order of names). For the same tree, this gives the same bytes as a view of `seed --tar-view`.
+- `-o FILE` (or `--output FILE`) writes to `FILE`. The command makes the file at the first byte, so a wrong `<ref>` does not change a file that is there. On an error, the command removes the file. The default, and `-o -`, is stdout.
+- The command holds the commit while it reads, so a collector keeps it, also when the ref is deleted. It takes no lock, so it also runs while the store is mounted.
+- For a branch, it writes the last commit. It does not write changes of a mount that are not committed.
+
+The rules of the canonical tar are in [tar-view.md](../design/tar-view.md).
 
 ## `slicefs pin add <store> <commit> [--name N] [--ttl TTL]`
 
@@ -212,8 +227,25 @@ Notes on the third way:
 - A store that this release can only read refuses `--root` and `--commit --temp`.
 - Without `--root`, the mount writes the branch of this host. The mount makes the branch if it is not there.
 - A mount of a tag, a pin or a temp branch prints one line at its start: `Ref: <id> (<name>), tag, read-only.` or `Ref: <id> (-), temp, writable.` (`<name>` is `-` for a ref with no name).
+- A mount of a tag or a pin tells the kernel to keep these items with no expiry (a time to live of 365 days): the attributes, the names, the directory listings and the file data. The commit of a tag never changes. A second read of a file, a `stat` or an `ls` then sends no request to the mount. A test checked this on Linux FUSE. It was not tested on macOS with FUSE-T. The mount takes no store lock (it still takes `ctl/mounted.lock` of this machine), and it writes only its hold lease.
 - A thread of the mount renews the hold of a tag or a pin. If the hold is lost, the mount prints `the hold on <name> is lost: reads of data that the collector freed fail with an error; unmount this mount`.
 - A mount takes the lock `ctl/mounted.lock`, except a `--read-only` mount. For an S3 store, the folder `ctl` is in the folder of the store in `--local-dir`. A second mount of the same store on the same machine is refused with `<store>/ctl/mounted.lock is held by another process: another mount of this store runs on this machine`. The lock is local to one machine. A second writer of the same branch on another machine is stopped by the lease of the branch.
+
+### The tar view as a file: `--tar`
+
+```
+slicefs mount <mountpoint> --store <store> --root <tag> --tar
+```
+
+This shows the stored tar view of a tag or a pin as one read-only file.
+
+- The file is `<name>.tar`, where `<name>` is the name of the tag or the pin. The file is `<id>.tar`, with the ID of the ref, in these cases: the ref has no name, the name has a `/`, or the name with `.tar` is longer than 255 bytes.
+- The bytes are the same as the output of `slicefs root tar`. A read reads only the chunks that it needs, and the kernel keeps what it read.
+- The file has mode 0444. A write gives "Read-only file system".
+- At the start, the mount prints `Tar view: <name>.tar (<n> bytes), read-only.`
+- A commit with no stored view is refused: `<ref> has no stored tar view; make one with slicefs seed --tar-view or slicefs import --tar-view`.
+- A branch is refused: `--tar mounts a tag or a pin (a fixed commit); <ref> is a branch`.
+- `--tar` cannot go with `--commit`, `--temp`, `--read-only`, `--follow-interval` or `--force-takeover`.
 
 ### A temp branch: `--commit HASH --temp`
 

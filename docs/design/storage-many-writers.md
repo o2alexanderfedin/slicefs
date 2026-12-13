@@ -58,7 +58,8 @@ a branch is only a pointer to a hash. So:
 | condemned | a pack that the collector wants to delete; it still can be saved |
 | doomed | a pack that will be deleted for sure; nobody may use it again |
 | pack key (format 11) | the 33-byte hash of the store over all bytes of a pack; the key of the pack in the store |
-| snapshot object (format 11) | one object with the nodes and the location table of a snapshot; `seed`, a tag and `slicefs root commit --snapshot` write one |
+| snapshot object (format 11) | one object with the nodes and the location table of a snapshot; `seed`, `slicefs import`, a tag, `slicefs root clone --kind tag` and `slicefs root commit --snapshot` write one |
+| pack-list object (format 11) | the paged list of the packs of a plain commit, in the form of a snapshot object; the commit record names it (field `list`) and holds no pack list (#515) |
 | location table (format 11) | the list in a snapshot object that gives the pack, the offset and the length of each packed object |
 | origin (format 11) | the writer id and the number in the tail of a pack or of a snapshot object |
 | kept snapshot (format 11) | a snapshot object that a live commit names |
@@ -71,7 +72,7 @@ a branch is only a pointer to a hash. So:
 | `lease/<id>` | the lease of a writer of tags, or of a reader | its owner; the collector can end it |
 | `name/<tag>` | a tag, or a tombstone | created once; deleted by swapping in a tombstone |
 | `branch/<branch>` | the head, and the lease of the writer of this branch | its writer; a new writer or the collector can end the lease part |
-| `snap/<h2>/<hex>` | a snapshot object, under the hash of its bytes | its writer creates it one time; the collector deletes it |
+| `snap/<h2>/<hex>` | a snapshot object or a pack-list object, under the hash of its bytes | its writer creates it one time; the collector deletes it |
 | `moved/<hex>` | the packs that hold the objects of a deleted pack now | the collector |
 | `gc/state` | collector, round, condemned and doomed packs, condemned and doomed snapshot objects | the collector |
 
@@ -89,9 +90,11 @@ A pack is written with one request, so there are no unfinished uploads.
 [the layout of format 11](store-format.md#store-layout-format-11)). This build
 writes packs there. The tail of a pack holds its writer and its number. The key
 does not hold them. A snapshot object is at `snap/<h2>/<hex>`. The engine
-writes one for a tag, for the last commit of `seed`, and for
-`slicefs root commit --snapshot` (`snap_make`). The byte tables of packs,
-snapshot objects and records are in
+writes one for a tag, for the last commit of `seed`, for the tag of
+`slicefs import`, and for `slicefs root commit --snapshot` (`snap_make`).
+A pack-list object of a plain commit is at `snap/<h2>/<hex>` too (see
+[the pack-list object](store-format.md#pack-list-object)). The byte tables
+of packs, snapshot objects, pack-list objects and records are in
 [store-format.md](store-format.md#records).
 
 ## What the backend gives
@@ -263,7 +266,7 @@ A boot id and a store id must be present. If one is missing, the lease has no di
 
 **The lock lives as long as the writer.** The flock is the proof that no live process of this kernel uses the lock file. So the writer keeps the lock token for as long as it lives. It keeps the token also when the journal object is dropped. A writer that is dropped with no close can no longer renew. So row 1 is correct for it.
 
-**The delete paths.** The expiry sweep, `root keep` and `root delete` use the same rule and the same watch. One call makes one watch. These paths take the journal lock first. Row 1 can show that a lease is dead. Row 2 can show it after the watch. Then the lease is ended. A tag that the dead writer started is finished first. Then the lease is cleared with a compare-and-swap on the version that was judged. Any other lease counts as live. The collector uses only row 1. It does not use the watch of row 2. It ends all other leases after `expire`. Before its rounds, `slicefs gc` ends the leases of dead branch writers. It also uses only row 1, with no watch. A writer that does not renew (the target of `rehash`, or `seed`) can live on a clone with the same machine id. The watch can end the lease of such a writer. `root list` only reads the record. So its `mounted` column can show a dead writer until one of these calls ends the lease.
+**The delete paths.** The expiry sweep, `root keep` and `root delete` use the same rule and the same watch. One call makes one watch. These paths take the journal lock first. Row 1 can show that a lease is dead. Row 2 can show it after the watch. Then the lease is ended. A tag that the dead writer started is finished first. Then the lease is cleared with a compare-and-swap on the version that was judged. Any other lease counts as live. The collector uses only row 1. It does not use the watch of row 2. It ends all other leases after `expire`. Before its rounds, `slicefs gc` ends the leases of dead branch writers. It also uses only row 1, with no watch. A writer that does not renew (the target of `rehash`) can live on a clone with the same machine id. A `seed` and an import renew their lease from a thread (`RenewThread`). Thus a seed that runs longer than `expire` keeps its packs against a collector. The watch can end the lease of such a writer. `root list` only reads the record. So its `mounted` column can show a dead writer until one of these calls ends the lease.
 
 ### Leases with no journal
 
@@ -376,6 +379,8 @@ a pack at its open. Its order is:
    advisory dedup map (a hint only) of the objects below
    `Tuning::small_object_max`. The map has at most
    `Tuning::dedup_map_bytes` of RAM. An entry that does not fit is dropped.
+   The map and the base lookup of step 5 share one reader for each snapshot
+   object.
 4. A put that its index does not find asks the map. At the first hit in a
    pack, the writer reads the table of that pack one time, with no lock
    held, and adds it to its index. The lease is there before this read.
@@ -385,9 +390,21 @@ a pack at its open. Its order is:
    rules of each hit: a pack that the collector condemned or doomed gives no
    hit unless this writer noted it.
 
-When the map has no entry for an object, the put stores the object. No data
-is lost. No command opens a lean writer yet. The code that picks the snapshots comes later,
-with `seed` into a store that already has data.
+5. A put that the map does not find looks up the object in the location
+   tables of the same snapshot objects (`BaseLookup`,
+   `decision seed-dedup = base-snapshot-lookup`). It reads one page at a
+   time through a page cache of at most `Tuning::base_page_cache_bytes`
+   (32 MiB). This finds objects of all sizes, also chunks of 1 MiB and more.
+   A hit has the same rules as a hit through the map: the table read of the
+   pack decides.
+
+When neither the map nor the base lookup finds an object, the put stores the
+object. No data is lost. A seed into a store with data, a seed with
+`--name`, and `slicefs import` open a lean writer. `--dedup-from REF` (one
+or more refs, newest first) gives its snapshot objects. A ref with no
+snapshot object is refused before anything is written. The command prints
+the counts of the lookups on stderr:
+`dedup-from: N objects found in the base snapshots (R reads, U bases not read)`.
 
 **Format 11.** The collector lists the packs and the snapshot objects. A hash
 key does not name a writer. Thus the collector reads the writer id and the
@@ -408,6 +425,30 @@ A snapshot object that nothing names stays while its origin is of a live
 writer at its floor or above. The origin is the writer id and the number in
 the tail of the object. Such a writer builds the object now. A snapshot object
 whose tail does not read stays, and each round counts it.
+
+**Pack-list objects (D-10, #515).** A plain commit names a pack-list object
+(see [the pack-list object](store-format.md#pack-list-object)). The
+collector treats these objects as it treats snapshot objects:
+
+- The list objects of a live commit (its index and each page that the index
+  names) are kept, as a kept snapshot is. The collector finds them in steps
+  4 and 8.
+- Two consecutive commits share the pages that did not change. A shared page
+  stays while one live commit names it.
+- A list object that no live commit names goes through condemn, doom and
+  delete. The origin floor keeps the objects of a list that a writer makes
+  now, also when the writer stops between its list write and its swap.
+- The collector reads a list one page at a time. It puts the packs that live
+  commits name into an external sort (sorted runs in the scratch folder).
+  Then it joins the sort with the stored packs in one merge walk. Thus no
+  set of named packs stays in RAM.
+- A read of the list of a live commit that gives damage is counted
+  (`lists_damaged`). The list objects stay, and the collector walks that
+  commit as any other commit.
+
+The list of all stored packs that a round makes, and the slot table of the
+packs of a plain reader, still get larger with the count of packs (#569).
+A snapshot build also keeps all packs of its dictionary in RAM (#557).
 
 Step 5 merges small packs. A pack is small when it is below one eighth of the
 pack size and below half of the limit of small packs. Some packs are never
@@ -580,7 +621,9 @@ has taken them in. That is an open decision of the owner.
 
 ## Where objects are found
 
-A reader never lists the store. A commit names all packs that have its objects. A
+A reader never lists the store. A commit names all packs that have its objects:
+a plain commit through its pack-list object, a snapshot commit through the
+pack dictionary of its snapshot object. A
 pack that the collector deletes after it copied its live objects leaves a record
 `moved/<pack>` with the packs that have them now. The collector removes the record
 when no live commit leads to it.
@@ -595,11 +638,20 @@ location table of the snapshot. It checks the bytes by their hash. The index
 of the engine of a writer stays the source of dedup for that writer. An
 advisory dedup map (a hint only) is made from the location tables of the
 snapshots that its caller gives, newest first (see "A lean writer" in
-"Collect" above). The code that picks the recent snapshots when a writer
-opens comes later, with `seed` into a store that already has data.
+"Collect" above). `--dedup-from` of `seed` and `slicefs import` gives these
+snapshots.
+
+A reader of a snapshot commit (a tag mount, for example) copies a small
+snapshot object whole into a local scratch file with one GET. A small object
+has at most `Tuning::snapshot_whole_max` bytes (64 MiB by default). The
+reader opens a large object with one ranged GET. It reads no pack table of
+the commit (`decision one-get = snapshot-object`). It keeps the pages that
+it read in a page cache of `Tuning::snapshot_cache` bytes (64 MiB by
+default). It holds no lock over a backend read. The cache drops the oldest page first
+(FIFO), so a page that each lookup uses can be read again (#573).
 
 A snapshot tag that `publish_from_with_snapshot` makes from a held plain
-commit (a commit with no snapshot object) obeys the same rule (#531, #540).
+commit (a commit with no snapshot object) obeys the same rule.
 The writer holds the packs of the dictionary until the swap of the tag. A
 round can condemn a pack (mark it for delete) before the hold, and the pack
 can have no `moved/` record. For such a pack, the build copies the objects

@@ -352,6 +352,29 @@ The cost of large values:
   first segment is there. A segment with no first segment is a dead value.
   The collector deletes it.
 
+Pack-list objects (#515) map as snapshot objects map, because they have the
+same form and the same key space `snap/<h2>/<hex>` (see
+[the pack-list object](store-format.md#pack-list-object)):
+
+- **Key.** Each index object and each page object gets a KV key of the class
+  "snapshot object", with bytes 1 to 15 of its id. Its value has the same
+  head with the full 33-byte id. Create once, delete and a key clash have
+  the rules above.
+- **Value.** The value is the object. A page object holds at most
+  `max_entries` packs (65,536 by default) of 41 bytes each: about 2.5 MiB.
+  An index object holds one entry of 87 bytes (33 + 1 + 4 + 49) for each
+  page. A page or an index above the KV value limit of the device is divided
+  into segments with the rules above. Its page index is the map.
+- **Writes.** A commit writes only the pages that changed and one new index.
+  Each object is one create-once value. The commit record swap comes after
+  all list objects are there. Thus a reader never sees a record that names a
+  list object that is not there.
+- **Reads.** A reader reads the index, then one page at a time. A lookup in
+  a page needs one Retrieve of that page.
+- **Collector.** The collector deletes a list object as it deletes a
+  snapshot object.
+- No code does this. The NVMe backend is #558. It is not in v2.6.
+
 ### What the lab has
 
 The lab has two mocks in memory, not a backend. The mocks have no timing model.

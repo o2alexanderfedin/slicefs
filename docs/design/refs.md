@@ -138,8 +138,10 @@ A tag and a branch point to a Commit. The commit is in the record.
 | `kind` | How to read the root, for the walk of the collector. |
 | `note` | The bytes of the caller: the note of the ref. |
 | `cover` | The journal of the writer and the position that the commit covers. |
-| `packs` | The packs that have all objects of the commit. |
-| `snap` | The key and the length of the snapshot object of the commit, or none. Only a tag, the last commit of `seed` and `root commit --snapshot` have one. |
+| `snap` | The key and the length of the snapshot object of the commit, or none. A tag, the last commit of `seed`, the tag of `slicefs import`, a clone of kind tag and `root commit --snapshot` have one. |
+| `list` | The key and the length of the pack-list object of the commit, or none: the packs that have all objects of the commit. A commit with `snap` has no `list`: the pack dictionary of its snapshot object is its list. |
+
+The record holds no pack list (`decision commit-pack-list = paged-object-all-commits`, #515). Thus its size does not change with the count of packs. The bytes are in [store-format.md](store-format.md#pack-list-object).
 
 ### Branch
 
@@ -184,6 +186,17 @@ Each operation is one swap, so each is durable when the call returns.
 
 The collector removes a tombstone only when two things are true. Each writer that was alive when the collector first saw the tombstone is now dead or closed. And the grace time (24 hours by default) is over on the clock of that one collector process.
 
+## Names at a commit
+
+A name that a commit gets is a named tag (`decision names = tags`). This needs no format change. These commands make such a tag: `slicefs root commit --snapshot --name N`, `slicefs root clone --kind tag --name N`, `slicefs seed --name N` and `slicefs import --name N`.
+
+- A name that a tag of the same tree has already is a success. The command makes nothing. It prints the ID of that tag, and it writes `note: the tag N exists with the same tree; nothing was made` on stderr. With `--json`, the output of `root clone` has `"existed": true`.
+- The check compares the tree id of the commit (`RefMap::same_tree_tag`). It does not compare the commit.
+- A tag of another tree with the name, or a deleted name in its grace time, gives `NameTaken`.
+- A seed or an import with `--tar-view` also needs the same view root. A tag with no view, or with another view, is refused (see [tar-view.md](tar-view.md#the-stored-view)).
+- `seed` into a store with data, `seed --name`, and `slicefs import` make a tag with a snapshot object and no parent. With no name, the name of the tag is the text of its ID. They do not change the other refs.
+- A clone of kind tag gets a snapshot object (#525). A clone of kind branch and a pin do not.
+
 ## The commit object
 
 The root of each engine commit of a branch, tag or pin is one object of the type `slicefs-commit-v1`.
@@ -191,7 +204,7 @@ The root of each engine commit of a branch, tag or pin is one object of the type
 | Field | Bytes |
 |---|---|
 | prefix | 18: `slicefs-commit-v1` and a zero byte |
-| version | 1 |
+| version | 1: 1 with no view, 2 with a view |
 | tree | 33 |
 | parent count | 1 |
 | parents | 33 each |
@@ -199,8 +212,12 @@ The root of each engine commit of a branch, tag or pin is one object of the type
 | node | 16 |
 | message length | 4 (0: no message) |
 | message | UTF-8 |
+| view kind | 1, version 2 only: 1 = a tar view (`VIEW_TAR_V1`) |
+| view root | 33, version 2 only: the root node of the SFM1 manifest of the view |
 
-The tree link is strong: the collector keeps the tree. The parent links are weak: the collector does not follow them, so a parent that no ref holds is freed. The commit path writes one parent, the head before it. A commit with no head before it has no parent.
+A commit with no view keeps the bytes of version 1. `seed --tar-view` and `import --tar-view` make a commit with a view. [tar-view.md](tar-view.md) gives the view, and [store-format.md](store-format.md#commit-object) gives the offsets.
+
+The tree link and the view link are strong: the collector keeps the tree and the view. The parent links are weak: the collector does not follow them, so a parent that no ref holds is freed. The commit path writes one parent, the head before it. A commit with no head before it has no parent.
 
 ## Limits
 
