@@ -13,7 +13,7 @@ use std::time::Duration;
 use storage::mem_shared::MemShared;
 use storage::{PackName, SharedPacks};
 use storage_engine::conformance::{TestRefs, collect_peak, node};
-use storage_engine::pack_list::{PackListCfg, commit_pack_vec};
+use storage_engine::pack_list::{PackListCfg, commit_objects, commit_pack_vec};
 use storage_engine::{Clock, CollectOptions, Collected, ManualClock, ObjectId, Reader, Store, Writer};
 
 const LIMIT: Duration = Duration::from_secs(300);
@@ -90,6 +90,8 @@ struct Scene {
     named: usize,
     /// Packs of the snapshot tag.
     tag_packs: usize,
+    /// The list objects of the dead tag.
+    dead_lists: u64,
 }
 
 /// Two branches and a snapshot tag whose lists name 20,000 real packs and
@@ -111,8 +113,10 @@ fn scene(sort_bytes: usize) -> Scene {
     let tag = w.publish_with_snapshot("v1", root, 1, b"", &TestRefs).unwrap();
     live.push(("v1".to_string(), ids.into_iter().chain([root]).collect()));
     let (dead, _) = tree(&w, 4, 500);
-    w.publish("dead", dead, 1, b"").unwrap();
+    let gone = w.publish("dead", dead, 1, b"").unwrap();
     w.close().unwrap();
+    let mut dead_lists = 0;
+    commit_objects(&s, &gone, &mut |_| dead_lists += 1).unwrap();
     s.delete_tag("dead").unwrap();
 
     let tag_packs = commit_pack_vec(&s, &tag).unwrap().len();
@@ -138,7 +142,7 @@ fn scene(sort_bytes: usize) -> Scene {
             r.get(id).unwrap();
         }
     }
-    Scene { done, peak, named: named.len(), tag_packs }
+    Scene { done, peak, named: named.len(), tag_packs, dead_lists }
 }
 
 /// D-10 tracer: a round over lists that name 20,000 packs holds at most one
@@ -161,9 +165,14 @@ fn a_round_over_long_lists_keeps_its_named_set_on_disk() {
     assert_eq!(small.done.packs, 501, "{:?}", small.done);
     assert_eq!(small.done.frozen, small.tag_packs as u64, "the packs of the snapshot tag stay whole");
     assert_eq!(small.done.missing, 0);
-    assert!(small.done.snaps > 0, "the list objects of the dead tag go");
+    assert!(small.dead_lists > 1, "an index and its pages");
+    assert_eq!(small.done.snaps, small.dead_lists, "the list objects of the dead tag go");
     let big = scene(CollectOptions::default().sort_bytes);
-    assert_eq!(small.done, big.done, "the same round with the default budget");
+    assert_eq!(big.done.snaps, big.dead_lists);
+    // The pack keys hold the writer, so the pages of the lists are not the
+    // same in two stores: all other counts are.
+    let other = |c: Collected| Collected { snaps: 0, snap_bytes: 0, ..c };
+    assert_eq!(other(small.done), other(big.done), "the same round with the default budget");
     eprintln!(
         "tracer: {} named packs, peak {} names in RAM with a budget of {budget}, {} with the default; {:?}",
         small.named, small.peak, big.peak, small.done
