@@ -137,7 +137,7 @@ const SECTION: usize = 8 + 8 + 8 + 8 + 1;
 /// The head of a node entry: id, kind, length.
 const NODE_HEAD: usize = ID + 1 + 4;
 /// A location entry: id, pack index, offset, stored, raw, kind.
-const LOC_ENTRY: usize = ID + 4 + 4 + 4 + 4 + 1;
+pub const LOC_ENTRY: usize = ID + 4 + 4 + 4 + 4 + 1;
 /// A dictionary entry: pack key, pack length.
 const DICT_ENTRY: usize = ID + 8;
 /// The bytes that the first read takes: the tail, the roots of a small

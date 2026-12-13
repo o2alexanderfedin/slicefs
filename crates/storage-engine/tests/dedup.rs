@@ -16,7 +16,7 @@ use storage::{Listed, PackKey, PackName, SharedPacks, SnapName};
 use storage_engine::conformance::model::{Shared, check_end, options};
 use storage_engine::conformance::sim::{Fate, Host, Sim};
 use storage_engine::conformance::{TestRefs, blob, node};
-use storage_engine::dedup::{ENTRY_BYTES, PACK_BYTES};
+use storage_engine::dedup::{BaseLookup, ENTRY_BYTES, PACK_BYTES};
 use storage_engine::snapshot::{Origin, SnapshotBuilder, SnapshotCfg, SnapshotReader};
 use storage_engine::{Clock, Commit, DedupMap, ManualClock, ObjectId, Reader, Store, Tuning, Writer, WriterId, collect, read_table};
 
@@ -467,4 +467,228 @@ fn the_map_reads_the_first_snapshots_and_skips_a_gone_one() {
     for n in 0..10 {
         assert!(map.find(&id(n)).is_some(), "object {n} of s1 is in the map");
     }
+}
+
+// ── D-9 of Phase 49: the base lookup ─────────────────────────────────────────
+
+/// Objects of the middle size (8 KiB, above `small_object_max`): the map
+/// never has them, so only the base lookup finds them.
+fn middle(n: u64) -> Vec<u8> {
+    noise(n, 8 << 10)
+}
+
+/// A lean writer with `bases` puts `f` and publishes tag `tag` over it.
+/// Gives the writer's counts of found lookups and unread bases, and the
+/// commit.
+fn lean_put(s: &Store, bases: &[SnapName], f: &[u8], tag: &str, between: impl FnOnce()) -> (u64, u64, Commit) {
+    let lean = Writer::open_lean(s, bases).unwrap();
+    between();
+    let id = lean.put(f).unwrap();
+    let b = lean.base_lookup().unwrap();
+    let counts = (b.found(), b.unread());
+    let root = lean.put_node(&node(&[id]), &[(id, 0)]).unwrap();
+    let c = lean.publish(tag, root, 1, b"").unwrap();
+    lean.close().unwrap();
+    (counts.0, counts.1, c)
+}
+
+/// D-9 (T-49-36): a base snapshot object that is gone gives no entry, is
+/// counted as unread, and gives no error: the writer stores a copy. Gone
+/// before the open of the writer, and gone after the open of a base that is
+/// read by ranges (no map: the first lookup reads its first page then).
+#[test]
+fn a_gone_base_gives_no_entry() {
+    let _dog = watchdog("a_gone_base_gives_no_entry", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let mut s = store(m.clone(), &m, &clock);
+    s.t = Tuning { dedup_map_bytes: 0, snapshot_whole_max: 0, ..Tuning::default() };
+    let objects: Vec<Vec<u8>> = (0..2_000).map(middle).collect();
+    let f = objects[42].clone();
+    let f_id = s.object_id(&f);
+    let name = publish_snapshot(&s, "s1", &objects).snap.unwrap();
+    assert!(name.len > 64 << 10, "the base is longer than the first read of an open");
+    assert_eq!(packs_with(&*m, &f_id).len(), 1);
+
+    // The base is there: the lookup finds F, and no copy is stored.
+    let (found, unread, _) = lean_put(&s, &[name], &f, "there", || {});
+    assert_eq!((found, unread), (1, 0), "the base finds F");
+    assert_eq!(packs_with(&*m, &f_id).len(), 1, "a base hit stores no copy");
+
+    // Gone after the open of the writer.
+    s.delete_tag("s1").unwrap();
+    s.delete_tag("there").unwrap();
+    let (found, unread, _) = lean_put(&s, &[name], &f, "after", || m.snap_remove(&[name]).unwrap());
+    assert_eq!((found, unread), (0, 1), "a base gone after the open gives no entry and is counted");
+    assert_eq!(packs_with(&*m, &f_id).len(), 2, "F is stored again");
+
+    // Gone before the open of the writer.
+    let (found, unread, _) = lean_put(&s, &[name], &f, "before", || {});
+    assert_eq!((found, unread), (0, 1), "a base gone before the open gives no entry and is counted");
+    assert_eq!(packs_with(&*m, &f_id).len(), 3, "F is stored again");
+    for tag in ["after", "before"] {
+        let r = Reader::open_tag(&s, tag, false).unwrap();
+        assert_eq!(r.get(&f_id).unwrap(), f, "the tag {tag} reads F's exact bytes");
+        r.close().unwrap();
+    }
+}
+
+/// D-9, A7: the pack that the base names for F is gone before the writer
+/// reads its table. The table read finds no pack: no hit, F is stored
+/// again, the commit does not name the gone pack, and F reads back.
+#[test]
+fn a_base_hit_after_the_pack_is_gone_stores_a_copy() {
+    let _dog = watchdog("a_base_hit_after_the_pack_is_gone_stores_a_copy", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let mut s = store(m.clone(), &m, &clock);
+    s.t = Tuning { dedup_map_bytes: 0, ..Tuning::default() };
+    let objects: Vec<Vec<u8>> = (0..20).map(|n| middle(100 + n)).collect();
+    let f = objects[5].clone();
+    let f_id = s.object_id(&f);
+    let name = publish_snapshot(&s, "s1", &objects).snap.unwrap();
+    let old = packs_with(&*m, &f_id);
+    assert_eq!(old.len(), 1, "F is in one pack");
+    s.delete_tag("s1").unwrap();
+    m.remove(&old).unwrap();
+
+    let (found, unread, t) = lean_put(&s, &[name], &f, "t", || {});
+    assert_eq!((found, unread), (1, 0), "the base still names the gone pack");
+    assert!(!storage_engine::pack_list::commit_pack_vec(&s, &t).unwrap().contains(&old[0]), "the commit does not name the gone pack");
+    assert_eq!(packs_with(&*m, &f_id).len(), 1, "F is stored again");
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    assert_eq!(r.get(&f_id).unwrap(), f);
+    r.close().unwrap();
+}
+
+/// D-9 (T-49-37): a base of 200 location pages (pages of 4 KiB) and a page
+/// cache of 4 pages. 10,000 random lookups (half of ids that the base has)
+/// keep the cache at most 4 pages, and every found pack is right.
+#[test]
+fn the_page_cache_stays_in_its_budget() {
+    let _dog = watchdog("the_page_cache_stays_in_its_budget", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let mut s = store(m.clone(), &m, &clock);
+    let page = 4096;
+    s.t = Tuning { snapshot_whole_max: 0, base_page_cache_bytes: 4 * page, ..Tuning::default() };
+    // 83 locations of 49 bytes fit a page of 4 KiB: 200 pages.
+    let count: u64 = 200 * (page / storage_engine::snapshot::LOC_ENTRY) as u64;
+    let id = |n: u64| s.object_id(&n.to_le_bytes());
+    let packs: Vec<PackName> = (0..10u8).map(|k| PackName { key: PackKey(s.object_id(&[k]).0), len: (1 << 20) + u64::from(k) }).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = SnapshotCfg { page_bytes: page, ..SnapshotCfg::default() };
+    let mut b = SnapshotBuilder::new(dir.path(), s.hasher, cfg, Origin { writer: WriterId(0xbeef), num: 1 }).unwrap();
+    let root = b"a root".to_vec();
+    b.add_node(s.object_id(&root), 0, &root).unwrap();
+    for n in 0..count {
+        let p = packs[(n % 10) as usize];
+        let loc = storage_engine::Loc { pack: 0, off: (n % 1_000) as u32 * 10, stored: 10, raw: 10, kind: 0 };
+        b.add_location(id(n), ObjectId(p.key.0), p.len, loc).unwrap();
+    }
+    let spool = b.finish().unwrap();
+    let name = SnapName { key: PackKey(spool.key.0), len: spool.len };
+    m.snap_write(name, &fs::File::open(spool.path()).unwrap()).unwrap();
+    assert_eq!(open_snap(&*m, &s, name).location_count(), count);
+
+    let bases = BaseLookup::open(&s, &[name], &s.t).unwrap();
+    let mut x = 0x5eed_u64;
+    let (mut found, mut most) = (0, 0);
+    for _ in 0..10_000 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let n = x % (2 * count);
+        let want = (n < count).then(|| packs[(n % 10) as usize]);
+        assert_eq!(bases.find(&id(n)).unwrap(), want, "object {n}");
+        found += u64::from(want.is_some());
+        most = most.max(bases.cache_bytes());
+        assert!(bases.cache_bytes() <= 4 * page, "the cache holds {} bytes", bases.cache_bytes());
+    }
+    eprintln!("10,000 lookups: {found} found, {} reads of the base, cache peak {} of {} bytes", bases.reads(), bases.cache_peak(), 4 * page);
+    assert_eq!(bases.found(), found);
+    assert_eq!(bases.cache_peak(), most);
+    assert!(most > 2 * page, "the cache is used: {most} bytes");
+    assert_eq!(bases.unread(), 0);
+}
+
+/// D-9, D-10: objects of the large class (1 MiB and 16 MiB, each a pack of
+/// its own) are found in the base: no copy is stored, and the commit names
+/// their one-entry packs.
+#[test]
+fn a_base_finds_objects_of_every_size() {
+    let _dog = watchdog("a_base_finds_objects_of_every_size", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let mut s = store(m.clone(), &m, &clock);
+    s.t = Tuning::for_chunk_max(16 << 20);
+    let objects = vec![small(1), middle(2), noise(3, 1 << 20), noise(4, 16 << 20)];
+    let name = publish_snapshot(&s, "s1", &objects).snap.unwrap();
+    let ids: Vec<ObjectId> = objects.iter().map(|o| s.object_id(o)).collect();
+    let before: Vec<Vec<PackName>> = ids.iter().map(|id| packs_with(&*m, id)).collect();
+    for (p, o) in before.iter().zip(&objects).skip(2) {
+        assert_eq!(read_table(&*m, p[0]).unwrap().entries.len(), 1, "an object of {} bytes is a pack of its own", o.len());
+    }
+
+    let lean = Writer::open_lean(&s, &[name]).unwrap();
+    let root = put_tree(&lean, &objects);
+    // The small object is in the map; the others (and no root: it is new)
+    // only in the base.
+    assert_eq!(lean.base_lookup().unwrap().found(), 3, "the middle and the two large objects");
+    let t = lean.publish("t", root, 1, b"").unwrap();
+    lean.close().unwrap();
+    let listed = storage_engine::pack_list::commit_pack_vec(&s, &t).unwrap();
+    for (id, p) in ids.iter().zip(&before) {
+        assert_eq!(&packs_with(&*m, id), p, "no copy of {id:?}");
+        assert!(listed.contains(&p[0]), "the commit names the pack of {id:?}");
+    }
+}
+
+/// D-9: the pack of a base hit is kept through collector rounds during the
+/// life of the writer: the hit pack is saved in the lease, as for a map hit.
+/// The base tag is deleted after the hit, so the round finds that pack dead.
+#[test]
+fn a_base_hit_keeps_its_pack_through_a_round() {
+    let _dog = watchdog("a_base_hit_keeps_its_pack_through_a_round", LIMIT);
+    let sim = Sim::new(1, |_, _| Fate::Go);
+    // Small objects (the model store has small sizes); the writer has no
+    // map, so only the base lookup finds F.
+    let objects: Vec<Vec<u8>> = (0..8).map(|n| blob(700 + n)).collect();
+    let f = objects[2].clone();
+    let (name, f_id) = {
+        let s = storage_engine::conformance::model::store(&sim.outside());
+        (publish_snapshot(&s, "s1", &objects).snap.unwrap(), s.object_id(&f))
+    };
+    let f2 = f.clone();
+    sim.run(vec![
+        Box::new(move |h: Arc<Host>| {
+            let mut s = storage_engine::conformance::model::store(&h);
+            s.t.dedup_map_bytes = 0;
+            let lean = Writer::open_lean(&s, &[name]).unwrap();
+            assert_eq!(lean.put(&f2).unwrap(), f_id);
+            assert_eq!(lean.base_lookup().unwrap().found(), 1, "a base hit");
+            // Collector rounds run now.
+            for _ in 0..120 {
+                s.clock.sleep(SEC);
+                lean.renew().unwrap();
+            }
+            let root = lean.put_node(&node(&[f_id]), &[(f_id, 0)]).unwrap();
+            lean.publish("t", root, 1, b"").unwrap();
+            lean.close().unwrap();
+        }),
+        Box::new(|h: Arc<Host>| {
+            let s = storage_engine::conformance::model::store(&h);
+            s.clock.sleep(5 * SEC);
+            s.delete_tag("s1").unwrap();
+            for _ in 0..2 {
+                collect(&s, &TestRefs, &options()).unwrap();
+            }
+        }),
+    ]);
+    let wrong = check_end(&sim, &Shared::default());
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let s = storage_engine::conformance::model::store(&sim.outside());
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    assert_eq!(r.get(&f_id).unwrap(), f, "a reader of the new commit reads F's exact bytes");
+    r.close().unwrap();
 }
