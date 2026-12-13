@@ -1,0 +1,46 @@
+Fixtures of the tar import scanner (plan 49-12, D-5 of Phase 49)
+
+These files are input for tests/tar_scan_tests.rs. The tests read them.
+The tests never write them. SHA256SUMS holds the SHA-256 of each file.
+A test compares the sums.
+
+Two sources made the files one time:
+
+1. A throwaway Python program packed each header field by hand. It did
+   not use the tarfile module or Rust code. It made these files:
+
+   - pax-global.tar: a pax "g" header sets mtime 1000000000 and uid 7.
+     An "x" header sets mtime 1700000123.75 for member "b" only. A
+     second "g" header sets mtime 1600000000 and keeps uid 7.
+   - base256.tar: member "big" has uid 2^40 and size 5 in base-256.
+     Member "old" has mtime -1 in base-256.
+   - trailer.tar: one member, the two end blocks, then 1,000 bytes
+     that are not zero.
+   - ustar-prefix.tar: a path in the POSIX ustar prefix field (120
+     bytes) and the name field (90 bytes).
+
+2. GNU tar 1.34 in the Docker image debian:bookworm made these files.
+   T is "--mtime=@1700000000 --owner=0 --group=0 --numeric-owner
+   --sort=name".
+
+   - gnu-long.tar: a directory "long" with a file "hard" (15 bytes), a
+     hard link to it with a name of 150 bytes ("n" 150 times), and a
+     symlink "sym" to a target of 140 bytes ("t" 140 times). Command:
+       tar --format=gnu $T -cf gnu-long.tar long
+     GNU tar writes "L" records for the long name and "K" records for
+     the long target.
+   - sparse.tar: a file of 1 MiB of holes and 3 bytes of data. Command:
+       tar --format=gnu $T -S -cf sparse.tar s/sparse
+     The member has type "S".
+   - multivolume.tar: the second volume of a 30,000-byte file in
+     volumes of 10 KiB. Command:
+       tar --format=gnu $T -M -L 10 -cf v1.tar -f v2.tar -f v3.tar \
+         -f v4.tar big
+     multivolume.tar is v2.tar. Its first member has type "M".
+
+To check the sums:
+
+    cd crates/slicefs/tests/fixtures/tar-import && shasum -a 256 -c SHA256SUMS
+
+Do not make these files again. A changed file needs new expected values
+in the tests and a new line in SHA256SUMS.
