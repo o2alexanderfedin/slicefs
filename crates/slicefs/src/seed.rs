@@ -47,6 +47,8 @@ const S_IFREG: u32 = 0o100_000;
 const S_IFDIR: u32 = 0o040_000;
 const S_IFLNK: u32 = 0o120_000;
 const S_IFIFO: u32 = 0o010_000;
+const S_IFCHR: u32 = 0o020_000;
+const S_IFBLK: u32 = 0o060_000;
 
 /// Test seams of a seed (none by default). No `static`: a test gives them in
 /// [`SeedOptions::hooks`].
@@ -546,7 +548,9 @@ struct Level {
 /// - A file with more than one link is stored once; each further name of it
 ///   in the tree is a link to the stored inode (the map of (dev, ino) to the
 ///   stored inode spills past its RAM budget).
-/// - A FIFO is stored (mode, no content); a socket is skipped and counted.
+/// - A FIFO is stored (mode, no content); a char or block device is stored
+///   with its `rdev` in the stored form ([`stored_rdev`], Q-49-2); a socket
+///   is skipped and counted.
 ///
 /// RAM: an explicit stack of open levels (no recursion); each holds its
 /// names in RAM up to the name budget, else in a sorted scratch file. So RAM
@@ -669,6 +673,15 @@ impl Walk<'_> {
         } else if ty.is_fifo() {
             self.stats.fifos += 1;
             self.special(parent, name, special_inode_meta(fs_meta, S_IFIFO | (fs_meta.mode() & 0o7777)))?
+        } else if ty.is_char_device() || ty.is_block_device() {
+            let kind = if ty.is_char_device() { S_IFCHR } else { S_IFBLK };
+            let rdev = stored_rdev(fs_meta.rdev()).map_err(|(major, minor)| {
+                format!("{}: the device numbers ({major}, {minor}) do not fit the stored form (major up to 4095, minor up to 1048575)", path.display())
+            })?;
+            let mut meta = special_inode_meta(fs_meta, kind | (fs_meta.mode() & 0o7777));
+            meta.rdev = rdev;
+            self.stats.devices += 1;
+            self.special(parent, name, meta)?
         } else {
             return Ok(());
         };
@@ -694,8 +707,28 @@ impl Walk<'_> {
 /// the host value and stores them in this form. `Err((major, minor))` when a
 /// number does not fit (major above 4095, minor above 1048575).
 pub fn stored_rdev(host: u64) -> Result<u32, (u64, u64)> {
-    let _ = host;
-    Err((0, 0))
+    let (major, minor) = host_dev_numbers(host);
+    if major > 0xfff || minor > 0xf_ffff {
+        return Err((major, minor));
+    }
+    Ok(((minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)) as u32)
+}
+
+/// The major and minor numbers of a macOS `dev_t` (32 bits, sign-extended
+/// in `st_rdev`): major in the high 8 bits, minor in the low 24 bits.
+#[cfg(target_os = "macos")]
+fn host_dev_numbers(host: u64) -> (u64, u64) {
+    let d = host & 0xffff_ffff;
+    (d >> 24, d & 0xff_ffff)
+}
+
+/// The major and minor numbers of a Linux `dev_t` (the glibc `major` and
+/// `minor`).
+#[cfg(not(target_os = "macos"))]
+fn host_dev_numbers(host: u64) -> (u64, u64) {
+    let major = ((host >> 8) & 0xfff) | ((host >> 32) & 0xffff_f000);
+    let minor = (host & 0xff) | ((host >> 12) & 0xffff_ff00);
+    (major, minor)
 }
 
 /// The key of a source inode in the hard-link map: its device and inode
