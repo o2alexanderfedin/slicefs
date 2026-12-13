@@ -127,8 +127,9 @@ crates/slicefs/src/backend/s3[.]rs@connect@create_dir_all[(]home[)]@host-local@t
 crates/slicefs/src/branch_read[.]rs@*@dir[.]is_dir[(][)]@host-local@the journal dir of a read-only branch
 crates/slicefs/src/mount[.]rs@open_read_only_branch@dir[.]is_dir[(][)]@host-local@the journal dir of a read-only branch
 crates/slicefs/src/seed[.]rs@-@use std::os::unix::fs::PermissionsExt@not-storage@the source tree of a seed (user files)
-crates/slicefs/src/seed[.]rs@run_seed_full@source_dir|source_meta@not-storage@the source tree of a seed (user files)
-crates/slicefs/src/seed[.]rs@walk_dir|seed_file|file_inode_meta|dir_inode_meta@*@not-storage@the source tree of a seed (user files)
+crates/slicefs/src/seed[.]rs@run_seed_opts@source_dir|source_meta@not-storage@the source tree of a seed (user files)
+crates/slicefs/src/seed[.]rs@-@source_meta: &'a std::fs::Metadata@not-storage@the source tree of a seed (user files)
+crates/slicefs/src/seed[.]rs@walk_dir|seed_file|file_inode_meta|dir_inode_meta|dir_mtime@*@not-storage@the source tree of a seed (user files)
 crates/storage-engine/src/build[.]rs@*@*@not-storage@import from and export to a user directory
 crates/slicefs-cli/src/config_file[.]rs@*@*@not-storage@the config file of the user
 crates/storage-cli/src/main[.]rs@*@*@not-storage@the user files of the storage CLI
@@ -149,7 +150,7 @@ crates/slicefs/src/header[.]rs@refuse_format_file|has_engine_dirs|has_data|only_
 crates/slicefs/src/content[.]rs@require_store@*@store-path@the store dir probes of require_store (43-05)
 crates/slicefs/src/content[.]rs@fs_space@*@store-path@the free space of the store dir (43-04)
 crates/slicefs/src/seed[.]rs@run_seed_full@create_dir_all[(]store_path[)]@store-path@the create of the store dir of a seed (43-05)
-crates/slicefs/src/seed[.]rs@has_branch@*@store-path@the branch dir probe of a seed (43-05)
+crates/slicefs/src/seed[.]rs@has_refs@*@store-path@the ref probe of a seed (43-05, 49-07)
 crates/slicefs/src/rehash[.]rs@classify_dst@*@store-path@the empty-target check of rehash (43-05)
 crates/slicefs/src/rehash[.]rs@rehash_report_with@canonicalize|create_dir_all[(]dst[)]|sync_all@store-path@the target store dir of rehash (43-05)
 crates/slicefs/src/mount[.]rs|crates/slicefs/src/stats[.]rs|crates/slicefs/src/scrub[.]rs@*@dictionary[.]bin@store-path@a probe of the pre-v2 format (43-04)
