@@ -3,7 +3,9 @@
 //! Walks the source directory (depth first, names in byte order, with an
 //! explicit stack of open directories), stores file content in the chunk
 //! store (FastCDC + BLAKE3 in `pack/`) and builds inode and directory records
-//! in `DictMetadataStore`. It keeps the facts of the source (D-4 of Phase 49,
+//! in `DictMetadataStore`. `--jobs N` workers store the content of N files at
+//! the same time; one thread applies every metadata change in walk order, so
+//! the root ID does not depend on N (see `seed_tree`). It keeps the facts of the source (D-4 of Phase 49,
 //! see `Walk`): symlinks (never followed), hard links, directory mtimes,
 //! raw names, FIFOs and devices; it skips sockets. Then it commits:
 //!
