@@ -144,3 +144,128 @@ fn a_store_with_a_header_and_no_ref_gets_the_branch_of_this_host() {
     assert!(of_kind(&all, RefKind::Tag).is_empty());
     assert_branch_has(&app, &store, &tree_a());
 }
+
+/// The tag named `name`, if there is one.
+fn tag_named(app: &slicefs::App, store: &Path, name: &str) -> Option<RefInfo> {
+    of_kind(&refs(app, store), RefKind::Tag).into_iter().find(|t| t.engine_name == name)
+}
+
+/// D-6: `--name` names the new tag. The same directory again is a success
+/// that gives the existing tag; another tree is `NameTaken`, and no tag is
+/// made.
+#[test]
+fn seed_with_a_name_follows_the_name_rule() {
+    let _dog = common::watchdog("seed_with_a_name_follows_the_name_rule", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    seed::run_seed(&app, &store, &source(dir.path(), "a", &tree_a()), None).unwrap();
+    let b = source(dir.path(), "b", &tree_b());
+    let named = seed::SeedOptions { name: Some("rel".into()), ..seed::SeedOptions::default() };
+
+    seed::run_seed_opts(&app, &store, &b, &named).unwrap();
+    let first = tag_named(&app, &store, "rel").expect("the tag rel");
+    assert_eq!(first.props.name.as_deref(), Some("rel"));
+    assert_tag_has(&app, &store, "rel", &tree_b());
+
+    // The same directory again: the tag of the same tree exists, so this is a
+    // success, and nothing is made.
+    seed::run_seed_opts(&app, &store, &b, &named).expect("the same tree under a taken name is a success");
+    let tags = of_kind(&refs(&app, &store), RefKind::Tag);
+    assert_eq!(tags.len(), 1, "no new tag");
+    assert_eq!(tags[0].id, first.id, "the tag is the one that was there");
+
+    // Another tree under the same name: NameTaken, and no new tag.
+    let c = source(dir.path(), "c", &[("other.txt", b"another tree".to_vec())]);
+    let err = seed::run_seed_opts(&app, &store, &c, &named).unwrap_err().to_string();
+    assert_eq!(err, metadata::names::RefError::NameTaken("rel".into()).to_string());
+    let tags = of_kind(&refs(&app, &store), RefKind::Tag);
+    assert_eq!(tags.len(), 1, "a refused name makes no tag");
+    assert_eq!(tags[0].id, first.id);
+    assert_tag_has(&app, &store, "rel", &tree_b());
+}
+
+/// The bytes of the packs of the store.
+fn pack_bytes(store: &Path) -> u64 {
+    let mut total = 0;
+    let mut todo = vec![store.join("pack")];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
+            let m = e.metadata().unwrap();
+            if m.is_dir() {
+                todo.push(e.path());
+            } else {
+                total += m.len();
+            }
+        }
+    }
+    total
+}
+
+/// Small files (below the minimum chunk of 4 KiB) of random content.
+fn small_files() -> Vec<(String, Vec<u8>)> {
+    (0..64u64)
+        .map(|n| {
+            let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let data = (0..3000)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            (format!("d{}/f{n}.bin", n % 4), data)
+        })
+        .collect()
+}
+
+/// R-4: `--dedup-from` gives the lean writer the snapshot objects of its
+/// refs, so the small objects that a base has are not stored again. A ref
+/// whose commit has no snapshot object is refused before anything is written.
+#[test]
+fn dedup_from_finds_the_small_objects_of_a_base() {
+    let _dog = common::watchdog("dedup_from_finds_the_small_objects_of_a_base", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let files = small_files();
+    let files: Vec<(&str, Vec<u8>)> = files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect();
+    let src = source(dir.path(), "a", &files);
+    let named = |n: &str| seed::SeedOptions { name: Some(n.into()), ..seed::SeedOptions::default() };
+    seed::run_seed_opts(&app, &store, &src, &named("t1")).unwrap();
+    seed::run_seed_opts(&app, &store, &source(dir.path(), "b", &tree_b()), &named("t2")).unwrap();
+
+    // With the bases t2 and t1 (newest first): the files of t1 are found.
+    let start = pack_bytes(&store);
+    let with = seed::SeedOptions { dedup_from: vec!["t2".into(), "t1".into()], ..seed::SeedOptions::default() };
+    seed::run_seed_opts(&app, &store, &src, &with).unwrap();
+    let deduped = pack_bytes(&store) - start;
+
+    // With no base the same files are stored again.
+    let start = pack_bytes(&store);
+    seed::run_seed(&app, &store, &src, None).unwrap();
+    let again = pack_bytes(&store) - start;
+    let raw: u64 = files.iter().map(|(_, d)| d.len() as u64).sum();
+    assert!(again >= raw, "with no base every file is stored again: {again} of {raw} bytes");
+    assert!(deduped * 4 < again, "with the bases the small files are not stored again: {deduped} bytes, {again} with no base");
+
+    // Every new tag reads back.
+    for t in of_kind(&refs(&app, &store), RefKind::Tag) {
+        if t.engine_name != "t2" {
+            assert_tag_has(&app, &store, &t.engine_name, &files);
+        }
+    }
+
+    // A branch whose head has no snapshot object (a commit of `root create`)
+    // is refused before anything is written; so is a ref that is not there.
+    slicefs_cli::roots::create(&app, &store, Some("plain"), false).unwrap();
+    let before = (pack_bytes(&store), refs(&app, &store).len());
+    for (base, want) in [("plain", "has no snapshot object"), ("missing", "--dedup-from missing")] {
+        let opts = seed::SeedOptions { dedup_from: vec![base.into()], ..seed::SeedOptions::default() };
+        let err = seed::run_seed_opts(&app, &store, &src, &opts).unwrap_err().to_string();
+        assert!(err.contains(want) && err.contains(&format!("--dedup-from {base}")), "{err}");
+        assert_eq!((pack_bytes(&store), refs(&app, &store).len()), before, "a refused base writes nothing");
+    }
+}
