@@ -195,12 +195,15 @@ fn slow_disk<'s>(r: &'s Rig, s: &'s thread::Scope<'s, '_>, stop: &'s AtomicBool)
 /// for the full time (issue #588).
 ///
 /// When it frees the disk, the thread waits (in real time) until the held pack
-/// writes have left the hold, before the clock can move on. Else, on a loaded
-/// machine, the clock could pass each slot wait of the body before the helpers
-/// end their uploads.
+/// writes have left the hold, before the clock can move on. This makes the
+/// time in which a loaded machine can move the clock past a slot wait of the
+/// body, before the helpers end their uploads, much shorter. It does not make
+/// it zero: a helper that has left the hold has not yet removed its pack from
+/// the list of uploads. The body then tries again, on the clock.
 ///
 /// The thread starts inside the closure of `drive`, when `drive` already
-/// tracks the body as running (issue #492).
+/// tracks the body as running (issue #492). The body starts only when the
+/// clock tracks the thread.
 fn with_slow_disk<R>(r: &Rig, body: impl FnOnce() -> R) -> R {
     let done = AtomicBool::new(false);
     let freed = AtomicBool::new(false);
@@ -211,9 +214,11 @@ fn with_slow_disk<R>(r: &Rig, body: impl FnOnce() -> R) -> R {
         let _end = EndDisk { r, done, freed };
         let before = r.manual.now();
         r.manual.drive(STEP, LIMIT, || {
+            let (tracked, is_tracked) = mpsc::channel();
             s.spawn(move || {
                 // The clock does not move while this loop runs its pass.
                 let _track = r.manual.track("the slow disk of store_busy_tests");
+                tracked.send(()).unwrap();
                 let start = r.manual.now();
                 while r.fs.store_busy_retries() < 2 && !done.load(Ordering::SeqCst) && r.manual.now() - start < LIMIT {
                     r.manual.sleep(STEP);
@@ -227,6 +232,12 @@ fn with_slow_disk<R>(r: &Rig, body: impl FnOnce() -> R) -> R {
                 }
                 freed.store(true, Ordering::SeqCst);
             });
+            // The body starts only when the clock tracks the disk thread: a
+            // thread that the OS starts late cannot miss the busy writes.
+            // The clock does not move in this wait: `drive` tracks this
+            // closure as running.
+            // real time: event wait: the disk thread is tracked (bounded)
+            is_tracked.recv_timeout(Duration::from_secs(8)).expect("the disk thread did not start");
             // The body runs: no thread can move the clock until it waits on it.
             assert_eq!(r.manual.now(), before, "the clock moved before the body ran");
             body()
