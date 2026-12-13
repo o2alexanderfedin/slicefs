@@ -337,15 +337,21 @@ fn literal_chunks(io: StoreIo, commit: &Commit, view: &View) -> BTreeSet<ObjectI
     let mut files = BTreeSet::new();
     let mut todo: Vec<InodeId> = vec![1];
     while let Some(dir) = todo.pop() {
-        for e in meta.list_directory(dir).unwrap() {
-            if e.name == "." || e.name == ".." {
-                continue;
+        // Names as bytes: a raw name (Linux) is no UTF-8 text.
+        let mut children = Vec::new();
+        meta.for_each_dir_entry_after_name(dir, None, &mut |name, child, _| {
+            if name != b"." && name != b".." {
+                children.push(child);
             }
-            let m = meta.get_inode(e.ino).unwrap();
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+        for ino in children {
+            let m = meta.get_inode(ino).unwrap();
             match m.mode & 0o170_000 {
-                0o040_000 => todo.push(e.ino),
+                0o040_000 => todo.push(ino),
                 0o100_000 if m.size > 0 => {
-                    for (id, _) in entries(&cs, to_id(&meta.get_manifest(e.ino).unwrap()[0])) {
+                    for (id, _) in entries(&cs, to_id(&meta.get_manifest(ino).unwrap()[0])) {
                         files.insert(id);
                     }
                 }
