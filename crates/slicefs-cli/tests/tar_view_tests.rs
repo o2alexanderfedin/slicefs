@@ -344,6 +344,33 @@ fn a_view_into_a_store_with_data() {
     }
 }
 
+/// A tag never changes. `seed --tar-view --name X`, where the tag X has the
+/// same tree and no view, is refused: the tag cannot get a view. When X has
+/// a view, the seed is a success (D-6). Without `--tar-view`, nothing
+/// changes: a taken name of the same tree is a success.
+#[test]
+fn a_named_view_seed_refuses_a_tag_with_no_view() {
+    let _dog = common::watchdog("a_named_view_seed_refuses_a_tag_with_no_view", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let store = dir.path().join("store");
+    let seed_named = |view: bool, name: &str| {
+        let opts = seed::SeedOptions { tar_view: view, name: Some(name.to_owned()), scratch: Some(dir.path().join("scratch")), ..seed::SeedOptions::default() };
+        seed::run_seed_opts(&app, &store, &src, &opts).map(drop).map_err(|e| e.to_string())
+    };
+    seed_named(false, "x").expect("the first seed of x works");
+    let err = seed_named(true, "x").expect_err("x has no view: a --tar-view seed of x is refused");
+    assert!(err.contains("exists with the same tree but has no tar view"), "the message names the cause: {err}");
+    assert!(err.contains("use another name"), "the message names the way out: {err}");
+    assert!(head_of(&app, &store, Some("x")).2.view.is_none(), "the tag x does not change");
+    seed_named(false, "x").expect("without --tar-view, a taken name of the same tree is a success");
+
+    seed_named(true, "y").expect("a new name with a view works");
+    seed_named(true, "y").expect("y has a view: the same seed again is a success");
+    seed_named(false, "y").expect("without --tar-view, y of the same tree is a success");
+}
+
 /// D-3: two seeds of one tree into two new stores with `--tar-view` give the
 /// same view root ID and the same `root tar` bytes (so the same SHA-256).
 #[test]
