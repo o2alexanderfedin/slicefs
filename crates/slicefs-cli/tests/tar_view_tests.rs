@@ -11,6 +11,11 @@
 
 mod common;
 
+#[cfg(feature = "s3")]
+#[path = "../../storage-s3/tests/common/stub.rs"]
+#[allow(dead_code, reason = "these tests use a part of the stub")]
+mod stub_server;
+
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -320,4 +325,187 @@ fn two_seeds_give_the_same_view() {
     }
     assert_eq!(views[0].0, views[1].0, "the same view root ID");
     assert!(views[0].1 == views[1].1, "the same root tar bytes ({} and {})", views[0].1.len(), views[1].1.len());
+}
+
+// ── The collector and a tag view on S3 ───────────────────────────────────────
+
+/// The chunks of the view `view` that are no chunk of a file of the tree of
+/// `commit`: the literal chunks (headers, padding, end blocks).
+fn literal_chunks(io: StoreIo, commit: &Commit, view: &View) -> BTreeSet<ObjectId> {
+    let cs = Arc::clone(io.store());
+    let meta = DictMetadataStore::load_from_root(Arc::new(Mutex::new(io)), &commit.tree).expect("the tree loads");
+    let mut files = BTreeSet::new();
+    let mut todo: Vec<InodeId> = vec![1];
+    while let Some(dir) = todo.pop() {
+        for e in meta.list_directory(dir).unwrap() {
+            if e.name == "." || e.name == ".." {
+                continue;
+            }
+            let m = meta.get_inode(e.ino).unwrap();
+            match m.mode & 0o170_000 {
+                0o040_000 => todo.push(e.ino),
+                0o100_000 if m.size > 0 => {
+                    for (id, _) in entries(&cs, to_id(&meta.get_manifest(e.ino).unwrap()[0])) {
+                        files.insert(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    entries(&cs, to_id(&view.root)).into_iter().map(|(id, _)| id).filter(|id| !files.contains(id)).collect()
+}
+
+/// D-2: a collector round after a seed with a view deletes no chunk of the
+/// view. After the tag is deleted (and the hold of `root tar` ended), later
+/// rounds free the literal chunks of the view.
+#[test]
+fn a_round_keeps_the_seed_view() {
+    const POLL: Duration = Duration::from_millis(50);
+    const EXPIRE: Duration = Duration::from_secs(1);
+    let _dog = common::watchdog("a_round_keeps_the_seed_view", LIMIT);
+    let clock = storage_engine::ManualClock::new();
+    let app = common::manual_app(Arc::clone(&clock), common::short_lease(Duration::from_millis(100), POLL, EXPIRE));
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let store = dir.path().join("store");
+    seed_into(&app, dir.path(), &store, &src, true, Some("t"));
+    let (io, _, commit) = head_of(&app, &store, Some("t"));
+    let view = commit.view.expect("a view");
+    let stored = view_bytes(io.store(), &view);
+    let all: Vec<ObjectId> = entries(io.store(), to_id(&view.root)).into_iter().map(|(id, _)| id).collect();
+    let literals = literal_chunks(io, &commit, &view);
+    assert!(!literals.is_empty(), "the view has literal chunks");
+    eprintln!("view: {} bytes, {} level-0 entries, {} literal chunks", stored.len(), all.len(), literals.len());
+
+    let es = slicefs_cli::open::collector_store(&app, &store).unwrap();
+    let collect = storage_engine::CollectOptions { grace: Duration::ZERO, ..storage_engine::CollectOptions::default() };
+    let round = || clock.drive(POLL, EXPIRE * 10, || storage_engine::collect(&es, &metadata::refs::SliceRefs, &collect)).unwrap();
+    let first = round();
+    clock.advance(EXPIRE * 3);
+    let second = round();
+    eprintln!("rounds with the tag: {first:?} {second:?}");
+    let after = slicefs_cli::open::open_read_only(&app, &store).unwrap();
+    for id in &all {
+        assert!(after.contains(id), "the view chunk {id:?} is kept");
+    }
+    drop(after);
+    let mut out = Vec::new();
+    let from = clock.drive(POLL, EXPIRE * 10, || slicefs_cli::roots::write_tar(&app, &store, "t", &mut out).map_err(|e| e.to_string())).unwrap();
+    assert_eq!(from, slicefs_cli::roots::TarFrom::View);
+    assert!(out == stored, "root tar after the rounds gives the whole view");
+
+    // The tag goes; the hold of root tar ended with the command.
+    slicefs_cli::roots::delete(&app, &store, "t", false, false).unwrap();
+    let freed = round();
+    clock.advance(EXPIRE * 3);
+    let freed2 = round();
+    eprintln!("rounds after the delete: {freed:?} {freed2:?}");
+    let after = slicefs_cli::open::open_read_only(&app, &store).unwrap();
+    for id in &literals {
+        assert!(!after.contains(id), "the literal chunk {id:?} of the deleted view is freed");
+    }
+}
+
+#[cfg(feature = "s3")]
+mod s3 {
+    use super::*;
+    use std::collections::BTreeMap;
+    use slicefs::{Backend, Location, Parts};
+    use storage_s3::{Login, S3Config, S3Store};
+    use stub_server::Stub;
+
+    /// The backend of `s3://` stores on the stub, with keys (as in
+    /// `fixed_commit_mount_tests`).
+    struct StubBackend {
+        url: String,
+    }
+
+    impl Backend for StubBackend {
+        fn scheme(&self) -> &str {
+            "s3"
+        }
+
+        fn home_key(&self, at: &Location) -> Vec<u8> {
+            match at {
+                Location::Dir(dir) => slicefs::location::dir_key(dir),
+                Location::Url { bucket, prefix, .. } => slicefs::location::url_key("s3", &[&self.url, bucket, prefix]),
+            }
+        }
+
+        fn connect(&self, at: &Location, home: &Path) -> std::io::Result<Parts> {
+            let Location::Url { bucket, prefix, .. } = at else {
+                return Err(std::io::Error::other("not an S3 store"));
+            };
+            std::fs::create_dir_all(home)?;
+            let config = S3Config {
+                endpoint: Some(self.url.clone()),
+                region: Some("us-east-1".to_string()),
+                bucket: bucket.clone(),
+                prefix: prefix.clone(),
+                login: Login::Keys { access_key: "ACCESSKEYTEXT".to_string(), secret_key: "SECRETKEYTEXT".to_string() },
+                path_style: true,
+                allow_http: true,
+                ca_file: None,
+                page: 1000,
+            };
+            let s3 = Arc::new(S3Store::connect(config).map_err(|e| std::io::Error::other(e.to_string()))?);
+            Ok(Parts { packs: s3.clone(), values: s3, scratch: home.join("scratch") })
+        }
+    }
+
+    /// The classes of the stub, with the reads of the store header in the
+    /// class `header` (its tag and the GETs in `header_packs`), as in
+    /// `fixed_commit_mount_tests`.
+    fn counts(seen: &[(&'static str, String)], header_packs: &BTreeSet<String>) -> BTreeMap<&'static str, usize> {
+        let mut out: BTreeMap<&'static str, usize> =
+            ["header", "value", "lease", "snap_get", "pack_table_get", "pack_data_get", "other"].iter().map(|c| (*c, 0)).collect();
+        for (class, what) in seen {
+            let class = if header_packs.contains(what) { "header" } else { class };
+            *out.entry(class).or_default() += 1;
+        }
+        out
+    }
+
+    /// D-7 on a tag with a view: `root tar` reads the whole view with
+    /// exactly one GET of the snapshot object and no GET of a pack table. The
+    /// header, tag record and hold lease requests are counted on their own.
+    /// The bytes are the canonical stream of the tree.
+    #[test]
+    fn a_tag_view_reads_with_one_snapshot_get() {
+        let _dog = common::watchdog("a_tag_view_reads_with_one_snapshot_get", LIMIT);
+        let stub = Stub::start();
+        let dir = TempDir::new().unwrap();
+        let local = dir.path().join("local");
+        let config = slicefs::Config::builder().local_dir(&local).build().unwrap();
+        let app = common::builder(config).backend(Arc::new(StubBackend { url: stub.url.clone() })).build().unwrap();
+        let store = PathBuf::from("s3://views/store");
+        let src = source(dir.path());
+        seed_into(&app, dir.path(), &store, &src, true, Some("v"));
+        let _ = stub.seen_with_class();
+
+        // One read of the store header alone: which GETs belong to it.
+        slicefs_cli::header::check(&app, &store, slicefs_cli::header::Want::Read).unwrap();
+        let one = stub.seen_with_class();
+        let of_header = |c: &str| c.starts_with("pack_") || c == "snap_get";
+        let header_packs: BTreeSet<String> = one.iter().filter(|(c, _)| of_header(c)).map(|(_, w)| w.clone()).collect();
+        let tags = one.iter().filter(|(c, _)| *c == "header").count();
+        let header_gets_per_read = one.iter().filter(|(c, _)| of_header(c)).count();
+        assert!(!header_packs.is_empty() && tags > 0, "a header read GETs its tag and its pack: {one:?}");
+
+        let mut out = Vec::new();
+        let from = slicefs_cli::roots::write_tar(&app, &store, "v", &mut out).expect("root tar works");
+        let seen = stub.seen_with_class();
+        assert_eq!(from, slicefs_cli::roots::TarFrom::View);
+        let c = counts(&seen, &header_packs);
+        let header_reads = seen.iter().filter(|(c, _)| *c == "header").count() / tags;
+        eprintln!("requests of root tar of a tag with a view: {} (header reads: {header_reads})", c.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(" "));
+        let header_pack_gets = seen.iter().filter(|(_, w)| header_packs.contains(w)).count();
+        assert_eq!(header_pack_gets, header_reads * header_gets_per_read, "the GETs of the header pack are header reads only: {seen:?}");
+        assert_eq!(c["snap_get"], 1, "one GET of the snapshot object: {seen:?}");
+        assert_eq!(c["pack_table_get"], 0, "no GET of a pack table: {seen:?}");
+
+        let (io, _, commit) = head_of(&app, &store, Some("v"));
+        assert!(out == stream_of(io, &commit), "the view is the canonical stream");
+    }
 }
