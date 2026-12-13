@@ -125,6 +125,9 @@ pub struct SeedOptions {
     /// `--jobs`: the files whose content the seed chunks and stores at the
     /// same time. `None`: [`default_jobs`].
     pub jobs: Option<usize>,
+    /// `--tar-view`: store the canonical tar of the seeded tree as a view
+    /// that the commit object links (D-1 of Phase 49).
+    pub tar_view: bool,
 }
 
 /// The default of [`SeedOptions::name_budget`]: 65,536 names (16 MiB of

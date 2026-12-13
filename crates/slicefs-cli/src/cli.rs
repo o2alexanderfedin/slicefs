@@ -371,6 +371,12 @@ pub enum Cmd {
         /// does not depend on it.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
         jobs: Option<u16>,
+        /// Also store the canonical tar of the seeded tree (a tar view) and
+        /// link it from the commit. The view holds the tar headers and the
+        /// IDs of the file chunks, so no file data is stored twice.
+        /// `slicefs root tar` then writes these bytes with no tar work.
+        #[arg(long)]
+        tar_view: bool,
     },
 
     /// Run the ref expiry pass on a SliceFS block store.
@@ -887,8 +893,9 @@ mod tests {
     fn test_seed() {
         let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src"]).unwrap();
         match cli.command {
-            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from, jobs } => {
+            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from, jobs, tar_view } => {
                 assert!(jobs.is_none(), "no --jobs: the default count");
+                assert!(!tar_view, "no --tar-view: no view");
                 assert!(format_line.is_empty(), "no --format-line: the header has no extra line");
                 assert!(name.is_none(), "no --name: a new store gets the branch of this host");
                 assert!(dedup_from.is_empty(), "no --dedup-from: no dedup bases");
@@ -912,6 +919,15 @@ mod tests {
                 assert_eq!(name.as_deref(), Some("-rel"));
                 assert_eq!(dedup_from, ["t2", "t1"]);
             }
+            _ => panic!("expected Seed"),
+        }
+    }
+
+    /// `seed --tar-view` is a switch (D-1 of Phase 49).
+    #[test]
+    fn test_seed_tar_view() {
+        match Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--tar-view"]).unwrap().command {
+            Cmd::Seed { tar_view, .. } => assert!(tar_view),
             _ => panic!("expected Seed"),
         }
     }
