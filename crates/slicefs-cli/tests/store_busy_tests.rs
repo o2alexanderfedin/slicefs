@@ -181,29 +181,51 @@ fn slow_disk<'s>(r: &'s Rig, s: &'s thread::Scope<'s, '_>, stop: &'s AtomicBool)
 /// Hold the pack writes of the disk and run `body` in `drive` (its slot waits
 /// and retry pauses are on the clock). The disk finishes its writes as soon as
 /// the file system has tried a write again twice after a busy store: an event,
-/// not a timer, so a slow machine cannot miss the busy case. Until then a
-/// thread moves the clock; if that never happens, the disk is freed after
-/// `LIMIT` of the clock (the test then fails on its own checks).
+/// not a timer, so a slow machine cannot miss the busy case. If that never
+/// happens, the disk is freed after `LIMIT` of the clock (the test then fails
+/// on its own checks).
 ///
-/// The thread that moves the clock starts inside the closure of `drive`, when
-/// `drive` already tracks the body as running. If it started before `drive`,
-/// no thread would hold the clock, and it could move the clock to `LIMIT` and
-/// free the disk before the first write (issue #492).
+/// Only the pump of `drive` moves the clock. The thread that frees the disk is
+/// a tracked loop of the clock: it sleeps one step of the clock, then reads
+/// the count of retries. The clock does not move on until this thread has
+/// read the count and sleeps again, so the thread sees each step. Before, this
+/// thread moved the clock itself, and so did the pump. On a loaded machine the
+/// thread did not get the lock of `advance` for many steps (up to 0.7 s of
+/// real time), the pump moved the clock to `LIMIT`, and the disk stayed held
+/// for the full time (issue #588).
+///
+/// When it frees the disk, the thread waits (in real time) until the held pack
+/// writes have left the hold, before the clock can move on. Else, on a loaded
+/// machine, the clock could pass each slot wait of the body before the helpers
+/// end their uploads.
+///
+/// The thread starts inside the closure of `drive`, when `drive` already
+/// tracks the body as running (issue #492).
 fn with_slow_disk<R>(r: &Rig, body: impl FnOnce() -> R) -> R {
     let done = AtomicBool::new(false);
+    let freed = AtomicBool::new(false);
     let out = thread::scope(|s| {
         slow_disk(r, s, &done);
-        let _end = SetOnDrop(&done);
+        let (done, freed) = (&done, &freed);
+        // Also when the body panics: the disk thread ends at its next wake.
+        let _end = EndDisk { r, done, freed };
         let before = r.manual.now();
-        let done = &done;
         r.manual.drive(STEP, LIMIT, || {
             s.spawn(move || {
-                // The clock moves only while the body waits on it (`drive` tracks it).
+                // The clock does not move while this loop runs its pass.
+                let _track = r.manual.track("the slow disk of store_busy_tests");
                 let start = r.manual.now();
                 while r.fs.store_busy_retries() < 2 && !done.load(Ordering::SeqCst) && r.manual.now() - start < LIMIT {
-                    r.manual.advance(STEP);
+                    r.manual.sleep(STEP);
                 }
                 r.mem.hold_writes(false);
+                let t = Instant::now();
+                while r.mem.held_writes() > 0 {
+                    assert!(t.elapsed() < Duration::from_secs(8), "the held pack writes did not end: {}", r.mem.held_writes());
+                    // real time: event poll: the held-writes count of the test backend (no event)
+                    thread::sleep(Duration::from_millis(2));
+                }
+                freed.store(true, Ordering::SeqCst);
             });
             // The body runs: no thread can move the clock until it waits on it.
             assert_eq!(r.manual.now(), before, "the clock moved before the body ran");
@@ -214,6 +236,24 @@ fn with_slow_disk<R>(r: &Rig, body: impl FnOnce() -> R) -> R {
     // A busy write waited one slot wait of the manual clock at least.
     assert!(r.manual.now() >= STORE_WAIT, "the busy waits did not run on the manual clock: {:?}", r.manual.now());
     out
+}
+
+/// The end of the body of `with_slow_disk`, also on a panic: it stops the
+/// helpers, and moves the clock one step if the disk thread still sleeps on
+/// it, so that the thread sees `done`, frees the disk, and ends.
+struct EndDisk<'a> {
+    r: &'a Rig,
+    done: &'a AtomicBool,
+    freed: &'a AtomicBool,
+}
+
+impl Drop for EndDisk<'_> {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if !self.freed.load(Ordering::SeqCst) {
+            self.r.manual.advance(STEP);
+        }
+    }
 }
 
 /// The file holds `pieces` MiB in order: every MiB is read and compared.
