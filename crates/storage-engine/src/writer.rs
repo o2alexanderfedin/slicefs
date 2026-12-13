@@ -1362,7 +1362,9 @@ impl Writer {
     /// number. The first number stays in the in-flight set until the
     /// returned guard is dropped, as for a snapshot object: the caller drops
     /// it after the commit is in the lease. Gives the name (`None` for no
-    /// pack) and the most entries that the builder held.
+    /// pack) and the most entries that the builder held. Only the seams of
+    /// the tests build a list from a whole set of packs; a commit merges.
+    #[cfg(feature = "conformance")]
     fn build_list(&self, packs: &mut dyn Iterator<Item = PackName>) -> Result<(Option<SnapName>, InFlight<'_>, usize)> {
         let flight = InFlight { w: self, num: self.take_num() };
         let mut first = Some(flight.num);
