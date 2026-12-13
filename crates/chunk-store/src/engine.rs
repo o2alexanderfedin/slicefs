@@ -646,6 +646,18 @@ impl ChunkStore {
         done
     }
 
+    /// From now on, a put waits for a free upload slot of a pack with no
+    /// time limit, and never gives the busy error of `slot_wait`
+    /// (`storage_engine::Writer::wait_for_slots`): for a batch writer, such
+    /// as a seed with many workers, full slots are backpressure. An error on
+    /// a front that cannot write.
+    pub fn wait_for_upload_slots(&self) -> Result<()> {
+        self.with_writer(|w| {
+            w.wait_for_slots();
+            Ok(())
+        })
+    }
+
     /// Renews the lease of the writer, or the hold of a reader. Call it at a
     /// fixed time. A lost lease is an error, and stops all later writes.
     pub fn renew(&self) -> Result<()> {

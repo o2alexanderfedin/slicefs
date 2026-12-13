@@ -337,6 +337,7 @@ fn seed_on_branch(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>) -> S
     let (node_io, log) = crate::open::store_io_on_branch_unchecked(seed.app, seed.store, &branch, None)?;
     let io = Arc::new(Mutex::new(node_io));
     let cs = Arc::clone(io.lock().unwrap().store());
+    cs.wait_for_upload_slots()?;
     let target = format!("the branch {branch}");
     let renew = start_renew(&cs, &target, &seed.opts.hooks);
     let made = fill(seed, &io, &cs, &note).and_then(|(commit, stats)| {
@@ -376,6 +377,7 @@ fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps
     let refs = crate::open::ref_map(seed.app, seed.store)?;
     let io = Arc::new(Mutex::new(crate::open::store_io_lean(seed.app, seed.store, snaps)?));
     let cs = Arc::clone(io.lock().unwrap().store());
+    cs.wait_for_upload_slots()?;
     let target = format!("the tag {}", crate::roots::printable(&engine_name));
     let renew = start_renew(&cs, &target, &seed.opts.hooks);
     let made = fill(seed, &io, &cs, &note).and_then(|(commit, stats)| Ok((publish_root(&refs, &cs, &engine_name, commit, &note)?, stats)));
@@ -652,7 +654,7 @@ fn seed_tree(source: &Path, meta: &DictMetadataStore, cs: &Content, opts: &SeedO
         issued: 0,
         stats: SeedStats::default(),
     };
-    let mut apply = Apply { meta, cs, stop: &stop, after_file: hooks.after_file.as_deref(), links: SpillMap::new(scratch, link_budget - seen_budget), stats: SeedStats::default() };
+    let mut apply = Apply { meta, cs, after_file: hooks.after_file.as_deref(), links: SpillMap::new(scratch, link_budget - seen_budget), stats: SeedStats::default() };
     let (walked, made) = std::thread::scope(|s| {
         let walker = s.spawn(move || {
             let _end = ThreadEnd(hooks.thread_end.as_deref());
@@ -696,7 +698,7 @@ fn work(jobs: &Mutex<mpsc::Receiver<Job>>, done: mpsc::Sender<Done>, cs: &Conten
         }
         // A panic is an error of this file: the apply thread must not wait
         // for a result that never comes.
-        let stored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store_file(&job.path, cs, hooks, stop)))
+        let stored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store_file(&job.path, cs, hooks)))
             .unwrap_or_else(|_| Err(format!("{}: the seed worker panicked", job.path.display())));
         if done.send((job.seq, stored)).is_err() {
             return;
@@ -706,40 +708,14 @@ fn work(jobs: &Mutex<mpsc::Receiver<Job>>, done: mpsc::Sender<Done>, cs: &Conten
 
 /// The content of the file `path` into the chunk store: streamed through
 /// the chunker (FastCDC chunks) with a fixed buffer, so the memory does not
-/// depend on the file size. On a busy store the file starts again (see
-/// [`retry_busy`]); the chunks stored before are found again. An error names
-/// the path.
-fn store_file(path: &Path, cs: &Content, hooks: &SeedHooks, stop: &AtomicBool) -> Result<(ObjectKey, u64), String> {
-    retry_busy(stop, || {
-        if let Some(h) = &hooks.before_open {
-            h(path)?;
-        }
-        let mut file = std::fs::File::open(path)?;
-        content::put_reader(cs, &mut file)
-    })
-    .map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// The most tries of one store call of a seed on a busy store: each busy
-/// try is a put that waited `Tuning::slot_wait` (10 s by default) for a free
-/// upload slot of a pack, so this is about 10 minutes of a store that frees
-/// no slot.
-const BUSY_TRIES: u32 = 60;
-
-/// `call` again while it fails on a busy store (`chunk_store::is_store_busy`:
-/// nothing was lost, and the same call can be tried again), at most
-/// [`BUSY_TRIES`] tries in all, and not after an error of the seed (`stop`).
-/// The workers of a seed can be more than the upload slots of the store, so
-/// for a seed a busy store is a wait, not an error. The put itself waits:
-/// no pause here.
-fn retry_busy<T>(stop: &AtomicBool, mut call: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    let mut tries = 1;
-    loop {
-        match call() {
-            Err(e) if tries < BUSY_TRIES && chunk_store::is_store_busy(&e) && !stop.load(Ordering::Relaxed) => tries += 1,
-            done => return done,
-        }
+/// depend on the file size. An error names the path.
+fn store_file(path: &Path, cs: &Content, hooks: &SeedHooks) -> Result<(ObjectKey, u64), String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    if let Some(h) = &hooks.before_open {
+        h(path).map_err(fail)?;
     }
+    let mut file = std::fs::File::open(path).map_err(fail)?;
+    content::put_reader(cs, &mut file).map_err(fail)
 }
 
 /// Calls the `thread_end` hook when a thread of a seed ends (also by a
@@ -758,7 +734,6 @@ impl Drop for ThreadEnd<'_> {
 struct Apply<'a> {
     meta: &'a DictMetadataStore,
     cs: &'a Content,
-    stop: &'a AtomicBool,
     after_file: Option<&'a (dyn Fn() + Send + Sync)>,
     /// The source inodes with more links (key) to the stored inode.
     links: SpillMap<16, 8>,
@@ -818,7 +793,7 @@ fn apply_in_order(a: &mut Apply<'_>, ops: mpsc::Receiver<Op>, done: mpsc::Receiv
                 a.remember(key, ino)?;
             }
             Op::Symlink { name, mut meta, target, key } => {
-                let content = retry_busy(a.stop, || content::put_all(a.cs, &target))?;
+                let content = content::put_all(a.cs, &target)?;
                 meta.size = target.len() as u64;
                 let ino = a.create(parent, &name, &meta)?;
                 a.meta.set_manifest(ino, &[content])?;

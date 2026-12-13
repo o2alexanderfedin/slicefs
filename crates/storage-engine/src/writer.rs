@@ -26,6 +26,7 @@ use crate::store::{Refs, SliceScope, Store, Tuning, key_of};
 use object_core::ObjectId;
 use object_core::hash::ObjectHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use storage::{ErrorKind, Listed, PackKey, PackName, SnapName, Space, TempScratch, Version, WriterId, swap_sure};
@@ -229,6 +230,11 @@ pub struct Writer {
     flight: Mutex<Flight>,
     /// Tells that a sealed pack ended its upload, or failed.
     slot: Condvar,
+    /// A put waits for a free upload slot with no time limit (see
+    /// [`Writer::wait_for_slots`]).
+    slot_backpressure: AtomicBool,
+    /// The turns in which a put waited for a free upload slot.
+    slot_waits: AtomicU64,
     held: Mutex<Held>,
     state: Mutex<State>,
     /// The journal lock of a branch writer (see [`crate::BranchLog`]). Row 1 of
@@ -747,6 +753,8 @@ impl Writer {
             open: Mutex::default(),
             flight: Mutex::default(),
             slot: Condvar::new(),
+            slot_backpressure: AtomicBool::new(false),
+            slot_waits: AtomicU64::new(0),
             held: Mutex::new(Held {
                 lease,
                 place,
@@ -877,6 +885,22 @@ impl Writer {
     /// The hash of the store of this writer.
     pub fn hasher(&self) -> &'static dyn ObjectHasher {
         self.store.hasher
+    }
+
+    /// From now on, a put that needs a free upload slot waits until an
+    /// upload ends, with no time limit (as [`Writer::flush`] does), and never
+    /// gives [`crate::Error::Busy`]. For a batch writer (a seed) a full set
+    /// of slots is backpressure, not an error. The wait ends when an upload
+    /// ends, well or with an error; a put then uploads a failed pack again
+    /// itself.
+    pub fn wait_for_slots(&self) {
+        self.slot_backpressure.store(true, Ordering::Relaxed);
+    }
+
+    /// The turns in which a put of this writer waited for a free upload slot
+    /// (for tests and counts).
+    pub fn slot_waits(&self) -> u64 {
+        self.slot_waits.load(Ordering::Relaxed)
     }
 
     /// Stores an object. It is durable after a publish or a commit. Its raw
@@ -1142,6 +1166,11 @@ impl Writer {
                 let mut fl = lock(&self.flight);
                 if fl.packs.len() >= t.seals_in_flight.max(1) {
                     drop(opens);
+                    self.slot_waits.fetch_add(1, Ordering::Relaxed);
+                    if self.slot_backpressure.load(Ordering::Relaxed) {
+                        self.wait_slot(fl, None)?;
+                        continue;
+                    }
                     // One read of the clock for each turn: the slice counts
                     // from it.
                     let now = self.store.clock.now();
