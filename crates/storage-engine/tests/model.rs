@@ -49,4 +49,6 @@ fn nothing_published_is_lost_and_nothing_dead_stays() {
     assert!(published > runs && reads > 0 && rounds > 0 && removed > 0);
     assert!(snapshots > 0, "no tag with a snapshot object");
     assert!(adopted > 0, "no snapshot tag from a held commit");
+    // #540: the copy path of a tag from a held commit ran.
+    assert!(runs < 100 || copied > 0, "no snapshot tag from a held commit copied objects");
 }
