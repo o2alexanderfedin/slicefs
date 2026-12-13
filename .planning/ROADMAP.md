@@ -252,7 +252,7 @@ Not tagged (owner decides). Closeout: override_closeout (Phases 37 to 40 have no
 
 - [x] **Phase 44: Engine correctness** - the fork and adopt data-loss race (#325), the lease of a read-only `ro_compat` mount (#356), the worker pool bounds (#174), the check and close of #313
 - [x] **Phase 45: Virtual time in tests** - one injected `Clock` for each wait and time read in `slicefs` and `storage-engine`, a manual test clock, paused time in the `storage-s3` tests, the #390 tests on that clock
-- [ ] **Phase 46: In-process crash suite and stable timing tests** - two `App` hosts on one store with a shared virtual clock and seeded rounds, the gate rule of #388, the 6 timing tests of #332 made stable
+- [x] **Phase 46: In-process crash suite and stable timing tests** - two `App` hosts on one store with a shared virtual clock and seeded rounds, the gate rule of #388, the 6 timing tests of #332 made stable
 - [x] **Phase 47: GC policy, index memory and sharding note** - a `Collector` service of `App` (#389), an index whose RAM does not grow with the object count (#227), a written decision on sharding (#230)
 - [x] **Phase 48: Remote store layout: packs and snapshot metadata** - the pack retention rule, small-file packs of about 8 MiB, one metadata object with a location table for each seed, tag and explicit snapshot, no repeat pack of a known small file (#281)
 - [x] **Phase 49: Remote store use: seed, fixed-commit mount, names and tar view** - `seed` as a new root in an existing store, a read-only mount of one commit with one GET, a name at create or at commit, a tar view with the same bytes each time (#281)
@@ -482,7 +482,7 @@ Plans:
 |-------|----------------|--------|-----------|
 | 44. Engine correctness | 5/5 | Complete | - |
 | 45. Virtual time in tests | 11/11 | Complete | - |
-| 46. In-process crash suite and stable timing tests | 13/14 | In progress (46-13 waits for 10 first-try CI passes) | - |
+| 46. In-process crash suite and stable timing tests | 14/14 | Complete | 2026-12-13 |
 | 47. GC policy, index memory and sharding note | 8/8 | Complete | - |
 | 48. Remote store layout: packs and snapshot metadata | 18/18 | Complete | - |
 | 49. Remote store use: seed, fixed-commit mount, names and tar view | 20/20 | Complete | 2026-12-13 |
