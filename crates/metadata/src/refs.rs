@@ -105,11 +105,16 @@ fn root_refs(data: &[u8]) -> Result<Vec<(ObjectId, u8)>> {
     ])
 }
 
-/// The tree of a commit. The parents are weak links: they are not returned,
-/// so a long history does not keep every old tree.
+/// The tree of a commit, and the root of its view (an SFM1 manifest, D-2 of
+/// Phase 49) when it has one. The parents are weak links: they are not
+/// returned, so a long history does not keep every old tree.
 fn commit_refs(data: &[u8]) -> Result<Vec<(ObjectId, u8)>> {
     let c = crate::commit::Commit::decode(data).map_err(|e| corrupt(format!("a commit: {e}")))?;
-    Ok(vec![(ObjectId(c.tree.0), K_ROOT)])
+    let mut out = vec![(ObjectId(c.tree.0), K_ROOT)];
+    if let Some(v) = c.view {
+        out.push((ObjectId(v.root.0), K_SFM));
+    }
+    Ok(out)
 }
 
 /// The keys of a page of a manifest list: content keys (SFM1 roots) at level

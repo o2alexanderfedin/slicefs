@@ -60,7 +60,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chunk_store::file::{for_each_file_object, FileReader, FileWriter};
+use chunk_store::file::{for_each_entry, for_each_file_object, FileReader, FileWriter};
 use chunk_store::{ChunkStore, ObjectHasher};
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 
@@ -551,6 +551,45 @@ impl Walker<'_, '_> {
         let other = u64::from(self.dry() && old.tag() != self.target.tag());
         self.done_pages(Kind::Root, old, root_rec::SIZE as u64, new, other)
     }
+}
+
+/// Copy the view `old` of a commit (an SFM1 manifest, D-2 of Phase 49) from
+/// `src` into `dst`, with the same bytes. A view is not cut again: each
+/// level-0 entry is read (the read checks its hash), put again as one chunk
+/// under the hash of `dst`, and pushed as one entry of a new manifest, so
+/// each chunk keeps its bounds. The SFM1 nodes are built again. When `dst`
+/// cuts the files with the profile of `src`, a chunk that the view shares
+/// with a file has the same bytes as the copied file chunk, so it is the same
+/// object (no second copy of the file data). RAM is one chunk and one path
+/// of nodes, not the size of the view.
+pub fn copy_view(src: &ChunkStore, dst: &ChunkStore, old: &ObjectKey) -> Result<ObjectKey, RehashError> {
+    let what = "tar view";
+    let mut w = FileWriter::new();
+    // An error of one entry stops the copy; the walk ends with no more work.
+    let mut failed: Option<RehashError> = None;
+    for_each_entry(src, to_id(old), |id, len| {
+        if failed.is_some() {
+            return;
+        }
+        let copied = src
+            .read(&id)
+            .map_err(|source| RehashError::Read { what, key: to_key(id), source })
+            .and_then(|bytes| {
+                if bytes.len() as u64 != len {
+                    return Err(RehashError::Corrupt(format!("{what} {}: chunk {} has {} bytes, not {len}", old.to_hex(), to_key(id).to_hex(), bytes.len())));
+                }
+                dst.put(&bytes).map_err(RehashError::Write)
+            })
+            .and_then(|new| w.push_chunk(dst, new, len).map_err(RehashError::Write));
+        if let Err(e) = copied {
+            failed = Some(e);
+        }
+    })
+    .map_err(|source| RehashError::Read { what, key: *old, source })?;
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    Ok(to_key(w.finish(dst).map_err(RehashError::Write)?))
 }
 
 /// Copy every value of each root of `roots` from `src` into `dst` under

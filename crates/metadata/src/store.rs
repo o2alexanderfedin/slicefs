@@ -1314,6 +1314,7 @@ impl DictMetadataStore {
                         time: self.now_secs(),
                         node: r.node_id,
                         message: p.message.take(),
+                        view: None,
                     };
                     drop(r);
                     let parent = commit.parents.first().copied();
