@@ -92,7 +92,7 @@ pub fn open(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path) -> io
 }
 
 /// [`open`], but new objects use `hasher`, not the write hash of the
-/// header (step 3 of `slicefs rehash`). The header does not change.
+/// header. The header does not change.
 pub fn open_with_hasher(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, hasher: &'static dyn ObjectHasher) -> io::Result<Content> {
     open_parsed(app, store, Some(hasher), None, true).map(|(cs, _)| cs)
 }

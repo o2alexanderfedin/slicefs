@@ -121,8 +121,9 @@ impl chunk_store::file::SpliceSource for OverlaySource<'_> {
 }
 
 /// Largest data size of one `Write` record that a commit logs again (well
-/// below the segment payload limit of 64 MiB). Each piece is copied, logged
-/// and dropped before the next one is made.
+/// below the record limit of 16 MiB of the write log, `MAX_RECORD` in
+/// `storage::journal`). Each piece is copied, logged and dropped before the
+/// next one is made.
 const RELOG_PIECE: u64 = 1 << 20;
 
 /// Dirty limit of one open file: when the RAM of its overlay (extent
