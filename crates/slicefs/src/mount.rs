@@ -886,6 +886,9 @@ pub fn start<A: MountServices>(
     let reader_lock: Option<header::StoreLock>;
     let meta_cache_size = args.meta_cache_size.unwrap_or(NODE_CACHE_BYTES);
     let mut held_ref: Option<String> = None;
+    // A mount of one fixed commit (a tag or a pin): the kernel may keep all
+    // that it read (OBJ-05, `SliceFsFilesystem::set_fixed`).
+    let mut fixed = false;
     let mut temp: Option<metadata::names::RefInfo> = None;
     // A read-only mount of a branch: where its views come from, and the views.
     let mut follow_setup: Option<(crate::follow::Source, Arc<crate::follow::Following>)> = None;
@@ -924,6 +927,7 @@ pub fn start<A: MountServices>(
                 let state = read_branch_state(&cs, Some(&commit), None)?;
                 let (meta, io) = load_read_only_at(app, store_path, Arc::new(Mutex::new(node_io)), &state)?;
                 held_ref = Some(info.engine_name.clone());
+                fixed = true;
                 reader_lock = None;
                 (meta, io, false, None)
             } else {
@@ -1037,6 +1041,9 @@ pub fn start<A: MountServices>(
         Some(store_path.to_path_buf()),
     );
     fs.set_read_only(!mount_writable);
+    if fixed {
+        fs.set_fixed();
+    }
     if !mount_writable {
         println!("Chunk store: read-only.");
     }

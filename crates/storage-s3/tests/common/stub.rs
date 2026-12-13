@@ -449,6 +449,16 @@ impl Stub {
         out
     }
 
+    /// The requests since the last look, each as its class (see
+    /// [`Stub::seen_by_class`]) and its `method key` text, in order.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn seen_with_class(&self) -> Vec<(&'static str, String)> {
+        let mut s = self.store.lock().unwrap();
+        let seen = std::mem::take(&mut s.seen);
+        let classes = std::mem::take(&mut s.classes);
+        classes.into_iter().zip(seen).collect()
+    }
+
     /// The key is there.
     #[allow(dead_code, reason = "not each test file uses it")]
     pub fn objects_have(&self, key: &str) -> bool {
