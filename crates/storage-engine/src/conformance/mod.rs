@@ -41,6 +41,12 @@ pub fn list_peak(w: &Writer) -> usize {
     w.list_peak()
 }
 
+/// One collector round, and the most names of named packs that it held in
+/// RAM at one time (D-10).
+pub fn collect_peak(store: &crate::Store, refs: &dyn Refs, o: &crate::CollectOptions) -> Result<(crate::Collected, usize)> {
+    crate::collect::collect_peak(store, refs, o)
+}
+
 /// Writes a state of the collector that names `packs` as condemned, as a
 /// round does at its step 6 (D-10 tests: a commit drops a pack that the
 /// collector named).

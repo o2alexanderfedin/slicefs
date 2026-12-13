@@ -9,20 +9,26 @@
 //!   tag that is live over the whole round.
 //! - No live snapshot tag names a doomed or deleted pack, also a tag made from
 //!   a held plain commit (`publish_from_with_snapshot`, #531).
+//! - The pack list of each live commit reads whole: no index or page of it
+//!   is gone (D-10). Lists have pages of a few packs, so consecutive commits
+//!   share pages, and a branch writer can die between the write of its list
+//!   objects and the swap that names them.
 
 use super::sim::{Fate, Host, Sim};
 use super::{Rng, TestRefs, put_tree, read_all, root_of_with, shape};
-use crate::pack_list::{commit_objects, commit_pack_vec};
+use crate::pack_list::{PackListCfg, commit_objects, commit_pack_vec};
 use crate::record::Commit;
 use crate::store::{Clock, Store, Tuning};
 use crate::{CollectOptions, Error, Reader, Writer, collect};
 use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage::{ErrorKind, PackName, SharedPacks, SnapName, Values};
 
-/// Very small sizes, and a list page of two keys.
+/// Very small sizes, a list page of two keys, and pack-list pages of a few
+/// packs (D-10).
 pub fn tuning() -> Tuning {
     Tuning {
         pack_bytes: 700,
@@ -39,6 +45,7 @@ pub fn tuning() -> Tuning {
         renew: Duration::from_secs(5),
         poll: Duration::from_secs(1),
         page: 2,
+        pack_list: PackListCfg { cut_one_in: 4, max_entries: 8 },
         ..Tuning::default()
     }
 }
@@ -95,6 +102,9 @@ pub struct Log {
     pub reads: u64,
     pub rounds: u64,
     pub removed: u64,
+    /// Branch writers that died right after the write of a list object
+    /// (D-10): before the swap that names it.
+    pub list_crashes: u64,
 }
 
 pub type Shared = Arc<Mutex<Log>>;
@@ -460,11 +470,13 @@ pub fn check_end(sim: &Arc<Sim>, log: &Shared) -> Vec<String> {
         }) {
             wrong.push(format!("the end: the list objects of a live commit: {e}"));
         }
-        if c.snap.is_some() {
-            match commit_pack_vec(&store, c) {
-                Ok(p) => frozen.extend(p),
-                Err(e) => wrong.push(format!("the end: the dictionary of a live commit: {e}")),
-            }
+        // Each page of the list reads (D-10). A pack of the list of a plain
+        // commit can be gone: it held nothing that the commit reaches, or
+        // its objects moved (a moved/ record).
+        match commit_pack_vec(&store, c) {
+            Ok(p) if c.snap.is_some() => frozen.extend(p),
+            Ok(_) => {}
+            Err(e) => wrong.push(format!("the end: the pack list of a live commit: {e}")),
         }
         let mut add = |id: &crate::ObjectId, _: u8, _: &[u8]| {
             live.insert(*id);
@@ -682,11 +694,20 @@ pub fn random_run_with(
     // readers, the deleter, the adopter.
     let (tags, branches, collectors, readers) = (4, 3, 2, 2);
     let adopter_id = tags + branches + collectors + readers + 1;
+    let crashes = Arc::new(AtomicU64::new(0));
+    let crashed = crashes.clone();
     let sim = Sim::new(seed, move |c, rng| {
         // #531: the adopter stalls between the build of its snapshot object
         // and the tag, so a round can doom a pack of the build meanwhile.
         if c.actor == adopter_id && c.op == "snap_write" && rng.below(2) == 0 {
             return Fate::Stall(Duration::from_secs(rng.below(40)));
+        }
+        // D-10: a branch writer dies after it wrote a list object, before
+        // the swap that names the list.
+        let branch_writer = (tags..tags + branches).contains(&c.actor);
+        if rates.kill > 0 && branch_writer && c.op == "snap_write" && rng.below(16) == 0 {
+            crashed.fetch_add(1, Ordering::SeqCst);
+            return Fate::KillAfter;
         }
         let mut hit = |n: u64| n > 0 && rng.below(n) == 0;
         if hit(rates.stall) {
@@ -741,7 +762,8 @@ pub fn random_run_with(
     actors.push(Box::new(move |h| adopter(h, adopt, seed * 100 + 95, 4)));
     sim.run(actors);
     let wrong = check_end(&sim, &log);
-    let log = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut log = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
+    log.list_crashes = crashes.load(Ordering::SeqCst);
     (wrong, sim, log)
 }
 
