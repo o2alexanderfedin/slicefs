@@ -269,3 +269,169 @@ fn dedup_from_finds_the_small_objects_of_a_base() {
         assert_eq!((pack_bytes(&store), refs(&app, &store).len()), before, "a refused base writes nothing");
     }
 }
+
+// ── R-2: a long seed keeps its packs ─────────────────────────────────────────
+
+/// The virtual time of the clock between two files of a long seed.
+const STEP: Duration = Duration::from_secs(2 * 60);
+
+/// The files of a long seed: 20 files of 2 minutes each are 40 virtual
+/// minutes, longer than the default `expire` (15 minutes).
+const LONG_FILES: u64 = 20;
+
+/// The `Tuning` of a long seed: the default `expire` (15 minutes), a `renew`
+/// of 3 minutes and a `poll` of 1 minute (fewer durable lease writes than the
+/// default), and small packs, so the seed seals packs before its end.
+fn long_tuning() -> storage_engine::Tuning {
+    storage_engine::Tuning {
+        renew: Duration::from_secs(3 * 60),
+        poll: Duration::from_secs(60),
+        pack_bytes: 128 << 10,
+        max_object: 64 << 10,
+        ..storage_engine::Tuning::default()
+    }
+}
+
+/// The files of a long seed: 40 KiB of random content each, so each file
+/// fills a third of a pack.
+fn long_files() -> Vec<(String, Vec<u8>)> {
+    (0..LONG_FILES)
+        .map(|n| {
+            let mut x = (n + 1).wrapping_mul(0xD1B5_4A32_D192_ED03);
+            let data = (0..40 << 10)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            (format!("f{n:02}.bin"), data)
+        })
+        .collect()
+}
+
+/// What a long seed did.
+struct Long {
+    /// The result of the seed.
+    seeded: Result<(), String>,
+    /// The store, its source files, and the app of the seed.
+    store: PathBuf,
+    files: Vec<(String, Vec<u8>)>,
+    app: slicefs::App,
+    /// The virtual time that the seed used.
+    used: Duration,
+    /// The reports of the collector rounds.
+    reports: Vec<String>,
+    _dir: TempDir,
+}
+
+/// A seed of [`long_files`] on a `ManualClock`. A hook after each file moves
+/// the clock by [`STEP`] (the renew thread renews on its way) and runs one
+/// collector round of a second app on the same store and clock. `existing`:
+/// the store has data first (the seed makes a new tag), else the seed is the
+/// first one (the branch of this host). `renew`: false turns the renew thread
+/// off, to show the loss.
+fn long_seed(existing: bool, renew: bool) -> Long {
+    let dir = TempDir::new().unwrap();
+    let clock = storage_engine::ManualClock::new();
+    let app = common::manual_app(Arc::clone(&clock), long_tuning());
+    let gc_app = Arc::new(common::manual_app(Arc::clone(&clock), long_tuning()));
+    let store = dir.path().join("store");
+    if existing {
+        seed::run_seed(&app, &store, &source(dir.path(), "a", &tree_a()), None).unwrap();
+    }
+    let files = long_files();
+    let as_ref: Vec<(&str, Vec<u8>)> = files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect();
+    let src = source(dir.path(), "long", &as_ref);
+
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let hook = {
+        let (clock, gc_app, store, reports) = (Arc::clone(&clock), Arc::clone(&gc_app), store.clone(), Arc::clone(&reports));
+        move || {
+            clock.advance(STEP);
+            let t = long_tuning();
+            // A round can wait for the writer lease up to `expire`; the drive
+            // moves the clock while it waits.
+            let report = clock.drive(t.poll, t.expire + 4 * t.poll, || slicefs_cli::gc::gc_report(&*gc_app, &store, &slicefs_cli::gc::GcOptions::default()));
+            reports.lock().unwrap().push(report.unwrap_or_else(|e| format!("gc failed: {e}")));
+        }
+    };
+    let opts = seed::SeedOptions { hooks: seed::SeedHooks { after_file: Some(Arc::new(hook)), no_renew: !renew }, ..seed::SeedOptions::default() };
+    let start = storage_engine::Clock::now(&*clock);
+    let seeded = seed::run_seed_opts(&app, &store, &src, &opts).map_err(|e| e.to_string());
+    let used = storage_engine::Clock::now(&*clock) - start;
+    let reports = std::mem::take(&mut *reports.lock().unwrap());
+    Long { seeded, store, files, app, used, reports, _dir: dir }
+}
+
+/// The packs that the `gc:` lines of a round report freed.
+fn freed_packs(report: &str) -> u64 {
+    report
+        .lines()
+        .filter_map(|l| l.strip_prefix("gc: freed "))
+        .map(|l| l.split(' ').next().unwrap().parse::<u64>().unwrap())
+        .sum()
+}
+
+/// The bytes of the packs that a round saw at its start.
+fn before_bytes(report: &str) -> u64 {
+    let line = report.lines().find_map(|l| l.strip_prefix("store disk usage: before ")).expect("a disk usage line");
+    line.split(' ').next().unwrap().parse().unwrap()
+}
+
+/// The checks of a long seed with the renew thread: it worked, it took longer
+/// than the lease, the rounds ran, and every file reads back through the new
+/// root.
+fn assert_long_seed_kept(long: &Long, existing: bool) {
+    assert_eq!(long.seeded, Ok(()), "rounds: {:#?}", long.reports);
+    assert!(long.used >= STEP * LONG_FILES as u32, "the seed used {:?} of virtual time", long.used);
+    assert!(long.used > storage_engine::Tuning::default().expire, "longer than the lease");
+    assert_eq!(long.reports.len(), LONG_FILES as usize, "one round after each file");
+    assert!(long.reports.iter().all(|r| !r.starts_with("gc failed")), "{:#?}", long.reports);
+    assert!(long.reports.iter().all(|r| freed_packs(r) == 0), "no round freed a pack of the seed: {:#?}", long.reports);
+    let written: u64 = long.files.iter().map(|(_, d)| d.len() as u64).sum();
+    assert!(
+        long.reports.iter().map(|r| before_bytes(r)).max().unwrap() > written / 2,
+        "the rounds saw the sealed packs of the seed: {:#?}",
+        long.reports
+    );
+    let files: Vec<(&str, Vec<u8>)> = long.files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect();
+    let all = refs(&long.app, &long.store);
+    if existing {
+        let tags = of_kind(&all, RefKind::Tag);
+        assert_eq!(tags.len(), 1, "one new tag");
+        assert_tag_has(&long.app, &long.store, &tags[0].engine_name, &files);
+        assert_branch_has(&long.app, &long.store, &tree_a());
+    } else {
+        assert_eq!(of_kind(&all, RefKind::Branch).len(), 1);
+        assert_branch_has(&long.app, &long.store, &files);
+    }
+}
+
+#[test]
+fn a_long_seed_into_a_store_with_data_keeps_its_packs() {
+    let _dog = common::watchdog("a_long_seed_into_a_store_with_data_keeps_its_packs", LIMIT);
+    assert_long_seed_kept(&long_seed(true, true), true);
+}
+
+#[test]
+fn a_long_first_seed_keeps_its_packs() {
+    let _dog = common::watchdog("a_long_first_seed_keeps_its_packs", LIMIT);
+    assert_long_seed_kept(&long_seed(false, true), false);
+}
+
+/// The control: the same long seed with no renew thread loses its lease. A
+/// collector round ends the lease after `expire`, and the seed ends with the
+/// lost-lease text and publishes nothing.
+#[test]
+fn a_long_seed_with_no_renew_thread_loses_its_lease() {
+    let _dog = common::watchdog("a_long_seed_with_no_renew_thread_loses_its_lease", LIMIT);
+    let long = long_seed(true, false);
+    let err = long.seeded.clone().expect_err("with no renew the seed must fail");
+    assert!(err.starts_with("the lease of the seed of the tag ") && err.contains(" is lost: a collector may have freed its data"), "{err}");
+    assert!(long.reports.iter().map(|r| freed_packs(r)).sum::<u64>() > 0, "a round freed a pack of the seed: {:#?}", long.reports);
+    let all = refs(&long.app, &long.store);
+    assert!(of_kind(&all, RefKind::Tag).is_empty(), "a seed that lost its lease publishes no tag");
+    assert!(long.reports.iter().any(|r| r.contains("expired 1;")), "a round ended the lease: {:#?}", long.reports);
+}
