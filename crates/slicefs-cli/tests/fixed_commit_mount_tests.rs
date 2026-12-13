@@ -306,6 +306,7 @@ mod s3 {
         let one = stub.seen_with_class();
         let header_packs: BTreeSet<String> = one.iter().filter(|(c, _)| c.starts_with("pack_")).map(|(_, w)| w.clone()).collect();
         let tags = one.iter().filter(|(c, _)| *c == "header").count();
+        let header_packs_per_read = one.iter().filter(|(c, _)| c.starts_with("pack_")).count();
         eprintln!("requests of one header read: {}", line(&counts(&one, &BTreeSet::new())));
         assert!(!header_packs.is_empty() && tags > 0, "a header read GETs its tag and its pack: {one:?}");
 
@@ -323,6 +324,10 @@ mod s3 {
         let header_reads = open_seen.iter().filter(|(c, _)| *c == "header").count() / tags;
         eprintln!("requests of the open of the mount: {} (header reads: {header_reads})", line(&open));
         eprintln!("requests of the listing and the reads: {}", line(&reads));
+        // Each GET of the header pack in the open belongs to a header read:
+        // so no read of the commit hides in the class `header`.
+        let header_pack_gets = open_seen.iter().filter(|(_, w)| header_packs.contains(w)).count();
+        assert_eq!(header_pack_gets, header_reads * header_packs_per_read, "the GETs of the header pack are header reads only: {open_seen:?}");
         assert_eq!(open["snap_get"], 1, "the open makes one GET of the snapshot object: {open:?}");
         assert_eq!(open["pack_table_get"], 0, "the open reads no pack table of the commit: {open_seen:?}");
         assert_eq!(reads["snap_get"], 0, "the listing and the reads use the copy of the open: {reads:?}");
