@@ -981,9 +981,9 @@ impl Writer {
     }
 
     /// The object is in a pack of the dedup map or of a base snapshot, and
-    /// that pack gives a hit (see [`Writer::open_lean`]). False with no map. The lookup holds no
-    /// lock; the read of the table of a pack runs with no lock held, one time
-    /// for each pack.
+    /// that pack gives a hit (see [`Writer::open_lean`]). False with no map.
+    /// The lookup holds no lock; the read of the table of a pack runs with no
+    /// lock held, one time for each pack.
     fn map_hit(&self, id: &ObjectId) -> Result<bool> {
         let found = match self.map.as_ref().and_then(|m| m.find(id)) {
             Some(pack) => Some(pack),
