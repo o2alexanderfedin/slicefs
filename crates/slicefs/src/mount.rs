@@ -1458,33 +1458,38 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     #[cfg(debug_assertions)]
     set_test_panic_create(&started.fs, args.test_panic_create);
 
-    // The request pool: only for 2 or more workers (1 runs each request on
-    // the reader thread). The retry thread for the requests that meet a busy
-    // store starts with it, in both cases, and counts its work in the record of
-    // the pool (the one record of the mount). A spawn error is a mount error,
-    // and goes through the stop steps below.
-    let started_threads = (n_workers >= 2)
-        .then(|| crate::pool::Pool::with_clock(n_workers, started.fs.clock()))
-        .transpose()
-        .map_err(|e| std::io::Error::other(format!("cannot start {n_workers} request workers: {e}")))
-        .and_then(|pool| {
-            let progress = pool.as_ref().map_or_else(Default::default, crate::pool::Pool::progress);
-            crate::retry::RetryPark::start(progress, started.fs.clock())
-                .map(|park| (pool, park))
-                .map_err(|e| std::io::Error::other(format!("cannot start the request retry thread: {e}")))
-        });
+    // `--tar`: the session serves the one file of the tar view. Its requests
+    // are a lookup, an attribute or a read of the view: no request pool and
+    // no retry thread are started.
     #[allow(unused_mut, reason = "only the macOS code changes mounted")]
-    let mut mounted = match (started_threads, started.tar.take()) {
-        // `--tar`: the session serves the one file of the tar view. Its
-        // requests are a lookup, an attribute or a read of the view: no
-        // pool (the retry thread and the pool end at the drop).
-        (Ok(_), Some(tar)) => mount(tar, mountpoint, &started.config),
-        (Ok((pool, park)), None) => mount(
-            crate::fuse_callbacks::MountedFs::with_park(Arc::clone(&started.fs), pool, park),
-            mountpoint,
-            &started.config,
-        ),
-        (Err(e), _) => Err(e),
+    let mut mounted = match started.tar.take() {
+        Some(tar) => mount(tar, mountpoint, &started.config),
+        None => {
+            // The request pool: only for 2 or more workers (1 runs each
+            // request on the reader thread). The retry thread for the requests
+            // that meet a busy store starts with it, in both cases, and counts
+            // its work in the record of the pool (the one record of the
+            // mount). A spawn error is a mount error, and goes through the
+            // stop steps below.
+            let started_threads = (n_workers >= 2)
+                .then(|| crate::pool::Pool::with_clock(n_workers, started.fs.clock()))
+                .transpose()
+                .map_err(|e| std::io::Error::other(format!("cannot start {n_workers} request workers: {e}")))
+                .and_then(|pool| {
+                    let progress = pool.as_ref().map_or_else(Default::default, crate::pool::Pool::progress);
+                    crate::retry::RetryPark::start(progress, started.fs.clock())
+                        .map(|park| (pool, park))
+                        .map_err(|e| std::io::Error::other(format!("cannot start the request retry thread: {e}")))
+                });
+            match started_threads {
+                Ok((pool, park)) => mount(
+                    crate::fuse_callbacks::MountedFs::with_park(Arc::clone(&started.fs), pool, park),
+                    mountpoint,
+                    &started.config,
+                ),
+                Err(e) => Err(e),
+            }
+        }
     };
 
     #[cfg(target_os = "macos")]
