@@ -63,11 +63,24 @@ pub struct SeedHooks {
     pub after_file: Option<Arc<dyn Fn() + Send + Sync>>,
     /// No renew thread: only for a test that shows the loss without it.
     pub no_renew: bool,
+    /// Called by a worker before it opens a file; an error is an error of
+    /// that file (as if it went away). It can hold the worker.
+    pub before_open: Option<Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>>,
+    /// Called by the walk when 2 * jobs files are in flight and it must wait.
+    pub walk_full: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Called when the walk thread or a worker ends.
+    pub thread_end: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl std::fmt::Debug for SeedHooks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SeedHooks").field("after_file", &self.after_file.is_some()).field("no_renew", &self.no_renew).finish()
+        f.debug_struct("SeedHooks")
+            .field("after_file", &self.after_file.is_some())
+            .field("no_renew", &self.no_renew)
+            .field("before_open", &self.before_open.is_some())
+            .field("walk_full", &self.walk_full.is_some())
+            .field("thread_end", &self.thread_end.is_some())
+            .finish()
     }
 }
 

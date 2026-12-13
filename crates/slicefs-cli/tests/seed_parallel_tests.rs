@@ -8,7 +8,8 @@ mod common;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use metadata::store::DictMetadataStore;
@@ -166,4 +167,117 @@ fn the_root_id_does_not_depend_on_jobs() {
     let first = ino_at(&meta, b"d1/s0/f0001.bin");
     assert_eq!((ino_at(&meta, b"d2/link-a"), ino_at(&meta, b"d3/s1/link-b")), (first, first), "one inode for the three names");
     assert_eq!(meta.get_inode(first).unwrap().nlinks, 3);
+}
+
+/// A flat tree of `n` small files `f00`, `f01`, ... in `dir/name`.
+fn flat_tree(dir: &Path, name: &str, n: usize) -> PathBuf {
+    let src = dir.join(name);
+    std::fs::create_dir_all(&src).unwrap();
+    for i in 0..n {
+        std::fs::write(src.join(format!("f{i:02}")), bytes(1_000 + i as u64, 3_000 + i)).unwrap();
+    }
+    src
+}
+
+/// The root key of the branch of this host in `store`.
+fn root_of(app: &slicefs::App, store: &Path) -> ObjectKey {
+    stored(app, store).2
+}
+
+/// The engine names of the refs of `store`.
+fn ref_names(app: &slicefs::App, store: &Path) -> Vec<String> {
+    slicefs_cli::open::ref_map(app, store).unwrap().list_all().unwrap().into_iter().map(|r| r.engine_name).collect()
+}
+
+#[test]
+fn a_slow_file_holds_at_most_2n_in_flight() {
+    let _dog = common::watchdog("a_slow_file_holds_at_most_2n_in_flight", LIMIT);
+    const JOBS: usize = 2;
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = flat_tree(dir.path(), "src", 20);
+
+    // The worker of the first file waits until the walk finds the window
+    // full; then the walk lets it go on.
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (go_rx, go_tx) = (Mutex::new(go_rx), Mutex::new(Some(go_tx)));
+    let (held, full) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let hooks = seed::SeedHooks {
+        before_open: Some(Arc::new({
+            let held = Arc::clone(&held);
+            move |path: &Path| {
+                if path.ends_with("f00") {
+                    held.fetch_add(1, Ordering::SeqCst);
+                    go_rx.lock().unwrap().recv().expect("the walk lets the first file go on");
+                }
+                Ok(())
+            }
+        })),
+        walk_full: Some(Arc::new({
+            let full = Arc::clone(&full);
+            move || {
+                full.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = go_tx.lock().unwrap().take() {
+                    tx.send(()).unwrap();
+                }
+            }
+        })),
+        ..seed::SeedHooks::default()
+    };
+    let opts = seed::SeedOptions { jobs: Some(JOBS), scratch: Some(dir.path().join("scratch")), hooks, ..seed::SeedOptions::default() };
+    let store = dir.path().join("held");
+    let stats = seed::run_seed_opts(&app, &store, &src, &opts).expect("the seed works");
+
+    assert_eq!(held.load(Ordering::SeqCst), 1, "the first file was held");
+    assert!(full.load(Ordering::SeqCst) >= 1, "the walk found the window full");
+    assert_eq!(stats.jobs_in_flight_high_water, 2 * JOBS, "the walk went on to 2 * N files in flight, then waited: {stats:?}");
+    assert!(stats.reorder_high_water < 2 * JOBS, "the reorder buffer holds less than 2 * N results: {stats:?}");
+    assert_eq!(stats.files, 20);
+
+    let serial = dir.path().join("serial");
+    seed_jobs(&app, dir.path(), &serial, &src, 1);
+    assert_eq!(root_of(&app, &store), root_of(&app, &serial), "the root equals the serial root");
+}
+
+#[test]
+fn a_file_error_stops_the_seed() {
+    let _dog = common::watchdog("a_file_error_stops_the_seed", LIMIT);
+    const JOBS: usize = 4;
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = flat_tree(dir.path(), "src", 30);
+    let ends = Arc::new(AtomicUsize::new(0));
+    let hooks = seed::SeedHooks {
+        before_open: Some(Arc::new(|path: &Path| match path.ends_with("f07") {
+            true => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "the file went away")),
+            false => Ok(()),
+        })),
+        thread_end: Some(Arc::new({
+            let ends = Arc::clone(&ends);
+            move || {
+                ends.fetch_add(1, Ordering::SeqCst);
+            }
+        })),
+        ..seed::SeedHooks::default()
+    };
+    let opts = seed::SeedOptions { jobs: Some(JOBS), scratch: Some(dir.path().join("scratch")), hooks, ..seed::SeedOptions::default() };
+    let failed = |store: &Path, opts: &seed::SeedOptions| {
+        ends.store(0, Ordering::SeqCst);
+        let err = seed::run_seed_opts(&app, store, &src, opts).expect_err("the seed stops").to_string();
+        assert!(err.contains(&src.join("f07").display().to_string()) && err.contains("the file went away"), "the error names the file: {err}");
+        assert_eq!(ends.load(Ordering::SeqCst), JOBS + 1, "the walk thread and every worker ended");
+    };
+
+    // A new store: no ref.
+    let store = dir.path().join("new");
+    failed(&store, &opts);
+    assert!(ref_names(&app, &store).is_empty(), "no ref: {:?}", ref_names(&app, &store));
+
+    // A store with data, and a name: no new tag.
+    let other = flat_tree(dir.path(), "other", 3);
+    let store = dir.path().join("data");
+    seed_jobs(&app, dir.path(), &store, &other, JOBS);
+    let before = ref_names(&app, &store);
+    failed(&store, &seed::SeedOptions { name: Some("rel".into()), ..opts.clone() });
+    assert_eq!(ref_names(&app, &store), before, "no new tag");
 }
