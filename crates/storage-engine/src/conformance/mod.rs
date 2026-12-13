@@ -27,6 +27,30 @@ pub fn publish_listed(
     w.publish_list(tag, root, kind, b"", packs)
 }
 
+/// A branch commit of `w` whose list is a list of `packs` (in rising order
+/// of the key) with the packs of the commit, through the steps of a commit
+/// of `w`. It does not check that the packs are there (D-10 tests: a big
+/// head of synthetic names).
+pub fn commit_listed(w: &Writer, root: ObjectId, kind: u8, packs: &mut dyn Iterator<Item = PackName>) -> Result<Commit> {
+    w.commit_listed(root, kind, packs)
+}
+
+/// The most entries of pack lists that a commit or a tag of `w` held at one
+/// time (D-10).
+pub fn list_peak(w: &Writer) -> usize {
+    w.list_peak()
+}
+
+/// Writes a state of the collector that names `packs` as condemned, as a
+/// round does at its step 6 (D-10 tests: a commit drops a pack that the
+/// collector named).
+pub fn condemn(store: &crate::Store, packs: &[PackName]) -> Result<()> {
+    let old = store.get(storage::Space::Gc, crate::store::GC_KEY)?.map(|(_, v)| v);
+    let gc = crate::record::Gc { owner: 77, seq: 1, round: 1, condemned: packs.to_vec(), ..crate::record::Gc::default() };
+    storage::swap_sure(&*store.values, storage::Space::Gc, crate::store::GC_KEY, old.as_ref(), &gc.to_bytes())?;
+    Ok(())
+}
+
 /// Random numbers from a seed.
 pub struct Rng(u64);
 

@@ -19,7 +19,7 @@ use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
 use crate::liveness::{Alive, Verdict, judge};
 use crate::pack::{self, ENTRY, Loc, Origin, TAIL};
-use crate::pack_list::{ListBuilder, commit_pack_vec, list_of};
+use crate::pack_list::{ListBuilder, Merged, commit_packs, find_in, list_of, merged_vec};
 use crate::reader::{Places, Reader, read_located};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::snap_make::{self, Built, GetMany};
@@ -81,8 +81,12 @@ struct State {
     writing: BTreeSet<u64>,
     /// The objects that no written pack has.
     fresh: HashSet<ObjectId>,
-    /// The packs of the last commit.
-    base: BTreeSet<PackName>,
+    /// The packs that `excluded` names and that a list does not hold, and
+    /// that list (D-10): a commit does not look for them in its base again.
+    outside: (Option<SnapName>, HashSet<PackName>),
+    /// The most entries of pack lists that a commit or a tag held at one
+    /// time (the merge and the change of the list): no whole list (D-10).
+    list_peak: usize,
     /// The packs of the dedup map whose table this writer read: true when the
     /// table is in the index, false when the pack gives no hits (it is gone
     /// or damaged). A new list of all packs ([`Writer::refresh`]) clears it.
@@ -217,8 +221,8 @@ pub struct Writer {
     id: WriterId,
     /// The key of the lease or of the branch.
     key: String,
-    /// Lock order: `tag`, then `open`, then `flight`, then `held`, then
-    /// `state`. A backend call runs with none of `open`, `flight` and `state`
+    /// Lock order: `tag`, then `listing`, then `open`, then `flight`, then
+    /// `held`, then `state`. A backend call runs with none of `open`, `flight` and `state`
     /// held. `held` is held only across the calls on the lease record itself
     /// (its swap, and its read after a swap with an unknown result): the record
     /// has one chain of versions. No other backend call (the tag of a publish)
@@ -226,6 +230,11 @@ pub struct Writer {
     /// Phase 41 review). `tag` is held across a whole publish of a tag: the
     /// lease has one `committing` slot.
     tag: Mutex<()>,
+    /// Held from the read of the list of the head to the swap that names the
+    /// new list (a commit, or the `committing` slot of a tag). So the head
+    /// names each page that the new list shares with it until then (D-10,
+    /// T-49-21), and no other commit of this writer moves the head between.
+    listing: Mutex<()>,
     open: Mutex<Opens>,
     flight: Mutex<Flight>,
     /// Tells that a sealed pack ended its upload, or failed.
@@ -302,6 +311,13 @@ impl Drop for Adopting<'_> {
 /// The number of a snapshot object in the in-flight set of its writer
 /// (`State::writing`): the floor rule of the collector keeps the object while
 /// it is there. It leaves the set on drop, on each path.
+/// The change of a commit to the list of the head (D-10): the packs that
+/// come in and the packs that go, each in rising order of the key.
+struct Delta {
+    added: Vec<PackName>,
+    removed: Vec<PackName>,
+}
+
 struct InFlight<'a> {
     w: &'a Writer,
     num: u64,
@@ -589,15 +605,10 @@ impl Writer {
             }
         };
         let lease = record.lease.clone().unwrap_or_default();
-        // The packs of the head, all in RAM (plan 49-10 removes this).
-        let base = match &record.head {
-            Some(h) => commit_pack_vec(store, h)?.into_iter().collect(),
-            None => BTreeSet::new(),
-        };
+        // The list of the head is not read: a commit merges with it (D-10).
         let place = Place::Branch(record);
         let mut w = Self::new(store, id, key, lease, place, version);
         w.own = own;
-        w.state().base = base;
         w.refresh()?;
         Ok(w)
     }
@@ -751,6 +762,7 @@ impl Writer {
             id,
             key,
             tag: Mutex::default(),
+            listing: Mutex::default(),
             open: Mutex::default(),
             flight: Mutex::default(),
             slot: Condvar::new(),
@@ -779,7 +791,8 @@ impl Writer {
                 next: 0,
                 writing: BTreeSet::new(),
                 fresh: HashSet::new(),
-                base: BTreeSet::new(),
+                outside: (None, HashSet::new()),
+                list_peak: 0,
                 mapped: HashMap::new(),
                 adopted: BTreeSet::new(),
             }),
@@ -1365,6 +1378,39 @@ impl Writer {
         Ok((b.finish()?, flight, peak))
     }
 
+    /// The list of a commit: the list `base` (of the head) with the change
+    /// `d` ([`ListBuilder::merge`], D-10). It shares the pages that did not
+    /// change. The guard is the one of [`Writer::build_list`].
+    fn merge_list(&self, base: Option<SnapName>, d: &Delta) -> Result<(Merged, InFlight<'_>)> {
+        let flight = InFlight { w: self, num: self.take_num() };
+        let mut first = Some(flight.num);
+        let origin = Box::new(move || crate::snapshot::Origin {
+            writer: self.id,
+            num: first.take().unwrap_or_else(|| self.next_num()),
+        });
+        let merged = ListBuilder::merge(&self.store, origin, base, &d.added, &d.removed)?;
+        let mut st = self.state();
+        st.list_peak = st.list_peak.max(merged.peak + d.added.len() + d.removed.len());
+        Ok((merged, flight))
+    }
+
+    /// The most entries of pack lists that a commit or a tag of this writer
+    /// held at one time: the seam of the tests of D-10
+    /// (`conformance::list_peak`).
+    #[cfg(feature = "conformance")]
+    pub(crate) fn list_peak(&self) -> usize {
+        self.state().list_peak
+    }
+
+    /// A branch commit whose base is a list of `packs` (rising order of the
+    /// key), not the list of the head, with no check that the packs are
+    /// there: the seam of the tests of D-10 (`conformance::commit_listed`).
+    #[cfg(feature = "conformance")]
+    pub(crate) fn commit_listed(&self, root: ObjectId, kind: u8, packs: &mut dyn Iterator<Item = PackName>) -> Result<Commit> {
+        let (list, _flight, _) = self.build_list(packs)?;
+        self.commit_on(root, kind, b"", None, None, Some(list))
+    }
+
     /// A tag whose pack list is `packs` (rising order of the key), made
     /// through the steps of [`Writer::make_tag`], with no check that the
     /// packs are there: the seam of the tests of pack lists
@@ -1586,7 +1632,9 @@ impl Writer {
     }
 
     /// Ends the generation, makes its data durable, and proves that the root
-    /// is there. Gives the generation and the packs of the new commit.
+    /// is there. Gives the generation and the packs that the new commit adds
+    /// to the list of the head (hits and own packs), in rising order of the
+    /// key.
     fn prepare(&self, root: &ObjectId) -> Result<(u64, Vec<PackName>)> {
         self.pin(root)?;
         let cut = {
@@ -1595,17 +1643,41 @@ impl Writer {
             st.generation - 1
         };
         self.flush()?;
-        // The packs that the collector named can be gone by now.
-        let (mut packs, old) = {
-            let st = self.state();
-            let mut all = st.base.clone();
-            all.extend(st.hits.values().flatten());
-            all.extend(st.own.values().map(|o| o.1));
-            let named = |p: &&PackName| st.excluded.contains_key(p);
-            let old: Vec<PackName> = all.iter().filter(named).copied().collect();
-            (all, old)
+        let st = self.state();
+        let mut fresh: BTreeSet<PackName> = st.hits.values().flatten().copied().collect();
+        fresh.extend(st.own.values().map(|o| o.1));
+        Ok((cut, fresh.into_iter().collect()))
+    }
+
+    /// The change of a commit to the list `base` of the head: the packs of
+    /// `fresh`, and for each pack of the base or of `fresh` that the
+    /// collector named, its replacement (D-10). Reads only the pages of the
+    /// base that can hold a named pack; a pack that the base does not hold
+    /// is not looked for again in the lists after it.
+    fn delta(&self, base: Option<SnapName>, fresh: &[PackName]) -> Result<Delta> {
+        let named: Vec<PackName> = {
+            let mut st = self.state();
+            if st.outside.0 != base {
+                st.outside = (base, HashSet::new());
+            }
+            let mut named: Vec<PackName> = st.excluded.keys().filter(|p| !st.outside.1.contains(p)).copied().collect();
+            named.sort();
+            named
         };
-        for p in old {
+        let (mut held, want): (Vec<PackName>, Vec<PackName>) = named.iter().partition(|p| fresh.binary_search(p).is_ok());
+        if let Some(b) = base {
+            let found = find_in(&self.store, b, &want)?;
+            let mut st = self.state();
+            if st.outside.0 == base {
+                st.outside.1.extend(want.iter().filter(|p| found.binary_search(p).is_err()));
+            }
+            held.extend(found);
+        }
+        held.sort();
+        let mut added: BTreeSet<PackName> = fresh.iter().copied().collect();
+        let mut removed = BTreeSet::new();
+        // The packs that the collector named can be gone by now.
+        for p in held {
             // The collector knows nothing of hits that are not published, so a
             // pack that this writer still needs stays.
             if self.state().noted(&p) {
@@ -1614,18 +1686,46 @@ impl Writer {
             match self.store.moved(p)? {
                 // All that the last commit needs of it is in the others.
                 Some(to) => {
-                    packs.extend(to);
-                    packs.remove(&p);
+                    added.extend(to);
+                    removed.insert(p);
                 }
                 // A pack with no live object goes with no record. A read is
                 // sure that it is gone, a list is not.
                 None if self.store.table(p)?.is_none() => {
-                    packs.remove(&p);
+                    removed.insert(p);
                 }
                 None => {}
             }
         }
-        Ok((cut, packs.into_iter().collect()))
+        let added = added.into_iter().filter(|p| !removed.contains(p)).collect();
+        Ok(Delta { added, removed: removed.into_iter().collect() })
+    }
+
+    /// The list of the head of the branch (`None` for a lease or a branch
+    /// with no head). After a swap with an unknown result, the branch is
+    /// read again first. The caller holds `listing`.
+    fn head_list(&self) -> Result<Option<SnapName>> {
+        let mut held = lock(&self.held);
+        self.sync(&mut held)?;
+        Ok(match &held.place {
+            Place::Branch(b) => b.head.as_ref().and_then(list_of),
+            Place::Lease => None,
+        })
+    }
+
+    /// The commit with the list `list`, made from `base` with `d`, is the
+    /// head: the named packs that `base` does not hold are not in `list`
+    /// either, but for the added ones.
+    fn landed(&self, base: Option<SnapName>, d: &Delta, list: Option<SnapName>) {
+        let mut st = self.state();
+        let State { outside, excluded, .. } = &mut *st;
+        if outside.0 != base {
+            *outside = (list, HashSet::new());
+            return;
+        }
+        outside.0 = list;
+        outside.1.extend(d.removed.iter().copied());
+        outside.1.retain(|p| excluded.contains_key(p) && d.added.binary_search(p).is_err());
     }
 
     /// The commit worked: the older generations need nothing any more.
@@ -1647,8 +1747,13 @@ impl Writer {
         if let Some(done) = self.settle(&key, root, kind, note)? {
             return Ok(done);
         }
-        let (cut, packs) = self.prepare(&root)?;
-        let (list, _flight, _) = self.build_list(&mut packs.iter().copied())?;
+        let (cut, fresh) = self.prepare(&root)?;
+        // The tag shares the pages of the list of the head (D-10); the head
+        // names them until the lease names the tag.
+        let _listing = lock(&self.listing);
+        let base = self.head_list()?;
+        let d = self.delta(base, &fresh)?;
+        let (merged, _flight) = self.merge_list(base, &d)?;
         let commit = Commit {
             mark: self.store.random()?,
             number: 1,
@@ -1657,7 +1762,7 @@ impl Writer {
             note: note.to_vec(),
             cover: None,
             snap: None,
-            list,
+            list: merged.list,
         };
         self.make_tag(&key, commit, Some(cut))
     }
@@ -1692,7 +1797,14 @@ impl Writer {
         if let Some(done) = self.settle(&key, root, kind, note)? {
             return Ok(done);
         }
-        let (cut, packs) = self.prepare(&root)?;
+        let (cut, fresh) = self.prepare(&root)?;
+        let packs = {
+            let _listing = lock(&self.listing);
+            let base = self.head_list()?;
+            let d = self.delta(base, &fresh)?;
+            // The build holds the packs of its dictionary (`snap_make`).
+            merged_vec(&self.store, base, &d.added, &d.removed)?
+        };
         let (built, _flight) = self.build_snapshot(root, kind, refs, &packs, &|ids| self.get_many(ids), None, None)?;
         let commit = Commit {
             mark: self.store.random()?,
@@ -1737,9 +1849,7 @@ impl Writer {
         }
         let commit = Self::adopted(&self.store, from, root, kind, note)?;
         let _held = Adopting { w: self };
-        // The packs of the source, all in RAM (plan 49-10 removes this).
-        let source = commit_pack_vec(&self.store, from.commit())?;
-        let (list, packs) = self.hold_packs(&source)?;
+        let (list, packs) = self.hold_packs(from.commit())?;
         let level = self.store.t.zstd_level;
         if !zstd::compression_level_range().contains(&level) {
             return Err(bad("the zstd level is out of range"));
@@ -1787,8 +1897,10 @@ impl Writer {
     /// needs from it (#540). No wait for a round.
     ///
     /// Gives the number of the list (see `State::hold_pack`) and the held
-    /// packs, in the order of the commit.
-    fn hold_packs(&self, packs: &[PackName]) -> Result<(u64, Vec<PackName>)> {
+    /// packs, in the order of the commit. The list of the commit is read one
+    /// page at a time; the held packs are the dictionary of the build
+    /// (`snap_make` holds them).
+    fn hold_packs(&self, source: &Commit) -> Result<(u64, Vec<PackName>)> {
         let list = {
             let mut st = self.state();
             st.lists += 1;
@@ -1797,19 +1909,28 @@ impl Writer {
         if let Some((gc, _)) = self.store.gc_state()? {
             self.state().see(&gc);
         }
-        let mut todo: VecDeque<PackName> = packs.iter().copied().collect();
+        // The packs that a moved/ record named: the packs of the list come
+        // one time each, these can come more times.
         let mut seen = HashSet::new();
         let mut held = Vec::new();
-        while let Some(p) = todo.pop_front() {
-            if !seen.insert(p) {
-                continue;
+        commit_packs(&self.store, source, &mut |page| {
+            let mut todo: VecDeque<PackName> = VecDeque::new();
+            for p in page {
+                todo.push_back(*p);
+                let mut first = true;
+                while let Some(p) = todo.pop_front() {
+                    if !std::mem::take(&mut first) && !seen.insert(p) {
+                        continue;
+                    }
+                    if self.state().hold_pack(p, list) {
+                        held.push(p);
+                    } else if let Some(to) = self.store.moved(p)? {
+                        todo.extend(to);
+                    }
+                }
             }
-            if self.state().hold_pack(p, list) {
-                held.push(p);
-            } else if let Some(to) = self.store.moved(p)? {
-                todo.extend(to);
-            }
-        }
+            Ok(())
+        })?;
         Ok((list, held))
     }
 
@@ -2010,37 +2131,65 @@ impl Writer {
         cover: Option<(u128, u64)>,
         refs: Option<&dyn Refs>,
     ) -> Result<Commit> {
-        let (cut, packs) = self.prepare(&root)?;
+        self.commit_on(root, kind, note, cover, refs, None)
+    }
+
+    /// [`Writer::commit_with`]. The list of the commit is the list of the
+    /// head with the change of this commit (D-10), or with `seed` the list
+    /// `seed` with it (a seam of the tests).
+    fn commit_on(
+        &self,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        cover: Option<(u128, u64)>,
+        refs: Option<&dyn Refs>,
+        seed: Option<Option<SnapName>>,
+    ) -> Result<Commit> {
+        let (cut, fresh) = self.prepare(&root)?;
+        let _listing = lock(&self.listing);
+        {
+            let mut held = lock(&self.held);
+            if let Some(h) = self.landed_before(&mut held, root, kind, note, cover)? {
+                drop(held);
+                drop(self.published(cut));
+                return Ok(h);
+            }
+        }
+        let base = match seed {
+            Some(b) => b,
+            None => self.head_list()?,
+        };
+        let d = self.delta(base, &fresh)?;
         // The list object or the snapshot object of the commit. Its first
         // origin number stays in flight until the commit is in the lease.
-        let (packs, snap, list, _flight) = match refs {
+        let (snap, list, _flight) = match refs {
             None => {
-                let (list, flight, _) = self.build_list(&mut packs.iter().copied())?;
-                (packs, None, list, flight)
+                let (merged, flight) = self.merge_list(base, &d)?;
+                (None, merged.list, flight)
             }
             Some(refs) => {
+                // The build of a snapshot object holds the packs of its
+                // dictionary (`snap_make`), so here the list is in RAM.
+                let packs = merged_vec(&self.store, base, &d.added, &d.removed)?;
                 let (built, flight) = self.build_snapshot(root, kind, refs, &packs, &|ids| self.get_many(ids), None, None)?;
-                (built.packs, Some(built.name), None, flight)
+                (Some(built.name), None, flight)
             }
         };
         let mut held = lock(&self.held);
-        let before = match (&held.place, held.unsure) {
-            (Place::Branch(b), true) => Some(b.marks.last().copied()),
-            (Place::Branch(_), false) => None,
-            (Place::Lease, _) => return Err(bad("this writer has no branch")),
+        if let Some(h) = self.landed_before(&mut held, root, kind, note, cover)? {
+            drop(held);
+            drop(self.published(cut));
+            return Ok(h);
+        }
+        let now = match &held.place {
+            Place::Branch(b) => b.head.as_ref().and_then(list_of),
+            Place::Lease => None,
         };
-        self.sync(&mut held)?;
-        if let (Some(before), Place::Branch(b)) = (before, &held.place) {
-            // An earlier call with an unknown result worked after all.
-            let h = b.head.clone().filter(|h| Some(h.mark) != before);
-            if let Some(h) =
-                h.filter(|h| h.root == root && h.kind == kind && h.note == note && h.cover == cover)
-            {
-                drop(held);
-                let base = commit_pack_vec(&self.store, &h)?;
-                self.published(cut).base = base.into_iter().collect();
-                return Ok(h);
-            }
+        if seed.is_none() && now != base {
+            // Only this writer moves the head while its lease is live, and
+            // `listing` orders its commits: another head is another writer.
+            return Err(Error::LeaseLost);
         }
         let mark = self.store.random()?;
         let old = match &held.place {
@@ -2077,7 +2226,8 @@ impl Writer {
         match self.swap(&mut held) {
             Ok(()) => {
                 drop(held);
-                self.published(cut).base = packs.into_iter().collect();
+                drop(self.published(cut));
+                self.landed(base, &d, list_of(&commit));
                 Ok(commit)
             }
             Err(e) => {
@@ -2093,6 +2243,31 @@ impl Writer {
                 }
             }
         }
+    }
+
+    /// After a swap with an unknown result: reads the branch, and gives its
+    /// head when it is a commit of this call that worked after all (the
+    /// same root, kind, note and cover).
+    fn landed_before(
+        &self,
+        held: &mut Held,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        cover: Option<(u128, u64)>,
+    ) -> Result<Option<Commit>> {
+        let before = match (&held.place, held.unsure) {
+            (Place::Branch(b), true) => Some(b.marks.last().copied()),
+            (Place::Branch(_), false) => None,
+            (Place::Lease, _) => return Err(bad("this writer has no branch")),
+        };
+        self.sync(held)?;
+        if let (Some(before), Place::Branch(b)) = (before, &held.place) {
+            // An earlier call with an unknown result worked after all.
+            let h = b.head.clone().filter(|h| Some(h.mark) != before);
+            return Ok(h.filter(|h| h.root == root && h.kind == kind && h.note == note && h.cover == cover));
+        }
+        Ok(None)
     }
 
     /// Ends the writer. What it did not publish goes.
