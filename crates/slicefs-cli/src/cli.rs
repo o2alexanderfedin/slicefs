@@ -991,6 +991,27 @@ mod tests {
         }
     }
 
+    /// `import STORE TARFILE|-` with its flags; the input `-` is stdin.
+    #[test]
+    fn test_import_parse() {
+        let cli = Cli::try_parse_from(["slicefs", "import", "/data", "-", "--tar-view", "--name", "rel", "--dedup-from", "a", "--dedup-from", "b"]).unwrap();
+        assert_eq!(cli.command.stores(), vec![std::path::Path::new("/data")], "the store is checked, not the input");
+        match cli.command {
+            Cmd::Import { store, input, name, tar_view, dedup_from } => {
+                assert_eq!((store, input), (PathBuf::from("/data"), PathBuf::from("-")));
+                assert_eq!(name.as_deref(), Some("rel"));
+                assert!(tar_view);
+                assert_eq!(dedup_from, ["a", "b"]);
+            }
+            _ => panic!("expected Import"),
+        }
+        match Cli::try_parse_from(["slicefs", "import", "/data", "/in.tar"]).unwrap().command {
+            Cmd::Import { name, tar_view, dedup_from, .. } => assert_eq!((name, tar_view, dedup_from.len()), (None, false, 0)),
+            _ => panic!("expected Import"),
+        }
+        assert!(Cli::try_parse_from(["slicefs", "import", "/data"]).is_err(), "the input is required");
+    }
+
     /// `seed --jobs` takes a count of at least 1; 0 is refused at parse.
     #[test]
     fn test_seed_jobs() {
