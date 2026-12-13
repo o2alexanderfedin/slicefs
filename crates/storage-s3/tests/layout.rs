@@ -351,7 +351,7 @@ fn small_files_go_into_a_few_packs() {
     let packs: Vec<&String> = names.iter().filter(|n| part_of(n) == "pack").collect();
     eprintln!("5,000 files of 2 KiB: {} objects under pack/: {packs:?}", packs.len());
     assert!(!packs.is_empty() && packs.len() <= 4, "{} pack objects, not a few", packs.len());
-    assert_eq!(packs.len(), tag.packs.len(), "each pack object is a pack of the tag");
+    assert_eq!(packs.len(), storage_engine::pack_list::commit_pack_vec(&s, &tag).unwrap().len(), "each pack object is a pack of the tag");
 
     // A snapshot object above one part goes up as a multipart upload.
     let (f, data) = spool((16 << 20) + 1000);

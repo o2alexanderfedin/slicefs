@@ -12,6 +12,7 @@
 
 use super::sim::{Fate, Host, Sim};
 use super::{Rng, TestRefs, put_tree, read_all, root_of_with, shape};
+use crate::pack_list::{commit_objects, commit_pack_vec};
 use crate::record::Commit;
 use crate::store::{Clock, Store, Tuning};
 use crate::{CollectOptions, Error, Reader, Writer, collect};
@@ -201,18 +202,24 @@ pub fn adopter(host: Arc<Host>, log: Shared, seed: u64, rounds: u64) {
                 done = publish();
             }
             match done {
-                Ok(c) => note(&log, |l| {
+                Ok(c) => {
+                    // A store call runs before the lock of the log: the sim
+                    // lets one actor run at a time, and another actor can
+                    // wait for the log.
+                    let packs = commit_pack_vec(&store, &c).unwrap_or_default();
+                    note(&log, |l| {
                     let own = w.own_packs();
                     l.published += 1;
                     l.snapshots += u64::from(c.snap.is_some());
                     l.adopted += 1;
-                    l.copied += u64::from(c.packs.iter().any(|p| own.contains(p)));
+                    l.copied += u64::from(packs.iter().any(|p| own.contains(p)));
                     if let Some(old) = l.tags.insert(name.clone(), c.mark)
                         && old != c.mark
                     {
                         l.wrong.push(format!("{name} has two winners"));
                     }
-                }),
+                    })
+                }
                 Err(Error::NameTaken) => note(&log, |l| l.taken += 1),
                 Err(e) => return Err(e),
             }
@@ -346,7 +353,8 @@ fn snapshot_tags(store: &Store) -> Vec<(String, Commit, Vec<PackName>)> {
         if c.snap.is_none() {
             continue;
         }
-        let there = c.packs.iter().filter(|p| matches!(store.table(**p), Ok(Some(_)))).copied().collect();
+        let Ok(packs) = commit_pack_vec(store, &c) else { continue };
+        let there = packs.into_iter().filter(|p| matches!(store.table(*p), Ok(Some(_)))).collect();
         out.push((name, c, there));
     }
     out
@@ -439,16 +447,24 @@ pub fn check_end(sim: &Arc<Sim>, log: &Shared) -> Vec<String> {
         }
     }
     // Only live objects are left, and dead objects in the packs of live
-    // snapshot commits (they stay whole). Only named snapshot objects are
-    // left.
+    // snapshot commits (they stay whole). Only named snapshot objects and
+    // the pack-list objects of live commits (D-10) are left.
     let mut live = BTreeSet::new();
     let mut frozen = BTreeSet::new();
     let mut named = BTreeSet::new();
     let refs = all_readers(&store, "leak", &mut wrong);
     for r in refs {
-        if let Some(s) = r.commit().snap {
-            named.insert(s);
-            frozen.extend(r.commit().packs.iter().copied());
+        let c = r.commit();
+        if let Err(e) = commit_objects(&store, c, &mut |n| {
+            named.insert(n);
+        }) {
+            wrong.push(format!("the end: the list objects of a live commit: {e}"));
+        }
+        if c.snap.is_some() {
+            match commit_pack_vec(&store, c) {
+                Ok(p) => frozen.extend(p),
+                Err(e) => wrong.push(format!("the end: the dictionary of a live commit: {e}")),
+            }
         }
         let mut add = |id: &crate::ObjectId, _: u8, _: &[u8]| {
             live.insert(*id);
@@ -489,6 +505,9 @@ pub fn check_end(sim: &Arc<Sim>, log: &Shared) -> Vec<String> {
     if let Err(e) = each {
         wrong.push(format!("the end: snap_each: {e}"));
     }
+    for n in named.difference(&objects) {
+        wrong.push(format!("the end: a live commit names the deleted object {n}"));
+    }
     if objects != named {
         let (o, n) = (objects.len(), named.len());
         wrong.push(format!("{o} snapshot objects are left, live commits name {n}"));
@@ -528,7 +547,14 @@ fn check_dictionaries(store: &Store, when: &str) -> Vec<String> {
                 continue;
             }
         };
-        for p in &c.packs {
+        let packs = match commit_pack_vec(store, &c) {
+            Ok(p) => p,
+            Err(e) => {
+                wrong.push(format!("{when}: the dictionary of the tag {name}: {e}"));
+                continue;
+            }
+        };
+        for p in &packs {
             if doomed.contains(p) {
                 wrong.push(format!("{when}: the snapshot tag {name} names the doomed pack {p}"));
                 continue;

@@ -263,8 +263,9 @@ mod s3 {
     }
 
     /// The classes of the stub, with the reads of the store header in the
-    /// class `header`: its tag `sys/format` and the GETs of the packs in
-    /// `header_packs` (the pack that holds the header object).
+    /// class `header`: its tag `sys/format` and the GETs in `header_packs`
+    /// (the pack that holds the header object, and the pack-list object of
+    /// the header commit, D-10).
     fn counts(seen: &[(&'static str, String)], header_packs: &BTreeSet<String>) -> BTreeMap<&'static str, usize> {
         let mut out: BTreeMap<&'static str, usize> =
             ["header", "value", "lease", "snap_get", "pack_table_get", "pack_data_get", "other"].iter().map(|c| (*c, 0)).collect();
@@ -300,13 +301,16 @@ mod s3 {
         roots::clone(&app, &store, &common::branch(), Some("v1"), RefKind::Tag, false).unwrap();
         let _ = stub.seen_with_class();
 
-        // One read of the store header alone: the pack GETs of it are the
-        // reads of the header object.
+        // One read of the store header alone: its pack GETs are the reads of
+        // the header object, and its snap GET is the read of the pack-list
+        // object of the header commit (D-10: the record names no pack).
         header::check(&app, &store, header::Want::Read).unwrap();
         let one = stub.seen_with_class();
-        let header_packs: BTreeSet<String> = one.iter().filter(|(c, _)| c.starts_with("pack_")).map(|(_, w)| w.clone()).collect();
+        let of_header = |c: &str| c.starts_with("pack_") || c == "snap_get";
+        let header_packs: BTreeSet<String> = one.iter().filter(|(c, _)| of_header(c)).map(|(_, w)| w.clone()).collect();
         let tags = one.iter().filter(|(c, _)| *c == "header").count();
-        let header_packs_per_read = one.iter().filter(|(c, _)| c.starts_with("pack_")).count();
+        let header_packs_per_read = one.iter().filter(|(c, _)| of_header(c)).count();
+        assert_eq!(one.iter().filter(|(c, _)| *c == "snap_get").count(), 1, "a header read GETs the list object of the header commit once: {one:?}");
         eprintln!("requests of one header read: {}", line(&counts(&one, &BTreeSet::new())));
         assert!(!header_packs.is_empty() && tags > 0, "a header read GETs its tag and its pack: {one:?}");
 
@@ -324,8 +328,9 @@ mod s3 {
         let header_reads = open_seen.iter().filter(|(c, _)| *c == "header").count() / tags;
         eprintln!("requests of the open of the mount: {} (header reads: {header_reads})", line(&open));
         eprintln!("requests of the listing and the reads: {}", line(&reads));
-        // Each GET of the header pack in the open belongs to a header read:
-        // so no read of the commit hides in the class `header`.
+        // Each GET of the header pack or of the list object of the header
+        // commit in the open belongs to a header read: so no read of the
+        // commit hides in the class `header`.
         let header_pack_gets = open_seen.iter().filter(|(_, w)| header_packs.contains(w)).count();
         assert_eq!(header_pack_gets, header_reads * header_packs_per_read, "the GETs of the header pack are header reads only: {open_seen:?}");
         assert_eq!(open["snap_get"], 1, "the open makes one GET of the snapshot object: {open:?}");

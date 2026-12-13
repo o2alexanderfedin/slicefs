@@ -551,6 +551,8 @@ fn an_offline_root_commit_uses_the_branch_journal() {
 /// WR-04 of the Phase 41 review: a ref listing keeps no pack list. The pack
 /// list of a commit grows with the store, so a listing of every ref with its
 /// pack list (the expiry sweep, `root list`, `resolve`) grew as refs × packs.
+/// D-10: no commit record holds a pack list; each head names its list object
+/// or its snapshot object, and the packs come from that object.
 #[test]
 fn a_ref_listing_keeps_no_pack_list() {
     let app = common::app(None);
@@ -560,15 +562,19 @@ fn a_ref_listing_keeps_no_pack_list() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
     let refs = slicefs_cli::open::ref_map(&app, &store).unwrap();
-    // The engine commit of the branch has packs; the listing has none of them.
+    // The engine commit of the branch names its packs through an object.
     let whole = storage_engine::Reader::open_branch(refs.store(), host(), false).unwrap();
-    assert!(!whole.commit().packs.is_empty(), "the head commit names its packs");
+    let head = whole.commit();
+    assert!(head.list.is_some() || head.snap.is_some(), "the head commit names a list or a snapshot object");
+    let packs = storage_engine::pack_list::commit_pack_vec(refs.store(), head).unwrap();
+    assert!(!packs.is_empty(), "the list of the head commit has its packs");
     let all = refs.list_all().unwrap();
     assert_eq!(all.len(), 3);
     for info in &all {
-        assert!(info.head.packs.is_empty(), "{} keeps {} packs", info.engine_name, info.head.packs.len());
+        let h = &info.head;
+        assert!(h.list.is_some() || h.snap.is_some(), "{} names a list or a snapshot object", info.engine_name);
     }
     let one = refs.resolve("t1", |_| true).unwrap();
-    assert!(one.head.packs.is_empty());
+    assert!(one.head.snap.is_some(), "a clone tag names its snapshot object");
     assert_eq!(one.commit_key(), all.iter().find(|i| i.engine_name == "t1").unwrap().commit_key());
 }
