@@ -1,8 +1,11 @@
 //! `seed` subcommand — imports a directory tree into a SliceFS CAS store.
 //!
-//! Walks the source directory recursively, stores file content in the chunk
+//! Walks the source directory (depth first, names in byte order, with an
+//! explicit stack of open directories), stores file content in the chunk
 //! store (FastCDC + BLAKE3 in `pack/`) and builds inode and directory records
-//! in `DictMetadataStore`. Then it commits:
+//! in `DictMetadataStore`. It keeps the facts of the source (D-4 of Phase 49,
+//! see `Walk`): symlinks (never followed), hard links, directory mtimes,
+//! raw names, FIFOs and devices; it skips sockets. Then it commits:
 //!
 //! - into a new store (or a store with a header and no ref: a seed that a
 //!   crash stopped), with no `--name`: the first commit of the branch of this
@@ -88,11 +91,13 @@ pub struct SeedOptions {
     pub hooks: SeedHooks,
     /// The folder of the scratch files of the walk: the sort runs of the
     /// names of a huge directory and the runs of the hard-link map (host
-    /// scratch, removed when the seed ends). `None`: [`std::env::temp_dir`].
+    /// scratch, removed when the seed ends). `None`: the folder
+    /// `slicefs-seed` in [`std::env::temp_dir`].
     pub scratch: Option<PathBuf>,
     /// The most names of one directory that the walk holds in RAM; a
-    /// directory with more names is sorted in scratch files. `None`:
-    /// [`DEFAULT_NAME_BUDGET`].
+    /// directory with more names is sorted in scratch files. Each open
+    /// directory level holds at most this many, so RAM is at most the depth
+    /// of the tree times this budget. `None`: [`DEFAULT_NAME_BUDGET`].
     pub name_budget: Option<usize>,
     /// The most bytes of the hard-link map in RAM; past it, the map spills
     /// to scratch files. `None`: [`DEFAULT_LINK_BUDGET`].
