@@ -170,7 +170,6 @@ impl Reader {
             kind: 0,
             note: Vec::new(),
             cover: None,
-            packs: Vec::new(),
             snap: None,
             list: None,
         };
@@ -664,7 +663,8 @@ mod tests {
         let root = w.put_node(&node(&[x, y]), &[(x, 0), (y, 0)]).unwrap();
         let tag = w.publish_with_snapshot("t", root, 1, b"", &TestRefs).unwrap();
         w.close().unwrap();
-        let pack_of = |id: &ObjectId| *tag.packs.iter().find(|p| read_table(&*m, **p).unwrap().entries.iter().any(|(i, _)| i == id)).unwrap();
+        let tag_packs = crate::pack_list::commit_pack_vec(&s, &tag).unwrap();
+        let pack_of = |id: &ObjectId| *tag_packs.iter().find(|p| read_table(&*m, **p).unwrap().entries.iter().any(|(i, _)| i == id)).unwrap();
         let (px, py) = (pack_of(&x), pack_of(&y));
         assert_ne!(px, py, "x and y are in two packs");
 

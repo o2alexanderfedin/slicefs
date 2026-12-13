@@ -408,10 +408,10 @@ pub fn list_of(c: &Commit) -> Option<SnapName> {
 
 /// Calls `each` with the packs of a commit, one page at a time, in rising
 /// order of the key: the pages of its list object, or the dictionary of its
-/// snapshot object, else the packs of its record.
+/// snapshot object. A commit with neither has no pack.
 pub fn commit_packs(store: &Store, c: &Commit, each: &mut dyn FnMut(&[PackName]) -> Result<()>) -> Result<()> {
     let Some(name) = list_of(c) else {
-        return each(&c.packs);
+        return Ok(());
     };
     let mut r = ListReader::open(store, name)?;
     if c.snap.is_some() && r.role() != ROLE_SNAP {

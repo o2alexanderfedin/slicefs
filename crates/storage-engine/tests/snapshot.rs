@@ -723,7 +723,8 @@ fn place_finds_the_pack_from_the_dictionary() {
     let s = mem_store(&packs, scratch.path(), t);
     let (objects, _, _) = tag_tree(&s, 1500, 12, |i| 100 + (i % 200) as usize);
     let commit = s.tag("t").unwrap();
-    assert!(commit.packs.len() >= 1500, "{} packs", commit.packs.len());
+    let listed = storage_engine::pack_list::commit_pack_vec(&s, &commit).unwrap();
+    assert!(listed.len() >= 1500, "{} packs", listed.len());
     // Above the first read of an open, so pages are read on demand.
     let len = commit.snap.unwrap().len;
     assert!(len > 64 << 10, "{len} bytes");

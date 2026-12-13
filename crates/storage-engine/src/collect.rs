@@ -1958,7 +1958,6 @@ mod tests {
             kind: 1,
             note: Vec::new(),
             cover: None,
-            packs: Vec::new(),
             snap: None,
             list: None,
         };

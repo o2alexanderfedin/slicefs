@@ -31,15 +31,13 @@ pub struct Commit {
     pub note: Vec<u8>,
     /// The journal of the writer, and the position that the commit covers.
     pub cover: Option<(u128, u64)>,
-    /// The packs that have all objects of the commit. A pack that is gone has
-    /// a record that says where its objects are now. With `snap` these are
-    /// the packs of the dictionary of the snapshot object, in its order.
-    pub packs: Vec<PackName>,
     /// The snapshot metadata object of the commit (D-09, D-17): its key and
     /// its length. Only a tag, a seed and an explicit snapshot have one.
     pub snap: Option<SnapName>,
     /// The pack-list object of the commit (D-10, `pack_list.rs`): the index
-    /// or the one page of its packs. A commit that is made from a held
+    /// or the one page of the packs that have all objects of the commit (a
+    /// pack that is gone has a record that says where its objects are now).
+    /// The record holds no pack list. A commit that is made from a held
     /// commit names the object of its source, also a snapshot object.
     /// `None` with `snap`: the dictionary of `snap` is the list (D-8).
     pub list: Option<SnapName>,
@@ -182,7 +180,6 @@ impl Out {
         let (journal, upto) = c.cover.unwrap_or((0, 0));
         self.u128(journal);
         self.u64(upto);
-        self.packs(&c.packs);
         // 0: no snapshot object. 1: its key (33 bytes) and its length.
         self.snap(c.snap.as_ref());
         // The same for the pack-list object.
@@ -321,7 +318,6 @@ impl<'a> In<'a> {
             kind: self.u8()?,
             note: self.bytes()?,
             cover: Some((self.u128()?, self.u64()?)).filter(|c| c.0 != 0),
-            packs: self.packs()?,
             snap: self.snap()?,
             list: self.snap()?,
         })
@@ -580,7 +576,6 @@ mod tests {
             kind: 2,
             note: b"note".to_vec(),
             cover: Some((3, 4)),
-            packs: vec![pack(1, 2), pack(1, 900), pack(7, 0)],
             snap: None,
             list: None,
         }
@@ -779,28 +774,34 @@ mod tests {
         assert_eq!(Branch::from_bytes(&dead).unwrap(), None);
         let least = Commit {
             note: Vec::new(),
-            packs: Vec::new(),
             ..commit()
         };
         assert!(Tag::Live(least).to_bytes().len() as u64 > TOMBSTONE);
         assert!(Branch::default().to_bytes().len() as u64 > TOMBSTONE);
     }
 
-    /// A pack costs 37 bytes in a record: its key (33) and its length (4 for
-    /// a pack of 2 to 256 MiB). So one commit names at most about 450,000
-    /// packs under `MAX_ROOT`: about 14 TiB of packs of 32 MiB.
+    /// D-10: a record holds no pack list, only the name of its list object
+    /// (its key and a short length). So a commit with a list of 1 pack and a
+    /// commit with a list of 1,000,000 packs have records of about the same
+    /// length: they differ only in the short number of the object length.
     #[test]
-    fn a_pack_costs_37_bytes_in_a_record() {
-        let with = |n: u64| {
-            let packs = (0..n).map(|k| pack(k as u128, k)).collect();
-            Tag::Live(Commit { packs, ..commit() }).to_bytes().len()
+    fn a_record_does_not_grow_with_the_pack_count() {
+        let with = |len: u64| {
+            let mut c = with_snap(len);
+            c.list = c.snap.take();
+            Tag::Live(c).to_bytes().len()
         };
-        let (none, some) = (with(0), with(1000));
-        // The count is a short number too: 1 byte for 0, 2 for 1000.
-        assert_eq!(some - none, 1000 * 37 + 1);
-        let most = (storage::MAX_ROOT - none) / 37;
-        assert!((450_000..460_000).contains(&most), "{most}");
-        assert!(with(most as u64 - 10) <= storage::MAX_ROOT);
+        // A page of 1 pack: head 64, one entry 41, one root entry 65, tail
+        // 164 bytes.
+        let one = with(64 + 41 + 65 + 164);
+        // 1,000,000 packs at the default sizes: about 245 pages, each named
+        // by an index entry of 87 bytes; the pages are other objects.
+        let many = with(64 + 245 * 87 + 65 + 164);
+        let none = Tag::Live(commit()).to_bytes().len();
+        // The key (33 bytes) and a short length of 2 or 3 bytes.
+        assert_eq!((one - none, many - none), (33 + 2, 33 + 3));
+        assert!(many < 1024, "{many} bytes");
+        // The moved/ record of a pack still lists packs.
         let mut p: Vec<PackName> = (0..1000).map(|k| pack(1, k)).collect();
         p.sort();
         let m = moved_to_bytes(&p);

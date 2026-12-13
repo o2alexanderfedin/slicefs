@@ -101,7 +101,6 @@ fn a_commit_names_more_than_453000_packs() {
     let root = ObjectId(all[0].key.0);
     let (commit, peak) = publish_listed(&w, "big", root, 0, &mut all.iter().copied()).unwrap();
     w.close().unwrap();
-    assert!(commit.packs.is_empty(), "the record has no inline pack");
     assert!(commit.snap.is_none());
     let list = commit.list.expect("a list object");
     assert!(peak <= 2 * SMALL.max_entries, "the builder held {peak} entries");
@@ -334,7 +333,6 @@ fn a_round_keeps_the_lists_of_live_commits() {
     assert!(packs.len() >= 300, "{} packs", packs.len());
     let (tag, _) = publish_listed(&w, "t", root, 1, &mut packs.iter().copied()).unwrap();
     w.close().unwrap();
-    assert!(tag.packs.is_empty());
     let tag_objects = objects(&s, tag.list.unwrap());
     assert!(tag_objects.len() > 2, "an index and its pages");
 

@@ -624,7 +624,6 @@ impl Writer {
             kind,
             note: note.to_vec(),
             cover: None,
-            packs: from.commit().packs.clone(),
             snap: None,
             // The list of the source (D-10), or its snapshot object, whose
             // dictionary is its list: no copy of the list.
@@ -1390,7 +1389,6 @@ impl Writer {
             kind,
             note: note.to_vec(),
             cover: None,
-            packs: Vec::new(),
             snap: None,
             list,
         };
@@ -1658,7 +1656,6 @@ impl Writer {
             kind,
             note: note.to_vec(),
             cover: None,
-            packs,
             snap: None,
             list,
         };
@@ -1704,7 +1701,6 @@ impl Writer {
             kind,
             note: note.to_vec(),
             cover: None,
-            packs: built.packs,
             snap: Some(built.name),
             list: None,
         };
@@ -1777,7 +1773,7 @@ impl Writer {
         if !all {
             return Err(corrupt("the snapshot build named a pack that this writer does not hold"));
         }
-        let commit = Commit { packs: built.packs, snap: Some(built.name), list: None, ..commit };
+        let commit = Commit { snap: Some(built.name), list: None, ..commit };
         self.make_tag(&key, commit, None)
     }
 
@@ -2058,7 +2054,6 @@ impl Writer {
             kind,
             note: note.to_vec(),
             cover,
-            packs: packs.clone(),
             snap,
             list,
         };
@@ -2502,8 +2497,9 @@ mod tests {
         let root = put_tree(&w, &shape(&mut Rng::new(16), 40), &mut || Ok(())).unwrap();
         let source = w.commit(root, 2, b"source").unwrap();
         w.close().unwrap();
+        let source_packs = crate::pack_list::commit_pack_vec(&s, &source).unwrap();
         // The dead collector condemned each pack of the source.
-        let dead = Gc { owner: 77, seq: 1, round: 1, condemned: source.packs.clone(), ..Gc::default() };
+        let dead = Gc { owner: 77, seq: 1, round: 1, condemned: source_packs.clone(), ..Gc::default() };
         set_gc(&s, &dead);
 
         let from = Reader::open_branch(&s, "a", true).unwrap();
@@ -2511,9 +2507,10 @@ mod tests {
         let start = s.clock.now();
         let tag = w.publish_from_with_snapshot("t", &from, root, 2, b"tag", &TestRefs).unwrap();
         assert_eq!(s.clock.now(), start, "the tag did not wait");
-        assert!(!tag.packs.is_empty());
-        for p in &tag.packs {
-            assert!(!source.packs.contains(p), "the tag names the condemned pack {p}");
+        let tag_packs = crate::pack_list::commit_pack_vec(&s, &tag).unwrap();
+        assert!(!tag_packs.is_empty());
+        for p in &tag_packs {
+            assert!(!source_packs.contains(p), "the tag names the condemned pack {p}");
             let table = s.table(*p).unwrap().expect("a pack of the tag is there");
             assert_eq!(table.origin.writer, w.id(), "the pack {p} is a new pack of the writer");
         }
@@ -2522,7 +2519,7 @@ mod tests {
 
         // The round ends: the condemned packs are gone, with no record.
         s.delete_branch("a").unwrap();
-        s.packs.remove(&source.packs).unwrap();
+        s.packs.remove(&source_packs).unwrap();
         let r = Reader::open_tag(&s, "t", false).unwrap();
         assert!(read_all(&r).unwrap() > 0);
     }
@@ -2546,8 +2543,8 @@ mod tests {
         let root = put_tree(&w, &shape(&mut Rng::new(16), 40), &mut || Ok(())).unwrap();
         let source = w.commit(root, 2, b"source").unwrap();
         w.close().unwrap();
-        let moved: Vec<PackName> = source
-            .packs
+        let source_packs = crate::pack_list::commit_pack_vec(&s, &source).unwrap();
+        let moved: Vec<PackName> = source_packs
             .iter()
             .map(|p| move_pack(&s, *p, crate::Origin { writer: WriterId(0x5eed), num: 1 }).unwrap())
             .collect();
@@ -2558,9 +2555,10 @@ mod tests {
         let start = s.clock.now();
         let tag = w.publish_from_with_snapshot("t", &from, root, 2, b"tag", &TestRefs).unwrap();
         assert_eq!(s.clock.now(), start, "the tag did not wait");
-        for p in &tag.packs {
+        let tag_packs = crate::pack_list::commit_pack_vec(&s, &tag).unwrap();
+        for p in &tag_packs {
             assert!(!moved.contains(p), "the tag names the condemned pack {p}");
-            assert!(!source.packs.contains(p), "the tag names the gone pack {p}");
+            assert!(!source_packs.contains(p), "the tag names the gone pack {p}");
             assert_eq!(s.table(*p).unwrap().expect("a pack of the tag is there").origin.writer, w.id());
         }
         w.close().unwrap();

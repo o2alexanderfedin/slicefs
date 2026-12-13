@@ -216,7 +216,7 @@ fn a_tag_reader_reads_from_the_snapshot_object() {
     let name = tag.snap.expect("the tag has a snapshot object");
     assert_eq!(snaps(&*c), vec![name], "one snapshot object, at the key of the commit");
     let object = open_snap(&*c, &s, name);
-    assert_eq!(tag.packs, dictionary(&object), "the packs of the commit are the dictionary of the object");
+    assert_eq!(storage_engine::pack_list::commit_pack_vec(&s, &tag).unwrap(), dictionary(&object), "the packs of the commit are the dictionary of the object");
     assert!(object.node_count() > 300, "{} nodes", object.node_count());
     assert!(object.location_count() > object.node_count(), "the locations have nodes and data");
     assert_eq!(s.tag("t").unwrap(), tag);
@@ -375,7 +375,7 @@ fn a_moved_pack_is_found_through_its_record() {
 
     // The pack of the tag with the most objects.
     let entries = |p: &PackName| storage_engine::read_table(&*m, *p).unwrap().entries.len();
-    let from = *tag.packs.iter().max_by_key(|p| entries(p)).unwrap();
+    let from = *storage_engine::pack_list::commit_pack_vec(&s, &tag).unwrap().iter().max_by_key(|p| entries(p)).unwrap();
     let to = move_pack(&s, from, storage_engine::Origin { writer: WriterId(0x5eed), num: 1 }).unwrap();
     let there = || {
         let mut there = Vec::new();
@@ -471,7 +471,7 @@ fn two_reads_of_a_pack_that_moved_three_times(snapshot: bool) {
     w.close().unwrap();
     assert_eq!(tag.snap.is_some(), snapshot);
     let has = |p: &PackName, id: &ObjectId| storage_engine::read_table(&*m, *p).unwrap().entries.iter().any(|(i, _)| i == id);
-    let from = *tag.packs.iter().find(|p| has(p, &x) && has(p, &y)).expect("x and y are in one pack");
+    let from = *storage_engine::pack_list::commit_pack_vec(&s, &tag).unwrap().iter().find(|p| has(p, &x) && has(p, &y)).expect("x and y are in one pack");
 
     // A reader with no snapshot object reads the tables of the commit when it
     // opens, so it opens before the moves.
@@ -648,7 +648,8 @@ fn the_build_ram_does_not_grow_with_the_nodes() {
         let r = Reader::open_branch(&s, &branch, true).unwrap();
         let origin = Origin { writer: WriterId(7), num: n as u64 };
         let get = |ids: &[ObjectId]| r.get_many(ids);
-        let built = snap_make::make(&s, origin, root, kind, &TestRefs, &r.commit().packs, &get, &mut || Ok(())).unwrap();
+        let packs = storage_engine::pack_list::commit_pack_vec(&s, r.commit()).unwrap();
+        let built = snap_make::make(&s, origin, root, kind, &TestRefs, &packs, &get, &mut || Ok(())).unwrap();
         r.close().unwrap();
         assert_eq!(built.nodes, count);
         assert_eq!(built.locations, count + blobs, "each node and each blob has a place");
@@ -718,6 +719,7 @@ fn adopted_snapshot_tag_keeps_its_packs() {
     }
     let root = put_tree(&w, &shape(&mut Rng::new(15), 40), &mut || Ok(())).unwrap();
     let source = w.commit(root, 2, b"source").unwrap();
+    let source_packs = storage_engine::pack_list::commit_pack_vec(&s, &source).unwrap();
     w.close().unwrap();
 
     let done = Arc::new(std::sync::Mutex::new(Collected::default()));
@@ -743,7 +745,7 @@ fn adopted_snapshot_tag_keeps_its_packs() {
     let name = tag.snap.expect("the tag has a snapshot object");
     let object = open_snap(&*s.packs, &s, name);
     let dict = dictionary(&object);
-    assert_eq!(tag.packs, dict, "the packs of the tag are the dictionary of the object");
+    assert_eq!(storage_engine::pack_list::commit_pack_vec(&s, &tag).unwrap(), dict, "the packs of the tag are the dictionary of the object");
     let whole = |when: &str| {
         for p in &dict {
             assert!(storage_engine::read_table(&*s.packs, *p).is_ok(), "{when}: the pack {p} of the dictionary is gone");
@@ -761,7 +763,7 @@ fn adopted_snapshot_tag_keeps_its_packs() {
     }
     let r = Reader::open_tag(&s, "t", false).unwrap();
     assert!(read_all(&r).unwrap() > 0);
-    assert!(source.packs.iter().any(|p| dict.contains(p)), "the tag names a pack of the source");
+    assert!(source_packs.iter().any(|p| dict.contains(p)), "the tag names a pack of the source");
 }
 
 /// #531 and #540, a pack that a round condemned before the writer held it,
@@ -787,6 +789,7 @@ fn an_adopted_snapshot_tag_does_not_wait_for_a_round_that_condemned_its_pack() {
     }
     let root = put_tree(&w, &shape(&mut Rng::new(16), 40), &mut || Ok(())).unwrap();
     let source = w.commit(root, 2, b"source").unwrap();
+    let source_packs = storage_engine::pack_list::commit_pack_vec(&s, &source).unwrap();
     w.close().unwrap();
 
     let grace = 2 * (s.t.expire + s.t.renew);
@@ -813,14 +816,14 @@ fn an_adopted_snapshot_tag_does_not_wait_for_a_round_that_condemned_its_pack() {
     let round = *done.lock().unwrap();
     assert!(round.copied > 0 && round.packs > 0, "the round moved a pack of the source: {round:?}");
     let moved = |p: &PackName| s.values.get(Space::Moved, &p.key.to_string()).unwrap().is_some();
-    assert!(source.packs.iter().any(moved), "a pack of the source has a moved/ record");
+    assert!(source_packs.iter().any(moved), "a pack of the source has a moved/ record");
     let (took, writer) = *took.lock().unwrap();
     assert!(took < s.t.poll, "the publish did not wait for the round: {took:?}");
 
     let tag = s.tag("t").unwrap();
     let object = open_snap(&*s.packs, &s, tag.snap.expect("the tag has a snapshot object"));
     let dict = dictionary(&object);
-    assert_eq!(tag.packs, dict);
+    assert_eq!(storage_engine::pack_list::commit_pack_vec(&s, &tag).unwrap(), dict);
     for p in &dict {
         assert!(storage_engine::read_table(&*s.packs, *p).is_ok(), "the pack {p} of the dictionary is gone");
         assert!(!moved(p), "the pack {p} of the dictionary has a moved/ record");
