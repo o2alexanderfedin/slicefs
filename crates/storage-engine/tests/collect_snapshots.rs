@@ -359,18 +359,27 @@ fn an_object_of_a_live_writer_is_kept() {
     let name = put_object(&s, Origin { writer: w.id(), num: 1 << 40 }, 1);
     let o = CollectOptions { grace: Duration::from_secs(30), ..CollectOptions::default() };
 
-    // The writer renews on the clock while each round runs.
+    // The writer renews on the clock while each round runs. The renew thread
+    // is a tracked loop (#581): after its sleep ends, the clock does not move
+    // until the thread sleeps again or ends. With no track, a late thread
+    // could see the clock pass the grace, or the whole limit, before it
+    // renews or sees the stop flag. The track starts before the clock moves.
     for _ in 0..2 {
         let stop = AtomicBool::new(false);
         let ended = AtomicBool::new(false);
+        let (ready, started) = mpsc::channel();
         let done = std::thread::scope(|sc| {
             sc.spawn(|| {
+                let _track = s.clock.track("renewer");
+                ready.send(()).unwrap();
                 while !stop.load(Ordering::SeqCst) {
                     s.clock.sleep(Duration::from_secs(5));
                     w.renew().unwrap();
                 }
+                // Before the track ends: when the clock is settled, `ended` is set.
                 ended.store(true, Ordering::SeqCst);
             });
+            started.recv().unwrap();
             let done = round(&s, &clock, &o);
             stop.store(true, Ordering::SeqCst);
             clock.advance_until(STEP, ROUND, || ended.load(Ordering::SeqCst));
