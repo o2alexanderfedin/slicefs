@@ -463,12 +463,14 @@ fn fill(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, io: &Arc<Mutex
     // Walk the source: its root maps to inode 1 (the pre-created root dir).
     let opts = seed.opts;
     let scratch = opts.scratch.clone().unwrap_or_else(|| std::env::temp_dir().join("slicefs-seed"));
-    let base = scratch.clone();
     let mut stats = seed_tree(seed.source, &meta_store, cs, opts, scratch)?;
 
     // The tar view (D-1 of Phase 49): the canonical tar of the tree that was
     // just stored, made before the commit, so the commit object links it.
     if opts.tar_view {
+        // Its scratch folder is new for this run, in `--scratch` or else in
+        // the temp folder itself: no fixed shared folder is made for it.
+        let base = opts.scratch.clone().unwrap_or_else(std::env::temp_dir);
         stats.view = Some(store_view(&meta_store, cs, &base, opts.link_budget.unwrap_or(DEFAULT_LINK_BUDGET))?);
     }
 
@@ -484,7 +486,7 @@ fn fill(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, io: &Arc<Mutex
 fn store_view(meta: &DictMetadataStore, cs: &Content, base: &Path, link_budget: usize) -> SeedResult<crate::tar::view::ViewStats> {
     std::fs::create_dir_all(base).map_err(|e| format!("seed: scratch folder {}: {e}", base.display()))?;
     let scratch = tempfile::Builder::new()
-        .prefix("view-")
+        .prefix("slicefs-view-")
         .tempdir_in(base)
         .map_err(|e| format!("seed: scratch folder in {}: {e}", base.display()))?;
     let walk = crate::tar::tree::WalkOptions { scratch: scratch.path().to_path_buf(), link_budget };
