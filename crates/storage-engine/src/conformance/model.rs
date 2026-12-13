@@ -88,6 +88,8 @@ pub struct Log {
     pub snapshots: u64,
     /// Snapshot tags made from a held commit.
     pub adopted: u64,
+    /// Of them, the tags whose build copied objects to new packs (#540).
+    pub copied: u64,
     pub taken: u64,
     pub reads: u64,
     pub rounds: u64,
@@ -200,9 +202,11 @@ pub fn adopter(host: Arc<Host>, log: Shared, seed: u64, rounds: u64) {
             }
             match done {
                 Ok(c) => note(&log, |l| {
+                    let own = w.own_packs();
                     l.published += 1;
                     l.snapshots += u64::from(c.snap.is_some());
                     l.adopted += 1;
+                    l.copied += u64::from(c.packs.iter().any(|p| own.contains(p)));
                     if let Some(old) = l.tags.insert(name.clone(), c.mark)
                         && old != c.mark
                     {

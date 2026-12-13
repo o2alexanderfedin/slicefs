@@ -403,8 +403,6 @@ Each object of this commit is in a pack of its dictionary (the list of packs
 in the snapshot object), and these packs stay. Sometimes a pack of the
 dictionary is not in the list of step 3, because it was moved before or it
 came later. Then the collector walks the commit as it walks any other commit.
-This also covers the exception of #531 (see "Where objects are found"
-below).
 
 A snapshot object that nothing names stays while its origin is of a live
 writer at its floor or above. The origin is the writer id and the number in
@@ -600,17 +598,14 @@ snapshots that its caller gives, newest first (see "A lean writer" in
 "Collect" above). The code that picks the recent snapshots when a writer
 opens comes later, with `seed` into a store that already has data.
 
-The rule "a reader of a snapshot never reads a `moved/` record" (see
-[the retention rule](store-format.md#retention)) has one exception now
-(#531). `publish_from_with_snapshot` makes a snapshot tag from the packs of
-a held commit. When that commit is a plain commit (a commit with no snapshot
-object), the collector does not keep its packs whole, and the writer does
-not save them. A round can doom such a pack between its condemn step and
-the swap of the tag. Then the new snapshot
-object names a pack that is gone. The data is not lost: the reader finds
-it through the `moved/` record, and the collector walks the commit.
-Until #531 is fixed, a reader of a snapshot must follow `moved/` records for
-this case.
+A snapshot tag that `publish_from_with_snapshot` makes from a held plain
+commit (a commit with no snapshot object) obeys the same rule (#531, #540).
+The writer holds the packs of the dictionary until the swap of the tag. A
+round can condemn a pack (mark it for delete) before the hold, and the pack
+can have no `moved/` record. For such a pack, the build copies the objects
+that it needs to new packs of the writer. The build does not wait for the
+round. Thus a reader of a snapshot never reads a `moved/` record (see
+[the retention rule](store-format.md#retention)).
 
 ## Times
 
