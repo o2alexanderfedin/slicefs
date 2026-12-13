@@ -14,7 +14,7 @@
 //! The caller calls [`Writer::renew`] each [`crate::Tuning::renew`], also while
 //! other calls run. No thread is made here.
 
-use crate::dedup::DedupMap;
+use crate::dedup::{BaseLookup, DedupMap};
 use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
 use crate::liveness::{Alive, Verdict, judge};
@@ -258,6 +258,9 @@ pub struct Writer {
     /// The advisory dedup map of a lean writer ([`Writer::open_lean`]). It
     /// does not change after the open, so a put reads it with no lock.
     map: Option<DedupMap>,
+    /// The base snapshots of a lean writer (D-9 of Phase 49): a put that the
+    /// map does not find looks there. It holds no lock over a read.
+    bases: Option<BaseLookup>,
 }
 
 impl Places for Writer {
@@ -479,8 +482,13 @@ impl Writer {
     /// held, and adds it to its index: so the pack is there after the lease
     /// (A7). The hit then has the rules of each hit: a pack that the
     /// collector condemned or doomed gives no hit unless this writer noted it,
-    /// and the pack of a hit is kept by the lease and the commit. A miss of
-    /// the map stores the object, as a put of a new object does.
+    /// and the pack of a hit is kept by the lease and the commit.
+    ///
+    /// A miss of the map looks the object up in the location tables of all
+    /// `snaps` (D-9 of Phase 49, see [`BaseLookup`]): so objects of every
+    /// size are found, one page of a table at a time. A found pack goes the
+    /// same way as a pack of the map. A miss there too stores the object, as
+    /// a put of a new object does.
     pub fn open_lean(store: &Store, snaps: &[SnapName]) -> Result<Writer> {
         let mut w = Self::open_bare(store)?;
         // Only after the lease is there: the lease, then `gc/state`, then the
@@ -488,8 +496,18 @@ impl Writer {
         if let Some((gc, _)) = store.gc_state()? {
             w.state().see(&gc);
         }
-        w.map = Some(DedupMap::build(store, snaps, &store.t)?);
+        // One open of each base: the map reads the same copy.
+        let bases = BaseLookup::open(store, snaps, &store.t)?;
+        w.map = Some(DedupMap::of_bases(&bases, &store.t)?);
+        w.bases = Some(bases);
         Ok(w)
+    }
+
+    /// The base snapshots of a lean writer and their counts (reads of the
+    /// backend, bases that did not read, lookups that found a pack); `None`
+    /// for another writer.
+    pub fn base_lookup(&self) -> Option<&BaseLookup> {
+        self.bases.as_ref()
     }
 
     /// The writer of a branch, which it makes when it is not there. Waits for
@@ -807,6 +825,7 @@ impl Writer {
             lock: None,
             own: None,
             map: None,
+            bases: None,
         }
     }
 
@@ -961,12 +980,20 @@ impl Writer {
         Ok(id)
     }
 
-    /// The object is in a pack of the dedup map, and that pack gives a hit
-    /// (see [`Writer::open_lean`]). False with no map. The lookup holds no
-    /// lock; the read of the table of a pack runs with no lock held, one time
-    /// for each pack.
+    /// The object is in a pack of the dedup map or of a base snapshot, and
+    /// that pack gives a hit (see [`Writer::open_lean`]). False with no map.
+    /// The lookup holds no lock; the read of the table of a pack runs with no
+    /// lock held, one time for each pack.
     fn map_hit(&self, id: &ObjectId) -> Result<bool> {
-        let Some(pack) = self.map.as_ref().and_then(|m| m.find(id)) else {
+        let found = match self.map.as_ref().and_then(|m| m.find(id)) {
+            Some(pack) => Some(pack),
+            // D-9: the base snapshots have objects of every size.
+            None => match &self.bases {
+                Some(b) => b.find(id)?,
+                None => None,
+            },
+        };
+        let Some(pack) = found else {
             return Ok(false);
         };
         {

@@ -23,6 +23,7 @@ use crate::error::{Result, corrupt};
 use crate::snapshot::SnapshotReader;
 use crate::store::Store;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use storage::{Scratch, SnapName, TempScratch};
 
@@ -108,17 +109,37 @@ pub(crate) struct SnapFile {
 impl SnapFile {
     /// Opens the object `name` of the store: one GET of the whole object into
     /// a scratch file when it is small, else one ranged GET of its tail and
-    /// roots.
+    /// roots. Its page cache holds up to [`Tuning::snapshot_cache`] bytes.
+    ///
+    /// [`Tuning::snapshot_cache`]: crate::Tuning::snapshot_cache
     pub(crate) fn open(store: &Store, name: SnapName) -> Result<SnapFile> {
+        Self::open_with(store, name, store.t.snapshot_cache, None)
+    }
+
+    /// [`SnapFile::open`] with a page cache of `cache` bytes. `reads`, when
+    /// given, counts each read of the object from the backend: the one
+    /// whole copy, or each ranged read (on S3, each GET).
+    pub(crate) fn open_with(store: &Store, name: SnapName, cache: usize, reads: Option<Arc<AtomicU64>>) -> Result<SnapFile> {
+        let count = move || {
+            if let Some(r) = &reads {
+                r.fetch_add(1, Ordering::Relaxed);
+            }
+        };
         let read: SnapRead = if name.len <= store.t.snapshot_whole_max {
             let scratch = TempScratch::new(&store.scratch);
             scratch.create(COPY)?;
-            store.again(|| store.packs.snap_copy(name, &mut |off, piece| scratch.write(COPY, off, piece)))?;
+            store.again(|| {
+                count();
+                store.packs.snap_copy(name, &mut |off, piece| scratch.write(COPY, off, piece))
+            })?;
             Box::new(move |off, buf| Ok(scratch.read(COPY, off, buf)?))
         } else {
             let store = store.clone();
             Box::new(move |off, buf| {
-                let n = store.again(|| store.packs.snap_read(name, off, buf))?;
+                let n = store.again(|| {
+                    count();
+                    store.packs.snap_read(name, off, buf)
+                })?;
                 match n == buf.len() {
                     true => Ok(()),
                     false => Err(corrupt(format_args!("the snapshot object {name} is short"))),
@@ -126,7 +147,7 @@ impl SnapFile {
             })
         };
         let reader = SnapshotReader::open_with(read, name.len, store.hasher, first_read(name.len))?;
-        let reader = reader.with_cache(store.t.snapshot_cache);
+        let reader = reader.with_cache(cache);
         Ok(SnapFile { reader })
     }
 }

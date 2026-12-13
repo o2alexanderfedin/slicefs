@@ -13,12 +13,20 @@
 //! - **Bounded.** The map never grows past [`Tuning::dedup_map_bytes`]. An
 //!   entry that does not fit is dropped and counted. The build reads one page
 //!   of a snapshot object at a time.
+//!
+//! The map holds only small objects. [`BaseLookup`] finds the objects of
+//! every size (D-9 of Phase 49): on a miss of the map, a lean writer looks
+//! the object up in the location tables of its base snapshots, one page at a
+//! time, with the same advisory rules.
 
 use crate::error::{Error, Result, corrupt};
+use crate::snap_file::SnapFile;
 use crate::snapshot::SnapshotReader;
 use crate::store::{Store, Tuning};
 use object_core::ObjectId;
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use storage::{ErrorKind, PackKey, PackName, SnapName};
 
 /// One entry: an object id, and the place of its pack in [`DedupMap::packs`].
@@ -55,13 +63,28 @@ impl DedupMap {
     /// objects whose raw size is below `t.small_object_max`, until
     /// `t.dedup_map_bytes` is full; it drops and counts the others. A snapshot
     /// object that is gone or damaged gives no entry and is counted (see
-    /// [`DedupMap::unread`]); other errors of the store are errors.
+    /// [`DedupMap::unread`]); other errors of the store are errors. A budget
+    /// of 0 reads nothing.
     pub fn build(store: &Store, snaps: &[SnapName], t: &Tuning) -> Result<DedupMap> {
+        let first = &snaps[..snaps.len().min(map_snapshots(t))];
+        let bases = BaseLookup::open(store, first, t)?;
+        DedupMap::of_bases(&bases, t)
+    }
+
+    /// [`DedupMap::build`] from the open readers of `bases`: the first
+    /// `t.dedup_snapshots` of them. A base that is gone or damaged is
+    /// counted; a base that the walk finds damaged is dropped from `bases`
+    /// too.
+    pub(crate) fn of_bases(bases: &BaseLookup, t: &Tuning) -> Result<DedupMap> {
         let mut map = DedupMap::empty();
         let budget = t.dedup_map_bytes;
-        for name in snaps.iter().take(t.dedup_snapshots) {
+        for base in bases.bases.iter().take(map_snapshots(t)) {
+            let Some(b) = base.as_ref().filter(|b| !b.dropped.load(Ordering::Relaxed)) else {
+                map.unread += 1;
+                continue;
+            };
             let before = (map.entries.len(), map.packs.len(), map.dropped);
-            match map.add(store, *name, t.small_object_max, budget) {
+            match map.add(&b.file.reader, b.name, t.small_object_max, budget) {
                 Ok(()) => {}
                 Err(e) if gone_or_damaged(&e) => {
                     // Nothing of a part read.
@@ -69,6 +92,7 @@ impl DedupMap {
                     map.packs.truncate(before.1);
                     map.dropped = before.2;
                     map.unread += 1;
+                    bases.drop_base(b);
                 }
                 Err(e) => return Err(e),
             }
@@ -82,15 +106,7 @@ impl DedupMap {
     }
 
     /// Adds the small objects of one snapshot object.
-    fn add(&mut self, store: &Store, name: SnapName, small: usize, budget: usize) -> Result<()> {
-        let read = |off: u64, buf: &mut [u8]| -> Result<()> {
-            let n = store.again(|| store.packs.snap_read(name, off, buf))?;
-            if n != buf.len() {
-                return Err(corrupt(format_args!("the snapshot object {name} is short")));
-            }
-            Ok(())
-        };
-        let r = SnapshotReader::open(read, name.len, store.hasher)?;
+    fn add<R: Fn(u64, &mut [u8]) -> Result<()>>(&mut self, r: &SnapshotReader<R>, name: SnapName, small: usize, budget: usize) -> Result<()> {
         // The dictionary index of each pack that an entry uses, and its place
         // in `packs`. Only the packs of kept entries: the dictionary of a
         // snapshot grows with the store.
@@ -184,6 +200,163 @@ impl DedupMap {
     /// The snapshot objects that were gone or damaged.
     pub fn unread(&self) -> u64 {
         self.unread
+    }
+}
+
+/// The snapshot objects that the map reads: none when its budget is 0.
+fn map_snapshots(t: &Tuning) -> usize {
+    if t.dedup_map_bytes == 0 { 0 } else { t.dedup_snapshots }
+}
+
+/// One base snapshot object of a [`BaseLookup`].
+struct Base {
+    name: SnapName,
+    file: SnapFile,
+    /// The object was gone or damaged at a lookup: it gives no more entries.
+    dropped: AtomicBool,
+}
+
+/// The location tables of the base snapshots of a lean writer (D-9 of Phase
+/// 49): the snapshot objects of `seed --dedup-from`, newest first. A writer
+/// asks it for an object that its index and its [`DedupMap`] do not have.
+///
+/// - **Every size.** The map holds only small objects; a base lookup finds
+///   the objects of each size class, also the one-entry packs of objects of
+///   1 MiB and more.
+/// - **Advisory.** A found pack is only a pack to look at, as a hit of the
+///   map is: the writer reads the table of that pack one time after its
+///   lease (A7), and the table decides the hit. A base that is gone or
+///   damaged gives no entry and is counted ([`BaseLookup::unread`]); a miss
+///   only stores a copy, never wrong bytes.
+/// - **Bounded.** Each base is a reader of its snapshot object: a base of at
+///   most [`Tuning::snapshot_whole_max`] bytes is one read into a local
+///   scratch file, a bigger one is read page by page. A lookup reads one
+///   page of the location table (and of the dictionary) at a time. The
+///   pages stay in a cache of at most [`Tuning::base_page_cache_bytes`] for
+///   all bases; the lookup never holds a whole location table.
+/// - **No lock.** Many threads look up at the same time; no lock is held
+///   over a read of the backend.
+pub struct BaseLookup {
+    /// The bases in the order of the caller; `None`: gone or damaged at the
+    /// open.
+    bases: Vec<Option<Base>>,
+    unread: AtomicU64,
+    reads: Arc<AtomicU64>,
+    found: AtomicU64,
+    cache_peak: AtomicUsize,
+}
+
+/// The counts of a [`BaseLookup`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BaseCounts {
+    /// The reads of the base snapshot objects from the backend (on S3, the
+    /// GETs): see [`BaseLookup::reads`].
+    pub reads: u64,
+    /// The bases that were gone or damaged.
+    pub unread: u64,
+    /// The lookups that found a pack.
+    pub found: u64,
+}
+
+impl BaseLookup {
+    /// Opens a reader of each of `snaps` (newest first). Each base gets an
+    /// equal part of `t.base_page_cache_bytes` for its page cache. A base
+    /// that is gone or damaged is counted and gives no entry; other errors
+    /// of the store are errors.
+    pub fn open(store: &Store, snaps: &[SnapName], t: &Tuning) -> Result<BaseLookup> {
+        let reads = Arc::new(AtomicU64::new(0));
+        let cache = t.base_page_cache_bytes / snaps.len().max(1);
+        let mut bases = Vec::with_capacity(snaps.len());
+        let mut unread = 0;
+        for name in snaps {
+            match SnapFile::open_with(store, *name, cache, Some(Arc::clone(&reads))) {
+                Ok(file) => bases.push(Some(Base { name: *name, file, dropped: AtomicBool::new(false) })),
+                Err(e) if gone_or_damaged(&e) => {
+                    unread += 1;
+                    bases.push(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(BaseLookup { bases, unread: AtomicU64::new(unread), reads, found: AtomicU64::new(0), cache_peak: AtomicUsize::new(0) })
+    }
+
+    /// The pack that has the object in the first base that has it. Only a
+    /// pack to look at: the writer reads its table before a hit counts. A
+    /// base that is gone or damaged is dropped and counted, and the lookup
+    /// goes on with the next base.
+    pub fn find(&self, id: &ObjectId) -> Result<Option<PackName>> {
+        let mut found = None;
+        for b in self.bases.iter().flatten() {
+            if b.dropped.load(Ordering::Relaxed) {
+                continue;
+            }
+            match b.file.reader.location(id) {
+                Ok(Some((key, len, _))) => {
+                    found = Some(PackName { key: PackKey(key.0), len });
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) if gone_or_damaged(&e) => self.drop_base(b),
+                Err(e) => return Err(e),
+            }
+        }
+        self.cache_peak.fetch_max(self.cache_bytes(), Ordering::Relaxed);
+        if found.is_some() {
+            self.found.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(found)
+    }
+
+    /// Drops a base that is gone or damaged, and counts it one time.
+    fn drop_base(&self, b: &Base) {
+        if !b.dropped.swap(true, Ordering::Relaxed) {
+            self.unread.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The bases that the caller gave.
+    pub fn len(&self) -> usize {
+        self.bases.len()
+    }
+
+    /// The caller gave no base.
+    pub fn is_empty(&self) -> bool {
+        self.bases.is_empty()
+    }
+
+    /// The bases that were gone or damaged, at the open or at a lookup. They
+    /// give no entries.
+    pub fn unread(&self) -> u64 {
+        self.unread.load(Ordering::Relaxed)
+    }
+
+    /// The reads of the base snapshot objects from the backend: one for each
+    /// whole copy, one for each ranged read of a page (on S3, each is a
+    /// GET). The build of a [`DedupMap`] from the same bases counts here too.
+    pub fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    /// The lookups that found a pack.
+    pub fn found(&self) -> u64 {
+        self.found.load(Ordering::Relaxed)
+    }
+
+    /// The counts of the lookup, for a report (`seed` prints them).
+    pub fn counts(&self) -> BaseCounts {
+        BaseCounts { reads: self.reads(), unread: self.unread(), found: self.found() }
+    }
+
+    /// The bytes of the pages in the caches of all bases now.
+    pub fn cache_bytes(&self) -> usize {
+        self.bases.iter().flatten().map(|b| b.file.reader.cache_bytes()).sum()
+    }
+
+    /// The most bytes of the page caches that a lookup saw. It is never more
+    /// than [`Tuning::base_page_cache_bytes`].
+    pub fn cache_peak(&self) -> usize {
+        self.cache_peak.load(Ordering::Relaxed)
     }
 }
 
