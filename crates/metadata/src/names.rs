@@ -468,11 +468,11 @@ pub struct RefInfo {
     pub engine_name: String,
     pub id: RefId,
     pub props: Props,
-    /// The engine commit that the ref names now, with no pack list
-    /// (`packs` is empty). The pack list of a commit grows with the store,
-    /// and a listing keeps every ref, so a list of refs with their pack lists
-    /// would grow as refs × packs. An engine call that needs the packs opens
-    /// the ref by its name (a held reader reads the whole commit).
+    /// The engine commit that the ref names now. Its record holds no pack
+    /// list (D-10): only the name of its list object or of its snapshot
+    /// object, so a listing of every ref does not grow with the packs. An
+    /// engine call that needs the packs opens the ref by its name (a held
+    /// reader reads the list).
     pub head: Commit,
     /// Why the note does not read, or `None`. A damaged ref is listed, with
     /// the ID that its name gives (or `RefId::NIL`) and no other property.
@@ -832,13 +832,11 @@ impl RefMap {
         let Some(kind) = kind_of(branch, name) else {
             return Ok(None);
         };
-        let mut head = match if branch { self.store.branch(name) } else { self.store.tag(name) } {
+        let head = match if branch { self.store.branch(name) } else { self.store.tag(name) } {
             Ok(c) => c,
             Err(storage_engine::Error::NotFound) => return Ok(None),
             Err(e) => return Err(RefError::Failed(format!("the ref {name}: {e}"))),
         };
-        // See `RefInfo::head`: a listing keeps no pack list.
-        head.packs = Vec::new();
         let (props, damaged) = match Props::decode(&head.note) {
             Ok(p) if p.kind == kind => (p, None),
             Ok(p) => {
@@ -1456,7 +1454,7 @@ mod tests {
     fn info(n: u8, kind: RefKind, name: Option<&str>) -> RefInfo {
         let mut p = Props::new(RefId([n; 16]), kind, 1);
         p.name = name.map(str::to_owned);
-        let head = Commit { mark: 0, number: 1, root: ObjectId([0; slicefs_traits::key::KEY_BYTES]), kind: K_COMMIT, note: Vec::new(), cover: None, packs: Vec::new(), snap: None };
+        let head = Commit { mark: 0, number: 1, root: ObjectId([0; slicefs_traits::key::KEY_BYTES]), kind: K_COMMIT, note: Vec::new(), cover: None, snap: None, list: None };
         RefInfo { kind, engine_name: name.unwrap_or("x").to_owned(), id: p.id, props: p, head, damaged: None }
     }
 

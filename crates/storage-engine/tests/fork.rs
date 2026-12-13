@@ -61,7 +61,8 @@ fn a_branch_forked_from_another_writers_commit_reads_back_whole() {
     let head = w.head().unwrap();
     assert_eq!((head.number, head.root, head.kind), (1, a.root, 2));
     assert_eq!(head.note, b"fork");
-    assert_eq!(head.packs, a.packs);
+    // The list object of the source, with no copy (D-10).
+    assert_eq!(head.list, a.list);
     w.close().unwrap();
     let r = Reader::open_branch(&s, "b", false).unwrap();
     assert!(read_all(&r).unwrap() > 0);
@@ -79,7 +80,7 @@ fn a_tag_adopted_from_a_held_reader_reads_back_whole() {
     let reader = Reader::open_branch(&s, "a", true).unwrap();
     let w = Writer::open(&s).unwrap();
     let c = adopt(&w, &reader, "pin/x").unwrap();
-    assert_eq!((c.number, c.root, c.packs.clone()), (1, a.root, a.packs));
+    assert_eq!((c.number, c.root, c.list), (1, a.root, a.list));
     w.close().unwrap();
     drop(reader);
     let r = Reader::open_tag(&s, "pin/x", false).unwrap();

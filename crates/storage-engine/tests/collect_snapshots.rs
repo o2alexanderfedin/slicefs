@@ -145,6 +145,7 @@ fn a_snapshot_tag_keeps_its_packs_whole() {
     b.close().unwrap();
     s.delete_branch("b").unwrap();
     assert!(tag.snap.is_some(), "the tag has a snapshot object");
+    let tag_packs = storage_engine::pack_list::commit_pack_vec(&s, &tag).unwrap();
 
     // A live branch that has some of the same files: its walk reaches objects
     // in the packs of the tag.
@@ -159,17 +160,17 @@ fn a_snapshot_tag_keeps_its_packs_whole() {
         all.push(round(&s, &clock, &o));
     }
     eprintln!("rounds: {all:?}");
-    let bytes: u64 = tag.packs.iter().map(|p| p.len).sum();
+    let bytes: u64 = tag_packs.iter().map(|p| p.len).sum();
     for c in &all {
-        assert_eq!((c.frozen, c.frozen_bytes), (tag.packs.len() as u64, bytes), "each round counts the frozen packs");
+        assert_eq!((c.frozen, c.frozen_bytes), (tag_packs.len() as u64, bytes), "each round counts the frozen packs");
         assert_eq!(c.copied, 0, "no round copies objects out of a frozen pack");
     }
     let there = listed(&*m);
-    for p in &tag.packs {
+    for p in &tag_packs {
         assert!(there.contains(p), "the pack {p} of the tag is still there");
     }
     let records = moved(&m);
-    for p in &tag.packs {
+    for p in &tag_packs {
         assert!(!records.contains(&p.key.to_string()), "no moved/ record names the pack {p} of the tag");
     }
     assert!(read_tag(&s, "t") == want, "a reader of the tag reads every file");
@@ -246,7 +247,7 @@ fn the_collector_reads_no_node_of_a_snapshot_tag() {
     let tag = w.publish_with_snapshot("t", root, DIR, b"", &BuildRefs).unwrap();
     w.close().unwrap();
     let mut ranges = Vec::new();
-    for p in &tag.packs {
+    for p in &storage_engine::pack_list::commit_pack_vec(&s, &tag).unwrap() {
         for (_, l) in read_table(&*m, *p).unwrap().entries {
             ranges.push((*p, u64::from(l.off), u64::from(l.off) + u64::from(l.stored)));
         }
@@ -300,9 +301,10 @@ fn a_deleted_snapshot_tag_frees_its_object_and_packs() {
     let u = w.publish_with_snapshot("u", root, DIR, b"", &BuildRefs).unwrap();
     w.close().unwrap();
     let (t_snap, u_snap) = (t.snap.unwrap(), u.snap.unwrap());
-    let only_t: Vec<PackName> = t.packs.iter().filter(|p| !u.packs.contains(p)).copied().collect();
+    let (t_packs, u_packs) = (storage_engine::pack_list::commit_pack_vec(&s, &t).unwrap(), storage_engine::pack_list::commit_pack_vec(&s, &u).unwrap());
+    let only_t: Vec<PackName> = t_packs.iter().filter(|p| !u_packs.contains(p)).copied().collect();
     assert!(!only_t.is_empty(), "the tag t has packs of its own");
-    assert!(u.packs.iter().all(|p| t.packs.contains(p)), "the tag u shares its packs with t");
+    assert!(u_packs.iter().all(|p| t_packs.contains(p)), "the tag u shares its packs with t");
 
     let o = CollectOptions { grace: Duration::from_secs(30), ..CollectOptions::default() };
     let done = round(&s, &clock, &o);
@@ -322,7 +324,7 @@ fn a_deleted_snapshot_tag_frees_its_object_and_packs() {
     for p in &only_t {
         assert!(!there.contains(p), "the pack {p} that only t needs is gone");
     }
-    for p in &u.packs {
+    for p in &u_packs {
         assert!(there.contains(p), "the pack {p} of u stays");
     }
     let mut want = files(&src.path().join("shared"));

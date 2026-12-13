@@ -139,8 +139,12 @@ fn a_late_create_after_the_grace_is_the_known_risk() {
     ]);
     let s = store(&sim.outside());
     assert!(s.tag("t").is_ok(), "the late create landed");
-    let r = Reader::open_tag(&s, "t", false).unwrap();
-    assert!(matches!(r.get(&r.commit().root), Err(Error::Corrupt(_))));
+    // The pack list of the commit is gone too (D-10): the open or the read
+    // is damage.
+    match Reader::open_tag(&s, "t", false) {
+        Ok(r) => assert!(matches!(r.get(&r.commit().root), Err(Error::Corrupt(_)))),
+        Err(e) => assert!(matches!(e, Error::Corrupt(_)), "{e:?}"),
+    }
 }
 
 /// A writer stalls before it starts to publish a tag of a name that is deleted.

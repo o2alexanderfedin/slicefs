@@ -19,6 +19,7 @@ use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
 use crate::liveness::{Alive, Verdict, judge};
 use crate::pack::{self, ENTRY, Loc, Origin, TAIL};
+use crate::pack_list::{ListBuilder, commit_pack_vec, list_of};
 use crate::reader::{Places, Reader, read_located};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::snap_make::{self, Built, GetMany};
@@ -594,7 +595,11 @@ impl Writer {
             }
         };
         let lease = record.lease.clone().unwrap_or_default();
-        let base = record.head.iter().flat_map(|h| &h.packs).copied().collect();
+        // The packs of the head, all in RAM (plan 49-10 removes this).
+        let base = match &record.head {
+            Some(h) => commit_pack_vec(store, h)?.into_iter().collect(),
+            None => BTreeSet::new(),
+        };
         let place = Place::Branch(record);
         let mut w = Self::new(store, id, key, lease, place, version);
         w.own = own;
@@ -625,8 +630,10 @@ impl Writer {
             kind,
             note: note.to_vec(),
             cover: None,
-            packs: from.commit().packs.clone(),
             snap: None,
+            // The list of the source (D-10), or its snapshot object, whose
+            // dictionary is its list: no copy of the list.
+            list: list_of(from.commit()),
         })
     }
 
@@ -1357,6 +1364,66 @@ impl Writer {
         num
     }
 
+    /// A new number for a later object of a pack list. It is not in
+    /// `writing`: the first number of the list is there, and it is lower.
+    fn next_num(&self) -> u64 {
+        let mut st = self.state();
+        let num = st.next;
+        st.next += 1;
+        num
+    }
+
+    /// Builds and stores the pack-list object of `packs`, which come in
+    /// rising order of the key (D-10). Each object takes its own origin
+    /// number. The first number stays in the in-flight set until the
+    /// returned guard is dropped, as for a snapshot object: the caller drops
+    /// it after the commit is in the lease. Gives the name (`None` for no
+    /// pack) and the most entries that the builder held.
+    fn build_list(&self, packs: &mut dyn Iterator<Item = PackName>) -> Result<(Option<SnapName>, InFlight<'_>, usize)> {
+        let flight = InFlight { w: self, num: self.take_num() };
+        let mut first = Some(flight.num);
+        let origin = Box::new(move || crate::snapshot::Origin {
+            writer: self.id,
+            num: first.take().unwrap_or_else(|| self.next_num()),
+        });
+        let mut b = ListBuilder::new(&self.store, origin)?;
+        for p in packs {
+            b.push(p)?;
+        }
+        let peak = b.peak_entries();
+        Ok((b.finish()?, flight, peak))
+    }
+
+    /// A tag whose pack list is `packs` (rising order of the key), made
+    /// through the steps of [`Writer::make_tag`], with no check that the
+    /// packs are there: the seam of the tests of pack lists
+    /// (`conformance::publish_listed`). Gives the commit and the most
+    /// entries that the list builder held.
+    #[cfg(feature = "conformance")]
+    pub(crate) fn publish_list(
+        &self,
+        tag: &str,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        packs: &mut dyn Iterator<Item = PackName>,
+    ) -> Result<(Commit, usize)> {
+        let key = key_of(tag)?;
+        let _one = lock(&self.tag);
+        let (list, _flight, peak) = self.build_list(packs)?;
+        let commit = Commit {
+            mark: self.store.random()?,
+            number: 1,
+            root,
+            kind,
+            note: note.to_vec(),
+            cover: None,
+            snap: None,
+            list,
+        };
+        Ok((self.make_tag(&key, commit, None)?, peak))
+    }
+
     /// Writes the bytes of a sealed pack. The pack is the own one of this
     /// writer only after the backend said Ok.
     fn write_pack(&self, job: &Job) -> Result<()> {
@@ -1610,6 +1677,7 @@ impl Writer {
             return Ok(done);
         }
         let (cut, packs) = self.prepare(&root)?;
+        let (list, _flight, _) = self.build_list(&mut packs.iter().copied())?;
         let commit = Commit {
             mark: self.store.random()?,
             number: 1,
@@ -1617,8 +1685,8 @@ impl Writer {
             kind,
             note: note.to_vec(),
             cover: None,
-            packs,
             snap: None,
+            list,
         };
         self.make_tag(&key, commit, Some(cut))
     }
@@ -1662,8 +1730,8 @@ impl Writer {
             kind,
             note: note.to_vec(),
             cover: None,
-            packs: built.packs,
             snap: Some(built.name),
+            list: None,
         };
         self.make_tag(&key, commit, Some(cut))
     }
@@ -1698,7 +1766,9 @@ impl Writer {
         }
         let commit = Self::adopted(&self.store, from, root, kind, note)?;
         let _held = Adopting { w: self };
-        let (list, packs) = self.hold_packs(&commit.packs)?;
+        // The packs of the source, all in RAM (plan 49-10 removes this).
+        let source = commit_pack_vec(&self.store, from.commit())?;
+        let (list, packs) = self.hold_packs(&source)?;
         let level = self.store.t.zstd_level;
         if !zstd::compression_level_range().contains(&level) {
             return Err(bad("the zstd level is out of range"));
@@ -1732,7 +1802,7 @@ impl Writer {
         if !all {
             return Err(corrupt("the snapshot build named a pack that this writer does not hold"));
         }
-        let commit = Commit { packs: built.packs, snap: Some(built.name), ..commit };
+        let commit = Commit { snap: Some(built.name), list: None, ..commit };
         self.make_tag(&key, commit, None)
     }
 
@@ -1970,11 +2040,16 @@ impl Writer {
         refs: Option<&dyn Refs>,
     ) -> Result<Commit> {
         let (cut, packs) = self.prepare(&root)?;
-        let (packs, snap, _flight) = match refs {
-            None => (packs, None, None),
+        // The list object or the snapshot object of the commit. Its first
+        // origin number stays in flight until the commit is in the lease.
+        let (packs, snap, list, _flight) = match refs {
+            None => {
+                let (list, flight, _) = self.build_list(&mut packs.iter().copied())?;
+                (packs, None, list, flight)
+            }
             Some(refs) => {
                 let (built, flight) = self.build_snapshot(root, kind, refs, &packs, &|ids| self.get_many(ids), None, None)?;
-                (built.packs, Some(built.name), Some(flight))
+                (built.packs, Some(built.name), None, flight)
             }
         };
         let mut held = lock(&self.held);
@@ -1991,7 +2066,8 @@ impl Writer {
                 h.filter(|h| h.root == root && h.kind == kind && h.note == note && h.cover == cover)
             {
                 drop(held);
-                self.published(cut).base = h.packs.iter().copied().collect();
+                let base = commit_pack_vec(&self.store, &h)?;
+                self.published(cut).base = base.into_iter().collect();
                 return Ok(h);
             }
         }
@@ -2007,8 +2083,8 @@ impl Writer {
             kind,
             note: note.to_vec(),
             cover,
-            packs,
             snap,
+            list,
         };
         let mut marks = old.marks.clone();
         marks.push(mark);
@@ -2030,7 +2106,7 @@ impl Writer {
         match self.swap(&mut held) {
             Ok(()) => {
                 drop(held);
-                self.published(cut).base = commit.packs.iter().copied().collect();
+                self.published(cut).base = packs.into_iter().collect();
                 Ok(commit)
             }
             Err(e) => {
@@ -2450,8 +2526,9 @@ mod tests {
         let root = put_tree(&w, &shape(&mut Rng::new(16), 40), &mut || Ok(())).unwrap();
         let source = w.commit(root, 2, b"source").unwrap();
         w.close().unwrap();
+        let source_packs = crate::pack_list::commit_pack_vec(&s, &source).unwrap();
         // The dead collector condemned each pack of the source.
-        let dead = Gc { owner: 77, seq: 1, round: 1, condemned: source.packs.clone(), ..Gc::default() };
+        let dead = Gc { owner: 77, seq: 1, round: 1, condemned: source_packs.clone(), ..Gc::default() };
         set_gc(&s, &dead);
 
         let from = Reader::open_branch(&s, "a", true).unwrap();
@@ -2459,9 +2536,10 @@ mod tests {
         let start = s.clock.now();
         let tag = w.publish_from_with_snapshot("t", &from, root, 2, b"tag", &TestRefs).unwrap();
         assert_eq!(s.clock.now(), start, "the tag did not wait");
-        assert!(!tag.packs.is_empty());
-        for p in &tag.packs {
-            assert!(!source.packs.contains(p), "the tag names the condemned pack {p}");
+        let tag_packs = crate::pack_list::commit_pack_vec(&s, &tag).unwrap();
+        assert!(!tag_packs.is_empty());
+        for p in &tag_packs {
+            assert!(!source_packs.contains(p), "the tag names the condemned pack {p}");
             let table = s.table(*p).unwrap().expect("a pack of the tag is there");
             assert_eq!(table.origin.writer, w.id(), "the pack {p} is a new pack of the writer");
         }
@@ -2470,7 +2548,7 @@ mod tests {
 
         // The round ends: the condemned packs are gone, with no record.
         s.delete_branch("a").unwrap();
-        s.packs.remove(&source.packs).unwrap();
+        s.packs.remove(&source_packs).unwrap();
         let r = Reader::open_tag(&s, "t", false).unwrap();
         assert!(read_all(&r).unwrap() > 0);
     }
@@ -2494,8 +2572,8 @@ mod tests {
         let root = put_tree(&w, &shape(&mut Rng::new(16), 40), &mut || Ok(())).unwrap();
         let source = w.commit(root, 2, b"source").unwrap();
         w.close().unwrap();
-        let moved: Vec<PackName> = source
-            .packs
+        let source_packs = crate::pack_list::commit_pack_vec(&s, &source).unwrap();
+        let moved: Vec<PackName> = source_packs
             .iter()
             .map(|p| move_pack(&s, *p, crate::Origin { writer: WriterId(0x5eed), num: 1 }).unwrap())
             .collect();
@@ -2506,9 +2584,10 @@ mod tests {
         let start = s.clock.now();
         let tag = w.publish_from_with_snapshot("t", &from, root, 2, b"tag", &TestRefs).unwrap();
         assert_eq!(s.clock.now(), start, "the tag did not wait");
-        for p in &tag.packs {
+        let tag_packs = crate::pack_list::commit_pack_vec(&s, &tag).unwrap();
+        for p in &tag_packs {
             assert!(!moved.contains(p), "the tag names the condemned pack {p}");
-            assert!(!source.packs.contains(p), "the tag names the gone pack {p}");
+            assert!(!source_packs.contains(p), "the tag names the gone pack {p}");
             assert_eq!(s.table(*p).unwrap().expect("a pack of the tag is there").origin.writer, w.id());
         }
         w.close().unwrap();

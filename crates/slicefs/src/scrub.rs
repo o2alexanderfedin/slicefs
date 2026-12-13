@@ -836,9 +836,10 @@ impl Use<'_> {
 struct Frame {
     ino: InodeId,
     path: String,
-    /// The last name read (the next read starts after it).
-    after: Option<String>,
-    batch: std::vec::IntoIter<(String, InodeId, u8)>,
+    /// The name bytes of the last entry read (the next read starts after
+    /// it; D-4: a name need not be UTF-8).
+    after: Option<Vec<u8>>,
+    batch: std::vec::IntoIter<(Vec<u8>, InodeId, u8)>,
     /// The last read gave fewer than a full batch of entries.
     done: bool,
 }
@@ -849,13 +850,32 @@ impl Frame {
     }
 }
 
-/// The path of the entry `name` of the directory at `dir`.
-fn child_path(dir: &str, name: &str) -> String {
+/// The path of the entry `name` of the directory at `dir`, with the name
+/// as [`shown_name`] shows it.
+fn child_path(dir: &str, name: &[u8]) -> String {
+    let name = shown_name(name);
     if dir.ends_with('/') {
         format!("{dir}{name}")
     } else {
         format!("{dir}/{name}")
     }
+}
+
+/// A name (bytes, D-4) as report text: a UTF-8 name as it is; in a name
+/// that is not UTF-8, each byte that is not part of a UTF-8 character is
+/// shown as `\xNN` (two lower-case hex digits).
+fn shown_name(name: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Ok(s) = std::str::from_utf8(name) {
+        return s.into();
+    }
+    let mut out = String::with_capacity(name.len() * 2);
+    for chunk in name.utf8_chunks() {
+        out.push_str(chunk.valid());
+        for b in chunk.invalid() {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    out.into()
 }
 
 /// The path pass of one root: a depth-first walk of its directories (one
@@ -915,9 +935,9 @@ fn path_pass(
             continue;
         }
         let batch = findings.caps.dir_batch;
-        let mut got: Vec<(String, InodeId, u8)> = Vec::new();
-        let read = meta.for_each_dir_entry_after(top.ino, top.after.as_deref(), &mut |name, ino, kind| {
-            got.push((name.to_string(), ino, kind));
+        let mut got: Vec<(Vec<u8>, InodeId, u8)> = Vec::new();
+        let read = meta.for_each_dir_entry_after_name(top.ino, top.after.as_deref(), &mut |name, ino, kind| {
+            got.push((name.to_vec(), ino, kind));
             if got.len() >= batch {
                 ControlFlow::Break(())
             } else {
@@ -928,7 +948,7 @@ fn path_pass(
             Ok(()) => {
                 top.done = got.len() < batch;
                 top.after = got.last().map(|e| e.0.clone());
-                got.retain(|e| e.0 != "." && e.0 != "..");
+                got.retain(|e| e.0 != b"." && e.0 != b"..");
                 top.batch = got.into_iter();
             }
             Err(e) => {
@@ -1111,6 +1131,18 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     const S_IFREG: u32 = 0o100_000;
+
+    /// D-4: a UTF-8 name is shown as it is; in a raw name only the bytes
+    /// that are not part of a UTF-8 character are escaped.
+    #[test]
+    fn a_raw_name_is_shown_with_hex_escapes() {
+        assert_eq!(shown_name("café".as_bytes()), "café");
+        assert_eq!(shown_name(b"caf\xe9"), "caf\\xe9");
+        assert_eq!(shown_name(b"\xff\xfe"), "\\xff\\xfe");
+        assert_eq!(shown_name("é".as_bytes().iter().chain(b"\x80").copied().collect::<Vec<u8>>().as_slice()), "é\\x80");
+        assert_eq!(child_path("/", b"a\xff"), "/a\\xff");
+        assert_eq!(child_path("/d", b"b"), "/d/b");
+    }
 
     /// A store with a header and no commit on any branch.
     fn make_empty_store() -> TempDir {
@@ -1780,7 +1812,7 @@ mod tests {
     fn a_ref_label_has_the_name_only_when_the_ref_has_one() {
         use metadata::names::{Props, RefId, RefKind};
         let id = RefId([0xab; 16]);
-        let head = storage_engine::Commit { mark: 0, number: 1, root: chunk_store::ObjectId(ObjectKey::example(1).0), kind: 2, note: Vec::new(), cover: None, packs: Vec::new(), snap: None };
+        let head = storage_engine::Commit { mark: 0, number: 1, root: chunk_store::ObjectId(ObjectKey::example(1).0), kind: 2, note: Vec::new(), cover: None, snap: None, list: None };
         let mut entry = RefInfo { kind: RefKind::Pin, engine_name: format!("pin/{id}"), id, props: Props::new(id, RefKind::Pin, 0), head, damaged: None };
         let label = RootLabel::of_ref(&entry, 6);
         assert_eq!((label.root(), label.text()), ("ref", "ref ababab"));

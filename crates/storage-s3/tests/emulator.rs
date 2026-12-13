@@ -169,11 +169,12 @@ fn pack_layout_on_a_server() {
         }
     }
     assert!(!packs.is_empty() && packs.len() <= 4, "{} pack objects, not a few", packs.len());
-    assert_eq!(packs.len(), tag.packs.len(), "each pack object is a pack of the tag");
+    let tag_packs = storage_engine::pack_list::commit_pack_vec(&s, &tag).unwrap();
+    assert_eq!(packs.len(), tag_packs.len(), "each pack object is a pack of the tag");
     assert_eq!(keys.iter().filter(|k| k.starts_with("snap/")).count(), 1, "one snapshot object");
 
     // No overwrite: a second write of other bytes to a pack key.
-    let first = tag.packs[0];
+    let first = tag_packs[0];
     let mut want = vec![0; first.len as usize];
     assert_eq!(p.read(first, 0, &mut want).unwrap(), want.len());
     let e = p.write(first, &vec![7; first.len as usize]).unwrap_err();
@@ -279,8 +280,9 @@ fn a_parked_writer_loses_nothing() {
     // The rounds deleted dead packs, but not a pack of the hit.
     assert!(parked.iter().map(|r| r.packs).sum::<u64>() > 0, "{parked:?}");
     let commit = Reader::open_tag(&s, "t", false).unwrap().commit().clone();
-    assert!(!commit.packs.is_empty());
-    for name in &commit.packs {
+    let listed = storage_engine::pack_list::commit_pack_vec(&s, &commit).unwrap();
+    assert!(!listed.is_empty());
+    for name in &listed {
         assert!(dead_packs.contains(name) && kept.contains(name), "{name}");
     }
 
