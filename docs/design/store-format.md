@@ -208,16 +208,18 @@ in step 8 of its round (see
   collector can copy its live objects into a new pack and write a `moved/`
   record.
 - Thus the location table of a kept snapshot is always correct. A reader of
-  this snapshot never reads a `moved/` record. This rule has one exception
-  now (#531). `publish_from_with_snapshot` makes a snapshot tag from the
-  packs of a held commit. When that commit is a plain commit (a commit with
-  no snapshot object), the collector does not keep its packs whole, and the
-  writer does not save them. A collector round can doom such a pack
-  between its condemn step and the swap of the tag. Then the new snapshot
-  object names a pack that is gone. The data is not lost: a reader finds it
-  through the `moved/` record, and the collector walks a snapshot commit when a pack of its
-  dictionary is not in its list. Until #531 is fixed, a reader of a
-  snapshot must follow `moved/` records for this case.
+  this snapshot never reads a `moved/` record. This rule is also true for a
+  snapshot tag that `publish_from_with_snapshot` makes from the packs of a
+  held commit (#531, #540). That commit can be a plain commit (a commit with
+  no snapshot object). Thus the collector does not keep its packs whole. The
+  writer holds each pack of the dictionary from before the build to the swap
+  of the tag. It holds such a pack as it holds the pack of a dedup hit (an
+  object that is already in a pack of the store). A pack that a collector
+  round condemned (marked for delete) or doomed (made sure for delete) before
+  the hold is not in the dictionary. The build uses the packs of the `moved/`
+  record of that pack. When the pack has no record, the build copies the
+  objects that it needs from that pack to new packs of the writer. Then the
+  dictionary names the new packs. The build does not wait for the round.
 - A pack never changes, and its key is the hash of its bytes. Thus another
   host can keep a copy of a pack and check it with no other record.
 - A later rule by live ratio (the part of the bytes of a pack that is live)
