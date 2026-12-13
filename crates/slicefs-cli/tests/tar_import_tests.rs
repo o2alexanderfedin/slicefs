@@ -1,0 +1,661 @@
+//! `slicefs import STORE TARFILE|-` (OBJ-07, plan 49-18).
+//!
+//! - D-5 (49-OWNER-DECISIONS): with `--tar-view` the import view keeps every
+//!   byte of the input; `root tar` of the tag gives the input bytes back. The
+//!   file data of the view is the chunks of the files (no second copy).
+//! - Without `--tar-view` the commit object has no view (version 1) and
+//!   `root tar` streams the canonical tar of the imported tree.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chunk_store::file::for_each_entry;
+use chunk_store::ObjectId;
+use metadata::commit::{Commit, View, VIEW_TAR_V1};
+use metadata::store::DictMetadataStore;
+use metadata::store_io::{get_object, to_id, StoreIo};
+use slicefs_cli::tar::tree::{walk_tree, StreamSink};
+use slicefs_cli::tar::view::read_view;
+use slicefs_traits::key::ObjectKey;
+use slicefs_traits::metadata::{InodeId, InodeMeta, MetadataStore};
+use tempfile::TempDir;
+
+const LIMIT: Duration = Duration::from_secs(300);
+
+/// The size of `big.bin`: more than three chunks of the default profile.
+const BIG: usize = 200 << 10;
+
+/// The long name of the source tree: more than the 100 bytes of the ustar
+/// name field, so the system tar writes a pax or a GNU long-name record.
+const LONG: &str = "a-long-name-of-more-than-one-hundred-bytes-so-that-tar-needs-a-long-name-record-for-it-0123456789.txt";
+
+/// `len` pseudo-random bytes from `seed` (xorshift).
+fn bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// Sets the mtime of every file and directory below `dir` (and of `dir`) to
+/// a fixed time, so two copies of a tree are the same tree.
+fn fix_times(dir: &Path) {
+    let when = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let p = entry.unwrap().path();
+        let m = std::fs::symlink_metadata(&p).unwrap();
+        if m.is_dir() {
+            fix_times(&p);
+        }
+        if !m.file_type().is_symlink() {
+            std::fs::File::open(&p).unwrap().set_times(when).unwrap();
+        }
+    }
+    std::fs::File::open(dir).unwrap().set_times(when).unwrap();
+}
+
+/// The source tree in `dir/src`: nested directories, files of several sizes
+/// (empty, small, `big.bin`), a long name, a symlink and two names of one
+/// file (a hard link).
+fn source(dir: &Path) -> PathBuf {
+    let src = dir.join("src");
+    for (i, rel) in ["a/b/c", "a/d", "e"].iter().enumerate() {
+        std::fs::create_dir_all(src.join(rel)).unwrap();
+        std::fs::write(src.join(rel).join(format!("f{i}.txt")), bytes(i as u64, 100 + i * 3_000)).unwrap();
+    }
+    std::fs::write(src.join("empty"), b"").unwrap();
+    std::fs::write(src.join("hello.txt"), b"hello").unwrap();
+    std::fs::write(src.join("a/big.bin"), bytes(99, BIG)).unwrap();
+    std::fs::write(src.join("a").join(LONG), b"long name").unwrap();
+    std::fs::hard_link(src.join("hello.txt"), src.join("e/hello-link")).unwrap();
+    std::os::unix::fs::symlink("../a/big.bin", src.join("e/sym")).unwrap();
+    fix_times(&src);
+    src
+}
+
+/// The regular files of the source tree (paths relative to it).
+fn files() -> Vec<String> {
+    let mut out: Vec<String> = ["a/big.bin", "hello.txt", "e/hello-link", "a/b/c/f0.txt", "a/d/f1.txt", "e/f2.txt", "empty"].iter().map(|s| (*s).to_owned()).collect();
+    out.push(format!("a/{LONG}"));
+    out
+}
+
+/// The system tar of `src` (`tar -cf FILE -C src .`) in `file`; its bytes.
+/// On macOS, `COPYFILE_DISABLE` keeps the AppleDouble files out.
+fn system_tar(src: &Path, file: &Path) -> Vec<u8> {
+    let run = Command::new("tar").env("COPYFILE_DISABLE", "1").arg("-cf").arg(file).arg("-C").arg(src).arg(".").output().unwrap();
+    assert!(run.status.success(), "tar -cf: {}", String::from_utf8_lossy(&run.stderr));
+    std::fs::read(file).unwrap()
+}
+
+/// Runs the `slicefs` binary with `args`, and `stdin` on its input.
+fn slicefs_in(args: &[&OsStr], stdin: Option<&[u8]>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_slicefs"));
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+    let mut child = cmd.spawn().expect("run slicefs");
+    if let Some(data) = stdin {
+        // The input goes from another thread: the child can fill its
+        // output pipes before it reads all of its input.
+        let mut pipe = child.stdin.take().unwrap();
+        let data = data.to_vec();
+        let feed = std::thread::spawn(move || {
+            let _ = pipe.write_all(&data);
+        });
+        let out = child.wait_with_output().unwrap();
+        feed.join().unwrap();
+        return out;
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// Runs the `slicefs` binary with `args`.
+fn slicefs(args: &[&OsStr]) -> Output {
+    slicefs_in(args, None)
+}
+
+/// `slicefs import STORE INPUT` with the further `args`.
+fn import(store: &Path, input: &Path, args: &[&str]) -> Output {
+    let mut all: Vec<&OsStr> = vec![OsStr::new("import"), store.as_os_str(), input.as_os_str()];
+    all.extend(args.iter().map(OsStr::new));
+    slicefs(&all)
+}
+
+/// `import` that must work; its stdout.
+fn import_ok(store: &Path, input: &Path, args: &[&str]) -> String {
+    let out = import(store, input, args);
+    assert!(out.status.success(), "import {}: {}", input.display(), String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// `slicefs root tar STORE REF`; the command must work. Its stdout.
+fn root_tar(store: &Path, sel: &str) -> Vec<u8> {
+    let out = slicefs(&[OsStr::new("root"), OsStr::new("tar"), store.as_os_str(), OsStr::new(sel)]);
+    assert!(out.status.success(), "root tar {sel}: {}", String::from_utf8_lossy(&out.stderr));
+    out.stdout
+}
+
+/// The node store of the head commit of the tag `tag`, its commit object key
+/// and the decoded commit object.
+fn head_of(app: &slicefs::App, store: &Path, tag: &str) -> (StoreIo, ObjectKey, Commit) {
+    let (io, engine) = slicefs_cli::open::store_io_read_tag(app, store, tag, false).expect("the tag opens");
+    let head = metadata::commit::read_head(io.store(), &engine).expect("the head commit reads");
+    let commit = Commit::decode(&get_object(io.store(), &head.commit).unwrap()).expect("the commit object decodes");
+    (io, head.commit, commit)
+}
+
+/// The tree of the tag `tag`, loaded, and its chunk store.
+fn tree_of(app: &slicefs::App, store: &Path, tag: &str) -> (DictMetadataStore, Arc<chunk_store::ChunkStore>, Commit) {
+    let (io, _, commit) = head_of(app, store, tag);
+    let cs = Arc::clone(io.store());
+    let meta = DictMetadataStore::load_from_root(Arc::new(Mutex::new(io)), &commit.tree).expect("the tree loads");
+    (meta, cs, commit)
+}
+
+/// A fresh canonical stream of the tree of `meta`.
+fn stream_of(meta: &DictMetadataStore, cs: &chunk_store::ChunkStore) -> Vec<u8> {
+    let mut sink = StreamSink::new(Vec::new(), cs);
+    walk_tree(meta, cs, &mut sink).expect("the walk works");
+    sink.into_inner().unwrap()
+}
+
+/// The bytes of the view `view`.
+fn view_bytes(cs: &chunk_store::ChunkStore, view: &View) -> Vec<u8> {
+    let mut out = Vec::new();
+    let n = read_view(cs, &view.root, &mut out).expect("the view reads");
+    assert_eq!(n, out.len() as u64);
+    out
+}
+
+/// The level-0 entries (chunk ID, length) of the content `key`, in order.
+fn entries(cs: &chunk_store::ChunkStore, key: ObjectId) -> Vec<(ObjectId, u64)> {
+    let mut out = Vec::new();
+    for_each_entry(cs, key, |id, len| out.push((id, len))).expect("the manifest reads");
+    out
+}
+
+/// The inode at the path `path` of the tree (`""`: the root), or `None`.
+fn ino_at(meta: &DictMetadataStore, path: &str) -> Option<InodeId> {
+    let mut ino: InodeId = 1;
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        ino = meta.lookup_name(ino, part.as_bytes()).ok()?;
+    }
+    Some(ino)
+}
+
+/// The inode at the path `path`; the path must be there.
+fn meta_at(meta: &DictMetadataStore, path: &str) -> InodeMeta {
+    let ino = ino_at(meta, path).unwrap_or_else(|| panic!("{path} is in the tree"));
+    meta.get_inode(ino).unwrap()
+}
+
+/// The bytes of the content of the inode at `path` (a file or a symlink).
+fn content_at(meta: &DictMetadataStore, cs: &chunk_store::ChunkStore, path: &str) -> Vec<u8> {
+    let ino = ino_at(meta, path).unwrap_or_else(|| panic!("{path} is in the tree"));
+    let key = meta.get_manifest(ino).unwrap()[0];
+    slicefs_cli::content::get_all(cs, &key).expect("the content reads")
+}
+
+/// D-5: the system tar of a tree (a long name, a symlink, a hard link)
+/// imports with `--tar-view` into a new store. Each file of the tag reads
+/// back with the bytes of the source; `root tar` of the tag gives the input
+/// bytes (so the same SHA-256); the file data of the view is the chunks of
+/// the files.
+#[test]
+fn the_import_view_keeps_every_byte() {
+    let _dog = common::watchdog("the_import_view_keeps_every_byte", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let input = system_tar(&src, &dir.path().join("in.tar"));
+    let store = dir.path().join("store");
+
+    let line = import_ok(&store, &dir.path().join("in.tar"), &["--tar-view", "--name", "t"]);
+    assert!(line.trim_end().ends_with(" t"), "import prints the tag ID and its name: {line:?}");
+
+    let (meta, cs, commit) = tree_of(&app, &store, "t");
+    for rel in files() {
+        assert!(content_at(&meta, &cs, &rel) == std::fs::read(src.join(&rel)).unwrap(), "{rel} reads back with the bytes of the source");
+    }
+    assert_eq!(content_at(&meta, &cs, "e/sym"), b"../a/big.bin", "the symlink keeps its target");
+    assert_eq!(meta_at(&meta, "e/sym").mode & 0o170_000, 0o120_000, "e/sym is a symlink");
+    assert_eq!(ino_at(&meta, "hello.txt"), ino_at(&meta, "e/hello-link"), "the hard link names the same inode");
+    assert_eq!(meta_at(&meta, "hello.txt").nlinks, 2, "the file has two names");
+
+    let view = commit.view.expect("the commit links a view");
+    assert_eq!(view.kind, VIEW_TAR_V1);
+    let stored = view_bytes(&cs, &view);
+    assert!(stored == input, "the view ({} bytes) is the input ({} bytes)", stored.len(), input.len());
+    assert!(root_tar(&store, "t") == input, "root tar gives the input bytes");
+
+    // The view names every chunk of big.bin by its ID: no second copy.
+    let in_view: BTreeSet<(ObjectId, u64)> = entries(&cs, to_id(&view.root)).into_iter().collect();
+    let big = meta.get_manifest(ino_at(&meta, "a/big.bin").unwrap()).unwrap()[0];
+    let of_big = entries(&cs, to_id(&big));
+    assert!(of_big.len() >= 3, "big.bin has {} chunks", of_big.len());
+    for e in &of_big {
+        assert!(in_view.contains(e), "the chunk {:?} of big.bin is in the view by ID", e.0);
+    }
+}
+
+/// Without `--tar-view` the commit object has no view and stays version 1;
+/// `root tar` streams the canonical tar of the imported tree.
+#[test]
+fn an_import_without_tar_view_streams_the_canonical_tar() {
+    let _dog = common::watchdog("an_import_without_tar_view_streams_the_canonical_tar", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let file = dir.path().join("in.tar");
+    system_tar(&src, &file);
+    let store = dir.path().join("store");
+
+    import_ok(&store, &file, &["--name", "plain"]);
+    let (io, key, commit) = head_of(&app, &store, "plain");
+    assert!(commit.view.is_none(), "no view");
+    assert_eq!(get_object(io.store(), &key).unwrap()[18], 1, "the commit object is version 1");
+    let (meta, cs, _) = tree_of(&app, &store, "plain");
+    for rel in files() {
+        assert!(content_at(&meta, &cs, &rel) == std::fs::read(src.join(&rel)).unwrap(), "{rel} reads back");
+    }
+    assert!(root_tar(&store, "plain") == stream_of(&meta, &cs), "root tar is the canonical stream of the tree");
+}
+
+// ── The D-5 tree rules ───────────────────────────────────────────────────────
+
+use slicefs_cli::tar::canon::{EntryKind, TarEntry, TarWriter};
+
+/// One member of a test archive: the entry and the data of a file.
+struct Member {
+    entry: TarEntry,
+    data: Vec<u8>,
+}
+
+/// A file member `path` with `data`, mode `mode` and mtime `mtime`.
+fn file(path: &str, data: &[u8], mode: u32, mtime: i64) -> Member {
+    let entry = TarEntry { path: path.into(), kind: EntryKind::File { size: data.len() as u64 }, mode, uid: 0, gid: 0, mtime };
+    Member { entry, data: data.to_vec() }
+}
+
+/// A member of the kind `kind` at `path` with no data.
+fn other(path: &str, kind: EntryKind, mode: u32, mtime: i64) -> Member {
+    Member { entry: TarEntry { path: path.into(), kind, mode, uid: 0, gid: 0, mtime }, data: Vec::new() }
+}
+
+/// A directory member.
+fn dir_member(path: &str, mode: u32, mtime: i64) -> Member {
+    other(path, EntryKind::Dir, mode, mtime)
+}
+
+/// The tar of `members` (the canonical writer of plan 49-02).
+fn archive(members: &[Member]) -> Vec<u8> {
+    let mut w = TarWriter::new(Vec::new());
+    for m in members {
+        let mut data: &[u8] = &m.data;
+        let src: Option<&mut dyn std::io::Read> = matches!(m.entry.kind, EntryKind::File { size } if size > 0).then_some(&mut data);
+        w.entry(&m.entry, src).expect("the test archive writes");
+    }
+    w.finish().unwrap()
+}
+
+/// Writes `bytes` to the file `name` in `dir`; its path.
+fn put_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+/// The type bits of a mode.
+const S_IFMT: u32 = 0o170_000;
+const S_IFDIR: u32 = 0o040_000;
+const S_IFREG: u32 = 0o100_000;
+
+/// D-5: the last member of a path wins: file over file, file over a
+/// directory (its subtree goes, a hard link into it keeps its inode), a
+/// directory over a file. A directory member over a directory sets its mode
+/// and mtime and keeps its entries; the mtime of a directory member stays
+/// when later members add names to it. The view still keeps every byte.
+#[test]
+fn the_last_member_wins() {
+    let _dog = common::watchdog("the_last_member_wins", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let input = archive(&[
+        file("a", b"one", 0o644, 10),
+        file("a", b"two", 0o600, 20),
+        file("d/x", b"x", 0o644, 1),
+        file("d", b"file-d", 0o644, 2),
+        file("f", b"f", 0o644, 3),
+        dir_member("f/", 0o750, 30),
+        file("g/y", b"y", 0o644, 4),
+        dir_member("g", 0o711, 12_345),
+        dir_member("h", 0o755, 777),
+        file("h/z", b"z", 0o644, 5),
+        file("h/w", b"w", 0o644, 6),
+        file("k/n", b"n", 0o644, 7),
+        other("m", EntryKind::HardLink { target: b"k/n".to_vec() }, 0o644, 7),
+        file("k", b"kfile", 0o644, 8),
+    ]);
+    let tar = put_file(dir.path(), "wins.tar", &input);
+    let store = dir.path().join("store");
+    import_ok(&store, &tar, &["--tar-view", "--name", "w"]);
+
+    let (meta, cs, _) = tree_of(&app, &store, "w");
+    let a = meta_at(&meta, "a");
+    assert_eq!((content_at(&meta, &cs, "a"), a.mode, a.mtime_sec), (b"two".to_vec(), S_IFREG | 0o600, 20), "a: the second file wins");
+    assert_eq!(content_at(&meta, &cs, "d"), b"file-d", "d: the file wins over the directory");
+    assert!(ino_at(&meta, "d/x").is_none(), "d/x went with the directory");
+    let f = meta_at(&meta, "f");
+    assert_eq!((f.mode, f.mtime_sec), (S_IFDIR | 0o750, 30), "f: the directory wins over the file");
+    let g = meta_at(&meta, "g");
+    assert_eq!((g.mode, g.mtime_sec, g.uid, g.gid), (S_IFDIR | 0o711, 12_345, 0, 0), "g: the member sets the implied directory");
+    assert_eq!(content_at(&meta, &cs, "g/y"), b"y", "g keeps its entries");
+    assert_eq!(meta_at(&meta, "h").mtime_sec, 777, "h keeps the mtime of its member after later names");
+    assert_eq!(content_at(&meta, &cs, "k"), b"kfile", "k: the file wins over the directory");
+    let m = meta_at(&meta, "m");
+    assert_eq!((content_at(&meta, &cs, "m"), m.nlinks), (b"n".to_vec(), 1), "m keeps the inode of k/n with one link");
+    assert!(root_tar(&store, "w") == input, "the view keeps every byte");
+}
+
+/// D-5: the parents that no member names (and the root) get mode 0755, uid
+/// 0, gid 0 and mtime 0.
+#[test]
+fn implied_parents_get_fixed_metadata() {
+    let _dog = common::watchdog("implied_parents_get_fixed_metadata", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let mut r = file("p/q/r", b"r", 0o640, 99);
+    (r.entry.uid, r.entry.gid) = (5, 6);
+    let tar = put_file(dir.path(), "implied.tar", &archive(&[r]));
+    let store = dir.path().join("store");
+    import_ok(&store, &tar, &["--name", "i"]);
+
+    let (meta, _, _) = tree_of(&app, &store, "i");
+    for path in ["", "p", "p/q"] {
+        let m = meta_at(&meta, path);
+        assert_eq!((m.mode, m.uid, m.gid, m.mtime_sec, m.mtime_nsec), (S_IFDIR | 0o755, 0, 0, 0, 0), "{path:?} has the fixed metadata");
+    }
+    let r = meta_at(&meta, "p/q/r");
+    assert_eq!((r.mode, r.uid, r.gid, r.mtime_sec), (S_IFREG | 0o640, 5, 6, 99), "the member keeps its own metadata");
+}
+
+/// A parent that is not a directory (a file, a symlink) is replaced by an
+/// implied directory: the later member wins, and no symlink is followed.
+#[test]
+fn a_parent_that_is_no_directory_is_replaced() {
+    let _dog = common::watchdog("a_parent_that_is_no_directory_is_replaced", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let tar = put_file(
+        dir.path(),
+        "parents.tar",
+        &archive(&[
+            file("s", b"s", 0o644, 1),
+            file("s/t", b"t", 0o644, 2),
+            dir_member("real", 0o755, 3),
+            other("ln", EntryKind::Symlink { target: b"real".to_vec() }, 0o777, 4),
+            file("ln/u", b"u", 0o644, 5),
+        ]),
+    );
+    let store = dir.path().join("store");
+    import_ok(&store, &tar, &["--name", "p"]);
+
+    let (meta, cs, _) = tree_of(&app, &store, "p");
+    assert_eq!(meta_at(&meta, "s").mode, S_IFDIR | 0o755, "s is now an implied directory");
+    assert_eq!(content_at(&meta, &cs, "s/t"), b"t");
+    assert_eq!(meta_at(&meta, "ln").mode & S_IFMT, S_IFDIR, "ln is now a directory: the symlink was not followed");
+    assert_eq!(content_at(&meta, &cs, "ln/u"), b"u");
+    assert!(ino_at(&meta, "real/u").is_none(), "nothing went into the symlink target");
+}
+
+/// The tags of the store that are not names of the system (`root list`).
+fn tags(store: &Path) -> String {
+    let out = slicefs(&[OsStr::new("root"), OsStr::new("list"), store.as_os_str()]);
+    assert!(out.status.success(), "root list: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().lines().filter(|l| !l.contains("sys/")).collect::<Vec<_>>().join("\n")
+}
+
+/// Sets the path field of the first header block at `at` to `path` (at most
+/// 100 bytes) and writes its checksum again.
+fn patch_path(tar: &mut [u8], at: usize, path: &[u8]) {
+    let block = &mut tar[at..at + 512];
+    block[..100].fill(0);
+    block[..path.len()].copy_from_slice(path);
+    block[148..156].fill(b' ');
+    let sum: u32 = block.iter().map(|&b| u32::from(b)).sum();
+    block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+}
+
+/// D-5: an absolute path, a `..` part and a hard link to a path that is not
+/// in the tree each fail the import; the text names the byte offset of the
+/// member and its path; the store has no new tag.
+#[test]
+fn unsafe_members_fail_the_import() {
+    let _dog = common::watchdog("unsafe_members_fail_the_import", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let good = put_file(dir.path(), "good.tar", &archive(&[file("ok.txt", b"ok", 0o644, 1)]));
+    import_ok(&store, &good, &["--name", "base"]);
+    let before = tags(&store);
+    assert!(before.contains("base"), "the store has the tag base: {before}");
+
+    // Each bad member comes after one good member: its header is at 1024.
+    let mut absolute = archive(&[file("ok.txt", b"ok", 0o644, 1), file("Xetc/x", b"x", 0o644, 1)]);
+    patch_path(&mut absolute, 1024, b"/etc/x");
+    let dotdot = archive(&[file("ok.txt", b"ok", 0o644, 1), file("a/../b", b"b", 0o644, 1)]);
+    let missing = archive(&[file("ok.txt", b"ok", 0o644, 1), other("l", EntryKind::HardLink { target: b"missing".to_vec() }, 0o644, 1)]);
+    for (name, bytes, path, why) in [("absolute", absolute, "/etc/x", "absolute"), ("dotdot", dotdot, "a/../b", "'..'"), ("missing", missing, "(l)", "missing")] {
+        let tar = put_file(dir.path(), &format!("{name}.tar"), &bytes);
+        for view in [false, true] {
+            let mut args = vec!["--name", name];
+            if view {
+                args.push("--tar-view");
+            }
+            let out = import(&store, &tar, &args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{name}: the import fails: {err}");
+            assert!(err.contains("byte 1024"), "{name}: the text names the offset: {err}");
+            assert!(err.contains(path), "{name}: the text names the path: {err}");
+            assert!(err.contains(why), "{name}: the text names the cause: {err}");
+            assert!(out.stdout.is_empty(), "{name}: no tag line");
+            assert_eq!(tags(&store), before, "{name}: the store has no new tag");
+        }
+    }
+}
+
+/// The fixture archive `name` of the scanner tests (plan 49-12).
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../slicefs/tests/fixtures/tar-import").join(name)
+}
+
+/// D-5: the bytes after the end blocks (trailer.tar: 1,000 bytes that are
+/// not zero) stay in the view; so do the pax global records, the GNU long
+/// records and the ustar prefix of the other fixtures. A uid past 32 bits
+/// (base256.tar) fails the import.
+#[test]
+fn the_trailer_is_kept() {
+    let _dog = common::watchdog("the_trailer_is_kept", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    for (i, name) in ["trailer.tar", "gnu-long.tar", "pax-global.tar", "ustar-prefix.tar"].into_iter().enumerate() {
+        let input = std::fs::read(fixture(name)).unwrap();
+        let tag = format!("t{i}");
+        import_ok(&store, &fixture(name), &["--tar-view", "--name", &tag]);
+        assert!(root_tar(&store, &tag) == input, "{name}: root tar gives the input bytes");
+    }
+    let out = import(&store, &fixture("base256.tar"), &["--name", "big"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "a uid past 32 bits fails: {err}");
+    assert!(err.contains("uid") && err.contains("byte 0"), "the text names the uid and the offset: {err}");
+}
+
+// ── stdin, names and the canonical fixed point ───────────────────────────────
+
+/// `slicefs import STORE -` with the tar on stdin gives the same tree and the
+/// same view as the file form.
+#[test]
+fn import_reads_stdin() {
+    let _dog = common::watchdog("import_reads_stdin", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let file = dir.path().join("in.tar");
+    let input = system_tar(&src, &file);
+    let store = dir.path().join("store");
+    import_ok(&store, &file, &["--tar-view", "--name", "from-file"]);
+    let args = [OsStr::new("import"), store.as_os_str(), OsStr::new("-"), OsStr::new("--tar-view"), OsStr::new("--name"), OsStr::new("from-stdin")];
+    let out = slicefs_in(&args, Some(&input));
+    assert!(out.status.success(), "import -: {}", String::from_utf8_lossy(&out.stderr));
+
+    let (_, _, a) = head_of(&app, &store, "from-file");
+    let (_, _, b) = head_of(&app, &store, "from-stdin");
+    assert_eq!(a.tree, b.tree, "the same tree");
+    assert_eq!(a.view.map(|v| v.root), b.view.map(|v| v.root), "the same view");
+    assert!(root_tar(&store, "from-stdin") == input, "root tar gives the input bytes");
+}
+
+/// D-6: `--name rel` twice with the same tar is a success the second time
+/// and prints the tag that is there; another tar with that name fails with
+/// the NameTaken text. With `--tar-view`, a tag of the same tree must also
+/// have the same view: no view, or another view (other bytes of the same
+/// tree), is refused.
+#[test]
+fn import_name_follows_d6() {
+    let _dog = common::watchdog("import_name_follows_d6", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let one = dir.path().join("one.tar");
+    let input = system_tar(&src, &one);
+    let other = put_file(dir.path(), "other.tar", &archive(&[file("x", b"x", 0o644, 1)]));
+    let store = dir.path().join("store");
+
+    let first = import_ok(&store, &one, &["--name", "rel"]);
+    let out = import(&store, &one, &["--name", "rel"]);
+    assert!(out.status.success(), "the same tree again: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), first, "it prints the tag that is there");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("exists with the same tree"), "it says so");
+    let out = import(&store, &other, &["--name", "rel"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "another tree fails: {err}");
+    assert!(err.contains("the name rel is taken"), "the NameTaken text: {err}");
+
+    // rel has no view: a --tar-view import of rel is refused.
+    let out = import(&store, &one, &["--tar-view", "--name", "rel"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "rel has no view: {err}");
+    assert!(err.contains("exists with the same tree but has no tar view; use another name"), "the cause: {err}");
+
+    // rv has the view of one.tar: the same bytes again are a success; the
+    // same tree with other bytes (a longer trailer) is refused.
+    import_ok(&store, &one, &["--tar-view", "--name", "rv"]);
+    import_ok(&store, &one, &["--tar-view", "--name", "rv"]);
+    let mut longer = input.clone();
+    longer.extend_from_slice(&[0u8; 512]);
+    let longer = put_file(dir.path(), "longer.tar", &longer);
+    let out = import(&store, &longer, &["--tar-view", "--name", "rv"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "another view of the same tree: {err}");
+    assert!(err.contains("exists with the same tree but has another tar view; use another name"), "the cause: {err}");
+    assert!(root_tar(&store, "rv") == input, "rv did not change");
+    import_ok(&store, &longer, &["--name", "rv"]);
+}
+
+/// The canonical tar is a fixed point: `root tar` of a seeded tree, imported
+/// with `--tar-view`, gives a view equal to the input, and the canonical walk
+/// of the imported tree gives the same bytes again.
+#[test]
+fn a_canonical_tar_is_a_fixed_point() {
+    let _dog = common::watchdog("a_canonical_tar_is_a_fixed_point", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let seeded = dir.path().join("seeded");
+    let out = slicefs(&[OsStr::new("seed"), seeded.as_os_str(), src.as_os_str(), OsStr::new("--name"), OsStr::new("s")]);
+    assert!(out.status.success(), "seed: {}", String::from_utf8_lossy(&out.stderr));
+    let canonical = root_tar(&seeded, "s");
+    let file = put_file(dir.path(), "canonical.tar", &canonical);
+
+    let store = dir.path().join("store");
+    import_ok(&store, &file, &["--tar-view", "--name", "i"]);
+    let (meta, cs, commit) = tree_of(&app, &store, "i");
+    assert!(view_bytes(&cs, &commit.view.expect("a view")) == canonical, "the view is the input");
+    assert!(stream_of(&meta, &cs) == canonical, "the canonical walk of the imported tree gives the same bytes");
+}
+
+// ── The counts of --dedup-from ───────────────────────────────────────────────
+
+/// The numbers of the `dedup-from:` line of `stderr`: found, reads, unread.
+fn base_counts_line(stderr: &str) -> Option<(u64, u64, u64)> {
+    let line = stderr.lines().find(|l| l.starts_with("dedup-from: "))?;
+    let nums: Vec<u64> = line.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
+    assert_eq!(nums.len(), 3, "three counts in {line:?}");
+    Some((nums[0], nums[1], nums[2]))
+}
+
+/// With `--dedup-from`, `seed` and `import` print the counts of the base
+/// lookup (plan 49-16, `ChunkStore::base_counts`) as one line on stderr;
+/// stdout keeps the tag line only. With no `--dedup-from`, no such line.
+#[test]
+fn dedup_from_prints_the_base_counts() {
+    let _dog = common::watchdog("dedup_from_prints_the_base_counts", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let file = dir.path().join("in.tar");
+    system_tar(&src, &file);
+    let store = dir.path().join("store");
+
+    let plain = import(&store, &file, &["--name", "a"]);
+    assert!(plain.status.success(), "import a: {}", String::from_utf8_lossy(&plain.stderr));
+    assert_eq!(base_counts_line(&String::from_utf8_lossy(&plain.stderr)), None, "no --dedup-from: no counts");
+
+    let imported = import(&store, &file, &["--name", "b", "--dedup-from", "a"]);
+    let seeded = slicefs(&[OsStr::new("seed"), store.as_os_str(), src.as_os_str(), OsStr::new("--name"), OsStr::new("c"), OsStr::new("--dedup-from"), OsStr::new("a")]);
+    for (what, out, tag) in [("import", imported, "b"), ("seed", seeded, "c")] {
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{what}: {err}");
+        let (_, reads, unread) = base_counts_line(&err).unwrap_or_else(|| panic!("{what}: the counts line is on stderr: {err}"));
+        assert!(reads >= 1, "{what}: the base was read ({reads} reads)");
+        assert_eq!(unread, 0, "{what}: the base is there");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(stdout.lines().count(), 1, "{what}: stdout is the tag line: {stdout:?}");
+        assert!(stdout.trim_end().ends_with(&format!(" {tag}")), "{what}: the tag line: {stdout:?}");
+    }
+}
+
+/// A directory keeps the mtime of its member: the member comes first, then
+/// 300 files, an implied subdirectory with a file, a file over a file, and a
+/// file over that subdirectory (its subtree goes) are added under it. No
+/// later name changes the mtime (the import sets it when the member comes).
+#[test]
+fn a_directory_keeps_the_mtime_of_its_member() {
+    let _dog = common::watchdog("a_directory_keeps_the_mtime_of_its_member", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let mut members = vec![dir_member("big", 0o750, 4_242)];
+    members.extend((0..300).map(|i| file(&format!("big/f{i}"), format!("{i}").as_bytes(), 0o644, 1_000 + i)));
+    members.push(file("big/sub/x", b"x", 0o644, 9));
+    members.push(file("big/f0", b"again", 0o644, 10));
+    members.push(file("big/sub", b"file-sub", 0o644, 11));
+    let tar = put_file(dir.path(), "mtime.tar", &archive(&members));
+    let store = dir.path().join("store");
+    import_ok(&store, &tar, &["--name", "m"]);
+
+    let (meta, cs, _) = tree_of(&app, &store, "m");
+    let big = meta_at(&meta, "big");
+    assert_eq!((big.mode, big.mtime_sec, big.mtime_nsec), (S_IFDIR | 0o750, 4_242, 0), "big keeps the mtime of its member");
+    assert_eq!(content_at(&meta, &cs, "big/f299"), b"299", "the names are there");
+    assert_eq!(content_at(&meta, &cs, "big/f0"), b"again");
+    assert_eq!(content_at(&meta, &cs, "big/sub"), b"file-sub");
+}

@@ -65,6 +65,7 @@ pub mod fuset_backend;
 #[doc(hidden)]
 pub mod handlers;
 pub mod header;
+pub mod import;
 pub mod lease;
 pub mod locks;
 pub mod open;
