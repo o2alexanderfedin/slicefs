@@ -145,6 +145,7 @@ crates/storage-s3/src/lib[.]rs@*@/dev/urandom@not-storage@a read of /dev/urandom
 crates/storage-s3/src/lib[.]rs@http_client@std::fs::read[(]path[)]@not-storage@the CA file of the user
 crates/storage-s3/src/lib[.]rs@-@use std::fs::File;@not-storage@the import for the /dev/urandom read
 crates/slicefs/src/unmount[.]rs@*@canonicalize[(]mountpoint[)]@not-storage@the path of a mount point
+crates/slicefs/src/unmount[.]rs@table_points|in_mount_table@*@not-storage@the parent of a mount point and the mount table of the kernel
 crates/slicefs/src/fuset_watch[.]rs@*@*@not-storage@the mount table and the path of a mount point
 crates/slicefs/src/mount[.]rs@run_mount@mountpoint@not-storage@the mount point dir
 crates/slicefs/src/fuset_backend[.]rs@*@*@not-storage@the lookup of the FUSE-T library
