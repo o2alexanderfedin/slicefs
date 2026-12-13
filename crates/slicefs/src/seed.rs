@@ -19,6 +19,10 @@
 //!   text of its ID. A name that a tag of the same tree has already is a
 //!   success (D-6 of Phase 49).
 //!
+//! With `--tar-view`, the seed also stores the canonical tar of the stored
+//! tree as a view (`crate::tar::view`, D-1 of Phase 49) before the commit,
+//! and the commit object links it.
+//!
 //! Both writers renew their lease from a [`RenewThread`] (R-2), so a seed
 //! that runs longer than the lease (`Tuning::expire`) keeps its packs against
 //! a collector.
