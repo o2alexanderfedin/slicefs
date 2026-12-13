@@ -363,7 +363,8 @@ pub enum Cmd {
         /// A ref (a tag, or a branch whose head a seed made) whose snapshot
         /// object the seed reads to find objects of the store again (dedup).
         /// Repeat it for more refs, newest first. Default: none. A ref with no
-        /// snapshot object is refused before anything is written.
+        /// snapshot object is refused before anything is written. The seed
+        /// prints the counts of the lookups in these snapshots on stderr.
         #[arg(long = "dedup-from", value_name = "REF", allow_hyphen_values = true)]
         dedup_from: Vec<String>,
         /// The files whose content the seed chunks and stores at the same
@@ -406,7 +407,10 @@ pub enum Cmd {
         tar_view: bool,
         /// A ref (a tag, or a branch whose head a seed made) whose snapshot
         /// object the import reads to find objects of the store again
-        /// (dedup). Repeat it for more refs, newest first. Default: none.
+        /// (dedup). Repeat it for more refs, newest first. Default: none. A ref
+        /// with no snapshot object is refused before anything is written. The
+        /// import prints the counts of the lookups in these snapshots on
+        /// stderr.
         #[arg(long = "dedup-from", value_name = "REF", allow_hyphen_values = true)]
         dedup_from: Vec<String>,
     },

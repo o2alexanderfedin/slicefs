@@ -423,7 +423,12 @@ pub(crate) fn new_root<T>(
         let made = metadata::commit::Commit::decode(&cs.read(&ObjectId(commit.0))?)?;
         Ok((publish_root(&refs, &cs, &engine_name, commit, &made.tree, &note)?, made.view, out))
     });
+    // The counts of the base lookup (D-9), read before the writer closes.
+    let counts = cs.base_counts();
     let (existing, view, out) = finish(&cs, renew, &target, made)?;
+    if let Some(line) = base_counts_line(snaps, counts) {
+        eprintln!("{line}");
+    }
     match existing {
         // A tag never changes: a tag of the same tree with no view, or with
         // another view (an import of other tar bytes of the same tree),
@@ -448,6 +453,14 @@ pub(crate) fn new_root<T>(
         None => println!("{}", tag_line(&props.id, props.name.as_deref())),
     }
     Ok(out)
+}
+
+/// The note line of the base lookup of `--dedup-from` (D-9, plan 49-16):
+/// the objects that the base snapshots gave, the reads of them, and the
+/// bases that were gone or damaged. `None` with no base.
+fn base_counts_line(snaps: &[storage::SnapName], counts: Option<storage_engine::dedup::BaseCounts>) -> Option<String> {
+    let c = counts.filter(|_| !snaps.is_empty())?;
+    Some(format!("dedup-from: {} objects found in the base snapshots ({} reads, {} bases not read)", c.found, c.reads, c.unread))
 }
 
 /// The view of the commit of the tag `info`, or `None`. A short read of the
