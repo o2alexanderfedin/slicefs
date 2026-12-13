@@ -114,6 +114,7 @@ crates/object-core/src/extsort[.]rs@*@*@host-local@the run files of the external
 crates/slicefs/src/spill_map[.]rs@*@*@host-local@the run files of a spill map, host scratch
 crates/slicefs/src/tar/tree[.]rs@-|flush|read@*@host-local@the path log of the hard links of a tar walk, host scratch
 crates/slicefs/src/seed[.]rs@store_view@*@host-local@the scratch folder of the tar walk of a seed view (removed at the end), host scratch
+crates/slicefs/src/roots[.]rs@tar_of_commit@tempfile::Builder::new[(][)][.]prefix[(]@host-local@the scratch folder of the tar walk of root tar (removed at the end), host scratch
 crates/storage-engine/src/snapshot[.]rs@*@*@host-local@the spool file and scratch files of a snapshot object build, host scratch
 crates/storage-engine/src/snap_make[.]rs@make_keeping@*@host-local@the spool file of the snapshot object of a commit, host scratch, read back and sent to the backend
 crates/storage-engine/src/pack_list[.]rs@*@*@host-local@the index entries of a pack-list build, host scratch, read back into the index object
@@ -134,6 +135,7 @@ crates/slicefs/src/seed[.]rs@-@source_meta: &'a std::fs::Metadata@not-storage@th
 crates/slicefs/src/seed[.]rs@run|list|entry|link_key|store_file|file_inode_meta|dir_inode_meta|dir_mtime|set_dir_mtime|special_inode_meta@*@not-storage@the source tree of a seed (user files)
 crates/storage-engine/src/build[.]rs@*@*@not-storage@import from and export to a user directory
 crates/slicefs-cli/src/config_file[.]rs@*@*@not-storage@the config file of the user
+crates/slicefs/src/roots[.]rs@tar@File::create[(]path[)]|remove_file[(]path[)]@not-storage@the output file of root tar (a user file)
 crates/storage-cli/src/main[.]rs@*@*@not-storage@the user files of the storage CLI
 crates/slicefs/src/content[.]rs@*@/dev/urandom@not-storage@a read of /dev/urandom
 crates/storage-s3/src/lib[.]rs@*@/dev/urandom@not-storage@a read of /dev/urandom
