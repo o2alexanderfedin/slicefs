@@ -201,3 +201,149 @@ fn a_mount_reads_raw_names() {
 
     unmount(started);
 }
+
+/// The raw-named directory of `big_raw_dir`.
+const BIG_DIR: &[u8] = b"big\xff";
+
+/// The name bytes of file `i` of `big_raw_dir` (not UTF-8).
+fn big_name(i: usize) -> Vec<u8> {
+    let mut name = format!("n{i:05}").into_bytes();
+    name.push(0xe9);
+    name
+}
+
+/// The content of file `i` of `big_raw_dir` (no two are the same).
+fn big_content(i: usize) -> Vec<u8> {
+    format!("content of file {i}").into_bytes()
+}
+
+/// Give the branch of this host the directory `big\xff` with `n` files,
+/// each with a raw name and its own content (made under a UTF-8 name, then
+/// moved to the raw name through the byte API).
+fn big_raw_dir(store: &Path, n: usize) {
+    let started = start(&common::app(None), store, &StartArgs::default(), None).unwrap();
+    let fs = &started.fs;
+    let meta = fs.meta();
+    let dir_meta = InodeMeta {
+        ino: 0,
+        mode: 0o040_755,
+        uid: 501,
+        gid: 20,
+        nlinks: 2,
+        size: 0,
+        mtime_sec: 1,
+        mtime_nsec: 0,
+        ctime_sec: 1,
+        ctime_nsec: 0,
+        rdev: 0,
+        atime_sec: 0,
+        atime_nsec: 0,
+    };
+    let dir = meta.create_directory_name(1, BIG_DIR, &dir_meta).unwrap();
+    for i in 0..n {
+        let ino = write_file(fs, dir, "tmp", &big_content(i));
+        meta.link_name(dir, &big_name(i), ino).unwrap();
+        meta.unlink_name(dir, b"tmp").unwrap();
+    }
+    unmount(started);
+}
+
+/// `slicefs scrub <store>`.
+fn scrub(store: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_slicefs")).arg("scrub").arg(store).output().expect("run slicefs scrub")
+}
+
+/// Plan 49-15 task 2: `slicefs scrub` of a store with raw names is clean,
+/// and `slicefs stats` counts every file, also the 5,000 files of one
+/// raw-named directory with raw names (read in batches, resumed after the
+/// name bytes of the last entry of a batch).
+#[test]
+fn scrub_and_stats_count_raw_names() {
+    const N: usize = 5_000;
+    let (_dir, store) = seeded();
+    raw_tag(&store);
+    big_raw_dir(&store, N);
+
+    let out = scrub(&store);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "clean store: {text}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.lines().any(|l| l == "Status           : clean"), "{text}");
+
+    let stats = slicefs_cli::stats::store_stats(&common::app(None), &store).unwrap_or_else(|e| panic!("stats: {e}"));
+    let files = 3 + N; // a.txt, the raw file, in.txt in the raw directory, and the big directory
+    let bytes = 5 + FILE_BYTES.len() + INNER_BYTES.len() + (0..N).map(|i| big_content(i).len()).sum::<usize>();
+    assert_eq!(stats.refcount_distribution.unique, files, "every file has its own content");
+    assert_eq!(stats.refcount_distribution.shared_2x + stats.refcount_distribution.shared_3plus, 0);
+    assert_eq!(stats.unique_content_bytes, bytes as u64);
+}
+
+/// Flip one byte of the largest chunk of `bytes` in its pack file. Returns
+/// the chunk ID.
+fn damage_largest_chunk(store: &Path, bytes: &[u8]) -> chunk_store::ObjectId {
+    use chunk_store::ObjectHasher;
+    let r = chunk_store::chunk_ranges(bytes).into_iter().max_by_key(|r| r.len()).unwrap();
+    assert!(r.len() >= 4096, "{r:?}");
+    let id = chunk_store::Blake3_256.id(&bytes[r]);
+    common::damage_object(store, &id);
+    id
+}
+
+/// `n` bytes from `seed` (no two chunks of one file are the same).
+fn data(seed: u64, n: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// Plan 49-15 task 2: the path pass of scrub walks raw names. A damaged
+/// chunk of a file in a raw-named directory with a raw name is reported
+/// with its path; a byte that is not UTF-8 is shown as `\xNN`.
+#[test]
+fn scrub_names_a_damaged_raw_file() {
+    let (_dir, store) = seeded();
+    raw_tag(&store);
+    let bytes = data(49, 256 << 10);
+    let started = start(&common::app(None), &store, &StartArgs::default(), None).unwrap();
+    let fs = &started.fs;
+    let meta = fs.meta();
+    let (dir, _) = fs.lookup_bytes(1, RAW_DIR).unwrap();
+    let ino = write_file(fs, dir, "tmp", &bytes);
+    meta.link_name(dir, b"big\xe9.bin", ino).unwrap();
+    meta.unlink_name(dir, b"tmp").unwrap();
+    unmount(started);
+
+    let id = damage_largest_chunk(&store, &bytes);
+    let out = scrub(&store);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "damaged store: {text}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains(&id.to_hex()[..18]), "{text}");
+    assert!(text.lines().any(|l| l.trim().ends_with(r"/\xff\xfe/big\xe9.bin")), "the path of the raw file: {text}");
+    assert!(!text.contains("unreadable"), "the walk reads the raw names: {text}");
+}
+
+/// Plan 49-15 task 2: a writable mount refuses a new name that is not
+/// UTF-8 with EINVAL (a stated limit: the write path takes UTF-8 names
+/// only). Every FUSE write request takes its names through
+/// `handlers::write_name`; the tree does not change.
+#[test]
+fn a_write_of_a_raw_name_is_refused() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let (_dir, store) = seeded();
+    let started = start(&common::app(None), &store, &StartArgs::default(), None).unwrap();
+    let fs = &started.fs;
+    assert!(!fs.is_read_only());
+    let before = list_in_pages(fs, 1, usize::MAX);
+    for raw in [&b"x\xff"[..], RAW_FILE, RAW_DIR] {
+        assert_eq!(handlers::write_name(OsStr::from_bytes(raw)), Err(libc::EINVAL), "{}", raw.escape_ascii());
+    }
+    assert_eq!(handlers::write_name(OsStr::new("x.txt")), Ok("x.txt"));
+    assert_eq!(list_in_pages(fs, 1, usize::MAX), before, "the tree did not change");
+    unmount(started);
+}

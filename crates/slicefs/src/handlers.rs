@@ -222,6 +222,15 @@ pub fn handle_getattr(fs: &SliceFsFilesystem, ino: u64) -> AttrResult {
     }
 }
 
+/// The name of a FUSE request that makes or changes a name (create, mkdir,
+/// mknod, symlink, link, rename, unlink, rmdir) as UTF-8: EINVAL for a
+/// name that is not UTF-8. A stated limit of the write path: a seed stores
+/// raw byte names (D-4) and the read path shows them, but a writable mount
+/// takes UTF-8 names only.
+pub fn write_name(name: &std::ffi::OsStr) -> Result<&str, i32> {
+    name.to_str().ok_or(libc::EINVAL)
+}
+
 /// Handle `lookup`: find the name bytes `name` (D-4: UTF-8 or not) in
 /// directory `parent` and return its attributes.
 pub fn handle_lookup(fs: &SliceFsFilesystem, parent: u64, name: impl AsRef<[u8]>) -> EntryResult {
