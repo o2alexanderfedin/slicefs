@@ -633,3 +633,29 @@ fn dedup_from_prints_the_base_counts() {
         assert!(stdout.trim_end().ends_with(&format!(" {tag}")), "{what}: the tag line: {stdout:?}");
     }
 }
+
+/// A directory keeps the mtime of its member: the member comes first, then
+/// 300 files, an implied subdirectory with a file, a file over a file, and a
+/// file over that subdirectory (its subtree goes) are added under it. No
+/// later name changes the mtime (the import sets it when the member comes).
+#[test]
+fn a_directory_keeps_the_mtime_of_its_member() {
+    let _dog = common::watchdog("a_directory_keeps_the_mtime_of_its_member", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let mut members = vec![dir_member("big", 0o750, 4_242)];
+    members.extend((0..300).map(|i| file(&format!("big/f{i}"), format!("{i}").as_bytes(), 0o644, 1_000 + i)));
+    members.push(file("big/sub/x", b"x", 0o644, 9));
+    members.push(file("big/f0", b"again", 0o644, 10));
+    members.push(file("big/sub", b"file-sub", 0o644, 11));
+    let tar = put_file(dir.path(), "mtime.tar", &archive(&members));
+    let store = dir.path().join("store");
+    import_ok(&store, &tar, &["--name", "m"]);
+
+    let (meta, cs, _) = tree_of(&app, &store, "m");
+    let big = meta_at(&meta, "big");
+    assert_eq!((big.mode, big.mtime_sec, big.mtime_nsec), (S_IFDIR | 0o750, 4_242, 0), "big keeps the mtime of its member");
+    assert_eq!(content_at(&meta, &cs, "big/f299"), b"299", "the names are there");
+    assert_eq!(content_at(&meta, &cs, "big/f0"), b"again");
+    assert_eq!(content_at(&meta, &cs, "big/sub"), b"file-sub");
+}
