@@ -340,6 +340,12 @@ impl<R: Read> Scanner<R> {
         self.peak
     }
 
+    /// The input reader. A read from it moves the input past the scanner:
+    /// only a reader that passes each byte on (a tee) may be changed here.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.r
+    }
+
     /// The next event; `None` after [`ScanEvent::End`]. The data of the last
     /// member that the caller did not read is skipped first. After an error,
     /// each call gives [`ScanError::Failed`].

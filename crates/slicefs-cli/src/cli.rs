@@ -363,7 +363,8 @@ pub enum Cmd {
         /// A ref (a tag, or a branch whose head a seed made) whose snapshot
         /// object the seed reads to find objects of the store again (dedup).
         /// Repeat it for more refs, newest first. Default: none. A ref with no
-        /// snapshot object is refused before anything is written.
+        /// snapshot object is refused before anything is written. The seed
+        /// prints the counts of the lookups in these snapshots on stderr.
         #[arg(long = "dedup-from", value_name = "REF", allow_hyphen_values = true)]
         dedup_from: Vec<String>,
         /// The files whose content the seed chunks and stores at the same
@@ -377,6 +378,41 @@ pub enum Cmd {
         /// `slicefs root tar` then writes these bytes with no tar work.
         #[arg(long)]
         tar_view: bool,
+    },
+
+    /// Import a tar archive into a SliceFS block store as a new root.
+    ///
+    /// The archive (a ustar, GNU or pax tar) is read in one pass, so `-`
+    /// (stdin) works. Its tree is stored as a new tag with no parent, as a
+    /// seed into a store with data makes. A later member at the same path
+    /// wins. An absolute path, a `..` part, or a hard link to a path that is
+    /// not in the tree yet makes the import fail, and no tag is made. The
+    /// command prints the ID of the tag (and its name).
+    Import {
+        /// Path to the SliceFS block store directory (a new store is made).
+        store: PathBuf,
+        /// The tar archive to read, or `-` for stdin.
+        input: PathBuf,
+        /// The name of the tag that the import makes. With no name the tag
+        /// is named by the text of its ID. A name that a tag of the same tree
+        /// has already is a success: the import prints the ID of that tag.
+        /// Any other taken name is refused, and no tag is made.
+        #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
+        name: Option<String>,
+        /// Also keep the bytes of the archive as a tar view of the commit:
+        /// `slicefs root tar` then writes the input bytes again, the bytes
+        /// after the end blocks too. The view holds the tar headers and the
+        /// IDs of the file chunks, so no file data is stored twice.
+        #[arg(long)]
+        tar_view: bool,
+        /// A ref (a tag, or a branch whose head a seed made) whose snapshot
+        /// object the import reads to find objects of the store again
+        /// (dedup). Repeat it for more refs, newest first. Default: none. A ref
+        /// with no snapshot object is refused before anything is written. The
+        /// import prints the counts of the lookups in these snapshots on
+        /// stderr.
+        #[arg(long = "dedup-from", value_name = "REF", allow_hyphen_values = true)]
+        dedup_from: Vec<String>,
     },
 
     /// Run the ref expiry pass on a SliceFS block store.
@@ -812,7 +848,7 @@ impl Cmd {
             }
         }
         match self {
-            Cmd::Mount { store, .. } | Cmd::Seed { store, .. } | Cmd::Gc { store, .. } | Cmd::Stats { store } | Cmd::Scrub { store } => vec![store.as_path()],
+            Cmd::Mount { store, .. } | Cmd::Seed { store, .. } | Cmd::Import { store, .. } | Cmd::Gc { store, .. } | Cmd::Stats { store } | Cmd::Scrub { store } => vec![store.as_path()],
             Cmd::Unmount { store, .. } => store.iter().map(PathBuf::as_path).collect(),
             Cmd::Rehash { src, dst, .. } => std::iter::once(src.as_path()).chain(dst.iter().map(PathBuf::as_path)).collect(),
             Cmd::Root { cmd } => vec![root(cmd)],
@@ -953,6 +989,27 @@ mod tests {
             Cmd::Seed { tar_view, .. } => assert!(tar_view),
             _ => panic!("expected Seed"),
         }
+    }
+
+    /// `import STORE TARFILE|-` with its flags; the input `-` is stdin.
+    #[test]
+    fn test_import_parse() {
+        let cli = Cli::try_parse_from(["slicefs", "import", "/data", "-", "--tar-view", "--name", "rel", "--dedup-from", "a", "--dedup-from", "b"]).unwrap();
+        assert_eq!(cli.command.stores(), vec![std::path::Path::new("/data")], "the store is checked, not the input");
+        match cli.command {
+            Cmd::Import { store, input, name, tar_view, dedup_from } => {
+                assert_eq!((store, input), (PathBuf::from("/data"), PathBuf::from("-")));
+                assert_eq!(name.as_deref(), Some("rel"));
+                assert!(tar_view);
+                assert_eq!(dedup_from, ["a", "b"]);
+            }
+            _ => panic!("expected Import"),
+        }
+        match Cli::try_parse_from(["slicefs", "import", "/data", "/in.tar"]).unwrap().command {
+            Cmd::Import { name, tar_view, dedup_from, .. } => assert_eq!((name, tar_view, dedup_from.len()), (None, false, 0)),
+            _ => panic!("expected Import"),
+        }
+        assert!(Cli::try_parse_from(["slicefs", "import", "/data"]).is_err(), "the input is required");
     }
 
     /// `seed --jobs` takes a count of at least 1; 0 is refused at parse.
