@@ -60,6 +60,10 @@ layout (format 11)" below.
 | Snapshot objects are at `snap/<h2>/<hex>`. `snap/` is in `STORE_DIRS`. | #281, #419 | "Snapshot object" |
 | A commit record has the field `snap`. A tag and the last commit of a `seed` have a snapshot object. | #281 | "Records", "Which commits get a snapshot object" |
 | The `gc/state` record has two lists of snapshot objects after `doomed`. | #281 | "Records" |
+| A commit record holds no pack list. A plain commit names a pack-list object (the field `list`). A snapshot commit names only its snapshot object. | #515, #281 | "Records", "Pack-list object" |
+| The head of a snapshot object has a role byte. Pack-list objects use the same form, with role 1 or 2. | #515 | "Snapshot object bytes", "Pack-list object" |
+| A commit object can link a tar view. Such a commit object has version 2. | #281 | "Commit object" |
+| A name of a directory entry is bytes. It can be UTF-8 or not. | #281 | "Layout" |
 
 A format 10 store does not open in this build (M2). No migration tool
 exists: [docs/user/upgrade.md](../user/upgrade.md) gives the steps to copy
@@ -82,7 +86,7 @@ backends. The store root is the store directory, or `PREFIX/` of a store
 | Name | What it holds |
 |---|---|
 | `pack/<h2>/<hex>` | All packs of the store: small packs, ordinary packs and one-entry packs (see "Object classes" below). |
-| `snap/<h2>/<hex>` | The snapshot metadata objects (#281). |
+| `snap/<h2>/<hex>` | The snapshot metadata objects (#281) and the pack-list objects of commits (#515). |
 | `name/`, `lease/`, `gc/`, `branch/`, `moved/` | The values. The names and the key text are the same as in format 10. A `moved/` key is the `<hex>` of a pack (in format 10 it was `<writer>/<num>-<len>`). |
 | the tag `sys/format` in `name/` | The header, as in format 10. The header has no new key. |
 
@@ -96,8 +100,8 @@ backends. The store root is the store directory, or `PREFIX/` of a store
   `/`, and 66 characters of `0-9a-f`. `<h2>` is equal to characters 3 and 4
   of `<hex>`. A name with a different form is not a pack or a snapshot
   object of the store, and the code does not read it as one.
-- The key does not contain the pack length. The records that name a pack
-  contain its length.
+- The key does not contain the pack length. The records and the pack-list
+  objects that name a pack contain its length.
 - `pack/<h2>/<hex>` and `snap/<h2>/<hex>` have 74 characters (5 + 2 + 1 +
   66). On S3, `PREFIX/` comes before them. A `moved/` key has 66 characters.
   This is much less than `MAX_KEY` (240), the maximum length of a value key.
@@ -186,6 +190,51 @@ The last line accepts these points:
 - The format number changes from 10 to 11. Only the number changes. This
   change is not the format freeze of #156.
 
+The owner decided the lines below on 2026-12-12 for Phase 49 (#281). They
+join format 11. Format 11 is not released, so the format number does not
+change.
+
+- `decision tar-view = opt-in-manifest-format-11`
+- `decision tar-writer = ustar-pax-overflow-v1`
+- `decision seed-non-utf8 = keep-raw`
+- `decision names = tags`
+- `decision one-get = snapshot-object`
+- `decision snapshot-pack-list = in-snapshot-object`
+- `decision seed-dedup = base-snapshot-lookup`
+- `decision commit-pack-list = paged-object-all-commits`
+
+These lines accept these points:
+
+- `tar-view`: a seed or an import can store a tar view of the tree: a
+  second manifest with the tar header blocks and the chunk ids of the files.
+  No file data is stored two times. A commit object links the view, and the
+  collector follows the link (see "Commit object" below and
+  [tar-view.md](tar-view.md)).
+- `tar-writer`: the canonical tar writer, version 1 (POSIX ustar, a pax
+  header only for a value that does not fit). [tar-view.md](tar-view.md)
+  gives its rules.
+- `seed-non-utf8`: a seed keeps a name that is not UTF-8 as its raw bytes.
+  It does not refuse the name.
+- `names`: a name that a commit gets is a named tag. A name that is there
+  already is a success only when its tree is the same.
+- `one-get`: a reader of a snapshot commit does exactly one GET of the
+  snapshot object and reads no pack table. The read of the tag record
+  counts separately.
+- `snapshot-pack-list`: a snapshot commit keeps only the name of its
+  snapshot object in its record. The dictionary of the snapshot object is
+  its pack list.
+- `seed-dedup`: a seed into a store with data looks up an object that its
+  dedup map does not have in the location tables of the snapshot objects of
+  `--dedup-from`.
+- `commit-pack-list`: no commit record holds a pack list. A plain commit
+  names a paged pack-list object. Two consecutive commits share the pages
+  that did not change. One-entry packs for objects of 1 MiB or more do not
+  change.
+
+The `commit-pack-list` line changes one point of `d17`: the length of a
+pack is now in the pack-list object or in the pack dictionary of a snapshot
+object. It is not in the commit record.
+
 ### Kept snapshots
 
 A kept snapshot is a snapshot object that a live commit names. A live commit
@@ -210,7 +259,7 @@ in step 8 of its round (see
 - Thus the location table of a kept snapshot is always correct. A reader of
   this snapshot never reads a `moved/` record. This rule is also true for a
   snapshot tag that `publish_from_with_snapshot` makes from the packs of a
-  held commit (#531, #540). That commit can be a plain commit (a commit with
+  held commit. That commit can be a plain commit (a commit with
   no snapshot object). Thus the collector does not keep its packs whole. The
   writer holds each pack of the dictionary from before the build to the swap
   of the tag. It holds such a pack as it holds the pack of a dedup hit (an
@@ -327,12 +376,15 @@ change these values or the profile. This needs no format change.
 
 ### Which commits get a snapshot object
 
-Only these write a snapshot object: `seed`, a tag, and
-`slicefs root commit --snapshot` (this command makes a tag). A pin, a clone
-and a timed branch commit (each `--commit-interval`) do not write one. A
-branch commit writes only the nodes that it changed, into ordinary packs.
-The commit record of a commit with a snapshot object has the field `snap`
-(see "Records" below).
+Only these write a snapshot object: `seed`, `slicefs import`, a tag,
+`slicefs root clone --kind tag`, and `slicefs root commit --snapshot` (this
+command makes a tag). A seed into a store with data, a seed with `--name`,
+and an import each make a tag with a snapshot object. A pin, a clone of kind
+branch and a timed branch commit (each `--commit-interval`) do not write
+one. A branch commit writes only the nodes that it changed, into ordinary
+packs. The commit record of a commit with a snapshot object has the field
+`snap`. Each other commit has the field `list`: the name of its pack-list
+object (see "Pack-list object" and "Records" below).
 
 ### Snapshot object
 
@@ -340,7 +392,7 @@ A snapshot object has these parts, in this order:
 
 | Part | What it holds |
 |---|---|
-| head | the magic, the format number, the tag byte of the hash, the page size |
+| head | the magic, the format number, the tag byte of the hash, the role, the page size |
 | node pages | the tree nodes, sorted by node id, compressed page by page |
 | location pages | the location table, sorted by object id |
 | pack dictionary | the key and the length of each pack that the location table names |
@@ -385,7 +437,8 @@ The head (64 bytes, `HEAD`):
 | 0 | 8 | magic `slfssnap` |
 | 8 | 4 | format, `u32`: 11 (`snapshot::FORMAT`) |
 | 12 | 1 | tag byte of the store hash |
-| 13 | 3 | zero |
+| 13 | 1 | role, `u8`: 0 a snapshot object; 1 the index of a pack list; 2 a page of a pack list (`ROLE_SNAP`, `ROLE_LIST_INDEX`, `ROLE_LIST_PAGE`) |
+| 14 | 2 | zero |
 | 16 | 4 | page size, `u32` |
 | 20 | 44 | zero |
 
@@ -437,6 +490,60 @@ The tail (164 bytes, `TAIL`):
   gives `Corrupt`. A node is also checked against its id.
 - A reader checks each offset and length against the object length, the page
   size and the index before a read or an allocation.
+- The tail has no role byte. The tail hash covers the head, so an open finds
+  the role: it is the role whose head gives the hash
+  (`SnapshotReader::role`). A reader of a snapshot commit refuses an object
+  of another role.
+
+### Pack-list object
+
+A commit record holds no list of packs (`decision commit-pack-list`, #515).
+A plain commit names one pack-list object in its field `list`. A snapshot
+commit names only its snapshot object: the pack dictionary of that object is
+its pack list (`decision snapshot-pack-list`). Thus a record does not get
+larger when the commit has more packs. The code is
+`crates/storage-engine/src/pack_list.rs`.
+
+A pack-list object has the form of a snapshot object: the same head, parts,
+roots and tail, the same checks, and the same key space `snap/<h2>/<hex>`.
+The role byte of the head (offset 13) tells its kind:
+
+| Role | Object | Part with entries | Entry |
+| --- | --- | --- | --- |
+| 2 | a page | the dictionary part; the node and the location parts are empty | pack key 33, pack length `u64` (41 bytes), sorted by pack key |
+| 1 | an index | the node part; the location and the dictionary parts are empty | one entry for each page, in the order of the packs: a node entry with id = the first pack key of the page (33), kind 0, length `u32` = 49, and these 49 bytes: the key of the page object 33, its length `u64`, its count of packs `u64` |
+
+- A list with one page is that page alone. A list with more pages is its
+  index. An empty list has no object.
+- A page ends after a pack key when the last 4 bytes of the key (a
+  little-endian `u32`), masked by `cut_one_in - 1`, are 0. A page also ends
+  when it has `max_entries` packs. Thus the cut points depend only on the
+  keys. The values are in `PackListCfg` (`Tuning::pack_list`): `cut_one_in`
+  4096 (a power of two) and `max_entries` 65,536 by default. A reader takes
+  at most 1,048,576 packs in one page (`MAX_PAGE_ENTRIES`).
+- Pages are stored as they are, with no zstd.
+- **Shared pages.** `ListBuilder::merge` makes the list of a commit from the
+  list of the head and the packs that come and go. It names a page of the
+  head again when no pack of its key range changed and a page of the new
+  list starts where it starts. It writes again only the pages with a change,
+  up to the next page start that the two lists share, and it writes a new
+  index. When no page changed, the new list is the list of the head.
+- **Names.** The key of an object is the store hash of all its bytes. The
+  origin in its tail (writer id and number) is part of these bytes. Each
+  object gets its own origin number, so two objects never have the same
+  name, also with the same entries. A create-once write that finds the name
+  is an error.
+- **Origin floor.** The writer keeps the first origin number of a list in
+  its in-flight set until the commit that names the list is in its lease.
+  The later numbers are above it. Thus the floor rule of the collector keeps
+  all objects of a list that a writer makes now, as for a snapshot object.
+- **RAM.** A `ListBuilder` holds at most one page of packs and at most 32
+  index entries (`INDEX_BUFFER`). More index entries go to a file in the
+  scratch folder. A merge holds one more page of the base (two for the
+  dictionary of a snapshot object). A `ListReader` holds one page of packs,
+  and for an index also the roots and one page of index entries.
+- A commit that a writer makes from a held commit names the object of its
+  source: the pack-list object, or the snapshot object of a snapshot commit.
 
 ### Records
 
@@ -453,7 +560,11 @@ All integers are little endian.
 - A byte string is its length (`u64`) and its bytes.
 - A pack list is a short count, then for each pack its key (33 bytes) and its
   length (a short number). The writer sorts the packs by key and writes each
-  pack one time. A list of snapshot objects has the same form.
+  pack one time. A list of snapshot objects has the same form. A lease, the
+  record `gc/state` and a `moved/` record hold pack lists. A commit holds
+  none (see "Pack-list object" above).
+- An object name that can be absent is one byte: 0 (absent), or 1 and then
+  the key (33 bytes) and the length (a short number).
 
 | Record | Magic | Fields |
 | --- | --- | --- |
@@ -479,12 +590,17 @@ lease):
 | note: bytes of the caller | byte string |
 | journal of the writer (0: no journal) | 16 (`u128`) |
 | position in the journal that the commit covers | 8 (`u64`) |
-| packs: the packs that hold all objects of the commit | pack list |
-| `snap` flag: 0 no snapshot object, 1 a snapshot object | 1 |
-| `snap`, only with the flag 1: the key and the length of the snapshot object | 33 and a short number |
+| `snap`: the snapshot object of the commit | an object name that can be absent |
+| `list`: the pack-list object of the commit | an object name that can be absent |
 
-With a snapshot object, the packs of the commit are the packs of the
-dictionary of the snapshot object.
+- The record holds no pack list. A commit with a snapshot object has `snap`
+  and no `list`: the pack dictionary of the snapshot object is its list
+  (D-8). A plain commit has `list` and no `snap`.
+- A plain commit that a writer makes from a snapshot commit (for example a
+  branch made from a tag) names the snapshot object as its `list`.
+- An empty list has no object, so a commit with no packs has no `list`.
+- In the test `a_commit_names_more_than_453000_packs`, a tag with 500,000
+  packs has a record of less than 1 KiB.
 
 **Lease:**
 
@@ -578,11 +694,15 @@ is for the tests of unknown flags. The whole text is parsed before the
 write, so a bad line makes no store. The flags of these lines do not refuse
 the `seed` that makes the store.
 
-`seed` into a store that has a header and a branch is refused, and nothing
-changes. Another salt (M18) or another profile (M16) is refused first, then
-a header that this build may not write (M1, M5, M6w), then the store itself
-(M20). A store that has the header and no branch is a `seed` that a crash
-stopped: the `seed` continues.
+A store has data when it has the header and a ref: a branch, or a tag
+whose name does not start with `sys/`. `seed` into a store with data makes a
+new tag with a snapshot object and no parent. It does not change the header
+or the other refs. Before it writes, another salt (M18) or another profile
+(M16) is refused first, then a header that this build may not write (M1, M5,
+M6w). `slicefs import` uses the same checks. A store that has the header and
+no ref is a `seed` that a crash stopped: the `seed` continues as into a new
+store. The create of the header still refuses a store whose tag
+`sys/format` is there (M20).
 
 The header of a new store (`seed --branch host-a`; the node ID is a sample
 value):
@@ -950,7 +1070,7 @@ M10 and M12 name `{store}/FORMAT`: that is the header object.
 | M16 | `seed` or `mount` with `--chunk-profile` that differs from the profile of the store (also a read-only mount). Nothing in the store changes. | `{store} has the chunk profile {have}; --chunk-profile {want} is another profile. The chunk profile of a store is fixed when the store is made.` |
 | M18 | `seed` with `--boundary-salt` on a store that exists and has another salt (also a store with no salt, and always for `random`). Nothing in the store changes. | `{store} has {have}; --boundary-salt {want} is another salt. The boundary salt of a store is fixed when the store is made.` |
 | M19 | A mount of a store whose root record fields are not prolly trees (a store of a development build with flat maps). Nothing in the store changes. | `{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 11 only, and no migration tool exists. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
-| M20 | `seed` into a store that has a header and a branch, and a create of a header when the tag is there. Nothing in the store changes. | `{store}: the store exists: sys/format is there. A store is made one time: use a new directory.` |
+| M20 | A create of a header when the tag `sys/format` is there. Nothing in the store changes. A `seed` into a store with data is not refused: it makes a new tag. | `{store}: the store exists: sys/format is there. A store is made one time: use a new directory.` |
 | M21 | A directory with a `FORMAT` file whose first line has a number. | `{store}: store format {n} in a FORMAT file is not supported: this SliceFS keeps the format in the store engine; no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md).` |
 | M22 | `--hash` with another hash than the store has (`seed`, `mount`). | `{store} has the hash {have}; --hash {want} is another hash. The hash of a store is fixed when the store is made: copy the store with` `slicefs rehash --to {want}`. |
 | M23 | The `hash` line names another hash than the ID of the header object. | `{store}: the header says hash {line}, but its object id is made with {id}. The store is damaged or was edited.` |
@@ -1149,8 +1269,10 @@ endian, 56 or 72 bytes; the length tells the two forms apart:
 The 72-byte form is written only when `rdev` or the atime is not zero. No
 inode is stored as an object of its own.
 
-**`dir_data` entries.** One entry per name. The name is UTF-8, 1 to 255
-bytes, so a key is at most 263 bytes. The value is 9 bytes: the child `ino`,
+**`dir_data` entries.** One entry per name. The name is bytes: 1 to 255
+bytes, with no 0 byte and no `/`, and not `.` or `..` for a new name
+(`check_name_bytes`). It can be UTF-8 or not (`decision seed-non-utf8`, D-4).
+So a key is at most 263 bytes. The value is 9 bytes: the child `ino`,
 then the type (1 byte, `(mode & S_IFMT) >> 12`, the Linux `DT_*` value: 4 a
 directory, 8 a regular file, 10 a symlink; 0 when the child had no inode
 when the name was linked). A value of another length is corrupt.
@@ -1159,6 +1281,11 @@ when the name was linked). A value of another length is corrupt.
   are entries of every directory, so an empty directory has two entries.
   "Is a directory" is one read of `ino || "."`.
 - A hard link is one more entry: another name with the same child `ino`.
+- The byte API of `DictMetadataStore` (`lookup_name`,
+  `for_each_dir_entry_after_name` and others) reads and writes every name.
+  The `&str` API gives `InvalidName` for a name that is not UTF-8. A mount
+  reads such names. A writable mount refuses a new name that is not UTF-8
+  (#555).
 - Readdir is a range scan of the directory prefix, in name byte order.
 - The names of a directory decide where the node boundaries of its range
   fall, so a user who picks the names of one directory can move them. The
@@ -1456,7 +1583,7 @@ The test `the_kind_numbers_are_fixed` fails when one of them changes.
 | --- | --- | --- |
 | 0 | a chunk of file data | none |
 | 1 | an SFM1 node of a file (`chunk_store::file`) | level 0: chunks (0); higher levels: SFM1 nodes (1) |
-| 2 | a commit object | the root record (3); the parents are weak links and are not followed |
+| 2 | a commit object | the root record (3); in version 2 also the root of the tar view (1); the parents are weak links and are not followed |
 | 3 | the root record | the four map roots: inode (7), dir (8), manifest (4), xattr (6) |
 | 4 | a prolly node of `manifest_data` | internal: children (4); leaf: the value of each entry, the root page of a manifest list (9) |
 | 5 | retired: a prolly node of the reference-count map, removed in format 11 (#165); the number is not used again | an object of this kind is damaged data |
@@ -1514,7 +1641,7 @@ object. The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 18 | prefix: `slicefs-commit-v1` and a zero byte (`COMMIT_PREFIX`) |
-| 18 | 1 | version, 1 (`COMMIT_VERSION`) |
+| 18 | 1 | version: 1 with no view (`COMMIT_VERSION`), 2 with a view (`COMMIT_VERSION_VIEW`) |
 | 19 | 33 | tree: the key of the root record of the tree |
 | 52 | 1 | parent count `n`, 0 to 255 |
 | 53 | 33 × `n` | the parent commit keys |
@@ -1522,19 +1649,27 @@ object. The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
 | 61 + 33`n` | 16 | node ID of the store that made the commit (the `node` line of the header) |
 | 77 + 33`n` | 4 | message length `m`, `u32`; 0 is no message |
 | 81 + 33`n` | `m` | message, UTF-8 |
+| 81 + 33`n` + `m` | 1 | version 2 only: the view kind, 1 = a tar view (`VIEW_TAR_V1`) |
+| 82 + 33`n` + `m` | 33 | version 2 only: the view root, the root node of the SFM1 manifest of the view |
 
-- A commit with no parent and no message has 81 bytes. The largest commit
-  has 255 parents and a message of 64 KiB (`MAX_MESSAGE`, 65,536 bytes):
-  74,032 bytes (`MAX_COMMIT_BYTES`).
+- A commit with no view keeps the bytes of version 1. A commit with a view
+  has version 2: the fields of version 1, then the view kind and the view
+  root (34 bytes). `seed --tar-view` and `import --tar-view` write a view.
+  [tar-view.md](tar-view.md) gives the bytes of a view.
+- A commit with no parent, no message and no view has 81 bytes. The largest
+  commit has 255 parents, a message of 64 KiB (`MAX_MESSAGE`, 65,536 bytes)
+  and a view: 74,066 bytes (`MAX_COMMIT_BYTES`).
 - An empty message is written as length 0. The decoder gives an error for a
-  wrong prefix, a version that is not 1, a message over `MAX_MESSAGE`, a
-  message that is not UTF-8, bytes after the message, and an input that is
-  too short. It reads no length before it checks it against the bytes that
-  are left.
+  wrong prefix, a version that is not 1 or 2, a message over `MAX_MESSAGE`,
+  a message that is not UTF-8, a view kind that is not 1, bytes after the
+  last field, and an input that is too short. It reads no length before it
+  checks it against the bytes that are left.
 - `write_commit` stores the bytes as one object of kind `K_COMMIT`. The
-  engine links the tree of the commit (a strong link) and not its parents
-  (weak links: the collector never follows them). `read_commit` reads the
-  object whole and refuses an object over `MAX_COMMIT_BYTES`.
+  engine links the tree of the commit and the root of its view (strong
+  links) and not its parents (weak links: the collector never follows
+  them). The collector, the snapshot object, the closure walk of a tag of an
+  older commit, scrub and rehash follow the view link. `read_commit` reads
+  the object whole and refuses an object over `MAX_COMMIT_BYTES`.
 - The prefix keeps commit bytes apart from every other object kind: a node of
   another kind never decodes as a commit.
 
@@ -1547,13 +1682,15 @@ object. The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
   carry the release words).
 - A store of another format number is refused. There is no migration tool.
 - The store has other version numbers inside it: the commit object has
-  version 1 (`COMMIT_VERSION`), a tree node has rule version 1
+  version 1 (`COMMIT_VERSION`), or 2 with a tar view
+  (`COMMIT_VERSION_VIEW`), a tree node has rule version 1
   (`RULE_VERSION`), and the note of a ref has its own version
   (`NOTE_VERSION`). They are part of the store format. Thus a change of one
   of them needs a flag or a new format number, by this policy.
 - Store format 10 put every object into the engine spaces and the header
   into the tag `sys/format`. Store format 11 keeps this. It adds the pack
-  key, the one layout of all backends, the snapshot objects and the root
+  key, the one layout of all backends, the snapshot objects, the pack-list
+  objects, the commit object with a tar view, names as bytes, and the root
   record of four maps (see "Changes from format 10"). Every format 11
   header has the incompat flag `engine`.
 - The format is not frozen yet.
