@@ -115,6 +115,7 @@ crates/slicefs/src/spill_map[.]rs@*@*@host-local@the run files of a spill map, h
 crates/slicefs/src/tar/tree[.]rs@-|flush|read@*@host-local@the path log of the hard links of a tar walk, host scratch
 crates/storage-engine/src/snapshot[.]rs@*@*@host-local@the spool file and scratch files of a snapshot object build, host scratch
 crates/storage-engine/src/snap_make[.]rs@make_keeping@*@host-local@the spool file of the snapshot object of a commit, host scratch, read back and sent to the backend
+crates/storage-engine/src/pack_list[.]rs@*@*@host-local@the index entries of a pack-list build, host scratch, read back into the index object
 crates/storage-engine/src/reader[.]rs@open@SnapFile::open@not-storage@the open of the snapshot object of a reader (SnapFile): a backend read, no std::fs call
 crates/storage-s3/src/shared[.]rs|crates/storage-engine/src/conformance/sim[.]rs@snap_write|upload_snap|send_parts@std::fs::File@host-local@the spool file of a snapshot object that a backend stores, host scratch
 crates/metadata/src/rehash/map[.]rs@*@*@host-local@the rehash map, host scratch

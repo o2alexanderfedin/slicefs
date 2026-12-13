@@ -1,5 +1,7 @@
-//! D-10 (#515, part 1): a commit record holds no pack list. A plain commit
-//! names a pack-list object, which is written and read page by page.
+//! D-10 (#515, parts 1 and 2): a commit record holds no pack list. A plain
+//! commit names a pack-list object, which is written and read page by page.
+//! Consecutive commits share the pages that did not change, and the writer
+//! holds no whole list.
 //!
 //! Each test runs on the memory backend, on a `ManualClock`, and has a
 //! real-time watchdog.
@@ -9,8 +11,9 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use storage::mem_shared::MemShared;
 use storage::{PackKey, PackName, SharedPacks, SnapName, Space, Values};
-use storage_engine::conformance::{TestRefs, blob, node, publish_listed};
-use storage_engine::pack_list::{ListBuilder, ListReader, PackListCfg, commit_packs};
+use std::collections::BTreeSet;
+use storage_engine::conformance::{Rng, TestRefs, blob, commit_listed, condemn, list_peak, node, publish_listed};
+use storage_engine::pack_list::{ListBuilder, ListReader, PackListCfg, commit_pack_vec, commit_packs};
 use storage_engine::snapshot::{Origin, ROLE_LIST_INDEX, ROLE_LIST_PAGE, ROLE_SNAP, SnapshotReader};
 use storage_engine::{Clock, CollectOptions, Collected, ManualClock, ObjectId, Reader, Store, Take, Writer, WriterId, collect};
 
@@ -272,8 +275,11 @@ fn every_commit_names_a_list_or_its_snapshot() {
     let list = c1.list.expect("a branch commit names a list");
     let packs = storage_engine::pack_list::commit_pack_vec(&s, &c1).unwrap();
     assert!(packs.len() > 20, "{} packs", packs.len());
+    // No pack changed since the commit: the tag names the list of the head
+    // (D-10, shared pages).
     let tag = b.publish("t", root, 1, b"").unwrap();
-    assert!(tag.snap.is_none() && tag.list.is_some() && tag.list != Some(list));
+    assert!(tag.snap.is_none());
+    assert_eq!(tag.list, Some(list));
 
     // From a held commit: the list of the source.
     let held = Reader::open_branch(&s, "b", true).unwrap();
@@ -385,8 +391,10 @@ fn a_round_frees_a_list_that_no_commit_names() {
         heads.push(b.commit(r, 1, b"").unwrap());
     }
     b.close().unwrap();
-    let old: Vec<SnapName> = heads[..2].iter().flat_map(|h| objects(&s, h.list.unwrap())).collect();
     let live = objects(&s, heads[2].list.unwrap());
+    // A page that the head shares with an older list stays (D-10).
+    let old: Vec<SnapName> =
+        heads[..2].iter().flat_map(|h| objects(&s, h.list.unwrap())).filter(|o| !live.contains(o)).collect();
     assert!(old.len() > 4 && live.len() > 2, "{} old objects, {} live", old.len(), live.len());
 
     // A list that a live writer has in flight, and one of no writer.
@@ -431,4 +439,222 @@ fn a_round_frees_a_list_that_no_commit_names() {
     w.close().unwrap();
     let r = Reader::open_branch(&s, "b", false).unwrap();
     r.get(&heads[2].root).unwrap();
+}
+
+/// The names of the list objects (pages and indexes) in the store.
+fn list_objects(s: &Store) -> BTreeSet<SnapName> {
+    let mut out = BTreeSet::new();
+    s.packs
+        .snap_each(&mut |n| {
+            out.insert(n);
+            Ok(())
+        })
+        .unwrap();
+    out.retain(|n| role(s, *n) != ROLE_SNAP);
+    out
+}
+
+/// The list objects that `list` names and `before` does not have, and
+/// those that it names and `before` has.
+fn new_and_shared(s: &Store, list: SnapName, before: &BTreeSet<SnapName>) -> (Vec<SnapName>, Vec<SnapName>) {
+    objects(s, list).into_iter().partition(|o| !before.contains(o))
+}
+
+/// D-10 tracer: a branch commit whose list has 20,000 packs, then a commit
+/// with one new pack. The second commit writes at most three list objects
+/// (the changed page, at most one more page from a new cut, the index); each
+/// other page of its list is a page of the first list. The second list is
+/// the first one and the new pack.
+#[test]
+fn a_commit_with_one_new_pack_writes_at_most_three_list_objects() {
+    let _dog = watchdog("a_commit_with_one_new_pack_writes_at_most_three_list_objects", LIMIT);
+    let (s, _, _) = driven();
+    let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+    let root = w.put(&noise(1, 200)).unwrap();
+    let big = names(&s, 20_000, 7);
+    let c1 = commit_listed(&w, root, 1, &mut big.iter().copied()).unwrap();
+    let l1 = c1.list.expect("a list");
+    let p1 = commit_pack_vec(&s, &c1).unwrap();
+    assert_eq!(p1.len(), 20_001);
+    let before = list_objects(&s);
+
+    let root = w.put(&noise(2, 200)).unwrap();
+    let c2 = w.commit(root, 1, b"").unwrap();
+    let l2 = c2.list.expect("a list");
+    let written = list_objects(&s).difference(&before).count();
+    assert!(written <= 3, "the commit wrote {written} list objects");
+    let (new, shared) = new_and_shared(&s, l2, &before);
+    assert_eq!(new.len(), written);
+    let first = objects(&s, l1);
+    for o in &shared {
+        assert!(first.contains(o), "the page {o} is not of the first list");
+    }
+    assert!(shared.len() > 250, "{} shared pages", shared.len());
+
+    let p2 = commit_pack_vec(&s, &c2).unwrap();
+    let added: Vec<&PackName> = p2.iter().filter(|p| p1.binary_search(p).is_err()).collect();
+    assert_eq!(added.len(), 1, "one new pack");
+    assert_eq!(p2.len(), p1.len() + 1, "no pack is lost");
+    eprintln!("one new pack: {written} list objects written, {} pages shared", shared.len());
+    w.close().unwrap();
+}
+
+/// D-10: a commit that drops a pack (the collector named it, and it is gone)
+/// writes at most three list objects.
+#[test]
+fn a_removed_pack_changes_one_page() {
+    let _dog = watchdog("a_removed_pack_changes_one_page", LIMIT);
+    let (s, _, _) = driven();
+    let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+    let root = w.put(&noise(1, 200)).unwrap();
+    let big = names(&s, 20_000, 8);
+    let c1 = commit_listed(&w, root, 1, &mut big.iter().copied()).unwrap();
+    let p1 = commit_pack_vec(&s, &c1).unwrap();
+    let gone = big[10_000];
+    condemn(&s, &[gone]).unwrap();
+    w.refresh().unwrap();
+    let before = list_objects(&s);
+
+    let c2 = w.commit(root, 1, b"").unwrap();
+    let written = list_objects(&s).difference(&before).count();
+    assert!(written <= 3, "the commit wrote {written} list objects");
+    let p2 = commit_pack_vec(&s, &c2).unwrap();
+    let want: Vec<PackName> = p1.iter().filter(|p| **p != gone).copied().collect();
+    assert_eq!(p2, want);
+    eprintln!("one removed pack: {written} list objects written");
+    w.close().unwrap();
+}
+
+/// T-49-22: a merge gives the same set of packs as a new build, with no pack
+/// lost or repeated, and the same pages (the cut rule depends only on the
+/// keys). A merge with no change, or with added packs that the base has,
+/// writes nothing and gives the base.
+#[test]
+fn a_merge_gives_the_pages_of_a_new_build() {
+    let _dog = watchdog("a_merge_gives_the_pages_of_a_new_build", LIMIT);
+    let (s, _) = store(SMALL);
+    let all = names(&s, 6_000, 9);
+    let mut rng = Rng::new(3);
+    let mut cur: Vec<PackName> = all.iter().filter(|_| rng.below(10) < 6).copied().collect();
+    let (mut list, _) = build(&s, 1, &cur);
+    for round in 0..30u64 {
+        let (added, removed): (Vec<PackName>, Vec<PackName>) = match round % 5 {
+            // No change, and packs that the base has.
+            0 => (Vec::new(), Vec::new()),
+            1 => (cur.iter().filter(|_| rng.below(100) == 0).copied().collect(), Vec::new()),
+            _ => {
+                let n = 1 + rng.below(if round % 5 == 4 { 400 } else { 6 });
+                let mut add = BTreeSet::new();
+                let mut rem = BTreeSet::new();
+                for _ in 0..n {
+                    let p = all[rng.below(all.len() as u64) as usize];
+                    match cur.binary_search(&p).is_ok() {
+                        true => rem.insert(p),
+                        false => add.insert(p),
+                    };
+                }
+                (add.into_iter().collect(), rem.into_iter().collect())
+            }
+        };
+        let writer = WriterId(100 + round as u128);
+        let mut num = 0u64;
+        let origin = Box::new(move || {
+            num += 1;
+            Origin { writer, num }
+        });
+        let m = ListBuilder::merge(&s, origin, list, &added, &removed).unwrap();
+        let mut want: BTreeSet<PackName> = cur.iter().copied().collect();
+        want.extend(&added);
+        for p in &removed {
+            want.remove(p);
+        }
+        cur = want.into_iter().collect();
+        let got = match m.list {
+            Some(l) => {
+                let mut got = Vec::new();
+                let mut r = ListReader::open(&s, l).unwrap();
+                while let Some(page) = r.next_page().unwrap() {
+                    got.extend(page);
+                }
+                got
+            }
+            None => Vec::new(),
+        };
+        assert_eq!(got, cur, "round {round}");
+        let (fresh, _) = build(&s, 9_000 + round as u128, &cur);
+        assert_eq!(pages(&s, m.list.unwrap()).0, pages(&s, fresh.unwrap()).0, "round {round}: the pages of a new build");
+        if round % 5 < 2 {
+            assert_eq!((m.list, m.written), (list, 0), "round {round}: no change");
+        }
+        assert!(m.peak <= 2 * SMALL.max_entries + 64, "round {round}: peak {}", m.peak);
+        list = m.list;
+    }
+}
+
+/// D-10: the writer holds no whole list. A branch whose head list has 50,000
+/// packs makes ten commits with a few new packs each; the most list entries
+/// that a commit held (pages of the merge, the open page, the index buffer,
+/// and the added and removed packs) does not grow with the list.
+#[test]
+fn the_writer_holds_no_whole_list() {
+    let _dog = watchdog("the_writer_holds_no_whole_list", LIMIT);
+    let (s, _, _) = driven();
+    let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+    let root = w.put(&noise(1, 200)).unwrap();
+    let big = names(&s, 50_000, 11);
+    commit_listed(&w, root, 1, &mut big.iter().copied()).unwrap();
+    let mut last = None;
+    for k in 0..10u64 {
+        for j in 0..3u64 {
+            w.put(&noise(100 + k * 10 + j, 200)).unwrap();
+        }
+        let root = w.put(&noise(100 + k * 10 + 9, 200)).unwrap();
+        last = Some(w.commit(root, 1, b"").unwrap());
+    }
+    let peak = list_peak(&w);
+    assert!(peak < 2 * SMALL.max_entries + 64, "the writer held {peak} list entries");
+    let packs = commit_pack_vec(&s, &last.unwrap()).unwrap();
+    assert_eq!(packs.len(), 50_000 + 1 + 40);
+    eprintln!("ten commits on a list of 50,000 packs: list peak {peak} entries");
+    w.close().unwrap();
+    // A new writer of the branch does not read the list at its open.
+    let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+    assert_eq!(list_peak(&w), 0);
+    w.close().unwrap();
+}
+
+/// D-10, D-8: the first commit after a snapshot commit writes its list in one
+/// pass from the dictionary of the snapshot object (all pages new); the
+/// next commit shares pages with it.
+#[test]
+fn the_first_commit_after_a_snapshot_head() {
+    let _dog = watchdog("the_first_commit_after_a_snapshot_head", LIMIT);
+    let (s, _, _) = driven();
+    let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+    let (root, _) = tree(&w, 1, 5_000);
+    let c1 = w.commit_with_snapshot(root, 1, b"", &TestRefs).unwrap();
+    assert!(c1.snap.is_some() && c1.list.is_none());
+    let dict = commit_pack_vec(&s, &c1).unwrap();
+    assert!(dict.len() > 5_000, "{} packs", dict.len());
+
+    let before = list_objects(&s);
+    let r2 = w.put(&noise(9_000_001, 200)).unwrap();
+    let c2 = w.commit(r2, 1, b"").unwrap();
+    let l2 = c2.list.expect("a list");
+    let (new, shared) = new_and_shared(&s, l2, &before);
+    assert!(shared.is_empty(), "a page of a snapshot object has no name");
+    assert!(new.len() > 20, "{} objects", new.len());
+    let p2 = commit_pack_vec(&s, &c2).unwrap();
+    assert_eq!(p2.len(), dict.len() + 1);
+
+    let before = list_objects(&s);
+    let r3 = w.put(&noise(9_000_002, 200)).unwrap();
+    let c3 = w.commit(r3, 1, b"").unwrap();
+    let written = list_objects(&s).difference(&before).count();
+    assert!(written <= 3, "the commit wrote {written} list objects");
+    let (_, shared) = new_and_shared(&s, c3.list.unwrap(), &before);
+    let second = objects(&s, l2);
+    assert!(shared.len() + 3 >= second.len() && shared.iter().all(|o| second.contains(o)));
+    eprintln!("after a snapshot head: {} objects in one pass, then {written} written", new.len());
+    w.close().unwrap();
 }
