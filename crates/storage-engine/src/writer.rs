@@ -222,8 +222,8 @@ pub struct Writer {
     /// The key of the lease or of the branch.
     key: String,
     /// Lock order: `tag`, then `listing`, then `open`, then `flight`, then
-    /// `held`, then `state`. A backend call runs with none of `open`, `flight` and `state`
-    /// held. `held` is held only across the calls on the lease record itself
+    /// `held`, then `state`. A backend call runs with none of `open`,
+    /// `flight` and `state` held. `held` is held only across the calls on the lease record itself
     /// (its swap, and its read after a swap with an unknown result): the record
     /// has one chain of versions. No other backend call (the tag of a publish)
     /// runs under `held`, so a renew never waits behind one (WR-01 of the
@@ -308,9 +308,6 @@ impl Drop for Adopting<'_> {
     }
 }
 
-/// The number of a snapshot object in the in-flight set of its writer
-/// (`State::writing`): the floor rule of the collector keeps the object while
-/// it is there. It leaves the set on drop, on each path.
 /// The change of a commit to the list of the head (D-10): the packs that
 /// come in and the packs that go, each in rising order of the key.
 struct Delta {
@@ -318,6 +315,9 @@ struct Delta {
     removed: Vec<PackName>,
 }
 
+/// The number of a snapshot object in the in-flight set of its writer
+/// (`State::writing`): the floor rule of the collector keeps the object while
+/// it is there. It leaves the set on drop, on each path.
 struct InFlight<'a> {
     w: &'a Writer,
     num: u64,
