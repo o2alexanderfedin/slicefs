@@ -9,6 +9,7 @@
 # Usage: scripts/docker-linux-test/run.sh [smoke|test|all|verify|pjdfstest]   (default: all)
 #        scripts/docker-linux-test/run.sh roots-smoke   (a tag mount refuses a write; a --commit --temp mount prints its unmount line; a live root commit and root create on a writable mount; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh tag-cache   (OBJ-05: a tag mount keeps pages, attributes and listings in the kernel, and gc runs beside it; by hand, and in CI through all and smoke)
+#        scripts/docker-linux-test/run.sh seed-root   (D-4: the seed facts tests as root, with the ignored device test (mknod) and the raw-name case that APFS refuses; by hand)
 #        scripts/docker-linux-test/run.sh bigwrite [size-MiB ...]   (#98 memory check; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh limits dir|versitygw|verdict   (plan 41-27: the owner limits on the real mount, 10 GiB; LIMITS_GIB, LIMITS_PROFILE, LIMITS_WRITERS, LIMITS_FILES; by hand, not in CI; see limits.sh)
 #        scripts/docker-linux-test/run.sh s1   (spike S1 control: the probe shows request overlap on Linux; by hand)
@@ -43,6 +44,7 @@ case "${1:-all}" in
   all)   "${RUN[@]}" bash -c 'cargo test -q --workspace && (rm -rf /tmp/fuser && cp -r vendor/fuser /tmp/fuser && cd /tmp/fuser && cargo test -q --lib) && cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/mt-linux.sh /target/debug/slicefs && /dk/dedup-probe.sh /target/debug/slicefs && /dk/roots-smoke.sh /target/debug/slicefs && /dk/tag-cache.sh /target/debug/slicefs' ;;
   roots-smoke) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/roots-smoke.sh /target/debug/slicefs' ;;
   tag-cache) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/tag-cache.sh /target/debug/slicefs' ;;
+  seed-root) "${RUN[@]}" bash -c 'cargo test -q -p slicefs-cli --test seed_facts_tests -- --include-ignored' ;;
   verify) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/verify-phases.sh /target/debug/slicefs' ;;
   coverage) "${RUN[@]}" bash /dk/coverage.sh ;;
   pjdfstest) "${RUN[@]}" bash -c 'cargo build -q --release -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/pjdfstest.sh /target/release/slicefs' ;;
