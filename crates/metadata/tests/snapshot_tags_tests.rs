@@ -72,7 +72,7 @@ fn same_tree_branch(dir: &std::path::Path, name: &str, tree: ObjectKey) {
     props.name = Some(name.to_owned());
     let (mut io, _log) = StoreIo::open_on(dir, name).unwrap();
     let cs = Arc::clone(io.store());
-    let c = metadata::commit::Commit { tree, parents: Vec::new(), time: 1_700_000_001, node: NODE, message: Some("the same tree".into()) };
+    let c = metadata::commit::Commit { tree, parents: Vec::new(), time: 1_700_000_001, node: NODE, message: Some("the same tree".into()), view: None };
     let key = metadata::commit::write_commit(&mut io, &c);
     io.sync_written().unwrap();
     cs.commit_plain(chunk_store::ObjectId(key.0), metadata::kinds::K_COMMIT, &props.encode().unwrap()).unwrap();
