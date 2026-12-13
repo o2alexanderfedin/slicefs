@@ -13,8 +13,12 @@
 //!
 //! [`scan`] reads any ustar, GNU or pax archive block by block, for the
 //! import of plan 49-18 (D-5 of Phase 49).
+//!
+//! [`mount`] shows a stored view as one read-only `.tar` file of a mount of
+//! a fixed commit (`slicefs mount --root REF --tar`, plan 49-19).
 
 pub mod canon;
+pub mod mount;
 pub mod scan;
 pub mod tree;
 pub mod view;
