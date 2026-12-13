@@ -1749,6 +1749,7 @@ impl Writer {
     /// in-flight set until the returned guard is dropped: the caller drops it
     /// after the commit is in the lease (D-16). The build renews the lease of
     /// this writer, and the hold of `from`, every `Tuning::renew_every`.
+    #[allow(clippy::too_many_arguments, reason = "the parts of a commit, its reader and the packs that it may name")]
     fn build_snapshot(
         &self,
         root: ObjectId,
