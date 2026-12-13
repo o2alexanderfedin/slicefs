@@ -20,11 +20,12 @@
 //!
 //! Metadata nodes and file content go to `pack/`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::content::{self, Content};
 use crate::lease::RenewThread;
+use crate::spill_map::SpillStats;
 use chunk_store::{ChunkProfile, ObjectId};
 use metadata::names::{Props, RefError, RefId, RefKind};
 use metadata::store::{DictMetadataStore, RefsInit};
@@ -79,6 +80,51 @@ pub struct SeedOptions {
     pub dedup_from: Vec<String>,
     /// Test seams.
     pub hooks: SeedHooks,
+    /// The folder of the scratch files of the walk: the sort runs of the
+    /// names of a huge directory and the runs of the hard-link map (host
+    /// scratch, removed when the seed ends). `None`: [`std::env::temp_dir`].
+    pub scratch: Option<PathBuf>,
+    /// The most names of one directory that the walk holds in RAM; a
+    /// directory with more names is sorted in scratch files. `None`:
+    /// [`DEFAULT_NAME_BUDGET`].
+    pub name_budget: Option<usize>,
+    /// The most bytes of the hard-link map in RAM; past it, the map spills
+    /// to scratch files. `None`: [`DEFAULT_LINK_BUDGET`].
+    pub link_budget: Option<usize>,
+}
+
+/// The default of [`SeedOptions::name_budget`]: 65,536 names (16 MiB of
+/// sort records) for each open directory level.
+pub const DEFAULT_NAME_BUDGET: usize = 1 << 16;
+
+/// The default of [`SeedOptions::link_budget`]: 64 MiB (as the canonical tar
+/// walk).
+pub const DEFAULT_LINK_BUDGET: usize = 64 << 20;
+
+/// The counts of a seed walk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SeedStats {
+    /// Regular files stored (each inode once).
+    pub files: u64,
+    /// Directories below the root.
+    pub dirs: u64,
+    /// Symlinks.
+    pub symlinks: u64,
+    /// FIFOs.
+    pub fifos: u64,
+    /// Char and block devices.
+    pub devices: u64,
+    /// Names that are a further link to an inode stored before.
+    pub hard_links: u64,
+    /// Sockets skipped (a socket has nothing to store).
+    pub sockets: u64,
+    /// The most names that the walk held in RAM at one time (in all open
+    /// levels and in the listing of a directory).
+    pub names_in_ram_high_water: usize,
+    /// Directory listings that were sorted in scratch files.
+    pub name_spills: u64,
+    /// The counts of the hard-link map.
+    pub links: SpillStats,
 }
 
 /// Import a directory tree rooted at `source_dir` into a CAS store at `store_path`.
@@ -142,11 +188,11 @@ pub fn run_seed_full(
     lines: &[String],
 ) -> SeedResult<()> {
     let opts = SeedOptions { hash: hash.map(str::to_owned), profile, salt, lines: lines.to_vec(), ..SeedOptions::default() };
-    run_seed_opts(app, store_path, source_dir, &opts)
+    run_seed_opts(app, store_path, source_dir, &opts).map(drop)
 }
 
 /// The seed with all its options (see the module text).
-pub fn run_seed_opts(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, source_dir: &Path, opts: &SeedOptions) -> SeedResult<()> {
+pub fn run_seed_opts(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, source_dir: &Path, opts: &SeedOptions) -> SeedResult<SeedStats> {
     // Seed takes no store lock. On the branch of this host it takes the lease
     // of that branch, so a mount of the branch (or another seed) makes it fail
     // with `BranchBusy`; a new root takes a lease of its own and no branch.
@@ -196,9 +242,10 @@ pub fn run_seed_opts(app: &(impl StoreOpener + HostPlaces + Hashers), store_path
 
     let seed = Seed { app, store: store_path, source: source_dir, source_meta: &source_meta, node_id, opts };
     match has_data || opts.name.is_some() {
-        true => seed_new_root(&seed, &snaps),
-        false => seed_on_branch(&seed),
+        true => seed_new_root(&seed, &snaps)?,
+        false => seed_on_branch(&seed)?,
     }
+    Ok(SeedStats::default())
 }
 
 /// What both kinds of seed share.

@@ -163,3 +163,147 @@ fn a_seed_keeps_symlinks_links_mtimes_and_raw_names() {
     seed_new(&app, &store2, &src);
     assert_eq!(stored(&app, &store2).2, root, "two seeds of one tree give one root ID");
 }
+
+const S_IFIFO: u32 = 0o010_000;
+
+/// Seed `src` into the new store `store` with `opts`.
+fn seed_opts(app: &slicefs::App, store: &Path, src: &Path, opts: &seed::SeedOptions) -> seed::SeedStats {
+    seed::run_seed_opts(app, store, src, opts).expect("the seed works")
+}
+
+/// The children of the directory `dir` (no `.` and `..`), in name order.
+fn children(meta: &DictMetadataStore, dir: InodeId) -> Vec<(Vec<u8>, InodeId)> {
+    let mut out = Vec::new();
+    meta.for_each_dir_entry_after_name(dir, None, &mut |name, ino, _| {
+        if name != b"." && name != b".." {
+            out.push((name.to_vec(), ino));
+        }
+        ControlFlow::Continue(())
+    })
+    .expect("the listing works");
+    out
+}
+
+#[test]
+fn hard_links_stay_links() {
+    let _dog = common::watchdog("hard_links_stay_links", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    for d in ["a", "b", "c"] {
+        std::fs::create_dir_all(src.join(d)).unwrap();
+    }
+    std::fs::write(src.join("a/f"), b"three names").unwrap();
+    std::fs::hard_link(src.join("a/f"), src.join("a/g")).unwrap();
+    std::fs::hard_link(src.join("a/f"), src.join("b/h")).unwrap();
+    std::fs::write(src.join("c/p"), b"two names").unwrap();
+    std::fs::hard_link(src.join("c/p"), src.join("c/q")).unwrap();
+    let store = dir.path().join("store");
+    let stats = seed_opts(&app, &store, &src, &seed::SeedOptions::default());
+    let (meta, cs, _) = stored(&app, &store);
+
+    let f = ino_at(&meta, b"a/f");
+    assert_eq!((ino_at(&meta, b"a/g"), ino_at(&meta, b"b/h")), (f, f), "one inode for the three names");
+    assert_eq!(meta.get_inode(f).unwrap().nlinks, 3);
+    assert_eq!(content_of(&meta, &cs, f), b"three names", "one content key");
+    let p = ino_at(&meta, b"c/p");
+    assert_eq!(ino_at(&meta, b"c/q"), p, "two names in one directory");
+    assert_eq!(meta.get_inode(p).unwrap().nlinks, 2);
+    assert_ne!(f, p);
+    assert_eq!((stats.files, stats.hard_links), (2, 3), "2 inodes stored, 3 further names");
+}
+
+#[test]
+fn hard_links_past_the_budget() {
+    let _dog = common::watchdog("hard_links_past_the_budget", LIMIT);
+    const N: usize = 5_000;
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("a")).unwrap();
+    std::fs::create_dir_all(src.join("b")).unwrap();
+    for i in 0..N {
+        let f = src.join(format!("a/f{i:05}"));
+        std::fs::write(&f, i.to_string()).unwrap();
+        std::fs::hard_link(&f, src.join(format!("b/g{i:05}"))).unwrap();
+    }
+    let store = dir.path().join("store");
+    // A map of 16 records of (dev, ino) to the stored inode in RAM.
+    let opts = seed::SeedOptions { scratch: Some(dir.path().join("scratch")), link_budget: Some(16 * 24), ..seed::SeedOptions::default() };
+    let stats = seed_opts(&app, &store, &src, &opts);
+    assert!(stats.links.spills > 0, "the map spilled: {:?}", stats.links);
+    assert!(stats.links.ram_high_water <= 16 * 24, "{:?}", stats.links);
+    assert_eq!((stats.files, stats.hard_links), (N as u64, N as u64));
+
+    let (meta, _, _) = stored(&app, &store);
+    let (a, b) = (ino_at(&meta, b"a"), ino_at(&meta, b"b"));
+    let (fa, fb) = (children(&meta, a), children(&meta, b));
+    assert_eq!((fa.len(), fb.len()), (N, N));
+    let mut inos = std::collections::BTreeSet::new();
+    for ((_, x), (_, y)) in fa.iter().zip(&fb) {
+        assert_eq!(x, y, "f and g of one index are one inode");
+        assert_eq!(meta.get_inode(*x).unwrap().nlinks, 2);
+        inos.insert(*x);
+    }
+    assert_eq!(inos.len(), N, "5,000 inodes");
+}
+
+#[test]
+fn fifos_are_stored_and_sockets_skipped() {
+    let _dog = common::watchdog("fifos_are_stored_and_sockets_skipped", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("f"), b"a file").unwrap();
+    let fifo = src.join("fifo");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is a valid NUL-terminated path that lives for the call.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o640) }, 0, "mkfifo: {}", std::io::Error::last_os_error());
+    let perms = std::os::unix::fs::PermissionsExt::mode(&std::fs::symlink_metadata(&fifo).unwrap().permissions()) & 0o7777;
+    let _sock = std::os::unix::net::UnixListener::bind(src.join("sock")).unwrap();
+    let store = dir.path().join("store");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).arg("seed").arg(&store).arg(&src).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "the seed works: {stderr}");
+    assert!(stderr.lines().any(|l| l.contains("skipped 1 socket")), "the note of the socket: {stderr}");
+
+    let (meta, _, _) = stored(&app, &store);
+    let m = meta.get_inode(ino_at(&meta, b"fifo")).unwrap();
+    assert_eq!(m.mode, S_IFIFO | perms, "the FIFO: mode {:o}", m.mode);
+    assert_eq!((m.size, m.nlinks), (0, 1));
+    assert!(meta.get_manifest(m.ino).map_or(true, |k| k.is_empty()), "a FIFO has no content");
+    assert!(meta.lookup_name(1, b"sock").is_err(), "the socket is skipped");
+    assert_eq!(counts(&meta, 1), (1, 0, 1), "(files, dirs, others): nothing else changes");
+}
+
+#[test]
+fn a_huge_directory_is_sorted_in_scratch() {
+    let _dog = common::watchdog("a_huge_directory_is_sorted_in_scratch", LIMIT);
+    const N: usize = 5_000;
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    // Names in no sorted order of their making; names that are prefixes of
+    // others.
+    for i in (0..N).rev() {
+        std::fs::write(src.join(format!("n{}", i * 7919 % N)), b"").unwrap();
+    }
+    std::fs::write(src.join("n"), b"a prefix of each name").unwrap();
+    let small = seed::SeedOptions { scratch: Some(dir.path().join("scratch")), name_budget: Some(100), ..seed::SeedOptions::default() };
+    let stats = seed_opts(&app, &dir.path().join("small"), &src, &small);
+    assert!(stats.name_spills >= 1, "the listing is sorted in scratch files: {stats:?}");
+    assert!(stats.names_in_ram_high_water <= 100, "names in RAM: {stats:?}");
+    let big = seed_opts(&app, &dir.path().join("big"), &src, &seed::SeedOptions::default());
+    assert_eq!(big.name_spills, 0);
+    assert!(big.names_in_ram_high_water > N, "{big:?}");
+
+    let (root_small, root_big) = (stored(&app, &dir.path().join("small")).2, stored(&app, &dir.path().join("big")).2);
+    assert_eq!(root_small, root_big, "the visit order is by name bytes, so the root ID does not depend on the budget");
+    let (meta, _, _) = stored(&app, &dir.path().join("small"));
+    let names: Vec<Vec<u8>> = children(&meta, 1).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names.len(), N + 1);
+    assert_eq!(meta.get_inode(ino_at(&meta, b"n")).unwrap().ino, 2, "the first name in byte order is the first inode");
+}
