@@ -427,8 +427,6 @@ impl<R: Read> Scanner<R> {
                     let n = h.size.checked_add(padding(h.size) as u64);
                     self.skip(n.ok_or(ScanError::BadNumber { offset: at, field: "size" })?, at)?;
                 }
-                b'S' => return Err(unsupported(at, "sparse member (GNU type S)", h.typeflag)),
-                b'M' => return Err(unsupported(at, "multi-volume member (GNU type M)", h.typeflag)),
                 b'0' | 0 | b'7' | b'1'..=b'6' => {
                     let x = x.map(|v| v.1);
                     let entry = self.entry(h, x.as_ref(), long_name.map(|v| v.1), long_link.map(|v| v.1), at)?;
@@ -661,6 +659,12 @@ fn parse_header(b: &[u8; BLOCK], at: u64) -> Result<Header, ScanError> {
         return Err(ScanError::BadChecksum { offset: at });
     }
 
+    // Refused types first: GNU tar writes an `M` header with no magic.
+    match b[156] {
+        b'S' => return Err(unsupported(at, "sparse member (GNU type S)", b'S')),
+        b'M' => return Err(unsupported(at, "multi-volume member (GNU type M)", b'M')),
+        _ => {}
+    }
     let posix = &b[257..263] == b"ustar\0";
     if !posix && &b[257..263] != b"ustar " {
         return Err(ScanError::BadMagic { offset: at });
