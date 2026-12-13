@@ -1,9 +1,9 @@
 ### Breaking changes
 
-- The store format changed. There is no backward compatibility: old stores are not readable. This release cannot read a store of an older format. For example, it refuses a store of the last tagged release (store format 7). There is no migration tool. To keep the files of an old store, copy them out with the old release, then make a new store with `slicefs seed`. See `docs/user/upgrade.md`.
+- The store format changed. There is no backward compatibility: old stores are not readable. This release cannot read a store of an older format. For example, it refuses a store of the tag before this release (store format 7). There is no migration tool. To keep the files of an old store, copy them out with the old release, then make a new store with `slicefs seed`. See `docs/user/upgrade.md`.
 - The message of the refusal names the format of the store.
 - `slicefs snapshot` and the snapshot options of `slicefs mount` are removed. Use tags: `slicefs root commit --snapshot` and `slicefs root clone --kind tag`.
-- `slicefs root set` and `slicefs root unset` are refused. A store writes the properties of a ref one time, when it makes the ref.
+- `slicefs rehash` does not change a store in place now. It writes a copy: `slicefs rehash SRC DST` with `--to` or `--chunk-profile`. SRC does not change.
 
 ### Remote store layout: packs and snapshot objects
 
@@ -26,7 +26,7 @@
 ### Mount of a fixed commit
 
 - `slicefs mount --root REF` of a tag or a pin is a read-only mount of one commit. It takes no store lock, and it writes only its hold lease (a record that tells collectors to keep the commit).
-- The mount reads the metadata of the commit from the snapshot object of the commit, with one GET (one read request) on S3. A test on an S3 stub counted the requests.
+- The mount reads the metadata of the commit from the snapshot object of the commit. A small snapshot object is read whole with one GET (one read request) on S3. A large one is read in parts, with one GET for each part. A test on an S3 stub counted one snapshot GET at the open of a tag mount.
 - The mount tells the kernel to keep attributes, names, directory lists and file data for 365 days. A second read, `stat` or `ls` then sends no request to the mount. A test checked this on Linux FUSE. It was not tested on macOS.
 
 ### Names at commit
@@ -70,11 +70,12 @@
 - The release has a CycloneDX SBOM (software bill of materials), `SAFETY-REPORT.md` and the safety reports archive.
 - The pipeline checks that the tag, `Cargo.toml` and `slicefs --version` agree. It stops when `cargo audit` finds a known advisory. It tests the shipped binaries and mounts a Linux binary before the upload.
 
-### Earlier changes since the last tag
+### Earlier changes since the tag before this release
 
-The last tag has no GitHub release. These changes came after it:
+The tag before this release has no GitHub release. These changes came after that tag:
 
 - Commits and refs: branches, tags, pins and temporary branches. The commands are `slicefs root` (`create`, `list`, `clone`, `keep`, `delete`, `log`, `commit`, `tar`) and `slicefs pin` (`add`, `list`, `rm`). See `docs/user/roots.md`.
+- `slicefs root set` and `slicefs root unset` are refused: a store writes the properties of a ref one time, when it makes the ref.
 - Mount options for refs: `--root REF`, `--commit HASH --temp` and `--read-only`.
 - One storage engine with a directory backend and an S3 backend. Give `s3://BUCKET/PREFIX` and `--local-dir DIR`. The release binaries have the S3 feature. The S3 server must support conditional writes.
 - A TOML configuration file (`--config FILE`) and `SLICEFS_*` variables. See `docs/user/config.md`.

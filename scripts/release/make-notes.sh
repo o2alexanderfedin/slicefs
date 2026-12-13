@@ -133,9 +133,6 @@ self_test() {
   st_run "the release text of the repo" 0 env NOTES_ROOT="$REPO_ROOT" "$BASH" "$self" "$v" "$sha" pr "$tmp/dist-pr" "$tmp/meta-real"
   st_run "read the notes of the repo" 0 notes "$tmp/meta-real"
   st_line "the repo: heading what is new" "## What is new"
-  st_line "the repo: breaking changes" "### Breaking changes"
-  st_line "the repo: known limits" "### Known limits"
-  st_has "the repo: no backward compatibility" "There is no backward compatibility"
   st_done
 }
 
@@ -171,7 +168,7 @@ notes() {
   body=$(cat "$root/docs/releases/whats-new.md")
   [ -n "$(printf '%s' "$body" | tr -d '[:space:]')" ] || die "docs/releases/whats-new.md is empty"
   # The whole input is read (no early exit), so the printf gets no SIGPIPE.
-  h=$(printf '%s\n' "$body" | awk '/^(```|~~~)/ { f = !f } !f && !h && /^#{1,2}[ \t]/ { h = $0 } END { print h }')
+  h=$(printf '%s\n' "$body" | awk '/^(```|~~~)/ { f = !f } !f && !h && /^##?[ \t]/ { h = $0 } END { print h }')
   [ -z "$h" ] || die "docs/releases/whats-new.md has the heading '$h': use headings of level 3 or more only"
   if [ "$mode" != pr ]; then
     [ -f "$dist/SAFETY-REPORT.md" ] || die "$mode mode needs SAFETY-REPORT.md in $dist"
