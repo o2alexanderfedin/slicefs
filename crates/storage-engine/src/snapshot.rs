@@ -139,7 +139,7 @@ const NODE_HEAD: usize = ID + 1 + 4;
 /// A location entry: id, pack index, offset, stored, raw, kind.
 pub const LOC_ENTRY: usize = ID + 4 + 4 + 4 + 4 + 1;
 /// A dictionary entry: pack key, pack length.
-const DICT_ENTRY: usize = ID + 8;
+pub const DICT_ENTRY: usize = ID + 8;
 /// The bytes that the first read takes: the tail, the roots of a small
 /// object, or all of it.
 pub const FIRST_READ: u64 = 64 << 10;
