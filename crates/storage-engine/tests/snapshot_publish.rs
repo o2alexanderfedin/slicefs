@@ -754,15 +754,18 @@ fn adopted_snapshot_tag_keeps_its_packs() {
     assert!(source.packs.iter().any(|p| dict.contains(p)), "the tag names a pack of the source");
 }
 
-/// #531, a pack that a round condemned before the writer held it: the writer
-/// cannot save it, so the build waits for the end of the round and uses the
-/// packs of its moved/ record. The tag names no pack of a moved/ record.
+/// #531 and #540, a pack that a round condemned before the writer held it,
+/// with a collector `--grace` longer than `expire` and `renew`: the writer
+/// cannot save the pack, and the round writes no moved/ record for a long
+/// time. The build does not wait for the round: it copies the objects that
+/// it needs to new packs of the writer, at once. The tag names no pack of a
+/// moved/ record and no condemned pack.
 #[test]
-fn an_adopted_snapshot_tag_waits_for_a_round_that_condemned_its_pack() {
-    let _dog = watchdog("an_adopted_snapshot_tag_waits_for_a_round_that_condemned_its_pack", LIMIT);
+fn an_adopted_snapshot_tag_does_not_wait_for_a_round_that_condemned_its_pack() {
+    let _dog = watchdog("an_adopted_snapshot_tag_does_not_wait_for_a_round_that_condemned_its_pack", LIMIT);
     const S: Duration = Duration::from_secs(1);
-    // The writer starts after the round has condemned; the round waits 20 s
-    // between its condemn and its doom.
+    // The writer starts after the round has condemned; the round waits its
+    // grace between its condemn and its doom.
     let sim = Sim::new(1, move |c, _| match c.actor {
         0 if c.number == 0 => Fate::Stall(5 * S),
         _ => Fate::Go,
@@ -776,10 +779,11 @@ fn an_adopted_snapshot_tag_waits_for_a_round_that_condemned_its_pack() {
     let source = w.commit(root, 2, b"source").unwrap();
     w.close().unwrap();
 
-    let opts = CollectOptions { grace: 20 * S, ..model::options() };
+    let grace = 2 * (s.t.expire + s.t.renew);
+    let opts = CollectOptions { grace, ..model::options() };
     let done = Arc::new(std::sync::Mutex::new(Collected::default()));
     let got = done.clone();
-    let took = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+    let took = Arc::new(std::sync::Mutex::new((Duration::MAX, WriterId(0))));
     let time = took.clone();
     sim.run(vec![
         Box::new(move |h| {
@@ -788,7 +792,7 @@ fn an_adopted_snapshot_tag_waits_for_a_round_that_condemned_its_pack() {
             let w = Writer::open_bare(&s).unwrap();
             let start = s.clock.now();
             w.publish_from_with_snapshot("t", &from, root, 2, b"tag", &TestRefs).unwrap();
-            *time.lock().unwrap() = s.clock.now() - start;
+            *time.lock().unwrap() = (s.clock.now() - start, w.id());
             w.close().unwrap();
             from.close().unwrap();
         }),
@@ -800,8 +804,8 @@ fn an_adopted_snapshot_tag_waits_for_a_round_that_condemned_its_pack() {
     assert!(round.copied > 0 && round.packs > 0, "the round moved a pack of the source: {round:?}");
     let moved = |p: &PackName| s.values.get(Space::Moved, &p.key.to_string()).unwrap().is_some();
     assert!(source.packs.iter().any(moved), "a pack of the source has a moved/ record");
-    let took = *took.lock().unwrap();
-    assert!(took >= 10 * S, "the publish waited for the round: {took:?}");
+    let (took, writer) = *took.lock().unwrap();
+    assert!(took < s.t.poll, "the publish did not wait for the round: {took:?}");
 
     let tag = s.tag("t").unwrap();
     let object = open_snap(&*s.packs, &s, tag.snap.expect("the tag has a snapshot object"));
@@ -811,6 +815,8 @@ fn an_adopted_snapshot_tag_waits_for_a_round_that_condemned_its_pack() {
         assert!(storage_engine::read_table(&*s.packs, *p).is_ok(), "the pack {p} of the dictionary is gone");
         assert!(!moved(p), "the pack {p} of the dictionary has a moved/ record");
     }
+    let own = |p: &&PackName| storage_engine::read_table(&*s.packs, **p).unwrap().origin.writer == writer;
+    assert!(dict.iter().any(|p| own(&p)), "the tag names a new pack of the writer: {dict:?}");
     s.delete_branch("a").unwrap();
     collect(&s, &TestRefs, &model::options()).unwrap();
     let r = Reader::open_tag(&s, "t", false).unwrap();
