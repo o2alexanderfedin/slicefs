@@ -126,7 +126,9 @@ For the details, see "Crash tests" in
 |---|---|
 | Size of one file | 1 TiB. A write or a truncate past it fails with `EFBIG`. |
 | Chunk sizes (FastCDC) | 4/8/32 KiB (minimum, average, maximum) by default. `slicefs seed --chunk-profile` sets other sizes for a new store. A store keeps its sizes for its life. |
-| Length of one name | 255 bytes |
+| Length of one name | 1 to 255 bytes. A name is bytes: it can be UTF-8 or not. It has no 0 byte and no `/`. |
+| New names on a writable mount | UTF-8 only. A name that is not UTF-8 gives `EINVAL` in create, mkdir, mknod, symlink (name and target), link, rename (both names), unlink and rmdir ([#555](https://github.com/o2alexanderfedin/slicefs/issues/555)). Thus a writable mount cannot remove or rename such a name from a seed. A read of such a name works. |
+| Metadata of one member of a tar archive (`slicefs import`) | 1 MiB (pax records, GNU long names) |
 | Length of one xattr name | 1 to 255 bytes |
 
 ### Memory (mount options)
@@ -237,6 +239,24 @@ object damages. See [Check a store with scrub](scrub.md).
   stopped by the OOM killer. The defaults do not read that limit.
 - [#92](https://github.com/o2alexanderfedin/slicefs/issues/92): one mount
   per store at a time.
+- [#555](https://github.com/o2alexanderfedin/slicefs/issues/555): a
+  writable mount refuses a new name that is not UTF-8 (see "Files and
+  names" above).
+- [#547](https://github.com/o2alexanderfedin/slicefs/issues/547): the open
+  of a mount on S3 reads the store header 5 times. A tag mount still reads
+  its snapshot object with one GET.
+- [#566](https://github.com/o2alexanderfedin/slicefs/issues/566): each put
+  makes a new zstd context. This uses most of the time of a seed, so
+  `seed --jobs` gives only a small gain.
+- [#573](https://github.com/o2alexanderfedin/slicefs/issues/573): the page
+  cache of a snapshot object drops the oldest page first. A page that each
+  lookup uses can be read again: on S3, one more GET.
+- [#557](https://github.com/o2alexanderfedin/slicefs/issues/557) and
+  [#569](https://github.com/o2alexanderfedin/slicefs/issues/569): some lists
+  get larger with the count of packs in the store: the packs of a snapshot
+  build, the list of all packs of a collector round, and the pack table of a
+  reader. The pack list of a commit has no such limit: it is stored in
+  pages.
 - GC keeps a bad object while a file or a ref uses it. Delete the files that
   use it first. See "What to do after damage" in
   [scrub.md](scrub.md#what-to-do-after-damage).

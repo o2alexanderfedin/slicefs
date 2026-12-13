@@ -6,8 +6,8 @@ This page lists the pages of the user guide. It also tells you how to make a sto
 
 | Page | What it tells you |
 |---|---|
-| This page | Make a store (`seed`), `mount`, `unmount`, `stats`, `rehash`, and S3 stores. |
-| [Branches, tags and pins](roots.md) | The `slicefs root` and `slicefs pin` commands, a mount of a ref, `slicefs gc` and the expiry of refs. |
+| This page | Make a store (`seed`), store a tar archive (`import`), `mount`, `unmount`, `stats`, `rehash`, and S3 stores. |
+| [Branches, tags and pins](roots.md) | The `slicefs root` and `slicefs pin` commands, `slicefs root tar`, a mount of a ref, `slicefs gc` and the expiry of refs. |
 | [Refs, leases, holds and journals](refs-overview.md) | How writer leases, reader holds and local journals keep data safe. |
 | [Check a store with scrub](scrub.md) | `slicefs scrub` and what to do after it finds damage. |
 | [Configuration](config.md) | The configuration file, the `SLICEFS_*` variables and which value wins. |
@@ -33,11 +33,38 @@ slicefs seed [OPTIONS] <STORE> <SOURCE_DIR>
 - `--name NAME` sets the name of the tag. With `--name`, a seed into a new store also makes a tag, not a branch. Without `--name`, the name of the tag is the text of its ID. If a tag of the same tree has the name, the seed is successful: it prints the ID of that tag and writes a note to stderr. If a different ref has the name, the seed fails with exit code 1 and makes no tag.
 - `--dedup-from REF` gives a ref whose snapshot object `seed` reads. `seed` uses it to find objects that are in the store, and it does not store these objects again. To give more refs, use the option again, newest ref first. Each ref must have a snapshot object: a tag, or a branch whose last commit a seed made. If a ref has no snapshot object, the seed fails before it writes. This option finds objects of all sizes. If an object is not in the dedup map of small objects, `seed` finds it in the location table of a snapshot object.
 - `--jobs N` sets the number of files that `seed` reads, cuts into chunks and stores at the same time. `N` is 1 or more. The default is the number of CPUs, but not more than 8. `N` does not change the result: for the same files, `seed` makes the same tree (the same root ID) at each value of `N`.
+- `--tar-view` also stores the canonical tar of the seeded tree (a tar view) and links it from the commit. The view holds the tar headers and the IDs of the file chunks, so no file data is stored two times. `slicefs root tar` and `mount --tar` then give these bytes with no tar work (see [roots.md](roots.md#slicefs-root-tar-store-ref--o-file)). With `--name N`, if the tag `N` has the same tree but no view or another view, the seed fails: `the tag N exists with the same tree but has no tar view; use another name`.
 - `--hash NAME` sets the hash of the object IDs: `blake3-256` (the default) or `sha256`.
 - `--chunk-profile MIN/AVG/MAX` sets the FastCDC chunk sizes (the sizes of the content-defined chunks) in KiB. Each value is a power of two, and `MAX` is at most 16384 (16 MiB). The default is `4/8/32`.
 - `--boundary-salt random|HEX` sets a salt for the cut points of the metadata trees: `random`, or 64 lowercase hex digits. The default is no salt.
 
 The hash, the chunk profile and the salt are fixed for the life of the store. To change the hash or the chunk profile, copy the store with [`slicefs rehash`](#copy-a-store-slicefs-rehash).
+
+`seed` keeps these facts of the source files:
+
+- It does not follow a symlink. It stores the symlink and its target.
+- It stores a hard link as one file with more than one name.
+- It keeps the mtime of each directory.
+- It keeps a name that is not UTF-8 as its bytes. A mount reads such a name. A writable mount cannot make, rename or remove such a name (see [limits.md](limits.md#files-and-names)).
+- It stores FIFOs and devices. It does not store a socket, and it writes `seed: skipped 1 socket` (or `seed: skipped N sockets`) on stderr.
+
+With `--dedup-from`, `seed` writes the counts of the lookups on stderr: `dedup-from: N objects found in the base snapshots (R reads, U bases not read)`.
+
+## Store a tar archive: `slicefs import`
+
+```text
+slicefs import [OPTIONS] <STORE> <INPUT>
+```
+
+`import` reads a tar archive (ustar, GNU or pax) and stores its tree as a new tag with a snapshot object and no parent, as a seed into a store with data does. `INPUT` is a file, or `-` for stdin: the command reads the archive in one pass. If the store is not there, `import` makes it with the default header (hash `blake3-256`, chunk profile 4/8/32 KiB). `import` has no `--hash` and no `--chunk-profile`. The command prints the ID of the tag, and the name if the tag has one.
+
+- `--name NAME`, `--dedup-from REF` and the name rule are the same as for `seed`.
+- `--tar-view` also keeps the bytes of the archive as the tar view of the commit. `slicefs root tar` then writes the input bytes again, also the bytes after the end blocks. No file data is stored two times.
+- A later member at the same path wins.
+- An absolute path, a `..` part, or a hard link to a path that is not in the tree yet makes the import fail. Then the command exits with code 1, makes no tag, and prints `slicefs import error: import: the member at byte OFF (PATH): CAUSE`.
+- The import refuses sparse members, members of a multi-volume archive, and archives that end before the two zero blocks.
+
+The rules of the tar view are in [tar-view.md](../design/tar-view.md).
 
 ## Mount a store: `slicefs mount`
 
@@ -69,6 +96,7 @@ The most used options:
 | `--gc-interval SECS` | `0` (off) | Run the collector in a thread of a writable mount. See [roots.md](roots.md#space-and-cleanup). |
 | `--allow-other` | off | Let other users use the mount. |
 | `--root REF`, `--commit HASH --temp`, `--read-only` | - | Mount another ref. See [roots.md](roots.md#mount-a-ref). |
+| `--root REF --tar` | off | Show the stored tar view of a tag or a pin as one read-only file. See [roots.md](roots.md#the-tar-view-as-a-file---tar). |
 | `--force-takeover` | off | Take a branch at once from another writer. See [refs-overview.md](refs-overview.md#writer-leases). |
 | `--backend fskit` | `fskit` | macOS only. FSKit is the only FUSE-T backend. `nfs` and `smb` are refused. |
 

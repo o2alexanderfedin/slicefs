@@ -7,7 +7,7 @@ This page explains how the parts of a SliceFS store fit together: refs, writer l
 A ref is a name for one commit. SliceFS names are engine names (names of the store engine).
 
 - A branch has one record in the space `branch/`. The record holds the head commit and the lease of the writer.
-- A tag has one record in the space `name/`. A tag is made once. Its commit does not change.
+- A tag has one record in the space `name/`. A tag is made once. Its commit does not change. `root commit --snapshot`, `root clone --kind tag`, `slicefs seed` into a store with data, and `slicefs import` make tags.
 - A pin is a tag with the name `pin/<uuid>`. A pin can have an end time.
 - A temp branch is a branch with the name `tmp/<uuid>` and an end time.
 - The prefix `sys/` is for the store itself (the format tag and the marker of a rehash). A user cannot make a name with `pin/`, `tmp/` or `sys/` at the start.
@@ -90,6 +90,8 @@ The collector frees a pack when no root reaches it. The roots are:
 | A branch | Its head commit. |
 | A lease | The commits that it holds (a reader), and the packs that it saves (a writer). A writer that makes a branch, a tag or a pin from an older commit pins each object of that commit, so it saves the packs of the commit. |
 | A tag that a writer publishes now | Its commit, until the tag is made. |
+
+A commit keeps its tree, and its tar view when it has one (`seed --tar-view`, `import --tar-view`). A commit also names the packs that hold its objects: a plain commit through a pack-list object, a tag with a snapshot object through that object. The collector keeps these objects while the commit lives. A `seed` and an `import` renew their lease while they run, so a long seed keeps its packs.
 
 The collector does not follow commit parents. A parent that no ref holds is freed. `root log` then prints `older commits were removed by the collector`.
 
