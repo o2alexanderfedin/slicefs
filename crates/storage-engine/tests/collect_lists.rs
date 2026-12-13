@@ -8,13 +8,16 @@
 //! simulator, and has a real-time watchdog.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use storage::mem_shared::MemShared;
-use storage::{PackName, SharedPacks};
+use storage::{PackName, SharedPacks, SnapName};
+use storage_engine::conformance::model;
+use storage_engine::conformance::sim::{Fate, Host, Sim};
 use storage_engine::conformance::{TestRefs, collect_peak, node};
 use storage_engine::pack_list::{PackListCfg, commit_objects, commit_pack_vec};
-use storage_engine::{Clock, CollectOptions, Collected, ManualClock, ObjectId, Reader, Store, Writer};
+use storage_engine::{Clock, CollectOptions, Collected, Commit, ManualClock, ObjectId, Reader, Store, Tuning, Writer};
 
 const LIMIT: Duration = Duration::from_secs(300);
 const STEP: Duration = Duration::from_secs(1);
@@ -177,4 +180,206 @@ fn a_round_over_long_lists_keeps_its_named_set_on_disk() {
         "tracer: {} named packs, peak {} names in RAM with a budget of {budget}, {} with the default; {:?}",
         small.named, small.peak, big.peak, small.done
     );
+}
+
+/// One collector round, with the clock moved while it waits.
+fn round(s: &Store, clock: &ManualClock) -> Collected {
+    let o = CollectOptions { grace: Duration::from_secs(30), ..CollectOptions::default() };
+    clock.drive(STEP, ROUND, || storage_engine::collect(s, &TestRefs, &o).unwrap())
+}
+
+/// True when the object is in the store.
+fn there(s: &Store, name: SnapName) -> bool {
+    let mut b = [0u8; 1];
+    s.packs.snap_read(name, 0, &mut b).is_ok()
+}
+
+/// The names of the objects of the list of a commit.
+fn objects(s: &Store, c: &Commit) -> BTreeSet<SnapName> {
+    let mut out = BTreeSet::new();
+    commit_objects(s, c, &mut |n| {
+        out.insert(n);
+    })
+    .unwrap();
+    out
+}
+
+/// D-10: commit A and commit B of a branch share list pages. The branch
+/// moves past both, and a hold keeps A. Rounds keep the shared pages (A
+/// names them) and free the pages that only B names. After the hold ends,
+/// the shared pages go through condemn, doom and delete too.
+#[test]
+fn a_shared_page_lives_while_one_commit_names_it() {
+    let _dog = watchdog("a_shared_page_lives_while_one_commit_names_it", LIMIT);
+    let (s, _, clock) = driven();
+    let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+    let (root_a, ids_a) = tree(&w, 10, 2_000);
+    let a = w.commit(root_a, 1, b"").unwrap();
+    let held = Reader::open_branch(&s, "b", true).unwrap();
+    assert_eq!(held.commit().mark, a.mark);
+    let (root_b, _) = tree(&w, 11, 1);
+    let b = w.commit(root_b, 1, b"").unwrap();
+    // So many new packs that each page of the head changes.
+    let (root_c, _) = tree(&w, 12, 3_000);
+    let c = w.commit(root_c, 1, b"").unwrap();
+    w.close().unwrap();
+    let (oa, ob, oc) = (objects(&s, &a), objects(&s, &b), objects(&s, &c));
+    let shared: Vec<SnapName> = oa.intersection(&ob).filter(|o| !oc.contains(o)).copied().collect();
+    let only_b: Vec<SnapName> = ob.iter().filter(|o| !oa.contains(o) && !oc.contains(o)).copied().collect();
+    assert!(shared.len() > 2, "{} pages of A and B that the head does not have", shared.len());
+    assert!(!only_b.is_empty(), "B has an index of its own");
+
+    let mut snaps = 0;
+    for _ in 0..2 {
+        snaps += round(&s, &clock).snaps;
+        held.renew().unwrap();
+    }
+    for o in &shared {
+        assert!(there(&s, *o), "the page {o} that the held commit shares with B is there");
+    }
+    for o in &only_b {
+        assert!(!there(&s, *o), "the object {o} that only B names is gone");
+    }
+    assert!(oa.iter().chain(&oc).all(|o| there(&s, *o)), "the lists of A and of the head are there");
+    for id in ids_a.iter().chain([&root_a]) {
+        held.get(id).unwrap();
+    }
+    held.close().unwrap();
+
+    for _ in 0..2 {
+        snaps += round(&s, &clock).snaps;
+    }
+    for o in oa.iter().filter(|o| !oc.contains(o)) {
+        assert!(!there(&s, *o), "the object {o} of A is gone after its hold");
+    }
+    assert!(oc.iter().all(|o| there(&s, *o)), "the list of the head is there");
+    let freed = oa.union(&ob).filter(|o| !oc.contains(o)).count() as u64;
+    assert!(snaps >= freed, "{snaps} objects deleted, {freed} expected");
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    r.get(&c.root).unwrap();
+}
+
+/// The simulator: a store as a host of the simulator sees it, with small
+/// list pages, and an object of 64 bytes or more in a pack of its own.
+fn sim_store(h: &Arc<Host>) -> Store {
+    let mut s = model::store(h);
+    s.t = Tuning {
+        expire: Duration::from_secs(60),
+        renew: Duration::from_secs(5),
+        poll: Duration::from_secs(1),
+        pack_list: SMALL,
+        small_object_max: 32,
+        large_object_min: 64,
+        // The most of a pack of the simulator.
+        pack_bytes: 1 << 20,
+        max_object: 1 << 16,
+        ..Tuning::default()
+    };
+    s
+}
+
+/// The list objects (pages and indexes) in the store.
+fn list_objects(s: &Store) -> BTreeSet<SnapName> {
+    let mut out = BTreeSet::new();
+    s.packs
+        .snap_each(&mut |n| {
+            out.insert(n);
+            Ok(())
+        })
+        .unwrap();
+    out
+}
+
+/// D-10, a crash point of the simulator: a branch writer writes list pages
+/// and stalls in its build, while another thread of its process renews its
+/// lease. Then its process ends before the swap that names the list. A round
+/// in the stall keeps the pages: their origin is at the floor of the live
+/// writer or above (in flight). After the lease ends, rounds delete all list
+/// objects of the crash.
+#[test]
+fn a_crash_before_the_swap_leaves_list_objects_that_rounds_free() {
+    let _dog = watchdog("a_crash_before_the_swap_leaves_list_objects_that_rounds_free", LIMIT);
+    const S: Duration = Duration::from_secs(1);
+    // The actor of the writer. Its renewer calls through its host too.
+    let writer = 0;
+    let mut writes = 0u64;
+    let mut stalled = false;
+    let renewing = Arc::new(AtomicBool::new(true));
+    let renews = renewing.clone();
+    let sim = Sim::new(1, move |c, _| {
+        if c.actor != writer {
+            return Fate::Go;
+        }
+        if c.op == "snap_write" {
+            writes += 1;
+            // The third list object of the commit.
+            if writes == 3 {
+                stalled = true;
+                return Fate::Stall(40 * S);
+            }
+        }
+        // The swap of the commit, after the last renewal.
+        match stalled && !renews.load(Ordering::SeqCst) && c.op == "swap" && c.key == "branch/b" {
+            true => Fate::Kill,
+            false => Fate::Go,
+        }
+    });
+    let shared: Arc<Mutex<Option<Arc<Writer>>>> = Arc::default();
+    let (mine, other) = (shared.clone(), shared.clone());
+    let seen: Arc<Mutex<(BTreeSet<SnapName>, Collected)>> = Arc::default();
+    let out = seen.clone();
+    sim.run(vec![
+        Box::new(move |h: Arc<Host>| {
+            let s = sim_store(&h);
+            let w = Arc::new(Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap());
+            *mine.lock().unwrap() = Some(w.clone());
+            let (root, _) = tree(&w, 1, 300);
+            assert!(w.commit(root, 1, b"").is_err(), "the process ends before the swap");
+            assert!(h.is_killed());
+        }),
+        Box::new(move |h| {
+            // Another thread of the process of the writer: it renews in the
+            // stall (until 36 s), and then ends.
+            let s = sim_store(&h);
+            let w = loop {
+                if let Some(w) = other.lock().unwrap().clone() {
+                    break w;
+                }
+                s.clock.sleep(S);
+            };
+            for _ in 0..7 {
+                s.clock.sleep(5 * S);
+                w.renew().unwrap();
+            }
+            renewing.store(false, Ordering::SeqCst);
+        }),
+        Box::new(move |h| {
+            let s = sim_store(&h);
+            // In the stall: some list objects are written, none is named.
+            s.clock.sleep(20 * S);
+            let left = list_objects(&s);
+            let during = storage_engine::collect(&s, &TestRefs, &model::options()).unwrap();
+            for o in &left {
+                assert!(there(&s, *o), "the object {o} of the live writer is there");
+            }
+            *out.lock().unwrap() = (left, during);
+        }),
+    ]);
+    let (left, during) = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(left.len() >= 2, "{} list objects in the stall", left.len());
+    assert_eq!(during.snaps, 0, "a round in the stall deletes no list object");
+    // All actors have ended: the writer died at its swap, and its lease ends
+    // in the next round.
+    let s = sim_store(&sim.outside());
+    let mut after = Collected::default();
+    for _ in 0..2 {
+        after.snaps += storage_engine::collect(&s, &TestRefs, &model::options()).unwrap().snaps;
+        s.clock.sleep(s.t.expire + s.t.poll);
+    }
+    let now = list_objects(&s);
+    assert!(now.is_empty(), "{} list objects of the crash are left", now.len());
+    assert!(after.snaps >= 3, "{} list objects deleted", after.snaps);
+    assert!(s.branch("b").is_err(), "no commit landed");
+    let wrong = model::check_end(&sim, &model::Shared::default());
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
