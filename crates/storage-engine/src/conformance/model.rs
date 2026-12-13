@@ -202,19 +202,24 @@ pub fn adopter(host: Arc<Host>, log: Shared, seed: u64, rounds: u64) {
                 done = publish();
             }
             match done {
-                Ok(c) => note(&log, |l| {
+                Ok(c) => {
+                    // A store call runs before the lock of the log: the sim
+                    // lets one actor run at a time, and another actor can
+                    // wait for the log.
+                    let packs = commit_pack_vec(&store, &c).unwrap_or_default();
+                    note(&log, |l| {
                     let own = w.own_packs();
                     l.published += 1;
                     l.snapshots += u64::from(c.snap.is_some());
                     l.adopted += 1;
-                    let packs = commit_pack_vec(&store, &c).unwrap_or_default();
                     l.copied += u64::from(packs.iter().any(|p| own.contains(p)));
                     if let Some(old) = l.tags.insert(name.clone(), c.mark)
                         && old != c.mark
                     {
                         l.wrong.push(format!("{name} has two winners"));
                     }
-                }),
+                    })
+                }
                 Err(Error::NameTaken) => note(&log, |l| l.taken += 1),
                 Err(e) => return Err(e),
             }
