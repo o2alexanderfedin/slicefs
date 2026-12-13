@@ -113,7 +113,7 @@ slicefs unmount [--store <STORE>] <MOUNTPOINT>
 The command does these steps:
 
 1. It tries a soft unmount: `fusermount3 -u`, then `fusermount -u`, then `umount`. If one works, it prints `Unmounted <mountpoint>`.
-2. If no soft unmount works, it prints `Soft unmount failed -- killing processes...`. It sends SIGTERM to each process that has a file open below the mount point (it finds them with `lsof +D`). On macOS, it also stops the FUSE-T server of this mount point (and of no other mount point).
+2. If no soft unmount works, it reads the mount table of the kernel. If the table does not have the mount point, the command stops with an error, and it stops no process. Else it prints `Soft unmount failed -- killing processes...`. It sends SIGTERM to each process that has a file open below the mount point (it finds them with `lsof +D`). On macOS, it also stops the FUSE-T server of this mount point (and of no other mount point).
 3. Then it tries a force unmount: on macOS `diskutil unmount force`, then `umount -f`; on Linux `fusermount3 -uz`, `fusermount -uz`, then `umount -l`. If one works, it prints `Force-unmounted <mountpoint>`.
 4. It waits until the mount process stops, at most 30 s. The mount process stops after its last commit and after it gives back the lease of its branch.
 
@@ -123,7 +123,8 @@ With `--store`, the command waits until no mount of this machine uses the store.
 
 Errors:
 
-- `Failed to unmount <mountpoint>. Try: sudo diskutil unmount force <mountpoint>`: no unmount step worked.
+- `Failed to unmount <mountpoint>. Try: sudo diskutil unmount force <mountpoint>` (macOS) or `Failed to unmount <mountpoint>. Try: sudo umount -l <mountpoint>` (Linux): no unmount step worked.
+- `<mountpoint> is not mounted; no process was stopped.`: the soft unmount failed, and the mount table does not have the path. Step 2 and step 3 do not run.
 - `<mountpoint> is unmounted, but <store> is still in use 30 s later: the SliceFS daemon has not exited. Wait for the daemon, or end it.`
 
 ## Look at a store: `slicefs stats`

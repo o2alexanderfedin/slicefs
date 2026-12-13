@@ -70,7 +70,8 @@ pub fn timed_commit(fs: &SliceFsFilesystem, gate: &RwLock<()>) -> Result<Option<
 /// outcome of the commit. As [`timed_commit`], `Ok(None)` and no
 /// commit when the file system is shut down (checked before and after the
 /// gate), so no commit comes after the final commit of the unmount. It
-/// returns after the objects, the root record and the registry are synced.
+/// returns after the objects are durable and the commit of the branch has
+/// moved its head (`ChunkStore::commit_branch`).
 /// The caller holds the head lock `head` (`SliceFsFilesystem::hold_head`),
 /// and can keep it after the commit, up to the tag of `--snapshot`.
 pub fn commit_now(
