@@ -452,6 +452,23 @@ pub(crate) fn load_read_only_at(
     Ok((meta, io))
 }
 
+/// The file system of the tar view of the commit of the held ref `info`
+/// (`--tar`, OBJ-07): read through `cs`, the front of the hold. The file is
+/// owned by the owner of the root directory of the commit. `Ok(None)` when
+/// the commit has no stored view.
+fn tar_view_of(
+    meta: &DictMetadataStore,
+    cs: &Arc<chunk_store::ChunkStore>,
+    info: &metadata::names::RefInfo,
+    head: Option<&metadata::commit::Head>,
+) -> Result<Option<crate::tar::mount::TarViewFs>, Box<dyn std::error::Error>> {
+    use slicefs_traits::metadata::MetadataStore;
+    let head = head.ok_or("the ref has no commit")?;
+    let root = meta.get_inode(meta.root_ino())?;
+    let name = crate::tar::mount::file_name(info.name(), &info.id.to_string());
+    Ok(crate::tar::mount::TarViewFs::of_commit(Arc::clone(cs), &head.commit, &name, (root.uid, root.gid))?)
+}
+
 /// The node ID of a store header: every commit object of the store carries
 /// it. A header always has one (the parse refuses a format 9 header with no
 /// node line); `None` is a store with no header at all.
@@ -649,6 +666,11 @@ pub struct StartArgs {
     /// 0: the mount shows the commit that it opened, for ever). Refused with no
     /// `read_only`, and with a store that this release can only read.
     pub follow_interval_secs: Option<u64>,
+    /// `--tar` (OBJ-07, plan 49-19): with `root` naming a tag or a pin, the
+    /// mount shows one read-only file, the stored tar view of the commit
+    /// ([`crate::tar::mount::TarViewFs`], in [`Started::tar`]). A commit with
+    /// no view, a branch and every other ref mix are refused.
+    pub tar: bool,
     /// The times and the printer of the lease. The default is what a mount
     /// uses; a test gives short times and a sink that it reads.
     #[doc(hidden)]
@@ -708,6 +730,11 @@ pub struct Started {
     pub config: Config,
     /// The open decision of the store header.
     pub access: header::Access,
+    /// The file system of a `--tar` mount: one file, the stored tar view of
+    /// the commit, read through the front of `fs` (one hold). [`run_mount`]
+    /// serves it in place of `fs`; its `destroy` shuts `fs` down. `None` for
+    /// every other mount.
+    pub tar: Option<crate::tar::mount::TarViewFs>,
     /// The clone of `fs` that stops the flusher (`None`: no flusher started).
     flusher_fs: Option<Arc<SliceFsFilesystem>>,
     /// The commit timer thread (`None`: not started) and its stop flag.
@@ -830,9 +857,13 @@ pub fn start<A: MountServices>(
     #[cfg(target_os = "macos")] backend: Option<&crate::fuset_backend::FuseTBackend>,
     #[cfg(not(target_os = "macos"))] backend: Option<()>,
 ) -> Result<Started, Box<dyn std::error::Error>> {
-    // `--read-only` and `--follow-interval`: the flag mix is checked before
-    // the store is read. The command line refuses the same mixes (clap); these
-    // guards are for a caller of the library.
+    // `--tar`, `--read-only` and `--follow-interval`: the flag mix is checked
+    // before the store is read. The command line refuses the same mixes
+    // (clap); these guards are for a caller of the library. `--tar` mounts
+    // one fixed commit, a tag or a pin that `--root` names.
+    if args.tar && (args.root.is_none() || args.commit.is_some() || args.temp || args.read_only || args.follow_interval_secs.is_some() || args.force_takeover) {
+        return Err("--tar needs --root TAG (a tag or a pin); it cannot be used with --commit, --temp, --read-only, --follow-interval or --force-takeover".into());
+    }
     if args.follow_interval_secs.is_some() && !args.read_only {
         return Err("--follow-interval needs --read-only: a mount that writes does not follow another commit".into());
     }
@@ -889,6 +920,8 @@ pub fn start<A: MountServices>(
     // A mount of one fixed commit (a tag or a pin): the kernel may keep all
     // that it read (OBJ-05, `SliceFsFilesystem::set_fixed`).
     let mut fixed = false;
+    // `--tar`: the file system of the tar view (no tree file system is served).
+    let mut tar: Option<crate::tar::mount::TarViewFs> = None;
     let mut temp: Option<metadata::names::RefInfo> = None;
     // A read-only mount of a branch: where its views come from, and the views.
     let mut follow_setup: Option<(crate::follow::Source, Arc<crate::follow::Following>)> = None;
@@ -926,11 +959,41 @@ pub fn start<A: MountServices>(
                 let cs = Arc::clone(node_io.store());
                 let state = read_branch_state(&cs, Some(&commit), None)?;
                 let (meta, io) = load_read_only_at(app, store_path, Arc::new(Mutex::new(node_io)), &state)?;
+                if args.tar {
+                    // The view of the commit, after the hold is in place. A
+                    // commit with no view is refused (the mount never builds a
+                    // view); the front gives its hold back first.
+                    let sel = args.root.as_deref().unwrap_or_default();
+                    let made = tar_view_of(&meta, &cs, info, state.head.as_ref());
+                    match made {
+                        Ok(Some(view)) => {
+                            println!("Tar view: {} ({} bytes), read-only.", crate::roots::printable(&view.file_name().to_string_lossy()), view.size());
+                            tar = Some(view);
+                        }
+                        Ok(None) => {
+                            let _ = cs.close();
+                            return Err(format!("{} has no stored tar view; make one with slicefs seed --tar-view or slicefs import --tar-view", crate::roots::printable(sel)).into());
+                        }
+                        Err(e) => {
+                            let _ = cs.close();
+                            return Err(format!("cannot mount the tar view of {}: {e}", crate::roots::printable(sel)).into());
+                        }
+                    }
+                }
                 held_ref = Some(info.engine_name.clone());
                 fixed = true;
                 reader_lock = None;
                 (meta, io, false, None)
             } else {
+                // `--tar` shows one fixed commit: a branch changes. Refused
+                // before the branch is opened (no lease, no record).
+                if args.tar {
+                    return Err(format!(
+                        "--tar mounts a tag or a pin (a fixed commit); {} is a branch",
+                        crate::roots::printable(args.root.as_deref().unwrap_or_default())
+                    )
+                    .into());
+                }
                 let branch = match &target {
                     crate::mount_target::Target::Branch(name) => name.clone(),
                     crate::mount_target::Target::Temp(info) => info.engine_name.clone(),
@@ -1130,10 +1193,19 @@ pub fn start<A: MountServices>(
         crate::collector::CollectorThread::start_with(app.collector(), store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), args.lease.sink.clone(), Some(readers_of(app, store_path)))
     });
 
+    // The end of the session of a `--tar` mount shuts the tree file system
+    // down, as the `destroy` of a tree session does.
+    if let Some(view) = tar.as_mut() {
+        let fs = Arc::clone(&fs);
+        view.set_on_destroy(Box::new(move || {
+            fs.shutdown();
+        }));
+    }
     let mut started = Started {
         fs,
         config,
         access,
+        tar,
         flusher_fs,
         commit_timer,
         commit_shutdown,
@@ -1180,6 +1252,7 @@ impl Started {
             fs,
             config: _,
             access: _,
+            tar,
             flusher_fs,
             commit_timer,
             commit_shutdown,
@@ -1217,6 +1290,9 @@ impl Started {
         if let Some(r) = renew {
             r.stop();
         }
+        // A `--tar` file system that no session took holds the front of `fs`
+        // and a clone of `fs`: it goes before `fs`.
+        drop(tar);
         // Read before the drop: a clean unmount set the flag and made the
         // final commit, and the head commit moves only on a commit that
         // worked. A shutdown whose final commit failed is not clean (WR-01).
@@ -1326,9 +1402,9 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // replays a write log (`root commit`) prints no such line.
     chunk_store::LOG_SYNCS.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
-    let started = start(app, store_path, args, Some(&selected_backend))?;
+    let mut started = start(app, store_path, args, Some(&selected_backend))?;
     #[cfg(not(target_os = "macos"))]
-    let started = start(app, store_path, args, None)?;
+    let mut started = start(app, store_path, args, None)?;
     // #433: the pid of the process, for the wait of `unmount --store`. The
     // process can hold more after the stop (the services of `app`), until it
     // exits. With no pid, `unmount` waits until the lock is free.
@@ -1398,13 +1474,17 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
                 .map_err(|e| std::io::Error::other(format!("cannot start the request retry thread: {e}")))
         });
     #[allow(unused_mut, reason = "only the macOS code changes mounted")]
-    let mut mounted = match started_threads {
-        Ok((pool, park)) => mount(
+    let mut mounted = match (started_threads, started.tar.take()) {
+        // `--tar`: the session serves the one file of the tar view. Its
+        // requests are a lookup, an attribute or a read of the view: no
+        // pool (the retry thread and the pool end at the drop).
+        (Ok(_), Some(tar)) => mount(tar, mountpoint, &started.config),
+        (Ok((pool, park)), None) => mount(
             crate::fuse_callbacks::MountedFs::with_park(Arc::clone(&started.fs), pool, park),
             mountpoint,
             &started.config,
         ),
-        Err(e) => Err(e),
+        (Err(e), _) => Err(e),
     };
 
     #[cfg(target_os = "macos")]

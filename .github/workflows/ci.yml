@@ -141,12 +141,13 @@ jobs:
       # The second build (plan 41-25): slicefs-cli with the feature s3. Its tests
       # that need an S3 server are ignored here; the emulator lane runs them
       # (.github/workflows/storage-s3.yml). fixed_commit_mount_tests runs its
-      # S3 test on the in-process stub (plan 49-09, D-7).
+      # S3 test on the in-process stub (plan 49-09, D-7), and
+      # tar_view_mount_tests the one of the --tar mount (plan 49-19).
       - name: slicefs-cli builds with --features s3
         run: cargo build -p slicefs-cli --features s3
 
       - name: slicefs-cli tests with --features s3
-        run: cargo test -p slicefs-cli --features s3 --test store_spec_tests --test s3_front_tests --test fixed_commit_mount_tests
+        run: cargo test -p slicefs-cli --features s3 --test store_spec_tests --test s3_front_tests --test fixed_commit_mount_tests --test tar_view_mount_tests
 
   # The release scripts and the facts they check (the workspace version, the
   # structure rules of release.yml) are tested on every pull request, so a

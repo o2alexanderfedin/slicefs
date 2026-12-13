@@ -303,6 +303,15 @@ pub enum Cmd {
         /// SECS seconds and the attribute cache time of one second.
         #[arg(long, value_name = "SECS", requires = "read_only", value_parser = parse_secs)]
         follow_interval: Option<u64>,
+        /// With --root TAG (or a pin): show one read-only file, NAME.tar,
+        /// whose bytes are the stored tar view of the commit (the tag name,
+        /// else the ID of the ref, with .tar). The bytes are the same as
+        /// `slicefs root tar`. Reads come from the chunks of the view, and
+        /// the kernel keeps what it read. A commit with no stored view is
+        /// refused: make one with `slicefs seed --tar-view` or
+        /// `slicefs import --tar-view`. A branch is refused.
+        #[arg(long, requires = "root", conflicts_with_all = ["commit", "temp", "read_only", "follow_interval", "force_takeover"])]
+        tar: bool,
         /// Debug builds only, for the POOL-03 live check: the K-th new entry
         /// of this mount (creates, mknods, symlinks and mkdirs count together)
         /// panics at its half-done point. Not shown in the help.

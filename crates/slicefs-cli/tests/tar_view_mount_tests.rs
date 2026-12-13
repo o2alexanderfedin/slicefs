@@ -109,7 +109,10 @@ fn range(all: &[u8], offset: u64, size: u32) -> &[u8] {
 }
 
 /// Every file of the store directory `store` (relative names, with their
-/// length), except the host-local folders `local/` and `ctl/`.
+/// length), except the host-local folders `local/` and `ctl/`, and the empty
+/// `lock-*` files: the directory backend makes one at the first change lock
+/// of a value space (for example at the first open of the refs); they hold
+/// no record.
 fn records(store: &Path) -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();
     let mut todo = vec![store.to_path_buf()];
@@ -123,7 +126,7 @@ fn records(store: &Path) -> BTreeMap<String, u64> {
             let m = std::fs::symlink_metadata(&p).unwrap();
             if m.is_dir() {
                 todo.push(p);
-            } else {
+            } else if !(rel.starts_with("lock-") && m.len() == 0) {
                 out.insert(rel, m.len());
             }
         }
