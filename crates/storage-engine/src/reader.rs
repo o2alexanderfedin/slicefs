@@ -22,8 +22,6 @@ use storage::{ErrorKind, Listed, PackKey, PackName, SnapName, Space, TempScratch
 struct Known {
     index: Index,
     packs: Vec<PackName>,
-    /// The packs that were looked at.
-    seen: HashSet<PackName>,
     /// With a snapshot object: the packs of its table that are gone. Their
     /// objects are found in `index`, which has the tables of the packs that
     /// their moved/ records name.
@@ -239,7 +237,6 @@ impl Reader {
             known: Mutex::new(Known {
                 index: Index::new(scratch, store.t.index_in_ram, store.t.index_cache),
                 packs: Vec::new(),
-                seen: HashSet::new(),
                 gone: HashSet::new(),
             }),
             commit,
@@ -259,11 +256,16 @@ impl Reader {
         &self.commit
     }
 
-    /// Reads the tables of packs, and of those that they moved to.
+    /// Reads the tables of packs, and of those that they moved to. One call
+    /// reads a pack once. Each call reads all packs again: the newer place of
+    /// an object counts, and another thread (or the records of another gone
+    /// pack) can have followed the same records before (#542). True: a table
+    /// was read.
     fn load(&self, known: &mut Known, mut names: Vec<PackName>) -> Result<bool> {
         let mut any = false;
+        let mut seen = HashSet::new();
         while !names.is_empty() {
-            names.retain(|n| known.seen.insert(*n));
+            names.retain(|n| seen.insert(*n));
             let mut gone = Vec::new();
             self.store.tables(&names, &mut |name, table| {
                 match table {
@@ -476,11 +478,6 @@ impl Places for Reader {
         let moved = self.moved(gone)?;
         let mut known = lock(&self.known);
         known.gone.extend(gone.iter().copied());
-        // The newer place of an object counts, so a pack that is known
-        // already is read again.
-        for m in &moved {
-            known.seen.remove(m);
-        }
         self.load(&mut known, moved)
     }
 
@@ -494,7 +491,8 @@ impl Places for Reader {
 pub(crate) trait Places {
     /// The pack and the place of an object, or `None`.
     fn place(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>>;
-    /// The packs are gone: looks for their new places. False: nothing new.
+    /// The packs are gone: looks for their new places. False: no pack that
+    /// they moved to is there.
     fn relocate(&self, gone: &[PackName]) -> Result<bool>;
     /// The error for an object that is in no pack.
     fn lost(&self, id: &ObjectId) -> Error;
@@ -611,6 +609,7 @@ pub fn walk(r: &Reader, refs: &dyn crate::Refs, f: &mut OnObject<'_>) -> Result<
     }
     Ok(())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
