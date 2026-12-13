@@ -71,6 +71,8 @@ struct Rig {
 fn rig() -> Rig {
     let manual = ManualClock::new();
     let mem = Arc::new(MemShared::new());
+    // Only an event or the test ends a hold, never real time.
+    mem.hold_with_no_cap(true);
     let scratch = tempfile::tempdir().unwrap();
     let mut store = storage_engine::Store::new(mem.clone(), mem.clone(), scratch.path().to_path_buf());
     store.t.pack_bytes = PACK;
@@ -129,12 +131,15 @@ fn request_write(fs: &SliceFsFilesystem, fh: u64, offset: u64, data: &[u8], flag
     })
 }
 
-/// Sets the flag when it drops (also on a panic).
-struct SetOnDrop<'a>(&'a AtomicBool);
+/// Stops the helpers of `slow_disk` and frees the disk when it drops (also
+/// on a panic). The hold of the disk has no real-time cap in these tests
+/// (`rig`), so only this guard or the test ends it.
+struct FreeDisk<'a>(&'a Rig, &'a AtomicBool);
 
-impl Drop for SetOnDrop<'_> {
+impl Drop for FreeDisk<'_> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.1.store(true, Ordering::SeqCst);
+        self.0.mem.hold_writes(false);
     }
 }
 
@@ -154,11 +159,16 @@ fn filler(h: u64, n: u64) -> Vec<u8> {
 /// Holds the pack writes of the disk, and parks two full packs in their
 /// uploads (two helper threads put until each one has filled a pack), so
 /// both upload slots of the front wait in the backend. Returns when both do.
-/// The helpers end after `stop` is set and the disk lets them go.
-fn slow_disk<'s>(r: &'s Rig, s: &'s thread::Scope<'s, '_>, stop: &'s AtomicBool) {
+/// The helpers end after `stop` is set and the disk lets them go. The
+/// returned channel disconnects when both helpers have ended.
+fn slow_disk<'s>(r: &'s Rig, s: &'s thread::Scope<'s, '_>, stop: &'s AtomicBool) -> mpsc::Receiver<()> {
     r.mem.hold_writes(true);
+    let (alive, ended) = mpsc::channel::<()>();
     for h in 0..2u64 {
+        let alive = alive.clone();
         s.spawn(move || {
+            // Dropped when the helper ends: the channel disconnects after both.
+            let _alive = alive;
             let mut n = 0;
             while !stop.load(Ordering::SeqCst) {
                 // An error is a busy store (a third helper cannot be: only two
@@ -168,43 +178,80 @@ fn slow_disk<'s>(r: &'s Rig, s: &'s thread::Scope<'s, '_>, stop: &'s AtomicBool)
             }
         });
     }
-    // The first two packs take the two free slots: no wait on the clock.
-    let t = Instant::now();
+    // The first two packs take the two free slots: no wait on the clock. The
+    // hold has no real-time cap: the two uploads stay parked until the test
+    // frees the disk. A hang here ends at the watchdog.
     while r.mem.held_writes() < 2 {
-        assert!(t.elapsed() < Duration::from_secs(8), "the uploads of two packs did not park: {}", r.mem.held_writes());
         // real time: event poll: the held-writes count of the test backend (no event)
         thread::sleep(Duration::from_millis(2));
     }
-    // The hold lets go by itself after 10 s: a test body ends before that.
+    ended
 }
 
 /// Hold the pack writes of the disk and run `body` in `drive` (its slot waits
 /// and retry pauses are on the clock). The disk finishes its writes as soon as
 /// the file system has tried a write again twice after a busy store: an event,
-/// not a timer, so a slow machine cannot miss the busy case. Until then a
-/// thread moves the clock; if that never happens, the disk is freed after
-/// `LIMIT` of the clock (the test then fails on its own checks).
+/// not a timer, so a slow machine cannot miss the busy case. If that never
+/// happens, the disk is freed after `LIMIT` of the clock (the test then fails
+/// on its own checks). Real time does not end the hold (`rig`).
 ///
-/// The thread that moves the clock starts inside the closure of `drive`, when
-/// `drive` already tracks the body as running. If it started before `drive`,
-/// no thread would hold the clock, and it could move the clock to `LIMIT` and
-/// free the disk before the first write (issue #492).
+/// Only the pump of `drive` moves the clock. The thread that frees the disk is
+/// a tracked loop of the clock: it sleeps one step of the clock, then reads
+/// the count of retries. The clock does not move on until this thread has
+/// read the count and sleeps again, so the thread sees each step. Before, this
+/// thread moved the clock itself, and so did the pump. On a loaded machine the
+/// thread did not get the lock of `advance` for many steps (up to 0.7 s of
+/// real time), the pump moved the clock to `LIMIT`, and the disk stayed held
+/// for the full time (issue #588).
+///
+/// To free the disk, the thread stops the helpers, ends the hold, and waits
+/// until both helpers have ended. The clock does not move during this wait:
+/// the thread is a tracked loop that runs its pass. Why no busy error can come
+/// after it: a helper ends only after its put has returned, and its put
+/// returns only after its upload has ended and has removed its pack from the
+/// list of uploads. So when both helpers have ended, no upload of a helper
+/// takes a slot. The only other thread that puts is the body (the rig has no
+/// flusher and no other writer), and its put uploads a pack on its own thread
+/// before it returns, so it has at most one upload in flight. There are two
+/// slots (`seals_in_flight`), so from then on a put of the body always finds
+/// a free slot, however slowly the OS runs the threads.
+///
+/// The thread starts inside the closure of `drive`, when `drive` already
+/// tracks the body as running (issue #492). The body starts only when the
+/// clock tracks the thread.
 fn with_slow_disk<R>(r: &Rig, body: impl FnOnce() -> R) -> R {
+    let stop = AtomicBool::new(false);
     let done = AtomicBool::new(false);
+    let freed = AtomicBool::new(false);
     let out = thread::scope(|s| {
-        slow_disk(r, s, &done);
-        let _end = SetOnDrop(&done);
+        let helpers = slow_disk(r, s, &stop);
+        let (stop, done, freed) = (&stop, &done, &freed);
+        // Also when the body panics: the disk thread ends at its next wake.
+        let _end = EndDisk { r, done, freed };
         let before = r.manual.now();
-        let done = &done;
         r.manual.drive(STEP, LIMIT, || {
+            let (tracked, is_tracked) = mpsc::channel();
             s.spawn(move || {
-                // The clock moves only while the body waits on it (`drive` tracks it).
+                // The clock does not move while this loop runs its pass.
+                let _track = r.manual.track("the slow disk of store_busy_tests");
+                // Also when a clock wait panics (a failed `drive`).
+                let _free = FreeDisk(r, stop);
+                tracked.send(()).unwrap();
                 let start = r.manual.now();
                 while r.fs.store_busy_retries() < 2 && !done.load(Ordering::SeqCst) && r.manual.now() - start < LIMIT {
-                    r.manual.advance(STEP);
+                    r.manual.sleep(STEP);
                 }
+                stop.store(true, Ordering::SeqCst);
                 r.mem.hold_writes(false);
+                // An event: the channel disconnects when both helpers have ended.
+                for () in helpers.iter() {}
+                freed.store(true, Ordering::SeqCst);
             });
+            // The body starts only when the clock tracks the disk thread: a
+            // thread that the OS starts late cannot miss the busy writes.
+            // The clock does not move in this wait: `drive` tracks this
+            // closure as running. A hang here ends at the watchdog.
+            is_tracked.recv().expect("the disk thread ended before it was tracked");
             // The body runs: no thread can move the clock until it waits on it.
             assert_eq!(r.manual.now(), before, "the clock moved before the body ran");
             body()
@@ -214,6 +261,24 @@ fn with_slow_disk<R>(r: &Rig, body: impl FnOnce() -> R) -> R {
     // A busy write waited one slot wait of the manual clock at least.
     assert!(r.manual.now() >= STORE_WAIT, "the busy waits did not run on the manual clock: {:?}", r.manual.now());
     out
+}
+
+/// The end of the body of `with_slow_disk`, also on a panic: it moves the
+/// clock one step if the disk thread still sleeps on it, so that the thread
+/// sees `done`, frees the disk, and ends.
+struct EndDisk<'a> {
+    r: &'a Rig,
+    done: &'a AtomicBool,
+    freed: &'a AtomicBool,
+}
+
+impl Drop for EndDisk<'_> {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if !self.freed.load(Ordering::SeqCst) {
+            self.r.manual.advance(STEP);
+        }
+    }
 }
 
 /// The file holds `pieces` MiB in order: every MiB is read and compared.
@@ -284,8 +349,8 @@ fn a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit() {
     let stop = AtomicBool::new(false);
     let failed = thread::scope(|s| {
         slow_disk(&r, s, &stop);
-        // The helpers stop also when an assert below fails.
-        let _end = SetOnDrop(&stop);
+        // The helpers stop and the disk is freed also when an assert below fails.
+        let _end = FreeDisk(&r, &stop);
         // The hold ends only when this test ends it: only the limit ends the
         // write. The times are on the manual clock.
         let failed = r.manual.drive(STEP, drive_limit, || {
@@ -352,8 +417,8 @@ fn a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again() {
     let stop = AtomicBool::new(false);
     let (st, stats) = thread::scope(|s| {
         slow_disk(&r, s, &stop);
-        // The helpers stop also when an assert below fails.
-        let _end = SetOnDrop(&stop);
+        // The helpers stop and the disk is freed also when an assert below fails.
+        let _end = FreeDisk(&r, &stop);
         // The put that fills the pack and the step wait for a slot on the clock.
         let (st, stats) = r.manual.drive(STEP, LIMIT, || {
             fill_to_the_cap(&r.fs);
@@ -482,8 +547,8 @@ fn a_parked_write_lets_other_requests_run() {
     let stop = AtomicBool::new(false);
     let parked = thread::scope(|s| {
         slow_disk(&r, s, &stop);
-        // The helpers stop also when an assert below fails.
-        let _end = SetOnDrop(&stop);
+        // The helpers stop and the disk is freed also when an assert below fails.
+        let _end = FreeDisk(&r, &stop);
         // The first attempt waits for a slot on the clock.
         let parked = r.manual.drive(STEP, LIMIT, || write_until_parked(&r, &park, fh, 0, &tx, &rx));
         // The write has not replied. This thread is free: getattr is answered.
@@ -538,8 +603,8 @@ fn two_parked_writes_to_one_file_keep_their_order() {
     let stop = AtomicBool::new(false);
     let parked = thread::scope(|s| {
         slow_disk(&r, s, &stop);
-        // The helpers stop also when an assert below fails.
-        let _end = SetOnDrop(&stop);
+        // The helpers stop and the disk is freed also when an assert below fails.
+        let _end = FreeDisk(&r, &stop);
         // The first attempt waits for a slot on the clock.
         let parked = r.manual.drive(STEP, LIMIT, || write_until_parked(&r, &park, fh, 0, &tx, &rx));
         // The second write has the same range and other bytes. It queues
@@ -601,8 +666,8 @@ fn a_parked_write_gives_up_on_the_manual_clock() {
     let mut got = None;
     let used = thread::scope(|s| {
         slow_disk(&r, s, &stop);
-        // The helpers stop also when an assert below fails.
-        let _end = SetOnDrop(&stop);
+        // The helpers stop and the disk is freed also when an assert below fails.
+        let _end = FreeDisk(&r, &stop);
         let parked = {
             let _scope = RequestScope::enter(r.fs.clock(), REQUEST_MAX);
             // The first attempt waits for a slot on the clock: a pump moves

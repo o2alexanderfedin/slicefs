@@ -78,11 +78,11 @@ PATTERN='std::fs|[^a-z_]fs::|File::(open|create|options)|OpenOptions::new|sync_a
 export PATTERN
 
 # The fault switches of impl MemShared, the pub fns that change its behavior
-# (17 names).
+# (18 names).
 SWITCHES='set_space_left fail_reads fail_reads_after clear_fail_reads_after
   fail_read_once_after take_fail_read_once_after fail_writes fail_next_writes
   fail_write_after fail_next_swaps fail_swap_after hold_writes hold_swaps
-  hold_reads fail_removes crash damage'
+  hold_reads hold_with_no_cap fail_removes crash damage'
 
 # The other pub fns of impl MemShared: they read state or build the value
 # (7 names).

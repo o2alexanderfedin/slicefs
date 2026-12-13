@@ -91,6 +91,9 @@ struct State {
     fail_removes: bool,
     /// Per hold: on, and the calls that wait.
     hold: [(bool, usize); 3],
+    /// A held call waits until the hold is off or a crash, with no
+    /// `HOLD_MAX` (see [`MemShared::hold_with_no_cap`]).
+    no_hold_cap: bool,
 }
 
 const WRITES: usize = 0;
@@ -228,6 +231,15 @@ impl MemShared {
         self.lock().hold[WRITES].1
     }
 
+    /// While on, a held call waits until its hold is off (or a crash), and
+    /// not at most `HOLD_MAX` of real time. For a test in which the end of a
+    /// hold must be an event only, and real time must not end it. Such a test
+    /// must turn each hold off itself, also when it fails (a guard that drops).
+    pub fn hold_with_no_cap(&self, on: bool) {
+        self.lock().no_hold_cap = on;
+        self.wake.notify_all();
+    }
+
     /// While on, a swap waits until it is off.
     pub fn hold_swaps(&self, on: bool) {
         self.set_hold(SWAPS, on);
@@ -295,6 +307,10 @@ impl MemShared {
         let end = Instant::now() + HOLD_MAX;
         s.hold[which].1 += 1;
         while s.hold[which].0 && s.epoch == epoch {
+            if s.no_hold_cap {
+                s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
