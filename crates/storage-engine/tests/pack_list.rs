@@ -392,8 +392,10 @@ fn a_round_frees_a_list_that_no_commit_names() {
     }
     b.close().unwrap();
     let live = objects(&s, heads[2].list.unwrap());
-    // A page that the head shares with an older list stays (D-10).
-    let old: Vec<SnapName> =
+    // A page that the head shares with an older list stays (D-10). A page
+    // that heads 0 and 1 share and head 2 does not is one object: it is
+    // deleted once, so it counts once (#578). Thus a set, not a list.
+    let old: BTreeSet<SnapName> =
         heads[..2].iter().flat_map(|h| objects(&s, h.list.unwrap())).filter(|o| !live.contains(o)).collect();
     assert!(old.len() > 4 && live.len() > 2, "{} old objects, {} live", old.len(), live.len());
 
@@ -431,7 +433,11 @@ fn a_round_frees_a_list_that_no_commit_names() {
     for o in old.iter().chain(&orphan) {
         assert!(!there(&s, *o), "the object {o} that no commit names is gone");
     }
-    assert!(snaps >= (old.len() + orphan.len()) as u64, "{snaps} objects deleted");
+    // Each object that no commit names is deleted once: count the distinct
+    // ones. The orphan list has packs of its own, so no object of it is in
+    // `old`.
+    let gone: BTreeSet<SnapName> = old.iter().chain(&orphan).copied().collect();
+    assert!(snaps >= gone.len() as u64, "{snaps} objects deleted, {} expected", gone.len());
     for o in &live {
         assert!(there(&s, *o), "the list object {o} of the head is there");
     }
