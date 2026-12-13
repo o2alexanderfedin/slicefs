@@ -55,6 +55,9 @@ const S_IFIFO: u32 = 0o010_000;
 const S_IFCHR: u32 = 0o020_000;
 const S_IFBLK: u32 = 0o060_000;
 
+/// The type of [`SeedHooks::before_open`].
+pub type OpenHook = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+
 /// Test seams of a seed (none by default). No `static`: a test gives them in
 /// [`SeedOptions::hooks`].
 #[derive(Clone, Default)]
@@ -65,7 +68,7 @@ pub struct SeedHooks {
     pub no_renew: bool,
     /// Called by a worker before it opens a file; an error is an error of
     /// that file (as if it went away). It can hold the worker.
-    pub before_open: Option<Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>>,
+    pub before_open: Option<OpenHook>,
     /// Called by the walk when 2 * jobs files are in flight and it must wait.
     pub walk_full: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Called when the walk thread or a worker ends.

@@ -69,7 +69,7 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
 /// small; every 50th file is large (up to 300 KiB), so the debug test stays
 /// short.
 fn size_of(i: usize) -> usize {
-    if i % 13 == 0 {
+    if i.is_multiple_of(13) {
         0
     } else if i % 50 == 7 {
         (300 << 10) * ((i / 50) % 8 + 1) / 8
