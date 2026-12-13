@@ -569,6 +569,7 @@ fn bad_pax_and_refused_members_fail_with_their_offset() {
         ("zero length", meta(b'x', b"0 path=a\n"), |e| matches!(e, ScanError::BadPax { .. })),
         ("no newline", meta(b'x', b"9 path=ab"), |e| matches!(e, ScanError::BadPax { .. })),
         ("no equals", meta(b'x', b"8 pathab\n"), |e| matches!(e, ScanError::BadPax { .. })),
+        ("empty key", meta(b'x', b"6 =ab\n"), |e| matches!(e, ScanError::BadPax { reason: "a record has an empty key", .. })),
         ("bad size value", meta(b'x', &rec("size", b"12x")), |e| matches!(e, ScanError::BadNumber { field: "size", .. })),
         ("size above u64", meta(b'x', &rec("size", b"18446744073709551616")), |e| {
             matches!(e, ScanError::BadNumber { field: "size", .. })
@@ -794,4 +795,111 @@ fn mutations_never_panic() {
     }
     eprintln!("mutations_never_panic: {ok} scans to the end, {failed} errors");
     assert!(ok > 0 && failed > 0, "the mutations give both outcomes");
+}
+
+/// POSIX: the `path` and `linkpath` of a pax `g` header name each later
+/// member that has no `x`, `L` or `K` record. A later `g` header with other
+/// keys keeps them. Before the `g` header, an old header (type NUL) whose
+/// path ends with `/` is a directory.
+#[test]
+fn a_global_path_and_linkpath_name_the_later_members() {
+    let tar = [
+        hdr(b"olddir/", 0, 0),
+        meta(b'g', &[rec("path", b"g-path"), rec("linkpath", b"g-link")].concat()),
+        hdr(b"one", b'1', 0),
+        meta(b'g', &rec("uid", b"77")),
+        hdr(b"two", b'2', 0),
+        meta(b'x', &rec("path", b"x-path")),
+        hdr(b"three", b'2', 0),
+        end(),
+    ]
+    .concat();
+    let s = scan(&tar).unwrap();
+    let e = entries(&s);
+    assert_eq!((e[0].path.as_slice(), &e[0].kind), (b"olddir/".as_slice(), &EntryKind::Dir));
+    assert_eq!((e[1].path.as_slice(), &e[1].kind, e[1].uid), (b"g-path".as_slice(), &EntryKind::HardLink { target: b"g-link".to_vec() }, 0));
+    assert_eq!((e[2].path.as_slice(), &e[2].kind, e[2].uid), (b"g-path".as_slice(), &EntryKind::Symlink { target: b"g-link".to_vec() }, 77), "the second g keeps the path");
+    assert_eq!((e[3].path.as_slice(), &e[3].kind), (b"x-path".as_slice(), &EntryKind::Symlink { target: b"g-link".to_vec() }), "x wins over g");
+}
+
+/// The global values count against the 1 MiB metadata limit. A merge holds
+/// the records of the new `g` header, the old global values and the copy of
+/// the path at one time: one `g` header of 400 KiB of path is read, a second
+/// one fails.
+#[test]
+fn global_headers_above_1_mib_together_fail() {
+    let path = vec![b'p'; 400 << 10];
+    let first = meta(b'g', &rec("path", &path));
+    let second_at = first.len() as u64;
+    let tar = [first, meta(b'g', &rec("path", &path)), file_member(b"f", b""), end()].concat();
+    match scan(&tar) {
+        Err(ScanError::TooBig { offset, what, .. }) => assert_eq!((offset, what), (second_at, "pax global header")),
+        e => panic!("{e:?}"),
+    }
+}
+
+/// A reader that gives `Interrupted` before each read, and an error of kind
+/// `Other` when it gets to byte `fail_at`.
+struct Faulty<'a> {
+    data: &'a [u8],
+    at: usize,
+    fail_at: usize,
+    interrupt: bool,
+}
+
+impl Read for Faulty<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.interrupt = !self.interrupt;
+        if self.interrupt {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        if self.at == self.data.len() {
+            return Ok(0);
+        }
+        if self.at >= self.fail_at {
+            return Err(std::io::Error::other("the disk is gone"));
+        }
+        let n = buf.len().min(self.fail_at - self.at).min(self.data.len() - self.at);
+        buf[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// A read error of the input (not the end of it) is `ScanError::Io` with the
+/// offset where the read failed, in a header, in pax records and in the data
+/// that the scanner skips; `Interrupted` is read again. After the error each
+/// call gives `ScanError::Failed`, which has no offset.
+#[test]
+fn a_read_error_of_the_input_names_its_offset() {
+    let records = rec("path", b"from-pax");
+    let tar = [file_member(b"a", &[7; 600]), meta(b'x', &records), file_member(b"b", b"1"), end()].concat();
+    // All bytes, with an interrupt before each read: the scan works.
+    let whole = Faulty { data: &tar, at: 0, fail_at: tar.len(), interrupt: false };
+    let mut s = Scanner::new(whole);
+    let mut paths = Vec::new();
+    while let Some(ev) = s.next_event().unwrap() {
+        if let ScanEvent::Member { entry, .. } = ev {
+            paths.push(entry.path);
+        }
+    }
+    assert_eq!(paths, [b"a".to_vec(), b"from-pax".to_vec()]);
+
+    // In the data of `a` (skipped), in the pax records, in the header of `b`.
+    for (fail_at, want) in [(700, 512), (1536 + 512 + 3, 1536 + 512), (1536 + 1024 + 100, 1536 + 1024 + 100)] {
+        let r = Faulty { data: &tar, at: 0, fail_at, interrupt: false };
+        let mut s = Scanner::new(r);
+        let err = loop {
+            match s.next_event() {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("fail at {fail_at}: the scan ended"),
+                Err(e) => break e,
+            }
+        };
+        assert!(matches!(err, ScanError::Io { .. }), "fail at {fail_at}: {err:?}");
+        assert_eq!(err.offset(), Some(want), "fail at {fail_at}: {err}");
+        let again = s.next_event().expect_err("the scan stays failed");
+        assert!(matches!(again, ScanError::Failed), "{again:?}");
+        assert_eq!(again.offset(), None);
+    }
 }

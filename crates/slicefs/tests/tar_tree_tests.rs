@@ -579,5 +579,11 @@ fn a_size_that_differs_from_the_content_is_an_error() {
         }
         // The header only: no data byte after it.
         assert_eq!(sink.into_inner().unwrap().len(), 512, "size {stored}, content {content}");
+        // A view of the tree is refused too: no chunk goes in by ID.
+        match slicefs::tar::view::build_view(&t.meta, &cs, &WalkOptions::default()).unwrap_err() {
+            WalkError::Tar(TarError::ShortData { expected, got }) => assert_eq!((expected, got), (10, 5)),
+            WalkError::Tar(TarError::LongData { expected }) => assert_eq!(expected, 3),
+            e => panic!("view: size {stored}, content {content}: {e:?}"),
+        }
     }
 }

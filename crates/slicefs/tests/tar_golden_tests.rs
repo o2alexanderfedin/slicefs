@@ -330,6 +330,15 @@ fn bad_input_is_an_error_not_bytes() {
     let mut w = TarWriter::new(Vec::new());
     let err = w.entry(&long, Some(&mut &b"123"[..])).unwrap_err();
     assert!(matches!(err, TarError::LongData { expected: 2 }), "{err:?}");
+
+    // Data for an entry that is not a file, and no data for a file with
+    // bytes: errors before any byte is written.
+    let mut w = TarWriter::new(Vec::new());
+    let err = w.entry(&dir(b"d", 0o40755, T), Some(&mut &b"x"[..])).unwrap_err();
+    assert!(matches!(err, TarError::UnexpectedData), "{err:?}");
+    let err = w.entry(&file(b"f", 0o100644, T, 2), None).unwrap_err();
+    assert!(matches!(err, TarError::MissingData(2)), "{err:?}");
+    assert!(w.finish().unwrap() == vec![0u8; 1024], "only the end blocks");
 }
 
 /// The entries of `root`, as relative paths in bytes.

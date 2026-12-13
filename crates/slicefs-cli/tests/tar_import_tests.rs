@@ -659,3 +659,199 @@ fn a_directory_keeps_the_mtime_of_its_member() {
     assert_eq!(content_at(&meta, &cs, "big/f0"), b"again");
     assert_eq!(content_at(&meta, &cs, "big/sub"), b"file-sub");
 }
+
+// ── Special members, hard links and the refusals of the tree ─────────────────
+
+const S_IFIFO: u32 = 0o010_000;
+const S_IFCHR: u32 = 0o020_000;
+const S_IFBLK: u32 = 0o060_000;
+
+/// A FIFO, a char device and a block device member are stored with their
+/// mode, mtime and device numbers (Q-49-2: the stored form), and have no
+/// content. With no view, `root tar` gives the canonical tar of the tree,
+/// which scans back to the same three members.
+#[test]
+fn special_members_are_imported() {
+    let _dog = common::watchdog("special_members_are_imported", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let input = archive(&[
+        other("dev/null", EntryKind::Char { major: 1, minor: 3 }, 0o666, 41),
+        other("dev/sda", EntryKind::Block { major: 8, minor: 0x1_2345 }, 0o660, 42),
+        other("pipe", EntryKind::Fifo, 0o640, 43),
+    ]);
+    let tar = put_file(dir.path(), "special.tar", &input);
+    let store = dir.path().join("store");
+    import_ok(&store, &tar, &["--name", "s"]);
+
+    let (meta, _, _) = tree_of(&app, &store, "s");
+    let null = meta_at(&meta, "dev/null");
+    assert_eq!((null.mode, null.mtime_sec), (S_IFCHR | 0o666, 41));
+    assert_eq!(slicefs_cli::tar::tree::rdev_numbers(null.rdev), (1, 3), "the char device keeps its numbers");
+    let sda = meta_at(&meta, "dev/sda");
+    assert_eq!((sda.mode, sda.mtime_sec), (S_IFBLK | 0o660, 42));
+    assert_eq!(slicefs_cli::tar::tree::rdev_numbers(sda.rdev), (8, 0x1_2345), "the block device keeps its numbers");
+    let pipe = meta_at(&meta, "pipe");
+    assert_eq!((pipe.mode, pipe.mtime_sec, pipe.size), (S_IFIFO | 0o640, 43, 0));
+    for path in ["dev/null", "dev/sda", "pipe"] {
+        let ino = ino_at(&meta, path).unwrap();
+        assert!(meta.get_manifest(ino).map_or(true, |m| m.is_empty()), "{path} has no content");
+    }
+
+    let mut kinds = Vec::new();
+    let out = root_tar(&store, "s");
+    let mut scan = slicefs_cli::tar::scan::Scanner::new(out.as_slice());
+    while let Some(slicefs_cli::tar::scan::ScanEvent::Member { entry, .. }) = scan.next_event().expect("root tar scans") {
+        kinds.push((String::from_utf8(entry.path).unwrap(), entry.kind));
+    }
+    assert!(kinds.contains(&("dev/null".into(), EntryKind::Char { major: 1, minor: 3 })), "{kinds:?}");
+    assert!(kinds.contains(&("dev/sda".into(), EntryKind::Block { major: 8, minor: 0x1_2345 })), "{kinds:?}");
+    assert!(kinds.contains(&("pipe".into(), EntryKind::Fifo)), "{kinds:?}");
+}
+
+/// Hard links: a second link of the same name to the same inode changes
+/// nothing; a link over another file replaces it (the old inode goes); a
+/// file over a directory with a nested subtree removes the whole subtree.
+#[test]
+fn hard_links_and_nested_replacements() {
+    let _dog = common::watchdog("hard_links_and_nested_replacements", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let link = |path: &str, target: &str| other(path, EntryKind::HardLink { target: target.as_bytes().to_vec() }, 0o644, 1);
+    let input = archive(&[
+        file("a", b"data-a", 0o644, 1),
+        link("b", "a"),
+        link("b", "a"),
+        file("c", b"data-c", 0o644, 2),
+        link("c", "a"),
+        file("t/u/v/w", b"deep", 0o644, 3),
+        file("t/u/x", b"x", 0o644, 4),
+        file("t", b"file-t", 0o644, 5),
+    ]);
+    let tar = put_file(dir.path(), "links.tar", &input);
+    let store = dir.path().join("store");
+    import_ok(&store, &tar, &["--name", "l"]);
+
+    let (meta, cs, _) = tree_of(&app, &store, "l");
+    let a = ino_at(&meta, "a").unwrap();
+    assert_eq!(ino_at(&meta, "b"), Some(a), "b is a link of a");
+    assert_eq!(ino_at(&meta, "c"), Some(a), "the link replaced the file c");
+    assert_eq!(meta_at(&meta, "a").nlinks, 3, "a, b and c: the repeated link of b counts once");
+    assert_eq!(content_at(&meta, &cs, "c"), b"data-a");
+    assert_eq!(content_at(&meta, &cs, "t"), b"file-t", "the file wins over the directory");
+    assert!(ino_at(&meta, "t/u").is_none(), "the subtree of t went");
+    assert!(root_tar(&store, "l") == stream_of(&meta, &cs), "root tar streams the tree");
+}
+
+/// The members that the tree cannot hold fail the import with the offset of
+/// the member, its path and the cause, and the store gets no new tag: a gid
+/// past 32 bits, device numbers past the stored form, a root member that is
+/// not a directory, a hard link to a directory and a hard link through a
+/// file.
+#[test]
+fn members_that_the_tree_cannot_hold_fail_the_import() {
+    let _dog = common::watchdog("members_that_the_tree_cannot_hold_fail_the_import", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let good = put_file(dir.path(), "good.tar", &archive(&[file("ok.txt", b"ok", 0o644, 1)]));
+    import_ok(&store, &good, &["--name", "base"]);
+    let before = tags(&store);
+
+    let mut big_uid = file("u", b"u", 0o644, 1);
+    big_uid.entry.uid = 1 << 32;
+    let mut big_gid = file("g", b"g", 0o644, 1);
+    big_gid.entry.gid = u64::from(u32::MAX) + 1;
+    let link = |path: &str, target: &str| other(path, EntryKind::HardLink { target: target.as_bytes().to_vec() }, 0o644, 1);
+    // Each bad member comes after the member `ok.txt` (header and one data
+    // block) and the directory `d/`: its header is at byte 1536.
+    let cases: Vec<(&str, Member, &str, &str)> = vec![
+        ("uid", big_uid, "(u)", "the uid 4294967296 is too large"),
+        ("gid", big_gid, "(g)", "the gid 4294967296 is too large"),
+        ("major", other("dev", EntryKind::Char { major: 4096, minor: 0 }, 0o600, 1), "(dev)", "do not fit the stored form"),
+        ("minor", other("dev", EntryKind::Block { major: 0, minor: 0x10_0000 }, 0o600, 1), "(dev)", "do not fit the stored form"),
+        ("root", file(".", b"", 0o644, 1), "(.)", "the root of the archive must be a directory"),
+        ("to-dir", link("l", "d"), "(l)", "a hard link to d, a directory"),
+        ("through-file", link("l", "ok.txt/x"), "(l)", "a hard link to ok.txt/x, a path that is not in the tree"),
+    ];
+    for (name, bad, path, why) in cases {
+        let bytes = archive(&[file("ok.txt", b"ok", 0o644, 1), dir_member("d/", 0o755, 1), bad]);
+        let tar = put_file(dir.path(), &format!("{name}.tar"), &bytes);
+        let out = import(&store, &tar, &["--name", name]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{name}: the import fails: {err}");
+        assert!(err.contains("byte 1536"), "{name}: the text names the offset: {err}");
+        assert!(err.contains(path), "{name}: the text names the path: {err}");
+        assert!(err.contains(why), "{name}: the text names the cause: {err}");
+        assert!(out.stdout.is_empty(), "{name}: no tag line");
+        assert_eq!(tags(&store), before, "{name}: the store has no new tag");
+    }
+}
+
+// ── root tar: a closed stdout and the output file on an error ────────────────
+
+/// An imported tag with one file of 2 MiB (more than the output buffer and a
+/// pipe buffer together), with a view. The store, the tag name and the file
+/// data.
+fn big_tag(dir: &Path) -> (PathBuf, Vec<u8>) {
+    let data = bytes(77, 2 << 20);
+    let tar = put_file(dir, "big.tar", &archive(&[file("big.bin", &data, 0o644, 1)]));
+    let store = dir.join("store");
+    import_ok(&store, &tar, &["--tar-view", "--name", "big"]);
+    (store, data)
+}
+
+/// `slicefs root tar STORE REF | head -c 512`: the reader closes the pipe
+/// after the first header; the command ends with exit code 0 and no message.
+#[test]
+fn root_tar_to_a_closed_pipe_exits_0() {
+    use std::io::Read;
+    let _dog = common::watchdog("root_tar_to_a_closed_pipe_exits_0", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let (store, _) = big_tag(dir.path());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_slicefs"))
+        .args([OsStr::new("root"), OsStr::new("tar"), store.as_os_str(), OsStr::new("big")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run slicefs");
+    let mut head = [0u8; 512];
+    child.stdout.take().unwrap().read_exact(&mut head).expect("the first header comes");
+    assert_eq!(&head[..7], b"big.bin", "the first header names the file");
+    // The stdout pipe is closed here: the next write of the child fails.
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "a closed stdout is no error: {:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(out.stderr.is_empty(), "no message: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// `root tar -o FILE`: a ref that does not resolve leaves a file of that name
+/// as it was; a view that does not read (a damaged chunk) fails with exit
+/// code 1 and removes the part of the archive that it wrote.
+#[test]
+fn root_tar_output_file_on_an_error() {
+    use chunk_store::ObjectHasher;
+    let _dog = common::watchdog("root_tar_output_file_on_an_error", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let (store, data) = big_tag(dir.path());
+    let out_file = dir.path().join("out.tar");
+    let to_file = |sel: &str| slicefs(&[OsStr::new("root"), OsStr::new("tar"), store.as_os_str(), OsStr::new(sel), OsStr::new("-o"), out_file.as_os_str()]);
+
+    std::fs::write(&out_file, b"keep me").unwrap();
+    let out = to_file("no-such-ref");
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read(&out_file).unwrap(), b"keep me", "a ref that does not resolve leaves the file");
+
+    let out = to_file("big");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read(&out_file).unwrap().len(), 512 + data.len() + 1024, "the whole archive");
+    std::fs::remove_file(&out_file).unwrap();
+
+    // The last chunk: the bytes before it fill the output buffer, so the
+    // file is made before the read fails.
+    let last = chunk_store::chunk_ranges(&data).into_iter().last().unwrap();
+    assert!(last.start > 128 << 10, "{last:?}");
+    common::damage_object(&store, &chunk_store::Blake3_256.id(&data[last]));
+    let out = to_file("big");
+    assert_eq!(out.status.code(), Some(1), "a damaged view fails: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!out_file.exists(), "the part of the archive is removed");
+}

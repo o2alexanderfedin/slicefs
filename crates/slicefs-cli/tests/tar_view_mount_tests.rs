@@ -455,3 +455,66 @@ mod s3 {
         assert_eq!(reads["header"], 0, "the reads do not read the header: {reads:?}");
     }
 }
+
+/// An inode that the tar view does not have is ENOENT for each request, and
+/// the file is not a directory. The text of the file system names the file
+/// and the view root; `view_root` is the view of the commit.
+#[test]
+fn unknown_inodes_are_enoent() {
+    let _dog = common::watchdog("unknown_inodes_are_enoent", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let store = dir.path().join("store");
+    seed_into(&app, dir.path(), &store, &src, true, Some("rel"));
+    let fs = tar_fs_of(&app, &store, "rel", "rel.tar").expect("the tag has a view");
+
+    let (io, engine) = slicefs_cli::open::store_io_read_tag(&app, &store, "rel", false).unwrap();
+    let head = metadata::commit::read_head(io.store(), &engine).unwrap();
+    let commit = metadata::commit::Commit::decode(&metadata::store_io::get_object(io.store(), &head.commit).unwrap()).unwrap();
+    assert_eq!(Some(fs.view_root()), commit.view.as_ref().map(|v| &v.root), "the root of the view of the commit");
+    let text = format!("{fs:?}");
+    assert!(text.contains("rel.tar") && text.contains("view_root"), "{text}");
+
+    const OTHER: u64 = 7;
+    assert_eq!(fs.lookup_name(OTHER, b"rel.tar").unwrap_err(), libc::ENOENT);
+    assert_eq!(fs.entries(OTHER).unwrap_err(), libc::ENOENT);
+    assert_eq!(fs.entries(FILE_INO).unwrap_err(), libc::ENOTDIR);
+    assert_eq!(fs.open_file(OTHER, libc::O_RDONLY).unwrap_err(), libc::ENOENT);
+    assert_eq!(fs.open_dir(OTHER).unwrap_err(), libc::ENOENT);
+    assert_eq!(fs.read_at(OTHER, 0, 10).unwrap_err(), libc::ENOENT);
+}
+
+/// A view whose chunk does not read (a damaged byte in the store) gives EIO
+/// for a read that needs that chunk; the reads before it still work.
+#[test]
+fn a_damaged_view_reads_as_eio() {
+    use chunk_store::ObjectHasher;
+    let _dog = common::watchdog("a_damaged_view_reads_as_eio", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let store = dir.path().join("store");
+    seed_into(&app, dir.path(), &store, &src, true, Some("rel"));
+    let expected = root_tar(&app, &store, "rel");
+
+    let big = std::fs::read(src.join("d/big.bin")).unwrap();
+    let r = chunk_store::chunk_ranges(&big).into_iter().max_by_key(|r| r.len()).unwrap();
+    common::damage_object(&store, &chunk_store::Blake3_256.id(&big[r]));
+
+    let fs = tar_fs_of(&app, &store, "rel", "rel.tar").expect("the tag has a view");
+    assert_eq!(fs.read_at(FILE_INO, 0, 512).expect("the first header reads"), &expected[..512]);
+    let mut errors = 0;
+    let mut at = 0u64;
+    while at < fs.size() {
+        match fs.read_at(FILE_INO, at, 65_536) {
+            Ok(block) => assert!(block.as_slice() == range(&expected, at, 65_536), "a read that works gives the right bytes at {at}"),
+            Err(e) => {
+                assert_eq!(e, libc::EIO, "at {at}");
+                errors += 1;
+            }
+        }
+        at += 65_536;
+    }
+    assert!(errors > 0, "a read of the damaged chunk fails");
+}
