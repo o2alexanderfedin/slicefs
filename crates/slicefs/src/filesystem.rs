@@ -1249,13 +1249,20 @@ struct HandleTable {
     dir_views: HashMap<u64, Arc<View>>,
 }
 
+/// The visit of one directory entry by a readdir scan: the child ino, its
+/// file type, the name bytes (D-4: UTF-8 or not) and the offset of the
+/// next entry. `Break` stops the scan (a full reply buffer).
+pub type DirVisit<'a> = dyn FnMut(u64, FileType, &[u8], u64) -> ControlFlow<()> + 'a;
+
 /// The resume cursor of an open directory handle: the offset and the name
 /// of each entry of its last readdir reply (bounded by the reply size). The
 /// kernel asks for the next reply at the offset of the last entry it used,
 /// which is in this page also when it did not use the whole reply.
 struct DirCursor {
     ino: u64,
-    page: Vec<(u64, String)>,
+    /// The offset and the name bytes of each entry (D-4: a name need not
+    /// be UTF-8).
+    page: Vec<(u64, Vec<u8>)>,
 }
 
 /// A commit after its generation switch (`SliceFsFilesystem::commit_cut_begin`),
@@ -5287,20 +5294,36 @@ impl SliceFsFilesystem {
         Ok((ino, meta))
     }
 
-    /// Read the target of a symbolic link inode.
-    ///
-    /// Loads the manifest, reads raw bytes from the CAS, and returns as String.
+    /// Read the target of a symbolic link inode as a `String`: EINVAL for a
+    /// target that is not UTF-8 (see [`Self::readlink_bytes`]).
     pub fn simulate_readlink(&self, ino: u64) -> Result<String, i32> {
+        String::from_utf8(self.readlink_bytes(ino)?).map_err(|_| libc::EINVAL)
+    }
+
+    /// Read the target of a symbolic link inode: the stored bytes, UTF-8 or
+    /// not (D-4: a seed keeps a raw target). Loads the manifest and reads
+    /// the bytes from the CAS.
+    pub fn readlink_bytes(&self, ino: u64) -> Result<Vec<u8>, i32> {
         if let Some(v) = self.served() {
-            return v.fs().simulate_readlink(ino);
+            return v.fs().readlink_bytes(ino);
         }
         let manifest = self.meta.get_manifest(ino).map_err(|_| libc::EINVAL)?;
-        if manifest.is_empty() {
-            return Ok(String::new());
+        let Some(root_digest) = manifest.first() else {
+            return Ok(Vec::new());
+        };
+        content::get_all(&self.content, root_digest).ok_or(libc::EINVAL)
+    }
+
+    /// Lookup of the name bytes `name` in directory `parent` (D-4: UTF-8 or
+    /// not). Returns `(child_ino, InodeMeta)`; the empty name is not found.
+    pub fn lookup_bytes(&self, parent: u64, name: &[u8]) -> Result<(u64, InodeMeta), i32> {
+        if let Some(v) = self.served() {
+            return v.fs().lookup_bytes(parent, name);
         }
-        let root_digest = manifest[0];
-        let raw_bytes: Vec<u8> = content::get_all(&self.content, &root_digest).ok_or(libc::EINVAL)?;
-        String::from_utf8(raw_bytes).map_err(|_| libc::EINVAL)
+        let child_ino = self.meta.lookup_name(parent, name).map_err(|e| meta_error_to_errno(&e))?;
+        let mut meta = self.meta.get_inode(child_ino).map_err(|e| meta_error_to_errno(&e))?;
+        self.overlay_open_size(&mut meta);
+        Ok((child_ino, meta))
     }
 
     // ── Testable wrappers for FUSE callbacks ─────────────────────────────────
@@ -5336,33 +5359,39 @@ impl SliceFsFilesystem {
 
     /// Lookup a name in a directory. Returns `(child_ino, InodeMeta)` on success.
     pub fn test_lookup(&self, parent: u64, name: &str) -> Result<(u64, InodeMeta), i32> {
-        if let Some(v) = self.served() {
-            return v.fs().test_lookup(parent, name);
-        }
-        let child_ino = self.meta.lookup(parent, name).map_err(|e| meta_error_to_errno(&e))?;
-        let mut meta = self.meta.get_inode(child_ino).map_err(|e| meta_error_to_errno(&e))?;
-        self.overlay_open_size(&mut meta);
-        Ok((child_ino, meta))
+        self.lookup_bytes(parent, name.as_bytes())
     }
 
     /// List directory entries starting at `offset`.
-    /// Returns `Vec<(ino, kind, name)>` tuples.
+    /// Returns `Vec<(ino, kind, name)>` tuples; EINVAL if a name is not
+    /// UTF-8 (the byte form is `readdir_entries`).
     ///
     /// For tests only (a whole listing in RAM): the FUSE callback streams
     /// through `readdir_handle`.
     #[doc(hidden)]
     pub fn test_readdir(&self, ino: u64, offset: u64) -> Result<Vec<(u64, FileType, String)>, i32> {
         let mut result = Vec::new();
-        self.readdir_entries(ino, offset, &mut |child, kind, name, _| {
-            result.push((child, kind, name.to_string()));
-            ControlFlow::Continue(())
+        let mut raw = false;
+        self.readdir_entries(ino, offset, &mut |child, kind, name, _| match std::str::from_utf8(name) {
+            Ok(name) => {
+                result.push((child, kind, name.to_string()));
+                ControlFlow::Continue(())
+            }
+            Err(_) => {
+                raw = true;
+                ControlFlow::Break(())
+            }
         })?;
+        if raw {
+            return Err(libc::EINVAL);
+        }
         Ok(result)
     }
 
     /// Call `f` with each entry of directory `ino` from entry index
     /// `offset` on (name byte order, `.` and `..` included): the child ino,
-    /// its file type, the name and the offset of the next entry. `Break`
+    /// its file type, the name bytes (D-4: UTF-8 or not) and the offset of
+    /// the next entry. `Break`
     /// stops it (a full reply buffer). Streamed from the store's directory
     /// scan: no list of the directory is built; the entries before `offset`
     /// are scanned and skipped. The type is the stored type byte of the
@@ -5372,7 +5401,7 @@ impl SliceFsFilesystem {
         &self,
         ino: u64,
         offset: u64,
-        f: &mut dyn FnMut(u64, FileType, &str, u64) -> ControlFlow<()>,
+        f: &mut DirVisit<'_>,
     ) -> Result<(), i32> {
         if let Some(v) = self.served() {
             return v.fs().readdir_entries(ino, offset, f);
@@ -5382,19 +5411,19 @@ impl SliceFsFilesystem {
     }
 
     /// The scan of `readdir_entries` and `readdir_handle`: the entries
-    /// after the name `after` (`None`: from the start), numbered from
+    /// after the name bytes `after` (`None`: from the start), numbered from
     /// `first` + 1; the entries numbered up to `skip` are scanned, not given.
     fn dir_page(
         &self,
         ino: u64,
-        after: Option<&str>,
+        after: Option<&[u8]>,
         first: u64,
         skip: u64,
-        f: &mut dyn FnMut(u64, FileType, &str, u64) -> ControlFlow<()>,
+        f: &mut DirVisit<'_>,
     ) -> Result<(), i32> {
         let mut index = first;
         self.meta
-            .for_each_dir_entry_after(ino, after, &mut |name, child, kind| {
+            .for_each_dir_entry_after_name(ino, after, &mut |name, child, kind| {
                 index += 1;
                 if index <= skip {
                     return ControlFlow::Continue(());
@@ -5421,7 +5450,7 @@ impl SliceFsFilesystem {
         ino: u64,
         fh: u64,
         offset: u64,
-        f: &mut dyn FnMut(u64, FileType, &str, u64) -> ControlFlow<()>,
+        f: &mut DirVisit<'_>,
     ) -> Result<(), i32> {
         // The directory handle keeps the view that it was opened on, so the
         // pages of one listing come from one commit.
@@ -5436,15 +5465,15 @@ impl SliceFsFilesystem {
             })
         };
         let mut page = Vec::new();
-        let mut keep = |child: u64, kind: FileType, name: &str, next: u64| {
+        let mut keep = |child: u64, kind: FileType, name: &[u8], next: u64| {
             let r = f(child, kind, name, next);
             if r.is_continue() {
-                page.push((next, name.to_string()));
+                page.push((next, name.to_vec()));
             }
             r
         };
         match &after {
-            Some(name) => self.dir_page(ino, Some(name), offset, offset, &mut keep)?,
+            Some(name) => self.dir_page(ino, Some(name.as_slice()), offset, offset, &mut keep)?,
             None => self.dir_page(ino, None, 0, offset, &mut keep)?,
         }
         // The end of the directory (an empty reply) keeps the cursor.
@@ -6288,7 +6317,7 @@ mod tests {
                 if got.len() == room {
                     return ControlFlow::Break(());
                 }
-                got.push((name.to_string(), next));
+                got.push((String::from_utf8(name.to_vec()).unwrap(), next));
                 ControlFlow::Continue(())
             })
             .unwrap();
@@ -6329,7 +6358,7 @@ mod tests {
                 if got.len() == 4 {
                     return ControlFlow::Break(());
                 }
-                got.push((name.to_string(), next));
+                got.push((String::from_utf8(name.to_vec()).unwrap(), next));
                 ControlFlow::Continue(())
             })
             .unwrap();
@@ -6385,7 +6414,7 @@ mod tests {
                 if got.len() == 4 {
                     return ControlFlow::Break(());
                 }
-                got.push((name.to_string(), next));
+                got.push((String::from_utf8(name.to_vec()).unwrap(), next));
                 ControlFlow::Continue(())
             })
             .unwrap();
