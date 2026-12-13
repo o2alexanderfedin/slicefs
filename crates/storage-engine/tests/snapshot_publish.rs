@@ -18,7 +18,7 @@ use storage_engine::conformance::model;
 use storage_engine::conformance::sim::{Fate, Host, Sim};
 use storage_engine::conformance::{Rng, TestRefs, blob, move_pack, node, put_tree, read_all, shape};
 use storage_engine::snap_make;
-use storage_engine::snapshot::{Origin, SnapshotCfg, SnapshotReader};
+use storage_engine::snapshot::{Origin, ROLE_SNAP, SnapshotCfg, SnapshotReader};
 use storage_engine::{Clock, CollectOptions, Collected, ManualClock, ObjectId, Reader, Store, Take, Tuning, Writer, WriterId, collect};
 
 const LIMIT: Duration = Duration::from_secs(120);
@@ -152,6 +152,8 @@ fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 /// The snapshot objects of the store.
+/// The snapshot objects of the store: the objects of the snap/ key space
+/// with role 0 (a pack-list object of a commit has role 1 or 2, D-10).
 fn snaps(p: &dyn SharedPacks) -> Vec<SnapName> {
     let mut out = Vec::new();
     p.snap_each(&mut |n| {
@@ -159,6 +161,14 @@ fn snaps(p: &dyn SharedPacks) -> Vec<SnapName> {
         Ok(())
     })
     .unwrap();
+    let role = |name: SnapName| {
+        let read = |off: u64, buf: &mut [u8]| -> storage_engine::Result<()> {
+            p.snap_read(name, off, buf)?;
+            Ok(())
+        };
+        SnapshotReader::open(read, name.len, object_core::hash::DEFAULT_HASHER).unwrap().role()
+    };
+    out.retain(|n| role(*n) == ROLE_SNAP);
     out
 }
 

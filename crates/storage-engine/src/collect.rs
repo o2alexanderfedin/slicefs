@@ -9,6 +9,7 @@ use crate::record::{
 };
 use crate::store::{GC_KEY, Refs, Store, Tuning};
 use crate::liveness::Verdict;
+use crate::pack_list::{commit_objects, commit_packs, list_of};
 use crate::snapshot::{Origin, SnapshotReader};
 use crate::writer::{Writer, drop_marker, finish_tag};
 use object_core::ObjectId;
@@ -82,6 +83,10 @@ pub struct Collected {
     /// Snapshot objects that no live commit names and whose tail does not
     /// read. They stay: their writer is not known.
     pub snaps_damaged: u64,
+    /// Reads of the pack list of a live commit (its list object, or the
+    /// dictionary of its snapshot object) that gave damage (D-10). The list
+    /// objects stay, and the commit is walked as any other commit.
+    pub lists_damaged: u64,
 }
 
 /// What the live names are, in a size that does not grow with their count:
@@ -953,6 +958,12 @@ impl Collector<'_> {
     /// them, so the walk does not read the nodes of that commit. A snapshot
     /// commit with a pack that `listed` does not have (a pack that was moved
     /// before, or that came after the list) is walked as any other commit.
+    ///
+    /// D-10: the packs of a commit come from its pack list, one page at a
+    /// time (`pack_list::commit_packs`), and the objects of the list (its
+    /// snapshot object, or its list object and the pages of an index) go to
+    /// `kept.snaps`. A list that is read once in a call is not read again. A
+    /// list that does not read is counted; its commit is walked.
     fn roots(
         &mut self,
         saved: Option<&mut BTreeSet<PackName>>,
@@ -962,14 +973,51 @@ impl Collector<'_> {
         kept: &mut Kept,
         on_pack: &mut dyn FnMut(&PackName),
     ) -> Result<()> {
+        let store = self.store;
+        let mut damaged = 0u64;
+        // The lists that this call read, and whether a snapshot commit of the
+        // list can skip its walk.
+        let mut done: HashMap<(SnapName, bool), bool> = HashMap::new();
         let mut add = |c: &Commit, sure: bool, seeds: &mut Seeds| -> Result<()> {
-            c.packs.iter().for_each(&mut *on_pack);
-            if let Some(snap) = c.snap {
-                kept.snaps.insert(snap);
-                kept.packs.extend(c.packs.iter().copied());
-                if c.packs.iter().all(listed) {
-                    return Ok(());
+            let snap = c.snap.is_some();
+            let whole = match list_of(c).map(|name| (name, snap)) {
+                Some(key) if done.contains_key(&key) => done[&key],
+                key => {
+                    let mut all = true;
+                    let read = commit_objects(store, c, &mut |n| {
+                        kept.snaps.insert(n);
+                    })
+                    .and_then(|()| {
+                        commit_packs(store, c, &mut |page| {
+                            for p in page {
+                                on_pack(p);
+                                if snap {
+                                    kept.packs.insert(*p);
+                                }
+                                all &= listed(p);
+                            }
+                            Ok(())
+                        })
+                    });
+                    match read {
+                        Ok(()) => {}
+                        Err(Error::Corrupt(_)) => {
+                            // The objects that it names stay; the walk keeps
+                            // what the commit reaches.
+                            kept.snaps.extend(list_of(c));
+                            damaged += 1;
+                            all = false;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    if let Some(key) = key {
+                        done.insert(key, all);
+                    }
+                    all
                 }
+            };
+            if snap && whole {
+                return Ok(());
             }
             seeds.add(c, sure)
         };
@@ -1002,7 +1050,9 @@ impl Collector<'_> {
             }
             Ok(())
         })?;
-        of_leases(&self.leases()?, seeds, &mut add)
+        of_leases(&self.leases()?, seeds, &mut add)?;
+        self.out.lists_damaged += damaged;
+        Ok(())
     }
 
     /// Calls `each` for each live name, tags first and then branches, with its

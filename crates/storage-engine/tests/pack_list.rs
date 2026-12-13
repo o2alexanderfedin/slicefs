@@ -4,14 +4,15 @@
 //! Each test runs on the memory backend, on a `ManualClock`, and has a
 //! real-time watchdog.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use storage::mem_shared::MemShared;
-use storage::{PackKey, PackName, SnapName, Space, Values};
+use storage::{PackKey, PackName, SharedPacks, SnapName, Space, Values};
 use storage_engine::conformance::{TestRefs, blob, node, publish_listed};
 use storage_engine::pack_list::{ListBuilder, ListReader, PackListCfg, commit_packs};
 use storage_engine::snapshot::{Origin, ROLE_LIST_INDEX, ROLE_LIST_PAGE, ROLE_SNAP, SnapshotReader};
-use storage_engine::{Clock, ManualClock, ObjectId, Store, Writer, WriterId};
+use storage_engine::{Clock, CollectOptions, Collected, ManualClock, ObjectId, Reader, Store, Take, Writer, WriterId, collect};
 
 const LIMIT: Duration = Duration::from_secs(300);
 
@@ -199,4 +200,237 @@ fn each_object_has_its_role() {
     let c = w.publish_with_snapshot("snap", root, 1, b"", &TestRefs).unwrap();
     w.close().unwrap();
     assert_eq!(role(&s, c.snap.unwrap()), ROLE_SNAP);
+}
+
+const STEP: Duration = Duration::from_secs(1);
+/// The most virtual time of one collector round.
+const ROUND: Duration = Duration::from_secs(3600);
+
+/// A memory store on a manual clock that the caller drives, with small list
+/// pages. An object of 64 bytes or more has a pack of its own.
+fn driven() -> (Store, Arc<MemShared>, Arc<ManualClock>) {
+    let m = Arc::new(MemShared::new());
+    let mut s = Store::new(m.clone(), m.clone(), std::env::temp_dir());
+    let clock = ManualClock::new();
+    let c: Arc<dyn Clock> = clock.clone();
+    s.clock = c;
+    s.t.pack_list = SMALL;
+    s.t.small_object_max = 32;
+    s.t.large_object_min = 64;
+    (s, m, clock)
+}
+
+/// One collector round, with the clock moved while it waits.
+fn round(s: &Store, clock: &ManualClock) -> Collected {
+    let o = CollectOptions { grace: Duration::from_secs(30), ..CollectOptions::default() };
+    clock.drive(STEP, ROUND, || collect(s, &TestRefs, &o).unwrap())
+}
+
+/// True when the object is in the store.
+fn there(s: &Store, name: SnapName) -> bool {
+    let mut b = [0u8; 1];
+    s.packs.snap_read(name, 0, &mut b).is_ok()
+}
+
+/// The names of the objects of a list.
+fn objects(s: &Store, list: SnapName) -> Vec<SnapName> {
+    pages(s, list).1
+}
+
+/// Bytes that do not compress.
+fn noise(n: u64, len: usize) -> Vec<u8> {
+    let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// A node over `n` new objects of `w`, from `seed`.
+fn tree(w: &Writer, seed: u64, n: u64) -> (ObjectId, Vec<ObjectId>) {
+    let ids: Vec<ObjectId> = (0..n).map(|k| w.put(&noise(seed * 1000 + k, 200)).unwrap()).collect();
+    let refs: Vec<(ObjectId, u8)> = ids.iter().map(|i| (*i, 0)).collect();
+    (w.put_node(&node(&ids), &refs).unwrap(), ids)
+}
+
+/// D-8, D-10: a branch commit, a plain tag, a tag of a held commit and a
+/// new branch from a held commit each name a list object (a branch or a tag
+/// from a held commit names the one of its source, with no copy); a commit
+/// with a snapshot object names only that object. A reader of each reads
+/// every object.
+#[test]
+fn every_commit_names_a_list_or_its_snapshot() {
+    let _dog = watchdog("every_commit_names_a_list_or_its_snapshot", LIMIT);
+    let (s, _, _) = driven();
+    let b = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+    let (root, ids) = tree(&b, 1, 20);
+    let c1 = b.commit(root, 1, b"").unwrap();
+    assert!(c1.snap.is_none());
+    let list = c1.list.expect("a branch commit names a list");
+    let packs = storage_engine::pack_list::commit_pack_vec(&s, &c1).unwrap();
+    assert!(packs.len() > 20, "{} packs", packs.len());
+    let tag = b.publish("t", root, 1, b"").unwrap();
+    assert!(tag.snap.is_none() && tag.list.is_some() && tag.list != Some(list));
+
+    // From a held commit: the list of the source.
+    let held = Reader::open_branch(&s, "b", true).unwrap();
+    let w = Writer::open(&s).unwrap();
+    let adopted = w.publish_from("adopted", &held, root, 1, b"").unwrap();
+    assert_eq!((adopted.list, adopted.snap), (Some(list), None));
+    let nb = Writer::open_branch_from(&s, "nb", &held, root, 1, b"", &mut |_, _| Ok(()), &Take::plain()).unwrap();
+    assert_eq!(nb.head().unwrap().list, Some(list));
+    nb.close().unwrap();
+    held.close().unwrap();
+
+    // A snapshot commit names only its snapshot object; a tag of it as a
+    // held commit names that object as its list.
+    let snap = b.commit_with_snapshot(root, 1, b"", &TestRefs).unwrap();
+    assert!(snap.snap.is_some() && snap.list.is_none());
+    let seed = b.publish_with_snapshot("s", root, 1, b"", &TestRefs).unwrap();
+    assert!(seed.snap.is_some() && seed.list.is_none());
+    let held = Reader::open_tag(&s, "s", true).unwrap();
+    let from_snap = w.publish_from("from-snap", &held, root, 1, b"").unwrap();
+    assert_eq!((from_snap.list, from_snap.snap), (seed.snap, None));
+    held.close().unwrap();
+    w.close().unwrap();
+    b.close().unwrap();
+
+    for name in ["t", "adopted", "s", "from-snap"] {
+        let r = Reader::open_tag(&s, name, false).unwrap();
+        for id in ids.iter().chain([&root]) {
+            r.get(id).unwrap();
+        }
+    }
+    for name in ["b", "nb"] {
+        let r = Reader::open_branch(&s, name, false).unwrap();
+        for id in ids.iter().chain([&root]) {
+            r.get(id).unwrap();
+        }
+    }
+}
+
+/// D-10, T-49-11: a tag whose record has no inline pack and whose list
+/// names 300 real packs, and a branch with three commits. Collector rounds
+/// delete no list object that a live commit or a hold names, and no pack of
+/// such a list: the collector reads the list, not the record.
+#[test]
+fn a_round_keeps_the_lists_of_live_commits() {
+    let _dog = watchdog("a_round_keeps_the_lists_of_live_commits", LIMIT);
+    let (s, m, clock) = driven();
+    let w = Writer::open(&s).unwrap();
+    let (root, ids) = tree(&w, 1, 300);
+    w.flush().unwrap();
+    let mut packs = Vec::new();
+    m.each(&mut |l| {
+        packs.push(l.name);
+        Ok(())
+    })
+    .unwrap();
+    packs.sort();
+    assert!(packs.len() >= 300, "{} packs", packs.len());
+    let (tag, _) = publish_listed(&w, "t", root, 1, &mut packs.iter().copied()).unwrap();
+    w.close().unwrap();
+    assert!(tag.packs.is_empty());
+    let tag_objects = objects(&s, tag.list.unwrap());
+    assert!(tag_objects.len() > 2, "an index and its pages");
+
+    let b = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+    let mut heads = Vec::new();
+    for k in 0..3 {
+        let (r, _) = tree(&b, 10 + k, 5);
+        heads.push(b.commit(r, 1, b"").unwrap());
+    }
+    b.close().unwrap();
+    let held = Reader::open_tag(&s, "t", true).unwrap();
+
+    for _ in 0..3 {
+        round(&s, &clock);
+    }
+    for o in &tag_objects {
+        assert!(there(&s, *o), "the list object {o} of the tag is there");
+    }
+    let head = heads.last().unwrap();
+    for o in objects(&s, head.list.unwrap()) {
+        assert!(there(&s, o), "the list object {o} of the branch head is there");
+    }
+    let mut now = Vec::new();
+    m.each(&mut |l| {
+        now.push(l.name);
+        Ok(())
+    })
+    .unwrap();
+    for p in &packs {
+        assert!(now.contains(p), "the pack {p} of the list is there");
+    }
+    held.close().unwrap();
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    for id in ids.iter().chain([&root]) {
+        r.get(id).unwrap();
+    }
+}
+
+/// D-10: the list objects that no commit names go through condemn, doom
+/// and delete; a list object that a live writer writes now (its origin is
+/// at the floor of the writer or above) stays.
+#[test]
+fn a_round_frees_a_list_that_no_commit_names() {
+    let _dog = watchdog("a_round_frees_a_list_that_no_commit_names", LIMIT);
+    let (s, _, clock) = driven();
+    let b = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+    let mut heads = Vec::new();
+    for k in 0..3 {
+        let (r, _) = tree(&b, 10 + k, 300);
+        heads.push(b.commit(r, 1, b"").unwrap());
+    }
+    b.close().unwrap();
+    let old: Vec<SnapName> = heads[..2].iter().flat_map(|h| objects(&s, h.list.unwrap())).collect();
+    let live = objects(&s, heads[2].list.unwrap());
+    assert!(old.len() > 4 && live.len() > 2, "{} old objects, {} live", old.len(), live.len());
+
+    // A list that a live writer has in flight, and one of no writer.
+    let w = Writer::open(&s).unwrap();
+    let all = names(&s, 1000, 9);
+    let id = w.id();
+    let mut b = ListBuilder::new(&s, Box::new(move || Origin { writer: id, num: 1 << 40 })).unwrap();
+    for p in all.iter().filter(|p| !SMALL.cut(&p.key)).take(50) {
+        b.push(*p).unwrap();
+    }
+    let flight = b.finish().unwrap().unwrap();
+    let (orphan, _) = build(&s, 999, &all);
+    let orphan = objects(&s, orphan.unwrap());
+
+    // The writer renews on the clock while each round runs.
+    let mut snaps = 0;
+    for _ in 0..2 {
+        let stop = AtomicBool::new(false);
+        let ended = AtomicBool::new(false);
+        snaps += std::thread::scope(|sc| {
+            sc.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    s.clock.sleep(Duration::from_secs(5));
+                    w.renew().unwrap();
+                }
+                ended.store(true, Ordering::SeqCst);
+            });
+            let done = round(&s, &clock);
+            stop.store(true, Ordering::SeqCst);
+            clock.advance_until(STEP, ROUND, || ended.load(Ordering::SeqCst));
+            done.snaps
+        });
+    }
+    for o in old.iter().chain(&orphan) {
+        assert!(!there(&s, *o), "the object {o} that no commit names is gone");
+    }
+    assert!(snaps >= (old.len() + orphan.len()) as u64, "{snaps} objects deleted");
+    for o in &live {
+        assert!(there(&s, *o), "the list object {o} of the head is there");
+    }
+    assert!(there(&s, flight), "the list in flight is there");
+    w.close().unwrap();
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    r.get(&heads[2].root).unwrap();
 }

@@ -10,9 +10,10 @@
 use crate::error::{Error, Result, corrupt};
 use crate::index::Index;
 use crate::pack::{Loc, check};
+use crate::pack_list::commit_pack_vec;
 use crate::record::{Commit, Lease};
 use crate::snap_file::{SnapFile, SnapRead};
-use crate::snapshot::SnapshotReader;
+use crate::snapshot::{ROLE_SNAP, SnapshotReader};
 use crate::store::Store;
 use object_core::ObjectId;
 use std::collections::{BTreeMap, HashSet};
@@ -68,6 +69,10 @@ impl Snap {
             return Ok(f);
         }
         let f = Arc::new(SnapFile::open(&self.store, self.name).map_err(damage)?);
+        // A pack-list object in the place of a snapshot object is damage.
+        if f.reader.role() != ROLE_SNAP {
+            return Err(corrupt(format_args!("the object {} is not a snapshot object", self.name)));
+        }
         *lock(&self.file) = Some(Arc::clone(&f));
         Ok(f)
     }
@@ -165,11 +170,11 @@ impl Reader {
             kind: 0,
             note: Vec::new(),
             cover: None,
-            packs,
+            packs: Vec::new(),
             snap: None,
             list: None,
         };
-        let mut r = Self::at(store, commit, None)?;
+        let mut r = Self::at_with(store, commit, None, Some(packs))?;
         r.every = true;
         Ok(r)
     }
@@ -231,6 +236,12 @@ impl Reader {
     }
 
     fn at(store: &Store, commit: Commit, hold: Option<Mutex<Hold>>) -> Result<Reader> {
+        Self::at_with(store, commit, hold, None)
+    }
+
+    /// A reader of `commit`. A plain commit reads the tables of its packs:
+    /// those of `packs` when given, else those of its pack list (D-10).
+    fn at_with(store: &Store, commit: Commit, hold: Option<Mutex<Hold>>, packs: Option<Vec<PackName>>) -> Result<Reader> {
         let scratch = Arc::new(TempScratch::new(&store.scratch));
         let snap = commit.snap.map(|name| Snap::new(store, name));
         let r = Reader {
@@ -247,7 +258,13 @@ impl Reader {
         };
         // A reader of a snapshot object reads no pack table.
         if r.snap.is_none() {
-            r.load(&mut lock(&r.known), r.commit.packs.clone())?;
+            let packs = match packs {
+                Some(p) => p,
+                // The pack slots are O(packs) already (the index of a plain
+                // reader); the list is read one page at a time.
+                None => commit_pack_vec(store, &r.commit)?,
+            };
+            r.load(&mut lock(&r.known), packs)?;
         }
         Ok(r)
     }

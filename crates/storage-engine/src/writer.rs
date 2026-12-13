@@ -19,7 +19,7 @@ use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
 use crate::liveness::{Alive, Verdict, judge};
 use crate::pack::{self, ENTRY, Loc, Origin, TAIL};
-use crate::pack_list::ListBuilder;
+use crate::pack_list::{ListBuilder, commit_pack_vec, list_of};
 use crate::reader::{Places, Reader, read_located};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::snap_make::{self, Built, GetMany};
@@ -589,7 +589,11 @@ impl Writer {
             }
         };
         let lease = record.lease.clone().unwrap_or_default();
-        let base = record.head.iter().flat_map(|h| &h.packs).copied().collect();
+        // The packs of the head, all in RAM (plan 49-10 removes this).
+        let base = match &record.head {
+            Some(h) => commit_pack_vec(store, h)?.into_iter().collect(),
+            None => BTreeSet::new(),
+        };
         let place = Place::Branch(record);
         let mut w = Self::new(store, id, key, lease, place, version);
         w.own = own;
@@ -622,7 +626,9 @@ impl Writer {
             cover: None,
             packs: from.commit().packs.clone(),
             snap: None,
-            list: None,
+            // The list of the source (D-10), or its snapshot object, whose
+            // dictionary is its list: no copy of the list.
+            list: list_of(from.commit()),
         })
     }
 
@@ -1644,6 +1650,7 @@ impl Writer {
             return Ok(done);
         }
         let (cut, packs) = self.prepare(&root)?;
+        let (list, _flight, _) = self.build_list(&mut packs.iter().copied())?;
         let commit = Commit {
             mark: self.store.random()?,
             number: 1,
@@ -1653,7 +1660,7 @@ impl Writer {
             cover: None,
             packs,
             snap: None,
-            list: None,
+            list,
         };
         self.make_tag(&key, commit, Some(cut))
     }
@@ -1734,7 +1741,9 @@ impl Writer {
         }
         let commit = Self::adopted(&self.store, from, root, kind, note)?;
         let _held = Adopting { w: self };
-        let (list, packs) = self.hold_packs(&commit.packs)?;
+        // The packs of the source, all in RAM (plan 49-10 removes this).
+        let source = commit_pack_vec(&self.store, from.commit())?;
+        let (list, packs) = self.hold_packs(&source)?;
         let level = self.store.t.zstd_level;
         if !zstd::compression_level_range().contains(&level) {
             return Err(bad("the zstd level is out of range"));
@@ -1768,7 +1777,7 @@ impl Writer {
         if !all {
             return Err(corrupt("the snapshot build named a pack that this writer does not hold"));
         }
-        let commit = Commit { packs: built.packs, snap: Some(built.name), ..commit };
+        let commit = Commit { packs: built.packs, snap: Some(built.name), list: None, ..commit };
         self.make_tag(&key, commit, None)
     }
 
@@ -2006,11 +2015,16 @@ impl Writer {
         refs: Option<&dyn Refs>,
     ) -> Result<Commit> {
         let (cut, packs) = self.prepare(&root)?;
-        let (packs, snap, _flight) = match refs {
-            None => (packs, None, None),
+        // The list object or the snapshot object of the commit. Its first
+        // origin number stays in flight until the commit is in the lease.
+        let (packs, snap, list, _flight) = match refs {
+            None => {
+                let (list, flight, _) = self.build_list(&mut packs.iter().copied())?;
+                (packs, None, list, flight)
+            }
             Some(refs) => {
                 let (built, flight) = self.build_snapshot(root, kind, refs, &packs, &|ids| self.get_many(ids), None, None)?;
-                (built.packs, Some(built.name), Some(flight))
+                (built.packs, Some(built.name), None, flight)
             }
         };
         let mut held = lock(&self.held);
@@ -2027,7 +2041,8 @@ impl Writer {
                 h.filter(|h| h.root == root && h.kind == kind && h.note == note && h.cover == cover)
             {
                 drop(held);
-                self.published(cut).base = h.packs.iter().copied().collect();
+                let base = commit_pack_vec(&self.store, &h)?;
+                self.published(cut).base = base.into_iter().collect();
                 return Ok(h);
             }
         }
@@ -2043,9 +2058,9 @@ impl Writer {
             kind,
             note: note.to_vec(),
             cover,
-            packs,
+            packs: packs.clone(),
             snap,
-            list: None,
+            list,
         };
         let mut marks = old.marks.clone();
         marks.push(mark);
@@ -2067,7 +2082,7 @@ impl Writer {
         match self.swap(&mut held) {
             Ok(()) => {
                 drop(held);
-                self.published(cut).base = commit.packs.iter().copied().collect();
+                self.published(cut).base = packs.into_iter().collect();
                 Ok(commit)
             }
             Err(e) => {
