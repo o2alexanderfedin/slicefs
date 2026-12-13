@@ -16,7 +16,8 @@ record (see [refs.md](refs.md)).
 | Inodes created in one store | 2^64 (inode numbers are `u64`, only go up, never reused) | `InodeAlloc` in `crates/metadata/src/inode_alloc.rs` |
 | Files and directories in one store (design target) | 1,000,000,000 or more, no map whole in RAM | `docs/design/store-format.md`, "Metadata maps" |
 | Entries in one directory | no limit (one tree entry per name) | `dir_data` key grammar |
-| Length of one name | 255 bytes | `NAME_MAX` in `crates/metadata/src/store.rs` |
+| Length of one name | 1 to 255 bytes; bytes, UTF-8 or not; no 0 byte, no `/`, not `.` or `..` | `NAME_MAX` and `check_name_bytes` in `crates/metadata/src/store.rs` |
+| New names on a writable mount | UTF-8 only; a name that is not UTF-8 gives `EINVAL` (#555) | `write_name` in `crates/slicefs/src/handlers.rs` |
 | Depth checked by a rename | 2^20 ancestor levels | `MAX_ANCESTOR_STEPS` in `crates/slicefs/src/filesystem.rs` |
 | Mounts of one store on one machine | 1 writable mount or mount of a tag or a pin; a `--read-only` mount and a mount of a store that this release can only read take no `mounted.lock` | `ctl/mounted.lock` (`crates/slicefs/src/ctl.rs`); the store lock (`lock_read_mount` in `crates/slicefs/src/header.rs`) |
 | Writers of one branch | 1 at a time, on all machines | the lease in the branch record (`crates/storage-engine/src/record.rs`) |
@@ -30,6 +31,8 @@ record (see [refs.md](refs.md)).
 | Pack | 32 MiB, or 4 x the max chunk; at most 64 MiB | `Tuning::for_chunk_max` in `crates/storage-engine/src/store.rs` |
 | Small pack | 8 MiB by default, and at most the size of a pack | `Tuning::small_pack_bytes` in `crates/storage-engine/src/store.rs` |
 | Snapshot object | 5 TiB (the limit of one S3 object) | `MAX_SNAP` in `crates/storage/src/shared.rs` |
+| Packs of one commit | no limit in the record: the record names a pack-list object (before #515, a record of 16 MiB held about 453,000 packs) | `Commit::list` in `crates/storage-engine/src/record.rs` |
+| Packs in one page of a pack list | 65,536 by default; a reader takes at most 1,048,576 | `PackListCfg`, `MAX_PAGE_ENTRIES` in `crates/storage-engine/src/pack_list.rs` |
 | Max chunk of a chunk profile | 16 MiB | `ChunkProfile::MAX_LIMIT` in `crates/object-core/src/lib.rs` |
 | Stores | no limit (each store is its own folder or S3 prefix) | — |
 | Prolly tree entry (key and value) | 2,048 bytes | `MAX_ENTRY` in `crates/prolly/src/lib.rs` |
@@ -38,6 +41,7 @@ record (see [refs.md](refs.md)).
 | Root record | 164 bytes | `root_rec::SIZE` in `crates/metadata/src/store.rs` |
 | Page of a manifest list | 64 KiB | `MAX_PAGE_BYTES` in `crates/metadata/src/manifest_pages.rs` |
 | Store header (the object of the tag `sys/format`) | 64 KiB | `MAX_HEADER` in `crates/slicefs/src/header.rs` |
+| Metadata of one member of a tar import (pax records, GNU long name and link) | 1 MiB | `MAX_META` in `crates/slicefs/src/tar/scan.rs` |
 | Length of one xattr name | 1 to 255 bytes | `XATTR_NAME_MAX` in `crates/metadata/src/xattr.rs` |
 | Xattrs per file, and their total size | no limit; memory per call is bounded | "Xattrs" below |
 
@@ -144,9 +148,12 @@ and the collector is in [storage-many-writers.md](storage-many-writers.md).
   not for one process. A process has one index for each writer, one for each
   reader, and one or two in a round of the collector. Thus the RAM of the
   indexes is the budget times the live indexes. It does not grow with the
-  count of objects. Some lists have one entry for each pack (the packs that
-  a reader knows, the pack list of a round). These lists still grow with the
-  store, but much more slowly. `benchmarks/index-bench` measures the RAM and
+  count of objects. Some lists have one entry for each pack (the slot table
+  of the packs that a plain reader knows, the list of all stored packs of a
+  round). These lists still grow with the store, but much more slowly
+  (#569). A snapshot build keeps all packs of its dictionary in RAM (#557).
+  The packs that live commits name are not in RAM: a round reads each pack
+  list one page at a time and puts the names into an external sort (D-10). `benchmarks/index-bench` measures the RAM and
   the lookup time of the index; see
   [RESULTS.md](../../benchmarks/index-bench/RESULTS.md).
 - **Collector rounds.** One `run_rounds` call does rounds until one round
