@@ -1,6 +1,5 @@
 //! A reader of one commit. It stays at this commit, also when the branch
-//! moves. It never lists the store: the pack list of the commit names its
-//! packs (D-10; a plain reader reads it at its first lookup), and a pack that
+//! moves. It never lists the store: the commit names its packs, and a pack that
 //! the collector deleted has a record that says where its objects are.
 //!
 //! A commit with a snapshot object (D-09) is read from that object: a node
@@ -28,10 +27,6 @@ struct Known {
     /// objects are found in `index`, which has the tables of the packs that
     /// their moved/ records name.
     gone: HashSet<PackName>,
-    /// The pack list of a plain commit is in `index`. It is read at the
-    /// first lookup, not at the open (D-10): a reader that reads only its
-    /// commit reads no list object.
-    listed: bool,
 }
 
 /// The snapshot object of a commit.
@@ -254,19 +249,21 @@ impl Reader {
                 index: Index::new(scratch, store.t.index_in_ram, store.t.index_cache),
                 packs: Vec::new(),
                 gone: HashSet::new(),
-                // A reader of a snapshot object reads no pack table and no
-                // list.
-                listed: commit.snap.is_some(),
             }),
             commit,
             hold,
             every: false,
             snap,
         };
-        if let Some(packs) = packs {
-            let mut known = lock(&r.known);
-            r.load(&mut known, packs)?;
-            known.listed = true;
+        // A reader of a snapshot object reads no pack table.
+        if r.snap.is_none() {
+            let packs = match packs {
+                Some(p) => p,
+                // The pack slots are O(packs) already (the index of a plain
+                // reader); the list is read one page at a time.
+                None => commit_pack_vec(store, &r.commit)?,
+            };
+            r.load(&mut lock(&r.known), packs)?;
         }
         Ok(r)
     }
@@ -274,21 +271,6 @@ impl Reader {
     /// The commit.
     pub fn commit(&self) -> &Commit {
         &self.commit
-    }
-
-    /// The places that the reader knows. At the first call a plain reader
-    /// reads its pack list, one page at a time, and the tables of its packs
-    /// (D-10). The pack slots are O(packs) already (the index of a plain
-    /// reader). A list that does not read is damage, at each call until it
-    /// reads.
-    fn known(&self) -> Result<std::sync::MutexGuard<'_, Known>> {
-        let mut known = lock(&self.known);
-        if !known.listed {
-            let packs = commit_pack_vec(&self.store, &self.commit)?;
-            self.load(&mut known, packs)?;
-            known.listed = true;
-        }
-        Ok(known)
     }
 
     /// Reads the tables of packs, and of those that they moved to. One call
@@ -372,7 +354,7 @@ impl Reader {
         if let Some(snap) = &self.snap {
             return Ok(snap.place(id)?.map(|(_, l)| l.raw));
         }
-        Ok(self.known()?.index.find(id)?.map(|l| l.raw))
+        Ok(lock(&self.known).index.find(id)?.map(|l| l.raw))
     }
 
     /// The reader has a hold, and its lease is still there. False with no hold.
@@ -385,7 +367,7 @@ impl Reader {
         if let Some(snap) = &self.snap {
             return Ok(snap.place(id)?.is_some());
         }
-        Ok(self.known()?.index.find(id)?.is_some())
+        Ok(lock(&self.known).index.find(id)?.is_some())
     }
 
     /// The lease of the hold is still there. True with no hold: then nobody
@@ -504,14 +486,14 @@ impl Places for Reader {
             let found = known.index.find(id)?;
             return Ok(found.map(|l| (known.packs[l.pack as usize], l)));
         }
-        let known = self.known()?;
+        let known = lock(&self.known);
         let found = known.index.find(id)?;
         Ok(found.map(|l| (known.packs[l.pack as usize], l)))
     }
 
     fn relocate(&self, gone: &[PackName]) -> Result<bool> {
         let moved = self.moved(gone)?;
-        let mut known = self.known()?;
+        let mut known = lock(&self.known);
         known.gone.extend(gone.iter().copied());
         self.load(&mut known, moved)
     }

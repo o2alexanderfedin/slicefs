@@ -145,9 +145,12 @@ pub fn new_fs_with_options(store: &Path, config: WalConfig, opts: chunk_store::O
 /// of its last commit. `None` before any commit.
 pub fn seeded_head(store: &Path, io: &Arc<Mutex<StoreIo>>) -> Option<(metadata::commit::Head, Vec<u8>)> {
     let branch = slicefs_cli::host::default_branch().unwrap();
-    let es = chunk_store::engine::dir_store(store).unwrap();
-    let reader = storage_engine::Reader::open_branch(&es, &branch, false).ok()?;
     let cs = Arc::clone(io.lock().unwrap().store());
+    let mut es = chunk_store::engine::dir_store(store).unwrap();
+    // The open reads the pack-list object of the commit (D-10): it needs
+    // the hash of the store.
+    es.hasher = cs.hasher();
+    let reader = storage_engine::Reader::open_branch(&es, &branch, false).ok()?;
     Some((metadata::commit::read_head(&cs, reader.commit()).unwrap(), reader.commit().note.clone()))
 }
 
