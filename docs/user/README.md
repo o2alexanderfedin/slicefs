@@ -27,9 +27,11 @@ This page lists the pages of the user guide. It also tells you how to make a sto
 slicefs seed [OPTIONS] <STORE> <SOURCE_DIR>
 ```
 
-`seed` makes a new store and copies the files of `SOURCE_DIR` into it. It makes the first commit on the branch of this host (`--branch` names another). If it is successful, it prints nothing. To make an empty store, give an empty directory as `SOURCE_DIR`.
+`seed` copies the files of `SOURCE_DIR` into a store. In a new store, it makes the store and the first commit on the branch of this host (`--branch` gives a different branch). If the command is successful, it prints nothing. To make an empty store, use an empty directory as `SOURCE_DIR`.
 
-- A store is made one time. If the store is there, `seed` is refused: `<store>: the store exists: sys/format is there. A store is made one time: use a new directory.`
+- If the store has data (a branch or a tag), `seed` makes a new root. This is a new tag with a snapshot object and no parent. `seed` makes no branch, and it does not change the other refs. It prints the ID of the tag. If the tag has a name, it prints the name after the ID.
+- `--name NAME` sets the name of the tag. With `--name`, a seed into a new store also makes a tag, not a branch. Without `--name`, the name of the tag is the text of its ID. If a tag of the same tree has the name, the seed is successful: it prints the ID of that tag and writes a note to stderr. If a different ref has the name, the seed fails with exit code 1 and makes no tag.
+- `--dedup-from REF` gives a ref whose snapshot object `seed` reads. `seed` uses it to find objects that are in the store, and it does not store these objects again. To give more refs, use the option again, newest ref first. Each ref must have a snapshot object: a tag, or a branch whose last commit a seed made. If a ref has no snapshot object, the seed fails before it writes. Now, this option finds only small objects (smaller than the minimum chunk size).
 - `--hash NAME` sets the hash of the object IDs: `blake3-256` (the default) or `sha256`.
 - `--chunk-profile MIN/AVG/MAX` sets the FastCDC chunk sizes (the sizes of the content-defined chunks) in KiB. Each value is a power of two, and `MAX` is at most 16384 (16 MiB). The default is `4/8/32`.
 - `--boundary-salt random|HEX` sets a salt for the cut points of the metadata trees: `random`, or 64 lowercase hex digits. The default is no salt.
