@@ -1,5 +1,5 @@
 //! The `root` commands: `list`, `create`, `set`, `unset`, `clone`, `delete`,
-//! `log` and `commit` of the refs of a store.
+//! `log`, `commit` and `tar` of the refs of a store.
 //!
 //! A SliceFS branch is an engine branch and a SliceFS tag is an engine tag; a
 //! pin is the engine tag `pin/<uuid>` (`metadata::names`). A ref change is one
@@ -663,6 +663,29 @@ pub fn commit(
         None
     };
     print_committed(&Committed { id: info.id.to_string(), commit: info.commit_key().to_hex(), new, tag, existed }, message.is_some(), json)
+}
+
+// ── root tar ──────────────────────────────────────────────────────────────────
+
+/// Where the bytes of `root tar` came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TarFrom {
+    /// The stored tar view of the commit.
+    View,
+    /// A canonical stream of the tree of the commit.
+    Stream,
+}
+
+/// OBJ-07: `root tar`. RED stub.
+pub fn tar(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: &str, out: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    let _ = (app, store, sel, out);
+    Err("root tar: not made yet".into())
+}
+
+/// The bytes of `root tar` into `out`. RED stub.
+pub fn write_tar(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: &str, out: &mut dyn Write) -> Result<TarFrom, Box<dyn Error>> {
+    let _ = (app, store, sel, out);
+    Err("root tar: not made yet".into())
 }
 
 // ── root list ─────────────────────────────────────────────────────────────────

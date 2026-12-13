@@ -229,3 +229,95 @@ fn a_seed_without_tar_view_has_no_view() {
     let raw = get_object(io.store(), &key).unwrap();
     assert_eq!(raw[18], 1, "the commit object is version 1");
 }
+
+// ── root tar ──────────────────────────────────────────────────────────────────
+
+/// Runs the `slicefs` binary with `args`.
+fn slicefs(args: &[&OsStr]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).args(args).output().expect("run slicefs")
+}
+
+/// `slicefs root tar STORE REF` with the further `args`; the command must
+/// work. Returns its stdout.
+fn root_tar(store: &Path, sel: &str, args: &[&OsStr]) -> Vec<u8> {
+    let out = slicefs(&[&[OsStr::new("root"), OsStr::new("tar"), store.as_os_str(), OsStr::new(sel)], args].concat());
+    assert!(out.status.success(), "root tar {sel}: {}", String::from_utf8_lossy(&out.stderr));
+    out.stdout
+}
+
+/// `root tar` of a tag with a view writes the stored bytes of the view: to
+/// the file of `-o`, to stdout with no `-o`, and to stdout with `-o -`. The
+/// seed and the command run through the binary (`seed --tar-view --name`).
+/// A ref that is not there fails and leaves no output file.
+#[test]
+fn root_tar_writes_the_stored_view() {
+    let _dog = common::watchdog("root_tar_writes_the_stored_view", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let store = dir.path().join("store");
+    let seeded = slicefs(&[OsStr::new("seed"), store.as_os_str(), src.as_os_str(), OsStr::new("--tar-view"), OsStr::new("--name"), OsStr::new("v")]);
+    assert!(seeded.status.success(), "seed: {}", String::from_utf8_lossy(&seeded.stderr));
+
+    let (io, _, commit) = head_of(&app, &store, Some("v"));
+    let view = commit.view.expect("the seed of the binary stored a view");
+    let stored = view_bytes(io.store(), &view);
+
+    let file = dir.path().join("out.tar");
+    assert!(root_tar(&store, "v", &[OsStr::new("-o"), file.as_os_str()]).is_empty(), "with -o FILE, stdout is empty");
+    assert!(std::fs::read(&file).unwrap() == stored, "-o FILE has the view bytes");
+    assert!(root_tar(&store, "v", &[]) == stored, "no -o: stdout has the view bytes");
+    assert!(root_tar(&store, "v", &[OsStr::new("-o"), OsStr::new("-")]) == stored, "-o -: stdout has the view bytes");
+
+    let bad = dir.path().join("bad.tar");
+    let out = slicefs(&[OsStr::new("root"), OsStr::new("tar"), store.as_os_str(), OsStr::new("nosuch"), OsStr::new("-o"), bad.as_os_str()]);
+    assert!(!out.status.success(), "a ref that is not there fails");
+    assert!(!bad.exists(), "a failed root tar leaves no output file");
+}
+
+/// `root tar` of a commit with no view writes the canonical stream of its
+/// tree; for a commit with a view, the stored view and the stream are the
+/// same bytes. The library call says where the bytes came from.
+#[test]
+fn root_tar_streams_a_commit_with_no_view() {
+    let _dog = common::watchdog("root_tar_streams_a_commit_with_no_view", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+
+    for (with_view, from) in [(false, slicefs_cli::roots::TarFrom::Stream), (true, slicefs_cli::roots::TarFrom::View)] {
+        let store = dir.path().join(format!("store-{with_view}"));
+        seed_into(&app, dir.path(), &store, &src, with_view, None);
+        slicefs_cli::roots::clone(&app, &store, &common::branch(), Some("t"), metadata::names::RefKind::Tag, false).unwrap();
+        let (io, _, commit) = head_of(&app, &store, Some("t"));
+        assert_eq!(commit.view.is_some(), with_view);
+        let fresh = stream_of(io, &commit);
+        for sel in ["t".to_owned(), common::branch()] {
+            let mut out = Vec::new();
+            let got = slicefs_cli::roots::write_tar(&app, &store, &sel, &mut out).expect("root tar works");
+            assert_eq!(got, from, "{sel}: the bytes come from the view when there is one");
+            assert!(out == fresh, "{sel} (view {with_view}): root tar ({} bytes) is the canonical stream ({} bytes)", out.len(), fresh.len());
+        }
+        assert!(root_tar(&store, "t", &[]) == fresh, "the binary writes the same bytes");
+    }
+}
+
+/// D-3: two seeds of one tree into two new stores with `--tar-view` give the
+/// same view root ID and the same `root tar` bytes (so the same SHA-256).
+#[test]
+fn two_seeds_give_the_same_view() {
+    let _dog = common::watchdog("two_seeds_give_the_same_view", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let mut views = Vec::new();
+    for n in 0..2 {
+        let store = dir.path().join(format!("store-{n}"));
+        seed_into(&app, dir.path(), &store, &src, true, None);
+        let (_, _, commit) = head_of(&app, &store, None);
+        let root = commit.view.expect("a view").root;
+        views.push((root, root_tar(&store, &common::branch(), &[])));
+    }
+    assert_eq!(views[0].0, views[1].0, "the same view root ID");
+    assert!(views[0].1 == views[1].1, "the same root tar bytes ({} and {})", views[0].1.len(), views[1].1.len());
+}

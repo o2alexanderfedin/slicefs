@@ -41,6 +41,7 @@ fn root(app: &App, cmd: RootCmd, json: bool) -> Result<(), Box<dyn Error>> {
         RootCmd::Commit { store, target, message, snapshot, name } => {
             roots::commit(app, &store, target.as_deref(), message.as_deref(), snapshot, name.as_deref(), json)
         }
+        RootCmd::Tar { store, target, out } => roots::tar(app, &store, &target, out.as_deref()),
     }
 }
 
