@@ -310,9 +310,10 @@ impl ChunkStore {
 
     /// A front over a lean writer of tags (`Writer::open_lean`, R-1 of Phase
     /// 49): a lease and no branch, no journal, and no read of a pack table at
-    /// the open. `snaps` are the snapshot objects whose small objects the
-    /// writer finds (newest first; empty: none). The open reads them after
-    /// the lease. The end of the work is one tag
+    /// the open. `snaps` are the snapshot objects in which the writer finds
+    /// objects of every size (newest first; empty: none): the small ones in
+    /// its dedup map, the others by a lookup in their location tables (D-9).
+    /// The open reads them after the lease. The end of the work is one tag
     /// ([`ChunkStore::publish_snapshot_tag`]).
     pub fn open_lean(store: Store, snaps: &[storage::SnapName], opts: Options) -> Result<Self> {
         if opts.read_only {
