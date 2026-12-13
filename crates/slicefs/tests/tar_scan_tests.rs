@@ -11,8 +11,8 @@ use std::path::Path;
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
-use slicefs::tar::canon::{EntryKind, TarEntry};
-use slicefs::tar::scan::{ScanError, ScanEvent, Scanner};
+use slicefs::tar::canon::{EntryKind, TarEntry, TarWriter};
+use slicefs::tar::scan::{MAX_META, PathError, ScanError, ScanEvent, Scanner, normalize_path};
 
 /// The size of a tar block.
 const BLOCK: u64 = 512;
@@ -182,4 +182,399 @@ fn the_scanner_lists_what_tar_lists() {
             None => assert_eq!(m.data_span.0, m.data_span.1, "{name} has no data"),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Task 2: golden vectors, import fixtures, pax, GNU records, path rules.
+// ---------------------------------------------------------------------------
+
+fn fixture(dir: &str, name: &str) -> Vec<u8> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(dir).join(name);
+    std::fs::read(&p).unwrap_or_else(|e| panic!("fixture {}: {e}", p.display()))
+}
+
+/// The SHA-256 of `data` as lower-case hex.
+fn sha256_hex(data: &[u8]) -> String {
+    use object_core::hash::{ObjectHasher, Sha256};
+    Sha256.digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The bytes that the canonical writer makes from the scanned members, with
+/// the data of each file from its data span.
+fn rewrite(bytes: &[u8], s: &Scan) -> Vec<u8> {
+    let mut w = TarWriter::new(Vec::new());
+    for m in &s.members {
+        let data = &bytes[m.data_span.0 as usize..m.data_span.1 as usize];
+        match m.entry.kind {
+            EntryKind::File { .. } => w.entry(&m.entry, Some(&mut &data[..])).expect("entry"),
+            _ => w.entry(&m.entry, None).expect("entry"),
+        }
+    }
+    w.finish().expect("finish")
+}
+
+#[test]
+fn each_golden_vector_scans_back_to_its_entries() {
+    for name in ["tree.tar", "links.tar", "long.tar", "numbers.tar", "rawname.tar", "rawlong.tar"] {
+        let bytes = fixture("tar-v1", name);
+        let s = scan(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!s.members.is_empty(), "{name}");
+        assert_eq!(s.trailer_span.0, s.trailer_span.1, "{name}: no trailer");
+        assert_eq!(rewrite(&bytes, &s), bytes, "{name}: the canonical writer makes the same bytes");
+    }
+}
+
+#[test]
+fn the_8gib_header_gives_its_size_then_a_cut_member() {
+    let bytes = fixture("tar-v1", "size8g.hdr");
+    let mut s = Scanner::new(&bytes[..]);
+    match s.next_event().unwrap() {
+        Some(ScanEvent::Member { entry, header_span, data_span }) => {
+            assert_eq!(entry.kind, EntryKind::File { size: 8 << 30 });
+            assert_eq!(header_span, (0, bytes.len() as u64));
+            assert_eq!(data_span, (bytes.len() as u64, bytes.len() as u64 + (8 << 30)));
+        }
+        e => panic!("{e:?}"),
+    }
+    let ustar_at = bytes.len() as u64 - BLOCK;
+    match s.next_event() {
+        Err(ScanError::Truncated { offset }) => assert_eq!(offset, ustar_at),
+        e => panic!("{e:?}"),
+    }
+    assert!(matches!(s.next_event(), Err(ScanError::Failed)), "no event after an error");
+}
+
+fn import(name: &str) -> Vec<u8> {
+    fixture("tar-import", name)
+}
+
+fn tar_entry(path: &[u8], kind: EntryKind, mode: u32, uid: u64, mtime: i64) -> TarEntry {
+    TarEntry { path: path.to_vec(), kind, mode, uid, gid: 0, mtime }
+}
+
+fn entries(s: &Scan) -> Vec<TarEntry> {
+    s.members.iter().map(|m| m.entry.clone()).collect()
+}
+
+#[test]
+fn gnu_long_records_give_the_path_and_the_link() {
+    let bytes = import("gnu-long.tar");
+    let s = scan(&bytes).unwrap();
+    let long_name = [b"long/".as_slice(), &[b'n'; 150]].concat();
+    let long_target = vec![b't'; 140];
+    let t = 1_700_000_000;
+    assert_eq!(
+        entries(&s),
+        vec![
+            tar_entry(b"long/", EntryKind::Dir, 0o755, 0, t),
+            tar_entry(b"long/hard", EntryKind::File { size: 15 }, 0o644, 0, t),
+            tar_entry(&long_name, EntryKind::HardLink { target: b"long/hard".to_vec() }, 0o644, 0, t),
+            tar_entry(b"long/sym", EntryKind::Symlink { target: long_target }, 0o777, 0, t),
+        ]
+    );
+    // The `L` and `K` records are in the header spans: a header, a record block, the member header.
+    for m in &s.members[2..] {
+        assert_eq!(m.header_span.1 - m.header_span.0, 3 * BLOCK, "{:?}", m.entry.path);
+    }
+    assert_eq!(&bytes[s.members[1].data_span.0 as usize..s.members[1].data_span.1 as usize], b"long name data\n");
+}
+
+#[test]
+fn pax_global_records_apply_to_all_later_members_and_x_overrides_them() {
+    let bytes = import("pax-global.tar");
+    let s = scan(&bytes).unwrap();
+    assert_eq!(
+        entries(&s),
+        vec![
+            // g: mtime 1000000000 and uid 7 replace the header values.
+            tar_entry(b"a", EntryKind::File { size: 3 }, 0o644, 7, 1_000_000_000),
+            // x: mtime 1700000123.75 for this member only, without its fraction.
+            tar_entry(b"b", EntryKind::File { size: 2 }, 0o644, 7, 1_700_000_123),
+            tar_entry(b"c", EntryKind::File { size: 0 }, 0o644, 7, 1_000_000_000),
+            // A second g replaces the g mtime and keeps the g uid.
+            tar_entry(b"d", EntryKind::File { size: 1 }, 0o644, 7, 1_600_000_000),
+        ]
+    );
+    // The first member holds the g header (2 blocks) and its own header.
+    assert_eq!(s.members[0].header_span, (0, 3 * BLOCK));
+}
+
+#[test]
+fn base256_numbers_are_read() {
+    let bytes = import("base256.tar");
+    let s = scan(&bytes).unwrap();
+    assert_eq!(
+        entries(&s),
+        vec![
+            tar_entry(b"big", EntryKind::File { size: 5 }, 0o644, 1 << 40, 1_700_000_000),
+            tar_entry(b"old", EntryKind::File { size: 0 }, 0o644, 0, -1),
+        ]
+    );
+    let d = s.members[0].data_span;
+    assert_eq!(&bytes[d.0 as usize..d.1 as usize], b"hello");
+}
+
+#[test]
+fn bytes_after_the_end_blocks_are_the_trailer() {
+    let bytes = import("trailer.tar");
+    let s = scan(&bytes).unwrap();
+    assert_eq!(entries(&s), vec![tar_entry(b"t", EntryKind::File { size: 13 }, 0o644, 0, 1_700_000_000)]);
+    assert_eq!(s.end_span, (2 * BLOCK, 4 * BLOCK));
+    assert_eq!(s.trailer_span, (4 * BLOCK, 4 * BLOCK + 1000));
+    assert!(bytes[s.trailer_span.0 as usize..].iter().all(|&b| b != 0));
+}
+
+#[test]
+fn the_ustar_prefix_is_part_of_the_path() {
+    let s = scan(&import("ustar-prefix.tar")).unwrap();
+    let path = [vec![b'q'; 120], b"/".to_vec(), vec![b'n'; 90]].concat();
+    assert_eq!(entries(&s), vec![tar_entry(&path, EntryKind::File { size: 1 }, 0o644, 0, 1_700_000_000)]);
+}
+
+#[test]
+fn sparse_and_multi_volume_members_are_refused() {
+    for (name, flag, what) in [("sparse.tar", 'S', "sparse"), ("multivolume.tar", 'M', "multi-volume")] {
+        match scan(&import(name)) {
+            Err(e @ ScanError::Unsupported { offset: 0, typeflag, .. }) => {
+                assert_eq!(typeflag, flag, "{name}");
+                assert!(e.to_string().contains(what), "{name}: {e}");
+            }
+            e => panic!("{name}: {e:?}"),
+        }
+    }
+}
+
+#[test]
+fn import_fixture_sums_match() {
+    let sums = String::from_utf8(import("SHA256SUMS")).unwrap();
+    let mut listed = BTreeSet::new();
+    for line in sums.lines() {
+        let (sum, name) = line.split_once("  ").expect("<sum>  <name>");
+        assert_eq!(sha256_hex(&import(name)), sum, "{name}");
+        listed.insert(name.to_string());
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tar-import");
+    let on_disk: BTreeSet<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n != "SHA256SUMS" && n != "README")
+        .collect();
+    assert_eq!(listed, on_disk, "SHA256SUMS lists each fixture once");
+    assert!(listed.len() >= 6);
+}
+
+#[test]
+fn normalize_path_applies_the_d5_rules() {
+    assert_eq!(normalize_path(b"./a//b/").unwrap(), b"a/b");
+    assert_eq!(normalize_path(b"a/./b").unwrap(), b"a/b");
+    assert_eq!(normalize_path(b"dir/").unwrap(), b"dir");
+    assert_eq!(normalize_path(b"f\xff.bin").unwrap(), b"f\xff.bin", "raw bytes stay (D-4)");
+    for root in [&b"."[..], b"./", b"", b".//./"] {
+        assert_eq!(normalize_path(root).unwrap(), b"", "{root:?} is the root");
+    }
+    assert_eq!(normalize_path(b"/etc/x"), Err(PathError::Absolute));
+    assert_eq!(normalize_path(b"//x"), Err(PathError::Absolute));
+    assert_eq!(normalize_path(b"a/../b"), Err(PathError::DotDot));
+    assert_eq!(normalize_path(b".."), Err(PathError::DotDot));
+    assert_eq!(normalize_path(b"a/.."), Err(PathError::DotDot));
+    assert_eq!(normalize_path(b"a\0b"), Err(PathError::Nul));
+    // `...` and `..x` are names, not `..` parts.
+    assert_eq!(normalize_path(b".../..x").unwrap(), b".../..x");
+}
+
+// Hand-packed headers for the cases that need no committed fixture.
+
+/// One ustar header block with a right checksum.
+fn hdr(name: &[u8], typeflag: u8, size: u64) -> Vec<u8> {
+    let mut h = vec![0u8; BLOCK as usize];
+    h[..name.len()].copy_from_slice(name);
+    h[100..108].copy_from_slice(b"0000644\0");
+    h[108..116].copy_from_slice(b"0000000\0");
+    h[116..124].copy_from_slice(b"0000000\0");
+    h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+    h[136..148].copy_from_slice(b"14524770400\0");
+    h[156] = typeflag;
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    set_checksum(&mut h);
+    h
+}
+
+fn set_checksum(h: &mut [u8]) {
+    h[148..156].fill(b' ');
+    let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+}
+
+fn padded(data: &[u8]) -> Vec<u8> {
+    let mut v = data.to_vec();
+    v.resize(round_up(data.len() as u64) as usize, 0);
+    v
+}
+
+/// One pax record `"<len> <key>=<value>\n"`.
+fn rec(key: &str, value: &[u8]) -> Vec<u8> {
+    let base = key.len() + value.len() + 3;
+    let mut len = base;
+    while base + len.to_string().len() != len {
+        len = base + len.to_string().len();
+    }
+    [format!("{len} {key}=").into_bytes(), value.to_vec(), b"\n".to_vec()].concat()
+}
+
+/// A header of type `flag` with `data` as its records.
+fn meta(flag: u8, data: &[u8]) -> Vec<u8> {
+    [hdr(b"././@PaxHeader", flag, data.len() as u64), padded(data)].concat()
+}
+
+fn file_member(name: &[u8], data: &[u8]) -> Vec<u8> {
+    [hdr(name, b'0', data.len() as u64), padded(data)].concat()
+}
+
+fn end() -> Vec<u8> {
+    vec![0; 2 * BLOCK as usize]
+}
+
+/// A reader of `head`, then `b'a'` bytes with no end; it counts the bytes read.
+struct Endless<'a> {
+    head: &'a [u8],
+    read: u64,
+}
+
+impl Read for Endless<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = if !self.head.is_empty() {
+            let n = self.head.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.head[..n]);
+            self.head = &self.head[n..];
+            n
+        } else {
+            buf.fill(b'a');
+            buf.len()
+        };
+        self.read += n as u64;
+        Ok(n)
+    }
+}
+
+#[test]
+fn metadata_above_1_mib_fails_before_it_is_read() {
+    let big = MAX_META as u64 + 1;
+    for flag in [b'x', b'g', b'L', b'K'] {
+        let head = hdr(b"././@LongLink", flag, big);
+        let mut r = Endless { head: &head, read: 0 };
+        let mut s = Scanner::new(&mut r);
+        match s.next_event() {
+            Err(ScanError::TooBig { offset: 0, size, .. }) => assert_eq!(size, big),
+            e => panic!("type {}: {e:?}", flag as char),
+        }
+        drop(s);
+        assert!(r.read <= 2 * BLOCK, "type {}: {} bytes read", flag as char, r.read);
+    }
+}
+
+#[test]
+fn the_1_mib_limit_is_for_all_metadata_of_a_member() {
+    // A long name of exactly 1 MiB (the name and its NUL) is read.
+    let mut name = vec![b'n'; MAX_META - 1];
+    name.push(0);
+    let tar = [meta(b'L', &name), file_member(b"short", b""), end()].concat();
+    let s = scan(&tar).unwrap();
+    assert_eq!(s.members[0].entry.path.len(), MAX_META - 1);
+
+    // 600 KiB of pax records and a 600 KiB long name: together above 1 MiB.
+    let path = vec![b'p'; 600 << 10];
+    let records = rec("path", &path);
+    let name = [vec![b'n'; 600 << 10], vec![0]].concat();
+    let tar = [meta(b'x', &records), meta(b'L', &name), file_member(b"short", b""), end()].concat();
+    let l_at = BLOCK + round_up(records.len() as u64);
+    match scan(&tar) {
+        Err(ScanError::TooBig { offset, .. }) => assert_eq!(offset, l_at),
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn pax_paths_and_links_win_over_gnu_records_and_the_header() {
+    let long = [b"dir/".as_slice(), &[b'x'; 200]].concat();
+    let raw = b"raw\xfe/name".to_vec();
+    let tar = [
+        // `x` path over `L`, `x` linkpath over `K`.
+        meta(b'L', b"from-L\0"),
+        meta(b'K', b"link-from-K\0"),
+        meta(b'x', &[rec("hdrcharset", b"BINARY"), rec("path", &raw), rec("linkpath", &long)].concat()),
+        hdr(b"header-name", b'2', 0),
+        // `L` and `K` over the header fields.
+        meta(b'L', &[long.as_slice(), b"\0"].concat()),
+        meta(b'K', b"k-target\0"),
+        hdr(b"header-name-2", b'1', 0),
+        // Unknown keys, uname and gname are dropped; size, uid, gid override.
+        meta(
+            b'x',
+            &[rec("uname", b"someone"), rec("SCHILY.xattr.user.a", b"v"), rec("size", b"3"), rec("uid", b"9"), rec("gid", b"8")]
+                .concat(),
+        ),
+        hdr(b"f", b'0', 0),
+        padded(b"abc"),
+        end(),
+    ]
+    .concat();
+    let s = scan(&tar).unwrap();
+    let e = entries(&s);
+    assert_eq!(e[0].path, raw);
+    assert_eq!(e[0].kind, EntryKind::Symlink { target: long.clone() });
+    assert_eq!(e[1].path, long);
+    assert_eq!(e[1].kind, EntryKind::HardLink { target: b"k-target".to_vec() });
+    assert_eq!((e[2].kind.clone(), e[2].uid, e[2].gid), (EntryKind::File { size: 3 }, 9, 8));
+    let d = s.members[2].data_span;
+    assert_eq!(&tar[d.0 as usize..d.1 as usize], b"abc");
+}
+
+#[test]
+fn a_gnu_volume_label_is_skipped_into_the_next_header_span() {
+    let tar = [hdr(b"label", b'V', 0), file_member(b"a", b"1"), end()].concat();
+    let s = scan(&tar).unwrap();
+    assert_eq!(s.members.len(), 1);
+    assert_eq!(s.members[0].header_span, (0, 2 * BLOCK));
+}
+
+#[test]
+fn bad_pax_and_refused_members_fail_with_their_offset() {
+    let a = file_member(b"a", b"1");
+    let at = a.len() as u64;
+    let cases: Vec<(&str, Vec<u8>, fn(&ScanError) -> bool)> = vec![
+        ("empty value", meta(b'x', &rec("uid", b"")), |e| matches!(e, ScanError::BadPax { .. })),
+        ("empty path", meta(b'x', &rec("path", b"")), |e| matches!(e, ScanError::BadPax { .. })),
+        ("bad length", meta(b'x', b"99 path=a\n"), |e| matches!(e, ScanError::BadPax { .. })),
+        ("zero length", meta(b'x', b"0 path=a\n"), |e| matches!(e, ScanError::BadPax { .. })),
+        ("no newline", meta(b'x', b"9 path=ab"), |e| matches!(e, ScanError::BadPax { .. })),
+        ("no equals", meta(b'x', b"8 pathab\n"), |e| matches!(e, ScanError::BadPax { .. })),
+        ("bad size value", meta(b'x', &rec("size", b"12x")), |e| matches!(e, ScanError::BadNumber { field: "size", .. })),
+        ("size above u64", meta(b'x', &rec("size", b"18446744073709551616")), |e| {
+            matches!(e, ScanError::BadNumber { field: "size", .. })
+        }),
+        ("bad mtime", meta(b'x', &rec("mtime", b"1.2.3")), |e| matches!(e, ScanError::BadNumber { field: "mtime", .. })),
+        ("sparse key", meta(b'x', &rec("GNU.sparse.major", b"1")), |e| matches!(e, ScanError::Unsupported { .. })),
+        ("volume key", meta(b'x', &rec("GNU.volume.offset", b"10")), |e| matches!(e, ScanError::Unsupported { .. })),
+        ("unknown type", hdr(b"q", b'Z', 0), |e| matches!(e, ScanError::Unsupported { typeflag: 'Z', .. })),
+        ("data on a symlink", [hdr(b"s", b'2', 1), padded(b"x")].concat(), |e| {
+            matches!(e, ScanError::Unsupported { typeflag: '2', .. })
+        }),
+        ("two x headers", [meta(b'x', &rec("uid", b"1")), meta(b'x', &rec("uid", b"2"))].concat(), |e| {
+            matches!(e, ScanError::Orphan { .. })
+        }),
+    ];
+    for (name, bad, kind) in cases {
+        let tar = [a.clone(), bad, file_member(b"b", b"2"), end()].concat();
+        match scan(&tar) {
+            Err(e) => {
+                assert!(kind(&e), "{name}: {e:?}");
+                assert_eq!(e.offset(), Some(at), "{name}: the offset of the bad header");
+            }
+            Ok(s) => panic!("{name}: {s:?}"),
+        }
+    }
+    // An `x` header with no member after it.
+    let tar = [a.clone(), meta(b'x', &rec("uid", b"1")), end()].concat();
+    assert!(matches!(scan(&tar), Err(ScanError::Orphan { offset }) if offset == at));
 }
