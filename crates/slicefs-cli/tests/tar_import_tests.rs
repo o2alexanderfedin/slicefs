@@ -272,3 +272,231 @@ fn an_import_without_tar_view_streams_the_canonical_tar() {
     }
     assert!(root_tar(&store, "plain") == stream_of(&meta, &cs), "root tar is the canonical stream of the tree");
 }
+
+// ── The D-5 tree rules ───────────────────────────────────────────────────────
+
+use slicefs_cli::tar::canon::{EntryKind, TarEntry, TarWriter};
+
+/// One member of a test archive: the entry and the data of a file.
+struct Member {
+    entry: TarEntry,
+    data: Vec<u8>,
+}
+
+/// A file member `path` with `data`, mode `mode` and mtime `mtime`.
+fn file(path: &str, data: &[u8], mode: u32, mtime: i64) -> Member {
+    let entry = TarEntry { path: path.into(), kind: EntryKind::File { size: data.len() as u64 }, mode, uid: 0, gid: 0, mtime };
+    Member { entry, data: data.to_vec() }
+}
+
+/// A member of the kind `kind` at `path` with no data.
+fn other(path: &str, kind: EntryKind, mode: u32, mtime: i64) -> Member {
+    Member { entry: TarEntry { path: path.into(), kind, mode, uid: 0, gid: 0, mtime }, data: Vec::new() }
+}
+
+/// A directory member.
+fn dir_member(path: &str, mode: u32, mtime: i64) -> Member {
+    other(path, EntryKind::Dir, mode, mtime)
+}
+
+/// The tar of `members` (the canonical writer of plan 49-02).
+fn archive(members: &[Member]) -> Vec<u8> {
+    let mut w = TarWriter::new(Vec::new());
+    for m in members {
+        let mut data: &[u8] = &m.data;
+        let src: Option<&mut dyn std::io::Read> = matches!(m.entry.kind, EntryKind::File { size } if size > 0).then_some(&mut data);
+        w.entry(&m.entry, src).expect("the test archive writes");
+    }
+    w.finish().unwrap()
+}
+
+/// Writes `bytes` to the file `name` in `dir`; its path.
+fn put_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+/// The type bits of a mode.
+const S_IFMT: u32 = 0o170_000;
+const S_IFDIR: u32 = 0o040_000;
+const S_IFREG: u32 = 0o100_000;
+
+/// D-5: the last member of a path wins: file over file, file over a
+/// directory (its subtree goes, a hard link into it keeps its inode), a
+/// directory over a file. A directory member over a directory sets its mode
+/// and mtime and keeps its entries; the mtime of a directory member stays
+/// when later members add names to it. The view still keeps every byte.
+#[test]
+fn the_last_member_wins() {
+    let _dog = common::watchdog("the_last_member_wins", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let input = archive(&[
+        file("a", b"one", 0o644, 10),
+        file("a", b"two", 0o600, 20),
+        file("d/x", b"x", 0o644, 1),
+        file("d", b"file-d", 0o644, 2),
+        file("f", b"f", 0o644, 3),
+        dir_member("f/", 0o750, 30),
+        file("g/y", b"y", 0o644, 4),
+        dir_member("g", 0o711, 12_345),
+        dir_member("h", 0o755, 777),
+        file("h/z", b"z", 0o644, 5),
+        file("h/w", b"w", 0o644, 6),
+        file("k/n", b"n", 0o644, 7),
+        other("m", EntryKind::HardLink { target: b"k/n".to_vec() }, 0o644, 7),
+        file("k", b"kfile", 0o644, 8),
+    ]);
+    let tar = put_file(dir.path(), "wins.tar", &input);
+    let store = dir.path().join("store");
+    import_ok(&store, &tar, &["--tar-view", "--name", "w"]);
+
+    let (meta, cs, _) = tree_of(&app, &store, "w");
+    let a = meta_at(&meta, "a");
+    assert_eq!((content_at(&meta, &cs, "a"), a.mode, a.mtime_sec), (b"two".to_vec(), S_IFREG | 0o600, 20), "a: the second file wins");
+    assert_eq!(content_at(&meta, &cs, "d"), b"file-d", "d: the file wins over the directory");
+    assert!(ino_at(&meta, "d/x").is_none(), "d/x went with the directory");
+    let f = meta_at(&meta, "f");
+    assert_eq!((f.mode, f.mtime_sec), (S_IFDIR | 0o750, 30), "f: the directory wins over the file");
+    let g = meta_at(&meta, "g");
+    assert_eq!((g.mode, g.mtime_sec, g.uid, g.gid), (S_IFDIR | 0o711, 12_345, 0, 0), "g: the member sets the implied directory");
+    assert_eq!(content_at(&meta, &cs, "g/y"), b"y", "g keeps its entries");
+    assert_eq!(meta_at(&meta, "h").mtime_sec, 777, "h keeps the mtime of its member after later names");
+    assert_eq!(content_at(&meta, &cs, "k"), b"kfile", "k: the file wins over the directory");
+    let m = meta_at(&meta, "m");
+    assert_eq!((content_at(&meta, &cs, "m"), m.nlinks), (b"n".to_vec(), 1), "m keeps the inode of k/n with one link");
+    assert!(root_tar(&store, "w") == input, "the view keeps every byte");
+}
+
+/// D-5: the parents that no member names (and the root) get mode 0755, uid
+/// 0, gid 0 and mtime 0.
+#[test]
+fn implied_parents_get_fixed_metadata() {
+    let _dog = common::watchdog("implied_parents_get_fixed_metadata", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let mut r = file("p/q/r", b"r", 0o640, 99);
+    (r.entry.uid, r.entry.gid) = (5, 6);
+    let tar = put_file(dir.path(), "implied.tar", &archive(&[r]));
+    let store = dir.path().join("store");
+    import_ok(&store, &tar, &["--name", "i"]);
+
+    let (meta, _, _) = tree_of(&app, &store, "i");
+    for path in ["", "p", "p/q"] {
+        let m = meta_at(&meta, path);
+        assert_eq!((m.mode, m.uid, m.gid, m.mtime_sec, m.mtime_nsec), (S_IFDIR | 0o755, 0, 0, 0, 0), "{path:?} has the fixed metadata");
+    }
+    let r = meta_at(&meta, "p/q/r");
+    assert_eq!((r.mode, r.uid, r.gid, r.mtime_sec), (S_IFREG | 0o640, 5, 6, 99), "the member keeps its own metadata");
+}
+
+/// A parent that is not a directory (a file, a symlink) is replaced by an
+/// implied directory: the later member wins, and no symlink is followed.
+#[test]
+fn a_parent_that_is_no_directory_is_replaced() {
+    let _dog = common::watchdog("a_parent_that_is_no_directory_is_replaced", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let tar = put_file(
+        dir.path(),
+        "parents.tar",
+        &archive(&[
+            file("s", b"s", 0o644, 1),
+            file("s/t", b"t", 0o644, 2),
+            dir_member("real", 0o755, 3),
+            other("ln", EntryKind::Symlink { target: b"real".to_vec() }, 0o777, 4),
+            file("ln/u", b"u", 0o644, 5),
+        ]),
+    );
+    let store = dir.path().join("store");
+    import_ok(&store, &tar, &["--name", "p"]);
+
+    let (meta, cs, _) = tree_of(&app, &store, "p");
+    assert_eq!(meta_at(&meta, "s").mode, S_IFDIR | 0o755, "s is now an implied directory");
+    assert_eq!(content_at(&meta, &cs, "s/t"), b"t");
+    assert_eq!(meta_at(&meta, "ln").mode & S_IFMT, S_IFDIR, "ln is now a directory: the symlink was not followed");
+    assert_eq!(content_at(&meta, &cs, "ln/u"), b"u");
+    assert!(ino_at(&meta, "real/u").is_none(), "nothing went into the symlink target");
+}
+
+/// The tags of the store that are not names of the system (`root list`).
+fn tags(store: &Path) -> String {
+    let out = slicefs(&[OsStr::new("root"), OsStr::new("list"), store.as_os_str()]);
+    assert!(out.status.success(), "root list: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().lines().filter(|l| !l.contains("sys/")).collect::<Vec<_>>().join("\n")
+}
+
+/// Sets the path field of the first header block at `at` to `path` (at most
+/// 100 bytes) and writes its checksum again.
+fn patch_path(tar: &mut [u8], at: usize, path: &[u8]) {
+    let block = &mut tar[at..at + 512];
+    block[..100].fill(0);
+    block[..path.len()].copy_from_slice(path);
+    block[148..156].fill(b' ');
+    let sum: u32 = block.iter().map(|&b| u32::from(b)).sum();
+    block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+}
+
+/// D-5: an absolute path, a `..` part and a hard link to a path that is not
+/// in the tree each fail the import; the text names the byte offset of the
+/// member and its path; the store has no new tag.
+#[test]
+fn unsafe_members_fail_the_import() {
+    let _dog = common::watchdog("unsafe_members_fail_the_import", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let good = put_file(dir.path(), "good.tar", &archive(&[file("ok.txt", b"ok", 0o644, 1)]));
+    import_ok(&store, &good, &["--name", "base"]);
+    let before = tags(&store);
+    assert!(before.contains("base"), "the store has the tag base: {before}");
+
+    // Each bad member comes after one good member: its header is at 1024.
+    let mut absolute = archive(&[file("ok.txt", b"ok", 0o644, 1), file("Xetc/x", b"x", 0o644, 1)]);
+    patch_path(&mut absolute, 1024, b"/etc/x");
+    let dotdot = archive(&[file("ok.txt", b"ok", 0o644, 1), file("a/../b", b"b", 0o644, 1)]);
+    let missing = archive(&[file("ok.txt", b"ok", 0o644, 1), other("l", EntryKind::HardLink { target: b"missing".to_vec() }, 0o644, 1)]);
+    for (name, bytes, path, why) in [("absolute", absolute, "/etc/x", "absolute"), ("dotdot", dotdot, "a/../b", "'..'"), ("missing", missing, "(l)", "missing")] {
+        let tar = put_file(dir.path(), &format!("{name}.tar"), &bytes);
+        for view in [false, true] {
+            let mut args = vec!["--name", name];
+            if view {
+                args.push("--tar-view");
+            }
+            let out = import(&store, &tar, &args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{name}: the import fails: {err}");
+            assert!(err.contains("byte 1024"), "{name}: the text names the offset: {err}");
+            assert!(err.contains(path), "{name}: the text names the path: {err}");
+            assert!(err.contains(why), "{name}: the text names the cause: {err}");
+            assert!(out.stdout.is_empty(), "{name}: no tag line");
+            assert_eq!(tags(&store), before, "{name}: the store has no new tag");
+        }
+    }
+}
+
+/// The fixture archive `name` of the scanner tests (plan 49-12).
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../slicefs/tests/fixtures/tar-import").join(name)
+}
+
+/// D-5: the bytes after the end blocks (trailer.tar: 1,000 bytes that are
+/// not zero) stay in the view; so do the pax global records, the GNU long
+/// records and the ustar prefix of the other fixtures. A uid past 32 bits
+/// (base256.tar) fails the import.
+#[test]
+fn the_trailer_is_kept() {
+    let _dog = common::watchdog("the_trailer_is_kept", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    for (i, name) in ["trailer.tar", "gnu-long.tar", "pax-global.tar", "ustar-prefix.tar"].into_iter().enumerate() {
+        let input = std::fs::read(fixture(name)).unwrap();
+        let tag = format!("t{i}");
+        import_ok(&store, &fixture(name), &["--tar-view", "--name", &tag]);
+        assert!(root_tar(&store, &tag) == input, "{name}: root tar gives the input bytes");
+    }
+    let out = import(&store, &fixture("base256.tar"), &["--name", "big"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "a uid past 32 bits fails: {err}");
+    assert!(err.contains("uid") && err.contains("byte 0"), "the text names the uid and the offset: {err}");
+}
