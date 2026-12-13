@@ -500,3 +500,96 @@ fn the_trailer_is_kept() {
     assert_eq!(out.status.code(), Some(1), "a uid past 32 bits fails: {err}");
     assert!(err.contains("uid") && err.contains("byte 0"), "the text names the uid and the offset: {err}");
 }
+
+// ── stdin, names and the canonical fixed point ───────────────────────────────
+
+/// `slicefs import STORE -` with the tar on stdin gives the same tree and the
+/// same view as the file form.
+#[test]
+fn import_reads_stdin() {
+    let _dog = common::watchdog("import_reads_stdin", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let file = dir.path().join("in.tar");
+    let input = system_tar(&src, &file);
+    let store = dir.path().join("store");
+    import_ok(&store, &file, &["--tar-view", "--name", "from-file"]);
+    let args = [OsStr::new("import"), store.as_os_str(), OsStr::new("-"), OsStr::new("--tar-view"), OsStr::new("--name"), OsStr::new("from-stdin")];
+    let out = slicefs_in(&args, Some(&input));
+    assert!(out.status.success(), "import -: {}", String::from_utf8_lossy(&out.stderr));
+
+    let (_, _, a) = head_of(&app, &store, "from-file");
+    let (_, _, b) = head_of(&app, &store, "from-stdin");
+    assert_eq!(a.tree, b.tree, "the same tree");
+    assert_eq!(a.view.map(|v| v.root), b.view.map(|v| v.root), "the same view");
+    assert!(root_tar(&store, "from-stdin") == input, "root tar gives the input bytes");
+}
+
+/// D-6: `--name rel` twice with the same tar is a success the second time
+/// and prints the tag that is there; another tar with that name fails with
+/// the NameTaken text. With `--tar-view`, a tag of the same tree must also
+/// have the same view: no view, or another view (other bytes of the same
+/// tree), is refused.
+#[test]
+fn import_name_follows_d6() {
+    let _dog = common::watchdog("import_name_follows_d6", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let one = dir.path().join("one.tar");
+    let input = system_tar(&src, &one);
+    let other = put_file(dir.path(), "other.tar", &archive(&[file("x", b"x", 0o644, 1)]));
+    let store = dir.path().join("store");
+
+    let first = import_ok(&store, &one, &["--name", "rel"]);
+    let out = import(&store, &one, &["--name", "rel"]);
+    assert!(out.status.success(), "the same tree again: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), first, "it prints the tag that is there");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("exists with the same tree"), "it says so");
+    let out = import(&store, &other, &["--name", "rel"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "another tree fails: {err}");
+    assert!(err.contains("the name rel is taken"), "the NameTaken text: {err}");
+
+    // rel has no view: a --tar-view import of rel is refused.
+    let out = import(&store, &one, &["--tar-view", "--name", "rel"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "rel has no view: {err}");
+    assert!(err.contains("exists with the same tree but has no tar view; use another name"), "the cause: {err}");
+
+    // rv has the view of one.tar: the same bytes again are a success; the
+    // same tree with other bytes (a longer trailer) is refused.
+    import_ok(&store, &one, &["--tar-view", "--name", "rv"]);
+    import_ok(&store, &one, &["--tar-view", "--name", "rv"]);
+    let mut longer = input.clone();
+    longer.extend_from_slice(&[0u8; 512]);
+    let longer = put_file(dir.path(), "longer.tar", &longer);
+    let out = import(&store, &longer, &["--tar-view", "--name", "rv"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "another view of the same tree: {err}");
+    assert!(err.contains("exists with the same tree but has another tar view; use another name"), "the cause: {err}");
+    assert!(root_tar(&store, "rv") == input, "rv did not change");
+    import_ok(&store, &longer, &["--name", "rv"]);
+}
+
+/// The canonical tar is a fixed point: `root tar` of a seeded tree, imported
+/// with `--tar-view`, gives a view equal to the input, and the canonical walk
+/// of the imported tree gives the same bytes again.
+#[test]
+fn a_canonical_tar_is_a_fixed_point() {
+    let _dog = common::watchdog("a_canonical_tar_is_a_fixed_point", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let seeded = dir.path().join("seeded");
+    let out = slicefs(&[OsStr::new("seed"), seeded.as_os_str(), src.as_os_str(), OsStr::new("--name"), OsStr::new("s")]);
+    assert!(out.status.success(), "seed: {}", String::from_utf8_lossy(&out.stderr));
+    let canonical = root_tar(&seeded, "s");
+    let file = put_file(dir.path(), "canonical.tar", &canonical);
+
+    let store = dir.path().join("store");
+    import_ok(&store, &file, &["--tar-view", "--name", "i"]);
+    let (meta, cs, commit) = tree_of(&app, &store, "i");
+    assert!(view_bytes(&cs, &commit.view.expect("a view")) == canonical, "the view is the input");
+    assert!(stream_of(&meta, &cs) == canonical, "the canonical walk of the imported tree gives the same bytes");
+}
