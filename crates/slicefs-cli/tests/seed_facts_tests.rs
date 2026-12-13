@@ -104,7 +104,7 @@ fn make_raw_name(dir: &Path, name: &[u8], data: &[u8]) -> bool {
 }
 
 /// Run the system tool `tool` with `args`, then `path`, then `tail` (no
-/// `unsafe` libc call in the test). It must succeed.
+/// libc call in the test). It must succeed.
 fn run_tool(tool: &str, args: &[&str], path: &Path, tail: &[&str]) {
     let out = std::process::Command::new(tool).args(args).arg(path).args(tail).output().unwrap_or_else(|e| panic!("{tool}: {e}"));
     assert!(out.status.success(), "{tool} {}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
