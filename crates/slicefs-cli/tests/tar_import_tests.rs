@@ -593,3 +593,43 @@ fn a_canonical_tar_is_a_fixed_point() {
     assert!(view_bytes(&cs, &commit.view.expect("a view")) == canonical, "the view is the input");
     assert!(stream_of(&meta, &cs) == canonical, "the canonical walk of the imported tree gives the same bytes");
 }
+
+// ── The counts of --dedup-from ───────────────────────────────────────────────
+
+/// The numbers of the `dedup-from:` line of `stderr`: found, reads, unread.
+fn base_counts_line(stderr: &str) -> Option<(u64, u64, u64)> {
+    let line = stderr.lines().find(|l| l.starts_with("dedup-from: "))?;
+    let nums: Vec<u64> = line.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
+    assert_eq!(nums.len(), 3, "three counts in {line:?}");
+    Some((nums[0], nums[1], nums[2]))
+}
+
+/// With `--dedup-from`, `seed` and `import` print the counts of the base
+/// lookup (plan 49-16, `ChunkStore::base_counts`) as one line on stderr;
+/// stdout keeps the tag line only. With no `--dedup-from`, no such line.
+#[test]
+fn dedup_from_prints_the_base_counts() {
+    let _dog = common::watchdog("dedup_from_prints_the_base_counts", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let file = dir.path().join("in.tar");
+    system_tar(&src, &file);
+    let store = dir.path().join("store");
+
+    let plain = import(&store, &file, &["--name", "a"]);
+    assert!(plain.status.success(), "import a: {}", String::from_utf8_lossy(&plain.stderr));
+    assert_eq!(base_counts_line(&String::from_utf8_lossy(&plain.stderr)), None, "no --dedup-from: no counts");
+
+    let imported = import(&store, &file, &["--name", "b", "--dedup-from", "a"]);
+    let seeded = slicefs(&[OsStr::new("seed"), store.as_os_str(), src.as_os_str(), OsStr::new("--name"), OsStr::new("c"), OsStr::new("--dedup-from"), OsStr::new("a")]);
+    for (what, out, tag) in [("import", imported, "b"), ("seed", seeded, "c")] {
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{what}: {err}");
+        let (_, reads, unread) = base_counts_line(&err).unwrap_or_else(|| panic!("{what}: the counts line is on stderr: {err}"));
+        assert!(reads >= 1, "{what}: the base was read ({reads} reads)");
+        assert_eq!(unread, 0, "{what}: the base is there");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(stdout.lines().count(), 1, "{what}: stdout is the tag line: {stdout:?}");
+        assert!(stdout.trim_end().ends_with(&format!(" {tag}")), "{what}: the tag line: {stdout:?}");
+    }
+}
