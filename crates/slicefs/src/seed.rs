@@ -41,6 +41,7 @@ type SeedResult<T> = Result<T, Box<dyn std::error::Error>>;
 // POSIX type bits
 const S_IFREG: u32 = 0o100_000;
 const S_IFDIR: u32 = 0o040_000;
+const S_IFLNK: u32 = 0o120_000;
 
 /// Test seams of a seed (none by default). No `static`: a test gives them in
 /// [`SeedOptions::hooks`].
@@ -404,6 +405,11 @@ fn has_refs(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool> {
 }
 
 /// Recursively walk `dir_path`, creating inodes/dirs/manifests under `parent_ino`.
+///
+/// D-4 of Phase 49: below the source root no symlink is followed (`lstat`);
+/// a symlink is stored as a symlink with its target bytes; a name is stored
+/// as its raw bytes (UTF-8 or not); a directory keeps its mtime, set after
+/// its last child.
 fn walk_dir(
     dir_path: &Path,
     parent_ino: InodeId,
@@ -416,28 +422,73 @@ fn walk_dir(
         let entry = entry?;
         entries.push(entry);
     }
-    // Sort for deterministic output.
+    // Sort for deterministic output: by the name bytes.
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
         let path = entry.path();
         let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-        let fs_meta = std::fs::metadata(&path)?;
+        let name = name_bytes(&file_name);
+        let fs_meta = std::fs::symlink_metadata(&path)?;
+        let ty = fs_meta.file_type();
 
-        if fs_meta.is_dir() {
+        if ty.is_dir() {
             let dir_meta = dir_inode_meta(&fs_meta);
-            let ino = meta_store.create_directory(parent_ino, &name, &dir_meta)?;
+            let ino = meta_store.create_directory_name(parent_ino, name, &dir_meta)?;
             walk_dir(&path, ino, meta_store, cs, after_file)?;
-        } else if fs_meta.is_file() {
+            set_dir_mtime(meta_store, ino, &fs_meta)?;
+        } else if ty.is_file() {
             let (ino, content_digest) = seed_file(&path, &fs_meta, meta_store, cs)?;
-            meta_store.link(parent_ino, &name, ino)?;
+            meta_store.link_name(parent_ino, name, ino)?;
             meta_store.set_manifest(ino, &[content_digest])?;
             after_file();
+        } else if ty.is_symlink() {
+            seed_symlink(&path, &fs_meta, parent_ino, name, meta_store, cs)?;
         }
-        // Symlinks and other special files are skipped.
     }
     Ok(())
+}
+
+/// The raw bytes of a name (D-4: no lossy change of a name that is not
+/// UTF-8).
+fn name_bytes(name: &std::ffi::OsStr) -> &[u8] {
+    use std::os::unix::ffi::OsStrExt;
+    name.as_bytes()
+}
+
+/// The mtime of the source directory `fs_meta` on the stored directory
+/// `ino` (and its ctime, as the root has): set after its last child, so no
+/// link of a child changes it.
+fn set_dir_mtime(meta_store: &DictMetadataStore, ino: InodeId, fs_meta: &std::fs::Metadata) -> SeedResult<()> {
+    let (secs, nsecs) = dir_mtime(fs_meta);
+    meta_store.modify_inode(ino, |m| (m.mtime_sec, m.mtime_nsec, m.ctime_sec, m.ctime_nsec) = (secs, nsecs, secs, nsecs))?;
+    Ok(())
+}
+
+/// A symlink as a symlink (D-4): its target bytes are its content, mode
+/// `S_IFLNK | 0o777`, size the target length (as `symlink` of the file
+/// system stores one), the owner and mtime of the link itself.
+fn seed_symlink(path: &Path, fs_meta: &std::fs::Metadata, parent_ino: InodeId, name: &[u8], meta_store: &DictMetadataStore, cs: &Content) -> SeedResult<InodeId> {
+    use std::os::unix::ffi::OsStrExt;
+    let target = std::fs::read_link(path)?;
+    let target = target.as_os_str().as_bytes();
+    let key = content::put_all(cs, target)?;
+    let mut meta = special_inode_meta(fs_meta, S_IFLNK | 0o777);
+    meta.size = target.len() as u64;
+    let ino = meta_store.create_inode(&meta)?;
+    meta_store.link_name(parent_ino, name, ino)?;
+    meta_store.set_manifest(ino, &[key])?;
+    Ok(ino)
+}
+
+/// The inode of a file that is not a regular file or a directory, with the
+/// mode `mode`, and the owner and the mtime of `fs_meta` (no content).
+fn special_inode_meta(fs_meta: &std::fs::Metadata, mode: u32) -> InodeMeta {
+    use std::os::unix::fs::MetadataExt;
+    let mut meta = InodeMeta::new_file(0, fs_meta.uid(), fs_meta.gid(), mode);
+    meta.mtime_sec = fs_meta.mtime();
+    meta.mtime_nsec = fs_meta.mtime_nsec() as u32;
+    meta
 }
 
 /// Create an inode for a regular file and write its content into the chunk store.
