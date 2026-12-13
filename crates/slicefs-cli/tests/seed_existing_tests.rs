@@ -357,7 +357,7 @@ fn long_seed(existing: bool, renew: bool) -> Long {
             reports.lock().unwrap().push(report.unwrap_or_else(|e| format!("gc failed: {e}")));
         }
     };
-    let opts = seed::SeedOptions { hooks: seed::SeedHooks { after_file: Some(Arc::new(hook)), no_renew: !renew }, ..seed::SeedOptions::default() };
+    let opts = seed::SeedOptions { hooks: seed::SeedHooks { after_file: Some(Arc::new(hook)), no_renew: !renew, ..seed::SeedHooks::default() }, ..seed::SeedOptions::default() };
     let start = storage_engine::Clock::now(&*clock);
     let seeded = seed::run_seed_opts(&app, &store, &src, &opts).map(drop).map_err(|e| e.to_string());
     let used = storage_engine::Clock::now(&*clock) - start;

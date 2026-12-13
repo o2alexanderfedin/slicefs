@@ -13,8 +13,9 @@ use super::fail;
 /// `config.gc` for the flags that the user did not give.
 pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
     match command {
-        Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from } => {
-            let opts = seed::SeedOptions { hash, profile: chunk_profile, salt: boundary_salt, lines: format_line, name, dedup_from, ..seed::SeedOptions::default() };
+        Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from, jobs } => {
+            let jobs = jobs.map(usize::from);
+            let opts = seed::SeedOptions { hash, profile: chunk_profile, salt: boundary_salt, lines: format_line, name, dedup_from, jobs, ..seed::SeedOptions::default() };
             if let Err(e) = seed::run_seed_opts(app, &store, &source_dir, &opts) {
                 fail(json, "seed", &e, 1);
             }

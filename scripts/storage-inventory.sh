@@ -130,7 +130,7 @@ crates/slicefs/src/mount[.]rs@open_read_only_branch@dir[.]is_dir[(][)]@host-loca
 crates/slicefs/src/seed[.]rs@-@use std::os::unix::fs::@not-storage@the source tree of a seed (user files)
 crates/slicefs/src/seed[.]rs@run_seed_opts@source_dir|source_meta@not-storage@the source tree of a seed (user files)
 crates/slicefs/src/seed[.]rs@-@source_meta: &'a std::fs::Metadata@not-storage@the source tree of a seed (user files)
-crates/slicefs/src/seed[.]rs@run|list|entry|link_key|seed_file|file_inode_meta|dir_inode_meta|dir_mtime|set_dir_mtime|seed_symlink|special_inode_meta@*@not-storage@the source tree of a seed (user files)
+crates/slicefs/src/seed[.]rs@run|list|entry|link_key|store_file|file_inode_meta|dir_inode_meta|dir_mtime|set_dir_mtime|special_inode_meta@*@not-storage@the source tree of a seed (user files)
 crates/storage-engine/src/build[.]rs@*@*@not-storage@import from and export to a user directory
 crates/slicefs-cli/src/config_file[.]rs@*@*@not-storage@the config file of the user
 crates/storage-cli/src/main[.]rs@*@*@not-storage@the user files of the storage CLI
