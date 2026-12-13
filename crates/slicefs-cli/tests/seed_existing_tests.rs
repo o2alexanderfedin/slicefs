@@ -359,7 +359,7 @@ fn long_seed(existing: bool, renew: bool) -> Long {
     };
     let opts = seed::SeedOptions { hooks: seed::SeedHooks { after_file: Some(Arc::new(hook)), no_renew: !renew }, ..seed::SeedOptions::default() };
     let start = storage_engine::Clock::now(&*clock);
-    let seeded = seed::run_seed_opts(&app, &store, &src, &opts).map_err(|e| e.to_string());
+    let seeded = seed::run_seed_opts(&app, &store, &src, &opts).map(drop).map_err(|e| e.to_string());
     let used = storage_engine::Clock::now(&*clock) - start;
     let reports = std::mem::take(&mut *reports.lock().unwrap());
     Long { seeded, store, files, app, used, reports, _dir: dir }

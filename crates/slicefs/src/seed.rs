@@ -25,7 +25,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::content::{self, Content};
 use crate::lease::RenewThread;
-use crate::spill_map::SpillStats;
+use crate::spill_map::{SpillMap, SpillStats};
+use object_core::extsort::{RecReader, SortCfg, SortedFile, Sorter, TmpDir, MERGE_FAN_IN};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use chunk_store::{ChunkProfile, ObjectId};
 use metadata::names::{Props, RefError, RefId, RefKind};
 use metadata::store::{DictMetadataStore, RefsInit};
@@ -43,6 +46,7 @@ type SeedResult<T> = Result<T, Box<dyn std::error::Error>>;
 const S_IFREG: u32 = 0o100_000;
 const S_IFDIR: u32 = 0o040_000;
 const S_IFLNK: u32 = 0o120_000;
+const S_IFIFO: u32 = 0o010_000;
 
 /// Test seams of a seed (none by default). No `static`: a test gives them in
 /// [`SeedOptions::hooks`].
@@ -241,11 +245,24 @@ pub fn run_seed_opts(app: &(impl StoreOpener + HostPlaces + Hashers), store_path
         .ok_or("the store header has no node line")?;
 
     let seed = Seed { app, store: store_path, source: source_dir, source_meta: &source_meta, node_id, opts };
-    match has_data || opts.name.is_some() {
+    let stats = match has_data || opts.name.is_some() {
         true => seed_new_root(&seed, &snaps)?,
         false => seed_on_branch(&seed)?,
+    };
+    if let Some(line) = skipped_note(&stats) {
+        eprintln!("{line}");
     }
-    Ok(SeedStats::default())
+    Ok(stats)
+}
+
+/// The note line of the files that a seed skipped (sockets: a socket has
+/// nothing to store), or `None`.
+fn skipped_note(stats: &SeedStats) -> Option<String> {
+    match stats.sockets {
+        0 => None,
+        1 => Some("seed: skipped 1 socket".to_owned()),
+        n => Some(format!("seed: skipped {n} sockets")),
+    }
 }
 
 /// What both kinds of seed share.
@@ -260,7 +277,7 @@ struct Seed<'a, A> {
 
 /// The first commit of the branch of this host, with a snapshot object: a
 /// seed into a new store with no `--name`.
-fn seed_on_branch(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>) -> SeedResult<()> {
+fn seed_on_branch(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>) -> SeedResult<SeedStats> {
     // The branch of this host (the journal is in `local/`): the writer lease
     // is taken here, and the first commit goes to this branch. It is an engine
     // branch of that name, and its properties are written once, into the note
@@ -276,11 +293,11 @@ fn seed_on_branch(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>) -> S
     let cs = Arc::clone(io.lock().unwrap().store());
     let target = format!("the branch {branch}");
     let renew = start_renew(&cs, &target, &seed.opts.hooks);
-    let made = fill(seed, &io, &cs, &note).and_then(|commit| {
+    let made = fill(seed, &io, &cs, &note).and_then(|(commit, stats)| {
         // The end of a seed is a published snapshot: its commit gets a
         // snapshot metadata object (D-16).
         cs.commit_branch_with_snapshot(&log, ObjectId(commit.0), metadata::kinds::K_COMMIT, &note, None)?;
-        Ok(())
+        Ok(stats)
     });
     finish(&cs, renew, &target, made)
 }
@@ -304,7 +321,7 @@ fn finish<T>(cs: &Content, renew: Option<RenewThread>, target: &str, made: SeedR
 /// else the text of its ID. A taken name is a success only when it is a live
 /// tag of the same tree (D-6); else it is `NameTaken`, and no tag is made.
 /// It prints the ID of the tag (and its name) on stdout.
-fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps: &[storage::SnapName]) -> SeedResult<()> {
+fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps: &[storage::SnapName]) -> SeedResult<SeedStats> {
     let now = crate::roots::Now::read();
     let mut props = Props::new(RefId::new_v7(now.ms, content::random_bytes::<10>()?), RefKind::Tag, now.secs);
     props.name = seed.opts.name.clone();
@@ -315,8 +332,8 @@ fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps
     let cs = Arc::clone(io.lock().unwrap().store());
     let target = format!("the tag {}", crate::roots::printable(&engine_name));
     let renew = start_renew(&cs, &target, &seed.opts.hooks);
-    let made = fill(seed, &io, &cs, &note).and_then(|commit| publish_root(&refs, &cs, &engine_name, commit, &note));
-    let existing = finish(&cs, renew, &target, made)?;
+    let made = fill(seed, &io, &cs, &note).and_then(|(commit, stats)| Ok((publish_root(&refs, &cs, &engine_name, commit, &note)?, stats)));
+    let (existing, stats) = finish(&cs, renew, &target, made)?;
     match existing {
         Some(info) => {
             eprintln!("{}", crate::roots::existed_note(&info));
@@ -324,7 +341,7 @@ fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps
         }
         None => println!("{}", tag_line(&props.id, props.name.as_deref())),
     }
-    Ok(())
+    Ok(stats)
 }
 
 /// The tag `engine_name` of the commit object `commit` (note `note`) from the
@@ -363,8 +380,9 @@ fn start_renew(cs: &Content, target: &str, hooks: &SeedHooks) -> Option<RenewThr
 }
 
 /// The tree of the source into the node store `io` (front `cs`), and its
-/// commit object, whose note is `note`. Returns the commit object.
-fn fill(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, io: &Arc<Mutex<metadata::store_io::StoreIo>>, cs: &Content, note: &[u8]) -> SeedResult<ObjectKey> {
+/// commit object, whose note is `note`. Returns the commit object and the
+/// counts of the walk.
+fn fill(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, io: &Arc<Mutex<metadata::store_io::StoreIo>>, cs: &Content, note: &[u8]) -> SeedResult<(ObjectKey, SeedStats)> {
     let meta_store = DictMetadataStore::new(io.clone());
     meta_store.attach_refs(RefsInit { node_id: seed.node_id, head: None, note: note.to_vec() });
     let sync = Arc::clone(cs);
@@ -387,15 +405,29 @@ fn fill(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, io: &Arc<Mutex
 
     // Walk the source: its root maps to inode 1 (the pre-created root dir).
     let after_file = seed.opts.hooks.after_file.clone();
-    walk_dir(seed.source, 1, &meta_store, cs, &|| {
+    let after_file = || {
         if let Some(f) = &after_file {
             f();
         }
-    })?;
+    };
+    let opts = seed.opts;
+    let scratch = opts.scratch.clone().unwrap_or_else(|| std::env::temp_dir().join("slicefs-seed"));
+    let mut walk = Walk {
+        meta: &meta_store,
+        cs,
+        after_file: &after_file,
+        name_budget: opts.name_budget.unwrap_or(DEFAULT_NAME_BUDGET).max(1),
+        links: SpillMap::new(scratch.clone(), opts.link_budget.unwrap_or(DEFAULT_LINK_BUDGET)),
+        scratch,
+        stats: SeedStats::default(),
+    };
+    walk.run(seed.source)?;
+    let mut stats = walk.stats;
+    stats.links = walk.links.stats();
 
     // Commit the metadata nodes into the chunk store; get the root key.
     meta_store.commit()?;
-    Ok(meta_store.head_commit().ok_or("seed: the commit wrote no commit object")?)
+    Ok((meta_store.head_commit().ok_or("seed: the commit wrote no commit object")?, stats))
 }
 
 /// The snapshot objects of the refs of `--dedup-from`, in their order. A ref
@@ -451,63 +483,222 @@ fn has_refs(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Recursively walk `dir_path`, creating inodes/dirs/manifests under `parent_ino`.
-///
-/// D-4 of Phase 49: below the source root no symlink is followed (`lstat`);
-/// a symlink is stored as a symlink with its target bytes; a name is stored
-/// as its raw bytes (UTF-8 or not); a directory keeps its mtime, set after
-/// its last child.
-fn walk_dir(
-    dir_path: &Path,
-    parent_ino: InodeId,
-    meta_store: &DictMetadataStore,
-    cs: &Content,
-    after_file: &dyn Fn(),
-) -> SeedResult<()> {
-    let mut entries = Vec::new();
-    for entry in std::fs::read_dir(dir_path)? {
-        let entry = entry?;
-        entries.push(entry);
+/// The bytes of one sort record of a name: the name bytes, padded with 0
+/// bytes, and the length of the name in the last byte. A name has no 0 byte,
+/// so the byte order of the records is the byte order of the names.
+const NAME_REC: usize = 256;
+
+/// The sort record of the name bytes `name` of an entry of `dir` (at most
+/// 255 bytes: the name rule of the store).
+fn name_record(name: &[u8], dir: &Path) -> SeedResult<[u8; NAME_REC]> {
+    if name.len() >= NAME_REC {
+        return Err(format!("{}: a name of {} bytes is longer than 255 bytes", dir.display(), name.len()).into());
     }
-    // Sort for deterministic output: by the name bytes.
-    entries.sort_by_key(|e| e.file_name());
+    let mut rec = [0u8; NAME_REC];
+    rec[..name.len()].copy_from_slice(name);
+    rec[NAME_REC - 1] = name.len() as u8;
+    Ok(rec)
+}
 
-    for entry in entries {
-        let path = entry.path();
-        let file_name = entry.file_name();
-        let name = name_bytes(&file_name);
-        let fs_meta = std::fs::symlink_metadata(&path)?;
-        let ty = fs_meta.file_type();
+/// The names of one source directory, in byte order.
+enum Names {
+    /// In RAM: sorted, last name first (`pop` gives the next one).
+    Ram(Vec<Vec<u8>>),
+    /// Sorted in a scratch file (removed on drop).
+    Disk { reader: RecReader<NAME_REC>, _file: SortedFile<NAME_REC> },
+}
 
-        if ty.is_dir() {
-            let dir_meta = dir_inode_meta(&fs_meta);
-            let ino = meta_store.create_directory_name(parent_ino, name, &dir_meta)?;
-            walk_dir(&path, ino, meta_store, cs, after_file)?;
-            set_dir_mtime(meta_store, ino, &fs_meta)?;
-        } else if ty.is_file() {
-            let (ino, content_digest) = seed_file(&path, &fs_meta, meta_store, cs)?;
-            meta_store.link_name(parent_ino, name, ino)?;
-            meta_store.set_manifest(ino, &[content_digest])?;
-            after_file();
-        } else if ty.is_symlink() {
-            seed_symlink(&path, &fs_meta, parent_ino, name, meta_store, cs)?;
+impl Names {
+    /// The next name, or `None` at the end.
+    fn next(&mut self) -> SeedResult<Option<Vec<u8>>> {
+        match self {
+            Names::Ram(v) => Ok(v.pop()),
+            Names::Disk { reader, .. } => Ok(reader.next_rec()?.map(|r| r[..r[NAME_REC - 1] as usize].to_vec())),
         }
     }
-    Ok(())
+
+    /// The names that it holds in RAM.
+    fn in_ram(&self) -> usize {
+        match self {
+            Names::Ram(v) => v.len(),
+            Names::Disk { .. } => 0,
+        }
+    }
 }
 
-/// The raw bytes of a name (D-4: no lossy change of a name that is not
-/// UTF-8).
-fn name_bytes(name: &std::ffi::OsStr) -> &[u8] {
-    use std::os::unix::ffi::OsStrExt;
-    name.as_bytes()
+/// One open directory of the walk: the source path, the stored inode, the
+/// source mtime (set when the level ends; `None` for the root, whose times
+/// `fill` sets) and the names not yet visited.
+struct Level {
+    path: PathBuf,
+    ino: InodeId,
+    mtime: Option<(i64, u32)>,
+    names: Names,
 }
 
-/// The mtime of the source directory `fs_meta` on the stored directory
-/// `ino` (and its ctime, as the root has): set after its last child, so no
-/// link of a child changes it.
-fn set_dir_mtime(meta_store: &DictMetadataStore, ino: InodeId, fs_meta: &std::fs::Metadata) -> SeedResult<()> {
-    let (secs, nsecs) = dir_mtime(fs_meta);
+/// The walk of a seed (D-4 of Phase 49): depth first, names in byte order,
+/// so two seeds of one tree give one root ID.
+///
+/// - Below the source root no symlink is followed (`lstat`); a symlink is
+///   stored as a symlink with its target bytes.
+/// - A name is stored as its raw bytes (UTF-8 or not).
+/// - A directory keeps its mtime, set after its last child.
+/// - A file with more than one link is stored once; each further name of it
+///   in the tree is a link to the stored inode (the map of (dev, ino) to the
+///   stored inode spills past its RAM budget).
+/// - A FIFO is stored (mode, no content); a socket is skipped and counted.
+///
+/// RAM: an explicit stack of open levels (no recursion); each holds its
+/// names in RAM up to the name budget, else in a sorted scratch file. So RAM
+/// is at most the depth times the budget, and never grows with the entry
+/// count of a directory.
+struct Walk<'a> {
+    meta: &'a DictMetadataStore,
+    cs: &'a Content,
+    after_file: &'a dyn Fn(),
+    scratch: PathBuf,
+    name_budget: usize,
+    links: SpillMap<16, 8>,
+    stats: SeedStats,
+}
+
+impl Walk<'_> {
+    /// Walk the source root `root` into the stored root (inode 1).
+    fn run(&mut self, root: &Path) -> SeedResult<()> {
+        let names = self.list(root, 0)?;
+        let mut stack = vec![Level { path: root.to_path_buf(), ino: 1, mtime: None, names }];
+        while let Some(top) = stack.last_mut() {
+            let Some(name) = top.names.next()? else {
+                if let Some(mtime) = top.mtime {
+                    set_dir_mtime(self.meta, top.ino, mtime)?;
+                }
+                stack.pop();
+                continue;
+            };
+            let (parent, path) = (top.ino, top.path.join(std::ffi::OsStr::from_bytes(&name)));
+            let fs_meta = std::fs::symlink_metadata(&path)?;
+            if fs_meta.is_dir() {
+                let ino = self.meta.create_directory_name(parent, &name, &dir_inode_meta(&fs_meta))?;
+                self.stats.dirs += 1;
+                let held = stack.iter().map(|l| l.names.in_ram()).sum();
+                let names = self.list(&path, held)?;
+                stack.push(Level { path, ino, mtime: Some(dir_mtime(&fs_meta)), names });
+            } else {
+                self.entry(parent, &name, &path, &fs_meta)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The names of the source directory `dir` in byte order: in RAM up to
+    /// the name budget, else sorted in scratch files. `held` is the count of
+    /// names that the open levels hold in RAM (for the high-water count).
+    fn list(&mut self, dir: &Path, held: usize) -> SeedResult<Names> {
+        let budget = self.name_budget;
+        let mut ram: Vec<Vec<u8>> = Vec::new();
+        let mut sorter: Option<Sorter<NAME_REC>> = None;
+        for entry in std::fs::read_dir(dir)? {
+            let name = entry?.file_name().into_vec();
+            match sorter.as_mut() {
+                Some(s) => s.push(name_record(&name, dir)?)?,
+                None if ram.len() < budget => {
+                    ram.push(name);
+                    self.note_held(held + ram.len());
+                }
+                None => {
+                    // Past the budget: the names go to a sorter, whose
+                    // buffer holds at most `budget` records (it writes a
+                    // sorted run when full).
+                    let tmp = Arc::new(TmpDir::new(&self.scratch)?);
+                    let mut s = Sorter::new(tmp, "seed-names", SortCfg { chunk_records: budget, fan_in: MERGE_FAN_IN });
+                    for n in std::mem::take(&mut ram) {
+                        s.push(name_record(&n, dir)?)?;
+                    }
+                    s.push(name_record(&name, dir)?)?;
+                    sorter = Some(s);
+                    self.stats.name_spills += 1;
+                }
+            }
+        }
+        match sorter {
+            Some(s) => {
+                let file = s.finish()?;
+                Ok(Names::Disk { reader: file.reader()?, _file: file })
+            }
+            None => {
+                ram.sort_unstable_by(|a, b| b.cmp(a));
+                Ok(Names::Ram(ram))
+            }
+        }
+    }
+
+    /// Note `n` names in RAM for the high-water count.
+    fn note_held(&mut self, n: usize) {
+        self.stats.names_in_ram_high_water = self.stats.names_in_ram_high_water.max(n);
+    }
+
+    /// The entry `name` (source `path`, `lstat` meta `fs_meta`) of the stored
+    /// directory `parent`: anything but a directory.
+    fn entry(&mut self, parent: InodeId, name: &[u8], path: &Path, fs_meta: &std::fs::Metadata) -> SeedResult<()> {
+        let ty = fs_meta.file_type();
+        if ty.is_socket() {
+            self.stats.sockets += 1;
+            return Ok(());
+        }
+        // A further name of an inode stored before: a link, no new inode.
+        let key = (fs_meta.nlink() > 1).then(|| link_key(fs_meta));
+        if let Some(k) = &key
+            && let Some(v) = self.links.get(k)?
+        {
+            let ino = u64::from_be_bytes(v);
+            self.meta.link_name(parent, name, ino)?;
+            self.meta.modify_inode(ino, |m| m.nlinks += 1)?;
+            self.stats.hard_links += 1;
+            return Ok(());
+        }
+        let ino = if ty.is_file() {
+            let (ino, content_digest) = seed_file(path, fs_meta, self.meta, self.cs)?;
+            self.meta.link_name(parent, name, ino)?;
+            self.meta.set_manifest(ino, &[content_digest])?;
+            self.stats.files += 1;
+            (self.after_file)();
+            ino
+        } else if ty.is_symlink() {
+            self.stats.symlinks += 1;
+            seed_symlink(path, fs_meta, parent, name, self.meta, self.cs)?
+        } else if ty.is_fifo() {
+            self.stats.fifos += 1;
+            self.special(parent, name, special_inode_meta(fs_meta, S_IFIFO | (fs_meta.mode() & 0o7777)))?
+        } else {
+            return Ok(());
+        };
+        if let Some(k) = key {
+            self.links.insert(k, ino.to_be_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// A new inode `meta` with no content, named `name` in `parent`.
+    fn special(&self, parent: InodeId, name: &[u8], meta: InodeMeta) -> SeedResult<InodeId> {
+        let ino = self.meta.create_inode(&meta)?;
+        self.meta.link_name(parent, name, ino)?;
+        Ok(ino)
+    }
+}
+
+/// The key of a source inode in the hard-link map: its device and inode
+/// numbers.
+fn link_key(fs_meta: &std::fs::Metadata) -> [u8; 16] {
+    let mut k = [0u8; 16];
+    k[..8].copy_from_slice(&fs_meta.dev().to_be_bytes());
+    k[8..].copy_from_slice(&fs_meta.ino().to_be_bytes());
+    k
+}
+
+/// The mtime `(secs, nsecs)` of a source directory on the stored directory
+/// `ino` (and as its ctime, as the root has): set after its last child, so
+/// no link of a child changes it.
+fn set_dir_mtime(meta_store: &DictMetadataStore, ino: InodeId, (secs, nsecs): (i64, u32)) -> SeedResult<()> {
     meta_store.modify_inode(ino, |m| (m.mtime_sec, m.mtime_nsec, m.ctime_sec, m.ctime_nsec) = (secs, nsecs, secs, nsecs))?;
     Ok(())
 }
@@ -516,7 +707,6 @@ fn set_dir_mtime(meta_store: &DictMetadataStore, ino: InodeId, fs_meta: &std::fs
 /// `S_IFLNK | 0o777`, size the target length (as `symlink` of the file
 /// system stores one), the owner and mtime of the link itself.
 fn seed_symlink(path: &Path, fs_meta: &std::fs::Metadata, parent_ino: InodeId, name: &[u8], meta_store: &DictMetadataStore, cs: &Content) -> SeedResult<InodeId> {
-    use std::os::unix::ffi::OsStrExt;
     let target = std::fs::read_link(path)?;
     let target = target.as_os_str().as_bytes();
     let key = content::put_all(cs, target)?;
@@ -531,7 +721,6 @@ fn seed_symlink(path: &Path, fs_meta: &std::fs::Metadata, parent_ino: InodeId, n
 /// The inode of a file that is not a regular file or a directory, with the
 /// mode `mode`, and the owner and the mtime of `fs_meta` (no content).
 fn special_inode_meta(fs_meta: &std::fs::Metadata, mode: u32) -> InodeMeta {
-    use std::os::unix::fs::MetadataExt;
     let mut meta = InodeMeta::new_file(0, fs_meta.uid(), fs_meta.gid(), mode);
     meta.mtime_sec = fs_meta.mtime();
     meta.mtime_nsec = fs_meta.mtime_nsec() as u32;

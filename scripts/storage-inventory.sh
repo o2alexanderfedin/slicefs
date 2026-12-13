@@ -126,10 +126,10 @@ crates/slicefs/src/rehash[.]rs@dry_run@tempfile::Builder::new[(][)][.]prefix[(]@
 crates/slicefs/src/backend/s3[.]rs@connect@create_dir_all[(]home[)]@host-local@the local home of an S3 store
 crates/slicefs/src/branch_read[.]rs@*@dir[.]is_dir[(][)]@host-local@the journal dir of a read-only branch
 crates/slicefs/src/mount[.]rs@open_read_only_branch@dir[.]is_dir[(][)]@host-local@the journal dir of a read-only branch
-crates/slicefs/src/seed[.]rs@-@use std::os::unix::fs::PermissionsExt@not-storage@the source tree of a seed (user files)
+crates/slicefs/src/seed[.]rs@-@use std::os::unix::fs::@not-storage@the source tree of a seed (user files)
 crates/slicefs/src/seed[.]rs@run_seed_opts@source_dir|source_meta@not-storage@the source tree of a seed (user files)
 crates/slicefs/src/seed[.]rs@-@source_meta: &'a std::fs::Metadata@not-storage@the source tree of a seed (user files)
-crates/slicefs/src/seed[.]rs@walk_dir|seed_file|file_inode_meta|dir_inode_meta|dir_mtime|set_dir_mtime|seed_symlink|special_inode_meta@*@not-storage@the source tree of a seed (user files)
+crates/slicefs/src/seed[.]rs@run|list|entry|link_key|seed_file|file_inode_meta|dir_inode_meta|dir_mtime|set_dir_mtime|seed_symlink|special_inode_meta@*@not-storage@the source tree of a seed (user files)
 crates/storage-engine/src/build[.]rs@*@*@not-storage@import from and export to a user directory
 crates/slicefs-cli/src/config_file[.]rs@*@*@not-storage@the config file of the user
 crates/storage-cli/src/main[.]rs@*@*@not-storage@the user files of the storage CLI
