@@ -1444,6 +1444,25 @@ fn serialize_off_target() {
     }
 }
 
+/// A create, a write and a release at the root, after the run. The run has
+/// joined the commit thread, so no cut comes after these requests: the log
+/// after the last cut has their records, whatever the time of the last cut
+/// of the run was (#549). On a busy host the last cut can come after the
+/// last request of the workers.
+fn after_the_last_cut(fs: &SliceFsFilesystem, seed: u64) {
+    let (ino, fh) = match h::handle_create(fs, ROOT, "after-the-last-cut", S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+        CreateResult::Ok(ino, fh, _) => (ino, fh),
+        CreateResult::Error(e) => panic!("seed={seed} create after the last cut: errno {e}"),
+    };
+    let data = block_bytes(seed, ino, 0, 1);
+    match h::handle_write(fs, fh, 0, &data) {
+        WriteResult::Ok(n) if n as usize == data.len() => {}
+        WriteResult::Ok(n) => panic!("seed={seed} write after the last cut: {n} of {}", data.len()),
+        WriteResult::Error(e) => panic!("seed={seed} write after the last cut: errno {e}"),
+    }
+    assert!(matches!(h::handle_release(fs, ino, fh), EmptyResult::Ok), "seed={seed} release after the last cut");
+}
+
 /// ROADMAP Phase 19 criterion 5: after a crash, replay of the write log of
 /// a serialize-off run gives the state the run applied (names, inode numbers
 /// of creates, sizes, content, link counts, mtime and ctime). The commit
@@ -1451,6 +1470,8 @@ fn serialize_off_target() {
 /// 250 ms, so the log holds the end of the run. The workers release every
 /// handle at the end, as a client would. Then the file system is dropped
 /// with no commit and no shutdown, and the store is loaded and replayed.
+/// On a busy host the last cut can come after the last request of the
+/// workers, so the test adds requests after the run (`after_the_last_cut`).
 #[test]
 fn crash_replay_matches_apply() {
     for mode in [Mode::ManyFiles, Mode::OneFile] {
@@ -1466,6 +1487,7 @@ fn crash_replay_matches_apply() {
         let o = run(cfg.clone());
         assert_clean(cfg.seed, &o);
         let Outcome { ctx: Ctx { fs, _dir: dir, .. }, .. } = o;
+        after_the_last_cut(&fs, cfg.seed);
         let records = common::log_len(&fs, dir.path());
         assert!(records > 0, "seed={} mode={}: the log after the last cut is empty", cfg.seed, mode.name());
         let live = common::dump(&fs);
