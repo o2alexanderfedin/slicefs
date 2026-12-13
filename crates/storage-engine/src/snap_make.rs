@@ -12,6 +12,12 @@
 //!    in the order of the list): the location table has every packed object
 //!    that the commit reaches, nodes and data (D-10, owner answer B). An id
 //!    that no pack has is `Missing`: the commit is not whole.
+//!
+//!    With a [`Keep`] (#540) a place counts only in a pack that the caller
+//!    can hold. An id with no such place is read through `get` and copied
+//!    to a new pack of the caller; after the join, a second join gives the
+//!    places of the copies in the new packs. Thus the dictionary has only
+//!    held packs and new packs. An id that `get` cannot read is its error.
 //! 3. The builder of `snapshot.rs` writes the object to a spool file; the
 //!    backend stores it once at `snap/<h2>/<hex>`. The packs of the commit are
 //!    the dictionary of the object, in its order.
@@ -43,6 +49,17 @@ const TABLES: usize = 64;
 
 /// Reads objects in the order of the ids.
 pub type GetMany<'a> = dyn Fn(&[ObjectId]) -> Result<Vec<Vec<u8>>> + 'a;
+
+/// The packs that a build may name, and the copy of the objects that it
+/// needs from other packs (#540, [`make_keeping`]).
+pub struct Keep<'a> {
+    /// True when the dictionary can name the pack: the caller holds it.
+    pub held: &'a mut dyn FnMut(PackName) -> bool,
+    /// Stores a copy of an object, with its raw bytes, in a new pack.
+    pub copy: &'a mut dyn FnMut(ObjectId, &[u8]) -> Result<()>,
+    /// Makes the copies durable, and gives the new packs that have them.
+    pub done: &'a mut dyn FnMut() -> Result<Vec<PackName>>,
+}
 
 /// A stored snapshot object.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -274,6 +291,25 @@ pub fn make(
     get: &GetMany<'_>,
     beat: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Built> {
+    make_keeping(store, origin, root, kind, refs, packs, get, beat, None)
+}
+
+/// [`make`]. With `keep`, the dictionary names only the packs that
+/// `keep.held` accepts, and the new packs of `keep.copy` (#540): an object
+/// that the commit reaches and that no held pack has is read through `get`,
+/// one at a time, and copied.
+#[allow(clippy::too_many_arguments, reason = "the parts of a commit, its reader, the caller's beat and its packs")]
+pub fn make_keeping(
+    store: &Store,
+    origin: Origin,
+    root: ObjectId,
+    kind: u8,
+    refs: &dyn Refs,
+    packs: &[PackName],
+    get: &GetMany<'_>,
+    beat: &mut dyn FnMut() -> Result<()>,
+    mut keep: Option<&mut Keep<'_>>,
+) -> Result<Built> {
     let b = SnapshotBuilder::new(&store.scratch, store.hasher, store.t.snapshot, origin)?;
     let c = store.t.snapshot;
     let id_cfg = SortCfg { chunk_records: (c.sort_bytes / ID).max(1), fan_in: c.fan_in };
@@ -288,30 +324,81 @@ pub fn make(
     let mut r = places.reader()?;
     let mut now = r.next_rec()?;
     let mut ids = reached.reader()?;
+    // With a `Keep`: whether the caller holds each loaded pack, and the ids
+    // that were copied (they come in id order).
+    let mut held: Vec<Option<bool>> = vec![None; loaded.len()];
+    let mut copied: Option<Sorter<ID>> = None;
+    let (mut copied_n, mut largest) = (0u64, 0usize);
     while let Some(id) = ids.next_rec()? {
         while now.is_some_and(|rec| rec[..ID] < id[..]) {
             now = r.next_rec()?;
         }
         let oid = ObjectId(id);
-        let rec = match now {
-            Some(rec) if rec[..ID] == id[..] => rec,
-            _ => return Err(Error::Missing(oid)),
+        // The first place in a pack that counts. The order of the packs in
+        // `loaded` is the order in which their tables came.
+        let mut found = None;
+        while let Some(rec) = now.filter(|rec| rec[..ID] == id[..]) {
+            let n = u32::from_be_bytes(rec[ID..ID + 4].try_into().expect("4 bytes")) as usize;
+            let counts = match keep.as_deref_mut() {
+                None => true,
+                Some(k) => *held[n].get_or_insert_with(|| (k.held)(loaded[n])),
+            };
+            if counts {
+                found = Some((n, rec));
+                break;
+            }
+            now = r.next_rec()?;
+        }
+        let Some((n, rec)) = found else {
+            let Some(k) = keep.as_deref_mut() else {
+                return Err(Error::Missing(oid));
+            };
+            // No held pack has it: a copy goes to a new pack (#540).
+            let data = get(&[oid])?.pop().ok_or(Error::Missing(oid))?;
+            largest = largest.max(data.len());
+            (k.copy)(oid, &data)?;
+            let to = match &mut copied {
+                Some(to) => to,
+                None => copied.insert(Sorter::new(Arc::new(TmpDir::new(&store.scratch)?), "snap-copied", id_cfg)),
+            };
+            to.push(id)?;
+            copied_n += 1;
+            beat()?;
+            continue;
         };
-        let n = u32::from_be_bytes(rec[ID..ID + 4].try_into().expect("4 bytes")) as usize;
         let pack = loaded[n];
-        let loc = Loc {
-            pack: 0,
-            off: u32_at(&rec, ID + 4),
-            stored: u32_at(&rec, ID + 8),
-            raw: u32_at(&rec, ID + 12),
-            kind: rec[ID + 16],
-        };
-        b.add_location(oid, ObjectId(pack.key.0), pack.len, loc)?;
+        b.add_location(oid, ObjectId(pack.key.0), pack.len, loc_of(&rec))?;
         locations += 1;
         locations_beat(locations, beat)?;
     }
-    let join_peak = places_ram + 2 * READ_BUF + sort_ram(ids_n, id_cfg, ID);
+    let mut join_peak = places_ram + 2 * READ_BUF + sort_ram(ids_n, id_cfg, ID) + largest;
     drop((r, ids, places, reached));
+
+    // The places of the copies, in the new packs.
+    if let (Some(k), Some(copied)) = (keep, copied) {
+        let new = (k.done)()?;
+        let (loaded, places, ram) = self::places(store, &new, beat)?;
+        let mut r = places.reader()?;
+        let mut now = r.next_rec()?;
+        let copied = copied.finish()?;
+        let mut ids = copied.reader()?;
+        while let Some(id) = ids.next_rec()? {
+            while now.is_some_and(|rec| rec[..ID] < id[..]) {
+                now = r.next_rec()?;
+            }
+            let oid = ObjectId(id);
+            let rec = match now {
+                Some(rec) if rec[..ID] == id[..] => rec,
+                _ => return Err(Error::Corrupt(format!("the copy of {} is in no new pack", oid.to_hex()))),
+            };
+            let n = u32::from_be_bytes(rec[ID..ID + 4].try_into().expect("4 bytes")) as usize;
+            let pack = loaded[n];
+            b.add_location(oid, ObjectId(pack.key.0), pack.len, loc_of(&rec))?;
+            locations += 1;
+            locations_beat(locations, beat)?;
+        }
+        join_peak = join_peak.max(ram + 2 * READ_BUF + sort_ram(copied_n, id_cfg, ID));
+    }
 
     // Step 3: the object, stored once.
     let spool = b.finish()?;
@@ -334,6 +421,17 @@ pub fn make(
         Err(e) => return Err(e.into()),
     }
     Ok(Built { name, packs, nodes, locations, peak_bytes: walk_peak + join_peak + spool.peak_bytes })
+}
+
+/// The place of a record of the join. `Loc::pack` is not used.
+fn loc_of(rec: &[u8; PLACE]) -> Loc {
+    Loc {
+        pack: 0,
+        off: u32_at(rec, ID + 4),
+        stored: u32_at(rec, ID + 8),
+        raw: u32_at(rec, ID + 12),
+        kind: rec[ID + 16],
+    }
 }
 
 /// Calls `beat` every 64 Ki locations.
