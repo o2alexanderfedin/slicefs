@@ -144,8 +144,15 @@ fn front_16mib_chunks_8_writers_stay_below_512mib() {
     let (writers, total) = (8u64, 64 * MIB);
     let dir = big_dir();
     let shared = std::sync::Arc::new(SharedDir::open(dir.path()).unwrap());
-    let store = Store::new(shared.clone(), shared, dir.path().join("local").join("scratch"));
+    let mut store = Store::new(shared.clone(), shared, dir.path().join("local").join("scratch"));
+    // The writers are a batch (as a seed is): when all upload slots are
+    // taken, a put waits for an upload to end, with no time limit. The busy
+    // error after `slot_wait` is for a mount, and the real time of a slow
+    // disk made this test fail (#541). A wait of zero shows that the test
+    // never uses that timed wait: with it, each full set of slots would fail.
+    store.t.slot_wait = std::time::Duration::ZERO;
     let s = ChunkStore::new(store, Options { profile, ..Options::default() }).unwrap();
+    s.wait_for_upload_slots().unwrap();
     assert_eq!(s.tuning().pack_bytes, 64 * MIB);
     let mut m = Meter::start();
     let all: Vec<Vec<(ObjectId, usize)>> = std::thread::scope(|sc| {

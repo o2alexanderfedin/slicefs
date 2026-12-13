@@ -119,6 +119,27 @@ fn text(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+/// The most time with no first put, or with no first read after the first
+/// put: then the run is hung. A put or a get of this test takes much less
+/// than a second on a host that is not busy.
+const STALL: Duration = Duration::from_secs(120);
+
+/// Waits until `puts`, and then `reads`, is more than zero. `Err` tells the
+/// step that did not occur in `STALL`.
+fn wait_for_work(puts: &AtomicU64, reads: &AtomicU64) -> Result<(), String> {
+    for (what, count) in [("put", puts), ("read", reads)] {
+        let start = Instant::now();
+        while count.load(Ordering::Relaxed) == 0 {
+            if start.elapsed() > STALL {
+                return Err(format!("no {what} in {} s: the run is hung", STALL.as_secs()));
+            }
+            // real time: event poll: the first put or read of the processes
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+
 fn run(place: &Place, dir: &Path, time: Duration, writers: u64) {
     let inputs = inputs(dir, 24);
     let want: Vec<_> = inputs.iter().map(|d| tree(d)).collect();
@@ -130,7 +151,7 @@ fn run(place: &Place, dir: &Path, time: Duration, writers: u64) {
     let [puts, kills, taken, reads, rounds] = std::array::from_fn::<_, 5, _>(|_| AtomicU64::new(0));
     let one = |c: &AtomicU64| c.fetch_add(1, Ordering::Relaxed);
     let bad = |what: String| wrong.lock().unwrap().push(what);
-    std::thread::scope(|sc| {
+    let hung = std::thread::scope(|sc| {
         for k in 0..writers {
             let (inputs, made, unsure, stop) = (&inputs, &made, &unsure, &stop);
             let (puts, kills, taken, bad, one) = (&puts, &kills, &taken, &bad, &one);
@@ -221,7 +242,12 @@ fn run(place: &Place, dir: &Path, time: Duration, writers: u64) {
             });
         }
         std::thread::sleep(time);
+        // The end depends on the work done, not on the time alone (#538): on
+        // a busy host a process is slow, and a run of `time` can end with no
+        // read. The stop comes before a failed wait, so the threads end.
+        let hung = wait_for_work(&puts, &reads);
         stop.store(true, Ordering::SeqCst);
+        hung
     });
     let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
     println!(
@@ -232,6 +258,9 @@ fn run(place: &Place, dir: &Path, time: Duration, writers: u64) {
         n(&reads),
         n(&rounds)
     );
+    if let Err(e) = hung {
+        panic!("{e}");
+    }
     let wrong = wrong.into_inner().unwrap();
     assert!(wrong.is_empty(), "{} errors: {wrong:#?}", wrong.len());
     assert!(n(&puts) > 0 && n(&reads) > 0);
