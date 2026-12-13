@@ -10,9 +10,10 @@
 use crate::error::{Error, Result, corrupt};
 use crate::index::Index;
 use crate::pack::{Loc, check};
+use crate::pack_list::commit_pack_vec;
 use crate::record::{Commit, Lease};
 use crate::snap_file::{SnapFile, SnapRead};
-use crate::snapshot::SnapshotReader;
+use crate::snapshot::{ROLE_SNAP, SnapshotReader};
 use crate::store::Store;
 use object_core::ObjectId;
 use std::collections::{BTreeMap, HashSet};
@@ -68,6 +69,10 @@ impl Snap {
             return Ok(f);
         }
         let f = Arc::new(SnapFile::open(&self.store, self.name).map_err(damage)?);
+        // A pack-list object in the place of a snapshot object is damage.
+        if f.reader.role() != ROLE_SNAP {
+            return Err(corrupt(format_args!("the object {} is not a snapshot object", self.name)));
+        }
         *lock(&self.file) = Some(Arc::clone(&f));
         Ok(f)
     }
@@ -165,10 +170,10 @@ impl Reader {
             kind: 0,
             note: Vec::new(),
             cover: None,
-            packs,
             snap: None,
+            list: None,
         };
-        let mut r = Self::at(store, commit, None)?;
+        let mut r = Self::at_with(store, commit, None, Some(packs))?;
         r.every = true;
         Ok(r)
     }
@@ -230,6 +235,12 @@ impl Reader {
     }
 
     fn at(store: &Store, commit: Commit, hold: Option<Mutex<Hold>>) -> Result<Reader> {
+        Self::at_with(store, commit, hold, None)
+    }
+
+    /// A reader of `commit`. A plain commit reads the tables of its packs:
+    /// those of `packs` when given, else those of its pack list (D-10).
+    fn at_with(store: &Store, commit: Commit, hold: Option<Mutex<Hold>>, packs: Option<Vec<PackName>>) -> Result<Reader> {
         let scratch = Arc::new(TempScratch::new(&store.scratch));
         let snap = commit.snap.map(|name| Snap::new(store, name));
         let r = Reader {
@@ -246,7 +257,13 @@ impl Reader {
         };
         // A reader of a snapshot object reads no pack table.
         if r.snap.is_none() {
-            r.load(&mut lock(&r.known), r.commit.packs.clone())?;
+            let packs = match packs {
+                Some(p) => p,
+                // The pack slots are O(packs) already (the index of a plain
+                // reader); the list is read one page at a time.
+                None => commit_pack_vec(store, &r.commit)?,
+            };
+            r.load(&mut lock(&r.known), packs)?;
         }
         Ok(r)
     }
@@ -646,7 +663,8 @@ mod tests {
         let root = w.put_node(&node(&[x, y]), &[(x, 0), (y, 0)]).unwrap();
         let tag = w.publish_with_snapshot("t", root, 1, b"", &TestRefs).unwrap();
         w.close().unwrap();
-        let pack_of = |id: &ObjectId| *tag.packs.iter().find(|p| read_table(&*m, **p).unwrap().entries.iter().any(|(i, _)| i == id)).unwrap();
+        let tag_packs = crate::pack_list::commit_pack_vec(&s, &tag).unwrap();
+        let pack_of = |id: &ObjectId| *tag_packs.iter().find(|p| read_table(&*m, **p).unwrap().entries.iter().any(|(i, _)| i == id)).unwrap();
         let (px, py) = (pack_of(&x), pack_of(&y));
         assert_ne!(px, py, "x and y are in two packs");
 

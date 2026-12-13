@@ -49,6 +49,16 @@ fn seed_ends_with_a_snapshot_object() {
             Ok(())
         })
         .unwrap();
+    // The other objects of snap/ are the pack-list objects of commits (role
+    // 1 or 2, D-10): the one of the `sys/format` tag here.
+    let role = |name: storage::SnapName| {
+        let read = |off: u64, buf: &mut [u8]| -> storage_engine::Result<()> {
+            es.packs.snap_read(name, off, buf)?;
+            Ok(())
+        };
+        storage_engine::snapshot::SnapshotReader::open(read, name.len, es.hasher).unwrap().role()
+    };
+    listed.retain(|n| role(*n) == storage_engine::snapshot::ROLE_SNAP);
     assert_eq!(listed, vec![snap], "one snapshot object, the one of the head");
 
     // The seeded head reads back through its snapshot object.

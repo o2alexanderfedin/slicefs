@@ -212,7 +212,7 @@ fn dedup_advisory() {
     let a = lean.publish("a", root, 1, b"").unwrap();
     lean.close().unwrap();
     assert_eq!(packs_with(&*c, &f_id), first, "a map hit stores no second copy");
-    assert!(a.packs.contains(&first[0]), "the commit keeps the pack of the hit");
+    assert!(storage_engine::pack_list::commit_pack_vec(&s, &a).unwrap().contains(&first[0]), "the commit keeps the pack of the hit");
     let r = Reader::open_tag(&s, "a", false).unwrap();
     assert_eq!(r.get(&f_id).unwrap(), f);
     r.close().unwrap();
@@ -346,7 +346,7 @@ fn a_map_hit_into_a_condemned_pack_is_refused() {
             let root = lean.put_node(&node(&[f_id]), &[(f_id, 0)]).unwrap();
             let t = lean.publish("t", root, 1, b"").unwrap();
             lean.close().unwrap();
-            assert!(!t.packs.contains(&old), "no hit on the condemned pack");
+            assert!(!storage_engine::pack_list::commit_pack_vec(&s, &t).unwrap().contains(&old), "no hit on the condemned pack");
         }),
         Box::new(|h: Arc<Host>| {
             collect(&storage_engine::conformance::model::store(&h), &TestRefs, &options()).unwrap();
@@ -383,7 +383,7 @@ fn a_map_hit_keeps_its_pack() {
     let root = lean.put_node(&node(&[f_id]), &[(f_id, 0)]).unwrap();
     let t = lean.publish("t", root, 1, b"").unwrap();
     lean.close().unwrap();
-    assert!(t.packs.contains(&old[0]), "the commit names the pack of the hit");
+    assert!(storage_engine::pack_list::commit_pack_vec(&s, &t).unwrap().contains(&old[0]), "the commit names the pack of the hit");
     assert_eq!(packs_with(&*m, &f_id), old, "the hit stored no copy");
 
     s.delete_tag("s1").unwrap();
@@ -425,7 +425,7 @@ fn a_map_entry_of_a_gone_pack_gives_no_hit() {
     let root = lean.put_node(&node(&[f_id]), &[(f_id, 0)]).unwrap();
     let t = lean.publish("t", root, 1, b"").unwrap();
     lean.close().unwrap();
-    assert!(!t.packs.contains(&old[0]), "the commit does not name the gone pack");
+    assert!(!storage_engine::pack_list::commit_pack_vec(&s, &t).unwrap().contains(&old[0]), "the commit does not name the gone pack");
     assert_eq!(packs_with(&*m, &f_id).len(), 1, "F is stored again");
     let r = Reader::open_tag(&s, "t", false).unwrap();
     assert_eq!(r.get(&f_id).unwrap(), f);

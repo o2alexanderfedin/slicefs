@@ -104,16 +104,26 @@ fn commits(refs: &RefMap, src: &RefInfo) -> Vec<ObjectKey> {
     out
 }
 
-/// The snapshot objects of the store.
+/// The snapshot objects of the store: the objects of the snap/ key space
+/// with role 0 (the pack-list object of a commit has role 1 or 2, D-10).
 fn snaps(refs: &RefMap) -> Vec<SnapName> {
+    let store = refs.store();
     let mut out = Vec::new();
-    refs.store()
+    store
         .packs
         .snap_each(&mut |n| {
             out.push(n);
             Ok(())
         })
         .unwrap();
+    let role = |name: SnapName| {
+        let read = |off: u64, buf: &mut [u8]| -> storage_engine::Result<()> {
+            store.packs.snap_read(name, off, buf)?;
+            Ok(())
+        };
+        storage_engine::snapshot::SnapshotReader::open(read, name.len, store.hasher).unwrap().role()
+    };
+    out.retain(|n| role(*n) == storage_engine::snapshot::ROLE_SNAP);
     out.sort();
     out
 }
