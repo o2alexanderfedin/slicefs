@@ -250,12 +250,12 @@ Not tagged (owner decides). Closeout: override_closeout (Phases 37 to 40 have no
 
 **Research flags** (run `/gsd-plan-phase <N> --research-phase`): Phase 44 (the 5 race points of #325; the lease write of a read-only mount on an `ro_compat` store), Phase 47 (ARCH-02 changes the index design, and its two margins, the RAM margin and the lookup margin, are values that the owner sets), Phase 48 (OBJ-08, the pack retention rule, is an open question of #281; `If-None-Match: *` on the S3 emulators), Phase 49 (OBJ-05 takes no store lock, and CORR-02 gives a read-only mount a hold lease: the plan must show how the two fit; the canonical tar writer), Phase 50 (how the vendored `fuser` links in a static musl build; the macOS universal build; the dry-run mode of `release.yml`), Phase 51 (the tap repository). Skip for Phases 45 and 46: the issues give the method; the plan step may still decide to research.
 
-- [ ] **Phase 44: Engine correctness** - the fork and adopt data-loss race (#325), the lease of a read-only `ro_compat` mount (#356), the worker pool bounds (#174), the check and close of #313
-- [ ] **Phase 45: Virtual time in tests** - one injected `Clock` for each wait and time read in `slicefs` and `storage-engine`, a manual test clock, paused time in the `storage-s3` tests, the #390 tests on that clock
+- [x] **Phase 44: Engine correctness** - the fork and adopt data-loss race (#325), the lease of a read-only `ro_compat` mount (#356), the worker pool bounds (#174), the check and close of #313
+- [x] **Phase 45: Virtual time in tests** - one injected `Clock` for each wait and time read in `slicefs` and `storage-engine`, a manual test clock, paused time in the `storage-s3` tests, the #390 tests on that clock
 - [ ] **Phase 46: In-process crash suite and stable timing tests** - two `App` hosts on one store with a shared virtual clock and seeded rounds, the gate rule of #388, the 6 timing tests of #332 made stable
-- [ ] **Phase 47: GC policy, index memory and sharding note** - a `Collector` service of `App` (#389), an index whose RAM does not grow with the object count (#227), a written decision on sharding (#230)
+- [x] **Phase 47: GC policy, index memory and sharding note** - a `Collector` service of `App` (#389), an index whose RAM does not grow with the object count (#227), a written decision on sharding (#230)
 - [x] **Phase 48: Remote store layout: packs and snapshot metadata** - the pack retention rule, small-file packs of about 8 MiB, one metadata object with a location table for each seed, tag and explicit snapshot, no repeat pack of a known small file (#281)
-- [ ] **Phase 49: Remote store use: seed, fixed-commit mount, names and tar view** - `seed` as a new root in an existing store, a read-only mount of one commit with one GET, a name at create or at commit, a tar view with the same bytes each time (#281)
+- [x] **Phase 49: Remote store use: seed, fixed-commit mount, names and tar view** - `seed` as a new root in an existing store, a read-only mount of one commit with one GET, a name at create or at commit, a tar view with the same bytes each time (#281)
 - [ ] **Phase 50: Release pipeline, gates and docs fix** - release binaries and archives, version, audit and smoke gates, safety reports, SBOM and provenance, draft-then-publish flow, the stale docs lines of #398
 - [ ] **Phase 51: Distribution and the real release** - Homebrew tap, `.deb` and `.rpm` packages, Docker image, and the real tagged release from `main` (macOS signing #191 deferred to 2027-11-18)
 
@@ -480,11 +480,11 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 44. Engine correctness | 0/TBD | Not started | - |
-| 45. Virtual time in tests | 0/11 | Not started | - |
-| 46. In-process crash suite and stable timing tests | 0/TBD | Not started | - |
-| 47. GC policy, index memory and sharding note | 0/TBD | Not started | - |
-| 48. Remote store layout: packs and snapshot metadata | 0/TBD | Not started | - |
-| 49. Remote store use: seed, fixed-commit mount, names and tar view | 0/TBD | Not started | - |
+| 44. Engine correctness | 5/5 | Complete | - |
+| 45. Virtual time in tests | 11/11 | Complete | - |
+| 46. In-process crash suite and stable timing tests | 13/14 | In progress (46-13 waits for 10 first-try CI passes) | - |
+| 47. GC policy, index memory and sharding note | 8/8 | Complete | - |
+| 48. Remote store layout: packs and snapshot metadata | 18/18 | Complete | - |
+| 49. Remote store use: seed, fixed-commit mount, names and tar view | 20/20 | Complete | 2026-12-13 |
 | 50. Release pipeline, gates and docs fix | 0/5 | Not started | - |
 | 51. Distribution and the real release | 0/TBD | Not started | - |
