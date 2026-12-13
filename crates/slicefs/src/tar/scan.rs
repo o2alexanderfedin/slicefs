@@ -35,7 +35,9 @@
 //! the pax records of `x` and `g` headers and the GNU long name and link. The
 //! sum of these is at most [`MAX_META`] (1 MiB). The size of each such record
 //! is checked before it is read, so a larger one fails with
-//! [`ScanError::TooBig`] before the bytes come into RAM.
+//! [`ScanError::TooBig`] before the bytes come into RAM. The path and the
+//! link target of an event are copies for the caller, outside this limit: for
+//! a short time, RAM can hold the records and these copies.
 //!
 //! # Rules
 //!
@@ -44,8 +46,9 @@
 //!   empty value of a used key is refused: POSIX reads it as "remove the
 //!   value", GNU tar 1.34 as an error.
 //! - The pax keys `path`, `linkpath`, `size`, `uid`, `gid` and `mtime` are
-//!   used (`mtime` without its fraction). `uname`, `gname`, `hdrcharset` and
-//!   unknown keys are read and dropped. Names are bytes: `hdrcharset=BINARY`
+//!   used (`mtime` in whole seconds, the floor of its value). `uname`,
+//!   `gname`, `hdrcharset` and unknown keys are read and dropped. Names are
+//!   bytes: `hdrcharset=BINARY`
 //!   (Q-49-1) needs no change of them.
 //! - The path of a member: a pax `path`, else a GNU `L` record, else the
 //!   ustar `prefix` and `name` (the prefix only with the POSIX magic). The link
@@ -811,22 +814,21 @@ fn decimal(v: &[u8]) -> Option<u64> {
 }
 
 /// A pax time: an optional `-`, decimal seconds, an optional fraction. The
-/// fraction is dropped (the whole seconds toward zero).
+/// result is the whole seconds at or before the time (the floor), as the
+/// `tv_sec` that GNU tar makes: `-1.5` gives -2, `1.5` gives 1.
 fn seconds(v: &[u8]) -> Option<i64> {
     let (neg, digits) = match v.strip_prefix(b"-") {
         Some(d) => (true, d),
         None => (false, v),
     };
-    let whole = match digits.iter().position(|&b| b == b'.') {
-        Some(n) => {
-            if !digits[n + 1..].iter().all(u8::is_ascii_digit) {
-                return None;
-            }
-            &digits[..n]
-        }
-        None => digits,
+    let (whole, fraction) = match digits.iter().position(|&b| b == b'.') {
+        Some(n) => (&digits[..n], &digits[n + 1..]),
+        None => (digits, &b""[..]),
     };
-    let s = decimal(whole)?;
-    let s = i64::try_from(s).ok()?;
-    Some(if neg { -s } else { s })
+    if !fraction.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let s = i64::try_from(decimal(whole)?).ok()?;
+    let below = neg && fraction.iter().any(|&b| b != b'0');
+    Some(if neg { -s - i64::from(below) } else { s })
 }

@@ -541,6 +541,16 @@ fn pax_paths_and_links_win_over_gnu_records_and_the_header() {
 }
 
 #[test]
+fn a_pax_mtime_is_the_floor_of_its_value() {
+    // GNU tar 1.34 lists `mtime=-1.5` as 23:59:59.5 of 1969-12-31: tv_sec -2.
+    for (value, want) in [("-1.5", -2), ("-1.0", -1), ("-7", -7), ("1.5", 1), ("1700000123.75", 1_700_000_123)] {
+        let tar = [meta(b'x', &rec("mtime", value.as_bytes())), file_member(b"f", b""), end()].concat();
+        let s = scan(&tar).unwrap_or_else(|e| panic!("{value}: {e}"));
+        assert_eq!(s.members[0].entry.mtime, want, "mtime={value}");
+    }
+}
+
+#[test]
 fn a_gnu_volume_label_is_skipped_into_the_next_header_span() {
     let tar = [hdr(b"label", b'V', 0), file_member(b"a", b"1"), end()].concat();
     let s = scan(&tar).unwrap();
