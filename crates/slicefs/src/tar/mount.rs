@@ -61,6 +61,9 @@ pub fn file_name(name: Option<&str>, id: &str) -> String {
     }
 }
 
+/// One entry of a directory listing: the inode, the kind and the name.
+pub type DirEntry<'a> = (u64, FileType, &'a [u8]);
+
 /// A file system with one read-only file: the stored tar view of one commit.
 pub struct TarViewFs {
     /// The file name, `<name>.tar`.
@@ -177,7 +180,7 @@ impl TarViewFs {
     }
 
     /// The entries of the directory `ino`, in order: `.`, `..` and the file.
-    pub fn entries(&self, ino: u64) -> Result<[(u64, FileType, &[u8]); 3], i32> {
+    pub fn entries(&self, ino: u64) -> Result<[DirEntry<'_>; 3], i32> {
         match ino {
             ROOT_INO => Ok([(ROOT_INO, FileType::Directory, b"."), (ROOT_INO, FileType::Directory, b".."), (FILE_INO, FileType::RegularFile, &self.name)]),
             FILE_INO => Err(libc::ENOTDIR),
