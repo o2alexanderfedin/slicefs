@@ -202,3 +202,253 @@ fn a_commit_with_no_view_has_no_tar_file() {
     seed_into(&app, dir.path(), &store, &src, false, Some("plain"));
     assert!(tar_fs_of(&app, &store, "plain", "plain.tar").is_none());
 }
+
+// ── mount --tar: the fixed-commit path, the hold and the refusals ───────────
+
+/// The arguments of `mount --root sel --tar`.
+fn tar_args(sel: &str) -> StartArgs {
+    StartArgs { root: Some(sel.to_owned()), tar: true, ..StartArgs::default() }
+}
+
+/// The whole file of a `TarViewFs`, read in blocks of 64 KiB.
+fn read_file(fs: &TarViewFs) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let block = fs.read_at(FILE_INO, out.len() as u64, 65_536).expect("the file reads");
+        if block.is_empty() {
+            return out;
+        }
+        out.extend_from_slice(&block);
+    }
+}
+
+/// The error text of a mount that must be refused.
+fn refused(app: &slicefs::App, store: &Path, args: &StartArgs) -> String {
+    match start(app, store, args, None) {
+        Ok(started) => {
+            started.stop();
+            panic!("the mount {args:?} must be refused")
+        }
+        Err(e) => e.to_string(),
+    }
+}
+
+/// `mount --root rel --tar` is a fixed-commit mount (OBJ-05): the tree file
+/// system is fixed, the open writes one store record (the hold lease in
+/// `lease/`), and the mount serves `TarViewFs` with the bytes of `root tar`.
+/// The end of the session (`destroy`) shuts the mount down, as the end of a
+/// tree session does.
+#[test]
+fn a_tar_mount_serves_the_view_of_a_tag() {
+    let _dog = common::watchdog("a_tar_mount_serves_the_view_of_a_tag", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let store = dir.path().join("store");
+    seed_into(&app, dir.path(), &store, &src, true, Some("rel"));
+    let expected = root_tar(&app, &store, "rel");
+    let before = records(&store);
+
+    let mut started: Started = start(&app, &store, &tar_args("rel"), None).expect("the tar mount starts");
+    let added: Vec<String> = records(&store).into_keys().filter(|k| !before.contains_key(k)).collect();
+    assert_eq!(added.len(), 1, "the open writes one record: {added:?}");
+    assert!(added[0].starts_with("lease/"), "the one record is the hold lease: {added:?}");
+    assert!(started.fs.is_fixed(), "the mount is a fixed-commit mount");
+    let mut tar = started.tar.take().expect("a --tar mount has a TarViewFs");
+    assert_eq!(tar.file_name(), "rel.tar");
+    assert_eq!(tar.size(), expected.len() as u64);
+    assert!(read_file(&tar) == expected, "the file is the bytes of root tar");
+
+    fuser::Filesystem::destroy(&mut tar);
+    assert!(started.fs.is_shut_down(), "the end of the tar session shuts the mount down");
+    let report = started.stop();
+    assert!(report.result().is_ok());
+}
+
+/// The file of a tag with no name is `<ID>.tar`; a branch is refused before
+/// any record is written (a fixed commit only).
+#[test]
+fn an_unnamed_tag_gets_its_id_and_a_branch_is_refused() {
+    let _dog = common::watchdog("an_unnamed_tag_gets_its_id_and_a_branch_is_refused", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let store = dir.path().join("store");
+    // The host branch gets a commit with a view; a tag with no name names it.
+    seed_into(&app, dir.path(), &store, &src, true, None);
+    roots::clone(&app, &store, &common::branch(), None, RefKind::Tag, false).unwrap();
+    let refs = slicefs_cli::open::ref_map(&app, &store).unwrap();
+    let tag = refs.list_all().unwrap().into_iter().find(|r| r.kind == RefKind::Tag).expect("the tag is there");
+    assert!(tag.name().is_none());
+    let id = tag.id.to_string();
+
+    let mut started = start(&app, &store, &tar_args(&id), None).expect("the tar mount of the tag starts");
+    let tar = started.tar.take().expect("a --tar mount has a TarViewFs");
+    assert_eq!(tar.file_name().to_str(), Some(format!("{id}.tar").as_str()));
+    drop(tar);
+    started.stop();
+
+    let before = records(&store);
+    let e = refused(&app, &store, &tar_args(&common::branch()));
+    assert!(e.contains("is a branch") && e.contains("--tar"), "{e}");
+    assert_eq!(records(&store), before, "the refusal writes nothing");
+}
+
+/// A commit with no stored view is refused at mount with the text that names
+/// the two commands that make one. The hold of the open is given back: the
+/// store records are the same after the refusal.
+#[test]
+fn a_tag_with_no_view_is_refused_at_mount() {
+    let _dog = common::watchdog("a_tag_with_no_view_is_refused_at_mount", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let store = dir.path().join("store");
+    seed_into(&app, dir.path(), &store, &src, false, Some("plain"));
+    let before = records(&store);
+    let e = refused(&app, &store, &tar_args("plain"));
+    assert_eq!(e, "plain has no stored tar view; make one with slicefs seed --tar-view or slicefs import --tar-view");
+    assert_eq!(records(&store), before, "the refusal leaves no record (the hold is given back)");
+}
+
+/// The flag mixes that do not mount one fixed commit are refused before the
+/// store is read (the guards of a caller of the library; the command line
+/// refuses them in clap).
+#[test]
+fn the_flag_mixes_of_tar_are_refused() {
+    let _dog = common::watchdog("the_flag_mixes_of_tar_are_refused", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let store = dir.path().join("store");
+    seed_into(&app, dir.path(), &store, &src, true, Some("rel"));
+    let before = records(&store);
+    let h = "ab".repeat(33);
+    let cases = [
+        StartArgs { tar: true, ..StartArgs::default() },
+        StartArgs { commit: Some(h.clone()), temp: true, tar: true, ..StartArgs::default() },
+        StartArgs { read_only: true, ..tar_args("rel") },
+        StartArgs { follow_interval_secs: Some(5), ..tar_args("rel") },
+        StartArgs { force_takeover: true, ..tar_args("rel") },
+    ];
+    for args in &cases {
+        let e = refused(&app, &store, args);
+        assert!(e.contains("--tar"), "{args:?}: {e}");
+    }
+    assert_eq!(records(&store), before, "the refusals write nothing");
+}
+
+// ── D-7: one GET of the snapshot object on S3 ────────────────────────────────
+
+#[cfg(feature = "s3")]
+mod s3 {
+    use super::*;
+    use slicefs::{Backend, Location, Parts};
+    use slicefs_cli::header;
+    use storage_s3::{Login, S3Config, S3Store};
+    use stub_server::Stub;
+
+    /// The backend of `s3://` stores on the stub, with keys.
+    struct StubBackend {
+        url: String,
+    }
+
+    impl Backend for StubBackend {
+        fn scheme(&self) -> &str {
+            "s3"
+        }
+
+        fn home_key(&self, at: &Location) -> Vec<u8> {
+            match at {
+                Location::Dir(dir) => slicefs::location::dir_key(dir),
+                Location::Url { bucket, prefix, .. } => slicefs::location::url_key("s3", &[&self.url, bucket, prefix]),
+            }
+        }
+
+        fn connect(&self, at: &Location, home: &Path) -> std::io::Result<Parts> {
+            let Location::Url { bucket, prefix, .. } = at else {
+                return Err(std::io::Error::other("not an S3 store"));
+            };
+            std::fs::create_dir_all(home)?;
+            let config = S3Config {
+                endpoint: Some(self.url.clone()),
+                region: Some("us-east-1".to_string()),
+                bucket: bucket.clone(),
+                prefix: prefix.clone(),
+                login: Login::Keys { access_key: "ACCESSKEYTEXT".to_string(), secret_key: "SECRETKEYTEXT".to_string() },
+                path_style: true,
+                allow_http: true,
+                ca_file: None,
+                page: 1000,
+            };
+            let s3 = Arc::new(S3Store::connect(config).map_err(|e| std::io::Error::other(e.to_string()))?);
+            Ok(Parts { packs: s3.clone(), values: s3, scratch: home.join("scratch") })
+        }
+    }
+
+    /// The classes of the stub, with the GETs in `header_packs` in the class
+    /// `header`.
+    fn counts(seen: &[(&'static str, String)], header_packs: &BTreeSet<String>) -> BTreeMap<&'static str, usize> {
+        let mut out: BTreeMap<&'static str, usize> =
+            ["header", "value", "lease", "snap_get", "pack_table_get", "pack_data_get", "other"].iter().map(|c| (*c, 0)).collect();
+        for (class, what) in seen {
+            let class = if header_packs.contains(what) { "header" } else { class };
+            *out.entry(class).or_default() += 1;
+        }
+        out
+    }
+
+    /// One counter line: `class=count` for each class.
+    fn line(counts: &BTreeMap<&'static str, usize>) -> String {
+        counts.iter().map(|(c, n)| format!("{c}={n}")).collect::<Vec<_>>().join(" ")
+    }
+
+    /// D-7: `mount --root rel --tar` on S3 opens with exactly one GET of the
+    /// snapshot object and no GET of a pack table; the reads of the whole
+    /// file make no snapshot GET, no pack-table GET and no header read.
+    #[test]
+    fn a_tar_mount_opens_with_one_snapshot_get() {
+        let _dog = common::watchdog("a_tar_mount_opens_with_one_snapshot_get", LIMIT);
+        let stub = Stub::start();
+        let dir = TempDir::new().unwrap();
+        let local = dir.path().join("local");
+        let config = slicefs::Config::builder().local_dir(&local).build().unwrap();
+        let app = common::builder(config).backend(Arc::new(StubBackend { url: stub.url.clone() })).build().unwrap();
+        let store = PathBuf::from("s3://tarview/store");
+        let src = source(dir.path());
+        seed_into(&app, dir.path(), &store, &src, true, Some("rel"));
+        let expected = root_tar(&app, &store, "rel");
+        let _ = stub.seen_with_class();
+
+        // One header read alone: its pack GETs and the snap GET of the list
+        // object of the header commit are header reads.
+        header::check(&app, &store, header::Want::Read).unwrap();
+        let one = stub.seen_with_class();
+        let of_header = |c: &str| c.starts_with("pack_") || c == "snap_get";
+        let header_packs: BTreeSet<String> = one.iter().filter(|(c, _)| of_header(c)).map(|(_, w)| w.clone()).collect();
+        let tags = one.iter().filter(|(c, _)| *c == "header").count();
+        let header_packs_per_read = one.iter().filter(|(c, _)| of_header(c)).count();
+        assert!(!header_packs.is_empty() && tags > 0, "a header read GETs its tag and its pack: {one:?}");
+
+        let mut started = start(&app, &store, &tar_args("rel"), None).expect("the tar mount starts");
+        let open_seen = stub.seen_with_class();
+        let tar = started.tar.take().expect("a --tar mount has a TarViewFs");
+        assert!(read_file(&tar) == expected, "the file is the bytes of root tar");
+        let reads_seen = stub.seen_with_class();
+        drop(tar);
+        started.stop();
+
+        let open = counts(&open_seen, &header_packs);
+        let reads = counts(&reads_seen, &header_packs);
+        let header_reads = open_seen.iter().filter(|(c, _)| *c == "header").count() / tags;
+        eprintln!("requests of the open of the tar mount: {} (header reads: {header_reads})", line(&open));
+        eprintln!("requests of the reads of the tar file: {}", line(&reads));
+        let header_pack_gets = open_seen.iter().filter(|(_, w)| header_packs.contains(w)).count();
+        assert_eq!(header_pack_gets, header_reads * header_packs_per_read, "the GETs of the header pack are header reads only: {open_seen:?}");
+        assert_eq!(open["snap_get"], 1, "the open makes one GET of the snapshot object: {open:?}");
+        assert_eq!(open["pack_table_get"], 0, "the open reads no pack table: {open_seen:?}");
+        assert_eq!(reads["snap_get"], 0, "the reads use the copy of the open: {reads:?}");
+        assert_eq!(reads["pack_table_get"], 0, "the reads find the packs in the snapshot object: {reads:?}");
+        assert_eq!(reads["header"], 0, "the reads do not read the header: {reads:?}");
+    }
+}

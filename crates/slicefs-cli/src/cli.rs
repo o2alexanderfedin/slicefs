@@ -923,6 +923,34 @@ mod tests {
         assert_eq!(kind(&["--commit", &h, "--temp", "--root", "dev"]), clap::error::ErrorKind::ArgumentConflict);
     }
 
+    /// OBJ-07 (plan 49-19): `--tar` needs `--root`, and does not go with the
+    /// options of a branch mount (`--commit --temp`, `--read-only`,
+    /// `--follow-interval`, `--force-takeover`).
+    #[test]
+    fn test_mount_tar_parse() {
+        let cli = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--root", "rel", "--tar"]).unwrap();
+        match cli.command {
+            Cmd::Mount { root, tar, .. } => {
+                assert_eq!(root.as_deref(), Some("rel"));
+                assert!(tar);
+            }
+            _ => panic!("expected Mount"),
+        }
+        let cli = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--root", "rel"]).unwrap();
+        assert!(matches!(cli.command, Cmd::Mount { tar: false, .. }));
+        let h = "ab".repeat(33);
+        let kind = |args: &[&str]| {
+            let mut all = vec!["slicefs", "mount", "/mnt", "--store", "/data", "--tar"];
+            all.extend_from_slice(args);
+            Cli::try_parse_from(all).map(|_| ()).expect_err("must be refused").kind()
+        };
+        assert_eq!(kind(&[]), clap::error::ErrorKind::MissingRequiredArgument);
+        assert_eq!(kind(&["--commit", &h, "--temp"]), clap::error::ErrorKind::ArgumentConflict);
+        assert_eq!(kind(&["--root", "rel", "--read-only"]), clap::error::ErrorKind::ArgumentConflict);
+        assert_eq!(kind(&["--root", "rel", "--force-takeover"]), clap::error::ErrorKind::ArgumentConflict);
+        assert_eq!(kind(&["--root", "rel", "--read-only", "--follow-interval", "5"]), clap::error::ErrorKind::ArgumentConflict);
+    }
+
     #[test]
     fn test_unmount() {
         let cli = Cli::try_parse_from(["slicefs", "unmount", "/mnt"]).unwrap();
