@@ -16,7 +16,7 @@
 //! |---|---|---|
 //! | 0 | a chunk of user data | none |
 //! | 1 | an SFM1 node of a file | level 0: chunks (0). Higher levels: SFM1 nodes (1) |
-//! | 2 | a commit (`slicefs-commit-v1`), one object | the root record (3). Parents are weak links and are not followed |
+//! | 2 | a commit (`slicefs-commit-v1`), one object | the root record (3). A commit of version 2 also links the root of its tar view, an SFM1 node (1). Parents are weak links and are not followed |
 //! | 3 | the root record, one object | the four map roots: inode (7), dir (8), manifest (4), xattr (6), in the order of the record |
 //! | 4 | a prolly node of the manifest map | internal: children (4). Leaf: the value of each entry (9), the root page of a manifest list |
 //! | 5 | retired: a prolly node of the reference-count map, removed by #165. The number is never used again | an object of this kind is `Corrupt` (unknown kind) |

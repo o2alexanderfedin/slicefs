@@ -11,7 +11,7 @@ mod common;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use common::load_store_from_segments;
+use common::head_root;
 use metadata::store::DictMetadataStore;
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::content::{self, FORMAT, FORMAT_FILE};
@@ -27,11 +27,10 @@ const TEST_HASH: &str = "test-keyed-blake3";
 /// Open the store as a mount does: the chunk store with the recorded write
 /// hash, the metadata from the last root.
 fn open_fs(store: &Path) -> SliceFsFilesystem {
-    let segs = store.join("segments");
-    std::fs::create_dir_all(&segs).unwrap();
+    std::fs::create_dir_all(store).unwrap();
     let (io, log) = common::branch_io(store);
     let io = Arc::new(Mutex::new(io));
-    let (root, _) = load_store_from_segments(&segs).unwrap();
+    let root = head_root(store).unwrap();
     let mut meta = match root {
         Some(_) => common::load_attached_with(store, io.clone(), &log),
         None => DictMetadataStore::new(io.clone()),
@@ -158,7 +157,7 @@ fn sha256_flag() -> String {
 /// the "no object" key left out.
 fn all_objects(store: &Path) -> Vec<chunk_store::ObjectId> {
     let app = common::app(None);
-    let (root, _) = load_store_from_segments(&store.join("segments")).unwrap();
+    let root = head_root(store).unwrap();
     let root = root.expect("a root");
     let mut io = slicefs_cli::open::store_io(&app, store).unwrap();
     let mut keys = metadata::store::referenced_roots(&mut io, &root).unwrap();
@@ -260,14 +259,14 @@ fn a_copy_to_the_test_hash_and_back() {
     let back = out.path().join("back");
     let files = |s: &Path| -> Vec<(u64, Vec<u8>)> {
         let io = Arc::new(Mutex::new(slicefs_cli::open::store_io_read_only(&app, s).unwrap()));
-        let (root, _) = load_store_from_segments(&s.join("segments")).unwrap();
+        let root = head_root(s).unwrap();
         let meta = DictMetadataStore::load_from_root(io.clone(), &root.unwrap()).unwrap();
         let fs = SliceFsFilesystem::new(meta, io, None);
         let (ino, _) = fs.test_lookup(1, "old.bin").unwrap();
         vec![(ino, read_file(&fs, 1, "old.bin"))]
     };
     let tag_of = |s: &Path| {
-        let (root, _) = load_store_from_segments(&s.join("segments")).unwrap();
+        let root = head_root(s).unwrap();
         root.unwrap().tag()
     };
     let before = files(store);

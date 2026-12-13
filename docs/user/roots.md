@@ -277,7 +277,7 @@ No ref names the final commit after the unmount, so the collector can free it. I
 slicefs mount <mountpoint> --store <store> --read-only [--branch NAME] [--follow-interval SECS]
 ```
 
-The mount shows a branch read-only, through a reader that holds its newest commit. It takes no lease and writes nothing, so the writer of the branch (for example on another machine) continues.
+The mount shows a branch read-only, through a reader that holds its newest commit. It takes no writer lease and writes no data. It writes only the hold records of its reader, so that a collector keeps the commit that it reads. The writer of the branch (for example on another machine) continues.
 
 - `--follow-interval SECS` is the time between two looks at the head of the branch. The default is 10. One look reads one small record. The value 0 shows only the commit that the mount opened.
 - A new commit shows for new opens and new lookups, within the interval and the attribute time of one second.

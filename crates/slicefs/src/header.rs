@@ -478,7 +478,7 @@ pub fn msg_ro_write(store: &Path, flag: &Flag) -> String {
 /// `--hash` on a ro_compat mount.
 pub fn msg_ro_hash(store: &Path, flag: &Flag) -> String {
     let (store, name, release) = (store.display(), &flag.name, &flag.release);
-    format!("{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so --hash cannot change its write hash.")
+    format!("{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so the option --hash is refused. A store has one hash for all its life.")
 }
 
 /// A ro_compat mount of a store whose write log has `n` records to replay.

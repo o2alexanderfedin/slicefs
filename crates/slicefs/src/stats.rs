@@ -129,6 +129,11 @@ pub struct StoreStats {
     pub refcount_distribution: RefcountDist,
     /// Whether the store was mounted at scan time.
     pub mounted: bool,
+    /// The branch that was read, when it has no commit in a store with a
+    /// header (a new store, or a `--branch` name that the store does not
+    /// have). The counts are then those of an empty tree. Not in the JSON.
+    #[serde(skip)]
+    pub no_commit: Option<String>,
     /// The store format number of the header; `None` (JSON `null`) for an
     /// empty store with no header yet.
     pub format: Option<u32>,
@@ -236,6 +241,9 @@ pub fn run_stats(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &P
     if stats.mounted && !json {
         eprintln!("Note: store appears to be mounted; stats reflect the last commit of the branch only.");
     }
+    if let Some(branch) = &stats.no_commit {
+        eprintln!("{}", msg_no_commit(store_path, branch));
+    }
     if json {
         let output = serde_json::to_string_pretty(&stats)
             .map_err(|e| format!("JSON serialization error: {}", e))?;
@@ -244,6 +252,12 @@ pub fn run_stats(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &P
         print!("{}", human_stats(&stats));
     }
     Ok(())
+}
+
+/// The note of `stats` when the branch that it reads has no commit in the
+/// store: the counts are then those of an empty tree.
+pub fn msg_no_commit(store: &Path, branch: &str) -> String {
+    format!("Note: branch {branch} has no commit in {}; the counts are those of an empty tree.", store.display())
 }
 
 /// The statistics of the store at `store_path` (read only: it writes only the
@@ -280,6 +294,7 @@ pub fn store_stats_after_head(app: &(impl StoreOpener + HostPlaces + Hashers), s
     let branch = app.branch()?;
     let hold = true;
     let lease = crate::lease::LeaseSetup::default();
+    let mut no_commit = None;
     let front = match opened.header {
         None => None,
         Some(_) => match crate::open::store_io_read_ref(app, store_path, &branch, true, hold) {
@@ -288,7 +303,10 @@ pub fn store_stats_after_head(app: &(impl StoreOpener + HostPlaces + Hashers), s
                 let head = metadata::commit::read_head(io.store(), &commit).map_err(|e| format!("failed to load the branch: {e}"))?;
                 Some((renew, io, head.root))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                no_commit = Some(branch.clone());
+                None
+            }
             Err(e) => return Err(format!("failed to load the branch: {e}").into()),
         },
     };
@@ -327,6 +345,7 @@ pub fn store_stats_after_head(app: &(impl StoreOpener + HostPlaces + Hashers), s
         overall_ratio,
         refcount_distribution: content.dist,
         mounted,
+        no_commit,
         format,
         flags,
         chunk_profile,
@@ -414,8 +433,8 @@ mod tests {
         dir
     }
 
-    /// Write a valid seeded store in segment format.
-    fn write_segment_store(dir: &TempDir) {
+    /// Write a valid seeded store.
+    fn write_seeded_store(dir: &TempDir) {
         let app = crate::App::new(crate::Config::default()).unwrap();
         crate::header::create(&app, dir.path()).unwrap();
         use metadata::wal::create_wal;
@@ -467,7 +486,7 @@ mod tests {
     fn test_stats_empty_store_produces_zero_stats() {
         let store = make_empty_store();
         let result = run_stats(&app(), store.path(), false);
-        // Empty store (no segments) should succeed with zero stats.
+        // Empty store (no commit) should succeed with zero stats.
         assert!(result.is_ok(), "stats on empty store should not error: {:?}", result);
     }
 
@@ -479,12 +498,34 @@ mod tests {
         assert!(result.is_ok(), "stats --json on empty store should not error: {:?}", result);
     }
 
+    // #446: a branch with no commit gives zeros, and the result names it, so
+    // `stats` prints the note of `msg_no_commit`.
     #[test]
-    fn test_stats_segment_store_succeeds() {
+    fn stats_of_a_branch_with_no_commit_names_the_branch() {
         let dir = tempfile::tempdir().unwrap();
-        write_segment_store(&dir);
+        crate::header::create(&app(), dir.path()).unwrap();
+        let stats = store_stats(&app(), dir.path()).unwrap();
+        assert_eq!(stats.no_commit, Some(app().branch().unwrap()), "a new store has no commit");
+        assert_eq!((stats.logical_bytes, stats.unique_content_bytes), (0, 0));
+
+        let dir = tempfile::tempdir().unwrap();
+        write_seeded_store(&dir);
+        assert_eq!(store_stats(&app(), dir.path()).unwrap().no_commit, None, "the branch of this host has a commit");
+        let other = crate::Config { host: crate::HostConfig { branch: Some("no-such-branch".into()), ..Default::default() }, ..Default::default() };
+        let other = crate::App::new(other).unwrap();
+        let stats = store_stats(&other, dir.path()).unwrap();
+        assert_eq!(stats.no_commit.as_deref(), Some("no-such-branch"));
+        assert_eq!(stats.logical_bytes, 0);
+        let note = msg_no_commit(dir.path(), "no-such-branch");
+        assert!(note.starts_with("Note: branch no-such-branch has no commit in "), "{note}");
+    }
+
+    #[test]
+    fn test_stats_seeded_store_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        write_seeded_store(&dir);
         let result = run_stats(&app(), dir.path(), false);
-        assert!(result.is_ok(), "stats on segment store should succeed: {:?}", result);
+        assert!(result.is_ok(), "stats on a seeded store should succeed: {:?}", result);
     }
 
     /// The size of the store is the sum of the pack list of the engine
@@ -494,7 +535,7 @@ mod tests {
     fn stats_sum_the_pack_list_of_the_engine() {
         let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        write_segment_store(&dir);
+        write_seeded_store(&dir);
         let before = store_stats(&app, dir.path()).unwrap();
         assert!(before.physical_bytes > 0 && before.packs > 0, "{before:?}");
         std::fs::write(dir.path().join("pack").join("stray.txt"), vec![7u8; 5000]).unwrap();
@@ -574,7 +615,7 @@ mod tests {
         let app = crate::App::new(crate::Config::default()).unwrap();
         // A read-only mount holds the shared store lock: the store is mounted.
         let dir = tempfile::tempdir().unwrap();
-        write_segment_store(&dir);
+        write_seeded_store(&dir);
         let _mount = crate::header::lock_read_mount(&app, dir.path()).unwrap();
 
         // stats should still work on a mounted store.
@@ -587,7 +628,7 @@ mod tests {
     fn test_stats_mounted_store_json_succeeds() {
         let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        write_segment_store(&dir);
+        write_seeded_store(&dir);
         let _mount = crate::header::lock_read_mount(&app, dir.path()).unwrap();
 
         let result = run_stats(&app, dir.path(), true);
@@ -607,6 +648,7 @@ mod tests {
             unique_content_bytes: 0,
             refcount_distribution: RefcountDist { unique: 10, shared_2x: 5, shared_3plus: 2 },
             mounted: false,
+            no_commit: None,
             format: Some(8),
             flags: FlagSets::default(),
             chunk_profile: chunk_store::ChunkProfile::DEFAULT,
@@ -725,14 +767,14 @@ mod tests {
         assert!(!store.path().join("FORMAT").exists() && !store.path().join("name").exists(), "a read writes no header");
     }
 
-    // ── segment store json output ────────────────────────────────────────────
+    // ── seeded store json output ─────────────────────────────────────────────
 
     #[test]
-    fn test_stats_segment_store_json_output() {
+    fn test_stats_seeded_store_json_output() {
         let dir = tempfile::tempdir().unwrap();
-        write_segment_store(&dir);
+        write_seeded_store(&dir);
         let result = run_stats(&app(), dir.path(), true);
-        assert!(result.is_ok(), "stats --json on segment store should succeed: {:?}", result);
+        assert!(result.is_ok(), "stats --json on a seeded store should succeed: {:?}", result);
     }
 
     // ── every open goes through the App ──────────────────────────────────────

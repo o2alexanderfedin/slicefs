@@ -1153,7 +1153,7 @@ mod tests {
     }
 
     /// Write a valid seeded store: one commit on the branch of this host.
-    fn write_segment_store(dir: &TempDir) {
+    fn write_seeded_store(dir: &TempDir) {
         let app = crate::App::new(crate::Config::default()).unwrap();
         crate::header::create(&app, dir.path()).unwrap();
         use metadata::wal::create_wal;
@@ -1188,12 +1188,12 @@ mod tests {
     }
 
     #[test]
-    fn test_scrub_segment_store_is_clean() {
+    fn test_scrub_seeded_store_is_clean() {
         let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        write_segment_store(&dir);
+        write_seeded_store(&dir);
         let result = run_scrub(&app, dir.path(), false);
-        assert!(result.is_ok(), "segment store should scrub clean: {:?}", result);
+        assert!(result.is_ok(), "a seeded store should scrub clean: {:?}", result);
     }
 
     #[test]
@@ -1218,7 +1218,7 @@ mod tests {
         let app = crate::App::new(crate::Config::default()).unwrap();
         // A read-only mount holds the shared store lock: the store is mounted.
         let dir = tempfile::tempdir().unwrap();
-        write_segment_store(&dir);
+        write_seeded_store(&dir);
         let _mount = crate::header::lock_read_mount(&app, dir.path()).unwrap();
 
         // scrub should still succeed (just warns) for a clean store.
@@ -1231,7 +1231,7 @@ mod tests {
         let app = crate::App::new(crate::Config::default()).unwrap();
         // Same as above but in JSON mode — warning goes to stderr.
         let dir = tempfile::tempdir().unwrap();
-        write_segment_store(&dir);
+        write_seeded_store(&dir);
         let _mount = crate::header::lock_read_mount(&app, dir.path()).unwrap();
 
         let result = run_scrub(&app, dir.path(), true);
@@ -1258,15 +1258,15 @@ mod tests {
         assert!(json.contains("corrupted_roots"), "JSON should contain corrupted_roots");
     }
 
-    // ── scrub segment store json output ──────────────────────────────────────
+    // ── scrub seeded store json output ───────────────────────────────────────
 
     #[test]
-    fn test_scrub_segment_store_json_output() {
+    fn test_scrub_seeded_store_json_output() {
         let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        write_segment_store(&dir);
+        write_seeded_store(&dir);
         let result = run_scrub(&app, dir.path(), true);
-        assert!(result.is_ok(), "segment store --json scrub should succeed: {:?}", result);
+        assert!(result.is_ok(), "a seeded store --json scrub should succeed: {:?}", result);
     }
 
     // ── a store with a header and no commit ──────────────────────────────────

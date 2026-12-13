@@ -210,33 +210,29 @@ pub fn reload_and_replay_with(store: &Path, setup: impl FnOnce(&SliceFsFilesyste
     fs
 }
 
-/// The tree root of the head of the store that is the parent of
-/// `segments_dir` (the tests give `<store>/segments`, a path of an old store
-/// layout; only its parent is used). For the tests that read the head of a
-/// store after a seed or a crash; the second value is unit: the registry is
-/// gone. The head is the commit of the
-/// branch of this host, also when a test made the store with
+/// The tree root of the head of `store`, for the tests that read the head of
+/// a store after a seed or a crash. The head is the commit of the branch of
+/// this host, also when a test made the store with
 /// `StoreIo::open_on_branch`. A store with no commit gives `None`.
-pub fn load_store_from_segments(segments_dir: &Path) -> Result<(Option<slicefs_traits::key::ObjectKey>, ()), String> {
+pub fn head_root(store: &Path) -> Result<Option<slicefs_traits::key::ObjectKey>, String> {
     let app = app(None);
-    let store = segments_dir.parent().ok_or("no store directory")?;
     let host = slicefs_cli::host::default_branch().map_err(|e| e.to_string())?;
     // A store with a header: the hash of the store is the one that its header
     // names. A store with no header (a test that made it with `StoreIo`) has the
     // default hash.
     if slicefs_cli::header::read(&app, store).map_err(|e| e.to_string())?.is_some() {
         let (io, commit) = slicefs_cli::open::store_io_read_branch(&app, store, &host).map_err(|e| e.to_string())?;
-        let Some(commit) = commit else { return Ok((None, ())) };
+        let Some(commit) = commit else { return Ok(None) };
         let head = metadata::commit::read_head(io.store(), &commit).map_err(|e| e.to_string())?;
-        return Ok((Some(head.root), ()));
+        return Ok(Some(head.root));
     }
     let opts = chunk_store::Options { read_only: true, ..metadata::refs::options() };
     let es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(|e| e.to_string())?, &opts).map_err(|e| e.to_string())?;
-    let Ok(reader) = storage_engine::Reader::open_branch(&es, &host, false) else { return Ok((None, ())) };
+    let Ok(reader) = storage_engine::Reader::open_branch(&es, &host, false) else { return Ok(None) };
     let commit = reader.commit().clone();
     let cs = chunk_store::ChunkStore::on_reader(es, reader, opts.clone()).map_err(|e| e.to_string())?;
     let head = metadata::commit::read_head(&cs, &commit).map_err(|e| e.to_string())?;
-    Ok((Some(head.root), ()))
+    Ok(Some(head.root))
 }
 
 /// What a commit or a request changes of the branch of this host, for a test

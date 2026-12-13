@@ -1,7 +1,8 @@
 //! The lease of the branch of a writable mount: how it is kept, and what the
 //! user reads when it is busy, waited for, forced or lost.
 //!
-//! - [`RenewThread`] renews the lease every `Tuning::renew`, from a thread that
+//! - [`RenewThread`] renews the lease every `Tuning::renew_every` (half of
+//!   `Tuning::renew`), from a thread that
 //!   holds no SliceFS lock. When another writer has taken the branch, the front
 //!   is failed (`ChunkStore::is_failed`): every later write and commit is an
 //!   error (EIO), reads of committed data go on. The thread prints one line

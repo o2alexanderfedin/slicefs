@@ -159,7 +159,9 @@ pub enum Cmd {
         /// Path to the SliceFS block store directory.
         #[arg(long)]
         store: PathBuf,
-        /// Do not update access times (recommended for dedup workloads).
+        /// Do not update access times (recommended for dedup workloads). On by
+        /// default, and this flag cannot set it off: use the key
+        /// `mount.noatime = false` or `SLICEFS_MOUNT_NOATIME=false`.
         #[arg(long, default_value_t = true)]
         noatime: bool,
         /// Accepted for compatibility; it has no effect now (there is no read cache).
@@ -289,8 +291,9 @@ pub enum Cmd {
         force_takeover: bool,
         /// Mount the branch (--branch NAME, else the branch of this host)
         /// read-only, through a reader that holds its newest commit. The
-        /// mount takes no lease and writes nothing, so the writer of the
-        /// branch (for example on another machine) runs on. The mount
+        /// mount takes no writer lease and writes no data (only the hold
+        /// records of its reader), so the writer of the branch (for example
+        /// on another machine) runs on. The mount
         /// shows new commits of the branch (see --follow-interval); a file
         /// that is open keeps its commit.
         #[arg(long, conflicts_with_all = ["root", "commit", "temp", "force_takeover"])]
@@ -398,7 +401,8 @@ pub enum Cmd {
     /// not in the tree yet makes the import fail, and no tag is made. The
     /// command prints the ID of the tag (and its name).
     Import {
-        /// Path to the SliceFS block store directory (a new store is made).
+        /// Path to the SliceFS block store directory (a store is made when
+        /// none is there; in a store with data, the import makes a new tag).
         store: PathBuf,
         /// The tar archive to read, or `-` for stdin.
         input: PathBuf,
@@ -424,7 +428,7 @@ pub enum Cmd {
         dedup_from: Vec<String>,
     },
 
-    /// Run the ref expiry pass on a SliceFS block store.
+    /// Run the ref expiry pass and the engine collector on a SliceFS block store.
     ///
     /// Free the space of deleted data with the engine collector.
     ///
@@ -433,8 +437,9 @@ pub enum Cmd {
     /// that no ref and no lease reaches are deleted, the live part of a pack
     /// that is one fifth dead is copied, and small packs are put together. The
     /// command takes no lock: it is safe beside mounts of this and of other
-    /// machines, and a mount of a store that this release can only read is the
-    /// one case that stops it. Another collector that runs makes a round
+    /// machines. Two readers of this machine stop it: a mount of a store
+    /// that this release can only read, and a running `slicefs rehash` of
+    /// the store. Another collector that runs makes a round
     /// skipped, with a note; that is no error. Exit status 1 when a pack does
     /// not read or a live object has no pack.
     Gc {
@@ -486,7 +491,7 @@ pub enum Cmd {
         dst: Option<PathBuf>,
     },
 
-    /// Show store statistics: dedup ratio, block counts, refcount distribution.
+    /// Show store statistics: dedup ratio, block counts, content sharing.
     ///
     /// Works on both mounted and unmounted stores (read-only scan).
     Stats {
@@ -508,8 +513,9 @@ pub enum Cmd {
 
     /// Branches, tags and pins of a store.
     ///
-    /// `root list` reads a store that a mount holds: it asks the mount. On a
-    /// mounted store, the mount runs the commands that change refs.
+    /// The commands read and change the refs in the store, also while the
+    /// store is mounted. Only `root commit` goes through the mount: on a
+    /// mounted store, the mount runs it.
     Root {
         #[command(subcommand)]
         cmd: RootCmd,
@@ -517,8 +523,8 @@ pub enum Cmd {
 
     /// Pins keep a commit alive through GC.
     ///
-    /// `pin list` reads a store that a mount holds: it asks the mount. On a
-    /// mounted store, the mount runs `pin add` and `pin rm`.
+    /// The commands read and change the pins in the store, also while the
+    /// store is mounted.
     Pin {
         #[command(subcommand)]
         cmd: PinCmd,
@@ -635,9 +641,10 @@ pub enum RootCmd {
 
     /// Keep a temporary branch as a branch.
     ///
-    /// Makes the branch NAME (or a branch with the ID of the temporary
-    /// branch) at the last commit of the temporary branch, with no end time,
-    /// then deletes the temporary branch. Prints the ID of the new branch. A
+    /// Makes a new branch, with a new ID, at the last commit of the temporary
+    /// branch, with no end time, then deletes the temporary branch. The new
+    /// branch is named NAME; with no name, it is named by the text of its
+    /// ID. Prints the ID of the new branch. A
     /// temporary branch that a mount holds is refused: unmount it first. A
     /// mount that was killed leaves its lease record, and the command refuses
     /// that branch too until the engine can prove that the writer is dead.
@@ -657,8 +664,9 @@ pub enum RootCmd {
     ///
     /// A branch that a mount holds is refused, also with `--force`. The last
     /// branch needs `--force`. The engine leaves a tombstone: the name is
-    /// taken until a collector run frees it. The command frees no object:
-    /// object collection is off for now. The command runs beside a mount.
+    /// taken until a collector run frees it. The command frees no object: a
+    /// later collector round (`slicefs gc`, or the collector of a mount) frees
+    /// the objects that no ref reaches. The command runs beside a mount.
     Delete {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -724,10 +732,13 @@ pub enum RootCmd {
     },
     /// Write the canonical tar of the commit of a ref.
     ///
-    /// When the commit has a tar view (`seed --tar-view`), the command writes
-    /// the stored bytes of the view. Else it makes the canonical tar of the
-    /// tree of the commit (POSIX ustar, entries in byte order of names). The
-    /// two give the same bytes for the same tree. The command holds the
+    /// When the commit has a tar view (`seed --tar-view` or
+    /// `import --tar-view`), the command writes the stored bytes of the view.
+    /// Else it makes the canonical tar of the tree of the commit (POSIX
+    /// ustar, entries in byte order of names). The view of `seed` has the
+    /// bytes of the canonical tar of its tree. The view of `import` has the
+    /// bytes of the input archive, which can differ from the canonical tar.
+    /// The command holds the
     /// commit while it reads, so a collector keeps it, also when the ref is
     /// deleted. For a branch it writes the last commit, not the changes of a
     /// mount that are not committed yet. It takes no lock, so it also runs
@@ -753,8 +764,8 @@ pub enum PinCmd {
     ///
     /// Give a full commit hash (66 hex digits) or `--ref`, the ref whose
     /// commit is pinned. A hash is checked: the commit and all that it holds
-    /// must be in the store. `--ttl` sets the end time of the pin. On a
-    /// mounted store, the mount runs the command.
+    /// must be in the store. `--ttl` sets the end time of the pin. The
+    /// command runs beside a mount.
     Add {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -779,8 +790,8 @@ pub enum PinCmd {
 
     /// List the pins of a store (the same columns as `root list`).
     ///
-    /// Takes no lock. When a mount runs, it asks the mount for its refs;
-    /// else it reads the store. With `--json` it prints one object with
+    /// Takes no lock. It reads the store, also while the store is mounted.
+    /// With `--json` it prints one object with
     /// `schema`, full IDs and full commit hashes.
     List {
         /// Path to the SliceFS block store directory.
@@ -791,7 +802,7 @@ pub enum PinCmd {
     ///
     /// Only a pin is taken: a branch, a tag and a temp ref are refused (use
     /// `root delete` for those). The command frees no object: the next GC
-    /// does. On a mounted store, the mount runs the command.
+    /// does. The command runs beside a mount.
     Rm {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
