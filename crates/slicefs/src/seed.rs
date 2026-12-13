@@ -640,6 +640,7 @@ fn seed_tree(source: &Path, meta: &DictMetadataStore, cs: &Content, opts: &SeedO
         jobs: job_tx,
         slots: slot_tx,
         applied: &applied,
+        hooks,
         name_budget: opts.name_budget.unwrap_or(DEFAULT_NAME_BUDGET).max(1),
         seen: SpillMap::new(scratch.clone(), seen_budget),
         scratch: scratch.clone(),
@@ -649,13 +650,14 @@ fn seed_tree(source: &Path, meta: &DictMetadataStore, cs: &Content, opts: &SeedO
     let mut apply = Apply { meta, cs, stop: &stop, after_file: hooks.after_file.as_deref(), links: SpillMap::new(scratch, link_budget - seen_budget), stats: SeedStats::default() };
     let (walked, made) = std::thread::scope(|s| {
         let walker = s.spawn(move || {
+            let _end = ThreadEnd(hooks.thread_end.as_deref());
             let mut walk = walk;
             walk.run(source).map(|()| walk.stats)
         });
         for _ in 0..jobs {
             let done = done_tx.clone();
             let (job_rx, stop, workers) = (&job_rx, &stop, &workers);
-            s.spawn(move || work(job_rx, done, cs, stop, workers));
+            s.spawn(move || work(job_rx, done, cs, hooks, stop, workers));
         }
         drop(done_tx);
         // The receivers drop when it returns: a walk that waits on a full
@@ -678,7 +680,8 @@ fn seed_tree(source: &Path, meta: &DictMetadataStore, cs: &Content, opts: &SeedO
 
 /// A worker: it takes file jobs until the walk ends, and sends each result.
 /// After an error of the seed (`stop`) it drops its jobs.
-fn work(jobs: &Mutex<mpsc::Receiver<Job>>, done: mpsc::Sender<Done>, cs: &Content, stop: &AtomicBool, workers: &AtomicUsize) {
+fn work(jobs: &Mutex<mpsc::Receiver<Job>>, done: mpsc::Sender<Done>, cs: &Content, hooks: &SeedHooks, stop: &AtomicBool, workers: &AtomicUsize) {
+    let _end = ThreadEnd(hooks.thread_end.as_deref());
     workers.fetch_add(1, Ordering::Relaxed);
     loop {
         let next = jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
@@ -688,7 +691,7 @@ fn work(jobs: &Mutex<mpsc::Receiver<Job>>, done: mpsc::Sender<Done>, cs: &Conten
         }
         // A panic is an error of this file: the apply thread must not wait
         // for a result that never comes.
-        let stored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store_file(&job.path, cs, stop)))
+        let stored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store_file(&job.path, cs, hooks, stop)))
             .unwrap_or_else(|_| Err(format!("{}: the seed worker panicked", job.path.display())));
         if done.send((job.seq, stored)).is_err() {
             return;
@@ -701,8 +704,11 @@ fn work(jobs: &Mutex<mpsc::Receiver<Job>>, done: mpsc::Sender<Done>, cs: &Conten
 /// depend on the file size. On a busy store the file starts again (see
 /// [`retry_busy`]); the chunks stored before are found again. An error names
 /// the path.
-fn store_file(path: &Path, cs: &Content, stop: &AtomicBool) -> Result<(ObjectKey, u64), String> {
+fn store_file(path: &Path, cs: &Content, hooks: &SeedHooks, stop: &AtomicBool) -> Result<(ObjectKey, u64), String> {
     retry_busy(stop, || {
+        if let Some(h) = &hooks.before_open {
+            h(path)?;
+        }
         let mut file = std::fs::File::open(path)?;
         content::put_reader(cs, &mut file)
     })
@@ -727,6 +733,18 @@ fn retry_busy<T>(stop: &AtomicBool, mut call: impl FnMut() -> std::io::Result<T>
         match call() {
             Err(e) if tries < BUSY_TRIES && chunk_store::is_store_busy(&e) && !stop.load(Ordering::Relaxed) => tries += 1,
             done => return done,
+        }
+    }
+}
+
+/// Calls the `thread_end` hook when a thread of a seed ends (also by a
+/// panic).
+struct ThreadEnd<'a>(Option<&'a (dyn Fn() + Send + Sync)>);
+
+impl Drop for ThreadEnd<'_> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0 {
+            f();
         }
     }
 }
@@ -863,6 +881,7 @@ struct Walk<'a> {
     slots: mpsc::SyncSender<()>,
     /// The files that the apply thread applied (for the in-flight count).
     applied: &'a AtomicU64,
+    hooks: &'a SeedHooks,
     scratch: PathBuf,
     name_budget: usize,
     /// The source inodes with more links that the walk saw.
@@ -995,7 +1014,16 @@ impl Walk<'_> {
     /// slot of the window (it waits while 2 * jobs files are in flight).
     /// Returns the sequence number of the job.
     fn issue(&mut self, path: &Path) -> WalkResult<u64> {
-        self.slots.send(()).map_err(|_| STOPPED)?;
+        match self.slots.try_send(()) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(())) => {
+                if let Some(h) = &self.hooks.walk_full {
+                    h();
+                }
+                self.slots.send(()).map_err(|_| STOPPED)?;
+            }
+            Err(mpsc::TrySendError::Disconnected(())) => return Err(STOPPED.into()),
+        }
         let seq = self.issued;
         self.issued += 1;
         let in_flight = self.issued - self.applied.load(Ordering::Acquire);
