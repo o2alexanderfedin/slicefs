@@ -41,10 +41,12 @@ fn scan(bytes: &[u8]) -> Result<Scan, ScanError> {
     loop {
         match s.next_event()? {
             Some(ScanEvent::Member { entry, header_span, data_span }) => {
+                // A stream cut in the data: the reader fails, the next event is the error.
                 let mut data = Vec::new();
-                s.data_reader().read_to_end(&mut data).expect("data of a member in a byte slice");
-                let (a, b) = (data_span.0 as usize, data_span.1 as usize);
-                assert_eq!(data, bytes[a..b], "the data reader gives the bytes of the data span");
+                if s.data_reader().read_to_end(&mut data).is_ok() {
+                    let (a, b) = (data_span.0 as usize, data_span.1 as usize);
+                    assert_eq!(data, bytes[a..b], "the data reader gives the bytes of the data span");
+                }
                 members.push(Member { entry, header_span, data_span });
             }
             Some(ScanEvent::End { end_span, trailer_span }) => {
@@ -481,6 +483,10 @@ fn the_1_mib_limit_is_for_all_metadata_of_a_member() {
     let tar = [meta(b'L', &name), file_member(b"short", b""), end()].concat();
     let s = scan(&tar).unwrap();
     assert_eq!(s.members[0].entry.path.len(), MAX_META - 1);
+    let mut sc = Scanner::new(&tar[..]);
+    while sc.next_event().unwrap().is_some() {}
+    let peak = sc.peak_held();
+    assert!(peak >= MAX_META && peak <= MAX_META + 2 * BLOCK as usize, "the counter sees the long name: {peak}");
 
     // 600 KiB of pax records and a 600 KiB long name: together above 1 MiB.
     let path = vec![b'p'; 600 << 10];
@@ -577,4 +583,201 @@ fn bad_pax_and_refused_members_fail_with_their_offset() {
     // An `x` header with no member after it.
     let tar = [a.clone(), meta(b'x', &rec("uid", b"1")), end()].concat();
     assert!(matches!(scan(&tar), Err(ScanError::Orphan { offset }) if offset == at));
+}
+
+// ---------------------------------------------------------------------------
+// Task 3: bad headers and a seeded mutation loop.
+// ---------------------------------------------------------------------------
+
+/// `hdr` with the bytes of one field replaced and the checksum made right again.
+fn hdr_with(name: &[u8], typeflag: u8, size: u64, at: usize, field: &[u8]) -> Vec<u8> {
+    let mut h = hdr(name, typeflag, size);
+    h[at..at + field.len()].copy_from_slice(field);
+    set_checksum(&mut h);
+    h
+}
+
+#[test]
+fn bad_headers_fail_with_the_offset_of_the_header() {
+    let a = file_member(b"a", b"1");
+    let at = a.len() as u64;
+    let mut bad_sum = hdr(b"b", b'0', 0);
+    bad_sum[0] = b'c';
+    let mut signed = hdr(b"b\xe9", b'0', 0);
+    let cases: Vec<(&str, Vec<u8>, fn(&ScanError) -> bool)> = vec![
+        ("bad checksum", [bad_sum, end()].concat(), |e| matches!(e, ScanError::BadChecksum { .. })),
+        ("non-octal size", [hdr_with(b"b", b'0', 0, 124, b"0000000009x\0"), end()].concat(), |e| {
+            matches!(e, ScanError::BadNumber { field: "size", .. })
+        }),
+        ("bad magic", [hdr_with(b"b", b'0', 0, 257, b"ustaR\0"), end()].concat(), |e| {
+            matches!(e, ScanError::BadMagic { .. })
+        }),
+        ("negative size", [hdr_with(b"b", b'0', 0, 124, &[0xff; 12]), end()].concat(), |e| {
+            matches!(e, ScanError::BadNumber { field: "size", .. })
+        }),
+        ("size above u64", [hdr_with(b"b", b'0', 0, 124, &[0x80, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), end()].concat(), |e| {
+            matches!(e, ScanError::BadNumber { field: "size", .. })
+        }),
+        ("mtime above i64", [hdr_with(b"b", b'0', 0, 136, &[0x80, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0]), end()].concat(), |e| {
+            matches!(e, ScanError::BadNumber { field: "mtime", .. })
+        }),
+        ("devmajor above u32", [hdr_with(b"b", b'3', 0, 329, &[0x80, 0, 0, 1, 0, 0, 0, 0]), end()].concat(), |e| {
+            matches!(e, ScanError::BadNumber { field: "devmajor", .. })
+        }),
+        ("size past the end of the stream", [hdr(b"b", b'0', 100_000), padded(b"x"), end()].concat(), |e| {
+            matches!(e, ScanError::Truncated { .. })
+        }),
+        ("a header cut in the middle", hdr(b"b", b'0', 0)[..300].to_vec(), |e| matches!(e, ScanError::Truncated { .. })),
+        ("pax records cut", hdr(b"././@PaxHeader", b'x', 2000)[..].to_vec(), |e| {
+            matches!(e, ScanError::Truncated { .. })
+        }),
+        ("no end blocks", Vec::new(), |e| matches!(e, ScanError::MissingEnd { .. })),
+        ("one zero block, then the end of the stream", vec![0; 512], |e| matches!(e, ScanError::MissingEnd { .. })),
+        ("one zero block, then a member", [vec![0; 512], file_member(b"b", b"2"), end()].concat(), |e| {
+            matches!(e, ScanError::LoneZeroBlock { .. })
+        }),
+    ];
+    for (name, rest, kind) in cases {
+        let tar = [a.clone(), rest].concat();
+        let e = scan(&tar).map(|s| format!("{s:?}")).expect_err(name);
+        assert!(kind(&e), "{name}: {e:?}");
+        let want = if name == "one zero block, then the end of the stream" { at + BLOCK } else { at };
+        assert_eq!(e.offset(), Some(want), "{name}: {e}");
+    }
+
+    // A checksum of signed bytes (some old tars) is accepted.
+    signed[148..156].fill(b' ');
+    let sum: i32 = signed.iter().map(|&b| i32::from(b as i8)).sum();
+    signed[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    let s = scan(&[a.clone(), signed, end()].concat()).expect("a signed checksum");
+    assert_eq!(s.members[1].entry.path, b"b\xe9");
+}
+
+#[test]
+fn a_data_reader_that_hits_the_end_gives_an_error_and_the_scan_stops() {
+    let tar = [file_member(b"a", b"1"), hdr(b"b", b'0', 4096), padded(b"short")].concat();
+    let mut s = Scanner::new(&tar[..]);
+    assert!(matches!(s.next_event(), Ok(Some(ScanEvent::Member { .. }))));
+    assert!(matches!(s.next_event(), Ok(Some(ScanEvent::Member { .. }))));
+    let mut data = Vec::new();
+    let err = s.data_reader().read_to_end(&mut data).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert_eq!(data.len(), BLOCK as usize, "the data reader gives the bytes there are");
+    match s.next_event() {
+        Err(ScanError::Truncated { offset }) => assert_eq!(offset, BLOCK * 2),
+        e => panic!("{e:?}"),
+    }
+}
+
+/// A seeded generator (splitmix64): the same seed gives the same cases.
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// One mutation of `base`: flip bytes, cut the stream, or repeat a block.
+fn mutate(base: &[u8], rng: &mut SplitMix) -> Vec<u8> {
+    let mut v = base.to_vec();
+    match rng.below(4) {
+        0 => {
+            let at = rng.below(v.len());
+            v[at] ^= 1 << rng.below(8);
+        }
+        1 => {
+            // A few bytes of one header block: the fields a scanner parses.
+            let block = rng.below(v.len() / BLOCK as usize) * BLOCK as usize;
+            for _ in 0..1 + rng.below(4) {
+                let at = block + rng.below(BLOCK as usize);
+                v[at] = rng.next() as u8;
+            }
+        }
+        2 => v.truncate(rng.below(v.len())),
+        _ => {
+            let blocks = v.len() / BLOCK as usize;
+            let from = rng.below(blocks) * BLOCK as usize;
+            let to = rng.below(blocks + 1) * BLOCK as usize;
+            let copy = v[from..from + BLOCK as usize].to_vec();
+            v.splice(to..to, copy);
+        }
+    }
+    v
+}
+
+/// Scans `bytes` to the end or to an error, reads the data of every other
+/// member, and checks the RAM bound and the number of events.
+fn scan_any(bytes: &[u8], read_data: bool) -> (usize, Result<(), ScanError>) {
+    let mut s = Scanner::new(bytes);
+    let mut events = 0;
+    let out = loop {
+        match s.next_event() {
+            Ok(Some(ScanEvent::Member { .. })) => {
+                events += 1;
+                if read_data && events % 2 == 0 {
+                    let _ = std::io::copy(&mut s.data_reader(), &mut std::io::sink());
+                }
+            }
+            Ok(Some(ScanEvent::End { .. })) => events += 1,
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+        // Each event takes at least one block, so a scan cannot loop.
+        assert!(events <= bytes.len() / BLOCK as usize + 1, "more events than blocks");
+    };
+    assert!(s.peak_held() <= MAX_META + 2 * BLOCK as usize, "peak held {}", s.peak_held());
+    (events, out)
+}
+
+#[test]
+fn mutations_never_panic() {
+    let seed = std::env::var("TAR_SCAN_SEED")
+        .ok()
+        .map(|s| s.parse::<u64>().expect("TAR_SCAN_SEED is a u64"))
+        .unwrap_or(0x4912_5ca7);
+    eprintln!("mutations_never_panic: TAR_SCAN_SEED={seed}");
+    let mut inputs: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in ["tree.tar", "links.tar", "long.tar", "numbers.tar", "rawname.tar", "rawlong.tar", "size8g.hdr"] {
+        inputs.push((format!("tar-v1/{name}"), fixture("tar-v1", name)));
+    }
+    for name in [
+        "gnu-long.tar",
+        "pax-global.tar",
+        "base256.tar",
+        "trailer.tar",
+        "ustar-prefix.tar",
+        "sparse.tar",
+        "multivolume.tar",
+    ] {
+        inputs.push((format!("tar-import/{name}"), import(name)));
+    }
+    let mut rng = SplitMix(seed);
+    let (mut ok, mut failed) = (0u32, 0u32);
+    for (name, base) in &inputs {
+        for case in 0..2000 {
+            let input = mutate(base, &mut rng);
+            let read_data = case % 2 == 0;
+            let r = std::panic::catch_unwind(|| scan_any(&input, read_data));
+            match r {
+                Ok((_, Ok(()))) => ok += 1,
+                Ok((_, Err(e))) => {
+                    assert!(e.offset().is_some(), "{name} case {case}: an error with no offset: {e}");
+                    assert!(e.offset().unwrap() <= input.len() as u64, "{name} case {case}: {e}");
+                    failed += 1;
+                }
+                Err(_) => panic!("{name} case {case} panicked; replay with TAR_SCAN_SEED={seed}"),
+            }
+        }
+    }
+    eprintln!("mutations_never_panic: {ok} scans to the end, {failed} errors");
+    assert!(ok > 0 && failed > 0, "the mutations give both outcomes");
 }
