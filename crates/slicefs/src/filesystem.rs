@@ -1249,6 +1249,11 @@ struct HandleTable {
     dir_views: HashMap<u64, Arc<View>>,
 }
 
+/// The visit of one directory entry by a readdir scan: the child ino, its
+/// file type, the name bytes (D-4: UTF-8 or not) and the offset of the
+/// next entry. `Break` stops the scan (a full reply buffer).
+pub type DirVisit<'a> = dyn FnMut(u64, FileType, &[u8], u64) -> ControlFlow<()> + 'a;
+
 /// The resume cursor of an open directory handle: the offset and the name
 /// of each entry of its last readdir reply (bounded by the reply size). The
 /// kernel asks for the next reply at the offset of the last entry it used,
@@ -5396,7 +5401,7 @@ impl SliceFsFilesystem {
         &self,
         ino: u64,
         offset: u64,
-        f: &mut dyn FnMut(u64, FileType, &[u8], u64) -> ControlFlow<()>,
+        f: &mut DirVisit<'_>,
     ) -> Result<(), i32> {
         if let Some(v) = self.served() {
             return v.fs().readdir_entries(ino, offset, f);
@@ -5414,7 +5419,7 @@ impl SliceFsFilesystem {
         after: Option<&[u8]>,
         first: u64,
         skip: u64,
-        f: &mut dyn FnMut(u64, FileType, &[u8], u64) -> ControlFlow<()>,
+        f: &mut DirVisit<'_>,
     ) -> Result<(), i32> {
         let mut index = first;
         self.meta
@@ -5445,7 +5450,7 @@ impl SliceFsFilesystem {
         ino: u64,
         fh: u64,
         offset: u64,
-        f: &mut dyn FnMut(u64, FileType, &[u8], u64) -> ControlFlow<()>,
+        f: &mut DirVisit<'_>,
     ) -> Result<(), i32> {
         // The directory handle keeps the view that it was opened on, so the
         // pages of one listing come from one commit.

@@ -49,29 +49,53 @@ pub struct ContentStats {
     pub dist: RefcountDist,
 }
 
+/// The most directory entries that [`content_stats`] holds at a time: it
+/// reads a directory in batches of this many, each batch resumed after the
+/// name bytes of the last entry of the batch before.
+const DIR_BATCH: usize = 1024;
+
 /// Walk the live tree from the root and group regular files by content
 /// (manifest). Each inode is visited once, so hard links are not double-counted.
+/// A directory is read in batches of [`DIR_BATCH`] entries on the name
+/// bytes (D-4: a name need not be UTF-8), never as a whole.
 pub fn content_stats(meta: &DictMetadataStore) -> Result<ContentStats, MetaError> {
     use std::collections::{HashMap, HashSet};
     let mut seen: HashSet<u64> = HashSet::new();
     let mut by_content: HashMap<Vec<slicefs_traits::key::ObjectKey>, (u64, usize)> = HashMap::new();
     let mut stack = vec![1u64];
     seen.insert(1);
+    let mut batch: Vec<(Vec<u8>, u64)> = Vec::with_capacity(DIR_BATCH);
     while let Some(dir) = stack.pop() {
-        for entry in meta.list_directory(dir)? {
-            if entry.name == "." || entry.name == ".." || !seen.insert(entry.ino) {
-                continue;
-            }
-            let inode = meta.get_inode(entry.ino)?;
-            match inode.mode & S_IFMT {
-                S_IFDIR => stack.push(entry.ino),
-                S_IFREG if inode.size > 0 => {
-                    let manifest = meta.get_manifest(entry.ino).unwrap_or_default();
-                    let slot = by_content.entry(manifest).or_insert((inode.size, 0));
-                    slot.1 += 1;
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            batch.clear();
+            meta.for_each_dir_entry_after_name(dir, after.as_deref(), &mut |name, ino, _| {
+                batch.push((name.to_vec(), ino));
+                if batch.len() == DIR_BATCH {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
                 }
-                _ => {}
+            })?;
+            for (name, ino) in &batch {
+                if name == b"." || name == b".." || !seen.insert(*ino) {
+                    continue;
+                }
+                let inode = meta.get_inode(*ino)?;
+                match inode.mode & S_IFMT {
+                    S_IFDIR => stack.push(*ino),
+                    S_IFREG if inode.size > 0 => {
+                        let manifest = meta.get_manifest(*ino).unwrap_or_default();
+                        let slot = by_content.entry(manifest).or_insert((inode.size, 0));
+                        slot.1 += 1;
+                    }
+                    _ => {}
+                }
             }
+            if batch.len() < DIR_BATCH {
+                break;
+            }
+            after = batch.pop().map(|(name, _)| name);
         }
     }
     let mut cs = ContentStats::default();

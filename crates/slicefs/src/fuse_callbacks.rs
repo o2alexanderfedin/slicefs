@@ -32,7 +32,7 @@ use crate::handlers::{
     handle_getxattr, handle_link, handle_listxattr, handle_lookup, handle_mkdir,
     handle_mknod, handle_open, handle_read_fh, handle_readlink,
     handle_release, handle_removexattr, handle_rename, handle_rmdir, handle_setattr,
-    handle_setxattr_flags, handle_statfs, handle_symlink, handle_unlink, handle_write_admitted,
+    handle_setxattr_flags, handle_statfs, handle_symlink, handle_unlink, handle_write_admitted, write_name,
     flush_once, fsync_wal, AttrResult, CreateResult, DataResult, EmptyResult, EntryResult, Fails,
     LockResult, OpenResult, StatfsResult, WriteResult, XattrResult,
 };
@@ -851,9 +851,9 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] create: ENTRY parent={}, name={:?}, mode={:#o}, umask={:#o}, flags={:#x}, uid={}, gid={}", ts(), parent, name, mode, umask, flags, uid, gid);
-            let name_str = match name.to_str() {
-                Some(s) => s,
-                None => {
+            let name_str = match write_name(&name) {
+                Ok(s) => s,
+                Err(_) => {
                     fuse_trace!("[{}][FUSE] create: EXIT parent={}, name={:?} -> EINVAL (invalid name)", ts(), parent, name);
                     return reply.error(Errno::EINVAL);
                 }
@@ -887,9 +887,9 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] mkdir: ENTRY parent={}, name={:?}, mode={:#o}, umask={:#o}, uid={}, gid={}", ts(), parent, name, mode, umask, uid, gid);
-            let name_str = match name.to_str() {
-                Some(s) => s,
-                None => {
+            let name_str = match write_name(&name) {
+                Ok(s) => s,
+                Err(_) => {
                     fuse_trace!("[{}][FUSE] mkdir: EXIT parent={}, name={:?} -> EINVAL", ts(), parent, name);
                     return reply.error(Errno::EINVAL);
                 }
@@ -924,9 +924,9 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] mknod: ENTRY parent={}, name={:?}, mode={:#o}, umask={:#o}, rdev={}, uid={}, gid={}", ts(), parent, name, mode, umask, rdev, uid, gid);
-            let name_str = match name.to_str() {
-                Some(s) => s,
-                None => return reply.error(Errno::EINVAL),
+            let name_str = match write_name(&name) {
+                Ok(s) => s,
+                Err(_) => return reply.error(Errno::EINVAL),
             };
             match serve(&fs, || handle_mknod(&fs, parent, name_str, mode, umask, rdev, uid, gid)) {
                 EntryResult::Ok(ino, attr) => {
@@ -957,16 +957,16 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] symlink: ENTRY parent={}, link_name={:?}, target={:?}, uid={}, gid={}", ts(), parent, link_name, target, uid, gid);
-            let name_str = match link_name.to_str() {
-                Some(s) => s,
-                None => {
+            let name_str = match write_name(&link_name) {
+                Ok(s) => s,
+                Err(_) => {
                     fuse_trace!("[{}][FUSE] symlink: EXIT parent={} -> EINVAL (invalid link_name)", ts(), parent);
                     return reply.error(Errno::EINVAL);
                 }
             };
-            let target_str = match target.to_str() {
-                Some(s) => s,
-                None => {
+            let target_str = match write_name(target.as_os_str()) {
+                Ok(s) => s,
+                Err(_) => {
                     fuse_trace!("[{}][FUSE] symlink: EXIT parent={} -> EINVAL (invalid target)", ts(), parent);
                     return reply.error(Errno::EINVAL);
                 }
@@ -1015,9 +1015,9 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] link: ENTRY ino={}, newparent={}, newname={:?}", ts(), ino, newparent, newname);
-            let name_str = match newname.to_str() {
-                Some(s) => s,
-                None => {
+            let name_str = match write_name(&newname) {
+                Ok(s) => s,
+                Err(_) => {
                     fuse_trace!("[{}][FUSE] link: EXIT ino={} -> EINVAL (invalid name)", ts(), ino);
                     return reply.error(Errno::EINVAL);
                 }
@@ -1041,9 +1041,9 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] unlink: ENTRY parent={}, name={:?}", ts(), parent, name);
-            let name_str = match name.to_str() {
-                Some(s) => s,
-                None => {
+            let name_str = match write_name(&name) {
+                Ok(s) => s,
+                Err(_) => {
                     fuse_trace!("[{}][FUSE] unlink: EXIT parent={}, name={:?} -> EINVAL", ts(), parent, name);
                     return reply.error(Errno::EINVAL);
                 }
@@ -1067,9 +1067,9 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] rmdir: ENTRY parent={}, name={:?}", ts(), parent, name);
-            let name_str = match name.to_str() {
-                Some(s) => s,
-                None => {
+            let name_str = match write_name(&name) {
+                Ok(s) => s,
+                Err(_) => {
                     fuse_trace!("[{}][FUSE] rmdir: EXIT parent={}, name={:?} -> EINVAL", ts(), parent, name);
                     return reply.error(Errno::EINVAL);
                 }
@@ -1107,16 +1107,16 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] rename: ENTRY parent={}, name={:?}, newparent={}, newname={:?}, flags={:#x}", ts(), parent, name, newparent, newname, flags);
-            let name_str = match name.to_str() {
-                Some(s) => s,
-                None => {
+            let name_str = match write_name(&name) {
+                Ok(s) => s,
+                Err(_) => {
                     fuse_trace!("[{}][FUSE] rename: EXIT -> EINVAL (invalid name)", ts());
                     return reply.error(Errno::EINVAL);
                 }
             };
-            let newname_str = match newname.to_str() {
-                Some(s) => s,
-                None => {
+            let newname_str = match write_name(&newname) {
+                Ok(s) => s,
+                Err(_) => {
                     fuse_trace!("[{}][FUSE] rename: EXIT -> EINVAL (invalid newname)", ts());
                     return reply.error(Errno::EINVAL);
                 }
