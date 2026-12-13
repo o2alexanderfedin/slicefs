@@ -112,7 +112,7 @@ The suite step is "In-process crash suite (VT-04)" of the jobs "Linux (tests, FU
 
 **Restart rule.** D-11 (CONTEXT) says: a red test in the window is a flake; fix it the same day or open an issue; "the count starts again". Plan rule 3 says "the count starts again after the fix". This SUMMARY counts from the next run after the red run (D-11: an issue alone is enough, so the restart cannot depend on a fix merge). Under the stricter reading (only runs whose head contains the fix `225af819`), the count is 7 (49105301962 to 49120811977), not 10. Owner to accept or reject this reading.
 
-Other flakes seen in the same period, none in a `develop` push run (all filed and fixed the same day, owner rule "flake seen once: fix now"):
+Flakes seen in the same period; only #578 was in a `develop` push run, before the window (all filed and fixed the same day, owner rule "flake seen once: fix now"):
 
 | Flake | Where seen | Fix |
 |-------|-----------|-----|
