@@ -392,6 +392,15 @@ fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps
     let made = fill(seed, &io, &cs, &note).and_then(|(commit, stats)| Ok((publish_root(&refs, &cs, &engine_name, commit, &note)?, stats)));
     let (existing, stats) = finish(&cs, renew, &target, made)?;
     match existing {
+        // A tag never changes: a tag of the same tree with no view cannot
+        // get the view that `--tar-view` asks for.
+        Some(info) if seed.opts.tar_view && !tag_has_view(seed.app, seed.store, &info)? => {
+            return Err(format!(
+                "the tag {} exists with the same tree but has no tar view; use another name",
+                crate::roots::printable(&engine_name)
+            )
+            .into());
+        }
         Some(info) => {
             eprintln!("{}", crate::roots::existed_note(&info));
             println!("{}", tag_line(&info.id, info.props.name.as_deref()));
@@ -399,6 +408,15 @@ fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps
         None => println!("{}", tag_line(&props.id, props.name.as_deref())),
     }
     Ok(stats)
+}
+
+/// True when the commit of the tag `info` links a tar view. A short read of
+/// the tag (no hold): it reads the commit object only.
+fn tag_has_view(app: &(impl StoreOpener + Hashers), store: &Path, info: &metadata::names::RefInfo) -> SeedResult<bool> {
+    let (io, engine) = crate::open::store_io_read_tag(app, store, &info.engine_name, false)?;
+    let head = metadata::commit::read_head(io.store(), &engine)?;
+    let bytes = metadata::store_io::get_object(io.store(), &head.commit)?;
+    Ok(metadata::commit::Commit::decode(&bytes)?.view.is_some())
 }
 
 /// The tag `engine_name` of the commit object `commit` (note `note`) from the
