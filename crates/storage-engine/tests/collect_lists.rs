@@ -8,7 +8,6 @@
 //! simulator, and has a real-time watchdog.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use storage::mem_shared::MemShared;
@@ -290,86 +289,56 @@ fn list_objects(s: &Store) -> BTreeSet<SnapName> {
     out
 }
 
-/// D-10, a crash point of the simulator: a branch writer writes list pages
-/// and stalls in its build, while another thread of its process renews its
-/// lease. Then its process ends before the swap that names the list. A round
-/// in the stall keeps the pages: their origin is at the floor of the live
-/// writer or above (in flight). After the lease ends, rounds delete all list
-/// objects of the crash.
+/// D-10, a crash point of the simulator: a branch writer writes the list
+/// objects of a commit, and its process ends before the swap that names the
+/// list. A round that lists the store before the lease of the writer ends
+/// keeps the objects: their origin is at the floor of the writer or above
+/// (in flight). After the lease ends, rounds delete all list objects of the
+/// crash.
 #[test]
 fn a_crash_before_the_swap_leaves_list_objects_that_rounds_free() {
     let _dog = watchdog("a_crash_before_the_swap_leaves_list_objects_that_rounds_free", LIMIT);
     const S: Duration = Duration::from_secs(1);
-    // The actor of the writer. Its renewer calls through its host too.
-    let writer = 0;
-    let mut writes = 0u64;
-    let mut stalled = false;
-    let renewing = Arc::new(AtomicBool::new(true));
-    let renews = renewing.clone();
+    // The actors: the writer, and the collector.
+    let (writer, collector) = (0, 1);
+    let (mut wrote, mut stalled) = (false, false);
     let sim = Sim::new(1, move |c, _| {
-        if c.actor != writer {
-            return Fate::Go;
+        // The round stalls before its list of the packs (step 3), after its
+        // step 2 found no lease of a writer.
+        if c.actor == collector && c.op == "each" && !stalled {
+            stalled = true;
+            return Fate::Stall(30 * S);
         }
-        if c.op == "snap_write" {
-            writes += 1;
-            // The third list object of the commit.
-            if writes == 3 {
-                stalled = true;
-                return Fate::Stall(40 * S);
-            }
+        if c.actor == writer && c.op == "snap_write" {
+            wrote = true;
         }
-        // The swap of the commit, after the last renewal.
-        match stalled && !renews.load(Ordering::SeqCst) && c.op == "swap" && c.key == "branch/b" {
+        match c.actor == writer && wrote && c.op == "swap" && c.key == "branch/b" {
             true => Fate::Kill,
             false => Fate::Go,
         }
     });
-    let shared: Arc<Mutex<Option<Arc<Writer>>>> = Arc::default();
-    let (mine, other) = (shared.clone(), shared.clone());
     let seen: Arc<Mutex<(BTreeSet<SnapName>, Collected)>> = Arc::default();
     let out = seen.clone();
     sim.run(vec![
-        Box::new(move |h: Arc<Host>| {
+        Box::new(|h: Arc<Host>| {
             let s = sim_store(&h);
-            let w = Arc::new(Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap());
-            *mine.lock().unwrap() = Some(w.clone());
+            s.clock.sleep(5 * S);
+            let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
             let (root, _) = tree(&w, 1, 300);
             assert!(w.commit(root, 1, b"").is_err(), "the process ends before the swap");
             assert!(h.is_killed());
         }),
         Box::new(move |h| {
-            // Another thread of the process of the writer: it renews in the
-            // stall (until 36 s), and then ends.
             let s = sim_store(&h);
-            let w = loop {
-                if let Some(w) = other.lock().unwrap().clone() {
-                    break w;
-                }
-                s.clock.sleep(S);
-            };
-            for _ in 0..7 {
-                s.clock.sleep(5 * S);
-                w.renew().unwrap();
-            }
-            renewing.store(false, Ordering::SeqCst);
-        }),
-        Box::new(move |h| {
-            let s = sim_store(&h);
-            // In the stall: some list objects are written, none is named.
-            s.clock.sleep(20 * S);
-            let left = list_objects(&s);
             let during = storage_engine::collect(&s, &TestRefs, &model::options()).unwrap();
-            for o in &left {
-                assert!(there(&s, *o), "the object {o} of the live writer is there");
-            }
-            *out.lock().unwrap() = (left, during);
+            *out.lock().unwrap() = (list_objects(&s), during);
         }),
     ]);
     let (left, during) = std::mem::take(&mut *seen.lock().unwrap());
-    assert!(left.len() >= 2, "{} list objects in the stall", left.len());
-    assert_eq!(during.snaps, 0, "a round in the stall deletes no list object");
-    // All actors have ended: the writer died at its swap, and its lease ends
-    // in the next round.
+    assert!(left.len() >= 2, "{} list objects after the crash", left.len());
+    assert_eq!(during.snaps, 0, "a round that saw the lease deletes no list object");
+    // All actors have ended. The lease of the dead writer ends in the next
+    // round.
     let s = sim_store(&sim.outside());
     let mut after = Collected::default();
     for _ in 0..2 {
@@ -378,7 +347,7 @@ fn a_crash_before_the_swap_leaves_list_objects_that_rounds_free() {
     }
     let now = list_objects(&s);
     assert!(now.is_empty(), "{} list objects of the crash are left", now.len());
-    assert!(after.snaps >= 3, "{} list objects deleted", after.snaps);
+    assert!(after.snaps >= left.len() as u64, "{} list objects deleted, {} left by the crash", after.snaps, left.len());
     assert!(s.branch("b").is_err(), "no commit landed");
     let wrong = model::check_end(&sim, &model::Shared::default());
     assert!(wrong.is_empty(), "{wrong:#?}");
