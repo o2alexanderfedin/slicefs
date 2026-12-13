@@ -3,7 +3,9 @@
 //! ## Unmount sequence
 //!
 //! 1. **Soft unmount** — `fusermount3 -u`, `fusermount -u`, `umount`
-//! 2. **Kill processes** — `lsof +D <mountpoint>` + SIGTERM; also end the FUSE-T
+//! 2. **Kill processes** — only when the mount table has the mount point (a
+//!    path that is not mounted is an error, and no process is stopped):
+//!    `lsof +D <mountpoint>` + SIGTERM; also end the FUSE-T
 //!    server of this mount point (never the servers of other mounts)
 //! 3. **Force unmount** — `diskutil unmount force` (macOS) or `umount -f` / lazy unmount (Linux)
 //! 4. **Wait for the daemon** — until the SliceFS daemon of the mount has
@@ -48,6 +50,12 @@ pub fn run_unmount(
         return wait_daemon(places, mountpoint, store_path, &daemons);
     }
 
+    // A path that is not mounted: no process is stopped (the step below
+    // stops each process with a file open under the path).
+    if in_mount_table(mountpoint) == Some(false) {
+        return Err(not_mounted_text(mountpoint).into());
+    }
+
     // Step 2 — Kill processes holding the mount.
     eprintln!("Soft unmount failed -- killing processes...");
     kill_processes_at_mountpoint(mountpoint);
@@ -60,12 +68,82 @@ pub fn run_unmount(
     }
 
     // All strategies failed.
-    Err(format!(
-        "Failed to unmount {}. Try: sudo diskutil unmount force {}",
-        mountpoint.display(),
-        mountpoint.display()
-    )
-    .into())
+    Err(failed_text(mountpoint).into())
+}
+
+/// The error when no strategy unmounted `mountpoint`, with the command of
+/// this platform to try by hand.
+pub(crate) fn failed_text(mountpoint: &Path) -> String {
+    let mp = mountpoint.display();
+    if cfg!(target_os = "macos") {
+        format!("Failed to unmount {mp}. Try: sudo diskutil unmount force {mp}")
+    } else {
+        format!("Failed to unmount {mp}. Try: sudo umount -l {mp}")
+    }
+}
+
+/// The error for a path that the mount table does not have.
+pub(crate) fn not_mounted_text(mountpoint: &Path) -> String {
+    format!("{} is not mounted; no process was stopped.", mountpoint.display())
+}
+
+// ── Mount table ───────────────────────────────────────────────────────────────
+
+/// The paths that the mount table can name for `mountpoint`: as given, and
+/// with its parent resolved (/tmp -> /private/tmp). Only the parent is
+/// resolved, so a mount that does not answer is never accessed.
+fn table_points(mountpoint: &Path) -> Vec<std::path::PathBuf> {
+    let mut points = vec![mountpoint.to_path_buf()];
+    if let (Some(parent), Some(name)) = (mountpoint.parent(), mountpoint.file_name())
+        && let Ok(parent) = std::fs::canonicalize(if parent.as_os_str().is_empty() { Path::new(".") } else { parent })
+    {
+        points.push(parent.join(name));
+    }
+    points
+}
+
+/// Whether the kernel mount table has a mount at `mountpoint`. The mount
+/// itself is not accessed. `None` when the table does not read.
+pub(crate) fn in_mount_table(mountpoint: &Path) -> Option<bool> {
+    let points = table_points(mountpoint);
+    #[cfg(target_os = "macos")]
+    {
+        Some(points.iter().any(|p| crate::fuset_watch::is_mounted(p)))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let table = std::fs::read("/proc/self/mountinfo").ok()?;
+        let mounted = mount_points_of(&table);
+        Some(points.iter().any(|p| mounted.iter().any(|m| m.as_slice() == p.as_os_str().as_encoded_bytes())))
+    }
+}
+
+/// The mount points of a `/proc/self/mountinfo` text: field 5 of each line,
+/// with the octal escapes of the kernel (`\040` for a space) decoded.
+#[cfg_attr(target_os = "macos", allow(dead_code, reason = "macOS reads its mount table with getfsstat; only the tests use this there"))]
+pub(crate) fn mount_points_of(table: &[u8]) -> Vec<Vec<u8>> {
+    table
+        .split(|&b| b == b'\n')
+        .filter_map(|line| line.split(|&b| b == b' ').nth(4))
+        .map(|field| {
+            let mut out = Vec::with_capacity(field.len());
+            let mut i = 0;
+            while i < field.len() {
+                let octal = field.get(i + 1..i + 4).filter(|d| field[i] == b'\\' && d.iter().all(|c| (b'0'..=b'7').contains(c)));
+                match octal {
+                    Some(d) => {
+                        out.push(d.iter().fold(0u8, |n, c| n.wrapping_mul(8).wrapping_add(c - b'0')));
+                        i += 4;
+                    }
+                    None => {
+                        out.push(field[i]);
+                        i += 1;
+                    }
+                }
+            }
+            out
+        })
+        .collect()
 }
 
 // ── Soft unmount ──────────────────────────────────────────────────────────────
@@ -404,6 +482,38 @@ mod tests {
     /// The services of a test: the defaults.
     fn app() -> crate::App {
         crate::App::new(crate::Config::default()).unwrap()
+    }
+
+    // #446: a path that is not mounted is an error, and the step that stops
+    // the processes with open files does not run.
+    #[test]
+    fn a_path_that_is_not_mounted_is_refused() {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(in_mount_table(dir.path()), Some(false));
+        assert_eq!(in_mount_table(Path::new("/")), Some(true), "the root is mounted");
+        let err = run_unmount(&app(), dir.path(), None).unwrap_err().to_string();
+        assert_eq!(err, not_mounted_text(dir.path()));
+        assert!(err.contains("is not mounted; no process was stopped"), "{err}");
+    }
+
+    // #446: the hint names a command of this platform.
+    #[test]
+    fn the_failure_hint_names_a_command_of_this_platform() {
+        let text = failed_text(Path::new("/mnt/x"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(text, "Failed to unmount /mnt/x. Try: sudo diskutil unmount force /mnt/x");
+        } else {
+            assert_eq!(text, "Failed to unmount /mnt/x. Try: sudo umount -l /mnt/x");
+            assert!(!text.contains("diskutil"), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_mount_points_of_mountinfo_are_decoded() {
+        let table = b"22 1 0:21 / / rw - ext4 /dev/sda1 rw\n\
+            36 22 0:30 / /mnt/a\\040b rw,nosuid - fuse.slicefs slicefs rw\n\
+            37 22 0:31 / /mnt/c\\134d rw - fuse x rw\n";
+        assert_eq!(mount_points_of(table), vec![b"/".to_vec(), b"/mnt/a b".to_vec(), b"/mnt/c\\d".to_vec()]);
     }
 
     #[test]
