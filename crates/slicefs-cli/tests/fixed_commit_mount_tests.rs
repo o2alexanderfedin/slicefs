@@ -447,6 +447,7 @@ fn an_ro_compat_store_refuses_a_fixed_mount() {
     let new: Vec<&String> = after.keys().filter(|k| !before.contains_key(*k)).collect();
     assert_eq!(new.len(), 1, "one new record: {new:?}");
     assert!(new[0].starts_with("lease/"), "the hold lease: {new:?}");
+    assert_eq!(listing(&started.fs), vec!["a.txt".to_string(), "big.bin".to_string()]);
     assert_eq!(read_all(&started.fs, "a.txt").as_deref(), Some(&b"hello"[..]));
     started.stop();
     assert!(!header::store_lock_held(&app, &store), "the stop frees the store lock");
