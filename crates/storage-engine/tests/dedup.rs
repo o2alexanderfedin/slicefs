@@ -250,9 +250,10 @@ fn census(p: &dyn SharedPacks) -> HashMap<ObjectId, usize> {
 
 /// D-11, T-48-22: a map whose budget fits about 500 entries of 2,000 small
 /// objects holds at most its budget and counts the dropped entries. A lean
-/// writer that puts all 2,000 again stores a duplicate exactly for each
-/// dropped entry (each small pack has one object, so the table of a hit pack
-/// adds no other object), and every object reads back right.
+/// writer that puts all 2,000 again finds each dropped entry in the base
+/// snapshot (D-9 of Phase 49), so it stores no duplicate (each small pack
+/// has one object, so the table of a hit pack adds no other object), and
+/// every object reads back right.
 #[test]
 fn the_map_stays_in_its_budget() {
     let _dog = watchdog("the_map_stays_in_its_budget", LIMIT);
@@ -281,16 +282,15 @@ fn the_map_stays_in_its_budget() {
 
     let lean = Writer::open_lean(&s, &[name]).unwrap();
     let root = put_tree(&lean, &objects);
+    let found = lean.base_lookup().unwrap().found();
     lean.publish("again", root, 1, b"").unwrap();
     lean.close().unwrap();
     let copies = census(&*m);
-    let mut duplicates = 0;
     for id in &ids {
-        let want = if map.find(id).is_some() { 1 } else { 2 };
-        assert_eq!(copies[id], want, "a map entry stores no copy, a dropped one stores one");
-        duplicates += copies[id] - 1;
+        assert_eq!(copies[id], 1, "a map entry and a dropped one store no copy");
     }
-    assert_eq!(duplicates as u64, map.dropped(), "duplicates only for dropped entries");
+    // The root node is not small: only the base has it.
+    assert_eq!(found, map.dropped() + 1, "the base lookup found the dropped entries and the root node");
     let r = Reader::open_tag(&s, "again", false).unwrap();
     for (id, o) in ids.iter().zip(&objects) {
         assert_eq!(&r.get(id).unwrap(), o, "every object reads back right");
