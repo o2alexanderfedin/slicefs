@@ -35,7 +35,7 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
 /// gives the default options.
 pub fn options(command: Cmd, host: &HostConfig, json: bool) -> MountOptions {
     let Some(dirty) = command.dirty_config() else { return MountOptions::default() };
-    let Cmd::Mount { mountpoint, store, noatime, cache_size, allow_other, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, meta_cache_size, workers, root, commit, temp, force_takeover, read_only, follow_interval, #[cfg(debug_assertions)] test_panic_create, .. } = command else {
+    let Cmd::Mount { mountpoint, store, noatime, cache_size, allow_other, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, meta_cache_size, workers, root, commit, temp, force_takeover, read_only, follow_interval, tar, #[cfg(debug_assertions)] test_panic_create, .. } = command else {
         return MountOptions::default();
     };
     let start = StartArgs {
@@ -57,6 +57,7 @@ pub fn options(command: Cmd, host: &HostConfig, json: bool) -> MountOptions {
         force_takeover,
         read_only,
         follow_interval_secs: follow_interval,
+        tar,
         lease: LeaseSetup::default(),
         #[cfg(debug_assertions)]
         test_panic_create,
@@ -73,7 +74,7 @@ pub fn options(command: Cmd, host: &HostConfig, json: bool) -> MountOptions {
 /// other than `mount` does not change.
 pub fn with_config(command: Cmd, c: &MountConfig) -> Cmd {
     match command {
-        Cmd::Mount { mountpoint, store, noatime, cache_size, allow_other, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, dirty_budget, dirty_limit, dirty_idle, dirty_expire, meta_cache_size, workers, root, commit, temp, force_takeover, read_only, follow_interval, #[cfg(debug_assertions)] test_panic_create } => Cmd::Mount {
+        Cmd::Mount { mountpoint, store, noatime, cache_size, allow_other, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, dirty_budget, dirty_limit, dirty_idle, dirty_expire, meta_cache_size, workers, root, commit, temp, force_takeover, read_only, follow_interval, tar, #[cfg(debug_assertions)] test_panic_create } => Cmd::Mount {
             mountpoint,
             store,
             noatime: c.noatime.unwrap_or(noatime),
@@ -99,6 +100,7 @@ pub fn with_config(command: Cmd, c: &MountConfig) -> Cmd {
             force_takeover,
             read_only,
             follow_interval: if read_only { c.follow_interval.or(follow_interval) } else { None },
+            tar,
             #[cfg(debug_assertions)]
             test_panic_create,
         },

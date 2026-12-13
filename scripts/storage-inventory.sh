@@ -138,6 +138,7 @@ crates/storage-engine/src/build[.]rs@*@*@not-storage@import from and export to a
 crates/slicefs-cli/src/config_file[.]rs@*@*@not-storage@the config file of the user
 crates/slicefs-cli/src/cmd/offline[.]rs@run@File::open[(]&input[)]|BufReader::with_capacity[(]IMPORT_READ_BUF@not-storage@the input tar file of import (a user file)
 crates/slicefs/src/roots[.]rs@tar|write|-@File::create[(]self[.]path[)]|remove_file[(]path[)]|file: Option<std::fs::File>@not-storage@the output file of root tar (a user file)
+crates/slicefs/src/tar/mount[.]rs@read@self[.]read_at[(]@not-storage@the FUSE read of the .tar file of a --tar mount: TarViewFs::read_at reads the view through the chunk store, no std::fs call
 crates/storage-cli/src/main[.]rs@*@*@not-storage@the user files of the storage CLI
 crates/slicefs/src/content[.]rs@*@/dev/urandom@not-storage@a read of /dev/urandom
 crates/storage-s3/src/lib[.]rs@*@/dev/urandom@not-storage@a read of /dev/urandom
