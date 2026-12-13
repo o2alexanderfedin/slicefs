@@ -278,6 +278,10 @@ fn root_tar_writes_the_stored_view() {
     let out = slicefs(&[OsStr::new("root"), OsStr::new("tar"), store.as_os_str(), OsStr::new("nosuch"), OsStr::new("-o"), bad.as_os_str()]);
     assert!(!out.status.success(), "a ref that is not there fails");
     assert!(!bad.exists(), "a failed root tar leaves no output file");
+    // A file that is there stays as it was when the ref does not resolve.
+    let out = slicefs(&[OsStr::new("root"), OsStr::new("tar"), store.as_os_str(), OsStr::new("nosuch"), OsStr::new("-o"), file.as_os_str()]);
+    assert!(!out.status.success(), "a ref that is not there fails");
+    assert!(std::fs::read(&file).unwrap() == stored, "a failed root tar does not touch a file that is there");
 }
 
 /// `root tar` of a commit with no view writes the canonical stream of its
@@ -304,6 +308,39 @@ fn root_tar_streams_a_commit_with_no_view() {
             assert!(out == fresh, "{sel} (view {with_view}): root tar ({} bytes) is the canonical stream ({} bytes)", out.len(), fresh.len());
         }
         assert!(root_tar(&store, "t", &[]) == fresh, "the binary writes the same bytes");
+    }
+}
+
+/// D-1 into a store with data: a seed with `--tar-view` of a tree that the
+/// store holds already (as the tag `a`), with `--dedup-from a` (its writer
+/// finds the objects of `a` and does not store them again) and without it.
+/// Each new tag has a view, and `root tar` of it is the canonical stream.
+#[test]
+fn a_view_into_a_store_with_data() {
+    let _dog = common::watchdog("a_view_into_a_store_with_data", LIMIT);
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let store = dir.path().join("store");
+    seed_into(&app, dir.path(), &store, &src, true, Some("a"));
+    let deduped = seed::SeedOptions {
+        tar_view: true,
+        name: Some("b".to_owned()),
+        dedup_from: vec!["a".to_owned()],
+        scratch: Some(dir.path().join("scratch")),
+        ..seed::SeedOptions::default()
+    };
+    seed::run_seed_opts(&app, &store, &src, &deduped).expect("the seed with --dedup-from works");
+    seed_into(&app, dir.path(), &store, &src, true, Some("c"));
+    let (_, _, first) = head_of(&app, &store, Some("a"));
+    for tag in ["a", "b", "c"] {
+        let (io, _, commit) = head_of(&app, &store, Some(tag));
+        let view = commit.view.unwrap_or_else(|| panic!("{tag}: the commit links a view"));
+        assert_eq!(view.root, first.view.unwrap().root, "{tag}: the same tree gives the same view");
+        let mut out = Vec::new();
+        let from = slicefs_cli::roots::write_tar(&app, &store, tag, &mut out).expect("root tar works");
+        assert_eq!(from, slicefs_cli::roots::TarFrom::View);
+        assert!(out == stream_of(io, &commit), "{tag}: root tar is the canonical stream");
     }
 }
 

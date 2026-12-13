@@ -688,12 +688,16 @@ const TAR_OUT_BUF: usize = 64 * 1024;
 pub fn tar(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: &str, out: Option<&Path>) -> Result<(), Box<dyn Error>> {
     match out {
         Some(path) if path != Path::new("-") => {
-            let file = std::fs::File::create(path).map_err(|e| format!("root tar: {}: {e}", path.display()))?;
-            let mut w = OutWriter::new(file);
+            // The file is made at the first byte of the tar: a ref that does
+            // not resolve or open leaves a file of that name as it was.
+            let mut w = OutWriter::new(LazyFile { path, file: None });
             let made = write_tar(app, store, sel, &mut w).and_then(|_| w.finish().map_err(Into::into));
             if let Err(e) = made {
+                let made_file = w.w.get_ref().file.is_some();
                 drop(w);
-                let _ = std::fs::remove_file(path);
+                if made_file {
+                    let _ = std::fs::remove_file(path);
+                }
                 return Err(e);
             }
             Ok(())
@@ -705,6 +709,30 @@ pub fn tar(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: &
                 Err(e) => Err(w.broken_pipe().map_or(e, Into::into)),
             }
         }
+    }
+}
+
+/// The output file of `root tar -o FILE`, made (or truncated) at the first
+/// write.
+struct LazyFile<'a> {
+    path: &'a Path,
+    file: Option<std::fs::File>,
+}
+
+impl Write for LazyFile<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let file = match &mut self.file {
+            Some(f) => f,
+            None => {
+                let f = std::fs::File::create(self.path).map_err(|e| io::Error::new(e.kind(), format!("root tar: {}: {e}", self.path.display())))?;
+                self.file.insert(f)
+            }
+        };
+        file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.as_mut().map_or(Ok(()), Write::flush)
     }
 }
 
