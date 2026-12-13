@@ -105,10 +105,9 @@ fn an_existing_store_refuses_another_salt() {
     seed::run_seed_with_salt(&app, &store, &src, None, None, Some(value(HEX_A))).unwrap();
     let before = format(&store);
 
-    // The same salt again: seed makes a new store only (M20), and the header
-    // is byte for byte the same.
-    let err = seed::run_seed_with_salt(&app, &store, &src, None, None, Some(value(HEX_A))).unwrap_err().to_string();
-    assert_eq!(err, seed::msg_store_has_data(&store));
+    // The same salt again: a seed into a store with data makes a new tag
+    // (OBJ-04), and the header is byte for byte the same.
+    seed::run_seed_with_salt(&app, &store, &src, None, None, Some(value(HEX_A))).expect("the same salt seeds a new root");
     assert_eq!(format(&store), before);
 
     // Another value, and `random`: M18, and no change.
@@ -119,9 +118,8 @@ fn an_existing_store_refuses_another_salt() {
         assert_eq!(format(&store), before, "{text}");
     }
 
-    // No option: M20, and the salt is kept.
-    let err = seed::run_seed_with_salt(&app, &store, &src, None, None, None).unwrap_err().to_string();
-    assert_eq!(err, seed::msg_store_has_data(&store));
+    // No option: a new tag too, and the salt is kept.
+    seed::run_seed_with_salt(&app, &store, &src, None, None, None).expect("no option seeds a new root");
     assert_eq!(format(&store), before);
     assert_eq!(header::salt_hex(&parsed(&store).boundary_salt().unwrap()), HEX_A);
 }

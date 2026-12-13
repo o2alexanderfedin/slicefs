@@ -162,26 +162,32 @@ fn a_commit_after_a_mount_load_carries_the_node_and_moves_the_branch() {
     assert_eq!(c.node, node(&store));
 }
 
+/// A second seed into a store with data makes a new root (OBJ-04): one tag,
+/// no new branch, and the header bytes stay. A seed with another salt or
+/// profile is still refused (M18, M16) and changes nothing.
 #[test]
-fn a_second_seed_is_refused_and_changes_nothing() {
+fn a_second_seed_makes_a_tag_and_keeps_the_header() {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
     seed::run_seed(&app, &store, &src, None).unwrap();
+    let header_before = common::header_text(&store);
+
+    seed::run_seed(&app, &store, &src, None).expect("a seed into a store with data makes a new root");
+    assert_eq!(common::header_text(&store), header_before, "the header bytes do not change");
+    let all = slicefs_cli::open::ref_map(&app, &store).unwrap().list_all().unwrap();
+    assert_eq!(all.iter().filter(|r| r.kind == RefKind::Branch).count(), 1, "no new branch");
+    assert_eq!(all.iter().filter(|r| r.kind == RefKind::Tag).count(), 1, "one new tag");
     let before = tree(&store);
 
-    let err = seed::run_seed(&app, &store, &src, None).unwrap_err().to_string();
-    assert_eq!(err, seed::msg_store_has_data(&store));
-    assert_eq!(tree(&store), before, "the store tree is unchanged");
-
-    // The salt and profile checks come first.
+    // The salt and profile checks stay before any write.
     let err = seed::run_seed_with_salt(&app, &store, &src, None, None, Some(SaltOpt::Random)).unwrap_err().to_string();
     assert_eq!(err, header::msg_salt_differs(&store, false, "random"));
     let other = chunk_store::ChunkProfile::new(16384, 65536, 262144).unwrap();
     let err = seed::run_seed_with(&app, &store, &src, None, Some(other)).unwrap_err().to_string();
     assert_eq!(err, header::msg_profile_differs(&store, chunk_store::ChunkProfile::DEFAULT, other));
-    assert_eq!(tree(&store), before, "still unchanged");
+    assert_eq!(tree(&store), before, "a refused seed changes nothing");
 }
 
 #[test]

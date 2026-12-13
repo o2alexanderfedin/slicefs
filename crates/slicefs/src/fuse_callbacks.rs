@@ -493,11 +493,9 @@ impl Filesystem for MountedFs {
             match serve(&fs, || handle_open(&fs, ino, flags)) {
                 OpenResult::Ok(fh, is_write) => {
                     fuse_trace!("[{}][FUSE] open: EXIT ino={} -> ok, fh={}, writable={}", ts(), ino, fh, is_write);
-                    // A following mount reads with direct I/O: the pages of a
-                    // file belong to its inode, and a handle must not read
-                    // the pages that a newer open of another commit made.
-                    let open_flags = if fs.is_following() { FopenFlags::FOPEN_DIRECT_IO } else { FopenFlags::empty() };
-                    reply.opened(FileHandle(fh), open_flags);
+                    // FOPEN_DIRECT_IO for a following mount, FOPEN_KEEP_CACHE
+                    // for a mount of one fixed commit (`SliceFsFilesystem::open_flags`).
+                    reply.opened(FileHandle(fh), fs.open_flags());
                 }
                 OpenResult::Error(e) => {
                     fuse_trace!("[{}][FUSE] open: EXIT ino={} -> error {}", ts(), ino, e);
@@ -515,7 +513,9 @@ impl Filesystem for MountedFs {
             match serve(&fs, || Ok(fs.alloc_dir_handle())) {
                 Ok(fh) => {
                     fuse_trace!("[{}][FUSE] opendir: EXIT ino={} -> ok, fh={}", ts(), ino, fh);
-                    reply.opened(FileHandle(fh), FopenFlags::empty());
+                    // FOPEN_KEEP_CACHE and FOPEN_CACHE_DIR for a mount of
+                    // one fixed commit (`SliceFsFilesystem::opendir_flags`).
+                    reply.opened(FileHandle(fh), fs.opendir_flags());
                 }
                 Err(errno) => {
                     fuse_trace!("[{}][FUSE] opendir: EXIT ino={} -> error {}", ts(), ino, errno);

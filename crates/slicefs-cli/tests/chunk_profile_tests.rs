@@ -200,10 +200,13 @@ fn seed_refuses_another_profile_and_changes_nothing() {
     let err = seed::run_seed_with(&app, &store, &dir.path().join("src"), None, Some(ChunkProfile::DEFAULT)).unwrap_err().to_string();
     assert_names_both(&err);
     assert_eq!(tree(&store), before, "the store tree does not change");
-    // The same profile: seed makes a new store only (M20), and changes nothing.
-    let err = seed::run_seed_with(&app, &store, &dir.path().join("src"), None, Some(large())).unwrap_err().to_string();
-    assert_eq!(err, seed::msg_store_has_data(&store));
-    assert_eq!(tree(&store), before, "the store tree does not change");
+    // The same profile: a seed into a store with data makes a new tag
+    // (OBJ-04), and the header bytes stay.
+    let header = format(&store);
+    seed::run_seed_with(&app, &store, &dir.path().join("src"), None, Some(large())).expect("the same profile seeds a new root");
+    assert_eq!(format(&store), header, "the header does not change");
+    let tags = slicefs_cli::open::ref_map(&app, &store).unwrap().list(&[metadata::names::RefKind::Tag]).unwrap();
+    assert_eq!(tags.len(), 1, "one new tag");
 }
 
 /// A seed with a bad source (missing, or a file) fails before the header

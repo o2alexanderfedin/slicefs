@@ -351,6 +351,21 @@ pub enum Cmd {
         /// scripts use it to make a store with an unknown feature flag.
         #[arg(long = "format-line", value_name = "LINE", hide = true)]
         format_line: Vec<String>,
+        /// The name of the tag that the seed makes. A seed into a store with
+        /// data always makes a new tag (a new root, with no parent); with this
+        /// option a seed into a new store makes a tag too, not the branch of
+        /// this host. With no name the tag is named by the text of its ID. A
+        /// name that a tag of the same tree has already is a success: the
+        /// seed prints the ID of that tag. Any other taken name is refused,
+        /// and no tag is made.
+        #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
+        name: Option<String>,
+        /// A ref (a tag, or a branch whose head a seed made) whose snapshot
+        /// object the seed reads to find objects of the store again (dedup).
+        /// Repeat it for more refs, newest first. Default: none. A ref with no
+        /// snapshot object is refused before anything is written.
+        #[arg(long = "dedup-from", value_name = "REF", allow_hyphen_values = true)]
+        dedup_from: Vec<String>,
     },
 
     /// Run the ref expiry pass on a SliceFS block store.
@@ -867,13 +882,29 @@ mod tests {
     fn test_seed() {
         let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src"]).unwrap();
         match cli.command {
-            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line } => {
+            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from } => {
                 assert!(format_line.is_empty(), "no --format-line: the header has no extra line");
+                assert!(name.is_none(), "no --name: a new store gets the branch of this host");
+                assert!(dedup_from.is_empty(), "no --dedup-from: no dedup bases");
                 assert_eq!(store, PathBuf::from("/data"));
                 assert_eq!(source_dir, PathBuf::from("/src"));
                 assert!(hash.is_none(), "no --hash: keep the store's recorded hash");
                 assert!(chunk_profile.is_none(), "no --chunk-profile: keep the store's recorded profile");
                 assert!(boundary_salt.is_none(), "no --boundary-salt: no salt for a new store, the recorded one otherwise");
+            }
+            _ => panic!("expected Seed"),
+        }
+    }
+
+    /// `seed --name` takes a name (also one that starts with a hyphen), and
+    /// `--dedup-from` is repeatable and keeps its order.
+    #[test]
+    fn test_seed_name_and_dedup_from() {
+        let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--name", "-rel", "--dedup-from", "t2", "--dedup-from", "t1"]).unwrap();
+        match cli.command {
+            Cmd::Seed { name, dedup_from, .. } => {
+                assert_eq!(name.as_deref(), Some("-rel"));
+                assert_eq!(dedup_from, ["t2", "t1"]);
             }
             _ => panic!("expected Seed"),
         }
