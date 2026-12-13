@@ -1383,6 +1383,11 @@ pub struct SliceFsFilesystem {
     /// The read requests go to the current view, or to the view of their
     /// handle; this file system keeps no data of its own then.
     follow: Option<Arc<Following>>,
+    /// True for a mount of one fixed commit (a tag or a pin, OBJ-05): its
+    /// tree never changes, so the kernel may keep its entries, attributes,
+    /// pages and directory listings ([`FIXED_TTL`], `FOPEN_KEEP_CACHE`,
+    /// `FOPEN_CACHE_DIR`).
+    fixed: bool,
 }
 
 /// Where the bytes of a store are, for `statfs`: the one place that knows how
@@ -1486,6 +1491,7 @@ impl SliceFsFilesystem {
             request_hook: sync::Mutex::new(Rank::Short, None),
             head_lock: sync::Mutex::new(Rank::Head, ()),
             follow: None,
+            fixed: false,
         }
     }
 
@@ -1847,13 +1853,53 @@ impl SliceFsFilesystem {
         self.follow.as_ref().is_some_and(|f| !f.interval().is_zero())
     }
 
+    /// Makes this file system the entry of a mount of one fixed commit (a tag
+    /// or a pin, OBJ-05). Set once, before the mount, and only for a mount
+    /// whose commit cannot move: the kernel then keeps what it read.
+    pub fn set_fixed(&mut self) {
+        self.fixed = true;
+    }
+
+    /// True for a mount of one fixed commit (see [`Self::set_fixed`]).
+    pub fn is_fixed(&self) -> bool {
+        self.fixed
+    }
+
     /// The time that the kernel may keep an entry or an attribute: [`TTL`],
-    /// and for a following mount at most its poll interval, so a new commit
-    /// shows within one interval and one TTL.
+    /// for a following mount at most its poll interval, so a new commit
+    /// shows within one interval and one TTL, and [`FIXED_TTL`] for a mount
+    /// of one fixed commit.
     pub fn ttl(&self) -> Duration {
         match &self.follow {
             Some(f) if !f.interval().is_zero() => TTL.min(f.interval()),
+            _ if self.fixed => FIXED_TTL,
             _ => TTL,
+        }
+    }
+
+    /// The flags of the reply to an open of a file. A following mount reads
+    /// with direct I/O: the pages of a file belong to its inode, and a handle
+    /// must not read the pages that a newer open of another commit made. A
+    /// mount of one fixed commit keeps the pages of a file over opens
+    /// (`FOPEN_KEEP_CACHE`). Every other mount: no flag.
+    pub fn open_flags(&self) -> fuser::FopenFlags {
+        if self.is_following() {
+            fuser::FopenFlags::FOPEN_DIRECT_IO
+        } else if self.fixed {
+            fuser::FopenFlags::FOPEN_KEEP_CACHE
+        } else {
+            fuser::FopenFlags::empty()
+        }
+    }
+
+    /// The flags of the reply to an open of a directory: a mount of one fixed
+    /// commit lets the kernel keep the listing (`FOPEN_CACHE_DIR`) and keeps
+    /// it over opens (`FOPEN_KEEP_CACHE`). Every other mount: no flag.
+    pub fn opendir_flags(&self) -> fuser::FopenFlags {
+        if self.fixed && !self.is_following() {
+            fuser::FopenFlags::FOPEN_KEEP_CACHE | fuser::FopenFlags::FOPEN_CACHE_DIR
+        } else {
+            fuser::FopenFlags::empty()
         }
     }
 
@@ -2536,6 +2582,12 @@ fn xattr_errno(e: &MetaError) -> i32 {
 
 /// TTL for all fuser replies (1 second is appropriate for a write-capable snapshot).
 pub(crate) const TTL: Duration = Duration::from_secs(1);
+
+/// TTL of the entries and attributes of a mount of one fixed commit (a tag or
+/// a pin, OBJ-05): its tree never changes. 365 days, not `Duration::MAX`: how
+/// FUSE-T acts on a much larger value is not known; for a mount, 365 days is
+/// no expiry.
+pub const FIXED_TTL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 // ── Test helpers ──────────────────────────────────────────────────────────────
 //
