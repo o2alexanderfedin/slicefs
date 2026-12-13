@@ -688,8 +688,8 @@ impl Condvar {
 // ── SyncWait ─────────────────────────────────────────────────────────────────
 
 /// The end of a background sync: one thread calls [`SyncWait::done`], others
-/// wait for it. Used by the write-ahead log, the segment writer and the write
-/// log of the file system.
+/// wait for it. Used by the write-ahead log and the write log of the file
+/// system.
 #[derive(Clone)]
 pub struct SyncWait(std::sync::Arc<(Mutex<bool>, Condvar)>);
 

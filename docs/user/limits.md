@@ -11,9 +11,9 @@ and the limits of a store. The design source of the limits is
 - There is no backward compatibility of stores. This release reads and
   writes store format 11 only. It refuses a store of an older format and
   changes nothing in it. See [Upgrade a store](upgrade.md).
-- There is no migration tool
-  ([#155](https://github.com/o2alexanderfedin/slicefs/issues/155) is open).
-  Keep a copy of your files outside the store.
+- There is no migration tool. The issue for a tool
+  ([#155](https://github.com/o2alexanderfedin/slicefs/issues/155)) is
+  closed with no tool. Keep a copy of your files outside the store.
 
 ## Crash guarantees
 

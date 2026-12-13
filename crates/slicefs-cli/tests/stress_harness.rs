@@ -126,7 +126,8 @@ struct Config {
     seed: u64,
     serialize: bool,
     wal: WalConfig,
-    /// The watchdog aborts the process if the run takes longer than this.
+    /// The watchdog of `run` aborts the process if no step of the run ends
+    /// in this time (see `stall_watchdog`).
     watchdog: Duration,
     /// The run ends in a crash: the commit thread makes no commit in the
     /// last `COMMIT_EVERY` before the deadline and none at the end, so the
@@ -196,6 +197,52 @@ fn watchdog(limit: Duration, seed: u64) -> mpsc::Sender<()> {
         if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
             eprintln!("STRESS watchdog: no finish after {} s, seed={seed}", limit.as_secs());
             std::process::abort();
+        }
+    });
+    tx
+}
+
+/// The progress of a run, for `stall_watchdog`: the real time at which the
+/// last step ended (a setup step, a handler call, the end of the commit
+/// thread).
+struct Progress {
+    start: Instant,
+    last_ms: AtomicU64,
+}
+
+impl Progress {
+    fn new() -> Arc<Self> {
+        Arc::new(Progress { start: Instant::now(), last_ms: AtomicU64::new(0) })
+    }
+
+    /// A step ended.
+    fn tick(&self) {
+        self.last_ms.store(self.start.elapsed().as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// The real time since the last step ended.
+    fn idle(&self) -> Duration {
+        self.start.elapsed().saturating_sub(Duration::from_millis(self.last_ms.load(Ordering::SeqCst)))
+    }
+}
+
+/// The hang guard of `run` (#582): if no step of the run ends in `limit`,
+/// print the seed and abort the process. The run does real disk I/O (the
+/// setup of the store, fsyncs, commits), so its whole time grows with the
+/// load of the host; a slow run that makes progress is not a hang. A commit
+/// is not a step: the commit thread commits for as long as the workers run,
+/// so its commits would hide a worker that does not come back. Dropping the
+/// sender (the end of the run) stops the thread.
+fn stall_watchdog(limit: Duration, seed: u64, progress: Arc<Progress>) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || loop {
+        let idle = progress.idle();
+        if idle >= limit {
+            eprintln!("STRESS watchdog: no progress for {} s, seed={seed}", limit.as_secs());
+            std::process::abort();
+        }
+        if let Err(mpsc::RecvTimeoutError::Disconnected) | Ok(()) = rx.recv_timeout(limit - idle) {
+            return;
         }
     });
     tx
@@ -393,6 +440,8 @@ struct Ctx {
     deadline: Option<Instant>,
     halt: AtomicBool,
     ops_done: AtomicUsize,
+    /// Each handler call that ends is a step for the watchdog of `run`.
+    progress: Arc<Progress>,
 }
 
 /// What `run` returns: the context, the many-files models, the mismatches and
@@ -480,6 +529,7 @@ impl Ctx {
         self.inflight.fetch_sub(1, Ordering::SeqCst);
         let op_ns = ns(acquired.elapsed());
         drop(g);
+        self.progress.tick();
         let hold = ns(acquired.elapsed());
         hs.ops[kind as usize].saturating_record(op_ns);
         hs.gate_hold.saturating_record(hold);
@@ -1001,6 +1051,7 @@ fn verify_appends(ctx: &Ctx) -> Vec<Mismatch> {
             found += 1;
         }
         off += want;
+        ctx.progress.tick();
     }
     if found != total {
         out.push(mm("append", format!("{found} of {total} records found")));
@@ -1033,6 +1084,7 @@ fn verify_namespace(ctx: &Ctx, models: &[ThreadModel]) -> Vec<Mismatch> {
                 continue;
             }
         };
+        ctx.progress.tick();
         let want_names: BTreeSet<String> = want.keys().cloned().collect();
         for n in want_names.difference(&have) {
             out.push(mm("namespace", format!("{n}: in the model, missing from readdir of dir {dir}")));
@@ -1083,10 +1135,12 @@ struct Report {
 
 fn run(cfg: Config) -> Outcome {
     start_deadlock_watchdog();
-    let _watchdog = watchdog(cfg.watchdog, cfg.seed);
+    let progress = Progress::new();
+    let _watchdog = stall_watchdog(cfg.watchdog, cfg.seed, progress.clone());
     chunk_store::lock_stats::reset();
     let dir = TempDir::new().unwrap();
     let fs = new_fs(dir.path(), cfg.wal.clone());
+    progress.tick();
     // The forced-drop knobs of the long run (`Config::from_env`); off by default.
     if cfg.drop_every > 0 {
         fs.test_drop_every(cfg.drop_every);
@@ -1123,6 +1177,7 @@ fn run(cfg: Config) -> Outcome {
             (None, Some(Dirs { shared, per_thread }))
         }
     };
+    progress.tick();
     let ctx = Ctx {
         fs,
         _dir: dir,
@@ -1136,6 +1191,7 @@ fn run(cfg: Config) -> Outcome {
         deadline: cfg.secs.map(|s| Instant::now() + Duration::from_secs(s)),
         halt: AtomicBool::new(false),
         ops_done: AtomicUsize::new(0),
+        progress,
     };
     println!(
         "STRESS seed={} mode={} threads={} serialize={} ops_per_thread={} secs={}",
@@ -1181,6 +1237,7 @@ fn run(cfg: Config) -> Outcome {
         dirty_total = ctx.fs.test_dirty_total();
         stop.store(true, Ordering::SeqCst);
         let (ch, cm) = committer.join().expect("commit thread panicked");
+        ctx.progress.tick();
         commit = ch;
         mismatches.extend(cm);
         for j in joined {
@@ -1563,6 +1620,7 @@ fn spike_ctx_with(serialize: bool, seed: u64, threads: usize, wal: WalConfig, op
         deadline: None,
         halt: AtomicBool::new(false),
         ops_done: AtomicUsize::new(0),
+        progress: Progress::new(),
     }
 }
 

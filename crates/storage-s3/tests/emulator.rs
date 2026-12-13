@@ -1,4 +1,4 @@
-//! The conformance tests on a real S3 server. `scripts/s3-emulator.sh` starts
+//! The conformance tests on a real S3 server. `scripts/storage-s3/emulator.sh` starts
 //! one and runs them. The variables are S3_LANE_ENDPOINT, S3_LANE_ACCESS_KEY
 //! and S3_LANE_SECRET_KEY.
 

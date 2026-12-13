@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use chunk_store::file::file_objects;
 use chunk_store::{ChunkProfile, ObjectId};
-use common::{load_store_from_segments, scan_store};
+use common::{head_root, scan_store};
 use metadata::names::{Fresh, RefId, RefInfo, RefKind};
 use metadata::store::{content_keys, referenced_roots, tree_nodes, DictMetadataStore};
 use metadata::wal::{create_wal, WalConfig};
@@ -289,8 +289,7 @@ fn a_blake3_store_copies_to_sha256() {
     let dir = tracer_store();
     let store = dir.path().join("store");
     let dst = copy_path(&store);
-    let segs = store.join("segments");
-    let (root, _) = load_store_from_segments(&segs).unwrap();
+    let root = head_root(&store).unwrap();
     let root = root.unwrap();
     let cur_dump = dump_root(&store, &root);
     assert!(cur_dump.contains_key("/new.bin"));
@@ -313,7 +312,7 @@ fn a_blake3_store_copies_to_sha256() {
     assert!(is_done(&dst));
     assert!(!dst.join(REHASH_TMP_DIR).exists());
     assert_eq!(live_tags(&dst), BTreeSet::from([0x12]), "every live id has the SHA-256 tag");
-    let (new_root, _) = load_store_from_segments(&dst.join("segments")).unwrap();
+    let new_root = head_root(&dst).unwrap();
     let new_root = new_root.unwrap();
     assert_ne!(new_root, root);
     assert_eq!(dump_root(&dst, &new_root), cur_dump, "the same files");

@@ -13,7 +13,7 @@
 
 mod common;
 
-use common::load_store_from_segments;
+use common::head_root;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
@@ -37,13 +37,12 @@ fn make_fs_per_op(store_dir: &TempDir) -> SliceFsFilesystem {
     SliceFsFilesystem::new(meta, io, Some(store_dir.path().to_path_buf()))
 }
 
-/// Reload the store from segment files (simulates remount after crash).
+/// Read the head of the branch again (simulates remount after crash).
 ///
 /// Returns `DictMetadataStore`. Panics if no committed root found.
 fn reload_store(store_dir: &TempDir) -> DictMetadataStore {
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _snapshots) = load_store_from_segments(&segs_dir)
-        .expect("should load segments after crash");
+    let root_opt = head_root(store_dir.path())
+        .expect("should read the branch after crash");
     let root = root_opt.expect("should have a committed root");
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     DictMetadataStore::load_from_root(io, &root)
@@ -80,10 +79,9 @@ fn test_sc1_crash_during_write_filesystem_consistent() {
         drop(fs);
     }
 
-    // Remount from segments (WAL replay is implicit — re-loading is idempotent)
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _snapshots) = load_store_from_segments(&segs_dir)
-        .expect("should load segments after crash");
+    // Read the head of the branch again (re-loading is idempotent)
+    let root_opt = head_root(store_dir.path())
+        .expect("should read the branch after crash");
 
     // Should have a committed root (from the commit() after existing.txt)
     let root = root_opt.expect("committed root should be present");
@@ -133,10 +131,9 @@ fn test_sc2_fsync_guarantees_durability() {
         root
     };
 
-    // Reload from segments
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _snapshots) = load_store_from_segments(&segs_dir)
-        .expect("should load segments after crash");
+    // Read the head of the branch again
+    let root_opt = head_root(store_dir.path())
+        .expect("should read the branch after crash");
 
     assert!(root_opt.is_some(), "root should be present after fsync + crash");
 
@@ -188,10 +185,9 @@ fn test_sc3_orphaned_blocks_reclaimed_by_gc() {
         fs.meta().shutdown_wal().expect("shutdown_wal");
     }
 
-    // The store loads from its segments, and live.txt is accessible
-    let segs_dir = store_dir.path().join("segments");
-    let (root2_opt, _snapshots2) = load_store_from_segments(&segs_dir)
-        .expect("segments should be loadable");
+    // The head of the branch loads, and live.txt is accessible
+    let root2_opt = head_root(store_dir.path())
+        .expect("the branch should be readable");
     let root2 = root2_opt.expect("root should be present");
     let io2 = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     let rebuilt = DictMetadataStore::load_from_root(io2, &root2)
@@ -232,7 +228,7 @@ fn test_sc4_multiple_fsync_cycles_all_survive() {
         drop(fs);
     }
 
-    // Reload from segments
+    // Read the head of the branch again
     let rebuilt = reload_store(&store_dir);
 
     let ino_a = rebuilt.lookup(1, "file_a.txt")

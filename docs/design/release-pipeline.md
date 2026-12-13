@@ -83,9 +83,11 @@ one host, 3 rounds.
 
 ## Release notes
 
-`scripts/release/make-notes.sh` writes `RELEASE-NOTES.md`. The text of the
-release comes from `docs/releases/vX.Y.Z.md`. A real release stops when
-that file does not exist. The script adds these sections:
+`scripts/release/make-notes.sh` writes `RELEASE-NOTES.md`. The section
+"What is new" is the text of `docs/releases/whats-new.md`. That file has no
+version number. Write it again for each release. The run stops in each mode
+when the file does not exist, when it is empty, or when it has a heading of
+level 1 or 2. The script adds these sections:
 
 - the store format, from the one `FORMAT_NUMBER` line of
   `crates/slicefs/src/header.rs`;

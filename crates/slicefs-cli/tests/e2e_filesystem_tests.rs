@@ -21,7 +21,7 @@
 
 mod common;
 
-use common::load_store_from_segments;
+use common::head_root;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
@@ -1166,8 +1166,7 @@ fn test_crash_recovery_directory_structure_survives() {
     }
 
     // Reload and verify
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _) = load_store_from_segments(&segs_dir).unwrap();
+    let root_opt = head_root(store_dir.path()).unwrap();
     let root = root_opt.expect("root must exist");
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     let rebuilt = DictMetadataStore::load_from_root(io.clone(), &root).unwrap();
@@ -1201,8 +1200,7 @@ fn test_crash_recovery_metadata_survives() {
         drop(fs);
     }
 
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _) = load_store_from_segments(&segs_dir).unwrap();
+    let root_opt = head_root(store_dir.path()).unwrap();
     let root = root_opt.unwrap();
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     let rebuilt = DictMetadataStore::load_from_root(io, &root).unwrap();
@@ -1295,8 +1293,7 @@ fn test_seed_empty_directory() {
     // Seed an empty directory
     run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed of empty dir should succeed");
 
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _) = load_store_from_segments(&segs_dir).unwrap();
+    let root_opt = head_root(store_dir.path()).unwrap();
     let root = root_opt.expect("root should exist even for empty seed");
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     let store = DictMetadataStore::load_from_root(io, &root).unwrap();
@@ -1320,8 +1317,7 @@ fn test_seed_with_symlink() {
 
     run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed with symlink should succeed");
 
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _) = load_store_from_segments(&segs_dir).unwrap();
+    let root_opt = head_root(store_dir.path()).unwrap();
     let root = root_opt.unwrap();
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     let store = DictMetadataStore::load_from_root(io, &root).unwrap();
