@@ -102,6 +102,9 @@ pub struct SeedOptions {
     /// The most bytes of the hard-link map in RAM; past it, the map spills
     /// to scratch files. `None`: [`DEFAULT_LINK_BUDGET`].
     pub link_budget: Option<usize>,
+    /// `--jobs`: the files whose content the seed chunks and stores at the
+    /// same time. `None`: [`default_jobs`].
+    pub jobs: Option<usize>,
 }
 
 /// The default of [`SeedOptions::name_budget`]: 65,536 names (16 MiB of
@@ -111,6 +114,15 @@ pub const DEFAULT_NAME_BUDGET: usize = 1 << 16;
 /// The default of [`SeedOptions::link_budget`]: 64 MiB (as the canonical tar
 /// walk).
 pub const DEFAULT_LINK_BUDGET: usize = 64 << 20;
+
+/// The most workers that [`default_jobs`] gives.
+pub const MAX_DEFAULT_JOBS: usize = 8;
+
+/// The default of [`SeedOptions::jobs`] and of `seed --jobs`: the CPU count,
+/// at most [`MAX_DEFAULT_JOBS`].
+pub fn default_jobs() -> usize {
+    std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(1).min(MAX_DEFAULT_JOBS)
+}
 
 /// The counts of a seed walk.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -136,6 +148,13 @@ pub struct SeedStats {
     pub name_spills: u64,
     /// The counts of the hard-link map.
     pub links: SpillStats,
+    /// The worker threads that chunked file content.
+    pub workers: usize,
+    /// The most files in flight at one time (sent to a worker, not yet
+    /// applied): at most 2 * jobs.
+    pub jobs_in_flight_high_water: usize,
+    /// The most results that waited in the reorder buffer at one time.
+    pub reorder_high_water: usize,
 }
 
 /// Import a directory tree rooted at `source_dir` into a CAS store at `store_path`.
