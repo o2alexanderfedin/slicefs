@@ -271,6 +271,9 @@ pub struct Tuning {
     /// of each external sort of the build and of the walk of the tree. The
     /// RAM of a build does not grow with the tree; these sizes set it.
     pub snapshot: crate::snapshot::SnapshotCfg,
+    /// The pages of the pack-list object of a commit (D-10): where a page
+    /// ends, and its most packs.
+    pub pack_list: crate::pack_list::PackListCfg,
     /// A reader of a snapshot commit reads a snapshot object of at most this
     /// many bytes whole, with one GET, into a scratch file on the local disk
     /// (not into RAM), and reads all its pages from that file. A longer
@@ -320,6 +323,7 @@ impl Default for Tuning {
             slot_wait: Duration::from_secs(10),
             zstd_level: 1,
             snapshot: crate::snapshot::SnapshotCfg::default(),
+            pack_list: crate::pack_list::PackListCfg::default(),
             snapshot_whole_max: 64 << 20,
             snapshot_cache: 64 << 20,
             dedup_snapshots: 2,

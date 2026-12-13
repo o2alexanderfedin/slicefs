@@ -1910,6 +1910,7 @@ mod tests {
             cover: None,
             packs: Vec::new(),
             snap: None,
+            list: None,
         };
         let lease = Lease {
             id: WriterId(77),

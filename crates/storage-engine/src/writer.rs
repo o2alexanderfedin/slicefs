@@ -19,6 +19,7 @@ use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
 use crate::liveness::{Alive, Verdict, judge};
 use crate::pack::{self, ENTRY, Loc, Origin, TAIL};
+use crate::pack_list::ListBuilder;
 use crate::reader::{Places, Reader, read_located};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::snap_make::{self, Built, GetMany};
@@ -621,6 +622,7 @@ impl Writer {
             cover: None,
             packs: from.commit().packs.clone(),
             snap: None,
+            list: None,
         })
     }
 
@@ -1328,6 +1330,67 @@ impl Writer {
         num
     }
 
+    /// A new number for a later object of a pack list. It is not in
+    /// `writing`: the first number of the list is there, and it is lower.
+    fn next_num(&self) -> u64 {
+        let mut st = self.state();
+        let num = st.next;
+        st.next += 1;
+        num
+    }
+
+    /// Builds and stores the pack-list object of `packs`, which come in
+    /// rising order of the key (D-10). Each object takes its own origin
+    /// number. The first number stays in the in-flight set until the
+    /// returned guard is dropped, as for a snapshot object: the caller drops
+    /// it after the commit is in the lease. Gives the name (`None` for no
+    /// pack) and the most entries that the builder held.
+    fn build_list(&self, packs: &mut dyn Iterator<Item = PackName>) -> Result<(Option<SnapName>, InFlight<'_>, usize)> {
+        let flight = InFlight { w: self, num: self.take_num() };
+        let mut first = Some(flight.num);
+        let origin = Box::new(move || crate::snapshot::Origin {
+            writer: self.id,
+            num: first.take().unwrap_or_else(|| self.next_num()),
+        });
+        let mut b = ListBuilder::new(&self.store, origin)?;
+        for p in packs {
+            b.push(p)?;
+        }
+        let peak = b.peak_entries();
+        Ok((b.finish()?, flight, peak))
+    }
+
+    /// A tag whose pack list is `packs` (rising order of the key), made
+    /// through the steps of [`Writer::make_tag`], with no check that the
+    /// packs are there: the seam of the tests of pack lists
+    /// (`conformance::publish_listed`). Gives the commit and the most
+    /// entries that the list builder held.
+    #[cfg(feature = "conformance")]
+    pub(crate) fn publish_list(
+        &self,
+        tag: &str,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        packs: &mut dyn Iterator<Item = PackName>,
+    ) -> Result<(Commit, usize)> {
+        let key = key_of(tag)?;
+        let _one = lock(&self.tag);
+        let (list, _flight, peak) = self.build_list(packs)?;
+        let commit = Commit {
+            mark: self.store.random()?,
+            number: 1,
+            root,
+            kind,
+            note: note.to_vec(),
+            cover: None,
+            packs: Vec::new(),
+            snap: None,
+            list,
+        };
+        Ok((self.make_tag(&key, commit, None)?, peak))
+    }
+
     /// Writes the bytes of a sealed pack. The pack is the own one of this
     /// writer only after the backend said Ok.
     fn write_pack(&self, job: &Job) -> Result<()> {
@@ -1590,6 +1653,7 @@ impl Writer {
             cover: None,
             packs,
             snap: None,
+            list: None,
         };
         self.make_tag(&key, commit, Some(cut))
     }
@@ -1635,6 +1699,7 @@ impl Writer {
             cover: None,
             packs: built.packs,
             snap: Some(built.name),
+            list: None,
         };
         self.make_tag(&key, commit, Some(cut))
     }
@@ -1980,6 +2045,7 @@ impl Writer {
             cover,
             packs,
             snap,
+            list: None,
         };
         let mut marks = old.marks.clone();
         marks.push(mark);

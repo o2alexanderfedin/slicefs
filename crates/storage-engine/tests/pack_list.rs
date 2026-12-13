@@ -124,6 +124,11 @@ fn a_commit_names_more_than_453000_packs() {
     assert_eq!(at, all.len());
     assert!(count > 1000, "{count} pages");
     assert!(r.peak_entries() <= SMALL.max_entries, "the reader held {} entries", r.peak_entries());
+    eprintln!(
+        "tracer: record {} bytes, {count} pages, builder peak {peak} entries, reader peak {} entries",
+        bytes.len(),
+        r.peak_entries()
+    );
     let mut got = 0usize;
     commit_packs(&s, &read, &mut |page| {
         assert_eq!(page[..], all[got..got + page.len()]);

@@ -38,6 +38,11 @@ pub struct Commit {
     /// The snapshot metadata object of the commit (D-09, D-17): its key and
     /// its length. Only a tag, a seed and an explicit snapshot have one.
     pub snap: Option<SnapName>,
+    /// The pack-list object of the commit (D-10, `pack_list.rs`): the index
+    /// or the one page of its packs. A commit that is made from a held
+    /// commit names the object of its source, also a snapshot object.
+    /// `None` with `snap`: the dictionary of `snap` is the list (D-8).
+    pub list: Option<SnapName>,
 }
 
 /// The lease of a writer or of a reader.
@@ -179,7 +184,15 @@ impl Out {
         self.u64(upto);
         self.packs(&c.packs);
         // 0: no snapshot object. 1: its key (33 bytes) and its length.
-        match &c.snap {
+        self.snap(c.snap.as_ref());
+        // The same for the pack-list object.
+        self.snap(c.list.as_ref());
+    }
+
+    /// An object name that can be absent: 0, or 1 with its key (33 bytes)
+    /// and its length (a short number).
+    fn snap(&mut self, s: Option<&SnapName>) {
+        match s {
             None => self.0.push(0),
             Some(s) => {
                 self.0.push(1);
@@ -309,14 +322,19 @@ impl<'a> In<'a> {
             note: self.bytes()?,
             cover: Some((self.u128()?, self.u64()?)).filter(|c| c.0 != 0),
             packs: self.packs()?,
-            snap: match self.u8()? {
-                0 => None,
-                1 => Some(SnapName {
-                    key: PackKey(self.take(PACK_KEY)?.try_into().expect("33 bytes")),
-                    len: self.short()?,
-                }),
-                _ => return Err(corrupt(self.what)),
-            },
+            snap: self.snap()?,
+            list: self.snap()?,
+        })
+    }
+
+    fn snap(&mut self) -> Result<Option<SnapName>> {
+        Ok(match self.u8()? {
+            0 => None,
+            1 => Some(SnapName {
+                key: PackKey(self.take(PACK_KEY)?.try_into().expect("33 bytes")),
+                len: self.short()?,
+            }),
+            _ => return Err(corrupt(self.what)),
         })
     }
 
@@ -564,6 +582,7 @@ mod tests {
             cover: Some((3, 4)),
             packs: vec![pack(1, 2), pack(1, 900), pack(7, 0)],
             snap: None,
+            list: None,
         }
     }
 
@@ -578,7 +597,8 @@ mod tests {
     /// a lease and a branch, and each changed byte is seen.
     #[test]
     fn a_commit_with_a_snapshot_object_has_its_bytes() {
-        for c in [commit(), with_snap(1), with_snap(5 << 40)] {
+        let listed = Commit { list: with_snap(9).snap, ..commit() };
+        for c in [commit(), with_snap(1), with_snap(5 << 40), listed] {
             let tag = Tag::Live(c.clone());
             assert_eq!(Tag::from_bytes(&tag.to_bytes()).unwrap(), tag);
             tight(&tag.to_bytes(), &|v| Tag::from_bytes(v).is_ok());
@@ -593,18 +613,22 @@ mod tests {
         assert_eq!(len(with_snap(5 << 40)) - len(commit()), 33 + 7);
     }
 
-    /// A flag of the snapshot object other than 0 and 1 is corrupt.
+    /// A flag of the snapshot object or of the list object other than 0 and
+    /// 1 is corrupt.
     #[test]
     fn an_unknown_flag_of_the_snapshot_object_is_corrupt() {
-        let mut v = Tag::Live(commit()).to_bytes();
-        // The flag is the last byte before the hash at the end.
-        let at = v.len() - 16 - 1;
-        assert_eq!(v[at], 0);
-        v[at] = 2;
-        let h = short_hash(&v[..v.len() - 16]);
-        let end = v.len() - 16;
-        v[end..].copy_from_slice(&h);
-        assert!(Tag::from_bytes(&v).is_err());
+        // The flags are the last two bytes before the hash at the end: the
+        // snapshot object, then the list object.
+        for back in [2, 1] {
+            let mut v = Tag::Live(commit()).to_bytes();
+            let at = v.len() - 16 - back;
+            assert_eq!(v[at], 0);
+            v[at] = 2;
+            let h = short_hash(&v[..v.len() - 16]);
+            let end = v.len() - 16;
+            v[end..].copy_from_slice(&h);
+            assert!(Tag::from_bytes(&v).is_err());
+        }
     }
 
     /// Each byte that changes, and each cut, is seen.

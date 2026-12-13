@@ -167,6 +167,7 @@ impl Reader {
             cover: None,
             packs,
             snap: None,
+            list: None,
         };
         let mut r = Self::at(store, commit, None)?;
         r.every = true;

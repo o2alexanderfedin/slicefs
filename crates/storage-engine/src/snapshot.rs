@@ -11,8 +11,9 @@
 //! # The parts, in order
 //!
 //! ```text
-//! head       64 B   magic "slfssnap", format u32 (11), hash tag u8, 3 zero
-//!                   bytes, page size u32, 44 zero bytes
+//! head       64 B   magic "slfssnap", format u32 (11), hash tag u8, role u8
+//!                   (0 here; see below), 2 zero bytes, page size u32, 44
+//!                   zero bytes
 //! node pages        sorted by node id; an entry is id 33, kind u8,
 //!                   length u32, the bytes of the node
 //! [node index pages, only when the node pages are above the top limit]
@@ -43,6 +44,15 @@
 //! origin (writer id 16, number u64); page size u32; hash tag u8; format
 //! u32; object length u64; the short hash (first 16 bytes of BLAKE3) of the
 //! head, the roots and the tail up to this field; magic 8.
+//!
+//! # Roles
+//!
+//! The same form holds the pack-list objects of commits (D-10,
+//! `pack_list.rs`). The role byte of the head tells the kind: 0 a snapshot
+//! object (this text), 1 the index of a pack list, 2 a page of a pack list.
+//! The tail has no role byte; the tail hash covers the head, so an open finds
+//! the role as the one whose head gives the hash ([`SnapshotReader::role`]).
+//! A reader of a snapshot commit refuses an object of another role.
 //!
 //! # Checks
 //!
@@ -132,7 +142,7 @@ const LOC_ENTRY: usize = ID + 4 + 4 + 4 + 4 + 1;
 const DICT_ENTRY: usize = ID + 8;
 /// The bytes that the first read takes: the tail, the roots of a small
 /// object, or all of it.
-const FIRST_READ: u64 = 64 << 10;
+pub const FIRST_READ: u64 = 64 << 10;
 /// The buffer of a scratch file or of the spool file.
 const IO_BUF: usize = 64 << 10;
 
@@ -152,6 +162,27 @@ const T_FORMAT: usize = T_TAG + 1;
 const T_LEN: usize = T_FORMAT + 4;
 const T_HASH: usize = T_LEN + 8;
 const T_MAGIC: usize = T_HASH + 16;
+
+/// The role of a snapshot object; see the module text.
+pub const ROLE_SNAP: u8 = 0;
+/// The role of the index object of a pack list (`pack_list.rs`).
+pub const ROLE_LIST_INDEX: u8 = 1;
+/// The role of a page object of a pack list (`pack_list.rs`).
+pub const ROLE_LIST_PAGE: u8 = 2;
+/// The place of the role byte in the head.
+const H_ROLE: usize = 13;
+
+/// The head of an object: all its bytes follow from the hash tag, the role
+/// and the page size.
+fn head_of(tag: u8, role: u8, page_bytes: usize) -> [u8; HEAD] {
+    let mut head = [0u8; HEAD];
+    head[..8].copy_from_slice(MAGIC);
+    head[8..12].copy_from_slice(&FORMAT.to_le_bytes());
+    head[12] = tag;
+    head[H_ROLE] = role;
+    head[16..20].copy_from_slice(&(page_bytes as u32).to_le_bytes());
+    head
+}
 
 /// The parts, in their order in the object.
 const NODES: usize = 0;
@@ -405,11 +436,7 @@ impl SnapshotBuilder {
         let spool_dir = Arc::new(TmpDir::new(&parent)?);
         let (path, w) = scratch(&spool_dir, "snapshot")?;
         let mut out = Out::new(w, hasher, &cfg)?;
-        let mut head = [0u8; HEAD];
-        head[..8].copy_from_slice(MAGIC);
-        head[8..12].copy_from_slice(&FORMAT.to_le_bytes());
-        head[12] = hasher.tag();
-        head[16..20].copy_from_slice(&(cfg.page_bytes as u32).to_le_bytes());
+        let head = head_of(hasher.tag(), ROLE_SNAP, cfg.page_bytes);
         out.put(&head)?;
         let mut roots: Vec<Root> = Vec::with_capacity(3);
 
@@ -477,47 +504,135 @@ impl SnapshotBuilder {
         }
 
         // The roots, then the tail.
-        let roots_bytes: u64 = roots.iter().map(|r| r.len).sum();
-        if roots_bytes > MAX_ROOTS {
-            return Err(bad("the snapshot roots are too long; use a larger page size"));
-        }
-        let mut tail = [0u8; TAIL];
-        let mut check = blake3::Hasher::new();
-        check.update(&head);
-        let mut buf = vec![0u8; IO_BUF];
         note(IO_BUF + out.ram());
-        for (i, root) in roots.iter().enumerate() {
-            let s = &mut tail[i * SECTION..(i + 1) * SECTION];
-            s[..8].copy_from_slice(&root.entries.to_le_bytes());
-            s[8..16].copy_from_slice(&root.pages.to_le_bytes());
-            s[16..24].copy_from_slice(&out.pos.to_le_bytes());
-            s[24..32].copy_from_slice(&root.len.to_le_bytes());
-            s[32] = root.levels;
-            let mut f = File::open(&root.path)?;
-            loop {
-                let n = f.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                check.update(&buf[..n]);
-                out.put(&buf[..n])?;
-            }
-        }
-        tail[T_WRITER..T_NUM].copy_from_slice(&origin.writer.0.to_le_bytes());
-        tail[T_NUM..T_PAGE].copy_from_slice(&origin.num.to_le_bytes());
-        tail[T_PAGE..T_TAG].copy_from_slice(&(cfg.page_bytes as u32).to_le_bytes());
-        tail[T_TAG] = hasher.tag();
-        tail[T_FORMAT..T_LEN].copy_from_slice(&FORMAT.to_le_bytes());
-        let len = out.pos + TAIL as u64;
-        tail[T_LEN..T_HASH].copy_from_slice(&len.to_le_bytes());
-        check.update(&tail[..T_HASH]);
-        tail[T_HASH..T_MAGIC].copy_from_slice(&check.finalize().as_bytes()[..16]);
-        tail[T_MAGIC..].copy_from_slice(MAGIC);
-        out.put(&tail)?;
-        let (file, key) = out.finish()?;
+        let (file, key, len) = seal(out, &head, &roots, origin, &cfg, hasher)?;
         drop(work);
         Ok(Spool { key, len, peak_bytes: peak, path, file, _dir: spool_dir })
     }
+}
+
+/// Writes the roots and the tail after the parts, and ends the spool file.
+/// Gives the file, the key and the length of the object.
+fn seal(
+    mut out: Out,
+    head: &[u8; HEAD],
+    roots: &[Root],
+    origin: Origin,
+    cfg: &SnapshotCfg,
+    hasher: &dyn ObjectHasher,
+) -> Result<(File, ObjectId, u64)> {
+    let roots_bytes: u64 = roots.iter().map(|r| r.len).sum();
+    if roots_bytes > MAX_ROOTS {
+        return Err(bad("the snapshot roots are too long; use a larger page size"));
+    }
+    let mut tail = [0u8; TAIL];
+    let mut check = blake3::Hasher::new();
+    check.update(head);
+    let mut buf = vec![0u8; IO_BUF];
+    for (i, root) in roots.iter().enumerate() {
+        let s = &mut tail[i * SECTION..(i + 1) * SECTION];
+        s[..8].copy_from_slice(&root.entries.to_le_bytes());
+        s[8..16].copy_from_slice(&root.pages.to_le_bytes());
+        s[16..24].copy_from_slice(&out.pos.to_le_bytes());
+        s[24..32].copy_from_slice(&root.len.to_le_bytes());
+        s[32] = root.levels;
+        let mut f = File::open(&root.path)?;
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            check.update(&buf[..n]);
+            out.put(&buf[..n])?;
+        }
+    }
+    tail[T_WRITER..T_NUM].copy_from_slice(&origin.writer.0.to_le_bytes());
+    tail[T_NUM..T_PAGE].copy_from_slice(&origin.num.to_le_bytes());
+    tail[T_PAGE..T_TAG].copy_from_slice(&(cfg.page_bytes as u32).to_le_bytes());
+    tail[T_TAG] = hasher.tag();
+    tail[T_FORMAT..T_LEN].copy_from_slice(&FORMAT.to_le_bytes());
+    let len = out.pos + TAIL as u64;
+    tail[T_LEN..T_HASH].copy_from_slice(&len.to_le_bytes());
+    check.update(&tail[..T_HASH]);
+    tail[T_HASH..T_MAGIC].copy_from_slice(&check.finalize().as_bytes()[..16]);
+    tail[T_MAGIC..].copy_from_slice(MAGIC);
+    out.put(&tail)?;
+    let (file, key) = out.finish()?;
+    Ok((file, key, len))
+}
+
+/// Writes an object of `role` whose parts come sorted, with no sort and no
+/// node scratch file: the pack-list objects (`pack_list.rs`). `nodes` gives
+/// the node entries (id, bytes; kind 0) and `dict` the dictionary entries
+/// (key, length), each in strictly rising order of the id or the key, or
+/// `None` at the end. The location part is empty. RAM: one page, its
+/// compressed form, and the file buffers.
+pub(crate) fn write_sorted(
+    dir: &Path,
+    hasher: &'static dyn ObjectHasher,
+    cfg: &SnapshotCfg,
+    origin: Origin,
+    role: u8,
+    nodes: &mut dyn FnMut() -> Result<Option<([u8; ID], Vec<u8>)>>,
+    dict: &mut dyn FnMut() -> Result<Option<([u8; ID], u64)>>,
+) -> Result<Spool> {
+    cfg.check()?;
+    let work = TmpDir::new(dir)?;
+    let spool_dir = Arc::new(TmpDir::new(dir)?);
+    let (path, w) = scratch(&spool_dir, "snapshot")?;
+    let mut out = Out::new(w, hasher, cfg)?;
+    let head = head_of(hasher.tag(), role, cfg.page_bytes);
+    out.put(&head)?;
+    let order = || bad("the entries of a sorted object are not in order");
+    let mut roots: Vec<Root> = Vec::with_capacity(3);
+    {
+        let mut pages = Pages::new(&work, "node-index", cfg)?;
+        pages.compress = false;
+        let mut last: Option<[u8; ID]> = None;
+        while let Some((id, bytes)) = nodes()? {
+            if last.is_some_and(|l| l >= id) {
+                return Err(order());
+            }
+            if id[0] != hasher.tag() {
+                return Err(bad("an id of another hash"));
+            }
+            if NODE_HEAD + bytes.len() > cfg.page_bytes {
+                return Err(bad("a node is longer than a snapshot page"));
+            }
+            last = Some(id);
+            let raw = pages.start(&mut out, &id, NODE_HEAD + bytes.len())?;
+            raw.extend_from_slice(&id);
+            raw.push(0);
+            raw.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&bytes);
+        }
+        roots.push(pages.close(&mut out, &work, "node-top", cfg)?);
+    }
+    roots.push(Pages::new(&work, "loc-index", cfg)?.close(&mut out, &work, "loc-top", cfg)?);
+    {
+        let mut pages = Pages::new(&work, "dict-index", cfg)?;
+        pages.compress = false;
+        let mut last: Option<[u8; ID]> = None;
+        let mut n = 0u64;
+        while let Some((key, len)) = dict()? {
+            if last.is_some_and(|l| l >= key) {
+                return Err(order());
+            }
+            n += 1;
+            if n > 1 << 32 {
+                return Err(bad("too many packs for one object"));
+            }
+            last = Some(key);
+            let raw = pages.start(&mut out, &key, DICT_ENTRY)?;
+            raw.extend_from_slice(&key);
+            raw.extend_from_slice(&len.to_le_bytes());
+        }
+        roots.push(pages.close(&mut out, &work, "dict-top", cfg)?);
+    }
+    let (file, key, len) = seal(out, &head, &roots, origin, cfg, hasher)?;
+    drop(work);
+    let peak_bytes = cfg.page_bytes + zstd::zstd_safe::compress_bound(cfg.page_bytes) + 3 * IO_BUF;
+    Ok(Spool { key, len, peak_bytes, path, file, _dir: spool_dir })
 }
 
 /// Writes a location (without its pack) as offset, stored, raw, kind.
@@ -594,6 +709,8 @@ struct Root {
 /// entries in a scratch file.
 struct Pages {
     page_bytes: usize,
+    /// Pages of random keys (a pack list) are stored as they are.
+    compress: bool,
     raw: Vec<u8>,
     first: [u8; ID],
     pages: u64,
@@ -607,6 +724,7 @@ impl Pages {
         let (index_path, index) = scratch(work, name)?;
         Ok(Pages {
             page_bytes: cfg.page_bytes,
+            compress: true,
             raw: Vec::with_capacity(cfg.page_bytes),
             first: [0; ID],
             pages: 0,
@@ -636,7 +754,7 @@ impl Pages {
         if self.raw.is_empty() {
             return Ok(());
         }
-        let e = out.page(&self.first, &self.raw, true)?;
+        let e = out.page(&self.first, &self.raw, self.compress)?;
         self.index.write_all(&e)?;
         self.pages += 1;
         self.raw.clear();
@@ -689,6 +807,11 @@ impl Spool {
     /// The spool file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The open spool file, for the store to read from (positional reads).
+    pub fn file(&self) -> &File {
+        &self.file
     }
 
     /// Reads the bytes at `off` (all of `buf`).
@@ -760,6 +883,7 @@ pub struct SnapshotReader<R> {
     len: u64,
     hasher: &'static dyn ObjectHasher,
     page_bytes: usize,
+    role: u8,
     origin: Origin,
     secs: [Sec; 3],
     roots: Vec<u8>,
@@ -848,22 +972,19 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
             read(roots_start, &mut r)?;
             r
         };
-        let mut want = [0u8; HEAD];
-        want[..8].copy_from_slice(MAGIC);
-        want[8..12].copy_from_slice(&FORMAT.to_le_bytes());
-        want[12] = hasher.tag();
-        want[16..20].copy_from_slice(&(page_bytes as u32).to_le_bytes());
         // The head of an object that the first read does not hold is not
-        // read: its bytes follow from the tail, and no lookup uses them. So
-        // the open of a large object is one read (#524, D-7).
-        if first == len && buf[..HEAD] != want {
-            return Err(bad());
-        }
-        let mut check = blake3::Hasher::new();
-        check.update(&want);
-        check.update(&roots);
-        check.update(&tail[..T_HASH]);
-        if check.finalize().as_bytes()[..16] != tail[T_HASH..T_MAGIC] {
+        // read: its bytes follow from the tail and the role, and no lookup
+        // uses them. So the open of a large object is one read (#524, D-7).
+        // The role is the one whose head gives the tail hash.
+        let hashes = |role: u8| {
+            let mut check = blake3::Hasher::new();
+            check.update(&head_of(hasher.tag(), role, page_bytes));
+            check.update(&roots);
+            check.update(&tail[..T_HASH]);
+            check.finalize().as_bytes()[..16] == tail[T_HASH..T_MAGIC]
+        };
+        let role = [ROLE_SNAP, ROLE_LIST_INDEX, ROLE_LIST_PAGE].into_iter().find(|r| hashes(*r)).ok_or_else(bad)?;
+        if first == len && buf[..HEAD] != head_of(hasher.tag(), role, page_bytes) {
             return Err(bad());
         }
         let origin = Origin {
@@ -877,6 +998,7 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
             len,
             hasher,
             page_bytes,
+            role,
             origin,
             secs,
             roots,
@@ -898,6 +1020,12 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
     /// The bytes of the pages in the cache now (0 with no cache).
     pub fn cache_bytes(&self) -> usize {
         self.cache.as_ref().map_or(0, crate::snap_file::PageCache::bytes)
+    }
+
+    /// The role of the object: [`ROLE_SNAP`], [`ROLE_LIST_INDEX`] or
+    /// [`ROLE_LIST_PAGE`].
+    pub fn role(&self) -> u8 {
+        self.role
     }
 
     /// The origin in the tail.
@@ -1178,7 +1306,69 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
     /// The node ids in order, as a cursor (for a merge walk of two objects).
     /// It holds one page and one index page.
     pub fn node_ids(&self) -> NodeIds<'_, R> {
-        NodeIds { r: self, walk: Walk::new(NODES), page: Arc::new(Vec::new()), at: 0, last: None }
+        NodeIds { r: self, c: NodeCursor::default() }
+    }
+
+    /// The next node of a walk of all nodes in id order (id, kind, bytes),
+    /// or `None` at the end. The cursor holds one page and one index page;
+    /// the bytes are not checked against the id (the page hash checks them).
+    pub fn next_node(&self, c: &mut NodeCursor) -> Result<Option<(ObjectId, u8, Vec<u8>)>> {
+        Ok(self.advance(c)?.map(|(id, kind, at)| (id, kind, c.page[at].to_vec())))
+    }
+
+    /// One step of a node walk: the id, the kind and the range of the bytes
+    /// in the page of the cursor.
+    fn advance(&self, c: &mut NodeCursor) -> Result<Option<(ObjectId, u8, std::ops::Range<usize>)>> {
+        while c.at >= c.page.len() {
+            c.page = Arc::new(Vec::new());
+            match c.walk.next(self)? {
+                Some(p) => c.page = p,
+                None => return Ok(None),
+            }
+            c.at = 0;
+        }
+        let (id, kind, bytes) = node_at(&c.page, c.at)?;
+        let at = c.at + NODE_HEAD..c.at + NODE_HEAD + bytes.len();
+        c.at = at.end;
+        if c.last.is_some_and(|l| l >= id) {
+            return Err(Error::Store(corrupt("snapshot.order")));
+        }
+        c.last = Some(id);
+        Ok(Some((id, kind, at)))
+    }
+}
+
+/// The place of a walk of the dictionary pages of an object
+/// ([`SnapshotReader::next_dict_page`]).
+pub struct DictCursor(Walk);
+
+impl Default for DictCursor {
+    fn default() -> Self {
+        DictCursor(Walk::new(DICT))
+    }
+}
+
+impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
+    /// The packs (key, length) of the next page of the dictionary, or `None`
+    /// at the end. One page is in RAM at a time.
+    pub fn next_dict_page(&self, c: &mut DictCursor) -> Result<Option<Vec<(ObjectId, u64)>>> {
+        let Some(page) = c.0.next(self)? else { return Ok(None) };
+        Ok(Some((0..page.len()).step_by(DICT_ENTRY).map(|at| (id_at(&page, at), u64_at(&page, at + ID))).collect()))
+    }
+}
+
+/// The place of a walk of all nodes of an object
+/// ([`SnapshotReader::next_node`]).
+pub struct NodeCursor {
+    walk: Walk,
+    page: Arc<Vec<u8>>,
+    at: usize,
+    last: Option<ObjectId>,
+}
+
+impl Default for NodeCursor {
+    fn default() -> Self {
+        NodeCursor { walk: Walk::new(NODES), page: Arc::new(Vec::new()), at: 0, last: None }
     }
 }
 
@@ -1223,30 +1413,13 @@ impl Walk {
 /// A cursor over the node ids of an object, in order.
 pub struct NodeIds<'a, R> {
     r: &'a SnapshotReader<R>,
-    walk: Walk,
-    page: Arc<Vec<u8>>,
-    at: usize,
-    last: Option<ObjectId>,
+    c: NodeCursor,
 }
 
 impl<R: Fn(u64, &mut [u8]) -> Result<()>> NodeIds<'_, R> {
     /// The next node id, or `None` at the end.
     #[allow(clippy::should_implement_trait, reason = "a fallible cursor: next gives a Result, so it is not an Iterator")]
     pub fn next(&mut self) -> Result<Option<ObjectId>> {
-        while self.at >= self.page.len() {
-            self.page = Arc::new(Vec::new());
-            match self.walk.next(self.r)? {
-                Some(p) => self.page = p,
-                None => return Ok(None),
-            }
-            self.at = 0;
-        }
-        let (id, _, bytes) = node_at(&self.page, self.at)?;
-        self.at += NODE_HEAD + bytes.len();
-        if self.last.is_some_and(|l| l >= id) {
-            return Err(Error::Store(corrupt("snapshot.order")));
-        }
-        self.last = Some(id);
-        Ok(Some(id))
+        Ok(self.r.advance(&mut self.c)?.map(|(id, _, _)| id))
     }
 }

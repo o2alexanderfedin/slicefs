@@ -20,6 +20,7 @@ mod index;
 mod manual_clock;
 pub mod liveness;
 mod pack;
+pub mod pack_list;
 mod reader;
 mod record;
 pub mod snapshot;

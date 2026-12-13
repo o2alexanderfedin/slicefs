@@ -7,8 +7,25 @@ pub mod sim;
 pub use log_home::{MemHome, VirtualClock};
 
 use crate::error::Result;
+use crate::record::Commit;
 use crate::{ObjectId, Reader, Refs, Writer};
+use storage::PackName;
 use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
+
+/// Publishes a tag whose pack list has `packs` (in rising order of the
+/// key) and whose record has no inline pack, through the steps of a tag of
+/// `w`. It does not check that the packs are there (D-10 tests: a list of
+/// synthetic names). Gives the commit and the most entries that the list
+/// builder held.
+pub fn publish_listed(
+    w: &Writer,
+    tag: &str,
+    root: ObjectId,
+    kind: u8,
+    packs: &mut dyn Iterator<Item = PackName>,
+) -> Result<(Commit, usize)> {
+    w.publish_list(tag, root, kind, b"", packs)
+}
 
 /// Random numbers from a seed.
 pub struct Rng(u64);
