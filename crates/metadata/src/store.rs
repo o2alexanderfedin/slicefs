@@ -52,7 +52,7 @@ use crate::store_io::{NodeRead, NodeReader, NodeWrite, NodeWriter};
 use chunk_store::ChunkStore;
 use slicefs_traits::metadata::{DirEntry, InodeId, InodeMeta, MetaError, MetadataStore};
 
-use crate::commit::{Commit, MAX_MESSAGE, write_commit};
+use crate::commit::{Commit, View, MAX_MESSAGE, write_commit};
 use crate::store_io::StoreIo;
 use crate::pmap::{MapTree, Taken, TreeIo};
 use crate::wal::{Lsn, WalCut, WalEntry, WalError, WalStrategy};
@@ -387,11 +387,14 @@ struct RefState {
     node_id: [u8; 16],
     head: Option<(ObjectKey, ObjectKey)>,
     note: Vec<u8>,
+    /// The view of the next commit (`set_next_view`). The next commit takes
+    /// it, also when it writes no commit object.
+    next_view: Option<View>,
 }
 
 impl RefState {
     fn detached() -> Self {
-        RefState { node_id: [0; 16], head: None, note: Vec::new() }
+        RefState { node_id: [0; 16], head: None, note: Vec::new(), next_view: None }
     }
 }
 
@@ -1304,7 +1307,9 @@ impl DictMetadataStore {
         // and the head stays; the branch still gets that head again, so it
         // covers the records before the cut.
         let (commit_key, commit_time, parent) = {
-            let r = self.refs.lock();
+            let mut r = self.refs.lock();
+            // The view is for this commit only: an unchanged tree drops it.
+            let view = r.next_view.take();
             match r.head {
                 Some((c, t)) if t == root_digest => (c, None, None),
                 head => {
@@ -1314,7 +1319,7 @@ impl DictMetadataStore {
                         time: self.now_secs(),
                         node: r.node_id,
                         message: p.message.take(),
-                        view: None,
+                        view,
                     };
                     drop(r);
                     let parent = commit.parents.first().copied();
@@ -1433,6 +1438,15 @@ impl DictMetadataStore {
     pub fn commit_head(&self) -> Result<ObjectKey, MetaError> {
         self.commit()?;
         self.head_commit().ok_or_else(|| MetaError::Corrupted("commit: no head commit after a commit".into()))
+    }
+
+    /// The view of the commit object of the next commit (D-1 of Phase 49: a
+    /// seed with `--tar-view` sets the canonical tar view of the tree that
+    /// it commits). Only the next commit uses it, then it is gone. When the
+    /// next commit writes no commit object (its tree is the tree of the
+    /// head, CMT-02), the view is dropped, as the message is.
+    pub fn set_next_view(&self, view: Option<View>) {
+        self.refs.lock().next_view = view;
     }
 
     /// Make this store the state of a branch with head `init.head`, node id

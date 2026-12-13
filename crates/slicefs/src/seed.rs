@@ -19,6 +19,10 @@
 //!   text of its ID. A name that a tag of the same tree has already is a
 //!   success (D-6 of Phase 49).
 //!
+//! With `--tar-view`, the seed also stores the canonical tar of the stored
+//! tree as a view (`crate::tar::view`, D-1 of Phase 49) before the commit,
+//! and the commit object links it.
+//!
 //! Both writers renew their lease from a [`RenewThread`] (R-2), so a seed
 //! that runs longer than the lease (`Tuning::expire`) keeps its packs against
 //! a collector.
@@ -125,6 +129,9 @@ pub struct SeedOptions {
     /// `--jobs`: the files whose content the seed chunks and stores at the
     /// same time. `None`: [`default_jobs`].
     pub jobs: Option<usize>,
+    /// `--tar-view`: store the canonical tar of the seeded tree as a view
+    /// that the commit object links (D-1 of Phase 49).
+    pub tar_view: bool,
 }
 
 /// The default of [`SeedOptions::name_budget`]: 65,536 names (16 MiB of
@@ -175,6 +182,8 @@ pub struct SeedStats {
     pub jobs_in_flight_high_water: usize,
     /// The most results that waited in the reorder buffer at one time.
     pub reorder_high_water: usize,
+    /// The counts of the tar view (`--tar-view`), or `None`.
+    pub view: Option<crate::tar::view::ViewStats>,
 }
 
 /// Import a directory tree rooted at `source_dir` into a CAS store at `store_path`.
@@ -383,6 +392,15 @@ fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps
     let made = fill(seed, &io, &cs, &note).and_then(|(commit, stats)| Ok((publish_root(&refs, &cs, &engine_name, commit, &note)?, stats)));
     let (existing, stats) = finish(&cs, renew, &target, made)?;
     match existing {
+        // A tag never changes: a tag of the same tree with no view cannot
+        // get the view that `--tar-view` asks for.
+        Some(info) if seed.opts.tar_view && !tag_has_view(seed.app, seed.store, &info)? => {
+            return Err(format!(
+                "the tag {} exists with the same tree but has no tar view; use another name",
+                crate::roots::printable(&engine_name)
+            )
+            .into());
+        }
         Some(info) => {
             eprintln!("{}", crate::roots::existed_note(&info));
             println!("{}", tag_line(&info.id, info.props.name.as_deref()));
@@ -390,6 +408,15 @@ fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps
         None => println!("{}", tag_line(&props.id, props.name.as_deref())),
     }
     Ok(stats)
+}
+
+/// True when the commit of the tag `info` links a tar view. A short read of
+/// the tag (no hold): it reads the commit object only.
+fn tag_has_view(app: &(impl StoreOpener + Hashers), store: &Path, info: &metadata::names::RefInfo) -> SeedResult<bool> {
+    let (io, engine) = crate::open::store_io_read_tag(app, store, &info.engine_name, false)?;
+    let head = metadata::commit::read_head(io.store(), &engine)?;
+    let bytes = metadata::store_io::get_object(io.store(), &head.commit)?;
+    Ok(metadata::commit::Commit::decode(&bytes)?.view.is_some())
 }
 
 /// The tag `engine_name` of the commit object `commit` (note `note`) from the
@@ -454,11 +481,36 @@ fn fill(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, io: &Arc<Mutex
     // Walk the source: its root maps to inode 1 (the pre-created root dir).
     let opts = seed.opts;
     let scratch = opts.scratch.clone().unwrap_or_else(|| std::env::temp_dir().join("slicefs-seed"));
-    let stats = seed_tree(seed.source, &meta_store, cs, opts, scratch)?;
+    let mut stats = seed_tree(seed.source, &meta_store, cs, opts, scratch)?;
+
+    // The tar view (D-1 of Phase 49): the canonical tar of the tree that was
+    // just stored, made before the commit, so the commit object links it.
+    if opts.tar_view {
+        // Its scratch folder is new for this run, in `--scratch` or else in
+        // the temp folder itself: no fixed shared folder is made for it.
+        let base = opts.scratch.clone().unwrap_or_else(std::env::temp_dir);
+        stats.view = Some(store_view(&meta_store, cs, &base, opts.link_budget.unwrap_or(DEFAULT_LINK_BUDGET))?);
+    }
 
     // Commit the metadata nodes into the chunk store; get the root key.
     meta_store.commit()?;
     Ok((meta_store.head_commit().ok_or("seed: the commit wrote no commit object")?, stats))
+}
+
+/// Stores the tar view of the tree of `meta` and sets it as the view of the
+/// next commit. The hard-link map of the walk spills into a folder of its
+/// own in `base` (its files have no name), and the folder goes when the view
+/// is made.
+fn store_view(meta: &DictMetadataStore, cs: &Content, base: &Path, link_budget: usize) -> SeedResult<crate::tar::view::ViewStats> {
+    std::fs::create_dir_all(base).map_err(|e| format!("seed: scratch folder {}: {e}", base.display()))?;
+    let scratch = tempfile::Builder::new()
+        .prefix("slicefs-view-")
+        .tempdir_in(base)
+        .map_err(|e| format!("seed: scratch folder in {}: {e}", base.display()))?;
+    let walk = crate::tar::tree::WalkOptions { scratch: scratch.path().to_path_buf(), link_budget };
+    let (root, _, view) = crate::tar::view::build_view(meta, cs, &walk).map_err(|e| format!("seed: the tar view: {e}"))?;
+    meta.set_next_view(Some(metadata::commit::View { kind: metadata::commit::VIEW_TAR_V1, root }));
+    Ok(view)
 }
 
 /// The snapshot objects of the refs of `--dedup-from`, in their order. A ref

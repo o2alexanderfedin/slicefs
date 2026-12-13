@@ -1,5 +1,5 @@
 //! The `root` commands: `list`, `create`, `set`, `unset`, `clone`, `delete`,
-//! `log` and `commit` of the refs of a store.
+//! `log`, `commit` and `tar` of the refs of a store.
 //!
 //! A SliceFS branch is an engine branch and a SliceFS tag is an engine tag; a
 //! pin is the engine tag `pin/<uuid>` (`metadata::names`). A ref change is one
@@ -663,6 +663,169 @@ pub fn commit(
         None
     };
     print_committed(&Committed { id: info.id.to_string(), commit: info.commit_key().to_hex(), new, tag, existed }, message.is_some(), json)
+}
+
+// ── root tar ──────────────────────────────────────────────────────────────────
+
+/// Where the bytes of `root tar` came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TarFrom {
+    /// The stored tar view of the commit.
+    View,
+    /// A canonical stream of the tree of the commit.
+    Stream,
+}
+
+/// The size of the output buffer of `root tar`: its RAM does not grow with
+/// the size of the tar.
+const TAR_OUT_BUF: usize = 64 * 1024;
+
+/// OBJ-07: `root tar`. Writes the canonical tar of the commit of the ref that
+/// `sel` names to the file `out`, or to stdout (no `out`, or `-`). See
+/// [`write_tar`]. On an error the output file is removed: it holds a part of
+/// an archive. A closed stdout (`| head -c 512`) is the `io::Error` of kind
+/// `BrokenPipe`, which `main` ends with exit code 0.
+pub fn tar(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: &str, out: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    match out {
+        Some(path) if path != Path::new("-") => {
+            // The file is made at the first byte of the tar: a ref that does
+            // not resolve or open leaves a file of that name as it was.
+            let mut w = OutWriter::new(LazyFile { path, file: None });
+            let made = write_tar(app, store, sel, &mut w).and_then(|_| w.finish().map_err(Into::into));
+            if let Err(e) = made {
+                let made_file = w.w.get_ref().file.is_some();
+                drop(w);
+                if made_file {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(e);
+            }
+            Ok(())
+        }
+        _ => {
+            let mut w = OutWriter::new(io::stdout().lock());
+            match write_tar(app, store, sel, &mut w).and_then(|_| w.finish().map_err(Into::into)) {
+                Ok(()) => Ok(()),
+                Err(e) => Err(w.broken_pipe().map_or(e, Into::into)),
+            }
+        }
+    }
+}
+
+/// The output file of `root tar -o FILE`, made (or truncated) at the first
+/// write.
+struct LazyFile<'a> {
+    path: &'a Path,
+    file: Option<std::fs::File>,
+}
+
+impl Write for LazyFile<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let file = match &mut self.file {
+            Some(f) => f,
+            None => {
+                let f = std::fs::File::create(self.path).map_err(|e| io::Error::new(e.kind(), format!("root tar: {}: {e}", self.path.display())))?;
+                self.file.insert(f)
+            }
+        };
+        file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.as_mut().map_or(Ok(()), Write::flush)
+    }
+}
+
+/// The output of `root tar` through a fixed buffer. It keeps the kind of the
+/// first write error, so a closed stdout stays a `BrokenPipe` error also when
+/// a tar error wraps it.
+struct OutWriter<W: Write> {
+    w: io::BufWriter<W>,
+    failed: Option<io::ErrorKind>,
+}
+
+impl<W: Write> OutWriter<W> {
+    fn new(w: W) -> Self {
+        OutWriter { w: io::BufWriter::with_capacity(TAR_OUT_BUF, w), failed: None }
+    }
+
+    /// Writes the buffered bytes out.
+    fn finish(&mut self) -> io::Result<()> {
+        let r = self.w.flush();
+        self.note(r)
+    }
+
+    /// A `BrokenPipe` error when a write found the reader gone.
+    fn broken_pipe(&self) -> Option<io::Error> {
+        (self.failed == Some(io::ErrorKind::BrokenPipe)).then(|| io::Error::from(io::ErrorKind::BrokenPipe))
+    }
+
+    fn note<T>(&mut self, r: io::Result<T>) -> io::Result<T> {
+        if let Err(e) = &r {
+            self.failed.get_or_insert(e.kind());
+        }
+        r
+    }
+}
+
+impl<W: Write> Write for OutWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let r = self.w.write(buf);
+        self.note(r)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.finish()
+    }
+}
+
+/// The bytes of `root tar` into `out`: the commit that the ref `sel` names
+/// now (a branch, a temporary branch, a tag or a pin), with a hold, so a
+/// collector on any machine keeps it while the command reads, also when the
+/// ref is deleted. A commit with a tar view (D-1 of Phase 49) gives the bytes
+/// of the view; any other commit gives the canonical stream of its tree
+/// (OBJ-07). The two are the same bytes for the same tree. The scratch files
+/// of the walk (the hard-link map past its RAM budget) go into a folder of
+/// their own in the temp folder, which goes at the end.
+///
+/// On a tag, the open is one GET of the snapshot object and no read of a
+/// pack table (D-7): the view and the tree are read from the packs that the
+/// snapshot object lists.
+pub fn write_tar(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: &str, out: &mut dyn Write) -> Result<TarFrom, Box<dyn Error>> {
+    let refs = crate::open::ref_map(app, store)?;
+    let info = refs.resolve(sel, |_| true)?;
+    let branch = matches!(info.kind, RefKind::Branch | RefKind::Temp);
+    let (io, engine) = crate::open::store_io_read_ref(app, store, &info.engine_name, branch, true)
+        .map_err(|e| format!("root tar: the commit of {} cannot be opened: {e}", printable(sel)))?;
+    let cs = std::sync::Arc::clone(io.store());
+    let renew = crate::lease::RenewThread::start_hold(std::sync::Arc::clone(&cs), info.engine_name.clone(), crate::lease::stderr_sink());
+    let made = tar_of_commit(io, &engine, out);
+    // The hold ends: the renew thread first, then the front gives it back.
+    drop(renew);
+    let closed = cs.close();
+    let from = made?;
+    closed?;
+    Ok(from)
+}
+
+/// [`write_tar`] of the engine commit `engine`, read through `io`.
+fn tar_of_commit(io: metadata::store_io::StoreIo, engine: &storage_engine::Commit, out: &mut dyn Write) -> Result<TarFrom, Box<dyn Error>> {
+    use crate::tar::{tree, view};
+    let cs = std::sync::Arc::clone(io.store());
+    let head = metadata::commit::read_head(&cs, engine)?;
+    let bytes = metadata::store_io::get_object(&cs, &head.commit).map_err(|e| format!("root tar: the commit object cannot be read: {e}"))?;
+    let commit = metadata::commit::Commit::decode(&bytes)?;
+    if let Some(v) = commit.view.filter(|v| v.kind == metadata::commit::VIEW_TAR_V1) {
+        view::read_view(&cs, &v.root, out)?;
+        return Ok(TarFrom::View);
+    }
+    let meta = metadata::store::DictMetadataStore::load_from_root(std::sync::Arc::new(std::sync::Mutex::new(io)), &commit.tree)?;
+    let scratch = tempfile::Builder::new().prefix("slicefs-tar-").tempdir().map_err(|e| format!("root tar: scratch folder: {e}"))?;
+    let opts = tree::WalkOptions { scratch: scratch.path().to_path_buf(), ..tree::WalkOptions::default() };
+    let mut sink = tree::StreamSink::new(out, &cs);
+    tree::walk_tree_with(&meta, &cs, &mut sink, &opts)?;
+    sink.into_inner()?;
+    Ok(TarFrom::Stream)
 }
 
 // ── root list ─────────────────────────────────────────────────────────────────
