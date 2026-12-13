@@ -299,6 +299,12 @@ pub struct Tuning {
     /// value: an entry that does not fit is dropped, and a dropped entry only
     /// stores a duplicate.
     pub dedup_map_bytes: usize,
+    /// The most bytes of the page caches of the base snapshots of a lean
+    /// writer, for all its bases (see [`crate::dedup::BaseLookup`], D-9 of
+    /// Phase 49): each base gets an equal part. A lookup of an object that
+    /// the dedup map does not have reads one page of the location table of
+    /// a base (and one of its dictionary); a kept page is not read again.
+    pub base_page_cache_bytes: usize,
 }
 
 impl Default for Tuning {
@@ -328,6 +334,7 @@ impl Default for Tuning {
             snapshot_cache: 64 << 20,
             dedup_snapshots: 2,
             dedup_map_bytes: 16 << 20,
+            base_page_cache_bytes: 32 << 20,
         }
     }
 }
