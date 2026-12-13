@@ -561,6 +561,12 @@ fn seal(
     Ok((file, key, len))
 }
 
+/// Gives the next node entry (id, bytes) of a sorted object, or `None`.
+pub(crate) type NodeSource<'a> = dyn FnMut() -> Result<Option<([u8; ID], Vec<u8>)>> + 'a;
+/// Gives the next dictionary entry (key, length) of a sorted object, or
+/// `None`.
+pub(crate) type DictSource<'a> = dyn FnMut() -> Result<Option<([u8; ID], u64)>> + 'a;
+
 /// Writes an object of `role` whose parts come sorted, with no sort and no
 /// node scratch file: the pack-list objects (`pack_list.rs`). `nodes` gives
 /// the node entries (id, bytes; kind 0) and `dict` the dictionary entries
@@ -573,8 +579,8 @@ pub(crate) fn write_sorted(
     cfg: &SnapshotCfg,
     origin: Origin,
     role: u8,
-    nodes: &mut dyn FnMut() -> Result<Option<([u8; ID], Vec<u8>)>>,
-    dict: &mut dyn FnMut() -> Result<Option<([u8; ID], u64)>>,
+    nodes: &mut NodeSource<'_>,
+    dict: &mut DictSource<'_>,
 ) -> Result<Spool> {
     cfg.check()?;
     let work = TmpDir::new(dir)?;

@@ -51,7 +51,7 @@
 use crate::error::{Error, Result, bad, corrupt};
 use crate::pack::{ID, u64_at};
 use crate::record::Commit;
-use crate::snapshot::{self, DictCursor, FIRST_READ, NodeCursor, Origin, ROLE_LIST_INDEX, ROLE_LIST_PAGE, ROLE_SNAP, SnapshotReader};
+use crate::snapshot::{self, DictCursor, DictSource, FIRST_READ, NodeCursor, NodeSource, Origin, ROLE_LIST_INDEX, ROLE_LIST_PAGE, ROLE_SNAP, SnapshotReader};
 use crate::store::Store;
 use object_core::extsort::{MERGE_FAN_IN, SortCfg, Sorter, TmpDir};
 use std::sync::Arc;
@@ -107,8 +107,8 @@ fn store_object(
     store: &Store,
     origin: Origin,
     role: u8,
-    nodes: &mut dyn FnMut() -> Result<Option<([u8; ID], Vec<u8>)>>,
-    dict: &mut dyn FnMut() -> Result<Option<([u8; ID], u64)>>,
+    nodes: &mut NodeSource<'_>,
+    dict: &mut DictSource<'_>,
 ) -> Result<SnapName> {
     let spool = snapshot::write_sorted(&store.scratch, store.hasher, &store.t.snapshot, origin, role, nodes, dict)?;
     let name = SnapName { key: PackKey(spool.key.0), len: spool.len };
