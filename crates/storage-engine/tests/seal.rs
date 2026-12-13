@@ -381,6 +381,52 @@ fn a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy() {
     }
 }
 
+/// A writer that waits for slots ([`storage_engine::Writer::wait_for_slots`],
+/// a seed) never gives `Busy`: its put waits for a free upload slot with no
+/// clock wait (the clock moves far past `slot_wait`), and it works when an
+/// upload ends.
+#[test]
+fn a_writer_that_waits_for_slots_gives_no_busy() {
+    let _dog = watchdog("a_writer_that_waits_for_slots_gives_no_busy", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let wait = Duration::from_secs(10);
+    let mut s = store(&m, Tuning { pack_objects: 1, seals_in_flight: 2, slot_wait: wait, ..Tuning::default() });
+    let manual = ManualClock::new();
+    let spy = Spy::new(manual.clone());
+    s.clock = spy.clone();
+    let w = branch(&s);
+    w.wait_for_slots();
+    let data: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 70, OBJECT)).collect();
+    m.hold_writes(true);
+    std::thread::scope(|sc| {
+        // Each put after the first fills a pack, and its upload waits.
+        let a = sc.spawn(|| {
+            w.put(&data[0]).unwrap();
+            w.put(&data[1]).unwrap();
+        });
+        wait_held(&m, 1);
+        let b = sc.spawn(|| {
+            w.put(&data[2]).unwrap();
+        });
+        wait_held(&m, 2);
+        // Both slots are taken: this put waits for one.
+        let c = sc.spawn(|| w.put(&data[3]));
+        let id = c.thread().id();
+        until(&|| "the put does not wait for a slot".to_string(), || w.slot_waits() >= 1);
+        for _ in 0..10 {
+            manual.advance(wait);
+        }
+        assert_eq!(m.held_writes(), 2, "the held uploads did not end");
+        m.hold_writes(false);
+        a.join().unwrap();
+        b.join().unwrap();
+        let got = c.join().unwrap().expect("the put waited for a slot: no Busy");
+        assert!(!spy.has_sliced(id), "the put waited on the clock");
+        assert_eq!(w.get(&got).unwrap(), data[3]);
+    });
+    w.flush().unwrap();
+}
+
 /// The slot wait reads the store clock: on a `ManualClock` store, a put that
 /// waits for a slot gives `Busy` when the test moves the clock past
 /// `slot_wait`, with no real wait. The held uploads never end.
