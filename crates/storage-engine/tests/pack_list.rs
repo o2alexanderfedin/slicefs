@@ -4,7 +4,7 @@
 //! Each test runs on the memory backend, on a `ManualClock`, and has a
 //! real-time watchdog.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use storage::mem_shared::MemShared;
@@ -431,4 +431,80 @@ fn a_round_frees_a_list_that_no_commit_names() {
     w.close().unwrap();
     let r = Reader::open_branch(&s, "b", false).unwrap();
     r.get(&heads[2].root).unwrap();
+}
+
+/// The memory backend with a count of the reads of snap/ objects and of
+/// pack tables (a read that ends at the end of a pack).
+struct Counting {
+    m: Arc<MemShared>,
+    snap_reads: AtomicUsize,
+    table_reads: AtomicUsize,
+}
+
+impl SharedPacks for Counting {
+    fn max_pack(&self) -> u64 {
+        self.m.max_pack()
+    }
+    fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        self.m.write(name, data)
+    }
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        if off + buf.len() as u64 >= name.len {
+            self.table_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        self.m.read(name, off, buf)
+    }
+    fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+        SharedPacks::remove(&*self.m, names)
+    }
+    fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.each(f)
+    }
+    fn snap_write(&self, name: SnapName, from: &std::fs::File) -> storage::Result<()> {
+        self.m.snap_write(name, from)
+    }
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.snap_reads.fetch_add(1, Ordering::SeqCst);
+        self.m.snap_read(name, off, buf)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[SnapName]) -> storage::Result<()> {
+        self.m.snap_remove(names)
+    }
+}
+
+/// D-10: the open of a plain reader reads no list object and no pack
+/// table; its first lookup reads the list, and the next ones do not read it
+/// again. A reader that reads only its commit reads nothing of the list.
+#[test]
+fn a_plain_reader_reads_its_list_at_the_first_lookup() {
+    let _dog = watchdog("a_plain_reader_reads_its_list_at_the_first_lookup", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let c = Arc::new(Counting { m: m.clone(), snap_reads: AtomicUsize::new(0), table_reads: AtomicUsize::new(0) });
+    let mut s = Store::new(c.clone(), m.clone(), std::env::temp_dir());
+    let clock: Arc<dyn Clock> = ManualClock::new();
+    s.clock = clock;
+    s.t.pack_list = SMALL;
+    s.t.small_object_max = 32;
+    s.t.large_object_min = 64;
+    let w = Writer::open(&s).unwrap();
+    let (root, ids) = tree(&w, 1, 300);
+    let tag = w.publish("t", root, 1, b"").unwrap();
+    w.close().unwrap();
+    assert!(objects(&s, tag.list.unwrap()).len() > 2, "an index and its pages");
+
+    let reads = || (c.snap_reads.swap(0, Ordering::SeqCst), c.table_reads.swap(0, Ordering::SeqCst));
+    reads();
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    assert_eq!(r.commit(), &tag);
+    assert_eq!(reads(), (0, 0), "the open reads no list object and no pack table");
+    r.get(&root).unwrap();
+    let (snaps, tables) = reads();
+    assert!(snaps > 0 && tables > 0, "the first lookup reads the list and the tables: {snaps} {tables}");
+    for id in &ids {
+        r.get(id).unwrap();
+    }
+    assert_eq!(reads().0, 0, "the next lookups do not read the list again");
 }

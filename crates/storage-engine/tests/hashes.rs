@@ -113,12 +113,7 @@ fn an_object_of_another_hash_in_a_pack_is_corrupt() {
         blob(5)
     );
     let second = mem_store(&m, &Sha256);
-    // The pack-list object of the commit (D-10) is of the other hash too:
-    // the open is damage, or each read is.
-    let r = match Reader::open_branch(&second, "b", false) {
-        Err(Error::Corrupt(_)) => return,
-        r => r.unwrap(),
-    };
+    let r = Reader::open_branch(&second, "b", false).unwrap();
     let got = r.get(&id);
     assert!(
         matches!(&got, Err(Error::Corrupt(_))) || is_unreadable(&got),
