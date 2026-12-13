@@ -1,19 +1,23 @@
-//! A tag gets a snapshot metadata object; a pin and a clone do not (OBJ-02,
-//! D-16). `slicefs root commit --snapshot` makes its tag through
-//! `RefMap::tag`, so these tests cover it too.
+//! A tag gets a snapshot metadata object, also a tag made by a clone (#525);
+//! a pin and a branch clone do not (OBJ-02, D-16). `slicefs root commit
+//! --snapshot` makes its tag through `RefMap::tag`, so these tests cover it
+//! too. A second tag of a name is a success only for the same tree (D-6).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use chunk_store::ChunkStore;
 use metadata::commit::read_head;
-use metadata::names::{Fresh, LogItem, Props, RefId, RefInfo, RefKind, RefMap};
+use metadata::names::{Fresh, LogItem, Props, RefError, RefId, RefInfo, RefKind, RefMap};
+use metadata::refs::SliceRefs;
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
-use storage::SnapName;
+use storage::{Listed, PackName, SharedPacks, SnapName};
+use storage_engine::{CollectOptions, ManualClock, collect};
 use tempfile::TempDir;
 
 const NODE: [u8; 16] = [7; 16];
@@ -58,6 +62,20 @@ fn source(dir: &std::path::Path, name: &str, files: &[&str]) {
     }
     meta.shutdown_wal().unwrap();
     drop(meta);
+    cs.close().unwrap();
+}
+
+/// A branch `name` with one commit object of the tree `tree`: another commit
+/// of a tree that a commit of another branch has.
+fn same_tree_branch(dir: &std::path::Path, name: &str, tree: ObjectKey) {
+    let mut props = Props::new(RefId::new_v7(1_700_000_000_000, [8; 10]), RefKind::Branch, 1_700_000_000);
+    props.name = Some(name.to_owned());
+    let (mut io, _log) = StoreIo::open_on(dir, name).unwrap();
+    let cs = Arc::clone(io.store());
+    let c = metadata::commit::Commit { tree, parents: Vec::new(), time: 1_700_000_001, node: NODE, message: Some("the same tree".into()), view: None };
+    let key = metadata::commit::write_commit(&mut io, &c);
+    io.sync_written().unwrap();
+    cs.commit_plain(chunk_store::ObjectId(key.0), metadata::kinds::K_COMMIT, &props.encode().unwrap()).unwrap();
     cs.close().unwrap();
 }
 
@@ -126,11 +144,10 @@ fn a_tag_has_a_snapshot_object() {
     assert_eq!(snaps(&refs), want, "one object for each tag");
 }
 
-/// D-16: a pin (of the head and of an older commit) and a clone (a tag or a
-/// branch) get no snapshot object.
+/// D-16: a pin (of the head and of an older commit) gets no snapshot object.
 #[test]
-fn a_pin_and_a_clone_have_no_snapshot_object() {
-    let _dog = watchdog("a_pin_and_a_clone_have_no_snapshot_object", LIMIT);
+fn a_pin_has_no_snapshot_object() {
+    let _dog = watchdog("a_pin_has_no_snapshot_object", LIMIT);
     let dir = TempDir::new().unwrap();
     source(dir.path(), "src", &["a", "b"]);
     let refs = map(dir.path());
@@ -141,14 +158,204 @@ fn a_pin_and_a_clone_have_no_snapshot_object() {
         refs.pin(src.commit_key(), &src, None, None, fresh(1)).unwrap(),
         refs.pin(old, &src, None, None, fresh(2)).unwrap(),
     ];
-    let tag = refs.clone_ref(&src, RefKind::Tag, Some("copy-tag"), fresh(3)).unwrap();
-    let branch = refs.clone_ref(&src, RefKind::Branch, Some("copy"), fresh(4)).unwrap();
     let store = refs.store();
-    for p in pins.iter().chain([&tag]) {
+    for p in &pins {
         assert_eq!(store.tag(&p.engine_name).unwrap().snap, None, "{}", p.engine_name);
     }
-    assert_eq!(store.branch(&branch.engine_name).unwrap().snap, None);
     assert_eq!(files_of(&refs, &pins[1]), ["a"]);
-    assert_eq!(files_of(&refs, &tag), ["a", "b"]);
     assert!(snaps(&refs).is_empty(), "no snapshot object");
+}
+
+/// The packs of a directory store, with a count of the reads of pack tables
+/// (a read that ends at the end of a pack) and of snapshot objects.
+struct Counting {
+    inner: Arc<dyn SharedPacks>,
+    tables: AtomicUsize,
+    snap_reads: AtomicUsize,
+}
+
+impl SharedPacks for Counting {
+    fn max_pack(&self) -> u64 {
+        self.inner.max_pack()
+    }
+    fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        self.inner.write(name, data)
+    }
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        if off + buf.len() as u64 >= name.len {
+            self.tables.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.read(name, off, buf)
+    }
+    fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+        self.inner.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.each(f)
+    }
+    fn snap_write(&self, name: SnapName, from: &std::fs::File) -> storage::Result<()> {
+        self.inner.snap_write(name, from)
+    }
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.snap_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.snap_read(name, off, buf)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[SnapName]) -> storage::Result<()> {
+        self.inner.snap_remove(names)
+    }
+}
+
+/// A map of refs on the packs of `dir`, through a counter.
+fn counting_map(dir: &std::path::Path) -> (RefMap, Arc<Counting>) {
+    let opts = metadata::refs::options();
+    let mut store = ChunkStore::prepare(chunk_store::engine::dir_store(dir).unwrap(), &opts).unwrap();
+    let c = Arc::new(Counting { inner: store.packs.clone(), tables: AtomicUsize::new(0), snap_reads: AtomicUsize::new(0) });
+    store.packs = c.clone();
+    (RefMap::new(store, opts, dir.to_path_buf(), NODE, None), c)
+}
+
+/// #525: a tag made by a clone is a tag, so it gets a snapshot object, and a
+/// reader of the tag reads its tree from the object and reads no pack table.
+#[test]
+fn a_clone_tag_has_a_snapshot_object() {
+    let _dog = watchdog("a_clone_tag_has_a_snapshot_object", LIMIT);
+    let dir = TempDir::new().unwrap();
+    source(dir.path(), "src", &["a", "b"]);
+    let (refs, c) = counting_map(dir.path());
+    let src = refs.resolve("src", |_| true).unwrap();
+
+    let tag = refs.clone_ref(&src, RefKind::Tag, Some("copy-tag"), fresh(3)).unwrap();
+    let commit = refs.store().tag(&tag.engine_name).unwrap();
+    let snap = commit.snap.expect("the clone tag has a snapshot object");
+    assert_eq!(snaps(&refs), vec![snap], "one object, of the clone tag");
+    assert_eq!(tag.commit_key(), src.commit_key(), "the tag names the head of the source");
+
+    c.tables.store(0, Ordering::SeqCst);
+    c.snap_reads.store(0, Ordering::SeqCst);
+    assert_eq!(files_of(&refs, &tag), ["a", "b"]);
+    let (tables, snap_reads) = (c.tables.load(Ordering::SeqCst), c.snap_reads.load(Ordering::SeqCst));
+    eprintln!("reads: {tables} of pack tables, {snap_reads} of the snapshot object");
+    assert_eq!(tables, 0, "a reader of the clone tag reads no pack table");
+    assert!(snap_reads >= 1, "the reader read the snapshot object");
+}
+
+/// #525: a clone of kind branch stays plain: its head has no snapshot object.
+#[test]
+fn a_clone_branch_stays_plain() {
+    let _dog = watchdog("a_clone_branch_stays_plain", LIMIT);
+    let dir = TempDir::new().unwrap();
+    source(dir.path(), "src", &["a", "b"]);
+    let refs = map(dir.path());
+    let src = refs.resolve("src", |_| true).unwrap();
+
+    let branch = refs.clone_ref(&src, RefKind::Branch, Some("copy"), fresh(4)).unwrap();
+    assert_eq!(refs.store().branch(&branch.engine_name).unwrap().snap, None);
+    assert_eq!(files_of(&refs, &branch), ["a", "b"]);
+    assert!(snaps(&refs).is_empty(), "no snapshot object");
+}
+
+/// The tree of the commit object `commit`, read through a hold of `info`.
+fn tree_of(refs: &RefMap, info: &RefInfo, commit: ObjectKey) -> ObjectKey {
+    let cs = refs.open_front(info).unwrap();
+    let bytes = metadata::store_io::get_object(&cs, &commit).unwrap();
+    let _ = cs.close();
+    metadata::commit::Commit::decode(&bytes).unwrap().tree
+}
+
+/// D-6: a second tag of a name that a tag of the same tree has is a success.
+/// It gives the existing tag, and nothing new is made: the same commit again
+/// (a retry), and another commit object of the same tree (the head of another
+/// branch).
+#[test]
+fn same_name_same_tree_is_a_success() {
+    let _dog = watchdog("same_name_same_tree_is_a_success", LIMIT);
+    let dir = TempDir::new().unwrap();
+    source(dir.path(), "src", &["a", "b"]);
+    let tree = {
+        let refs = map(dir.path());
+        let src = refs.resolve("src", |_| true).unwrap();
+        tree_of(&refs, &src, src.commit_key())
+    };
+    same_tree_branch(dir.path(), "src2", tree);
+    let refs = map(dir.path());
+    let src = refs.resolve("src", |_| true).unwrap();
+    let src2 = refs.resolve("src2", |_| true).unwrap();
+    assert_ne!(src.commit_key(), src2.commit_key(), "two commit objects");
+    assert_eq!(tree_of(&refs, &src, src.commit_key()), tree_of(&refs, &src2, src2.commit_key()), "of the same tree");
+
+    let first = refs.tag(Some("n"), src.commit_key(), &src, fresh(1)).unwrap();
+    let made = snaps(&refs);
+    assert_eq!(made.len(), 1);
+    let again = refs.tag(Some("n"), src.commit_key(), &src, fresh(2)).unwrap();
+    assert_eq!(again.id, first.id, "the same commit again gives the existing tag");
+    assert_ne!(again.id, fresh(2).id());
+    let other = refs.tag(Some("n"), src2.commit_key(), &src2, fresh(3)).unwrap();
+    assert_eq!(other.id, first.id, "another commit of the same tree gives the existing tag");
+    assert_eq!(other.commit_key(), src.commit_key(), "the tag still names its first commit");
+    let clone = refs.clone_ref(&src2, RefKind::Tag, Some("n"), fresh(4)).unwrap();
+    assert_eq!(clone.id, first.id, "a clone tag of the same tree gives the existing tag");
+    assert_eq!(snaps(&refs), made, "nothing new is made");
+    assert_eq!(refs.same_tree_tag("n", &tree_of(&refs, &src, src.commit_key())).unwrap().map(|i| i.id), Some(first.id));
+}
+
+/// D-6: a second tag of a name at a commit of another tree is `NameTaken`,
+/// and nothing is made.
+#[test]
+fn same_name_other_tree_is_taken() {
+    let _dog = watchdog("same_name_other_tree_is_taken", LIMIT);
+    let dir = TempDir::new().unwrap();
+    source(dir.path(), "src", &["a", "b"]);
+    source(dir.path(), "other", &["x"]);
+    let refs = map(dir.path());
+    let src = refs.resolve("src", |_| true).unwrap();
+    let other = refs.resolve("other", |_| true).unwrap();
+    let old = commits(&refs, &src)[1];
+
+    refs.tag(Some("n"), src.commit_key(), &src, fresh(1)).unwrap();
+    let made = snaps(&refs);
+    let e = refs.tag(Some("n"), old, &src, fresh(2)).unwrap_err();
+    assert!(matches!(&e, RefError::NameTaken(n) if n == "n"), "{e}");
+    let e = refs.clone_ref(&other, RefKind::Tag, Some("n"), fresh(3)).unwrap_err();
+    assert!(matches!(&e, RefError::NameTaken(n) if n == "n"), "a clone tag of another tree: {e}");
+    assert_eq!(snaps(&refs), made, "nothing is made");
+    assert!(refs.same_tree_tag("n", &tree_of(&refs, &src, old)).unwrap().is_none());
+}
+
+/// D-6: the name of a deleted tag stays taken, also for the same tree, until
+/// the grace time of the collector ends (on a `ManualClock`). Then it is free.
+#[test]
+fn a_deleted_name_stays_taken_in_its_grace_time() {
+    let _dog = watchdog("a_deleted_name_stays_taken_in_its_grace_time", LIMIT);
+    let dir = TempDir::new().unwrap();
+    source(dir.path(), "src", &["a", "b"]);
+    let opts = metadata::refs::options();
+    let mut store = ChunkStore::prepare(chunk_store::engine::dir_store(dir.path()).unwrap(), &opts).unwrap();
+    let clock = ManualClock::new();
+    store.clock = clock.clone();
+    let refs = RefMap::new(store, opts, dir.path().to_path_buf(), NODE, None);
+    let src = refs.resolve("src", |_| true).unwrap();
+    let old = commits(&refs, &src)[1];
+
+    let first = refs.tag(Some("n"), src.commit_key(), &src, fresh(1)).unwrap();
+    refs.delete(&first).unwrap();
+    let grace = Duration::from_secs(24 * 60 * 60);
+    let gc = CollectOptions { tombstone_grace: grace, ..CollectOptions::default() };
+    let round = || clock.drive(Duration::from_secs(1), Duration::from_secs(3600), || collect(refs.store(), &SliceRefs, &gc).unwrap());
+    for commit in [src.commit_key(), old] {
+        let e = refs.tag(Some("n"), commit, &src, fresh(2)).unwrap_err();
+        assert!(matches!(&e, RefError::NameTaken(_)), "{e}");
+    }
+    assert_eq!(round().tombstones, 0);
+    clock.advance(grace / 2);
+    assert_eq!(round().tombstones, 0, "in the grace time");
+    let e = refs.tag(Some("n"), src.commit_key(), &src, fresh(3)).unwrap_err();
+    assert!(matches!(&e, RefError::NameTaken(_)), "{e}");
+    clock.advance(grace);
+    assert_eq!(round().tombstones, 1, "after the grace time");
+    // The rounds took the older commit (a parent is a weak link): tag the head.
+    let again = refs.tag(Some("n"), src.commit_key(), &src, fresh(4)).unwrap();
+    assert_eq!(again.id, fresh(4).id(), "a new tag of the free name");
 }

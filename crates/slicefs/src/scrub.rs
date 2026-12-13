@@ -1690,14 +1690,34 @@ mod tests {
         refs.clone_ref(&host, metadata::names::RefKind::Tag, name, fresh).unwrap().id
     }
 
+    /// A pin on the head commit of the branch of this host: a plain ref,
+    /// whose commit object is in a pack only (a tag has a copy of it in its
+    /// snapshot object, #525). Returns its ID.
+    fn pin_head(store: &Path, seed: u8) -> metadata::names::RefId {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let refs = crate::open::ref_map_for_write(&app, store).unwrap();
+        let host = refs.resolve(&crate::host::default_branch().unwrap(), |_| true).unwrap();
+        let fresh = metadata::names::Fresh { ms: 1_700_000_000_000, rand: [seed; 10] };
+        refs.pin(host.commit_key(), &host, None, None, fresh).unwrap().id
+    }
+
     /// The store of the per-ref tests: the tree of a tag (no name) holds
     /// `/b`, the head tree holds `/a`; both files have the same bytes, so
     /// they share every chunk. Returns the tag and the content key.
     fn head_and_tag_on_one_chunk(store: &Path) -> (metadata::names::RefId, ObjectKey) {
+        head_and_ref_on_one_chunk(store, false)
+    }
+
+    /// [`head_and_tag_on_one_chunk`], with a pin in place of the tag when
+    /// `pin`.
+    fn head_and_ref_on_one_chunk(store: &Path, pin: bool) -> (metadata::names::RefId, ObjectKey) {
         let bytes = data(60, 20_000);
         let key = commit_file(store, 1, "b", &bytes);
         let tag = commit_with(store, 2, |meta, cs| {
-            let tag = tag_head(store, 9, None);
+            let tag = match pin {
+                true => pin_head(store, 9),
+                false => tag_head(store, 9, None),
+            };
             meta.unlink(1, "b").unwrap();
             add_file(meta, cs, 1, "a", &bytes);
             tag
@@ -1737,13 +1757,14 @@ mod tests {
     }
 
     /// A ref whose commit does not read adds no root: the commit is a bad
-    /// object, and only the head tree is read and walked.
+    /// object, and only the head tree is read and walked. The ref is a pin:
+    /// a tag reads its commit from its snapshot object (#525).
     #[test]
     fn a_ref_whose_commit_does_not_read_adds_no_root() {
         let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = new_store();
         let store = dir.path();
-        let (tag, _) = head_and_tag_on_one_chunk(store);
+        let (tag, _) = head_and_ref_on_one_chunk(store, true);
         let commit = crate::open::ref_map(&app, store).unwrap().resolve(&tag.to_string(), |_| true).unwrap().commit_key();
         damage(store, &to_id(&commit));
 

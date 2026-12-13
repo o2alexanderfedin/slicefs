@@ -112,7 +112,16 @@ pub(crate) enum Op {
 pub(crate) enum Reply {
     /// The result of [`Op::Commit`]: the fields of the JSON line of `root
     /// commit` (the ref ID, the hash, a new commit object, the tag ID).
-    Committed { r#ref: String, commit: String, new: bool, tag: Option<String> },
+    /// `existed`: the tag of the name was there with the same tree (D-6 of
+    /// Phase 49).
+    Committed {
+        r#ref: String,
+        commit: String,
+        new: bool,
+        tag: Option<String>,
+        #[serde(default)]
+        existed: bool,
+    },
 }
 
 /// The result of a request.
@@ -396,15 +405,22 @@ fn commit(
     } else {
         (info.commit_key(), false)
     };
+    let mut existed = false;
     let tag = if snapshot {
         fs.run_request_hook();
         // The head moved with the commit: read the ref again for its reader.
         let info = refs.resolve(&info.id.to_string(), |_| true)?;
-        Some(refs.tag(name, commit, &info, now.fresh()?)?.id.to_string())
+        let fresh = now.fresh()?;
+        let tag = refs.tag(name, commit, &info, fresh)?;
+        existed = tag.id != fresh.id();
+        if existed {
+            notes.push(crate::roots::existed_note(&tag));
+        }
+        Some(tag.id.to_string())
     } else {
         None
     };
-    Ok(Reply::Committed { r#ref: info.id.to_string(), commit: commit.to_hex(), new, tag })
+    Ok(Reply::Committed { r#ref: info.id.to_string(), commit: commit.to_hex(), new, tag, existed })
 }
 
 /// The ID of a spool name `<id>.req`: only an ID that `RefId` parses and
@@ -740,7 +756,7 @@ mod tests {
 
     /// A reply of the kind that a commit request gets.
     fn ok_reply() -> Reply {
-        Reply::Committed { r#ref: String::new(), commit: String::new(), new: false, tag: None }
+        Reply::Committed { r#ref: String::new(), commit: String::new(), new: false, tag: None, existed: false }
     }
 
     fn id(n: u8) -> RefId {

@@ -331,7 +331,7 @@ fn a_default_change_is_refused() {
 #[test]
 fn root_clone_reads_back_whole() {
     let app = common::app(None);
-    let (_dir, store, _main) = seeded();
+    let (_dir, store, main) = seeded();
     write_branch(&store, "src", &["one", "two", "three"]);
     let src = slicefs_cli::open::ref_map(&app, &store).unwrap().resolve("src", |_| true).unwrap();
 
@@ -351,9 +351,17 @@ fn root_clone_reads_back_whole() {
     ok(&root("delete", &store, &["src"]));
     assert_eq!(files_of(&store, "copy"), ["one", "three", "two"]);
     assert_eq!(files_of(&store, "v1"), ["one", "three", "two"]);
-    // A taken name is refused.
-    let err = refused(&root("clone", &store, &["copy", "--name", "v1", "--kind", "tag"]));
+    // A tag name that a tag of the same tree has gives that tag and a note
+    // (D-6 of Phase 49). A taken name of another tree, or of a branch, is
+    // refused.
+    let out = root("clone", &store, &["copy", "--name", "v1", "--kind", "tag"]);
+    assert_eq!(id_of(&out), tag, "the ID of the existing tag");
+    let note = String::from_utf8_lossy(&out.stderr);
+    assert!(note.contains("the tag v1 exists with the same tree"), "{note}");
+    let err = refused(&root("clone", &store, &[&main.to_string(), "--name", "v1", "--kind", "tag"]));
     assert!(err.contains("the name v1 is taken"), "{err}");
+    let err = refused(&root("clone", &store, &["v1", "--name", "copy"]));
+    assert!(err.contains("the name copy is taken"), "{err}");
 }
 
 /// A clone and its source change independently.

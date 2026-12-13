@@ -25,7 +25,7 @@ use crate::snap_make::{self, Built, GetMany};
 use crate::store::{Refs, SliceScope, Store, Tuning, key_of};
 use object_core::ObjectId;
 use object_core::hash::ObjectHasher;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use storage::{ErrorKind, Listed, PackKey, PackName, SnapName, Space, TempScratch, Version, WriterId, swap_sure};
@@ -86,6 +86,10 @@ struct State {
     /// table is in the index, false when the pack gives no hits (it is gone
     /// or damaged). A new list of all packs ([`Writer::refresh`]) clears it.
     mapped: HashMap<PackName, bool>,
+    /// The packs that the snapshot build of a held commit holds
+    /// ([`Writer::publish_from_with_snapshot`], #531). Each one is saved as
+    /// the pack of a hit is, until the tag of the build is made.
+    adopted: BTreeSet<PackName>,
 }
 
 /// The open pack of a class.
@@ -281,6 +285,19 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The packs that a snapshot build of a held commit holds (`State::adopted`):
+/// the writer saves them until the guard is dropped, on each path. The
+/// caller holds `tag`, so one build at a time has them.
+struct Adopting<'a> {
+    w: &'a Writer,
+}
+
+impl Drop for Adopting<'_> {
+    fn drop(&mut self) {
+        self.w.state().adopted.clear();
+    }
+}
+
 /// The number of a snapshot object in the in-flight set of its writer
 /// (`State::writing`): the floor rule of the collector keeps the object while
 /// it is there. It leaves the set on drop, on each path.
@@ -300,8 +317,23 @@ impl State {
     fn saved(&self, keep: u64) -> Vec<PackName> {
         let hit = |p: &PackName| self.hits.range(keep..).any(|(_, h)| h.contains(p));
         let own = |p: &PackName| self.own_of(p).is_some_and(|o| o.0 >= keep);
-        let all = self.condemned.iter().filter(|p| hit(p) || own(p));
+        let held = |p: &PackName| self.adopted.contains(p);
+        let all = self.condemned.iter().filter(|p| hit(p) || own(p) || held(p));
         all.copied().collect()
+    }
+
+    /// Holds a pack for the snapshot build of a held commit (#531), as a hit
+    /// notes its pack. False when a round named the pack (condemned or
+    /// doomed) in the state that the list `list` read, or later, and this
+    /// writer did not note it before: then the round does not wait for this
+    /// writer, and a save can come too late.
+    fn hold_pack(&mut self, pack: PackName, list: u64) -> bool {
+        let named = self.excluded.get(&pack).is_some_and(|seen| *seen >= list);
+        if named && !self.noted(&pack) && !self.adopted.contains(&pack) {
+            return false;
+        }
+        self.adopted.insert(pack);
+        true
     }
 
     /// The generation of an own pack, and its name.
@@ -742,6 +774,7 @@ impl Writer {
                 fresh: HashSet::new(),
                 base: BTreeSet::new(),
                 mapped: HashMap::new(),
+                adopted: BTreeSet::new(),
             }),
             lock: None,
             own: None,
@@ -1608,6 +1641,16 @@ impl Writer {
 
     /// [`Writer::publish_from`] with a snapshot metadata object, as
     /// [`Writer::publish_with_snapshot`]. The nodes are read through `from`.
+    ///
+    /// The commit of `from` can be a plain commit: the collector does not
+    /// keep its packs whole. So this writer holds each pack of the dictionary
+    /// from before the build to the tag swap, as the pack of a hit (#531): a
+    /// round that condemns one waits for this lease, and the lease saves it.
+    /// A pack that a round named before this writer held it is not in the
+    /// dictionary: the build uses the packs of its `moved/` record, and waits
+    /// for the end of the round when there is no record yet. Thus a reader of the tag never reads a
+    /// `moved/` record. `Busy` when a round does not end in `expire` and
+    /// `renew`.
     pub fn publish_from_with_snapshot(
         &self,
         tag: &str,
@@ -1623,9 +1666,89 @@ impl Writer {
             return Ok(done);
         }
         let commit = Self::adopted(&self.store, from, root, kind, note)?;
-        let (built, _flight) = self.build_snapshot(root, kind, refs, &commit.packs, &|ids| from.get_many(ids), Some(from))?;
-        let commit = Commit { packs: built.packs, snap: Some(built.name), ..commit };
-        self.make_tag(&key, commit, None)
+        let _held = Adopting { w: self };
+        let start = self.store.clock.now();
+        loop {
+            let (list, packs) = self.hold_packs(&commit.packs, from, start)?;
+            let (built, _flight) = self.build_snapshot(root, kind, refs, &packs, &|ids| from.get_many(ids), Some(from))?;
+            // The build follows the moved/ record of a held pack that was gone
+            // before this writer held it: the packs of the record must be held
+            // too. When a round named one of them, the build is made again.
+            let all = {
+                let mut st = self.state();
+                built.packs.iter().all(|p| st.hold_pack(*p, list))
+            };
+            if all {
+                let commit = Commit { packs: built.packs, snap: Some(built.name), ..commit };
+                return self.make_tag(&key, commit, None);
+            }
+            self.wait_round(from, start)?;
+        }
+    }
+
+    /// Holds the packs of the commit of `from` for its snapshot build (#531,
+    /// option 1). The lease of this writer is there, so the order is the one
+    /// of each hit: the lease, then `gc/state`, then the packs (A7).
+    ///
+    /// A pack that a round named before this writer held it gives no hold.
+    /// Then the packs of its `moved/` record are held in its place. A pack
+    /// that is gone with no record, or that is doomed with no record, has no
+    /// live object (the collector writes the record before the doom). A pack
+    /// that is condemned with no record yet waits for the end of its round
+    /// ([`Writer::wait_round`]), and the hold starts again.
+    ///
+    /// Gives the number of the list (see `State::hold_pack`) and the held
+    /// packs, in the order of the commit.
+    fn hold_packs(&self, packs: &[PackName], from: &Reader, start: Duration) -> Result<(u64, Vec<PackName>)> {
+        loop {
+            let list = {
+                let mut st = self.state();
+                st.lists += 1;
+                st.lists
+            };
+            let gc = self.store.gc_state()?.map(|(g, _)| g);
+            if let Some(gc) = &gc {
+                self.state().see(gc);
+            }
+            let doomed = |p: &PackName| gc.as_ref().is_some_and(|g| g.doomed.contains(p));
+            let mut todo: VecDeque<PackName> = packs.iter().copied().collect();
+            let mut seen = HashSet::new();
+            let (mut held, mut waits) = (Vec::new(), false);
+            while let Some(p) = todo.pop_front() {
+                if !seen.insert(p) {
+                    continue;
+                }
+                if self.state().hold_pack(p, list) {
+                    held.push(p);
+                    continue;
+                }
+                match self.store.moved(p)? {
+                    Some(to) => todo.extend(to),
+                    None if doomed(&p) || self.store.table(p)?.is_none() => {}
+                    None => waits = true,
+                }
+            }
+            if !waits {
+                return Ok((list, held));
+            }
+            self.wait_round(from, start)?;
+        }
+    }
+
+    /// Waits one `poll` for a round of the collector to go on. It answers the
+    /// round first: it renews this lease and the hold of `from`, so the round
+    /// does not wait for them. `Busy` after `expire` and `renew` from `start`:
+    /// the round waits at most `expire` for a writer.
+    fn wait_round(&self, from: &Reader, start: Duration) -> Result<()> {
+        let (clock, t) = (&self.store.clock, &self.store.t);
+        let waited = clock.now().saturating_sub(start);
+        if waited >= t.expire + t.renew {
+            return Err(Error::Busy(waited));
+        }
+        self.renew()?;
+        from.renew()?;
+        clock.sleep(t.poll);
+        Ok(())
     }
 
     /// Builds and stores the snapshot object of a commit (`snap_make`). Its

@@ -7,6 +7,8 @@
 //!   objects in the packs of a live snapshot tag (they stay whole, O1).
 //! - A collector round deletes no pack and no snapshot object of a snapshot
 //!   tag that is live over the whole round.
+//! - No live snapshot tag names a doomed or deleted pack, also a tag made from
+//!   a held plain commit (`publish_from_with_snapshot`, #531).
 
 use super::sim::{Fate, Host, Sim};
 use super::{Rng, TestRefs, put_tree, read_all, root_of_with, shape};
@@ -84,6 +86,8 @@ pub struct Log {
     pub published: u64,
     /// Tags published with a snapshot object.
     pub snapshots: u64,
+    /// Snapshot tags made from a held commit.
+    pub adopted: u64,
     pub taken: u64,
     pub reads: u64,
     pub rounds: u64,
@@ -164,6 +168,58 @@ pub fn tag_writer(host: Arc<Host>, log: Shared, seed: u64, builds: u64) {
         })();
         if let Err(e) = r {
             check(&log, &host, "tag writer", &e);
+        }
+    }
+}
+
+/// Makes snapshot tags of the heads of the branches, through a hold
+/// (`publish_from_with_snapshot`, #531). The names are those of the tag
+/// writers.
+pub fn adopter(host: Arc<Host>, log: Shared, seed: u64, rounds: u64) {
+    let store = store(&host);
+    let mut rng = Rng::new(seed);
+    for _ in 0..rounds {
+        store.clock.sleep(Duration::from_secs(rng.below(20)));
+        let r = (|| {
+            let branch = format!("b{}", rng.below(2));
+            let from = match Reader::open_branch(&store, &branch, true) {
+                // Nobody committed yet.
+                Err(Error::NotFound) => return Ok(()),
+                r => r?,
+            };
+            let head = from.commit().clone();
+            let w = Writer::open_bare(&store)?;
+            let name = format!("t{}", rng.below(12));
+            let publish = || w.publish_from_with_snapshot(&name, &from, head.root, head.kind, b"", &TestRefs);
+            let mut done = publish();
+            for _ in 0..4 {
+                if !matches!(done, Err(Error::Unfinished(_))) {
+                    break;
+                }
+                done = publish();
+            }
+            match done {
+                Ok(c) => note(&log, |l| {
+                    l.published += 1;
+                    l.snapshots += u64::from(c.snap.is_some());
+                    l.adopted += 1;
+                    if let Some(old) = l.tags.insert(name.clone(), c.mark)
+                        && old != c.mark
+                    {
+                        l.wrong.push(format!("{name} has two winners"));
+                    }
+                }),
+                Err(Error::NameTaken) => note(&log, |l| l.taken += 1),
+                Err(e) => return Err(e),
+            }
+            match rng.below(3) {
+                // As a process that ends with no word.
+                0 => Ok(()),
+                _ => w.close().and_then(|()| from.close()),
+            }
+        })();
+        if let Err(e) = r {
+            check(&log, &host, "adopter", &e);
         }
     }
 }
@@ -368,6 +424,7 @@ pub fn check_end(sim: &Arc<Sim>, log: &Shared) -> Vec<String> {
     let mut wrong = std::mem::take(&mut log.lock().unwrap_or_else(|e| e.into_inner()).wrong);
     for when in ["at the end", "after the first rounds", "after all rounds"] {
         wrong.extend(check_reads(&store, log, when));
+        wrong.extend(check_dictionaries(&store, when));
         for _ in 0..2 {
             if let Err(e) = collect(&store, &TestRefs, &options()) {
                 wrong.push(format!("{when}: collect: {e}"));
@@ -441,6 +498,41 @@ pub fn check_end(sim: &Arc<Sim>, log: &Shared) -> Vec<String> {
             // A commit can still name a moved pack.
             Ok(_) if space == storage::Space::Moved => {}
             r => wrong.push(format!("a {what} is left: {r:?}")),
+        }
+    }
+    wrong
+}
+
+/// No live snapshot tag names a pack that a round doomed, or a pack that is
+/// gone (#531): a reader of the tag never reads a moved/ record.
+fn check_dictionaries(store: &Store, when: &str) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let doomed: BTreeSet<PackName> = match store.gc_state() {
+        Ok(gc) => gc.map(|(g, _)| g.doomed.into_iter().collect()).unwrap_or_default(),
+        Err(e) => return vec![format!("{when}: gc/state: {e}")],
+    };
+    let names = match store.list_tags("", None, 1000) {
+        Ok(n) => n,
+        Err(e) => return vec![format!("{when}: list: {e}")],
+    };
+    for name in names {
+        let c = match store.tag(&name) {
+            Ok(c) if c.snap.is_some() => c,
+            Ok(_) => continue,
+            Err(e) => {
+                wrong.push(format!("{when}: tag {name}: {e}"));
+                continue;
+            }
+        };
+        for p in &c.packs {
+            if doomed.contains(p) {
+                wrong.push(format!("{when}: the snapshot tag {name} names the doomed pack {p}"));
+                continue;
+            }
+            match store.table(*p) {
+                Ok(Some(_)) => {}
+                r => wrong.push(format!("{when}: the snapshot tag {name} names the pack {p}, which is gone: {r:?}")),
+            }
         }
     }
     wrong
@@ -556,7 +648,16 @@ pub fn random_run_with(
     seed: u64,
     rates: Rates,
 ) -> (Vec<String>, Arc<Sim>, Log) {
+    // The actors, in this order: tag writers, branch writers, collectors,
+    // readers, the deleter, the adopter.
+    let (tags, branches, collectors, readers) = (4, 3, 2, 2);
+    let adopter_id = tags + branches + collectors + readers + 1;
     let sim = Sim::new(seed, move |c, rng| {
+        // #531: the adopter stalls between the build of its snapshot object
+        // and the tag, so a round can doom a pack of the build meanwhile.
+        if c.actor == adopter_id && c.op == "snap_write" && rng.below(2) == 0 {
+            return Fate::Stall(Duration::from_secs(rng.below(40)));
+        }
         let mut hit = |n: u64| n > 0 && rng.below(n) == 0;
         if hit(rates.stall) {
             return Fate::Stall(Duration::from_secs(rng.below(180)));
@@ -585,26 +686,29 @@ pub fn random_run_with(
     type Run = Box<dyn FnOnce(Arc<Host>) + Send>;
     let mut actors: Vec<Run> = Vec::new();
     let l = |log: &Shared| log.clone();
-    for i in 0..4 {
+    for i in 0..tags as u64 {
         let log = l(&log);
         actors.push(Box::new(move |h| tag_writer(h, log, seed * 100 + i, 4)));
     }
-    for i in 0..3 {
+    for i in 0..branches as u64 {
         // Two of them want the same branch.
         let (log, name) = (l(&log), format!("b{}", i / 2));
         let f = move |h| branch_writer(h, log, &name, seed * 100 + 50 + i, 4);
         actors.push(Box::new(f));
     }
-    for _ in 0..2 {
+    for _ in 0..collectors {
         let log = l(&log);
         actors.push(Box::new(move |h| collector(h, log, 8)));
     }
-    for i in 0..2 {
+    for i in 0..readers as u64 {
         let log = l(&log);
         actors.push(Box::new(move |h| reader(h, log, seed * 100 + 80 + i, 8)));
     }
     let del = l(&log);
     actors.push(Box::new(move |h| deleter(h, del, seed * 100 + 90, 4)));
+    let adopt = l(&log);
+    assert_eq!(actors.len(), adopter_id);
+    actors.push(Box::new(move |h| adopter(h, adopt, seed * 100 + 95, 4)));
     sim.run(actors);
     let wrong = check_end(&sim, &log);
     let log = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));

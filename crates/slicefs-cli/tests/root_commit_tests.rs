@@ -492,6 +492,57 @@ fn snapshot_json_has_the_tag() {
     assert_eq!(row["target"], j["commit"]);
 }
 
+/// OBJ-06, D-6 (Phase 49): a name can be given when a root is made (`root
+/// create --name`), or only at commit (`root commit --snapshot --name`): the
+/// name at commit is a named tag at the commit of the root.
+#[test]
+fn a_name_at_create_and_a_name_at_commit() {
+    let (_dir, store, _main) = seeded();
+    let (stdout, _) = ok(&root("create", &store, &["--name", "dev"]));
+    let dev = RefId::parse(stdout.trim_end()).expect("a ref ID");
+    let (stdout, _) = ok(&root("create", &store, &[]));
+    let unnamed = RefId::parse(stdout.trim_end()).expect("a ref ID");
+
+    let (stdout, _) = ok(&root("commit", &store, &[&unnamed.to_string(), "--snapshot", "--name", "rel"]));
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "the hash, then the tag ID: {stdout:?}");
+    let tag = RefId::parse(lines[1]).expect("line 2 is a ref ID");
+    let rows = listed(&store);
+    let row = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("a ref named {name}")).clone();
+    assert_eq!(row("dev")["kind"], "branch");
+    assert_eq!(row("dev")["id"], dev.to_string());
+    assert_eq!(row("rel")["kind"], "tag");
+    assert_eq!(row("rel")["id"], tag.to_string());
+    assert_eq!(row("rel")["target"], target_of(&store, &unnamed).to_hex(), "the tag is at the commit of the root");
+    let root_row = rows.iter().find(|r| r["id"] == unnamed.to_string()).expect("the root is listed");
+    assert!(root_row["name"].is_null(), "the root keeps no name: {root_row}");
+}
+
+/// D-6 (Phase 49): `root commit --snapshot --name` of a name that a tag of the
+/// same tree has is a success: it prints the ID of that tag and a note, and
+/// makes nothing. After a change of the tree the same name is refused.
+#[test]
+fn snapshot_name_again_is_a_success_only_for_the_same_tree() {
+    let (_dir, store, _main) = seeded();
+    let (stdout, _) = ok(&root("commit", &store, &["--snapshot", "--name", "rel"]));
+    let first = stdout.lines().nth(1).expect("the tag ID").to_owned();
+    let snaps = |store: &Path| store_listing(store).into_iter().filter(|(p, _)| p.starts_with("snap/")).count();
+    let made = snaps(&store);
+
+    let (stdout, stderr) = ok(&root("commit", &store, &["--snapshot", "--name", "rel"]));
+    assert_eq!(stdout.lines().nth(1), Some(first.as_str()), "the ID of the existing tag: {stdout:?}");
+    assert!(stderr.contains("the tag rel exists with the same tree"), "{stderr}");
+    let (stdout, _) = ok(&slicefs(&["--json".as_ref(), "root".as_ref(), "commit".as_ref(), store.as_os_str(), "--snapshot".as_ref(), "--name".as_ref(), "rel".as_ref()]));
+    let j: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    assert_eq!(j["tag"], first.as_str());
+    assert_eq!(j["existed"], true);
+    assert_eq!(snaps(&store), made, "no new snapshot object");
+
+    crash_with_write(&store, None, "new.txt", b"a change");
+    let err = refused(&root("commit", &store, &["--snapshot", "--name", "rel"]));
+    assert!(err.contains("the name rel is taken"), "{err}");
+}
+
 // ── On a mounted store (35-04) ───────────────────────────────────────────────
 
 /// How long a client of an in-process mount may run before the test kills it
@@ -757,6 +808,12 @@ fn online_snapshot_tags_the_reply_commit() {
     let j: serde_json::Value = serde_json::from_str(online_ok(&list)).expect("the JSON of root list");
     let row = j["refs"].as_array().unwrap().iter().find(|r| r["name"] == "s1").expect("the mount lists s1").clone();
     assert_eq!((row["kind"].as_str(), row["id"].as_str(), row["target"].as_str()), (Some("tag"), Some(tag.to_string().as_str()), Some(lines[0])));
+    // D-6 (Phase 49): the same name again with no change gives the tag, a
+    // note and `existed` in the JSON.
+    let again = online(dir.path(), "again", true, "commit", &store, &["--snapshot", "--name", "s1"]);
+    let j: serde_json::Value = serde_json::from_str(online_ok(&again)).expect("the JSON of root commit");
+    assert_eq!((j["tag"].as_str(), j["existed"].as_bool()), (Some(tag.to_string().as_str()), Some(true)), "{j}");
+    assert!(again.stderr.contains("the tag s1 exists with the same tree"), "{}", again.stderr);
     unmount(started);
 
     let row = listed(&store).into_iter().find(|r| r["name"] == "s1").expect("s1 stays after the unmount");
