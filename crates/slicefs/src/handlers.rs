@@ -222,7 +222,8 @@ pub fn handle_getattr(fs: &SliceFsFilesystem, ino: u64) -> AttrResult {
     }
 }
 
-/// Handle `lookup`: find `name` in directory `parent` and return its attributes.
+/// Handle `lookup`: find the name bytes `name` (D-4: UTF-8 or not) in
+/// directory `parent` and return its attributes.
 pub fn handle_lookup(fs: &SliceFsFilesystem, parent: u64, name: impl AsRef<[u8]>) -> EntryResult {
     match fs.lookup_bytes(parent, name.as_ref()) {
         Ok((child_ino, meta)) => EntryResult::Ok(child_ino, inode_to_file_attr(&meta)),
@@ -769,10 +770,11 @@ fn entry(r: Result<(u64, InodeMeta), i32>) -> EntryResult {
     }
 }
 
-/// Handle `readlink`: read the target of symbolic link inode `ino`.
+/// Handle `readlink`: read the target bytes of symbolic link inode `ino`
+/// (D-4: UTF-8 or not).
 pub fn handle_readlink(fs: &SliceFsFilesystem, ino: u64) -> DataResult {
-    match fs.simulate_readlink(ino) {
-        Ok(target) => DataResult::Ok(target.into_bytes()),
+    match fs.readlink_bytes(ino) {
+        Ok(target) => DataResult::Ok(target),
         Err(errno) => DataResult::Error(errno),
     }
 }

@@ -397,8 +397,9 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] lookup: ENTRY parent={}, name={:?}", ts(), parent, name);
-            let name_str = name.to_str().unwrap_or("");
-            match serve(&fs, || handle_lookup(&fs, parent, name_str)) {
+            // The name bytes (D-4): a name that is not UTF-8 is looked up as
+            // it is, never as the empty name.
+            match serve(&fs, || handle_lookup(&fs, parent, name.as_bytes())) {
                 EntryResult::Ok(child_ino, attr) => {
                     fuse_trace!("[{}][FUSE] lookup: EXIT parent={}, name={:?} -> found ino={}, size={}, mode={:#o}, kind={:?}", ts(), parent, name, child_ino, attr.size, attr.perm, attr.kind);
                     reply.entry(&fs.ttl(), &attr, Generation(0));
