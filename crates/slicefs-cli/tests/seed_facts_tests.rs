@@ -328,10 +328,9 @@ fn devices_are_stored_by_the_rdev_rule() {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
-    let probe = std::ffi::CString::new(dir.path().join("probe").as_os_str().as_bytes()).unwrap();
-    // SAFETY: a valid C string; mknod has no other preconditions.
-    if unsafe { libc::mknod(probe.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(1, 3)) } != 0 {
-        println!("SKIP devices_are_stored_by_the_rdev_rule: mknod: {}", std::io::Error::last_os_error());
+    let probe = std::process::Command::new("mknod").arg(dir.path().join("probe")).args(["c", "1", "3"]).output().unwrap();
+    if !probe.status.success() {
+        println!("SKIP devices_are_stored_by_the_rdev_rule: mknod: {}", String::from_utf8_lossy(&probe.stderr).trim());
         return;
     }
     run_tool("mknod", &["-m", "644"], &src.join("char"), &["c", "1", "3"]);
