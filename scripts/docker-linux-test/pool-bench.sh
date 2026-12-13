@@ -27,6 +27,13 @@
 #   POOL_BENCH_EXTRA=1    with POOL_BENCH_N: also one trace-on run and one
 #                         MALLOC_ARENA_MAX=2 run at n (a check of those paths).
 #   POOL_BENCH_DIR        work directory (default /tmp/pb).
+#   POOL_BENCH_SNAP=1     (#524) only the read of a fixed commit: one seed of C
+#                         files of FILE_MIB and C folders of FILES small files,
+#                         then for N in POOL_BENCH_WORKERS (default "1 4 8") a
+#                         read-only mount of the seeded branch (its head has a
+#                         snapshot object) with --workers N: C parallel dd of
+#                         the large files, then C parallel stat and read of the
+#                         small files. POOL_BENCH_ROUNDS rounds (default 1).
 # The full set (no POOL_BENCH_QUICK, no POOL_BENCH_N): rounds 1 to 3 with N in
 # the orders 1 2 4 8 16 / 16 8 4 2 1 / 4 16 1 8 2, trace lines off (the
 # default); after each round one trace-on run (SLICEFS_FUSE_TRACE=1) at 1 and
@@ -127,7 +134,7 @@ elif cmd == "rv":  # rv <file> <source> <client> <mib>: check the rw content
         sys.exit(3)
 PY
 
-N=0; TRACE=off; RUN=""; ENVV=(); MP=0; LOG=""; HWM=0; SECS=0; PBAD=0
+N=0; TRACE=off; RUN=""; ENVV=(); MARGS=(); MP=0; LOG=""; HWM=0; SECS=0; PBAD=0
 MAXW=na; MAXQ=na
 
 fail() { # fail <text>: print, keep the store, stop
@@ -139,7 +146,7 @@ fail() { # fail <text>: print, keep the store, stop
 
 mnt() { # mnt <tag>: mount the store with --workers N; MP is the daemon pid
   LOG=$R/mount-$1.log
-  "${ENVV[@]}" $B mount --store $R/store --workers $N $MNT </dev/null >$LOG 2>&1 &
+  "${ENVV[@]}" $B mount --store $R/store "${MARGS[@]}" --workers $N $MNT </dev/null >$LOG 2>&1 &
   MP=$!
   for i in $(seq 60); do mountpoint -q $MNT && break; kill -0 $MP 2>/dev/null || break; sleep 0.5; done
   mountpoint -q $MNT || fail "mount $1 did not come up"
@@ -232,7 +239,37 @@ run_one() { # run_one <N> <round> <on|off> <default|2>
   echo "bench $RUN write_mbs=$wm read_mbs=$rm meta_fps=$mf rand_mbs=$rwm vmhwm_a_mib=$ha vmhwm_b_mib=$hb mismatches=$mism max_weight=$MAXW max_queue_wait_ms=$MAXQ load=$load meta_stat_ops=$ms meta_read_ops=$mr meta_unlink_ops=$mu randcheck_mbs=$rvm vmhwm_m_mib=$hm vmhwm_v_mib=$hv"
 }
 
-if [ -n "${POOL_BENCH_N:-}" ]; then
+snap_one() { # snap_one <N> <round>: reads of the seeded snapshot commit, read-only mount
+  N=$1; TRACE=off; local r=$2 load rm ms mr mism=0 i hs
+  RUN="snap n=$N round=$r"
+  MAXW=na; MAXQ=na
+  ENVV=(env -u SLICEFS_FUSE_TRACE -u MALLOC_ARENA_MAX)
+  MARGS=(--read-only --follow-interval 0)
+  load=$(cut -d' ' -f1 /proc/loadavg)
+  mnt s
+  par r_one; [ $PBAD = 0 ] || fail "snap read phase: $PBAD client(s) failed"
+  rm=$(rate $((C * FILE_MIB)))
+  for i in $(seq $C); do timeout -s KILL 300 cmp -s $R/src/s$i $MNT/f$i || mism=$((mism + 1)); done
+  [ $mism = 0 ] || fail "content mismatch in the snap read phase"
+  par ms_one; [ $PBAD = 0 ] || fail "snap stat: $PBAD client(s) failed"; ms=$(rate $((C * FILES)))
+  par mr_one; [ $PBAD = 0 ] || fail "snap read of small files: $PBAD client(s) failed"; mr=$(rate $((C * FILES)))
+  umnt s; hs=$HWM
+  MARGS=()
+  echo "bench $RUN read_mbs=$rm meta_stat_ops=$ms meta_read_ops=$mr vmhwm_mib=$hs max_weight=$MAXW max_queue_wait_ms=$MAXQ load=$load"
+}
+
+if [ "${POOL_BENCH_SNAP:-0}" = 1 ]; then
+  rm -rf $R/store $R/snapsrc; mkdir -p $R/snapsrc
+  for i in $(seq $C); do
+    cp $R/src/s$i $R/snapsrc/f$i || fail "snap source file $i"
+    timeout -s KILL $STEP_T python3 $R/pb.py create $R/snapsrc/d$i $i $FILES || fail "snap small files $i"
+  done
+  $B seed $R/store $R/snapsrc >/dev/null 2>&1 || fail "seed of the snap source"
+  rm -rf $R/snapsrc
+  for r in $(seq ${POOL_BENCH_ROUNDS:-1}); do
+    for n in ${POOL_BENCH_WORKERS:-1 4 8}; do snap_one $n $r; done
+  done
+elif [ -n "${POOL_BENCH_N:-}" ]; then
   for r in $(seq ${POOL_BENCH_ROUNDS:-1}); do run_one $POOL_BENCH_N $r off default; done
   if [ "${POOL_BENCH_EXTRA:-0}" = 1 ]; then run_one $POOL_BENCH_N 1 on default; run_one $POOL_BENCH_N 1 off 2; fi
 elif [ "${POOL_BENCH_QUICK:-0}" = 1 ]; then

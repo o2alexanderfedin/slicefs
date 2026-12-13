@@ -282,6 +282,12 @@ impl SharedPacks for S3Store {
         self.read_object("snap_read", &self.snap(name), off, buf)
     }
 
+    /// One GET of the whole object; each piece of the body goes to `to` as
+    /// it comes, so the RAM is one piece.
+    fn snap_copy(&self, name: SnapName, to: &mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
+        self.copy_object("snap_copy", &self.snap(name), name.len, to)
+    }
+
     /// Gives only keys of the form `PREFIX/snap/<h2>/<hex>`
     /// ([`PackKey::path`]); it skips all other keys.
     fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> Result<()>) -> Result<()> {
