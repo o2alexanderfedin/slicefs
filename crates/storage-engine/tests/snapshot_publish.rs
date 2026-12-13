@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Barrier, OnceLock, mpsc};
 use std::time::Duration;
 use storage::mem_shared::MemShared;
 use storage::{Listed, PackKey, PackName, SharedPacks, SnapName, Space};
@@ -392,6 +392,108 @@ fn a_moved_pack_is_found_through_its_record() {
     // The copy is not in the pack list of the tag, so a round can move it
     // again (it has dead objects); its objects stay live by the walk.
     assert!(read() == want, "the files read back the same after the rounds");
+}
+
+/// The memory backend, where the first two reads of the pack `gated` wait for
+/// each other. Thus two threads both find the pack gone before one of them
+/// follows its moved/ record. Later reads do not wait.
+struct Gate {
+    m: Arc<MemShared>,
+    gated: OnceLock<PackName>,
+    arrived: AtomicUsize,
+    both: Barrier,
+}
+
+impl SharedPacks for Gate {
+    fn max_pack(&self) -> u64 {
+        self.m.max_pack()
+    }
+    fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        self.m.write(name, data)
+    }
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        if self.gated.get() == Some(&name) && self.arrived.fetch_add(1, Ordering::SeqCst) < 2 {
+            self.both.wait();
+        }
+        self.m.read(name, off, buf)
+    }
+    fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+        self.m.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.each(f)
+    }
+    fn snap_write(&self, name: SnapName, from: &fs::File) -> storage::Result<()> {
+        self.m.snap_write(name, from)
+    }
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.m.snap_read(name, off, buf)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[SnapName]) -> storage::Result<()> {
+        self.m.snap_remove(names)
+    }
+}
+
+/// #542: two threads of one reader read two objects of a pack that moved
+/// three times (`from` to a copy, to a copy of the copy, and to a third copy).
+/// Both threads find `from` gone before one of them follows the moved/
+/// records. The second thread must find its object too, although the first
+/// thread read the tables of the chain already.
+fn two_reads_of_a_pack_that_moved_three_times(snapshot: bool) {
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let s = store(m.clone(), &m, &clock);
+    let gate = Arc::new(Gate { m: m.clone(), gated: OnceLock::new(), arrived: AtomicUsize::new(0), both: Barrier::new(2) });
+    let g = store(gate.clone(), &m, &clock);
+
+    let w = Writer::open(&s).unwrap();
+    let (a, b) = (noise(1, 3000), noise(2, 3000));
+    let (x, y) = (w.put(&a).unwrap(), w.put(&b).unwrap());
+    let root = w.put_node(&node(&[x, y]), &[(x, 0), (y, 0)]).unwrap();
+    let tag = match snapshot {
+        true => w.publish_with_snapshot("t", root, 1, b"", &TestRefs),
+        false => w.publish("t", root, 1, b""),
+    }
+    .unwrap();
+    w.close().unwrap();
+    assert_eq!(tag.snap.is_some(), snapshot);
+    let has = |p: &PackName, id: &ObjectId| storage_engine::read_table(&*m, *p).unwrap().entries.iter().any(|(i, _)| i == id);
+    let from = *tag.packs.iter().find(|p| has(p, &x) && has(p, &y)).expect("x and y are in one pack");
+
+    // A reader with no snapshot object reads the tables of the commit when it
+    // opens, so it opens before the moves.
+    let r = Reader::open_tag(&g, "t", false).unwrap();
+    let mut to = from;
+    for num in 1..=3 {
+        to = move_pack(&s, to, storage_engine::Origin { writer: WriterId(0x5eed), num }).unwrap();
+    }
+    gate.gated.set(from).unwrap();
+    let (got_a, got_b) = std::thread::scope(|t| {
+        let ta = t.spawn(|| r.get(&x));
+        let tb = t.spawn(|| r.get(&y));
+        (ta.join().unwrap(), tb.join().unwrap())
+    });
+    assert_eq!(gate.arrived.load(Ordering::SeqCst), 2, "each thread read the gone pack once");
+    assert!(got_a.unwrap() == a, "the first object reads back the same");
+    assert!(got_b.unwrap() == b, "the second object reads back the same");
+}
+
+/// #542, with a snapshot object: the place of an object comes from the object.
+#[test]
+fn two_reads_of_a_pack_that_moved_three_times_find_it() {
+    let _dog = watchdog("two_reads_of_a_pack_that_moved_three_times_find_it", LIMIT);
+    two_reads_of_a_pack_that_moved_three_times(true);
+}
+
+/// #542, with no snapshot object: the place of an object comes from the
+/// tables of the packs.
+#[test]
+fn two_reads_of_a_pack_that_moved_three_times_find_it_with_no_snapshot() {
+    let _dog = watchdog("two_reads_of_a_pack_that_moved_three_times_find_it_with_no_snapshot", LIMIT);
+    two_reads_of_a_pack_that_moved_three_times(false);
 }
 
 /// The node ids of a snapshot object, in order.

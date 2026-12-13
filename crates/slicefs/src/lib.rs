@@ -84,6 +84,7 @@ pub mod roots;
 pub mod scrub;
 pub mod seed;
 pub mod signals;
+pub mod spill_map;
 pub mod stats;
 pub mod stop;
 pub mod store_spec;

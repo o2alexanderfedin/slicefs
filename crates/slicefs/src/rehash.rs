@@ -94,9 +94,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chunk_store::{ChunkProfile, ObjectHasher};
-use metadata::commit::{read_commit, write_commit, Commit};
+use metadata::commit::{read_commit, write_commit, Commit, View};
 use metadata::names::{Copied, RefInfo, RefKind, RefMap};
-use metadata::rehash::{rehash_roots, Mode, RehashError, RehashOptions, RootSet, Stats};
+use metadata::rehash::{copy_view, rehash_roots, Mode, RehashError, RehashOptions, RootSet, Stats};
 use metadata::commit::Head;
 use metadata::store_io::{NodeReader, NodeWriter};
 use crate::{Hashers, HostPlaces, StoreOpener};
@@ -670,7 +670,8 @@ fn copy_and_switch(
         }
     })?;
     // One new commit object per live commit: the new tree, the time, node
-    // and message of the old commit, and its parents mapped. The copy runs
+    // and message of the old commit, its parents mapped, and its view (a tar
+    // view, D-2 of Phase 49) copied with the same bytes (`copy_view`). The copy runs
     // parents first, so a live parent has its new hash before its child is
     // written. A parent that is not live keeps its old hash: it is not in the
     // copy and reads as pruned (parents are weak, CMT-03). Each old commit is
@@ -684,7 +685,14 @@ fn copy_and_switch(
         let key = &old.commits[i].key;
         let c = read_commit(&mut io, key).map_err(|e| fail(&format!("commit {} does not read again: {e}", key.to_hex())))?;
         let parents: Vec<ObjectKey> = c.parents.iter().map(|p| commit_map.get(p).copied().unwrap_or(*p)).collect();
-        let moved = Commit { tree: trees[&c.tree], parents, time: c.time, node: c.node, message: c.message };
+        let view = match c.view {
+            Some(v) => {
+                let root = copy_view(cs_src, &cs_dst, &v.root).map_err(|e| fail(&format!("the tar view of commit {}: {e}", key.to_hex())))?;
+                Some(View { kind: v.kind, root })
+            }
+            None => None,
+        };
+        let moved = Commit { tree: trees[&c.tree], parents, time: c.time, node: c.node, message: c.message, view };
         commit_map.insert(*key, write_commit(&mut w, &moved));
     }
     w.result().map_err(|e| fail(&format!("commit object write failed: {e}")))?;

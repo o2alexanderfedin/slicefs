@@ -22,8 +22,6 @@ use storage::{ErrorKind, Listed, PackKey, PackName, SnapName, Space, TempScratch
 struct Known {
     index: Index,
     packs: Vec<PackName>,
-    /// The packs that were looked at.
-    seen: HashSet<PackName>,
     /// With a snapshot object: the packs of its table that are gone. Their
     /// objects are found in `index`, which has the tables of the packs that
     /// their moved/ records name.
@@ -239,7 +237,6 @@ impl Reader {
             known: Mutex::new(Known {
                 index: Index::new(scratch, store.t.index_in_ram, store.t.index_cache),
                 packs: Vec::new(),
-                seen: HashSet::new(),
                 gone: HashSet::new(),
             }),
             commit,
@@ -259,11 +256,16 @@ impl Reader {
         &self.commit
     }
 
-    /// Reads the tables of packs, and of those that they moved to.
+    /// Reads the tables of packs, and of those that they moved to. One call
+    /// reads a pack once. Each call reads all packs again: the newer place of
+    /// an object counts, and another thread (or the records of another gone
+    /// pack) can have followed the same records before (#542). True: a table
+    /// was read.
     fn load(&self, known: &mut Known, mut names: Vec<PackName>) -> Result<bool> {
         let mut any = false;
+        let mut seen = HashSet::new();
         while !names.is_empty() {
-            names.retain(|n| known.seen.insert(*n));
+            names.retain(|n| seen.insert(*n));
             let mut gone = Vec::new();
             self.store.tables(&names, &mut |name, table| {
                 match table {
@@ -476,11 +478,6 @@ impl Places for Reader {
         let moved = self.moved(gone)?;
         let mut known = lock(&self.known);
         known.gone.extend(gone.iter().copied());
-        // The newer place of an object counts, so a pack that is known
-        // already is read again.
-        for m in &moved {
-            known.seen.remove(m);
-        }
         self.load(&mut known, moved)
     }
 
@@ -494,7 +491,8 @@ impl Places for Reader {
 pub(crate) trait Places {
     /// The pack and the place of an object, or `None`.
     fn place(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>>;
-    /// The packs are gone: looks for their new places. False: nothing new.
+    /// The packs are gone: looks for their new places. False: no pack that
+    /// they moved to is there.
     fn relocate(&self, gone: &[PackName]) -> Result<bool>;
     /// The error for an object that is in no pack.
     fn lost(&self, id: &ObjectId) -> Error;
@@ -610,4 +608,58 @@ pub fn walk(r: &Reader, refs: &dyn crate::Refs, f: &mut OnObject<'_>) -> Result<
         todo.extend(refs.refs(kind, &data)?);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conformance::{TestRefs, move_pack, node};
+    use crate::pack::{Origin, read_table};
+    use crate::record::moved_to_bytes;
+    use crate::{Clock, ManualClock, Writer};
+    use storage::PACK_KEY;
+    use storage::mem_shared::MemShared;
+
+    /// Sets the moved/ record of `pack`.
+    fn set_moved(s: &Store, pack: PackName, to: &[PackName]) {
+        let key = pack.key.to_string();
+        let old = s.get(Space::Moved, &key).unwrap().map(|(_, v)| v);
+        swap_sure(&*s.values, Space::Moved, &key, old.as_ref(), &moved_to_bytes(to)).unwrap();
+    }
+
+    /// #542: the moved/ records of two packs of a snapshot commit go through
+    /// one gone pack, as when the collector moves both into one pack and later
+    /// moves that pack again. The read of the first pack follows the records.
+    /// The read of the second pack follows them again, and finds its object
+    /// in a pack that the reader read already.
+    #[test]
+    fn a_second_pack_that_moved_through_a_followed_pack_is_found() {
+        let m = Arc::new(MemShared::new());
+        let mut s = Store::new(m.clone(), m.clone(), std::env::temp_dir());
+        let clock: Arc<dyn Clock> = ManualClock::new();
+        s.clock = clock;
+        let w = Writer::open(&s).unwrap();
+        let x = w.put(&[1; 3000]).unwrap();
+        w.flush().unwrap();
+        let y = w.put(&[2; 3000]).unwrap();
+        w.flush().unwrap();
+        let root = w.put_node(&node(&[x, y]), &[(x, 0), (y, 0)]).unwrap();
+        let tag = w.publish_with_snapshot("t", root, 1, b"", &TestRefs).unwrap();
+        w.close().unwrap();
+        let pack_of = |id: &ObjectId| *tag.packs.iter().find(|p| read_table(&*m, **p).unwrap().entries.iter().any(|(i, _)| i == id)).unwrap();
+        let (px, py) = (pack_of(&x), pack_of(&y));
+        assert_ne!(px, py, "x and y are in two packs");
+
+        let origin = |num| Origin { writer: WriterId(0x5eed), num };
+        let (cx, cy) = (move_pack(&s, px, origin(1)).unwrap(), move_pack(&s, py, origin(2)).unwrap());
+        // A pack that is not there.
+        let q = PackName { key: PackKey([7; PACK_KEY]), len: 100 };
+        set_moved(&s, px, &[q]);
+        set_moved(&s, py, &[q]);
+        set_moved(&s, q, &[cx, cy]);
+
+        let r = Reader::open_tag(&s, "t", false).unwrap();
+        assert_eq!(r.get(&x).unwrap(), [1; 3000]);
+        assert_eq!(r.get(&y).unwrap(), [2; 3000]);
+    }
 }
