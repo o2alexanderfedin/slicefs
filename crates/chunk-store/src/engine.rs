@@ -308,6 +308,22 @@ impl ChunkStore {
         Ok(me)
     }
 
+    /// A front over a lean writer of tags (`Writer::open_lean`, R-1 of Phase
+    /// 49): a lease and no branch, no journal, and no read of a pack table at
+    /// the open. `snaps` are the snapshot objects whose small objects the
+    /// writer finds (newest first; empty: none). The open reads them after
+    /// the lease. The end of the work is one tag
+    /// ([`ChunkStore::publish_snapshot_tag`]).
+    pub fn open_lean(store: Store, snaps: &[storage::SnapName], opts: Options) -> Result<Self> {
+        if opts.read_only {
+            return Err(Error::Io(io::Error::new(io::ErrorKind::InvalidInput, "a lean writer writes: the front is not read-only")));
+        }
+        let store = Self::prepare(store, &opts)?;
+        let writer = Writer::open_lean(&store, snaps).map_err(map_err)?;
+        let engine = Engine::Write(Box::new(RwLock::new(Some(writer))));
+        Ok(Self::made(engine, store, opts.hasher, opts.profile, opts.refs, None))
+    }
+
     /// A front that only reads a commit: the reader of a branch or of a tag
     /// (`Reader::open_branch`), no lease of its own. `store` is the one that
     /// [`ChunkStore::prepare`] gave.
@@ -471,6 +487,31 @@ impl ChunkStore {
         self.check_write()?;
         self.with_writer(|w| w.publish(tag, root, kind, &[]))?;
         Ok(())
+    }
+
+    /// Publishes the tag `tag` for `root` of `kind` with a snapshot metadata
+    /// object (D-16), from the objects that this front put: the end of a seed
+    /// into a store with data (R-1 of Phase 49). Objects first, as in
+    /// [`ChunkStore::commit_branch`]. A tag is made one time. A name that is
+    /// taken is an `Io` error of kind `AlreadyExists`. It needs the `Refs` of
+    /// the front (`Options::refs`). No lock of the store may be held.
+    pub fn publish_snapshot_tag(&self, tag: &str, root: ObjectId, kind: u8, note: &[u8]) -> Result<Commit> {
+        assert_none_at_least(Rank::Store);
+        self.check_write()?;
+        let Some(refs) = self.refs.clone() else {
+            return Err(Error::Io(io::Error::other("a snapshot object needs the Refs of the front")));
+        };
+        let mut taken = false;
+        let made = self.with_writer(|w| {
+            w.flush()?;
+            let made = w.publish_with_snapshot(tag, root, kind, note, &*refs);
+            taken = matches!(made, Err(storage_engine::Error::NameTaken));
+            made
+        });
+        match made {
+            Err(Error::Io(e)) if taken => Err(Error::Io(io::Error::new(io::ErrorKind::AlreadyExists, e.to_string()))),
+            made => made,
+        }
     }
 
     /// Commits `root` to the branch of this front. Objects first: the front

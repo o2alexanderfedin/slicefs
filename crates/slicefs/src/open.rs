@@ -251,6 +251,22 @@ pub fn store_io_on_branch_unchecked(
     Ok((StoreIo::new(store, o.content).with_tree_salt(o.salt), o.log))
 }
 
+/// The node store of a lean writer of tags (`ChunkStore::open_lean`), for a
+/// `seed` that writes a new root (R-1 of Phase 49): a lease and no branch, no
+/// journal. `snaps` are the snapshot objects of `--dedup-from` (newest
+/// first). As for [`store_io_unchecked`], the flags of the header are not
+/// decided here: the seed checked the header before.
+pub fn store_io_lean(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, snaps: &[storage::SnapName]) -> io::Result<StoreIo> {
+    let header = read_parsed(app, store)?;
+    let salt = header.as_ref().and_then(Header::boundary_salt);
+    let hasher = hasher_of(app, store, header.as_ref())?;
+    let opts = front_options(hasher, header.as_ref(), false);
+    let mode = OpenMode { front: Some(opts.clone()), lease_proof: header.as_ref().and_then(Header::node), scratch: opts.scratch.clone(), local: None };
+    let es = app.open_store(&location(store)?, &mode)?;
+    let cs = ChunkStore::open_lean(es, snaps, opts).map_err(io::Error::other)?;
+    Ok(StoreIo::new(store, Arc::new(cs)).with_tree_salt(salt))
+}
+
 /// The engine store that a collector uses (`slicefs gc` and the collector
 /// thread of a mount): the hash and the chunk profile of the header give the
 /// hash and the sizes (a store with 16 MiB chunks needs the big sizes for the

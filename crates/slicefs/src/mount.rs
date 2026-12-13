@@ -2137,10 +2137,11 @@ mod tests {
         assert!(err.contains("held by another process"), "{err}");
         assert!(request.exists(), "the refused mount did not clean ctl/");
         std::fs::remove_file(&request).unwrap();
-        let t0 = tree(&store);
-        let seed = crate::seed::run_seed_full(&knowing(), &store, &dir.path().join("src"), None, None, None, &[]).expect_err("seed is refused");
-        assert!(!seed.to_string().is_empty());
-        assert!(tree(&store) == t0, "the refused seed wrote nothing");
+        // A seed beside the mount makes a new root (a tag, OBJ-04 of plan
+        // 49-07): it takes no branch, so the lease of the mount stays.
+        crate::seed::run_seed_full(&knowing(), &store, &dir.path().join("src"), None, None, None, &[]).expect("a seed beside a mount makes a tag");
+        assert_eq!(crate::open::ref_map(&app, &store).unwrap().list(&[metadata::names::RefKind::Tag]).unwrap().len(), 1, "one new tag");
+        assert!(writer(&store).is_some(), "the mount keeps the lease of its branch");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         assert!(crate::ctl::mount_live(&knowing(), &store), "the mounted lock is held after destroy, until stop");
         s.stop();
