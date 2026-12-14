@@ -37,17 +37,76 @@ VERSION_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 self_test() {
   local tmp; tmp=$(new_tmpdir)
   trap "rm -rf '$tmp'" EXIT
-  local self="$HERE/packages.sh" fx="$HERE/testdata/packages" a
+  local self="$HERE/packages.sh" fx="$HERE/testdata/packages" a v o
   echo "packages.sh self-test"
   cp "$HERE/testdata/package/slicefs" "$tmp/bin"
   chmod 755 "$tmp/bin"
-  mkdir -p "$tmp/in/pkg-linux-x86_64-gnu" "$tmp/out"
-  "$BASH" "$HERE/package.sh" v1.2.3 linux-x86_64-gnu "$tmp/bin" "$HERE/testdata/package/assets" "$tmp/in/pkg-linux-x86_64-gnu" >/dev/null
-  echo 2.34 > "$tmp/in/pkg-linux-x86_64-gnu/min-glibc-linux-x86_64-gnu.txt"
-  st_run "package the fixtures with the stub nfpm" 0 env NFPM="$fx/nfpm" STUB_LOG="$tmp/log" \
-    CARGO_TOML="$fx/Cargo.toml" "$BASH" "$self" v1.2.3 "$tmp/in" "$tmp/out"
-  st_line "prints the deb path" "$(cd "$tmp/out" && pwd)/slicefs-v1.2.3-linux-x86_64.deb"
-  st_has "last line" "PACKAGES ok version=v1.2.3 files=1"
+  # Fixture inputs: the archives of both gnu platforms, min-glibc 2.34 and 2.35.
+  for v in v1.2.3 v1.2.3-rc.1; do
+    for a in x86_64 aarch64; do
+      mkdir -p "$tmp/in-$v/pkg-linux-$a-gnu"
+      "$BASH" "$HERE/package.sh" "$v" "linux-$a-gnu" "$tmp/bin" "$HERE/testdata/package/assets" \
+        "$tmp/in-$v/pkg-linux-$a-gnu" >/dev/null
+    done
+    echo 2.34 > "$tmp/in-$v/pkg-linux-x86_64-gnu/min-glibc-linux-x86_64-gnu.txt"
+    echo 2.35 > "$tmp/in-$v/pkg-linux-aarch64-gnu/min-glibc-linux-aarch64-gnu.txt"
+  done
+  run() { # LOG CMD...: packages.sh with the stub nfpm and the fixture Cargo.toml
+    local log="$1"; shift
+    env NFPM="$fx/nfpm" STUB_LOG="$log" CARGO_TOML="$fx/Cargo.toml" "$BASH" "$self" "$@"
+  }
+  st_run "package the fixtures with the stub nfpm" 0 run "$tmp/log" v1.2.3 "$tmp/in-v1.2.3" "$tmp/out"
+  o="$(cd "$tmp/out" && pwd)"
+  for a in x86_64 aarch64; do
+    st_line "prints the $a deb path" "$o/slicefs-v1.2.3-linux-$a.deb"
+    st_line "prints the $a rpm path" "$o/slicefs-v1.2.3-linux-$a.rpm"
+  done
+  st_line "last line" "PACKAGES ok version=v1.2.3 files=4"
+  st_run "exactly the four files" 0 test "$(ls "$tmp/out" | tr '\n' ' ')" = \
+    "slicefs-v1.2.3-linux-aarch64.deb slicefs-v1.2.3-linux-aarch64.rpm slicefs-v1.2.3-linux-x86_64.deb slicefs-v1.2.3-linux-x86_64.rpm "
+  st_run "amd64 first, arm64 last" 0 sh -c "head -n 1 '$tmp/log' | grep -q ' ARCH=amd64 ' && tail -n 1 '$tmp/log' | grep -q ' ARCH=arm64 '"
+  st_run "read the stub log" 0 cat "$tmp/log"
+  st_has "x86_64 deb: amd64, VERSION without v, its own min glibc" \
+    "fmt=deb target=slicefs-v1.2.3-linux-x86_64.deb ARCH=amd64 VERSION=1.2.3 MIN_GLIBC=2.34 "
+  st_has "x86_64 rpm" "fmt=rpm target=slicefs-v1.2.3-linux-x86_64.rpm ARCH=amd64 VERSION=1.2.3 MIN_GLIBC=2.34 "
+  st_has "aarch64 deb: arm64, its own min glibc" \
+    "fmt=deb target=slicefs-v1.2.3-linux-aarch64.deb ARCH=arm64 VERSION=1.2.3 MIN_GLIBC=2.35 "
+  st_has "aarch64 rpm" "fmt=rpm target=slicefs-v1.2.3-linux-aarch64.rpm ARCH=arm64 VERSION=1.2.3 MIN_GLIBC=2.35 "
+  st_has "the man pages are gzipped, slicefs.1 with them" "MAN=slicefs-mount.1.gz slicefs-stats.1.gz slicefs.1.gz "
+  st_has "maintainer and homepage (Q-6)" \
+    "MAINTAINER=o2alexanderfedin HOMEPAGE=https://github.com/o2alexanderfedin/slicefs "
+  st_has "description from [package] of the fixture Cargo.toml" \
+    "DESCRIPTION=Fixture description of the CLI — for the self-test MAN="
+  st_has "the field that rpm requires, from [package]" 'CFG=license: "Fixture-1.0 OR Other-2.0"'
+  st_hasnt "not the authors key" "Fixture Author"
+  st_hasnt "not a key of another section" "not this one"
+  st_run "a pre-release tag" 0 run "$tmp/log-rc" v1.2.3-rc.1 "$tmp/in-v1.2.3-rc.1" "$tmp/out-rc"
+  st_line "last line" "PACKAGES ok version=v1.2.3-rc.1 files=4"
+  st_run "read the stub log" 0 cat "$tmp/log-rc"
+  st_has "VERSION keeps the pre-release part" "target=slicefs-v1.2.3-rc.1-linux-aarch64.rpm ARCH=arm64 VERSION=1.2.3-rc.1 "
+  # Refusals.
+  cp -R "$tmp/in-v1.2.3" "$tmp/no-arc"
+  rm "$tmp/no-arc/pkg-linux-aarch64-gnu/slicefs-v1.2.3-linux-aarch64-gnu.tar.gz"
+  st_run "no aarch64 archive" 1 run "$tmp/log-x" v1.2.3 "$tmp/no-arc" "$tmp/out-x"
+  st_has "names it" "slicefs-v1.2.3-linux-aarch64-gnu.tar.gz"
+  cp -R "$tmp/in-v1.2.3" "$tmp/no-glibc"
+  rm "$tmp/no-glibc/pkg-linux-x86_64-gnu/min-glibc-linux-x86_64-gnu.txt"
+  st_run "no min-glibc file" 1 run "$tmp/log-x" v1.2.3 "$tmp/no-glibc" "$tmp/out-x"
+  st_has "names it" "min-glibc-linux-x86_64-gnu.txt"
+  st_run "a version with no v" 1 run "$tmp/log-x" 1.2.3 "$tmp/in-v1.2.3" "$tmp/out-x"
+  st_run "a version with a shell character" 1 run "$tmp/log-x" 'v1.2.3;id' "$tmp/in-v1.2.3" "$tmp/out-x"
+  sed 's/^description = "Fixture/description = "mail a@b about the fixture/' "$fx/Cargo.toml" > "$tmp/at.toml"
+  st_run "a description with an @" 1 env NFPM="$fx/nfpm" STUB_LOG="$tmp/log-x" CARGO_TOML="$tmp/at.toml" \
+    "$BASH" "$self" v1.2.3 "$tmp/in-v1.2.3" "$tmp/out-x"
+  st_has "says why" "no email address"
+  # The pin check: a tarball with another sha256 is refused (no NFPM set).
+  mkdir "$tmp/fake"
+  echo "not nfpm" > "$tmp/fake/nfpm"
+  for a in x86_64 arm64; do (cd "$tmp/fake" && tar -czf "nfpm_${NFPM_VERSION}_Linux_$a.tar.gz" nfpm); done
+  st_run "a download that is not the pinned nfpm" 1 env -u NFPM NFPM_URL_BASE="file://$tmp/fake" \
+    CARGO_TOML="$fx/Cargo.toml" "$BASH" "$self" v1.2.3 "$tmp/in-v1.2.3" "$tmp/out-x"
+  st_has "refused" "refused"
+  st_run "the failed cases wrote no package" 0 test -z "$(ls -A "$tmp/out-x" 2>/dev/null)"
   st_done
 }
 

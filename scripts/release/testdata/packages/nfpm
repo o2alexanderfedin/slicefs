@@ -14,7 +14,7 @@ while [ $# -gt 0 ]; do
     *) echo "stub nfpm: unknown arg $1" >&2; exit 2 ;;
   esac
 done
-man=$(cd "$SRC/man" && ls | tr '\n' ' ')
+man=$(cd "$SRC/man" && LC_ALL=C ls | tr '\n' ' ')
 lic=$(grep '^license:' "$cfg")
 printf 'CALL fmt=%s target=%s ARCH=%s VERSION=%s MIN_GLIBC=%s MAINTAINER=%s HOMEPAGE=%s DESCRIPTION=%s MAN=%s CFG=%s\n' \
   "$fmt" "$(basename "$target")" "$ARCH" "$VERSION" "$MIN_GLIBC" "$PKG_MAINTAINER" "$PKG_HOMEPAGE" \
