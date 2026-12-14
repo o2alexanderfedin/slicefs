@@ -32,11 +32,11 @@ estimate:
   tokens: 75000
   tasks: 3
 actuals:
-  tokens: 6210    # chars/4 over the diff acf17681..d44b3771 (24840 chars)
+  tokens: 6900    # chars/4 over the diff acf17681..c8b0450e (about 27600 chars)
   tasks: 2
-  commits: 2
+  commits: 3
 plan_head_before: acf17681e32278e3b118528bd89540c88f8c2e0d
-plan_head_after: d44b3771
+plan_head_after: c8b0450e
 requirements-completed: []
 ---
 
@@ -52,8 +52,10 @@ A new user page `docs/user/install.md` gives the install steps of each channel (
 |---|---|
 | d90764d8 | docs(51-08): install guide for Homebrew, packages, image and archives (#162, #192, #193, #194) |
 | d44b3771 | docs(51-08): README and pipeline page for the distribution channels |
+| 0663f57a | docs(51-08): summary of plan 51-08 (first version) |
+| c8b0450e | docs(51-08): plain checksum command, busy stop result, docs list entry |
 
-`actuals.commits: 2` = `git rev-list --count acf17681..d44b3771` (before this SUMMARY commit).
+`actuals.commits: 3` = the three docs commits d90764d8, d44b3771 and c8b0450e (the SUMMARY commits are not counted).
 
 ## af:plain
 
@@ -65,6 +67,8 @@ A new user page `docs/user/install.md` gives the install steps of each channel (
 | docs/design/release-pipeline.md | rewrite of sections | yes | ok |
 
 Drafts are in `<worktree>/target/docs-draft/` (not committed): `install.md`, `user-README.md`, `README.md`, `release-pipeline.md`. Each `python3 -I scripts/docs-check.py same-facts DRAFT FINAL` printed `same-facts: ok`.
+
+For `install.md` and `release-pipeline.md`, the draft is the text before the af:plain pass, so `same-facts` compares two different texts. For `README.md` and `docs/user/README.md`, the new lines were written in plain English at once; their draft is a copy of the final file, so `same-facts` there only proves that the file parses. The `-ing` scan of the prose of `install.md` and `release-pipeline.md` found only `missing` (an adjective and a flag name) and `heading` (a noun, text from before this plan).
 
 ## New FLAGS_OTHER entries
 
@@ -126,6 +130,25 @@ Mounted          : no
 
 The stop came 10 s after the mount, inside the first 40 s of the container (the OrbStack case of #606). `docker stop` with its default timeout exited 0. The image, the containers and the volumes of the check were removed after it.
 
+Follow-up check of the #608 sentence on the page (busy mount, then a mount in a new container on the same host):
+
+```
+stop rc=0 after 10 s
+exit=137
+Signal 15: the unmount failed (busy?). Close the open files, or send the signal again to exit without a final commit.
+Mounted          : yes
+== next mount in a new container
+second mount: mounted after 2 s
+branch main was held by writer a2e7b5c348022793e25b456173ce815d, a process of this kernel that ended (same boot, same journal lock); taking it at once
+Replayed 4 request(s) from the write log of the branch main (0 skipped).
+SliceFS mounted at /mnt/slicefs
+busy 1797263124
+```
+
+The page now says that the next writable mount on the same host takes the branch at once and replays the write log. A mount on another machine is not checked; the page links `machine-id.md` for that case.
+
+Checksum commands: BusyBox `sha256sum` in `alpine:3` refuses `--ignore-missing` (`unrecognized option`). `grep ' NAME$' SHA256SUMS | sha256sum -c` works there (`a.txt: OK`, exit 0). The page gives `sha256sum -c SHA256SUMS` first, `--ignore-missing` as the variant, and the BusyBox form.
+
 An earlier attempt showed the branch problem: a seed and a mount in two containers with no `--branch` used two branches (`branch 719cceabf3aa has no commit`). The page tells the user to give `--branch NAME` to each command.
 
 `xattr -d` and `xattr -r -d com.apple.quarantine` ran on a test file on macOS (exit 0). `--ignore-missing` works with `shasum` on macOS and with `sha256sum` in `debian:12`.
@@ -141,10 +164,11 @@ An earlier attempt showed the branch problem: a seed and a mount in two containe
 2. Install page: `docker stop` is the stop method, with #607 and #608 as known limits (orchestrator instruction after #606).
 3. Install page: the Homebrew text says that `brew install` gives a release only after its formula is on `main` (orchestrator instruction, D-03, Q-4).
 4. Install page: the checks use `--ignore-missing`, so a user does not need all release files. Added to `FLAGS_OTHER`.
-5. Design page: the recovery for `image-push` names `gh run rerun RUN_ID --failed`, so `--failed` is in `FLAGS_OTHER`. It also says that the image artifacts are kept for 7 days (`retention-days: 7` in `release-dist.yml`).
-6. README: the sentence that lists the release files now also names the four packages (it was wrong after 51-06).
-7. The SUMMARY is committed on the PR branch, not copied into the main checkout (orchestrator instruction). STATE.md, ROADMAP.md and REQUIREMENTS.md are not changed: the orchestrator owns them in this phase, as in 51-03, 51-06 and 51-07.
-8. The PR check wait runs in the background; the result is in the final report of this run, not here.
+5. Install page and README (after review): the plain `sha256sum -c SHA256SUMS` form comes first (the plan names it); the #608 sentence now says what the follow-up check showed; README `## Documentation` lists the install page.
+6. Design page: the recovery for `image-push` names `gh run rerun RUN_ID --failed`, so `--failed` is in `FLAGS_OTHER`. It also says that the image artifacts are kept for 7 days (`retention-days: 7` in `release-dist.yml`).
+7. README: the sentence that lists the release files now also names the four packages (it was wrong after 51-06).
+8. The SUMMARY is committed on the PR branch, not copied into the main checkout (orchestrator instruction). STATE.md, ROADMAP.md and REQUIREMENTS.md are not changed: the orchestrator owns them in this phase, as in 51-03, 51-06 and 51-07.
+9. The PR check wait runs in the background; the result is in the final report of this run, not here.
 
 ## Known Stubs
 
@@ -157,4 +181,12 @@ None. T-51-25: the page gives only `--device /dev/fuse --cap-add SYS_ADMIN` and 
 ## Self-Check: PASSED
 
 - `docs/user/install.md`, `docs/user/README.md`, `README.md`, `docs/design/release-pipeline.md`, `scripts/docs-check.py` exist on the branch.
-- Commits d90764d8 and d44b3771 are ancestors of HEAD and pushed.
+- Commits d90764d8, d44b3771 and c8b0450e are ancestors of HEAD and pushed.
+
+## Not verified live
+
+- A mount on a host with AppArmor (the page keeps `--security-opt apparmor=unconfined` for such hosts).
+- The arm64 image (CI evidence of 51-06 only).
+- `-e SLICEFS_BRANCH=NAME` in a container (from the code: `crates/slicefs-cli/src/config_file.rs`, key `branch`, env `SLICEFS_BRANCH`).
+- The `brew`, `apt` and `dnf` commands (CI evidence of 51-02, 51-03 and 51-06).
+- `gh run rerun RUN_ID --failed` for `image-push` (design text only; the first real release shows it).
