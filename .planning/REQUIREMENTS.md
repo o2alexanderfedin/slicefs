@@ -48,7 +48,7 @@
 - [ ] **REL-03**: Release gates: the version check tag = `Cargo.toml` = `slicefs --version` (#184), `cargo audit` fails on a known advisory (#187), and the shipped binaries are tested, with a Linux mount smoke test of the release binary (#183).
 - [ ] **REL-04**: Reports and supply chain: `safety-reports-vX.Y.Z.tar.gz` and `SAFETY-REPORT.md` (#186), a CycloneDX SBOM (#188), build provenance attestations (#189).
 - [ ] **REL-05**: The release is created as a draft, all files are uploaded, then it is published; the release notes give changes, store format and runtime needs (#185), with benchmark results (#195).
-- [ ] **REL-06**: Distribution: a Homebrew tap (#192), `.deb` and `.rpm` packages (#193), a Docker image (#194). The owner supplies the tap repository. The macOS binary ships unsigned, and the release notes give the `xattr -d com.apple.quarantine` command.
+- [ ] **REL-06**: Distribution: a Homebrew tap (#192), `.deb` and `.rpm` packages (#193), a Docker image (#194). The Homebrew formula is in the slicefs repository itself (owner, 2026-12-13); a user taps it with the full repository URL. The macOS binary ships unsigned, and the release notes give the `xattr -d com.apple.quarantine` command.
 - [ ] **REL-07**: At the end of the milestone a real release is tagged and published from `main` through `release.yml` (owner, 2026-12-09). #178 is closed (#191 is moved out of it and stays open until 2027-11-18), and Product-readiness #162 and #163 are closed as duplicates.
 
 ### Docs (DOCF)

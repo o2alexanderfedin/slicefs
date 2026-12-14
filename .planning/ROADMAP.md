@@ -452,13 +452,13 @@ Plans:
 ### Phase 51: Distribution and the real release
 
 **Goal**: A user can install SliceFS from a Homebrew tap, `.deb` and `.rpm` packages or a Docker image. The milestone ends with a real release from `main`.
-**Depends on**: Phase 50. GitHub tag ruleset 29175082 ("No v* release tags until the v2.6 close", added 2026-12-10) blocks the creation, update and deletion of `v*` tags for everyone; the release step must turn it off with the owner, and turn it on again after the release. Owner inputs, needed before the plan step of this phase: the Homebrew tap repository and the release version number. macOS signing and notarization (#191) are deferred by the owner until 2027-11-18, so the macOS binary ships unsigned. Release steps: the merge of `develop` into `main`, and the `crash.yml` run on `develop` that VT-05 names. The first `storage-s3.yml` run on `main` (S3-02 of v2.5) comes with this merge; add its run id to `42-VERIFICATION.md`.
+**Depends on**: Phase 50. GitHub tag ruleset 29175082 ("No v* release tags until the v2.6 close", added 2026-12-10) blocks the creation, update and deletion of `v*` tags. Owner decisions 2026-12-13: the ruleset stays on, with a bypass for the GitHub Actions app only, so that only `release.yml` on `main` makes a `v*` tag; the release version is v2.6.0; the Homebrew formula is in the slicefs repository (no separate tap repository). macOS signing and notarization (#191) are deferred by the owner until 2027-11-18, so the macOS binary ships unsigned. Release steps: the merge of `develop` into `main`, and the `crash.yml` run on `develop` that VT-05 names. The first `storage-s3.yml` run on `main` (S3-02 of v2.5) comes with this merge; add its run id to `42-VERIFICATION.md`.
 **Requirements**: REL-06, REL-07
 **Success Criteria** (what must be TRUE):
   1. The release notes give the `xattr -d com.apple.quarantine` command for the unsigned macOS binary.
-  2. `brew install` from the tap installs the release binary, and it runs.
+  2. `brew install` from the tap (the slicefs repository, tapped with its full URL) installs the release binary, and it runs.
   3. The `.deb` and `.rpm` packages install in clean containers, and the Docker image prints the version with `slicefs --version`.
-  4. A real release is tagged and published from `main` through `release.yml`, with the version that the owner sets. It goes through the draft step, and all files of Phase 50 and Phase 51 are on it.
+  4. A real release is tagged and published from `main` through `release.yml`, with the version v2.6.0 (owner, 2026-12-13). It goes through the draft step, and all files of Phase 50 and Phase 51 are on it.
   5. #178 is closed (with #179 to #195, except #191, which stays open until 2027-11-18), and Product-readiness #162 and #163 are closed as duplicates.
 
 **Plans**: TBD
