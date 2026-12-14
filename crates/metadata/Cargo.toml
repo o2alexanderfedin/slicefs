@@ -2,7 +2,7 @@
 name = "metadata"
 version = "2.6.0"
 edition = "2024"
-authors = ["Alexander Fedin <af@o2.services>", "Sergey Shandar"]
+authors = ["Alexander Fedin", "Sergey Shandar"]
 license = "MIT OR Apache-2.0"
 
 [features]
