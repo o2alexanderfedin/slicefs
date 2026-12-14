@@ -20,6 +20,12 @@ decisions:
   - "Owner answers of 2026-12-13 copied without change from 51-CONTEXT.md; no plan needs a planner revision"
 metrics:
   completed: 2026-12-14
+actuals:
+  tokens: 1500
+  tasks: 2
+  commits: 2
+plan_head_before: 3a191b4538a8c339c3a53e50366f58d08c3fad18
+plan_head_after: the head of the PR branch planning/51-01 (this file is in its last commit)
 requirements: [REL-06, REL-07]
 ---
 
@@ -58,3 +64,44 @@ Not answered by the owner: Q-2-fallback, Q-2-after, NFPM-PIN, D-09, D-10 and D-1
 Q-1 is closed. PR #593 merged into `develop` as 2b04c5d6. Every member of the root workspace (the 11 crates under `crates/` and the 3 crates under `benchmarks/`) and `Cargo.lock` say 2.6.0 on `origin/develop` (checked 2026-12-14 at 3a191b45). The version gate `bash scripts/release/check-version.sh tag v2.6.0` stays in plans 51-09 and 51-10. No plan for a version bump is necessary.
 
 Plans that need a planner revision: none. Every answer agrees with the plans as written.
+
+## Baseline
+
+Read-only checks at 2026-12-14T06:17:38Z (UTC), `origin/develop` at 3a191b45. No write to GitHub settings, rulesets, tags or releases.
+
+Ruleset 29175082, from `gh api repos/o2alexanderfedin/slicefs/rulesets/29175082 --jq '{name,target,enforcement,conditions,rules,bypass_actors,current_user_can_bypass}'`:
+
+```json
+{"bypass_actors":[],"conditions":{"ref_name":{"exclude":[],"include":["refs/tags/v*"]}},"current_user_can_bypass":"never","enforcement":"active","name":"No v* release tags until the v2.6 close","rules":[{"type":"creation"},{"type":"update"},{"type":"deletion"}],"target":"tag"}
+```
+
+- The verify command `--jq '[.enforcement, (.bypass_actors | length)] | map(tostring) | join(" ")'` prints `active 0`.
+- `gh api repos/o2alexanderfedin/slicefs/rulesets` lists one ruleset only: 29175082, target `tag`, enforcement `active`.
+
+Workflow files on `origin/develop` with a `write` value or `write-all` (comment lines removed):
+
+```text
+.github/workflows/release.yml
+```
+
+In `release.yml`, the write permissions are in these jobs only:
+
+| Job | Permissions with `write` |
+|-----|--------------------------|
+| `attest` | `id-token: write`, `attestations: write` |
+| `draft` | `contents: write` |
+| `tag` | `contents: write` |
+| `publish` | `contents: write` |
+
+Result: the facts are the same as at planning time. The ruleset is active, it has no bypass actor, and only `release.yml` has a write permission. The phase can continue.
+
+## Deviations from Plan
+
+1. The plan says "no commit, no PR, no GitHub write". The orchestrator ordered a commit, a push of the branch `planning/51-01` and a PR into `develop`. The orchestrator order applies. The only GitHub writes are the branch push and the PR. No ruleset, tag, release or setting changed.
+2. The PR has only this file. STATE.md and ROADMAP.md stay as they are, because plan 51-05 is also in wave 1 and both PRs would change the same lines. REL-06 and REL-07 are not marked complete, because this plan builds nothing.
+3. The plan Facts say "11 workspace crates". The root workspace has 14 members (11 under `crates/`, 3 under `benchmarks/`). All 14 say 2.6.0, so Q-1 stays closed.
+
+## Self-Check: PASSED
+
+- Task 1 verify: the `diff` of the fixed lines prints `SAME`; the email and home-path grep prints 0; `^Q-2: a$` counts 1; the 17 answer keys count 17.
+- Task 2 verify: the ruleset prints `active 0`; the write-permission loop prints only `.github/workflows/release.yml`; `^## Baseline` counts 1.
