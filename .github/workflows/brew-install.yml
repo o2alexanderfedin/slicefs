@@ -1,0 +1,116 @@
+name: Homebrew formula
+
+# The Homebrew channel of REL-06 (#192, plan 51-02). The formula lives in this
+# repository (Formula/slicefs.rb, D-03); users tap the repository by its full
+# URL and install the fully qualified name o2alexanderfedin/slicefs/slicefs.
+#
+# Job mechanics: formula.sh makes a formula from archives in the release
+# layout (stub binary, file:// URLs) and brew-test.sh installs it from a local
+# tap. On macOS it first checks that the install fails without FUSE-T and
+# prints the cask command, then installs the FUSE-T cask.
+# Job tap: when Formula/slicefs.rb exists, tap the repository (manual run:
+# input source; pull request: the checked-out tree) and install the formula.
+# The real formula comes with the first release (plan 51-11). Until then the
+# install steps of the job tap are skipped.
+#
+# GitHub starts a workflow_dispatch run only for a file on the default branch.
+# Linux aarch64 is report only: its brew steps may fail (the runner image may
+# have no Homebrew) and the job stays green.
+
+on:
+  pull_request:
+    branches:
+      - main
+      - develop
+    paths:
+      - Formula/**
+      - scripts/release/formula.sh
+      - scripts/release/brew-test.sh
+      - scripts/release/package.sh
+      - scripts/release/testdata/formula/**
+      - .github/workflows/brew-install.yml
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "github: tap the repository by its URL; checkout: tap Formula/slicefs.rb of the run's commit"
+        type: choice
+        options:
+          - github
+          - checkout
+        default: github
+
+permissions:
+  contents: read
+
+concurrency:
+  group: brew-install-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mechanics:
+    name: mechanics-${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            report_only: false
+          - runner: macos-15-intel
+            report_only: false
+          - runner: ubuntu-24.04
+            report_only: false
+          - runner: ubuntu-24.04-arm
+            report_only: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Self-test of formula.sh
+        run: bash scripts/release/formula.sh --self-test
+
+      - name: Archives in the release layout (stub binary)
+        run: bash scripts/release/brew-test.sh fixture v1.2.3 "$RUNNER_TEMP/dist"
+
+      - name: Install from a local tap
+        continue-on-error: ${{ matrix.report_only }}
+        run: bash scripts/release/brew-test.sh local v1.2.3 "$RUNNER_TEMP/dist"
+
+  tap:
+    name: tap-${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            report_only: false
+          - runner: macos-15-intel
+            report_only: false
+          - runner: ubuntu-24.04
+            report_only: false
+          - runner: ubuntu-24.04-arm
+            report_only: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the version of Formula/slicefs.rb
+        id: formula
+        run: |
+          if [ -f Formula/slicefs.rb ]; then
+            v=$(sed -n -E 's|^ *url ".*/slicefs-(v[^"]+)-macos-universal\.tar\.gz"$|\1|p' Formula/slicefs.rb | head -n 1)
+            [ -n "$v" ] || { echo "no macOS archive url in Formula/slicefs.rb" >&2; exit 1; }
+            echo "Formula/slicefs.rb: version $v"
+            echo "version=$v" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Formula/slicefs.rb in this commit: nothing to install (the first release adds it)."
+          fi
+
+      - name: Install from the tap
+        if: steps.formula.outputs.version != ''
+        continue-on-error: ${{ matrix.report_only }}
+        env:
+          VERSION: ${{ steps.formula.outputs.version }}
+          SOURCE: ${{ github.event_name == 'workflow_dispatch' && inputs.source || 'checkout' }}
+        run: bash scripts/release/brew-test.sh tap "$VERSION" "$SOURCE"
