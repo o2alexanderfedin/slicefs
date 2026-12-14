@@ -1,0 +1,189 @@
+name: Release dist
+
+# The distribution channels of release.yml (plan 51-06; REL-06 #192 #193 #194).
+# It runs in every run of release.yml (pull request, dry run, release), after
+# the build legs and before the job assemble, with the read token only.
+# Job packages: the four Linux packages (.deb and .rpm, x86_64 and aarch64)
+# from the two glibc archives (scripts/release/packages.sh). They are release
+# files: the artifact pkg-packages goes into the file set of assemble.
+# Job packages-test (needs packages): each package installs, runs and
+# uninstalls in clean containers (test-package.sh), natively on an x86_64 and
+# an aarch64 runner.
+# Job image: the Docker image of each architecture (image.sh build, test with
+# a real FUSE mount, save), natively on its runner. The saved images are kept
+# as the artifacts image-amd64 and image-arm64 (file image-<arch>.tar); the
+# image push of a release reads them by these names. They are not release
+# files, and no job here pushes an image.
+# Job brew: the Homebrew formula of the three archives (file:// URLs, local
+# tap) installs and passes brew test (brew-test.sh local). The formula itself
+# is no release file: it goes to the default branch after the release.
+# Linux aarch64 is report only for brew (as in brew-install.yml).
+# No job here may have a write permission.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Tag, for example v2.3.0"
+        type: string
+        required: true
+      full:
+        description: "true for a manual run (tests, safety and attestations run)"
+        type: string
+        required: true
+      release:
+        description: "true only for a release from main"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      # One folder per artifact: in/pkg-linux-x86_64-gnu/, in/pkg-linux-aarch64-gnu/.
+      - name: Download the glibc archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-linux-*-gnu
+          path: ${{ runner.temp }}/in
+      - name: The four packages
+        run: bash scripts/release/packages.sh "$VERSION" "$RUNNER_TEMP/in" "$RUNNER_TEMP/packages"
+      - name: Keep the packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-packages
+          path: ${{ runner.temp }}/packages
+          if-no-files-found: error
+
+  packages-test:
+    name: packages-test-${{ matrix.arch }}
+    needs: packages
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      VERSION: ${{ inputs.version }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the packages
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-packages
+          path: ${{ runner.temp }}/packages
+      # Docker only: no apt or dnf on the runner host (#462). Fedora is pinned
+      # to 45 (plan 51-03), not latest.
+      - name: The .deb in Debian 12, Ubuntu 22.04 and Ubuntu 24.04
+        run: |
+          for img in debian:12 ubuntu:22.04 ubuntu:24.04; do
+            bash scripts/release/test-package.sh "$RUNNER_TEMP/packages/slicefs-$VERSION-linux-$ARCH.deb" "$img" "$VERSION"
+          done
+      - name: The .rpm in Fedora 45 and Rocky Linux 9
+        run: |
+          for img in fedora:45 rockylinux:9; do
+            bash scripts/release/test-package.sh "$RUNNER_TEMP/packages/slicefs-$VERSION-linux-$ARCH.rpm" "$img" "$VERSION"
+          done
+
+  image:
+    name: image-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            triple: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            triple: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      VERSION: ${{ inputs.version }}
+      ARCH: ${{ matrix.arch }}
+      TRIPLE: ${{ matrix.triple }}
+      # One name per architecture: the push refuses two saved images with one name.
+      IMAGE_TAG: local/slicefs:${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the glibc archive
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-linux-${{ matrix.triple }}-gnu
+          path: ${{ runner.temp }}/pkg
+      # The default docker builder of the runner (BuildKit): the image stays in
+      # the local image store for the test. No setup-buildx-action.
+      - name: Build the image
+        run: bash scripts/release/image.sh build "$VERSION" "$ARCH" "$RUNNER_TEMP/pkg/slicefs-$VERSION-linux-$TRIPLE-gnu.tar.gz" "$IMAGE_TAG"
+      - name: Test the image (version and a FUSE mount)
+        run: bash scripts/release/image.sh test "$IMAGE_TAG" "$VERSION"
+      - name: Save the tested image
+        run: |
+          mkdir -p "$RUNNER_TEMP/image"
+          bash scripts/release/image.sh save "$IMAGE_TAG" "$RUNNER_TEMP/image/image-$ARCH.tar"
+      - name: Keep the saved image
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image/image-${{ matrix.arch }}.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  brew:
+    name: brew-${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            report_only: false
+          - runner: macos-15-intel
+            report_only: false
+          - runner: ubuntu-24.04
+            report_only: false
+          - runner: ubuntu-24.04-arm
+            report_only: true
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      # The three archives of the formula in one folder.
+      - name: Download the macOS archive
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-macos-universal
+          path: ${{ runner.temp }}/brew
+      - name: Download the Linux x86_64 glibc archive
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-linux-x86_64-gnu
+          path: ${{ runner.temp }}/brew
+      - name: Download the Linux aarch64 glibc archive
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-linux-aarch64-gnu
+          path: ${{ runner.temp }}/brew
+      - name: SHA256SUMS of the three archives
+        run: |
+          cd "$RUNNER_TEMP/brew"
+          shasum -a 256 "slicefs-$VERSION-macos-universal.tar.gz" "slicefs-$VERSION-linux-x86_64-gnu.tar.gz" "slicefs-$VERSION-linux-aarch64-gnu.tar.gz" > SHA256SUMS
+          cat SHA256SUMS
+      # Step-level continue-on-error: the report-only leg stays green.
+      - name: Install from a local tap
+        continue-on-error: ${{ matrix.report_only }}
+        run: bash scripts/release/brew-test.sh local "$VERSION" "$RUNNER_TEMP/brew"

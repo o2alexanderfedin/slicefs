@@ -4,7 +4,8 @@
 # downloaded workflow artifacts.
 #   assemble.sh VERSION IN_DIR DIST_DIR META_DIR [--pr]
 #     IN_DIR    one folder per artifact: pkg-*/ (archives; a gnu leg also has
-#               min-glibc-<platform>.txt), report-sbom/, report-safety/ (full
+#               min-glibc-<platform>.txt; pkg-packages/ has the four .deb and
+#               .rpm files of release-dist.yml), report-sbom/, report-safety/ (full
 #               runs), report-bench/ (full runs)
 #     DIST_DIR  new or empty: the release files and SHA256SUMS
 #     META_DIR  new or empty: min-glibc.txt (the highest value of the gnu legs)
@@ -30,6 +31,11 @@ self_test() {
       mkdir -p "$d/pkg-$p"
       echo "archive $p" > "$d/pkg-$p/slicefs-$v-$p.tar.gz"
     done
+    # The artifact pkg-packages of release-dist.yml: the four Linux packages.
+    mkdir -p "$d/pkg-packages"
+    for p in x86_64.deb aarch64.deb x86_64.rpm aarch64.rpm; do
+      echo "package $p" > "$d/pkg-packages/slicefs-$v-linux-$p"
+    done
     echo 2.31 > "$d/pkg-linux-x86_64-gnu/min-glibc-linux-x86_64-gnu.txt"
     echo 2.35 > "$d/pkg-linux-aarch64-gnu/min-glibc-linux-aarch64-gnu.txt"
     mkdir -p "$d/report-sbom" "$d/report-safety" "$d/report-bench"
@@ -47,13 +53,16 @@ self_test() {
 
   mkin "$tmp/full"
   st_run "a full run" 0 "$BASH" "$self" "$v" "$tmp/full" "$tmp/full-dist" "$tmp/full-meta"
-  st_has "last line" "ASSEMBLE ok version=$v files=9 min-glibc=2.35"
+  st_has "last line" "ASSEMBLE ok version=$v files=13 min-glibc=2.35"
   st_run "SHA256SUMS checks with the system tool" 0 sums_check "$tmp/full-dist"
   ST_COUNT=$((ST_COUNT + 1))
   if [ "$(list_of "$tmp/full-dist")" = "$("$BASH" "$HERE/manifest.sh" "$v" | sort)" ]; then echo "  ok: the list equals manifest.sh"; else st_fail "the list equals manifest.sh"; fi
   ST_COUNT=$((ST_COUNT + 1))
   if [ "$(cut -c67- "$tmp/full-dist/SHA256SUMS" | tr '\n' ' ')" = "$("$BASH" "$HERE/manifest.sh" "$v" | grep -vx SHA256SUMS | LC_ALL=C sort | tr '\n' ' ')" ]; then
     echo "  ok: SHA256SUMS has every other file, sorted"; else st_fail "SHA256SUMS has every other file, sorted"; fi
+  ST_COUNT=$((ST_COUNT + 1))
+  if [ "$(grep -cE "  slicefs-$v-linux-(x86_64|aarch64)\.(deb|rpm)\$" "$tmp/full-dist/SHA256SUMS")" = 4 ]; then
+    echo "  ok: SHA256SUMS has the four packages"; else st_fail "SHA256SUMS has the four packages"; fi
   ST_COUNT=$((ST_COUNT + 1))
   if [ "$(cat "$tmp/full-meta/min-glibc.txt" 2>/dev/null)" = 2.35 ]; then echo "  ok: min-glibc.txt is the higher value"; else st_fail "min-glibc.txt is the higher value"; fi
   ST_COUNT=$((ST_COUNT + 1))
@@ -63,6 +72,7 @@ self_test() {
 
   mkin "$tmp/pr"; rm -rf "$tmp/pr/report-safety" "$tmp/pr/report-bench"
   st_run "a pull request run" 0 "$BASH" "$self" "$v" "$tmp/pr" "$tmp/pr-dist" "$tmp/pr-meta" --pr
+  st_has "last line" "ASSEMBLE ok version=$v files=11 min-glibc=2.35"
   ST_COUNT=$((ST_COUNT + 1))
   if [ "$(list_of "$tmp/pr-dist")" = "$("$BASH" "$HERE/manifest.sh" "$v" --pr | sort)" ]; then echo "  ok: the list equals manifest.sh --pr"; else st_fail "the list equals manifest.sh --pr"; fi
   st_run "a pull request run with no safety files, full mode" 1 "$BASH" "$self" "$v" "$tmp/pr" "$tmp/pr-dist2" "$tmp/pr-meta2"
@@ -71,6 +81,9 @@ self_test() {
   mkin "$tmp/miss"; rm "$tmp/miss/pkg-linux-aarch64-musl/slicefs-$v-linux-aarch64-musl.tar.gz"
   st_run "a missing archive" 1 "$BASH" "$self" "$v" "$tmp/miss" "$tmp/miss-dist" "$tmp/miss-meta"
   st_has "names it" "missing: slicefs-$v-linux-aarch64-musl.tar.gz"
+  mkin "$tmp/nopkg"; rm "$tmp/nopkg/pkg-packages/slicefs-$v-linux-aarch64.rpm"
+  st_run "a missing package" 1 "$BASH" "$self" "$v" "$tmp/nopkg" "$tmp/nopkg-dist" "$tmp/nopkg-meta"
+  st_has "names it" "missing: slicefs-$v-linux-aarch64.rpm"
   mkin "$tmp/extra"; echo x > "$tmp/extra/pkg-linux-x86_64-musl/notes.txt"
   st_run "an extra file" 1 "$BASH" "$self" "$v" "$tmp/extra" "$tmp/extra-dist" "$tmp/extra-meta"
   st_has "names it" "extra: notes.txt"

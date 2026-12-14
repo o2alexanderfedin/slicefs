@@ -48,9 +48,35 @@ self_test() {
     printf 'Runner: Linux X64, 4 CPUs (indicative: shared runner)\n\n| write MiB/s | read MiB/s |\n|---|---|\n| 20.1 | 400.2 |\n' > "$1/bench.md"
   }
   mn() { # ROOT MODE DIST META [SHA]
-    env NOTES_ROOT="$1" "$BASH" "$self" "$v" "${5:-$sha}" "$2" "$3" "$4"
+    env GITHUB_REPOSITORY=o2alexanderfedin/slicefs NOTES_ROOT="$1" "$BASH" "$self" "$v" "${5:-$sha}" "$2" "$3" "$4"
   }
   notes() { cat "$1/RELEASE-NOTES.md"; }
+  # install_ok MODE: the Install section of the notes in ST_OUT (D-03, D-05, D-09, D-10).
+  install_ok() {
+    local m="$1" e a
+    st_line "$m: heading install" "## Install"
+    ST_COUNT=$((ST_COUNT + 1))
+    local ln_new ln_inst ln_fmt
+    ln_new=$(printf '%s\n' "$ST_OUT" | grep -n -x '## What is new' | cut -d: -f1 || true)
+    ln_inst=$(printf '%s\n' "$ST_OUT" | grep -n -x '## Install' | cut -d: -f1 || true)
+    ln_fmt=$(printf '%s\n' "$ST_OUT" | grep -n -x '## Store format' | cut -d: -f1 || true)
+    if [ -n "$ln_new" ] && [ -n "$ln_inst" ] && [ -n "$ln_fmt" ] && [ "$ln_new" -lt "$ln_inst" ] && [ "$ln_inst" -lt "$ln_fmt" ]; then
+      echo "  ok: $m: install comes after what is new and before the store format"
+    else st_fail "$m: install comes after what is new and before the store format"; fi
+    st_has "$m: the quarantine command" "xattr -d com.apple.quarantine"
+    st_has "$m: the tap by full URL" "brew tap o2alexanderfedin/slicefs https://github.com/o2alexanderfedin/slicefs"
+    st_has "$m: the fully qualified install" "brew install o2alexanderfedin/slicefs/slicefs"
+    st_has "$m: the FUSE-T cask" "brew install --cask macos-fuse-t/cask/fuse-t"
+    for e in deb rpm; do for a in x86_64 aarch64; do
+      st_has "$m: the package $a $e" "slicefs-v1.2.3-linux-$a.$e"
+    done; done
+    st_has "$m: apt" "sudo apt install ./slicefs-v1.2.3-linux-x86_64.deb"
+    st_has "$m: dnf" "sudo dnf install ./slicefs-v1.2.3-linux-x86_64.rpm"
+    st_has "$m: the image" "ghcr.io/o2alexanderfedin/slicefs:v1.2.3"
+    st_has "$m: the mount flags" "--device /dev/fuse --cap-add SYS_ADMIN"
+    st_has "$m: the install guide" "https://github.com/o2alexanderfedin/slicefs/blob/main/docs/user/install.md"
+    st_hasnt "$m: no image digest" "sha256:"
+  }
   echo "make-notes.sh self-test"
   mkroot "$tmp/root"; mkdist "$tmp/dist"; mkmeta "$tmp/meta"
   st_run "a dry run" 0 mn "$tmp/root" dry-run "$tmp/dist" "$tmp/meta"
@@ -74,6 +100,7 @@ self_test() {
   st_has "the bench table" "| 20.1 | 400.2 |"
   st_has "the runner" "indicative: shared runner"
   st_line "heading what is new" "## What is new"
+  install_ok dry-run
   st_line "heading store format" "## Store format"
   st_line "heading runtime needs" "## Runtime needs"
   st_line "heading build" "## Build"
@@ -109,6 +136,7 @@ self_test() {
   st_run "read the notes" 0 notes "$tmp/meta"
   st_has "the body" "The text of the release."
   st_hasnt "no dry-run line" "Dry run of"
+  install_ok release
   mkdir -p "$tmp/dist-pr" "$tmp/meta-pr"; echo 2.34 > "$tmp/meta-pr/min-glibc.txt"
   st_run "a dry run with no SAFETY-REPORT.md" 1 mn "$tmp/root" dry-run "$tmp/dist-pr" "$tmp/meta"
   st_run "a dry run with no bench.md" 1 mn "$tmp/root" dry-run "$tmp/dist" "$tmp/meta-pr"
@@ -116,6 +144,7 @@ self_test() {
   st_run "read the notes" 0 notes "$tmp/meta-pr"
   st_has "the safety line" "A pull request check runs no safety gate."
   st_has "the bench line" "A pull request check runs no benchmark."
+  install_ok pr
   mkroot "$tmp/big"
   awk 'BEGIN { for (i = 0; i < 1300; i++) printf "%099d\n", i }' > "$tmp/big/docs/releases/whats-new.md"
   st_run "notes above 120,000 bytes" 1 mn "$tmp/big" release "$tmp/dist" "$tmp/meta"
@@ -142,6 +171,73 @@ self_test() {
 # 0.50, metadata 0.51, writes about the same. Change it only with a new
 # measurement.
 MUSL_SPEED="It is slower than the glibc build. With 2 workers, the musl build reads at about 0.16 of the glibc speed, and random checks and metadata operations run at about half of the glibc speed. Writes run at about the same speed. (Measured on x86_64 in Docker on one host, 3 rounds.)"
+
+# The section "## Install" (D-03 Homebrew, D-05 unsigned macOS binary, D-09
+# image, D-10 packages). User text: short sentences, one instruction each. It
+# names the image by its tag only, never by a digest.
+install_section() {
+  local v="$1" repo="$2" p="slicefs-$1" f='```' b='`'
+  local owner="${repo%%/*}"
+  cat <<INSTALL
+## Install
+
+### macOS and Homebrew
+
+Install FUSE-T first:
+
+$f
+brew install --cask macos-fuse-t/cask/fuse-t
+$f
+
+Then add the SliceFS tap and install SliceFS:
+
+$f
+brew tap $owner/slicefs https://github.com/$repo
+brew install $owner/slicefs/slicefs
+$f
+
+We add the Homebrew formula of this release to the default branch of the repository right after we publish the release.
+
+### Debian and Ubuntu
+
+$f
+sudo apt install ./$p-linux-x86_64.deb
+$f
+
+On an ARM 64-bit host, use $b$p-linux-aarch64.deb$b. The package also installs ${b}fuse3$b.
+
+### Fedora and RHEL
+
+$f
+sudo dnf install ./$p-linux-x86_64.rpm
+$f
+
+On an ARM 64-bit host, use $b$p-linux-aarch64.rpm$b. The package also installs ${b}fuse3$b.
+
+### Docker
+
+$f
+docker run --rm ghcr.io/$repo:$v --version
+$f
+
+A mount in a container needs the FUSE device and the SYS_ADMIN capability: add $b--device /dev/fuse --cap-add SYS_ADMIN$b to ${b}docker run$b. On a host with AppArmor (for example Ubuntu), also add $b--security-opt apparmor=unconfined$b.
+
+### macOS archive
+
+The macOS binary is not signed. When you download the archive with a web browser, macOS marks the binary as quarantined and does not start it. After you extract the archive, remove the quarantine attribute:
+
+$f
+cd $p-macos-universal
+xattr -d com.apple.quarantine slicefs
+$f
+
+The Homebrew install does not need this step.
+
+### More
+
+The install guide: https://github.com/$repo/blob/main/docs/user/install.md
+INSTALL
+}
 
 notes() {
   local v="$1" sha="$2" mode="$3" dist="$4" meta="$5" root="${NOTES_ROOT:-$REPO_ROOT}"
@@ -182,6 +278,8 @@ notes() {
     echo "## What is new"
     echo
     printf '%s\n' "$body"
+    echo
+    install_section "$v" "$repo"
     echo
     echo "## Store format"
     echo
@@ -245,7 +343,7 @@ notes() {
   echo "NOTES ok file=$out bytes=$bytes format=$fmt"
 }
 
-NOTES_HEADINGS="## What is new|## Store format|## Runtime needs|## Build|## Verify|## Safety gates|## Benchmarks"
+NOTES_HEADINGS="## What is new|## Install|## Store format|## Runtime needs|## Build|## Verify|## Safety gates|## Benchmarks"
 
 case "${1:-}" in
   --self-test) self_test ;;

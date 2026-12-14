@@ -28,7 +28,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 MAX_NOTES=120000
 MAX_FILE=2147483648
-NOTES_HEADINGS="## Store format|## Runtime needs|## Build|## Verify|## Safety gates|## Benchmarks"
+NOTES_HEADINGS="## Install|## Store format|## Runtime needs|## Build|## Verify|## Safety gates|## Benchmarks"
 # A call that writes: the stub log of the self-test must not have one in check-only.
 WRITE_RE='-X (POST|PATCH|PUT|DELETE)|release (upload|edit|create|delete)|^git push|^git (-c [^ ]+ )*tag'
 
@@ -54,7 +54,7 @@ self_test() {
   mkdist "$tmp/dist"
   mkdist "$tmp/dist-pr" --pr
   mkdir -p "$tmp/meta0"
-  printf '# SliceFS %s\n\n## Store format\n\n## Runtime needs\n\n## Build\n\n## Verify\n\n## Safety gates\n\n## Benchmarks\n' "$v" > "$tmp/meta0/RELEASE-NOTES.md"
+  printf '# SliceFS %s\n\n## Install\n\n## Store format\n\n## Runtime needs\n\n## Build\n\n## Verify\n\n## Safety gates\n\n## Benchmarks\n' "$v" > "$tmp/meta0/RELEASE-NOTES.md"
   # One clone pair as a template; each case copies it (a git call can take seconds
   # on a dev Mac) and points the origin of the copy at its own bare repo.
   "$real_git" clone -q --bare "$tmp/src" "$tmp/tpl/bare"
@@ -123,7 +123,7 @@ self_test() {
   # --- check-only ---
   fresh co
   st_run "check-only on a valid set (dry-run)" 0 pub co check-only MODE=dry-run
-  st_has "last line" "PUBLISH check-only ok tag=$v mode=dry-run files=9"
+  st_has "last line" "PUBLISH check-only ok tag=$v mode=dry-run files=13"
   st_has "prints the create call" "api -X POST repos/selftest/selftest/releases"
   st_run "the payload" 0 jq -e --arg t "$v" --arg s "$sha" '.draft == true and .tag_name == $t and .target_commitish == $s and .prerelease == false and .generate_release_notes == false and (.body | test("## Store format"))' "$tmp/co/meta/payload.json"
   st_run "check-only in release mode on a clean state" 0 pub co check-only
@@ -139,6 +139,9 @@ self_test() {
   st_has "names it" "slicefs-$v-linux-aarch64-musl.tar.gz"
   cp -R "$tmp/dist" "$tmp/dist-bad"; echo changed > "$tmp/dist-bad/SAFETY-REPORT.md"
   st_run "a file that does not match SHA256SUMS" 1 pub co check-only DIST="$tmp/dist-bad"
+  mkdir -p "$tmp/meta-noinst"; grep -vx '## Install' "$tmp/meta0/RELEASE-NOTES.md" > "$tmp/meta-noinst/RELEASE-NOTES.md"
+  st_run "notes with no Install section" 1 pub co check-only META="$tmp/meta-noinst"
+  st_has "names the heading" "## Install"
   mkdir -p "$tmp/meta-short"; echo "# SliceFS" > "$tmp/meta-short/RELEASE-NOTES.md"
   st_run "notes with no headings" 1 pub co check-only META="$tmp/meta-short"
   st_run "a bad tag" 1 pub co check-only TAG=1.2.3
@@ -184,7 +187,7 @@ self_test() {
   st_run "publish" 0 pub seq publish
   st_has "last line" "PUBLISH publish ok tag=$v"
   st_run "the call order" 0 keys seq
-  st_line "create, 9 uploads, read-back, push, edit" "create uploadx9 read-backx2 push edit read-back "
+  st_line "create, 13 uploads, read-back, push, edit" "create uploadx13 read-backx2 push edit read-back "
   st_run "the last write call" 0 last_write seq
   st_has "is the edit" "gh release edit $v"
   st_has "with --verify-tag" "--verify-tag"
