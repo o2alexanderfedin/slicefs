@@ -261,11 +261,12 @@ run_dry_run() {
   done
   [ "$same" = 1 ] || fail "releases or tags changed (run $id; files in $out)"
 
-  # 7. the write jobs: every job named draft, tag or publish is skipped; at least one exists.
+  # 7. the write jobs: every job named draft, tag, publish or image-push is skipped;
+  # at least one exists.
   local nwrite nbad
-  nwrite=$(jq '[.jobs[] | select(.name == "draft" or .name == "tag" or .name == "publish")] | length' "$out/run.json")
-  [ "$nwrite" -ge 1 ] || fail "run $id has no job named draft, tag or publish: cannot show that the write jobs were skipped"
-  nbad=$(jq -r '[.jobs[] | select((.name == "draft" or .name == "tag" or .name == "publish") and .conclusion != "skipped")] | map("write job \(.name) is \(.conclusion)") | join("; ")' "$out/run.json")
+  nwrite=$(jq '[.jobs[] | select(.name == "draft" or .name == "tag" or .name == "publish" or .name == "image-push")] | length' "$out/run.json")
+  [ "$nwrite" -ge 1 ] || fail "run $id has no job named draft, tag, publish or image-push: cannot show that the write jobs were skipped"
+  nbad=$(jq -r '[.jobs[] | select((.name == "draft" or .name == "tag" or .name == "publish" or .name == "image-push") and .conclusion != "skipped")] | map("write job \(.name) is \(.conclusion)") | join("; ")' "$out/run.json")
   [ -z "$nbad" ] || fail "$nbad (run $id)"
 
   # 8. the conclusion, and the named failed job.

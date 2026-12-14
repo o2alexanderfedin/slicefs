@@ -7,10 +7,13 @@
 
 Rules (the owner rule: only one job can write, and only a release from main reaches it):
   R1  top-level permissions is exactly contents: read, in each file
-  R2  only jobs draft, tag, publish may have contents: write; only a job attest may have
-      another write permission (exactly id-token and attestations); no job of a release-*.yml has one
-  R3  the if of each write job is exactly needs.plan.outputs.release == 'true' (no status function)
-  R4  draft needs every non-write job; tag needs those and draft; publish needs those, draft and tag
+  R2  only jobs draft, tag, publish may have contents: write; only the push job image-push may
+      have packages: write (and no other write permission); only a job attest may have another
+      write permission (exactly id-token and attestations); no job of a release-*.yml has one
+  R3  the if of each write job (draft, tag, publish, image-push) is exactly
+      needs.plan.outputs.release == 'true' (no status function)
+  R4  draft needs every non-write job; tag needs those and draft; publish needs those, draft and
+      tag; image-push needs those, draft, tag and publish
   R5  a job attest has an if that names needs.plan.outputs.full == 'true'
   R6  input mode is a choice of exactly dry-run and release, default dry-run; input version is not required
   R7  no ${{ inside a run: block (inputs reach the shell through env:)
@@ -227,6 +230,7 @@ def load(path):
 
 
 WRITE_JOBS = ("draft", "tag", "publish")
+PUSH_JOB = "image-push"
 RELEASE_IF = "needs.plan.outputs.release == 'true'"
 
 
@@ -279,8 +283,8 @@ def check(path):
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(path))))
         jobs = check_file(doc, os.path.basename(path), True, errs)
         names = list(jobs)
-        write_names = [n for n in names if n in WRITE_JOBS]
-        non_write = [n for n in names if n not in WRITE_JOBS]
+        write_names = [n for n in names if n in WRITE_JOBS or n == PUSH_JOB]
+        non_write = [n for n in names if n not in write_names]
         # R2 in the main file
         for n in names:
             wp = write_perms(jobs[n])
@@ -289,11 +293,14 @@ def check(path):
             if n in WRITE_JOBS:
                 if set(wp) != {"contents"}:
                     errs.append("WORKFLOW FAILED: R2 %s: a write job may have contents: write only" % n)
+            elif n == PUSH_JOB:
+                if set(wp) != {"packages"}:
+                    errs.append("WORKFLOW FAILED: R2 %s: the push job may have packages: write only, got %s" % (n, ",".join(sorted(wp))))
             elif n == "attest":
                 if set(wp) != {"id-token", "attestations"}:
                     errs.append("WORKFLOW FAILED: R2 attest: write permissions must be exactly id-token and attestations, got %s" % ",".join(sorted(wp)))
             else:
-                errs.append("WORKFLOW FAILED: R2 %s: only draft, tag, publish (and attest, for id-token) may write: %s" % (n, ",".join(sorted(wp))))
+                errs.append("WORKFLOW FAILED: R2 %s: only draft, tag, publish, %s (and attest, for id-token) may write: %s" % (n, PUSH_JOB, ",".join(sorted(wp))))
         # R3
         for n in write_names:
             cond = strip_expr(jobs[n].get("if", ""))
@@ -307,6 +314,8 @@ def check(path):
                 want.add("draft")
             if n == "publish" and "tag" in jobs:
                 want.add("tag")
+            if n == PUSH_JOB:
+                want.update(w for w in WRITE_JOBS if w in jobs)
             missing = sorted(want - need)
             if missing:
                 errs.append("WORKFLOW FAILED: R4 %s: needs must include %s" % (n, ", ".join(missing)))
