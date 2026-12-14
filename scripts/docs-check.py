@@ -50,6 +50,12 @@ FLAGS_OTHER = {
     "--nocapture": "cargo test (the test binary)",
     "--verify-tag": "gh release edit",
     "--tags": "git ls-remote",
+    "--cask": "brew install",
+    "--rm": "docker run",
+    "--device": "docker run",
+    "--cap-add": "docker run",
+    "--security-opt": "docker run",
+    "--ignore-missing": "sha256sum and shasum",
 }
 
 FENCE = re.compile(r"^\s*(```|~~~)")
