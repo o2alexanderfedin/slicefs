@@ -142,7 +142,8 @@ do_local() {
 
   if [ "$(uname -s)" = Darwin ] && [ ! -e "$FUSE_T_LIB" ]; then
     echo "== negative case: brew install $f with no FUSE-T"
-    if out=$(brew install "$f" 2>&1 </dev/null); then rc=0; else rc=$?; fi
+    # No GITHUB_ACTIONS: Homebrew would add an error annotation for this expected failure.
+    if out=$(env -u GITHUB_ACTIONS brew install "$f" 2>&1 </dev/null); then rc=0; else rc=$?; fi
     printf '%s\n' "$out" | sed 's/^/negative | /'
     echo "negative exit: $rc"
     [ "$rc" != 0 ] || die "brew install worked with no FUSE-T; the Requirement does not hold"
@@ -169,8 +170,9 @@ do_local() {
     echo "no quarantine attribute on the installed binary"
   fi
 
-  # brew audit --strict: printed for the record, not a gate. Some of its
-  # items come from the prebuilt-binary style of this formula (see 51-02-SUMMARY).
+  # brew audit --strict: printed for the record, not a gate. It was clean on
+  # Homebrew 7.0.17 to 7.0.20 (plan 51-02). A new audit rule of a later
+  # Homebrew must not stop the release run that calls this mode.
   echo "== brew audit --strict $f (report only)"
   if brew audit --strict "$f" 2>&1; then echo "audit exit: 0"; else echo "audit exit: $?"; fi
 

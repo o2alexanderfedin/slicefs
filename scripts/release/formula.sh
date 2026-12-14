@@ -64,7 +64,7 @@ self_test() {
   st_run "fixture archives" 0 "$BASH" "$HERE/brew-test.sh" fixture v1.2.3 "$tmp/dist"
   "$BASH" "$self" make v1.2.3 "$tmp/dist/SHA256SUMS" --base-url "file://$tmp/dist" > "$tmp/f.rb"
   st_run "verify a formula of the fixture archives" 0 "$BASH" "$self" verify "$tmp/f.rb"
-  st_line "checks the four url lines (macOS arm, macOS intel, two Linux)" "FORMULA ok urls=4"
+  st_line "checks the three archive urls" "FORMULA ok urls=3"
   printf 'X' | dd of="$tmp/dist/slicefs-v1.2.3-linux-x86_64-gnu.tar.gz" bs=1 seek=100 conv=notrunc 2>/dev/null
   st_run "verify after one byte of one archive changed" 1 "$BASH" "$self" verify "$tmp/f.rb"
   st_has "names the url" "file://$tmp/dist/slicefs-v1.2.3-linux-x86_64-gnu.tar.gz"
@@ -179,6 +179,48 @@ end
 EOF
 }
 
+# verify FORMULA: download each url of FORMULA and compare its sha256 with
+# the sha256 line after it. Only https:// and file:// urls.
+verify_formula() {
+  local formula="$1" pairs tmp url sha got n=0 bad=0
+  [ -f "$formula" ] || die "no formula file: $formula"
+  need curl
+  pairs=$(awk '
+    /^[ \t]*url "/    { if (u != "") { print "ERR url with no sha256: " u; exit }
+                         split($0, a, "\""); u = a[2]; next }
+    /^[ \t]*sha256 "/ { split($0, a, "\""); if (u == "") { print "ERR sha256 with no url: " a[2]; exit }
+                         print u " " a[2]; u = ""; next }
+    END { if (u != "") print "ERR url with no sha256: " u }' "$formula" | LC_ALL=C sort -u)
+  [ -n "$pairs" ] || die "no url in $formula"
+  if printf '%s\n' "$pairs" | grep -q '^ERR '; then
+    die "$(printf '%s\n' "$pairs" | grep '^ERR ' | head -n 1 | cut -c5-) in $formula"
+  fi
+  tmp=$(new_tmpdir)
+  trap "rm -rf '$tmp'" EXIT
+  while read -r url sha; do
+    n=$((n + 1))
+    case "$url" in
+      https://*|file://*) ;;
+      *) echo "FORMULA FAILED: not an https:// or file:// url: $url" >&2; bad=1; continue ;;
+    esac
+    printf '%s\n' "$sha" | grep -Eqx '[0-9a-f]{64}' || { echo "FORMULA FAILED: bad sha256 for $url: '$sha'" >&2; bad=1; continue; }
+    if ! curl -fsSL --proto '=https,file' --proto-redir '=https' --max-time 600 -o "$tmp/$n" "$url" </dev/null; then
+      echo "FORMULA FAILED: download failed: $url" >&2; bad=1; continue
+    fi
+    got=$(sha256_of "$tmp/$n")
+    rm -f "$tmp/$n"
+    if [ "$got" != "$sha" ]; then
+      echo "FORMULA FAILED: sha256 differs for $url: formula $sha, file $got" >&2; bad=1
+    else
+      echo "ok: $url"
+    fi
+  done <<EOF2
+$pairs
+EOF2
+  [ "$bad" = 0 ] || exit 1
+  echo "FORMULA ok urls=$n"
+}
+
 case "${1:-}" in
   --self-test) self_test ;;
   make)
@@ -192,6 +234,6 @@ case "${1:-}" in
     [ $# = 2 ] || [ -n "$base" ] || die "empty base URL"
     make_formula "$1" "$2" "$base"
     ;;
-  verify) [ $# = 2 ] || die "usage: formula.sh verify FORMULA"; die "verify: not done" ;;
+  verify) [ $# = 2 ] || die "usage: formula.sh verify FORMULA"; verify_formula "$2" ;;
   *) die "usage: formula.sh make VERSION SUMS [--base-url URL] | verify FORMULA | --self-test" ;;
 esac
