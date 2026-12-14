@@ -21,15 +21,19 @@ Rules (the owner rule: only one job can write, and only a release from main reac
   R9  the concurrency group contains github.event_name
   R10 the pull_request paths contain scripts/release/** and .github/workflows/release*.yml
   R11 no other .yml or .yaml file in the folder of FILE (except the release-*.yml files that
-      FILE calls, which R1, R2 and R7 check) has a write permission: after comment removal, no
-      "<key>: write" value (also quoted, also in a flow mapping) and no write-all. A plain text
-      scan, so the YAML of those files may be any YAML. With the app bypass of the tag ruleset
-      (owner, Q-2 option a), this keeps the tag write in release.yml only.
+      FILE calls, which R1, R2 and R7 check) has a write permission. Each file is parsed with
+      the parser below, and the parsed permissions (top level and each job) must be on an
+      allow list: a mapping with only read or none values, an empty mapping, or read-all.
+      Any other value fails (write, write-all, an escaped or other unknown value, an empty
+      permissions key). It fails closed: a file that the parser cannot read (a flow mapping,
+      a value on the next line, an anchor, an escaped key) also fails. With the app bypass
+      of the tag ruleset (owner, Q-2 option a), this keeps the tag write in release.yml only.
   R12 every uses: step of a write job (draft, tag, publish, image-push) names a first-party
       actions/<name>@<ref> action, and no write job calls a workflow
 
 It reads the constrained YAML of these files (block mappings and lists, flow lists of plain
-words, block scalars). It refuses tabs, anchors, aliases, tags and flow mappings with exit 2.
+words, block scalars, the empty flow mapping {}). It refuses tabs, anchors, aliases, tags, flow mappings and keys with a
+backslash escape with exit 2 (in an R11 file: an R11 failure).
 Python 3 standard library only.
 
 Output: "WORKFLOW ok jobs=<n> write=<names>", or one "WORKFLOW FAILED: <rule> <job>: <why>"
@@ -110,6 +114,8 @@ class Parser:
             return ""
         if v[0] in "&*!":
             self.fail(n, "anchor, alias or tag")
+        if v == "{}":
+            return {}
         if v[0] == "{":
             self.fail(n, "flow mapping")
         if v[0] == "[":
@@ -205,6 +211,8 @@ class Parser:
             key, rest = kv
             if key and key[0] in "&*!{[":
                 self.fail(i, "anchor, alias, tag or flow key")
+            if "\\" in key:
+                self.fail(i, "a key with a backslash escape")
             if key in out:
                 self.fail(i, "duplicate key " + key)
             rest_nc = self.strip_comment(rest)
@@ -257,35 +265,63 @@ def strip_expr(v):
     return v
 
 
+# The permission values that do not write. Every other value counts as a write (an allow
+# list: the parser does not decode escapes, so a value such as "wr\x69te" is not "write").
+READ_VALUES = ("read", "none")
+
+
 def write_perms(job):
-    """The permissions of a job that are write (or write-all)."""
+    """The permissions of a job that are not on the read allow list (R2, R12)."""
     perms = job.get("permissions")
     if perms is None:
         return {}
-    if isinstance(perms, str):
-        return {"*": perms} if "write" in perms else {}
-    return {k: v for k, v in perms.items() if str(v) == "write"}
+    if isinstance(perms, dict):
+        return {k: v for k, v in perms.items() if str(v) not in READ_VALUES}
+    if isinstance(perms, str) and perms == "read-all":
+        return {}
+    return {"*": perms}
 
 
-# R11: a write value on the right of a colon, also quoted, also as the end of a flow entry.
-WRITE_VALUE = re.compile(r""":\s*["']?write(-all)?["']?\s*(?=$|[,}])""")
+def perm_problem(perms):
+    """R11: None when perms (a parsed permissions value) cannot write; else the reason."""
+    if isinstance(perms, dict):
+        bad = sorted("%s: %s" % (k, v) for k, v in perms.items() if not isinstance(v, str) or v not in READ_VALUES)
+        return ", ".join(bad) if bad else None
+    if isinstance(perms, str) and perms == "read-all":
+        return None
+    return "%r" % (perms,)
+
+
 FIRST_PARTY = re.compile(r"^actions/[A-Za-z0-9._-]+@[^\s/]+$")
 
 
 def scan_other(folder, skip, errs):
-    """R11: the text of every other workflow file of folder has no write permission."""
+    """R11: the parsed permissions of every other workflow file of folder cannot write."""
     for fname in sorted(os.listdir(folder)):
         if not fname.endswith((".yml", ".yaml")) or fname in skip:
             continue
-        with open(os.path.join(folder, fname)) as f:
-            lines = f.read().split("\n")
-        for n, ln in enumerate(lines, 1):
-            t = ln.strip()
-            if not t or t.startswith("#"):
+        try:
+            doc = load(os.path.join(folder, fname))
+        except (Unsupported, OSError) as e:
+            errs.append("WORKFLOW FAILED: R11 %s: cannot read the file, so a write permission cannot be excluded: %s" % (fname, e))
+            continue
+        places = [("top level", v) for k, v in doc.items() if k.lower() == "permissions"]
+        jobs = [v for k, v in doc.items() if k.lower() == "jobs"]
+        for js in jobs:
+            if js is None:
                 continue
-            t = Parser.strip_comment(t)
-            if WRITE_VALUE.search(t):
-                errs.append("WORKFLOW FAILED: R11 %s: line %d has a write permission (only release.yml may write): %s" % (fname, n, t))
+            if not isinstance(js, dict):
+                errs.append("WORKFLOW FAILED: R11 %s: jobs is not a mapping" % fname)
+                continue
+            for name, job in js.items():
+                if not isinstance(job, dict):
+                    errs.append("WORKFLOW FAILED: R11 %s: job %s is not a mapping" % (fname, name))
+                    continue
+                places += [("job " + name, v) for k, v in job.items() if k.lower() == "permissions"]
+        for where, perms in places:
+            why = perm_problem(perms)
+            if why:
+                errs.append("WORKFLOW FAILED: R11 %s: %s has a write permission (only release.yml may write): %s" % (fname, where, why))
 
 
 def check_file(doc, fname, is_main, errs):
@@ -462,12 +498,46 @@ def self_test():
     case("R3 the push job without the exact if", 1, [("release.yml", push_needs + "    if: needs.plan.outputs.release == 'true'\n", push_needs + "    if: success() && needs.plan.outputs.release == 'true'\n")], "R3 image-push")
     case("R4 the push job does not need publish", 1, [("release.yml", push_needs, push_needs.replace(", publish]", "]"))], "R4 image-push")
     ci_read = "permissions:\n  contents: read\n\njobs:\n  test:"
-    case("R11 ci.yml with contents: write", 1, [("ci.yml", ci_read, ci_read.replace("contents: read", "contents: write"))], "R11 ci.yml")
-    case("R11 ci.yml with permissions: write-all", 1, [("ci.yml", "permissions:\n  contents: read\n", "permissions: write-all\n")], "R11 ci.yml")
-    case("R11 ci.yaml with contents: write", 1, [("ci.yaml", None, "on: push\npermissions:\n  contents: write\njobs: {}\n")], "R11 ci.yaml")
-    case("R11 ci.yml with contents: \"write\"", 1, [("ci.yml", ci_read, ci_read.replace("contents: read", "contents: \"write\""))], "R11 ci.yml")
-    case("R11 ci.yml with a flow mapping of contents: write", 1, [("ci.yml", ci_read, ci_read.replace("permissions:\n  contents: read", "permissions: { contents: write }"))], "R11 ci.yml")
-    case("R11 a job of ci.yml with packages: 'write'", 1, [("ci.yml", "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    permissions:\n      packages: 'write'\n")], "R11 ci.yml")
+    job_perm = "    runs-on: ubuntu-latest\n"
+    top_w = "R11 ci.yml: top level has a write permission"
+    job_w = "R11 ci.yml: job test has a write permission"
+    unread = "R11 ci.yml: cannot read the file"
+    case("R11 ci.yml with contents: write", 1, [("ci.yml", ci_read, ci_read.replace("contents: read", "contents: write"))], top_w)
+    case("R11 ci.yml with permissions: write-all", 1, [("ci.yml", "permissions:\n  contents: read\n", "permissions: write-all\n")], top_w)
+    case("R11 a job of ci.yml with permissions: write-all", 1, [("ci.yml", job_perm, job_perm + "    permissions: write-all\n")], job_w)
+    case("R11 ci.yaml with contents: write", 1, [("ci.yaml", None, "on: push\npermissions:\n  contents: write\njobs:\n  t:\n    runs-on: ubuntu-latest\n")], "R11 ci.yaml: top level has a write permission")
+    case("R11 ci.yml with contents: \"write\"", 1, [("ci.yml", ci_read, ci_read.replace("contents: read", "contents: \"write\""))], top_w)
+    case("R11 ci.yml with contents: 'write'", 1, [("ci.yml", ci_read, ci_read.replace("contents: read", "contents: 'write'"))], top_w)
+    case("R11 ci.yml with an escaped contents: \"wr\\x69te\"", 1, [("ci.yml", ci_read, ci_read.replace("contents: read", "contents: \"wr\\x69te\""))], top_w)
+    case("R11 a job of ci.yml with packages: 'write'", 1, [("ci.yml", job_perm, job_perm + "    permissions:\n      packages: 'write'\n")], job_w)
+    case("R11 ci.yml with write on the line after contents:", 1, [("ci.yml", ci_read, ci_read.replace("contents: read", "contents:\n    write"))], unread)
+    case("R11 a job of ci.yml with write on the line after contents:", 1, [("ci.yml", job_perm, job_perm + "    permissions:\n      contents:\n        write\n")], unread)
+    case("R11 ci.yml with a flow mapping {contents: write}", 1, [("ci.yml", ci_read, ci_read.replace("permissions:\n  contents: read", "permissions: {contents: write}"))], unread)
+    case("R11 a job of ci.yml with a flow mapping { contents: write }", 1, [("ci.yml", job_perm, job_perm + "    permissions: { contents: write }\n")], unread)
+    case("R11 ci.yml with an escaped key \"p\\x65rmissions\"", 1, [("ci.yml", "permissions:\n  contents: read\n", "\"p\\x65rmissions\": write-all\n")], unread)
+    case("R11 a read-only file with write in text passes", 0, [("other.yml", None,
+         "name: Other\n"
+         "# contents: write (a comment)\n"
+         "on: push\n"
+         "permissions:\n"
+         "  contents: read\n"
+         "  actions: none\n"
+         "jobs:\n"
+         "  a:\n"
+         "    name: \"contents: write\"\n"
+         "    runs-on: ubuntu-latest\n"
+         "    permissions: read-all\n"
+         "    steps:\n"
+         "      - run: |\n"
+         "          echo 'contents: write'\n"
+         "          echo 'permissions: write-all'\n"
+         "  b:\n"
+         "    runs-on: ubuntu-latest\n"
+         "    permissions: {}\n"
+         "    steps:\n"
+         "      - name: \"packages: 'write'\"\n"
+         "        run: echo ok  # pull-requests: write\n")], "WORKFLOW ok")
+    case("R2 a non-write job with an escaped contents: \"wr\\x69te\"", 1, [("release.yml", "  audit:\n    needs: [plan, check]\n    runs-on: ubuntu-latest\n", "  audit:\n    needs: [plan, check]\n    runs-on: ubuntu-latest\n    permissions:\n      contents: \"wr\\x69te\"\n")], "R2 audit")
     case("R12 a write job that uses docker/login-action@v3", 1, [("release.yml", "          name: image-amd64\n          path: images\n", "          name: image-amd64\n          path: images\n      - uses: docker/login-action@v3\n")], "R12 image-push")
     case("R2 contents: write in a job of release-dist.yml", 1, [("release-dist.yml", "  channel-test:\n    runs-on: ubuntu-latest\n", "  channel-test:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n")], "R2 channel-test")
     case("R5 attest runs always", 1, [("release.yml", "    needs: [plan, linux, dist]\n    if: needs.plan.outputs.full == 'true'\n", "    needs: [plan, linux, dist]\n")], "R5 attest")
