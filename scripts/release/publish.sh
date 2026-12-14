@@ -123,7 +123,7 @@ self_test() {
   # --- check-only ---
   fresh co
   st_run "check-only on a valid set (dry-run)" 0 pub co check-only MODE=dry-run
-  st_has "last line" "PUBLISH check-only ok tag=$v mode=dry-run files=9"
+  st_has "last line" "PUBLISH check-only ok tag=$v mode=dry-run files=13"
   st_has "prints the create call" "api -X POST repos/selftest/selftest/releases"
   st_run "the payload" 0 jq -e --arg t "$v" --arg s "$sha" '.draft == true and .tag_name == $t and .target_commitish == $s and .prerelease == false and .generate_release_notes == false and (.body | test("## Store format"))' "$tmp/co/meta/payload.json"
   st_run "check-only in release mode on a clean state" 0 pub co check-only

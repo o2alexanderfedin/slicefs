@@ -56,8 +56,15 @@ jobs:
       version: ${{ needs.plan.outputs.version }}
       full: ${{ needs.plan.outputs.full }}
       release: ${{ needs.plan.outputs.release }}
+  dist:
+    needs: [plan, check, linux]
+    uses: ./.github/workflows/release-dist.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      full: ${{ needs.plan.outputs.full }}
+      release: ${{ needs.plan.outputs.release }}
   attest:
-    needs: [plan, linux]
+    needs: [plan, linux, dist]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -67,7 +74,7 @@ jobs:
     steps:
       - run: echo attest
   draft:
-    needs: [plan, check, audit, linux, attest]
+    needs: [plan, check, audit, linux, dist, attest]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -75,7 +82,7 @@ jobs:
     steps:
       - run: echo draft
   tag:
-    needs: [plan, check, audit, linux, attest, draft]
+    needs: [plan, check, audit, linux, dist, attest, draft]
     if: ${{ needs.plan.outputs.release == 'true' }}
     runs-on: ubuntu-latest
     permissions:
@@ -88,6 +95,7 @@ jobs:
       - check
       - audit
       - linux
+      - dist
       - attest
       - draft
       - tag
