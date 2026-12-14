@@ -40,10 +40,16 @@ contents:
     expand: true
     file_info:
       mode: 0644
-  # zsh: Debian and Ubuntu read vendor-completions.
+  # zsh: Debian and Ubuntu read vendor-completions, Fedora and RHEL site-functions.
   - src: ${SRC}/completions/_slicefs
     dst: /usr/share/zsh/vendor-completions/_slicefs
     packager: deb
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${SRC}/completions/_slicefs
+    dst: /usr/share/zsh/site-functions/_slicefs
+    packager: rpm
     expand: true
     file_info:
       mode: 0644
@@ -53,3 +59,7 @@ overrides:
     depends:
       - fuse3
       - libc6 (>= ${MIN_GLIBC})
+  rpm:
+    depends:
+      - fuse3
+      - glibc >= ${MIN_GLIBC}

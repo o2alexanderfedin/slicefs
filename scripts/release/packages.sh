@@ -9,7 +9,8 @@
 # release-linux.yml, as actions/download-artifact writes them:
 #   IN_DIR/pkg-linux-<arch>-gnu/slicefs-V-linux-<arch>-gnu.tar.gz
 #   IN_DIR/pkg-linux-<arch>-gnu/min-glibc-linux-<arch>-gnu.txt
-# OUT_DIR gets slicefs-V-linux-<arch>.deb. No second compile: the packages
+# OUT_DIR gets four files: slicefs-V-linux-<x86_64|aarch64>.<deb|rpm>.
+# No musl package (D-04, D-10). No second compile: the packages
 # hold the binary, the man pages (gzipped here) and the shell completions of
 # the archive. The config is packaging/nfpm.yaml.
 # nfpm: the NFPM env var, else the pinned Linux release of nfpm for the host
@@ -30,8 +31,8 @@ NFPM_URL_DEFAULT="https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VE
 PKG_MAINTAINER_VALUE=o2alexanderfedin
 PKG_HOMEPAGE_VALUE=https://github.com/o2alexanderfedin/slicefs
 
-ARCHES="x86_64"
-FORMATS="deb"
+ARCHES="x86_64 aarch64"
+FORMATS="deb rpm"
 VERSION_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 
 self_test() {
