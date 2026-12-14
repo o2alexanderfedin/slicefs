@@ -1,7 +1,7 @@
 name: CI
 
 # Fixture of scripts/release/check-workflow.py: a workflow that release.yml does
-# not call. R11 scans it as text; this comment with contents: write is no break.
+# not call. R11 parses it; this comment with contents: write is no break.
 on:
   pull_request:
     branches: [main, develop]
