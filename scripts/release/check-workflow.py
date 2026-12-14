@@ -20,6 +20,13 @@ Rules (the owner rule: only one job can write, and only a release from main reac
   R8  every uses: ./.github/workflows/X names a file that exists and has workflow_call
   R9  the concurrency group contains github.event_name
   R10 the pull_request paths contain scripts/release/** and .github/workflows/release*.yml
+  R11 no other .yml or .yaml file in the folder of FILE (except the release-*.yml files that
+      FILE calls, which R1, R2 and R7 check) has a write permission: after comment removal, no
+      "<key>: write" value (also quoted, also in a flow mapping) and no write-all. A plain text
+      scan, so the YAML of those files may be any YAML. With the app bypass of the tag ruleset
+      (owner, Q-2 option a), this keeps the tag write in release.yml only.
+  R12 every uses: step of a write job (draft, tag, publish, image-push) names a first-party
+      actions/<name>@<ref> action, and no write job calls a workflow
 
 It reads the constrained YAML of these files (block mappings and lists, flow lists of plain
 words, block scalars). It refuses tabs, anchors, aliases, tags and flow mappings with exit 2.
@@ -29,6 +36,7 @@ Output: "WORKFLOW ok jobs=<n> write=<names>", or one "WORKFLOW FAILED: <rule> <j
 line per break (exit 1). Exit 2: the file is outside the supported YAML.
 """
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -259,6 +267,27 @@ def write_perms(job):
     return {k: v for k, v in perms.items() if str(v) == "write"}
 
 
+# R11: a write value on the right of a colon, also quoted, also as the end of a flow entry.
+WRITE_VALUE = re.compile(r""":\s*["']?write(-all)?["']?\s*(?=$|[,}])""")
+FIRST_PARTY = re.compile(r"^actions/[A-Za-z0-9._-]+@[^\s/]+$")
+
+
+def scan_other(folder, skip, errs):
+    """R11: the text of every other workflow file of folder has no write permission."""
+    for fname in sorted(os.listdir(folder)):
+        if not fname.endswith((".yml", ".yaml")) or fname in skip:
+            continue
+        with open(os.path.join(folder, fname)) as f:
+            lines = f.read().split("\n")
+        for n, ln in enumerate(lines, 1):
+            t = ln.strip()
+            if not t or t.startswith("#"):
+                continue
+            t = Parser.strip_comment(t)
+            if WRITE_VALUE.search(t):
+                errs.append("WORKFLOW FAILED: R11 %s: line %d has a write permission (only release.yml may write): %s" % (fname, n, t))
+
+
 def check_file(doc, fname, is_main, errs):
     """Rules that apply to every file: R1, R2 (no write in an interface file), R7."""
     if doc.get("permissions") != {"contents": "read"}:
@@ -331,7 +360,16 @@ def check(path):
             errs.append("WORKFLOW FAILED: R6 mode: must be a choice of exactly dry-run and release, default dry-run")
         if str((inputs.get("version") or {}).get("required", "false")) == "true":
             errs.append("WORKFLOW FAILED: R6 version: the input must not be required")
+        # R12
+        for n in write_names:
+            if jobs[n].get("uses"):
+                errs.append("WORKFLOW FAILED: R12 %s: a write job must not call a workflow (%s)" % (n, jobs[n].get("uses")))
+            for k, step in enumerate(jobs[n].get("steps") or []):
+                uses = step.get("uses") if isinstance(step, dict) else None
+                if uses and not FIRST_PARTY.match(str(uses)):
+                    errs.append("WORKFLOW FAILED: R12 %s: step %d uses %s; a write job may use only actions/<name>@<ref>" % (n, k + 1, uses))
         # R8 and the called files
+        called = set()
         for n in names:
             uses = str(jobs[n].get("uses", ""))
             if not uses.startswith("./.github/workflows/"):
@@ -346,6 +384,9 @@ def check(path):
                 errs.append("WORKFLOW FAILED: R8 %s: %s has no workflow_call" % (n, uses))
             if os.path.basename(target).startswith("release-"):
                 check_file(sub, os.path.basename(target), False, errs)
+                called.add(os.path.basename(target))
+        # R11
+        scan_other(os.path.dirname(os.path.abspath(path)), called | {os.path.basename(path)}, errs)
         # R9
         group = str((doc.get("concurrency") or {}).get("group", ""))
         if "github.event_name" not in group:
