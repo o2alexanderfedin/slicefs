@@ -1,0 +1,17 @@
+name: CI
+
+# Fixture of scripts/release/check-workflow.py: a workflow that release.yml does
+# not call. R11 scans it as text; this comment with contents: write is no break.
+on:
+  pull_request:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "the tests write their output to target"  # write: in a comment
