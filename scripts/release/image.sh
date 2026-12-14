@@ -13,8 +13,28 @@
 #                    container with --device /dev/fuse --cap-add SYS_ADMIN.
 #                    Last line: "IMAGE ok tag=<TAG> version=<VERSION> mount=ok".
 #   image.sh save TAG FILE    docker save -o FILE TAG
-#   image.sh --self-test      offline cases
-# Env: DOCKER (default docker) replaces the docker CLI.
+#   image.sh push    guard; check the two gnu archives of DIST against
+#                    DIST/SHA256SUMS; load IMAGES/image-amd64.tar and
+#                    image-arm64.tar; check the version label (= TAG), the
+#                    archive-sha256 label (= the SHA256SUMS line of its archive)
+#                    and the architecture of each; only then log in to ghcr.io
+#                    (token on stdin), push <TAG>-amd64 and <TAG>-arm64, join
+#                    them into the manifest list <TAG> (and latest when TAG has
+#                    no "-"), check that the list has linux/amd64 and
+#                    linux/arm64, pull the amd64 image by digest and check
+#                    --version. Last line: "IMAGE PUSH ok tag=<TAG> digest=<list>".
+#   image.sh --self-test      offline cases (push with the docker stub of testdata/image/)
+# Env: DOCKER (default docker) replaces the docker CLI. push also reads REPO
+# (owner/name), TAG (the version, vX.Y.Z), DIST, IMAGES, MODE (pr, dry-run or
+# release), GH_TOKEN (the registry token), GITHUB_ACTOR and, if set,
+# GITHUB_STEP_SUMMARY.
+# The guard (owner rule) is the first code of push: it exits 1 unless
+# GITHUB_ACTIONS=true, GITHUB_EVENT_NAME=workflow_dispatch,
+# GITHUB_REF=refs/heads/main and MODE=release. The only other way through is the
+# self-test: IMAGE_SELFTEST=1 with DOCKER = the stub of testdata/image/ and
+# REPO=selftest/selftest. A dry run pushes no image (D-11).
+# The token goes to docker only on stdin of "docker login": push removes
+# GH_TOKEN and GITHUB_TOKEN from the environment before the first docker call.
 # The containers of test have names made from TAG (<tag>-version, -fuse, -mount).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -137,6 +157,10 @@ save_image() {
   echo "IMAGE saved tag=$1 file=$2 bytes=$(wc -c < "$2" | tr -d ' ')"
 }
 
+push_images() {
+  die "push: not done"
+}
+
 self_test() {
   local self="$HERE/image.sh"
   echo "image.sh self-test"
@@ -153,6 +177,142 @@ self_test() {
   st_run "build: VERSION with no v" 1 env DOCKER="$nod" "$BASH" "$self" build 1.2.3 amd64 slicefs-1.2.3-linux-x86_64-gnu.tar.gz t
   st_has "names the VERSION" "VERSION must look like v1.2.3"
   st_hasnt "no docker call" "missing tool"
+
+  # push: a fixture of DIST and IMAGES per case, the docker stub, a clean env.
+  local tmp; tmp=$(new_tmpdir)
+  trap "rm -rf '$tmp'" EXIT
+  local stub="$HERE/testdata/image/docker" tok=dummy-token-51 c
+  mkfix() { # DIR VERSION: DIST (two gnu archives, SHA256SUMS) and IMAGES that match
+    local d="$1" v="$2" a t
+    mkdir -p "$d/dist" "$d/images" "$d/state"
+    : > "$d/log"
+    for a in amd64 arm64; do
+      t=x86_64; [ $a = arm64 ] && t=aarch64
+      echo "archive $a $v" > "$d/dist/slicefs-$v-linux-$t-gnu.tar.gz"
+    done
+    echo "other file" > "$d/dist/slicefs-$v-linux-x86_64-musl.tar.gz"
+    (cd "$d/dist" && for f in $(ls | LC_ALL=C sort); do echo "$(sha256_of "$f")  $f"; done) > "$d/sums"
+    mv "$d/sums" "$d/dist/SHA256SUMS"
+    mkimg "$d" amd64 "local/slicefs:amd64" "$v" "$(sha256_of "$d/dist/slicefs-$v-linux-x86_64-gnu.tar.gz")" amd64
+    mkimg "$d" arm64 "local/slicefs:arm64" "$v" "$(sha256_of "$d/dist/slicefs-$v-linux-aarch64-gnu.tar.gz")" arm64
+  }
+  mkimg() { # DIR FILE-ARCH NAME VERSION SHA ARCH
+    printf 'name=%s\nversion=%s\nsha=%s\narch=%s\n' "$3" "$4" "$5" "$6" > "$1/images/image-$2.tar"
+  }
+  # push DIR VAR=VALUE...: image.sh push with only these variables of the guard.
+  push() {
+    local d="$1"; shift
+    env -u GITHUB_ACTIONS -u GITHUB_EVENT_NAME -u GITHUB_REF -u MODE -u IMAGE_SELFTEST \
+      -u DOCKER -u REPO -u TAG -u DIST -u IMAGES -u GH_TOKEN -u GITHUB_TOKEN \
+      -u GITHUB_ACTOR -u GITHUB_STEP_SUMMARY \
+      STUB_LOG="$d/log" STUB_STATE="$d/state" DIST="$d/dist" IMAGES="$d/images" \
+      GITHUB_ACTOR=selftest GH_TOKEN="$tok" GITHUB_STEP_SUMMARY="$d/summary" "$@" \
+      "$BASH" "$self" push
+  }
+  log_empty() { # DIR DESC
+    ST_COUNT=$((ST_COUNT + 1))
+    if [ -s "$1/log" ]; then st_fail "$2 (docker calls: $(tr '\n' ';' < "$1/log"))"; else echo "  ok: $2"; fi
+  }
+  log_hasnt() { # DIR DESC REGEX
+    ST_COUNT=$((ST_COUNT + 1))
+    if grep -Eq -- "$3" "$1/log"; then st_fail "$2 (log has $3)"; else echo "  ok: $2"; fi
+  }
+  local ST=(IMAGE_SELFTEST=1 DOCKER="$stub" REPO=selftest/selftest TAG=v1.2.3 MODE=release)
+  local RG=(GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF=refs/heads/main DOCKER="$stub" REPO=selftest/selftest TAG=v1.2.3)
+
+  # The guard: each refusal names the condition and makes no docker call.
+  c="$tmp/g1"; mkfix "$c" v1.2.3
+  st_run "guard: MODE=dry-run" 1 push "$c" GITHUB_ACTIONS=true "${RG[@]}" MODE=dry-run
+  st_has "names MODE" "MODE is 'dry-run', not release"
+  log_empty "$c" "guard MODE: no docker call"
+  c="$tmp/g2"; mkfix "$c" v1.2.3
+  st_run "guard: GITHUB_ACTIONS unset" 1 push "$c" "${RG[@]}" MODE=release
+  st_has "names GITHUB_ACTIONS" "GITHUB_ACTIONS is not true"
+  log_empty "$c" "guard GITHUB_ACTIONS: no docker call"
+  c="$tmp/g3"; mkfix "$c" v1.2.3
+  st_run "guard: GITHUB_EVENT_NAME=pull_request" 1 push "$c" GITHUB_ACTIONS=true "${RG[@]}" MODE=release GITHUB_EVENT_NAME=pull_request
+  st_has "names GITHUB_EVENT_NAME" "GITHUB_EVENT_NAME is 'pull_request', not workflow_dispatch"
+  log_empty "$c" "guard GITHUB_EVENT_NAME: no docker call"
+  c="$tmp/g4"; mkfix "$c" v1.2.3
+  st_run "guard: GITHUB_REF=refs/heads/develop" 1 push "$c" GITHUB_ACTIONS=true "${RG[@]}" MODE=release GITHUB_REF=refs/heads/develop
+  st_has "names GITHUB_REF" "GITHUB_REF is 'refs/heads/develop', not refs/heads/main"
+  log_empty "$c" "guard GITHUB_REF: no docker call"
+  c="$tmp/g5"; mkfix "$c" v1.2.3
+  st_run "self-test guard: DOCKER unset" 1 push "$c" IMAGE_SELFTEST=1 REPO=selftest/selftest TAG=v1.2.3 MODE=release
+  st_has "names DOCKER" "self-test: DOCKER is not set"
+  log_empty "$c" "self-test guard DOCKER unset: no docker call"
+  c="$tmp/g6"; mkfix "$c" v1.2.3
+  mkdir -p "$tmp/copy"; cp "$stub" "$tmp/copy/docker"
+  st_run "self-test guard: a copy of the stub outside testdata/image" 1 push "$c" "${ST[@]}" DOCKER="$tmp/copy/docker"
+  st_has "names the stub folder" "self-test: DOCKER must be the stub in scripts/release/testdata/image"
+  log_empty "$c" "self-test guard stub copy: no docker call"
+  c="$tmp/g7"; mkfix "$c" v1.2.3
+  st_run "self-test guard: the real repository" 1 push "$c" "${ST[@]}" REPO=o2alexanderfedin/slicefs
+  st_has "names REPO" "self-test: REPO must be selftest/selftest"
+  log_empty "$c" "self-test guard REPO: no docker call"
+
+  # The flow of a release.
+  c="$tmp/ok"; mkfix "$c" v1.2.3
+  st_run "push v1.2.3 (self-test guard)" 0 push "$c" "${ST[@]}"
+  st_line "last line" "IMAGE PUSH ok tag=v1.2.3 digest=sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  ST_COUNT=$((ST_COUNT + 1))
+  local order; order=$(awk '{print $1}' "$c/log" | tr '\n' ' ')
+  if [ "$order" = "load load inspect inspect login tag push tag push imagetools-create imagetools-inspect pull run " ]; then
+    echo "  ok: call order"
+  else st_fail "call order: $order"; fi
+  ST_OUT=$(cat "$c/log")
+  st_has "pushes the amd64 tag" "push ghcr.io/selftest/selftest:v1.2.3-amd64"
+  st_has "pushes the arm64 tag" "push ghcr.io/selftest/selftest:v1.2.3-arm64"
+  st_has "the version tag" "-t ghcr.io/selftest/selftest:v1.2.3 "
+  st_has "latest for a release" "-t ghcr.io/selftest/selftest:latest"
+  st_has "the token on stdin of login" "login ghcr.io -u selftest stdin-bytes=${#tok}"
+  st_hasnt "no token in an argument" "$tok"
+  st_hasnt "no token in the environment of docker" "TOKEN-SEEN"
+  ST_OUT=$(cat "$c/summary" 2>/dev/null || true)
+  st_has "summary: list digest" "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  st_has "summary: amd64 digest" "linux/amd64 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  st_has "summary: arm64 digest" "linux/arm64 sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  c="$tmp/okreal"; mkfix "$c" v1.2.3
+  st_run "the real guard with its four conditions (stub docker)" 0 push "$c" GITHUB_ACTIONS=true "${RG[@]}" MODE=release
+  c="$tmp/rc"; mkfix "$c" v1.2.3-rc.1
+  st_run "push v1.2.3-rc.1" 0 push "$c" "${ST[@]}" TAG=v1.2.3-rc.1
+  ST_OUT=$(cat "$c/log")
+  st_has "the rc version tag" "-t ghcr.io/selftest/selftest:v1.2.3-rc.1"
+  st_hasnt "no latest for a pre-release" ":latest"
+
+  # Refusals before the login: no login and no push.
+  c="$tmp/badver"; mkfix "$c" v1.2.3
+  mkimg "$c" arm64 local/slicefs:arm64 v1.2.4 "$(sha256_of "$c/dist/slicefs-v1.2.3-linux-aarch64-gnu.tar.gz")" arm64
+  st_run "a version label that differs" 1 push "$c" "${ST[@]}"
+  st_has "names the label" "version label of local/slicefs:arm64 is 'v1.2.4'"
+  log_hasnt "$c" "version label: no login, no push" '^(login|push|tag)'
+  c="$tmp/badsha"; mkfix "$c" v1.2.3
+  mkimg "$c" amd64 local/slicefs:amd64 v1.2.3 0000000000000000000000000000000000000000000000000000000000000000 amd64
+  st_run "an archive-sha256 label that differs from SHA256SUMS" 1 push "$c" "${ST[@]}"
+  st_has "names the archive" "slicefs-v1.2.3-linux-x86_64-gnu.tar.gz"
+  log_hasnt "$c" "archive-sha256 label: no login, no push" '^(login|push|tag)'
+  c="$tmp/badarch"; mkfix "$c" v1.2.3
+  mkimg "$c" arm64 local/slicefs:arm64 v1.2.3 "$(sha256_of "$c/dist/slicefs-v1.2.3-linux-aarch64-gnu.tar.gz")" amd64
+  st_run "an image whose architecture is not its name" 1 push "$c" "${ST[@]}"
+  st_has "names the architecture" "architecture of local/slicefs:arm64 is 'amd64', not arm64"
+  log_hasnt "$c" "architecture: no login, no push" '^(login|push|tag)'
+  c="$tmp/samename"; mkfix "$c" v1.2.3
+  mkimg "$c" arm64 local/slicefs:amd64 v1.2.3 "$(sha256_of "$c/dist/slicefs-v1.2.3-linux-aarch64-gnu.tar.gz")" arm64
+  st_run "two saved images with one name" 1 push "$c" "${ST[@]}"
+  log_hasnt "$c" "one name: no login, no push" '^(login|push|tag)'
+  c="$tmp/badsum"; mkfix "$c" v1.2.3
+  echo changed >> "$c/dist/slicefs-v1.2.3-linux-aarch64-gnu.tar.gz"
+  st_run "an archive that does not match SHA256SUMS" 1 push "$c" "${ST[@]}"
+  st_has "names the archive" "slicefs-v1.2.3-linux-aarch64-gnu.tar.gz does not match SHA256SUMS"
+  log_empty "$c" "SHA256SUMS: no docker call (no load)"
+
+  # Checks after the push.
+  c="$tmp/noarm"; mkfix "$c" v1.2.3
+  st_run "a manifest list with no linux/arm64" 1 push "$c" "${ST[@]}" STUB_NO_ARM64=1
+  st_has "names the platform" "no linux/arm64"
+  c="$tmp/badrun"; mkfix "$c" v1.2.3
+  st_run "the pushed amd64 image prints another version" 1 push "$c" "${ST[@]}" STUB_RUN_OUT="slicefs 0.0.1"
+  st_has "names the output" "slicefs 0.0.1"
   st_done
 }
 
@@ -161,6 +321,7 @@ case "${1:-}" in
   build) shift; build_image "$@" ;;
   test) shift; test_image "$@" ;;
   save) shift; save_image "$@" ;;
+  push) push_images ;;
   --self-test) self_test ;;
-  *) die "usage: image.sh build|test|save ... | --self-test" ;;
+  *) die "usage: image.sh build|test|save ... | push | --self-test" ;;
 esac
