@@ -251,8 +251,12 @@ class Parser:
 
 
 def load(path):
-    with open(path, encoding="utf-8") as f:
-        text = f.read()
+    try:
+        # newline="": keep a lone CR, so that the parser sees and refuses it
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
+    except UnicodeDecodeError as e:
+        raise Unsupported("%s: not UTF-8: %s" % (os.path.basename(path), e))
     p = Parser(text, os.path.basename(path))
     doc, _ = p.parse_block(0, 0)
     if not isinstance(doc, dict):
@@ -530,9 +534,9 @@ def self_test():
     case("R11 ci.yml with a flow mapping {contents: write}", 1, [("ci.yml", ci_read, ci_read.replace("permissions:\n  contents: read", "permissions: {contents: write}"))], unread)
     case("R11 a job of ci.yml with a flow mapping { contents: write }", 1, [("ci.yml", job_perm, job_perm + "    permissions: { contents: write }\n")], unread)
     case("R11 ci.yml with an escaped key \"p\\x65rmissions\"", 1, [("ci.yml", "permissions:\n  contents: read\n", "\"p\\x65rmissions\": write-all\n")], unread)
-    case("R11 ci.yml that starts with a byte order mark", 1, [("ci.yml", "name: CI\n", "\ufeffpermissions: write-all\nname: CI\n")], unread)
-    for ch in ("\u2028", "\u2029", "\x85", "\r"):
-        case("R11 ci.yml with permissions: write-all after a U+%04X line break" % ord(ch), 1, [("ci.yml", "name: CI\n", "name: CI" + ch + "permissions: write-all\n")], unread)
+    case("R11 ci.yml that starts with a byte order mark", 1, [("ci.yml", "name: CI\n", "\ufeffpermissions: write-all\nname: CI\n")], "ci.yml line 1: byte order mark")
+    for ch, what in (("\u2028", "line separator"), ("\u2029", "paragraph separator"), ("\x85", "next line"), ("\r", "carriage return")):
+        case("R11 ci.yml with permissions: write-all after a U+%04X line break" % ord(ch), 1, [("ci.yml", "name: CI\n", "name: CI" + ch + "permissions: write-all\n")], what)
     case("R11 ci.yml with Permissions: write-all", 1, [("ci.yml", "permissions:\n  contents: read\n", "Permissions: write-all\n")], unread)
     case("R11 ci.yml with Jobs:", 1, [("ci.yml", "jobs:\n  test:", "Jobs:\n  test:")], unread)
     case("a Uses: key in release.yml is refused", 2, [("release.yml", "    steps:\n      - uses: actions/checkout@v4", "    steps:\n      - Uses: actions/checkout@v4")], "not lower case")
