@@ -21,7 +21,9 @@ VERSION_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 BASE_RE='^(https|file)://[A-Za-z0-9._~/%+:@-]+$'
 
 self_test() {
-  local self="$HERE/formula.sh" fx="$HERE/testdata/formula"
+  local self="$HERE/formula.sh" fx="$HERE/testdata/formula" tmp
+  tmp=$(new_tmpdir)
+  trap "rm -rf '$tmp'" EXIT
   echo "formula.sh self-test"
   st_run "make from the fixture sums" 0 "$BASH" "$self" make v1.2.3 "$fx/SHA256SUMS"
   ST_COUNT=$((ST_COUNT + 1))
@@ -31,6 +33,45 @@ self_test() {
     st_fail "the golden formula text"
     diff <(printf '%s\n' "$ST_OUT") "$fx/slicefs-v1.2.3.rb" | sed 's/^/      | /' | head -n 20 || true
   fi
+
+  sed 's/v1\.2\.3/v1.2.3-rc.1/' "$fx/SHA256SUMS" > "$tmp/rc.sums"
+  st_run "a pre-release version" 0 "$BASH" "$self" make v1.2.3-rc.1 "$tmp/rc.sums"
+  st_has "its archive url" "/releases/download/v1.2.3-rc.1/slicefs-v1.2.3-rc.1-linux-aarch64-gnu.tar.gz\""
+  st_has "its release notes url" "/releases/tag/v1.2.3-rc.1"
+  st_hasnt "no version line (Homebrew reads it from the url)" "  version \""
+  st_run "--base-url file:///x" 0 "$BASH" "$self" make v1.2.3 "$fx/SHA256SUMS" --base-url file:///x/
+  st_has "file:// urls" "url \"file:///x/slicefs-v1.2.3-macos-universal.tar.gz\""
+  st_hasnt "no default url" "releases/download"
+  st_run "a base url with a quote" 1 "$BASH" "$self" make v1.2.3 "$fx/SHA256SUMS" --base-url 'https://x/"a'
+  st_run "an http:// base url" 1 "$BASH" "$self" make v1.2.3 "$fx/SHA256SUMS" --base-url http://x
+
+  grep -v 'linux-aarch64-gnu' "$fx/SHA256SUMS" > "$tmp/noarm.sums"
+  st_run "no aarch64 gnu line" 1 "$BASH" "$self" make v1.2.3 "$tmp/noarm.sums"
+  st_has "names the archive" "slicefs-v1.2.3-linux-aarch64-gnu.tar.gz"
+  { cat "$fx/SHA256SUMS"; grep 'macos-universal' "$fx/SHA256SUMS"; } > "$tmp/double.sums"
+  st_run "a doubled line" 1 "$BASH" "$self" make v1.2.3 "$tmp/double.sums"
+  st_has "names the archive" "slicefs-v1.2.3-macos-universal.tar.gz"
+  sed -E 's/^[0-9a-f]([0-9a-f]{63}  slicefs-v1\.2\.3-linux-x86_64-gnu)/\1/' "$fx/SHA256SUMS" > "$tmp/short.sums"
+  st_run "a line with 63 hex digits" 1 "$BASH" "$self" make v1.2.3 "$tmp/short.sums"
+  st_has "names the archive" "slicefs-v1.2.3-linux-x86_64-gnu.tar.gz"
+  st_run "the musl line is not used" 0 "$BASH" "$self" make v1.2.3 "$fx/SHA256SUMS"
+  st_hasnt "no musl archive" "musl"
+  st_run "version 1.2.3 (no v)" 1 "$BASH" "$self" make 1.2.3 "$fx/SHA256SUMS"
+  st_run "version v1.2.3;id" 1 "$BASH" "$self" make 'v1.2.3;id' "$fx/SHA256SUMS"
+  st_run "no sums file" 1 "$BASH" "$self" make v1.2.3 "$tmp/none.sums"
+
+  # verify: archives in the release layout (brew-test.sh fixture needs no Homebrew).
+  st_run "fixture archives" 0 "$BASH" "$HERE/brew-test.sh" fixture v1.2.3 "$tmp/dist"
+  "$BASH" "$self" make v1.2.3 "$tmp/dist/SHA256SUMS" --base-url "file://$tmp/dist" > "$tmp/f.rb"
+  st_run "verify a formula of the fixture archives" 0 "$BASH" "$self" verify "$tmp/f.rb"
+  st_line "checks the four url lines (macOS arm, macOS intel, two Linux)" "FORMULA ok urls=4"
+  printf 'X' | dd of="$tmp/dist/slicefs-v1.2.3-linux-x86_64-gnu.tar.gz" bs=1 seek=100 conv=notrunc 2>/dev/null
+  st_run "verify after one byte of one archive changed" 1 "$BASH" "$self" verify "$tmp/f.rb"
+  st_has "names the url" "file://$tmp/dist/slicefs-v1.2.3-linux-x86_64-gnu.tar.gz"
+  grep -v '^ *url ' "$tmp/f.rb" > "$tmp/nourl.rb"
+  st_run "verify a formula with no url" 1 "$BASH" "$self" verify "$tmp/nourl.rb"
+  sed 's|file://|http://|' "$tmp/f.rb" > "$tmp/http.rb"
+  st_run "verify refuses an http:// url" 1 "$BASH" "$self" verify "$tmp/http.rb"
   st_done
 }
 
@@ -151,5 +192,6 @@ case "${1:-}" in
     [ $# = 2 ] || [ -n "$base" ] || die "empty base URL"
     make_formula "$1" "$2" "$base"
     ;;
-  *) die "usage: formula.sh make VERSION SUMS [--base-url URL] | --self-test" ;;
+  verify) [ $# = 2 ] || die "usage: formula.sh verify FORMULA"; die "verify: not done" ;;
+  *) die "usage: formula.sh make VERSION SUMS [--base-url URL] | verify FORMULA | --self-test" ;;
 esac
