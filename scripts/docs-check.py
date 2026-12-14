@@ -56,6 +56,7 @@ FLAGS_OTHER = {
     "--cap-add": "docker run",
     "--security-opt": "docker run",
     "--ignore-missing": "sha256sum and shasum",
+    "--failed": "gh run rerun",
 }
 
 FENCE = re.compile(r"^\s*(```|~~~)")

@@ -40,6 +40,7 @@ Linux and macOS, and you use it as a normal POSIX file system.
 - SliceFS is a preview. The store format can change. This build reads and
   writes stores of format 11 only. See [docs/user/upgrade.md](docs/user/upgrade.md).
 - No release is published yet. See [Releases](#releases).
+- To install a release, see [docs/user/install.md](docs/user/install.md).
 - A file can be at most 1 TiB.
 - On one machine, only one mount of a store can run at a time. A
   `--read-only` mount is not counted.
@@ -226,17 +227,23 @@ scripts/docker-linux-test/run.sh pjdfstest   # POSIX conformance
 | `fuse-t-smoke.yml` | Pull requests that change the FUSE code | A real FUSE-T mount on macOS. |
 | `macos-mounts.yml` | Push to `main` or `ci/**`, by hand | Long FUSE-T mount tests on macOS. |
 | `storage-s3.yml` | Push to `main`, by hand | The S3 backend on S3 servers in Docker, and a two-machine test. |
+| `brew-install.yml` | Pull requests to `main` and `develop` that change the formula files, by hand | Installs a formula of stub archives from a local tap. When `Formula/slicefs.rb` exists, it also taps the repository by its full URL (or the checkout) and installs the formula. |
 
 ## Releases
 
 There is no published release with binaries yet. Version tags exist (the
 newest is `v2.3.0`). Build from source.
 
-`release.yml` makes the release files: four Linux archives, one universal
-macOS archive, the SBOM, the safety report and `SHA256SUMS`. It runs by hand,
-as a dry run (the default) or as a release from `main`. A dry run makes no
+`release.yml` makes the release files: four Linux archives, four Linux
+packages (`.deb` and `.rpm`, x86_64 and aarch64), one universal macOS
+archive, the SBOM, the safety report and `SHA256SUMS`. It runs by hand, as a
+dry run (the default) or as a release from `main`. A dry run makes no
 release, no draft and no tag. See
 [docs/design/release-pipeline.md](docs/design/release-pipeline.md).
+
+A release run also pushes the Docker image `ghcr.io/o2alexanderfedin/slicefs`,
+which is not a release file. To install a release, see
+[docs/user/install.md](docs/user/install.md).
 
 On Linux, use the glibc archives, `linux-x86_64-gnu` and `linux-aarch64-gnu`.
 They need glibc 2.34 or later. Use the musl archives only on Alpine or on a
