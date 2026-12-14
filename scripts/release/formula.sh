@@ -10,6 +10,9 @@
 #       slicefs-V-macos-universal.tar.gz, slicefs-V-linux-x86_64-gnu.tar.gz and
 #       slicefs-V-linux-aarch64-gnu.tar.gz (D-04: glibc archives on Linux).
 #       Default URL: https://github.com/o2alexanderfedin/slicefs/releases/download/VERSION
+#   formula.sh verify FORMULA
+#       download each url of FORMULA (https:// or file:// only) and compare its
+#       sha256 with the formula; exit 1 names the url that differs.
 #   formula.sh --self-test
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

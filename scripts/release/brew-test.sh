@@ -6,7 +6,8 @@
 #       package.sh in the release layout with a stub binary that prints
 #       "slicefs <VERSION without v>" for --version, and DIR/SHA256SUMS.
 #   brew-test.sh local VERSION DIR
-#       make the formula from DIR/SHA256SUMS with file:// URLs into a new
+#       make the formula (formula.sh make VERSION DIR/SHA256SUMS
+#       --base-url file://DIR) into a new
 #       local tap (local/slicefs-test), install it, run brew test, check
 #       --version, the man pages, the completions and (macOS) that the
 #       binary has no quarantine attribute; print brew audit --strict.
