@@ -6,17 +6,21 @@ name: Release
 #   assembles and attests every release file, and keeps them as workflow
 #   artifacts (dist, release-meta). No tag, no release, not even a draft. Use
 #   scripts/release/dry-run.sh to start one and to prove that nothing was written.
-# - release (a manual run on main only): the same, then the three write jobs in
+# - release (a manual run on main only): the same, then the four write jobs in
 #   this order: draft (create the draft, upload every file, read the list back),
-#   tag (the annotated tag, after every upload), publish (with --verify-tag).
+#   tag (the annotated tag, after every upload), publish (with --verify-tag),
+#   image-push (push the tested Docker images to GHCR).
 #   Any other ref with mode release stops in "plan".
 #
 # A pull request that changes the release files runs the cheap jobs only
-# (no tests, safety, bench or attest). Only the jobs draft, tag and publish
-# have the write permission, they run only when "plan" says release is true,
-# and each one runs one stage of scripts/release/publish.sh, which has its own
-# guard. scripts/release/check-workflow.py checks these rules on every pull
-# request (CI job release-scripts). See docs/design/release-pipeline.md.
+# (no tests, safety, bench or attest). Only four jobs have a write permission:
+# draft, tag and publish (contents) and image-push (packages). They run only
+# when "plan" says release is true, and each one runs one script with its own
+# guard: a stage of scripts/release/publish.sh, or scripts/release/image.sh push.
+# scripts/release/check-workflow.py checks these rules on every pull request
+# and every push to develop and main (CI job release-scripts); it also fails
+# when any other workflow file has a write permission. See
+# docs/design/release-pipeline.md.
 on:
   workflow_dispatch:
     inputs:
@@ -380,3 +384,43 @@ jobs:
           SHA: ${{ github.sha }}
           MODE: ${{ needs.plan.outputs.mode }}
         run: DIST="$RUNNER_TEMP/dist" META="$RUNNER_TEMP/meta" bash scripts/release/publish.sh publish
+
+  # The Docker image (REL-06, #194, D-09), release runs only, after publish:
+  # it pushes the two images that the job image of release-dist.yml built,
+  # tested and saved in this run (artifacts image-amd64 and image-arm64), as
+  # <tag>-amd64 and <tag>-arm64 and the manifest list <tag> (and latest).
+  # image.sh push refuses unless this is a manual run on main in mode release,
+  # and checks the labels of the images against SHA256SUMS of dist before the
+  # login. The image is not a release file, so it is not in SHA256SUMS.
+  image-push:
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, dist, reports, bench, assemble, attest, draft, tag, publish]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-amd64
+          path: ${{ runner.temp }}/images
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-arm64
+          path: ${{ runner.temp }}/images
+      - name: Push the tested images to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.version }}
+          SHA: ${{ github.sha }}
+          MODE: ${{ needs.plan.outputs.mode }}
+        run: DIST="$RUNNER_TEMP/dist" IMAGES="$RUNNER_TEMP/images" bash scripts/release/image.sh push

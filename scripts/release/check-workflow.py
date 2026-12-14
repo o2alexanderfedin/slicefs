@@ -7,16 +7,26 @@
 
 Rules (the owner rule: only one job can write, and only a release from main reaches it):
   R1  top-level permissions is exactly contents: read, in each file
-  R2  only jobs draft, tag, publish may have contents: write; only a job attest may have
-      another write permission (exactly id-token and attestations); no job of a release-*.yml has one
-  R3  the if of each write job is exactly needs.plan.outputs.release == 'true' (no status function)
-  R4  draft needs every non-write job; tag needs those and draft; publish needs those, draft and tag
+  R2  only jobs draft, tag, publish may have contents: write; only the push job image-push may
+      have packages: write (and no other write permission); only a job attest may have another
+      write permission (exactly id-token and attestations); no job of a release-*.yml has one
+  R3  the if of each write job (draft, tag, publish, image-push) is exactly
+      needs.plan.outputs.release == 'true' (no status function)
+  R4  draft needs every non-write job; tag needs those and draft; publish needs those, draft and
+      tag; image-push needs those, draft, tag and publish
   R5  a job attest has an if that names needs.plan.outputs.full == 'true'
   R6  input mode is a choice of exactly dry-run and release, default dry-run; input version is not required
   R7  no ${{ inside a run: block (inputs reach the shell through env:)
   R8  every uses: ./.github/workflows/X names a file that exists and has workflow_call
   R9  the concurrency group contains github.event_name
   R10 the pull_request paths contain scripts/release/** and .github/workflows/release*.yml
+  R11 no other .yml or .yaml file in the folder of FILE (except the release-*.yml files that
+      FILE calls, which R1, R2 and R7 check) has a write permission: after comment removal, no
+      "<key>: write" value (also quoted, also in a flow mapping) and no write-all. A plain text
+      scan, so the YAML of those files may be any YAML. With the app bypass of the tag ruleset
+      (owner, Q-2 option a), this keeps the tag write in release.yml only.
+  R12 every uses: step of a write job (draft, tag, publish, image-push) names a first-party
+      actions/<name>@<ref> action, and no write job calls a workflow
 
 It reads the constrained YAML of these files (block mappings and lists, flow lists of plain
 words, block scalars). It refuses tabs, anchors, aliases, tags and flow mappings with exit 2.
@@ -26,6 +36,7 @@ Output: "WORKFLOW ok jobs=<n> write=<names>", or one "WORKFLOW FAILED: <rule> <j
 line per break (exit 1). Exit 2: the file is outside the supported YAML.
 """
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -227,6 +238,7 @@ def load(path):
 
 
 WRITE_JOBS = ("draft", "tag", "publish")
+PUSH_JOB = "image-push"
 RELEASE_IF = "needs.plan.outputs.release == 'true'"
 
 
@@ -255,6 +267,27 @@ def write_perms(job):
     return {k: v for k, v in perms.items() if str(v) == "write"}
 
 
+# R11: a write value on the right of a colon, also quoted, also as the end of a flow entry.
+WRITE_VALUE = re.compile(r""":\s*["']?write(-all)?["']?\s*(?=$|[,}])""")
+FIRST_PARTY = re.compile(r"^actions/[A-Za-z0-9._-]+@[^\s/]+$")
+
+
+def scan_other(folder, skip, errs):
+    """R11: the text of every other workflow file of folder has no write permission."""
+    for fname in sorted(os.listdir(folder)):
+        if not fname.endswith((".yml", ".yaml")) or fname in skip:
+            continue
+        with open(os.path.join(folder, fname)) as f:
+            lines = f.read().split("\n")
+        for n, ln in enumerate(lines, 1):
+            t = ln.strip()
+            if not t or t.startswith("#"):
+                continue
+            t = Parser.strip_comment(t)
+            if WRITE_VALUE.search(t):
+                errs.append("WORKFLOW FAILED: R11 %s: line %d has a write permission (only release.yml may write): %s" % (fname, n, t))
+
+
 def check_file(doc, fname, is_main, errs):
     """Rules that apply to every file: R1, R2 (no write in an interface file), R7."""
     if doc.get("permissions") != {"contents": "read"}:
@@ -279,8 +312,8 @@ def check(path):
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(path))))
         jobs = check_file(doc, os.path.basename(path), True, errs)
         names = list(jobs)
-        write_names = [n for n in names if n in WRITE_JOBS]
-        non_write = [n for n in names if n not in WRITE_JOBS]
+        write_names = [n for n in names if n in WRITE_JOBS or n == PUSH_JOB]
+        non_write = [n for n in names if n not in write_names]
         # R2 in the main file
         for n in names:
             wp = write_perms(jobs[n])
@@ -289,11 +322,14 @@ def check(path):
             if n in WRITE_JOBS:
                 if set(wp) != {"contents"}:
                     errs.append("WORKFLOW FAILED: R2 %s: a write job may have contents: write only" % n)
+            elif n == PUSH_JOB:
+                if set(wp) != {"packages"}:
+                    errs.append("WORKFLOW FAILED: R2 %s: the push job may have packages: write only, got %s" % (n, ",".join(sorted(wp))))
             elif n == "attest":
                 if set(wp) != {"id-token", "attestations"}:
                     errs.append("WORKFLOW FAILED: R2 attest: write permissions must be exactly id-token and attestations, got %s" % ",".join(sorted(wp)))
             else:
-                errs.append("WORKFLOW FAILED: R2 %s: only draft, tag, publish (and attest, for id-token) may write: %s" % (n, ",".join(sorted(wp))))
+                errs.append("WORKFLOW FAILED: R2 %s: only draft, tag, publish, %s (and attest, for id-token) may write: %s" % (n, PUSH_JOB, ",".join(sorted(wp))))
         # R3
         for n in write_names:
             cond = strip_expr(jobs[n].get("if", ""))
@@ -307,6 +343,8 @@ def check(path):
                 want.add("draft")
             if n == "publish" and "tag" in jobs:
                 want.add("tag")
+            if n == PUSH_JOB:
+                want.update(w for w in WRITE_JOBS if w in jobs)
             missing = sorted(want - need)
             if missing:
                 errs.append("WORKFLOW FAILED: R4 %s: needs must include %s" % (n, ", ".join(missing)))
@@ -322,7 +360,16 @@ def check(path):
             errs.append("WORKFLOW FAILED: R6 mode: must be a choice of exactly dry-run and release, default dry-run")
         if str((inputs.get("version") or {}).get("required", "false")) == "true":
             errs.append("WORKFLOW FAILED: R6 version: the input must not be required")
+        # R12
+        for n in write_names:
+            if jobs[n].get("uses"):
+                errs.append("WORKFLOW FAILED: R12 %s: a write job must not call a workflow (%s)" % (n, jobs[n].get("uses")))
+            for k, step in enumerate(jobs[n].get("steps") or []):
+                uses = step.get("uses") if isinstance(step, dict) else None
+                if uses and not FIRST_PARTY.match(str(uses)):
+                    errs.append("WORKFLOW FAILED: R12 %s: step %d uses %s; a write job may use only actions/<name>@<ref>" % (n, k + 1, uses))
         # R8 and the called files
+        called = set()
         for n in names:
             uses = str(jobs[n].get("uses", ""))
             if not uses.startswith("./.github/workflows/"):
@@ -337,6 +384,9 @@ def check(path):
                 errs.append("WORKFLOW FAILED: R8 %s: %s has no workflow_call" % (n, uses))
             if os.path.basename(target).startswith("release-"):
                 check_file(sub, os.path.basename(target), False, errs)
+                called.add(os.path.basename(target))
+        # R11
+        scan_other(os.path.dirname(os.path.abspath(path)), called | {os.path.basename(path)}, errs)
         # R9
         group = str((doc.get("concurrency") or {}).get("group", ""))
         if "github.event_name" not in group:
@@ -370,6 +420,10 @@ def self_test():
             wf = os.path.join(root, ".github", "workflows")
             for name, old, new in edits:
                 p = os.path.join(wf, name)
+                if old is None:
+                    with open(p, "w") as f:
+                        f.write(new)
+                    continue
                 with open(p) as f:
                     s = f.read()
                 if old not in s:
@@ -391,18 +445,32 @@ def self_test():
             shutil.rmtree(tmp, ignore_errors=True)
 
     print("check-workflow.py self-test")
-    case("the good fixture passes", 0, [], "WORKFLOW ok jobs=9 write=draft,publish,tag")
+    case("the good fixture passes", 0, [], "WORKFLOW ok jobs=11 write=draft,image-push,publish,tag")
     case("R1 top-level write permission", 1, [("release.yml", "permissions:\n  contents: read\n\nconcurrency", "permissions:\n  contents: write\n\nconcurrency")], "R1")
     case("R2 a non-write job with contents: write", 1, [("release.yml", "  audit:\n    needs: [plan, check]\n    runs-on: ubuntu-latest\n", "  audit:\n    needs: [plan, check]\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n")], "R2 audit")
     case("R2 attest with another write permission", 1, [("release.yml", "      attestations: write\n", "      attestations: write\n      packages: write\n")], "R2 attest")
     case("R2 a job of a release-*.yml with a write permission", 1, [("release-linux.yml", "  not-built:\n    runs-on: ubuntu-latest\n", "  not-built:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n")], "R2 not-built")
     case("R2 a job of release-dist.yml with packages: write", 1, [("release-dist.yml", "  channel-test:\n    runs-on: ubuntu-latest\n", "  channel-test:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      packages: write\n")], "R2 channel-test")
-    case("R4 draft does not need dist", 1, [("release.yml", "    needs: [plan, check, audit, linux, dist, attest]\n", "    needs: [plan, check, audit, linux, attest]\n")], "R4 draft")
+    case("R4 draft does not need dist", 1, [("release.yml", "    needs: [plan, check, audit, bench, linux, dist, attest]\n", "    needs: [plan, check, audit, bench, linux, attest]\n")], "R4 draft")
     case("R3 a write job with a status function", 1, [("release.yml", "    if: ${{ needs.plan.outputs.release == 'true' }}", "    if: always() && needs.plan.outputs.release == 'true'")], "R3 tag")
     case("R3 a write job with no if", 1, [("release.yml", "    if: needs.plan.outputs.release == 'true'\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n    steps:\n      - run: echo draft", "    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n    steps:\n      - run: echo draft")], "R3 draft")
-    case("R4 tag does not need audit", 1, [("release.yml", "    needs: [plan, check, audit, linux, dist, attest, draft]\n", "    needs: [plan, check, linux, dist, attest, draft]\n")], "R4 tag")
+    case("R4 tag does not need audit", 1, [("release.yml", "    needs: [plan, check, audit, bench, linux, dist, attest, draft]\n", "    needs: [plan, check, bench, linux, dist, attest, draft]\n")], "R4 tag")
     case("R4 publish does not need tag", 1, [("release.yml", "      - draft\n      - tag\n", "      - draft\n")], "R4 publish")
-    case("R5 attest runs always", 1, [("release.yml", "    if: needs.plan.outputs.full == 'true'\n", "")], "R5 attest")
+    push_needs = "    needs: [plan, check, audit, bench, linux, dist, attest, draft, tag, publish]\n"
+    case("R2 the push job with contents: write", 1, [("release.yml", "      contents: read\n      packages: write\n", "      contents: write\n      packages: write\n")], "R2 image-push")
+    case("R2 packages: write in bench", 1, [("release.yml", "  bench:\n    needs: [plan, check, linux]\n    if: needs.plan.outputs.full == 'true'\n    runs-on: ubuntu-latest\n", "  bench:\n    needs: [plan, check, linux]\n    if: needs.plan.outputs.full == 'true'\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      packages: write\n")], "R2 bench")
+    case("R3 the push job without the exact if", 1, [("release.yml", push_needs + "    if: needs.plan.outputs.release == 'true'\n", push_needs + "    if: success() && needs.plan.outputs.release == 'true'\n")], "R3 image-push")
+    case("R4 the push job does not need publish", 1, [("release.yml", push_needs, push_needs.replace(", publish]", "]"))], "R4 image-push")
+    ci_read = "permissions:\n  contents: read\n\njobs:\n  test:"
+    case("R11 ci.yml with contents: write", 1, [("ci.yml", ci_read, ci_read.replace("contents: read", "contents: write"))], "R11 ci.yml")
+    case("R11 ci.yml with permissions: write-all", 1, [("ci.yml", "permissions:\n  contents: read\n", "permissions: write-all\n")], "R11 ci.yml")
+    case("R11 ci.yaml with contents: write", 1, [("ci.yaml", None, "on: push\npermissions:\n  contents: write\njobs: {}\n")], "R11 ci.yaml")
+    case("R11 ci.yml with contents: \"write\"", 1, [("ci.yml", ci_read, ci_read.replace("contents: read", "contents: \"write\""))], "R11 ci.yml")
+    case("R11 ci.yml with a flow mapping of contents: write", 1, [("ci.yml", ci_read, ci_read.replace("permissions:\n  contents: read", "permissions: { contents: write }"))], "R11 ci.yml")
+    case("R11 a job of ci.yml with packages: 'write'", 1, [("ci.yml", "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    permissions:\n      packages: 'write'\n")], "R11 ci.yml")
+    case("R12 a write job that uses docker/login-action@v3", 1, [("release.yml", "          name: image-amd64\n          path: images\n", "          name: image-amd64\n          path: images\n      - uses: docker/login-action@v3\n")], "R12 image-push")
+    case("R2 contents: write in a job of release-dist.yml", 1, [("release-dist.yml", "  channel-test:\n    runs-on: ubuntu-latest\n", "  channel-test:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n")], "R2 channel-test")
+    case("R5 attest runs always", 1, [("release.yml", "    needs: [plan, linux, dist]\n    if: needs.plan.outputs.full == 'true'\n", "    needs: [plan, linux, dist]\n")], "R5 attest")
     case("R6 mode default release", 1, [("release.yml", "        default: dry-run\n", "        default: release\n")], "R6")
     case("R6 a third mode option", 1, [("release.yml", "          - release\n", "          - release\n          - both\n")], "R6")
     case("R6 version required", 1, [("release.yml", "        required: false\n", "        required: true\n")], "R6")

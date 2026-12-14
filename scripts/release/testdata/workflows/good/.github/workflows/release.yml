@@ -63,6 +63,12 @@ jobs:
       version: ${{ needs.plan.outputs.version }}
       full: ${{ needs.plan.outputs.full }}
       release: ${{ needs.plan.outputs.release }}
+  bench:
+    needs: [plan, check, linux]
+    if: needs.plan.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo bench
   attest:
     needs: [plan, linux, dist]
     if: needs.plan.outputs.full == 'true'
@@ -74,7 +80,7 @@ jobs:
     steps:
       - run: echo attest
   draft:
-    needs: [plan, check, audit, linux, dist, attest]
+    needs: [plan, check, audit, bench, linux, dist, attest]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -82,7 +88,7 @@ jobs:
     steps:
       - run: echo draft
   tag:
-    needs: [plan, check, audit, linux, dist, attest, draft]
+    needs: [plan, check, audit, bench, linux, dist, attest, draft]
     if: ${{ needs.plan.outputs.release == 'true' }}
     runs-on: ubuntu-latest
     permissions:
@@ -94,6 +100,7 @@ jobs:
       - plan
       - check
       - audit
+      - bench
       - linux
       - dist
       - attest
@@ -105,3 +112,20 @@ jobs:
       contents: write
     steps:
       - run: echo publish
+  image-push:
+    needs: [plan, check, audit, bench, linux, dist, attest, draft, tag, publish]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-amd64
+          path: images
+      - name: Push the saved images
+        env:
+          TAG: ${{ needs.plan.outputs.version }}
+        run: bash scripts/release/image.sh push
