@@ -117,7 +117,7 @@ docker rm slicefs
 
 Known limits:
 
-- When a process has a file open in the mount, SIGTERM cannot unmount it. Docker then kills the mount after the stop timeout (10 s by default). The last commit is not made, and the lease of the branch stays. The write log keeps the data, and the next writable mount of the branch replays it. Close the files before you stop the container. See [#608](https://github.com/o2alexanderfedin/slicefs/issues/608).
+- When a process has a file open in the mount, SIGTERM cannot unmount it. Docker then kills the mount after the stop timeout (10 s by default). The last commit is not made, and the lease of the branch stays. The write log keeps the data. The next writable mount of the branch on the same host takes the branch at once and replays the write log. Close the files before you stop the container. See [#608](https://github.com/o2alexanderfedin/slicefs/issues/608).
 - Do not stop the mount with `slicefs unmount` from another process, for example `docker exec slicefs slicefs unmount /mnt/slicefs`. The mount point is removed, but the mount process does not exit and makes no last commit. See [#607](https://github.com/o2alexanderfedin/slicefs/issues/607).
 
 Many containers have no machine id. To learn what this changes after a crash, see [The machine id](machine-id.md).
@@ -157,13 +157,25 @@ To remove the attribute from all files of the folder, use `xattr -r -d com.apple
 
 ## Verify the files
 
-Put `SHA256SUMS` of the release in the folder of the files that you downloaded. Then check them:
+Put `SHA256SUMS` of the release in the folder of the files that you downloaded. When you downloaded all the files, check them:
+
+```
+sha256sum -c SHA256SUMS
+```
+
+On macOS, use `shasum -a 256 -c SHA256SUMS`.
+
+When you downloaded only some of the files, add `--ignore-missing`. Without it, the check also needs the files that you did not download:
 
 ```
 sha256sum --ignore-missing -c SHA256SUMS
 ```
 
-On macOS, use `shasum -a 256 --ignore-missing -c SHA256SUMS`. Without `--ignore-missing`, the check also needs the files that you did not download.
+On macOS, use `shasum -a 256 --ignore-missing -c SHA256SUMS`. The `sha256sum` of BusyBox (for example on Alpine) does not know `--ignore-missing`. There, check the line of your file only:
+
+```
+grep ' slicefs-vX.Y.Z-linux-x86_64-musl.tar.gz$' SHA256SUMS | sha256sum -c
+```
 
 Each file in `SHA256SUMS` has a build provenance attestation (a signed record of the workflow run that built the file). Check it with the GitHub CLI:
 
