@@ -11,9 +11,8 @@ key-files:
   modified: [.planning/phases/46-in-process-crash-suite-and-stable-timing-tests/46-13-SUMMARY.md, .planning/REQUIREMENTS.md, .planning/ROADMAP.md]
 decisions:
   - "All 17 VT-06-class grep hits on develop@c9d90221 are hang guards in bounded poll loops (one inside the #[ignore] s7_budget_baseline) or a simulated-clock compare (snapshot_publish.rs); no VT-06 gap"
-  - "10-run window met: 49099342853 to 49120811977, all success on attempt 1, suite step green in both jobs, all after the last Phase 46 merge bfae4351"
-  - "The count restarts after the red run (D-11), not after the merge of its fix (plan rule 3 wording); see 10-run window"
-  - "#332, #410, #388 commented and closed; #426 (closed 2026-12-11) commented only; #390 not touched"
+  - "10-run window met under the owner rule: 49110588963 to 49228700906, the 10 push runs after the fix merge 225af819 (#580) of the last red run, all success on attempt 1, suite step green in both jobs, no red run"
+  - "#332, #410, #388 commented; they close when this PR merges; #426 (closed 2026-12-11) commented only"
 status: complete
 checked: 2026-12-13
 inspected_sha: c9d90221
@@ -87,30 +86,26 @@ None of 46-05 to 46-12 stopped on a test with no D-17 cure. Flakes found during 
 
 ## 10-run window
 
-**Met.** Plan verify (2026-12-13, one shot, just before the first issue comment): `gh run list --workflow ci.yml --branch develop --event push --status completed --limit 10 --json conclusion,attempt --jq '[.[] | select(.conclusion == "success" and .attempt == 1)] | length'` -> **10**.
+**Met (2026-12-14).** Owner rule of 2026-12-13 ("No failures accepted"): the window counts only push runs of `ci.yml` on `develop` after the merge of the fix of the last red run, and no run in the window may be red. The last red push run was 49087823226 on `14fddf44` (merge of #571), macOS job, `pack_list::a_round_frees_a_list_that_no_commit_names`. It was filed as flake #578 the same day and fixed by #580 (merge `225af819`, 2026-12-13T11:43Z). The run of `225af819` itself (49105301962, green) is not counted.
 
 | Run | Head | Created at (UTC) | Conclusion | Attempt | Suite step Linux | Suite step macOS |
 |-----|------|------------------|------------|---------|------------------|------------------|
+| 49228700906 | 81d02398 | 2026-12-14T06:39:05Z | success | 1 | success | success |
+| 49225731946 | 3a191b45 | 2026-12-14T06:16:45Z | success | 1 | success | success |
+| 49212008553 | 2b04c5d6 | 2026-12-14T04:23:56Z | success | 1 | success | success |
+| 49122732546 | c9d90221 | 2026-12-13T14:39:06Z | success | 1 | success | success |
 | 49120811977 | 6172c614 | 2026-12-13T14:20:45Z | success | 1 | success | success |
 | 49119046306 | 362fb128 | 2026-12-13T14:03:50Z | success | 1 | success | success |
 | 49117286915 | 9b35d10b | 2026-12-13T13:46:22Z | success | 1 | success | success |
 | 49115244307 | 978ed7da | 2026-12-13T13:26:04Z | success | 1 | success | success |
 | 49113092913 | 27ac01af | 2026-12-13T13:04:50Z | success | 1 | success | success |
 | 49110588963 | f52d85b7 | 2026-12-13T12:39:11Z | success | 1 | success | success |
-| 49105301962 | 225af819 | 2026-12-13T11:43:09Z | success | 1 | success | success |
-| 49103618253 | 2d991614 | 2026-12-13T11:25:00Z | success | 1 | success | success |
-| 49101879327 | 9ae90f5a | 2026-12-13T11:06:29Z | success | 1 | success | success |
-| 49099342853 | 757016b1 | 2026-12-13T10:38:39Z | success | 1 | success | success |
 
 The suite step is "In-process crash suite (VT-04)" of the jobs "Linux (tests, FUSE smoke, live checks, pjdfstest — in Docker)" and "macOS (cargo test, FUSE-T build)"; each was read once with `gh run view <id> --json jobs`.
 
-- Last Phase 46 merge: #487, merge commit `bfae4351` (2026-12-11T15:51:28Z). `git merge-base --is-ancestor bfae4351 757016b1` (the oldest run of the window) exits 0.
-- Runs 49093590330 (629653a5), 49089331752 (393e476b) and 49096780532 (9646ef3e) are also green on attempt 1 with the suite step green: 13 green runs in a row on `develop`.
-- The last red push run before them: 49087823226 on `14fddf44` (merge of #571), macOS job, `pack_list::a_round_frees_a_list_that_no_commit_names`. Filed as flake #578 the same day; fixed by #580 (merge `225af819`, 2026-12-13T11:43Z).
-- Raw run list saved at the check time in the scratch folder of this plan (not committed).
-- No re-run, no wait loop. Run 49122732546 (`c9d90221`) was still in progress at the check and is not counted.
-
-**Restart rule.** D-11 (CONTEXT) says: a red test in the window is a flake; fix it the same day or open an issue; "the count starts again". Plan rule 3 says "the count starts again after the fix". This SUMMARY counts from the next run after the red run (D-11: an issue alone is enough, so the restart cannot depend on a fix merge). Under the stricter reading (only runs whose head contains the fix `225af819`), the count is 7 (49105301962 to 49120811977), not 10. Owner to accept or reject this reading.
+- All 10 heads contain `225af819` and the last Phase 46 merge `bfae4351` (#487).
+- No push run of `ci.yml` on `develop` after `225af819` is red, and none needed a second attempt.
+- No re-run was made to fill the window.
 
 Flakes seen in the same period; only #578 was in a `develop` push run, before the window (all filed and fixed the same day, owner rule "flake seen once: fix now"):
 
@@ -119,7 +114,7 @@ Flakes seen in the same period; only #578 was in a `develop` push run, before th
 | #578 | develop push run 49087823226 (before the window) | #580 |
 | #581 | local coverage run (Linux Docker) | #584 |
 | #582 | local coverage run (Linux Docker) | #585 |
-| #588 | PR run 49112486112 (PR #585), the same test as #492 | #591 (merge `c9d90221`, no completed run at the check) |
+| #588 | PR run 49112486112 (PR #585), the same test as #492 | #591 (merge `c9d90221`; its push run 49122732546 is green and in the window) |
 
 ## Issues
 
@@ -127,11 +122,11 @@ Each comment went through `af:plain`; no home or tmp path, no license word, no w
 
 | Issue | Comment | State |
 |-------|---------|-------|
-| #332 | https://github.com/o2alexanderfedin/slicefs/issues/332#issuecomment-7674352055 | CLOSED (by this plan) |
-| #410 | https://github.com/o2alexanderfedin/slicefs/issues/410#issuecomment-7674352820 | CLOSED (by this plan) |
-| #388 | https://github.com/o2alexanderfedin/slicefs/issues/388#issuecomment-7674353622 | CLOSED (by this plan) |
+| #332 | https://github.com/o2alexanderfedin/slicefs/issues/332#issuecomment-7674352055 | Closed again when this PR merges (reopened 2026-12-13 for the strict window) |
+| #410 | https://github.com/o2alexanderfedin/slicefs/issues/410#issuecomment-7674352820 | Closed again when this PR merges (reopened 2026-12-13 for the strict window) |
+| #388 | https://github.com/o2alexanderfedin/slicefs/issues/388#issuecomment-7674353622 | Closed again when this PR merges (reopened 2026-12-13 for the strict window) |
 | #426 | https://github.com/o2alexanderfedin/slicefs/issues/426#issuecomment-7674354324 | CLOSED (already closed 2026-12-11; comment only) |
-| #390 | none | OPEN, not touched (D-19) |
+| #390 | closed by the coordinator on 2026-12-14 with the Phase 45 evidence | CLOSED |
 | #492 | none | CLOSED 2026-12-11 (filed by the first try of this plan); the same test flaked again as #588, fixed by #591 |
 
 ## Owner calls
@@ -143,6 +138,6 @@ Each comment went through `af:plain`; no home or tmp path, no license word, no w
 
 1. Task 1 verify is red on the count (17 > 14). The acceptance line on kind holds: every hit is a hang guard or, at `c9d90221`, a simulated-clock compare. The bound of 14 was a planning estimate made before six Phase 45 hang guards landed. Owner to accept or reject.
 2. First try (2026-12-11) stopped on the Task 2 precondition; this second try ran Tasks 2 and 3 on 2026-12-13.
-3. Restart rule: the window counts from the run after the red run (D-11), not from the merge of the fix (plan rule 3). Under the stricter reading the count is 7. See "10-run window".
+3. Restart rule: the owner chose the strict reading on 2026-12-13. The window counts only runs after the fix merge `225af819`; it was met on 2026-12-14. See "10-run window".
 4. On the coordinator's order (overrides plan rule 1): a branch `planning/46-13-close`, one commit and one PR into `develop`; VT-04, VT-05 and VT-06 marked complete in REQUIREMENTS.md; Phase 46 marked complete in ROADMAP.md (checkbox and progress row 14/14, 2026-12-13). STATE.md not changed.
 5. #426 was already closed: comment only, no re-close.

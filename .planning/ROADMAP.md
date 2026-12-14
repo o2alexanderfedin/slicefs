@@ -510,9 +510,9 @@ Plans:
 |-------|----------------|--------|-----------|
 | 44. Engine correctness | 5/5 | Complete | - |
 | 45. Virtual time in tests | 11/11 | Complete | - |
-| 46. In-process crash suite and stable timing tests | 14/14 | Complete | 2026-12-13 |
+| 46. In-process crash suite and stable timing tests | 14/14 | Complete | 2026-12-14 |
 | 47. GC policy, index memory and sharding note | 8/8 | Complete | - |
 | 48. Remote store layout: packs and snapshot metadata | 18/18 | Complete | - |
 | 49. Remote store use: seed, fixed-commit mount, names and tar view | 20/20 | Complete | 2026-12-13 |
-| 50. Release pipeline, gates and docs fix | 0/5 | Not started | - |
+| 50. Release pipeline, gates and docs fix | 6/6 | Plans done; verified in 51-09 | - |
 | 51. Distribution and the real release | 0/11 | Planned | - |
