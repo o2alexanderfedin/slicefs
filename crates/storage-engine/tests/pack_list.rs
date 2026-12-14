@@ -411,19 +411,29 @@ fn a_round_frees_a_list_that_no_commit_names() {
     let (orphan, _) = build(&s, 999, &all);
     let orphan = objects(&s, orphan.unwrap());
 
-    // The writer renews on the clock while each round runs.
+    // The writer renews on the clock while each round runs. The renew thread
+    // is a tracked loop (#600, as #581): after its sleep ends, the clock does
+    // not move until the thread sleeps again or ends. With no track, a late
+    // thread could see the clock pass the whole limit before it sees the
+    // stop flag, or pass the lease time before it renews. The track starts
+    // before the clock moves.
     let mut snaps = 0;
     for _ in 0..2 {
         let stop = AtomicBool::new(false);
         let ended = AtomicBool::new(false);
+        let (ready, started) = mpsc::channel();
         snaps += std::thread::scope(|sc| {
             sc.spawn(|| {
+                let _track = s.clock.track("renewer");
+                ready.send(()).unwrap();
                 while !stop.load(Ordering::SeqCst) {
                     s.clock.sleep(Duration::from_secs(5));
                     w.renew().unwrap();
                 }
+                // Before the track ends: when the clock is settled, `ended` is set.
                 ended.store(true, Ordering::SeqCst);
             });
+            started.recv().unwrap();
             let done = round(&s, &clock);
             stop.store(true, Ordering::SeqCst);
             clock.advance_until(STEP, ROUND, || ended.load(Ordering::SeqCst));
