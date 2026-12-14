@@ -41,7 +41,8 @@ Linux and macOS, and you use it as a normal POSIX file system.
   writes stores of format 11 only. See [docs/user/upgrade.md](docs/user/upgrade.md).
 - No release is published yet. See [Releases](#releases).
 - To install a release, see [docs/user/install.md](docs/user/install.md).
-- A file can be at most 1 TiB.
+- A write or a truncate in a mount cannot make a file larger than 1 TiB.
+  `slicefs seed` has no such limit.
 - On one machine, only one mount of a store can run at a time. A
   `--read-only` mount is not counted.
 - SliceFS runs in user space, so each request costs more than in a kernel
