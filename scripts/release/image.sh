@@ -157,8 +157,118 @@ save_image() {
   echo "IMAGE saved tag=$1 file=$2 bytes=$(wc -c < "$2" | tr -d ' ')"
 }
 
+refuse() { echo "image.sh: refused: $*" >&2; exit 1; }
+
+# The owner rule: no push outside a release run from main. A copy of the guard
+# of publish.sh. Only docker calls that come after this function can push.
+guard() {
+  if [ "${IMAGE_SELFTEST:-}" = 1 ]; then
+    local p d want
+    [ -n "${DOCKER:-}" ] || refuse "self-test: DOCKER is not set"
+    p=$(command -v "$DOCKER") || refuse "self-test: DOCKER not found: $DOCKER"
+    d=$(cd "$(dirname "$p")" && pwd -P)
+    want=$(cd "$HERE/testdata/image" && pwd -P)
+    [ "$d" = "$want" ] || refuse "self-test: DOCKER must be the stub in scripts/release/testdata/image, not $p"
+    [ "${REPO:-}" = selftest/selftest ] || refuse "self-test: REPO must be selftest/selftest, not '${REPO:-}'"
+    return 0
+  fi
+  [ "${GITHUB_ACTIONS:-}" = true ] || refuse "GITHUB_ACTIONS is not true (only GitHub Actions can push an image)"
+  [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] || refuse "GITHUB_EVENT_NAME is '${GITHUB_EVENT_NAME:-}', not workflow_dispatch"
+  [ "${GITHUB_REF:-}" = refs/heads/main ] || refuse "GITHUB_REF is '${GITHUB_REF:-}', not refs/heads/main"
+  [ "${MODE:-}" = release ] || refuse "MODE is '${MODE:-}', not release"
+}
+
+# The SHA256SUMS hash of file $1 of DIST (one line, else empty).
+sums_of() {
+  awk -v n="$1" '$2 == n || $2 == "*" n {print $1}' "$DIST/SHA256SUMS"
+}
+
 push_images() {
-  die "push: not done"
+  guard
+  local token="${GH_TOKEN:-}" k
+  unset GH_TOKEN GITHUB_TOKEN
+  for k in REPO TAG DIST IMAGES GITHUB_ACTOR; do
+    [ -n "${!k:-}" ] || die "$k is not set"
+  done
+  [ -n "$token" ] || die "GH_TOKEN is not set"
+  check_version "$TAG"
+  need jq
+  need "$D"
+  [ -f "$DIST/SHA256SUMS" ] || die "no $DIST/SHA256SUMS"
+  local reg arch triple arc want got name names="" info v s a json list amd arm out
+  reg="ghcr.io/$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')"
+  # 1. the two gnu archives match SHA256SUMS (no docker call before this).
+  for arch in amd64 arm64; do
+    triple=$(triple_of "$arch")
+    arc="slicefs-$TAG-linux-$triple-gnu.tar.gz"
+    want=$(sums_of "$arc")
+    [ -n "$want" ] && [ "$(printf '%s\n' "$want" | wc -l | tr -d ' ')" = 1 ] || die "no single SHA256SUMS line for $arc"
+    [ -f "$DIST/$arc" ] || die "no $DIST/$arc"
+    got=$(sha256_of "$DIST/$arc")
+    [ "$got" = "$want" ] || die "$arc does not match SHA256SUMS ($got, not $want)"
+    [ -f "$IMAGES/image-$arch.tar" ] || die "no $IMAGES/image-$arch.tar"
+  done
+  # 2. load both saved images (the bytes that the test job tested).
+  for arch in amd64 arm64; do
+    out=$("$D" load -i "$IMAGES/image-$arch.tar" </dev/null)
+    name=$(printf '%s\n' "$out" | sed -n 's/^Loaded image: //p' | tail -n 1)
+    [ -n "$name" ] || die "docker load of image-$arch.tar printed no 'Loaded image:' line"
+    case " $names " in *" $name "*) die "image-amd64.tar and image-arm64.tar have one name: $name" ;; esac
+    names="$names $name"
+    eval "name_$arch=\$name"
+  done
+  # 3. the labels and the architecture of each image, before the login.
+  for arch in amd64 arm64; do
+    eval "name=\$name_$arch"
+    info=$("$D" image inspect --format "{{index .Config.Labels \"$LABEL_VERSION\"}}|{{index .Config.Labels \"$LABEL_SHA\"}}|{{.Architecture}}" "$name" </dev/null)
+    IFS='|' read -r v s a <<< "$info"
+    [ "$v" = "$TAG" ] || die "the version label of $name is '$v', not $TAG"
+    arc="slicefs-$TAG-linux-$(triple_of "$arch")-gnu.tar.gz"
+    want=$(sums_of "$arc")
+    [ "$s" = "$want" ] || die "the archive-sha256 label of $name is '$s', not the SHA256SUMS line of $arc ($want)"
+    [ "$a" = "$arch" ] || die "the architecture of $name is '$a', not $arch"
+  done
+  # 4. log in (the token only on stdin), push the two tested images.
+  printf '%s' "$token" | "$D" login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+  token=""
+  for arch in amd64 arm64; do
+    eval "name=\$name_$arch"
+    "$D" tag "$name" "$reg:$TAG-$arch" </dev/null
+    "$D" push "$reg:$TAG-$arch" </dev/null
+  done
+  # 5. one manifest list with the version tag (and latest for a release).
+  local tags=(-t "$reg:$TAG")
+  case "$TAG" in *-*) ;; *) tags+=(-t "$reg:latest") ;; esac
+  "$D" buildx imagetools create "${tags[@]}" "$reg:$TAG-amd64" "$reg:$TAG-arm64" </dev/null
+  json=$("$D" buildx imagetools inspect "$reg:$TAG" --format '{{json .Manifest}}' </dev/null)
+  list=$(printf '%s' "$json" | jq -r '.digest // empty')
+  amd=$(printf '%s' "$json" | jq -r '[.manifests[]? | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | first // empty')
+  arm=$(printf '%s' "$json" | jq -r '[.manifests[]? | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest] | first // empty')
+  for k in list amd arm; do
+    eval "v=\$$k"
+    case "$v" in
+      sha256:????????????????????????????????????????????????????????????????) ;;
+      *) case "$k" in
+           amd) die "the manifest list $reg:$TAG has no linux/amd64" ;;
+           arm) die "the manifest list $reg:$TAG has no linux/arm64" ;;
+           *) die "no digest for the manifest list $reg:$TAG" ;;
+         esac ;;
+    esac
+  done
+  # 6. the pushed amd64 image, pulled by digest, prints its version.
+  "$D" pull "$reg@$amd" </dev/null
+  out=$("$D" run --rm --platform linux/amd64 "$reg@$amd" --version </dev/null)
+  [ "$out" = "slicefs ${TAG#v}" ] || die "the pushed image $reg@$amd printed '$out', not 'slicefs ${TAG#v}'"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    {
+      echo "### Docker image $reg:$TAG"
+      echo ""
+      echo "- manifest list $list"
+      echo "- linux/amd64 $amd"
+      echo "- linux/arm64 $arm"
+    } >> "$GITHUB_STEP_SUMMARY"
+  fi
+  echo "IMAGE PUSH ok tag=$TAG digest=$list"
 }
 
 self_test() {

@@ -33,10 +33,10 @@ case "$*" in
     echo "Loaded image: $name"
     ;;
   "image inspect --format "*)
-    [ $# = 4 ] || unknown "$@"
-    log "inspect $4"
-    f="$I/$(key "$4")"
-    [ -f "$f" ] || { echo "Error: No such image: $4" >&2; exit 1; }
+    [ $# = 5 ] || unknown "$@"
+    log "inspect $5"
+    f="$I/$(key "$5")"
+    [ -f "$f" ] || { echo "Error: No such image: $5" >&2; exit 1; }
     echo "$(sed -n 's/^version=//p' "$f")|$(sed -n 's/^sha=//p' "$f")|$(sed -n 's/^arch=//p' "$f")"
     ;;
   "login ghcr.io -u "*" --password-stdin")
