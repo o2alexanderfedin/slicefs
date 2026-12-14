@@ -29,7 +29,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fuser::{mount, Config, MountOption, SessionACL};
+use fuser::{Config, MountOption, SessionACL, SessionStop};
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::{StoreIo, NODE_CACHE_BYTES};
 use metadata::wal::{WalConfig, create_wal};
@@ -1318,9 +1318,9 @@ pub const CACHE_SIZE_NOTE: &str = "--cache-size has no effect: the store keeps n
 /// Run the `mount` subcommand.
 ///
 /// Loads the store, constructs the FUSE filesystem, and starts a blocking
-/// `fuser::mount` session. Blocks until the session ends (SIGTERM, Ctrl+C,
+/// FUSE session ([`serve`]). Blocks until the session ends (SIGTERM, Ctrl+C,
 /// or `slicefs unmount`). The steps: pre-flight, [`start`], the signal
-/// handlers and the panic hook, `fuser::mount`, [`Started::stop`].
+/// handlers and the panic hook, [`serve`], [`Started::stop`].
 ///
 /// The fields of `opts` are the flags of the command ([`MountOptions`]):
 /// `cache_size` (`--cache-size`) is accepted and has no effect (the store keeps
@@ -1397,6 +1397,10 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         let _ = (backend, force);
     }
 
+    // The stop of the session (#606), made before anything starts: a signal
+    // sets it after its unmount (see below).
+    let session_stop = SessionStop::new().map_err(|e| format!("cannot make the stop of the FUSE session: {e}"))?;
+
     // Only the mount daemon logs its pack syncs (`[t=..][pack] ...` on
     // stderr), also for the replay of its start. An offline command that
     // replays a write log (`root commit`) prints no such line.
@@ -1431,12 +1435,26 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     #[cfg(not(target_os = "macos"))]
     println!("SliceFS mounted at {}", mountpoint.display());
 
-    // mount blocks until the FUSE session ends. SIGTERM, SIGINT and SIGHUP
-    // unmount the mount point, so the session ends and destroy() runs (the
-    // vendored fuser registers no signal handlers).
+    // serve blocks until the FUSE session ends. SIGTERM, SIGINT and SIGHUP
+    // unmount the mount point, then set the stop of the session, so the
+    // session ends and destroy() runs (the vendored fuser registers no signal
+    // handlers). The unmount removes the mount only from the mount namespace
+    // of this process. A copy of the mount in another namespace (a process
+    // that ran `unshare -m`, or a container runtime that holds the mounts of
+    // a new container) keeps the FUSE connection open, so without the stop
+    // the session would wait for it forever: no final commit, and the lease
+    // stays (#606).
     {
         let mp = mountpoint.to_path_buf();
-        if let Err(e) = crate::signals::install(move |_| crate::unmount::try_soft_unmount(&mp)) {
+        let stop = session_stop.clone();
+        let on_stop = move |_| {
+            let unmounted = crate::unmount::try_soft_unmount(&mp);
+            if unmounted {
+                stop.stop();
+            }
+            unmounted
+        };
+        if let Err(e) = crate::signals::install(on_stop) {
             eprintln!("[{}] WARNING: no signal handlers ({e}); stop the mount with `slicefs unmount`", ts());
         }
     }
@@ -1463,7 +1481,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // no retry thread are started.
     #[allow(unused_mut, reason = "only the macOS code changes mounted")]
     let mut mounted = match started.tar.take() {
-        Some(tar) => mount(tar, mountpoint, &started.config),
+        Some(tar) => serve(tar, mountpoint, &started.config, &session_stop),
         None => {
             // The request pool: only for 2 or more workers (1 runs each
             // request on the reader thread). The retry thread for the requests
@@ -1482,10 +1500,11 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
                         .map_err(|e| std::io::Error::other(format!("cannot start the request retry thread: {e}")))
                 });
             match started_threads {
-                Ok((pool, park)) => mount(
+                Ok((pool, park)) => serve(
                     crate::fuse_callbacks::MountedFs::with_park(Arc::clone(&started.fs), pool, park),
                     mountpoint,
                     &started.config,
+                    &session_stop,
                 ),
                 Err(e) => Err(e),
             }
@@ -1524,6 +1543,15 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // A failed final commit keeps every step above (the ref stays, the
     // lines are printed), and the process exits with code 1.
     report.result()
+}
+
+/// Mount `fs` at `mountpoint` and serve its requests until the session ends:
+/// the kernel ends the FUSE connection (the last reference to the mount is
+/// gone), or `stop` is set (#606). Then `destroy()` of `fs` has run. Blocks.
+fn serve<FS: fuser::Filesystem>(fs: FS, mountpoint: &Path, config: &Config, stop: &SessionStop) -> std::io::Result<()> {
+    let mut session = fuser::Session::new(fs, mountpoint, config)?;
+    session.set_stop(stop.clone());
+    session.run()
 }
 
 /// A lock-stats build (feature `lock-stats`) prints one `lock_row` line per

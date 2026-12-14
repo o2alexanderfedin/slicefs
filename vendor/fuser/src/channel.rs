@@ -55,6 +55,51 @@ impl Channel {
         }
     }
 
+    /// True if a [`SessionStop`](crate::SessionStop) can end the loop of this channel: a
+    /// device (or a seqpacket socket) on Linux. The read path of a stream socket (FUSE-T)
+    /// stays as it is.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn can_stop(&self) -> bool {
+        self.0.stream_socket.is_none()
+    }
+
+    /// Put the device in non-blocking mode, for [`Channel::receive_or_stop`]. The flag is
+    /// on the open file, so it also applies to the other channels of the same fd. Writes
+    /// to the device do not block in either mode.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_nonblocking(&self) -> nix::Result<()> {
+        use nix::fcntl::FcntlArg;
+        use nix::fcntl::OFlag;
+        use nix::fcntl::fcntl;
+
+        let flags = OFlag::from_bits_retain(fcntl(&*self.0, FcntlArg::F_GETFL)?);
+        fcntl(&*self.0, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+        Ok(())
+    }
+
+    /// As [`Channel::receive_retrying`], for a device in non-blocking mode that `stop` can
+    /// end: when no request is queued, wait in poll(2) for a request or the stop. Returns
+    /// `Ok(None)` once the stop is set; it is checked before each read, so it wins over
+    /// queued requests.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn receive_or_stop(
+        &self,
+        buffer: &mut [u8],
+        stop: &crate::SessionStop,
+    ) -> nix::Result<Option<usize>> {
+        loop {
+            if stop.is_stopped() {
+                return Ok(None);
+            }
+            match self.receive(buffer) {
+                Ok(size) => return Ok(Some(size)),
+                Err(Errno::EAGAIN) => stop.wait(self.as_fd())?,
+                Err(Errno::ENOENT | Errno::EINTR) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     /// Returns the FUSE device of this channel.
     pub(crate) fn device(&self) -> Arc<DevFuse> {
         self.0.clone()

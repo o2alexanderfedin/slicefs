@@ -2,9 +2,11 @@
 //!
 //! The handler only writes the signal number to a pipe (async-signal-safe).
 //! A thread reads the pipe and calls `on_stop`, which unmounts the mount
-//! point the same way as `slicefs unmount`. The FUSE session then ends
-//! normally, so `destroy()` does the final commit and seals the pack. A
-//! second signal ends the process at once.
+//! point the same way as `slicefs unmount`, then sets the stop of the FUSE
+//! session (#606: a copy of the mount in another mount namespace keeps the
+//! kernel connection open after the unmount). The session then ends, so
+//! `destroy()` does the final commit and seals the pack. A second signal
+//! ends the process at once.
 //!
 //! This uses a handler and not a blocked signal mask: child processes keep
 //! a mask (the FUSE-T server must still stop on SIGTERM), but exec resets a
