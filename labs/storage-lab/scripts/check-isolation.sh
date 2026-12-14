@@ -103,7 +103,7 @@ check_dirs() {
 check_coverage() {
   local code
   code=$(grep -vE '^[[:space:]]*#' "$1" || true)
-  if ! grep -qE 'cargo test --workspace' <<<"$code"; then
+  if ! grep -qE 'cargo (test|nextest run) --workspace' <<<"$code"; then
     fail e "the coverage run does not test with --workspace"
   elif grep -qE -- "--manifest-path|$LAB" <<<"$code"; then
     fail e "the coverage run names a manifest path or the lab"
@@ -183,7 +183,7 @@ self_test() {
   expect FAIL d check_dirs "$SC/m.json" "/r/$LAB"
 
   expect PASS e check_coverage "$cov"
-  sed 's/cargo test --workspace/cargo test/' "$cov" >"$SC/cov.sh"
+  sed -E 's/cargo (test|nextest run) --workspace/cargo \1/g' "$cov" >"$SC/cov.sh"
   expect FAIL e check_coverage "$SC/cov.sh"
   { cat "$cov"; echo "cargo test --manifest-path $LAB/Cargo.toml"; } >"$SC/cov.sh"
   expect FAIL e check_coverage "$SC/cov.sh"
