@@ -461,11 +461,11 @@ Plans:
   4. A real release is tagged and published from `main` through `release.yml`, with the version v2.6.0 (owner, 2026-12-13). It goes through the draft step, and all files of Phase 50 and Phase 51 are on it.
   5. #178 is closed (with #179 to #195, except #191, which stays open until 2027-11-18), and Product-readiness #162 and #163 are closed as duplicates.
 
-**Plans**: 11 plans in 8 waves (51-01 to 51-11). Owner checkpoints: 51-01 (decisions), 51-09 (develop -> main merge, ruleset PUT and probe), 51-10 (release confirmation, GHCR visibility), 51-11 (second develop -> main merge, ruleset step after the release)
+**Plans**: 11 plans in 8 waves (51-01 to 51-11). The owner answered every plan question on 2026-12-13 (51-CONTEXT.md); 51-01 only records the answers. Owner checkpoints: 51-09 (develop -> main merge, ruleset PUT and probe), 51-10 (release confirmation, GHCR visibility), 51-11 (second develop -> main merge, ruleset read-back after the release); the orchestrator closes the issues in 51-11
 
 Plans:
 **Wave 1**
-- [ ] 51-01-PLAN.md — owner decisions: tag ruleset bypass actor, fallback and after-release step (Q-2), formula path (Q-4, Q-5), package metadata and nfpm pin (Q-6), GHCR visibility (Q-3), report of D-09 to D-11 (wave 1)
+- [ ] 51-01-PLAN.md — record the owner answers of 2026-12-13 as fixed lines (Q-2 a, Q-3 public, Q-4/Q-5 follow-up, Q-6 metadata, no email) and a read-only baseline of the ruleset and the write permissions (wave 1)
 - [ ] 51-05-PLAN.md — #462: the musl leg refreshes only the Ubuntu package lists (wave 1)
 
 **Wave 2** *(blocked on 51-01)*
@@ -477,7 +477,7 @@ Plans:
 - [ ] 51-06-PLAN.md — wiring up to the draft: `release-dist.yml` (packages, packages-test, image, brew), job `dist`, 13 release files, Install section of the notes; PR runs (wave 3)
 
 **Wave 4** *(blocked on 51-06)*
-- [ ] 51-07-PLAN.md — write side of the wiring: release-only `image-push`, checker rules (push job, R11, R12), Q-2 tag path, full dispatch dry run of the branch (wave 4)
+- [ ] 51-07-PLAN.md — write side of the wiring: release-only `image-push`, checker rules (push job, R11 as the CI rule of the Q-2 answer, R12), full dispatch dry run of the branch (wave 4)
 
 **Wave 5** *(blocked on 51-07)*
 - [ ] 51-08-PLAN.md — docs: `docs/user/install.md`, README links, pipeline design page (wave 5)
@@ -489,7 +489,7 @@ Plans:
 - [ ] 51-10-PLAN.md — the real release v2.6.0 after the owner confirms in the session; release, tag, attestation and image proof (wave 7)
 
 **Wave 8** *(blocked on 51-10)*
-- [ ] 51-11-PLAN.md — formula on `main` (second owner merge), tap check by full URL, issue closing, planning records with the storage-s3 run id (wave 8)
+- [ ] 51-11-PLAN.md — formula on `main` (second owner merge), tap check by full URL, issue closing package (the orchestrator closes), planning records with the storage-s3 run id (wave 8)
 
 ## Progress
 
