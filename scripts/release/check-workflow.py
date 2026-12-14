@@ -32,8 +32,9 @@ Rules (the owner rule: only one job can write, and only a release from main reac
       actions/<name>@<ref> action, and no write job calls a workflow
 
 It reads the constrained YAML of these files (block mappings and lists, flow lists of plain
-words, block scalars, the empty flow mapping {}). It refuses tabs, anchors, aliases, tags, flow mappings and keys with a
-backslash escape with exit 2 (in an R11 file: an R11 failure).
+words, block scalars, the empty flow mapping {}). It refuses tabs, anchors, aliases, tags, flow mappings, keys with a
+backslash escape, Permissions/Jobs/Steps/Uses keys that are not lower case, a byte order mark, and
+the line breaks CR (alone), U+0085, U+2028 and U+2029 with exit 2 (in an R11 file: an R11 failure).
 Python 3 standard library only.
 
 Output: "WORKFLOW ok jobs=<n> write=<names>", or one "WORKFLOW FAILED: <rule> <job>: <why>"
@@ -52,15 +53,27 @@ class Unsupported(Exception):
     """The file uses YAML outside the supported subset (exit 2)."""
 
 
+# Keys that the rules read. A key such as "Permissions" is refused, so that no rule misses it.
+STRUCT_KEYS = ("permissions", "jobs", "steps", "uses")
+
+
 class Parser:
     """A parser for the constrained YAML of the workflow files."""
 
+    # Characters that another YAML reader can read as a line break or a byte order mark,
+    # but that this parser reads as text. A key behind one of them could hide from the rules.
+    ODD = {"\ufeff": "byte order mark", "\u2028": "line separator", "\u2029": "paragraph separator",
+           "\x85": "next line (U+0085)", "\r": "carriage return that is not part of CR LF"}
+
     def __init__(self, text, name):
         self.name = name
-        self.lines = text.split("\n")
+        self.lines = text.replace("\r\n", "\n").split("\n")
         for n, ln in enumerate(self.lines, 1):
             if "\t" in ln:
                 raise Unsupported("%s line %d: tab" % (name, n))
+            for ch, what in self.ODD.items():
+                if ch in ln:
+                    raise Unsupported("%s line %d: %s" % (name, n, what))
 
     def fail(self, n, why):
         raise Unsupported("%s line %d: %s" % (self.name, n + 1, why))
@@ -213,6 +226,8 @@ class Parser:
                 self.fail(i, "anchor, alias, tag or flow key")
             if "\\" in key:
                 self.fail(i, "a key with a backslash escape")
+            if key != key.lower() and key.lower() in STRUCT_KEYS:
+                self.fail(i, "a structure key that is not lower case: " + key)
             if key in out:
                 self.fail(i, "duplicate key " + key)
             rest_nc = self.strip_comment(rest)
@@ -236,7 +251,7 @@ class Parser:
 
 
 def load(path):
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         text = f.read()
     p = Parser(text, os.path.basename(path))
     doc, _ = p.parse_block(0, 0)
@@ -271,7 +286,7 @@ READ_VALUES = ("read", "none")
 
 
 def write_perms(job):
-    """The permissions of a job that are not on the read allow list (R2, R12)."""
+    """The permissions of a job that are not on the read allow list (R2)."""
     perms = job.get("permissions")
     if perms is None:
         return {}
@@ -457,16 +472,16 @@ def self_test():
             for name, old, new in edits:
                 p = os.path.join(wf, name)
                 if old is None:
-                    with open(p, "w") as f:
+                    with open(p, "w", encoding="utf-8") as f:
                         f.write(new)
                     continue
-                with open(p) as f:
+                with open(p, encoding="utf-8") as f:
                     s = f.read()
                 if old not in s:
                     print("  FAIL: %s (fixture has no %r)" % (desc, old))
                     fails += 1
                     return
-                with open(p, "w") as f:
+                with open(p, "w", encoding="utf-8") as f:
                     f.write(s.replace(old, new, 1))
             rc, lines = check(os.path.join(wf, "release.yml"))
             text = "\n".join(lines)
@@ -515,6 +530,12 @@ def self_test():
     case("R11 ci.yml with a flow mapping {contents: write}", 1, [("ci.yml", ci_read, ci_read.replace("permissions:\n  contents: read", "permissions: {contents: write}"))], unread)
     case("R11 a job of ci.yml with a flow mapping { contents: write }", 1, [("ci.yml", job_perm, job_perm + "    permissions: { contents: write }\n")], unread)
     case("R11 ci.yml with an escaped key \"p\\x65rmissions\"", 1, [("ci.yml", "permissions:\n  contents: read\n", "\"p\\x65rmissions\": write-all\n")], unread)
+    case("R11 ci.yml that starts with a byte order mark", 1, [("ci.yml", "name: CI\n", "\ufeffpermissions: write-all\nname: CI\n")], unread)
+    for ch in ("\u2028", "\u2029", "\x85", "\r"):
+        case("R11 ci.yml with permissions: write-all after a U+%04X line break" % ord(ch), 1, [("ci.yml", "name: CI\n", "name: CI" + ch + "permissions: write-all\n")], unread)
+    case("R11 ci.yml with Permissions: write-all", 1, [("ci.yml", "permissions:\n  contents: read\n", "Permissions: write-all\n")], unread)
+    case("R11 ci.yml with Jobs:", 1, [("ci.yml", "jobs:\n  test:", "Jobs:\n  test:")], unread)
+    case("a Uses: key in release.yml is refused", 2, [("release.yml", "    steps:\n      - uses: actions/checkout@v4", "    steps:\n      - Uses: actions/checkout@v4")], "not lower case")
     case("R11 a read-only file with write in text passes", 0, [("other.yml", None,
          "name: Other\n"
          "# contents: write (a comment)\n"
