@@ -48,9 +48,35 @@ self_test() {
     printf 'Runner: Linux X64, 4 CPUs (indicative: shared runner)\n\n| write MiB/s | read MiB/s |\n|---|---|\n| 20.1 | 400.2 |\n' > "$1/bench.md"
   }
   mn() { # ROOT MODE DIST META [SHA]
-    env NOTES_ROOT="$1" "$BASH" "$self" "$v" "${5:-$sha}" "$2" "$3" "$4"
+    env GITHUB_REPOSITORY=o2alexanderfedin/slicefs NOTES_ROOT="$1" "$BASH" "$self" "$v" "${5:-$sha}" "$2" "$3" "$4"
   }
   notes() { cat "$1/RELEASE-NOTES.md"; }
+  # install_ok MODE: the Install section of the notes in ST_OUT (D-03, D-05, D-09, D-10).
+  install_ok() {
+    local m="$1" e a
+    st_line "$m: heading install" "## Install"
+    ST_COUNT=$((ST_COUNT + 1))
+    local ln_new ln_inst ln_fmt
+    ln_new=$(printf '%s\n' "$ST_OUT" | grep -n -x '## What is new' | cut -d: -f1 || true)
+    ln_inst=$(printf '%s\n' "$ST_OUT" | grep -n -x '## Install' | cut -d: -f1 || true)
+    ln_fmt=$(printf '%s\n' "$ST_OUT" | grep -n -x '## Store format' | cut -d: -f1 || true)
+    if [ -n "$ln_new" ] && [ -n "$ln_inst" ] && [ -n "$ln_fmt" ] && [ "$ln_new" -lt "$ln_inst" ] && [ "$ln_inst" -lt "$ln_fmt" ]; then
+      echo "  ok: $m: install comes after what is new and before the store format"
+    else st_fail "$m: install comes after what is new and before the store format"; fi
+    st_has "$m: the quarantine command" "xattr -d com.apple.quarantine"
+    st_has "$m: the tap by full URL" "brew tap o2alexanderfedin/slicefs https://github.com/o2alexanderfedin/slicefs"
+    st_has "$m: the fully qualified install" "brew install o2alexanderfedin/slicefs/slicefs"
+    st_has "$m: the FUSE-T cask" "brew install --cask macos-fuse-t/cask/fuse-t"
+    for e in deb rpm; do for a in x86_64 aarch64; do
+      st_has "$m: the package $a $e" "slicefs-v1.2.3-linux-$a.$e"
+    done; done
+    st_has "$m: apt" "sudo apt install ./slicefs-v1.2.3-linux-x86_64.deb"
+    st_has "$m: dnf" "sudo dnf install ./slicefs-v1.2.3-linux-x86_64.rpm"
+    st_has "$m: the image" "ghcr.io/o2alexanderfedin/slicefs:v1.2.3"
+    st_has "$m: the mount flags" "--device /dev/fuse --cap-add SYS_ADMIN"
+    st_has "$m: the install guide" "https://github.com/o2alexanderfedin/slicefs/blob/main/docs/user/install.md"
+    st_hasnt "$m: no image digest" "sha256:"
+  }
   echo "make-notes.sh self-test"
   mkroot "$tmp/root"; mkdist "$tmp/dist"; mkmeta "$tmp/meta"
   st_run "a dry run" 0 mn "$tmp/root" dry-run "$tmp/dist" "$tmp/meta"
@@ -74,6 +100,7 @@ self_test() {
   st_has "the bench table" "| 20.1 | 400.2 |"
   st_has "the runner" "indicative: shared runner"
   st_line "heading what is new" "## What is new"
+  install_ok dry-run
   st_line "heading store format" "## Store format"
   st_line "heading runtime needs" "## Runtime needs"
   st_line "heading build" "## Build"
@@ -109,6 +136,7 @@ self_test() {
   st_run "read the notes" 0 notes "$tmp/meta"
   st_has "the body" "The text of the release."
   st_hasnt "no dry-run line" "Dry run of"
+  install_ok release
   mkdir -p "$tmp/dist-pr" "$tmp/meta-pr"; echo 2.34 > "$tmp/meta-pr/min-glibc.txt"
   st_run "a dry run with no SAFETY-REPORT.md" 1 mn "$tmp/root" dry-run "$tmp/dist-pr" "$tmp/meta"
   st_run "a dry run with no bench.md" 1 mn "$tmp/root" dry-run "$tmp/dist" "$tmp/meta-pr"
@@ -116,6 +144,7 @@ self_test() {
   st_run "read the notes" 0 notes "$tmp/meta-pr"
   st_has "the safety line" "A pull request check runs no safety gate."
   st_has "the bench line" "A pull request check runs no benchmark."
+  install_ok pr
   mkroot "$tmp/big"
   awk 'BEGIN { for (i = 0; i < 1300; i++) printf "%099d\n", i }' > "$tmp/big/docs/releases/whats-new.md"
   st_run "notes above 120,000 bytes" 1 mn "$tmp/big" release "$tmp/dist" "$tmp/meta"

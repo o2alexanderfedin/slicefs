@@ -54,7 +54,7 @@ self_test() {
   mkdist "$tmp/dist"
   mkdist "$tmp/dist-pr" --pr
   mkdir -p "$tmp/meta0"
-  printf '# SliceFS %s\n\n## Store format\n\n## Runtime needs\n\n## Build\n\n## Verify\n\n## Safety gates\n\n## Benchmarks\n' "$v" > "$tmp/meta0/RELEASE-NOTES.md"
+  printf '# SliceFS %s\n\n## Install\n\n## Store format\n\n## Runtime needs\n\n## Build\n\n## Verify\n\n## Safety gates\n\n## Benchmarks\n' "$v" > "$tmp/meta0/RELEASE-NOTES.md"
   # One clone pair as a template; each case copies it (a git call can take seconds
   # on a dev Mac) and points the origin of the copy at its own bare repo.
   "$real_git" clone -q --bare "$tmp/src" "$tmp/tpl/bare"
@@ -139,6 +139,9 @@ self_test() {
   st_has "names it" "slicefs-$v-linux-aarch64-musl.tar.gz"
   cp -R "$tmp/dist" "$tmp/dist-bad"; echo changed > "$tmp/dist-bad/SAFETY-REPORT.md"
   st_run "a file that does not match SHA256SUMS" 1 pub co check-only DIST="$tmp/dist-bad"
+  mkdir -p "$tmp/meta-noinst"; grep -vx '## Install' "$tmp/meta0/RELEASE-NOTES.md" > "$tmp/meta-noinst/RELEASE-NOTES.md"
+  st_run "notes with no Install section" 1 pub co check-only META="$tmp/meta-noinst"
+  st_has "names the heading" "## Install"
   mkdir -p "$tmp/meta-short"; echo "# SliceFS" > "$tmp/meta-short/RELEASE-NOTES.md"
   st_run "notes with no headings" 1 pub co check-only META="$tmp/meta-short"
   st_run "a bad tag" 1 pub co check-only TAG=1.2.3
