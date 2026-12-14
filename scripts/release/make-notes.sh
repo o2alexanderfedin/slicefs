@@ -172,6 +172,73 @@ self_test() {
 # measurement.
 MUSL_SPEED="It is slower than the glibc build. With 2 workers, the musl build reads at about 0.16 of the glibc speed, and random checks and metadata operations run at about half of the glibc speed. Writes run at about the same speed. (Measured on x86_64 in Docker on one host, 3 rounds.)"
 
+# The section "## Install" (D-03 Homebrew, D-05 unsigned macOS binary, D-09
+# image, D-10 packages). User text: short sentences, one instruction each. It
+# names the image by its tag only, never by a digest.
+install_section() {
+  local v="$1" repo="$2" p="slicefs-$1" f='```' b='`'
+  local owner="${repo%%/*}"
+  cat <<INSTALL
+## Install
+
+### macOS and Homebrew
+
+Install FUSE-T first:
+
+$f
+brew install --cask macos-fuse-t/cask/fuse-t
+$f
+
+Then add the SliceFS tap and install SliceFS:
+
+$f
+brew tap $owner/slicefs https://github.com/$repo
+brew install $owner/slicefs/slicefs
+$f
+
+We add the Homebrew formula of this release to the default branch of the repository right after we publish the release.
+
+### Debian and Ubuntu
+
+$f
+sudo apt install ./$p-linux-x86_64.deb
+$f
+
+On an ARM 64-bit host, use $b$p-linux-aarch64.deb$b. The package also installs ${b}fuse3$b.
+
+### Fedora and RHEL
+
+$f
+sudo dnf install ./$p-linux-x86_64.rpm
+$f
+
+On an ARM 64-bit host, use $b$p-linux-aarch64.rpm$b. The package also installs ${b}fuse3$b.
+
+### Docker
+
+$f
+docker run --rm ghcr.io/$repo:$v --version
+$f
+
+A mount in a container needs the FUSE device and the SYS_ADMIN capability: add $b--device /dev/fuse --cap-add SYS_ADMIN$b to ${b}docker run$b. On a host with AppArmor (for example Ubuntu), also add $b--security-opt apparmor=unconfined$b.
+
+### macOS archive
+
+The macOS binary is not signed. When you download the archive with a web browser, macOS marks the binary as quarantined and does not start it. After you extract the archive, remove the quarantine attribute:
+
+$f
+cd $p-macos-universal
+xattr -d com.apple.quarantine slicefs
+$f
+
+The Homebrew install does not need this step.
+
+### More
+
+The install guide: https://github.com/$repo/blob/main/docs/user/install.md
+INSTALL
+}
+
 notes() {
   local v="$1" sha="$2" mode="$3" dist="$4" meta="$5" root="${NOTES_ROOT:-$REPO_ROOT}"
   local out="$meta/RELEASE-NOTES.md" fmt n glibc features rust body repo h bytes p
@@ -211,6 +278,8 @@ notes() {
     echo "## What is new"
     echo
     printf '%s\n' "$body"
+    echo
+    install_section "$v" "$repo"
     echo
     echo "## Store format"
     echo
@@ -274,7 +343,7 @@ notes() {
   echo "NOTES ok file=$out bytes=$bytes format=$fmt"
 }
 
-NOTES_HEADINGS="## What is new|## Store format|## Runtime needs|## Build|## Verify|## Safety gates|## Benchmarks"
+NOTES_HEADINGS="## What is new|## Install|## Store format|## Runtime needs|## Build|## Verify|## Safety gates|## Benchmarks"
 
 case "${1:-}" in
   --self-test) self_test ;;

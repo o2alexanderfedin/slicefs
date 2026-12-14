@@ -171,8 +171,10 @@ jobs:
       full: ${{ needs.plan.outputs.full }}
       release: ${{ needs.plan.outputs.release }}
 
-  # The distribution channels (REL-06): the Linux packages, which are release
-  # files (artifact pkg-packages), built and tested before assemble. Read token only.
+  # The distribution channels (REL-06), built and tested before assemble with
+  # the read token only: the Linux packages (release files, artifact
+  # pkg-packages), the Docker image of each architecture (saved, not pushed:
+  # artifacts image-amd64 and image-arm64) and the Homebrew formula (local tap).
   dist:
     needs: [plan, check, linux, macos]
     uses: ./.github/workflows/release-dist.yml

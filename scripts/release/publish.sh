@@ -28,7 +28,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 MAX_NOTES=120000
 MAX_FILE=2147483648
-NOTES_HEADINGS="## Store format|## Runtime needs|## Build|## Verify|## Safety gates|## Benchmarks"
+NOTES_HEADINGS="## Install|## Store format|## Runtime needs|## Build|## Verify|## Safety gates|## Benchmarks"
 # A call that writes: the stub log of the self-test must not have one in check-only.
 WRITE_RE='-X (POST|PATCH|PUT|DELETE)|release (upload|edit|create|delete)|^git push|^git (-c [^ ]+ )*tag'
 
