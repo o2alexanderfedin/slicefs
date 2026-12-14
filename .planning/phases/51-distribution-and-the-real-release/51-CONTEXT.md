@@ -17,7 +17,7 @@ The real release is the last step of the phase and of the v2.6 milestone.
 
 ### Owner decisions (locked, 2026-12-13 and earlier)
 
-- **D-01 (OWNER, 2026-12-13):** The release version is **v2.6.0**. The owner said that a separate PR bumps every workspace crate to 2.6.0. At plan time (2026-12-13, `origin/develop` c9d90221) every crate is still `0.1.0` and no bump PR was found (open, closed or merged). So the plans make `bash scripts/release/check-version.sh tag v2.6.0` on `develop` a precondition gate of the release plan. The plans do not do the bump themselves (see Open questions Q-1).
+- **D-01 (OWNER, 2026-12-13):** The release version is **v2.6.0**. The bump of every workspace crate to 2.6.0 is PR #593 (merged into `develop` as 2b04c5d6 on 2026-12-13, during this plan step). The release plans still keep `bash scripts/release/check-version.sh tag v2.6.0` on the release SHA as a precondition gate. The plans do not do the bump.
 - **D-02 (OWNER, 2026-12-13, one-way-ish admin action):** Tag ruleset 29175082 ("No v* release tags until the v2.6 close", target tag, `refs/tags/v*`, rules creation/update/deletion, enforcement active, no bypass actors today) **stays on**. Add a bypass for the **GitHub Actions app only**, so that only `release.yml` on `main` can make a `v*` tag. The change is a plan step with a **human checkpoint**: the plan shows the exact `gh api` call (method, path, full body) and the read-back first; the owner (or the orchestrator with the owner's explicit OK in that session) runs it. No executor runs it on its own.
 - **D-03 (OWNER, 2026-12-13):** The Homebrew formula is **in the slicefs repository** (no separate `homebrew-slicefs` repository). A user taps it with the full repository URL (`brew tap o2alexanderfedin/slicefs https://github.com/o2alexanderfedin/slicefs`). REL-06 in REQUIREMENTS.md is changed to say this (done in the plan PR).
 - **D-04 (OWNER, earlier):** glibc is the recommended Linux build. musl is only a fallback (about 6x slower reads). No mimalloc or other allocator for musl. This closes the open musl allocator checkpoint of 50-02.
@@ -62,7 +62,7 @@ The real release is the last step of the phase and of the v2.6 milestone.
 <owner_questions>
 ## Open questions for the owner (not guessed)
 
-- **Q-1:** The 2.6.0 version bump PR was not found on 2026-12-13. The release plan stops at its precondition gate until `check-version.sh tag v2.6.0` passes on `develop`. Who makes the bump PR, and when?
+- **Q-1:** Closed: the bump is PR #593 (merged 2026-12-13).
 - **Q-2:** (from R-1, only if research shows it) the GitHub Actions bypass also lets other workflows with `contents: write` make a `v*` tag. Accept with the `publish.sh` guard, or narrow those workflows' permissions?
 - **Q-3:** (from R-4, only if research shows it) the first GHCR package may be private; making it public is an owner action in the GitHub UI.
 </owner_questions>

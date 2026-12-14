@@ -461,7 +461,32 @@ Plans:
   4. A real release is tagged and published from `main` through `release.yml`, with the version v2.6.0 (owner, 2026-12-13). It goes through the draft step, and all files of Phase 50 and Phase 51 are on it.
   5. #178 is closed (with #179 to #195, except #191, which stays open until 2027-11-18), and Product-readiness #162 and #163 are closed as duplicates.
 
-**Plans**: TBD
+**Plans**: 10 plans in 7 waves (51-01 to 51-10). Owner checkpoints: 51-01 (decisions), 51-08 (develop -> main merge, ruleset PUT and probe), 51-09 (release confirmation, GHCR visibility), 51-10 (second develop -> main merge, ruleset step after the release)
+
+Plans:
+**Wave 1**
+- [ ] 51-01-PLAN.md — owner decisions: tag ruleset bypass actor, fallback and after-release step (Q-2), formula path (Q-4, Q-5), package metadata and nfpm pin (Q-6), GHCR visibility (Q-3), report of D-09 to D-11 (wave 1)
+- [ ] 51-05-PLAN.md — #462: the musl leg refreshes only the Ubuntu package lists (wave 1)
+
+**Wave 2** *(blocked on 51-01)*
+- [ ] 51-02-PLAN.md — Homebrew formula generator, sha256 check, local-tap install check on three runners, `brew-install.yml` (wave 2)
+- [ ] 51-03-PLAN.md — `.deb` and `.rpm` from the glibc archives with a pinned nfpm, clean-container tests (wave 2)
+- [ ] 51-04-PLAN.md — Docker image from the glibc archive, version and mount test, guarded push of the tested images (wave 2)
+
+**Wave 3** *(blocked on Waves 1 and 2)*
+- [ ] 51-06-PLAN.md — wiring: `release-dist.yml`, 13 release files, Install section of the notes, release-only `image-push`, checker rules (push job, R11, R12), Q-2 tag path, full dispatch dry run of the branch (wave 3)
+
+**Wave 4** *(blocked on 51-06)*
+- [ ] 51-07-PLAN.md — docs: `docs/user/install.md`, README links, pipeline design page (wave 4)
+
+**Wave 5** *(blocked on 51-07)*
+- [ ] 51-08-PLAN.md — release readiness: version and crash gates, D-12 full dry run on `develop`, Phase 50 verification, owner merge into `main`, storage-s3 run on `main`, ruleset PUT with probe (wave 5)
+
+**Wave 6** *(blocked on 51-08)*
+- [ ] 51-09-PLAN.md — the real release v2.6.0 after the owner confirms in the session; release, tag, attestation and image proof (wave 6)
+
+**Wave 7** *(blocked on 51-09)*
+- [ ] 51-10-PLAN.md — formula on `main` (second owner merge), tap check by full URL, issue closing, planning records with the storage-s3 run id (wave 7)
 
 ## Progress
 
@@ -487,4 +512,4 @@ Plans:
 | 48. Remote store layout: packs and snapshot metadata | 18/18 | Complete | - |
 | 49. Remote store use: seed, fixed-commit mount, names and tar view | 20/20 | Complete | 2026-12-13 |
 | 50. Release pipeline, gates and docs fix | 0/5 | Not started | - |
-| 51. Distribution and the real release | 0/TBD | Not started | - |
+| 51. Distribution and the real release | 0/10 | Planned | - |
