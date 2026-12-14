@@ -51,6 +51,7 @@ use crate::reply::Reply;
 use crate::reply::ReplyRaw;
 use crate::reply::ReplySender;
 use crate::request::RequestWithSender;
+use crate::stop::SessionStop;
 
 /// The max size of write requests from the kernel. The absolute minimum is 4k,
 /// FUSE recommends at least 128k, max 16M. The FUSE default is 16M on macOS
@@ -164,6 +165,8 @@ pub struct Session<FS: Filesystem> {
     /// not `negotiated`, says whether the kernel can perform them
     pub(crate) kernel_capabilities: InitFlags,
     pub(crate) config: Config,
+    /// Ends the run from another thread (local patch 5), see [`Session::set_stop`]
+    stop: Option<SessionStop>,
 }
 
 impl<FS: Filesystem> AsFd for Session<FS> {
@@ -213,6 +216,7 @@ impl<FS: Filesystem> Session<FS> {
             negotiated: InitFlags::empty(),
             kernel_capabilities: InitFlags::empty(),
             config: options.clone(),
+            stop: None,
         };
 
         session.handshake()?;
@@ -243,6 +247,7 @@ impl<FS: Filesystem> Session<FS> {
             negotiated: InitFlags::empty(),
             kernel_capabilities: InitFlags::empty(),
             config,
+            stop: None,
         };
 
         session.handshake()?;
@@ -296,7 +301,11 @@ impl<FS: Filesystem> Session<FS> {
             negotiated,
             kernel_capabilities,
             config,
+            stop,
         } = self;
+        // Only Linux devices take a stop (patch 5); elsewhere the run ends with the connection.
+        #[cfg(not(target_os = "linux"))]
+        drop(stop);
 
         let n_threads = config.n_threads.unwrap_or(1);
 
@@ -335,8 +344,19 @@ impl<FS: Filesystem> Session<FS> {
         let mut threads = Vec::with_capacity(n_threads);
         let session_id = CURRENT_SESSION.get();
 
+        // A loop that a stop can end reads in non-blocking mode and waits in poll(2)
+        // (patch 5). Set before any loop starts, so an error leaves no thread behind.
+        #[cfg(target_os = "linux")]
+        if stop.is_some() {
+            for ch in channels.iter().filter(|ch| ch.can_stop()) {
+                ch.set_nonblocking()?;
+            }
+        }
+
         for (i, ch) in channels.into_iter().enumerate() {
             let thread_name = format!("fuser-{i}");
+            #[cfg(target_os = "linux")]
+            let stop = stop.clone().filter(|_| ch.can_stop());
             let event_loop = SessionEventLoop {
                 thread_name: thread_name.clone(),
                 filesystem: filesystem.clone(),
@@ -346,6 +366,8 @@ impl<FS: Filesystem> Session<FS> {
                 negotiated,
                 kernel_capabilities,
                 kernel_abi: proto_version,
+                #[cfg(target_os = "linux")]
+                stop,
             };
             threads.push(thread::Builder::new().name(thread_name).spawn(move || {
                 CURRENT_SESSION.set(session_id);
@@ -554,6 +576,13 @@ impl<FS: Filesystem> Session<FS> {
             self.proto_version,
         )
     }
+
+    /// End the run when `stop` is set, also while the kernel keeps the connection
+    /// open (local patch 5). See [`SessionStop`]. Linux only: on other systems the run
+    /// ignores the stop and ends with the connection.
+    pub fn set_stop(&mut self, stop: SessionStop) {
+        self.stop = Some(stop);
+    }
 }
 
 #[derive(Debug)]
@@ -582,9 +611,21 @@ pub(crate) struct SessionEventLoop<FS: Filesystem> {
     pub(crate) negotiated: InitFlags,
     pub(crate) kernel_capabilities: InitFlags,
     pub(crate) kernel_abi: Option<Version>,
+    /// Set when a [`SessionStop`] can end this loop (a device on Linux)
+    #[cfg(target_os = "linux")]
+    pub(crate) stop: Option<SessionStop>,
 }
 
 impl<FS: Filesystem> SessionEventLoop<FS> {
+    /// The next request into `buf`, or `Ok(None)` at the stop.
+    fn receive(&self, buf: &mut [u8]) -> nix::Result<Option<usize>> {
+        #[cfg(target_os = "linux")]
+        if let Some(stop) = &self.stop {
+            return self.ch.receive_or_stop(buf, stop);
+        }
+        self.ch.receive_retrying(buf).map(Some)
+    }
+
     fn event_loop(&self) -> io::Result<()> {
         // Buffer for receiving requests from the kernel. Only one is allocated and
         // it is reused immediately after dispatching to conserve memory and allocations.
@@ -593,8 +634,10 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
         loop {
             // Read the next request from the given channel to kernel driver
             // The kernel driver makes sure that we get exactly one request per read
-            match self.ch.receive_retrying(buf) {
-                Ok(size) => {
+            match self.receive(buf) {
+                // The owner stopped the session (patch 5): the same end as an unmount.
+                Ok(None) => return Ok(()),
+                Ok(Some(size)) => {
                     match RequestWithSender::new(self.ch.sender(), &buf[..size], self.negotiated) {
                         // Dispatch request
                         Some(req) => {

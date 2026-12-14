@@ -2,7 +2,7 @@
 
 This is the fuser source tree at tag `v0.19.0` (upstream commit `893dfeb`), with the patches
 below. SliceFS uses it through `[patch.crates-io]` in the workspace `Cargo.toml`.
-Drop this copy only when a fuser release has all four fixes AND the FUSE-T smoke workflow
+Drop this copy only when a fuser release has all five fixes AND the FUSE-T smoke workflow
 (`.github/workflows/fuse-t-smoke.yml`: a real FUSE-T mount with a 1 GiB copy, renames and a
 remount) passes on that release. Unit tests are not enough: PR #789 as it is passes them and
 still breaks `mv` on FUSE-T (patch 2).
@@ -79,3 +79,34 @@ does), and the dispatch passes it to `Filesystem::getxattr`.
 
 If this copy is dropped for a release without this change, the position is 0 again: reads of
 the resource fork then start at offset 0, as before the patch.
+
+## 5. End a session from another thread (Linux)
+
+Not sent upstream (a local change; it adds the public type `SessionStop` and
+`Session::set_stop`).
+Files: `src/stop.rs` (new: `SessionStop`, unit tests, and session tests on a seqpacket socket
+pair), `src/channel.rs` (`Channel::can_stop`, `set_nonblocking`, `receive_or_stop`),
+`src/session.rs` (the `stop` field, `Session::set_stop`, the read of `SessionEventLoop`),
+`src/lib.rs` (the module and the export).
+
+A session ends when the kernel ends the FUSE connection, and the kernel does that only when
+the last reference to the mount is gone. An unmount removes the mount only from the mount
+namespace of the caller. A copy of the mount in another namespace (a process that ran
+`unshare -m` after the mount, or a container runtime that holds the mounts of a new
+container) keeps the connection open. The session then waits for a request that never comes,
+so `destroy` never runs. SliceFS issue #606: `docker stop` of a mount container lost the
+final commit and the lease, because the daemon did not exit before Docker killed it.
+
+`SessionStop::stop` ends `Session::run` from another thread, as libfuse's
+`fuse_session_exit` does. With a stop, a loop on Linux reads its device in non-blocking mode.
+When no request is queued, it waits in poll(2) for the device or for a socket that the stop
+makes readable. The loop checks the stop before each read, so a busy peer cannot delay the
+end; the kernel fails the requests that stay queued when the device is closed. Then `destroy`
+runs, as after the end of the connection. A stop is level-triggered: a stop before `run`
+starts ends the run at once.
+
+Without a stop, and on other systems, the read path does not change: a stream socket
+(FUSE-T) never gets the stop. Tests: `stop::session_test`.
+
+If this copy is dropped for a release without this change, a SliceFS daemon that a signal
+stops waits for the end of the connection again (#606).
