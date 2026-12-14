@@ -83,6 +83,7 @@ use crate::session::MIN_WRITE_SIZE;
 pub use crate::session::Session;
 pub use crate::session::SessionACL;
 pub use crate::session::SessionUnmounter;
+pub use crate::stop::SessionStop;
 
 mod access_flags;
 mod bsd_file_flags;
@@ -104,6 +105,7 @@ mod reply;
 mod request;
 mod request_param;
 mod session;
+mod stop;
 mod time;
 
 /// We generally support async reads

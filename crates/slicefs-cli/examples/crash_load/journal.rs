@@ -17,14 +17,23 @@ use std::path::Path;
 
 pub struct Writer {
     f: File,
+    /// The records marked "synced" get a data sync. The in-process crash
+    /// suite stops no system, so it gives false: there a sync on macOS costs
+    /// much and proves nothing (#490).
+    durable: bool,
 }
 
 impl Writer {
     /// Makes a new journal (an old file of the same name is replaced) and
     /// writes the `H` record, synced.
     pub fn create(path: &Path, proc: u32, seed: u64, model_hash: &str) -> io::Result<Self> {
+        Self::create_with(path, proc, seed, model_hash, true)
+    }
+
+    /// `create`; `durable` false: no record gets a sync.
+    pub fn create_with(path: &Path, proc: u32, seed: u64, model_hash: &str, durable: bool) -> io::Result<Self> {
         let f = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
-        let mut w = Writer { f };
+        let mut w = Writer { f, durable };
         w.line(&format!("H 1 proc={proc} seed={seed:016x} model={model_hash}"), true)?;
         Ok(w)
     }
@@ -32,7 +41,7 @@ impl Writer {
     /// One record in one write call; `sync` adds a data sync.
     fn line(&mut self, s: &str, sync: bool) -> io::Result<()> {
         self.f.write_all(format!("{s}\n").as_bytes())?;
-        if sync {
+        if sync && self.durable {
             self.f.sync_data()?;
         }
         Ok(())

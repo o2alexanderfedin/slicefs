@@ -5,8 +5,7 @@
 //! its content. Measured: the result of the size change, the metadata of the
 //! deleted inode (no manifest, no inode, no orphan), the manifest and the
 //! bytes of another file that shares the old root, and the replay of the log
-//! against the live state. The refcount asserts are stats evidence only: GC
-//! is reachability, so a wrong count frees no content that a file uses.
+//! against the live state.
 //!
 //! Window 2 (the fields setattr in the claim window) needs the log closures of
 //! private functions: it is the in-crate test
@@ -75,10 +74,16 @@ fn parker() -> (RebaseHook, Receiver<()>, Sender<()>) {
 }
 
 /// The ops of the write log of `store` so far (the log is synced first).
-fn logged_ops(fs: &SliceFsFilesystem, store: &Path) -> Vec<oplog::Op> {
+fn logged_ops(fs: &SliceFsFilesystem, _store: &Path) -> Vec<oplog::Op> {
     fs.meta().flush_wal().unwrap();
-    let (_, _, log) = metadata::segment::scan_store_with_log(&store.join("segments")).unwrap();
-    log.records().map(|r| oplog::Record::decode(r.as_ref().unwrap()).unwrap().op).collect()
+    let mut ops = Vec::new();
+    metadata::wal::replay(&fs.meta().branch_log().expect("a write log"), &mut |r| {
+        let metadata::wal::Record::Op(bytes) = r;
+        ops.push(oplog::Record::decode(bytes).unwrap().op);
+        Ok(())
+    })
+    .unwrap();
+    ops
 }
 
 /// Window 1: the unlink of `f` runs while the size change of `f` is parked
@@ -92,7 +97,6 @@ fn an_unlink_inside_the_splice_keeps_the_shared_content() {
     let g = closed_file(&fs, "g", &data);
     let root = fs.meta().get_manifest(f).unwrap()[0];
     assert_eq!(fs.meta().get_manifest(g).unwrap(), vec![root], "precondition: one shared root");
-    assert_eq!(fs.meta().get_refcount(&root), 2, "precondition: two references");
 
     let (hook, parked, go) = parker();
     fs.test_set_rebase_hook(Some(hook));
@@ -112,9 +116,6 @@ fn an_unlink_inside_the_splice_keeps_the_shared_content() {
     assert_eq!(fs.test_orphan_count(), 0, "no orphan is left");
     assert_eq!(fs.meta().get_manifest(g).unwrap(), vec![root], "g keeps its manifest");
     assert!(fs.test_read(g, 0, LEN as u32 + 1).unwrap() == data, "g reads back");
-    // Stats evidence only (the table goes with #165): one release of the
-    // old root by the size change, none by the reclaim of its new root.
-    assert_eq!(fs.meta().get_refcount(&root), 1, "refcount stats of the shared root");
 }
 
 /// The window 1 sequence through the logging handlers, then a crash: the
@@ -157,7 +158,7 @@ fn an_unlink_inside_the_splice_replays_to_the_live_state() {
     assert!(matches!((unlink, size), (Some(u), Some(s)) if u < s), "Unlink before the size Setattr: {ops:?}");
 
     let live = dump(&fs);
-    std::mem::forget(fs); // a crash: no commit
+    drop(fs); // a crash: no commit (the journal lock and the lease go with the drop)
     let fs = reload_and_replay(dir.path());
     assert_eq!(dump(&fs), live, "replay gives the live state");
     assert!(fs.test_read(g, 0, LEN as u32 + 1).unwrap() == data, "g reads back after replay");
@@ -199,7 +200,5 @@ fn stress_size_changes_and_unlinks_of_closed_files() {
         assert!(fs.meta().get_inode(f).is_err(), "{at}: the deleted inode is gone");
         assert_eq!(fs.meta().get_manifest(g).unwrap(), vec![root], "{at}: g keeps its manifest");
         assert!(fs.test_read(g, 0, LEN as u32 + 1).unwrap() == data, "{at}: g reads back");
-        // Stats evidence only (#165): g still counts its root.
-        assert!(fs.meta().get_refcount(&root) >= 1, "{at}: refcount stats of the shared root");
     }
 }

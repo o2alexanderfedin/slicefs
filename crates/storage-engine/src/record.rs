@@ -1,14 +1,15 @@
 //! The small values of the protocol, and their bytes.
 
 use crate::error::{Result, corrupt};
+use crate::liveness::Alive;
 use crate::pack::{ID, id_at, short_hash, u64_at};
-use chunk_store::ObjectId;
-use storage::{PackName, WriterId};
+use object_core::ObjectId;
+use storage::{PACK_KEY, PackKey, PackName, SnapName, WriterId};
 
 const TAG: &[u8; 8] = b"slfstag1";
 const DEAD: &[u8; 8] = b"slfsdead";
-const LEASE: &[u8; 8] = b"slfslse1";
-const BRANCH: &[u8; 8] = b"slfsbrn1";
+const LEASE: &[u8; 8] = b"slfslse2";
+const BRANCH: &[u8; 8] = b"slfsbrn2";
 const GC: &[u8; 8] = b"slfsgc01";
 const MOVED: &[u8; 8] = b"slfsmov1";
 /// The commits that a branch remembers.
@@ -30,9 +31,16 @@ pub struct Commit {
     pub note: Vec<u8>,
     /// The journal of the writer, and the position that the commit covers.
     pub cover: Option<(u128, u64)>,
-    /// The packs that have all objects of the commit. A pack that is gone has
-    /// a record that says where its objects are now.
-    pub packs: Vec<PackName>,
+    /// The snapshot metadata object of the commit (D-09, D-17): its key and
+    /// its length. Only a tag, a seed and an explicit snapshot have one.
+    pub snap: Option<SnapName>,
+    /// The pack-list object of the commit (D-10, `pack_list.rs`): the index
+    /// or the one page of the packs that have all objects of the commit (a
+    /// pack that is gone has a record that says where its objects are now).
+    /// The record holds no pack list. A commit that is made from a held
+    /// commit names the object of its source, also a snapshot object.
+    /// `None` with `snap`: the dictionary of `snap` is the list (D-8).
+    pub list: Option<SnapName>,
 }
 
 /// The lease of a writer or of a reader.
@@ -55,6 +63,8 @@ pub struct Lease {
     pub committing: Option<(String, Commit)>,
     /// Only a marker: the lease is in the record of this branch.
     pub branch: Option<String>,
+    /// What an opener of the branch can use to tell that the writer is dead.
+    pub alive: Option<Alive>,
 }
 
 /// The record of a branch.
@@ -71,6 +81,7 @@ pub struct Branch {
 
 /// The value of a tag or of a branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant, reason = "a short-lived value of one record; a tombstone is rare")]
 pub enum Tag {
     Live(Commit),
     /// The mark of the commit that was there.
@@ -87,6 +98,10 @@ pub struct Gc {
     pub round: u64,
     pub condemned: Vec<PackName>,
     pub doomed: Vec<PackName>,
+    /// The snapshot objects that no live commit names, as the packs above
+    /// (D-16): condemned in step 6, doomed in step 10.
+    pub condemned_snaps: Vec<SnapName>,
+    pub doomed_snaps: Vec<SnapName>,
     /// The tombstones that the collector watches.
     pub tombs: Vec<Tomb>,
 }
@@ -137,23 +152,23 @@ impl Out {
         self.0.push(n as u8);
     }
 
-    /// Packs in order. Those of one writer share its id.
+    /// Packs in order: the count, then for each pack its key (33 bytes) and
+    /// its length (a short number).
     fn packs(&mut self, packs: &[PackName]) {
         let mut all = packs.to_vec();
         all.sort_unstable();
         all.dedup();
-        let groups: Vec<&[PackName]> = all.chunk_by(|a, b| a.writer == b.writer).collect();
-        self.short(groups.len() as u64);
-        for g in groups {
-            self.u128(g[0].writer.0);
-            self.short(g.len() as u64);
-            let mut last = 0;
-            for p in g {
-                self.short(p.num - last);
-                self.short(p.len);
-                last = p.num;
-            }
+        self.short(all.len() as u64);
+        for p in all {
+            self.0.extend_from_slice(&p.key.0);
+            self.short(p.len);
         }
+    }
+
+    /// Snapshot objects, coded as packs: a key and a length.
+    fn snaps(&mut self, snaps: &[SnapName]) {
+        let all: Vec<PackName> = snaps.iter().map(|s| PackName { key: s.key, len: s.len }).collect();
+        self.packs(&all);
     }
 
     fn commit(&mut self, c: &Commit) {
@@ -165,7 +180,23 @@ impl Out {
         let (journal, upto) = c.cover.unwrap_or((0, 0));
         self.u128(journal);
         self.u64(upto);
-        self.packs(&c.packs);
+        // 0: no snapshot object. 1: its key (33 bytes) and its length.
+        self.snap(c.snap.as_ref());
+        // The same for the pack-list object.
+        self.snap(c.list.as_ref());
+    }
+
+    /// An object name that can be absent: 0, or 1 with its key (33 bytes)
+    /// and its length (a short number).
+    fn snap(&mut self, s: Option<&SnapName>) {
+        match s {
+            None => self.0.push(0),
+            Some(s) => {
+                self.0.push(1);
+                self.0.extend_from_slice(&s.key.0);
+                self.short(s.len);
+            }
+        }
     }
 
     fn lease(&mut self, l: &Lease) {
@@ -185,6 +216,18 @@ impl Out {
         self.0.push(u8::from(l.branch.is_some()));
         if let Some(key) = &l.branch {
             self.bytes(key.as_bytes());
+        }
+        // 0: no proof. 1: `kernel_file` and `kernel`. 2: and `machine`.
+        match &l.alive {
+            None => self.0.push(0),
+            Some(a) => {
+                self.0.push(1 + u8::from(a.machine.is_some()));
+                self.0.extend_from_slice(&a.kernel_file);
+                self.0.extend_from_slice(&a.kernel);
+                if let Some(m) = &a.machine {
+                    self.0.extend_from_slice(m);
+                }
+            }
         }
     }
 
@@ -256,15 +299,15 @@ impl<'a> In<'a> {
     fn packs(&mut self) -> Result<Vec<PackName>> {
         let mut out = Vec::new();
         for _ in 0..self.short()? {
-            let writer = WriterId(self.u128()?);
-            let mut num = 0u64;
-            for _ in 0..self.short()? {
-                num = num.wrapping_add(self.short()?);
-                let len = self.short()?;
-                out.push(PackName { writer, num, len });
-            }
+            let key = PackKey(self.take(PACK_KEY)?.try_into().expect("33 bytes"));
+            let len = self.short()?;
+            out.push(PackName { key, len });
         }
         Ok(out)
+    }
+
+    fn snaps(&mut self) -> Result<Vec<SnapName>> {
+        Ok(self.packs()?.into_iter().map(|p| SnapName { key: p.key, len: p.len }).collect())
     }
 
     fn commit(&mut self) -> Result<Commit> {
@@ -275,7 +318,19 @@ impl<'a> In<'a> {
             kind: self.u8()?,
             note: self.bytes()?,
             cover: Some((self.u128()?, self.u64()?)).filter(|c| c.0 != 0),
-            packs: self.packs()?,
+            snap: self.snap()?,
+            list: self.snap()?,
+        })
+    }
+
+    fn snap(&mut self) -> Result<Option<SnapName>> {
+        Ok(match self.u8()? {
+            0 => None,
+            1 => Some(SnapName {
+                key: PackKey(self.take(PACK_KEY)?.try_into().expect("33 bytes")),
+                len: self.short()?,
+            }),
+            _ => return Err(corrupt(self.what)),
         })
     }
 
@@ -305,7 +360,20 @@ impl<'a> In<'a> {
                     Some(String::from_utf8(key).map_err(|_| corrupt(self.what))?)
                 }
             },
+            alive: match self.u8()? {
+                0 => None,
+                flag @ (1 | 2) => Some(Alive {
+                    kernel_file: self.digest()?,
+                    kernel: self.digest()?,
+                    machine: if flag == 2 { Some(self.digest()?) } else { None },
+                }),
+                _ => return Err(corrupt(self.what)),
+            },
         })
+    }
+
+    fn digest(&mut self) -> Result<[u8; 32]> {
+        Ok(self.take(32)?.try_into().expect("32 bytes"))
     }
 
     fn end(self) -> Result<()> {
@@ -407,6 +475,8 @@ impl Gc {
         o.u64(self.round);
         o.packs(&self.condemned);
         o.packs(&self.doomed);
+        o.snaps(&self.condemned_snaps);
+        o.snaps(&self.doomed_snaps);
         o.short(self.tombs.len() as u64);
         for t in &self.tombs {
             o.0.push(t.space);
@@ -428,6 +498,8 @@ impl Gc {
             round: i.u64()?,
             condemned: i.packs()?,
             doomed: i.packs()?,
+            condemned_snaps: i.snaps()?,
+            doomed_snaps: i.snaps()?,
             tombs: Vec::new(),
         };
         let mut g = g;
@@ -465,14 +537,35 @@ pub fn moved_from_bytes(v: &[u8]) -> Result<Vec<PackName>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::liveness::HostIds;
     use crate::pack::object_id;
 
+    /// A pack with a key made of `writer` and `num`.
     fn pack(writer: u128, num: u64) -> PackName {
+        let mut key = [0; PACK_KEY];
+        key[0] = 1;
+        key[1..17].copy_from_slice(&writer.to_le_bytes());
+        key[17..25].copy_from_slice(&num.to_le_bytes());
         PackName {
-            writer: WriterId(writer),
-            num,
+            key: PackKey(key),
             len: 1 << 25,
         }
+    }
+
+    /// A snapshot object of a test, with the key of a pack of a test.
+    fn snap(writer: u128, num: u64) -> SnapName {
+        let p = pack(writer, num);
+        SnapName { key: p.key, len: 1 << 30 }
+    }
+
+    fn proof(machine: bool) -> Alive {
+        Alive::of(
+            &HostIds::new(machine.then_some([5; 16]), Some([6; 16])),
+            Some((7, 8)),
+            Some([9; 16]),
+            "b",
+        )
+        .expect("a proof")
     }
 
     fn commit() -> Commit {
@@ -483,7 +576,53 @@ mod tests {
             kind: 2,
             note: b"note".to_vec(),
             cover: Some((3, 4)),
-            packs: vec![pack(1, 2), pack(1, 900), pack(7, 0)],
+            snap: None,
+            list: None,
+        }
+    }
+
+    /// A commit with a snapshot object of `len` bytes.
+    fn with_snap(len: u64) -> Commit {
+        let mut key = [0x5a; PACK_KEY];
+        key[0] = 1;
+        Commit { snap: Some(SnapName { key: PackKey(key), len }), ..commit() }
+    }
+
+    /// D-17: a commit with and without a snapshot object reads back, in a tag,
+    /// a lease and a branch, and each changed byte is seen.
+    #[test]
+    fn a_commit_with_a_snapshot_object_has_its_bytes() {
+        let listed = Commit { list: with_snap(9).snap, ..commit() };
+        for c in [commit(), with_snap(1), with_snap(5 << 40), listed] {
+            let tag = Tag::Live(c.clone());
+            assert_eq!(Tag::from_bytes(&tag.to_bytes()).unwrap(), tag);
+            tight(&tag.to_bytes(), &|v| Tag::from_bytes(v).is_ok());
+            let lease = Lease { holds: vec![c.clone()], committing: Some(("t".into(), c.clone())), ..Lease::default() };
+            assert_eq!(Lease::from_bytes(&lease.to_bytes()).unwrap(), Some(lease));
+            let branch = Branch { head: Some(c.clone()), ..Branch::default() };
+            assert_eq!(Branch::from_bytes(&branch.to_bytes()).unwrap(), Some(branch));
+        }
+        // The key (33 bytes) and a short length (7 bytes for 5 TiB); the flag
+        // byte is there with no object too.
+        let len = |c: Commit| Tag::Live(c).to_bytes().len();
+        assert_eq!(len(with_snap(5 << 40)) - len(commit()), 33 + 7);
+    }
+
+    /// A flag of the snapshot object or of the list object other than 0 and
+    /// 1 is corrupt.
+    #[test]
+    fn an_unknown_flag_of_the_snapshot_object_is_corrupt() {
+        // The flags are the last two bytes before the hash at the end: the
+        // snapshot object, then the list object.
+        for back in [2, 1] {
+            let mut v = Tag::Live(commit()).to_bytes();
+            let at = v.len() - 16 - back;
+            assert_eq!(v[at], 0);
+            v[at] = 2;
+            let h = short_hash(&v[..v.len() - 16]);
+            let end = v.len() - 16;
+            v[end..].copy_from_slice(&h);
+            assert!(Tag::from_bytes(&v).is_err());
         }
     }
 
@@ -511,6 +650,7 @@ mod tests {
             holds: vec![commit()],
             committing: Some(("a%2fb".into(), commit())),
             branch: Some("b".into()),
+            alive: Some(proof(true)),
         };
         let branch = Branch {
             last: WriterId(6),
@@ -524,6 +664,8 @@ mod tests {
             round: 3,
             condemned: vec![pack(1, 1)],
             doomed: vec![pack(3, 1), pack(3, 2)],
+            condemned_snaps: vec![snap(4, 1)],
+            doomed_snaps: vec![snap(5, 1), snap(5, 2)],
             tombs: vec![Tomb {
                 space: 1,
                 key: "k".into(),
@@ -551,6 +693,80 @@ mod tests {
     }
 
     #[test]
+    fn a_lease_with_no_proof_or_a_part_of_one_has_its_bytes() {
+        for alive in [None, Some(proof(false)), Some(proof(true))] {
+            let lease = Lease {
+                id: WriterId(5),
+                alive: alive.clone(),
+                ..Lease::default()
+            };
+            let branch = Branch {
+                last: WriterId(6),
+                lease: Some(lease.clone()),
+                ..Branch::default()
+            };
+            let (l, b) = (lease.to_bytes(), branch.to_bytes());
+            assert_eq!(Lease::from_bytes(&l).unwrap(), Some(lease));
+            assert_eq!(Branch::from_bytes(&b).unwrap(), Some(branch));
+            tight(&l, &|v| Lease::from_bytes(v).is_ok());
+            tight(&b, &|v| Branch::from_bytes(v).is_ok());
+        }
+        // The lengths differ: 0, 64 and 96 bytes of digests.
+        let len = |a: Option<Alive>| Lease { alive: a, ..Lease::default() }.to_bytes().len();
+        assert_eq!(len(Some(proof(false))) - len(None), 64);
+        assert_eq!(len(Some(proof(true))) - len(Some(proof(false))), 32);
+    }
+
+    #[test]
+    fn an_unknown_flag_of_the_proof_is_corrupt() {
+        let mut lease = Lease::default().to_bytes();
+        // The flag is the last byte before the hash at the end.
+        let at = lease.len() - 16 - 1;
+        assert_eq!(lease[at], 0);
+        lease[at] = 3;
+        let h = short_hash(&lease[..lease.len() - 16]);
+        let end = lease.len() - 16;
+        lease[end..].copy_from_slice(&h);
+        assert!(Lease::from_bytes(&lease).is_err());
+    }
+
+    #[test]
+    fn the_lease_bytes_have_no_raw_ids() {
+        // Raw inputs: a machine id, a boot id, a device and an inode.
+        let machine = [0x5a; 16];
+        let boot = [0xc3; 16];
+        let (dev, ino) = (0x0123_4567_89AB_CDEFu64, 0x0FED_CBA9_8765_4321u64);
+        let a = Alive::of(&HostIds::new(Some(machine), Some(boot)), Some((dev, ino)), Some([9; 16]), "b").unwrap();
+        let lease = Lease { alive: Some(a), ..Lease::default() };
+        let branch = Branch { lease: Some(lease.clone()), ..Branch::default() };
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let dashed = |b: &[u8; 16]| {
+            let h = hex(b);
+            format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+        };
+        let mut needles: Vec<Vec<u8>> = vec![machine.to_vec(), boot.to_vec(), dev.to_le_bytes().to_vec(), dev.to_be_bytes().to_vec(), ino.to_le_bytes().to_vec(), ino.to_be_bytes().to_vec()];
+        for text in [hex(&machine), hex(&boot), dashed(&machine), dashed(&boot), format!("{dev:x}"), format!("{ino:x}"), format!("{dev:016x}"), format!("{ino:016x}")] {
+            needles.push(text.to_lowercase().into_bytes());
+            needles.push(text.to_uppercase().into_bytes());
+        }
+        for bytes in [lease.to_bytes(), branch.to_bytes()] {
+            for n in &needles {
+                assert!(!bytes.windows(n.len()).any(|w| w == n.as_slice()), "a raw id is in the bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn the_old_words_read_as_corrupt() {
+        let mut l = Lease::default().to_bytes();
+        l[7] = b'1';
+        assert!(Lease::from_bytes(&l).is_err());
+        let mut b = Branch::default().to_bytes();
+        b[7] = b'1';
+        assert!(Branch::from_bytes(&b).is_err());
+    }
+
+    #[test]
     fn a_tombstone_is_shorter_than_each_live_value() {
         let dead = Tag::Dead(77).to_bytes();
         assert_eq!(dead.len() as u64, TOMBSTONE);
@@ -558,18 +774,37 @@ mod tests {
         assert_eq!(Branch::from_bytes(&dead).unwrap(), None);
         let least = Commit {
             note: Vec::new(),
-            packs: Vec::new(),
             ..commit()
         };
         assert!(Tag::Live(least).to_bytes().len() as u64 > TOMBSTONE);
         assert!(Branch::default().to_bytes().len() as u64 > TOMBSTONE);
     }
 
+    /// D-10: a record holds no pack list, only the name of its list object
+    /// (its key and a short length). So a commit with a list of 1 pack and a
+    /// commit with a list of 1,000,000 packs have records of about the same
+    /// length: they differ only in the short number of the object length.
     #[test]
-    fn many_packs_are_few_bytes() {
-        let all: Vec<PackName> = (0..10_000).map(|n| pack(n as u128 / 100, n)).collect();
-        let mut o = Out::new(GC);
-        o.packs(&all);
-        assert!(o.0.len() < 80_000, "{}", o.0.len());
+    fn a_record_does_not_grow_with_the_pack_count() {
+        let with = |len: u64| {
+            let mut c = with_snap(len);
+            c.list = c.snap.take();
+            Tag::Live(c).to_bytes().len()
+        };
+        // A page of 1 pack: head 64, one entry 41, one root entry 65, tail
+        // 164 bytes.
+        let one = with(64 + 41 + 65 + 164);
+        // 1,000,000 packs at the default sizes: about 245 pages, each named
+        // by an index entry of 87 bytes; the pages are other objects.
+        let many = with(64 + 245 * 87 + 65 + 164);
+        let none = Tag::Live(commit()).to_bytes().len();
+        // The key (33 bytes) and a short length of 2 or 3 bytes.
+        assert_eq!((one - none, many - none), (33 + 2, 33 + 3));
+        assert!(many < 1024, "{many} bytes");
+        // The moved/ record of a pack still lists packs.
+        let mut p: Vec<PackName> = (0..1000).map(|k| pack(1, k)).collect();
+        p.sort();
+        let m = moved_to_bytes(&p);
+        assert_eq!(moved_from_bytes(&m).unwrap(), p);
     }
 }

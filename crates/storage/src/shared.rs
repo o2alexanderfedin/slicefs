@@ -5,6 +5,8 @@
 
 use crate::{ErrorKind, Result, StoreError, Version};
 use std::fmt;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 
 /// The id of a writer: random, and never used again.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
@@ -31,57 +33,113 @@ impl fmt::Display for WriterId {
     }
 }
 
-/// The name of a pack. It is never used again.
+/// The bytes of a pack key: the tag byte of the store hash and its digest.
+pub const PACK_KEY: usize = 33;
+
+/// The key of a pack: the store hash of all bytes of the pack. The text is
+/// 66 lowercase hex characters. The `storage` crate does not hash: the engine
+/// makes the key.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PackKey(pub [u8; PACK_KEY]);
+
+impl PackKey {
+    /// The key of a text that [`fmt::Display`] gave. Other text gives `None`.
+    pub fn parse(text: &str) -> Option<PackKey> {
+        let b = text.as_bytes();
+        if b.len() != 2 * PACK_KEY {
+            return None;
+        }
+        let digit = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        };
+        let mut key = [0; PACK_KEY];
+        for (i, k) in key.iter_mut().enumerate() {
+            *k = digit(b[2 * i])? << 4 | digit(b[2 * i + 1])?;
+        }
+        Some(PackKey(key))
+    }
+
+    /// `<h2>/<hex>`: `<h2>` is characters 3 and 4 of `<hex>`, the first byte
+    /// after the tag byte.
+    pub fn path(&self) -> String {
+        let hex = self.to_string();
+        format!("{}/{hex}", &hex[2..4])
+    }
+
+    /// The key of a text that [`PackKey::path`] gave. Other text gives `None`.
+    pub fn of_path(text: &str) -> Option<PackKey> {
+        let (_, hex) = text.split_once('/')?;
+        let key = PackKey::parse(hex)?;
+        (key.path() == text).then_some(key)
+    }
+}
+
+impl fmt::Display for PackKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+/// A pack: its key and its length. The key does not hold the length; the
+/// records that name a pack hold both.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct PackName {
-    pub writer: WriterId,
-    /// The count of the writer.
-    pub num: u64,
+    pub key: PackKey,
     /// The bytes of the pack.
     pub len: u64,
 }
 
-impl PackName {
-    /// The part after the writer.
-    pub fn tail(self) -> String {
-        format!("{:016x}-{:x}", self.num, self.len)
-    }
-
-    /// The pack of a writer and of a text that [`PackName::tail`] gave.
-    pub fn of_tail(writer: WriterId, tail: &str) -> Option<PackName> {
-        let (num, len) = tail.split_once('-')?;
-        let name = PackName {
-            writer,
-            num: u64::from_str_radix(num, 16).ok()?,
-            len: u64::from_str_radix(len, 16).ok()?,
-        };
-        (name.tail() == tail).then_some(name)
-    }
-
-    /// The pack of `<writer>/<tail>`.
-    pub fn parse(text: &str) -> Option<PackName> {
-        let (writer, tail) = text.split_once('/')?;
-        PackName::of_tail(WriterId::parse(writer)?, tail)
-    }
-}
-
+/// The text of the key (`<hex>`); the length is not in it.
 impl fmt::Display for PackName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.writer, self.tail())
+        self.key.fmt(f)
     }
 }
 
 /// A pack of a list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Listed {
+    /// The key, and the length that is there.
     pub name: PackName,
-    /// The bytes that are there. Damage can make it differ from the name.
+    /// The bytes that are there: the same as `name.len`.
     pub len: u64,
     /// It is durable for sure.
     pub sure: bool,
 }
 
-/// Packs of many writers. A pack is durable when its write gives Ok.
+/// The bytes of one read of the default [`SharedPacks::snap_copy`].
+pub const SNAP_COPY_BUF: u64 = 1 << 20;
+
+/// The most bytes of a snapshot object: the limit of one S3 object (5 TiB).
+pub const MAX_SNAP: u64 = 5 << 40;
+
+/// A snapshot metadata object: its key and its length. The key is the store
+/// hash of all its bytes, which the engine makes while it spools the object.
+/// The object has the writer and a number in its tail, so no two writers make
+/// one key.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct SnapName {
+    pub key: PackKey,
+    /// The bytes of the object.
+    pub len: u64,
+}
+
+/// The text of the key (`<hex>`); the length is not in it.
+impl fmt::Display for SnapName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.key.fmt(f)
+    }
+}
+
+/// Packs of many writers, and the snapshot objects. A pack is durable when its
+/// write gives Ok.
+///
+/// A snapshot object is at `snap/<h2>/<hex>` ([`PackKey::path`]) under the
+/// root of the store. It can be much larger than a pack, so a backend writes it
+/// as a stream from a file, with a fixed buffer, and a reader reads it by
+/// ranges. The `snap_` methods are required, so each wrapper must pass them on.
 pub trait SharedPacks: Send + Sync {
     /// The most bytes of a pack.
     fn max_pack(&self) -> u64;
@@ -89,6 +147,14 @@ pub trait SharedPacks: Send + Sync {
     /// is sent one time. After Ambiguous the pack can be there or can come
     /// later, and the caller never uses the name again.
     fn write(&self, name: PackName, data: &[u8]) -> Result<()>;
+    /// [`SharedPacks::write`] for a pack that the caller holds in an `Arc`. A
+    /// backend that sends the bytes later than the call, or that must keep a
+    /// copy for a new try (S3), can keep the `Arc` and make no copy of its own:
+    /// the memory of a pack is then one buffer, not one for each upload that
+    /// runs at the same time. The default writes through `write`.
+    fn write_shared(&self, name: PackName, data: std::sync::Arc<Vec<u8>>) -> Result<()> {
+        self.write(name, &data)
+    }
     /// Fills the buffer from `off`, or gives fewer bytes at the end. NotFound
     /// is certain.
     fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> Result<usize>;
@@ -97,6 +163,63 @@ pub trait SharedPacks: Send + Sync {
     /// Gives all packs, with one page in memory at a time. A pack that comes
     /// or goes during the call can be in it or not.
     fn each(&self, f: &mut dyn FnMut(Listed) -> Result<()>) -> Result<()>;
+    /// Writes a snapshot object once from the bytes `0..name.len` of `from`.
+    /// Readers see it as a whole or not at all. The RAM of the call does not
+    /// grow with the object. A key that is there already gives
+    /// `AlreadyExists` and changes nothing. After an unclear answer the
+    /// backend looks for its own mark: its own write is Ok, another one is
+    /// `AlreadyExists`, and no object is `Ambiguous`. A file that is not
+    /// `name.len` bytes long, a length of 0 or one above [`MAX_SNAP`] gives
+    /// `Unsupported` before anything is sent.
+    fn snap_write(&self, name: SnapName, from: &File) -> Result<()>;
+    /// Fills the buffer from `off`, or gives fewer bytes at the end. NotFound
+    /// is certain.
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> Result<usize>;
+    /// Gives all `name.len` bytes of a snapshot object to `to`, in pieces,
+    /// each with its offset. The RAM of the call does not grow with the
+    /// object. A backend sends one request when it can (S3: one GET). After a
+    /// failed try it can start again at offset 0, so `to` writes each piece
+    /// at its offset. An object that is shorter than `name.len` gives
+    /// `Corrupt`; NotFound is certain. The default reads ranges of
+    /// [`SNAP_COPY_BUF`] bytes with [`SharedPacks::snap_read`], so a wrapper
+    /// that passes `snap_read` on sees each read.
+    fn snap_copy(&self, name: SnapName, to: &mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
+        let mut buf = vec![0; name.len.min(SNAP_COPY_BUF) as usize];
+        let mut off = 0;
+        while off < name.len {
+            let n = (name.len - off).min(buf.len() as u64) as usize;
+            if self.snap_read(name, off, &mut buf[..n])? != n {
+                return Err(StoreError::new(ErrorKind::Corrupt, "snap_copy"));
+            }
+            to(off, &buf[..n])?;
+            off += n as u64;
+        }
+        Ok(())
+    }
+    /// Gives all snapshot objects, with one page in memory at a time. Names of
+    /// another form are skipped. An object that comes or goes during the call
+    /// can be in it or not.
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> Result<()>) -> Result<()>;
+    /// Removes snapshot objects. One that is not there is no error.
+    fn snap_remove(&self, names: &[SnapName]) -> Result<()>;
+}
+
+/// For a backend: a snapshot object whose file has the length of its name, not
+/// 0 and not above [`MAX_SNAP`].
+pub fn check_snap(name: SnapName, from: &File) -> Result<()> {
+    let op = "snap_write";
+    let len = from.metadata().map_err(crate::error::io_err(op))?.len();
+    if name.len == 0 || name.len > MAX_SNAP || len != name.len {
+        let why = "the length is 0, over the limit or not the one of the file";
+        return Err(StoreError::unsupported(op, why));
+    }
+    Ok(())
+}
+
+/// For a backend: fills `buf` from the bytes at `off` of a snapshot file. A
+/// file that ends before gives an error.
+pub fn read_snap(from: &File, off: u64, buf: &mut [u8]) -> Result<()> {
+    from.read_exact_at(buf, off).map_err(crate::error::io_err("snap_write"))
 }
 
 /// The kinds of small values.
@@ -274,18 +397,43 @@ mod tests {
         assert_ne!(a, WriterId::random().unwrap());
         assert_eq!(WriterId::parse(&a.to_string()), Some(a));
         assert_eq!(WriterId::parse("7"), None);
-        let p = PackName {
-            writer: WriterId(0xab),
-            num: 9,
-            len: 0x1f,
-        };
-        let text = format!("{}ab/0000000000000009-1f", "0".repeat(30));
-        assert_eq!(p.to_string(), text);
-        assert_eq!(PackName::parse(&text), Some(p));
-        for wrong in ["", "x", "ab/0000000000000009-1f", "/0000000000000009-1f"] {
-            assert_eq!(PackName::parse(wrong), None, "{wrong}");
+        let mut b = [0; PACK_KEY];
+        b[0] = 0x01;
+        b[1] = 0xab;
+        b[PACK_KEY - 1] = 0x7f;
+        let key = PackKey(b);
+        let text = key.to_string();
+        assert_eq!(text.len(), 66);
+        assert_eq!(text, format!("01ab{}7f", "0".repeat(60)));
+        assert_eq!(PackKey::parse(&text), Some(key));
+        assert_eq!(key.path(), format!("ab/{text}"));
+        assert_eq!(PackKey::of_path(&key.path()), Some(key));
+        let upper = text.replace("ab", "AB");
+        let slash = format!("{}/{}", &text[..32], &text[33..]);
+        let non_hex = format!("{}g", &text[..65]);
+        for wrong in [
+            String::new(),
+            upper,
+            text[..64].to_string(),
+            format!("{text}0"),
+            format!("{text}0")[1..].to_string() + "/",
+            slash,
+            non_hex,
+            format!("+{}", &text[1..]),
+        ] {
+            assert_eq!(PackKey::parse(&wrong), None, "{wrong}");
         }
-        assert_eq!(PackName::of_tail(p.writer, "9-1f"), None);
+        for wrong in [
+            text.clone(),
+            format!("ac/{text}"),
+            format!("AB/{text}"),
+            format!("ab/{text}/"),
+            format!("/ab/{text}"),
+            format!("ab//{text}"),
+            format!("ab/{}", text.replace("ab", "AB")),
+        ] {
+            assert_eq!(PackKey::of_path(&wrong), None, "{wrong}");
+        }
     }
 
     #[test]
@@ -309,8 +457,7 @@ mod tests {
     #[test]
     fn lengths() {
         let name = |len| PackName {
-            writer: WriterId(1),
-            num: 1,
+            key: PackKey([1; PACK_KEY]),
             len,
         };
         assert!(check_pack(4, name(4), b"abcd").is_ok());

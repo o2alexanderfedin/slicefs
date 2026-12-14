@@ -1,8 +1,9 @@
 name: Storage S3
 
-# The S3 backend (crates/storage-s3) on real S3 servers in Docker (S3-02).
-# ci.yml runs its other tests, which need no server. No job has a secret: the
-# keys of the servers are test keys of a local container.
+# The S3 backend (crates/storage-s3) on real S3 servers in Docker (S3-02), and the
+# two-machine test of Phase 41 (INT-05) on both servers. ci.yml runs the other
+# tests, which need no server. No job has a secret: the keys of the servers are
+# test keys of a local container.
 on:
   push:
     branches: [main]
@@ -37,3 +38,58 @@ jobs:
 
       - name: Tests on the server
         run: scripts/storage-s3/emulator.sh test ${{ matrix.server }}
+
+  # Phase 41, criterion 3: machine 1 copies the Boost tree to its branch on the server,
+  # machine 2 reads it read-only; then the kill, remount and follow steps. Two Docker
+  # containers with FUSE and the server run under Docker Compose (two-machine.sh). The
+  # job builds slicefs in release, so the first run after a change of Cargo.lock is slow.
+  two-machine:
+    name: Two machines (${{ matrix.server }}, Boost tree)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [versitygw, rustfs]
+    env:
+      # Named Docker volumes on folders that the cache keeps between runs (the Compose
+      # file takes the build volumes by name).
+      SLICEFS_TARGET_VOL: slicefs-two-target
+      SLICEFS_CARGO_VOL: slicefs-two-cargo
+      # The SHA-256 of boost_1_85_0.tar: the tar of the release archive whose own SHA-256 is
+      # 7009fe1faa1697476bdc7027703a2badb84e849b7b0baad5086b087b971f8617.
+      BOOST_TAR_SHA256: fda716c965911f8609aa52764c940469020e30ceeb79311ddf65f8c69d67ff71
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore the build cache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/ci-cache
+          key: two-machine-${{ matrix.server }}-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-${{ github.sha }}
+          restore-keys: |
+            two-machine-${{ matrix.server }}-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
+            two-machine-${{ matrix.server }}-
+
+      - name: Make the build volumes
+        run: |
+          mkdir -p /home/runner/ci-cache/target /home/runner/ci-cache/registry
+          docker volume create --driver local --opt type=none --opt o=bind --opt device=/home/runner/ci-cache/target "$SLICEFS_TARGET_VOL" >/dev/null
+          docker volume create --driver local --opt type=none --opt o=bind --opt device=/home/runner/ci-cache/registry "$SLICEFS_CARGO_VOL" >/dev/null
+
+      - name: Fetch Boost and check its SHA-256
+        run: |
+          out=$(scripts/docker-linux-test/boost-docker.sh fetch 1_85_0)
+          echo "$out"
+          echo "$out" | grep -qx "boost_tar_sha256=$BOOST_TAR_SHA256"
+
+      - name: Two machines on ${{ matrix.server }}
+        run: TREE=boost scripts/docker-linux-test/two-machine.sh ${{ matrix.server }}
+
+      - name: Keep the result line
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: two-machine-${{ matrix.server }}
+          path: target/two-machine/*.result
+          if-no-files-found: ignore

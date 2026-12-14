@@ -116,6 +116,7 @@ fn held_hook() -> (RebaseHook, Receiver<()>, Sender<()>, Arc<AtomicBool>) {
 /// Let the parked step go on, but not before it has been parked `HELD`.
 fn go_after_held(parked_at: Instant, go: &Sender<()>) {
     if let Some(rest) = HELD.checked_sub(parked_at.elapsed()) {
+        // real time: fixed wait (real-latency): the lock-stats rows measure real wait time
         std::thread::sleep(rest);
     }
     go.send(()).ok();

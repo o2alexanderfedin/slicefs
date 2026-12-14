@@ -39,19 +39,17 @@ race_closed_size_tests
 rename_ancestor_tests
 "
 # Candidates (crate:filter), kept or removed by the rule of plan 21.2-07 Task 3.
-DEFAULT_LIB="
-chunk-store:race_tests::
-chunk-store:lock_tail_tests::
-metadata:wal::per_op::
-"
+# (None now: the threads of the write log are tested on the journal of a branch
+# in `branch_wal_tests` of crate metadata, which `METADATA_TESTS` runs below;
+# the lib tests of `wal::` have no thread.)
+DEFAULT_LIB=""
+# Test targets of crate metadata that run under TSan (plan 41-29): the write
+# log on the journal of a branch, with its threads (append, cut and sync at once).
+METADATA_TESTS="${TSAN_METADATA_TESTS-branch_wal_tests}"
 # Lib tests that the TSAN_LIB runs skip (libtest --skip, a substring), each
 # with its reason on the line above it.
-DEFAULT_LIB_SKIP="
-# a real-time limit of 5 s per step: the 26 MiB of puts take longer in a debug
-# TSan build (it times out at 9.9 s on the Mac); it passes under TSan in release
-# in 0.53 s with no report (plan 21.2-07).
-lock_tail_tests::put_and_read_pass_a_held_keep_cap_wait
-"
+# (None now: the one skip, a test of the old chunk store, went with that store.)
+DEFAULT_LIB_SKIP=""
 TSAN_TESTS="${TSAN_TESTS:-$DEFAULT_TESTS}"
 TSAN_LIB_SKIP="${TSAN_LIB_SKIP-$DEFAULT_LIB_SKIP}"
 skip_args=()
@@ -112,6 +110,11 @@ for t in $TSAN_TESTS; do build_args+=(--test "$t"); done
 if [ ${#build_args[@]} -gt 0 ]; then
   timeout 2400 "${TSAN[@]}" -p slicefs-cli "${build_args[@]}" --no-run </dev/null || rc=$?
 fi
+meta_args=()
+for t in $METADATA_TESTS; do meta_args+=(--test "$t"); done
+if [ "$rc" -eq 0 ] && [ ${#meta_args[@]} -gt 0 ]; then
+  timeout 2400 "${TSAN[@]}" -p metadata "${meta_args[@]}" --no-run </dev/null || rc=$?
+fi
 for c in $(for e in $TSAN_LIB; do echo "${e%%:*}"; done | sort -u); do
   [ "$rc" -eq 0 ] && { timeout 2400 "${TSAN[@]}" -p "$c" --lib --no-run </dev/null || rc=$?; }
 done
@@ -123,6 +126,9 @@ echo "TSAN build secs=$(( $(date +%s) - t0 )) exit=$rc"
 
 for t in $TSAN_TESTS; do
   run_entry "$t" -p slicefs-cli --test "$t"
+done
+for t in $METADATA_TESTS; do
+  run_entry "metadata:$t" -p metadata --test "$t"
 done
 for e in $TSAN_LIB; do
   crate="${e%%:*}"; filter="${e#*:}"

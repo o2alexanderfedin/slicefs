@@ -1,22 +1,112 @@
 //! A reader of one commit. It stays at this commit, also when the branch
 //! moves. It never lists the store: the commit names its packs, and a pack that
 //! the collector deleted has a record that says where its objects are.
+//!
+//! A commit with a snapshot object (D-09) is read from that object: a node
+//! from its node pages, any other object from its pack at the place that the
+//! location table gives. The reader reads no pack table, but those of the
+//! packs that a moved/ record names when a pack of the table is gone.
 
 use crate::error::{Error, Result, corrupt};
 use crate::index::Index;
 use crate::pack::{Loc, check};
+use crate::pack_list::commit_pack_vec;
 use crate::record::{Commit, Lease};
+use crate::snap_file::{SnapFile, SnapRead};
+use crate::snapshot::{ROLE_SNAP, SnapshotReader};
 use crate::store::Store;
-use chunk_store::ObjectId;
+use object_core::ObjectId;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
-use storage::{ErrorKind, PackName, Space, TempScratch, Version, WriterId, swap_sure};
+use storage::{ErrorKind, Listed, PackKey, PackName, SnapName, Space, TempScratch, Version, WriterId, swap_sure};
 
 struct Known {
     index: Index,
     packs: Vec<PackName>,
-    /// The packs that were looked at.
-    seen: HashSet<PackName>,
+    /// With a snapshot object: the packs of its table that are gone. Their
+    /// objects are found in `index`, which has the tables of the packs that
+    /// their moved/ records name.
+    gone: HashSet<PackName>,
+}
+
+/// The snapshot object of a commit.
+struct Snap {
+    store: Store,
+    name: SnapName,
+    /// Opened at the first lookup, so a reader that reads only its commit
+    /// reads nothing of the object. The lock covers only the take of the
+    /// `Arc`: a lookup reads with no lock held (#524).
+    file: Mutex<Option<Arc<SnapFile>>>,
+    /// Held only while the object opens, so that many first lookups make one
+    /// open (one GET), not one each. A lookup of an open object never takes it.
+    opening: Mutex<()>,
+}
+
+/// A store error of a snapshot object: Corrupt (or an object that is gone)
+/// is the damage of a commit, as a pack read gives it.
+fn damage(e: Error) -> Error {
+    match e {
+        Error::Store(s) if matches!(s.kind, ErrorKind::Corrupt | ErrorKind::NotFound) => corrupt(s),
+        e => e,
+    }
+}
+
+impl Snap {
+    fn new(store: &Store, name: SnapName) -> Snap {
+        Snap { store: store.clone(), name, file: Mutex::new(None), opening: Mutex::new(()) }
+    }
+
+    /// The open object; opens it when it is not open, or when it is still
+    /// `bad` (the one that gave Corrupt).
+    fn open(&self, bad: Option<&Arc<SnapFile>>) -> Result<Arc<SnapFile>> {
+        let now = || lock(&self.file).clone().filter(|f| bad.is_none_or(|b| !Arc::ptr_eq(f, b)));
+        if let Some(f) = now() {
+            return Ok(f);
+        }
+        let _one = lock(&self.opening);
+        // Another thread can have opened it while this one waited.
+        if let Some(f) = now() {
+            return Ok(f);
+        }
+        let f = Arc::new(SnapFile::open(&self.store, self.name).map_err(damage)?);
+        // A pack-list object in the place of a snapshot object is damage.
+        if f.reader.role() != ROLE_SNAP {
+            return Err(corrupt(format_args!("the object {} is not a snapshot object", self.name)));
+        }
+        *lock(&self.file) = Some(Arc::clone(&f));
+        Ok(f)
+    }
+
+    /// Calls `f` with the open object; opens it at the first call. One wrong
+    /// read is no damage, as for a pack: after Corrupt the object is opened
+    /// again (a new copy, with no kept pages) and `f` is called one more time.
+    fn with<T>(&self, f: impl Fn(&SnapshotReader<SnapRead>) -> Result<T>) -> Result<T> {
+        let file = self.open(None)?;
+        match f(&file.reader).map_err(damage) {
+            Err(Error::Corrupt(_)) => {
+                let file = self.open(Some(&file))?;
+                f(&file.reader).map_err(damage)
+            }
+            r => r,
+        }
+    }
+
+    /// The kind and the bytes of a node, checked against its id.
+    fn node(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
+        Ok(self.with(|o| o.node(id))?.map(|(_, b)| b))
+    }
+
+    /// The pack and the place of an object in the table. The pack comes from
+    /// the dictionary page of its index: no list of all packs is in RAM.
+    fn place(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
+        self.with(|o| {
+            let Some(loc) = o.place(id)? else {
+                return Ok(None);
+            };
+            let (key, len) = o.pack(loc.pack as u32)?;
+            Ok(Some((PackName { key: PackKey(key.0), len }, loc)))
+        })
+    }
 }
 
 /// The lease of a reader, which keeps the commit.
@@ -24,6 +114,8 @@ struct Hold {
     lease: Lease,
     version: Version,
     lost: bool,
+    /// The flock of the lock file that proves this hold (`Store::lease_home`).
+    own: Option<crate::liveness::LeaseLock>,
 }
 
 /// A reader of one commit.
@@ -32,6 +124,10 @@ pub struct Reader {
     commit: Commit,
     known: Mutex<Known>,
     hold: Option<Mutex<Hold>>,
+    /// Reads every pack, not one commit: an object that is not there is Missing.
+    every: bool,
+    /// The snapshot object of the commit, when it has one.
+    snap: Option<Snap>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -55,16 +151,47 @@ impl Reader {
         Self::open(store, hold, &|| store.branch(branch))
     }
 
+    /// A reader of every pack, with no hold. Only for a store where no
+    /// collector runs: a collector can delete a pack under it. A read of an
+    /// object that is in no pack is Missing.
+    pub fn open_all(store: &Store) -> Result<Reader> {
+        let mut packs = Vec::new();
+        store.packs.each(&mut |l: Listed| {
+            // What is not durable for sure gives no read, see `SharedDir`.
+            if l.sure {
+                packs.push(l.name);
+            }
+            Ok(())
+        })?;
+        let commit = Commit {
+            mark: 0,
+            number: 0,
+            root: ObjectId([0; object_core::ID_LEN]),
+            kind: 0,
+            note: Vec::new(),
+            cover: None,
+            snap: None,
+            list: None,
+        };
+        let mut r = Self::at_with(store, commit, None, Some(packs))?;
+        r.every = true;
+        Ok(r)
+    }
+
     fn open(store: &Store, hold: bool, find: &dyn Fn() -> Result<Commit>) -> Result<Reader> {
         let commit = find()?;
         if !hold {
             return Self::at(store, commit, None);
         }
         let id = WriterId(store.random()?);
+        // The flock is taken before the record is there: a collector of this
+        // machine that can take it later knows that this process is dead.
+        let (own, alive) = store.lease_proof(id).unzip();
         let mut lease = Lease {
             id,
             reader: true,
             holds: vec![commit],
+            alive,
             ..Lease::default()
         };
         let key = id.to_string();
@@ -88,7 +215,11 @@ impl Reader {
                 Ok(v) => version = v,
                 Err(e) => {
                     // The lease ends by itself when this fails too.
-                    let _ = values.remove(Space::Lease, &key);
+                    if values.remove(Space::Lease, &key).is_ok()
+                        && let Some(own) = own
+                    {
+                        own.remove();
+                    }
                     return Err(e);
                 }
             }
@@ -98,23 +229,42 @@ impl Reader {
             lease,
             version,
             lost: false,
+            own,
         };
         Self::at(store, commit, Some(Mutex::new(hold)))
     }
 
     fn at(store: &Store, commit: Commit, hold: Option<Mutex<Hold>>) -> Result<Reader> {
+        Self::at_with(store, commit, hold, None)
+    }
+
+    /// A reader of `commit`. A plain commit reads the tables of its packs:
+    /// those of `packs` when given, else those of its pack list (D-10).
+    fn at_with(store: &Store, commit: Commit, hold: Option<Mutex<Hold>>, packs: Option<Vec<PackName>>) -> Result<Reader> {
         let scratch = Arc::new(TempScratch::new(&store.scratch));
+        let snap = commit.snap.map(|name| Snap::new(store, name));
         let r = Reader {
             store: store.clone(),
             known: Mutex::new(Known {
-                index: Index::new(scratch, store.t.index_in_ram),
+                index: Index::new(scratch, store.t.index_in_ram, store.t.index_cache),
                 packs: Vec::new(),
-                seen: HashSet::new(),
+                gone: HashSet::new(),
             }),
             commit,
             hold,
+            every: false,
+            snap,
         };
-        r.load(&mut lock(&r.known), r.commit.packs.clone())?;
+        // A reader of a snapshot object reads no pack table.
+        if r.snap.is_none() {
+            let packs = match packs {
+                Some(p) => p,
+                // The pack slots are O(packs) already (the index of a plain
+                // reader); the list is read one page at a time.
+                None => commit_pack_vec(store, &r.commit)?,
+            };
+            r.load(&mut lock(&r.known), packs)?;
+        }
         Ok(r)
     }
 
@@ -123,19 +273,24 @@ impl Reader {
         &self.commit
     }
 
-    /// Reads the tables of packs, and of those that they moved to.
+    /// Reads the tables of packs, and of those that they moved to. One call
+    /// reads a pack once. Each call reads all packs again: the newer place of
+    /// an object counts, and another thread (or the records of another gone
+    /// pack) can have followed the same records before (#542). True: a table
+    /// was read.
     fn load(&self, known: &mut Known, mut names: Vec<PackName>) -> Result<bool> {
         let mut any = false;
+        let mut seen = HashSet::new();
         while !names.is_empty() {
-            names.retain(|n| known.seen.insert(*n));
+            names.retain(|n| seen.insert(*n));
             let mut gone = Vec::new();
             self.store.tables(&names, &mut |name, table| {
                 match table {
-                    Some(entries) => {
+                    Some(t) => {
                         any = true;
                         let pack = known.packs.len() as u64;
                         known.packs.push(name);
-                        for (id, l) in entries {
+                        for (id, l) in t.entries {
                             known.index.add(id, Loc { pack, ..l })?;
                         }
                     }
@@ -159,12 +314,60 @@ impl Reader {
     /// Reads objects, in the order of the ids. The caller bounds the bytes.
     /// An object that is not there is Corrupt: the commit needs it.
     pub fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
-        match self.read_many(ids) {
+        match self.read(ids) {
             // With no lease the collector could delete the commit: that is no
             // damage.
             Err(Error::Corrupt(_)) if !self.hold_alive()? => Err(Error::LeaseLost),
             r => r,
         }
+    }
+
+    /// Reads objects: a node of a snapshot object from the object, the rest
+    /// from the packs.
+    fn read(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
+        let Some(snap) = &self.snap else {
+            return read_located(&self.store, self, ids);
+        };
+        let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(ids.len());
+        let mut rest = Vec::new();
+        for id in ids {
+            let node = snap.node(id)?;
+            if node.is_none() {
+                rest.push(*id);
+            }
+            out.push(node);
+        }
+        if !rest.is_empty() {
+            let mut got = read_located(&self.store, self, &rest)?.into_iter();
+            for o in out.iter_mut().filter(|o| o.is_none()) {
+                *o = got.next();
+            }
+        }
+        Ok(out.into_iter().flatten().collect())
+    }
+
+    /// The bytes of the object before compression, as the table of its pack
+    /// says, or `None` when no pack of the commit has it. No read of the data,
+    /// so a caller can bound the bytes of a batch before it reads, and can tell
+    /// an object that no pack has from one whose bytes are bad.
+    pub fn len_of(&self, id: &ObjectId) -> Result<Option<u32>> {
+        if let Some(snap) = &self.snap {
+            return Ok(snap.place(id)?.map(|(_, l)| l.raw));
+        }
+        Ok(lock(&self.known).index.find(id)?.map(|l| l.raw))
+    }
+
+    /// The reader has a hold, and its lease is still there. False with no hold.
+    pub(crate) fn holds(&self) -> Result<bool> {
+        Ok(self.hold.is_some() && self.hold_alive()?)
+    }
+
+    /// The object is in one of the packs of the commit. No read of the data.
+    pub(crate) fn has(&self, id: &ObjectId) -> Result<bool> {
+        if let Some(snap) = &self.snap {
+            return Ok(snap.place(id)?.is_some());
+        }
+        Ok(lock(&self.known).index.find(id)?.is_some())
     }
 
     /// The lease of the hold is still there. True with no hold: then nobody
@@ -186,110 +389,18 @@ impl Reader {
         Ok(alive)
     }
 
-    fn read_many(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
-        let mut out: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
-        let mut todo: Vec<usize> = (0..ids.len()).collect();
-        for _ in 0..LOOKS {
-            // The places by pack.
-            let mut places: BTreeMap<PackName, Vec<(Loc, usize)>> = BTreeMap::new();
-            {
-                let known = lock(&self.known);
-                for i in &todo {
-                    let Some(l) = known.index.find(&ids[*i])? else {
-                        return Err(self.lost(&ids[*i]));
-                    };
-                    let pack = known.packs[l.pack as usize];
-                    places.entry(pack).or_default().push((l, *i));
-                }
-            }
-            let mut gone: Vec<(PackName, Vec<usize>)> = Vec::new();
-            for (pack, mut at) in places {
-                at.sort_by_key(|(l, _)| l.off);
-                if !self.read_pack(pack, &at, ids, &mut out)? {
-                    gone.push((pack, at.into_iter().map(|(_, i)| i).collect()));
-                }
-            }
-            let Some((first, _)) = gone.first() else {
-                return Ok(out.into_iter().flatten().collect());
-            };
-            let first = *first;
-            // The collector copied what is live, and deleted these.
-            let names: Vec<PackName> = gone.iter().map(|(p, _)| *p).collect();
-            let moved = self.moved(&names)?;
-            let mut known = lock(&self.known);
-            // The newer place of an object counts, so a pack that is known
-            // already is read again.
-            for m in &moved {
-                known.seen.remove(m);
-            }
-            if !self.load(&mut known, moved)? {
-                return Err(corrupt(format_args!("pack {first} is gone")));
-            }
-            todo = gone.into_iter().flat_map(|(_, i)| i).collect();
-        }
-        Err(corrupt("packs go away again and again"))
-    }
-
     fn lost(&self, id: &ObjectId) -> Error {
-        corrupt(format_args!("object {} is in no pack", id.to_hex()))
+        match self.every {
+            // No commit needs the object: it is just not there.
+            true => Error::Missing(*id),
+            false => corrupt(format_args!("object {} is in no pack", id.to_hex())),
+        }
     }
 
     /// Reads one object.
     pub fn get(&self, id: &ObjectId) -> Result<Vec<u8>> {
         let mut got = self.get_many(std::slice::from_ref(id))?;
         got.pop().ok_or_else(|| self.lost(id))
-    }
-
-    /// Reads objects of one pack. False: the pack is gone.
-    fn read_pack(
-        &self,
-        pack: PackName,
-        at: &[(Loc, usize)],
-        ids: &[ObjectId],
-        out: &mut [Option<Vec<u8>>],
-    ) -> Result<bool> {
-        let t = &self.store.t;
-        let mut from = 0;
-        while from < at.len() {
-            let first = u64::from(at[from].0.off);
-            let mut end = at[from].0.end();
-            let mut to = from + 1;
-            // Near objects are one read.
-            while to < at.len()
-                && u64::from(at[to].0.off) <= end + t.read_gap
-                && at[to].0.end().max(end) - first <= t.read_bytes
-            {
-                end = end.max(at[to].0.end());
-                to += 1;
-            }
-            // One wrong read is no damage.
-            let mut left: Vec<&(Loc, usize)> = at[from..to].iter().collect();
-            for _ in 0..3 {
-                let mut buf = vec![0; (end - first) as usize];
-                let read = || self.store.packs.read(pack, first, &mut buf);
-                let n = match self.store.again(read) {
-                    Err(e) if e.kind == ErrorKind::NotFound => return Ok(false),
-                    r => r?,
-                };
-                left.retain(|(l, i)| {
-                    let start = (u64::from(l.off) - first) as usize;
-                    let stored = buf[..n].get(start..start + l.stored as usize);
-                    let data = stored.and_then(|s| check(&ids[*i], l, s));
-                    let bad = data.is_none();
-                    out[*i] = data;
-                    bad
-                });
-                if left.is_empty() {
-                    break;
-                }
-            }
-            if let Some((_, i)) = left.first() {
-                let id = ids[*i].to_hex();
-                return Err(corrupt(format_args!("object {id} in pack {pack}")));
-            }
-            from = to;
-        }
-        Ok(true)
     }
 
     /// Renews the hold.
@@ -340,13 +451,161 @@ impl Reader {
 
     /// Ends the hold.
     pub fn close(self) -> Result<()> {
+        self.release()
+    }
+
+    /// Ends the hold, and keeps the reader for reads (the commit stays
+    /// readable until the collector frees it). A second call does nothing
+    /// more. A front that shares the reader uses this, as it cannot give the
+    /// reader away.
+    pub fn release(&self) -> Result<()> {
         if let Some(hold) = &self.hold {
             let key = lock(hold).lease.id.to_string();
             self.store
                 .again(|| self.store.values.remove(Space::Lease, &key))?;
+            // The record is gone: the lock file goes too.
+            if let Some(own) = lock(hold).own.take() {
+                own.remove();
+            }
         }
         Ok(())
     }
+}
+
+impl Places for Reader {
+    fn place(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
+        if let Some(snap) = &self.snap {
+            let Some((pack, loc)) = snap.place(id)? else {
+                return Ok(None);
+            };
+            let known = lock(&self.known);
+            if !known.gone.contains(&pack) {
+                return Ok(Some((pack, loc)));
+            }
+            // The pack is gone: its moved/ record named the packs of `index`.
+            let found = known.index.find(id)?;
+            return Ok(found.map(|l| (known.packs[l.pack as usize], l)));
+        }
+        let known = lock(&self.known);
+        let found = known.index.find(id)?;
+        Ok(found.map(|l| (known.packs[l.pack as usize], l)))
+    }
+
+    fn relocate(&self, gone: &[PackName]) -> Result<bool> {
+        let moved = self.moved(gone)?;
+        let mut known = lock(&self.known);
+        known.gone.extend(gone.iter().copied());
+        self.load(&mut known, moved)
+    }
+
+    fn lost(&self, id: &ObjectId) -> Error {
+        Reader::lost(self, id)
+    }
+}
+
+/// Where the objects of a reader or of a writer are. A call of it does no read
+/// of the backend that a writer would hold a lock for.
+pub(crate) trait Places {
+    /// The pack and the place of an object, or `None`.
+    fn place(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>>;
+    /// The packs are gone: looks for their new places. False: no pack that
+    /// they moved to is there.
+    fn relocate(&self, gone: &[PackName]) -> Result<bool>;
+    /// The error for an object that is in no pack.
+    fn lost(&self, id: &ObjectId) -> Error;
+}
+
+/// Reads objects, in the order of the ids. The caller bounds the bytes. Near
+/// objects are one read, a pack that moved is followed, and each object is
+/// checked against its id. No lock is held here: `from` takes its own lock for
+/// the time of a look-up only.
+pub(crate) fn read_located(
+    store: &Store,
+    from: &dyn Places,
+    ids: &[ObjectId],
+) -> Result<Vec<Vec<u8>>> {
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
+    let mut todo: Vec<usize> = (0..ids.len()).collect();
+    for _ in 0..LOOKS {
+        // The places by pack.
+        let mut places: BTreeMap<PackName, Vec<(Loc, usize)>> = BTreeMap::new();
+        for i in &todo {
+            let Some((pack, l)) = from.place(&ids[*i])? else {
+                return Err(from.lost(&ids[*i]));
+            };
+            places.entry(pack).or_default().push((l, *i));
+        }
+        let mut gone: Vec<(PackName, Vec<usize>)> = Vec::new();
+        for (pack, mut at) in places {
+            at.sort_by_key(|(l, _)| l.off);
+            if !read_pack(store, pack, &at, ids, &mut out)? {
+                gone.push((pack, at.into_iter().map(|(_, i)| i).collect()));
+            }
+        }
+        let Some((first, _)) = gone.first() else {
+            return Ok(out.into_iter().flatten().collect());
+        };
+        let first = *first;
+        // The collector copied what is live, and deleted these.
+        let names: Vec<PackName> = gone.iter().map(|(p, _)| *p).collect();
+        if !from.relocate(&names)? {
+            return Err(corrupt(format_args!("pack {first} is gone")));
+        }
+        todo = gone.into_iter().flat_map(|(_, i)| i).collect();
+    }
+    Err(corrupt("packs go away again and again"))
+}
+
+/// Reads objects of one pack. False: the pack is gone.
+fn read_pack(
+    store: &Store,
+    pack: PackName,
+    at: &[(Loc, usize)],
+    ids: &[ObjectId],
+    out: &mut [Option<Vec<u8>>],
+) -> Result<bool> {
+    let t = &store.t;
+    let mut from = 0;
+    while from < at.len() {
+        let first = u64::from(at[from].0.off);
+        let mut end = at[from].0.end();
+        let mut to = from + 1;
+        // Near objects are one read.
+        while to < at.len()
+            && u64::from(at[to].0.off) <= end + t.read_gap
+            && at[to].0.end().max(end) - first <= t.read_bytes
+        {
+            end = end.max(at[to].0.end());
+            to += 1;
+        }
+        // One wrong read is no damage.
+        let mut left: Vec<&(Loc, usize)> = at[from..to].iter().collect();
+        for _ in 0..3 {
+            let mut buf = vec![0; (end - first) as usize];
+            let read = || store.packs.read(pack, first, &mut buf);
+            let n = match store.again(read) {
+                Err(e) if e.kind == ErrorKind::NotFound => return Ok(false),
+                r => r?,
+            };
+            left.retain(|(l, i)| {
+                let start = (u64::from(l.off) - first) as usize;
+                let stored = buf[..n].get(start..start + l.stored as usize);
+                let data = stored.and_then(|s| check(store.hasher, &ids[*i], l, s));
+                let bad = data.is_none();
+                out[*i] = data;
+                bad
+            });
+            if left.is_empty() {
+                break;
+            }
+        }
+        if let Some((_, i)) = left.first() {
+            let id = ids[*i].to_hex();
+            return Err(corrupt(format_args!("object {id} in pack {pack}")));
+        }
+        from = to;
+    }
+    Ok(true)
 }
 
 /// Takes the id, the kind and the bytes of an object.
@@ -366,4 +625,59 @@ pub fn walk(r: &Reader, refs: &dyn crate::Refs, f: &mut OnObject<'_>) -> Result<
         todo.extend(refs.refs(kind, &data)?);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conformance::{TestRefs, move_pack, node};
+    use crate::pack::{Origin, read_table};
+    use crate::record::moved_to_bytes;
+    use crate::{Clock, ManualClock, Writer};
+    use storage::PACK_KEY;
+    use storage::mem_shared::MemShared;
+
+    /// Sets the moved/ record of `pack`.
+    fn set_moved(s: &Store, pack: PackName, to: &[PackName]) {
+        let key = pack.key.to_string();
+        let old = s.get(Space::Moved, &key).unwrap().map(|(_, v)| v);
+        swap_sure(&*s.values, Space::Moved, &key, old.as_ref(), &moved_to_bytes(to)).unwrap();
+    }
+
+    /// #542: the moved/ records of two packs of a snapshot commit go through
+    /// one gone pack, as when the collector moves both into one pack and later
+    /// moves that pack again. The read of the first pack follows the records.
+    /// The read of the second pack follows them again, and finds its object
+    /// in a pack that the reader read already.
+    #[test]
+    fn a_second_pack_that_moved_through_a_followed_pack_is_found() {
+        let m = Arc::new(MemShared::new());
+        let mut s = Store::new(m.clone(), m.clone(), std::env::temp_dir());
+        let clock: Arc<dyn Clock> = ManualClock::new();
+        s.clock = clock;
+        let w = Writer::open(&s).unwrap();
+        let x = w.put(&[1; 3000]).unwrap();
+        w.flush().unwrap();
+        let y = w.put(&[2; 3000]).unwrap();
+        w.flush().unwrap();
+        let root = w.put_node(&node(&[x, y]), &[(x, 0), (y, 0)]).unwrap();
+        let tag = w.publish_with_snapshot("t", root, 1, b"", &TestRefs).unwrap();
+        w.close().unwrap();
+        let tag_packs = crate::pack_list::commit_pack_vec(&s, &tag).unwrap();
+        let pack_of = |id: &ObjectId| *tag_packs.iter().find(|p| read_table(&*m, **p).unwrap().entries.iter().any(|(i, _)| i == id)).unwrap();
+        let (px, py) = (pack_of(&x), pack_of(&y));
+        assert_ne!(px, py, "x and y are in two packs");
+
+        let origin = |num| Origin { writer: WriterId(0x5eed), num };
+        let (cx, cy) = (move_pack(&s, px, origin(1)).unwrap(), move_pack(&s, py, origin(2)).unwrap());
+        // A pack that is not there.
+        let q = PackName { key: PackKey([7; PACK_KEY]), len: 100 };
+        set_moved(&s, px, &[q]);
+        set_moved(&s, py, &[q]);
+        set_moved(&s, q, &[cx, cy]);
+
+        let r = Reader::open_tag(&s, "t", false).unwrap();
+        assert_eq!(r.get(&x).unwrap(), [1; 3000]);
+        assert_eq!(r.get(&y).unwrap(), [2; 3000]);
+    }
 }

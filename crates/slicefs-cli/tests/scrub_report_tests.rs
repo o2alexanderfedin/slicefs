@@ -4,15 +4,12 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use chunk_store::{ObjectHasher, ObjectId};
-use metadata::registry::{RefEntry, RefId, RefKind};
-use metadata::store_io::get_value;
+use metadata::names::{RefId, RefKind};
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::content;
 use slicefs_cli::filesystem::SliceFsFilesystem;
@@ -38,34 +35,23 @@ fn scrub(store: &Path, json: bool) -> Output {
 /// The error of a read of `id` (the store keeps the damaged object in its
 /// index, so the read gets to the record and refuses its bytes).
 fn corrupt_cause(store: &Path, id: &ObjectId) -> String {
-    let cs = content::open_read_only(store).unwrap();
-    assert!(cs.contains(id), "the open keeps the damaged object in its index");
+    let app = common::app(None);
+    let cs = slicefs_cli::open::open_read_only(&app, store).unwrap();
     match cs.read(id) {
         Err(e @ chunk_store::Error::Corrupt(_)) => e.to_string(),
         other => panic!("a read of the damaged object gives {other:?}, not Corrupt"),
     }
 }
 
-/// Flip one byte of the record of the largest chunk of `bytes`, in the
-/// largest pack file (the seed sealed it with an `.idx`, so an open takes
-/// its entries from the `.idx` and does not cut or drop the record).
-/// Returns the ID of the chunk.
+/// Flip one byte of the record of the largest chunk of `bytes`, in the pack
+/// file that has it. Returns the ID of the chunk.
 fn damage_largest_chunk(store: &Path, bytes: &[u8]) -> ObjectId {
     let r = chunk_store::chunk_ranges(bytes).into_iter().max_by_key(|r| r.len()).unwrap();
     assert!(r.len() >= 4096, "{r:?}");
     let id = chunk_store::Blake3_256.id(&bytes[r]);
-    let pack = std::fs::read_dir(store.join("packs"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "pack"))
-        .max_by_key(|p| std::fs::metadata(p).unwrap().len())
-        .unwrap();
-    let mut p = std::fs::read(&pack).unwrap();
-    let at = p.windows(id.0.len()).position(|w| w == id.0).expect("the record of the chunk");
-    p[at + 100] ^= 0x5a;
-    std::fs::write(&pack, &p).unwrap();
+    common::damage_object(store, &id);
     let cause = corrupt_cause(store, &id);
-    assert!(cause.starts_with("damaged data: object"), "{cause}");
+    assert!(cause.starts_with("damaged data:"), "{cause}");
     id
 }
 
@@ -73,6 +59,7 @@ fn damage_largest_chunk(store: &Path, bytes: &[u8]) -> ObjectId {
 /// chunk. One damaged chunk names both files, and scrub exits 1.
 #[test]
 fn shared_chunk_damage_lists_both_files_and_exits_1() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
@@ -80,7 +67,7 @@ fn shared_chunk_damage_lists_both_files_and_exits_1() {
     std::fs::write(src.join("a.bin"), &bytes).unwrap();
     std::fs::write(src.join("b.bin"), &bytes).unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&app, &store, &src, None).unwrap();
 
     let out = scrub(&store, false);
     let text = String::from_utf8_lossy(&out.stdout);
@@ -156,26 +143,16 @@ fn json_error_line_is_escaped() {
     assert!(msg.contains("a\"b\\c"), "{msg}");
 }
 
-/// Output, [Exit codes]: a legacy store (a `dictionary.bin`) exits 2.
-#[test]
-fn legacy_store_exits_2() {
-    let dir = TempDir::new().unwrap();
-    std::fs::write(dir.path().join("dictionary.bin"), b"").unwrap();
-    let out = scrub(dir.path(), false);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(2), "{err}");
-    assert!(err.contains("legacy"), "{err}");
-}
-
 /// Tests, [Shared chunk]: a clean store exits 0, and the JSON says clean.
 #[test]
 fn clean_store_json_exits_0() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.bin"), data(41, 64 << 10)).unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&app, &store, &src, None).unwrap();
     let out = scrub(&store, true);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
@@ -216,18 +193,10 @@ fn scrub_help_has_the_exit_status_block() {
 /// Open the store as a mount does (attached to its default branch), with a
 /// write log per operation.
 fn open_fs(store: &Path) -> SliceFsFilesystem {
-    let next = std::fs::read_dir(store.join("segments"))
-        .unwrap()
-        .filter_map(|e| {
-            let n = e.ok()?.file_name().to_string_lossy().to_string();
-            n.strip_prefix("segment-")?.strip_suffix(".seg")?.parse::<u64>().ok()
-        })
-        .max()
-        .unwrap_or(0)
-        + 1;
-    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
-    let mut meta = common::load_attached(store, io.clone());
-    meta.set_wal(create_wal(WalConfig::PerOp, store, next).unwrap());
+    let (io, log) = common::branch_io(store);
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = common::load_attached_with(store, io.clone(), &log);
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
     SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()))
 }
 
@@ -245,86 +214,28 @@ fn write_file(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
 
 /// A store whose seed holds `big.bin` (the bytes `big`).
 fn seeded_with_big(big: &[u8]) -> (TempDir, std::path::PathBuf) {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("big.bin"), big).unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&app, &store, &src, None).unwrap();
     (dir, store)
-}
-
-/// CMT-03: a parent commit that GC removed is pruned, not damage. Scrub
-/// never reads parents, so it finds nothing and exits 0.
-#[test]
-fn a_pruned_parent_gives_no_scrub_finding() {
-    let (_dir, store) = seeded_with_big(&data(51, 128 << 10));
-    let fs = open_fs(&store);
-    write_file(&fs, "one.txt", b"first change");
-    let parent = fs.meta().commit_head().unwrap();
-    write_file(&fs, "two.txt", b"second change");
-    let head = fs.meta().commit_head().unwrap();
-    assert_ne!(head, parent);
-    fs.gc_online(&AtomicBool::new(false)).unwrap().expect("not stopped");
-    assert!(get_value(fs.content(), &parent).is_err(), "the parent commit is gone after the GC");
-    assert!(get_value(fs.content(), &head).is_ok(), "the head commit stays");
-    close_fs(fs);
-
-    let out = scrub(&store, true);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(0), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
-    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
-    assert_eq!(v["bad_objects"], 0, "{stdout}");
-    assert_eq!(v["damaged"], serde_json::json!([]), "{stdout}");
-}
-
-/// Phase 36 review WR-03: a parent that a ref names is kept whole by every
-/// GC, so if it is gone, that is damage. `root log` of main must fail on it,
-/// not end the chain with `(pruned)`; scrub reports it too. The damage here:
-/// a GC whose roots leave out the tag on the parent (a GC bug).
-#[test]
-fn root_log_fails_on_a_parent_that_a_ref_names_and_that_is_gone() {
-    let (_dir, store) = seeded_with_big(&data(54, 64 << 10));
-    let fs = open_fs(&store);
-    write_file(&fs, "one.txt", b"first change");
-    let parent = fs.meta().commit_head().unwrap();
-    put_ref_on_head(&fs, RefKind::Tag, 9, Some("t"));
-    write_file(&fs, "two.txt", b"second change");
-    let head = fs.meta().commit_head().unwrap();
-    assert_ne!(head, parent);
-    close_fs(fs);
-    let log = |store: &Path| slicefs(&["root".as_ref(), "log".as_ref(), store.as_os_str(), "main".as_ref()]);
-    let out = log(&store);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-
-    // The damage: a GC with the head only as its roots frees the parent.
-    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
-    let root = state.head.as_ref().unwrap().root;
-    let cs = content::open(&store).unwrap();
-    let roots = metadata::gc::GcRoots { meta_roots: vec![root], file_roots: vec![head] };
-    slicefs_cli::gc::gc_on_open_store(&cs, &roots, true).unwrap();
-    assert!(get_value(&cs, &parent).is_err(), "the GC freed the parent");
-    cs.close().unwrap();
-    drop(cs);
-
-    let out = log(&store);
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
-    assert!(!stdout.contains("(pruned)"), "{stdout}");
-    assert_eq!(stdout.lines().count(), 1, "the head commit is printed: {stdout}");
-    assert!(stderr.contains(&parent.to_hex()), "{stderr}");
-    assert_eq!(scrub(&store, true).status.code(), Some(1), "scrub reports the lost target of the tag");
 }
 
 /// A ref of `kind` on the head commit of `fs`, with the name `name`.
 /// Returns its ID.
-fn put_ref_on_head(fs: &SliceFsFilesystem, kind: RefKind, seed: u8, name: Option<&str>) -> RefId {
-    let id = RefId::new_v7(1_700_000_000_000, [seed; 10]);
-    let props = name.map(|n| BTreeMap::from([("name".to_owned(), n.to_owned())])).unwrap_or_default();
-    let entry = RefEntry { id, kind, target: fs.meta().head_commit().unwrap(), created_at: 1_700_000_000, parent: None, props };
-    fs.meta().put_ref(entry).unwrap();
-    id
+fn put_ref_on_head(store: &Path, fs: &SliceFsFilesystem, kind: RefKind, seed: u8, name: Option<&str>) -> RefId {
+    let app = common::app(None);
+    let refs = slicefs_cli::open::ref_map_for_write(&app, store).unwrap();
+    let host = refs.resolve(&slicefs_cli::host::default_branch().unwrap(), |_| true).unwrap();
+    assert_eq!(host.commit_key(), fs.meta().head_commit().unwrap(), "the head is committed");
+    let fresh = metadata::names::Fresh { ms: 1_700_000_000_000, rand: [seed; 10] };
+    match kind {
+        RefKind::Pin => refs.pin(host.commit_key(), &host, name, None, fresh).unwrap().id,
+        kind => refs.clone_ref(&host, kind, name, fresh).unwrap().id,
+    }
 }
 
 /// The store of `a_tag_only_chunk_is_scrubbed`: a tag `v1` on the seed
@@ -333,7 +244,7 @@ fn put_ref_on_head(fs: &SliceFsFilesystem, kind: RefKind, seed: u8, name: Option
 fn tag_only_store(big: &[u8]) -> (TempDir, std::path::PathBuf, RefId) {
     let (dir, store) = seeded_with_big(big);
     let fs = open_fs(&store);
-    let tag = put_ref_on_head(&fs, RefKind::Tag, 7, Some("v1"));
+    let tag = put_ref_on_head(&store, &fs, RefKind::Tag, 7, Some("v1"));
     fs.simulate_unlink(1, "big.bin").unwrap();
     write_file(&fs, "other.bin", &data(53, 4 << 10));
     close_fs(fs);
@@ -347,13 +258,14 @@ fn tag_only_store(big: &[u8]) -> (TempDir, std::path::PathBuf, RefId) {
 /// The shortest unique prefix of the ID of the ref `id`, as `root list`
 /// shows it.
 fn short_id(store: &Path, id: &RefId) -> String {
-    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
-    let lens = state.registry.short_prefix_lens();
-    let (_, len) = state.registry.iter().zip(lens).find(|(e, _)| e.id == *id).expect("the ref is in the registry");
+    let app = common::app(None);
+    let infos = slicefs_cli::open::ref_map(&app, store).unwrap().list_all().unwrap();
+    let lens = metadata::names::short_prefix_lens(&infos);
+    let (_, len) = infos.iter().zip(lens).find(|(e, _)| e.id == *id).expect("the ref is in the listing");
     id.hex()[..len].to_owned()
 }
 
-/// GC-01: scrub takes its roots from `gc_roots`, so a tree that only a tag
+/// GC-01: scrub walks the commit of every ref, so a tree that only a tag
 /// reaches is verified: a damaged chunk of a file that only the tag still
 /// holds is found.
 #[test]
@@ -408,8 +320,8 @@ fn refs_on_one_tree_are_walked_once() {
     let big = data(57, 256 << 10);
     let (_dir, store) = seeded_with_big(&big);
     let fs = open_fs(&store);
-    put_ref_on_head(&fs, RefKind::Branch, 8, Some("b2"));
-    put_ref_on_head(&fs, RefKind::Tag, 9, Some("t1"));
+    put_ref_on_head(&store, &fs, RefKind::Branch, 8, Some("b2"));
+    put_ref_on_head(&store, &fs, RefKind::Tag, 9, Some("t1"));
     close_fs(fs);
     damage_largest_chunk(&store, &big);
 
@@ -442,4 +354,209 @@ fn a_damaged_xattr_value_names_the_xattr() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(1), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
     assert!(text.lines().any(|l| l.trim() == "live: /x.txt (xattr user.big)"), "{text}");
+}
+
+/// OPS-02 (plan 41-22): a damaged object is reported with the ref that reaches
+/// it. The tag `t` is the only ref that holds `big.bin`: the branch `a` and the
+/// head are made after the file is gone. A clean store reports no finding and
+/// exits 0.
+#[test]
+fn scrub_names_the_ref_of_a_damaged_object() {
+    let big = data(61, 256 << 10);
+    let (_dir, store) = seeded_with_big(&big);
+    let fs = open_fs(&store);
+    let tag = put_ref_on_head(&store, &fs, RefKind::Tag, 3, Some("t"));
+    fs.simulate_unlink(1, "big.bin").unwrap();
+    write_file(&fs, "other.bin", &data(62, 4 << 10));
+    fs.meta().commit().unwrap();
+    put_ref_on_head(&store, &fs, RefKind::Branch, 4, Some("a"));
+    close_fs(fs);
+
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "clean: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(v["damaged"], serde_json::json!([]), "{stdout}");
+
+    let id = damage_largest_chunk(&store, &big);
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    let damaged = v["damaged"].as_array().expect("a damaged list");
+    assert_eq!(damaged.len(), 1, "{stdout}");
+    assert_eq!(damaged[0]["object"], id.to_hex().as_str(), "{stdout}");
+    assert_eq!(damaged[0]["error"], "damaged", "{stdout}");
+    let via = format!("ref {} (t)", short_id(&store, &tag));
+    assert_eq!(damaged[0]["via"], serde_json::json!([via]), "only the tag reaches it: {stdout}");
+
+    // The text report says it too.
+    let out = scrub(&store, false);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.lines().any(|l| l.trim() == format!("via {via}")), "{text}");
+}
+
+/// Owner order 2026-12-04: one hash for each store, chunks up to 16 MiB. A store
+/// with SHA-256 and chunks of 1/4/16 MiB scrubs clean, and a damaged chunk of
+/// it is a `damaged` find, as on the default store.
+#[test]
+fn scrub_checks_a_sha256_store_with_16mib_chunks() {
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("big.bin"), data(71, 24 << 20)).unwrap();
+    let store = dir.path().join("store");
+    let profile = content::parse_chunk_profile("1024/4096/16384").unwrap();
+    slicefs_cli::seed::run_seed_full(&app, &store, &src, Some("sha256"), Some(profile), None, &[]).unwrap();
+
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!((v["status"].as_str(), v["bad_objects"].as_u64()), (Some("clean"), Some(0)), "{stdout}");
+    assert!(v["objects_verified"].as_u64().is_some_and(|n| n >= 4), "{stdout}");
+
+    // A chunk of the file: a SHA-256 object of kind 0 that the head reaches.
+    let es = slicefs_cli::open::collector_store(&app, &store).unwrap();
+    let reader = storage_engine::Reader::open_branch(&es, &slicefs_cli::host::default_branch().unwrap(), false).unwrap();
+    let mut chunk = None;
+    storage_engine::walk(&reader, &metadata::refs::SliceRefs, &mut |id, kind, data| {
+        if kind == metadata::kinds::K_CHUNK && data.len() > (1 << 20) {
+            chunk.get_or_insert(ObjectId(id.0));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let id = chunk.expect("a chunk of 1 MiB or more");
+    assert_eq!(id.tag(), chunk_store::hasher_by_name("sha256").unwrap().tag());
+    common::damage_object(&store, &id);
+
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(v["damaged"][0]["object"], id.to_hex().as_str(), "{stdout}");
+    assert_eq!(v["damaged"][0]["error"], "damaged", "{stdout}");
+    assert_eq!(v["bad_objects"], 1, "{stdout}");
+}
+
+/// One collector round with no grace, as `slicefs gc` runs it.
+fn collect_now(store: &Path) -> storage_engine::Collected {
+    let opts = chunk_store::Options { read_only: false, ..metadata::refs::options() };
+    let es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).unwrap(), &opts).unwrap();
+    let collect = storage_engine::CollectOptions { grace: std::time::Duration::ZERO, ..storage_engine::CollectOptions::default() };
+    storage_engine::collect(&es, &metadata::refs::SliceRefs, &collect).unwrap()
+}
+
+/// What a mount and a collector do while `scrub` or `stats` runs (WR-02 of the
+/// Phase 41 review): the branch gets a new head without `big.bin`, and a
+/// collector round with no grace runs. With no hold it frees what only the
+/// old head has.
+fn commit_and_collect(store: &Path) {
+    let fs = open_fs(store);
+    assert!(matches!(slicefs_cli::handlers::handle_unlink(&fs, 1, "big.bin"), slicefs_cli::handlers::EmptyResult::Ok));
+    write_file(&fs, "small.txt", b"small");
+    close_fs(fs);
+    collect_now(store);
+}
+
+/// After the command: with its hold gone, a round frees what only the old head
+/// had. So the hold, and nothing else, kept it during the command.
+fn freed_after(store: &Path) {
+    let done = collect_now(store);
+    assert!(done.packs >= 1, "a round after the command frees the old head: {done:?}");
+}
+
+/// WR-02: every read of `scrub` goes through a hold of the commit that it
+/// reads. The head that scrub read at its start is kept while scrub runs, also
+/// when the branch moves on and a collector round runs: a healthy store is
+/// clean.
+#[test]
+fn scrub_holds_the_head_that_it_reads() {
+    let app = common::app(None);
+    let (_dir, store) = seeded_with_big(&data(7, 3 << 20));
+    let mut ran = false;
+    let report = slicefs_cli::scrub::scrub_after_head(&app, &store, false, &mut || {
+        commit_and_collect(&store);
+        ran = true;
+    })
+    .unwrap();
+    assert!(ran);
+    assert!(report.is_clean(), "{report:?}");
+    freed_after(&store);
+}
+
+/// WR-02: `stats` reads the head through a hold too.
+#[test]
+fn stats_holds_the_head_that_it_reads() {
+    let big = data(8, 3 << 20);
+    let (_dir, store) = seeded_with_big(&big);
+    let stats = slicefs_cli::stats::store_stats_after_head(&common::app(None), &store, &mut || commit_and_collect(&store)).unwrap();
+    assert_eq!(stats.logical_bytes, big.len() as u64, "the stats of the head that was read at the start");
+    freed_after(&store);
+}
+
+/// The test-only ro_compat flag line: this build does not know the flag, so
+/// the default `App` reads the store and refuses a write.
+const RO_FLAG: &str = "ro_compat test-ro-feature r-test";
+
+/// [`seeded_with_big`] with a header that has the unknown ro_compat flag.
+fn seeded_ro_with_big(big: &[u8]) -> (TempDir, std::path::PathBuf) {
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("big.bin"), big).unwrap();
+    let store = dir.path().join("store");
+    slicefs_cli::seed::run_seed_full(&app, &store, &src, None, None, None, &[RO_FLAG.to_string()]).unwrap();
+    (dir, store)
+}
+
+/// Another host: a SliceFS that knows the flag, with its own local folder and
+/// other host ids, mounts the store, makes a new head without `big.bin`, and
+/// unmounts. Then a collector with no lease proof (a bare store handle) runs
+/// a round with no grace. With no hold, it frees what only the old head has.
+fn commit_and_collect_on_another_host(store: &Path) {
+    let local = store.parent().unwrap().join("host2-local");
+    let config = slicefs::Config::builder().branch(common::branch()).local_dir(local).build().unwrap();
+    let host2 = common::builder(config)
+        .known_flag("test-ro-feature")
+        .host_ids(storage_engine::HostIds::new(Some([0x51; 16]), Some([0x52; 16])))
+        .build()
+        .unwrap();
+    let w = slicefs_cli::mount::start(&host2, store, &slicefs_cli::mount::StartArgs::default(), None).expect("host 2 mounts for writing");
+    assert!(matches!(slicefs_cli::handlers::handle_unlink(&w.fs, 1, "big.bin"), slicefs_cli::handlers::EmptyResult::Ok));
+    write_file(&w.fs, "small.txt", b"small");
+    w.fs.meta().commit().unwrap();
+    w.stop();
+    collect_now(store);
+}
+
+/// #356: scrub of an ro_compat store holds the head that it reads, as scrub of
+/// a normal store does, so the collector of another host frees nothing that
+/// scrub reads. The report has no read error.
+#[test]
+fn scrub_of_a_ro_compat_store_holds_against_a_collector_of_another_host() {
+    let app = common::app(None);
+    let (_dir, store) = seeded_ro_with_big(&data(17, 3 << 20));
+    let mut ran = false;
+    let report = slicefs_cli::scrub::scrub_after_head(&app, &store, false, &mut || {
+        commit_and_collect_on_another_host(&store);
+        ran = true;
+    })
+    .unwrap();
+    assert!(ran);
+    assert!(report.is_clean(), "{report:?}");
+    freed_after(&store);
+}
+
+/// #356: `stats` of an ro_compat store holds the head that it reads too.
+#[test]
+fn stats_of_a_ro_compat_store_holds_against_a_collector_of_another_host() {
+    let big = data(18, 3 << 20);
+    let (_dir, store) = seeded_ro_with_big(&big);
+    let stats = slicefs_cli::stats::store_stats_after_head(&common::app(None), &store, &mut || commit_and_collect_on_another_host(&store)).unwrap();
+    assert_eq!(stats.logical_bytes, big.len() as u64, "the stats of the head that was read at the start");
+    freed_after(&store);
 }

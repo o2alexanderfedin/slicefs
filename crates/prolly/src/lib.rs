@@ -7,7 +7,7 @@
 //! The node format, the boundary rule (the integer threshold, its table and
 //! the rule version byte) and the constants are part of store format 8. They
 //! are defined in `docs/design/store-format.md`, section "Metadata maps
-//! (store format 8)". SliceFS keeps its five metadata maps in this crate's
+//! (store format 8)". SliceFS keeps its four metadata maps in this crate's
 //! trees: the commit, read, GC and rehash paths use them (issue #215,
 //! `crates/metadata/src/pmap.rs`).
 //!
@@ -152,6 +152,7 @@ mod tests;
 
 pub use apply::{apply, apply_in, ApplyStats, Edit};
 pub use cache::{CacheStats, Ctx, NodeCache};
+pub use node::{parse, Parsed};
 pub use range::{count, height, range, Range};
 pub use rule::{boundary_hash, boundary_hash_keyed, threshold, Splitter};
 pub use tree::{build, empty_root, get, get_in, iter, iter_in, walk, BuildStats, Builder, Cursor, NodeInfo};

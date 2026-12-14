@@ -3,23 +3,79 @@
 //!
 //! ```text
 //! table: per object, id 33, offset u32, stored u32, raw u32, kind u8
-//! tail:  magic 8, count u32, data length u32, hash of the table 16
+//! tail:  magic 8, count u32, data length u32, hash 16, writer 16, number u64
 //! ```
 //!
 //! An object is stored as it is, or as one zstd frame when that is smaller.
+//!
+//! The writer and the number are the origin of the pack. The hash of the tail
+//! covers the table and the origin, so a changed origin gives `Corrupt`. Two
+//! packs never have the same origin, so the hash of all bytes of a pack (its
+//! key, see [`key_of`]) is unique also when two packs hold the same objects.
 
-use chunk_store::{Blake3_256, ObjectHasher, ObjectId};
-use storage::{ErrorKind, PackName, Result, SharedPacks, StoreError};
+use object_core::ObjectId;
+use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
+use std::sync::Mutex;
+use storage::{ErrorKind, PackName, Result, SharedPacks, StoreError, WriterId};
 
 pub const ID: usize = 33;
 /// The bytes of a table entry.
 pub const ENTRY: usize = ID + 13;
-pub const TAIL: usize = 32;
-const MAGIC: &[u8; 8] = b"slfspak1";
+pub const TAIL: usize = 56;
+const MAGIC: &[u8; 8] = b"slfspak2";
+/// The offsets in the tail: the hash and the origin.
+const T_HASH: usize = 16;
+const T_ORIGIN: usize = 32;
 /// The bytes that the first read of a table takes.
 const FIRST_READ: u64 = 64 << 10;
-/// Compression that the product uses for speed.
-const ZSTD_LEVEL: i32 = 1;
+
+/// The writer of a pack and the number that it gave the pack.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Origin {
+    pub writer: WriterId,
+    pub num: u64,
+}
+
+impl Origin {
+    fn bytes(&self) -> [u8; TAIL - T_ORIGIN] {
+        let mut b = [0; TAIL - T_ORIGIN];
+        b[..16].copy_from_slice(&self.writer.0.to_le_bytes());
+        b[16..].copy_from_slice(&self.num.to_le_bytes());
+        b
+    }
+
+    fn of(b: &[u8]) -> Origin {
+        let writer = u128::from_le_bytes(b[..16].try_into().expect("16 bytes"));
+        Origin {
+            writer: WriterId(writer),
+            num: u64_at(b, 16),
+        }
+    }
+}
+
+/// The hash of the tail: the table, then the origin.
+fn tail_hash(table: &[u8], origin: &[u8]) -> [u8; 16] {
+    let mut h = blake3::Hasher::new();
+    h.update(table);
+    h.update(origin);
+    let mut out = [0; 16];
+    out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    out
+}
+
+/// The table of a pack and its origin.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Table {
+    pub origin: Origin,
+    pub entries: Vec<(ObjectId, Loc)>,
+}
+
+/// The key of a pack: the hash of the store over all bytes of the pack. The
+/// tail holds the origin, so two packs never have the same key. The backend
+/// stores a pack under this key (`pack/<h2>/<hex>`).
+pub fn key_of(hasher: &dyn ObjectHasher, bytes: &[u8]) -> ObjectId {
+    hasher.id(bytes)
+}
 
 /// Where an object is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,9 +97,10 @@ impl Loc {
     }
 }
 
-/// The id of an object.
+/// The id of an object under the default hash (BLAKE3). A store that uses
+/// another hash makes its ids with `Store::object_id`.
 pub fn object_id(data: &[u8]) -> ObjectId {
-    Blake3_256.id(data)
+    DEFAULT_HASHER.id(data)
 }
 
 pub fn corrupt(op: &'static str) -> StoreError {
@@ -69,20 +126,57 @@ pub fn id_at(b: &[u8], at: usize) -> ObjectId {
     ObjectId(b[at..at + ID].try_into().expect("33 bytes"))
 }
 
+/// Objects longer than this are compressed one at a time, into one buffer
+/// that all threads share (see [`compress`]).
+pub const BIG_OBJECT: usize = 1 << 20;
+
+/// The output buffer of the compression of big objects, as long as the bound
+/// of the longest big object so far. It stays.
+static BIG_OUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
 /// The stored form of an object, or `None` when it is stored as it is.
-pub fn compress(data: &[u8]) -> Option<Vec<u8>> {
-    let z = zstd::bulk::compress(data, ZSTD_LEVEL).ok()?;
-    (z.len() + data.len() / 16 < data.len()).then_some(z)
+///
+/// A big object (above [`BIG_OBJECT`], so a chunk of a big-chunk profile) is
+/// compressed into one shared buffer under a lock, and only a result that is
+/// worth it is copied out. A one-shot compression makes a new output buffer
+/// of the size of the object for each call, and random data fills it: eight
+/// threads that put 16 MiB chunks at the same time would hold 128 MiB of
+/// buffers. The cost is that big objects compress one at a time.
+pub fn compress(data: &[u8], level: i32) -> Option<Vec<u8>> {
+    // The result is used only when it is shorter than this.
+    let worth = data.len() - data.len() / 16;
+    if data.len() <= BIG_OBJECT {
+        let z = zstd::bulk::compress(data, level).ok()?;
+        return (z.len() < worth).then_some(z);
+    }
+    let mut out = BIG_OUT.lock().unwrap_or_else(|e| e.into_inner());
+    // The room that zstd needs to be sure of the end. The buffer stays this
+    // long, so only the first big object of a size pays for the zeros.
+    let room = zstd::zstd_safe::compress_bound(data.len());
+    if out.len() < room {
+        out.resize(room, 0);
+    }
+    let n = zstd::bulk::compress_to_buffer(data, &mut out[..room], level).ok()?;
+    (n < worth).then(|| out[..n].to_vec())
 }
 
-/// The object of stored bytes, checked.
-pub fn check(id: &ObjectId, loc: &Loc, stored: &[u8]) -> Option<Vec<u8>> {
+/// The object of stored bytes, checked with the hash of the store. An id of
+/// another hash is never right.
+pub fn check(
+    hasher: &dyn ObjectHasher,
+    id: &ObjectId,
+    loc: &Loc,
+    stored: &[u8],
+) -> Option<Vec<u8>> {
+    if id.tag() != hasher.tag() {
+        return None;
+    }
     let data = match loc.kind {
         0 => stored.to_vec(),
         1 => zstd::bulk::decompress(stored, loc.raw as usize).ok()?,
         _ => return None,
     };
-    (data.len() == loc.raw as usize && object_id(&data) == *id).then_some(data)
+    (data.len() == loc.raw as usize && hasher.id(&data) == *id).then_some(data)
 }
 
 fn loc_at(b: &[u8], at: usize) -> (ObjectId, Loc) {
@@ -98,7 +192,7 @@ fn loc_at(b: &[u8], at: usize) -> (ObjectId, Loc) {
 }
 
 /// Adds the table and the tail to the data of a pack.
-pub fn seal(data: &mut Vec<u8>, entries: &[(ObjectId, Loc)]) {
+pub fn seal(data: &mut Vec<u8>, entries: &[(ObjectId, Loc)], origin: Origin) {
     let objects = data.len() as u32;
     let start = data.len();
     for (id, l) in entries {
@@ -108,15 +202,28 @@ pub fn seal(data: &mut Vec<u8>, entries: &[(ObjectId, Loc)]) {
         }
         data.push(l.kind);
     }
-    let hash = short_hash(&data[start..]);
+    let origin = origin.bytes();
+    let hash = tail_hash(&data[start..], &origin);
     data.extend_from_slice(MAGIC);
     data.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     data.extend_from_slice(&objects.to_le_bytes());
     data.extend_from_slice(&hash);
+    data.extend_from_slice(&origin);
+}
+
+/// Puts another origin into a sealed pack, with the hash of the tail that
+/// goes with it. The data and the table do not change.
+pub fn set_origin(pack: &mut [u8], origin: Origin) {
+    let tail = pack.len() - TAIL;
+    let table = tail - u32_at(pack, tail + 8) as usize * ENTRY;
+    let origin = origin.bytes();
+    let hash = tail_hash(&pack[table..tail], &origin);
+    pack[tail + T_HASH..tail + T_ORIGIN].copy_from_slice(&hash);
+    pack[tail + T_ORIGIN..].copy_from_slice(&origin);
 }
 
 /// Reads the table of a pack.
-pub fn read_table(packs: &dyn SharedPacks, name: PackName) -> Result<Vec<(ObjectId, Loc)>> {
+pub fn read_table(packs: &dyn SharedPacks, name: PackName) -> Result<Table> {
     let len = name.len;
     let bad = || corrupt("pack.table");
     let read = |n: u64| -> Result<Vec<u8>> {
@@ -141,12 +248,16 @@ pub fn read_table(packs: &dyn SharedPacks, name: PackName) -> Result<Vec<(Object
         buf = read(want)?;
     }
     let table = &buf[buf.len() - want as usize..buf.len() - TAIL];
-    if short_hash(table) != tail[16..] {
+    if tail_hash(table, &tail[T_ORIGIN..]) != tail[T_HASH..T_ORIGIN] {
         return Err(bad());
     }
     let all: Vec<_> = (0..count).map(|i| loc_at(table, i * ENTRY)).collect();
+    let origin = Origin::of(&tail[T_ORIGIN..]);
     match all.iter().all(|(_, l)| l.end() <= u64::from(data)) {
-        true => Ok(all),
+        true => Ok(Table {
+            origin,
+            entries: all,
+        }),
         false => Err(bad()),
     }
 }
@@ -158,7 +269,7 @@ mod tests {
     #[test]
     fn stored_forms() {
         let same = vec![7u8; 5000];
-        let z = compress(&same).expect("it is smaller");
+        let z = compress(&same, 1).expect("it is smaller");
         let loc = Loc {
             pack: 1,
             off: 0,
@@ -166,15 +277,139 @@ mod tests {
             raw: 5000,
             kind: 1,
         };
-        assert_eq!(check(&object_id(&same), &loc, &z), Some(same));
-        assert_eq!(compress(b"short"), None);
+        assert_eq!(
+            check(DEFAULT_HASHER, &object_id(&same), &loc, &z),
+            Some(same)
+        );
+        assert_eq!(compress(b"short", 1), None);
         for (kind, stored) in [(0, &b"y"[..]), (1, b"no frame"), (2, b"x")] {
             let l = Loc {
                 kind,
                 raw: 1,
                 ..loc
             };
-            assert_eq!(check(&object_id(b"x"), &l, stored), None);
+            assert_eq!(check(DEFAULT_HASHER, &object_id(b"x"), &l, stored), None);
         }
+    }
+
+    fn origin(num: u64) -> Origin {
+        Origin {
+            writer: WriterId(0xab_cdef),
+            num,
+        }
+    }
+
+    /// A pack of three objects, sealed with `origin`.
+    fn sealed(origin: Origin) -> (Vec<u8>, Vec<(ObjectId, Loc)>) {
+        let mut data = Vec::new();
+        let mut entries = Vec::new();
+        for n in 0..3u8 {
+            let obj = vec![n; 100 + n as usize];
+            let loc = Loc {
+                pack: 0,
+                off: data.len() as u32,
+                stored: obj.len() as u32,
+                raw: obj.len() as u32,
+                kind: 0,
+            };
+            entries.push((object_id(&obj), loc));
+            data.extend_from_slice(&obj);
+        }
+        seal(&mut data, &entries, origin);
+        (data, entries)
+    }
+
+    fn put(m: &storage::mem_shared::MemShared, bytes: &[u8]) -> PackName {
+        let name = PackName {
+            key: storage::PackKey(key_of(DEFAULT_HASHER, bytes).0),
+            len: bytes.len() as u64,
+        };
+        m.write(name, bytes).unwrap();
+        name
+    }
+
+    #[test]
+    fn the_table_read_gives_the_origin_of_the_tail() {
+        let m = storage::mem_shared::MemShared::new();
+        let (bytes, entries) = sealed(origin(7));
+        let t = read_table(&m, put(&m, &bytes)).unwrap();
+        assert_eq!(t.origin, origin(7));
+        assert_eq!(t.entries, entries);
+        // Another origin: the same data and table, a good tail, another key.
+        let mut other = bytes.clone();
+        set_origin(&mut other, origin(8));
+        assert_eq!(other, sealed(origin(8)).0);
+        let t = read_table(&m, put(&m, &other)).unwrap();
+        assert_eq!((t.origin, t.entries), (origin(8), entries));
+        assert_ne!(key_of(DEFAULT_HASHER, &bytes), key_of(DEFAULT_HASHER, &other));
+    }
+
+    #[test]
+    fn a_changed_byte_of_the_tail_is_corrupt() {
+        let m = storage::mem_shared::MemShared::new();
+        let (bytes, _) = sealed(origin(7));
+        let tail = bytes.len() - TAIL;
+        for at in [tail, tail + T_HASH, tail + T_ORIGIN, tail + T_ORIGIN + 16, bytes.len() - 1] {
+            let mut b = bytes.clone();
+            b[at] ^= 1;
+            let e = read_table(&m, put(&m, &b)).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Corrupt, "a change at {at}");
+        }
+    }
+
+    /// Bytes that compress by a good factor, `n` of them.
+    fn text(n: usize) -> Vec<u8> {
+        (0..n).map(|i| b"abcdefgh"[(i / 7 + i % 3) % 8]).collect()
+    }
+
+    /// Bytes that do not compress, `n` of them.
+    fn noise(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_big_object_compresses_to_the_same_bytes_as_a_small_path_would() {
+        let data = text(3 * BIG_OBJECT);
+        let z = compress(&data, 1).expect("text is smaller");
+        assert_eq!(z, zstd::bulk::compress(&data, 1).unwrap());
+        assert_eq!(zstd::bulk::decompress(&z, data.len()).unwrap(), data);
+    }
+
+    #[test]
+    fn a_big_object_of_noise_is_stored_as_it_is() {
+        assert_eq!(compress(&noise(2 * BIG_OBJECT, 5), 1), None);
+        // The edge: one byte above the limit, and exactly the limit.
+        assert_eq!(compress(&noise(BIG_OBJECT + 1, 6), 1), None);
+        assert_eq!(compress(&noise(BIG_OBJECT, 7), 1), None);
+    }
+
+    #[test]
+    fn threads_that_compress_big_objects_at_the_same_time_get_their_own_bytes() {
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..8usize)
+                .map(|t| {
+                    s.spawn(move || {
+                        for round in 0..4 {
+                            let mut data = text((2 + t % 3) * BIG_OBJECT);
+                            data[round * 1000] = t as u8;
+                            let z = compress(&data, 1).expect("text is smaller");
+                            assert_eq!(zstd::bulk::decompress(&z, data.len()).unwrap(), data);
+                            assert_eq!(compress(&noise(BIG_OBJECT + 7, t as u64 + 1), 1), None);
+                        }
+                    })
+                })
+                .collect();
+            for j in jobs {
+                j.join().unwrap();
+            }
+        });
     }
 }

@@ -1,138 +1,115 @@
-# Requirements: SliceFS v2.5 Storage backends
+# Requirements: DedupFS (SliceFS)
 
-**Defined:** 2026-12-02
-**Core Value:** High-ratio data deduplication that works transparently as a real, daily-driver filesystem.
-**Milestone goal:** Choose, by a measured comparison of 3 prototypes, one set of traits and data types that lets SliceFS run on more than one kind of storage, then move SliceFS onto it with the local FS backend, and add a reference S3 backend tested against an S3 emulator.
+**Defined:** 2026-12-09
+**Milestone:** v2.6 Correctness, test quality and release publishing
+**Core Value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
 
-## Owner decisions taken at milestone start (2026-12-02)
+## v2.6 Requirements
 
-- Backends in v2.5: local FS, S3 (reference implementation, tested against an S3 emulator), in-memory fault mock. NVMe 2.0 backend code is postponed, but NVMe 2.0 shapes the design and is scored. The stock KV command set limits are information, not constraints: with computational storage, SliceFS could run its own store logic on the device.
-- D1/D2: the write log stays a local journal on each host. On S3, fsync is durable on the host disk; if the host disk is lost, the store rolls back to the last commit.
-- D4: the S3 backend is a reference implementation on the AWS SDK for Rust (`aws-sdk-s3`), tested against an S3 emulator in Docker. It is an optional crate, not part of the default daemon build.
-- D7 (delegated, "mind performance"): draft weights, frozen in Phase 37: bench numbers 35%, crash semantics 20%, NVMe 2.0 fit 20%, backend fit 15%, code impact 10%. Hard gates: no local bench loss beyond the pre-registered tolerance; NVMe N2 (no host-only assumptions in the contract) and N4 (host fallback and host check of device results).
-- D12: prototypes and the bench live in an excluded workspace, `labs/storage-lab/`. The winning traits are written again in the product code, not copied from the lab.
+### Engine correctness (CORR)
 
-## v2.5 Requirements
+- [x] **CORR-01**: A fork or an adopt (`open_branch_from`, `publish_from`) never loses a pack to the collector. A fork test stops the collector at each of the 5 race points of #325, and each later read of the new branch or tag returns the data, never `Corrupt`. (#325)
+- [x] **CORR-02**: A read-only mount of an `ro_compat` store writes a hold lease (a lease only, never data), so collectors on all machines respect it (owner, 2026-12-09: option 1 of #356; `ro_compat` then allows lease writes, a one-way format decision). A test with a collector on a second host shows no read error on the mount. (#356)
+- [x] **CORR-03**: The worker pool has a real upper bound below the 200 s submit and drain limits: `wait_step`, the busy-store retries, `flush_wal` and the commit gate read lock all have bounds whose sum is below the limit. A daemon on a slow disk that still makes progress does not abort. (#174, warning 1)
+- [x] **CORR-04**: A busy-store retry does not hold a worker thread while it waits. With `--workers 1`, the mount still answers other requests while one write waits on a busy store. (#174, warning 2)
+- [x] **CORR-05**: The Linux job of `ci.yml` has a job-level `timeout-minutes`, and the #174 info items are fixed or closed with a reason. (#174, warning 3 and info)
+- [x] **CORR-06**: A crashed machine remounts its own branch with no 15-minute wait. The Phase 41 fix is checked again by a test on `develop`, and #313 is closed with the evidence. (#313)
 
-### Baseline and pre-registration (BASE)
+### Virtual time and test quality (VT)
 
-- [ ] **BASE-01**: The baseline of the unmodified code is recorded before any prototype code: `chunk-bench`, `index-bench`, the Boost mount run, `crash_load`, test wall times and coverage, cold and warm cache, with an A/A noise floor and the host state.
-- [x] **BASE-02**: An inventory lists every storage call site outside `PackIo` (each `std::fs` use, by file) and every `MemIo` fault switch with the tests that use it.
-- [ ] **BASE-03**: A pre-registration document is frozen before the first prototype measurement (the baseline may run first; the noise rule is written as a procedure that uses its A/A floor): criteria, weights, hard gates, workloads, run counts, noise rule, tie-break, and the remaining owner decisions (D3, D5, D6, D8-D11). A later change is a dated amendment.
+- [x] **VT-01**: Each wait and each time read in `slicefs` and `storage-engine` goes through the injected `Clock`. No `std::thread::sleep` and no `Instant::now` stay in their `src`, except a listed few with a reason. A manual test clock wakes sleepers when a test advances it. (#390)
+- [x] **VT-02**: `storage-s3` tests use `tokio::time::pause()` and `advance()` in place of real sleeps. (#390)
+- [x] **VT-03**: The tests in the #390 table run on the manual clock in process through `App`. A test stays on real time only when real processes, signals or a FUSE mount are its point, and then it waits for an event, not for a fixed time. (#390)
+- [x] **VT-04**: An in-process crash suite runs two `App` hosts on one store with a shared virtual clock, stops host A at a random point by a fault hook, lets host B take over, recover and run GC, and checks the data against the `crash_load` model. Each round has a seed and takes seconds; CI runs many seeds on each PR. (#388)
+- [x] **VT-05**: When VT-04 is in CI, the gate rule of #388 applies: the in-process suite runs in `ci.yml` on every PR, so lease, GC, journal, commit, shutdown, store-wiring and mount PRs run it as part of `gh pr checks`. `crash.yml` (both, 50 rounds) is optional before a merge (owner decision 2026-12-10); a green `crash.yml` run on `develop` is needed before each release. (#388)
+- [x] **VT-06**: No test checks one wall-clock sample against a tight limit. The 6 tests named in #332 use the virtual clock, counts or ratios over many runs, or a margin that a loaded runner meets (with the strict form `#[ignore]`d). 10 CI runs in a row on `develop` show none of them red. (#332)
 
-### Lab, mocks and conformance (LAB)
+### GC policy and index memory (ARCH)
 
-- [ ] **LAB-01**: `labs/storage-lab/` is a separate workspace with its own target directory. Its code does not count toward the product coverage floor, and its dependencies are not in the product `Cargo.lock`.
-- [ ] **LAB-02**: A fault world holds blob, ref, log and local state with one `crash()`, two crash models (a dirty/durable window, and ack = durable), and S3 faults (412, 409/404, lost response after a successful PUT, abandoned multipart, list page boundary).
-- [ ] **LAB-03**: A device mock models NVMe 2.0 computational storage: Subsystem Local Memory, a program table, offload operations (hash verify, decompress, GC scan/filter, batch exists, compaction copy, chunking) with refuse, fail and wrong-result knobs, and host-versus-device byte counters. A second mock models the stock KV command set limits as one possible lower layer.
-- [ ] **LAB-04**: A conformance suite of at least 14 properties exists before any prototype: root after objects, torn writes, head CAS race, epoch and replay, GC pin protocol, bounded memory (1 GiB streamed write, 256 MiB read), batch equivalence, removed-object reads, offload equivalence and refusal, fencing.
-- [ ] **LAB-05**: A bench driver runs the same workloads (seed of a tree, random reads, GC, commit) on each prototype and backend and reports counts first (syncs, requests by kind, bytes, GC copy bytes, peak RAM), then wall time, with fixed injected latency for S3.
-- [ ] **LAB-06**: An S3 emulator lane runs in Docker (VersityGW as main, RustFS as second). A threaded create-if-absent race test gates the choice: exactly one winner.
+- [x] **ARCH-01**: The GC policy is a service of `App`: a `Collector` trait that gets only the engine's safe collect step, `AppBuilder::collector(...)`, a default with today's behavior, and a `NoCollector`. The mount's collector thread and `slicefs gc` use it; nothing calls `crate::collector` directly. Contract tests for each implementation and a mount test with `NoCollector`. (#389)
+- [x] **ARCH-02**: The chunk index RAM does not grow with the object count: a memory test at two store sizes shows the same peak within a fixed margin, and `benchmarks/index-bench` lookups are not slower than an agreed margin. (#227)
+- [x] **ARCH-03**: A note in `docs/research/` gives the measurements and a yes/no/later decision for each of the 3 sharding items of #230 (index shards, parallel GC walk, shards across nodes). (#230)
 
-### Prototypes (PROTO)
+### Remote object-store layout (OBJ)
 
-- [ ] **PROTO-01**: Prototype A (file-ish: `PackIo` widened) passes the conformance suite on local FS, the S3 emulator and the fault world.
-- [ ] **PROTO-02**: Prototype B (immutable blobs + a ref store with compare-and-swap + a log store) passes the conformance suite on the same three backends.
-- [ ] **PROTO-03**: Prototype C (a batch object engine that owns placement, index and GC, over B or `PackIo`) passes the conformance suite on the same three backends.
-- [ ] **PROTO-04**: Each prototype covers chunk and pack data, the root log / write log role (local journal), and temp and control files (with the stated local-only split), and follows the contract rules R1-R10 (batch calls, no host-only assumptions, fencing epoch, durability barrier, append returns offset, live set in sorted batches, binary keys, host fallback, limits from `info()`).
-- [ ] **PROTO-05**: The three prototypes get equal time boxes; lines of code and days spent are recorded.
+- [x] **OBJ-01**: Files smaller than the minimum chunk size go into immutable packs of about 8 MiB on the remote store, one zstd frame per entry, pack key = BLAKE3 of the pack. A chunk of at least `large_object_min` (default 1 MiB) keeps one object (a one-entry pack); smaller chunks go into packs. Every object is written with `If-None-Match: *`. (#281)
+- [x] **OBJ-02**: A seed, a tag and an explicit snapshot (`slicefs root commit --snapshot`) each have one metadata object with all tree nodes of the commit and a location table `blake3 → (pack, offset, length)`. A timed branch commit writes only its changed nodes, into packs by object kind. The tree stays content-addressed, so a diff between snapshots still works. (#281)
+- [x] **OBJ-03**: A small file that is already in a recent snapshot's location table is not packed again. The map is advisory: a missing entry stores a duplicate, never wrong bytes. (#281)
+- [x] **OBJ-04**: `seed` can write into an existing store as a new root and commit, and chunks files in parallel. (#281)
+- [x] **OBJ-05**: A read-only mount of one fixed commit from a remote store reads its metadata with one GET, takes no store lock, and uses kernel caching with no expiry. (#281)
+- [x] **OBJ-06**: A name can be given when a root is created or only at commit. (#281)
+- [x] **OBJ-07**: A `.tar` view of a snapshot gives the same bytes every time: an imported tar keeps its original headers, padding and end blocks; a tree from a directory uses a canonical tar writer. (#281)
+- [x] **OBJ-08**: The pack retention rule (open question of #281) is decided and written down before OBJ-01 ships. Decided 2026-12-11: O1 Freeze. A pack stays whole while a kept snapshot names it; the collector never moves or rewrites it. (#281)
 
-### Decision (DEC)
+### Release publishing (REL)
 
-- [ ] **DEC-01**: The bench and the NVMe N1-N5 scores are computed for 3 designs x 3 backends with the frozen rule, with no edits to the rule.
-- [ ] **DEC-02**: The NVMe 2.0 spec facts used by the scores (KV, Computational Programs, Subsystem Local Memory) are checked again against the ratified texts before the ADR.
-- [ ] **DEC-03**: An ADR records the chosen design, the rejected ones with reasons, the owner decisions, and the crash checks not done per backend; a reviewer other than the prototype author reads each prototype; the losing prototypes are archived as tags.
+- [ ] **REL-01**: Release binaries: a macOS universal binary (#179), static musl Linux binaries for x86_64 and aarch64 (#180), glibc Linux binaries for x86_64 and aarch64 with the minimum glibc stated (#181).
+- [ ] **REL-02**: Each archive has the binary, README, shell completions and a man page (#190); `SHA256SUMS` covers all files (#182).
+- [ ] **REL-03**: Release gates: the version check tag = `Cargo.toml` = `slicefs --version` (#184), `cargo audit` fails on a known advisory (#187), and the shipped binaries are tested, with a Linux mount smoke test of the release binary (#183).
+- [ ] **REL-04**: Reports and supply chain: `safety-reports-vX.Y.Z.tar.gz` and `SAFETY-REPORT.md` (#186), a CycloneDX SBOM (#188), build provenance attestations (#189).
+- [ ] **REL-05**: The release is created as a draft, all files are uploaded, then it is published; the release notes give changes, store format and runtime needs (#185), with benchmark results (#195).
+- [ ] **REL-06**: Distribution: a Homebrew tap (#192), `.deb` and `.rpm` packages (#193), a Docker image (#194). The Homebrew formula is in the slicefs repository itself (owner, 2026-12-13); a user taps it with the full repository URL. The macOS binary ships unsigned, and the release notes give the `xattr -d com.apple.quarantine` command.
+- [ ] **REL-07**: At the end of the milestone a real release is tagged and published from `main` through `release.yml` (owner, 2026-12-09). #178 is closed (#191 is moved out of it and stays open until 2027-11-18), and Product-readiness #162 and #163 are closed as duplicates.
 
-### Integration (INT)
+### Docs (DOCF)
 
-- [ ] **INT-01**: The chosen traits are in the product code (in `chunk-store` unless the ADR says otherwise), with the local FS backend as an adapter over today's `FileIo` and no behavior change.
-- [ ] **INT-02**: Pack, Idx, Run, Manifest and Trust files move behind the traits one kind at a time, each step in its own PR with all tests green.
-- [ ] **INT-03**: The fault mock runs the new traits and keeps every `MemIo` fault switch from the BASE-02 inventory; each switch has a test that fails when the fault is removed.
-- [ ] **INT-04**: A fault mock for the log side exists before the log moves.
-- [ ] **INT-05**: The write log, segments, head switch, FORMAT header and mount lock go behind the traits (the log as a local journal), one component per PR; the mount lock becomes a writer fence with no exists-then-write race; the crash tests and the Docker kill tests pass.
-- [ ] **INT-06**: No backend call runs under `Rank::Store` or a higher lock rank.
-- [ ] **INT-07**: No trait method or default reads or writes a whole file in RAM; the bounded-memory test runs on every backend.
-
-### Reference S3 backend (S3)
-
-- [ ] **S3-01**: A reference S3 backend on `aws-sdk-s3` implements the chosen traits in an optional crate (a cargo feature); the default daemon build has no tokio, TLS or S3 dependencies.
-- [ ] **S3-02**: The S3 backend passes the conformance suite against the S3 emulator in Docker, on `main` and by hand.
-- [ ] **S3-03**: Uploads stream in parts with bounded memory; create-if-absent and compare-and-swap use conditional writes; uploads that were never completed are left to a lifecycle rule of the bucket (owner decision, 2026-12-03; before: removed at open).
-- [ ] **S3-04**: GC on S3 uses retire-then-purge with a grace bound; a test parks a writer between a dedup hit and the root publish and no object is lost.
-
-### Quality and close-out (QUAL)
-
-- [ ] **QUAL-01**: `cargo test --workspace` passes and clippy is clean at each merge.
-- [ ] **QUAL-02**: The local bench shows no loss against the BASE-01 baseline beyond the pre-registered tolerance.
-- [ ] **QUAL-03**: Workspace line coverage stays at or above 95.00% at each merge.
-- [ ] **QUAL-04**: The dead `BlockStore`/`DedupIndex` traits and the `cas-local` crate are deleted; outside the local backend, local scratch and tests, a grep finds no `std::fs` storage call.
-- [ ] **QUAL-05**: `docs/design/storage-backends.md` describes the traits, the backends and the NVMe 2.0 path; `store-format.md`, `write-log.md` and `chunk-store.md` match the code.
+- [ ] **DOCF-01**: Every stale line of #398 is fixed, and `python3 -I scripts/docs-check.py pages` passes. (#398)
 
 ## Future Requirements
 
-- NVMe 2.0 backend: a FEMU lane (pinned `master` commit, KVM on x86 Linux) for KV and Computational Programs; an SPDK `kvmalloc` lane for KV over NVMe/TCP in Docker; real offload programs.
-- A remote write log (store-durable fsync on S3).
-- An S3 read cache and read coalescing in the product.
-- Several mounts of one store (#92); multi-process GC on S3.
-- S3 Express append; runs against real AWS S3, R2 and GCS in CI.
+- macOS signing and notarization (#191): deferred by the owner until 2027-11-18 (decided 2026-12-09). It needs an Apple Developer ID certificate and a notarization login.
+- Global dedup index of immutable files (#281 open question): only if measurements show that trees share much data.
+- Build the sharding items of #230 at their triggers (index RAM, GC time, multi-node work).
 
 ## Out of Scope
 
-| Feature | Reason |
-|---------|--------|
-| MinIO and LocalStack as test servers | Upstream repositories archived; VersityGW and RustFS pass the create race |
-| `s3s-fs` for lock or CAS tests | It admitted 8 of 8 concurrent creates; smoke tests only |
-| NVMe backend code and simulator in v2.5 | Owner decision; the simulators need KVM or a kernel module, which OrbStack cannot host |
-| Stock NVMe KV limits in the trait | Owner decision; SliceFS can run its own store logic on the device |
-| A store format change for tidiness | Only if the ADR picks a design that needs it, in its own PR (D5) |
-| mmap, rename, positional write in the required contract | Host-only; optional local capabilities |
+| Item | Reason |
+|------|--------|
+| Sharding pack files by ID | #230: it breaks write-order locality; only maps get shards |
+| crates.io publish | The build uses the patched `vendor/fuser` path dependency |
+| NVMe 2.0 backend, remote write log, S3 read cache, several mounts of one store (#92) | Later milestones (see PROJECT.md) |
 
 ## Traceability
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| BASE-01 | Phase 37 | Pending |
-| BASE-02 | Phase 37 | Complete |
-| BASE-03 | Phase 37 | Pending |
-| LAB-01 | Phase 38 | Pending |
-| LAB-02 | Phase 38 | Pending |
-| LAB-03 | Phase 38 | Pending |
-| LAB-04 | Phase 38 | Pending |
-| LAB-05 | Phase 38 | Pending |
-| LAB-06 | Phase 38 | Pending |
-| PROTO-01 | Phase 39 | Pending |
-| PROTO-02 | Phase 39 | Pending |
-| PROTO-03 | Phase 39 | Pending |
-| PROTO-04 | Phase 39 | Pending |
-| PROTO-05 | Phase 39 | Pending |
-| DEC-01 | Phase 40 | Pending |
-| DEC-02 | Phase 40 | Pending |
-| DEC-03 | Phase 40 | Pending |
-| INT-01 | Phase 41 | Pending |
-| INT-02 | Phase 41 | Pending |
-| INT-03 | Phase 41 | Pending |
-| INT-04 | Phase 41 | Pending |
-| INT-05 | Phase 41 | Pending |
-| INT-06 | Phase 41 | Pending |
-| INT-07 | Phase 41 | Pending |
-| S3-01 | Phase 42 | Pending |
-| S3-02 | Phase 42 | Pending |
-| S3-03 | Phase 42 | Pending |
-| S3-04 | Phase 42 | Pending |
-| QUAL-01 | Phase 43 | Pending |
-| QUAL-02 | Phase 43 | Pending |
-| QUAL-03 | Phase 43 | Pending |
-| QUAL-04 | Phase 43 | Pending |
-| QUAL-05 | Phase 43 | Pending |
-
-QUAL-01 and QUAL-03 hold at each merge of Phases 37-43. They are mapped to Phase 43 and checked on every PR.
-INT-06 and INT-07 are mapped to Phase 41, where the engine lands. The same rules hold in Phase 42. Phase 42 "Log, head, FORMAT and mount lock" was folded into Phase 41 on 2026-12-04 (owner decision); INT-04 and INT-05 moved with it.
+| CORR-01 | Phase 44 | Complete |
+| CORR-02 | Phase 44 | Complete |
+| CORR-03 | Phase 44 | Complete |
+| CORR-04 | Phase 44 | Complete |
+| CORR-05 | Phase 44 | Complete |
+| CORR-06 | Phase 44 | Complete |
+| VT-01 | Phase 45 | Complete |
+| VT-02 | Phase 45 | Complete |
+| VT-03 | Phase 45 | Complete |
+| VT-04 | Phase 46 | Complete |
+| VT-05 | Phase 46 | Complete |
+| VT-06 | Phase 46 | Complete |
+| ARCH-01 | Phase 47 | Complete |
+| ARCH-02 | Phase 47 | Complete |
+| ARCH-03 | Phase 47 | Complete |
+| OBJ-01 | Phase 48 | Complete |
+| OBJ-02 | Phase 48 | Complete |
+| OBJ-03 | Phase 48 | Complete |
+| OBJ-04 | Phase 49 | Complete |
+| OBJ-05 | Phase 49 | Complete |
+| OBJ-06 | Phase 49 | Complete |
+| OBJ-07 | Phase 49 | Complete |
+| OBJ-08 | Phase 48 | Complete |
+| REL-01 | Phase 50 | Pending |
+| REL-02 | Phase 50 | Pending |
+| REL-03 | Phase 50 | Pending |
+| REL-04 | Phase 50 | Pending |
+| REL-05 | Phase 50 | Pending |
+| REL-06 | Phase 51 | Pending |
+| REL-07 | Phase 51 | Pending |
+| DOCF-01 | Phase 50 | Pending |
 
 **Coverage:**
-- v2.5 requirements: 33 total
-- Mapped to phases: 33
+- v2.6 requirements: 31 total
+- Mapped to phases: 31 of 31
 - Unmapped: 0
 
 ---
-*Requirements defined: 2026-12-02*
-*Last updated: 2026-12-04 after Phase 42 was folded into Phase 41 (7 phases, 37-43; 33 of 33 requirements mapped)*
+*Requirements defined: 2026-12-09*
+*Last updated: 2026-12-09 after the roadmap (Phases 44-51)*

@@ -1,0 +1,7 @@
+coverage.sh: floor 95.00
+coverage: cargo-llvm-cov 0.9.2 cargo-nextest 0.9.152 (26ebeda79 2026-11-13) rustc 1.100.0 (0ef1bc386 2026-11-09)
+COVERAGE tests workspace=95.20 chunk-store=96.22 metadata=96.08 object-core=95.97 prolly=97.69 slicefs=94.09 slicefs-cli=92.73 slicefs-traits=100.00 storage=98.15 storage-cli=90.27 storage-engine=95.60 storage-s3=95.24 fuse_callbacks=83.32
+TOTAL                                            65794              4289    93.48%        6070               411    93.23%       40996              1967    95.20%           0                 0         -
+COVERAGE floor=95.00 result=ok
+coverage: smoke profiles=4
+COVERAGE merged workspace=95.21 fuse_callbacks=83.41

@@ -2,7 +2,16 @@
 
 use chunk_store::file::{file_objects, FileReader, FileWriter, LEAF_ENTRIES};
 use chunk_store::{ChunkStore, Options};
+use std::sync::Arc;
+use storage::mem_shared::{MemShared, Switch};
 use tempfile::TempDir;
+
+/// The bytes of all pack files of the store in `dir` (what `stats` said as
+/// `stored_bytes`). Call `sync` first: a front that is not synced holds its
+/// objects in RAM.
+fn pack_bytes(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir.join("pack")).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum()
+}
 
 fn random(n: usize, seed: u64) -> Vec<u8> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -75,7 +84,7 @@ fn a_large_file_uses_a_manifest_tree() {
 
 #[test]
 fn zeros_are_stored_once() {
-    let (_d, s) = store();
+    let (d, s) = store();
     let mut w = FileWriter::new();
     w.write(&s, b"head").unwrap();
     w.write_zeros(&s, 10 << 20).unwrap();
@@ -85,18 +94,22 @@ fn zeros_are_stored_once() {
     assert_eq!(r.len(), 4 + (10 << 20) + 4);
     assert_eq!(r.read(&s, 4, 8).unwrap(), vec![0u8; 8]);
     assert_eq!(r.read(&s, 4 + (10 << 20), 4).unwrap(), b"tail");
-    assert!(s.stats().stored_bytes < 200_000, "10 MiB of zeros: {} stored bytes", s.stats().stored_bytes);
+    s.sync().unwrap();
+    let stored = pack_bytes(d.path());
+    assert!(stored < 200_000, "10 MiB of zeros: {stored} stored bytes");
 }
 
 #[test]
 fn the_same_content_twice_adds_nothing() {
-    let (_d, s) = store();
+    let (d, s) = store();
     let data = random(500_000, 4);
     let a = write_in_pieces(&s, &data, 10_000);
-    let before = s.stats();
+    s.sync().unwrap();
+    let before = pack_bytes(d.path());
     let b = write_in_pieces(&s, &data, 33_333);
+    s.sync().unwrap();
     assert_eq!(a, b);
-    assert_eq!(s.stats(), before);
+    assert_eq!(pack_bytes(d.path()), before);
 }
 
 #[test]
@@ -155,15 +168,16 @@ fn zero_chunks_read_back_without_the_store() {
 
 #[test]
 fn zero_chunks_need_no_read_of_the_store() {
-    let mem = chunk_store::mem::MemIo::new();
-    let s = ChunkStore::open_with(std::sync::Arc::new(mem.clone()), Options::default()).unwrap();
+    let mem = Arc::new(MemShared::new());
+    let s = ChunkStore::on_mem(mem.clone(), Options::default()).unwrap();
     let mut w = FileWriter::new();
     w.write_zeros(&s, 1 << 20).unwrap();
     let key = w.finish(&s).unwrap();
     let mut r = FileReader::open(&s, key).unwrap(); // reads the root node
-    mem.set_fail_reads(true);
+    mem.fail_reads(true);
     // 1 MiB of zeros is 32 zero chunks of CHUNK_MAX: no store read at all.
     let got = r.read(&s, 0, 1 << 20).unwrap();
     assert_eq!(got.len(), 1 << 20);
     assert!(got.iter().all(|&b| b == 0));
+    assert_eq!(mem.fired(Switch::FailReads), 0, "the zero chunks read nothing from the packs");
 }

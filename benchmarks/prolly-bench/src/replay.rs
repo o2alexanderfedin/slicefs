@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use chunk_store::{ChunkStore, Options, Stats};
+use chunk_store::{ChunkStore, Options};
+use crate::{stats_of, Stats};
 use metadata::store_io::put_value;
 use prolly::{Config, Edit};
 use slicefs_traits::key::ObjectKey;
@@ -27,13 +28,13 @@ pub(crate) struct Measured {
 }
 
 pub(crate) fn measure<T>(cs: &ChunkStore, f: impl FnOnce() -> Res<T>) -> Res<(T, Measured)> {
-    let s0 = cs.stats();
+    let s0 = stats_of(cs);
     let u0 = rusage();
     let t = Instant::now();
     let out = f()?;
     let ms = ms(t);
     let u1 = rusage();
-    let s1 = cs.stats();
+    let s1 = stats_of(cs);
     Ok((out, Measured { ms, u0, u1, s0, s1 }))
 }
 
@@ -49,7 +50,7 @@ struct Pieces {
 
 impl Pieces {
     fn new(cs: &ChunkStore) -> Self {
-        Pieces { ms: 0.0, user_s: 0.0, sys_s: 0.0, s0: cs.stats() }
+        Pieces { ms: 0.0, user_s: 0.0, sys_s: 0.0, s0: stats_of(cs) }
     }
 
     /// Runs and times one piece.
@@ -72,7 +73,7 @@ impl Pieces {
             u0: Usage { user_s: 0.0, sys_s: 0.0, maxrss_bytes: 0 },
             u1: Usage { user_s: self.user_s, sys_s: self.sys_s, maxrss_bytes: now.maxrss_bytes },
             s0: self.s0,
-            s1: cs.stats(),
+            s1: stats_of(cs),
         }
     }
 }

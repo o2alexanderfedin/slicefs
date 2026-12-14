@@ -3,21 +3,25 @@
 
 use crate::error::{Error, Result, corrupt};
 use crate::index::Index;
-use crate::pack::{ENTRY, ID, Loc, TAIL, check, u32_at};
+use crate::pack::{ENTRY, ID, Loc, TAIL, Table, check, object_id, u32_at};
 use crate::record::{
     Branch, Commit, Gc, Lease, TOMBSTONE, Tag, Tomb, moved_from_bytes, moved_to_bytes,
 };
-use crate::store::{GC_KEY, Refs, Store};
-use crate::writer::{Writer, finish_tag};
-use chunk_store::ObjectId;
-use chunk_store::extsort::{
+use crate::store::{GC_KEY, Refs, Store, Tuning};
+use crate::liveness::Verdict;
+use crate::pack_list::{commit_objects, commit_packs, list_of};
+use crate::snapshot::{Origin, SnapshotReader};
+use crate::writer::{Writer, drop_marker, finish_tag};
+use object_core::ObjectId;
+use object_core::extsort::{
     MERGE_FAN_IN, RecReader, SORT_CHUNK_BYTES, SortCfg, SortedFile, Sorter, TmpDir,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use storage::{
-    ErrorKind, PackName, Space, TempScratch, Version, WriterId, decode, encode, swap_sure,
+    ErrorKind, PACK_KEY, PackKey, PackName, SnapName, Space, TempScratch, Version, WriterId, swap_sure,
 };
 
 /// How much a collector does.
@@ -35,6 +39,10 @@ pub struct CollectOptions {
     /// How long a tombstone of a tag or a branch stays before its name is
     /// free again, on the clock of one collector process.
     pub tombstone_grace: Duration,
+    /// The bytes of records in the buffer of each sort of a round: the RAM
+    /// of one sort. The packs that live commits name are in such a sort
+    /// (D-10), so this bounds them too, whatever the length of the lists.
+    pub sort_bytes: usize,
 }
 
 impl Default for CollectOptions {
@@ -45,6 +53,7 @@ impl Default for CollectOptions {
             small_packs: 8,
             max_packs: 4096,
             tombstone_grace: Duration::from_secs(24 * 60 * 60),
+            sort_bytes: SORT_CHUNK_BYTES,
         }
     }
 }
@@ -61,10 +70,62 @@ pub struct Collected {
     pub expired: u64,
     /// Tombstones that were removed: their names are free again.
     pub tombstones: u64,
-    /// Packs that do not read.
+    /// Packs whose table does not read. They stay: their writer is not known.
     pub damaged: u64,
     /// Live objects that no pack has.
     pub missing: u64,
+    /// Rounds that doomed nothing because a live name was added or changed
+    /// during step 8 (#325). The next round tries again.
+    pub skipped: u64,
+    /// Packs that a live snapshot commit names, and their bytes. They stay
+    /// whole with their dead bytes (D-01, owner answer O1): the collector
+    /// does not condemn them, copy from them or doom them.
+    pub frozen: u64,
+    pub frozen_bytes: u64,
+    /// Deleted snapshot objects and their bytes.
+    pub snaps: u64,
+    pub snap_bytes: u64,
+    /// Snapshot objects that no live commit names and whose tail does not
+    /// read. They stay: their writer is not known.
+    pub snaps_damaged: u64,
+    /// Reads of the pack list of a live commit (its list object, or the
+    /// dictionary of its snapshot object) that gave damage (D-10). The list
+    /// objects stay, and the commit is walked as any other commit.
+    pub lists_damaged: u64,
+}
+
+/// What the live names are, in a size that does not grow with their count:
+/// the number of the names and the wrapping sum of a 128-bit hash of each. The
+/// order of the names does not matter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NamesDigest {
+    count: u64,
+    sum: u128,
+}
+
+impl NamesDigest {
+    /// Adds one live name. `head` is the commit that the name has now: a tag
+    /// always has one, a branch can have none. The record of a branch is not
+    /// used: it has the lease of its writer, and each renewal changes it.
+    fn fold(&mut self, space: Space, key: &str, head: Option<&Commit>) {
+        let mut b = Vec::with_capacity(key.len() + 64);
+        b.push(u8::from(space == Space::Branch));
+        b.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        b.extend_from_slice(key.as_bytes());
+        match head {
+            Some(c) => {
+                b.push(1);
+                b.extend_from_slice(&c.mark.to_le_bytes());
+                b.extend_from_slice(&c.number.to_le_bytes());
+                b.extend_from_slice(&c.root.0);
+            }
+            None => b.push(0),
+        }
+        let id = object_id(&b);
+        let h = u128::from_le_bytes(id.0[1..17].try_into().expect("16 bytes"));
+        self.count += 1;
+        self.sum = self.sum.wrapping_add(h);
+    }
 }
 
 /// An id and the kind of its object.
@@ -84,13 +145,105 @@ enum Look {
     OfWriter,
     /// It can be deleted, but it is no place to count on.
     NotSure,
-    /// Its table does not read.
-    Damaged,
+    /// Its table does not read, so its writer is not known: it stays. A
+    /// listed pack is whole (each key is written once), so this is damage or
+    /// a read error, and to keep it costs only its bytes.
+    Unread,
 }
 
 struct Pack {
     name: PackName,
     look: Look,
+    /// Full for its size class (#521), see [`full_class`]: its size is no reason to
+    /// merge it.
+    full: bool,
+    /// The list of a live commit names it (step 4).
+    named: bool,
+    /// A live snapshot commit names it (step 4): it stays whole (D-01, O1).
+    frozen: bool,
+}
+
+/// The bytes of a pack name in a sort record: the key, and the length
+/// big-endian, so that the records sort as the names.
+const PACK_NAME: usize = PACK_KEY + 8;
+/// A sort record of a named pack (D-10): its name, and 1 when a live
+/// snapshot commit names it.
+const NAMED: usize = PACK_NAME + 1;
+
+fn name_key(p: &PackName) -> [u8; PACK_NAME] {
+    let mut rec = [0; PACK_NAME];
+    rec[..PACK_KEY].copy_from_slice(&p.key.0);
+    rec[PACK_KEY..].copy_from_slice(&p.len.to_be_bytes());
+    rec
+}
+
+fn named_rec(p: &PackName, frozen: bool) -> [u8; NAMED] {
+    let mut rec = [0; NAMED];
+    rec[..PACK_NAME].copy_from_slice(&name_key(p));
+    rec[PACK_NAME] = u8::from(frozen);
+    rec
+}
+
+/// The named packs of a sorted file of [`NAMED`] records, in the order of
+/// the names, each name one time with its flags joined.
+struct Names {
+    r: RecReader<NAMED>,
+    next: Option<[u8; NAMED]>,
+}
+
+impl Names {
+    fn new(file: &SortedFile<NAMED>) -> Result<Names> {
+        let mut r = file.reader()?;
+        let next = r.next_rec()?;
+        Ok(Names { r, next })
+    }
+
+    /// The next name, and true when a record of it has the flag.
+    fn next(&mut self) -> Result<Option<(PackName, bool)>> {
+        let Some(rec) = self.next else { return Ok(None) };
+        let mut flag = rec[PACK_NAME] != 0;
+        self.next = self.r.next_rec()?;
+        while let Some(n) = self.next
+            && n[..PACK_NAME] == rec[..PACK_NAME]
+        {
+            flag |= n[PACK_NAME] != 0;
+            self.next = self.r.next_rec()?;
+        }
+        let key = PackKey(rec[..PACK_KEY].try_into().expect("a key"));
+        let len = u64::from_be_bytes(rec[PACK_KEY..PACK_NAME].try_into().expect("8 bytes"));
+        Ok(Some((PackName { key, len }, flag)))
+    }
+}
+
+/// The indexes of the packs in the order of their names.
+fn by_name(packs: &[Pack]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..packs.len()).collect();
+    order.sort_unstable_by_key(|n| name_key(&packs[*n].name));
+    order
+}
+
+/// True when a pack of `packs` has this name (`order`: [`by_name`]).
+fn has_name(packs: &[Pack], order: &[usize], name: &PackName) -> bool {
+    let key = name_key(name);
+    order.binary_search_by_key(&key, |n| name_key(&packs[*n].name)).is_ok()
+}
+
+/// The pack of `packs` with this name, in a walk of the names in rising
+/// order: `at` is the place in `order` ([`by_name`]), and it only goes up.
+fn listed_at(packs: &[Pack], order: &[usize], at: &mut usize, name: &PackName) -> Option<usize> {
+    let key = name_key(name);
+    while *at < order.len() && name_key(&packs[order[*at]].name) < key {
+        *at += 1;
+    }
+    order.get(*at).copied().filter(|n| packs[*n].name == *name)
+}
+
+/// A pack is full for its class when it has one entry of a large object (a
+/// one-entry pack, `large_object_min` or more), or `pack_objects` entries.
+/// A merge of such packs gives as many packs as before.
+fn full_class(t: &Tuning, entries: &[(ObjectId, Loc)]) -> bool {
+    let large = |l: &Loc| l.raw as usize >= t.large_object_min;
+    entries.len() >= t.pack_objects || matches!(entries, [(_, l)] if large(l))
 }
 
 /// A lease and where it is.
@@ -114,19 +267,60 @@ struct Watch {
 /// CollectorBusy when another collector runs. After each error the store is
 /// whole, and the next call goes on.
 pub fn collect(store: &Store, refs: &dyn Refs, o: &CollectOptions) -> Result<Collected> {
-    let gc = acquire(store)?;
+    collect_until(store, refs, o, &AtomicBool::new(false))
+}
+
+/// [`collect`] that ends when `stop` is set. The flag is looked at before the
+/// round starts and at each beat of the collector (each poll of a wait and each
+/// delete of up to 256 packs), so a round that waits for a dead writer ends
+/// within about `Tuning::poll`. The state is left as after any other error.
+///
+/// # Errors
+///
+/// `Stopped` when the flag was set. `CollectorBusy` when another collector
+/// runs.
+pub fn collect_until(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &AtomicBool) -> Result<Collected> {
+    Ok(round(store, refs, o, stop)?.0)
+}
+
+/// [`collect`], and the most names of named packs that the round held in RAM
+/// at one time (D-10). For tests.
+#[cfg(feature = "conformance")]
+pub(crate) fn collect_peak(store: &Store, refs: &dyn Refs, o: &CollectOptions) -> Result<(Collected, usize)> {
+    round(store, refs, o, &AtomicBool::new(false))
+}
+
+/// [`collect_until`], and the most names of named packs in RAM.
+fn round(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &AtomicBool) -> Result<(Collected, usize)> {
+    if stop.load(Ordering::SeqCst) {
+        return Err(Error::Stopped);
+    }
+    // The lease first (as for each new writer): the state names it as the
+    // owner, so that a collector that comes after a crash of this process can
+    // prove it dead by the lock file of the lease.
     let writer = Writer::open_bare(store)?;
+    let gc = match acquire(store, writer.id()) {
+        Ok(gc) => gc,
+        Err(e) => {
+            let _ = writer.close();
+            return Err(e);
+        }
+    };
     let mut c = Collector {
         store,
         refs,
         o,
+        stop,
         gc: gc.0,
         version: gc.1,
         writer,
         beaten: store.clock.now(),
         watch: HashMap::new(),
         writers: BTreeSet::new(),
+        floors: HashMap::new(),
+        snaps: Vec::new(),
         out: Collected::default(),
+        named_peak: 0,
     };
     let mut done = c.run();
     if matches!(done, Err(Error::Corrupt(_)))
@@ -142,19 +336,25 @@ pub fn collect(store: &Store, refs: &dyn Refs, o: &CollectOptions) -> Result<Col
     done?;
     freed?;
     match closed {
-        Ok(()) | Err(Error::LeaseLost) => Ok(c.out),
+        Ok(()) | Err(Error::LeaseLost) => Ok((c.out, c.named_peak)),
         Err(e) => Err(e),
     }
 }
 
-/// Step 1. Waits for a collector that shows no sign of life.
-fn acquire(store: &Store) -> Result<(Gc, Version)> {
+/// Step 1. Waits for a collector that shows no sign of life: for `expire`, or
+/// not at all when the lock file of its lease proves it dead (row 1). `me` is
+/// the lease of this collector.
+fn acquire(store: &Store, me: WriterId) -> Result<(Gc, Version)> {
     let mut old = store.gc_state()?;
     if let Some((gc, version)) = &old
         && gc.owner != 0
     {
         let start = store.clock.now();
-        while store.clock.now() - start < store.t.expire {
+        let most = match owner_dead(store, gc.owner)? {
+            true => Duration::ZERO,
+            false => store.t.expire,
+        };
+        while store.clock.now() - start < most {
             store.clock.sleep(store.t.poll);
             match store.gc_state()? {
                 Some((_, v)) if v == *version => {}
@@ -171,11 +371,13 @@ fn acquire(store: &Store) -> Result<(Gc, Version)> {
         None => (Gc::default(), None),
     };
     let new = Gc {
-        owner: store.random()?,
+        owner: me.0,
         seq: gc.seq + 1,
         round: gc.round,
         condemned: Vec::new(),
         doomed: gc.doomed,
+        condemned_snaps: Vec::new(),
+        doomed_snaps: gc.doomed_snaps,
         tombs: gc.tombs,
     };
     let bytes = new.to_bytes();
@@ -186,10 +388,27 @@ fn acquire(store: &Store) -> Result<(Gc, Version)> {
     }
 }
 
+/// True when the lease of the collector `owner` proves on this machine that
+/// its process is dead (row 1: the same kernel, and its lock file is free).
+/// Its lease itself is ended in step 2 of the round that takes over.
+fn owner_dead(store: &Store, owner: u128) -> Result<bool> {
+    let Some(home) = &store.lease_home else {
+        return Ok(false);
+    };
+    let Some((v, _)) = store.get(Space::Lease, &WriterId(owner).to_string())? else {
+        return Ok(false);
+    };
+    let Some(lease) = Lease::from_bytes(&v)?.filter(|l| l.id.0 == owner) else {
+        return Ok(false);
+    };
+    Ok(home.judge(lease.id, lease.alive.as_ref()).0 == Verdict::SameKernel)
+}
+
 struct Collector<'a> {
     store: &'a Store,
     refs: &'a dyn Refs,
     o: &'a CollectOptions,
+    stop: &'a AtomicBool,
     gc: Gc,
     version: Version,
     /// Writes the copies.
@@ -197,9 +416,17 @@ struct Collector<'a> {
     /// The time of the last renewal.
     beaten: Duration,
     watch: HashMap<(Space, String, WriterId), Watch>,
-    /// The writers of the listed packs.
+    /// The writers of the listed packs, from their tails.
     writers: BTreeSet<WriterId>,
+    /// The floors of the writers that step 3 read after its lists (`None`:
+    /// no writer lease).
+    floors: HashMap<WriterId, Option<u64>>,
+    /// The snapshot objects that step 3 listed.
+    snaps: Vec<SnapName>,
     out: Collected,
+    /// The most names of named packs that the round held in RAM at one time
+    /// (D-10). For tests.
+    named_peak: usize,
 }
 
 /// The roots of a walk, in sort files: those that must read, and holds.
@@ -218,6 +445,14 @@ impl Seeds {
         nodes.push(node(&c.root, c.kind))?;
         Ok(())
     }
+}
+
+/// The objects of the snapshot space that live commits keep.
+#[derive(Default)]
+struct Kept {
+    /// The snapshot objects and the list objects that a live commit, a lease
+    /// (`committing`) or a hold names.
+    snaps: HashSet<SnapName>,
 }
 
 /// The live set of a round.
@@ -241,36 +476,41 @@ impl Collector<'_> {
             ids: Vec::new(),
             nodes: Vec::new(),
         };
-        let known: HashSet<PackName> = packs.iter().map(|p| p.name).collect();
-        let damaged: HashSet<PackName> = packs
-            .iter()
-            .filter(|p| p.look == Look::Damaged)
-            .map(|p| p.name)
-            .collect();
-        // The damaged packs that live commits name. Nobody knows what is in
-        // them, so there can be no record of where it is now.
-        let mut named = HashSet::new();
-        let mut late = BTreeSet::new();
+        // D-10: the packs that live commits name go to a sort on disk, with a
+        // flag for those of snapshot commits (they stay whole), and are then
+        // joined with the listed packs in the order of their names.
+        let order = by_name(&packs);
+        let mut named = self.sorter::<NAMED>("named")?;
+        let mut peak = 0;
+        let mut kept = Kept::default();
         let mut seeds = self.seeds()?;
-        self.roots(None, &mut seeds, &mut |p| {
-            if damaged.contains(p) {
-                named.insert(*p);
-            }
-            if !known.contains(p) {
-                late.insert(*p);
-            }
+        let listed = |p: &PackName| has_name(&packs, &order, p);
+        self.roots(None, &mut seeds, None, &listed, &mut kept, &mut |p, frozen| {
+            named.push(named_rec(p, frozen))?;
+            peak = peak.max(named.buffered());
+            Ok(())
         })?;
-        self.late_packs(&mut packs, &mut places, late)?;
+        // A sort that did not spill keeps its last buffer in RAM.
+        let left = named.buffered();
+        let named = named.finish()?;
+        self.join_named(&mut packs, &mut places, &order, &named, left, &mut peak)?;
+        drop((named, order));
+        self.named_peak = self.named_peak.max(peak);
+        for p in packs.iter().filter(|p| p.frozen) {
+            self.out.frozen += 1;
+            self.out.frozen_bytes += p.name.len;
+        }
         self.mark(&mut live, seeds.sure, &packs, &index, true)?;
         let mut sorted = places.finish()?;
-        let (_, missing) = self.count(&packs, &sorted, &live)?;
+        let (_, missing) = self.count(&packs, &sorted, &live, None)?;
         self.mark(&mut live, seeds.held, &packs, &index, false)?;
         // Step 5.
-        let (bytes, _) = self.count(&packs, &sorted, &live)?;
+        let full = self.full(&packs, &sorted, &live)?;
+        let (bytes, _) = self.count(&packs, &sorted, &live, Some(&full))?;
         self.out.missing = missing;
-        let mut condemned = self.pick(&packs, &bytes, missing);
-        condemned.retain(|n| !named.contains(&packs[*n].name));
-        if condemned.is_empty() {
+        let mut condemned = self.pick(&packs, &bytes);
+        let snaps = self.unnamed_snaps(&kept)?;
+        if condemned.is_empty() && snaps.is_empty() {
             return Ok(());
         }
         let copied = self.copy(&packs, &mut condemned, &sorted, &live)?;
@@ -285,6 +525,9 @@ impl Collector<'_> {
                 packs.push(Pack {
                     name,
                     look: Look::Good,
+                    full: full_class(&self.store.t, &entries),
+                    named: false,
+                    frozen: false,
                 });
                 for (id, l) in entries {
                     places.push(place(&id, GOOD, n, l.stored))?;
@@ -296,6 +539,7 @@ impl Collector<'_> {
         let names: Vec<PackName> = condemned.iter().map(|n| packs[*n].name).collect();
         self.gc.round += 1;
         self.gc.condemned = names;
+        self.gc.condemned_snaps = snaps.clone();
         self.swap()?;
         let start = self.store.clock.now();
         // Step 7.
@@ -307,22 +551,61 @@ impl Collector<'_> {
         // Step 8.
         let mut saved = BTreeSet::new();
         let mut seeds = self.seeds()?;
-        self.roots(Some(&mut saved), &mut seeds, &mut |p| {
-            if damaged.contains(p) {
-                named.insert(*p);
+        let mut first = NamesDigest::default();
+        // The packs that step 4 has: a snapshot commit that came after it is
+        // seen here, and its packs stay too (D-10: in a sort on disk).
+        let order = by_name(&packs);
+        let listed = |p: &PackName| has_name(&packs, &order, p);
+        let mut kept = Kept::default();
+        let mut sort = self.sorter::<NAMED>("frozen")?;
+        let mut peak = 0;
+        self.roots(Some(&mut saved), &mut seeds, Some(&mut first), &listed, &mut kept, &mut |p, frozen| {
+            if frozen {
+                sort.push(named_rec(p, true))?;
+                peak = peak.max(sort.buffered());
             }
+            Ok(())
         })?;
-        saved.extend(named);
-        self.mark(&mut live, seeds.sure, &packs, &index, true)?;
-        self.mark(&mut live, seeds.held, &packs, &index, false)?;
-        // Step 9.
-        let (doomed, moved) = self.decide(&packs, &condemned, &saved, &sorted, &live)?;
-        for (name, to) in moved {
-            self.write_moved(name, to)?;
+        peak = peak.max(sort.buffered());
+        self.named_peak = self.named_peak.max(peak);
+        let mut frozen = vec![false; packs.len()];
+        let (file, mut at) = (sort.finish()?, 0);
+        let mut names = Names::new(&file)?;
+        while let Some((name, _)) = names.next()? {
+            if let Some(n) = listed_at(&packs, &order, &mut at, &name) {
+                frozen[n] = true;
+            }
         }
+        drop((names, file, order));
+        // #325: a fork or an adopt makes its new name before its reader ends,
+        // so a name that was made after the walk passed its key shows in this
+        // second walk. The names are read again after the second read of the
+        // leases, and when they are not the same, the commit of a new name
+        // can be one that no walk and no lease has seen. Then this round dooms
+        // no pack. It still ends in the normal way (steps 10 and 11), and the
+        // next round tries again.
+        let again = self.live_names_digest()?;
+        let (doomed, doomed_snaps) = if again == first {
+            self.mark(&mut live, seeds.sure, &packs, &index, true)?;
+            self.mark(&mut live, seeds.held, &packs, &index, false)?;
+            // Step 9.
+            let (doomed, moved) = self.decide(&packs, &condemned, &saved, &frozen, &sorted, &live)?;
+            for (name, to) in moved {
+                self.write_moved(name, to)?;
+            }
+            // A snapshot object that a commit, a lease or a hold of step 8
+            // names stays.
+            let snaps = snaps.into_iter().filter(|s| !kept.snaps.contains(s)).collect();
+            (doomed, snaps)
+        } else {
+            self.out.skipped += 1;
+            (Vec::new(), Vec::new())
+        };
         // Step 10.
         self.gc.condemned = Vec::new();
+        self.gc.condemned_snaps = Vec::new();
         self.gc.doomed = doomed;
+        self.gc.doomed_snaps = doomed_snaps;
         self.swap()?;
         // Step 11.
         self.delete_doomed()
@@ -330,7 +613,7 @@ impl Collector<'_> {
 
     fn sorter<const N: usize>(&self, name: &'static str) -> Result<Sorter<N>> {
         let cfg = SortCfg {
-            chunk_records: SORT_CHUNK_BYTES / N,
+            chunk_records: (self.o.sort_bytes / N).max(1),
             fan_in: MERGE_FAN_IN,
         };
         // The files of two sorts must not meet.
@@ -356,6 +639,9 @@ impl Collector<'_> {
 
     /// Shows that this collector lives.
     fn beat(&mut self) -> Result<()> {
+        if self.stop.load(Ordering::SeqCst) {
+            return Err(Error::Stopped);
+        }
         if self.store.clock.now() - self.beaten >= self.store.t.renew {
             self.swap()?;
             self.writer.renew()?;
@@ -367,9 +653,11 @@ impl Collector<'_> {
         // The state is only of use when the swaps before worked.
         self.gc.owner = 0;
         self.gc.condemned = Vec::new();
+        self.gc.condemned_snaps = Vec::new();
         match self.store.gc_state()? {
             Some((now, v)) if v == self.version => {
                 self.gc.doomed = now.doomed;
+                self.gc.doomed_snaps = now.doomed_snaps;
                 self.swap()
             }
             // Somebody took over, or a swap has an unknown result.
@@ -379,7 +667,7 @@ impl Collector<'_> {
 
     /// Step 11, and what an earlier collector left.
     fn delete_doomed(&mut self) -> Result<()> {
-        if self.gc.doomed.is_empty() {
+        if self.gc.doomed.is_empty() && self.gc.doomed_snaps.is_empty() {
             return Ok(());
         }
         for part in self.gc.doomed.clone().chunks(256) {
@@ -396,8 +684,88 @@ impl Collector<'_> {
             self.out.bytes += part.iter().map(|p| p.len).sum::<u64>();
             self.beat()?;
         }
+        for part in self.gc.doomed_snaps.clone().chunks(256) {
+            self.store
+                .again(|| self.store.packs.snap_remove(part))
+                .or_else(|e| match e.kind {
+                    ErrorKind::Ambiguous => self.store.packs.snap_remove(part),
+                    _ => Err(e),
+                })?;
+            self.out.snaps += part.len() as u64;
+            self.out.snap_bytes += part.iter().map(|p| p.len).sum::<u64>();
+            self.beat()?;
+        }
         self.gc.doomed = Vec::new();
+        self.gc.doomed_snaps = Vec::new();
         self.swap()
+    }
+
+    /// Step 5 for snapshot objects (D-16, D-08): the listed objects that no
+    /// live commit, lease or hold names (`kept`, step 4). Of these, one
+    /// stays when its writer writes it now: the origin in its tail is of a
+    /// live writer at its floor or above. One whose tail does not read stays
+    /// too, and is counted.
+    ///
+    /// The floor is from a lease read after the list. A writer keeps the
+    /// number of an object at its floor or above until the commit that names
+    /// the object is in its lease. So an object that is not of a live writer
+    /// here is named by a lease or a name that step 8 reads, or by nothing.
+    fn unnamed_snaps(&mut self, kept: &Kept) -> Result<Vec<SnapName>> {
+        let mut out = Vec::new();
+        for name in std::mem::take(&mut self.snaps) {
+            if kept.snaps.contains(&name) {
+                continue;
+            }
+            let Some(origin) = self.snap_origin(name)? else {
+                continue;
+            };
+            let floor = match self.floors.get(&origin.writer) {
+                Some(f) => *f,
+                None => {
+                    let f = self.floor_of(origin.writer)?;
+                    self.floors.insert(origin.writer, f);
+                    f
+                }
+            };
+            if floor.is_none_or(|f| origin.num < f) {
+                out.push(name);
+            }
+            self.beat()?;
+        }
+        Ok(out)
+    }
+
+    /// The origin in the tail of a snapshot object. `None`: it is gone, or
+    /// its tail does not read (counted in `snaps_damaged`).
+    fn snap_origin(&mut self, name: SnapName) -> Result<Option<Origin>> {
+        let store = self.store;
+        let read = |off: u64, buf: &mut [u8]| -> Result<()> {
+            let n = store.again(|| store.packs.snap_read(name, off, buf))?;
+            match n == buf.len() {
+                true => Ok(()),
+                false => Err(corrupt(format_args!("the snapshot object {name} is short"))),
+            }
+        };
+        match SnapshotReader::open(read, name.len, store.hasher) {
+            Ok(object) => Ok(Some(object.origin())),
+            Err(Error::Store(e)) if e.kind == ErrorKind::NotFound => Ok(None),
+            Err(Error::Store(e)) if e.kind == ErrorKind::Corrupt => {
+                self.out.snaps_damaged += 1;
+                Ok(None)
+            }
+            Err(Error::Corrupt(_)) => {
+                self.out.snaps_damaged += 1;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The floor of a writer from a read of its lease. `None`: it has no
+    /// lease, or it is a reader.
+    fn floor_of(&self, writer: WriterId) -> Result<Option<u64>> {
+        let found = self.lease(Space::Lease, writer.to_string())?;
+        Ok(found.filter(|f| !f.lease.reader).map(|f| f.lease.floor))
     }
 
     /// All leases, also those in branches.
@@ -461,18 +829,45 @@ impl Collector<'_> {
     }
 
     /// Looks at a lease. True: its owner counts as dead, and it was ended.
+    ///
+    /// Only row 1 ([`crate::liveness::LeaseHome::judge`]: the same kernel, a
+    /// free flock, the same digest) proves the owner dead, and ends the lease
+    /// at once. Any other lease, also row 2 (the same machine, another boot: a
+    /// clone that lives and renews only each `renew`), ends when its record
+    /// does not change for `expire`.
     fn look(&mut self, f: &Found) -> Result<bool> {
         let now = self.store.clock.now();
         let id = (f.space, f.key.clone(), f.lease.id);
-        let w = self.watch.entry(id).or_insert_with(|| Watch {
-            version: f.version.clone(),
-            since: now,
-        });
-        if w.version != f.version {
-            w.version = f.version.clone();
-            w.since = now;
-        }
-        if now - w.since < self.store.t.expire {
+        let since = if f.lease.reader {
+            // A hold: the time is kept in the store value of this process, so
+            // that it counts over rounds (see [`crate::HoldWatch`]).
+            let mut seen = self.store.holds.0.lock().unwrap();
+            let w = seen.entry(id).or_insert_with(|| (f.version.clone(), now));
+            if w.0 != f.version {
+                *w = (f.version.clone(), now);
+            }
+            w.1
+        } else {
+            let w = self.watch.entry(id).or_insert_with(|| Watch {
+                version: f.version.clone(),
+                since: now,
+            });
+            if w.version != f.version {
+                w.version = f.version.clone();
+                w.since = now;
+            }
+            w.since
+        };
+        let (verdict, proof) = match &self.store.lease_home {
+            Some(home) => home.judge(f.lease.id, f.lease.alive.as_ref()),
+            None => (Verdict::Unknown, None),
+        };
+        let most = match verdict {
+            Verdict::SameKernel => Duration::ZERO,
+            // Row 2 is no proof here: a live clone can renew only each `renew`.
+            Verdict::Restarted | Verdict::Unknown => self.store.t.expire,
+        };
+        if now - since < most {
             return Ok(false);
         }
         finish_tag(self.store, &f.lease)?;
@@ -490,8 +885,15 @@ impl Collector<'_> {
             Err(e) if e.kind == ErrorKind::CasConflict => return Ok(false),
             Err(e) => return Err(e.into()),
         }
-        if f.space == Space::Lease {
-            self.store.again(|| values.remove(f.space, &f.key))?;
+        match f.space {
+            Space::Lease => self.store.again(|| values.remove(f.space, &f.key))?,
+            // The marker of the branch writer: else it is found again as the
+            // lease of a dead writer, and waited for once more.
+            _ => drop_marker(self.store, f.lease.id),
+        }
+        // The record is gone: the lock file of its proof goes too.
+        if let Some(lock) = proof {
+            lock.remove();
         }
         self.out.expired += 1;
         Ok(true)
@@ -593,11 +995,26 @@ impl Collector<'_> {
         Ok(true)
     }
 
-    /// Step 2. Waits until each lease that is there now did something, or
-    /// counts as dead.
+    /// Step 2. Waits until each writer lease that is there now did something,
+    /// or counts as dead. A hold (the lease of a reader) is never waited for:
+    /// a hold keeps its commit as long as it is there (step 4 and step 8 read
+    /// it), so nothing here depends on it, and a live hold of a mount renews
+    /// only each 5 minutes. A dead hold is ended when this process saw its
+    /// record unchanged for `expire` over several rounds, or at once with the
+    /// proof of the same kernel (see [`Collector::look`]). A process that sees
+    /// a hold for the first time (a single `slicefs gc`) does not end it.
     fn expire(&mut self) -> Result<()> {
-        let mut left = self.leases()?;
+        let all = self.leases()?;
+        let (holds, mut left): (Vec<Found>, Vec<Found>) =
+            all.into_iter().partition(|f| f.lease.reader);
         left.retain(|f| f.lease.id != self.writer.id());
+        let mut present = HashSet::new();
+        for f in &holds {
+            present.insert((f.space, f.key.clone(), f.lease.id));
+            self.look(f)?;
+        }
+        // A hold that is gone (ended, or closed by its owner) is forgotten.
+        self.store.holds.0.lock().unwrap().retain(|k, _| present.contains(k));
         loop {
             let mut still = Vec::new();
             for f in left {
@@ -656,14 +1073,72 @@ impl Collector<'_> {
     /// the branches, then those of leases again. The saved packs come first.
     /// The roots go to sort files and each pack that a commit names to
     /// `on_pack`, so no commit stays in RAM. Names come one page at a time.
+    /// A digest of the live names goes to `names` when it is given.
+    ///
+    /// D-01 (O1): the packs of a commit with a snapshot object go to
+    /// `on_pack` with the flag `true`. They stay whole, and each object that
+    /// the commit reaches is in one of them, so the walk does not read the
+    /// nodes of that commit. A snapshot commit with a pack that `listed` does
+    /// not have (a pack that was moved before, or that came after the list) is
+    /// walked as any other commit.
+    ///
+    /// D-10: the packs of a commit come from its pack list, one page at a
+    /// time (`pack_list::commit_packs`), and the objects of the list (its
+    /// snapshot object, or its list object and the pages of an index) go to
+    /// `kept.snaps`. A list that is read once in a call is not read again. A
+    /// list that does not read is counted; its commit is walked.
     fn roots(
         &mut self,
         saved: Option<&mut BTreeSet<PackName>>,
         seeds: &mut Seeds,
-        on_pack: &mut dyn FnMut(&PackName),
+        mut names: Option<&mut NamesDigest>,
+        listed: &dyn Fn(&PackName) -> bool,
+        kept: &mut Kept,
+        on_pack: &mut dyn FnMut(&PackName, bool) -> Result<()>,
     ) -> Result<()> {
+        let store = self.store;
+        let mut damaged = 0u64;
+        // The lists that this call read, and whether a snapshot commit of the
+        // list can skip its walk.
+        let mut done: HashMap<(SnapName, bool), bool> = HashMap::new();
         let mut add = |c: &Commit, sure: bool, seeds: &mut Seeds| -> Result<()> {
-            c.packs.iter().for_each(&mut *on_pack);
+            let snap = c.snap.is_some();
+            let whole = match list_of(c).map(|name| (name, snap)) {
+                Some(key) if done.contains_key(&key) => done[&key],
+                key => {
+                    let mut all = true;
+                    let read = commit_objects(store, c, &mut |n| {
+                        kept.snaps.insert(n);
+                    })
+                    .and_then(|()| {
+                        commit_packs(store, c, &mut |page| {
+                            for p in page {
+                                on_pack(p, snap)?;
+                                all &= listed(p);
+                            }
+                            Ok(())
+                        })
+                    });
+                    match read {
+                        Ok(()) => {}
+                        Err(Error::Corrupt(_)) => {
+                            // The objects that it names stay; the walk keeps
+                            // what the commit reaches.
+                            kept.snaps.extend(list_of(c));
+                            damaged += 1;
+                            all = false;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    if let Some(key) = key {
+                        done.insert(key, all);
+                    }
+                    all
+                }
+            };
+            if snap && whole {
+                return Ok(());
+            }
             seeds.add(c, sure)
         };
         type Add<'a> = dyn FnMut(&Commit, bool, &mut Seeds) -> Result<()> + 'a;
@@ -686,6 +1161,27 @@ impl Collector<'_> {
         }
         of_leases(&leases, seeds, &mut add)?;
         drop(leases);
+        self.walk_names(&mut |space, key, head| {
+            if let Some(c) = head {
+                add(c, true, seeds)?;
+            }
+            if let Some(d) = names.as_deref_mut() {
+                d.fold(space, key, head);
+            }
+            Ok(())
+        })?;
+        of_leases(&self.leases()?, seeds, &mut add)?;
+        self.out.lists_damaged += damaged;
+        Ok(())
+    }
+
+    /// Calls `each` for each live name, tags first and then branches, with its
+    /// head commit (`None` for a branch with no commit). Names come one page at
+    /// a time. This is the one rule for what a live name is.
+    fn walk_names(
+        &mut self,
+        each: &mut OnName<'_>,
+    ) -> Result<()> {
         let page = self.store.t.page.max(1);
         for space in [Space::Name, Space::Branch] {
             let mut after: Option<String> = None;
@@ -699,18 +1195,18 @@ impl Collector<'_> {
                     if len <= TOMBSTONE {
                         continue;
                     }
-                    let c = match space {
+                    let head = match space {
                         Space::Name => match self.store.get_tag(&key)? {
-                            Some((Tag::Live(c), _)) => Some(c),
+                            Some((Tag::Live(c), _)) => Some(Some(c)),
                             _ => None,
                         },
                         _ => match self.store.get_branch(&key)? {
-                            Some((Some(b), _)) => b.head,
+                            Some((Some(b), _)) => Some(b.head),
                             _ => None,
                         },
                     };
-                    if let Some(c) = c {
-                        add(&c, true, seeds)?;
+                    if let Some(head) = head {
+                        each(space, &key, head.as_ref())?;
                     }
                 }
                 self.beat()?;
@@ -719,7 +1215,17 @@ impl Collector<'_> {
                 }
             }
         }
-        of_leases(&self.leases()?, seeds, &mut add)
+        Ok(())
+    }
+
+    /// The digest of the live names, with no read of the leases.
+    fn live_names_digest(&mut self) -> Result<NamesDigest> {
+        let mut digest = NamesDigest::default();
+        self.walk_names(&mut |space, key, head| {
+            digest.fold(space, key, head);
+            Ok(())
+        })?;
+        Ok(digest)
     }
 
     /// Step 3: the packs, the places of all objects, and an index of them.
@@ -730,49 +1236,73 @@ impl Collector<'_> {
             listed.push(l);
             Ok(())
         })?;
-        // A list can leave a lease out, a read cannot.
-        self.writers.extend(listed.iter().map(|l| l.name.writer));
+        // The snapshot objects, also before the leases (D-16).
+        let mut snaps = Vec::new();
+        self.store.packs.snap_each(&mut |n| {
+            snaps.push(n);
+            Ok(())
+        })?;
+        self.snaps = snaps;
+        // After the lists: the leases. A list can leave a lease out, a read
+        // cannot, so the lease of a writer that a tail names and that is not
+        // in the list is read when the tail is read (also after the list).
         let leases = self.leases()?;
-        let floors: HashMap<WriterId, u64> = leases
+        let mut floors: HashMap<WriterId, Option<u64>> = leases
             .iter()
             .filter(|f| !f.lease.reader)
-            .map(|f| (f.lease.id, f.lease.floor))
+            .map(|f| (f.lease.id, Some(f.lease.floor)))
             .collect();
         let mut packs = Vec::new();
         let mut at = HashMap::new();
         for l in &listed {
-            let of_writer = floors.get(&l.name.writer).is_some_and(|f| l.name.num >= *f);
             at.insert(l.name, packs.len());
             packs.push(Pack {
                 name: l.name,
-                look: match (of_writer, l.sure) {
-                    (true, _) => Look::OfWriter,
-                    (_, false) => Look::NotSure,
-                    _ => Look::Good,
-                },
+                look: if l.sure { Look::Good } else { Look::NotSure },
+                full: false,
+                named: false,
+                frozen: false,
             });
         }
         let scratch = Arc::new(TempScratch::new(&self.store.scratch));
-        let mut index = Index::new(scratch, self.store.t.index_in_ram);
+        let mut index = Index::new(scratch, self.store.t.index_in_ram, self.store.t.index_cache);
         let mut places = self.sorter("places")?;
         // In parts, so that this collector can show that it lives.
         let names: Vec<PackName> = listed.iter().map(|l| l.name).collect();
         for part in names.chunks(64) {
-            let mut damaged = 0;
-            self.store.tables(part, &mut |name, table| {
+            let mut unread = 0;
+            let mut seen = BTreeSet::new();
+            let this = &*self;
+            this.store.tables(part, &mut |name, table| {
                 let n = at[&name];
-                let Some(entries) = table else {
-                    if packs[n].look != Look::OfWriter {
-                        packs[n].look = Look::Damaged;
-                        damaged += 1;
-                    }
+                // The writer and the number of the pack come only from its
+                // tail: a hash key names no writer. A pack whose table does
+                // not read has no known writer, so it stays.
+                let Some(Table { origin, entries }) = table else {
+                    packs[n].look = Look::Unread;
+                    unread += 1;
                     return Ok(());
                 };
+                seen.insert(origin.writer);
+                let floor = match floors.get(&origin.writer) {
+                    Some(f) => *f,
+                    None => {
+                        let f = this.floor_of(origin.writer)?;
+                        floors.insert(origin.writer, f);
+                        f
+                    }
+                };
+                // A pack of a live writer is not looked at when its number is
+                // at the floor or higher.
+                if floor.is_some_and(|f| origin.num >= f) {
+                    packs[n].look = Look::OfWriter;
+                }
                 let good = match packs[n].look {
                     Look::OfWriter => OF_WRITER,
                     Look::NotSure => NOT_SURE,
                     _ => GOOD,
                 };
+                packs[n].full = full_class(&this.store.t, &entries);
                 for (id, l) in entries {
                     places.push(place(&id, good, n, l.stored))?;
                     let pack = n as u64;
@@ -780,29 +1310,76 @@ impl Collector<'_> {
                 }
                 Ok(())
             })?;
-            self.out.damaged += damaged;
+            self.writers.extend(seen);
+            self.out.damaged += unread;
             self.beat()?;
         }
+        self.floors = floors;
         Ok((packs, index, places))
     }
 
+    /// Step 4 (D-10): walks the sorted names of the named packs along the
+    /// listed packs in the order of their names (`order`, [`by_name`]), and
+    /// sets the flags of each listed one. A name that is not listed is of a
+    /// pack that came after the list: its table is read, in parts of 64.
+    /// `left` names of `named` are in RAM (a sort that did not spill);
+    /// `peak` gets the most names in RAM.
+    fn join_named(
+        &mut self,
+        packs: &mut Vec<Pack>,
+        places: &mut Sorter<PLACE>,
+        order: &[usize],
+        named: &SortedFile<NAMED>,
+        left: usize,
+        peak: &mut usize,
+    ) -> Result<()> {
+        let mut names = Names::new(named)?;
+        let mut late = Vec::new();
+        let mut at = 0;
+        while let Some((name, frozen)) = names.next()? {
+            match listed_at(packs, order, &mut at, &name) {
+                Some(n) => {
+                    packs[n].named = true;
+                    packs[n].frozen = frozen;
+                }
+                None => {
+                    late.push((name, frozen));
+                    *peak = (*peak).max(left + late.len());
+                    if late.len() == 64 {
+                        self.late_packs(packs, places, &late)?;
+                        late.clear();
+                    }
+                }
+            }
+        }
+        self.late_packs(packs, places, &late)
+    }
+
     /// Commits can have come after the list of packs. Their packs stay, and
-    /// their objects are not missing.
+    /// their objects are not missing. `late`: the names, and true for one
+    /// that a live snapshot commit names.
     fn late_packs(
         &mut self,
         packs: &mut Vec<Pack>,
         places: &mut Sorter<PLACE>,
-        late: BTreeSet<PackName>,
+        late: &[(PackName, bool)],
     ) -> Result<()> {
-        let late: Vec<PackName> = late.into_iter().collect();
-        for part in late.chunks(64) {
+        if late.is_empty() {
+            return Ok(());
+        }
+        let frozen: HashMap<PackName, bool> = late.iter().copied().collect();
+        let names: Vec<PackName> = late.iter().map(|l| l.0).collect();
+        for part in names.chunks(64) {
             self.store.tables(part, &mut |name, table| {
                 // One that is gone was moved.
-                let Some(entries) = table else { return Ok(()) };
+                let Some(Table { entries, .. }) = table else { return Ok(()) };
                 let n = packs.len();
                 packs.push(Pack {
                     name,
                     look: Look::OfWriter,
+                    full: full_class(&self.store.t, &entries),
+                    named: true,
+                    frozen: frozen[&name],
                 });
                 for (id, l) in entries {
                     places.push(place(&id, OF_WRITER, n, l.stored))?;
@@ -897,17 +1474,30 @@ impl Collector<'_> {
 
     /// Gives each live object to one pack. Gives the live bytes of the packs,
     /// and the number of live objects that no pack has.
+    ///
+    /// An object counts for one pack only. With `full` (see
+    /// [`Collector::full`]) it is the pack that [`holder`] chooses, so the
+    /// count does not depend on the order of the list; with `None` it is the
+    /// first one.
     fn count(
         &self,
         packs: &[Pack],
         places: &SortedFile<PLACE>,
         live: &Live,
+        full: Option<&Full>,
     ) -> Result<(Vec<u64>, u64)> {
         let mut bytes = vec![0u64; packs.len()];
         let mut missing = 0;
         join(places, live, &mut |_, at| {
-            match at.first() {
-                Some((_, n, stored)) => bytes[*n] += u64::from(*stored) + ENTRY as u64,
+            let n = match full {
+                Some(full) => holder(packs, full, at),
+                None => at.first().map(|a| a.1),
+            };
+            match n {
+                Some(n) => {
+                    let stored = at.iter().find(|a| a.1 == n).map_or(0, |a| a.2);
+                    bytes[n] += u64::from(stored) + ENTRY as u64;
+                }
                 None => missing += 1,
             }
             Ok(())
@@ -915,18 +1505,42 @@ impl Collector<'_> {
         Ok((bytes, missing))
     }
 
-    /// Step 5: the packs to condemn.
-    fn pick(&self, packs: &[Pack], live: &[u64], missing: u64) -> Vec<usize> {
-        let small = |p: &Pack| p.name.len < self.store.t.pack_bytes as u64 / 8;
-        let good = |p: &&Pack| p.look == Look::Good;
-        let merge = packs.iter().filter(good).filter(|p| small(p)).count() >= self.o.small_packs;
+    /// What [`holder`] needs of each pack.
+    fn full(&self, packs: &[Pack], places: &SortedFile<PLACE>, live: &Live) -> Result<Full> {
+        let mut bytes = vec![0u64; packs.len()];
+        join(places, live, &mut |_, at| {
+            for (_, n, stored) in at {
+                bytes[*n] += u64::from(*stored) + ENTRY as u64;
+            }
+            Ok(())
+        })?;
+        let named = packs.iter().map(|p| p.named).collect();
+        Ok(Full { bytes, named })
+    }
+
+    /// Step 5: the packs to condemn. A frozen pack (one that a live snapshot
+    /// commit names) is never one of them.
+    ///
+    /// Small packs are merged when there are `small_packs` of them. A small
+    /// pack is below an eighth of `pack_bytes` and below half of the limit of
+    /// the small class, and is not full for its class (#521). The small class
+    /// fills a pack to about its limit, so a full small pack is not small.
+    fn pick(&self, packs: &[Pack], live: &[u64]) -> Vec<usize> {
+        let t = &self.store.t;
+        let class = (t.small_pack_bytes.min(t.pack_bytes) as u64).min(self.store.packs.max_pack());
+        let line = (t.pack_bytes as u64 / 8).min(class / 2);
+        let small = |p: &Pack| !p.full && p.name.len < line;
+        let free = |p: &&Pack| p.look == Look::Good && !p.frozen;
+        let merge = packs.iter().filter(free).filter(|p| small(p)).count() >= self.o.small_packs;
         let mut out = Vec::new();
         for (n, p) in packs.iter().enumerate() {
+            if p.frozen {
+                continue;
+            }
             let dead = p.name.len.saturating_sub(live[n] + TAIL as u64);
             let many = dead > 0 && dead.saturating_mul(self.o.dead_one_of) >= p.name.len;
             let take = match p.look {
-                Look::OfWriter => false,
-                Look::Damaged => missing == 0,
+                Look::OfWriter | Look::Unread => false,
                 Look::NotSure => true,
                 Look::Good => live[n] == 0 || many || (merge && small(p)),
             };
@@ -978,7 +1592,7 @@ impl Collector<'_> {
                 continue;
             }
             if table.as_ref().is_none_or(|t| t.0 != n) {
-                let entries = self.store.table(packs[n].name)?.unwrap_or_default();
+                let entries = self.store.table(packs[n].name)?.map(|t| t.entries).unwrap_or_default();
                 table = Some((n, entries.into_iter().collect()));
                 self.beat()?;
             }
@@ -999,30 +1613,31 @@ impl Collector<'_> {
         let mut out = Vec::new();
         for name in self.writer.own_packs() {
             let t = self.store.table(name)?;
-            out.push((name, t.ok_or_else(|| corrupt("a new pack is gone"))?));
+            out.push((name, t.ok_or_else(|| corrupt("a new pack is gone"))?.entries));
         }
         Ok(out)
     }
 
-    /// Step 9: the packs to doom, and where the live objects of them are.
+    /// Step 9: the packs to doom, and where the live objects of them are. A
+    /// pack that a lease saved or that a live snapshot commit names (`frozen`,
+    /// by pack, from step 8) stays.
     #[allow(clippy::type_complexity, reason = "the packs and their places")]
     fn decide(
         &self,
         packs: &[Pack],
         condemned: &[usize],
         saved: &BTreeSet<PackName>,
+        frozen: &[bool],
         places: &SortedFile<PLACE>,
         live: &Live,
     ) -> Result<(Vec<PackName>, BTreeMap<PackName, BTreeSet<PackName>>)> {
         let mut go: BTreeSet<usize> = condemned.iter().copied().collect();
-        go.retain(|n| !saved.contains(&packs[*n].name));
-        let mut missing = false;
+        go.retain(|n| !saved.contains(&packs[*n].name) && !frozen[*n]);
         // A pack that stays counts for all objects, so more than one look can
         // be needed until nothing changes. Each look can only let more stay.
         loop {
             let before = go.len();
             join(places, live, &mut |_, at| {
-                missing |= at.is_empty();
                 let stays = |n: &usize, good: u8| !go.contains(n) && good != NOT_SURE;
                 if !at.iter().any(|(good, n, _)| stays(n, *good)) {
                     // The best one stays.
@@ -1035,9 +1650,6 @@ impl Collector<'_> {
             if go.len() == before {
                 break;
             }
-        }
-        if missing {
-            go.retain(|n| packs[*n].look != Look::Damaged);
         }
         let mut moved: BTreeMap<PackName, BTreeSet<PackName>> = BTreeMap::new();
         join(places, live, &mut |_, at| {
@@ -1057,7 +1669,7 @@ impl Collector<'_> {
 
     /// Says where the objects of a pack are, before it is doomed.
     fn write_moved(&mut self, name: PackName, mut to: BTreeSet<PackName>) -> Result<()> {
-        let key = encode(&name.to_string());
+        let key = name.key.to_string();
         loop {
             let old = self.store.get(Space::Moved, &key)?;
             let version = match &old {
@@ -1082,17 +1694,17 @@ impl Collector<'_> {
     /// commits are read after the records: a commit names a deleted pack only
     /// when the one before it did.
     fn clean_moved(&mut self) -> Result<()> {
-        let mut moved: BTreeMap<PackName, Vec<PackName>> = BTreeMap::new();
+        // A record is keyed by the key of the pack (`<hex>`), with no length.
+        let mut moved: BTreeMap<PackKey, Vec<PackName>> = BTreeMap::new();
         let mut keys = Vec::new();
         self.store.keys(Space::Moved, "", &mut |key, _| {
             keys.push(key);
             Ok(())
         })?;
         for key in keys {
-            let name = decode(&key).and_then(|t| PackName::parse(&t));
-            let name = name.ok_or_else(|| corrupt("the key of a moved pack"))?;
-            if let Some(to) = self.store.moved(name)? {
-                moved.insert(name, to);
+            let pack = PackKey::parse(&key).ok_or_else(|| corrupt("the key of a moved pack"))?;
+            if let Some((v, _)) = self.store.get(Space::Moved, &key)? {
+                moved.insert(pack, moved_from_bytes(&v)?);
             }
             self.beat()?;
         }
@@ -1101,32 +1713,62 @@ impl Collector<'_> {
         }
         let mut there = HashSet::new();
         self.store.packs.each(&mut |l| {
-            there.insert(l.name);
+            there.insert(l.name.key);
             Ok(())
         })?;
-        let mut need: BTreeSet<PackName> = BTreeSet::new();
-        let mut todo: Vec<PackName> = Vec::new();
+        let mut need: BTreeSet<PackKey> = BTreeSet::new();
+        let mut todo: Vec<PackKey> = Vec::new();
         let mut seeds = self.seeds()?;
-        self.roots(None, &mut seeds, &mut |p| {
-            if moved.contains_key(p) {
-                todo.push(*p);
+        let mut kept = Kept::default();
+        self.roots(None, &mut seeds, None, &|_| false, &mut kept, &mut |p, _| {
+            if moved.contains_key(&p.key) {
+                todo.push(p.key);
             }
+            Ok(())
         })?;
         while let Some(p) = todo.pop() {
             if need.insert(p) {
-                todo.extend(moved[&p].iter().filter(|t| moved.contains_key(t)));
+                let to = moved[&p].iter().map(|t| t.key);
+                todo.extend(to.filter(|t| moved.contains_key(t)));
             }
         }
-        for name in moved.into_keys() {
+        for pack in moved.into_keys() {
             // A pack that is still there was not doomed.
-            if !need.contains(&name) && !there.contains(&name) {
-                let key = encode(&name.to_string());
+            if !need.contains(&pack) && !there.contains(&pack) {
+                let key = pack.to_string();
                 let values = &self.store.values;
                 self.store.again(|| values.remove(Space::Moved, &key))?;
             }
         }
         Ok(())
     }
+}
+
+/// Of each pack: its live bytes when each live object counts for every pack
+/// that has it, and if a live commit names it.
+struct Full {
+    bytes: Vec<u64>,
+    named: Vec<bool>,
+}
+
+/// The pack that a live object counts for, so that the count does not depend
+/// on the order of the list (the order of the keys). Of the best class:
+///
+/// 1. the one with the fewest dead bytes. A copy that the collector made holds
+///    only live objects, so it wins over the pack that it copied from: that
+///    pack then has nothing live, and a later round does not copy the same
+///    objects again (#325);
+/// 2. the longer one. A merge of small packs that the collector made wins
+///    over the small packs, also when live commits name them and not the
+///    merge;
+/// 3. one that a live commit names. Two writers that stored equal objects
+///    have two packs of equal length (K1): the one of the live commit stays;
+/// 4. the first one.
+fn holder(packs: &[Pack], full: &Full, at: &[(u8, usize, u32)]) -> Option<usize> {
+    let best = at.first()?.0;
+    let dead = |n: usize| packs[n].name.len.saturating_sub(full.bytes[n] + TAIL as u64);
+    let rank = |n: usize| (dead(n), std::cmp::Reverse(packs[n].name.len), !full.named[n], n);
+    at.iter().take_while(|a| a.0 == best).map(|a| a.1).min_by_key(|n| rank(*n))
 }
 
 /// Reads nodes for the walk.
@@ -1147,7 +1789,7 @@ impl Nodes<'_> {
             };
             let name = packs[l.pack as usize];
             let stored = read_stored(self.store, name, id, &l)?;
-            Ok(stored.and_then(|s| check(id, &l, &s)))
+            Ok(stored.and_then(|s| check(self.store.hasher, id, &l, &s)))
         };
         if let Some(d) = one(&self.packs, self.index)? {
             return Ok(d);
@@ -1162,7 +1804,7 @@ impl Nodes<'_> {
         }
         // A commit that came after the list, or one wrong copy.
         let scratch = Arc::new(TempScratch::new(&self.store.scratch));
-        let mut index = Index::new(scratch, self.store.t.index_in_ram);
+        let mut index = Index::new(scratch, self.store.t.index_in_ram, self.store.t.index_cache);
         let mut names = Vec::new();
         self.store.packs.each(&mut |l| {
             names.push(l.name);
@@ -1171,12 +1813,12 @@ impl Nodes<'_> {
         let mut packs = Vec::new();
         let mut found = None;
         self.store.tables(&names, &mut |name, table| {
-            for (i, l) in table.unwrap_or_default() {
+            for (i, l) in table.map(|t| t.entries).unwrap_or_default() {
                 let pack = packs.len() as u64;
                 index.add(i, Loc { pack, ..l })?;
                 if i == *id && found.is_none() {
                     let stored = read_stored(self.store, name, id, &l)?;
-                    found = stored.and_then(|s| check(id, &l, &s));
+                    found = stored.and_then(|s| check(self.store.hasher, id, &l, &s));
                 }
             }
             packs.push(name);
@@ -1230,7 +1872,9 @@ fn read_stored(store: &Store, pack: PackName, id: &ObjectId, l: &Loc) -> Result<
     let mut buf = vec![0; l.stored as usize];
     for _ in 0..3 {
         match store.again(|| store.packs.read(pack, u64::from(l.off), &mut buf)) {
-            Ok(n) if n == buf.len() && check(id, l, &buf).is_some() => return Ok(Some(buf)),
+            Ok(n) if n == buf.len() && check(store.hasher, id, l, &buf).is_some() => {
+                return Ok(Some(buf));
+            }
             Err(e) if !matches!(e.kind, ErrorKind::Corrupt | ErrorKind::NotFound) => {
                 return Err(e.into());
             }
@@ -1271,6 +1915,10 @@ fn has<const N: usize>(files: &mut [Cursor<N>], rec: &[u8; N]) -> Result<bool> {
 }
 
 /// Takes a live id and its places.
+/// What `walk_names` calls for each live name: its space, its name and its
+/// head commit (`None` for a branch with no commit).
+type OnName<'a> = dyn FnMut(Space, &str, Option<&Commit>) -> Result<()> + 'a;
+
 type OnPlaces<'a> = dyn FnMut(&[u8; ID], &[(u8, usize, u32)]) -> Result<()> + 'a;
 
 /// Gives each live id, one time, with its places: how good, the pack and the
@@ -1312,7 +1960,148 @@ mod tests {
     use crate::conformance::model::{options, store};
     use crate::conformance::sim::{Fate, Sim};
     use crate::conformance::{TestRefs, blob};
-    use crate::pack::object_id;
+    use crate::pack::{Origin, object_id};
+
+    /// Writes a pack of one object with this origin, under the hash of its
+    /// bytes. `bad`: a pack whose table does not read.
+    fn put_pack(s: &Store, origin: Origin, bad: bool) -> PackName {
+        let obj = blob(origin.num + 1000);
+        let mut data = obj.clone();
+        let loc = Loc {
+            pack: 0,
+            off: 0,
+            stored: obj.len() as u32,
+            raw: obj.len() as u32,
+            kind: 0,
+        };
+        crate::pack::seal(&mut data, &[(object_id(&obj), loc)], origin);
+        if bad {
+            *data.last_mut().unwrap() ^= 1;
+        }
+        let name = PackName {
+            key: PackKey(crate::pack::key_of(s.hasher, &data).0),
+            len: data.len() as u64,
+        };
+        s.packs.write(name, &data).unwrap();
+        name
+    }
+
+    /// D-16, step 3: the collector finds the writer and the number of a pack
+    /// in its tail, and reads the lease of that writer also when no list
+    /// shows it. A pack at the floor or above is of the writer; one below is
+    /// judged as any other. A pack whose table does not read has no known
+    /// writer: it is `Unread` (never condemned) and counted, at any number.
+    #[test]
+    fn a_pack_of_a_live_writer_is_kept_by_its_tail() {
+        let sim = Sim::new(1, |_, _| Fate::Go);
+        let s = store(&sim.outside());
+        let x = WriterId(0x5eed);
+        let lease = Lease {
+            id: x,
+            floor: 5,
+            ..Lease::default()
+        };
+        swap_sure(&*s.values, Space::Lease, &x.to_string(), None, &lease.to_bytes()).unwrap();
+        sim.hide(&format!("lease/{x}"));
+        let origin = |num| Origin { writer: x, num };
+        let below = put_pack(&s, origin(4), false);
+        let at = put_pack(&s, origin(5), false);
+        let above = put_pack(&s, origin(6), false);
+        let bad_below = put_pack(&s, origin(3), true);
+        let bad_above = put_pack(&s, origin(7), true);
+        let writer = Writer::open_bare(&s).unwrap();
+        let gc = acquire(&s, writer.id()).unwrap();
+        let (stop, o) = (AtomicBool::new(false), options());
+        let mut c = Collector {
+            store: &s,
+            refs: &TestRefs,
+            o: &o,
+            stop: &stop,
+            gc: gc.0,
+            version: gc.1,
+            writer,
+            beaten: s.clock.now(),
+            watch: HashMap::new(),
+            writers: BTreeSet::new(),
+            floors: HashMap::new(),
+            snaps: Vec::new(),
+            out: Collected::default(),
+            named_peak: 0,
+        };
+        assert!(c.leases().unwrap().iter().all(|f| f.lease.id != x), "no list shows the lease");
+        let (packs, _, _) = c.packs().unwrap();
+        let look = |name: PackName| packs.iter().find(|p| p.name == name).unwrap().look;
+        assert!(look(below) == Look::Good, "below the floor");
+        assert!(look(at) == Look::OfWriter, "at the floor");
+        assert!(look(above) == Look::OfWriter, "above the floor");
+        assert!(look(bad_below) == Look::Unread, "a damaged pack below the floor");
+        assert!(look(bad_above) == Look::Unread, "a damaged pack above the floor");
+        assert!(c.writers.contains(&x), "the writer of the tails");
+        assert_eq!(c.out.damaged, 2);
+        let live = vec![0; packs.len()];
+        let picked = c.pick(&packs, &live);
+        let name = |n: &usize| packs[*n].name;
+        assert!(picked.iter().map(name).all(|p| p != bad_below && p != bad_above), "an unread pack is never condemned");
+        assert!(picked.iter().map(name).any(|p| p == below), "a dead pack below the floor is condemned");
+        c.free().unwrap();
+        c.writer.close().unwrap();
+    }
+
+    /// #325 and K1 with pack keys: the list order is the order of the hashes.
+    /// A live object that is in a copy and in the pack it came from counts for
+    /// the copy in both orders; of two equal packs, for the one that a live
+    /// commit names; full small packs count for their longer merge.
+    #[test]
+    fn a_live_object_counts_for_its_copy_in_any_order() {
+        let pack = |n: u8, len: u64| Pack {
+            name: PackName { key: PackKey([n; storage::PACK_KEY]), len },
+            look: Look::Good,
+            full: false,
+            named: false,
+            frozen: false,
+        };
+        let (live, copy, source) = (414, 470, 607);
+        for flip in [false, true] {
+            let mut packs = vec![pack(1, source), pack(2, copy)];
+            if flip {
+                packs.reverse();
+            }
+            let at_copy = usize::from(!flip);
+            // A live commit names the source, not the copy: fewer dead bytes
+            // come first.
+            let named = (0..2).map(|n| n != at_copy).collect();
+            let full = Full { bytes: vec![live; 2], named };
+            let at = [(GOOD, 0, 100), (GOOD, 1, 100)];
+            assert_eq!(holder(&packs, &full, &at), Some(at_copy), "flip {flip}");
+            // A better class wins first.
+            let at = [(GOOD, 1 - at_copy, 100), (OF_WRITER, at_copy, 100)];
+            assert_eq!(holder(&packs, &full, &at), Some(1 - at_copy), "flip {flip}");
+        }
+        // K1: two equal packs; the one that a live commit names wins.
+        for named in [0, 1] {
+            let packs = vec![pack(1, copy), pack(2, copy)];
+            let full = Full { bytes: vec![live; 2], named: vec![named == 0, named == 1] };
+            let at = [(GOOD, 0, 100), (GOOD, 1, 100)];
+            assert_eq!(holder(&packs, &full, &at), Some(named), "named {named}");
+        }
+        // Two small packs with only live objects, and their merge.
+        let fits = |len: u64| len - TAIL as u64;
+        for flip in [false, true] {
+            let mut packs = vec![pack(1, 300), pack(2, 300), pack(3, 544)];
+            if flip {
+                packs.reverse();
+            }
+            let bytes = packs.iter().map(|p| fits(p.name.len)).collect();
+            let merge = if flip { 0 } else { 2 };
+            // Live commits name the small packs, not the merge.
+            let named = (0..3).map(|n| n != merge).collect();
+            let full = Full { bytes, named };
+            let at = [(GOOD, 0, 10), (GOOD, 1, 10), (GOOD, 2, 10)];
+            assert_eq!(holder(&packs, &full, &at), Some(merge), "flip {flip}");
+        }
+        let none = Full { bytes: Vec::new(), named: Vec::new() };
+        assert_eq!(holder(&[], &none, &[]), None);
+    }
 
     /// Finding 5. Holds of commits that are gone: the collector lists the
     /// packs one time in a walk, not one time for each of them.
@@ -1333,7 +2122,8 @@ mod tests {
             kind: 1,
             note: Vec::new(),
             cover: None,
-            packs: Vec::new(),
+            snap: None,
+            list: None,
         };
         let lease = Lease {
             id: WriterId(77),

@@ -1,0 +1,131 @@
+name: Release
+
+# Fixture of scripts/release/check-workflow.py: a release.yml that passes every rule.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run writes nothing"
+        type: choice
+        options:
+          - dry-run
+          - release
+        default: dry-run
+      version:
+        description: "Tag"
+        required: false
+        default: ""
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - ".github/workflows/release*.yml"
+      - "scripts/release/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decide
+        env:
+          IN_VERSION: ${{ inputs.version }}
+        run: bash scripts/release/plan.sh
+  check:
+    needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "one"
+          echo "two # not a comment"
+  audit:
+    needs: [plan, check]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo audit
+  linux:
+    needs: [plan, check]
+    uses: ./.github/workflows/release-linux.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      full: ${{ needs.plan.outputs.full }}
+      release: ${{ needs.plan.outputs.release }}
+  dist:
+    needs: [plan, check, linux]
+    uses: ./.github/workflows/release-dist.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      full: ${{ needs.plan.outputs.full }}
+      release: ${{ needs.plan.outputs.release }}
+  bench:
+    needs: [plan, check, linux]
+    if: needs.plan.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo bench
+  attest:
+    needs: [plan, linux, dist]
+    if: needs.plan.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - run: echo attest
+  draft:
+    needs: [plan, check, audit, bench, linux, dist, attest]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - run: echo draft
+  tag:
+    needs: [plan, check, audit, bench, linux, dist, attest, draft]
+    if: ${{ needs.plan.outputs.release == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - run: echo tag
+  publish:
+    needs:
+      - plan
+      - check
+      - audit
+      - bench
+      - linux
+      - dist
+      - attest
+      - draft
+      - tag
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - run: echo publish
+  image-push:
+    needs: [plan, check, audit, bench, linux, dist, attest, draft, tag, publish]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-amd64
+          path: images
+      - name: Push the saved images
+        env:
+          TAG: ${{ needs.plan.outputs.version }}
+        run: bash scripts/release/image.sh push

@@ -1,10 +1,10 @@
 ---
 schema_version: 1
-open_count: 2
+open_count: 3
 waived_count: 0
 fixed_count: 2
-total_count: 4
-last_updated: 2026-12-01T11:16:09.123Z
+total_count: 5
+last_updated: 2026-12-06T01:09:22.023Z
 ---
 
 # Broken Windows Ledger
@@ -19,6 +19,7 @@ last_updated: 2026-12-01T11:16:09.123Z
 | 2 | 19 | deviation | crates/slicefs-cli/src/filesystem.rs |  | 19-14: hard_cap() is limit + limit/GROW_DIV + 2*REBASE_STEP, not the planned limit + 2*REBASE_STEP; a switch above the cap pays one large gate step (owner choice) | open |  | 2026-11-22T21:23:38.007Z |  |
 | 3 | 34 | deviation | docs/user/roots.md |  | roots.md 'At the unmount' (34-06 interim: unmount keeps the temp ref) becomes false at 34-07; 34-07 must replace it and add the unmount clause to the --temp help in cli.rs | fixed |  | 2026-12-01T09:48:10.784Z | 2026-12-01T10:24:38.253Z |
 | 4 | 34 | deviation | docs/user/roots.md |  | 34-07: roots.md 'At the unmount' says a kept temp ref (a mount that did not end cleanly) has no end time, and the kept-ref note has no end-time clause; 34-08 (sweep_temp_refs) must change both texts | fixed |  | 2026-12-01T10:24:38.716Z | 2026-12-01T11:16:09.123Z |
+| 5 | 41 | skipped-test | crates/slicefs-cli/tests/temp_branch_tests.rs |  | 41-20: a_crashed_temp_mount_is_removed_by_the_expiry_sweep is ignored (needs plan 41-35 liveness proof); the sweep, root keep and root delete treat the lease of a killed temp mount as live | open |  | 2026-12-06T01:09:22.023Z |  |
 
 ````json
 [
@@ -73,6 +74,19 @@ last_updated: 2026-12-01T11:16:09.123Z
     "recorded_at": "2026-12-01T10:24:38.716Z",
     "resolved_at": "2026-12-01T11:16:09.123Z",
     "milestone": "v2.4"
+  },
+  {
+    "id": 5,
+    "kind": "skipped-test",
+    "phase": "41",
+    "file": "crates/slicefs-cli/tests/temp_branch_tests.rs",
+    "line": null,
+    "description": "41-20: a_crashed_temp_mount_is_removed_by_the_expiry_sweep is ignored (needs plan 41-35 liveness proof); the sweep, root keep and root delete treat the lease of a killed temp mount as live",
+    "status": "open",
+    "reason": "",
+    "recorded_at": "2026-12-06T01:09:22.023Z",
+    "resolved_at": null,
+    "milestone": "v2.5"
   }
 ]
 ````

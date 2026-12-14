@@ -152,17 +152,28 @@ impl NodeCache {
 pub struct Ctx<'s> {
     pub(crate) store: &'s ChunkStore,
     pub(crate) cache: Option<&'s NodeCache>,
+    /// The engine kind of the nodes that a write makes (`ChunkStore::put_kind`).
+    /// 0 is a plain tree, as in the tests of this crate; the four maps of
+    /// `metadata` have kinds 4, 6, 7 and 8.
+    pub(crate) kind: u8,
 }
 
 impl<'s> Ctx<'s> {
     /// A context with an optional cache.
     pub fn new(store: &'s ChunkStore, cache: Option<&'s NodeCache>) -> Self {
-        Self { store, cache }
+        Self { store, cache, kind: 0 }
     }
 
     /// A context without a cache: every load reads the store.
     pub fn uncached(store: &'s ChunkStore) -> Self {
-        Self { store, cache: None }
+        Self { store, cache: None, kind: 0 }
+    }
+
+    /// The same context, with the nodes of a write made as objects of `kind`:
+    /// the engine records the links of each node with it.
+    #[must_use]
+    pub fn with_kind(self, kind: u8) -> Self {
+        Self { kind, ..self }
     }
 }
 
@@ -170,11 +181,11 @@ impl<'s> Ctx<'s> {
 mod tests {
     use super::*;
     use crate::{apply_in, build, get_in, iter_in, Config, Edit};
-    use chunk_store::mem::MemIo;
     use chunk_store::Options;
+    use storage::mem_shared::MemShared;
 
     fn mem_store() -> ChunkStore {
-        ChunkStore::open_with(Arc::new(MemIo::new()), Options { zstd_level: 0, ..Options::default() }).unwrap()
+        ChunkStore::on_mem(Arc::new(MemShared::new()), Options { zstd_level: 0, ..Options::default() }).unwrap()
     }
 
     fn entries(n: usize, stride: usize) -> Vec<(Vec<u8>, Vec<u8>)> {

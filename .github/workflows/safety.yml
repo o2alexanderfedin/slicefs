@@ -6,16 +6,30 @@ name: Safety
 # checks any branch earlier. A v* tag pushed by hand, not by release.yml,
 # also runs it, but then the tag exists already. Each job runs one
 # script of scripts/safety/, so a developer runs the same command locally.
+# Each job keeps the full output of its script as the artifact safety-<job>
+# (safety-clippy-linux, safety-clippy-macos), also when the job fails; the
+# coverage artifact also has the lcov file and the HTML pages. The release
+# run makes SAFETY-REPORT.md from them (scripts/release/safety-report.sh).
 # The tool pins are only in the `env:` block below (scripts/safety/toolchains.sh
 # reads them from here). The job names are the check names for branch
 # protection (an owner step). Jobs have no `needs:`: they run in parallel,
 # each with its own time limit. Limit rule (Phase 21.2, D-03): twice the
 # longest green runner time of the job, rounded up to 5 minutes, at least 10.
+#
+# Each night the workflow also runs on develop (02:47 UTC, after the crash
+# run of crash.yml starts). A failure then shows the next day, not on the day
+# of a release: on 2026-12-09 a coverage failure was found eight days after
+# the last run. GitHub runs a schedule only from the copy of this file on the
+# default branch (main), so the night run starts after the next release. That
+# run checks out develop. Its cache belongs to main, so every branch can
+# restore it.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
   workflow_call:
+  schedule:
+    - cron: "47 2 * * *"   # each night, 02:47 UTC, on develop
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -38,7 +52,19 @@ jobs:
     # loom models of the real worker pool and lock shim (TSAFE-02).
     steps:
       - uses: actions/checkout@v4
-      - run: scripts/safety/model.sh
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
+      - name: model
+        run: |
+          set -o pipefail
+          scripts/safety/model.sh 2>&1 | tee "$RUNNER_TEMP/safety-model.log"
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-model
+          path: ${{ runner.temp }}/safety-model.log
+          if-no-files-found: error
 
   miri:
     name: miri
@@ -49,7 +75,19 @@ jobs:
     # the lock shim, on the pinned nightly (TSAFE-01, D-12 to D-14).
     steps:
       - uses: actions/checkout@v4
-      - run: scripts/safety/miri.sh
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
+      - name: miri
+        run: |
+          set -o pipefail
+          scripts/safety/miri.sh 2>&1 | tee "$RUNNER_TEMP/safety-miri.log"
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-miri
+          path: ${{ runner.temp }}/safety-miri.log
+          if-no-files-found: error
 
   tsan:
     name: tsan
@@ -59,11 +97,23 @@ jobs:
     # run, on the pinned nightly with -Zbuild-std (TSAFE-01, TSAFE-03, D-15 to D-17).
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
       # Ubuntu kernels with vm.mmap_rnd_bits=32 make TSan abort with
       # "unexpected memory mapping" (RESEARCH Pitfall 8).
       - name: TSan memory layout
         run: sudo sysctl vm.mmap_rnd_bits=28
-      - run: scripts/safety/tsan.sh
+      - name: tsan
+        run: |
+          set -o pipefail
+          scripts/safety/tsan.sh 2>&1 | tee "$RUNNER_TEMP/safety-tsan.log"
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-tsan
+          path: ${{ runner.temp }}/safety-tsan.log
+          if-no-files-found: error
 
   deadlock:
     name: deadlock
@@ -73,7 +123,19 @@ jobs:
     # 8 workers, in release (TSAFE-01, D-30).
     steps:
       - uses: actions/checkout@v4
-      - run: scripts/safety/deadlock.sh
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
+      - name: deadlock
+        run: |
+          set -o pipefail
+          scripts/safety/deadlock.sh 2>&1 | tee "$RUNNER_TEMP/safety-deadlock.log"
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-deadlock
+          path: ${{ runner.temp }}/safety-deadlock.log
+          if-no-files-found: error
 
   kani:
     name: kani
@@ -84,7 +146,19 @@ jobs:
     # Kani proofs of the header core and the size arithmetic (TSAFE-04, D-23).
     steps:
       - uses: actions/checkout@v4
-      - run: scripts/safety/kani.sh
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
+      - name: kani
+        run: |
+          set -o pipefail
+          scripts/safety/kani.sh 2>&1 | tee "$RUNNER_TEMP/safety-kani.log"
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-kani
+          path: ${{ runner.temp }}/safety-kani.log
+          if-no-files-found: error
 
   coverage:
     name: coverage
@@ -97,9 +171,83 @@ jobs:
     # gate is the tests-only workspace number against
     # scripts/safety/coverage-floor.txt; with no floor the job fails.
     # The toolchain is the one of the Docker image (rust:1.100.0-bookworm, the same version as RUST_STABLE).
+    # The instrumented build goes to a host folder that actions/cache keeps,
+    # as in the Linux job of ci.yml. With no cache, the build of the whole
+    # workspace took most of the time limit (9 min 35 s of 10 min in run
+    # 48249157591), and one run with a slow runner went over it.
+    env:
+      SLICEFS_TARGET_VOL: /home/runner/ci-cache/target
+      SLICEFS_CARGO_VOL: /home/runner/ci-cache/registry
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
-      - run: scripts/safety/coverage.sh
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
+
+      # Restore and save are two steps: the save runs also after a failed or
+      # timed-out run, so a cold first build still fills the cache.
+      - name: Restore the build cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/ci-cache
+          key: linux-coverage-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-${{ github.sha }}
+          restore-keys: |
+            linux-coverage-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
+            linux-coverage-
+
+      - id: coverage
+        name: coverage
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/safety-coverage"
+          scripts/safety/coverage.sh 2>&1 | tee "$RUNNER_TEMP/safety-coverage/safety-coverage.log"
+
+      # The lcov file and the HTML pages of the tests-only coverage go into the
+      # artifact, not into the build cache. A failed run keeps at least its log.
+      - name: Take the coverage report out of the cache folder
+        if: always()
+        run: |
+          src="$SLICEFS_TARGET_VOL/cov/coverage"
+          mkdir -p "$RUNNER_TEMP/safety-coverage/coverage"
+          for f in lcov.info html; do
+            if sudo test -e "$src/$f"; then sudo cp -r "$src/$f" "$RUNNER_TEMP/safety-coverage/coverage/"; fi
+          done
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/safety-coverage"
+          sudo rm -rf "$src/html" "$src/lcov.info"
+      - name: Keep the log and the coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-coverage
+          path: ${{ runner.temp }}/safety-coverage/
+          if-no-files-found: error
+
+      # The containers write the cache folders as root; the cache step saves
+      # them as the runner user. Drop incremental data and the profiles of
+      # this run before the save: the next run must not merge old profiles.
+      # Prepare and save only when the restored cache is not for this
+      # Cargo.lock and Dockerfile (a first run, or a change of them), or when
+      # the coverage step did not pass (a cold run that stopped at the time
+      # limit saves a part of the build; the next run then saves the rest).
+      # A cache of the same prefix has all dependencies built; the workspace
+      # crates build again in about one minute. The upload of about 2.8 GB
+      # took time from the time limit of each run.
+      - name: Prepare the build cache for saving
+        if: always() && (steps.coverage.outcome != 'success' || !startsWith(steps.cache.outputs.cache-matched-key, format('linux-coverage-{0}-', hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile'))))
+        run: |
+          sudo rm -rf /home/runner/ci-cache/target/*/incremental /home/runner/ci-cache/target/cov/*/incremental
+          sudo find /home/runner/ci-cache/target -name '*.profraw' -delete 2>/dev/null || true
+          sudo find /home/runner/ci-cache/target -name '*.profdata' -delete 2>/dev/null || true
+          sudo chown -R "$(id -u):$(id -g)" /home/runner/ci-cache 2>/dev/null || true
+          du -sh /home/runner/ci-cache/* 2>/dev/null || true
+
+      - name: Save the build cache
+        if: always() && (steps.coverage.outcome != 'success' || !startsWith(steps.cache.outputs.cache-matched-key, format('linux-coverage-{0}-', hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile'))))
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/ci-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   clippy:
     name: clippy-${{ matrix.name }}
@@ -118,6 +266,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
 
       # The macOS build finds FUSE-T through .pkgconfig/fuse.pc (.cargo/config.toml).
       - name: Install pkg-config and FUSE-T
@@ -126,4 +276,16 @@ jobs:
           brew install pkg-config
           brew install --cask macos-fuse-t/cask/fuse-t
 
-      - run: scripts/safety/clippy.sh
+      - name: clippy
+        env:
+          LOG_NAME: safety-clippy-${{ matrix.name }}
+        run: |
+          set -o pipefail
+          scripts/safety/clippy.sh 2>&1 | tee "$RUNNER_TEMP/$LOG_NAME.log"
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-clippy-${{ matrix.name }}
+          path: ${{ runner.temp }}/safety-clippy-${{ matrix.name }}.log
+          if-no-files-found: error

@@ -312,8 +312,9 @@ fn a_hold_beside_a_delete() {
     }
 }
 
-/// A damaged pack stays while a live object is missing, and does not stop the
-/// rest. When nothing is missing and nothing names it, it goes.
+/// A damaged pack stays, and does not stop the rest. Its table does not read,
+/// so its writer is not known: it stays also when nothing is missing and
+/// nothing names it, and each round counts it.
 #[test]
 fn a_collector_beside_a_damaged_pack() {
     let sim = Sim::new(1, |_, _| Fate::Go);
@@ -347,9 +348,10 @@ fn a_collector_beside_a_damaged_pack() {
     drop(w);
     s.delete_tag("t").unwrap();
     for _ in 0..2 {
-        collect(&s, &TestRefs, &options()).unwrap();
+        let c = collect(&s, &TestRefs, &options()).unwrap();
+        assert_eq!((c.damaged, c.missing), (1, 0));
     }
-    assert!(!sim.pack_names().contains(&live[0]));
+    assert!(sim.pack_names().contains(&live[0]));
     let r = Reader::open_tag(&s, "t2", false).unwrap();
     assert_eq!(r.get(&root).unwrap(), blob(1));
 }

@@ -70,7 +70,9 @@ PFX=slicefs-crash-$CRASH_SEED
 # the output folder. Change both together. Each container gets its name
 # (slicefs-crash-<seed>-...) at its docker run.
 IMG=slicefs-fusetest
-DOPT=(--init --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
+# One host name for every round: the store is seeded in one container and mounted in
+# the next, and a mount writes the branch that is named after the host (plan 41-29).
+DOPT=(--init --hostname slicefs-crash --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
   -v "$REPO":/src:ro -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry
   -v "$HERE":/dk:ro -v "${CRASH_WORK_VOL:-slicefs-crash-work}":/work -v "$CRASH_OUT":/out
   -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL -e CARGO_BUILD_JOBS

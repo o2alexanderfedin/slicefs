@@ -1,60 +1,95 @@
 //! A busy chunk store does not fail a write with EIO (issue #170).
 //!
-//! When a background pack sync is slow (a disk under load: 10 to 40 s in the
-//! S7 runs), a put at the unsynced-bytes cap waits for it, and after
-//! `Options::store_wait` (10 s in a mount) it gives a busy error. A write used
-//! to turn that into EIO, and the flusher counted it as a failed step. Now a
-//! write request tries again, with the commit gate released between the
-//! attempts, until the store is free or `store_busy_limit` has passed; the
-//! flusher treats the busy step as "try later".
+//! When a disk is slow (10 to 40 s per pack in the S7 runs), the uploads of
+//! full packs stay in flight. A put that needs one more upload slot waits for
+//! one, and after `Tuning::slot_wait` (10 s in a mount) it gives a busy error.
+//! A write used to turn that into EIO, and the flusher counted it as a failed
+//! step. Now a write request tries again, with the commit gate released
+//! between the attempts, until the store is free or `store_busy_limit` has
+//! passed; the flusher treats the busy step as "try later".
 //!
-//! The tests use the in-memory pack storage of the chunk store, with its
-//! syncs held (the slow disk), a short `store_wait`, and the real file system
-//! core. No fixed sleeps decide an order: a thread frees the disk when the
+//! The tests use the in-memory pack storage of the engine, with its pack
+//! writes held (the slow disk), a short `slot_wait`, small packs, and the real
+//! file system core. Two helper threads fill two packs, so both upload slots
+//! wait in the held backend; the next put that fills a pack finds no free
+//! slot. No fixed sleeps decide an order: a thread frees the disk when the
 //! file system has tried a write again twice, and the writer must go on after it.
+//!
+//! Each test runs on a `ManualClock` (Phase 45, VT-03): the slot wait of the
+//! engine store, the busy retries and their pauses, the busy limit, the park
+//! and the flusher back-off read it. A test thread that blocks in one of these
+//! waits runs in `ManualClock::drive`, so the clock moves only while it waits.
+//!
+//! The last two tests are for the park of the retry (`slicefs_cli::retry`): a
+//! write that meets a busy store does not keep its thread. The test thread
+//! plays the reader thread of a mount with `--workers 1`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chunk_store::mem::MemIo;
-use chunk_store::pack_io::PackIo;
-use chunk_store::retry::{RetryingIo, KEEP_CAP};
-use chunk_store::{ChunkStore, Options};
+use chunk_store::ChunkStore;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use slicefs_cli::filesystem::SliceFsFilesystem;
+use slicefs_cli::pool::Progress;
+use slicefs_cli::request::{RequestScope, REQUEST_MAX};
+use slicefs_cli::retry::{retry_or_park, RetryPark};
 use slicefs_traits::metadata::MetadataStore;
 use slicefs_cli::handlers::{self as h, CreateResult, DataResult, EmptyResult, WriteResult};
+use storage::mem_shared::{MemShared, Switch};
+use slicefs_cli::retry::PAUSE_MIN;
+use storage_engine::{Clock, ManualClock};
 
 const MIB: usize = 1 << 20;
-/// A store call waits this long for a held sync before it gives a busy error.
+/// A put that needs a free upload slot waits this long for one before it gives
+/// a busy error.
 const STORE_WAIT: Duration = Duration::from_millis(150);
-/// Pieces of one MiB, more than the unsynced cap of a pack: the writes meet it.
-const PIECES: usize = KEEP_CAP / MIB + 6;
+/// The bytes of a pack. Small, so a few MiB of writes fill the packs.
+const PACK: usize = 4 * MIB;
+/// Pieces of one MiB, more than the open pack can take: the writes meet it.
+const PIECES: usize = PACK / MIB + 6;
 const WAIT: Duration = Duration::from_secs(60);
+/// The step of the manual clock: the first pause of a busy retry.
+const STEP: Duration = PAUSE_MIN;
+/// The most virtual time that a test lets pass while it waits for a result.
+const LIMIT: Duration = Duration::from_secs(30);
 
 struct Rig {
-    fs: SliceFsFilesystem,
-    mem: MemIo,
+    fs: Arc<SliceFsFilesystem>,
+    mem: Arc<MemShared>,
+    /// The clock of the engine store and of the file system.
+    manual: Arc<ManualClock>,
+    /// The scratch directory of the store.
+    _scratch: tempfile::TempDir,
 }
 
+/// The file system on an in-memory engine store with small packs and a short
+/// slot wait, on a new `ManualClock` (the store gets the clock before the
+/// front starts).
 fn rig() -> Rig {
-    let mem = MemIo::new();
-    let packs: Arc<dyn PackIo> = Arc::new(RetryingIo::with_backoff(Arc::new(mem.clone()), vec![Duration::ZERO; 3]));
-    let opts = Options { store_wait: STORE_WAIT, zstd_level: 0, index_background_merge: false, ..Options::default() };
-    let cs = ChunkStore::open_with(packs, opts).unwrap();
+    let manual = ManualClock::new();
+    let mem = Arc::new(MemShared::new());
+    // Only an event or the test ends a hold, never real time.
+    mem.hold_with_no_cap(true);
+    let scratch = tempfile::tempdir().unwrap();
+    let mut store = storage_engine::Store::new(mem.clone(), mem.clone(), scratch.path().to_path_buf());
+    store.t.pack_bytes = PACK;
+    store.t.slot_wait = STORE_WAIT;
+    store.clock = manual.clone() as Arc<dyn Clock>;
+    let cs = ChunkStore::new(store, metadata::refs::options()).unwrap();
     let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::new(cs))));
-    let fs = SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None);
+    let fs = Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None));
     fs.meta().commit().unwrap();
-    Rig { fs, mem }
+    Rig { fs, mem, manual, _scratch: scratch }
 }
 
 /// No unbounded wait: abort the process if the test does not end.
 fn watchdog() -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     thread::spawn(move || {
+        // real time: fixed wait (watchdog): the real-time bound of a test that hangs
         if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(WAIT) {
             eprintln!("store_busy_tests watchdog: no finish after {} s", WAIT.as_secs());
             std::process::abort();
@@ -96,34 +131,154 @@ fn request_write(fs: &SliceFsFilesystem, fh: u64, offset: u64, data: &[u8], flag
     })
 }
 
-/// Sets the flag when it drops (also on a panic).
-struct SetOnDrop<'a>(&'a AtomicBool);
+/// Stops the helpers of `slow_disk` and frees the disk when it drops (also
+/// on a panic). The hold of the disk has no real-time cap in these tests
+/// (`rig`), so only this guard or the test ends it.
+struct FreeDisk<'a>(&'a Rig, &'a AtomicBool);
 
-impl Drop for SetOnDrop<'_> {
+impl Drop for FreeDisk<'_> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.1.store(true, Ordering::SeqCst);
+        self.0.mem.hold_writes(false);
     }
 }
 
-/// Hold the syncs of the disk and run `body`. The disk finishes its syncs as
-/// soon as the file system has tried a write again twice after a busy store:
-/// an event, not a timer, so a slow machine cannot miss the busy case. If
-/// that never happens, the disk is freed after 30 s (the test then fails on
-/// its own checks).
-fn with_slow_disk<R>(r: &Rig, body: impl FnOnce() -> R) -> R {
-    r.mem.hold_syncs(true);
-    let done = AtomicBool::new(false);
-    thread::scope(|s| {
-        s.spawn(|| {
-            let t = Instant::now();
-            while r.fs.store_busy_retries() < 2 && !done.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(30) {
-                thread::sleep(Duration::from_millis(5));
+/// Incompressible bytes for a helper (`n` of helper `h`), 256 KiB.
+fn filler(h: u64, n: u64) -> Vec<u8> {
+    let mut x = (h * 1_000_003 + n + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..256 * 1024)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// Holds the pack writes of the disk, and parks two full packs in their
+/// uploads (two helper threads put until each one has filled a pack), so
+/// both upload slots of the front wait in the backend. Returns when both do.
+/// The helpers end after `stop` is set and the disk lets them go. The
+/// returned channel disconnects when both helpers have ended.
+fn slow_disk<'s>(r: &'s Rig, s: &'s thread::Scope<'s, '_>, stop: &'s AtomicBool) -> mpsc::Receiver<()> {
+    r.mem.hold_writes(true);
+    let (alive, ended) = mpsc::channel::<()>();
+    for h in 0..2u64 {
+        let alive = alive.clone();
+        s.spawn(move || {
+            // Dropped when the helper ends: the channel disconnects after both.
+            let _alive = alive;
+            let mut n = 0;
+            while !stop.load(Ordering::SeqCst) {
+                // An error is a busy store (a third helper cannot be: only two
+                // helpers put): the loop looks at `stop` and goes on.
+                let _ = r.fs.content().put(&filler(h, n));
+                n += 1;
             }
-            r.mem.hold_syncs(false);
         });
-        let _end = SetOnDrop(&done);
-        body()
-    })
+    }
+    // The first two packs take the two free slots: no wait on the clock. The
+    // hold has no real-time cap: the two uploads stay parked until the test
+    // frees the disk. A hang here ends at the watchdog.
+    while r.mem.held_writes() < 2 {
+        // real time: event poll: the held-writes count of the test backend (no event)
+        thread::sleep(Duration::from_millis(2));
+    }
+    ended
+}
+
+/// Hold the pack writes of the disk and run `body` in `drive` (its slot waits
+/// and retry pauses are on the clock). The disk finishes its writes as soon as
+/// the file system has tried a write again twice after a busy store: an event,
+/// not a timer, so a slow machine cannot miss the busy case. If that never
+/// happens, the disk is freed after `LIMIT` of the clock (the test then fails
+/// on its own checks). Real time does not end the hold (`rig`).
+///
+/// Only the pump of `drive` moves the clock. The thread that frees the disk is
+/// a tracked loop of the clock: it sleeps one step of the clock, then reads
+/// the count of retries. The clock does not move on until this thread has
+/// read the count and sleeps again, so the thread sees each step. Before, this
+/// thread moved the clock itself, and so did the pump. On a loaded machine the
+/// thread did not get the lock of `advance` for many steps (up to 0.7 s of
+/// real time), the pump moved the clock to `LIMIT`, and the disk stayed held
+/// for the full time (issue #588).
+///
+/// To free the disk, the thread stops the helpers, ends the hold, and waits
+/// until both helpers have ended. The clock does not move during this wait:
+/// the thread is a tracked loop that runs its pass. Why no busy error can come
+/// after it: a helper ends only after its put has returned, and its put
+/// returns only after its upload has ended and has removed its pack from the
+/// list of uploads. So when both helpers have ended, no upload of a helper
+/// takes a slot. The only other thread that puts is the body (the rig has no
+/// flusher and no other writer), and its put uploads a pack on its own thread
+/// before it returns, so it has at most one upload in flight. There are two
+/// slots (`seals_in_flight`), so from then on a put of the body always finds
+/// a free slot, however slowly the OS runs the threads.
+///
+/// The thread starts inside the closure of `drive`, when `drive` already
+/// tracks the body as running (issue #492). The body starts only when the
+/// clock tracks the thread.
+fn with_slow_disk<R>(r: &Rig, body: impl FnOnce() -> R) -> R {
+    let stop = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let freed = AtomicBool::new(false);
+    let out = thread::scope(|s| {
+        let helpers = slow_disk(r, s, &stop);
+        let (stop, done, freed) = (&stop, &done, &freed);
+        // Also when the body panics: the disk thread ends at its next wake.
+        let _end = EndDisk { r, done, freed };
+        let before = r.manual.now();
+        r.manual.drive(STEP, LIMIT, || {
+            let (tracked, is_tracked) = mpsc::channel();
+            s.spawn(move || {
+                // The clock does not move while this loop runs its pass.
+                let _track = r.manual.track("the slow disk of store_busy_tests");
+                // Also when a clock wait panics (a failed `drive`).
+                let _free = FreeDisk(r, stop);
+                tracked.send(()).unwrap();
+                let start = r.manual.now();
+                while r.fs.store_busy_retries() < 2 && !done.load(Ordering::SeqCst) && r.manual.now() - start < LIMIT {
+                    r.manual.sleep(STEP);
+                }
+                stop.store(true, Ordering::SeqCst);
+                r.mem.hold_writes(false);
+                // An event: the channel disconnects when both helpers have ended.
+                for () in helpers.iter() {}
+                freed.store(true, Ordering::SeqCst);
+            });
+            // The body starts only when the clock tracks the disk thread: a
+            // thread that the OS starts late cannot miss the busy writes.
+            // The clock does not move in this wait: `drive` tracks this
+            // closure as running. A hang here ends at the watchdog.
+            is_tracked.recv().expect("the disk thread ended before it was tracked");
+            // The body runs: no thread can move the clock until it waits on it.
+            assert_eq!(r.manual.now(), before, "the clock moved before the body ran");
+            body()
+        })
+    });
+    assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
+    // A busy write waited one slot wait of the manual clock at least.
+    assert!(r.manual.now() >= STORE_WAIT, "the busy waits did not run on the manual clock: {:?}", r.manual.now());
+    out
+}
+
+/// The end of the body of `with_slow_disk`, also on a panic: it moves the
+/// clock one step if the disk thread still sleeps on it, so that the thread
+/// sees `done`, frees the disk, and ends.
+struct EndDisk<'a> {
+    r: &'a Rig,
+    done: &'a AtomicBool,
+    freed: &'a AtomicBool,
+}
+
+impl Drop for EndDisk<'_> {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if !self.freed.load(Ordering::SeqCst) {
+            self.r.manual.advance(STEP);
+        }
+    }
 }
 
 /// The file holds `pieces` MiB in order: every MiB is read and compared.
@@ -187,38 +342,41 @@ fn a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit() {
     let (_ino, fh) = create(&r.fs, "stuck", 0);
     let limit = Duration::from_millis(500);
     r.fs.test_set_store_busy_limit(limit);
-    r.mem.hold_syncs(true);
+    // The upper bound: the limit, one more attempt that waits `STORE_WAIT` for
+    // a slot, and the steps of the clock. A write that the limit does not end
+    // reaches it, and `drive` fails the test.
+    let drive_limit = limit + STORE_WAIT * 2 + STEP * 2;
     let stop = AtomicBool::new(false);
-    let mut failed = None;
-    let t = Instant::now();
-    thread::scope(|s| {
-        // A held sync never ends: only the limit ends the write.
-        s.spawn(|| {
-            while !stop.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(20));
+    let failed = thread::scope(|s| {
+        slow_disk(&r, s, &stop);
+        // The helpers stop and the disk is freed also when an assert below fails.
+        let _end = FreeDisk(&r, &stop);
+        // The hold ends only when this test ends it: only the limit ends the
+        // write. The times are on the manual clock.
+        let failed = r.manual.drive(STEP, drive_limit, || {
+            for i in 0..PIECES {
+                let started = r.manual.now();
+                if let WriteResult::Error(e) = request_write(&r.fs, fh, (i * MIB) as u64, &piece(i), 0) {
+                    return Some((i, e, started, r.manual.now() - started));
+                }
             }
-            r.mem.hold_syncs(false);
+            None
         });
-        for i in 0..PIECES {
-            let started = Instant::now();
-            if let WriteResult::Error(e) = request_write(&r.fs, fh, (i * MIB) as u64, &piece(i), 0) {
-                failed = Some((i, e, started.elapsed()));
-                break;
-            }
-        }
         stop.store(true, Ordering::SeqCst);
+        r.mem.hold_writes(false);
+        failed
     });
-    let (i, e, took) = failed.expect("every write passed with a store that stays busy: the cap was not met");
+    assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
+    let (i, e, at, took) = failed.expect("every write passed with a store that stays busy: the cap was not met");
     assert_eq!(e, libc::EIO, "write {i}: the errno at the limit");
-    assert!(took >= limit, "write {i} gave up after {took:?}, before the limit {limit:?}");
-    // The held sync never ends: only the limit can end the write, so a wide bound is enough.
-    assert!(took < limit + Duration::from_secs(10), "write {i} took {took:?}: the limit does not bound it");
+    assert!(took >= limit, "write {i} gave up after {took:?} of the clock, before the limit {limit:?}");
     assert!(r.fs.store_busy_retries() >= 1, "the write did not try again before the limit");
-    eprintln!("limit test: write {i} gave up after {took:?}, total {:?}", t.elapsed());
+    eprintln!("limit test: write {i} started at {at:?} and gave up after {took:?} of the clock (drive limit {drive_limit:?})");
 }
 
-/// Fill the unsynced bytes of the open pack up to the cap with small objects
-/// (the syncs are held): the next put of a few KiB waits for the sync.
+/// Fill the open pack with small objects while the uploads of two packs wait:
+/// the put that fills it finds no free slot and gives a busy error after
+/// `slot_wait`.
 fn fill_to_the_cap(fs: &SliceFsFilesystem) {
     let mut x = 0x1234_5678_9abc_def1u64;
     for i in 0u64.. {
@@ -234,7 +392,7 @@ fn fill_to_the_cap(fs: &SliceFsFilesystem) {
             assert!(chunk_store::is_store_busy(&e), "put {i}: {e}");
             return;
         }
-        assert!(i < (KEEP_CAP / 4096) as u64 + 8, "the store never met the cap");
+        assert!(i < (PACK / 4096) as u64 + 8, "the store never met the cap");
     }
 }
 
@@ -244,7 +402,6 @@ fn a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again() {
     let _dog = watchdog();
     let r = rig();
     let (ino, fh) = create(&r.fs, "dirty", 0);
-    r.mem.hold_syncs(true);
     // A streamed MiB, then a small write inside it: the file becomes an
     // overlay with dirty data that the flusher stores (a rebase step).
     let base = piece(0);
@@ -257,21 +414,34 @@ fn a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again() {
         WriteResult::Ok(n) => assert_eq!(n as usize, patch.len()),
         WriteResult::Error(e) => panic!("the patch: errno {e}"),
     }
-    fill_to_the_cap(&r.fs);
-    // Any dirty byte is over this budget: the flusher takes the file.
-    r.fs.test_set_dirty_budget(1);
-    let st = flusher::flush_pass(&r.fs);
-    let stats = r.fs.test_flusher_stats();
+    let stop = AtomicBool::new(false);
+    let (st, stats) = thread::scope(|s| {
+        slow_disk(&r, s, &stop);
+        // The helpers stop and the disk is freed also when an assert below fails.
+        let _end = FreeDisk(&r, &stop);
+        // The put that fills the pack and the step wait for a slot on the clock.
+        let (st, stats) = r.manual.drive(STEP, LIMIT, || {
+            fill_to_the_cap(&r.fs);
+            // Any dirty byte is over this budget: the flusher takes the file.
+            r.fs.test_set_dirty_budget(1);
+            let st = flusher::flush_pass(&r.fs);
+            (st, r.fs.test_flusher_stats())
+        });
+        // The disk finishes its writes; the cell leaves its back-off and the step publishes.
+        stop.store(true, Ordering::SeqCst);
+        r.mem.hold_writes(false);
+        (st, stats)
+    });
+    assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
     assert_eq!((st.errors, stats.errors), (0, 0), "a busy store counted as a failed step: {st:?}");
     assert_eq!((st.busy, stats.busy), (1, 1), "the busy step was not counted: {st:?}");
-    // The disk finishes its syncs; the cell leaves its back-off and the step publishes.
-    r.mem.hold_syncs(false);
-    let t = Instant::now();
-    while r.fs.test_flusher_stats().published == 0 {
-        assert!(t.elapsed() < Duration::from_secs(20), "the flusher did not step the file again: {:?}", r.fs.test_flusher_stats());
+    // The back-off of the cell (100 ms after the busy step) is on the clock: a
+    // pass after each move of 20 ms; the step publishes when the back-off ends.
+    let used = r.manual.advance_until(Duration::from_millis(20), Duration::from_secs(1), || {
         flusher::flush_pass(&r.fs);
-        thread::sleep(Duration::from_millis(20));
-    }
+        r.fs.test_flusher_stats().published > 0
+    });
+    assert!(used > Duration::ZERO, "the step published before the clock moved: the back-off is not on the clock");
     assert_eq!(r.fs.test_flusher_stats().errors, 0);
     // The file is as written, with the patch.
     let mut want = base;
@@ -282,4 +452,245 @@ fn a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again() {
         DataResult::Error(e) => panic!("read: errno {e}"),
     }
     assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok));
+}
+
+// ── The park: a busy write does not keep its thread (Phase 44, CORR-04) ─────
+
+/// One write request as the FUSE job does it with the park: the first attempt
+/// on this thread; if the store is busy, the request is parked and this
+/// returns. `done` gets the tag and the result, on this thread or on the retry
+/// thread. Each attempt asks for its own budget admission and takes the gate
+/// for its own span, as the callback does.
+fn park_write(
+    fs: &Arc<SliceFsFilesystem>,
+    park: &RetryPark,
+    tag: usize,
+    fh: u64,
+    offset: u64,
+    data: Vec<u8>,
+    done: mpsc::Sender<(usize, WriteResult)>,
+) {
+    let attempt = move |fs: &SliceFsFilesystem, data: &[u8]| {
+        let admit = fs.throttle_write();
+        let _op = fs.gate_shared();
+        h::handle_write_admitted(fs, fh, offset, data, 0, admit)
+    };
+    retry_or_park(
+        fs,
+        park,
+        "write",
+        1,
+        data.len(),
+        || attempt(fs, &data),
+        || {
+            let fs = Arc::clone(fs);
+            let data = data.clone();
+            Box::new(move || attempt(&fs, &data))
+        },
+        move |r| done.send((tag, r)).unwrap(),
+    );
+}
+
+/// Write pieces from `first` on until one write is parked (no reply yet).
+/// Returns the index of the parked piece.
+fn write_until_parked(
+    r: &Rig,
+    park: &RetryPark,
+    fh: u64,
+    first: usize,
+    tx: &mpsc::Sender<(usize, WriteResult)>,
+    rx: &mpsc::Receiver<(usize, WriteResult)>,
+) -> usize {
+    for i in first..PIECES {
+        park_write(&r.fs, park, i, fh, (i * MIB) as u64, piece(i), tx.clone());
+        match rx.try_recv() {
+            Ok((tag, WriteResult::Ok(n))) => assert_eq!((tag, n as usize), (i, MIB), "write {i}"),
+            Ok((_, WriteResult::Error(e))) => panic!("write {i} failed with errno {e}"),
+            Err(mpsc::TryRecvError::Empty) => return i,
+            Err(mpsc::TryRecvError::Disconnected) => panic!("the done channel is closed"),
+        }
+    }
+    panic!("no write of {PIECES} MiB met a busy store: the test did not run the case");
+}
+
+/// The next `n` results of parked writes, in the order they come. The retry
+/// thread of the park waits on the clock between its attempts: the clock
+/// moves until all `n` have come (at most `LIMIT` of the clock).
+fn next_results(r: &Rig, rx: &mpsc::Receiver<(usize, WriteResult)>, n: usize) -> Vec<(usize, WriteResult)> {
+    let mut got = Vec::new();
+    r.manual.advance_until(STEP, LIMIT, || {
+        loop {
+            match rx.try_recv() {
+                Ok(x) => got.push(x),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => panic!("the done channel is closed"),
+            }
+        }
+        got.len() >= n
+    });
+    got
+}
+
+/// With the disk held, a write whose first attempt meets a busy store returns
+/// at once (it is parked). The same thread then answers `getattr` while the
+/// write waits; this is the case of a mount with one worker, where the thread
+/// is the reader. When the disk is free, the write completes with the right
+/// content.
+#[test]
+fn a_parked_write_lets_other_requests_run() {
+    let _dog = watchdog();
+    let r = rig();
+    // The park on the clock of the mount, as `mount::start` starts it.
+    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock()).unwrap();
+    let (ino, fh) = create(&r.fs, "parked", 0);
+    let (tx, rx) = mpsc::channel();
+    let stop = AtomicBool::new(false);
+    let parked = thread::scope(|s| {
+        slow_disk(&r, s, &stop);
+        // The helpers stop and the disk is freed also when an assert below fails.
+        let _end = FreeDisk(&r, &stop);
+        // The first attempt waits for a slot on the clock.
+        let parked = r.manual.drive(STEP, LIMIT, || write_until_parked(&r, &park, fh, 0, &tx, &rx));
+        // The write has not replied. This thread is free: getattr is answered.
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "the parked write replied while the disk is held");
+        {
+            let _op = r.fs.gate_shared();
+            assert!(matches!(h::handle_getattr(&r.fs, ino), h::AttrResult::Ok(_)), "getattr while a write is parked");
+        }
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "the parked write is still parked");
+        // The disk finishes its writes.
+        stop.store(true, Ordering::SeqCst);
+        r.mem.hold_writes(false);
+        parked
+    });
+    assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
+    // The park tries the write again after its pause on the clock.
+    let first = next_results(&r, &rx, 1);
+    match &first[..] {
+        [(tag, WriteResult::Ok(n))] => assert_eq!((*tag, *n as usize), (parked, MIB)),
+        [(tag, WriteResult::Error(e))] => panic!("the parked write {tag} failed with errno {e}"),
+        _ => unreachable!(),
+    }
+    assert!(r.fs.store_busy_retries() >= 1, "the write did not meet a busy store");
+    // The rest of the file, then the whole content.
+    r.manual.drive(STEP, LIMIT, || {
+        for i in parked + 1..PIECES {
+            park_write(&r.fs, &park, i, fh, (i * MIB) as u64, piece(i), tx.clone());
+        }
+    });
+    for (i, got) in (parked + 1..PIECES).zip(next_results(&r, &rx, PIECES - parked - 1)) {
+        match got {
+            (tag, WriteResult::Ok(n)) => assert_eq!((tag, n as usize), (i, MIB)),
+            (tag, WriteResult::Error(e)) => panic!("write {tag} failed with errno {e}"),
+        }
+    }
+    check_content(&r.fs, ino, PIECES);
+    park.close_and_drain(WAIT).expect("the park drains");
+    let _op = r.fs.gate_shared();
+    assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok));
+}
+
+/// A write to a file that has a parked write waits behind it: with the same
+/// range written twice, the file has the bytes of the second write.
+#[test]
+fn two_parked_writes_to_one_file_keep_their_order() {
+    let _dog = watchdog();
+    let r = rig();
+    // The park on the clock of the mount, as `mount::start` starts it.
+    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock()).unwrap();
+    let (ino, fh) = create(&r.fs, "ordered", 0);
+    let (tx, rx) = mpsc::channel();
+    let stop = AtomicBool::new(false);
+    let parked = thread::scope(|s| {
+        slow_disk(&r, s, &stop);
+        // The helpers stop and the disk is freed also when an assert below fails.
+        let _end = FreeDisk(&r, &stop);
+        // The first attempt waits for a slot on the clock.
+        let parked = r.manual.drive(STEP, LIMIT, || write_until_parked(&r, &park, fh, 0, &tx, &rx));
+        // The second write has the same range and other bytes. It queues
+        // behind the first one: no reply, and its first attempt is not made
+        // here.
+        let retries = r.fs.store_busy_retries();
+        park_write(&r.fs, &park, 1000, fh, (parked * MIB) as u64, piece(1000 + parked), tx.clone());
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "the second write replied before the first");
+        assert_eq!(park.len(), 2, "both writes are in the park");
+        assert_eq!(r.fs.store_busy_retries(), retries, "the second write made an attempt on this thread");
+        stop.store(true, Ordering::SeqCst);
+        r.mem.hold_writes(false);
+        parked
+    });
+    // Both complete, the first one first (the park tries again on the clock).
+    let mut tags = Vec::new();
+    for got in next_results(&r, &rx, 2) {
+        match got {
+            (tag, WriteResult::Ok(n)) => {
+                assert_eq!(n as usize, MIB);
+                tags.push(tag);
+            }
+            (tag, WriteResult::Error(e)) => panic!("write {tag} failed with errno {e}"),
+        }
+    }
+    assert_eq!(tags, vec![parked, 1000], "the writes completed out of order");
+    // The pieces before the parked one are as written; its range has the second write.
+    for i in 0..=parked {
+        let want = if i == parked { piece(1000 + parked) } else { piece(i) };
+        let _op = r.fs.gate_shared();
+        match h::handle_read(&r.fs, ino, (i * MIB) as u64, MIB as u32) {
+            DataResult::Ok(d) => assert!(d == want, "MiB {i} differs"),
+            DataResult::Error(e) => panic!("read MiB {i}: errno {e}"),
+        }
+    }
+    park.close_and_drain(WAIT).expect("the park drains");
+    let _op = r.fs.gate_shared();
+    assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok));
+}
+
+/// The park on the clock of the mount (Phase 45, VT-01): a parked write gives
+/// up with EIO when the manual clock passes the store-busy limit, with no real
+/// wait for the limit. The disk stays held, so only the limit ends the write.
+/// The engine store is on the same clock: a put waits for an upload slot for
+/// `STORE_WAIT` of the clock, also in the first attempt on this thread. So the
+/// clock must move while that attempt waits (#434); else the attempt waits
+/// until the held pack writes let go by themselves, and no write is parked.
+#[test]
+fn a_parked_write_gives_up_on_the_manual_clock() {
+    let _dog = watchdog();
+    let r = rig();
+    let manual = r.manual.clone();
+    r.fs.test_set_store_busy_limit(Duration::from_secs(2));
+    // The park on the clock of the mount, as `mount::start` starts it.
+    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock()).unwrap();
+    let (_ino, fh) = create(&r.fs, "stuck", 0);
+    let (tx, rx) = mpsc::channel();
+    let stop = AtomicBool::new(false);
+    let mut got = None;
+    let used = thread::scope(|s| {
+        slow_disk(&r, s, &stop);
+        // The helpers stop and the disk is freed also when an assert below fails.
+        let _end = FreeDisk(&r, &stop);
+        let parked = {
+            let _scope = RequestScope::enter(r.fs.clock(), REQUEST_MAX);
+            // The first attempt waits for a slot on the clock: a pump moves
+            // the clock until the write is parked.
+            manual.drive(Duration::from_millis(50), STORE_WAIT * 2, || write_until_parked(&r, &park, fh, 0, &tx, &rx))
+        };
+        manual.advance(Duration::from_secs(1));
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "the parked write ended before the clock passed the busy limit");
+        // A retry pass can wait on the clock: wait for the result, not for one advance.
+        let used = manual.advance_until(Duration::from_millis(50), Duration::from_secs(10), || match rx.try_recv() {
+            Ok(x) => {
+                got = Some(x);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => panic!("the done channel is closed"),
+        });
+        stop.store(true, Ordering::SeqCst);
+        r.mem.hold_writes(false);
+        assert!(matches!(got, Some((tag, WriteResult::Error(libc::EIO))) if tag == parked), "the parked write {parked} must end with EIO: {:?}", got.as_ref().map(|g| g.0));
+        used
+    });
+    assert!(r.fs.store_busy_retries() >= 2, "the write did not try again on the retry thread");
+    eprintln!("manual clock test: the parked write gave up after {used:?} more of the clock");
+    park.close_and_drain(WAIT).expect("the park drains");
 }

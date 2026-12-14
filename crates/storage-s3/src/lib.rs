@@ -1,21 +1,27 @@
-//! The reference S3 backend: packs and roots as objects.
+//! The reference S3 backend: the packs and the values of a shared store as
+//! objects.
 //!
 //! - The tokio runtime is private. Never call this from a tokio worker.
+//! - The waits between tries are tokio sleeps. `connect_with_timer` puts them
+//!   on a runtime that the caller gives, so a test can pause their time.
+//!   `TokioClock` is a `storage_engine::Clock` on a tokio runtime.
 //! - The SDK does not retry. This crate does, because only it can tell if an
 //!   earlier try worked.
 //! - Each write carries a mark that no other write has. When an answer does
 //!   not say what happened, this crate reads the object and looks for its mark.
-//! - A pack or a root that a call wrote is durable when the call returns.
-//! - A call holds one copy of its part in memory, and nothing larger.
+//! - A pack or a value that a call wrote is durable when the call returns.
+//! - A call holds at most one copy of its pack or value in memory.
 //! - TLS is rustls. Plain HTTP is only for this host, or when the caller asks
 //!   for it.
 //! - The login is the standard chain of AWS: variables, profiles, SSO, web
 //!   identity, containers and instances. It is never in an error text.
 
 mod answer;
+pub mod clock;
 mod shared;
 
 use answer::{failed, Failed, Why};
+pub use clock::TokioClock;
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{
@@ -23,7 +29,6 @@ use aws_sdk_s3::config::{
     SharedCredentialsProvider, SharedHttpClient, StalledStreamProtectionConfig,
 };
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier};
 use aws_sdk_s3::Client;
 use aws_smithy_http_client::tls::{rustls_provider::CryptoMode, Provider, TlsContext, TrustStore};
 use rustls::pki_types::{pem::PemObject, CertificateDer};
@@ -32,20 +37,20 @@ use std::future::Future;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use storage::{
-    check_write, ErrorKind, PackId, PackLimits, Packs, PartWriter, Result, RootKey, Roots,
-    StoreError, Version, MAX_ROOT,
-};
+use storage::{ErrorKind, Result, StoreError, Version, MAX_ROOT};
 use tokio::runtime::Runtime;
 
-/// The limits of S3, and a bound for the memory of one call.
-const LIMITS: PackLimits = PackLimits {
+/// The limits that this crate uses.
+struct Limits {
+    /// The most bytes of one pack.
+    max_write: u64,
+}
+
+/// A bound for the memory of one call.
+const LIMITS: Limits = Limits {
     max_write: 64 << 20,
-    min_part: 5 << 20,
-    max_parts: 10_000,
-    durable_on_return: true,
 };
 /// The bytes of a mark. A root starts with it.
 const MARK: usize = 24;
@@ -92,9 +97,11 @@ pub struct S3Config {
     pub page: u16,
 }
 
-/// The packs and the roots of one store.
+/// The packs and the values of one store.
 pub struct S3Store {
     rt: Runtime,
+    /// The runtime that the waits between tries run on. `None`: `rt`.
+    timer: Option<Arc<Runtime>>,
     client: Client,
     bucket: String,
     prefix: String,
@@ -219,12 +226,18 @@ fn io(op: &'static str) -> impl Fn(std::io::Error) -> StoreError {
     move |e| StoreError::with(ErrorKind::Io, op, e)
 }
 
-fn pause(tried: u32) {
-    std::thread::sleep(WAIT * 4u32.pow(tried));
+/// Waits on a tokio clock before the next try: the one of the timer runtime,
+/// or else the one of the runtime of the store. The wait grows by 4 times with
+/// each try.
+fn pause(s: &S3Store, tried: u32) {
+    let wait = WAIT * 4u32.pow(tried);
+    let rt = s.timer.as_deref().unwrap_or(&s.rt);
+    rt.block_on(async { tokio::time::sleep(wait).await });
 }
 
 /// Makes a call again while that does no harm.
 fn again<T>(
+    s: &S3Store,
     mut f: impl FnMut() -> std::result::Result<T, Failed>,
 ) -> std::result::Result<T, Failed> {
     for tried in 0..TRIES - 1 {
@@ -232,7 +245,7 @@ fn again<T>(
             Err(e) if matches!(e.why, Why::Unknown { .. } | Why::Busy | Why::Conflict) => {}
             r => return r,
         }
-        pause(tried);
+        pause(s, tried);
     }
     f()
 }
@@ -240,6 +253,7 @@ fn again<T>(
 /// Makes a write that works one time at most, and finds out what happened.
 /// `taken` is the kind of the error when another write was first.
 fn settle<T>(
+    s: &S3Store,
     op: &'static str,
     taken: ErrorKind,
     send: impl Fn() -> std::result::Result<T, Failed>,
@@ -273,7 +287,7 @@ fn settle<T>(
                 Ok(Found::Free) => {}
             },
         }
-        pause(tried);
+        pause(s, tried);
     }
     let kind = match unsure {
         true => ErrorKind::Ambiguous,
@@ -286,6 +300,18 @@ impl S3Store {
     /// Makes a handle. It sends nothing to the store. The login chain can ask
     /// its own servers.
     pub fn connect(c: S3Config) -> Result<S3Store> {
+        S3Store::connect_in(c, None)
+    }
+
+    /// Like `connect`, but the waits between tries run on the tokio clock of
+    /// this runtime. A test gives a `current_thread` runtime with paused time
+    /// and moves the clock with no real wait. The calls to the server stay on
+    /// the runtime of the store, in real time.
+    pub fn connect_with_timer(c: S3Config, timer: Arc<Runtime>) -> Result<S3Store> {
+        S3Store::connect_in(c, Some(timer))
+    }
+
+    fn connect_in(c: S3Config, timer: Option<Arc<Runtime>>) -> Result<S3Store> {
         let op = "s3.connect";
         let good = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
         let part = |p: &str| !p.is_empty() && !p.starts_with('.') && p.chars().all(good);
@@ -371,6 +397,7 @@ impl S3Store {
             .build();
         Ok(S3Store {
             rt,
+            timer,
             client: Client::from_conf(config),
             bucket: c.bucket,
             prefix: c.prefix,
@@ -410,19 +437,6 @@ impl S3Store {
         self.mark().iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    fn packs(&self) -> String {
-        format!("{}/pack/", self.prefix)
-    }
-
-    fn pack(&self, id: PackId) -> String {
-        format!("{}/pack/{}", self.prefix, id.name())
-    }
-
-    /// The pack of a key.
-    fn parse(&self, key: Option<&str>) -> Option<PackId> {
-        PackId::parse(key?.strip_prefix(&self.packs())?)
-    }
-
     /// Runs a request that reads. The limit also holds for the body.
     fn read_it<T>(
         &self,
@@ -443,7 +457,7 @@ impl S3Store {
             let head = self.client.head_object().bucket(&self.bucket).key(key);
             self.rt.block_on(head.send()).map_err(failed)
         };
-        match again(head) {
+        match again(self, head) {
             Err(e) if e.why == Why::Missing => Ok(Found::Free),
             Err(e) => Err(e.of_read(op)),
             Ok(o) => match o.metadata().and_then(|m| m.get(MARK_KEY)) {
@@ -473,7 +487,7 @@ impl S3Store {
                 }
             })
         };
-        match again(get) {
+        match again(self, get) {
             Err(e) if e.why == Why::Missing => Ok(None),
             Err(e) => Err(e.of_read(op)),
             Ok((v, _)) if v.len() < MARK || v.len() > MARK + MAX_ROOT => {
@@ -525,8 +539,60 @@ impl S3Store {
                 }
             })
         };
-        match again(&mut get) {
+        match again(self, &mut get) {
             Err(e) if e.why == Why::Range => Ok(0),
+            r => r.map_err(|e| e.of_read(op)),
+        }
+    }
+
+    /// One GET of the bytes `0..len` of an object; each piece of the body goes
+    /// to `to` with its offset. A new try starts again at offset 0. An error
+    /// of `to` ends the call with no new try. An object that is shorter than
+    /// `len` is Corrupt. The time limit is for the answer and for each piece
+    /// of the body, not for the whole body: a large object on a slow link
+    /// ends, but only a stall fails.
+    fn copy_object(
+        &self,
+        op: &'static str,
+        key: &str,
+        len: u64,
+        to: &mut dyn FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let Some(last) = len.checked_sub(1) else {
+            return Err(StoreError::new(ErrorKind::Corrupt, op));
+        };
+        let range = format!("bytes=0-{last}");
+        let late = || Failed {
+            why: Why::Unknown { timed_out: true },
+            text: "the body takes too long".into(),
+        };
+        let mut get = || {
+            self.rt.block_on(async {
+                let get = self.client.get_object().bucket(&self.bucket);
+                let send = get.key(key).range(&range).send();
+                let mut out = tokio::time::timeout(CALL_LIMIT, send).await.map_err(|_| late())?.map_err(failed)?;
+                match out.content_range().and_then(span) {
+                    Some((0, all)) if all >= len => {}
+                    Some((0, _)) => return Err(Failed { why: Why::Fatal(ErrorKind::Corrupt), text: "the object is short".into() }),
+                    _ => return Err(Failed::strange("not the range of the request")),
+                }
+                let mut n = 0u64;
+                while let Some(piece) = tokio::time::timeout(CALL_LIMIT, out.body.next()).await.map_err(|_| late())? {
+                    let piece = piece.map_err(|e| Failed::strange(&e.to_string()))?;
+                    if n + piece.len() as u64 > len {
+                        return Err(Failed::strange("more bytes than the range"));
+                    }
+                    to(n, &piece).map_err(|e| Failed { why: Why::Fatal(e.kind), text: e.to_string() })?;
+                    n += piece.len() as u64;
+                }
+                match n == len {
+                    true => Ok(()),
+                    false => Err(Failed::strange("the body ends before the range")),
+                }
+            })
+        };
+        match again(self, &mut get) {
+            Err(e) if e.why == Why::Range => Err(StoreError::new(ErrorKind::Corrupt, op)),
             r => r.map_err(|e| e.of_read(op)),
         }
     }
@@ -560,185 +626,13 @@ impl S3Store {
                 _ => Found::Other,
             })
         };
-        settle(op, ErrorKind::CasConflict, send, look)
-    }
-
-    fn root(&self, key: RootKey) -> String {
-        format!("{}/root/{}", self.prefix, key.name())
+        settle(self, op, ErrorKind::CasConflict, send, look)
     }
 }
 
 /// The body of a request: the one copy of the bytes.
 fn body(data: &[u8]) -> ByteStream {
     data.to_vec().into()
-}
-
-/// The mark and the upload of a writer.
-fn upload(w: &PartWriter) -> (&str, &str) {
-    w.upload.split_once(':').expect("an upload of this backend")
-}
-
-impl Packs for S3Store {
-    fn limits(&self) -> PackLimits {
-        LIMITS
-    }
-
-    fn write(&self, id: PackId, data: &[u8]) -> Result<()> {
-        let op = "write";
-        check_write(&LIMITS, id, data)?;
-        let (key, mark) = (self.pack(id), self.mark_text());
-        let send = || {
-            let put = self.client.put_object().bucket(&self.bucket).key(&key);
-            let put = put.if_none_match("*").metadata(MARK_KEY, &mark);
-            let sent = self.rt.block_on(put.body(body(data)).send());
-            sent.map(drop).map_err(failed)
-        };
-        let look = || self.look_pack(op, &key, &mark);
-        settle(op, ErrorKind::AlreadyExists, send, look)
-    }
-
-    /// A lost answer, or a killed process, leaves an upload. The lifecycle rule
-    /// of the bucket removes it, see `docs/design/storage-backends.md`.
-    fn begin(&self, id: PackId) -> Result<PartWriter> {
-        let op = "begin";
-        let mut w = PartWriter::start(id, String::new())?;
-        let mark = self.mark_text();
-        let begin = || {
-            let begin = self.client.create_multipart_upload();
-            let begin = begin.bucket(&self.bucket).key(self.pack(id));
-            let sent = self.rt.block_on(begin.metadata(MARK_KEY, &mark).send());
-            let id = sent.map_err(failed)?.upload_id;
-            id.ok_or_else(|| Failed::strange("no upload"))
-        };
-        let id = again(begin).map_err(|e| e.of_change(op))?;
-        w.upload = format!("{mark}:{id}");
-        Ok(w)
-    }
-
-    fn part(&self, w: &mut PartWriter, data: &[u8]) -> Result<()> {
-        let number = w.next(&LIMITS, data.len())?;
-        let part = || {
-            let part = self.client.upload_part().bucket(&self.bucket);
-            let part = part.key(self.pack(w.id)).upload_id(upload(w).1);
-            let part = part.part_number(number as i32).body(body(data));
-            let tag = self.rt.block_on(part.send()).map_err(failed)?.e_tag;
-            tag.ok_or_else(|| Failed::strange("no ETag"))
-        };
-        let tag = again(part).map_err(|e| e.of_change("part"))?;
-        w.stored(tag, data.len());
-        Ok(())
-    }
-
-    fn finish(&self, w: &PartWriter) -> Result<()> {
-        let op = "finish";
-        w.check_finish()?;
-        let (key, (mark, id)) = (self.pack(w.id), upload(w));
-        let parts = w.tags.iter().zip(1..).map(|(tag, n)| {
-            let part = CompletedPart::builder().part_number(n);
-            part.e_tag(tag).build()
-        });
-        let parts = CompletedMultipartUpload::builder()
-            .set_parts(Some(parts.collect()))
-            .build();
-        let send = || {
-            let end = self.client.complete_multipart_upload();
-            let end = end.bucket(&self.bucket).key(&key).upload_id(id);
-            let end = end.if_none_match("*").multipart_upload(parts.clone());
-            self.rt.block_on(end.send()).map(drop).map_err(failed)
-        };
-        let look = || self.look_pack(op, &key, mark);
-        settle(op, ErrorKind::AlreadyExists, send, look)
-    }
-
-    fn abort(&self, w: &PartWriter) -> Result<()> {
-        let abort = || {
-            let abort = self.client.abort_multipart_upload();
-            let abort = abort.bucket(&self.bucket).key(self.pack(w.id));
-            let sent = self.rt.block_on(abort.upload_id(upload(w).1).send());
-            sent.map(drop).map_err(failed)
-        };
-        match again(abort) {
-            Err(e) if e.why == Why::NoUpload => Ok(()),
-            r => r.map_err(|e| e.of_change("abort")),
-        }
-    }
-
-    fn read(&self, id: PackId, off: u64, buf: &mut [u8]) -> Result<usize> {
-        self.read_object("read", &self.pack(id), off, buf)
-    }
-
-    fn remove(&self, ids: &[PackId]) -> Result<()> {
-        let op = "remove";
-        for ids in ids.chunks(self.page.into()) {
-            let mut list = Delete::builder().quiet(true);
-            for id in ids {
-                let o = ObjectIdentifier::builder().key(self.pack(*id)).build();
-                list = list.objects(o.expect("it has a key"));
-            }
-            let list = list.build().expect("it has an object");
-            let delete = || {
-                let delete = self.client.delete_objects().bucket(&self.bucket);
-                let sent = self.rt.block_on(delete.delete(list.clone()).send());
-                let out = sent.map_err(failed)?;
-                match out.errors().iter().find(|e| e.code() != Some("NoSuchKey")) {
-                    None => Ok(()),
-                    Some(e) => Err(Failed::strange(&format!("{e:?}"))),
-                }
-            };
-            again(delete).map_err(|e| e.of_change(op))?;
-        }
-        Ok(())
-    }
-
-    fn each(&self, f: &mut dyn FnMut(PackId, u64) -> Result<()>) -> Result<()> {
-        let op = "each";
-        let mut after: Option<String> = None;
-        loop {
-            let start = after.take();
-            let list = || {
-                let list = self.client.list_objects_v2().bucket(&self.bucket);
-                let list = list.prefix(self.packs()).max_keys(self.page.into());
-                let list = list.set_start_after(start.clone());
-                self.rt.block_on(list.send()).map_err(failed)
-            };
-            let out = again(list).map_err(|e| e.of_read(op))?;
-            for o in out.contents() {
-                after = o.key().map(str::to_string);
-                if let (Some(id), Some(len)) = (self.parse(o.key()), o.size()) {
-                    f(id, len as u64)?;
-                }
-            }
-            if out.is_truncated() != Some(true) {
-                return Ok(());
-            }
-            if after.is_none() {
-                return Err(Failed::strange("an empty page that goes on").of_read(op));
-            }
-        }
-    }
-
-    /// Does nothing: a pack is durable when its call returns.
-    fn barrier(&self) -> Result<()> {
-        Ok(())
-    }
-}
-
-impl Roots for S3Store {
-    fn get(&self, key: RootKey) -> Result<Option<(Vec<u8>, Version)>> {
-        self.get_value(&self.root(key))
-    }
-
-    fn swap(&self, key: RootKey, expected: Option<&Version>, new: &[u8]) -> Result<Version> {
-        if new.len() > MAX_ROOT {
-            return Err(StoreError::unsupported("swap", "the value is too long"));
-        }
-        self.swap_value(&self.root(key), expected, new)
-    }
-
-    /// Does nothing: a root is durable when its call returns.
-    fn barrier(&self) -> Result<()> {
-        Ok(())
-    }
 }
 
 #[cfg(test)]

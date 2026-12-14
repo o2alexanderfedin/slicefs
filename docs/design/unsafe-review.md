@@ -3,19 +3,21 @@
 ## What this is
 
 This document is the written review of the `unsafe` code of SliceFS that
-Miri does not execute. It covers every crate of the build: chunk-store,
-metadata, slicefs-cli, the benchmark tools and the vendored fuser.
+Miri does not execute. It covers every crate of the build: metadata,
+storage-engine, slicefs, slicefs-cli, the benchmark tools and the vendored
+fuser.
 
 Miri runs the lib tests of chunk-store and metadata (Safety job `miri`,
 script `scripts/safety/miri.sh`). The Safety workflow is the release gate:
 `release.yml` calls it before it makes a `v*` tag. It also runs on a `v*`
-tag and when a person starts it by hand. A developer can run each
-script locally. Miri cannot run a foreign
+tag, each night on `develop`, and when a person starts it by hand. A
+developer can run each script locally. Miri cannot run a foreign
 function that it does not model, a file-backed `mmap` or a FUSE mount. For
 that code, this review gives the safety argument in words.
 
 Other Safety jobs check the same code from other sides: `clippy`
-(rows `clippy-linux`, `clippy-macos`), `model`, `tsan` and `deadlock`. The
+(rows `clippy-linux`, `clippy-macos`), `model`, `tsan`, `deadlock`, `kani`
+and `coverage`. The
 CI workflow (pushes and PRs to `main` and `develop`) runs the tests on
 Linux (job `linux`, in Docker, with a FUSE
 smoke test and pjdfstest) and on macOS (job `macos`, `cargo test` and the
@@ -50,135 +52,12 @@ the count line.
 
 ## chunk-store
 
-All `unsafe` of chunk-store `src` is in `crates/chunk-store/src/pack_io.rs`.
-
-### Executed by Miri
-
-| Item | What Miri runs | Test |
-|------|----------------|------|
-| `unsafe impl Send for RunMap` | a move of a map into another thread | `pack_io::tests::a_run_map_reads_back_moves_across_threads_and_unmaps` |
-| `unsafe impl Sync for RunMap` | a read of a shared map from another thread | the same test |
-| `RunMap::bytes` (`from_raw_parts`) | the view of the mapped bytes | the same test |
-| `Drop for RunMap` (`munmap`) | the unmap, in the thread that got the map | the same test |
-
-The test makes its map with `RunMap::anon_for_test`, a private anonymous
-mapping (test code, two `unsafe` blocks). Miri maps whole pages. Thus Miri
-does not see a `len` that is one byte too long. The `len` argument of the
-next entry is the check for that.
-
-### pack_io.rs: the `len` of a `RunMap` (applies to `bytes` and `Drop`)
-
-- **File and item**: `pack_io.rs`, the fields `ptr` and `len` of `RunMap`.
-- **What it does**: `bytes` makes `&[u8]` of `len` bytes at `ptr`. `Drop`
-  unmaps `len` bytes at `ptr`.
-- **Safety argument**: There are three places that make a `RunMap`. Each
-  stores the exact length that it gave to `mmap`. `new` stores `len = 0`
-  with a null pointer, or the `len` of the successful `mmap`.
-  `anon_for_test` (test only) does the same. The fields are private, no code
-  changes them after construction, and `RunMap` is not `Clone` or `Copy`.
-  Thus `munmap` runs once, on the mapping that `mmap` made. `bytes` and
-  `Drop` skip the pointer when `len` is 0. A successful `mmap` of `len`
-  bytes is never larger than `isize::MAX`, so the slice rule of
-  `from_raw_parts` holds. `bytes` borrows `&self`, so the slice cannot live
-  after the unmap.
-- **How it is tested**: the Miri test above, and the file tests of the next
-  entry. A wrong `len` that stays inside the last page is not visible to a
-  test. This argument is the check. chunk-store has no other `unsafe` that
-  reads the mapping, so every read of the slice is bounds-checked safe
-  Rust.
-
-### pack_io.rs: `RunMap::new` (`mmap` of a run file)
-
-- **File and item**: `pack_io.rs`, `RunMap::new`.
-- **What it does**: maps a whole index run file read-only
-  (`PROT_READ`, `MAP_SHARED`, offset 0, length from `file.metadata()`).
-- **Safety argument**: The fd is open for the call. A `MAP_FAILED` result
-  is an error and is never used. The length is the file size at the call.
-  Only index run files are mapped (`map_run`, `Kind::Run`); pack files are
-  never mapped. A run file is sealed before it is mapped: `RunWriter::finish`
-  takes the writer by value, so no writer is alive when `map_run` runs, and
-  no code calls `write_at`, `set_len` or `punch` on a run file (`punch` opens
-  only `Kind::Pack`). Thus the mapped bytes do not change while a `&[u8]`
-  of them is alive. `Run::open` refuses a map that is shorter than the
-  length in the MANIFEST, so a lookup does not read past the end of the
-  file. A merge or GC that removes a run file does not take the bytes away:
-  readers hold the run through an `Arc`, and the file system keeps a
-  removed file while a mapping of it exists.
-- **Accepted risk** (from the `RunMap` doc): a disk read error inside the
-  mapping, or a cut of the file by a program outside SliceFS, raises SIGBUS
-  and stops the process. SliceFS never cuts a sealed run file. Scrub, merge
-  and rebuild read runs with `read_at`, where a read error is a normal
-  error.
-- **How it is tested**: `run::tests::a_run_round_trips_through_each_io`,
-  `mapped_run_tests` (`lookups_on_files_stay_right_while_merges_and_gc_replace_the_runs`,
-  `a_run_file_cut_before_the_open_is_rebuilt_not_mapped_past_its_end`), in
-  `cargo test` of the CI jobs `linux` and `macos`. Miri does not support a
-  file-backed `mmap`.
-
-### pack_io.rs: `madvise` in `RunMap::new`
-
-- **File and item**: `pack_io.rs`, `RunMap::new`, the `madvise` call.
-- **What it does**: gives `MADV_RANDOM` for a run of at least
-  `MADV_RANDOM_MIN` (256 MiB).
-- **Safety argument**: The address and the length are those of the mapping
-  that `mmap` made one line before. `madvise` is only advice. It does not
-  change the bytes, and its result is ignored because a failure changes
-  nothing that is correct.
-- **How it is tested**: no test makes a run of 256 MiB (too large for a
-  unit test). Miri does not support `madvise`.
-
-### pack_io.rs: `punch_hole` on macOS (`fcntl F_PUNCHHOLE`)
-
-- **File and item**: `pack_io.rs`, `punch_hole` with
-  `cfg(target_os = "macos")`.
-- **What it does**: frees a byte range of a pack file.
-- **Safety argument**: The fd is open for the call. The argument is a
-  `fpunchhole_t` on the stack that lives for the call; the kernel only reads
-  it. A bad range (not aligned, or a negative `off_t` after the cast) gives
-  an error code, not memory damage. `punch` calls it only on `Kind::Pack`
-  files, which are never mapped.
-- **How it is tested**: `punch_tests` (for example
-  `a_mostly_live_pack_is_punched_and_the_live_objects_stay`) and the punch
-  probe of `FileIo`, in `cargo test` of the CI job `macos`. Miri does not
-  support this `fcntl` command.
-
-### pack_io.rs: `punch_hole` on Linux (`fallocate`)
-
-- **File and item**: `pack_io.rs`, `punch_hole` with
-  `cfg(target_os = "linux")`. This is Linux-only code.
-- **What it does**: `fallocate` with `FALLOC_FL_PUNCH_HOLE |
-  FALLOC_FL_KEEP_SIZE` frees a byte range of a pack file.
-- **Safety argument**: The fd is open for the call, and all arguments are
-  integers. A bad range gives an error code. `EOPNOTSUPP` and `ENOTSUP`
-  become `Unsupported` (on Linux the two values are equal). Same
-  `Kind::Pack` rule as on macOS.
-- **How it is tested**: `punch_tests` in `cargo test` of the CI job
-  `linux` (Docker). Miri does not support `fallocate`.
-
-### pack_io.rs: `full_sync` (`fcntl F_FULLFSYNC`)
-
-- **File and item**: `pack_io.rs`, `full_sync`, the macOS block.
-- **What it does**: flushes the file and the drive cache. On failure it
-  falls back to `sync_all`.
-- **Safety argument**: The fd is open for the call (`f` is borrowed), and
-  the call has no pointer argument.
-- **How it is tested**: every `FileIo::new` store test with sync on (for
-  example `punch_tests`) in `cargo test` of the CI job `macos`. No Miri-run
-  test reaches it.
+chunk-store `src` has no `unsafe`. The file layer of the old store
+(the `mmap` and `madvise` of index run files, the hole punch and
+`F_FULLFSYNC`) was deleted with that store, and its entries went with it. The Miri gate for this crate runs the lock shim tests
+(`sync::tests::`).
 
 ## metadata
-
-### gc/mod.rs: `sysconf` in `partition_ram`
-
-- **File and item**: `crates/metadata/src/gc/mod.rs`, `partition_ram`, one
-  `unsafe` block with two calls.
-- **What it does**: reads the number of physical memory pages and the page
-  size, for the RAM limit of the mark of a partitioned GC (#207).
-- **Safety argument**: `sysconf` takes one integer name and touches no
-  memory of the caller. An error (`-1`) or an unknown value gives 0, and the
-  limit is then the floor of 64 MiB.
-- **How it is tested**: `gc::tests::the_part_count_comes_from_the_vector_size_and_has_a_cap`
-  in `cargo test` of the CI jobs `linux` and `macos`.
 
 ### store.rs: `getuid` and `getgid` in `DictMetadataStore::new`
 
@@ -193,11 +72,40 @@ next entry is the check for that.
   `cargo test` of the CI jobs `linux` and `macos`. Miri does not support
   `getgid`.
 
-## slicefs-cli
+## storage-engine
+
+### liveness.rs: `sysctlbyname` and `gethostuuid` on macOS
+
+- **File and item**: the file `liveness.rs` in `src` of the crate
+  `storage-engine`, the module `macos`: `boot` and `machine`. Each has one
+  `unsafe` block. They are for macOS only.
+- **What it does**: `boot` reads the text of `kern.bootsessionuuid`. This id
+  is new at each boot. `machine` reads the platform UUID (universally unique
+  id) of the machine. Both give input to the liveness proof of a lease
+  (issue #313). The code changes each value into digests. It does not store
+  or print the raw value.
+- **Safety argument**: For `sysctlbyname`: the name is a C string literal
+  that ends with NUL. The output buffer is a local array of 64 bytes. `len`
+  is a valid place that holds the size of the buffer. Thus the call writes
+  at most 64 bytes. The code reads only the first `len` bytes that the call
+  set. It passes no new value (a null pointer and size 0). For
+  `gethostuuid`: the buffer is a local array of 16 bytes. This is the size
+  that the call writes. The `timespec` is a local value that stays valid
+  during the call. If the call fails, it gives no id.
+- **How it is tested**: `liveness::tests::the_system_has_a_boot_id` and
+  `liveness::macos::tests::macos_has_a_machine_id` run in `cargo test` of the
+  CI (continuous integration) job `macos`. The second test compares the value
+  with the value that `ioreg` prints. Miri (a checker for memory errors in
+  Rust code) does not run this crate.
+
+## slicefs
+
+The daemon code is in the crate `slicefs`. The crate `slicefs-cli` is a thin
+binary and has no `unsafe` in `src`.
 
 ### alloc_tune.rs: `mallopt` in `tune_at_start`
 
-- **File and item**: `crates/slicefs-cli/src/alloc_tune.rs`,
+- **File and item**: `crates/slicefs/src/alloc_tune.rs`,
   `tune_at_start`, `cfg(all(target_os = "linux", target_env = "gnu"))`.
   This is Linux-only code.
 - **What it does**: sets the glibc mmap threshold to 128 KiB.
@@ -232,7 +140,7 @@ next entry is the check for that.
 
 ### ctl.rs: `geteuid` in `euid`
 
-- **File and item**: `crates/slicefs-cli/src/ctl.rs`, `euid`.
+- **File and item**: `crates/slicefs/src/ctl.rs`, `euid`.
 - **What it does**: reads the effective user ID of the process. A mount
   start compares it with the owner of `<store>/ctl` and refuses a folder of
   another user (review WR-03 of Phase 35).
@@ -243,9 +151,24 @@ next entry is the check for that.
   `ctl::tests::a_symlink_server_lock_is_removed_and_not_followed`, in
   `cargo test` of the CI jobs `linux` and `macos`.
 
+### host.rs: `gethostname` in `host_name`
+
+- **File and item**: `crates/slicefs/src/host.rs`, `host_name`.
+- **What it does**: reads the host name of the machine. A writable mount
+  writes the branch with that name, made a valid branch name by
+  `branch_of`.
+- **Safety argument**: the call gets a pointer to a buffer of 256 bytes that
+  this function owns and the length of it. `gethostname` writes at most that
+  many bytes and, when the name is as long as the buffer, may leave out the
+  ending NUL. The code searches the buffer for the NUL and takes the whole
+  buffer when there is none, so it reads no byte that the call did not write.
+- **How it is tested**: `host::tests::this_host_has_a_branch_name_or_a_clear_error`
+  and every test that seeds or mounts a store (the branch of the host), in
+  `cargo test` of the CI jobs `linux` and `macos`.
+
 ### fuset_watch.rs: `getfsstat` in `is_mounted`
 
-- **File and item**: `crates/slicefs-cli/src/fuset_watch.rs`,
+- **File and item**: `crates/slicefs/src/fuset_watch.rs`,
   `is_mounted`. The module is `cfg(target_os = "macos")`.
 - **What it does**: reads the kernel mount table and compares each mount
   point with the path.
@@ -266,21 +189,9 @@ next entry is the check for that.
   mount is gone. It calls `unmount::signal_pid` (below), so this file has no
   `unsafe` block for it (#196).
 
-### gc_pacing.rs: `statvfs` in `fs_space`
-
-- **File and item**: `crates/slicefs-cli/src/gc_pacing.rs`, `fs_space`
-  (two `unsafe` blocks; `free_ratio` and the GC temp space check use it).
-- **What it does**: reads the free and total blocks of the file system
-  under the store.
-- **Safety argument**: All-zero is a valid value of `statvfs`. `c` is a
-  `CString`, so it ends with a NUL and lives for the call. `&mut sv` is a
-  valid out buffer. An error gives `None` and the struct is not read.
-- **How it is tested**: `gc_pacing::tests::the_free_ratio_of_a_real_path_is_a_ratio_and_an_error_is_plenty`
-  in the CI jobs `linux` and `macos`.
-
 ### signals.rs: `errno` and `write` in the handler `on_signal`
 
-- **File and item**: `crates/slicefs-cli/src/signals.rs`, `on_signal` and
+- **File and item**: `crates/slicefs/src/signals.rs`, `on_signal` and
   `errno_ptr` (`__errno_location` on Linux, `__error` on macOS).
 - **What it does**: saves `errno`, writes the signal number as one byte to
   the pipe, and restores `errno` (#197).
@@ -334,7 +245,7 @@ next entry is the check for that.
 
 ### unmount.rs: `kill` in `signal_pid`
 
-- **File and item**: `crates/slicefs-cli/src/unmount.rs`, `signal_pid`
+- **File and item**: `crates/slicefs/src/unmount.rs`, `signal_pid`
   (used by `kill_processes_at_mountpoint` for SIGTERM and SIGKILL, and by
   `fuset_watch.rs`).
 - **What it does**: sends a signal to one process.
@@ -347,24 +258,25 @@ next entry is the check for that.
   `test_kill_processes_at_mountpoint_*` tests, in the CI jobs `linux` and
   `macos`.
 
-### filesystem.rs: `statvfs` in `compute_statfs`
+### backend/dir.rs: `statvfs` in `space`
 
-- **File and item**: `crates/slicefs-cli/src/filesystem.rs`,
-  `compute_statfs` (two `unsafe` blocks).
+- **File and item**: `crates/slicefs/src/backend/dir.rs`, `space` (two
+  `unsafe` blocks). `compute_statfs` in `filesystem.rs` calls `space` for a
+  store in a directory.
 - **What it does**: reads the block numbers of the file system under the
   store for the FUSE `statfs` reply.
 - **Safety argument**: All-zero is a valid `statvfs`. The path is a
   `CString` that lives for the call. `&mut sv` is a valid out buffer. The
   struct is read only when the call returns 0.
-- **How it is tested**: `test_statfs_with_store_path`,
-  `test_statfs_no_store_path` and `test_statfs_invalid_path_cstring` in the
-  CI jobs `linux` and `macos`.
-- **Note**: the blocks have no `SAFETY` comment. A comment-only follow-up.
+- **How it is tested**: `backend::dir::tests::a_directory_gives_the_space_of_its_disk`,
+  `backend::dir::tests::a_missing_or_bad_path_gives_none`,
+  `test_statfs_with_store_path`, `test_statfs_no_store_path` and
+  `test_statfs_invalid_path_cstring` in the CI jobs `linux` and `macos`.
 
-### filesystem.rs: `statfs` in `compute_statfs`
+### backend/dir.rs: `statfs` in `space`
 
-- **File and item**: `filesystem.rs`, `compute_statfs`, the fallback after
-  `statvfs` (two `unsafe` blocks).
+- **File and item**: `crates/slicefs/src/backend/dir.rs`, `space`, the
+  fallback after `statvfs` (two `unsafe` blocks).
 - **What it does**: reads `statfs(2)` when `statvfs` fails or reports no
   blocks (for example exFAT on macOS).
 - **Safety argument**: as for `statvfs`. The `statfs` struct of `libc` has
@@ -372,30 +284,17 @@ next entry is the check for that.
   reads only fields that both have).
 - **How it is tested**: no test reaches the fallback. It needs a file system
   that reports 0 blocks through `statvfs`.
-- **Note**: no `SAFETY` comment, as above.
 
 ## Test code
 
 The `unsafe` in test code is listed here with one line per file.
 
-- `crates/chunk-store/src/pack_io.rs` (test part): `RunMap::anon_for_test`,
-  an anonymous `mmap` and a copy into it; one more token is in a doc
-  comment of the Miri test.
-- `crates/chunk-store/tests/gc_full_memory_tests.rs`: a counting
-  `GlobalAlloc` that passes each call to `System`.
-- `crates/metadata/tests/gc_prolly_memory_tests.rs`: the same counting
-  allocator.
-- `crates/metadata/tests/xattr_memory_tests.rs`: the same counting
-  allocator.
+- `crates/metadata/tests/xattr_memory_tests.rs`: a counting `GlobalAlloc` that passes each call to `System`.
 - `crates/metadata/tests/commit_bench.rs`: `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`
   in `thread_cpu_ms`, for the ignored PMAP-07 benchmark. It writes one
   `timespec` that is valid for the whole call, with a constant clock id, and
   the test asserts that the return value is 0. The benchmark is run by hand
   (`scripts/prolly-bench/pmap07.sh`), not by CI.
-- `crates/metadata/tests/wal_write_behind_tests.rs` (Linux only): the
-  `cachestat` system call on an open fd of the segment, with one range
-  struct and one out struct that live for the call; a zeroed `statfs` out
-  struct and `statfs` on a valid C string of the test folder.
 - `crates/slicefs-cli/tests/dirty_budget_tests.rs`: the same counting
   allocator.
 - `crates/slicefs-cli/tests/fuse_mount_tests.rs` (Linux only): libc calls
@@ -422,7 +321,7 @@ The `unsafe` in test code is listed here with one line per file.
 `vendor/fuser` is outside the workspace, so clippy does not check it
 (decision D-11). This review covers it.
 
-**What SliceFS compiles.** `slicefs-cli` uses `fuser` with no features
+**What SliceFS compiles.** `slicefs` and `slicefs-cli` use `fuser` with no features
 (`default = []`). `vendor/fuser/build.rs` sets the cfg `fuser_mount_impl`:
 
 - Linux (no `libfuse` feature): `pure-rust`. `src/mnt/mod.rs` then compiles
@@ -434,8 +333,8 @@ The `unsafe` in test code is listed here with one line per file.
   Thus SliceFS compiles `mnt/fuse3.rs` and `mnt/fuse3_sys.rs` on no target.
 
 **How it is tested.** The CI job `linux` runs the vendored fuser lib tests
-(`scripts/docker-linux-test/run.sh all`, a copy of `vendor/fuser`,
-`cargo test --lib`), the Linux FUSE smoke test and pjdfstest. These run as
+(`scripts/docker-linux-test/run.sh all` runs the lib tests of a copy of
+`vendor/fuser`), the Linux FUSE smoke test and pjdfstest. These run as
 root in Docker, so the mount is the direct `mount(2)` path, not the
 `fusermount` path. The CI job `macos` builds and links the libfuse2 path
 but does not mount. The FUSE-T mount runs only in the by-hand runs.
@@ -661,9 +560,7 @@ calls none of them: it makes no `BackingId` and does not set `clone_fd`.
 These tools run by hand only. They are not part of the daemon.
 
 - `benchmarks/chunk-bench/src/main.rs`: a zeroed `rusage` and `getrusage`.
-- `benchmarks/index-bench/src/main.rs`: zeroed `rusage` and `getrusage`
-  (three places), `task_info` for the RSS on macOS (two places, with a
-  zeroed `mach_task_basic_info`), `sysconf(_SC_PAGESIZE)` and `sync`.
+- `benchmarks/index-bench/src/main.rs`: a counting `GlobalAlloc` that passes each call to `System`.
 - `benchmarks/prolly-bench/src/main.rs`: a zeroed `rusage` and `getrusage` in one helper (`rusage`).
 
 ## Follow-ups
@@ -682,31 +579,27 @@ and `vendor/fuser`, sorted by path. `scripts/safety/unsafe-count.sh`
 compares these lines with the code.
 
 - count: benchmarks/chunk-bench/src/main.rs 2
-- count: benchmarks/index-bench/src/main.rs 11
+- count: benchmarks/index-bench/src/main.rs 9
 - count: benchmarks/prolly-bench/src/main.rs 2
-- count: crates/chunk-store/src/pack_io.rs 12
-- count: crates/chunk-store/tests/gc_full_memory_tests.rs 9
-- count: crates/metadata/src/gc/mod.rs 1
 - count: crates/metadata/src/store.rs 2
 - count: crates/metadata/tests/commit_bench.rs 1
-- count: crates/metadata/tests/gc_prolly_memory_tests.rs 9
-- count: crates/metadata/tests/wal_write_behind_tests.rs 3
 - count: crates/metadata/tests/xattr_memory_tests.rs 9
-- count: crates/slicefs-cli/src/alloc_tune.rs 4
-- count: crates/slicefs-cli/src/ctl.rs 1
-- count: crates/slicefs-cli/src/filesystem.rs 4
-- count: crates/slicefs-cli/src/fuset_watch.rs 1
-- count: crates/slicefs-cli/src/gc_pacing.rs 2
-- count: crates/slicefs-cli/src/signals.rs 16
-- count: crates/slicefs-cli/src/unmount.rs 1
 - count: crates/slicefs-cli/tests/dirty_budget_tests.rs 9
-- count: crates/slicefs-cli/tests/fuse_mount_tests.rs 12
+- count: crates/slicefs-cli/tests/fuse_mount_tests.rs 13
 - count: crates/slicefs-cli/tests/memory_bound_tests.rs 9
 - count: crates/slicefs-cli/tests/no_take_out.rs 3
 - count: crates/slicefs-cli/tests/replay_memory_tests.rs 9
 - count: crates/slicefs-cli/tests/reply_after_locks.rs 2
 - count: crates/slicefs-cli/tests/signal_tests.rs 3
 - count: crates/slicefs-cli/tests/stress_harness.rs 2
+- count: crates/slicefs/src/alloc_tune.rs 4
+- count: crates/slicefs/src/backend/dir.rs 4
+- count: crates/slicefs/src/ctl.rs 1
+- count: crates/slicefs/src/fuset_watch.rs 1
+- count: crates/slicefs/src/host.rs 1
+- count: crates/slicefs/src/signals.rs 16
+- count: crates/slicefs/src/unmount.rs 1
+- count: crates/storage-engine/src/liveness.rs 2
 - count: vendor/fuser/examples/passthrough_fork.rs 3
 - count: vendor/fuser/examples/simple.rs 3
 - count: vendor/fuser/src/channel.rs 3

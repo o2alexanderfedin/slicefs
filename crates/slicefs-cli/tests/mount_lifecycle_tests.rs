@@ -3,18 +3,17 @@
 //! Tests the pre-mount and post-mount logic WITHOUT calling mount()
 //! (which requires a live FUSE-T installation). Exercises:
 //!   - Mountpoint auto-creation
-//!   - Store loading edge cases (empty/truncated segments, legacy detection)
+//!   - Store loading edge cases (no commit, stray files)
 //!   - Mount options construction invariants
 //!   - WAL config parsing
 //!   - Backend selection (macOS only)
-//!   - next_segment_id edge cases
 //!   - Unmount error paths
 //!
 //! All tests use tempfile::TempDir — no persistent state.
 
-use metadata::segment::load_store_from_segments;
+mod common;
+
 use metadata::store::DictMetadataStore;
-use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
 use slicefs_cli::mount::{build_mount_options, load_store, parse_wal_config};
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
@@ -23,14 +22,15 @@ use tempfile::TempDir;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-/// Write a valid seeded store in segment format with a single file.
+/// Write a valid seeded store: one commit of the branch of this host, with a
+/// single file.
 fn write_seeded_store_segments(store_dir: &TempDir) {
-    slicefs_cli::header::create(store_dir.path()).unwrap();
-    let segs_dir = store_dir.path().join("segments");
-    std::fs::create_dir_all(&segs_dir).unwrap();
+    let app = common::app(None);
+    slicefs_cli::header::create(&app, store_dir.path()).unwrap();
 
-    let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
-    let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
+    let (io, log) = common::branch_io(store_dir.path());
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(WalConfig::PerOp, log).unwrap();
     let mut meta = DictMetadataStore::new(io);
     meta.set_wal(wal);
 
@@ -77,10 +77,11 @@ fn test_mountpoint_auto_creation_already_exists() {
 
 #[test]
 fn test_load_store_valid_seeded_succeeds() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
 
-    let (meta, _io, _lock) = load_store(store_dir.path(), WalConfig::NoWal, None)
+    let (meta, _io, _log) = load_store(&app, store_dir.path(), WalConfig::NoWal, None)
         .expect("load_store should succeed with valid seeded store");
 
     // Root inode must exist.
@@ -93,130 +94,57 @@ fn test_load_store_valid_seeded_succeeds() {
 }
 
 #[test]
-fn test_load_store_missing_segments_dir_error() {
+fn test_load_store_missing_store_error() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
-    // No segments/ directory, no dictionary.bin — should fail.
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+    // No header: it should fail.
+    let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
     let msg = match result {
         Err(e) => e.to_string(),
-        Ok(_) => panic!("expected error for missing segments dir"),
+        Ok(_) => panic!("expected error for a missing store"),
     };
     assert!(
-        msg.contains("segments") || msg.contains("store not found"),
-        "error should mention missing segments directory, got: {}",
+        msg.contains("store not found"),
+        "error should say that the store is not found, got: {}",
         msg
     );
 }
 
+/// Stray files in the store directory and in a `segments/` directory of an old
+/// build (a folder that SliceFS no longer reads) do not stop a load.
 #[test]
-fn test_load_store_legacy_dictionary_bin_error() {
-    let store_dir = TempDir::new().unwrap();
-    std::fs::write(store_dir.path().join("dictionary.bin"), b"legacy data").unwrap();
-
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
-    let msg = match result {
-        Err(e) => e.to_string(),
-        Ok(_) => panic!("expected error for legacy dictionary.bin"),
-    };
-    assert!(
-        msg.contains("Re-seed") || msg.contains("legacy"),
-        "error should mention re-seed or legacy format, got: {}",
-        msg
-    );
-}
-
-#[test]
-fn test_load_store_dirty_mount_stale_lock_recovery() {
+fn test_load_store_ignores_stray_files() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
-
-    // Create a stale mount.lock to simulate a crashed previous mount.
-    std::fs::write(store_dir.path().join("mount.lock"), b"stale-pid").unwrap();
-
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
-    assert!(result.is_ok(), "dirty mount recovery should succeed, got: {:?}", result.err());
-
-    let (meta, _io, _lock) = result.unwrap();
-    let ino = meta.lookup(1, "hello.txt");
-    assert!(ino.is_ok(), "hello.txt should be accessible after dirty mount recovery");
-}
-
-/// An empty segment file (0 bytes) should be skipped gracefully by
-/// load_store_from_segments — the valid segment should still be loaded.
-#[test]
-fn test_load_store_empty_segment_file_skipped() {
-    let store_dir = TempDir::new().unwrap();
-    write_seeded_store_segments(&store_dir);
-
-    // Add an empty segment file (0 bytes) — should be skipped.
+    std::fs::write(store_dir.path().join("notes.txt"), b"junk").unwrap();
+    std::fs::write(store_dir.path().join(".DS_Store"), b"mac junk").unwrap();
+    // A file that older builds made when a mount began is no marker of anything now.
+    std::fs::write(store_dir.path().join(["mount", "lock"].join(".")), b"stale-pid").unwrap();
     let segs_dir = store_dir.path().join("segments");
+    std::fs::create_dir_all(&segs_dir).unwrap();
     std::fs::write(segs_dir.join("segment-000099.seg"), b"").unwrap();
-
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
-    assert!(result.is_ok(), "empty segment file should be skipped, got: {:?}", result.err());
-
-    let (meta, _io, _lock) = result.unwrap();
-    let ino = meta.lookup(1, "hello.txt");
-    assert!(ino.is_ok(), "hello.txt should still be accessible");
-}
-
-/// A truncated segment (< 16 bytes) should be skipped gracefully.
-#[test]
-fn test_load_store_truncated_segment_skipped() {
-    let store_dir = TempDir::new().unwrap();
-    write_seeded_store_segments(&store_dir);
-
-    // Add a truncated segment file (< 16 bytes) — should be skipped.
-    let segs_dir = store_dir.path().join("segments");
     std::fs::write(segs_dir.join("segment-000098.seg"), b"short").unwrap();
 
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
-    assert!(result.is_ok(), "truncated segment should be skipped, got: {:?}", result.err());
-
-    let (meta, _io, _lock) = result.unwrap();
-    let ino = meta.lookup(1, "hello.txt");
-    assert!(ino.is_ok(), "hello.txt should still be accessible");
+    let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
+    assert!(result.is_ok(), "stray files should be ignored, got: {:?}", result.err());
+    let (meta, _io, _log) = result.unwrap();
+    assert!(meta.lookup(1, "hello.txt").is_ok(), "hello.txt should still be accessible");
 }
 
-/// Segment loading with only empty/truncated segments and no valid data
-/// should fail with "no committed state found".
+/// A store with a header and no commit on the branch has no state to load.
 #[test]
-fn test_load_store_only_empty_segments_fails() {
+fn test_load_store_with_no_commit_fails() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
-    slicefs_cli::header::create(store_dir.path()).unwrap();
-    let segs_dir = store_dir.path().join("segments");
-    std::fs::create_dir_all(&segs_dir).unwrap();
+    slicefs_cli::header::create(&app, store_dir.path()).unwrap();
 
-    // Only empty/truncated segment files — no valid committed state.
-    std::fs::write(segs_dir.join("segment-000001.seg"), b"").unwrap();
-    std::fs::write(segs_dir.join("segment-000002.seg"), b"tiny").unwrap();
-
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+    let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
     let msg = match result {
         Err(e) => e.to_string(),
-        Ok(_) => panic!("expected error with only empty/truncated segments"),
+        Ok(_) => panic!("expected error with no commit"),
     };
-    assert!(
-        msg.contains("no committed state") || msg.contains("segments"),
-        "error should mention no committed state, got: {}",
-        msg
-    );
-}
-
-/// load_store_from_segments directly: empty segment files are skipped.
-#[test]
-fn test_load_store_from_segments_skips_empty_files() {
-    let dir = TempDir::new().unwrap();
-    let segs_dir = dir.path().join("segments");
-    std::fs::create_dir_all(&segs_dir).unwrap();
-
-    std::fs::write(segs_dir.join("segment-000001.seg"), b"").unwrap();
-    std::fs::write(segs_dir.join("segment-000002.seg"), [0u8; 10]).unwrap();
-
-    let result = load_store_from_segments(&segs_dir);
-    assert!(result.is_ok(), "should not error on empty/truncated segments");
-    let (root, _snapshots) = result.unwrap();
-    assert!(root.is_none(), "no valid root should be found from empty segments");
+    assert!(msg.contains("no committed state"), "error should mention no committed state, got: {}", msg);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -464,32 +392,33 @@ fn test_parse_wal_config_per_op_explicit() {
 /// verifying run_mount does not fail at the mountpoint guard step.)
 #[test]
 fn test_non_mounted_path_passes_check() {
+    let app = common::app(None);
     // This is implicitly tested: load_store on a valid store does not fail
     // with a "mountpoint in use" error. The check_mountpoint_not_in_use
     // function is private, but run_mount calls it. We verify the overall
     // pipeline here by checking load_store doesn't fail for unrelated reasons.
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+    let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
     assert!(result.is_ok());
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// 7. Segment loading edge cases (next_segment_id via load_store)
+// 7. Loading a store that has an earlier commit
 // ════════════════════════════════════════════════════════════════════════════
 
-/// After loading a store, the WAL should get the next available segment ID.
-/// Verify by loading a store with multiple segments and checking it succeeds.
+/// After loading a store, the WAL goes on in the journal of the branch.
+/// Verify by loading a store with several commits and checking it succeeds.
 #[test]
-fn test_load_store_with_multiple_valid_segments() {
+fn test_load_store_with_multiple_commits() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
-    slicefs_cli::header::create(store_dir.path()).unwrap();
-    let segs_dir = store_dir.path().join("segments");
-    std::fs::create_dir_all(&segs_dir).unwrap();
+    slicefs_cli::header::create(&app, store_dir.path()).unwrap();
 
-    // Create two rounds of WAL segments (simulating two mount sessions).
-    let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
-    let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
+    // Create two rounds of commits (simulating two mount sessions).
+    let (io, log) = common::branch_io(store_dir.path());
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(WalConfig::PerOp, log).unwrap();
     let mut meta = DictMetadataStore::new(io);
     meta.set_wal(wal);
     let file_meta = InodeMeta::new_file(0, 0, 0, 0o100_644);
@@ -497,16 +426,18 @@ fn test_load_store_with_multiple_valid_segments() {
     meta.link(1, "first.txt", ino).unwrap();
     meta.commit().unwrap();
     meta.shutdown_wal().unwrap();
+    // The first session ends: the writer lease of the branch goes back.
+    drop(meta);
 
-    // Load again — this exercises next_segment_id with existing segments.
-    let result = load_store(store_dir.path(), WalConfig::PerOp, None);
-    assert!(result.is_ok(), "loading store with existing segments should work");
+    // Load again — the journal of the branch has a commit already.
+    let result = load_store(&app, store_dir.path(), WalConfig::PerOp, None);
+    assert!(result.is_ok(), "loading a store with an earlier commit should work");
 
     let (meta2, _io2, _lock2) = result.unwrap();
     let ino2 = meta2.lookup(1, "first.txt");
     assert!(ino2.is_ok(), "first.txt should be accessible after reload");
 
-    // Write a second file in the loaded store to verify WAL works with new segment ID.
+    // Write a second file in the loaded store to verify the WAL works after a load.
     let file_meta2 = InodeMeta::new_file(0, 0, 0, 0o100_644);
     let ino3 = meta2.create_inode(&file_meta2).unwrap();
     meta2.link(1, "second.txt", ino3).unwrap();
@@ -516,27 +447,11 @@ fn test_load_store_with_multiple_valid_segments() {
     drop((meta2, _io2, _lock2));
 
     // Load a third time — both files should be present.
-    let result3 = load_store(store_dir.path(), WalConfig::NoWal, None);
+    let result3 = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
     assert!(result3.is_ok());
     let (meta3, _io3, _lock3) = result3.unwrap();
     assert!(meta3.lookup(1, "first.txt").is_ok());
     assert!(meta3.lookup(1, "second.txt").is_ok());
-}
-
-/// Non-segment files in the segments directory should be ignored.
-#[test]
-fn test_load_store_ignores_non_segment_files() {
-    let store_dir = TempDir::new().unwrap();
-    write_seeded_store_segments(&store_dir);
-
-    let segs_dir = store_dir.path().join("segments");
-    // Add junk files that should be ignored.
-    std::fs::write(segs_dir.join("notes.txt"), b"junk").unwrap();
-    std::fs::write(segs_dir.join(".DS_Store"), b"mac junk").unwrap();
-    std::fs::write(segs_dir.join("segment-abc.seg"), b"malformed name").unwrap();
-
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
-    assert!(result.is_ok(), "non-segment files should be ignored");
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -545,136 +460,176 @@ fn test_load_store_ignores_non_segment_files() {
 
 #[test]
 fn test_load_store_with_flush_on_fsync_wal() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
 
-    let result = load_store(store_dir.path(), WalConfig::FlushOnFsync, None);
+    let result = load_store(&app, store_dir.path(), WalConfig::FlushOnFsync, None);
     assert!(result.is_ok(), "loading with FlushOnFsync WAL should succeed");
 }
 
 #[test]
 fn test_load_store_with_periodic_wal() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
 
-    let result = load_store(store_dir.path(), WalConfig::Periodic { interval_secs: 5 }, None);
+    let result = load_store(&app, store_dir.path(), WalConfig::Periodic { interval_secs: 5 }, None);
     assert!(result.is_ok(), "loading with Periodic WAL should succeed");
 }
 
 #[test]
 fn test_load_store_with_no_wal() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
 
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+    let result = load_store(&app, store_dir.path(), WalConfig::NoWal, None);
     assert!(result.is_ok(), "loading with NoWal should succeed");
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// 9. Legacy format with both dictionary.bin and segments dir
+// 10. The branch lease is the only fence of a writer
 // ════════════════════════════════════════════════════════════════════════════
 
-/// If dictionary.bin exists (even alongside segments/), it should be rejected
-/// with a re-seed message. The legacy check comes first.
+/// The name of the file that older builds made at a mount.
+fn old_lock_name() -> String {
+    ["mount", "lock"].join(".")
+}
+
+/// The writer that holds the lease of the branch of this host now.
+fn writer_of_host_branch(store: &std::path::Path) -> Option<storage_engine::WriterId> {
+    let app = common::app(None);
+    let refs = slicefs_cli::open::ref_map(&app, store).unwrap();
+    let branch = common::branch();
+    let infos = refs.list(&[metadata::names::RefKind::Branch]).unwrap();
+    infos.iter().find(|i| i.engine_name == branch).and_then(|i| refs.writer(i))
+}
+
+/// A load makes no lock file in the store. The lease of the branch is held
+/// while the node store lives, and it is given back when it is dropped.
 #[test]
-fn test_load_store_dictionary_bin_takes_precedence() {
+fn a_load_makes_no_lock_file_and_holds_the_lease_until_it_is_dropped() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
-    // Also create a dictionary.bin — legacy detection fires first.
-    std::fs::write(store_dir.path().join("dictionary.bin"), b"").unwrap();
+    assert!(writer_of_host_branch(store_dir.path()).is_none(), "no writer before the load");
 
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
-    let msg = match result {
-        Err(e) => e.to_string(),
-        Ok(_) => panic!("expected error when dictionary.bin exists"),
-    };
-    assert!(
-        msg.contains("legacy") || msg.contains("Re-seed"),
-        "should reject legacy format even if segments/ exists, got: {}",
-        msg
-    );
+    let (meta, io, log) = load_store(&app, store_dir.path(), WalConfig::NoWal, None).expect("load");
+    assert!(!store_dir.path().join(old_lock_name()).exists(), "the store has no lock file");
+    assert!(writer_of_host_branch(store_dir.path()).is_some(), "the lease names the writer while the load lives");
+    drop((meta, io, log));
+    assert!(writer_of_host_branch(store_dir.path()).is_none(), "the lease is given back when the load is dropped");
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// 10. Mount lock state after load_store
+// 11. Writers of one branch (#201, INT-05)
 // ════════════════════════════════════════════════════════════════════════════
 
-/// After a successful load_store, mount.lock should exist (acquired by MountLock).
-#[test]
-fn test_load_store_creates_mount_lock() {
-    let store_dir = TempDir::new().unwrap();
-    write_seeded_store_segments(&store_dir);
-
-    let lock_path = store_dir.path().join("mount.lock");
-    assert!(!lock_path.exists(), "mount.lock should not exist before load_store");
-
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
-    assert!(result.is_ok());
-    let (_meta, _io, _lock) = result.unwrap();
-
-    assert!(lock_path.exists(), "mount.lock should exist while MountLock is held");
-}
-
-/// When MountLock is dropped, mount.lock should be removed.
-#[test]
-fn test_mount_lock_dropped_on_scope_exit() {
-    let store_dir = TempDir::new().unwrap();
-    write_seeded_store_segments(&store_dir);
-    let lock_path = store_dir.path().join("mount.lock");
-
-    {
-        let result = load_store(store_dir.path(), WalConfig::NoWal, None);
-        assert!(result.is_ok());
-        let (_meta, _io, _lock) = result.unwrap();
-        assert!(lock_path.exists(), "lock should exist while held");
-        // _lock is dropped here.
-    }
-
-    assert!(!lock_path.exists(), "mount.lock should be removed after MountLock is dropped");
-}
-
-// ════════════════════════════════════════════════════════════════════════════
-// 11. Store lock of a writable mount (#201)
-// ════════════════════════════════════════════════════════════════════════════
-
-/// #201: a writable load is refused while another holder has the store
-/// lock, and it does not touch the `mount.lock` of that holder.
-#[test]
-fn a_writable_load_is_refused_while_the_store_lock_is_held() {
-    let store_dir = TempDir::new().unwrap();
-    write_seeded_store_segments(&store_dir);
-    let lock_path = store_dir.path().join("mount.lock");
-    std::fs::write(&lock_path, b"live daemon").unwrap();
-
-    let held = slicefs_cli::header::lock_offline(store_dir.path()).unwrap();
-    let err = load_store(store_dir.path(), WalConfig::NoWal, None)
-        .err()
-        .expect("the load is refused while the store lock is held")
-        .to_string();
-    assert!(err.contains("in use"), "{err}");
-    assert_eq!(std::fs::read(&lock_path).unwrap(), b"live daemon", "mount.lock is left in place");
-    drop(held);
-}
-
-/// #201: a second writable load of a store that a live load holds is
-/// refused; the first keeps its `mount.lock`, and the offline commands see
-/// the store as in use.
+/// A second writable load of a branch that a live load holds is refused with
+/// the busy text of the lease; the store makes no lock file; after the first
+/// load ends, a new load works.
 #[test]
 fn a_second_writable_load_is_refused_while_the_first_runs() {
+    let app = common::app(None);
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
-    let lock_path = store_dir.path().join("mount.lock");
 
-    let first = load_store(store_dir.path(), WalConfig::NoWal, None).expect("first load");
-    let err = load_store(store_dir.path(), WalConfig::NoWal, None)
+    let first = load_store(&app, store_dir.path(), WalConfig::NoWal, None).expect("first load");
+    let err = load_store(&app, store_dir.path(), WalConfig::NoWal, None)
         .err()
         .expect("the second load is refused")
         .to_string();
-    assert!(err.contains("in use"), "{err}");
-    assert!(lock_path.exists(), "the mount.lock of the first load is left in place");
-    assert!(slicefs_cli::header::lock_offline(store_dir.path()).is_err(), "offline commands see the store in use");
+    assert_eq!(err, slicefs_cli::lease::busy_text(&common::branch()), "{err}");
+    assert!(!store_dir.path().join(old_lock_name()).exists(), "the store has no lock file");
 
     drop(first);
-    assert!(!lock_path.exists(), "mount.lock is removed when the first load ends");
-    load_store(store_dir.path(), WalConfig::NoWal, None).expect("a load after the first ended");
+    load_store(&app, store_dir.path(), WalConfig::NoWal, None).expect("a load after the first ended");
+}
+
+// ── Many opens of one branch at the same time ────────────────────────────────
+
+mod race {
+    use super::*;
+    use slicefs_cli::lease::LeaseSetup;
+    use slicefs_cli::mount::{start, StartArgs};
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    const OPENS: usize = 8;
+    const ROUNDS: usize = 20;
+
+    /// The `App` of one mount of a race: short times of the lease.
+    fn racer() -> slicefs::App {
+        common::app_with(common::short_lease(Duration::from_millis(100), Duration::from_millis(20), Duration::from_secs(5)))
+    }
+
+    fn setup() -> LeaseSetup {
+        LeaseSetup { print_every: Duration::from_secs(60), sink: Arc::new(|_| {}) }
+    }
+
+    /// A seeded store in `dir/store`.
+    fn seeded(dir: &std::path::Path) -> std::path::PathBuf {
+        let app = common::app(None);
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"seed").unwrap();
+        let store = dir.join("store");
+        slicefs_cli::seed::run_seed(&app, &store, &src, None).unwrap();
+        store
+    }
+
+    /// `OPENS` mounts of one branch start together, `ROUNDS` times. Each mount
+    /// has the journal home that `home` gives for its number. In each round
+    /// exactly one mount starts; every other one gets the busy text of the
+    /// lease; the store has no lock file. The winner is stopped at the end of
+    /// the round, so the next round starts from a free branch.
+    fn race(home: impl Fn(&std::path::Path, usize) -> Option<std::path::PathBuf> + Sync) {
+        let dir = TempDir::new().unwrap();
+        let store = seeded(dir.path());
+        let busy = slicefs_cli::lease::busy_text(&slicefs_cli::host::default_branch().unwrap());
+        for round in 0..ROUNDS {
+            let (start_line, end_line) = (Barrier::new(OPENS), Barrier::new(OPENS));
+            let outcomes = std::sync::Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                for n in 0..OPENS {
+                    let (store, start_line, end_line, outcomes, home, dir) = (&store, &start_line, &end_line, &outcomes, &home, dir.path());
+                    scope.spawn(move || {
+                        let args = StartArgs { local_dir: home(dir, n), lease: setup(), ..StartArgs::default() };
+                        let app = racer();
+                        start_line.wait();
+                        let started = start(&app, store, &args, None);
+                        outcomes.lock().unwrap().push(started.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+                        // Every mount of the round has its answer before the winner ends.
+                        end_line.wait();
+                        if let Ok(s) = started {
+                            s.stop();
+                        }
+                    });
+                }
+            });
+            let outcomes = outcomes.into_inner().unwrap();
+            let winners = outcomes.iter().filter(|o| o.is_ok()).count();
+            assert_eq!(winners, 1, "round {round}: {outcomes:?}");
+            for e in outcomes.iter().filter_map(|o| o.as_ref().err()) {
+                assert_eq!(e, &busy, "round {round}");
+            }
+            assert!(!store.join(old_lock_name()).exists(), "round {round}: the store has no lock file");
+            assert!(writer_of_host_branch(&store).is_none(), "round {round}: the winner gave the lease back");
+        }
+    }
+
+    /// Eight hosts (each has its own journal home) open the same branch at
+    /// once: only the lease of the branch decides, and exactly one wins.
+    #[test]
+    fn many_opens_of_one_branch_have_one_winner() {
+        race(|dir, n| Some(dir.join(format!("home{n}"))));
+    }
+
+    /// Eight processes of one host (one journal home) open the same branch at
+    /// once: the lock of the journal and the lease decide; exactly one wins.
+    #[test]
+    fn many_opens_of_one_branch_on_one_host_have_one_winner() {
+        race(|_, _| None);
+    }
 }

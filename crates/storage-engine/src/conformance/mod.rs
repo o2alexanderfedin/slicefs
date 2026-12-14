@@ -1,10 +1,61 @@
 //! For tests: a store with faults, and a model with a checker.
 
+pub mod log_home;
 pub mod model;
 pub mod sim;
 
+pub use log_home::{MemHome, VirtualClock};
+
 use crate::error::Result;
-use crate::{ObjectId, Reader, Refs, Writer, object_id};
+use crate::record::Commit;
+use crate::{ObjectId, Reader, Refs, Writer};
+use storage::PackName;
+use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
+
+/// Publishes a tag whose pack list has `packs` (in rising order of the
+/// key) and whose record has no inline pack, through the steps of a tag of
+/// `w`. It does not check that the packs are there (D-10 tests: a list of
+/// synthetic names). Gives the commit and the most entries that the list
+/// builder held.
+pub fn publish_listed(
+    w: &Writer,
+    tag: &str,
+    root: ObjectId,
+    kind: u8,
+    packs: &mut dyn Iterator<Item = PackName>,
+) -> Result<(Commit, usize)> {
+    w.publish_list(tag, root, kind, b"", packs)
+}
+
+/// A branch commit of `w` whose list is a list of `packs` (in rising order
+/// of the key) with the packs of the commit, through the steps of a commit
+/// of `w`. It does not check that the packs are there (D-10 tests: a big
+/// head of synthetic names).
+pub fn commit_listed(w: &Writer, root: ObjectId, kind: u8, packs: &mut dyn Iterator<Item = PackName>) -> Result<Commit> {
+    w.commit_listed(root, kind, packs)
+}
+
+/// The most entries of pack lists that a commit or a tag of `w` held at one
+/// time (D-10).
+pub fn list_peak(w: &Writer) -> usize {
+    w.list_peak()
+}
+
+/// One collector round, and the most names of named packs that it held in
+/// RAM at one time (D-10).
+pub fn collect_peak(store: &crate::Store, refs: &dyn Refs, o: &crate::CollectOptions) -> Result<(crate::Collected, usize)> {
+    crate::collect::collect_peak(store, refs, o)
+}
+
+/// Writes a state of the collector that names `packs` as condemned, as a
+/// round does at its step 6 (D-10 tests: a commit drops a pack that the
+/// collector named).
+pub fn condemn(store: &crate::Store, packs: &[PackName]) -> Result<()> {
+    let old = store.get(storage::Space::Gc, crate::store::GC_KEY)?.map(|(_, v)| v);
+    let gc = crate::record::Gc { owner: 77, seq: 1, round: 1, condemned: packs.to_vec(), ..crate::record::Gc::default() };
+    storage::swap_sure(&*store.values, storage::Space::Gc, crate::store::GC_KEY, old.as_ref(), &gc.to_bytes())?;
+    Ok(())
+}
 
 /// Random numbers from a seed.
 pub struct Rng(u64);
@@ -68,16 +119,21 @@ pub fn shape(rng: &mut Rng, pool: u64) -> Shape {
         .collect()
 }
 
-/// The root of a shape.
+/// The root of a shape, under the default hash (BLAKE3).
 pub fn root_of(shape: &Shape) -> ObjectId {
+    root_of_with(DEFAULT_HASHER, shape)
+}
+
+/// The root of a shape, under this hash.
+pub fn root_of_with(hasher: &dyn ObjectHasher, shape: &Shape) -> ObjectId {
     let nodes: Vec<ObjectId> = shape
         .iter()
         .map(|g| {
-            let ids: Vec<ObjectId> = g.iter().map(|n| object_id(&blob(*n))).collect();
-            object_id(&node(&ids))
+            let ids: Vec<ObjectId> = g.iter().map(|n| hasher.id(&blob(*n))).collect();
+            hasher.id(&node(&ids))
         })
         .collect();
-    object_id(&node(&nodes))
+    hasher.id(&node(&nodes))
 }
 
 /// Puts a tree. `step` runs between the puts. The root has the kind 2.
@@ -109,4 +165,25 @@ pub fn read_all(r: &Reader) -> Result<usize> {
         Ok(())
     })?;
     Ok(n)
+}
+
+/// A test seam: moves the pack `from` as a round of the format 10 rules does.
+/// It writes a copy with the same objects at the same places under another
+/// origin (thus another key), a `moved/` record from `from` to the copy, and
+/// then removes `from`. It gives the name of the copy.
+pub fn move_pack(store: &crate::Store, from: storage::PackName, origin: crate::Origin) -> Result<storage::PackName> {
+    let mut data = vec![0; from.len as usize];
+    let n = store.again(|| store.packs.read(from, 0, &mut data))?;
+    if n != data.len() {
+        return Err(crate::error::corrupt("a short pack"));
+    }
+    crate::pack::set_origin(&mut data, origin);
+    let key = storage::PackKey(crate::pack::key_of(store.hasher, &data).0);
+    let to = storage::PackName { key, len: data.len() as u64 };
+    store.again(|| store.packs.write(to, &data))?;
+    let record = crate::record::moved_to_bytes(&[to]);
+    let key = from.key.to_string();
+    storage::swap_sure(&*store.values, storage::Space::Moved, &key, None, &record)?;
+    store.again(|| store.packs.remove(&[from]))?;
+    Ok(to)
 }

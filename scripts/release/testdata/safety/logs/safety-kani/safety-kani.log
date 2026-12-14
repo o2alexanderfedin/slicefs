@@ -1,0 +1,12 @@
+TOOLCHAINS stable=1.100.0 nightly=nightly-2026-02-11 kani=0.68.0
+KANI version=0.68.0 (Kani uses its own bundled nightly, not NIGHTLY=nightly-2026-02-11)
+KANI harness=filesystem::proofs::dirty_total_stays_the_sum_of_costs result=SUCCESSFUL secs=12.98
+KANI harness=filesystem::proofs::hard_cap_is_at_least_the_limit result=SUCCESSFUL secs=0.04
+KANI harness=filesystem::proofs::write_end_is_exact_and_bounded result=SUCCESSFUL secs=0.05
+KANI harness=header::proofs::class_word_total result=SUCCESSFUL secs=0.16
+KANI harness=header::proofs::first_line_number_total result=SUCCESSFUL secs=11.89
+KANI harness=header::proofs::release_bytes_total result=SUCCESSFUL secs=0.54
+KANI harness=header::proofs::name_bytes_total result=SUCCESSFUL secs=2.63
+KANI harness=locks::proofs::stripe_in_range result=SUCCESSFUL secs=0.03
+KANI harness=pool::proofs::workers_for_cpus_in_range result=SUCCESSFUL secs=0.12
+KANI ok harnesses=9

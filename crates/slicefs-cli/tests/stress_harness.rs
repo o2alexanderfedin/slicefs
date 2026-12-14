@@ -126,7 +126,8 @@ struct Config {
     seed: u64,
     serialize: bool,
     wal: WalConfig,
-    /// The watchdog aborts the process if the run takes longer than this.
+    /// The watchdog of `run` aborts the process if no step of the run ends
+    /// in this time (see `stall_watchdog`).
     watchdog: Duration,
     /// The run ends in a crash: the commit thread makes no commit in the
     /// last `COMMIT_EVERY` before the deadline and none at the end, so the
@@ -201,6 +202,52 @@ fn watchdog(limit: Duration, seed: u64) -> mpsc::Sender<()> {
     tx
 }
 
+/// The progress of a run, for `stall_watchdog`: the real time at which the
+/// last step ended (a setup step, a handler call, the end of the commit
+/// thread).
+struct Progress {
+    start: Instant,
+    last_ms: AtomicU64,
+}
+
+impl Progress {
+    fn new() -> Arc<Self> {
+        Arc::new(Progress { start: Instant::now(), last_ms: AtomicU64::new(0) })
+    }
+
+    /// A step ended.
+    fn tick(&self) {
+        self.last_ms.store(self.start.elapsed().as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// The real time since the last step ended.
+    fn idle(&self) -> Duration {
+        self.start.elapsed().saturating_sub(Duration::from_millis(self.last_ms.load(Ordering::SeqCst)))
+    }
+}
+
+/// The hang guard of `run` (#582): if no step of the run ends in `limit`,
+/// print the seed and abort the process. The run does real disk I/O (the
+/// setup of the store, fsyncs, commits), so its whole time grows with the
+/// load of the host; a slow run that makes progress is not a hang. A commit
+/// is not a step: the commit thread commits for as long as the workers run,
+/// so its commits would hide a worker that does not come back. Dropping the
+/// sender (the end of the run) stops the thread.
+fn stall_watchdog(limit: Duration, seed: u64, progress: Arc<Progress>) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || loop {
+        let idle = progress.idle();
+        if idle >= limit {
+            eprintln!("STRESS watchdog: no progress for {} s, seed={seed}", limit.as_secs());
+            std::process::abort();
+        }
+        if let Err(mpsc::RecvTimeoutError::Disconnected) | Ok(()) = rx.recv_timeout(limit - idle) {
+            return;
+        }
+    });
+    tx
+}
+
 /// Stress builds (`--features deadlock-detect`): one process-wide thread asks
 /// parking_lot for a lock cycle every second. On a cycle it prints each thread
 /// with its backtrace and aborts. It is a detached thread: it ends with the
@@ -210,6 +257,7 @@ fn start_deadlock_watchdog() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
         std::thread::spawn(|| loop {
+            // real time: fixed wait (watchdog): the deadlock check runs once each second of real time
             std::thread::sleep(Duration::from_secs(1));
             let cycles = parking_lot::deadlock::check_deadlock();
             if cycles.is_empty() {
@@ -392,6 +440,8 @@ struct Ctx {
     deadline: Option<Instant>,
     halt: AtomicBool,
     ops_done: AtomicUsize,
+    /// Each handler call that ends is a step for the watchdog of `run`.
+    progress: Arc<Progress>,
 }
 
 /// What `run` returns: the context, the many-files models, the mismatches and
@@ -479,6 +529,7 @@ impl Ctx {
         self.inflight.fetch_sub(1, Ordering::SeqCst);
         let op_ns = ns(acquired.elapsed());
         drop(g);
+        self.progress.tick();
         let hold = ns(acquired.elapsed());
         hs.ops[kind as usize].saturating_record(op_ns);
         hs.gate_hold.saturating_record(hold);
@@ -902,16 +953,18 @@ impl Ctx {
                     stopped = true;
                     break;
                 }
+                // real time: fixed wait (real-latency): the pace of the timed commit of the load
                 std::thread::sleep(Duration::from_millis(10));
             }
             let tail = self.cfg.crash && (stopped || self.deadline.is_some_and(|d| Instant::now() + every > d));
             if !tail {
                 match timed_commit(&self.fs, &self.gate) {
-                    Ok(t) => {
+                    Ok(Some(t)) => {
                         ch.gate_wait.saturating_record(ns(t.gate_wait));
                         ch.hold.saturating_record(ns(t.hold));
                         ch.total.saturating_record(ns(t.total));
                     }
+                    Ok(None) => out.push(mm("commit", "no commit: the file system is shut down".to_string())),
                     Err(e) => out.push(mm("commit", format!("{e:?}"))),
                 }
             }
@@ -998,6 +1051,7 @@ fn verify_appends(ctx: &Ctx) -> Vec<Mismatch> {
             found += 1;
         }
         off += want;
+        ctx.progress.tick();
     }
     if found != total {
         out.push(mm("append", format!("{found} of {total} records found")));
@@ -1030,6 +1084,7 @@ fn verify_namespace(ctx: &Ctx, models: &[ThreadModel]) -> Vec<Mismatch> {
                 continue;
             }
         };
+        ctx.progress.tick();
         let want_names: BTreeSet<String> = want.keys().cloned().collect();
         for n in want_names.difference(&have) {
             out.push(mm("namespace", format!("{n}: in the model, missing from readdir of dir {dir}")));
@@ -1080,10 +1135,12 @@ struct Report {
 
 fn run(cfg: Config) -> Outcome {
     start_deadlock_watchdog();
-    let _watchdog = watchdog(cfg.watchdog, cfg.seed);
+    let progress = Progress::new();
+    let _watchdog = stall_watchdog(cfg.watchdog, cfg.seed, progress.clone());
     chunk_store::lock_stats::reset();
     let dir = TempDir::new().unwrap();
     let fs = new_fs(dir.path(), cfg.wal.clone());
+    progress.tick();
     // The forced-drop knobs of the long run (`Config::from_env`); off by default.
     if cfg.drop_every > 0 {
         fs.test_drop_every(cfg.drop_every);
@@ -1120,6 +1177,7 @@ fn run(cfg: Config) -> Outcome {
             (None, Some(Dirs { shared, per_thread }))
         }
     };
+    progress.tick();
     let ctx = Ctx {
         fs,
         _dir: dir,
@@ -1133,6 +1191,7 @@ fn run(cfg: Config) -> Outcome {
         deadline: cfg.secs.map(|s| Instant::now() + Duration::from_secs(s)),
         halt: AtomicBool::new(false),
         ops_done: AtomicUsize::new(0),
+        progress,
     };
     println!(
         "STRESS seed={} mode={} threads={} serialize={} ops_per_thread={} secs={}",
@@ -1178,6 +1237,7 @@ fn run(cfg: Config) -> Outcome {
         dirty_total = ctx.fs.test_dirty_total();
         stop.store(true, Ordering::SeqCst);
         let (ch, cm) = committer.join().expect("commit thread panicked");
+        ctx.progress.tick();
         commit = ch;
         mismatches.extend(cm);
         for j in joined {
@@ -1441,6 +1501,25 @@ fn serialize_off_target() {
     }
 }
 
+/// A create, a write and a release at the root, after the run. The run has
+/// joined the commit thread, so no cut comes after these requests: the log
+/// after the last cut has their records, whatever the time of the last cut
+/// of the run was (#549). On a busy host the last cut can come after the
+/// last request of the workers.
+fn after_the_last_cut(fs: &SliceFsFilesystem, seed: u64) {
+    let (ino, fh) = match h::handle_create(fs, ROOT, "after-the-last-cut", S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+        CreateResult::Ok(ino, fh, _) => (ino, fh),
+        CreateResult::Error(e) => panic!("seed={seed} create after the last cut: errno {e}"),
+    };
+    let data = block_bytes(seed, ino, 0, 1);
+    match h::handle_write(fs, fh, 0, &data) {
+        WriteResult::Ok(n) if n as usize == data.len() => {}
+        WriteResult::Ok(n) => panic!("seed={seed} write after the last cut: {n} of {}", data.len()),
+        WriteResult::Error(e) => panic!("seed={seed} write after the last cut: errno {e}"),
+    }
+    assert!(matches!(h::handle_release(fs, ino, fh), EmptyResult::Ok), "seed={seed} release after the last cut");
+}
+
 /// ROADMAP Phase 19 criterion 5: after a crash, replay of the write log of
 /// a serialize-off run gives the state the run applied (names, inode numbers
 /// of creates, sizes, content, link counts, mtime and ctime). The commit
@@ -1448,6 +1527,8 @@ fn serialize_off_target() {
 /// 250 ms, so the log holds the end of the run. The workers release every
 /// handle at the end, as a client would. Then the file system is dropped
 /// with no commit and no shutdown, and the store is loaded and replayed.
+/// On a busy host the last cut can come after the last request of the
+/// workers, so the test adds requests after the run (`after_the_last_cut`).
 #[test]
 fn crash_replay_matches_apply() {
     for mode in [Mode::ManyFiles, Mode::OneFile] {
@@ -1463,10 +1544,11 @@ fn crash_replay_matches_apply() {
         let o = run(cfg.clone());
         assert_clean(cfg.seed, &o);
         let Outcome { ctx: Ctx { fs, _dir: dir, .. }, .. } = o;
+        after_the_last_cut(&fs, cfg.seed);
         let records = common::log_len(&fs, dir.path());
         assert!(records > 0, "seed={} mode={}: the log after the last cut is empty", cfg.seed, mode.name());
         let live = common::dump(&fs);
-        std::mem::forget(fs); // a crash: no commit, no destroy
+        drop(fs); // a crash: no commit, no destroy (the journal lock and the lease go with the drop)
         let replayed = common::dump(&common::reload_and_replay(dir.path()));
         println!("STRESS crash replay mode={} records={records} entries={}", mode.name(), live.len());
         if replayed != live {
@@ -1504,7 +1586,7 @@ fn env_list(name: &str, default: &str, lo: u64, hi: u64) -> Vec<u64> {
 /// A context for the spike tests: no mode, no models; the file system, the
 /// gate and the harness mutex only.
 fn spike_ctx(serialize: bool, seed: u64, threads: usize, wal: WalConfig) -> Ctx {
-    spike_ctx_with(serialize, seed, threads, wal, chunk_store::Options::default())
+    spike_ctx_with(serialize, seed, threads, wal, metadata::refs::options())
 }
 
 /// `spike_ctx` with chunk store options.
@@ -1538,6 +1620,7 @@ fn spike_ctx_with(serialize: bool, seed: u64, threads: usize, wal: WalConfig, op
         deadline: None,
         halt: AtomicBool::new(false),
         ops_done: AtomicUsize::new(0),
+        progress: Progress::new(),
     }
 }
 
@@ -1623,6 +1706,7 @@ mod s7mem {
             if m.rss > by_rss.rss {
                 by_rss = m;
             }
+            // real time: fixed wait (real-latency): the pace of the memory sample of the real load
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         Some((by_live, by_rss))
@@ -1853,7 +1937,7 @@ fn s5_gate_fairness() {
         let (ino, fh) = create_file(&ctx.fs, dirs[i % 100], &format!("f{i}"), seed);
         assert!(matches!(h::handle_release(&ctx.fs, ino, fh), EmptyResult::Ok), "seed={seed} release");
     }
-    timed_commit(&ctx.fs, &ctx.gate).expect("setup commit");
+    assert!(timed_commit(&ctx.fs, &ctx.gate).expect("setup commit").is_some(), "the setup commit runs");
     println!("S5 setup files={files} secs={:.1}", setup.elapsed().as_secs_f64());
     drop(setup_wd);
     let _watchdog = watchdog(Duration::from_secs(secs + 120), seed);
@@ -1875,9 +1959,11 @@ fn s5_gate_fairness() {
                     i += 1;
                     let g = ctx.gate.read().unwrap_or_else(|e| e.into_inner());
                     let t = Instant::now();
+                    // real time: fixed wait (real-latency): the real hold time of the gate that the harness measures
                     std::thread::sleep(hold);
                     longest_hold.fetch_max(ns(t.elapsed()), Ordering::SeqCst);
                     drop(g);
+                    // real time: fixed wait (real-latency): the pause of the gate holder between its real hold times
                     std::thread::sleep(Duration::from_millis(2));
                 }
             });
@@ -1907,6 +1993,7 @@ fn s5_gate_fairness() {
                 if !matches!(ctx.gated(&mut hs, Kind::Release, || h::handle_release(&ctx.fs, ino, fh)), EmptyResult::Ok) {
                     errs.push(mm("release", format!("{name} failed")));
                 }
+                // real time: fixed wait (real-latency): the pace of the write load
                 std::thread::sleep(Duration::from_millis(5));
             }
             errs
@@ -1921,6 +2008,7 @@ fn s5_gate_fairness() {
                     if stop.load(Ordering::SeqCst) {
                         break 'outer;
                     }
+                    // real time: fixed wait (real-latency): the pace of the timed commit (one each second of real time)
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 let _ = ctx.fs.content().sync();
@@ -1928,11 +2016,12 @@ fn s5_gate_fairness() {
                 let r = timed_commit(&ctx.fs, &ctx.gate);
                 commit_active.store(false, Ordering::SeqCst);
                 match r {
-                    Ok(t) => {
+                    Ok(Some(t)) => {
                         ch.gate_wait.saturating_record(ns(t.gate_wait));
                         ch.hold.saturating_record(ns(t.hold));
                         ch.total.saturating_record(ns(t.total));
                     }
+                    Ok(None) => errs.push(mm("commit", "no commit: the file system is shut down".to_string())),
                     Err(e) => errs.push(mm("commit", format!("{e:?}"))),
                 }
             }
@@ -1948,12 +2037,14 @@ fn s5_gate_fairness() {
                 let waited = ns(t.elapsed());
                 drop(g);
                 if was_active { &mut active } else { &mut idle }.saturating_record(waited);
+                // real time: fixed wait (real-latency): the pace of the probe that measures the real wait of the gate
                 std::thread::sleep(Duration::from_millis(10));
             }
             (active, idle)
         });
         let t0 = Instant::now();
         while t0.elapsed() < Duration::from_secs(secs) {
+            // real time: fixed wait (real-latency): the load runs for its real time
             std::thread::sleep(Duration::from_millis(50));
         }
         stop.store(true, Ordering::SeqCst);
@@ -2074,14 +2165,14 @@ fn s7_budget_baseline() {
     // Serialize on is the Phase 18 baseline form. With serialize off the writers
     // run in parallel (Phase 19 removed the cross-file take-out). The flusher
     // form has serialize off.
-    // `S7_STORE_WAIT_MS` (0: the store default, 10 s) shortens the wait of a store
-    // call for a slow background sync, so that an ordinary run meets a busy
-    // store often (issue #170): the writes and the flusher must go on.
+    // `S7_STORE_WAIT_MS` made a slow background sync of the old store a busy
+    // store (issue #170). The engine front has no store wait, so the value is
+    // read, printed and ignored.
     let store_wait_ms = env_num("S7_STORE_WAIT_MS", 0, 0, 60_000);
-    let mut store_opts = chunk_store::Options::default();
     if store_wait_ms > 0 {
-        store_opts.store_wait = Duration::from_millis(store_wait_ms);
+        eprintln!("S7_STORE_WAIT_MS is ignored: the engine front has no store wait");
     }
+    let store_opts = metadata::refs::options();
     let ctx = spike_ctx_with(serialize, seed, threads, WalConfig::PerOp, store_opts);
     let files: Vec<(u64, u64)> = (0..threads).map(|t| create_file(&ctx.fs, ROOT, &format!("s7-{t}"), seed)).collect();
     let blocks = file_mib as usize * MIB_BLOCKS;
@@ -2105,6 +2196,7 @@ fn s7_budget_baseline() {
             let t = Instant::now();
             while !ctx.fs.test_flusher_running() {
                 assert!(t.elapsed() < Duration::from_secs(10), "seed={seed}: the S7 flusher does not run");
+                // real time: event poll: the flusher thread starts (no event; the filesystem gives only test_flusher_running)
                 std::thread::sleep(Duration::from_millis(5));
             }
         }

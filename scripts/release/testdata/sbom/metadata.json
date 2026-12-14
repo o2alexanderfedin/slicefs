@@ -1,0 +1,214 @@
+{
+ "packages": [
+  {
+   "id": "path+file:///src/crates/slicefs-cli#0.1.0",
+   "name": "slicefs-cli",
+   "version": "0.1.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#anyhow@1.0.100",
+   "name": "anyhow",
+   "version": "1.0.100"
+  },
+  {
+   "id": "path+file:///src/crates/chunk-store#0.1.0",
+   "name": "chunk-store",
+   "version": "0.1.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.180",
+   "name": "libc",
+   "version": "0.2.180"
+  },
+  {
+   "id": "path+file:///src/vendor/fuser#0.19.0",
+   "name": "fuser",
+   "version": "0.19.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.230",
+   "name": "serde_derive",
+   "version": "1.0.230"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#cc@1.2.58",
+   "name": "cc",
+   "version": "1.2.58"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#tracing-core@0.1.36",
+   "name": "tracing-core",
+   "version": "0.1.36"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#valuable@0.1.1",
+   "name": "valuable",
+   "version": "0.1.1"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#devonly@1.0.0",
+   "name": "devonly",
+   "version": "1.0.0"
+  }
+ ],
+ "resolve": {
+  "root": "path+file:///src/crates/slicefs-cli#0.1.0",
+  "nodes": [
+   {
+    "id": "path+file:///src/crates/slicefs-cli#0.1.0",
+    "deps": [
+     {
+      "name": "anyhow",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#anyhow@1.0.100",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ]
+     },
+     {
+      "name": "chunk-store",
+      "pkg": "path+file:///src/crates/chunk-store#0.1.0",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ]
+     },
+     {
+      "name": "devonly",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#devonly@1.0.0",
+      "dep_kinds": [
+       {
+        "kind": "dev",
+        "target": null
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "registry+https://github.com/rust-lang/crates.io-index#anyhow@1.0.100",
+    "deps": []
+   },
+   {
+    "id": "path+file:///src/crates/chunk-store#0.1.0",
+    "deps": [
+     {
+      "name": "anyhow",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#anyhow@1.0.100",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ]
+     },
+     {
+      "name": "libc",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.180",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ]
+     },
+     {
+      "name": "fuser",
+      "pkg": "path+file:///src/vendor/fuser#0.19.0",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ]
+     },
+     {
+      "name": "serde_derive",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.230",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ]
+     },
+     {
+      "name": "cc",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#cc@1.2.58",
+      "dep_kinds": [
+       {
+        "kind": "build",
+        "target": null
+       }
+      ]
+     },
+     {
+      "name": "tracing-core",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#tracing-core@0.1.36",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.180",
+    "deps": []
+   },
+   {
+    "id": "path+file:///src/vendor/fuser#0.19.0",
+    "deps": [
+     {
+      "name": "libc",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.180",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.230",
+    "deps": []
+   },
+   {
+    "id": "registry+https://github.com/rust-lang/crates.io-index#cc@1.2.58",
+    "deps": []
+   },
+   {
+    "id": "registry+https://github.com/rust-lang/crates.io-index#tracing-core@0.1.36",
+    "deps": [
+     {
+      "name": "valuable",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#valuable@0.1.1",
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": "cfg(tracing_unstable)"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "registry+https://github.com/rust-lang/crates.io-index#valuable@0.1.1",
+    "deps": []
+   },
+   {
+    "id": "registry+https://github.com/rust-lang/crates.io-index#devonly@1.0.0",
+    "deps": []
+   }
+  ]
+ },
+ "version": 1
+}

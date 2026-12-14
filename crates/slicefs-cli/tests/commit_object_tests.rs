@@ -1,7 +1,7 @@
 //! The parent chain through seed and a non-FUSE load (CMT-01): the commit
 //! of a loaded store names the seed's commit as its parent. Store format 9 at
 //! the command level (REG-03): `seed` makes a store with a random node ID, one
-//! default branch and a first commit with no parent; every commit object of
+//! branch (the engine branch of this host) and a first commit with no parent; every commit object of
 //! the store carries the node ID of its header; a second `seed` into the store
 //! is refused and changes nothing.
 
@@ -13,12 +13,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use metadata::commit::read_commit;
-use metadata::registry::RefKind;
-use metadata::segment::{scan_store, StoreState};
+use metadata::names::RefKind;
+use common::{scan_store, Scan as StoreState};
 use metadata::store_io::NodeReader;
 use metadata::wal::WalConfig;
-use slicefs_cli::content::{self, SaltOpt};
-use slicefs_cli::header::{self, FORMAT_FILE, REFS_FLAG, REFS_RELEASE};
+use slicefs_cli::content::SaltOpt;
+use slicefs_cli::header::{self, REFS_FLAG, REFS_RELEASE};
 use slicefs_cli::mount::load_store;
 use slicefs_cli::{mount, seed};
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
@@ -64,12 +64,12 @@ fn source(dir: &Path) -> std::path::PathBuf {
 
 /// The node ID in the header of `store`.
 fn node(store: &Path) -> [u8; 16] {
-    let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
+    let text = common::header_text(store);
     header::parse(store, &text).unwrap().node().expect("a node line")
 }
 
 fn state(store: &Path) -> StoreState {
-    scan_store(&store.join("segments")).unwrap()
+    scan_store(store)
 }
 
 /// The commit object `key` of the store whose objects `io` reads.
@@ -78,28 +78,33 @@ fn commit_node(io: &Arc<Mutex<metadata::store_io::StoreIo>>, key: &slicefs_trait
     read_commit(&mut { reader }, key).unwrap()
 }
 
-/// The one ref of `state` must be the default Branch, the target of which is
-/// the head commit, with the property `name` = `main`.
-fn assert_one_default_branch(state: &StoreState) {
+/// The one ref of `store` must be the Branch of this host, the target of which
+/// is the head commit, with the property `name` = the name of the host branch.
+/// Returns its ID.
+fn assert_one_branch(store: &Path, state: &StoreState) -> metadata::names::RefId {
+    let app = common::app(None);
     let head = state.head.as_ref().expect("a head");
-    assert_eq!(state.registry.len(), 1, "one ref");
-    let id = state.registry.default_ref().expect("a default ref");
-    let entry = state.registry.get(&id).expect("the default ref is in the registry");
+    let infos = slicefs_cli::open::ref_map(&app, store).unwrap().list_all().unwrap();
+    assert_eq!(infos.len(), 1, "one ref");
+    let entry = &infos[0];
     assert_eq!(entry.kind, RefKind::Branch);
-    assert_eq!(entry.target, head.commit, "the default branch targets the head commit");
-    assert_eq!(id, head.owner, "the default branch is the owner ref");
-    assert_eq!(entry.props.get("name").map(String::as_str), Some("main"));
+    assert!(entry.damaged.is_none(), "{:?}", entry.damaged);
+    assert_eq!(entry.commit_key(), head.commit, "the branch targets the head commit");
+    assert_eq!(entry.props.name.as_deref(), Some(common::branch().as_str()));
+    assert_eq!(entry.id.as_bytes()[6] >> 4, 7, "the ID is a UUIDv7");
+    entry.id
 }
 
 #[test]
-fn seed_makes_a_node_and_one_default_branch() {
+fn seed_makes_a_node_and_one_branch() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
-    seed::run_seed(&store, &source(dir.path()), None).unwrap();
+    seed::run_seed(&app, &store, &source(dir.path()), None).unwrap();
 
-    // The header: format 9, a node line of 32 lowercase hex digits and the flag.
-    let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
-    assert!(text.starts_with("slicefs-store 9 "), "{text}");
+    // The header: format 11, a node line of 32 lowercase hex digits and the flag.
+    let text = common::header_text(&store);
+    assert!(text.starts_with("slicefs-store 11 "), "{text}");
     let node_lines: Vec<&str> = text.lines().filter(|l| l.starts_with("node ")).collect();
     assert_eq!(node_lines.len(), 1, "{text}");
     let hex = node_lines[0].strip_prefix("node ").unwrap();
@@ -107,14 +112,13 @@ fn seed_makes_a_node_and_one_default_branch() {
     assert!(text.lines().any(|l| l == format!("incompat {REFS_FLAG} {REFS_RELEASE}")), "{text}");
     assert_ne!(node(&store), [0u8; 16], "the node ID is random");
 
-    // The registry: one Branch, the default, at the first commit.
+    // The refs: one Branch, the branch of this host, at the first commit.
     let state = state(&store);
-    assert_one_default_branch(&state);
+    assert_one_branch(&store, &state);
     let head = state.head.as_ref().unwrap();
-    assert_eq!(head.owner.as_bytes()[6] >> 4, 7, "the owner is a UUIDv7");
 
     // The first commit: no parent, the imported tree, the node of the header.
-    let io = Arc::new(Mutex::new(content::store_io(&store).unwrap()));
+    let io = Arc::new(Mutex::new(slicefs_cli::open::store_io(&app, &store).unwrap()));
     let c = commit_node(&io, &head.commit);
     assert!(c.parents.is_empty());
     assert_eq!(c.tree, head.root);
@@ -123,23 +127,26 @@ fn seed_makes_a_node_and_one_default_branch() {
 
 #[test]
 fn two_new_stores_have_two_node_ids() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let (a, b) = (dir.path().join("a"), dir.path().join("b"));
-    seed::run_seed(&a, &src, None).unwrap();
-    seed::run_seed(&b, &src, None).unwrap();
+    seed::run_seed(&app, &a, &src, None).unwrap();
+    seed::run_seed(&app, &b, &src, None).unwrap();
     assert_ne!(node(&a), node(&b));
-    assert_ne!(state(&a).head.unwrap().owner, state(&b).head.unwrap().owner);
+    let id = |s: &Path| slicefs_cli::open::ref_map(&app, s).unwrap().list_all().unwrap()[0].id;
+    assert_ne!(id(&a), id(&b), "each store has its own branch ID");
 }
 
 #[test]
-fn a_commit_after_a_mount_load_carries_the_node_and_moves_the_default_branch() {
+fn a_commit_after_a_mount_load_carries_the_node_and_moves_the_branch() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
-    seed::run_seed(&store, &source(dir.path()), None).unwrap();
+    seed::run_seed(&app, &store, &source(dir.path()), None).unwrap();
     let first = state(&store).head.unwrap();
 
-    let (meta, io, _locks) = load_store(&store, WalConfig::PerOp, None).unwrap();
+    let (meta, io, _locks) = load_store(&app, &store, WalConfig::PerOp, None).unwrap();
     let ino = meta.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100_644)).unwrap();
     meta.link(1, "b.txt", ino).unwrap();
     meta.commit().unwrap();
@@ -148,43 +155,53 @@ fn a_commit_after_a_mount_load_carries_the_node_and_moves_the_default_branch() {
     let after = state(&store);
     let head = after.head.as_ref().unwrap();
     assert_ne!(head.commit, first.commit, "the commit changed the head");
-    assert_one_default_branch(&after);
+    let id = assert_one_branch(&store, &after);
+    assert_eq!(slicefs_cli::open::ref_map(&app, &store).unwrap().list_all().unwrap()[0].id, id);
     let c = commit_node(&io, &head.commit);
     assert_eq!(c.parents, [first.commit], "the parent is the seed commit");
     assert_eq!(c.node, node(&store));
 }
 
+/// A second seed into a store with data makes a new root (OBJ-04): one tag,
+/// no new branch, and the header bytes stay. A seed with another salt or
+/// profile is still refused (M18, M16) and changes nothing.
 #[test]
-fn a_second_seed_is_refused_and_changes_nothing() {
+fn a_second_seed_makes_a_tag_and_keeps_the_header() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    seed::run_seed(&store, &src, None).unwrap();
+    seed::run_seed(&app, &store, &src, None).unwrap();
+    let header_before = common::header_text(&store);
+
+    seed::run_seed(&app, &store, &src, None).expect("a seed into a store with data makes a new root");
+    assert_eq!(common::header_text(&store), header_before, "the header bytes do not change");
+    let all = slicefs_cli::open::ref_map(&app, &store).unwrap().list_all().unwrap();
+    assert_eq!(all.iter().filter(|r| r.kind == RefKind::Branch).count(), 1, "no new branch");
+    assert_eq!(all.iter().filter(|r| r.kind == RefKind::Tag).count(), 1, "one new tag");
     let before = tree(&store);
 
-    let err = seed::run_seed(&store, &src, None).unwrap_err().to_string();
-    assert_eq!(err, seed::msg_store_has_data(&store));
-    assert_eq!(tree(&store), before, "segments/, packs/ and FORMAT are unchanged");
-
-    // The salt and profile checks come first.
-    let err = seed::run_seed_with_salt(&store, &src, None, None, Some(SaltOpt::Random)).unwrap_err().to_string();
+    // The salt and profile checks stay before any write.
+    let err = seed::run_seed_with_salt(&app, &store, &src, None, None, Some(SaltOpt::Random)).unwrap_err().to_string();
     assert_eq!(err, header::msg_salt_differs(&store, false, "random"));
     let other = chunk_store::ChunkProfile::new(16384, 65536, 262144).unwrap();
-    let err = seed::run_seed_with(&store, &src, None, Some(other)).unwrap_err().to_string();
+    let err = seed::run_seed_with(&app, &store, &src, None, Some(other)).unwrap_err().to_string();
     assert_eq!(err, header::msg_profile_differs(&store, chunk_store::ChunkProfile::DEFAULT, other));
-    assert_eq!(tree(&store), before, "still unchanged");
+    assert_eq!(tree(&store), before, "a refused seed changes nothing");
 }
 
 #[test]
-fn a_store_opened_with_load_attached_keeps_its_default_branch() {
+fn a_store_opened_with_load_attached_keeps_the_note_of_its_branch() {
+    let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
-    seed::run_seed(&store, &source(dir.path()), None).unwrap();
+    seed::run_seed(&app, &store, &source(dir.path()), None).unwrap();
     let first = state(&store).head.unwrap();
 
-    let io = Arc::new(Mutex::new(content::store_io(&store).unwrap()));
-    let mut meta = common::load_attached(&store, io);
-    meta.set_wal(metadata::wal::create_wal(WalConfig::PerOp, &store, 2).unwrap());
+    let (io, log) = common::branch_io(&store);
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = common::load_attached_with(&store, io, &log);
+    meta.set_wal(metadata::wal::create_wal(WalConfig::PerOp, log).unwrap());
     let ino = meta.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100_644)).unwrap();
     meta.link(1, "c.txt", ino).unwrap();
     meta.commit().unwrap();
@@ -192,19 +209,19 @@ fn a_store_opened_with_load_attached_keeps_its_default_branch() {
 
     let after = state(&store);
     assert_ne!(after.head.as_ref().unwrap().commit, first.commit);
-    assert_one_default_branch(&after);
+    assert_one_branch(&store, &after);
 }
 
 #[test]
 fn a_commit_after_seed_and_load_names_the_seed_commit_as_parent() {
+    let app = common::app(None);
     let store = TempDir::new().unwrap();
     let source = TempDir::new().unwrap();
     std::fs::write(source.path().join("a.txt"), b"alpha").unwrap();
     std::fs::write(source.path().join("b.txt"), b"beta").unwrap();
-    seed::run_seed(store.path(), source.path(), None).unwrap();
+    seed::run_seed(&app, store.path(), source.path(), None).unwrap();
 
-    let segs = store.path().join("segments");
-    let seeded = scan_store(&segs).unwrap().head.expect("seed wrote a head");
+    let seeded = scan_store(store.path()).head.expect("seed wrote a head");
     let seed_commit = {
         let io = metadata::store_io::StoreIo::open(store.path()).unwrap();
         let mut r = NodeReader(Arc::clone(io.store()));
@@ -215,7 +232,7 @@ fn a_commit_after_seed_and_load_names_the_seed_commit_as_parent() {
     };
 
     {
-        let (meta, _io, _locks) = mount::load_store(store.path(), WalConfig::PerOp, None).unwrap();
+        let (meta, _io, _locks) = mount::load_store(&app, store.path(), WalConfig::PerOp, None).unwrap();
         assert_eq!(meta.head_commit(), Some(seed_commit));
         let ino = meta.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100_644)).unwrap();
         meta.link(1, "c.txt", ino).unwrap();
@@ -223,7 +240,7 @@ fn a_commit_after_seed_and_load_names_the_seed_commit_as_parent() {
         meta.shutdown_wal().unwrap();
     }
 
-    let head = scan_store(&segs).unwrap().head.unwrap();
+    let head = scan_store(store.path()).head.unwrap();
     assert_ne!(head.commit, seed_commit);
     assert_ne!(head.root, seeded.root);
     let io = metadata::store_io::StoreIo::open(store.path()).unwrap();
@@ -233,35 +250,48 @@ fn a_commit_after_seed_and_load_names_the_seed_commit_as_parent() {
 }
 
 #[test]
-fn a_bad_checkpoint_refuses_the_load() {
-    use metadata::registry::RefId;
-    use metadata::segment::{RootState, SegmentEntry, SegmentWriter};
-
+fn a_head_record_of_an_older_release_refuses_the_load() {
+    let app = common::app(None);
     let store = TempDir::new().unwrap();
     let source = TempDir::new().unwrap();
     std::fs::write(source.path().join("a.txt"), b"alpha").unwrap();
-    seed::run_seed(store.path(), source.path(), None).unwrap();
+    seed::run_seed(&app, store.path(), source.path(), None).unwrap();
+    let head = scan_store(store.path()).head.unwrap();
 
-    // Replace the seed's segment by one whose registry checkpoint is damaged.
-    let segs = store.path().join("segments");
-    let head = scan_store(&segs).unwrap().head.unwrap();
-    let path = segs.join("segment-000001.seg");
-    std::fs::remove_file(&path).unwrap();
-    let mut w = SegmentWriter::new(&path, 1).unwrap();
-    let bad = RootState { owner: RefId::NIL, commit: head.commit, root: head.root, registry: vec![9] };
-    w.write_entry(&SegmentEntry::RootUpdate(bad)).unwrap();
-    w.close().unwrap();
+    // A new engine commit of the branch whose root is a head record (kind 11,
+    // retired). A front whose `Refs` finds no reference writes it (the front
+    // of SliceFS refuses to put it).
+    struct NoRefs;
+    impl storage_engine::Refs for NoRefs {
+        fn refs(&self, _: u8, _: &[u8]) -> storage_engine::Result<Vec<(chunk_store::ObjectId, u8)>> {
+            Ok(Vec::new())
+        }
+    }
+    {
+        let opts = chunk_store::Options { refs: Some(Arc::new(NoRefs)), ..chunk_store::Options::default() };
+        let es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store.path()).unwrap(), &opts).unwrap();
+        let (writer, log) = common::open_log(&es, &common::branch(), &store.path().join("local"));
+        let cs = chunk_store::ChunkStore::on_branch(es, writer, opts).unwrap();
+        let mut old = vec![1u8];
+        old.extend_from_slice(&[0; 16]);
+        old.extend_from_slice(&head.commit.0);
+        let id = cs.put_kind(metadata::kinds::K_HEAD, &old).unwrap();
+        cs.commit_branch(&log, id, metadata::kinds::K_HEAD, &[], None).unwrap();
+        drop(log);
+        cs.close().unwrap();
+    }
 
     let listing = |dir: &std::path::Path| {
         let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         v.sort();
         v
     };
-    let before = listing(&segs);
-    let err = match mount::load_store(store.path(), WalConfig::PerOp, None) {
-        Ok(_) => panic!("a damaged checkpoint must refuse the load"),
+    let before = (listing(&store.path().join("pack")), listing(&store.path().join("branch")), listing(&store.path().join("name")));
+    let err = match mount::load_store(&app, store.path(), WalConfig::PerOp, None) {
+        Ok(_) => panic!("a head record of an older release must refuse the load"),
         Err(e) => e.to_string(),
     };
-    assert!(err.contains("registry checkpoint"), "{err}");
-    assert_eq!(listing(&segs), before, "segments/ is unchanged");
+    assert!(err.contains("the head of the branch cannot be read") && err.contains("kind 11"), "{err}");
+    let after = (listing(&store.path().join("pack")), listing(&store.path().join("branch")), listing(&store.path().join("name")));
+    assert_eq!(after, before, "the refused load wrote no pack, branch or tag");
 }

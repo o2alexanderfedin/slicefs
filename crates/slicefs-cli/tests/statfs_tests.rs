@@ -181,23 +181,25 @@ fn test_physical_bytes_nonzero_after_write() {
     fs.test_write(fh, 0, b"some data content here").expect("write");
     fs.test_release(ino, fh).expect("release");
 
-    // Physical bytes: actual bytes in the pack files on disk.
-    let vt0_path = dir.path().join("packs");
-    let physical_bytes: u64 = if vt0_path.exists() {
-        std::fs::read_dir(&vt0_path)
-            .unwrap()
-            .flatten()
-            .filter_map(|e| e.metadata().ok())
-            .filter(|m| m.is_file())
-            .map(|m| m.len())
-            .sum()
-    } else {
-        0
-    };
+    // Physical bytes: actual bytes in the pack files on disk. The engine
+    // writes a pack at the sync, not at each put.
+    fs.content().sync().expect("sync");
+    // The pack files are `pack/<h2>/<hex>`.
+    let mut physical_bytes = 0u64;
+    let mut todo = vec![dir.path().join("pack")];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => todo.push(e.path()),
+                Ok(m) => physical_bytes += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
 
     assert!(
         physical_bytes > 0,
-        "physical bytes should be > 0 after writing a file (packs/ must contain data)"
+        "physical bytes should be > 0 after writing a file (pack/ must contain data)"
     );
 }
 
@@ -331,4 +333,30 @@ fn test_logical_bytes_decremented_on_delete() {
         after,
         before
     );
+}
+
+// ── The free space of a directory store ───────────────────────────────────────
+
+/// A store in a directory reports the space of the disk that holds the
+/// directory: the numbers of the directory backend for it (not a size that the
+/// packs add up to).
+#[test]
+fn a_directory_store_reports_the_free_space_of_its_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+    let meta = DictMetadataStore::new(io.clone());
+    let fs = SliceFsFilesystem::new(meta, io, Some(dir.path().to_path_buf()));
+    let (blocks, bfree, bavail, _files, _ffree, bsize) = fs.test_statfs_values();
+
+    // The numbers of the directory backend for the same directory.
+    let (d_blocks, _, _, d_bsize) = slicefs::backend::dir::space(dir.path()).expect("the disk reports its size");
+    assert!(blocks > 0 && bsize >= 512, "{blocks} blocks of {bsize}");
+    assert_eq!((blocks, bsize), (d_blocks, d_bsize), "the size of the disk");
+    // The free numbers move a little while the test runs: they stay in range.
+    assert!(bfree <= blocks && bavail <= bfree, "{bavail} <= {bfree} <= {blocks}");
+
+    // A write to the store does not change the size of the disk.
+    std::fs::write(dir.path().join("big"), vec![1u8; 1 << 20]).unwrap();
+    let (blocks2, ..) = fs.test_statfs_values();
+    assert_eq!(blocks2, blocks);
 }

@@ -1,10 +1,10 @@
 [package]
 name = "slicefs-traits"
-version = "0.1.0"
+version = "2.6.0"
 edition = "2024"
-authors = ["Alexander Fedin <af@o2.services>", "Sergey Shandar"]
+authors = ["Alexander Fedin", "Sergey Shandar"]
 license = "MIT OR Apache-2.0"
-description = "CAS trait contracts for the SliceFS filesystem (ContentHasher, Chunker, BlockStore, DedupIndex)"
+description = "Metadata trait contracts and the object key of SliceFS (MetadataStore, ObjectKey)"
 
 [dependencies]
 thiserror.workspace = true

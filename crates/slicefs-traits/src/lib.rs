@@ -1,47 +1,23 @@
-//! CAS trait contracts for the SliceFS filesystem.
+//! Metadata trait contracts and the object key of SliceFS.
 //!
-//! This crate defines the core trait interfaces that every component in the
-//! slicefs workspace depends on.
+//! The crates `metadata`, `slicefs`, `slicefs-cli` and `prolly-bench` use
+//! these types.
 //!
-//! # CAS Traits (Phase 1)
-//!
-//! - [`ContentHasher`] — Pluggable hash function (CAS-01)
-//! - [`Chunker`] — Pluggable block-splitting algorithm (CAS-02)
-//! - [`BlockStore`] — Pluggable CAS block storage backend (CAS-03, CAS-05)
-//! - [`DedupIndex`] — Bounded-memory dedup index with bloom pre-filter (CAS-07)
-//!
-//! # Metadata Traits (Phase 2)
+//! # Metadata traits
 //!
 //! - [`MetadataStore`] — Full inode CRUD, directory, manifest, xattr operations
-//! - [`ObjectKey`] — Tagged, content-addressed key of a metadata node or file content
-//!
-//! # Supporting Types
-//!
-//! - [`ChunkHash`] — Opaque content hash newtype (variable-width, hex-displayable)
-//! - [`Chunk`] — A single chunk produced by a [`Chunker`]
-//! - [`BlockStoreConfig`] — Configuration for a [`BlockStore`] (integrity verification)
-//! - [`DedupResult`] — Result of a [`DedupIndex`] lookup
-//! - [`CasError`] — Typed error enum covering all CAS failure modes
 //! - [`MetaError`] — Typed error enum for metadata operations
 //! - [`InodeMeta`] — POSIX inode fields (plain data; serialization in `metadata` crate)
 //! - [`InodeId`] — Inode number type alias (`u64`)
 //! - [`DirEntry`] — Directory entry (name + inode number)
+//!
+//! # Object key
+//!
+//! - [`ObjectKey`] — Tagged, content-addressed key of a metadata node or file content
+//! - [`TAG_BYTES`], [`DIGEST_BYTES`], [`KEY_BYTES`] — The sizes of the key and its parts
 
-pub mod block_store;
-pub mod chunk;
-pub mod dedup_index;
 pub mod key;
-pub mod error;
-pub mod hash;
 pub mod metadata;
 
-// Re-export all public types for ergonomic imports:
-// `use slicefs_traits::{ContentHasher, ChunkHash, CasError, ...}`
-
-pub use block_store::{BlockStore, BlockStoreConfig};
-pub use chunk::{Chunk, Chunker};
-pub use dedup_index::{DedupIndex, DedupResult};
 pub use key::*;
-pub use error::CasError;
-pub use hash::{ChunkHash, ContentHasher};
 pub use metadata::*;

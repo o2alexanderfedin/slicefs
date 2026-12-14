@@ -1,0 +1,8 @@
+TOOLCHAINS stable=1.100.0 nightly=nightly-2026-02-11 kani=0.68.0
+MIRI crate=chunk-store modules=sync::tests::
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 4.52s
+MIRI crate=chunk-store passed=29 ignored=0 secs=32
+MIRI crate=metadata modules=wal::tests:: inode::tests:: xattr::tests::
+test result: ok. 18 passed; 0 failed; 1 ignored; 0 measured; 164 filtered out; finished in 45.96s
+MIRI crate=metadata passed=18 ignored=1 secs=52
+MIRI ok

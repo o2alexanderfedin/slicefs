@@ -1,6 +1,6 @@
 //! No-op WAL strategy, for unit tests and in-memory use only. `--wal no-wal`
-//! does not use it: that is `PerOpWal::without_ops`, which still writes roots
-//! and ref records.
+//! does not use it: that is `PerOpWal::without_ops`, which drops the request
+//! records but still writes the head of the branch at a commit.
 
 use super::{Lsn, WalEntry, WalError, WalStrategy};
 

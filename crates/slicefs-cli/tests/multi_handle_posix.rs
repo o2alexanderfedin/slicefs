@@ -51,12 +51,19 @@ fn release(fs: &SliceFsFilesystem, ino: u64, fh: u64) {
 }
 
 /// The `Release` records of the write log so far.
-fn release_records(fs: &SliceFsFilesystem, store: &Path) -> usize {
+fn release_records(fs: &SliceFsFilesystem, _store: &Path) -> usize {
     fs.meta().flush_wal().unwrap();
-    let (_, _, log) = metadata::segment::scan_store_with_log(&store.join("segments")).unwrap();
-    log.records()
-        .filter(|r| matches!(Record::decode(r.as_ref().unwrap()), Some(Record { op: Op::Release { .. }, .. })))
-        .count()
+    let mut n = 0;
+    metadata::wal::replay(&fs.meta().branch_log().expect("a write log"), &mut |r| {
+        if let metadata::wal::Record::Op(bytes) = r
+            && matches!(Record::decode(bytes), Some(Record { op: Op::Release { .. }, .. }))
+        {
+            n += 1;
+        }
+        Ok(())
+    })
+    .unwrap();
+    n
 }
 
 #[test]
@@ -450,7 +457,7 @@ fn appends_never_overlap() {
         release(&fs, ino, fh);
         let fp = check_records(&fs, ino, K, N);
         fs.meta().flush_wal().unwrap();
-        std::mem::forget(fs); // a crash: no commit, no destroy
+        drop(fs); // a crash: no commit, no destroy (the journal lock and the lease go with the drop)
         (ino, fp)
     };
     let fs = reload(dir.path());

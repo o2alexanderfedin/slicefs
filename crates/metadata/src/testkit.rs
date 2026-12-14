@@ -1,7 +1,7 @@
 //! Test-only helpers (hidden from the docs): a bulk loader that makes a
 //! committed store of many files without one product call per file.
 //!
-//! [`bulk_store`] writes the five map trees with `prolly::Builder` (each
+//! [`bulk_store`] writes the four map trees with `prolly::Builder` (each
 //! tree from one stream of entries in key order) and then the root record.
 //! Every key and value goes through the encoders of the store (`TreeKey`,
 //! `TreeValue`, `intern_manifest`, the `root_rec` offsets) and the tree
@@ -20,14 +20,12 @@
 //!   ([`content`]); the file size is the length of that content.
 //! - every `xattr_every`-th file (`i % xattr_every == 0`) has the inline
 //!   xattr [`XATTR_NAME`] with the value [`xattr_value`].
-//! - `refcounts_per_file` refcount entries per file, count 1, under the
-//!   keys [`refcount_key`] (not real objects: the GC does not read them).
 
 use std::sync::{Arc, Mutex};
 
 use chunk_store::lock_stats::{self, Site};
 use chunk_store::ChunkStore;
-use slicefs_traits::key::{ObjectKey, DIGEST_BYTES, KEY_BYTES};
+use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use slicefs_traits::metadata::{InodeMeta, MetaError};
 
 use crate::dirent::{entry_key, kind_of, DirValue, KIND_DIR};
@@ -57,8 +55,6 @@ pub struct BulkSpec {
     pub dirs: u64,
     /// One file in this many has an xattr (0: none).
     pub xattr_every: u64,
-    /// Refcount entries per file.
-    pub refcounts_per_file: u64,
 }
 
 impl BulkSpec {
@@ -133,14 +129,6 @@ pub fn xattr_value(i: u64) -> Vec<u8> {
     format!("bulk xattr {i}").into_bytes()
 }
 
-/// The refcount key `n` (0-based over the store): tag `tag`, then `n` big
-/// endian, so the keys come in tree order.
-pub fn refcount_key(tag: u8, n: u64) -> ObjectKey {
-    let mut d = [0u8; DIGEST_BYTES];
-    d[..8].copy_from_slice(&n.to_be_bytes());
-    ObjectKey::new(tag, d)
-}
-
 /// The I/O error of a chunk-store error.
 fn io_err(e: impl std::fmt::Display) -> MetaError {
     MetaError::Io(std::io::Error::other(e.to_string()))
@@ -150,10 +138,11 @@ fn io_err(e: impl std::fmt::Display) -> MetaError {
 fn build(
     cs: &ChunkStore,
     cfg: prolly::Config,
+    kind: u8,
     name: &str,
     entries: impl Iterator<Item = Result<(Vec<u8>, Vec<u8>), MetaError>>,
 ) -> Result<ObjectKey, MetaError> {
-    let mut b = prolly::Builder::new(cs, cfg);
+    let mut b = prolly::Builder::new(cs, cfg).with_kind(kind);
     for e in entries {
         let (k, v) = e?;
         b.push(&k, &v).map_err(|e| tree_err(name, e))?;
@@ -173,7 +162,7 @@ pub fn bulk_store(io: &Arc<Mutex<StoreIo>>, spec: &BulkSpec) -> Result<ObjectKey
     let ok = |k: Vec<u8>, v: Vec<u8>| Ok::<_, MetaError>((k, v));
 
     // inode_data: the root, the directories, the files (inode order).
-    let inode_data = build(&cs, cfg, "inode_data", (1..spec.next_ino()).map(|ino| {
+    let inode_data = build(&cs, cfg, crate::kinds::K_MAP_INODE, "inode_data", (1..spec.next_ino()).map(|ino| {
         ok(TreeKey::encode(&ino), spec.inode_meta(ino).encode())
     }))?;
 
@@ -191,19 +180,17 @@ pub fn bulk_store(io: &Arc<Mutex<StoreIo>>, spec: &BulkSpec) -> Result<ObjectKey
     let dir_entries = (0..spec.dirs).flat_map(move |j| {
         dot(spec.dir_ino(j), 1).into_iter().chain((j..spec.files).step_by(spec.dirs as usize).map(file_entry))
     });
-    let dir_data = build(&cs, cfg, "dir_data", root_entries.chain(dir_entries).map(|(k, v)| ok(k, v)))?;
+    let dir_data = build(&cs, cfg, crate::kinds::K_MAP_DIR, "dir_data", root_entries.chain(dir_entries).map(|(k, v)| ok(k, v)))?;
 
     // manifest_data: one manifest and one content object per group.
     let mut w = NodeWriter::new(Arc::clone(&cs));
     let mut group: Option<(u64, ObjectKey)> = None;
-    let mut content_tag = None;
-    let manifest_data = build(&cs, cfg, "manifest_data", (0..spec.files).map(|i| {
+    let manifest_data = build(&cs, cfg, crate::kinds::K_MAP_MANIFEST, "manifest_data", (0..spec.files).map(|i| {
         let g = group_of(i);
         let manifest = match group {
             Some((at, m)) if at == g => m,
             _ => {
                 let c = put_value(&cs, &content(g)).map_err(io_err)?;
-                content_tag = Some(c.tag());
                 let m = intern_manifest(&mut w, &[c]);
                 group = Some((g, m));
                 m
@@ -214,14 +201,8 @@ pub fn bulk_store(io: &Arc<Mutex<StoreIo>>, spec: &BulkSpec) -> Result<ObjectKey
     w.result().map_err(MetaError::Io)?;
 
     // xattr_data: one inline entry per xattr file, in inode order.
-    let xattr_data = build(&cs, cfg, "xattr_data", (0..spec.files).filter(|i| spec.has_xattr(*i)).map(|i| {
+    let xattr_data = build(&cs, cfg, crate::kinds::K_MAP_XATTR, "xattr_data", (0..spec.files).filter(|i| spec.has_xattr(*i)).map(|i| {
         ok(XattrKey::new(spec.file_ino(i), XATTR_NAME).encode(), XattrValue::Inline(xattr_value(i)).encode())
-    }))?;
-
-    // refcounts: the keys of the real content tag (any tag if no file).
-    let tag = content_tag.unwrap_or(1);
-    let refcounts = build(&cs, cfg, "refcounts", (0..spec.files * spec.refcounts_per_file).map(|n| {
-        ok(TreeKey::encode(&refcount_key(tag, n)), TreeValue::encode(&1u64))
     }))?;
 
     // The root record at the `root_rec` offsets.
@@ -235,14 +216,35 @@ pub fn bulk_store(io: &Arc<Mutex<StoreIo>>, spec: &BulkSpec) -> Result<ObjectKey
         (root_rec::DIR_DATA, &dir_data),
         (root_rec::MANIFEST_DATA, &manifest_data),
         (root_rec::XATTR_DATA, &xattr_data),
-        (root_rec::REFCOUNTS, &refcounts),
     ] {
         debug_assert_eq!(k.0.len(), KEY_BYTES);
         put(at, &k.0);
     }
     put(root_rec::LOGICAL_BYTES, &logical.to_le_bytes());
     put(root_rec::INODE_COUNT, &spec.inode_count().to_le_bytes());
-    let root = put_value(&cs, &rec).map_err(io_err)?;
+    let root = crate::store_io::put_object(&cs, crate::kinds::K_ROOT, &rec).map_err(io_err)?;
     cs.sync().map_err(io_err)?;
     Ok(root)
+}
+
+/// The root of a manifest list that holds `keys` as they are: one level 0 page
+/// that is put as a plain object, so the engine does not check the keys. For
+/// tests whose keys name no object (a made-up key, or a tag that the store
+/// does not know). [`crate::manifest::intern_manifest`] pins each key, so it
+/// refuses those.
+pub fn raw_manifest(cs: &ChunkStore, keys: &[ObjectKey]) -> chunk_store::Result<ObjectKey> {
+    cs.put(&crate::manifest_pages::encode_page(0, keys)).map(to_key)
+}
+
+/// `set_manifest` with the keys as they are (see [`raw_manifest`]). A put
+/// error is kept for the next commit, as for `set_manifest`.
+pub fn set_raw_manifest(store: &crate::store::DictMetadataStore, ino: u64, keys: &[ObjectKey]) -> Result<(), MetaError> {
+    store.set_manifest_digest(ino, store.test_prepare_raw_manifest(keys))
+}
+
+/// `write_commit` with no check of the tree: the commit is put as a plain
+/// object, so its tree may be a key that names no root record. For tests
+/// whose commits name a made-up tree.
+pub fn raw_commit(w: &mut impl crate::store_io::NodeWrite, c: &crate::commit::Commit) -> ObjectKey {
+    w.put_with(&mut |cs| cs.put(&c.encode()).map(to_key))
 }

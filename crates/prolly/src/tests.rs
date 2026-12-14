@@ -1,10 +1,29 @@
 use crate::*;
-use chunk_store::mem::MemIo;
 use chunk_store::{ChunkStore, Options};
 use std::sync::Arc;
+use storage::mem_shared::MemShared;
 
 fn mem_store() -> ChunkStore {
-    ChunkStore::open_with(Arc::new(MemIo::new()), Options { zstd_level: 0, ..Options::default() }).unwrap()
+    mem_store_on().1
+}
+
+/// A store with its backend, so a test can look at the bytes in the packs.
+fn mem_store_on() -> (Arc<MemShared>, ChunkStore) {
+    let mem = Arc::new(MemShared::new());
+    let s = ChunkStore::on_mem(mem.clone(), Options { zstd_level: 0, ..Options::default() }).unwrap();
+    (mem, s)
+}
+
+/// What the packs hold after a sync. The front does not tell a new object from
+/// a repeat, so "writes nothing new" is "the packs do not grow".
+fn stored(mem: &MemShared, s: &ChunkStore) -> u64 {
+    s.sync().unwrap();
+    mem.pack_bytes()
+}
+
+/// The puts that the front took so far (a repeated object counts again).
+fn put_count(s: &ChunkStore) -> u64 {
+    s.put_counts().puts
 }
 
 /// `n` entries shaped like `inode_data`: a u64 key (big endian, so byte
@@ -34,7 +53,7 @@ fn build_then_get_roundtrip() {
         }
         assert!(st.depth >= min_depth, "{cfg:?}: depth {}", st.depth);
         assert_eq!(st.entries, 3_000);
-        assert_eq!(s.stats().objects, st.nodes_written);
+        assert_eq!(put_count(&s), st.nodes_written);
     }
 }
 
@@ -342,13 +361,12 @@ fn levels_use_their_own_salt() {
 
 #[test]
 fn same_set_twice_writes_nothing() {
-    let s = mem_store();
+    let (mem, s) = mem_store_on();
     let (r1, _) = build(&s, Config::DEFAULT, u64_entries(3_000, 3)).unwrap();
-    let before = s.stats();
+    let before = stored(&mem, &s);
     let (r2, _) = build(&s, Config::DEFAULT, u64_entries(3_000, 3)).unwrap();
     assert_eq!(r1, r2);
-    let after = s.stats();
-    assert_eq!((after.objects, after.raw_bytes), (before.objects, before.raw_bytes));
+    assert_eq!(stored(&mem, &s), before);
 }
 
 #[test]
@@ -514,10 +532,10 @@ fn inconsistent_tree_is_an_error() {
 fn foreign_config_node_is_an_error_in_apply() {
     let s = mem_store();
     let (root, _) = build(&s, Config::DEFAULT, [(b"k".to_vec(), vec![7; 300])]).unwrap();
-    let before = s.stats();
+    let before = put_count(&s);
     let got = apply(&s, Config::SMALL, &root, &[put(b"a", b"1")]);
     assert!(matches!(got, Err(Error::Corrupt(_))), "{got:?}");
-    assert_eq!(s.stats(), before);
+    assert_eq!(put_count(&s), before);
     // The readers use the largest limits, so they read it.
     assert_eq!(get(&s, &root, b"k").unwrap(), Some(vec![7; 300]));
     // An apply with the config of the tree works.
@@ -528,11 +546,11 @@ fn foreign_config_node_is_an_error_in_apply() {
 #[test]
 fn entry_too_large_is_an_error() {
     let s = mem_store();
-    let before = s.stats();
+    let before = put_count(&s);
     let mut b = Builder::new(&s, Config::SMALL);
     assert!(matches!(b.push(b"k", &[0; 300]), Err(Error::EntryTooLarge { len: 305, max: 256 })));
     assert!(matches!(b.push(&[b'k'; 129], b""), Err(Error::KeyTooLarge { len: 129, max: 128 })));
-    assert_eq!(s.stats(), before);
+    assert_eq!(put_count(&s), before);
 }
 
 #[test]
@@ -601,10 +619,10 @@ fn one_change_writes_one_path() {
         let s = mem_store();
         let es = u64_entries(n, 3);
         let (root, bst) = build(&s, cfg, es.clone()).unwrap();
-        let before = s.stats().objects;
+        let before = put_count(&s);
         let (r, st) = apply(&s, cfg, &root, &[put(&es[n / 2].0, &[0xab; 33])]).unwrap();
         assert_ne!(r, root);
-        assert_eq!(s.stats().objects - before, bst.depth as u64, "{cfg:?}");
+        assert_eq!(put_count(&s) - before, bst.depth as u64, "{cfg:?}");
         assert_eq!(st.nodes_written, bst.depth as u64, "{cfg:?}: {st:?}");
     }
 }
@@ -663,7 +681,7 @@ fn puts(es: &[(Vec<u8>, Vec<u8>)]) -> Vec<Edit> {
 #[test]
 fn canonical_root() {
     let cfg = Config::SMALL;
-    let s = mem_store();
+    let (mem, s) = mem_store_on();
     let es = u64_entries(2_000, 3);
     let (root, bst) = build(&s, cfg, es.clone()).unwrap();
     let empty = empty_root(&s).unwrap();
@@ -685,9 +703,9 @@ fn canonical_root() {
     let (r, _) = apply_checked(&s, cfg, &root, &mut m, &dels(es[30..].iter().map(|(k, _)| k)));
     assert!(depth_of(&s, &r) < bst.depth, "depth {} from {}", depth_of(&s, &r), bst.depth);
     // (e) a delete of an absent key from the empty map writes nothing.
-    let before = s.stats();
+    let before = stored(&mem, &s);
     assert_eq!(apply(&s, cfg, &empty, &[del(b"x")]).unwrap().0, empty);
-    assert_eq!(s.stats(), before);
+    assert_eq!(stored(&mem, &s), before);
 }
 
 #[test]
@@ -739,7 +757,7 @@ fn order_independence() {
 #[test]
 fn same_batch_twice_writes_nothing() {
     let cfg = Config::DEFAULT;
-    let s = mem_store();
+    let (mem, s) = mem_store_on();
     let es = u64_entries(3_000, 3);
     let (root, _) = build(&s, cfg, es.clone()).unwrap();
     // 50 mixed edits: puts of new and old keys, deletes of old and absent keys.
@@ -756,15 +774,15 @@ fn same_batch_twice_writes_nothing() {
     b.sort_by(|x, y| x.key().cmp(y.key()));
     let (r1, _) = apply(&s, cfg, &root, &b).unwrap();
     assert_ne!(r1, root);
-    let before = s.stats();
+    let before = stored(&mem, &s);
     let (r2, _) = apply(&s, cfg, &r1, &b).unwrap();
     assert_eq!(r1, r2);
-    let after = s.stats();
-    assert_eq!((after.objects, after.raw_bytes), (before.objects, before.raw_bytes));
+    let after = stored(&mem, &s);
+    assert_eq!(after, before);
     // A put of the current value changes nothing.
     let (r3, st) = apply(&s, cfg, &root, &puts(&es[700..701])).unwrap();
     assert_eq!(r3, root);
-    assert_eq!(s.stats(), after);
+    assert_eq!(stored(&mem, &s), after);
     assert!(st.nodes_read > 0, "{st:?}");
 }
 
@@ -776,7 +794,7 @@ fn apply_rejects_unsorted_batch() {
     // A root that is not in the store: an error from a read would be
     // `Error::Store`, so these errors come before any read.
     let missing = chunk_store::ObjectId([0x1e; chunk_store::ID_LEN]);
-    let before = s.stats();
+    let before = put_count(&s);
     for r in [root, missing] {
         assert!(matches!(apply(&s, cfg, &r, &[put(b"b", b""), put(b"a", b"")]), Err(Error::Unsorted)));
         assert!(matches!(apply(&s, cfg, &r, &[put(b"a", b""), del(b"a")]), Err(Error::Unsorted)));
@@ -784,7 +802,7 @@ fn apply_rejects_unsorted_batch() {
         assert!(matches!(apply(&s, cfg, &r, &[del(&[b'k'; 129])]), Err(Error::KeyTooLarge { len: 129, max: 128 })));
         assert_eq!(apply(&s, cfg, &r, &[]).unwrap(), (r, ApplyStats::default()));
     }
-    assert_eq!(s.stats(), before);
+    assert_eq!(put_count(&s), before);
 }
 
 /// A directory-style key (D-10) made from `x`: parent u64 (big endian),
@@ -929,9 +947,9 @@ fn rule_version_is_refused() {
         is_refused("get", catch_unwind(AssertUnwindSafe(|| get(&s, &root, b"a").map(|_| ()))));
         is_refused("iter", catch_unwind(AssertUnwindSafe(|| iter(&s, &root).map(|_| ()))));
         is_refused("walk", catch_unwind(AssertUnwindSafe(|| walk(&s, &root, |_| {}))));
-        let before = s.stats().objects;
+        let before = put_count(&s);
         is_refused("apply", catch_unwind(AssertUnwindSafe(|| apply(&s, Config::DEFAULT, &root, &[put(b"b", b"2")]).map(|_| ()))));
-        assert_eq!(s.stats().objects, before, "apply wrote an object");
+        assert_eq!(put_count(&s), before, "apply wrote an object");
     }
 }
 
@@ -1404,4 +1422,99 @@ fn errors_name_the_problem_and_the_store_error_is_the_source() {
     let store = Error::from(chunk_store::Error::Corrupt("x".into()));
     assert!(store.to_string().starts_with("prolly: chunk store: "), "{store}");
     assert!(store.source().is_some(), "a store error has its source");
+}
+
+// ── Kinds of nodes (plan 41-14) ──────────────────────────────────────────────
+
+/// A `Refs` that knows kind 4 and gives no links, to see the kind that a node
+/// is written with.
+struct Kind4;
+
+impl storage_engine::Refs for Kind4 {
+    fn refs(&self, kind: u8, _data: &[u8]) -> storage_engine::Result<Vec<(chunk_store::ObjectId, u8)>> {
+        match kind {
+            4 => Ok(Vec::new()),
+            _ => Err(storage_engine::Error::Corrupt(format!("kind {kind}"))),
+        }
+    }
+}
+
+fn kind4_store() -> ChunkStore {
+    let opts = Options { zstd_level: 0, refs: Some(Arc::new(Kind4)), ..Options::default() };
+    ChunkStore::on_mem(Arc::new(MemShared::new()), opts).unwrap()
+}
+
+#[test]
+fn a_builder_writes_its_nodes_with_its_kind() {
+    let es = u64_entries(500, 3);
+    // Kind 0 (the default) is a plain put: a front with no link rules takes it.
+    let s = kind4_store();
+    build(&s, Config::SMALL, es.iter().map(|(k, v)| (k, v))).unwrap();
+    // Kind 4 goes through the links of the front, which know it.
+    let mut b = Builder::new(&s, Config::SMALL).with_kind(4);
+    for (k, v) in &es {
+        b.push(k, v).unwrap();
+    }
+    b.finish().unwrap();
+    // Kind 5 is unknown to those rules: the first node write fails.
+    let mut b = Builder::new(&s, Config::SMALL).with_kind(5);
+    let failed = es.iter().try_for_each(|(k, v)| b.push(k, v)).and_then(|()| b.finish().map(|_| ()));
+    assert!(matches!(failed, Err(Error::Store(chunk_store::Error::Corrupt(_)))), "{failed:?}");
+}
+
+#[test]
+fn an_apply_writes_its_nodes_with_the_kind_of_its_context() {
+    let s = kind4_store();
+    let es = u64_entries(500, 3);
+    let (root, _) = build(&s, Config::SMALL, es.iter().map(|(k, v)| (k, v))).unwrap();
+    let edits = [Edit::Put { key: 7u64.to_be_bytes().to_vec(), value: vec![1u8; 33] }];
+    apply_in(&Ctx::uncached(&s).with_kind(4), Config::SMALL, &root, &edits).unwrap();
+    let err = apply_in(&Ctx::uncached(&s).with_kind(5), Config::SMALL, &root, &edits).unwrap_err();
+    assert!(matches!(err, Error::Store(chunk_store::Error::Corrupt(_))), "{err:?}");
+    // The empty tree has the same root under each kind it knows.
+    let empty = empty_root(&s).unwrap();
+    let all = [Edit::Delete { key: 3u64.to_be_bytes().to_vec() }];
+    let (small, _) = build(&s, Config::SMALL, [(3u64.to_be_bytes().to_vec(), vec![0u8; 4])]).unwrap();
+    assert_eq!(apply_in(&Ctx::uncached(&s).with_kind(4), Config::SMALL, &small, &all).unwrap().0, empty);
+}
+
+#[test]
+fn parse_gives_the_entries_of_a_leaf_and_the_children_of_an_internal_node() {
+    let s = mem_store();
+    let es = u64_entries(500, 3);
+    let (root, st) = build(&s, Config::SMALL, es.iter().map(|(k, v)| (k, v))).unwrap();
+    assert!(st.depth > 1);
+    let Parsed::Internal { level, children } = parse(&s.read(&root).unwrap()).unwrap() else {
+        panic!("the root of a deep tree is an internal node");
+    };
+    assert_eq!(level, st.depth - 1);
+    assert!(children.len() > 1 && children.iter().all(|c| s.contains(c)));
+    let leaf = empty_root(&s).unwrap();
+    assert_eq!(parse(&s.read(&leaf).unwrap()).unwrap(), Parsed::Leaf(Vec::new()));
+}
+
+#[test]
+fn parse_of_bytes_that_are_no_node_is_an_error() {
+    let good = {
+        let s = mem_store();
+        let (root, _) = build(&s, Config::SMALL, u64_entries(100, 3).iter().map(|(k, v)| (k, v))).unwrap();
+        s.read(&root).unwrap()
+    };
+    assert!(parse(&good).is_ok());
+    for len in 0..good.len().min(80) {
+        assert!(parse(&good[..len]).is_err(), "cut at {len}");
+    }
+    let mut wrong_magic = good.clone();
+    wrong_magic[0] ^= 1;
+    assert!(parse(&wrong_magic).is_err());
+    let mut wrong_rule = good.clone();
+    wrong_rule[4] = RULE_VERSION + 1;
+    assert!(matches!(parse(&wrong_rule), Err(Error::RuleVersion { .. })));
+    let mut too_many = good.clone();
+    too_many[6..10].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(parse(&too_many).is_err());
+    let mut longer = good;
+    longer.push(0);
+    assert!(parse(&longer).is_err());
+    assert!(parse(&vec![0xffu8; MAX_NODE_MAX + 1]).is_err());
 }

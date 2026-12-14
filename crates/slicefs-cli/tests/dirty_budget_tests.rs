@@ -9,13 +9,14 @@
 //! `memory_bound_tests.rs`). This binary has its own allocator, so it holds
 //! exactly one test: no other test can allocate at the same time.
 
+mod common;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use metadata::store::DictMetadataStore;
-use metadata::store_io::StoreIo;
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::filesystem::{SliceFsFilesystem, REBASE_STEP};
 use slicefs_traits::metadata::MetadataStore;
@@ -78,11 +79,15 @@ const LIMIT: usize = 4 << 20;
 const BUDGET: usize = 4 << 20;
 /// Writes per file: about 4.7 MiB of 4 KiB writes, above the limit.
 const WRITES: u64 = 1200;
-/// Peak heap above the baseline: the budget, the chunk store's unsynced
-/// bytes (at most `KEEP_CAP` while a background pack sync runs, #108) and
-/// the step work space. The budget itself is checked exactly through
+/// What the chunk store may hold in RAM that is not dirty data of a file: the
+/// pack buffers of the engine front. The test packs are 512 KiB (see
+/// `common::small_pack_io`) and the engine has one open pack and two packs
+/// in upload, so about 1.5 MiB; this leaves room.
+const STORE_BUFFERS: usize = 4 << 20;
+/// Peak heap above the baseline: the budget, the buffers of the chunk store
+/// and the step work space. The budget itself is checked exactly through
 /// `test_dirty_total` below.
-const PEAK_BOUND: usize = BUDGET + chunk_store::retry::KEEP_CAP + (4 << 20);
+const PEAK_BOUND: usize = BUDGET + STORE_BUFFERS + (4 << 20);
 /// Most work of one write (see `rebase_step_tests.rs`).
 const WORK_BOUND: u64 = 6 * REBASE_STEP as u64;
 
@@ -102,9 +107,9 @@ fn bytes_of(seed: u64, pos: u64, n: usize) -> Vec<u8> {
 }
 
 fn new_fs(store: &Path) -> SliceFsFilesystem {
-    std::fs::create_dir_all(store.join("segments")).unwrap();
-    let wal = create_wal(WalConfig::FlushOnFsync, store, 1).unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(store).unwrap()));
+    let (io, log) = common::small_pack_io_branch(store);
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(WalConfig::FlushOnFsync, log).unwrap();
     let mut meta = DictMetadataStore::new(io.clone());
     meta.set_wal(wal);
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));

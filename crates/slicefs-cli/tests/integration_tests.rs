@@ -14,7 +14,9 @@
 //! All tests use `DictMetadataStore` and `SliceFsFilesystem` test_* helpers --
 //! no FUSE mount required.
 
-use metadata::segment::load_store_from_segments;
+mod common;
+
+use common::head_root;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
@@ -69,6 +71,7 @@ fn create_file_with_content(
 
 #[test]
 fn test_seed_roundtrip_various_file_types() {
+    let app = common::app(None);
     // Create a source directory with various files
     let source_dir = TempDir::new().unwrap();
     let store_dir = TempDir::new().unwrap();
@@ -97,12 +100,11 @@ fn test_seed_roundtrip_various_file_types() {
     std::fs::write(source_dir.path().join("subdir/inner.txt"), b"inner content").unwrap();
 
     // Seed
-    run_seed(store_dir.path(), source_dir.path(), None).expect("seed should succeed");
+    run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed should succeed");
 
-    // Load the store from segments
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _snapshots) =
-        load_store_from_segments(&segs_dir).expect("should load segments");
+    // Read the head of the branch
+    let root_opt =
+        head_root(store_dir.path()).expect("should read the branch");
     let root = root_opt.expect("root should exist after seed");
 
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
@@ -127,19 +129,19 @@ fn test_seed_roundtrip_various_file_types() {
     let small_ino = store.lookup(1, "small.txt").unwrap();
     let small_manifest = store.get_manifest(small_ino).unwrap();
     assert!(!small_manifest.is_empty());
-    let small_content = slicefs_cli::content::get_all(&slicefs_cli::content::open_read_only(io.lock().unwrap().root()).unwrap(), &small_manifest[0]).unwrap();
+    let small_content = slicefs_cli::content::get_all(&slicefs_cli::open::open_read_only(&app, io.lock().unwrap().root()).unwrap(), &small_manifest[0]).unwrap();
     assert_eq!(small_content, b"hello world");
 
     // Verify large file content byte-for-byte
     let large_ino = store.lookup(1, "large.bin").unwrap();
     let large_manifest = store.get_manifest(large_ino).unwrap();
-    let large_readback = slicefs_cli::content::get_all(&slicefs_cli::content::open_read_only(io.lock().unwrap().root()).unwrap(), &large_manifest[0]).unwrap();
+    let large_readback = slicefs_cli::content::get_all(&slicefs_cli::open::open_read_only(&app, io.lock().unwrap().root()).unwrap(), &large_manifest[0]).unwrap();
     assert_eq!(large_readback, large_content, "large file must round-trip byte-for-byte");
 
     // Verify binary file
     let bin_ino = store.lookup(1, "binary.bin").unwrap();
     let bin_manifest = store.get_manifest(bin_ino).unwrap();
-    let bin_readback = slicefs_cli::content::get_all(&slicefs_cli::content::open_read_only(io.lock().unwrap().root()).unwrap(), &bin_manifest[0]).unwrap();
+    let bin_readback = slicefs_cli::content::get_all(&slicefs_cli::open::open_read_only(&app, io.lock().unwrap().root()).unwrap(), &bin_manifest[0]).unwrap();
     assert_eq!(bin_readback, binary_content, "binary file must round-trip");
 
     // Verify nested directory structure
@@ -149,19 +151,20 @@ fn test_seed_roundtrip_various_file_types() {
 
     let inner_ino = store.lookup(subdir_ino, "inner.txt").unwrap();
     let inner_manifest = store.get_manifest(inner_ino).unwrap();
-    let inner_readback = slicefs_cli::content::get_all(&slicefs_cli::content::open_read_only(io.lock().unwrap().root()).unwrap(), &inner_manifest[0]).unwrap();
+    let inner_readback = slicefs_cli::content::get_all(&slicefs_cli::open::open_read_only(&app, io.lock().unwrap().root()).unwrap(), &inner_manifest[0]).unwrap();
     assert_eq!(inner_readback, b"inner content");
 
     // Verify deeply nested file
     let nested_ino = store.lookup(subdir_ino, "nested").unwrap();
     let deep_ino = store.lookup(nested_ino, "deep.txt").unwrap();
     let deep_manifest = store.get_manifest(deep_ino).unwrap();
-    let deep_readback = slicefs_cli::content::get_all(&slicefs_cli::content::open_read_only(io.lock().unwrap().root()).unwrap(), &deep_manifest[0]).unwrap();
+    let deep_readback = slicefs_cli::content::get_all(&slicefs_cli::open::open_read_only(&app, io.lock().unwrap().root()).unwrap(), &deep_manifest[0]).unwrap();
     assert_eq!(deep_readback, b"deep content");
 }
 
 #[test]
 fn test_seed_preserves_directory_structure() {
+    let app = common::app(None);
     let source_dir = TempDir::new().unwrap();
     let store_dir = TempDir::new().unwrap();
 
@@ -171,10 +174,9 @@ fn test_seed_preserves_directory_structure() {
     std::fs::write(source_dir.path().join("a/b/file_b.txt"), b"in b").unwrap();
     std::fs::write(source_dir.path().join("a/b/c/file_c.txt"), b"in c").unwrap();
 
-    run_seed(store_dir.path(), source_dir.path(), None).expect("seed should succeed");
+    run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed should succeed");
 
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _) = load_store_from_segments(&segs_dir).unwrap();
+    let root_opt = head_root(store_dir.path()).unwrap();
     let root = root_opt.unwrap();
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     let store = DictMetadataStore::load_from_root(io, &root).unwrap();
@@ -728,9 +730,9 @@ fn test_crash_recovery_committed_data_survives() {
 
     {
         let (fs, _) = {
-            std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
-            let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
-            let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+            let (io, log) = common::open_on_host(store_dir.path());
+            let io = Arc::new(Mutex::new(io));
+            let wal = create_wal(WalConfig::PerOp, log).unwrap();
             let mut meta = DictMetadataStore::new(io.clone());
             meta.set_wal(wal);
             let fs = SliceFsFilesystem::new(meta, io, Some(store_dir.path().to_path_buf()));
@@ -751,8 +753,7 @@ fn test_crash_recovery_committed_data_survives() {
     }
 
     // Reload
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _) = load_store_from_segments(&segs_dir).unwrap();
+    let root_opt = head_root(store_dir.path()).unwrap();
     let root = root_opt.expect("committed root must exist");
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     let rebuilt = DictMetadataStore::load_from_root(io, &root).unwrap();
@@ -770,9 +771,9 @@ fn test_crash_recovery_fsynced_data_survives() {
     let store_dir = TempDir::new().unwrap();
 
     {
-        std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
-        let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+        let (io, log) = common::open_on_host(store_dir.path());
+        let io = Arc::new(Mutex::new(io));
+        let wal = create_wal(WalConfig::PerOp, log).unwrap();
         let mut meta = DictMetadataStore::new(io.clone());
         meta.set_wal(wal);
         let fs = SliceFsFilesystem::new(meta, io, Some(store_dir.path().to_path_buf()));
@@ -786,8 +787,7 @@ fn test_crash_recovery_fsynced_data_survives() {
         drop(fs);
     }
 
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _) = load_store_from_segments(&segs_dir).unwrap();
+    let root_opt = head_root(store_dir.path()).unwrap();
     let root = root_opt.unwrap();
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     let rebuilt = DictMetadataStore::load_from_root(io, &root).unwrap();
@@ -815,28 +815,23 @@ fn test_dedup_identical_content_shares_digest() {
 }
 
 #[test]
-fn test_dedup_refcount_is_correct() {
+fn test_dedup_unlink_of_one_copy_keeps_the_others() {
     let (fs, _dir) = fresh_fs();
-    let content = b"shared content for refcount check";
+    let content = b"shared content for unlink check";
 
     let ino1 = create_file_with_content(&fs, 1, "ref1.txt", content);
     let ino2 = create_file_with_content(&fs, 1, "ref2.txt", content);
+    let ino3 = create_file_with_content(&fs, 1, "ref3.txt", content);
 
     let m1 = fs.meta().get_manifest(ino1).unwrap();
-    let rc = fs.meta().get_refcount(&m1[0]);
-    assert_eq!(rc, 2, "refcount must be 2 for two files with same content");
-
-    // Create a third copy
-    let _ino3 = create_file_with_content(&fs, 1, "ref3.txt", content);
-    let rc = fs.meta().get_refcount(&m1[0]);
-    assert_eq!(rc, 3, "refcount must be 3 for three files with same content");
+    assert_eq!(fs.meta().get_manifest(ino3).unwrap(), m1, "three files share one content");
 
     // Delete one file
     fs.simulate_unlink(1, "ref1.txt").unwrap();
 
     // Remaining files should still be readable
-    let content2 = fs.test_read(ino2, 0, 1024).unwrap();
-    assert_eq!(content2, content);
+    assert_eq!(fs.test_read(ino2, 0, 1024).unwrap(), content);
+    assert_eq!(fs.test_read(ino3, 0, 1024).unwrap(), content);
 }
 
 #[test]
@@ -1243,6 +1238,7 @@ fn test_flush_then_release_preserves_content() {
 
 #[test]
 fn test_seed_then_mount_and_modify() {
+    let app = common::app(None);
     let source_dir = TempDir::new().unwrap();
     let store_dir = TempDir::new().unwrap();
 
@@ -1256,11 +1252,10 @@ fn test_seed_then_mount_and_modify() {
     .unwrap();
 
     // Seed
-    run_seed(store_dir.path(), source_dir.path(), None).unwrap();
+    run_seed(&app, store_dir.path(), source_dir.path(), None).unwrap();
 
     // Load store (simulating mount)
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _) = load_store_from_segments(&segs_dir).unwrap();
+    let root_opt = head_root(store_dir.path()).unwrap();
     let root = root_opt.unwrap();
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     let store = DictMetadataStore::load_from_root(io.clone(), &root).unwrap();

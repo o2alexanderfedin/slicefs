@@ -4,16 +4,29 @@
 //!   lost, the branch is at its last commit (D2).
 //! - The journal has the ids of the writers that used it. A new writer is noted
 //!   and synced before it takes the branch.
+//! - The journal lock is a flock of a file of the home. A process that holds it
+//!   knows that no live process of this kernel uses that file. With the boot id,
+//!   the device and the inode of that file, the lease says whether its writer is
+//!   dead (see [`crate::liveness`]).
 //! - When the last writer of the branch is not in the journal, another machine
 //!   had the branch in between. Then the records must not go onto the branch:
 //!   the journal is set aside, and [`BranchLog::set_aside`] says where.
+//! - Where the journal is, is a [`LogHome`]: [`DirHome`] is a directory of this
+//!   machine. A test can use another one.
 
 use crate::error::{Error, Result, bad};
+use crate::liveness::{Alive, HostIds, Verdict};
+use crate::writer::{Item, end_dead};
 use crate::store::{Store, key_of};
-use crate::{Commit, ObjectId, Writer};
+use crate::{Commit, ObjectId, Take, Writer};
+use std::any::Any;
 use std::fs::{self, File, TryLockError};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use storage::{FileJournal, Journal, Lsn};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use storage::{FileJournal, FileSync, Journal, Lsn, WriterId};
 
 /// A note of the journal: its id and the writers.
 const NOTE: u8 = 0;
@@ -22,28 +35,161 @@ const RECORD: u8 = 1;
 /// The writers that a note keeps. One is taken, and one is being taken.
 const WRITERS: usize = 16;
 
+/// A held journal lock, and the device and inode of its lock file.
+pub type Locked = (Box<dyn Any + Send + Sync>, Option<(u64, u64)>);
+
+/// Where the journals of the branches of one machine are.
+pub trait LogHome {
+    /// Locks the journal of `key` for this process, until the token is
+    /// dropped. BranchBusy when a lock is held. Also gives the device and the
+    /// inode of the lock file, read from the handle that holds the lock; a home
+    /// that cannot say it gives `None`, and then no lease gets a proof.
+    fn lock(&self, key: &str) -> Result<Locked>;
+    /// The journal of `key`. A journal that is not there is made.
+    fn journal(&self, key: &str) -> Result<Arc<dyn Journal>>;
+    /// Gives the journal of `key` another name, so that the next call of
+    /// [`LogHome::journal`] makes a new one. Says where the old one is. The
+    /// caller has dropped its handle.
+    fn set_aside(&self, key: &str) -> Result<String>;
+    /// The ids of this host (the machine and the running kernel). Nothing
+    /// that the home gives leaves the process.
+    fn ids(&self) -> HostIds;
+}
+
+/// The journals in a directory of this machine.
+pub struct DirHome {
+    dir: PathBuf,
+    ids: HostIds,
+    sync: FileSync,
+}
+
+impl DirHome {
+    /// The journals in `dir`, with the ids that the system gives.
+    pub fn new(dir: &Path) -> DirHome {
+        Self::with_ids(dir, HostIds::system())
+    }
+
+    /// The journals in `dir`, with the given ids (a test, or a caller that has
+    /// its own source of the machine id).
+    pub fn with_ids(dir: &Path, ids: HostIds) -> DirHome {
+        DirHome {
+            dir: dir.to_path_buf(),
+            ids,
+            sync: FileSync::Full,
+        }
+    }
+
+    /// The same journals, with the sync `sync` of their files (default
+    /// `FileSync::Full`; `FileSync::Skip` only for a test in a temporary
+    /// folder).
+    pub fn with_sync(mut self, sync: FileSync) -> DirHome {
+        self.sync = sync;
+        self
+    }
+
+    /// The directory of the journal of `branch`. It is not made by this call.
+    pub fn journal_path(&self, branch: &str) -> Result<PathBuf> {
+        Ok(self.dir.join(format!("{}.journal", key_of(branch)?)))
+    }
+}
+
+impl LogHome for DirHome {
+    fn lock(&self, key: &str) -> Result<Locked> {
+        fs::create_dir_all(&self.dir)?;
+        let lock = File::create(self.dir.join(format!("{key}.lock")))?;
+        match storage::try_lock_brief(&lock) {
+            Ok(()) => {
+                // From the handle that holds the flock, not from the path.
+                let file = lock.metadata()?;
+                Ok((Box::new(lock), Some((file.dev(), file.ino()))))
+            }
+            Err(TryLockError::WouldBlock) => Err(Error::BranchBusy),
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    fn journal(&self, key: &str) -> Result<Arc<dyn Journal>> {
+        Ok(Arc::new(FileJournal::open_with(
+            &self.dir.join(format!("{key}.journal")),
+            self.sync,
+        )?))
+    }
+
+    fn set_aside(&self, key: &str) -> Result<String> {
+        let dir = self.dir.join(format!("{key}.journal"));
+        let to = put_aside(&self.dir, key, &dir, self.sync)?;
+        Ok(to.to_string_lossy().into_owned())
+    }
+
+    fn ids(&self) -> HostIds {
+        self.ids.clone()
+    }
+}
+
+/// What an open that waits says: it is held by another writer.
+#[derive(Clone, Debug)]
+pub struct WaitInfo {
+    pub branch: String,
+    /// The writer that has the branch.
+    pub holder: WriterId,
+    /// The time that the open has waited.
+    pub waited: Duration,
+    /// The most time that it waits.
+    pub most: Duration,
+}
+
+/// Gets the progress of an open that waits.
+pub type OnWait = Arc<dyn Fn(WaitInfo) + Send + Sync>;
+
+/// Gets the branch and the writer that a forced open took the branch from.
+pub type OnForce = Arc<dyn Fn(&str, WriterId) + Send + Sync>;
+
+/// Gets the branch, the writer that the open took the branch from, and why
+/// that writer counts as dead (not called for a branch with no lease, and not
+/// with `force_takeover`).
+pub type OnDead = Arc<dyn Fn(&str, WriterId, Verdict) + Send + Sync>;
+
+/// What one call of [`BranchLog::open_with`] does, more than [`BranchLog::open`].
+#[derive(Clone, Default)]
+pub struct OpenOptions {
+    /// Takes the branch with no wait. The old writer gets `LeaseLost`, and
+    /// loses the data that no commit has. No value of the store changes.
+    pub force_takeover: bool,
+    /// Gets the progress of a wait, after each look at the branch.
+    pub on_wait: Option<OnWait>,
+    /// Gets the old holder, when `force_takeover` takes a branch that had a
+    /// lease (not when the branch had none).
+    pub on_force: Option<OnForce>,
+    /// Gets the old holder when the lease proves that it is dead (the open
+    /// then takes the branch with no wait for `expire`).
+    pub on_dead: Option<OnDead>,
+    /// The id of the store. With none, no lease has a proof, and a lease that
+    /// is there is waited for as an unknown one.
+    pub store_id: Option<[u8; 16]>,
+}
+
 /// The journal of a branch.
 pub struct BranchLog {
     /// Held while the journal is open.
-    _lock: File,
-    journal: FileJournal,
+    _lock: Arc<dyn Any + Send + Sync>,
+    journal: Arc<dyn Journal>,
     id: u128,
     writers: Vec<u128>,
     aside: Option<PathBuf>,
-    /// The records below are in a commit.
-    covered: Lsn,
+    /// The records below are in a commit. Changed only by `commit`; an atomic,
+    /// so that a commit and the appends of other threads need no common lock.
+    covered: AtomicU64,
 }
 
 struct Found {
-    journal: FileJournal,
+    journal: Arc<dyn Journal>,
     id: Option<u128>,
     writers: Vec<u128>,
     /// There is a record of the caller.
     records: bool,
 }
 
-fn read(dir: &Path) -> Result<Found> {
-    let journal = FileJournal::open(dir)?;
+fn read(journal: Arc<dyn Journal>) -> Result<Found> {
     let (mut id, mut writers, mut records) = (None, Vec::new(), false);
     journal.read(Lsn(0), &mut |_, rec| {
         match rec.split_first() {
@@ -69,49 +215,91 @@ impl BranchLog {
     /// Opens a branch for writing, with the journal of this machine in the
     /// directory `local`. The caller then replays.
     pub fn open(store: &Store, branch: &str, local: &Path) -> Result<(Writer, BranchLog)> {
+        Self::open_with(store, branch, &DirHome::new(local), &OpenOptions::default())
+    }
+
+    /// Opens a branch for writing, with the journal in `home`.
+    pub fn open_with(
+        store: &Store,
+        branch: &str,
+        home: &dyn LogHome,
+        opts: &OpenOptions,
+    ) -> Result<(Writer, BranchLog)> {
         let key = key_of(branch)?;
-        fs::create_dir_all(local)?;
-        let lock = File::create(local.join(format!("{key}.lock")))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(Error::BranchBusy),
-            Err(TryLockError::Error(e)) => return Err(e.into()),
-        }
-        let dir = local.join(format!("{key}.journal"));
-        let mut open: Option<Found> = Some(read(&dir)?);
+        let (lock, file) = home.lock(&key)?;
+        let lock: Arc<dyn Any + Send + Sync> = lock.into();
+        // The lock is held. A lease that has the same kernel and the same lock
+        // file as this open is the lease of a dead writer (`Writer::open_branch_with`).
+        let alive = alive_of(home, file, opts.store_id, branch);
+        let first = read(home.journal(&key)?)?;
+        let on_wait = |holder, waited, most| {
+            if let Some(f) = &opts.on_wait {
+                f(WaitInfo {
+                    branch: branch.to_string(),
+                    holder,
+                    waited,
+                    most,
+                });
+            }
+        };
+        let on_force = |holder| {
+            if let Some(f) = &opts.on_force {
+                f(branch, holder);
+            }
+        };
+        let on_dead = |holder, verdict| {
+            if let Some(f) = &opts.on_dead {
+                f(branch, holder, verdict);
+            }
+        };
+        let take = Take {
+            alive: alive.as_ref(),
+            force: opts.force_takeover,
+            on_wait: &on_wait,
+            on_force: &on_force,
+            on_dead: &on_dead,
+        };
+        let mut open: Option<Found> = Some(first);
         let mut aside = None;
         let mut id = 0;
-        let writer = Writer::open_branch(store, branch, &mut |last, new| {
-            let mut f = match open.take() {
-                Some(f) => f,
-                None => read(&dir)?,
-            };
-            // Nobody wrote the branch before, or this journal was there.
-            let fits = match last.0 {
-                0 => !f.records,
-                last => f.writers.contains(&last),
-            };
-            if !fits {
-                if f.records {
-                    drop(f);
-                    aside = Some(put_aside(local, &key, &dir)?);
-                    f = read(&dir)?;
+        let mut writer = Writer::open_branch_with(
+            store,
+            branch,
+            &mut |last, new| {
+                let mut f = match open.take() {
+                    Some(f) => f,
+                    None => read(home.journal(&key)?)?,
+                };
+                // Nobody wrote the branch before, or this journal was there.
+                let fits = match last.0 {
+                    0 => !f.records,
+                    last => f.writers.contains(&last),
+                };
+                if !fits {
+                    if f.records {
+                        drop(f);
+                        aside = Some(PathBuf::from(home.set_aside(&key)?));
+                        f = read(home.journal(&key)?)?;
+                    }
+                    f.id = None;
+                    f.writers.clear();
                 }
-                f.id = None;
-                f.writers.clear();
-            }
-            id = match f.id {
-                Some(id) => id,
-                None => store.random()?,
-            };
-            f.writers.push(new.0);
-            let drop = f.writers.len().saturating_sub(WRITERS);
-            f.writers.drain(..drop);
-            f.journal.append(&note(id, &f.writers))?;
-            f.journal.sync()?;
-            open = Some(f);
-            Ok(())
-        })?;
+                id = match f.id {
+                    Some(id) => id,
+                    None => store.random()?,
+                };
+                f.writers.push(new.0);
+                let drop = f.writers.len().saturating_sub(WRITERS);
+                f.writers.drain(..drop);
+                f.journal.append(&note(id, &f.writers))?;
+                f.journal.sync()?;
+                open = Some(f);
+                Ok(())
+            },
+            &take,
+        )?;
+        // The writer keeps the lock too: a live lease must keep its flock.
+        writer.keep_lock(lock.clone());
         let f = open.ok_or_else(|| bad("the branch was opened with no journal"))?;
         let covered = match writer.head().and_then(|h| h.cover) {
             Some((of, lsn)) if of == id => Lsn(lsn),
@@ -123,9 +311,103 @@ impl BranchLog {
             id,
             writers: f.writers,
             aside,
-            covered,
+            covered: AtomicU64::new(covered.0),
         };
         Ok((writer, log))
+    }
+
+    /// Ends the leases of `branches` whose writers are dead, with the rule of
+    /// the open (`Take`): a lease of the same kernel and lock file, and a lease
+    /// of a restarted machine after one watch of one renew and one poll for all
+    /// of them. Any other lease counts as live and stays: it gives false, with
+    /// no wait for `expire` (the collector ends it after that time).
+    ///
+    /// True for each branch that has no lease after the call: it had none (no
+    /// lock is taken and no lock file is made), it is not there, or its lease
+    /// ended. For a branch with a lease, the call takes the journal lock as an
+    /// open does (a live process of this kernel that holds it gives false), and
+    /// keeps all locks until the leases are ended. The caller has no writer of
+    /// these branches.
+    pub fn end_dead_leases(
+        store: &Store,
+        branches: &[&str],
+        home: &dyn LogHome,
+        store_id: Option<[u8; 16]>,
+        on_wait: Option<OnWait>,
+    ) -> Result<Vec<bool>> {
+        Self::end_leases(store, branches, home, store_id, on_wait, true)
+    }
+
+    /// [`BranchLog::end_dead_leases`] with row 1 only, the rule of the
+    /// collector: a lease of a restarted machine (row 2) stays, with no watch,
+    /// and the collector ends it after `expire`. A live writer of a clone that
+    /// does not renew in the watch (the target of `rehash`, `seed`) keeps its
+    /// lease. `slicefs gc` uses it.
+    pub fn end_dead_leases_now(store: &Store, branches: &[&str], home: &dyn LogHome, store_id: Option<[u8; 16]>) -> Result<Vec<bool>> {
+        Self::end_leases(store, branches, home, store_id, None, false)
+    }
+
+    fn end_leases(
+        store: &Store,
+        branches: &[&str],
+        home: &dyn LogHome,
+        store_id: Option<[u8; 16]>,
+        on_wait: Option<OnWait>,
+        watch: bool,
+    ) -> Result<Vec<bool>> {
+        struct Pending {
+            at: usize,
+            branch: String,
+            key: String,
+            version: storage::Version,
+            lease: crate::record::Lease,
+            alive: Option<Alive>,
+        }
+        let mut out = vec![false; branches.len()];
+        let mut locks = Vec::new();
+        let mut pending = Vec::new();
+        for (at, branch) in branches.iter().enumerate() {
+            let key = key_of(branch)?;
+            let (lease, version) = match store.get_branch(&key)? {
+                Some((Some(b), version)) => match b.lease {
+                    Some(lease) => (lease, version),
+                    None => {
+                        out[at] = true;
+                        continue;
+                    }
+                },
+                // Not there, or deleted: nothing to end.
+                _ => {
+                    out[at] = true;
+                    continue;
+                }
+            };
+            match home.lock(&key) {
+                Ok((token, file)) => {
+                    locks.push(token);
+                    let alive = alive_of(home, file, store_id, branch);
+                    pending.push(Pending { at, branch: (*branch).to_string(), key, version, lease, alive });
+                }
+                // A live process of this kernel holds it.
+                Err(Error::BranchBusy) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let items: Vec<Item> = pending
+            .iter()
+            .map(|p| Item { key: &p.key, version: &p.version, lease: &p.lease, alive: p.alive.as_ref() })
+            .collect();
+        let progress = |n: usize, waited: Duration, most: Duration| {
+            if let Some(f) = &on_wait {
+                f(WaitInfo { branch: pending[n].branch.clone(), holder: pending[n].lease.id, waited, most });
+            }
+        };
+        let ended = end_dead(store, &items, &progress, watch)?;
+        for (p, done) in pending.iter().zip(ended) {
+            out[p.at] = done;
+        }
+        drop(locks);
+        Ok(out)
     }
 
     /// Where the records are that must not go onto the branch, when another
@@ -137,7 +419,7 @@ impl BranchLog {
     /// Gives the records that no commit has, in order.
     pub fn replay(&self, f: &mut dyn FnMut(Lsn, &[u8]) -> Result<()>) -> Result<()> {
         let mut failed = None;
-        self.journal.read(self.covered, &mut |l, rec| {
+        self.journal.read(Lsn(self.covered.load(Ordering::SeqCst)), &mut |l, rec| {
             if let Some((&RECORD, rec)) = rec.split_first()
                 && let Err(e) = f(l, rec)
             {
@@ -163,16 +445,43 @@ impl BranchLog {
     /// say, and they are not replayed any more. A branch with a journal is
     /// committed only with this.
     pub fn commit(
-        &mut self,
+        &self,
         w: &Writer,
         root: ObjectId,
         kind: u8,
         note: &[u8],
         last: Option<Lsn>,
     ) -> Result<Commit> {
-        let upto = last.map_or(self.covered, |l| Lsn(l.0 + 1));
-        let c = w.commit_at(root, kind, note, Some((self.id, upto.0)))?;
-        self.covered = upto;
+        self.commit_with(w, root, kind, note, last, None)
+    }
+
+    /// [`BranchLog::commit`] with a snapshot metadata object (the end of a
+    /// seed, D-16): see [`Writer::commit_with_snapshot`].
+    pub fn commit_with_snapshot(
+        &self,
+        w: &Writer,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        last: Option<Lsn>,
+        refs: &dyn crate::Refs,
+    ) -> Result<Commit> {
+        self.commit_with(w, root, kind, note, last, Some(refs))
+    }
+
+    fn commit_with(
+        &self,
+        w: &Writer,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        last: Option<Lsn>,
+        refs: Option<&dyn crate::Refs>,
+    ) -> Result<Commit> {
+        let before = self.covered.load(Ordering::SeqCst);
+        let upto = last.map_or(Lsn(before), |l| Lsn(l.0 + 1));
+        let c = w.commit_with(root, kind, note, Some((self.id, upto.0)), refs)?;
+        self.covered.store(upto.0, Ordering::SeqCst);
         // The commit is there, so an error here loses nothing: the records
         // stay a little longer.
         if self.keep_note().is_ok() {
@@ -197,13 +506,20 @@ fn note(id: u128, writers: &[u128]) -> Vec<u8> {
     rec
 }
 
+/// The proof of a writer that holds the lock of `home` on the file with the id
+/// `file`. The one place where it is made, for the open and for the end of a
+/// dead lease.
+fn alive_of(home: &dyn LogHome, file: Option<(u64, u64)>, store_id: Option<[u8; 16]>, branch: &str) -> Option<Alive> {
+    Alive::of(&home.ids(), file, store_id, branch)
+}
+
 /// Gives the journal another name.
-fn put_aside(local: &Path, key: &str, dir: &Path) -> Result<PathBuf> {
+fn put_aside(local: &Path, key: &str, dir: &Path, sync: FileSync) -> Result<PathBuf> {
     for n in 1u32.. {
         let to = local.join(format!("{key}.aside-{n}"));
         if !to.exists() {
             fs::rename(dir, &to)?;
-            File::open(local)?.sync_all()?;
+            sync.all(&File::open(local)?)?;
             return Ok(to);
         }
     }
@@ -212,8 +528,16 @@ fn put_aside(local: &Path, key: &str, dir: &Path) -> Result<PathBuf> {
 
 /// Reads the records of a journal that was set aside.
 pub fn read_aside(dir: &Path, f: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    read_records(dir, 0, f)
+}
+
+/// Reads the records of the caller in the journal directory `dir` from the
+/// position `from` on, with the journal not open (a journal that was set aside,
+/// or the journal of a branch that this process does not write, to see what a
+/// mount would replay). Io when a process has the journal.
+pub fn read_records(dir: &Path, from: u64, f: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
     let mut failed = None;
-    FileJournal::open(dir)?.read(Lsn(0), &mut |_, rec| {
+    FileJournal::open(dir)?.read(Lsn(from), &mut |_, rec| {
         if let Some((&RECORD, rec)) = rec.split_first()
             && let Err(e) = f(rec)
         {

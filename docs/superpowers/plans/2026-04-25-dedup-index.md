@@ -190,7 +190,7 @@ git push origin develop
 name = "slicefs-dedup"
 version = "0.1.0"
 edition = "2024"
-authors = ["Alexander Fedin <af@o2.services>", "Sergey Shandar"]
+authors = ["Alexander Fedin", "Sergey Shandar"]
 license = "AGPL-3.0-or-later"
 description = "Persistent, redb-backed DedupIndex for SliceFS: bloom-fronted lookups, group-commit batcher, CAS-as-truth recovery"
 

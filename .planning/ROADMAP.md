@@ -8,7 +8,8 @@
 - ✅ **v2.2 Concurrency & Store Evolution** - Phases 18-24 (shipped 2026-11-26, release `v2.3.0`)
 - ✅ **v2.3 Prolly Metadata & Robustness** - Phases 25-30 (archived 2026-11-29; release `v2.4.0` not tagged yet)
 - ✅ **v2.4 Commits and refs** - Phases 31-36 (archived 2026-12-02; not tagged yet)
-- 🚧 **v2.5 Storage backends** - Phases 37-43 (in progress)
+- ✅ **v2.5 Storage backends** - Phases 37-43 (archived 2026-12-09; not tagged yet)
+- 🚧 **v2.6 Correctness, test quality and release publishing** - Phases 44-51 (in progress)
 
 ## Phases
 
@@ -212,162 +213,283 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
 
 </details>
 
-### 🚧 v2.5 Storage backends (Phases 37-43)
+<details>
+<summary>✅ v2.5 Storage backends (Phases 37-43) - ARCHIVED 2026-12-09</summary>
 
-**Milestone goal:** Choose, by a measured comparison of 3 prototypes, one set of traits and data types that lets SliceFS run on more than one kind of storage. Then move SliceFS onto it with the local FS backend, and add a reference S3 backend (`aws-sdk-s3`, an optional crate) that is tested against an S3 emulator. The backends are local FS, S3 and an in-memory fault mock. The NVMe 2.0 backend code is postponed, but NVMe 2.0 shapes the designs and is scored: with computational storage SliceFS can run its own store logic on the device, so the stock KV command limits are information, not constraints.
+- [x] Phase 37: Baseline and pre-registration (8/10 plans) — closed 2026-12-09 by the v2.5 audit: done in part (BASE-02 done; BASE-03 done in part, the rest superseded by ADR 0001; BASE-01 dropped)
+- [x] Phase 38: Lab, mocks and conformance suite (5/5 plans) — closed 2026-12-09 by the v2.5 audit: done (LAB-06 on CI run 47226519602, accepted by the owner)
+- [x] Phase 39: Three prototypes (outside GSD plans; records in `39-*.md`) — closed 2026-12-09 by the v2.5 audit: superseded by ADR 0001
+- [x] Phase 40: Bench, score and ADR (no folder) — closed 2026-12-09 by the v2.5 audit: ADR 0001 is the output (DEC-01 superseded; DEC-02 moved to the NVMe backend milestone; DEC-03 accepted with deviations)
+- [x] Phase 41: Mount SliceFS on the new store (35/35 plans; 41-05 superseded) — completed 2026-12-07
+- [x] Phase 42: Reference S3 backend (2/2 plans) — completed 2026-12-07
+- [x] Phase 42.1: Composition root: DI/IoC wiring in main (INSERTED) (10/10 plans) — completed 2026-12-08
+- [x] Phase 43: Cleanup, docs and close-out (9/9 plans) — completed 2026-12-09
 
-**Order of work** (research build order, `research/SUMMARY.md`): baseline and the frozen scoring rule first, because nothing measured earlier can be trusted. Then the lab, the mocks and the conformance suite, before any prototype. Then the three prototypes. Then the bench, the scores and the ADR. Only after the ADR does product code change: the chunk store, the log side and the mount move together in Phase 41 (owner decision, 2026-12-04: Phase 42 "Log, head, FORMAT and mount lock" was folded into Phase 41). The S3 backend comes after the engine exists in the product. Cleanup and docs come last.
+Not tagged (owner decides). Closeout: override_closeout (Phases 37 to 40 have no VERIFICATION.md by owner decision). Audit: 33/40 requirements met, the other 7 closed by dated owner decisions; 13/13 integration links, 7/7 flows. Full details: `.planning/milestones/v2.5-ROADMAP.md`. Audit: `.planning/milestones/v2.5-MILESTONE-AUDIT.md`.
+
+</details>
+
+### 🚧 v2.6 Correctness, test quality and release publishing (Phases 44-51)
+
+**Milestone goal:** Fix every open correctness issue and every test-quality issue. Move the GC policy into the composition root. Add the remote object-store layout (#281). Publish a real release from `main` at the end.
+
+**Order of work** (owner, 2026-12-09): correctness first. CORR-01 (#325, a data-loss race) is the first item of the milestone. Then virtual time and test quality. Then the GC policy, the index memory and the sharding note. Then the remote object-store layout. Then release publishing. The docs fix comes before the release. REL-07, the real tagged release from `main`, is the last item of the last phase. No tag is made before it.
 
 **Boundaries between phases:**
-- Phase 37 records the baseline of the unmodified code and freezes the rule (criteria, weights, gates, workloads, run counts, noise rule, tie-break) before the first prototype measurement; the baseline may run first, and the noise rule is a procedure over its A/A floor. Its two inventories (`std::fs` call sites, `MemIo` fault switches) are the checklists of Phase 41.
-- Phase 38 builds the lab, the mocks and the conformance suite before any prototype, so the suite does not copy the accidents of the first prototype. The lab is an excluded workspace; its code does not count toward the coverage floor.
-- Phase 39 builds the three prototypes in parallel, one worktree each, with equal time boxes, the same suite, the same harness and the same three backends.
-- Phase 40 applies the frozen rule with no edits. The ADR is the owner gate: no product trait code exists before it. The winning traits are written again in the product, not copied from the lab.
-- Phase 41 moves SliceFS onto `storage-engine`: the chunk store first, one file kind per PR, then the `MemIo` port, then the log side (a log-side fault mock first, INT-04, because the log has no in-process fault injection today), head, FORMAT and the mount lock (now the branch writer lease). It has the most risk (the lease and epoch rule, the crash window of log and head). INT-06 and INT-07 hold here and in Phase 42.
-- Phase 42 needs the engine in the product (Phase 41). The conformance suite is born in the lab; S3-02 needs it against the product code. Most of its code (`crates/storage-s3`, `storage-engine`) was built before Phase 41, outside GSD plans.
-- Phase 43 is last: dead-code deletion, the `std::fs` grep and the docs need every move done, and the docs describe the S3 backend. QUAL-01 and QUAL-03 hold at each merge; they are mapped here and checked on every PR of Phases 37-43.
+- Phase 44 fixes the engine and the worker pool. CORR-01 is the first plan, and it merges before any other plan of the phase starts. CORR-02 is an owner decision (option 1 of #356: `ro_compat` then allows lease writes; this is a one-way format step). The plan step does not reopen it.
+- Phase 45 puts each wait and each time read behind the `Clock`. It comes after Phase 44, so the lease and collector fixes are in before their time code moves.
+- Phase 46 needs the manual clock of Phase 45. It builds the in-process crash suite and makes the timing tests stable. When the suite runs in CI, its gate rule (VT-05) is in force.
+- Phase 47 changes the GC wiring. It comes after the in-process suite, which is its gate. ARCH-02 and ARCH-03 sit here because they need no other phase and both concern the index and the GC.
+- Phases 48 and 49 split the remote object-store layout (#281) at the decision gate OBJ-08. Phase 48 builds the layout (packs, snapshot metadata object, location table). Phase 49 uses it (seed, fixed-commit mount, names, tar view).
+- Phase 50 builds the release pipeline in `release.yml` and fixes the stale docs lines. No tag and no release object are needed: a dry run keeps each result as workflow artifacts (owner rule: no draft before Phase 51).
+- Phase 51 adds the distribution channels and ends with the real release.
 
-**Owner decisions** (fixed at definition, see REQUIREMENTS.md): D1/D2 the write log stays a local journal on each host (on S3, fsync is durable on the host disk; if the host disk is lost, the store rolls back to the last commit); D4 the S3 backend is a reference implementation on `aws-sdk-s3` in an optional crate, not in the default daemon build; D7 draft weights (bench numbers 35%, crash semantics 20%, NVMe 2.0 fit 20%, backend fit 15%, code impact 10%) and hard gates, frozen in Phase 37; D12 the lab lives in `labs/storage-lab/`. Left for Phase 37 (BASE-03): D3, D5, D6, D8-D11.
+**Gates:** (owner decision 2026-12-10) a PR merges when `gh pr checks <N>` exits 0 and its head contains the current `develop`. Long tests such as `crash.yml` are optional before a merge: a PR may start one, but it does not gate the merge. The nightly `crash.yml` run on `develop` (both modes, 50 rounds) is the safety net, and a green `crash.yml` run is needed before each release. When the in-process crash suite of Phase 46 is in `ci.yml`, it is part of `gh pr checks` on each PR, so a lease, GC, journal, commit, shutdown, store-wiring or mount PR runs it with no extra step (VT-05).
 
-**Research flags** (run `/gsd-plan-phase <N> --research-phase`): Phase 38 (the lab uses `aws-sdk-s3`, the same client as the D4 reference backend, so the comparison and the product share one client; conditional-write behavior of the emulators under a threaded race; the C compiler for `aws-lc-rs` in the Docker image; what a faithful device mock needs), Phase 39 (the epoch rule of B, the GC protocol and the `Maintenance` surface of C, part size against the 10,000-part cap), Phase 41 (the crash window of log and head, the CAS cost of a large registry checkpoint (D3)), Phase 42 (conditional writes in the `aws-sdk-s3` version and in both emulators, the sweep of abandoned multipart uploads, the grace bound of retire-then-purge, a default build with no tokio or TLS). Skip for Phases 37, 40 and 43: standard patterns.
+**Owner decisions** (REQUIREMENTS.md and PROJECT.md, 2026-12-09): the order above; research only where an issue needs it, in the plan step of its phase; CORR-02 is option 1 of #356; the milestone ends with a real tagged release from `main` through `release.yml`; the release version is set by the owner at that time (the number is not fixed here).
 
-- [ ] **Phase 37: Baseline and pre-registration** - baseline of the unmodified code with an A/A noise floor, the `std::fs` and `MemIo` inventories, the frozen scoring rule and the open owner decisions
-- [ ] **Phase 38: Lab, mocks and conformance suite** - `labs/storage-lab/`, the fault world, the NVMe 2.0 device mock, 14+ conformance properties, the S3 emulator lane with its create race, the bench driver
-- [ ] **Phase 39: Three prototypes** - A (file-ish), B (blobs, refs with CAS, log), C (batch object engine), each on local FS, the S3 emulator and the fault world, with equal time boxes
-- [ ] **Phase 40: Bench, score and ADR** - 3 designs x 3 backends scored with the frozen rule, NVMe facts re-checked, one ADR, a review of each prototype, the losers archived as tags
-- [ ] **Phase 41: Mount SliceFS on the new store** - chunk store, head, segments, FORMAT and mount lock on `storage-engine`, local disk and S3 emulators, one branch per machine, other machines read-only
-- [ ] **Phase 42: Reference S3 backend** - an optional `aws-sdk-s3` crate that passes the conformance suite against the emulator, with streamed parts and retire-then-purge GC
-- [ ] **Phase 43: Cleanup, docs and close-out** - dead traits and `cas-local` deleted, no `std::fs` storage call outside the local backend, no bench loss, `docs/design/storage-backends.md` and the matching design docs
+**Research flags** (run `/gsd-plan-phase <N> --research-phase`): Phase 44 (the 5 race points of #325; the lease write of a read-only mount on an `ro_compat` store), Phase 47 (ARCH-02 changes the index design, and its two margins, the RAM margin and the lookup margin, are values that the owner sets), Phase 48 (OBJ-08, the pack retention rule, is an open question of #281; `If-None-Match: *` on the S3 emulators), Phase 49 (OBJ-05 takes no store lock, and CORR-02 gives a read-only mount a hold lease: the plan must show how the two fit; the canonical tar writer), Phase 50 (how the vendored `fuser` links in a static musl build; the macOS universal build; the dry-run mode of `release.yml`), Phase 51 (the tap repository). Skip for Phases 45 and 46: the issues give the method; the plan step may still decide to research.
 
-### Phase 37: Baseline and pre-registration
+- [x] **Phase 44: Engine correctness** - the fork and adopt data-loss race (#325), the lease of a read-only `ro_compat` mount (#356), the worker pool bounds (#174), the check and close of #313
+- [x] **Phase 45: Virtual time in tests** - one injected `Clock` for each wait and time read in `slicefs` and `storage-engine`, a manual test clock, paused time in the `storage-s3` tests, the #390 tests on that clock
+- [x] **Phase 46: In-process crash suite and stable timing tests** - two `App` hosts on one store with a shared virtual clock and seeded rounds, the gate rule of #388, the 6 timing tests of #332 made stable
+- [x] **Phase 47: GC policy, index memory and sharding note** - a `Collector` service of `App` (#389), an index whose RAM does not grow with the object count (#227), a written decision on sharding (#230)
+- [x] **Phase 48: Remote store layout: packs and snapshot metadata** - the pack retention rule, small-file packs of about 8 MiB, one metadata object with a location table for each seed, tag and explicit snapshot, no repeat pack of a known small file (#281)
+- [x] **Phase 49: Remote store use: seed, fixed-commit mount, names and tar view** - `seed` as a new root in an existing store, a read-only mount of one commit with one GET, a name at create or at commit, a tar view with the same bytes each time (#281)
+- [ ] **Phase 50: Release pipeline, gates and docs fix** - release binaries and archives, version, audit and smoke gates, safety reports, SBOM and provenance, draft-then-publish flow, the stale docs lines of #398
+- [ ] **Phase 51: Distribution and the real release** - Homebrew tap, `.deb` and `.rpm` packages, Docker image, and the real tagged release from `main` (macOS signing #191 deferred to 2027-11-18)
 
-**Goal**: The owner has a measured baseline of the unmodified code, a map of every storage call that bypasses `PackIo`, and a frozen scoring rule, so the comparison and the later "no bench loss" check cannot be tuned after the data exists
-**Depends on**: Phase 36 (v2.4 archived)
-**Requirements**: BASE-01, BASE-02, BASE-03
+### Phase 44: Engine correctness
+
+**Goal**: The engine has no known data-loss race. A read-only mount is safe from a collector on another machine. The worker pool does not abort a daemon that still makes progress.
+**Depends on**: Phase 43 (v2.5 archived)
+**Requirements**: CORR-01, CORR-02, CORR-03, CORR-04, CORR-05, CORR-06
 **Success Criteria** (what must be TRUE):
-  1. A committed baseline document gives numbers for `chunk-bench`, `index-bench`, the Boost mount run, `crash_load`, test wall times and workspace coverage, each with a cold and a warm cache, with an A/A noise floor (the same code run against itself) and the host state (idle host, sync mode, disk)
-  2. A committed inventory lists every storage call site outside `PackIo` (each `std::fs` use, by file) and every `MemIo` fault switch with the tests that use it; a reader can find the tests of any one switch from it
-  3. A pre-registration document is committed and dated before the first prototype measurement (the git history shows the order). It holds the criteria, the weights, the hard gates, the workloads, the run counts, the noise rule, the "no bench loss" tolerance rule, the tie-break, and a decision for each of D3, D5, D6 and D8-D11
-  4. After the freeze, a change to the pre-registration is a dated amendment that names its reason; no earlier text is rewritten
+  1. A test stops the collector at each of the 5 race points of #325 during a fork or an adopt (`open_branch_from`, `publish_from`). The new branch or tag reads back all of its data. No read returns `Corrupt`.
+  2. A read-only mount of an `ro_compat` store writes a hold lease and nothing else. A collector on a second host does not delete a pack that the mount needs. The mount shows no read error.
+  3. A daemon on a slow disk that still makes progress does not abort. The bounds of `wait_step`, the busy-store retries, `flush_wal` and the commit gate read lock add up to less than the 200 s submit and drain limits.
+  4. With `--workers 1`, a mount answers other requests while one write waits on a busy store.
+  5. A crashed machine remounts its own branch with no 15-minute wait, shown by a test on `develop`. #313 and #174 are closed with their evidence, and the Linux job of `ci.yml` has a job-level `timeout-minutes`.
 
-**Plans**: 7/10 plans executed
+**Plans**: 5 plans
 
 Plans:
 **Wave 1**
-- [x] 37-01-PLAN.md — the tolerance rule as code (tolerance.py, self-test) and the phase check script with negative fixtures; C0 record
-- [x] 37-02-PLAN.md — scripts/storage-inventory.sh and the committed generated listing (std::fs sites, MemIo switches, D8 cross-check)
+- [ ] 44-01-PLAN.md — #325 fork/adopt collector race: red race tests at 5 points, live-names digest re-read after the second lease read (wave 1)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [x] 37-03-PLAN.md — the serial, resumable baseline driver with host-state probe, getrusage wrapper, cache drop and sync counter; tracer runs
-- [x] 37-04-PLAN.md — INVENTORY.md, the reviewed inventory with every switch resolved to its tests
+- [ ] 44-02-PLAN.md — #356 ro_compat read-only mount, scrub and stats take a hold lease (wave 2)
+- [ ] 44-03-PLAN.md — #174 one deadline per request, bounded gate read, flush/fsync pause outside the gate, no-progress pool watchdog, --workers limit (wave 2)
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [x] 37-05-PLAN.md — the Linux Boost mount run in Docker (boost.sh, boost-docker.sh), timed pilot, baseline workload
+- [ ] 44-04-PLAN.md — #174 busy-store retry parked off the request thread, destroy drain, IN-01/02/04 (wave 3)
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [x] 37-06-PLAN.md — pilot of all 11 cells, queue estimate, assumption checks, owner quiet-window checkpoint
-- [x] 37-07-PLAN.md — PREREG.md draft with score formulas, gates, workloads, run counts, noise and tolerance rules
+- [ ] 44-05-PLAN.md — CI Linux job limit from the measured rule; close #313, #174, #325, #356 with evidence; map the #170 items (wave 4)
 
-**Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 37-08-PLAN.md — the full baseline runs (10 warm, 5 cold per cell) and the census
-- [ ] 37-09-PLAN.md — owner review of PREREG.md, freeze commit and PREREG.freeze record
+### Phase 45: Virtual time in tests
 
-**Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 37-10-PLAN.md — BASELINE.md with the generated A/A floor, host state and sync mode; full phase check
-
-### Phase 38: Lab, mocks and conformance suite
-
-**Goal**: A separate lab has everything needed to judge a prototype fairly before one exists: a fault world, the NVMe 2.0 device mock, a conformance suite, a real S3 emulator lane and a bench driver
-**Depends on**: Phase 37
-**Requirements**: LAB-01, LAB-02, LAB-03, LAB-04, LAB-05, LAB-06
+**Goal**: Tests that depend on time run on a virtual clock. They are fast, and they do not depend on the speed of the machine.
+**Depends on**: Phase 44
+**Requirements**: VT-01, VT-02, VT-03
 **Success Criteria** (what must be TRUE):
-  1. `labs/storage-lab/` builds with its own target directory; none of its dependencies is in the product `Cargo.lock`, and the product coverage run does not count its code
-  2. One fault world holds blob, ref, log and local state with one `crash()`. A test shows the two crash models differ (data not yet synced is gone under the dirty/durable window and kept under ack = durable), and each S3 fault (412, 409/404, a lost response after a successful PUT, an abandoned multipart upload, a list page boundary) can be switched on from a test. A device mock accepts the offload operations (hash verify, decompress, GC scan/filter, batch exists, compaction copy, chunking), its refuse, fail and wrong-result knobs change the outcome, and its host-versus-device byte counters show what moved; a second mock enforces the stock KV command limits as one possible lower layer
-  3. A conformance suite of at least 14 properties (root after objects, torn writes, head CAS race, epoch and replay, GC pin protocol, bounded memory with a 1 GiB streamed write and a 256 MiB read, batch equivalence, removed-object reads, offload equivalence and refusal, fencing) is merged before any prototype code exists. Each property has a name, a written rule and a test, and a stub candidate (a plain pass-through to the fault world) runs the whole suite, so the suite itself is exercised before any prototype is judged by it
-  4. VersityGW (main) and RustFS (second) run in Docker, and a threaded create-if-absent race test shows exactly one winner on each; the race result gates the choice of emulator
-  5. A bench driver defines the same workloads (seed of a tree, random reads, GC, commit) once and reports counts first (syncs, requests by kind, bytes, GC copy bytes, peak RAM), then wall time; its S3 runs use a fixed injected latency. A run against the stub candidate shows the report
+  1. `slicefs` and `storage-engine` read time and wait only through the injected `Clock`. No `std::thread::sleep` and no `Instant::now` stay in their `src`, except a short listed set, each with a reason.
+  2. A manual test clock wakes each sleeper when a test advances it.
+  3. The `storage-s3` tests use `tokio::time::pause()` and `advance()`. No real sleep stays in them.
+  4. The tests of the #390 table run on the manual clock in process through `App`. A test stays on real time only when real processes, signals or a FUSE mount are its point, and then it waits for an event, not for a fixed time.
 
-**Plans:** 5 plans
+**Plans**: 11 plans
 
 Plans:
 **Wave 1**
-- [ ] 38-01-PLAN.md — tracer: the workspace, the whole facade, a first fault world, the stub candidate and the property root_after_objects; isolation check (LAB-01)
+- [ ] 45-01-PLAN.md — clock core: `Clock::slice`/`track`, public `ManualClock` (settle, `drive`, `advance_until`, real-time caps), `StopSignal` on a clock, `App::clock()` public, `ChunkStore::clock()` (wave 1)
+- [ ] 45-02-PLAN.md — `storage-s3`: spike (stop rule), async backoff on paused tokio time, stub tests on paused time, tokio `Clock` adapter (wave 1)
 
-**Wave 2** *(after 38-01 Task 2; no shared files)*
-- [ ] 38-02-PLAN.md — crates `world` and `devices`: the whole fault world, the NVMe 2.0 device mock, the stock KV mock (LAB-02, LAB-03)
-- [ ] 38-04-PLAN.md — crate `bench`: workloads W1 to W5, counts first, injected latency, CSV for tolerance.py (LAB-05)
+**Wave 2** *(blocked on Wave 1 completion; every 45 PR merges after #411)*
+- [ ] 45-03-PLAN.md — lease renew, collector and follower threads on the store clock; `a_live_mount_keeps_its_lease` on the manual clock (wave 2)
+- [ ] 45-04-PLAN.md — after #411 merges: request `Deadline` with its clock, busy retry and retry park, pool watchdog, commit timer and FUSE-T watcher on the mount clock (wave 2)
+- [ ] 45-11-PLAN.md — engine upload slot wait and `keep_alive` on the store clock; `seal.rs` off fixed real waits (wave 2)
 
-**Wave 3**
-- [ ] 38-03-PLAN.md — crates `conformance` and `stub`: 19 properties, each with a broken stub that fails it (LAB-04); Task 1 can start in wave 2
-- [ ] 38-05-PLAN.md — crate `s3-world`, CI lanes, the list of long tests and the LAB-06 record (the crate `s3-lane` is built outside the plans)
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 45-05-PLAN.md — flusher clock and wait, throttle, step wait (`SyncWait::wait_on`), time lines on the clock of the file system (wave 3)
+- [ ] 45-06-PLAN.md — lease, collector, follower and ctl spool tests on one manual clock per test (wave 3)
+- [ ] 45-09-PLAN.md — remaining `storage-engine` and `slicefs-cli` test waits: manual clock, event poll, or a fixed wait that names an issue or a listed exception (wave 3)
 
-Written but NOT RUN in these plans: the race on the two S3 servers (criterion 4 stays open), the 1 GiB memory tests (part of criterion 3), the full-size bench runs.
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 45-07-PLAN.md — store-busy, lock-free I/O, pool and ctime tests off real waits (wave 4)
+- [ ] 45-08-PLAN.md — in-src tests and flusher tests on the manual clock; the flusher clock test hook removed (wave 4)
 
-### Phase 39: Three prototypes
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 45-10-PLAN.md — `scripts/time-inventory.sh` gate in `ci.yml` (event poll vs fixed wait in tests); phase-close crash.yml run on `develop`; clock section of the composition-root ADR; #390 evidence (wave 5)
 
-**Goal**: Three different designs of the storage abstraction exist, each judged on the same suite, the same harness and the same three backends, with equal effort
-**Depends on**: Phase 38
-**Requirements**: PROTO-01, PROTO-02, PROTO-03, PROTO-04, PROTO-05
+### Phase 46: In-process crash suite and stable timing tests
+
+**Goal**: A crash of one host and the takeover by another host is tested in process, in seconds, with many seeds on each PR. No timing test fails because a runner is busy.
+**Depends on**: Phase 45
+**Requirements**: VT-04, VT-05, VT-06
 **Success Criteria** (what must be TRUE):
-  1. Prototype A (file-ish, `PackIo` widened), prototype B (immutable blobs, a ref store with compare-and-swap, a log store) and prototype C (a batch object engine that owns placement, index and GC, over B or `PackIo`) each pass the whole conformance suite on local FS, the S3 emulator and the fault world: 9 green runs
-  2. Each prototype covers chunk and pack data, the root log / write log role (as a local journal) and temp and control files, with the local-only split stated in writing for the files that stay local
-  3. For each prototype, a table points to a test or to code for each of the contract rules R1-R10 (batch calls, no host-only assumptions, fencing epoch, durability barrier, append returns offset, live set in sorted batches, binary keys, host fallback, limits from `info()`)
-  4. The three prototypes had equal time boxes; their lines of code and days spent are recorded in one table
+  1. A test runs two `App` hosts on one store with one shared virtual clock. A fault hook stops host A at a random point. Host B takes over, recovers and runs GC. The data matches the `crash_load` model.
+  2. Each round has a seed, and the same seed replays the same run. A round takes seconds. CI runs many seeds on each PR.
+  3. The gate rule of #388 is written down and in force. The in-process suite runs in `ci.yml` on every PR, so a PR for lease, GC, journal, commit, shutdown, store-wiring or mount code runs it. `crash.yml` (both modes, 50 rounds) is optional before a merge (owner decision 2026-12-10), and a green run on `develop` is needed before each release.
+  4. No test checks one wall-clock sample against a tight limit. The 6 tests of #332 use the virtual clock, counts or ratios over many runs, or a margin that a loaded runner meets (the strict form is `#[ignore]`d). 10 CI runs in a row on `develop` show none of them red.
 
-**Plans**: TBD
+**Plans**: 14 plans
 
-### Phase 40: Bench, score and ADR
+Plans:
+**Wave 1** *(each VT-06 plan starts after its Phase 45 owner plan is merged: a precondition check, not a Phase 46 dependency)*
+- [ ] 46-01-PLAN.md — #388 tracer: test-side fault backend, host A halted after an op, host B takes over, recovers, runs GC; oracle of the `crash_load` model (wave 1, after 45-05)
+- [ ] 46-05-PLAN.md — #332 gc_clock_tests and the rehash kill test on the manual clock; `Bucket::wait_for` of the `crash_load` load (wave 1)
+- [ ] 46-06-PLAN.md — dead_leases, seal, front_faults and the store-lock test: virtual time or an event in place of a wall-clock bound (wave 1)
+- [ ] 46-07-PLAN.md — #332/#426 lease kill, restart, gc-after-kill and busy tests: real children, pass on lease lines and a still clock (wave 1, after 45-06)
+- [ ] 46-08-PLAN.md — #332 flusher throttle and shutdown tests, commit timer test on the manual clock (wave 1, after 45-08)
+- [ ] 46-09-PLAN.md — in-src stop signal, mount stop, watcher, unmount wait and server-lock tests (wave 1, after 45-08)
+- [ ] 46-10-PLAN.md — gc and `root keep` after a killed child on a manual-clock App (wave 1, after 45-09)
+- [ ] 46-11-PLAN.md — storage-engine takeover and collector-stop tests (wave 1, after 45-09)
+- [ ] 46-12-PLAN.md — pool submit and drain, store-busy limit tests on the manual clock (wave 1, after 45-07)
 
-**Goal**: The owner can read one written decision that picks the design to build, backed by numbers computed with the frozen rule and by a re-check of the NVMe 2.0 facts
-**Depends on**: Phase 39
-**Requirements**: DEC-01, DEC-02, DEC-03
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 46-14-PLAN.md — #388 halts inside renew, commit and pack-write calls; 20 rounds leave no thread or file; visits per label for the seeds (wave 2)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 46-02-PLAN.md — #388 seeds: the six stop classes, all ten load ops, replay by `SLICEFS_CRASH_SEED`, parallel rounds (wave 3)
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 46-03-PLAN.md — #388 control round (a live host A keeps the branch busy) and the mutation-red evidence (wave 4)
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 46-04-PLAN.md — #388 suite steps in `ci.yml` (linux, macos), the gate rule in `crash.yml` and `write-log.md` (wave 5, after 45-10)
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 46-13-PLAN.md — closing inventory of the VT-06 class, 10 green `ci.yml` runs on `develop`; close #332, #410, #426, #388 with evidence (wave 6)
+
+### Phase 47: GC policy, index memory and sharding note
+
+**Goal**: The GC policy is a service of `App`, and only the engine deletes. The chunk index RAM does not grow with the object count. Sharding has a written decision.
+**Depends on**: Phase 46
+**Requirements**: ARCH-01, ARCH-02, ARCH-03
 **Success Criteria** (what must be TRUE):
-  1. The bench numbers and the NVMe N1-N5 scores exist for 3 designs x 3 backends. They come from the frozen rule: the pre-registration shows no amendment that changes a weight, gate or formula, and a design that fails a hard gate (local bench tolerance, NVMe N2, NVMe N4) is out whatever its score
-  2. Each NVMe 2.0 spec fact that a score uses (KV, Computational Programs, Subsystem Local Memory) is listed with its place in the ratified text and a "confirmed" or "changed" mark, before the ADR is written; for a changed fact the ADR names its effect on N1-N5
-  3. The ADR names the chosen design and each rejected design with its reasons, lists the owner decisions, and lists the crash checks that were not done per backend
-  4. A reviewer other than the prototype author read each prototype against the criteria and the findings are in the ADR; the losing prototypes are archived as git tags
+  1. A `Collector` trait gets only the safe collect step of the engine. `AppBuilder::collector(...)` sets it. The default has today's behavior, and a `NoCollector` is also available. Contract tests cover each implementation.
+  2. The collector thread of the mount and `slicefs gc` both use the collector of `App`. Nothing calls `crate::collector` directly. A mount test with `NoCollector` shows that the mount runs and that no pack is deleted.
+  3. A memory test at two store sizes shows the same peak index RAM within a fixed margin. The lookups of `benchmarks/index-bench` are not slower than an agreed margin.
+  4. A note in `docs/research/` gives the measurements and a yes, no or later decision for each of the 3 sharding items of #230 (index shards, parallel GC walk, shards across nodes).
 
-**Plans**: TBD
+**Plans**: 8 plans
 
-### Phase 41: Mount SliceFS on the new store
+Plans:
+**Wave 1**
+- [ ] 47-01-PLAN.md — `Collector` trait, `CollectStep`, `EngineCollector`, `NoCollector`, `collect_with`; `CollectorService` and `AppBuilder::collector`; contract tests; no call-site change (wave 1)
+- [ ] 47-02-PLAN.md — `index-internals` feature, index accessors and the two margin constants, `benchmarks/index-bench`, baseline of today's index (wave 1)
 
-**Goal**: SliceFS keeps its data and metadata in `storage-engine` (design C), so a SliceFS folder mounts on the local disk or on S3. Each machine writes its own branch; other machines read that branch by tag or commit, read-only. All S3 work and tests use the S3 emulators (VersityGW, RustFS) through the AWS SDK; no AWS account is needed (owner decision, 2026-12-04)
-**Depends on**: Phase 40
-**Requirements**: INT-01, INT-02, INT-03, INT-04, INT-05, INT-06, INT-07
+**Wave 2** *(blocked on Wave 1 completion; 47-04 also waits for the Phase 46 in-process crash suite and its CI job on `develop`)*
+- [ ] 47-03-PLAN.md — index step A: fence tree in the scratch file of each run, byte-bounded page cache per index, `Tuning::index_cache` (wave 2)
+- [ ] 47-04-PLAN.md — GC wiring: `slicefs gc` and the mount collector thread use the collector of `App`; `MountServices` gets `CollectorService`; no direct round call in production (wave 2)
+
+**Wave 3** *(blocked on Wave 2 completion; 47-05 needs only 47-03, 47-06 only 47-04)*
+- [ ] 47-05-PLAN.md — index step B: filter parts in the scratch file; CI gate on reads per lookup (wave 3)
+- [ ] 47-06-PLAN.md — `NoCollector` tests of the mount and `slicefs gc` with positive controls; composition-root page; #389 evidence (wave 3)
+
+**Wave 4** *(blocked on 47-05)*
+- [ ] 47-07-PLAN.md — memory test at two sizes in CI, bench before and after, limits page; owner decision on the two margins (defaults stay until the owner answers) (wave 4)
+
+**Wave 5** *(blocked on 47-07)*
+- [ ] 47-08-PLAN.md — sharding note in `docs/research/` with a decision for each item of #230 (wave 5)
+
+### Phase 48: Remote store layout: packs and snapshot metadata
+
+**Goal**: A remote store keeps small files in few packs, and each seed, tag and explicit snapshot in one metadata object. A large tree of small files costs few objects, and a known small file is not stored again.
+**Depends on**: Phase 47
+**Requirements**: OBJ-08, OBJ-01, OBJ-02, OBJ-03
 **Success Criteria** (what must be TRUE):
-  1. `chunk-store` keeps pack, index, run, manifest and trust data in `storage-engine` with the local backend; `cargo test --workspace` gives the same results as before
-  2. Head, segments and FORMAT move to the engine; the write log stays a local journal (D1/D2); the mount lock becomes the branch writer lease, with no exists-then-write race
-  3. In Docker on the VersityGW emulator: machine 1 mounts its branch, copies the Boost tree and unmounts; machine 2 mounts and reads the same files from that branch, read-only. The same run passes on RustFS
-  4. Every `MemIo` fault switch of the Phase 37 inventory is kept, and each has a test that fails when the fault is removed; the crash tests and the Docker kill tests pass; no backend call runs under `Rank::Store` or a higher lock rank; no trait method reads or writes a whole file in RAM, and the bounded-memory test passes on the local backend and on the emulator
-  5. Each PR passed the full tests, clippy and the 95.00% coverage floor
+  1. The pack retention rule (the open question of #281) is decided and written in the design doc before the pack writer merges.
+  2. Files smaller than the minimum chunk size go into immutable packs of about 8 MiB, with one zstd frame per entry and the BLAKE3 of the pack as its key. A chunk of at least `large_object_min` (default 1 MiB) keeps one object (a one-entry pack); smaller chunks go into packs. Every object is written with `If-None-Match: *`. A test on the S3 emulators shows a small count of pack objects for many small files, and no overwrite of an existing key.
+  3. A seed, a tag and an explicit snapshot (`slicefs root commit --snapshot`) each have one metadata object with all tree nodes of the commit and a location table `blake3 -> (pack, offset, length)`. A timed branch commit writes only its changed nodes, into packs by object kind. The tree stays content-addressed, so a diff between two snapshots still works.
+  4. A small file that is in the location table of a recent snapshot is not packed again. A test with a removed table entry stores a duplicate and returns the right bytes.
 
-**Plans**: TBD
+**Plans**: 18 plans (48-01 to 48-18), complete 2026-12-12
 
-### Phase 42: Reference S3 backend
+### Phase 49: Remote store use: seed, fixed-commit mount, names and tar view
 
-**Goal**: SliceFS has a reference S3 backend on the AWS SDK for Rust that passes the same conformance suite as the local backend, loses no object in GC, and stays out of the default daemon build
-**Depends on**: Phase 41
-**Requirements**: S3-01, S3-02, S3-03, S3-04
+**Goal**: A user can add a tree to a remote store as a new root, mount one fixed commit read-only with one metadata read, give a name when a root is created or at commit, and get the same tar bytes each time.
+**Depends on**: Phase 48
+**Requirements**: OBJ-04, OBJ-05, OBJ-06, OBJ-07
 **Success Criteria** (what must be TRUE):
-  1. The backend implements the chosen traits on `aws-sdk-s3` in an optional crate behind a cargo feature; the dependency tree of the default daemon build has no tokio, TLS or S3 crate
-  2. The conformance suite passes against the S3 emulator in Docker, on `main` in CI and by hand
-  3. An upload larger than the memory bound is sent in parts with bounded memory (the Phase 41 bounded-memory test also passes on S3); create-if-absent and compare-and-swap use conditional writes and give exactly one winner in a race; an abandoned multipart upload that a kill left behind is gone after the next open
-  4. GC on S3 retires first and purges only after a grace bound; a test parks a writer between a dedup hit and the root publish, runs the GC, and finds no object lost
+  1. `seed` writes into an existing store as a new root and commits. The old roots stay readable. It chunks files in parallel.
+  2. A read-only mount of one fixed commit from a remote store reads its metadata with one GET (the request count on the emulator shows it), takes no store lock, and uses kernel caching with no expiry.
+  3. A name can be given when a root is created, or only at commit.
+  4. A `.tar` view of a snapshot gives the same bytes on each read. An imported tar keeps its original headers, padding and end blocks. A tree from a directory uses a canonical tar writer, so two seeds of the same directory give the same tar.
 
-**Plans**: TBD
+**Plans**: 20 plans in 8 waves (49-01 to 49-20); #515 for all commits (D-10) in 49-06, 49-10, 49-13
 
-### Phase 43: Cleanup, docs and close-out
+### Phase 50: Release pipeline, gates and docs fix
 
-**Goal**: The old seam is gone, the local numbers show no loss against the baseline, and the docs describe the traits, the backends and the NVMe 2.0 path as built
-**Depends on**: Phase 41, Phase 42
-**Requirements**: QUAL-01, QUAL-02, QUAL-03, QUAL-04, QUAL-05
+**Goal**: A run of `release.yml` builds, checks and keeps a full set of release files as workflow artifacts in a dry run, with no tag and no release object (owner rule: no draft before Phase 51). The docs have no stale line.
+**Depends on**: Phase 44 for the pipeline (REL-01..05). Owner decision 2026-12-10: the pipeline runs in parallel with Phases 45–49. The release notes text and DOCF-01 (the stale doc lines) are done last, after Phase 49, because they describe the final store format and features.
+**Requirements**: REL-01, REL-02, REL-03, REL-04, REL-05, DOCF-01
 **Success Criteria** (what must be TRUE):
-  1. On every PR of Phases 37-43, `cargo test --workspace` passes, clippy is clean and workspace line coverage is at or above 95.00% (QUAL-01 and QUAL-03 are checked per PR, not only here); the CI of the closing PR is green on all three
-  2. The local bench (`chunk-bench`, `index-bench`, the Boost mount run, `crash_load`, test wall times), run with the Phase 37 method, shows no loss against the baseline beyond the pre-registered tolerance
-  3. The dead `BlockStore` and `DedupIndex` traits and the `cas-local` crate are deleted and the workspace builds without them; a grep finds no `std::fs` storage call outside the local backend, local scratch and tests
-  4. `docs/design/storage-backends.md` describes the traits, the backends and the NVMe 2.0 path; `store-format.md`, `write-log.md` and `chunk-store.md` match the code, each fact checked against it
+  1. A dry run of `release.yml` builds a macOS universal binary, static musl binaries and glibc binaries for x86_64 and aarch64, and states the minimum glibc. Each archive has the binary, README, shell completions and a man page. `SHA256SUMS` covers all files and verifies.
+  2. The run stops when the tag, `Cargo.toml` and `slicefs --version` differ, and when `cargo audit` finds a known advisory. A Linux mount smoke test of the release binary passes before upload.
+  3. The run makes `safety-reports-vX.Y.Z.tar.gz`, `SAFETY-REPORT.md`, a CycloneDX SBOM and build provenance attestations that a user can verify.
+  4. The workflow makes a draft release, uploads all files, and has a publish step that can run only after every upload. A dry run stops before the draft (no release object, owner rule). The draft has all files and the release notes (the changes, the store format, the runtime needs and the benchmark results). The publish step runs for the first time in Phase 51.
+  5. Every stale line of #398 is fixed, and `python3 -I scripts/docs-check.py pages` passes.
 
-**Plans**: TBD
+**Plans**: 6 plans (pipeline part, REL-01..05; DOCF-01 and the release-notes text are planned after Phase 49)
+
+Plans:
+**Wave 1**
+- [ ] 50-01-PLAN.md — fail-closed `release.yml`: `plan` mode job, version and tag checks, `cargo audit` gate with planted-lock test and lock bump, manifest, `check-workflow.py`, `dry-run.sh` with no-write snapshots, `ci.yml` job `release-scripts` (wave 1)
+
+**Wave 2** *(blocked on Wave 1 completion; 50-02 and 50-04 share no file)*
+- [ ] 50-02-PLAN.md — Linux legs: static musl and glibc for x86_64 and aarch64 with feature `s3`, man page and completions, archive layout, min glibc, Docker mount smoke of the shipped binary, musl allocator spike (wave 2)
+- [ ] 50-04-PLAN.md — safety logs as artifacts, `SAFETY-REPORT.md` and safety tarball (coverage HTML and lcov), CycloneDX SBOM of the shipped binary (wave 2)
+
+**Wave 3** *(blocked on 50-02)*
+- [ ] 50-03-PLAN.md — macOS universal binary: native thin builds, `lipo`, `otool` checks, test on arm64 and x86_64 runners, FSKit mount smoke reported only (wave 3)
+- [ ] 50-06-PLAN.md — musl allocator: mimalloc as the global allocator of musl builds only (`cfg(target_env = "musl")` in `alloc_tune.rs`), same-session spike against glibc before any push (each phase >= 0.80, VmHWM <= 1.5x; else stop with the numbers), `EXPECT_ALLOCATOR=mimalloc` in the musl smokes, gnu and macOS unchanged, crash gate (wave 3)
+
+**Wave 4** *(blocked on Waves 2 and 3)*
+- [ ] 50-05-PLAN.md — assemble with `SHA256SUMS`, release notes, provenance attestations (full runs), `draft`/`tag`/`publish` through `publish.sh` with stub-`gh` self-test, benchmark table, pipeline docs page, dispatch dry run with no release object and no tag (wave 4)
+
+### Phase 51: Distribution and the real release
+
+**Goal**: A user can install SliceFS from a Homebrew tap, `.deb` and `.rpm` packages or a Docker image. The milestone ends with a real release from `main`.
+**Depends on**: Phase 50. GitHub tag ruleset 29175082 ("No v* release tags until the v2.6 close", added 2026-12-10) blocks the creation, update and deletion of `v*` tags. Owner decisions 2026-12-13: the ruleset stays on, with a bypass for the GitHub Actions app only, so that only `release.yml` on `main` makes a `v*` tag; the release version is v2.6.0; the Homebrew formula is in the slicefs repository (no separate tap repository). macOS signing and notarization (#191) are deferred by the owner until 2027-11-18, so the macOS binary ships unsigned. Release steps: the merge of `develop` into `main`, and the `crash.yml` run on `develop` that VT-05 names. The first `storage-s3.yml` run on `main` (S3-02 of v2.5) comes with this merge; add its run id to `42-VERIFICATION.md`.
+**Requirements**: REL-06, REL-07
+**Success Criteria** (what must be TRUE):
+  1. The release notes give the `xattr -d com.apple.quarantine` command for the unsigned macOS binary.
+  2. `brew install` from the tap (the slicefs repository, tapped with its full URL) installs the release binary, and it runs.
+  3. The `.deb` and `.rpm` packages install in clean containers, and the Docker image prints the version with `slicefs --version`.
+  4. A real release is tagged and published from `main` through `release.yml`, with the version v2.6.0 (owner, 2026-12-13). It goes through the draft step, and all files of Phase 50 and Phase 51 are on it.
+  5. #178 is closed (with #179 to #195, except #191, which stays open until 2027-11-18), and Product-readiness #162 and #163 are closed as duplicates.
+
+**Plans**: 11 plans in 8 waves (51-01 to 51-11). The owner answered every plan question on 2026-12-13 (51-CONTEXT.md); 51-01 only records the answers. Owner checkpoints: 51-09 (develop -> main merge, ruleset PUT and probe), 51-10 (release confirmation, GHCR visibility), 51-11 (second develop -> main merge, ruleset read-back after the release); the orchestrator closes the issues in 51-11
+
+Plans:
+**Wave 1**
+- [ ] 51-01-PLAN.md — record the owner answers of 2026-12-13 as fixed lines (Q-2 a, Q-3 public, Q-4/Q-5 follow-up, Q-6 metadata, no email) and a read-only baseline of the ruleset and the write permissions (wave 1)
+- [ ] 51-05-PLAN.md — #462: the musl leg refreshes only the Ubuntu package lists (wave 1)
+
+**Wave 2** *(blocked on 51-01)*
+- [ ] 51-02-PLAN.md — Homebrew formula generator, sha256 check, local-tap install check on three runners, `brew-install.yml` (wave 2)
+- [ ] 51-03-PLAN.md — `.deb` and `.rpm` from the glibc archives with a pinned nfpm, clean-container tests (wave 2)
+- [ ] 51-04-PLAN.md — Docker image from the glibc archive, version and mount test, guarded push of the tested images (wave 2)
+
+**Wave 3** *(blocked on Waves 1 and 2)*
+- [ ] 51-06-PLAN.md — wiring up to the draft: `release-dist.yml` (packages, packages-test, image, brew), job `dist`, 13 release files, Install section of the notes; PR runs (wave 3)
+
+**Wave 4** *(blocked on 51-06)*
+- [ ] 51-07-PLAN.md — write side of the wiring: release-only `image-push`, checker rules (push job, R11 as the CI rule of the Q-2 answer, R12), full dispatch dry run of the branch (wave 4)
+
+**Wave 5** *(blocked on 51-07)*
+- [ ] 51-08-PLAN.md — docs: `docs/user/install.md`, README links, pipeline design page (wave 5)
+
+**Wave 6** *(blocked on 51-08)*
+- [ ] 51-09-PLAN.md — release readiness: version and crash gates, D-12 full dry run on `develop`, Phase 50 verification, owner merge into `main`, storage-s3 run on `main`, ruleset PUT with probe (wave 6)
+
+**Wave 7** *(blocked on 51-09)*
+- [ ] 51-10-PLAN.md — the real release v2.6.0 after the owner confirms in the session; release, tag, attestation and image proof (wave 7)
+
+**Wave 8** *(blocked on 51-10)*
+- [ ] 51-11-PLAN.md — formula on `main` (second owner merge), tap check by full URL, issue closing package (the orchestrator closes), planning records with the storage-s3 run id (wave 8)
 
 ## Progress
 
@@ -379,16 +501,18 @@ Written but NOT RUN in these plans: the race on the two S3 servers (criterion 4 
 | v2.2 Concurrency & Store Evolution | 18-24 | 69 | Complete | 2026-11-26 |
 | v2.3 Prolly Metadata & Robustness | 25-30 | 34 | Complete (archived, not tagged) | 2026-11-29 |
 | v2.4 Commits and refs | 31-36 | 47 | Complete (archived, not tagged) | 2026-12-02 |
-| v2.5 Storage backends | 37-43 | 0 | In progress | - |
+| v2.5 Storage backends | 37-43 | 69 | Complete (archived, not tagged) | 2026-12-09 |
+| v2.6 Correctness, test quality and release publishing | 44-51 | 0 | In progress | - |
 
-**Execution order:** Phases run in numeric order: 37 → 38 → 39 → 40 → 41 → 42 → 43. Phase 39 builds its three prototypes in parallel.
+**Execution order:** Phases run in numeric order: 44 → 45 → 46 → 47 → 48 → 49 → 50 → 51. CORR-01 is the first plan of Phase 44. REL-07, the real tagged release, is the last item of Phase 51.
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 37. Baseline and pre-registration | 7/10 | In Progress | - |
-| 38. Lab, mocks and conformance suite | 0/TBD | Not started | - |
-| 39. Three prototypes | 0/TBD | Not started | - |
-| 40. Bench, score and ADR | 0/TBD | Not started | - |
-| 41. Mount SliceFS on the new store | 0/TBD | Not started | - |
-| 42. Reference S3 backend | 0/TBD | Not started | - |
-| 43. Cleanup, docs and close-out | 0/TBD | Not started | - |
+| 44. Engine correctness | 5/5 | Complete | - |
+| 45. Virtual time in tests | 11/11 | Complete | - |
+| 46. In-process crash suite and stable timing tests | 14/14 | Complete | 2026-12-14 |
+| 47. GC policy, index memory and sharding note | 8/8 | Complete | - |
+| 48. Remote store layout: packs and snapshot metadata | 18/18 | Complete | - |
+| 49. Remote store use: seed, fixed-commit mount, names and tar view | 20/20 | Complete | 2026-12-13 |
+| 50. Release pipeline, gates and docs fix | 6/6 | Plans done; verified in 51-09 | - |
+| 51. Distribution and the real release | 0/11 | Planned | - |

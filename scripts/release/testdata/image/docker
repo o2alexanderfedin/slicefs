@@ -1,0 +1,101 @@
+#!/bin/bash
+# A stub of the docker CLI for image.sh --self-test. It never reaches a daemon,
+# a registry or the network. It writes one line per call to STUB_LOG (the
+# first word is the call: load, inspect, login, tag, push, imagetools-create,
+# imagetools-inspect, pull, run) and keeps its state in STUB_STATE. When
+# GH_TOKEN or GITHUB_TOKEN is in its environment, it writes "TOKEN-SEEN" and
+# exits 97. login reads the password from stdin and logs only its length.
+# A saved image of the self-test is a text file with the lines name=, version=,
+# sha=, arch=. A push goes only to ghcr.io/selftest/selftest.
+# Switches: STUB_NO_ARM64=1 (the manifest list has no linux/arm64),
+# STUB_RUN_OUT=<text> (what run prints instead of "slicefs <version>").
+log() { echo "$*" >> "$STUB_LOG"; }
+if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
+  log "TOKEN-SEEN docker $*"
+  exit 97
+fi
+unknown() { log "UNKNOWN docker $*"; echo "stub docker: unknown call: $*" >&2; exit 99; }
+key() { printf '%s' "$1" | tr -c 'A-Za-z0-9' '_'; }
+I="$STUB_STATE/images"
+mkdir -p "$I"
+LIST=sha256:1111111111111111111111111111111111111111111111111111111111111111
+AMD=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ARM=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+REG=ghcr.io/selftest/selftest
+
+case "$*" in
+  "load -i "*)
+    [ $# = 3 ] || unknown "$@"
+    log "load $(basename "$3")"
+    name=$(sed -n 's/^name=//p' "$3")
+    [ -n "$name" ] || { echo "stub docker: not an image file: $3" >&2; exit 1; }
+    cp "$3" "$I/$(key "$name")"
+    echo "Loaded image: $name"
+    ;;
+  "image inspect --format "*)
+    [ $# = 5 ] || unknown "$@"
+    log "inspect $5"
+    f="$I/$(key "$5")"
+    [ -f "$f" ] || { echo "Error: No such image: $5" >&2; exit 1; }
+    echo "$(sed -n 's/^version=//p' "$f")|$(sed -n 's/^sha=//p' "$f")|$(sed -n 's/^arch=//p' "$f")"
+    ;;
+  "login ghcr.io -u "*" --password-stdin")
+    [ $# = 5 ] || unknown "$@"
+    n=$(cat | wc -c | tr -d ' ')
+    log "login ghcr.io -u $4 stdin-bytes=$n"
+    [ "$n" -gt 0 ] || { echo "stub docker: no password on stdin" >&2; exit 1; }
+    echo "Login Succeeded"
+    ;;
+  "tag "*)
+    [ $# = 3 ] || unknown "$@"
+    log "tag $2 $3"
+    [ -f "$I/$(key "$2")" ] || { echo "Error: No such image: $2" >&2; exit 1; }
+    cp "$I/$(key "$2")" "$I/$(key "$3")"
+    ;;
+  "push "*)
+    [ $# = 2 ] || unknown "$@"
+    log "push $2"
+    case "$2" in "$REG:"*) ;; *) echo "stub docker: push outside $REG: $2" >&2; exit 1 ;; esac
+    [ -f "$I/$(key "$2")" ] || { echo "An image does not exist locally with the tag: $2" >&2; exit 1; }
+    touch "$STUB_STATE/pushed.$(key "$2")"
+    echo "${2##*:}: digest: $AMD size: 1234"
+    ;;
+  "buildx imagetools create "*)
+    log "imagetools-create ${*:4}"
+    shift 3
+    srcs=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -t) case "$2" in "$REG:"*) ;; *) echo "stub docker: tag outside $REG: $2" >&2; exit 1 ;; esac; shift 2 ;;
+        -*) unknown "buildx imagetools create $*" ;;
+        *) [ -f "$STUB_STATE/pushed.$(key "$1")" ] || { echo "stub docker: $1 was not pushed" >&2; exit 1; }
+           srcs=$((srcs + 1)); shift ;;
+      esac
+    done
+    [ "$srcs" = 2 ] || { echo "stub docker: want 2 sources, not $srcs" >&2; exit 1; }
+    touch "$STUB_STATE/list"
+    ;;
+  "buildx imagetools inspect "*" --format {{json .Manifest}}")
+    [ $# = 6 ] || unknown "$@"
+    log "imagetools-inspect $4"
+    [ -f "$STUB_STATE/list" ] || { echo "ERROR: not found: $4" >&2; exit 1; }
+    arm=",{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"$ARM\",\"size\":865,\"platform\":{\"architecture\":\"arm64\",\"os\":\"linux\"}}"
+    [ -n "${STUB_NO_ARM64:-}" ] && arm=""
+    echo "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"digest\":\"$LIST\",\"size\":500,\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"$AMD\",\"size\":865,\"platform\":{\"architecture\":\"amd64\",\"os\":\"linux\"}}$arm]}"
+    ;;
+  "pull "*)
+    [ $# = 2 ] || unknown "$@"
+    log "pull $2"
+    [ "$2" = "$REG@$AMD" ] || { echo "stub docker: pull of an unknown digest: $2" >&2; exit 1; }
+    ;;
+  "run --rm --platform linux/amd64 "*" --version")
+    [ $# = 6 ] || unknown "$@"
+    log "run $5 --version"
+    [ "$5" = "$REG@$AMD" ] || { echo "Unable to find image '$5'" >&2; exit 1; }
+    f=$(grep -l '^arch=amd64$' "$I"/* | head -n 1)
+    v=$(sed -n 's/^version=v//p' "$f")
+    echo "${STUB_RUN_OUT:-slicefs $v}"
+    ;;
+  *) unknown "$@" ;;
+esac
+exit 0

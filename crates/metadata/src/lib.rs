@@ -7,18 +7,20 @@
 
 pub mod commit;
 pub mod inode;
+pub mod kinds;
+pub mod refs;
 pub mod inode_alloc;
 mod dirent;
 pub mod manifest;
+pub mod manifest_pages;
 pub mod xattr;
 pub mod store;
 pub mod store_io;
-pub mod segment;
 pub mod wal;
-pub mod mount_lock;
-pub mod gc;
+mod closure;
+pub mod scrub_walk;
 pub mod rehash;
-pub mod registry;
+pub mod names;
 mod pmap;
 #[doc(hidden)]
 pub mod testkit;

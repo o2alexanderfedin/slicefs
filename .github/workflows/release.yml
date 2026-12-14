@@ -1,71 +1,426 @@
 name: Release
 
-# The release gate. Run it by hand (Actions > Release > Run workflow): pick
-# main in "Use workflow from" (other refs fail) and give the new version.
-# It runs the full test workflow (ci.yml) and every safety gate (safety.yml)
-# on the head commit of that branch at start time, and it creates and pushes
-# the annotated tag on that same commit only when all of them pass. A failed
-# gate means no tag.
+# The release gate. Two modes, picked by the job "plan" (one script in scripts/release):
+#
+# - dry-run (the default of a manual run, any branch): runs the gates, builds,
+#   assembles and attests every release file, and keeps them as workflow
+#   artifacts (dist, release-meta). No tag, no release, not even a draft. Use
+#   scripts/release/dry-run.sh to start one and to prove that nothing was written.
+# - release (a manual run on main only): the same, then the four write jobs in
+#   this order: draft (create the draft, upload every file, read the list back),
+#   tag (the annotated tag, after every upload), publish (with --verify-tag),
+#   image-push (push the tested Docker images to GHCR).
+#   Any other ref with mode release stops in "plan".
+#
+# A pull request that changes the release files runs the cheap jobs only
+# (no tests, safety, bench or attest). Only four jobs have a write permission:
+# draft, tag and publish (contents) and image-push (packages). They run only
+# when "plan" says release is true, and each one runs one script with its own
+# guard: a stage of scripts/release/publish.sh, or scripts/release/image.sh push.
+# scripts/release/check-workflow.py checks these rules on every pull request
+# and every push to develop and main (CI job release-scripts); it also fails
+# when any other workflow file has a write permission. See
+# docs/design/release-pipeline.md.
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "dry-run writes no release object; release (main only) publishes the release"
+        type: choice
+        options:
+          - dry-run
+          - release
+        default: dry-run
       version:
-        description: "New tag, for example v2.3.0"
-        required: true
+        description: "Tag, for example v2.3.0. Empty in a dry run: v plus the version of slicefs-cli."
+        required: false
+        default: ""
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - ".github/workflows/release*.yml"
+      - "scripts/release/**"
+      - ".cargo/audit.toml"
+      - "crates/slicefs-cli/examples/gen_assets.rs"
+      - "scripts/docker-linux-test/mt-linux.sh"
 
 permissions:
   contents: read
 
-# One release at a time; a second run waits, it does not cancel the first.
+# The event name is in the group name: safety.yml, when this workflow calls it,
+# has the group "<workflow name>-<ref>", and an equal group would cancel one of the two.
+# A manual run queues behind another one; a new push cancels the pull request run.
 concurrency:
-  group: release
-  cancel-in-progress: false
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
-    name: check version
+  plan:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      release: ${{ steps.p.outputs.release }}
+      full: ${{ steps.p.outputs.full }}
+      version: ${{ steps.p.outputs.version }}
+      mode: ${{ steps.p.outputs.mode }}
     steps:
       - uses: actions/checkout@v4
-      - name: Release only from main
-        run: |
-          [ "$GITHUB_REF" = refs/heads/main ] || { echo "release from main only, not $GITHUB_REF"; exit 1; }
-      - name: Version format and tag not taken
+      - id: p
+        name: Decide the mode
         env:
-          VERSION: ${{ inputs.version }}
-        run: |
-          echo "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
-            || { echo "bad version: $VERSION"; exit 1; }
-          if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null; then
-            echo "tag $VERSION exists"; exit 1
-          fi
+          EVENT: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
+          REF: ${{ github.ref }}
+          IN_VERSION: ${{ inputs.version }}
+        run: bash scripts/release/plan.sh
+
+  check:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # actions: read for the list of the crash.yml runs. Job permissions replace
+    # the top-level set, so contents: read is here again.
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag matches the version of every workspace crate
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: bash scripts/release/check-version.sh tag "$VERSION"
+      # In a pull request or a dry run a taken tag is no error, so a dry run of a
+      # version that is released already still runs.
+      - name: Tag and release not taken
+        if: needs.plan.outputs.release == 'true'
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release/check-version.sh free "$VERSION"
+      # Owner rule (2026-12-10): crash.yml is not needed before a merge, but it
+      # must pass on develop before the real release. A release run stops here;
+      # the other runs only print a note.
+      - name: The crash tests passed on develop
+        env:
+          ENFORCE: ${{ needs.plan.outputs.release }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release/crash-gate.sh develop "$SHA"
+
+  # REL-03 (#187): the gate must be able to fail. The first step runs cargo audit on a
+  # lock with a known vulnerable crate and needs the failure; only then the real lock counts.
+  audit:
+    needs: [plan, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore cargo-audit
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-0.23.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Install cargo-audit
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-audit --version 0.23.0
+      - name: The audit fails on a planted vulnerable lock
+        run: bash scripts/release/audit-check.sh --planted
+      - name: The audit passes on Cargo.lock
+        run: bash scripts/release/audit-check.sh --gate
 
   tests:
-    needs: check
+    needs: [plan, check]
+    if: needs.plan.outputs.full == 'true'
     uses: ./.github/workflows/ci.yml
 
   safety:
-    needs: check
+    needs: [plan, check]
+    if: needs.plan.outputs.full == 'true'
     uses: ./.github/workflows/safety.yml
 
-  tag:
-    name: create tag
-    needs: [tests, safety]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  # The shell completions and the man pages (REL-02, #190), made once from the clap
+  # CLI with the release features; every build leg packs them into its archive.
+  assets:
+    needs: [plan, check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-assets
+      - name: Completions and man pages
+        run: bash scripts/release/assets.sh assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets
+          path: assets
+          if-no-files-found: error
+
+  linux:
+    needs: [plan, check, assets]
+    uses: ./.github/workflows/release-linux.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      full: ${{ needs.plan.outputs.full }}
+      release: ${{ needs.plan.outputs.release }}
+
+  macos:
+    needs: [plan, check, assets]
+    uses: ./.github/workflows/release-macos.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      full: ${{ needs.plan.outputs.full }}
+      release: ${{ needs.plan.outputs.release }}
+
+  # The distribution channels (REL-06), built and tested before assemble with
+  # the read token only: the Linux packages (release files, artifact
+  # pkg-packages), the Docker image of each architecture (saved, not pushed:
+  # artifacts image-amd64 and image-arm64) and the Homebrew formula (local tap).
+  dist:
+    needs: [plan, check, linux, macos]
+    uses: ./.github/workflows/release-dist.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      full: ${{ needs.plan.outputs.full }}
+      release: ${{ needs.plan.outputs.release }}
+
+  # The safety report part needs the logs of the safety jobs, so this job waits for
+  # them. In a pull request safety is skipped, and that is no failure.
+  reports:
+    needs: [plan, check, safety]
+    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.safety.result == 'success' || (needs.safety.result == 'skipped' && needs.plan.outputs.full != 'true')) }}
+    uses: ./.github/workflows/release-reports.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      full: ${{ needs.plan.outputs.full }}
+      release: ${{ needs.plan.outputs.release }}
+
+  # The indicative benchmark table of the release notes (#195), full runs only:
+  # dedup-probe.sh and pool-bench.sh (POOL_BENCH_QUICK=1) on the shipped x86_64
+  # glibc binary, in Docker on a shared runner. It fails on a missing value or a
+  # failed script, never on a slow number.
+  bench:
+    needs: [plan, check, linux]
+    if: needs.plan.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-linux-x86_64-gnu
+          path: pkg
+      - name: Benchmark of the shipped x86_64 glibc binary
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: bash scripts/release/bench.sh "pkg/slicefs-$VERSION-linux-x86_64-gnu.tar.gz" "$RUNNER_TEMP/report-bench"
+      - name: Keep the table and the logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-bench
+          path: ${{ runner.temp }}/report-bench
+          if-no-files-found: error
+
+  # The one release file set (REL-02 #182, REL-05 #185), in every run: the
+  # archives, the Linux packages of dist, the SBOM and (full runs) the safety
+  # files, with SHA256SUMS; the release notes; the draft payload, checked by
+  # publish.sh check-only with the read token (no write call). tests, safety
+  # and bench are skipped in a pull request, and that is no failure.
+  assemble:
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, dist, reports, bench]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.check.result == 'success' && needs.audit.result == 'success' && needs.assets.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success' && needs.dist.result == 'success' && needs.reports.result == 'success' && (needs.tests.result == 'success' || (needs.tests.result == 'skipped' && needs.plan.outputs.full != 'true')) && (needs.safety.result == 'success' || (needs.safety.result == 'skipped' && needs.plan.outputs.full != 'true')) && (needs.bench.result == 'success' || (needs.bench.result == 'skipped' && needs.plan.outputs.full != 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # One folder per artifact: in/pkg-<platform>/, in/report-<name>/.
+      - name: Download the archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: ${{ runner.temp }}/in
+      - name: Download the reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: report-*
+          path: ${{ runner.temp }}/in
+      - name: The file set, SHA256SUMS, the notes and the payload check
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pr=""
+          if [ "$MODE" = pr ]; then pr=--pr; fi
+          bash scripts/release/assemble.sh "$VERSION" "$RUNNER_TEMP/in" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/meta" $pr
+          bash scripts/release/make-notes.sh "$VERSION" "$SHA" "$MODE" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/meta"
+          TAG="$VERSION" DIST="$RUNNER_TEMP/dist" META="$RUNNER_TEMP/meta" bash scripts/release/publish.sh check-only
+      - name: Keep the file set
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+      - name: Keep the notes and the payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-meta
+          path: |
+            ${{ runner.temp }}/meta/RELEASE-NOTES.md
+            ${{ runner.temp }}/meta/payload.json
+          if-no-files-found: error
+
+  # Build provenance (REL-04, #189) of every file in SHA256SUMS, in full runs
+  # only (a manual dry run and a release). The entries are public in the
+  # Sigstore log; a dry-run entry names the branch, not a tag.
+  attest:
+    needs: [plan, assemble]
+    if: needs.plan.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+      contents: read
+    steps:
+      - name: Download the file set
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+  # The write jobs (release runs only). Each one runs one stage of publish.sh
+  # with the job token; publish.sh refuses unless this is a manual run on main
+  # in mode release. A failure leaves at most a draft (and after the tag job,
+  # the tag): see the recovery steps in docs/design/release-pipeline.md.
+  draft:
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, dist, reports, bench, assemble, attest]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-      - name: Tag the checked commit
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-meta
+          path: ${{ runner.temp }}/meta
+      - name: Create the draft, upload every file, read the list back
         env:
-          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.version }}
           SHA: ${{ github.sha }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$VERSION" "$SHA" -m "Release $VERSION"
-          git push origin "refs/tags/$VERSION"
+          MODE: ${{ needs.plan.outputs.mode }}
+        run: DIST="$RUNNER_TEMP/dist" META="$RUNNER_TEMP/meta" bash scripts/release/publish.sh draft
+
+  tag:
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, dist, reports, bench, assemble, attest, draft]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-meta
+          path: ${{ runner.temp }}/meta
+      - name: The annotated tag, after every upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.version }}
+          SHA: ${{ github.sha }}
+          MODE: ${{ needs.plan.outputs.mode }}
+        run: DIST="$RUNNER_TEMP/dist" META="$RUNNER_TEMP/meta" bash scripts/release/publish.sh tag
+
+  publish:
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, dist, reports, bench, assemble, attest, draft, tag]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-meta
+          path: ${{ runner.temp }}/meta
+      - name: Publish the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.version }}
+          SHA: ${{ github.sha }}
+          MODE: ${{ needs.plan.outputs.mode }}
+        run: DIST="$RUNNER_TEMP/dist" META="$RUNNER_TEMP/meta" bash scripts/release/publish.sh publish
+
+  # The Docker image (REL-06, #194, D-09), release runs only, after publish:
+  # it pushes the two images that the job image of release-dist.yml built,
+  # tested and saved in this run (artifacts image-amd64 and image-arm64), as
+  # <tag>-amd64 and <tag>-arm64 and the manifest list <tag> (and latest).
+  # image.sh push refuses unless this is a manual run on main in mode release,
+  # and checks the labels of the images against SHA256SUMS of dist before the
+  # login. The image is not a release file, so it is not in SHA256SUMS.
+  image-push:
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, dist, reports, bench, assemble, attest, draft, tag, publish]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-amd64
+          path: ${{ runner.temp }}/images
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-arm64
+          path: ${{ runner.temp }}/images
+      - name: Push the tested images to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.version }}
+          SHA: ${{ github.sha }}
+          MODE: ${{ needs.plan.outputs.mode }}
+        run: DIST="$RUNNER_TEMP/dist" IMAGES="$RUNNER_TEMP/images" bash scripts/release/image.sh push

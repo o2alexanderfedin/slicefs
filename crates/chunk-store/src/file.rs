@@ -25,9 +25,9 @@
 //! The key is the key of a full write of the same bytes.
 
 use crate::{ChunkStore, Error, ObjectId, Result, DIGEST_LEN, ID_LEN};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Most entries in a manifest node (a forced cut).
 pub const LEAF_ENTRIES: usize = 4096;
@@ -45,6 +45,15 @@ fn is_cut(id: &ObjectId) -> bool {
     let w = u32::from_le_bytes(id.digest()[DIGEST_LEN - 4..].try_into().unwrap());
     w & (NODE_CUT_ONE_IN - 1) == 0
 }
+
+/// The engine kind of an SFM1 node. `chunk-store` cannot name
+/// `metadata::kinds::K_SFM`, so the number is here, and a test of `metadata`
+/// (`the_kind_numbers_are_fixed`) fails when the two differ. It is persisted
+/// in the links that the collector follows, so it never changes.
+pub const K_SFM: u8 = 1;
+/// The engine kind of a chunk (a leaf of a file): no links. Same rule as
+/// [`K_SFM`].
+pub const K_CHUNK: u8 = 0;
 
 const NODE_MAGIC: &[u8; 4] = b"SFM1";
 const ENTRY: usize = ID_LEN + 8;
@@ -97,6 +106,34 @@ fn decode_node(b: &[u8]) -> Option<Node> {
     Some(Node { level, entries, starts, len: pos })
 }
 
+/// The links of an SFM1 node (the bytes of an object of kind [`K_SFM`]): each
+/// entry, with [`K_CHUNK`] at level 0 and [`K_SFM`] above. Total: bytes that
+/// are no node are `Corrupt`, and the count of entries is checked against the
+/// length before anything is allocated.
+pub fn sfm_refs(data: &[u8]) -> storage_engine::Result<Vec<(ObjectId, u8)>> {
+    let node = decode_node(data).ok_or_else(|| storage_engine::Error::Corrupt("an object of kind 1 is no SFM1 node".into()))?;
+    let kind = if node.level == 0 { K_CHUNK } else { K_SFM };
+    Ok(node.entries.iter().map(|e| (e.id, kind)).collect())
+}
+
+/// The links of the objects that this crate writes: chunks (kind 0, none) and
+/// SFM1 nodes (kind [`K_SFM`], see [`sfm_refs`]). It is the default `Refs` of
+/// [`crate::Options`], so a front that writes only files needs nothing else.
+/// Another kind is `Corrupt`: a front that writes other kinds (the trees of
+/// `metadata`) is given the `Refs` that know them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SfmRefs;
+
+impl storage_engine::Refs for SfmRefs {
+    fn refs(&self, kind: u8, data: &[u8]) -> storage_engine::Result<Vec<(ObjectId, u8)>> {
+        match kind {
+            K_CHUNK => Ok(Vec::new()),
+            K_SFM => sfm_refs(data),
+            _ => Err(storage_engine::Error::Corrupt(format!("kind {kind} is unknown to the Refs of chunk-store"))),
+        }
+    }
+}
+
 fn load_node(store: &ChunkStore, id: &ObjectId) -> Result<Node> {
     let bytes = store.read(id)?;
     decode_node(&bytes).ok_or_else(|| Error::Corrupt(format!("manifest node {id:?}")))
@@ -104,13 +141,44 @@ fn load_node(store: &ChunkStore, id: &ObjectId) -> Result<Node> {
 
 // ── Writer ────────────────────────────────────────────────────────────────────
 
+/// The size of a block of the write buffer of a [`FileWriter`]: 1 MiB, above
+/// the mmap threshold of the daemon allocator, so a block that goes is given
+/// back at once.
+const BLOCK: usize = 1 << 20;
+
+/// Windows above this size are copied into [`WINDOW`], so one copy of this
+/// size exists in the whole process. It is the size from which the engine
+/// compresses objects one at a time too.
+const SHARED_WINDOW_ABOVE: usize = storage_engine::BIG_OBJECT;
+
+/// The scratch of the one big chunk that is cut now. A chunk of a big-chunk
+/// profile lies in more than one block, so its bytes are copied to one place
+/// for the hash and the store. Eight writers that cut at the same time would
+/// hold eight such copies (up to 16 MiB each); this lock lets one of them
+/// hold it. The lock is held during the `put`: the compression of a big
+/// object is one at a time anyway (`storage_engine::pack::compress`).
+static WINDOW: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
 /// Streams file bytes into the store. `clone()` + `finish()` gives the key of
 /// the content written so far without ending the stream.
+///
+/// The bytes that are not cut yet are kept in blocks of 1 MiB. A clone shares
+/// the full blocks and copies the last one only (at most 1 MiB), because a
+/// write step clones the stream for each write (`SliceFsFilesystem::stream_step`):
+/// a copy of the whole buffer made each write cost as much memory as the
+/// buffer itself. A chunk is cut as soon as `max` bytes are held, since the
+/// first chunk of FastCDC ends within `max` bytes: no later byte can move it.
+/// So a stream holds at most `max` + 1 MiB (about 17 MiB at 16 MiB chunks),
+/// not 2 x `max`, and the cut chunks are the chunks of the whole data.
 #[derive(Clone, Default)]
 pub struct FileWriter {
-    /// Bytes not yet cut into chunks (less than 2 x the max chunk size of
-    /// the store profile after a write).
-    buf: Vec<u8>,
+    /// Bytes not yet cut into chunks. Every block but the last has `BLOCK`
+    /// bytes. A block is never changed once it is full.
+    blocks: VecDeque<Arc<Vec<u8>>>,
+    /// Bytes of the first block that are cut already.
+    head: usize,
+    /// Bytes held in `blocks` after `head` (less than `max` after a write).
+    held: usize,
     /// `levels[k]`: entries of the level-k node being filled.
     levels: Vec<Vec<Entry>>,
     len: u64,
@@ -132,10 +200,15 @@ impl FileWriter {
 
     /// Append `data`.
     pub fn write(&mut self, store: &ChunkStore, data: &[u8]) -> Result<()> {
-        self.buf.extend_from_slice(data);
-        self.len += data.len() as u64;
-        if self.buf.len() >= 2 * store.profile().max() as usize {
-            self.cut(store, false)?;
+        let max = store.profile().max() as usize;
+        // One block at a time, so a cut follows each block and the buffer
+        // does not grow with a big write.
+        for piece in data.chunks(BLOCK) {
+            self.append(piece);
+            self.len += piece.len() as u64;
+            if self.held >= max {
+                self.cut(store, false)?;
+            }
         }
         Ok(())
     }
@@ -151,18 +224,101 @@ impl FileWriter {
         Ok(())
     }
 
-    /// Store the chunks of `buf`. Without `all`, the last chunk stays in
-    /// `buf`: more bytes can move its end.
-    fn cut(&mut self, store: &ChunkStore, all: bool) -> Result<()> {
-        let ranges = store.profile().ranges(&self.buf);
-        let keep = if all { ranges.len() } else { ranges.len().saturating_sub(1) };
-        let mut used = 0;
-        for r in &ranges[..keep] {
-            let id = store.put(&self.buf[r.clone()])?;
-            self.push(store, 0, Entry { id, len: r.len() as u64 })?;
-            used = r.end;
+    /// Put `data` (at most `BLOCK` bytes) at the end of the buffer.
+    fn append(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            if !matches!(self.blocks.back(), Some(b) if b.len() < BLOCK) {
+                self.blocks.push_back(Arc::new(Vec::with_capacity(data.len().min(BLOCK))));
+            }
+            let Some(last) = self.blocks.back_mut() else { return };
+            let take = (BLOCK - last.len()).min(data.len());
+            match Arc::get_mut(last) {
+                Some(v) => v.extend_from_slice(&data[..take]),
+                None => {
+                    // Shared with a clone: copy this block (not the others).
+                    let mut v = Vec::with_capacity(last.len() + take);
+                    v.extend_from_slice(last);
+                    v.extend_from_slice(&data[..take]);
+                    *last = Arc::new(v);
+                }
+            }
+            self.held += take;
+            data = &data[take..];
         }
-        self.buf.drain(..used);
+    }
+
+    /// Forget the first `n` held bytes (they are in the store now).
+    fn consume(&mut self, mut n: usize) {
+        self.held -= n;
+        while n > 0 {
+            let Some(b) = self.blocks.front() else { return };
+            let left = b.len() - self.head;
+            if n >= left {
+                n -= left;
+                self.blocks.pop_front();
+                self.head = 0;
+            } else {
+                self.head += n;
+                n = 0;
+            }
+        }
+        // One partial block holds everything: drop its cut prefix, so the
+        // buffer of a small profile does not grow to a block.
+        if self.blocks.len() == 1 && self.head > 0 {
+            let head = std::mem::take(&mut self.head);
+            if let Some(b) = self.blocks.front_mut() {
+                match Arc::get_mut(b) {
+                    Some(v) => {
+                        v.drain(..head);
+                    }
+                    None => *b = Arc::new(b[head..].to_vec()),
+                }
+            }
+        }
+    }
+
+    /// Copy the first `n` held bytes into `out`.
+    fn copy_front(&self, out: &mut Vec<u8>, n: usize) {
+        out.clear();
+        let mut skip = self.head;
+        for b in &self.blocks {
+            if out.len() >= n {
+                break;
+            }
+            let part = &b[skip..];
+            out.extend_from_slice(&part[..part.len().min(n - out.len())]);
+            skip = 0;
+        }
+    }
+
+    /// Store the chunks that are final. A chunk is final when `max` bytes are
+    /// held from its start (or `all`: the data ends here). The last chunk of
+    /// the held bytes can still move, so without `all` it stays held.
+    fn cut(&mut self, store: &ChunkStore, all: bool) -> Result<()> {
+        let profile = store.profile();
+        let max = profile.max() as usize;
+        while self.held > 0 && (all || self.held >= max) {
+            let want = self.held.min(max);
+            let first = self.blocks.front().map_or(0, |b| b.len() - self.head);
+            let (id, n) = if first >= want {
+                // The window is in the first block: no copy.
+                let win = &self.blocks[0][self.head..self.head + want];
+                let n = profile.first_len(win);
+                (store.put(&win[..n])?, n)
+            } else if want <= SHARED_WINDOW_ABOVE {
+                let mut win = Vec::with_capacity(want);
+                self.copy_front(&mut win, want);
+                let n = profile.first_len(&win);
+                (store.put(&win[..n])?, n)
+            } else {
+                let mut win = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+                self.copy_front(&mut win, want);
+                let n = profile.first_len(&win);
+                (store.put(&win[..n])?, n)
+            };
+            self.consume(n);
+            self.push(store, 0, Entry { id, len: n as u64 })?;
+        }
         Ok(())
     }
 
@@ -183,13 +339,23 @@ impl FileWriter {
     /// Push an entry that is already in the store: a chunk at level 0, or a
     /// whole node at a higher level (for `splice`; `buf` must be empty).
     fn push_entry(&mut self, store: &ChunkStore, level: usize, e: Entry) -> Result<()> {
-        debug_assert!(self.buf.is_empty());
+        debug_assert!(self.held == 0);
         self.len += e.len;
         self.push(store, level, e)
     }
 
+    /// Append the chunk `id` of `len` bytes, which is in the store already,
+    /// as one level-0 entry: its bytes are not read, hashed or cut again. The
+    /// bytes written before it are cut first (their last chunk ends here), so
+    /// the chunks that are written before keep their cut. A tar view uses it
+    /// to name the chunks of the files that it holds (D-1 of Phase 49).
+    pub fn push_chunk(&mut self, store: &ChunkStore, id: ObjectId, len: u64) -> Result<()> {
+        self.cut(store, true)?;
+        self.push_entry(store, 0, Entry { id, len })
+    }
+
     fn put_node(&self, store: &ChunkStore, level: usize, entries: &[Entry]) -> Result<Entry> {
-        let id = store.put(&encode_node(level as u8, entries))?;
+        let id = store.put_kind(K_SFM, &encode_node(level as u8, entries))?;
         Ok(Entry { id, len: entries.iter().map(|e| e.len).sum() })
     }
 
@@ -341,6 +507,33 @@ pub fn for_each_file_object(store: &ChunkStore, key: ObjectId, mut f: impl FnMut
                 todo.push(e.id);
             }
         }
+    }
+    Ok(())
+}
+
+/// Calls `f` with each level-0 entry of the content `key` (a chunk ID and its
+/// length), in the order of the bytes. RAM is one path of nodes (depth x one
+/// node), not the file size.
+pub fn for_each_entry(store: &ChunkStore, key: ObjectId, mut f: impl FnMut(ObjectId, u64)) -> Result<()> {
+    // The path from the root: each node and the index of its next entry.
+    let mut path: Vec<(Node, usize)> = vec![(load_node(store, &key)?, 0)];
+    while let Some((node, next)) = path.last_mut() {
+        let Some(e) = node.entries.get(*next).copied() else {
+            path.pop();
+            continue;
+        };
+        *next += 1;
+        let level = node.level;
+        if level == 0 {
+            f(e.id, e.len);
+            continue;
+        }
+        // Each step goes one level down, so a crafted tree cannot loop.
+        let child = load_node(store, &e.id)?;
+        if child.level.checked_add(1) != Some(level) || child.len != e.len {
+            return Err(Error::Corrupt(format!("manifest node {:?}: not a child of level {} and {} bytes", e.id, level - 1, e.len)));
+        }
+        path.push((child, 0));
     }
     Ok(())
 }
@@ -752,7 +945,7 @@ pub fn splice(
 #[allow(clippy::single_range_in_vec_init, reason = "one changed range is a list of one")]
 mod tests {
     use super::*;
-    use crate::mem::MemIo;
+    use storage::mem_shared::MemShared;
     use crate::{chunk_ranges, Blake3_256, ChunkProfile, ObjectHasher, Options, CHUNK_MAX};
 
     /// A manifest of `entries` (fake chunks: only the nodes are stored).
@@ -769,7 +962,7 @@ mod tests {
     // child, or a child at the wrong level.
     #[test]
     fn a_malformed_tree_is_an_error_not_a_panic() {
-        let s = ChunkStore::open_with(std::sync::Arc::new(MemIo::new()), Options::default()).unwrap();
+        let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options::default()).unwrap();
         let chunk = s.put(&[7u8; 50]).unwrap();
         let e = |id, len| Entry { id, len };
         let leaf = s.put(&encode_node(0, &[e(chunk, 50)])).unwrap();
@@ -786,6 +979,31 @@ mod tests {
         assert_eq!(FileReader::open(&s, root).unwrap().read(&s, 10, 100).unwrap(), vec![7u8; 40]);
     }
 
+    /// The objects of `new` that `old` does not have: the new objects of an edit.
+    /// (The front does not tell a new object from a dedup hit, so this walks
+    /// both trees.)
+    fn new_objects(s: &ChunkStore, old: ObjectId, new: ObjectId) -> usize {
+        let before: std::collections::HashSet<ObjectId> = file_objects(s, old).unwrap().into_iter().collect();
+        let after: std::collections::HashSet<ObjectId> = file_objects(s, new).unwrap().into_iter().collect();
+        after.difference(&before).count()
+    }
+
+    /// A `Refs` with no links: for the tests that name fake chunks, which no
+    /// store has, so the engine could not pin them.
+    struct NoLinks;
+
+    impl storage_engine::Refs for NoLinks {
+        fn refs(&self, _kind: u8, _data: &[u8]) -> storage_engine::Result<Vec<(ObjectId, u8)>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A store whose nodes record no links (see [`NoLinks`]).
+    fn fake_store() -> ChunkStore {
+        let opts = Options { zstd_level: 0, refs: Some(Arc::new(NoLinks)), ..Options::default() };
+        ChunkStore::on_mem(Arc::new(MemShared::new()), opts).unwrap()
+    }
+
     fn fake(n: u32) -> Vec<Entry> {
         (0..n).map(|i| Entry { id: Blake3_256.id(&i.to_le_bytes()), len: 8192 }).collect()
     }
@@ -795,23 +1013,19 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri (over 300 s in the probe)")]
     fn a_shift_at_the_start_changes_few_nodes() {
-        let s = ChunkStore::open_with(Arc::new(MemIo::new()), Options::default()).unwrap();
+        let s = fake_store();
         let base = fake(200_000);
-        build(&s, &base);
-        let nodes = s.stats().objects;
+        let old = build(&s, &base);
+        let nodes = file_objects(&s, old).unwrap().len() - base.len();
         assert!(nodes > 300, "{nodes} nodes");
 
         let mut ins = vec![Entry { id: Blake3_256.id(b"new"), len: 100 }];
         ins.extend_from_slice(&base);
-        let before = s.stats().objects;
-        build(&s, &ins);
-        let added = s.stats().objects - before;
+        let added = new_objects(&s, old, build(&s, &ins)) - 1; // the new chunk is not a node
         eprintln!("insert: {added} new nodes of {nodes}");
         assert!(added <= 6, "insert: {added} new nodes of {nodes}");
 
-        let before = s.stats().objects;
-        build(&s, &base[1..]);
-        let added = s.stats().objects - before;
+        let added = new_objects(&s, old, build(&s, &base[1..]));
         eprintln!("delete: {added} new nodes of {nodes}");
         assert!(added <= 6, "delete: {added} new nodes of {nodes}");
     }
@@ -819,7 +1033,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri (over 300 s in the probe)")]
     fn nodes_stay_within_the_size_limits() {
-        let s = ChunkStore::open_with(Arc::new(MemIo::new()), Options::default()).unwrap();
+        let s = fake_store();
         let root = build(&s, &fake(100_000));
         let mut todo = vec![root];
         let mut sizes = Vec::new();
@@ -874,7 +1088,7 @@ mod tests {
 
     /// No compression: the IDs hash the raw bytes, so keys stay the same.
     fn fast_store() -> ChunkStore {
-        ChunkStore::open_with(Arc::new(MemIo::new()), Options { zstd_level: 0, ..Options::default() }).unwrap()
+        ChunkStore::on_mem(Arc::new(MemShared::new()), Options { zstd_level: 0, ..Options::default() }).unwrap()
     }
 
     fn full_write(s: &ChunkStore, data: &[u8]) -> ObjectId {
@@ -1081,7 +1295,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn a_splice_over_zeros_gives_the_key_of_a_full_write_for_each_profile() {
         for p in five_profiles() {
-            let s = ChunkStore::open_with(Arc::new(MemIo::new()), Options { zstd_level: 0, profile: p, ..Options::default() }).unwrap();
+            let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options { zstd_level: 0, profile: p, ..Options::default() }).unwrap();
             let max = p.max() as u64;
             let mut rng = Rng(0x5eed_2201_abcd_0001);
             let mut base = vec![0u8; 4 * max as usize];
@@ -1149,16 +1363,16 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri (over 300 s in the probe)")]
     fn a_small_splice_reuses_old_nodes() {
-        let s = fast_store();
+        // It also names fake chunks (a deep tree), so no links are recorded.
+        let s = fake_store();
         let mut rng = Rng(0x5eed_1234_abcd_0004);
         let base = rng.bytes(32 << 20);
         let n = base.len() as u64;
         let key = full_write(&s, &base);
         let ed = Edit { keep: n, changed: vec![n / 2..n / 2 + 4096], new_len: n };
         let data = new_content(&base, &ed, &mut rng);
-        let before = s.stats().objects;
         let (got, st) = splice(&s, Some(key), ed.keep, &ed.changed, ed.new_len, &mut VecSource(&data)).unwrap();
-        let added = s.stats().objects - before;
+        let added = new_objects(&s, key, got);
         eprintln!(
             "small splice: rechunked {} B, reused entries {}, reused nodes {}, new objects {added}",
             st.rechunked, st.reused_entries, st.reused_nodes
@@ -1350,5 +1564,184 @@ mod tests {
         assert!(bad(51, &[], 60), "keep past the base");
         assert!(bad(50, &[5..10, 0..2], 60), "unsorted ranges");
         assert!(bad(50, &[5..61], 60), "range past the new length");
+    }
+    // ── The write buffer (plan 41-27) ────────────────────────────────────────
+
+    /// Bytes of a repeatable stream that does not compress.
+    fn noise(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn mem_store(profile: ChunkProfile) -> ChunkStore {
+        ChunkStore::on_mem(Arc::new(MemShared::new()), Options { profile, ..Options::default() }).unwrap()
+    }
+
+    /// The key of `data` from its chunks as FastCDC cuts the whole data: no
+    /// write buffer is in this path.
+    fn oracle_key(s: &ChunkStore, data: &[u8]) -> ObjectId {
+        let mut w = FileWriter::default();
+        for r in s.profile().ranges(data) {
+            let id = s.put(&data[r.clone()]).unwrap();
+            w.push(s, 0, Entry { id, len: r.len() as u64 }).unwrap();
+        }
+        w.finish(s).unwrap()
+    }
+
+    /// Write `data` in pieces of the sizes that `next` gives. With `steps`,
+    /// each piece is written as the mount does it: into a clone, which then
+    /// replaces the writer. The held bytes must stay below `max` + 1 MiB.
+    fn key_in_pieces(s: &ChunkStore, data: &[u8], mut next: impl FnMut() -> usize, steps: bool) -> ObjectId {
+        let bound = s.profile().max() as usize + BLOCK;
+        let mut w = FileWriter::default();
+        let mut at = 0;
+        while at < data.len() {
+            let end = (at + next().max(1)).min(data.len());
+            if steps {
+                let mut c = w.clone();
+                c.write(s, &data[at..end]).unwrap();
+                w = c;
+            } else {
+                w.write(s, &data[at..end]).unwrap();
+            }
+            assert!(w.held < s.profile().max() as usize, "{} bytes held at {end}", w.held);
+            assert!(w.held + w.head <= bound + BLOCK, "{} bytes held at {end}", w.held);
+            at = end;
+        }
+        assert_eq!(w.len(), data.len() as u64);
+        w.finish(s).unwrap()
+    }
+
+    #[test]
+    fn the_key_is_the_key_of_the_whole_data_for_any_write_sizes_and_steps() {
+        let mib = |n: u32| n << 20;
+        // The zero run is longer than the max, so a chunk is cut at the max.
+        let profiles = [
+            (ChunkProfile::DEFAULT, 1 << 20, 100_000, true),
+            (ChunkProfile::new(64 << 10, 256 << 10, 1 << 20).unwrap(), 3 << 20, 1_300_000, true),
+            (ChunkProfile::new(mib(1), mib(4), mib(16)).unwrap(), 20 << 20, 17 << 20, false),
+        ];
+        for (profile, size, zeros, every_piece) in profiles {
+            let s = mem_store(profile);
+            // Noise, then a run of zeros, then noise again.
+            let (a, z) = ((size - zeros) / 2, zeros);
+            let mut data = noise(a, 1);
+            data.extend(std::iter::repeat_n(0u8, z));
+            data.extend(noise(size - a - z, 2));
+            let want = oracle_key(&s, &data);
+            let mut rnd = 7u64;
+            let mut sizes = move || {
+                rnd = rnd.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                match (rnd >> 33) % 6 {
+                    0 => 1 + (rnd >> 40) as usize % 100,
+                    1 => 4096,
+                    2 => 100_000 + (rnd >> 40) as usize % 50_000,
+                    3 => BLOCK,
+                    4 => BLOCK + 1 + (rnd >> 40) as usize % 1000,
+                    _ => 3 * BLOCK + (rnd >> 40) as usize % 7,
+                }
+            };
+            for steps in [false, true] {
+                assert_eq!(key_in_pieces(&s, &data, &mut sizes, steps), want, "{profile} steps={steps} random pieces");
+            }
+            let pieces: &[usize] = if every_piece { &[7, 4096, BLOCK, 5 * BLOCK + 3] } else { &[5 * BLOCK + 3] };
+            for &piece in pieces {
+                assert_eq!(key_in_pieces(&s, &data, || piece, true), want, "{profile} pieces of {piece}");
+            }
+            let mut one = FileWriter::default();
+            one.write(&s, &data).unwrap();
+            assert_eq!(one.finish(&s).unwrap(), want, "{profile} one write");
+        }
+    }
+
+    #[test]
+    fn a_clone_shares_the_full_blocks_and_a_writer_holds_at_most_max_and_a_block() {
+        let s = mem_store(ChunkProfile::new(1 << 20, 4 << 20, 16 << 20).unwrap());
+        let mut w = FileWriter::default();
+        // 5 MiB is below the max of 16 MiB: nothing is cut, five blocks are held.
+        w.write(&s, &noise(5 << 20, 3)).unwrap();
+        assert_eq!(w.held, 5 << 20);
+        let mut c = w.clone();
+        for (a, b) in w.blocks.iter().zip(c.blocks.iter()) {
+            assert!(Arc::ptr_eq(a, b), "a clone copied a block");
+        }
+        // A write into the clone changes no byte that the writer holds.
+        c.write(&s, &noise(100, 4)).unwrap();
+        assert_eq!(w.held, 5 << 20);
+        assert_eq!(c.held, (5 << 20) + 100);
+        // The writer never holds 16 MiB after a write: it cuts at the max.
+        w.write(&s, &noise(14 << 20, 5)).unwrap();
+        assert!(w.held < 16 << 20 && w.held + w.head <= (16 << 20) + BLOCK, "held {}", w.held);
+    }
+
+    /// `for_each_entry` gives the level-0 entries in byte order, with their
+    /// lengths, through three levels of nodes (a tree made by hand: 3 nodes
+    /// of level 1 with 3 leaves of 5 entries each), and a node of the wrong
+    /// level is `Corrupt`.
+    #[test]
+    fn for_each_entry_gives_the_chunks_in_order_through_levels() {
+        let s = fake_store();
+        let mut base = fake(45);
+        for (i, e) in base.iter_mut().enumerate() {
+            e.len = 1 + i as u64 % 7;
+        }
+        let node = |level: u8, entries: &[Entry]| {
+            let id = s.put(&encode_node(level, entries)).unwrap();
+            Entry { id, len: entries.iter().map(|e| e.len).sum() }
+        };
+        let leaves: Vec<Entry> = base.chunks(5).map(|c| node(0, c)).collect();
+        let mids: Vec<Entry> = leaves.chunks(3).map(|c| node(1, c)).collect();
+        let root = node(2, &mids).id;
+        let mut got = Vec::new();
+        for_each_entry(&s, root, |id, len| got.push((id, len))).unwrap();
+        let want: Vec<(ObjectId, u64)> = base.iter().map(|e| (e.id, e.len)).collect();
+        assert_eq!(got, want);
+        // A level-2 node that names a leaf skips a level.
+        let bad = node(2, &leaves[..2]).id;
+        assert!(matches!(for_each_entry(&s, bad, |_, _| {}), Err(Error::Corrupt(_))));
+    }
+
+    /// `push_chunk` names a chunk that is in the store: the bytes read back
+    /// are the bytes written before it, the chunk, and the bytes after it.
+    /// The bytes before it are cut as their own chunks (none spans the
+    /// pushed chunk), and the pushed chunk is one entry, not cut again.
+    #[test]
+    fn push_chunk_appends_an_existing_chunk_as_one_entry() {
+        let s = mem_store(ChunkProfile::new(4096, 8192, 32768).unwrap());
+        let file = noise(200_000, 11);
+        let mut fw = FileWriter::default();
+        fw.write(&s, &file).unwrap();
+        let file_key = fw.finish(&s).unwrap();
+        let mut chunks = Vec::new();
+        for_each_entry(&s, file_key, |id, len| chunks.push((id, len))).unwrap();
+        assert!(chunks.len() > 3, "{} chunks", chunks.len());
+
+        let head = noise(1500, 12);
+        let tail = noise(700, 13);
+        let mut w = FileWriter::default();
+        w.write(&s, &head).unwrap();
+        for (id, len) in &chunks {
+            w.push_chunk(&s, *id, *len).unwrap();
+        }
+        w.write(&s, &tail).unwrap();
+        assert_eq!(w.len(), (head.len() + file.len() + tail.len()) as u64);
+        let view = w.finish(&s).unwrap();
+
+        let want = [head.as_slice(), &file, &tail].concat();
+        let mut r = FileReader::open(&s, view).unwrap();
+        assert_eq!(r.len(), want.len() as u64);
+        assert!(r.read(&s, 0, want.len()).unwrap() == want, "the view reads back");
+        let mut entries = Vec::new();
+        for_each_entry(&s, view, |id, len| entries.push((id, len))).unwrap();
+        assert_eq!(entries.first().map(|e| e.1), Some(head.len() as u64), "the head is its own chunk");
+        assert_eq!(&entries[1..=chunks.len()], &chunks[..], "the file chunks are entries as they are");
+        assert_eq!(entries.len(), chunks.len() + 2, "the tail is its own chunk");
     }
 }

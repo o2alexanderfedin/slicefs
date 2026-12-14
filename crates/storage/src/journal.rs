@@ -13,7 +13,7 @@
 //! - One process at a time has the journal.
 
 use crate::error::io_err;
-use crate::local::make_dir;
+use crate::local::{make_dir_with, FileSync};
 use crate::{ErrorKind, Journal, Lsn, Result, StoreError};
 use std::fs::{self, File};
 use std::io;
@@ -45,6 +45,8 @@ struct State {
 /// The journal of a directory.
 pub struct FileJournal {
     dir: PathBuf,
+    /// How the journal makes its file durable.
+    sync: FileSync,
     /// Held while the journal is open.
     _lock: File,
     state: Mutex<State>,
@@ -93,7 +95,7 @@ fn record(
 }
 
 /// Puts a new file in place: the floor and a range of an older file.
-fn install(dir: &Path, floor: u64, from: Option<(&File, u64, u64)>) -> io::Result<File> {
+fn install(dir: &Path, floor: u64, from: Option<(&File, u64, u64)>, sync: FileSync) -> io::Result<File> {
     let temp = dir.join("journal.new");
     let mut how = File::options();
     let how = how.read(true).write(true).create(true).truncate(true);
@@ -110,24 +112,48 @@ fn install(dir: &Path, floor: u64, from: Option<(&File, u64, u64)>) -> io::Resul
             to += n as u64;
         }
     }
-    file.sync_all()?;
+    sync.all(&file)?;
     fs::rename(temp, dir.join("journal"))?;
-    File::open(dir)?.sync_all()?;
+    sync.all(&File::open(dir)?)?;
     Ok(file)
+}
+
+/// Takes the exclusive lock of `file` with no wait, except for a short time
+/// (at most 200 ms) while another handle has it. A process that starts a child
+/// copies its open files into the child until the child runs its program, and
+/// a lock that the parent just gave back stays held by that copy for that
+/// short time: a try that fails at once would be wrong in that window.
+pub fn try_lock_brief(file: &File) -> std::result::Result<(), fs::TryLockError> {
+    let mut tries = 0;
+    loop {
+        match file.try_lock() {
+            Err(fs::TryLockError::WouldBlock) if tries < 40 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            r => return r,
+        }
+    }
 }
 
 impl FileJournal {
     /// Opens or makes the journal of a directory. Io when another process or
-    /// another handle has it.
+    /// another handle has it (after a wait of at most 200 ms, see
+    /// [`try_lock_brief`]).
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_with(dir, FileSync::Full)
+    }
+
+    /// [`FileJournal::open`] with the sync `sync` (`FileSync::Skip` only for
+    /// a test in a temporary folder).
+    pub fn open_with(dir: &Path, sync: FileSync) -> Result<Self> {
         let op = "journal.open";
-        make_dir(dir).map_err(io_err(op))?;
+        make_dir_with(dir, sync.all_fn()).map_err(io_err(op))?;
         let lock = File::create(dir.join("journal.lock")).map_err(io_err(op))?;
-        lock.try_lock()
-            .map_err(|_| StoreError::with(ErrorKind::Io, op, "the journal is in use"))?;
+        try_lock_brief(&lock).map_err(|_| StoreError::with(ErrorKind::Io, op, "the journal is in use"))?;
         let path = dir.join("journal");
         let file = match File::options().read(true).write(true).open(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => install(dir, 0, None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => install(dir, 0, None, sync),
             f => f,
         }
         .map_err(io_err(op))?;
@@ -148,9 +174,10 @@ impl FileJournal {
             file.set_len(end).map_err(io_err(op))?;
         }
         // What a reader sees now must not go away later.
-        file.sync_all().map_err(io_err(op))?;
+        sync.all(&file).map_err(io_err(op))?;
         Ok(FileJournal {
             dir: dir.to_path_buf(),
+            sync,
             _lock: lock,
             state: Mutex::new(State {
                 file: Arc::new(file),
@@ -201,7 +228,7 @@ impl Journal for FileJournal {
 
     fn sync(&self) -> Result<()> {
         self.change("sync", |s| {
-            let done = s.file.sync_data();
+            let done = self.sync.data(&s.file);
             // The system can have dropped the bytes, and a later sync does
             // not show that.
             s.broken = done.is_err();
@@ -241,7 +268,7 @@ impl Journal for FileJournal {
             }
             // After a failure nobody knows which file has the name.
             s.broken = true;
-            let file = install(&self.dir, l.0, Some((&s.file, off, s.end)))?;
+            let file = install(&self.dir, l.0, Some((&s.file, off, s.end)), self.sync)?;
             *s = State {
                 file: Arc::new(file),
                 floor: l.0,

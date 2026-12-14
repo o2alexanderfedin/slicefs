@@ -3,9 +3,12 @@
 //! `crash_load refs` runs the ref and pin commands of `slicefs` against the
 //! store of a live mount while the file load runs: `root create`, `root
 //! clone` (a branch or `--kind tag`), `root delete`, `root commit -m` (half of
-//! them with `--snapshot --name`), `pin add --ref main`, `pin add <hash>` (a
-//! hash that a ref names) and `pin rm`. The mount holds the store lock, so
-//! each command goes through the `ctl/` spool of the mount. The journal of
+//! them with `--snapshot --name`), `pin add --ref <main>`, `pin add <hash>` (a
+//! hash that a ref names) and `pin rm`. `<main>` is the branch that the mount
+//! writes (`--main`; the name of the host). A ref command is one swap of the
+//! engine, so it runs in the client beside the mount; only `root commit` goes
+//! through the `ctl/` spool of the mount. The actor makes no `root set`,
+//! `root unset` or default change (the store refuses them). The journal of
 //! the actor is a text file outside the mount, one record per line, each
 //! record synced:
 //!
@@ -19,7 +22,9 @@
 //! A last record with no line end counts as absent, as in the file journal.
 //!
 //! The model of the actor (`refs.model`) has one line `<ref id> <name>
-//! <kind> <target>` for each ref of the actor that a check found. The names
+//! <kind> <target>` for each ref of the actor that a check found, and one
+//! line `maybe <kind> <name>` for each tag or pin of a command in flight at
+//! an earlier crash that no check found yet ([`Maybe`]). The names
 //! of the actor are `r<R>-<k>` (round R, command k), and `c<R>-<k>` for the
 //! tag of a snapshot, so a name tells where a ref came from.
 //!
@@ -44,8 +49,10 @@ pub const BOUND: usize = 16;
 pub const GONE_TEXTS: [&str; 2] = ["ended before it answered request", "are gone with no answer"];
 
 /// The command classes that a kill on sight looks for, one per round
-/// ([`want_of`]): the commands that 36-03 did not run.
-pub const CLASSES: [&str; 5] = ["clone", "commit", "snapshot", "pin-add", "pin-rm"];
+/// ([`want_of`]). Only a commit goes through the `ctl/` spool of the mount
+/// (the other ref commands are single swaps of the engine that run in the
+/// client, so no request of theirs can be seen live).
+pub const CLASSES: [&str; 2] = ["commit", "snapshot"];
 
 /// A command of the actor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,7 +305,7 @@ pub fn parse_listing(json: &str) -> Result<Vec<Listed>, String> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Chain {
     pub commits: Vec<String>,
-    pub pruned: Option<String>,
+    pub gone: Option<String>,
 }
 
 /// The parent links of the commits of the mounts: commit hash to the hash of
@@ -335,7 +342,7 @@ pub fn parse_chain(json: &str) -> Result<Chain, String> {
         .iter()
         .map(|c| c.get("commit").and_then(|h| h.as_str()).map(str::to_string).ok_or("root log: a commit with no hash"))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Chain { commits, pruned: v.get("pruned").and_then(|p| p.as_str()).map(str::to_string) })
+    Ok(Chain { commits, gone: v.get("gone").and_then(|p| p.as_str()).map(str::to_string) })
 }
 
 /// A ref of the actor in its model.
@@ -347,11 +354,29 @@ pub struct Own {
     pub target: String,
 }
 
+/// A tag or a pin that a command in flight at an earlier crash may still
+/// make. A writer of a tag or a pin saves the tag in `committing` of its
+/// lease before the create-once swap; when the writer dies between the two,
+/// a later end of its dead lease makes the tag (`finish_tag` of the engine:
+/// a collector, also the offline gc after the ref check). So the ref can
+/// come in any later round, with the name and the kind of that command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Maybe {
+    pub name: String,
+    pub kind: String,
+}
+
+/// The first word of a [`Maybe`] line. The name is the last word, not the
+/// third: `crash.sh` takes the first word of each line whose third word is
+/// `tag` or `pin` as the ID of a ref to mount.
+const MAYBE: &str = "maybe";
+
 /// Parses a model of the actor: one line `<ref id> <name> <kind> <target>`
-/// per ref.
+/// per ref. The [`Maybe`] lines are not refs ([`parse_maybe`]).
 pub fn parse_model(text: &str) -> Result<Vec<Own>, String> {
     text.lines()
         .enumerate()
+        .filter(|(_, l)| l.split(' ').next() != Some(MAYBE))
         .map(|(i, l)| match l.split(' ').collect::<Vec<_>>().as_slice() {
             [id, name, kind, target] if [id, name, kind, target].iter().all(|x| !x.is_empty()) => {
                 Ok(Own { id: id.to_string(), name: name.to_string(), kind: kind.to_string(), target: target.to_string() })
@@ -364,6 +389,24 @@ pub fn parse_model(text: &str) -> Result<Vec<Own>, String> {
 /// The text of a model.
 pub fn model_text(m: &[Own]) -> String {
     m.iter().map(|o| format!("{} {} {} {}\n", o.id, o.name, o.kind, o.target)).collect()
+}
+
+/// Parses the [`Maybe`] lines of a model: `maybe <kind> <name>`, the kind
+/// `tag` or `pin`.
+pub fn parse_maybe(text: &str) -> Result<Vec<Maybe>, String> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| l.split(' ').next() == Some(MAYBE))
+        .map(|(i, l)| match l.split(' ').collect::<Vec<_>>().as_slice() {
+            [_, kind @ ("tag" | "pin"), name] if is_actor_name(name) => Ok(Maybe { name: name.to_string(), kind: kind.to_string() }),
+            _ => Err(format!("model line {}: not `{MAYBE} <tag|pin> <name>`: {l}", i + 1)),
+        })
+        .collect()
+}
+
+/// The text of the [`Maybe`] lines of a model.
+pub fn maybe_text(m: &[Maybe]) -> String {
+    m.iter().map(|x| format!("{MAYBE} {} {}\n", x.kind, x.name)).collect()
 }
 
 /// A name of the actor: `r<digits>-<digits>` or `c<digits>-<digits>`.
@@ -382,6 +425,10 @@ pub struct Outcome {
     pub reasons: Vec<String>,
     /// The refs of the actor in the listing, in listing order.
     pub model_out: Vec<Own>,
+    /// The tags and pins that may still come ([`Maybe`]): those of the
+    /// model in that are not listed, and the one of the command in flight
+    /// when it is not listed.
+    pub maybe_out: Vec<Maybe>,
     /// The `D` count.
     pub d: usize,
     /// The `S` count.
@@ -434,7 +481,7 @@ pub fn commit_rule(h: &str, before: &str, chain: &Chain, links: &Links) -> Resul
     if chain.commits.iter().any(|c| c == before) {
         return Err(lost());
     }
-    let Some(pruned) = &chain.pruned else {
+    let Some(pruned) = &chain.gone else {
         return Err(format!("the acknowledged commit {h} is not in the chain of main ({} commits, to the first commit)", chain.commits.len()));
     };
     if pruned == h {
@@ -470,14 +517,16 @@ pub fn commit_rule(h: &str, before: &str, chain: &Chain, links: &Links) -> Resul
 ///   main in a copy of the crashed store, and `links`, the parent links of
 ///   the mount log;
 /// - the one command in flight (an `S` with no `D` or `E`, or an `E` with a
-///   `Gone` text) may have run or not;
+///   `Gone` text) may have run or not; a tag or a pin that it makes and that
+///   is not listed may still come later, so it goes to `maybe_out`
+///   ([`Maybe`]) until a check lists it;
 /// - an `E` with another text is a fault;
 /// - a ref of the model in (earlier rounds) that this journal did not
 ///   remove is still there, with its kind and target;
 /// - no ref of the actor is there that the actor did not make: each listed
-///   actor name is in the model in, has a `D`, or is the name of the
-///   command in flight.
-pub fn check(steps: &[Step], listing: &[Listed], model_in: &[Own], chain: Option<&Chain>, links: &Links) -> Outcome {
+///   actor name is in the model in, has a `D`, is the name of the
+///   command in flight, or is a [`Maybe`] of `maybe_in` with its kind.
+pub fn check(steps: &[Step], listing: &[Listed], model_in: &[Own], maybe_in: &[Maybe], chain: Option<&Chain>, links: &Links) -> Outcome {
     let mut o = Outcome { s: steps.len(), ..Outcome::default() };
     let listed = |id: &str| listing.iter().find(|l| l.id == id);
     // The refs that this journal made or removed for certain, its
@@ -568,11 +617,24 @@ pub fn check(steps: &[Step], listing: &[Listed], model_in: &[Own], chain: Option
     let inflight_name = inflight.and_then(RefOp::made).map(|(n, _)| n);
     for l in listing {
         let Some(name) = l.name.as_deref().filter(|n| is_actor_name(n)) else { continue };
-        let known = model_in.iter().any(|m| m.id == l.id) || made.iter().any(|m| m.id == l.id) || inflight_name == Some(name);
+        let known = model_in.iter().any(|m| m.id == l.id)
+            || made.iter().any(|m| m.id == l.id)
+            || inflight_name == Some(name)
+            || maybe_in.iter().any(|m| m.name == name && m.kind == l.kind);
         if !known {
             o.reasons.push(format!("ref {} ({name}) was not made by the actor", l.id));
         }
         o.model_out.push(Own { id: l.id.clone(), name: name.to_string(), kind: l.kind.clone(), target: l.target.clone() });
+    }
+    // A branch is made in one swap; a tag or a pin of a dead writer can come
+    // after this check (see [`Maybe`]).
+    let not_listed = |name: &str| !listing.iter().any(|l| l.name.as_deref() == Some(name));
+    o.maybe_out = maybe_in.iter().filter(|m| not_listed(&m.name)).cloned().collect();
+    if let Some((name, kind)) = inflight.and_then(RefOp::made)
+        && matches!(kind, "tag" | "pin")
+        && not_listed(name)
+    {
+        o.maybe_out.push(Maybe { name: name.to_string(), kind: kind.to_string() });
     }
     for (k, h, before) in commits {
         match chain.map(|c| commit_rule(h, before, c, links)) {
@@ -583,6 +645,11 @@ pub fn check(steps: &[Step], listing: &[Listed], model_in: &[Own], chain: Option
         }
     }
     o
+}
+
+/// The text of the model that the next round reads, from a check that passed.
+pub fn next_model(o: &Outcome) -> String {
+    model_text(&o.model_out) + &maybe_text(&o.maybe_out)
 }
 
 /// The setup tag (31-REVIEW IN-06): exactly one ref has the name `name`;
@@ -607,7 +674,7 @@ pub fn check_tag(listing: &[Listed], name: &str, target: &str) -> Result<(), Str
 /// `--ref main` or the hash of `t0` (`t0_target`) or of a tag of the actor
 /// (half and half). The `before` of a commit is empty: the actor reads it
 /// just before the command.
-pub fn draw(rng: &mut Rng, own: &[Own], t0_target: &str, round: u64, k: u64) -> RefOp {
+pub fn draw(rng: &mut Rng, own: &[Own], main: &str, t0_target: &str, round: u64, k: u64) -> RefOp {
     let name = format!("r{round}-{k}");
     let refs: Vec<&Own> = own.iter().filter(|o| o.kind != "pin").collect();
     let pins: Vec<&Own> = own.iter().filter(|o| o.kind == "pin").collect();
@@ -627,7 +694,7 @@ pub fn draw(rng: &mut Rng, own: &[Own], t0_target: &str, round: u64, k: u64) -> 
             let tag = rng.below(2) == 0;
             let i = pick(rng, own.len() + 2);
             let source = match i {
-                0 => "main".to_string(),
+                0 => main.to_string(),
                 1 => "t0".to_string(),
                 _ => own[i - 2].id.clone(),
             };
@@ -725,13 +792,15 @@ pub struct ActorArgs<'a> {
     pub round: u64,
     pub journal: &'a Path,
     pub model_in: &'a Path,
+    /// The name of the mounted branch (the name of the host; the actor calls it main).
+    pub main: &'a str,
     pub daemon_pid: u32,
     /// The target of the setup tag `t0`, for `pin add <hash>`.
     pub tag_target: &'a str,
 }
 
 /// The arguments of the command line of `op` (after `slicefs --json`).
-pub fn command_args(op: &RefOp, store: &Path, round: u64, k: u64) -> Vec<std::ffi::OsString> {
+pub fn command_args(op: &RefOp, store: &Path, main: &str, round: u64, k: u64) -> Vec<std::ffi::OsString> {
     let (group, verb) = match op {
         RefOp::Create { .. } => ("root", "create"),
         RefOp::Clone { .. } => ("root", "clone"),
@@ -754,7 +823,7 @@ pub fn command_args(op: &RefOp, store: &Path, round: u64, k: u64) -> Vec<std::ff
         RefOp::Delete { id } | RefOp::PinRm { id } => add(&[id]),
         RefOp::Commit { .. } => add(&["-m", &msg]),
         RefOp::Snapshot { name, .. } => add(&["-m", &msg, "--snapshot", "--name", name]),
-        RefOp::PinRef { name } => add(&["--ref", "main", "--name", name]),
+        RefOp::PinRef { name } => add(&["--ref", main, "--name", name]),
         RefOp::PinHash { name, hash } => add(&[hash, "--name", name]),
     }
     a
@@ -776,8 +845,8 @@ pub fn printed(op: &RefOp, stdout: &str) -> Option<Vec<String>> {
 
 /// The target of main now, from `root log` (no lock, no ctl request), or
 /// `-` when it does not read.
-fn main_target(bin: &Path, store: &Path) -> String {
-    slicefs(bin, &["--json".as_ref(), "root".as_ref(), "log".as_ref(), store.as_os_str(), "main".as_ref()])
+fn main_target(bin: &Path, store: &Path, main: &str) -> String {
+    slicefs(bin, &["--json".as_ref(), "root".as_ref(), "log".as_ref(), store.as_os_str(), main.as_ref()])
         .and_then(|out| parse_chain(&out))
         .ok()
         .and_then(|c| c.commits.into_iter().next())
@@ -801,9 +870,9 @@ pub fn run_actor(a: &ActorArgs) -> Result<u8, String> {
     let mut k = 0;
     loop {
         k += 1;
-        let mut op = draw(&mut rng, &own, a.tag_target, a.round, k);
+        let mut op = draw(&mut rng, &own, a.main, a.tag_target, a.round, k);
         if let RefOp::Commit { before } | RefOp::Snapshot { before, .. } = &mut op {
-            *before = main_target(a.bin, a.store);
+            *before = main_target(a.bin, a.store, a.main);
         }
         // The check comes last, just before the command (the `root log` of
         // a commit takes time). It ends the actor when the daemon ended
@@ -814,7 +883,7 @@ pub fn run_actor(a: &ActorArgs) -> Result<u8, String> {
         w.start(k, &op).map_err(jerr)?;
         let out = Command::new(a.bin)
             .arg("--json")
-            .args(command_args(&op, a.store, a.round, k))
+            .args(command_args(&op, a.store, a.main, a.round, k))
             .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("{}: {e}", a.bin.display()))?;
@@ -853,6 +922,8 @@ pub struct CheckArgs<'a> {
     pub model_out: &'a Path,
     pub tag_name: &'a str,
     pub tag_target: &'a str,
+    /// The name of the mounted branch.
+    pub main: &'a str,
     /// A scratch copy of the crashed store, made before the remount: the
     /// chain of main for [`commit_rule`].
     pub crashed: Option<&'a Path>,
@@ -884,12 +955,13 @@ pub fn run_check(a: &CheckArgs) -> Result<u8, String> {
     };
     let text = std::fs::read_to_string(a.model_in).map_err(|e| format!("{}: {e}", a.model_in.display()))?;
     let model_in = parse_model(&text).map_err(|e| format!("{}: {e}", a.model_in.display()))?;
+    let maybe_in = parse_maybe(&text).map_err(|e| format!("{}: {e}", a.model_in.display()))?;
     let list = slicefs(a.bin, &["--json".as_ref(), "root".as_ref(), "list".as_ref(), a.store.as_os_str()]).map_err(|e| format!("root list: {e}"))?;
     let listing = parse_listing(&list)?;
     let mut early = Vec::new();
     let chain = match a.crashed {
         None => None,
-        Some(dir) => match slicefs(a.bin, &["--json".as_ref(), "root".as_ref(), "log".as_ref(), dir.as_os_str(), "main".as_ref()])
+        Some(dir) => match slicefs(a.bin, &["--json".as_ref(), "root".as_ref(), "log".as_ref(), dir.as_os_str(), a.main.as_ref()])
             .and_then(|out| parse_chain(&out))
         {
             Ok(c) => Some(c),
@@ -903,7 +975,7 @@ pub fn run_check(a: &CheckArgs) -> Result<u8, String> {
         None => Links::new(),
         Some(p) => File::open(p).and_then(|f| parse_links(io::BufReader::new(f))).map_err(|e| format!("{}: {e}", p.display()))?,
     };
-    let mut o = check(&steps, &listing, &model_in, chain.as_ref(), &links);
+    let mut o = check(&steps, &listing, &model_in, &maybe_in, chain.as_ref(), &links);
     o.reasons.extend(early);
     for l in &listing {
         if let Err(e) = slicefs(a.bin, &["root".as_ref(), "log".as_ref(), a.store.as_os_str(), l.id.as_ref()]) {
@@ -919,14 +991,15 @@ pub fn run_check(a: &CheckArgs) -> Result<u8, String> {
         }
         return Ok(1);
     }
-    std::fs::write(a.model_out, model_text(&o.model_out)).map_err(|e| format!("{}: {e}", a.model_out.display()))?;
+    std::fs::write(a.model_out, next_model(&o)).map_err(|e| format!("{}: {e}", a.model_out.display()))?;
     println!(
-        "refs-check: pass d={} s={} inflight={} refs={} linked={}",
+        "refs-check: pass d={} s={} inflight={} refs={} linked={} maybe={}",
         o.d,
         o.s,
         o.inflight.unwrap_or("-"),
         listing.len(),
-        o.linked
+        o.linked,
+        o.maybe_out.len()
     );
     Ok(0)
 }
@@ -947,11 +1020,11 @@ mod tests {
     /// given refs `(id, name, kind, target)`.
     fn listing4(refs: &[(&str, &str, &str, &str)]) -> String {
         let mut rows = vec![
-            format!(r#"{{"id":"{MAIN}","kind":"branch","name":"main","target":"aa","default":true}}"#),
-            format!(r#"{{"id":"{T0}","kind":"tag","name":"t0","target":"a0","default":false}}"#),
+            format!(r#"{{"id":"{MAIN}","kind":"branch","name":"main","target":"aa"}}"#),
+            format!(r#"{{"id":"{T0}","kind":"tag","name":"t0","target":"a0"}}"#),
         ];
         for (id, name, kind, target) in refs {
-            rows.push(format!(r#"{{"id":"{id}","kind":"{kind}","name":"{name}","target":"{target}","default":false}}"#));
+            rows.push(format!(r#"{{"id":"{id}","kind":"{kind}","name":"{name}","target":"{target}"}}"#));
         }
         format!(r#"{{"schema":1,"refs":[{}]}}"#, rows.join(","))
     }
@@ -962,7 +1035,7 @@ mod tests {
     }
 
     fn run(journal: &str, refs: &[(&str, &str)], model_in: &str) -> Outcome {
-        check(&parse(journal).unwrap(), &parse_listing(&listing(refs)).unwrap(), &parse_model(model_in).unwrap(), None, &Links::new())
+        check(&parse(journal).unwrap(), &parse_listing(&listing(refs)).unwrap(), &parse_model(model_in).unwrap(), &parse_maybe(model_in).unwrap(), None, &Links::new())
     }
 
     fn run4(journal: &str, refs: &[(&str, &str, &str, &str)], model_in: &str, chain: Option<&Chain>) -> Outcome {
@@ -970,7 +1043,7 @@ mod tests {
     }
 
     fn run5(journal: &str, refs: &[(&str, &str, &str, &str)], model_in: &str, chain: Option<&Chain>, links: &Links) -> Outcome {
-        check(&parse(journal).unwrap(), &parse_listing(&listing4(refs)).unwrap(), &parse_model(model_in).unwrap(), chain, links)
+        check(&parse(journal).unwrap(), &parse_listing(&listing4(refs)).unwrap(), &parse_model(model_in).unwrap(), &parse_maybe(model_in).unwrap(), chain, links)
     }
 
     fn has(o: &Outcome, part: &str) -> bool {
@@ -978,7 +1051,7 @@ mod tests {
     }
 
     fn chain(commits: &[&str], pruned: Option<&str>) -> Chain {
-        Chain { commits: commits.iter().map(|c| c.to_string()).collect(), pruned: pruned.map(str::to_string) }
+        Chain { commits: commits.iter().map(|c| c.to_string()).collect(), gone: pruned.map(str::to_string) }
     }
 
     /// The links of a mount log: `(commit, parent)`.
@@ -1038,7 +1111,7 @@ mod tests {
         assert_eq!(steps.len(), 1, "a cut S: the command did not start");
         let steps = parse(&format!("S 1 create r1-1\nD 1 {}", &A[..10])).unwrap();
         assert_eq!(steps[0].end, End::Open, "a cut D: the command is in flight");
-        let o = check(&steps, &parse_listing(&listing(&[])).unwrap(), &[], None, &Links::new());
+        let o = check(&steps, &parse_listing(&listing(&[])).unwrap(), &[], &[], None, &Links::new());
         assert!(o.pass(), "{:?}", o.reasons);
         assert_eq!(o.inflight, Some("create"));
     }
@@ -1201,6 +1274,53 @@ mod tests {
         assert!(o.model_out.is_empty());
     }
 
+    /// Crash run 48462605597, rounds 19 and 20: a snapshot, a tag clone or a
+    /// pin add in flight at a kill can make its ref after the check of its
+    /// round. Its writer saved the tag in `committing` of its lease before the
+    /// create-once swap, and a later end of that dead lease (`finish_tag`; in
+    /// the crash run, the offline gc after the ref check) makes the tag. A
+    /// later round accepts a ref with that name and kind.
+    #[test]
+    fn a_tag_or_pin_in_flight_at_a_crash_may_come_in_a_later_round() {
+        for (s, name, kind) in [
+            ("snapshot c19-62 aa", "c19-62", "tag"),
+            ("clone-tag r19-62 main", "r19-62", "tag"),
+            ("pin-ref r19-62", "r19-62", "pin"),
+            ("pin-hash r19-62 a0", "r19-62", "pin"),
+        ] {
+            // Round 19: the command is in flight, and its ref is not there.
+            let r19 = run4(&format!("S 1 {s}\n"), &[], "", Some(&chain(&["aa"], None)));
+            assert!(r19.pass(), "{s}: {:?}", r19.reasons);
+            let m20 = next_model(&r19);
+            // Round 20 (no command of the actor): the ref is there now.
+            let r20 = run4("", &[(A, name, kind, "h1")], &m20, None);
+            assert!(r20.pass(), "{s}: {:?}", r20.reasons);
+            assert_eq!(r20.model_out, parse_model(&format!("{A} {name} {kind} h1\n")).unwrap());
+            // From then on it is a ref of the model, which must stay.
+            let r21 = run4("", &[], &next_model(&r20), None);
+            assert!(has(&r21, &format!("ref {A} ({name}) of an earlier round is gone")), "{s}: {:?}", r21.reasons);
+            // The ref can also come only in round 21.
+            let r20 = run4("", &[], &m20, None);
+            assert!(r20.pass(), "{s}: {:?}", r20.reasons);
+            let r21 = run4("", &[(A, name, kind, "h1")], &next_model(&r20), None);
+            assert!(r21.pass(), "{s}: {:?}", r21.reasons);
+            // A ref of that name and another kind is not the ref of the command.
+            let other = if kind == "tag" { "pin" } else { "tag" };
+            let o = run4("", &[(A, name, other, "h1")], &m20, None);
+            assert!(has(&o, &format!("ref {A} ({name}) was not made by the actor")), "{s}: {:?}", o.reasons);
+        }
+        // A name that no command had in flight still fails.
+        let r19 = run4("S 1 snapshot c19-62 aa\n", &[], "", Some(&chain(&["aa"], None)));
+        let o = run4("", &[(A, "c19-61", "tag", "h1")], &next_model(&r19), None);
+        assert!(has(&o, &format!("ref {A} (c19-61) was not made by the actor")), "{:?}", o.reasons);
+        // A branch is made in one swap: a create in flight with no ref at
+        // the check makes no ref later.
+        let r19 = run("S 1 create r19-62\n", &[], "");
+        assert!(r19.pass(), "{:?}", r19.reasons);
+        let o = run("", &[(A, "r19-62")], &next_model(&r19));
+        assert!(has(&o, &format!("ref {A} (r19-62) was not made by the actor")), "{:?}", o.reasons);
+    }
+
     /// CONTEXT [Oracle] 4, the snapshot: its tag is listed at the printed
     /// commit, and the commit passes the commit rule.
     #[test]
@@ -1312,12 +1432,12 @@ mod tests {
         assert_eq!(l[0].name, None);
         assert!(parse_listing("not json").is_err());
         assert!(parse_listing(r#"{"schema":1}"#).is_err());
-        let c = parse_chain(r#"{"schema":1,"ref":"x","commits":[{"commit":"h2","time":1,"node":"00","message":null},{"commit":"h1","time":1,"node":"00","message":"m"}],"pruned":"h0"}"#).unwrap();
+        let c = parse_chain(r#"{"schema":1,"ref":"x","commits":[{"commit":"h2","time":1,"node":"00","message":null},{"commit":"h1","time":1,"node":"00","message":"m"}],"gone":"h0"}"#).unwrap();
         assert_eq!(c, chain(&["h2", "h1"], Some("h0")));
-        let c = parse_chain(r#"{"schema":1,"ref":"x","commits":[{"commit":"h1","time":1,"node":"00","message":null}],"pruned":null}"#).unwrap();
+        let c = parse_chain(r#"{"schema":1,"ref":"x","commits":[{"commit":"h1","time":1,"node":"00","message":null}],"gone":null}"#).unwrap();
         assert_eq!(c, chain(&["h1"], None));
-        assert!(parse_chain(r#"],"pruned":"h0"}"#).is_err());
-        assert!(parse_chain(r#"{"commits":[{"time":1}],"pruned":null}"#).is_err());
+        assert!(parse_chain(r#"],"gone":"h0"}"#).is_err());
+        assert!(parse_chain(r#"{"commits":[{"time":1}],"gone":null}"#).is_err());
     }
 
     #[test]
@@ -1328,6 +1448,16 @@ mod tests {
         assert!(parse_model("").unwrap().is_empty());
         assert!(parse_model("only-an-id\n").is_err());
         assert!(parse_model(&format!("{A} r1-1\n")).is_err(), "the 36-03 form");
+        // The maybe lines: not refs, and with the name last (crash.sh reads
+        // the third word of a line as the kind of a ref to mount).
+        let text = format!("{A} r1-1 branch bb\nmaybe tag c19-62\nmaybe pin r19-7\n");
+        assert_eq!(parse_model(&text).unwrap().len(), 1);
+        let maybe = parse_maybe(&text).unwrap();
+        assert_eq!(maybe, vec![Maybe { name: "c19-62".into(), kind: "tag".into() }, Maybe { name: "r19-7".into(), kind: "pin".into() }]);
+        assert_eq!(maybe_text(&maybe), "maybe tag c19-62\nmaybe pin r19-7\n");
+        for bad in ["maybe branch r1-1", "maybe tag main", "maybe tag", "maybe c19-62 tag"] {
+            assert!(parse_maybe(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1369,7 +1499,7 @@ mod tests {
             let mut mine: Vec<Own> = Vec::new();
             for k in 1..200 {
                 let full = mine.len() >= BOUND;
-                let op = draw(&mut rng2, &mine, "a0", 3, k);
+                let op = draw(&mut rng2, &mine, "main", "a0", 3, k);
                 match &op {
                     RefOp::Delete { id } => assert!(mine.iter().any(|o| o.id == *id && o.kind != "pin"), "{op:?}"),
                     RefOp::PinRm { id } => assert!(mine.iter().any(|o| o.id == *id && o.kind == "pin"), "{op:?}"),
@@ -1387,7 +1517,7 @@ mod tests {
                     }
                     _ => assert!(!full, "{op:?} at the bound"),
                 }
-                let args: Vec<String> = command_args(&op, Path::new("/s"), 3, k).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+                let args: Vec<String> = command_args(&op, Path::new("/s"), "main", 3, k).iter().map(|a| a.to_string_lossy().into_owned()).collect();
                 assert!(!(args[1] == "delete" && (args[3] == "main" || args[3] == "t0")), "{args:?}");
                 if args[1] == "commit" {
                     // No REF argument: the mounted ref (main), never a tag or a pin.
@@ -1415,7 +1545,7 @@ mod tests {
         let mut count = std::collections::BTreeMap::<&str, usize>::new();
         let n = 20_000;
         for k in 1..=n {
-            let op = draw(&mut rng, &mine, "a0", 1, k);
+            let op = draw(&mut rng, &mine, "main", "a0", 1, k);
             *count.entry(class_of(op.label())).or_default() += 1;
             if let Some(rid) = op.removed() {
                 mine.retain(|o| o.id != rid);
@@ -1430,7 +1560,7 @@ mod tests {
         // Both kinds of clone and of pin add.
         let mut rng = Rng::new(5);
         let some = own(4, &["branch", "tag"]);
-        let labels: Vec<&str> = (0..2000).map(|k| draw(&mut rng, &some, "a0", 1, k).label()).collect();
+        let labels: Vec<&str> = (0..2000).map(|k| draw(&mut rng, &some, "main", "a0", 1, k).label()).collect();
         for l in ["clone", "clone-tag", "pin-ref", "pin-hash", "snapshot", "commit"] {
             assert!(labels.contains(&l), "{l}");
         }
@@ -1439,7 +1569,7 @@ mod tests {
     #[test]
     fn the_command_lines() {
         let s = Path::new("/s");
-        let line = |op: RefOp| command_args(&op, s, 2, 5).iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        let line = |op: RefOp| command_args(&op, s, "main", 2, 5).iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
         assert_eq!(line(RefOp::Create { name: "r2-5".into() }), "root create /s --name r2-5");
         assert_eq!(line(RefOp::Clone { name: "r2-5".into(), tag: false, source: "main".into() }), "root clone /s main --name r2-5");
         assert_eq!(line(RefOp::Clone { name: "r2-5".into(), tag: true, source: A.into() }), format!("root clone /s {A} --name r2-5 --kind tag"));
@@ -1459,7 +1589,7 @@ mod tests {
         assert_eq!(printed(&create, &format!(r#"{{"id":"{A}","target":"bb"}}"#)), Some(vec![A.into(), "bb".into()]));
         assert_eq!(printed(&create, "not json"), None);
         let del = RefOp::Delete { id: A.into() };
-        assert_eq!(printed(&del, &format!(r#"{{"deleted":"{A}","last_commit":"bb","gc":null}}"#)), Some(vec![A.into()]));
+        assert_eq!(printed(&del, &format!(r#"{{"deleted":"{A}","last_commit":"bb"}}"#)), Some(vec![A.into()]));
         let commit = RefOp::Commit { before: "aa".into() };
         assert_eq!(printed(&commit, &format!(r#"{{"ref":"{MAIN}","commit":"h1","new":true,"tag":null}}"#)), Some(vec!["h1".into()]));
         let snap = RefOp::Snapshot { name: "c1-1".into(), before: "aa".into() };
@@ -1495,19 +1625,18 @@ mod tests {
         assert_eq!(class_of("pin-hash"), "pin-add");
         assert_eq!(class_of("pin-ref"), "pin-add");
         assert_eq!(class_of("snapshot"), "snapshot");
-        // Each label of the actor has a class of CLASSES, or is create or delete.
-        for (_, label) in &cases[..9] {
-            let c = class_of(label);
-            assert!(CLASSES.contains(&c) || c == "create" || c == "delete", "{label}");
+        // Only a commit goes through the spool of the mount: both its labels have a class of CLASSES.
+        for label in ["commit", "snapshot"] {
+            assert!(CLASSES.contains(&class_of(label)), "{label}");
         }
     }
 
     #[test]
     fn the_class_of_a_round() {
-        assert_eq!(want_of(0), "clone");
-        assert_eq!(want_of(4), "pin-rm");
-        assert_eq!(want_of(5), "clone");
-        let mut seen: Vec<&str> = (0..5).map(want_of).collect();
+        assert_eq!(want_of(0), "commit");
+        assert_eq!(want_of(1), "snapshot");
+        assert_eq!(want_of(2), "commit");
+        let mut seen: Vec<&str> = (0..2).map(want_of).collect();
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), CLASSES.len());

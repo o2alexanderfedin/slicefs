@@ -1,6 +1,6 @@
 //! The error type of the engine.
 
-use chunk_store::ObjectId;
+use object_core::ObjectId;
 use std::fmt;
 use storage::{ErrorKind, StoreError};
 
@@ -20,6 +20,9 @@ pub enum Error {
     BranchBusy,
     /// Another collector runs.
     CollectorBusy,
+    /// The caller asked a long call to stop (`collect_until`). The store is
+    /// whole.
+    Stopped,
     /// The tag or the branch does not exist.
     NotFound,
     /// Published data is damaged or missing.
@@ -28,6 +31,9 @@ pub enum Error {
     Missing(ObjectId),
     /// The call is wrong.
     BadInput(String),
+    /// A put waited this long for a free upload slot (`Tuning::slot_wait`).
+    /// Nothing is lost and the writer works: the same call can be tried again.
+    Busy(std::time::Duration),
     /// The store does not say if the publish worked. Make the same call again.
     /// When this process ends, the collector finishes a tag, and the branch
     /// shows if the commit is there.
@@ -76,10 +82,12 @@ impl fmt::Display for Error {
             Error::NameTaken => f.write_str("the name is taken, or was used before"),
             Error::BranchBusy => f.write_str("another writer has this branch"),
             Error::CollectorBusy => f.write_str("another collector runs"),
+            Error::Stopped => f.write_str("the call was stopped"),
             Error::NotFound => f.write_str("it does not exist"),
             Error::Corrupt(what) => write!(f, "damaged data: {what}"),
             Error::Missing(id) => write!(f, "object {} is not there", id.to_hex()),
             Error::BadInput(why) => f.write_str(why),
+            Error::Busy(d) => write!(f, "all upload slots stayed busy for {} ms", d.as_millis()),
             Error::Unfinished(e) => write!(f, "nobody knows if the publish worked: {e}"),
         }
     }

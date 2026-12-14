@@ -8,13 +8,14 @@
 //! This binary has its own allocator, so it holds exactly one test: no other
 //! test can allocate at the same time.
 
+mod common;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use metadata::store::DictMetadataStore;
-use metadata::store_io::StoreIo;
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_traits::metadata::MetadataStore;
@@ -137,9 +138,9 @@ fn expected(kind: BaseKind, writes: &[W], off: u64, n: usize) -> Vec<u8> {
 
 /// A disk store with a per-op write log (as the mount does by default).
 fn new_fs(store: &Path) -> SliceFsFilesystem {
-    std::fs::create_dir_all(store.join("segments")).unwrap();
-    let wal = create_wal(WalConfig::PerOp, store, 1).unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(store).unwrap()));
+    let (io, log) = common::small_pack_io_branch(store);
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(WalConfig::PerOp, log).unwrap();
     let mut meta = DictMetadataStore::new(io.clone());
     meta.set_wal(wal);
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
@@ -205,8 +206,6 @@ fn run_case(kind: BaseKind, size: u64) -> usize {
             fs.commit_cut().unwrap();
             assert_eq!(fs.test_rebase_count(), c, "a commit never rebases");
             relog = fs.test_last_relog_bytes();
-            let (_gc, _boundary) = fs.gc_start().unwrap();
-            fs.content().gc_abort();
         }
     }
     for &off in &reads {

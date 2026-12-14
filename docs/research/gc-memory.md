@@ -178,6 +178,7 @@ above, with item 4 as a quick fix). Also correct the "bounded RAM" text of
 engine itself, the data agrees with HASH-05: the dry-run heap is flat
 (75 to 95 MB, all at the store open), and the rewrite of a real run peaks
 below its GC step. The rewrite was not measured alone.
+For the decisions on index shards, a parallel GC walk and shards across nodes (#230), see [sharding.md](sharding.md).
 
 ## After the fix (#207)
 

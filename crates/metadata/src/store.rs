@@ -1,12 +1,12 @@
 //! `DictMetadataStore` — MetadataStore whose nodes are in the chunk store.
 //!
-//! The five metadata maps (`inode_data`, `dir_data`, `manifest_data`,
-//! `xattr_data`, `refcounts`) are prolly trees (`pmap`): a read goes to the
+//! The four metadata maps (`inode_data`, `dir_data`, `manifest_data`,
+//! `xattr_data`) are prolly trees (`pmap`): a read goes to the
 //! pending edits of the map's overlay, then to the tree through the node
 //! cache; no map is held whole in RAM. `commit()` applies the pending edits
-//! to each tree, stores the root record with the five new tree roots, syncs
-//! the chunk store, then writes a `RootUpdate` to the WAL for crash-safe
-//! ordering.
+//! to each tree, stores the root record with the four new tree roots and the
+//! commit object, syncs the chunk store, then commits the head to the branch
+//! (`WalStrategy::commit_head`) for crash-safe ordering.
 //!
 //! Locking order (always acquire in this order to prevent deadlocks):
 //!   `inode_alloc`, then one `inodes` overlay shard, then the `inodes`
@@ -18,10 +18,9 @@
 //!   shard, then a tree root lock. `begin_commit` holds `apply_lock` only
 //!   briefly: never across the write-log cut or a return to the file system.
 //!   A flush is never called with a shard lock held; it holds `apply_lock`
-//!   (`try_lock`) across its node reads and puts.
-//!   A refcount change (read-modify-write) holds one `refcounts` overlay
-//!   shard only for its check and edit (`MapTree::modify`); its tree read
-//!   runs with no lock held.
+//!   (`try_lock`) across its node reads and puts. `apply_lock` has `Rank::Apply`,
+//!   below `Rank::Store`, so the engine front (`assert_none_at_least(Rank::Store)`)
+//!   can run under it; no front call runs under a `Rank::Store` lock.
 //!   An inode change (`modify_inode`, `delete_inode`) is a
 //!   read-modify-write of the `inodes` tree: one overlay shard only for its
 //!   check and edit, the tree read with no lock held. `create_inode_at`
@@ -37,9 +36,8 @@
 //!   keys of the directory for a scan; the tree reads and the reads of the
 //!   scanned entries run with no lock held.
 //!   The test flush hook and the unit-test read hook of a tree (`pmap`,
-//!   `Rank::Store`) and the ref verify hook (`ref_verify_hook`) are leaves:
-//!   each is cloned or taken out and called with no tree lock held (the
-//!   verify hook, with no store lock at all).
+//!   `Rank::Store`) are leaves: each is cloned or taken out and called with
+//!   no tree lock held.
 //!   The commit stats lock (`last_stats`, `Rank::Store`, untimed) is a leaf: it
 //!   is set once at the end of a successful commit and cloned by
 //!   `last_commit_stats`; no other store-rank lock and no I/O runs under it.
@@ -54,15 +52,13 @@ use crate::store_io::{NodeRead, NodeReader, NodeWrite, NodeWriter};
 use chunk_store::ChunkStore;
 use slicefs_traits::metadata::{DirEntry, InodeId, InodeMeta, MetaError, MetadataStore};
 
-use crate::commit::{Commit, MAX_MESSAGE, read_commit, write_commit};
-use crate::registry::{RefEntry, RefId, RefKind, Registry, MAX_CHECKPOINT_BYTES, MAX_REFS};
-use crate::segment::RootState;
+use crate::commit::{Commit, View, MAX_MESSAGE, write_commit};
 use crate::store_io::StoreIo;
 use crate::pmap::{MapTree, Taken, TreeIo};
 use crate::wal::{Lsn, WalCut, WalEntry, WalError, WalStrategy};
 
 use crate::inode_alloc::InodeAlloc;
-use crate::dirent::{dir_range, entry_key, kind_of, DirKey, DirValue, KIND_DIR};
+use crate::dirent::{dir_range, entry_key, entry_key_bytes, kind_of, DirKey, DirValue, KIND_DIR};
 use crate::manifest::{intern_manifest, load_manifest};
 use crate::xattr::{fits_inline, xattr_range, XattrKey, XattrValue};
 
@@ -70,8 +66,8 @@ use crate::xattr::{fits_inline, xattr_range, XattrKey, XattrValue};
 const S_IFMT: u32 = 0o0_170_000;
 
 /// Byte layout of the root record that `commit` writes: fixed-width fields,
-/// little-endian. Each `*_DATA` field (and `REFCOUNTS`) is the root of the
-/// prolly tree of a map.
+/// little-endian. Each `*_DATA` field is the root of the prolly tree of a
+/// map.
 pub(crate) mod root_rec {
     use super::KEY_BYTES as D;
     pub const ROOT_DIR_INO: usize = 0;
@@ -80,10 +76,9 @@ pub(crate) mod root_rec {
     pub const DIR_DATA: usize = INODE_DATA + D;
     pub const MANIFEST_DATA: usize = DIR_DATA + D;
     pub const XATTR_DATA: usize = MANIFEST_DATA + D;
-    pub const REFCOUNTS: usize = XATTR_DATA + D;
-    pub const LOGICAL_BYTES: usize = REFCOUNTS + D;
+    pub const LOGICAL_BYTES: usize = XATTR_DATA + D;
     pub const INODE_COUNT: usize = LOGICAL_BYTES + 8;
-    /// Total size in bytes (197 with 33-byte keys).
+    /// Total size in bytes (164 with 33-byte keys).
     pub const SIZE: usize = INODE_COUNT + 8;
 }
 
@@ -118,7 +113,7 @@ pub enum CommitFault {
     BeforePreRootSync = 5,
     /// The commit object is written and its node write ended; the trees have
     /// no new roots and nothing is synced. A crash here leaves the previous
-    /// head and the whole registry, and a commit object that nothing names.
+    /// head, and a commit object that nothing names.
     AfterCommitObject = 6,
 }
 
@@ -131,7 +126,6 @@ pub enum TestTree {
     Dir,
     Manifest,
     Xattr,
-    Refcount,
 }
 
 /// The work one commit did on one map tree (see [`CommitStats`]).
@@ -156,7 +150,7 @@ pub struct CommitStats {
     pub nodes_read: u64,
     /// Nodes written: the tree applies plus the root record.
     pub nodes_written: u64,
-    /// Bytes written: the tree applies plus the 197-byte root record.
+    /// Bytes written: the tree applies plus the 164-byte root record.
     pub bytes_written: u64,
     /// Of `nodes_read`, the nodes the cache gave.
     pub cache_hits: u64,
@@ -190,9 +184,6 @@ pub struct PreparedCommit<'a> {
     /// The manifest tree at the cut and the edits taken from its overlay.
     manifest_root: chunk_store::ObjectId,
     manifest: Taken<u64, ObjectKey>,
-    /// The refcount tree at the cut and the edits taken from its overlay.
-    refcount_root: chunk_store::ObjectId,
-    refcounts: Taken<ObjectKey, u64>,
     /// The xattr tree at the cut and the edits taken from its overlay.
     xattr_root: chunk_store::ObjectId,
     xattrs: Taken<XattrKey, XattrValue>,
@@ -239,17 +230,38 @@ impl Drop for PreparedCommit<'_> {
     }
 }
 
-/// The name of a new entry: not empty, at most `NAME_MAX` bytes (so its key
-/// is at most 263 bytes, below `prolly::MAX_KEY`).
-fn check_name(name: &str) -> Result<(), MetaError> {
+/// The name rule (D-4 of phase 49, format 11): a name is raw bytes, UTF-8
+/// or not, and the rule is on bytes: 1 to `NAME_MAX` bytes (so its key is
+/// at most 263 bytes, below `prolly::MAX_KEY`), no 0 byte and no `/` byte
+/// (a name is one path part), not `.` or `..`. Every entry point that makes
+/// a name (the byte API and the `&str` API) checks it.
+fn check_name_bytes(name: &[u8]) -> Result<(), MetaError> {
     if name.is_empty() {
         return Err(MetaError::InvalidName("empty name".into()));
     }
     if name.len() > NAME_MAX {
         return Err(MetaError::NameTooLong(name.len()));
     }
+    if name.contains(&0) {
+        return Err(MetaError::InvalidName(format!("{}: a name has no 0 byte", shown(name))));
+    }
+    if name.contains(&b'/') {
+        return Err(MetaError::InvalidName(format!("{}: a name has no '/'", shown(name))));
+    }
+    if name == b"." || name == b".." {
+        return Err(MetaError::InvalidName(shown(name)));
+    }
     Ok(())
 }
+
+/// The name bytes `name` as text for an error (bytes that are not
+/// printable ASCII as `\xNN`).
+fn shown(name: &[u8]) -> String {
+    name.escape_ascii().to_string()
+}
+/// The callback of the byte listing: name bytes, child ino, type byte.
+pub type NameVisit<'a> = dyn FnMut(&[u8], InodeId, u8) -> ControlFlow<()> + 'a;
+
 const S_IFDIR: u32 = 0o0_040_000;
 
 /// Concrete `MetadataStore`; its nodes are in the chunk store (`StoreIo`).
@@ -279,11 +291,6 @@ pub struct DictMetadataStore {
     /// (`TREE_FLUSH`; tests lower it with `test_set_tree_flush`).
     tree_flush: AtomicUsize,
     put_error: sync::Mutex<Option<std::io::Error>>,
-    /// The first refcount change that a tree read error dropped (never
-    /// cleared): every later commit of this store fails before its install,
-    /// so no root holds the wrong count. A reload replays the write log on
-    /// the last good root, which applies the change again.
-    refcount_error: sync::Mutex<Option<String>>,
     /// Inode-number allocator.
     inode_alloc: sync::Mutex<InodeAlloc>,
     /// The inodes: a prolly tree (key: the ino, 8 bytes big endian; value:
@@ -314,7 +321,8 @@ pub struct DictMetadataStore {
     /// One tree apply at a time: a hot-path flush holds it (`try_lock`)
     /// across its node reads and puts; `begin_commit` takes it briefly to
     /// wait out a flush and set `prepared`; `finish_commit` takes it to
-    /// install the new roots. Rank::Store, untimed.
+    /// install the new roots. `Rank::Apply`, below `Rank::Store`: the engine
+    /// front runs under it (INT-06). Untimed.
     apply_lock: sync::Mutex<()>,
     /// A commit is between its cut and the install of its roots: flushes
     /// skip, so no edit after the cut reaches the committed roots. Read and
@@ -328,12 +336,6 @@ pub struct DictMetadataStore {
     /// Called in `commit()` after the metadata objects are synced and before
     /// the root is logged: makes the file content (chunk store) durable.
     pre_root_sync: sync::Mutex<Option<PreRootSync>>,
-    /// Reference counts for content `ObjectKey`s: a prolly tree (key: the
-    /// 33-byte content key; value: the count, 8 bytes little endian) and an
-    /// overlay (see `pmap`). Incremented when a manifest references a block;
-    /// decremented on manifest replacement or inode deletion. Its locks are
-    /// timed as `Site::Refcounts`.
-    refcounts: MapTree<ObjectKey, u64>,
     /// Running total of logical bytes — sum of all inode `size` fields.
     ///
     /// Updated atomically in `create_inode` (+size), `update_inode` (delta),
@@ -351,8 +353,8 @@ pub struct DictMetadataStore {
     wal: sync::Mutex<Option<Arc<dyn WalStrategy>>>,
     /// Count of failed appends to the write log, and the count that the last
     /// root covers. While they differ, the log may have a torn record, and
-    /// records after it cannot be read. Until the next commit (which starts
-    /// a new segment from the root), every `flush_wal` fails, so an fsync
+    /// records after it cannot be read. Until the next commit (whose head
+    /// covers the records before its cut), every `flush_wal` fails, so an fsync
     /// never reports durable what is not. A commit clears only the failures
     /// before its cut (#108).
     wal_fail_seq: AtomicU64,
@@ -374,141 +376,35 @@ pub struct DictMetadataStore {
     refs: sync::Mutex<RefState>,
     /// Test clock for the commit time, in Unix seconds (0: system time).
     clock_override: AtomicU64,
-    /// Test hook of a raw-hash `put_ref` (between the closure verify and the
-    /// publish) and of `put_ref_fresh` (before the publish)
-    /// (`test_set_ref_verify_hook`). A leaf lock: the hook is cloned
-    /// out and called with no lock held.
-    ref_verify_hook: sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
-/// A copy of the registry, the head and the registry epoch, taken under one
-/// `refs` lock hold (see [`DictMetadataStore::gc_capture`]).
-pub struct GcCapture {
-    pub registry: Registry,
-    pub head: Option<(ObjectKey, ObjectKey)>,
-    pub epoch: u64,
-}
-
-/// What a commit needs to name itself: the owner ref, the node id and the
-/// head (commit key, tree key). A store made by `new` or `load_from_root`
-/// is detached (owner NIL, node zero, no head) until `attach_refs`.
+/// What a commit needs to name itself: the node id and the head (commit key,
+/// tree key), and the note of the branch (the properties of the ref, see
+/// `names::Props`), which each commit copies. A store made by `new` or
+/// `load_from_root` is detached (node zero, no head, no note) until
+/// `attach_refs`.
 struct RefState {
-    owner: RefId,
     node_id: [u8; 16],
     head: Option<(ObjectKey, ObjectKey)>,
-    /// The refs of the store; every `RootUpdate` carries a checkpoint of it.
-    /// Empty when detached.
-    registry: Registry,
-    /// Grows by 1 on every `put_ref` and `del_ref` (a GC skip reads it).
-    epoch: u64,
-    /// Loaded by `load_from_root` and not attached yet: the store on disk
-    /// may have refs that this empty registry does not hold, so a commit
-    /// (its checkpoint would drop them) and a ref change are refused.
-    needs_attach: bool,
+    note: Vec<u8>,
+    /// The view of the next commit (`set_next_view`). The next commit takes
+    /// it, also when it writes no commit object.
+    next_view: Option<View>,
 }
 
 impl RefState {
     fn detached() -> Self {
-        RefState { owner: RefId::NIL, node_id: [0; 16], head: None, registry: Registry::new(), epoch: 0, needs_attach: false }
+        RefState { node_id: [0; 16], head: None, note: Vec::new(), next_view: None }
     }
 }
 
-/// What `DictMetadataStore::attach_refs` sets: the ref that owns the store,
-/// the node ID of the store (every commit object carries it) and its head,
-/// as `(commit key, tree key)`, and the registry that the last `RootUpdate`
-/// held.
+/// What `DictMetadataStore::attach_refs` sets: the node ID of the store (every
+/// commit object carries it), its head as `(commit key, tree key)`, and the
+/// note of the branch that each engine commit copies.
 pub struct RefsInit {
-    pub owner: RefId,
     pub node_id: [u8; 16],
     pub head: Option<(ObjectKey, ObjectKey)>,
-    pub registry: Registry,
-}
-
-/// Why `put_ref` or `del_ref` refused a change. The memory registry does not
-/// change. Every variant but `Store` writes no record; a `Store` error of a
-/// failed write-log sync may leave the record on disk, so the change may or
-/// may not survive a crash before the next commit (whose checkpoint settles it).
-#[derive(Debug, thiserror::Error)]
-pub enum RefChangeError {
-    /// The owner ref follows the head commit: only a commit moves it, and
-    /// it is never deleted (a store whose owner ref is gone or names another
-    /// commit does not mount).
-    #[error("registry change refused: ref {0} is the owner ref of this store; only a commit moves it")]
-    OwnerRef(RefId),
-    /// The default ref is not deleted.
-    #[error("registry change refused: ref {0} is the default ref")]
-    DefaultRef(RefId),
-    /// A ref target must be a commit object that the store holds (D3).
-    #[error(
-        "registry change refused: ref {id}{name}: target {target} is not a commit: {reason}",
-        name = name_suffix(name),
-        target = target.to_hex()
-    )]
-    NotACommit { id: RefId, name: Option<String>, target: ObjectKey, reason: String },
-    /// The commit of a raw-hash target is not whole: an object of its state
-    /// (a tree node, a manifest, a content object or a chunk) is missing or
-    /// damaged. A ref to it would point at lost data. Nothing changes
-    /// (protocol C step 3, phase 32). A read I/O error, a store wait
-    /// timeout or an index read error of a chunk check during the verify is
-    /// `Store` instead (review IN-06).
-    #[error(
-        "registry change refused: ref {id}{name}: target {target} is not whole in the store: {reason}",
-        name = name_suffix(name),
-        target = target.to_hex()
-    )]
-    TargetUnresolved { id: RefId, name: Option<String>, target: ObjectKey, reason: String },
-    /// A GC runs, and the target is neither the head commit nor the target
-    /// of a ref: the GC took its roots before this ref, so it may sweep
-    /// objects of the target. Nothing changes; retry after the GC (protocol
-    /// C, phase 32 research A2). `put_ref` gives it for a raw-hash target;
-    /// `put_ref_fresh` gives it when a GC began after `s0` and still runs at
-    /// the publish.
-    #[error(
-        "registry change refused: ref {id}{name}: a GC is running and target {target} is not the head and no ref names it; retry after the GC",
-        name = name_suffix(name),
-        target = target.to_hex()
-    )]
-    GcRunning { id: RefId, name: Option<String>, target: ObjectKey },
-    /// The GC state changed before the write of the ref, and no GC runs now
-    /// (else the error is `GcRunning`). `put_ref`: a GC began (and maybe
-    /// ended) during each of the verifies of a raw-hash target, so it gave
-    /// up at its retry limit (review WR-03, phase 32). `put_ref_fresh`: a GC
-    /// began after `s0` and ended before the publish. Nothing changes; retry
-    /// later.
-    #[error(
-        "registry change refused: ref {id}{name}: the GC state changed before the write of the ref to target {target} (a GC began or ran); retry later",
-        name = name_suffix(name),
-        target = target.to_hex()
-    )]
-    GcChangedDuringVerify { id: RefId, name: Option<String>, target: ObjectKey },
-    /// The store has no write log: the change would live in memory only.
-    #[error("registry change refused: this store has no write log")]
-    NoWriteLog,
-    /// The store was loaded with `load_from_root` and has no registry
-    /// attached (`attach_refs`).
-    #[error("registry change refused: this store has no registry attached")]
-    NotAttached,
-    /// The registry holds `MAX_REFS` refs already.
-    #[error("registry change refused: the registry holds {max} refs, the most it can hold")]
-    TooManyRefs { max: usize },
-    /// The checkpoint would be over `MAX_CHECKPOINT_BYTES`.
-    #[error("registry change refused: the registry checkpoint would be {len} bytes, over {max}")]
-    CheckpointTooLarge { len: usize, max: usize },
-    /// `update_ref` found no ref with this ID.
-    #[error("registry change refused: no ref {0}")]
-    NoRef(RefId),
-    /// The change function of `update_ref` refused the change; the text is
-    /// its own.
-    #[error("{0}")]
-    Refused(String),
-    /// An entry over the limits, or a write-log error.
-    #[error(transparent)]
-    Store(#[from] MetaError),
-}
-
-/// ` (name)` for the text of an error about a ref with a `name`, else empty.
-fn name_suffix(name: &Option<String>) -> String {
-    name.as_ref().map_or_else(String::new, |n| format!(" ({n})"))
+    pub note: Vec<u8>,
 }
 
 impl DictMetadataStore {
@@ -556,7 +452,6 @@ impl DictMetadataStore {
             unsynced_puts: AtomicU64::new(0),
             tree_flush: AtomicUsize::new(TREE_FLUSH),
             put_error: lk(put_error),
-            refcount_error: lk(None),
             inode_alloc: lk(InodeAlloc::new()).timed(Site::InodeAlloc),
             inodes,
             dirs,
@@ -564,11 +459,10 @@ impl DictMetadataStore {
             committed_changes: AtomicU64::new(0),
             manifest: MapTree::new("manifest_data", Site::ManifestData, empty),
             trees,
-            apply_lock: lk(()),
+            apply_lock: sync::Mutex::new(Rank::Apply, ()),
             prepared: AtomicBool::new(false),
             xattrs: MapTree::new("xattr_data", Site::XattrData, empty),
             pre_root_sync: lk(None),
-            refcounts: MapTree::new("refcounts", Site::Refcounts, empty),
             logical_bytes: AtomicU64::new(0),
             inode_count: AtomicU64::new(1),
             wal: lk(None).timed(Site::Wal),
@@ -580,7 +474,6 @@ impl DictMetadataStore {
             last_stats: lk(CommitStats::default()),
             refs: lk(RefState::detached()),
             clock_override: AtomicU64::new(0),
-            ref_verify_hook: lk(None),
         }
     }
 }
@@ -596,99 +489,6 @@ impl DictMetadataStore {
     /// Those methods acquire the same lock internally; double-locking will deadlock.
     pub fn io(&self) -> &Arc<Mutex<StoreIo>> {
         &self.io
-    }
-
-    /// Increment the reference count for `digest` by 1.
-    ///
-    /// Creates the entry (starting at 1) if it does not yet exist.
-    ///
-    /// Saturates at `u64::MAX` — blocks at `u64::MAX` are *immortal* and will
-    /// never be garbage-collected.  A tracing warning is emitted the first time
-    /// a block reaches saturation.
-    pub fn increment_refcount(&self, digest: &ObjectKey) {
-        self.changes.fetch_add(1, Ordering::Relaxed);
-        // A saturated count does not change.
-        if self.change_refcount(digest, |c| (c != u64::MAX).then(|| c + 1)) == Some(u64::MAX) {
-            tracing::warn!(
-                "refcount saturated for block — block is now immortal and will not be GC'd"
-            );
-        }
-    }
-
-    /// Decrement the reference count for `digest` by 1.
-    ///
-    /// Removes the entry entirely when the count reaches 0.
-    /// Does nothing if `digest` is not tracked (no edit is written).
-    ///
-    /// If the current count is `u64::MAX` (saturated / immortal), this is a
-    /// no-op — immortal blocks are never freed.
-    pub fn decrement_refcount(&self, digest: &ObjectKey) {
-        self.changes.fetch_add(1, Ordering::Relaxed);
-        self.change_refcount(digest, |c| (c != u64::MAX && c != 0).then(|| c - 1));
-    }
-
-    /// The read-modify-write of a count (the `pmap` protocol): `step` gets
-    /// the count of `digest` (0: no entry) and gives the new count, or
-    /// `None` to change nothing. A count of 0 is deleted. Gives the new
-    /// count if it changed. A tree read error is logged and the count does
-    /// not change; the error is kept in `refcount_error`, so no later
-    /// commit of this store succeeds.
-    fn change_refcount(&self, digest: &ObjectKey, step: impl Fn(u64) -> Option<u64>) -> Option<u64> {
-        let mut tree = None;
-        loop {
-            let done = self.refcounts.modify(*digest, tree.take(), |cur| match step(cur.unwrap_or(0)) {
-                Some(0) => (Some(None), Some(0)),
-                Some(n) => (Some(Some(n)), Some(n)),
-                None => (None, None),
-            });
-            if let Some(changed) = done {
-                if changed.is_some() {
-                    self.flush_trees();
-                }
-                return changed;
-            }
-            // Not in the overlay: read the tree with no lock held, then
-            // check again (a flush or commit between them retries).
-            match self.refcounts.read_with_generation(&self.trees, digest) {
-                Ok(t) => tree = Some(t),
-                Err(e) => {
-                    tracing::warn!("refcount of {digest:?}: {e}");
-                    let mut k = self.refcount_error.lock();
-                    if k.is_none() {
-                        *k = Some(format!("refcount of {digest:?}: {e}"));
-                    }
-                    return None;
-                }
-            }
-        }
-    }
-
-    /// Return the current reference count for `digest`, or `0` if not
-    /// tracked (or if the tree read fails: the error is logged).
-    pub fn get_refcount(&self, digest: &ObjectKey) -> u64 {
-        match self.refcounts.read(&self.trees, digest) {
-            Ok(c) => c.unwrap_or(0),
-            Err(e) => {
-                tracing::warn!("refcount of {digest:?}: {e}");
-                0
-            }
-        }
-    }
-
-    /// Return the number of blocks whose reference count has saturated at `u64::MAX`.
-    ///
-    /// Saturated blocks are *immortal* — they will never be garbage-collected.
-    /// A non-zero count here indicates the GC dead-letter queue has accumulated
-    /// blocks; this is surfaced as a warning in `slicefs scrub`.
-    ///
-    /// A scrub-time scan: one cursor over the whole refcount tree plus the
-    /// pending edits (`MapTree::for_each_value`), O(map) time and bounded
-    /// memory. Exact when no refcount changes meanwhile (a flush or a
-    /// commit during the scan does not change the result).
-    pub fn saturated_refcount_count(&self) -> Result<usize, MetaError> {
-        let mut n = 0;
-        self.refcounts.for_each_value(&self.trees, |c| n += usize::from(c == u64::MAX))?;
-        Ok(n)
     }
 
     /// Return the current logical byte total — the sum of all inode `size` fields.
@@ -766,6 +566,20 @@ impl DictMetadataStore {
         }
     }
 
+    /// Says that every record of the write log up to `upto` was applied by the
+    /// caller (see `WalStrategy::replayed`): the next commit covers them. The
+    /// mount calls it after it applied the requests of the journal. `None` or no write log: nothing.
+    pub fn note_replayed(&self, upto: Option<crate::wal::JournalLsn>) {
+        if let (Some(upto), Some(w)) = (upto, self.wal_handle()) {
+            w.replayed(upto);
+        }
+    }
+
+    /// The journal of the branch of the write log, for a replay.
+    pub fn branch_log(&self) -> Option<Arc<storage_engine::BranchLog>> {
+        self.wal_handle().and_then(|w| w.branch_log().cloned())
+    }
+
     /// Append a file system request to the write log (#20). Durable after the
     /// next `flush_wal` (fsync) or commit; a commit makes it part of a root.
     pub fn log_op(&self, bytes: Vec<u8>) {
@@ -790,7 +604,7 @@ impl DictMetadataStore {
     }
 
     /// Second half of `log_op`: write the records up to `lsn` out (PerOp:
-    /// into the segment file and the kernel). A request calls it after it
+    /// into the journal of the branch, no disk sync). A request calls it after it
     /// released its apply locks and before it replies. Does nothing for
     /// `None`.
     pub fn log_write_out(&self, lsn: Option<Lsn>) {
@@ -810,24 +624,10 @@ impl DictMetadataStore {
 
     /// The in-memory state is already correct. A failed append or write-out
     /// is reported by every later flush_wal (fsync) until the next commit
-    /// starts a new segment (#20).
+    /// (#20).
     fn note_wal_failure(&self, e: &WalError) {
         eprintln!("write log append failed (fsync fails until the next commit): {e}");
         self.wal_fail_seq.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Log a single WAL entry if a WAL strategy is configured.
-    ///
-    /// IMPORTANT: Do NOT hold any other Mutex when calling this — WAL I/O
-    /// may block and holding dict/inode_alloc locks would cause deadlocks.
-    fn log_wal_entry(&self, entry: &WalEntry) {
-        // A clone of the handle: the `wal` slot lock is not held while the
-        // log writes or syncs.
-        if let Some(w) = self.wal_handle()
-            && let Err(e) = w.log_mutation(entry)
-        {
-            self.note_wal_failure(&e);
-        }
     }
 
     /// Point directory `dir_ino`'s `..` entry at `parent_ino` (directory
@@ -865,8 +665,8 @@ impl DictMetadataStore {
     /// Add the entry `name -> value` to directory `parent` if the name is
     /// free (a read-modify-write: `AlreadyExists(value.ino)` if the name is
     /// pending or in the tree). The caller checks the name and the parent.
-    fn add_entry(&self, parent: InodeId, name: &str, value: DirValue) -> Result<(), MetaError> {
-        self.dirs.read_modify_write(&self.trees, &entry_key(parent, name), |cur| match cur {
+    fn add_entry(&self, parent: InodeId, name: &[u8], value: DirValue) -> Result<(), MetaError> {
+        self.dirs.read_modify_write(&self.trees, &entry_key_bytes(parent, name), |cur| match cur {
             Some(_) => (None, Err(MetaError::AlreadyExists(value.ino))),
             None => (Some(Some(value)), Ok(())),
         })??;
@@ -892,24 +692,52 @@ impl DictMetadataStore {
 
     /// `for_each_dir_entry` from the first name after `after` in name byte
     /// order (`None`: from the start). `after` need not be an entry any
-    /// more: a resumed readdir goes on after the last name it gave.
+    /// more: a resumed readdir goes on after the last name it gave. A name
+    /// that is not UTF-8 stops the listing with `InvalidName` (the name is
+    /// valid: list it with [`Self::for_each_dir_entry_after_name`]).
     pub fn for_each_dir_entry_after(
         &self,
         ino: InodeId,
         after: Option<&str>,
         f: &mut dyn FnMut(&str, InodeId, u8) -> ControlFlow<()>,
     ) -> Result<(), MetaError> {
+        let mut bad = None;
+        self.for_each_dir_entry_after_name(ino, after.map(str::as_bytes), &mut |name, child, kind| {
+            match crate::dirent::utf8_name(name) {
+                Ok(name) => f(name, child, kind),
+                Err(e) => {
+                    bad = Some(e);
+                    ControlFlow::Break(())
+                }
+            }
+        })?;
+        bad.map_or(Ok(()), Err)
+    }
+
+    /// The core of the listing (D-4): call `f` with the name bytes (UTF-8 or
+    /// not), child ino and type byte of each entry of directory `ino` (`.`
+    /// and `..` too) after the name bytes `after` (`None`: from the start),
+    /// in name byte order. One name is held at a time: a range scan of the
+    /// keys merged with the pending edits, each entry read with no lock held
+    /// (an entry removed meanwhile is skipped). `Break` stops it.
+    /// `NotADirectory` if `ino` has no `.` entry.
+    pub fn for_each_dir_entry_after_name(
+        &self,
+        ino: InodeId,
+        after: Option<&[u8]>,
+        f: &mut NameVisit<'_>,
+    ) -> Result<(), MetaError> {
         self.check_dir(ino)?;
         let (mut start, end) = dir_range(ino);
         if let Some(name) = after {
             // The smallest key after the name (a name has no 0 byte).
-            start = crate::pmap::TreeKey::encode(&entry_key(ino, name));
+            start = crate::pmap::TreeKey::encode(&entry_key_bytes(ino, name));
             start.push(0);
         }
         let mut bad = None;
         self.dirs.scan_keys(&self.trees, crate::pmap::shard_of(ino), &start, end.as_deref(), &mut |k| {
-            let got = crate::dirent::name_of(k).and_then(|name| {
-                Ok(self.dirs.read(&self.trees, &entry_key(ino, name))?.map(|v| (name, v)))
+            let got = crate::dirent::name_bytes_of(k).and_then(|name| {
+                Ok(self.dirs.read(&self.trees, &entry_key_bytes(ino, name))?.map(|v| (name, v)))
             });
             match got {
                 Ok(Some((name, v))) => f(name, v.ino, v.kind),
@@ -923,13 +751,66 @@ impl DictMetadataStore {
         bad.map_or(Ok(()), Err)
     }
 
+    /// `create_directory` with the name bytes `name` (D-4: UTF-8 or not).
+    pub fn create_directory_name(&self, parent_ino: InodeId, name: &[u8], meta: &InodeMeta) -> Result<InodeId, MetaError> {
+        self.make_directory(parent_ino, name, None, meta)
+    }
+
+    /// One read of the entry with the name bytes `name`; on a miss, one read
+    /// of the parent's `.` tells `NotADirectory` from `NotFound(0)`.
+    pub fn lookup_name(&self, parent_ino: InodeId, name: &[u8]) -> Result<InodeId, MetaError> {
+        if name.len() > NAME_MAX {
+            return Err(MetaError::NameTooLong(name.len()));
+        }
+        if name.is_empty() {
+            return Err(self.missing_entry(parent_ino));
+        }
+        match self.dirs.read(&self.trees, &entry_key_bytes(parent_ino, name))? {
+            Some(v) => Ok(v.ino),
+            None => Err(self.missing_entry(parent_ino)),
+        }
+    }
+
+    /// A new name (bytes, UTF-8 or not) for `ino` in `parent_ino`
+    /// (`AlreadyExists` if taken; the name rule of `check_name_bytes`). The
+    /// type byte comes from the mode of `ino`, read before the insert (0 if
+    /// it has no inode). The link count of `ino` is the caller's.
+    pub fn link_name(&self, parent_ino: InodeId, name: &[u8], ino: InodeId) -> Result<(), MetaError> {
+        self.changes.fetch_add(1, Ordering::Relaxed);
+        check_name_bytes(name)?;
+        self.check_dir(parent_ino)?;
+        let kind = checked_inode(ino, self.inodes.read(&self.trees, &ino)?)?.map_or(0, |m| kind_of(m.mode));
+        self.add_entry(parent_ino, name, DirValue { ino, kind })
+    }
+
+    /// Remove the name bytes `name` (`NotFound(0)` if absent; `.` and `..`
+    /// are refused).
+    pub fn unlink_name(&self, parent_ino: InodeId, name: &[u8]) -> Result<(), MetaError> {
+        self.changes.fetch_add(1, Ordering::Relaxed);
+        if name == b"." || name == b".." {
+            return Err(MetaError::InvalidName(shown(name)));
+        }
+        if name.is_empty() || name.len() > NAME_MAX {
+            return Err(self.missing_entry(parent_ino));
+        }
+        let found = self.dirs.read_modify_write(&self.trees, &entry_key_bytes(parent_ino, name), |cur| match cur {
+            None => (None, false),
+            Some(_) => (Some(None), true),
+        })?;
+        if !found {
+            return Err(self.missing_entry(parent_ino));
+        }
+        self.flush_trees();
+        Ok(())
+    }
+
     /// True if directory `ino` has no entry but `.` and `..`: the scan of
     /// `for_each_dir_entry` stops at the first other name (a few entries
     /// read, not a listing). `NotADirectory` if `ino` is not a directory.
     pub fn dir_is_empty(&self, ino: InodeId) -> Result<bool, MetaError> {
         let mut empty = true;
-        self.for_each_dir_entry(ino, &mut |name, _, _| {
-            if name == "." || name == ".." {
+        self.for_each_dir_entry_after_name(ino, None, &mut |name, _, _| {
+            if name == b"." || name == b".." {
                 ControlFlow::Continue(())
             } else {
                 empty = false;
@@ -1059,16 +940,13 @@ impl DictMetadataStore {
     fn make_directory(
         &self,
         parent_ino: InodeId,
-        name: &str,
+        name: &[u8],
         at: Option<InodeId>,
         meta: &InodeMeta,
     ) -> Result<InodeId, MetaError> {
         self.changes.fetch_add(1, Ordering::Relaxed);
+        check_name_bytes(name)?;
         // Validate parent exists and is a directory
-        check_name(name)?;
-        if name == "." || name == ".." {
-            return Err(MetaError::InvalidName(name.to_string()));
-        }
         let parent_meta = self.get_inode(parent_ino)?;
         if parent_meta.mode & S_IFMT != S_IFDIR {
             return Err(MetaError::NotADirectory(parent_ino));
@@ -1165,7 +1043,6 @@ impl DictMetadataStore {
             TestTree::Dir => self.dirs.fail_next_flush(),
             TestTree::Manifest => self.manifest.fail_next_flush(),
             TestTree::Xattr => self.xattrs.fail_next_flush(),
-            TestTree::Refcount => self.refcounts.fail_next_flush(),
         }
     }
 
@@ -1190,7 +1067,6 @@ impl DictMetadataStore {
             TestTree::Dir => self.dirs.set_flush_hook(f),
             TestTree::Manifest => self.manifest.set_flush_hook(f),
             TestTree::Xattr => self.xattrs.set_flush_hook(f),
-            TestTree::Refcount => self.refcounts.set_flush_hook(f),
         }
     }
 
@@ -1216,7 +1092,6 @@ impl DictMetadataStore {
     fn requeue_all(&self, trees_installed: bool) {
         if !trees_installed {
             self.manifest.requeue();
-            self.refcounts.requeue();
             self.xattrs.requeue();
             self.inodes.requeue();
             self.dirs.requeue();
@@ -1238,7 +1113,6 @@ impl DictMetadataStore {
     fn flush_trees(&self) {
         let limit = self.tree_flush.load(Ordering::Relaxed);
         if self.manifest.dirty() < limit
-            && self.refcounts.dirty() < limit
             && self.xattrs.dirty() < limit
             && self.inodes.dirty() < limit
             && self.dirs.dirty() < limit
@@ -1249,12 +1123,9 @@ impl DictMetadataStore {
         if self.prepared.load(Ordering::Relaxed) {
             return;
         }
-        let mut results = Vec::with_capacity(5);
+        let mut results = Vec::with_capacity(4);
         if self.manifest.dirty() >= limit {
             results.push(self.manifest.flush(&self.trees, &apply));
-        }
-        if self.refcounts.dirty() >= limit {
-            results.push(self.refcounts.flush(&self.trees, &apply));
         }
         if self.xattrs.dirty() >= limit {
             results.push(self.xattrs.flush(&self.trees, &apply));
@@ -1307,13 +1178,6 @@ impl DictMetadataStore {
         let message = message.filter(|m| !m.is_empty());
         let started = std::time::Instant::now();
         let serial = self.commit_lock.lock();
-        // A store loaded from a root with no registry attached: its root
-        // record would carry an empty registry and drop every ref.
-        if self.wal_handle().is_some() && self.refs.lock().needs_attach {
-            return Err(MetaError::Corrupted(
-                "commit refused: the store was loaded from a root and has no registry attached".into(),
-            ));
-        }
         // Wait out a running tree flush, and stop new ones until the roots of
         // this commit are installed. The lock is not held across the cut: the
         // cut takes locks of the file system that rank below it.
@@ -1345,7 +1209,6 @@ impl DictMetadataStore {
         let (manifest_root, manifest) = self.manifest.take_for_commit();
         // After the takes (IN-01).
         let next_ino = self.inode_alloc.lock().next_ino();
-        let (refcount_root, refcounts) = self.refcounts.take_for_commit();
         let (xattr_root, xattrs) = self.xattrs.take_for_commit();
         Ok(PreparedCommit {
             _serial: serial,
@@ -1357,8 +1220,6 @@ impl DictMetadataStore {
             next_ino,
             manifest_root,
             manifest,
-            refcount_root,
-            refcounts,
             xattr_root,
             xattrs,
             inode_root,
@@ -1375,8 +1236,8 @@ impl DictMetadataStore {
     }
 
     /// Second half of a commit (#108); requests may run meanwhile. Writes
-    /// the nodes of `p`, syncs the chunk store, then logs the root
-    /// (`WalStrategy::install_root`). Takes no store lock across a write
+    /// the nodes of `p`, syncs the chunk store, then commits the head to the
+    /// branch (`WalStrategy::commit_head`). Takes no store lock across a write
     /// or a sync of more than one node. On an error before the install, the
     /// edits that `p` took are dirty again.
     pub fn finish_commit(&self, p: PreparedCommit<'_>) -> Result<ObjectKey, MetaError> {
@@ -1393,23 +1254,17 @@ impl DictMetadataStore {
 
     fn finish_inner(&self, p: &mut PreparedCommit<'_>) -> Result<CommitOutcome, MetaError> {
         let finish_started = std::time::Instant::now();
-        // A dropped refcount change: the trees lack it, so no root may be
-        // installed (the edits of `p` are dirty again).
-        if let Some(e) = self.refcount_error.lock().clone() {
-            return Err(MetaError::Corrupted(format!("commit: a refcount change was lost ({e}); reload the store")));
-        }
         let cs = Arc::clone(&self.cs);
         let mut w = NodeWriter::new(Arc::clone(&cs));
 
         // Serialize the state into a root record (layout: `root_rec`):
         //   root_dir_ino (u64), next_ino (u64), the keys of the
-        //   inode, dir, manifest, xattr and refcount maps, logical_bytes (u64)
+        //   inode, dir, manifest and xattr maps, logical_bytes (u64)
         //   and inode_count (u64).
         let next_ino = p.next_ino;
         // The map trees: the taken edits on the cut roots (no flush ran
         // since the cut, so the cut roots are still the working roots).
         let (manifest_root, manifest_apply) = self.manifest.apply_batch(&self.trees, &p.manifest_root, &p.manifest)?;
-        let (refcount_root, refcount_apply) = self.refcounts.apply_batch(&self.trees, &p.refcount_root, &p.refcounts)?;
         let (xattr_root, xattr_apply) = self.xattrs.apply_batch(&self.trees, &p.xattr_root, &p.xattrs)?;
         let (inode_root, inode_apply) = self.inodes.apply_batch(&self.trees, &p.inode_root, &p.inodes)?;
         let (dir_root, dir_apply) = self.dirs.apply_batch(&self.trees, &p.dir_root, &p.dirs)?;
@@ -1424,7 +1279,6 @@ impl DictMetadataStore {
             })
         };
         let manifest_stats = tree_stats("manifest_data", &manifest_root, manifest_apply)?;
-        let refcount_stats = tree_stats("refcounts", &refcount_root, refcount_apply)?;
         let xattr_stats = tree_stats("xattr_data", &xattr_root, xattr_apply)?;
         let inode_stats = tree_stats("inode_data", &inode_root, inode_apply)?;
         let dir_stats = tree_stats("dir_data", &dir_root, dir_apply)?;
@@ -1433,14 +1287,12 @@ impl DictMetadataStore {
         let dir_data_digest = crate::store_io::to_key(dir_root);
         let manifest_data_digest = crate::store_io::to_key(manifest_root);
         let xattr_data_digest = crate::store_io::to_key(xattr_root);
-        let refcount_data_digest = crate::store_io::to_key(refcount_root);
 
         let mut root_bytes = Vec::with_capacity(root_rec::SIZE);
         // root_dir_ino: always 1
         root_bytes.extend_from_slice(&1u64.to_le_bytes());
         root_bytes.extend_from_slice(&next_ino.to_le_bytes());
-        for d in [&inode_data_digest, &dir_data_digest, &manifest_data_digest,
-                  &xattr_data_digest, &refcount_data_digest] {
+        for d in [&inode_data_digest, &dir_data_digest, &manifest_data_digest, &xattr_data_digest] {
             put_digest(&mut root_bytes, d);
         }
         // logical_bytes + inode_count: without them, loading would read every
@@ -1448,16 +1300,18 @@ impl DictMetadataStore {
         root_bytes.extend_from_slice(&p.logical_bytes.to_le_bytes());
         root_bytes.extend_from_slice(&p.inode_count.to_le_bytes());
         assert_eq!(root_bytes.len(), root_rec::SIZE, "root record size");
-        let root_digest = w.put_node(&root_bytes);
+        let root_digest = w.put_kind(crate::kinds::K_ROOT, &root_bytes);
         // The commit object goes in with the nodes, so the syncs below make
         // it durable before the root record that names it. When the tree is
         // the tree of the head commit (CMT-02), there is no new commit object
-        // and the head stays; the root record is still installed, so the log
-        // generation closes and the older segments go.
-        let (owner, commit_key, commit_time, parent) = {
-            let r = self.refs.lock();
+        // and the head stays; the branch still gets that head again, so it
+        // covers the records before the cut.
+        let (commit_key, commit_time, parent) = {
+            let mut r = self.refs.lock();
+            // The view is for this commit only: an unchanged tree drops it.
+            let view = r.next_view.take();
             match r.head {
-                Some((c, t)) if t == root_digest => (r.owner, c, None, None),
+                Some((c, t)) if t == root_digest => (c, None, None),
                 head => {
                     let commit = Commit {
                         tree: root_digest,
@@ -1465,40 +1319,14 @@ impl DictMetadataStore {
                         time: self.now_secs(),
                         node: r.node_id,
                         message: p.message.take(),
+                        view,
                     };
-                    let owner = r.owner;
                     drop(r);
                     let parent = commit.parents.first().copied();
-                    (owner, write_commit(&mut w, &commit), Some(commit.time), parent)
+                    (write_commit(&mut w, &commit), Some(commit.time), parent)
                 }
             }
         };
-        // `commit_lock` (`_serial`) is held from the cut to here, and every
-        // registry change takes it: this copy is the registry of the root
-        // record, and the live registry becomes it once the root is logged.
-        // A changing commit moves the owner ref to the new commit in the same
-        // checkpoint, so the head and the owner ref never disagree.
-        let mut registry = self.refs.lock().registry.clone();
-        // Every root record carries the commit time in the high-water time
-        // (an unchanged-tree commit too), so the highest time the registry
-        // has seen survives a reload and never goes down.
-        registry.note_time(commit_time.unwrap_or_else(|| self.now_secs()));
-        if let Some(time) = commit_time
-            && owner != RefId::NIL
-        {
-            let entry = match registry.get(&owner) {
-                Some(e) => RefEntry { target: commit_key, ..e.clone() },
-                None => RefEntry {
-                    id: owner,
-                    kind: RefKind::Branch,
-                    target: commit_key,
-                    created_at: time,
-                    parent: None,
-                    props: Default::default(),
-                },
-            };
-            registry.apply_put(entry);
-        }
         w.result().map_err(|e| MetaError::Corrupted(format!("commit: node write failed: {e}")))?;
         self.injected_fault(CommitFault::AfterCommitObject)?;
         self.injected_fault(CommitFault::BeforeSync)?;
@@ -1507,7 +1335,6 @@ impl DictMetadataStore {
         {
             let apply = self.apply_lock.lock();
             self.manifest.install_and_settle(manifest_root, &p.manifest, &apply);
-            self.refcounts.install_and_settle(refcount_root, &p.refcounts, &apply);
             self.xattrs.install_and_settle(xattr_root, &p.xattrs, &apply);
             self.inodes.install_and_settle(inode_root, &p.inodes, &apply);
             self.dirs.install_and_settle(dir_root, &p.dirs, &apply);
@@ -1518,8 +1345,8 @@ impl DictMetadataStore {
         self.injected_fault(CommitFault::AfterInstall)?;
         let presync_ms = p.begin_ms + finish_started.elapsed().as_secs_f64() * 1000.0;
         // Make every object written since the last commit durable before the
-        // root that refers to them is logged: after that, log rotation deletes
-        // the segments whose records hold the same data (#20). A put error of
+        // head that refers to them is committed: after that, a replay skips
+        // the records before the cut, which hold the same data (#20). A put error of
         // a request since the last commit fails the commit too: hot-path puts
         // (kept in the store) and puts of other `StoreIo` users.
         self.begin_put_sync()
@@ -1535,27 +1362,24 @@ impl DictMetadataStore {
         }
 
         self.injected_fault(CommitFault::BeforeRoot)?;
-        // Log the root only now, after all nodes are durable (crash-safe
-        // ordering): a crash before it leaves the last root plus the log.
+        // Commit the head only now, after all nodes are durable (crash-safe
+        // ordering): a crash before it leaves the last head plus the log.
         if let Some(wal) = &p.wal {
-            // The registry goes into every seed: a commit deletes the older
-            // segments, and with them the older checkpoints.
-            let state = RootState { owner, commit: commit_key, root: root_digest, registry: registry.encode_checkpoint() };
-            let seed = vec![WalEntry::RootUpdate(state.clone())];
             match &p.cut {
                 Some(cut) => {
-                    wal.install_root(cut, &seed)
-                        .map_err(|e| MetaError::Corrupted(format!("commit: root write failed: {e}")))?;
+                    // The root of the engine commit is the commit object. The
+                    // note of the branch (its properties) is copied into each
+                    // commit, so a branch keeps its properties.
+                    let note = self.refs.lock().note.clone();
+                    wal.commit_head(cut, &cs, chunk_store::ObjectId(commit_key.0), &note)
+                        .map_err(|e| MetaError::Corrupted(format!("commit: head write failed: {e}")))?;
                     self.wal_fail_cleared.fetch_max(p.fail_seq, Ordering::SeqCst);
                 }
-                // A log with no generations (`cut` gave None): the root goes
-                // at its end, then the log rotates.
+                // A log with no generations (`cut` gave None) has no journal, so
+                // there is no head to write. The commit still puts every request
+                // into its tree, so a failure of the log up to the cut ends here.
                 None => {
-                    self.log_wal_entry(&WalEntry::RootUpdate(state));
-                    match wal.rotate(&seed) {
-                        Ok(()) => { self.wal_fail_cleared.fetch_max(p.fail_seq, Ordering::SeqCst); }
-                        Err(e) => eprintln!("WAL rotation failed (the log keeps growing in the current segment): {e}"),
-                    }
+                    self.wal_fail_cleared.fetch_max(p.fail_seq, Ordering::SeqCst);
                 }
             }
         }
@@ -1565,13 +1389,9 @@ impl DictMetadataStore {
         {
             let mut r = self.refs.lock();
             r.head = Some((commit_key, root_digest));
-            // `note_time` takes only the `refs` lock: one that ran since the
-            // copy above must not be lost, the high-water time never goes down.
-            registry.note_time(r.registry.high_water());
-            r.registry = registry;
         }
         self.committed_changes.store(p.changes, Ordering::Relaxed);
-        let trees = vec![manifest_stats, refcount_stats, xattr_stats, inode_stats, dir_stats];
+        let trees = vec![manifest_stats, xattr_stats, inode_stats, dir_stats];
         let stats = CommitStats {
             nodes_read: trees.iter().map(|t| t.apply.nodes_read).sum(),
             nodes_written: trees.iter().map(|t| t.apply.nodes_written).sum::<u64>() + 1,
@@ -1598,288 +1418,6 @@ impl DictMetadataStore {
         *self.last_root.lock()
     }
 
-    /// Put a ref (or replace the ref with the same id), durable before this
-    /// returns: the `RefPut` record is written and synced under every `--wal`
-    /// strategy (D1). Takes `commit_lock`, so it waits for a running commit and
-    /// never lands between a cut and its root segment. Refused, and nothing
-    /// changes, when the write log is marked failed or the entry does not fit
-    /// the checkpoint. Refused with no write log (`NoWriteLog`) and on a
-    /// store loaded from a root that is not attached (`NotAttached`).
-    ///
-    /// The owner ref may only be put at the head commit (`OwnerRef`). The
-    /// target must be a commit object of the store (`NotACommit`).
-    ///
-    /// While a GC runs (`ChunkStore::gc_state`), a target that is the head
-    /// commit or the target of a ref in the registry is made as always: its
-    /// objects are roots of the GC, or were put during it. Any other target (a
-    /// raw commit hash) is refused with `GcRunning`: the GC took its roots
-    /// before this ref, and a sweep may delete part of the commit's state.
-    /// The check runs under `commit_lock`; retry after the GC. Such a target
-    /// is verified with no lock and published only if no GC began meanwhile;
-    /// if a GC began during each of two verifies and none runs now, the
-    /// error is `GcChangedDuringVerify` (retry later).
-    ///
-    /// Never call this (or `del_ref`) from inside a commit: `commit_lock` is
-    /// `Rank::Rename` and a second take panics in debug builds.
-    pub fn put_ref(&self, entry: RefEntry) -> Result<(), RefChangeError> {
-        entry.validate().map_err(|e| MetaError::Corrupted(format!("registry change refused: {e}")))?;
-        // A commit object never changes, so it is read before the lock.
-        let name = entry.props.get("name").cloned();
-        let commit = read_commit(&mut self.reader(), &entry.target).map_err(|e| RefChangeError::NotACommit {
-            id: entry.id,
-            name: name.clone(),
-            target: entry.target,
-            reason: e.to_string(),
-        })?;
-        let record = WalEntry::RefPut(entry.encode());
-        // Protocol C. A target that the head or a ref names is safe: it is
-        // published as it is. Any other target is verified with no lock held
-        // and published only if no GC began or ran since (`gc_state` equal to
-        // the state read before the verify). `gc_begin*` comes before the
-        // `commit_cut` of that GC, which takes `commit_lock`; so a recheck
-        // under `commit_lock` that sees the same state either publishes
-        // before the capture of that GC or sees the GC. A changed state
-        // gives one more verify, then `GcRunning` (a GC runs) or
-        // `GcChangedDuringVerify` (none runs now).
-        let gc_running = || RefChangeError::GcRunning { id: entry.id, name: name.clone(), target: entry.target };
-        let mut verified: Option<chunk_store::GcState> = None;
-        let mut verifies = 0u8;
-        loop {
-            {
-                let _serial = self.commit_lock.lock();
-                let named = self.put_checks(&entry)?;
-                // `refs` is released: the state probe takes the chunk-store lock.
-                if named || verified.is_some_and(|s0| self.cs.gc_state() == s0) {
-                    return self.publish_put(&record, entry);
-                }
-            }
-            if verifies == 2 {
-                // The retry limit. Say what happened: a GC still runs, or
-                // the state changed during the verify and no GC runs now.
-                if self.cs.gc_state().active {
-                    return Err(gc_running());
-                }
-                return Err(RefChangeError::GcChangedDuringVerify { id: entry.id, name: name.clone(), target: entry.target });
-            }
-            let s0 = self.cs.gc_state();
-            if s0.active {
-                return Err(gc_running());
-            }
-            crate::gc::verify_closure(&self.cs, &entry.target, &commit.tree).map_err(|e| match e {
-                // A read I/O error or a store wait timeout: the store was
-                // busy or failed, the target is not known to be lost.
-                MetaError::Io(e) => RefChangeError::Store(MetaError::Io(e)),
-                e => RefChangeError::TargetUnresolved { id: entry.id, name: name.clone(), target: entry.target, reason: e.to_string() },
-            })?;
-            let hook = self.ref_verify_hook.lock().clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-            verified = Some(s0);
-            verifies += 1;
-        }
-    }
-
-    /// Put a ref whose target is a commit that the caller made just now,
-    /// durable before this returns (as `put_ref`): the fresh-target form of
-    /// protocol C (research F1, phase 35), for `root create` during a GC.
-    ///
-    /// Precondition: every object that `entry.target` reaches was put (a new
-    /// write or a dedup hit) after the caller read `s0` with
-    /// `ChunkStore::gc_state`. So there is no verify walk.
-    ///
-    /// Under `commit_lock`, the ref is published when its target is the head
-    /// or the target of a ref (as `put_ref`), or when `gc_state()` still
-    /// equals `s0`. This is safe:
-    /// - A GC ran at `s0`, and it is the same run now (`begun` did not
-    ///   change). Each object of the target was put after the `gc_begin*` of
-    ///   that run, and a put (also a dedup hit) goes to its touched set, so
-    ///   its sweep keeps the object. The next GC sees the ref (below).
-    /// - No GC ran at `s0`, and none began. A later `gc_begin*` comes after
-    ///   this check, and the `commit_cut` of that GC waits for
-    ///   `commit_lock`; its capture of the registry then has the ref.
-    /// - A partitioned GC calls `gc_begin` once for each part, so a part
-    ///   that begins after `s0` changes `begun`, and the publish is refused.
-    ///
-    /// Else nothing changes, and the error is `GcRunning` when a GC runs now,
-    /// `GcChangedDuringVerify` when none runs: the caller makes the commit
-    /// again with a new `s0`. The other refusals are those of `put_ref`. The
-    /// verify hook (`test_set_ref_verify_hook`) runs once, with no lock held,
-    /// before `commit_lock`.
-    pub fn put_ref_fresh(&self, entry: RefEntry, s0: chunk_store::GcState) -> Result<(), RefChangeError> {
-        entry.validate().map_err(|e| MetaError::Corrupted(format!("registry change refused: {e}")))?;
-        let name = entry.props.get("name").cloned();
-        read_commit(&mut self.reader(), &entry.target).map_err(|e| RefChangeError::NotACommit {
-            id: entry.id,
-            name: name.clone(),
-            target: entry.target,
-            reason: e.to_string(),
-        })?;
-        let record = WalEntry::RefPut(entry.encode());
-        let hook = self.ref_verify_hook.lock().clone();
-        if let Some(hook) = hook {
-            hook();
-        }
-        let _serial = self.commit_lock.lock();
-        let named = self.put_checks(&entry)?;
-        // `refs` is released: the state probe takes the chunk-store lock.
-        let now = self.cs.gc_state();
-        if named || now == s0 {
-            return self.publish_put(&record, entry);
-        }
-        if now.active {
-            return Err(RefChangeError::GcRunning { id: entry.id, name, target: entry.target });
-        }
-        Err(RefChangeError::GcChangedDuringVerify { id: entry.id, name, target: entry.target })
-    }
-
-    /// The checks of a put of `entry`, with `commit_lock` held: the owner
-    /// ref, the ref count and the checkpoint size. Returns true when the
-    /// head or a ref names the target.
-    fn put_checks(&self, entry: &RefEntry) -> Result<bool, RefChangeError> {
-        let r = self.refs.lock();
-        let named = r.head.map(|(c, _)| c) == Some(entry.target) || r.registry.iter().any(|e| e.target == entry.target);
-        if r.owner != RefId::NIL && entry.id == r.owner && r.head.map(|(c, _)| c) != Some(entry.target) {
-            return Err(RefChangeError::OwnerRef(entry.id));
-        }
-        // Every root record carries the whole checkpoint: it must stay
-        // under the record limit (review WR-04).
-        let old = r.registry.get(&entry.id);
-        if old.is_none() && r.registry.len() >= MAX_REFS {
-            return Err(RefChangeError::TooManyRefs { max: MAX_REFS });
-        }
-        let len = r.registry.checkpoint_len() - old.map_or(0, |e| 4 + e.encoded_len()) + 4 + entry.encoded_len();
-        if len > MAX_CHECKPOINT_BYTES {
-            return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES });
-        }
-        Ok(named)
-    }
-
-    /// Write the `RefPut` `record` of `entry` and apply it, with
-    /// `commit_lock` held and `refs` released.
-    fn publish_put(&self, record: &WalEntry, entry: RefEntry) -> Result<(), RefChangeError> {
-        self.log_registry_change(record)?;
-        let mut r = self.refs.lock();
-        r.registry.apply_put(entry);
-        r.epoch += 1;
-        Ok(())
-    }
-
-    /// Change the ref `id` with `f`, durable before this returns (one synced
-    /// `RefPut`, as `put_ref`), and return the new entry. Under `commit_lock`,
-    /// `f` gets a copy of the entry that the registry has at the write. So a
-    /// commit that moved the owner ref after the caller looked cannot make
-    /// the change fail with `OwnerRef` (research F12, phase 35): use it for a
-    /// change of the properties or the kind of a ref.
-    ///
-    /// Refused, and nothing changes: no ref `id` (`NoRef`); an error of `f`
-    /// (`Refused`, with the text of `f`); a change of the target; an entry
-    /// that does not validate or does not fit the checkpoint; and every
-    /// refusal of the write (see `put_ref`). The target stays the target
-    /// that the registry has, so the ref names state that a ref names
-    /// already: no GC check and no closure walk is needed.
-    ///
-    /// Never call this from inside a commit (see `put_ref`), and never from
-    /// `f`: `f` runs with `commit_lock` and the registry lock held.
-    pub fn update_ref(&self, id: &RefId, f: impl FnOnce(&mut RefEntry) -> Result<(), String>) -> Result<RefEntry, RefChangeError> {
-        let _serial = self.commit_lock.lock();
-        let entry = {
-            let r = self.refs.lock();
-            let old = r.registry.get(id).ok_or(RefChangeError::NoRef(*id))?;
-            let mut entry = old.clone();
-            f(&mut entry).map_err(RefChangeError::Refused)?;
-            if entry.id != *id || entry.target != old.target {
-                return Err(RefChangeError::Refused(format!("registry change refused: ref {id}: update_ref does not change the target of a ref")));
-            }
-            entry.validate().map_err(|e| MetaError::Corrupted(format!("registry change refused: {e}")))?;
-            let len = r.registry.checkpoint_len() - (4 + old.encoded_len()) + 4 + entry.encoded_len();
-            if len > MAX_CHECKPOINT_BYTES {
-                return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES });
-            }
-            entry
-        };
-        // `refs` is released: the write takes it.
-        self.log_registry_change(&WalEntry::RefPut(entry.encode()))?;
-        let mut r = self.refs.lock();
-        r.registry.apply_put(entry.clone());
-        r.epoch += 1;
-        Ok(entry)
-    }
-
-    /// Delete a ref, durable before this returns (see `put_ref`). Returns
-    /// whether the ref was present. The owner ref (`OwnerRef`) and the
-    /// default ref (`DefaultRef`) are not deleted.
-    pub fn del_ref(&self, id: &RefId) -> Result<bool, RefChangeError> {
-        let record = WalEntry::RefDel(*id);
-        let _serial = self.commit_lock.lock();
-        {
-            let r = self.refs.lock();
-            if r.owner != RefId::NIL && *id == r.owner {
-                return Err(RefChangeError::OwnerRef(*id));
-            }
-            if r.registry.default_ref() == Some(*id) {
-                return Err(RefChangeError::DefaultRef(*id));
-            }
-        }
-        self.log_registry_change(&record)?;
-        let mut r = self.refs.lock();
-        r.epoch += 1;
-        Ok(r.registry.apply_del(id))
-    }
-
-    /// The write of a registry record, with `commit_lock` held. A failed
-    /// append or sync marks the log failed, as a failed request record does:
-    /// its tail may not be readable, and the next commit is the way back.
-    /// After a failed sync the record may still be on disk: the change may
-    /// or may not survive a crash before the next commit.
-    fn log_registry_change(&self, record: &WalEntry) -> Result<(), RefChangeError> {
-        if self.refs.lock().needs_attach {
-            return Err(RefChangeError::NotAttached);
-        }
-        let Some(w) = self.wal_handle() else {
-            return Err(RefChangeError::NoWriteLog);
-        };
-        if self.wal_fail_seq.load(Ordering::SeqCst) != self.wal_fail_cleared.load(Ordering::SeqCst) {
-            return Err(MetaError::Corrupted(
-                "registry change refused: an earlier write-log append failed; nothing is durable until the next commit".into(),
-            ).into());
-        }
-        if let Err(e) = w.log_durable(record) {
-            self.note_wal_failure(&e);
-            return Err(MetaError::Corrupted(format!("registry change not written: {e}")).into());
-        }
-        Ok(())
-    }
-
-    /// A copy of the registry.
-    pub fn registry(&self) -> Registry {
-        self.refs.lock().registry.clone()
-    }
-
-    /// Grows by 1 on every `put_ref` and `del_ref`.
-    pub fn registry_epoch(&self) -> u64 {
-        self.refs.lock().epoch
-    }
-
-    /// The high-water time of the registry, in Unix seconds: the highest time
-    /// it has seen (see `Registry::high_water`).
-    pub fn high_water(&self) -> u64 {
-        self.refs.lock().registry.high_water()
-    }
-
-    /// Raise the high-water time to `t` when `t` is larger. The expiry pass
-    /// calls it with its `now`. It becomes durable at the next commit; no
-    /// record is written here.
-    pub fn note_time(&self, t: u64) {
-        self.refs.lock().registry.note_time(t);
-    }
-
-    /// The ref this store is attached to as its owner; `RefId::NIL` for a
-    /// store made by `new` that has not been attached.
-    pub fn owner(&self) -> RefId {
-        self.refs.lock().owner
-    }
-
     /// The head commit: the commit object of the last commit (or of the
     /// head this store was attached to). `None` before the first commit of
     /// a detached store.
@@ -1887,36 +1425,10 @@ impl DictMetadataStore {
         self.refs.lock().head.map(|(c, _)| c)
     }
 
-    /// The GC roots of the live store: every ref of the registry and the head
-    /// commit (see `Registry::gc_roots`). The registry and the head are
-    /// copied under the `refs` lock; the commit objects are read after it is
-    /// released, so no I/O runs under the lock. An error (a registry commit
-    /// that is missing or does not decode) means no GC may run.
-    pub fn gc_roots(&self) -> Result<crate::gc::GcRoots, MetaError> {
-        let c = self.gc_capture();
-        self.gc_roots_from(&c.registry, &c)
-    }
-
-    /// Copy the registry, the head and the registry epoch under the `refs`
-    /// lock. No I/O. The online GC calls it inside its gate hold, after
-    /// `commit_cut`, so the copy is ordered after every `put_ref` that passed
-    /// its GC recheck before the GC began. The head tree and the epoch are
-    /// what the online-GC skip compares a later state with, so a change after
-    /// the capture is never hidden.
-    pub fn gc_capture(&self) -> GcCapture {
-        let r = self.refs.lock();
-        GcCapture { registry: r.registry.clone(), head: r.head, epoch: r.epoch }
-    }
-
-    /// The GC roots of a capture: every entry of `floor` (the first capture
-    /// of a GC run), every entry of the capture not in the floor, and the
-    /// head of the capture. Reads the commit objects with no lock held.
-    pub fn gc_roots_from(&self, floor: &Registry, c: &GcCapture) -> Result<crate::gc::GcRoots, MetaError> {
-        let mut io = self.reader();
-        let mounted = c.head.as_ref().map(|(commit, tree)| (commit, tree));
-        c.registry
-            .gc_roots_with_floor(floor, mounted, &mut io)
-            .map_err(|e| MetaError::Corrupted(format!("GC roots: {e}")))
+    /// The note that each engine commit of this store carries: the properties
+    /// of its branch (see `names::Props`).
+    pub fn note(&self) -> Vec<u8> {
+        self.refs.lock().note.clone()
     }
 
     /// Commit and return the head commit key (CMT-02): when the tree did not
@@ -1928,27 +1440,23 @@ impl DictMetadataStore {
         self.head_commit().ok_or_else(|| MetaError::Corrupted("commit: no head commit after a commit".into()))
     }
 
-    /// Make this store the state of the ref `init.owner` with head
-    /// `init.head`. A mount calls it after `load_from_root`, before the
-    /// write log is set.
-    pub fn attach_refs(&self, init: RefsInit) {
-        let mut r = self.refs.lock();
-        r.owner = init.owner;
-        r.node_id = init.node_id;
-        r.head = init.head;
-        r.registry = init.registry;
-        r.needs_attach = false;
+    /// The view of the commit object of the next commit (D-1 of Phase 49: a
+    /// seed with `--tar-view` sets the canonical tar view of the tree that
+    /// it commits). Only the next commit uses it, then it is gone. When the
+    /// next commit writes no commit object (its tree is the tree of the
+    /// head, CMT-02), the view is dropped, as the message is.
+    pub fn set_next_view(&self, view: Option<View>) {
+        self.refs.lock().next_view = view;
     }
 
-    /// Run `f` in a raw-hash `put_ref` after the closure verify and before
-    /// `commit_lock` is taken for the publish, and in `put_ref_fresh` before
-    /// `commit_lock`; `None` removes it. A GC run
-    /// inside it takes `commit_lock` through a commit, which is not
-    /// re-entrant, so the hook must run with no lock held. It runs once per
-    /// verify (so twice when the recheck sees a GC that began).
-    #[doc(hidden)]
-    pub fn test_set_ref_verify_hook(&self, f: Option<Arc<dyn Fn() + Send + Sync>>) {
-        *self.ref_verify_hook.lock() = f;
+    /// Make this store the state of a branch with head `init.head`, node id
+    /// `init.node_id` and note `init.note`. A mount calls it after
+    /// `load_from_root`, before the write log is set.
+    pub fn attach_refs(&self, init: RefsInit) {
+        let mut r = self.refs.lock();
+        r.node_id = init.node_id;
+        r.head = init.head;
+        r.note = init.note;
     }
 
     /// Set the clock of the commit time to `unix_secs` (0: the system
@@ -1981,11 +1489,21 @@ impl DictMetadataStore {
         Ok(digest)
     }
 
+    /// [`Self::prepare_manifest`] with the keys as they are: one level 0 page
+    /// put as a plain object, so the engine does not check the keys (see
+    /// `testkit::raw_manifest`). A test seam.
+    #[doc(hidden)]
+    pub fn test_prepare_raw_manifest(&self, keys: &[ObjectKey]) -> ObjectKey {
+        let mut w = self.writer();
+        let digest = crate::store_io::NodeWrite::put_with(&mut w, &mut |cs| crate::testkit::raw_manifest(cs, keys));
+        self.kept(w);
+        digest
+    }
+
     /// The manifest digest of `ino`, if it has one: the overlay, else a
     /// read of the manifest tree (often a cached node). Callers may hold
     /// namespace stripes across it. A read error is logged and gives
-    /// `None` (a release that is lost so only leaks a refcount; GC is
-    /// mark-based).
+    /// `None` (GC is mark-based: it finds liveness by a walk of the trees).
     pub fn manifest_digest(&self, ino: InodeId) -> Option<ObjectKey> {
         match self.manifest.read(&self.trees, &ino) {
             Ok(d) => d,
@@ -2011,7 +1529,7 @@ impl DictMetadataStore {
         digest: &ObjectKey,
         f: &mut dyn FnMut(ObjectKey) -> Result<(), MetaError>,
     ) -> Result<(), MetaError> {
-        for_each_manifest_key(&self.cs, digest, f)
+        crate::manifest_pages::for_each_page_key(&self.cs, digest, f)
     }
 
     /// The entries of the manifest node `digest` (a node read, no lock of
@@ -2183,7 +1701,7 @@ impl MetadataStore for DictMetadataStore {
         name: &str,
         meta: &InodeMeta,
     ) -> Result<InodeId, MetaError> {
-        self.make_directory(parent_ino, name, None, meta)
+        self.make_directory(parent_ino, name.as_bytes(), None, meta)
     }
 
     fn create_directory_at(
@@ -2193,7 +1711,7 @@ impl MetadataStore for DictMetadataStore {
         ino: InodeId,
         meta: &InodeMeta,
     ) -> Result<InodeId, MetaError> {
-        self.make_directory(parent_ino, name, Some(ino), meta)
+        self.make_directory(parent_ino, name.as_bytes(), Some(ino), meta)
     }
 
     /// Every entry in name byte order (a list: the file system streams its
@@ -2207,53 +1725,19 @@ impl MetadataStore for DictMetadataStore {
         Ok(out)
     }
 
-    /// One read of the entry; on a miss, one read of the parent's `.` tells
-    /// `NotADirectory` from `NotFound(0)`.
+    /// `lookup_name` of the name bytes.
     fn lookup(&self, parent_ino: InodeId, name: &str) -> Result<InodeId, MetaError> {
-        if name.len() > NAME_MAX {
-            return Err(MetaError::NameTooLong(name.len()));
-        }
-        if name.is_empty() {
-            return Err(self.missing_entry(parent_ino));
-        }
-        match self.dirs.read(&self.trees, &entry_key(parent_ino, name))? {
-            Some(v) => Ok(v.ino),
-            None => Err(self.missing_entry(parent_ino)),
-        }
+        self.lookup_name(parent_ino, name.as_bytes())
     }
 
-    /// A new name for `ino` in `parent_ino` (`AlreadyExists` if taken; `.`
-    /// and `..` are refused). The type byte comes from the mode of `ino`,
-    /// read before the insert (0 if it has no inode).
+    /// `link_name` of the name bytes.
     fn link(&self, parent_ino: InodeId, name: &str, ino: InodeId) -> Result<(), MetaError> {
-        self.changes.fetch_add(1, Ordering::Relaxed);
-        check_name(name)?;
-        if name == "." || name == ".." {
-            return Err(MetaError::InvalidName(name.to_string()));
-        }
-        self.check_dir(parent_ino)?;
-        let kind = checked_inode(ino, self.inodes.read(&self.trees, &ino)?)?.map_or(0, |m| kind_of(m.mode));
-        self.add_entry(parent_ino, name, DirValue { ino, kind })
+        self.link_name(parent_ino, name.as_bytes(), ino)
     }
 
-    /// Remove the name (`NotFound(0)` if absent; `.` and `..` are refused).
+    /// `unlink_name` of the name bytes.
     fn unlink(&self, parent_ino: InodeId, name: &str) -> Result<(), MetaError> {
-        self.changes.fetch_add(1, Ordering::Relaxed);
-        if name == "." || name == ".." {
-            return Err(MetaError::InvalidName(name.to_string()));
-        }
-        if name.is_empty() || name.len() > NAME_MAX {
-            return Err(self.missing_entry(parent_ino));
-        }
-        let found = self.dirs.read_modify_write(&self.trees, &entry_key(parent_ino, name), |cur| match cur {
-            None => (None, false),
-            Some(_) => (Some(None), true),
-        })?;
-        if !found {
-            return Err(self.missing_entry(parent_ino));
-        }
-        self.flush_trees();
-        Ok(())
+        self.unlink_name(parent_ino, name.as_bytes())
     }
 
     fn set_manifest(&self, ino: InodeId, blocks: &[ObjectKey]) -> Result<(), MetaError> {
@@ -2322,10 +1806,10 @@ impl MetadataStore for DictMetadataStore {
 }
 
 /// The metadata values that the root record `root` refers to, each a file
-/// value: the record itself, the manifest nodes and the spilled xattr
-/// values (metadata, with no refcount). The nodes of the map trees are not file values and are not
-/// here (see [`tree_nodes`]); nor are file content keys (see
-/// [`content_keys`]). The GC mark phase (#25) walks the object tree of each.
+/// value: the spilled xattr values (metadata). The root
+/// record, the nodes of the map trees and the pages of the manifest lists are
+/// single objects and are not here (see [`tree_nodes`]); nor are file content
+/// keys (see [`content_keys`]).
 pub fn referenced_roots(
     io: &mut impl crate::store_io::NodeRead,
     root: &ObjectKey,
@@ -2349,7 +1833,7 @@ pub(crate) fn referenced(
             Ref::Node => nodes.push(k),
             Ref::Content => content.push(k),
             // Not a file value: see `tree_nodes`.
-            Ref::Tree => {}
+            Ref::Tree | Ref::Object => {}
         }
         Ok(())
     })?;
@@ -2359,18 +1843,24 @@ pub(crate) fn referenced(
 /// What a key of [`for_each_referenced`] is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Ref {
-    /// A metadata node (see [`referenced_roots`]).
+    /// A metadata value (a file value, see [`referenced_roots`]).
     Node,
     /// A file content key (see [`content_keys`]).
     Content,
-    /// A node of a map tree (see [`tree_nodes`]): one chunk-store object,
-    /// not a file value.
+    /// A node of a map tree (see [`tree_nodes`]): one engine object, not a
+    /// file value. The walk reads it, so the read checks it.
     Tree,
+    /// The root record or a page of a manifest list (see [`tree_nodes`]): one
+    /// engine object, not a file value. It is given before the walk reads it,
+    /// so that a scrub finds it when it is missing or damaged.
+    Object,
 }
 
-/// The node IDs of the map trees of the root record `root` (each node once
-/// per parent that refers to it), as keys. [`referenced_roots`] has only
-/// file values; a tree node is one object (never open it as a file).
+/// The IDs of the objects of the root record `root` that are not file values,
+/// as keys: the root record itself, each node of the map trees (once per
+/// parent that refers to it), and each page of each manifest list.
+/// [`referenced_roots`] has only file values; these are single objects (never
+/// open one as a file).
 ///
 /// For tests only (unit and integration tests of the workspace): the list
 /// has every node of every tree, O(nodes) in RAM. Product code walks the
@@ -2380,20 +1870,27 @@ pub fn tree_nodes(io: &mut impl crate::store_io::NodeRead, root: &ObjectKey) -> 
     let cs = io.chunk_store();
     let bytes = read_root(cs, root)?;
     let at = |o: usize| parse_key(&bytes[o..o + KEY_BYTES]);
-    let mut out = Vec::new();
-    // The order of `for_each_referenced`: the manifest tree, the refcounts,
-    // the xattrs, the inodes, then the directories.
+    // The root record, then the objects of the trees in the order of
+    // `for_each_referenced`: the manifest tree (its nodes and its manifest
+    // pages), the xattrs, the inodes, then the directories.
+    let mut out = vec![*root];
     for (name, o) in [
         ("manifest_data", root_rec::MANIFEST_DATA),
-        ("refcounts", root_rec::REFCOUNTS),
         ("xattr_data", root_rec::XATTR_DATA),
         ("inode_data", root_rec::INODE_DATA),
         ("dir_data", root_rec::DIR_DATA),
     ] {
-        walk_tree(cs, name, &at(o), None, 0, &mut |id| {
-            out.push(id);
+        let out = std::cell::RefCell::new(&mut out);
+        walk_tree(cs, name, &at(o), &mut |id| {
+            out.borrow_mut().push(id);
             Ok(())
-        }, &mut |_, _| Ok(()))?;
+        }, &mut |k, v| {
+            if name == "manifest_data" {
+                let list = manifest_leaf(k, v)?;
+                crate::manifest_pages::walk_pages(cs, &list, &mut |p| { out.borrow_mut().push(*p); Ok(()) }, &mut |_| Ok(()))?;
+            }
+            Ok(())
+        })?;
     }
     Ok(out)
 }
@@ -2406,43 +1903,26 @@ type LeafFn<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), MetaError> + 'a;
 /// parent first; `leaf` each entry of each leaf. An error of a callback
 /// stops the walk and is returned.
 ///
-/// With `seen` (the strict mark walks only; `map` is the index of the map in
-/// it), a node that an earlier walk of the same call visited is skipped
-/// before it is loaded, and each node visited here is recorded once it has
-/// loaded, before its entries go to the callbacks. A skipped node's keys
-/// were given to the callbacks by its first visit. Without it every node is
-/// visited (scrub and the test helpers never skip).
+/// Every node is visited (scrub and the test helpers never skip).
 fn walk_tree(
     cs: &ChunkStore,
     name: &str,
     root: &ObjectKey,
-    seen: Option<&mut crate::gc::Seen>,
-    map: usize,
     node: &mut dyn FnMut(ObjectKey) -> Result<(), MetaError>,
     leaf: &mut LeafFn<'_>,
 ) -> Result<(), MetaError> {
     let mut failed = None;
     let ctx = prolly::Ctx::uncached(cs);
-    let seen = seen.map(std::cell::RefCell::new);
-    let done = prolly::visit_skipping(
-        &ctx,
-        &crate::store_io::to_id(root),
-        &mut |id| seen.as_ref().is_some_and(|s| s.borrow().contains(map, id)),
-        &mut |v| {
-            if let Some(s) = &seen {
-                s.borrow_mut().insert(map, v.id, v.level == 0);
+    let done = prolly::visit(&ctx, &crate::store_io::to_id(root), &mut |v| {
+        let r = node(crate::store_io::to_key(v.id)).and_then(|()| v.entries.iter().try_for_each(|(k, val)| leaf(k, val)));
+        match r {
+            Ok(()) => true,
+            Err(e) => {
+                failed = Some(e);
+                false
             }
-            let r = node(crate::store_io::to_key(v.id))
-                .and_then(|()| v.entries.iter().try_for_each(|(k, val)| leaf(k, val)));
-            match r {
-                Ok(()) => true,
-                Err(e) => {
-                    failed = Some(e);
-                    false
-                }
-            }
-        },
-    )
+        }
+    })
     .map_err(|e| crate::pmap::tree_err(name, e))?;
     match failed {
         Some(e) => Err(e),
@@ -2460,17 +1940,6 @@ fn manifest_leaf(k: &[u8], v: &[u8]) -> Result<ObjectKey, MetaError> {
         )));
     }
     Ok(parse_key(v))
-}
-
-/// Check a leaf entry of the refcount tree (a 33-byte key and an 8-byte
-/// count, else corrupt).
-fn refcount_leaf(k: &[u8], v: &[u8]) -> Result<(), MetaError> {
-    if k.len() != KEY_BYTES || v.len() != 8 {
-        return Err(MetaError::Corrupted(format!(
-            "refcounts tree: entry of a {}-byte key and a {}-byte value", k.len(), v.len()
-        )));
-    }
-    Ok(())
 }
 
 /// Check a leaf entry of the inode tree (an 8-byte ino and an inline
@@ -2511,180 +1980,70 @@ fn xattr_leaf(k: &[u8], v: &[u8]) -> Result<Option<ObjectKey>, MetaError> {
 
 /// Call `f` with each key that the root record `root` refers to, without a
 /// list of them (the GC mark, #207). A key can come more than once. The
-/// manifest nodes are read in windows of [`WALK_WINDOW`] bytes of whole
-/// entries, never whole, and the trees with one path of nodes: RAM does
-/// not grow with the entry count. The tree nodes are `Ref::Tree`; a
+/// manifest lists are read one page for each level and the trees with one
+/// path of nodes: RAM does not grow with the entry count. The tree nodes are
+/// `Ref::Tree`; the root record and the manifest pages are `Ref::Object`; a
 /// spilled xattr value is `Ref::Node` (its manifest nodes and chunks).
 ///
-/// Strict: the first error ends the walk and is returned (the GC must
-/// not go on after a missing object). This is
-/// [`for_each_referenced_lenient`] with a `bad` that returns the error. It
-/// visits every node of every tree; the GC mark uses
-/// [`for_each_referenced_skipping`].
+/// Strict: the first error ends the walk and is returned. It visits every node
+/// of every tree.
 pub(crate) fn for_each_referenced(
     io: &mut impl crate::store_io::NodeRead,
     root: &ObjectKey,
     f: &mut dyn FnMut(Ref, ObjectKey) -> Result<(), MetaError>,
 ) -> Result<(), MetaError> {
-    for_each_referenced_with(io, root, f, &mut Err, None)
+    for_each_referenced_with(io, root, f, &mut Err)
 }
 
-/// [`for_each_referenced`] with a visited set of prolly nodes (the strict
-/// GC mark walks): a node that an earlier walk with the same `seen` visited
-/// is not loaded again and gives no key again. Make one `Seen` per mark.
-pub(crate) fn for_each_referenced_skipping(
-    io: &mut impl crate::store_io::NodeRead,
-    root: &ObjectKey,
-    seen: &mut crate::gc::Seen,
-    f: &mut dyn FnMut(Ref, ObjectKey) -> Result<(), MetaError>,
-) -> Result<(), MetaError> {
-    for_each_referenced_with(io, root, f, &mut Err, Some(seen))
-}
-
-/// [`for_each_referenced`] for scrub: the walk goes on after bad data.
-///
-/// - An error of one manifest (the listing of one leaf entry of the
-///   manifest tree) goes to `bad`, then the walk goes on with the next
-///   entry. The manifest key was given to `f` before, as `Ref::Node`.
-/// - An error of the walk of one map tree goes to `bad`, then the walk
-///   goes on with the next map.
-/// - An error of the root record read is returned: nothing else can be
-///   read.
-///
-/// An `Err` of `bad` ends the walk and is returned. An error of `f` also
-/// goes to `bad` (the caller keeps it apart and makes `bad` return it).
-pub(crate) fn for_each_referenced_lenient(
-    io: &mut impl crate::store_io::NodeRead,
-    root: &ObjectKey,
-    f: &mut dyn FnMut(Ref, ObjectKey) -> Result<(), MetaError>,
-    bad: &mut dyn FnMut(MetaError) -> Result<(), MetaError>,
-) -> Result<(), MetaError> {
-    for_each_referenced_with(io, root, f, bad, None)
-}
-
-/// The walk of [`for_each_referenced`], [`for_each_referenced_skipping`] and
-/// [`for_each_referenced_lenient`]; `seen` is only for the strict mark.
+/// The walk of [`for_each_referenced`]. An error of a manifest page or of a map
+/// tree goes to `bad`; `bad` decides whether the walk goes on (the strict walk
+/// returns the error, so it ends).
 fn for_each_referenced_with(
     io: &mut impl crate::store_io::NodeRead,
     root: &ObjectKey,
     f: &mut dyn FnMut(Ref, ObjectKey) -> Result<(), MetaError>,
     bad: &mut dyn FnMut(MetaError) -> Result<(), MetaError>,
-    mut seen: Option<&mut crate::gc::Seen>,
 ) -> Result<(), MetaError> {
     let cs = io.chunk_store();
     let bytes = read_root(cs, root)?;
     let at = |o: usize| parse_key(&bytes[o..o + KEY_BYTES]);
     let manifests = at(root_rec::MANIFEST_DATA);
-    f(Ref::Node, *root)?;
-    // The manifest tree: its nodes, and per leaf entry the manifest node and
-    // its content keys. `f` and `bad` are used by both callbacks, one at a
+    f(Ref::Object, *root)?;
+    // The manifest tree: its nodes, and per leaf entry the pages of the
+    // manifest list and its content keys. `f` and `bad` are used by both callbacks, one at a
     // time.
     let f = std::cell::RefCell::new(f);
     let bad = std::cell::RefCell::new(bad);
     let map = |r: Result<(), MetaError>| r.or_else(|e| (bad.borrow_mut())(e));
-    map(walk_tree(cs, "manifest_data", &manifests, seen.as_deref_mut(), 0, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
+    map(walk_tree(cs, "manifest_data", &manifests, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
         let manifest = manifest_leaf(k, v)?;
-        let mut f = f.borrow_mut();
-        f(Ref::Node, manifest)?;
-        for_each_manifest_key(cs, &manifest, &mut |k| f(Ref::Content, k)).or_else(|e| (bad.borrow_mut())(e))
+        // An error of a page goes to `bad`: the walk goes on.
+        crate::manifest_pages::walk_pages(
+            cs,
+            &manifest,
+            &mut |p| (f.borrow_mut())(Ref::Object, *p),
+            &mut |k| (f.borrow_mut())(Ref::Content, k),
+        )
+        .or_else(|e| (bad.borrow_mut())(e))
     }))?;
-    // The refcount tree: its nodes only (a counted content key is not a
-    // reference; the manifests give the live content).
-    map(walk_tree(cs, "refcounts", &at(root_rec::REFCOUNTS), seen.as_deref_mut(), 1, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut refcount_leaf))?;
     // The xattr tree: its nodes, and each spilled value.
-    map(walk_tree(cs, "xattr_data", &at(root_rec::XATTR_DATA), seen.as_deref_mut(), 2, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
+    map(walk_tree(cs, "xattr_data", &at(root_rec::XATTR_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
         match xattr_leaf(k, v)? {
             Some(key) => (f.borrow_mut())(Ref::Node, key),
             None => Ok(()),
         }
     }))?;
     // The inode tree: its nodes only (the records are inline and hold no key).
-    map(walk_tree(cs, "inode_data", &at(root_rec::INODE_DATA), seen.as_deref_mut(), 3, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut inode_leaf))?;
+    map(walk_tree(cs, "inode_data", &at(root_rec::INODE_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut inode_leaf))?;
     // The directory tree: its nodes only (an entry holds an ino, no key).
-    map(walk_tree(cs, "dir_data", &at(root_rec::DIR_DATA), seen, 4, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut dir_leaf))
+    map(walk_tree(cs, "dir_data", &at(root_rec::DIR_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut dir_leaf))
 }
 
-/// About how many keys [`for_each_referenced`] gives to the sorter for
-/// `root` (tree nodes go straight to the live set), from the sizes of its
-/// maps (no map is read whole): the root record (the one file-value node of
-/// the root), nothing for the inode and directory trees (their nodes are
-/// not sorted), for each entry
-/// of the manifest tree (`prolly::count`, the root node only) its manifest
-/// and one content key (a file with more extents gives more), and at most
-/// one spilled value per entry of the xattr tree. For the temp space check
-/// of the GC mark.
-pub(crate) fn referenced_estimate(io: &mut impl crate::store_io::NodeRead, root: &ObjectKey) -> Result<u64, MetaError> {
-    let cs = io.chunk_store();
-    let bytes = read_root(cs, root)?;
-    let at = |o: usize| parse_key(&bytes[o..o + KEY_BYTES]);
-    let keys = 1u64;
-    let manifests = prolly::count(&prolly::Ctx::uncached(cs), &crate::store_io::to_id(&at(root_rec::MANIFEST_DATA)))
-        .map_err(|e| crate::pmap::tree_err("manifest_data", e))?;
-    let xattrs = prolly::count(&prolly::Ctx::uncached(cs), &crate::store_io::to_id(&at(root_rec::XATTR_DATA)))
-        .map_err(|e| crate::pmap::tree_err("xattr_data", e))?;
-    Ok(keys.saturating_add(manifests.saturating_mul(2)).saturating_add(xattrs))
-}
-
-/// Bytes of a manifest node that [`for_each_referenced`] reads at a
-/// time (rounded down to whole entries). Tiny in tests, so that a small
-/// node takes many windows.
-const WALK_WINDOW: usize = if cfg!(test) { 100 } else { 1 << 20 };
-
-/// The bytes of the root record `root`; its size is checked before the read.
+/// The bytes of the root record `root`: one object. Its size is checked.
 fn read_root(cs: &ChunkStore, root: &ObjectKey) -> Result<Vec<u8>, MetaError> {
-    let err = |e| crate::store_io::node_err("root node", root, e);
-    let mut r = chunk_store::file::FileReader::open(cs, crate::store_io::to_id(root)).map_err(err)?;
-    check_root_len(usize::try_from(r.len()).unwrap_or(usize::MAX))?;
-    let bytes = r.read(cs, 0, root_rec::SIZE).map_err(err)?;
+    let bytes = crate::store_io::get_object(cs, root).map_err(|e| crate::store_io::node_err("root node", root, e))?;
     check_root_len(bytes.len())?;
     Ok(bytes)
-}
-
-/// Call `f` with each `rec`-byte record of the node `r` (key `key`) from
-/// `off` to its end, read in windows of whole records. The caller checks
-/// that the length fits.
-fn for_each_window(
-    cs: &ChunkStore,
-    r: &mut chunk_store::file::FileReader,
-    what: &str,
-    mut off: u64,
-    rec: usize,
-    f: &mut dyn FnMut(&[u8]) -> Result<(), MetaError>,
-) -> Result<(), MetaError> {
-    let key = crate::store_io::to_key(r.key());
-    let per = WALK_WINDOW.max(rec) / rec * rec;
-    let end = r.len();
-    while off < end {
-        let n = (per as u64).min(end - off) as usize;
-        let buf = r.read(cs, off, n).map_err(|e| crate::store_io::node_err(what, &key, e))?;
-        if buf.len() != n {
-            return Err(MetaError::Corrupted(format!("{what} {key:?}: short read at {off}")));
-        }
-        for one in buf.chunks_exact(rec) {
-            f(one)?;
-        }
-        off += n as u64;
-    }
-    Ok(())
-}
-
-/// Call `f` with each key of the manifest node `key` (the checks of
-/// [`load_manifest`], but the node is read in windows).
-fn for_each_manifest_key(
-    cs: &ChunkStore,
-    key: &ObjectKey,
-    f: &mut dyn FnMut(ObjectKey) -> Result<(), MetaError>,
-) -> Result<(), MetaError> {
-    const WHAT: &str = "manifest node";
-    let mut r = chunk_store::file::FileReader::open(cs, crate::store_io::to_id(key))
-        .map_err(|e| crate::store_io::node_err(WHAT, key, e))?;
-    let len = r.len();
-    if !len.is_multiple_of(KEY_BYTES as u64) {
-        return Err(MetaError::Corrupted(format!(
-            "manifest: expected a multiple of {KEY_BYTES} bytes, got {len}"
-        )));
-    }
-    for_each_window(cs, &mut r, WHAT, 0, KEY_BYTES, &mut |e| f(ObjectKey::read(e, 0)))
 }
 
 /// The start of the error that [`DictMetadataStore::load_from_root`] gives
@@ -2694,7 +2053,7 @@ fn for_each_manifest_key(
 pub const FLAT_MAPS_REFUSED: &str = "root record: the metadata maps are not prolly trees";
 
 /// Error (starting with [`FLAT_MAPS_REFUSED`]) unless the root object of
-/// each of the five map fields of the root record `bytes` is a prolly node:
+/// each of the four map fields of the root record `bytes` is a prolly node:
 /// one verified read of one object per field, nothing else.
 fn check_tree_fields(cs: &ChunkStore, bytes: &[u8]) -> Result<(), MetaError> {
     let fields = [
@@ -2702,7 +2061,6 @@ fn check_tree_fields(cs: &ChunkStore, bytes: &[u8]) -> Result<(), MetaError> {
         ("dir_data", root_rec::DIR_DATA),
         ("manifest_data", root_rec::MANIFEST_DATA),
         ("xattr_data", root_rec::XATTR_DATA),
-        ("refcounts", root_rec::REFCOUNTS),
     ];
     for (name, off) in fields {
         let key = parse_key(&bytes[off..off + KEY_BYTES]);
@@ -2739,13 +2097,13 @@ impl DictMetadataStore {
     /// Reconstruct a `DictMetadataStore` from the node store and a root key
     /// previously returned by `commit()`.
     ///
-    /// Restores the working roots of the inode, directory, manifest,
-    /// refcount and xattr trees and the inode numbering state so that
+    /// Restores the working roots of the inode, directory, manifest and
+    /// xattr trees and the inode numbering state so that
     /// subsequent operations continue seamlessly.
     /// The counts come from the root record; the root inode is checked with
     /// one tree read (no walk).
     ///
-    /// Each of the five map fields must be the root of a prolly tree (one
+    /// Each of the four map fields must be the root of a prolly tree (one
     /// read per field): else the error is `MetaError::Corrupted` that starts
     /// with [`FLAT_MAPS_REFUSED`] (an interim build of store format 8 wrote
     /// flat maps there; they are refused, never read).
@@ -2753,7 +2111,7 @@ impl DictMetadataStore {
         let mut io_guard = lock_stats::lock(&io, Site::Io);
 
         // Read root record bytes
-        let bytes = (*io_guard).get_node(root)
+        let bytes = (*io_guard).get_object(root)
             .map_err(|e| crate::store_io::node_err("root node", root, e))?;
 
         check_root_len(bytes.len())?;
@@ -2766,7 +2124,6 @@ impl DictMetadataStore {
         let dir_data_digest = digest_at(root_rec::DIR_DATA);
         let manifest_data_digest = digest_at(root_rec::MANIFEST_DATA);
         let xattr_data_digest = digest_at(root_rec::XATTR_DATA);
-        let refcount_data_digest = digest_at(root_rec::REFCOUNTS);
         let initial_logical_bytes = u64_at(root_rec::LOGICAL_BYTES);
         let initial_inode_count = u64_at(root_rec::INODE_COUNT);
 
@@ -2799,7 +2156,6 @@ impl DictMetadataStore {
             unsynced_puts: AtomicU64::new(0),
             tree_flush: AtomicUsize::new(TREE_FLUSH),
             put_error: lk(None),
-            refcount_error: lk(None),
             inode_alloc: lk(inode_alloc).timed(Site::InodeAlloc),
             inodes,
             dirs,
@@ -2808,12 +2164,11 @@ impl DictMetadataStore {
             // The working root; no manifest is read here.
             manifest: MapTree::new("manifest_data", Site::ManifestData, crate::store_io::to_id(&manifest_data_digest)),
             trees,
-            apply_lock: lk(()),
+            apply_lock: sync::Mutex::new(Rank::Apply, ()),
             prepared: AtomicBool::new(false),
             // The working root; no xattr is read here.
             xattrs: MapTree::new("xattr_data", Site::XattrData, crate::store_io::to_id(&xattr_data_digest)),
             pre_root_sync: lk(None),
-            refcounts: MapTree::new("refcounts", Site::Refcounts, crate::store_io::to_id(&refcount_data_digest)),
             logical_bytes: AtomicU64::new(initial_logical_bytes),
             inode_count: AtomicU64::new(initial_inode_count),
             wal: lk(None).timed(Site::Wal),
@@ -2823,9 +2178,8 @@ impl DictMetadataStore {
             commit_fault: std::sync::atomic::AtomicU8::new(0),
             last_root: lk(Some(*root)),
             last_stats: lk(CommitStats::default()),
-            refs: lk(RefState { needs_attach: true, ..RefState::detached() }),
+            refs: lk(RefState::detached()),
             clock_override: AtomicU64::new(0),
-            ref_verify_hook: lk(None),
         })
     }
 }
@@ -2947,7 +2301,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
     fn a_write_out_wait_timeout_does_not_fail_later_fsyncs() {
-        let timeout = crate::wal::wait_for(&chunk_store::pack_io::SyncWait::default(), std::time::Instant::now()).unwrap_err();
+        let timeout = crate::wal::wait_for(&chunk_store::sync::SyncWait::default(), std::time::Instant::now()).unwrap_err();
         let (_d, mut store) = make_store();
         store.set_wal(Box::new(WriteOutOnce(std::sync::Mutex::new(Some(timeout)))));
         store.log_op(b"queued".to_vec());
@@ -2973,7 +2327,7 @@ mod tests {
         // Leftover per-inode map entries keep deleted content reachable for GC.
         let (_d, store) = make_store();
         let ino = store.create_inode(&new_file_meta()).unwrap();
-        store.set_manifest(ino, &[ObjectKey::example(9)]).unwrap();
+        crate::testkit::set_raw_manifest(&store, ino, &[ObjectKey::example(9)]).unwrap();
         store.set_xattr(ino, "user.k", b"v").unwrap();
         store.delete_inode(ino).unwrap();
         assert!(store.get_manifest(ino).is_err());
@@ -2991,8 +2345,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn a_failed_delete_scan_still_counts_the_delete() {
-        use chunk_store::mem::MemIo;
-        let mem = MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (io, store) = mem_store(&mem);
         let mut m = new_file_meta();
         m.size = 4096;
@@ -3009,9 +2362,10 @@ mod tests {
         for ino in [f, d] {
             // The inode path is cached; the xattr and dir scans read the disk.
             store.get_inode(ino).unwrap();
-            mem.set_fail_reads(true);
+            mem.fail_reads(true);
             let r = store.delete_inode(ino);
-            mem.set_fail_reads(false);
+            mem.fail_reads(false);
+            assert!(mem.fired(storage::mem_shared::Switch::FailReads) > 0, "the failed pack read was the cause");
             assert!(r.is_err(), "the scan of {ino} failed");
             assert!(matches!(store.get_inode(ino), Err(MetaError::NotFound(_))), "{ino} is gone");
         }
@@ -3247,7 +2601,7 @@ mod tests {
         let file_ino = store.create_inode(&new_file_meta()).unwrap();
 
         let blocks: Vec<ObjectKey> = (0..5).map(|i| ObjectKey::example(i as u32)).collect();
-        store.set_manifest(file_ino, &blocks).unwrap();
+        crate::testkit::set_raw_manifest(&store, file_ino, &blocks).unwrap();
         let recovered = store.get_manifest(file_ino).unwrap();
         assert_eq!(recovered, blocks);
     }
@@ -3654,7 +3008,7 @@ mod tests {
         let file_ino = store.create_inode(&new_file_meta()).unwrap();
         store.link(1, "myfile", file_ino).unwrap();
         let blocks: Vec<ObjectKey> = vec![ObjectKey::example(1), ObjectKey::example(2)];
-        store.set_manifest(file_ino, &blocks).unwrap();
+        crate::testkit::set_raw_manifest(&store, file_ino, &blocks).unwrap();
 
         // Add a subdirectory
         let dir_ino = store.create_directory(1, "subdir", &new_dir_meta()).unwrap();
@@ -3722,7 +3076,7 @@ mod tests {
         assert!(next_ino > max_ino, "next_ino {} not > max_ino {}", next_ino, max_ino);
     }
 
-    /// The root record is 197 bytes, its five map fields are tree roots
+    /// The root record is 164 bytes, its four map fields are tree roots
     /// (each object starts with the prolly node magic), and `next_ino` in it
     /// is the allocator value.
     #[test]
@@ -3734,30 +3088,28 @@ mod tests {
         assert_eq!(root_rec::DIR_DATA, 49);
         assert_eq!(root_rec::MANIFEST_DATA, 82);
         assert_eq!(root_rec::XATTR_DATA, 115);
-        assert_eq!(root_rec::REFCOUNTS, 148);
-        assert_eq!(root_rec::LOGICAL_BYTES, 181);
-        assert_eq!(root_rec::INODE_COUNT, 189);
-        assert_eq!(root_rec::SIZE, 197);
+        assert_eq!(root_rec::LOGICAL_BYTES, 148);
+        assert_eq!(root_rec::INODE_COUNT, 156);
+        assert_eq!(root_rec::SIZE, 164);
 
         let (_dir, store) = make_store();
         let ino = store.create_inode(&new_file_meta()).unwrap();
         store.link(store.root_ino(), "f", ino).unwrap();
         let root = store.commit().unwrap();
         let mut io = NodeReader(Arc::clone(store.io().lock().unwrap().store()));
-        let bytes = io.get_node(&root).unwrap();
-        assert_eq!(bytes.len(), 197);
+        let bytes = io.get_object(&root).unwrap();
+        assert_eq!(bytes.len(), 164);
         let next = u64::from_le_bytes(bytes[root_rec::NEXT_INO..root_rec::NEXT_INO + 8].try_into().unwrap());
         assert_eq!(next, store.inode_alloc.lock().next_ino());
         assert!(next > ino);
         let cs = Arc::clone(store.io().lock().unwrap().store());
-        for off in [root_rec::INODE_DATA, root_rec::DIR_DATA, root_rec::MANIFEST_DATA,
-                    root_rec::XATTR_DATA, root_rec::REFCOUNTS] {
+        for off in [root_rec::INODE_DATA, root_rec::DIR_DATA, root_rec::MANIFEST_DATA, root_rec::XATTR_DATA] {
             let node = cs.read(&crate::store_io::to_id(&parse_key(&bytes[off..off + KEY_BYTES]))).unwrap();
             assert_eq!(node[..4], prolly::NODE_MAGIC, "field at {off}");
         }
     }
 
-    /// The root record of an interim build of format 8 (its five fields are
+    /// The root record of an interim build of format 8 (its map fields are
     /// flat maps: plain values) is refused with `FLAT_MAPS_REFUSED`, also
     /// when only one field is flat, and also for an empty flat map.
     #[test]
@@ -3768,12 +3120,11 @@ mod tests {
         store.link(store.root_ino(), "f", ino).unwrap();
         let good = store.commit().unwrap();
         let cs = Arc::clone(store.io().lock().unwrap().store());
-        let tree_root = crate::store_io::get_value(&cs, &good).unwrap();
-        let fields = [root_rec::INODE_DATA, root_rec::DIR_DATA, root_rec::MANIFEST_DATA,
-                      root_rec::XATTR_DATA, root_rec::REFCOUNTS];
+        let tree_root = crate::store_io::get_object(&cs, &good).unwrap();
+        let fields = [root_rec::INODE_DATA, root_rec::DIR_DATA, root_rec::MANIFEST_DATA, root_rec::XATTR_DATA];
         let flat = |i: usize| crate::store_io::put_value(&cs, format!("flat map {i}: 8-byte rows").as_bytes()).unwrap();
         let refused = |bytes: &[u8], field: &str| {
-            let root = crate::store_io::put_value(&cs, bytes).unwrap();
+            let root = crate::store_io::put_object(&cs, crate::kinds::K_ROOT, bytes).unwrap();
             let r = DictMetadataStore::load_from_root(Arc::clone(store.io()), &root);
             assert!(
                 matches!(&r, Err(MetaError::Corrupted(m)) if m.starts_with(FLAT_MAPS_REFUSED) && m.contains(field)),
@@ -3781,7 +3132,7 @@ mod tests {
             );
         };
 
-        // All five fields flat (the interim build).
+        // All four fields flat (the interim build).
         let mut all = tree_root.clone();
         for (i, off) in fields.iter().enumerate() {
             all[*off..*off + KEY_BYTES].copy_from_slice(&flat(i).0);
@@ -3789,8 +3140,8 @@ mod tests {
         assert_eq!(all.len(), root_rec::SIZE);
         refused(&all, "inode_data");
 
-        // One flat field, four tree fields: each field is checked.
-        for (name, off) in ["inode_data", "dir_data", "manifest_data", "xattr_data", "refcounts"].iter().zip(fields) {
+        // One flat field, three tree fields: each field is checked.
+        for (name, off) in ["inode_data", "dir_data", "manifest_data", "xattr_data"].iter().zip(fields) {
             let mut one = tree_root.clone();
             one[off..off + KEY_BYTES].copy_from_slice(&flat(9).0);
             refused(&one, name);
@@ -3806,14 +3157,18 @@ mod tests {
         DictMetadataStore::load_from_root(Arc::clone(store.io()), &good).unwrap();
     }
 
-    /// A root record of the old size (two inode maps) is refused, not misread.
+    /// A root record of an old size is refused, not misread: 230 bytes (two
+    /// inode maps) and 197 bytes (with the slot of the count map, #165).
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn a_230_byte_root_record_is_refused() {
+    fn a_root_record_of_an_old_size_is_refused() {
         let (_dir, store) = make_store();
-        let old = crate::store_io::put_value(store.io().lock().unwrap().store(), &[0u8; 230]).unwrap();
-        let r = DictMetadataStore::load_from_root(Arc::clone(store.io()), &old);
-        assert!(matches!(&r, Err(MetaError::Corrupted(m)) if m.contains("expected 197 bytes, got 230")));
+        for len in [230usize, 197] {
+            let old = crate::store_io::to_key(store.io().lock().unwrap().store().put(&vec![0u8; len]).unwrap());
+            let r = DictMetadataStore::load_from_root(Arc::clone(store.io()), &old);
+            let want = format!("expected 164 bytes, got {len}");
+            assert!(matches!(&r, Err(MetaError::Corrupted(m)) if m.contains(&want)), "{len}: {:?}", r.err());
+        }
     }
 
     #[test]
@@ -3839,7 +3194,7 @@ mod tests {
         let (_dir, store) = make_store();
         let file_ino = store.create_inode(&new_file_meta()).unwrap();
         let blocks: Vec<ObjectKey> = (0..10).map(|i| ObjectKey::example(i as u32)).collect();
-        store.set_manifest(file_ino, &blocks).unwrap();
+        crate::testkit::set_raw_manifest(&store, file_ino, &blocks).unwrap();
 
         let root = store.commit().unwrap();
         let io = Arc::clone(store.io());
@@ -3875,7 +3230,7 @@ mod tests {
         let file_ino = store.create_inode(&new_file_meta()).unwrap();
         store.link(1, "file.txt", file_ino).unwrap();
         let blocks: Vec<ObjectKey> = vec![ObjectKey::example(0xAB)];
-        store.set_manifest(file_ino, &blocks).unwrap();
+        crate::testkit::set_raw_manifest(&store, file_ino, &blocks).unwrap();
         store.set_xattr(file_ino, "user.tag", b"important").unwrap();
 
         let root = store.commit().unwrap();
@@ -3953,117 +3308,6 @@ mod tests {
         let mut io_guard = reloaded.io().lock().unwrap();
         let read_back = (*io_guard).get_node(&content_digest).expect("content missing");
         assert_eq!(read_back, content.as_slice());
-    }
-
-    // ── Saturating refcount tests (FIX-01) ────────────────────────────────────
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_refcount_saturates() {
-        let (_dir, store) = make_store();
-        let digest: ObjectKey = ObjectKey::example(0xDE);
-
-        // Manually set refcount to u64::MAX - 1
-        store.refcounts.write(digest, Some(u64::MAX - 1));
-
-        // One more increment brings it to u64::MAX
-        store.increment_refcount(&digest);
-        assert_eq!(store.get_refcount(&digest), u64::MAX,
-            "refcount should be u64::MAX after increment from MAX-1");
-
-        // Another increment must stay at u64::MAX (not wrap to 0)
-        store.increment_refcount(&digest);
-        assert_eq!(store.get_refcount(&digest), u64::MAX,
-            "refcount at u64::MAX must not wrap on increment");
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_refcount_decrement_saturated() {
-        let (_dir, store) = make_store();
-        let digest: ObjectKey = ObjectKey::example(0xAB);
-
-        // Set refcount to u64::MAX directly
-        store.refcounts.write(digest, Some(u64::MAX));
-
-        // Decrement must be a no-op for saturated blocks
-        store.decrement_refcount(&digest);
-        assert_eq!(store.get_refcount(&digest), u64::MAX,
-            "decrement on saturated (u64::MAX) refcount must be a no-op — block is immortal");
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_saturated_refcount_count() {
-        let (_dir, store) = make_store();
-        let d1: ObjectKey = ObjectKey::example(0x01);
-        let d2: ObjectKey = ObjectKey::example(0x02);
-        let d3: ObjectKey = ObjectKey::example(0x03);
-        let d4: ObjectKey = ObjectKey::example(0x04);
-        let d5: ObjectKey = ObjectKey::example(0x05);
-
-        store.refcounts.write(d1, Some(u64::MAX)); // saturated
-        store.refcounts.write(d2, Some(u64::MAX)); // saturated
-        store.refcounts.write(d3, Some(5));        // normal
-        store.refcounts.write(d4, Some(2));        // normal
-        store.refcounts.write(d5, Some(1));        // normal
-
-        assert_eq!(store.saturated_refcount_count().unwrap(), 2,
-            "should count exactly 2 saturated refcounts");
-        // The same from the tree after a commit, and with pending edits on
-        // top: d1 is hidden by a delete, d2 by a normal count, d3 saturates
-        // in the overlay only.
-        store.commit().unwrap();
-        assert_eq!(store.refcounts.dirty(), 0);
-        assert_eq!(store.saturated_refcount_count().unwrap(), 2, "from the tree");
-        store.refcounts.write(d1, None);
-        store.refcounts.write(d2, Some(7));
-        store.refcounts.write(d3, Some(u64::MAX));
-        assert_eq!(store.saturated_refcount_count().unwrap(), 1, "pending edits hide tree entries");
-        let d6 = ObjectKey::example(0x06);
-        store.refcounts.write(d6, Some(u64::MAX));
-        assert_eq!(store.saturated_refcount_count().unwrap(), 2);
-    }
-
-    /// A refcount change reads the tree once and writes one edit; a
-    /// decrement of an absent key, or of a saturated one, writes none; a
-    /// count of 0 is deleted from the tree.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn refcount_changes_follow_the_tree() {
-        let (_dir, store) = make_store();
-        store.test_set_tree_flush(usize::MAX);
-        let (a, b) = (ObjectKey::example(0x10), ObjectKey::example(0x11));
-        store.decrement_refcount(&a);
-        assert_eq!(store.refcounts.dirty(), 0, "no edit for an absent key");
-        store.increment_refcount(&a);
-        store.increment_refcount(&a);
-        store.increment_refcount(&b);
-        store.commit().unwrap();
-        assert_eq!(store.refcounts.dirty(), 0);
-        let rec = store.io().lock().unwrap().get_node(&store.current_root().unwrap()).unwrap();
-        let tree = crate::store_io::to_id(&parse_key(&rec[root_rec::REFCOUNTS..root_rec::REFCOUNTS + KEY_BYTES]));
-        let cs = Arc::clone(&store.cs);
-        assert_eq!(prolly::get(&cs, &tree, &a.0).unwrap(), Some(2u64.to_le_bytes().to_vec()), "8 bytes LE");
-        // From the tree: one edit each.
-        store.decrement_refcount(&a);
-        store.decrement_refcount(&b);
-        assert_eq!(store.refcounts.dirty(), 2);
-        assert_eq!((store.get_refcount(&a), store.get_refcount(&b)), (1, 0));
-        // A tombstone counts as 0: a decrement changes nothing.
-        store.decrement_refcount(&b);
-        assert_eq!(store.get_refcount(&b), 0);
-        store.commit().unwrap();
-        let rec = store.io().lock().unwrap().get_node(&store.current_root().unwrap()).unwrap();
-        let tree = crate::store_io::to_id(&parse_key(&rec[root_rec::REFCOUNTS..root_rec::REFCOUNTS + KEY_BYTES]));
-        assert_eq!(prolly::count(&prolly::Ctx::uncached(&cs), &tree).unwrap(), 1, "the count of 0 is deleted");
-        // Saturated in the tree: a decrement writes nothing.
-        store.refcounts.write(b, Some(u64::MAX));
-        store.commit().unwrap();
-        store.decrement_refcount(&b);
-        store.increment_refcount(&b);
-        assert_eq!(store.refcounts.dirty(), 0);
-        assert_eq!(store.get_refcount(&b), u64::MAX);
     }
 
     // ── inode_count AtomicU64 tests (FIX-02 store layer) ─────────────────────
@@ -4193,15 +3437,42 @@ mod tests {
         }
     }
 
-    /// A store on a `MemIo` chunk store (for its hold knobs); also its `io`.
-    fn mem_store(mem: &chunk_store::mem::MemIo) -> (Arc<Mutex<StoreIo>>, DictMetadataStore) {
-        let cs = chunk_store::ChunkStore::open_with(Arc::new(mem.clone()), chunk_store::Options::default()).unwrap();
+    /// A store on a `MemShared` chunk store (for its hold knobs); also its `io`.
+    fn mem_store(mem: &Arc<storage::mem_shared::MemShared>) -> (Arc<Mutex<StoreIo>>, DictMetadataStore) {
+        let cs = chunk_store::ChunkStore::on_mem(mem.clone(), crate::refs::options()).unwrap();
         let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::new(cs))));
         (Arc::clone(&io), DictMetadataStore::new(io))
     }
 
+    /// [`mem_store`] with packs of 2 objects, so a put seals a pack at once
+    /// (a seal is the write that a fault can fail).
+    fn mem_store_small(mem: &Arc<storage::mem_shared::MemShared>) -> (Arc<Mutex<StoreIo>>, Arc<chunk_store::ChunkStore>, DictMetadataStore) {
+        let cs = chunk_store::ChunkStore::on_mem_tuned(mem.clone(), crate::refs::options(), |t| {
+            t.pack_bytes = 64 << 10;
+            t.max_object = 16 << 10;
+            t.pack_objects = 2;
+        })
+        .unwrap();
+        let cs = Arc::new(cs);
+        let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::clone(&cs))));
+        (Arc::clone(&io), cs, DictMetadataStore::new(io))
+    }
+
     /// The longest wait of a test for one step.
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Waits until `held()` calls are parked at a hold of the backend, at most
+    /// `limit`. True when they are.
+    fn wait_held(held: impl Fn() -> usize, n: usize, limit: std::time::Duration) -> bool {
+        let end = std::time::Instant::now() + limit;
+        while held() < n {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
 
     // LOCK-01: thread A looks up a name in a directory whose tree leaf is
     // not cached, and its pack read is held. Thread B changes a cached
@@ -4210,9 +3481,8 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn cold_dir_read_does_not_block_other_inodes() {
-        use chunk_store::mem::{Hold, MemIo};
         use std::sync::mpsc;
-        let mem = MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (io, store) = mem_store(&mem);
         let a_dir = store.create_directory(1, "a", &new_dir_meta()).unwrap();
         let b_dir = store.create_directory(1, "b", &new_dir_meta()).unwrap();
@@ -4225,7 +3495,7 @@ mod tests {
         }
         store.link(b_dir, "m", f).unwrap();
         let root = store.commit().unwrap();
-        let dirs = crate::store_io::to_id(&parse_key(&store.reader().get_node(&root).unwrap()[root_rec::DIR_DATA..root_rec::DIR_DATA + KEY_BYTES]));
+        let dirs = crate::store_io::to_id(&parse_key(&store.reader().get_object(&root).unwrap()[root_rec::DIR_DATA..root_rec::DIR_DATA + KEY_BYTES]));
         assert!(prolly::height(&prolly::Ctx::uncached(&store.cs), &dirs).unwrap() >= 2, "more than one leaf");
         // A new store from the root, with an empty node cache.
         let cs = Arc::clone(lock_stats::lock(&io, Site::Io).store());
@@ -4233,14 +3503,14 @@ mod tests {
         let store = DictMetadataStore::load_from_root(io, &root).unwrap();
         assert_eq!(store.lookup(b_dir, "m").unwrap(), f);
         store.get_inode(f).unwrap();
-        mem.hold_pack_reads(true);
+        mem.hold_reads(true);
         std::thread::scope(|s| {
             let (ta, ra) = mpsc::channel();
             let store = &store;
             s.spawn(move || {
                 let _ = ta.send(store.lookup(a_dir, "n"));
             });
-            let parked = mem.wait_parked(Hold::PackReads, 1, LIMIT);
+            let parked = wait_held(|| mem.held_reads(), 1, LIMIT);
             let (tb, rb) = mpsc::channel();
             s.spawn(move || {
                 let changed = store.modify_inode(f, |m| m.nlinks += 1).is_ok();
@@ -4249,7 +3519,8 @@ mod tests {
             });
             let b = rb.recv_timeout(LIMIT);
             let a_waited = ra.try_recv().is_err();
-            mem.hold_pack_reads(false);
+            mem.hold_reads(false);
+            assert!(mem.fired(storage::mem_shared::Switch::HoldReads) > 0, "a pack read was parked");
             assert!(parked, "A is in the held pack read");
             assert_eq!(b.expect("B finished while A loaded a cold directory"), (true, true, Some(f)));
             assert!(a_waited, "A was still in the cold load while B ran");
@@ -4462,33 +3733,33 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn manifest_read_does_not_block_inode_changes() {
-        use chunk_store::mem::{Hold, MemIo};
         use std::sync::mpsc;
-        let mem = MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (io, store) = mem_store(&mem);
         let f1 = store.create_inode(&new_file_meta()).unwrap();
         let f2 = store.create_inode(&new_file_meta()).unwrap();
-        store.set_manifest(f1, &[ObjectKey::example(1)]).unwrap();
+        crate::testkit::set_raw_manifest(&store, f1, &[ObjectKey::example(1)]).unwrap();
         let root = store.commit().unwrap();
         let store = DictMetadataStore::load_from_root(io, &root).unwrap();
         store.get_inode(f2).unwrap();
-        mem.hold_pack_reads(true);
+        mem.hold_reads(true);
         std::thread::scope(|s| {
             let store = &store;
             let (ta, ra) = mpsc::channel();
             s.spawn(move || {
                 let _ = ta.send(store.get_manifest(f1));
             });
-            let parked = mem.wait_parked(Hold::PackReads, 1, LIMIT);
+            let parked = wait_held(|| mem.held_reads(), 1, LIMIT);
             let (tb, rb) = mpsc::channel();
             s.spawn(move || {
                 let changed = store.modify_inode(f2, |m| m.size = 10).is_ok();
-                let stored = store.set_manifest(f2, &[ObjectKey::example(2)]).is_ok();
+                let stored = crate::testkit::set_raw_manifest(store, f2, &[ObjectKey::example(2)]).is_ok();
                 let _ = tb.send((changed, stored));
             });
             let b = rb.recv_timeout(LIMIT);
             let a_waited = ra.try_recv().is_err();
-            mem.hold_pack_reads(false);
+            mem.hold_reads(false);
+            assert!(mem.fired(storage::mem_shared::Switch::HoldReads) > 0, "a pack read was parked");
             assert!(parked, "A is in the held pack read");
             assert_eq!(b.expect("B finished while A read a manifest"), (true, true));
             assert!(a_waited, "A was still in the manifest read while B ran");
@@ -4503,52 +3774,29 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn hot_path_put_error_fails_the_next_commit_and_puts_are_synced() {
-        use chunk_store::mem::MemIo;
-        let mem = MemIo::new();
-        let (_io, store) = mem_store(&mem);
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
+        let (_io, _cs, store) = mem_store_small(&mem);
         let f = store.create_inode(&new_file_meta()).unwrap();
         store.commit().unwrap();
+        // With no space, the put of a manifest that fills the open pack seals
+        // it, and the write of the pack fails: the store keeps that error.
         mem.set_space_left(Some(0));
-        store.set_manifest(f, &[ObjectKey::example(1)]).unwrap();
+        for k in 1..=6 {
+            crate::testkit::set_raw_manifest(&store, f, &[ObjectKey::example(k)]).unwrap();
+        }
         mem.set_space_left(None);
+        assert!(mem.fired(storage::mem_shared::Switch::SpaceLeft) > 0, "a pack write failed");
         assert!(store.commit().is_err(), "the kept put error fails the commit");
-        store.set_manifest(f, &[ObjectKey::example(2)]).unwrap();
+        crate::testkit::set_raw_manifest(&store, f, &[ObjectKey::example(2)]).unwrap();
         let root = store.commit().unwrap();
         // Only what is durable is left after a crash: the root and the
         // manifest that the hot path put must read back.
         mem.crash();
-        let cs = chunk_store::ChunkStore::open_with(Arc::new(mem.clone()), chunk_store::Options::default()).unwrap();
+        assert!(mem.fired(storage::mem_shared::Switch::Crash) > 0);
+        let cs = chunk_store::ChunkStore::on_mem(mem.clone(), crate::refs::options()).unwrap();
         let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::new(cs))));
         let reloaded = DictMetadataStore::load_from_root(io, &root).unwrap();
         assert_eq!(reloaded.get_manifest(f).unwrap(), vec![ObjectKey::example(2)]);
-    }
-
-    // Review 26 A-WR-02: a refcount change that a tree read error dropped
-    // is never saved as a wrong count: no later commit of this store
-    // succeeds (a reload replays the write log on the last good root).
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
-    fn a_dropped_refcount_change_is_never_committed() {
-        use chunk_store::mem::MemIo;
-        let mem = MemIo::new();
-        let (io, store) = mem_store(&mem);
-        let k = ObjectKey::example(5);
-        store.increment_refcount(&k);
-        let root = store.commit().unwrap();
-        // A new store from the root, with an empty node cache.
-        let cs = Arc::clone(lock_stats::lock(&io, Site::Io).store());
-        let io = Arc::new(Mutex::new(StoreIo::new("mem", cs)));
-        let store = DictMetadataStore::load_from_root(Arc::clone(&io), &root).unwrap();
-        mem.set_fail_reads(true);
-        store.increment_refcount(&k);
-        mem.set_fail_reads(false);
-        for i in 0..3 {
-            if let Ok(r) = store.commit() {
-                let saved = DictMetadataStore::load_from_root(Arc::clone(&io), &r).unwrap().get_refcount(&k);
-                panic!("commit {i} after the dropped change saved the count {saved}");
-            }
-        }
-        assert_eq!(store.get_refcount(&k), 1, "the dropped change is not in the store");
     }
 
     #[test]
@@ -4569,18 +3817,19 @@ mod tests {
         assert_eq!(reloaded.inode_count(), count_before,
             "inode_count should match original after load_from_root round-trip");
     }
-    /// The walk of the GC mark reads the manifest nodes in tiny windows (in
-    /// tests) and gives the keys of the whole-node loads.
+    /// The walk gives the root record, the pages of each manifest list, the
+    /// spilled xattr values and the content keys, each in its own kind of
+    /// `Ref`.
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn the_windowed_walk_gives_the_keys_of_the_whole_nodes() {
+    fn the_walk_gives_the_pages_and_the_keys_of_the_lists() {
         let (_dir, store) = make_store();
         let r = store.root_ino();
         for i in 0..40u32 {
             let ino = store.create_inode(&new_file_meta()).unwrap();
             store.link(r, &format!("f{i}"), ino).unwrap();
             let parts: Vec<_> = (0..(i % 7)).map(|j| ObjectKey::example(1000 + i * 10 + j)).collect();
-            store.set_manifest(ino, &parts).unwrap();
+            crate::testkit::set_raw_manifest(&store, ino, &parts).unwrap();
             if i % 3 == 0 {
                 store.set_xattr(ino, "user.a", b"x").unwrap();
             }
@@ -4588,23 +3837,21 @@ mod tests {
                 // A spilled value: a file value of the xattr tree.
                 store.set_xattr(ino, "user.big", &vec![i as u8; 3000]).unwrap();
             }
-            for p in &parts {
-                store.increment_refcount(p);
-            }
         }
         let root = store.commit().unwrap();
         let mut io = NodeReader(Arc::clone(store.io().lock().unwrap().store()));
-        // The keys of whole-node loads, as the mark had them before #207.
-        let bytes = io.get_node(&root).unwrap();
+        let bytes = io.get_object(&root).unwrap();
         let at = |o: usize| parse_key(&bytes[o..o + KEY_BYTES]);
-        let mut want = vec![root];
-        // The manifests: the values of the manifest tree, in key order.
+        let mut want = Vec::new();
+        // The manifest lists: the values of the manifest tree, in key order
+        // (each list is one page).
+        let mut want_pages = vec![root];
         let mut want_content = Vec::new();
         let tree = crate::store_io::to_id(&at(root_rec::MANIFEST_DATA));
         let cs = Arc::clone(&io.0);
         for e in prolly::iter(&cs, &tree).unwrap() {
             let m = parse_key(&e.unwrap().1);
-            want.push(m);
+            want_pages.push(m);
             want_content.extend(load_manifest(&mut io, &m).unwrap());
         }
         // Then the spilled xattr values, in key order.
@@ -4620,32 +3867,33 @@ mod tests {
         let (nodes, content) = referenced(&mut io, &root).unwrap();
         assert_eq!(nodes, want);
         assert_eq!(content, want_content);
-        assert!(want_content.len() > 100 / KEY_BYTES, "many windows");
-        // The tree nodes come apart from the file values (`Ref::Tree`).
-        let mut trees = Vec::new();
+        assert!(want_content.len() > 100 / KEY_BYTES, "many keys");
+        // The tree nodes and the pages come apart from the file values.
+        let (mut trees, mut pages, mut all) = (Vec::new(), Vec::new(), Vec::new());
         for_each_referenced(&mut io, &root, &mut |r, k| {
-            if r == Ref::Tree {
-                trees.push(k);
+            match r {
+                Ref::Tree => trees.push(k),
+                Ref::Object => pages.push(k),
+                Ref::Node | Ref::Content => return Ok(()),
             }
+            all.push(k);
             Ok(())
         }).unwrap();
-        assert_eq!(trees, tree_nodes(&mut io, &root).unwrap());
-        assert_eq!(trees[0], at(root_rec::MANIFEST_DATA), "the tree root first");
-        // The refcount tree root is a tree node, not a file value.
-        let refcounts = at(root_rec::REFCOUNTS);
-        assert!(prolly::count(&prolly::Ctx::uncached(&cs), &crate::store_io::to_id(&refcounts)).unwrap() > 100);
-        assert!(trees.contains(&refcounts), "the refcount tree is in the tree nodes");
-        assert!(!nodes.contains(&refcounts), "and not a file value");
-        // The xattr tree root too, after the refcount tree nodes.
+        assert_eq!(pages.len(), want_pages.len());
+        assert!(want_pages.iter().all(|p| pages.contains(p)), "the root record and each list");
+        assert_eq!(all, tree_nodes(&mut io, &root).unwrap());
+        assert_eq!(all[0], root, "the root record first");
+        assert_eq!(all[1], at(root_rec::MANIFEST_DATA), "then the manifest tree root");
+        // The xattr tree root is a tree node, after the manifest tree nodes.
         let xattrs = at(root_rec::XATTR_DATA);
         let xi = trees.iter().position(|k| *k == xattrs).expect("the xattr tree is in the tree nodes");
-        assert!(trees.iter().position(|k| *k == refcounts).unwrap() < xi, "manifest, refcounts, then xattrs");
+        assert!(trees.iter().position(|k| *k == at(root_rec::MANIFEST_DATA)).unwrap() < xi, "manifest, then xattrs");
         assert!(!nodes.contains(&xattrs));
         // Then the inode tree: its nodes are tree nodes, its records inline.
         let inodes = at(root_rec::INODE_DATA);
         assert_eq!(prolly::count(&prolly::Ctx::uncached(&cs), &crate::store_io::to_id(&inodes)).unwrap(), 41);
         let ii = trees.iter().position(|k| *k == inodes).expect("the inode tree is in the tree nodes");
-        assert!(xi < ii, "manifest, refcounts, xattrs, then inodes");
+        assert!(xi < ii, "manifest, xattrs, then inodes");
         assert!(!nodes.contains(&inodes), "and not a file value");
         // The directory tree last (`.`, `..` and 40 names of the root).
         let dirs = at(root_rec::DIR_DATA);
@@ -4661,9 +3909,9 @@ mod tests {
         assert!(xattr_leaf(&[0; 9], &[2]).is_err(), "bad tag");
         assert_eq!(xattr_leaf(&[0; 9], &[0, 1]).unwrap(), None);
 
-        // A manifest node whose length is not whole keys is refused.
+        // A value that is not a page of a manifest list is refused.
         let short = crate::store_io::put_value(io.chunk_store(), &[1, 2, 3]).unwrap();
-        assert!(for_each_manifest_key(io.chunk_store(), &short, &mut |_| Ok(())).is_err());
+        assert!(crate::manifest_pages::for_each_page_key(io.chunk_store(), &short, &mut |_| Ok(())).is_err());
     }
 
     /// A manifest read answers from the overlay while the change is dirty,
@@ -4672,19 +3920,19 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn manifest_read_sees_the_overlay_then_the_tree() {
-        let mem = chunk_store::mem::MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (_io, store) = mem_store(&mem);
         let files: Vec<u64> = (0..TREE_FLUSH as u32 + 3).map(|_| store.create_inode(&new_file_meta()).unwrap()).collect();
         let empty = store.manifest.root();
         // Dirty: below the flush limit, the tree is still empty.
         for (i, f) in files.iter().take(TREE_FLUSH - 1).enumerate() {
-            store.set_manifest(*f, &[ObjectKey::example(i as u32)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, *f, &[ObjectKey::example(i as u32)]).unwrap();
         }
         assert_eq!(store.manifest.root(), empty);
         assert_eq!(store.get_manifest(files[0]).unwrap(), vec![ObjectKey::example(0)]);
         // The next write reaches the limit: a flush moves the entries to the tree.
         for (i, f) in files.iter().enumerate().skip(TREE_FLUSH - 1) {
-            store.set_manifest(*f, &[ObjectKey::example(i as u32)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, *f, &[ObjectKey::example(i as u32)]).unwrap();
         }
         assert_ne!(store.manifest.root(), empty);
         assert!(store.manifest.dirty() < TREE_FLUSH);
@@ -4715,14 +3963,14 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn a_flush_does_not_run_while_a_commit_is_prepared() {
-        let mem = chunk_store::mem::MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (_io, store) = mem_store(&mem);
         let files: Vec<u64> = (0..3 * TREE_FLUSH).map(|_| store.create_inode(&new_file_meta()).unwrap()).collect();
-        store.set_manifest(files[0], &[ObjectKey::example(1)]).unwrap();
+        crate::testkit::set_raw_manifest(&store, files[0], &[ObjectKey::example(1)]).unwrap();
         let p = store.begin_commit().unwrap();
         let at_cut = store.manifest.root();
         for f in &files[1..] {
-            store.set_manifest(*f, &[ObjectKey::example(2)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, *f, &[ObjectKey::example(2)]).unwrap();
         }
         assert_eq!(store.manifest.root(), at_cut, "no flush while prepared");
         assert_eq!(store.manifest.dirty(), files.len() - 1);
@@ -4731,11 +3979,11 @@ mod tests {
         assert_eq!(cut.get_manifest(files[0]).unwrap(), vec![ObjectKey::example(1)]);
         assert!(cut.get_manifest(files[1]).is_err(), "a write after the cut is not in the root");
         // After the install, flushes run again.
-        store.set_manifest(files[1], &[ObjectKey::example(3)]).unwrap();
+        crate::testkit::set_raw_manifest(&store, files[1], &[ObjectKey::example(3)]).unwrap();
         assert!(store.manifest.dirty() < TREE_FLUSH);
         assert_eq!(store.get_manifest(files[1]).unwrap(), vec![ObjectKey::example(3)]);
         // A dropped (unfinished) commit requeues and ends the prepared state.
-        store.set_manifest(files[2], &[ObjectKey::example(4)]).unwrap();
+        crate::testkit::set_raw_manifest(&store, files[2], &[ObjectKey::example(4)]).unwrap();
         drop(store.begin_commit().unwrap());
         let root = store.commit().unwrap();
         let again = DictMetadataStore::load_from_root(Arc::clone(store.io()), &root).unwrap();
@@ -4754,7 +4002,7 @@ mod tests {
             .map(|_| {
                 let ino = store.create_inode(&new_file_meta()).unwrap();
                 store.link(1, &format!("f{ino}"), ino).unwrap();
-                store.set_manifest(ino, &[mkey(ino, 0)]).unwrap();
+                crate::testkit::set_raw_manifest(store, ino, &[mkey(ino, 0)]).unwrap();
                 ino
             })
             .collect()
@@ -4772,24 +4020,20 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn a_failed_commit_before_install_requeues_every_overlay() {
         for fault in [CommitFault::AfterApply, CommitFault::BeforeSync] {
-            let mem = chunk_store::mem::MemIo::new();
+            let mem = Arc::new(storage::mem_shared::MemShared::new());
             let (_io, store) = mem_store(&mem);
             let files = files_with_manifests(&store, 12);
             store.commit().unwrap();
             // Changes of every kind: a manifest, a delete, a create, an inode.
             for f in &files[..5] {
-                store.set_manifest(*f, &[mkey(*f, 1)]).unwrap();
+                crate::testkit::set_raw_manifest(&store, *f, &[mkey(*f, 1)]).unwrap();
             }
             store.unlink(1, &format!("f{}", files[11])).unwrap();
             store.delete_inode(files[11]).unwrap();
             let new = store.create_inode(&new_file_meta()).unwrap();
             store.link(1, "new", new).unwrap();
-            store.set_manifest(new, &[mkey(new, 1)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, new, &[mkey(new, 1)]).unwrap();
             store.modify_inode(files[7], |m| m.size = 77).unwrap();
-            let (rc_a, rc_b) = (mkey(1, 9), mkey(2, 9));
-            store.increment_refcount(&rc_a);
-            store.increment_refcount(&rc_a);
-            store.increment_refcount(&rc_b);
             // An inline and a spilled xattr.
             store.set_xattr(files[3], "user.small", b"inline").unwrap();
             store.set_xattr(files[4], "user.big", &vec![9u8; 3000]).unwrap();
@@ -4798,7 +4042,6 @@ mod tests {
             assert!(store.commit().is_err(), "{fault:?}");
             assert!(store.has_uncommitted_changes(), "{fault:?}");
             assert!(store.manifest.dirty() > 0, "{fault:?}: the manifest overlay is dirty again");
-            assert!(store.refcounts.dirty() > 0, "{fault:?}: the refcount overlay is dirty again");
             assert!(store.xattrs.dirty() > 0, "{fault:?}: the xattr overlay is dirty again");
             assert!(store.inodes.dirty() > 0, "{fault:?}: the inode overlay is dirty again");
             assert!(store.dirs.dirty() > 0, "{fault:?}: the directory overlay is dirty again");
@@ -4821,7 +4064,6 @@ mod tests {
             assert_eq!(re.lookup(1, "new").unwrap(), new, "{fault:?}");
             assert_eq!(re.get_manifest(new).unwrap(), vec![mkey(new, 1)], "{fault:?}");
             assert_eq!(re.get_inode(files[7]).unwrap().size, 77, "{fault:?}");
-            assert_eq!((re.get_refcount(&rc_a), re.get_refcount(&rc_b)), (2, 1), "{fault:?}");
             assert_eq!(re.get_xattr(files[3], "user.small").unwrap(), b"inline", "{fault:?}");
             assert_eq!(re.get_xattr(files[4], "user.big").unwrap(), vec![9u8; 3000], "{fault:?}");
         }
@@ -4834,22 +4076,18 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn a_failed_commit_after_install_keeps_the_state() {
         for fault in [CommitFault::AfterInstall, CommitFault::BeforePreRootSync, CommitFault::BeforeRoot] {
-            let mem = chunk_store::mem::MemIo::new();
+            let mem = Arc::new(storage::mem_shared::MemShared::new());
             let (_io, store) = mem_store(&mem);
             let files = files_with_manifests(&store, 12);
             store.commit().unwrap();
             for f in &files[..5] {
-                store.set_manifest(*f, &[mkey(*f, 1)]).unwrap();
+                crate::testkit::set_raw_manifest(&store, *f, &[mkey(*f, 1)]).unwrap();
             }
             store.unlink(1, &format!("f{}", files[11])).unwrap();
             store.delete_inode(files[11]).unwrap();
             let new = store.create_inode(&new_file_meta()).unwrap();
             store.link(1, "new", new).unwrap();
             store.modify_inode(files[7], |m| m.size = 77).unwrap();
-            let (rc_a, rc_b) = (mkey(1, 9), mkey(2, 9));
-            store.increment_refcount(&rc_a);
-            store.increment_refcount(&rc_a);
-            store.increment_refcount(&rc_b);
             store.set_xattr(files[3], "user.small", b"inline").unwrap();
             store.set_xattr(files[4], "user.big", &vec![9u8; 3000]).unwrap();
 
@@ -4858,7 +4096,6 @@ mod tests {
             assert!(store.has_uncommitted_changes(), "{fault:?}: no root was logged");
             assert!(!store.prepared.load(Ordering::Relaxed), "{fault:?}");
             assert_eq!(store.manifest.dirty(), 0, "{fault:?}: the edits are in the tree");
-            assert_eq!(store.refcounts.dirty(), 0, "{fault:?}: the counts are in the tree");
             assert_eq!(store.xattrs.dirty(), 0, "{fault:?}: the xattrs are in the tree");
             assert_eq!(store.inodes.dirty(), 0, "{fault:?}: the inodes are in the tree");
             assert_eq!(store.dirs.dirty(), 0, "{fault:?}: the entries are in the tree");
@@ -4876,7 +4113,6 @@ mod tests {
             assert!(re.get_manifest(files[11]).is_err(), "{fault:?}");
             assert_eq!(re.lookup(1, "new").unwrap(), new, "{fault:?}");
             assert_eq!(re.get_inode(files[7]).unwrap().size, 77, "{fault:?}");
-            assert_eq!((re.get_refcount(&rc_a), re.get_refcount(&rc_b)), (2, 1), "{fault:?}");
             assert_eq!(re.get_xattr(files[3], "user.small").unwrap(), b"inline", "{fault:?}");
             assert_eq!(re.get_xattr(files[4], "user.big").unwrap(), vec![9u8; 3000], "{fault:?}");
         }
@@ -4893,7 +4129,7 @@ mod tests {
         const THREADS: usize = 4;
         const PER: usize = 64;
         const VERSIONS: u32 = 40;
-        let mem = chunk_store::mem::MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (_io, store) = mem_store(&mem);
         let inos: Vec<u64> = (0..THREADS * PER).map(|_| store.create_inode(&new_file_meta()).unwrap()).collect();
         let writers_left = std::sync::atomic::AtomicUsize::new(THREADS);
@@ -4912,7 +4148,7 @@ mod tests {
                     let _done = Done(writers_left);
                     for v in 1..=VERSIONS {
                         for ino in mine {
-                            store.set_manifest(*ino, &[mkey(*ino, v)]).unwrap();
+                            crate::testkit::set_raw_manifest(store, *ino, &[mkey(*ino, v)]).unwrap();
                             let got = store.get_manifest(*ino).unwrap();
                             assert_eq!(got, vec![mkey(*ino, v)], "inode {ino} read back an older version than {v}");
                         }
@@ -4943,7 +4179,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn a_read_in_the_flush_window_sees_the_new_value() {
-        let mem = chunk_store::mem::MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (_io, store) = mem_store(&mem);
         let store = Arc::new(store);
         let files: Vec<u64> = (0..TREE_FLUSH).map(|_| store.create_inode(&new_file_meta()).unwrap()).collect();
@@ -4961,7 +4197,7 @@ mod tests {
         }
         // The last write reaches TREE_FLUSH and flushes.
         for f in &files {
-            store.set_manifest(*f, &[mkey(*f, 1)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, *f, &[mkey(*f, 1)]).unwrap();
         }
         store.test_clear_flush_hook();
         let seen = seen.lock().unwrap();
@@ -4971,7 +4207,7 @@ mod tests {
         // Every key reads the flushed value in the window, not an older one
         // and not a miss.
         for (f, v) in files.iter().zip(values) {
-            assert_eq!(*v, Some(store.prepare_manifest(&[mkey(*f, 1)]).unwrap()), "key {f}");
+            assert_eq!(*v, Some(store.test_prepare_raw_manifest(&[mkey(*f, 1)])), "key {f}");
         }
         assert_eq!(store.manifest.dirty(), 0);
     }
@@ -4982,15 +4218,15 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn a_post_cut_change_is_not_in_the_committed_root() {
-        let mem = chunk_store::mem::MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (_io, store) = mem_store(&mem);
         let before = files_with_manifests(&store, 10);
         let after: Vec<u64> = (0..20).map(|_| store.create_inode(&new_file_meta()).unwrap()).collect();
         let p = store.begin_commit().unwrap();
         for f in &after {
-            store.set_manifest(*f, &[mkey(*f, 1)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, *f, &[mkey(*f, 1)]).unwrap();
         }
-        store.set_manifest(before[0], &[mkey(before[0], 9)]).unwrap();
+        crate::testkit::set_raw_manifest(&store, before[0], &[mkey(before[0], 9)]).unwrap();
         assert!(after.len() > TREE_FLUSH);
         let root = store.finish_commit(p).unwrap();
         let cut = reload(&store, &root);
@@ -5015,7 +4251,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn writes_during_the_finish_are_not_in_the_committed_root() {
-        let mem = chunk_store::mem::MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (_io, store) = mem_store(&mem);
         let base = files_with_manifests(&store, 10);
         for round in 1..=10u32 {
@@ -5030,7 +4266,7 @@ mod tests {
                 });
                 cut_rx.recv_timeout(LIMIT).unwrap();
                 for f in &late {
-                    store.set_manifest(*f, &[mkey(*f, round)]).unwrap();
+                    crate::testkit::set_raw_manifest(store, *f, &[mkey(*f, round)]).unwrap();
                 }
                 committer.join().unwrap()
             });
@@ -5055,14 +4291,14 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn a_failed_flush_requeues_and_fails_the_next_commit() {
-        let mem = chunk_store::mem::MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (_io, store) = mem_store(&mem);
         let files: Vec<u64> = (0..2 * TREE_FLUSH).map(|_| store.create_inode(&new_file_meta()).unwrap()).collect();
         let empty = store.manifest.root();
         store.test_fail_next_flush();
         // The write that reaches TREE_FLUSH flushes, and the flush fails.
         for f in &files[..TREE_FLUSH] {
-            store.set_manifest(*f, &[mkey(*f, 1)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, *f, &[mkey(*f, 1)]).unwrap();
         }
         assert_eq!(store.manifest.root(), empty, "the failed flush installed nothing");
         assert_eq!(store.manifest.dirty(), TREE_FLUSH, "the entries are dirty again");
@@ -5071,7 +4307,7 @@ mod tests {
         }
         // The next write flushes again (the fault is used up).
         for f in &files[TREE_FLUSH..] {
-            store.set_manifest(*f, &[mkey(*f, 1)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, *f, &[mkey(*f, 1)]).unwrap();
         }
         assert_ne!(store.manifest.root(), empty);
         let e = store.commit().unwrap_err();

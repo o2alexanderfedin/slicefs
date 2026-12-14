@@ -2,7 +2,7 @@
 
 ## What This Is
 
-A general-purpose deduplicating filesystem built in Rust that uses content-addressable storage (CAS) with block-level deduplication to dramatically reduce storage consumption. It presents a full POSIX-compliant filesystem interface via FUSE (FUSE-T on macOS, libfuse on Linux; Windows deferred) and is designed with pluggable abstractions at every layer to support future distributed and decentralized topologies.
+A general-purpose deduplicating filesystem built in Rust that uses content-addressable storage (CAS) with block-level deduplication to dramatically reduce storage consumption. It presents a full POSIX-compliant filesystem interface via FUSE (FUSE-T on macOS, libfuse on Linux; Windows deferred) and is designed with pluggable abstractions at every layer to support future distributed and decentralized topologies. Since v2.5 it keeps its data through one storage engine with a local directory backend and an optional S3 backend.
 
 ## Core Value
 
@@ -10,36 +10,38 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 
 ## Current State
 
-**Done:** v2.4 Commits and refs (archived 2026-12-02). Not tagged yet (owner decides). Earlier: v2.3 (archived 2026-11-29; release `v2.4.0` planned, not tagged), v2.2 (2026-11-26, release `v2.3.0`), v2.1 (2026-11-20, release `v2.2.0`), v2.0 (2026-11-17, tag `milestone-v2.0`). Public releases: v2.0.0, v2.0.1, v2.1.0, v2.2.0, v2.3.0. `develop` holds v2.3 and v2.4; neither is on `main` yet.
+**Done:** v2.5 Storage backends (archived 2026-12-09, not tagged). Earlier: v2.4 (archived 2026-12-02, not tagged), v2.3 (archived 2026-11-29; release `v2.4.0` planned, not tagged), v2.2 (2026-11-26, release `v2.3.0`), v2.1 (2026-11-20, release `v2.2.0`), v2.0 (2026-11-17, tag `milestone-v2.0`). Public releases: v2.0.0, v2.0.1, v2.1.0, v2.2.0, v2.3.0. `main` was last updated from `develop` on 2026-12-04 (PR #311); the later v2.5 work is on `develop` only.
 
-- Store format 9: a ref registry (branch, tag, pin, temporary branch; UUIDv7 IDs, optional names and properties) outside the metadata tree, kept in every `RootUpdate` checkpoint, with `RefPut`/`RefDel` records synced before return. Every commit writes an immutable, content-addressed commit object with weak parent links. Snapshots are gone; tags replace them.
-- `slicefs root` (create, list, set, unset, clone, delete, commit, log) and `slicefs pin` (add, list, rm) work offline and on a mounted store, through the `ctl/` request spool of the mount. `mount --root <ref>` mounts a branch writable or a tag or pin read-only; `mount --commit <hash> --temp` mounts a commit through a temporary branch.
-- GC takes its roots from one registry function for every ref kind and the head, also while refs change during an online GC. Rehash and scrub cover every ref.
-- Crash tests in Docker include a ref actor and a kill during a live ref command; after each crash every acknowledged ref and commit is checked and scrub is clean.
-- Store format 8 parts stay: prolly-tree metadata maps, FastCDC v2020 and BLAKE3-256, append-only packs, zstd per object, on-disk chunk index. Write-behind of the write log with a bounded unsynced amount (#170).
+- Storage engine of design C (ADR 0001): the crates `storage` (traits and the local backend `SharedDir`), `storage-engine` (packs, index, branch heads, writer leases and the collector), `storage-s3` and `storage-cli`. Store format 10: the header is the create-once tag `sys/format`; one hash per store (BLAKE3-256 or SHA-256), kept in the format record.
+- The mount lock is the branch writer lease. One machine writes a branch; other machines mount it read-only. The write log stays a local journal on each host. A crashed machine remounts its own branch with no 15-minute lease wait (#313).
+- Reference S3 backend on `aws-sdk-s3` behind the feature `s3` (not in the default daemon build), tested with the conformance suite on VersityGW and RustFS in Docker.
+- Composition root (ADR 0002): one `Config` from flags, env and a TOML file (`--config`), one `App`, one store-open factory. A public library crate `slicefs`; the CLI is a thin user of it.
+- Kept from v2.4: commits and refs (branch, tag, pin, temporary branch), `slicefs root` and `slicefs pin` offline and live through the `ctl/` spool, GC from every ref. Kept from earlier: prolly-tree metadata maps, FastCDC v2020 with chunk profiles up to 16 MiB, zstd per object, `slicefs rehash`.
 - Multithreaded requests with fine-grained locks, a dirty budget and a worker pool. macOS: FUSE-T 1.2+ with FSKit only. Linux: libfuse.
-- Workspace line coverage 95.45% (CI floor 95.00%).
-- User docs: `docs/user/roots.md`, `limits.md`, `scrub.md`, `upgrade.md`; design: `docs/design/registry.md`, `store-format.md`, `write-log.md`.
+- Workspace line coverage 95.34% (CI floor 95.00%).
+- Design docs: `docs/design/storage-backends.md` (with the NVMe 2.0 path), `store-format.md`, `write-log.md`, `chunk-store.md`, `registry.md`, ADR 0001 and ADR 0002. User docs: `docs/user/roots.md`, `limits.md`, `scrub.md`, `upgrade.md`.
 
-## Current Milestone: v2.5 Storage backends
+## Current Milestone: v2.6 Correctness, test quality and release publishing
 
-**Goal:** Choose, by a measured comparison of 3 prototypes, one set of traits and data types that lets SliceFS run on more than one kind of storage, then move SliceFS onto it with the local file-system backend.
+**Goal:** Fix every open correctness issue and the test-quality issues, move the GC policy into the composition root, add the remote object-store layout (#281), and publish a real release from `main` at the end.
 
-**Target features:**
-- Research of storage abstractions in other systems and of the target backends: local FS, S3 / object store, and an in-memory fault mock. The NVMe 2.0 backend code is postponed to a later milestone (owner, 2026-12-02), but NVMe 2.0 must shape the designs now and is scored: with computational storage SliceFS can run its own store logic (keys, index, packing, GC, verify) on the device, so the stock KV command set limits are information, not constraints; the trait must be implementable device-side.
-- Three different prototype designs of the abstraction. Each covers chunk and pack data, the root log / write log, and temp and control files, and each runs on all three backends.
-- A scored comparison by bench numbers, backend fit, crash semantics, code impact and NVMe 2.0 fit (could the store run device-side as a computational program; shown with a mock), and a written decision (ADR).
-- SliceFS moved onto the chosen abstraction with the local FS backend: same tests green, no bench loss, coverage at or above 95%.
+**Target work (in this order):**
+- Engine correctness: #325 (fork or adopt can lose packs in a collector race; data loss, first), #356 (a read-only mount of an `ro_compat` store writes no lease), #174 (the worker pool can block its only worker), #313 (verify the Phase 41 fix and close).
+- Test and CI quality: #390 (virtual time in tests), #388 (in-process crash suite with a virtual clock; `crash.yml` moves to develop), #332 (timing tests fail on busy CI runners).
+- Architecture: #389 (GC policy as an `App` service; only the engine deletes), #227 (chunk index keeps run filters and fences in RAM), #281 (remote object-store backend: pack small files, one metadata object per snapshot, name at commit), #230 (sharding: an investigation with a written decision, no code required).
+- Release publishing: #178 with #179-#195 (binaries, checksums, SBOM, provenance, `cargo audit`, draft-then-publish flow, packages, Homebrew tap, Docker image). Product-readiness #162 and #163 are duplicates of #179-#181 and #192.
+- Docs: #398 (stale lines outside the four pages that v2.5 checked).
 
-**Key context:** The live seam today is `PackIo` (chunk-store); the write log, segments, gc-tmp, extsort, mount lock and `ctl/` spool use `std::fs` directly; `BlockStore`/`cas-local` is dead v1 code. Rules that stay: online GC, no whole file in RAM, FastCDC 4/8/32 KiB, BLAKE3-256, the 1 TiB EFBIG cap, no store backward compatibility.
-
-## Next Milestone Goals
-
-- After v2.5. Open from v2.4: the control channel (#87) and several mounts of one store (#92); the tech-debt items in `.planning/milestones/v2.4-MILESTONE-AUDIT.md` (fixed after the audit in PR #288: the index read error in the raw-hash verify, the shared leaf quota of the temp-space estimate, the raw-hash verify bench; in PR #289: `root log` during an online GC, the `root list` peak; the Phase 32 WR-03 remainder is still open); the #170 check on a slow Linux disk. Decided in PR #289: a failed final commit makes the mount exit 1; only the mount daemon prints the `[pack] sync` lines.
-- Carried forward: release publishing (#178, #179-#195), refcount removal (#165), the store migration script (#155, deferred until users need it), the v2.2 audit warnings G1-G3, the Phase 19-21.2 deferred items (see STATE.md), idle-merge control (#141), index layout (#110), GC tuning (#121), adaptive control (#152).
+**Key context:**
+- Research only where an issue needs it, in the plan step of its phase (owner, 2026-12-09).
+- The milestone ends with a real tagged release from `main` through `release.yml` (owner, 2026-12-09). No tag before that.
+- Gates do not change: merge on green `gh pr checks`; crash gate for lease, GC, journal, commit, shutdown, store-wiring and mount changes.
+- Other open items from v2.5 (Phase 41 warnings, the `PREREG.md` amendment, S3-02 run on `main`) stay in MILESTONES.md; the S3-02 run comes with the release merge.
 
 <details>
 <summary>Earlier milestone goals (archived)</summary>
+
+**After v2.5 (2026-12-09):** future requirements from v2.5 that are not in v2.6: the NVMe 2.0 backend with a check of the NVMe facts (DEC-02), a remote write log, an S3 read cache, several mounts of one store (#92), GC by more than one process on S3, runs against real S3 services in CI. Carried forward: the control channel (#87), refcount removal (#165), the store migration script (#155), the v2.2 audit warnings G1-G3, the Phase 19-21.2 deferred items, the #170 check on a slow Linux disk, #141, #110, #121, #152.
 
 **v2.2:** Handle FUSE requests on more than one thread with fine-grained locks, add `slicefs rehash`, and measure two store-format options (prolly trees, larger FastCDC profiles) before any default changes.
 
@@ -49,6 +51,8 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 
 
 **v2.4:** Several writable roots per store with git-like commits and refs (#86, #88-#91): registry, four ref kinds, root and pin commands offline and live, `mount --root`, GC from every ref. Not in it: #87, #92.
+
+**v2.5:** Choose one storage abstraction from 3 prototypes (local FS, S3, in-memory fault mock), move SliceFS onto it, add a reference S3 backend and a composition root. The owner chose design C with no scored comparison (ADR 0001).
 
 **v2.3:** Move the metadata maps to prolly trees (store format 8), add random crash tests and a soak, a scrub that names the damaged files, and a user limits page. The migration path (#155) was deferred by the owner.
 
@@ -115,10 +119,17 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - ✓ Live root and pin commands on a mounted store through the `ctl/` spool — v2.4
 - ✓ Rehash and scrub over refs; crash tests with a ref actor; registry design doc — v2.4
 
+### Validated (v2.5)
+
+- ✓ Storage abstraction chosen: design C, the batch object engine (ADR 0001) — v2.5 (owner decision after 3 prototypes; the scored comparison was not computed)
+- ✓ SliceFS runs on the engine with the local backend `SharedDir`; store format 10; the mount lock is the branch writer lease; all tests green, coverage at or above 95% — v2.5 (the bench check against a baseline was dropped by the owner)
+- ✓ Reference S3 backend in an optional crate, conformance suite on two S3 emulators — v2.5
+- ✓ Composition root: `Config`, `App`, one store factory, public `slicefs` library crate — v2.5
+- ✓ Dead v1 storage code deleted; no `std::fs` storage call outside the local backend; design docs match the code — v2.5
+
 ### Active
 
-- [ ] Storage abstraction chosen from 3 measured prototypes (local FS, S3, memory mock) — v2.5
-- [ ] SliceFS runs on the chosen abstraction with the local FS backend, no test or bench loss — v2.5
+- [ ] v2.6: no known data-loss race; leases correct on read-only mounts; tests on virtual time; GC policy in `App`; remote object-store layout; a published release (see Current Milestone)
 - [ ] Migration path between store formats (#155) — deferred until users need it
 
 ### Out of Scope
@@ -137,7 +148,7 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - FUSE-T is the macOS FUSE implementation (kext-free, uses NFS under the hood)
 - The `fuser` Rust crate provides cross-platform FUSE bindings
 - Rust workspace with a vendored, patched fuser; CI runs Linux tests in Docker (with pjdfstest, 4 workers) and macOS tests with FSKit mounts
-- About 117,000 lines of Rust in `crates/` after v2.4 (v2.3 and v2.4 together changed 116 files in `crates/`: about 27,000 lines added, 3,800 removed). About 82,000 lines after v2.2
+- About 122,000 lines of Rust in `crates/` after v2.5 (v2.5 changed 308 files in `crates/`: about 54,900 lines added, 49,700 removed; the excluded lab `labs/storage-lab/` has about 59,000 lines more). About 117,000 lines after v2.4 (v2.3 and v2.4 together changed 116 files in `crates/`: about 27,000 lines added, 3,800 removed). About 82,000 lines after v2.2
 - The architecture should anticipate distributed use but not build for it yet — clean interfaces at storage and metadata boundaries are the preparation
 
 ## Constraints
@@ -154,7 +165,7 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 | Rust as implementation language | Memory safety, perf, fuser crate ecosystem | ✓ Good |
 | FUSE-T + fuser for filesystem frontend | Cross-platform FUSE support, kext-free on macOS | ✓ Good, with a vendored patched fuser; FSKit is the only macOS backend |
 | Pluggable hash functions | Future flexibility, no premature lock-in | ✓ Good; SHA-256 is a second production hash and `rehash` converts a store (v2.2) |
-| Pluggable storage backend | Enables future distributed backends without core changes | — Pending; v2.5 chooses the abstraction from 3 prototypes |
+| Pluggable storage backend | Enables future distributed backends without core changes | ✓ Good; v2.5: one engine over a local directory or S3 (ADR 0001) |
 | Block-level CAS deduplication | Proven approach, works across file types and workloads | ✓ Good; content-defined chunks (FastCDC) with full BLAKE3-256 IDs |
 | Defer distributed/decentralized to future milestone | Focus on solid local foundation first | — Pending |
 | Custom sorted-run chunk index, not fjall (v2.1) | 1.37 vs 2.12 B/object, 9 ms vs 0.65 s open at 10M; fjall refuses a second-process open | ✓ Good |
@@ -180,6 +191,13 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 | Snapshots removed with no alias; tags replace them (v2.4, Phase 31) | No users yet; no store backward compatibility | ✓ Done |
 | Live commands through a file spool in `<store>/ctl/`, not a control channel (v2.4, Phase 35) | #87 can replace it later; the spool reuses the offline `decide`/`act` code | ✓ Good |
 | Crash oracle proves each acknowledged commit by the parent links in the mount log (v2.4, Phase 36 review) | The earlier "older hash" rule could pass with no proof | ✓ Good |
+| Design C, a batch object engine, with no scored comparison (v2.5, ADR 0001, 2026-12-03) | Owner decision; it replaced the scored comparison (DEC-01) | ✓ Good; the product passes the conformance suite on local, fault and two S3 emulators. ⚠️ The pre-registered rule and the baseline have no user now |
+| The write log stays a local journal on each host (v2.5, D1/D2) | Owner decision; on S3, a sync is durable on the host disk; if the host disk is lost, the store rolls back to the last commit | ✓ Good |
+| S3 backend as an optional crate on `aws-sdk-s3`; no S3, tokio or TLS in the default daemon (v2.5, D4) | Owner decision: a reference implementation; the default daemon build stays without async and TLS crates | ✓ Good; `check-daemon.sh` in CI |
+| The mount lock becomes the branch writer lease; one writer per branch, other machines read-only (v2.5, Phase 41) | No exists-then-write race; works on S3 | ✓ Good; the crash runs pass; #325 and #356 are open edge cases |
+| Abandoned multipart uploads are left to a bucket lifecycle rule (v2.5, owner 2026-12-03) | Owner decision; before, the backend removed them at open | ✓ Good |
+| Composition root in `main`: `Config` from flags, env and TOML, one `App`, one store factory, no globals (v2.5, Phase 42.1, ADR 0002) | Owner request; testable wiring and a library API | ✓ Good |
+| Baseline (BASE-01) and the bench check (QUAL-02) dropped (v2.5, owner 2026-12-08) | No quiet machine for the baseline; its users were gone | — Pending; speed checks can come back in a later milestone |
 
 ## Evolution
 
@@ -200,4 +218,4 @@ This document evolves at phase transitions and milestone boundaries.
 
 ---
 
-*Last updated: 2026-12-02 at the start of milestone v2.5*
+*Last updated: 2026-12-09 at the start of milestone v2.6*

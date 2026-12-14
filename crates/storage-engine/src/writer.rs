@@ -3,6 +3,9 @@
 //! - A put adds an object to the open pack in RAM, or it is a hit: the object
 //!   is in a pack that is there. A hit notes its pack, under the lock that also
 //!   answers a round of the collector.
+//! - A full pack is uploaded by the thread that filled it, with no lock held.
+//!   Until it is durable, its objects are read from RAM. At most
+//!   [`crate::Tuning::seals_in_flight`] packs are in this state.
 //! - A pack name is sent one time. After an unclear answer the pack gets a new
 //!   number.
 //! - Each put belongs to a generation. A commit starts a new one, and when it
@@ -11,16 +14,23 @@
 //! The caller calls [`Writer::renew`] each [`crate::Tuning::renew`], also while
 //! other calls run. No thread is made here.
 
-use crate::error::{Error, Result, bad};
+use crate::dedup::{BaseLookup, DedupMap};
+use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
-use crate::pack::{self, ENTRY, Loc, TAIL, object_id};
+use crate::liveness::{Alive, Verdict, judge};
+use crate::pack::{self, ENTRY, Loc, Origin, TAIL};
+use crate::pack_list::{ListBuilder, Merged, commit_packs, find_in, list_of, changed_vec};
+use crate::reader::{Places, Reader, read_located};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
-use crate::store::{Store, key_of};
-use chunk_store::ObjectId;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use crate::snap_make::{self, Built, GetMany};
+use crate::store::{Refs, SliceScope, Store, Tuning, key_of};
+use object_core::ObjectId;
+use object_core::hash::ObjectHasher;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
-use storage::{ErrorKind, Listed, PackName, Space, TempScratch, Version, WriterId, swap_sure};
+use storage::{ErrorKind, Listed, PackKey, PackName, SnapName, Space, TempScratch, Version, WriterId, swap_sure};
 
 /// The value that the lease is in.
 #[allow(clippy::large_enum_variant, reason = "a writer has one of them")]
@@ -63,6 +73,8 @@ struct State {
     keep: u64,
     /// The own packs that can have unpublished data, and their generation.
     own: BTreeMap<u64, (u64, PackName)>,
+    /// The number of each pack in `own`, by its key.
+    own_nums: HashMap<PackKey, u64>,
     /// The generations of streams that run.
     streams: BTreeMap<u64, usize>,
     /// The number of the next pack, and those that are being written.
@@ -70,15 +82,138 @@ struct State {
     writing: BTreeSet<u64>,
     /// The objects that no written pack has.
     fresh: HashSet<ObjectId>,
-    /// The packs of the last commit.
-    base: BTreeSet<PackName>,
+    /// The packs that `excluded` names and that a list does not hold, and
+    /// that list (D-10): a commit does not look for them in its base again.
+    outside: (Option<SnapName>, HashSet<PackName>),
+    /// The most entries of pack lists that a commit or a tag held at one
+    /// time (the merge and the change of the list): no whole list (D-10).
+    list_peak: usize,
+    /// The packs of the dedup map whose table this writer read: true when the
+    /// table is in the index, false when the pack gives no hits (it is gone
+    /// or damaged). A new list of all packs ([`Writer::refresh`]) clears it.
+    mapped: HashMap<PackName, bool>,
+    /// The packs that the snapshot build of a held commit holds
+    /// ([`Writer::publish_from_with_snapshot`], #531). Each one is saved as
+    /// the pack of a hit is, until the tag of the build is made.
+    adopted: BTreeSet<PackName>,
 }
 
-/// The open pack.
+/// The open pack of a class.
 #[derive(Default)]
 struct Open {
     data: Vec<u8>,
     entries: Vec<(ObjectId, Loc)>,
+    /// The place in `entries` of each id (of its last put), so that a get
+    /// does not look at each entry of the pack (#514).
+    at: HashMap<ObjectId, u32>,
+}
+
+/// The size class of an object: the kind of pack that it goes to (format 11,
+/// three classes; see [`Tuning::small_object_max`] and
+/// [`Tuning::large_object_min`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Class {
+    /// A small pack of at most `small_pack_bytes`.
+    Small,
+    /// An ordinary pack of at most `pack_bytes`: objects of the middle size,
+    /// tree nodes, and the copies of the collector.
+    Ordinary,
+    /// A pack of its own, with one entry.
+    Large,
+}
+
+/// The open packs: one for each class that has many objects in a pack.
+#[derive(Default)]
+struct Opens {
+    small: Open,
+    ordinary: Open,
+}
+
+impl Opens {
+    /// The open pack of a class. A large object has no open pack: it is
+    /// sealed at once.
+    fn of(&mut self, class: Class) -> &mut Open {
+        match class {
+            Class::Small => &mut self.small,
+            Class::Ordinary | Class::Large => &mut self.ordinary,
+        }
+    }
+}
+
+/// A full pack, with its table, that waits for its upload or is in it.
+struct Sealed {
+    seq: u64,
+    /// The number in the tail of `data`, until the first try to write it.
+    num: Option<u64>,
+    data: Arc<Vec<u8>>,
+    entries: Arc<Vec<(ObjectId, Loc)>>,
+    /// The place in `entries` of each id, as in [`Open`].
+    at: Arc<HashMap<ObjectId, u32>>,
+    /// A thread uploads it now. When it is false, the last upload failed.
+    busy: bool,
+}
+
+/// The full packs that are not durable yet.
+#[derive(Default)]
+struct Flight {
+    /// The number of the next sealed pack.
+    next: u64,
+    packs: Vec<Sealed>,
+    /// The buffer of the last pack that went out, empty. The next open pack
+    /// uses it, so the memory of a pack is made once and not for each pack.
+    /// Packs in flight and the spare are at most `seals_in_flight`, so with
+    /// the two open packs (small and ordinary) they are at most
+    /// `2 + seals_in_flight` buffers. A new try
+    /// of a pack writes a copy with a new origin (see `Writer::write_pack`):
+    /// one more buffer for each such try while it runs. Each open pack and each
+    /// sealed pack also have their map of places (`at`), of at most
+    /// `pack_objects` ids each.
+    spare: Vec<u8>,
+}
+
+/// A sealed pack that one thread uploads.
+struct Job {
+    seq: u64,
+    /// The number in the tail of `data`, when no try used it yet.
+    num: Option<u64>,
+    data: Arc<Vec<u8>>,
+    entries: Arc<Vec<(ObjectId, Loc)>>,
+}
+
+/// How [`Writer::open_branch_with`] gets a branch that has a lease.
+pub struct Take<'a> {
+    /// What this open can prove about itself: the lease of a writer that was
+    /// the same kernel and lock file is dead at once; one of the same machine
+    /// and another boot is dead when the record does not change for one `renew`
+    /// and one `poll`; any other lease is waited for until `expire`. `None`:
+    /// no proof.
+    pub alive: Option<&'a Alive>,
+    /// Takes the branch at once. The old writer gets `LeaseLost`, and loses
+    /// the data that no commit has. This holds for this call only: no other
+    /// value of the store changes.
+    pub force: bool,
+    /// Gets the holder, the time waited and the most time, after each look.
+    pub on_wait: &'a dyn Fn(WriterId, Duration, Duration),
+    /// Gets the holder when `force` takes a branch that has a lease. Not
+    /// called for a branch with no lease.
+    pub on_force: &'a dyn Fn(WriterId),
+    /// Gets the holder and the verdict when the lease proves that its writer
+    /// is dead, before the branch is taken.
+    pub on_dead: &'a dyn Fn(WriterId, Verdict),
+}
+
+impl Take<'static> {
+    /// No force, no proof and no callback: a lease is waited for until
+    /// `expire`.
+    pub fn plain() -> Take<'static> {
+        Take {
+            alive: None,
+            force: false,
+            on_wait: &|_, _, _| {},
+            on_force: &|_| {},
+            on_dead: &|_, _| {},
+        }
+    }
 }
 
 /// A writer.
@@ -87,10 +222,63 @@ pub struct Writer {
     id: WriterId,
     /// The key of the lease or of the branch.
     key: String,
-    /// Lock order: `open`, then `held`, then `state`.
-    open: Mutex<Open>,
+    /// Lock order: `tag`, then `listing`, then `open`, then `flight`, then
+    /// `held`, then `state`. A backend call runs with none of `open`,
+    /// `flight` and `state` held. `held` is held only across the calls on the lease record itself
+    /// (its swap, and its read after a swap with an unknown result): the record
+    /// has one chain of versions. No other backend call (the tag of a publish)
+    /// runs under `held`, so a renew never waits behind one (WR-01 of the
+    /// Phase 41 review). `tag` is held across a whole publish of a tag: the
+    /// lease has one `committing` slot.
+    tag: Mutex<()>,
+    /// Held from the read of the list of the head to the swap that names the
+    /// new list (a commit, or the `committing` slot of a tag). So the head
+    /// names each page that the new list shares with it until then (D-10,
+    /// T-49-21), and no other commit of this writer moves the head between.
+    listing: Mutex<()>,
+    open: Mutex<Opens>,
+    flight: Mutex<Flight>,
+    /// Tells that a sealed pack ended its upload, or failed.
+    slot: Condvar,
+    /// A put waits for a free upload slot with no time limit (see
+    /// [`Writer::wait_for_slots`]).
+    slot_backpressure: AtomicBool,
+    /// The turns in which a put waited for a free upload slot.
+    slot_waits: AtomicU64,
     held: Mutex<Held>,
     state: Mutex<State>,
+    /// The journal lock of a branch writer (see [`crate::BranchLog`]). Row 1 of
+    /// the liveness proof holds only while a live lease keeps its flock, so the
+    /// writer keeps it as long as it lives.
+    lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// The flock of the lock file that proves a lease with no journal lock
+    /// (`Store::lease_home`). Kept while the writer lives; [`Writer::close`]
+    /// removes the file after the record.
+    own: Option<crate::liveness::LeaseLock>,
+    /// The advisory dedup map of a lean writer ([`Writer::open_lean`]). It
+    /// does not change after the open, so a put reads it with no lock.
+    map: Option<DedupMap>,
+    /// The base snapshots of a lean writer (D-9 of Phase 49): a put that the
+    /// map does not find looks there. It holds no lock over a read.
+    bases: Option<BaseLookup>,
+}
+
+impl Places for Writer {
+    fn place(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
+        let st = self.state();
+        let found = st.index.find(id)?;
+        Ok(found.map(|l| (st.packs[l.pack as usize], l)))
+    }
+
+    fn relocate(&self, _gone: &[PackName]) -> Result<bool> {
+        // The collector may have moved them: the list shows the new packs.
+        self.refresh()?;
+        Ok(true)
+    }
+
+    fn lost(&self, id: &ObjectId) -> Error {
+        Error::Missing(*id)
+    }
 }
 
 /// A stream that is being written: a commit of another thread keeps what it
@@ -116,16 +304,68 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The packs that a snapshot build of a held commit holds (`State::adopted`):
+/// the writer saves them until the guard is dropped, on each path. The
+/// caller holds `tag`, so one build at a time has them.
+struct Adopting<'a> {
+    w: &'a Writer,
+}
+
+impl Drop for Adopting<'_> {
+    fn drop(&mut self) {
+        self.w.state().adopted.clear();
+    }
+}
+
+/// The change of a commit to the list of the head (D-10): the packs that
+/// come in and the packs that go, each in rising order of the key.
+struct Delta {
+    added: Vec<PackName>,
+    removed: Vec<PackName>,
+}
+
+/// The number of a snapshot object in the in-flight set of its writer
+/// (`State::writing`): the floor rule of the collector keeps the object while
+/// it is there. It leaves the set on drop, on each path.
+struct InFlight<'a> {
+    w: &'a Writer,
+    num: u64,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.w.state().writing.remove(&self.num);
+    }
+}
+
 impl State {
     /// The packs that must stay when the collector has condemned them.
-    fn saved(&self, id: WriterId, keep: u64) -> Vec<PackName> {
+    fn saved(&self, keep: u64) -> Vec<PackName> {
         let hit = |p: &PackName| self.hits.range(keep..).any(|(_, h)| h.contains(p));
-        let own = |p: &PackName| {
-            p.writer == id
-                && (p.num >= self.next || self.own.get(&p.num).is_some_and(|o| o.0 >= keep))
-        };
-        let all = self.condemned.iter().filter(|p| hit(p) || own(p));
+        let own = |p: &PackName| self.own_of(p).is_some_and(|o| o.0 >= keep);
+        let held = |p: &PackName| self.adopted.contains(p);
+        let all = self.condemned.iter().filter(|p| hit(p) || own(p) || held(p));
         all.copied().collect()
+    }
+
+    /// Holds a pack for the snapshot build of a held commit (#531), as a hit
+    /// notes its pack. False when a round named the pack (condemned or
+    /// doomed) in the state that the list `list` read, or later, and this
+    /// writer did not note it before: then the round does not wait for this
+    /// writer, and a save can come too late.
+    fn hold_pack(&mut self, pack: PackName, list: u64) -> bool {
+        let named = self.excluded.get(&pack).is_some_and(|seen| *seen >= list);
+        if named && !self.noted(&pack) && !self.adopted.contains(&pack) {
+            return false;
+        }
+        self.adopted.insert(pack);
+        true
+    }
+
+    /// The generation of an own pack, and its name.
+    fn own_of(&self, pack: &PackName) -> Option<&(u64, PackName)> {
+        let num = self.own_nums.get(&pack.key)?;
+        self.own.get(num).filter(|o| o.1 == *pack)
     }
 
     /// The first own pack that can have unpublished data.
@@ -176,9 +416,9 @@ impl State {
 
     /// The pack has data of this writer that no commit covers.
     fn noted(&self, pack: &PackName) -> bool {
-        let own = |o: &(u64, PackName)| o.1 == *pack && o.0 >= self.keep;
         let hits = self.hits.range(self.keep..);
-        hits.into_iter().any(|(_, h)| h.contains(pack)) || self.own.get(&pack.num).is_some_and(own)
+        let own = self.own_of(pack).is_some_and(|o| o.0 >= self.keep);
+        hits.into_iter().any(|(_, h)| h.contains(pack)) || own
     }
 
     /// Adds a pack to the index.
@@ -196,29 +436,78 @@ impl Writer {
     /// A writer of tags. It reads the tables of all packs, to find hits.
     pub fn open(store: &Store) -> Result<Writer> {
         let id = WriterId(store.random()?);
+        let (own, alive) = store.lease_proof(id).unzip();
         let lease = Lease {
             id,
+            alive,
             ..Lease::default()
         };
         let key = id.to_string();
         let version = swap_sure(&*store.values, Space::Lease, &key, None, &lease.to_bytes())?;
-        let w = Self::new(store, id, key, lease, Place::Lease, version);
+        let mut w = Self::new(store, id, key, lease, Place::Lease, version);
+        w.own = own;
         // Only after the lease is there: see A7 of the protocol.
         w.refresh()?;
         Ok(w)
     }
 
-    /// A writer that looks for no hits.
-    pub(crate) fn open_bare(store: &Store) -> Result<Writer> {
+    /// A writer of tags that looks for no hits: it reads no table of a pack, so
+    /// it costs a lease and nothing that grows with the store. It can publish
+    /// a tag of a held commit ([`Writer::publish_from`]); a writer that puts
+    /// objects uses [`Writer::open`] (it finds the hits of the packs).
+    pub fn open_bare(store: &Store) -> Result<Writer> {
         let id = WriterId(store.random()?);
+        let (own, alive) = store.lease_proof(id).unzip();
         let lease = Lease {
             id,
+            alive,
             ..Lease::default()
         };
         let key = id.to_string();
         let new = lease.to_bytes();
         let version = swap_sure(&*store.values, Space::Lease, &key, None, &new)?;
-        Ok(Self::new(store, id, key, lease, Place::Lease, version))
+        let mut w = Self::new(store, id, key, lease, Place::Lease, version);
+        w.own = own;
+        Ok(w)
+    }
+
+    /// A writer of tags that reads no table of a pack at its open, as
+    /// [`Writer::open_bare`], but finds the small objects of recent snapshots
+    /// (OBJ-03, D-11). The caller gives the snapshot objects, newest first;
+    /// the first [`Tuning::dedup_snapshots`] of them make an advisory map of
+    /// at most [`Tuning::dedup_map_bytes`] (see [`DedupMap`]).
+    ///
+    /// A put that its index does not find asks the map. At the first hit in a
+    /// pack, the writer reads the table of that pack one time, with no lock
+    /// held, and adds it to its index: so the pack is there after the lease
+    /// (A7). The hit then has the rules of each hit: a pack that the
+    /// collector condemned or doomed gives no hit unless this writer noted it,
+    /// and the pack of a hit is kept by the lease and the commit.
+    ///
+    /// A miss of the map looks the object up in the location tables of all
+    /// `snaps` (D-9 of Phase 49, see [`BaseLookup`]): so objects of every
+    /// size are found, one page of a table at a time. A found pack goes the
+    /// same way as a pack of the map. A miss there too stores the object, as
+    /// a put of a new object does.
+    pub fn open_lean(store: &Store, snaps: &[SnapName]) -> Result<Writer> {
+        let mut w = Self::open_bare(store)?;
+        // Only after the lease is there: the lease, then `gc/state`, then the
+        // packs (A7). The snapshot objects name the packs here.
+        if let Some((gc, _)) = store.gc_state()? {
+            w.state().see(&gc);
+        }
+        // One open of each base: the map reads the same copy.
+        let bases = BaseLookup::open(store, snaps, &store.t)?;
+        w.map = Some(DedupMap::of_bases(&bases, &store.t)?);
+        w.bases = Some(bases);
+        Ok(w)
+    }
+
+    /// The base snapshots of a lean writer and their counts (reads of the
+    /// backend, bases that did not read, lookups that found a pack); `None`
+    /// for another writer.
+    pub fn base_lookup(&self) -> Option<&BaseLookup> {
+        self.bases.as_ref()
     }
 
     /// The writer of a branch, which it makes when it is not there. Waits for
@@ -232,13 +521,91 @@ impl Writer {
         name: &str,
         before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
     ) -> Result<Writer> {
+        Self::open_branch_with(store, name, before, &Take::plain())
+    }
+
+    /// Like [`Writer::open_branch`], with the rules of `take` for a branch that
+    /// has a lease.
+    pub fn open_branch_with(
+        store: &Store,
+        name: &str,
+        before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
+        take: &Take,
+    ) -> Result<Writer> {
         let key = key_of(name)?;
         let id = WriterId(store.random()?);
+        Self::open_marked(store, key.clone(), id, take.alive, |alive| {
+            Self::take_branch(store, &key, id, before, &Take { alive, ..*take })
+        })
+    }
+
+    /// Like [`Writer::open_branch`] for a name that is free: the first head of
+    /// the new branch has `root`, `kind` and `note`, and the packs of the
+    /// commit that `from` holds. The reader must keep its hold until this
+    /// call has returned; then the collector keeps the packs, see the protocol.
+    /// BadInput when `from` has no live hold, Missing when `root` is in none
+    /// of its packs, NameTaken when the branch is there. `take` is for the
+    /// signature of [`Writer::open_branch_with`]: a new name has no lease, and
+    /// the new lease has the proof of `take`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the call of open_branch_with, with the source of the first head"
+    )]
+    pub fn open_branch_from(
+        store: &Store,
+        name: &str,
+        from: &Reader,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
+        take: &Take,
+    ) -> Result<Writer> {
+        let key = key_of(name)?;
+        let first = Self::adopted(store, from, root, kind, note)?;
+        let id = WriterId(store.random()?);
+        Self::open_marked(store, key.clone(), id, take.alive, |alive| {
+            Self::create_branch(store, &key, id, Some(&first), alive, before)
+        })
+    }
+
+    /// Makes a new branch with no commit and its writer. The name must have no
+    /// record at all: a branch that is there (free or not) or a deleted name
+    /// gives NameTaken, in the same swap that makes the branch, so two callers
+    /// cannot both make it. `before` is as in [`Writer::open_branch`].
+    pub fn open_branch_new(
+        store: &Store,
+        name: &str,
+        before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
+    ) -> Result<Writer> {
+        let key = key_of(name)?;
+        let id = WriterId(store.random()?);
+        Self::open_marked(store, key.clone(), id, None, |alive| {
+            Self::create_branch(store, &key, id, None, alive, before)
+        })
+    }
+
+    /// Takes the branch with a marker under the own id, and makes the writer.
+    /// `given` is the proof of the caller (a journal lock); with none, the
+    /// marker and the lease get the proof of a lock file of the lease
+    /// (`Store::lease_home`). `taken` gets the proof of the lease.
+    fn open_marked(
+        store: &Store,
+        key: String,
+        id: WriterId,
+        given: Option<&Alive>,
+        taken: impl FnOnce(Option<&Alive>) -> Result<(Branch, Version)>,
+    ) -> Result<Writer> {
+        let (own, alive) = match given {
+            Some(a) => (None, Some(a.clone())),
+            None => store.lease_proof(id).unzip(),
+        };
         // A marker under the own id: a collector that reads the lease of a
         // writer of packs finds the branch, also when no list shows it.
         let marker = Lease {
             id,
             branch: Some(key.clone()),
+            alive: alive.clone(),
             ..Lease::default()
         };
         let values = &*store.values;
@@ -249,19 +616,85 @@ impl Writer {
             None,
             &marker.to_bytes(),
         )?;
-        let taken = Self::take_branch(store, &key, id, before);
-        if taken.is_err() {
-            // It ends by itself when this fails too.
-            let _ = store.again(|| values.remove(Space::Lease, &id.to_string()));
-        }
-        let (record, version) = taken?;
+        let (record, version) = match taken(alive.as_ref()) {
+            Ok(t) => t,
+            Err(e) => {
+                // It ends by itself when this fails too.
+                if store.again(|| values.remove(Space::Lease, &id.to_string())).is_ok()
+                    && let Some(own) = own
+                {
+                    own.remove();
+                }
+                return Err(e);
+            }
+        };
         let lease = record.lease.clone().unwrap_or_default();
-        let base = record.head.iter().flat_map(|h| &h.packs).copied().collect();
+        // The list of the head is not read: a commit merges with it (D-10).
         let place = Place::Branch(record);
-        let w = Self::new(store, id, key, lease, place, version);
-        w.state().base = base;
+        let mut w = Self::new(store, id, key, lease, place, version);
+        w.own = own;
         w.refresh()?;
         Ok(w)
+    }
+
+    /// The commit of a fork or an adopt: the one that the held reader has, with
+    /// another root.
+    fn adopted(
+        store: &Store,
+        from: &Reader,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+    ) -> Result<Commit> {
+        if !from.holds()? {
+            return Err(bad("a fork or an adopt needs a reader with a live hold"));
+        }
+        if !from.has(&root)? {
+            return Err(Error::Missing(root));
+        }
+        Ok(Commit {
+            mark: store.random()?,
+            number: 1,
+            root,
+            kind,
+            note: note.to_vec(),
+            cover: None,
+            snap: None,
+            // The list of the source (D-10), or its snapshot object, whose
+            // dictionary is its list: no copy of the list.
+            list: list_of(from.commit()),
+        })
+    }
+
+    /// Makes a branch that is not there, with its first head and its lease in
+    /// one swap.
+    fn create_branch(
+        store: &Store,
+        key: &str,
+        id: WriterId,
+        first: Option<&Commit>,
+        alive: Option<&Alive>,
+        before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
+    ) -> Result<(Branch, Version)> {
+        if store.get_branch(key)?.is_some() {
+            return Err(Error::NameTaken);
+        }
+        before(Branch::default().last, id)?;
+        let new = Branch {
+            last: id,
+            lease: Some(Lease {
+                id,
+                alive: alive.cloned(),
+                ..Lease::default()
+            }),
+            head: first.cloned(),
+            marks: first.map(|c| c.mark).into_iter().collect(),
+        };
+        match swap_sure(&*store.values, Space::Branch, key, None, &new.to_bytes()) {
+            Ok(v) => Ok((new, v)),
+            Err(e) if e.kind == ErrorKind::CasConflict => Err(Error::NameTaken),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn take_branch(
@@ -269,6 +702,7 @@ impl Writer {
         key: &str,
         id: WriterId,
         before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
+        take: &Take,
     ) -> Result<(Branch, Version)> {
         let key = key.to_string();
         let taken = loop {
@@ -279,14 +713,38 @@ impl Writer {
             };
             if let Some(l) = &old.lease {
                 let v = version.as_ref().expect("a lease has a version");
-                if !dead(store, Space::Branch, &key, v)? {
-                    return Err(Error::BranchBusy);
+                if take.force {
+                    (take.on_force)(l.id);
+                } else {
+                    let item = Item {
+                        key: &key,
+                        version: v,
+                        lease: l,
+                        alive: take.alive,
+                    };
+                    let seen = |_: usize, waited: Duration, most: Duration| (take.on_wait)(l.id, waited, most);
+                    match proven_dead(store, &[item], &seen)?.remove(0) {
+                        Proven::Dead(verdict) => (take.on_dead)(l.id, verdict),
+                        Proven::Live => return Err(Error::BranchBusy),
+                        // No proof: a writer that does not renew for `expire` is dead.
+                        Proven::Unknown => {
+                            let most = store.t.expire;
+                            if !dead(store, Space::Branch, &key, v, most, &|waited| {
+                                (take.on_wait)(l.id, waited, most);
+                            })? {
+                                return Err(Error::BranchBusy);
+                            }
+                        }
+                    }
                 }
                 finish_tag(store, l)?;
             }
             before(old.last, id)?;
+            // The writer that this one takes the branch from, when it is dead.
+            let gone = old.lease.as_ref().filter(|_| !take.force).map(|l| l.id);
             let lease = Lease {
                 id,
+                alive: take.alive.cloned(),
                 ..Lease::default()
             };
             let new = Branch {
@@ -302,7 +760,12 @@ impl Writer {
                 &new.to_bytes(),
             );
             match swap {
-                Ok(v) => break (new, v),
+                Ok(v) => {
+                    if let Some(gone) = gone {
+                        drop_marker(store, gone);
+                    }
+                    break (new, v);
+                }
                 Err(e) if e.kind == ErrorKind::CasConflict => {}
                 Err(e) => return Err(e.into()),
             }
@@ -322,7 +785,13 @@ impl Writer {
             store: store.clone(),
             id,
             key,
+            tag: Mutex::default(),
+            listing: Mutex::default(),
             open: Mutex::default(),
+            flight: Mutex::default(),
+            slot: Condvar::new(),
+            slot_backpressure: AtomicBool::new(false),
+            slot_waits: AtomicU64::new(0),
             held: Mutex::new(Held {
                 lease,
                 place,
@@ -343,13 +812,26 @@ impl Writer {
                 hits: BTreeMap::new(),
                 keep: 0,
                 own: BTreeMap::new(),
+                own_nums: HashMap::new(),
                 streams: BTreeMap::new(),
                 next: 0,
                 writing: BTreeSet::new(),
                 fresh: HashSet::new(),
-                base: BTreeSet::new(),
+                outside: (None, HashSet::new()),
+                list_peak: 0,
+                mapped: HashMap::new(),
+                adopted: BTreeSet::new(),
             }),
+            lock: None,
+            own: None,
+            map: None,
+            bases: None,
         }
+    }
+
+    /// Keeps the journal lock until this writer is dropped.
+    pub(crate) fn keep_lock(&mut self, lock: Arc<dyn std::any::Any + Send + Sync>) {
+        self.lock = Some(lock);
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -396,7 +878,7 @@ impl Writer {
         let mut packs: Vec<PackName> = Vec::new();
         self.store.tables(&names, &mut |name, table| {
             // A pack that does not read gives no hits.
-            for (id, l) in table.unwrap_or_default() {
+            for (id, l) in table.map(|t| t.entries).unwrap_or_default() {
                 let pack = packs.len() as u64;
                 index.add(id, Loc { pack, ..l })?;
             }
@@ -408,7 +890,7 @@ impl Writer {
         let late: Vec<PackName> = st.own.values().map(|o| o.1).collect();
         for p in late {
             if !packs.contains(&p) {
-                for (id, l) in self.store.table(p)?.unwrap_or_default() {
+                for (id, l) in self.store.table(p)?.map(|t| t.entries).unwrap_or_default() {
                     let pack = packs.len() as u64;
                     index.add(id, Loc { pack, ..l })?;
                 }
@@ -422,6 +904,8 @@ impl Writer {
         }
         st.index = index;
         st.packs = packs;
+        // The index has no table that the map added.
+        st.mapped.clear();
         Ok(())
     }
 
@@ -437,31 +921,170 @@ impl Writer {
         }
     }
 
-    /// Stores an object. It is durable after a publish or a commit.
+    /// The hash of the store of this writer.
+    pub fn hasher(&self) -> &'static dyn ObjectHasher {
+        self.store.hasher
+    }
+
+    /// From now on, a put that needs a free upload slot waits until an
+    /// upload ends, with no time limit (as [`Writer::flush`] does), and never
+    /// gives [`crate::Error::Busy`]. For a batch writer (a seed) a full set
+    /// of slots is backpressure, not an error. The wait ends when an upload
+    /// ends, well or with an error; a put then uploads a failed pack again
+    /// itself.
+    pub fn wait_for_slots(&self) {
+        self.slot_backpressure.store(true, Ordering::Relaxed);
+    }
+
+    /// The turns in which a put of this writer waited for a free upload slot
+    /// (for tests and counts).
+    pub fn slot_waits(&self) -> u64 {
+        self.slot_waits.load(Ordering::Relaxed)
+    }
+
+    /// Stores an object. It is durable after a publish or a commit. Its raw
+    /// size sets the kind of pack that it goes to (see
+    /// [`Tuning::small_object_max`] and [`Tuning::large_object_min`]).
     pub fn put(&self, data: &[u8]) -> Result<ObjectId> {
+        self.put_as(data, false)
+    }
+
+    /// [`Writer::put`]. A node goes to an ordinary pack at each size: a timed
+    /// commit of a branch keeps its nodes there.
+    fn put_as(&self, data: &[u8], node: bool) -> Result<ObjectId> {
+        self.check_tuning()?;
         if data.len() > self.store.t.max_object {
             return Err(bad("the object is too long"));
         }
-        let id = object_id(data);
-        if self.state().hit(&id)? {
+        let id = self.store.object_id(data);
+        if self.state().hit(&id)? || self.map_hit(&id)? {
             return Ok(id);
         }
-        let z = pack::compress(data);
+        let level = self.store.t.zstd_level;
+        if !zstd::compression_level_range().contains(&level) {
+            return Err(bad("the zstd level is out of range"));
+        }
+        let z = pack::compress(data, level);
         let (stored, kind) = match &z {
             Some(z) => (z.as_slice(), 1),
             None => (data, 0),
         };
-        self.store_new(id, stored, data.len() as u32, kind, true)?;
+        let t = &self.store.t;
+        let class = match data.len() {
+            _ if node => Class::Ordinary,
+            n if n >= t.large_object_min => Class::Large,
+            n if n < t.small_object_max => Class::Small,
+            _ => Class::Ordinary,
+        };
+        self.store_in(class, id, stored, data.len() as u32, kind, true)?;
         Ok(id)
+    }
+
+    /// The object is in a pack of the dedup map or of a base snapshot, and
+    /// that pack gives a hit (see [`Writer::open_lean`]). False with no map.
+    /// The lookup holds no lock; the read of the table of a pack runs with no
+    /// lock held, one time for each pack.
+    fn map_hit(&self, id: &ObjectId) -> Result<bool> {
+        let found = match self.map.as_ref().and_then(|m| m.find(id)) {
+            Some(pack) => Some(pack),
+            // D-9: the base snapshots have objects of every size.
+            None => match &self.bases {
+                Some(b) => b.find(id)?,
+                None => None,
+            },
+        };
+        let Some(pack) = found else {
+            return Ok(false);
+        };
+        {
+            let mut st = self.state();
+            match st.mapped.get(&pack) {
+                Some(true) => return st.hit(id),
+                Some(false) => return Ok(false),
+                // No read of a pack that gives no hit.
+                None if st.excluded.contains_key(&pack) && !st.noted(&pack) => return Ok(false),
+                None => {}
+            }
+        }
+        let table = match self.store.table(pack) {
+            Ok(t) => t,
+            // A pack that does not read gives no hits, as in a refresh.
+            Err(Error::Store(e)) if e.kind == ErrorKind::Corrupt => None,
+            Err(e) => return Err(e),
+        };
+        let mut st = self.state();
+        // Another thread can have read it in the meantime.
+        let entries = table.map(|t| t.entries);
+        let known = match st.mapped.entry(pack) {
+            std::collections::hash_map::Entry::Occupied(o) => *o.get(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let known = entries.is_some();
+                v.insert(known);
+                if let Some(entries) = &entries {
+                    st.add(pack, entries)?;
+                }
+                known
+            }
+        };
+        if known {
+            return st.hit(id);
+        }
+        Ok(false)
+    }
+
+    /// Refuses a `Tuning` that cannot hold its largest object, or that is
+    /// above the limits of the backend or of the engine.
+    fn check_tuning(&self) -> Result<()> {
+        let t = &self.store.t;
+        let max_pack = self.store.packs.max_pack();
+        if t.max_object > Tuning::MAX_OBJECT_LIMIT {
+            return Err(Error::BadInput(format!(
+                "max_object {} is above the limit {}",
+                t.max_object,
+                Tuning::MAX_OBJECT_LIMIT
+            )));
+        }
+        if t.pack_bytes as u64 > max_pack {
+            return Err(Error::BadInput(format!(
+                "pack_bytes {} is above the most of a pack of the backend, {max_pack}",
+                t.pack_bytes
+            )));
+        }
+        let need = t.max_object + ENTRY + TAIL;
+        if need > t.pack_bytes {
+            return Err(Error::BadInput(format!(
+                "an object of max_object {} needs {need} bytes in a pack, \
+                 but pack_bytes is {}",
+                t.max_object, t.pack_bytes
+            )));
+        }
+        if t.small_object_max > t.large_object_min {
+            return Err(Error::BadInput(format!(
+                "small_object_max {} is above large_object_min {}",
+                t.small_object_max, t.large_object_min
+            )));
+        }
+        let small = t.small_object_max + ENTRY + TAIL;
+        if small > t.small_pack_bytes {
+            return Err(Error::BadInput(format!(
+                "an object of small_object_max {} needs {small} bytes in a pack, \
+                 but small_pack_bytes is {}",
+                t.small_object_max, t.small_pack_bytes
+            )));
+        }
+        Ok(())
     }
 
     /// Stores an object that has references. Each of them must be there: it
     /// was put by this writer, or it is in a pack that gives hits.
     pub fn put_node(&self, data: &[u8], refs: &[(ObjectId, u8)]) -> Result<ObjectId> {
         for (id, _) in refs {
+            if id.tag() != self.store.hasher.tag() {
+                return Err(bad("a reference has the hash of another store"));
+            }
             self.pin(id)?;
         }
-        self.put(data)
+        self.put_as(data, true)
     }
 
     /// Makes an object that is in the store a part of the next commit, as a put
@@ -470,7 +1093,7 @@ impl Writer {
     /// of a commit that a hold keeps: this looks at the object only.
     pub fn pin(&self, id: &ObjectId) -> Result<()> {
         for again in [true, false] {
-            if self.state().hit(id)? {
+            if self.state().hit(id)? || self.map_hit(id)? {
                 return Ok(());
             }
             if again {
@@ -481,7 +1104,61 @@ impl Writer {
         Err(Error::Missing(*id))
     }
 
-    /// Adds stored bytes to the open pack.
+    /// Reads one object that this writer put, or that a pack in its index has.
+    pub fn get(&self, id: &ObjectId) -> Result<Vec<u8>> {
+        let mut got = self.get_many(std::slice::from_ref(id))?;
+        got.pop().ok_or(Error::Missing(*id))
+    }
+
+    /// Reads objects, in the order of the ids. The caller bounds the bytes.
+    /// An object can be in the open pack, in a pack of this writer, or in a
+    /// pack that the index knows. An object that no known pack has is Missing.
+    /// No lock is held during a read of the backend.
+    pub fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
+        let mut out: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
+        // The open pack first, and under its lock only. An object that is not
+        // in it is in a pack that waits for its upload, or the index has it.
+        {
+            let opens = lock(&self.open);
+            for open in [&opens.small, &opens.ordinary] {
+                from_buffer(self.store.hasher, &open.data, &open.entries, &open.at, ids, &mut out)?;
+            }
+        }
+        // The sealed packs: the object is in one of them or in the index,
+        // because an upload adds to the index before it leaves the list.
+        if out.iter().any(Option::is_none) {
+            let sealed: Vec<_> = {
+                let fl = lock(&self.flight);
+                fl.packs
+                    .iter()
+                    .map(|s| (s.data.clone(), s.entries.clone(), s.at.clone()))
+                    .collect()
+            };
+            for (data, entries, at) in sealed {
+                from_buffer(self.store.hasher, &data, &entries, &at, ids, &mut out)?;
+            }
+        }
+        let rest: Vec<usize> = (0..ids.len()).filter(|i| out[*i].is_none()).collect();
+        if !rest.is_empty() {
+            let wanted: Vec<ObjectId> = rest.iter().map(|i| ids[*i]).collect();
+            let got = read_located(&self.store, self, &wanted)?;
+            for (i, data) in rest.into_iter().zip(got) {
+                out[i] = Some(data);
+            }
+        }
+        Ok(out.into_iter().flatten().collect())
+    }
+
+    /// The object is in the open pack or in a pack of the index. No read of
+    /// the backend, and no note of a hit.
+    pub fn contains(&self, id: &ObjectId) -> Result<bool> {
+        let st = self.state();
+        Ok(st.fresh.contains(id) || st.index.find(id)?.is_some())
+    }
+
+    /// Adds stored bytes to the open ordinary pack: the copies of the
+    /// collector. They do not go by size: a copy of a large object in a pack
+    /// of its own would be a small pack for the next round again.
     pub(crate) fn store_new(
         &self,
         id: ObjectId,
@@ -490,67 +1167,373 @@ impl Writer {
         kind: u8,
         dedup: bool,
     ) -> Result<()> {
-        let mut open = lock(&self.open);
-        // Another thread can have put it.
-        if dedup && self.state().hit(&id)? {
-            return Ok(());
-        }
+        self.store_in(Class::Ordinary, id, stored, raw, kind, dedup)
+    }
+
+    /// Adds stored bytes to the open pack of `class`, or to a sealed pack of
+    /// its own for a large object. A full pack is uploaded here, with no lock
+    /// held. The error of that upload is the error of this call, but the
+    /// object stays and the pack waits for the next `flush`.
+    fn store_in(
+        &self,
+        class: Class,
+        id: ObjectId,
+        stored: &[u8],
+        raw: u32,
+        kind: u8,
+        dedup: bool,
+    ) -> Result<()> {
         let t = &self.store.t;
-        let most = (t.pack_bytes as u64).min(self.store.packs.max_pack()) as usize;
-        let with = |o: &Open| o.data.len() + stored.len() + (o.entries.len() + 1) * ENTRY + TAIL;
-        if !open.entries.is_empty() && (with(&open) > most || open.entries.len() >= t.pack_objects)
-        {
-            self.seal(&mut open)?;
-        }
-        let loc = Loc {
-            pack: 0,
-            off: open.data.len() as u32,
-            stored: stored.len() as u32,
-            raw,
-            kind,
+        let limit = match class {
+            Class::Small => t.small_pack_bytes.min(t.pack_bytes),
+            Class::Ordinary | Class::Large => t.pack_bytes,
         };
-        open.data.extend_from_slice(stored);
-        open.entries.push((id, loc));
-        self.state().fresh.insert(id);
+        let most = (limit as u64).min(self.store.packs.max_pack()) as usize;
+        let large = class == Class::Large;
+        // The end of the wait for a slot, on the store clock: a put does not
+        // wait for more than `slot_wait` in all.
+        let mut deadline: Option<Duration> = None;
+        // The wait for a slot, from its first turn to its end (see
+        // `SliceScope`); `wait_slot` ends it before an upload.
+        let mut waiting: Option<SliceScope<'_>> = None;
+        loop {
+            let mut opens = lock(&self.open);
+            // Another thread can have put it.
+            if dedup && self.state().hit(&id)? {
+                return Ok(());
+            }
+            let open = opens.of(class);
+            let with =
+                |o: &Open| o.data.len() + stored.len() + (o.entries.len() + 1) * ENTRY + TAIL;
+            let full = !open.entries.is_empty()
+                && (with(open) > most || open.entries.len() >= t.pack_objects);
+            let mut job = None;
+            // A large object is a full pack of its own: it needs a slot too.
+            if full || large {
+                let mut fl = lock(&self.flight);
+                if fl.packs.len() >= t.seals_in_flight.max(1) {
+                    drop(opens);
+                    self.slot_waits.fetch_add(1, Ordering::Relaxed);
+                    if self.slot_backpressure.load(Ordering::Relaxed) {
+                        self.wait_slot(fl, None)?;
+                        continue;
+                    }
+                    // One read of the clock for each turn: the slice counts
+                    // from it.
+                    let now = self.store.clock.now();
+                    let end = *deadline.get_or_insert_with(|| now.saturating_add(t.slot_wait));
+                    let left = end.saturating_sub(now);
+                    if left.is_zero() {
+                        return Err(Error::Busy(t.slot_wait));
+                    }
+                    self.wait_slot(fl, Some((&mut waiting, left)))?;
+                    continue;
+                }
+                // A slot is free: the wait has ended.
+                drop(waiting.take());
+                if large {
+                    // The object goes to the list of sealed packs before the
+                    // locks are let go, so a get finds it there.
+                    let mut data = Vec::with_capacity(stored.len() + ENTRY + TAIL);
+                    data.extend_from_slice(stored);
+                    let loc = Loc {
+                        pack: 0,
+                        off: 0,
+                        stored: stored.len() as u32,
+                        raw,
+                        kind,
+                    };
+                    let at = HashMap::from([(id, 0)]);
+                    let job = self.seal(data, vec![(id, loc)], at, &mut fl);
+                    self.state().fresh.insert(id);
+                    drop(fl);
+                    drop(opens);
+                    return self.upload(job);
+                }
+                job = Some(self.detach(open, &mut fl));
+            }
+            // A slot is free, or the pack is not full: the wait has ended.
+            drop(waiting.take());
+            let loc = Loc {
+                pack: 0,
+                off: open.data.len() as u32,
+                stored: stored.len() as u32,
+                raw,
+                kind,
+            };
+            open.data.extend_from_slice(stored);
+            // `pack_objects` and the pack size keep the count far below u32::MAX.
+            let place = open.entries.len() as u32;
+            open.entries.push((id, loc));
+            open.at.insert(id, place);
+            self.state().fresh.insert(id);
+            drop(opens);
+            return job.map_or(Ok(()), |j| self.upload(j));
+        }
+    }
+
+    /// Moves the open pack to the list of sealed packs. The caller holds both
+    /// locks and has checked that there is a free slot.
+    fn detach(&self, open: &mut Open, fl: &mut Flight) -> Job {
+        let data = std::mem::replace(&mut open.data, std::mem::take(&mut fl.spare));
+        let entries = std::mem::take(&mut open.entries);
+        let at = std::mem::take(&mut open.at);
+        self.seal(data, entries, at, fl)
+    }
+
+    /// Seals the bytes and the table of a pack, and adds it to the list of
+    /// sealed packs. The caller holds the lock of `fl` and has checked that
+    /// there is a free slot.
+    fn seal(
+        &self,
+        mut data: Vec<u8>,
+        entries: Vec<(ObjectId, Loc)>,
+        at: HashMap<ObjectId, u32>,
+        fl: &mut Flight,
+    ) -> Job {
+        // The tail holds the number, so the number is taken now. It is in
+        // `writing` from here to the end of the first try to write the pack.
+        // That can only lower `State::floor` (the collector keeps more of
+        // this writer), never raise it: the floor is the lowest number that
+        // can have unpublished data, and this number has such data until its
+        // write ends.
+        let num = self.take_num();
+        let origin = Origin {
+            writer: self.id,
+            num,
+        };
+        pack::seal(&mut data, &entries, origin);
+        let job = Job {
+            seq: fl.next,
+            num: Some(num),
+            data: Arc::new(data),
+            entries: Arc::new(entries),
+        };
+        fl.next += 1;
+        fl.packs.push(Sealed {
+            seq: job.seq,
+            num: job.num,
+            data: job.data.clone(),
+            entries: job.entries.clone(),
+            at: Arc::new(at),
+            busy: true,
+        });
+        job
+    }
+
+    /// Takes the sealed pack that failed its upload, if there is one that
+    /// `want` accepts.
+    fn claim(fl: &mut Flight, want: impl Fn(&Sealed) -> bool) -> Option<Job> {
+        let s = fl.packs.iter_mut().find(|s| !s.busy && want(s))?;
+        s.busy = true;
+        Some(Job {
+            seq: s.seq,
+            num: s.num,
+            data: s.data.clone(),
+            entries: s.entries.clone(),
+        })
+    }
+
+    /// All slots are taken. Uploads again a pack that failed, or waits until
+    /// an upload ends. The caller tests the slots again after it.
+    ///
+    /// `limit` has the scope of the wait of the caller and the time on the
+    /// store clock that the caller still waits (`None`: until an upload
+    /// ends). With a limit, this waits one slice of the clock (see
+    /// [`SliceScope::slice`]) and returns: the caller reads the clock again
+    /// and gives `Busy` when its time has passed. The end of a slice is not
+    /// the end of the wait, so the scope stays with the caller. It starts the
+    /// scope at the first slice, and ends it before an upload: an upload is
+    /// work, and a clock that a test moves must not wait for it.
+    fn wait_slot<'s>(
+        &'s self,
+        mut fl: MutexGuard<'_, Flight>,
+        limit: Option<(&mut Option<SliceScope<'s>>, Duration)>,
+    ) -> Result<()> {
+        if let Some(job) = Self::claim(&mut fl, |_| true) {
+            drop(fl);
+            if let Some((scope, _)) = limit {
+                drop(scope.take());
+            }
+            return self.upload(job);
+        }
+        match limit {
+            None => drop(self.slot.wait(fl).unwrap_or_else(|e| e.into_inner())),
+            Some((scope, d)) => {
+                let scope = scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock));
+                drop(self.slot.wait_timeout(fl, scope.slice(d)).unwrap_or_else(|e| e.into_inner()));
+            }
+        }
         Ok(())
     }
 
-    /// Writes the open pack. After an error it stays, with no table.
-    fn seal(&self, open: &mut Open) -> Result<()> {
-        if open.entries.is_empty() {
-            return Ok(());
+    /// Uploads a sealed pack, with no lock held. After an error the pack stays
+    /// in the list, with its objects, for the next try.
+    fn upload(&self, job: Job) -> Result<()> {
+        let done = self.write_pack(&job);
+        {
+            let mut fl = lock(&self.flight);
+            match &done {
+                Ok(()) => {
+                    fl.packs.retain(|s| s.seq != job.seq);
+                    // Nobody else reads this buffer now: it serves the next pack.
+                    if let Ok(mut buf) = Arc::try_unwrap(job.data) {
+                        buf.clear();
+                        fl.spare = buf;
+                    }
+                }
+                Err(_) => {
+                    if let Some(s) = fl.packs.iter_mut().find(|s| s.seq == job.seq) {
+                        s.busy = false;
+                        // A try used the number of the seal.
+                        s.num = None;
+                    }
+                }
+            }
         }
-        let objects = open.data.len();
-        pack::seal(&mut open.data, &open.entries);
-        let len = open.data.len() as u64;
+        self.slot.notify_all();
+        done
+    }
+
+    /// A new pack number, held in `writing` until the caller's write ends.
+    fn take_num(&self) -> u64 {
+        let mut st = self.state();
+        let num = st.next;
+        st.next += 1;
+        st.writing.insert(num);
+        num
+    }
+
+    /// A new number for a later object of a pack list. It is not in
+    /// `writing`: the first number of the list is there, and it is lower.
+    fn next_num(&self) -> u64 {
+        let mut st = self.state();
+        let num = st.next;
+        st.next += 1;
+        num
+    }
+
+    /// Builds and stores the pack-list object of `packs`, which come in
+    /// rising order of the key (D-10). Each object takes its own origin
+    /// number. The first number stays in the in-flight set until the
+    /// returned guard is dropped, as for a snapshot object: the caller drops
+    /// it after the commit is in the lease. Gives the name (`None` for no
+    /// pack) and the most entries that the builder held. Only the seams of
+    /// the tests build a list from a whole set of packs; a commit merges.
+    #[cfg(feature = "conformance")]
+    fn build_list(&self, packs: &mut dyn Iterator<Item = PackName>) -> Result<(Option<SnapName>, InFlight<'_>, usize)> {
+        let flight = InFlight { w: self, num: self.take_num() };
+        let mut first = Some(flight.num);
+        let origin = Box::new(move || crate::snapshot::Origin {
+            writer: self.id,
+            num: first.take().unwrap_or_else(|| self.next_num()),
+        });
+        let mut b = ListBuilder::new(&self.store, origin)?;
+        for p in packs {
+            b.push(p)?;
+        }
+        let peak = b.peak_entries();
+        Ok((b.finish()?, flight, peak))
+    }
+
+    /// The list of a commit: the list `base` (of the head) with the change
+    /// `d` ([`ListBuilder::merge`], D-10). It shares the pages that did not
+    /// change. The guard is the one of [`Writer::build_list`].
+    fn merge_list(&self, base: Option<SnapName>, d: &Delta) -> Result<(Merged, InFlight<'_>)> {
+        let flight = InFlight { w: self, num: self.take_num() };
+        let mut first = Some(flight.num);
+        let origin = Box::new(move || crate::snapshot::Origin {
+            writer: self.id,
+            num: first.take().unwrap_or_else(|| self.next_num()),
+        });
+        let merged = ListBuilder::merge(&self.store, origin, base, &d.added, &d.removed)?;
+        let mut st = self.state();
+        st.list_peak = st.list_peak.max(merged.peak + d.added.len() + d.removed.len());
+        Ok((merged, flight))
+    }
+
+    /// The most entries of pack lists that a commit or a tag of this writer
+    /// held at one time: the seam of the tests of D-10
+    /// (`conformance::list_peak`).
+    #[cfg(feature = "conformance")]
+    pub(crate) fn list_peak(&self) -> usize {
+        self.state().list_peak
+    }
+
+    /// A branch commit whose base is a list of `packs` (rising order of the
+    /// key), not the list of the head, with no check that the packs are
+    /// there: the seam of the tests of D-10 (`conformance::commit_listed`).
+    #[cfg(feature = "conformance")]
+    pub(crate) fn commit_listed(&self, root: ObjectId, kind: u8, packs: &mut dyn Iterator<Item = PackName>) -> Result<Commit> {
+        let (list, _flight, _) = self.build_list(packs)?;
+        self.commit_on(root, kind, b"", None, None, Some(list))
+    }
+
+    /// A tag whose pack list is `packs` (rising order of the key), made
+    /// through the steps of [`Writer::make_tag`], with no check that the
+    /// packs are there: the seam of the tests of pack lists
+    /// (`conformance::publish_listed`). Gives the commit and the most
+    /// entries that the list builder held.
+    #[cfg(feature = "conformance")]
+    pub(crate) fn publish_list(
+        &self,
+        tag: &str,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        packs: &mut dyn Iterator<Item = PackName>,
+    ) -> Result<(Commit, usize)> {
+        let key = key_of(tag)?;
+        let _one = lock(&self.tag);
+        let (list, _flight, peak) = self.build_list(packs)?;
+        let commit = Commit {
+            mark: self.store.random()?,
+            number: 1,
+            root,
+            kind,
+            note: note.to_vec(),
+            cover: None,
+            snap: None,
+            list,
+        };
+        Ok((self.make_tag(&key, commit, None)?, peak))
+    }
+
+    /// Writes the bytes of a sealed pack. The pack is the own one of this
+    /// writer only after the backend said Ok.
+    fn write_pack(&self, job: &Job) -> Result<()> {
+        let len = job.data.len() as u64;
         let mut done = Err(Error::LeaseLost);
-        // After an unclear answer the same bytes go out under a new number.
+        // The number of the seal goes out with the first try only. Each later
+        // try (after an unclear answer, or a new upload of a pack that
+        // failed) takes a new number and writes a copy with that origin in
+        // its tail: other bytes under another name, so a name and a key are
+        // sent one time only.
+        let mut first = job.num;
         for _ in 0..4 {
-            let num = {
-                let mut st = self.state();
-                let num = st.next;
-                st.next += 1;
-                st.writing.insert(num);
-                num
+            let (num, data) = match first.take() {
+                Some(num) => (num, Arc::clone(&job.data)),
+                None => {
+                    let num = self.take_num();
+                    let mut copy = job.data.to_vec();
+                    pack::set_origin(&mut copy, Origin { writer: self.id, num });
+                    (num, Arc::new(copy))
+                }
             };
-            let name = PackName {
-                writer: self.id,
-                num,
-                len,
-            };
-            let wrote = self.store.packs.write(name, &open.data);
+            let key = PackKey(pack::key_of(self.store.hasher, &data).0);
+            let name = PackName { key, len };
+            let wrote = self.store.packs.write_shared(name, data);
             let mut st = self.state();
             st.writing.remove(&num);
             match wrote {
                 Ok(()) => {
                     let generation = st.generation;
                     st.own.insert(num, (generation, name));
-                    st.add(name, &open.entries)?;
-                    for (id, _) in &open.entries {
+                    st.own_nums.insert(key, num);
+                    st.add(name, &job.entries)?;
+                    for (id, _) in job.entries.iter() {
                         st.fresh.remove(id);
                     }
-                    open.data.clear();
-                    open.entries.clear();
                     return Ok(());
                 }
                 Err(e) if unclear(e.kind) => done = Err(e.into()),
@@ -562,7 +1545,6 @@ impl Writer {
             drop(st);
             self.store.clock.sleep(Duration::from_millis(20));
         }
-        open.data.truncate(objects);
         done
     }
 
@@ -571,9 +1553,44 @@ impl Writer {
         self.state().own.values().map(|o| o.1).collect()
     }
 
-    /// After Ok each earlier put is in a durable pack.
+    /// After Ok each earlier put is in a durable pack. It seals the open pack
+    /// of each class, waits for uploads of other threads, and makes again an
+    /// upload that failed.
     pub fn flush(&self) -> Result<()> {
-        self.seal(&mut lock(&self.open))
+        let limit = self.store.t.seals_in_flight.max(1);
+        let mut upto = 0;
+        for class in [Class::Small, Class::Ordinary] {
+            upto = loop {
+                let mut opens = lock(&self.open);
+                let mut fl = lock(&self.flight);
+                let open = opens.of(class);
+                if open.entries.is_empty() {
+                    break fl.next;
+                }
+                if fl.packs.len() >= limit {
+                    drop(opens);
+                    self.wait_slot(fl, None)?;
+                    continue;
+                }
+                let job = self.detach(open, &mut fl);
+                let upto = fl.next;
+                drop(fl);
+                drop(opens);
+                self.upload(job)?;
+                break upto;
+            };
+        }
+        let mut fl = lock(&self.flight);
+        while fl.packs.iter().any(|s| s.seq < upto) {
+            if let Some(job) = Self::claim(&mut fl, |s| s.seq < upto) {
+                drop(fl);
+                self.upload(job)?;
+                fl = lock(&self.flight);
+            } else {
+                fl = self.slot.wait(fl).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        Ok(())
     }
 
     /// Renews the lease, and answers the collector.
@@ -587,7 +1604,7 @@ impl Writer {
                 st.see(gc);
             }
             held.lease.saw = st.round;
-            held.lease.saved = st.saved(self.id, 0);
+            held.lease.saved = st.saved(0);
             held.lease.floor = st.floor(0);
         }
         self.swap(&mut held)
@@ -673,7 +1690,9 @@ impl Writer {
     }
 
     /// Ends the generation, makes its data durable, and proves that the root
-    /// is there. Gives the generation and the packs of the new commit.
+    /// is there. Gives the generation and the packs that the new commit adds
+    /// to the list of the head (hits and own packs), in rising order of the
+    /// key.
     fn prepare(&self, root: &ObjectId) -> Result<(u64, Vec<PackName>)> {
         self.pin(root)?;
         let cut = {
@@ -682,17 +1701,41 @@ impl Writer {
             st.generation - 1
         };
         self.flush()?;
-        // The packs that the collector named can be gone by now.
-        let (mut packs, old) = {
-            let st = self.state();
-            let mut all = st.base.clone();
-            all.extend(st.hits.values().flatten());
-            all.extend(st.own.values().map(|o| o.1));
-            let named = |p: &&PackName| st.excluded.contains_key(p);
-            let old: Vec<PackName> = all.iter().filter(named).copied().collect();
-            (all, old)
+        let st = self.state();
+        let mut fresh: BTreeSet<PackName> = st.hits.values().flatten().copied().collect();
+        fresh.extend(st.own.values().map(|o| o.1));
+        Ok((cut, fresh.into_iter().collect()))
+    }
+
+    /// The change of a commit to the list `base` of the head: the packs of
+    /// `fresh`, and for each pack of the base or of `fresh` that the
+    /// collector named, its replacement (D-10). Reads only the pages of the
+    /// base that can hold a named pack; a pack that the base does not hold
+    /// is not looked for again in the lists after it.
+    fn delta(&self, base: Option<SnapName>, fresh: &[PackName]) -> Result<Delta> {
+        let named: Vec<PackName> = {
+            let mut st = self.state();
+            if st.outside.0 != base {
+                st.outside = (base, HashSet::new());
+            }
+            let mut named: Vec<PackName> = st.excluded.keys().filter(|p| !st.outside.1.contains(p)).copied().collect();
+            named.sort();
+            named
         };
-        for p in old {
+        let (mut held, want): (Vec<PackName>, Vec<PackName>) = named.iter().partition(|p| fresh.binary_search(p).is_ok());
+        if let Some(b) = base {
+            let found = find_in(&self.store, b, &want)?;
+            let mut st = self.state();
+            if st.outside.0 == base {
+                st.outside.1.extend(want.iter().filter(|p| found.binary_search(p).is_err()));
+            }
+            held.extend(found);
+        }
+        held.sort();
+        let mut added: BTreeSet<PackName> = fresh.iter().copied().collect();
+        let mut removed = BTreeSet::new();
+        // The packs that the collector named can be gone by now.
+        for p in held {
             // The collector knows nothing of hits that are not published, so a
             // pack that this writer still needs stays.
             if self.state().noted(&p) {
@@ -701,18 +1744,46 @@ impl Writer {
             match self.store.moved(p)? {
                 // All that the last commit needs of it is in the others.
                 Some(to) => {
-                    packs.extend(to);
-                    packs.remove(&p);
+                    added.extend(to);
+                    removed.insert(p);
                 }
                 // A pack with no live object goes with no record. A read is
                 // sure that it is gone, a list is not.
                 None if self.store.table(p)?.is_none() => {
-                    packs.remove(&p);
+                    removed.insert(p);
                 }
                 None => {}
             }
         }
-        Ok((cut, packs.into_iter().collect()))
+        let added = added.into_iter().filter(|p| !removed.contains(p)).collect();
+        Ok(Delta { added, removed: removed.into_iter().collect() })
+    }
+
+    /// The list of the head of the branch (`None` for a lease or a branch
+    /// with no head). After a swap with an unknown result, the branch is
+    /// read again first. The caller holds `listing`.
+    fn head_list(&self) -> Result<Option<SnapName>> {
+        let mut held = lock(&self.held);
+        self.sync(&mut held)?;
+        Ok(match &held.place {
+            Place::Branch(b) => b.head.as_ref().and_then(list_of),
+            Place::Lease => None,
+        })
+    }
+
+    /// The commit with the list `list`, made from `base` with `d`, is the
+    /// head: the named packs that `base` does not hold are not in `list`
+    /// either, but for the added ones.
+    fn landed(&self, base: Option<SnapName>, d: &Delta, list: Option<SnapName>) {
+        let mut st = self.state();
+        let State { outside, excluded, .. } = &mut *st;
+        if outside.0 != base {
+            *outside = (list, HashSet::new());
+            return;
+        }
+        outside.0 = list;
+        outside.1.extend(d.removed.iter().copied());
+        outside.1.retain(|p| excluded.contains_key(p) && d.added.binary_search(p).is_err());
     }
 
     /// The commit worked: the older generations need nothing any more.
@@ -721,6 +1792,8 @@ impl Writer {
         let keep = st.keep_from(cut);
         st.hits = st.hits.split_off(&keep);
         st.own.retain(|_, o| o.0 >= keep);
+        let State { own, own_nums, .. } = &mut *st;
+        own_nums.retain(|_, n| own.contains_key(n));
         st
     }
 
@@ -728,21 +1801,17 @@ impl Writer {
     /// ended before, but those of a [`Stream`] that still runs.
     pub fn publish(&self, tag: &str, root: ObjectId, kind: u8, note: &[u8]) -> Result<Commit> {
         let key = key_of(tag)?;
-        {
-            let mut held = lock(&self.held);
-            if let Some(done) = self.finish_pending(&mut held)? {
-                let same = done.root == root && done.kind == kind && done.note == note;
-                let this = same && held_key(&held) == key;
-                let ended = self.end_tag(&mut held);
-                if this {
-                    // The tag is there. When the lease is lost, the next call
-                    // says so.
-                    return Ok(done);
-                }
-                ended?;
-            }
+        let _one = lock(&self.tag);
+        if let Some(done) = self.settle(&key, root, kind, note)? {
+            return Ok(done);
         }
-        let (cut, packs) = self.prepare(&root)?;
+        let (cut, fresh) = self.prepare(&root)?;
+        // The tag shares the pages of the list of the head (D-10); the head
+        // names them until the lease names the tag.
+        let _listing = lock(&self.listing);
+        let base = self.head_list()?;
+        let d = self.delta(base, &fresh)?;
+        let (merged, _flight) = self.merge_list(base, &d)?;
         let commit = Commit {
             mark: self.store.random()?,
             number: 1,
@@ -750,29 +1819,278 @@ impl Writer {
             kind,
             note: note.to_vec(),
             cover: None,
-            packs,
+            snap: None,
+            list: merged.list,
+        };
+        self.make_tag(&key, commit, Some(cut))
+    }
+
+    /// Makes a tag for the commit that a held reader has, with its packs. It
+    /// refuses as [`Writer::open_branch_from`] does. A tag is made one time.
+    /// Nothing that this writer put is covered.
+    pub fn publish_from(
+        &self,
+        tag: &str,
+        from: &Reader,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+    ) -> Result<Commit> {
+        let key = key_of(tag)?;
+        let _one = lock(&self.tag);
+        if let Some(done) = self.settle(&key, root, kind, note)? {
+            return Ok(done);
+        }
+        let commit = Self::adopted(&self.store, from, root, kind, note)?;
+        self.make_tag(&key, commit, None)
+    }
+
+    /// [`Writer::publish`] with a snapshot metadata object (OBJ-02, D-09): the
+    /// object has every tree node of the commit and the place of every packed
+    /// object that it reaches; the commit names it, and its packs are the
+    /// dictionary of the object. `refs` gives the links of the nodes.
+    pub fn publish_with_snapshot(&self, tag: &str, root: ObjectId, kind: u8, note: &[u8], refs: &dyn Refs) -> Result<Commit> {
+        let key = key_of(tag)?;
+        let _one = lock(&self.tag);
+        if let Some(done) = self.settle(&key, root, kind, note)? {
+            return Ok(done);
+        }
+        let (cut, fresh) = self.prepare(&root)?;
+        let packs = {
+            let _listing = lock(&self.listing);
+            let base = self.head_list()?;
+            let d = self.delta(base, &fresh)?;
+            // The build holds the packs of its dictionary (`snap_make`).
+            changed_vec(&self.store, base, &d.added, &d.removed)?
+        };
+        let (built, _flight) = self.build_snapshot(root, kind, refs, &packs, &|ids| self.get_many(ids), None, None)?;
+        let commit = Commit {
+            mark: self.store.random()?,
+            number: 1,
+            root,
+            kind,
+            note: note.to_vec(),
+            cover: None,
+            snap: Some(built.name),
+            list: None,
+        };
+        self.make_tag(&key, commit, Some(cut))
+    }
+
+    /// [`Writer::publish_from`] with a snapshot metadata object, as
+    /// [`Writer::publish_with_snapshot`]. The nodes are read through `from`.
+    ///
+    /// The commit of `from` can be a plain commit: the collector does not
+    /// keep its packs whole. So this writer holds each pack of the dictionary
+    /// from before the build to the tag swap, as the pack of a hit (#531): a
+    /// round that condemns one waits for this lease, and the lease saves it.
+    /// A pack that a round named before this writer held it is not in the
+    /// dictionary. The build uses the packs of its `moved/` record. When it
+    /// has no record, the build reads the objects that it needs from it
+    /// through `from` and copies them to new packs of this writer, as a put
+    /// that gives no hit in such a pack does (#540). Thus the dictionary has
+    /// only held packs and new packs, a reader of the tag never reads a
+    /// `moved/` record, and the call does not wait for a round.
+    pub fn publish_from_with_snapshot(
+        &self,
+        tag: &str,
+        from: &Reader,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        refs: &dyn Refs,
+    ) -> Result<Commit> {
+        let key = key_of(tag)?;
+        let _one = lock(&self.tag);
+        if let Some(done) = self.settle(&key, root, kind, note)? {
+            return Ok(done);
+        }
+        let commit = Self::adopted(&self.store, from, root, kind, note)?;
+        let _held = Adopting { w: self };
+        let (list, packs) = self.hold_packs(from.commit())?;
+        let level = self.store.t.zstd_level;
+        if !zstd::compression_level_range().contains(&level) {
+            return Err(bad("the zstd level is out of range"));
+        }
+        let before: HashSet<PackName> = self.own_packs().into_iter().collect();
+        let mut held = |p: PackName| self.state().hold_pack(p, list);
+        let mut copy = |id: ObjectId, data: &[u8]| {
+            let z = pack::compress(data, level);
+            let (stored, kind) = z.as_deref().map_or((data, 0), |z| (z, 1));
+            // No hit: the copy must be in a new pack of this writer.
+            self.store_new(id, stored, data.len() as u32, kind, false)
+        };
+        let mut done = || {
+            self.flush()?;
+            let new: Vec<PackName> = self.own_packs().into_iter().filter(|p| !before.contains(p)).collect();
+            // The lease saves them to the tag swap, also when a commit of
+            // another thread ends their generation.
+            let mut st = self.state();
+            for p in &new {
+                st.adopted.insert(*p);
+            }
+            Ok(new)
+        };
+        let mut keep = snap_make::Keep { held: &mut held, copy: &mut copy, done: &mut done };
+        let get = |ids: &[ObjectId]| from.get_many(ids);
+        let (built, _flight) = self.build_snapshot(root, kind, refs, &packs, &get, Some(from), Some(&mut keep))?;
+        let all = {
+            let mut st = self.state();
+            built.packs.iter().all(|p| st.hold_pack(*p, list))
+        };
+        if !all {
+            return Err(corrupt("the snapshot build named a pack that this writer does not hold"));
+        }
+        let commit = Commit { snap: Some(built.name), list: None, ..commit };
+        self.make_tag(&key, commit, None)
+    }
+
+    /// Holds the packs of the commit of `from` for its snapshot build (#531,
+    /// option 1). The lease of this writer is there, so the order is the one
+    /// of each hit: the lease, then `gc/state`, then the packs (A7).
+    ///
+    /// A pack that a round named before this writer held it gives no hold.
+    /// Then the packs of its `moved/` record are held in its place. A pack
+    /// with no record is left out: the build copies the objects that it
+    /// needs from it (#540). No wait for a round.
+    ///
+    /// Gives the number of the list (see `State::hold_pack`) and the held
+    /// packs, in the order of the commit. The list of the commit is read one
+    /// page at a time; the held packs are the dictionary of the build
+    /// (`snap_make` holds them).
+    fn hold_packs(&self, source: &Commit) -> Result<(u64, Vec<PackName>)> {
+        let list = {
+            let mut st = self.state();
+            st.lists += 1;
+            st.lists
+        };
+        if let Some((gc, _)) = self.store.gc_state()? {
+            self.state().see(&gc);
+        }
+        // The packs that a moved/ record named: the packs of the list come
+        // one time each, these can come more times.
+        let mut seen = HashSet::new();
+        let mut held = Vec::new();
+        commit_packs(&self.store, source, &mut |page| {
+            let mut todo: VecDeque<PackName> = VecDeque::new();
+            for p in page {
+                todo.push_back(*p);
+                let mut first = true;
+                while let Some(p) = todo.pop_front() {
+                    if !std::mem::take(&mut first) && !seen.insert(p) {
+                        continue;
+                    }
+                    if self.state().hold_pack(p, list) {
+                        held.push(p);
+                    } else if let Some(to) = self.store.moved(p)? {
+                        todo.extend(to);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok((list, held))
+    }
+
+    /// Builds and stores the snapshot object of a commit (`snap_make`), with
+    /// the packs that it may name and its copies when `keep` is there. Its
+    /// origin number comes from the pack number counter and stays in the
+    /// in-flight set until the returned guard is dropped: the caller drops it
+    /// after the commit is in the lease (D-16). The build renews the lease of
+    /// this writer, and the hold of `from`, every `Tuning::renew_every`.
+    #[allow(clippy::too_many_arguments, reason = "the parts of a commit, its reader and the packs that it may name")]
+    fn build_snapshot(
+        &self,
+        root: ObjectId,
+        kind: u8,
+        refs: &dyn Refs,
+        packs: &[PackName],
+        get: &GetMany<'_>,
+        from: Option<&Reader>,
+        keep: Option<&mut snap_make::Keep<'_>>,
+    ) -> Result<(Built, InFlight<'_>)> {
+        let flight = InFlight { w: self, num: self.take_num() };
+        let origin = crate::snapshot::Origin { writer: self.id, num: flight.num };
+        let every = self.store.t.renew_every();
+        let mut renewed = self.store.clock.now();
+        let mut beat = || -> Result<()> {
+            let now = self.store.clock.now();
+            if now.saturating_sub(renewed) >= every {
+                self.renew()?;
+                if let Some(r) = from {
+                    r.renew()?;
+                }
+                renewed = now;
+            }
+            Ok(())
+        };
+        let built = match snap_make::make_keeping(&self.store, origin, root, kind, refs, packs, get, &mut beat, keep) {
+            // A long stop of this process can end its lease (or the hold of
+            // `from`), and then a collector can delete the packs that it
+            // needs. That is a lost lease, not a missing object.
+            Err(Error::Missing(what)) => {
+                self.renew()?;
+                if let Some(r) = from {
+                    r.renew()?;
+                }
+                return Err(Error::Missing(what));
+            }
+            r => r?,
+        };
+        Ok((built, flight))
+    }
+
+    /// Finishes an earlier tag with an unknown result. Gives its commit when it
+    /// is the one of this call.
+    fn settle(&self, key: &str, root: ObjectId, kind: u8, note: &[u8]) -> Result<Option<Commit>> {
+        let Some(done) = self.finish_pending()? else {
+            return Ok(None);
         };
         let mut held = lock(&self.held);
-        self.sync(&mut held)?;
-        held.lease.committing = Some((key.clone(), commit.clone()));
-        if let Err(e) = self.swap(&mut held) {
-            // Nobody can see a tag. After a swap that worked all the same, the
-            // next call finishes it.
-            return Err(self.unfinished(&mut held, e, &commit));
+        let same = done.root == root && done.kind == kind && done.note == note;
+        let this = same && held_key(&held) == key;
+        let ended = self.sync(&mut held).and_then(|()| self.end_tag(&mut held));
+        if this {
+            // The tag is there. When the lease is lost, the next call says so.
+            return Ok(Some(done));
         }
-        if let Err(e) = self.store.create_tag(&key, &commit) {
+        ended?;
+        Ok(None)
+    }
+
+    /// The lease steps of a tag: the commit is in the lease, then the tag is
+    /// made, then the lease forgets it. The caller holds `tag`. The tag is made
+    /// with no `held`: a renew can swap the lease meanwhile (the lease keeps
+    /// `committing`), so the record of a live writer keeps changing also when
+    /// the tag call is slow. The lease is read again before the last swap when
+    /// a swap between had an unknown result.
+    fn make_tag(&self, key: &str, commit: Commit, cut: Option<u64>) -> Result<Commit> {
+        {
+            let mut held = lock(&self.held);
+            self.sync(&mut held)?;
+            held.lease.committing = Some((key.to_string(), commit.clone()));
+            if let Err(e) = self.swap(&mut held) {
+                // Nobody can see a tag. After a swap that worked all the same, the
+                // next call finishes it.
+                return Err(self.unfinished(&mut held, e, &commit));
+            }
+        }
+        let made = self.store.create_tag(key, &commit);
+        let mut held = lock(&self.held);
+        if let Err(e) = made {
             if matches!(e, Error::NameTaken) {
+                self.sync(&mut held)?;
                 self.end_tag(&mut held)?;
                 return Err(e);
             }
             return Err(self.unfinished(&mut held, e, &commit));
         }
         // The writer of a branch has data that only its next commit needs.
-        if matches!(held.place, Place::Lease) {
+        if let (Some(cut), Place::Lease) = (cut, &held.place) {
             drop(self.published(cut));
         }
         // The tag is there. When this fails, the next call says so.
-        let _ = self.end_tag(&mut held);
+        let _ = self.sync(&mut held).and_then(|()| self.end_tag(&mut held));
         Ok(commit)
     }
 
@@ -787,27 +2105,37 @@ impl Writer {
     }
 
     /// Finishes a tag with an unknown result. Gives its commit when it is
-    /// published.
-    fn finish_pending(&self, held: &mut Held) -> Result<Option<Commit>> {
-        let Some(commit) = held.pending.clone() else {
-            return Ok(None);
+    /// published. The tag is made with no `held`, as in [`Writer::make_tag`];
+    /// the caller holds `tag` or owns the writer.
+    fn finish_pending(&self) -> Result<Option<Commit>> {
+        let (key, c) = {
+            let mut held = lock(&self.held);
+            let Some(commit) = held.pending.clone() else {
+                return Ok(None);
+            };
+            self.sync(&mut held)?;
+            let mine = held.lease.committing.clone();
+            match mine.filter(|(_, c)| c.mark == commit.mark) {
+                Some(kc) => kc,
+                None => {
+                    // The first swap did not work, and it never will.
+                    held.pending = None;
+                    held.lease.committing = None;
+                    return Ok(None);
+                }
+            }
         };
-        self.sync(held)?;
-        let mine = held.lease.committing.clone();
-        let Some((key, c)) = mine.filter(|(_, c)| c.mark == commit.mark) else {
-            // The first swap did not work, and it never will.
-            held.pending = None;
-            held.lease.committing = None;
-            return Ok(None);
-        };
-        match self.store.create_tag(&key, &c) {
+        let made = self.store.create_tag(&key, &c);
+        let mut held = lock(&self.held);
+        match made {
             Ok(()) => {
                 held.pending = None;
                 Ok(Some(c))
             }
             Err(Error::NameTaken) => {
                 held.pending = None;
-                self.end_tag(held)?;
+                self.sync(&mut held)?;
+                self.end_tag(&mut held)?;
                 Err(Error::NameTaken)
             }
             Err(Error::Store(e)) => Err(Error::Unfinished(e)),
@@ -820,7 +2148,7 @@ impl Writer {
         held.lease.committing = None;
         {
             let st = self.state();
-            held.lease.saved = st.saved(self.id, 0);
+            held.lease.saved = st.saved(0);
             held.lease.floor = st.floor(0);
         }
         self.swap(held)
@@ -833,6 +2161,13 @@ impl Writer {
         self.commit_at(root, kind, note, None)
     }
 
+    /// [`Writer::commit`] with a snapshot metadata object, as
+    /// [`Writer::publish_with_snapshot`]: for the end of a seed. A timed
+    /// commit of a branch gets none (D-16).
+    pub fn commit_with_snapshot(&self, root: ObjectId, kind: u8, note: &[u8], refs: &dyn Refs) -> Result<Commit> {
+        self.commit_with(root, kind, note, None, Some(refs))
+    }
+
     /// The same, with the position of the journal that the commit covers.
     pub(crate) fn commit_at(
         &self,
@@ -841,24 +2176,78 @@ impl Writer {
         note: &[u8],
         cover: Option<(u128, u64)>,
     ) -> Result<Commit> {
-        let (cut, packs) = self.prepare(&root)?;
-        let mut held = lock(&self.held);
-        let before = match (&held.place, held.unsure) {
-            (Place::Branch(b), true) => Some(b.marks.last().copied()),
-            (Place::Branch(_), false) => None,
-            (Place::Lease, _) => return Err(bad("this writer has no branch")),
-        };
-        self.sync(&mut held)?;
-        if let (Some(before), Place::Branch(b)) = (before, &held.place) {
-            // An earlier call with an unknown result worked after all.
-            let h = b.head.clone().filter(|h| Some(h.mark) != before);
-            if let Some(h) =
-                h.filter(|h| h.root == root && h.kind == kind && h.note == note && h.cover == cover)
-            {
+        self.commit_with(root, kind, note, cover, None)
+    }
+
+    /// A commit, with a snapshot object when `refs` is given. The object is
+    /// built before `held` is taken: the build reads the store for a long time.
+    pub(crate) fn commit_with(
+        &self,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        cover: Option<(u128, u64)>,
+        refs: Option<&dyn Refs>,
+    ) -> Result<Commit> {
+        self.commit_on(root, kind, note, cover, refs, None)
+    }
+
+    /// [`Writer::commit_with`]. The list of the commit is the list of the
+    /// head with the change of this commit (D-10), or with `seed` the list
+    /// `seed` with it (a seam of the tests).
+    fn commit_on(
+        &self,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        cover: Option<(u128, u64)>,
+        refs: Option<&dyn Refs>,
+        seed: Option<Option<SnapName>>,
+    ) -> Result<Commit> {
+        let (cut, fresh) = self.prepare(&root)?;
+        let _listing = lock(&self.listing);
+        {
+            let mut held = lock(&self.held);
+            if let Some(h) = self.landed_before(&mut held, root, kind, note, cover)? {
                 drop(held);
-                self.published(cut).base = h.packs.iter().copied().collect();
+                drop(self.published(cut));
                 return Ok(h);
             }
+        }
+        let base = match seed {
+            Some(b) => b,
+            None => self.head_list()?,
+        };
+        let d = self.delta(base, &fresh)?;
+        // The list object or the snapshot object of the commit. Its first
+        // origin number stays in flight until the commit is in the lease.
+        let (snap, list, _flight) = match refs {
+            None => {
+                let (merged, flight) = self.merge_list(base, &d)?;
+                (None, merged.list, flight)
+            }
+            Some(refs) => {
+                // The build of a snapshot object holds the packs of its
+                // dictionary (`snap_make`), so here the list is in RAM.
+                let packs = changed_vec(&self.store, base, &d.added, &d.removed)?;
+                let (built, flight) = self.build_snapshot(root, kind, refs, &packs, &|ids| self.get_many(ids), None, None)?;
+                (Some(built.name), None, flight)
+            }
+        };
+        let mut held = lock(&self.held);
+        if let Some(h) = self.landed_before(&mut held, root, kind, note, cover)? {
+            drop(held);
+            drop(self.published(cut));
+            return Ok(h);
+        }
+        let now = match &held.place {
+            Place::Branch(b) => b.head.as_ref().and_then(list_of),
+            Place::Lease => None,
+        };
+        if seed.is_none() && now != base {
+            // Only this writer moves the head while its lease is live, and
+            // `listing` orders its commits: another head is another writer.
+            return Err(Error::LeaseLost);
         }
         let mark = self.store.random()?;
         let old = match &held.place {
@@ -872,7 +2261,8 @@ impl Writer {
             kind,
             note: note.to_vec(),
             cover,
-            packs,
+            snap,
+            list,
         };
         let mut marks = old.marks.clone();
         marks.push(mark);
@@ -881,7 +2271,7 @@ impl Writer {
         let before = {
             let mut st = self.state();
             let keep = st.keep_from(cut);
-            held.lease.saved = st.saved(self.id, keep);
+            held.lease.saved = st.saved(keep);
             held.lease.floor = st.floor(keep);
             // From now on a hit counts only when this lease saves its pack.
             std::mem::replace(&mut st.keep, keep)
@@ -894,7 +2284,8 @@ impl Writer {
         match self.swap(&mut held) {
             Ok(()) => {
                 drop(held);
-                self.published(cut).base = commit.packs.iter().copied().collect();
+                drop(self.published(cut));
+                self.landed(base, &d, list_of(&commit));
                 Ok(commit)
             }
             Err(e) => {
@@ -912,12 +2303,37 @@ impl Writer {
         }
     }
 
-    /// Ends the writer. What it did not publish goes.
-    pub fn close(self) -> Result<()> {
-        let mut held = lock(&self.held);
-        if self.finish_pending(&mut held)?.is_some() {
-            held.lease.committing = None;
+    /// After a swap with an unknown result: reads the branch, and gives its
+    /// head when it is a commit of this call that worked after all (the
+    /// same root, kind, note and cover).
+    fn landed_before(
+        &self,
+        held: &mut Held,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        cover: Option<(u128, u64)>,
+    ) -> Result<Option<Commit>> {
+        let before = match (&held.place, held.unsure) {
+            (Place::Branch(b), true) => Some(b.marks.last().copied()),
+            (Place::Branch(_), false) => None,
+            (Place::Lease, _) => return Err(bad("this writer has no branch")),
+        };
+        self.sync(held)?;
+        if let (Some(before), Place::Branch(b)) = (before, &held.place) {
+            // An earlier call with an unknown result worked after all.
+            let h = b.head.clone().filter(|h| Some(h.mark) != before);
+            return Ok(h.filter(|h| h.root == root && h.kind == kind && h.note == note && h.cover == cover));
         }
+        Ok(None)
+    }
+
+    /// Ends the writer. What it did not publish goes.
+    pub fn close(mut self) -> Result<()> {
+        if self.finish_pending()?.is_some() {
+            lock(&self.held).lease.committing = None;
+        }
+        let mut held = lock(&self.held);
         self.sync(&mut held)?;
         let (space, new) = match &held.place {
             Place::Lease => (Space::Lease, Vec::new()),
@@ -931,12 +2347,24 @@ impl Writer {
         };
         let values = &*self.store.values;
         match swap_sure(values, space, &self.key, Some(&held.version), &new) {
-            Err(e) if e.kind == ErrorKind::CasConflict => return Err(Error::LeaseLost),
+            Err(e) if e.kind == ErrorKind::CasConflict => {
+                // Another one ended the lease: its lock file has no use now.
+                drop(held);
+                if let Some(lock) = self.own.take() {
+                    lock.remove();
+                }
+                return Err(Error::LeaseLost);
+            }
             r => r?,
         };
         // The lease of a writer of tags, or the marker of a branch writer.
         let own = self.id.to_string();
         self.store.again(|| values.remove(Space::Lease, &own))?;
+        drop(held);
+        // The record is gone: the lock file of its proof goes too.
+        if let Some(lock) = self.own.take() {
+            lock.remove();
+        }
         Ok(())
     }
 }
@@ -947,7 +2375,36 @@ fn held_key(held: &Held) -> &str {
 
 fn new_index(store: &Store) -> Index {
     let scratch = Arc::new(TempScratch::new(&store.scratch));
-    Index::new(scratch, store.t.index_in_ram)
+    Index::new(scratch, store.t.index_in_ram, store.t.index_cache)
+}
+
+/// Fills `out` with the objects of `ids` that the entries of a pack buffer have.
+/// `at` gives the place of an id in `entries`: the work is for each id, not
+/// for each entry of the pack (#514).
+fn from_buffer(
+    hasher: &dyn ObjectHasher,
+    data: &[u8],
+    entries: &[(ObjectId, Loc)],
+    at: &HashMap<ObjectId, u32>,
+    ids: &[ObjectId],
+    out: &mut [Option<Vec<u8>>],
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    for (i, id) in ids.iter().enumerate() {
+        if out[i].is_some() {
+            continue;
+        }
+        let Some((_, l)) = at.get(id).and_then(|k| entries.get(*k as usize)) else {
+            continue;
+        };
+        let from = l.off as usize;
+        let stored = data.get(from..from + l.stored as usize);
+        let found = stored.and_then(|s| pack::check(hasher, id, l, s));
+        out[i] = Some(found.ok_or_else(|| corrupt(format_args!("object {}", id.to_hex())))?);
+    }
+    Ok(())
 }
 
 /// The request can have worked, or can work later.
@@ -958,17 +2415,139 @@ fn unclear(k: ErrorKind) -> bool {
     )
 }
 
-/// Waits until a value changes, or until its owner counts as dead.
-fn dead(store: &Store, space: Space, key: &str, version: &Version) -> Result<bool> {
+/// Waits until a value changes (false), or until `most` has passed with no
+/// change (true). `progress` gets the time that was waited after each look.
+fn dead(
+    store: &Store,
+    space: Space,
+    key: &str,
+    version: &Version,
+    most: Duration,
+    progress: &dyn Fn(Duration),
+) -> Result<bool> {
     let start = store.clock.now();
-    while store.clock.now() - start < store.t.expire {
+    while store.clock.now() - start < most {
         store.clock.sleep(store.t.poll);
         match store.get(space, key)? {
-            Some((_, v)) if v == *version => {}
+            Some((_, v)) if v == *version => progress(store.clock.now() - start),
             _ => return Ok(false),
         }
     }
     Ok(true)
+}
+
+/// A lease that an open or an end of a dead lease looks at.
+pub(crate) struct Item<'a> {
+    /// The key of the branch.
+    pub key: &'a str,
+    /// The version of its record, where the lease was read.
+    pub version: &'a Version,
+    pub lease: &'a Lease,
+    /// The proof of the one that looks.
+    pub alive: Option<&'a Alive>,
+}
+
+/// What the proof says about the writer of a lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Proven {
+    /// Dead: row 1, or row 2 after a watch with no change.
+    Dead(Verdict),
+    /// The record changed in the watch: a live writer renewed it.
+    Live,
+    /// No proof (row 3).
+    Unknown,
+}
+
+/// The one rule for the open and for the delete paths: judges each lease with
+/// [`judge`]. Row 1 is dead at once. All leases of row 2 share one watch of
+/// `renew + poll`: a record that changes in it has a live writer, one that
+/// does not is dead. Row 3 gives `Unknown`, with no wait. `progress` gets the
+/// index of the item, the time waited and the most time, after each look.
+pub(crate) fn proven_dead(store: &Store, items: &[Item], progress: &dyn Fn(usize, Duration, Duration)) -> Result<Vec<Proven>> {
+    proven(store, items, progress, true)
+}
+
+/// [`proven_dead`]; with `watch` false, row 2 is `Unknown` with no watch (only
+/// row 1 is a proof).
+fn proven(store: &Store, items: &[Item], progress: &dyn Fn(usize, Duration, Duration), watch: bool) -> Result<Vec<Proven>> {
+    let mut out: Vec<Proven> = items
+        .iter()
+        .map(|i| match judge(i.lease.alive.as_ref(), i.alive) {
+            Verdict::SameKernel => Proven::Dead(Verdict::SameKernel),
+            Verdict::Restarted if watch => Proven::Dead(Verdict::Restarted),
+            Verdict::Restarted | Verdict::Unknown => Proven::Unknown,
+        })
+        .collect();
+    // A restart is only a guess until the watch has ended: a clone with the
+    // same machine id is alive and renews.
+    let mut watching: Vec<usize> = (0..items.len()).filter(|n| out[*n] == Proven::Dead(Verdict::Restarted)).collect();
+    let most = store.t.renew + store.t.poll;
+    let start = store.clock.now();
+    while !watching.is_empty() && store.clock.now() - start < most {
+        store.clock.sleep(store.t.poll);
+        let mut still = Vec::new();
+        for n in watching {
+            let i = &items[n];
+            match store.get(Space::Branch, i.key)? {
+                Some((_, v)) if v == *i.version => {
+                    progress(n, store.clock.now() - start, most);
+                    still.push(n);
+                }
+                _ => out[n] = Proven::Live,
+            }
+        }
+        watching = still;
+    }
+    Ok(out)
+}
+
+/// Ends the leases of the writers that [`proven_dead`] judges dead: the tag
+/// that a dead writer started is finished, and then the lease is cleared with
+/// a compare-and-swap on the version that was judged. True for each lease that
+/// is ended. A lease that is live or unknown, or that changed in between, gives
+/// false and no wait for `expire`.
+///
+/// With `watch` false only row 1 ends a lease: a lease of another boot stays,
+/// with no watch (a live writer that does not renew, such as the target of
+/// `rehash`, must not be ended by a watch).
+pub(crate) fn end_dead(store: &Store, items: &[Item], progress: &dyn Fn(usize, Duration, Duration), watch: bool) -> Result<Vec<bool>> {
+    let proven = proven(store, items, progress, watch)?;
+    let mut out = Vec::with_capacity(items.len());
+    for (item, p) in items.iter().zip(proven) {
+        if !matches!(p, Proven::Dead(_)) {
+            out.push(false);
+            continue;
+        }
+        finish_tag(store, item.lease)?;
+        let new = match store.get_branch(item.key)? {
+            Some((Some(b), v)) if v == *item.version => Branch { lease: None, ..b }.to_bytes(),
+            _ => {
+                out.push(false);
+                continue;
+            }
+        };
+        match swap_sure(&*store.values, Space::Branch, item.key, Some(item.version), &new) {
+            Ok(_) => {
+                drop_marker(store, item.lease.id);
+                out.push(true);
+            }
+            // It lives, or another one ended it.
+            Err(e) if e.kind == ErrorKind::CasConflict => out.push(false),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(out)
+}
+
+/// Removes the marker (`lease/<id>`) of a branch writer that is dead and that
+/// another writer replaced, or whose lease was ended. A marker that the branch
+/// does not name any more makes a collector wait for `expire` to see that
+/// its writer is dead; here the death is known (a proof, or the wait of `expire`
+/// that took the branch), so the wait is not needed. The writer has no packs
+/// that something needs: what it did not commit is in its journal. A failure
+/// leaves the marker, and the collector ends it after `expire`, as before.
+pub(crate) fn drop_marker(store: &Store, writer: WriterId) {
+    let _ = store.again(|| store.values.remove(Space::Lease, &writer.to_string()));
 }
 
 /// Finishes the tag that a dead writer started to publish.
@@ -1041,6 +2620,36 @@ mod tests {
         swap_sure(values, Space::Gc, GC_KEY, old.as_ref(), &gc.to_bytes()).unwrap();
     }
 
+    /// A writer that died while it published a tag: the end of its lease first
+    /// makes the tag, so the commit is not lost (as the collector does).
+    #[test]
+    fn a_tag_that_a_dead_writer_started_is_finished_before_its_lease_ends() {
+        use crate::liveness::HostIds;
+        let m = Arc::new(storage::mem_shared::MemShared::new());
+        let s = Store::new(m.clone(), m, std::env::temp_dir());
+        let alive = Alive::of(&HostIds::new(None, Some([1; 16])), Some((1, 2)), Some([3; 16]), "b").unwrap();
+        let take = Take { alive: Some(&alive), ..Take::plain() };
+        let w = Writer::open_branch_with(&s, "b", &mut |_, _| Ok(()), &take).unwrap();
+        let root = w.put(b"x").unwrap();
+        let commit = w.commit(root, 0, b"").unwrap();
+        // The state of a writer that died in the middle of `publish`.
+        let (b, version) = s.get_branch("b").unwrap().unwrap();
+        let mut b = b.unwrap();
+        b.lease.as_mut().unwrap().committing = Some(("tag-key".to_string(), commit.clone()));
+        swap_sure(&*s.values, Space::Branch, "b", Some(&version), &b.to_bytes()).unwrap();
+        drop(w);
+        assert!(s.tag("tag-key").is_err(), "the tag is not there yet");
+        let (b, version) = s.get_branch("b").unwrap().unwrap();
+        let lease = b.unwrap().lease.unwrap();
+        let item = Item { key: "b", version: &version, lease: &lease, alive: Some(&alive) };
+        assert_eq!(end_dead(&s, &[item], &|_, _, _| {}, true).unwrap(), vec![true]);
+        assert_eq!(s.tag("tag-key").unwrap().root, commit.root);
+        assert!(s.get_branch("b").unwrap().unwrap().0.unwrap().lease.is_none());
+        // The same lease cannot be ended twice: the version moved.
+        let item = Item { key: "b", version: &version, lease: &lease, alive: Some(&alive) };
+        assert_eq!(end_dead(&s, &[item], &|_, _, _| {}, true).unwrap(), vec![false]);
+    }
+
     /// Finding 3. A renewal that read an older state of the collector, and
     /// takes the lock after a newer renewal, moves the writer back. A pack that
     /// the newer round condemned and that the writer needs is not saved any more.
@@ -1079,6 +2688,7 @@ mod tests {
             condemned: vec![p],
             doomed: Vec::new(),
             tombs: Vec::new(),
+            ..Gc::default()
         };
         set_gc(&s, &state(5, 1, packs[0]));
         let (read, wait) = channel();
@@ -1097,5 +2707,98 @@ mod tests {
         let lease = Lease::from_bytes(&v).unwrap().unwrap();
         assert_eq!(lease.saw, 2);
         assert!(lease.saved.contains(&packs[1]), "{:?}", lease.saved);
+    }
+
+    /// #540, a collector that was killed after its condemn step: its
+    /// condemned list stays in `gc/state`, and no round ends. A snapshot tag
+    /// of a held commit whose packs are all in that list does not wait for
+    /// the round: the build copies the objects that it needs to new packs of
+    /// the writer, at once on the `ManualClock`. The tag names no condemned
+    /// pack, and it reads whole when they are gone (no `moved/` record).
+    #[test]
+    fn a_snapshot_tag_of_a_held_commit_does_not_wait_for_a_killed_collector() {
+        use crate::conformance::{Rng, TestRefs, blob, put_tree, read_all, shape};
+        use crate::manual_clock::ManualClock;
+        let m = Arc::new(storage::mem_shared::MemShared::new());
+        let mut s = Store::new(m.clone(), m.clone(), std::env::temp_dir());
+        let clock: Arc<dyn crate::store::Clock> = ManualClock::new();
+        s.clock = clock;
+        let w = Writer::open_branch(&s, "a", &mut |_, _| Ok(())).unwrap();
+        for n in 0..30 {
+            w.put(&blob(1000 + n)).unwrap();
+        }
+        let root = put_tree(&w, &shape(&mut Rng::new(16), 40), &mut || Ok(())).unwrap();
+        let source = w.commit(root, 2, b"source").unwrap();
+        w.close().unwrap();
+        let source_packs = crate::pack_list::commit_pack_vec(&s, &source).unwrap();
+        // The dead collector condemned each pack of the source.
+        let dead = Gc { owner: 77, seq: 1, round: 1, condemned: source_packs.clone(), ..Gc::default() };
+        set_gc(&s, &dead);
+
+        let from = Reader::open_branch(&s, "a", true).unwrap();
+        let w = Writer::open_bare(&s).unwrap();
+        let start = s.clock.now();
+        let tag = w.publish_from_with_snapshot("t", &from, root, 2, b"tag", &TestRefs).unwrap();
+        assert_eq!(s.clock.now(), start, "the tag did not wait");
+        let tag_packs = crate::pack_list::commit_pack_vec(&s, &tag).unwrap();
+        assert!(!tag_packs.is_empty());
+        for p in &tag_packs {
+            assert!(!source_packs.contains(p), "the tag names the condemned pack {p}");
+            let table = s.table(*p).unwrap().expect("a pack of the tag is there");
+            assert_eq!(table.origin.writer, w.id(), "the pack {p} is a new pack of the writer");
+        }
+        w.close().unwrap();
+        from.close().unwrap();
+
+        // The round ends: the condemned packs are gone, with no record.
+        s.delete_branch("a").unwrap();
+        s.packs.remove(&source_packs).unwrap();
+        let r = Reader::open_tag(&s, "t", false).unwrap();
+        assert!(read_all(&r).unwrap() > 0);
+    }
+
+    /// #540, a pack of the source that moved before the hold (it is gone,
+    /// with a `moved/` record), and the copy of the record that a dead
+    /// collector condemned: the build follows the record, cannot hold the
+    /// copy, and copies what it needs to a new pack, with no wait.
+    #[test]
+    fn a_snapshot_tag_copies_from_a_condemned_pack_of_a_moved_record() {
+        use crate::conformance::{Rng, TestRefs, blob, move_pack, put_tree, read_all, shape};
+        use crate::manual_clock::ManualClock;
+        let m = Arc::new(storage::mem_shared::MemShared::new());
+        let mut s = Store::new(m.clone(), m.clone(), std::env::temp_dir());
+        let clock: Arc<dyn crate::store::Clock> = ManualClock::new();
+        s.clock = clock;
+        let w = Writer::open_branch(&s, "a", &mut |_, _| Ok(())).unwrap();
+        for n in 0..30 {
+            w.put(&blob(1000 + n)).unwrap();
+        }
+        let root = put_tree(&w, &shape(&mut Rng::new(16), 40), &mut || Ok(())).unwrap();
+        let source = w.commit(root, 2, b"source").unwrap();
+        w.close().unwrap();
+        let source_packs = crate::pack_list::commit_pack_vec(&s, &source).unwrap();
+        let moved: Vec<PackName> = source_packs
+            .iter()
+            .map(|p| move_pack(&s, *p, crate::Origin { writer: WriterId(0x5eed), num: 1 }).unwrap())
+            .collect();
+        set_gc(&s, &Gc { owner: 77, seq: 1, round: 1, condemned: moved.clone(), ..Gc::default() });
+
+        let from = Reader::open_branch(&s, "a", true).unwrap();
+        let w = Writer::open_bare(&s).unwrap();
+        let start = s.clock.now();
+        let tag = w.publish_from_with_snapshot("t", &from, root, 2, b"tag", &TestRefs).unwrap();
+        assert_eq!(s.clock.now(), start, "the tag did not wait");
+        let tag_packs = crate::pack_list::commit_pack_vec(&s, &tag).unwrap();
+        for p in &tag_packs {
+            assert!(!moved.contains(p), "the tag names the condemned pack {p}");
+            assert!(!source_packs.contains(p), "the tag names the gone pack {p}");
+            assert_eq!(s.table(*p).unwrap().expect("a pack of the tag is there").origin.writer, w.id());
+        }
+        w.close().unwrap();
+        from.close().unwrap();
+        s.delete_branch("a").unwrap();
+        s.packs.remove(&moved).unwrap();
+        let r = Reader::open_tag(&s, "t", false).unwrap();
+        assert!(read_all(&r).unwrap() > 0);
     }
 }

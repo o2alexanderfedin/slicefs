@@ -1,0 +1,8 @@
+#!/bin/sh
+# A fake slicefs binary of the check-binary.sh self-test (built without the s3 feature).
+case "$1" in
+  --version) echo "slicefs 0.1.0" ;;
+  --help) echo "Usage: slicefs <COMMAND>"; exit 0 ;;
+  stats) echo "slicefs error: s3:// stores need the s3 feature: build slicefs with --features s3" >&2; exit 1 ;;
+  *) echo "fake: unexpected: $*" >&2; exit 99 ;;
+esac

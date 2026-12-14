@@ -3,8 +3,16 @@
 # Runs inside the Docker container. Usage: verify-phases.sh <slicefs-binary>
 B=$1; PRE=(); R=/tmp/vp; rm -rf $R; mkdir -p $R; F=0
 ok(){ echo "  $1: ok"; }; bad(){ echo "  $1: FAIL ${2:-}"; F=1; }
+# writers <store>: the number of branches that have a writer. The lease of a
+# branch is the only writer fence; `root list` shows it as the field `writer`.
+writers(){ $B --json root list "$1" | jq '[.refs[] | select(.kind == "branch" or .kind == "temp") | select(.writer != null)] | length'; }
 step(){ local n=$1 t=$2; shift 2
   if timeout -s KILL $t "$@" >$R/step.out 2>&1; then ok "$n"; else bad "$n" "($(head -c 200 $R/step.out))"; fi; }
+# A remount after a `kill -9` that this script did itself uses no force option:
+# the lease of the dead daemon carries a proof of liveness (same kernel, same
+# lock file), so the remount takes the branch at once (#313). The step
+# `kill-remount` times it, in a container with no machine id, and also times a
+# remount with force as a baseline.
 mnt(){ # mnt <store> <mountpoint> [extra args...]
   # SLICEFS_WORKERS=N adds --workers N when the caller gives no --workers; the
   # Workers line of that mount must then be "Workers: N (set)".
@@ -12,7 +20,7 @@ mnt(){ # mnt <store> <mountpoint> [extra args...]
   case " $* " in *" --workers "*|*" --workers="*) ;; *) [ -n "${SLICEFS_WORKERS:-}" ] && w=(--workers "$SLICEFS_WORKERS") ;; esac
   [ -f $R/mount.log ] && n=$(wc -l < $R/mount.log)
   "${PRE[@]}" $B mount --store $s "$@" "${w[@]}" $m </dev/null >>$R/mount.log 2>&1 & MP=$!
-  for i in $(seq 1 20); do mountpoint -q $m && { wline $n ${#w[@]} $m; return 0; }; sleep 0.5; done
+  for i in $(seq 1 ${MNT_TRIES:-20}); do mountpoint -q $m && { wline $n ${#w[@]} $m; return 0; }; sleep 0.5; done
   echo "  NOT MOUNTED: $m"; tail -5 $R/mount.log; F=1; return 1; }
 wline(){ # wline <log lines before the mount> <count of added args> <mountpoint>
   local L; L=$(tail -n +$(($1 + 1)) $R/mount.log | grep -m1 -o 'Workers: [0-9]* ([a-z]*)')
@@ -40,7 +48,7 @@ fi
 echo "== FMT-02 (Phase 21.1): an unknown ro_compat flag mounts read-only; an unknown incompat flag is refused"
 snap(){ # snap <dir>: every path, then the sha256 of every file, in sorted order
   (cd "$1" && find . -print0 | LC_ALL=C sort -z | tr '\0' '\n' && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum); }
-$B seed $R/sf $R/src >/dev/null 2>&1 && echo "ro_compat test-ro-feature r-test" >> $R/sf/FORMAT
+$B seed $R/sf $R/src --format-line "ro_compat test-ro-feature r-test" >/dev/null 2>&1
 snap $R/sf > $R/sf.before
 rm -rf $R/sfc; cp -a $R/sf $R/sfc
 if ! snap $R/sfc | cmp -s - $R/sf.before; then bad tree-check-sees-a-change "(a plain copy differs)"
@@ -51,7 +59,7 @@ then ok ro-stats; else bad ro-stats "($(head -c 300 $R/fst.out))"; fi
 if timeout -s KILL 20 $B gc $R/sf >$R/fgc.out 2>&1; then bad ro-gc-refused "(gc ran)"
 elif grep -q test-ro-feature $R/fgc.out; then ok ro-gc-refused; else bad ro-gc-refused "($(head -c 300 $R/fgc.out))"; fi
 if mnt $R/sf $R/mf; then
-  if [ -e $R/sf/mount.lock ]; then bad ro-no-lock "(mount.lock exists)"; else ok ro-no-lock; fi
+  if [ "$(writers $R/sf)" = 0 ]; then ok ro-no-writer; else bad ro-no-writer "(a read-only mount holds a lease)"; fi
   step ro-cat 10 bash -c "[ \"\$(cat $R/mf/hello.txt)\" = 'Hello SliceFS' ] && diff -r $R/src $R/mf"
   if timeout 10 touch $R/mf/test 2>$R/err; then bad ro-touch-erofs "(write succeeded)";
   elif grep -q "Read-only file system" $R/err; then ok ro-touch-erofs; else bad ro-touch-erofs "($(cat $R/err))"; fi
@@ -61,7 +69,7 @@ fi
 snap $R/sf > $R/sf.after
 if cmp -s $R/sf.before $R/sf.after; then ok ro-store-unchanged
 else bad ro-store-unchanged "($(diff $R/sf.before $R/sf.after | grep '^[<>]' | head -5 | tr '\n' ' '))"; fi
-$B seed $R/si $R/src >/dev/null 2>&1 && echo "incompat test-new-feature r-test" >> $R/si/FORMAT
+$B seed $R/si $R/src --format-line "incompat test-new-feature r-test" >/dev/null 2>&1
 mkdir -p $R/mi
 timeout -s KILL 20 $B mount --store $R/si $R/mi </dev/null >$R/fmi.out 2>&1; e=$?
 if mountpoint -q $R/mi; then fusermount -u $R/mi 2>/dev/null; bad incompat-refused "(it mounted)"
@@ -182,9 +190,11 @@ if mnt $R/s5d $R/m5d --commit-interval 0; then
   mkdir $R/m5d/last; timeout -s KILL 10 sync $R/m5d
   kill -9 $MP; sleep 0.5
   fusermount -uz $R/m5d 2>/dev/null || umount -l $R/m5d 2>/dev/null
-  # Cut the last record as a power loss can.
-  SEG=$(ls $R/s5d/segments/segment-*.seg | sort -V | tail -1)
-  truncate -s -3 "$SEG"; echo "    cut 3 bytes of $(basename "$SEG")"
+  # Cut the last record of the journal of the branch as a power loss can. The
+  # branch is named after the host (a simple host name is its own journal key).
+  BR=$(hostname | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9._-]/-/g')
+  SEG=$R/s5d/local/$BR.journal/journal
+  truncate -s -3 "$SEG"; echo "    cut 3 bytes of the journal $(basename "$(dirname "$SEG")")"
   if mnt $R/s5d $R/m5d; then ok mount-with-torn-last-record
     grep -h "Replayed" $R/mount.log | tail -1 | sed 's/^/    /'
     step records-before-the-tear-kept 30 cmp $R/e.bin $R/m5d/e.bin
@@ -212,7 +222,83 @@ if mnt $R/s5e $R/m5e --commit-interval 0 --wal-strategy periodic; then
   fi
 fi
 
-echo "== FUSET-05: SIGTERM, SIGINT (Ctrl+C) and SIGHUP end the mount cleanly (final commit, no mount.lock)"
+echo "== kill-remount (#313): the remount of the own branch after kill -9 takes under 2000 ms, with no force, with no machine id"
+kbad(){ echo "bad kill-remount: $1"; F=1; }
+# tmount <store> <mountpoint> [args]: like mnt, but it polls every 0.05 s and sets
+# MS to the milliseconds from the start of the daemon to the mount (-1: no mount in 60 s).
+tmount(){ local s=$1 m=$2 t0 t1 i; shift 2; mkdir -p $m; MS=-1
+  t0=$(date +%s%N)
+  "${PRE[@]}" $B mount --store $s "$@" $m </dev/null >>$R/mount.log 2>&1 & MP=$!
+  for i in $(seq 1200); do mountpoint -q $m && { t1=$(date +%s%N); MS=$(( (t1 - t0) / 1000000 )); return 0; }; sleep 0.05; done
+  return 1; }
+if [ -e /etc/machine-id ] || [ -e /var/lib/dbus/machine-id ]; then
+  kbad "the container has a machine id; this step must prove a remount with none"
+else
+  $B seed $R/skr $R/src >/dev/null 2>&1
+  if mnt $R/skr $R/mkr --commit-interval 0; then
+    for i in $(seq 20); do
+      head -c 30000 /dev/urandom > $R/kr$i.bin
+      dd if=$R/kr$i.bin of=$R/mkr/f$i.bin conv=fsync status=none
+    done
+    if timeout -s KILL 30 $B root commit $R/skr -m kill-remount >$R/kr.commit 2>&1; then
+      kill -9 $MP; sleep 0.5
+      fusermount -uz $R/mkr 2>/dev/null || umount -l $R/mkr 2>/dev/null
+      N0=$(wc -l < $R/mount.log)
+      if tmount $R/skr $R/mkr; then
+        allkr=1
+        for i in $(seq 20); do cmp -s $R/kr$i.bin $R/mkr/f$i.bin || allkr=0; done
+        if grep -q 'waiting up to' <(tail -n +$((N0 + 1)) $R/mount.log); then kbad "the remount waited: $(tail -n +$((N0 + 1)) $R/mount.log | grep -m1 'waiting up to')"
+        elif [ $allkr -eq 1 ] && [ $MS -lt 2000 ]; then echo "ok kill-remount $MS ms"
+        else kbad "(${MS} ms; files read back: $allkr)"; fi
+        tail -n +$((N0 + 1)) $R/mount.log | grep -m1 'taking it at once' | sed 's/^/    /'
+        # A baseline: the same remount with force, timed the same way.
+        kill -9 $MP; sleep 0.5
+        fusermount -uz $R/mkr 2>/dev/null || umount -l $R/mkr 2>/dev/null
+        if tmount $R/skr $R/mkr --force-takeover; then echo "    forced remount $MS ms"; umnt $R/mkr
+        else echo "    forced remount: no mount in 60 s"; kill -9 $MP 2>/dev/null; fi
+      else kbad "(no mount in 60 s)"; kill -9 $MP 2>/dev/null; fi
+    else kbad "(the commit failed: $(head -c 200 $R/kr.commit))"; kill -9 $MP 2>/dev/null; fi
+  fi
+fi
+
+echo "== follow (plan 41-24): a read-only mount follows the next commit; an open descriptor keeps its commit"
+# One container, one store, two mounts: the branch w is written at the first
+# mount point, and read at the second one with --read-only --follow-interval 2.
+# The follower takes no ctl lock, so both run here. Every wait is bounded.
+fbad(){ echo "bad follow: $1"; F=1; }
+fwait(){ # fwait <seconds> <command...>: true when the command succeeds within the time
+  local n=$(( $1 * 2 )) i; shift; for i in $(seq $n); do "$@" && return 0; sleep 0.5; done; return 1; }
+# The branch w is made by the seed, so the live commit of the mount finds it.
+$B seed $R/sfo $R/src --branch w --local-dir $R/lfw >/dev/null 2>&1
+head -c 200000 /dev/urandom > $R/fo1.bin; head -c 180000 /dev/urandom > $R/fo2.bin
+if mnt $R/sfo $R/mfw --branch w --local-dir $R/lfw --commit-interval 0; then
+  WP=$MP
+  cp $R/fo1.bin $R/mfw/big; echo one > $R/mfw/a; sync
+  if timeout -s KILL 60 $B root commit $R/sfo -m first >$R/fo.commit 2>&1; then
+    if mnt $R/sfo $R/mfr --read-only --branch w --follow-interval 2 --local-dir $R/lfr; then
+      FP=$MP
+      if fwait 10 bash -c "[ \"\$(cat $R/mfr/a 2>/dev/null)\" = one ]"; then
+        exec 3<$R/mfr/big   # opened on the first commit, nothing read yet
+        cp $R/fo2.bin $R/mfw/big; echo two > $R/mfw/a; echo new > $R/mfw/b; sync
+        if timeout -s KILL 60 $B root commit $R/sfo -m second >$R/fo.commit 2>&1; then
+          if fwait 10 bash -c "[ \"\$(cat $R/mfr/b 2>/dev/null)\" = new ] && [ \"\$(cat $R/mfr/a)\" = two ]"; then
+            cmp -s $R/fo2.bin $R/mfr/big || fbad "a new open does not read the second commit"
+            # A block that no read of the descriptor touched before: the first commit.
+            if cmp -s <(dd bs=4096 skip=25 count=1 status=none <&3) <(dd if=$R/fo1.bin bs=4096 skip=25 count=1 status=none); then
+              echo "ok follow"
+            else fbad "the open descriptor reads other bytes than the commit it was opened on"; fi
+          else fbad "the new commit did not show in 10 s"; fi
+        else fbad "the second commit failed: $(head -c 200 $R/fo.commit)"; fi
+        exec 3<&-
+      else fbad "the first commit did not show in 10 s"; fi
+      umnt $R/mfr
+    fi
+  else fbad "the first commit failed: $(head -c 200 $R/fo.commit)"; fi
+  MP=$WP; umnt $R/mfw
+fi
+rm -rf $R/sfo $R/fo1.bin $R/fo2.bin
+
+echo "== FUSET-05: SIGTERM, SIGINT (Ctrl+C) and SIGHUP end the mount cleanly (final commit, no writer left)"
 # A background job ignores SIGINT; env --default-signal gives the mount the
 # default action, as a terminal does for Ctrl+C.
 PRE=(env --default-signal=INT)
@@ -225,7 +311,7 @@ for SIG in TERM INT HUP; do
     if kill -0 $MP 2>/dev/null; then bad "SIG$SIG-exits" "(still running after 15s)"; kill -9 $MP
     else ok "SIG$SIG-exits"; fi
     fusermount -uz $R/ms$SIG 2>/dev/null
-    step "SIG$SIG-no-mount-lock" 5 bash -c "[ ! -e $R/ss$SIG/mount.lock ]"
+    if [ "$(writers $R/ss$SIG)" = 0 ]; then ok "SIG$SIG-no-writer"; else bad "SIG$SIG-no-writer" "(the branch still has a writer)"; fi
     if mnt $R/ss$SIG $R/ms$SIG; then
       step "SIG$SIG-write-kept" 30 cmp $R/sig.bin $R/ms$SIG/sig.bin
       umnt $R/ms$SIG

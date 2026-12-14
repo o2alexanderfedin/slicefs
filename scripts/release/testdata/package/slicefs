@@ -1,0 +1,3 @@
+#!/bin/sh
+# A fake slicefs binary of the package self-tests.
+echo "slicefs 0.1.0"

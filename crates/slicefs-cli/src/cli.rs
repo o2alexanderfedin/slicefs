@@ -4,8 +4,8 @@
 //! - `mount`    — mount a SliceFS volume at a mountpoint
 //! - `unmount`  — unmount a SliceFS volume
 //! - `seed`     — ingest files from a source directory into a store
-//! - `gc`       — run offline garbage collection
-//! - `rehash`   — move every object of a store to another hash
+//! - `gc`       — run the ref expiry pass and the engine collector
+//! - `rehash`   — write a copy of a store with another hash or chunk profile
 //! - `stats`    — show store statistics (dedup ratio, block counts, etc.)
 //! - `scrub`    — check every stored object and list the files that a bad
 //!   object damages
@@ -17,7 +17,7 @@
 use std::path::PathBuf;
 
 use chunk_store::ChunkProfile;
-use metadata::registry::RefKind;
+use metadata::names::RefKind;
 use crate::content::SaltOpt;
 use clap::{Parser, Subcommand};
 
@@ -31,9 +31,50 @@ pub const SCRUB_EXIT_HELP: &str = "\
 Exit status:
   0    the store is clean
   1    damage found: a bad object, or a metadata node that cannot be read
-  2    scrub could not run: no store, a legacy store, a refused header,
-       segments that do not load, or no temp folder in <store>/gc-tmp
+  2    scrub could not run: no store, a refused header, a hold that is
+       lost, or no temp folder below <store>/local
   101  an internal error (a panic); Rust prints the cause";
+
+/// The strategies of `--wal-strategy` and of the key `mount.wal_strategy`.
+pub const WAL_STRATEGIES: [&str; 4] = ["per-op", "flush-on-fsync", "periodic", "no-wal"];
+
+/// Parse `--wal-strategy` (and the key `mount.wal_strategy`): one of
+/// [`WAL_STRATEGIES`].
+pub fn parse_wal_strategy(s: &str) -> Result<String, String> {
+    if WAL_STRATEGIES.contains(&s) {
+        Ok(s.to_string())
+    } else {
+        Err(format!("unknown strategy {s:?}; use per-op, flush-on-fsync, periodic or no-wal"))
+    }
+}
+
+/// Parse `--workers` (and the key `mount.workers`): a whole number, at least
+/// 1 and at most `slicefs::pool::WORKERS_LIMIT`.
+pub fn parse_workers(s: &str) -> Result<usize, String> {
+    let limit = slicefs::pool::WORKERS_LIMIT;
+    match s.parse::<usize>() {
+        Ok(0) => Err("0 workers; use at least 1".to_string()),
+        Ok(n) if n > limit => Err(format!("{n} workers is too many; use at most {limit}")),
+        Ok(n) => Ok(n),
+        Err(_) => Err(format!("invalid number {s:?}; use a whole number of at least 1")),
+    }
+}
+
+/// Parse a number of seconds (`--commit-interval`, `--gc-interval`,
+/// `--follow-interval`, `gc --grace`, `gc --name-grace` and their keys).
+pub fn parse_secs(s: &str) -> Result<u64, String> {
+    s.parse::<u64>().map_err(|_| format!("invalid number of seconds {s:?}; use a whole number"))
+}
+
+/// Parse `--dirty-idle` and `--dirty-expire` (and their keys): seconds, at
+/// least 1 and at most `u64::MAX / 1000` (the value becomes milliseconds).
+pub fn parse_secs_nonzero(s: &str) -> Result<u64, String> {
+    let max = u64::MAX / 1000;
+    match parse_secs(s)? {
+        n @ 1.. if n <= max => Ok(n),
+        n => Err(format!("{n} seconds is not in 1-{max}")),
+    }
+}
 
 /// SliceFS deduplicating filesystem
 #[derive(Parser, Debug)]
@@ -42,6 +83,67 @@ pub struct Cli {
     /// Output structured JSON instead of human-readable text.
     #[arg(long, global = true)]
     pub json: bool,
+
+    /// The branch of the store that a command works on: the mount writes it,
+    /// `seed`, `gc`, `root` and `pin` commit to it, `stats` and `scrub` read
+    /// it. Default: the host name (made a valid branch name). Another live
+    /// writer that holds the branch refuses a writer.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub branch: Option<String>,
+
+    /// The directory of this machine that holds the write log (the journal of
+    /// the branch). Default: `local` in the store directory. It must be a
+    /// directory on a local file system of this machine: the journal lock is a
+    /// flock, and a flock over NFS or SMB is not reliable. A store
+    /// `s3://BUCKET/PREFIX` has no directory of its own: it needs this option.
+    /// One directory can serve many stores: each store gets a folder of its
+    /// own in it.
+    #[arg(long, global = true, value_name = "DIR")]
+    pub local_dir: Option<std::path::PathBuf>,
+
+    /// A file with the id of this machine: 32 hex digits, as `/etc/machine-id`.
+    /// It is used only when this machine has no system machine id
+    /// (`/etc/machine-id`, or the platform UUID on macOS). With an id, a mount
+    /// that the machine restarted takes its branch back after one renew time.
+    /// The file must be outside the store and outside the journal folder, and
+    /// each machine needs its own value. The variable `SLICEFS_MACHINE_ID_FILE`
+    /// gives the same when this option is not there.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub machine_id_file: Option<std::path::PathBuf>,
+
+    /// The URL of an S3 server that is not Amazon (for a store
+    /// `s3://BUCKET/PREFIX`; the s3 feature of the build). It must have no
+    /// user name and no password. The login is the standard one of AWS (the
+    /// variables AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, a profile, and so
+    /// on); this program never takes a key as an option.
+    #[arg(long, global = true, value_name = "URL")]
+    pub s3_endpoint: Option<String>,
+
+    /// The region of the bucket of an S3 store. Default: AWS_REGION, or the
+    /// profile.
+    #[arg(long, global = true, value_name = "REGION")]
+    pub s3_region: Option<String>,
+
+    /// Put the bucket into the path of the URL, not into the name of the host
+    /// (most S3 servers that are not Amazon need this).
+    #[arg(long, global = true)]
+    pub s3_path_style: bool,
+
+    /// Plain HTTP also to another host than this one. Anybody on the way can
+    /// then read and change the data: use it only toward a test server.
+    #[arg(long, global = true)]
+    pub s3_allow_http: bool,
+
+    /// A file with more certificates to trust for an S3 server.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub s3_ca_file: Option<std::path::PathBuf>,
+
+    /// A TOML file with configuration keys (see docs/user/config.md). A flag
+    /// wins over the variable `SLICEFS_*` of its key, and the variable wins
+    /// over the file. The store format options (`--hash`, `--chunk-profile`,
+    /// `--boundary-salt`) are not keys.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub config: Option<std::path::PathBuf>,
 
     #[command(subcommand)]
     pub command: Cmd,
@@ -57,7 +159,9 @@ pub enum Cmd {
         /// Path to the SliceFS block store directory.
         #[arg(long)]
         store: PathBuf,
-        /// Do not update access times (recommended for dedup workloads).
+        /// Do not update access times (recommended for dedup workloads). On by
+        /// default, and this flag cannot set it off: use the key
+        /// `mount.noatime = false` or `SLICEFS_MOUNT_NOATIME=false`.
         #[arg(long, default_value_t = true)]
         noatime: bool,
         /// Accepted for compatibility; it has no effect now (there is no read cache).
@@ -80,7 +184,7 @@ pub enum Cmd {
         /// After a crash with no fsync, flush-on-fsync and periodic can lose up
         /// to the last 4 MiB of records, and a file can come back shorter: a
         /// correct first part of the data that was written.
-        #[arg(long, value_name = "STRATEGY", value_parser = ["per-op", "flush-on-fsync", "periodic", "no-wal"])]
+        #[arg(long, value_name = "STRATEGY", value_parser = parse_wal_strategy)]
         wal_strategy: Option<String>,
         /// FUSE-T backend (macOS): fskit, the default and only backend.
         /// Needs the FUSE-T extension enabled in System Settings.
@@ -95,28 +199,28 @@ pub enum Cmd {
         /// completed request; a power loss can lose the changes of about the
         /// last SECS seconds that no fsync synced. With no-wal, a crash of
         /// the daemon can also lose that much.
-        #[arg(long, value_name = "SECS", default_value_t = crate::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS)]
+        #[arg(long, value_name = "SECS", default_value_t = crate::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS, value_parser = parse_secs)]
         commit_interval: u64,
-        /// GC the stored objects while mounted: at most every SECS seconds,
-        /// only when something was committed since the last GC, and with a
-        /// gap of at least 10 times the last GC's duration
-        /// (0 = only when `slicefs gc` asks for one). With less than 5 % free
-        /// disk space, a GC starts at once, without this wait, while GCs free
-        /// at least 1 MiB. A failed GC backs off (1 s, 2 s, 4 s, ... up to SECS).
-        #[arg(long, value_name = "SECS", default_value_t = crate::online_gc::DEFAULT_GC_INTERVAL_SECS)]
+        /// Run the engine collector in a thread of the mount every SECS
+        /// seconds (0: off). A round does what `slicefs gc` does, and it is
+        /// skipped with a note when another collector runs. Only a mount that
+        /// writes runs it.
+        #[arg(long, value_name = "SECS", default_value_t = 0, value_parser = parse_secs)]
         gc_interval: u64,
         /// Compression of new file data in this mount: `zstd`, `zstd:LEVEL`
         /// (1-22) or `none`. Data already stored keeps its form, so this can
-        /// change at each mount.
+        /// change at each mount. The engine has no "no compression": `none`
+        /// gives the default zstd level.
         #[arg(long, value_name = "SPEC", default_value = DEFAULT_COMPRESSION, value_parser = crate::content::parse_compression)]
         compression: i32,
-        /// Hash of the IDs of new objects (`blake3-256` or `sha256`). Default: the hash
-        /// that the store records (blake3-256 for a new store). A new hash is
-        /// recorded; objects of the old hash stay readable.
+        /// Refuse the mount when the store has another hash (`blake3-256` or
+        /// `sha256`). Default: the hash that the store records. The hash of a
+        /// store is fixed when the store is made; `slicefs rehash` copies a
+        /// store to another hash.
         #[arg(long, value_name = "NAME", value_parser = crate::content::parse_hash)]
         hash: Option<String>,
         /// Refuse the mount when the store has another chunk profile
-        /// (MIN/AVG/MAX in KiB, MAX at most 1024, for example 16/64/256).
+        /// (MIN/AVG/MAX in KiB, MAX at most 16384, for example 16/64/256).
         /// Default: the profile that the store records. A mount does not
         /// make a store, so it never sets the profile: `slicefs seed` does.
         #[arg(long, value_name = "MIN/AVG/MAX", value_parser = crate::content::parse_chunk_profile)]
@@ -141,12 +245,12 @@ pub enum Cmd {
         dirty_limit: Option<usize>,
         /// Store the dirty data of a file after SECS seconds with no write
         /// to it (default 5, at least 1).
-        #[arg(long, value_name = "SECS", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=u64::MAX / 1000))]
+        #[arg(long, value_name = "SECS", default_value_t = 5, value_parser = parse_secs_nonzero)]
         dirty_idle: u64,
         /// Store dirty data that is SECS seconds old (default 30, at least
         /// 1). A file that is written with no pause of 300 ms or more is
         /// kept under its limit by its own writer instead.
-        #[arg(long, value_name = "SECS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=u64::MAX / 1000))]
+        #[arg(long, value_name = "SECS", default_value_t = 30, value_parser = parse_secs_nonzero)]
         dirty_expire: u64,
         /// Byte cap of the metadata node cache (the decoded nodes of the
         /// metadata trees). This is memory that the daemon may use, beside
@@ -159,13 +263,13 @@ pub enum Cmd {
         /// 1 and at most 8; default on macOS: 1. With 1, each request runs
         /// on the FUSE reader thread. At least 1; an explicit value above 8
         /// is allowed.
-        #[arg(long, value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+        #[arg(long, value_name = "N", value_parser = parse_workers)]
         workers: Option<usize>,
         /// The ref to mount: a branch mounts writable, a tag or a pin
-        /// read-only. A temporary branch is refused: keep it as a branch
-        /// first (root set ... kind branch). A full ID, a name, or an ID
-        /// prefix of at least 6 hex digits. Default: the default branch of
-        /// the store.
+        /// read-only (a write gives "Read-only file system"). A tag mount
+        /// holds its commit, so the collector keeps it while the mount runs,
+        /// also when the tag is deleted. A temporary branch is not mounted
+        /// this way: keep it first with `slicefs root keep`.
         #[arg(long, value_name = "REF")]
         root: Option<String>,
         /// Mount the commit HASH (66 hex digits) through a new temporary
@@ -177,13 +281,53 @@ pub enum Cmd {
         /// its final commit.
         #[arg(long, requires = "commit")]
         temp: bool,
+        /// Take the branch at once, with no wait, from the writer that has
+        /// its lease. Use it when you know that writer is dead (a mount that
+        /// was killed, on a host that is lost). That writer loses the data
+        /// that no commit has; its next commit fails. Without this option, a
+        /// mount of a branch that another writer holds waits for that writer
+        /// to renew its lease, and prints how long it waits.
+        #[arg(long)]
+        force_takeover: bool,
+        /// Mount the branch (--branch NAME, else the branch of this host)
+        /// read-only, through a reader that holds its newest commit. The
+        /// mount takes no writer lease and writes no data (only the hold
+        /// records of its reader), so the writer of the branch (for example
+        /// on another machine) runs on. The mount
+        /// shows new commits of the branch (see --follow-interval); a file
+        /// that is open keeps its commit.
+        #[arg(long, conflicts_with_all = ["root", "commit", "temp", "force_takeover"])]
+        read_only: bool,
+        /// With --read-only: look at the head of the branch every SECS seconds
+        /// and show a new commit when there is one (default 10; 0 = show only
+        /// the commit that the mount opened). One look reads one small record.
+        /// A file that is open keeps reading the commit that it was opened
+        /// on; the newest commit shows for new opens and new lookups, within
+        /// SECS seconds and the attribute cache time of one second.
+        #[arg(long, value_name = "SECS", requires = "read_only", value_parser = parse_secs)]
+        follow_interval: Option<u64>,
+        /// With --root TAG (or a pin): show one read-only file, NAME.tar,
+        /// whose bytes are the stored tar view of the commit (the tag name,
+        /// else the ID of the ref, with .tar). The bytes are the same as
+        /// `slicefs root tar`. Reads come from the chunks of the view, and
+        /// the kernel keeps what it read. A commit with no stored view is
+        /// refused: make one with `slicefs seed --tar-view` or
+        /// `slicefs import --tar-view`. A branch is refused.
+        #[arg(long, requires = "root", conflicts_with_all = ["commit", "temp", "read_only", "follow_interval", "force_takeover"])]
+        tar: bool,
+        /// Debug builds only, for the POOL-03 live check: the K-th new entry
+        /// of this mount (creates, mknods, symlinks and mkdirs count together)
+        /// panics at its half-done point. Not shown in the help.
+        #[cfg(debug_assertions)]
+        #[arg(long, hide = true, value_name = "K", value_parser = clap::value_parser!(u64).range(1..))]
+        test_panic_create: Option<u64>,
     },
 
     /// Unmount a SliceFS filesystem mounted at the given path.
     Unmount {
         /// Mountpoint to unmount.
         mountpoint: PathBuf,
-        /// Path to the SliceFS store (optional; enables mount.lock cleanup).
+        /// Path to the SliceFS store (optional). With it, the command waits until no mount uses the store.
         #[arg(long)]
         store: Option<PathBuf>,
     },
@@ -194,13 +338,15 @@ pub enum Cmd {
         store: PathBuf,
         /// Source directory to ingest.
         source_dir: PathBuf,
-        /// Hash of the IDs of new objects (`blake3-256` or `sha256`). Default: the hash
-        /// that the store records (blake3-256 for a new store). A new hash is
-        /// recorded; objects of the old hash stay readable.
+        /// Hash of the IDs of the objects of a new store (`blake3-256` or
+        /// `sha256`). Default: the hash that the store records (blake3-256
+        /// for a new store). The hash of a store is fixed when the store is
+        /// made; a store with another hash is refused. `slicefs rehash`
+        /// copies a store to another hash.
         #[arg(long, value_name = "NAME", value_parser = crate::content::parse_hash)]
         hash: Option<String>,
         /// The FastCDC chunk sizes of a new store: MIN/AVG/MAX in KiB,
-        /// powers of two, MAX at most 1024 (for example 16/64/256). Default
+        /// powers of two, MAX at most 16384 (16 MiB; for example 16/64/256). Default
         /// 4/8/32. The profile is fixed when the store is made, so a store
         /// with another profile is refused.
         #[arg(long, value_name = "MIN/AVG/MAX", value_parser = crate::content::parse_chunk_profile)]
@@ -212,50 +358,140 @@ pub enum Cmd {
         /// an existing store refuses another salt.
         #[arg(long, value_name = "random|HEX", value_parser = crate::content::parse_boundary_salt)]
         boundary_salt: Option<SaltOpt>,
+        /// Test hook: a line to add to the header of a new store, for example
+        /// `incompat test-new-feature r-test`. Repeat it for more lines. The
+        /// scripts use it to make a store with an unknown feature flag.
+        #[arg(long = "format-line", value_name = "LINE", hide = true)]
+        format_line: Vec<String>,
+        /// The name of the tag that the seed makes. A seed into a store with
+        /// data always makes a new tag (a new root, with no parent); with this
+        /// option a seed into a new store makes a tag too, not the branch of
+        /// this host. With no name the tag is named by the text of its ID. A
+        /// name that a tag of the same tree has already is a success: the
+        /// seed prints the ID of that tag. Any other taken name is refused,
+        /// and no tag is made.
+        #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
+        name: Option<String>,
+        /// A ref (a tag, or a branch whose head a seed made) whose snapshot
+        /// object the seed reads to find objects of the store again (dedup).
+        /// Repeat it for more refs, newest first. Default: none. A ref with no
+        /// snapshot object is refused before anything is written. The seed
+        /// prints the counts of the lookups in these snapshots on stderr.
+        #[arg(long = "dedup-from", value_name = "REF", allow_hyphen_values = true)]
+        dedup_from: Vec<String>,
+        /// The files whose content the seed chunks and stores at the same
+        /// time (at least 1). Default: the CPU count, at most 8. The root ID
+        /// does not depend on it.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
+        jobs: Option<u16>,
+        /// Also store the canonical tar of the seeded tree (a tar view) and
+        /// link it from the commit. The view holds the tar headers and the
+        /// IDs of the file chunks, so no file data is stored twice.
+        /// `slicefs root tar` then writes these bytes with no tar work.
+        #[arg(long)]
+        tar_view: bool,
     },
 
-    /// Run offline garbage collection on a SliceFS block store.
+    /// Import a tar archive into a SliceFS block store as a new root.
     ///
-    /// On a mounted store, this asks the GC thread of the mount to run the
-    /// GC and waits for the result.
+    /// The archive (a ustar, GNU or pax tar) is read in one pass, so `-`
+    /// (stdin) works. Its tree is stored as a new tag with no parent, as a
+    /// seed into a store with data makes. A later member at the same path
+    /// wins. An absolute path, a `..` part, or a hard link to a path that is
+    /// not in the tree yet makes the import fail, and no tag is made. The
+    /// command prints the ID of the tag (and its name).
+    Import {
+        /// Path to the SliceFS block store directory (a store is made when
+        /// none is there; in a store with data, the import makes a new tag).
+        store: PathBuf,
+        /// The tar archive to read, or `-` for stdin.
+        input: PathBuf,
+        /// The name of the tag that the import makes. With no name the tag
+        /// is named by the text of its ID. A name that a tag of the same tree
+        /// has already is a success: the import prints the ID of that tag.
+        /// Any other taken name is refused, and no tag is made.
+        #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
+        name: Option<String>,
+        /// Also keep the bytes of the archive as a tar view of the commit:
+        /// `slicefs root tar` then writes the input bytes again, the bytes
+        /// after the end blocks too. The view holds the tar headers and the
+        /// IDs of the file chunks, so no file data is stored twice.
+        #[arg(long)]
+        tar_view: bool,
+        /// A ref (a tag, or a branch whose head a seed made) whose snapshot
+        /// object the import reads to find objects of the store again
+        /// (dedup). Repeat it for more refs, newest first. Default: none. A ref
+        /// with no snapshot object is refused before anything is written. The
+        /// import prints the counts of the lookups in these snapshots on
+        /// stderr.
+        #[arg(long = "dedup-from", value_name = "REF", allow_hyphen_values = true)]
+        dedup_from: Vec<String>,
+    },
+
+    /// Run the ref expiry pass and the engine collector on a SliceFS block store.
+    ///
+    /// Free the space of deleted data with the engine collector.
+    ///
+    /// First the expiry pass: each pin and each temporary branch whose end
+    /// time has passed is deleted by name. Then collector rounds: the packs
+    /// that no ref and no lease reaches are deleted, the live part of a pack
+    /// that is one fifth dead is copied, and small packs are put together. The
+    /// command takes no lock: it is safe beside mounts of this and of other
+    /// machines. Two readers of this machine stop it: a mount of a store
+    /// that this release can only read, and a running `slicefs rehash` of
+    /// the store. Another collector that runs makes a round
+    /// skipped, with a note; that is no error. Exit status 1 when a pack does
+    /// not read or a live object has no pack.
     Gc {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
-        /// Full GC: compact every pack with a dead record and punch no
-        /// holes, so every dead object goes. Slower than the normal GC,
-        /// which punches mostly live packs and can leave dead records that
-        /// no whole 4 KiB block holds. RAM: both modes have an exact mark
-        /// in sorted temp files in the store, so RAM does not grow with the
-        /// file or ref count. Disk: no temp file while the keys fit in
-        /// a 4 MiB buffer; else about 33 bytes per key per root (about 3
-        /// keys per file), up to twice that at the last merge, and the
-        /// exact mark (about 33 bytes per object, up to twice that). With
-        /// less free space than that (plus a reserve of 1 %, at least 64
-        /// MiB), the GC marks in RAM instead: no temp file, about 4.7 bits
-        /// per object (at most a quarter of the RAM, 64 MiB to 4 GiB; a
-        /// larger store runs in up to 64 passes). It frees space mostly by
-        /// punching holes.
-        #[arg(long)]
+        /// Seconds between the choice of a pack and its delete. A reader with
+        /// no hold can go on that long after its ref was deleted.
+        #[arg(long, value_name = "SECS", default_value_t = 0, value_parser = parse_secs)]
+        grace: u64,
+        /// Seconds that the name of a deleted tag or branch stays taken, on
+        /// the clock of this process (default 24 h).
+        #[arg(long, value_name = "SECS", default_value_t = 24 * 60 * 60, value_parser = parse_secs)]
+        name_grace: u64,
+        /// Go on with rounds for so many seconds after a round has found
+        /// nothing to do.
+        #[arg(long = "for", value_name = "SECS", default_value_t = 0)]
+        stay: u64,
+        /// Accepted, with no effect: the engine collector has one mode.
+        #[arg(long, hide = true)]
         full: bool,
     },
 
-    /// Convert an offline store to another hash: rewrite every live
-    /// object, switch the head and every ref in one step, record the
-    /// hash, and free the old objects with a full GC. The store must not be
-    /// mounted.
+    /// Write a copy of a store with another hash or another chunk profile.
+    ///
+    /// Every live object of SRC (the head and every ref) is written into the
+    /// new store DST under the new hash, cut with the new chunk profile. SRC
+    /// is not changed. A store has one hash and one profile, so a store is
+    /// never converted in place. DST is a new path, or the unfinished copy of
+    /// this SRC; until the copy is done no command opens DST, and the same
+    /// command run again finishes it. --to and --chunk-profile default to the
+    /// values of SRC, and at least one of them must differ. SRC must not be
+    /// mounted to write.
     Rehash {
-        /// The target hash, for example sha256 or blake3-256.
+        /// The target hash, for example sha256 or blake3-256 (default: the
+        /// hash of SRC).
         #[arg(long, value_name = "NAME", value_parser = crate::content::parse_hash)]
-        to: String,
-        /// Walk and verify the store and report what a real run would
-        /// rewrite; write nothing.
+        to: Option<String>,
+        /// The target chunk profile, MIN/AVG/MAX in whole KiB, for example
+        /// 16/64/256 (default: the profile of SRC).
+        #[arg(long, value_name = "MIN/AVG/MAX", value_parser = crate::content::parse_chunk_profile)]
+        chunk_profile: Option<chunk_store::ChunkProfile>,
+        /// Walk and verify SRC and report what a real run would copy; write
+        /// nothing.
         #[arg(long)]
         dry_run: bool,
-        /// Path to the SliceFS block store directory.
-        store: PathBuf,
+        /// Path to the SliceFS block store directory that is copied.
+        src: PathBuf,
+        /// Path of the new store (required unless --dry-run).
+        dst: Option<PathBuf>,
     },
 
-    /// Show store statistics: dedup ratio, block counts, refcount distribution.
+    /// Show store statistics: dedup ratio, block counts, content sharing.
     ///
     /// Works on both mounted and unmounted stores (read-only scan).
     Stats {
@@ -277,8 +513,9 @@ pub enum Cmd {
 
     /// Branches, tags and pins of a store.
     ///
-    /// `root list` reads a store that a mount holds: it asks the mount. On a
-    /// mounted store, the mount runs the commands that change refs.
+    /// The commands read and change the refs in the store, also while the
+    /// store is mounted. Only `root commit` goes through the mount: on a
+    /// mounted store, the mount runs it.
     Root {
         #[command(subcommand)]
         cmd: RootCmd,
@@ -286,8 +523,8 @@ pub enum Cmd {
 
     /// Pins keep a commit alive through GC.
     ///
-    /// `pin list` reads a store that a mount holds: it asks the mount. On a
-    /// mounted store, the mount runs `pin add` and `pin rm`.
+    /// The commands read and change the pins in the store, also while the
+    /// store is mounted.
     Pin {
         #[command(subcommand)]
         cmd: PinCmd,
@@ -320,8 +557,10 @@ impl KindArg {
 pub enum RootCmd {
     /// Make a branch at an empty commit and print its ID.
     ///
-    /// The new branch holds an empty root directory and has no parent. On a
-    /// mounted store, the mount runs the command.
+    /// The new branch is an engine branch named NAME (or by its ID). It holds
+    /// an empty root directory and has no parent. A name that is taken, also
+    /// a deleted one that the collector has not freed, is refused, and so are
+    /// the prefixes pin/, tmp/ and sys/. The command runs beside a mount.
     Create {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -332,11 +571,11 @@ pub enum RootCmd {
     },
 
     /// List the refs of a store: ID prefix, kind, name, target commit,
-    /// parent, creation time, expiry, default and mounted.
+    /// parent, creation time, expiry and mounted.
     ///
-    /// Takes no lock. When a mount runs, it asks the mount for its refs;
-    /// else it reads the store. With `--json` it prints one object with
-    /// `schema`, full IDs and full commit hashes.
+    /// Takes no lock and asks no mount: it reads the engine names, so a ref
+    /// that was made a moment ago is there. With `--json` it prints one object
+    /// with `schema`, full IDs and full commit hashes.
     List {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -345,15 +584,8 @@ pub enum RootCmd {
         kind: Option<KindArg>,
     },
 
-    /// Set one property of a ref (the target and every commit stay the same).
-    ///
-    /// Rename a ref with `set <store> <ref> name <new>`. `default` takes no
-    /// value: `set <store> <ref> default` makes a branch the default branch
-    /// and takes the property from the old default. `expires` is written by
-    /// `pin add --ttl`; remove it with `unset`. `kind branch` keeps a
-    /// temporary branch: it becomes a branch and loses its end time (no other
-    /// kind change is allowed). Any other key takes a value of free text. On
-    /// a mounted store, the mount runs the command.
+    /// Not supported on this store: the properties of a ref are written once,
+    /// when the ref is made. The command is refused.
     Set {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -361,8 +593,8 @@ pub enum RootCmd {
         /// digits.
         #[arg(value_name = "REF", allow_hyphen_values = true)]
         target: String,
-        /// The property: `name`, `default`, `kind` (only `kind branch`, to keep
-        /// a temporary branch), or a free key (at most 64 bytes).
+        /// The property: `name`, `default`, `kind`, or a free key (at most
+        /// 64 bytes).
         key: String,
         /// The value (none for `default`; `branch` for `kind`; at most 1024
         /// bytes).
@@ -370,13 +602,8 @@ pub enum RootCmd {
         value: Option<String>,
     },
 
-    /// Remove one property of a ref (the target and every commit stay the
-    /// same).
-    ///
-    /// `unset <store> <ref> default` leaves the store with no default
-    /// branch. `unset ... expires` makes a ref that does not expire. A ref
-    /// that lacks the property is an error. `kind` is not a property and is
-    /// refused. On a mounted store, the mount runs the command.
+    /// Not supported on this store: the properties of a ref are written once,
+    /// when the ref is made. The command is refused.
     Unset {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -390,12 +617,12 @@ pub enum RootCmd {
 
     /// Make a new ref at the commit of another ref, in O(1).
     ///
-    /// The new ref has the commit of SOURCE as target and as parent. No
-    /// object is copied. The source can be of any kind. No property of the
-    /// source is copied (so never `default` or `expires`), only `--name`. If a
-    /// crash left a write log for the source, the clone takes the last
-    /// committed state. On a mounted store, the mount runs the command. A
-    /// clone of the mounted ref takes its last commit.
+    /// The new ref has the last commit of SOURCE as its first commit, and
+    /// SOURCE as its parent ref. No object is copied (the engine keeps the
+    /// packs of that commit for the new name). The source can be of any
+    /// kind. No property of the source is copied, only `--name`. A clone of
+    /// a mounted branch takes its last commit, and the command runs beside the
+    /// mount.
     Clone {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -412,15 +639,34 @@ pub enum RootCmd {
         kind: CloneKind,
     },
 
+    /// Keep a temporary branch as a branch.
+    ///
+    /// Makes a new branch, with a new ID, at the last commit of the temporary
+    /// branch, with no end time, then deletes the temporary branch. The new
+    /// branch is named NAME; with no name, it is named by the text of its
+    /// ID. Prints the ID of the new branch. A
+    /// temporary branch that a mount holds is refused: unmount it first. A
+    /// mount that was killed leaves its lease record, and the command refuses
+    /// that branch too until the engine can prove that the writer is dead.
+    Keep {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The temporary branch: a full ID, or an ID prefix of at least 6 hex
+        /// digits.
+        #[arg(value_name = "REF", allow_hyphen_values = true)]
+        target: String,
+        /// A name for the new branch (the name rules of root create).
+        #[arg(long, allow_hyphen_values = true)]
+        name: Option<String>,
+    },
+
     /// Delete a ref and print its last commit.
     ///
-    /// A ref that a mount holds is refused, also with `--force`. The default
-    /// branch and the last branch need `--force`. The command frees no
-    /// object: the next GC does, or `--gc` runs a GC now (offline, it needs
-    /// an empty write log). A delete of the owner branch of the head also
-    /// needs an empty write log: mount the store once, so the log is
-    /// replayed, then try again. On a mounted store, the mount runs the
-    /// command; with --gc it then asks the mount for a GC.
+    /// A branch that a mount holds is refused, also with `--force`. The last
+    /// branch needs `--force`. The engine leaves a tombstone: the name is
+    /// taken until a collector run frees it. The command frees no object: a
+    /// later collector round (`slicefs gc`, or the collector of a mount) frees
+    /// the objects that no ref reaches. The command runs beside a mount.
     Delete {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -428,25 +674,21 @@ pub enum RootCmd {
         /// 6 hex digits.
         #[arg(value_name = "REF", allow_hyphen_values = true)]
         target: String,
-        /// Delete the default branch or the last branch.
+        /// Delete the last branch.
         #[arg(long)]
         force: bool,
-        /// Run a GC after the delete: on a store that no mount holds, an
-        /// offline GC; on a mounted store, the GC of the mount.
-        #[arg(long)]
-        gc: bool,
     },
 
     /// Print the history of a ref: its first-parent chain, newest first.
     ///
     /// One line for each commit: the short hash, the time (UTC), the first 8
     /// hex digits of the node and the message. The chain ends at the first
-    /// parent that is gone, in whole or in part (a GC frees such a parent
-    /// one object at a time); the last line is then `(pruned)` and the short
-    /// hash of that parent. A parent whose objects are all in the store and
-    /// do not read is an error, and so is a parent that is gone while a ref
-    /// or the head names it (every GC keeps those whole). With `--json`, the
-    /// command prints full 66 digit hashes. It takes no lock, so it also runs
+    /// parent that the collector removed (parents are weak links); the last
+    /// line is then `older commits were removed by the collector`, and the
+    /// command succeeds. A parent whose objects are in the store and do not
+    /// read is an error, and so is a commit that the ref names and that is
+    /// gone. With `--json`, the command prints full 66 digit hashes (and `gone`
+    /// names the first commit that is gone). It takes no lock, so it also runs
     /// while the store is mounted.
     Log {
         /// Path to the SliceFS block store directory.
@@ -460,9 +702,9 @@ pub enum RootCmd {
     /// Commit the current state of a branch or a temporary branch now, and
     /// print the commit hash.
     ///
-    /// Without REF: the default branch (on a mounted store: the mounted ref).
-    /// If a crash left a write log, the command first replays it onto the
-    /// ref that owns it and commits it. With no change and no --snapshot, it
+    /// Without REF: the branch of this host (`--branch` names another). If a
+    /// crash left a write log for that branch, the command first replays it
+    /// onto the branch and commits it. With no change and no --snapshot, it
     /// prints the hash that the ref has and writes nothing, except the
     /// removals of the expiry pass when a ref has ended. With --snapshot, it
     /// also makes a tag at the printed commit and prints the ID of the tag on
@@ -473,7 +715,7 @@ pub enum RootCmd {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
         /// The ref: a full ID, a name, or an ID prefix of at least 6 hex
-        /// digits (default: the default branch).
+        /// digits (default: the branch of this host).
         #[arg(value_name = "REF", allow_hyphen_values = true)]
         target: Option<String>,
         /// The commit message (at most 65536 bytes; an empty message is no
@@ -488,6 +730,31 @@ pub enum RootCmd {
         #[arg(long, value_name = "N", requires = "snapshot", allow_hyphen_values = true)]
         name: Option<String>,
     },
+    /// Write the canonical tar of the commit of a ref.
+    ///
+    /// When the commit has a tar view (`seed --tar-view` or
+    /// `import --tar-view`), the command writes the stored bytes of the view.
+    /// Else it makes the canonical tar of the tree of the commit (POSIX
+    /// ustar, entries in byte order of names). The view of `seed` has the
+    /// bytes of the canonical tar of its tree. The view of `import` has the
+    /// bytes of the input archive, which can differ from the canonical tar.
+    /// The command holds the
+    /// commit while it reads, so a collector keeps it, also when the ref is
+    /// deleted. For a branch it writes the last commit, not the changes of a
+    /// mount that are not committed yet. It takes no lock, so it also runs
+    /// while the store is mounted.
+    Tar {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The ref: a full ID, a name, or an ID prefix of at least 6 hex
+        /// digits.
+        #[arg(value_name = "REF", allow_hyphen_values = true)]
+        target: String,
+        /// The output file (default, or `-`: stdout). On an error the command
+        /// removes the file.
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
 }
 
 /// The `slicefs pin` subcommands.
@@ -497,8 +764,8 @@ pub enum PinCmd {
     ///
     /// Give a full commit hash (66 hex digits) or `--ref`, the ref whose
     /// commit is pinned. A hash is checked: the commit and all that it holds
-    /// must be in the store. `--ttl` sets the end time of the pin. On a
-    /// mounted store, the mount runs the command.
+    /// must be in the store. `--ttl` sets the end time of the pin. The
+    /// command runs beside a mount.
     Add {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -523,8 +790,8 @@ pub enum PinCmd {
 
     /// List the pins of a store (the same columns as `root list`).
     ///
-    /// Takes no lock. When a mount runs, it asks the mount for its refs;
-    /// else it reads the store. With `--json` it prints one object with
+    /// Takes no lock. It reads the store, also while the store is mounted.
+    /// With `--json` it prints one object with
     /// `schema`, full IDs and full commit hashes.
     List {
         /// Path to the SliceFS block store directory.
@@ -535,7 +802,7 @@ pub enum PinCmd {
     ///
     /// Only a pin is taken: a branch, a tag and a temp ref are refused (use
     /// `root delete` for those). The command frees no object: the next GC
-    /// does. On a mounted store, the mount runs the command.
+    /// does. The command runs beside a mount.
     Rm {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -581,6 +848,33 @@ impl Cmd {
             _ => None,
         }
     }
+
+    /// The stores that the command names (a store is a directory or
+    /// `s3://BUCKET/PREFIX`). `main` checks each one before the command runs
+    /// ([`crate::store_spec::check_stores`]).
+    pub fn stores(&self) -> Vec<&std::path::Path> {
+        fn root(c: &RootCmd) -> &std::path::Path {
+            match c {
+            RootCmd::Create { store, .. }
+            | RootCmd::List { store, .. }
+            | RootCmd::Set { store, .. }
+            | RootCmd::Unset { store, .. }
+            | RootCmd::Clone { store, .. }
+            | RootCmd::Keep { store, .. }
+            | RootCmd::Delete { store, .. }
+            | RootCmd::Log { store, .. }
+            | RootCmd::Commit { store, .. }
+            | RootCmd::Tar { store, .. } => store.as_path(),
+            }
+        }
+        match self {
+            Cmd::Mount { store, .. } | Cmd::Seed { store, .. } | Cmd::Import { store, .. } | Cmd::Gc { store, .. } | Cmd::Stats { store } | Cmd::Scrub { store } => vec![store.as_path()],
+            Cmd::Unmount { store, .. } => store.iter().map(PathBuf::as_path).collect(),
+            Cmd::Rehash { src, dst, .. } => std::iter::once(src.as_path()).chain(dst.iter().map(PathBuf::as_path)).collect(),
+            Cmd::Root { cmd } => vec![root(cmd)],
+            Cmd::Pin { cmd: PinCmd::Add { store, .. } | PinCmd::List { store } | PinCmd::Rm { store, .. } } => vec![store.as_path()],
+        }
+    }
 }
 
 #[cfg(test)]
@@ -594,7 +888,8 @@ mod tests {
         }
         for bad in ["perop", "FLUSH-ON-FSYNC", ""] {
             let err = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--wal-strategy", bad]).map(|_| ()).expect_err(bad);
-            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{bad}");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
+            assert!(err.to_string().contains("use per-op, flush-on-fsync, periodic or no-wal"), "{err}");
         }
     }
 
@@ -648,6 +943,34 @@ mod tests {
         assert_eq!(kind(&["--commit", &h, "--temp", "--root", "dev"]), clap::error::ErrorKind::ArgumentConflict);
     }
 
+    /// OBJ-07 (plan 49-19): `--tar` needs `--root`, and does not go with the
+    /// options of a branch mount (`--commit --temp`, `--read-only`,
+    /// `--follow-interval`, `--force-takeover`).
+    #[test]
+    fn test_mount_tar_parse() {
+        let cli = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--root", "rel", "--tar"]).unwrap();
+        match cli.command {
+            Cmd::Mount { root, tar, .. } => {
+                assert_eq!(root.as_deref(), Some("rel"));
+                assert!(tar);
+            }
+            _ => panic!("expected Mount"),
+        }
+        let cli = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--root", "rel"]).unwrap();
+        assert!(matches!(cli.command, Cmd::Mount { tar: false, .. }));
+        let h = "ab".repeat(33);
+        let kind = |args: &[&str]| {
+            let mut all = vec!["slicefs", "mount", "/mnt", "--store", "/data", "--tar"];
+            all.extend_from_slice(args);
+            Cli::try_parse_from(all).map(|_| ()).expect_err("must be refused").kind()
+        };
+        assert_eq!(kind(&[]), clap::error::ErrorKind::MissingRequiredArgument);
+        assert_eq!(kind(&["--commit", &h, "--temp"]), clap::error::ErrorKind::ArgumentConflict);
+        assert_eq!(kind(&["--root", "rel", "--read-only"]), clap::error::ErrorKind::ArgumentConflict);
+        assert_eq!(kind(&["--root", "rel", "--force-takeover"]), clap::error::ErrorKind::ArgumentConflict);
+        assert_eq!(kind(&["--root", "rel", "--read-only", "--follow-interval", "5"]), clap::error::ErrorKind::ArgumentConflict);
+    }
+
     #[test]
     fn test_unmount() {
         let cli = Cli::try_parse_from(["slicefs", "unmount", "/mnt"]).unwrap();
@@ -677,7 +1000,12 @@ mod tests {
     fn test_seed() {
         let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src"]).unwrap();
         match cli.command {
-            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt } => {
+            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from, jobs, tar_view } => {
+                assert!(jobs.is_none(), "no --jobs: the default count");
+                assert!(!tar_view, "no --tar-view: no view");
+                assert!(format_line.is_empty(), "no --format-line: the header has no extra line");
+                assert!(name.is_none(), "no --name: a new store gets the branch of this host");
+                assert!(dedup_from.is_empty(), "no --dedup-from: no dedup bases");
                 assert_eq!(store, PathBuf::from("/data"));
                 assert_eq!(source_dir, PathBuf::from("/src"));
                 assert!(hash.is_none(), "no --hash: keep the store's recorded hash");
@@ -686,6 +1014,67 @@ mod tests {
             }
             _ => panic!("expected Seed"),
         }
+    }
+
+    /// `seed --name` takes a name (also one that starts with a hyphen), and
+    /// `--dedup-from` is repeatable and keeps its order.
+    #[test]
+    fn test_seed_name_and_dedup_from() {
+        let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--name", "-rel", "--dedup-from", "t2", "--dedup-from", "t1"]).unwrap();
+        match cli.command {
+            Cmd::Seed { name, dedup_from, .. } => {
+                assert_eq!(name.as_deref(), Some("-rel"));
+                assert_eq!(dedup_from, ["t2", "t1"]);
+            }
+            _ => panic!("expected Seed"),
+        }
+    }
+
+    /// `seed --tar-view` is a switch (D-1 of Phase 49).
+    #[test]
+    fn test_seed_tar_view() {
+        match Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--tar-view"]).unwrap().command {
+            Cmd::Seed { tar_view, .. } => assert!(tar_view),
+            _ => panic!("expected Seed"),
+        }
+    }
+
+    /// `import STORE TARFILE|-` with its flags; the input `-` is stdin.
+    #[test]
+    fn test_import_parse() {
+        let cli = Cli::try_parse_from(["slicefs", "import", "/data", "-", "--tar-view", "--name", "rel", "--dedup-from", "a", "--dedup-from", "b"]).unwrap();
+        assert_eq!(cli.command.stores(), vec![std::path::Path::new("/data")], "the store is checked, not the input");
+        match cli.command {
+            Cmd::Import { store, input, name, tar_view, dedup_from } => {
+                assert_eq!((store, input), (PathBuf::from("/data"), PathBuf::from("-")));
+                assert_eq!(name.as_deref(), Some("rel"));
+                assert!(tar_view);
+                assert_eq!(dedup_from, ["a", "b"]);
+            }
+            _ => panic!("expected Import"),
+        }
+        match Cli::try_parse_from(["slicefs", "import", "/data", "/in.tar"]).unwrap().command {
+            Cmd::Import { name, tar_view, dedup_from, .. } => assert_eq!((name, tar_view, dedup_from.len()), (None, false, 0)),
+            _ => panic!("expected Import"),
+        }
+        assert!(Cli::try_parse_from(["slicefs", "import", "/data"]).is_err(), "the input is required");
+    }
+
+    /// `seed --jobs` takes a count of at least 1; 0 is refused at parse.
+    #[test]
+    fn test_seed_jobs() {
+        let jobs = |args: &[&str]| match Cli::try_parse_from([&["slicefs", "seed", "/data", "/src"][..], args].concat()).unwrap().command {
+            Cmd::Seed { jobs, .. } => jobs,
+            _ => panic!("expected Seed"),
+        };
+        assert_eq!(jobs(&["--jobs", "8"]), Some(8));
+        assert_eq!(jobs(&["--jobs", "1"]), Some(1));
+        assert_eq!(jobs(&[]), None);
+        for bad in ["0", "x"] {
+            let err = Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--jobs", bad]).map(|_| ()).expect_err(bad);
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
+        }
+        assert!(Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--jobs", "-1"]).is_err(), "a negative count is refused");
     }
 
     /// `--hash` takes a known hash name; an unknown one is refused with the
@@ -947,6 +1336,24 @@ mod tests {
         }
     }
 
+    /// `root tar STORE REF [-o FILE]`: no `-o` is stdout.
+    #[test]
+    fn test_root_tar_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "tar", "S", "v1"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Tar { store, target, out } } => assert_eq!((store, target, out), (PathBuf::from("S"), "v1".to_owned(), None)),
+            _ => panic!("expected Root Tar"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "tar", "S", "-v", "-o", "x.tar"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Tar { target, out, .. } } => assert_eq!((target, out), ("-v".to_owned(), Some(PathBuf::from("x.tar")))),
+            _ => panic!("expected Root Tar"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "tar", "S", "v1", "--output", "-"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Tar { out, .. } } => assert_eq!(out, Some(PathBuf::from("-"))),
+            _ => panic!("expected Root Tar"),
+        }
+        Cli::try_parse_from(["slicefs", "root", "tar", "S"]).expect_err("the ref is needed");
+    }
+
     #[test]
     fn test_root_list_parse() {
         match Cli::try_parse_from(["slicefs", "root", "list", "S"]).unwrap().command {
@@ -1026,16 +1433,17 @@ mod tests {
     #[test]
     fn test_root_delete_parse() {
         match Cli::try_parse_from(["slicefs", "root", "delete", "S", "R"]).unwrap().command {
-            Cmd::Root { cmd: RootCmd::Delete { store, target, force, gc } } => {
-                assert_eq!((store, target.as_str(), force, gc), (PathBuf::from("S"), "R", false, false));
+            Cmd::Root { cmd: RootCmd::Delete { store, target, force } } => {
+                assert_eq!((store, target.as_str(), force), (PathBuf::from("S"), "R", false));
             }
             _ => panic!("expected Root Delete"),
         }
-        match Cli::try_parse_from(["slicefs", "root", "delete", "S", "-x", "--force", "--gc"]).unwrap().command {
-            Cmd::Root { cmd: RootCmd::Delete { target, force, gc, .. } } => assert_eq!((target.as_str(), force, gc), ("-x", true, true)),
+        match Cli::try_parse_from(["slicefs", "root", "delete", "S", "-x", "--force"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Delete { target, force, .. } } => assert_eq!((target.as_str(), force), ("-x", true)),
             _ => panic!("expected Root Delete"),
         }
         Cli::try_parse_from(["slicefs", "root", "delete", "S"]).expect_err("a ref is required");
+        Cli::try_parse_from(["slicefs", "root", "delete", "S", "R", "--gc"]).expect_err("--gc is gone");
     }
 
     #[test]
@@ -1147,29 +1555,54 @@ mod tests {
     }
 
     #[test]
+    fn workers_above_the_limit_is_refused() {
+        let limit = slicefs::pool::WORKERS_LIMIT;
+        assert_eq!(workers(&["--workers", &limit.to_string()]).unwrap(), Some(limit));
+        let e = workers(&["--workers", &(limit + 1).to_string()]).expect_err("above the limit is refused");
+        assert_eq!(e.kind(), clap::error::ErrorKind::ValueValidation, "{e}");
+        assert!(e.to_string().contains(&limit.to_string()), "the error names the limit: {e}");
+        assert_eq!(parse_workers(&usize::MAX.to_string()).unwrap_err(), format!("{} workers is too many; use at most {limit}", usize::MAX));
+    }
+
+    #[test]
     fn workers_above_eight_is_accepted() {
         assert_eq!(workers(&["--workers", "16"]).unwrap(), Some(16));
     }
 
     #[test]
     fn rehash_parses_to_and_dry_run() {
-        let cli = Cli::try_parse_from(["slicefs", "rehash", "--to", "sha256", "./s"]).unwrap();
+        let cli = Cli::try_parse_from(["slicefs", "rehash", "--to", "sha256", "./s", "./d"]).unwrap();
         match cli.command {
-            Cmd::Rehash { to, dry_run, store } => assert_eq!((to.as_str(), dry_run, store), ("sha256", false, PathBuf::from("./s"))),
+            Cmd::Rehash { to, chunk_profile, dry_run, src, dst } => {
+                assert_eq!((to.as_deref(), chunk_profile, dry_run), (Some("sha256"), None, false));
+                assert_eq!((src, dst), (PathBuf::from("./s"), Some(PathBuf::from("./d"))));
+            }
             _ => panic!("expected Rehash"),
         }
         let cli = Cli::try_parse_from(["slicefs", "rehash", "--to", "blake3-256", "--dry-run", "./s"]).unwrap();
         match cli.command {
-            Cmd::Rehash { to, dry_run, .. } => assert_eq!((to.as_str(), dry_run), ("blake3-256", true)),
+            Cmd::Rehash { to, dry_run, dst, .. } => assert_eq!((to.as_deref(), dry_run, dst), (Some("blake3-256"), true, None)),
             _ => panic!("expected Rehash"),
         }
     }
 
-    /// `--to` is required and takes a known hash name.
+    #[test]
+    fn rehash_parses_a_chunk_profile_in_kib() {
+        let cli = Cli::try_parse_from(["slicefs", "rehash", "--chunk-profile", "64/256/1024", "./s", "./d"]).unwrap();
+        match cli.command {
+            Cmd::Rehash { to, chunk_profile, .. } => {
+                assert_eq!(to, None, "--to defaults to the hash of the source");
+                assert_eq!(chunk_profile, Some(chunk_store::ChunkProfile::new(64 << 10, 256 << 10, 1 << 20).unwrap()));
+            }
+            _ => panic!("expected Rehash"),
+        }
+        Cli::try_parse_from(["slicefs", "rehash", "--chunk-profile", "64K/256K/1M", "./s", "./d"]).expect_err("units are refused");
+    }
+
     #[test]
     fn rehash_refuses_an_unknown_hash() {
-        let err = Cli::try_parse_from(["slicefs", "rehash", "--to", "md5", "./s"]).expect_err("an unknown hash is refused").to_string();
+        let err = Cli::try_parse_from(["slicefs", "rehash", "--to", "md5", "./s", "./d"]).expect_err("an unknown hash is refused").to_string();
         assert!(err.contains("unknown hash \"md5\"") && err.contains("sha256"), "{err}");
-        Cli::try_parse_from(["slicefs", "rehash", "./s"]).expect_err("--to is required");
+        Cli::try_parse_from(["slicefs", "rehash"]).expect_err("the source path is required");
     }
 }

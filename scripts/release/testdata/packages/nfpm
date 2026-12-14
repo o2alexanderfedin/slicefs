@@ -1,0 +1,22 @@
+#!/bin/bash
+# A stub of nfpm for the self-test of packages.sh. It appends one line per
+# call to STUB_LOG: the args, the env values that packages.sh sets, the man
+# pages in SRC/man, and the line "license:" of the -f file. It writes the -t file.
+set -euo pipefail
+cfg="" target="" fmt=""
+[ "${1:-}" = package ] || { echo "stub nfpm: want 'package', got '${1:-}'" >&2; exit 2; }
+shift
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -f) cfg="$2"; shift 2 ;;
+    -t) target="$2"; shift 2 ;;
+    -p) fmt="$2"; shift 2 ;;
+    *) echo "stub nfpm: unknown arg $1" >&2; exit 2 ;;
+  esac
+done
+man=$(cd "$SRC/man" && LC_ALL=C ls | tr '\n' ' ')
+lic=$(grep '^license:' "$cfg")
+printf 'CALL fmt=%s target=%s ARCH=%s VERSION=%s MIN_GLIBC=%s MAINTAINER=%s HOMEPAGE=%s DESCRIPTION=%s MAN=%s CFG=%s\n' \
+  "$fmt" "$(basename "$target")" "$ARCH" "$VERSION" "$MIN_GLIBC" "$PKG_MAINTAINER" "$PKG_HOMEPAGE" \
+  "$PKG_DESCRIPTION" "$man" "$lic" >> "$STUB_LOG"
+echo "stub package $fmt" > "$target"

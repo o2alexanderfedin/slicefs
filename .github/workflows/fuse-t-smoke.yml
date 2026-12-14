@@ -14,8 +14,8 @@ on:
     paths:
       - "vendor/fuser/**"
       - "Cargo.lock"
-      - "crates/slicefs-cli/src/fuse_callbacks.rs"
-      - "crates/slicefs-cli/src/mount.rs"
+      - "crates/slicefs/src/fuse_callbacks.rs"
+      - "crates/slicefs/src/mount.rs"
       - "scripts/macos-mount-test/large-copy.sh"
       - ".github/workflows/fuse-t-smoke.yml"
 

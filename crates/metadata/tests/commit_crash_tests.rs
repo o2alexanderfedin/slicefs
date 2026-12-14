@@ -1,11 +1,14 @@
-//! A commit cut at each write and sync step, then a power loss
-//! (`MemIo::crash()` keeps only what is durable): the last logged root loads
-//! to five consistent trees that hold exactly the state of that root
+//! A commit cut at each write and sync step, then a power loss (`Rig::crash`:
+//! `MemShared::crash()` keeps only the objects that are durable, and
+//! `MemStore::crash(true)` of the journal of the machine keeps only the
+//! records that a sync made durable, and half of the next one): the head of
+//! the branch is the last commit that returned, and its root loads
+//! to four consistent trees that hold exactly the state of that root
 //! (PMAP-08, plans 26-05 and 26-12). No sync runs between the node puts of
 //! one commit, so a crash at `AfterApply` or `BeforeSync` drops all of them;
-//! a small `pack_limit` makes packs seal in the middle of the commit.
+//! a small pack makes packs seal in the middle of the commit.
 //!
-//! `check_tree` walks the five trees of a root record and checks the rules
+//! `check_tree` walks the four trees of a root record and checks the rules
 //! between them, then compares them with a model that the test keeps (it is
 //! never read back from the store). `random_cuts_replay_to_consistent_trees`
 //! runs seeded random schedules: `PMAP08_SEED` and `PMAP08_CASES` set the
@@ -15,23 +18,27 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chunk_store::mem::MemIo;
-use chunk_store::{ChunkStore, ObjectId, Options};
+use chunk_store::{ChunkStore, ObjectId};
 use metadata::inode::deserialize_inode;
 use metadata::store::{CommitFault, DictMetadataStore, TestTree};
-use metadata::store_io::{get_value, StoreIo};
+use metadata::store_io::{get_object, StoreIo};
 use metadata::xattr::fits_inline;
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
+use metadata::commit::read_head;
+use metadata::store::RefsInit;
+use metadata::wal::{create_wal, WalConfig};
+use storage::mem_shared::{MemShared, Switch};
+use storage_engine::conformance::MemHome;
+use storage_engine::{BranchLog, OpenOptions, Store};
 
 /// Offsets of the tree roots in the root record (pinned by the
 /// `root_record_layout` unit test): root dir ino and next ino, then the
-/// five trees.
+/// trees.
 const INODE_DATA: usize = 8 + 8;
 const DIR_DATA: usize = INODE_DATA + KEY_BYTES;
 const MANIFEST_DATA: usize = DIR_DATA + KEY_BYTES;
 const XATTR_DATA: usize = MANIFEST_DATA + KEY_BYTES;
-const REFCOUNTS: usize = XATTR_DATA + KEY_BYTES;
 
 const S_IFMT: u32 = 0o170_000;
 const S_IFDIR: u32 = 0o040_000;
@@ -46,14 +53,82 @@ const FAULTS: [CommitFault; 6] = [
     CommitFault::BeforeRoot,
 ];
 
-const TREES: [TestTree; 5] = [TestTree::Inode, TestTree::Dir, TestTree::Manifest, TestTree::Xattr, TestTree::Refcount];
+/// The trees that the file system changes (no code changes a count, #165).
+const TREES: [TestTree; 4] = [TestTree::Inode, TestTree::Dir, TestTree::Manifest, TestTree::Xattr];
 
 /// Seed of `random_cuts_replay_to_consistent_trees` when `PMAP08_SEED` is not set.
 const DEFAULT_SEED: u64 = 0x2612_0808_5EED;
 
-fn open(mem: &MemIo, opts: &Options) -> (Arc<Mutex<StoreIo>>, Arc<ChunkStore>) {
-    let cs = Arc::new(ChunkStore::open_with(Arc::new(mem.clone()), opts.clone()).unwrap());
-    (Arc::new(Mutex::new(StoreIo::new("/unused", Arc::clone(&cs)))), cs)
+/// The name of the branch that the tests write.
+const BRANCH: &str = "b";
+
+/// One machine: the objects of the store in RAM (`MemShared`), and its
+/// journals (`MemHome`). A power loss is [`Rig::crash`]; the other calls of
+/// `MemShared` (the fault switches, the counters) go through `Deref`.
+struct Rig {
+    mem: Arc<MemShared>,
+    home: MemHome,
+    scratch: tempfile::TempDir,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        Rig { mem: Arc::new(MemShared::new()), home: MemHome::new(1), scratch: tempfile::tempdir().unwrap() }
+    }
+
+    /// A power loss. Every handle of the machine was dropped before it.
+    fn crash(&self) {
+        self.mem.crash();
+        self.home.mem(BRANCH).crash(true);
+    }
+}
+
+impl std::ops::Deref for Rig {
+    type Target = MemShared;
+    fn deref(&self) -> &MemShared {
+        &self.mem
+    }
+}
+
+/// A front on the branch of `rig`, and its journal. `pack` is the size of the
+/// packs in bytes (`None`: the default size); a small one makes packs seal in
+/// the middle of a commit.
+fn open(rig: &Rig, pack: Option<usize>) -> (Arc<ChunkStore>, Arc<BranchLog>) {
+    let opts = metadata::refs::options();
+    let mut store = Store::new(rig.mem.clone(), rig.mem.clone(), rig.scratch.path().join("scratch"));
+    if let Some(p) = pack {
+        store.t.pack_bytes = p;
+        store.t.max_object = p / 2;
+    }
+    let store = ChunkStore::prepare(store, &opts).unwrap();
+    let (writer, log) = BranchLog::open_with(&store, BRANCH, &rig.home, &OpenOptions::default()).unwrap();
+    (Arc::new(ChunkStore::on_branch(store, writer, opts).unwrap()), Arc::new(log))
+}
+
+/// A new store on the branch, with a refs record and a per-op write log: a
+/// commit goes to the head of the branch.
+fn fresh(rig: &Rig, pack: Option<usize>) -> (DictMetadataStore, Arc<ChunkStore>) {
+    let (cs, log) = open(rig, pack);
+    let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::clone(&cs))));
+    let mut meta = DictMetadataStore::new(io);
+    meta.attach_refs(RefsInit { node_id: [7; 16], head: None, note: Vec::new() });
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
+    (meta, cs)
+}
+
+/// The store that a mount reads after a power loss: the head of the branch
+/// must be the commit with the root `want` (the last root that a commit
+/// returned), and the root loads.
+fn reopen(rig: &Rig, pack: Option<usize>, want: &ObjectKey) -> (DictMetadataStore, Arc<ChunkStore>) {
+    let (cs, log) = open(rig, pack);
+    let commit = cs.branch_head().expect("the branch has a commit after the power loss");
+    let head = read_head(&cs, &commit).unwrap();
+    assert_eq!(&head.root, want, "the head of the branch is the last root that a commit returned");
+    let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::clone(&cs))));
+    let mut meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
+    meta.attach_refs(RefsInit { node_id: [7; 16], head: Some((head.commit, head.root)), note: commit.note.clone() });
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
+    (meta, cs)
 }
 
 /// The xattrs that a root must hold: (ino, name) -> value.
@@ -87,7 +162,6 @@ struct Model {
     parent: BTreeMap<u64, u64>,
     manifests: BTreeMap<u64, Vec<ObjectKey>>,
     xattrs: Xattrs,
-    refcounts: BTreeMap<ObjectKey, u64>,
 }
 
 /// The (key, value) entries of a tree, in key order.
@@ -129,7 +203,7 @@ fn name_of(k: &[u8], tree: &str) -> Result<String, String> {
     String::from_utf8(k[8..].to_vec()).map_err(|_| format!("{tree}: a name is not UTF-8: {k:?}"))
 }
 
-/// Validate the five trees of `root`, as loaded by `meta`.
+/// Validate the four trees of `root`, as loaded by `meta`.
 ///
 /// The rules between the trees first: every inode record is 56 or 72 bytes
 /// and holds its own ino; every directory has `.` (itself) and `..` (a
@@ -137,17 +211,16 @@ fn name_of(k: &[u8], tree: &str) -> Result<String, String> {
 /// an inode and its type byte is the child's type; every manifest ino and
 /// the ino of every xattr entry (the first 8 key bytes) is an inode; an
 /// xattr is inline exactly when it fits, and every value reads
-/// (`xattr_len`, `read_xattr`); every refcount is at least 1;
+/// (`xattr_len`, `read_xattr`);
 /// `inode_count` is the entry count of the inode tree and `logical_bytes`
 /// the sum of the sizes; `list_directory` gives the entries of the tree.
 /// Then the state equals `want`.
 fn check_tree(meta: &DictMetadataStore, cs: &ChunkStore, root: &ObjectKey, want: &Model) -> Result<(), String> {
-    let rec = get_value(cs, root).map_err(|e| format!("root record: {e}"))?;
+    let rec = get_object(cs, root).map_err(|e| format!("root record: {e}"))?;
     let inode_entries = walk(cs, &rec, INODE_DATA, "inode_data")?;
     let dir_entries = walk(cs, &rec, DIR_DATA, "dir_data")?;
     let manifest_entries = walk(cs, &rec, MANIFEST_DATA, "manifest_data")?;
     let xattr_entries = walk(cs, &rec, XATTR_DATA, "xattr_data")?;
-    let refcount_entries = walk(cs, &rec, REFCOUNTS, "refcounts")?;
 
     // inode_data.
     let mut inodes: BTreeMap<u64, Node> = BTreeMap::new();
@@ -228,17 +301,6 @@ fn check_tree(meta: &DictMetadataStore, cs: &ChunkStore, root: &ObjectKey, want:
         xattrs.insert((ino, name), value);
     }
 
-    // refcounts.
-    let mut refcounts: BTreeMap<ObjectKey, u64> = BTreeMap::new();
-    for (k, v) in &refcount_entries {
-        ensure!(k.len() == KEY_BYTES && v.len() == 8, "refcounts: an entry of {} and {} bytes", k.len(), v.len());
-        let key = ObjectKey(k.as_slice().try_into().unwrap());
-        let n = u64::from_le_bytes(v.as_slice().try_into().unwrap());
-        ensure!(n >= 1, "refcounts: {key:?} counts {n}");
-        ensure!(meta.get_refcount(&key) == n, "refcounts: the store reads {} for {key:?}, the tree {n}", meta.get_refcount(&key));
-        refcounts.insert(key, n);
-    }
-
     // The state equals the model.
     ensure!(inodes == want.inodes, "the inodes: tree {inodes:?}\nmodel {:?}", want.inodes);
     let names: BTreeMap<(u64, String), u64> = dirs
@@ -268,7 +330,6 @@ fn check_tree(meta: &DictMetadataStore, cs: &ChunkStore, root: &ObjectKey, want:
         let expect: Vec<String> = want.xattrs.keys().filter(|(i, _)| i == ino).map(|(_, n)| n.clone()).collect();
         ensure!(got == expect, "the xattr names of {ino}: {got:?}, model {expect:?}");
     }
-    ensure!(refcounts == want.refcounts, "the refcounts: tree {refcounts:?}\nmodel {:?}", want.refcounts);
     Ok(())
 }
 
@@ -410,7 +471,7 @@ impl World {
 
     fn remanifest(&mut self, ino: u64) {
         let v = self.value();
-        self.store.set_manifest(ino, &v).unwrap();
+        metadata::testkit::set_raw_manifest(&self.store, ino, &v).unwrap();
         self.m.manifests.insert(ino, v);
     }
 
@@ -486,27 +547,10 @@ impl World {
         self.m.xattrs.retain(|(i, _), _| *i != ino);
     }
 
-    fn inc(&mut self, k: u32) {
-        let key = ObjectKey::example(k);
-        self.store.increment_refcount(&key);
-        *self.m.refcounts.entry(key).or_insert(0) += 1;
-    }
-
-    fn dec(&mut self, k: u32) {
-        let key = ObjectKey::example(k);
-        self.store.decrement_refcount(&key);
-        if let Some(n) = self.m.refcounts.get_mut(&key) {
-            *n -= 1;
-            if *n == 0 {
-                self.m.refcounts.remove(&key);
-            }
-        }
-    }
-
-    /// Changes in each of the five trees: a directory with files, xattrs
-    /// (inline, spilled, a replace that spills and a remove), a hard link
-    /// across directories, renames of a file and of an empty directory
-    /// across directories, an rmdir, refcounts up and down.
+    /// Changes in each tree that the file system writes: a directory with
+    /// files, xattrs (inline, spilled, a replace that spills and a remove),
+    /// a hard link across directories, renames of a file and of an empty
+    /// directory across directories, an rmdir.
     fn every_tree(&mut self) {
         let d = self.mkdir(1);
         let e = self.mkdir(d);
@@ -529,12 +573,6 @@ impl World {
         let gone = self.mkdir(e);
         let (p, n) = self.name_of(gone).unwrap();
         self.rmdir(p, &n);
-        for k in [1, 2, 2, 3] {
-            self.inc(k);
-        }
-        self.dec(2);
-        self.dec(3);
-        self.dec(99); // absent: nothing changes
     }
 
     /// `changed` writes, `deleted` unlinks and `created` new files in the
@@ -562,7 +600,7 @@ impl World {
         let dirs = self.dirs();
         let file_names: Vec<(u64, String)> =
             self.m.names.iter().filter(|(_, c)| files.contains(c)).map(|(k, _)| k.clone()).collect();
-        let roll = r.below(100);
+        let roll = r.below(82);
         let done = match roll {
             0..=14 => {
                 let d = r.pick(&dirs).unwrap();
@@ -622,15 +660,7 @@ impl World {
                 let empty: Vec<(u64, String)> = self.empty_dirs().into_iter().filter_map(|e| self.name_of(e)).collect();
                 r.pick(&empty).map(|(p, n)| self.rmdir(p, &n)).is_some()
             }
-            74..=81 => r.pick(&file_names).map(|(p, n)| self.unlink(p, &n)).is_some(),
-            82..=91 => {
-                self.inc(r.range(1, 16) as u32);
-                true
-            }
-            _ => {
-                self.dec(r.range(1, 16) as u32);
-                true
-            }
+            _ => r.pick(&file_names).map(|(p, n)| self.unlink(p, &n)).is_some(),
         };
         if !done {
             self.file(1);
@@ -645,7 +675,7 @@ impl World {
 
     /// Edits of `tree` only (and of the inode tree, for `nlinks`), on `n`
     /// distinct keys: the first key is `files[0]` (with the name `t0` for
-    /// the directory tree, `user.t0` for the xattr tree, refcount key 1000).
+    /// the directory tree, `user.t0` for the xattr tree).
     fn touch(&mut self, tree: TestTree, files: &[u64], n: usize) {
         for (i, f) in files.iter().take(n).enumerate() {
             match tree {
@@ -657,22 +687,21 @@ impl World {
                     self.m.names.insert((1, format!("t{i}")), *f);
                     self.nlinks(*f, true);
                 }
-                TestTree::Refcount => self.inc(1000 + i as u32),
             }
         }
     }
 }
 
 /// The scenario of the matrix at one fault: a committed root A; changes in
-/// all five trees; the commit fails at `fault`; a power loss; A reloads to
+/// all four trees; the commit fails at `fault`; a power loss; A reloads to
 /// its state; then, on that reloaded store, new changes and a good commit
 /// B; a power loss; B reloads to its state. Returns how many packs the
 /// failed commit sealed.
-fn cut_then_crash(fault: CommitFault, opts: &Options, files: usize, churn: (usize, usize, usize), flush: Option<usize>) -> u64 {
+fn cut_then_crash(fault: CommitFault, pack: Option<usize>, files: usize, churn: (usize, usize, usize), flush: Option<usize>) -> u64 {
     let what = format!("{fault:?}");
-    let mem = MemIo::new();
-    let (io, cs) = open(&mem, opts);
-    let mut w = World::new(DictMetadataStore::new(io), flush);
+    let mem = Rig::new();
+    let (store, cs) = fresh(&mem, pack);
+    let mut w = World::new(store, flush);
     for _ in 0..files {
         w.add();
     }
@@ -681,18 +710,17 @@ fn cut_then_crash(fault: CommitFault, opts: &Options, files: usize, churn: (usiz
     let state_a = w.m.clone();
 
     w.churn(churn.0, churn.1, churn.2);
-    let packs = cs.stats().packs;
+    let packs = mem.pack_count();
     w.store.test_fail_next_commit_at(fault);
     assert!(w.store.commit().is_err(), "{what}: the commit fails");
-    let sealed = cs.stats().packs - packs;
+    let sealed = (mem.pack_count() - packs) as u64;
     let counters = w.counters();
     drop(w);
     drop(cs);
     mem.crash();
 
     // The last logged root is A: it loads to its own state.
-    let (io, cs) = open(&mem, opts);
-    let loaded = DictMetadataStore::load_from_root(Arc::clone(&io), &a).unwrap();
+    let (loaded, cs) = reopen(&mem, pack, &a);
     check(&loaded, &cs, &a, &state_a, &format!("{what}: root A after the crash"));
 
     // The same store goes on: new changes and a good commit B.
@@ -704,8 +732,7 @@ fn cut_then_crash(fault: CommitFault, opts: &Options, files: usize, churn: (usiz
     drop(cs);
     mem.crash();
 
-    let (io, cs) = open(&mem, opts);
-    let loaded = DictMetadataStore::load_from_root(io, &b).unwrap();
+    let (loaded, cs) = reopen(&mem, pack, &b);
     check(&loaded, &cs, &b, &state_b, &format!("{what}: root B after the second crash"));
     sealed
 }
@@ -716,16 +743,15 @@ fn a_cut_commit_reloads_to_a_consistent_tree() {
     // 300 files; 60 writes, 20 unlinks, 30 creates, and the edits of
     // `every_tree`.
     for fault in FAULTS {
-        cut_then_crash(fault, &Options::default(), 300, (60, 20, 30), None);
+        cut_then_crash(fault, None, 300, (60, 20, 30), None);
     }
 }
 
 #[test]
 #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
 fn packs_that_seal_inside_a_commit() {
-    let opts = Options { pack_limit: 64 << 10, ..Options::default() };
     for fault in FAULTS {
-        let sealed = cut_then_crash(fault, &opts, 3_000, (600, 200, 300), None);
+        let sealed = cut_then_crash(fault, Some(64 << 10), 3_000, (600, 200, 300), None);
         assert!(sealed >= 1, "{fault:?}: a pack sealed during the failed commit");
     }
 }
@@ -738,7 +764,7 @@ fn packs_that_seal_inside_a_commit() {
 #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
 fn a_flush_before_the_cut_does_not_break_the_matrix() {
     for fault in FAULTS {
-        cut_then_crash(fault, &Options::default(), 300, (60, 20, 30), Some(8));
+        cut_then_crash(fault, None, 300, (60, 20, 30), Some(8));
     }
 }
 
@@ -748,10 +774,10 @@ fn a_flush_before_the_cut_does_not_break_the_matrix() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
 fn check_tree_finds_a_name_whose_inode_is_gone() {
-    let opts = Options::default();
-    let mem = MemIo::new();
-    let (io, cs) = open(&mem, &opts);
-    let mut w = World::new(DictMetadataStore::new(io), None);
+    let pack = None;
+    let mem = Rig::new();
+    let (store, cs) = fresh(&mem, pack);
+    let mut w = World::new(store, None);
     for _ in 0..20 {
         w.add();
     }
@@ -774,12 +800,12 @@ fn check_tree_finds_a_name_whose_inode_is_gone() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
 fn a_failed_flush_of_each_tree_then_a_good_commit() {
-    let opts = Options::default();
+    let pack = None;
     for tree in TREES {
         let what = format!("{tree:?}");
-        let mem = MemIo::new();
-        let (io, cs) = open(&mem, &opts);
-        let mut w = World::new(DictMetadataStore::new(io), Some(4));
+        let mem = Rig::new();
+        let (store, cs) = fresh(&mem, pack);
+        let mut w = World::new(store, Some(4));
         for _ in 0..20 {
             w.add();
         }
@@ -796,8 +822,7 @@ fn a_failed_flush_of_each_tree_then_a_good_commit() {
         drop(w);
         drop(cs);
         mem.crash();
-        let (io, cs) = open(&mem, &opts);
-        let loaded = DictMetadataStore::load_from_root(io, &b).unwrap();
+        let (loaded, cs) = reopen(&mem, pack, &b);
         check(&loaded, &cs, &b, &want, &format!("{what}: the good commit after the failed flush"));
     }
 }
@@ -809,12 +834,12 @@ fn a_failed_flush_of_each_tree_then_a_good_commit() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
 fn a_change_in_the_flush_window_of_each_tree_is_kept() {
-    let opts = Options::default();
+    let pack = None;
     for tree in TREES {
         let what = format!("{tree:?}");
-        let mem = MemIo::new();
-        let (io, cs) = open(&mem, &opts);
-        let mut w = World::new(DictMetadataStore::new(io), Some(4));
+        let mem = Rig::new();
+        let (store, cs) = fresh(&mem, pack);
+        let mut w = World::new(store, Some(4));
         for _ in 0..20 {
             w.add();
         }
@@ -834,13 +859,12 @@ fn a_change_in_the_flush_window_of_each_tree_is_kept() {
                     let st = weak.upgrade().unwrap();
                     match tree {
                         TestTree::Inode => st.modify_inode(f0, |m| m.size = 12_345).unwrap(),
-                        TestTree::Manifest => st.set_manifest(f0, &[ObjectKey::example(999_999)]).unwrap(),
+                        TestTree::Manifest => metadata::testkit::set_raw_manifest(&st, f0, &[ObjectKey::example(999_999)]).unwrap(),
                         TestTree::Xattr => st.set_xattr(f0, "user.t0", b"set in the window").unwrap(),
                         TestTree::Dir => {
                             st.unlink(1, "t0").unwrap();
                             st.modify_inode(f0, |m| m.nlinks -= 1).unwrap();
                         }
-                        TestTree::Refcount => st.increment_refcount(&ObjectKey::example(1000)),
                     }
                 })),
             );
@@ -861,15 +885,13 @@ fn a_change_in_the_flush_window_of_each_tree_is_kept() {
                 w.m.names.remove(&(1, "t0".into()));
                 w.m.inodes.get_mut(&f0).unwrap().nlinks -= 1;
             }
-            TestTree::Refcount => *w.m.refcounts.get_mut(&ObjectKey::example(1000)).unwrap() += 1,
         }
         let b = w.store.commit().unwrap();
         let want = w.m.clone();
         drop(w);
         drop(cs);
         mem.crash();
-        let (io, cs) = open(&mem, &opts);
-        let loaded = DictMetadataStore::load_from_root(io, &b).unwrap();
+        let (loaded, cs) = reopen(&mem, pack, &b);
         check(&loaded, &cs, &b, &want, &format!("{what}: the change in the flush window"));
     }
 }
@@ -881,10 +903,10 @@ fn a_change_in_the_flush_window_of_each_tree_is_kept() {
 fn random_case(seed: u64) {
     let mut r = Rng::new(seed);
     let flush = [Some(1), Some(4), Some(8), None][r.below(4)];
-    let opts = Options::default();
-    let mem = MemIo::new();
-    let (io, cs) = open(&mem, &opts);
-    let mut w = World::new(DictMetadataStore::new(io), flush);
+    let pack = None;
+    let mem = Rig::new();
+    let (store, cs) = fresh(&mem, pack);
+    let mut w = World::new(store, flush);
     let n = r.range(20, 60);
     w.random_ops(&mut r, n);
     let a = w.store.commit().unwrap();
@@ -907,8 +929,7 @@ fn random_case(seed: u64) {
     drop(w);
     drop(cs);
     mem.crash();
-    let (io, cs) = open(&mem, &opts);
-    let loaded = DictMetadataStore::load_from_root(Arc::clone(&io), &root).unwrap();
+    let (loaded, cs) = reopen(&mem, pack, &root);
     check(&loaded, &cs, &root, &want, &format!("{what}: the last logged root after the crash"));
 
     let mut w = World::resume(loaded, want, flush, counters);
@@ -919,8 +940,7 @@ fn random_case(seed: u64) {
     drop(w);
     drop(cs);
     mem.crash();
-    let (io, cs) = open(&mem, &opts);
-    let loaded = DictMetadataStore::load_from_root(io, &c).unwrap();
+    let (loaded, cs) = reopen(&mem, pack, &c);
     check(&loaded, &cs, &c, &want, &format!("{what}: the commit after the reload"));
 }
 
@@ -939,7 +959,7 @@ fn env_u64(name: &str, default: u64) -> u64 {
 }
 
 // Seeded random schedules (create, write, xattr set and remove, hard link,
-// rename across directories, mkdir, rmdir, unlink, refcount changes) with a
+// rename across directories, mkdir, rmdir, unlink) with a
 // random fault point per case. A failure names the case and its seed; run
 // one case again with PMAP08_SEED=<case seed> PMAP08_CASES=1.
 #[test]
@@ -963,10 +983,10 @@ fn random_cuts_replay_to_consistent_trees() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
 fn a_failed_sync_then_a_good_commit() {
-    let opts = Options::default();
-    let mem = MemIo::new();
-    let (io, cs) = open(&mem, &opts);
-    let mut w = World::new(DictMetadataStore::new(io), None);
+    let pack = None;
+    let mem = Rig::new();
+    let (store, cs) = fresh(&mem, pack);
+    let mut w = World::new(store, None);
     for _ in 0..300 {
         w.add();
     }
@@ -986,47 +1006,48 @@ fn a_failed_sync_then_a_good_commit() {
     drop(w);
     drop(cs);
     mem.crash();
-    let (io, cs) = open(&mem, &opts);
-    let loaded = DictMetadataStore::load_from_root(io, &b).unwrap();
+    let (loaded, cs) = reopen(&mem, pack, &b);
     check(&loaded, &cs, &b, &state, "root after the failed sync and a good commit");
 }
 
-// A failed sync of the chunk store (a directory sync, which is not retried)
-// stops its writes until the store is opened again, so later commits fail
-// too. A power loss then leaves the last logged root, which loads to its
-// state, and the reloaded store commits again.
+// A failed pack write fails the commit. The engine keeps the pack and writes
+// it again at the next sync, so a later commit can return a root, and a root
+// that it returns is durable. A power loss then leaves the last root that was
+// returned: it loads to its state, and the reloaded store commits again. (The
+// old store failed for good after a failed sync and needed a remount.)
 #[test]
 #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
-fn a_failed_chunk_store_sync_stops_writes_until_a_remount() {
-    let opts = Options::default();
-    let mem = MemIo::new();
-    let (io, cs) = open(&mem, &opts);
-    let mut w = World::new(DictMetadataStore::new(io), None);
+fn a_failed_pack_write_fails_the_commit_and_a_root_that_follows_is_durable() {
+    let pack = None;
+    let mem = Rig::new();
+    let (store, cs) = fresh(&mem, pack);
+    let mut w = World::new(store, None);
     for _ in 0..300 {
         w.add();
     }
     let a = w.store.commit().unwrap();
-    let state_a = w.m.clone();
     w.churn(60, 20, 30);
-    mem.fail_sync_after(0);
+    mem.fail_write_after(0);
     assert!(w.store.commit().is_err(), "the commit fails at the sync");
-    assert!(w.store.commit().is_err(), "the store stopped its writes");
+    assert!(mem.fired(Switch::FailWrites) > 0, "the failed pack write was the cause");
+    // The pack is still in the front: this commit writes it again.
+    let last = w.store.commit().expect("the next commit writes the pack again");
+    let state_last = w.m.clone();
+    assert_ne!(last, a, "the root has the changes of the failed commit");
     let counters = w.counters();
     drop(w);
     drop(cs);
     mem.crash();
-    let (io, cs) = open(&mem, &opts);
-    let loaded = DictMetadataStore::load_from_root(Arc::clone(&io), &a).unwrap();
-    check(&loaded, &cs, &a, &state_a, "root A after the failed sync");
-    let mut w = World::resume(loaded, state_a, None, counters);
+    let (loaded, cs) = reopen(&mem, pack, &last);
+    check(&loaded, &cs, &last, &state_last, "the last root that a commit returned");
+    let mut w = World::resume(loaded, state_last, None, counters);
     w.churn(10, 5, 8);
     let b = w.store.commit().unwrap();
     let state_b = w.m.clone();
     drop(w);
     drop(cs);
     mem.crash();
-    let (io, cs) = open(&mem, &opts);
-    let loaded = DictMetadataStore::load_from_root(io, &b).unwrap();
+    let (loaded, cs) = reopen(&mem, pack, &b);
     check(&loaded, &cs, &b, &state_b, "root B after the remount");
 }
 
@@ -1070,7 +1091,7 @@ fn check_xattrs(meta: &DictMetadataStore, cs: &ChunkStore, root: &ObjectKey, ino
             assert_eq!(meta.read_xattr(*ino, name, len - 100, 200).unwrap(), &v[v.len() - 100..], "{what}: the tail of {name}");
         }
     }
-    let rec = get_value(cs, root).unwrap_or_else(|e| panic!("{what}: root record: {e}"));
+    let rec = get_object(cs, root).unwrap_or_else(|e| panic!("{what}: root record: {e}"));
     let tree = ObjectId(rec[XATTR_DATA..XATTR_DATA + KEY_BYTES].try_into().unwrap());
     let mut entries = 0u64;
     let all = prolly::visit(&prolly::Ctx::uncached(cs), &tree, &mut |v| {
@@ -1145,12 +1166,11 @@ impl XWorld {
 #[test]
 #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
 fn xattrs_survive_a_cut_commit() {
-    let opts = Options::default();
+    let pack = None;
     for fault in FAULTS {
         let what = format!("{fault:?}");
-        let mem = MemIo::new();
-        let (io, cs) = open(&mem, &opts);
-        let store = DictMetadataStore::new(io);
+        let mem = Rig::new();
+        let (store, cs) = fresh(&mem, pack);
         // Flushes run before the cut too.
         store.test_set_tree_flush(64);
         let mut w = XWorld::build(&store);
@@ -1164,8 +1184,7 @@ fn xattrs_survive_a_cut_commit() {
         drop(cs);
         mem.crash();
 
-        let (io, cs) = open(&mem, &opts);
-        let loaded = DictMetadataStore::load_from_root(Arc::clone(&io), &r1).unwrap();
+        let (loaded, cs) = reopen(&mem, pack, &r1);
         check_xattrs(&loaded, &cs, &r1, &inos, &want_r1, &format!("{what}: R1 after the crash"));
 
         // The same edits, a good commit, a power loss.
@@ -1177,8 +1196,62 @@ fn xattrs_survive_a_cut_commit() {
         drop(loaded);
         drop(cs);
         mem.crash();
-        let (io, cs) = open(&mem, &opts);
-        let loaded = DictMetadataStore::load_from_root(io, &r2).unwrap();
+        let (loaded, cs) = reopen(&mem, pack, &r2);
         check_xattrs(&loaded, &cs, &r2, &inos, &w.want, &format!("{what}: R2 after the second crash"));
     }
+}
+
+/// The head of the branch only moves by the swap of the branch record
+/// (T-41-29): a commit whose swap fails returns an error, the head is still the
+/// old commit, and the records of the journal are still there to replay.
+/// `fail_next_swaps(1)` fails the next swap; `fail_swap_after(0)` fails the next one with the skip form; it is the form of the second test. One
+/// good swap go first and fails the one after it. A later commit works.
+fn failed_swap_keeps_the_old_head(arm: impl Fn(&MemShared)) {
+    let rig = Rig::new();
+    let (meta, cs) = fresh(&rig, None);
+    let ino = meta.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100_644)).unwrap();
+    meta.link(1, "kept", ino).unwrap();
+    let a = meta.commit().unwrap();
+    let head_a = cs.branch_head().expect("a commit");
+    meta.log_op(b"after the commit".to_vec());
+    meta.flush_wal().unwrap();
+    let ino = meta.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100_644)).unwrap();
+    meta.link(1, "not kept", ino).unwrap();
+    arm(&rig);
+    assert!(meta.commit().is_err(), "the commit fails at the swap");
+    assert!(rig.fired(Switch::FailSwaps) > 0, "the failed swap was the cause");
+    assert_eq!(cs.branch_head().unwrap().mark, head_a.mark, "the head is the old commit");
+    drop(meta);
+    drop(cs);
+    rig.crash();
+
+    // The mount after it: the old head, and the record of the journal.
+    let (loaded, cs) = reopen(&rig, None, &a);
+    assert_eq!(cs.branch_head().unwrap().mark, head_a.mark);
+    assert!(loaded.lookup(1, "kept").is_ok());
+    assert!(loaded.lookup(1, "not kept").is_err(), "the tree of the failed commit is not there");
+    let log = loaded.branch_log().expect("a journal");
+    let mut ops = Vec::new();
+    metadata::wal::replay(&log, &mut |r| {
+        let metadata::wal::Record::Op(b) = r;
+        {
+            ops.push(b.to_vec());
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ops, [b"after the commit".to_vec()], "the journal still has the record");
+    loaded.commit().expect("a commit after the failed one works");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
+fn a_failed_commit_swap_keeps_the_old_head() {
+    failed_swap_keeps_the_old_head(|mem| mem.fail_next_swaps(1));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
+fn a_commit_swap_that_fails_after_the_skip_keeps_the_old_head() {
+    failed_swap_keeps_the_old_head(|mem| mem.fail_swap_after(0));
 }

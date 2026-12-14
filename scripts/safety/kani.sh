@@ -1,7 +1,7 @@
 #!/bin/bash
-# Kani proofs of slicefs-cli (Phase 21.2, TSAFE-04, D-05, D-22, D-23).
+# Kani proofs of slicefs (Phase 21.2, TSAFE-04, D-05, D-22, D-23).
 # Installs the pinned KANI_VERSION (the env block of safety.yml) when it is
-# missing, runs every #[cfg(kani)] harness of the slicefs-cli lib and prints
+# missing, runs every #[cfg(kani)] harness of the slicefs lib and prints
 # one line per harness. It fails unless every harness is SUCCESSFUL and the
 # verified count equals the count of proof attributes in the source (no
 # harness dropped silently).
@@ -17,7 +17,7 @@ if ! cargo kani --version </dev/null 2>/dev/null | grep -qF "Verifier $KANI_VERS
 fi
 echo "KANI version=$KANI_VERSION (Kani uses its own bundled nightly, not NIGHTLY=$NIGHTLY)"
 
-args=(--manifest-path crates/slicefs-cli/Cargo.toml --lib --output-format terse)
+args=(--manifest-path crates/slicefs/Cargo.toml --lib --output-format terse)
 [ -n "${KANI_HARNESS:-}" ] && args+=(--harness "$KANI_HARNESS")
 log="$(mktemp "${TMPDIR:-/tmp}/kani.XXXXXX")"
 rc=0
@@ -39,7 +39,7 @@ failed="$(echo "$summary" | sed -E 's/.* ([0-9]+) failures.*/\1/')"
 if [ -n "${KANI_HARNESS:-}" ]; then
   want=1
 else
-  want="$(grep -rhoF '#[kani::proof]' crates/slicefs-cli/src </dev/null | wc -l | tr -d ' ')"
+  want="$(grep -rhoF '#[kani::proof]' crates/slicefs/src </dev/null | wc -l | tr -d ' ')"
 fi
 if [ "$rc" -ne 0 ] || [ "$failed" -ne 0 ] || [ "$ok" -ne "$want" ]; then
   echo "KANI fail: verified=$ok failures=$failed expected=$want (cargo kani exit $rc)"

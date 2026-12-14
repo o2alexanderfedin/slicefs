@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use chunk_store::file::{splice, FileReader, FileWriter, SpliceSource};
-use chunk_store::mem::MemIo;
-use chunk_store::{chunk_ranges, ChunkProfile, ChunkStore, ObjectId, Options};
+use chunk_store::{chunk_ranges, Blake3_256, ChunkProfile, ChunkStore, ObjectHasher, ObjectId, Options};
+use storage::mem_shared::{MemShared, Switch};
 use tempfile::TempDir;
 
 const KIB: u32 = 1024;
@@ -44,18 +44,49 @@ fn the_five_profiles_and_the_limits_are_accepted() {
     assert_eq!(chunk_ranges(&x), ChunkProfile::DEFAULT.ranges(&x));
 }
 
-/// The max is at most 1 MiB (`ChunkProfile::MAX_LIMIT`): a stream holds up
-/// to 2 x max bytes outside `--dirty-budget`, so the limit bounds that at
-/// about 2 MiB per streaming file. 64/256/1024 KiB is accepted; the same
-/// shape at 128/512/2048 KiB is refused only for the limit, and the
-/// message names it.
+/// The chunks of a stream cover it with no gap, and they have the sizes of
+/// the default profile. (Moved from the old `store_tests.rs`: it tests the
+/// cut, not a store.)
 #[test]
-fn the_max_is_at_most_1_mib() {
-    assert_eq!(ChunkProfile::MAX_LIMIT, MIB);
+fn chunks_cover_the_input_and_have_the_configured_sizes() {
+    let data = xorshift(1 << 20, 0x2267_c0de_5eed_0500);
+    let r = chunk_ranges(&data);
+    assert_eq!(r.first().unwrap().start, 0);
+    assert_eq!(r.last().unwrap().end, data.len());
+    assert!(r.windows(2).all(|w| w[0].end == w[1].start));
+    assert!(r[..r.len() - 1].iter().all(|c| (4096..=32768).contains(&c.len())));
+    let avg = data.len() / r.len();
+    assert!((4096..=16384).contains(&avg), "average {avg} near 8 KiB");
+}
+
+/// A byte put into a stream changes only the chunks near it. (Moved from the
+/// old `store_tests.rs`.)
+#[test]
+fn one_inserted_byte_changes_only_the_chunks_near_it() {
+    let data = xorshift(1 << 20, 0x2267_c0de_5eed_0600);
+    let mut shifted = data.clone();
+    shifted.insert(100, 0x42);
+    let ids = |d: &[u8]| -> std::collections::HashSet<ObjectId> {
+        chunk_ranges(d).into_iter().map(|r| Blake3_256.id(&d[r])).collect()
+    };
+    let (a, b) = (ids(&data), ids(&shifted));
+    let common = a.intersection(&b).count();
+    assert!(common + 3 >= a.len(), "{common} of {} chunks kept", a.len());
+}
+
+/// The max is at most 16 MiB (`ChunkProfile::MAX_LIMIT`): a stream holds up
+/// to max + 1 MiB outside `--dirty-budget`, so the limit bounds that at
+/// about 17 MiB per streaming file. 64/256/1024 KiB and 1/4/16 MiB are
+/// accepted; the same shape at 2/8/32 MiB is refused only for the limit, and
+/// the message names it.
+#[test]
+fn a_16mib_profile_is_accepted_and_a_32mib_one_refused() {
+    assert_eq!(ChunkProfile::MAX_LIMIT, 16 * MIB);
     assert!(ChunkProfile::new(64 * KIB, 256 * KIB, 1024 * KIB).is_ok());
-    for (a, b, c) in [(128 * KIB, 512 * KIB, 2048 * KIB), (MIB, 4 * MIB, 16 * MIB)] {
+    assert!(ChunkProfile::new(MIB, 4 * MIB, 16 * MIB).is_ok());
+    for (a, b, c) in [(2 * MIB, 8 * MIB, 32 * MIB), (4 * MIB, 16 * MIB, 64 * MIB)] {
         let e = ChunkProfile::new(a, b, c).unwrap_err();
-        assert!(e.contains("1024 KiB") && e.contains("1 MiB"), "{a}/{b}/{c}: {e}");
+        assert!(e.contains("16384 KiB") && e.contains("16 MiB"), "{a}/{b}/{c}: {e}");
     }
 }
 
@@ -77,11 +108,11 @@ fn bad_profiles_are_refused() {
 
 #[test]
 fn zero_chunks_of_each_store_need_no_store_read() {
-    let stores: Vec<(MemIo, ChunkStore)> = [ChunkProfile::DEFAULT, kib(16, 64, 256)]
+    let stores: Vec<(Arc<MemShared>, ChunkStore)> = [ChunkProfile::DEFAULT, kib(16, 64, 256)]
         .into_iter()
         .map(|profile| {
-            let mem = MemIo::new();
-            let s = ChunkStore::open_with(Arc::new(mem.clone()), Options { profile, ..Options::default() }).unwrap();
+            let mem = Arc::new(MemShared::new());
+            let s = ChunkStore::on_mem(mem.clone(), Options { profile, ..Options::default() }).unwrap();
             (mem, s)
         })
         .collect();
@@ -93,8 +124,9 @@ fn zero_chunks_of_each_store_need_no_store_read() {
         readers.push(FileReader::open(s, key).unwrap()); // reads the root node
     }
     for ((mem, s), r) in stores.iter().zip(&mut readers) {
-        mem.set_fail_reads(true);
+        mem.fail_reads(true);
         let got = r.read(s, 0, 2 << 20).unwrap_or_else(|e| panic!("{}: {e}", s.profile()));
+        assert_eq!(mem.fired(Switch::FailReads), 0, "{}: no read of the packs", s.profile());
         assert_eq!(got.len(), 2 << 20);
         assert!(got.iter().all(|&b| b == 0));
     }

@@ -1,0 +1,11 @@
+[package]
+name = "slicefs-cli"
+version = "1.2.3"
+edition = "2024"
+authors = ["Fixture Author"]
+license = "Fixture-1.0 OR Other-2.0"
+description = "Fixture description of the CLI — for the self-test"
+
+[package.metadata.deb]
+description = "not this one"
+license = "not-this-one"

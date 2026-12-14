@@ -114,7 +114,7 @@ impl TreeKey for u64 {
     }
 }
 
-/// A content key (`refcounts`): its 33 bytes (tag, then digest). The shard
+/// A content key: its 33 bytes (tag, then digest). The shard
 /// comes from the first digest bytes (the tag byte is the same for most keys).
 impl TreeKey for ObjectKey {
     fn encode(&self) -> Vec<u8> {
@@ -126,7 +126,7 @@ impl TreeKey for ObjectKey {
     }
 }
 
-/// A count (`refcounts`): 8 bytes little endian.
+/// A number value (a count in the tests): 8 bytes little endian.
 impl TreeValue for u64 {
     fn encode(&self) -> Vec<u8> {
         self.to_le_bytes().to_vec()
@@ -214,16 +214,6 @@ impl<K: TreeKey, V: TreeValue> Overlay<K, V> {
             s.dirty.insert(k.clone());
             s.map.insert(k, v);
         });
-    }
-
-    /// A copy of every pending edit (dirty or in flight).
-    fn pending(&self) -> Vec<(K, Option<V>)> {
-        let mut out = Vec::new();
-        for sh in &self.shards {
-            let g = sh.lock();
-            out.extend(g.map.iter().map(|(k, v)| (k.clone(), v.clone())));
-        }
-        out
     }
 
     /// The dirty entries, plus the entries in flight if `in_flight` (a
@@ -314,6 +304,8 @@ impl Tree {
 pub(crate) struct MapTree<K, V> {
     /// The map name for errors (`manifest_data`, ...).
     name: &'static str,
+    /// The engine kind of the nodes of this map (`kinds::K_MAP_*`).
+    kind: u8,
     overlay: Overlay<K, V>,
     tree: Tree,
     /// Test hooks (see `fail_next_flush` and `set_flush_hook`).
@@ -338,6 +330,7 @@ impl<K: TreeKey, V: TreeValue> MapTree<K, V> {
     pub(crate) fn with_sites(name: &'static str, shards: Site, root_site: Site, root: ObjectId) -> Self {
         MapTree {
             name,
+            kind: crate::kinds::map_kind(root_site),
             overlay: Overlay::new(shards),
             tree: Tree::new(root_site, root),
             fail_flush: AtomicBool::new(false),
@@ -475,30 +468,6 @@ impl<K: TreeKey, V: TreeValue> MapTree<K, V> {
         }
     }
 
-    /// Call `f` with each value of the map: the pending edits copied (a
-    /// copy of the overlay, which a flush bounds), then the tree at the
-    /// working root read with one cursor (one path of nodes, no cache), the
-    /// keys with a pending edit skipped, then the copied edits. The read
-    /// rule (overlay first, then root): a key settled by a flush after the
-    /// copy is still in the copy. O(map) time, bounded memory. Exact when
-    /// no write runs meanwhile; a flush or a commit during the scan does
-    /// not change the result.
-    pub(crate) fn for_each_value(&self, io: &TreeIo, mut f: impl FnMut(V)) -> Result<(), MetaError> {
-        let pending: HashMap<Vec<u8>, Option<V>> = self.overlay.pending().into_iter().map(|(k, v)| (k.encode(), v)).collect();
-        #[cfg(test)]
-        self.run_read_hook();
-        let root = self.tree.root();
-        let corrupt = |m: String| MetaError::Corrupted(format!("{} tree: {m}", self.name));
-        for e in prolly::iter_in(&prolly::Ctx::uncached(&io.cs), &root).map_err(|e| tree_err(self.name, e))? {
-            let (k, v) = e.map_err(|e| tree_err(self.name, e))?;
-            if !pending.contains_key(&k) {
-                f(V::decode(&v).map_err(corrupt)?);
-            }
-        }
-        pending.into_values().flatten().for_each(f);
-        Ok(())
-    }
-
     /// Call `f` with each key in `[start, end)` (`end` `None`: to the last
     /// key) in key order: the tree at the working root merged with the
     /// pending edits (see "Scan" in the module doc). Every key of the range
@@ -613,7 +582,7 @@ impl<K: TreeKey, V: TreeValue> MapTree<K, V> {
                 None => prolly::Edit::Delete { key: k.encode() },
             })
             .collect();
-        prolly::apply_in(&io.ctx(), io.cfg, root, &edits).map_err(|e| tree_err(self.name, e))
+        prolly::apply_in(&io.ctx().with_kind(self.kind), io.cfg, root, &edits).map_err(|e| tree_err(self.name, e))
     }
 
     /// For `finish_commit`, under the apply lock: `root` (the result of
@@ -633,19 +602,22 @@ impl<K: TreeKey, V: TreeValue> MapTree<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chunk_store::mem::MemIo;
+    use storage::mem_shared::MemShared;
 
     fn io() -> TreeIo {
-        let cs = ChunkStore::open_with(Arc::new(MemIo::new()), chunk_store::Options::default()).unwrap();
+        let cs = ChunkStore::on_mem(Arc::new(MemShared::new()), crate::refs::options()).unwrap();
         TreeIo::new(Arc::new(cs), Arc::new(prolly::NodeCache::new(1 << 20)), prolly::Config::DEFAULT)
     }
 
+    /// The values are made-up keys that no store has, so the map has the
+    /// node kind of the inode map: its leaves have no links, and the engine
+    /// pins nothing.
     fn map(io: &TreeIo) -> MapTree<u64, ObjectKey> {
-        MapTree::new("test", Site::ManifestData, prolly::empty_root(&io.cs).unwrap())
+        MapTree::new("test", Site::InodeData, prolly::empty_root(&io.cs).unwrap())
     }
 
     fn lock() -> sync::Mutex<()> {
-        sync::Mutex::new(Rank::Store, ())
+        sync::Mutex::new(Rank::Apply, ())
     }
 
     #[test]
@@ -740,7 +712,7 @@ mod tests {
     #[test]
     fn modify_retries_after_an_install() {
         let io = io();
-        let m: MapTree<ObjectKey, u64> = MapTree::new("test", Site::Refcounts, prolly::empty_root(&io.cs).unwrap());
+        let m: MapTree<ObjectKey, u64> = MapTree::new("test", Site::InodeData, prolly::empty_root(&io.cs).unwrap());
         let apply = lock();
         let k = ObjectKey::example(7);
         let add = |c: Option<u64>| (Some(Some(c.unwrap_or(0) + 1)), ());
@@ -808,28 +780,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(n, 1);
-    }
-
-    // Review 26 A-WR-03: a flush between the two reads of `for_each_value`
-    // (the read hook) gives each key once, with its newest value.
-    #[test]
-    fn for_each_value_sees_each_key_once_across_a_flush() {
-        let io = Arc::new(io());
-        let m = Arc::new(map(&io));
-        let apply = Arc::new(lock());
-        m.write(1, Some(ObjectKey::example(1)));
-        m.flush(&io, &apply.lock()).unwrap();
-        m.write(1, Some(ObjectKey::example(10)));
-        m.write(2, Some(ObjectKey::example(2)));
-        let (hio, hm, ha) = (Arc::clone(&io), Arc::clone(&m), Arc::clone(&apply));
-        m.set_read_hook(Arc::new(move || {
-            hm.flush(&hio, &ha.lock()).unwrap();
-        }));
-        let mut got = Vec::new();
-        m.for_each_value(&io, |v| got.push(v)).unwrap();
-        assert_eq!(m.dirty(), 0, "the hook flushed");
-        assert_eq!(got.len(), 2, "{got:?}");
-        assert!(got.contains(&ObjectKey::example(10)) && got.contains(&ObjectKey::example(2)), "{got:?}");
     }
 
     #[test]

@@ -22,9 +22,9 @@ const S_IFREG: u32 = 0o100_000;
 const ROOT: u64 = 1;
 
 fn new_fs(store: &Path, config: WalConfig) -> SliceFsFilesystem {
-    std::fs::create_dir_all(store.join("segments")).unwrap();
-    let wal = create_wal(config, store, 1).unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(store).unwrap()));
+    let (io, log) = StoreIo::open_on_branch(store).unwrap();
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(config, log).unwrap();
     let mut meta = DictMetadataStore::new(io.clone());
     meta.set_wal(wal);
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
@@ -87,7 +87,9 @@ fn lock_stats_report() {
         );
     }
     let n = |label: &str| snap.iter().find(|s| s.label == label).map_or(0, |s| s.count);
-    for label in ["store", "io", "wal", "wal_writer", "wal_pending", "wal_queue", "readers", "dir_live", "inode_live", "handles", "file_cell", "cell_map", "stripe", "inode_alloc", "inode_data", "dir_data", "manifest_data", "refcounts"] {
+    // `store` and `wal_queue` are not in the list: no code takes those
+    // sites since the old store and the old write log went (41-13, 41-17).
+    for label in ["io", "wal", "wal_writer", "wal_pending", "readers", "dir_live", "inode_live", "handles", "file_cell", "cell_map", "stripe", "inode_alloc", "inode_data", "dir_data", "manifest_data"] {
         assert!(n(label) > 0, "no samples for lock site {label}");
     }
 }

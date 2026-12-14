@@ -1,0 +1,729 @@
+//! `unmount` subcommand — multi-step unmount with process cleanup.
+//!
+//! ## Unmount sequence
+//!
+//! 1. **Soft unmount** — `fusermount3 -u`, `fusermount -u`, `umount`
+//! 2. **Kill processes** — only when the mount table has the mount point (a
+//!    path that is not mounted is an error, and no process is stopped):
+//!    `lsof +D <mountpoint>` + SIGTERM; also end the FUSE-T
+//!    server of this mount point (never the servers of other mounts)
+//! 3. **Force unmount** — `diskutil unmount force` (macOS) or `umount -f` / lazy unmount (Linux)
+//! 4. **Wait for the daemon** — until the SliceFS daemon of the mount has
+//!    exited (its final commit is done and its writer has given back the
+//!    lease of its branch), at most 30 s: with `--store`, until the lock of
+//!    the mount (`ctl/mounted.lock`) is free; then, also without `--store`,
+//!    until the daemon processes (found before the unmount) have exited.
+//!    With `--store`, the daemon is the process whose pid the mount recorded
+//!    in `ctl/mounted.lock` (#433). Also, the `mount` processes of the mount
+//!    point are found by the name of their program: `slicefs`, or the name of
+//!    the program that runs `unmount` (a program that embeds SliceFS)
+//!
+//! Returns `Ok(())` on successful unmount, `Err` with actionable message otherwise.
+
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::HostPlaces;
+
+// ── Public entry point ────────────────────────────────────────────────────────
+
+/// Run the `unmount` subcommand with enhanced multi-step cleanup.
+///
+/// `store_path` is optional; when provided, the wait for the daemon also
+/// looks at the lock of the mount (in the `ctl/` folder of `places`). Returns
+/// after the daemon has exited, so a new mount of the store can start; an
+/// error if it still runs 30 s after the unmount.
+pub fn run_unmount(
+    places: &impl HostPlaces,
+    mountpoint: &Path,
+    store_path: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // The daemons of the mount point, found before the unmount: the wait
+    // after the unmount needs them.
+    let daemons = daemons(places, mountpoint, store_path);
+
+    // Step 1 — Soft unmount.
+    if try_soft_unmount(mountpoint) {
+        println!("Unmounted {}", mountpoint.display());
+        return wait_daemon(places, mountpoint, store_path, &daemons);
+    }
+
+    // A path that is not mounted: no process is stopped (the step below
+    // stops each process with a file open under the path).
+    if in_mount_table(mountpoint) == Some(false) {
+        return Err(not_mounted_text(mountpoint).into());
+    }
+
+    // Step 2 — Kill processes holding the mount.
+    eprintln!("Soft unmount failed -- killing processes...");
+    kill_processes_at_mountpoint(mountpoint);
+    thread::sleep(Duration::from_secs(1));
+
+    // Step 3 — Force unmount.
+    if try_force_unmount(mountpoint) {
+        println!("Force-unmounted {}", mountpoint.display());
+        return wait_daemon(places, mountpoint, store_path, &daemons);
+    }
+
+    // All strategies failed.
+    Err(failed_text(mountpoint).into())
+}
+
+/// The error when no strategy unmounted `mountpoint`, with the command of
+/// this platform to try by hand.
+pub(crate) fn failed_text(mountpoint: &Path) -> String {
+    let mp = mountpoint.display();
+    if cfg!(target_os = "macos") {
+        format!("Failed to unmount {mp}. Try: sudo diskutil unmount force {mp}")
+    } else {
+        format!("Failed to unmount {mp}. Try: sudo umount -l {mp}")
+    }
+}
+
+/// The error for a path that the mount table does not have.
+pub(crate) fn not_mounted_text(mountpoint: &Path) -> String {
+    format!("{} is not mounted; no process was stopped.", mountpoint.display())
+}
+
+// ── Mount table ───────────────────────────────────────────────────────────────
+
+/// The paths that the mount table can name for `mountpoint`: as given, and
+/// with its parent resolved (/tmp -> /private/tmp). Only the parent is
+/// resolved, so a mount that does not answer is never accessed.
+fn table_points(mountpoint: &Path) -> Vec<std::path::PathBuf> {
+    let mut points = vec![mountpoint.to_path_buf()];
+    if let (Some(parent), Some(name)) = (mountpoint.parent(), mountpoint.file_name())
+        && let Ok(parent) = std::fs::canonicalize(if parent.as_os_str().is_empty() { Path::new(".") } else { parent })
+    {
+        points.push(parent.join(name));
+    }
+    points
+}
+
+/// Whether the kernel mount table has a mount at `mountpoint`. The mount
+/// itself is not accessed. `None` when the table does not read.
+pub(crate) fn in_mount_table(mountpoint: &Path) -> Option<bool> {
+    let points = table_points(mountpoint);
+    #[cfg(target_os = "macos")]
+    {
+        Some(points.iter().any(|p| crate::fuset_watch::is_mounted(p)))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let table = std::fs::read("/proc/self/mountinfo").ok()?;
+        let mounted = mount_points_of(&table);
+        Some(points.iter().any(|p| mounted.iter().any(|m| m.as_slice() == p.as_os_str().as_encoded_bytes())))
+    }
+}
+
+/// The mount points of a `/proc/self/mountinfo` text: field 5 of each line,
+/// with the octal escapes of the kernel (`\040` for a space) decoded.
+#[cfg_attr(target_os = "macos", allow(dead_code, reason = "macOS reads its mount table with getfsstat; only the tests use this there"))]
+pub(crate) fn mount_points_of(table: &[u8]) -> Vec<Vec<u8>> {
+    table
+        .split(|&b| b == b'\n')
+        .filter_map(|line| line.split(|&b| b == b' ').nth(4))
+        .map(|field| {
+            let mut out = Vec::with_capacity(field.len());
+            let mut i = 0;
+            while i < field.len() {
+                let octal = field.get(i + 1..i + 4).filter(|d| field[i] == b'\\' && d.iter().all(|c| (b'0'..=b'7').contains(c)));
+                match octal {
+                    Some(d) => {
+                        out.push(d.iter().fold(0u8, |n, c| n.wrapping_mul(8).wrapping_add(c - b'0')));
+                        i += 4;
+                    }
+                    None => {
+                        out.push(field[i]);
+                        i += 1;
+                    }
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+// ── Soft unmount ──────────────────────────────────────────────────────────────
+
+/// Try soft unmount via `fusermount3 -u`, `fusermount -u`, and `umount`.
+///
+/// Returns `true` if any succeeds.
+pub(crate) fn try_soft_unmount(mountpoint: &Path) -> bool {
+    let mp = mountpoint.to_string_lossy();
+    let programs: &[(&str, &[&str])] = &[
+        ("fusermount3", &["-u"]),
+        ("fusermount", &["-u"]),
+        ("umount", &[]),
+    ];
+
+    for (prog, extra_args) in programs {
+        let mut cmd = Command::new(prog);
+        for arg in *extra_args {
+            cmd.arg(arg);
+        }
+        cmd.arg(mp.as_ref());
+        if let Ok(status) = cmd.status()
+            && status.success()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// ── Process kill ──────────────────────────────────────────────────────────────
+
+/// Kill processes that have files open under `mountpoint`.
+///
+/// Runs `lsof +D <mountpoint>`, parses PIDs from column 2, sends SIGTERM.
+/// Also ends the FUSE-T server (`go-nfsv4`) of this mount point. Only that
+/// one: every FUSE-T mount on the machine (of any program) has its own
+/// server, and ending another one breaks that mount (ECONNRESET).
+pub(crate) fn kill_processes_at_mountpoint(mountpoint: &Path) {
+    let mp = mountpoint.to_string_lossy();
+
+    // lsof +D recursively lists all processes with open files under the path.
+    if let Ok(output) = Command::new("lsof").arg("+D").arg(mp.as_ref()).output() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines().skip(1) {
+            // lsof output: COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 2
+                && let Ok(pid) = fields[1].parse::<i32>()
+            {
+                signal_pid(pid, libc::SIGTERM);
+            }
+        }
+    }
+
+    // End the FUSE-T server of this mount point.
+    let mut points = vec![mp.to_string()];
+    if let Ok(c) = std::fs::canonicalize(mountpoint) {
+        points.push(c.to_string_lossy().into_owned()); // /tmp -> /private/tmp
+    }
+    if let Ok(out) = Command::new("ps").args(["-axww", "-o", "pid=,command="]).output() {
+        for pid in fuse_t_servers_of(&String::from_utf8_lossy(&out.stdout), &points) {
+            signal_pid(pid, libc::SIGKILL);
+        }
+    }
+}
+
+/// True if `pid` names one other process: more than 1 (0 is our process
+/// group, -1 is every process of the user, 1 is init) and not us (#196).
+pub(crate) fn is_single_other_pid(pid: i32) -> bool {
+    pid > 1 && u32::try_from(pid).is_ok_and(|p| p != std::process::id())
+}
+
+/// Send `sig` to the one process `pid`; a pid that is not
+/// [`is_single_other_pid`] gets nothing (#196). False if nothing was sent.
+pub(crate) fn signal_pid(pid: i32, sig: libc::c_int) -> bool {
+    if !is_single_other_pid(pid) {
+        return false;
+    }
+    // SAFETY: kill(2) takes no pointer; `pid` names exactly one process
+    // (checked above), so the signal cannot reach a process group.
+    unsafe { libc::kill(pid, sig) == 0 }
+}
+
+/// PIDs of the `go-nfsv4` processes in `ps -o pid=,command=` output whose
+/// last argument (the mount point) is one of `points`.
+fn fuse_t_servers_of(ps: &str, points: &[String]) -> Vec<i32> {
+    ps.lines()
+        .filter_map(|line| {
+            let (pid, cmd) = line.trim_start().split_once(' ')?;
+            let prog = cmd.split_whitespace().next()?;
+            if !prog.ends_with("/go-nfsv4") && prog != "go-nfsv4" {
+                return None;
+            }
+            let cmd = cmd.trim_end().trim_end_matches('/');
+            points
+                .iter()
+                .any(|p| {
+                    let p = p.trim_end_matches('/');
+                    cmd.strip_suffix(p).is_some_and(|head| head.ends_with(' '))
+                })
+                .then(|| pid.parse().ok())
+                .flatten()
+                .filter(|&p| is_single_other_pid(p))
+        })
+        .collect()
+}
+
+// ── Force unmount ─────────────────────────────────────────────────────────────
+
+/// Attempt force unmount using platform-appropriate commands.
+///
+/// macOS: `diskutil unmount force <mp>`, fallback `umount -f <mp>`.
+/// Linux: `fusermount3 -uz`, `fusermount -uz`, `umount -l`.
+///
+/// Returns `true` if any strategy succeeds.
+pub(crate) fn try_force_unmount(mountpoint: &Path) -> bool {
+    let mp = mountpoint.to_string_lossy();
+
+    #[cfg(target_os = "macos")]
+    {
+        // Try diskutil unmount force first.
+        if let Ok(status) = Command::new("diskutil")
+            .args(["unmount", "force", mp.as_ref()])
+            .status()
+            && status.success()
+        {
+            return true;
+        }
+        // Fallback: umount -f.
+        if let Ok(status) = Command::new("umount").args(["-f", mp.as_ref()]).status()
+            && status.success()
+        {
+            return true;
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Linux lazy/force unmount options.
+        let programs: &[(&str, &[&str])] = &[
+            ("fusermount3", &["-uz"]),
+            ("fusermount", &["-uz"]),
+            ("umount", &["-l"]),
+        ];
+        for (prog, extra_args) in programs {
+            let mut cmd = Command::new(prog);
+            for arg in *extra_args {
+                cmd.arg(arg);
+            }
+            cmd.arg(mp.as_ref());
+            if let Ok(status) = cmd.status()
+                && status.success()
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+// ── Wait for the daemon ───────────────────────────────────────────────────────
+
+/// How long `unmount` waits for the daemon to exit after the unmount.
+const EXIT_WAIT: Duration = Duration::from_secs(30);
+
+/// How often `unmount` looks whether the daemon has exited.
+const EXIT_POLL: Duration = Duration::from_millis(20);
+
+/// The mount point as given and as resolved (/tmp -> /private/tmp).
+fn points_of(mountpoint: &Path) -> Vec<String> {
+    let mut points = vec![mountpoint.to_string_lossy().into_owned()];
+    if let Ok(c) = std::fs::canonicalize(mountpoint) {
+        points.push(c.to_string_lossy().into_owned());
+    }
+    points
+}
+
+/// The names that the program of a mount daemon can have: `slicefs`, and
+/// the file names of this program (`argv[0]`, and the path of the running
+/// binary: they are not the same through a symlink). A program that embeds
+/// SliceFS has its own name, and its `unmount` finds its own daemons (#433).
+fn program_names() -> Vec<String> {
+    let mut names = vec!["slicefs".to_string()];
+    let argv0 = std::env::args_os().next().map(std::path::PathBuf::from);
+    for path in [argv0, std::env::current_exe().ok()].into_iter().flatten() {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && !names.iter().any(|n| n == name)
+        {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// PIDs of the `mount` daemons in `ps -o pid=,command=` output whose
+/// program has one of `names` (the file name of the program, with or with no
+/// folder) and whose mount point is one of `points`; `own` (this process) is
+/// left out. The subcommand is the first word after the program that is not
+/// a flag.
+fn daemons_of(ps: &str, points: &[String], own: i32, names: &[String]) -> Vec<i32> {
+    let points: Vec<&str> = points.iter().map(|p| p.trim_end_matches('/')).collect();
+    let named = |prog: &str| names.iter().any(|n| prog == n || prog.strip_suffix(n.as_str()).is_some_and(|dir| dir.ends_with('/')));
+    ps.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid: i32 = words.next()?.parse().ok()?;
+            let prog = words.next()?;
+            if pid == own || !named(prog) {
+                return None;
+            }
+            let args: Vec<&str> = words.collect();
+            let sub = args.iter().find(|a| !a.starts_with('-'))?;
+            let at_point = args.iter().any(|a| points.contains(&a.trim_end_matches('/')));
+            (*sub == "mount" && at_point).then_some(pid)
+        })
+        .collect()
+}
+
+/// The `mount` daemons of `mountpoint` that run now, found by the name of
+/// their program ([`program_names`]).
+fn mount_daemons(mountpoint: &Path) -> Vec<i32> {
+    match Command::new("ps").args(["-axww", "-o", "pid=,command="]).output() {
+        Ok(out) => daemons_of(&String::from_utf8_lossy(&out.stdout), &points_of(mountpoint), std::process::id() as i32, &program_names()),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The daemons to wait for after the unmount, found before it: the `mount`
+/// processes of `mountpoint` ([`mount_daemons`]), and with `store`, the
+/// process whose pid the mount recorded in `ctl/mounted.lock`
+/// ([`crate::ctl::mount_pid`]). The pid does not depend on the name of the
+/// program or on the text of its arguments. This process is left out: a
+/// program that runs the mount on one of its threads gives no pid to wait for.
+fn daemons(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>) -> Vec<i32> {
+    let mut pids = mount_daemons(mountpoint);
+    let recorded = store.and_then(|s| crate::ctl::mount_pid(places, s)).and_then(|p| i32::try_from(p).ok());
+    if let Some(pid) = recorded
+        && is_single_other_pid(pid)
+        && !pids.contains(&pid)
+    {
+        pids.push(pid);
+    }
+    pids
+}
+
+/// True while `pid` runs. A zombie (exited, not reaped yet) does not run.
+fn runs(pid: i32) -> bool {
+    match Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output() {
+        Ok(out) => {
+            let stat = String::from_utf8_lossy(&out.stdout);
+            let stat = stat.trim();
+            !stat.is_empty() && !stat.starts_with('Z')
+        }
+        Err(_) => false,
+    }
+}
+
+/// Wait until each of `pids` has exited (a zombie counts as exited), at
+/// most `limit`. Returns the PIDs that still run.
+fn wait_exit(pids: &[i32], limit: Duration) -> Vec<i32> {
+    let t = Instant::now();
+    loop {
+        let left: Vec<i32> = pids.iter().copied().filter(|&p| runs(p)).collect();
+        if left.is_empty() || t.elapsed() >= limit {
+            return left;
+        }
+        thread::sleep(EXIT_POLL);
+    }
+}
+
+/// Wait until no mount holds the lock of `store` (`ctl/mounted.lock`)
+/// and no read-only mount holds its shared store lock, at most `limit`. A
+/// writable mount holds the first lock until its stop has ended, after the
+/// final commit and after its writer has given back the lease. True when both
+/// are free. The `ctl/` folder is the one of `places`.
+fn wait_store_free(places: &impl HostPlaces, store: &Path, limit: Duration) -> bool {
+    let t = Instant::now();
+    loop {
+        if !crate::ctl::mount_live(places, store) && !crate::header::store_lock_held(places, store) {
+            return true;
+        }
+        if t.elapsed() >= limit {
+            return false;
+        }
+        thread::sleep(EXIT_POLL);
+    }
+}
+
+/// After the unmount: wait until the daemon has exited. With `store`, first
+/// until the lock of the mount is free (the mount releases it at the end of
+/// its stop); then, also without `store`, until the `daemons` found before
+/// the unmount have exited: the process can hold more after the stop, until
+/// it exits (#433), and this also covers a file system with no `flock`. An
+/// error after `EXIT_WAIT` in all.
+///
+/// With no `store`, the daemons are found by the text of their arguments, so
+/// a mount point spelled otherwise at mount time (relative, or with spaces)
+/// is not found; `--store` is the reliable form: the mount records its pid
+/// in the lock of the mount.
+fn wait_daemon(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>, daemons: &[i32]) -> Result<(), Box<dyn std::error::Error>> {
+    let t = Instant::now();
+    if let Some(store) = store
+        && !wait_store_free(places, store, EXIT_WAIT)
+    {
+        return Err(format!(
+            "{} is unmounted, but {} is still in use {} s later: the SliceFS daemon has not exited. \
+             Wait for the daemon, or end it.",
+            mountpoint.display(),
+            store.display(),
+            EXIT_WAIT.as_secs()
+        )
+        .into());
+    }
+    let left = wait_exit(daemons, EXIT_WAIT.saturating_sub(t.elapsed()));
+    if !left.is_empty() {
+        return Err(format!(
+            "{} is unmounted, but the SliceFS daemon (pid {:?}) still runs {} s later. Wait for it, or end it.",
+            mountpoint.display(),
+            left,
+            EXIT_WAIT.as_secs()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+// ── Unit tests ────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    /// The services of a test: the defaults.
+    fn app() -> crate::App {
+        crate::App::new(crate::Config::default()).unwrap()
+    }
+
+    // #446: a path that is not mounted is an error, and the step that stops
+    // the processes with open files does not run.
+    #[test]
+    fn a_path_that_is_not_mounted_is_refused() {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(in_mount_table(dir.path()), Some(false));
+        assert_eq!(in_mount_table(Path::new("/")), Some(true), "the root is mounted");
+        let err = run_unmount(&app(), dir.path(), None).unwrap_err().to_string();
+        assert_eq!(err, not_mounted_text(dir.path()));
+        assert!(err.contains("is not mounted; no process was stopped"), "{err}");
+    }
+
+    // #446: the hint names a command of this platform.
+    #[test]
+    fn the_failure_hint_names_a_command_of_this_platform() {
+        let text = failed_text(Path::new("/mnt/x"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(text, "Failed to unmount /mnt/x. Try: sudo diskutil unmount force /mnt/x");
+        } else {
+            assert_eq!(text, "Failed to unmount /mnt/x. Try: sudo umount -l /mnt/x");
+            assert!(!text.contains("diskutil"), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_mount_points_of_mountinfo_are_decoded() {
+        let table = b"22 1 0:21 / / rw - ext4 /dev/sda1 rw\n\
+            36 22 0:30 / /mnt/a\\040b rw,nosuid - fuse.slicefs slicefs rw\n\
+            37 22 0:31 / /mnt/c\\134d rw - fuse x rw\n";
+        assert_eq!(mount_points_of(table), vec![b"/".to_vec(), b"/mnt/a b".to_vec(), b"/mnt/c\\d".to_vec()]);
+    }
+
+    #[test]
+    fn test_run_unmount_nonexistent_path_returns_error() {
+        // A non-existent path cannot be a mountpoint; all strategies should fail.
+        // On macOS without fusermount3/fusermount, or on Linux, this will fail.
+        // We just verify it does not panic.
+        let result = run_unmount(
+            &app(),
+            Path::new("/nonexistent/path/that/cannot/be/a/mountpoint"),
+            None,
+        );
+        let _ = result; // Ok or Err — both acceptable (CI may have permissive umount)
+    }
+
+    #[test]
+    fn only_the_server_of_the_mount_point_is_selected() {
+        let ps = "  101 /usr/local/bin/go-nfsv4 --backend fskit /tmp/a/mnt\n\
+                  102 /usr/local/bin/go-nfsv4 --backend smb /tmp/a/mnt2\n\
+                  103 /usr/local/bin/go-nfsv4 --backend smb /other/tmp/a/mnt\n\
+                  104 vim /tmp/a/mnt\n\
+                  105 go-nfsv4 --backend smb /private/tmp/a/mnt/\n";
+        let pts = vec!["/tmp/a/mnt".to_string(), "/private/tmp/a/mnt".to_string()];
+        assert_eq!(fuse_t_servers_of(ps, &pts), vec![101, 105]);
+        assert!(fuse_t_servers_of(ps, &["/nowhere".to_string()]).is_empty());
+    }
+
+    /// #196: a pid of 0, -1 or 1 (a process group, every process, init),
+    /// or our own pid, is never a server to end.
+    #[test]
+    fn fuse_t_servers_of_skips_pids_that_are_not_one_other_process() {
+        let me = std::process::id();
+        let ps = format!("0 /usr/local/bin/go-nfsv4 /mnt/a\n-1 go-nfsv4 /mnt/a\n1 go-nfsv4 /mnt/a\n{me} go-nfsv4 /mnt/a\n204 go-nfsv4 /mnt/a\n");
+        assert_eq!(fuse_t_servers_of(&ps, &["/mnt/a".to_string()]), vec![204]);
+        for bad in [0, -1, 1, me as i32] {
+            assert!(!is_single_other_pid(bad), "{bad}");
+            assert!(!signal_pid(bad, 0), "{bad}");
+        }
+        assert!(is_single_other_pid(204));
+    }
+
+    // ── wait for the daemon ──────────────────────────────────────────────────
+
+    #[test]
+    fn only_the_mount_daemons_of_the_mount_point_are_selected() {
+        let ps = "  201 /usr/local/bin/slicefs mount --store /s /tmp/a/mnt\n\
+                  202 slicefs mount /private/tmp/a/mnt/ --store /s\n\
+                  203 slicefs unmount /tmp/a/mnt\n\
+                  204 /usr/local/bin/slicefs mount --store /s /tmp/a/mnt2\n\
+                  205 vim /tmp/a/mnt\n\
+                  206 slicefs mount --store /s /tmp/a/mnt\n\
+                  207 slicefs --json mount /tmp/a/mnt\n";
+        let pts = vec!["/tmp/a/mnt".to_string(), "/private/tmp/a/mnt".to_string()];
+        let names = vec!["slicefs".to_string()];
+        assert_eq!(daemons_of(ps, &pts, 206, &names), vec![201, 202, 207]);
+        assert!(daemons_of(ps, &["/nowhere".to_string()], 0, &names).is_empty());
+    }
+
+    /// #433: the program name of a daemon must be one of the names, as the
+    /// whole name or as the file name after a folder.
+    #[test]
+    fn a_mount_daemon_is_selected_by_one_of_the_names_of_its_program() {
+        let ps = "  211 /opt/x/myfs mount --store /s /tmp/a/mnt
+                  212 myfs mount /tmp/a/mnt
+                  213 /opt/x/notmyfs mount /tmp/a/mnt
+                  214 /opt/x/myfs-2 mount /tmp/a/mnt
+                  215 /usr/local/bin/slicefs mount /tmp/a/mnt
+";
+        let pts = vec!["/tmp/a/mnt".to_string()];
+        let names = vec!["slicefs".to_string(), "myfs".to_string()];
+        assert_eq!(daemons_of(ps, &pts, 0, &names), vec![211, 212, 215]);
+        assert_eq!(daemons_of(ps, &pts, 0, &names[..1]), vec![215], "slicefs only");
+    }
+
+    /// #433: a program that embeds SliceFS has its own name. Its mount
+    /// daemon is found when the program that runs `unmount` has that name.
+    /// The test binary is such a program: its name is not `slicefs`.
+    #[test]
+    fn a_mount_daemon_of_this_program_under_another_name_is_selected() {
+        let exe = std::env::current_exe().unwrap();
+        assert_ne!(exe.file_name().unwrap(), "slicefs");
+        let ps = format!(
+            "  301 {} mount --store /s /tmp/a/mnt\n\
+             302 /opt/other/program mount --store /s /tmp/a/mnt\n",
+            exe.display()
+        );
+        let pts = vec!["/tmp/a/mnt".to_string()];
+        assert_eq!(daemons_of(&ps, &pts, 0, &program_names()), vec![301]);
+    }
+
+    /// #433: with `--store`, the daemon is the process whose pid the mount
+    /// recorded in `ctl/mounted.lock`, whatever the name of its program.
+    /// This process is not a daemon to wait for: it would wait for itself.
+    #[test]
+    fn with_a_store_the_recorded_pid_is_a_daemon_to_wait_for() {
+        let dir = TempDir::new().unwrap();
+        let held = crate::ctl::prepare(&app(), dir.path()).unwrap();
+        let mp = Path::new("/nonexistent/no/mount/here");
+        assert!(daemons(&app(), mp, Some(dir.path())).is_empty(), "no pid recorded");
+        // A pid that is not the pid of this process (no process needs to run).
+        let other = std::process::id() + 1;
+        crate::ctl::record_pid(held.mounted_lock().unwrap(), other).unwrap();
+        assert_eq!(daemons(&app(), mp, Some(dir.path())), vec![other as i32]);
+        assert!(daemons(&app(), mp, None).is_empty(), "no store: no recorded pid");
+        crate::ctl::record_pid(held.mounted_lock().unwrap(), std::process::id()).unwrap();
+        assert!(daemons(&app(), mp, Some(dir.path())).is_empty(), "this process is left out");
+        drop(held);
+    }
+
+    /// A daemon that exited but is not reaped yet (a zombie) counts as
+    /// exited; one that still runs is reported after the limit. The test
+    /// reaps the quick child only after the wait, so it is a zombie in the
+    /// wait: a zombie that counted as running would be in the list at the limit.
+    #[test]
+    fn the_wait_ends_when_the_process_exits() {
+        let mut quick = Command::new("sleep").arg("0.2").spawn().unwrap();
+        let left = wait_exit(&[quick.id() as i32], Duration::from_secs(10));
+        assert!(left.is_empty(), "the process exited, and a zombie counts as exited: {left:?}");
+        quick.wait().unwrap();
+
+        let mut slow = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = slow.id() as i32;
+        assert_eq!(wait_exit(&[pid], Duration::from_millis(300)), vec![pid], "still running after the limit");
+        slow.kill().unwrap();
+        slow.wait().unwrap();
+    }
+
+    /// A read-only mount holds the shared store lock; a writable mount holds
+    /// `mounted.lock` to the end of its stop. The wait ends when both are free.
+    #[test]
+    fn the_wait_ends_when_the_store_and_server_locks_are_free() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let dir = TempDir::new().unwrap();
+        let reader = crate::header::lock_read_mount(&app, dir.path()).unwrap();
+        let server = crate::ctl::prepare(&app, dir.path()).unwrap();
+        assert!(!wait_store_free(&app, dir.path(), Duration::from_millis(300)), "held: not free after the limit");
+        let h = std::thread::spawn(move || {
+            // real time: fixed wait (other-process): frees the lock of another holder after the wait began (flock waits are real time)
+            std::thread::sleep(Duration::from_millis(200));
+            drop(server);
+            // real time: fixed wait (other-process): frees the lock of another holder after the wait began (flock waits are real time)
+            std::thread::sleep(Duration::from_millis(200));
+            drop(reader);
+        });
+        assert!(wait_store_free(&app, dir.path(), Duration::from_secs(10)), "free after both holders end");
+        h.join().unwrap();
+    }
+
+    /// A store with no mount is free at once.
+    #[test]
+    fn a_store_with_no_mount_is_free() {
+        let dir = TempDir::new().unwrap();
+        assert!(wait_store_free(&app(), dir.path(), Duration::from_millis(1)));
+    }
+
+    // ── kill_processes_at_mountpoint ─────────────────────────────────────────
+
+    #[test]
+    fn test_kill_processes_at_mountpoint_nonexistent_path_does_not_panic() {
+        // lsof will find no processes for a nonexistent path; should not panic.
+        kill_processes_at_mountpoint(Path::new("/nonexistent/path/no_procs_here"));
+    }
+
+    #[test]
+    fn test_kill_processes_at_mountpoint_temp_dir_does_not_panic() {
+        // Even with a real existing directory, kill_processes_at_mountpoint must
+        // not panic if no processes have open files there.
+        let dir = TempDir::new().unwrap();
+        kill_processes_at_mountpoint(dir.path());
+    }
+
+    // ── try_force_unmount ────────────────────────────────────────────────────
+
+    #[test]
+    fn test_try_force_unmount_nonexistent_path_returns_false() {
+        // A non-mounted path should cause all force-unmount strategies to fail.
+        let result = try_force_unmount(Path::new("/nonexistent/path/not_mounted"));
+        // We don't assert false here because diskutil/umount behavior varies;
+        // just ensure no panic occurs. On macOS, diskutil unmount force on a
+        // non-mounted path will fail (returns false). On Linux, umount -l also fails.
+        let _ = result;
+    }
+
+    // ── run_unmount error path ───────────────────────────────────────────────
+
+    #[test]
+    fn test_run_unmount_with_nonexistent_store_cleans_nothing() {
+        // run_unmount with a store path that no mount holds should not panic.
+        let dir = TempDir::new().unwrap();
+        let result = run_unmount(
+            &app(),
+            Path::new("/nonexistent/not_a_mountpoint"),
+            Some(dir.path()),
+        );
+        // Either Ok or Err is valid (platform-dependent), just no panic.
+        let _ = result;
+    }
+
+    #[test]
+    fn test_run_unmount_returns_error_message_with_path() {
+        // The error message from run_unmount should contain the mountpoint path.
+        let mp = Path::new("/nonexistent/path/that/cannot/be/mounted");
+        let result = run_unmount(&app(), mp, None);
+        if let Err(e) = result {
+            let msg = e.to_string();
+            assert!(
+                msg.contains("nonexistent") || msg.contains("Failed"),
+                "error message should reference the path or 'Failed', got: {}", msg
+            );
+        }
+        // If Ok (some systems may accept umount on nonexistent paths), that is also acceptable.
+    }
+}

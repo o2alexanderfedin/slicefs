@@ -1,0 +1,8 @@
+# Config of `cargo audit` (REL-03, #187), run by the job audit of
+# .github/workflows/release.yml through scripts/release/audit-check.sh.
+#
+# Rule: an id in `ignore` needs a # comment line directly above it that says
+# why it is safe to ignore. scripts/release/audit-check.sh --reasons checks the
+# rule on every pull request. Put each id on its own line.
+[advisories]
+ignore = []

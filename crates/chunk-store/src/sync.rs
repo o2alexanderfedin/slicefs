@@ -26,6 +26,7 @@ use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
 use crate::lock_stats::Site;
+use storage_engine::{Clock, SliceScope, SystemClock};
 
 #[cfg(not(loom))]
 pub use parking_lot::WaitTimeoutResult;
@@ -200,7 +201,7 @@ pub mod raw {
 ///   time).
 /// - The same rank for `Stripe` needs a strictly greater key (stripes in
 ///   ascending order).
-/// - The same rank may nest for `Short` and `Store`.
+/// - The same rank may nest for `Short`, `Apply` and `Store`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rank {
     /// The head lock of a mount (`SliceFsFilesystem::hold_head` in
@@ -222,8 +223,14 @@ pub enum Rank {
     Cell = 4,
     /// A short map lock (handles, orphans, cell map shards, readers map).
     Short = 5,
+    /// The apply lock of the metadata store (`flush_trees` and `begin_commit`
+    /// hold it across reads and puts of tree nodes). It is below `Store`, so
+    /// the front of the engine (`assert_none_at_least(Rank::Store)`) can run
+    /// under it: a node read or put under this lock calls the engine, which
+    /// can wait for a backend. No other lock has this rank.
+    Apply = 6,
     /// Store internals (metadata store, WAL, chunk store).
-    Store = 6,
+    Store = 7,
 }
 
 /// The debug-build stack of locks held by this thread.
@@ -254,7 +261,7 @@ mod track {
                     match rank {
                         Rank::Head | Rank::Gate | Rank::Rename | Rank::Cell => true,
                         Rank::Stripe => key <= top_key,
-                        Rank::Short | Rank::Store => false,
+                        Rank::Short | Rank::Apply | Rank::Store => false,
                     }
                 };
                 if bad {
@@ -399,6 +406,23 @@ pub mod rank {
         }
     }
 }
+
+/// Panic when this thread holds a lock of `rank` or a higher rank (INT-06). The
+/// engine front calls it with `Rank::Store` at each entry: a call into the
+/// engine can wait for a backend, so no store lock may be held then. A no-op in
+/// a release build.
+#[cfg(all(debug_assertions, not(loom)))]
+pub fn assert_none_at_least(rank: Rank) {
+    if let Some((held, key)) = track::held().into_iter().find(|e| e.0 >= rank) {
+        panic!("lock rank violation: store call while holding {held:?}/{key}");
+    }
+}
+
+/// Panic when this thread holds a lock of `rank` or a higher rank. A no-op in
+/// this build.
+#[cfg(any(not(debug_assertions), loom))]
+#[inline(always)]
+pub fn assert_none_at_least(_rank: Rank) {}
 
 // ── Timing ───────────────────────────────────────────────────────────────────
 
@@ -661,12 +685,112 @@ impl Condvar {
     }
 }
 
+// ── SyncWait ─────────────────────────────────────────────────────────────────
+
+/// The end of a background sync: one thread calls [`SyncWait::done`], others
+/// wait for it. Used by the write-ahead log and the write log of the file
+/// system.
+#[derive(Clone)]
+pub struct SyncWait(std::sync::Arc<(Mutex<bool>, Condvar)>);
+
+impl Default for SyncWait {
+    fn default() -> Self {
+        SyncWait(std::sync::Arc::new((Mutex::new(Rank::Store, false), Condvar::new())))
+    }
+}
+
+impl SyncWait {
+    /// Mark the sync as ended.
+    pub fn done(&self) {
+        *self.0 .0.lock() = true;
+        self.0 .1.notify_all();
+    }
+
+    /// True if the sync has ended.
+    pub fn is_done(&self) -> bool {
+        *self.0 .0.lock()
+    }
+
+    /// Wait until the sync has ended.
+    pub fn wait(&self) {
+        let mut d = self.0 .0.lock();
+        while !*d {
+            self.0 .1.wait(&mut d);
+        }
+    }
+
+    /// Wait until the sync has ended, at most `limit` of `clock`. True if it
+    /// ended. On a clock that a test moves, the wait reads the clock again
+    /// after each slice (see [`SliceScope`]).
+    pub fn wait_on(&self, clock: &dyn Clock, limit: Duration) -> bool {
+        // The whole wait in one scope.
+        let scope = SliceScope::new(clock);
+        let until = clock.now().saturating_add(limit);
+        let mut d = self.0 .0.lock();
+        while !*d {
+            let left = until.saturating_sub(clock.now());
+            if left.is_zero() {
+                return false;
+            }
+            self.0 .1.wait_for(&mut d, scope.slice(left));
+        }
+        true
+    }
+
+    /// Wait until the sync has ended, at most `limit` of the system clock.
+    /// True if it ended.
+    pub fn wait_timeout(&self, limit: Duration) -> bool {
+        self.wait_on(&SystemClock::default(), limit)
+    }
+}
+
 #[cfg(all(test, debug_assertions, not(loom)))]
 mod tests {
     use super::*;
     use std::sync::Arc;
 
     const BAD: &str = "lock rank violation";
+
+    /// Marks a `SyncWait` as ended when dropped, also at a failed assert: a
+    /// waiter thread of a test does not wait on.
+    struct DoneOnDrop<'a>(&'a SyncWait);
+
+    impl Drop for DoneOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.done();
+        }
+    }
+
+    /// `wait_on` waits on the given clock: with no `done`, it returns false
+    /// when the manual clock passes the limit, with no real wait of the
+    /// limit; after `done` it returns true at once. `wait_timeout` (the
+    /// system clock) is unchanged.
+    #[test]
+    fn wait_on_ends_at_the_limit_of_the_clock() {
+        use std::time::Instant;
+        use storage_engine::ManualClock;
+        let manual = ManualClock::new();
+        let w = SyncWait::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let _end = DoneOnDrop(&w);
+            let (w, manual) = (&w, &manual);
+            s.spawn(move || tx.send(w.wait_on(manual.as_ref(), Duration::from_secs(1))).unwrap());
+            // The waiter has its deadline on the clock before the clock moves.
+            let start = Instant::now();
+            while manual.next_deadline() != Some(Duration::from_secs(1)) {
+                assert!(start.elapsed() < Duration::from_secs(5), "the waiter does not wait on the manual clock");
+                std::thread::yield_now();
+            }
+            manual.advance(Duration::from_secs(1));
+            let r = rx.recv_timeout(Duration::from_secs(5)).expect("the wait ends when the clock passes its limit");
+            assert!(!r, "no done: the wait timed out");
+        });
+        // `_end` marked it done.
+        assert!(w.wait_on(manual.as_ref(), Duration::from_secs(1)), "after done the wait ends at once");
+        assert!(w.wait_timeout(Duration::from_secs(1)), "wait_timeout sees done");
+        assert!(!SyncWait::default().wait_timeout(Duration::ZERO), "a zero limit with no done is false");
+    }
 
     #[test]
     fn short_then_store_passes() {
@@ -736,6 +860,37 @@ mod tests {
         let b = Mutex::new(Rank::Rename, ());
         let _a = a.lock();
         let _b = b.lock();
+    }
+
+    #[test]
+    fn apply_sits_between_short_and_store() {
+        let (s, a, st) = (Mutex::new(Rank::Short, ()), Mutex::new(Rank::Apply, ()), Mutex::new(Rank::Store, ()));
+        let (_s, _a, _st) = (s.lock(), a.lock(), st.lock());
+        assert_eq!(rank::held(), [(Rank::Short, 0), (Rank::Apply, 0), (Rank::Store, 0)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "lock rank violation")]
+    fn apply_after_store_panics() {
+        let (a, st) = (Mutex::new(Rank::Apply, ()), Mutex::new(Rank::Store, ()));
+        let _st = st.lock();
+        let _a = a.lock();
+    }
+
+    #[test]
+    fn a_store_call_may_run_under_the_apply_lock() {
+        let a = Mutex::new(Rank::Apply, ());
+        let _a = a.lock();
+        // The front calls this at each entry (INT-06): Apply is below Store.
+        super::assert_none_at_least(Rank::Store);
+    }
+
+    #[test]
+    #[should_panic(expected = "store call while holding")]
+    fn a_store_call_under_a_store_lock_panics() {
+        let st = Mutex::new(Rank::Store, ());
+        let _st = st.lock();
+        super::assert_none_at_least(Rank::Store);
     }
 
     #[test]

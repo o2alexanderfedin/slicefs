@@ -1,0 +1,6 @@
+#!/bin/bash
+# A logging wrapper of git for publish.sh --self-test: it writes one line per
+# call to STUB_LOG and then runs the real git (STUB_REAL_GIT). The remote is a
+# local bare repo, so nothing reaches the network.
+[ -n "${STUB_LOG:-}" ] && echo "git $*" >> "$STUB_LOG"
+exec "${STUB_REAL_GIT:?STUB_REAL_GIT is not set}" "$@"

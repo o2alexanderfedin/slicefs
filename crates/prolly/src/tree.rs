@@ -100,7 +100,7 @@ impl LevelWriter {
 
     pub fn push_leaf(
         &mut self,
-        store: &ChunkStore,
+        ctx: &Ctx,
         cfg: &Config,
         key: &[u8],
         value: &[u8],
@@ -112,7 +112,7 @@ impl LevelWriter {
         self.leaf.push((key.to_vec(), value.to_vec()));
         self.count += 1;
         if cut {
-            self.flush(store, stats)
+            self.flush(ctx, stats)
         } else {
             Ok(None)
         }
@@ -120,7 +120,7 @@ impl LevelWriter {
 
     pub fn push_child(
         &mut self,
-        store: &ChunkStore,
+        ctx: &Ctx,
         cfg: &Config,
         child: Child,
         stats: &mut BuildStats,
@@ -131,14 +131,15 @@ impl LevelWriter {
         self.count += child.count;
         self.children.push(child);
         if cut {
-            self.flush(store, stats)
+            self.flush(ctx, stats)
         } else {
             Ok(None)
         }
     }
 
-    /// Writes the node in progress, if any.
-    pub fn flush(&mut self, store: &ChunkStore, stats: &mut BuildStats) -> Result<Option<NodeRef>> {
+    /// Writes the node in progress, if any, as an object of the kind of the
+    /// context (its links are the children, or the values of a leaf).
+    pub fn flush(&mut self, ctx: &Ctx, stats: &mut BuildStats) -> Result<Option<NodeRef>> {
         if self.is_empty() {
             return Ok(None);
         }
@@ -149,7 +150,7 @@ impl LevelWriter {
             let b = encode_internal(self.level, &self.children);
             (b, self.children.pop().map(|c| c.last_key).unwrap_or_default())
         };
-        let id = store.put(&bytes)?;
+        let id = ctx.store.put_kind(ctx.kind, &bytes)?;
         stats.nodes_written += 1;
         stats.bytes_written += bytes.len() as u64;
         if self.level == 0 {
@@ -171,6 +172,8 @@ impl LevelWriter {
 /// node in progress per level: memory is O(depth x node_max).
 pub struct Builder<'s> {
     store: &'s ChunkStore,
+    /// The kind of the nodes (see [`Ctx::with_kind`]); 0 for a plain tree.
+    kind: u8,
     cfg: Config,
     /// The level of `levels[0]`.
     base: u8,
@@ -193,6 +196,7 @@ impl<'s> Builder<'s> {
     pub(crate) fn with_level(store: &'s ChunkStore, cfg: Config, level: u8) -> Self {
         Self {
             store,
+            kind: 0,
             cfg,
             base: level,
             levels: vec![LevelWriter::new(level)],
@@ -201,6 +205,18 @@ impl<'s> Builder<'s> {
             last_pushed: None,
             stats: BuildStats::default(),
         }
+    }
+
+    /// The same builder, with its nodes written as objects of `kind` (the
+    /// engine records their links with it, see `Ctx::with_kind`).
+    #[must_use]
+    pub fn with_kind(mut self, kind: u8) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    fn ctx(&self) -> Ctx<'s> {
+        Ctx::uncached(self.store).with_kind(self.kind)
     }
 
     fn check_order(&mut self, key: &[u8]) -> Result<()> {
@@ -229,7 +245,8 @@ impl<'s> Builder<'s> {
             return Err(Error::EntryTooLarge { len, max: self.cfg.max_entry() });
         }
         self.check_order(key)?;
-        let r = self.levels[0].push_leaf(self.store, &self.cfg, key, value, &mut self.stats)?;
+        let ctx = self.ctx();
+        let r = self.levels[0].push_leaf(&ctx, &self.cfg, key, value, &mut self.stats)?;
         self.stats.entries += 1;
         self.cascade(0, r)?;
         self.note_high_water();
@@ -245,7 +262,8 @@ impl<'s> Builder<'s> {
         self.last_pushed = Some(r.id);
         self.stats.entries += r.count;
         let child = Child { last_key: r.last_key, id: r.id, count: r.count };
-        let out = self.levels[0].push_child(self.store, &self.cfg, child, &mut self.stats)?;
+        let ctx = self.ctx();
+        let out = self.levels[0].push_child(&ctx, &self.cfg, child, &mut self.stats)?;
         self.cascade(0, out)?;
         self.note_high_water();
         Ok(())
@@ -258,6 +276,7 @@ impl<'s> Builder<'s> {
 
     /// Pushes a node written by `levels[i]` up, level by level.
     fn cascade(&mut self, mut i: usize, mut r: Option<NodeRef>) -> Result<()> {
+        let ctx = self.ctx();
         while let Some(n) = r {
             i += 1;
             if self.levels.len() == i {
@@ -265,7 +284,7 @@ impl<'s> Builder<'s> {
                 self.levels.push(LevelWriter::new(level));
             }
             let child = Child { last_key: n.last_key, id: n.id, count: n.count };
-            r = self.levels[i].push_child(self.store, &self.cfg, child, &mut self.stats)?;
+            r = self.levels[i].push_child(&ctx, &self.cfg, child, &mut self.stats)?;
         }
         Ok(())
     }
@@ -279,14 +298,15 @@ impl<'s> Builder<'s> {
             // One node in: it is the root (its level holds no cut).
             let root = match self.last_pushed {
                 Some(id) => id,
-                None => empty_root(self.store)?,
+                None => empty_root_in(&self.ctx())?,
             };
             self.stats.depth = if self.pushed == 1 { self.base } else { 1 };
             return Ok((root, self.stats));
         }
         let mut i = 0;
         loop {
-            let r = self.levels[i].flush(self.store, &mut self.stats)?;
+            let ctx = self.ctx();
+            let r = self.levels[i].flush(&ctx, &mut self.stats)?;
             self.cascade(i, r)?;
             let lw = &self.levels[i];
             match (lw.emitted, lw.first) {
@@ -297,7 +317,7 @@ impl<'s> Builder<'s> {
                 (0, _) => {
                     // No entries at all (only level 0 can write nothing).
                     self.stats.depth = 1;
-                    return Ok((empty_root(self.store)?, self.stats));
+                    return Ok((empty_root_in(&self.ctx())?, self.stats));
                 }
                 _ => i += 1,
             }
@@ -311,9 +331,15 @@ impl<'s> Builder<'s> {
 /// writes the old entries again.
 const READ_CFG: Config = Config::READ;
 
-/// The root of the empty map: the empty leaf object.
+/// The root of the empty map: the empty leaf object. It has no links, so it
+/// is the same object under every kind: this gives it kind 0 (a plain put).
 pub fn empty_root(store: &ChunkStore) -> Result<ObjectId> {
-    Ok(store.put(&encode_leaf(&[]))?)
+    empty_root_in(&Ctx::uncached(store))
+}
+
+/// The empty leaf, written as an object of the kind of `ctx`.
+pub(crate) fn empty_root_in(ctx: &Ctx) -> Result<ObjectId> {
+    Ok(ctx.store.put_kind(ctx.kind, &encode_leaf(&[]))?)
 }
 
 /// Builds a tree from entries in strictly ascending key order.

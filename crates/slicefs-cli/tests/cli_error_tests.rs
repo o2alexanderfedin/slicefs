@@ -56,7 +56,7 @@ fn gc_of_a_missing_store_is_an_error() {
 #[test]
 fn rehash_of_a_missing_store_is_an_error() {
     let dir = TempDir::new().unwrap();
-    check_error("rehash", &["rehash", "--to", "sha256", s(&dir.path().join("no-store"))]);
+    check_error("rehash", &["rehash", "--to", "sha256", s(&dir.path().join("no-store")), s(&dir.path().join("copy"))]);
 }
 
 #[test]

@@ -1,0 +1,1 @@
+Linux x86_64, local host, 32 CPUs, Intel(R) Xeon(R) W-3245 CPU @ 3.20GHz

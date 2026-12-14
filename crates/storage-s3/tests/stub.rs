@@ -1,19 +1,23 @@
 //! The backend on a small S3 server in this process. No Docker is needed.
+//!
+//! The waits between tries run on a runtime with `start_paused`: they cost no
+//! real time.
 
 mod common;
 #[path = "common/stub.rs"]
 mod stub_server;
 
-use common::{config, handle, shared};
+use common::{config, paused_shared, paused_store, tokio_now};
 use std::time::Duration;
 use storage::conformance as c;
-use storage::{ErrorKind, PackId, Packs, Result, RetireList, RootKey, Roots, Version};
+use std::io::{Read, Write};
+use storage::{ErrorKind, PackName, Result, SharedPacks, SnapName, Space, Values, Version};
 use storage_s3::{S3Config, S3Store};
 use stub_server::{error, ok, reply, Object, Reply, Store, Stub};
 
 fn setup() -> (Stub, S3Store) {
     let stub = Stub::start();
-    let s = S3Store::connect(config(&stub.url, "a", "b")).unwrap();
+    let (s, _) = paused_store(config(&stub.url, "a", "b"));
     (stub, s)
 }
 
@@ -25,15 +29,11 @@ fn fails<T>(r: Result<T>, kind: ErrorKind) {
     }
 }
 
-fn id(num: u64, len: u64) -> PackId {
-    PackId { num, len }
-}
-
-fn read(s: &S3Store, id: PackId) -> Vec<u8> {
-    let mut b = vec![0; 100];
-    let n = s.read(id, 0, &mut b).unwrap();
-    b.truncate(n);
-    b
+fn name(num: u64, len: u64) -> PackName {
+    PackName {
+        key: c::test_key(num, &[]),
+        len,
+    }
 }
 
 /// Another writer, which has its own mark.
@@ -45,38 +45,116 @@ fn other(s: &mut Store, key: &str) {
 }
 
 #[test]
-fn conformance() {
-    let stub = Stub::start();
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = config(&stub.url, "a", "b");
-    handle(&cfg).0.barrier().unwrap();
-    S3Store::connect(cfg.clone())
-        .unwrap()
-        .create_bucket()
-        .unwrap();
-    c::store(&|| handle(&cfg), dir.path(), 3);
-    let mut cfg = cfg;
-    cfg.prefix.push('x');
-    c::root_create_race(&|| handle(&cfg));
-}
-
-#[test]
 fn shared_conformance() {
     let stub = Stub::start();
     let cfg = config(&stub.url, "a", "b");
-    c::shared(&|| shared(&cfg), true);
+    c::shared(&|| paused_shared(&cfg), true);
+    // D-08, D-16: each PUT of a pack is create-once, at `PREFIX/pack/<h2>/<hex>`,
+    // and no pack key got two PUTs that stored.
+    let packs: Vec<_> = stub.puts().into_iter().filter(|p| p.key.contains("/pack/")).collect();
+    assert!(packs.len() > 5, "{packs:?}");
+    let mut stored = std::collections::BTreeSet::new();
+    for p in &packs {
+        assert_eq!(p.if_none_match.as_deref(), Some("*"), "{p:?}");
+        assert_eq!(p.if_match, None, "{p:?}");
+        let path = p.key.strip_prefix(&format!("{}/pack/", cfg.prefix)).unwrap();
+        assert!(storage::PackKey::of_path(path).is_some(), "{p:?}");
+        assert!(!p.stored || stored.insert(p.key.clone()), "a second PUT stored {p:?}");
+    }
+    assert!(packs.iter().any(|p| !p.stored), "the conformance writes a key twice");
+}
+
+/// The S3 backend skips keys of another form under `PREFIX/snap/`.
+#[test]
+fn snapshot_object_conformance() {
+    let stub = Stub::start();
+    let cfg = config(&stub.url, "a", "b");
+    let (s, _) = paused_store(cfg.clone());
+    let spools = tempfile::tempdir().unwrap();
+    let stray = || {
+        let key = c::test_key(7, b"stray").to_string();
+        let wrong = if &key[2..4] == "00" { "01" } else { "00" };
+        for bad in [
+            "x".to_string(),
+            "ab/x".to_string(),
+            format!("{wrong}/{key}"),
+            format!("{}/{}", &key[2..4], key.to_uppercase()),
+            format!("{}/{key}/x", &key[2..4]),
+        ] {
+            let at = format!("{}/snap/{bad}", cfg.prefix);
+            let status = raw_put(&stub.url, &cfg.bucket, &at, b"x");
+            assert!(status.contains(" 200 "), "{status}");
+        }
+    };
+    c::snap_objects(&s, spools.path(), &stray);
+}
+
+/// Sends a PUT of `body` to `key` with `If-None-Match: *`, past the client,
+/// and gives the status line of the answer.
+fn raw_put(url: &str, bucket: &str, key: &str, body: &[u8]) -> String {
+    let addr = url.strip_prefix("http://").unwrap();
+    let mut conn = std::net::TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let head = format!(
+        "PUT /{bucket}/{key} HTTP/1.1\r\nhost: {addr}\r\nif-none-match: *\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    conn.write_all(head.as_bytes()).unwrap();
+    conn.write_all(body).unwrap();
+    let mut answer = String::new();
+    conn.read_to_string(&mut answer).unwrap();
+    answer.lines().next().unwrap_or_default().to_string()
+}
+
+/// D-08, D-16: a pack key is written once. A second PUT of the key with other
+/// bytes gets 412, and the first bytes stay. A second write through the
+/// backend gives an error, not Ok: its read-back finds no mark of its own.
+#[test]
+fn a_second_put_of_a_pack_key_is_refused() {
+    let stub = Stub::start();
+    let cfg = config(&stub.url, "a", "b");
+    let (s, _) = paused_store(cfg.clone());
+    let p = name(1, 3);
+    SharedPacks::write(&s, p, b"abc").unwrap();
+    let key = format!("{}/pack/{}", cfg.prefix, p.key.path());
+    assert!(stub.objects_have(&key), "the key is PREFIX/pack/<h2>/<hex>");
+    let status = raw_put(&stub.url, &cfg.bucket, &key, b"xyz");
+    assert!(status.contains(" 412 "), "{status}");
+    let mut b = [0; 3];
+    assert_eq!(SharedPacks::read(&s, p, 0, &mut b).unwrap(), 3);
+    assert_eq!(&b, b"abc");
+    fails(SharedPacks::write(&s, p, b"xyz"), ErrorKind::AlreadyExists);
+    assert_eq!(SharedPacks::read(&s, p, 0, &mut b).unwrap(), 3);
+    assert_eq!(&b, b"abc");
+    let stored: Vec<bool> = stub.puts().iter().filter(|q| q.key == key).map(|q| q.stored).collect();
+    assert_eq!(stored, [true, false, false]);
+}
+
+/// D-16: the answer of a pack PUT is lost after the store took it. The
+/// read-back finds the mark of this write, so the write gives Ok.
+#[test]
+fn a_lost_answer_on_a_pack_is_found_by_its_mark() {
+    let (stub, s) = setup();
+    let p = name(2, 3);
+    stub.fault("PUT ", |s, r| {
+        s.answer(r);
+        None
+    });
+    SharedPacks::write(&s, p, b"abc").unwrap();
+    assert_eq!(stub.faults_left(), 0);
+    let mut b = [0; 3];
+    assert_eq!(SharedPacks::read(&s, p, 0, &mut b).unwrap(), 3);
+    assert_eq!(&b, b"abc");
+    let puts = stub.puts();
+    assert_eq!(puts.len(), 1, "the request is sent one time: {puts:?}");
+    assert!(puts[0].stored && puts[0].if_none_match.as_deref() == Some("*"));
 }
 
 /// A pack name is sent one time, whatever the answer is.
 #[test]
 fn a_shared_pack_is_sent_one_time() {
-    use storage::{PackName, SharedPacks, WriterId};
     let (stub, s) = setup();
-    let name = |num| PackName {
-        writer: WriterId(1),
-        num,
-        len: 3,
-    };
+    let name = |num| name(num, 3);
     let puts = |stub: &Stub| stub.seen().iter().filter(|r| r.starts_with("PUT")).count();
     for (n, fault) in lost_answers().into_iter().enumerate() {
         stub.fault("PUT ", fault);
@@ -116,7 +194,7 @@ fn the_keys_are_in_no_error() {
     let stub = Stub::start();
     let s = S3Store::connect(config(&stub.url, "ACCESSKEYTEXT", "SECRETKEYTEXT")).unwrap();
     stub.fault("PUT ", |_, _| Some(error("403 Forbidden", "AccessDenied")));
-    let a = s.write(id(1, 1), b"a").unwrap_err();
+    let a = SharedPacks::write(&s, name(1, 1), b"a").unwrap_err();
     drop(stub);
     for text in [a.to_string(), format!("{a:?}")] {
         assert!(!text.contains("KEYTEXT"), "{text}");
@@ -224,29 +302,13 @@ fn lost_answers() -> Vec<fn(&mut Store, &stub_server::Request) -> Option<Reply>>
 fn a_write_with_a_lost_answer_is_found_by_its_mark() {
     for (n, fault) in lost_answers().into_iter().enumerate() {
         let (stub, s) = setup();
-        let a = id(1, 3);
         stub.fault("PUT ", fault);
-        s.write(a, b"abc").unwrap();
-        assert_eq!(read(&s, a), b"abc", "{n}");
-
-        let b = id(2, 0);
-        let mut w = s.begin(b).unwrap();
+        let v = Values::swap(&s, Space::Name, "k", None, b"one").unwrap();
         stub.fault("PUT ", fault);
-        // A part is only sent again.
-        s.part(&mut w, b"part").ok();
-        if w.tags.is_empty() {
-            s.part(&mut w, b"part").unwrap();
-        }
-        stub.fault("POST ", fault);
-        s.finish(&w).unwrap();
-        assert_eq!(read(&s, b), b"part", "{n}");
-
-        stub.fault("PUT ", fault);
-        let v = s.swap(RootKey::Head, None, b"one").unwrap();
-        stub.fault("PUT ", fault);
-        let v2 = s.swap(RootKey::Head, Some(&v), b"two").unwrap();
+        let v2 = Values::swap(&s, Space::Name, "k", Some(&v), b"two").unwrap();
         assert_ne!(v, v2);
-        assert_eq!(s.get(RootKey::Head).unwrap(), Some((b"two".to_vec(), v2)));
+        let got = Values::get(&s, Space::Name, "k").unwrap();
+        assert_eq!(got, Some((b"two".to_vec(), v2)), "{n}");
         assert_eq!(stub.faults_left(), 0, "{n}");
     }
 }
@@ -256,18 +318,12 @@ fn a_write_that_was_lost_on_its_way_is_made_again() {
     let (stub, s) = setup();
     let never = |_: &mut Store, _: &stub_server::Request| None;
     stub.fault("PUT ", never);
-    s.write(id(1, 3), b"abc").unwrap();
-    let mut w = s.begin(id(2, 0)).unwrap();
+    let v = Values::swap(&s, Space::Name, "k", None, b"1").unwrap();
     stub.fault("PUT ", never);
-    s.part(&mut w, b"abc").unwrap();
-    stub.fault("POST ", never);
-    s.finish(&w).unwrap();
-    stub.fault("PUT ", never);
-    let v = s.swap(RootKey::Head, None, b"1").unwrap();
-    stub.fault("PUT ", never);
-    s.swap(RootKey::Head, Some(&v), b"2").unwrap();
+    Values::swap(&s, Space::Name, "k", Some(&v), b"2").unwrap();
     assert_eq!(stub.faults_left(), 0);
-    assert_eq!(read(&s, id(2, 0)), b"abc");
+    let got = Values::get(&s, Space::Name, "k").unwrap();
+    assert_eq!(got.map(|(v, _)| v), Some(b"2".to_vec()));
 }
 
 /// The work of this call was done, and then another writer came. Nobody can
@@ -275,27 +331,27 @@ fn a_write_that_was_lost_on_its_way_is_made_again() {
 #[test]
 fn a_swap_that_can_have_worked_is_never_a_plain_conflict() {
     let (stub, s) = setup();
-    let v = s.swap(RootKey::Head, None, b"1").unwrap();
+    let v = Values::swap(&s, Space::Name, "k", None, b"1").unwrap();
     stub.fault("PUT ", |s, r| {
         s.answer(r);
         other(s, &r.key);
         None
     });
-    fails(s.swap(RootKey::Head, Some(&v), b"2"), ErrorKind::Ambiguous);
+    fails(Values::swap(&s, Space::Name, "k", Some(&v), b"2"), ErrorKind::Ambiguous);
     // The same with a clear answer is a conflict.
     fails(
-        s.swap(RootKey::Head, Some(&v), b"3"),
+        Values::swap(&s, Space::Name, "k", Some(&v), b"3"),
         ErrorKind::CasConflict,
     );
     // No answer at all, and then a clear one.
     let (stub, s) = setup();
-    let v = s.swap(RootKey::Head, None, b"1").unwrap();
+    let v = Values::swap(&s, Space::Name, "k", None, b"1").unwrap();
     stub.fault("PUT ", |_, _| None);
     stub.fault("PUT ", |s, r| {
         other(s, &r.key);
         Some(error("412 Precondition Failed", "PreconditionFailed"))
     });
-    fails(s.swap(RootKey::Head, Some(&v), b"2"), ErrorKind::Ambiguous);
+    fails(Values::swap(&s, Space::Name, "k", Some(&v), b"2"), ErrorKind::Ambiguous);
     // The look after the write fails too.
     for answer in [
         |_: &mut Store, _: &stub_server::Request| None,
@@ -306,106 +362,127 @@ fn a_swap_that_can_have_worked_is_never_a_plain_conflict() {
         let (stub, s) = setup();
         stub.fault("PUT ", answer);
         stub.fault("GET ", |_, _| Some(error("403 Forbidden", "AccessDenied")));
-        fails(s.swap(RootKey::Head, None, b"1"), ErrorKind::Ambiguous);
+        fails(Values::swap(&s, Space::Name, "k", None, b"1"), ErrorKind::Ambiguous);
     }
     // A first try with no answer, and then no right to write.
     let (stub, s) = setup();
     stub.fault("PUT ", |_, _| None);
     stub.fault("PUT ", |_, _| Some(error("403 Forbidden", "AccessDenied")));
-    fails(s.swap(RootKey::Head, None, b"1"), ErrorKind::Ambiguous);
+    fails(Values::swap(&s, Space::Name, "k", None, b"1"), ErrorKind::Ambiguous);
 }
 
-#[test]
-fn another_writer_of_a_pack_is_found_by_its_mark() {
-    let (stub, s) = setup();
-    stub.fault("PUT ", |s, r| {
-        other(s, &r.key);
-        None
-    });
-    fails(s.write(id(1, 3), b"abc"), ErrorKind::AlreadyExists);
-    let mut w = s.begin(id(2, 0)).unwrap();
-    s.part(&mut w, b"abc").unwrap();
-    stub.fault("POST ", |s, r| {
-        other(s, &r.key);
-        None
-    });
-    fails(s.finish(&w), ErrorKind::AlreadyExists);
-}
-
-#[test]
-fn a_busy_server_gets_more_tries_and_then_nothing_has_changed() {
-    let busy = |stub: &Stub, what: &str, n| {
+/// The steps of a busy, conflicting and silent server.
+fn busy_server(stub: &Stub, s: &S3Store) {
+    let busy = |what: &str, n| {
         for _ in 0..n {
             stub.fault(what, |_, _| {
                 Some(error("503 Service Unavailable", "SlowDown"))
             });
         }
     };
-    let (stub, s) = setup();
-    busy(&stub, "PUT ", 2);
-    s.write(id(1, 1), b"a").unwrap();
-    busy(&stub, "PUT ", 4);
-    fails(s.write(id(2, 1), b"a"), ErrorKind::Transient);
-    busy(&stub, "PUT ", 4);
-    fails(s.swap(RootKey::Head, None, b"1"), ErrorKind::Transient);
-    assert_eq!(s.get(RootKey::Head).unwrap(), None);
+    busy("PUT ", 2);
+    Values::swap(s, Space::Name, "a", None, b"1").unwrap();
+    busy("PUT ", 4);
+    fails(Values::swap(s, Space::Name, "k", None, b"1"), ErrorKind::Transient);
+    assert_eq!(Values::get(s, Space::Name, "k").unwrap(), None);
     // A server that only says 409 did nothing.
     for _ in 0..4 {
         stub.fault("PUT ", |_, _| {
             Some(error("409 Conflict", "ConditionalRequestConflict"))
         });
     }
-    fails(s.swap(RootKey::Head, None, b"1"), ErrorKind::Transient);
+    fails(Values::swap(s, Space::Name, "k", None, b"1"), ErrorKind::Transient);
     // A server that never answers.
     for _ in 0..4 {
         stub.fault("PUT ", |_, _| None);
     }
-    fails(s.swap(RootKey::Head, None, b"1"), ErrorKind::Ambiguous);
+    fails(Values::swap(s, Space::Name, "k", None, b"1"), ErrorKind::Ambiguous);
     stub.fault("PUT ", |_, _| Some(error("403 Forbidden", "AccessDenied")));
-    fails(s.write(id(3, 1), b"a"), ErrorKind::Io);
+    fails(Values::swap(s, Space::Name, "k", None, b"1"), ErrorKind::Io);
     assert_eq!(stub.faults_left(), 0);
 }
 
 #[test]
-fn parts_that_are_gone() {
+fn a_busy_server_gets_more_tries_and_then_nothing_has_changed() {
     let (stub, s) = setup();
-    let mut w = s.begin(id(1, 0)).unwrap();
-    s.part(&mut w, b"a").unwrap();
-    s.abort(&w).unwrap();
-    fails(s.finish(&w), ErrorKind::NotFound);
-    // With a lost answer before that, the pack can have been there.
-    let mut w = s.begin(id(2, 0)).unwrap();
-    s.part(&mut w, b"a").unwrap();
+    busy_server(&stub, &s);
+}
+
+#[test]
+fn a_busy_server_waits_on_paused_time() {
+    let stub = Stub::start();
+    let (s, rt) = paused_store(config(&stub.url, "a", "b"));
+    let before = tokio_now(&rt);
+    busy_server(&stub, &s);
+    // Two waits of the first swap: 20 ms and 80 ms. Three calls end with no
+    // more tries: 20 + 80 + 320 + 1280 ms each.
+    let least = Duration::from_millis(100 + 3 * 1700);
+    let waited = tokio_now(&rt) - before;
+    assert!(
+        waited >= least,
+        "the backoff did not wait on tokio time: {waited:?} is less than {least:?}"
+    );
+}
+
+#[test]
+fn a_busy_swap_waits_on_paused_time() {
+    let stub = Stub::start();
+    let (s, rt) = paused_store(config(&stub.url, "a", "b"));
+    let busy = |n| {
+        for _ in 0..n {
+            stub.fault("DELETE ", |_, _| {
+                Some(error("503 Service Unavailable", "SlowDown"))
+            });
+        }
+    };
+    let v = Values::swap(&s, Space::Name, "k", None, b"1").unwrap();
+    // Two busy answers: waits of 20 ms and 80 ms, then the delete works.
+    let before = tokio_now(&rt);
+    busy(2);
+    Values::remove_if(&s, Space::Name, "k", &v).unwrap();
+    let waited = tokio_now(&rt) - before;
+    let least = Duration::from_millis(100);
+    assert!(waited >= least, "{waited:?} is less than {least:?}");
+    // Four busy answers: all four waits (20 + 80 + 320 + 1280 ms), no more
+    // tries, and the value is still there.
+    let v = Values::swap(&s, Space::Name, "k", None, b"2").unwrap();
+    let before = tokio_now(&rt);
+    busy(4);
+    fails(Values::remove_if(&s, Space::Name, "k", &v), ErrorKind::Ambiguous);
+    let waited = tokio_now(&rt) - before;
+    let least = Duration::from_millis(1700);
+    assert!(waited >= least, "{waited:?} is less than {least:?}");
+    assert_eq!(Values::get(&s, Space::Name, "k").unwrap().unwrap().0, b"2");
+    assert_eq!(stub.faults_left(), 0);
+}
+
+/// A removal with a lost answer is made again.
+#[test]
+fn a_removal_can_be_made_again() {
+    let (stub, s) = setup();
     stub.fault("POST ", |s, r| {
         s.answer(r);
-        s.objects.remove(&r.key);
         None
     });
-    fails(s.finish(&w), ErrorKind::Ambiguous);
-    // A begin, an abort and a removal can be made again.
-    for what in ["POST ", "DELETE ", "POST "] {
-        stub.fault(what, |s, r| {
-            s.answer(r);
-            None
-        });
-    }
-    let w = s.begin(id(3, 0)).unwrap();
-    s.abort(&w).unwrap();
-    s.write(id(3, 1), b"a").unwrap();
-    s.remove(&[id(3, 1)]).unwrap();
+    SharedPacks::write(&s, name(3, 1), b"a").unwrap();
+    SharedPacks::remove(&s, &[name(3, 1)]).unwrap();
     assert_eq!(stub.faults_left(), 0);
+    fails(
+        SharedPacks::read(&s, name(3, 1), 0, &mut [0]),
+        ErrorKind::NotFound,
+    );
 }
 
 #[test]
 fn strange_answers() {
     let (stub, s) = setup();
-    s.write(id(1, 4), b"abcd").unwrap();
+    SharedPacks::write(&s, name(1, 4), b"abcd").unwrap();
     let four = |stub: &Stub, what: &str, f: fn() -> Reply| {
         for _ in 0..4 {
             stub.fault(what, move |_, _| Some(f()));
         }
     };
-    let get = |s: &S3Store| s.read(id(1, 4), 0, &mut [0; 2]);
+    let get = |s: &S3Store| SharedPacks::read(s, name(1, 4), 0, &mut [0; 2]);
     // The range is ignored, is another one, or the body is cut.
     four(&stub, "GET ", || ok("abcd"));
     fails(get(&s), ErrorKind::Transient);
@@ -432,67 +509,35 @@ fn strange_answers() {
         ok("<ListBucketResult><Contents></Contents><IsTruncated>true</IsTruncated></ListBucketResult>")
     };
     stub.fault("GET ", move |_, _| Some(more()));
-    fails(s.each(&mut |_, _| Ok(())), ErrorKind::Transient);
+    fails(SharedPacks::each(&s, &mut |_| Ok(())), ErrorKind::Transient);
     four(&stub, "POST ", || {
         ok("<DeleteResult><Error><Key>k</Key><Code>InternalError</Code></Error></DeleteResult>")
     });
-    fails(s.remove(&[id(1, 4)]), ErrorKind::Ambiguous);
+    fails(SharedPacks::remove(&s, &[name(1, 4)]), ErrorKind::Ambiguous);
     stub.fault("POST ", |_, _| {
         Some(ok(
             "<DeleteResult><Error><Key>k</Key><Code>NoSuchKey</Code></Error></DeleteResult>",
         ))
     });
-    s.remove(&[id(1, 4)]).unwrap();
-    four(&stub, "POST ", || {
-        ok("<InitiateMultipartUploadResult></InitiateMultipartUploadResult>")
-    });
-    fails(s.begin(id(5, 0)).map(drop), ErrorKind::Ambiguous);
+    SharedPacks::remove(&s, &[name(1, 4)]).unwrap();
     four(&stub, "GET ", || {
         ok("a value with no ETag, longer than a mark")
     });
-    fails(s.get(RootKey::Head), ErrorKind::Transient);
+    fails(Values::get(&s, Space::Name, "k"), ErrorKind::Transient);
     four(&stub, "GET ", || Reply {
         headers: vec![("etag", "\"x\"".into()), ("content-length", "99".into())],
         ..ok("cut")
     });
-    fails(s.get(RootKey::Head), ErrorKind::Transient);
+    fails(Values::get(&s, Space::Name, "k"), ErrorKind::Transient);
     stub.fault("GET ", |_, _| {
         Some(Reply {
             headers: vec![("etag", "\"x\"".into())],
             ..ok("short")
         })
     });
-    fails(s.get(RootKey::Head), ErrorKind::Corrupt);
+    fails(Values::get(&s, Space::Name, "k"), ErrorKind::Corrupt);
     stub.fault("HEAD ", |_, _| Some(error("403 Forbidden", "AccessDenied")));
-    fails(s.read(id(1, 4), 0, &mut []), ErrorKind::Io);
-    stub.fault("DELETE ", |_, _| {
-        Some(error("403 Forbidden", "AccessDenied"))
-    });
-    let w = s.begin(id(6, 0)).unwrap();
-    fails(s.abort(&w), ErrorKind::Io);
-    assert_eq!(stub.faults_left(), 0);
-}
-
-/// The lifecycle rule of the bucket removed the parts of a live writer. It
-/// publishes nothing, and it can start the pack again.
-#[test]
-fn parts_that_the_bucket_removed() {
-    let (stub, s) = setup();
-    let gone = |stub: &Stub, what: &str| {
-        stub.fault(what, |_, _| Some(error("404 Not Found", "NoSuchUpload")));
-    };
-    let mut w = s.begin(id(1, 0)).unwrap();
-    gone(&stub, "PUT ");
-    fails(s.part(&mut w, b"abc"), ErrorKind::NotFound);
-    let mut w = s.begin(id(1, 0)).unwrap();
-    s.part(&mut w, b"abc").unwrap();
-    gone(&stub, "POST ");
-    fails(s.finish(&w), ErrorKind::NotFound);
-    fails(s.read(id(1, 0), 0, &mut [0]), ErrorKind::NotFound);
-    let mut w = s.begin(id(1, 0)).unwrap();
-    s.part(&mut w, b"abc").unwrap();
-    s.finish(&w).unwrap();
-    assert_eq!(read(&s, id(1, 0)), b"abc");
+    fails(SharedPacks::read(&s, name(1, 4), 0, &mut []), ErrorKind::Io);
     assert_eq!(stub.faults_left(), 0);
 }
 
@@ -502,49 +547,138 @@ fn parts_that_the_bucket_removed() {
 fn each_call_sends_what_it_should() {
     let (stub, s) = setup();
     for n in 0..4 {
-        s.write(id(n, 1), b"x").unwrap();
+        SharedPacks::write(&s, name(n, 1), b"x").unwrap();
     }
     assert_eq!(stub.seen().len(), 4);
-    s.each(&mut |_, _| Ok(())).unwrap();
+    SharedPacks::each(&s, &mut |_| Ok(())).unwrap();
     assert_eq!(stub.seen().len(), 2);
-    s.remove(&[0, 1, 2, 3].map(|n| id(n, 1))).unwrap();
+    SharedPacks::remove(&s, &[0, 1, 2, 3].map(|n| name(n, 1))).unwrap();
     assert_eq!(stub.seen().len(), 2);
-    s.remove(&[]).unwrap();
-    s.barrier_both().unwrap();
+    SharedPacks::remove(&s, &[]).unwrap();
     assert_eq!(stub.seen().len(), 0);
     let wrong = Version(b"\"x\"".to_vec());
     fails(
-        s.swap(RootKey::Head, Some(&wrong), b"x"),
+        Values::swap(&s, Space::Name, "k", Some(&wrong), b"x"),
         ErrorKind::CasConflict,
     );
     assert_eq!(stub.seen().len(), 2, "the write and the look");
 }
 
-trait Both {
-    fn barrier_both(&self) -> Result<()>;
+const MIB: usize = 1 << 20;
+
+/// A spool file of `len` bytes that depend on `seed`, its name and its bytes.
+fn spool(seed: u64, len: usize) -> (std::fs::File, SnapName, Vec<u8>) {
+    let data: Vec<u8> = (0..len).map(|i| ((i as u64 / 7) ^ seed).wrapping_mul(31) as u8).collect();
+    let mut f = tempfile::tempfile().unwrap();
+    f.write_all(&data).unwrap();
+    let name = SnapName {
+        key: c::test_key(seed, &[]),
+        len: len as u64,
+    };
+    (f, name, data)
 }
 
-impl Both for S3Store {
-    fn barrier_both(&self) -> Result<()> {
-        Packs::barrier(self)?;
-        Roots::barrier(self)
-    }
+/// Reads `len` bytes at `off` of a snapshot object.
+fn snap_bytes(s: &S3Store, name: SnapName, off: usize, len: usize) -> Vec<u8> {
+    let mut b = vec![0; len];
+    let n = SharedPacks::snap_read(s, name, off as u64, &mut b).unwrap();
+    b.truncate(n);
+    b
 }
 
-/// A lost answer in the middle of a purge leaves a list that the next one
-/// ends.
+/// D-09, D-18: an object above one part goes up as a multipart upload from
+/// its spool file: parts of 16 MiB and the rest, one complete with
+/// `If-None-Match: *`, no upload left open.
 #[test]
-fn a_purge_with_a_lost_answer() {
-    let (stub, s) = setup();
-    s.write(id(1, 1), b"x").unwrap();
-    let l = RetireList::claim(&s, 1).unwrap();
-    l.retire(&[id(1, 1)], 0).unwrap();
-    for _ in 0..4 {
-        stub.fault("POST ", |_, _| None);
+fn a_big_snapshot_object_goes_up_in_parts() {
+    let stub = Stub::start();
+    let cfg = config(&stub.url, "a", "b");
+    let (s, _) = paused_store(cfg.clone());
+    let (f, name, data) = spool(1, 40 * MIB);
+    SharedPacks::snap_write(&s, name, &f).unwrap();
+    assert_eq!(stub.parts(), [16 * MIB, 16 * MIB, 8 * MIB]);
+    assert_eq!(stub.completes(), [Some("*".to_string())]);
+    assert_eq!(stub.open_uploads(), 0);
+    let key = format!("{}/snap/{}", cfg.prefix, name.key.path());
+    assert!(stub.objects_have(&key), "the key is PREFIX/snap/<h2>/<hex>");
+    for (off, len) in [(0, 1000), (16 * MIB - 500, 1000), (40 * MIB - 700, 1000)] {
+        let got = snap_bytes(&s, name, off, len);
+        assert_eq!(got, data[off..(off + len).min(data.len())], "at {off}");
     }
-    let grace = Duration::from_millis(5);
-    fails(l.purge(&s, 5, grace), ErrorKind::Ambiguous);
-    assert_eq!(read(&s, id(1, 1)), b"x");
-    assert_eq!(l.purge(&s, 5, grace).unwrap(), [id(1, 1)]);
-    fails(s.read(id(1, 1), 0, &mut [0]), ErrorKind::NotFound);
+    let mut all = Vec::new();
+    SharedPacks::snap_each(&s, &mut |n| {
+        all.push(n);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(all, [name]);
+    // A small object goes up with one PUT with the condition.
+    let (f, small, _) = spool(2, 1000);
+    SharedPacks::snap_write(&s, small, &f).unwrap();
+    let puts = stub.puts();
+    assert_eq!(puts.len(), 1, "{puts:?}");
+    assert!(puts[0].stored && puts[0].if_none_match.as_deref() == Some("*"));
+    assert_eq!(stub.parts().len(), 3, "no part for a small object");
+}
+
+/// D-08, D-16: a second write of a snapshot key with other bytes is refused
+/// on the complete, its upload is aborted, and the first bytes stay.
+#[test]
+fn a_snapshot_key_is_created_once() {
+    let (stub, s) = setup();
+    let (f, name, data) = spool(3, 17 * MIB);
+    SharedPacks::snap_write(&s, name, &f).unwrap();
+    let (other, _, _) = spool(4, 17 * MIB);
+    fails(SharedPacks::snap_write(&s, name, &other), ErrorKind::AlreadyExists);
+    assert_eq!(stub.completes().len(), 2);
+    assert_eq!(stub.open_uploads(), 0, "the refused upload is aborted");
+    assert_eq!(snap_bytes(&s, name, 17 * MIB - 100, 100), data[17 * MIB - 100..]);
+    assert_eq!(snap_bytes(&s, name, 0, 100), data[..100]);
+    // The small path is create-once too.
+    let (f, small, first) = spool(5, 100);
+    SharedPacks::snap_write(&s, small, &f).unwrap();
+    let (other, _, _) = spool(6, 100);
+    fails(SharedPacks::snap_write(&s, small, &other), ErrorKind::AlreadyExists);
+    assert_eq!(snap_bytes(&s, small, 0, 100), first);
+}
+
+/// D-16: the answer of the complete is lost after the store took it. The
+/// writer finds its own mark and gives Ok.
+#[test]
+fn a_lost_complete_is_found_by_its_mark() {
+    let (stub, s) = setup();
+    let (f, name, data) = spool(7, 20 * MIB);
+    // The first POST makes the upload; the second one is the complete.
+    stub.fault("POST ", |s, r| Some(s.answer(r)));
+    stub.fault("POST ", |s, r| {
+        s.answer(r);
+        None
+    });
+    SharedPacks::snap_write(&s, name, &f).unwrap();
+    assert_eq!(stub.faults_left(), 0);
+    assert_eq!(stub.completes().len(), 1, "the complete is sent one time");
+    assert_eq!(stub.open_uploads(), 0);
+    assert_eq!(snap_bytes(&s, name, 20 * MIB - 10, 10), data[20 * MIB - 10..]);
+}
+
+/// T-48-15: a failed part aborts the upload, and nothing is at the key. An
+/// object above 5 TiB is refused before a request.
+#[test]
+fn a_failed_part_aborts_the_upload() {
+    let (stub, s) = setup();
+    let (f, name, _) = spool(8, 20 * MIB);
+    stub.fault("PUT ", |_, _| Some(error("403 Forbidden", "AccessDenied")));
+    fails(SharedPacks::snap_write(&s, name, &f), ErrorKind::Io);
+    assert_eq!(stub.open_uploads(), 0, "the upload is aborted");
+    assert!(stub.completes().is_empty());
+    fails(SharedPacks::snap_read(&s, name, 0, &mut [0; 4]), ErrorKind::NotFound);
+    stub.seen();
+    let big = tempfile::tempfile().unwrap();
+    big.set_len(storage::MAX_SNAP + 1).unwrap();
+    let name = SnapName {
+        key: c::test_key(9, &[]),
+        len: storage::MAX_SNAP + 1,
+    };
+    fails(SharedPacks::snap_write(&s, name, &big), ErrorKind::Unsupported);
+    assert_eq!(stub.seen(), Vec::<String>::new(), "no request");
 }

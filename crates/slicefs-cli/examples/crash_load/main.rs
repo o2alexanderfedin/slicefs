@@ -120,6 +120,11 @@ enum Cmd {
         journal: PathBuf,
         #[arg(long)]
         model_in: PathBuf,
+        /// The name of the branch that the mount writes (the name of the host):
+        /// the ref that `pin add --ref` and `root clone` name, and that `root
+        /// log` reads before a commit.
+        #[arg(long, default_value = "main")]
+        main: String,
         /// The PID of the mount daemon; the actor checks it before each command.
         #[arg(long)]
         daemon_pid: u32,
@@ -149,6 +154,9 @@ enum Cmd {
         /// The first target of the setup tag (its hex as `root list` prints it).
         #[arg(long)]
         tag_target: String,
+        /// The name of the branch that the mount writes (the name of the host).
+        #[arg(long, default_value = "main")]
+        main: String,
         /// A copy of the crashed store, made before the remount: the chain
         /// of main for the commit rule.
         #[arg(long)]
@@ -165,7 +173,7 @@ enum Cmd {
     Watch {
         #[arg(long)]
         ctl: PathBuf,
-        /// clone, commit, snapshot, pin-add, pin-rm, create, delete or any.
+        /// commit, snapshot or any (only a commit goes through `ctl/`).
         #[arg(long)]
         want: String,
         #[arg(long, default_value_t = 20000)]
@@ -293,17 +301,18 @@ fn main() -> ExitCode {
             }
             0
         }),
-        Cmd::Refs { bin, store, seed, round, journal, model_in, daemon_pid, tag_target } => refs::run_actor(&refs::ActorArgs {
+        Cmd::Refs { bin, store, seed, round, journal, model_in, main, daemon_pid, tag_target } => refs::run_actor(&refs::ActorArgs {
             bin: &bin,
             store: &store,
             seed,
             round,
             journal: &journal,
             model_in: &model_in,
+            main: &main,
             daemon_pid,
             tag_target: &tag_target,
         }),
-        Cmd::RefsCheck { bin, store, journal, model_in, model_out, tag_name, tag_target, crashed, mount_log } => refs::run_check(&refs::CheckArgs {
+        Cmd::RefsCheck { bin, store, journal, model_in, model_out, tag_name, tag_target, main, crashed, mount_log } => refs::run_check(&refs::CheckArgs {
             bin: &bin,
             store: &store,
             journal: &journal,
@@ -311,6 +320,7 @@ fn main() -> ExitCode {
             model_out: &model_out,
             tag_name: &tag_name,
             tag_target: &tag_target,
+            main: &main,
             crashed: crashed.as_deref(),
             mount_log: mount_log.as_deref(),
         }),

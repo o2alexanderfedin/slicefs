@@ -11,7 +11,7 @@
 //!   5. Hard links (nlinks, lifecycle, cross-directory)
 //!   6. Truncate (shorter, longer, zero)
 //!   7. Permissions (chmod, chown, mtime)
-//!   8. Dedup verification (content digest equality, refcounts)
+//!   8. Dedup verification (content digest equality)
 
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
@@ -339,7 +339,7 @@ fn test_rename_overwrites_existing_target() {
     let result = fs.meta().lookup(1, "src.txt");
     assert!(result.is_err(), "src.txt should be gone after rename");
 
-    // Original dst inode should be deleted (refcount decremented)
+    // Original dst inode should be deleted
     let dst_inode_result = fs.meta().get_inode(dst_ino);
     assert!(dst_inode_result.is_err(), "overwritten dst inode should be deleted");
 }
@@ -758,55 +758,6 @@ fn test_dedup_different_content_different_digest() {
         manifest1[0], manifest2[0],
         "different content should produce different manifest digests"
     );
-}
-
-/// Write same content twice — refcount should be 2.
-#[test]
-fn test_dedup_refcount_incremented_for_identical_content() {
-    let (fs, _dir) = fresh_fs();
-
-    let content = b"shared content refcount test";
-
-    let (ino1, fh1) = fs.test_create(1, "rc1.txt", S_IFREG | 0o644, 0o022, 0, 0)
-        .expect("create rc1");
-    fs.test_write(fh1, 0, content).expect("write rc1");
-    fs.test_release(ino1, fh1).expect("release rc1");
-
-    let manifest1 = fs.meta().get_manifest(ino1).unwrap();
-    let rc_after_first = fs.meta().get_refcount(&manifest1[0]);
-    assert_eq!(rc_after_first, 1, "refcount should be 1 after first write");
-
-    let (ino2, fh2) = fs.test_create(1, "rc2.txt", S_IFREG | 0o644, 0o022, 0, 0)
-        .expect("create rc2");
-    fs.test_write(fh2, 0, content).expect("write rc2 identical");
-    fs.test_release(ino2, fh2).expect("release rc2");
-
-    let rc_after_second = fs.meta().get_refcount(&manifest1[0]);
-    assert_eq!(rc_after_second, 2, "refcount should be 2 after two identical files");
-}
-
-/// Overwrite file content — old refcount decremented, new refcount incremented.
-#[test]
-fn test_dedup_refcount_decremented_on_overwrite() {
-    let (fs, _dir) = fresh_fs();
-
-    let (ino, fh) = fs.test_create(1, "overwrite_rc.txt", S_IFREG | 0o644, 0o022, 0, 0)
-        .expect("create");
-    fs.test_write(fh, 0, b"original content").expect("write original");
-    fs.test_release(ino, fh).expect("release original");
-
-    let old_manifest = fs.meta().get_manifest(ino).unwrap();
-    let old_digest = old_manifest[0];
-    let rc_before = fs.meta().get_refcount(&old_digest);
-    assert_eq!(rc_before, 1, "old content should have refcount 1");
-
-    // Overwrite via truncate + write (setattr to 0, then create new content)
-    // Use setattr to truncate to 0 (this decrements old refcount)
-    fs.test_setattr_size(ino, None, 0).expect("truncate to 0 before overwrite");
-
-    // After truncating to 0, the old refcount should be decremented
-    let rc_after_truncate = fs.meta().get_refcount(&old_digest);
-    assert_eq!(rc_after_truncate, 0, "old content refcount should be 0 after truncation to 0");
 }
 
 /// logical_bytes tracks dedup correctly (two identical files counted twice logically).

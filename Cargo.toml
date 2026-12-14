@@ -1,18 +1,19 @@
 [workspace]
 members = [
     "crates/slicefs-traits",
-    "crates/cas-local",
     "crates/metadata",
+    "crates/slicefs",
     "crates/slicefs-cli",
     "crates/chunk-store",
+    "crates/object-core",
     "crates/prolly",
     "crates/storage",
     "crates/storage-s3",
     "crates/storage-engine",
     "crates/storage-cli",
     "benchmarks/chunk-bench",
-    "benchmarks/index-bench",
     "benchmarks/prolly-bench",
+    "benchmarks/index-bench",
 ]
 exclude = ["vendor/fuser"]
 resolver = "2"
@@ -23,7 +24,6 @@ blake3     = "1"
 # SHA-256 object IDs (tag 0x12). Picks SHA-NI or the ARMv8 SHA2
 # instructions at run time when the CPU has them.
 sha2       = { version = "0.11", default-features = false }
-fastbloom  = "0.14"
 proptest   = "1"
 tempfile   = "3"
 serde      = { version = "1", features = ["derive"] }
@@ -31,6 +31,8 @@ bincode    = "2"
 tracing    = "0.1"
 criterion  = { version = "0.5", features = ["html_reports"] }
 clap       = { version = "4", features = ["derive"] }
+# The `--config FILE` of the CLI (slicefs-cli only; the library takes no file).
+toml       = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
 # Not used in Phase 1 but wired up for later phases:
 fuser      = { version = "0.19" }
@@ -48,3 +50,19 @@ parking_lot = { version = "0.12", features = ["arc_lock"] }
 # Patched fuser (FUSE-T fixes on macOS). See vendor/fuser/PATCHES.md.
 [patch.crates-io]
 fuser = { path = "vendor/fuser" }
+
+# The hash and the compression of a 16 MiB object are slow in a debug build
+# (plan 41-31 tests).
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.zstd-sys]
+opt-level = 3
+# The engine of the front runs under every metadata test; its maps and its
+# hashes are too slow in a debug build (plan 41-28: a lib test of prolly took
+# 60 s). Debug assertions stay on.
+[profile.dev.package.storage-engine]
+opt-level = 3
+[profile.dev.package.storage]
+opt-level = 3
+[profile.dev.package.blake3]
+opt-level = 3

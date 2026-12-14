@@ -1,0 +1,26 @@
+name: Release dist
+
+# Fixture of scripts/release/check-workflow.py: a second interface file.
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      full:
+        type: string
+        required: true
+      release:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  channel-test:
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - run: echo "$VERSION"

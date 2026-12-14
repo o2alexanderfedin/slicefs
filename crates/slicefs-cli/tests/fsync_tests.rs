@@ -4,9 +4,11 @@
 //!   - fsync with buffered writes flushes to CAS and updates manifest
 //!   - fsync with no buffered writes is a no-op (returns Ok)
 //!   - fdatasync (datasync=true) is identical to fsync (same code path)
-//!   - fsync followed by simulated crash (drop without destroy) + reload from segments shows data present
+//!   - fsync followed by simulated crash (drop without destroy) + a read of the head of the branch shows data present
 
-use metadata::segment::load_store_from_segments;
+mod common;
+
+use common::head_root;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
@@ -19,9 +21,9 @@ const S_IFREG: u32 = 0o100_000;
 
 /// Create a SliceFsFilesystem backed by PerOpWal in the given store directory.
 fn make_fs(store_dir: &TempDir, wal_config: WalConfig) -> SliceFsFilesystem {
-    std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
-    let wal = create_wal(wal_config, store_dir.path(), 1).unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+    let (io, log) = common::open_on_host(store_dir.path());
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(wal_config, log).unwrap();
     let mut meta = DictMetadataStore::new(io.clone());
     meta.set_wal(wal);
     SliceFsFilesystem::new(meta, io, Some(store_dir.path().to_path_buf()))
@@ -98,7 +100,7 @@ fn test_fdatasync_identical_to_fsync() {
 // ── Test 4: crash after fsync — data survives reload ────────────────────────
 
 /// Write data, call test_fsync (WAL flush), then commit(), then drop WITHOUT calling destroy().
-/// Reload from segment files — data should be present.
+/// Read the head of the branch again — data should be present.
 #[test]
 fn test_fsync_crash_durability() {
     let store_dir = TempDir::new().unwrap();
@@ -120,12 +122,11 @@ fn test_fsync_crash_durability() {
         root
     };
 
-    // Reload from segment files
-    let segs_dir = store_dir.path().join("segments");
-    let (loaded_root, _snapshots) = load_store_from_segments(&segs_dir)
-        .expect("should be able to load segments after crash");
+    // Read the head of the branch again
+    let loaded_root = head_root(store_dir.path())
+        .expect("should be able to read the branch after crash");
 
-    assert!(loaded_root.is_some(), "a RootUpdate should have been written by fsync+commit");
+    assert!(loaded_root.is_some(), "fsync and a commit should have written a commit of the branch");
 
     // Reconstruct the store from the committed root
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));

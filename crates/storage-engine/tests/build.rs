@@ -3,13 +3,15 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage::{SharedDir, Space};
-use storage_engine::build::{BuildRefs, DIR, FILE, get_dir, put_dir, put_stream, read_stream};
+use storage_engine::build::{BuildRefs, DIR, FILE, get_dir, keep_alive, put_dir, put_stream, read_stream};
 use storage_engine::conformance::Rng;
 use storage_engine::{
-    BranchLog, Clock, CollectOptions, Error, Reader, Store, Tuning, Writer, collect, read_aside,
+    BranchLog, Clock, CollectOptions, Error, ManualClock, Reader, Store, Tuning, Writer, collect,
+    read_aside,
 };
 
 /// Time that only sleeps move, so no test waits. Each sleep gives the live
@@ -56,6 +58,8 @@ fn timed(dir: &Path) -> (Store, Arc<TestClock>) {
     s.clock = clock.clone();
     s.t = Tuning {
         pack_bytes: 1 << 20,
+        // A pack holds the biggest object, its table entry and its tail.
+        max_object: 512 << 10,
         ..Tuning::default()
     };
     (s, clock)
@@ -268,6 +272,9 @@ fn a_damaged_pack_is_corrupt_and_not_empty() {
     let all = packs(dir.path());
     assert!(all.len() > 2);
     for (n, p) in all.iter().enumerate() {
+        // A new handle for each case: an open handle keeps a pack file that
+        // someone deleted behind its back, and then reads the good bytes.
+        let s = store(dir.path());
         let good = fs::read(p).unwrap();
         match n % 3 {
             0 => fs::remove_file(p).unwrap(),
@@ -306,7 +313,7 @@ fn a_journal_of_a_machine_is_replayed_or_set_aside() {
     let (s, clock) = timed(dir.path());
     let (one, two) = (dir.path().join("one"), dir.path().join("two"));
     // Machine 1 commits a record, and has two more that are not committed.
-    let (w, mut log) = BranchLog::open(&s, "main", &one).unwrap();
+    let (w, log) = BranchLog::open(&s, "main", &one).unwrap();
     assert!(records(&log).is_empty() && log.set_aside().is_none());
     let a = log.append(b"a").unwrap();
     let root = w.put(b"has a").unwrap();
@@ -333,7 +340,7 @@ fn a_journal_of_a_machine_is_replayed_or_set_aside() {
         drop((w, log));
     }
     // It is killed after its note and before the swap.
-    let (w, mut log) = BranchLog::open(&s, "main", &one).unwrap();
+    let (w, log) = BranchLog::open(&s, "main", &one).unwrap();
     let c = log.append(b"c").unwrap();
     let root = w.put(b"has a b").unwrap();
     log.commit(&w, root, 0, b"", Some(storage::Lsn(c.0 - 1)))
@@ -342,7 +349,7 @@ fn a_journal_of_a_machine_is_replayed_or_set_aside() {
     w.close().unwrap();
     drop(log);
     // Machine 2 takes the branch from the last commit.
-    let (w, mut log2) = BranchLog::open(&s, "main", &two).unwrap();
+    let (w, log2) = BranchLog::open(&s, "main", &two).unwrap();
     assert!(records(&log2).is_empty());
     assert_eq!(w.head().unwrap().root, root);
     let d = log2.append(b"d").unwrap();
@@ -418,7 +425,7 @@ fn a_commit_hides_its_records_also_when_they_stay() {
     let dir = tempfile::tempdir().unwrap();
     let s = store(dir.path());
     let one = dir.path().join("one");
-    let (w, mut log) = BranchLog::open(&s, "main", &one).unwrap();
+    let (w, log) = BranchLog::open(&s, "main", &one).unwrap();
     let a = log.append(b"a").unwrap();
     log.append(b"b").unwrap();
     log.sync().unwrap();
@@ -430,4 +437,33 @@ fn a_commit_hides_its_records_also_when_they_stay() {
     fs::write(&file, before).unwrap();
     let (_w, log) = BranchLog::open(&s, "main", &one).unwrap();
     assert_eq!(records(&log), [b"b"]);
+}
+
+/// `keep_alive` renews on the clock that its caller gives: each `every` of
+/// that clock gives one renewal, and a lost lease ends the renewals.
+#[test]
+fn keep_alive_renews_on_the_clock() {
+    let manual = ManualClock::new();
+    let every = Duration::from_secs(60);
+    let count = AtomicUsize::new(0);
+    let renew = || {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let seen = keep_alive(&*manual, every, &renew, || {
+        // The renewer is tracked: advance waits for each renewal.
+        manual.advance(Duration::from_secs(300));
+        count.load(Ordering::SeqCst)
+    });
+    assert_eq!(seen, 5, "one renewal for each period");
+    assert_eq!(count.load(Ordering::SeqCst), 5, "no renewal after f");
+
+    // A lost lease: the renewer stops at once.
+    let lost = AtomicUsize::new(0);
+    let renew = || {
+        lost.fetch_add(1, Ordering::SeqCst);
+        Err(Error::LeaseLost)
+    };
+    keep_alive(&*manual, every, &renew, || manual.advance(Duration::from_secs(300)));
+    assert_eq!(lost.load(Ordering::SeqCst), 1, "no renewal after LeaseLost");
 }

@@ -18,6 +18,8 @@
 //! `FUSE_POSIX_LOCKS`, so the kernel keeps POSIX locks itself).
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -32,6 +34,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use slicefs_cli::filesystem::DirtyConfig;
+use slicefs_cli::mount::{MountOptions, StartArgs};
 use tempfile::TempDir;
 
 /// One mount at a time in this test binary: `run_mount` installs process-wide
@@ -45,6 +48,11 @@ const WAIT: Duration = Duration::from_secs(60);
 /// read in `PIECE` pieces, so no test buffer holds the whole file.
 const BIG: usize = 1 << 20;
 const PIECE: usize = 64 << 10;
+
+/// The services of a mount of a test: the defaults.
+fn app() -> slicefs::App {
+    slicefs::App::new(slicefs::Config::default()).unwrap()
+}
 
 /// True when the FUSE device exists; else print a skip line.
 fn fuse_available(test: &str) -> bool {
@@ -74,6 +82,7 @@ fn wait_container_age() {
     }
     let age = up - start_ticks / hz;
     if age < 45.0 {
+        // real time: fixed wait (other-process): the container must be 45 s old before a FUSE mount (OrbStack holds new mounts)
         thread::sleep(Duration::from_secs_f64((45.0 - age).min(45.0)));
     }
 }
@@ -97,32 +106,30 @@ struct Mounted {
 /// Mount `store` at `mp` with `workers` request workers, and wait until the
 /// mount is there. Panics if `run_mount` ends first or the wait times out.
 fn mount(store: &Path, mp: &Path, workers: usize) -> Mounted {
+    let start = StartArgs {
+        noatime: false,
+        commit_interval_secs: slicefs_cli::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS,
+        dirty: DirtyConfig::default(),
+        meta_cache_size: Some(64 << 20),
+        ..StartArgs::default()
+    };
+    mount_with(store, mp, workers, start)
+}
+
+/// `mount` with the start arguments `start`.
+fn mount_with(store: &Path, mp: &Path, workers: usize, start: StartArgs) -> Mounted {
     fs::create_dir_all(mp).unwrap();
     let (tx, done) = mpsc::channel();
     let (s, m) = (store.to_path_buf(), mp.to_path_buf());
     let thread = thread::spawn(move || {
-        let r = slicefs_cli::mount::run_mount(
-            &s,
-            &m,
-            false,
-            false,
-            0,
-            None,
-            None,
-            false,
-            slicefs_cli::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS,
-            slicefs_cli::online_gc::DEFAULT_GC_INTERVAL_SECS,
-            0,
-            None,
-            None,
-            DirtyConfig::default(),
-            Some(workers),
-            64 << 20,
-            None,
-            None,
-            false,
-            false,
-        );
+        let opts = MountOptions {
+            store: s,
+            mountpoint: m,
+            start,
+            workers: Some(workers),
+            ..MountOptions::default()
+        };
+        let r = slicefs_cli::mount::run_mount(&app(), &opts);
         let _ = tx.send(r.map_err(|e| e.to_string()));
     });
     let deadline = Instant::now() + WAIT;
@@ -131,6 +138,7 @@ fn mount(store: &Path, mp: &Path, workers: usize) -> Mounted {
             panic!("run_mount ended before the mount appeared: {r:?}");
         }
         assert!(Instant::now() < deadline, "no mount at {} after {WAIT:?}", mp.display());
+        // real time: event poll: the FUSE mount appears in the mount table (no event; a real mount)
         thread::sleep(Duration::from_millis(20));
     }
     Mounted { mp: mp.to_path_buf(), store: store.to_path_buf(), done, thread: Some(thread) }
@@ -144,8 +152,8 @@ impl Mounted {
     }
 
     /// `unmount`, through `slicefs unmount --store` (`unmount::run_unmount`):
-    /// it waits until the store lock is free (the stop steps of the mount
-    /// ended) and removes `mount.lock`.
+    /// it waits until no mount holds the store (the stop steps of the mount
+    /// ended).
     fn unmount_cli(self) {
         self.unmount_with(true);
     }
@@ -153,8 +161,8 @@ impl Mounted {
     fn unmount_with(mut self, cli: bool) {
         let mp = self.mp.clone();
         if cli {
-            slicefs_cli::unmount::run_unmount(&mp, Some(&self.store)).unwrap();
-            assert!(!self.store.join("mount.lock").exists(), "unmount removed mount.lock");
+            slicefs_cli::unmount::run_unmount(&app(), &mp, Some(&self.store)).unwrap();
+            assert!(common::writer_of(&self.store, &common::branch()).is_none(), "the unmount waited until the mount gave back its lease");
         }
         let deadline = Instant::now() + WAIT;
         loop {
@@ -167,6 +175,7 @@ impl Mounted {
             }
             // EBUSY just after the last close: try again, bounded.
             assert!(Instant::now() < deadline, "cannot unmount {}", mp.display());
+            // real time: fixed wait (other-process): the pause of an unmount retry while the FUSE mount is busy (EBUSY)
             thread::sleep(Duration::from_millis(50));
         }
         let r = self
@@ -199,7 +208,7 @@ fn setup() -> (TempDir, PathBuf, PathBuf) {
     fs::create_dir_all(&src).unwrap();
     fs::write(src.join("seed.txt"), b"seed-file\n").unwrap();
     let store = dir.path().join("store");
-    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+    slicefs_cli::seed::run_seed(&app(), &store, &src, None).unwrap();
     let mp = dir.path().join("mnt");
     wait_container_age();
     (dir, store, mp)
@@ -521,4 +530,51 @@ fn unmount_of_a_busy_mount_is_forced() {
     let mounted = mount(&store, &mp, 1);
     assert_eq!(fs::read(mp.join("kept.txt")).unwrap(), b"kept");
     mounted.unmount();
+}
+
+/// `mount --root rel --tar` through the kernel (OBJ-07): the root lists one
+/// read-only file, `rel.tar`, whose bytes are the bytes of `root tar`, also
+/// at an offset; a missing name is ENOENT and an open for write is EROFS.
+/// The unmount ends the session, and `run_mount` returns Ok.
+#[test]
+fn a_tar_mount_serves_the_view_through_the_kernel() {
+    let _one = ONE_MOUNT.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available("a_tar_mount_serves_the_view_through_the_kernel") {
+        return;
+    }
+    let (dir, _, mp) = setup();
+    let src = dir.path().join("src");
+    write_big(&src.join("big.bin"));
+    let store = dir.path().join("tar-store");
+    let opts = slicefs_cli::seed::SeedOptions { name: Some("rel".into()), tar_view: true, ..slicefs_cli::seed::SeedOptions::default() };
+    slicefs_cli::seed::run_seed_opts(&app(), &store, &src, &opts).unwrap();
+    let mut expected = Vec::new();
+    let from = slicefs_cli::roots::write_tar(&app(), &store, "rel", &mut expected).unwrap();
+    assert_eq!(from, slicefs_cli::roots::TarFrom::View);
+
+    let mounted = mount_with(&store, &mp, 1, StartArgs { root: Some("rel".into()), tar: true, ..StartArgs::default() });
+    let names: Vec<_> = fs::read_dir(&mp).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, ["rel.tar"]);
+    let file = mp.join("rel.tar");
+    let md = fs::metadata(&file).unwrap();
+    assert!(md.is_file());
+    assert_eq!((md.len(), md.permissions().mode() & 0o777), (expected.len() as u64, 0o444));
+    assert!(fs::read(&file).unwrap() == expected, "the file is the bytes of root tar");
+    let mut f = File::open(&file).unwrap();
+    let at = expected.len() as u64 / 2 + 3;
+    f.seek(SeekFrom::Start(at)).unwrap();
+    let mut part = vec![0u8; 10_000];
+    f.read_exact(&mut part).unwrap();
+    assert!(part == expected[at as usize..at as usize + 10_000], "a read at an offset");
+    drop(f);
+    assert_eq!(fs::metadata(mp.join("other")).unwrap_err().kind(), ErrorKind::NotFound);
+    let w = OpenOptions::new().write(true).open(&file).unwrap_err();
+    assert_eq!(w.raw_os_error(), Some(libc::EROFS), "{w}");
+    // SAFETY: a valid C string and an out struct.
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        assert_eq!(libc::statvfs(cpath(&mp).as_ptr(), &mut st), 0, "statvfs");
+    }
+    mounted.unmount();
+    assert!(!is_mounted(&mp));
 }

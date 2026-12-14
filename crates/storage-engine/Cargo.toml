@@ -1,20 +1,26 @@
 [package]
 name = "storage-engine"
-version = "0.1.0"
+version = "2.6.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "A store of objects that many writers on many hosts share: tags, branches, leases and a collector"
 
 [dependencies]
 blake3.workspace = true
-chunk-store = { path = "../chunk-store" }
+object-core = { path = "../object-core" }
 storage = { path = "../storage" }
 zstd.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 
 [features]
 # The backend with faults and the tests that every backend must pass.
 conformance = []
+# The index module is public, for benchmarks/index-bench and the tests of this
+# crate only, like `conformance`.
+index-internals = []
 
 [dev-dependencies]
-storage-engine = { path = ".", features = ["conformance"] }
+storage-engine = { path = ".", features = ["conformance", "index-internals"] }
 tempfile.workspace = true

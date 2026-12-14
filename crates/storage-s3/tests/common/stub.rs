@@ -60,6 +60,17 @@ pub fn ok(xml: &str) -> Reply {
     }
 }
 
+/// A PUT of an object that the store answered (not a part of an upload):
+/// its key, its conditions, and if it stored the object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "not each test file reads it")]
+pub struct Put {
+    pub key: String,
+    pub if_none_match: Option<String>,
+    pub if_match: Option<String>,
+    pub stored: bool,
+}
+
 struct Upload {
     mark: Option<String>,
     parts: BTreeMap<u32, Object>,
@@ -77,6 +88,14 @@ pub struct Store {
     /// The start of `method key`, and the fault.
     faults: VecDeque<(String, Fault)>,
     seen: Vec<String>,
+    /// The class of each request in `seen` (see [`Stub::seen_by_class`]).
+    classes: Vec<&'static str>,
+    /// Each PUT of an object, with its conditions. `seen` stays as it is.
+    puts: Vec<Put>,
+    /// The bytes of each part that an upload got.
+    parts: Vec<usize>,
+    /// The `If-None-Match` of each complete of an upload.
+    completes: Vec<Option<String>>,
 }
 
 /// The texts between `<tag>` and `</`.
@@ -85,6 +104,35 @@ fn tags(xml: &str, tag: &str) -> Vec<String> {
         .skip(1)
         .map(|s| s.split("</").next().unwrap().replace("&quot;", "\""))
         .collect()
+}
+
+/// The classes of [`Stub::seen_by_class`].
+const CLASSES: [&str; 7] = ["header", "value", "lease", "snap_get", "pack_table_get", "pack_data_get", "other"];
+
+/// The class of a request, from its key, its range and the object that is
+/// there now.
+fn class(s: &Store, r: &Request) -> &'static str {
+    let part = |p: &str| r.key.contains(&format!("/{p}/"));
+    let last = r.key.rsplit('/').next().unwrap_or("");
+    let get = r.method == "GET";
+    if part("lease") {
+        "lease"
+    } else if part("name") && last.starts_with("sys") {
+        "header"
+    } else if part("name") || part("branch") {
+        "value"
+    } else if part("snap") && get {
+        "snap_get"
+    } else if part("pack") && get {
+        let len = s.objects.get(&r.key).map_or(0, |o| o.data.len());
+        let end = r.headers.get("range").and_then(|v| v["bytes=".len()..].split_once('-')).and_then(|(_, b)| b.parse::<usize>().ok());
+        match end {
+            Some(b) if len > 0 && b + 1 >= len => "pack_table_get",
+            _ => "pack_data_get",
+        }
+    } else {
+        "other"
+    }
 }
 
 fn decode(text: &str) -> String {
@@ -185,6 +233,15 @@ impl Store {
         ok("<CompleteMultipartUploadResult><ETag>x</ETag></CompleteMultipartUploadResult>")
     }
 
+    fn put(&mut self, r: &Request, stored: bool) {
+        self.puts.push(Put {
+            key: r.key.clone(),
+            if_none_match: r.headers.get("if-none-match").cloned(),
+            if_match: r.headers.get("if-match").cloned(),
+            stored,
+        });
+    }
+
     /// The answer with no fault.
     pub fn answer(&mut self, r: &Request) -> Reply {
         let mark = r.headers.get("x-amz-meta-slicefs-mark").cloned();
@@ -200,6 +257,7 @@ impl Store {
                     reply("204 No Content")
                 }
                 "PUT" => {
+                    self.parts.push(data.len());
                     let part = Object { data, mark: None };
                     let headers = vec![("etag", part.tag())];
                     u.parts.insert(r.query["partNumber"].parse().unwrap(), part);
@@ -208,7 +266,10 @@ impl Store {
                         ..reply("200 OK")
                     }
                 }
-                _ => self.complete(r, &at),
+                _ => {
+                    self.completes.push(r.headers.get("if-none-match").cloned());
+                    self.complete(r, &at)
+                }
             };
         }
         match (r.method.as_str(), r.key.is_empty()) {
@@ -239,8 +300,12 @@ impl Store {
                 }
             },
             ("PUT", false) => match self.condition(r) {
-                Some(bad) => bad,
+                Some(bad) => {
+                    self.put(r, false);
+                    bad
+                }
                 None => {
+                    self.put(r, true);
                     let o = Object { data, mark };
                     let headers = vec![("etag", o.tag())];
                     self.objects.insert(r.key.clone(), o);
@@ -302,6 +367,8 @@ fn serve(conn: TcpStream, store: &Mutex<Store>) {
         let mut s = store.lock().unwrap();
         let what = format!("{} {}", r.method, r.key);
         s.seen.push(what.clone());
+        let c = class(&s, &r);
+        s.classes.push(c);
         let fault = s.faults.iter().position(|(w, _)| what.starts_with(w));
         match fault.and_then(|i| s.faults.remove(i)) {
             Some((_, fault)) => fault(&mut s, &r),
@@ -360,6 +427,77 @@ impl Stub {
 
     /// The requests since the last look.
     pub fn seen(&self) -> Vec<String> {
-        std::mem::take(&mut self.store.lock().unwrap().seen)
+        let mut s = self.store.lock().unwrap();
+        s.classes.clear();
+        std::mem::take(&mut s.seen)
+    }
+
+    /// The requests since the last look, counted by the class of their key
+    /// and range: `header` (the `sys/` tags), `value` (name and branch
+    /// records), `lease`, `snap_get` (a GET of a snapshot object),
+    /// `pack_table_get` (a GET of a pack whose range ends at the end of the
+    /// pack: the read of its table), `pack_data_get` (any other GET of a
+    /// pack) and `other`. Each class is in the map, also with a count of 0.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn seen_by_class(&self) -> BTreeMap<&'static str, usize> {
+        let mut s = self.store.lock().unwrap();
+        s.seen.clear();
+        let mut out: BTreeMap<&'static str, usize> = CLASSES.iter().map(|c| (*c, 0)).collect();
+        for c in std::mem::take(&mut s.classes) {
+            *out.entry(c).or_default() += 1;
+        }
+        out
+    }
+
+    /// The requests since the last look, each as its class (see
+    /// [`Stub::seen_by_class`]) and its `method key` text, in order.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn seen_with_class(&self) -> Vec<(&'static str, String)> {
+        let mut s = self.store.lock().unwrap();
+        let seen = std::mem::take(&mut s.seen);
+        let classes = std::mem::take(&mut s.classes);
+        classes.into_iter().zip(seen).collect()
+    }
+
+    /// The key is there.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn objects_have(&self, key: &str) -> bool {
+        self.store.lock().unwrap().objects.contains_key(key)
+    }
+
+    /// The uploads that are open: not complete and not aborted.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn open_uploads(&self) -> usize {
+        self.store.lock().unwrap().uploads.len()
+    }
+
+    /// The bytes of each part that an upload got, since the start.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn parts(&self) -> Vec<usize> {
+        self.store.lock().unwrap().parts.clone()
+    }
+
+    /// The `If-None-Match` of each complete of an upload, since the start.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn completes(&self) -> Vec<Option<String>> {
+        self.store.lock().unwrap().completes.clone()
+    }
+
+    /// The bytes of an object.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn object(&self, key: &str) -> Option<Vec<u8>> {
+        self.store.lock().unwrap().objects.get(key).map(|o| o.data.clone())
+    }
+
+    /// The keys of all objects, in order.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn keys(&self) -> Vec<String> {
+        self.store.lock().unwrap().objects.keys().cloned().collect()
+    }
+
+    /// The PUTs of objects that the store answered, since the start.
+    #[allow(dead_code, reason = "not each test file uses it")]
+    pub fn puts(&self) -> Vec<Put> {
+        self.store.lock().unwrap().puts.clone()
     }
 }

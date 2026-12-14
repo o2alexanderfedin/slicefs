@@ -1,11 +1,14 @@
 //! A store, and what all its users share: limits, retries, tables, tags.
 
 use crate::error::{Error, Result, bad, corrupt};
-use crate::pack::{self, Loc};
+use crate::pack::{self, Table};
 use crate::record::{Branch, Commit, Gc, TOMBSTONE, Tag, moved_from_bytes};
-use chunk_store::ObjectId;
+use object_core::ObjectId;
+use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
+use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use storage::{
     ErrorKind, MAX_KEY, PackName, SharedPacks, Space, Values, Version, WriterId, decode, encode,
@@ -15,10 +18,146 @@ use storage::{
 /// The one key of the state of the collector.
 pub const GC_KEY: &str = "state";
 
+/// The real time that one condvar wait blocks, at most, on a clock that is not
+/// the system clock (see [`Clock::slice`]).
+pub const TICK: Duration = Duration::from_millis(5);
+
+/// What a periodic loop tells a clock about itself, so that a clock that a test
+/// moves knows when the loop has finished its pass (see [`Clock::track`]).
+/// Dropping the handle ends the track.
+pub trait LoopTrack: Send + Sync {
+    /// The loop blocks now until `deadline` of the clock (`None`: until an
+    /// event that is not time).
+    fn waits(&self, deadline: Option<Duration>);
+    /// The loop runs its pass now.
+    fn runs(&self);
+    /// The loop gives the clock the way to end its wait early: a clock that
+    /// a test moves calls `wake` (with no lock of the clock held) when it has
+    /// moved to or past the deadline that the loop waits for. A loop that
+    /// waits on a condvar in slices ([`SliceScope`]) gives a `wake` that
+    /// takes the lock of the condvar and notifies it, so the loop reads the
+    /// clock at once and not at the end of its slice (#490). The default does
+    /// nothing: then the loop sees the deadline at the end of its slice.
+    fn on_due(&self, _wake: Arc<dyn Fn() + Send + Sync>) {}
+}
+
 /// Time that only goes up. Two processes never compare it.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Duration;
     fn sleep(&self, d: Duration);
+
+    /// The real time that one condvar wait may block while `left` of the time
+    /// of this clock is left. A wait on a condvar cannot wake when a test
+    /// moves a clock, so it waits one slice, then reads [`Clock::now`] again.
+    /// Give it the true `left` (the deadline minus `now`); if the wait has a
+    /// cap of its own, apply the cap to the result.
+    ///
+    /// The default is `left` or [`TICK`], whichever is less: a clock that a
+    /// test moves is read again each tick. A clock that runs on real time
+    /// (the system clock, or the clock of an embedder) overrides this to
+    /// return `left`, so that a wait stays one timed wait.
+    ///
+    /// Only a [`SliceScope`] calls it (see [`SliceScope::slice`]): code
+    /// outside a scope cannot make an [`InScope`]. So a clock that a test
+    /// moves always knows when a wait in slices ends.
+    fn slice(&self, left: Duration, _: InScope) -> Duration {
+        left.min(TICK)
+    }
+
+    /// The calling thread left its condvar wait in slices, by its condition
+    /// or by the time. The drop of a [`SliceScope`] calls it. The default
+    /// does nothing. It must not panic: a drop calls it.
+    fn wait_ends(&self, _: InScope) {}
+
+    /// Start to track the calling thread as a periodic loop (the renew, the
+    /// collector, the follower, the commit timer, the watcher). A clock that a
+    /// test moves uses it to wait, before it moves on, until the loop has done
+    /// its pass. The default does not track: a clock that runs on real time
+    /// has no use for it.
+    fn track(&self, _name: &str) -> Option<Box<dyn LoopTrack>> {
+        None
+    }
+}
+
+/// The proof that a call of [`Clock::slice`] or [`Clock::wait_ends`] comes
+/// from a [`SliceScope`]. Only this crate makes one. A clock that overrides
+/// these calls names it in its signature, and a clock that wraps another
+/// clock gives it on to the inner clock.
+pub struct InScope(());
+
+/// One condvar wait in slices of a clock, from its start to its end. Only a
+/// scope gives slices ([`SliceScope::slice`]), so each wait in slices has a
+/// scope, and the drop of the scope tells the clock that the wait ended (also
+/// at an early return and at a panic). A clock that a test moves waits for the
+/// thread until the thread has read its deadline or has left the wait, also
+/// when the OS runs the thread late.
+///
+/// ```
+/// use std::sync::{Condvar, Mutex};
+/// use std::time::Duration;
+/// use storage_engine::{Clock, ManualClock, SliceScope};
+///
+/// let clock = ManualClock::new();
+/// let (m, cv) = (Mutex::new(()), Condvar::new());
+/// let scope = SliceScope::new(clock.as_ref());
+/// let g = m.lock().unwrap();
+/// let _ = cv.wait_timeout(g, scope.slice(Duration::from_millis(1))).unwrap();
+/// ```
+///
+/// A wait in slices with no scope does not compile (#431):
+///
+/// ```compile_fail,E0061
+/// use std::sync::{Condvar, Mutex};
+/// use std::time::Duration;
+/// use storage_engine::{Clock, ManualClock, SliceScope};
+///
+/// let clock = ManualClock::new();
+/// let (m, cv) = (Mutex::new(()), Condvar::new());
+/// let g = m.lock().unwrap();
+/// let _ = cv.wait_timeout(g, clock.slice(Duration::from_millis(1))).unwrap();
+/// ```
+///
+/// Code outside this crate cannot make the proof of a scope:
+///
+/// ```compile_fail,E0423
+/// use std::time::Duration;
+/// use storage_engine::{Clock, InScope, ManualClock};
+///
+/// let clock = ManualClock::new();
+/// let _ = clock.slice(Duration::from_millis(1), InScope(()));
+/// ```
+///
+/// Make the scope before the wait loop, and keep it until the thread leaves
+/// the loop, by its condition or by the time. Do not make a scope for each
+/// turn of the loop: between the end of a turn and the next read of the
+/// clock, the clock does not know the thread, and it can go past the
+/// deadline. The exception is a loop with a track (see [`Clock::track`]): its
+/// track holds the clock between the turns. Do no other work in the scope: a
+/// clock that a test moves waits until the thread reads the clock again.
+#[must_use = "the drop of the scope ends the wait"]
+pub struct SliceScope<'a> {
+    clock: &'a dyn Clock,
+    /// A clock keeps the wait of each thread: the scope stays on its thread.
+    _thread: PhantomData<*const ()>,
+}
+
+impl<'a> SliceScope<'a> {
+    /// Start the wait of the calling thread on `clock`.
+    pub fn new(clock: &'a dyn Clock) -> Self {
+        SliceScope { clock, _thread: PhantomData }
+    }
+
+    /// The real time that one condvar wait of this scope may block while
+    /// `left` of the time of the clock is left (see [`Clock::slice`]).
+    pub fn slice(&self, left: Duration) -> Duration {
+        self.clock.slice(left, InScope(()))
+    }
+}
+
+impl Drop for SliceScope<'_> {
+    fn drop(&mut self) {
+        self.clock.wait_ends(InScope(()));
+    }
 }
 
 /// The clock of this process.
@@ -38,7 +177,26 @@ impl Clock for SystemClock {
     fn sleep(&self, d: Duration) {
         std::thread::sleep(d);
     }
+
+    /// One timed wait for the whole time that is left: a wait on the system
+    /// clock does not wake to read the clock again.
+    fn slice(&self, left: Duration, _: InScope) -> Duration {
+        left
+    }
 }
+
+/// What a collector process saw of the hold records (the leases of readers):
+/// for each one, the version of its record and the time on the clock of this
+/// process when it was first seen with that version. It is in memory only: it is
+/// not in the store, and a new process starts with none. The clones of a
+/// [`Store`] share it, so the rounds of one collector that uses one `Store`
+/// value see a hold more than one time. A round never waits for a hold: it ends
+/// a hold that did not change for `expire` over several rounds.
+#[derive(Clone, Default)]
+pub struct HoldWatch(pub(crate) Arc<Mutex<HashMap<HoldKey, (Version, Duration)>>>);
+
+/// The key of a hold record: its space, its key and the id of its lease.
+pub(crate) type HoldKey = (Space, String, WriterId);
 
 /// Sizes and times. None of them is in the store.
 #[derive(Clone, Debug)]
@@ -51,6 +209,12 @@ pub struct Tuning {
     pub max_object: usize,
     /// The index entries that stay in RAM.
     pub index_in_ram: usize,
+    /// The most bytes of the page cache of one index: the fence pages of its
+    /// runs, read from scratch. The budget is for each index, not for the
+    /// process: a process has one index for each writer, for each reader and
+    /// one or two in a round of the collector, so the bound is this value
+    /// times the live indexes.
+    pub index_cache: usize,
     /// How many requests run at the same time when tables are read.
     pub parallel: usize,
     /// Objects of a pack that are this near are one read.
@@ -60,12 +224,87 @@ pub struct Tuning {
     /// A lease that does not change for this time is of a dead process. It
     /// must be longer than a request can take, and much longer than `renew`.
     pub expire: Duration,
-    /// The time between two renewals.
+    /// The longest time that the lease record of a live writer stays the same:
+    /// the watch of a restarted machine (row 2 of the liveness proof) waits
+    /// `renew + poll` for a change. A live writer starts a renewal every
+    /// [`Tuning::renew_every`], so a renewal lands in time also when its calls
+    /// take up to half of `renew`.
     pub renew: Duration,
     /// The time between two looks of somebody who waits.
     pub poll: Duration,
     /// The keys of one page of a list.
     pub page: usize,
+    /// How many full packs upload at the same time. A put that fills one more
+    /// waits. A one-entry pack of a large object (see `large_object_min`) is a
+    /// full pack too: it takes a slot. So RAM holds at most one open pack for
+    /// each class that has many objects (small and ordinary), plus this many
+    /// full packs.
+    pub seals_in_flight: usize,
+    /// The size classes (format 11, three classes). An object whose raw size is
+    /// below this value goes to a small pack (see `small_pack_bytes`). A chunk
+    /// store sets it to the minimum chunk size of its profile, so the small
+    /// class holds small files and the last short chunk of each file. It must
+    /// not be above `large_object_min`; when the two are equal, the middle
+    /// class is empty.
+    pub small_object_max: usize,
+    /// An object whose raw size is at or above this value goes to a pack of its
+    /// own, with one entry. So it has a key of its own: the hash of that pack.
+    /// An object between `small_object_max` and this value goes to an ordinary
+    /// pack of `pack_bytes`. A tree node (`Writer::put_node`) goes to an
+    /// ordinary pack at each size. A copy of the collector goes to an ordinary
+    /// pack too.
+    pub large_object_min: usize,
+    /// The most bytes of a small pack. The limit that a put uses is the
+    /// smallest of this value, `pack_bytes` and the most of a pack of the
+    /// backend: a test that makes `pack_bytes` small makes the small packs
+    /// small too. It must hold an object of `small_object_max` with its table.
+    pub small_pack_bytes: usize,
+    /// The most time that a put waits for a free upload slot (all
+    /// `seals_in_flight` slots are taken). After it the put gives
+    /// [`crate::Error::Busy`]; nothing is lost, and the caller can call again.
+    /// `flush` does not use it: it waits until its packs are durable.
+    pub slot_wait: Duration,
+    /// The zstd level of the stored objects. A level that zstd does not know
+    /// makes each put fail with `BadInput`.
+    pub zstd_level: i32,
+    /// The sizes of the build of a snapshot object: its pages, and the buffer
+    /// of each external sort of the build and of the walk of the tree. The
+    /// RAM of a build does not grow with the tree; these sizes set it.
+    pub snapshot: crate::snapshot::SnapshotCfg,
+    /// The pages of the pack-list object of a commit (D-10): where a page
+    /// ends, and its most packs.
+    pub pack_list: crate::pack_list::PackListCfg,
+    /// A reader of a snapshot commit reads a snapshot object of at most this
+    /// many bytes whole, with one GET, into a scratch file on the local disk
+    /// (not into RAM), and reads all its pages from that file. A longer
+    /// object is read by ranges: one GET of its tail and roots at the open,
+    /// then the pages that a lookup needs (D-7, #524).
+    pub snapshot_whole_max: u64,
+    /// The most bytes of the page cache of one open snapshot object: pages
+    /// after their check and their unpack, so a walk of a tree does not read
+    /// or unpack one page again and again. The pool bench of a read-only
+    /// mount of a seed of 1 GiB (#524) read 37 to 83 MB/s with 8 MiB (the
+    /// cache let pages go that the next lookups needed) and 511 to 730 MB/s
+    /// with 64 MiB, at a peak RSS of 27 MiB.
+    pub snapshot_cache: usize,
+    /// The advisory dedup map of a lean writer (a writer that reads no pack
+    /// table at its open; see [`crate::DedupMap`]): the number of snapshot
+    /// objects that it reads, the first of the list that its caller gives
+    /// (newest first). More snapshots give more hits, but each hit keeps an
+    /// old pack for one more commit.
+    pub dedup_snapshots: usize,
+    /// The most bytes of RAM of that map. An entry costs
+    /// [`crate::dedup::ENTRY_BYTES`] bytes, a pack of an entry
+    /// [`crate::dedup::PACK_BYTES`] bytes. The map never grows past this
+    /// value: an entry that does not fit is dropped, and a dropped entry only
+    /// stores a duplicate.
+    pub dedup_map_bytes: usize,
+    /// The most bytes of the page caches of the base snapshots of a lean
+    /// writer, for all its bases (see [`crate::dedup::BaseLookup`], D-9 of
+    /// Phase 49): each base gets an equal part. A lookup of an object that
+    /// the dedup map does not have reads one page of the location table of
+    /// a base (and one of its dictionary); a kept page is not read again.
+    pub base_page_cache_bytes: usize,
 }
 
 impl Default for Tuning {
@@ -75,6 +314,7 @@ impl Default for Tuning {
             pack_objects: 16 << 10,
             max_object: 1 << 20,
             index_in_ram: 32 << 10,
+            index_cache: crate::index::DEFAULT_CACHE,
             parallel: 16,
             read_gap: 64 << 10,
             read_bytes: 8 << 20,
@@ -82,6 +322,77 @@ impl Default for Tuning {
             renew: Duration::from_secs(30),
             poll: Duration::from_secs(2),
             page: 1000,
+            seals_in_flight: 2,
+            small_object_max: 4 << 10,
+            large_object_min: 1 << 20,
+            small_pack_bytes: 8 << 20,
+            slot_wait: Duration::from_secs(10),
+            zstd_level: 1,
+            snapshot: crate::snapshot::SnapshotCfg::default(),
+            pack_list: crate::pack_list::PackListCfg::default(),
+            snapshot_whole_max: 64 << 20,
+            snapshot_cache: 64 << 20,
+            dedup_snapshots: 2,
+            dedup_map_bytes: 16 << 20,
+            base_page_cache_bytes: 32 << 20,
+        }
+    }
+}
+
+impl Tuning {
+    /// The time from the end of one renewal of a live writer to the start of
+    /// the next: half of `renew`. A renewal is calls of the backend (a read of
+    /// the state of the collector and the swap of the lease record), and they
+    /// take time, so the record changes at most `renew_every` and one renewal
+    /// apart. With half of `renew` that is in the watch of `renew + poll` (the
+    /// proof that a writer of a restarted machine is dead, row 2) while a
+    /// renewal takes less than `renew / 2 + poll`. With `renew` itself, one
+    /// renewal that took more than `poll` (2 s) let the watch evict a live
+    /// clone (WR-01 of the Phase 41 review).
+    pub fn renew_every(&self) -> Duration {
+        self.renew / 2
+    }
+
+    /// The time between two renewals of a reader hold: 5 minutes, and at most
+    /// a third of `expire`, so that a short `expire` (a test) stays safe.
+    ///
+    /// A hold may renew slowly because nobody watches it. The watch of a
+    /// restarted machine (row 2, `renew + poll`) looks only at the lease of a
+    /// branch writer. The collector ends a hold only when its record does
+    /// not change for `expire`, or at once when the lock file of its owner
+    /// proves the owner dead. Each renewal is calls of the backend (on S3, paid
+    /// requests), so a slow period costs less. A writer lease may not renew
+    /// slowly: the takeover watch of a restarted machine (#313) needs
+    /// [`Tuning::renew_every`]. A clean close removes the hold record at once.
+    pub fn hold_renew_every(&self) -> Duration {
+        Duration::from_secs(5 * 60).min(self.expire / 3)
+    }
+
+    /// The most bytes of an object that any store holds: 16 MiB. A bigger
+    /// `max_object` is refused at the first put.
+    pub const MAX_OBJECT_LIMIT: usize = 16 << 20;
+
+    /// The most bytes of a pack that a backend takes: 64 MiB.
+    const MAX_PACK_BYTES: usize = 64 << 20;
+
+    /// The sizes for chunks of at most `max_chunk` bytes: an object can be a
+    /// whole chunk (at least 1 MiB), and a pack is four times the biggest
+    /// chunk (at least 32 MiB, at most 64 MiB), so it holds three of them
+    /// with their table. So 16 MiB chunks give 64 MiB packs. A put sends a
+    /// chunk of `large_object_min` or more to a pack of its own; an ordinary
+    /// pack holds such a chunk only as a copy of the collector.
+    /// `seals_in_flight` stays 2. A `max_chunk` above `MAX_OBJECT_LIMIT`
+    /// gives a `max_object` that the first put refuses.
+    pub fn for_chunk_max(max_chunk: u32) -> Tuning {
+        let chunk = max_chunk as usize;
+        let d = Tuning::default();
+        Tuning {
+            max_object: d.max_object.max(chunk),
+            pack_bytes: d
+                .pack_bytes
+                .max(chunk.saturating_mul(4))
+                .min(Self::MAX_PACK_BYTES),
+            ..d
         }
     }
 }
@@ -102,10 +413,22 @@ pub struct Store {
     /// Gives random numbers that nobody ever got before.
     pub ids: Arc<dyn Fn() -> storage::Result<u128> + Send + Sync>,
     pub t: Tuning,
+    /// The one hash of this store: the ids of its objects are made with it,
+    /// and each object that is read is checked with it. The first byte of an
+    /// id names it. Set it before the first writer or reader opens.
+    pub hasher: &'static dyn ObjectHasher,
+    /// The lock files of this machine that give a proof to each lease that has
+    /// none of its own (a hold, a writer of tags, a branch writer with no
+    /// journal lock), so that a collector of this machine ends the lease of a
+    /// killed process at once. `None`: those leases have no proof, and a dead
+    /// one is ended after `expire`.
+    pub lease_home: Option<Arc<crate::liveness::LeaseHome>>,
+    /// What this process saw of the holds; see [`HoldWatch`].
+    pub holds: HoldWatch,
 }
 
 /// Takes a pack and its table.
-type OnTable<'a> = dyn FnMut(PackName, Option<Vec<(ObjectId, Loc)>>) -> Result<()> + 'a;
+type OnTable<'a> = dyn FnMut(PackName, Option<Table>) -> Result<()> + 'a;
 
 /// The tries of a call that changed nothing.
 const TRIES: u32 = 4;
@@ -120,7 +443,22 @@ impl Store {
             clock: Arc::new(SystemClock::default()),
             ids: Arc::new(|| Ok(WriterId::random()?.0)),
             t: Tuning::default(),
+            hasher: DEFAULT_HASHER,
+            lease_home: None,
+            holds: HoldWatch::default(),
         }
+    }
+
+    /// A proof for a new lease `id` from [`Store::lease_home`], and the flock
+    /// that keeps it true while the owner lives. `None` with no home, or when
+    /// the lock file cannot be made.
+    pub(crate) fn lease_proof(&self, id: WriterId) -> Option<(crate::liveness::LeaseLock, crate::liveness::Alive)> {
+        self.lease_home.as_ref()?.take(id)
+    }
+
+    /// The id of an object in this store.
+    pub fn object_id(&self, data: &[u8]) -> ObjectId {
+        self.hasher.id(data)
     }
 
     /// Makes a call again while that does no harm.
@@ -176,15 +514,15 @@ impl Store {
 
     /// Where the objects of a deleted pack are now.
     pub(crate) fn moved(&self, pack: PackName) -> Result<Option<Vec<PackName>>> {
-        match self.get(Space::Moved, &encode(&pack.to_string()))? {
+        match self.get(Space::Moved, &pack.key.to_string())? {
             None => Ok(None),
             Some((v, _)) => Ok(Some(moved_from_bytes(&v)?)),
         }
     }
 
-    /// The table of a pack. `None`: the pack is gone. One wrong read is no
-    /// damage.
-    pub(crate) fn table(&self, name: PackName) -> Result<Option<Vec<(ObjectId, Loc)>>> {
+    /// The table of a pack and its origin. `None`: the pack is gone. One wrong
+    /// read is no damage.
+    pub(crate) fn table(&self, name: PackName) -> Result<Option<Table>> {
         let read = || self.again(|| pack::read_table(&*self.packs, name));
         for _ in 0..2 {
             match read() {
@@ -261,6 +599,29 @@ impl Store {
         }
     }
 
+    /// True when a writer holds the lease of the branch now (the lease is not
+    /// proved alive: a dead writer's lease counts until an open, a call of
+    /// [`crate::BranchLog::end_dead_leases`] or the collector ends it).
+    /// NotFound when the branch is not there or was deleted.
+    pub fn branch_leased(&self, name: &str) -> Result<bool> {
+        match self.get_branch(&key_of(name)?)? {
+            Some((Some(b), _)) => Ok(b.lease.is_some()),
+            _ => Err(Error::NotFound),
+        }
+    }
+
+    /// The writer that holds the lease of the branch now: `None` when the
+    /// branch has no lease (nobody writes it, or the writer closed it). Only
+    /// the lease counts, not the last writer that the record also keeps. Like
+    /// [`Store::branch_leased`], it does not prove that the writer lives.
+    /// NotFound when the branch is not there or was deleted.
+    pub fn branch_writer(&self, name: &str) -> Result<Option<WriterId>> {
+        match self.get_branch(&key_of(name)?)? {
+            Some((Some(b), _)) => Ok(b.lease.map(|l| l.id)),
+            _ => Err(Error::NotFound),
+        }
+    }
+
     /// The head of a branch. NotFound when nobody committed.
     pub fn branch(&self, name: &str) -> Result<Commit> {
         let record = self.get_branch(&key_of(name)?)?.and_then(|(b, _)| b);
@@ -301,7 +662,9 @@ impl Store {
         }
     }
 
-    /// Deletes a branch that nobody writes. Its name is never free again.
+    /// Deletes a branch that nobody writes. A lease, also a dead writer's, gives
+    /// BranchBusy until an open, [`crate::BranchLog::end_dead_leases`] or the
+    /// collector ends it. Its name is never free again.
     pub fn delete_branch(&self, name: &str) -> Result<()> {
         let key = key_of(name)?;
         loop {
@@ -382,4 +745,31 @@ pub(crate) fn key_of(name: &str) -> Result<String> {
         ));
     }
     Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Owner decision of 2026-12-09: a reader hold renews about every 5
+    /// minutes, and always at least three times inside `expire`, so a hold
+    /// that lives is never near the end of its `expire`.
+    #[test]
+    fn hold_renewal_is_slow_but_inside_expire() {
+        assert_eq!(Tuning::default().hold_renew_every(), Duration::from_secs(5 * 60));
+        for expire in [Duration::from_millis(1), Duration::from_millis(500), Duration::from_secs(3), Duration::from_secs(60), Duration::from_secs(15 * 60), Duration::from_secs(3600)] {
+            let t = Tuning { expire, ..Tuning::default() };
+            assert!(t.hold_renew_every() * 3 <= t.expire, "{expire:?}: {:?}", t.hold_renew_every());
+            assert!(t.hold_renew_every() <= Duration::from_secs(5 * 60), "{expire:?}");
+        }
+    }
+
+    /// A writer lease keeps its fast renewal: the takeover watch of a
+    /// restarted machine (#313) needs it.
+    #[test]
+    fn writer_renewal_is_unchanged() {
+        assert_eq!(Tuning::default().renew_every(), Duration::from_secs(15));
+        let t = Tuning { renew: Duration::from_millis(200), ..Tuning::default() };
+        assert_eq!(t.renew_every(), Duration::from_millis(100));
+    }
 }

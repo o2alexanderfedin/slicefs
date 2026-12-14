@@ -121,17 +121,17 @@ say nothing about Boost.
 | `ingest_mb_s` | MB/s | `in_bytes / ingest_secs / 10^6` |
 | `cpu_user_s` | s | User CPU time of the ingest process (bash `time`) |
 | `cpu_sys_s` | s | System CPU time of the ingest process (bash `time`) |
-| `objects` | objects | Distinct objects in the store after the ingest (chunks and manifest nodes) |
-| `raw_bytes` | bytes | Bytes of the distinct objects before zstd |
-| `stored_bytes` | bytes | Bytes of the object payloads in the packs (after zstd) |
+| `objects` | objects | Puts of the ingest (chunks and manifest nodes; the engine does not tell a new object from a repeat, so a repeat counts again) |
+| `raw_bytes` | bytes | Bytes of those puts before zstd |
+| `stored_bytes` | bytes | Size of the pack files below `pack/` after `sync` (after zstd) |
 | `apparent_bytes` | bytes | Sum of the store file sizes (packs and index) |
 | `alloc_bytes` | bytes | Allocated blocks of the store files x 512 |
-| `index_runs` | runs | Index runs on disk at the cold open |
+| `index_runs` | runs | Always 0: the engine store has no index runs (it reads the table of each pack at open) |
 | `index_run_entries` | entries | Entries in those runs |
-| `index_memtable_entries` | entries | Entries in the memtable after the cold open (replayed from the pack `.idx` files) |
+| `index_memtable_entries` | entries | Entries in the memtable after the cold open (always 0 on the engine store) |
 | `index_filter_bytes` | bytes | Bloom filter bytes of the runs, in RAM |
 | `index_fence_bytes` | bytes | Bytes of the fence tables of the runs, in RAM |
-| `open_ms` | ms | Cold open: `ChunkStore::open` (read only) plus `index_info`, in a new process |
+| `open_ms` | ms | Cold open: `ChunkStore::read_only_dir`, in a new process |
 | `open_peak_rss_bytes` | bytes | Peak RSS of the open process: `/usr/bin/time -l` (macOS) or `-v` (GNU time on Linux); `NA` without one of them |
 | `seq_p50_us` | us | p50 of sequential 4 KiB reads from offset 0 up to `SEQ_BYTES` |
 | `seq_p99_us` | us | p99 of the same sequential reads |

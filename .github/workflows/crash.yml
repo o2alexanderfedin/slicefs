@@ -16,11 +16,17 @@ name: Crash tests
 # - each night: GitHub runs a schedule only from the copy of this file on the
 #   default branch (main). That run checks out develop and runs the kill and
 #   the stop job, 50 rounds each;
+# - not on PRs (owner decision 2026-12-10): the in-process crash suite
+#   (crates/slicefs-cli/tests/crash_inproc/) runs in ci.yml on each PR, so it
+#   is part of `gh pr checks`. A run of this workflow on a PR head is optional
+#   and does not gate the merge. The nightly run on develop is the safety net.
+#   Before the real release, a run of this workflow on develop must pass:
+#   release.yml checks it (scripts/release/crash-gate.sh);
 # - by hand: Actions, "Crash tests", "Run workflow". Select the mode (both,
 #   kill, stop or soak), the rounds (1 to 50), a seed (16 hex digits, or empty
 #   for a random seed) and the soak hours (1 to 5).
-# The soak runs only by hand or from a ci/soak/ branch. Not on PRs: each
-# mode takes one to two hours.
+# The soak runs only by hand or from a ci/soak/ branch. This workflow has no
+# PR trigger: each mode takes one to two hours.
 #
 # The inputs come into the shell only through env, and the first step of each
 # job checks them.

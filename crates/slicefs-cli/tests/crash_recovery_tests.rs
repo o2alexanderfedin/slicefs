@@ -11,7 +11,9 @@
 //! Tests use test_* helpers to drive the filesystem without FUSE mounting,
 //! making them portable to macOS where a FUSE mount is unavailable.
 
-use metadata::segment::load_store_from_segments;
+mod common;
+
+use common::head_root;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
@@ -25,22 +27,22 @@ use tempfile::TempDir;
 
 /// Create a `SliceFsFilesystem` backed by a fresh PerOpWal store in `store_dir`.
 fn make_fs_per_op(store_dir: &TempDir) -> SliceFsFilesystem {
-    slicefs_cli::header::create(store_dir.path()).unwrap();
-    std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
-    let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+    let app = common::app(None);
+    slicefs_cli::header::create(&app, store_dir.path()).unwrap();
+    let (io, log) = common::open_on_host(store_dir.path());
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(WalConfig::PerOp, log).unwrap();
     let mut meta = DictMetadataStore::new(io.clone());
     meta.set_wal(wal);
     SliceFsFilesystem::new(meta, io, Some(store_dir.path().to_path_buf()))
 }
 
-/// Reload the store from segment files (simulates remount after crash).
+/// Read the head of the branch again (simulates remount after crash).
 ///
 /// Returns `DictMetadataStore`. Panics if no committed root found.
 fn reload_store(store_dir: &TempDir) -> DictMetadataStore {
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _snapshots) = load_store_from_segments(&segs_dir)
-        .expect("should load segments after crash");
+    let root_opt = head_root(store_dir.path())
+        .expect("should read the branch after crash");
     let root = root_opt.expect("should have a committed root");
     let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     DictMetadataStore::load_from_root(io, &root)
@@ -77,10 +79,9 @@ fn test_sc1_crash_during_write_filesystem_consistent() {
         drop(fs);
     }
 
-    // Remount from segments (WAL replay is implicit — re-loading is idempotent)
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _snapshots) = load_store_from_segments(&segs_dir)
-        .expect("should load segments after crash");
+    // Read the head of the branch again (re-loading is idempotent)
+    let root_opt = head_root(store_dir.path())
+        .expect("should read the branch after crash");
 
     // Should have a committed root (from the commit() after existing.txt)
     let root = root_opt.expect("committed root should be present");
@@ -130,10 +131,9 @@ fn test_sc2_fsync_guarantees_durability() {
         root
     };
 
-    // Reload from segments
-    let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _snapshots) = load_store_from_segments(&segs_dir)
-        .expect("should load segments after crash");
+    // Read the head of the branch again
+    let root_opt = head_root(store_dir.path())
+        .expect("should read the branch after crash");
 
     assert!(root_opt.is_some(), "root should be present after fsync + crash");
 
@@ -151,8 +151,7 @@ fn test_sc2_fsync_guarantees_durability() {
 
 /// (SC3) Create file A (blocks committed to CAS), delete file A (blocks orphaned),
 /// commit (root no longer references A's data). The segment compactor that this
-/// test also drove is gone (phase 31, OQ8); the chunk-store GC is tested in
-/// `gc_sweep_tests` and `gc_online_tests`.
+/// test also drove is gone (phase 31, OQ8); the old GC is off (phase 41).
 ///
 /// We verify the store is still loadable and live.txt is present, dead.txt is not.
 #[test]
@@ -186,10 +185,9 @@ fn test_sc3_orphaned_blocks_reclaimed_by_gc() {
         fs.meta().shutdown_wal().expect("shutdown_wal");
     }
 
-    // The store loads from its segments, and live.txt is accessible
-    let segs_dir = store_dir.path().join("segments");
-    let (root2_opt, _snapshots2) = load_store_from_segments(&segs_dir)
-        .expect("segments should be loadable");
+    // The head of the branch loads, and live.txt is accessible
+    let root2_opt = head_root(store_dir.path())
+        .expect("the branch should be readable");
     let root2 = root2_opt.expect("root should be present");
     let io2 = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     let rebuilt = DictMetadataStore::load_from_root(io2, &root2)
@@ -230,7 +228,7 @@ fn test_sc4_multiple_fsync_cycles_all_survive() {
         drop(fs);
     }
 
-    // Reload from segments
+    // Read the head of the branch again
     let rebuilt = reload_store(&store_dir);
 
     let ino_a = rebuilt.lookup(1, "file_a.txt")
@@ -244,10 +242,12 @@ fn test_sc4_multiple_fsync_cycles_all_survive() {
 
 // ── SC5: WAL replay on dirty mount ───────────────────────────────────────────
 
-/// (SC5) Create store with PerOpWal, write files, commit, leave mount.lock in place
-/// (simulate dirty unmount), call load_store — verifies state matches pre-crash state.
+/// (SC5) Create store with PerOpWal, write files, commit, call load_store —
+/// verifies state matches pre-crash state. A dirty mount needs no marker: the
+/// write log says what a replay has to do.
 #[test]
 fn test_sc5_wal_replay_on_dirty_mount() {
+    let app = common::app(None);
     use slicefs_cli::mount::load_store;
 
     let store_dir = TempDir::new().unwrap();
@@ -269,11 +269,7 @@ fn test_sc5_wal_replay_on_dirty_mount() {
         drop(fs);
     }
 
-    // Simulate dirty mount by creating mount.lock
-    std::fs::write(store_dir.path().join("mount.lock"), b"stale pid").unwrap();
-
-    // load_store should detect dirty mount, remove stale lock, and reload from segments
-    let (meta, _io, _lock) = load_store(store_dir.path(), WalConfig::PerOp, None)
+    let (meta, _io, _log) = load_store(&app, store_dir.path(), WalConfig::PerOp, None)
         .expect("load_store should succeed on dirty mount (WAL replay)");
 
     // Both files must be accessible — WAL replay preserved state

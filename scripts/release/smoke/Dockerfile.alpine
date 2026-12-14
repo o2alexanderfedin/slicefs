@@ -1,0 +1,6 @@
+# The Alpine image of the Linux mount smoke of a musl release binary
+# (scripts/release/smoke-linux.sh): musl libc, no Rust and no libfuse, only
+# the tools that the binary and scripts/docker-linux-test/mt-linux.sh need
+# at run time (fusermount3, setfattr, perl, bash, GNU stat and timeout, mountpoint).
+FROM alpine:3
+RUN apk add --no-cache fuse3 attr perl bash coreutils util-linux

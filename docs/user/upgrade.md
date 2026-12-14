@@ -1,52 +1,60 @@
 # Upgrade a store
 
-This release reads and writes store format 9 only.
+This release reads and writes store format 11 only. There is no migration
+tool.
 
-A store made by SliceFS v2.3.0 is store format 7. A store of format 8 is
-also older than this release. This release does not open a store of format 7
-or 8. It prints a message that names this page (format 7) or the format
-number (format 8) and changes nothing in the store. Every command does this:
-mount, stats, scrub, gc, seed and rehash.
+A store of an older format is refused at open. The message names the format
+number of the store and this page, and nothing in the store changes. Every
+command does this: mount, stats, scrub, gc, seed and rehash. A store of
+format 10 gets this message:
+`<store>: store format 10 is not supported: this SliceFS reads format 11, and no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md).`
+A format 10 store needs the copy steps in
+[What to do with an older store](#what-to-do-with-an-older-store).
+
+A store of a newer format is also refused:
+`<store> was made by a newer SliceFS (store format <n>). This SliceFS reads store format 11 only.`
 
 ## See the format of a store
 
-- Read the first line of the file `FORMAT` in the store directory. It starts
-  with `slicefs-store 7`, `slicefs-store 8` or `slicefs-store 9`.
-- Or run `slicefs stats <store>` with v2.3.0 and read the `Store format` row.
+- Run `slicefs stats <store>` and read the `Store format` row. A store of
+  format 10 or 11 keeps its format in the store engine (the tag
+  `sys/format`). For a format 10 store, `stats` gives the message above,
+  and the message names the number 10.
+- A store of a format from before the store engine has a file `FORMAT` in
+  the store directory. Its first line starts with `slicefs-store` and the
+  number, for example `slicefs-store 9`. This release refuses such a
+  directory, and the message names that number.
 
-## What to do with a format 7 or 8 store
+## Feature flags
 
-Keep using the SliceFS release that made it, or copy its files into a new
-format 9 store with the steps below. The steps name the v2.3.0 binary and a
-format 7 store; for a store of format 8, use the build that made it. The
-old store does not change. Both mounts run on the same host. These steps were tested on Linux (in Docker, with
-`scripts/docker-linux-test/run.sh upgrade`); they were not tested on macOS.
+A store of format 11 can also have feature flags. The `Feature flags` row of
+`slicefs stats` shows them. Each flag has a class. The class tells what a release
+that does not know the flag does:
 
-You need two `slicefs` binaries:
+| Class | What a release that does not know the flag does |
+|---|---|
+| `incompat` | It refuses the store: `<store> uses the feature <name>, which needs SliceFS <release> or later. This SliceFS cannot open it.` |
+| `ro_compat` | It opens the store read-only. A write is refused: `<store> uses the feature <name>, which needs SliceFS <release> or later to write. This SliceFS can only read it.` A mount of such a store is read-only. |
+| `compat` | It opens the store as usual. |
 
-- `slicefs-old`: SliceFS v2.3.0. Build it from the tag in a separate
-  checkout: `git clone https://github.com/o2alexanderfedin/slicefs slicefs-old`,
-  `cd slicefs-old`, `git checkout v2.3.0`, `cargo build --release -p slicefs-cli`.
-  The binary is `slicefs-old/target/release/slicefs`.
-- `slicefs`: this release.
+## What to do with an older store
 
-You also need `rsync` (3.x, for `-A` and `-X`). On macOS, `brew install rsync`.
+Use the SliceFS release that made it, or move the files into a new
+store:
 
-### Copy the live tree
+1. Mount the old store with the release that made it.
+2. Copy the files out of the mount to a normal directory, for example with
+   `rsync -aHAX /mnt/old/ /somewhere/copy/`.
+3. Unmount the old store.
+4. Make a new store with this release from that directory:
+   `slicefs seed new-store /somewhere/copy`, then mount it. Use a new path
+   for `new-store`. A seed into a store that has data does not change the
+   branch of this host. It makes a new tag with no parent, and a mount of a
+   tag (`--root`) is read-only.
 
-1. Unmount the old store if it is mounted.
-2. Mount the old store with v2.3.0:
-   `slicefs-old mount /mnt/old --store old-store &`
-3. Make a new, empty store with this release, and mount it:
-   `mkdir empty && slicefs seed new-store empty`, then
-   `slicefs mount /mnt/new --store new-store &`
-4. Copy the files, with hard links, ACLs and xattrs:
-   `rsync -aHAX --numeric-ids /mnt/old/ /mnt/new/`
-5. Unmount both: `slicefs-old unmount /mnt/old` and `slicefs unmount /mnt/new`.
-6. Check the new store: `slicefs scrub new-store` must exit 0. Compare the
-   trees if you want: mount both again and run
-   `diff -r /mnt/old /mnt/new`.
+The old store does not change. The commits, refs and pins of the old store
+are not copied: the new store starts with one commit of the files.
 
-The snapshots of the old store are not copied. This release has no
-snapshots: its store keeps commits and refs, and `slicefs root` and `slicefs pin` make
-and remove them.
+`slicefs rehash` does not help here. It copies a store of format 11 to
+another hash or another chunk profile, and it refuses an older store as
+every command does.

@@ -1,0 +1,5 @@
+# The cargo feature list of the release binaries (scripts/release/common.sh,
+# release_features reads the first line that is not a comment).
+# Owner decision 2026-12-10, CONTEXT [S3 in binaries]: the release binaries are
+# built with --features s3.
+s3

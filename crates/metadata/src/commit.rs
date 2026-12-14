@@ -19,6 +19,13 @@
 //! | node         | 16                                                |
 //! | message len  | 4 (0: no message)                                 |
 //! | message      | UTF-8                                             |
+//! | view kind    | 1, version 2 only ([`VIEW_TAR_V1`])               |
+//! | view root    | 33, version 2 only                                |
+//!
+//! Version 1 is a commit with no view; version 2 is a commit with a view (D-2
+//! of Phase 49): the fields of version 1, then the view. A commit with no
+//! view is always written as version 1, so its bytes did not change when
+//! views came.
 //!
 //! The prefix separates commit bytes from every other object kind: a node
 //! of another kind never decodes as a commit.
@@ -26,15 +33,21 @@
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use thiserror::Error;
 
-use chunk_store::file::FileReader;
-
-use crate::store_io::{to_id, NodeRead, NodeWrite};
+use crate::store_io::{NodeRead, NodeWrite};
 
 /// The first bytes of every commit object: the domain tag and a zero byte.
 pub const COMMIT_PREFIX: &[u8; 18] = b"slicefs-commit-v1\0";
 
-/// The layout version that follows the prefix.
+/// The layout version that follows the prefix: a commit with no view.
 pub const COMMIT_VERSION: u8 = 1;
+
+/// The layout version of a commit with a view (D-2 of Phase 49): the fields
+/// of version 1, then the view kind and the view root.
+pub const COMMIT_VERSION_VIEW: u8 = 2;
+
+/// The view kind of a tar view: an SFM1 manifest whose bytes are a tar
+/// archive of the tree (D-1 of Phase 49).
+pub const VIEW_TAR_V1: u8 = 1;
 
 /// Largest message, in bytes.
 pub const MAX_MESSAGE: usize = 64 * 1024;
@@ -42,12 +55,26 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 /// Bytes of an encoding with no parent and no message.
 const FIXED: usize = COMMIT_PREFIX.len() + 1 + KEY_BYTES + 1 + 8 + 16 + 4;
 
-/// Bytes of the largest commit: 255 parents and a message of [`MAX_MESSAGE`].
-/// `read_commit` refuses a larger object before it reads it.
-pub const MAX_COMMIT_BYTES: usize = FIXED + u8::MAX as usize * KEY_BYTES + MAX_MESSAGE;
+/// Bytes of the view fields of version 2: the kind and the root.
+const VIEW_BYTES: usize = 1 + KEY_BYTES;
 
-/// A commit. `tree` is a strong link (GC keeps it); `parents` are weak
-/// links (GC never follows them, CMT-03).
+/// Bytes of the largest commit: 255 parents, a message of [`MAX_MESSAGE`] and
+/// a view. `read_commit` refuses a larger object before it reads it.
+pub const MAX_COMMIT_BYTES: usize = FIXED + u8::MAX as usize * KEY_BYTES + MAX_MESSAGE + VIEW_BYTES;
+
+/// A view of the tree of a commit: one more content of the commit, stored as
+/// an SFM1 manifest (`chunk_store::file`). The root is a strong link: the
+/// collector, the closure walk, scrub and rehash follow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    /// What the bytes of the view are ([`VIEW_TAR_V1`]).
+    pub kind: u8,
+    /// The root node of the SFM1 manifest of the view.
+    pub root: ObjectKey,
+}
+
+/// A commit. `tree` and the root of `view` are strong links (GC keeps them);
+/// `parents` are weak links (GC never follows them, CMT-03).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
     /// Root record of the tree this commit holds.
@@ -60,6 +87,9 @@ pub struct Commit {
     pub node: [u8; 16],
     /// An optional message; an empty one is the same as none.
     pub message: Option<String>,
+    /// An optional view of the tree (a tar view). A commit with no view is
+    /// written as version 1, with the same bytes as before views.
+    pub view: Option<View>,
 }
 
 /// Errors of reading a commit object.
@@ -100,9 +130,9 @@ impl Commit {
         assert!(self.parents.len() <= u8::MAX as usize, "a commit has at most 255 parents");
         let msg = self.message.as_deref().unwrap_or("").as_bytes();
         assert!(msg.len() <= MAX_MESSAGE, "a commit message is at most MAX_MESSAGE bytes");
-        let mut out = Vec::with_capacity(FIXED + self.parents.len() * KEY_BYTES + msg.len());
+        let mut out = Vec::with_capacity(FIXED + self.parents.len() * KEY_BYTES + msg.len() + VIEW_BYTES);
         out.extend_from_slice(COMMIT_PREFIX);
-        out.push(COMMIT_VERSION);
+        out.push(if self.view.is_some() { COMMIT_VERSION_VIEW } else { COMMIT_VERSION });
         out.extend_from_slice(&self.tree.0);
         out.push(self.parents.len() as u8);
         for p in &self.parents {
@@ -112,21 +142,25 @@ impl Commit {
         out.extend_from_slice(&self.node);
         out.extend_from_slice(&(msg.len() as u32).to_le_bytes());
         out.extend_from_slice(msg);
+        if let Some(v) = &self.view {
+            out.push(v.kind);
+            out.extend_from_slice(&v.root.0);
+        }
         out
     }
 
     /// Parse the canonical bytes. Total: every length is checked against
     /// the rest of the input before a read, so it never panics and never
     /// allocates more than the input is long. A wrong prefix or version,
-    /// a message over [`MAX_MESSAGE`], bad UTF-8 and trailing bytes are
-    /// errors.
+    /// a message over [`MAX_MESSAGE`], bad UTF-8, a view kind that is not
+    /// known and trailing bytes are errors.
     pub fn decode(bytes: &[u8]) -> Result<Commit, CommitError> {
         let mut r = Cursor { bytes, at: 0 };
         if r.take(COMMIT_PREFIX.len())? != COMMIT_PREFIX {
             return Err(CommitError::Bad("wrong prefix".into()));
         }
         let version = r.take(1)?[0];
-        if version != COMMIT_VERSION {
+        if version != COMMIT_VERSION && version != COMMIT_VERSION_VIEW {
             return Err(CommitError::Bad(format!("version {version}")));
         }
         let tree = ObjectKey::read(r.take(KEY_BYTES)?, 0);
@@ -147,10 +181,21 @@ impl Commit {
             let m = std::str::from_utf8(r.take(len)?).map_err(|_| CommitError::Bad("message is not UTF-8".into()))?;
             Some(m.to_owned())
         };
+        let view = if version == COMMIT_VERSION_VIEW {
+            // A kind that this release does not know is no reason to drop
+            // the link: the commit does not decode, and a collector stops.
+            let kind = r.take(1)?[0];
+            if kind != VIEW_TAR_V1 {
+                return Err(CommitError::Bad(format!("view kind {kind}")));
+            }
+            Some(View { kind, root: ObjectKey::read(r.take(KEY_BYTES)?, 0) })
+        } else {
+            None
+        };
         if r.left() != 0 {
             return Err(CommitError::Bad("trailing bytes".into()));
         }
-        Ok(Commit { tree, parents, time, node, message })
+        Ok(Commit { tree, parents, time, node, message, view })
     }
 }
 
@@ -175,27 +220,50 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Store `c` as one node and give its key.
+/// Store `c` as one object of kind `K_COMMIT` and give its key. The engine
+/// links the tree of the commit (a root record that is in the store) and not
+/// its parents.
 pub fn write_commit(w: &mut impl NodeWrite, c: &Commit) -> ObjectKey {
-    w.put_node(&c.encode())
+    w.put_kind(crate::kinds::K_COMMIT, &c.encode())
 }
 
-/// Read and decode the commit object `key`. An object over
-/// [`MAX_COMMIT_BYTES`] is not a commit; it is refused from its length,
-/// before its bytes are read, so a key that names a large file never
-/// brings the file into RAM. An object of the value that is not in the
-/// store (the top node or a chunk) is [`CommitError::Missing`]; any other
-/// store error is [`CommitError::Unreadable`].
+/// Read and decode the commit object `key` (one engine object). An object
+/// over [`MAX_COMMIT_BYTES`] is not a commit. An object that is not in the
+/// store is [`CommitError::Missing`]; any other store error is
+/// [`CommitError::Unreadable`]. The object is read whole: it is at most
+/// `Tuning::max_object` bytes.
 pub fn read_commit(r: &mut impl NodeRead, key: &ObjectKey) -> Result<Commit, CommitError> {
-    let store_err = |e: chunk_store::Error| CommitError::of_store(key, e);
-    let cs = r.chunk_store();
-    let mut f = FileReader::open(cs, to_id(key)).map_err(store_err)?;
-    let len = f.len();
-    if len > MAX_COMMIT_BYTES as u64 {
-        return Err(CommitError::Bad(format!("an object of {len} bytes, over the commit limit of {MAX_COMMIT_BYTES}")));
+    let bytes = r.get_object(key).map_err(|e| CommitError::of_store(key, e))?;
+    if bytes.len() > MAX_COMMIT_BYTES {
+        return Err(CommitError::Bad(format!("an object of {} bytes, over the commit limit of {MAX_COMMIT_BYTES}", bytes.len())));
     }
-    let bytes = f.read(cs, 0, len as usize).map_err(store_err)?;
     Commit::decode(&bytes)
+}
+
+/// The head of a branch: the commit object that is the root of its last
+/// engine commit, and the root record of the tree of that commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub commit: ObjectKey,
+    pub root: ObjectKey,
+}
+
+/// Reads the head of a branch from its engine commit `engine`, whose root is a
+/// commit object (kind `K_COMMIT`) of the front `cs`. A root of another kind
+/// (the head record of an older release, kind 11) is `Corrupt`.
+pub fn read_head(cs: &chunk_store::ChunkStore, engine: &storage_engine::Commit) -> storage_engine::Result<Head> {
+    if engine.kind != crate::kinds::K_COMMIT {
+        return Err(storage_engine::Error::Corrupt(format!(
+            "the head of the branch has the kind {}, not {}",
+            engine.kind,
+            crate::kinds::K_COMMIT
+        )));
+    }
+    let commit = ObjectKey(engine.root.0);
+    let bytes = crate::store_io::get_object(cs, &commit)
+        .map_err(|e| storage_engine::Error::Corrupt(format!("the head commit of the branch cannot be read: {e}")))?;
+    let c = Commit::decode(&bytes).map_err(|e| storage_engine::Error::Corrupt(format!("the head commit of the branch does not decode: {e}")))?;
+    Ok(Head { commit, root: c.tree })
 }
 
 #[cfg(test)]
@@ -210,6 +278,7 @@ mod tests {
             time: 1_700_000_000,
             node: [7; 16],
             message: message.map(str::to_owned),
+            view: None,
         }
     }
 
@@ -244,8 +313,8 @@ mod tests {
         b[0] ^= 1;
         assert!(Commit::decode(&b).is_err(), "prefix");
         let mut b = good.clone();
-        b[COMMIT_PREFIX.len()] = COMMIT_VERSION + 1;
-        assert!(Commit::decode(&b).is_err(), "version");
+        b[COMMIT_PREFIX.len()] = COMMIT_VERSION_VIEW + 1;
+        assert!(matches!(Commit::decode(&b), Err(CommitError::Bad(m)) if m.contains("version")), "version");
         let mut b = good.clone();
         b.push(0);
         assert!(Commit::decode(&b).is_err(), "trailing");
@@ -255,22 +324,23 @@ mod tests {
         assert!(Commit::decode(&b).is_err(), "utf-8");
     }
 
-    /// A chunk store with `values` in it, and a reader over it.
+    /// A chunk store with `values` in it (each a plain object), and a reader over it.
     fn store_with(values: &[&[u8]]) -> (tempfile::TempDir, crate::store_io::NodeReader, Vec<ObjectKey>) {
         use std::sync::Arc;
         let dir = tempfile::tempdir().unwrap();
-        let cs = Arc::new(chunk_store::ChunkStore::open(dir.path(), chunk_store::Options::default()).unwrap());
-        let keys = values.iter().map(|v| crate::store_io::put_value(&cs, v).unwrap()).collect();
+        let cs = Arc::new(chunk_store::ChunkStore::open(dir.path(), crate::refs::options()).unwrap());
+        let keys = values.iter().map(|v| crate::store_io::to_key(cs.put(v).unwrap())).collect();
         (dir, crate::store_io::NodeReader(cs), keys)
     }
 
-    /// The largest commit reads back; an object over the commit size is
-    /// refused for its size, before its bytes are read (review WR-05).
+    /// The largest commit (with a view) reads back; an object over the
+    /// commit size is refused for its size (review WR-05).
     #[test]
     fn read_commit_refuses_an_object_over_the_commit_size() {
         let largest = Commit {
             parents: (0..255).map(ObjectKey::example).collect(),
             message: Some("m".repeat(MAX_MESSAGE)),
+            view: Some(View { kind: VIEW_TAR_V1, root: ObjectKey::example(9) }),
             ..sample(0, None)
         };
         let bytes = largest.encode();
@@ -283,45 +353,23 @@ mod tests {
         assert!(matches!(&e, CommitError::Bad(m) if m.contains(&padded.len().to_string())), "{e}");
     }
 
-    /// A level-0 manifest node with one entry: `id`, of `len` bytes.
-    fn node_naming(id: chunk_store::ObjectId, len: u64) -> Vec<u8> {
-        let mut b = b"SFM1".to_vec();
-        b.push(0);
-        b.extend_from_slice(&1u32.to_le_bytes());
-        b.extend_from_slice(&id.0);
-        b.extend_from_slice(&len.to_le_bytes());
-        b
-    }
-
-    /// An object of the value that is not in the store (the top node, or the
-    /// chunk that a present node names: a value that a GC freed in part) is
-    /// `Missing`. A chunk that is there but does not match its node, and a
-    /// key with a hash tag that is not known, are `Unreadable`.
+    /// An object that is not in the store is `Missing`. A key with a hash tag
+    /// that is not known is `Unreadable`. An object that is there and is not a
+    /// commit (the root of a file value) is `Bad`.
     #[test]
     fn read_commit_tells_a_missing_object_from_damage() {
-        use crate::store_io::to_key;
-        let commit = sample(1, Some("m")).encode();
-        // The ID of a chunk (other bytes) that only another store has.
         let (_other, other, _) = store_with(&[]);
-        let absent = other.chunk_store().put(&sample(2, None).encode()).unwrap();
+        let absent = crate::store_io::to_key(other.chunk_store().put(&sample(2, None).encode()).unwrap());
         let (_dir, mut io, _) = store_with(&[]);
-        let cs = io.chunk_store();
-        let present = cs.put(&commit).unwrap();
-        let no_chunk = to_key(cs.put(&node_naming(absent, commit.len() as u64)).unwrap());
-        let wrong_len = to_key(cs.put(&node_naming(present, commit.len() as u64 + 1)).unwrap());
-        let whole = to_key(cs.put(&node_naming(present, commit.len() as u64)).unwrap());
-        assert_eq!(read_commit(&mut io, &whole).unwrap(), sample(1, Some("m")));
-
-        let e = read_commit(&mut io, &no_chunk).unwrap_err();
-        assert!(matches!(&e, CommitError::Missing { key, reason } if *key == no_chunk && reason.contains("not in the store")), "{e}");
+        let value = crate::store_io::put_value(io.chunk_store(), b"not a commit").unwrap();
+        let e = read_commit(&mut io, &absent).unwrap_err();
+        assert!(matches!(&e, CommitError::Missing { key, .. } if *key == absent), "{e}");
         assert!(e.to_string().contains("is missing"), "{e}");
-        let e = read_commit(&mut io, &to_key(absent)).unwrap_err();
-        assert!(matches!(&e, CommitError::Missing { .. }), "an absent top node: {e}");
         let e = read_commit(&mut io, &ObjectKey::example(77)).unwrap_err();
         assert!(matches!(&e, CommitError::Unreadable { .. }), "a hash tag that is not known: {e}");
-        let e = read_commit(&mut io, &wrong_len).unwrap_err();
-        assert!(matches!(&e, CommitError::Unreadable { key, .. } if *key == wrong_len), "{e}");
         assert!(e.to_string().contains("does not read"), "{e}");
+        let e = read_commit(&mut io, &value).unwrap_err();
+        assert!(matches!(&e, CommitError::Bad(_)), "{e}");
     }
 
     #[test]
@@ -339,9 +387,9 @@ mod tests {
         }
 
         #[test]
-        fn random_bytes_after_the_prefix_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
+        fn random_bytes_after_the_prefix_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..512), view in any::<bool>()) {
             let mut v = COMMIT_PREFIX.to_vec();
-            v.push(COMMIT_VERSION);
+            v.push(if view { COMMIT_VERSION_VIEW } else { COMMIT_VERSION });
             v.extend_from_slice(&bytes);
             let _ = Commit::decode(&v);
         }
