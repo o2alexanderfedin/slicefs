@@ -174,9 +174,12 @@ fn sigterm_ends_a_mount_that_another_namespace_still_holds() {
     wait_for("the mount", || mounted_in("self", &mp));
     fs::write(mp.join("new.txt"), NEW).unwrap();
 
-    // The holder: a copy of this mount namespace, with the mount in it.
+    // The holder: a copy of this mount namespace, with the mount in it. The
+    // copy also has the mounts of other tests that run at the same time
+    // (nextest), so the holder lives only until the end of this test (the
+    // Reaper), and at most 60 s if this process dies first.
     let holder = Command::new("unshare")
-        .args(["-m", "--propagation", "private", "sleep", "600"])
+        .args(["-m", "--propagation", "private", "sleep", "60"])
         .stdin(Stdio::null())
         .spawn()
         .expect("start `unshare -m sleep`");
