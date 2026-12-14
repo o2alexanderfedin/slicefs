@@ -65,11 +65,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The refresh reads only the Ubuntu sources (#462): a refresh of all lists of the
+      # runner also reads third-party lists, and one of them (a 403) failed the leg once.
+      # musl-tools comes from the Ubuntu archive. List-Cleanup=0 keeps the index files of
+      # the other lists. No retry: the step does not read the lists that it does not need.
       - name: Install musl-tools (musl-gcc for the C code of ring and zstd)
         if: matrix.libc == 'musl'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
+          echo "sources.list.d: $(ls /etc/apt/sources.list.d/ | tr '\n' ' ')"
+          src=/etc/apt/sources.list.d/ubuntu.sources
+          if [ ! -f "$src" ]; then
+            echo "::error::$src is missing; this step expects the deb822 Ubuntu sources of the runner image"
+            exit 1
+          fi
+          parts=$(mktemp -d)
+          cp "$src" "$parts/"
+          sudo apt-get update -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts="$parts" -o APT::Get::List-Cleanup=0
+          sudo apt-get install -y --no-install-recommends musl-tools
 
       - uses: Swatinem/rust-cache@v2
         with:
