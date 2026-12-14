@@ -370,6 +370,10 @@ def self_test():
             wf = os.path.join(root, ".github", "workflows")
             for name, old, new in edits:
                 p = os.path.join(wf, name)
+                if old is None:
+                    with open(p, "w") as f:
+                        f.write(new)
+                    continue
                 with open(p) as f:
                     s = f.read()
                 if old not in s:
@@ -391,18 +395,23 @@ def self_test():
             shutil.rmtree(tmp, ignore_errors=True)
 
     print("check-workflow.py self-test")
-    case("the good fixture passes", 0, [], "WORKFLOW ok jobs=9 write=draft,publish,tag")
+    case("the good fixture passes", 0, [], "WORKFLOW ok jobs=11 write=draft,image-push,publish,tag")
     case("R1 top-level write permission", 1, [("release.yml", "permissions:\n  contents: read\n\nconcurrency", "permissions:\n  contents: write\n\nconcurrency")], "R1")
     case("R2 a non-write job with contents: write", 1, [("release.yml", "  audit:\n    needs: [plan, check]\n    runs-on: ubuntu-latest\n", "  audit:\n    needs: [plan, check]\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n")], "R2 audit")
     case("R2 attest with another write permission", 1, [("release.yml", "      attestations: write\n", "      attestations: write\n      packages: write\n")], "R2 attest")
     case("R2 a job of a release-*.yml with a write permission", 1, [("release-linux.yml", "  not-built:\n    runs-on: ubuntu-latest\n", "  not-built:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n")], "R2 not-built")
     case("R2 a job of release-dist.yml with packages: write", 1, [("release-dist.yml", "  channel-test:\n    runs-on: ubuntu-latest\n", "  channel-test:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      packages: write\n")], "R2 channel-test")
-    case("R4 draft does not need dist", 1, [("release.yml", "    needs: [plan, check, audit, linux, dist, attest]\n", "    needs: [plan, check, audit, linux, attest]\n")], "R4 draft")
+    case("R4 draft does not need dist", 1, [("release.yml", "    needs: [plan, check, audit, bench, linux, dist, attest]\n", "    needs: [plan, check, audit, bench, linux, attest]\n")], "R4 draft")
     case("R3 a write job with a status function", 1, [("release.yml", "    if: ${{ needs.plan.outputs.release == 'true' }}", "    if: always() && needs.plan.outputs.release == 'true'")], "R3 tag")
     case("R3 a write job with no if", 1, [("release.yml", "    if: needs.plan.outputs.release == 'true'\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n    steps:\n      - run: echo draft", "    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n    steps:\n      - run: echo draft")], "R3 draft")
-    case("R4 tag does not need audit", 1, [("release.yml", "    needs: [plan, check, audit, linux, dist, attest, draft]\n", "    needs: [plan, check, linux, dist, attest, draft]\n")], "R4 tag")
+    case("R4 tag does not need audit", 1, [("release.yml", "    needs: [plan, check, audit, bench, linux, dist, attest, draft]\n", "    needs: [plan, check, bench, linux, dist, attest, draft]\n")], "R4 tag")
     case("R4 publish does not need tag", 1, [("release.yml", "      - draft\n      - tag\n", "      - draft\n")], "R4 publish")
-    case("R5 attest runs always", 1, [("release.yml", "    if: needs.plan.outputs.full == 'true'\n", "")], "R5 attest")
+    push_needs = "    needs: [plan, check, audit, bench, linux, dist, attest, draft, tag, publish]\n"
+    case("R2 the push job with contents: write", 1, [("release.yml", "      contents: read\n      packages: write\n", "      contents: write\n      packages: write\n")], "R2 image-push")
+    case("R2 packages: write in bench", 1, [("release.yml", "  bench:\n    needs: [plan, check, linux]\n    if: needs.plan.outputs.full == 'true'\n    runs-on: ubuntu-latest\n", "  bench:\n    needs: [plan, check, linux]\n    if: needs.plan.outputs.full == 'true'\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      packages: write\n")], "R2 bench")
+    case("R3 the push job without the exact if", 1, [("release.yml", push_needs + "    if: needs.plan.outputs.release == 'true'\n", push_needs + "    if: success() && needs.plan.outputs.release == 'true'\n")], "R3 image-push")
+    case("R4 the push job does not need publish", 1, [("release.yml", push_needs, push_needs.replace(", publish]", "]"))], "R4 image-push")
+    case("R5 attest runs always", 1, [("release.yml", "    needs: [plan, linux, dist]\n    if: needs.plan.outputs.full == 'true'\n", "    needs: [plan, linux, dist]\n")], "R5 attest")
     case("R6 mode default release", 1, [("release.yml", "        default: dry-run\n", "        default: release\n")], "R6")
     case("R6 a third mode option", 1, [("release.yml", "          - release\n", "          - release\n          - both\n")], "R6")
     case("R6 version required", 1, [("release.yml", "        required: false\n", "        required: true\n")], "R6")

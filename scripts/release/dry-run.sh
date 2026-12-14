@@ -114,6 +114,10 @@ self_test() {
   sed -i.bak 's/"tag","conclusion":"skipped"/"tag","conclusion":"success"/' "$d/run-view.json"
   st_run "job tag ran" 1 dr "$d" feature/x
   st_has "names the job" "write job tag"
+  d=$(mkcase imagepush)
+  sed -i.bak 's/{"name":"tag","conclusion":"skipped"}/{"name":"tag","conclusion":"skipped"},{"name":"image-push","conclusion":"success"}/' "$d/run-view.json"
+  st_run "job image-push ran" 1 dr "$d" feature/x
+  st_has "names the job" "write job image-push"
   d=$(mkcase nowrite)
   sed -i.bak 's/,{"name":"tag","conclusion":"skipped"}//' "$d/run-view.json"
   st_run "no write job in the run" 1 dr "$d" feature/x
