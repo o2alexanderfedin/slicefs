@@ -1,0 +1,65 @@
+# nfpm config of the .deb and .rpm packages (REL-06, #193). packages.sh runs
+#   nfpm package -f <this file> -p deb|rpm -t <file>
+# with these variables in the environment: ARCH (amd64 or arm64), VERSION
+# (no leading v), SRC (the extracted release archive, man pages gzipped in
+# SRC/man), MIN_GLIBC (measured by min-glibc.sh), PKG_MAINTAINER,
+# PKG_HOMEPAGE and PKG_DESCRIPTION. nfpm does not expand variables in the
+# field "license"; packages.sh writes its value in place of
+# __PKG_RPM_FIELD__ in a temporary copy of this file.
+# No "scripts" section: the packages run no code at install or remove.
+name: slicefs
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+release: "1"
+section: utils
+priority: optional
+maintainer: ${PKG_MAINTAINER}
+homepage: ${PKG_HOMEPAGE}
+description: ${PKG_DESCRIPTION}
+license: "__PKG_RPM_FIELD__"
+
+contents:
+  - src: ${SRC}/slicefs
+    dst: /usr/bin/slicefs
+    expand: true
+    file_info:
+      mode: 0755
+  - src: ${SRC}/man/*.1.gz
+    dst: /usr/share/man/man1/
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${SRC}/completions/slicefs.bash
+    dst: /usr/share/bash-completion/completions/slicefs
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${SRC}/completions/slicefs.fish
+    dst: /usr/share/fish/vendor_completions.d/slicefs.fish
+    expand: true
+    file_info:
+      mode: 0644
+  # zsh: Debian and Ubuntu read vendor-completions, Fedora and RHEL site-functions.
+  - src: ${SRC}/completions/_slicefs
+    dst: /usr/share/zsh/vendor-completions/_slicefs
+    packager: deb
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${SRC}/completions/_slicefs
+    dst: /usr/share/zsh/site-functions/_slicefs
+    packager: rpm
+    expand: true
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    depends:
+      - fuse3
+      - libc6 (>= ${MIN_GLIBC})
+  rpm:
+    depends:
+      - fuse3
+      - glibc >= ${MIN_GLIBC}
