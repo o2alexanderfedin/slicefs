@@ -452,16 +452,44 @@ Plans:
 ### Phase 51: Distribution and the real release
 
 **Goal**: A user can install SliceFS from a Homebrew tap, `.deb` and `.rpm` packages or a Docker image. The milestone ends with a real release from `main`.
-**Depends on**: Phase 50. GitHub tag ruleset 29175082 ("No v* release tags until the v2.6 close", added 2026-12-10) blocks the creation, update and deletion of `v*` tags for everyone; the release step must turn it off with the owner, and turn it on again after the release. Owner inputs, needed before the plan step of this phase: the Homebrew tap repository and the release version number. macOS signing and notarization (#191) are deferred by the owner until 2027-11-18, so the macOS binary ships unsigned. Release steps: the merge of `develop` into `main`, and the `crash.yml` run on `develop` that VT-05 names. The first `storage-s3.yml` run on `main` (S3-02 of v2.5) comes with this merge; add its run id to `42-VERIFICATION.md`.
+**Depends on**: Phase 50. GitHub tag ruleset 29175082 ("No v* release tags until the v2.6 close", added 2026-12-10) blocks the creation, update and deletion of `v*` tags. Owner decisions 2026-12-13: the ruleset stays on, with a bypass for the GitHub Actions app only, so that only `release.yml` on `main` makes a `v*` tag; the release version is v2.6.0; the Homebrew formula is in the slicefs repository (no separate tap repository). macOS signing and notarization (#191) are deferred by the owner until 2027-11-18, so the macOS binary ships unsigned. Release steps: the merge of `develop` into `main`, and the `crash.yml` run on `develop` that VT-05 names. The first `storage-s3.yml` run on `main` (S3-02 of v2.5) comes with this merge; add its run id to `42-VERIFICATION.md`.
 **Requirements**: REL-06, REL-07
 **Success Criteria** (what must be TRUE):
   1. The release notes give the `xattr -d com.apple.quarantine` command for the unsigned macOS binary.
-  2. `brew install` from the tap installs the release binary, and it runs.
+  2. `brew install` from the tap (the slicefs repository, tapped with its full URL) installs the release binary, and it runs.
   3. The `.deb` and `.rpm` packages install in clean containers, and the Docker image prints the version with `slicefs --version`.
-  4. A real release is tagged and published from `main` through `release.yml`, with the version that the owner sets. It goes through the draft step, and all files of Phase 50 and Phase 51 are on it.
+  4. A real release is tagged and published from `main` through `release.yml`, with the version v2.6.0 (owner, 2026-12-13). It goes through the draft step, and all files of Phase 50 and Phase 51 are on it.
   5. #178 is closed (with #179 to #195, except #191, which stays open until 2027-11-18), and Product-readiness #162 and #163 are closed as duplicates.
 
-**Plans**: TBD
+**Plans**: 11 plans in 8 waves (51-01 to 51-11). The owner answered every plan question on 2026-12-13 (51-CONTEXT.md); 51-01 only records the answers. Owner checkpoints: 51-09 (develop -> main merge, ruleset PUT and probe), 51-10 (release confirmation, GHCR visibility), 51-11 (second develop -> main merge, ruleset read-back after the release); the orchestrator closes the issues in 51-11
+
+Plans:
+**Wave 1**
+- [ ] 51-01-PLAN.md — record the owner answers of 2026-12-13 as fixed lines (Q-2 a, Q-3 public, Q-4/Q-5 follow-up, Q-6 metadata, no email) and a read-only baseline of the ruleset and the write permissions (wave 1)
+- [ ] 51-05-PLAN.md — #462: the musl leg refreshes only the Ubuntu package lists (wave 1)
+
+**Wave 2** *(blocked on 51-01)*
+- [ ] 51-02-PLAN.md — Homebrew formula generator, sha256 check, local-tap install check on three runners, `brew-install.yml` (wave 2)
+- [ ] 51-03-PLAN.md — `.deb` and `.rpm` from the glibc archives with a pinned nfpm, clean-container tests (wave 2)
+- [ ] 51-04-PLAN.md — Docker image from the glibc archive, version and mount test, guarded push of the tested images (wave 2)
+
+**Wave 3** *(blocked on Waves 1 and 2)*
+- [ ] 51-06-PLAN.md — wiring up to the draft: `release-dist.yml` (packages, packages-test, image, brew), job `dist`, 13 release files, Install section of the notes; PR runs (wave 3)
+
+**Wave 4** *(blocked on 51-06)*
+- [ ] 51-07-PLAN.md — write side of the wiring: release-only `image-push`, checker rules (push job, R11 as the CI rule of the Q-2 answer, R12), full dispatch dry run of the branch (wave 4)
+
+**Wave 5** *(blocked on 51-07)*
+- [ ] 51-08-PLAN.md — docs: `docs/user/install.md`, README links, pipeline design page (wave 5)
+
+**Wave 6** *(blocked on 51-08)*
+- [ ] 51-09-PLAN.md — release readiness: version and crash gates, D-12 full dry run on `develop`, Phase 50 verification, owner merge into `main`, storage-s3 run on `main`, ruleset PUT with probe (wave 6)
+
+**Wave 7** *(blocked on 51-09)*
+- [ ] 51-10-PLAN.md — the real release v2.6.0 after the owner confirms in the session; release, tag, attestation and image proof (wave 7)
+
+**Wave 8** *(blocked on 51-10)*
+- [ ] 51-11-PLAN.md — formula on `main` (second owner merge), tap check by full URL, issue closing package (the orchestrator closes), planning records with the storage-s3 run id (wave 8)
 
 ## Progress
 
@@ -487,4 +515,4 @@ Plans:
 | 48. Remote store layout: packs and snapshot metadata | 18/18 | Complete | - |
 | 49. Remote store use: seed, fixed-commit mount, names and tar view | 20/20 | Complete | 2026-12-13 |
 | 50. Release pipeline, gates and docs fix | 0/5 | Not started | - |
-| 51. Distribution and the real release | 0/TBD | Not started | - |
+| 51. Distribution and the real release | 0/11 | Planned | - |
