@@ -171,6 +171,16 @@ jobs:
       full: ${{ needs.plan.outputs.full }}
       release: ${{ needs.plan.outputs.release }}
 
+  # The distribution channels (REL-06): the Linux packages, which are release
+  # files (artifact pkg-packages), built and tested before assemble. Read token only.
+  dist:
+    needs: [plan, check, linux, macos]
+    uses: ./.github/workflows/release-dist.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      full: ${{ needs.plan.outputs.full }}
+      release: ${{ needs.plan.outputs.release }}
+
   # The safety report part needs the logs of the safety jobs, so this job waits for
   # them. In a pull request safety is skipped, and that is no failure.
   reports:
@@ -209,13 +219,13 @@ jobs:
           if-no-files-found: error
 
   # The one release file set (REL-02 #182, REL-05 #185), in every run: the
-  # archives, the SBOM and (full runs) the safety files, with SHA256SUMS; the
-  # release notes; the draft payload, checked by publish.sh check-only with the
-  # read token (no write call). tests, safety and bench are skipped in a pull request,
-  # and that is no failure.
+  # archives, the Linux packages of dist, the SBOM and (full runs) the safety
+  # files, with SHA256SUMS; the release notes; the draft payload, checked by
+  # publish.sh check-only with the read token (no write call). tests, safety
+  # and bench are skipped in a pull request, and that is no failure.
   assemble:
-    needs: [plan, check, tests, safety, audit, assets, linux, macos, reports, bench]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.check.result == 'success' && needs.audit.result == 'success' && needs.assets.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success' && needs.reports.result == 'success' && (needs.tests.result == 'success' || (needs.tests.result == 'skipped' && needs.plan.outputs.full != 'true')) && (needs.safety.result == 'success' || (needs.safety.result == 'skipped' && needs.plan.outputs.full != 'true')) && (needs.bench.result == 'success' || (needs.bench.result == 'skipped' && needs.plan.outputs.full != 'true')) }}
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, dist, reports, bench]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.check.result == 'success' && needs.audit.result == 'success' && needs.assets.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success' && needs.dist.result == 'success' && needs.reports.result == 'success' && (needs.tests.result == 'success' || (needs.tests.result == 'skipped' && needs.plan.outputs.full != 'true')) && (needs.safety.result == 'success' || (needs.safety.result == 'skipped' && needs.plan.outputs.full != 'true')) && (needs.bench.result == 'success' || (needs.bench.result == 'skipped' && needs.plan.outputs.full != 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -286,7 +296,7 @@ jobs:
   # in mode release. A failure leaves at most a draft (and after the tag job,
   # the tag): see the recovery steps in docs/design/release-pipeline.md.
   draft:
-    needs: [plan, check, tests, safety, audit, assets, linux, macos, reports, bench, assemble, attest]
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, dist, reports, bench, assemble, attest]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -314,7 +324,7 @@ jobs:
         run: DIST="$RUNNER_TEMP/dist" META="$RUNNER_TEMP/meta" bash scripts/release/publish.sh draft
 
   tag:
-    needs: [plan, check, tests, safety, audit, assets, linux, macos, reports, bench, assemble, attest, draft]
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, dist, reports, bench, assemble, attest, draft]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -342,7 +352,7 @@ jobs:
         run: DIST="$RUNNER_TEMP/dist" META="$RUNNER_TEMP/meta" bash scripts/release/publish.sh tag
 
   publish:
-    needs: [plan, check, tests, safety, audit, assets, linux, macos, reports, bench, assemble, attest, draft, tag]
+    needs: [plan, check, tests, safety, audit, assets, linux, macos, dist, reports, bench, assemble, attest, draft, tag]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15

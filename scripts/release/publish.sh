@@ -184,7 +184,7 @@ self_test() {
   st_run "publish" 0 pub seq publish
   st_has "last line" "PUBLISH publish ok tag=$v"
   st_run "the call order" 0 keys seq
-  st_line "create, 9 uploads, read-back, push, edit" "create uploadx9 read-backx2 push edit read-back "
+  st_line "create, 13 uploads, read-back, push, edit" "create uploadx13 read-backx2 push edit read-back "
   st_run "the last write call" 0 last_write seq
   st_has "is the edit" "gh release edit $v"
   st_has "with --verify-tag" "--verify-tag"

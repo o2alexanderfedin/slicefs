@@ -56,6 +56,11 @@ manifest() {
   echo "slicefs-$v-linux-aarch64-musl.tar.gz"
   echo "slicefs-$v-linux-x86_64-gnu.tar.gz"
   echo "slicefs-$v-linux-aarch64-gnu.tar.gz"
+  # The Linux packages of packages.sh (release-dist.yml, artifact pkg-packages).
+  echo "slicefs-$v-linux-x86_64.deb"
+  echo "slicefs-$v-linux-aarch64.deb"
+  echo "slicefs-$v-linux-x86_64.rpm"
+  echo "slicefs-$v-linux-aarch64.rpm"
   if [ "$pr" != 1 ]; then
     echo "safety-reports-$v.tar.gz"
     echo "SAFETY-REPORT.md"

@@ -1,0 +1,50 @@
+name: Release dist
+
+# The distribution channels of release.yml (plan 51-06; REL-06 #192 #193 #194).
+# It runs in every run of release.yml (pull request, dry run, release), after
+# the build legs and before the job assemble, with the read token only.
+# Job packages: the four Linux packages (.deb and .rpm, x86_64 and aarch64)
+# from the two glibc archives (scripts/release/packages.sh). They are release
+# files: the artifact pkg-packages goes into the file set of assemble.
+# No job here may have a write permission.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Tag, for example v2.3.0"
+        type: string
+        required: true
+      full:
+        description: "true for a manual run (tests, safety and attestations run)"
+        type: string
+        required: true
+      release:
+        description: "true only for a release from main"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      # One folder per artifact: in/pkg-linux-x86_64-gnu/, in/pkg-linux-aarch64-gnu/.
+      - name: Download the glibc archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-linux-*-gnu
+          path: ${{ runner.temp }}/in
+      - name: The four packages
+        run: bash scripts/release/packages.sh "$VERSION" "$RUNNER_TEMP/in" "$RUNNER_TEMP/packages"
+      - name: Keep the packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-packages
+          path: ${{ runner.temp }}/packages
+          if-no-files-found: error
