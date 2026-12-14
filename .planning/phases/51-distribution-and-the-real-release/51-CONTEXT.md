@@ -22,7 +22,7 @@ The real release is the last step of the phase and of the v2.6 milestone.
 - **D-03 (OWNER, 2026-12-13):** The Homebrew formula is **in the slicefs repository** (no separate `homebrew-slicefs` repository). A user taps it with the full repository URL (`brew tap o2alexanderfedin/slicefs https://github.com/o2alexanderfedin/slicefs`). REL-06 in REQUIREMENTS.md is changed to say this (done in the plan PR).
 - **D-04 (OWNER, earlier):** glibc is the recommended Linux build. musl is only a fallback (about 6x slower reads). No mimalloc or other allocator for musl. This closes the open musl allocator checkpoint of 50-02.
 - **D-05 (OWNER, earlier):** macOS signing and notarization (#191) is deferred to 2027-11-18. The macOS binary ships unsigned. The release notes give the `xattr -d com.apple.quarantine` command (and the Homebrew formula notes it too when it applies).
-- **D-06 (OWNER, real release rule):** Tag and publish from `main` through `release.yml` (mode `release`) ONLY at the very end of the phase, and ONLY after the owner confirms again in that session. The last plan has a `checkpoint:human-verify` (or `checkpoint:decision`) before the release-mode run. `main` gets `develop` by a PR `develop` -> `main`; the owner merges it. `crash.yml` must pass on `develop` before the release (it passed on 2026-12-13, run 49122767757; `scripts/release/crash-gate.sh` checks that the newest run on `develop` passed and that its head is in the release SHA, so the plan checks this again at release time and does not hardcode the run id).
+- **D-06 (OWNER, real release rule):** Tag and publish from `main` through `release.yml` (mode `release`) ONLY at the end of the phase, and ONLY after the owner confirms again in that session. The release plan (51-10) has a blocking `checkpoint:decision` before the release-mode run. Only post-release work comes after it (51-11: the formula, which needs the published checksums, and the issue closing). `main` gets `develop` by a PR `develop` -> `main`; the owner merges it. `crash.yml` must pass on `develop` before the release (it passed on 2026-12-13, run 49122767757; `scripts/release/crash-gate.sh` checks that the newest run on `develop` passed and that its head is in the release SHA, so the plan checks this again at release time and does not hardcode the run id).
 - **D-07 (OWNER, scope):** From REL-06/REL-07: Homebrew (#192), `.deb` and `.rpm` (#193), Docker image (#194); close #178 (move #191 out of it; #191 stays open until 2027-11-18); close #179 to #195 except #191 when their evidence is on the real release; close Product-readiness #162 and #163 as duplicates.
 
 ### Owner rules that every plan states for its executor (copy them into each plan in full)
@@ -63,8 +63,13 @@ The real release is the last step of the phase and of the v2.6 milestone.
 ## Open questions for the owner (not guessed)
 
 - **Q-1:** Closed: the bump is PR #593 (merged 2026-12-13).
-- **Q-2:** (from R-1, only if research shows it) the GitHub Actions bypass also lets other workflows with `contents: write` make a `v*` tag. Accept with the `publish.sh` guard, or narrow those workflows' permissions?
-- **Q-3:** (from R-4, only if research shows it) the first GHCR package may be private; making it public is an owner action in the GitHub UI.
+- **Q-2:** Research (R-1) shows that a bypass for the GitHub Actions app lets ANY workflow run with `contents: write`, on any branch, create, move or delete `v*` tags. So "only `release.yml` on `main`" does not hold with that bypass. Choose: (a) accept, with a checker tripwire (R11) and the existing `publish.sh` guard; (b) a deploy-key bypass with a `release` environment limited to `main`; (c) an own GitHub App. Asked in plan 51-01.
+- **Q-2b:** The owner's OK for the probe in plan 51-09: a throwaway workflow pushes and deletes a test `v0.0.0-probe-*` tag before and after the ruleset change.
+- **Q-3:** The first GHCR push can make a private package. Making it public is an owner step in the GitHub UI (plan 51-10).
+- **Q-4:** The formula needs the checksums of the published files, so `brew install` works only some time after the release. Accept the gap (recommended), or let the workflow commit the formula to `main`?
+- **Q-5:** The formula reaches `main` through a second `develop` -> `main` merge by the owner (plan 51-11).
+- **Q-6:** Package metadata (maintainer line, homepage, and similar fields) for the `.deb` and `.rpm` files.
+- **Q-7:** Phase 50 has no VERIFICATION file and is not checked in ROADMAP. Plan 51-09 writes `50-VERIFICATION.md` from the same D-12 dry run.
 </owner_questions>
 
 <code_context>

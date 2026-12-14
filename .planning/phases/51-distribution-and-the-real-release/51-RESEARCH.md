@@ -5,6 +5,9 @@
 **Confidence:** MEDIUM (repo facts HIGH; Homebrew, GHCR and ruleset-bypass behavior MEDIUM/LOW: see the Assumptions Log, three items can only be settled by a probe or by the first real run)
 
 <user_constraints>
+
+> **Note (2026-12-13, after the plan step):** the plan numbers in this file are the first 9-plan proposal. The final plans are 51-01 to 51-11: research 51-06 is now 51-06 and 51-07, and research 51-07 to 51-09 are now 51-08 to 51-11. The version bump is done (PR #593, merged), so Pitfall 8 and Q-1 are closed.
+
 ## User Constraints (from CONTEXT.md)
 
 ### Locked Decisions
