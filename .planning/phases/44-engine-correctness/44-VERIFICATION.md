@@ -1,8 +1,8 @@
 ---
 phase: 44-engine-correctness
 verified: 2026-12-10T11:32:41Z
-status: human_needed
-score: 4/5 must-haves verified
+status: passed
+score: 5/5 must-haves verified (SC3 by owner override)
 verified_code: "origin/develop 1689e971 (merge of PR #420), read in a detached worktree"
 covered_files:
   - .planning/phases/44-engine-correctness/44-01-PLAN.md
@@ -17,24 +17,30 @@ covered_files:
   - .planning/phases/44-engine-correctness/44-05-SUMMARY.md
   - .planning/phases/44-engine-correctness/44-CONTEXT.md
 covered_digest: "v4:sha256:01a3a7d3c9d28766ab2748bbd44026eae6fcef4e685acc5055c94333ea26f127"
-behavior_unverified: 1
-overrides_applied: 1
+behavior_unverified: 0
+overrides_applied: 2
 overrides:
   - must_have: "The bounds of wait_step, the busy-store retries, flush_wal and the commit gate read lock add up to less than the 200 s submit and drain limits"
     reason: "Owner standing rule: cure causes, never raise a bound or add timeouts or retries. flush_wal is an fsync that cannot be stopped, so it gets no time limit; it counts as progress for the no-progress watchdog (44-CONTEXT.md line 27). release and releasedir wait for the gate with no deadline, so they always free their handle (44-03 owner decision). The 130.2 s sum (REQUEST_MAX 120 s + one store wait 10 s + 0.2 s throttle) bounds wait_step, the busy-store retries and the commit gate read lock. No code change."
     accepted_by: "owner"
     accepted_at: "2026-12-15T02:09:27Z"
+  - must_have: "A daemon on a slow disk that still makes progress does not abort (CORR-03, SC3 first sentence)"
+    reason: "Owner answer of 2026-12-15: accept CORR-03. There is no flush time limit, by the rule 'cure causes, no timeouts'. The code and the unit tests of the no-progress watchdog are present and wired (see truth 3). The slow-disk check on a real slow disk stays open in #170 as a follow-up check; it does not block this phase."
+    accepted_by: "owner"
+    accepted_at: "2026-12-15T04:19:55Z"
 re_verification:
   previous_status: human_needed
   previous_score: 4/5
-  updated: "2026-12-15T02:09:27Z"
-  change: "Override recorded for the flush_wal wording of SC3 (owner rule). The slow-disk check stays open and is tracked by #170. No code was read again and no code changed."
-behavior_unverified_items:
+  updated: "2026-12-15T04:19:55Z"
+  change: "Second record update. The owner accepted CORR-03 on 2026-12-15 (no flush time limit; rule 'cure causes, no timeouts'; the slow-disk check stays in #170). SC3 is passed by override. The earlier update (2026-12-15T02:09:27Z) recorded the flush_wal wording override. No code was read again and no code changed."
+overridden_unverified_items:
   - truth: "SC3 (first sentence): a daemon on a slow disk that still makes progress does not abort"
     test: "Run a heavy write load on a really slow Linux disk (real HDD, network disk or busy shared disk) with --workers 4 and with --workers 1, for longer than 200 s of queue pressure; or add a test that drives Pool::submit with a short limit and a job that does store puts for longer than the limit"
     expected: "No '[pool] ... no progress: abort' line, no abort, no EIO on write or fsync, no 'did not end in time' line"
+    accepted: "owner override of 2026-12-15; the check stays open in #170 and does not block the phase"
     why_human: "Only the decision fn Watch::check is unit-tested with fixed instants. No test drives the real Pool::submit or drain past the limit with a slow job that ticks, and no test shows that a store put on a worker reaches Progress::store_ticks (44-03 and 44-04 SUMMARY say so). The real slow-disk check is the open close check of #170."
-human_verification:
+human_verification: []
+follow_up_checks:
   - tracking_issue: "#170"
     test: "Slow-disk run of SC3 (see behavior_unverified_items): heavy write load on a really slow Linux disk, in Docker, for more than 200 s of queue pressure"
     expected: "The daemon does not abort; no EIO on write or fsync"
@@ -45,8 +51,8 @@ human_verification:
 
 **Phase Goal:** The engine has no known data-loss race. A read-only mount is safe from a collector on another machine. The worker pool does not abort a daemon that still makes progress.
 **Verified:** 2026-12-10T11:32:41Z
-**Status:** human_needed
-**Re-verification:** Yes, record update on 2026-12-15T02:09:27Z. The owner override for the `flush_wal` wording of SC3 is now in the frontmatter. The slow-disk check is tracked by #170. The code was not read again.
+**Status:** passed (SC3 by owner override)
+**Re-verification:** Yes, two record updates. On 2026-12-15T02:09:27Z the owner override for the `flush_wal` wording of SC3 went into the frontmatter. On 2026-12-15T04:19:55Z the owner accepted CORR-03 as a whole (no flush time limit; rule "cure causes, no timeouts"; the slow-disk check stays in #170). The code was not read again.
 
 **Code under check:** `origin/develop` at `1689e971` (merge of PR #420), in a detached worktree. The main checkout (`planning/phase-44-exec`) is behind `origin/develop` for every code file of this phase (for example `crates/slicefs/src/retry.rs` is not there). For that reason the fingerprint covers only the phase docs, not the code files. Read the evidence below against `1689e971`.
 
@@ -58,11 +64,11 @@ human_verification:
 |---|-------|--------|----------|
 | 1 | A test stops the collector at each of the 5 race points of #325 during a fork or an adopt. The new branch or tag reads back all of its data. No read returns `Corrupt`. | VERIFIED | `crates/storage-engine/tests/fork.rs`: the `round()` helper stalls the collector actor with a Sim plan at three call-order markers and asserts that all three were reached. There are 12 `race_*` tests: all 5 points together, and each point alone, for fork and for adopt. Each test unwraps the read of the new name, so a `Corrupt` result fails it. The fix is in `collect.rs` step 8: `live_names_digest()` runs after the second lease read, and on a mismatch the round dooms nothing (`out.skipped += 1`, `doomed = []`). Run: `cargo test -p storage-engine --test fork`: 22 passed, with the 12 race tests and `a_skipped_round_leaves_a_clean_state`. Red evidence on the old code is in 44-01-SUMMARY (2 all-points cases gave `Corrupt`). |
 | 2 | A read-only mount of an `ro_compat` store writes a hold lease and nothing else. A collector on a second host does not delete a pack that the mount needs. The mount shows no read error. | VERIFIED | `mount.rs` tests `ro_compat_mount_writes_only_its_hold_lease` (tree diff: exactly one `lease/<id>` record and its `local/lease+<id>.lock`; the tree after stop is equal to the tree before; the renew thread runs) and `a_ro_compat_mount_keeps_its_commit_against_a_collector_of_another_host` (a second `App` with its own local folder and other host ids writes a new head; its collector runs with no grace; `done.packs == 0`; every file reads back equal to the source). Run: `cargo test -p slicefs --lib ro_compat`: 9 passed. Scrub and stats: `cargo test -p slicefs-cli --test scrub_report_tests`: 15 passed, with `scrub_of_a_ro_compat_store_holds_against_a_collector_of_another_host` and `stats_of_...`. Collector hold rules: `cargo test -p storage-engine --test dead_leases`: 11 passed. Limit: the second host runs in the same process, with no FUSE kernel mount. |
-| 3 | A daemon on a slow disk that still makes progress does not abort. The bounds of `wait_step`, the busy-store retries, `flush_wal` and the commit gate read lock add up to less than the 200 s submit and drain limits. | PRESENT_BEHAVIOR_UNVERIFIED | Present and wired: `request.rs` (`REQUEST_MAX` 120 s, one deadline for each job, entered in `MountedFs::run`); `wait_step`, `busy_retrying`, `handle_write_retrying` and `gate_shared_bounded` read it; `pool.rs` `submit` and `close_and_wait` use `Watch::check_now` (abort only after 200 s with no progress); progress comes from job end, `chunk_store::with_progress` store ticks, `tick()` in `wait_step` and `uninterruptible(flush_wal)`. Tests run: `cargo test -p slicefs --lib deadline` 12 passed (`wait_step_ends_at_the_request_deadline`, `a_busy_retry_stops_at_the_request_deadline`, `the_gate_wait_ends_at_the_request_deadline`, ...); `cargo test -p slicefs --lib pool::` 8 passed (`watch_*`, `a_job_end_is_progress_of_the_pool`, `uninterruptible_...`). Not shown by a test: the real `Pool::submit` past its limit with a slow job that still ticks, and the store-put path to `store_ticks`. Wording: the code does not bound `flush_wal` (it counts as progress) and gives `release`/`releasedir` no deadline. Both are owner decisions (44-CONTEXT.md line 27; 44-03 SUMMARY). **Second sentence (the sum): PASSED (override).** Override: the owner standing rule is "cure causes, never raise a bound or add timeouts or retries", so `flush_wal` gets no time limit and counts as progress; accepted by owner on 2026-12-15T02:09:27Z. **First sentence (no abort on a slow disk): still behavior-unverified**, tracked by #170. See Human Verification. |
+| 3 | A daemon on a slow disk that still makes progress does not abort. The bounds of `wait_step`, the busy-store retries, `flush_wal` and the commit gate read lock add up to less than the 200 s submit and drain limits. | PASSED (override) | Present and wired: `request.rs` (`REQUEST_MAX` 120 s, one deadline for each job, entered in `MountedFs::run`); `wait_step`, `busy_retrying`, `handle_write_retrying` and `gate_shared_bounded` read it; `pool.rs` `submit` and `close_and_wait` use `Watch::check_now` (abort only after 200 s with no progress); progress comes from job end, `chunk_store::with_progress` store ticks, `tick()` in `wait_step` and `uninterruptible(flush_wal)`. Tests run: `cargo test -p slicefs --lib deadline` 12 passed (`wait_step_ends_at_the_request_deadline`, `a_busy_retry_stops_at_the_request_deadline`, `the_gate_wait_ends_at_the_request_deadline`, ...); `cargo test -p slicefs --lib pool::` 8 passed (`watch_*`, `a_job_end_is_progress_of_the_pool`, `uninterruptible_...`). Not shown by a test: the real `Pool::submit` past its limit with a slow job that still ticks, and the store-put path to `store_ticks`. Wording: the code does not bound `flush_wal` (it counts as progress) and gives `release`/`releasedir` no deadline. Both are owner decisions (44-CONTEXT.md line 27; 44-03 SUMMARY). **Second sentence (the sum): PASSED (override).** Override: the owner standing rule is "cure causes, never raise a bound or add timeouts or retries", so `flush_wal` gets no time limit and counts as progress; accepted by owner on 2026-12-15T02:09:27Z. **First sentence (no abort on a slow disk): PASSED (override).** No test drives this path end to end. The owner accepted CORR-03 on 2026-12-15; the slow-disk check stays open in #170 as a follow-up check. |
 | 4 | With `--workers 1`, a mount answers other requests while one write waits on a busy store. | VERIFIED | `retry.rs` (`RetryPark`, `retry_or_park`, 1143 lines). The write, flush and fsync callbacks in `fuse_callbacks.rs` call `retry_or_park`. `mount.rs:1370` starts `RetryPark` for all worker counts, so also for 1 worker (no pool, the reader thread runs the job). Test `store_busy_tests::a_parked_write_lets_other_requests_run`: the write is parked, then `getattr` is answered on the same thread while the write has no reply yet, and the write completes with the right content. Run: `cargo test -p slicefs-cli --test store_busy_tests` 6 passed; `cargo test -p slicefs --lib retry::` 12 passed; `destroy_drains_the_park` passed. Limit (stated in the #174 close comment): the first attempt still runs on the request thread and can wait one store slot wait (10 s in a mount) before it parks. The test helper `park_write` copies the callback shape; it does not go through the fuser callback. |
 | 5 | A crashed machine remounts its own branch with no 15-minute wait, shown by a test on `develop`. #313 and #174 are closed with their evidence, and the Linux job of `ci.yml` has a job-level `timeout-minutes`. | VERIFIED | `cargo test -p storage-engine --test takeover` on `1689e971`: 29 passed, with `same_host_remount_after_a_crash_is_fast` (under 2 s, `Verdict::SameKernel`, host with no machine id) and `a_restart_is_taken_over_on_a_dir_home` (`Verdict::Restarted`, 1.1 s to 5 s). GitHub: #313, #174, #325, #356 are CLOSED (2026-12-10) with evidence comments; #313's comment names both tests, the CI runs and the limits; #174's comment maps WR-01..03, IN-01..06 and the #170 items. `ci.yml`, Linux job: `timeout-minutes: 30` with a comment that names the source (21.5 min, run 47541659624, 691 runs). |
 
-**Score:** 4/5 truths verified (1 present, behavior-unverified)
+**Score:** 5/5 truths verified (SC3 by owner override; its slow-disk check stays in #170)
 
 ### Plan must-haves (merged in; none reduce the roadmap scope)
 
@@ -133,7 +139,7 @@ No probes. The plans declare no `probe-*.sh` script, and this is not a migration
 |-------------|-------------|---------------------|--------|----------|
 | CORR-01 | 44-01 | Fork/adopt never loses a pack; 5-point test | SATISFIED | Truth 1 |
 | CORR-02 | 44-02 | ro_compat read-only mount writes a hold lease; two-host test | SATISFIED | Truth 2 |
-| CORR-03 | 44-03 | Real upper bound below 200 s; slow daemon does not abort | NEEDS HUMAN (#170) | Truth 3: code and unit tests present. The `flush_wal` bound is PASSED (override, owner rule: cure causes, no timeouts). The slow-disk behavior is not tested; the owner check is tracked by #170 |
+| CORR-03 | 44-03 | Real upper bound below 200 s; slow daemon does not abort | SATISFIED (override) | Truth 3: code and unit tests present. Owner override of 2026-12-15: no flush time limit (rule: cure causes, no timeouts). The slow-disk behavior is not tested; that check stays in #170 |
 | CORR-04 | 44-04 | Busy retry holds no worker; `--workers 1` answers others | SATISFIED | Truth 4 (limit: the first attempt can wait 10 s) |
 | CORR-05 | 44-03, 44-04, 44-05 | Linux job `timeout-minutes`; #174 info items fixed or closed with a reason | SATISFIED | `ci.yml`; #174 comment: IN-01/02/04/05 fixed (checked in code: each write attempt calls `fs.throttle_write()` in the callback closures; `retry.rs:524` prints `busy_wait_ms` apart from `gate_wait_ms`; `require_gate(true)` on the no-pool path in `MountedFs::run`; `WORKERS_LIMIT` test passed), IN-03 closed with a reason, IN-06 moved to #421, release/replay/commit busy items moved to #422 (both open) |
 | CORR-06 | 44-05 | Crashed machine remounts with no 15-min wait; #313 closed | SATISFIED | Truth 5 |
@@ -155,7 +161,10 @@ Info items (not blockers):
 
 ### Human Verification Required
 
-#### 1. Slow-disk run (SC3, first sentence), tracked by #170
+#### 1. Slow-disk run (SC3, first sentence), tracked by #170: accepted by override
+
+The owner accepted CORR-03 on 2026-12-15. This check does not block the phase. It stays open in #170.
+
 
 **Test:** In Docker on Linux, put a heavy write load (for example 4 x 2 GiB) on a really slow disk (real HDD, network disk, or a busy shared disk) with `--workers 4`, and again with `--workers 1`, so that the request queue stays full for more than 200 s.
 **Expected:** No `[pool] ... with no progress: abort` line, no abort, no EIO on write or fsync, no "did not end in time" line.
@@ -167,7 +176,7 @@ The owner accepted the wording on 2026-12-15 by the standing rule "cure causes, 
 
 ### Gaps Summary
 
-No code gap was found. All five criteria have code on `develop` with tests that pass, except one part of SC3: the code and the unit tests for "a slow daemon that still makes progress does not abort" are present and wired, but no test runs that path end to end, and the real slow-disk check (#170) was not done. The SC3 sum is enforced for `wait_step`, the retries and the gate. It does not bound `flush_wal` or `release`/`releasedir`, by owner decision; the roadmap text does not say this. The wording item is now closed by an owner override (rule: cure causes, no timeouts). The slow-disk item still needs a person and is tracked by #170, so the status stays `human_needed`, not `gaps_found`.
+No code gap was found. All five criteria have code on `develop` with tests that pass, except one part of SC3: the code and the unit tests for "a slow daemon that still makes progress does not abort" are present and wired, but no test runs that path end to end, and the real slow-disk check (#170) was not done. The SC3 sum is enforced for `wait_step`, the retries and the gate. It does not bound `flush_wal` or `release`/`releasedir`, by owner decision; the roadmap text does not say this. The wording item is closed by an owner override (rule: cure causes, no timeouts). On 2026-12-15 the owner also accepted the slow-disk part of CORR-03 by override; the real slow-disk check stays open in #170. Thus the status is `passed`.
 
 ---
 

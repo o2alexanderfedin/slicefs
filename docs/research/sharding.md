@@ -54,11 +54,13 @@ These numbers are from commit `875df4a8`, before PR #499. A cell has the ns
 - A warm lookup reads the same count of scratch pages as before (hit: about
   1, miss: about 0.03 to 0.04).
 - At commit `875df4a8`, a warm miss took more than
-  `INDEX_LOOKUP_MARGIN` (2.0) times the old time. Issue #496 records this. PR #499 (open on
+  `INDEX_LOOKUP_MARGIN` (2.0) times the old time. Issue #496 records this. PR #499 (merged on
   2026-12-11, it fixes #496) changes the use order of the page cache to a linked list in
   a slab with a hash map. With PR #499, a warm miss takes 1.12 to 1.63 times
-  the old time at 1,000,000 and 4,000,000 ids. This is below
-  `INDEX_LOOKUP_MARGIN`. See PR #499 for the numbers of each run.
+  the old time at 1,000,000 and 4,000,000 ids (the runs of PR #499), and
+  1.15 to 1.37 times in Run 4 of
+  [RESULTS.md](../../benchmarks/index-bench/RESULTS.md) (2026-12-15). This is
+  below `INDEX_LOOKUP_MARGIN`.
 - A cold lookup (empty cache) reads the filter part of each run, and a hit
   also reads the fence pages and the block. It costs 5.116 and 6.317 times the old
   ns for a hit, and 30.552 and 30.437 times for a miss (at 1,000,000 and
