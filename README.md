@@ -39,7 +39,7 @@ Linux and macOS, and you use it as a normal POSIX file system.
 
 - SliceFS is a preview. The store format can change. This build reads and
   writes stores of format 11 only. See [docs/user/upgrade.md](docs/user/upgrade.md).
-- No release is published yet. See [Releases](#releases).
+- Release v2.6.0 is the first published release. See [Releases](#releases).
 - To install a release, see [docs/user/install.md](docs/user/install.md).
 - A write or a truncate in a mount cannot make a file larger than 1 TiB.
   `slicefs seed` has no such limit.
@@ -232,8 +232,9 @@ scripts/docker-linux-test/run.sh pjdfstest   # POSIX conformance
 
 ## Releases
 
-There is no published release with binaries yet. Version tags exist (the
-newest is `v2.3.0`). Build from source.
+Release v2.6.0 is the first published release with binaries. Its files are on
+the [release page](https://github.com/o2alexanderfedin/slicefs/releases/tag/v2.6.0).
+You can also build from source (see [Build](#build)).
 
 `release.yml` makes the release files: four Linux archives, four Linux
 packages (`.deb` and `.rpm`, x86_64 and aarch64), one universal macOS
