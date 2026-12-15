@@ -515,4 +515,4 @@ Plans:
 | 48. Remote store layout: packs and snapshot metadata | 18/18 | Complete | - |
 | 49. Remote store use: seed, fixed-commit mount, names and tar view | 20/20 | Complete | 2026-12-13 |
 | 50. Release pipeline, gates and docs fix | 6/6 | Plans done; verified in 51-09 | - |
-| 51. Distribution and the real release | 0/11 | Planned | - |
+| 51. Distribution and the real release | 8/11 | In progress: 51-09 waits for the owner (tag rule) | - |
