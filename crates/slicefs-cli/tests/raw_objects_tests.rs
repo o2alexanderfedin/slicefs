@@ -1,0 +1,377 @@
+//! Objects that zstd does not make shorter: the engine stores them as they
+//! are (kind 0 in the pack table, stored length = raw length) and stores the
+//! others as one zstd frame (kind 1). The rule is in
+//! `storage_engine::pack::compress`: the frame is used only when it is at
+//! least 1/16 shorter than the object. The same writer puts the objects of a
+//! directory store and of an S3 store, so these tests on a directory store
+//! cover the rule of both.
+//!
+//! The tests write through the mount code (no FUSE), then check each object
+//! in the pack tables, read every file back after a new mount, and run scrub,
+//! the collector (with a copy of live objects into new packs) and rehash on
+//! the mixed store.
+//!
+//! SliceFS has no setting that turns compression off: `--compression none`
+//! (and `off`) gives the zstd level 0, which is the default level of zstd.
+//! [`compression_none_is_the_zstd_default_level`] shows this.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use chunk_store::ObjectId;
+use slicefs_cli::gc::GcOptions;
+use slicefs_cli::mount::{start, StartArgs, Started};
+use slicefs_cli::{content, gc, rehash, scrub};
+use slicefs_traits::metadata::MetadataStore;
+use storage_engine::Loc;
+use tempfile::TempDir;
+
+/// Bytes that do not repeat (xorshift), so zstd cannot make them shorter.
+fn noise(seed: u64, n: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// Words of a small alphabet in a seeded order: zstd makes them much shorter,
+/// and two seeds give no common chunk.
+fn text(seed: u64, n: usize) -> Vec<u8> {
+    let words: [&[u8]; 8] = [b"slice ", b"store ", b"chunk ", b"object ", b"engine ", b"pack ", b"hash ", b"zstd "];
+    noise(seed, n).iter().flat_map(|b| words[usize::from(*b) % words.len()].iter().copied()).take(n).collect()
+}
+
+/// A new empty store in `dir`.
+fn new_store(dir: &Path) -> PathBuf {
+    let store = dir.join("store");
+    slicefs_cli::header::create(&common::app(None), &store).unwrap();
+    store
+}
+
+/// Start a mount (no FUSE) at the zstd level `level`.
+fn mount(store: &Path, level: i32) -> Started {
+    let args = StartArgs { zstd_level: level, ..StartArgs::default() };
+    start(&common::app(None), store, &args, None).unwrap()
+}
+
+/// A clean unmount: the final commit, then the end of the writer, so that
+/// the collector can look at its packs.
+fn unmount(started: Started) {
+    assert!(started.fs.shutdown(), "the final commit must work");
+    started.stop();
+}
+
+/// Write `files` in the root directory of a mount at the zstd level `level`,
+/// commit, and stop the mount.
+fn write_files(store: &Path, level: i32, files: &[(&str, Vec<u8>)]) {
+    let started = mount(store, level);
+    assert_eq!(started.fs.content().tuning().zstd_level, level);
+    for (name, bytes) in files {
+        let (ino, fh) = started.fs.test_create(1, name, 0o644, 0, 0, 0).unwrap();
+        for (i, piece) in bytes.chunks(64 << 10).enumerate() {
+            started.fs.test_write(fh, (i * (64 << 10)) as u64, piece).unwrap();
+        }
+        started.fs.test_release(ino, fh).unwrap();
+    }
+    started.fs.meta().commit().unwrap();
+    unmount(started);
+}
+
+/// The inode and the size of the file `name` in the root directory.
+fn lookup(started: &Started, name: &str) -> (u64, u64) {
+    let (ino, attr) = started.fs.test_lookup(1, name).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    (ino, attr.size)
+}
+
+/// Read each of `files` through a new mount and compare the bytes.
+fn read_back(store: &Path, files: &[(&str, Vec<u8>)]) {
+    let started = mount(store, content::DEFAULT_ZSTD_LEVEL);
+    for (name, want) in files {
+        let (ino, size) = lookup(&started, name);
+        assert_eq!(size, want.len() as u64, "{name}: the size");
+        let mut got = Vec::new();
+        while (got.len() as u64) < size {
+            let n = (size - got.len() as u64).min(1 << 20) as u32;
+            got.extend(started.fs.test_read(ino, got.len() as u64, n).unwrap());
+        }
+        assert!(got == *want, "{name}: the bytes read back are not the bytes written");
+    }
+    unmount(started);
+}
+
+/// The data objects (chunks, not manifest nodes) of each of `names`.
+fn data_objects(store: &Path, names: &[&str]) -> BTreeMap<String, Vec<ObjectId>> {
+    let started = mount(store, content::DEFAULT_ZSTD_LEVEL);
+    let cs = std::sync::Arc::clone(started.fs.content());
+    let mut out = BTreeMap::new();
+    for name in names {
+        let (ino, _) = lookup(&started, name);
+        let mut ids = Vec::new();
+        for key in started.fs.meta().get_manifest(ino).unwrap() {
+            for id in chunk_store::file::file_objects(&cs, metadata::store_io::to_id(&key)).unwrap() {
+                let bytes = cs.read(&id).unwrap();
+                if chunk_store::file::sfm_refs(&bytes).is_err() {
+                    ids.push(id);
+                }
+            }
+        }
+        assert!(!ids.is_empty(), "{name} has data objects");
+        out.insert((*name).to_owned(), ids);
+    }
+    drop(cs);
+    unmount(started);
+    out
+}
+
+/// Each object of the store: its pack (by key) and its place in the pack.
+fn places(store: &Path) -> BTreeMap<ObjectId, (String, Loc)> {
+    let engine = chunk_store::engine::dir_store(store).unwrap();
+    let mut names = Vec::new();
+    engine
+        .packs
+        .each(&mut |l| {
+            names.push(l.name);
+            Ok(())
+        })
+        .unwrap();
+    let mut out = BTreeMap::new();
+    for name in names {
+        let table = storage_engine::read_table(&*engine.packs, name).unwrap();
+        for (id, loc) in table.entries {
+            out.insert(id, (name.key.to_string(), loc));
+        }
+    }
+    out
+}
+
+/// Kind 0 is the raw bytes (stored = raw); kind 1 is one zstd frame that is
+/// shorter than the object.
+fn check_kind(name: &str, id: &ObjectId, loc: &Loc, kind: u8) {
+    assert_eq!(loc.kind, kind, "{name}: object {} has kind {}, not {kind}", id.to_hex(), loc.kind);
+    match kind {
+        0 => assert_eq!(loc.stored, loc.raw, "{name}: a raw object is stored with its own length"),
+        _ => assert!(loc.stored < loc.raw, "{name}: a zstd frame is shorter than the object ({} of {})", loc.stored, loc.raw),
+    }
+}
+
+/// Text objects shorter than this are not checked for kind 1: a frame of a
+/// very short tail chunk can fail the 1/16 rule. Their kind still matches
+/// their lengths.
+const TEXT_FLOOR: u32 = 256;
+
+/// Check that the data objects of `files` have the kind their name says
+/// (`noise*`: 0, `text*`: 1), and give the packs that hold each kind.
+fn check_kinds(store: &Path, names: &[&str]) -> (Vec<String>, Vec<String>) {
+    let all = places(store);
+    let (mut raw, mut zstd) = (Vec::new(), Vec::new());
+    for (name, ids) in data_objects(store, names) {
+        let kind = u8::from(!name.starts_with("noise"));
+        for id in &ids {
+            let (pack, loc) = all.get(id).unwrap_or_else(|| panic!("{name}: object {} is in no pack table", id.to_hex()));
+            let kind = if kind == 1 && loc.raw < TEXT_FLOOR { loc.kind } else { kind };
+            check_kind(&name, id, loc, kind);
+            if kind == 0 { raw.push(pack.clone()) } else { zstd.push(pack.clone()) }
+        }
+    }
+    (raw, zstd)
+}
+
+/// The files of the tests: each size class (below 4 KiB: a small pack; 8 KiB
+/// chunks: an ordinary pack), raw and compressed.
+fn files(seed: u64) -> Vec<(String, Vec<u8>)> {
+    vec![
+        (format!("noise-{seed}.bin"), noise(seed, 300 << 10)),
+        (format!("text-{seed}.txt"), text(seed + 1, 300 << 10)),
+        (format!("noise-small-{seed}.bin"), noise(seed + 2, 3000)),
+        (format!("text-small-{seed}.txt"), text(seed + 3, 3000)),
+    ]
+}
+
+fn as_refs(files: &[(String, Vec<u8>)]) -> Vec<(&str, Vec<u8>)> {
+    files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect()
+}
+
+/// Raw and zstd objects are in the same packs, have the right kind, and
+/// read back byte for byte after a new mount. A second mount at another
+/// level adds to the same store, and all files read back.
+#[test]
+fn raw_and_zstd_objects_share_packs_and_read_back() {
+    let dir = TempDir::new().unwrap();
+    let store = new_store(dir.path());
+    let first = files(10);
+    let first = as_refs(&first);
+    write_files(&store, 1, &first);
+
+    let names: Vec<&str> = first.iter().map(|(n, _)| *n).collect();
+    let (raw, zstd) = check_kinds(&store, &names);
+    let shared: Vec<&String> = raw.iter().filter(|p| zstd.contains(p)).collect();
+    assert!(!shared.is_empty(), "a pack holds raw and zstd objects: raw in {raw:?}, zstd in {zstd:?}");
+    read_back(&store, &first);
+
+    // A mount at level 19 writes more; all files read back, old and new.
+    let second = files(20);
+    let second = as_refs(&second);
+    write_files(&store, 19, &second);
+    let all: Vec<(&str, Vec<u8>)> = first.iter().chain(&second).cloned().collect();
+    let names: Vec<&str> = all.iter().map(|(n, _)| *n).collect();
+    check_kinds(&store, &names);
+    read_back(&store, &all);
+}
+
+/// Scrub reads every object of a mixed store and finds no damage. A damaged
+/// raw object and a damaged zstd frame are both found.
+#[test]
+fn scrub_checks_raw_and_zstd_objects() {
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let store = new_store(dir.path());
+    let f = files(30);
+    let f = as_refs(&f);
+    write_files(&store, content::DEFAULT_ZSTD_LEVEL, &f);
+    let report = scrub::scrub(&app, &store, false).unwrap();
+    assert_eq!(report.status, "clean", "{:?}", report.errors);
+
+    let ids = data_objects(&store, &["noise-30.bin", "text-30.txt"]);
+    for (name, list) in &ids {
+        let (pack, good) = common::damage_object(&store, &list[0]);
+        let report = scrub::scrub(&app, &store, false).unwrap();
+        assert_eq!(report.status, "damaged", "{name}: scrub finds a damaged object");
+        let files: Vec<&str> = report.damaged.iter().flat_map(|d| d.files.iter().map(|f| f.path.as_str())).collect();
+        assert!(files.iter().any(|f| f.ends_with(name.as_str())), "{name}: scrub names the file: {files:?}");
+        std::fs::write(&pack, good).unwrap();
+    }
+    assert_eq!(scrub::scrub(&app, &store, false).unwrap().status, "clean");
+}
+
+/// The collector copies the live objects of a pack with many dead bytes into
+/// a new pack. A raw object stays raw and a zstd object stays zstd, in the
+/// new pack, and every live file reads back.
+#[test]
+fn the_collector_copies_raw_and_zstd_objects_as_they_are() {
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let store = new_store(dir.path());
+    let live = files(40);
+    let live = as_refs(&live);
+    // Dead data of both kinds, 4 times the live data: the packs that hold it
+    // have more than 1/5 dead bytes, so the collector copies out of them.
+    let dead = [("dead-noise.bin", noise(50, 1200 << 10)), ("dead-text.txt", text(51, 1200 << 10))];
+    let all: Vec<(&str, Vec<u8>)> = live.iter().cloned().chain(dead.iter().map(|(n, b)| (*n, b.clone()))).collect();
+    write_files(&store, content::DEFAULT_ZSTD_LEVEL, &all);
+    let names: Vec<&str> = live.iter().map(|(n, _)| *n).collect();
+    let before = places(&store);
+    check_kinds(&store, &names);
+
+    let started = mount(&store, content::DEFAULT_ZSTD_LEVEL);
+    for (name, _) in &dead {
+        assert!(matches!(slicefs_cli::handlers::handle_unlink(&started.fs, 1, name), slicefs_cli::handlers::EmptyResult::Ok), "unlink {name}");
+    }
+    started.fs.meta().commit().unwrap();
+    unmount(started);
+
+    let report = gc::gc_report(&app, &store, &GcOptions::default()).unwrap();
+    let copied: u64 = report
+        .lines()
+        .filter_map(|l| l.strip_prefix("gc: "))
+        .filter_map(|l| l.split("copied ").nth(1)?.split(' ').next()?.parse::<u64>().ok())
+        .sum();
+    assert!(copied > 0, "the collector copied live objects: {report}");
+
+    // Each live object is in the table of a new pack now, with its kind.
+    let after = places(&store);
+    let (mut moved_raw, mut moved_zstd) = (0, 0);
+    for (name, ids) in data_objects(&store, &names) {
+        let kind = u8::from(!name.starts_with("noise"));
+        for id in &ids {
+            let (pack, loc) = &after[id];
+            let kind = if kind == 1 && loc.raw < TEXT_FLOOR { loc.kind } else { kind };
+            check_kind(&name, id, loc, kind);
+            if before[id].0 != *pack {
+                if kind == 0 { moved_raw += 1 } else { moved_zstd += 1 }
+            }
+        }
+    }
+    assert!(moved_raw > 0 && moved_zstd > 0, "raw objects moved: {moved_raw}, zstd objects moved: {moved_zstd}; {report}");
+    read_back(&store, &live);
+    assert_eq!(scrub::scrub(&app, &store, false).unwrap().status, "clean");
+}
+
+/// Rehash reads raw and zstd objects of the source and writes a copy with
+/// another hash. The copy has both kinds and reads back.
+#[test]
+fn rehash_copies_a_store_of_raw_and_zstd_objects() {
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let store = new_store(dir.path());
+    let f = files(60);
+    let f = as_refs(&f);
+    write_files(&store, content::DEFAULT_ZSTD_LEVEL, &f);
+    let copy = dir.path().join("copy");
+    rehash::run_rehash(&app, &store, Some(&copy), Some("sha256"), None, false).unwrap();
+
+    let names: Vec<&str> = f.iter().map(|(n, _)| *n).collect();
+    let (raw, zstd) = check_kinds(&copy, &names);
+    assert!(!raw.is_empty() && !zstd.is_empty());
+    read_back(&copy, &f);
+    assert_eq!(scrub::scrub(&app, &copy, false).unwrap().status, "clean");
+}
+
+/// `--compression none` (and `off`) does not turn compression off: it gives
+/// the zstd level 0, the default level of zstd. Text is stored as zstd
+/// frames at this level; only data that zstd cannot make shorter is raw.
+#[test]
+fn compression_none_is_the_zstd_default_level() {
+    assert_eq!(content::parse_compression("none"), Ok(0));
+    assert_eq!(content::parse_compression("off"), Ok(0));
+    let dir = TempDir::new().unwrap();
+    let store = new_store(dir.path());
+    let f = files(70);
+    let f = as_refs(&f);
+    write_files(&store, 0, &f);
+    let names: Vec<&str> = f.iter().map(|(n, _)| *n).collect();
+    let (raw, zstd) = check_kinds(&store, &names);
+    assert!(!raw.is_empty() && !zstd.is_empty());
+    read_back(&store, &f);
+}
+
+/// The large class: with a 1/4/16 MiB profile, a chunk of 1 MiB or more gets
+/// a pack of its own (one entry), and a chunk above 1 MiB goes through the
+/// shared buffer of big objects (`storage_engine::BIG_OBJECT`). Raw and zstd
+/// chunks of this class have the right kind and read back.
+#[test]
+fn large_raw_and_zstd_objects_have_packs_of_their_own() {
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let profile = content::parse_chunk_profile("1024/4096/16384").unwrap();
+    slicefs_cli::header::create_settings(&common::app(None), &store, &chunk_store::Blake3_256, profile, None).unwrap();
+    let f = vec![("noise-big.bin", noise(80, 9 << 20)), ("text-big.txt", text(81, 9 << 20))];
+    write_files(&store, content::DEFAULT_ZSTD_LEVEL, &f);
+    let names: Vec<&str> = f.iter().map(|(n, _)| *n).collect();
+    check_kinds(&store, &names);
+
+    // Each data object of 1 MiB or more is the one entry of its pack.
+    let all = places(&store);
+    let mut per_pack: BTreeMap<String, usize> = BTreeMap::new();
+    for (pack, _) in all.values() {
+        *per_pack.entry(pack.clone()).or_default() += 1;
+    }
+    let mut big = [0, 0];
+    for ids in data_objects(&store, &names).values() {
+        for id in ids {
+            let (pack, loc) = &all[id];
+            if loc.raw >= 1 << 20 {
+                assert_eq!(per_pack[pack], 1, "a large object has a pack of its own");
+                big[usize::from(loc.kind)] += 1;
+            }
+        }
+    }
+    assert!(big[0] > 0 && big[1] > 0, "large raw objects: {}, large zstd objects: {}", big[0], big[1]);
+    read_back(&store, &f);
+}
