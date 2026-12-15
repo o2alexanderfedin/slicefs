@@ -1,0 +1,40 @@
+    12.96%  [kernel.kallsyms]  [k] rep_movs_alternative                                                                                                                                                                                                                                                                                                                                                                                                                                            -      -            
+               |--6.77%--<storage::journal::FileJournal as storage::Journal>::append
+               |           --6.76%--and_then<(), core::io::error::Error, (), storage::journal::{impl#1}::append::{closure#0}::{closure_env#0}> (inlined)
+                --6.16%--<storage::shared_dir::SharedDir as storage::shared::SharedPacks>::write
+     6.97%  [kernel.kallsyms]  [k] folio_zero_user                                                                                                                                                                                                                                                                                                                                                                                                                                                 -      -            
+               |--3.55%--0x7fc07c2e924c
+               |           --2.72%--<slicefs::fuse_callbacks::MountedFs as fuser::Filesystem>::write
+               |--2.66%--0x7fc07c2e9a2a
+                --0.55%--0x7fc07c2e91ed
+     5.40%  slicefs            [.] ZSTD_createCCtx                                                                                                                                                                                                                                                                                                                                                                                                                                                 -      -            
+             --5.33%--ZSTD_cpuSupportsBmi2 (inlined)
+                        --5.32%--<storage_engine::writer::Writer>::put
+     4.47%  [kernel.kallsyms]  [k] do_user_addr_fault                                                                                                                                                                                                                                                                                                                                                                                                                                              -      -            
+               |--2.41%--0x7fc07c2e9a2a
+               |--0.80%--0x7fc07c2e91ed
+                --0.71%--0x7fc07c2e924c
+     4.27%  slicefs            [.] ZSTD_compressBlock_doubleFast                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -            
+            |--2.68%--ZSTD_compressBlock_doubleFast_noDict_generic (inlined)
+            |          |--2.00%--ZSTD_compressBlock_doubleFast_noDict_4 (inlined)
+            |          |           --1.99%--<storage_engine::writer::Writer>::put
+            |           --0.66%--ZSTD_compressBlock_doubleFast_noDict_5 (inlined)
+            |                      --0.59%--<storage_engine::writer::Writer>::put
+             --1.10%--ZSTD_selectAddr (inlined)
+                        --1.03%--ZSTD_compressBlock_doubleFast_noDict_4 (inlined)
+     3.32%  [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore                                                                                                                                                                                                                                                                                                                                                                                                                                     -      -            
+               |--1.13%--folio_add_lru_vma
+               |           --0.68%--0x7fc07c2e9a2a
+               |--0.58%--folios_put_refs
+                --0.54%--wake_up_q
+     2.93%  libc.so.6          [.] 0x000000000016424c                                                                                                                                                                                                                                                                                                                                                                                                                                              -      -            
+                --0.93%--<chunk_store::file::FileWriter>::cut
+     2.92%  slicefs            [.] _blake3_hash_many_avx512                                                                                                                                                                                                                                                                                                                                                                                                                                        -      -            
+                --1.66%--0xffffffffffffffff
+     2.82%  [kernel.kallsyms]  [k] virtio_queue_rq                                                                                                                                                                                                                                                                                                                                                                                                                                                 -      -            
+                --2.81%--blk_mq_request_issue_directly
+                           --2.54%--blk_add_rq_to_plug
+                                     |--1.36%--__x64_sys_fdatasync
+                                      --1.18%--__x64_sys_fsync
+     2.82%  slicefs            [.] HIST_count_parallel_wksp                                                                                                                                                                                                                                                                                                                                                                                                                                        -      -            
+             --2.52%--HIST_count_parallel_wksp
