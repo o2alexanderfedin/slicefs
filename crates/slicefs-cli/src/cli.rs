@@ -61,12 +61,13 @@ pub fn parse_workers(s: &str) -> Result<usize, String> {
     }
 }
 
-/// Parse `--pools` (and the key `pools`): `on` or `off`.
+/// Parse `--pools` (and the key `pools`): `true` or `false`, as every other
+/// on/off key.
 pub fn parse_pools(s: &str) -> Result<bool, String> {
     match s {
-        "on" => Ok(true),
-        "off" => Ok(false),
-        _ => Err(format!("invalid value {s:?}; use on or off")),
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("invalid value {s:?}; use true or false")),
     }
 }
 
@@ -121,11 +122,11 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     pub machine_id_file: Option<std::path::PathBuf>,
 
-    /// Reuse the zstd contexts of the store (`on`, the default), or make a
-    /// new context for each object (`off`, for A/B runs of the speed). The
+    /// Reuse the zstd contexts of the store (`true`, the default), or make a
+    /// new context for each object (`false`, for A/B runs of the speed). The
     /// pools keep at most 16 idle contexts of each kind. The stored bytes are
     /// the same with both values.
-    #[arg(long, global = true, value_name = "on|off", value_parser = parse_pools)]
+    #[arg(long, global = true, value_name = "true|false", value_parser = parse_pools)]
     pub pools: Option<bool>,
 
     /// The URL of an S3 server that is not Amazon (for a store

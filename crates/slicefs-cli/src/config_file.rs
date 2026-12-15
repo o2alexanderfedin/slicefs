@@ -230,17 +230,17 @@ mod tests {
         assert_eq!(c.gc.name_grace, Some(60));
     }
 
-    /// The key `pools`: `on` or `off` from the file, the variable and the
-    /// flag; another value is an error that names the key.
+    /// The key `pools`: `true` or `false` from the file, the variable and
+    /// the flag; another value is an error that names the key.
     #[test]
-    fn the_key_pools_takes_on_and_off() {
-        let (_d, f) = file("pools = \"off\"\n");
+    fn the_key_pools_takes_true_and_false() {
+        let (_d, f) = file("pools = false\n");
         assert_eq!(run(&["--config", &f, "stats", "/s"], &[]).unwrap().host.pools, Some(false));
-        assert_eq!(run(&["--config", &f, "stats", "/s"], &[("SLICEFS_POOLS", "on")]).unwrap().host.pools, Some(true));
-        assert_eq!(run(&["stats", "/s", "--pools", "off"], &[("SLICEFS_POOLS", "on")]).unwrap().host.pools, Some(false));
+        assert_eq!(run(&["--config", &f, "stats", "/s"], &[("SLICEFS_POOLS", "true")]).unwrap().host.pools, Some(true));
+        assert_eq!(run(&["stats", "/s", "--pools", "false"], &[("SLICEFS_POOLS", "true")]).unwrap().host.pools, Some(false));
         assert_eq!(run(&["stats", "/s"], &[]).unwrap().host.pools, None);
         let e = run(&["stats", "/s"], &[("SLICEFS_POOLS", "yes")]).unwrap_err();
-        assert!(e.contains("SLICEFS_POOLS") && e.contains("on or off"), "{e}");
+        assert!(e.contains("SLICEFS_POOLS") && e.contains("true or false"), "{e}");
     }
 
     /// A global flag after the subcommand is a flag too.
