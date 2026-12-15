@@ -88,6 +88,7 @@ pub mod signals;
 pub mod spill_map;
 pub mod stats;
 pub mod stop;
+pub mod store_create;
 pub mod store_spec;
 pub mod tar;
 pub(crate) mod util;

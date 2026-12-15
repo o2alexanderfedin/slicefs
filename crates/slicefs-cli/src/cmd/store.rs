@@ -1,0 +1,24 @@
+//! `slicefs store create`: make a new store, one time
+//! ([`slicefs::store_create`]).
+
+use slicefs::store_create::{self, Outcome, Request};
+use slicefs::App;
+use crate::cli::StoreCmd;
+
+use super::fail;
+
+/// Runs one `slicefs store` subcommand. The result line goes to stdout; the
+/// note of a store that exists goes to stderr. A refusal exits with 1.
+pub fn run(app: &App, cmd: StoreCmd, json: bool) {
+    let StoreCmd::Create { store, hash, chunk_profile, boundary_salt } = cmd;
+    let want = Request { hash: hash.as_deref(), profile: chunk_profile, salt: boundary_salt };
+    match store_create::create(app, &store, &want) {
+        Ok(outcome) => {
+            if let Outcome::Exists(_) = outcome {
+                eprintln!("store exists, same settings: nothing was written");
+            }
+            println!("{}", outcome.line());
+        }
+        Err(e) => fail(json, "store create", &e, 1),
+    }
+}
