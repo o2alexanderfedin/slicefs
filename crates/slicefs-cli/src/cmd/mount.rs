@@ -44,7 +44,7 @@ pub fn options(command: Cmd, host: &HostConfig, json: bool) -> MountOptions {
         wal_strategy,
         commit_interval_secs: commit_interval,
         gc_interval_secs: gc_interval,
-        zstd_level: compression,
+        compression,
         hash,
         chunk_profile,
         dirty,
@@ -124,20 +124,20 @@ mod tests {
     fn no_key_keeps_the_values_of_clap() {
         let cmd = with_config(mount_cmd(&[]), &MountConfig::default());
         let Cmd::Mount { commit_interval, compression, workers, follow_interval, noatime, .. } = &cmd else { panic!("expected Mount") };
-        assert_eq!((*commit_interval, *compression, *workers, *follow_interval, *noatime), (30, 3, None, None, true));
+        assert_eq!((*commit_interval, *compression, *workers, *follow_interval, *noatime), (30, crate::Compression::Zstd(3), None, None, true));
         assert_eq!(cmd.dirty_config(), mount_cmd(&[]).dirty_config());
     }
 
     /// The dirty limit follows a budget of the file when the limit is not set.
     #[test]
     fn the_keys_replace_the_defaults_and_the_limit_follows_the_budget() {
-        let c = MountConfig { commit_interval: Some(10), compression: Some(6), dirty_budget: Some(16 << 20), workers: Some(2), noatime: Some(false), wal_strategy: Some("no-wal".into()), ..MountConfig::default() };
+        let c = MountConfig { commit_interval: Some(10), compression: Some(crate::Compression::Zstd(6)), dirty_budget: Some(16 << 20), workers: Some(2), noatime: Some(false), wal_strategy: Some("no-wal".into()), ..MountConfig::default() };
         let cmd = with_config(mount_cmd(&[]), &c);
         let dirty = cmd.dirty_config().unwrap();
         assert_eq!((dirty.budget, dirty.limit), (16 << 20, 16 << 20));
         assert_eq!(dirty.check(), Ok(()));
         let Cmd::Mount { commit_interval, compression, workers, noatime, wal_strategy, .. } = cmd else { panic!("expected Mount") };
-        assert_eq!((commit_interval, compression, workers, noatime, wal_strategy.as_deref()), (10, 6, Some(2), false, Some("no-wal")));
+        assert_eq!((commit_interval, compression, workers, noatime, wal_strategy.as_deref()), (10, crate::Compression::Zstd(6), Some(2), false, Some("no-wal")));
     }
 
     /// `mount.follow_interval` is used only by a read-only mount.
@@ -167,7 +167,7 @@ mod tests {
         assert_eq!((o.workers, o.backend.as_deref(), o.force, o.cache_size, o.json), (Some(3), Some("fskit"), true, 7, true));
         let a = &o.start;
         assert_eq!((a.noatime, a.allow_other, a.wal_strategy.as_deref()), (true, true, Some("no-wal")));
-        assert_eq!((a.commit_interval_secs, a.gc_interval_secs, a.zstd_level), (11, 13, 9));
+        assert_eq!((a.commit_interval_secs, a.gc_interval_secs, a.compression), (11, 13, crate::Compression::Zstd(9)));
         assert_eq!((a.hash.as_deref(), a.chunk_profile.map(|p| p.to_string())), (Some("sha256"), Some("16/64/256 KiB".to_owned())));
         assert_eq!((a.dirty.budget, a.dirty.limit, a.dirty.idle_secs, a.dirty.expire_secs), (16 << 20, 8 << 20, 3, 17));
         assert_eq!(a.meta_cache_size, Some(5 << 20));

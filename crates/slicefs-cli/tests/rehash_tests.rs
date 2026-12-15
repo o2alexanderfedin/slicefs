@@ -997,7 +997,7 @@ fn a_second_run_into_the_same_copy_is_refused_and_leaves_the_first_alone() {
     let store = dir.path().join("store");
     let dst = copy_path(&store);
     stopped_run(&store, Some(Step::Created));
-    let (cs, log) = slicefs_cli::open::open_copy_target(&app, &dst, &common::branch(), None).unwrap();
+    let (cs, log) = slicefs_cli::open::open_copy_target(&app, &dst, &common::branch(), None, None).unwrap();
     let tmp = dst.join(REHASH_TMP_DIR);
     std::fs::create_dir_all(&tmp).unwrap();
     std::fs::write(tmp.join("running"), b"x").unwrap();

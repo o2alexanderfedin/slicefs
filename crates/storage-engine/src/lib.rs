@@ -11,6 +11,7 @@
 mod branch_log;
 pub mod build;
 mod collect;
+mod compression;
 pub mod dedup;
 mod error;
 #[cfg(feature = "index-internals")]
@@ -34,6 +35,7 @@ pub mod conformance;
 
 pub use branch_log::{BranchLog, DirHome, LogHome, Locked, OnDead, OnForce, OnWait, OpenOptions, WaitInfo, read_aside, read_records};
 pub use collect::{CollectOptions, Collected, collect, collect_until};
+pub use compression::Compression;
 pub use dedup::DedupMap;
 pub use error::{Error, Result};
 pub use liveness::{Alive, HostIds, Verdict, judge};

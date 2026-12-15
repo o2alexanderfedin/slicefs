@@ -1000,7 +1000,7 @@ mod tests {
 
     /// A store whose nodes record no links (see [`NoLinks`]).
     fn fake_store() -> ChunkStore {
-        let opts = Options { zstd_level: 0, refs: Some(Arc::new(NoLinks)), ..Options::default() };
+        let opts = Options { compression: crate::Compression::Zstd(0), refs: Some(Arc::new(NoLinks)), ..Options::default() };
         ChunkStore::on_mem(Arc::new(MemShared::new()), opts).unwrap()
     }
 
@@ -1088,7 +1088,7 @@ mod tests {
 
     /// No compression: the IDs hash the raw bytes, so keys stay the same.
     fn fast_store() -> ChunkStore {
-        ChunkStore::on_mem(Arc::new(MemShared::new()), Options { zstd_level: 0, ..Options::default() }).unwrap()
+        ChunkStore::on_mem(Arc::new(MemShared::new()), Options { compression: crate::Compression::Zstd(0), ..Options::default() }).unwrap()
     }
 
     fn full_write(s: &ChunkStore, data: &[u8]) -> ObjectId {
@@ -1295,7 +1295,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn a_splice_over_zeros_gives_the_key_of_a_full_write_for_each_profile() {
         for p in five_profiles() {
-            let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options { zstd_level: 0, profile: p, ..Options::default() }).unwrap();
+            let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options { compression: crate::Compression::Zstd(0), profile: p, ..Options::default() }).unwrap();
             let max = p.max() as u64;
             let mut rng = Rng(0x5eed_2201_abcd_0001);
             let mut base = vec![0u8; 4 * max as usize];

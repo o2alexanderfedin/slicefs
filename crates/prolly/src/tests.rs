@@ -10,7 +10,7 @@ fn mem_store() -> ChunkStore {
 /// A store with its backend, so a test can look at the bytes in the packs.
 fn mem_store_on() -> (Arc<MemShared>, ChunkStore) {
     let mem = Arc::new(MemShared::new());
-    let s = ChunkStore::on_mem(mem.clone(), Options { zstd_level: 0, ..Options::default() }).unwrap();
+    let s = ChunkStore::on_mem(mem.clone(), Options { compression: chunk_store::Compression::Zstd(0), ..Options::default() }).unwrap();
     (mem, s)
 }
 
@@ -1440,7 +1440,7 @@ impl storage_engine::Refs for Kind4 {
 }
 
 fn kind4_store() -> ChunkStore {
-    let opts = Options { zstd_level: 0, refs: Some(Arc::new(Kind4)), ..Options::default() };
+    let opts = Options { compression: chunk_store::Compression::Zstd(0), refs: Some(Arc::new(Kind4)), ..Options::default() };
     ChunkStore::on_mem(Arc::new(MemShared::new()), opts).unwrap()
 }
 

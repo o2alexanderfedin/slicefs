@@ -264,9 +264,15 @@ pub struct Tuning {
     /// [`crate::Error::Busy`]; nothing is lost, and the caller can call again.
     /// `flush` does not use it: it waits until its packs are durable.
     pub slot_wait: Duration,
-    /// The zstd level of the stored objects. A level that zstd does not know
-    /// makes each put fail with `BadInput`.
-    pub zstd_level: i32,
+    /// The compression of new objects ([`crate::Compression`]). A level
+    /// that zstd does not know makes each put fail with `BadInput`. With
+    /// [`crate::Compression::None`] the pages of new snapshot objects are raw
+    /// too (see [`Tuning::snapshot_cfg`]); a zstd level does not change the
+    /// level of the pages (`snapshot.compression`). The opens of the crate
+    /// `slicefs` (`slicefs::open::*`, a mount, a seed) set this field from
+    /// their own value (`StartArgs::compression`, `SeedOptions::compression`,
+    /// ...; default `Zstd(3)`), not from the `Tuning` of the `App`.
+    pub compression: crate::Compression,
     /// The sizes of the build of a snapshot object: its pages, and the buffer
     /// of each external sort of the build and of the walk of the tree. The
     /// RAM of a build does not grow with the tree; these sizes set it.
@@ -327,7 +333,7 @@ impl Default for Tuning {
             large_object_min: 1 << 20,
             small_pack_bytes: 8 << 20,
             slot_wait: Duration::from_secs(10),
-            zstd_level: 1,
+            compression: crate::Compression::Zstd(1),
             snapshot: crate::snapshot::SnapshotCfg::default(),
             pack_list: crate::pack_list::PackListCfg::default(),
             snapshot_whole_max: 64 << 20,
@@ -340,6 +346,15 @@ impl Default for Tuning {
 }
 
 impl Tuning {
+    /// The sizes of a snapshot build of this writer: `snapshot`, with raw
+    /// pages when `compression` is [`crate::Compression::None`].
+    pub fn snapshot_cfg(&self) -> crate::snapshot::SnapshotCfg {
+        match self.compression {
+            crate::Compression::None => crate::snapshot::SnapshotCfg { compression: crate::Compression::None, ..self.snapshot },
+            crate::Compression::Zstd(_) => self.snapshot,
+        }
+    }
+
     /// The time from the end of one renewal of a live writer to the start of
     /// the next: half of `renew`. A renewal is calls of the backend (a read of
     /// the state of the collector and the swap of the lease record), and they

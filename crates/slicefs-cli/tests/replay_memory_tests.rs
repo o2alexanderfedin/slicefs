@@ -91,7 +91,7 @@ fn piece(i: usize) -> Vec<u8> {
 /// bytes in RAM, and the default pack (32 MiB) would hide the replay's own
 /// memory.
 fn open_io(store: &Path) -> (Arc<Mutex<StoreIo>>, Arc<storage_engine::BranchLog>) {
-    let opts = chunk_store::Options { zstd_level: 1, ..metadata::refs::options() };
+    let opts = chunk_store::Options { compression: chunk_store::Compression::Zstd(1), ..metadata::refs::options() };
     let mut es = ChunkStore::prepare(chunk_store::engine::dir_store(store).unwrap(), &opts).unwrap();
     es.t.pack_bytes = MIB;
     es.t.max_object = MIB / 2;

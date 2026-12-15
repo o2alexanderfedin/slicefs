@@ -960,11 +960,11 @@ impl Writer {
         if self.state().hit(&id)? || self.map_hit(&id)? {
             return Ok(id);
         }
-        let level = self.store.t.zstd_level;
-        if !zstd::compression_level_range().contains(&level) {
+        let compression = self.store.t.compression;
+        if !compression.is_valid() {
             return Err(bad("the zstd level is out of range"));
         }
-        let z = pack::compress(data, level);
+        let z = compression.stored_form(data);
         let (stored, kind) = match &z {
             Some(z) => (z.as_slice(), 1),
             None => (data, 0),
@@ -1908,14 +1908,14 @@ impl Writer {
         let commit = Self::adopted(&self.store, from, root, kind, note)?;
         let _held = Adopting { w: self };
         let (list, packs) = self.hold_packs(from.commit())?;
-        let level = self.store.t.zstd_level;
-        if !zstd::compression_level_range().contains(&level) {
+        let compression = self.store.t.compression;
+        if !compression.is_valid() {
             return Err(bad("the zstd level is out of range"));
         }
         let before: HashSet<PackName> = self.own_packs().into_iter().collect();
         let mut held = |p: PackName| self.state().hold_pack(p, list);
         let mut copy = |id: ObjectId, data: &[u8]| {
-            let z = pack::compress(data, level);
+            let z = compression.stored_form(data);
             let (stored, kind) = z.as_deref().map_or((data, 0), |z| (z, 1));
             // No hit: the copy must be in a new pack of this writer.
             self.store_new(id, stored, data.len() as u32, kind, false)

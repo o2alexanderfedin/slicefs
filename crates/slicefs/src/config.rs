@@ -56,8 +56,8 @@ pub struct MountConfig {
     pub commit_interval: Option<u64>,
     /// Seconds.
     pub gc_interval: Option<u64>,
-    /// The zstd level.
-    pub compression: Option<i32>,
+    /// The compression of new data (`none`: stored raw).
+    pub compression: Option<storage_engine::Compression>,
     /// Bytes.
     pub dirty_budget: Option<usize>,
     /// Bytes.
@@ -143,8 +143,9 @@ impl ConfigBuilder {
         mount_commit_interval: mount.commit_interval: u64;
         /// `mount.gc_interval` (seconds).
         mount_gc_interval: mount.gc_interval: u64;
-        /// `mount.compression` (the zstd level).
-        mount_compression: mount.compression: i32;
+        /// `mount.compression`: a [`storage_engine::Compression`], or a bare
+        /// zstd level (`From<i32>`).
+        mount_compression: mount.compression: storage_engine::Compression;
         /// `mount.dirty_budget` (bytes).
         mount_dirty_budget: mount.dirty_budget: usize;
         /// `mount.dirty_limit` (bytes).
@@ -220,7 +221,8 @@ mod tests {
             .unwrap();
         assert_eq!(c.host, HostConfig { branch: Some("b".into()), local_dir: Some("/l".into()), machine_id_file: Some("/m".into()) });
         assert_eq!(c.s3, S3Config { endpoint: Some("http://127.0.0.1:9000".into()), region: Some("r".into()), path_style: true, allow_http: true, ca_file: Some("/ca".into()) });
-        assert_eq!((c.mount.commit_interval, c.mount.compression, c.gc.name_grace), (Some(10), Some(6), Some(5)));
+        assert_eq!((c.mount.commit_interval, c.mount.compression, c.gc.name_grace), (Some(10), Some(storage_engine::Compression::Zstd(6)), Some(5)));
+        assert_eq!(Config::builder().mount_compression(storage_engine::Compression::None).build().unwrap().mount.compression, Some(storage_engine::Compression::None));
         assert_eq!(Config::builder().build().unwrap(), Config::default());
     }
 

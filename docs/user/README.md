@@ -71,6 +71,7 @@ slicefs seed [OPTIONS] <STORE> <SOURCE_DIR>
 - `--dedup-from REF` gives a ref whose snapshot object `seed` reads. `seed` uses it to find objects that are in the store, and it does not store these objects again. To give more refs, use the option again, newest ref first. Each ref must have a snapshot object: a tag, or a branch whose last commit a seed made. If a ref has no snapshot object, the seed fails before it writes. This option finds objects of all sizes. If an object is not in the dedup map of small objects, `seed` finds it in the location table of a snapshot object.
 - `--jobs N` sets the number of files that `seed` reads, cuts into chunks and stores at the same time. `N` is 1 or more. The default is the number of CPUs, but not more than 8. `N` does not change the result: for the same files, `seed` makes the same tree (the same root ID) at each value of `N`.
 - `--tar-view` also stores the canonical tar of the seeded tree (a tar view) and links it from the commit. The view holds the tar headers and the IDs of the file chunks, so no file data is stored two times. `slicefs root tar` and `mount --tar` then give these bytes with no tar work (see [roots.md](roots.md#slicefs-root-tar-store-ref--o-file)). With `--name N`, if the tag `N` has the same tree but no view or another view, the seed fails: `the tag N exists with the same tree but has no tar view; use another name`.
+- `--compression SPEC` sets the compression of the new data. The default is `zstd:3`, and `none` stores the data raw. See [Compression of new data](#compression-of-new-data---compression).
 - `--hash NAME`, `--chunk-profile MIN/AVG/MAX` and `--boundary-salt random|HEX` have the same values as for `store create`. If `seed` makes the store, the store gets these settings. On a store that exists, a value that is different from the setting of the store is refused, and an option that you do not give keeps the setting of the store.
 
 `seed` keeps these facts of the source files:
@@ -91,7 +92,7 @@ slicefs import [OPTIONS] <STORE> <INPUT>
 
 `import` reads a tar archive (ustar, GNU or pax). It stores the tree of the archive as a new tag with a snapshot object and no parent, as a seed into a store with data does. `INPUT` is a file, or `-` for stdin: the command reads the archive in one pass. If the store is not there, `import` makes it with the default header (hash `blake3-256`, chunk profile 4/8/32 KiB). `import` has no `--hash` and no `--chunk-profile`. The command prints the ID of the tag, and the name if the tag has one.
 
-- `--name NAME`, `--dedup-from REF` and the name rule are the same as for `seed`. Without `--name`, `import` always makes a new tag. The same-tree rule of `seed` does not apply to `import`.
+- `--name NAME`, `--dedup-from REF`, `--compression SPEC` and the name rule are the same as for `seed`. Without `--name`, `import` always makes a new tag. The same-tree rule of `seed` does not apply to `import`.
 - `--tar-view` also keeps the bytes of the archive as the tar view of the commit. `slicefs root tar` then writes the input bytes again, also the bytes after the end blocks. No file data is stored two times.
 - A later member at the same path wins.
 - An absolute path, a `..` part, or a hard link to a path that is not in the tree yet makes the import fail. Then the command exits with code 1, makes no tag, and prints `slicefs import error: import: the member at byte OFF (PATH): CAUSE`.
@@ -123,7 +124,7 @@ The most used options:
 |---|---|---|
 | `--commit-interval SECS` | `30` | Commit every SECS seconds when something changed. `0`: commit only at the unmount. |
 | `--wal-strategy STRATEGY` | `per-op` | How the mount writes its request log. See [limits.md](limits.md#what-a-crash-can-lose). |
-| `--compression SPEC` | `zstd:3` | Compression of new data: `zstd`, `zstd:LEVEL` (1-22) or `none`. `none` gives the default zstd level. |
+| `--compression SPEC` | `zstd:3` | Compression of new data: `none` (or `off`), `zstd`, `zstd:LEVEL` or `LEVEL`. `none` stores new data raw. See [Compression of new data](#compression-of-new-data---compression). |
 | `--workers N` | Linux: half the CPUs, 1 to 8. macOS: 1. | Request worker threads. A value from 1 to 65536 is allowed. |
 | `--dirty-budget SIZE`, `--dirty-limit SIZE`, `--meta-cache-size SIZE` | `64M`, `32M`, `64M` | Memory limits. See [limits.md](limits.md#memory-mount-options). |
 | `--gc-interval SECS` | `0` (off) | Run the collector in a thread of a writable mount. See [roots.md](roots.md#space-and-cleanup). |
@@ -136,6 +137,26 @@ The most used options:
 These options are accepted and have no effect: `--cache-size` (a value other than 0 prints `--cache-size has no effect: the store keeps no object cache`) and `--force`. `--noatime` (do not update access times) is always on when you use the command line only. To set it off, use the key `mount.noatime = false` (see [config.md](config.md)).
 
 The mount options can also come from a file or from variables. See [config.md](config.md).
+
+### Compression of new data: `--compression`
+
+`--compression SPEC` sets how SliceFS stores the new data of a mount, a seed, an import or a rehash copy.
+
+- `none` or `off`: no compression. SliceFS stores each new object raw (as it is, with no compression). It also stores each page of a new snapshot object (the object that holds the metadata of a tag or a seed) raw. The mount prints `Compression of new data: none (stored raw).`
+- `zstd`: zstd level 3.
+- `zstd:LEVEL` or `LEVEL`: zstd at this level, 0 to 22. Level 0 is the default level of zstd (now 3). Level 0 is not "no compression".
+- The default is `zstd:3`.
+
+With zstd, SliceFS stores an object as a zstd frame (one block of zstd output) only when the frame is at least 1/16 smaller than the object. If not, SliceFS stores the object raw.
+
+The setting applies only to new data. Data that is in the store keeps its form. Thus you can change the setting at each mount. One store can hold raw data and zstd data, and each reader reads the two forms. The store format does not change.
+
+- If new data is equal to an object that is in the store, SliceFS does not store the data again. The object keeps its form.
+- The collector (`slicefs gc` and `--gc-interval`) copies each object in its form.
+- `slicefs rehash` reads each object and writes it again with its own `--compression` (default `zstd:3`). It does not keep the form of the object in `SRC`.
+- These commands have no `--compression` and use `zstd:3`: the `root` commands (for example `root tag` and `root clone`), and a replay of a write log outside a mount (`root commit`).
+- The store header is one object that `store create` (or the first `seed` or `import`) writes. SliceFS writes it with zstd level 1, before a command uses its `--compression`.
+- Only the mount reads the key `mount.compression` and the variable `SLICEFS_MOUNT_COMPRESSION`. For `seed`, `import` and `rehash`, use the option.
 
 ## Unmount: `slicefs unmount`
 
@@ -195,12 +216,13 @@ With `--json`, the command prints one object with the fields `logical_bytes`, `u
 ## Copy a store: `slicefs rehash`
 
 ```text
-slicefs rehash [--to NAME] [--chunk-profile MIN/AVG/MAX] [--dry-run] <SRC> [DST]
+slicefs rehash [--to NAME] [--chunk-profile MIN/AVG/MAX] [--compression SPEC] [--dry-run] <SRC> [DST]
 ```
 
 `rehash` writes a copy of the store `SRC` to the new store `DST`, with another hash, another chunk profile, or both. It copies each live object: the head of the branch and each ref. It does not change `SRC`.
 
 - `--to` and `--chunk-profile` have the values of `SRC` as their default. At least one of them must be different, else the command is refused.
+- `--compression SPEC` sets the compression of the objects of the copy. The default is `zstd:3`. The copy does not keep the form that an object has in `SRC`. See [Compression of new data](#compression-of-new-data---compression).
 - `--dry-run` reads and checks `SRC`, and tells what a real run copies. It writes nothing, and `DST` is not necessary.
 - Until the copy is complete, no command opens `DST`. If the copy stops, run the same command again to complete it.
 - No mount may write `SRC` during the copy.

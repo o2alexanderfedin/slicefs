@@ -134,6 +134,11 @@ pub struct SeedOptions {
     /// `--tar-view`: store the canonical tar of the seeded tree as a view
     /// that the commit object links (D-1 of Phase 49).
     pub tar_view: bool,
+    /// `--compression`: the compression of new objects and of the pages of
+    /// the snapshot object (`None`: [`content::DEFAULT_COMPRESSION`]).
+    /// [`storage_engine::Compression::None`] stores them raw. An object that
+    /// is already in the store keeps its stored form.
+    pub compression: Option<storage_engine::Compression>,
 }
 
 /// The default of [`SeedOptions::name_budget`]: 65,536 names (16 MiB of
@@ -360,7 +365,7 @@ fn seed_on_branch(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>) -> S
     let mut props = Props::new(RefId::new_v7(now.ms, content::random_bytes::<10>()?), RefKind::Branch, now.secs);
     props.name = Some(branch.clone());
     let note = props.encode()?;
-    let (node_io, log) = crate::open::store_io_on_branch_unchecked(seed.app, seed.store, &branch, None)?;
+    let (node_io, log) = crate::open::store_io_on_branch_unchecked(seed.app, seed.store, &branch, None, seed.opts.compression)?;
     let io = Arc::new(Mutex::new(node_io));
     let cs = Arc::clone(io.lock().unwrap().store());
     cs.wait_for_upload_slots()?;
@@ -422,7 +427,7 @@ pub(crate) fn new_root<T>(
     let note = props.encode()?;
     let engine_name = props.name.clone().unwrap_or_else(|| props.id.to_string());
     let refs = crate::open::ref_map(app, store)?;
-    let io = Arc::new(Mutex::new(crate::open::store_io_lean(app, store, snaps)?));
+    let io = Arc::new(Mutex::new(crate::open::store_io_lean(app, store, snaps, opts.compression)?));
     let cs = Arc::clone(io.lock().unwrap().store());
     cs.wait_for_upload_slots()?;
     let target = format!("the tag {}", crate::roots::printable(&engine_name));

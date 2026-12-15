@@ -28,7 +28,9 @@
 //! - An object is at most `Tuning::max_object` bytes (1 MiB, or the max chunk
 //!   of the profile when that is more; at most 16 MiB): a longer one is
 //!   `TooLarge`.
-//! - The zstd level 0 is the default level of zstd (3), not "no compression".
+//! - [`Compression::Zstd(0)`](Compression::Zstd) is the default level of zstd (3),
+//!   not "no compression". [`Compression::None`] stores new objects and the
+//!   pages of new snapshot objects raw.
 //! - [`ChunkStore::stored_len`] is the length of the object, not of its stored
 //!   form: the engine does not tell the stored length.
 //! - The lease of a writer must be renewed: call [`ChunkStore::renew`] at a
@@ -39,11 +41,11 @@ use crate::{hasher_by_tag, ChunkProfile, Error, GcState, ObjectHasher, ObjectId,
 use object_core::extsort;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use storage::mem_shared::MemShared;
 use storage::{ErrorKind, FileSync, Lsn, SharedDir};
-use storage_engine::{BranchLog, Clock, Commit, Reader, Store, Tuning, Writer};
+use storage_engine::{BranchLog, Clock, Commit, Compression, Reader, Store, Tuning, Writer};
 
 /// The text of each write after the lease was lost.
 const LOST: &str = "the lease of the store is lost, so it writes no more; open the store again";
@@ -55,8 +57,10 @@ const HOLD_LOST: &str = "the hold on this commit is lost, so the collector may h
 /// Options of a front.
 #[derive(Clone)]
 pub struct Options {
-    /// The zstd level of new objects. 0 is the default level of zstd.
-    pub zstd_level: i32,
+    /// The compression of new objects and of the pages of new snapshot
+    /// objects ([`Compression`]). `Compression::Zstd(0)` is the default level
+    /// of zstd; [`Compression::None`] stores them raw.
+    pub compression: Compression,
     /// The directory of temporary files. `None`: `local/scratch` below the
     /// directory of the store.
     pub scratch: Option<PathBuf>,
@@ -81,7 +85,7 @@ pub struct Options {
 impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Options")
-            .field("zstd_level", &self.zstd_level)
+            .field("compression", &self.compression)
             .field("scratch", &self.scratch)
             .field("read_only", &self.read_only)
             .field("hasher", &self.hasher)
@@ -94,7 +98,7 @@ impl std::fmt::Debug for Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
-            zstd_level: 1,
+            compression: Compression::Zstd(1),
             scratch: None,
             read_only: false,
             hasher: DEFAULT_HASHER,
@@ -119,8 +123,8 @@ pub struct ChunkStore {
     store: Store,
     /// The lease is lost: each write is an error.
     failed: AtomicBool,
-    /// The zstd level of the writer.
-    level: AtomicI32,
+    /// The compression of the writer.
+    compression: std::sync::Mutex<Compression>,
     /// The hash of the store.
     hasher: &'static dyn ObjectHasher,
     /// The chunk profile of the store.
@@ -189,10 +193,6 @@ fn read_err(e: storage_engine::Error) -> Error {
     }
 }
 
-fn level_ok(level: i32) -> bool {
-    zstd::compression_level_range().contains(&level)
-}
-
 fn unlock<T>(r: std::sync::LockResult<T>) -> T {
     r.unwrap_or_else(|e| e.into_inner())
 }
@@ -244,7 +244,7 @@ impl ChunkStore {
     }
 
     /// A front over a store. `opts.read_only` gives a reader of every pack.
-    /// The zstd level, the hasher and the profile of `opts` replace those of
+    /// The compression, the hasher and the profile of `opts` replace those of
     /// the store. The sizes of the tuning follow the max chunk of the profile
     /// (`Tuning::for_chunk_max`): a size that the caller changed from the
     /// default stays, and the engine refuses a put that does not fit it.
@@ -253,10 +253,10 @@ impl ChunkStore {
         let engine = if opts.read_only {
             Engine::Read(Box::new(Reader::open_all(&store).map_err(map_err)?))
         } else {
-            if !level_ok(opts.zstd_level) {
+            if !opts.compression.is_valid() {
                 return Err(Error::Io(io::Error::new(io::ErrorKind::InvalidInput, "the zstd level is out of range")));
             }
-            store.t.zstd_level = opts.zstd_level;
+            store.t.compression = opts.compression;
             Engine::Write(Box::new(RwLock::new(Some(Writer::open(&store).map_err(map_err)?))))
         };
         Ok(Self::made(engine, store, opts.hasher, opts.profile, opts.refs, None))
@@ -266,10 +266,10 @@ impl ChunkStore {
     /// the one of `opts`, and the sizes of the tuning follow the max chunk of
     /// the profile (`Tuning::for_chunk_max`; a size that the caller changed
     /// from the default stays). `small_object_max` is the minimum chunk of the
-    /// profile, at most `large_object_min`, when the caller left the default. The zstd level of `opts` is set too, when the
+    /// profile, at most `large_object_min`, when the caller left the default. The compression of `opts` is set too, when the
     /// front writes. A caller that opens a branch of its own
     /// (`BranchLog::open_with`) takes the store from here, so that the writer
-    /// has the hash, the sizes and the level of the store, and then gives the
+    /// has the hash, the sizes and the compression of the store, and then gives the
     /// same store to [`ChunkStore::on_branch`].
     pub fn prepare(mut store: Store, opts: &Options) -> Result<Store> {
         std::fs::create_dir_all(&store.scratch)?;
@@ -288,18 +288,18 @@ impl ChunkStore {
             store.t.small_object_max = (opts.profile.min() as usize).min(store.t.large_object_min);
         }
         if !opts.read_only {
-            if !level_ok(opts.zstd_level) {
+            if !opts.compression.is_valid() {
                 return Err(Error::Io(io::Error::new(io::ErrorKind::InvalidInput, "the zstd level is out of range")));
             }
-            store.t.zstd_level = opts.zstd_level;
+            store.t.compression = opts.compression;
         }
         Ok(store)
     }
 
     /// A front over the writer of a branch. `store` is the one that
     /// [`ChunkStore::prepare`] gave and that the writer was opened with
-    /// (`BranchLog::open_with`), so the hash, the sizes and the level agree.
-    /// The writer keeps its level: [`ChunkStore::set_zstd_level`] does not
+    /// (`BranchLog::open_with`), so the hash, the sizes and the compression agree.
+    /// The writer keeps its compression: [`ChunkStore::set_compression`] does not
     /// open another writer for a branch.
     pub fn on_branch(store: Store, writer: Writer, opts: Options) -> Result<Self> {
         let engine = Engine::Write(Box::new(RwLock::new(Some(writer))));
@@ -377,12 +377,12 @@ impl ChunkStore {
         refs: Option<Arc<dyn storage_engine::Refs>>,
         owned_scratch: Option<PathBuf>,
     ) -> Self {
-        let level = AtomicI32::new(store.t.zstd_level);
+        let compression = std::sync::Mutex::new(store.t.compression);
         ChunkStore {
             engine,
             store,
             failed: AtomicBool::new(false),
-            level,
+            compression,
             hasher,
             profile,
             refs,
@@ -736,26 +736,27 @@ impl ChunkStore {
         })
     }
 
-    /// Sets the zstd level of the objects that are put after this call. The
-    /// engine reads the level of its tuning only, so the front makes the
-    /// objects durable, gets a new writer with the new level, and gives the
-    /// old one back. The same level as now does nothing. A level that zstd does
-    /// not know, or an error, keeps the old writer.
-    pub fn set_zstd_level(&self, level: i32) {
+    /// Sets the compression of the objects (and of the pages of the snapshot
+    /// objects) that are put after this call. The engine reads the
+    /// compression of its tuning only, so the front makes the objects
+    /// durable, gets a new writer with the new compression, and gives the old
+    /// one back. The same compression as now does nothing. A level that zstd
+    /// does not know, or an error, keeps the old writer.
+    pub fn set_compression(&self, compression: Compression) {
         assert_none_at_least(Rank::Store);
         let Engine::Write(slot) = &self.engine else {
             return;
         };
-        if !level_ok(level) || self.is_failed() {
-            tracing::warn!(level, "the zstd level is not set");
+        if !compression.is_valid() || self.is_failed() {
+            tracing::warn!(%compression, "the compression is not set");
             return;
         }
         if self.on_branch {
-            // A branch writer cannot be opened again with another level
-            // (that would take the lease again): its level is the one of its
-            // open, which the caller gave to `prepare`.
-            if self.level.load(Ordering::SeqCst) != level {
-                tracing::warn!(level, "the zstd level of a branch is the one of its open; it is not changed");
+            // A branch writer cannot be opened again with another compression
+            // (that would take the lease again): its compression is the one of
+            // its open, which the caller gave to `prepare`.
+            if *unlock(self.compression.lock()) != compression {
+                tracing::warn!(%compression, "the compression of a branch is the one of its open; it is not changed");
             }
             return;
         }
@@ -763,23 +764,29 @@ impl ChunkStore {
         let Some(old) = held.as_ref() else {
             return;
         };
-        if self.level.load(Ordering::SeqCst) == level {
+        if *unlock(self.compression.lock()) == compression {
             return;
         }
         let mut store = self.store.clone();
-        store.t.zstd_level = level;
+        store.t.compression = compression;
         let next = old.flush().and_then(|()| Writer::open(&store));
         match next {
             Ok(new) => {
-                self.level.store(level, Ordering::SeqCst);
+                *unlock(self.compression.lock()) = compression;
                 if let Some(old) = held.replace(new) {
                     if let Err(e) = old.close() {
                         tracing::warn!(error = %e, "the old writer did not close");
                     }
                 }
             }
-            Err(e) => tracing::warn!(error = %e, "the zstd level is not set"),
+            Err(e) => tracing::warn!(error = %e, "the compression is not set"),
         }
+    }
+
+    /// [`ChunkStore::set_compression`] with a zstd level.
+    #[deprecated(note = "use set_compression(Compression::Zstd(level)); Compression::None stores raw")]
+    pub fn set_zstd_level(&self, level: i32) {
+        self.set_compression(Compression::Zstd(level));
     }
 
     /// An empty external sorter of `N`-byte records. Its files are in

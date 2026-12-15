@@ -408,9 +408,14 @@ is more than 1/16 smaller. The ID is the hash of the bytes before
 compression, so compression has no effect on dedup (the store keeps one copy
 of the same bytes).
 
-- The default zstd level of the front is 1 (`Options::zstd_level`). The level
-  0 is the default level of zstd (3), not "no compression". A level that zstd
-  does not know is refused.
+- The front takes a `Compression` (`Options::compression`). Its default is
+  `Zstd(1)`. `Compression::None` stores each new object raw, and the pages of
+  each new snapshot object raw (`Tuning::snapshot_cfg`). `Zstd(0)` is the
+  default level of zstd (3), not "no compression". A level that zstd does
+  not know is refused.
+- A copy of the collector keeps the stored form of the object. A copy of an
+  adopt and a copy of a rehash compress the object again with the
+  compression of their writer.
 - The engine compresses an object above 1 MiB (`BIG_OBJECT`, a chunk of a
   profile with big chunks) in one shared buffer under a lock. Thus big objects
   compress one at a time.

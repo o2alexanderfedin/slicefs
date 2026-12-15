@@ -47,11 +47,13 @@ layout (format 11)" below.
   another profile is refused (M16). `slicefs rehash` writes a copy of the
   store with another hash or chunk profile. The max chunk of a profile is at
   most 16 MiB.
-- `--compression` sets the zstd level of the new data of a mount. The
-  default is `zstd:3` (`DEFAULT_COMPRESSION`). The engine has no "no
-  compression": `none` gives level 0, and level 0 is the default level of
-  zstd (3). A command that sets no level writes with level 3
-  (`DEFAULT_ZSTD_LEVEL`). `--cache-size` is accepted and has no effect.
+- `--compression` sets the compression of new data
+  (`storage_engine::Compression`). The default is `zstd:3`
+  (`DEFAULT_COMPRESSION`). `none` (or `off`) stores new objects raw (kind 0)
+  and the pages of new snapshot objects raw. `0` (or `zstd:0`) is the
+  default level of zstd (3). Kind 0 and raw pages are in format 11, so the
+  format does not change. A command that sets no compression writes with
+  `zstd:3`. `--cache-size` is accepted and has no effect.
 
 ### Changes from format 10
 

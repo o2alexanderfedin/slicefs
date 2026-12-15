@@ -209,8 +209,9 @@ pub struct SnapshotCfg {
     pub sort_bytes: usize,
     /// The most runs that one merge reads at a time.
     pub fan_in: usize,
-    /// The zstd level of the pages.
-    pub zstd_level: i32,
+    /// The compression of the pages: a page is one zstd frame when that is
+    /// shorter, else raw. [`crate::Compression::None`]: every page is raw.
+    pub compression: crate::Compression,
 }
 
 impl Default for SnapshotCfg {
@@ -220,7 +221,7 @@ impl Default for SnapshotCfg {
             top_after: TOP_AFTER,
             sort_bytes: SORT_CHUNK_BYTES,
             fan_in: MERGE_FAN_IN,
-            zstd_level: 1,
+            compression: crate::Compression::Zstd(1),
         }
     }
 }
@@ -241,7 +242,7 @@ impl SnapshotCfg {
         if self.sort_bytes < PACK_REC || self.fan_in < 2 {
             return Err(bad("the snapshot sort sizes are too small"));
         }
-        if !zstd::compression_level_range().contains(&self.zstd_level) {
+        if !self.compression.is_valid() {
             return Err(bad("the zstd level is out of range"));
         }
         Ok(())
@@ -655,14 +656,15 @@ struct Out {
     w: BufWriter<File>,
     digest: Box<dyn StreamDigest>,
     pos: u64,
-    z: zstd::bulk::Compressor<'static>,
+    /// `None`: no compression, every page is raw.
+    z: Option<zstd::bulk::Compressor<'static>>,
     zbuf: Vec<u8>,
 }
 
 impl Out {
     fn new(w: BufWriter<File>, hasher: &dyn ObjectHasher, cfg: &SnapshotCfg) -> Result<Self> {
-        let z = zstd::bulk::Compressor::new(cfg.zstd_level)?;
-        let zbuf = Vec::with_capacity(zstd::zstd_safe::compress_bound(cfg.page_bytes));
+        let z = cfg.compression.level().map(zstd::bulk::Compressor::new).transpose()?;
+        let zbuf = Vec::with_capacity(if z.is_some() { zstd::zstd_safe::compress_bound(cfg.page_bytes) } else { 0 });
         Ok(Out { w, digest: hasher.stream(), pos: 0, z, zbuf })
     }
 
@@ -681,7 +683,7 @@ impl Out {
     fn page(&mut self, first: &[u8; ID], raw: &[u8], compress: bool) -> Result<[u8; INDEX_ENTRY]> {
         self.zbuf.clear();
         let small = compress
-            && matches!(self.z.compress_to_buffer(raw, &mut self.zbuf), Ok(n) if n < raw.len());
+            && matches!(self.z.as_mut().map(|z| z.compress_to_buffer(raw, &mut self.zbuf)), Some(Ok(n)) if n < raw.len());
         let off = self.pos;
         let zbuf = std::mem::take(&mut self.zbuf);
         let stored: &[u8] = if small { &zbuf } else { raw };
