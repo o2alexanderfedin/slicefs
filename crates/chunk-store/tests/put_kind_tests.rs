@@ -122,7 +122,7 @@ fn a_tag_is_made_one_time() {
 fn the_cost_of_a_node_write_over_a_plain_put() {
     use std::time::Instant;
     for entries in [64usize, 512, 4096] {
-        let s = front(Options { zstd_level: 0, ..Options::default() });
+        let s = front(Options { compression: chunk_store::Compression::Zstd(0), ..Options::default() });
         let chunks: Vec<ObjectId> = (0..entries).map(|i| s.put(&(i as u64).to_le_bytes().repeat(8)).unwrap()).collect();
         let mut bytes = b"SFM1".to_vec();
         bytes.push(0);

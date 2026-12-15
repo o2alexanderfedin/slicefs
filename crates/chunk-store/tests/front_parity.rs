@@ -3,7 +3,7 @@
 //! the lost lease, the read-only front).
 
 use chunk_store::hash::Sha256;
-use chunk_store::{Blake3_256, ChunkStore, Error, ObjectHasher, ObjectId, Options};
+use chunk_store::{Blake3_256, ChunkStore, Compression, Error, ObjectHasher, ObjectId, Options};
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -581,7 +581,7 @@ fn the_read_only_front_refuses_writes_and_makes_no_lease() {
     }
     // A front over a reader with no hold has nothing to renew (a held reader renews its hold).
     r.renew().unwrap();
-    r.set_zstd_level(5);
+    r.set_compression(Compression::Zstd(5));
     r.close().unwrap();
     // A backend that fails is Io for a reader too.
     m.fail_reads(true);
@@ -767,7 +767,7 @@ fn the_gc_sorter_sorts_in_the_scratch_directory() {
 }
 
 #[test]
-fn set_zstd_level_applies_to_the_next_objects_and_a_bad_level_is_ignored() {
+fn set_compression_applies_to_the_next_objects_and_a_bad_level_is_ignored() {
     // Words of a small dictionary, in a random order: zstd gains more at level 19.
     let dict: Vec<Vec<u8>> = (0..3000u64).map(|i| random(3 + (i as usize % 7), 5000 + i).into_iter().map(|b| b'a' + b % 26).collect()).collect();
     let order = random(60_000, 77);
@@ -778,11 +778,11 @@ fn set_zstd_level_applies_to_the_next_objects_and_a_bad_level_is_ignored() {
     let (s, m, _tmp) = mem_front(|_| {});
     let a = s.put(&text).unwrap();
     s.sync().unwrap();
-    s.set_zstd_level(19);
+    s.set_compression(Compression::Zstd(19));
     let b = s.put(&other).unwrap();
     s.sync().unwrap();
-    s.set_zstd_level(100_000);
-    s.set_zstd_level(19);
+    s.set_compression(Compression::Zstd(100_000));
+    s.set_compression(Compression::Zstd(19));
     let c = s.put(b"still works").unwrap();
     s.sync().unwrap();
     assert_eq!(s.read(&a).unwrap(), text);
@@ -799,7 +799,7 @@ fn set_zstd_level_applies_to_the_next_objects_and_a_bad_level_is_ignored() {
 #[test]
 fn a_zstd_level_that_zstd_does_not_know_is_refused_at_open() {
     let tmp = TempDir::new().unwrap();
-    let opts = Options { zstd_level: 100_000, ..Options::default() };
+    let opts = Options { compression: chunk_store::Compression::Zstd(100_000), ..Options::default() };
     let e = ChunkStore::open(tmp.path(), opts).err().expect("an error");
     assert!(matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::InvalidInput), "{e}");
 }
@@ -828,12 +828,39 @@ fn the_same_zstd_level_keeps_the_writer_and_a_new_level_makes_a_new_one() {
     let (s, m, _tmp) = mem_front(|_| {});
     let first = leases_of(&m);
     assert_eq!(first.len(), 1);
-    s.set_zstd_level(1);
+    s.set_compression(Compression::Zstd(1));
     assert_eq!(leases_of(&m), first, "the level is the same: the same writer");
-    s.set_zstd_level(2);
+    s.set_compression(Compression::Zstd(2));
     let now = leases_of(&m);
     assert_eq!(now.len(), 1, "the old lease is given back");
     assert_ne!(now, first, "a new level is a new writer");
+    s.set_compression(Compression::None);
+    assert_ne!(leases_of(&m), now, "no compression is a new writer too");
+}
+
+/// After `set_compression(None)` text goes into the packs as it is.
+#[test]
+fn set_compression_none_stores_the_next_objects_raw() {
+    let text = b"text that zstd makes much shorter. ".repeat(4000);
+    let (s, m, _tmp) = mem_front(|_| {});
+    s.set_compression(Compression::None);
+    let id = s.put(&text).unwrap();
+    s.sync().unwrap();
+    assert_eq!(s.read(&id).unwrap(), text);
+    let lens: Vec<u64> = packs_of(&m).into_iter().map(|p| p.len).collect();
+    assert!(lens.iter().any(|l| *l >= text.len() as u64), "packs {lens:?}: the object is raw");
+}
+
+/// The old call with a bare level is still there; it gives `Compression::Zstd`.
+#[test]
+#[allow(deprecated)]
+fn set_zstd_level_is_set_compression_with_a_level() {
+    let (s, m, _tmp) = mem_front(|_| {});
+    let first = leases_of(&m);
+    s.set_zstd_level(1);
+    assert_eq!(leases_of(&m), first, "Zstd(1) is the level of the open");
+    s.set_zstd_level(4);
+    assert_ne!(leases_of(&m), first, "a new level is a new writer");
 }
 
 /// INT-06: no call into the front runs under a lock of rank Store or higher.

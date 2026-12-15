@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use storage::mem_shared::{MemShared, Switch};
 use storage::{ErrorKind, PackName, SharedPacks, StoreError};
 use storage_engine::{
-    Clock, Error, InScope, ManualClock, ObjectId, Reader, Store, Tuning, Writer, key_of,
+    Clock, Compression, Error, InScope, ManualClock, ObjectId, Reader, Store, Tuning, Writer, key_of,
     read_table,
 };
 
@@ -288,12 +288,12 @@ fn text(n: u64, len: usize) -> Vec<u8> {
     out
 }
 
-fn written(level: i32) -> (u64, Vec<(ObjectId, Vec<u8>)>) {
+fn written(compression: Compression) -> (u64, Vec<(ObjectId, Vec<u8>)>) {
     let m = Arc::new(MemShared::new());
     let s = store(
         &m,
         Tuning {
-            zstd_level: level,
+            compression,
             ..Tuning::default()
         },
     );
@@ -314,10 +314,24 @@ fn written(level: i32) -> (u64, Vec<(ObjectId, Vec<u8>)>) {
 
 #[test]
 fn zstd_level_is_a_tuning_value() {
-    let (low, a) = written(1);
-    let (high, b) = written(19);
+    let (low, a) = written(Compression::Zstd(1));
+    let (high, b) = written(Compression::Zstd(19));
     assert_eq!(a, b, "the same objects");
     assert!(high < low, "level 19 gave {high} bytes, level 1 gave {low}");
+}
+
+/// `Compression::None` stores text as it is: the packs hold every byte of
+/// the objects (and their tables), and the objects read back.
+#[test]
+fn no_compression_stores_text_raw() {
+    let (raw, a) = written(Compression::None);
+    let (zstd, b) = written(Compression::Zstd(0));
+    assert_eq!(a, b, "the same objects");
+    // Some seeds give the same text: each object is stored once.
+    let unique: std::collections::BTreeMap<ObjectId, usize> = a.iter().map(|(id, d)| (*id, d.len())).collect();
+    let bytes: u64 = unique.values().map(|n| *n as u64).sum();
+    assert!(raw >= bytes, "the packs have {raw} bytes, the objects {bytes}");
+    assert!(zstd < bytes / 2, "zstd level 0 compresses the text: {zstd} bytes");
 }
 
 #[test]
@@ -326,7 +340,7 @@ fn a_zstd_level_that_zstd_does_not_know_is_refused() {
     let s = store(
         &m,
         Tuning {
-            zstd_level: 1000,
+            compression: Compression::Zstd(1000),
             ..Tuning::default()
         },
     );

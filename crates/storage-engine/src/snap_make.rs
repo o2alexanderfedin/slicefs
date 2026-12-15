@@ -310,7 +310,7 @@ pub fn make_keeping(
     beat: &mut dyn FnMut() -> Result<()>,
     mut keep: Option<&mut Keep<'_>>,
 ) -> Result<Built> {
-    let b = SnapshotBuilder::new(&store.scratch, store.hasher, store.t.snapshot, origin)?;
+    let b = SnapshotBuilder::new(&store.scratch, store.hasher, store.t.snapshot_cfg(), origin)?;
     let c = store.t.snapshot;
     let id_cfg = SortCfg { chunk_records: (c.sort_bytes / ID).max(1), fan_in: c.fan_in };
     let ids = Sorter::new(Arc::new(TmpDir::new(&store.scratch)?), "snap-ids", id_cfg);

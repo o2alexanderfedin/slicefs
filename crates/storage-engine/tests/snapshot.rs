@@ -785,3 +785,50 @@ fn raw_and_zstd_pages_are_in_one_object_and_read_back() {
         assert_eq!(r.node(id).unwrap(), Some((*kind, data.clone())), "node {}", id.to_hex());
     }
 }
+
+/// `Compression::None` in the config of a build: every page is raw, also a
+/// page that zstd makes much shorter, and every node reads back.
+#[test]
+fn no_compression_gives_only_raw_pages() {
+    use storage_engine::snapshot::INDEX_ENTRY;
+    use storage_engine::Compression;
+    let hasher: &'static dyn ObjectHasher = &Blake3_256;
+    let mut rng = Rng(0x5eed_0008);
+    let nodes: Vec<Node> = (0..40u8)
+        .map(|i| {
+            let bytes = vec![i; 1000];
+            (hasher.id(&bytes), 2, bytes)
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = SnapshotCfg { page_bytes: 1100, compression: Compression::None, ..SnapshotCfg::default() };
+    let spool = build(dir.path(), hasher, cfg, &nodes, &[], &mut rng);
+    let bytes = std::fs::read(spool.path()).unwrap();
+    let tail = &bytes[bytes.len() - TAIL..];
+    let at = |b: &[u8], i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+    let (pages, root_off, root_len, levels) = (at(tail, 8), at(tail, 16) as usize, at(tail, 24) as usize, tail[32]);
+    assert_eq!((pages, levels, root_len), (40, 1, 40 * INDEX_ENTRY));
+    for e in bytes[root_off..root_off + root_len].chunks(INDEX_ENTRY) {
+        let n = |i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
+        assert_eq!(n(33 + 8), n(33 + 12), "a page is raw");
+    }
+    let reads = Cell::new(0);
+    let r = reader(&bytes, &reads, hasher).unwrap();
+    for (id, kind, data) in &nodes {
+        assert_eq!(r.node(id).unwrap(), Some((*kind, data.clone())), "node {}", id.to_hex());
+    }
+}
+
+/// The pages of a writer follow its compression only for `None`: a zstd
+/// level of the objects does not change the level of the pages.
+#[test]
+fn the_snapshot_config_of_a_writer_follows_no_compression() {
+    use storage_engine::{Compression, Tuning};
+    let t = Tuning { compression: Compression::None, ..Tuning::default() };
+    assert_eq!(t.snapshot_cfg().compression, Compression::None);
+    let t = Tuning { compression: Compression::Zstd(19), ..Tuning::default() };
+    assert_eq!(t.snapshot_cfg().compression, SnapshotCfg::default().compression);
+    let bad = SnapshotCfg { compression: Compression::Zstd(100_000), ..SnapshotCfg::default() };
+    let dir = tempfile::tempdir().unwrap();
+    assert!(storage_engine::snapshot::SnapshotBuilder::new(dir.path(), &Blake3_256, bad, storage_engine::snapshot::Origin { writer: storage_engine::WriterId(1), num: 1 }).is_err());
+}

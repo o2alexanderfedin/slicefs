@@ -185,7 +185,7 @@ mod tests {
     use storage::mem_shared::MemShared;
 
     fn mem_store() -> ChunkStore {
-        ChunkStore::on_mem(Arc::new(MemShared::new()), Options { zstd_level: 0, ..Options::default() }).unwrap()
+        ChunkStore::on_mem(Arc::new(MemShared::new()), Options { compression: chunk_store::Compression::Zstd(0), ..Options::default() }).unwrap()
     }
 
     fn entries(n: usize, stride: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
