@@ -26,8 +26,8 @@ log, which has only the records of finished requests.
 
 ## The worker pool
 
-- The default worker count is 1 on macOS. On Linux it is half the CPUs, at
-  least 1 and at most 8 (`DEFAULT_WORKERS_MAX`). `--workers N` sets it. The
+- The default worker count is half the CPUs, at least 1. The cap is 8 on
+  Linux (`DEFAULT_WORKERS_MAX`) and 4 on macOS (`DEFAULT_WORKERS_MAX_MACOS`). `--workers N` sets it. The
   CLI refuses 0 and a value above 65,536 (`WORKERS_LIMIT`).
 - With one worker there is no pool: the request runs on the FUSE reader
   thread.

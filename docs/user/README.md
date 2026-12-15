@@ -155,7 +155,7 @@ The most used options:
 | `--commit-interval SECS` | `30` | Commit every SECS seconds when something changed. `0`: commit only at the unmount. |
 | `--wal-strategy STRATEGY` | `per-op` | How the mount writes its request log. See [limits.md](limits.md#what-a-crash-can-lose). |
 | `--compression SPEC` | `zstd:3` | Compression of new data: `zstd`, `zstd:LEVEL` (1-22) or `none`. `none` gives the default zstd level. |
-| `--workers N` | Linux: half the CPUs, 1 to 8. macOS: 1. | Request worker threads. A value from 1 to 65536 is allowed. |
+| `--workers N` | Half the CPUs: 1 to 8 on Linux, 1 to 4 on macOS. | Request worker threads. A value from 1 to 65536 is allowed. |
 | `--dirty-budget SIZE`, `--dirty-limit SIZE`, `--meta-cache-size SIZE` | `64M`, `32M`, `64M` | Memory limits. See [limits.md](limits.md#memory-mount-options). |
 | `--gc-interval SECS` | `0` (off) | Run the collector in a thread of a writable mount. See [roots.md](roots.md#space-and-cleanup). |
 | `--allow-other` | off | Let other users use the mount. |

@@ -385,7 +385,7 @@ The design in short:
 The option: `--workers N`. The default on Linux is half the CPUs, at least 1 and at most 8. The default on macOS is 1. An explicit value above 8 is allowed, and 0 is refused. The cap of 8 has two reasons. CAP_MIB 320 was measured with 4 writers, and each busy worker adds memory (its own save steps and an allocator arena). The bench below shows no gain from 8 to 16 workers.
 
 Tests per ROADMAP Phase 21 criterion:
-1. One reader, the pool, the option, inline with 1: `pool_tests` (`jobs_run_in_parallel`, `jobs_run_on_named_workers`, `submit_blocks_at_the_slot_bound`, `submit_blocks_at_the_byte_bound`, `an_oversize_job_passes_when_the_queue_is_empty`, `stats_count_the_queue_and_the_jobs_per_worker`, `a_submit_with_a_lock_held_panics`). The option: `workers_flag_parses`, `workers_zero_is_refused`, `workers_absent_is_none`, `workers_above_eight_is_accepted`, `workers_for_cpus_halves_and_clamps`, `default_workers_is_one_on_macos` and `default_workers_is_in_range` (Linux). Inline: `run_without_a_pool_runs_on_the_caller`. Docker smoke mounts with 4 and 1 workers.
+1. One reader, the pool, the option, inline with 1: `pool_tests` (`jobs_run_in_parallel`, `jobs_run_on_named_workers`, `submit_blocks_at_the_slot_bound`, `submit_blocks_at_the_byte_bound`, `an_oversize_job_passes_when_the_queue_is_empty`, `stats_count_the_queue_and_the_jobs_per_worker`, `a_submit_with_a_lock_held_panics`). The option: `workers_flag_parses`, `workers_zero_is_refused`, `workers_absent_is_none`, `workers_above_eight_is_accepted`, `workers_for_cpus_halves_and_clamps`, `default_workers_is_one_on_macos` (now `default_workers_is_capped_at_four_on_macos`) and `default_workers_is_in_range` (Linux). Inline: `run_without_a_pool_runs_on_the_caller`. Docker smoke mounts with 4 and 1 workers.
 2. Drain before `destroy`, reply after the locks: `drain_runs_every_queued_job`, `drain_limit_reports_a_stuck_worker`, `destroy_drains_before_shutdown`, `the_gate_is_taken_only_in_serve_and_init`, `every_request_callback_uses_serve` and `serve_panics_when_a_lock_is_held_at_the_reply`. The SIGTERM, SIGINT and SIGHUP live checks pass with 4 workers.
 3. Panic aborts, the remount replays: `pool_panic_tests` (`a_worker_panic_aborts_and_the_remount_replays`, `a_reader_thread_panic_aborts_and_the_remount_replays`, `a_full_queue_that_stays_full_aborts`, `a_panic_on_another_thread_does_not_abort`). The live check `panic-replay.sh` passes with 4 and with 1 worker.
 4. Tests with 4 workers: in Docker, the workspace tests, the FUSE smoke, the live checks and pjdfstest (8792 tests, PASS) with `--workers 4`. CI for the last code commit: the ci.yml Linux job with `Workers: 4 (set)` checked in each of its three steps, the ci.yml macOS job, and macos-mounts.yml on FSKit with `Workers: 1 (default)`. The busy-store fix: `store_busy_tests` (`a_write_waits_for_a_busy_store_and_succeeds`, `an_append_that_meets_a_busy_store_is_in_the_file_once`, `a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit`, `a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again`).
@@ -434,6 +434,17 @@ Tests per ROADMAP Phase 21 criterion:
 | 2 | 77.7, 13.3, 37.3 | 37.3 | 116.5, 206.8, 165.7 | 165.7 | 69 |
 
 The runner was loaded and the numbers vary a lot. They do not show a gain with 2 workers on FSKit, so the macOS default stays 1. A rise needs a measured FSKit gain.
+
+**macOS bench, second run (2026-12-15).** A Mac with 32 CPUs, macOS 26.2, FSKit, load about 9 to 14. 4 clients on 4 files of 256 MiB, 4 runs at each worker count in the order 1 2 4 8 8 4 2 1, a fresh store and mount folder for each run, 0 mismatches. Each client writes its own end time. (A first run with 64 MiB files found the end of a phase by a check each 0.2 s; a read phase took only 0.3 to 0.5 s, so its read rates were steps of that check and are not used.)
+
+| Workers | Write MB/s median | Against 1 | Read MB/s median | Against 1 | Max RSS (MiB) |
+|---|---|---|---|---|---|
+| 1 | 138 | 1.00 | 508 | 1.00 | 314 |
+| 2 | 160 | 1.16 | 627 | 1.23 | 302 |
+| 4 | 188 | 1.36 | 602 | 1.19 | 301 |
+| 8 | 193 | 1.40 | 604 | 1.19 | 314 |
+
+The gain is smaller than the Linux bar of 1.5 at 4 workers, but it is the same in all runs, and the peak memory does not grow. 8 workers add 3 % to the write rate at 4. The owner decision (2026-12-15): the macOS default follows the Linux rule, half the CPUs, with a cap of 4 (`DEFAULT_WORKERS_MAX_MACOS`).
 
 **Rule for a later rise of the default cap of 8.** Raise it only when the median at 16 workers is at least 1.1 times the median at 8 in some phase, and the largest VmHWM at 16 workers is under CAP(16) = 480 MiB. Now the ratios at 16 against 8 are 0.84 to 1.04 in all phases, and VmHWM is 223 MiB. The rule is not met, so the cap stays 8.
 

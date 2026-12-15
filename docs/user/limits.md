@@ -138,7 +138,7 @@ For the details, see "Crash tests" in
 | `--dirty-budget` | `64M` | Data written but not stored yet, of all open files together. At least `4M`. |
 | `--dirty-limit` | `32M`, or `--dirty-budget` if that is less | The same, for one file that is changed in place. Not above `--dirty-budget`. |
 | `--meta-cache-size` | `64M` | The node cache of the metadata trees. A small cache makes the reads of metadata slower. It does not change a result. |
-| `--workers` | Linux: half the CPUs, at least 1 and at most 8. macOS: 1. | Request worker threads. Each worker adds some memory. A value that you give can be from 1 to 65536. |
+| `--workers` | Half the CPUs, at least 1. At most 8 on Linux, at most 4 on macOS. | Request worker threads. Each worker adds some memory. A value that you give can be from 1 to 65536. |
 
 - A file that is written from start to end (a stream) can also hold
   writes that come out of order. The limit is a fixed window of 64 MiB. The
@@ -225,7 +225,7 @@ object damages. See [Check a store with scrub](scrub.md).
   they fail with `EIO`. The first try can wait up to 10 s on its own thread.
   After that, the request is parked (put aside; this came with
   [#174](https://github.com/o2alexanderfedin/slicefs/issues/174), which is closed). Its thread continues with
-  other requests. This is also true with 1 worker (the macOS default). One
+  other requests. This is also true with 1 worker. One
   retry thread tries the parked request again. Writes to one file keep their
   order. The parked data is limited to 8 MiB. At unmount, the daemon first
   finishes every parked request. The journal of the write log has no
