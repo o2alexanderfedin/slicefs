@@ -584,6 +584,14 @@ impl Store {
         }
     }
 
+    /// The kind of the commit of the tag `name` when its record has the
+    /// layout of store format 10 (SliceFS 0.1.0), which [`Store::tag`] gives
+    /// as damaged data. `None`: no such tag, or a record of another layout.
+    /// It reads the record only and changes nothing.
+    pub fn format_10_tag_kind(&self, name: &str) -> Result<Option<u8>> {
+        Ok(self.get(Space::Name, &key_of(name)?)?.and_then(|(v, _)| Tag::format_10_kind(&v)))
+    }
+
     pub(crate) fn get_tag(&self, key: &str) -> Result<Option<(Tag, Version)>> {
         match self.get(Space::Name, key)? {
             None => Ok(None),
