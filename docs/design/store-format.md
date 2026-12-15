@@ -1146,7 +1146,7 @@ Texts of other files:
   branch (`content.rs`):
   `store not found at {store}: it has no tag and no branch`
 - A writable mount of a store with no header (`mount.rs`):
-  `store not found at {store}: it has no header (the tag sys/format); make one with: slicefs seed`
+  `store not found at {store}: it has no header (the tag sys/format); make one with: slicefs store create`
 
 ## Stats
 

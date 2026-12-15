@@ -3,6 +3,7 @@
 //! Provides a clap-derived [`Cli`] struct with subcommands:
 //! - `mount`    — mount a SliceFS volume at a mountpoint
 //! - `unmount`  — unmount a SliceFS volume
+//! - `store`    — `store create` makes a new store (its header only)
 //! - `seed`     — ingest files from a source directory into a store
 //! - `gc`       — run the ref expiry pass and the engine collector
 //! - `rehash`   — write a copy of a store with another hash or chunk profile
@@ -332,7 +333,18 @@ pub enum Cmd {
         store: Option<PathBuf>,
     },
 
+    /// Make a new store: its header, with no branch and no tag.
+    ///
+    /// Run it once before the first `seed`, `import` or `mount`.
+    Store {
+        #[command(subcommand)]
+        cmd: StoreCmd,
+    },
+
     /// Seed a source directory tree into a SliceFS block store.
+    ///
+    /// Make the store first with `slicefs store create`. A seed into a path
+    /// with no store also makes the store, with the same options.
     Seed {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -757,6 +769,40 @@ pub enum RootCmd {
     },
 }
 
+/// The `slicefs store` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum StoreCmd {
+    /// Make a new store, one time, and print its settings.
+    ///
+    /// The command makes the store header only: no branch and no tag. The
+    /// hash, the chunk profile and the boundary salt are fixed for the life
+    /// of the store. The command prints one line on stdout that starts with
+    /// `created` or `exists`, then the settings. A repeat is safe: a store
+    /// with the same settings gives `exists` (exit 0) and writes nothing. A
+    /// store with other settings is refused (exit 1), and the error names
+    /// each setting that differs. A path that holds something that is not a
+    /// store is refused (exit 1). If you do not give an option, the command
+    /// uses its default.
+    Create {
+        /// Path to the new store: a new directory, an empty directory, or
+        /// `s3://BUCKET/PREFIX`.
+        store: PathBuf,
+        /// Hash of the IDs of the objects: `blake3-256` (the default) or
+        /// `sha256`.
+        #[arg(long, value_name = "NAME", value_parser = crate::content::parse_hash)]
+        hash: Option<String>,
+        /// The FastCDC chunk sizes: MIN/AVG/MAX in KiB, powers of two, MAX
+        /// at most 16384 (16 MiB; for example 16/64/256). Default 4/8/32.
+        #[arg(long, value_name = "MIN/AVG/MAX", value_parser = crate::content::parse_chunk_profile)]
+        chunk_profile: Option<ChunkProfile>,
+        /// A salt for the cut points of the metadata trees: `random` (32
+        /// bytes from /dev/urandom) or 64 lowercase hex digits. Default: no
+        /// salt. On a store that exists, `random` matches any salt.
+        #[arg(long, value_name = "random|HEX", value_parser = crate::content::parse_boundary_salt)]
+        boundary_salt: Option<SaltOpt>,
+    },
+}
+
 /// The `slicefs pin` subcommands.
 #[derive(Subcommand, Debug)]
 pub enum PinCmd {
@@ -871,6 +917,7 @@ impl Cmd {
             Cmd::Mount { store, .. } | Cmd::Seed { store, .. } | Cmd::Import { store, .. } | Cmd::Gc { store, .. } | Cmd::Stats { store } | Cmd::Scrub { store } => vec![store.as_path()],
             Cmd::Unmount { store, .. } => store.iter().map(PathBuf::as_path).collect(),
             Cmd::Rehash { src, dst, .. } => std::iter::once(src.as_path()).chain(dst.iter().map(PathBuf::as_path)).collect(),
+            Cmd::Store { cmd: StoreCmd::Create { store, .. } } => vec![store.as_path()],
             Cmd::Root { cmd } => vec![root(cmd)],
             Cmd::Pin { cmd: PinCmd::Add { store, .. } | PinCmd::List { store } | PinCmd::Rm { store, .. } } => vec![store.as_path()],
         }
@@ -1124,6 +1171,21 @@ mod tests {
 
     /// `--chunk-profile` takes MIN/AVG/MAX in KiB on seed and mount; a bad
     /// profile is refused at parse.
+    /// `store create` takes the three store options of `seed`, each
+    /// optional, and names its store for the checks of `main`.
+    #[test]
+    fn test_store_create_flags() {
+        let cli = Cli::try_parse_from(["slicefs", "store", "create", "/data"]).unwrap();
+        assert_eq!(cli.command.stores(), vec![std::path::Path::new("/data")]);
+        let Cmd::Store { cmd: StoreCmd::Create { store, hash, chunk_profile, boundary_salt } } = cli.command else { panic!("expected Store Create") };
+        assert_eq!((store, hash, chunk_profile, boundary_salt), (PathBuf::from("/data"), None, None, None));
+        let args = ["slicefs", "store", "create", "/data", "--hash", "sha256", "--chunk-profile", "16/64/256", "--boundary-salt", "random"];
+        let Cmd::Store { cmd: StoreCmd::Create { hash, chunk_profile, boundary_salt, .. } } = Cli::try_parse_from(args).unwrap().command else { panic!("expected Store Create") };
+        assert_eq!((hash.as_deref(), chunk_profile, boundary_salt), (Some("sha256"), Some(ChunkProfile::new(16384, 65536, 262144).unwrap()), Some(SaltOpt::Random)));
+        assert!(Cli::try_parse_from(["slicefs", "store", "create", "/data", "--hash", "md5"]).is_err());
+        assert!(Cli::try_parse_from(["slicefs", "store", "create"]).is_err(), "STORE is required");
+    }
+
     #[test]
     fn test_chunk_profile_flag() {
         let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--chunk-profile", "16/64/256"]).unwrap();

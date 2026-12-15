@@ -2,14 +2,15 @@
 //!
 //! [`crate::run_main`] builds the one `Config` ([`crate::config_file::load`]) and the one
 //! `App`, and [`run`] gives the command to the function of its group:
-//! [`mount`] (mount, unmount), [`offline`] (seed, import, gc, rehash, stats,
-//! scrub)
+//! [`mount`] (mount, unmount), [`store`] (store create), [`offline`] (seed,
+//! import, gc, rehash, stats, scrub)
 //! and [`refs`] (root, pin). Each function gets the `App` and the `Config` as
 //! arguments.
 
 mod mount;
 mod offline;
 mod refs;
+mod store;
 
 use slicefs::{App, Config};
 use crate::cli::Cmd;
@@ -20,6 +21,7 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
     match command {
         c @ (Cmd::Mount { .. } | Cmd::Unmount { .. }) => mount::run(app, config, c, json),
         c @ (Cmd::Root { .. } | Cmd::Pin { .. }) => refs::run(app, c, json),
+        Cmd::Store { cmd } => store::run(app, cmd, json),
         c => offline::run(app, config, c, json),
     }
 }

@@ -9,7 +9,7 @@ Linux and macOS, and you use it as a normal POSIX file system.
 - **Content-defined chunks.** SliceFS cuts file data into chunks with FastCDC (content-defined chunking).
   The data sets the chunk boundaries, so an insert changes only the chunks
   near it. The default chunk profile is 4/8/32 KiB (MIN/AVG/MAX). You set
-  another profile when you make a store (`seed --chunk-profile`, MAX at most
+  another profile when you make a store (`store create --chunk-profile`, MAX at most
   16384 KiB).
 - **One hash for each store.** An object ID is a tag byte and a 32-byte
   digest. A store uses BLAKE3-256 (the default) or SHA-256 (`--hash sha256`).
@@ -104,7 +104,10 @@ The binary is `target/release/slicefs`. Cargo features of `slicefs-cli`:
 # With no --branch, the branch name is the host name; these examples use "main"
 export SLICEFS_BRANCH=main
 
-# Make a store from a directory
+# Make a store (one time; a repeat prints "exists" and writes nothing)
+slicefs store create ./store
+
+# Copy a directory into it
 slicefs seed ./store ./src
 
 # Mount it (the command stays in the foreground; it makes ./mnt if needed)
@@ -127,7 +130,8 @@ prints its worker count, for example `Workers: 4 (default)`.
 |---|---|
 | `slicefs mount --store STORE MOUNTPOINT` | Mount a store. `--root REF` mounts a branch writable, or a tag or a pin read-only. `--read-only` follows a branch that another machine writes. `--commit HASH --temp` mounts a commit through a temporary branch. |
 | `slicefs unmount MOUNTPOINT [--store STORE]` | Unmount. With `--store`, wait until no mount uses the store. |
-| `slicefs seed STORE SOURCE_DIR` | Copy a directory tree into a store. Makes the store if it does not exist (`--hash`, `--chunk-profile`, `--boundary-salt`). |
+| `slicefs store create STORE` | Make a new store (`--hash`, `--chunk-profile`, `--boundary-salt`). Prints `created` or `exists` and the settings. A store with different settings is refused. |
+| `slicefs seed STORE SOURCE_DIR` | Copy a directory tree into a store. If there is no store, it also makes one. |
 | `slicefs stats STORE` | Show sizes, deduplication ratios, the store format and the chunk profile. |
 | `slicefs scrub STORE` | Read and check every object. List the files that a bad object damages. Exit status 0 when the store is clean, 1 on damage. |
 | `slicefs gc STORE` | Delete ended pins and temporary branches, then free the packs that no ref and no lease reaches. |
@@ -279,7 +283,7 @@ docs/              user, design and research pages
 
 User pages:
 
-- [docs/user/README.md](docs/user/README.md): the index of the user pages; seed, mount, unmount, stats, rehash, S3 stores and exit codes
+- [docs/user/README.md](docs/user/README.md): the index of the user pages; store create, seed, mount, unmount, stats, rehash, S3 stores and exit codes
 - [docs/user/install.md](docs/user/install.md): install SliceFS (Homebrew, packages, Docker image, archives)
 - [docs/user/roots.md](docs/user/roots.md): branches, tags and pins
 - [docs/user/refs-overview.md](docs/user/refs-overview.md): refs, leases, holds and journals

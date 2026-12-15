@@ -46,7 +46,8 @@ store:
 2. Copy the files out of the mount to a normal directory, for example with
    `rsync -aHAX /mnt/old/ /somewhere/copy/`.
 3. Unmount the old store.
-4. Make a new store with this release from that directory:
+4. Make a new store with this release, and copy that directory into it:
+   `slicefs store create new-store`, then
    `slicefs seed new-store /somewhere/copy`, then mount it. Use a new path
    for `new-store`. A seed into a store that has data does not change the
    branch of this host. It makes a new tag with no parent, and a mount of a
