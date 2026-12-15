@@ -1,7 +1,7 @@
 #!/bin/bash
 # Pool bench on macOS FSKit (Phase 21, [Bench]): C = 4 clients on 4 different
 # files of 64 MiB, at --workers 1 and 2, 3 runs each, in the order 1 2 2 1 1 2.
-# CI only (pool-bench-macos.yml); do not run it on a desktop machine.
+# Was run by the workflow pool-bench-macos.yml (removed). Do not run it on a desktop machine.
 # usage: pool-bench.sh <slicefs-binary>
 # env:   WORK  work dir (default: a new temp dir)
 # Per run: a fresh store; mount A under /usr/bin/time -l, C parallel writers
