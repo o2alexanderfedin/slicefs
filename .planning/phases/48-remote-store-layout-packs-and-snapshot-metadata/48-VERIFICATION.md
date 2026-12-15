@@ -83,11 +83,11 @@ overrides:
   - must_have: "Files smaller than the minimum chunk size go into immutable packs of about 8 MiB, with one zstd frame per entry and the BLAKE3 of the pack as its key (OBJ-01, SC2)"
     reason: "Owner answer of 2026-12-15: accept OBJ-01. Each entry is compressed on its own. pack::compress (crates/storage-engine/src/pack.rs) keeps the zstd frame only when it is at least 1/16 shorter than the entry; else the pack keeps the raw bytes (kind 0, stored length = raw length), so data that does not compress is not made longer. One writer puts the entries of local packs and of S3 packs. 'BLAKE3' means the default store hash (CONTEXT D-06). PR #630 adds end-to-end tests of raw entries: kind in the pack table, mixed packs, read back after a new mount, scrub, collector copy and rehash."
     accepted_by: "owner"
-    accepted_at: "2026-12-15T04:10:00Z"
+    accepted_at: "2026-12-15T04:19:55Z"
 re_verification:
   previous_status: human_needed
   previous_score: 3/4
-  updated: "2026-12-15T04:10:00Z"
+  updated: "2026-12-15T04:19:55Z"
   change: "Record update. The owner accepted the OBJ-01 wording on 2026-12-15: an entry that zstd cannot make at least 1/16 shorter is stored raw (kind 0). SC2 is passed by override. PR #630 adds tests of raw entries; no engine code changed."
 human_verification: []
 resolved_human_verification:
@@ -101,7 +101,7 @@ resolved_human_verification:
 **Phase Goal:** A remote store keeps small files in few packs, and each seed, tag and explicit snapshot in one metadata object. A large tree of small files costs few objects, and a known small file is not stored again.
 **Verified:** 2026-12-15T02:54:46Z
 **Status:** passed (SC2 wording by owner override)
-**Re-verification:** Record update on 2026-12-15T04:10:00Z. The owner accepted the OBJ-01 wording on 2026-12-15 (a raw entry when the zstd frame is not at least 1/16 shorter). PR #630 adds end-to-end tests of raw entries. No engine code changed.
+**Re-verification:** Record update on 2026-12-15T04:19:55Z. The owner accepted the OBJ-01 wording on 2026-12-15 (a raw entry when the zstd frame is not at least 1/16 shorter). PR #630 adds end-to-end tests of raw entries. No engine code changed.
 
 **Code under check:** `origin/develop` at `9338c6b6` (merge of PR #619), read in the worktree. This head also contains the code of Phases 49 to 51. Some plan truths of Phase 48 were true at their merge and a later phase changed them on purpose. The table "Plan must-haves" marks these as "superseded" and names the later decision. They are not failures.
 

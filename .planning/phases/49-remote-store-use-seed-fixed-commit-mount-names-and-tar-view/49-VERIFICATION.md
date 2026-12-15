@@ -89,11 +89,11 @@ overrides:
   - must_have: "A read-only mount of one fixed commit from a remote store reads its metadata with one GET, takes no store lock, and uses kernel caching with no expiry (OBJ-05, SC2)"
     reason: "Owner answer of 2026-12-15: accept OBJ-05. The kernel cache time of a fixed-commit mount is 365 days (FIXED_TTL, crates/slicefs/src/filesystem.rs), which is in effect unlimited. The open and opendir replies set FOPEN_KEEP_CACHE and FOPEN_CACHE_DIR, which set no time."
     accepted_by: "owner"
-    accepted_at: "2026-12-15T04:10:00Z"
+    accepted_at: "2026-12-15T04:19:55Z"
 re_verification:
   previous_status: human_needed
   previous_score: 3/4
-  updated: "2026-12-15T04:10:00Z"
+  updated: "2026-12-15T04:19:55Z"
   change: "Record update. The owner accepted the OBJ-05 wording on 2026-12-15: the kernel cache time of 365 days (FIXED_TTL) is in effect unlimited. SC2 is passed by override. No code was read again and no code changed."
 human_verification: []
 resolved_human_verification:
@@ -107,7 +107,7 @@ resolved_human_verification:
 **Phase Goal:** A user can add a tree to a remote store as a new root, mount one fixed commit read-only with one metadata read, give a name when a root is created or at commit, and get the same tar bytes each time.
 **Verified:** 2026-12-15T03:16:10Z
 **Status:** passed (SC2 wording by owner override)
-**Re-verification:** Record update on 2026-12-15T04:10:00Z. The owner accepted the OBJ-05 wording on 2026-12-15 (365 days = `FIXED_TTL`, in effect unlimited). The code was not read again.
+**Re-verification:** Record update on 2026-12-15T04:19:55Z. The owner accepted the OBJ-05 wording on 2026-12-15 (365 days = `FIXED_TTL`, in effect unlimited). The code was not read again.
 
 **Code under check:** `origin/develop` at `9338c6b6` (merge of PR #619), read in the worktree. The CI evidence is from run 49442488992 (`ci.yml` on `develop` at `9338c6b6`, all 3 jobs success) and run 49438803529 (`storage-s3.yml` on `main` at `2aaef965`, all 4 jobs success). `git diff --name-only 2aaef965 9338c6b6` gives only `.planning/REQUIREMENTS.md`, `.planning/ROADMAP.md`, `.planning/STATE.md` and `.planning/phases/51-distribution-and-the-real-release/51-11-SUMMARY.md`, so the code of the two runs is the same.
 

@@ -57,19 +57,19 @@ overrides:
   - must_have: "Right before the release, the owner ran the ruleset PUT of the Q-2 answer, after a probe that was refused; the read-back shows exactly one bypass actor; the probe after the PUT pushed and deleted a v* tag; no probe tag and no probe branch is left"
     reason: "Owner answer of 2026-12-15: accept. Ruleset 29175082 was disabled by owner decision on 2026-12-14 in place of a bypass actor: GitHub refuses the GitHub Actions app as a bypass actor (HTTP 422) on a repository of a personal account. The tag v2.6.0 was pushed by the job tag of release.yml on main. No probe tag or probe branch is left."
     accepted_by: "owner"
-    accepted_at: "2026-12-15T04:10:00Z"
+    accepted_at: "2026-12-15T04:19:55Z"
   - must_have: "Right before the dispatch, on the main SHA of plan 51-09: the version gate passes, the name v2.6.0 is free, the crash gate prints CRASH ok, the ruleset has the bypass actor of the Q-2 answer, and main has no commit after the gated merge"
     reason: "Owner answer of 2026-12-15: accept. Ruleset 29175082 was disabled by owner decision on 2026-12-14 in place of a bypass actor: GitHub refuses the GitHub Actions app as a bypass actor (HTTP 422) on a repository of a personal account. The ruleset clause is replaced by this decision. The other gates passed."
     accepted_by: "owner"
-    accepted_at: "2026-12-15T04:10:00Z"
+    accepted_at: "2026-12-15T04:19:55Z"
   - must_have: "The bypass stays after the release (Q-2-after: keep, from the owner's Q-2 answer); in Task 2 the owner sees the read-back and a ready rollback body, and a rollback, if the owner chooses one in that session, has a read-back"
     reason: "Owner answer of 2026-12-15: accept. Ruleset 29175082 was disabled by owner decision on 2026-12-14 in place of a bypass actor: GitHub refuses the GitHub Actions app as a bypass actor (HTTP 422) on a repository of a personal account. There is no bypass to keep. The ruleset stays disabled with no bypass actor until the owner enables it again."
     accepted_by: "owner"
-    accepted_at: "2026-12-15T04:10:00Z"
+    accepted_at: "2026-12-15T04:19:55Z"
 re_verification:
   previous_status: human_needed
   previous_score: 5/5
-  updated: "2026-12-15T04:10:00Z"
+  updated: "2026-12-15T04:19:55Z"
   change: "Record update. The owner accepted the three ruleset plan truths on 2026-12-15: ruleset 29175082 disabled by owner decision of 2026-12-14 in place of a bypass actor (GitHub refuses the Actions app bypass on a personal repository). No code was read again and no code changed."
 human_verification: []
 resolved_human_verification:
@@ -83,7 +83,7 @@ resolved_human_verification:
 **Phase Goal:** A user can install SliceFS from a Homebrew tap, `.deb` and `.rpm` packages or a Docker image. The milestone ends with a real release from `main`.
 **Verified:** 2026-12-15T03:26:03Z
 **Status:** passed (3 ruleset plan truths by owner override)
-**Re-verification:** Record update on 2026-12-15T04:10:00Z. The owner accepted the disabled tag ruleset in place of a bypass actor on 2026-12-15. The code was not read again.
+**Re-verification:** Record update on 2026-12-15T04:19:55Z. The owner accepted the disabled tag ruleset in place of a bypass actor on 2026-12-15. The code was not read again.
 
 **Code under check:** `origin/develop` at `9338c6b6` (merge of PR #619), read in the worktree. `git diff --name-only 9338c6b6 HEAD -- . ':!.planning'` in the worktree gives no file. The release evidence is from GitHub: release `v2.6.0`, release run 49427295233 (`release.yml` on `main` at `c257befd`), dry run 49397257059, tap run 49438807621 (`brew-install.yml` on `main` at `2aaef965`) and PR run 49432161684. `git diff --stat c257befd d6c67871` is empty, so the release SHA has the same tree as the dry-run SHA.
 

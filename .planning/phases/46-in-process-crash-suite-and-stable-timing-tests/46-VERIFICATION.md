@@ -77,11 +77,11 @@ overrides:
   - must_have: "No test checks one wall-clock sample against a tight limit (VT-06, first sentence)"
     reason: "Owner answer of 2026-12-15: accept VT-06. lock_wait_rows.rs is the optional real-time test of the lock-stats rows (Phase 19, D-11). It compiles only with the lock-stats feature, and no CI job runs that feature, so it acts as the strict form kept off the normal runs."
     accepted_by: "owner"
-    accepted_at: "2026-12-15T04:10:00Z"
+    accepted_at: "2026-12-15T04:19:55Z"
 re_verification:
   previous_status: human_needed
   previous_score: 3/4
-  updated: "2026-12-15T04:10:00Z"
+  updated: "2026-12-15T04:19:55Z"
   change: "Record update. The owner accepted VT-06 on 2026-12-15: the optional lock_wait_rows real-time test behind the lock-stats feature, which no CI job runs. SC4 is passed by override. No code was read again and no code changed."
 human_verification: []
 resolved_human_verification:
@@ -95,7 +95,7 @@ resolved_human_verification:
 **Phase Goal:** A crash of one host and the takeover by another host is tested in process, in seconds, with many seeds on each PR. No timing test fails because a runner is busy.
 **Verified:** 2026-12-15T02:33:54Z
 **Status:** passed (SC4 by owner override)
-**Re-verification:** Record update on 2026-12-15T04:10:00Z. The owner accepted VT-06 on 2026-12-15 (the optional `lock_wait_rows` real-time test; no CI job runs its feature). The code was not read again.
+**Re-verification:** Record update on 2026-12-15T04:19:55Z. The owner accepted VT-06 on 2026-12-15 (the optional `lock_wait_rows` real-time test; no CI job runs its feature). The code was not read again.
 
 **Code under check:** `origin/develop` at `9338c6b6` (merge of PR #619), read in the worktree. `git diff --quiet 9338c6b6 -- . ':(exclude).planning'` exits 0, so the code is the same as `develop`. The 46-13 SUMMARY checked `c9d90221`. The numbers below are new counts on `9338c6b6`.
 

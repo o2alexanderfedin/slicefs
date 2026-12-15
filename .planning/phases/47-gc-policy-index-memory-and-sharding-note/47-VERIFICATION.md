@@ -57,11 +57,11 @@ overrides:
   - must_have: "The lookups of benchmarks/index-bench are not slower than an agreed margin (ARCH-02, SC3 second sentence)"
     reason: "Owner answer of 2026-12-15: accept ARCH-02. INDEX_LOOKUP_MARGIN 2.0 (owner keep-defaults on #227) applies to warm lookups of a store that the cache budget covers (D-25). The bench ran again on 2026-12-15 (develop 9f6d0dfd against the old code 14847162) with the command of RESULTS.md: the warm ratios at 1M and 4M ids are 1.034 to 1.369, below 2.0 (RESULTS.md Run 4). Cold lookups and lookups of a store larger than the budget cost more by design: the RAM budget is fixed."
     accepted_by: "owner"
-    accepted_at: "2026-12-15T04:10:00Z"
+    accepted_at: "2026-12-15T04:19:55Z"
 re_verification:
   previous_status: human_needed
   previous_score: 3/4
-  updated: "2026-12-15T04:10:00Z"
+  updated: "2026-12-15T04:19:55Z"
   change: "Record update. The owner accepted ARCH-02 on 2026-12-15. The bench ran again with the RESULTS.md command (about 80 s): warm ratios 1.034 to 1.369 at 1M and 4M ids; RESULTS.md has a new Run 4 and marks Runs 1 and 2 as before PR #499. sharding.md no longer calls PR #499 open. No engine code changed."
 human_verification: []
 resolved_human_verification:
@@ -75,7 +75,7 @@ resolved_human_verification:
 **Phase Goal:** The GC policy is a service of `App`, and only the engine deletes. The chunk index RAM does not grow with the object count. Sharding has a written decision.
 **Verified:** 2026-12-15T02:41:35Z
 **Status:** passed (SC3 lookup half by owner override)
-**Re-verification:** Record update on 2026-12-15T04:10:00Z. The owner accepted ARCH-02 on 2026-12-15. `RESULTS.md` has new lookup numbers (Run 4, warm ratios 1.034 to 1.369 at 1M and 4M ids), and `sharding.md` line 57 no longer calls PR #499 open. No engine code changed.
+**Re-verification:** Record update on 2026-12-15T04:19:55Z. The owner accepted ARCH-02 on 2026-12-15. `RESULTS.md` has new lookup numbers (Run 4, warm ratios 1.034 to 1.369 at 1M and 4M ids), and `sharding.md` line 57 no longer calls PR #499 open. No engine code changed.
 
 **Code under check:** `origin/develop` at `9338c6b6` (merge of PR #619), read in the worktree. `git diff --quiet 9338c6b6 -- . ':(exclude).planning'` exits 0, so the code is the same as `develop`. CI evidence: run 49442488992 (CI, `push`, head `9338c6b6`), all 3 jobs `success`.
 

@@ -27,13 +27,13 @@ overrides:
   - must_have: "A daemon on a slow disk that still makes progress does not abort (CORR-03, SC3 first sentence)"
     reason: "Owner answer of 2026-12-15: accept CORR-03. There is no flush time limit, by the rule 'cure causes, no timeouts'. The code and the unit tests of the no-progress watchdog are present and wired (see truth 3). The slow-disk check on a real slow disk stays open in #170 as a follow-up check; it does not block this phase."
     accepted_by: "owner"
-    accepted_at: "2026-12-15T04:10:00Z"
+    accepted_at: "2026-12-15T04:19:55Z"
 re_verification:
   previous_status: human_needed
   previous_score: 4/5
-  updated: "2026-12-15T04:10:00Z"
+  updated: "2026-12-15T04:19:55Z"
   change: "Second record update. The owner accepted CORR-03 on 2026-12-15 (no flush time limit; rule 'cure causes, no timeouts'; the slow-disk check stays in #170). SC3 is passed by override. The earlier update (2026-12-15T02:09:27Z) recorded the flush_wal wording override. No code was read again and no code changed."
-behavior_unverified_items:
+overridden_unverified_items:
   - truth: "SC3 (first sentence): a daemon on a slow disk that still makes progress does not abort"
     test: "Run a heavy write load on a really slow Linux disk (real HDD, network disk or busy shared disk) with --workers 4 and with --workers 1, for longer than 200 s of queue pressure; or add a test that drives Pool::submit with a short limit and a job that does store puts for longer than the limit"
     expected: "No '[pool] ... no progress: abort' line, no abort, no EIO on write or fsync, no 'did not end in time' line"
@@ -52,7 +52,7 @@ follow_up_checks:
 **Phase Goal:** The engine has no known data-loss race. A read-only mount is safe from a collector on another machine. The worker pool does not abort a daemon that still makes progress.
 **Verified:** 2026-12-10T11:32:41Z
 **Status:** passed (SC3 by owner override)
-**Re-verification:** Yes, two record updates. On 2026-12-15T02:09:27Z the owner override for the `flush_wal` wording of SC3 went into the frontmatter. On 2026-12-15T04:10:00Z the owner accepted CORR-03 as a whole (no flush time limit; rule "cure causes, no timeouts"; the slow-disk check stays in #170). The code was not read again.
+**Re-verification:** Yes, two record updates. On 2026-12-15T02:09:27Z the owner override for the `flush_wal` wording of SC3 went into the frontmatter. On 2026-12-15T04:19:55Z the owner accepted CORR-03 as a whole (no flush time limit; rule "cure causes, no timeouts"; the slow-disk check stays in #170). The code was not read again.
 
 **Code under check:** `origin/develop` at `1689e971` (merge of PR #420), in a detached worktree. The main checkout (`planning/phase-44-exec`) is behind `origin/develop` for every code file of this phase (for example `crates/slicefs/src/retry.rs` is not there). For that reason the fingerprint covers only the phase docs, not the code files. Read the evidence below against `1689e971`.
 

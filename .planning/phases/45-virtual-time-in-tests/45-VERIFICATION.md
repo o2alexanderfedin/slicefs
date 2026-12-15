@@ -113,7 +113,7 @@ owner_decisions:
 re_verification:
   previous_status: gaps_found
   previous_score: 2/4
-  updated: "2026-12-15T04:10:00Z"
+  updated: "2026-12-15T04:19:55Z"
   change: "Record update only. The owner did not accept an override for VT-02 or VT-03 on 2026-12-15. Issue #632 was filed for tls.rs (VT-02). #451 and #466 have a comment with the owner decision. The status stays gaps_found. No code was read again and no code changed."
 gaps:
   - truth: "SC4 (VT-03): a test stays on real time only when real processes, signals or a FUSE mount are its point, and then it waits for an event, not for a fixed time"
@@ -155,7 +155,7 @@ gaps:
 **Phase Goal:** Tests that depend on time run on a virtual clock. They are fast, and they do not depend on the speed of the machine.
 **Verified:** 2026-12-15T02:20:59Z
 **Status:** gaps_found
-**Re-verification:** Record update on 2026-12-15T04:10:00Z. The owner did not accept an override for VT-02 or VT-03 on 2026-12-15. Both stay gaps and are next-milestone work: VT-02 in #632, VT-03 in #451 and #466. The code was not read again.
+**Re-verification:** Record update on 2026-12-15T04:19:55Z. The owner did not accept an override for VT-02 or VT-03 on 2026-12-15. Both stay gaps and are next-milestone work: VT-02 in #632, VT-03 in #451 and #466. The code was not read again.
 
 **Code under check:** `origin/develop` at `9338c6b6` (merge of PR #619), read in the worktree. The worktree differs from `9338c6b6` only in `.planning/`. CI run 49436092398 (`ci.yml`, head `b0d317f0`) is green. `git diff --stat b0d317f0 9338c6b6 -- crates scripts .github docs` is empty, so that run tests the same code.
 
