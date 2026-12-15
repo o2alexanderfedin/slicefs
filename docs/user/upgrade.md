@@ -51,7 +51,9 @@ store:
    `slicefs seed new-store /somewhere/copy --name copy`, then mount it. Use
    a new path for `new-store`. The seed makes the tag `copy` with no parent,
    and a mount of a tag (`--root copy`) is read-only. For a writable mount,
-   make a branch from the tag: `slicefs root clone new-store copy --name main`.
+   make a branch from the tag, and then mount the branch:
+   `slicefs root clone new-store copy --name main`, then
+   `slicefs mount --store new-store --root main MOUNTPOINT`.
 
 The old store does not change. The commits, refs and pins of the old store
 are not copied: the new store starts with one commit of the files.

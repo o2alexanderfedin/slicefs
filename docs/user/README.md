@@ -69,7 +69,14 @@ slicefs store create ./store
 slicefs seed ./store ./src --name src-1
 ```
 
-The seed makes the tag `src-1` and prints its ID and name. To write to the tree in a mount, make a branch from the tag: `slicefs root clone ./store src-1 --name main` (see [roots.md](roots.md)).
+The seed makes the tag `src-1` and prints its ID and name. A mount of a tag is read-only. To write to the tree in a mount, make a branch from the tag, and then mount the branch:
+
+```sh
+slicefs root clone ./store src-1 --name main
+slicefs mount --store ./store --root main ./mnt
+```
+
+See [roots.md](roots.md).
 
 Without `--name`, in a store that has no branch and no tag, `seed` makes the first commit on the branch of this host (`--branch` gives a different branch). If the command is successful, it prints nothing. If there is no store at `STORE`, `seed` also makes the store. These two forms are deprecated: see [Deprecated forms of seed and import](#deprecated-forms-of-seed-and-import).
 

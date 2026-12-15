@@ -124,9 +124,9 @@ cp file.bin ./mnt/
 slicefs unmount ./mnt --store ./store
 ```
 
-Older forms of `seed` are deprecated. A later release removes them, and this
-release writes a `warning:` line on stderr for each of them. The output on
-stdout and the exit code do not change:
+Some older forms of `seed` and `import` are deprecated. A later release removes
+them. This release writes a `warning:` line on stderr for each of them. The
+output on stdout and the exit code do not change:
 
 - `seed` or `import` makes a store when there is none. Run `slicefs store create` first.
 - `seed` or `import` runs without `--name`. Give `--name NAME`.
@@ -144,8 +144,8 @@ prints its worker count, for example `Workers: 4 (default)`.
 | `slicefs mount --store STORE MOUNTPOINT` | Mount a store. `--root REF` mounts a branch writable, or a tag or a pin read-only. `--read-only` follows a branch that another machine writes. `--commit HASH --temp` mounts a commit through a temporary branch. |
 | `slicefs unmount MOUNTPOINT [--store STORE]` | Unmount. With `--store`, wait until no mount uses the store. |
 | `slicefs store create STORE` | Make a new store (`--hash`, `--chunk-profile`, `--boundary-salt`). Prints `created` or `exists` and the settings. A store with different settings is refused. |
-| `slicefs seed STORE SOURCE_DIR --name NAME` | Copy a directory tree into a store, as the tag `NAME`. Without `--name`, or with no store, it works as before but writes a deprecation warning. |
-| `slicefs import STORE INPUT --name NAME` | Store a tar archive as the tag `NAME`. Without `--name`, or with no store, it works as before but writes a deprecation warning. |
+| `slicefs seed STORE SOURCE_DIR --name NAME` | Copy a directory tree into a store, as the tag `NAME`. Without `--name`, or with no store, the command works as before, and it writes a deprecation warning. |
+| `slicefs import STORE INPUT --name NAME` | Put a tar archive into a store, as the tag `NAME`. Without `--name`, or with no store, the command works as before, and it writes a deprecation warning. |
 | `slicefs stats STORE` | Show sizes, deduplication ratios, the store format and the chunk profile. |
 | `slicefs scrub STORE` | Read and check every object. List the files that a bad object damages. Exit status 0 when the store is clean, 1 on damage. |
 | `slicefs gc STORE` | Delete ended pins and temporary branches, then free the packs that no ref and no lease reaches. |
