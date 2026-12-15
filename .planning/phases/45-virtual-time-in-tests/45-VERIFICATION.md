@@ -107,6 +107,14 @@ covered_files:
 covered_digest: "v4:sha256:be8a2e70f03a36c0669bc6c2f94b40c916dfc6d7c7d05bcc9fa2e009538d3db2"
 behavior_unverified: 0
 overrides_applied: 0
+owner_decisions:
+  - date: "2026-12-15"
+    decision: "No override for VT-02 or VT-03. Both gaps must be fixed to virtual time. They are work for the next milestone: VT-02 in #632, VT-03 in #451 and #466."
+re_verification:
+  previous_status: gaps_found
+  previous_score: 2/4
+  updated: "2026-12-15T04:10:00Z"
+  change: "Record update only. The owner did not accept an override for VT-02 or VT-03 on 2026-12-15. Issue #632 was filed for tls.rs (VT-02). #451 and #466 have a comment with the owner decision. The status stays gaps_found. No code was read again and no code changed."
 gaps:
   - truth: "SC4 (VT-03): a test stays on real time only when real processes, signals or a FUSE mount are its point, and then it waits for an event, not for a fixed time"
     status: partial
@@ -119,7 +127,7 @@ gaps:
     missing:
       - "#451: a test hook that shows that stop_ctl has set its signal; the test waits for that hook, not 300 ms"
       - "#466: an event that shows that destroy waits for a job in flight; the job waits on a channel, not 100 ms"
-      - "Or: an owner override that accepts these two waits until #451 and #466 are fixed (see the override suggestion in the report)"
+      - "No override: on 2026-12-15 the owner did not accept an override for these waits. #451 and #466 are next-milestone work."
   - truth: "SC4 (VT-03): the exception list of the requirement (real processes, signals, FUSE mount) is the only reason for real time in a test"
     status: partial
     reason: "Plan rule 3 of 45-02 to 45-11 and the TEST_EXCEPTIONS table of scripts/time-inventory.sh add a 'real-latency' class and allow fixed waits under 'other-process'. The requirement text has no real-latency reason. CONTEXT.md, STATE.md, PROJECT.md, RETROSPECTIVE.md, MILESTONES.md and the #390 comments have no owner acceptance of it. The tests are reasonable, but the text is not met as written."
@@ -139,7 +147,7 @@ gaps:
       - path: "crates/storage-s3/tests/tls.rs"
         issue: "lines 83 and 92: S3Store::connect with no paused timer; the second store gets a Transient error after the retries"
     missing:
-      - "Build both stores of a_server_with_tls with S3Store::connect_with_timer(c, common::paused()), as the other storage-s3 tests do"
+      - "Build both stores of a_server_with_tls with S3Store::connect_with_timer(c, common::paused()), as the other storage-s3 tests do. Tracked by #632 (next milestone); the owner did not accept an override on 2026-12-15."
 ---
 
 # Phase 45: Virtual time in tests Verification Report
@@ -147,7 +155,7 @@ gaps:
 **Phase Goal:** Tests that depend on time run on a virtual clock. They are fast, and they do not depend on the speed of the machine.
 **Verified:** 2026-12-15T02:20:59Z
 **Status:** gaps_found
-**Re-verification:** No. This is the first verification.
+**Re-verification:** Record update on 2026-12-15T04:10:00Z. The owner did not accept an override for VT-02 or VT-03 on 2026-12-15. Both stay gaps and are next-milestone work: VT-02 in #632, VT-03 in #451 and #466. The code was not read again.
 
 **Code under check:** `origin/develop` at `9338c6b6` (merge of PR #619), read in the worktree. The worktree differs from `9338c6b6` only in `.planning/`. CI run 49436092398 (`ci.yml`, head `b0d317f0`) is green. `git diff --stat b0d317f0 9338c6b6 -- crates scripts .github docs` is empty, so that run tests the same code.
 
@@ -277,13 +285,13 @@ Three small gaps, from two causes.
 1. Two in-process tests have a fixed wait with no event: #451 and #466. Both are open bugs. Fix each with a test hook (the issues say how), or accept them with an owner override.
 2. The `real-latency` exception (the stress harness and the lock-stats rows) and the fixed lock-order waits of `unmount.rs` are not in the requirement text. These tests measure real time, so a virtual clock cannot replace it. This needs an owner decision.
 
-**Cause 2: one storage-s3 test was not moved to paused time.** `tls.rs` predates Phase 45, and plan 45-02 converted only the stub tests. The fix is one line per store: `S3Store::connect_with_timer(c, common::paused())`. There is no issue for it yet.
+**Cause 2: one storage-s3 test was not moved to paused time.** `tls.rs` predates Phase 45, and plan 45-02 converted only the stub tests. The fix is one line per store: `S3Store::connect_with_timer(c, common::paused())`. Issue #632 tracks it (filed 2026-12-15).
 
 Tech debt that does not break an SC text: #460 and #463. Both are open, with label `bug`. Phase 46 (complete) does not cover them.
 
 The #390 closing comment (2026-12-14) says "The open follow-ups #451, #460, #463 and #466 stay open." That is a record of the follow-ups. It is not an override of the VT-03 text.
 
-**Override suggestion.** If the owner accepts the current VT-03 state, add this to the frontmatter and verify again:
+**Owner decision (2026-12-15): no override.** The owner did not accept the override below. VT-02 and VT-03 must be fixed to virtual time in the next milestone (#632, #451, #466). The text below is kept only as a record of what was offered:
 
 ```yaml
 overrides:

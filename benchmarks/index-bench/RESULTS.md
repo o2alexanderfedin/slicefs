@@ -54,7 +54,10 @@ Both values are in `crates/storage-engine/src/index.rs`. They are owner values
 compares the warm ns with `INDEX_LOOKUP_MARGIN` (a check by hand, D-25). It
 reports the cold ns, but it does not compare them with a margin.
 
-## Run 1: the sizes of the memory test
+## Run 1: the sizes of the memory test (before PR #499)
+
+The lookup numbers of this run come from the code before PR #499. Run 4
+has the numbers after PR #499.
 
 ```bash
 cargo run --release -p index-bench -- --sizes 20000,200000 --in-ram 1024 --cache 32768 --json old-test.json
@@ -109,7 +112,10 @@ Cold ratios, new over old, run 3 (reported, not compared with a margin):
 same as its warm lookups. A new cold lookup reads the filter part of each run,
 and for a hit also the fence pages and the block.
 
-## Run 2: the sizes of the issue
+## Run 2: the sizes of the issue (before PR #499)
+
+The lookup numbers of this run come from the code before PR #499. Run 4
+has the numbers after PR #499.
 
 ```bash
 cargo run --release -p index-bench -- --sizes 1000000,4000000 --in-ram 32768 --cache 16777216 --json old-issue.json
@@ -160,6 +166,8 @@ warm miss comes from the code. It was not measured. A miss looks in each run
 locks the mutex of the cache, finds the page in a map, updates the LRU order
 (least recently used first) in a second map, and clones an `Arc`. The old
 lookup read a filter in RAM, with no lock. Issue #496 records this slower warm miss.
+PR #499 (merged on 2026-12-11) fixed it. Run 4 shows the warm ratios
+after the fix.
 
 About cause 3: at these sizes, the store is smaller than the cache budget
 (16 MiB). The cache keeps all filter parts and fence pages that the lookups
@@ -187,6 +195,60 @@ larger than the cache budget (1 MiB). Load average: 8.49 before, 8.13 after.
 `ratio heap=1.002 model=1.000`. When the store is larger than the budget, the
 RAM of the index does not grow with the ids. The lookups then read more pages
 from scratch.
+
+## Run 4: the lookups after PR #499 (2026-12-15)
+
+This run measures again the lookups of Run 1 and Run 2, with the code after
+PR #499. The commands are the same as in Run 1 and Run 2. One pair (old,
+then new) ran for each size set.
+
+- Old code: commit `14847162`, with the bench fix of commit `875df4a8` as a
+  local change (not in git), the same as before. The old code has no
+  `--cache` argument for `Index::new`, so that one line of the fix keeps the
+  old call.
+- New code: `develop` at `9f6d0dfd`, after PR #499.
+- Machine: the same machine as above. Load average: 13.20 before the old
+  run of the issue sizes, 10.72 after the new run; 10.36 before the old run
+  of the memory test sizes, 8.00 after the new run. The load was higher than
+  in Run 1 and Run 2.
+
+The sizes of the issue (`--sizes 1000000,4000000 --in-ram 32768 --cache 16777216`):
+
+| Ids | Code | Heap peak | Model peak | `hit_warm` | `miss_warm` | `hit_cold` | `miss_cold` |
+|----:|------|----------:|-----------:|-----------:|------------:|-----------:|------------:|
+| 1,000,000 | old | 4,859,799 | 5,152,704 | 5,515.2 (1.001) | 629.9 (0.034) | 5,459.2 (1.001) | 606.0 (0.034) |
+| 1,000,000 | new | 3,307,270 | 3,433,456 | 5,703.9 (0.999) | 726.2 (0.030) | 28,037.7 (6.209) | 18,480.6 (4.090) |
+| 4,000,000 | old | 10,159,075 | 10,475,648 | 5,920.6 (1.026) | 773.8 (0.041) | 6,164.8 (1.026) | 806.1 (0.041) |
+| 4,000,000 | new | 7,555,170 | 7,386,144 | 6,362.1 (1.023) | 1,059.1 (0.038) | 37,151.7 (8.071) | 25,335.2 (5.132) |
+
+`--compare`, new over old:
+
+| Ids | Kind | ns ratio | Reads ratio |
+|----:|------|---------:|------------:|
+| 1,000,000 | `hit_warm` | 1.034 | 0.998 |
+| 1,000,000 | `miss_warm` | 1.153 | 0.897 |
+| 1,000,000 | `hit_cold` | 5.136 | 6.203 |
+| 1,000,000 | `miss_cold` | 30.495 | 122.060 |
+| 4,000,000 | `hit_warm` | 1.075 | 0.998 |
+| 4,000,000 | `miss_warm` | 1.369 | 0.939 |
+| 4,000,000 | `hit_cold` | 6.026 | 7.870 |
+| 4,000,000 | `miss_cold` | 31.429 | 125.118 |
+
+Each warm ratio is below `INDEX_LOOKUP_MARGIN` (2.0). Before PR #499, the
+`miss_warm` ratios were 2.463 and 2.802 (Run 2). Exit code of `--compare`:
+2, for one cause only: the model ratio of the new code, 2.151, is more than
+`INDEX_RAM_MARGIN` (1.25). This is cause 3 of Run 2: at these sizes the
+store is smaller than the cache budget, so the cache grows with the ids until
+it gets to the budget.
+
+The sizes of the memory test (`--sizes 20000,200000 --in-ram 1024 --cache 32768`),
+warm ns ratios, new over old: `hit_warm` 1.045 and `miss_warm` 1.207 at
+20,000 ids; `hit_warm` 3.111 and `miss_warm` 22.942 at 200,000 ids. Exit
+code of `--compare`: 2, for the two kinds at 200,000 ids. As in Run 1, the
+store at 200,000 ids is larger than the cache budget (32 KiB), so these
+lookups are not warm (3.435 and 1.834 scratch reads for each lookup), and the
+margin does not apply to them (D-25). The heap ratio of the new code is
+1.003, and the model ratio is 1.002.
 
 ## The put path with threads
 
