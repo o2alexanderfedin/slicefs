@@ -162,9 +162,10 @@ fn a_commit_after_a_mount_load_carries_the_node_and_moves_the_branch() {
     assert_eq!(c.node, node(&store));
 }
 
-/// A second seed into a store with data makes a new root (OBJ-04): one tag,
-/// no new branch, and the header bytes stay. A seed with another salt or
-/// profile is still refused (M18, M16) and changes nothing.
+/// A second seed of another tree into a store with data makes a new root
+/// (OBJ-04): one tag, no new branch, and the header bytes stay. (A seed of
+/// the same tree with no name makes nothing, #621.) A seed with another salt
+/// or profile is still refused (M18, M16) and changes nothing.
 #[test]
 fn a_second_seed_makes_a_tag_and_keeps_the_header() {
     let app = common::app(None);
@@ -174,6 +175,7 @@ fn a_second_seed_makes_a_tag_and_keeps_the_header() {
     seed::run_seed(&app, &store, &src, None).unwrap();
     let header_before = common::header_text(&store);
 
+    std::fs::write(src.join("more.txt"), b"another tree").unwrap();
     seed::run_seed(&app, &store, &src, None).expect("a seed into a store with data makes a new root");
     assert_eq!(common::header_text(&store), header_before, "the header bytes do not change");
     let all = slicefs_cli::open::ref_map(&app, &store).unwrap().list_all().unwrap();

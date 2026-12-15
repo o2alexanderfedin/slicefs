@@ -406,6 +406,37 @@ impl Tag {
         i.end()?;
         Ok(Tag::Live(c))
     }
+
+    /// The kind of the commit of the tag record `v` when `v` has the layout
+    /// of store format 10 (SliceFS 0.1.0). In that layout the commit lists its
+    /// packs in groups of one writer (the writer, then the number and the
+    /// length of each pack), and it has no `snap` and no `list` field.
+    /// [`Tag::from_bytes`] refuses such a record as damaged. `None` for all
+    /// other bytes. Only the header check uses it, to name the old format.
+    pub(crate) fn format_10_kind(v: &[u8]) -> Option<u8> {
+        let read = || -> Result<u8> {
+            let mut i = In::new(v, TAG, "a tag")?;
+            i.u128()?;
+            i.u64()?;
+            i.take(ID)?;
+            let kind = i.u8()?;
+            i.bytes()?;
+            i.u128()?;
+            i.u64()?;
+            // Each step takes at least one byte, so the loops end with the
+            // bytes.
+            for _ in 0..i.short()? {
+                i.u128()?;
+                for _ in 0..i.short()? {
+                    i.short()?;
+                    i.short()?;
+                }
+            }
+            i.end()?;
+            Ok(kind)
+        };
+        read().ok()
+    }
 }
 
 impl Lease {
@@ -624,6 +655,62 @@ mod tests {
             v[end..].copy_from_slice(&h);
             assert!(Tag::from_bytes(&v).is_err());
         }
+    }
+
+    /// The tag record `sys/format` that SliceFS 0.1.0 (store format 10, rev
+    /// 46ceffe) wrote: the value with no version. Its commit has the kind 10
+    /// and one group of packs (one writer, one pack).
+    const TAG_0_1_0: &str = "736c6673746167316649d90485594fc96905a6f02f5c844401000000000000001eb5a9c26a982e4ce7df18e6d040dbdc2e927c9f5862aa8022b5ff4c4e6306dcfd0a0000000000000000000000000000000000000000000000000000000000000000012b5bc741d61ac147cab648fc8c2102830100dc011518a79ae63537e14fc8a7891b2fef81";
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// A record in the layout of format 10: the commit of `c` with the packs
+    /// `groups` (each a writer and its packs: number and length).
+    fn format_10_record(c: &Commit, groups: &[(u128, &[(u64, u64)])]) -> Vec<u8> {
+        let mut o = Out::new(TAG);
+        o.u128(c.mark);
+        o.u64(c.number);
+        o.0.extend_from_slice(&c.root.0);
+        o.0.push(c.kind);
+        o.bytes(&c.note);
+        o.u128(0);
+        o.u64(0);
+        o.short(groups.len() as u64);
+        for (writer, packs) in groups {
+            o.u128(*writer);
+            o.short(packs.len() as u64);
+            let mut last = 0;
+            for (num, len) in *packs {
+                o.short(num - last);
+                o.short(*len);
+                last = *num;
+            }
+        }
+        o.done()
+    }
+
+    /// #621: a tag record of format 10 does not read in this build, and
+    /// `format_10_kind` gives the kind of its commit. A record of format 11,
+    /// a changed byte and a cut give `None`.
+    #[test]
+    fn a_tag_record_of_format_10_is_known_by_its_layout() {
+        let real = unhex(TAG_0_1_0);
+        assert_eq!(Tag::from_bytes(&real).unwrap_err().to_string(), "damaged data: a tag");
+        assert_eq!(Tag::format_10_kind(&real), Some(10));
+        tight(&real, &|v| Tag::format_10_kind(v).is_some());
+
+        let c = commit();
+        for groups in [&[][..], &[(1, &[(0, 220)][..])], &[(7, &[(2, 9), (900, 1 << 25)][..]), (9, &[(0, 1)][..])]] {
+            let v = format_10_record(&c, groups);
+            assert!(Tag::from_bytes(&v).is_err(), "{groups:?}");
+            assert_eq!(Tag::format_10_kind(&v), Some(c.kind), "{groups:?}");
+        }
+        for c in [commit(), with_snap(1), Commit { list: with_snap(9).snap, ..commit() }] {
+            assert_eq!(Tag::format_10_kind(&Tag::Live(c).to_bytes()), None, "a record of format 11");
+        }
+        assert_eq!(Tag::format_10_kind(&Tag::Dead(5).to_bytes()), None, "a tombstone");
     }
 
     /// Each byte that changes, and each cut, is seen.

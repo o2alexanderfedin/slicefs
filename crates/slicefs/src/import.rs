@@ -131,7 +131,7 @@ pub fn run_import(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path,
     };
     let prepared = crate::seed::prepare_store(app, store, &seed_opts)?;
     let node_id = prepared.node_id;
-    crate::seed::new_root(app, store, &seed_opts, &prepared.snaps, |io, cs, note| build_tree(io, cs, note, node_id, input, opts.tar_view))
+    crate::seed::new_root(app, store, &seed_opts, &prepared.snaps, false, |io, cs, note| build_tree(io, cs, note, node_id, input, opts.tar_view))
 }
 
 /// The tree of the archive `input` into the node store `io` (front `cs`) and

@@ -30,9 +30,13 @@ layout (format 11)" below.
   word `ENGINE_RELEASE`, now `v2.5`). A header with no `engine` flag, or
   with another class for it, is refused (M9).
 - A store of an older format is refused at every open, and nothing in it
-  changes. A header object with a format number below 11 gets M2. Thus a
-  format 10 store gets M2 too: its header object has the first line
-  `slicefs-store 10 ...`. A
+  changes. A header object with a format number below 11 gets M2. A format
+  10 store also gets M2 with the number 10, but the open cannot read its
+  header object. In the tag record `sys/format` of a format 10 store, the
+  commit lists its packs by writer and by number. This build cannot read
+  such a record (`damaged data: a tag`). If the record has this layout and
+  its kind is `K_FORMAT`, the open gives M2 with the number 10
+  (`Store::format_10_tag_kind`, #621). A
   directory with a `FORMAT` file (the header file of an older SliceFS) gets
   M21, with the number in the first line of that file. No migration tool
   exists.
