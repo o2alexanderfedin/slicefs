@@ -17,7 +17,9 @@
 //!   journal) puts the data and the nodes and publishes one tag with a
 //!   snapshot object. The tag has no parent. Its name is `--name`, else the
 //!   text of its ID. A name that a tag of the same tree has already is a
-//!   success (D-6 of Phase 49).
+//!   success (D-6 of Phase 49). With no `--name`, a live tag or branch of the
+//!   same tree is a success too, and nothing is made (#621, see
+//!   `RefMap::same_tree_root`): so a repeat of a seed makes no new root.
 //!
 //! With `--tar-view`, the seed also stores the canonical tar of the stored
 //! tree as a view (`crate::tar::view`, D-1 of Phase 49) before the commit,
@@ -387,9 +389,11 @@ fn finish<T>(cs: &Content, renew: Option<RenewThread>, target: &str, made: SeedR
     Ok(out)
 }
 
-/// A new root of a seed: see [`new_root`].
+/// A new root of a seed: see [`new_root`]. A seed with no `--name` takes a
+/// live root of the same tree (#621).
 fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps: &[storage::SnapName]) -> SeedResult<SeedStats> {
-    new_root(seed.app, seed.store, seed.opts, snaps, |io, cs, note| fill(seed, io, cs, note))
+    let any_root = seed.opts.name.is_none();
+    new_root(seed.app, seed.store, seed.opts, snaps, any_root, |io, cs, note| fill(seed, io, cs, note))
 }
 
 /// A new root (R-1), for a seed and an import: a lean writer puts the tree
@@ -399,13 +403,17 @@ fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps
 /// `opts.name`, else the text of its ID. A taken name is a success only when
 /// it is a live tag of the same tree (D-6); else it is `NameTaken`, and no
 /// tag is made. With `opts.tar_view`, that tag must also have the same view
-/// (a tag never changes, so it cannot get the view). It prints the ID of the
-/// tag (and its name) on stdout.
+/// (a tag never changes, so it cannot get the view). With `any_root` (a seed
+/// with no name), a live tag or branch of the same tree, and of the same view
+/// with `opts.tar_view`, is a success, and no tag is made (#621,
+/// `RefMap::same_tree_root`). It prints the ID of the tag (and its name) on
+/// stdout, or the ID and the name of the root that was there.
 pub(crate) fn new_root<T>(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store: &Path,
     opts: &SeedOptions,
     snaps: &[storage::SnapName],
+    any_root: bool,
     build: impl FnOnce(&Arc<Mutex<metadata::store_io::StoreIo>>, &Content, &[u8]) -> SeedResult<(ObjectKey, T)>,
 ) -> SeedResult<T> {
     let now = crate::roots::Now::read();
@@ -421,7 +429,16 @@ pub(crate) fn new_root<T>(
     let renew = start_renew(&cs, &target, &opts.hooks);
     let made = build(&io, &cs, &note).and_then(|(commit, out)| {
         let made = metadata::commit::Commit::decode(&cs.read(&ObjectId(commit.0))?)?;
-        Ok((publish_root(&refs, &cs, &engine_name, commit, &made.tree, &note)?, made.view, out))
+        let view = made.view.as_ref().map(|v| &v.root);
+        let existing = match any_root {
+            true => refs.same_tree_root(&made.tree, view)?,
+            false => None,
+        };
+        let existing = match existing {
+            Some(info) => Some(info),
+            None => publish_root(&refs, &cs, &engine_name, commit, &made.tree, &note)?,
+        };
+        Ok((existing, made.view, out))
     });
     // The counts of the base lookup (D-9), read before the writer closes.
     let counts = cs.base_counts();
@@ -432,8 +449,9 @@ pub(crate) fn new_root<T>(
     match existing {
         // A tag never changes: a tag of the same tree with no view, or with
         // another view (an import of other tar bytes of the same tree),
-        // cannot get the view that `--tar-view` asks for.
-        Some(info) if opts.tar_view => {
+        // cannot get the view that `--tar-view` asks for. A root that
+        // `any_root` found has the same view already.
+        Some(info) if opts.tar_view && !any_root => {
             let theirs = tag_view(app, store, &info)?;
             let why = match theirs {
                 None => Some("has no tar view"),

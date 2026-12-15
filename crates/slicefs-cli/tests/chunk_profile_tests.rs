@@ -200,9 +200,11 @@ fn seed_refuses_another_profile_and_changes_nothing() {
     let err = seed::run_seed_with(&app, &store, &dir.path().join("src"), None, Some(ChunkProfile::DEFAULT)).unwrap_err().to_string();
     assert_names_both(&err);
     assert_eq!(tree(&store), before, "the store tree does not change");
-    // The same profile: a seed into a store with data makes a new tag
-    // (OBJ-04), and the header bytes stay.
+    // The same profile: a seed of another tree into a store with data makes a
+    // new tag (OBJ-04), and the header bytes stay. (A seed of the same tree
+    // with no name makes nothing, #621.)
     let header = format(&store);
+    std::fs::write(dir.path().join("src").join("more.txt"), b"another tree").unwrap();
     seed::run_seed_with(&app, &store, &dir.path().join("src"), None, Some(large())).expect("the same profile seeds a new root");
     assert_eq!(format(&store), header, "the header does not change");
     let tags = slicefs_cli::open::ref_map(&app, &store).unwrap().list(&[metadata::names::RefKind::Tag]).unwrap();

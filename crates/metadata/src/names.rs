@@ -1085,6 +1085,47 @@ impl RefMap {
         }
     }
 
+    /// #621: the live root that has the tree `tree`, which an unnamed seed
+    /// gives instead of a new tag. Such a root is what a seed makes: a tag,
+    /// or a branch whose last commit has a snapshot object (a seed made it),
+    /// and its note reads. A deleted ref is not listed. A pin or a temporary
+    /// branch does not count: it is no published snapshot, and the expiry
+    /// pass deletes it at its end time. A branch that a writer holds now (a
+    /// mount) does not count: the writer can change its tree at any time.
+    /// With `view`, the commit must also link a view whose root is `view`.
+    ///
+    /// The order is fixed: the tags first (a tag never changes), then the
+    /// branches, each kind from the lowest ID (the oldest). It reads the
+    /// commit object of each root in that order until one matches, with no
+    /// walk of a tree. A root whose commit does not read (deleted or moved
+    /// during the look) is passed over: then a new tag is made.
+    pub fn same_tree_root(&self, tree: &ObjectKey, view: Option<&ObjectKey>) -> Result<Option<RefInfo>, RefError> {
+        for kind in [RefKind::Tag, RefKind::Branch] {
+            let branch = kind == RefKind::Branch;
+            for info in self.list(&[kind])? {
+                if info.damaged.is_some() || (branch && (info.head.snap.is_none() || self.is_leased(&info))) {
+                    continue;
+                }
+                let reader = match branch {
+                    true => Reader::open_branch(&self.store, &info.engine_name, false),
+                    false => Reader::open_tag(&self.store, &info.engine_name, false),
+                };
+                let Ok(reader) = reader else {
+                    continue;
+                };
+                let theirs = commit_of(&reader, &ObjectKey(reader.commit().root.0));
+                let _ = reader.close();
+                let Ok(theirs) = theirs else {
+                    continue;
+                };
+                if theirs.tree == *tree && view.is_none_or(|v| theirs.view.as_ref().is_some_and(|w| w.root == *v)) {
+                    return Ok(Some(info));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// What the live tag `engine_name` is to a new tag of the tree `tree`.
     fn taken_tag(&self, engine_name: &str, tree: &ObjectKey) -> Result<Taken, RefError> {
         let Some(info) = self.info(false, engine_name)? else {
@@ -1415,9 +1456,13 @@ enum Taken {
 
 /// The tree of the commit object `commit`, read through `reader`.
 fn tree_of(reader: &Reader, commit: &ObjectKey) -> Result<ObjectKey, RefError> {
+    Ok(commit_of(reader, commit)?.tree)
+}
+
+/// The commit object `commit`, read through `reader`.
+fn commit_of(reader: &Reader, commit: &ObjectKey) -> Result<crate::commit::Commit, RefError> {
     let bytes = reader.get(&ObjectId(commit.0)).map_err(|e| RefError::Failed(format!("the commit {} cannot be read: {e}", commit.to_hex())))?;
-    let c = crate::commit::Commit::decode(&bytes).map_err(|e| RefError::Failed(format!("the object {} is not a commit: {e}", commit.to_hex())))?;
-    Ok(c.tree)
+    crate::commit::Commit::decode(&bytes).map_err(|e| RefError::Failed(format!("the object {} is not a commit: {e}", commit.to_hex())))
 }
 
 /// The properties of a ref whose note does not read: the ID that its name

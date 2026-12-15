@@ -50,6 +50,9 @@ pub const FORMAT_TAG: &str = "sys/format";
 pub const REHASH_DONE_TAG: &str = "sys/rehash-done";
 /// The store format number that this build reads and writes.
 pub const FORMAT_NUMBER: u32 = 11;
+/// The store format of a tag record in the layout of SliceFS 0.1.0: every
+/// build that wrote that layout under [`FORMAT_TAG`] wrote format 10.
+const FORMAT_10: u32 = 10;
 /// The first line that this build writes.
 pub const FORMAT: &str = "slicefs-store 11 (engine store: hash-keyed packs, snapshot objects, commits and refs)\n";
 /// The largest header that [`read`] accepts, in bytes.
@@ -598,6 +601,15 @@ pub fn read_text(label: &Path, engine: &Store) -> std::io::Result<Option<String>
     let commit = match engine.tag(FORMAT_TAG) {
         Ok(commit) => commit,
         Err(storage_engine::Error::NotFound) => return Ok(None),
+        // The tag record of a format 10 store (SliceFS 0.1.0) has another
+        // layout, so this build cannot read the header object and its number
+        // (#621). Such a record gives the refusal of an older format.
+        Err(e @ storage_engine::Error::Corrupt(_)) => {
+            return Err(match engine.format_10_tag_kind(FORMAT_TAG) {
+                Ok(Some(K_FORMAT)) => refuse(msg_older(label, FORMAT_10)),
+                _ => engine_io(e),
+            });
+        }
         Err(e) => return Err(engine_io(e)),
     };
     if commit.kind != K_FORMAT {
@@ -1697,6 +1709,63 @@ mod tests {
             if want.contains("is not supported") {
                 assert!(err.contains("this SliceFS reads format 11") && err.contains("no migration tool exists"), "{first}: {err}");
             }
+        }
+    }
+
+    /// The file `name/sys%2fformat` of a store that SliceFS 0.1.0 (rev
+    /// 46ceffe, store format 10) made: the version of the value (24 bytes),
+    /// then the tag record. Its commit lists its packs by writer and number.
+    const TAG_FILE_0_1_0: &str = "fac43febbfdba6b30ec533e298d690b3b59576bbdad09bab736c6673746167316649d90485594fc96905a6f02f5c844401000000000000001eb5a9c26a982e4ce7df18e6d040dbdc2e927c9f5862aa8022b5ff4c4e6306dcfd0a0000000000000000000000000000000000000000000000000000000000000000012b5bc741d61ac147cab648fc8c2102830100dc011518a79ae63537e14fc8a7891b2fef81";
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// A store directory whose tag `sys/format` has the record `file` (the
+    /// bytes of the file in `name/`).
+    fn store_with_tag_file(file: &[u8]) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("name")).unwrap();
+        std::fs::write(d.path().join("name").join("sys%2fformat"), file).unwrap();
+        d
+    }
+
+    /// #621: the tag record of a format 10 store (SliceFS 0.1.0) does not
+    /// read in this build, so its header object, with its number, cannot be
+    /// read. Every open gives the message of an older format (M2, number 10),
+    /// not `damaged data: a tag`, and changes no file of the store.
+    #[test]
+    fn a_store_of_slicefs_0_1_0_is_refused_as_format_10() {
+        let app = test_app();
+        let d = store_with_tag_file(&unhex(TAG_FILE_0_1_0));
+        let file = d.path().join("name").join("sys%2fformat");
+        for want in ALL {
+            let err = check(&app, d.path(), want).expect_err("refused").to_string();
+            assert_eq!(err, msg_older(d.path(), 10), "{want:?}");
+        }
+        assert_eq!(read(&app, d.path()).unwrap_err().to_string(), msg_older(d.path(), 10));
+        assert_eq!(std::fs::read(&file).unwrap(), unhex(TAG_FILE_0_1_0), "the record does not change");
+    }
+
+    /// A damaged tag record is still damaged data: a record with a bad hash,
+    /// and a record whose hash is right but that has neither layout.
+    #[test]
+    fn a_damaged_header_tag_is_not_an_older_format() {
+        let app = test_app();
+        let good = unhex(TAG_FILE_0_1_0);
+        // One changed byte of the commit: the hash at the end does not match.
+        let mut bad_hash = good.clone();
+        bad_hash[60] ^= 1;
+        // The record cut after its kind byte, with a right hash.
+        let (version, record) = good.split_at(24);
+        let mut cut = record[..66].to_vec();
+        // The hash of a record: the first 16 bytes of the BLAKE3 hash of its body.
+        let hash = blake3::hash(&cut);
+        cut.extend_from_slice(&hash.as_bytes()[..16]);
+        for (what, bytes) in [("bad hash", bad_hash), ("cut", [version, &cut].concat())] {
+            let d = store_with_tag_file(&bytes);
+            let err = read(&app, d.path()).expect_err(what).to_string();
+            assert_eq!(err, "damaged data: a tag", "{what}");
         }
     }
 

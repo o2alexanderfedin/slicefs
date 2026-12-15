@@ -18,7 +18,7 @@ Every command in this page takes a store as its first argument. A store is a fol
 - A name that a ref has is taken. A deleted name is also taken, until a collector run frees it (see [Space and cleanup](#space-and-cleanup)). The message is `the name feature is taken: a ref has this name, or it was deleted and the collector has not freed the name yet`.
 - A branch and a tag can have the same name. Then a command that takes a ref stops, and it lists the matches.
 - A command that makes a named tag (`root commit --snapshot --name N`, `root clone --kind tag --name N`, `slicefs seed --name N`, `slicefs import --name N`) is successful when the tag `N` has the same tree. It makes nothing, it prints the ID of that tag, and it writes `note: the tag N exists with the same tree; nothing was made` on stderr. A tag `N` of another tree gives the message of a taken name.
-- `slicefs seed` into a store with data and `slicefs import` make a new tag with no parent. Without `--name`, the name of the tag is the text of its ID. See [README.md](README.md#copy-a-directory-tree-into-a-store-slicefs-seed).
+- `slicefs seed` into a store with data and `slicefs import` make a new tag with no parent. Without `--name`, the name of the tag is the text of its ID. Without `--name`, `slicefs seed` makes no tag when a tag, or a branch whose last commit a seed made, has the same tree. Then it prints the ID of that root. See [README.md](README.md#copy-a-directory-tree-into-a-store-slicefs-seed).
 - A mount writes the branch that is named after the host. There is no default branch. The global option `--branch NAME` names the branch that a command works on.
 
 ### The `<ref>` argument

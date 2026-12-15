@@ -327,9 +327,11 @@ pub fn clone(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sour
     print_created(&Created { id: info.id.to_string(), target: info.commit_key().to_hex(), existed }, json)
 }
 
-/// The note of a tag name that a tag of the same tree has already (D-6).
+/// The note of a tag name that a tag of the same tree has already (D-6), or
+/// of the root of the same tree that an unnamed seed found (#621): a tag or a
+/// branch.
 pub(crate) fn existed_note(info: &RefInfo) -> String {
-    format!("note: the tag {} exists with the same tree; nothing was made", printable(&info.engine_name))
+    format!("note: the {} {} exists with the same tree; nothing was made", info.kind.name(), printable(&info.engine_name))
 }
 
 // ── root keep ─────────────────────────────────────────────────────────────────
