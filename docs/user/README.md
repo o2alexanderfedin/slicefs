@@ -154,7 +154,8 @@ The setting applies only to new data. Data that is in the store keeps its form. 
 - If new data is equal to an object that is in the store, SliceFS does not store the data again. The object keeps its form.
 - The collector (`slicefs gc` and `--gc-interval`) copies each object in its form.
 - `slicefs rehash` reads each object and writes it again with its own `--compression` (default `zstd:3`). It does not keep the form of the object in `SRC`.
-- These commands have no `--compression` and use `zstd:3`: `store create` (for the store header), the `root` commands (for example `root tag` and `root clone`), and a replay of a write log outside a mount (`root commit`).
+- These commands have no `--compression` and use `zstd:3`: the `root` commands (for example `root tag` and `root clone`), and a replay of a write log outside a mount (`root commit`).
+- The store header is one object that `store create` (or the first `seed` or `import`) writes. SliceFS writes it with zstd level 1, before a command uses its `--compression`.
 - Only the mount reads the key `mount.compression` and the variable `SLICEFS_MOUNT_COMPRESSION`. For `seed`, `import` and `rehash`, use the option.
 
 ## Unmount: `slicefs unmount`

@@ -533,7 +533,8 @@ fn snapshot_pages(store: &Path) -> (usize, usize) {
 
 /// Every object in the packs of `store` is raw, but the store header (the
 /// tag `sys/format`): the header is written when the store is made, with the
-/// engine default, before the compression of a command is used.
+/// engine default (zstd level 1), before the compression of a command is
+/// used.
 fn all_entries_raw(store: &Path) {
     let header = chunk_store::engine::dir_store(store).unwrap().tag(slicefs_cli::header::FORMAT_TAG).unwrap().root;
     let all = places(store);
@@ -553,7 +554,8 @@ fn slicefs(args: &[&std::ffi::OsStr]) {
 /// into new stores: every object in the packs is raw (the file data, the
 /// metadata nodes, the commit), and each page of the snapshot object is raw.
 /// The same seed without the flag gives zstd objects and zstd pages. The
-/// seeded files read back.
+/// seeded files read back. A tag of `root clone` (no `--compression`) gets
+/// zstd pages.
 #[test]
 fn seed_and_import_with_compression_none_store_only_raw_objects_and_pages() {
     use std::ffi::OsStr;
@@ -572,6 +574,10 @@ fn seed_and_import_with_compression_none_store_only_raw_objects_and_pages() {
     let (raw, zstd) = snapshot_pages(&raw_store);
     assert!(raw > 0 && zstd == 0, "pages of a seed with none: {raw} raw, {zstd} zstd");
     read_back(&raw_store, &f);
+    // `root clone --kind tag` has no `--compression`: the snapshot object of
+    // the new tag uses zstd (the documented default of the `root` commands).
+    slicefs(&[OsStr::new("root"), OsStr::new("clone"), raw_store.as_os_str(), OsStr::new(&common::branch()), OsStr::new("--kind"), OsStr::new("tag"), OsStr::new("--name"), OsStr::new("t")]);
+    assert!(snapshot_pages(&raw_store).1 > 0, "the tag of root clone has zstd pages");
 
     let zstd_store = dir.path().join("zstd");
     slicefs(&[OsStr::new("seed"), zstd_store.as_os_str(), src.as_os_str()]);

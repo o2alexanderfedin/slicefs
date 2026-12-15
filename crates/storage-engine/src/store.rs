@@ -268,7 +268,10 @@ pub struct Tuning {
     /// that zstd does not know makes each put fail with `BadInput`. With
     /// [`crate::Compression::None`] the pages of new snapshot objects are raw
     /// too (see [`Tuning::snapshot_cfg`]); a zstd level does not change the
-    /// level of the pages (`snapshot.compression`).
+    /// level of the pages (`snapshot.compression`). The opens of the crate
+    /// `slicefs` (`slicefs::open::*`, a mount, a seed) set this field from
+    /// their own value (`StartArgs::compression`, `SeedOptions::compression`,
+    /// ...; default `Zstd(3)`), not from the `Tuning` of the `App`.
     pub compression: crate::Compression,
     /// The sizes of the build of a snapshot object: its pages, and the buffer
     /// of each external sort of the build and of the walk of the tree. The
