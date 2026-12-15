@@ -742,3 +742,46 @@ fn place_finds_the_pack_from_the_dictionary() {
     assert_eq!(tables, 0, "no pack table is read");
     assert!(snap > 125, "the 125 dictionary pages are read again when the cache is full: {snap} reads");
 }
+
+/// A page that zstd does not make shorter is stored as it is (stored length
+/// = raw length); a page that zstd makes shorter is one zstd frame. Both kinds
+/// are in one object, and each node reads back.
+#[test]
+fn raw_and_zstd_pages_are_in_one_object_and_read_back() {
+    use storage_engine::snapshot::INDEX_ENTRY;
+    let hasher: &'static dyn ObjectHasher = &Blake3_256;
+    let mut rng = Rng(0x5eed_0007);
+    // 1000 bytes each: random bytes (zstd cannot make them shorter) or one
+    // byte value (a short frame). A page of 1100 bytes holds one node.
+    let nodes: Vec<Node> = (0..40u8)
+        .map(|i| {
+            let bytes = if i % 2 == 0 { rng.bytes(1000) } else { vec![i; 1000] };
+            (hasher.id(&bytes), 2, bytes)
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = SnapshotCfg { page_bytes: 1100, ..SnapshotCfg::default() };
+    let spool = build(dir.path(), hasher, cfg, &nodes, &[], &mut rng);
+    let bytes = std::fs::read(spool.path()).unwrap();
+
+    // The node part is the first section of the tail: entries u64, pages
+    // u64, root offset u64, root length u64, levels u8. Its root has one
+    // index entry per page (one level).
+    let tail = &bytes[bytes.len() - TAIL..];
+    let at = |b: &[u8], i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+    let (pages, root_off, root_len, levels) = (at(tail, 8), at(tail, 16) as usize, at(tail, 24) as usize, tail[32]);
+    assert_eq!((pages, levels, root_len), (40, 1, 40 * INDEX_ENTRY));
+    let (mut raw, mut zstd) = (0, 0);
+    for e in bytes[root_off..root_off + root_len].chunks(INDEX_ENTRY) {
+        let n = |i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
+        let (stored, len) = (n(33 + 8), n(33 + 12));
+        if stored == len { raw += 1 } else { assert!(stored < len); zstd += 1 }
+    }
+    assert_eq!((raw, zstd), (20, 20), "20 raw pages and 20 zstd pages");
+
+    let reads = Cell::new(0);
+    let r = reader(&bytes, &reads, hasher).unwrap();
+    for (id, kind, data) in &nodes {
+        assert_eq!(r.node(id).unwrap(), Some((*kind, data.clone())), "node {}", id.to_hex());
+    }
+}
