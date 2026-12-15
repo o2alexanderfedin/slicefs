@@ -1,0 +1,40 @@
+    13.80%  slicefs            [.] _blake3_hash_many_avx512                                                                                                                                                                                                                                                                                                                                                                                                       -      -            
+               |--12.17%--0xffffffffffffffff
+                --0.73%--0xf
+     7.66%  [kernel.kallsyms]  [k] virtio_queue_rq                                                                                                                                                                                                                                                                                                                                                                                                                -      -            
+                --7.49%--blk_finish_plug
+                          |--5.30%--page_cache_ra_order
+                          |           --5.24%--<storage::shared_dir::SharedDir as storage::shared::SharedPacks>::read
+                          |                      --5.18%--<chunk_store::file::FileReader>::read
+                           --2.20%--page_cache_ra_unbounded
+                                      --2.03%--page_cache_ra_order
+                                                 --1.97%--<storage::shared_dir::SharedDir as storage::shared::SharedPacks>::read
+     7.49%  [kernel.kallsyms]  [k] memcpy_orig                                                                                                                                                                                                                                                                                                                                                                                                                    -      -            
+                --7.44%--fuse_copy_folio
+     7.04%  [kernel.kallsyms]  [k] rep_movs_alternative                                                                                                                                                                                                                                                                                                                                                                                                           -      -            
+               |--5.80%--<storage::shared_dir::SharedDir as storage::shared::SharedPacks>::read
+               |          |--5.07%--<chunk_store::file::FileReader>::read
+               |           --0.73%--chunk_store::file::load_node
+                --1.24%--<std::fs::File as std::os::unix::fs::FileExt>::read_exact_at
+     5.92%  [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore                                                                                                                                                                                                                                                                                                                                                                                                    -      -            
+               |--4.45%--wake_up_q
+               |          |--2.20%--<storage_engine::writer::Writer as storage_engine::reader::Places>::place
+               |          |           --2.08%--<chunk_store::file::FileReader>::read
+               |           --1.80%--<slicefs::pool::Pool>::submit
+                --1.07%--folio_end_read
+     2.82%  [kernel.kallsyms]  [k] finish_task_switch                                                                                                                                                                                                                                                                                                                                                                                                             -      -            
+                --2.54%--futex_wait
+                          |--1.30%--<std::sys::sync::mutex::futex::Mutex>::lock_contended
+                          |           --1.01%--<storage_engine::writer::Writer as storage_engine::reader::Places>::place
+                          |                      --0.96%--<chunk_store::file::FileReader>::read
+                           --1.24%--<std::sys::sync::condvar::futex::Condvar>::wait_optional_timeout (inlined)
+     2.76%  slicefs            [.] _blake3_compress_in_place_avx512                                                                                                                                                                                                                                                                                                                                                                                               -      -            
+     2.03%  [kernel.kallsyms]  [k] smp_call_function_many_cond                                                                                                                                                                                                                                                                                                                                                                                                    -      -            
+               |--0.73%--<alloc::sync::Arc<chunk_store::file::Node>>::drop_slow
+               |           --0.68%--drop<chunk_store::file::Entry, alloc::alloc::Global> (inlined)
+                --0.51%--<slicefs::filesystem::SliceFsFilesystem>::read_root
+     1.97%  libc.so.6          [.] malloc                                                                                                                                                                                                                                                                                                                                                                                                                         -      -            
+                --0.56%--<core::option::Option<alloc::vec::Vec<u8>> as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global>
+                           --0.51%--<storage_engine::writer::Writer>::get_many
+     1.97%  slicefs            [.] ZSTD_createDCtx                                                                                                                                                                                                                                                                                                                                                                                                                -      -            
+               |--1.18%--storage_engine::writer::from_buffer

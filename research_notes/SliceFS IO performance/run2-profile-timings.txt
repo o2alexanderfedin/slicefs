@@ -1,0 +1,10 @@
+nproc 32 load 2.00 1.29 0.51 1/783 248
+direct write bs=128k: 2.32s 220.4 MiB/s
+direct read  bs=128k: 1.06s 483.0 MiB/s
+direct write bs=1M: 1.10s 466.7 MiB/s
+direct read  bs=1M: 0.37s 1386.3 MiB/s
+slicefs write bs=128k: 12.80s 40.0 MiB/s
+slicefs read  bs=128k: 1.47s 348.0 MiB/s
+slicefs write bs=1M: 3.96s 129.4 MiB/s
+slicefs read  bs=1M: 1.34s 382.9 MiB/s
+slicefs write dup bs=1M: 3.39s 150.8 MiB/s

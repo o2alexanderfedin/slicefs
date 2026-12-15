@@ -1,0 +1,760 @@
+[
+ {
+  "summary": "I read the code only. Nothing was built or run. The traced path, for a 1 MiB write on Linux (4 CPUs, so 2 pool workers): the fuser reader copies the payload into the pool (fuse_callbacks.rs:829). The worker takes the shared commit gate with try_read and a sleep-poll (filesystem.rs:2381-2403), then the cell lock, then streams the data (stream_step, filesystem.rs:2823-2880, with the step run while the cell is unlocked). It also logs the FULL payload in the per-op write log while the cell is locked (filesystem.rs:3504). Then log_write_out does two pwrites into the journal before the reply (metadata/src/store.rs:610, storage/src/journal.rs:216-222). In the stream, FileWriter copies the bytes into a 1 MiB block (chunk-store/src/file.rs:236). FastCDC 4/8/32 KiB cuts them into about 100-120 chunks per MiB. For each chunk: one BLAKE3 hash (writer.rs:959), zstd with a new context per call (pack.rs:149), a copy into the 32 MiB open pack (writer.rs:1264), and about 5 mutex acquisitions. When a pack is full, the SAME request thread writes it out: a second BLAKE3 pass over all 32 MiB for the pack key (writer.rs:1523), a 32 MiB pwrite, a file fsync, a directory fsync and 2 renames. This runs under a process-wide pack mutex (shared_dir.rs:311-341, writer.rs:1271). fsync(2) only syncs the journal (handlers.rs:352-360, journal.rs:231). Packs become durable at the 30 s commit.\n\nEstimated cost per MiB written:\n- Copies: about 7 full copies in the daemon (pool to_vec, Op::Write to_vec, Record::encode, WalEntry::encode, BranchLog concat, FileWriter block, pack buffer) and about 4 in the kernel (dd to page cache, /dev/fuse to the daemon, journal pwrite, pack pwrite). That is about 11 copies.\n- Allocations: about 6 allocations of 1 MiB or more. Because M_MMAP_THRESHOLD is pinned at 128 KiB (alloc_tune.rs:10, mallopt in tune_at_start), each one is an mmap/munmap pair plus about 256 page faults. That is about 1,500 faults per MiB, and the munmap TLB shootdowns are expensive on a VM.\n- Data passes: 3 full passes (BLAKE3 for chunks, BLAKE3 for the pack key, CRC32C for the journal) and 1 zstd pass with about 100 context create/free cycles.\n- Syscalls: about 18-20 (1 read, 1 reply writev, about 2 futex calls, 2 journal pwrites, about 12 mmap/munmap, plus 1/32 of the pack write, open, flock, 2 stats, 2 renames).\n- fsyncs: 1/16 per MiB for packs (2 for each 32 MiB pack) plus 1 journal fdatasync per fsync() call. That is 1/64 per MiB for the 64 MiB dd files.\n- Lock acquisitions: about 10 per request and about 5 per chunk, so about 500-600 per MiB.\n- FUSE round trips: 1 if the kernel sends 1 MiB writes (MAX_PAGES at 256 pages). Without writeback cache there is no overlap: one request is in flight per writer.\n- Disk: 2 MiB per MiB, because every byte goes to both the journal and a pack.\n\nWhy one writer gets about 38 MiB/s (about 26 ms per MiB): the path is fully synchronous and serial, so dd's next write cannot start until the whole CPU chain (hash, compress, copies, page faults) and the journal pwrite finish. Every 32 MiB the request also stalls for a pack write plus 2 fsyncs. The disk must take twice the user bytes. With 2 workers the CPU work overlaps but the disk does not, so throughput stops at 40-55 MiB/s. This fits a model where about half the time is disk (2x amplification) and half is CPU on one thread. These are estimates from reading the code: the 50/50 split, and whether the CI kernel really sends 1 MiB FUSE writes, need profiling to confirm.\n\nThe 10-20% overhead target cannot be reached while file data is journaled in full: that alone puts a floor of 2x disk bytes on write-bound runs. The proposals below are ordered by return for the effort.",
+  "five_whys": [
+   {
+    "symptom": "Single writer reaches about 38 MiB/s with 1 MiB dd writes (about 26 ms per MiB)",
+    "whys": [
+     "Why so slow? Each 1 MiB write request is fully processed before its reply, and dd has only one write in flight. FUSE is mounted without writeback cache (init asks only for ATOMIC_O_TRUNC and BIG_WRITES, fuse_callbacks.rs:321-334, plus fuser defaults ASYNC_READ and MAX_PAGES, vendor/fuser/src/lib.rs:113-135). So the speed is 1 / (sum of all stage latencies), with zero overlap.",
+     "Why is the per-request latency high? The request thread runs the whole pipeline inline: the payload copy (fuse_callbacks.rs:829), the gate (filesystem.rs:2381), the cell lock, the full-payload WAL record built under the cell lock (filesystem.rs:3501-3506), and the journal pwrite before the reply (handlers.rs:506-507, store.rs:610-623, journal.rs:216-222). Then FastCDC, a BLAKE3 hash, zstd and a pack append for each of about 100+ chunks (file.rs:202-213, 290-317; writer.rs:959-980, 1231-1271).",
+     "Why does the CPU chain cost several ms per MiB? Every byte gets about 7 copies in the daemon, about 6 mmap-backed allocations of 1 MiB or more (M_MMAP_THRESHOLD pinned at 128 KiB, alloc_tune.rs:10, so about 1,500 page faults per MiB), 3 hash/CRC passes, and one zstd pass with a fresh context for each chunk (pack.rs:145-150, zstd::bulk::compress). This runs on one shared vCPU.",
+     "Why are there periodic large stalls on top? When the open pack reaches 32 MiB (store.rs:313), the putting thread, which is the FUSE write request, uploads it synchronously: writer.rs:1271 -> upload -> write_pack. That is a BLAKE3 hash of all 32 MiB (writer.rs:1523), then in shared_dir.rs:310-341 a pwrite of 32 MiB, sync_all, flock, 2 stats, a rename and a directory sync_all, all under the process-wide packs mutex (shared_dir.rs:311). For a 64 MiB file that is 2 stalls of 32 MiB write plus 2 fsyncs each.",
+     "Why is it designed like this? The per-op WAL (#20, the default per-op strategy, mount.rs:547-553) and the D-08 rule (apply and log in one cell hold) were built for crash safety with a bounded memory per file. No pipeline stage separates 'accept and log' from 'chunk, hash, compress, pack'. The pack writer has upload slots (seals_in_flight=2, store.rs:325) but runs the upload on the caller's thread."
+    ],
+    "root_cause": "A strictly synchronous, serial per-request write pipeline. CPU work, journal I/O and the periodic pack write+fsync all run on the request thread with no overlap with the application, and every byte is written to disk twice.",
+    "evidence": "fuse_callbacks.rs:321-334 (no WRITEBACK_CACHE), fuse_callbacks.rs:820-833 (job per write), filesystem.rs:2823-2880 (stream_step in the request), writer.rs:1271 and 1504-1549 (inline upload), shared_dir.rs:310-341 (pwrite+2 fsync+renames under one mutex), storage/src/journal.rs:216-222 (journal pwrite before reply)."
+   },
+   {
+    "symptom": "Disk traffic is about 2x the user bytes, and 2 workers only reach 40-55 MiB/s",
+    "whys": [
+     "Why 2x? The per-op WAL record of every write holds the full payload: Op::Write { data: data.to_vec() } (filesystem.rs:3504, oplog.rs:157). It is pwritten into the journal file before the reply (journal.rs:216-222). The same bytes are then also written (compressed if that helps) into packs (shared_dir.rs:317).",
+     "Why journal data and not references? Replay of Op::Write needs the bytes. Chunks in the open pack are not durable until the pack is sealed and fsynced, which happens at 32 MiB or at the 30 s commit (commit_timer.rs DEFAULT_COMMIT_INTERVAL_SECS=30). fsync(2) only syncs the journal (handlers.rs:352-360 -> journal.rs:229-236).",
+     "Why do 2 workers not double the speed? The CPU work overlaps, but the disk does not. The journal is one file whose append runs under JournalLog.writer plus FileJournal.state during each 1 MiB pwrite (wal/journal.rs:139-163, journal.rs:200-228). Pack writes are serialized by SharedDir.packs (shared_dir.rs:311). The Writer open/state mutexes are taken about 5 times per chunk (writer.rs:959-960, 1231-1268).",
+     "Why is the disk the limit? A shared CI runner disk at about 100-200 MB/s that must absorb 2 MiB per MiB, plus fsyncs of 32 MiB packs and of a journal that grows to 64 MiB per file, gives about 50-75 MiB/s at most. That matches the measured 40-55 MiB/s.",
+     "Why was this accepted? #20 chose data journaling (simplest crash model: replay re-applies writes) over ordered-mode metadata journaling, which would need packs fsynced before the journal record that references them."
+    ],
+    "root_cause": "Full data journaling (every payload in the WAL plus the same data in packs) doubles disk bytes. The single journal and the single pack-write mutex serialize the disk work of all writers.",
+    "evidence": "filesystem.rs:3501-3506, oplog.rs:157, metadata/src/store.rs:595-623, storage/src/journal.rs:200-236, storage/src/shared_dir.rs:310-341, storage-engine/src/branch_log.rs:435-437."
+   },
+   {
+    "symptom": "Allocation and copy overhead: about 7 user-space copies and about 1,500 page faults per MiB",
+    "whys": [
+     "Why so many copies? Each layer owns its own Vec. Pool dispatch copies the payload (fuse_callbacks.rs:829). The log closure copies it again (filesystem.rs:3504). Record::encode starts from Vec::new() and appends the bytes (oplog.rs:131,157). WalEntry::encode copies again to prepend 1 byte (metadata/src/wal/mod.rs:85-88). BranchLog::append concats again to prepend RECORD (branch_log.rs:436). FileWriter copies into its block (file.rs:236). The pack copies again (writer.rs:1264).",
+     "Why do these copies hurt more than memcpy cost? Each one is a fresh allocation of 1 MiB or more, and glibc's mmap threshold is pinned at 128 KiB (alloc_tune.rs:10, mallopt in tune_at_start), which also turns off glibc's dynamic threshold. So each buffer is a fresh mmap, 256 zero-fill page faults, then munmap with a TLB shootdown across the process's threads. These are expensive under VM nesting.",
+     "Why pinned? To return memory at once and keep RSS low (about 50 MiB peak), an explicit project goal.",
+     "Why not reuse buffers? The layers (fuser, pool, oplog, metadata WAL, storage journal, chunk-store, storage-engine) pass &[u8] or Vec at each boundary. No shared owned buffer (Arc<[u8]> / Bytes) and no pwritev-based framing exist.",
+     "Why does this also show on smaller writes? With writes under 1 MiB (FUSE-T, or kernels without MAX_PAGES), FileWriter::append copies the whole shared last block on each write (file.rs:237-243: the clone from stream_step shares it, filesystem.rs:2847). consume() memmoves the block remainder after each chunk when only one block is held (file.rs:266-276). These are hidden for aligned 1 MiB writes but cost O(block) per write otherwise."
+    ],
+    "root_cause": "There is no zero-copy ownership of the write payload across the layers, combined with a 128 KiB mmap threshold that turns each 1 MiB temporary into mmap + 256 faults + munmap.",
+    "evidence": "fuse_callbacks.rs:829; filesystem.rs:3504; oplog.rs:130-157; metadata/src/wal/mod.rs:81-89; metadata/src/wal/journal.rs:91; storage-engine/src/branch_log.rs:436; chunk-store/src/file.rs:228-276; slicefs/src/alloc_tune.rs:10 and tune_at_start."
+   },
+   {
+    "symptom": "CPU per MiB for hashing and compression is higher than needed",
+    "whys": [
+     "Why? Each chunk (about 100-120 per MiB at 4/8/32 KiB, object-core/src/lib.rs:63-65) is BLAKE3-hashed (writer.rs:959, hash.rs:102), then zstd-compressed with zstd::bulk::compress (pack.rs:149). That creates and frees a compression context per call. The pack is then BLAKE3-hashed again in full for its key (writer.rs:1523), and the journal CRC32C covers the payload (journal.rs:68).",
+     "Why a new context each time? pack::compress is a free function with no per-thread Compressor. Only objects above BIG_OBJECT use the shared BIG_OUT buffer (pack.rs:152-160).",
+     "Why compress incompressible data? There is no early-out. The result is just dropped when it is not 1/16 smaller (pack.rs:147-150), so random data (a typical dd source) pays the full zstd pass for nothing.",
+     "Why a second full hash of the pack? The pack key is the store hash of all pack bytes (pack.rs:76-78). It is computed after sealing, over a 32 MiB buffer that is no longer in cache, not incrementally as objects are appended.",
+     "Why small chunks? The default profile 4/8/32 KiB favors dedup. The per-chunk fixed costs (FastCDC::new in first_len, lib.rs:146-148, the zstd context, about 5 lock round trips, Vec pushes) repeat about 100 times per MiB."
+    ],
+    "root_cause": "Per-chunk fixed costs (zstd context setup, locks) times a small chunk size, plus a wasted compress pass on incompressible data and a cache-cold second BLAKE3 pass over every pack.",
+    "evidence": "storage-engine/src/writer.rs:953-980, 1523; storage-engine/src/pack.rs:76-78, 145-161; object-core/src/lib.rs:63-65, 146-148; storage/src/journal.rs:68."
+   }
+  ],
+  "proposals": [
+   {
+    "title": "Move pack upload off the request thread",
+    "change": "In Writer::store_in (writer.rs:1231-1271), when a pack becomes full, hand the sealed Job to a background uploader thread (or 1-2 threads) instead of calling self.upload(j) inline. The slot logic (seals_in_flight, wait_slot) already bounds in-flight packs and already gives back-pressure. Keep the synchronous path for flush()/commit.",
+    "expected_gain": "Removes 2 stalls of (BLAKE3 over 32 MiB + 32 MiB pwrite + file fsync + directory fsync) per 64 MiB file from the write path. Estimate: +15-30% single-writer throughput on a disk where fsync of 32 MiB takes 150-300 ms. Smoother latency: no 50+ ms slow-write lines every 32 MiB.",
+    "memory_impact": "No change to the bound: at most seals_in_flight (2) x 32 MiB sealed packs, already allowed today.",
+    "format_impact": "None.",
+    "risk": "Low to medium. The upload error now surfaces asynchronously. It must still fail the next flush/commit (the Flight list already keeps failed packs for retry). Lease-loss handling and the test seams around slot waits need review.",
+    "effort_days": 2
+   },
+   {
+    "title": "Build each WAL record once and keep the payload zero-copy",
+    "change": "Encode the Op::Write record header (time, op=12, ino, offset, len) into a small stack buffer. Write the journal record with one pwritev of [journal head 16 B, RECORD byte, REC_OP byte, oplog header, payload slice]. The bytes on disk are the same as today. This removes the to_vec at filesystem.rs:3504, Record::encode (oplog.rs:131-157), WalEntry::encode (wal/mod.rs:85-88) and the concat (branch_log.rs:436). Pending records hold an Arc of the request payload (the pool job already owns a Vec). The CRC already uses crc32c_append and can chain over the pieces.",
+    "expected_gain": "Removes 4 copies of 1 MiB and about 1,000 page faults per MiB, and turns 2 pwrites into 1 pwritev. Estimate: 2-5 ms per MiB (10-20% single writer). The cell lock is held for much less time, because 3 MiB of copying moves out of the D-08 hold.",
+    "memory_impact": "Lower: per in-flight write, 1 buffer instead of 4-5 at the same time.",
+    "format_impact": "None: the journal bytes are identical.",
+    "risk": "Medium-low. It touches the metadata WAL trait (WalEntry carries an owned or shared payload), the Journal trait (append of iovecs), and the replay tests that compare bytes.",
+    "effort_days": 3
+   },
+   {
+    "title": "Stop mmap churn for 1 MiB temporaries",
+    "change": "Raise M_MMAP_THRESHOLD from 128 KiB (alloc_tune.rs:10) to about 2-4 MiB, set M_TRIM_THRESHOLD so a few MiB stay in the arena, or add a small bounded per-thread pool of 1 MiB buffers for the payload, FileWriter blocks (file.rs:231) and zstd outputs. A first spike costs nothing in code: run the benchmark with MALLOC_MMAP_THRESHOLD_=4194304.",
+    "expected_gain": "Removes about 1,500 page faults and about 6 mmap/munmap pairs (with TLB shootdown IPIs) per MiB. Estimate: 1-4 ms per MiB on a VM runner (5-15%).",
+    "memory_impact": "RSS can rise by a few MiB of retained heap (bounded by the pool size or trim threshold). This conflicts in part with the 'return memory at once' goal, so measure peak RSS against the 50 MiB baseline.",
+    "format_impact": "None.",
+    "risk": "Low. It is a tuning change, but glibc fragmentation with 2-8 workers must be checked in the long-run memory tests.",
+    "effort_days": 0.5
+   },
+   {
+    "title": "Reuse zstd contexts and skip compression of incompressible streams",
+    "change": "Replace zstd::bulk::compress in pack::compress (pack.rs:149) with a thread-local zstd::bulk::Compressor (one context per thread, reused). Add an early-out: per FileWriter stream (or per thread), after K consecutive chunks that failed the 1/16 test, store the next N chunks as kind 0 without trying, then probe again.",
+    "expected_gain": "Removes about 100 context create/free cycles per MiB. On random data it also removes the whole zstd pass. Estimate: 1-3 ms per MiB (5-10%). No change on compressible data except the saved context setup.",
+    "memory_impact": "+1 zstd level-1 context per worker thread (about 100-300 KiB each), kept alive.",
+    "format_impact": "None: kind 0 (raw) objects are already valid. Pack contents differ only in which objects are compressed. The object ID is the hash of the raw bytes, so dedup is unaffected.",
+    "risk": "Low. The heuristic can miss compressible data that follows random data. Keep the probe interval small.",
+    "effort_days": 1
+   },
+   {
+    "title": "Pipeline the content stage behind the WAL (reply after log write-out)",
+    "change": "Because the per-op WAL already makes every applied write crash-safe, a sequential write could reply after the journal write-out and queue the bytes for stream_step on a per-file background stage. A bounded queue (for example 4-8 MiB per file, with back-pressure) feeds the stage. Reads already compose 'pending' bytes from memory (reorder window, filesystem.rs:3610-3620), so queued bytes can be served the same way. flush/fsync/release drain the queue first.",
+    "expected_gain": "Overlaps the chunk/hash/compress CPU of MiB n with the FUSE round trip and journal I/O of MiB n+1. For one writer this can approach max(stage) instead of sum(stages). Estimate: 1.5-2x on CPU-bound runs.",
+    "memory_impact": "+the bounded queue per writing file (4-8 MiB). It must count in the dirty budget and hard cap (#98, #105) to keep per-file memory O(1) and not O(file size).",
+    "format_impact": "None.",
+    "risk": "Medium-high. It changes the D-02/D-08 step model and the ordering of stream steps against the overlay switch, truncate and release. The concurrency tests (loom, crash) must be extended.",
+    "effort_days": 7
+   },
+   {
+    "title": "Enable FUSE writeback cache on Linux",
+    "change": "Request FUSE_WRITEBACK_CACHE in init (fuse_callbacks.rs:321-334) on Linux. The kernel then accepts write(2) into the page cache and sends large asynchronous WRITE requests (up to max_pages), several in flight at once. Handle the semantics: the kernel owns size/mtime, O_APPEND is resolved by the kernel, write requests may come on any writable fh of the inode, and the kernel may READ through write-only handles to fill partial pages.",
+    "expected_gain": "The application no longer waits for the daemon on each write. Single-writer dd without fsync could reach page-cache speed. With conv=fsync, the daemon still sees multiple requests in flight and overlaps with 2 workers. Likely large (2x or more) for a single writer, but fsync time still depends on the daemon's speed.",
+    "memory_impact": "The kernel page cache holds the dirty data (not daemon RSS). The daemon may get more concurrent requests, still bounded by the pool's max_bytes.",
+    "format_impact": "None.",
+    "risk": "High: attribute coherency, mmap, crash semantics (the kernel holds acknowledged data that is not yet in the WAL until writeback), and interplay with the per-op durability promise of #20. Linux only. FUSE-T/macOS differs.",
+    "effort_days": 5
+   },
+   {
+    "title": "Ordered-mode journaling for streamed writes (log references, not bytes)",
+    "change": "For streaming (sequential) writes, do not put the payload in the WAL. On fsync/flush: cut the stream, seal and fsync the open pack(s) that hold its chunks, then append a record that holds the manifest digest or chunk list. The Flush record and set_manifest_digest already exist (filesystem.rs:4406-4419, 4440-4490). Keep data journaling for the overlay (random write) path and for writes not yet covered by a durable pack.",
+    "expected_gain": "Removes the second copy of every byte on disk. On disk-bound runners this alone could give about 1.5-2x for sequential writes, and it is the only way to approach the 10-20% overhead target for write-bound workloads.",
+    "memory_impact": "None, or lower: no journal pending queue of data.",
+    "format_impact": "Yes. A new oplog record type is a journal format change (format 11 is frozen: new code must still read old journals, which is fine, but old binaries cannot replay new journals). Also more small packs, because every fsync seals the open pack. This is a one-way door, so the owner decides.",
+    "risk": "High: crash-consistency proofs, replay needs packs durable before the record, a pack per fsync means fragmentation and more GC work, and the interaction with the 30 s commit cut.",
+    "effort_days": 10
+   },
+   {
+    "title": "Hash the pack key incrementally, and avoid the payload copy at pool dispatch",
+    "change": "(a) Keep a blake3::Hasher per open pack and update it in store_in as each stored object is appended (writer.rs:1264), so the key costs no second, cache-cold 32 MiB pass (writer.rs:1523). The key is identical. A retry with a new origin still re-hashes. (b) Patch vendored fuser so a WRITE request's buffer can move to the pool job (swap in a fresh read buffer) instead of data.to_vec() (fuse_callbacks.rs:829).",
+    "expected_gain": "(a) About 0.3-1 ms per MiB and a shorter upload stall. (b) 1 copy and about 256 page faults per MiB less: about 0.5-1.5 ms per MiB.",
+    "memory_impact": "(a) None. (b) One more read buffer per in-flight request. Already bounded by pool max_bytes.",
+    "format_impact": "None.",
+    "risk": "Low for (a). Medium for (b): a change to the vendored fuser, which must be kept in step with the FUSE-T patches.",
+    "effort_days": 2
+   }
+  ],
+  "open_questions_for_profiling": [
+   "What is the raw-disk baseline on the same runner: dd bs=1M count=64 conv=fsync on the backing filesystem, and fsync latency for a 32 MiB file? Without it the 10-20% target has no reference, and the disk share of the 26 ms per MiB is unknown.",
+   "Which data source does dd use: /dev/zero (dedup hits on the zero chunk, compressible) or /dev/urandom (incompressible: zstd is pure waste)? The answer changes the CPU budget a lot.",
+   "What FUSE write size does the daemon really receive on the CI kernel: 1 MiB (MAX_PAGES at 256) or 128 KiB? Smaller writes enable the whole-block copy-on-write in FileWriter::append (file.rs:237-243) and the per-chunk memmove in consume (file.rs:266-276).",
+   "perf record -g on a pool worker during the single-writer run: how much time goes to blake3, zstd (incl. ZSTD_createCCtx/free), memcpy, page faults (perf stat -e page-faults,dTLB-misses), the journal pwrite, and write_pack/fsync?",
+   "Do the existing slow-write lines (fuse_callbacks.rs:314-317, handle_ms >= 50) cluster every 32 MiB? That would confirm the inline pack upload stalls.",
+   "How large is the zstd level-1 context workspace for 8-32 KiB inputs? If it is above 128 KiB, every chunk compression is also an mmap/munmap with page faults under the pinned threshold.",
+   "How long do the journal and pending queue grow between 30 s commits under sustained writes? Does drop_before's copy of the tail (journal.rs install, 64 KiB window) plus 2 sync_all calls show as a periodic stall?",
+   "With 2 workers, what are the lock-stats rows (feature lock-stats) for WalWriter/WalPending, the Writer open/state mutexes and the SharedDir packs mutex? This shows whether the plateau at 40-55 MiB/s is disk or lock serialization.",
+   "Does the gate's try_read sleep-poll (1-10 ms pauses, filesystem.rs:2381-2403) add visible latency during the 30 s commit cut?"
+  ]
+ },
+ {
+  "summary": "External lane (read-only code review plus web research). Main finding: the FUSE transport is not what holds single-writer sequential writes at 38 MiB/s. At 38 MiB/s one MiB takes about 26 ms. The same channel delivers reads at 571-1280 MiB/s, and random 1 MiB writes run at 61-101 MiB/s. A 1 MiB FUSE round trip with its copies costs well under 1 ms. My estimate of all daemon CPU per MiB (FUSE copies, FastCDC, BLAKE3 or SHA-256) is about 2-4 ms, which allows roughly 250-500 MiB/s per core.\n\nThe strongest root cause found in the code is that every write payload is journaled in full. `Op::Write { data: data.to_vec() }` (crates/slicefs/src/filesystem.rs:3503) is encoded with `e.bytes(data)` (crates/slicefs/src/oplog.rs:157) and written out to the branch journal before the reply (crates/slicefs/src/handlers.rs:506-507, crates/metadata/src/wal/per_op.rs:53-60). The bytes then go to the packs as well. Each MiB is therefore written to disk at least twice, and `dd conv=fsync` must sync both copies. This is the ext4 data=journal / ZFS \"immediate ZIL write\" pattern. A ZFS analysis says that pattern \"writes the data twice, which halves overall throughput\" (search snippet); ZFS avoids it for large writes with indirect writes.\n\nFUSE configuration as read:\n- init asks only for ATOMIC_O_TRUNC and BIG_WRITES (crates/slicefs/src/fuse_callbacks.rs:329-332). On Linux, vendored fuser adds ASYNC_READ and MAX_PAGES (vendor/fuser/src/lib.rs:113, 132-135).\n- max_write defaults to 16 MiB (vendor/fuser/src/session.rs:59, lib.rs:424). The INIT reply therefore asks for max_pages=4096 (lib.rs:622, request.rs:1101-1103). The kernel clamps that to fs.fuse.max_pages_limit, default 256, so requests are already 1 MiB on Linux. Raising max_pages is not a proposal, but leaving it unbounded is a memory risk on kernel 6.13+ when the sysctl is raised.\n- There is no writeback cache. fuser does not refuse it (lib.rs:151-169), so a single add_capabilities call can enable it.\n- fuser has no splice code at all.\n- FUSE_OVER_IO_URING is explicitly refused (lib.rs:163).\n- SliceFS runs one reader thread: Session::new + run at crates/slicefs/src/mount.rs:1552-1554, n_threads defaults to 1 (vendor/fuser/src/session.rs:310), and clone_fd is unused. That reader feeds a worker pool, which copies every write payload (fuse_callbacks.rs:829).\n- Live mounts reply to open with no FOPEN flags (crates/slicefs/src/filesystem.rs:1893-1900), so each open drops the file's page cache.\n- macOS uses 1 worker (crates/slicefs/src/pool.rs:272-277) and multi-channel is Linux-only (session.rs:312).\n\nPer-MiB cost on the Linux default pool path for dd bs=1M:\n- 1 FUSE WRITE round trip (1 read syscall, 1 writev).\n- About 4 daemon memcpy: pool to_vec, log-record to_vec, encoder copy, journal write. Pack writes come on top.\n- At least 2 MiB written to disk: journal plus pack.\n- 1 FastCDC pass plus 1 cryptographic hash pass.\n- At least 1 journal write syscall per request.\n- The fsync cost at file end scales with 2x the bytes.\n\nResearch mapped to SliceFS, ranked by which metric it moves:\n1. Seq write / fsync-bound: change the journal to indirect (reference) records. This is a format change and needs a read path for tag 12.\n2. CPU and copies: cut 2 copies in the log path without a format change.\n3. Small-block writes: Linux-only opt-in writeback cache. Published figures: 16K dd went from ~50 to ~80 MB/s (2014 FUSE list, search snippet), and a blog reports about 2x for sequential writes (snippet). For 1 MiB writers it gives only overlap, not fewer requests.\n4. Metadata rate: more reader channels (clone_fd) now; FUSE-over-io_uring later. That needs a fuser patch; Linux 6.14+ RFC numbers show 2.57x single-thread creates/s, 3944 to 10121 (snippet).\n5. Pin max_write (bound memory).\n6. Read side: conditional KEEP_CACHE and readahead.\n\nNot applicable:\n- FUSE passthrough (6.9+): files are chunk lists, not backing files, and it needs CAP_SYS_ADMIN. The patch-set numbers (writes 49 MiB/s FUSE vs 1304 passthrough vs 1363 native; mergerfs ~95% of native) show what is lost by not having a backing file.\n- FOPEN_PARALLEL_DIRECT_WRITES: direct_io only, with many writers on one file. Only following mounts use direct_io (filesystem.rs:1895). Patch author reports +549% at 16 threads (snippet).\n- Splice: no fuser support, the daemon must hash the bytes in user memory anyway, and LWN reports kernel developers want to restrict it.\n- macOS: none of the Linux knobs apply. For FSKit the only number found is ~121 \u00b5s per directory-read syscall (Apple forum, snippet), with no kernel entry cache.\n\nDedup systems reach near-disk speed by:\n- Writing data once and logging only references (ZFS indirect writes).\n- Batching index updates in an append log: ZFS fast dedup. Klara measured (fetched page) ~25% penalty vs 50% for legacy on mixed R/W, write-only 41% faster than legacy, only ~3% penalty when nothing dedups, ~11% from one DDT copy instead of three.\n- Avoiding index I/O: Data Domain Summary Vector + Locality Preserved Caching remove 99% of dedup disk accesses, 100 MB/s single stream in 2008 (snippet).\n- Moving dedup out of the write path entirely: Btrfs duperemove/FIDEDUPERANGE, out-of-band only, zero write-path cost (snippet).\n- Fast CDC + fast hash: FastCDC is 10x Rabin and 3x Gear/AE (USENIX ATC'16, snippet). A 2026 benchmark has Gear at 652 MiB/s and Buzhash at 311 MiB/s at 2 KiB targets (snippet), and borg docs say chunkers run at hundreds of MB/s to >1 GB/s per core (snippet). BLAKE3 single-thread: 4.9 GB/s AVX2 and 8.75 GB/s AVX-512 vs OpenSSL SHA-256 1.8 GB/s at 64 KiB (CPython tracker, snippet).\n- General FUSE: worst case -83%, near zero for some workloads (ACM TOS version of FAST'17, snippet). The FAST'17 PDF could not be parsed here, so no per-option table values are cited.\n- No numbers found for casync absolute MB/s, bup rollsum MB/s, or SDFS write MB/s (the IOzone table columns were scrambled).\n\nSources:\n- https://lwn.net/Articles/1019522\n- https://kernel.org/doc/html/latest/filesystems/fuse/fuse-io-uring.html\n- https://klarasystems.com/articles/introducing-openzfs-fast-dedup/\n- https://sourceforge.net/p/fuse/mailman/message/31924712/\n- https://medium.com/@xiaolongjiang/linux-fuse-file-system-performance-learning-efb23a1fb83f\n- https://lwn.net/Articles/1004358/\n- https://lore.kernel.org/linux-fsdevel/20201021153936.GA24818@google.com/\n- https://trapexit.github.io/mergerfs/config/passthrough\n- https://kernel.org/doc/html/latest/filesystems/fuse/fuse-passthrough.html\n- https://lore.kernel.org/all/20220509105847.8238-2-dharamhans87@gmail.com/T/\n- https://phoronix.com/news/Linux-6.13-FUSE\n- https://developer.aliyun.com/article/18135\n- https://blogs.oracle.com/solaris/synchronous-write-bias-property\n- https://www.usenix.org/legacy/event/fast08/tech/zhu.html\n- https://www.usenix.org/conference/atc16/technical-sessions/presentation/xia\n- https://arxiv.org/pdf/2610.13704\n- https://borgbackup.readthedocs.io/en/master/internals/chunker.html\n- https://bugs.python.org/msg415948\n- https://btrfs.readthedocs.io/en/latest/Deduplication.html\n- https://par.nsf.gov/servlets/purl/10155361\n- https://developer.apple.com/forums/thread/793013\n- https://github.com/macos-fuse-t/fuse-t\n- https://www.usenix.org/legacy/event/fast12/tech/full_papers/Srinivasan.pdf",
+  "five_whys": [
+   {
+    "symptom": "Single-writer sequential write is ~38 MiB/s (dd bs=1M conv=fsync, 64 MiB files), about 26 ms per MiB, while reads on the same FUSE channel reach 571-1280 MiB/s.",
+    "whys": [
+     "Why is each MiB so slow? Because each MiB causes at least 2 MiB of disk writes plus fsync work. The write handler appends a log record that holds the full payload and writes it to the journal before the reply (crates/slicefs/src/handlers.rs:506-507, crates/slicefs/src/filesystem.rs:3501-3505). The same bytes later go to the packs.",
+     "Why does the log record hold the payload? Because Op::Write is defined as `Write { ino, offset, data: Vec<u8> }` (crates/slicefs/src/oplog.rs:42) and is encoded with `e.bytes(data)` (crates/slicefs/src/oplog.rs:157). The log is a logical operation log that replays writes byte for byte.",
+     "Why must the log replay bytes? Because the default PerOp strategy promises that a completed request survives a daemon crash. It does this by writing each record into the journal at once (crates/metadata/src/wal/per_op.rs:1-5, 53-60; default chosen at crates/slicefs/src/mount.rs:548-553). At reply time the data is still only in the daemon's dirty buffers, not in a pack.",
+     "Why is the data not in a pack at reply time? Because chunking, hashing and pack writes happen later, at flush or a streaming step (crates/slicefs/src/handlers.rs:329-348 flush_once/handle_fsync). The only durable place for the bytes at reply time is the journal.",
+     "Why was the journal chosen as that place? Because the durability design is data journaling (like ext4 data=journal, or ZFS immediate ZIL writes), not indirect logging, where data is written once to its final location and the log holds only references."
+    ],
+    "root_cause": "Full data journaling. Every byte goes to the write log and again to the packs, and an fsync must make both durable. For large writes, ZFS avoids this with indirect writes: the data block goes to its final place and the ZIL record carries only a pointer. A published analysis says immediate mode 'writes the data twice, which halves overall throughput' (developer.aliyun.com/article/18135, search snippet).",
+    "evidence": "crates/slicefs/src/oplog.rs:42,157,188; crates/slicefs/src/filesystem.rs:3501-3505; crates/slicefs/src/handlers.rs:503-507,340-359; crates/metadata/src/wal/per_op.rs:1-5,53-60; crates/metadata/src/wal/journal.rs:144-165; crates/slicefs/src/mount.rs:548-553. Per-MiB arithmetic: memcpy ~0.1 ms/MiB \u00d7 ~4 daemon copies, FastCDC ~1-1.5 ms/MiB at ~650-1000 MiB/s, BLAKE3 ~0.1-0.2 ms/MiB or SHA-256 ~0.5-2 ms/MiB. That is \u22644 ms of 26 ms, so most of the time is I/O (2x bytes and syncs) or waits, not CPU. To confirm: profile with --wal no-wal."
+   },
+   {
+    "symptom": "Throughput of one writer is set directly by daemon latency per request: write(2) does not return until the daemon has finished the whole 1 MiB request.",
+    "whys": [
+     "Why does write(2) wait for the daemon? Because no writeback cache is negotiated. init requests only FUSE_ATOMIC_O_TRUNC and FUSE_BIG_WRITES (crates/slicefs/src/fuse_callbacks.rs:321-334), and fuser defaults add only ASYNC_READ/MAX_PAGES (vendor/fuser/src/lib.rs:113,132-135). The kernel then sends each write as a synchronous FUSE WRITE.",
+     "Why is the request slow to answer? Because the reply waits for admission/throttle, the gate, the handler, the log append and the journal write-out (crates/slicefs/src/fuse_callbacks.rs:266-312; crates/slicefs/src/handlers.rs:503-507).",
+     "Why are app and daemon not overlapped? Because each writer thread has exactly one request in flight in write-through mode. The kernel cannot accept the next 1 MiB until the reply arrives.",
+     "Why does the next MiB not overlap with hashing/packing of the previous one? Because the work that must finish before the reply (the payload log write) is on the request's critical path, not in a background pipeline.",
+     "Why is it on the critical path? Because the crash promise of PerOp is defined per completed request (crates/metadata/src/wal/per_op.rs:1-5), which needs the journal write-out before the reply."
+    ],
+    "root_cause": "Write-through FUSE mode plus a durable-ish journal write on each request's critical path. Throughput = 1 MiB / (round trip + per-request daemon work), with no pipelining for a single writer.",
+    "evidence": "crates/slicefs/src/fuse_callbacks.rs:321-334, 266-312, 800-833; vendor/fuser/src/lib.rs:113,132-135; crates/slicefs/src/handlers.rs:503-507. Published: writeback_cache moved a 16K dd test from ~50 MB/s to ~80 MB/s (native ~1.5 GB/s) (sourceforge fuse list 2014, search snippet), and a blog reports ~2x for sequential writes but no gain for random writes (medium.com, snippet). The kernel docs say that in writeback mode write(2) 'can often complete very fast' (kernel.org fuse-io)."
+   },
+   {
+    "symptom": "Metadata is ~8-10k files/s, about 100-125 \u00b5s per file. A small-file workload needs several FUSE round trips per file (lookup/create/write/flush/release/getattr).",
+    "whys": [
+     "Why is each round trip expensive? Because every request passes one reader thread. fuser runs a single channel (n_threads defaults to 1, vendor/fuser/src/session.rs:310), and SliceFS uses Session::new + run with no n_threads/clone_fd (crates/slicefs/src/mount.rs:534-539, 1552-1554).",
+     "Why does a single reader add latency? Because the reader receives, then hands the job to the worker pool (crates/slicefs/src/fuse_callbacks.rs:99-116). Each request pays a queue hop and a thread wake-up in addition to the /dev/fuse read/writev pair.",
+     "Why not use multiple channels? Because multi-channel and clone_fd are Linux-only in fuser (vendor/fuser/src/session.rs:312-336), and SliceFS chose a pool model for budget weighting and retry parking (crates/slicefs/src/fuse_callbacks.rs:60-69).",
+     "Why not use a lower-overhead transport? Because fuser explicitly refuses FUSE_OVER_IO_URING (vendor/fuser/src/lib.rs:162-163) and has no splice path.",
+     "Why does this matter? Because with the classic /dev/fuse protocol, each operation costs 2 syscalls plus 2 context switches, and cross-core wake-ups add to that. io_uring per-core queues remove much of this."
+    ],
+    "root_cause": "The classic /dev/fuse protocol with a single reader thread and a pool hop. Per-operation transport overhead dominates small operations. The ceiling can only be raised with more channels (clone_fd) or FUSE-over-io_uring, which needs a fuser patch.",
+    "evidence": "vendor/fuser/src/session.rs:310-336; vendor/fuser/src/lib.rs:162-163; crates/slicefs/src/mount.rs:534-539,1552-1554; crates/slicefs/src/fuse_callbacks.rs:99-116. Published: in the FUSE-over-io_uring RFC, single-thread creates/s rose from 3944 (/dev/fuse) to 10121 (io_uring), 2.57x. MAP_HUGETLB narrowed the gap (lwn.net/Articles/1004358, search snippet). Kernel design doc: per-core queues, COMMIT_AND_FETCH, a registered buffer pool, and zero-copy that needs CAP_SYS_ADMIN (kernel.org fuse-io-uring, fetched)."
+   },
+   {
+    "symptom": "The daemon spends ~4 memcpy per MiB written before pack I/O starts, and keeps a 16 MiB request buffer per channel.",
+    "whys": [
+     "Why copy in the FUSE layer? Because with a pool, the job must own the payload: `data.to_vec()` (crates/slicefs/src/fuse_callbacks.rs:829). A parked retry copies again (fuse_callbacks.rs:296).",
+     "Why copy again in the handler? Because the log record owns its bytes: `Op::Write { data: data.to_vec() }` (crates/slicefs/src/filesystem.rs:3503).",
+     "Why a third copy? Because encoding the record copies the bytes into the record byte buffer (crates/slicefs/src/oplog.rs:157, crates/metadata/src/store.rs:595-604 log_append takes Vec<u8>), and then the journal write syscall copies into the kernel.",
+     "Why is the buffer 16 MiB? Because fuser sizes its read buffer to MAX_WRITE_SIZE + 4 KiB = 16 MiB (vendor/fuser/src/read_buf.rs:8, session.rs:59) and advertises max_write=16 MiB (vendor/fuser/src/lib.rs:424). SliceFS never calls set_max_write. The Linux kernel clamps requests to 256 pages = 1 MiB by default, but since 6.13 fs.fuse.max_pages_limit can be raised up to 65535 pages (phoronix, patch, snippet). The daemon would then accept 16 MiB requests and copy 16 MiB per job.",
+     "Why has no one bounded it? Because the ownership model (borrowed fuser buffer, owned pool job, owned log record, encoded bytes) was built for safety and replay, not for minimal copies."
+    ],
+    "root_cause": "An ownership chain that turns one payload into three heap-owned copies before the journal write, and a request size set by the fuser default instead of by SliceFS's memory policy.",
+    "evidence": "crates/slicefs/src/fuse_callbacks.rs:296,829; crates/slicefs/src/filesystem.rs:3503; crates/slicefs/src/oplog.rs:157; vendor/fuser/src/read_buf.rs:8,25; vendor/fuser/src/session.rs:59; vendor/fuser/src/lib.rs:424,622; vendor/fuser/src/ll/request.rs:1101-1103. Cost estimate: ~0.1 ms per copy per MiB at ~10 GB/s memcpy, so ~0.3-0.4 ms/MiB in total. That is small today (\u22481.5% of 26 ms) but becomes ~10-20% of the budget once disk-bound time falls to ~2-3 ms/MiB."
+   },
+   {
+    "symptom": "Live mounts re-read file data through FUSE after each open, and kernel readahead windows are small, so reads need more round trips than necessary (reads are acceptable today at 571-1280 MiB/s).",
+    "whys": [
+     "Why is the cache dropped on open? Because open replies with no FOPEN flags on a live mount (crates/slicefs/src/filesystem.rs:1893-1900). Without FOPEN_KEEP_CACHE the kernel invalidates the file's page cache at each open. create also replies with empty flags (crates/slicefs/src/fuse_callbacks.rs:864).",
+     "Why no KEEP_CACHE? Because a live mount can change a file through another path (following/branch changes). SliceFS has no per-file change check to decide when keeping the cache is safe.",
+     "Why are READ requests small? Because max_readahead is capped at what the kernel offers: fuser stores it as max_max_readahead (vendor/fuser/src/lib.rs:419-420, 536-541). SliceFS never changes it, and the kernel's default bdi readahead is typically 128 KiB (from memory of fs/fuse/inode.c, unverified). That means ~8 FUSE READs per MiB for a buffered sequential reader.",
+     "Why can the daemon not raise it? Because the INIT negotiation lets the server only lower readahead. Raising it needs /sys/class/bdi/<dev>/read_ahead_kb after mount, which is an admin step.",
+     "Why does it matter less? Because each READ is answered from cached/packed chunks with one copy, and the measured reads already exceed the write path by 15-30x."
+    ],
+    "root_cause": "Conservative cache policy (no conditional KEEP_CACHE) and default kernel readahead. These are secondary for reads, not a cause of the slow writes.",
+    "evidence": "crates/slicefs/src/filesystem.rs:1893-1910,2592 (TTL 1 s); crates/slicefs/src/fuse_callbacks.rs:451-475,500,864; vendor/fuser/src/lib.rs:419-420,536-545."
+   }
+  ],
+  "proposals": [
+   {
+    "title": "Indirect write-log records (write data once)",
+    "change": "Stop writing the payload into the journal. Write the data first to its final place, then log only a reference:\n- either the chunk IDs/extents after chunking,\n- or an offset into an append-only staging region of a pack that becomes the chunk's home.\nAdd a new oplog tag (e.g. WriteRef { ino, offset, len, refs }) next to tag 12 (crates/slicefs/src/oplog.rs:42,157,188), and emit it from write_in_cell instead of Op::Write (crates/slicefs/src/filesystem.rs:3501-3505).\nOn fsync, sync the pack (data) before the journal (references), which is ZFS indirect-write ordering. Keep payload records only for writes below a threshold (ZFS-like zfs_immediate_write_sz, e.g. 32-64 KiB), where an extra 4K-64K is cheaper than a pack seek.",
+    "expected_gain": "Halves bytes to disk for large sequential writes: 2 MiB \u2192 1 MiB per MiB, and the fsync at file end syncs half the bytes. For fsync-bound dd on a disk-limited runner, expect ~1.5-2x (38 \u2192 ~60-75 MiB/s). Also removes 3 memcpy/MiB (to_vec, encode, journal write syscall). Published analog: ZFS immediate mode for large writes 'writes the data twice, which halves overall throughput' (aliyun ZIL analysis, snippet). Measure first: run the same dd with --wal no-wal (crates/slicefs/src/mount.rs:552) to get the upper bound of this change.",
+    "memory_impact": "Lower. No record-sized Vec per write (1 MiB per request today), and the journal writer holds only small records.",
+    "format_impact": "On-disk journal change: a new record tag. Store format 11 is frozen, so replay must keep decoding tag 12 Op::Write (crates/slicefs/src/oplog.rs:188) for old journals (read path kept; no conversion needed, because journals are drained at commit). New stores, and journals written by the new build, carry the new tag. An older binary cannot replay a new journal, so bump the journal record version or refuse it with a clear message.",
+    "risk": "High-value but subtle crash ordering:\n- Pack bytes must be durable before the reference record is durable.\n- GC must not reclaim chunks referenced only by not-yet-committed journal records.\n- Replay must handle a reference to data that is missing after a torn pack tail.\nNeeds crash-test coverage (crash.yml) and loom/model updates.",
+    "effort_days": 8
+   },
+   {
+    "title": "Remove two payload copies in the write-log path (no format change)",
+    "change": "Encode the Op::Write record straight from the borrowed slice into the journal's write buffer:\n- Remove `data: data.to_vec()` at crates/slicefs/src/filesystem.rs:3503 (e.g. a borrowed Op variant, or an encode_write(ino, offset, &[u8]) fast path that emits the same bytes as oplog.rs:157).\n- Make log_append (crates/metadata/src/store.rs:595-604) accept pre-encoded parts or an IoSlice list, so the journal write is a writev of header + payload.\nThis is useful even before proposal 1 lands, and for small writes after it.",
+    "expected_gain": "\u22122 memcpy and \u22121 1 MiB allocation per MiB written (~0.2-0.3 ms CPU per MiB, plus fewer allocator calls). Small at today's 26 ms/MiB (~1%), but ~10% once I/O is fixed.",
+    "memory_impact": "Lower peak: one fewer 1 MiB transient Vec per in-flight write.",
+    "format_impact": "None. Same bytes on disk.",
+    "risk": "Low. Byte-identical encoding can be checked by a unit test that compares the old and new encoder output.",
+    "effort_days": 1.5
+   },
+   {
+    "title": "Pin max_write in init (bound request size and memory)",
+    "change": "In init (crates/slicefs/src/fuse_callbacks.rs:321-334) call config.set_max_write(1 MiB), or a value tied to the dirty budget (e.g. 4 MiB). Patch vendor/fuser to size FuseReadBuf from the negotiated max_write instead of the 16 MiB constant (vendor/fuser/src/read_buf.rs:8, session.rs:59).\nIf a larger value is wanted, document the Linux 6.13+ sysctl fs.fuse.max_pages_limit. The default of 256 pages already gives 1 MiB, and max_pages is already requested automatically (vendor/fuser/src/lib.rs:133,622).",
+    "expected_gain": "No throughput change at today's default kernel limit. It prevents 16 MiB requests (and 16 MiB per-job copies, fuse_callbacks.rs:829) on hosts with a raised sysctl, and on FUSE-T where the peer may honor 16 MiB. With an explicit 4 MiB and a raised sysctl: 4x fewer WRITE round trips per MiB (1 \u2192 0.25), useful only after proposal 1.",
+    "memory_impact": "Bounded and predictable: per-channel buffer and per-job copy \u2264 max_write instead of up to 16 MiB.",
+    "format_impact": "None.",
+    "risk": "Low. Test on FUSE-T 1.2.x (the INIT reply size patch is in vendor/fuser PATCHES.md item 1) to confirm the smaller max_write is accepted.",
+    "effort_days": 1
+   },
+   {
+    "title": "Linux-only opt-in writeback cache",
+    "change": "Behind a mount flag (Linux cfg only), call config.add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE) in init (crates/slicefs/src/fuse_callbacks.rs:321-334). fuser does not refuse it (vendor/fuser/src/lib.rs:151-169).\nRequired adaptations:\n1. Write-only opens must allow kernel READs: partial-page writes cause read-modify-write.\n2. The kernel becomes the authority for size and mtime, so setattr/getattr must accept kernel-sent size/mtime.\n3. O_APPEND is resolved by the kernel, so the append logic at filesystem.rs:3492 would see real offsets.\n4. Writes arrive later from kernel writeback threads (uid/pid not the writer), in page-sized batches up to max_pages.\n5. Streaming write mode and throttle_write admission must cope with out-of-order writeback.",
+    "expected_gain": "Small-block writers (4-16 KiB): fewer FUSE requests, because the kernel coalesces pages into up to 1 MiB WRITEs. Published: ~50 \u2192 ~80 MB/s for 16K dd (sourceforge fuse list 2014, snippet); ~2x sequential (medium blog, snippet). 1 MiB writers: overlap only (write(2) returns after the page-cache copy), so the gain is bounded by daemon throughput. Random writes: no gain per the same sources. LWN 2025: removing FUSE writeback temp pages gave ~45% more write throughput in newer kernels (fetched).",
+    "memory_impact": "Daemon RSS unchanged or lower. Dirty data waits in the kernel page cache (counted against vm.dirty limits, not SliceFS budgets), which weakens SliceFS's own dirty budget as backpressure.",
+    "format_impact": "None.",
+    "risk": "Medium-high:\n- Semantics change: the 'completed request survives daemon crash' guarantee no longer covers data still in the kernel cache, which is POSIX-legal but a behavior change.\n- Ordering differs from the streaming path.\n- Known kernel issues with writeback performance (lkml 2024 threads).\n- No effect on macOS (FUSE-T/FSKit), so it must be cfg-gated.",
+    "effort_days": 5
+   },
+   {
+    "title": "Multiple FUSE channels with clone_fd on Linux",
+    "change": "Set cfg.n_threads = workers and cfg.clone_fd = true (vendor/fuser/src/session.rs:310-336) in build_mount_options (crates/slicefs/src/mount.rs:534-539). Run handlers on the receiving thread, which removes the pool hop and the payload to_vec (crates/slicefs/src/fuse_callbacks.rs:825-833). Keep budget admission and RetryPark as they are. macOS keeps 1 channel (session.rs:312).",
+    "expected_gain": "Metadata and small I/O: one fewer thread hand-off per request (~5-20 \u00b5s). On a 4-CPU runner, maybe 10-30% more files/s (estimate, no published number for this exact change). \u22121 memcpy/MiB for writes. No effect on single-writer seq write until proposal 1 lands.",
+    "memory_impact": "+1 receive buffer per channel: 16 MiB virtual each today, bounded to max_write with proposal 3. RSS grows only by touched pages (~1 MiB per active channel).",
+    "format_impact": "None.",
+    "risk": "Medium. The pool's weighting, drain_and_join on destroy (fuse_callbacks.rs:340-355) and the loom models assume a single reader. Shutdown and park semantics need rework.",
+    "effort_days": 4
+   },
+   {
+    "title": "Conditional FOPEN_KEEP_CACHE on live mounts",
+    "change": "Reply FOPEN_KEEP_CACHE (crates/slicefs/src/filesystem.rs:1893-1900; create at fuse_callbacks.rs:864) when the file's content generation has not changed since the kernel last cached it. Send notify_inval_inode when a change arrives by another path (following/branch switch). Document read_ahead_kb tuning (the kernel offer caps readahead; vendor/fuser/src/lib.rs:419-420,536-541).",
+    "expected_gain": "Re-reads of unchanged files cost zero FUSE READs instead of ~8 READs per MiB at a 128 KiB window. Matters for build/test workloads that reopen files; seq-read benchmarks change little.",
+    "memory_impact": "None in the daemon. Kernel page cache is used more.",
+    "format_impact": "None.",
+    "risk": "Medium: stale data if any change path forgets to invalidate. Needs a test per change path.",
+    "effort_days": 3
+   },
+   {
+    "title": "Batched dedup-index updates and lookup filter (ZFS fast dedup / Data Domain pattern)",
+    "change": "If the per-chunk index insert/lookup is on the flush path (internal lanes to confirm), apply two ideas:\n1. Append new index entries to a log and merge them in batches at commit, as the ZFS fast dedup 'dedup log' does (Klara).\n2. Keep a small in-RAM filter (Bloom/summary vector) plus locality caching of fingerprints by pack, so new chunks avoid random index reads (Data Domain FAST'08).\nThis fits 'no whole map in RAM' and NVMe KV later.",
+    "expected_gain": "Published: fast dedup ~25% penalty vs ~50% legacy on mixed R/W, write-only +41% vs legacy, only ~3% penalty when nothing dedups (Klara, fetched). Data Domain removed 99% of dedup index disk accesses and reached 100 MB/s single stream on 2008 hardware (FAST'08, snippet). For SliceFS: depends on today's index cost per chunk (~128 chunks per MiB at 8 KiB average).",
+    "memory_impact": "Filter ~1-2 bytes per chunk (e.g. 1B chunks \u2192 1-2 GB: needs paging/partitioning), or locality cache only (bounded).",
+    "format_impact": "An in-memory-only filter needs no format change. A persistent index log is a format change and needs a read path.",
+    "risk": "Medium. False-positive handling, and recovery of the filter after a crash (rebuild cost).",
+    "effort_days": 6
+   },
+   {
+    "title": "FUSE-over-io_uring (Linux 6.14+) via a fuser patch, deferred",
+    "change": "Implement FUSE_URING_REQ_REGISTER/COMMIT_AND_FETCH queues per core in vendor/fuser (today refused at vendor/fuser/src/lib.rs:162-163). Keep /dev/fuse for INIT, notifications and interrupts.",
+    "expected_gain": "Metadata/latency: the RFC reports 2.57x single-thread creates/s (3944 \u2192 10121), with a smaller gain once hugepage buffers are used (lwn 1004358, snippet). Zero-copy for page-backed payloads needs CAP_SYS_ADMIN (kernel doc, fetched). Little gain for 1 MiB writes.",
+    "memory_impact": "A registered buffer pool per queue (per core). Can be sized to max_write \u00d7 queue depth.",
+    "format_impact": "None.",
+    "risk": "High: a large fuser patch, a new kernel interface still 'in development and may change' (kernel doc), Linux-only, and Docker/CI kernels may lack it.",
+    "effort_days": 15
+   },
+   {
+    "title": "Not applicable or no gain (record so they are not retried)",
+    "change": "Do not pursue these for the data path:\n- FUSE passthrough (6.9+): needs a backing file per open and CAP_SYS_ADMIN. SliceFS files are chunk lists. Reference numbers: writes 49 MiB/s FUSE vs 1304 passthrough vs 1363 native (Balsini v9, snippet); mergerfs ~95% of native (snippet).\n- Splice: fuser has none, the daemon must read every byte for CDC + hash anyway, and kernel developers want to restrict splice (LWN 1019522, fetched).\n- FOPEN_PARALLEL_DIRECT_WRITES: only with direct_io (used only by following mounts, filesystem.rs:1895) and many writers on one file. +549% at 16 threads in the patch (snippet), but not the measured case.\n- macOS: none of the Linux knobs apply (FUSE-T is an NFS/SMB/FSKit bridge; FSKit ~121 \u00b5s per directory-read syscall and no kernel entry cache, Apple forum, snippet). Its gains come only from proposals 1 and 2.",
+    "expected_gain": "Avoids wasted work.",
+    "memory_impact": "None.",
+    "format_impact": "None.",
+    "risk": "None.",
+    "effort_days": 0
+   }
+  ],
+  "open_questions_for_profiling": [
+   "With the same dd (bs=1M, conv=fsync, 64 MiB), what are throughput and bytes written to the store disk for --wal per-op vs --wal no-wal (crates/slicefs/src/mount.rs:548-553)? This gives the upper bound of the double-write fix.",
+   "Per MiB, how much of the 26 ms goes to (a) the journal write_out syscall (crates/metadata/src/wal/journal.rs:144), (b) the fsync at file end (journal sync + pack sync), (c) gate/throttle waits (the slow-write line at crates/slicefs/src/fuse_callbacks.rs:313-316 already splits throttle/gate/handle), and (d) chunking and hashing? The [slow-write] lines and strace -c / perf on the runner would show it.",
+   "Which hash does the benchmark store use (SHA-256 or BLAKE3, per store), and does the BLAKE3 crate use its AVX2/AVX-512 path on the runner CPU? Published single-thread rates differ ~3-5x (BLAKE3 4.9-8.75 GB/s vs SHA-256 ~1.8 GB/s at 64 KiB, CPython tracker snippet).",
+   "On the CI kernel, what are fs.fuse.max_pages_limit and /sys/class/bdi/<fuse dev>/read_ahead_kb, and what max_write/max_readahead does the fuser 'INIT response' debug line show (vendor/fuser/src/session.rs:550-557)? Confirm that requests are 1 MiB and readahead is 128 KiB.",
+   "How many FUSE requests per created file does the metadata benchmark cause (lookup/create/getattr/write/flush/release/setattr)? Count with SLICEFS_FUSE_TRACE=1 (crates/slicefs/src/fuse_callbacks.rs:40-47). This tells whether io_uring or more channels can matter.",
+   "How many dedup-index lookups/inserts, and of what kind (random read vs cached), happen per MiB of new unique data? This decides whether the ZFS-fast-dedup-style log/filter proposal is worth doing.",
+   "Do random 1 MiB writes (61-101 MiB/s) beat sequential writes because they go through Overlay mode instead of the Streaming step wait (crates/slicefs/src/filesystem.rs:3518-3524)? If so, the streaming step wait is another single-writer serialization point.",
+   "Is 2x data on disk (journal + packs) the reason peak write throughput is about half of raw disk bandwidth on the runner? Measure raw dd to the store's filesystem with conv=fsync as the 'direct disk' baseline for the 10-20% target."
+  ]
+ },
+ {
+  "summary": "I read the code only. Nothing was built, run or measured. The numbers are static estimates from the code paths.\n\nMain finding: the default write log (\"per-op\", mount.rs:548-554) is a full-data journal. Every applied WRITE, in-order streaming writes included, appends a Write record that carries the whole payload (filesystem.rs:3504, called at 3639 for the in-order push and at 3583/3655 for overlay and pending writes). The record is then written out to the journal before the reply (handlers.rs:529-531, store.rs:610-623, wal/journal.rs:137-147, storage/src/journal.rs:207-224). So each user byte goes to disk twice: once in the journal file and once in the packs. On the journal path each byte is also copied about 5 times in user space: the pool copy at fuse_callbacks.rs:829, data.to_vec at filesystem.rs:3504, Record::encode at oplog.rs:99/158, WalEntry::encode at wal/mod.rs:85-87 (called at wal/journal.rs:91), and the concat at branch_log.rs:436. Then it is CRC32C-hashed (storage/src/journal.rs:62-69) and copied into the kernel by 2 pwrite syscalls per record (storage/src/journal.rs:216-217).\n\nfsync and fsyncdir only fdatasync this journal (handlers.rs:352-369, wal/per_op.rs:67-69, storage/src/journal.rs:229-236, storage/src/local.rs:44-48). So `dd conv=fsync` makes the whole data copy in the journal durable, while the pack copy waits for the next commit.\n\nPer small file, create+write+close costs about 6 FUSE round trips (expected from the protocol, not traced):\n- LOOKUP (ENOENT is not cached, fuse_callbacks.rs:394-413)\n- CREATE\n- possibly GETXATTR security.capability\n- WRITE\n- FLUSH\n- RELEASE\n\nIt also costs 4 journal records (Create filesystem.rs:3369, Write 3504, Flush 4415, Release 2068). Each record is 2 pwrites, so 8 pwrite syscalls per file. Journal writes go through one `writer` mutex per request (wal/journal.rs:139) and are written record by record (wal/journal.rs:123-131), so there is no batching into one syscall. Each request also takes the commit-gate RwLock shared once (fuse_callbacks.rs:126-130). It takes about 10-15 store mutex acquisitions (overlay shards pmap.rs:192/207, inode_alloc, handles, cells, the WAL Mutex twice via store.rs:1012-1014, the journal pending/writer/state locks). It does 2 duplicated inode reads (parent: live_dir filesystem.rs:3262 then touch_dir 3228; new inode: re-read at 5861). At 2 workers (pool.rs:266-267 gives cpus/2 = 2 on the 4-CPU runner) and about 20 \u00b5s per round trip, that is about 100-120 \u00b5s per file. This matches the measured 8-10k files/s. The FUSE round-trip count, not tree work, sets the metadata ceiling. Tree work is mostly overlay hash-map work; prolly flushes run only at 16,384 dirty entries (store.rs:91, 1113-1153).\n\nCommit (every 30 s, commit_timer.rs:37):\n- The exclusive gate is held only for the cut (commit_timer.rs:113-123). Under it, the cut ends the stream of every open file (filesystem.rs:4268-4280). It also re-logs pending and overlay bytes: up to the 64 MiB dirty budget (filesystem.rs:166), in 1 MiB pieces, each a journal pwrite with every request blocked (filesystem.rs:4330-4384).\n- The rest runs outside the gate:\n  - tree apply of the taken edits only (store.rs:1265-1268); prolly count/height read root nodes only, range.rs:44-57\n  - about 4 object syncs (store.rs:1352-1361, plus commit_timer.rs:104)\n  - a journal fdatasync (wal/journal.rs:193-196)\n  - commit_branch\n  - keep_note append+sync (branch_log.rs:494-497)\n  - a drop_before that copies the journal tail to journal.new in 64 KiB windows, then fsync + rename + dir fsync (storage/src/journal.rs:98-118, 271-296)\n- That is about 7+ fsyncs per commit, which is negligible over 30 s.\n\nCorrectness and perf gap: the timer commits only when the store change counter moved (commit_timer.rs:152, store.rs:1412-1414). Writes through an open handle do not move that counter (filesystem.rs:2180-2186). So a long write to one open file gets no timed commit after the first. Its journal grows with the file size (about 1.2 GB per 30 s at 40 MiB/s, without limit for a long dd), and crash replay (oplog.rs:221-241) pushes all of it back through the handlers and re-hashes it. The flusher thread is cheap: a 100 ms pass (filesystem.rs:195) over flush_targets.\n\nInit requests no FUSE_PARALLEL_DIROPS and no READDIRPLUS on Linux (vendor/fuser/src/lib.rs:113, fuse_callbacks.rs:321-335). So `ls -l` costs one LOOKUP per entry. Entry/attr TTL is 1 s (filesystem.rs:2592), and create/mkdir/setattr reply with the const TTL instead of fs.ttl() (fuse_callbacks.rs:864, 900, 1171).\n\nNot costs in release builds: rank checks (chunk-store sync.rs:321-336, debug only), lock-stats (off by default), and fuse_trace (fuse_callbacks.rs:45-62, no formatting when off).\n\nLane boundary: chunking, hashing and pack I/O (end_padded filesystem.rs:2706-2716, prepare_manifest) are probably the larger share of the 26 ms/MiB on sequential writes. They belong to the data/storage lane. My lane's main share is the second on-disk copy of every byte, plus fdatasync of a journal that grows with the data.",
+  "five_whys": [
+   {
+    "symptom": "Single-writer sequential write with conv=fsync is ~38 MiB/s, far from the 10-20% overhead target",
+    "whys": [
+     "Why slow? Each 1 MiB WRITE does the content path (chunk/hash/pack, other lane) and also a full journal append of the same bytes before the reply (filesystem.rs:3633-3639 then 3504; handlers.rs:529-531).",
+     "Why is the payload in the journal? The per-op write log replays requests through the handlers after a crash (oplog.rs:1-12). Op::Write carries the data (oplog.rs:41, 158), because the pack bytes are not durable until a commit or content sync. fsync syncs only the journal (handlers.rs:352-358, fuse_callbacks.rs:186-221).",
+     "Why is that expensive? Each user byte is written to disk twice (journal + pack). It is also copied about 5 times in user space: fuse_callbacks.rs:829, filesystem.rs:3504, oplog.rs:99, wal/mod.rs:85-87 via wal/journal.rs:91, branch_log.rs:436. It is CRC32C'd (storage/src/journal.rs:62-69) and pushed with 2 pwrites per record (storage/src/journal.rs:216-217), and the final fdatasync covers ~64 MiB of journal data (storage/src/local.rs:44-48).",
+     "Why were copies and syscalls not folded? Each layer (oplog Record, WalEntry, BranchLog RECORD tag, FileJournal frame) builds its own owned Vec. FileJournal::append writes the header and the body separately. drain_held writes records one at a time (wal/journal.rs:123-131).",
+     "Why does durability not use the pack copy? The WAL design (#20, D-08) is logical request logging: it is independent of the chunk store's sync state. The chunk store keeps bytes since its last sync in RAM (filesystem.rs:4225-4227 comment; commit_timer.rs:100-104), so only the journal can make an fsync durable without a commit."
+    ],
+    "root_cause": "The default write log is a full-data (data=journal-style) logical log. Durability at fsync is reached by writing every byte a second time into a journal, not by syncing the content already written to packs and logging a small reference. Layered encoders add about 4 extra memcpys and 1 extra syscall per record.",
+    "evidence": "mount.rs:548-554 (per-op default); filesystem.rs:3504, 3639; oplog.rs:41, 158; wal/journal.rs:91, 123-131; wal/mod.rs:85-87; branch_log.rs:436; storage/src/journal.rs:62-69, 207-224, 229-236; handlers.rs:352-358; wal/per_op.rs:57-69"
+   },
+   {
+    "symptom": "Small-file metadata throughput is ~8-10k files/s",
+    "whys": [
+     "Why? A create+write+close of one small file costs about 6 FUSE round trips: LOOKUP(miss), CREATE, [GETXATTR security.capability?], WRITE, FLUSH, RELEASE. Each one is a /dev/fuse read+write, a pool hand-off (fuse_callbacks.rs:99-115) and a shared commit-gate hold (fuse_callbacks.rs:126-130).",
+     "Why so many round trips? No negative-entry caching: lookup replies a plain error (fuse_callbacks.rs:394-413). No writeback cache, so FLUSH and RELEASE are separate synchronous requests. getxattr answers ENODATA (fuse_callbacks.rs:702-705), which the kernel does not cache. Init asks only ATOMIC_O_TRUNC and BIG_WRITES (fuse_callbacks.rs:321-335, vendor/fuser/src/lib.rs:113).",
+     "Why is each request not trivially cheap? Every mutating request appends and writes out its own journal record before the reply: Create filesystem.rs:3369, Write 3504, Flush 4415, Release 2068. That is 4 records and 8 pwrite syscalls per file under a global writer mutex (wal/journal.rs:139). Create also takes about 10 locks and does 2 redundant inode reads (filesystem.rs:3262 + 3228 for the parent, 5861 for the new inode).",
+     "Why is the journal written per request? PerOp writes each record into the journal before the reply, so a daemon crash loses no completed request (wal/per_op.rs:1-5, store.rs:606-623). There is no group commit across concurrent requests beyond what drain_held happens to pick up.",
+     "Why does the kernel not parallelize more? FUSE_PARALLEL_DIROPS is not requested, so same-directory lookups/creates are serialized in the kernel. Only 2 pool workers run on a 4-CPU runner (pool.rs:266-267)."
+    ],
+    "root_cause": "Request count per file (no negative dentry caching, no READDIRPLUS, separate FLUSH and RELEASE, likely per-write capability GETXATTR) times a fixed per-request cost (pool hand-off, gate, and a synchronous 2-pwrite journal write-out per mutating request). Metadata tree work is cheap (overlay hash maps; prolly flush only at 16,384 dirty entries, store.rs:91, 1113-1153).",
+    "evidence": "fuse_callbacks.rs:99-130, 321-335, 394-413, 677-714, 829, 864; handlers.rs:193-215, 290-335, 632-655; filesystem.rs:2068, 3228-3268, 3355-3381, 4415, 5843-5862; wal/journal.rs:137-147; storage/src/journal.rs:207-224; pool.rs:266-267; vendor/fuser/src/lib.rs:113"
+   },
+   {
+    "symptom": "A long write to one open file is never committed by the timer, so the journal (and crash replay) grows with the file size",
+    "whys": [
+     "Why no commit? The timer commits only if has_uncommitted_changes() is true (commit_timer.rs:152-154). That compares the store change counter with its value at the last commit (store.rs:1412-1414).",
+     "Why does the counter not move? Streaming writes go to the cell and the chunk store, not to the metadata store. The doc at filesystem.rs:2180-2186 says a write through an open handle does not move the change counter. Only flush/stamp_content (filesystem.rs:4204-4215) moves it.",
+     "Why does the journal grow? Every write appends its payload to the journal (filesystem.rs:3504). Only a commit's drop_before trims it (branch_log.rs:483-491, storage/src/journal.rs:271-296).",
+     "Why does it matter? A crash replays every record since the last cut through the handlers (oplog.rs:221-241, mount.rs:311), re-hashing all bytes. The journal also takes disk space and page cache equal to the data.",
+     "Why was it not caught? has_open_writes exists only for `root commit` (filesystem.rs:2180-2193). The timer does not use it, and no journal-size trigger exists (held_bytes is unused outside tests)."
+    ],
+    "root_cause": "The commit trigger tracks metadata mutations only, not journal bytes or open dirty streams. The full-data journal is therefore unbounded during long single-file writes.",
+    "evidence": "commit_timer.rs:37, 147-163; store.rs:1412-1414; filesystem.rs:2180-2193, 3504; wal/journal.rs:101-104 (held_bytes); oplog.rs:221-241"
+   },
+   {
+    "symptom": "Timed commits can stall all FUSE requests (the gate is held exclusively)",
+    "whys": [
+     "Why a stall? Every request holds the gate shared (fuse_callbacks.rs:126-130). The commit takes it exclusively (commit_timer.rs:113).",
+     "Why can the hold be long? Under the gate the cut ends the stream clone of every open file (stream finish + manifest node put, filesystem.rs:4268-4280, 2706-2716). It also re-logs pending and overlay bytes into the journal under the gate (filesystem.rs:4330-4384).",
+     "How much? Up to the 64 MiB dirty budget (filesystem.rs:166). Each byte is copied out (copy_out), encoded through the same ~4-copy chain and pwritten, in 1 MiB pieces (filesystem.rs:127, 4361-4373).",
+     "Why under the gate? The relog must reach the new log generation before any later request's record (filesystem.rs:4322-4329 comment)."
+    ],
+    "root_cause": "The relog of in-RAM dirty bytes and the stream ends run inside the exclusive gate hold. Its cost scales with dirty bytes (up to 64 MiB) and the number of open write handles.",
+    "evidence": "commit_timer.rs:104-123; filesystem.rs:127, 166, 4264-4389"
+   }
+  ],
+  "proposals": [
+   {
+    "title": "Single-buffer, single-syscall journal append",
+    "change": "Build the final framed record once. Pre-size one Vec with the 16-byte FileJournal head, the RECORD tag, the REC_OP tag and the oplog encoding, and write it with one pwrite (or pwritev of head+body) instead of two (storage/src/journal.rs:216-217). Let Record::encode take &[u8] for Write data instead of the owned data.to_vec() (filesystem.rs:3504). Remove the WalEntry::encode copy (wal/mod.rs:85-87) and the BranchLog concat (branch_log.rs:436), for example with an append_parts(&[&[u8]]) API. In drain_held (wal/journal.rs:123-131), write the whole batch with one pwritev.",
+    "expected_gain": "Per 1 MiB write: removes 3-4 memcpys + 3-4 allocations of 1 MiB (~0.3-0.5 ms/MiB, ~1-2% at the current rate, more once other costs fall) and 1 pwrite syscall per record. Per small file: 8 -> 4 pwrites (fewer with batching).",
+    "memory_impact": "Lowers peak transient allocation per in-flight write by about 3-4 MiB per worker at 1 MiB writes.",
+    "format_impact": "None. The bytes on disk are identical (same frame, same CRC).",
+    "risk": "Low. A partial write is already handled by set_len rollback (storage/src/journal.rs:218-222). Keep the same cut-at-first-bad-record semantics; existing journal tests cover them.",
+    "effort_days": 1.5
+   },
+   {
+    "title": "Commit trigger on journal bytes and open dirty streams",
+    "change": "In the commit timer loop (commit_timer.rs:152), also commit when the journal holds more than N bytes since the last cut (for example 256 MiB, from JournalLog pending/written counters) or when fs.has_open_writes() is true and the interval passed. Optionally add an early commit when the journal passes N between timer ticks.",
+    "expected_gain": "Bounds crash replay time and journal disk/page-cache use to about N bytes, not the file size. Each commit trims the journal (drop_before), so fdatasync at a later fsync covers less file growth.",
+    "memory_impact": "Lower page-cache pressure from a huge journal; no daemon RSS change.",
+    "format_impact": "None.",
+    "risk": "Low to medium: more frequent commits mean more cut stalls (see the relog stall) and about 7 fsyncs per commit. Tune N.",
+    "effort_days": 1
+   },
+   {
+    "title": "Ordered-mode logging for in-order streaming writes (no data in the journal)",
+    "change": "For in-order Streaming writes, do not log Op::Write with the payload. At fsync/flush: end the stream (already done in flush_cell), sync the content (packs) as the commit does at commit_timer.rs:104, then log one small record that names the stream root / manifest key and the size. Replay installs that key. Keep data records for pending/overlay (random) writes, or log them the same way after a rebase step.",
+    "expected_gain": "Removes the second on-disk copy of every sequentially written byte and the 5-copy log chain. If the disk is a significant share of the CI time, sequential write with conv=fsync could gain an estimated 1.3-2x. This needs profiling to confirm.",
+    "memory_impact": "Neutral to lower: no 1 MiB record buffers per write.",
+    "format_impact": "New journal record type (oplog Op variant). It needs a replay path; the old Write/Flush records stay readable. A journal left by a crash of the new binary cannot be replayed by an older binary (downgrade after crash). The store format (packs, trees) is unchanged.",
+    "risk": "Medium to high. Semantics change: today a completed WRITE survives a daemon crash (wal/per_op.rs:1-5). With this change, unfsynced streamed bytes survive only a crash after the next fsync or commit. POSIX allows this, but it is an owner call (one-way door for the durability contract). Ordering is subtle: the content must be durable before the record is synced.",
+    "effort_days": 7
+   },
+   {
+    "title": "Cut FUSE requests per file: negative entries, PARALLEL_DIROPS, READDIRPLUS",
+    "change": "(a) For lookup misses on writable non-following mounts, reply with a negative entry (ino 0) and TTL, so stat/open of absent names is cached. (b) On Linux, request FUSE_PARALLEL_DIROPS in init (fuse_callbacks.rs:321-335). (c) Implement readdirplus (vendor/fuser/src/lib.rs:1031) with FUSE_DO_READDIRPLUS/READDIRPLUS_AUTO, so `ls -l`/find -stat do not send one LOOKUP per entry. (d) Use fs.ttl() in create/mkdir/mknod/symlink/link/setattr replies (fuse_callbacks.rs:864, 900, 934, 977, 1028, 1171) for consistency.",
+    "expected_gain": "(c) about 2x fewer requests for listing+stat workloads. (a) saves 1 round trip per repeated miss (build tools, PATH lookups). (b) lets the 2+ workers run same-directory lookups at the same time. Estimate: +10-30% on metadata-heavy benchmarks.",
+    "memory_impact": "None in the daemon.",
+    "format_impact": "None.",
+    "risk": "Medium for (a) on following/shared mounts: a negative entry can hide a name another host made. Enable it only where the kernel is the only writer. Low for (b) and (d), since the stripes already serialize. (c) needs care with the dir cursor (filesystem.rs:5449-5484).",
+    "effort_days": 3
+   },
+   {
+    "title": "Fewer journal records per close",
+    "change": "On close, FLUSH is followed by RELEASE. When flush_cell installed the manifest and the release finds the cell clean with no write between them, the Flush and Release records are redundant as a pair. Log only one record: let release_write skip its Release record when the last record of this cell is a Flush with the same generation, or skip Flush when the handle is the last writer and a release is expected. Reuse the InodeMeta built in create_logged instead of re-reading it (filesystem.rs:5861), and pass the parent meta from live_dir to touch_dir (filesystem.rs:3262, 3228).",
+    "expected_gain": "Per small file: 4 -> 3 records (-2 pwrites, -1 pending/writer lock cycle), 2 fewer overlay lookups. Estimate: about 3-8% on create-heavy loads.",
+    "memory_impact": "None.",
+    "format_impact": "None for the encoding (fewer records of existing types). Replay must still give the same state: oplog.rs finish() releases leftover handles (oplog.rs:291-296), so a missing Release record is already handled at the end of replay. A later open of the same inode in replay must still see the handle released, so this needs analysis.",
+    "risk": "Medium: replay determinism (D-08 ordering). Needs replay tests for open-after-close sequences.",
+    "effort_days": 2
+   },
+   {
+    "title": "Move the relog out of the exclusive gate hold",
+    "change": "In commit_cut_begin_with (filesystem.rs:4264-4389), under the gate take only descriptors and reserve LSNs. Write the relog bytes (copy_out + journal writes) after the gate is released but before any new request record is written out. For example, hold the journal `writer` mutex until the relog is done, or reserve a contiguous LSN range in `pending` under the gate and fill it after.",
+    "expected_gain": "Shortens the worst gate hold by the relog time: up to 64 MiB of copy + pwrite, an estimated tens of ms per commit under heavy random writes. Tail latency gain only; small throughput gain.",
+    "memory_impact": "Same bound (dirty budget), held a bit longer.",
+    "format_impact": "None (same records, same order).",
+    "risk": "Medium: the ordering guarantee that relog records precede later requests must hold. The cell/step-token interplay needs loom or regression tests.",
+    "effort_days": 3
+   }
+  ],
+  "open_questions_for_profiling": [
+   "Trace the real FUSE request sequence per small-file create+write+close on the Linux CI (SLICEFS_FUSE_TRACE=1, fuse_callbacks.rs:45-62, or strace -f on /dev/fuse). Does a security.capability GETXATTR come before each WRITE (getxattr returns ENODATA, fuse_callbacks.rs:702-705), and does a LOOKUP miss come before each CREATE?",
+   "What max_write did the kernel accept (FUSE_MAX_PAGES via vendor/fuser/src/lib.rs:131-137)? 128 KiB or 1 MiB writes changes the per-MiB request and journal-record count by 8x.",
+   "How big is the journal file after the 64 MiB dd conv=fsync run, and how long does the final fdatasync take (perf trace on sync_data, storage/src/local.rs:44-48)? This confirms the 2x disk-byte estimate.",
+   "What share of per-WRITE CPU time is the journal path (Record::encode, WalEntry::encode, concat, crc32c, pwrite) vs the content path (stream push/hash/pack)? Use perf record on the release daemon.",
+   "Commit-timer log lines: hold_ms and relog_bytes (commit_timer.rs:158-160, filesystem.rs:4387) under the random 1 MiB write benchmark. How long does the exclusive gate stall requests?",
+   "Contention on the journal `writer` mutex (wal/journal.rs:139) and the commit gate with 2+ workers: run a lock-stats build (feature lock-stats, Site::WalWriter/WalPending) during the 2-worker write test.",
+   "During a long single-file dd, does the commit timer ever commit after the first tick (expected no, per commit_timer.rs:152 and filesystem.rs:2180-2186)? How long is crash replay for a 1+ GB journal?",
+   "Are glibc malloc mmap/munmap calls and page faults visible for the 1 MiB per-request Vec allocations (5 per WRITE), or does the dynamic mmap threshold absorb them after warm-up?"
+  ]
+ },
+ {
+  "summary": "Lane: the READ path, from code reading only. Nothing was built or run.\n\nPath: FUSE read (crates/slicefs/src/fuse_callbacks.rs:451-477) -> pool.submit (pool.rs:430-460; default workers = cpus/2 clamped to 1..8, so 2 on the 4-CPU runner, and 1 on macOS, pool.rs:270-278) -> serve: shared commit gate (fuse_callbacks.rs:131-142) -> read_handle/test_read (filesystem.rs:4167-4172, 4068-4160). The cell is checked for an open writer. With no writer, meta.get_manifest(ino) runs on EVERY request (filesystem.rs:4153-4155). That is a prolly lookup (cached, pmap.rs:80-81, 384-388) plus an uncached chunk-store object read of the manifest page (manifest_pages.rs:170 -> store_io.rs:113-114 -> ChunkStore::read). Then read_root (filesystem.rs:3182-3207): a per-inode Reader map that holds at most 64 entries and is cleared whole (3190-3192). A failed try_lock opens a private, cold Reader (3197-3199). FileReader::read (chunk-store/src/file.rs:436-485): 16-node cache cleared whole (file.rs:400, 425-428) and a cache of ONE chunk (file.rs:471-477). Chunks are fetched one id per call (file.rs:472). ChunkStore::read (engine.rs:587-595) -> slot RwLock (engine.rs:413-419) -> Writer::get_many (writer.rs:1117-1150). That path locks the open-pack mutex, checks the in-RAM open packs (from_buffer, writer.rs:2384-2407), then locks the flight mutex and clones the Arcs of the sealed packs. Then read_located (reader.rs:522-560) -> Writer::place, which runs the index lookup UNDER the writer state mutex (writer.rs:267-270). For runs in scratch files, FileRun::block does an uncached pread, a short hash and a decode of a whole block on each lookup (index.rs:412-436, 489-505). The bloom page and fence pages go through the 16 MiB PageCache (index.rs:69, 316-341, 395-405). Then read_pack: a zeroed vec! per read (reader.rs:584) and pack_file. pack_file does a linear search of a 64-entry Vec under a mutex, and every 64th call it fstats all 64 open files (shared_dir.rs:59, 184-224). Then pread (shared_dir.rs:395-408). check (pack.rs:165-180): kind 0 is a to_vec copy, kind 1 is zstd::bulk::decompress with a new DCtx on each call. Then a full BLAKE3 (default, object-core/src/hash.rs:158) of every object on every read. Back up: extend_from_slice into the reply Vec, allocated per request with capacity = request size (file.rs:438, 479). Last, writev to /dev/fuse (vendor/fuser/src/channel.rs:144-153; fuser adds no copy, reply.rs:209-211).\n\nCorrection to the premise: \"index cache 32 KiB\" is wrong. store.rs:316 index_in_ram = 32<<10 is 32768 ENTRIES held in the RAM map. The index page cache is DEFAULT_CACHE = 16 MiB per index (index.rs:69, store.rs:317). Tuning::for_chunk_max changes only max_object and pack_bytes (store.rs:386-397), and slicefs overrides only zstd_level (open.rs:66).\n\nKernel side: INIT_FLAGS on Linux = ASYNC_READ|BIG_WRITES, plus MAX_PAGES when the kernel offers it (vendor/fuser/src/lib.rs:113, 131-137). On macOS there is no BIG_WRITES by default (lib.rs:123-128), but slicefs adds it (fuse_callbacks.rs:332). max_readahead is the kernel's own value: fuser copies it (lib.rs:411-424, session.rs:484-490) and slicefs never calls set_max_readahead. max_background = 16 (lib.rs:421). No FOPEN_KEEP_CACHE on a writable mount (filesystem.rs:1893-1901). Without it the kernel drops the inode's page cache at each open, so every re-read goes through FUSE again. TTL = 1 s (filesystem.rs:2592). No AUTO_INVAL_DATA, no splice, no passthrough. The vendored fuser does have passthrough (vendor/fuser/src/passthrough.rs). No pack mmap exists anywhere.\n\nLinux glibc daemon: M_MMAP_THRESHOLD is fixed at 128 KiB (alloc_tune.rs:10, 29-35; called at mount.rs:1344). So each reply buffer of 128 KiB or more is a fresh mmap: a zero-fill fault on every 4 KiB page, then munmap with a TLB shootdown, since the process has many threads. That happens on every FUSE read.\n\nPer-MiB cost model for sequential reads of a committed file. R = FUSE request size, C = average chunk size (4/8/32 KiB profile, so C ~ 8 KiB). FUSE round trips = 1 MiB/R: 8 if R = 128 KiB, 1 if R = 1 MiB. Each round trip costs a /dev/fuse read, a box, a queue mutex and condvar wake (pool.rs:441-460), the gate, a cell lookup, a prolly lookup, the readers mutex, the reader mutex and a writev. Object reads = 1 MiB/C + 1 MiB/R (manifest pages) + nodes: about 128 + 8 = 136. Per object read: about 7 lock acquisitions (slot RwLock, open mutex, flight mutex, state mutex, 1-3 PageCache mutexes, pack-files mutex), so about 950 per MiB. Syscalls, in the benchmark: 1 pack pread per object, so about 136 per MiB, plus about 1 amortized fstat (64 fstats per 64 reads). At scale (index past 32Ki entries, so runs in scratch files): +1 index pread per object, so about 270 per MiB. Plus 2/R mmap/munmap and 2/R FUSE syscalls. Allocations: about 8-10 per object (out vec, rest/wanted vecs, BTreeMap, at vec, zeroed buf, result vec, DCtx ~95 KiB for zstd objects, block buf + decoded Vec of 64 entries at scale), so about 1,100-1,400 per MiB. Page faults: 256 per MiB for the reply buffers. Copies of each data byte: page cache -> pack buf (pread), buf -> result (to_vec or decompress), result -> reply Vec (extend_from_slice), reply -> kernel (writev), kernel page cache -> app. That is 5 copies, against 1 for a direct read of the disk page cache. Each byte is also hashed once (BLAKE3) and, for compressible data, decompressed once. One more cost: a chunk across a request boundary is fetched, checked and hashed twice when the reader cache is lost (contention, the 64-inode clear, or a root change).\n\nRough CPU estimate (not measured): BLAKE3 0.3-0.5 ms/MiB; copies about 0.4 ms; 136 object fetches at about 3-8 us each, 0.4-1.1 ms; faults 0.06-0.25 ms; FUSE trips 0.1-0.25 ms. Total about 1.5-2.5 ms/MiB per worker, which is about 400-650 MiB/s per worker. That matches 571-1280 MiB/s with 2 workers plus async readahead. A page-cached direct read is about 0.1-0.2 ms/MiB, so the 10-20% target is not reachable for warm reads unless the kernel page cache keeps the data (KEEP_CACHE) and per-byte work drops a lot.\n\nBenchmark vs scale: with 64 MiB files the index is probably all in the RAM map (index.rs:564-569), and recently written data may still be in the open or sealed packs in RAM (no pread). Index block preads and multi-run lookups are an at-scale cost.\n\nRandom reads (no figure was measured): each small random request pays a manifest-page read, a whole chunk fetch (up to 32 KiB for a 4 KiB read, so up to 8x amplification plus hashing), and node reloads after the 16-node cache is cleared (leaf nodes are 64 to LEAF_ENTRIES entries, cut 1 in 512, file.rs:37-46, 331). Rewrites (splice) reuse untouched entries and nodes without reading them (copy_old, file.rs:774-792), so only chunks near the edits are read back, through the same one-id path.\n\nRead while writing: reading a Streaming file with an open write handle calls finish() on a clone of the writer on EVERY read (filesystem.rs:4128-4131). That puts nodes, makes a new root and so throws away the per-inode Reader (filesystem.rs:3200-3202).",
+  "five_whys": [
+   {
+    "symptom": "Sequential read tops out near 0.5-1.3 GB/s even when the pack data is in the OS page cache, far above the 10-20% overhead target",
+    "whys": [
+     "Why? Each MiB costs about 136 separate object fetches, and each one goes through locks, an index lookup, a pread, a check and allocations.",
+     "Why one fetch per object? FileReader::read walks the tree and calls store.read(&id) for one chunk at a time (chunk-store/src/file.rs:465-477).",
+     "Why not batched? ChunkStore offers only read(id) and get(id) (engine.rs:587-602). The engine's batch path, Writer::get_many with coalescing of nearby objects (reader.rs:564-596, read_gap 64 KiB / read_bytes 8 MiB at store.rs:321-322), is never reached with more than one id from the file path.",
+     "Why does that matter? Fixed per-object costs (slot RwLock, open and flight mutexes, the state mutex in place(), PageCache mutexes, the pack-files mutex, a zeroed buffer, a result Vec, pread) repeat for every ~8 KiB chunk, when they could be paid once per FUSE request.",
+     "Root: the read API is object-at-a-time, built for metadata and node reads, and the FUSE read path reuses it without a range or batch layer."
+    ],
+    "root_cause": "No batched or range read API from FileReader to the engine: per-object fixed costs are paid for each ~8 KiB chunk instead of once per request.",
+    "evidence": "chunk-store/src/file.rs:436-485 (store.read at 472); engine.rs:587-595; storage-engine/src/writer.rs:1108-1150 (get_many exists, get wraps it with one id); reader.rs:522-596 (coalescing in read_pack only helps when several ids are passed)."
+   },
+   {
+    "symptom": "Every FUSE read request does an extra object read even when the file did not change",
+    "whys": [
+     "Why? test_read falls back to self.meta.get_manifest(ino) on every request when no writer cell exists (filesystem.rs:4151-4156).",
+     "Why is that an object read? get_manifest = prolly lookup of the digest (cached) + load_manifest -> walk_pages -> get_object -> ChunkStore::read of the manifest page (metadata/src/store.rs:1748-1751, manifest_pages.rs:160-170, store_io.rs:113-114).",
+     "Why is it not cached? The per-inode Reader cache (filesystem.rs:3182-3207) is keyed by the root, but the root is found again before that cache is consulted, and the engine caches no object (engine.rs:7-8).",
+     "Why does it cost much? For R = 128 KiB it is 8 extra lock-heavy fetches with pread + BLAKE3 per MiB (about 6% more object reads). For 4 KiB random reads it is 1 extra fetch per request, nearly double the object reads.",
+     "Root: the content root of an inode is not kept beside the inode (in the open handle or Reader map) together with a generation or version check."
+    ],
+    "root_cause": "No cache of ino -> content root: every read re-resolves the manifest page through the chunk store.",
+    "evidence": "filesystem.rs:4151-4156; metadata/src/store.rs:1748-1751; metadata/src/manifest_pages.rs:170; metadata/src/store_io.rs:113-114."
+   },
+   {
+    "symptom": "Each FUSE read pays page faults and mmap/munmap syscalls for its reply buffer, and the reply data is copied once more than needed",
+    "whys": [
+     "Why? FileReader::read allocates a new Vec with capacity = request size (file.rs:438) and extends it chunk by chunk (file.rs:479).",
+     "Why do faults happen? On Linux glibc the daemon fixes M_MMAP_THRESHOLD at 128 KiB (alloc_tune.rs:10, 29-35, mount.rs:1344). Allocations of 128 KiB or more get their own mmap, are zero-filled on first touch (32 faults per 128 KiB, 256 per MiB) and are unmapped on free, with a TLB shootdown because the process has many threads.",
+     "Why a fixed threshold? It was set on purpose to stop RSS from growing per arena (alloc_tune.rs:1-7, Phase 21), which trades CPU for memory on every big transient buffer.",
+     "Why is the extra copy there? The API returns an owned Vec<u8> (content.rs:496-498, filesystem.rs:4167), not a write into a caller buffer, and check() returns a new Vec too (pack.rs:174-177). So data goes buf -> result -> reply Vec -> kernel.",
+     "Root: the read API returns owned Vecs at every layer, with no reusable per-worker reply buffer or read_into(&mut [u8])."
+    ],
+    "root_cause": "Owned-Vec read API plus a fixed 128 KiB mmap threshold: a fresh mmap'd reply buffer on each request and 2 extra user-space copies of each byte.",
+    "evidence": "chunk-store/src/file.rs:438, 479; storage-engine/src/pack.rs:174-177; storage-engine/src/reader.rs:584; slicefs/src/alloc_tune.rs:10, 29-35; fuse_callbacks.rs:466-469."
+   },
+   {
+    "symptom": "Re-reading a file (a second dd, a build reading sources again) goes through FUSE and the full chunk path again",
+    "whys": [
+     "Why? On a writable mount open replies with no FOPEN_KEEP_CACHE (filesystem.rs:1893-1901), so the kernel invalidates the inode's page cache at every open.",
+     "Why is it not set? A writable mount cannot be sure that the file did not change since the pages were cached, so the safe default was taken; only fixed-commit mounts get KEEP_CACHE.",
+     "Why can't the mount know that? It can: all changes on a local mount go through this daemon (write cells, setattr, commit_cut). But there is no per-inode content version compared at open, and no notify_inval_inode on change.",
+     "Why does it matter? A page-cache hit costs about 0.1 ms/MiB; the FUSE path costs about 1.5-2.5 ms/MiB of daemon CPU.",
+     "Root: no use of the kernel page cache as the read cache on writable mounts (no KEEP_CACHE with invalidation, no AUTO_INVAL_DATA; TTL 1 s at filesystem.rs:2592)."
+    ],
+    "root_cause": "Kernel page cache not kept across opens on writable mounts, so warm reads always pay the full user-space cost.",
+    "evidence": "slicefs/src/filesystem.rs:1893-1901, 2592; fuse_callbacks.rs:321-335 (init asks only for ATOMIC_O_TRUNC and BIG_WRITES)."
+   },
+   {
+    "symptom": "Parallel readers (kernel async readahead, 2-8 workers) re-read tree nodes and chunks, and index lookups serialize",
+    "whys": [
+     "Why? With ASYNC_READ (vendor/fuser/src/lib.rs:113) and a worker pool, readahead requests for the same inode run at the same time. The second request fails try_lock on the per-inode Reader and opens a private Reader with empty node and chunk caches (filesystem.rs:3197-3199).",
+     "Why does that cost? The private Reader loads the root node (a full fetch, decode and hash) and every interior node on the path again, and it is thrown away. The chunk on the boundary between two requests is fetched twice.",
+     "Why do index lookups serialize? Writer::place runs index.find while holding the writer state mutex (writer.rs:267-270). At scale find does a scratch-file pread + short_hash + decode of 64 entries (index.rs:412-436, 489-505) under that mutex. Writers' dedup checks take the same mutex inside the open-pack lock (writer.rs:1190-1193, 401-413).",
+     "Why are the caches so small and all-or-nothing? NODE_CACHE = 16, cleared whole (file.rs:400, 425-428); readers map = 64, cleared whole (filesystem.rs:3190-3192); one chunk per Reader (file.rs:396).",
+     "Root: caches are private to one Reader and not shared or bounded by bytes, and the index find holds a global mutex across I/O."
+    ],
+    "root_cause": "Per-Reader private caches with a try_lock fallback to a cold Reader, plus index I/O done under the writer state mutex.",
+    "evidence": "slicefs/src/filesystem.rs:3182-3207; chunk-store/src/file.rs:393-433; storage-engine/src/writer.rs:267-270, 401-413; storage-engine/src/index.rs:412-436, 489-505."
+   },
+   {
+    "symptom": "Each byte read costs a full cryptographic hash, and each zstd object costs a decompression context allocation",
+    "whys": [
+     "Why? pack::check hashes every object read with the store hasher (BLAKE3 by default) and compares it with the id (pack.rs:165-180).",
+     "Why on every read? The engine caches nothing (engine.rs:7-8), so there is no set of verified objects, and the trust boundary is each read, not the ingest of a pack.",
+     "Why the DCtx cost? zstd::bulk::decompress makes a new decompression context on each call (pack.rs:176), instead of a reused per-thread Decompressor.",
+     "Why does it matter? BLAKE3 at about 2-3 GB/s on 8 KiB inputs costs about 0.3-0.5 ms/MiB, about 15-25% of the current per-MiB CPU, and is larger than the whole 10-20% budget of a direct disk read.",
+     "Root: integrity is checked at read time on every read, with no option to check at ingest or scrub, and no 'already checked' memo."
+    ],
+    "root_cause": "Hash check on every object read (a design choice for untrusted, decentralized packs) and a decompression context built per call.",
+    "evidence": "storage-engine/src/pack.rs:165-180; chunk-store/src/engine.rs:7-8; object-core/src/hash.rs:158."
+   },
+   {
+    "symptom": "Reading a file that is open for writing (Streaming mode) is expensive and grows with the content written",
+    "whys": [
+     "Why? test_read clones the writer stream and calls finish() on each read whose range starts below the streamed end (filesystem.rs:4112, 4128-4131).",
+     "Why expensive? finish() puts the manifest nodes into the chunk store and gives a new root key.",
+     "Why does it also lose the cache? read_root sees a new root and reopens the per-inode Reader (filesystem.rs:3200-3202), so the node and chunk caches are lost on every read.",
+     "Why is it designed so? It makes reads consistent without blocking the writer, but it pays O(tree) puts on every read.",
+     "Root: no read path over the in-progress writer state that does not materialize a root."
+    ],
+    "root_cause": "Read-your-writes on a Streaming file is done by finishing a clone of the stream for each read.",
+    "evidence": "slicefs/src/filesystem.rs:4091-4135, 3200-3202."
+   }
+  ],
+  "proposals": [
+   {
+    "title": "Batched range read: FileReader gets all chunk ids of a request and calls get_many once",
+    "change": "Add ChunkStore::read_many(&[ObjectId]) that wraps Writer::get_many / Reader::get_many (writer.rs:1117, reader.rs:401). In FileReader::read (file.rs:436-485), collect the level-0 entries that cover [offset, end) first (skip zero chunks and the cached chunk), then fetch them in one call. read_pack then merges nearby objects into one pread (reader.rs:564-575). Keep the per-request bytes bounded (request size + 1 max chunk).",
+    "expected_gain": "For R=128 KiB, C=8 KiB: about 136 -> 8-16 engine calls per MiB; preads about 128 -> 8 per MiB (objects of one file are mostly next to each other in a pack); lock acquisitions about 950 -> about 100 per MiB; allocations about -80%. Estimated 20-35% less daemon CPU per MiB on warm sequential reads.",
+    "memory_impact": "Bounded by the request (at most R + one max chunk of stored bytes, about 1 MiB + 32 KiB with the default profile, up to 16 MiB with big-chunk profiles; clamp with read_bytes).",
+    "format_impact": "none",
+    "risk": "Low: get_many already exists and is tested. Watch the order of results and the Missing/relocate paths for a batch.",
+    "effort_days": 2
+   },
+   {
+    "title": "Cache ino -> content root; stop reading the manifest page on every request",
+    "change": "Keep the content root in the per-inode Reader map, or in the open handle at open time, with the metadata tree generation (pmap.rs:396-398) or a per-inode version that write/setattr/commit bump. In test_read (filesystem.rs:4151-4156), use the cached root when the version matches; otherwise call get_manifest.",
+    "expected_gain": "Removes 1 object fetch (index lookup + pread + hash + allocations) per FUSE request: about 8/MiB at R=128 KiB (about 6%), about 50% of object reads for 4 KiB random reads, and 1 of 3 fetches for each small-file read.",
+    "memory_impact": "33 bytes + version per cached inode, bounded by the existing 64-entry map (or by open handles).",
+    "format_impact": "none",
+    "risk": "Medium: a stale root after a truncate/setattr/rename-over/commit would serve old data. Needs one invalidation point, and tests for each mutation path.",
+    "effort_days": 1.5
+   },
+   {
+    "title": "Write reads into a reused reply buffer (read_into) and decompress straight into it",
+    "change": "Add FileReader::read_into(&mut [u8]) and pack::check_into (decompress into the target slice, hash the slice) for whole chunks inside the range. Keep a per-worker reusable reply buffer (thread-local Vec, capacity kept between requests, released after idle) and pass it to reply.data. Use a per-thread zstd Decompressor instead of bulk::decompress (pack.rs:176).",
+    "expected_gain": "Per FUSE request: -1 mmap, -1 munmap (+ TLB shootdown), -R/4 KiB page faults (256/MiB); -1 to -2 full user-space copies per byte (5 -> 3); no DCtx allocation per zstd object. Estimated 10-20% of daemon CPU per MiB.",
+    "memory_impact": "+1 reply buffer per worker (R, up to 1 MiB; at most 8 workers, so at most 8 MiB, released after idle). This must fit the Phase 21 RSS goals (alloc_tune.rs:1-7).",
+    "format_impact": "none",
+    "risk": "Low-medium: a partial chunk at a range edge still needs a scratch buffer; the corruption check must still run before the bytes are sent.",
+    "effort_days": 2
+   },
+   {
+    "title": "Use the kernel page cache on writable mounts: FOPEN_KEEP_CACHE with explicit invalidation",
+    "change": "In open_flags (filesystem.rs:1893-1901), return FOPEN_KEEP_CACHE on writable non-following mounts when the inode's content version is the same as at the last open. Call notify_inval_inode (vendor fuser notify.rs) on every content change that does not come through the kernel's own write path (commit replay, following, setattr from another handle, etc.). Optionally ask for FUSE_AUTO_INVAL_DATA, and raise attr/entry TTL for inodes with no change.",
+    "expected_gain": "Warm re-reads are served by the kernel at page-cache speed (about 5-10 GB/s), with 0 FUSE trips and 0 daemon CPU. This is the only path on this list that can meet a 10-20% overhead target for warm reads.",
+    "memory_impact": "Kernel page cache (reclaimable, not daemon RSS).",
+    "format_impact": "none",
+    "risk": "Medium-high: stale reads if any change path misses its invalidation (multi-mount, following, write-log replay, GC rehash). On macOS FUSE-T, behaviour must be checked separately.",
+    "effort_days": 3
+   },
+   {
+    "title": "Index lookup without the writer state mutex, and cache index data blocks",
+    "change": "In Writer::place (writer.rs:267-270), clone the Arc of the runs and the packs list under the lock, then run find without the lock. Let FileRun::block (index.rs:412-436) read through the existing PageCache (budget 16 MiB, index.rs:69), or cache decoded blocks, so a warm lookup does no pread.",
+    "expected_gain": "At scale (more than 32Ki objects): -1 pread + short_hash + 64-entry decode per object (about 128 syscalls/MiB). Reads stop serializing behind each other and behind writers' dedup checks. The scaling of 2-8 workers improves.",
+    "memory_impact": "Within the existing 16 MiB per-index PageCache budget (no new bound).",
+    "format_impact": "none (the index is rebuilt at open; scratch files only, index.rs:1-3)",
+    "risk": "Medium: index mutation (add/settle, index.rs:550-562) must swap runs atomically (Arc snapshot); a GC relocate must stay correct.",
+    "effort_days": 2
+   },
+   {
+    "title": "Shared, byte-bounded node cache; no cold-Reader fallback; LRU instead of clear-all",
+    "change": "Replace the per-Reader NODE_CACHE (file.rs:400, 425-428) and the try_lock fallback (filesystem.rs:3197-3199) with a process-wide LRU of Arc<Node>, bounded by bytes (for example 4-8 MiB), plus a small shared LRU of recent chunks (for example 2 x max chunk per worker) so boundary chunks are not fetched twice. Make the readers map LRU, not clear-all at 64 (filesystem.rs:3190-3192).",
+    "expected_gain": "Concurrent readahead on one file stops reloading the root and interior nodes; random reads of files over about 64 MiB stop thrashing nodes; boundary chunks are fetched once. Gain depends on concurrency and access pattern; to be measured.",
+    "memory_impact": "+ a fixed configured budget (a few MiB); must be byte-bounded because chunks can be up to 16 MiB.",
+    "format_impact": "none",
+    "risk": "Low.",
+    "effort_days": 1.5
+   },
+   {
+    "title": "Request bigger FUSE reads",
+    "change": "In init (fuse_callbacks.rs:321-335), call config.set_max_readahead(max) (vendor/fuser/src/lib.rs:536-546). Document or set the bdi read_ahead_kb of the mount. Check with fuse_trace (fuse_callbacks.rs:465) which sizes the kernel actually sends.",
+    "expected_gain": "If requests are 128 KiB now: 8 -> 1-2 FUSE round trips per MiB, fewer manifest re-resolves, more effective batching (proposal 1).",
+    "memory_impact": "Reply buffers up to 1 MiB per in-flight read.",
+    "format_impact": "none",
+    "risk": "Low; the kernel may cap it at the bdi readahead, and macOS FUSE-T has its own limits.",
+    "effort_days": 0.5
+   },
+   {
+    "title": "pack_file: hash map and event-driven close of removed packs",
+    "change": "Replace the linear scan over a 64-entry Vec and the fstat of all 64 files on every 64th call (shared_dir.rs:184-224) with a HashMap plus LRU. Close removed packs from remove/forget (already at shared_dir.rs:227-230) or on a timer, not inline on the read path.",
+    "expected_gain": "About -1 fstat syscall per object read amortized (about 130/MiB), and a shorter critical section on the pack-files mutex.",
+    "memory_impact": "none",
+    "format_impact": "none",
+    "risk": "Low: packs removed by another process (collector) are found only by the timer; disk space comes back a little later.",
+    "effort_days": 0.5
+   },
+   {
+    "title": "Optional: check hashes at ingest/scrub, not on every local read",
+    "change": "Owner decision. Add a mode (for example --verify-reads=always|first) where objects from local packs written or checked by this host skip the BLAKE3 recompute in pack::check (pack.rs:179), and scrub covers bit rot. Packs from peers are always checked.",
+    "expected_gain": "-0.3-0.5 ms/MiB (about 15-25% of current per-MiB CPU on warm reads).",
+    "memory_impact": "none (or a small bitmap/set per pack for 'first')",
+    "format_impact": "none",
+    "risk": "High in principle: local corruption is no longer seen at read time. Conflicts with the global/decentralized integrity goal, so it must stay opt-in.",
+    "effort_days": 1
+   },
+   {
+    "title": "mmap of local pack files for reads (local backend only)",
+    "change": "For the SharedDir backend only (the pack backend is a trait; storage-s3 exists), map sealed packs read-only and serve kind-0 objects from the mapping: hash and copy straight into the reply buffer, with no pread and no zeroed buffer.",
+    "expected_gain": "-1 syscall and -1 copy per object read; with proposal 1 the gain is smaller (preads already about 8/MiB).",
+    "memory_impact": "Mapped file pages count in RSS (shared/file-backed), which makes the 'peak RSS about 50 MiB' metric worse even though the pages are reclaimable. Address space about 32 MiB x open packs.",
+    "format_impact": "none",
+    "risk": "Medium: SIGBUS if a pack file is truncated (packs are written whole and freed whole, so it is unlikely). Interacts with GC unlink (the mapping keeps the space busy).",
+    "effort_days": 3
+   },
+   {
+    "title": "Read-while-writing without finishing a clone of the stream",
+    "change": "In test_read (filesystem.rs:4128-4131), serve reads of the streamed prefix from the writer's committed part plus its in-RAM tail (or from the last flushed root plus pending bytes), not from Stream::finish of a clone on every read.",
+    "expected_gain": "Removes O(tree) node puts per read during a write, and keeps the per-inode Reader cache valid. Matters for tail -f, checksumming while copying, and tools that read back.",
+    "memory_impact": "none",
+    "format_impact": "none",
+    "risk": "Medium: consistency with pending out-of-order parts (filesystem.rs:4091-4113).",
+    "effort_days": 2
+   },
+   {
+    "title": "Not recommended now: FUSE passthrough / splice",
+    "change": "FUSE passthrough (vendor/fuser/src/passthrough.rs, BackingId) maps a whole file to one plain backing fd. SliceFS content is deduplicated, often zstd chunks spread over packs, so passthrough would need a full materialized copy of each file, which goes against the low-memory/no-copy goals. Splice/vmsplice could only skip one copy for kind-0 chunks, and the hash check still reads every byte.",
+    "expected_gain": "Passthrough: native speed, but only for materialized files. Splice: about 1 copy per byte.",
+    "memory_impact": "Passthrough: disk/page cache for a materialized copy.",
+    "format_impact": "none (a materialized cache is outside the store)",
+    "risk": "High complexity for small gain; Linux-only (6.9+ for passthrough).",
+    "effort_days": 5
+   }
+  ],
+  "open_questions_for_profiling": [
+   "What FUSE read request sizes R does the kernel actually send on the CI runner for dd bs=1M? Count with fuse_trace (fuse_callbacks.rs:465) or bpftrace on fuse_send_read. R decides the per-MiB FUSE trips, manifest re-resolves and mmap/munmap counts.",
+   "Was the benchmark data compressible (zstd kind 1) or random (kind 0, a to_vec copy)? This decides whether the DCtx/decompress cost or the extra copy dominates.",
+   "How many index runs live in scratch files at bench time, and how many lookups hit Run::Mem vs FileRun::block (index.rs:489-505)? Is the benchmark's read data still in the open or sealed packs in RAM (writer.rs:1121-1140)?",
+   "perf record of a warm sequential read: the share of BLAKE3, memcpy, page faults (from the mmap'd reply Vec under M_MMAP_THRESHOLD=128K), futex, and pread/fstat syscalls.",
+   "How often does read_root hit the try_lock fallback (filesystem.rs:3197-3199) with 2 workers + ASYNC_READ? Add a counter.",
+   "Hit rate of FileReader's single-chunk cache and of the 16-node cache on sequential and random reads of files larger than 64 MiB.",
+   "Was the 571 vs 1280 MiB/s spread caused by cold vs warm OS page cache of the pack files, or by kernel page-cache invalidation at open (no KEEP_CACHE)? Run a second read of the same file and compare.",
+   "Random-read throughput (4 KiB and 128 KiB, O_DIRECT and buffered) was not measured. Measure it to check the amplification model: whole chunk fetch + hash per small read, plus a manifest-page fetch.",
+   "Lock wait times for the writer state mutex and the open-pack mutex during mixed read+write (the lock-stats feature, chunk-store/src/lock_stats.rs).",
+   "macOS FUSE-T: request size, worker count = 1 (pool.rs:272-278), and whether KEEP_CACHE semantics carry over."
+  ]
+ },
+ {
+  "summary": "RIVAL-ARCHITECT VIEW (read-only, static counts; no timings invented).\n\nThe current design cannot reach 10-20% overhead by tuning. It has four structural reasons:\n(1) Every payload byte goes to disk twice. The default WAL is per-op (mount.rs:548-553). Each FUSE write logs `Op::Write` with the full payload (filesystem.rs:3502-3505, oplog.rs:157), and the same bytes later go into a pack (writer.rs:1264, shared_dir.rs:317). fsync makes data durable through the journal only (handlers.rs:352-358, journal.rs:157-167). The open pack stays in RAM until it holds 32 MiB (store.rs:313).\n(2) Content-defined chunking, BLAKE3 and zstd run on the FUSE request thread, under the per-file step token (filesystem.rs:2847-2866, 3529-3535, 3631-3633; file.rs:202-213, 297-321; writer.rs:959-967). dd waits for each write (no writeback cache: fuse_callbacks.rs:323-333). So one file uses one core, with no pipelining.\n(3) Every 32 MiB, the request that fills the pack does the upload in line (writer.rs:1271 -> 1372 -> 1504). The upload hashes the whole pack again (writer.rs:1523, pack.rs:76-77), then runs write + sync_all + rename + dir fsync + rename (shared_dir.rs:310-341). It holds a process-wide pack mutex for the whole sequence (shared_dir.rs:311).\n(4) Reads go one chunk at a time. FileReader calls store.read per chunk (file.rs:471-472), so the coalescing in read_pack (reader.rs:569-578, read_gap 64 KiB / read_bytes 8 MiB, store.rs:320-321) never applies. With the default 4/8/32 KiB profile (object-core lib.rs:63-65, 88) this is about 128 preads, 128 BLAKE3 verifies (pack.rs:179) and 3-4 copies per MiB.\n\nPer-MiB write cost: 1 MiB FUSE write, Linux, 4 CPUs -> 2 workers (pool.rs:266-277), about 128 chunks.\n- Payload memory passes: about 9-10. In order: pool to_vec (fuse_callbacks.rs:829), Op::Write to_vec (filesystem.rs:3504), Enc extend (oplog.rs:99), WalEntry::encode (wal/mod.rs:85-87), BranchLog concat (branch_log.rs:436), journal pwrite (journal.rs:214-217), FileWriter block append (file.rs:236), copy-on-clone of the last shared 1 MiB block, because stream_step clones the stream on every write (filesystem.rs:2847; file.rs:239-242), open-pack extend (writer.rs:1264), pack pwrite (shared_dir.rs:317).\n- Full-data compute passes: FastCDC, BLAKE3 per chunk, BLAKE3 over the whole pack, zstd-1 on every chunk even when the result is dropped (pack.rs:145-150), crc32c of the journal record (journal.rs:68).\n- Syscalls: 2 journal pwrites per write. About 1/16 of a pack upload per MiB, each upload with 2 fsyncs + dir ops. One sync_data of the whole journal at the user fsync.\n- Lock acquisitions: about 5 per chunk on the put path (engine.rs:417; writer.rs:960, 1200, 1202, 1269), about 640 per MiB, plus the handle, cell, WAL pending/writer and FileJournal locks per write.\n- FUSE: 1 round trip per write.\n- Disk bytes: 2x.\n\nFileJournal holds its state mutex across sync_data (journal.rs:198, 229-236). So one fsync blocks every other request's log append. This, plus the pack mutex, is a likely cause of the weak 2-worker scaling.\n\nRandom writes measured faster than sequential. The overlay path only copies into RAM extents (filesystem.rs:3581; overlay.rs:1-12) and leaves the splice to the flusher. This is a hint, not proof, that moving chunking off the request path pays.\n\nRadical direction:\n(A) DATA-ONCE: local staging packs become the data log. The journal carries references (DataRef), not payloads.\n(B) An async chunk pipeline off the request path, parallel BLAKE3+zstd, with a bounded queue that spills to the raw log.\n(C) Linux FUSE surface: writeback cache, more FUSE threads, readahead.\n(D) Read path: batched get_many, buffer reuse, and an optional passthrough cache of materialized plain files.\n(E) Group-commit journal and a narrower pack mutex.\n(F) A batched put API.\n\nThe main blockers are in the code:\n- A pack's name is the hash of its sealed bytes (writer.rs:1523), so a pack cannot be appended to and synced bit by bit in the shared store.\n- GC keeps uncommitted packs only above the floor of a live lease (collect.rs:730, 1297; floor_of 766-768). Dead leases are ended at takeover (branch_log.rs:331-339), and temp/*.part files of dead writers are removed (shared_dir.rs:410-425). So staging must sit outside the shared store, next to the branch journal, and become a shared pack only before the commit that covers it.\n- Format 11 covers packs, snapshots, commits and refs (header.rs:52-57). Pack bytes stay unchanged. The new journal op tag needs an incompat flag (header.rs:135), or older binaries must refuse a non-empty journal.\n- Passthrough maps a whole file 1:1 (vendor/fuser/src/passthrough.rs). Pack-extent passthrough or mmap zero-copy is blocked by zstd frames (pack.rs:175-176), verify-on-read (pack.rs:179), and SharedPacks exposing no fd (shared.rs:160).\n- macOS is FSKit with 1 worker (pool.rs:273-274), so C and the passthrough part of D gain on Linux only.\n\nOut of scope here: the metadata path (8-10k files/s); I did not read it. The split of the observed ~26 ms/MiB between CPU, journal I/O, pack I/O and waits must come from profiling.",
+  "five_whys": [
+   {
+    "symptom": "Single-writer sequential write ~38 MiB/s (dd 1 MiB, conv=fsync, 64 MiB), far below raw disk",
+    "whys": [
+     "Why slow? Each 1 MiB write request runs FastCDC, BLAKE3 per chunk, zstd-1 per chunk, journal encode and 2 journal pwrites before it replies (filesystem.rs:3631-3646 -> stream_step 2835-2866 -> file.rs:202-213, 297-321 -> writer.rs:954-981; journal append journal.rs:207-226). dd waits for each reply: only FUSE_BIG_WRITES is requested, no writeback cache (fuse_callbacks.rs:323-333).",
+     "Why is it serialized? Streaming mode holds one step token per file. Other writes to the file wait for the step in flight (filesystem.rs:3529-3535, g.wait_step). The step clones the whole stream state per write (filesystem.rs:2847) and runs the chunk/hash/compress work on the request thread (g.run_step 2858-2863). So one file uses one core, with no overlap between write N and write N+1.",
+     "Why was chunking put in the write path? The manifest root must be ready at any flush or fsync without a re-hash: flush_cell clones the stream and finishes it (filesystem.rs:4454-4458). FastCDC cut points depend on earlier bytes (file.rs:306, profile.first_len), so the stream was kept 'hot' in the request.",
+     "Why does that matter for durability? fsync does not make chunks durable. It syncs the journal (handlers.rs:352-358 -> journal.rs:157-167), which already holds the full payload (oplog.rs:157). Chunks sit in the RAM open pack until 32 MiB (writer.rs:1208-1209, 1264; store.rs:313). So the chunking work on the critical path buys no durability. It only feeds the manifest.",
+     "Why can the pack not be the durable log? A pack is named by the BLAKE3 of its sealed bytes (writer.rs:1523, pack.rs:76-77) and written in one piece as temp -> fsync -> rename (shared_dir.rs:310-341). An open pack cannot be appended to and fdatasynced bit by bit in the shared store. GC deletes uncommitted packs of dead writers (collect.rs:730, 1297; branch_log.rs:331-339)."
+    ],
+    "root_cause": "The store has no data-once durable append path. Pack naming (hash of sealed bytes) and GC rules (live-lease floor) force the WAL to carry a full second copy of the data. The CPU-heavy chunk pipeline sits on the synchronous FUSE critical path under a per-file token.",
+    "evidence": "filesystem.rs:3502-3505 (payload copied into Op::Write), oplog.rs:157, journal.rs:207-226, filesystem.rs:2847-2866, file.rs:297-321, writer.rs:959-967, 1264, 1523, store.rs:313, handlers.rs:352-358, mount.rs:548-553 (per-op is the default)"
+   },
+   {
+    "symptom": "Write amplification: about 2x disk bytes and several fsyncs per file",
+    "whys": [
+     "Why 2x? Every payload byte is in the journal (Op::Write, oplog.rs:157; FileJournal pwrite journal.rs:214-217) and again in a pack (writer.rs:1264, shared_dir.rs:317).",
+     "Why does the journal keep payloads and not references? It is the only durable place at fsync. Packs are durable only after upload (writer.rs:1504-1549) or Writer::flush at commit (writer.rs:1559-1594, filesystem.rs:4228).",
+     "Why are packs not uploaded at fsync? Each upload of a partial pack costs a whole-pack BLAKE3, a sync_all, a rename and a dir fsync (shared_dir.rs:316-331). Small fsyncs would create many small packs for the collector.",
+     "Why so many syscalls per pack? SharedDir writes the pack to temp, syncs it, takes a lock file, lstats both names, mkdirs, renames, fsyncs the dir, then renames .new to the final name (shared_dir.rs:310-341). All of it runs under the process-wide packs mutex (shared_dir.rs:311).",
+     "Why under one mutex and in the request thread? store_in runs upload() inline when the open pack is full (writer.rs:1253, 1271). seals_in_flight=2 (store.rs:325) only bounds memory. It does not move the work off the request thread, and the `_turn` lock serializes uploads."
+    ],
+    "root_cause": "Durability is designed around 'journal now, pack later'. Pack publication is a heavyweight atomic whole-file operation that runs synchronously on whichever request fills the pack.",
+    "evidence": "oplog.rs:157; journal.rs:214-217; writer.rs:1253-1271, 1372-1396, 1504-1549, 1523; shared_dir.rs:310-341 (line 311 `_turn` lock); local.rs:35-48 (sync_all / sync_data; F_FULLFSYNC on macOS); store.rs:313, 325"
+   },
+   {
+    "symptom": "Sequential read 571-1280 MiB/s, below raw disk and page-cache speed",
+    "whys": [
+     "Why? FileReader::read gets one chunk per call (file.rs:471-472, store.read). At 8 KiB average chunks (object-core lib.rs:63-65) that is about 128 store reads per MiB.",
+     "Why is each read costly? Writer::get -> get_many locks the open packs and scans them (writer.rs:1121-1126), locks the flight and clones the sealed list (1129-1136), looks up the place, allocates a zero-filled buffer (reader.rs:576), preads (577), then decompresses or does to_vec (pack.rs:175-176). It verifies BLAKE3 on every read (pack.rs:179), copies into out (file.rs:481), and fuser copies again to the kernel (fuse_callbacks.rs:469).",
+     "Why is the coalescing not used? read_pack merges neighboring objects (reader.rs:569-578, read_gap/read_bytes store.rs:320-321), but only within one get_many call. FileReader never passes more than one id.",
+     "Why is the page cache not reused across opens? open_flags gives no FOPEN_KEEP_CACHE on a normal rw mount (filesystem.rs:1893-1901). Readahead is left at the default.",
+     "Why no zero-copy? Chunks can be zstd frames, are verified on read, and SharedPacks::read takes a buffer and exposes no fd (shared.rs:160). Neither mmap nor passthrough can map a file offset to a pack extent."
+    ],
+    "root_cause": "The read API is per object and allocate-and-verify-every-time. The batching layer exists but is bypassed. The FUSE cache flags are conservative on rw mounts.",
+    "evidence": "file.rs:436-485 (471-472, 481); writer.rs:1108-1150; reader.rs:560-605; pack.rs:165-180; filesystem.rs:1893-1901, 3182-3206, 4152-4160 (get_manifest per read with no open writer)"
+   },
+   {
+    "symptom": "2 workers give only 40-55 MiB/s (little scaling)",
+    "whys": [
+     "Why? Requests share a few global mutexes that are held across I/O.",
+     "Why? FileJournal::change holds the state mutex across sync_data (journal.rs:198, 229-236). One fsync blocks every other request's append (journal.rs:207-216), and with it each write's reply (handlers.rs:506-507).",
+     "Why? The pack upload holds SharedDir's packs mutex across write+fsync+rename (shared_dir.rs:311-341). JournalLog's writer lock is held across all drained appends (journal.rs:135-137, 111-129).",
+     "Why? The put path takes about 5 locks per chunk on one Writer: open, state twice, fresh insert, slot RwLock (engine.rs:417; writer.rs:960, 1200, 1202, 1269). The index lookup runs under the state lock and may go to scratch-file runs (index.rs:499-521).",
+     "Why? The design gave correctness (LSN order, one writer per pack) through coarse locks rather than group commit or per-thread staging."
+    ],
+    "root_cause": "Coarse locks are held across disk syncs and whole-pack I/O, and a single shared open pack takes a lock round trip per chunk.",
+    "evidence": "journal.rs:198-236; storage journal FileJournal::change; shared_dir.rs:311; writer.rs:954-981, 1199-1271; engine.rs:413-420; vendor/fuser/src/session.rs:310-315 (1 FUSE thread by default)"
+   },
+   {
+    "symptom": "Random 1 MiB writes (61-101 MiB/s) beat sequential (38 MiB/s)",
+    "whys": [
+     "Why? A random write switches to Overlay mode. The request only copies into RAM extents (filesystem.rs:3561-3585, overlay.rs:1-12) and logs.",
+     "Why is that cheaper? Chunking is deferred. rebase_cell and the flusher thread do the splice later, outside the write (filesystem.rs:3688-3724; flusher.rs:1-12).",
+     "Why does sequential not do this? Streaming mode was chosen for in-order writes so that a full-file chunk stream is built once, with no splice (filesystem.rs:3631-3646).",
+     "Why is that now a loss? The per-write stream clone and the in-line pack uploads cost more than a deferred splice, and the overlay's RAM extents are bounded by the dirty budget (filesystem.rs:3797-3813).",
+     "Why does the overlay itself not scale further? Its extents are RAM-only and duplicate bytes that are already in the journal, so the dirty budget and hard cap throttle it."
+    ],
+    "root_cause": "Deferral already wins inside this code base. It is limited by RAM-only extents that duplicate the journal's copy, not by the idea itself. This is a hint for designs B and A, not proof.",
+    "evidence": "filesystem.rs:3561-3585, 3688-3738, 3797-3813; overlay.rs:1-12; flusher.rs:1-12"
+   }
+  ],
+  "proposals": [
+   {
+    "title": "A. Data-once: local staging packs replace payload-carrying WAL records",
+    "change": "Each writer appends finished chunk objects (format-11 object bytes, zstd or raw as today) to a staging pack file. The file lives in the branch-log home on local disk, NOT in temp/ of the shared store, because shared_dir.rs:410-425 removes dead writers' parts. The writer keeps an incremental BLAKE3 over the file (hasher.stream(), object-core hash.rs:30), so at seal it only appends the table and tail (pack::seal, pack.rs:195-212) and the pack key is known without a re-read (today writer.rs:1523 hashes again). At user fsync: finish the stream as now (flush_cell, filesystem.rs:4440-4490), fdatasync the staging file, then append a small journal record Op::WriteRef{ino, offset, len, staging id, object range} instead of Op::Write{data} (filesystem.rs:3502-3505, oplog.rs:157), and sync the journal. The tail bytes not yet cut (at most max chunk + 1 MiB block, file.rs:165-172) go raw into the record. A background thread seals full staging files and publishes them: link or rename on the local dir backend, upload on S3. A staging file is deleted only after a commit covers it (JournalLog::cut/commit_head, journal.rs:176-206). Replay therefore never depends on the GC floor rule (collect.rs:730, 1297). The FUSE write path no longer calls upload (writer.rs:1271).",
+    "expected_gain": "Removes 1 of 2 disk bytes per payload byte. Removes about 5 of about 10 memory passes (to_vec, encode, WalEntry::encode, concat, journal pwrite), the crc32c pass, and the 2nd BLAKE3 pass over each pack. Moves 2 fsyncs + dir fsync + 2 renames per 32 MiB off the request thread. At conv=fsync the durable cost becomes about 1 fdatasync of data + 1 small journal fsync, close to the direct-disk baseline of 1 write + 1 fsync. Hedged: when disk-bound, write throughput could rise up to about 2x (half the bytes). The CPU part is unchanged unless combined with B.",
+    "memory_impact": "Lower. Removes the RAM open-pack buffers (up to 32 MiB ordinary + 8 MiB small, writer.rs:1264, store.rs:313, 328) and up to 2 sealed packs in flight (store.rs:325). get_many reads of fresh objects come from the staging file through pread instead of RAM (writer.rs:1121-1140). The per-write journal payload buffers are gone.",
+    "format_impact": "Shared pack bytes stay identical to format 11 (same layout, same key = hash of sealed bytes). New journal op tag (WriteRef): replay keeps reading old Op::Write. Older binaries must not replay a journal that has WriteRef records, so either add an incompat flag (header.rs:135 mechanism) or make a clean unmount commit and truncate the journal. Owner call on the incompat flag (one-way door per format policy).",
+    "risk": "High. Crash matrix: staging fdatasync before the journal record; staging lost but record present must be impossible; torn staging tail must be truncated by the table/offset check on replay. Interaction with end_dead_leases at takeover (branch_log.rs:331-339) and with clone/rehash/seed writers. The S3 backend still copies on upload, but off the critical path. Many fsync-heavy small files must not make tiny packs: seal by size or at commit, not per fsync. Dedup hits on a chunk that is only in a staging file must resolve through the writer's fresh set (writer.rs:401-415).",
+    "effort_days": 18
+   },
+   {
+    "title": "B. Async chunk pipeline off the FUSE request path (disk-backed overlay generalized)",
+    "change": "The request path only moves the FUSE payload into a bounded per-mount queue (e.g. 8-16 MiB). If the queue is full, it spills with one pwritev(header, payload) into the raw log (zero extra copies, unlike fuse_callbacks.rs:829 + filesystem.rs:3504 + oplog.rs:99 + wal/mod.rs:85 + branch_log.rs:436). Then it replies. A per-file sequencer thread runs FastCDC in order (file.rs:297-321). A small pool does BLAKE3 + zstd per chunk in parallel, then one ordered batch insert into the store (see F) and into staging (A). Reads of ranges not yet chunked are served from the queue or the raw log, as the overlay view does today (filesystem.rs:4144-4151; overlay.rs:1-12), but backed by the log and not by RAM extents. The per-write stream clone (filesystem.rs:2847) and the per-write wait for the step token (3529-3535) go away: there is one consumer per file. fsync = drain this file's queue + the A durability step.",
+    "expected_gain": "Request-path work per MiB goes from about (CDC + 2x BLAKE3 + zstd + about 10 copies + about 640 locks) to about 1 copy + 1 enqueue, with no wait for chunking. Chunk hashing and compression spread over cores (4-CPU runner). With dd's synchronous 1 MiB writes, the round trip becomes copy-bound, so throughput should then follow disk and fsync cost. Hedged: the write rate could approach the A-limited disk rate. This needs profiling to confirm that CPU, not I/O, dominates the current 26 ms/MiB.",
+    "memory_impact": "Bounded and configurable: queue + per-file sequencer state (max chunk + 1 MiB, file.rs:165-172) + per-worker scratch. The RAM-only overlay extents for sequential streams are no longer needed, which is lower than today's dirty budget (filesystem.rs:3797-3813). The no-whole-file-in-RAM rule is kept.",
+    "format_impact": "None on the store. Journal: spilled raw records reuse Op::Write. If the spill is a separate log file, it is a local layout change behind the same incompat flag as A.",
+    "risk": "Medium-high. The PerOp promise that a completed request survives a daemon crash (per_op.rs:1-5) holds only if the queue spills to the page cache before reply. Otherwise it is a contract change and needs an owner decision. Pending/out-of-order handling and the REORDER_WINDOW logic (filesystem.rs:3611-3657) must be re-derived. The interaction with truncate/setattr in the middle of the pipeline needs a generation fence (already a pattern: s.generation checks at 2876). Without A, B keeps the 2x disk write.",
+    "effort_days": 15
+   },
+   {
+    "title": "C. Linux FUSE surface: writeback cache, multi-thread session, readahead, keep-cache",
+    "change": "In init (fuse_callbacks.rs:323-333) also request FUSE_WRITEBACK_CACHE, set max_write and max_pages to 1 MiB (vendor/fuser/src/lib.rs:516-528, 622-623), raise max_readahead, and set max_background. Run the fuser session with n_threads > 1 on Linux (vendor/fuser/src/session.rs:310-327). On a normal rw mount, reply FOPEN_KEEP_CACHE (filesystem.rs:1893-1901) and send notify_inval_inode on change.",
+    "expected_gain": "The kernel coalesces small writes and returns write() after its page-cache copy. Async write-back gives pipelining (several writes in flight per file), which B can absorb. With KEEP_CACHE, re-reads are served from the page cache (0 FUSE round trips). Hedged: large gains for small-write and re-read workloads; modest for dd with 1 MiB writes alone.",
+    "memory_impact": "Daemon RSS unchanged. Kernel page cache holds dirty pages (kernel memory, not daemon).",
+    "format_impact": "None.",
+    "risk": "Medium. With writeback the kernel owns size and mtime, sends partial-page read-modify-write reads, and flushes out of order. That pushes Streaming files into Overlay mode (filesystem.rs:3658-3667). Reads of a file being written then call clone+finish per read (filesystem.rs:4112, 4130), which stores manifest nodes on a read. O_APPEND semantics (filesystem.rs:3492) change. Linux only: macOS is FSKit with 1 worker (pool.rs:273-274). Needs B to pay off for streams.",
+    "effort_days": 7
+   },
+   {
+    "title": "D. Read path: batched get_many, buffer reuse, optional passthrough plain-file cache",
+    "change": "(1) FileReader::read resolves all chunk ids of the request range from the leaf node and calls get_many once (writer.rs:1117), so read_pack coalesces them into about 1 pread per MiB (reader.rs:569-578). (2) Read into a reused per-reader buffer. Drop the vec![0;n] + to_vec double for raw chunks (reader.rs:576, pack.rs:175). Decompress into the output slice. (3) Run the per-chunk BLAKE3 verify (pack.rs:179) in parallel for big requests. Keep verify-always unless the owner accepts a verified-extent cache. (4) Optional on Linux >= 6.9: for files read repeatedly and not open for write, materialize a plain file in local scratch keyed by content root id (immutable, GC-independent, LRU disk budget), and open with FUSE passthrough (vendor/fuser/src/passthrough.rs, channel.rs:156). Pack-extent passthrough or mmap is blocked: passthrough maps a whole file 1:1, chunks are zstd frames (pack.rs:175-176), verify-on-read is required, and SharedPacks has no fd (shared.rs:160).",
+    "expected_gain": "(1)+(2): about 128 preads, 128 allocations and 1-2 copies per MiB drop to about 1 pread per MiB, with one buffer. Hedged: about 1.5-3x on cold sequential reads. (4): native read speed for repeated reads, after one materialization write.",
+    "memory_impact": "(1)-(3): bounded by read_bytes (8 MiB, store.rs:321) per request or less. Should cap at the request size. (4): disk budget in scratch, no RAM growth.",
+    "format_impact": "None (the cache is local and outside the store).",
+    "risk": "Low for (1)-(2). Medium for (4): needs CAP_SYS_ADMIN for backing ids, cache invalidation by root id, Linux only, and the materialization cost on first read.",
+    "effort_days": 10
+   },
+   {
+    "title": "E. Group-commit journal and a narrower pack-publish lock",
+    "change": "FileJournal: do not hold the state mutex across sync_data (journal.rs:229-236). Take a synced-to watermark, sync outside the lock, and let concurrent fsyncs piggyback on one sync. JournalLog::drain_held: one pwritev per batch instead of 2 pwrites per record (journal.rs:121-129; storage journal.rs:214-217). SharedDir::write_pack: write and fsync the temp file outside `_turn`; hold the lock only for the key check, rename and dir sync, as the comment there already says (shared_dir.rs:311-331).",
+    "expected_gain": "Appends no longer wait on another file's fsync. Several fsyncs in flight collapse to one disk sync. The journal syscall count per write drops from 2 to about 1 per batch. Hedged: mostly helps the 2-worker and multi-file cases (40-55 MiB/s), and enables B and A to scale.",
+    "memory_impact": "None.",
+    "format_impact": "None (same journal frames).",
+    "risk": "Low-medium: the 'broken journal after failed sync' semantics (journal.rs:229-236) must be kept under concurrent syncs.",
+    "effort_days": 3
+   },
+   {
+    "title": "F. Batched, lock-light put: hash/compress outside locks, one lock round per batch",
+    "change": "Add put_many(chunks) to Writer. Compute ids (BLAKE3) and zstd outside any lock, optionally in parallel. Then do one state() pass for the dedup hits (writer.rs:401-415) and one lock(open) to append all misses (writer.rs:1199-1271). This replaces about 5 lock round trips per chunk (engine.rs:417; writer.rs:960, 1200, 1202, 1269). Skip zstd adaptively: when the last N chunks of a stream did not compress (pack.rs:147-150 drops them), store kind 0 directly. Kind 0 is already valid. Avoid the per-write stream clone (filesystem.rs:2847, file.rs:239-242) by giving the FileWriter a single owner (comes free with B).",
+    "expected_gain": "About 640 lock acquisitions per MiB become about 2-4 per batch. One zstd pass saved per MiB on incompressible data. One copy of up to 1 MiB per write saved (copy-on-clone of the last block). Hedged: CPU savings of a few ms per MiB; needed so that B's pipeline is not bound by locks.",
+    "memory_impact": "Small batch buffers, bounded by the batch size.",
+    "format_impact": "None.",
+    "risk": "Low-medium: dedup race (two threads put the same id) is already handled by the re-check at writer.rs:1202. Must keep it per batch.",
+    "effort_days": 4
+   }
+  ],
+  "open_questions_for_profiling": [
+   "Was the dd input /dev/zero or random? Zeros dedup to the zero chunk and skip pack writes. Random data pays zstd for nothing (pack.rs:147-150). This changes the cost split completely.",
+   "Split of the about 26 ms/MiB at 38 MiB/s: request CPU (perf: fastcdc, blake3, zstd, memcpy), journal pwrite, journal sync_data at the user fsync, in-line pack upload (time inside Writer::write_pack, writer.rs:1504), throttle_write wait, and commit gate wait. The slow-write line already measures throttle/gate/handler per request (fuse_callbacks.rs:271-291).",
+   "How many FUSE WRITE requests per MiB does the CI kernel send (negotiated max_write/max_pages)? How many READ requests per MiB, and of what size (readahead)?",
+   "Cost of sync_data on the 64 MiB journal vs sync_all on a 32 MiB pack + dir fsync on the CI disk. Is there an fsync storm at the end of each 64 MiB file?",
+   "Lock-stats build (lock_row lines, mount.rs:1559-1574): wait and hold p99 for WalWriter, WalPending, the FileJournal state, the writer open/state/flight mutexes, and SharedDir `_turn`. This tells which lock caps the 2-worker scaling.",
+   "How many index runs exist in steady state? Do index.find misses do scratch preads under the writer state lock (index.rs:499-521, 564)?",
+   "Reads: preads per MiB, share of time in the BLAKE3 verify (pack.rs:179) and in zstd decompress, and the hit rate of FileReader's single-chunk cache (file.rs:471).",
+   "Does the commit timer (30 s, commit_timer.rs:39) fall inside the 64 MiB runs, and how long does it hold the exclusive gate?",
+   "Peak RSS breakdown: open pack buffers (up to 32+8 MiB) and sealed-in-flight packs vs the dirty budget, to size the memory gain of proposal A.",
+   "Metadata rate (8-10k files/s) was not analyzed in this lane: create/close path, per-op journal record + 2 pwrites per op, and the release flush. This needs its own pass."
+  ]
+ }
+]

@@ -1,0 +1,31 @@
+ROW r=1 corpus=rand cfg=direct new128k=412.1 new1M=472.4 read1M=1397.1
+ROW r=1 corpus=rand cfg=ctx_z1 new128k=98.6 cpu_new128k=8.0 new1M=137.4 cpu_new1M=6.1 dup128k=159.5 cpu_dup128k=5.2 dup1M=186.4 cpu_dup1M=4.6 read1M=323.2 cpu_read1M=4.2 hwm=86
+ROW r=1 corpus=rand cfg=ctx_z1_nomallopt new128k=58.9 cpu_new128k=11.7 new1M=124.3 cpu_new1M=6.1 dup128k=189.4 cpu_dup128k=4.1 dup1M=232.7 cpu_dup1M=3.4 read1M=331.4 cpu_read1M=3.7 hwm=130
+ROW r=1 corpus=rand cfg=nullwrite new128k=1220.7 cpu_new128k=0.2 new1M=1240.4 cpu_new1M=0.2 hwm=9
+ROW r=1 corpus=rand cfg=ctx new128k=89.8 cpu_new128k=9.0 new1M=92.9 cpu_new1M=8.6 dup128k=126.5 cpu_dup128k=6.4 dup1M=176.7 cpu_dup1M=4.7 read1M=319.2 cpu_read1M=4.2 hwm=86
+ROW r=1 corpus=text cfg=direct new128k=361.0 new1M=689.0 read1M=1362.4
+ROW r=1 corpus=text cfg=ctx_z1 new128k=82.6 cpu_new128k=10.2 new1M=84.1 cpu_new1M=10.4 dup128k=119.7 cpu_dup128k=6.7 dup1M=180.0 cpu_dup1M=4.6 read1M=313.3 cpu_read1M=4.9 hwm=85
+ROW r=1 corpus=text cfg=ctx_z1_nomallopt new128k=97.8 cpu_new128k=8.4 new1M=122.3 cpu_new1M=7.1 dup128k=192.6 cpu_dup128k=4.1 dup1M=131.2 cpu_dup1M=4.6 read1M=308.4 cpu_read1M=4.9 hwm=134
+ROW r=1 corpus=text cfg=nullwrite new128k=1093.3 cpu_new128k=0.2 new1M=1243.8 cpu_new1M=0.2 hwm=9
+ROW r=1 corpus=text cfg=ctx new128k=65.4 cpu_new128k=13.0 new1M=91.8 cpu_new1M=9.8 dup128k=137.3 cpu_dup128k=5.9 dup1M=105.8 cpu_dup1M=7.1 read1M=302.0 cpu_read1M=5.2 hwm=87
+ROW r=2 corpus=rand cfg=direct new128k=393.6 new1M=912.8 read1M=1460.6
+ROW r=2 corpus=rand cfg=ctx_z1_nomallopt new128k=108.3 cpu_new128k=7.0 new1M=168.5 cpu_new1M=4.6 dup128k=197.3 cpu_dup128k=4.1 dup1M=239.7 cpu_dup1M=3.4 read1M=333.0 cpu_read1M=3.8 hwm=126
+ROW r=2 corpus=rand cfg=nullwrite new128k=733.9 cpu_new128k=0.2 new1M=1264.8 cpu_new1M=0.2 hwm=9
+ROW r=2 corpus=rand cfg=ctx new128k=79.9 cpu_new128k=10.1 new1M=129.5 cpu_new1M=6.6 dup128k=137.7 cpu_dup128k=5.9 dup1M=182.2 cpu_dup1M=4.7 read1M=314.3 cpu_read1M=4.1 hwm=86
+ROW r=2 corpus=rand cfg=ctx_z1 new128k=74.6 cpu_new128k=10.1 new1M=133.5 cpu_new1M=6.1 dup128k=149.4 cpu_dup128k=5.5 dup1M=181.5 cpu_dup1M=4.7 read1M=321.0 cpu_read1M=4.1 hwm=84
+ROW r=2 corpus=text cfg=direct new128k=415.8 new1M=871.0 read1M=1485.4
+ROW r=2 corpus=text cfg=ctx_z1_nomallopt new128k=67.2 cpu_new128k=11.0 new1M=93.9 cpu_new1M=8.4 dup128k=164.3 cpu_dup128k=4.8 dup1M=234.3 cpu_dup1M=3.4 read1M=325.6 cpu_read1M=4.6 hwm=134
+ROW r=2 corpus=text cfg=nullwrite new128k=1197.5 cpu_new128k=0.2 new1M=1325.3 cpu_new1M=0.2 hwm=9
+ROW r=2 corpus=text cfg=ctx new128k=59.8 cpu_new128k=13.4 new1M=78.4 cpu_new1M=10.8 dup128k=150.5 cpu_dup128k=5.4 dup1M=185.3 cpu_dup1M=4.6 read1M=317.2 cpu_read1M=4.8 hwm=91
+ROW r=2 corpus=text cfg=ctx_z1 new128k=83.7 cpu_new128k=10.0 new1M=76.4 cpu_new1M=11.2 dup128k=119.4 cpu_dup128k=6.7 dup1M=177.3 cpu_dup1M=4.7 read1M=321.0 cpu_read1M=4.8 hwm=84
+ROW r=3 corpus=rand cfg=direct new128k=413.2 new1M=848.4 read1M=1488.1
+ROW r=3 corpus=rand cfg=nullwrite new128k=1238.6 cpu_new128k=0.2 new1M=925.9 cpu_new1M=0.3 hwm=8
+ROW r=3 corpus=rand cfg=ctx new128k=92.1 cpu_new128k=8.8 new1M=84.8 cpu_new1M=9.1 dup128k=151.3 cpu_dup128k=5.5 dup1M=181.6 cpu_dup1M=4.6 read1M=325.4 cpu_read1M=4.2 hwm=87
+ROW r=3 corpus=rand cfg=ctx_z1 new128k=103.4 cpu_new128k=7.6 new1M=140.5 cpu_new1M=6.0 dup128k=90.8 cpu_dup128k=7.4 dup1M=138.6 cpu_dup1M=5.5 read1M=315.3 cpu_read1M=4.3 hwm=84
+ROW r=3 corpus=rand cfg=ctx_z1_nomallopt new128k=119.8 cpu_new128k=6.3 new1M=164.3 cpu_new1M=4.8 dup128k=202.4 cpu_dup128k=3.8 dup1M=236.1 cpu_dup1M=3.4 read1M=331.3 cpu_read1M=3.6 hwm=126
+ROW r=3 corpus=text cfg=direct new128k=328.4 new1M=735.5 read1M=1440.4
+ROW r=3 corpus=text cfg=nullwrite new128k=1232.0 cpu_new128k=0.2 new1M=1187.3 cpu_new1M=0.2 hwm=9
+ROW r=3 corpus=text cfg=ctx new128k=67.6 cpu_new128k=13.0 new1M=95.2 cpu_new1M=9.4 dup128k=158.2 cpu_dup128k=5.2 dup1M=121.5 cpu_dup1M=5.5 read1M=270.8 cpu_read1M=5.5 hwm=85
+ROW r=3 corpus=text cfg=ctx_z1 new128k=76.0 cpu_new128k=11.1 new1M=107.8 cpu_new1M=8.3 dup128k=136.3 cpu_dup128k=6.0 dup1M=168.7 cpu_dup1M=5.2 read1M=260.1 cpu_read1M=6.1 hwm=85
+ROW r=3 corpus=text cfg=ctx_z1_nomallopt new128k=89.8 cpu_new128k=9.2 new1M=120.1 cpu_new1M=7.3 dup128k=193.3 cpu_dup128k=4.1 dup1M=233.2 cpu_dup1M=3.4 read1M=310.4 cpu_read1M=4.8 hwm=140
+done
