@@ -192,9 +192,17 @@ fn seed_cli(store: &Path, src: &Path, extra: &[&str]) -> std::process::Output {
     out
 }
 
-/// The stdout and the stderr of a command, as text.
+/// The stdout and the stderr of a command, as text. The stderr has no
+/// `warning:` lines of the forms that a later release removes (#622, #623):
+/// `warnings` gives them, and `transition_warning_tests.rs` checks each case.
 fn texts(out: &std::process::Output) -> (String, String) {
-    (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    let err: String = String::from_utf8_lossy(&out.stderr).lines().filter(|l| !l.starts_with("warning: ")).map(|l| format!("{l}\n")).collect();
+    (String::from_utf8_lossy(&out.stdout).into_owned(), err)
+}
+
+/// The number of `warning:` lines on the stderr of a command.
+fn warnings(out: &std::process::Output) -> usize {
+    String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.starts_with("warning: ")).count()
 }
 
 /// #621: the steps of the issue. A repeat of a seed with no `--name` makes
@@ -209,13 +217,17 @@ fn a_repeat_of_an_unnamed_seed_makes_nothing() {
     let store = dir.path().join("store");
     let src = source(dir.path(), "src", &[("a.txt", b"hello\n".to_vec())]);
 
-    assert_eq!(texts(&seed_cli(&store, &src, &[])), (String::new(), String::new()), "the first seed prints nothing");
+    let first = seed_cli(&store, &src, &[]);
+    assert_eq!(texts(&first), (String::new(), String::new()), "the first seed prints nothing");
+    assert_eq!(warnings(&first), 2, "the new store and the branch of this host");
     let all = refs(&app, &store);
     assert_eq!(all.len(), 1);
     let branch = &all[0];
     assert_eq!((branch.kind, branch.engine_name.clone()), (RefKind::Branch, common::branch()));
     for _ in 0..2 {
-        let (out, err) = texts(&seed_cli(&store, &src, &[]));
+        let run = seed_cli(&store, &src, &[]);
+        assert_eq!(warnings(&run), 1, "no --name");
+        let (out, err) = texts(&run);
         assert_eq!(out, format!("{} {}\n", branch.id, common::branch()), "the ID and the name of the branch");
         assert_eq!(err, format!("note: the branch {} exists with the same tree; nothing was made\n", common::branch()));
         assert_eq!(refs(&app, &store).len(), 1, "no new root");

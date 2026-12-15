@@ -48,10 +48,12 @@ store:
 3. Unmount the old store.
 4. Make a new store with this release, and copy that directory into it:
    `slicefs store create new-store`, then
-   `slicefs seed new-store /somewhere/copy`, then mount it. Use a new path
-   for `new-store`. A seed into a store that has data does not change the
-   branch of this host. It makes a new tag with no parent, and a mount of a
-   tag (`--root`) is read-only.
+   `slicefs seed new-store /somewhere/copy --name copy`, then mount it. Use
+   a new path for `new-store`. The seed makes the tag `copy` with no parent,
+   and a mount of a tag (`--root copy`) is read-only. For a writable mount,
+   make a branch from the tag, and then mount the branch:
+   `slicefs root clone new-store copy --name main`, then
+   `slicefs mount --store new-store --root main MOUNTPOINT`.
 
 The old store does not change. The commits, refs and pins of the old store
 are not copied: the new store starts with one commit of the files.
