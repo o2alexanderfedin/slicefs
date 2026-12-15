@@ -12,6 +12,14 @@ on:
     branches: [main, develop]
   workflow_call:   # release.yml runs these tests before it creates a tag
 
+# A new push to a PR stops the CI run of its older head. Pushes to main and
+# develop are never stopped. The group starts with github.workflow, so the run
+# that release.yml calls (workflow name "Release") is in another group and is
+# never stopped by a PR run of CI.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.workflow == 'CI' }}
+
 jobs:
   linux:
     name: Linux (tests, FUSE smoke, live checks, pjdfstest — in Docker)
