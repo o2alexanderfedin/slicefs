@@ -277,8 +277,8 @@ pub enum Cmd {
         /// slower; it does not change any result.
         #[arg(long, value_name = "SIZE", default_value = "64M", value_parser = crate::content::parse_meta_cache_bytes)]
         meta_cache_size: usize,
-        /// Request worker threads. Default on Linux: half the CPUs, at least
-        /// 1 and at most 8; default on macOS: 1. With 1, each request runs
+        /// Request worker threads. Default: half the CPUs, at least 1 and at
+        /// most 8 on Linux, at most 4 on macOS. With 1, each request runs
         /// on the FUSE reader thread. At least 1; an explicit value above 8
         /// is allowed.
         #[arg(long, value_name = "N", value_parser = parse_workers)]

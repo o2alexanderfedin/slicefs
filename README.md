@@ -186,7 +186,7 @@ To mount the tag `v1` read-only: `slicefs mount --store ./store --root v1 ./mnt-
 
 | Option | Default | Function |
 |---|---|---|
-| `--workers N` | Linux: half the CPUs, at least 1, at most 8. macOS: 1. | Request worker threads. An explicit value can be up to 65536. |
+| `--workers N` | Half the CPUs, at least 1. At most 8 on Linux, at most 4 on macOS. | Request worker threads. An explicit value can be up to 65536. |
 | `--wal-strategy S` | `per-op` | `per-op`, `flush-on-fsync`, `periodic` or `no-wal`. |
 | `--commit-interval SECS` | `30` | Commit every SECS seconds when something changed (0: only at unmount). |
 | `--gc-interval SECS` | `0` (off) | Run the collector in the mount every SECS seconds. |

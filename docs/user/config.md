@@ -77,7 +77,7 @@ The name of a variable is `SLICEFS_` and the name of the key in upper case, with
 | `mount.dirty_idle` | `SLICEFS_MOUNT_DIRTY_IDLE` | `--dirty-idle` | `5` |
 | `mount.dirty_expire` | `SLICEFS_MOUNT_DIRTY_EXPIRE` | `--dirty-expire` | `30` |
 | `mount.meta_cache_size` | `SLICEFS_MOUNT_META_CACHE_SIZE` | `--meta-cache-size` | `64M` |
-| `mount.workers` | `SLICEFS_MOUNT_WORKERS` | `--workers` | Linux: half the CPUs, 1 to 8; macOS: 1 |
+| `mount.workers` | `SLICEFS_MOUNT_WORKERS` | `--workers` | Half the CPUs: 1 to 8 on Linux, 1 to 4 on macOS |
 | `mount.follow_interval` | `SLICEFS_MOUNT_FOLLOW_INTERVAL` | `--follow-interval` | `10` |
 | `gc.grace` | `SLICEFS_GC_GRACE` | `slicefs gc --grace` | `0` |
 | `gc.name_grace` | `SLICEFS_GC_NAME_GRACE` | `slicefs gc --name-grace` | `86400` |

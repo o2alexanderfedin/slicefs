@@ -74,6 +74,9 @@ jobs:
         env:
           SLICEFS: target/release/slicefs
           WORK: ${{ runner.temp }}/work
+          # The runner has 3 CPUs, so the default is 1 worker (no pool). This
+          # step runs the pool on FSKit; the Boost round trip keeps the default.
+          SLICEFS_MOUNT_WORKERS: "2"
         run: scripts/macos-mount-test/large-copy.sh ${{ matrix.backend }}
 
       - name: Boost round trip (${{ matrix.backend }})
