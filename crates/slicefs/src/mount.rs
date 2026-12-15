@@ -183,7 +183,7 @@ fn check_writable(app: &impl StoreOpener, store_path: &Path) -> Result<header::O
     let opened = header::check(app, store_path, header::Want::Mount)?;
     if opened.header.is_none() {
         return Err(format!(
-            "store not found at {}: it has no header (the tag sys/format); make one with: slicefs seed",
+            "store not found at {}: it has no header (the tag sys/format); make one with: slicefs store create",
             store_path.display()
         ).into());
     }

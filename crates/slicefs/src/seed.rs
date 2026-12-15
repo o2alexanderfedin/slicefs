@@ -17,7 +17,9 @@
 //!   journal) puts the data and the nodes and publishes one tag with a
 //!   snapshot object. The tag has no parent. Its name is `--name`, else the
 //!   text of its ID. A name that a tag of the same tree has already is a
-//!   success (D-6 of Phase 49).
+//!   success (D-6 of Phase 49). With no `--name`, a live tag or branch of the
+//!   same tree is a success too, and nothing is made (#621, see
+//!   `RefMap::same_tree_root`): so a repeat of a seed makes no new root.
 //!
 //! With `--tar-view`, the seed also stores the canonical tar of the stored
 //! tree as a view (`crate::tar::view`, D-1 of Phase 49) before the commit,
@@ -265,7 +267,9 @@ pub fn run_seed_opts(app: &(impl StoreOpener + HostPlaces + Hashers), store_path
         return Err(format!("source {} is not a directory", source_dir.display()).into());
     }
     std::fs::read_dir(source_dir).map_err(|e| format!("source {}: {e}", source_dir.display()))?;
-    let Prepared { has_data, snaps, node_id } = prepare_store(app, store_path, opts)?;
+    let Prepared { has_data, made_store, snaps, node_id } = prepare_store(app, store_path, opts)?;
+    let run = crate::transition::Run { cmd: crate::transition::Cmd::Seed, made_store, has_data, named: opts.name.is_some() };
+    crate::transition::warn(run, store_path, || app.branch());
 
     let seed = Seed { app, store: store_path, source: source_dir, source_meta: &source_meta, node_id, opts };
     let stats = match has_data || opts.name.is_some() {
@@ -278,10 +282,12 @@ pub fn run_seed_opts(app: &(impl StoreOpener + HostPlaces + Hashers), store_path
     Ok(stats)
 }
 
-/// What [`prepare_store`] found: the store has data, the snapshot objects
-/// of `--dedup-from`, and the node ID of the store header.
+/// What [`prepare_store`] found: the store has data, the run made the store
+/// (it had no header), the snapshot objects of `--dedup-from`, and the node
+/// ID of the store header.
 pub(crate) struct Prepared {
     pub(crate) has_data: bool,
+    pub(crate) made_store: bool,
     pub(crate) snaps: Vec<storage::SnapName>,
     pub(crate) node_id: [u8; 16],
 }
@@ -298,7 +304,8 @@ pub(crate) fn prepare_store(app: &(impl StoreOpener + HostPlaces + Hashers), sto
     // M16), then a header that this build may not write (M1, M5, M6w). A
     // store that has the header and no ref is a seed that a crash stopped: it
     // goes on as a new store.
-    let has_data = crate::header::read(app, store_path)?.is_some() && has_refs(app, store_path)?;
+    let had_header = crate::header::read(app, store_path)?.is_some();
+    let has_data = had_header && has_refs(app, store_path)?;
     if has_data {
         content::check_seed_options(app, store_path, opts.profile, opts.salt)?;
         crate::header::check(app, store_path, crate::header::Want::Write)?;
@@ -322,7 +329,7 @@ pub(crate) fn prepare_store(app: &(impl StoreOpener + HostPlaces + Hashers), sto
         .transpose()?
         .and_then(|h| h.node())
         .ok_or("the store header has no node line")?;
-    Ok(Prepared { has_data, snaps, node_id })
+    Ok(Prepared { has_data, made_store: !had_header, snaps, node_id })
 }
 
 /// The note line of the files that a seed skipped (sockets: a socket has
@@ -387,9 +394,11 @@ fn finish<T>(cs: &Content, renew: Option<RenewThread>, target: &str, made: SeedR
     Ok(out)
 }
 
-/// A new root of a seed: see [`new_root`].
+/// A new root of a seed: see [`new_root`]. A seed with no `--name` takes a
+/// live root of the same tree (#621).
 fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps: &[storage::SnapName]) -> SeedResult<SeedStats> {
-    new_root(seed.app, seed.store, seed.opts, snaps, |io, cs, note| fill(seed, io, cs, note))
+    let any_root = seed.opts.name.is_none();
+    new_root(seed.app, seed.store, seed.opts, snaps, any_root, |io, cs, note| fill(seed, io, cs, note))
 }
 
 /// A new root (R-1), for a seed and an import: a lean writer puts the tree
@@ -399,13 +408,17 @@ fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps
 /// `opts.name`, else the text of its ID. A taken name is a success only when
 /// it is a live tag of the same tree (D-6); else it is `NameTaken`, and no
 /// tag is made. With `opts.tar_view`, that tag must also have the same view
-/// (a tag never changes, so it cannot get the view). It prints the ID of the
-/// tag (and its name) on stdout.
+/// (a tag never changes, so it cannot get the view). With `any_root` (a seed
+/// with no name), a live tag or branch of the same tree, and of the same view
+/// with `opts.tar_view`, is a success, and no tag is made (#621,
+/// `RefMap::same_tree_root`). It prints the ID of the tag (and its name) on
+/// stdout, or the ID and the name of the root that was there.
 pub(crate) fn new_root<T>(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store: &Path,
     opts: &SeedOptions,
     snaps: &[storage::SnapName],
+    any_root: bool,
     build: impl FnOnce(&Arc<Mutex<metadata::store_io::StoreIo>>, &Content, &[u8]) -> SeedResult<(ObjectKey, T)>,
 ) -> SeedResult<T> {
     let now = crate::roots::Now::read();
@@ -421,7 +434,16 @@ pub(crate) fn new_root<T>(
     let renew = start_renew(&cs, &target, &opts.hooks);
     let made = build(&io, &cs, &note).and_then(|(commit, out)| {
         let made = metadata::commit::Commit::decode(&cs.read(&ObjectId(commit.0))?)?;
-        Ok((publish_root(&refs, &cs, &engine_name, commit, &made.tree, &note)?, made.view, out))
+        let view = made.view.as_ref().map(|v| &v.root);
+        let existing = match any_root {
+            true => refs.same_tree_root(&made.tree, view)?,
+            false => None,
+        };
+        let existing = match existing {
+            Some(info) => Some(info),
+            None => publish_root(&refs, &cs, &engine_name, commit, &made.tree, &note)?,
+        };
+        Ok((existing, made.view, out))
     });
     // The counts of the base lookup (D-9), read before the writer closes.
     let counts = cs.base_counts();
@@ -432,8 +454,9 @@ pub(crate) fn new_root<T>(
     match existing {
         // A tag never changes: a tag of the same tree with no view, or with
         // another view (an import of other tar bytes of the same tree),
-        // cannot get the view that `--tar-view` asks for.
-        Some(info) if opts.tar_view => {
+        // cannot get the view that `--tar-view` asks for. A root that
+        // `any_root` found has the same view already.
+        Some(info) if opts.tar_view && !any_root => {
             let theirs = tag_view(app, store, &info)?;
             let why = match theirs {
                 None => Some("has no tar view"),

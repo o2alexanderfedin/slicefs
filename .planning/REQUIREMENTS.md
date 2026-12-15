@@ -43,17 +43,17 @@
 
 ### Release publishing (REL)
 
-- [ ] **REL-01**: Release binaries: a macOS universal binary (#179), static musl Linux binaries for x86_64 and aarch64 (#180), glibc Linux binaries for x86_64 and aarch64 with the minimum glibc stated (#181).
-- [ ] **REL-02**: Each archive has the binary, README, shell completions and a man page (#190); `SHA256SUMS` covers all files (#182).
-- [ ] **REL-03**: Release gates: the version check tag = `Cargo.toml` = `slicefs --version` (#184), `cargo audit` fails on a known advisory (#187), and the shipped binaries are tested, with a Linux mount smoke test of the release binary (#183).
-- [ ] **REL-04**: Reports and supply chain: `safety-reports-vX.Y.Z.tar.gz` and `SAFETY-REPORT.md` (#186), a CycloneDX SBOM (#188), build provenance attestations (#189).
-- [ ] **REL-05**: The release is created as a draft, all files are uploaded, then it is published; the release notes give changes, store format and runtime needs (#185), with benchmark results (#195).
-- [ ] **REL-06**: Distribution: a Homebrew tap (#192), `.deb` and `.rpm` packages (#193), a Docker image (#194). The Homebrew formula is in the slicefs repository itself (owner, 2026-12-13); a user taps it with the full repository URL. The macOS binary ships unsigned, and the release notes give the `xattr -d com.apple.quarantine` command.
-- [ ] **REL-07**: At the end of the milestone a real release is tagged and published from `main` through `release.yml` (owner, 2026-12-09). #178 is closed (#191 is moved out of it and stays open until 2027-11-18), and Product-readiness #162 and #163 are closed as duplicates.
+- [x] **REL-01**: Release binaries: a macOS universal binary (#179), static musl Linux binaries for x86_64 and aarch64 (#180), glibc Linux binaries for x86_64 and aarch64 with the minimum glibc stated (#181).
+- [x] **REL-02**: Each archive has the binary, README, shell completions and a man page (#190); `SHA256SUMS` covers all files (#182).
+- [x] **REL-03**: Release gates: the version check tag = `Cargo.toml` = `slicefs --version` (#184), `cargo audit` fails on a known advisory (#187), and the shipped binaries are tested, with a Linux mount smoke test of the release binary (#183).
+- [x] **REL-04**: Reports and supply chain: `safety-reports-vX.Y.Z.tar.gz` and `SAFETY-REPORT.md` (#186), a CycloneDX SBOM (#188), build provenance attestations (#189).
+- [x] **REL-05**: The release is created as a draft, all files are uploaded, then it is published; the release notes give changes, store format and runtime needs (#185), with benchmark results (#195).
+- [x] **REL-06**: Distribution: a Homebrew tap (#192), `.deb` and `.rpm` packages (#193), a Docker image (#194). The Homebrew formula is in the slicefs repository itself (owner, 2026-12-13); a user taps it with the full repository URL. The macOS binary ships unsigned, and the release notes give the `xattr -d com.apple.quarantine` command.
+- [x] **REL-07**: At the end of the milestone a real release is tagged and published from `main` through `release.yml` (owner, 2026-12-09). #178 is closed (#191 is moved out of it and stays open until 2027-11-18), and Product-readiness #162 and #163 are closed as duplicates.
 
 ### Docs (DOCF)
 
-- [ ] **DOCF-01**: Every stale line of #398 is fixed, and `python3 -I scripts/docs-check.py pages` passes. (#398)
+- [x] **DOCF-01**: Every stale line of #398 is fixed, and `python3 -I scripts/docs-check.py pages` passes. (#398)
 
 ## Future Requirements
 
@@ -96,14 +96,14 @@
 | OBJ-06 | Phase 49 | Complete |
 | OBJ-07 | Phase 49 | Complete |
 | OBJ-08 | Phase 48 | Complete |
-| REL-01 | Phase 50 | Pending |
-| REL-02 | Phase 50 | Pending |
-| REL-03 | Phase 50 | Pending |
-| REL-04 | Phase 50 | Pending |
-| REL-05 | Phase 50 | Pending |
-| REL-06 | Phase 51 | Pending |
-| REL-07 | Phase 51 | Pending |
-| DOCF-01 | Phase 50 | Pending |
+| REL-01 | Phase 50 | Complete |
+| REL-02 | Phase 50 | Complete |
+| REL-03 | Phase 50 | Complete |
+| REL-04 | Phase 50 | Complete |
+| REL-05 | Phase 50 | Complete |
+| REL-06 | Phase 51 | Complete |
+| REL-07 | Phase 51 | Complete |
+| DOCF-01 | Phase 50 | Complete |
 
 **Coverage:**
 - v2.6 requirements: 31 total
@@ -112,4 +112,4 @@
 
 ---
 *Requirements defined: 2026-12-09*
-*Last updated: 2026-12-09 after the roadmap (Phases 44-51)*
+*Last updated: 2026-12-14 after Phase 51 (release v2.6.0); all 31 v2.6 requirements complete*

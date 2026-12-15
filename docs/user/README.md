@@ -7,7 +7,7 @@ This page lists the pages of the user guide. It also tells you how to make a sto
 | Page | What it tells you |
 |---|---|
 | [Install SliceFS](install.md) | Install SliceFS with Homebrew, a `.deb` or `.rpm` package, the Docker image or an archive, and verify the release files. |
-| This page | Make a store (`seed`), store a tar archive (`import`), `mount`, `unmount`, `stats`, `rehash`, and S3 stores. |
+| This page | Make a store (`store create`), copy a directory tree into it (`seed`), store a tar archive (`import`), `mount`, `unmount`, `stats`, `rehash`, and S3 stores. |
 | [Branches, tags and pins](roots.md) | The `slicefs root` and `slicefs pin` commands, `slicefs root tar`, a mount of a ref, `slicefs gc` and the expiry of refs. |
 | [Refs, leases, holds and journals](refs-overview.md) | How writer leases, reader holds and local journals keep data safe. |
 | [Check a store with scrub](scrub.md) | `slicefs scrub` and what to do after it finds damage. |
@@ -22,24 +22,72 @@ This page lists the pages of the user guide. It also tells you how to make a sto
 - A **branch** is a name for a line of commits. A mount writes one branch. Without the global option `--branch NAME`, a command uses the **branch of this host**. Its name is the host name in lower case, with `-` in place of each character other than `a-z`, `0-9`, `.`, `_` and `-` (for example `my-host.local`).
 - A **commit** is a fixed state of all the files of a branch.
 
-## Make a store: `slicefs seed`
+## Make a store: `slicefs store create`
+
+```text
+slicefs store create [OPTIONS] <STORE>
+```
+
+`store create` makes a new store. It writes only the store header: the new store has no branch and no tag. Run it one time before the first `seed`, `import` or `mount`. `STORE` is a new path, an empty directory, or `s3://BUCKET/PREFIX`.
+
+The store gets three settings. These settings are fixed for the life of the store:
+
+- `--hash NAME` sets the hash of the object IDs: `blake3-256` (the default) or `sha256`.
+- `--chunk-profile MIN/AVG/MAX` sets the FastCDC chunk sizes (the sizes of the content-defined chunks) in KiB. Each value is a power of two, and `MAX` is at most 16384 (16 MiB). The default is `4/8/32`.
+- `--boundary-salt random|HEX` sets a salt for the cut points of the metadata trees: `random`, or 64 lowercase hex digits. The default is no salt.
+
+To change the hash or the chunk profile later, copy the store with [`slicefs rehash`](#copy-a-store-slicefs-rehash).
+
+The command prints one line on stdout. The first word is the result, and the settings of the store come after it:
+
+```text
+created  store  hash blake3-256  chunk-profile 4/8/32  boundary-salt none
+exists   store  hash blake3-256  chunk-profile 4/8/32  boundary-salt none
+```
+
+| What is at `STORE` | What the command does | Exit code |
+|---|---|---|
+| No store: a new path or an empty directory | It makes the store and prints `created ...`. | 0 |
+| A store with the same settings | It writes nothing. It prints `exists ...` on stdout, and `store exists, same settings: nothing was written` on stderr. | 0 |
+| A store with different settings | It writes nothing. The error names each setting that is different. | 1 |
+| A file, or a directory with other files | It writes nothing. The error is `<store> is not a store: ...`. | 1 |
+
+You can run the same command again. A repeat does not change the store. If you do not give an option, the command uses its default. For example, `slicefs store create S` fails on a store with the hash `sha256`. With `--boundary-salt random`, a store that has a salt has the same setting.
+
+If two `store create` commands run on one path at the same time, only one command makes the store. The other command reads the settings of that store. It prints `exists`, or it fails if its settings are different.
+
+## Copy a directory tree into a store: `slicefs seed`
 
 ```text
 slicefs seed [OPTIONS] <STORE> <SOURCE_DIR>
 ```
 
-`seed` copies the files of `SOURCE_DIR` into a store. In a new store, it makes the store and the first commit on the branch of this host (`--branch` gives a different branch). If the command is successful, it prints nothing. To make an empty store, use an empty directory as `SOURCE_DIR`.
+`seed` copies the files of `SOURCE_DIR` into a store. Make the store first with [`slicefs store create`](#make-a-store-slicefs-store-create), and give `--name NAME`:
+
+```sh
+slicefs store create ./store
+slicefs seed ./store ./src --name src-1
+```
+
+The seed makes the tag `src-1` and prints its ID and name. A mount of a tag is read-only. To write to the tree in a mount, make a branch from the tag, and then mount the branch:
+
+```sh
+slicefs root clone ./store src-1 --name main
+slicefs mount --store ./store --root main ./mnt
+```
+
+See [roots.md](roots.md).
+
+Without `--name`, in a store that has no branch and no tag, `seed` makes the first commit on the branch of this host (`--branch` gives a different branch). If the command is successful, it prints nothing. If there is no store at `STORE`, `seed` also makes the store. These two forms are deprecated: see [Deprecated forms of seed and import](#deprecated-forms-of-seed-and-import).
 
 - If the store has data (a branch or a tag), `seed` makes a new root. This is a new tag with a snapshot object and no parent. `seed` makes no branch, and it does not change the other refs. It prints the ID of the tag. If the tag has a name, it prints the name after the ID.
 - `--name NAME` sets the name of the tag. With `--name`, a seed into a new store also makes a tag, not a branch. Without `--name`, the name of the tag is the text of its ID. If a tag of the same tree has the name, the seed is successful: it prints the ID of that tag and writes a note to stderr. If a different ref has the name, the seed fails with exit code 1 and makes no tag.
+- Without `--name`, a seed into a store with data makes no tag when a root of the store has the same tree. Such a root is a tag, or a branch whose last commit a seed made. Thus, when you do the same seed again, the seed makes no new root. A pin, a temporary branch, a deleted ref and a branch that a mount holds do not count. The seed is successful (exit code 0). It prints the ID of that root, and its name if it has one. It writes `note: the tag N exists with the same tree; nothing was made` on stderr (for a branch: `note: the branch N exists with the same tree; nothing was made`). If more than one root has the tree, the seed uses a tag before a branch. In each kind, it uses the oldest root. With `--tar-view`, the root must also have the same tar view. The seed reads and stores the files before it compares the tree. Thus a repeat takes the time of a seed, and a later collector run (`slicefs gc`) frees the stored data that no root holds.
+- With `--name`, this rule does not apply. A seed of the same tree with a different name makes a new tag with that name. Thus one tree can have more than one name.
 - `--dedup-from REF` gives a ref whose snapshot object `seed` reads. `seed` uses it to find objects that are in the store, and it does not store these objects again. To give more refs, use the option again, newest ref first. Each ref must have a snapshot object: a tag, or a branch whose last commit a seed made. If a ref has no snapshot object, the seed fails before it writes. This option finds objects of all sizes. If an object is not in the dedup map of small objects, `seed` finds it in the location table of a snapshot object.
 - `--jobs N` sets the number of files that `seed` reads, cuts into chunks and stores at the same time. `N` is 1 or more. The default is the number of CPUs, but not more than 8. `N` does not change the result: for the same files, `seed` makes the same tree (the same root ID) at each value of `N`.
 - `--tar-view` also stores the canonical tar of the seeded tree (a tar view) and links it from the commit. The view holds the tar headers and the IDs of the file chunks, so no file data is stored two times. `slicefs root tar` and `mount --tar` then give these bytes with no tar work (see [roots.md](roots.md#slicefs-root-tar-store-ref--o-file)). With `--name N`, if the tag `N` has the same tree but no view or another view, the seed fails: `the tag N exists with the same tree but has no tar view; use another name`.
-- `--hash NAME` sets the hash of the object IDs: `blake3-256` (the default) or `sha256`.
-- `--chunk-profile MIN/AVG/MAX` sets the FastCDC chunk sizes (the sizes of the content-defined chunks) in KiB. Each value is a power of two, and `MAX` is at most 16384 (16 MiB). The default is `4/8/32`.
-- `--boundary-salt random|HEX` sets a salt for the cut points of the metadata trees: `random`, or 64 lowercase hex digits. The default is no salt.
-
-The hash, the chunk profile and the salt are fixed for the life of the store. To change the hash or the chunk profile, copy the store with [`slicefs rehash`](#copy-a-store-slicefs-rehash).
+- `--hash NAME`, `--chunk-profile MIN/AVG/MAX` and `--boundary-salt random|HEX` have the same values as for `store create`. If `seed` makes the store (deprecated), the store gets these settings. On a store that exists, a value that is different from the setting of the store is refused, and an option that you do not give keeps the setting of the store.
 
 `seed` keeps these facts of the source files:
 
@@ -57,15 +105,30 @@ With `--dedup-from`, `seed` writes the counts of the lookups on stderr: `dedup-f
 slicefs import [OPTIONS] <STORE> <INPUT>
 ```
 
-`import` reads a tar archive (ustar, GNU or pax). It stores the tree of the archive as a new tag with a snapshot object and no parent, as a seed into a store with data does. `INPUT` is a file, or `-` for stdin: the command reads the archive in one pass. If the store is not there, `import` makes it with the default header (hash `blake3-256`, chunk profile 4/8/32 KiB). `import` has no `--hash` and no `--chunk-profile`. The command prints the ID of the tag, and the name if the tag has one.
+`import` reads a tar archive (ustar, GNU or pax). It stores the tree of the archive as a new tag with a snapshot object and no parent, as a seed into a store with data does. `INPUT` is a file, or `-` for stdin: the command reads the archive in one pass. Make the store first with `slicefs store create`, and give `--name NAME`. If the store is not there, `import` makes it with the default header (hash `blake3-256`, chunk profile 4/8/32 KiB). This form is deprecated: see [Deprecated forms of seed and import](#deprecated-forms-of-seed-and-import). `import` has no `--hash` and no `--chunk-profile`. The command prints the ID of the tag, and the name if the tag has one.
 
-- `--name NAME`, `--dedup-from REF` and the name rule are the same as for `seed`.
+- `--name NAME`, `--dedup-from REF` and the name rule are the same as for `seed`. Without `--name`, `import` always makes a new tag. The same-tree rule of `seed` does not apply to `import`.
 - `--tar-view` also keeps the bytes of the archive as the tar view of the commit. `slicefs root tar` then writes the input bytes again, also the bytes after the end blocks. No file data is stored two times.
 - A later member at the same path wins.
 - An absolute path, a `..` part, or a hard link to a path that is not in the tree yet makes the import fail. Then the command exits with code 1, makes no tag, and prints `slicefs import error: import: the member at byte OFF (PATH): CAUSE`.
 - The import refuses sparse members, members of a multi-volume archive, and archives that end before the two zero blocks.
 
 The rules of the tar view are in [tar-view.md](../design/tar-view.md).
+
+## Deprecated forms of seed and import
+
+A later release removes these forms of `seed` and `import`. This release still runs them, but it writes a warning on stderr. The output on stdout and the exit code do not change. Each warning is one line, and a run writes each warning one time at most.
+
+| Form | What a later release does | Use this | Warning |
+|---|---|---|---|
+| `seed` or `import` makes a store because there is no store at `STORE` | It refuses the command. | `slicefs store create STORE` first | `warning: slicefs seed made a new store; a later release will refuse this: run "slicefs store create STORE" first` (for `import`: `slicefs import`) |
+| `seed` without `--name` into a store that has a branch or a tag | It refuses the command. | `slicefs seed --name NAME STORE SOURCE_DIR` | `warning: slicefs seed without --name is deprecated; a later release will require --name: use "slicefs seed --name NAME STORE SOURCE_DIR"` |
+| `seed` without `--name` into a store with no branch and no tag: it makes the branch of this host | It makes a tag, with `--name`. Only `slicefs root create` and `slicefs root clone` make a branch. | `slicefs seed --name NAME STORE SOURCE_DIR`, then `slicefs root clone STORE NAME` | `warning: slicefs seed without --name makes the branch BRANCH in a store with no branch and no tag; a later release will make a tag instead: use "slicefs seed --name NAME STORE SOURCE_DIR", and make a branch with "slicefs root create" or "slicefs root clone STORE NAME"` |
+| `import` without `--name`: it makes a new tag each time, also for the same tree | It refuses the command. | `slicefs import --name NAME STORE INPUT` | `warning: slicefs import without --name is deprecated; a later release will require --name: use "slicefs import --name NAME STORE INPUT"` |
+
+The command writes the warnings after it checks the store, and before it writes the tree. If a command fails before these checks, it writes no warning. An example is a source directory that is not there. A seed without `--name` into a store with no branch and no tag writes only the branch warning. That line also tells you to give `--name`. With `--json`, the warnings are plain lines, and the error object is the last line of stderr.
+
+To keep the output of a script clean, use the new forms. There is no option that stops the warnings.
 
 ## Mount a store: `slicefs mount`
 
@@ -79,7 +142,7 @@ The command stays in the foreground until the unmount. It does these steps:
 
 1. It prints `Workers: <n> (default)` (or `(set)`) and an `Allocator:` line.
 2. It makes the directory `MOUNTPOINT` if it is not there. A mount point that a mount uses now is refused: `mountpoint <path> is already in use: ...`.
-3. It checks the store. A store with no header is refused: `store not found at <store>: it has no header (the tag sys/format); make one with: slicefs seed`.
+3. It checks the store. A store with no header is refused: `store not found at <store>: it has no header (the tag sys/format); make one with: slicefs store create`.
 4. It opens the branch and takes the writer lease of the branch (see [refs-overview.md](refs-overview.md#writer-leases)). If a crash left requests in the journal of the branch, the mount replays them and commits them.
 5. It prints `SliceFS mounted at <mountpoint>`. On macOS, this line also gives the backend and the FUSE-T version.
 
