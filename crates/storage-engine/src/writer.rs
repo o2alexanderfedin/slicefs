@@ -14,6 +14,7 @@
 //! The caller calls [`Writer::renew`] each [`crate::Tuning::renew`], also while
 //! other calls run. No thread is made here.
 
+use crate::codecs::Codecs;
 use crate::dedup::{BaseLookup, DedupMap};
 use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
@@ -964,7 +965,7 @@ impl Writer {
         if !zstd::compression_level_range().contains(&level) {
             return Err(bad("the zstd level is out of range"));
         }
-        let z = pack::compress(data, level);
+        let z = pack::compress(&self.store.codecs, data, level);
         let (stored, kind) = match &z {
             Some(z) => (z.as_slice(), 1),
             None => (data, 0),
@@ -1121,7 +1122,7 @@ impl Writer {
         {
             let opens = lock(&self.open);
             for open in [&opens.small, &opens.ordinary] {
-                from_buffer(self.store.hasher, &open.data, &open.entries, &open.at, ids, &mut out)?;
+                from_buffer(&self.store.codecs, self.store.hasher, &open.data, &open.entries, &open.at, ids, &mut out)?;
             }
         }
         // The sealed packs: the object is in one of them or in the index,
@@ -1135,7 +1136,7 @@ impl Writer {
                     .collect()
             };
             for (data, entries, at) in sealed {
-                from_buffer(self.store.hasher, &data, &entries, &at, ids, &mut out)?;
+                from_buffer(&self.store.codecs, self.store.hasher, &data, &entries, &at, ids, &mut out)?;
             }
         }
         let rest: Vec<usize> = (0..ids.len()).filter(|i| out[*i].is_none()).collect();
@@ -1915,7 +1916,7 @@ impl Writer {
         let before: HashSet<PackName> = self.own_packs().into_iter().collect();
         let mut held = |p: PackName| self.state().hold_pack(p, list);
         let mut copy = |id: ObjectId, data: &[u8]| {
-            let z = pack::compress(data, level);
+            let z = pack::compress(&self.store.codecs, data, level);
             let (stored, kind) = z.as_deref().map_or((data, 0), |z| (z, 1));
             // No hit: the copy must be in a new pack of this writer.
             self.store_new(id, stored, data.len() as u32, kind, false)
@@ -2382,6 +2383,7 @@ fn new_index(store: &Store) -> Index {
 /// `at` gives the place of an id in `entries`: the work is for each id, not
 /// for each entry of the pack (#514).
 fn from_buffer(
+    codecs: &Codecs,
     hasher: &dyn ObjectHasher,
     data: &[u8],
     entries: &[(ObjectId, Loc)],
@@ -2401,7 +2403,7 @@ fn from_buffer(
         };
         let from = l.off as usize;
         let stored = data.get(from..from + l.stored as usize);
-        let found = stored.and_then(|s| pack::check(hasher, id, l, s));
+        let found = stored.and_then(|s| pack::check(codecs, hasher, id, l, s));
         out[i] = Some(found.ok_or_else(|| corrupt(format_args!("object {}", id.to_hex())))?);
     }
     Ok(())

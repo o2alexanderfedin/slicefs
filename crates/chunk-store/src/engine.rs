@@ -727,6 +727,12 @@ impl ChunkStore {
         Arc::clone(&self.store.clock)
     }
 
+    /// The zstd contexts of the engine store of this front: for a store that
+    /// was opened through an `App`, the codecs of the `App`.
+    pub fn codecs(&self) -> Arc<storage_engine::Codecs> {
+        Arc::clone(&self.store.codecs)
+    }
+
     /// A run of zeros of the largest chunk of the profile, and its ID for the
     /// hasher of the store. No lookup and no read: one buffer for the front.
     pub fn zero_chunk(&self) -> &(Vec<ObjectId>, Vec<u8>) {

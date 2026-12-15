@@ -13,9 +13,9 @@
 //! packs never have the same origin, so the hash of all bytes of a pack (its
 //! key, see [`key_of`]) is unique also when two packs hold the same objects.
 
+use crate::codecs::Codecs;
 use object_core::ObjectId;
 use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
-use std::sync::Mutex;
 use storage::{ErrorKind, PackName, Result, SharedPacks, StoreError, WriterId};
 
 pub const ID: usize = 33;
@@ -127,42 +127,19 @@ pub fn id_at(b: &[u8], at: usize) -> ObjectId {
 }
 
 /// Objects longer than this are compressed one at a time, into one buffer
-/// that all threads share (see [`compress`]).
+/// that all threads share (see [`Codecs::compress`]).
 pub const BIG_OBJECT: usize = 1 << 20;
 
-/// The output buffer of the compression of big objects, as long as the bound
-/// of the longest big object so far. It stays.
-static BIG_OUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-
-/// The stored form of an object, or `None` when it is stored as it is.
-///
-/// A big object (above [`BIG_OBJECT`], so a chunk of a big-chunk profile) is
-/// compressed into one shared buffer under a lock, and only a result that is
-/// worth it is copied out. A one-shot compression makes a new output buffer
-/// of the size of the object for each call, and random data fills it: eight
-/// threads that put 16 MiB chunks at the same time would hold 128 MiB of
-/// buffers. The cost is that big objects compress one at a time.
-pub fn compress(data: &[u8], level: i32) -> Option<Vec<u8>> {
-    // The result is used only when it is shorter than this.
-    let worth = data.len() - data.len() / 16;
-    if data.len() <= BIG_OBJECT {
-        let z = zstd::bulk::compress(data, level).ok()?;
-        return (z.len() < worth).then_some(z);
-    }
-    let mut out = BIG_OUT.lock().unwrap_or_else(|e| e.into_inner());
-    // The room that zstd needs to be sure of the end. The buffer stays this
-    // long, so only the first big object of a size pays for the zeros.
-    let room = zstd::zstd_safe::compress_bound(data.len());
-    if out.len() < room {
-        out.resize(room, 0);
-    }
-    let n = zstd::bulk::compress_to_buffer(data, &mut out[..room], level).ok()?;
-    (n < worth).then(|| out[..n].to_vec())
+/// The stored form of an object, or `None` when it is stored as it is (see
+/// [`Codecs::compress`]).
+pub fn compress(codecs: &Codecs, data: &[u8], level: i32) -> Option<Vec<u8>> {
+    codecs.compress(data, level)
 }
 
 /// The object of stored bytes, checked with the hash of the store. An id of
 /// another hash is never right.
 pub fn check(
+    codecs: &Codecs,
     hasher: &dyn ObjectHasher,
     id: &ObjectId,
     loc: &Loc,
@@ -173,7 +150,7 @@ pub fn check(
     }
     let data = match loc.kind {
         0 => stored.to_vec(),
-        1 => zstd::bulk::decompress(stored, loc.raw as usize).ok()?,
+        1 => codecs.decompress(stored, loc.raw as usize)?,
         _ => return None,
     };
     (data.len() == loc.raw as usize && hasher.id(&data) == *id).then_some(data)
@@ -266,10 +243,15 @@ pub fn read_table(packs: &dyn SharedPacks, name: PackName) -> Result<Table> {
 mod tests {
     use super::*;
 
+    /// The codecs of the tests: a pool, so the tests also reuse contexts.
+    fn codecs() -> Codecs {
+        Codecs::pooled(2)
+    }
+
     #[test]
     fn stored_forms() {
         let same = vec![7u8; 5000];
-        let z = compress(&same, 1).expect("it is smaller");
+        let z = compress(&codecs(), &same, 1).expect("it is smaller");
         let loc = Loc {
             pack: 1,
             off: 0,
@@ -278,17 +260,17 @@ mod tests {
             kind: 1,
         };
         assert_eq!(
-            check(DEFAULT_HASHER, &object_id(&same), &loc, &z),
+            check(&codecs(), DEFAULT_HASHER, &object_id(&same), &loc, &z),
             Some(same)
         );
-        assert_eq!(compress(b"short", 1), None);
+        assert_eq!(compress(&codecs(), b"short", 1), None);
         for (kind, stored) in [(0, &b"y"[..]), (1, b"no frame"), (2, b"x")] {
             let l = Loc {
                 kind,
                 raw: 1,
                 ..loc
             };
-            assert_eq!(check(DEFAULT_HASHER, &object_id(b"x"), &l, stored), None);
+            assert_eq!(check(&codecs(), DEFAULT_HASHER, &object_id(b"x"), &l, stored), None);
         }
     }
 
@@ -378,17 +360,17 @@ mod tests {
     #[test]
     fn a_big_object_compresses_to_the_same_bytes_as_a_small_path_would() {
         let data = text(3 * BIG_OBJECT);
-        let z = compress(&data, 1).expect("text is smaller");
+        let z = compress(&codecs(), &data, 1).expect("text is smaller");
         assert_eq!(z, zstd::bulk::compress(&data, 1).unwrap());
         assert_eq!(zstd::bulk::decompress(&z, data.len()).unwrap(), data);
     }
 
     #[test]
     fn a_big_object_of_noise_is_stored_as_it_is() {
-        assert_eq!(compress(&noise(2 * BIG_OBJECT, 5), 1), None);
+        assert_eq!(compress(&codecs(), &noise(2 * BIG_OBJECT, 5), 1), None);
         // The edge: one byte above the limit, and exactly the limit.
-        assert_eq!(compress(&noise(BIG_OBJECT + 1, 6), 1), None);
-        assert_eq!(compress(&noise(BIG_OBJECT, 7), 1), None);
+        assert_eq!(compress(&codecs(), &noise(BIG_OBJECT + 1, 6), 1), None);
+        assert_eq!(compress(&codecs(), &noise(BIG_OBJECT, 7), 1), None);
     }
 
     #[test]
@@ -400,9 +382,9 @@ mod tests {
                         for round in 0..4 {
                             let mut data = text((2 + t % 3) * BIG_OBJECT);
                             data[round * 1000] = t as u8;
-                            let z = compress(&data, 1).expect("text is smaller");
+                            let z = compress(&codecs(), &data, 1).expect("text is smaller");
                             assert_eq!(zstd::bulk::decompress(&z, data.len()).unwrap(), data);
-                            assert_eq!(compress(&noise(BIG_OBJECT + 7, t as u64 + 1), 1), None);
+                            assert_eq!(compress(&codecs(), &noise(BIG_OBJECT + 7, t as u64 + 1), 1), None);
                         }
                     })
                 })
