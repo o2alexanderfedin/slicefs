@@ -52,11 +52,25 @@
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
+| FMT-01 | Phase 52 | Pending |
+| FMT-02 | Phase 52 | Pending |
+| FMT-03 | Phase 52 | Pending |
+| CLI-01 | Phase 53 | Pending |
+| CLI-02 | Phase 53 | Pending |
+| CLI-03 | Phase 53 | Pending |
+| CLI-04 | Phase 53 | Pending |
+| READ-01 | Phase 54 | Pending |
+| READ-02 | Phase 54 | Pending |
+| READ-03 | Phase 54 | Pending |
+| READ-04 | Phase 55 | Pending |
+| READ-05 | Phase 55 | Pending |
+| VT-02 | Phase 56 | Pending |
+| VT-03 | Phase 56 | Pending |
 
 **Coverage:**
-- v2.7 requirements: 15 total
-- Mapped to phases: 0
-- Unmapped: 15
+- v2.7 requirements: 14 total
+- Mapped to phases: 14
+- Unmapped: 0
 
 ---
 *Requirements defined: 2026-12-15*

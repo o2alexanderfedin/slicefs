@@ -10,6 +10,7 @@
 - ✅ **v2.4 Commits and refs** - Phases 31-36 (archived 2026-12-02; not tagged yet)
 - ✅ **v2.5 Storage backends** - Phases 37-43 (archived 2026-12-09; not tagged yet)
 - ✅ **v2.6 Correctness, test quality and release publishing** - Phases 44-51 (shipped 2026-12-15, releases `v2.6.0` and `v2.6.1`)
+- 🚧 **v2.7 Stable format, seed CLI and faster reads** - Phases 52-56 (in progress)
 
 ## Phases
 
@@ -245,6 +246,83 @@ Releases `v2.6.0` (run 49427295233) and `v2.6.1` (run 49493598917), both 2026-12
 
 </details>
 
+### 🚧 v2.7 Stable format, seed CLI and faster reads (Phases 52-56)
+
+**Milestone goal:** Lock in store format 11 so that each later release can read it. Finish the `seed` and `store create` CLI change. Cut the daemon CPU of a cold read to about 1 ms per MiB.
+
+**Order of work** (owner, 2026-12-15): #156 (format stability) is first. The CLI change (#623, #622) is required. The read work (#648) comes after #156, because the format-11 fixture guards the rewrite of the read path. It can run in parallel with the CLI work, because the code areas are separate. Virtual time (VT-02, VT-03) is independent.
+
+**Boundaries between phases:**
+- Phase 52 freezes format 11. It adds a fixture store made by `v2.6.0`, a CI check, and the written promise. It comes first.
+- Phase 53 changes `seed`. It has no code link to Phase 52. Owner order puts it after Phase 52. It can run in parallel with Phases 54 and 55.
+- Phase 54 is the read rewrite: one plan for each FUSE READ, the `Buffers` pool, the check in place and the iovec reply (`docs/research/io-performance.md`, 8.3 items 1 and 2, 8.5 step 2, 9.7 slice 2). Phase 55 adds the decoded-chunk slot (8.3 item 3). It then measures the cold-read rows again, so the numbers include every change of R1.
+- Phase 56 moves the last real waits to virtual time. It is independent.
+
+**Not in this milestone:** `FOPEN_KEEP_CACHE` and the digest-to-root cache (R2), pool slices 3-6, the write path W0-W4, a change to the hash check on read (owner decision), a new store format or log record, and the migration script (#155).
+
+**Execution order:** Phase 52 runs first. After it, Phase 53, the chain 54 then 55, and Phase 56 can run in parallel. Phase 55 needs Phase 54.
+
+**Research flags** (run `/gsd-plan-phase <N> --research-phase` only when the plan step needs it): Phase 52 (how to make a small fixture with the `v2.6.0` binary and keep it stable in git), Phase 54 (the leaf cursor, the extent join, the iovec patch of the vendored `fuser`, the buffer rules of 9.2). Skip for Phases 53, 55 and 56: the issues and the IO doc give the method.
+
+- [ ] **Phase 52: Format-11 fixture and stability promise** - a fixture store made by `v2.6.0` is read in CI on each PR, a build that cannot read it fails CI, and the "Stability" section and the README state the promise (#156)
+- [ ] **Phase 53: Seed CLI: tag only, required name, idempotent** - `seed` always makes a tag with a required `--name`, a repeat gives the same result, and `seed` into a path with no store is refused (#623, #622)
+- [ ] **Phase 54: Read plan and pooled buffers** - one batched plan for each FUSE READ, reply and extent buffers from a `Buffers` pool of `App`, the hash check in place, an iovec reply (#648)
+- [ ] **Phase 55: Decoded-chunk slot and cold-read measurement** - a chunk larger than the request is decoded and checked once, and the cold-read rows of the IO doc are measured again (#648)
+- [ ] **Phase 56: Virtual time leftovers** - `storage-s3` tests on paused tokio time, the #390 tests on the manual clock, no fixed real wait left (#632, #451, #466)
+
+### Phase 52: Format-11 fixture and stability promise
+**Goal**: Store format 11 of `v2.6.0` stays readable by each later release, and CI proves it on each PR.
+**Depends on**: Nothing (first phase)
+**Requirements**: FMT-01, FMT-02, FMT-03
+**Success Criteria** (what must be TRUE):
+  1. A format-11 fixture store made by the `v2.6.0` release (files, a tag, a branch and a pack) is in the repository. CI mounts it read-only on each PR, and the bytes and hashes of its files match a stored manifest.
+  2. A build that cannot read the fixture fails CI. A test shows this with a deliberately broken read path. The rule for later changes is written next to the check: each format change after 11 needs a read path or a conversion, and a test against the fixture.
+  3. `docs/design/store-format.md` has a "Stability" section with the frozen format number 11, the release `v2.6.0` and the promise. The README states the promise in place of the "preview" note.
+**Plans**: TBD
+
+### Phase 53: Seed CLI: tag only, required name, idempotent
+**Goal**: `seed` is safe to repeat: it always makes a tag with a name that you give, and it refuses a path with no store.
+**Depends on**: Phase 52 (owner order only; no code link)
+**Requirements**: CLI-01, CLI-02, CLI-03, CLI-04
+**Success Criteria** (what must be TRUE):
+  1. `slicefs seed STORE SRC --name N` makes tag N. Without `--name`, `seed` fails with a clear message. Only `root create` makes a branch.
+  2. A repeated `seed` follows the table of #623. Same name and same tree: exit 0, nothing made. Same name and another tree: exit 1. Another name and the same tree: a new tag and a note on stderr.
+  3. After `seed STORE SRC --name N` made tag N, the same command run 3 times changes nothing in the store (no new objects, refs or packs), exits 0 and prints the same text. A test compares runs 2 and 3 byte for byte, with the store file list.
+  4. `seed` into a path with no store fails with `no store; run slicefs store create`. The transition warnings of `v2.6.1` are gone.
+  5. The docs and the operator guide show the new commands.
+**Plans**: TBD
+
+### Phase 54: Read plan and pooled buffers
+**Goal**: Each FUSE READ is served from one batched plan, with pooled buffers, an in-place hash check and an iovec reply. The bytes and the hash check stay the same.
+**Depends on**: Phase 52 (the format-11 fixture guards the rewrite of the read path)
+**Requirements**: READ-01, READ-02, READ-03
+**Success Criteria** (what must be TRUE):
+  1. A FUSE READ joins the chunks of the request into 1-2 extents for each pack, limited to the request plus one chunk. A trace of a cold read shows about 24-32 syscalls and 3-4 copies per MiB (about 160 and 5 before).
+  2. Reply and extent buffers come from a `Buffers` pool that `App` injects, with a cap on idle bytes. A test shows that a reused buffer never returns bytes of another read.
+  3. The hash check runs on every read in place (no `to_vec`). Decompression writes into the reply buffer, and the reply goes out as an iovec. A stored chunk with one changed byte still fails the read.
+  4. Reads return the same bytes as before. The format-11 fixture check of Phase 52 passes on the new read path.
+**Plans**: TBD
+
+### Phase 55: Decoded-chunk slot and cold-read measurement
+**Goal**: A chunk larger than the request is decoded and checked once, and the cold-read numbers show the full gain of R1.
+**Depends on**: Phase 54
+**Requirements**: READ-04, READ-05
+**Success Criteria** (what must be TRUE):
+  1. On a store with large chunks (up to 16 MiB), READs that fall in one chunk decode and check it once, not once for each READ. A test or a counter shows this.
+  2. The cold-read rows of `docs/research/io-performance.md` are measured again: 3 rounds, 256 MiB, random and text data, with `pools` on and off.
+  3. Each row records the daemon CPU in ms/MiB and the peak RSS. The page compares them with the earlier rows and with the target of about 1 ms/MiB, and says whether the target is met. The numbers are recorded as measured.
+**Plans**: TBD
+
+### Phase 56: Virtual time leftovers
+**Goal**: No test waits a fixed real time. A test that stays on real time is one where real processes, signals or a FUSE mount are the point, and it waits for an event.
+**Depends on**: Nothing (independent)
+**Requirements**: VT-02, VT-03
+**Success Criteria** (what must be TRUE):
+  1. The `storage-s3` tests use `tokio::time::pause()` and `advance()`. They have no real sleep, and the retry back-off wait of about 420 ms in `tests/tls.rs` is gone (#632).
+  2. Each test in the #390 table runs on the manual clock in process through `App`. The fixed real waits of #451 (300 ms) and #466 (100 ms) are gone.
+  3. A test that stays on real time waits for an event, not for a fixed time. The Phase 45 gate allowance for fixed waits no longer applies.
+**Plans**: TBD
+
 ## Progress
 
 | Milestone | Phases | Plans | Status | Shipped |
@@ -257,5 +335,14 @@ Releases `v2.6.0` (run 49427295233) and `v2.6.1` (run 49493598917), both 2026-12
 | v2.4 Commits and refs | 31-36 | 47 | Complete (archived, not tagged) | 2026-12-02 |
 | v2.5 Storage backends | 37-43 | 69 | Complete (archived, not tagged) | 2026-12-09 |
 | v2.6 Correctness, test quality and release publishing | 44-51 | 93 | Complete (releases v2.6.0, v2.6.1) | 2026-12-15 |
+| v2.7 Stable format, seed CLI and faster reads | 52-56 | 0 | In progress | - |
 
-**Next milestone:** not defined yet (`/gsd-new-milestone`). Phase numbers continue at 52. See "Next Milestone Goals" in PROJECT.md.
+**Execution order:** Phase 52 runs first. Then Phase 53, the chain 54 then 55, and Phase 56 can run in parallel. Phase 55 needs Phase 54.
+
+| Phase | Plans Complete | Status | Completed |
+|-------|----------------|--------|-----------|
+| 52. Format-11 fixture and stability promise | 0/0 | Not started | - |
+| 53. Seed CLI: tag only, required name, idempotent | 0/0 | Not started | - |
+| 54. Read plan and pooled buffers | 0/0 | Not started | - |
+| 55. Decoded-chunk slot and cold-read measurement | 0/0 | Not started | - |
+| 56. Virtual time leftovers | 0/0 | Not started | - |
