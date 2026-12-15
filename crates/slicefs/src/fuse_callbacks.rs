@@ -367,6 +367,7 @@ impl Filesystem for MountedFs {
         let ok = self.shutdown();
         // The save-step counters ([Stats]), after the flusher stopped.
         eprintln!("[{}][FUSE] destroy: {}", ts(), self.fs.steps_line());
+        eprintln!("[{}][FUSE] destroy: {}", ts(), self.fs.pools_line());
         eprintln!("[{}][FUSE] destroy: EXIT — commit_ok={}", ts(), ok);
     }
 

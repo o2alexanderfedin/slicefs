@@ -299,6 +299,7 @@ fn the_flusher_lowers_the_total() {
         "the freed bytes are the drop of the cost of A"
     );
     assert!(fs.steps_line().starts_with("steps: save_steps="), "{}", fs.steps_line());
+    assert!(fs.pools_line().starts_with("pools: compress hits="), "{}", fs.pools_line());
     a.check(&fs, "handles open");
     b.check(&fs, "handles open");
     a.release(&fs);
