@@ -1733,7 +1733,7 @@ mod tests {
     /// #621: the tag record of a format 10 store (SliceFS 0.1.0) does not
     /// read in this build, so its header object, with its number, cannot be
     /// read. Every open gives the message of an older format (M2, number 10),
-    /// not `damaged data: a tag`, and writes nothing.
+    /// not `damaged data: a tag`, and changes no file of the store.
     #[test]
     fn a_store_of_slicefs_0_1_0_is_refused_as_format_10() {
         let app = test_app();
