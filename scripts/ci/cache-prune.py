@@ -13,7 +13,9 @@ removes what the next run builds again in any case:
       incremental/, examples/, the files at the top of the folder (the final
       binaries), the files in deps/ of the workspace targets and the
       executables in deps/ (test binaries), the folders in .fingerprint/ and
-      build/ of the workspace packages;
+      build/ of the workspace packages; with the newer build folder layout
+      (build/<package>/<hash>/), the folder build/<package> of each
+      workspace package and the test binaries of the other packages;
   - each *.profraw and *.profdata file;
   - DIR/src, the unpacked sources of the registry (cargo unpacks them again
     from DIR/cache, with no download).
@@ -91,7 +93,10 @@ def is_exec(path):
     return stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o111)
 
 
-def prune_profile(d, pkg_re, tgt_re):
+TEST_BIN = re.compile(r"^[A-Za-z0-9_]+%s$" % HASH)
+
+
+def prune_profile(d, pkg_re, tgt_re, pkg_names):
     for sub in ("incremental", "examples"):
         remove(os.path.join(d, sub))
     for e in os.listdir(d):
@@ -112,7 +117,20 @@ def prune_profile(d, pkg_re, tgt_re):
             for e in os.listdir(s):
                 if pkg_re.match(e):
                     remove(os.path.join(s, e))
-
+    # The build folder layout of newer cargo: build/<package>/<hash>/ holds
+    # all output of a package (out/, the library, the test binaries).
+    build = os.path.join(d, "build")
+    if os.path.isdir(build):
+        for e in os.listdir(build):
+            p = os.path.join(build, e)
+            if e in pkg_names and os.path.isdir(p):
+                remove(p)
+                continue
+            for root, _, files in os.walk(p):
+                for f in files:
+                    fp = os.path.join(root, f)
+                    if TEST_BIN.match(f) and not f.startswith("build_script") and is_exec(fp):
+                        remove(fp)
 
 def kept_report(t):
     """The size of each folder two levels below t, and the largest files."""
@@ -153,7 +171,7 @@ def prune(meta, targets, registry):
             continue
         before = size_mib(t)
         for d in profile_dirs(t):
-            prune_profile(d, pkg_re, tgt_re)
+            prune_profile(d, pkg_re, tgt_re, {p["name"] for p in meta.get("packages", [])})
         for root, _, files in os.walk(t):
             for f in files:
                 if f.endswith((".profraw", ".profdata")):
@@ -184,6 +202,9 @@ def self_test():
         "debug/.fingerprint/serde-%s/x" % h, "debug/.fingerprint/storage-engine-%s/x" % h,
         "debug/build/serde-%s/out" % h, "debug/.cargo-lock", "debug/deps/libtls-%s.rlib" % h, "cov/debug/deps/libtokio-%s.rlib" % h,
         "reg/cache/x.crate", "reg/index/x",
+        "debug/build/aws-sdk-s3/%s/out/libaws_sdk_s3-%s.rlib" % (h, h),
+        "debug/build/zstd-sys/%s/out/build_script_build-%s" % (h, h),
+        "debug/build/zstd-sys/%s/out/build-script-build" % h,
     ]
     gone = [
         "debug/deps/libstorage-%s.rlib" % h, "debug/deps/libstorage-%s.rmeta" % h,
@@ -193,10 +214,15 @@ def self_test():
         "debug/incremental/a", "debug/examples/crash_load", "debug/slicefs", "debug/slicefs.d",
         "release/deps/slicefs-%s" % h, "cov/debug/deps/libslicefs_cli-%s.rlib" % h,
         "debug/deps/crash_inproc-%s.abc.rcgu.o" % h,
+        "debug/build/slicefs-cli/%s/out/crash_inproc-%s" % (h, h),
+        "debug/build/storage/%s/out/libstorage-%s.rlib" % (h, h),
+        "debug/build/fuser/%s/out/fuser-%s" % (h, h),
         "cov/fuse-profiles/a.profraw", "reg/src/x/lib.rs",
     ]
     execs = {"debug/deps/crash_inproc-%s" % h2, "debug/deps/fuser-%s" % h2, "debug/deps/slicefs-%s" % h,
-             "debug/slicefs", "release/deps/slicefs-%s" % h}
+             "debug/slicefs", "release/deps/slicefs-%s" % h,
+             "debug/build/fuser/%s/out/fuser-%s" % (h, h), "debug/build/slicefs-cli/%s/out/crash_inproc-%s" % (h, h),
+             "debug/build/zstd-sys/%s/out/build_script_build-%s" % (h, h), "debug/build/zstd-sys/%s/out/build-script-build" % h}
     with tempfile.TemporaryDirectory() as tmp:
         os.makedirs(os.path.join(tmp, "release/.fingerprint"))
         os.makedirs(os.path.join(tmp, "cov/debug/.fingerprint"))
