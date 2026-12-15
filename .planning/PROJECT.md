@@ -22,6 +22,16 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - Composition root (ADR 0002): one `Config`, one `App`, one store factory; a public library crate `slicefs`.
 - macOS: FUSE-T 1.2+ with FSKit only. Linux: libfuse. Coverage floor 95.00% in CI.
 
+## Current Milestone: v2.7 Stable format, seed CLI and faster reads
+
+**Goal:** Lock in store format 11 so later releases can always read it, finish the `seed` / `store create` CLI change, and cut the daemon CPU of a cold read to about 1 ms per MiB. Each phase researches only when it needs to.
+
+**Target features:**
+- #156: store format 11 stays readable. A format-11 fixture store is read in CI; a "Stability" section in `docs/design/store-format.md` and the README.
+- #623, then the other steps of #622: `seed` always makes a tag, `--name` is required, repeats give the same result; `seed` into a path with no store is refused.
+- #648: Reads R1 (one plan per FUSE READ, `Buffers` pool, check in place, iovec reply, decoded-chunk slot), slice 2 of the pool layer in `docs/research/io-performance.md`; cold-read numbers measured again.
+- VT-02 and VT-03 (#632, #451, #466): the last real waits move to virtual time.
+
 ## Next Milestone Goals
 
 - #156 first: store format 11 is frozen. Each later release reads it or converts it. A fixture store of format 11 is checked in CI.
@@ -138,6 +148,8 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - [ ] VT-02: `storage-s3` tests use paused tokio time, no real sleeps (#632) — moved from v2.6
 - [ ] VT-03: the #390 tests run on the manual clock; a real-time test waits for an event, not a fixed time (#451, #466) — moved from v2.6
 - [ ] Store format 11 read or conversion in each later release (#156)
+- [ ] `seed` always makes a tag with a required `--name`; `seed` without a store is refused (#623, #622)
+- [ ] Cold reads: one plan per FUSE READ with pooled reply buffers (#648)
 - [ ] Migration path between store formats (#155) — deferred until users need it
 
 ### Out of Scope
@@ -234,4 +246,4 @@ This document evolves at phase transitions and milestone boundaries.
 
 ---
 
-*Last updated: 2026-12-15 after the v2.6 milestone*
+*Last updated: 2026-12-15 at the start of milestone v2.7*
