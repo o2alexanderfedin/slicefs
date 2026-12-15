@@ -256,8 +256,8 @@ Not tagged (owner decides). Closeout: override_closeout (Phases 37 to 40 have no
 - [x] **Phase 47: GC policy, index memory and sharding note** - a `Collector` service of `App` (#389), an index whose RAM does not grow with the object count (#227), a written decision on sharding (#230)
 - [x] **Phase 48: Remote store layout: packs and snapshot metadata** - the pack retention rule, small-file packs of about 8 MiB, one metadata object with a location table for each seed, tag and explicit snapshot, no repeat pack of a known small file (#281)
 - [x] **Phase 49: Remote store use: seed, fixed-commit mount, names and tar view** - `seed` as a new root in an existing store, a read-only mount of one commit with one GET, a name at create or at commit, a tar view with the same bytes each time (#281)
-- [ ] **Phase 50: Release pipeline, gates and docs fix** - release binaries and archives, version, audit and smoke gates, safety reports, SBOM and provenance, draft-then-publish flow, the stale docs lines of #398
-- [ ] **Phase 51: Distribution and the real release** - Homebrew tap, `.deb` and `.rpm` packages, Docker image, and the real tagged release from `main` (macOS signing #191 deferred to 2027-11-18)
+- [x] **Phase 50: Release pipeline, gates and docs fix** - release binaries and archives, version, audit and smoke gates, safety reports, SBOM and provenance, draft-then-publish flow, the stale docs lines of #398
+- [x] **Phase 51: Distribution and the real release** - Homebrew tap, `.deb` and `.rpm` packages, Docker image, and the real tagged release from `main` (macOS signing #191 deferred to 2027-11-18)
 
 ### Phase 44: Engine correctness
 
@@ -436,18 +436,18 @@ Plans:
 
 Plans:
 **Wave 1**
-- [ ] 50-01-PLAN.md — fail-closed `release.yml`: `plan` mode job, version and tag checks, `cargo audit` gate with planted-lock test and lock bump, manifest, `check-workflow.py`, `dry-run.sh` with no-write snapshots, `ci.yml` job `release-scripts` (wave 1)
+- [x] 50-01-PLAN.md — fail-closed `release.yml`: `plan` mode job, version and tag checks, `cargo audit` gate with planted-lock test and lock bump, manifest, `check-workflow.py`, `dry-run.sh` with no-write snapshots, `ci.yml` job `release-scripts` (wave 1)
 
 **Wave 2** *(blocked on Wave 1 completion; 50-02 and 50-04 share no file)*
-- [ ] 50-02-PLAN.md — Linux legs: static musl and glibc for x86_64 and aarch64 with feature `s3`, man page and completions, archive layout, min glibc, Docker mount smoke of the shipped binary, musl allocator spike (wave 2)
-- [ ] 50-04-PLAN.md — safety logs as artifacts, `SAFETY-REPORT.md` and safety tarball (coverage HTML and lcov), CycloneDX SBOM of the shipped binary (wave 2)
+- [x] 50-02-PLAN.md — Linux legs: static musl and glibc for x86_64 and aarch64 with feature `s3`, man page and completions, archive layout, min glibc, Docker mount smoke of the shipped binary, musl allocator spike (wave 2)
+- [x] 50-04-PLAN.md — safety logs as artifacts, `SAFETY-REPORT.md` and safety tarball (coverage HTML and lcov), CycloneDX SBOM of the shipped binary (wave 2)
 
 **Wave 3** *(blocked on 50-02)*
-- [ ] 50-03-PLAN.md — macOS universal binary: native thin builds, `lipo`, `otool` checks, test on arm64 and x86_64 runners, FSKit mount smoke reported only (wave 3)
-- [ ] 50-06-PLAN.md — musl allocator: mimalloc as the global allocator of musl builds only (`cfg(target_env = "musl")` in `alloc_tune.rs`), same-session spike against glibc before any push (each phase >= 0.80, VmHWM <= 1.5x; else stop with the numbers), `EXPECT_ALLOCATOR=mimalloc` in the musl smokes, gnu and macOS unchanged, crash gate (wave 3)
+- [x] 50-03-PLAN.md — macOS universal binary: native thin builds, `lipo`, `otool` checks, test on arm64 and x86_64 runners, FSKit mount smoke reported only (wave 3)
+- [x] 50-06-PLAN.md — musl allocator: mimalloc as the global allocator of musl builds only (`cfg(target_env = "musl")` in `alloc_tune.rs`), same-session spike against glibc before any push (each phase >= 0.80, VmHWM <= 1.5x; else stop with the numbers), `EXPECT_ALLOCATOR=mimalloc` in the musl smokes, gnu and macOS unchanged, crash gate (wave 3)
 
 **Wave 4** *(blocked on Waves 2 and 3)*
-- [ ] 50-05-PLAN.md — assemble with `SHA256SUMS`, release notes, provenance attestations (full runs), `draft`/`tag`/`publish` through `publish.sh` with stub-`gh` self-test, benchmark table, pipeline docs page, dispatch dry run with no release object and no tag (wave 4)
+- [x] 50-05-PLAN.md — assemble with `SHA256SUMS`, release notes, provenance attestations (full runs), `draft`/`tag`/`publish` through `publish.sh` with stub-`gh` self-test, benchmark table, pipeline docs page, dispatch dry run with no release object and no tag (wave 4)
 
 ### Phase 51: Distribution and the real release
 
@@ -465,31 +465,31 @@ Plans:
 
 Plans:
 **Wave 1**
-- [ ] 51-01-PLAN.md — record the owner answers of 2026-12-13 as fixed lines (Q-2 a, Q-3 public, Q-4/Q-5 follow-up, Q-6 metadata, no email) and a read-only baseline of the ruleset and the write permissions (wave 1)
-- [ ] 51-05-PLAN.md — #462: the musl leg refreshes only the Ubuntu package lists (wave 1)
+- [x] 51-01-PLAN.md — record the owner answers of 2026-12-13 as fixed lines (Q-2 a, Q-3 public, Q-4/Q-5 follow-up, Q-6 metadata, no email) and a read-only baseline of the ruleset and the write permissions (wave 1)
+- [x] 51-05-PLAN.md — #462: the musl leg refreshes only the Ubuntu package lists (wave 1)
 
 **Wave 2** *(blocked on 51-01)*
-- [ ] 51-02-PLAN.md — Homebrew formula generator, sha256 check, local-tap install check on three runners, `brew-install.yml` (wave 2)
-- [ ] 51-03-PLAN.md — `.deb` and `.rpm` from the glibc archives with a pinned nfpm, clean-container tests (wave 2)
-- [ ] 51-04-PLAN.md — Docker image from the glibc archive, version and mount test, guarded push of the tested images (wave 2)
+- [x] 51-02-PLAN.md — Homebrew formula generator, sha256 check, local-tap install check on three runners, `brew-install.yml` (wave 2)
+- [x] 51-03-PLAN.md — `.deb` and `.rpm` from the glibc archives with a pinned nfpm, clean-container tests (wave 2)
+- [x] 51-04-PLAN.md — Docker image from the glibc archive, version and mount test, guarded push of the tested images (wave 2)
 
 **Wave 3** *(blocked on Waves 1 and 2)*
-- [ ] 51-06-PLAN.md — wiring up to the draft: `release-dist.yml` (packages, packages-test, image, brew), job `dist`, 13 release files, Install section of the notes; PR runs (wave 3)
+- [x] 51-06-PLAN.md — wiring up to the draft: `release-dist.yml` (packages, packages-test, image, brew), job `dist`, 13 release files, Install section of the notes; PR runs (wave 3)
 
 **Wave 4** *(blocked on 51-06)*
-- [ ] 51-07-PLAN.md — write side of the wiring: release-only `image-push`, checker rules (push job, R11 as the CI rule of the Q-2 answer, R12), full dispatch dry run of the branch (wave 4)
+- [x] 51-07-PLAN.md — write side of the wiring: release-only `image-push`, checker rules (push job, R11 as the CI rule of the Q-2 answer, R12), full dispatch dry run of the branch (wave 4)
 
 **Wave 5** *(blocked on 51-07)*
-- [ ] 51-08-PLAN.md — docs: `docs/user/install.md`, README links, pipeline design page (wave 5)
+- [x] 51-08-PLAN.md — docs: `docs/user/install.md`, README links, pipeline design page (wave 5)
 
 **Wave 6** *(blocked on 51-08)*
-- [ ] 51-09-PLAN.md — release readiness: version and crash gates, D-12 full dry run on `develop`, Phase 50 verification, owner merge into `main`, storage-s3 run on `main`, ruleset PUT with probe (wave 6)
+- [x] 51-09-PLAN.md — release readiness: version and crash gates, D-12 full dry run on `develop`, Phase 50 verification, owner merge into `main`, storage-s3 run on `main`, ruleset PUT with probe (wave 6)
 
 **Wave 7** *(blocked on 51-09)*
-- [ ] 51-10-PLAN.md — the real release v2.6.0 after the owner confirms in the session; release, tag, attestation and image proof (wave 7)
+- [x] 51-10-PLAN.md — the real release v2.6.0 after the owner confirms in the session; release, tag, attestation and image proof (wave 7)
 
 **Wave 8** *(blocked on 51-10)*
-- [ ] 51-11-PLAN.md — formula on `main` (second owner merge), tap check by full URL, issue closing package (the orchestrator closes), planning records with the storage-s3 run id (wave 8)
+- [x] 51-11-PLAN.md — formula on `main` (second owner merge), tap check by full URL, issue closing package (the orchestrator closes), planning records with the storage-s3 run id (wave 8)
 
 ## Progress
 
@@ -514,5 +514,5 @@ Plans:
 | 47. GC policy, index memory and sharding note | 8/8 | Complete | - |
 | 48. Remote store layout: packs and snapshot metadata | 18/18 | Complete | - |
 | 49. Remote store use: seed, fixed-commit mount, names and tar view | 20/20 | Complete | 2026-12-13 |
-| 50. Release pipeline, gates and docs fix | 6/6 | Plans done; verified in 51-09 | - |
-| 51. Distribution and the real release | 10/11 | In progress: v2.6.0 published; 51-11 waits for the second develop -> main merge | - |
+| 50. Release pipeline, gates and docs fix | 6/6 | Complete | 2026-12-14 |
+| 51. Distribution and the real release | 11/11 | Complete | 2026-12-14 |

@@ -4,18 +4,18 @@ milestone: v2.6
 milestone_name: Correctness, test quality and release publishing
 current_phase: 51
 current_phase_name: Distribution and the real release
-status: executing
-stopped_at: v2.6 roadmap created (Phases 44-51); next is /gsd-plan-phase 44
-last_updated: "2026-12-14T05:34:20.373Z"
-last_activity: 2026-12-09
-last_activity_desc: Phase 44 execution started
+status: completed
+stopped_at: Completed 51-11-PLAN.md; all v2.6 phases complete; next is the milestone audit and close
+last_updated: "2026-12-15T01:45:00.000Z"
+last_activity: 2026-12-14
+last_activity_desc: Phase 51 complete; release v2.6.0 published, Homebrew formula on main
 state_head: 7fbab200c4960f9d0d45a467945889c17feaeb47
 progress:
   total_phases: 8
-  completed_phases: 5
+  completed_phases: 8
   total_plans: 93
-  completed_plans: 81
-  percent: 63
+  completed_plans: 93
+  percent: 100
 ---
 
 # Project State
@@ -25,16 +25,16 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-09)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 44 — Engine correctness
+**Current focus:** v2.6 milestone audit and close (all phases complete)
 
 ## Current Position
 
-Phase: 51 (Distribution and the real release) — READY TO EXECUTE
-Plan: 1 of 11
-Status: Ready to execute
-Last activity: 2026-12-09 — Phase 44 execution started
+Phase: 51 (Distribution and the real release) — COMPLETE
+Plan: 11 of 11
+Status: All v2.6 phases (44-51) complete; next is the milestone audit and close
+Last activity: 2026-12-14 — Phase 51 complete: release v2.6.0 published from main (run 49427295233), Homebrew formula on main (PR #618), tap check on main green (run 49438807621), #178 and its sub-issues closed (#191 stays open)
 
-Progress: [██████░░░░] 63%
+Progress: [██████████] 100%
 
 
 ## Performance Metrics
@@ -166,6 +166,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 37]: 37-06: owner accepted the loaded host (answer: Accept loaded host); baseline runs use --accept-loaded, no re-runs, queue about 8.9 h; BASELINE.md records the loaded host
 - [Phase 42]: S3-04 has new words (owner 2026-12-07): GC on S3 uses the engine collector protocol (condemn, wait for each writer lease, wait grace, delete); the run of storage-s3.yml on main is pending to the release merge, not a blocker
 - v2.6 (owner decisions at definition, in .planning/REQUIREMENTS.md and PROJECT.md): serial order is fixed: correctness first (CORR-01, #325, is the first plan), then virtual time and test quality, then GC policy, index memory and the sharding note, then the remote object-store layout (#281), then release publishing; research only in the plan step of the phase that needs it; CORR-02 is option 1 of #356 (`ro_compat` allows lease writes, a one-way format step, not to be reopened); the milestone ends with a real tagged release from `main` through `release.yml`, and no tag is made before it. Track: 44 engine correctness, 45 virtual time, 46 in-process crash suite and stable timing tests, 47 GC policy, index memory and sharding note, 48 remote layout (packs, snapshot metadata), 49 remote use (seed, fixed-commit mount, names, tar view), 50 release pipeline and docs fix, 51 distribution and the real release.
+- [Phase 51]: owner decision 2026-12-14: v2.6.0 (store format 11) is the base. Each later release reads store format 11 and later, or converts it. Tracked in #156; #156 is the first item of the next milestone.
+- [Phase 51]: owner decision 2026-12-14: tag ruleset 29175082 is disabled with no bypass actors (GitHub refused the GitHub Actions app as a bypass actor on a personal-account repository, HTTP 422). It stays off until the owner enables it.
 
 ### Pending Todos
 
@@ -188,12 +190,13 @@ None.
 - v2.4 Phases 31-34: `snapshot` is removed in Phase 31 and tags cannot be mounted before Phase 34, so there is no way to mount a past state in between. No store is in use (no backward compatibility).
 - NVMe backend milestone: the NVMe 2.0 spec facts (KV, Computational Programs, Subsystem Local Memory) came from a lossy text decode of the ratified PDFs; check them again against the ratified texts (DEC-02, moved from v2.5 by the owner on 2026-12-08).
 - v2.5 close: `PREREG.md` line 9 and line 268 (frozen text) need an amendment with a date from the owner.
-- v2.6 Phase 51 (owner inputs, needed before its plan step): the Homebrew tap repository (REL-06) and the release version number. Without them the tap work cannot be tested. macOS signing and notarization (#191) are deferred by the owner until 2027-11-18. Phase 50 needs none of them.
+- v2.6 Phase 51 (owner inputs): closed. The owner gave the inputs on 2026-12-13 (formula in the slicefs repository, version v2.6.0). macOS signing and notarization (#191) stay deferred by the owner until 2027-11-18; #191 is open and is not a sub-issue of #178.
 - v2.6 Phase 49 (research flag): OBJ-05 says a fixed-commit read-only mount takes no store lock, and CORR-02 (Phase 44) gives a read-only mount of an `ro_compat` store a hold lease. The plan must show how the two fit.
 - v2.6 Phase 48 (research flag): OBJ-08, the pack retention rule, is an open question of #281. It is decided and written down before the pack writer merges.
 - v2.6 Phase 47 (research flag): ARCH-02 changes the index design. Its two margins (the RAM margin between two store sizes, and the lookup margin of `benchmarks/index-bench`) are values that the owner sets.
 - v2.6 gates: until the in-process suite runs in CI (Phase 46), lease, GC, journal, commit, shutdown, store-wiring and mount PRs need a `crash.yml` run (both modes, 50 rounds) on the branch; after Phase 46 the VT-05 rule replaces it.
-- v2.6 release merge (Phase 51): the first `storage-s3.yml` run on `main` (S3-02 of v2.5) comes with the merge of `develop` into `main`; add its run id to `42-VERIFICATION.md`.
+- v2.6 release merge (Phase 51): closed. The first `storage-s3.yml` run on `main` is run 49412911126; `42-VERIFICATION.md` has it.
+- v2.6 close: tag ruleset 29175082 is disabled (owner decision 2026-12-14). It stays off until the owner enables it.
 
 ### Roadmap Evolution
 
@@ -248,12 +251,13 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-09
-Stopped at: v2.6 roadmap created (Phases 44-51); next is /gsd-plan-phase 44
+Last session: 2026-12-14
+Stopped at: Completed 51-11-PLAN.md; all v2.6 phases complete
 Resume file: None
 
 ## Operator Next Steps
 
 
 
-- Plan Phase 44 with /gsd-plan-phase 44 (research flag: the 5 race points of #325)
+- Audit the v2.6 milestone with /gsd-audit-milestone, then close it with /gsd-complete-milestone.
+- Next milestone: #156 is the first item (later releases read store format 11 of v2.6.0, or convert it).
