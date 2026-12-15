@@ -161,6 +161,11 @@ fn check_kind(name: &str, id: &ObjectId, loc: &Loc, kind: u8) {
     }
 }
 
+/// Text objects shorter than this are not checked for kind 1: a frame of a
+/// very short tail chunk can fail the 1/16 rule. Their kind still matches
+/// their lengths.
+const TEXT_FLOOR: u32 = 256;
+
 /// Check that the data objects of `files` have the kind their name says
 /// (`noise*`: 0, `text*`: 1), and give the packs that hold each kind.
 fn check_kinds(store: &Path, names: &[&str]) -> (Vec<String>, Vec<String>) {
@@ -170,6 +175,7 @@ fn check_kinds(store: &Path, names: &[&str]) -> (Vec<String>, Vec<String>) {
         let kind = u8::from(!name.starts_with("noise"));
         for id in &ids {
             let (pack, loc) = all.get(id).unwrap_or_else(|| panic!("{name}: object {} is in no pack table", id.to_hex()));
+            let kind = if kind == 1 && loc.raw < TEXT_FLOOR { loc.kind } else { kind };
             check_kind(&name, id, loc, kind);
             if kind == 0 { raw.push(pack.clone()) } else { zstd.push(pack.clone()) }
         }
@@ -285,6 +291,7 @@ fn the_collector_copies_raw_and_zstd_objects_as_they_are() {
         let kind = u8::from(!name.starts_with("noise"));
         for id in &ids {
             let (pack, loc) = &after[id];
+            let kind = if kind == 1 && loc.raw < TEXT_FLOOR { loc.kind } else { kind };
             check_kind(&name, id, loc, kind);
             if before[id].0 != *pack {
                 if kind == 0 { moved_raw += 1 } else { moved_zstd += 1 }
@@ -334,3 +341,37 @@ fn compression_none_is_the_zstd_default_level() {
     read_back(&store, &f);
 }
 
+/// The large class: with a 1/4/16 MiB profile, a chunk of 1 MiB or more gets
+/// a pack of its own (one entry), and a chunk above 1 MiB goes through the
+/// shared buffer of big objects (`storage_engine::BIG_OBJECT`). Raw and zstd
+/// chunks of this class have the right kind and read back.
+#[test]
+fn large_raw_and_zstd_objects_have_packs_of_their_own() {
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let profile = content::parse_chunk_profile("1024/4096/16384").unwrap();
+    slicefs_cli::header::create_settings(&common::app(None), &store, &chunk_store::Blake3_256, profile, None).unwrap();
+    let f = vec![("noise-big.bin", noise(80, 9 << 20)), ("text-big.txt", text(81, 9 << 20))];
+    write_files(&store, content::DEFAULT_ZSTD_LEVEL, &f);
+    let names: Vec<&str> = f.iter().map(|(n, _)| *n).collect();
+    check_kinds(&store, &names);
+
+    // Each data object of 1 MiB or more is the one entry of its pack.
+    let all = places(&store);
+    let mut per_pack: BTreeMap<String, usize> = BTreeMap::new();
+    for (pack, _) in all.values() {
+        *per_pack.entry(pack.clone()).or_default() += 1;
+    }
+    let mut big = [0, 0];
+    for ids in data_objects(&store, &names).values() {
+        for id in ids {
+            let (pack, loc) = &all[id];
+            if loc.raw >= 1 << 20 {
+                assert_eq!(per_pack[pack], 1, "a large object has a pack of its own");
+                big[usize::from(loc.kind)] += 1;
+            }
+        }
+    }
+    assert!(big[0] > 0 && big[1] > 0, "large raw objects: {}, large zstd objects: {}", big[0], big[1]);
+    read_back(&store, &f);
+}
