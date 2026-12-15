@@ -206,9 +206,9 @@ pub(crate) fn open_branch_io(
     local: Option<&Path>,
     hash: Option<&str>,
     meta_cache_size: usize,
-    zstd_level: Option<i32>,
+    compression: Option<storage_engine::Compression>,
 ) -> Result<BranchIo, Box<dyn std::error::Error>> {
-    open_branch_io_with(app, store_path, branch, local, hash, meta_cache_size, zstd_level, &LeaseSetup::default(), false)
+    open_branch_io_with(app, store_path, branch, local, hash, meta_cache_size, compression, &LeaseSetup::default(), false)
 }
 
 /// [`open_branch_io`] with the lease setup of the caller and `force`
@@ -221,17 +221,26 @@ pub(crate) fn open_branch_io_with(
     local: Option<&Path>,
     hash: Option<&str>,
     meta_cache_size: usize,
-    zstd_level: Option<i32>,
+    compression: Option<storage_engine::Compression>,
     lease: &LeaseSetup,
     force: bool,
 ) -> Result<BranchIo, Box<dyn std::error::Error>> {
     crate::content::select_hash(app, store_path, hash)?;
-    let (mut node_io, log) = crate::open::store_io_on_branch_with(app, store_path, branch, local, zstd_level, lease, force)?;
+    let (mut node_io, log) = crate::open::store_io_on_branch_with(app, store_path, branch, local, compression, lease, force)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     if let Some(kept_at) = log.set_aside() {
         eprintln!("{}", set_aside_message(branch, kept_at));
     }
     Ok((Arc::new(Mutex::new(node_io)), log))
+}
+
+/// The mount line that tells the compression of new data.
+pub fn compression_line(compression: storage_engine::Compression) -> String {
+    match compression {
+        storage_engine::Compression::None => "Compression of new data: none (stored raw).".to_string(),
+        storage_engine::Compression::Zstd(0) => "Compression of new data: zstd default level (level 0).".to_string(),
+        storage_engine::Compression::Zstd(level) => format!("Compression of new data: zstd level {level}."),
+    }
 }
 
 /// The message of a mount whose journal was set aside: another machine wrote
@@ -303,7 +312,7 @@ pub(crate) fn recover_pending(
 ) -> Result<crate::mount_target::Recovered, Box<dyn std::error::Error>> {
     let meta = open_meta(store_path, io, log, state.head, state.note.clone(), opts.header, opts.wal_config.clone(), None)?;
     let fs = SliceFsFilesystem::new(meta, io.clone(), Some(store_path.to_path_buf()));
-    fs.content().set_zstd_level(opts.zstd_level);
+    fs.content().set_compression(opts.compression);
     fs.set_dirty_config(opts.dirty);
     let stop = |fs: &SliceFsFilesystem| {
         let _ = fs.meta().shutdown_wal();
@@ -626,8 +635,11 @@ pub struct StartArgs {
     /// that only reads (a tag, a pin, a store that this release can only
     /// read) runs none.
     pub gc_interval_secs: u64,
-    /// The zstd level of new data (0: the default level of zstd; the engine has no "none").
-    pub zstd_level: i32,
+    /// The compression of new data (`--compression`). `Default` gives
+    /// `Compression::Zstd(0)`, the default level of zstd;
+    /// [`storage_engine::Compression::None`] stores new data and snapshot
+    /// pages raw.
+    pub compression: storage_engine::Compression,
     /// `--hash`: the write hash, which must be the hash of the store (a new
     /// store gets it; `None` keeps the recorded one).
     pub hash: Option<String>,
@@ -1020,7 +1032,7 @@ pub fn start<A: MountServices>(
                     args.local_dir.as_deref(),
                     args.hash.as_deref(),
                     meta_cache_size,
-                    Some(args.zstd_level),
+                    Some(args.compression),
                     &args.lease,
                     args.force_takeover,
                 );
@@ -1044,7 +1056,7 @@ pub fn start<A: MountServices>(
                         hash: None,
                         wal_config: wal_config.clone(),
                         meta_cache_size,
-                        zstd_level: args.zstd_level,
+                        compression: args.compression,
                         dirty: &args.dirty,
                         header: opened.header.as_ref(),
                         message: None,
@@ -1121,14 +1133,8 @@ pub fn start<A: MountServices>(
     // The store of the collector thread, made here so that a refusal leaves no
     // thread. The thread starts below, after the renew thread.
     let collector_store = if mount_writable && args.gc_interval_secs != 0 { Some(crate::open::collector_store(app, store_path)?) } else { None };
-    fs.content().set_zstd_level(args.zstd_level);
-    if args.zstd_level > 0 {
-        println!("Compression of new data: zstd level {}.", args.zstd_level);
-    } else {
-        // The engine has no setting for "no compression": level 0 is the
-        // default level of zstd.
-        println!("Compression of new data: zstd default level (the engine has no setting for none).");
-    }
+    fs.content().set_compression(args.compression);
+    println!("{}", compression_line(args.compression));
 
     fs.set_dirty_config(&args.dirty);
 
@@ -1588,6 +1594,14 @@ mod tests {
 
     const S_IFREG: u32 = 0o100_000;
     const S_IFDIR: u32 = 0o040_000;
+
+    #[test]
+    fn the_compression_line_names_each_mode() {
+        use storage_engine::Compression;
+        assert_eq!(compression_line(Compression::None), "Compression of new data: none (stored raw).");
+        assert_eq!(compression_line(Compression::Zstd(0)), "Compression of new data: zstd default level (level 0).");
+        assert_eq!(compression_line(Compression::Zstd(9)), "Compression of new data: zstd level 9.");
+    }
 
     /// Write a valid seeded store in segment format (new format only).
     fn write_seeded_store_segments(store_dir: &TempDir) {

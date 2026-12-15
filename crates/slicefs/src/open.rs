@@ -19,9 +19,9 @@ use chunk_store::{hasher_names, ChunkStore, ObjectHasher, Options, DEFAULT_HASHE
 use metadata::names::RefMap;
 use metadata::store_io::StoreIo;
 use crate::{Hashers, HostPlaces, Location, OpenMode, StoreOpener};
-use storage_engine::{BranchLog, Commit, OpenOptions, Reader, Store};
+use storage_engine::{BranchLog, Commit, Compression, OpenOptions, Reader, Store};
 
-use crate::content::{profile_of, Content, DEFAULT_ZSTD_LEVEL};
+use crate::content::{profile_of, Content, DEFAULT_COMPRESSION};
 use crate::header::{self, Header, Want};
 use crate::lease::LeaseSetup;
 
@@ -61,9 +61,9 @@ pub fn hasher_of(app: &impl Hashers, store: &Path, h: Option<&Header>) -> io::Re
 
 /// The options of the front for a store: its hash and its chunk profile come
 /// from the header (no header: blake3-256 and 4/8/32 KiB), and the zstd level
-/// is [`DEFAULT_ZSTD_LEVEL`].
+/// is [`DEFAULT_COMPRESSION`].
 fn front_options(hasher: &'static dyn ObjectHasher, header: Option<&Header>, read_only: bool) -> Options {
-    Options { hasher, profile: profile_of(header), read_only, zstd_level: DEFAULT_ZSTD_LEVEL, ..metadata::refs::options() }
+    Options { hasher, profile: profile_of(header), read_only, compression: DEFAULT_COMPRESSION, ..metadata::refs::options() }
 }
 
 /// Removes the temp files of a crashed rehash into `store` (see
@@ -104,7 +104,7 @@ fn open_parsed(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store: &Path,
     hasher: Option<&'static dyn ObjectHasher>,
-    zstd_level: Option<i32>,
+    compression: Option<Compression>,
     decide: bool,
 ) -> io::Result<(Content, Option<[u8; 32]>)> {
     let header = if decide { header::check(app, store, Want::Write)?.header } else { read_parsed(app, store)? };
@@ -116,8 +116,8 @@ fn open_parsed(
     let at = location(store)?;
     remove_rehash_tmp(app, &at, store)?;
     let mut opts = front_options(hasher, header.as_ref(), false);
-    if let Some(level) = zstd_level {
-        opts.zstd_level = level;
+    if let Some(compression) = compression {
+        opts.compression = compression;
     }
     let mode = OpenMode { front: Some(opts.clone()), lease_proof: header.as_ref().and_then(Header::node), scratch: opts.scratch.clone(), local: None };
     let es = app.open_store(&at, &mode)?;
@@ -129,7 +129,8 @@ fn open_parsed(
 /// on the branch `branch` (its journal is in `local`, else in the journal
 /// folder of `app`). The header is the one of [`header::check_copy_target`],
 /// which does not refuse a copy that is not done. New objects use the write
-/// hash and the chunk profile of that header. The branch is opened first (its
+/// hash and the chunk profile of that header, and `compression` (`None`:
+/// [`DEFAULT_COMPRESSION`]). The branch is opened first (its
 /// lease and its journal lock are the fence of a second run of rehash into the
 /// same store, which gets `BranchBusy`); then the temp files of a crashed copy
 /// are removed.
@@ -138,10 +139,14 @@ pub fn open_copy_target(
     store: &Path,
     branch: &str,
     local: Option<&Path>,
+    compression: Option<Compression>,
 ) -> io::Result<(Content, Arc<BranchLog>)> {
     let header = header::check_copy_target(app, store)?;
     let hasher = hasher_of(app, store, Some(&header))?;
-    let opts = front_options(hasher, Some(&header), false);
+    let mut opts = front_options(hasher, Some(&header), false);
+    if let Some(compression) = compression {
+        opts.compression = compression;
+    }
     let at = location(store)?;
     // The ids must read: the journal of the branch needs them.
     let ids = app.host_ids(&at, local)?;
@@ -163,16 +168,18 @@ pub fn open_copy_target(
 /// head is [`ChunkStore::branch_head`]. `decide` is as in [`open_parsed`].
 /// Every later write of the front goes to this branch, and a commit goes
 /// through `ChunkStore::commit_branch`. The caller replays the journal.
+/// `compression` is the compression of new objects and of the snapshot pages
+/// (`None`: [`DEFAULT_COMPRESSION`]).
 pub fn open_branch(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store: &Path,
     branch: &str,
     local: Option<&Path>,
-    zstd_level: Option<i32>,
+    compression: Option<Compression>,
     decide: bool,
     take: &OpenOptions,
 ) -> io::Result<BranchOpen> {
-    open_branch_by(app, store, branch, local, zstd_level, decide, |_| take.clone())
+    open_branch_by(app, store, branch, local, compression, decide, |_| take.clone())
 }
 
 /// [`open_branch`], where `take` makes the options of the open from the
@@ -182,7 +189,7 @@ fn open_branch_by(
     store: &Path,
     branch: &str,
     local: Option<&Path>,
-    zstd_level: Option<i32>,
+    compression: Option<Compression>,
     decide: bool,
     take: impl FnOnce(&storage_engine::Tuning) -> OpenOptions,
 ) -> io::Result<BranchOpen> {
@@ -192,8 +199,8 @@ fn open_branch_by(
     let at = location(store)?;
     remove_rehash_tmp(app, &at, store)?;
     let mut opts = front_options(hasher, header.as_ref(), false);
-    if let Some(level) = zstd_level {
-        opts.zstd_level = level;
+    if let Some(compression) = compression {
+        opts.compression = compression;
     }
     let node = header.as_ref().and_then(Header::node);
     // The ids must read: the journal of the branch needs them.
@@ -218,9 +225,9 @@ pub fn store_io_on_branch(
     store: &Path,
     branch: &str,
     local: Option<&Path>,
-    zstd_level: Option<i32>,
+    compression: Option<Compression>,
 ) -> io::Result<(StoreIo, Arc<BranchLog>)> {
-    store_io_on_branch_with(app, store, branch, local, zstd_level, &LeaseSetup::default(), false)
+    store_io_on_branch_with(app, store, branch, local, compression, &LeaseSetup::default(), false)
 }
 
 /// [`store_io_on_branch`], with the lease setup of the caller (its printer)
@@ -231,23 +238,24 @@ pub fn store_io_on_branch_with(
     store: &Path,
     branch: &str,
     local: Option<&Path>,
-    zstd_level: Option<i32>,
+    compression: Option<Compression>,
     lease: &LeaseSetup,
     force: bool,
 ) -> io::Result<(StoreIo, Arc<BranchLog>)> {
-    let o = open_branch_by(app, store, branch, local, zstd_level, true, |t| lease.open_options(force, t))?;
+    let o = open_branch_by(app, store, branch, local, compression, true, |t| lease.open_options(force, t))?;
     Ok((StoreIo::new(store, o.content).with_tree_salt(o.salt), o.log))
 }
 
 /// [`store_io_on_branch`] for `seed`: the flags of the header are not decided
-/// (see [`store_io_unchecked`]).
+/// (see [`store_io_unchecked`]). `compression`: as for [`open_branch`].
 pub fn store_io_on_branch_unchecked(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store: &Path,
     branch: &str,
     local: Option<&Path>,
+    compression: Option<Compression>,
 ) -> io::Result<(StoreIo, Arc<BranchLog>)> {
-    let o = open_branch(app, store, branch, local, None, false, &OpenOptions::default())?;
+    let o = open_branch(app, store, branch, local, compression, false, &OpenOptions::default())?;
     Ok((StoreIo::new(store, o.content).with_tree_salt(o.salt), o.log))
 }
 
@@ -255,12 +263,22 @@ pub fn store_io_on_branch_unchecked(
 /// `seed` that writes a new root (R-1 of Phase 49): a lease and no branch, no
 /// journal. `snaps` are the snapshot objects of `--dedup-from` (newest
 /// first). As for [`store_io_unchecked`], the flags of the header are not
-/// decided here: the seed checked the header before.
-pub fn store_io_lean(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, snaps: &[storage::SnapName]) -> io::Result<StoreIo> {
+/// decided here: the seed checked the header before. `compression`: the
+/// compression of new objects and of the snapshot pages (`None`:
+/// [`DEFAULT_COMPRESSION`]).
+pub fn store_io_lean(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
+    store: &Path,
+    snaps: &[storage::SnapName],
+    compression: Option<Compression>,
+) -> io::Result<StoreIo> {
     let header = read_parsed(app, store)?;
     let salt = header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(app, store, header.as_ref())?;
-    let opts = front_options(hasher, header.as_ref(), false);
+    let mut opts = front_options(hasher, header.as_ref(), false);
+    if let Some(compression) = compression {
+        opts.compression = compression;
+    }
     let mode = OpenMode { front: Some(opts.clone()), lease_proof: header.as_ref().and_then(Header::node), scratch: opts.scratch.clone(), local: None };
     let es = app.open_store(&location(store)?, &mode)?;
     let cs = ChunkStore::open_lean(es, snaps, opts).map_err(io::Error::other)?;
@@ -317,11 +335,20 @@ fn ref_map_for(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, wr
 /// copy get the proof of a lock file: a killed run leaves no lease that makes a
 /// later gc of the copy wait.
 pub fn copy_ref_map(app: &(impl StoreOpener + Hashers), store: &Path) -> io::Result<RefMap> {
+    copy_ref_map_with(app, store, None)
+}
+
+/// [`copy_ref_map`] whose writers (the copies of the refs and their snapshot
+/// objects) use `compression` (`None`: [`DEFAULT_COMPRESSION`]).
+pub fn copy_ref_map_with(app: &(impl StoreOpener + Hashers), store: &Path, compression: Option<Compression>) -> io::Result<RefMap> {
     let header = header::check_copy_target(app, store)?;
     let salt = header.boundary_salt();
     let node = header.node().ok_or_else(|| io::Error::other("the store header has no node line"))?;
     let hasher = hasher_of(app, store, Some(&header))?;
-    let opts = front_options(hasher, Some(&header), false);
+    let mut opts = front_options(hasher, Some(&header), false);
+    if let Some(compression) = compression {
+        opts.compression = compression;
+    }
     let es = app.open_store(&location(store)?, &OpenMode { front: Some(opts.clone()), lease_proof: Some(node), ..OpenMode::bare() })?;
     Ok(RefMap::new(es, opts, store.to_path_buf(), node, salt))
 }
@@ -459,15 +486,23 @@ pub fn store_io_unchecked(app: &(impl StoreOpener + HostPlaces + Hashers), store
 /// The trees of the store are written with the boundary salt of its header
 /// (none if the header has no salt), so every writer cuts them the same way.
 pub fn store_io(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path) -> io::Result<StoreIo> {
-    store_io_with_level(app, store, None)
+    store_io_with_compression(app, store, None)
 }
 
-/// [`store_io`] with the zstd level of new objects (`--compression`; `None`:
-/// [`DEFAULT_ZSTD_LEVEL`]). The level is set when the front opens: the
-/// writer is not opened again for it. 0 is the default level of zstd.
-pub fn store_io_with_level(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, zstd_level: Option<i32>) -> io::Result<StoreIo> {
-    let (cs, salt) = open_parsed(app, store, None, zstd_level, true)?;
+/// [`store_io`] with the compression of new objects (`--compression`;
+/// `None`: [`DEFAULT_COMPRESSION`]). It is set when the front opens: the
+/// writer is not opened again for it. [`Compression::None`] stores new
+/// objects and snapshot pages raw; `Compression::Zstd(0)` is the default
+/// level of zstd.
+pub fn store_io_with_compression(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, compression: Option<Compression>) -> io::Result<StoreIo> {
+    let (cs, salt) = open_parsed(app, store, None, compression, true)?;
     Ok(StoreIo::new(store, cs).with_tree_salt(salt))
+}
+
+/// [`store_io_with_compression`] with a bare zstd level.
+#[deprecated(note = "use store_io_with_compression with a Compression (Compression::None stores raw)")]
+pub fn store_io_with_level(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, zstd_level: Option<i32>) -> io::Result<StoreIo> {
+    store_io_with_compression(app, store, zstd_level.map(Compression::Zstd))
 }
 
 /// The node store of `store` for reading only (see [`open_read_only`]).

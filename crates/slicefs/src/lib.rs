@@ -100,4 +100,4 @@ pub use storage::FileSync;
 pub use config::{Config, ConfigBuilder, ConfigError, GcConfig, HostConfig, MountConfig, S3Config};
 pub use location::Location;
 pub use opener::OpenMode;
-pub use storage_engine::{Clock, InScope, LoopTrack, ManualClock, SliceScope, SystemClock};
+pub use storage_engine::{Clock, Compression, InScope, LoopTrack, ManualClock, SliceScope, SystemClock};

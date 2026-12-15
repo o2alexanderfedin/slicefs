@@ -11,9 +11,11 @@
 //! the collector (with a copy of live objects into new packs) and rehash on
 //! the mixed store.
 //!
-//! SliceFS has no setting that turns compression off: `--compression none`
-//! (and `off`) gives the zstd level 0, which is the default level of zstd.
-//! [`compression_none_is_the_zstd_default_level`] shows this.
+//! `--compression none` (and `off`) turns compression off: every new object
+//! is stored raw (kind 0), and so is each page of a new snapshot object.
+//! `--compression 0` (or `zstd:0`) is the default level of zstd.
+//! [`compression_none_stores_every_new_object_raw`] and the tests after it
+//! show this.
 
 mod common;
 
@@ -25,7 +27,7 @@ use slicefs_cli::gc::GcOptions;
 use slicefs_cli::mount::{start, StartArgs, Started};
 use slicefs_cli::{content, gc, rehash, scrub};
 use slicefs_traits::metadata::MetadataStore;
-use storage_engine::Loc;
+use storage_engine::{Compression, Loc};
 use tempfile::TempDir;
 
 /// Bytes that do not repeat (xorshift), so zstd cannot make them shorter.
@@ -55,9 +57,10 @@ fn new_store(dir: &Path) -> PathBuf {
     store
 }
 
-/// Start a mount (no FUSE) at the zstd level `level`.
-fn mount(store: &Path, level: i32) -> Started {
-    let args = StartArgs { zstd_level: level, ..StartArgs::default() };
+/// Start a mount (no FUSE) with the compression `compression` (a bare
+/// number is a zstd level).
+fn mount(store: &Path, compression: impl Into<Compression>) -> Started {
+    let args = StartArgs { compression: compression.into(), ..StartArgs::default() };
     start(&common::app(None), store, &args, None).unwrap()
 }
 
@@ -68,11 +71,12 @@ fn unmount(started: Started) {
     started.stop();
 }
 
-/// Write `files` in the root directory of a mount at the zstd level `level`,
-/// commit, and stop the mount.
-fn write_files(store: &Path, level: i32, files: &[(&str, Vec<u8>)]) {
-    let started = mount(store, level);
-    assert_eq!(started.fs.content().tuning().zstd_level, level);
+/// Write `files` in the root directory of a mount with the compression
+/// `compression`, commit, and stop the mount.
+fn write_files(store: &Path, compression: impl Into<Compression>, files: &[(&str, Vec<u8>)]) {
+    let compression = compression.into();
+    let started = mount(store, compression);
+    assert_eq!(started.fs.content().tuning().compression, compression);
     for (name, bytes) in files {
         let (ino, fh) = started.fs.test_create(1, name, 0o644, 0, 0, 0).unwrap();
         for (i, piece) in bytes.chunks(64 << 10).enumerate() {
@@ -92,7 +96,7 @@ fn lookup(started: &Started, name: &str) -> (u64, u64) {
 
 /// Read each of `files` through a new mount and compare the bytes.
 fn read_back(store: &Path, files: &[(&str, Vec<u8>)]) {
-    let started = mount(store, content::DEFAULT_ZSTD_LEVEL);
+    let started = mount(store, content::DEFAULT_COMPRESSION);
     for (name, want) in files {
         let (ino, size) = lookup(&started, name);
         assert_eq!(size, want.len() as u64, "{name}: the size");
@@ -108,7 +112,7 @@ fn read_back(store: &Path, files: &[(&str, Vec<u8>)]) {
 
 /// The data objects (chunks, not manifest nodes) of each of `names`.
 fn data_objects(store: &Path, names: &[&str]) -> BTreeMap<String, Vec<ObjectId>> {
-    let started = mount(store, content::DEFAULT_ZSTD_LEVEL);
+    let started = mount(store, content::DEFAULT_COMPRESSION);
     let cs = std::sync::Arc::clone(started.fs.content());
     let mut out = BTreeMap::new();
     for name in names {
@@ -234,7 +238,7 @@ fn scrub_checks_raw_and_zstd_objects() {
     let store = new_store(dir.path());
     let f = files(30);
     let f = as_refs(&f);
-    write_files(&store, content::DEFAULT_ZSTD_LEVEL, &f);
+    write_files(&store, content::DEFAULT_COMPRESSION, &f);
     let report = scrub::scrub(&app, &store, false).unwrap();
     assert_eq!(report.status, "clean", "{:?}", report.errors);
 
@@ -264,12 +268,12 @@ fn the_collector_copies_raw_and_zstd_objects_as_they_are() {
     // have more than 1/5 dead bytes, so the collector copies out of them.
     let dead = [("dead-noise.bin", noise(50, 1200 << 10)), ("dead-text.txt", text(51, 1200 << 10))];
     let all: Vec<(&str, Vec<u8>)> = live.iter().cloned().chain(dead.iter().map(|(n, b)| (*n, b.clone()))).collect();
-    write_files(&store, content::DEFAULT_ZSTD_LEVEL, &all);
+    write_files(&store, content::DEFAULT_COMPRESSION, &all);
     let names: Vec<&str> = live.iter().map(|(n, _)| *n).collect();
     let before = places(&store);
     check_kinds(&store, &names);
 
-    let started = mount(&store, content::DEFAULT_ZSTD_LEVEL);
+    let started = mount(&store, content::DEFAULT_COMPRESSION);
     for (name, _) in &dead {
         assert!(matches!(slicefs_cli::handlers::handle_unlink(&started.fs, 1, name), slicefs_cli::handlers::EmptyResult::Ok), "unlink {name}");
     }
@@ -312,7 +316,7 @@ fn rehash_copies_a_store_of_raw_and_zstd_objects() {
     let store = new_store(dir.path());
     let f = files(60);
     let f = as_refs(&f);
-    write_files(&store, content::DEFAULT_ZSTD_LEVEL, &f);
+    write_files(&store, content::DEFAULT_COMPRESSION, &f);
     let copy = dir.path().join("copy");
     rehash::run_rehash(&app, &store, Some(&copy), Some("sha256"), None, false).unwrap();
 
@@ -321,24 +325,6 @@ fn rehash_copies_a_store_of_raw_and_zstd_objects() {
     assert!(!raw.is_empty() && !zstd.is_empty());
     read_back(&copy, &f);
     assert_eq!(scrub::scrub(&app, &copy, false).unwrap().status, "clean");
-}
-
-/// `--compression none` (and `off`) does not turn compression off: it gives
-/// the zstd level 0, the default level of zstd. Text is stored as zstd
-/// frames at this level; only data that zstd cannot make shorter is raw.
-#[test]
-fn compression_none_is_the_zstd_default_level() {
-    assert_eq!(content::parse_compression("none"), Ok(0));
-    assert_eq!(content::parse_compression("off"), Ok(0));
-    let dir = TempDir::new().unwrap();
-    let store = new_store(dir.path());
-    let f = files(70);
-    let f = as_refs(&f);
-    write_files(&store, 0, &f);
-    let names: Vec<&str> = f.iter().map(|(n, _)| *n).collect();
-    let (raw, zstd) = check_kinds(&store, &names);
-    assert!(!raw.is_empty() && !zstd.is_empty());
-    read_back(&store, &f);
 }
 
 /// The large class: with a 1/4/16 MiB profile, a chunk of 1 MiB or more gets
@@ -352,7 +338,7 @@ fn large_raw_and_zstd_objects_have_packs_of_their_own() {
     let profile = content::parse_chunk_profile("1024/4096/16384").unwrap();
     slicefs_cli::header::create_settings(&common::app(None), &store, &chunk_store::Blake3_256, profile, None).unwrap();
     let f = vec![("noise-big.bin", noise(80, 9 << 20)), ("text-big.txt", text(81, 9 << 20))];
-    write_files(&store, content::DEFAULT_ZSTD_LEVEL, &f);
+    write_files(&store, content::DEFAULT_COMPRESSION, &f);
     let names: Vec<&str> = f.iter().map(|(n, _)| *n).collect();
     check_kinds(&store, &names);
 
@@ -374,4 +360,134 @@ fn large_raw_and_zstd_objects_have_packs_of_their_own() {
     }
     assert!(big[0] > 0 && big[1] > 0, "large raw objects: {}, large zstd objects: {}", big[0], big[1]);
     read_back(&store, &f);
+}
+
+/// Check that every data object of `names` is raw (kind 0, stored = raw).
+fn check_all_raw(store: &Path, names: &[&str]) {
+    let all = places(store);
+    for (name, ids) in data_objects(store, names) {
+        for id in &ids {
+            let (_, loc) = all.get(id).unwrap_or_else(|| panic!("{name}: object {} is in no pack table", id.to_hex()));
+            check_kind(&name, id, loc, 0);
+        }
+    }
+}
+
+/// `--compression none` stores every new object raw: text too, in the small
+/// and the ordinary class, and in the large class of a 1/4/16 MiB profile
+/// (each large object still has a pack of its own). All files read back
+/// after a new mount.
+#[test]
+fn compression_none_stores_every_new_object_raw() {
+    assert_eq!(content::parse_compression("none"), Ok(Compression::None));
+    assert_eq!(content::parse_compression("off"), Ok(Compression::None));
+    let dir = TempDir::new().unwrap();
+    let store = new_store(dir.path());
+    let f = files(70);
+    let f = as_refs(&f);
+    write_files(&store, Compression::None, &f);
+    let names: Vec<&str> = f.iter().map(|(n, _)| *n).collect();
+    check_all_raw(&store, &names);
+    read_back(&store, &f);
+
+    let big = dir.path().join("big");
+    let profile = content::parse_chunk_profile("1024/4096/16384").unwrap();
+    slicefs_cli::header::create_settings(&common::app(None), &big, &chunk_store::Blake3_256, profile, None).unwrap();
+    let f = vec![("noise-big.bin", noise(71, 3 << 20)), ("text-big.txt", text(72, 3 << 20))];
+    write_files(&big, Compression::None, &f);
+    let names: Vec<&str> = f.iter().map(|(n, _)| *n).collect();
+    check_all_raw(&big, &names);
+    let all = places(&big);
+    let mut per_pack: BTreeMap<String, usize> = BTreeMap::new();
+    for (pack, _) in all.values() {
+        *per_pack.entry(pack.clone()).or_default() += 1;
+    }
+    let mut large = 0;
+    for ids in data_objects(&big, &names).values() {
+        for id in ids {
+            let (pack, loc) = &all[id];
+            if loc.raw >= 1 << 20 {
+                assert_eq!(per_pack[pack], 1, "a large object has a pack of its own");
+                large += 1;
+            }
+        }
+    }
+    assert!(large > 0, "the files have large objects");
+    read_back(&big, &f);
+}
+
+/// `--compression 0` (and `zstd:0`) is the default level of zstd: text is
+/// stored as zstd frames, and only data that zstd cannot make shorter is raw.
+#[test]
+fn compression_0_is_the_zstd_default_level() {
+    assert_eq!(content::parse_compression("0"), Ok(Compression::Zstd(0)));
+    assert_eq!(content::parse_compression("zstd:0"), Ok(Compression::Zstd(0)));
+    let dir = TempDir::new().unwrap();
+    let store = new_store(dir.path());
+    let f = files(75);
+    let f = as_refs(&f);
+    write_files(&store, 0, &f);
+    let names: Vec<&str> = f.iter().map(|(n, _)| *n).collect();
+    let (raw, zstd) = check_kinds(&store, &names);
+    assert!(!raw.is_empty() && !zstd.is_empty());
+    read_back(&store, &f);
+}
+
+/// A store with zstd data from an earlier mount and raw data from a mount
+/// with `none`: each object keeps its kind, all files read back, scrub finds
+/// no damage, the collector copies keep the kind, and rehash writes the
+/// copy with its own `--compression` (raw with `none`, zstd by default).
+#[test]
+fn raw_data_after_zstd_data_in_one_store() {
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let store = new_store(dir.path());
+    let old = files(80);
+    let old = as_refs(&old);
+    write_files(&store, content::DEFAULT_COMPRESSION, &old);
+    // New data with `none`, and dead text that makes the collector copy.
+    let new = files(90);
+    let new = as_refs(&new);
+    let dead = ("dead-text.txt", text(95, 1200 << 10));
+    let with_dead: Vec<(&str, Vec<u8>)> = new.iter().cloned().chain([dead.clone()]).collect();
+    write_files(&store, Compression::None, &with_dead);
+    let old_names: Vec<&str> = old.iter().map(|(n, _)| *n).collect();
+    let new_names: Vec<&str> = new.iter().map(|(n, _)| *n).collect();
+    let all: Vec<(&str, Vec<u8>)> = old.iter().chain(&new).cloned().collect();
+    let (_, zstd) = check_kinds(&store, &old_names);
+    assert!(!zstd.is_empty(), "the old text is zstd");
+    check_all_raw(&store, &new_names);
+    read_back(&store, &all);
+    assert_eq!(scrub::scrub(&app, &store, false).unwrap().status, "clean");
+
+    // The collector copies the live objects of the packs of the dead text.
+    let before = places(&store);
+    let started = mount(&store, Compression::None);
+    assert!(matches!(slicefs_cli::handlers::handle_unlink(&started.fs, 1, dead.0), slicefs_cli::handlers::EmptyResult::Ok));
+    started.fs.meta().commit().unwrap();
+    unmount(started);
+    let report = gc::gc_report(&app, &store, &GcOptions::default()).unwrap();
+    let after = places(&store);
+    let moved = data_objects(&store, &new_names).values().flatten().filter(|id| before[*id].0 != after[*id].0).count();
+    assert!(moved > 0, "the collector moved raw objects: {report}");
+    check_kinds(&store, &old_names);
+    check_all_raw(&store, &new_names);
+    read_back(&store, &all);
+    assert_eq!(scrub::scrub(&app, &store, false).unwrap().status, "clean");
+
+    // Rehash with `none`: every data object of the copy is raw.
+    let raw_copy = dir.path().join("raw-copy");
+    let args = rehash::RehashArgs { compression: Some(Compression::None), ..rehash::RehashArgs::new(&store, Some(&raw_copy), Some("sha256"), false) };
+    rehash::run_rehash_with(&app, &args).unwrap();
+    let names: Vec<&str> = old_names.iter().chain(&new_names).copied().collect();
+    check_all_raw(&raw_copy, &names);
+    read_back(&raw_copy, &all);
+    assert_eq!(scrub::scrub(&app, &raw_copy, false).unwrap().status, "clean");
+
+    // Rehash with no `--compression`: zstd:3, so the raw text of `none` is zstd now.
+    let zstd_copy = dir.path().join("zstd-copy");
+    rehash::run_rehash(&app, &store, Some(&zstd_copy), Some("sha256"), None, false).unwrap();
+    let (raw, zstd) = check_kinds(&zstd_copy, &names);
+    assert!(!raw.is_empty() && !zstd.is_empty());
+    read_back(&zstd_copy, &all);
 }

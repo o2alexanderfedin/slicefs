@@ -140,6 +140,11 @@ pub struct RehashArgs<'a> {
     pub to: Option<&'a str>,
     /// The target chunk profile (`None`: the profile of `src`).
     pub profile: Option<ChunkProfile>,
+    /// The compression of the objects and the snapshot pages of the copy
+    /// (`None`: [`crate::content::DEFAULT_COMPRESSION`]). The copy reads
+    /// each object and writes it again with this compression: it does not
+    /// keep the stored form that the object has in `src`.
+    pub compression: Option<storage_engine::Compression>,
     pub dry_run: bool,
     /// Least time between two progress lines of the copy.
     pub progress_every: Duration,
@@ -164,7 +169,7 @@ impl<'a> RehashArgs<'a> {
     /// A run with progress lines every [`PROGRESS_EVERY`], no hooks, and the
     /// profile of `src`.
     pub fn new(src: &'a Path, dst: Option<&'a Path>, to: Option<&'a str>, dry_run: bool) -> Self {
-        RehashArgs { src, dst, to, profile: None, dry_run, progress_every: PROGRESS_EVERY, stop_after: None, stop_after_values: None, stop_after_refs: None, on_step: None }
+        RehashArgs { src, dst, to, profile: None, compression: None, dry_run, progress_every: PROGRESS_EVERY, stop_after: None, stop_after_values: None, stop_after_refs: None, on_step: None }
     }
 }
 
@@ -573,7 +578,7 @@ fn changed_refs(before: &[RefInfo], after: &[RefInfo]) -> Vec<String> {
 /// the run, and so does a kept ref in the copy that the source does not have:
 /// the directory is not a copy of this source.
 fn copy_refs(app: &(impl StoreOpener + Hashers), args: &RehashArgs<'_>, dst: &Path, host: &str, infos: &[RefInfo], commit_map: &HashMap<ObjectKey, ObjectKey>) -> Result<u64, Error> {
-    let refs_dst = crate::open::copy_ref_map(app, dst)?;
+    let refs_dst = crate::open::copy_ref_map_with(app, dst, args.compression)?;
     let copier = refs_dst.copier(host)?;
     let mut done = 0u64;
     let r = (|| -> Result<(), Error> {
@@ -647,7 +652,7 @@ fn copy_and_switch(
     // (`HostPlaces::journal_dir`), so its journal never meets the journal of
     // the source, which has the same branch name.
     let branch = app.branch()?;
-    let (cs_dst, log) = match crate::open::open_copy_target(app, dst, &branch, None) {
+    let (cs_dst, log) = match crate::open::open_copy_target(app, dst, &branch, None, args.compression) {
         Ok(opened) => opened,
         Err(e) if e.to_string() == crate::lease::busy_text(&branch) => return Err(Box::new(DstBusy(e.to_string()))),
         Err(e) => return Err(e.into()),
@@ -814,8 +819,13 @@ pub fn run_rehash(
     profile: Option<ChunkProfile>,
     dry_run: bool,
 ) -> Result<(), Error> {
-    let args = RehashArgs { profile, ..RehashArgs::new(src, dst, to, dry_run) };
-    let report = rehash_report_with(app, &args, &mut |l| eprintln!("{l}"))?;
+    run_rehash_with(app, &RehashArgs { profile, ..RehashArgs::new(src, dst, to, dry_run) })
+}
+
+/// [`run_rehash`] with all the arguments of a run (also
+/// [`RehashArgs::compression`]).
+pub fn run_rehash_with(app: &(impl StoreOpener + HostPlaces + Hashers), args: &RehashArgs<'_>) -> Result<(), Error> {
+    let report = rehash_report_with(app, args, &mut |l| eprintln!("{l}"))?;
     println!("{report}");
     Ok(())
 }

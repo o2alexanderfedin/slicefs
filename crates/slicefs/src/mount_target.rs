@@ -48,8 +48,8 @@ pub(crate) struct RecoverOpts<'a> {
     pub(crate) wal_config: WalConfig,
     /// The byte cap of the metadata node cache.
     pub(crate) meta_cache_size: usize,
-    /// The zstd level for new data.
-    pub(crate) zstd_level: i32,
+    /// The compression of new data.
+    pub(crate) compression: storage_engine::Compression,
     /// The dirty-data limits.
     pub(crate) dirty: &'a DirtyConfig,
     /// The header of the store (its node ID goes into every commit).
@@ -87,7 +87,7 @@ pub(crate) fn recovery_line(stats: &ReplayStats, branch: &str) -> String {
 /// the branch again afterwards. The journal is in the journal folder of
 /// `app` (its `local_dir`).
 pub(crate) fn recover_pending_log(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, branch: &str, opts: &RecoverOpts) -> Result<Option<Recovered>, Box<dyn Error>> {
-    let (io, log) = crate::mount::open_branch_io(app, store, branch, None, opts.hash, opts.meta_cache_size, Some(opts.zstd_level))?;
+    let (io, log) = crate::mount::open_branch_io(app, store, branch, None, opts.hash, opts.meta_cache_size, Some(opts.compression))?;
     let cs = Arc::clone(io.lock().unwrap().store());
     let state = crate::mount::read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log));
     let recovered = match state {

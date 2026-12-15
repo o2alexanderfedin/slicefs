@@ -87,6 +87,8 @@ pub struct ImportOptions {
     pub dedup_from: Vec<String>,
     /// Test seams (the renew thread).
     pub hooks: SeedHooks,
+    /// `--compression`: as [`SeedOptions::compression`].
+    pub compression: Option<storage_engine::Compression>,
 }
 
 /// The counts of an import.
@@ -127,6 +129,7 @@ pub fn run_import(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path,
         dedup_from: opts.dedup_from.clone(),
         tar_view: opts.tar_view,
         hooks: opts.hooks.clone(),
+        compression: opts.compression,
         ..SeedOptions::default()
     };
     let prepared = crate::seed::prepare_store(app, store, &seed_opts)?;

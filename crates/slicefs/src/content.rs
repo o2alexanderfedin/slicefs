@@ -312,10 +312,13 @@ pub(crate) fn rehash_tmp_dir_in(store: &Path, home: &Path) -> std::path::PathBuf
 
 // The opens of a store are in `crate::open`: each one takes the `App`.
 
-/// The zstd level of new objects when the command gives none: the level that
-/// the old store used, and the default of `--compression` (`zstd:3`). The front
-/// has the engine default, level 1.
-pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
+/// The compression of new objects when the command gives none: zstd level 3,
+/// the default of `--compression` (`zstd:3`). The engine default is level 1.
+pub const DEFAULT_COMPRESSION: storage_engine::Compression = storage_engine::Compression::Zstd(storage_engine::Compression::ZSTD_DEFAULT_SPEC);
+
+/// The zstd level of [`DEFAULT_COMPRESSION`].
+#[deprecated(note = "use DEFAULT_COMPRESSION (a Compression, which can also be Compression::None)")]
+pub const DEFAULT_ZSTD_LEVEL: i32 = storage_engine::Compression::ZSTD_DEFAULT_SPEC;
 
 /// The directory of this machine that holds the write log (the journal of the
 /// branch) when `--local-dir` gives none: `local` in the store directory. An
@@ -328,24 +331,12 @@ pub fn default_local_dir(store: &Path) -> std::path::PathBuf {
     store.join("local")
 }
 
-/// Parse `--compression`: `none`, `zstd` (level 3) or `zstd:LEVEL` (1-22).
-/// Returns the zstd level, 0 for none.
-pub fn parse_compression(s: &str) -> Result<i32, String> {
-    match s {
-        "none" | "off" => Ok(0),
-        "zstd" => Ok(3),
-        _ => {
-            let level = s
-                .strip_prefix("zstd:")
-                .and_then(|l| l.parse::<i32>().ok())
-                .ok_or_else(|| format!("unknown compression {s:?}; use zstd, zstd:LEVEL or none"))?;
-            if (1..=22).contains(&level) {
-                Ok(level)
-            } else {
-                Err(format!("zstd level {level} is not in 1-22"))
-            }
-        }
-    }
+/// Parse `--compression` (and `mount.compression`): `none` or `off` (no
+/// compression: new data is stored raw), `zstd` (level 3), `zstd:LEVEL` or
+/// `LEVEL` (0-22; 0 is the default level of zstd). See
+/// [`storage_engine::Compression`].
+pub fn parse_compression(s: &str) -> Result<storage_engine::Compression, String> {
+    s.parse()
 }
 
 /// Parse a size: a whole number of bytes, with an optional binary suffix
@@ -504,12 +495,20 @@ pub(crate) mod tests {
 
     #[test]
     fn compression_specs_parse_to_zstd_levels() {
-        assert_eq!(parse_compression("none"), Ok(0));
-        assert_eq!(parse_compression("zstd"), Ok(3));
-        assert_eq!(parse_compression("zstd:19"), Ok(19));
-        assert!(parse_compression("zstd:0").is_err());
+        use storage_engine::Compression;
+        assert_eq!(parse_compression("none"), Ok(Compression::None));
+        assert_eq!(parse_compression("off"), Ok(Compression::None));
+        assert_eq!(parse_compression("zstd"), Ok(Compression::Zstd(3)));
+        assert_eq!(parse_compression("zstd:19"), Ok(Compression::Zstd(19)));
+        assert_eq!(parse_compression("zstd:0"), Ok(Compression::Zstd(0)));
+        assert_eq!(parse_compression("0"), Ok(Compression::Zstd(0)));
+        assert_eq!(parse_compression("7"), Ok(Compression::Zstd(7)));
         assert!(parse_compression("zstd:23").is_err());
+        assert!(parse_compression("-1").is_err());
         assert!(parse_compression("lz4").is_err());
+        #[allow(deprecated)]
+        let old = DEFAULT_ZSTD_LEVEL;
+        assert_eq!(Compression::Zstd(old), DEFAULT_COMPRESSION);
     }
 
     #[test]

@@ -17,14 +17,14 @@ const IMPORT_READ_BUF: usize = 64 << 10;
 /// `config.gc` for the flags that the user did not give.
 pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
     match command {
-        Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from, jobs, tar_view } => {
+        Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from, jobs, tar_view, compression } => {
             let jobs = jobs.map(usize::from);
-            let opts = seed::SeedOptions { hash, profile: chunk_profile, salt: boundary_salt, lines: format_line, name, dedup_from, jobs, tar_view, ..seed::SeedOptions::default() };
+            let opts = seed::SeedOptions { hash, profile: chunk_profile, salt: boundary_salt, lines: format_line, name, dedup_from, jobs, tar_view, compression, ..seed::SeedOptions::default() };
             if let Err(e) = seed::run_seed_opts(app, &store, &source_dir, &opts) {
                 fail(json, "seed", &e, 1);
             }
         }
-        Cmd::Import { store, input, name, tar_view, dedup_from } => {
+        Cmd::Import { store, input, name, tar_view, dedup_from, compression } => {
             // The input opens first: a bad path writes nothing.
             let reader: Box<dyn std::io::Read> = if input.as_os_str() == "-" {
                 Box::new(std::io::stdin().lock())
@@ -34,7 +34,7 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
                     Err(e) => fail(json, "import", &format!("{}: {e}", input.display()), 1),
                 }
             };
-            let opts = import::ImportOptions { name, tar_view, dedup_from, ..import::ImportOptions::default() };
+            let opts = import::ImportOptions { name, tar_view, dedup_from, compression, ..import::ImportOptions::default() };
             let input = std::io::BufReader::with_capacity(IMPORT_READ_BUF, reader);
             if let Err(e) = import::run_import(app, &store, input, &opts) {
                 fail(json, "import", &e, 1);
@@ -49,8 +49,9 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
                 fail(json, "gc", &e, 1);
             }
         }
-        Cmd::Rehash { to, chunk_profile, dry_run, src, dst } => {
-            if let Err(e) = rehash::run_rehash(app, &src, dst.as_deref(), to.as_deref(), chunk_profile, dry_run) {
+        Cmd::Rehash { to, chunk_profile, dry_run, compression, src, dst } => {
+            let args = rehash::RehashArgs { profile: chunk_profile, compression, ..rehash::RehashArgs::new(&src, dst.as_deref(), to.as_deref(), dry_run) };
+            if let Err(e) = rehash::run_rehash_with(app, &args) {
                 fail(json, "rehash", &e, 1);
             }
         }

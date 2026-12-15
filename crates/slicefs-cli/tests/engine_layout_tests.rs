@@ -302,12 +302,12 @@ fn pack_growth_at_level(level: i32) -> u64 {
     // structure at a high level.
     let words: [&[u8]; 8] = [b"slice ", b"store ", b"chunk ", b"object ", b"engine ", b"pack ", b"hash ", b"zstd "];
     let text: Vec<u8> = data(5, 600_000).iter().flat_map(|b| words[usize::from(*b) % words.len()].iter().copied()).take(2_000_000).collect();
-    let args = StartArgs { zstd_level: level, ..StartArgs::default() };
+    let args = StartArgs { compression: level.into(), ..StartArgs::default() };
     let started = start(&app, &store, &args, None).unwrap();
     // The level is the one of the open: the front did not open its writer
     // again to change it (the tuning of the front keeps the level it was
     // opened with).
-    assert_eq!(started.fs.content().tuning().zstd_level, level);
+    assert_eq!(started.fs.content().tuning().compression, storage_engine::Compression::Zstd(level));
     let (ino, fh) = started.fs.test_create(1, "text.txt", 0o644, 0, 0, 0).unwrap();
     for (i, piece) in text.chunks(64 << 10).enumerate() {
         started.fs.test_write(fh, (i * (64 << 10)) as u64, piece).unwrap();
@@ -335,9 +335,9 @@ fn an_open_with_no_level_writes_at_zstd_level_3() {
     source(dir.path());
     let store = dir.path().join("store");
     seed::run_seed(&app, &store, &dir.path().join("src"), None).unwrap();
-    assert_eq!(slicefs_cli::open::open(&app, &store).unwrap().tuning().zstd_level, content::DEFAULT_ZSTD_LEVEL);
-    assert_eq!(content::DEFAULT_ZSTD_LEVEL, 3);
-    assert_eq!(slicefs_cli::open::store_io(&app, &store).unwrap().store().tuning().zstd_level, 3);
+    assert_eq!(slicefs_cli::open::open(&app, &store).unwrap().tuning().compression, content::DEFAULT_COMPRESSION);
+    assert_eq!(content::DEFAULT_COMPRESSION, storage_engine::Compression::Zstd(3));
+    assert_eq!(slicefs_cli::open::store_io(&app, &store).unwrap().store().tuning().compression, storage_engine::Compression::Zstd(3));
 }
 
 #[test]

@@ -22,8 +22,9 @@ use metadata::names::RefKind;
 use crate::content::SaltOpt;
 use clap::{Parser, Subcommand};
 
-/// The default of `--compression`. A replay outside a mount (`root commit`)
-/// writes new data with it too.
+/// The default of `--compression` (and of `seed`, `import` and `rehash`
+/// without it). A replay outside a mount (`root commit`) writes new data with
+/// it too.
 pub const DEFAULT_COMPRESSION: &str = "zstd:3";
 
 /// The exit status block of `slicefs scrub --help` (clap prints it as is,
@@ -208,12 +209,13 @@ pub enum Cmd {
         /// writes runs it.
         #[arg(long, value_name = "SECS", default_value_t = 0, value_parser = parse_secs)]
         gc_interval: u64,
-        /// Compression of new file data in this mount: `zstd`, `zstd:LEVEL`
-        /// (1-22) or `none`. Data already stored keeps its form, so this can
-        /// change at each mount. The engine has no "no compression": `none`
-        /// gives the default zstd level.
+        /// Compression of new file data in this mount: `none` (or `off`:
+        /// new data and snapshot pages are stored raw, no zstd), `zstd`
+        /// (level 3), `zstd:LEVEL` or `LEVEL` (0-22; 0 is the default level
+        /// of zstd). Data already stored keeps its form, so this can change
+        /// at each mount.
         #[arg(long, value_name = "SPEC", default_value = DEFAULT_COMPRESSION, value_parser = crate::content::parse_compression)]
-        compression: i32,
+        compression: crate::Compression,
         /// Refuse the mount when the store has another hash (`blake3-256` or
         /// `sha256`). Default: the hash that the store records. The hash of a
         /// store is fixed when the store is made; `slicefs rehash` copies a
@@ -402,6 +404,12 @@ pub enum Cmd {
         /// `slicefs root tar` then writes these bytes with no tar work.
         #[arg(long)]
         tar_view: bool,
+        /// Compression of the new data of this seed: `none` (or `off`:
+        /// stored raw, no zstd), `zstd` (level 3), `zstd:LEVEL` or `LEVEL`
+        /// (0-22; 0 is the default level of zstd). Default: `zstd:3`. Data
+        /// that is already in the store keeps its form.
+        #[arg(long, value_name = "SPEC", value_parser = crate::content::parse_compression)]
+        compression: Option<crate::Compression>,
     },
 
     /// Import a tar archive into a SliceFS block store as a new root.
@@ -438,6 +446,12 @@ pub enum Cmd {
         /// stderr.
         #[arg(long = "dedup-from", value_name = "REF", allow_hyphen_values = true)]
         dedup_from: Vec<String>,
+        /// Compression of the new data of this import: `none` (or `off`:
+        /// stored raw, no zstd), `zstd` (level 3), `zstd:LEVEL` or `LEVEL`
+        /// (0-22; 0 is the default level of zstd). Default: `zstd:3`. Data
+        /// that is already in the store keeps its form.
+        #[arg(long, value_name = "SPEC", value_parser = crate::content::parse_compression)]
+        compression: Option<crate::Compression>,
     },
 
     /// Run the ref expiry pass and the engine collector on a SliceFS block store.
@@ -497,6 +511,13 @@ pub enum Cmd {
         /// nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Compression of the objects of the copy: `none` (or `off`: stored
+        /// raw, no zstd), `zstd` (level 3), `zstd:LEVEL` or `LEVEL` (0-22; 0
+        /// is the default level of zstd). Default: `zstd:3`. The copy writes
+        /// each object again with this compression; it does not keep the
+        /// form that the object has in SRC.
+        #[arg(long, value_name = "SPEC", value_parser = crate::content::parse_compression)]
+        compression: Option<crate::Compression>,
         /// Path to the SliceFS block store directory that is copied.
         src: PathBuf,
         /// Path of the new store (required unless --dry-run).
@@ -1047,7 +1068,8 @@ mod tests {
     fn test_seed() {
         let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src"]).unwrap();
         match cli.command {
-            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from, jobs, tar_view } => {
+            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from, jobs, tar_view, compression } => {
+                assert!(compression.is_none(), "no --compression: the default zstd:3");
                 assert!(jobs.is_none(), "no --jobs: the default count");
                 assert!(!tar_view, "no --tar-view: no view");
                 assert!(format_line.is_empty(), "no --format-line: the header has no extra line");
@@ -1060,6 +1082,35 @@ mod tests {
                 assert!(boundary_salt.is_none(), "no --boundary-salt: no salt for a new store, the recorded one otherwise");
             }
             _ => panic!("expected Seed"),
+        }
+    }
+
+    /// `--compression` of mount, seed, import and rehash: `none` and `off`
+    /// are no compression, a number is a zstd level, a bad value is refused.
+    #[test]
+    fn compression_flags_take_none_off_and_levels() {
+        use crate::Compression;
+        let parse = |args: &[&str]| Cli::try_parse_from(args.iter().copied()).map(|c| c.command);
+        let given = |cmd: Cmd| match cmd {
+            Cmd::Mount { compression, .. } => Some(compression),
+            Cmd::Seed { compression, .. } | Cmd::Import { compression, .. } | Cmd::Rehash { compression, .. } => compression,
+            _ => panic!("no --compression"),
+        };
+        let forms: [&[&str]; 4] = [&["slicefs", "mount", "/mnt", "--store", "/s"], &["slicefs", "seed", "/s", "/src"], &["slicefs", "import", "/s", "-"], &["slicefs", "rehash", "/s", "/d"]];
+        for form in forms {
+            for (spec, want) in [("none", Compression::None), ("off", Compression::None), ("0", Compression::Zstd(0)), ("zstd", Compression::Zstd(3)), ("zstd:19", Compression::Zstd(19))] {
+                let args: Vec<&str> = form.iter().copied().chain(["--compression", spec]).collect();
+                assert_eq!(given(parse(&args).unwrap()), Some(want), "{form:?} {spec}");
+            }
+            for bad in ["lz4", "zstd:23", "-1", "NONE"] {
+                let args: Vec<&str> = form.iter().copied().chain(["--compression", bad]).collect();
+                assert!(parse(&args).is_err(), "{form:?} {bad}");
+            }
+        }
+        // No flag: the mount has zstd:3, the other commands leave it to the default.
+        assert_eq!(given(parse(forms[0]).unwrap()), Some(Compression::Zstd(3)));
+        for form in &forms[1..] {
+            assert_eq!(given(parse(form).unwrap()), None, "{form:?}");
         }
     }
 
@@ -1092,7 +1143,8 @@ mod tests {
         let cli = Cli::try_parse_from(["slicefs", "import", "/data", "-", "--tar-view", "--name", "rel", "--dedup-from", "a", "--dedup-from", "b"]).unwrap();
         assert_eq!(cli.command.stores(), vec![std::path::Path::new("/data")], "the store is checked, not the input");
         match cli.command {
-            Cmd::Import { store, input, name, tar_view, dedup_from } => {
+            Cmd::Import { store, input, name, tar_view, dedup_from, compression } => {
+                assert!(compression.is_none());
                 assert_eq!((store, input), (PathBuf::from("/data"), PathBuf::from("-")));
                 assert_eq!(name.as_deref(), Some("rel"));
                 assert!(tar_view);
@@ -1635,8 +1687,8 @@ mod tests {
     fn rehash_parses_to_and_dry_run() {
         let cli = Cli::try_parse_from(["slicefs", "rehash", "--to", "sha256", "./s", "./d"]).unwrap();
         match cli.command {
-            Cmd::Rehash { to, chunk_profile, dry_run, src, dst } => {
-                assert_eq!((to.as_deref(), chunk_profile, dry_run), (Some("sha256"), None, false));
+            Cmd::Rehash { to, chunk_profile, dry_run, compression, src, dst } => {
+                assert_eq!((to.as_deref(), chunk_profile, dry_run, compression), (Some("sha256"), None, false, None));
                 assert_eq!((src, dst), (PathBuf::from("./s"), Some(PathBuf::from("./d"))));
             }
             _ => panic!("expected Rehash"),

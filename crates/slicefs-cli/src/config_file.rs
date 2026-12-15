@@ -334,8 +334,30 @@ mod tests {
         assert_eq!(c.host.branch.as_deref(), Some("build-07"));
         assert_eq!(c.host.local_dir, Some(PathBuf::from("/var/lib/slicefs")));
         assert_eq!((c.s3.endpoint.as_deref(), c.s3.path_style), (Some("http://127.0.0.1:7070"), true));
-        assert_eq!((c.mount.compression, c.mount.dirty_budget, c.mount.workers), (Some(6), Some(128 << 20), Some(4)));
+        assert_eq!((c.mount.compression, c.mount.dirty_budget, c.mount.workers), (Some(crate::Compression::Zstd(6)), Some(128 << 20), Some(4)));
         assert_eq!(c.mount.wal_strategy.as_deref(), Some("no-wal"));
+    }
+
+    /// `none` and `off` in the file, in the variable and as the flag give
+    /// `Compression::None`; `0` gives the default level of zstd.
+    #[test]
+    fn compression_none_comes_from_the_file_the_variable_and_the_flag() {
+        use crate::Compression;
+        for (spec, want) in [("none", Compression::None), ("off", Compression::None), ("0", Compression::Zstd(0)), ("zstd:0", Compression::Zstd(0)), ("zstd", Compression::Zstd(3))] {
+            let (_d, f) = file(&format!("[mount]\ncompression = \"{spec}\"\n"));
+            assert_eq!(run(&mount(&f, &[]), &[]).unwrap().mount.compression, Some(want), "file {spec}");
+            let by_env = run(&mount("/dev/null", &[]), &[("SLICEFS_MOUNT_COMPRESSION", spec)]).unwrap();
+            assert_eq!(by_env.mount.compression, Some(want), "variable {spec}");
+            let given = format!("--compression={spec}");
+            assert_eq!(run(&mount("/dev/null", &[&given]), &[]).unwrap().mount.compression, Some(want), "flag {spec}");
+        }
+        // The flag wins over the variable, and the variable over the file.
+        let (_d, f) = file("[mount]\ncompression = \"zstd:9\"\n");
+        assert_eq!(run(&mount(&f, &[]), &[("SLICEFS_MOUNT_COMPRESSION", "none")]).unwrap().mount.compression, Some(Compression::None));
+        assert_eq!(run(&mount(&f, &["--compression", "zstd:5"]), &[("SLICEFS_MOUNT_COMPRESSION", "none")]).unwrap().mount.compression, Some(Compression::Zstd(5)));
+        for bad in ["nothing", "zstd:23", "-1"] {
+            assert!(run(&mount("/dev/null", &[]), &[("SLICEFS_MOUNT_COMPRESSION", bad)]).is_err(), "{bad}");
+        }
     }
 
     /// The key table: each variable name follows from the key name, each flag
