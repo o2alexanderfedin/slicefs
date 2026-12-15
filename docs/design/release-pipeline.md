@@ -202,12 +202,16 @@ hour.
   `develop` before the real release. In a release run, the job `check`
   stops unless the newest completed `crash.yml` run on `develop` passed and
   its commit is in the release commit.
-- The tag ruleset of the repository blocks `v*` tags. The stage `tag`
-  pushes the tag with the workflow token. This push works only when the
-  GitHub Actions app is a bypass actor of the ruleset. The owner adds this
-  bypass right before the release. With the bypass, each workflow with
-  `contents: write` can make a `v*` tag. Rule R11 keeps that permission in
-  `release.yml` only.
+- The repository has a tag ruleset for `v*` tags. When the ruleset is
+  enforced, it blocks the creation, the update and the deletion of a `v*`
+  tag. The stage `tag` pushes the tag with the workflow token. In a
+  repository of a personal account, GitHub does not accept the GitHub
+  Actions app as a bypass actor of a ruleset (HTTP 422). Thus the stage
+  `tag` can push the tag only when the ruleset is not enforced. For v2.6.0,
+  the owner set the ruleset to disabled before the release. The ruleset
+  stays disabled until the owner enables it again. While the ruleset is
+  disabled, each workflow with `contents: write` can make a `v*` tag. Rule
+  R11 keeps that permission in `release.yml` only.
 - The Homebrew formula (`Formula/slicefs.rb`) needs the SHA-256 values of
   the published archives. Thus the formula comes after the release:
   `scripts/release/formula.sh` makes it from the published `SHA256SUMS`, a
@@ -240,9 +244,9 @@ with the same tag), and it names the object.
    git push origin :refs/tags/vX.Y.Z
    ```
 
-   The ruleset also blocks the deletion of a `v*` tag, and the owner is not
-   a bypass actor. Thus the owner must change the ruleset before the tag
-   can be deleted.
+   When the tag ruleset is enforced, it also blocks the deletion of a `v*`
+   tag, and the owner is not a bypass actor. Then the owner must disable the
+   ruleset before the tag can be deleted.
 
 4. Run the release again.
 
@@ -265,3 +269,6 @@ tag ruleset, and the limit of the release body. The tests of
 `image.sh push` use a stub of `docker`, so the first real release also
 shows the first push to GHCR. After that push, the owner sets the GHCR
 package to public.
+
+The first real run was the release of v2.6.0 (run 49427295233). All of its
+jobs passed, and the release has 13 files.
