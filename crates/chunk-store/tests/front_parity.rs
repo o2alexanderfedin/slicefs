@@ -853,7 +853,7 @@ fn set_compression_none_stores_the_next_objects_raw() {
 
 /// The old call with a bare level is still there; it gives `Compression::Zstd`.
 #[test]
-#[allow(deprecated)]
+#[allow(deprecated, reason = "the test of the deprecated shim")]
 fn set_zstd_level_is_set_compression_with_a_level() {
     let (s, m, _tmp) = mem_front(|_| {});
     let first = leases_of(&m);

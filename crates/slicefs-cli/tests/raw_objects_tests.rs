@@ -491,3 +491,102 @@ fn raw_data_after_zstd_data_in_one_store() {
     assert!(!raw.is_empty() && !zstd.is_empty());
     read_back(&zstd_copy, &all);
 }
+
+/// The pages of the snapshot objects (role 0) of `store`: (raw, zstd). A
+/// part with index pages (two levels) is not looked at: these stores are
+/// small.
+fn snapshot_pages(store: &Path) -> (usize, usize) {
+    use storage_engine::snapshot::{INDEX_ENTRY, TAIL};
+    let (mut raw, mut zstd) = (0, 0);
+    let mut found = 0;
+    let mut dirs = vec![store.join("snap")];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let b = std::fs::read(&path).unwrap();
+            // The head: magic 8, format u32, hash tag u8, role u8.
+            if b.len() < TAIL || &b[..8] != b"slfssnap" || b[13] != 0 {
+                continue;
+            }
+            found += 1;
+            let tail = &b[b.len() - TAIL..];
+            let at = |i: usize| u64::from_le_bytes(tail[i..i + 8].try_into().unwrap()) as usize;
+            for part in 0..3 {
+                let s = part * 33;
+                let (off, len, levels) = (at(s + 16), at(s + 24), tail[s + 32]);
+                assert_eq!(levels, 1, "{}: a small store has one level", path.display());
+                for e in b[off..off + len].chunks(INDEX_ENTRY) {
+                    let n = |i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
+                    let (stored, full) = (n(33 + 8), n(33 + 12));
+                    if stored == full { raw += 1 } else { assert!(stored < full); zstd += 1 }
+                }
+            }
+        }
+    }
+    assert!(found > 0, "{} has a snapshot object", store.display());
+    (raw, zstd)
+}
+
+/// Every object in the packs of `store` is raw, but the store header (the
+/// tag `sys/format`): the header is written when the store is made, with the
+/// engine default, before the compression of a command is used.
+fn all_entries_raw(store: &Path) {
+    let header = chunk_store::engine::dir_store(store).unwrap().tag(slicefs_cli::header::FORMAT_TAG).unwrap().root;
+    let all = places(store);
+    assert!(all.len() > 1);
+    for (id, (pack, loc)) in all.iter().filter(|(id, _)| **id != header) {
+        check_kind(pack, id, loc, 0);
+    }
+}
+
+/// Runs the `slicefs` binary; it must work.
+fn slicefs(args: &[&std::ffi::OsStr]) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).args(args).output().unwrap();
+    assert!(out.status.success(), "slicefs {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// `slicefs seed --compression none` and `slicefs import --compression none`
+/// into new stores: every object in the packs is raw (the file data, the
+/// metadata nodes, the commit), and each page of the snapshot object is raw.
+/// The same seed without the flag gives zstd objects and zstd pages. The
+/// seeded files read back.
+#[test]
+fn seed_and_import_with_compression_none_store_only_raw_objects_and_pages() {
+    use std::ffi::OsStr;
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    let f = vec![("text.txt", text(100, 200 << 10)), ("small.txt", text(101, 2000)), ("noise.bin", noise(102, 50 << 10))];
+    for (name, bytes) in &f {
+        std::fs::write(src.join(name), bytes).unwrap();
+        std::fs::write(src.join("sub").join(name), bytes).unwrap();
+    }
+
+    let raw_store = dir.path().join("raw");
+    slicefs(&[OsStr::new("seed"), OsStr::new("--compression"), OsStr::new("none"), raw_store.as_os_str(), src.as_os_str()]);
+    all_entries_raw(&raw_store);
+    let (raw, zstd) = snapshot_pages(&raw_store);
+    assert!(raw > 0 && zstd == 0, "pages of a seed with none: {raw} raw, {zstd} zstd");
+    read_back(&raw_store, &f);
+
+    let zstd_store = dir.path().join("zstd");
+    slicefs(&[OsStr::new("seed"), zstd_store.as_os_str(), src.as_os_str()]);
+    let names: Vec<&str> = f.iter().map(|(n, _)| *n).collect();
+    let (_, zstd_packs) = check_kinds(&zstd_store, &names);
+    assert!(!zstd_packs.is_empty(), "a seed with no flag stores zstd objects");
+    assert!(snapshot_pages(&zstd_store).1 > 0, "a seed with no flag has zstd pages");
+
+    // An import goes through the lean writer of a new tag.
+    let tar = dir.path().join("in.tar");
+    let run = std::process::Command::new("tar").env("COPYFILE_DISABLE", "1").arg("-cf").arg(&tar).arg("-C").arg(&src).arg(".").output().unwrap();
+    assert!(run.status.success(), "tar: {}", String::from_utf8_lossy(&run.stderr));
+    let imported = dir.path().join("imported");
+    slicefs(&[OsStr::new("import"), OsStr::new("--compression"), OsStr::new("off"), imported.as_os_str(), tar.as_os_str()]);
+    all_entries_raw(&imported);
+    let (raw, zstd) = snapshot_pages(&imported);
+    assert!(raw > 0 && zstd == 0, "pages of an import with off: {raw} raw, {zstd} zstd");
+}

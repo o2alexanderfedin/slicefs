@@ -40,7 +40,7 @@ dirty_budget = "128M"
 name_grace = 3600
 ```
 
-Each value is a string, a whole number, `true` or `false`. SliceFS reads a value with the same rules as the value of its flag. For example, `dirty_budget = "128M"` is the same as `--dirty-budget 128M`, and `compression = "zstd:6"` is the same as `--compression zstd:6`.
+Each value is a string, a whole number, `true` or `false`. SliceFS reads a value with the same rules as the value of its flag. For example, `dirty_budget = "128M"` is the same as `--dirty-budget 128M`, and `compression = "zstd:6"` is the same as `--compression zstd:6`. `compression = "none"` stores the new data of a mount raw (see [Compression of new data](README.md#compression-of-new-data---compression)).
 
 SliceFS reads the file only when you give `--config`. It does not look for a file in a default place.
 

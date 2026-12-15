@@ -506,7 +506,7 @@ pub(crate) mod tests {
         assert!(parse_compression("zstd:23").is_err());
         assert!(parse_compression("-1").is_err());
         assert!(parse_compression("lz4").is_err());
-        #[allow(deprecated)]
+        #[allow(deprecated, reason = "the test of the deprecated constant")]
         let old = DEFAULT_ZSTD_LEVEL;
         assert_eq!(Compression::Zstd(old), DEFAULT_COMPRESSION);
     }
