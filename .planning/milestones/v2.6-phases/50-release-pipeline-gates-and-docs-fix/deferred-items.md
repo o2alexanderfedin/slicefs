@@ -9,3 +9,4 @@
   Not caused by plan 50-01 (no file under `crates/` changed). Safety does not run on push
   or PR, so it was not seen. Seen in run 48495522898 (full dry run on `feature/50-01-gates`).
   Needs a small fix (a `type` alias) before any dry run can end `success`.
+  status: acknowledged

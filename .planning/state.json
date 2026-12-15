@@ -16,7 +16,7 @@
     {
       "number": "46",
       "name": "In-process crash suite and stable timing tests",
-      "status": "in_progress"
+      "status": "complete"
     },
     {
       "number": "47",
@@ -36,18 +36,18 @@
     {
       "number": "50",
       "name": "Release pipeline, gates and docs fix",
-      "status": "pending"
+      "status": "complete"
     },
     {
       "number": "51",
       "name": "Distribution and the real release",
-      "status": "in_progress"
+      "status": "complete"
     }
   ],
   "next": {
-    "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 8 of 8 · 63% · executing"
+    "command": "/gsd-progress",
+    "label": "Show progress",
+    "reason": "Unsure of state — showing progress"
   },
-  "updated_at": "2026-12-14T05:34:20.415Z"
+  "updated_at": "2026-12-15T10:36:33.786Z"
 }

@@ -2,14 +2,12 @@
 gsd_state_version: "1.0"
 milestone: v2.6
 milestone_name: Correctness, test quality and release publishing
-current_phase: 51
-current_phase_name: Distribution and the real release
-status: completed
-stopped_at: Completed 51-11-PLAN.md; all v2.6 phases complete; next is the milestone audit and close
-last_updated: "2026-12-15T01:45:00.000Z"
-last_activity: 2026-12-14
-last_activity_desc: Phase 51 complete; release v2.6.0 published, Homebrew formula on main
-state_head: 7fbab200c4960f9d0d45a467945889c17feaeb47
+status: Awaiting next milestone
+stopped_at: Milestone v2.6 archived; next is /gsd-new-milestone
+last_updated: "2026-12-15T10:36:33.747Z"
+last_activity: 2026-12-15
+last_activity_desc: Milestone v2.6 completed and archived
+state_head: 3eac6715fb55d53c7ba8596bc1c3865372334113
 progress:
   total_phases: 8
   completed_phases: 8
@@ -22,24 +20,23 @@ progress:
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-12-09)
+See: .planning/PROJECT.md (updated 2026-12-15)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** v2.6 milestone audit and close (all phases complete)
+**Current focus:** The next milestone (#156 first; see Next Milestone Goals in PROJECT.md)
 
 ## Current Position
 
-Phase: 51 (Distribution and the real release) — COMPLETE
-Plan: 11 of 11
-Status: All v2.6 phases (44-51) complete; next is the milestone audit and close
-Last activity: 2026-12-14 — Phase 51 complete: release v2.6.0 published from main (run 49427295233), Homebrew formula on main (PR #618), tap check on main green (run 49438807621), #178 and its sub-issues closed (#191 stays open)
-
-Progress: [██████████] 100%
+Phase: Milestone v2.6 complete
+Plan: —
+Status: Awaiting next milestone
+Last activity: 2026-12-15 — Milestone v2.6 archived (releases v2.6.0 and v2.6.1; VT-02 and VT-03 deferred to the next milestone: #632, #451, #466)
 
 
 ## Performance Metrics
 
 **Velocity:**
+- Plans completed in v2.6: 93 of 93
 - Plans completed in v2.5: 69 of 72 plans in GSD form (Phase 39 ran outside GSD plans)
 - Plans completed in v2.4: 47 (per-plan rows below)
 - Plans completed in v2.3: 34 (per-plan rows are in the v2.3 archive)
@@ -190,13 +187,8 @@ None.
 - v2.4 Phases 31-34: `snapshot` is removed in Phase 31 and tags cannot be mounted before Phase 34, so there is no way to mount a past state in between. No store is in use (no backward compatibility).
 - NVMe backend milestone: the NVMe 2.0 spec facts (KV, Computational Programs, Subsystem Local Memory) came from a lossy text decode of the ratified PDFs; check them again against the ratified texts (DEC-02, moved from v2.5 by the owner on 2026-12-08).
 - v2.5 close: `PREREG.md` line 9 and line 268 (frozen text) need an amendment with a date from the owner.
-- v2.6 Phase 51 (owner inputs): closed. The owner gave the inputs on 2026-12-13 (formula in the slicefs repository, version v2.6.0). macOS signing and notarization (#191) stay deferred by the owner until 2027-11-18; #191 is open and is not a sub-issue of #178.
-- v2.6 Phase 49 (research flag): OBJ-05 says a fixed-commit read-only mount takes no store lock, and CORR-02 (Phase 44) gives a read-only mount of an `ro_compat` store a hold lease. The plan must show how the two fit.
-- v2.6 Phase 48 (research flag): OBJ-08, the pack retention rule, is an open question of #281. It is decided and written down before the pack writer merges.
-- v2.6 Phase 47 (research flag): ARCH-02 changes the index design. Its two margins (the RAM margin between two store sizes, and the lookup margin of `benchmarks/index-bench`) are values that the owner sets.
-- v2.6 gates: until the in-process suite runs in CI (Phase 46), lease, GC, journal, commit, shutdown, store-wiring and mount PRs need a `crash.yml` run (both modes, 50 rounds) on the branch; after Phase 46 the VT-05 rule replaces it.
-- v2.6 release merge (Phase 51): closed. The first `storage-s3.yml` run on `main` is run 49412911126; `42-VERIFICATION.md` has it.
 - v2.6 close: tag ruleset 29175082 is disabled (owner decision 2026-12-14). It stays off until the owner enables it.
+- v2.6 close: VT-02 and VT-03 are not met and the owner did not accept an override. They are deferred to the next milestone (#632, #451, #466).
 
 ### Roadmap Evolution
 
@@ -215,6 +207,10 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 | Category | Item | Status | Deferred At | Milestone |
 |----------|------|--------|-------------|-----------|
+| debug_sessions | crash-inflight-snapshot-late: test-model fix for a tag in flight at a crash; a check by a person is open | acknowledged | 2026-12-15 | v2.6 |
+| verification_gaps | 45/45-VERIFICATION.md: VT-02 and VT-03 gaps_found; no override, deferred to the next milestone (#632, #451, #466) | deferred | 2026-12-15 | v2.6 |
+| context_questions | 51/51-CONTEXT.md (5 research questions R-1 to R-5 for the Phase 51 plan step; Phase 51 is complete) | 5 questions | 2026-12-15 | v2.6 |
+| deferred_items | 50/deferred-items.md: 50-01 clippy `type_complexity` at `collect.rs:863` seen in a dry run | acknowledged | 2026-12-15 | v2.6 |
 | context_questions | 43/43-CONTEXT.md (1 question: the Phase 37 scripts `check-phase37.sh` and `run-all.sh`; deleted by PR #402) | 1 questions | 2026-12-09 | v2.5 |
 | deferred_items | 41/deferred-items.md: Phase 37 scripts that name deleted code (found by plan 41-13) | acknowledged | 2026-12-09 | v2.5 |
 | deferred_items | 41/deferred-items.md: Power-loss lab scripts read the FORMAT file (found by plan 41-16) | acknowledged | 2026-12-09 | v2.5 |
@@ -251,13 +247,11 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-14
-Stopped at: Completed 51-11-PLAN.md; all v2.6 phases complete
+Last session: 2026-12-15
+Stopped at: Milestone v2.6 archived
 Resume file: None
 
 ## Operator Next Steps
 
-
-
-- Audit the v2.6 milestone with /gsd-audit-milestone, then close it with /gsd-complete-milestone.
-- Next milestone: #156 is the first item (later releases read store format 11 of v2.6.0, or convert it).
+- Start the next milestone with /gsd-new-milestone. #156 is the first item (later releases read store format 11 of v2.6.0, or convert it).
+- Fix VT-02 (#632) and VT-03 (#451, #466) to virtual time in the next milestone.

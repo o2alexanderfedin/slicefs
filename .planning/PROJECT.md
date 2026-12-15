@@ -2,7 +2,7 @@
 
 ## What This Is
 
-A general-purpose deduplicating filesystem built in Rust that uses content-addressable storage (CAS) with block-level deduplication to dramatically reduce storage consumption. It presents a full POSIX-compliant filesystem interface via FUSE (FUSE-T on macOS, libfuse on Linux; Windows deferred) and is designed with pluggable abstractions at every layer to support future distributed and decentralized topologies. Since v2.5 it keeps its data through one storage engine with a local directory backend and an optional S3 backend.
+A general-purpose deduplicating filesystem built in Rust that uses content-addressable storage (CAS) with block-level deduplication to dramatically reduce storage consumption. It presents a full POSIX-compliant filesystem interface via FUSE (FUSE-T on macOS, libfuse on Linux; Windows deferred) and is designed with pluggable abstractions at every layer to support future distributed and decentralized topologies. Since v2.5 it keeps its data through one storage engine with a local directory backend and an optional S3 backend. Since v2.6 it has published releases with binaries, a Homebrew formula, `.deb` and `.rpm` packages and a Docker image.
 
 ## Core Value
 
@@ -10,36 +10,32 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 
 ## Current State
 
-**Done:** v2.5 Storage backends (archived 2026-12-09, not tagged). Earlier: v2.4 (archived 2026-12-02, not tagged), v2.3 (archived 2026-11-29; release `v2.4.0` planned, not tagged), v2.2 (2026-11-26, release `v2.3.0`), v2.1 (2026-11-20, release `v2.2.0`), v2.0 (2026-11-17, tag `milestone-v2.0`). Public releases: v2.0.0, v2.0.1, v2.1.0, v2.2.0, v2.3.0. `main` was last updated from `develop` on 2026-12-04 (PR #311); the later v2.5 work is on `develop` only.
+**Done:** v2.6 Correctness, test quality and release publishing (shipped 2026-12-15, releases `v2.6.0` and `v2.6.1`). Earlier: v2.5 (archived 2026-12-09, not tagged), v2.4 (archived 2026-12-02, not tagged), v2.3 (archived 2026-11-29, not tagged), v2.2 (2026-11-26, release `v2.3.0`), v2.1 (2026-11-20, release `v2.2.0`), v2.0 (2026-11-17, tag `milestone-v2.0`). Public releases: v2.0.0, v2.0.1, v2.1.0, v2.2.0, v2.3.0, v2.6.0, v2.6.1. Release tags come only from `release.yml` on `main`.
 
-- Storage engine of design C (ADR 0001): the crates `storage` (traits and the local backend `SharedDir`), `storage-engine` (packs, index, branch heads, writer leases and the collector), `storage-s3` and `storage-cli`. Store format 10: the header is the create-once tag `sys/format`; one hash per store (BLAKE3-256 or SHA-256), kept in the format record.
-- The mount lock is the branch writer lease. One machine writes a branch; other machines mount it read-only. The write log stays a local journal on each host. A crashed machine remounts its own branch with no 15-minute lease wait (#313).
-- Reference S3 backend on `aws-sdk-s3` behind the feature `s3` (not in the default daemon build), tested with the conformance suite on VersityGW and RustFS in Docker.
-- Composition root (ADR 0002): one `Config` from flags, env and a TOML file (`--config`), one `App`, one store-open factory. A public library crate `slicefs`; the CLI is a thin user of it.
-- Kept from v2.4: commits and refs (branch, tag, pin, temporary branch), `slicefs root` and `slicefs pin` offline and live through the `ctl/` spool, GC from every ref. Kept from earlier: prolly-tree metadata maps, FastCDC v2020 with chunk profiles up to 16 MiB, zstd per object, `slicefs rehash`.
-- Multithreaded requests with fine-grained locks, a dirty budget and a worker pool. macOS: FUSE-T 1.2+ with FSKit only. Linux: libfuse.
-- Workspace line coverage 95.34% (CI floor 95.00%).
-- Design docs: `docs/design/storage-backends.md` (with the NVMe 2.0 path), `store-format.md`, `write-log.md`, `chunk-store.md`, `registry.md`, ADR 0001 and ADR 0002. User docs: `docs/user/roots.md`, `limits.md`, `scrub.md`, `upgrade.md`.
+- Store format 11 (v2.6.0) is the base: each later release reads store format 11 and later, or converts it (#156, owner 2026-12-14).
+- Storage engine of design C (ADR 0001) with the local backend `SharedDir` and the optional S3 backend. On a remote store, small files go into packs of about 8 MiB, and each seed, tag and explicit snapshot has one metadata object with a location table (#281). A fixed-commit read-only mount reads its metadata with one GET. A `.tar` view of a snapshot gives the same bytes each time.
+- The mount lock is the branch writer lease. A read-only mount of an `ro_compat` store writes a hold lease. A fork or an adopt never loses a pack to the collector (#325).
+- The GC policy is a `Collector` service of `App` (default and `NoCollector`). The chunk index RAM does not grow with the object count.
+- `slicefs` and `storage-engine` read time and wait only through the injected `Clock`. An in-process crash suite (two `App` hosts, seeded rounds) runs in `ci.yml` on each PR. Some tests still wait real time (VT-02, VT-03).
+- `release.yml`: macOS universal binary, musl and glibc Linux binaries (glibc is the recommended Linux build), version, `cargo audit` and smoke gates, safety reports, SBOM, provenance attestations, draft-then-publish. Distribution: Homebrew formula in this repository, `.deb`, `.rpm`, Docker image. The macOS binary is unsigned (#191 deferred to 2027-11-18).
+- `v2.6.1` adds `slicefs store create` (#622 step 1), the #621 seed fix and transition warnings for `seed` and import (#622, #623).
+- Composition root (ADR 0002): one `Config`, one `App`, one store factory; a public library crate `slicefs`.
+- macOS: FUSE-T 1.2+ with FSKit only. Linux: libfuse. Coverage floor 95.00% in CI.
 
-## Current Milestone: v2.6 Correctness, test quality and release publishing
+## Next Milestone Goals
 
-**Goal:** Fix every open correctness issue and the test-quality issues, move the GC policy into the composition root, add the remote object-store layout (#281), and publish a real release from `main` at the end.
-
-**Target work (in this order):**
-- Engine correctness: #325 (fork or adopt can lose packs in a collector race; data loss, first), #356 (a read-only mount of an `ro_compat` store writes no lease), #174 (the worker pool can block its only worker), #313 (verify the Phase 41 fix and close).
-- Test and CI quality: #390 (virtual time in tests), #388 (in-process crash suite with a virtual clock; `crash.yml` moves to develop), #332 (timing tests fail on busy CI runners).
-- Architecture: #389 (GC policy as an `App` service; only the engine deletes), #227 (chunk index keeps run filters and fences in RAM), #281 (remote object-store backend: pack small files, one metadata object per snapshot, name at commit), #230 (sharding: an investigation with a written decision, no code required).
-- Release publishing: #178 with #179-#195 (binaries, checksums, SBOM, provenance, `cargo audit`, draft-then-publish flow, packages, Homebrew tap, Docker image). Product-readiness #162 and #163 are duplicates of #179-#181 and #192.
-- Docs: #398 (stale lines outside the four pages that v2.5 checked).
-
-**Key context:**
-- Research only where an issue needs it, in the plan step of its phase (owner, 2026-12-09).
-- The milestone ends with a real tagged release from `main` through `release.yml` (owner, 2026-12-09). No tag before that.
-- Gates do not change: merge on green `gh pr checks`; crash gate for lease, GC, journal, commit, shutdown, store-wiring and mount changes.
-- Other open items from v2.5 (Phase 41 warnings, the `PREREG.md` amendment, S3-02 run on `main`) stay in MILESTONES.md; the S3-02 run comes with the release merge.
+- #156 first: store format 11 is frozen. Each later release reads it or converts it. A fixture store of format 11 is checked in CI.
+- #623: the incompatible `seed` change (`seed` always makes a tag, `--name` is required), after the release with the warning (`v2.6.1`). Then the other steps of #622.
+- #634: `--compression none` and a typed `Compression` API (v2.7; the PR is parked), and #635.
+- VT-02 and VT-03 (#632, #451, #466): move these tests and all other fixed real waits to virtual time.
+- #624, #625, #626: operator CLI items.
+- Open bugs #607 and #608.
+- Tag ruleset 29175082 is disabled by owner decision. It stays off until the owner enables it.
 
 <details>
 <summary>Earlier milestone goals (archived)</summary>
+
+**v2.6:** Fix every open correctness issue and the test-quality issues, move the GC policy into the composition root, add the remote object-store layout (#281), and publish a real release from `main` at the end. Shipped as `v2.6.0` and `v2.6.1`; VT-02 and VT-03 deferred.
 
 **After v2.5 (2026-12-09):** future requirements from v2.5 that are not in v2.6: the NVMe 2.0 backend with a check of the NVMe facts (DEC-02), a remote write log, an S3 read cache, several mounts of one store (#92), GC by more than one process on S3, runs against real S3 services in CI. Carried forward: the control channel (#87), refcount removal (#165), the store migration script (#155), the v2.2 audit warnings G1-G3, the Phase 19-21.2 deferred items, the #170 check on a slow Linux disk, #141, #110, #121, #152.
 
@@ -127,9 +123,21 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - ✓ Composition root: `Config`, `App`, one store factory, public `slicefs` library crate — v2.5
 - ✓ Dead v1 storage code deleted; no `std::fs` storage call outside the local backend; design docs match the code — v2.5
 
+### Validated (v2.6)
+
+- ✓ No known data-loss race in fork and adopt; hold lease on a read-only `ro_compat` mount; worker pool bounds (#325, #356, #174) — v2.6 (CORR-03 by owner override)
+- ✓ Injected `Clock` in `slicefs` and `storage-engine` with a manual test clock (VT-01) — v2.6
+- ✓ In-process crash suite in `ci.yml` on each PR; stable timing tests (#388, #332) — v2.6 (VT-06 by owner override)
+- ✓ GC policy as an `App` service; index RAM that does not grow with the object count; sharding note (#389, #227, #230) — v2.6 (ARCH-02 by owner override)
+- ✓ Remote object-store layout: packs, snapshot metadata objects, seed into a store that exists, fixed-commit mount, names, tar view (#281) — v2.6 (OBJ-01, OBJ-05 by owner override)
+- ✓ Release pipeline and distribution: binaries, gates, reports, SBOM, provenance, Homebrew, `.deb`, `.rpm`, Docker; real releases `v2.6.0` and `v2.6.1` from `main` (#178) — v2.6
+- ✓ Stale docs lines fixed (#398) — v2.6
+
 ### Active
 
-- [ ] v2.6: no known data-loss race; leases correct on read-only mounts; tests on virtual time; GC policy in `App`; remote object-store layout; a published release (see Current Milestone)
+- [ ] VT-02: `storage-s3` tests use paused tokio time, no real sleeps (#632) — moved from v2.6
+- [ ] VT-03: the #390 tests run on the manual clock; a real-time test waits for an event, not a fixed time (#451, #466) — moved from v2.6
+- [ ] Store format 11 read or conversion in each later release (#156)
 - [ ] Migration path between store formats (#155) — deferred until users need it
 
 ### Out of Scope
@@ -148,7 +156,7 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - FUSE-T is the macOS FUSE implementation (kext-free, uses NFS under the hood)
 - The `fuser` Rust crate provides cross-platform FUSE bindings
 - Rust workspace with a vendored, patched fuser; CI runs Linux tests in Docker (with pjdfstest, 4 workers) and macOS tests with FSKit mounts
-- About 122,000 lines of Rust in `crates/` after v2.5 (v2.5 changed 308 files in `crates/`: about 54,900 lines added, 49,700 removed; the excluded lab `labs/storage-lab/` has about 59,000 lines more). About 117,000 lines after v2.4 (v2.3 and v2.4 together changed 116 files in `crates/`: about 27,000 lines added, 3,800 removed). About 82,000 lines after v2.2
+- About 159,000 lines of Rust in `crates/` after v2.6 (v2.6 changed 258 files in `crates/`: about 42,800 lines added, 6,100 removed). About 122,000 lines after v2.5 (v2.5 changed 308 files in `crates/`: about 54,900 lines added, 49,700 removed; the excluded lab `labs/storage-lab/` has about 59,000 lines more). About 117,000 lines after v2.4 (v2.3 and v2.4 together changed 116 files in `crates/`: about 27,000 lines added, 3,800 removed). About 82,000 lines after v2.2
 - The architecture should anticipate distributed use but not build for it yet — clean interfaces at storage and metadata boundaries are the preparation
 
 ## Constraints
@@ -198,6 +206,14 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 | Abandoned multipart uploads are left to a bucket lifecycle rule (v2.5, owner 2026-12-03) | Owner decision; before, the backend removed them at open | ✓ Good |
 | Composition root in `main`: `Config` from flags, env and TOML, one `App`, one store factory, no globals (v2.5, Phase 42.1, ADR 0002) | Owner request; testable wiring and a library API | ✓ Good |
 | Baseline (BASE-01) and the bench check (QUAL-02) dropped (v2.5, owner 2026-12-08) | No quiet machine for the baseline; its users were gone | — Pending; speed checks can come back in a later milestone |
+| Order of v2.6 work: correctness first, release last (owner, 2026-12-09) | A data-loss race (#325) comes before new features | ✓ Good; #325 fixed first |
+| A read-only mount of an `ro_compat` store writes a hold lease (v2.6, option 1 of #356) | Collectors on other machines must see the reader; a one-way format step | ✓ Good |
+| Long tests (`crash.yml`) do not gate a merge; the in-process crash suite runs on each PR (owner, 2026-12-10) | Fast PR gates; the nightly run on `develop` and a green run before each release are the net | ✓ Good |
+| Pack retention rule O1 Freeze (v2.6, OBJ-08, 2026-12-11) | A pack stays whole while a kept snapshot names it; the collector never rewrites it | ✓ Good |
+| Homebrew formula in the slicefs repository; macOS binary unsigned until 2027-11-18 (owner, 2026-12-13) | No separate tap repository; no Apple Developer ID yet (#191) | ✓ Done |
+| Store format 11 of v2.6.0 is the base for all later releases (owner, 2026-12-14) | First release with users; later releases read it or convert it (#156) | — Pending (#156) |
+| Tag ruleset 29175082 disabled (owner, 2026-12-14) | GitHub refused the Actions app as a bypass actor on a personal-account repository | — Pending; off until the owner enables it |
+| No override for VT-02 and VT-03 at the v2.6 close (owner, 2026-12-15) | Tests must not wait real time | — Pending; next milestone (#632, #451, #466) |
 
 ## Evolution
 
@@ -218,4 +234,4 @@ This document evolves at phase transitions and milestone boundaries.
 
 ---
 
-*Last updated: 2026-12-09 at the start of milestone v2.6*
+*Last updated: 2026-12-15 after the v2.6 milestone*
