@@ -151,31 +151,46 @@ enum Found {
     Store(Header),
 }
 
-/// Look at `store`. Writes nothing: a directory that is not a store is not
-/// opened, because an open makes the engine directories.
+/// Look at `store`. Writes nothing in a directory that is not a store: the
+/// entries are listed before the first open, because an open makes the
+/// engine directories.
 fn look(app: &impl StoreOpener, store: &Path) -> std::io::Result<Found> {
     let refuse = |what: &str| std::io::Error::other(msg_not_a_store(store, what));
     // An S3 store has no folder to list: its header and its data tell.
     if !crate::store_spec::StoreSpec::is_s3(store) {
-        match crate::backend::dir::missing_or_empty(store) {
-            Ok(true) => return Ok(Found::New),
-            Ok(false) => {}
+        let dir = crate::backend::dir::missing_or_empty(store).and_then(|empty| Ok((empty, empty || crate::backend::dir::only_engine_entries(store)?)));
+        match dir {
+            Ok((true, _)) => return Ok(Found::New),
+            Ok((false, false)) => {
+                // An older store (a FORMAT file) is refused with its own
+                // message; the read refuses it before any open.
+                if crate::backend::dir::old_format_line(store)?.is_some() {
+                    header::read(app, store)?;
+                }
+                // A store with more entries of its user: each space is there,
+                // so the open of the read makes no directory.
+                if crate::backend::dir::has_engine_spaces(store)
+                    && let Some(text) = header::read(app, store)?
+                {
+                    return header::parse(store, &text).map(Found::Store);
+                }
+                return Err(refuse("the directory holds other files"));
+            }
+            Ok((false, true)) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => return Err(refuse("it is not a directory")),
             Err(e) => return Err(refuse(&e.to_string())),
         }
     }
-    // An older store (a FORMAT file) and a bad header are refused here with
-    // their own messages.
+    // The engine entries only (or an S3 store): a store, a create that runs
+    // now or that a crash stopped, or data with no header. A bad header is
+    // refused here with its own message.
     if let Some(text) = header::read(app, store)? {
         return header::parse(store, &text).map(Found::Store);
-    }
-    if header::only_engine_leftovers(app, store)? {
-        return Ok(Found::New);
     }
     if header::has_data(app, store)? {
         return Err(refuse("it has a tag or a branch but no store header (the tag sys/format)"));
     }
-    Err(refuse("the directory holds other files"))
+    Ok(Found::New)
 }
 
 /// The result for the existing store with the header `h`: [`Outcome::Exists`]
@@ -316,8 +331,8 @@ mod tests {
     /// nothing is written.
     #[test]
     fn other_settings_are_refused_and_each_is_named() {
-        let d = tempfile::tempdir().unwrap();
-        let salted = d.path().join("salted");
+        let (d, e) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let salted = e.path().join("salted");
         create(app(), d.path(), &Request::default()).unwrap();
         create(app(), &salted, &Request { salt: Some(SaltOpt::Value([1; 32])), ..Request::default() }).unwrap();
         let cases: Vec<(&Path, Request<'_>, Vec<&str>)> = vec![
@@ -388,6 +403,47 @@ mod tests {
             assert!(matches!(create(app(), d.path(), &Request::default()).unwrap(), Outcome::Created(_)), "leftovers {leftovers}");
             assert!(only_the_header(d.path()));
         }
+    }
+
+    /// The state of a create that runs now or that a crash stopped: the
+    /// engine directories, its lock files and an object with no tag. That is
+    /// a new store, not "other files".
+    #[test]
+    fn an_unpublished_header_object_is_new() {
+        let d = tempfile::tempdir().unwrap();
+        let engine = dir_store(d.path()).unwrap();
+        let w = Writer::open(&engine).unwrap();
+        w.put(b"x").unwrap();
+        drop(w);
+        drop(engine);
+        let before = tree(d.path());
+        let got = create(app(), d.path(), &Request::default());
+        assert!(matches!(got, Ok(Outcome::Created(_))), "{got:?} in {before:?}");
+    }
+
+    /// A directory with `name/` and other files is refused, and the refusal
+    /// makes nothing in it.
+    #[test]
+    fn a_directory_with_a_name_folder_and_other_files_is_unchanged() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("name")).unwrap();
+        std::fs::write(d.path().join("notes.txt"), b"mine").unwrap();
+        let before = tree(d.path());
+        let err = create(app(), d.path(), &Request::default()).expect_err("other files").to_string();
+        assert!(err.contains("is not a store"), "{err}");
+        assert_eq!(tree(d.path()), before);
+    }
+
+    /// A store with one more file of its user (`.DS_Store` of macOS) is
+    /// still the store.
+    #[test]
+    fn a_store_with_a_file_of_its_user_exists() {
+        let d = tempfile::tempdir().unwrap();
+        create(app(), d.path(), &Request::default()).unwrap();
+        std::fs::write(d.path().join(".DS_Store"), b"x").unwrap();
+        let before = tree(d.path());
+        assert!(matches!(create(app(), d.path(), &Request::default()).unwrap(), Outcome::Exists(_)));
+        assert_eq!(tree(d.path()), before);
     }
 
     /// A store that this build may not write is refused, also when its

@@ -64,6 +64,33 @@ pub fn only_store_dirs(dir: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// True when each entry of `dir` is one of the [`STORE_DIRS`] (a directory)
+/// or the lock file `lock-<space>` of one of them (a file that the engine
+/// makes beside each space). A missing `dir` is an error. It only lists
+/// `dir`, so it makes nothing. For `store create`: such a directory is a
+/// store or a create that runs now or that a crash stopped; any other entry
+/// is somebody's own.
+pub fn only_engine_entries(dir: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let (name, kind) = (entry.file_name(), entry.file_type()?);
+        let space = |d: &&str| if kind.is_dir() { name == **d } else { kind.is_file() && name.to_str() == Some(&format!("lock-{d}")) };
+        if !STORE_DIRS.iter().any(space) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// True when `dir` has each space directory that the engine makes when it
+/// opens a store (the [`STORE_DIRS`] but `local`). An open of such a
+/// directory makes no new directory in it. For `store create`: a store with
+/// one more entry of its user (for example `.DS_Store` of macOS) is still a
+/// store.
+pub fn has_engine_spaces(dir: &Path) -> bool {
+    STORE_DIRS.iter().filter(|d| **d != "local").all(|d| dir.join(d).is_dir())
+}
+
 /// True when `dir` is not there or has no entry. For the target of a rehash:
 /// such a directory is a new store.
 pub fn missing_or_empty(dir: &Path) -> std::io::Result<bool> {
@@ -189,6 +216,27 @@ mod tests {
 
     /// The empty check: a missing and an empty directory are empty; a
     /// directory with any entry is not; a file is an error.
+    /// The engine directories and their lock files are engine entries; any
+    /// other entry, a lock file that is a directory, and a space that is a
+    /// file are not.
+    #[test]
+    fn only_the_engine_directories_and_lock_files_are_engine_entries() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("name")).unwrap();
+        std::fs::write(d.path().join("lock-name"), b"").unwrap();
+        assert!(only_engine_entries(d.path()).unwrap());
+        for (entry, dir) in [("notes.txt", false), ("lock-mine", false), ("lock-pack", true), ("pack", false)] {
+            let e = tempfile::tempdir().unwrap();
+            if dir {
+                std::fs::create_dir(e.path().join(entry)).unwrap();
+            } else {
+                std::fs::write(e.path().join(entry), b"").unwrap();
+            }
+            assert!(!only_engine_entries(e.path()).unwrap(), "{entry} dir={dir}");
+        }
+        assert!(only_engine_entries(&d.path().join("missing")).is_err());
+    }
+
     #[test]
     fn a_missing_or_empty_directory_is_empty() {
         let d = tempfile::TempDir::new().unwrap();
