@@ -1,0 +1,92 @@
+text gzip ratio: 14454514 / 33554432
+ROW r=1 corpus=rand cfg=direct w1M=327.7 r1M=1390.2
+ROW r=1 corpus=rand cfg=noz w128k=99.1 cpu_ms_per_mib_w128k=7.5 w1M=209.6 cpu_ms_per_mib_w1M=4.0 r1M=503.7 cpu_ms_per_mib_r=2.7 hwm=81 store_mib=769
+ROW r=1 corpus=rand cfg=nowal w128k=49.4 cpu_ms_per_mib_w128k=15.3 w1M=296.1 cpu_ms_per_mib_w1M=2.6 r1M=430.5 cpu_ms_per_mib_r=3.2 hwm=81 store_mib=257
+ROW r=1 corpus=rand cfg=fof w128k=55.7 cpu_ms_per_mib_w128k=15.2 w1M=211.6 cpu_ms_per_mib_w1M=3.9 r1M=442.6 cpu_ms_per_mib_r=3.2 hwm=85 store_mib=769
+ROW r=1 corpus=rand cfg=nomallopt w128k=101.2 cpu_ms_per_mib_w128k=8.1 w1M=305.2 cpu_ms_per_mib_w1M=2.5 r1M=318.0 cpu_ms_per_mib_r=4.1 hwm=127 store_mib=769
+ROW r=1 corpus=rand cfg=noz_nowal w128k=142.5 cpu_ms_per_mib_w128k=4.9 w1M=315.3 cpu_ms_per_mib_w1M=2.5 r1M=477.1 cpu_ms_per_mib_r=3.0 hwm=81 store_mib=256
+ROW r=1 corpus=rand cfg=all w128k=224.7 cpu_ms_per_mib_w128k=3.2 w1M=431.2 cpu_ms_per_mib_w1M=1.6 r1M=512.6 cpu_ms_per_mib_r=2.5 hwm=116 store_mib=256
+ROW r=1 corpus=rand cfg=noverify w128k=58.8 cpu_ms_per_mib_w128k=14.9 w1M=211.3 cpu_ms_per_mib_w1M=4.0 r1M=590.1 cpu_ms_per_mib_r=2.2 hwm=82 store_mib=769
+ROW r=1 corpus=rand cfg=base w128k=50.9 cpu_ms_per_mib_w128k=16.4 w1M=206.7 cpu_ms_per_mib_w1M=4.1 r1M=426.4 cpu_ms_per_mib_r=3.2 hwm=83 store_mib=769
+ROW r=1 corpus=text cfg=direct w1M=738.8 r1M=1434.6
+ROW r=1 corpus=text cfg=noz w128k=120.3 cpu_ms_per_mib_w128k=6.6 w1M=210.6 cpu_ms_per_mib_w1M=4.0 r1M=513.0 cpu_ms_per_mib_r=2.7 hwm=82 store_mib=737
+ROW r=1 corpus=text cfg=nowal w128k=46.4 cpu_ms_per_mib_w128k=17.2 w1M=212.4 cpu_ms_per_mib_w1M=2.7 r1M=252.1 cpu_ms_per_mib_r=6.0 hwm=82 store_mib=65
+ROW r=1 corpus=text cfg=fof w128k=46.2 cpu_ms_per_mib_w128k=18.9 w1M=194.5 cpu_ms_per_mib_w1M=3.9 r1M=237.1 cpu_ms_per_mib_r=6.4 hwm=86 store_mib=577
+ROW r=1 corpus=text cfg=nomallopt w128k=63.7 cpu_ms_per_mib_w128k=13.0 w1M=217.9 cpu_ms_per_mib_w1M=3.2 r1M=270.5 cpu_ms_per_mib_r=5.4 hwm=122 store_mib=577
+ROW r=1 corpus=text cfg=noz_nowal w128k=177.2 cpu_ms_per_mib_w128k=4.3 w1M=314.1 cpu_ms_per_mib_w1M=2.5 r1M=510.2 cpu_ms_per_mib_r=2.7 hwm=80 store_mib=224
+ROW r=1 corpus=text cfg=all w128k=248.0 cpu_ms_per_mib_w128k=2.9 w1M=423.8 cpu_ms_per_mib_w1M=1.7 r1M=403.2 cpu_ms_per_mib_r=3.0 hwm=117 store_mib=224
+ROW r=1 corpus=text cfg=noverify w128k=48.0 cpu_ms_per_mib_w128k=18.0 w1M=157.8 cpu_ms_per_mib_w1M=4.6 r1M=335.9 cpu_ms_per_mib_r=4.4 hwm=82 store_mib=577
+ROW r=1 corpus=text cfg=base w128k=54.3 cpu_ms_per_mib_w128k=16.6 w1M=147.6 cpu_ms_per_mib_w1M=5.2 r1M=257.2 cpu_ms_per_mib_r=5.9 hwm=80 store_mib=577
+ROW r=2 corpus=rand cfg=direct w1M=559.4 r1M=1461.3
+ROW r=2 corpus=rand cfg=nowal w128k=70.5 cpu_ms_per_mib_w128k=12.2 w1M=319.4 cpu_ms_per_mib_w1M=2.5 r1M=455.9 cpu_ms_per_mib_r=3.2 hwm=80 store_mib=257
+ROW r=2 corpus=rand cfg=fof w128k=60.9 cpu_ms_per_mib_w128k=14.3 w1M=220.3 cpu_ms_per_mib_w1M=3.8 r1M=196.5 cpu_ms_per_mib_r=8.7 hwm=86 store_mib=769
+ROW r=2 corpus=rand cfg=nomallopt w128k=80.5 cpu_ms_per_mib_w128k=9.7 w1M=275.1 cpu_ms_per_mib_w1M=2.8 r1M=469.2 cpu_ms_per_mib_r=2.7 hwm=129 store_mib=769
+ROW r=2 corpus=rand cfg=noz_nowal w128k=177.8 cpu_ms_per_mib_w128k=4.3 w1M=322.4 cpu_ms_per_mib_w1M=2.5 r1M=489.0 cpu_ms_per_mib_r=2.9 hwm=81 store_mib=256
+ROW r=2 corpus=rand cfg=all w128k=233.5 cpu_ms_per_mib_w128k=3.1 w1M=428.5 cpu_ms_per_mib_w1M=1.6 r1M=521.4 cpu_ms_per_mib_r=2.4 hwm=124 store_mib=256
+ROW r=2 corpus=rand cfg=noverify w128k=44.0 cpu_ms_per_mib_w128k=18.2 w1M=179.4 cpu_ms_per_mib_w1M=4.3 r1M=565.4 cpu_ms_per_mib_r=2.3 hwm=82 store_mib=769
+ROW r=2 corpus=rand cfg=base w128k=62.0 cpu_ms_per_mib_w128k=14.0 w1M=215.6 cpu_ms_per_mib_w1M=3.8 r1M=438.3 cpu_ms_per_mib_r=3.1 hwm=82 store_mib=769
+ROW r=2 corpus=rand cfg=noz w128k=129.3 cpu_ms_per_mib_w128k=6.2 w1M=105.2 cpu_ms_per_mib_w1M=7.0 r1M=419.6 cpu_ms_per_mib_r=3.5 hwm=81 store_mib=769
+ROW r=2 corpus=text cfg=direct w1M=1189.0 r1M=1369.3
+ROW r=2 corpus=text cfg=nowal w128k=61.0 cpu_ms_per_mib_w128k=14.8 w1M=319.5 cpu_ms_per_mib_w1M=2.5 r1M=261.1 cpu_ms_per_mib_r=5.9 hwm=82 store_mib=65
+ROW r=2 corpus=text cfg=fof w128k=51.2 cpu_ms_per_mib_w128k=17.3 w1M=162.7 cpu_ms_per_mib_w1M=4.5 r1M=254.3 cpu_ms_per_mib_r=5.9 hwm=86 store_mib=577
+ROW r=2 corpus=text cfg=nomallopt w128k=75.1 cpu_ms_per_mib_w128k=11.5 w1M=288.2 cpu_ms_per_mib_w1M=2.7 r1M=269.3 cpu_ms_per_mib_r=5.4 hwm=125 store_mib=577
+ROW r=2 corpus=text cfg=noz_nowal w128k=176.9 cpu_ms_per_mib_w128k=4.3 w1M=320.3 cpu_ms_per_mib_w1M=2.5 r1M=528.7 cpu_ms_per_mib_r=2.7 hwm=81 store_mib=224
+ROW r=2 corpus=text cfg=all w128k=158.0 cpu_ms_per_mib_w128k=3.7 w1M=317.5 cpu_ms_per_mib_w1M=1.7 r1M=512.4 cpu_ms_per_mib_r=2.5 hwm=113 store_mib=224
+ROW r=2 corpus=text cfg=noverify w128k=51.9 cpu_ms_per_mib_w128k=17.3 w1M=191.0 cpu_ms_per_mib_w1M=4.2 r1M=332.0 cpu_ms_per_mib_r=4.5 hwm=82 store_mib=577
+ROW r=2 corpus=text cfg=base w128k=53.8 cpu_ms_per_mib_w128k=16.8 w1M=133.0 cpu_ms_per_mib_w1M=5.1 r1M=259.3 cpu_ms_per_mib_r=5.7 hwm=82 store_mib=577
+ROW r=2 corpus=text cfg=noz w128k=106.9 cpu_ms_per_mib_w128k=7.0 w1M=219.0 cpu_ms_per_mib_w1M=3.8 r1M=520.8 cpu_ms_per_mib_r=2.8 hwm=82 store_mib=737
+ROW r=3 corpus=rand cfg=direct w1M=1249.0 r1M=1482.5
+ROW r=3 corpus=rand cfg=fof w128k=66.1 cpu_ms_per_mib_w128k=13.3 w1M=146.1 cpu_ms_per_mib_w1M=5.2 r1M=401.5 cpu_ms_per_mib_r=3.6 hwm=84 store_mib=769
+ROW r=3 corpus=rand cfg=nomallopt w128k=89.9 cpu_ms_per_mib_w128k=9.0 w1M=287.4 cpu_ms_per_mib_w1M=2.7 r1M=471.9 cpu_ms_per_mib_r=2.6 hwm=129 store_mib=769
+ROW r=3 corpus=rand cfg=noz_nowal w128k=177.2 cpu_ms_per_mib_w128k=4.3 w1M=321.9 cpu_ms_per_mib_w1M=2.5 r1M=491.6 cpu_ms_per_mib_r=2.9 hwm=82 store_mib=256
+ROW r=3 corpus=rand cfg=all w128k=237.0 cpu_ms_per_mib_w128k=3.0 w1M=421.8 cpu_ms_per_mib_w1M=1.7 r1M=511.1 cpu_ms_per_mib_r=2.4 hwm=117 store_mib=256
+ROW r=3 corpus=rand cfg=noverify w128k=43.5 cpu_ms_per_mib_w128k=18.6 w1M=154.8 cpu_ms_per_mib_w1M=4.8 r1M=565.5 cpu_ms_per_mib_r=2.3 hwm=82 store_mib=769
+ROW r=3 corpus=rand cfg=base w128k=61.7 cpu_ms_per_mib_w128k=14.1 w1M=208.1 cpu_ms_per_mib_w1M=4.1 r1M=447.2 cpu_ms_per_mib_r=3.2 hwm=81 store_mib=769
+ROW r=3 corpus=rand cfg=noz w128k=72.5 cpu_ms_per_mib_w128k=9.6 w1M=153.2 cpu_ms_per_mib_w1M=4.8 r1M=474.9 cpu_ms_per_mib_r=2.9 hwm=81 store_mib=769
+ROW r=3 corpus=rand cfg=nowal w128k=74.1 cpu_ms_per_mib_w128k=11.7 w1M=317.1 cpu_ms_per_mib_w1M=2.5 r1M=441.6 cpu_ms_per_mib_r=3.3 hwm=81 store_mib=257
+ROW r=3 corpus=text cfg=direct w1M=1285.0 r1M=1448.6
+ROW r=3 corpus=text cfg=fof w128k=42.8 cpu_ms_per_mib_w128k=19.3 w1M=147.5 cpu_ms_per_mib_w1M=4.8 r1M=253.6 cpu_ms_per_mib_r=5.9 hwm=85 store_mib=577
+ROW r=3 corpus=text cfg=nomallopt w128k=76.0 cpu_ms_per_mib_w128k=11.6 w1M=309.3 cpu_ms_per_mib_w1M=2.5 r1M=271.9 cpu_ms_per_mib_r=5.3 hwm=128 store_mib=577
+ROW r=3 corpus=text cfg=noz_nowal w128k=179.6 cpu_ms_per_mib_w128k=4.3 w1M=316.8 cpu_ms_per_mib_w1M=2.5 r1M=536.8 cpu_ms_per_mib_r=2.6 hwm=80 store_mib=224
+ROW r=3 corpus=text cfg=all w128k=216.0 cpu_ms_per_mib_w128k=3.1 w1M=236.9 cpu_ms_per_mib_w1M=1.8 r1M=361.4 cpu_ms_per_mib_r=3.9 hwm=112 store_mib=224
+ROW r=3 corpus=text cfg=noverify w128k=46.7 cpu_ms_per_mib_w128k=18.0 w1M=146.1 cpu_ms_per_mib_w1M=4.9 r1M=328.8 cpu_ms_per_mib_r=4.4 hwm=81 store_mib=577
+ROW r=3 corpus=text cfg=base w128k=50.2 cpu_ms_per_mib_w128k=17.3 w1M=166.4 cpu_ms_per_mib_w1M=4.5 r1M=257.1 cpu_ms_per_mib_r=5.8 hwm=82 store_mib=577
+ROW r=3 corpus=text cfg=noz w128k=128.0 cpu_ms_per_mib_w128k=6.2 w1M=215.3 cpu_ms_per_mib_w1M=3.9 r1M=534.2 cpu_ms_per_mib_r=2.6 hwm=81 store_mib=737
+ROW r=3 corpus=text cfg=nowal w128k=62.1 cpu_ms_per_mib_w128k=14.6 w1M=325.1 cpu_ms_per_mib_w1M=2.4 r1M=234.3 cpu_ms_per_mib_r=6.7 hwm=81 store_mib=65
+ROW r=4 corpus=rand cfg=direct w1M=281.6 r1M=591.3
+ROW r=4 corpus=rand cfg=nomallopt w128k=77.4 cpu_ms_per_mib_w128k=10.1 w1M=271.7 cpu_ms_per_mib_w1M=2.8 r1M=463.0 cpu_ms_per_mib_r=2.7 hwm=119 store_mib=769
+ROW r=4 corpus=rand cfg=noz_nowal w128k=168.2 cpu_ms_per_mib_w128k=4.5 w1M=316.0 cpu_ms_per_mib_w1M=2.5 r1M=490.7 cpu_ms_per_mib_r=2.9 hwm=80 store_mib=256
+ROW r=4 corpus=rand cfg=all w128k=227.6 cpu_ms_per_mib_w128k=3.2 w1M=428.4 cpu_ms_per_mib_w1M=1.6 r1M=513.1 cpu_ms_per_mib_r=2.5 hwm=119 store_mib=256
+ROW r=4 corpus=rand cfg=noverify w128k=43.7 cpu_ms_per_mib_w128k=18.5 w1M=204.7 cpu_ms_per_mib_w1M=4.1 r1M=577.0 cpu_ms_per_mib_r=2.3 hwm=82 store_mib=769
+ROW r=4 corpus=rand cfg=base w128k=57.6 cpu_ms_per_mib_w128k=15.0 w1M=213.6 cpu_ms_per_mib_w1M=3.9 r1M=435.9 cpu_ms_per_mib_r=3.2 hwm=82 store_mib=769
+ROW r=4 corpus=rand cfg=noz w128k=84.5 cpu_ms_per_mib_w128k=8.8 w1M=203.8 cpu_ms_per_mib_w1M=4.1 r1M=472.3 cpu_ms_per_mib_r=2.9 hwm=81 store_mib=769
+ROW r=4 corpus=rand cfg=nowal w128k=73.0 cpu_ms_per_mib_w128k=12.0 w1M=314.5 cpu_ms_per_mib_w1M=2.5 r1M=442.2 cpu_ms_per_mib_r=3.2 hwm=81 store_mib=257
+ROW r=4 corpus=rand cfg=fof w128k=50.6 cpu_ms_per_mib_w128k=16.0 w1M=140.8 cpu_ms_per_mib_w1M=5.0 r1M=399.0 cpu_ms_per_mib_r=3.5 hwm=84 store_mib=769
+ROW r=4 corpus=text cfg=direct w1M=1226.6 r1M=1432.1
+ROW r=4 corpus=text cfg=nomallopt w128k=71.8 cpu_ms_per_mib_w128k=12.1 w1M=275.6 cpu_ms_per_mib_w1M=2.8 r1M=268.8 cpu_ms_per_mib_r=5.4 hwm=115 store_mib=577
+ROW r=4 corpus=text cfg=noz_nowal w128k=183.3 cpu_ms_per_mib_w128k=4.2 w1M=316.5 cpu_ms_per_mib_w1M=2.5 r1M=390.2 cpu_ms_per_mib_r=3.9 hwm=81 store_mib=224
+ROW r=4 corpus=text cfg=all w128k=133.0 cpu_ms_per_mib_w128k=4.4 w1M=389.0 cpu_ms_per_mib_w1M=1.6 r1M=516.6 cpu_ms_per_mib_r=2.5 hwm=113 store_mib=224
+ROW r=4 corpus=text cfg=noverify w128k=51.6 cpu_ms_per_mib_w128k=17.5 w1M=187.8 cpu_ms_per_mib_w1M=4.2 r1M=329.4 cpu_ms_per_mib_r=4.4 hwm=82 store_mib=577
+ROW r=4 corpus=text cfg=base w128k=46.1 cpu_ms_per_mib_w128k=18.4 w1M=149.2 cpu_ms_per_mib_w1M=4.8 r1M=257.1 cpu_ms_per_mib_r=5.9 hwm=82 store_mib=577
+ROW r=4 corpus=text cfg=noz w128k=121.4 cpu_ms_per_mib_w128k=6.5 w1M=187.4 cpu_ms_per_mib_w1M=3.6 r1M=514.3 cpu_ms_per_mib_r=2.7 hwm=81 store_mib=737
+ROW r=4 corpus=text cfg=nowal w128k=63.3 cpu_ms_per_mib_w128k=14.3 w1M=316.4 cpu_ms_per_mib_w1M=2.5 r1M=191.0 cpu_ms_per_mib_r=8.8 hwm=80 store_mib=65
+ROW r=4 corpus=text cfg=fof w128k=45.7 cpu_ms_per_mib_w128k=18.4 w1M=177.1 cpu_ms_per_mib_w1M=4.2 r1M=258.2 cpu_ms_per_mib_r=5.7 hwm=84 store_mib=577
+ROW r=5 corpus=rand cfg=direct w1M=1065.6 r1M=1466.3
+ROW r=5 corpus=rand cfg=noz_nowal w128k=177.0 cpu_ms_per_mib_w128k=4.3 w1M=322.4 cpu_ms_per_mib_w1M=2.5 r1M=486.3 cpu_ms_per_mib_r=2.9 hwm=81 store_mib=256
+ROW r=5 corpus=rand cfg=all w128k=133.0 cpu_ms_per_mib_w128k=4.3 w1M=330.0 cpu_ms_per_mib_w1M=1.8 r1M=484.3 cpu_ms_per_mib_r=2.6 hwm=115 store_mib=256
+ROW r=5 corpus=rand cfg=noverify w128k=54.5 cpu_ms_per_mib_w128k=15.6 w1M=172.3 cpu_ms_per_mib_w1M=4.5 r1M=557.0 cpu_ms_per_mib_r=2.4 hwm=82 store_mib=769
+ROW r=5 corpus=rand cfg=base w128k=60.6 cpu_ms_per_mib_w128k=14.6 w1M=122.8 cpu_ms_per_mib_w1M=6.1 r1M=416.8 cpu_ms_per_mib_r=3.4 hwm=83 store_mib=769
+ROW r=5 corpus=rand cfg=noz w128k=106.2 cpu_ms_per_mib_w128k=7.5 w1M=213.5 cpu_ms_per_mib_w1M=3.9 r1M=473.2 cpu_ms_per_mib_r=3.0 hwm=81 store_mib=769
+ROW r=5 corpus=rand cfg=nowal w128k=73.0 cpu_ms_per_mib_w128k=11.9 w1M=312.5 cpu_ms_per_mib_w1M=2.6 r1M=440.4 cpu_ms_per_mib_r=3.2 hwm=81 store_mib=257
+ROW r=5 corpus=rand cfg=fof w128k=44.5 cpu_ms_per_mib_w128k=17.8 w1M=166.6 cpu_ms_per_mib_w1M=4.4 r1M=432.4 cpu_ms_per_mib_r=3.3 hwm=85 store_mib=769
+ROW r=5 corpus=rand cfg=nomallopt w128k=96.6 cpu_ms_per_mib_w128k=8.4 w1M=286.9 cpu_ms_per_mib_w1M=2.6 r1M=467.4 cpu_ms_per_mib_r=2.7 hwm=128 store_mib=769
+ROW r=5 corpus=text cfg=direct w1M=1099.4 r1M=1454.5
+ROW r=5 corpus=text cfg=noz_nowal w128k=184.2 cpu_ms_per_mib_w128k=4.2 w1M=154.3 cpu_ms_per_mib_w1M=4.5 r1M=394.1 cpu_ms_per_mib_r=3.7 hwm=81 store_mib=224
+ROW r=5 corpus=text cfg=all w128k=162.9 cpu_ms_per_mib_w128k=3.9 w1M=406.1 cpu_ms_per_mib_w1M=1.7 r1M=530.8 cpu_ms_per_mib_r=2.4 hwm=116 store_mib=224
+ROW r=5 corpus=text cfg=noverify w128k=51.5 cpu_ms_per_mib_w128k=17.6 w1M=213.1 cpu_ms_per_mib_w1M=3.9 r1M=328.2 cpu_ms_per_mib_r=4.5 hwm=82 store_mib=577
+ROW r=5 corpus=text cfg=base w128k=44.2 cpu_ms_per_mib_w128k=18.9 w1M=140.7 cpu_ms_per_mib_w1M=5.1 r1M=260.2 cpu_ms_per_mib_r=5.7 hwm=80 store_mib=577
+ROW r=5 corpus=text cfg=noz w128k=121.5 cpu_ms_per_mib_w128k=6.6 w1M=215.4 cpu_ms_per_mib_w1M=3.9 r1M=520.3 cpu_ms_per_mib_r=2.7 hwm=81 store_mib=737
+ROW r=5 corpus=text cfg=nowal w128k=62.6 cpu_ms_per_mib_w128k=14.5 w1M=327.4 cpu_ms_per_mib_w1M=2.5 r1M=172.0 cpu_ms_per_mib_r=10.0 hwm=82 store_mib=65
+ROW r=5 corpus=text cfg=fof w128k=47.1 cpu_ms_per_mib_w128k=17.9 w1M=185.5 cpu_ms_per_mib_w1M=4.2 r1M=258.3 cpu_ms_per_mib_r=5.7 hwm=85 store_mib=577
+ROW r=5 corpus=text cfg=nomallopt w128k=78.2 cpu_ms_per_mib_w128k=11.2 w1M=290.3 cpu_ms_per_mib_w1M=2.7 r1M=247.8 cpu_ms_per_mib_r=6.1 hwm=127 store_mib=577
+done
