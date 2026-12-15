@@ -114,14 +114,38 @@ def prune_profile(d, pkg_re, tgt_re):
                     remove(os.path.join(s, e))
 
 
+def kept_report(t):
+    """The size of each folder two levels below t, and the largest files."""
+    lines, files = [], []
+    for a in sorted(os.listdir(t)):
+        pa = os.path.join(t, a)
+        if not os.path.isdir(pa):
+            continue
+        for b in sorted(os.listdir(pa)):
+            pb = os.path.join(pa, b)
+            if os.path.isdir(pb):
+                lines.append("CACHE-PRUNE kept %s/%s %d" % (a, b, size_mib(pb)))
+    for root, _, fs in os.walk(t):
+        for f in fs:
+            p = os.path.join(root, f)
+            try:
+                files.append((os.lstat(p).st_size, os.path.relpath(p, t)))
+            except OSError:
+                pass
+    for size, rel in sorted(files, reverse=True)[:10]:
+        lines.append("CACHE-PRUNE largest %s %d" % (rel, size // (1024 * 1024)))
+    return lines
+
+
 def prune(meta, targets, registry):
     pkgs, libs, tgts = workspace_names(meta)
     alt = lambda names: "|".join(sorted(map(re.escape, names), key=len, reverse=True)) or "(?!)"
     pkg_re = re.compile(r"^(?:%s)%s$" % (alt(pkgs), HASH))
     # A library is lib<name>-<hash>.rlib/.rmeta/.so; a binary or test is
-    # <name>-<hash> with its .d file. A dependency never has the second form
-    # with no extension, and its library has its own name.
-    tgt_re = re.compile(r"^(?:lib(?:%s)%s\.|(?:%s)%s(?:\.d)?$)" % (alt(libs), HASH, alt(tgts), HASH))
+    # <name>-<hash>, with <name>-<hash>.d and the object files
+    # <name>-<hash>.*.o of a build that stopped. A dependency has the second
+    # form only for its .d file, which cargo does not read.
+    tgt_re = re.compile(r"^(?:lib(?:%s)%s\.|(?:%s)%s(?:\..*)?$)" % (alt(libs), HASH, alt(tgts), HASH))
     lines = []
     for t in targets:
         if not os.path.isdir(t):
@@ -135,6 +159,7 @@ def prune(meta, targets, registry):
                 if f.endswith((".profraw", ".profdata")):
                     remove(os.path.join(root, f))
         lines.append("CACHE-PRUNE %s before=%d after=%d" % (t, before, size_mib(t)))
+        lines += kept_report(t)
     if registry:
         if os.path.isdir(registry):
             before = size_mib(registry)
@@ -167,6 +192,7 @@ def self_test():
         "debug/.fingerprint/slicefs-cli-%s/x" % h, "debug/build/storage-%s/out" % h,
         "debug/incremental/a", "debug/examples/crash_load", "debug/slicefs", "debug/slicefs.d",
         "release/deps/slicefs-%s" % h, "cov/debug/deps/libslicefs_cli-%s.rlib" % h,
+        "debug/deps/crash_inproc-%s.abc.rcgu.o" % h,
         "cov/fuse-profiles/a.profraw", "reg/src/x/lib.rs",
     ]
     execs = {"debug/deps/crash_inproc-%s" % h2, "debug/deps/fuser-%s" % h2, "debug/deps/slicefs-%s" % h,
