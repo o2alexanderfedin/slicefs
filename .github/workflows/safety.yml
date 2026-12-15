@@ -184,16 +184,18 @@ jobs:
         with:
           ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
 
-      # Restore and save are two steps: the save runs also after a failed or
-      # timed-out run, so a cold first build still fills the cache.
+      # One cache entry for each state of the dependencies (Cargo.lock and the
+      # Dockerfile), not for each commit. Only a run on develop or main saves
+      # (the nightly run counts as main, the default branch, so every branch
+      # can read its entry); a run on another branch reads only.
       - name: Restore the build cache
         id: cache
         uses: actions/cache/restore@v4
         with:
           path: /home/runner/ci-cache
-          key: linux-coverage-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-${{ github.sha }}
+          key: linux-coverage-v2-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}
           restore-keys: |
-            linux-coverage-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
+            linux-coverage-v2-
             linux-coverage-
 
       - id: coverage
@@ -224,30 +226,40 @@ jobs:
           if-no-files-found: error
 
       # The containers write the cache folders as root; the cache step saves
-      # them as the runner user. Drop incremental data and the profiles of
-      # this run before the save: the next run must not merge old profiles.
-      # Prepare and save only when the restored cache is not for this
-      # Cargo.lock and Dockerfile (a first run, or a change of them), or when
-      # the coverage step did not pass (a cold run that stopped at the time
-      # limit saves a part of the build; the next run then saves the rest).
-      # A cache of the same prefix has all dependencies built; the workspace
-      # crates build again in about one minute. The upload of about 2.8 GB
-      # took time from the time limit of each run.
+      # them as the runner user. Keep the compiled dependencies, drop the build
+      # output of the workspace crates, the test binaries, the profiles of this
+      # run (the next run must not merge old profiles) and the unpacked
+      # registry sources (scripts/ci/cache-prune.py). The workspace crates
+      # build again in about one minute in each run in any case.
+      # Prepare and save only when no entry has this exact key (a first run,
+      # or a change of Cargo.lock or the Dockerfile). A run that did not pass
+      # (for example a cold run that stopped at the time limit) saves its
+      # part of the build under a -partial- key: the restore step finds it
+      # through the key prefix, and the first run that passes saves the full
+      # entry.
       - name: Prepare the build cache for saving
-        if: always() && (steps.coverage.outcome != 'success' || !startsWith(steps.cache.outputs.cache-matched-key, format('linux-coverage-{0}-', hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile'))))
+        id: prepare
+        if: always() && steps.cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
         run: |
-          sudo rm -rf /home/runner/ci-cache/target/*/incremental /home/runner/ci-cache/target/cov/*/incremental
-          sudo find /home/runner/ci-cache/target -name '*.profraw' -delete 2>/dev/null || true
-          sudo find /home/runner/ci-cache/target -name '*.profdata' -delete 2>/dev/null || true
           sudo chown -R "$(id -u):$(id -g)" /home/runner/ci-cache 2>/dev/null || true
+          docker run --rm -v "$PWD":/src:ro slicefs-fusetest cargo metadata --no-deps --format-version 1 --offline > "$RUNNER_TEMP/metadata.json"
+          python3 -I scripts/ci/cache-prune.py --metadata "$RUNNER_TEMP/metadata.json" \
+            --registry /home/runner/ci-cache/registry /home/runner/ci-cache/target
           du -sh /home/runner/ci-cache/* 2>/dev/null || true
 
       - name: Save the build cache
-        if: always() && (steps.coverage.outcome != 'success' || !startsWith(steps.cache.outputs.cache-matched-key, format('linux-coverage-{0}-', hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile'))))
+        if: always() && steps.prepare.outcome == 'success' && steps.coverage.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: /home/runner/ci-cache
           key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Save a part of the build cache
+        if: always() && steps.prepare.outcome == 'success' && steps.coverage.outcome != 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/ci-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}-partial-${{ github.run_id }}
 
   clippy:
     name: clippy-${{ matrix.name }}
