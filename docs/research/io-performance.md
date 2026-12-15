@@ -637,7 +637,62 @@ measured against it.
    for the same data are two copies in RAM; `FOPEN_KEEP_CACHE` (8.3) keeps the
    second one.
 
-### 9.5 Order of work for pools
+### 9.5 Memory pressure: give memory back when the system asks
+
+A hard cap on each pool keeps the peak known, but a cap is fixed. Both
+platforms tell a process when the system is short of memory. The daemon can
+use these signals to shrink its pools and mappings at once, and to let them
+grow again when the pressure goes away. Today the daemon reads no such
+signal (no code in `crates/` reads PSI, cgroup events or the macOS
+pressure source).
+
+**Signals:**
+
+| Platform | Signal | Notes |
+|---|---|---|
+| Linux | PSI triggers: write a threshold such as `some 150000 1000000` to `/proc/pressure/memory`, then `poll()` for `POLLPRI` | per system; the trigger rights for users other than root depend on the kernel version (to check) |
+| Linux, in a container | the same trigger on the `memory.pressure` file of the cgroup (cgroup v2), and `memory.events` (counts of `high` and `max` events) | per container: this is the limit that a cgroup charges mapped pages to |
+| Linux | `memory.high` of the cgroup, read at start | a soft limit: the daemon can set its own targets below it |
+| macOS | `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` (levels normal, warning, critical) | from libdispatch, or the `kqueue` filter under it; per system |
+
+**What the daemon does at each level:**
+
+| Level | Action |
+|---|---|
+| Warning (Linux: some stall over the threshold; macOS: warning) | shrink each pool to its low mark; unmap the least recently used mappings down to half of the mmap cap; `madvise(MADV_COLD)` on the rest (Linux) |
+| Critical (Linux: full stall, or a `memory.events` `high` event; macOS: critical) | empty the pools except one object per worker; unmap all mappings that no request holds; lower the dirty budget so that dirty data goes to packs sooner; call `malloc_trim(0)` (Linux glibc) |
+| Normal again, for some time | let the pools and the mmap cap grow back slowly to their normal caps |
+
+**Rules:**
+
+1. **The signals do not replace the hard caps.** A signal can come late or
+   not at all (for example in a container with no access to PSI). The caps
+   stay the upper bound; the signals only lower the current target.
+2. **One owner of memory.** A small `MemoryGovernor` service in the
+   composition root (the `App` of Phase 42.1) holds the global budget, the
+   current target of each pool, and the pressure level. Pools ask it before
+   they grow. Tests drive it with a fake pressure source and virtual time.
+3. **Shrink without a stall.** A shrink frees idle objects and unmaps idle
+   mappings only. An object or mapping in use goes away when its last user
+   drops it. No request waits for a shrink.
+4. **Report what was given back.** Count pressure events per level, bytes
+   freed per event, and the time spent at each level, in the stats line at
+   unmount.
+5. **Count memory in two parts.** Anonymous memory (heap, pools) and mapped
+   file pages are reported apart, because a cgroup can charge both, and the
+   kernel can drop clean mapped pages without help from the daemon.
+
+**Open questions:**
+
+1. Can a daemon without root rights make a PSI trigger on the kernels that
+   SliceFS supports, or must it fall back to a timer that reads
+   `/proc/pressure/memory` and `memory.events`?
+2. Does FUSE-T or FSKit on macOS limit the daemon in other ways under
+   pressure (for example, a kill by the system at the critical level)?
+3. The levels and thresholds: what values keep a program that embeds
+   SliceFS inside its memory limit without a slow-down in normal use?
+
+### 9.6 Order of work for pools
 
 1. Per-thread zstd contexts (measured gain, small change).
 2. Pooled request, reply and extent buffers with the rules of 9.2 (#472),
@@ -647,3 +702,6 @@ measured against it.
 5. The mmap pool for sealed packs and index run files, behind a setting,
    measured against step 2 (9.4 open questions).
 6. A global memory budget that includes all pool caps, with counters.
+7. The `MemoryGovernor` with the pressure signals of 9.5 (Linux PSI and
+   cgroup events, macOS memory pressure source), before the mmap pool is
+   on by default.
