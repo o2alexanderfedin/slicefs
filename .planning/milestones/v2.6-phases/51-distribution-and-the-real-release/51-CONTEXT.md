@@ -1,3 +1,10 @@
+---
+audit_acknowledged:
+  milestone: v2.6
+  at: 2026-12-15
+  questions_digest: 273404b0e07ee46922398465e15242228e91c91621d7ddd121c21e8496ec50f6
+---
+
 # Phase 51: Distribution and the real release - Context
 
 **Gathered:** 2026-12-13

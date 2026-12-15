@@ -148,6 +148,10 @@ gaps:
         issue: "lines 83 and 92: S3Store::connect with no paused timer; the second store gets a Transient error after the retries"
     missing:
       - "Build both stores of a_server_with_tls with S3Store::connect_with_timer(c, common::paused()), as the other storage-s3 tests do. Tracked by #632 (next milestone); the owner did not accept an override on 2026-12-15."
+audit_acknowledged:
+  milestone: v2.6
+  at: 2026-12-15
+  status: gaps_found
 ---
 
 # Phase 45: Virtual time in tests Verification Report

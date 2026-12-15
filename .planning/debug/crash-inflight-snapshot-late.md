@@ -3,6 +3,10 @@ status: awaiting_human_verify
 trigger: "crash.yml run 48462605597 (kill, 50 rounds) on PR #411 head e618a496: round 20 refs-check FAIL ref 01a25e01-9a21-707d-8a9a-64fc0c2a999c (c19-62) was not made by the actor; c19-62 was the snapshot in flight at the round-19 sight kill"
 created: 2026-12-09T22:20:00-08:00
 updated: 2026-12-09T22:40:00-08:00
+audit_acknowledged:
+  milestone: v2.6
+  at: 2026-12-15
+  status: awaiting_human_verify
 ---
 
 ## Current Focus

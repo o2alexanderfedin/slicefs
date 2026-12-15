@@ -1,5 +1,45 @@
 # Milestones
 
+## v2.6 Correctness, test quality and release publishing (Shipped: 2026-12-15)
+
+**Delivered:** The engine has no known data-loss race, most tests run on a virtual clock, the GC policy is a service of `App`, a remote store keeps small files in packs, and SliceFS has a published release with binaries and packages.
+
+**Phases:** 8 (44 to 51), 93 of 93 plans done.
+**Requirements:** 29 of 31 met (CORR-03, VT-06, ARCH-02, OBJ-01 and OBJ-05 by owner override of 2026-12-15). VT-02 and VT-03 are deferred to the next milestone (see Known Gaps).
+**Audit:** `.planning/milestones/v2.6-MILESTONE-AUDIT.md` (status gaps_found only for VT-02 and VT-03; integration 18/19, flows 5/5).
+**Git range:** `2308f7bd` (v2.5 close) to the close commit; 900 commits (308 merges). `crates/`: 258 files changed (+42,848 / -6,115 lines). About 159,000 lines of Rust in `crates/`.
+**Timeline:** 7 days (2026-12-09 to 2026-12-15).
+**Release:** `v2.6.0` (2026-12-15, `release.yml` run 49427295233) and patch `v2.6.1` (2026-12-15, run 49493598917). Both are tagged by `release.yml` on `main`. The Homebrew tap check on `main` (run 49512303829) passed on 4 platforms. This close makes no git tag (owner rule: only `release.yml` makes release tags).
+
+**Key accomplishments:**
+- Engine correctness (Phase 44): a fork or an adopt never loses a pack to the collector (#325). A read-only mount of an `ro_compat` store writes a hold lease (#356). The worker pool has bounds, and a busy-store retry does not hold a worker (#174). #313 is closed with evidence.
+- Virtual time (Phases 45, 46): each wait and time read in `slicefs` and `storage-engine` goes through the injected `Clock`, with a manual test clock. An in-process crash suite runs two `App` hosts on one store with seeded rounds, and runs in `ci.yml` on each PR (#388). The timing tests of #332 are stable.
+- GC policy and index (Phase 47): a `Collector` service of `App` with a default and a `NoCollector` (#389). The chunk index RAM does not grow with the object count (#227). A sharding note gives a decision for each item of #230.
+- Remote object-store layout (Phases 48, 49): small files go into packs of about 8 MiB; each seed, tag and explicit snapshot has one metadata object with a location table; `seed` adds a new root to a store that exists; a fixed-commit read-only mount reads its metadata with one GET; a `.tar` view gives the same bytes each time (#281). Store format 11.
+- Release publishing (Phases 50, 51): `release.yml` builds a macOS universal binary and musl and glibc Linux binaries, with version, `cargo audit` and smoke gates, safety reports, an SBOM, provenance attestations and a draft-then-publish flow. Distribution: a Homebrew formula in this repository, `.deb` and `.rpm` packages and a Docker image (#178).
+- Patch `v2.6.1`: `slicefs store create` (#622 step 1), the #621 seed fix and the 0.1.0-store message, and the seed and import transition warnings (#622, #623).
+
+**Closeout type:** override_closeout.
+**Known verification overrides:** 4 newly acknowledged, 29 carried forward from prior closes (see STATE.md Deferred Items). The acknowledgement only removes the items from the close audit. It is not an override of VT-02 or VT-03.
+
+### Known Gaps
+
+- VT-02 (Phase 45): `crates/storage-s3/tests/tls.rs` waits about 420 ms of real retry backoff (#632). Deferred to the next milestone. The owner did not accept an override.
+- VT-03 (Phase 45): two in-process tests wait a fixed real time (#451: 300 ms, #466: 100 ms). The phase gate also allows a `real-latency` class and fixed lock-order waits. Deferred to the next milestone. The owner did not accept an override.
+
+### Tech debt carried forward
+
+- #170: no automated test for the slow-disk path of CORR-03.
+- Open issues from the audit: #421, #422, #460, #463, #513, #516, #547, #555, #557, #566, #569, #573; bugs #607 and #608.
+- `tar_view_tests` is not in the `ci.yml` step that runs with `--features s3`.
+- All VALIDATION.md files are `draft`; Phase 49 has none. Most SUMMARY files have no `requirements-completed` key.
+- Tag ruleset 29175082 is disabled by owner decision until the owner enables it.
+- #191 (macOS signing and notarization) is deferred to 2027-11-18.
+
+**What's next:** see "Next Milestone Goals" in PROJECT.md. #156 is the first item.
+
+---
+
 ## v2.5 Storage backends (Archived: 2026-12-09)
 
 **Delivered:** SliceFS keeps its data through one storage engine (design C, ADR 0001) with a local directory backend and an optional S3 backend, with one composition root.
