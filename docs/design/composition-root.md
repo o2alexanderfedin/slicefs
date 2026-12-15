@@ -32,7 +32,7 @@ module of the store backends. `slicefs_cli::backend` is the FUSE-T module.
 
 `Config` (`config.rs`) holds data only. It does no IO (input and output).
 
-- `host`: `branch`, `local_dir`, `machine_id_file`.
+- `host`: `branch`, `local_dir`, `machine_id_file`, `pools`.
 - `s3`: `endpoint`, `region`, `path_style`, `allow_http`, `ca_file`.
 - `mount`: the defaults of the mount options.
 - `gc`: `grace`, `name_grace`.

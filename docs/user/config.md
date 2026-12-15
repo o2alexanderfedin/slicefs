@@ -59,6 +59,7 @@ The name of a variable is `SLICEFS_` and the name of the key in upper case, with
 | `branch` | `SLICEFS_BRANCH` | `--branch` | the host name |
 | `local_dir` | `SLICEFS_LOCAL_DIR` | `--local-dir` | `local` in the store directory |
 | `machine_id_file` | `SLICEFS_MACHINE_ID_FILE` | `--machine-id-file` | none |
+| `pools` | `SLICEFS_POOLS` | `--pools` | `on` |
 | `s3.endpoint` | `SLICEFS_S3_ENDPOINT` | `--s3-endpoint` | AWS |
 | `s3.region` | `SLICEFS_S3_REGION` | `--s3-region` | the AWS chain |
 | `s3.path_style` | `SLICEFS_S3_PATH_STYLE` | `--s3-path-style` | `false` |
@@ -86,6 +87,8 @@ The times are in seconds. The sizes are bytes, or a whole number with `K`, `M` o
 Some keys apply only to one command. The `mount.*` keys apply only to `slicefs mount`. The `gc.*` keys apply only to `slicefs gc`. SliceFS still checks all keys of the file for each command.
 
 The flag `--noatime` can only set the value on. To set it off, use `mount.noatime = false` in the file, or `SLICEFS_MOUNT_NOATIME=false`.
+
+The key `pools` takes `on` or `off`, not `true` or `false`. With `on`, SliceFS keeps the zstd contexts and uses them again. With `off`, SliceFS makes a new zstd context for each object. Use `off` only to compare the speed. The stored bytes are the same with the two values.
 
 The flag `--follow-interval` needs `--read-only`. The key `mount.follow_interval` applies only to a mount with `--read-only`. A writable mount ignores the key, and the key is not an error there.
 

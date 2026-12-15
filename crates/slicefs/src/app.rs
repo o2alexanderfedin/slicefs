@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use object_core::hash::ObjectHasher;
 use storage::FileSync;
-use storage_engine::{Clock, HostIds, Store, SystemClock, Tuning};
+use storage_engine::{Clock, Codecs, HostIds, Store, SystemClock, Tuning, DEFAULT_CODECS};
 
 use crate::backend::{Backend, DirBackend, DirBackendWith};
 use crate::collector::{Collector, EngineCollector};
@@ -98,6 +98,8 @@ struct Inner {
     collector: Arc<dyn Collector>,
     /// The sync of the journals and of the directory backend.
     file_sync: FileSync,
+    /// The zstd contexts of every store.
+    codecs: Arc<Codecs>,
 }
 
 impl App {
@@ -107,7 +109,7 @@ impl App {
     }
 
     pub fn builder(config: Config) -> AppBuilder {
-        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full }
+        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, codecs: None }
     }
 
     pub fn config(&self) -> &Config {
@@ -120,6 +122,13 @@ impl App {
     /// a test sets a `ManualClock` and advances it.
     pub fn clock(&self) -> Arc<dyn Clock> {
         Arc::clone(&self.inner.clock)
+    }
+
+    /// The zstd contexts of every store that this `App` opens: those of
+    /// [`AppBuilder::codecs`], else pools of [`DEFAULT_CODECS`] contexts, or
+    /// no pools with the key `pools = off`.
+    pub fn codecs(&self) -> Arc<Codecs> {
+        Arc::clone(&self.inner.codecs)
     }
 
     pub(crate) fn tuning(&self) -> &Tuning {
@@ -226,6 +235,7 @@ pub struct AppBuilder {
     known_flags: Vec<String>,
     collector: Option<Arc<dyn Collector>>,
     file_sync: FileSync,
+    codecs: Option<Arc<Codecs>>,
 }
 
 impl AppBuilder {
@@ -269,6 +279,14 @@ impl AppBuilder {
         self
     }
 
+    /// The zstd contexts of every store (default: pools of
+    /// [`DEFAULT_CODECS`] contexts, or `Codecs::none()` with the key
+    /// `pools = off`). These win over the key.
+    pub fn codecs(mut self, c: Arc<Codecs>) -> Self {
+        self.codecs = Some(c);
+        self
+    }
+
     /// For a test only: this program knows the header flag `name`, as a newer
     /// release that knows it would ([`StoreOpener::knows_flag`]). A header is
     /// a create-once tag, so a test cannot take a flag out of it; it gives the
@@ -306,6 +324,12 @@ impl AppBuilder {
         if let Some(ids) = self.host_ids {
             let _ = host_ids.set(ids);
         }
+        let codecs = self.codecs.unwrap_or_else(|| {
+            Arc::new(match self.config.host.pools {
+                Some(false) => Codecs::none(),
+                _ => Codecs::pooled(DEFAULT_CODECS),
+            })
+        });
         Ok(App {
             inner: Arc::new(Inner {
                 config: self.config,
@@ -317,6 +341,7 @@ impl AppBuilder {
                 known_flags: self.known_flags,
                 collector: self.collector.unwrap_or_else(|| Arc::new(EngineCollector)),
                 file_sync: self.file_sync,
+                codecs,
             }),
         })
     }
