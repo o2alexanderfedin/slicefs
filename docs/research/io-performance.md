@@ -529,8 +529,11 @@ memory stays known. Issue #472 (buffer pool) is the start of this work.
    actually read, never past them) or cleared. Tests must cover this (#472).
 5. **No zero fill when it is not needed.** A buffer that a `pread` fills is
    not zeroed first (`storage-engine/src/reader.rs:584` zeroes it today).
-6. **Trim when idle.** After some seconds with no use, a pool shrinks to a
-   low mark, so an idle mount gives memory back.
+6. **Trim when idle, with a debounce.** After some seconds with no use, a
+   pool shrinks toward a low mark, so an idle mount gives memory back. The
+   shrink waits for a continuous idle time and goes step by step, so a short
+   gap in a burst of work does not free the objects that the next request
+   needs again. Section 9.5a gives the rules.
 7. **Counters.** Each pool reports hits, misses, bytes held and bytes at the
    cap in the stats line at unmount, so the gain can be measured.
 
@@ -692,6 +695,56 @@ pressure source).
 3. The levels and thresholds: what values keep a program that embeds
    SliceFS inside its memory limit without a slow-down in normal use?
 
+### 9.5a Debounce of the shrink
+
+**The problem.** Work comes in bursts: a copy of many files, a build, a
+`dd` with gaps between files. A pool that shrinks at each short gap must
+make its objects again at the start of the next burst. To make a zstd
+context, or a 1 MiB buffer with its mmap, page faults and zero fill, is the
+cost that the pool removes. A shrink at each gap brings this cost back, at
+the start of each burst.
+
+**The gain of a debounce, by pool:**
+
+| Pool | Idle memory | Gain of a debounce |
+|---|---|---|
+| zstd contexts (`Codecs`, 9.7 slice 1) | about 1-2 MiB | almost none; an idle shrink is of little use here |
+| Buffers (reply, extent, request, log) | tens of MiB | real |
+| Mapped files (`PackMaps`, 9.4) | up to hundreds of MiB | real; an unmap and a new map also cost TLB flushes on all cores |
+
+**Rules:**
+
+1. **Keep the recent set of objects in use.** Each pool records the peak of the
+   objects in use in a recent window (for example 30 s). An idle shrink goes
+   down to that peak, not below it, and never below a floor of one object
+   per worker. A pool with the size of the last burst is ready for the next
+   one.
+2. **Shrink only after a continuous idle time, and in steps.** After T
+   seconds with no use (for example 10 s), a pool frees half of the objects
+   above its target at each step. A use in the middle starts the idle time
+   again.
+3. **Grow again slowly after pressure.** When the pressure level goes back
+   to normal, the caps go back to their normal values in steps, not at once.
+   PSI and the macOS levels can change quickly, and one quiet sample must not
+   give all the memory back to the pools.
+4. **No debounce for real pressure.** The level critical shrinks at once.
+   The level warning can wait about 1 s, so one noisy sample does not cause a
+   shrink. The debounce is for the idle shrink only, not for a request of
+   the system to give memory back.
+5. **One timer for all pools.** The `MemoryGovernor` (9.5) looks at all pools
+   at one tick. There is no timer per request, so the hot path has no extra
+   cost. The tick uses the injected `Clock`, so tests can drive bursts, gaps
+   and pressure in virtual time.
+
+**State per pool (estimate of the cost):** the time of the last use, the
+peak in use of the current and the last window, and the current target: a
+few atomic counters. The governor reads them at each tick and calls
+`Shrink::shrink_to(target)`.
+
+**Settings:** the window, T, the step and the floor are values of `Tuning`,
+with the defaults above. The values are to be measured with the burst
+benchmark of the slice that adds the `MemoryGovernor`.
+
 ### 9.6 Order of work for pools
 
 1. Per-thread zstd contexts (measured gain, small change).
@@ -703,8 +756,8 @@ pressure source).
    measured against step 2 (9.4 open questions).
 6. A global memory budget that includes all pool caps, with counters.
 7. The `MemoryGovernor` with the pressure signals of 9.5 (Linux PSI and
-   cgroup events, macOS memory pressure source), before the mmap pool is
-   on by default.
+   cgroup events, macOS memory pressure source) and the debounce of 9.5a,
+   before the mmap pool is on by default.
 
 ### 9.7 A pool layer with DI (dependency injection)
 
@@ -800,4 +853,4 @@ pub trait MemoryGovernor: Send + Sync {
 3. `Buffers` for request buffers in vendored fuser, and the log record encode.
 4. `PackFiles` without the global mutex.
 5. `PackMaps` (9.4), behind its switch, measured against slice 2.
-6. `MemoryGovernor` and the pressure sources (9.5).
+6. `MemoryGovernor`, the pressure sources (9.5) and the debounce (9.5a).
