@@ -327,6 +327,7 @@ file. An environment variable overrides only the file.
 | `branch` | `SLICEFS_BRANCH` | `--branch` | the host name |
 | `local_dir` | `SLICEFS_LOCAL_DIR` | `--local-dir` | `local` in the store directory |
 | `machine_id_file` | `SLICEFS_MACHINE_ID_FILE` | `--machine-id-file` | none |
+| `pools` | `SLICEFS_POOLS` | `--pools` | `on` |
 | `s3.endpoint` | `SLICEFS_S3_ENDPOINT` | `--s3-endpoint` | AWS |
 | `s3.region` | `SLICEFS_S3_REGION` | `--s3-region` | the AWS chain |
 | `s3.path_style` | `SLICEFS_S3_PATH_STYLE` | `--s3-path-style` | `false` |
