@@ -27,6 +27,9 @@ pub struct HostConfig {
     /// `machine_id_file`: the file that names the machine id when the system
     /// has none.
     pub machine_id_file: Option<PathBuf>,
+    /// `pools`: reuse the zstd contexts of the stores (`None`: on). Off is
+    /// for A/B runs: each object gets a new context.
+    pub pools: Option<bool>,
 }
 
 /// How to reach an S3 server. The login is not here: it is the standard chain
@@ -125,6 +128,8 @@ impl ConfigBuilder {
         local_dir: host.local_dir: PathBuf;
         /// `machine_id_file`.
         machine_id_file: host.machine_id_file: PathBuf;
+        /// `pools` (`true`: on).
+        pools: host.pools: bool;
         /// `s3.endpoint`.
         s3_endpoint: s3.endpoint: String;
         /// `s3.region`.
@@ -208,6 +213,7 @@ mod tests {
             .branch("b")
             .local_dir("/l")
             .machine_id_file("/m")
+            .pools(false)
             .s3_endpoint("http://127.0.0.1:9000")
             .s3_region("r")
             .s3_path_style(true)
@@ -218,7 +224,7 @@ mod tests {
             .gc_name_grace(5u64)
             .build()
             .unwrap();
-        assert_eq!(c.host, HostConfig { branch: Some("b".into()), local_dir: Some("/l".into()), machine_id_file: Some("/m".into()) });
+        assert_eq!(c.host, HostConfig { branch: Some("b".into()), local_dir: Some("/l".into()), machine_id_file: Some("/m".into()), pools: Some(false) });
         assert_eq!(c.s3, S3Config { endpoint: Some("http://127.0.0.1:9000".into()), region: Some("r".into()), path_style: true, allow_http: true, ca_file: Some("/ca".into()) });
         assert_eq!((c.mount.commit_interval, c.mount.compression, c.gc.name_grace), (Some(10), Some(6), Some(5)));
         assert_eq!(Config::builder().build().unwrap(), Config::default());

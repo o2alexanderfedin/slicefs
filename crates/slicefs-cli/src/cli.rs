@@ -61,6 +61,16 @@ pub fn parse_workers(s: &str) -> Result<usize, String> {
     }
 }
 
+/// Parse `--pools` (and the key `pools`): `true` or `false`, as every other
+/// on/off key.
+pub fn parse_pools(s: &str) -> Result<bool, String> {
+    match s {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("invalid value {s:?}; use true or false")),
+    }
+}
+
 /// Parse a number of seconds (`--commit-interval`, `--gc-interval`,
 /// `--follow-interval`, `gc --grace`, `gc --name-grace` and their keys).
 pub fn parse_secs(s: &str) -> Result<u64, String> {
@@ -111,6 +121,13 @@ pub struct Cli {
     /// gives the same when this option is not there.
     #[arg(long, global = true, value_name = "FILE")]
     pub machine_id_file: Option<std::path::PathBuf>,
+
+    /// Reuse the zstd contexts of the store (`true`, the default), or make a
+    /// new context for each object (`false`, for A/B runs of the speed). The
+    /// pools keep at most 16 idle contexts of each kind. The stored bytes are
+    /// the same with both values.
+    #[arg(long, global = true, value_name = "true|false", value_parser = parse_pools)]
+    pub pools: Option<bool>,
 
     /// The URL of an S3 server that is not Amazon (for a store
     /// `s3://BUCKET/PREFIX`; the s3 feature of the build). It must have no

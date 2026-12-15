@@ -8,6 +8,7 @@ description = "A store of objects that many writers on many hosts share: tags, b
 [dependencies]
 blake3.workspace = true
 object-core = { path = "../object-core" }
+pools = { path = "../pools" }
 storage = { path = "../storage" }
 zstd.workspace = true
 

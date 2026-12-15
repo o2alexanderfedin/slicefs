@@ -10,6 +10,7 @@
 
 mod branch_log;
 pub mod build;
+mod codecs;
 mod collect;
 pub mod dedup;
 mod error;
@@ -33,6 +34,7 @@ mod writer;
 pub mod conformance;
 
 pub use branch_log::{BranchLog, DirHome, LogHome, Locked, OnDead, OnForce, OnWait, OpenOptions, WaitInfo, read_aside, read_records};
+pub use codecs::{CodecStats, Codecs, DEFAULT_CODECS};
 pub use collect::{CollectOptions, Collected, collect, collect_until};
 pub use dedup::DedupMap;
 pub use error::{Error, Result};

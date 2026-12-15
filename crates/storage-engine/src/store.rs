@@ -1,5 +1,6 @@
 //! A store, and what all its users share: limits, retries, tables, tags.
 
+use crate::codecs::{Codecs, DEFAULT_CODECS};
 use crate::error::{Error, Result, bad, corrupt};
 use crate::pack::{self, Table};
 use crate::record::{Branch, Commit, Gc, TOMBSTONE, Tag, moved_from_bytes};
@@ -425,6 +426,10 @@ pub struct Store {
     pub lease_home: Option<Arc<crate::liveness::LeaseHome>>,
     /// What this process saw of the holds; see [`HoldWatch`].
     pub holds: HoldWatch,
+    /// The zstd contexts of the objects that this store compresses and
+    /// reads. The composition root gives its own; [`Store::new`] makes
+    /// [`Codecs::pooled`] with [`DEFAULT_CODECS`].
+    pub codecs: Arc<Codecs>,
 }
 
 /// Takes a pack and its table.
@@ -446,6 +451,7 @@ impl Store {
             hasher: DEFAULT_HASHER,
             lease_home: None,
             holds: HoldWatch::default(),
+            codecs: Arc::new(Codecs::pooled(DEFAULT_CODECS)),
         }
     }
 

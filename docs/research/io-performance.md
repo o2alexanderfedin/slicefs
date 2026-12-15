@@ -705,3 +705,99 @@ pressure source).
 7. The `MemoryGovernor` with the pressure signals of 9.5 (Linux PSI and
    cgroup events, macOS memory pressure source), before the mmap pool is
    on by default.
+
+### 9.7 A pool layer with DI (dependency injection)
+
+All pools are services of the composition root (`App`, Phase 42.1). No pool
+is a global or a `static`. The `App` builds them from the `Config` and gives
+them to the store factory, so each store, reader and writer uses the pools
+of its `App`. A test, a benchmark or an embedding program can replace any
+pool through `AppBuilder`.
+
+**Layers:**
+
+| Layer | Crate | Content |
+|---|---|---|
+| Abstractions | `pools` (std only) | `Pool<T>`, the `Pooled<T>` guard, `PoolStats`, `Shrink`; later `BufferPool`, `MapPool`, `MemoryGovernor`, `PressureSource` |
+| Generic implementations | `pools` | `BoundedPool<T>` (a cap in items), `NoPool<T>` (no reuse); later a counting decorator and a poison decorator for tests |
+| Domain services | `storage-engine` and others | `Codecs` (zstd contexts); later `Buffers` (request, reply, extent and log buffers by size class), `PackMaps` (mapped sealed packs), `PackFiles` (file handles) |
+| Wiring | `slicefs` (`App`, `AppBuilder`, the store factory) | builds the services from `Config`, gives them to every `Store`, prints their stats at unmount |
+| Policy | `slicefs` | `MemoryGovernor` with the pressure sources of 9.5; it calls `Shrink` on each registered pool |
+
+**Main types (target shape):**
+
+```rust
+pub trait Pool<T: Send>: Send + Sync {
+    fn take(&self) -> Option<T>;
+    fn give(&self, item: T);
+    fn stats(&self) -> PoolStats;
+}
+
+pub trait Shrink: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn shrink_to(&self, keep: usize) -> usize;
+}
+
+// Later slices:
+pub trait BufferPool: Shrink {
+    fn take(&self, min_len: usize) -> PooledBuf<'_>; // len is the bytes written, never more
+}
+pub trait MapPool: Shrink {
+    fn map(&self, file: &FileKey) -> io::Result<Arc<Mapping>>; // read-only, write-once files only
+}
+pub trait PressureSource: Send + Sync {
+    fn next(&self, timeout: Duration) -> Option<Pressure>; // Normal | Warning | Critical
+}
+pub trait MemoryGovernor: Send + Sync {
+    fn register(&self, pool: Arc<dyn Shrink>, low: usize, high: usize);
+    fn level(&self) -> Pressure;
+}
+```
+
+**Implementations for each abstraction:**
+
+| Abstraction | Production | A/B and safe fallback | Tests |
+|---|---|---|---|
+| `Pool<T>` | `BoundedPool` | `NoPool` | counting decorator |
+| `BufferPool` | size classes, per-thread cache then a shared bounded queue | plain allocation | poison decorator: fills a returned buffer with a fixed byte, so a read of stale bytes fails a test |
+| `MapPool` | LRU by mapped bytes | `pread` executor | in-memory files |
+| `PressureSource` | Linux PSI and cgroup events; macOS dispatch source | none (caps only) | a fake source driven by the test, with virtual time |
+| `MemoryGovernor` | budget + levels | caps only | the fake source |
+
+**Rules for the layer:**
+
+1. Dispatch cost: one `dyn` call per take and give is about a few ns; this is
+   small against the work per chunk (µs). A path that runs per byte must not
+   call the pool.
+2. The `Config` has one switch for each pool (`true` or `false`), so each pool
+   can be measured against no pool in the same build.
+3. Every pool reports `PoolStats` in the stats line at unmount.
+4. A new pool lands as a vertical slice: the abstraction, the domain
+   service, the wiring in `App`, the switch, the stats, the tests, and a
+   measured row in the matrix of this page.
+
+**Slices:**
+
+1. `Codecs` (zstd compress and decompress contexts). Built behind DI, with
+   the key `pools` (`true` by default). Measured with the build itself, 3
+   rounds, `pools = true` against `pools = false`, MiB/s (daemon CPU ms/MiB):
+
+   | Corpus | Step | `false` | `true` | Change |
+   |---|---|---|---|---|
+   | random | new 128 KiB | 56 (15.2) | 68 (11.6) | +22% |
+   | random | new 1 MiB | 71 (12.2) | 107 (7.7) | +51% |
+   | random | dup 1 MiB | 177 (4.8) | 172 (5.0) | about 0 |
+   | random | cold read 1 MiB | 318 (4.2) | 316 (4.2) | about 0 |
+   | text | new 128 KiB | 49 (17.7) | 67 (12.5) | +37% |
+   | text | new 1 MiB | 58 (15.3) | 85 (10.5) | +46% |
+   | text | dup 1 MiB | 187 (4.6) | 175 (4.7) | about 0 |
+   | text | cold read 1 MiB | 243 (7.0) | 305 (5.0) | +25% |
+
+   Peak RSS: 82-83 MiB against 83-84 MiB. Pool hits: 49,476 of 49,477
+   takes of compress contexts. Raw rows:
+   `research_notes/SliceFS IO performance/pools-codecs-ab-raw.txt`.
+2. `Buffers` for reply and extent buffers, with the read plan (8.5 step 2).
+3. `Buffers` for request buffers in vendored fuser, and the log record encode.
+4. `PackFiles` without the global mutex.
+5. `PackMaps` (9.4), behind its switch, measured against slice 2.
+6. `MemoryGovernor` and the pressure sources (9.5).

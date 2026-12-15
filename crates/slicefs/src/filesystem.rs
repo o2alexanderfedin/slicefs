@@ -1800,6 +1800,13 @@ impl SliceFsFilesystem {
         format!("steps: save_steps={n} steps_per_s={per_s:.2} freed_per_step={} freed_bytes={freed}", freed.checked_div(n).unwrap_or(0))
     }
 
+    /// The `pools:` line of the unmount: the counters of the zstd context
+    /// pools of the store.
+    pub fn pools_line(&self) -> String {
+        let codecs = self.io.lock().unwrap_or_else(|e| e.into_inner()).store().codecs();
+        format!("pools: {}", codecs.stats())
+    }
+
     /// True if a test hook fails this rebase step (see `test_fail_steps`).
     fn forced_fail(&self) -> bool {
         self.fail_steps.try_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1)).is_ok()
