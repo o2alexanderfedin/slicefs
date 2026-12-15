@@ -151,6 +151,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-assets
+          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
       - name: Completions and man pages
         run: bash scripts/release/assets.sh assets
       - uses: actions/upload-artifact@v4
