@@ -267,7 +267,9 @@ pub fn run_seed_opts(app: &(impl StoreOpener + HostPlaces + Hashers), store_path
         return Err(format!("source {} is not a directory", source_dir.display()).into());
     }
     std::fs::read_dir(source_dir).map_err(|e| format!("source {}: {e}", source_dir.display()))?;
-    let Prepared { has_data, snaps, node_id } = prepare_store(app, store_path, opts)?;
+    let Prepared { has_data, made_store, snaps, node_id } = prepare_store(app, store_path, opts)?;
+    let run = crate::transition::Run { cmd: crate::transition::Cmd::Seed, made_store, has_data, named: opts.name.is_some() };
+    crate::transition::warn(run, store_path, || app.branch());
 
     let seed = Seed { app, store: store_path, source: source_dir, source_meta: &source_meta, node_id, opts };
     let stats = match has_data || opts.name.is_some() {
@@ -280,10 +282,12 @@ pub fn run_seed_opts(app: &(impl StoreOpener + HostPlaces + Hashers), store_path
     Ok(stats)
 }
 
-/// What [`prepare_store`] found: the store has data, the snapshot objects
-/// of `--dedup-from`, and the node ID of the store header.
+/// What [`prepare_store`] found: the store has data, the run made the store
+/// (it had no header), the snapshot objects of `--dedup-from`, and the node
+/// ID of the store header.
 pub(crate) struct Prepared {
     pub(crate) has_data: bool,
+    pub(crate) made_store: bool,
     pub(crate) snaps: Vec<storage::SnapName>,
     pub(crate) node_id: [u8; 16],
 }
@@ -300,7 +304,8 @@ pub(crate) fn prepare_store(app: &(impl StoreOpener + HostPlaces + Hashers), sto
     // M16), then a header that this build may not write (M1, M5, M6w). A
     // store that has the header and no ref is a seed that a crash stopped: it
     // goes on as a new store.
-    let has_data = crate::header::read(app, store_path)?.is_some() && has_refs(app, store_path)?;
+    let had_header = crate::header::read(app, store_path)?.is_some();
+    let has_data = had_header && has_refs(app, store_path)?;
     if has_data {
         content::check_seed_options(app, store_path, opts.profile, opts.salt)?;
         crate::header::check(app, store_path, crate::header::Want::Write)?;
@@ -324,7 +329,7 @@ pub(crate) fn prepare_store(app: &(impl StoreOpener + HostPlaces + Hashers), sto
         .transpose()?
         .and_then(|h| h.node())
         .ok_or("the store header has no node line")?;
-    Ok(Prepared { has_data, snaps, node_id })
+    Ok(Prepared { has_data, made_store: !had_header, snaps, node_id })
 }
 
 /// The note line of the files that a seed skipped (sockets: a socket has

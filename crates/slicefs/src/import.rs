@@ -130,6 +130,8 @@ pub fn run_import(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path,
         ..SeedOptions::default()
     };
     let prepared = crate::seed::prepare_store(app, store, &seed_opts)?;
+    let run = crate::transition::Run { cmd: crate::transition::Cmd::Import, made_store: prepared.made_store, has_data: prepared.has_data, named: opts.name.is_some() };
+    crate::transition::warn(run, store, || app.branch());
     let node_id = prepared.node_id;
     crate::seed::new_root(app, store, &seed_opts, &prepared.snaps, false, |io, cs, note| build_tree(io, cs, note, node_id, input, opts.tar_view))
 }
