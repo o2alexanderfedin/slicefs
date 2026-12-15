@@ -446,6 +446,15 @@ The runner was loaded and the numbers vary a lot. They do not show a gain with 2
 
 The gain is smaller than the Linux bar of 1.5 at 4 workers, but it is the same in all runs, and the peak memory does not grow. 8 workers add 3 % to the write rate at 4. The owner decision (2026-12-15): the macOS default follows the Linux rule, half the CPUs, with a cap of 4 (`DEFAULT_WORKERS_MAX_MACOS`).
 
+**Idle memory by worker count (macOS, same Mac, 2026-12-15).** 2 runs at 1 and 8 workers. RSS (the resident memory of the daemon) just after the mount, and 10 s after a write of 4 files of 256 MiB:
+
+| Workers | Threads | RSS after mount (MiB) | RSS 10 s after the load (MiB) |
+|---|---|---|---|
+| 1 | 9 | 24 | 261, 282 |
+| 8 | 17 | 24 | 309, 310 |
+
+An idle worker costs no memory that is visible before the first load. After a load, each worker keeps about 5 MiB, and all of the mount keeps about 260 MiB more than at the start. A pool that starts and stops threads would get back only the per-worker part. The larger part is memory that the daemon keeps after a load; the idle trim of the pools (`docs/research/io-performance.md`, sections 9.2 and 9.5a) is the place to give it back.
+
 **Rule for a later rise of the default cap of 8.** Raise it only when the median at 16 workers is at least 1.1 times the median at 8 in some phase, and the largest VmHWM at 16 workers is under CAP(16) = 480 MiB. Now the ratios at 16 against 8 are 0.84 to 1.04 in all phases, and VmHWM is 223 MiB. The rule is not met, so the cap stays 8.
 
 Limits:
