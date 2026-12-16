@@ -12,9 +12,16 @@
 //! stream, so no copy of a file is in memory.
 #![cfg(target_os = "macos")]
 
+use std::sync::Arc;
+
 use chunk_store::file::{FileReader, FileWriter};
 use chunk_store::{ChunkProfile, ChunkStore, ObjectId, Options};
 use slicefs::alloc_tune;
+use storage_engine::Buffers;
+
+/// The global allocator of the `slicefs` binary on macOS.
+#[global_allocator]
+static ALLOC: alloc_tune::MapBig = alloc_tune::MapBig;
 
 const MIB: usize = 1 << 20;
 /// The size of each file, in MiB.
@@ -37,10 +44,15 @@ fn mib(b: u64) -> f64 {
     b as f64 / MIB as f64
 }
 
-/// A directory store with 1 / 4 / 16 MiB chunks and the files `seeds`.
-fn store(dir: &std::path::Path, seeds: &[u64]) -> (ChunkStore, Vec<ObjectId>) {
-    let opts = Options { profile: ChunkProfile::new(MIB as u32, 4 * MIB as u32, 16 * MIB as u32).unwrap(), ..Options::default() };
-    let es = chunk_store::engine::dir_store_with(dir, storage::FileSync::Skip).unwrap();
+/// The largest chunk of the profile of the test.
+const MAX_CHUNK: usize = 16 * MIB;
+
+/// A directory store with 1 / 4 / 16 MiB chunks, the read buffers
+/// `buffers` and the files `seeds`.
+fn store(dir: &std::path::Path, seeds: &[u64], buffers: Buffers) -> (ChunkStore, Vec<ObjectId>) {
+    let opts = Options { profile: ChunkProfile::new(MIB as u32, 4 * MIB as u32, MAX_CHUNK as u32).unwrap(), ..Options::default() };
+    let mut es = chunk_store::engine::dir_store_with(dir, storage::FileSync::Skip).unwrap();
+    es.buffers = Arc::new(buffers);
     let s = ChunkStore::new(ChunkStore::prepare(es, &opts).unwrap(), opts).unwrap();
     let keys = seeds
         .iter()
@@ -92,10 +104,64 @@ fn freed_big_blocks_go_back() {
     assert!(gone >= total / 8 * 7, "the freed {:.1} MiB stay in the footprint (only {:.1} MiB went back)", mib(total), mib(gone));
 }
 
+/// The process bound of the big read buffers, with `workers` READs in
+/// flight: the slots hold at most their cap, and each READ in flight holds
+/// at most an extent of the READ, two chunks that it starts and ends in and
+/// the gap of the batch, plus the decode room of those chunks (kind 1;
+/// these are of kind 0, so no decode room is used). It does not grow with
+/// the bytes read: four threads read four files of big chunks at the same
+/// time, twice (512 MiB in all), with pools on and with pools off.
+fn the_big_buffers_stay_under_the_process_bound(buffers: Buffers, what: &str) {
+    const WORKERS: u64 = 4;
+    const READ: u64 = MIB as u64;
+    let dir = tempfile::tempdir().unwrap();
+    let seeds = [11, 12, 13, 14];
+    let (s, keys) = store(dir.path(), &seeds, buffers);
+    let cap = s.buffers().slots().cap_bytes() as u64;
+    let per_read = READ + 2 * MAX_CHUNK as u64 + (64 << 10);
+    let bound = cap + WORKERS * per_read;
+    alloc_tune::map_big::reset_peak();
+    let base = alloc_tune::map_big::stats();
+    let s = &s;
+    let peak_of_pass = |pass: usize| {
+        std::thread::scope(|sc| {
+            for (k, key) in keys.iter().enumerate() {
+                let seed = seeds[k];
+                sc.spawn(move || {
+                    let mut rd = FileReader::open(s, *key).unwrap();
+                    for i in 0..FILE_MIB {
+                        let got = rd.read_into(s, (i * MIB) as u64, MIB).unwrap();
+                        assert!(got.to_vec() == piece(seed, i), "{what}: pass {pass}, file {k}, READ at {i} MiB");
+                    }
+                });
+            }
+        });
+        alloc_tune::map_big::stats()
+    };
+    let first = peak_of_pass(1);
+    let second = peak_of_pass(2);
+    let fetches = s.read_counters().decodes;
+    println!(
+        "MAPPED {what}: before {:.1} MiB; peak after pass 1 {:.1}, after pass 2 {:.1} MiB; live after {:.1} MiB; blocks {}; fetches {fetches}; bound {:.1} MiB",
+        mib(base.live),
+        mib(first.peak),
+        mib(second.peak),
+        mib(second.live),
+        second.maps - base.maps,
+        mib(bound)
+    );
+    assert!(second.maps > base.maps, "{what}: the big buffers are mapped blocks");
+    assert!(second.peak - base.live <= bound, "{what}: {:.1} MiB of big blocks live at the peak, above the bound {:.1} MiB", mib(second.peak - base.live), mib(bound));
+    assert!(second.live <= base.live + cap, "{what}: after the reads only the slots hold big blocks: {:.1} MiB", mib(second.live - base.live));
+}
+
 #[test]
 fn the_memory_of_big_chunks_goes_back_to_the_system() {
     freed_big_blocks_go_back();
     let dir = tempfile::tempdir().unwrap();
-    let (s, keys) = store(dir.path(), &[1]);
+    let (s, keys) = store(dir.path(), &[1], Buffers::pooled());
     freed_slot_memory_goes_back(&s, keys[0], 1);
+    drop(s);
+    the_big_buffers_stay_under_the_process_bound(Buffers::pooled(), "pools on");
+    the_big_buffers_stay_under_the_process_bound(Buffers::none(), "pools off");
 }
