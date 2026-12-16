@@ -17,7 +17,7 @@ provides:
 affects: [53-05 library wrappers and store probe, 53-06 test migration, 53-07 store_header_tests, docs plans]
 
 actuals:
-  tokens: 6600
+  tokens: 6566
   tasks: 3
   commits: 7
 plan_head_before: c193fe5718b2c940bc1a1c067018698362fe49d9
@@ -55,7 +55,8 @@ key-decisions:
   - "store create --format-line: an existing store does not compare the lines (they are a test hook, not a setting)"
   - "header::create_settings stays public (a test calls it); store_create calls create_with"
 
-requirements-completed: [CLI-01, CLI-02, CLI-03, CLI-04]
+requirements-completed: [CLI-01, CLI-02, CLI-04]
+requirements-partial: ["CLI-03 (part: the warnings are removed and the header test hook is on store create; the rest is in later plans)"]
 
 duration: 17min
 completed: 2026-12-15
@@ -107,6 +108,8 @@ The `6ad6de3c` commit deletes two files on purpose (Task 3).
 - `cargo check --workspace --all-targets`: clean, except the old warnings (vendored fuser, `multi_handle_posix.rs`).
 - `cargo clippy -p metadata -p slicefs --all-targets` and `-p slicefs-cli --lib --bins --test seed_repeat_tests --test tar_import_tests --test store_create_tests`, with `-D warnings -D clippy::allow_attributes_without_reason`: clean.
 - `bash scripts/storage-inventory.sh --gate`: exit 0.
+- Regression run after all changes: `cargo test -p slicefs-cli --lib` (76 passed), and `collector_tests` (11), `ctl_spool_tests` (11), `gc_cli_tests` (9), `lease_tests` (17), `pin_expiry_tests` (14), `rehash_tests` (48), `root_commit_tests` (27), `seed_dedup_tests` (1), `seed_parallel_tests` (3), `seed_snapshot_tests` (1), `temp_branch_tests` (17): all passed. This includes `pin_expiry_tests::a_damaged_note_never_stops_the_store`.
+- A grep for `made a new store`, `is deprecated` and `a later release` in `scripts`, `crates/slicefs-cli/tests` and `docs/user` finds two files. One is `seed_existing_tests.rs` (plan 53-06). The other is `docs/user/README.md`: the "Deprecated forms of seed and import" table (lines 118-129) and line 108 (plan 53-11). No script reads the removed lines.
 - The acceptance greps of the plan all give the expected counts. The transition files: 0. `a later release will` in `crates/slicefs/src`: 0.
 - Coverage (floor 95.00) was not measured. The binary tests now cover the `--tar-view` "has another tar view" arm of the hash-only pass, which 53-03 listed as untested.
 
@@ -118,7 +121,7 @@ The `6ad6de3c` commit deletes two files on purpose (Task 3).
 ## Deviations from Plan
 
 1. **[Orchestrator item] A damaged note is an error.** This reverses the 53-03 key decision "a tag whose note does not read stays Taken". The kind-mismatch note ("its note says branch, its name says tag") counts as damage too, because `info()` reports both cases in `damaged`.
-2. **[Rule 1] `header::create_settings` restored.** The Task 2 commit removed it, because it looked unused. `raw_objects_tests.rs:353` calls it, and `cargo check --workspace --all-targets` found this. It is back as a thin wrapper over `create_with` (commit a989c796).
+2. **[Rule 1] `header::create_settings` restored.** The Task 2 commit removed it, because it looked unused. Because of this, `raw_objects_tests` does not build at commits 44055181 and 6ad6de3c. `raw_objects_tests.rs:353` calls it, and `cargo check --workspace --all-targets` found this. It is back as a thin wrapper over `create_with` (commit a989c796).
 3. **[Plan detail] The line class in the repeat test.** The plan's repeat bullet ("a repeat with no `--format-line` prints `exists`") cannot use a `ro_compat` line. `existing()` calls `header::decide(.., Want::Write)`, and that refuses a store with an unknown `ro_compat` flag. The repeat test therefore uses a `compat` line. `existing` is not changed. The test text says why.
 4. **[Process] Branch.** The commits are on `feature/53-seed-tag-only`, as the launch message says. The protected-branch check passed. The agent-branch allow-list of the executor does not match this name (the same as 53-03).
 5. **[Scope note] Comment left for 53-06.** The `texts` helper comment in `seed_existing_tests.rs:197` still names `transition_warning_tests.rs`, and its `warning:` filter is still there. Plan 53-06 owns that file.
