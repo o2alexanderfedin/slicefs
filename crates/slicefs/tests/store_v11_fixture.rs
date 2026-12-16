@@ -24,12 +24,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use fuser::FileType;
 use metadata::names::RefKind;
 use object_core::hash::{ObjectHasher, Sha256};
-use slicefs::filesystem::SliceFsFilesystem;
+use slicefs::filesystem::{ReadBytesHook, SliceFsFilesystem};
 use slicefs::handlers;
 use slicefs::header::{self, Want};
 use slicefs::mount::StartArgs;
@@ -439,13 +440,98 @@ fn sha256sums_match_the_fixture() {
     }
 }
 
+/// [`check_fixture`] on a new temp copy of the fixture, with its local dir
+/// beside the copy.
+fn run_check(manifest: &Manifest, on_start: &dyn Fn(&SliceFsFilesystem)) -> Result<(), String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    copy_store(&store);
+    check_fixture(manifest, &store, &tmp.path().join("local"), on_start)
+}
+
+/// The first ref of MANIFEST, and the index and path of the first regular
+/// file with a size above 0 in its block.
+fn first_file(manifest: &Manifest) -> (String, usize, String) {
+    let name = manifest.refs[0].0.clone();
+    let (i, path) = manifest.blocks[&name]
+        .iter()
+        .enumerate()
+        .find_map(|(i, l)| {
+            let f: Vec<&str> = l.split("  ").collect();
+            (f.len() == 4 && f[3].starts_with("100") && f[2] != "0").then(|| (i, f[0].to_string()))
+        })
+        .expect("the block of the first ref has a regular file with data");
+    (name, i, path)
+}
+
 #[test]
 fn the_fixture_reads_back_on_every_ref() {
     let manifest = Manifest::read().unwrap();
     assert!(manifest.made_by.starts_with("v2.6.0 "), "made-by {}", manifest.made_by);
-    let tmp = tempfile::tempdir().unwrap();
-    let store = tmp.path().join("store");
-    copy_store(&store);
-    let result = check_fixture(&manifest, &store, &tmp.path().join("local"), &|_| {});
+    let result = run_check(&manifest, &|_| {});
     assert!(result.is_ok(), "the fixture check fails: {}", result.unwrap_err());
+}
+
+#[test]
+fn a_broken_read_path_fails_the_check() {
+    let manifest = Manifest::read().unwrap();
+
+    // Control: an identity hook on each mount, which counts its calls.
+    let counters: Arc<Mutex<Vec<Arc<AtomicUsize>>>> = Arc::default();
+    let seen = Arc::clone(&counters);
+    let identity = move |fs: &SliceFsFilesystem| {
+        let n = Arc::new(AtomicUsize::new(0));
+        seen.lock().unwrap().push(Arc::clone(&n));
+        let hook: ReadBytesHook = Arc::new(move |_ino: u64, _bytes: &mut Vec<u8>| {
+            n.fetch_add(1, Ordering::Relaxed);
+        });
+        fs.test_set_read_bytes_hook(Some(hook));
+    };
+    let result = run_check(&manifest, &identity);
+    assert!(result.is_ok(), "the check with an identity hook fails: {}", result.unwrap_err());
+    let counts: Vec<usize> = counters.lock().unwrap().iter().map(|n| n.load(Ordering::Relaxed)).collect();
+    assert_eq!(counts.len(), manifest.refs.len(), "one hook per mount of a ref");
+    assert!(counts.iter().all(|&n| n > 0), "the hook runs on the read path of each mount: {counts:?}");
+
+    // Broken: flip the first byte of each reply that is not empty.
+    let flip = |fs: &SliceFsFilesystem| {
+        let hook: ReadBytesHook = Arc::new(|_ino: u64, bytes: &mut Vec<u8>| {
+            if let Some(b) = bytes.first_mut() {
+                *b ^= 0xFF;
+            }
+        });
+        fs.test_set_read_bytes_hook(Some(hook));
+    };
+    let err = run_check(&manifest, &flip).expect_err("a broken read path fails the check");
+    let (name, _, path) = first_file(&manifest);
+    assert!(err.contains(&format!("ref {name}: {path}: sha256 ")), "the error names the ref, the path and sha256: {err}");
+}
+
+#[test]
+fn a_changed_manifest_fails_the_check() {
+    let (name, i, path) = first_file(&Manifest::read().unwrap());
+
+    // One changed sha256.
+    let mut manifest = Manifest::read().unwrap();
+    let line = &mut manifest.blocks.get_mut(&name).unwrap()[i];
+    let mut fields: Vec<String> = line.split("  ").map(str::to_string).collect();
+    fields[1] = "0".repeat(64);
+    *line = fields.join("  ");
+    let err = run_check(&manifest, &|_| {}).expect_err("a changed sha256 fails the check");
+    assert!(err.contains(&format!("{path}: sha256 ")), "the error names the path and sha256: {err}");
+
+    // One removed entry.
+    let mut manifest = Manifest::read().unwrap();
+    manifest.blocks.get_mut(&name).unwrap().remove(i);
+    let err = run_check(&manifest, &|_| {}).expect_err("a removed entry fails the check");
+    assert!(err.contains(&format!("{path}: in the tree, not in MANIFEST")), "the error names the path: {err}");
+
+    // One changed ref target.
+    let mut manifest = Manifest::read().unwrap();
+    let (changed, _, target) = &mut manifest.refs[1];
+    let last = if target.ends_with('0') { "1" } else { "0" };
+    target.replace_range(target.len() - 1.., last);
+    let changed = changed.clone();
+    let err = run_check(&manifest, &|_| {}).expect_err("a changed ref target fails the check");
+    assert!(err.starts_with(&format!("ref {changed}: ")), "the error names the ref: {err}");
 }
