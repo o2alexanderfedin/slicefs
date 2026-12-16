@@ -389,6 +389,9 @@ pub enum Pause {
     /// A size change of a closed file has claimed the inode: its transient
     /// cell is locked and in the cell map, the stripe is released.
     SizeClaimed,
+    /// A size change found the stripe of its inode held by another request,
+    /// before it waits for that stripe. It holds no lock.
+    SizeStripeWait,
     /// A setattr of other fields (or another `with_inode_locked` call)
     /// holds the stripe and has read the cell map, before it locks a cell.
     FieldsStriped,
@@ -1297,6 +1300,21 @@ pub struct CommitCut<'a> {
     prepared: metadata::store::PreparedCommit<'a>,
 }
 
+/// The state of the request thread of a mount (the `ctl/` server of
+/// `ctl::start_server`), from [`SliceFsFilesystem::ctl_state`]. A later
+/// version can add a state, so a `match` outside this crate needs a `_` arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CtlState {
+    /// The request thread serves `ctl/` requests.
+    Running,
+    /// The stop is set: the thread claims no new request. It can still
+    /// finish the one request in flight.
+    Stopping,
+    /// [`SliceFsFilesystem::stop_ctl`] joined the thread: no request runs.
+    Stopped,
+}
+
 /// FUSE filesystem adapter backed by a [`DictMetadataStore`].
 ///
 /// `meta` provides all inode/directory/manifest metadata.
@@ -1421,6 +1439,11 @@ pub struct SliceFsFilesystem {
     /// The request thread of a mount (`ctl::start_server`) and its stop
     /// signal; `stop_ctl` takes them and joins the thread. `Rank::Short`.
     ctl_thread: sync::Mutex<Option<(std::thread::JoinHandle<()>, Arc<crate::stop::StopSignal>)>>,
+    /// The stop signal of the request thread, kept after `stop_ctl` takes
+    /// the handle, for `ctl_state`. No ranked lock.
+    ctl_signal: std::sync::OnceLock<Arc<crate::stop::StopSignal>>,
+    /// True after `stop_ctl` joined the request thread (`ctl_state`).
+    ctl_joined: AtomicBool,
     /// Test hook (see `test_set_request_hook`). `Rank::Short`.
     request_hook: sync::Mutex<Option<RebaseHook>>,
     /// The head lock (see `hold_head`). `Rank::Head`, before the gate.
@@ -1537,6 +1560,8 @@ impl SliceFsFilesystem {
             gate_xwaiters: raw::atomic::AtomicUsize::new(0),
             flusher_thread: sync::Mutex::new(Rank::Short, None),
             ctl_thread: sync::Mutex::new(Rank::Short, None),
+            ctl_signal: std::sync::OnceLock::new(),
+            ctl_joined: AtomicBool::new(false),
             request_hook: sync::Mutex::new(Rank::Short, None),
             head_lock: sync::Mutex::new(Rank::Head, ()),
             follow: None,
@@ -3997,8 +4022,31 @@ impl SliceFsFilesystem {
     /// Keep the request thread of a mount and its stop signal
     /// (`ctl::start_server`), for [`Self::stop_ctl`].
     pub(crate) fn set_ctl_thread(&self, h: std::thread::JoinHandle<()>, stop: Arc<crate::stop::StopSignal>) {
+        let first = self.ctl_signal.set(Arc::clone(&stop)).is_ok();
         let old = self.ctl_thread.lock().replace((h, stop));
-        debug_assert!(old.is_none(), "one request thread per file system");
+        debug_assert!(first && old.is_none(), "one request thread per file system");
+    }
+
+    /// The state of the request thread of this mount (the `ctl/` server).
+    /// `None` when this file system never started a request thread
+    /// (`ctl::start_server` was not called: a read-only mount, a file
+    /// system of a test or a tool). Else [`CtlState::Running`] until the
+    /// stop of [`Self::stop_ctl`] is set, [`CtlState::Stopping`] from the
+    /// stop until the join has ended, and [`CtlState::Stopped`] after the
+    /// join. When `stop_ctl` runs on the request thread itself it does not
+    /// join, so the state stays `Stopping`. A program that embeds SliceFS
+    /// can read it to see that a request still runs during an unmount. The
+    /// read takes no lock (an atomic flag), so it can be called with any
+    /// lock held, the commit gate too.
+    pub fn ctl_state(&self) -> Option<CtlState> {
+        let signal = self.ctl_signal.get()?;
+        Some(if self.ctl_joined.load(Ordering::SeqCst) {
+            CtlState::Stopped
+        } else if signal.is_stopped() {
+            CtlState::Stopping
+        } else {
+            CtlState::Running
+        })
     }
 
     /// Stop the request thread of `ctl::start_server`, if any, and join it.
@@ -4023,6 +4071,7 @@ impl SliceFsFilesystem {
         if h.join().is_err() {
             eprintln!("[{}][CTL] the request thread ended with a panic", ts());
         }
+        self.ctl_joined.store(true, Ordering::SeqCst);
     }
 
     /// The end of a mount (the FUSE `destroy` callback): stop and join the
@@ -4707,7 +4756,14 @@ impl SliceFsFilesystem {
             // has linked `ino` holds it until its record is appended
             // (`new_entry`): so this change's record comes after it (WR-03,
             // D-08). The caller holds no stripe (stripes rank before cells).
-            let ns = self.ns.lock(&[ino]);
+            // A held stripe is a wait: the pause point shows it to a test.
+            let ns = match self.ns.try_lock(&[ino]) {
+                Some(ns) => ns,
+                None => {
+                    self.pause(Pause::SizeStripeWait);
+                    self.ns.lock(&[ino])
+                }
+            };
             // Case A: the inode has an open write state (also one that its
             // last release is still storing). The stripe is released before
             // the cell lock: the change can wait for steps.
@@ -8046,7 +8102,7 @@ mod tests {
             let (seen, msg, go) = match at {
                 Pause::SizeClaimed => (&s_seen, "s-claimed", &go_s_rx),
                 Pause::FieldsStriped => (&f_seen, "f-armed", &go_f_rx),
-                Pause::CommitGateWait | Pause::CommitGateReleased => return,
+                Pause::SizeStripeWait | Pause::CommitGateWait | Pause::CommitGateReleased => return,
             };
             if !seen.swap(true, Ordering::SeqCst) {
                 hook_tx.lock().unwrap().send(msg).unwrap();

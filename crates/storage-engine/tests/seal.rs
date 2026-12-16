@@ -69,7 +69,7 @@ const LIMIT: Duration = Duration::from_secs(60);
 fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        // real time: fixed wait (watchdog): a hang guard, not a check of how long a call takes
+        // real time: watchdog: a hang guard, not a check of how long a call takes
         if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
             eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
             std::process::abort();
