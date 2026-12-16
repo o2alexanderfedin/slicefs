@@ -81,6 +81,10 @@
 #                    no exit (mark poll-noexit), for example for _ in 0..3 or
 #                    a loop whose only break is unconditional, an unknown tag,
 #                    or the old form "// real time: <reason>"
+# "// real time: watchdog: <reason>" marks the real-time bound of an event
+# wait (a recv_timeout of a hang guard, or the bound of a poll loop). It is
+# not a sleep and the gate does not read it; above a sleep it is no reason,
+# and the sleep is test-unmarked.
 # TEST_EXCEPTIONS (the tags of a fixed wait that need no issue):
 #   other-process  the wait orders the test against a real child process, a
 #                  FUSE mount or a lock of another holder
