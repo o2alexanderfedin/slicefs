@@ -641,8 +641,70 @@ mod tests {
         slow.wait().unwrap();
     }
 
+    /// What `wait_store_free` does through the places of a [`Probe`].
+    #[derive(Debug)]
+    enum Seen {
+        /// A `ctl_dir` call: the start of one poll (`ctl::mount_live`).
+        Poll,
+        /// A `journal_dir` call: the store-lock check of an S3 store
+        /// (`header::lock_file`). A store directory takes its lock on the
+        /// directory itself, so its check makes no such call.
+        StoreCheck,
+        /// The wait returned (sent by the test thread that ran it).
+        Returned(bool),
+    }
+
+    /// The places of an `App` that report each `ctl_dir` and `journal_dir`
+    /// call on a channel. A send error (the test is gone) is ignored.
+    struct Probe<'a> {
+        app: &'a crate::App,
+        seen: std::sync::mpsc::Sender<Seen>,
+    }
+
+    impl HostPlaces for Probe<'_> {
+        fn branch(&self) -> std::io::Result<String> {
+            self.app.branch()
+        }
+        fn journal_dir(&self, at: &crate::Location, local: Option<&Path>) -> std::path::PathBuf {
+            let _ = self.seen.send(Seen::StoreCheck);
+            self.app.journal_dir(at, local)
+        }
+        fn ctl_dir(&self, at: &crate::Location, local: Option<&Path>) -> std::path::PathBuf {
+            let _ = self.seen.send(Seen::Poll);
+            self.app.ctl_dir(at, local)
+        }
+        fn host_ids(&self, at: &crate::Location, local: Option<&Path>) -> std::io::Result<storage_engine::HostIds> {
+            self.app.host_ids(at, local)
+        }
+        fn file_sync(&self) -> storage::FileSync {
+            self.app.file_sync()
+        }
+    }
+
+    /// The next `Seen::Poll` of `seen` (at most 10 s for each message).
+    /// Panics with `what` when the wait returned first.
+    fn next_poll(seen: &std::sync::mpsc::Receiver<Seen>, what: &str) {
+        loop {
+            match seen.recv_timeout(Duration::from_secs(10)) {
+                Ok(Seen::Poll) => return,
+                Ok(Seen::StoreCheck) => {}
+                Ok(Seen::Returned(free)) => panic!("{what}: the wait returned {free} first"),
+                Err(e) => panic!("{what}: {e}"),
+            }
+        }
+    }
+
     /// A read-only mount holds the shared store lock; a writable mount holds
     /// `mounted.lock` to the end of its stop. The wait ends when both are free.
+    ///
+    /// The order of the test comes from the calls of the wait itself, not from
+    /// a time. Each poll of `wait_store_free` starts with one `ctl_dir` call
+    /// (`ctl::mount_live`); when the mount lock is free, the poll then checks
+    /// the store lock (`header::store_lock_held`), which for a store directory
+    /// makes no call of the places. So: the first poll frees the server lock;
+    /// a poll that starts after that sees no mount and checks the store lock,
+    /// which the reader holds; the poll after it shows that the check did not
+    /// end the wait; then the reader lock is freed and the wait returns true.
     #[test]
     fn the_wait_ends_when_the_store_and_server_locks_are_free() {
         let app = crate::App::new(crate::Config::default()).unwrap();
@@ -650,16 +712,31 @@ mod tests {
         let reader = crate::header::lock_read_mount(&app, dir.path()).unwrap();
         let server = crate::ctl::prepare(&app, dir.path()).unwrap();
         assert!(!wait_store_free(&app, dir.path(), Duration::from_millis(300)), "held: not free after the limit");
-        let h = std::thread::spawn(move || {
-            // real time: fixed wait (other-process): frees the lock of another holder after the wait began (flock waits are real time)
-            std::thread::sleep(Duration::from_millis(200));
+        let (tx, seen) = std::sync::mpsc::channel();
+        let probe = Probe { app: &app, seen: tx.clone() };
+        let store = dir.path();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let free = wait_store_free(&probe, store, Duration::from_secs(10));
+                let _ = tx.send(Seen::Returned(free));
+            });
+            next_poll(&seen, "the first poll, with the server lock held");
             drop(server);
-            // real time: fixed wait (other-process): frees the lock of another holder after the wait began (flock waits are real time)
-            std::thread::sleep(Duration::from_millis(200));
+            // Each message sent before the drop is in the channel now.
+            while let Ok(m) = seen.try_recv() {
+                assert!(!matches!(m, Seen::Returned(_)), "the wait returned while the server lock was held: {m:?}");
+            }
+            next_poll(&seen, "a poll that starts after the server lock is free");
+            next_poll(&seen, "the poll after the store-lock check (the reader holds the store lock)");
             drop(reader);
+            loop {
+                match seen.recv_timeout(Duration::from_secs(10)) {
+                    Ok(Seen::Returned(free)) => break assert!(free, "free after both holders end"),
+                    Ok(_) => {}
+                    Err(e) => panic!("the wait did not return after both holders ended: {e}"),
+                }
+            }
         });
-        assert!(wait_store_free(&app, dir.path(), Duration::from_secs(10)), "free after both holders end");
-        h.join().unwrap();
     }
 
     /// A store with no mount is free at once.
