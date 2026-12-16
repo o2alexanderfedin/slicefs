@@ -54,8 +54,9 @@ const LOST: &str = "the lease of the store is lost, so it writes no more; open t
 /// have freed the data of its commit. It is an I/O error, never damaged data.
 const HOLD_LOST: &str = "the hold on this commit is lost, so the collector may have freed its data; open the commit again";
 
-/// The text of a call that needs the writer, on a hash-only front.
+/// The text of a batched read (`read_many_into`) on a hash-only front.
 const HASH_ONLY_BATCH: &str = "a hash-only chunk store has no batched read: it reads one kept object at a time";
+/// The text of a call that needs the writer, on a hash-only front.
 const HASH_ONLY: &str = "a hash-only chunk store has no writer: it does not publish, commit or write to the store";
 
 /// Options of a front.

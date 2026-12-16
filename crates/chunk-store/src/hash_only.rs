@@ -386,6 +386,9 @@ mod tests {
         names_front(h.publish_tag("t", node, K_SFM).unwrap_err());
         names_front(h.publish_snapshot_tag("t", node, K_SFM, b"").unwrap_err());
         names_front(h.commit_plain(node, K_SFM, b"").unwrap_err());
+        // A batched read is refused too: it reads one kept object at a time.
+        let batch = h.read_many_into(&[node], 1 << 20).unwrap_err();
+        assert!(batch.to_string().contains("has no batched read"), "{batch}");
         h.close().unwrap();
         h.close().unwrap();
         assert_eq!(h.read(&chunk).unwrap(), xorshift(3000, 7), "a read after close still works");
