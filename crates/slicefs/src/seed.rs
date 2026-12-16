@@ -539,9 +539,7 @@ pub(crate) fn dedup_bases(app: &(impl StoreOpener + HostPlaces + Hashers), store
     if sels.is_empty() {
         return Ok(Vec::new());
     }
-    if crate::header::read(app, store)?.is_none() {
-        return Err(format!("--dedup-from {}: the store {} has no refs", crate::roots::printable(&sels[0]), store.display()).into());
-    }
+    // `prepare_store` refused a path with no store before this call.
     let refs = crate::open::ref_map(app, store)?;
     let mut out = Vec::with_capacity(sels.len());
     for sel in sels {
