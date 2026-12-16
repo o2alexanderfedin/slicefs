@@ -13,9 +13,11 @@
 //! - a hold under `HOLD_BOUND` (300 ms) at every site.
 //!
 //! The writer thread holds no ranked lock (no shim lock and no commit gate)
-//! while it is parked: the hook reads `rank::held()` at the park. A debug
-//! build checks it; a release build has no rank stack and prints
-//! `rank_check=skipped (release build)`.
+//! while it is parked: the hook reads `rank::held()` at the park. Only a
+//! debug build has the rank stack. The window rows cannot show a lock that
+//! is held across the park (its hold ends after the snapshot), so this is
+//! the one check of it: a release build fails each test, it does not skip
+//! the check. An unranked lock held across the park is not checked.
 //!
 //! Real time: the rows come from the lock-stats recorder of chunk-store,
 //! which reads real time.
@@ -153,15 +155,14 @@ fn assert_window_holds(snap: &[SiteStats]) {
 
 /// The writer thread held no ranked lock at the park (Phase 19 criteria 1
 /// and 2: no shim lock and no commit gate across the parked writer I/O).
-/// Only a debug build has the rank stack.
+/// Only a debug build has the rank stack, so a release build fails here.
 fn assert_no_rank_held(held: &HeldAtPark) {
     let held = held.lock().unwrap().clone().expect("the hook parked the writer");
-    if cfg!(debug_assertions) {
-        println!("rank_held_at_park={held:?}");
-        assert!(held.is_empty(), "the parked writer thread held the ranked locks {held:?}");
-    } else {
-        println!("rank_check=skipped (release build)");
+    if !cfg!(debug_assertions) {
+        panic!("a release build has no rank stack, so it cannot check for a lock held across the park: run this test in a debug build");
     }
+    println!("rank_held_at_park={held:?}");
+    assert!(held.is_empty(), "the parked writer thread held the ranked locks {held:?}");
 }
 
 /// Criterion 1: two readers of F read 50 times each while the writer's
