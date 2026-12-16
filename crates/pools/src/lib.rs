@@ -13,7 +13,19 @@
 //!   [`PooledBuf`] is the guard of a taken buffer, and [`Poison`] is a test
 //!   decorator that fills each returned buffer with a fixed byte.
 //!
+//! - [`WeakCache`]: a cache of immutable objects with a weak index and a
+//!   strong CLOCK tail (spike #685); [`LockWait`] counts lock waits; the
+//!   [`pressure`] port gives memory back on pressure.
+//!
 //! Only the standard library: no new dependency.
+
+pub mod lock_wait;
+pub mod pressure;
+pub mod weak_cache;
+
+pub use lock_wait::{LockWait, LockWaitStats};
+pub use pressure::{ManualPressure, NoPressure, Pressure, PressureSource, Relief, Relieve};
+pub use weak_cache::{Charge, Claim, Handle, LoadError, Loader, WeakCache, WeakCacheStats, Waiter, timed_relieve};
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
