@@ -28,8 +28,11 @@ pub struct HostConfig {
     /// has none.
     pub machine_id_file: Option<PathBuf>,
     /// `pools`: reuse memory between requests: the zstd contexts and the
-    /// read buffers of the stores (`None`: on). Off is for A/B runs: each use
-    /// gets a new context or buffer.
+    /// read buffers of the stores (`None`: on). The pools keep at most 16
+    /// idle zstd contexts of each kind and at most 2 MiB of idle read
+    /// buffers. Off is for A/B runs: each use gets a new context or buffer.
+    /// The stored bytes and the bytes that reads return are the same with
+    /// both values.
     pub pools: Option<bool>,
 }
 

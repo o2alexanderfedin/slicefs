@@ -513,7 +513,8 @@ impl PooledBuf {
 
     /// The `len` writable bytes after the filled bytes. Bytes past the
     /// high-water mark are zeroed once; the bytes of an earlier use are not
-    /// zeroed again. They are not readable until [`PooledBuf::commit`].
+    /// zeroed again, so the area can hold them. Commit only the bytes that
+    /// the caller wrote: [`PooledBuf::commit`] makes them readable.
     pub fn area(&mut self, len: usize) -> &mut [u8] {
         let (start, end) = (self.filled, self.filled + len);
         let buf = self.buf.as_mut().expect("a guard holds its buffer until the drop");
