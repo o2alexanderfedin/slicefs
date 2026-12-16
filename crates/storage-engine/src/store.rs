@@ -219,9 +219,9 @@ pub struct Tuning {
     pub index_cache: usize,
     /// How many requests run at the same time when tables are read.
     pub parallel: usize,
-    /// The most bytes between objects that one batch read reads (and holds)
-    /// in all: a read joins two objects of a pack across a gap only while the
-    /// gaps of the batch stay at most this.
+    /// The most bytes of a gap between two objects of a pack that one read
+    /// joins. For a READ batch (`get_many_into`) it is also the most gap
+    /// bytes of the whole batch; `get_many` tests each gap alone.
     pub read_gap: u64,
     /// The most bytes of one read of many objects.
     pub read_bytes: u64,

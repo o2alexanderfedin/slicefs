@@ -395,7 +395,13 @@ fn the_gaps_of_a_batch_are_at_most_read_gap_in_all() {
         assert_eq!(held, f.extent_bytes() + f.decoded_bytes(), "the buffers hold the reads and the decoded bytes");
         assert!(held <= stored + gap + f.decoded_bytes());
         assert!(reads.len() >= 2, "the gaps split the batch: {reads:?}");
+        // A pooled buffer has the size of its class: the reads share one.
+        assert_eq!(f.bufs().len(), 1, "one extent buffer for all reads");
     }
+    // get_many is not the READ path: it tests each gap alone, as before.
+    c.arm();
+    assert_eq!(r.get_many(&ids(&want)).unwrap(), want.iter().map(|(_, d)| d.clone()).collect::<Vec<_>>());
+    assert_eq!(c.reads().len(), 1, "get_many joins each gap of at most read_gap");
 }
 
 #[test]
@@ -422,8 +428,11 @@ fn a_retry_reads_into_a_new_buffer() {
             assert_eq!(f.preads(), 2);
             assert!(c.flip.lock().unwrap().is_none(), "the bad read happened");
             if bad == 4 {
-                assert_ne!(f.part(bad).0, f.part(0).0, "the object of the second try is in a new buffer");
-                assert_eq!(f.part(2).0, f.part(0).0);
+                // The second try reads after the bytes of the first one.
+                let first = c.reads()[0].2;
+                assert_eq!(f.part(bad).0, f.part(0).0, "one extent buffer");
+                assert!(f.part(bad).1.start >= first, "the object of the second try has new bytes");
+                assert!(f.part(0).1.end <= first, "an object of the first try keeps its bytes");
             }
         }
     }

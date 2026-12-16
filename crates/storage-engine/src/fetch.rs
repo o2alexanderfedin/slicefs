@@ -2,8 +2,8 @@
 //!
 //! A batch read puts the bytes of many objects into few buffers of the
 //! [`crate::Buffers`] of the store: an object as it is (kind 0) stays in the
-//! extent buffer of its pack read, a decompressed object (kind 1) goes into a
-//! decode buffer. Each id of the batch points at its buffer and at the range
+//! extent buffer (the pack reads of a round, one after the other), a
+//! decompressed object (kind 1) goes into a decode buffer. Each id of the batch points at its buffer and at the range
 //! of its checked bytes there. The buffers go back to the pool when the
 //! `Fetched` drops.
 

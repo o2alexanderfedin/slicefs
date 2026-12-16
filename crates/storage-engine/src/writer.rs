@@ -21,7 +21,7 @@ use crate::liveness::{Alive, Verdict, judge};
 use crate::pack::{self, ENTRY, Loc, Origin, TAIL};
 use crate::pack_list::{ListBuilder, Merged, commit_packs, find_in, list_of, changed_vec};
 use crate::fetch::{Fetched, Fetching};
-use crate::reader::{Decode, Places, Reader, read_located_into};
+use crate::reader::{Decode, Gaps, Places, Reader, read_located_into};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::snap_make::{self, Built, GetMany};
 use crate::store::{Refs, SliceScope, Store, Tuning, key_of};
@@ -1117,8 +1117,10 @@ impl Writer {
     /// An object can be in the open pack, in a pack of this writer, or in a
     /// pack that the index knows. An object that no known pack has is Missing.
     /// No lock is held during a read of the backend.
+    /// Near objects of one pack are joined across gaps of at most
+    /// `read_gap` each, as [`Reader::get_many`] does.
     pub fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
-        self.get_many_into(ids, self.store.t.read_bytes).map(Fetched::into_vecs)
+        self.get_many_with(ids, self.store.t.read_bytes, Gaps::Each).map(Fetched::into_vecs)
     }
 
     /// Reads objects into pooled buffers of the store, in the order of the
@@ -1133,6 +1135,10 @@ impl Writer {
     /// bounds the bytes of the batch with `ids`. No lock is held during a
     /// read of the backend.
     pub fn get_many_into(&self, ids: &[ObjectId], limit: u64) -> Result<Fetched> {
+        self.get_many_with(ids, limit, Gaps::Batch)
+    }
+
+    fn get_many_with(&self, ids: &[ObjectId], limit: u64, gaps: Gaps) -> Result<Fetched> {
         let mut out = Fetching::new(ids.len());
         // The open packs first. An object that is not in them is in a pack
         // that waits for its upload, or the index has it.
@@ -1158,7 +1164,7 @@ impl Writer {
         let rest = out.missing();
         if !rest.is_empty() {
             let wanted: Vec<ObjectId> = rest.iter().map(|i| ids[*i]).collect();
-            out.merge(&rest, read_located_into(&self.store, self, &wanted, limit)?);
+            out.merge(&rest, read_located_into(&self.store, self, &wanted, limit, gaps)?);
         }
         Ok(out.done().expect("each id has its bytes"))
     }

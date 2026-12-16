@@ -374,11 +374,13 @@ fn interleaved_files_read_at_most_the_needed_chunks_plus_read_gap() {
     // The precondition: the chunks of the first file have chunks of the
     // other files between them.
     let chunks: HashSet<ObjectId> = entries(&w, keys[0]).iter().map(|e| e.0).collect();
-    let ranges = data_ranges(&mem, &chunks);
-    let mut v: Vec<Range<u64>> = ranges.values().flatten().cloned().collect();
-    v.sort_by_key(|r| r.start);
-    let gaps = v.windows(2).filter(|p| p[1].start > p[0].end).count();
-    assert!(gaps * 2 > v.len(), "{gaps} gaps between {} chunks", v.len());
+    let (mut gaps, mut n) = (0, 0);
+    for mut v in data_ranges(&mem, &chunks).into_values() {
+        v.sort_by_key(|r| r.start);
+        gaps += v.windows(2).filter(|p| p[1].start > p[0].end).count();
+        n += v.len();
+    }
+    assert!(gaps * 2 > n, "{gaps} gaps in a pack between {n} chunks");
 
     let s = ChunkStore::read_only(Store::new(mem.clone(), mem, std::env::temp_dir()), w.hasher(), w.profile()).unwrap();
     let (data, key) = (&datas[0], keys[0]);
