@@ -658,56 +658,6 @@ fn two_reads_that_miss_one_chunk_fetch_it_once() {
     assert_eq!((st.hits, st.misses, st.waits), (1, 1, 1), "{st}");
 }
 
-/// Item 2 of plan 55-07: a read of a file of big chunks takes its big
-/// buffers (above the largest class) from a set that the pool keeps, so the
-/// count of big buffers that it makes does not grow with the bytes read.
-/// Five passes of 1 MiB READs over a 128 MiB file: the first two make the
-/// set, the last three (384 MiB) make no new big buffer. Before, each fetch
-/// of a big chunk made a new buffer and freed it (31 new buffers for the
-/// 33 fetches of each pass), and the macOS allocator kept the freed blocks:
-/// the memory of the daemon grew with the file length.
-#[test]
-fn a_long_read_of_big_chunks_makes_no_new_big_buffer() {
-    let mem = Arc::new(MemShared::new());
-    let w = ChunkStore::on_mem(mem.clone(), big_opts()).unwrap();
-    let data = noise(128 * MIB, 91);
-    let key = write(&w, &data);
-    let r = read_only_with(&mem, &w, Buffers::pooled());
-    let mut rd = FileReader::open(&r, key).unwrap();
-    let pass = |rd: &mut FileReader| {
-        let mut off = 0u64;
-        while off < data.len() as u64 {
-            assert!(rd.read_into(&r, off, MIB).unwrap().to_vec() == want(&data, off, MIB), "READ at {off}");
-            off += MIB as u64;
-        }
-    };
-    pass(&mut rd);
-    pass(&mut rd);
-    let warm = r.buffers().stats();
-    let before = r.read_counters();
-    for _ in 0..3 {
-        pass(&mut rd);
-    }
-    let end = r.buffers().stats();
-    let decodes = delta(before, r.read_counters()).decodes;
-    println!("BIG after 2 passes: {warm}\nBIG after 5 passes: {end}\nBIG decodes of the last 3 passes={decodes}");
-    assert!(decodes > 90, "the last passes fetched the chunks again: {decodes}");
-    let big = end.big;
-    assert_eq!(big.pool.misses, warm.big.pool.misses, "no new big buffer in the last 384 MiB: {end}");
-    assert_eq!(big.pool.dropped_at_cap, 0, "no big buffer was freed: {end}");
-    // All takes: at most one new buffer for each pass (a buffer of the
-    // 1152 KiB class that the 2 MiB idle cap of the classes drops).
-    assert!(end.pool.misses - warm.pool.misses <= 3, "new buffers in the last 3 passes: {warm} -> {end}");
-    assert!(big.pool.misses <= 16, "a few big buffers: {end}");
-    // The bound of the big buffers: those of the slots (at most the slot
-    // cap), the idle set (at most its cap) and those of the READ in flight
-    // (one READ here: an extent of at most two 16 MiB chunks and a gap, in
-    // a buffer of the next power of two).
-    let in_flight = 64 * MIB as u64;
-    assert!(big.held_bytes <= big.cap_bytes, "{big}");
-    assert!(big.live_peak <= storage_engine::DEFAULT_SLOT_BYTES as u64 + in_flight, "the live big buffers: {big}");
-}
-
 /// The decodes of 1 MiB READs of `files` (each 32 MiB) in turn, one reader
 /// (one slot owner) for each file, as one program that reads several big
 /// files at once.

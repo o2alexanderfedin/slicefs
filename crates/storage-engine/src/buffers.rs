@@ -26,8 +26,7 @@ use crate::slots::{Slots, DEFAULT_SLOT_BYTES};
 /// - 1152 KiB: a 1 MiB READ (or a 1 MiB chunk) plus 128 KiB.
 ///
 /// A buffer above the largest class (for example one for a 16 MiB chunk) is
-/// a big buffer: [`Buffers::pooled`] keeps it in a big set of at most
-/// [`DEFAULT_BIG_BUFFER_BYTES`] of idle buffers.
+/// dropped when it comes back.
 pub const BUFFER_CLASSES: [usize; 2] = [192 << 10, 1152 << 10];
 
 /// The most bytes of idle buffers that [`Buffers::pooled`] keeps: 2 MiB.
@@ -38,20 +37,6 @@ pub const BUFFER_CLASSES: [usize; 2] = [192 << 10, 1152 << 10];
 /// not a config key, because the chunk profile of a store is not known when
 /// `App` makes the pool.
 pub const DEFAULT_BUFFER_BYTES: usize = 2 << 20;
-
-/// The most bytes of idle big buffers that [`Buffers::pooled`] keeps (the
-/// buffers above the largest class, for chunks of more than 1 MiB): 64 MiB,
-/// the cap of the slots ([`DEFAULT_SLOT_BYTES`]).
-///
-/// A big buffer comes back when a slot lets its chunk go, or at the end of
-/// a READ whose chunk did not go into a slot. The slots hold at most
-/// [`DEFAULT_SLOT_BYTES`], so a set of that size takes back every buffer
-/// that they let go, and the next fetch reuses one of them: a long read
-/// makes a few big buffers, not one for each chunk (plan 55-07; on macOS
-/// the allocator kept the freed blocks, so the memory grew with the count
-/// of chunks read). The big buffers of the daemon are then at most the
-/// slots, this set and the buffers of the READs in flight.
-pub const DEFAULT_BIG_BUFFER_BYTES: usize = DEFAULT_SLOT_BYTES;
 
 /// The read buffers of a store, and the decoded-chunk slots of its readers.
 pub struct Buffers {
@@ -90,10 +75,10 @@ impl Buffers {
     }
 
     /// Buffers in the classes [`BUFFER_CLASSES`] that keep at most
-    /// [`DEFAULT_BUFFER_BYTES`] of idle buffers and a big set of at most
-    /// [`DEFAULT_BIG_BUFFER_BYTES`], with slots of [`DEFAULT_SLOT_BYTES`].
+    /// [`DEFAULT_BUFFER_BYTES`] of idle buffers, with slots of
+    /// [`DEFAULT_SLOT_BYTES`].
     pub fn pooled() -> Self {
-        Buffers::new(Arc::new(ByteClasses::new("read buffers", &BUFFER_CLASSES, DEFAULT_BUFFER_BYTES).with_big(DEFAULT_BIG_BUFFER_BYTES)))
+        Buffers::new(Arc::new(ByteClasses::new("read buffers", &BUFFER_CLASSES, DEFAULT_BUFFER_BYTES)))
     }
 
     /// Buffers that keep no idle buffer: each take makes a new buffer. The
@@ -130,8 +115,7 @@ mod tests {
     fn pooled_buffers_start_empty_with_a_cap_of_2_mib() {
         let b = Buffers::default();
         let s = b.stats();
-        let big = pools::BigStats { cap_bytes: 64 << 20, ..pools::BigStats::default() };
-        assert_eq!(s, BufferStats { cap_bytes: 2 << 20, big, ..BufferStats::default() });
+        assert_eq!(s, BufferStats { cap_bytes: 2 << 20, ..BufferStats::default() });
         let slots = b.slots().stats();
         assert_eq!(format!("{b:?}"), format!("Buffers {{ stats: {s:?}, slots: {slots:?} }}"));
     }
@@ -203,19 +187,12 @@ mod tests {
         assert_eq!((s.pool.hits, s.pool.misses), (3, 2), "{s}");
     }
 
-    /// A buffer for a 16 MiB chunk goes back to the big set, and the next
-    /// take of a big buffer reuses it.
     #[test]
-    fn a_buffer_for_a_16_mib_chunk_is_kept_in_the_big_set() {
+    fn a_buffer_for_a_16_mib_chunk_is_not_kept() {
         let b = Buffers::pooled();
-        drop(b.take(16 << 20));
-        drop(b.take(3 << 20));
+        drop(b.take((16 << 20) + 1));
         let s = b.stats();
-        assert_eq!((s.pool.misses, s.pool.hits, s.pool.dropped_at_cap, s.pool.held, s.held_bytes), (1, 1, 0, 0, 0), "{s}");
-        assert_eq!((s.big.pool.held, s.big.held_bytes, s.big.live_bytes), (1, 16 << 20, 0), "{s}");
-        let none = Buffers::none();
-        drop(none.take(16 << 20));
-        assert_eq!(none.stats().pool.dropped_at_cap, 1, "pools off: no big set");
+        assert_eq!((s.pool.misses, s.pool.dropped_at_cap, s.pool.held, s.held_bytes), (1, 1, 0, 0), "{s}");
     }
 
     #[test]
