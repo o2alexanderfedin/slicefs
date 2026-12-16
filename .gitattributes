@@ -1,0 +1,5 @@
+# The format-11 fixture store is binary data made once by v2.6.0: no EOL or diff change.
+crates/slicefs/tests/fixtures/store-v11/** -text binary
+crates/slicefs/tests/fixtures/store-v11/*.md -text diff
+crates/slicefs/tests/fixtures/store-v11/MANIFEST -text diff
+crates/slicefs/tests/fixtures/store-v11/SHA256SUMS -text diff
