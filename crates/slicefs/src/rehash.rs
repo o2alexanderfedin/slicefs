@@ -185,8 +185,8 @@ impl<'a> RehashArgs<'a> {
     }
 }
 
-/// The refusal for a source that a mount writes, or that has changes that no
-/// root holds (`why` says which).
+/// The refusal for a source whose shared store lock cannot be taken (`why`
+/// says why).
 pub fn msg_src_busy(src: &Path, why: &str) -> String {
     format!("{} has changes that are not committed or a mount writes it: commit and unmount first ({why}).", src.display())
 }

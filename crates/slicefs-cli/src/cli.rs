@@ -473,13 +473,16 @@ pub enum Cmd {
     /// Write a copy of a store with another hash or another chunk profile.
     ///
     /// Every live object of SRC (the head and every ref) is written into the
-    /// new store DST under the new hash, cut with the new chunk profile. SRC
-    /// is not changed. A store has one hash and one profile, so a store is
-    /// never converted in place. DST is a new path, or the unfinished copy of
-    /// this SRC; until the copy is done no command opens DST, and the same
-    /// command run again finishes it. --to and --chunk-profile default to the
-    /// values of SRC, and at least one of them must differ. SRC must not be
-    /// mounted to write.
+    /// new store DST under the new hash, cut with the new chunk profile.
+    /// Before the copy, the recovery of SRC that is not done yet is completed:
+    /// a write log with writes that no commit has is replayed and committed,
+    /// as a mount start does. SRC is not changed in other ways. A store has
+    /// one hash and one profile, so a store is never converted in place. DST
+    /// is a new path, or the unfinished copy of this SRC; until the copy is
+    /// done no command opens DST, and the same command run again finishes it.
+    /// --to and --chunk-profile default to the values of SRC, and at least one
+    /// of them must differ. A branch of SRC that a live mount holds is in use,
+    /// and the command is refused.
     Rehash {
         /// The target hash, for example sha256 or blake3-256 (default: the
         /// hash of SRC).
