@@ -69,3 +69,24 @@ pub fn stats() -> Option<AllocStats> {
         None
     }
 }
+
+/// The physical footprint of this process in bytes, now and its peak so
+/// far (macOS: the memory that the system charges to the process; the peak
+/// is "peak memory footprint" of `/usr/bin/time -l`). It counts the freed
+/// blocks that the allocator keeps dirty. `None` on other systems.
+pub fn footprint() -> Option<(u64, u64)> {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `rusage_info_v4` is a plain C struct; all zero bytes is a
+        // valid value.
+        let mut ri: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        // SAFETY: the pid of this process and a valid out pointer of the
+        // flavor RUSAGE_INFO_V4.
+        let rc = unsafe { libc::proc_pid_rusage(std::process::id() as libc::c_int, libc::RUSAGE_INFO_V4, (&mut ri as *mut libc::rusage_info_v4).cast()) };
+        (rc == 0).then_some((ri.ri_phys_footprint, ri.ri_lifetime_max_phys_footprint))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
