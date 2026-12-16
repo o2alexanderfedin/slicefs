@@ -87,6 +87,7 @@ slicefs mount --store ./store --root main ./mnt
 | There is no tag `NAME` | `ID NAME` of the new tag | nothing, or `note: the tree is the same as tag OTHER` | 0 | a new tag `NAME` |
 | The tag `NAME` has the same tree | `ID NAME` of that tag | `note: tag NAME exists with the same tree; nothing was made` | 0 | nothing |
 | The tag `NAME` has another tree | nothing | `slicefs seed error: tag NAME is taken by another tree` | 1 | nothing |
+| The tag `NAME` is deleted while the seed runs | nothing | `slicefs seed error: the tag NAME was deleted while this command ran; nothing was made` | 1 | nothing |
 | There is no store at `STORE` | nothing | `slicefs seed error: no store at STORE; run slicefs store create STORE` | 1 | nothing: no directory and no header |
 
 - The note `note: the tree is the same as tag OTHER` names one tag: the oldest tag of the same tree. Only tags count. The seed stores the data of the new tag again, unless `--dedup-from` gives a ref that has the data.

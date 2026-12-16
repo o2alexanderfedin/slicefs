@@ -272,7 +272,8 @@ fn finish<T>(cs: &Content, renew: Option<RenewThread>, target: &str, made: SeedR
 /// `RefMap::look_tag`), so each refusal below comes before any write:
 /// - a live tag of the name: `build` runs on hash-only fronts (see
 ///   [`repeat`]). The same tree is a success that makes nothing (the note of
-///   [`same_tree_note`]); another tree is the error of [`taken_text`];
+///   [`same_tree_note`]); another tree is the error of [`taken_text`]; a tag
+///   that was deleted during the pass is the error of [`deleted_text`];
 /// - any other holder of the name (a deleted tag in its grace time, a pin)
 ///   is `NameTaken`; a tag whose note or commit object does not read is an
 ///   error that names the tag;
@@ -302,7 +303,7 @@ pub(crate) fn new_root<T>(
     // the name gets a hash-only build, which writes nothing.
     match refs.look_tag(&engine_name)? {
         TagLook::Free => {}
-        TagLook::Tag(info, theirs) => return repeat(app, store, opts, &engine_name, &info, &theirs, &note, build),
+        TagLook::Tag(..) => return repeat(app, store, opts, &engine_name, &note, build),
         TagLook::Taken => return Err(RefError::NameTaken(engine_name).into()),
     }
     let io = Arc::new(Mutex::new(crate::open::store_io_lean(app, store, snaps)?));
@@ -353,20 +354,18 @@ enum Outcome {
     New(Option<metadata::names::RefInfo>),
 }
 
-/// A seed or an import with the name of the live tag `info` (commit
-/// `theirs`), #623: `build` runs on the hash-only fronts of the store
-/// ([`crate::open::hash_only_fronts`]): no writer, no lease, no write to the
-/// store. The same tree prints the note of [`same_tree_note`] and the line of
-/// the tag, and nothing is made; another tree is the error of
-/// [`taken_text`].
-#[allow(clippy::too_many_arguments, reason = "the parts of new_root that a repeat needs")]
+/// A seed or an import with the name of a live tag, #623: `build` runs on
+/// the hash-only fronts of the store ([`crate::open::hash_only_fronts`]): no
+/// writer, no lease, no write to the store. The pass takes no hold on the
+/// tag, so the name is read again after it: the tag of the name now decides.
+/// The same tree prints the note of [`same_tree_note`] and the line of that
+/// tag, and nothing is made; another tree is the error of [`taken_text`]; a
+/// tag that was deleted during the pass is the error of [`deleted_text`].
 fn repeat<T>(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store: &Path,
     opts: &SeedOptions,
     engine_name: &str,
-    info: &metadata::names::RefInfo,
-    theirs: &metadata::commit::Commit,
     note: &[u8],
     build: impl FnOnce(&Arc<Mutex<metadata::store_io::StoreIo>>, &Content, &[u8]) -> SeedResult<(ObjectKey, T)>,
 ) -> SeedResult<T> {
@@ -383,6 +382,12 @@ fn repeat<T>(
     let (commit, out) = build(&io, &files, note)?;
     // The commit object is in the node front, which keeps every object.
     let made = metadata::commit::Commit::decode(&nodes.read(&ObjectId(commit.0))?)?;
+    // The pass can take hours: exit 0 must mean that the tag of the name is
+    // there now with this tree, so the name is read again here.
+    let (info, theirs) = match crate::open::ref_map(app, store)?.look_tag(engine_name)? {
+        TagLook::Tag(info, theirs) => (info, theirs),
+        TagLook::Free | TagLook::Taken => return Err(deleted_text(engine_name).into()),
+    };
     if made.tree != theirs.tree {
         return Err(taken_text(engine_name).into());
     }
@@ -390,6 +395,12 @@ fn repeat<T>(
     eprintln!("{}", same_tree_note(engine_name));
     println!("{}", tag_line(&info.id, info.props.name.as_deref()));
     Ok(out)
+}
+
+/// The error of a repeat whose tag was deleted while the repeat computed
+/// its tree (see [`repeat`]).
+fn deleted_text(engine_name: &str) -> String {
+    format!("the tag {} was deleted while this command ran; nothing was made", crate::roots::printable(engine_name))
 }
 
 /// The note of a seed or an import whose name is a tag of the same tree:

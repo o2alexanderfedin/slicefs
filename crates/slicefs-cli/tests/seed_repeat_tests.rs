@@ -168,6 +168,37 @@ fn id_of(line: &str) -> &str {
     line.split_whitespace().next().unwrap()
 }
 
+/// WR-01 of the Phase 53 review: a repeat takes no hold on its tag, so it
+/// reads the name again after its pass. A tag that was deleted during the
+/// pass is an error that says so, not "nothing was made" with exit 0.
+#[test]
+fn a_tag_deleted_during_a_repeat_is_an_error() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let _dog = common::watchdog("a_tag_deleted_during_a_repeat_is_an_error", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let src = small_source(dir.path(), "src", 1);
+    create(&store, &[]);
+    seed_ok(&store, &src, "rel", &[]);
+    let app = Arc::new(common::app(None));
+    let deleted = Arc::new(AtomicBool::new(false));
+    let hook = {
+        let (app, store, deleted) = (Arc::clone(&app), store.clone(), Arc::clone(&deleted));
+        move || {
+            if !deleted.swap(true, Ordering::SeqCst) {
+                slicefs_cli::roots::delete(&*app, &store, "rel", false, false).unwrap();
+            }
+        }
+    };
+    let hooks = slicefs_cli::seed::SeedHooks { after_file: Some(Arc::new(hook)), ..slicefs_cli::seed::SeedHooks::default() };
+    let opts = slicefs_cli::seed::SeedOptions { name: "rel".to_owned(), hooks, ..slicefs_cli::seed::SeedOptions::default() };
+    let e = slicefs_cli::seed::run_seed_opts(&*app, &store, &src, &opts).unwrap_err().to_string();
+    assert!(deleted.load(Ordering::SeqCst), "the hook deleted the tag during the pass");
+    assert!(e.contains("the tag rel was deleted while this command ran; nothing was made"), "{e}");
+    assert!(!refs(&store).iter().any(|(_, name)| name == "rel"), "no tag rel: {:?}", refs(&store));
+}
+
 /// #623: the same name with another tree is refused before any write.
 #[test]
 fn same_name_other_tree_is_refused_and_writes_nothing() {

@@ -199,10 +199,11 @@ A name that a commit gets is a named tag (`decision names = tags`). This needs n
 |---|---|---|
 | is a tag of the same tree | nothing is written; stdout `ID N`; stderr `note: tag N exists with the same tree; nothing was made` | 0 |
 | is a tag of another tree | nothing is written; the error `tag N is taken by another tree` | 1 |
+| is a tag that is deleted while the hash-only pass runs | nothing is written; the error `the tag N was deleted while this command ran; nothing was made` | 1 |
 | is free, and an older tag `OTHER` has the same tree | a new tag `N`; stdout `ID N`; stderr `note: the tree is the same as tag OTHER` | 0 |
 | is free, and no tag has the same tree | a new tag `N`; stdout `ID N` | 0 |
 
-- `seed` and `import` read the name with `RefMap::look_tag` before any writer opens. When the tag is there, a hash-only pass computes the tree of the source on hash-only fronts (`ChunkStore::hash_only`: no writer, no lease, no write to the store; see [chunk-store.md](chunk-store.md)). Then the pass compares its tree with the tree of the tag. Thus a repeat and a refusal write nothing.
+- `seed` and `import` read the name with `RefMap::look_tag` before any writer opens. When the tag is there, a hash-only pass computes the tree of the source on hash-only fronts (`ChunkStore::hash_only`: no writer, no lease, no write to the store; see [chunk-store.md](chunk-store.md)). Then the pass compares its tree with the tree of the tag. Thus a repeat and a refusal write nothing. The pass does not hold the tag. Thus, after the pass, the command reads the name again. The result comes from the tag that has the name at that time.
 - The note of a new tag names the oldest live tag of the same tree (`RefMap::oldest_tag_of_tree`). Only tags count.
 - A live tag whose note or commit does not read is an error that names the tag, for example `the tag N: its note does not read: CAUSE`. It is not a taken name.
 - A seed or an import with `--tar-view` also needs a view on the tag. A tag with no view is refused. An import also compares the view root, and refuses a tag with another view. A seed does not compare the view root (see [tar-view.md](tar-view.md#the-stored-view)).
