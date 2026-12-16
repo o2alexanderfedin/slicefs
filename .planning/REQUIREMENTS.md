@@ -14,10 +14,10 @@
 
 ### Seed CLI (#623, #622)
 
-- [ ] **CLI-01**: `seed` always makes a tag, and `--name` is required. Without `--name`, `seed` fails with a clear message. Only `root create` makes a branch.
-- [ ] **CLI-02**: A repeated `seed` follows the table of #623: same name and same tree gives exit 0 and makes nothing; same name and another tree gives exit 1; another name and the same tree makes a new tag and prints a note on stderr.
-- [ ] **CLI-03**: `seed` into a path with no store fails with `no store; run slicefs store create`. The transition warnings of `v2.6.1` are removed. The docs and the operator guide show the new commands.
-- [ ] **CLI-04**: Idempotent seed. After `seed STORE SRC --name N` made tag N, each repeat of the same command changes nothing in the store (no new objects, refs or packs), exits 0, and prints the same text (no timestamps, run ids or timings in stdout or stderr). A test runs the command 3 times and compares runs 2 and 3 byte for byte, with the store file list.
+- [x] **CLI-01**: `seed` always makes a tag, and `--name` is required. Without `--name`, `seed` fails with a clear message. Only `root create` makes a branch.
+- [x] **CLI-02**: A repeated `seed` follows the table of #623: same name and same tree gives exit 0 and makes nothing; same name and another tree gives exit 1; another name and the same tree makes a new tag and prints a note on stderr.
+- [x] **CLI-03**: `seed` into a path with no store fails with `no store; run slicefs store create`. The transition warnings of `v2.6.1` are removed. The docs and the operator guide show the new commands.
+- [x] **CLI-04**: Idempotent seed. After `seed STORE SRC --name N` made tag N, each repeat of the same command changes nothing in the store (no new objects, refs or packs), exits 0, and prints the same text (no timestamps, run ids or timings in stdout or stderr). A test runs the command 3 times and compares runs 2 and 3 byte for byte, with the store file list.
 
 ### Read performance (#648)
 
@@ -55,10 +55,10 @@
 | FMT-01 | Phase 52 | Pending |
 | FMT-02 | Phase 52 | Pending |
 | FMT-03 | Phase 52 | Pending |
-| CLI-01 | Phase 53 | Pending |
-| CLI-02 | Phase 53 | Pending |
-| CLI-03 | Phase 53 | Pending |
-| CLI-04 | Phase 53 | Pending |
+| CLI-01 | Phase 53 | Complete |
+| CLI-02 | Phase 53 | Complete |
+| CLI-03 | Phase 53 | Complete |
+| CLI-04 | Phase 53 | Complete |
 | READ-01 | Phase 54 | Pending |
 | READ-02 | Phase 54 | Pending |
 | READ-03 | Phase 54 | Pending |

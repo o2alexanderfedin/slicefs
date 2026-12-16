@@ -290,22 +290,22 @@ Releases `v2.6.0` (run 49427295233) and `v2.6.1` (run 49493598917), both 2026-12
   3. After `seed STORE SRC --name N` made tag N, the same command run 3 times changes nothing in the store (no new objects, refs or packs), exits 0 and prints the same text. A test compares runs 2 and 3 byte for byte, with the store file list.
   4. `seed` into a path with no store fails with `no store; run slicefs store create`. The transition warnings of `v2.6.1` are gone.
   5. The docs and the operator guide show the new commands.
-**Plans:** 13 plans
+**Plans:** 13/13 plans executed
 
 Plans:
-- [ ] 53-01-PLAN.md — (wave 1) hash-only chunk-store front and `RefMap::look_tag`, each with its own tests
-- [ ] 53-02-PLAN.md — (wave 1) `run.sh cli-test <file>`: one slicefs-cli test file in the Linux FUSE container
-- [ ] 53-03-PLAN.md — (wave 2) tracer: hash-only pre-pass; a repeat of `seed --name N` writes nothing; the #623 table for seed; `--name` required
-- [ ] 53-04-PLAN.md — (wave 3) `import` gets the same rules; hidden `store create --format-line`; the v2.6.1 warnings removed
-- [ ] 53-05-PLAN.md — (wave 4) no store is refused; no branch path; required library name; public wrappers replaced by test-only `test_flow::create_seed_clone*` (feature `test-support`)
-- [ ] 53-06-PLAN.md — (wave 5) tests A: seed semantics, tar view, CLI errors, layout (15 files)
-- [ ] 53-07-PLAN.md — (wave 5) tests B: store settings, gc, collector, S3 (15 files)
-- [ ] 53-08-PLAN.md — (wave 5) tests C: mounts, root commands, crash hosts (13 files)
-- [ ] 53-09-PLAN.md — (wave 5) Docker scripts and the `seed-flow.sh` helper; run.sh smoke, verify, pjdfstest
-- [ ] 53-10-PLAN.md — (wave 6) bench, macOS, power-loss, release image and measuring scripts (sources `seed-flow.sh`)
-- [ ] 53-11-PLAN.md — (wave 5) docs and operator guide through af:plain and docs-check
-- [ ] 53-12-PLAN.md — (wave 5) slicefs crate unit tests and the `embed` example on the new API
-- [ ] 53-13-PLAN.md — (wave 7) phase gate: workspace build, clippy, inventories, full tests, coverage
+- [x] 53-01-PLAN.md — (wave 1) hash-only chunk-store front and `RefMap::look_tag`, each with its own tests
+- [x] 53-02-PLAN.md — (wave 1) `run.sh cli-test <file>`: one slicefs-cli test file in the Linux FUSE container
+- [x] 53-03-PLAN.md — (wave 2) tracer: hash-only pre-pass; a repeat of `seed --name N` writes nothing; the #623 table for seed; `--name` required
+- [x] 53-04-PLAN.md — (wave 3) `import` gets the same rules; hidden `store create --format-line`; the v2.6.1 warnings removed
+- [x] 53-05-PLAN.md — (wave 4) no store is refused; no branch path; required library name; public wrappers replaced by test-only `test_flow::create_seed_clone*` (feature `test-support`)
+- [x] 53-06-PLAN.md — (wave 5) tests A: seed semantics, tar view, CLI errors, layout (15 files)
+- [x] 53-07-PLAN.md — (wave 5) tests B: store settings, gc, collector, S3 (15 files)
+- [x] 53-08-PLAN.md — (wave 5) tests C: mounts, root commands, crash hosts (13 files)
+- [x] 53-09-PLAN.md — (wave 5) Docker scripts and the `seed-flow.sh` helper; run.sh smoke, verify, pjdfstest
+- [x] 53-10-PLAN.md — (wave 6) bench, macOS, power-loss, release image and measuring scripts (sources `seed-flow.sh`)
+- [x] 53-11-PLAN.md — (wave 5) docs and operator guide through af:plain and docs-check
+- [x] 53-12-PLAN.md — (wave 5) slicefs crate unit tests and the `embed` example on the new API
+- [x] 53-13-PLAN.md — (wave 7) phase gate: workspace build, clippy, inventories, full tests, coverage
 
 ### Phase 54: Read plan and pooled buffers
 **Goal**: Each FUSE READ is served from one batched plan, with pooled buffers, an in-place hash check and an iovec reply. The bytes and the hash check stay the same.
@@ -357,7 +357,7 @@ Plans:
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 52. Format-11 fixture and stability promise | 0/0 | Not started | - |
-| 53. Seed CLI: tag only, required name, idempotent | 0/0 | Not started | - |
+| 53. Seed CLI: tag only, required name, idempotent | 13/13 | In Progress | - |
 | 54. Read plan and pooled buffers | 0/0 | Not started | - |
 | 55. Decoded-chunk slot and cold-read measurement | 0/0 | Not started | - |
 | 56. Virtual time leftovers | 0/0 | Not started | - |
