@@ -121,6 +121,16 @@ After this plan (OP_TIME = 4 ms), the whole binary takes 21.06 s, 21.14 s, 21.25
 
 No pure clock sleep (rows 5, 6, 7, 10a) is reachable. The only tracked loop of a manual run is the commit thread. The `sleepers() == 0` assert in `keep_going` never fired in the runs above. The virtual time peaked at 2400 ms, below `slot_wait` (10 s).
 
+## Cost: no new op during a queued commit (code review IN-04)
+
+On the manual clock, each worker calls `manual.advance(OP_TIME)` in `keep_going` before each op. An advance that reaches a `COMMIT_EVERY` deadline holds the `driver` mutex of the clock (`manual_clock.rs` `advance` holds it through `settle`) until the tracked commit loop ends its whole pass: the wait for the exclusive gate, the commit and the release. While it waits, the `keep_going` of each other worker blocks on `driver`. So only the ops that are already in flight (at most `threads - 1`) overlap the wait of the commit for the gate. Before this plan, the workers sent new shared requests while the commit was queued for the exclusive gate.
+
+- This is the cost of the choice of the plan (advance in `keep_going`, so that virtual time is ops x `OP_TIME` and the commit count is exact; no pump).
+- The per-PR stress tests (`serialize_off_target`, `crash_replay_matches_apply`) no longer cover new requests that arrive at random while a commit is queued.
+- What still covers it: fixed tests that queue a commit behind a held shared gate (`flusher_tests.rs` around lines 710-731 and 770-795, `commit_timer.rs:222`), and `long_run` on real time in the release safety gate (`scripts/safety/deadlock.sh`).
+- Each op also goes through `driver`, so all admissions are serialized. This can be a part of the open slowdown of the binary (`deferred-items.md` item 2). That is not shown.
+- To get the overlap back in the per-PR suite: one ticker thread moves the clock by `OP_TIME` for each counted op, so that the workers do not wait for the commit. Then the commit count assert must allow a range (the ops in flight), and the exact count is lost. Owner call.
+
 ## Deviations from Plan
 
 ### Auto-fixed / adjusted
