@@ -14,14 +14,14 @@
 //! The caller calls [`Writer::renew`] each [`crate::Tuning::renew`], also while
 //! other calls run. No thread is made here.
 
-use crate::codecs::Codecs;
 use crate::dedup::{BaseLookup, DedupMap};
 use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
 use crate::liveness::{Alive, Verdict, judge};
 use crate::pack::{self, ENTRY, Loc, Origin, TAIL};
 use crate::pack_list::{ListBuilder, Merged, commit_packs, find_in, list_of, changed_vec};
-use crate::reader::{Places, Reader, read_located};
+use crate::fetch::{Fetched, Fetching};
+use crate::reader::{Decode, Places, Reader, read_located_into};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::snap_make::{self, Built, GetMany};
 use crate::store::{Refs, SliceScope, Store, Tuning, key_of};
@@ -1116,18 +1116,30 @@ impl Writer {
     /// pack that the index knows. An object that no known pack has is Missing.
     /// No lock is held during a read of the backend.
     pub fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
-        let mut out: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
+        self.get_many_into(ids, self.store.t.read_bytes).map(Fetched::into_vecs)
+    }
+
+    /// Reads objects into pooled buffers of the store, in the order of the
+    /// ids. An object of a pack in RAM (open, or sealed and in its upload) is
+    /// checked there and copied once into a pooled buffer, because that pack
+    /// changes or goes after the lock. The rest is read as
+    /// [`Reader::get_many_into`] reads: near objects of one pack are one read
+    /// of at most `limit` stored bytes. The caller bounds the bytes of the
+    /// batch with `ids` and `limit`. No lock is held during a read of the
+    /// backend.
+    pub fn get_many_into(&self, ids: &[ObjectId], limit: u64) -> Result<Fetched> {
+        let mut out = Fetching::new(ids.len());
         // The open pack first, and under its lock only. An object that is not
         // in it is in a pack that waits for its upload, or the index has it.
         {
             let opens = lock(&self.open);
             for open in [&opens.small, &opens.ordinary] {
-                from_buffer(&self.store.codecs, self.store.hasher, &open.data, &open.entries, &open.at, ids, &mut out)?;
+                from_buffer_into(&self.store, &open.data, &open.entries, &open.at, ids, &mut out)?;
             }
         }
         // The sealed packs: the object is in one of them or in the index,
         // because an upload adds to the index before it leaves the list.
-        if out.iter().any(Option::is_none) {
+        if !out.missing().is_empty() {
             let sealed: Vec<_> = {
                 let fl = lock(&self.flight);
                 fl.packs
@@ -1136,24 +1148,15 @@ impl Writer {
                     .collect()
             };
             for (data, entries, at) in sealed {
-                from_buffer(&self.store.codecs, self.store.hasher, &data, &entries, &at, ids, &mut out)?;
+                from_buffer_into(&self.store, &data, &entries, &at, ids, &mut out)?;
             }
         }
-        let rest: Vec<usize> = (0..ids.len()).filter(|i| out[*i].is_none()).collect();
+        let rest = out.missing();
         if !rest.is_empty() {
             let wanted: Vec<ObjectId> = rest.iter().map(|i| ids[*i]).collect();
-            let got = read_located(&self.store, self, &wanted)?;
-            for (i, data) in rest.into_iter().zip(got) {
-                out[i] = Some(data);
-            }
+            out.merge(&rest, read_located_into(&self.store, self, &wanted, limit)?);
         }
-        Ok(out.into_iter().flatten().collect())
-    }
-
-    /// Reads objects into pooled buffers (not built yet).
-    pub fn get_many_into(&self, ids: &[ObjectId], limit: u64) -> Result<crate::Fetched> {
-        let _ = (ids, limit);
-        Ok(crate::fetch::Fetching::new(0).done().expect("no id"))
+        Ok(out.done().expect("each id has its bytes"))
     }
 
     /// The object is in the open pack or in a pack of the index. No read of
@@ -2385,32 +2388,34 @@ fn new_index(store: &Store) -> Index {
     Index::new(scratch, store.t.index_in_ram, store.t.index_cache)
 }
 
-/// Fills `out` with the objects of `ids` that the entries of a pack buffer have.
+/// Gives each id of `ids` with no part yet that the entries of a pack buffer
+/// have its part in `out`: the object is checked in the buffer and its bytes
+/// are written into one decode buffer (decompressed, or copied as they are).
 /// `at` gives the place of an id in `entries`: the work is for each id, not
 /// for each entry of the pack (#514).
-fn from_buffer(
-    codecs: &Codecs,
-    hasher: &dyn ObjectHasher,
+fn from_buffer_into(
+    store: &Store,
     data: &[u8],
     entries: &[(ObjectId, Loc)],
     at: &HashMap<ObjectId, u32>,
     ids: &[ObjectId],
-    out: &mut [Option<Vec<u8>>],
+    out: &mut Fetching,
 ) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
-    for (i, id) in ids.iter().enumerate() {
-        if out[i].is_some() {
-            continue;
-        }
-        let Some((_, l)) = at.get(id).and_then(|k| entries.get(*k as usize)) else {
-            continue;
-        };
+    let missing = out.missing();
+    let found: Vec<(usize, &Loc)> = missing
+        .into_iter()
+        .filter_map(|i| at.get(&ids[i]).and_then(|k| entries.get(*k as usize)).map(|(_, l)| (i, l)))
+        .collect();
+    let mut dec = Decode::new(found.iter().map(|(_, l)| l.raw as usize).sum());
+    for (i, l) in found {
         let from = l.off as usize;
         let stored = data.get(from..from + l.stored as usize);
-        let found = stored.and_then(|s| pack::check(codecs, hasher, id, l, s));
-        out[i] = Some(found.ok_or_else(|| corrupt(format_args!("object {}", id.to_hex())))?);
+        if !stored.is_some_and(|s| dec.put(store, out, i, &ids[i], l, s)) {
+            return Err(corrupt(format_args!("object {}", ids[i].to_hex())));
+        }
     }
     Ok(())
 }

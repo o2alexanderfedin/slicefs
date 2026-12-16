@@ -528,22 +528,13 @@ pub(crate) trait Places {
     fn lost(&self, id: &ObjectId) -> Error;
 }
 
-/// Reads objects, in the order of the ids. The caller bounds the bytes. Near
-/// objects are one read, a pack that moved is followed, and each object is
-/// checked against its id. No lock is held here: `from` takes its own lock for
-/// the time of a look-up only.
-pub(crate) fn read_located(
-    store: &Store,
-    from: &dyn Places,
-    ids: &[ObjectId],
-) -> Result<Vec<Vec<u8>>> {
-    read_located_into(store, from, ids, store.t.read_bytes).map(Fetched::into_vecs)
-}
-
-/// [`read_located`] into pooled buffers of the store: one read of at most
-/// `limit` stored bytes for each extent of near objects of one pack. An
-/// object as it is (kind 0) is checked in its extent buffer and stays there;
-/// a kind 1 object is decompressed into the decode buffer of the round.
+/// Reads objects, in the order of the ids, into pooled buffers of the store.
+/// The caller bounds the bytes. Near objects of one pack are one read of at
+/// most `limit` stored bytes, a pack that moved is followed, and each object
+/// is checked against its id. An object as it is (kind 0) is checked in its
+/// extent buffer and stays there; a kind 1 object is decompressed into the
+/// decode buffer of the round. No lock is held here: `from` takes its own lock
+/// for the time of a look-up only.
 pub(crate) fn read_located_into(
     store: &Store,
     from: &dyn Places,
