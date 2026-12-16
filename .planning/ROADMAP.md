@@ -278,7 +278,13 @@ Releases `v2.6.0` (run 49427295233) and `v2.6.1` (run 49493598917), both 2026-12
   1. A format-11 fixture store made by the `v2.6.0` release (files, a tag, a branch and a pack) is in the repository. CI mounts it read-only on each PR, and the bytes and hashes of its files match a stored manifest.
   2. A build that cannot read the fixture fails CI. A test shows this with a deliberately broken read path. The rule for later changes is written next to the check: each format change after 11 needs a read path or a conversion, and a test against the fixture.
   3. `docs/design/store-format.md` has a "Stability" section with the frozen format number 11, the release `v2.6.0` and the promise. The README states the promise in place of the "preview" note.
-**Plans**: TBD
+**Plans**: 1/4 plans executed
+
+Plans:
+- [x] 52-01-PLAN.md — tracer: the fixture made once by `v2.6.0` (MANIFEST, SHA256SUMS, MAKE.md) and the in-process read of tag `v1` (wave 1)
+- [x] 52-02-PLAN.md — the full in-process check of every ref and a broken read path that fails it (wave 2)
+- [x] 52-03-PLAN.md — `fixture-v11.sh`: a read-only Linux FUSE mount of each ref in `run.sh` smoke and all (wave 2)
+- [x] 52-04-PLAN.md — the fixture README, the Stability section, the README promise and the user pages (wave 2)
 
 ### Phase 53: Seed CLI: tag only, required name, idempotent
 **Goal**: `seed` is safe to repeat: it always makes a tag with a name that you give, and it refuses a path with no store.
@@ -341,7 +347,7 @@ Releases `v2.6.0` (run 49427295233) and `v2.6.1` (run 49493598917), both 2026-12
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 52. Format-11 fixture and stability promise | 0/0 | Not started | - |
+| 52. Format-11 fixture and stability promise | 1/4 | In Progress | - |
 | 53. Seed CLI: tag only, required name, idempotent | 0/0 | Not started | - |
 | 54. Read plan and pooled buffers | 0/0 | Not started | - |
 | 55. Decoded-chunk slot and cold-read measurement | 0/0 | Not started | - |

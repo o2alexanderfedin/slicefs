@@ -3,6 +3,10 @@
 This release reads and writes store format 11 only. There is no migration
 tool.
 
+Store format 11 is frozen. A later release reads a store of format 11 that
+`v2.6.0` made, or converts it with a documented command. See
+[Stability](../design/store-format.md#stability).
+
 A store of an older format is refused at open. The message names the format
 number of the store and this page, and nothing in the store changes. Every
 command does this: mount, stats, scrub, gc, seed and rehash. A store of
