@@ -200,6 +200,167 @@ mod tests {
         assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0, "nothing is left below the base");
     }
 
+    // ── The front (`ChunkStore::hash_only`) ──────────────────────────────────
+
+    use crate::file::{FileWriter, K_SFM};
+    use crate::{ChunkProfile, ChunkStore, Options};
+    use std::sync::Arc;
+    use storage::mem_shared::MemShared;
+
+    /// `n` xorshift64 bytes from the start state `seed`.
+    fn xorshift(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    fn opts(hasher: &'static dyn ObjectHasher, profile: ChunkProfile, scratch: &Path) -> Options {
+        Options { hasher, profile, scratch: Some(scratch.to_path_buf()), ..Options::default() }
+    }
+
+    /// A writer front on a store in RAM.
+    fn writer(o: Options) -> ChunkStore {
+        ChunkStore::on_mem(Arc::new(MemShared::new()), o).unwrap()
+    }
+
+    /// A whole file through `FileWriter`: its key.
+    fn file_key(s: &ChunkStore, data: &[u8]) -> ObjectId {
+        let mut f = FileWriter::new();
+        f.write(s, data).unwrap();
+        f.finish(s).unwrap()
+    }
+
+    /// The IDs of `put`, `put_kind` and of a whole file on a hash-only front
+    /// are the IDs of a writer front with the same hasher and profile.
+    fn ids_equal(name: &str, profile: ChunkProfile) {
+        let hasher = hasher_by_name(name).unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let w = writer(opts(hasher, profile, &base.path().join("w")));
+        let h = ChunkStore::hash_only(opts(hasher, profile, &base.path().join("h")), Keep::Nothing).unwrap();
+        assert!(h.is_hash_only() && !w.is_hash_only());
+        let data = xorshift(600 * 1024, 0x53_01_5eed);
+
+        let chunk = &data[..1000];
+        let id = h.put(chunk).unwrap();
+        assert_eq!(id, w.put(chunk).unwrap(), "put");
+        assert_eq!(id, hasher.id(chunk));
+        assert_eq!(id.tag(), hasher.tag());
+
+        let key = file_key(&w, &data);
+        assert_eq!(file_key(&h, &data), key, "the key of a whole file");
+        let node = w.read(&key).unwrap();
+        assert_eq!(h.put_kind(K_SFM, &node).unwrap(), key, "put_kind of a manifest node");
+        assert_eq!(w.put_kind(K_SFM, &node).unwrap(), key);
+    }
+
+    #[test]
+    fn hash_only_ids_equal_a_writer_front_for_blake3_256() {
+        ids_equal("blake3-256", ChunkProfile::DEFAULT);
+    }
+
+    #[test]
+    fn hash_only_ids_equal_a_writer_front_for_sha256() {
+        ids_equal("sha256", ChunkProfile::new(16 << 10, 32 << 10, 128 << 10).unwrap());
+    }
+
+    /// A chunk (kind 0) and a manifest node (kind `K_SFM`) of one file on a
+    /// hash-only front with `keep`.
+    fn front_with(keep: Keep, base: &Path) -> (ChunkStore, ObjectId, ObjectId) {
+        let h = ChunkStore::hash_only(opts(blake3(), ChunkProfile::DEFAULT, base), keep).unwrap();
+        let chunk = xorshift(3000, 7);
+        let chunk_id = h.put(&chunk).unwrap();
+        let node = file_key(&h, &chunk);
+        assert_ne!(node, chunk_id);
+        (h, chunk_id, node)
+    }
+
+    #[test]
+    fn hash_only_keep_all_reads_back_every_object() {
+        let base = tempfile::tempdir().unwrap();
+        let (h, chunk, node) = front_with(Keep::All, base.path());
+        assert_eq!(h.read(&chunk).unwrap(), xorshift(3000, 7));
+        assert!(h.read(&node).is_ok());
+        assert!(h.contains(&chunk) && h.contains(&node));
+        assert_eq!(h.try_contains(&chunk).unwrap(), true);
+    }
+
+    #[test]
+    fn hash_only_keep_nodes_keeps_only_kinds_other_than_0() {
+        let base = tempfile::tempdir().unwrap();
+        let (h, chunk, node) = front_with(Keep::Nodes, base.path());
+        assert!(matches!(h.read(&chunk), Err(Error::Missing(id)) if id == chunk), "a plain chunk is not kept");
+        assert!(!h.contains(&chunk));
+        assert!(h.read(&node).is_ok(), "a manifest node is kept");
+        assert!(h.contains(&node));
+    }
+
+    #[test]
+    fn hash_only_keep_nothing_reads_missing() {
+        let base = tempfile::tempdir().unwrap();
+        let (h, chunk, node) = front_with(Keep::Nothing, base.path());
+        for id in [chunk, node] {
+            assert!(matches!(h.read(&id), Err(Error::Missing(m)) if m == id));
+            assert!(!h.contains(&id));
+            assert_eq!(h.try_contains(&id).unwrap(), false);
+        }
+    }
+
+    #[test]
+    fn hash_only_refuses_an_object_above_max_object_as_a_writer_does() {
+        let base = tempfile::tempdir().unwrap();
+        let profile = ChunkProfile::new(1 << 20, 2 << 20, 4 << 20).unwrap();
+        let w = writer(opts(blake3(), profile, &base.path().join("w")));
+        let h = ChunkStore::hash_only(opts(blake3(), profile, &base.path().join("h")), Keep::All).unwrap();
+        let max = w.tuning().max_object;
+        assert_eq!(h.tuning().max_object, max, "the same limit as a writer of the profile");
+        let big = vec![1u8; max + 1];
+        assert!(matches!(w.put(&big), Err(Error::TooLarge(n)) if n == max + 1));
+        assert!(matches!(h.put(&big), Err(Error::TooLarge(n)) if n == max + 1));
+        assert!(matches!(h.put_kind(K_SFM, &big), Err(Error::TooLarge(n)) if n == max + 1));
+        assert_eq!(h.put(&big[..max]).unwrap(), w.put(&big[..max]).unwrap(), "an object of max_object fits");
+    }
+
+    #[test]
+    fn hash_only_sync_and_close_do_nothing_and_publish_is_an_error() {
+        let base = tempfile::tempdir().unwrap();
+        let (h, chunk, node) = front_with(Keep::All, base.path());
+        h.sync().unwrap();
+        h.wait_for_upload_slots().unwrap();
+        h.renew().unwrap();
+        assert_eq!(h.base_counts(), None);
+        assert!(!h.is_failed());
+        assert!(h.branch_head().is_none());
+        let names_front = |e: Error| assert!(e.to_string().contains("hash-only"), "{e}");
+        names_front(h.publish_tag("t", node, K_SFM).unwrap_err());
+        names_front(h.publish_snapshot_tag("t", node, K_SFM, b"").unwrap_err());
+        names_front(h.commit_plain(node, K_SFM, b"").unwrap_err());
+        h.close().unwrap();
+        h.close().unwrap();
+        assert_eq!(h.read(&chunk).unwrap(), xorshift(3000, 7), "a read after close still works");
+    }
+
+    #[test]
+    fn hash_only_scratch_dir_goes_on_drop_and_nothing_is_made_outside_it() {
+        let base = tempfile::tempdir().unwrap();
+        let (h, _, _) = front_with(Keep::All, base.path());
+        let entries: Vec<_> = std::fs::read_dir(base.path()).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(entries.len(), 1, "one directory of the front below the scratch base: {entries:?}");
+        assert!(entries[0].is_dir());
+        assert!(!files(&entries[0]).is_empty(), "the kept objects are in it");
+        drop(h);
+        assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0, "nothing is left");
+
+        let no_scratch = Options { scratch: None, ..opts(blake3(), ChunkProfile::DEFAULT, base.path()) };
+        let e = ChunkStore::hash_only(no_scratch, Keep::All).err().expect("a hash-only front needs a scratch base");
+        assert!(matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::InvalidInput), "{e}");
+    }
+
     #[test]
     fn hash_only_object_that_was_not_kept_is_missing() {
         let base = tempfile::tempdir().unwrap();

@@ -34,6 +34,7 @@
 //! - The lease of a writer must be renewed: call [`ChunkStore::renew`] at a
 //!   fixed time (`Tuning::renew`).
 
+use crate::hash_only::Keep;
 use crate::sync::{assert_none_at_least, Rank};
 use crate::{hasher_by_tag, ChunkProfile, Error, GcState, ObjectHasher, ObjectId, Result, DEFAULT_HASHER, ID_LEN};
 use object_core::extsort;
@@ -362,6 +363,17 @@ impl ChunkStore {
         let mut me = Self::new(store, opts)?;
         me.owned_scratch = owned;
         Ok(me)
+    }
+
+    /// A hash-only front (see [`crate::hash_only`]).
+    pub fn hash_only(opts: Options, keep: Keep) -> Result<Self> {
+        let _ = (opts, keep);
+        todo!()
+    }
+
+    /// True for a front of [`ChunkStore::hash_only`].
+    pub fn is_hash_only(&self) -> bool {
+        false
     }
 
     /// A store in RAM, with a temporary directory that goes with it.
