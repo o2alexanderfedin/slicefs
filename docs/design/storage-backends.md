@@ -217,7 +217,7 @@ rehash: a copy of a store with another hash.)
 | `has_names` | true when the directory has `name/`, so it can hold a header |
 | `has_name_or_branch` | true when the directory has `name/` or `branch/`, so it can hold a tag or a branch |
 | `looks_like_store` | true when the directory has `pack/`, `name/` or `branch/`, or a `FORMAT` file |
-| `only_store_dirs` | true when each entry is a directory of `STORE_DIRS` (a rehash target that a crash left) |
+| `only_engine_entries` | true when each entry is a directory of `STORE_DIRS` or its lock file `lock-<space>` (a new store for `store create`, or a rehash target that a crash left) |
 | `missing_or_empty` | true when the directory is not there or is empty (a new rehash target) |
 | `same_place` | true when two paths resolve to one directory |
 | `space` | the space of the disk, with `statvfs`, and `statfs` when `statvfs` gives no block count |

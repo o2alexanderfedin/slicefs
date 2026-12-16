@@ -179,3 +179,69 @@ fn a_repeat_does_not_compare_format_lines() {
         assert_eq!(common::header_text(&store), header, "{extra:?}: the header does not change");
     }
 }
+
+/// Every path under `dir` (sorted), and the bytes of each file.
+fn tree_bytes(dir: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let rel = p.strip_prefix(dir).unwrap().to_string_lossy().into_owned();
+            if p.is_dir() {
+                todo.push(p);
+                out.push((rel, None));
+            } else {
+                out.push((rel, Some(std::fs::read(&p).unwrap())));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A read-only command writes nothing into the store: the same paths and the
+/// same bytes after it, also in `local/`. `store create` makes the lock file
+/// of each space, so no read makes one (before, the first list of the branch
+/// names made `lock-branch`). Each command gets a store of its own, because
+/// the first command that wrote would hide the writes of the others. Two
+/// states: just made, and made with one seed (a tag).
+#[test]
+fn read_only_commands_leave_the_store_unchanged() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"hello").unwrap();
+    let commands: [&[&str]; 6] = [&["stats"], &["root", "list"], &["pin", "list"], &["scrub"], &["root", "log"], &["root", "tar"]];
+    for seeded in [false, true] {
+        for (i, cmd) in commands.iter().enumerate() {
+            // `root log` and `root tar` need a ref: the seed's tag.
+            if !seeded && cmd.len() == 2 && cmd[0] == "root" && cmd[1] != "list" {
+                continue;
+            }
+            let store = dir.path().join(format!("store-{seeded}-{i}"));
+            let out = slicefs(&["store", "create", s(&store)]);
+            assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+            if seeded {
+                let out = slicefs(&["seed", s(&store), s(&src), "--name", "base"]);
+                assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+            }
+            let lock_files: Vec<String> = std::fs::read_dir(&store).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("lock-")).collect();
+            for space in ["pack", "snap", "name", "lease", "gc", "branch", "moved"] {
+                assert!(lock_files.contains(&format!("lock-{space}")), "a new store has lock-{space}: {lock_files:?}");
+            }
+            let before = tree_bytes(&store);
+            let mut args = cmd.to_vec();
+            args.push(s(&store));
+            if cmd.len() == 2 && cmd[1] != "list" {
+                args.push("base");
+            }
+            let out = slicefs(&args);
+            assert_eq!(out.status.code(), Some(0), "{cmd:?} (seeded {seeded}): {}", text(&out.stderr));
+            let after = tree_bytes(&store);
+            let names = |t: &[(String, Option<Vec<u8>>)]| t.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+            assert_eq!(names(&before), names(&after), "{cmd:?} (seeded {seeded}) changed the file list");
+            assert!(before == after, "{cmd:?} (seeded {seeded}) changed the bytes of a file");
+        }
+    }
+}

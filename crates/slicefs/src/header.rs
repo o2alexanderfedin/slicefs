@@ -985,15 +985,15 @@ pub fn has_data(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool> {
     Ok(!engine.list_tags("", None, 1).map_err(engine_io)?.is_empty() || !engine.list_branches("", None, 1).map_err(engine_io)?.is_empty())
 }
 
-/// True when everything in the directory `store` is a directory that the engine
-/// makes when it opens a store (`pack`, `name`, `lease`, `gc`, `branch`,
-/// `moved`, `temp`, and `local` for the scratch space) and the store has no
-/// data ([`has_data`]). It is what a crash leaves between the first write of
+/// True when everything in the directory `store` is an entry that the engine
+/// makes when it opens a store (the directories `pack`, `name`, `lease`, `gc`,
+/// `branch`, `moved`, `temp`, `local` for the scratch space, and the lock file
+/// `lock-<space>` of each) and the store has no data ([`has_data`]). It is what a crash leaves between the first write of
 /// the header and its publish: the directory is new, and the same command may
 /// make the store in it. A directory with any other entry is somebody's own.
 pub fn only_engine_leftovers(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool> {
     // A prefix of a bucket has no folder entries: only the data counts.
-    if !crate::store_spec::StoreSpec::is_s3(store) && !crate::backend::dir::only_store_dirs(store)? {
+    if !crate::store_spec::StoreSpec::is_s3(store) && !crate::backend::dir::only_engine_entries(store)? {
         return Ok(false);
     }
     Ok(!has_data(app, store)?)

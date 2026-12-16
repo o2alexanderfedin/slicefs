@@ -80,6 +80,17 @@ pub struct SharedDir {
     mode: FileSync,
 }
 
+/// The lock file `lock-<name>` of the store `dir`, made when it is not there.
+/// It is opened for write (a flock over NFS needs it), but never truncated:
+/// the open of an existing lock file changes nothing in the store.
+fn lock_file(dir: &Path, name: &str) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(format!("lock-{name}")))
+}
+
 fn missing(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
 }
@@ -123,7 +134,14 @@ impl SharedDir {
 
     fn open_with(dir: &Path, sync: fn(&File) -> io::Result<()>, mode: FileSync) -> Result<Self> {
         for d in ["pack", "snap", "name", "lease", "gc", "branch", "moved", "temp"] {
+            let new = !dir.join(d).is_dir();
             make_dir_with(&dir.join(d), mode.all_fn()).map_err(io_err("open"))?;
+            // A new store gets the lock file of each space with the space, so
+            // no later read makes one. The file is not synced: when a crash
+            // loses it, the first lock makes it again.
+            if new && d != "temp" {
+                lock_file(dir, d).map_err(io_err("open"))?;
+            }
         }
         Ok(SharedDir {
             dir: dir.to_path_buf(),
@@ -161,9 +179,11 @@ impl SharedDir {
     }
 
     /// One change at a time, also between processes and threads: each call has
-    /// its own open file. The system frees the lock of a killed process.
+    /// its own open file. The system frees the lock of a killed process. A
+    /// list takes the lock too, so a read changes nothing in a store that has
+    /// its lock files ([`SharedDir::open`] makes them with a new store).
     fn lock(&self, name: &str) -> io::Result<File> {
-        let f = File::create(self.dir.join(format!("lock-{name}")))?;
+        let f = lock_file(&self.dir, name)?;
         f.lock()?;
         Ok(f)
     }
