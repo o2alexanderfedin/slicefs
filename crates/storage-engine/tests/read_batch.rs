@@ -220,3 +220,83 @@ fn contiguous_objects_of_one_pack_are_one_pread() {
     assert_eq!(r.get_many(&ids(want)).unwrap(), datas);
     assert_eq!(f.into_vecs(), datas);
 }
+
+#[test]
+fn writer_reads_open_pack_objects_with_no_pread() {
+    let _dog = watchdog("writer_reads_open_pack_objects_with_no_pread", LIMIT);
+    let c = Counting::new();
+    let s = store(&c, Tuning::default());
+    let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+    let objects: Vec<(ObjectId, Vec<u8>)> = (0..8)
+        .map(|k| {
+            let data = object(k, 20);
+            (w.put(&data).unwrap(), data)
+        })
+        .collect();
+    // A small object goes to the other open pack.
+    let small = b"a small object".to_vec();
+    let objects: Vec<(ObjectId, Vec<u8>)> = objects.into_iter().chain([(w.put(&small).unwrap(), small)]).collect();
+    c.arm();
+    let f = w.get_many_into(&ids(&objects), 1 << 20).unwrap();
+    assert_bytes(&f, &objects);
+    assert_eq!(c.reads(), [], "no pack read");
+    assert_eq!((f.preads(), f.extent_bytes()), (0, 0));
+    let copied: usize = objects.iter().map(|(_, d)| d.len()).sum();
+    assert_eq!(f.decoded_bytes(), copied as u64, "each object is copied once");
+}
+
+#[test]
+fn writer_reads_sealed_objects_in_one_pread() {
+    let _dog = watchdog("writer_reads_sealed_objects_in_one_pread", LIMIT);
+    let c = Counting::new();
+    let s = store(&c, Tuning::default());
+    let (w, objects) = committed(&s, 32, 30);
+    c.arm();
+    let want = &objects[4..20];
+    let f = w.get_many_into(&ids(want), (16 * KIB8) as u64).unwrap();
+    assert_bytes(&f, want);
+    let reads = c.reads();
+    assert_eq!(reads.len(), 1, "one read of the pack: {reads:?}");
+    assert_eq!(reads[0].0, place_of(&c.m, &want[0].0).0);
+    assert_eq!(f.preads(), 1);
+    let datas: Vec<Vec<u8>> = want.iter().map(|(_, d)| d.clone()).collect();
+    assert_eq!(w.get_many(&ids(want)).unwrap(), datas, "the Vec call gives the same bytes");
+}
+
+#[test]
+fn writer_batch_mixes_open_and_sealed() {
+    let _dog = watchdog("writer_batch_mixes_open_and_sealed", LIMIT);
+    let c = Counting::new();
+    let s = store(&c, Tuning::default());
+    let (w, sealed) = committed(&s, 6, 40);
+    let open: Vec<(ObjectId, Vec<u8>)> = (0..6)
+        .map(|k| {
+            let data = object(k, 50);
+            (w.put(&data).unwrap(), data)
+        })
+        .collect();
+    // In turn: sealed, open, sealed, open, ...
+    let mixed: Vec<(ObjectId, Vec<u8>)> = sealed.iter().zip(&open).flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
+    c.arm();
+    let f = w.get_many_into(&ids(&mixed), 1 << 20).unwrap();
+    assert_bytes(&f, &mixed);
+    assert_eq!(c.reads().len(), 1, "one read for the sealed pack");
+}
+
+#[test]
+fn writer_reads_a_damaged_sealed_object_as_corrupt() {
+    let _dog = watchdog("writer_reads_a_damaged_sealed_object_as_corrupt", LIMIT);
+    for k in [0, 1] {
+        let c = Counting::new();
+        let s = store(&c, Tuning::default());
+        let (w, objects) = committed(&s, 4, 60);
+        let (pack, loc) = place_of(&c.m, &objects[k].0);
+        assert_eq!(loc.kind as usize, k);
+        c.m.damage(pack, u64::from(loc.off) + u64::from(loc.stored) / 2);
+        let e = w.get_many_into(&ids(&objects), 1 << 20).unwrap_err();
+        assert!(matches!(e, storage_engine::Error::Corrupt(_)), "kind {k}: {e}");
+        // The other objects still read.
+        let rest: Vec<_> = objects.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, o)| o.clone()).collect();
+        assert_bytes(&w.get_many_into(&ids(&rest), 1 << 20).unwrap(), &rest);
+    }
+}

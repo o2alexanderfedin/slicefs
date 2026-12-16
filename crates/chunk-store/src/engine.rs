@@ -594,6 +594,14 @@ impl ChunkStore {
         }
     }
 
+    /// The bytes of `ids` in one batch (not built yet).
+    pub fn read_many_into(&self, ids: &[ObjectId], limit: u64) -> Result<storage_engine::Fetched> {
+        match &self.engine {
+            Engine::Write(_) => self.with_writer(|w| w.get_many_into(ids, limit)),
+            Engine::Read(r) => r.get_many_into(ids, limit).map_err(read_err),
+        }
+    }
+
     /// The bytes of `id`, or `None` when there is an error of any kind.
     pub fn get(&self, id: &ObjectId) -> Option<Vec<u8>> {
         assert_none_at_least(Rank::Store);
@@ -993,5 +1001,42 @@ mod tests {
         let r = ChunkStore::new(mem_store(&m, dir.path()), Options { read_only: true, ..opts }).unwrap();
         let mut back = FileReader::open(&r, key).unwrap();
         assert_eq!(back.read(&r, 0, data.len()).unwrap(), data);
+    }
+
+    /// One batch through both engines gives the bytes of `read` for each id,
+    /// in the order of the ids; an id of a hash that this build does not know
+    /// is `UnknownHash`.
+    #[test]
+    fn chunk_store_read_many_into_matches_read() {
+        let _dog = watchdog("chunk_store_read_many_into_matches_read", Duration::from_secs(120));
+        let dir = tempfile::tempdir().unwrap();
+        let m = Arc::new(MemShared::new());
+        let opts = Options { scratch: Some(dir.path().join("w")), ..Options::default() };
+        let w = ChunkStore::on_mem(m.clone(), opts).unwrap();
+        let datas: Vec<Vec<u8>> = (0..12u64)
+            .map(|k| match k % 3 {
+                0 => xorshift(8 * KIB, k + 1),
+                1 => b"compressible text ".repeat(400 + k as usize),
+                _ => xorshift(100, k + 1),
+            })
+            .collect();
+        let mut ids: Vec<ObjectId> = datas.iter().map(|d| w.put(d).unwrap()).collect();
+        w.sync().unwrap();
+        // One more in the open pack of the writer, and a repeated id.
+        ids.push(w.put(b"not synced").unwrap());
+        ids.push(ids[0]);
+        let r = ChunkStore::read_only(mem_store(&m, &dir.path().join("r")), w.hasher, w.profile).unwrap();
+        let synced = &ids[..12];
+        for (front, ids) in [(&w, &ids[..]), (&r, synced)] {
+            let f = front.read_many_into(ids, 1 << 20).unwrap();
+            assert_eq!(f.len(), ids.len());
+            for (k, id) in ids.iter().enumerate() {
+                assert_eq!(f.bytes(k), &front.read(id).unwrap()[..], "id {k}");
+            }
+            let other = ObjectId([0xEE; ID_LEN]);
+            assert!(hasher_by_tag(other.tag()).is_none(), "a tag that no hasher has");
+            let e = front.read_many_into(&[ids[0], other], 1 << 20).unwrap_err();
+            assert!(matches!(e, Error::UnknownHash(x) if x == other), "{e}");
+        }
     }
 }

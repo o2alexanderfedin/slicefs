@@ -1150,6 +1150,12 @@ impl Writer {
         Ok(out.into_iter().flatten().collect())
     }
 
+    /// Reads objects into pooled buffers (not built yet).
+    pub fn get_many_into(&self, ids: &[ObjectId], limit: u64) -> Result<crate::Fetched> {
+        let _ = (ids, limit);
+        Ok(crate::fetch::Fetching::new(0).done().expect("no id"))
+    }
+
     /// The object is in the open pack or in a pack of the index. No read of
     /// the backend, and no note of a hit.
     pub fn contains(&self, id: &ObjectId) -> Result<bool> {
