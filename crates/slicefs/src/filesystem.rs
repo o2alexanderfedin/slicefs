@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chunk_store::lock_stats::Site;
 use chunk_store::sync::SyncWait;
 use chunk_store::sync::{self, raw, Rank};
+use chunk_store::ReadOut;
 use crate::util::ts;
 
 use slicefs_traits::key::ObjectKey;
@@ -3248,13 +3249,36 @@ impl SliceFsFilesystem {
     /// set, the cost is one atomic load and no lock.
     fn read_root(&self, ino: u64, root: &ObjectKey, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
         let mut out = self.read_root_with(ino, root, |r| r.read(&self.content, offset, size))?;
-        if self.read_bytes_hook_on.load(Ordering::Acquire) {
-            let hook = self.read_bytes_hook.lock().clone();
-            if let Some(hook) = hook {
-                hook(ino, &mut out);
-            }
+        if let Some(hook) = self.bytes_hook() {
+            hook(ino, &mut out);
         }
         Ok(out)
+    }
+
+    /// [`Self::read_root`] into the pooled buffers of the read
+    /// (`content::Reader::read_into`, at most `content::READ_INTO_MAX`
+    /// bytes): the reply is slices of the extent and decode buffers, with no
+    /// copy into one buffer. When the read bytes hook (a test hook) is set,
+    /// the bytes are copied into one `Vec`, the hook runs on it, and the
+    /// reply is that `Vec`; with no hook the slices are not touched.
+    fn read_root_out(&self, ino: u64, root: &ObjectKey, offset: u64, size: usize) -> std::io::Result<ReadOut> {
+        let out = self.read_root_with(ino, root, |r| r.read_into(&self.content, offset, size))?;
+        let Some(hook) = self.bytes_hook() else {
+            return Ok(out);
+        };
+        let mut bytes = out.to_vec();
+        drop(out);
+        hook(ino, &mut bytes);
+        Ok(ReadOut::from_vec(bytes))
+    }
+
+    /// The read bytes hook, if one is set: one atomic load and no lock when
+    /// none is set.
+    fn bytes_hook(&self) -> Option<ReadBytesHook> {
+        if !self.read_bytes_hook_on.load(Ordering::Acquire) {
+            return None;
+        }
+        self.read_bytes_hook.lock().clone()
     }
 
     /// Run the read `f` on a reader of the content `root` of `ino`, with no
@@ -4183,10 +4207,16 @@ impl SliceFsFilesystem {
     /// (the insert rule), so this is the content a settle would give. A
     /// read runs no stream step and never waits for the step token.
     ///
-    /// Used by integration tests to bypass the FUSE request/reply layer.
-    pub fn test_read(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
+    /// The reply of a committed file (no open write handle) is the pooled
+    /// slices of `content::Reader::read_into` ([`Self::read_root_out`]), so
+    /// at most `content::READ_INTO_MAX` bytes: more than the largest FUSE
+    /// READ. A file with an open write handle (stream or overlay) composes
+    /// its bytes in one owned buffer, as one segment of the `ReadOut`. This
+    /// is the one place that chooses between the two; the FUSE callback
+    /// sends any `ReadOut` with `data_iov`.
+    fn read_reply(&self, ino: u64, offset: u64, size: u32) -> Result<ReadOut, i32> {
         if let Some(v) = self.served() {
-            return v.fs().test_read(ino, offset, size);
+            return v.fs().read_reply(ino, offset, size);
         }
         // Check for open write handles on this inode (cross-handle read support).
         enum WriterSnapshot {
@@ -4241,7 +4271,7 @@ impl SliceFsFilesystem {
             Some(WriterSnapshot::Streaming { clone, streamed, size: logical, parts }) => {
                 let end = offset.saturating_add(size as u64).min(logical);
                 if offset >= end {
-                    return Ok(Vec::new());
+                    return Ok(ReadOut::from_vec(Vec::new()));
                 }
                 let mut out = match clone {
                     // Uncommitted content: finish a clone of the writer to get a root.
@@ -4258,7 +4288,7 @@ impl SliceFsFilesystem {
                     let at = (o - offset) as usize;
                     out[at..at + bytes.len()].copy_from_slice(&bytes);
                 }
-                return Ok(out);
+                return Ok(ReadOut::from_vec(out));
             }
             Some(WriterSnapshot::Overlay(view)) => {
                 // Base bytes, zeros and the extent parts: memory O(request).
@@ -4266,17 +4296,35 @@ impl SliceFsFilesystem {
                 return view.read(|o, n| match &base {
                     Some(k) => self.read_root(ino, k, o, n),
                     None => Ok(Vec::new()),
-                }).map_err(|_| libc::EIO);
+                }).map(ReadOut::from_vec).map_err(|_| libc::EIO);
             }
             None => {
                 // Fall back to committed manifest
                 let manifest = self.meta.get_manifest(ino).map_err(|_| libc::EIO)?;
-                if manifest.is_empty() { return Ok(vec![]); }
+                if manifest.is_empty() { return Ok(ReadOut::from_vec(Vec::new())); }
                 manifest[0]
             }
         };
 
-        self.read_root(ino, &root, offset, size as usize).map_err(|_| libc::EIO)
+        self.read_root_out(ino, &root, offset, size as usize).map_err(|_| libc::EIO)
+    }
+
+    /// [`Self::read_reply`] as one `Vec`, for tests that bypass the FUSE
+    /// request/reply layer. A committed reply is at most
+    /// `content::READ_INTO_MAX` bytes, so a larger request reads on in
+    /// windows of that size, as one call did before the pooled reply.
+    pub fn test_read(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
+        let mut out = Vec::new();
+        loop {
+            let want = size - out.len() as u32;
+            let part = self.read_reply(ino, offset + out.len() as u64, want)?;
+            for s in part.io_slices() {
+                out.extend_from_slice(&s);
+            }
+            if part.len() != content::READ_INTO_MAX || part.len() as u32 == want {
+                return Ok(out);
+            }
+        }
     }
 
     /// [`SliceFsFilesystem::test_read`] through the handle `fh`: on a following
@@ -4287,6 +4335,17 @@ impl SliceFsFilesystem {
         match self.served_by(fh, false) {
             Some(v) => v.fs().test_read(ino, offset, size),
             None => self.test_read(ino, offset, size),
+        }
+    }
+
+    /// [`Self::read_handle`] as the FUSE READ callback needs it: the bytes
+    /// stay in the buffers of the read (see [`Self::read_reply`] for which
+    /// reply is pooled slices and which is one owned buffer). They go back
+    /// to their pool when the `ReadOut` drops, after the reply is sent.
+    pub fn read_handle_reply(&self, ino: u64, fh: u64, offset: u64, size: u32) -> Result<ReadOut, i32> {
+        match self.served_by(fh, false) {
+            Some(v) => v.fs().read_reply(ino, offset, size),
+            None => self.read_reply(ino, offset, size),
         }
     }
 

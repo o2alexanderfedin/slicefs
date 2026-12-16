@@ -108,9 +108,13 @@ fn want(src: &[u8], offset: u64, size: u64) -> &[u8] {
 
 /// `rounds` READs through `handle_read`, in turn on each file of `files`, at
 /// unaligned offsets with sizes up to `READ`; every third READ of a file ends
-/// at or past its end. Each reply must equal the bytes of its file.
+/// at or past its end. Each reply must equal the bytes of its file. Each
+/// round also reads through `handle_read_reply` (the pooled reply of the
+/// FUSE callback) and keeps that reply over the next round, as a reply that
+/// is still being sent: its bytes must not change under the later reads.
 fn interleaved_reads(fs: &SliceFsFilesystem, files: &[(u64, &[u8])], rounds: usize) {
     let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let mut held: Option<(chunk_store::ReadOut, Vec<u8>)> = None;
     for i in 0..rounds {
         let (ino, src) = files[i % files.len()];
         let len = src.len() as u64;
@@ -125,6 +129,15 @@ fn interleaved_reads(fs: &SliceFsFilesystem, files: &[(u64, &[u8])], rounds: usi
             DataResult::Error(e) => panic!("READ {i} of {ino}: errno {e}"),
         };
         assert!(got == want(src, offset, size), "READ {i} of inode {ino}: {offset}+{size} of {len}");
+        let out = match h::handle_read_reply(fs, ino, 0, offset, size as u32) {
+            DataResult::Ok(out) => out,
+            DataResult::Error(e) => panic!("pooled READ {i} of {ino}: errno {e}"),
+        };
+        assert!(out.to_vec() == got, "pooled READ {i} of inode {ino}: {offset}+{size} of {len}");
+        if let Some((prev, bytes)) = held.take() {
+            assert!(prev.to_vec() == bytes, "the reply before READ {i} changed while it was held");
+        }
+        held = Some((out, got));
     }
 }
 
@@ -184,4 +197,40 @@ fn poison_buffers_give_no_stale_bytes_with_open_writes() {
     release(&fs, ic, fc);
     release(&fs, id, fd);
     interleaved_reads(&fs, &[(ic, &c), (id, &d)], 60);
+}
+
+/// With the key `pools` off (`Buffers::none`, a new buffer for each take),
+/// the pooled reply path gives the same bytes. A committed READ gives at
+/// most `content::READ_INTO_MAX` bytes; `test_read` of a larger range reads
+/// on past that cut and gives all of it.
+#[test]
+fn replies_with_pools_off_and_reads_past_the_reply_cut() {
+    let dir = TempDir::new().unwrap();
+    let buffers = Arc::new(Buffers::none());
+    let fs = new_fs_with_buffers(dir.path(), Arc::clone(&buffers));
+    let a = noise(300 * KIB + 7, 19);
+    let b = text(200 * KIB + 3, 23);
+    let mut big = vec![0u8; slicefs_cli::content::READ_INTO_MAX];
+    big.extend(noise(5000, 29));
+    let mut files = Vec::new();
+    for (name, bytes) in [("a", &a), ("b", &b), ("big", &big)] {
+        let (ino, fh) = create(&fs, name);
+        write(&fs, fh, 0, bytes);
+        release(&fs, ino, fh);
+        files.push(ino);
+    }
+    fs.meta().commit().unwrap();
+    interleaved_reads(&fs, &[(files[0], &a), (files[1], &b)], 60);
+    assert_eq!(buffers.stats().pool.hits, 0, "no buffer is used again with the pools off");
+
+    let ib = files[2];
+    let len = big.len() as u32;
+    let out = match h::handle_read_reply(&fs, ib, 0, 0, len) {
+        DataResult::Ok(out) => out,
+        DataResult::Error(e) => panic!("pooled READ of big: errno {e}"),
+    };
+    assert_eq!(out.len(), slicefs_cli::content::READ_INTO_MAX, "one reply is cut");
+    drop(out);
+    assert!(fs.test_read(ib, 0, len).unwrap() == big, "test_read reads on past the cut");
+    assert!(fs.test_read(ib, 4096, len).unwrap() == big[4096..], "from an offset too");
 }
