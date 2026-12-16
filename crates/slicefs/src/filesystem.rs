@@ -1242,21 +1242,28 @@ pub(crate) struct Handle {
     pub(crate) append: bool,
 }
 
-/// The per-inode reader of `SliceFsFilesystem::readers` and its seed: a fork
-/// of the reader, taken after its last READ. A READ that finds the reader
-/// busy forks the seed (the root, the cursor path and the node cache of that
-/// READ) when its key is the root of the READ, so its node loads stay cached
-/// and it never waits. The two locks are never held at once.
+/// The per-inode reader of `SliceFsFilesystem::readers`, its seed and the
+/// decoded-chunk slot of the inode. The seed is a fork of the reader, taken
+/// after its last READ. A READ that finds the reader busy forks the seed (the
+/// root, the cursor path and the node cache of that READ) when its key is
+/// the root of the READ, so its node loads stay cached and it never waits.
+/// The two locks are never held at once. Every reader of the inode (the
+/// reader, a reader opened again for a new content, the seed, its forks and
+/// a reader opened on the busy path) uses `slot`, so a chunk larger than the
+/// READ that one READ fetched and checked is a hit for the next READ, also
+/// for a READ in flight at the same time; the slot needs no reader lock.
 struct InodeReader {
     reader: sync::Mutex<content::Reader>,
     seed: sync::Mutex<Option<content::Reader>>,
+    slot: Arc<storage_engine::SlotOwner>,
 }
 
 impl InodeReader {
-    /// An entry for `reader`, with a fork of it as the seed.
-    fn new(reader: content::Reader) -> Self {
+    /// An entry for `reader`, opened with `slot`, with a fork of it as the
+    /// seed.
+    fn new(reader: content::Reader, slot: Arc<storage_engine::SlotOwner>) -> Self {
         let seed = reader.fork();
-        InodeReader { reader: sync::Mutex::new(Rank::Short, reader), seed: sync::Mutex::new(Rank::Short, Some(seed)) }
+        InodeReader { reader: sync::Mutex::new(Rank::Short, reader), seed: sync::Mutex::new(Rank::Short, Some(seed)), slot }
     }
 }
 
@@ -1338,10 +1345,15 @@ pub struct SliceFsFilesystem {
     dirty_total: AtomicUsize,
     /// File content store (`<store>/packs/`).
     pub(crate) content: Content,
-    /// A content reader per inode (keeps its node and chunk caches) with its
-    /// seed, see [`InodeReader`]; the map lock is held only to find or add
-    /// one. A reader whose key no longer matches the file content is replaced
-    /// on use.
+    /// A content reader per inode (keeps its node cache) with its seed and
+    /// the decoded-chunk slot of the inode, see [`InodeReader`]; the map lock
+    /// is held only to find or add one. A reader whose key no longer matches
+    /// the file content is replaced on use. The map keeps at most 64 entries
+    /// (a new inode empties a full map), which bounds the node caches. The
+    /// bytes of all slots are bounded by the slot cap of the store buffers,
+    /// not by the map: the slot of an entry is freed when the last `Arc` of
+    /// its owner drops (the map is emptied, a deleted inode is reclaimed),
+    /// and at the last release of the inode.
     readers: sync::Mutex<HashMap<u64, Arc<InodeReader>>>,
     /// `content::Reader::open` calls of the read paths of `read_root_with`
     /// (for tests: a READ that finds the per-inode reader busy forks its seed
@@ -3318,6 +3330,10 @@ impl SliceFsFilesystem {
     ///   open a reader.
     ///
     /// Each `content::Reader::open` here counts in `test_cold_reader_opens`.
+    /// Every reader of `ino` here uses the one decoded-chunk slot of its
+    /// entry (an open is `content::Reader::with_slot` of it, a fork shares
+    /// it); a reader opened for a new content keeps it too, because a chunk
+    /// id names its checked bytes.
     fn read_root_with<T>(
         &self,
         ino: u64,
@@ -3327,9 +3343,10 @@ impl SliceFsFilesystem {
         let shared = self.readers.lock().get(&ino).cloned();
         let Some(shared) = shared else {
             // The first read of `ino`: open with no lock, then keep it.
-            let mut r = self.open_reader(root)?;
+            let slot = Arc::new(self.content.buffers().slots().owner());
+            let mut r = self.open_reader(root, &slot)?;
             let out = f(&mut r);
-            let entry = InodeReader::new(r);
+            let entry = InodeReader::new(r, slot);
             let mut readers = self.readers.lock();
             if readers.len() >= 64 && !readers.contains_key(&ino) {
                 readers.clear();
@@ -3341,12 +3358,12 @@ impl SliceFsFilesystem {
             let fork = shared.seed.lock().as_ref().filter(|s| s.key() == *root).map(content::Reader::fork);
             let mut r = match fork {
                 Some(r) => r,
-                None => self.open_reader(root)?,
+                None => self.open_reader(root, &shared.slot)?,
             };
             return f(&mut r);
         };
         if r.key() != *root {
-            *r = self.open_reader(root)?;
+            *r = self.open_reader(root, &shared.slot)?;
         }
         let hook = self.read_hook.lock().clone();
         if let Some(hook) = hook {
@@ -3359,10 +3376,11 @@ impl SliceFsFilesystem {
         out
     }
 
-    /// `content::Reader::open` of `root` for `read_root_with`, counted.
-    fn open_reader(&self, root: &ObjectKey) -> std::io::Result<content::Reader> {
+    /// `content::Reader::open` of `root` for `read_root_with`, counted, with
+    /// the decoded-chunk slot `slot` of the inode.
+    fn open_reader(&self, root: &ObjectKey, slot: &Arc<storage_engine::SlotOwner>) -> std::io::Result<content::Reader> {
         self.cold_reader_opens.fetch_add(1, Ordering::Relaxed);
-        content::Reader::open(&self.content, root)
+        Ok(content::Reader::open(&self.content, root)?.with_slot(Arc::clone(slot)))
     }
 
     /// Test counter: the readers that the read paths opened from the store

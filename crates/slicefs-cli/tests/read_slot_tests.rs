@@ -1,0 +1,197 @@
+//! The decoded-chunk slot of an inode (READ-04, Phase 55): all the readers
+//! of an inode share one slot, so a second READ in flight on the inode uses
+//! the chunk that the first one fetched and checked, with no reader lock and
+//! no second fetch. Requests go through the handlers, as the FUSE callbacks
+//! call them.
+
+mod common;
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chunk_store::{ChunkProfile, ChunkStore};
+use metadata::store::DictMetadataStore;
+use metadata::store_io::StoreIo;
+use metadata::wal::{create_wal, WalConfig};
+use slicefs_cli::filesystem::SliceFsFilesystem;
+use slicefs_cli::handlers::{self as h, CreateResult, DataResult, EmptyResult, OpenResult, WriteResult};
+use slicefs_traits::metadata::MetadataStore;
+use storage_engine::Buffers;
+use tempfile::TempDir;
+
+const S_IFREG: u32 = 0o100_000;
+const KIB: usize = 1 << 10;
+const MIB: usize = 1 << 20;
+/// The READ of the tests (the Linux FUSE `max_read` of the mount).
+const READ: usize = 128 * KIB;
+
+/// A file system on a directory store with the chunk profile `profile` and
+/// the read buffers `buffers`, and the content store of the file system
+/// (for its read counters and its slots).
+fn new_fs(store: &Path, profile: ChunkProfile, buffers: Buffers) -> (SliceFsFilesystem, Arc<ChunkStore>) {
+    let opts = chunk_store::Options { profile, ..metadata::refs::options() };
+    let mut es = chunk_store::engine::dir_store(store).unwrap();
+    es.buffers = Arc::new(buffers);
+    let es = ChunkStore::prepare(es, &opts).unwrap();
+    let (writer, log) = common::open_log(&es, &common::branch(), &store.join("local"));
+    let cs = Arc::new(ChunkStore::on_branch(es, writer, opts).unwrap());
+    let wal = create_wal(WalConfig::PerOp, Arc::new(log)).unwrap();
+    let io = Arc::new(Mutex::new(StoreIo::new(store, Arc::clone(&cs))));
+    let mut meta = DictMetadataStore::new(io.clone());
+    meta.set_wal(wal);
+    let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+    fs.meta().commit().unwrap();
+    (fs, cs)
+}
+
+/// The profile of 1 MiB / 4 MiB / 16 MiB chunks.
+fn big_profile() -> ChunkProfile {
+    ChunkProfile::new(MIB as u32, 4 * MIB as u32, 16 * MIB as u32).unwrap()
+}
+
+/// Bytes that do not compress, from a xorshift stream.
+fn noise(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+fn create(fs: &SliceFsFilesystem, name: &str) -> (u64, u64) {
+    match h::handle_create(fs, 1, name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+        CreateResult::Ok(ino, fh, _) => (ino, fh),
+        _ => panic!("create {name}"),
+    }
+}
+
+fn write(fs: &SliceFsFilesystem, fh: u64, bytes: &[u8]) {
+    for (i, piece) in bytes.chunks(MIB).enumerate() {
+        assert!(matches!(h::handle_write(fs, fh, (i * MIB) as u64, piece), WriteResult::Ok(_)), "write fh {fh}");
+    }
+}
+
+fn open(fs: &SliceFsFilesystem, ino: u64, flags: i32) -> u64 {
+    match h::handle_open(fs, ino, flags) {
+        OpenResult::Ok(fh, _) => fh,
+        OpenResult::Error(e) => panic!("open {ino}: errno {e}"),
+    }
+}
+
+fn release(fs: &SliceFsFilesystem, ino: u64, fh: u64) {
+    assert!(matches!(h::handle_release(fs, ino, fh), EmptyResult::Ok), "release fh {fh}");
+}
+
+fn read(fs: &SliceFsFilesystem, ino: u64, off: usize, size: usize) -> Vec<u8> {
+    match h::handle_read(fs, ino, off as u64, size as u32) {
+        DataResult::Ok(d) => d,
+        DataResult::Error(e) => panic!("read {ino}: errno {e}"),
+    }
+}
+
+/// A committed file `name` with the bytes `data`, written in 1 MiB pieces.
+fn file(fs: &SliceFsFilesystem, name: &str, data: &[u8]) -> u64 {
+    let (ino, fh) = create(fs, name);
+    write(fs, fh, data);
+    release(fs, ino, fh);
+    fs.meta().commit().unwrap();
+    ino
+}
+
+/// CONTEXT [Proof]: two READs in flight on one inode of a store with
+/// 16 MiB chunks. A holds the per-inode reader, parked by the read hook; B
+/// finds it busy, reads through a fork of the seed, fetches the first chunk
+/// and keeps it in the slot of the inode; then A reads from the slot. The
+/// chunk is fetched once (twice with pools off), B never waits for A, and
+/// no cold reader is opened. Returns the growth of `decodes` and of the
+/// slot hits.
+fn two_reads_in_flight(buffers: Buffers) -> (u64, u64) {
+    let dir = TempDir::new().unwrap();
+    let (fs, cs) = new_fs(dir.path(), big_profile(), buffers);
+    let data = noise(24 * MIB, 5);
+    let ino = file(&fs, "big", &data);
+    // Every chunk but the last is at least 1 MiB, so [0, 256 KiB) is in the
+    // first chunk. The warm read makes the entry and its seed.
+    let tail = data.len() - READ;
+    assert!(read(&fs, ino, tail, READ) == data[tail..], "warm read");
+    let cold = fs.test_cold_reader_opens();
+    let (decodes, hits) = (cs.read_counters().decodes, cs.buffers().slots().stats().hits);
+
+    let (inside_tx, inside_rx) = channel::<()>();
+    let (go_tx, go_rx) = channel::<()>();
+    let (inside_tx, go_rx) = (Mutex::new(inside_tx), Mutex::new(go_rx));
+    let parked = AtomicBool::new(false);
+    fs.test_set_read_hook(Some(Arc::new(move || {
+        if !parked.swap(true, Ordering::SeqCst) {
+            let _ = inside_tx.lock().unwrap().send(());
+            let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        }
+    })));
+    let fs = &fs;
+    let (a, b) = std::thread::scope(|sc| {
+        let a = sc.spawn(|| read(fs, ino, 0, READ));
+        inside_rx.recv_timeout(Duration::from_secs(5)).expect("A parked inside the read");
+        let (done_tx, done_rx) = channel::<Vec<u8>>();
+        let b = sc.spawn(move || {
+            let _ = done_tx.send(read(fs, ino, READ, READ));
+        });
+        let b_done = done_rx.recv_timeout(Duration::from_secs(5));
+        let _ = go_tx.send(());
+        let a = a.join().unwrap();
+        b.join().unwrap();
+        (a, b_done)
+    });
+    fs.test_set_read_hook(None);
+    let b = b.expect("B finished while A held the per-inode reader");
+    assert!(a == data[..READ], "A's read");
+    assert!(b == data[READ..2 * READ], "B's read");
+    assert_eq!(fs.test_cold_reader_opens(), cold, "B forked the seed: no cold reader");
+    (cs.read_counters().decodes - decodes, cs.buffers().slots().stats().hits - hits)
+}
+
+#[test]
+fn two_reads_in_flight_decode_one_chunk_once() {
+    let (decodes, hits) = two_reads_in_flight(Buffers::pooled());
+    assert_eq!(decodes, 1, "B fetched the chunk, A read it from the slot");
+    assert!(hits >= 1, "A's read was a slot hit");
+}
+
+#[test]
+fn two_reads_in_flight_with_pools_off_decode_twice() {
+    let (decodes, hits) = two_reads_in_flight(Buffers::none());
+    assert_eq!(decodes, 2, "with no slot each READ fetches the chunk");
+    assert_eq!(hits, 0);
+}
+
+/// A reader opened again for a new content of the inode keeps the slot of
+/// the inode: a chunk id names its checked bytes, so the first chunk, which
+/// a write at the end of the file does not change, stays a hit.
+#[test]
+fn a_new_content_keeps_the_slot_of_the_inode() {
+    let dir = TempDir::new().unwrap();
+    let (fs, cs) = new_fs(dir.path(), big_profile(), Buffers::pooled());
+    let mut data = noise(24 * MIB, 7);
+    let ino = file(&fs, "big", &data);
+    assert!(read(&fs, ino, 0, READ) == data[..READ], "the first chunk goes into the slot");
+
+    let fh = open(&fs, ino, libc::O_RDWR);
+    let patch = noise(READ, 8);
+    let at = data.len() - MIB;
+    assert!(matches!(h::handle_write(&fs, fh, at as u64, &patch), WriteResult::Ok(_)));
+    data[at..at + READ].copy_from_slice(&patch);
+    release(&fs, ino, fh);
+    fs.meta().commit().unwrap();
+
+    let (cold, decodes) = (fs.test_cold_reader_opens(), cs.read_counters().decodes);
+    assert!(read(&fs, ino, READ, READ) == data[READ..2 * READ], "a READ of the new content");
+    assert_eq!(fs.test_cold_reader_opens(), cold + 1, "the reader was opened again for the new content");
+    assert_eq!(cs.read_counters().decodes, decodes, "the first chunk came from the slot of the inode");
+    assert!(read(&fs, ino, at, READ) == patch, "the new bytes");
+}

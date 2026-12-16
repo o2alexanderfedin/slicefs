@@ -512,10 +512,17 @@ impl Reader {
 
     /// A reader of the same content for a READ that runs while another READ
     /// holds this one: it shares the cursor path and the node cache (no node
-    /// is loaded again) and has an empty chunk slot, which it does not fill:
-    /// a fork is for one READ.
+    /// is loaded again) and the decoded-chunk slot, so a chunk that one of
+    /// them fetched and checked is a hit for the other.
     pub fn fork(&self) -> Reader {
         Reader(self.0.fork())
+    }
+
+    /// This reader with the decoded-chunk slot `slot` in place of its own:
+    /// the readers of one inode share one slot (one entry of the global
+    /// slot cap of the store buffers).
+    pub fn with_slot(self, slot: Arc<storage_engine::SlotOwner>) -> Reader {
+        Reader(self.0.with_slot(slot))
     }
 }
 
