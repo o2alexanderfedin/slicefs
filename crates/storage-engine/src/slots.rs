@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use object_core::ObjectId;
 use pools::PooledBuf;
@@ -172,8 +172,8 @@ impl fmt::Display for SlotStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "hits={} misses={} kept={} evicted={} held={} held_bytes={}",
-            self.hits, self.misses, self.kept, self.evicted, self.held, self.held_bytes
+            "hits={} misses={} kept={} evicted={} held={} held_bytes={} waits={}",
+            self.hits, self.misses, self.kept, self.evicted, self.held, self.held_bytes, self.waits
         )
     }
 }
@@ -192,12 +192,34 @@ struct Entry {
     tick: u64,
 }
 
+/// A fetch in flight of one chunk of one owner: the READs of the owner that
+/// miss the chunk meanwhile wait for it, in place of a second fetch.
+#[derive(Default)]
+struct Flight {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Flight {
+    /// Waits until the fetcher drops its [`FetchClaim`]. The claim drops at
+    /// the end of the READ of the fetcher, also on an error or a panic, so
+    /// this wait is as long as that one fetch.
+    fn wait(&self) {
+        let mut done = lock(&self.done);
+        while !*done {
+            done = self.cv.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 /// The entries, by owner id (at most the chunks per owner of the [`Slots`]
 /// for each), the count of entries and the sum of the held bytes of their
-/// distinct buffers. One lock covers all, so the cap check and the insert
-/// are one step.
+/// distinct buffers, and the fetches in flight. One lock covers all, so the
+/// cap check and the insert are one step.
 #[derive(Default)]
 struct Table {
+    /// The fetches in flight, by owner id and chunk id.
+    flights: HashMap<(u64, ObjectId), Arc<Flight>>,
     entries: HashMap<u64, Vec<Entry>>,
     count: usize,
     /// The entries that hold each buffer, by its address.
@@ -295,6 +317,7 @@ pub struct Slots {
     misses: AtomicU64,
     kept: AtomicU64,
     evicted: AtomicU64,
+    waits: AtomicU64,
     table: Mutex<Table>,
 }
 
@@ -323,6 +346,7 @@ impl Slots {
             misses: AtomicU64::new(0),
             kept: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
+            waits: AtomicU64::new(0),
             table: Mutex::new(Table::default()),
         }
     }
@@ -361,7 +385,7 @@ impl Slots {
             held,
             held_bytes,
             cap_bytes: self.cap_bytes as u64,
-            waits: 0,
+            waits: self.waits.load(Ordering::Relaxed),
         }
     }
 }
@@ -381,7 +405,50 @@ impl fmt::Debug for SlotOwner {
 }
 
 impl SlotOwner {
-    /// The chunk `id` when this owner holds it (a hit), else `None` (a miss).
+    /// The lookup of a READ: the chunk `id` when this owner holds it (a
+    /// hit), else a miss, which the READ fetches.
+    ///
+    /// When another READ of this owner fetches `id` now, the lookup waits for
+    /// that fetch and looks again (a hit, unless the fetch failed or its
+    /// chunk did not stay), in place of a second fetch of the same chunk.
+    /// Else a miss gives a [`FetchClaim`]: the READ is the fetcher of `id`
+    /// for this owner, and it drops the claim after it put the chunk (or on
+    /// an error). With `may_wait` false (the READ holds a claim already, so
+    /// a wait could close a circle of two READs) or with a cap of 0, a miss
+    /// never waits and gives no claim.
+    pub fn lookup(&self, id: &ObjectId, may_wait: bool) -> Lookup {
+        loop {
+            let flight = {
+                let mut t = lock(&self.slots.table);
+                let tick = t.next_tick();
+                if let Some(k) = t.find(self.id, id) {
+                    let e = &mut t.entries.get_mut(&self.id).expect("found")[k];
+                    e.tick = tick;
+                    self.slots.hits.fetch_add(1, Ordering::Relaxed);
+                    return Lookup::Hit(e.chunk.clone());
+                }
+                let key = (self.id, *id);
+                match t.flights.get(&key) {
+                    Some(f) if may_wait => Arc::clone(f),
+                    _ if !may_wait || self.slots.cap_bytes == 0 => {
+                        self.slots.misses.fetch_add(1, Ordering::Relaxed);
+                        return Lookup::Miss(None);
+                    }
+                    _ => {
+                        let flight = Arc::new(Flight::default());
+                        t.flights.insert(key, Arc::clone(&flight));
+                        self.slots.misses.fetch_add(1, Ordering::Relaxed);
+                        return Lookup::Miss(Some(FetchClaim { slots: Arc::clone(&self.slots), key, flight }));
+                    }
+                }
+            };
+            self.slots.waits.fetch_add(1, Ordering::Relaxed);
+            flight.wait();
+        }
+    }
+
+    /// The chunk `id` when this owner holds it (a hit), else `None` (a
+    /// miss). It never waits.
     pub fn get(&self, id: &ObjectId) -> Option<SharedChunk> {
         let found = {
             let mut t = lock(&self.slots.table);
@@ -452,6 +519,43 @@ impl SlotOwner {
     pub fn clear(&self) {
         let gone = lock(&self.slots.table).remove_owner(self.id);
         drop(gone);
+    }
+}
+
+/// What [`SlotOwner::lookup`] found.
+pub enum Lookup {
+    /// The chunk was in the slot.
+    Hit(SharedChunk),
+    /// A miss: the READ fetches the chunk. With a claim, the READ is the one
+    /// fetcher of the chunk for the owner; it drops the claim after the put.
+    Miss(Option<FetchClaim>),
+}
+
+/// The claim of the one fetch in flight of a chunk of an owner. The drop
+/// ends the fetch: the READs that wait for it look again.
+pub struct FetchClaim {
+    slots: Arc<Slots>,
+    key: (u64, ObjectId),
+    flight: Arc<Flight>,
+}
+
+/// The chunk id is no secret, but the claim needs no more.
+impl fmt::Debug for FetchClaim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FetchClaim").field("owner", &self.key.0).finish()
+    }
+}
+
+impl Drop for FetchClaim {
+    fn drop(&mut self) {
+        {
+            let mut t = lock(&self.slots.table);
+            if t.flights.get(&self.key).is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
+                t.flights.remove(&self.key);
+            }
+        }
+        *lock(&self.flight.done) = true;
+        self.flight.cv.notify_all();
     }
 }
 
@@ -665,7 +769,7 @@ mod tests {
         a.put(id(1), SharedChunk::new(Arc::new(buf), 10..20));
         assert!(a.get(&id(1)).is_some());
         assert!(a.get(&id(2)).is_none());
-        assert_eq!(slots.stats().to_string(), "hits=1 misses=1 kept=1 evicted=0 held=1 held_bytes=196608");
+        assert_eq!(slots.stats().to_string(), "hits=1 misses=1 kept=1 evicted=0 held=1 held_bytes=196608 waits=0");
     }
 
     #[test]
@@ -720,6 +824,75 @@ mod tests {
         buf.extend_from_slice(&[1; 100]);
         // The Vec of a class buffer can be longer than the filled bytes.
         let _ = SharedChunk::new(Arc::new(buf), 90..101);
+    }
+
+    /// Waits until `n` lookups of `slots` wait, at most 5 s.
+    fn wait_for_waits(slots: &Slots, n: u64) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while slots.stats().waits < n {
+            assert!(std::time::Instant::now() < end, "no waiting lookup: {}", slots.stats());
+            // real time: event poll: a lookup of a thread of the test that waits for a claim
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn claim_of(l: Lookup) -> Option<FetchClaim> {
+        match l {
+            Lookup::Miss(c) => c,
+            Lookup::Hit(_) => panic!("a hit, not a miss"),
+        }
+    }
+
+    /// A miss claims the fetch; a second lookup of the owner waits for it
+    /// and is a hit after the put. A lookup that may not wait, a lookup of
+    /// another owner and a lookup of slots with a cap of 0 never wait and
+    /// get no claim.
+    #[test]
+    fn a_lookup_waits_for_the_fetch_in_flight_of_its_owner() {
+        let b = Buffers::pooled();
+        let slots = Arc::new(Slots::new(1 << 20));
+        let (a, other) = (slots.owner(), slots.owner());
+        let claim = claim_of(a.lookup(&id(1), true)).expect("the first miss claims the fetch");
+        assert!(claim_of(a.lookup(&id(1), false)).is_none(), "a lookup that may not wait gets no claim");
+        assert!(claim_of(other.lookup(&id(1), true)).is_some(), "another owner has its own fetch");
+        let got = std::thread::scope(|sc| {
+            let waiter = sc.spawn(|| match a.lookup(&id(1), true) {
+                Lookup::Hit(c) => c.bytes().to_vec(),
+                Lookup::Miss(_) => panic!("the waiter found no chunk"),
+            });
+            wait_for_waits(&slots, 1);
+            a.put(id(1), chunk(&b, 100, 7));
+            drop(claim);
+            waiter.join().unwrap()
+        });
+        assert_eq!(got, vec![7; 100]);
+        let s = slots.stats();
+        assert_eq!((s.hits, s.misses, s.waits), (1, 3, 1), "{s}");
+
+        let none = Arc::new(Slots::none());
+        let x = none.owner();
+        assert!(claim_of(x.lookup(&id(1), true)).is_none(), "a cap of 0 claims nothing");
+        assert!(claim_of(x.lookup(&id(1), true)).is_none());
+        assert_eq!(none.stats().waits, 0);
+    }
+
+    /// A claim that drops with no put (the fetch failed) wakes the waiter,
+    /// which then claims the fetch itself.
+    #[test]
+    fn a_failed_fetch_hands_the_claim_to_a_waiter() {
+        let slots = Arc::new(Slots::new(1 << 20));
+        let a = slots.owner();
+        let claim = claim_of(a.lookup(&id(1), true)).expect("a claim");
+        let second = std::thread::scope(|sc| {
+            let waiter = sc.spawn(|| claim_of(a.lookup(&id(1), true)).is_some());
+            wait_for_waits(&slots, 1);
+            drop(claim);
+            waiter.join().unwrap()
+        });
+        assert!(second, "the waiter claimed the fetch after the failed one");
+        assert!(lock(&slots.table).flights.is_empty(), "no fetch is in flight");
+        let s = slots.stats();
+        assert_eq!((s.hits, s.misses, s.waits), (0, 2, 1), "{s}");
     }
 
     #[test]

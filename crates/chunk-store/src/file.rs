@@ -30,7 +30,7 @@ use crate::{ChunkStore, Error, ObjectId, Result, DIGEST_LEN, ID_LEN};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
-use storage_engine::{SharedChunk, SlotOwner};
+use storage_engine::{FetchClaim, Lookup, SharedChunk, SlotOwner};
 
 /// Most entries in a manifest node (a forced cut).
 pub const LEAF_ENTRIES: usize = 4096;
@@ -537,7 +537,9 @@ impl FileReader {
     ///
     /// The slot is only for a chunk larger than `size`: such a chunk is
     /// looked up in the slot once, and every other chunk goes into the batch
-    /// with no lookup. A slot hit is a slice of the shared buffer of the slot
+    /// with no lookup. When another READ of the slot (a fork on another
+    /// worker) fetches that chunk now, the lookup waits for that fetch, in
+    /// place of a second fetch ([`SlotOwner::lookup`]). A slot hit is a slice of the shared buffer of the slot
     /// with no fetch, no hash and no copy: its bytes passed the check when
     /// they were fetched, and memory is trusted; each fetch from a pack is
     /// checked. Each fetched chunk larger than `size` goes into the slot (a
@@ -563,6 +565,10 @@ impl FileReader {
         // The slot hits of this READ (a fork can change the slot between
         // two of them).
         let mut hits: Vec<SharedChunk> = Vec::new();
+        // The fetches that this READ claimed: other READs of the slot that
+        // miss these chunks wait for them. They drop after the puts, or on
+        // an error return.
+        let mut claims: Vec<FetchClaim> = Vec::new();
         let mut pos = offset;
         while pos < end {
             self.seek(store, pos)?;
@@ -581,16 +587,21 @@ impl FileReader {
                     pieces.push(Piece::Zero(from..to));
                     true
                 } else if e.len > size as u64 {
-                    match self.slot.get(&e.id) {
-                        Some(c) if c.len() as u64 != e.len => {
+                    // A READ that holds a claim does not wait for another
+                    // fetch: two READs could each wait for the other.
+                    match self.slot.lookup(&e.id, claims.is_empty()) {
+                        Lookup::Hit(c) if c.len() as u64 != e.len => {
                             return Err(Error::Corrupt(format!("chunk {:?}: {} bytes, manifest says {}", e.id, c.len(), e.len)));
                         }
-                        Some(c) => {
+                        Lookup::Hit(c) => {
                             pieces.push(Piece::Slot(hits.len(), from..to));
                             hits.push(c);
                             true
                         }
-                        None => false,
+                        Lookup::Miss(claim) => {
+                            claims.extend(claim);
+                            false
+                        }
                     }
                 } else {
                     false
@@ -630,6 +641,7 @@ impl FileReader {
                 self.slot.put(ids[k], b.chunk(k));
             }
         }
+        drop(claims);
         let out = ReadOut::assemble(&pieces, zeros, &hits, batch, &store.buffers());
         counts.copied_bytes = out.own_len() as u64;
         counts.node_loads = self.loads - loads;
