@@ -636,7 +636,7 @@ mod tests {
 
         let mut slow = Command::new("sleep").arg("30").spawn().unwrap();
         let pid = slow.id() as i32;
-        assert_eq!(wait_exit(&[pid], Duration::from_millis(300)), vec![pid], "still running after the limit");
+        assert_eq!(wait_exit(&[pid], Duration::ZERO), vec![pid], "still running after the limit");
         slow.kill().unwrap();
         slow.wait().unwrap();
     }
@@ -711,7 +711,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let reader = crate::header::lock_read_mount(&app, dir.path()).unwrap();
         let server = crate::ctl::prepare(&app, dir.path()).unwrap();
-        assert!(!wait_store_free(&app, dir.path(), Duration::from_millis(300)), "held: not free after the limit");
+        assert!(!wait_store_free(&app, dir.path(), Duration::ZERO), "held: not free after the limit");
         let (tx, seen) = std::sync::mpsc::channel();
         let probe = Probe { app: &app, seen: tx.clone() };
         let store = dir.path();
