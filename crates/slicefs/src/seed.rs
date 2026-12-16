@@ -1219,14 +1219,15 @@ mod tests {
         }
     }
 
-    /// Seed an empty directory — store/pack/ and the branch of this host are made.
+    /// The test flow on an empty directory: store/pack/ and the branch of
+    /// this host are made.
     #[test]
     fn test_seed_empty_directory() {
         let app = crate::App::new(crate::Config::default()).unwrap();
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
-        run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed failed");
+        crate::test_flow::create_seed_clone(&app, store_dir.path(), source_dir.path(), "base", None).expect("seed failed");
 
         let branch = crate::host::default_branch().unwrap();
         assert!(store_dir.path().join("branch").join(branch).is_file(), "the branch of this host must exist after seed");
@@ -1235,9 +1236,9 @@ mod tests {
         assert!(!store_dir.path().join("vt0").exists(), "nothing is stored in vt0/ any more");
     }
 
-    /// A seed into a store path whose parent directories are not there makes
-    /// the store (the engine open makes the directories), and the branch of
-    /// this host reads back.
+    /// The test flow into a store path whose parent directories are not
+    /// there: `store create` makes the store (the engine open makes the
+    /// directories), and the branch of this host reads back.
     #[test]
     fn test_seed_makes_a_store_whose_parent_is_missing() {
         let app = crate::App::new(crate::Config::default()).unwrap();
@@ -1245,31 +1246,24 @@ mod tests {
         let store = dir.path().join("a").join("b").join("store");
         let source_dir = make_tempdir();
         std::fs::write(source_dir.path().join("f.txt"), b"hello").unwrap();
-        run_seed(&app, &store, source_dir.path(), None).expect("seed failed");
+        crate::test_flow::create_seed_clone(&app, &store, source_dir.path(), "base", None).expect("seed failed");
         drop(seeded(&store));
-        assert!(has_refs(&app, &store).unwrap(), "the branch of this host is there");
+        let refs = crate::open::ref_map(&app, &store).unwrap();
+        assert_eq!(refs.list(&[RefKind::Tag]).unwrap().len(), 1, "the seed made its tag");
+        assert_eq!(refs.list(&[RefKind::Branch]).unwrap().len(), 1, "the branch of this host is there");
     }
 
-    /// A seed with a bad source fails before the store is made: the store
-    /// path stays missing.
+    /// A seed with a bad source fails before the store is looked at: the
+    /// store path stays missing.
     #[test]
     fn test_seed_with_a_bad_source_makes_no_store_directory() {
         let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = make_tempdir();
         let store = dir.path().join("store");
-        let err = run_seed(&app, &store, &dir.path().join("missing"), None).unwrap_err().to_string();
+        let opts = SeedOptions { name: "base".into(), ..SeedOptions::default() };
+        let err = run_seed_opts(&app, &store, &dir.path().join("missing"), &opts).unwrap_err().to_string();
         assert!(err.contains("missing"), "{err}");
         assert!(!store.exists(), "a failed seed makes no store directory");
-    }
-
-    /// [`has_refs`]: a store with the header and no ref (a seed that a
-    /// crash stopped) has no branch; through the engine.
-    #[test]
-    fn test_has_refs_of_a_store_with_the_header_only() {
-        let app = crate::App::new(crate::Config::default()).unwrap();
-        let dir = make_tempdir();
-        crate::header::create(&app, dir.path()).unwrap();
-        assert!(!has_refs(&app, dir.path()).unwrap());
     }
 
     /// [`dedup_bases`] gives the snapshot objects of the refs in the order
@@ -1280,7 +1274,8 @@ mod tests {
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
         std::fs::write(source_dir.path().join("f"), b"one").unwrap();
-        let named = |n: &str| SeedOptions { name: Some(n.into()), ..SeedOptions::default() };
+        let named = |n: &str| SeedOptions { name: n.into(), ..SeedOptions::default() };
+        crate::store_create::create(&app, store_dir.path(), &crate::store_create::Request::default()).unwrap();
         run_seed_opts(&app, store_dir.path(), source_dir.path(), &named("t1")).unwrap();
         std::fs::write(source_dir.path().join("g"), b"two").unwrap();
         run_seed_opts(&app, store_dir.path(), source_dir.path(), &named("t2")).unwrap();
@@ -1293,16 +1288,17 @@ mod tests {
         assert!(dedup_bases(&app, store_dir.path(), &[]).unwrap().is_empty());
     }
 
-    /// Seed commits the commit object to the branch of this host as the root of
-    /// its first engine commit, with the properties of the branch in the note:
-    /// the ID, the kind and the name of the branch.
+    /// The test flow: the branch of this host that `root clone` makes from
+    /// the tag of the seed has a commit object as the root of its engine
+    /// commit, with the properties of the branch in the note: the ID, the
+    /// kind and the name of the branch.
     #[test]
     fn test_seed_commits_a_commit_object_with_the_properties_of_the_branch() {
         let app = crate::App::new(crate::Config::default()).unwrap();
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
-        run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed failed");
+        crate::test_flow::create_seed_clone(&app, store_dir.path(), source_dir.path(), "base", None).expect("seed failed");
 
         let branch = crate::host::default_branch().unwrap();
         let (io, commit) = crate::open::store_io_read_branch(&app, store_dir.path(), &branch).unwrap();
@@ -1325,7 +1321,7 @@ mod tests {
         let content = b"hello from SliceFS seed test";
         std::fs::write(source_dir.path().join("hello.txt"), content).unwrap();
 
-        run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed failed");
+        crate::test_flow::create_seed_clone(&app, store_dir.path(), source_dir.path(), "base", None).expect("seed failed");
 
         let (io, root) = seeded(store_dir.path());
         let reloaded = DictMetadataStore::load_from_root(io.clone(), &root).expect("load_from_root failed");
@@ -1359,7 +1355,7 @@ mod tests {
         std::fs::write(source_dir.path().join("top.txt"), b"top level").unwrap();
         std::fs::write(source_dir.path().join("a").join("b").join("deep.txt"), b"deep file").unwrap();
 
-        run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed failed");
+        crate::test_flow::create_seed_clone(&app, store_dir.path(), source_dir.path(), "base", None).expect("seed failed");
 
         let (io, root) = seeded(store_dir.path());
         let reloaded = DictMetadataStore::load_from_root(io, &root).unwrap();
@@ -1388,7 +1384,7 @@ mod tests {
         let data = content::tests::random_bytes(2 * content::READ_BUF + 4321, 9);
         std::fs::write(source_dir.path().join("big.bin"), &data).unwrap();
 
-        run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed failed");
+        crate::test_flow::create_seed_clone(&app, store_dir.path(), source_dir.path(), "base", None).expect("seed failed");
 
         let (io, root) = seeded(store_dir.path());
         let reloaded = DictMetadataStore::load_from_root(io, &root).unwrap();
@@ -1411,7 +1407,7 @@ mod tests {
         let content: Vec<u8> = (0u8..200u8).collect();
         std::fs::write(source_dir.path().join("sized.bin"), &content).unwrap();
 
-        run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed failed");
+        crate::test_flow::create_seed_clone(&app, store_dir.path(), source_dir.path(), "base", None).expect("seed failed");
 
         let (io, root) = seeded(store_dir.path());
         let reloaded = DictMetadataStore::load_from_root(io, &root).unwrap();
