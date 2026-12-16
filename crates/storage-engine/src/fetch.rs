@@ -89,7 +89,7 @@ impl Fetched {
     /// [`Fetched::bufs`] holds: only the ranges of the parts hold checked
     /// bytes.
     pub fn into_parts(self) -> (Vec<PooledBuf>, Vec<(usize, Range<usize>)>) {
-        (Vec::new(), Vec::new())
+        (self.bufs, self.parts)
     }
 
     /// One owned `Vec` for each id, in the order of the ids.
