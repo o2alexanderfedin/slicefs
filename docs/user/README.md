@@ -59,35 +59,49 @@ If two `store create` commands run on one path at the same time, only one comman
 ## Copy a directory tree into a store: `slicefs seed`
 
 ```text
-slicefs seed [OPTIONS] <STORE> <SOURCE_DIR>
+slicefs seed [OPTIONS] --name <NAME> <STORE> <SOURCE_DIR>
 ```
 
-`seed` copies the files of `SOURCE_DIR` into a store. Make the store first with [`slicefs store create`](#make-a-store-slicefs-store-create), and give `--name NAME`:
+`seed` copies the files of `SOURCE_DIR` into a store as the tag `NAME`. The store must be there before the seed: make it with [`slicefs store create`](#make-a-store-slicefs-store-create). `store create` sets the store settings. `seed` has no store settings: the options `--hash`, `--chunk-profile` and `--boundary-salt` are options of `store create` only.
 
 ```sh
 slicefs store create ./store
 slicefs seed ./store ./src --name src-1
 ```
 
-The seed makes the tag `src-1` and prints its ID and name. A mount of a tag is read-only. To write to the tree in a mount, make a branch from the tag, and then mount the branch:
+The seed makes the tag `src-1`, with a snapshot object and no parent. It prints the ID and the name of the tag on stdout (`ID NAME`). It does not change the other refs. A mount of a tag is read-only. To write to the tree in a mount, make a branch from the tag, and then mount the branch:
 
 ```sh
 slicefs root clone ./store src-1 --name main
 slicefs mount --store ./store --root main ./mnt
 ```
 
-See [roots.md](roots.md).
+`seed` makes only a tag, and never a branch. Only `slicefs root create` and `slicefs root clone` make a branch (`root clone` makes a branch by default, and `root clone --kind tag` makes a tag). The global option `--branch` has no effect on `seed`. See [roots.md](roots.md).
 
-Without `--name`, in a store that has no branch and no tag, `seed` makes the first commit on the branch of this host (`--branch` gives a different branch). If the command is successful, it prints nothing. If there is no store at `STORE`, `seed` also makes the store. These two forms are deprecated: see [Deprecated forms of seed and import](#deprecated-forms-of-seed-and-import).
+### Run the same seed again
 
-- If the store has data (a branch or a tag), `seed` makes a new root. This is a new tag with a snapshot object and no parent. `seed` makes no branch, and it does not change the other refs. It prints the ID of the tag. If the tag has a name, it prints the name after the ID.
-- `--name NAME` sets the name of the tag. With `--name`, a seed into a new store also makes a tag, not a branch. Without `--name`, the name of the tag is the text of its ID. If a tag of the same tree has the name, the seed is successful: it prints the ID of that tag and writes a note to stderr. If a different ref has the name, the seed fails with exit code 1 and makes no tag.
-- Without `--name`, a seed into a store with data makes no tag when a root of the store has the same tree. Such a root is a tag, or a branch whose last commit a seed made. Thus, when you do the same seed again, the seed makes no new root. A pin, a temporary branch, a deleted ref and a branch that a mount holds do not count. The seed is successful (exit code 0). It prints the ID of that root, and its name if it has one. It writes `note: the tag N exists with the same tree; nothing was made` on stderr (for a branch: `note: the branch N exists with the same tree; nothing was made`). If more than one root has the tree, the seed uses a tag before a branch. In each kind, it uses the oldest root. With `--tar-view`, the root must also have the same tar view. The seed reads and stores the files before it compares the tree. Thus a repeat takes the time of a seed, and a later collector run (`slicefs gc`) frees the stored data that no root holds.
-- With `--name`, this rule does not apply. A seed of the same tree with a different name makes a new tag with that name. Thus one tree can have more than one name.
+`--name NAME` is necessary. A command line with no `--name` is a usage error, with exit code 2. You can run the same seed again. The result depends on the tag `NAME` and on the tree of `SOURCE_DIR`:
+
+| Case | stdout | stderr | Exit code | What the seed writes |
+|---|---|---|---|---|
+| There is no tag `NAME` | `ID NAME` of the new tag | nothing, or `note: the tree is the same as tag OTHER` | 0 | a new tag `NAME` |
+| The tag `NAME` has the same tree | `ID NAME` of that tag | `note: tag NAME exists with the same tree; nothing was made` | 0 | nothing |
+| The tag `NAME` has another tree | nothing | `slicefs seed error: tag NAME is taken by another tree` | 1 | nothing |
+| There is no store at `STORE` | nothing | `slicefs seed error: no store at STORE; run slicefs store create STORE` | 1 | nothing: no directory and no header |
+
+- The note `note: the tree is the same as tag OTHER` names one tag: the oldest tag of the same tree. Only tags count. The seed stores the data of the new tag again, unless `--dedup-from` gives a ref that has the data.
+- A repeat reads all files of `SOURCE_DIR` again and computes the tree, because it must know the tree. It writes nothing into the store: it opens no writer and takes no lease. With `--dedup-from`, a repeat writes no `dedup-from:` line.
+- While a repeat runs, it keeps the metadata nodes of the tree in a new folder in the scratch folder `slicefs-seed`, in the temporary folder of the system. It removes that folder at the end.
+- A deleted name stays taken until a collector run frees it. Then the seed fails with exit code 1: `slicefs seed error: the name NAME is taken: a ref has this name, or it was deleted and the collector has not freed the name yet`.
+- If the tag `NAME` is damaged, the seed fails with exit code 1 and writes nothing. The error names the tag, for example `slicefs seed error: the tag NAME: its note does not read: CAUSE`.
+- A path that holds other files is not a store. The seed fails with the text of `store create`: `<store> is not a store: ...`.
+
+### Options of seed
+
+- `--name NAME` sets the name of the tag. It is necessary.
 - `--dedup-from REF` gives a ref whose snapshot object `seed` reads. `seed` uses it to find objects that are in the store, and it does not store these objects again. To give more refs, use the option again, newest ref first. Each ref must have a snapshot object: a tag, or a branch whose last commit a seed made. If a ref has no snapshot object, the seed fails before it writes. This option finds objects of all sizes. If an object is not in the dedup map of small objects, `seed` finds it in the location table of a snapshot object.
 - `--jobs N` sets the number of files that `seed` reads, cuts into chunks and stores at the same time. `N` is 1 or more. The default is the number of CPUs, but not more than 8. `N` does not change the result: for the same files, `seed` makes the same tree (the same root ID) at each value of `N`.
-- `--tar-view` also stores the canonical tar of the seeded tree (a tar view) and links it from the commit. The view holds the tar headers and the IDs of the file chunks, so no file data is stored two times. `slicefs root tar` and `mount --tar` then give these bytes with no tar work (see [roots.md](roots.md#slicefs-root-tar-store-ref--o-file)). With `--name N`, if the tag `N` has the same tree but no view or another view, the seed fails: `the tag N exists with the same tree but has no tar view; use another name`.
-- `--hash NAME`, `--chunk-profile MIN/AVG/MAX` and `--boundary-salt random|HEX` have the same values as for `store create`. If `seed` makes the store (deprecated), the store gets these settings. On a store that exists, a value that is different from the setting of the store is refused, and an option that you do not give keeps the setting of the store.
+- `--tar-view` also stores the canonical tar of the seeded tree (a tar view) and links it from the commit. The view holds the tar headers and the IDs of the file chunks, so no file data is stored two times. `slicefs root tar` and `mount --tar` then give these bytes with no tar work (see [roots.md](roots.md#slicefs-root-tar-store-ref--o-file)). If the tag `NAME` has the same tree but no view, the seed fails: `the tag NAME exists with the same tree but has no tar view; use another name`. For a seed, a tag `NAME` of the same tree with a view counts as the same, and the seed writes nothing. The repeat does not make the view again, so it does not compare the views.
 
 `seed` keeps these facts of the source files:
 
@@ -102,33 +116,19 @@ With `--dedup-from`, `seed` writes the counts of the lookups on stderr: `dedup-f
 ## Store a tar archive: `slicefs import`
 
 ```text
-slicefs import [OPTIONS] <STORE> <INPUT>
+slicefs import [OPTIONS] --name <NAME> <STORE> <INPUT>
 ```
 
-`import` reads a tar archive (ustar, GNU or pax). It stores the tree of the archive as a new tag with a snapshot object and no parent, as a seed into a store with data does. `INPUT` is a file, or `-` for stdin: the command reads the archive in one pass. Make the store first with `slicefs store create`, and give `--name NAME`. If the store is not there, `import` makes it with the default header (hash `blake3-256`, chunk profile 4/8/32 KiB). This form is deprecated: see [Deprecated forms of seed and import](#deprecated-forms-of-seed-and-import). `import` has no `--hash` and no `--chunk-profile`. The command prints the ID of the tag, and the name if the tag has one.
+`import` reads a tar archive (ustar, GNU or pax). It stores the tree of the archive as the tag `NAME`, with a snapshot object and no parent. `INPUT` is a file, or `-` for stdin: the command reads the archive in one pass. The store must be there before the import: make it with `slicefs store create`. The command prints the ID and the name of the tag (`ID NAME`).
 
-- `--name NAME`, `--dedup-from REF` and the name rule are the same as for `seed`. Without `--name`, `import` always makes a new tag. The same-tree rule of `seed` does not apply to `import`.
-- `--tar-view` also keeps the bytes of the archive as the tar view of the commit. `slicefs root tar` then writes the input bytes again, also the bytes after the end blocks. No file data is stored two times.
+- `--name NAME` is necessary. The rules of a repeat are the same as for `seed` (see [Run the same seed again](#run-the-same-seed-again)). The texts have `import` in place of `seed`, for example `slicefs import error: tag NAME is taken by another tree` and `slicefs import error: no store at STORE; run slicefs store create STORE`. A repeat from stdin reads the input one time.
+- `--dedup-from REF` is the same as for `seed`.
+- `--tar-view` also keeps the bytes of the archive as the tar view of the commit. `slicefs root tar` then writes the input bytes again, also the bytes after the end blocks. No file data is stored two times. In a repeat with `--tar-view`, the import also compares the view roots. A tag `NAME` of the same tree with no view is refused: `the tag NAME exists with the same tree but has no tar view; use another name`. A tag `NAME` of the same tree with another view is refused: `the tag NAME exists with the same tree but has another tar view; use another name`.
 - A later member at the same path wins.
 - An absolute path, a `..` part, or a hard link to a path that is not in the tree yet makes the import fail. Then the command exits with code 1, makes no tag, and prints `slicefs import error: import: the member at byte OFF (PATH): CAUSE`.
 - The import refuses sparse members, members of a multi-volume archive, and archives that end before the two zero blocks.
 
 The rules of the tar view are in [tar-view.md](../design/tar-view.md).
-
-## Deprecated forms of seed and import
-
-A later release removes these forms of `seed` and `import`. This release still runs them, but it writes a warning on stderr. The output on stdout and the exit code do not change. Each warning is one line, and a run writes each warning one time at most.
-
-| Form | What a later release does | Use this | Warning |
-|---|---|---|---|
-| `seed` or `import` makes a store because there is no store at `STORE` | It refuses the command. | `slicefs store create STORE` first | `warning: slicefs seed made a new store; a later release will refuse this: run "slicefs store create STORE" first` (for `import`: `slicefs import`) |
-| `seed` without `--name` into a store that has a branch or a tag | It refuses the command. | `slicefs seed --name NAME STORE SOURCE_DIR` | `warning: slicefs seed without --name is deprecated; a later release will require --name: use "slicefs seed --name NAME STORE SOURCE_DIR"` |
-| `seed` without `--name` into a store with no branch and no tag: it makes the branch of this host | It makes a tag, with `--name`. Only `slicefs root create` and `slicefs root clone` make a branch. | `slicefs seed --name NAME STORE SOURCE_DIR`, then `slicefs root clone STORE NAME` | `warning: slicefs seed without --name makes the branch BRANCH in a store with no branch and no tag; a later release will make a tag instead: use "slicefs seed --name NAME STORE SOURCE_DIR", and make a branch with "slicefs root create" or "slicefs root clone STORE NAME"` |
-| `import` without `--name`: it makes a new tag each time, also for the same tree | It refuses the command. | `slicefs import --name NAME STORE INPUT` | `warning: slicefs import without --name is deprecated; a later release will require --name: use "slicefs import --name NAME STORE INPUT"` |
-
-The command writes the warnings after it checks the store, and before it writes the tree. If a command fails before these checks, it writes no warning. An example is a source directory that is not there. A seed without `--name` into a store with no branch and no tag writes only the branch warning. That line also tells you to give `--name`. With `--json`, the warnings are plain lines, and the error object is the last line of stderr.
-
-To keep the output of a script clean, use the new forms. There is no option that stops the warnings.
 
 ## Mount a store: `slicefs mount`
 
@@ -285,4 +285,4 @@ slicefs --s3-endpoint http://127.0.0.1:7070 --s3-path-style --local-dir /var/lib
 |---|---|
 | 0 | The command worked. |
 | 1 | The command was refused or failed. The message on stderr says why. With `--json`, the message is one JSON object `{"error": "..."}`. |
-| 2 | The command line is wrong (an unknown option, no value for a necessary argument, or a bad value). `slicefs scrub` also exits with 2 when it cannot run (see [scrub.md](scrub.md#exit-status)). |
+| 2 | The command line is wrong (an unknown option, no value for a necessary argument, a necessary option that is not there, such as `--name` of `seed` and `import`, or a bad value). `slicefs scrub` also exits with 2 when it cannot run (see [scrub.md](scrub.md#exit-status)). |
