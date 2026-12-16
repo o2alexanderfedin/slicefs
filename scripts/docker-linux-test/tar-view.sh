@@ -32,8 +32,8 @@ step root-tar 30 $B root tar $R/store rel -o $R/a.tar
 
 $B mount --store $R/store --root rel --tar $R/mnt </dev/null > $R/mount.log 2>&1 &
 MP=$!
-for i in $(seq 1 20); do mountpoint -q $R/mnt && break; sleep 1; done
-mountpoint -q $R/mnt || { echo "  mount: FAIL (not mounted)"; tail $R/mount.log; exit 1; }
+for i in $(seq 1 20); do timeout -s KILL 10 mountpoint -q $R/mnt && break; sleep 1; done
+timeout -s KILL 10 mountpoint -q $R/mnt || { echo "  mount: FAIL (not mounted)"; tail $R/mount.log; exit 1; }
 echo "  mount: ok"
 same listing "rel.tar" "$(ls -1 $R/mnt)"
 same mode "444 $(stat -c %s $R/a.tar)" "$(stat -c '%a %s' $R/mnt/rel.tar)"

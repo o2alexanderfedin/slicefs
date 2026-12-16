@@ -122,10 +122,12 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     pub machine_id_file: Option<std::path::PathBuf>,
 
-    /// Reuse the zstd contexts of the store (`true`, the default), or make a
-    /// new context for each object (`false`, for A/B runs of the speed). The
-    /// pools keep at most 16 idle contexts of each kind. The stored bytes are
-    /// the same with both values.
+    /// Reuse memory between requests (`true`, the default): the zstd
+    /// contexts and the read buffers of the store. The pools keep at most 16
+    /// idle zstd contexts of each kind and at most 2 MiB of idle read
+    /// buffers. `false` makes a new one for each use, for A/B runs of the
+    /// speed. The stored bytes and the bytes that reads return are the same
+    /// with both values.
     #[arg(long, global = true, value_name = "true|false", value_parser = parse_pools)]
     pub pools: Option<bool>,
 

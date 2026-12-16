@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use object_core::hash::ObjectHasher;
 use storage::FileSync;
-use storage_engine::{Clock, Codecs, HostIds, Store, SystemClock, Tuning, DEFAULT_CODECS};
+use storage_engine::{Buffers, Clock, Codecs, HostIds, Store, SystemClock, Tuning, DEFAULT_CODECS};
 
 use crate::backend::{Backend, DirBackend, DirBackendWith};
 use crate::collector::{Collector, EngineCollector};
@@ -100,6 +100,8 @@ struct Inner {
     file_sync: FileSync,
     /// The zstd contexts of every store.
     codecs: Arc<Codecs>,
+    /// The read buffers of every store.
+    buffers: Arc<Buffers>,
 }
 
 impl App {
@@ -109,7 +111,7 @@ impl App {
     }
 
     pub fn builder(config: Config) -> AppBuilder {
-        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, codecs: None }
+        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, codecs: None, buffers: None }
     }
 
     pub fn config(&self) -> &Config {
@@ -129,6 +131,13 @@ impl App {
     /// no pools with the key `pools = off`.
     pub fn codecs(&self) -> Arc<Codecs> {
         Arc::clone(&self.inner.codecs)
+    }
+
+    /// The read buffers of every store that this `App` opens: those of
+    /// [`AppBuilder::buffers`], else `Buffers::pooled()`, or
+    /// `Buffers::none()` with the key `pools = off`.
+    pub fn buffers(&self) -> Arc<Buffers> {
+        Arc::clone(&self.inner.buffers)
     }
 
     pub(crate) fn tuning(&self) -> &Tuning {
@@ -236,6 +245,7 @@ pub struct AppBuilder {
     collector: Option<Arc<dyn Collector>>,
     file_sync: FileSync,
     codecs: Option<Arc<Codecs>>,
+    buffers: Option<Arc<Buffers>>,
 }
 
 impl AppBuilder {
@@ -287,6 +297,13 @@ impl AppBuilder {
         self
     }
 
+    /// The read buffers of every store (default: `Buffers::pooled()`, or
+    /// `Buffers::none()` with the key `pools = off`). These win over the key.
+    pub fn buffers(mut self, b: Arc<Buffers>) -> Self {
+        self.buffers = Some(b);
+        self
+    }
+
     /// For a test only: this program knows the header flag `name`, as a newer
     /// release that knows it would ([`StoreOpener::knows_flag`]). A header is
     /// a create-once tag, so a test cannot take a flag out of it; it gives the
@@ -330,6 +347,12 @@ impl AppBuilder {
                 _ => Codecs::pooled(DEFAULT_CODECS),
             })
         });
+        let buffers = self.buffers.unwrap_or_else(|| {
+            Arc::new(match self.config.host.pools {
+                Some(false) => Buffers::none(),
+                _ => Buffers::pooled(),
+            })
+        });
         Ok(App {
             inner: Arc::new(Inner {
                 config: self.config,
@@ -342,6 +365,7 @@ impl AppBuilder {
                 collector: self.collector.unwrap_or_else(|| Arc::new(EngineCollector)),
                 file_sync: self.file_sync,
                 codecs,
+                buffers,
             }),
         })
     }

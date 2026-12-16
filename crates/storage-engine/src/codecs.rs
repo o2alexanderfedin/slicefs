@@ -133,6 +133,32 @@ impl Codecs {
         }
         data.ok()
     }
+
+    /// Decompresses one zstd frame into `out`, with a context of the pool,
+    /// and gives the count `n` of bytes written. An `out` that is too small
+    /// for the frame is an error, as a bad frame is: both give `None`, and a
+    /// context that gave an error is dropped, not given back.
+    ///
+    /// zstd can use all of its output as work space: it can put the literals
+    /// of a block at the end of it. So a frame that tells its size, as each
+    /// frame of a store does (`zstd::bulk` writes it), gets only that many
+    /// bytes of `out` at most, and the bytes after them do not change. A
+    /// frame with no size can change all bytes of `out`.
+    pub fn decompress_into(&self, stored: &[u8], out: &mut [u8]) -> Option<usize> {
+        let out = match zstd::zstd_safe::get_frame_content_size(stored).ok()? {
+            Some(size) => {
+                let room = usize::try_from(size).map_or(out.len(), |s| s.min(out.len()));
+                &mut out[..room]
+            }
+            None => out,
+        };
+        let mut d = try_take_or(&*self.decompressors, Decompressor::new).ok()?;
+        let n = d.decompress_to_buffer(stored, out);
+        if n.is_err() {
+            drop(d.into_inner());
+        }
+        n.ok()
+    }
 }
 
 #[cfg(test)]
@@ -242,6 +268,83 @@ mod tests {
         let s = c.stats().decompress;
         assert_eq!(s.held, 0, "a context that failed is dropped: {s}");
         assert_eq!(c.decompress(&z, data.len()), Some(data));
+    }
+
+    #[test]
+    fn decompress_into_gives_the_bytes_of_decompress_and_keeps_the_tail() {
+        for codecs in [Codecs::pooled(2), Codecs::none()] {
+            for data in inputs() {
+                let z = zstd::bulk::compress(&data, 3).unwrap();
+                let n = data.len();
+                let mut out = vec![0x5A; n + 9];
+                assert_eq!(codecs.decompress_into(&z, &mut out), Some(n));
+                assert_eq!(out[..n], data[..]);
+                assert_eq!(Some(out[..n].to_vec()), codecs.decompress(&z, n));
+                assert!(out[n..].iter().all(|b| *b == 0x5A), "the bytes past n do not change: {n} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn decompress_into_a_short_out_or_a_bad_frame_gives_none_and_drops_the_context() {
+        let c = Codecs::pooled(2);
+        let data = text(8 << 10, 1);
+        let z = zstd::bulk::compress(&data, 3).unwrap();
+        let mut out = vec![0; data.len()];
+        assert_eq!(c.decompress_into(&z, &mut out), Some(data.len()));
+        assert_eq!(c.stats().decompress.held, 1);
+        // One byte too short.
+        assert_eq!(c.decompress_into(&z, &mut out[..data.len() - 1]), None);
+        let s = c.stats().decompress;
+        assert_eq!(s.held, 0, "a context that failed is dropped: {s}");
+        // A frame with no end.
+        assert_eq!(c.decompress_into(&z, &mut out), Some(data.len()));
+        assert_eq!(c.stats().decompress.held, 1);
+        let mut bad = z.clone();
+        bad.truncate(bad.len() - 3);
+        assert_eq!(c.decompress_into(&bad, &mut out), None);
+        assert_eq!(c.stats().decompress.held, 0);
+        assert_eq!(c.decompress_into(b"no frame", &mut out), None);
+        assert_eq!(c.stats().decompress.held, 0);
+        // The next good call works.
+        out.fill(0);
+        assert_eq!(c.decompress_into(&z, &mut out), Some(data.len()));
+        assert_eq!(out, data);
+    }
+
+    /// A frame of a compressor that does not write the size.
+    fn frame_with_no_size(data: &[u8]) -> Vec<u8> {
+        let mut z = Compressor::new(3).unwrap();
+        z.set_parameter(zstd::zstd_safe::CParameter::ContentSizeFlag(false)).unwrap();
+        let frame = z.compress(data).unwrap();
+        assert!(matches!(zstd::zstd_safe::get_frame_content_size(&frame), Ok(None)));
+        frame
+    }
+
+    #[test]
+    fn decompress_into_reads_a_frame_with_no_size_and_drops_a_context_that_fails_on_it() {
+        let c = Codecs::pooled(2);
+        let data = text(8 << 10, 2);
+        let z = frame_with_no_size(&data);
+        let mut out = vec![0; data.len()];
+        assert_eq!(c.decompress_into(&z, &mut out), Some(data.len()));
+        assert_eq!(out, data);
+        assert_eq!(c.stats().decompress.held, 1);
+        // Here zstd finds the short out: the context fails, and it is dropped.
+        assert_eq!(c.decompress_into(&z, &mut out[..data.len() - 1]), None);
+        let s = c.stats().decompress;
+        assert_eq!(s.held, 0, "a context that failed is dropped: {s}");
+    }
+
+    #[test]
+    fn each_frame_of_codecs_tells_its_size() {
+        let c = Codecs::pooled(1);
+        for data in inputs() {
+            if let Some(z) = c.compress(&data, 3) {
+                let size = zstd::zstd_safe::get_frame_content_size(&z);
+                assert!(matches!(size, Ok(Some(n)) if n == data.len() as u64), "{} bytes", data.len());
+            }
+        }
     }
 
     #[test]

@@ -376,6 +376,12 @@ fn add_to(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>, n: u64)
 /// A function the tests run inside a rebase (see `test_set_rebase_hook`).
 pub type RebaseHook = Arc<dyn Fn() + Send + Sync>;
 
+/// A function the tests run on the bytes of each read through the per-inode
+/// reader (see `test_set_read_bytes_hook`): argument 1 is the inode,
+/// argument 2 the bytes, which it may change. On an open write handle these
+/// bytes are a part of the reply, before the pending writes go on top.
+pub type ReadBytesHook = Arc<dyn Fn(u64, &mut Vec<u8>) + Send + Sync>;
+
 /// A point where a test can park a request (see `test_set_pause_hook`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pause {
@@ -1351,6 +1357,14 @@ pub struct SliceFsFilesystem {
     /// Run inside each read through the per-inode reader, with it locked
     /// (for tests: a reader parked in the middle of a read).
     read_hook: sync::Mutex<Option<RebaseHook>>,
+    /// Run on the bytes of each read through the per-inode reader (on an open
+    /// write handle, a part of the reply before the pending writes go on
+    /// top), with no lock of this file system held (for tests: a broken read
+    /// path).
+    read_bytes_hook: sync::Mutex<Option<ReadBytesHook>>,
+    /// True while `read_bytes_hook` holds a hook: `read_root` locks the
+    /// hook only when this flag is set, so a read with no hook takes no lock.
+    read_bytes_hook_on: AtomicBool,
     /// Run in the I/O phase of each stream step (a push, a settle, the end
     /// of a flush snapshot), with the cell unlocked (for tests: a parked
     /// streaming write or fsync).
@@ -1498,6 +1512,8 @@ impl SliceFsFilesystem {
             last_relog_bytes: AtomicU64::new(0),
             rebase_hook: sync::Mutex::new(Rank::Short, None),
             read_hook: sync::Mutex::new(Rank::Short, None),
+            read_bytes_hook: sync::Mutex::new(Rank::Short, None),
+            read_bytes_hook_on: AtomicBool::new(false),
             push_hook: sync::Mutex::new(Rank::Short, None),
             mkdir_hook: sync::Mutex::new(Rank::Short, None),
             pause_hook: sync::Mutex::new(Rank::Short, None),
@@ -1636,6 +1652,23 @@ impl SliceFsFilesystem {
     /// with that reader locked (`None`: no hook).
     pub fn test_set_read_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.read_hook.lock() = hook;
+    }
+
+    /// Test hook: run `hook` on the bytes of each read through the per-inode
+    /// reader, on each of its paths (`None`: no hook). On an open write
+    /// handle the bytes are a part of the reply, before the pending writes go
+    /// on top. The fixture
+    /// check of `crates/slicefs/tests/store_v11_fixture.rs` uses it to show
+    /// that a broken read fails. On a read-only branch mount the reads run on
+    /// the file system of the current view, so the hook goes there too; a
+    /// later view of a following mount does not get it.
+    #[doc(hidden)]
+    pub fn test_set_read_bytes_hook(&self, hook: Option<ReadBytesHook>) {
+        *self.read_bytes_hook.lock() = hook.clone();
+        self.read_bytes_hook_on.store(hook.is_some(), Ordering::Release);
+        if let Some(view) = self.served() {
+            view.fs().test_set_read_bytes_hook(hook);
+        }
     }
 
     /// Test hook: run `hook` in the I/O phase of each stream step (a push,
@@ -1821,10 +1854,14 @@ impl SliceFsFilesystem {
     }
 
     /// The `pools:` line of the unmount: the counters of the zstd context
-    /// pools of the store.
+    /// pools and of the read buffers of the store, on one line.
     pub fn pools_line(&self) -> String {
-        let codecs = self.io.lock().unwrap_or_else(|e| e.into_inner()).store().codecs();
-        format!("pools: {}", codecs.stats())
+        let (codecs, buffers) = {
+            let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+            let store = io.store();
+            (store.codecs(), store.buffers())
+        };
+        format!("pools: {} buffers {}", codecs.stats(), buffers.stats())
     }
 
     /// True if a test hook fails this rebase step (see `test_fail_steps`).
@@ -3205,8 +3242,22 @@ impl SliceFsFilesystem {
     /// the per-inode reader cache (it keeps its node and chunk caches). The
     /// map lock is held only to clone or add the `Arc`; the per-inode reader
     /// is locked for the read only. If another read holds it, this read
-    /// opens a private reader instead of waiting (D-07).
+    /// opens a private reader instead of waiting (D-07). The read bytes hook
+    /// (a test hook) runs on the bytes, with no lock held; with no hook set,
+    /// the cost is one atomic load and no lock.
     fn read_root(&self, ino: u64, root: &ObjectKey, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
+        let mut out = self.read_root_cached(ino, root, offset, size)?;
+        if self.read_bytes_hook_on.load(Ordering::Acquire) {
+            let hook = self.read_bytes_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook(ino, &mut out);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The read of [`Self::read_root`], with no read bytes hook.
+    fn read_root_cached(&self, ino: u64, root: &ObjectKey, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
         let shared = self.readers.lock().get(&ino).cloned();
         let Some(shared) = shared else {
             // The first read of `ino`: open with no lock, then keep it.
@@ -6042,6 +6093,17 @@ mod tests {
         let meta = DictMetadataStore::new(io.clone());
         let fs = SliceFsFilesystem::new(meta, io, None);
         (fs, dir)
+    }
+
+    /// The unmount line: the codec counters first (ab.sh and the flusher
+    /// test read that prefix), then the buffer counters, on one line.
+    #[test]
+    fn the_pools_line_shows_the_codecs_and_the_buffers() {
+        let (fs, _dir) = fresh_fs();
+        let line = fs.pools_line();
+        assert!(line.starts_with("pools: compress hits="), "{line}");
+        assert!(line.contains(" buffers hits=") && line.contains("held_bytes="), "{line}");
+        assert!(!line.contains('\n'), "{line}");
     }
 
     /// A step in flight that never ends, inside a scope whose deadline has
