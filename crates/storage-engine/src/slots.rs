@@ -372,6 +372,11 @@ impl Slots {
         self.cap_bytes
     }
 
+    /// The count of owners made so far.
+    pub fn owners_made(&self) -> u64 {
+        self.next_owner.load(Ordering::Relaxed)
+    }
+
     /// The most chunks of one owner.
     pub fn per_owner(&self) -> usize {
         self.per_owner

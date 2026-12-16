@@ -236,6 +236,21 @@ fn a_new_content_keeps_the_slot_of_the_inode() {
     release(&fs, ino, ro);
 }
 
+/// Review IN-03 of plan 55-07: the first READ of an inode makes one slot
+/// owner, the one of the inode. Before, `FileReader::open` made an owner of
+/// its own, which `with_slot` dropped at once (a lock of the slots table for
+/// nothing).
+#[test]
+fn a_cold_open_makes_one_slot_owner() {
+    let dir = TempDir::new().unwrap();
+    let (fs, cs) = new_fs(dir.path(), ChunkProfile::DEFAULT, Buffers::pooled());
+    let data = noise(64 * KIB, 17);
+    let ino = file(&fs, "f", &data);
+    let owners = cs.buffers().slots().owners_made();
+    assert!(read(&fs, ino, 0, 1024) == data[..1024]);
+    assert_eq!(cs.buffers().slots().owners_made(), owners + 1, "one owner for the inode");
+}
+
 /// A READ of 1 KiB: every chunk of the default 4/8/32 KiB profile is larger,
 /// so the slot keeps the chunk of the READ.
 const SMALL: usize = KIB;
