@@ -341,14 +341,14 @@ Plans:
   1. On a store with large chunks (up to 16 MiB), READs that fall in one chunk decode and check it once, not once for each READ. A test or a counter shows this.
   2. The cold-read rows of `docs/research/io-performance.md` are measured again: 3 rounds, 256 MiB, random and text data, with `pools` on and off.
   3. Each row records the daemon CPU in ms/MiB and the peak RSS. The page compares them with the earlier rows and with the target of about 1 ms/MiB, and says whether the target is met. The numbers are recorded as measured.
-**Plans**: 6 plans in 6 waves, one after the other. Every plan starts only after Phase 54 is merged into `develop`. 55-01 to 55-03 are the slot (one PR); 55-04 to 55-06 are the measurement. 55-04 (Linux) and 55-05 (macOS) never run at the same time: both need a quiet machine.
+**Plans**: 4/6 plans executed in 6 waves, one after the other. Every plan starts only after Phase 54 is merged into `develop`. 55-01 to 55-03 are the slot (one PR); 55-04 to 55-06 are the measurement. 55-04 (Linux) and 55-05 (macOS) never run at the same time: both need a quiet machine.
 **Quiet-machine gate**: Phases 53 and 56 must not run (no build, test, mount or benchmark in their worktrees) while 55-04 or 55-05 runs.
 
 Plans:
-- [ ] 55-01-PLAN.md — storage-engine: `Slots` service inside `Buffers` (one owner per reader, global byte cap `DEFAULT_SLOT_BYTES` with LRU eviction, `SharedChunk`, stats, off with `pools = false`), `Fetched::into_parts` (READ-04)
-- [ ] 55-02-PLAN.md — chunk-store: `FileReader` uses the slot for a chunk larger than the request (no fetch, hash or copy on a hit; a fork shares it), `ReadCounts::decodes`, decode-once, trust-policy, cap and Poison tests (READ-04)
-- [ ] 55-03-PLAN.md — slicefs: one slot per inode shared by all its readers, two READs in flight decode once, drop on release and eviction, slot part of the `pools:` line, text of the `pools` key, Linux FUSE smoke (READ-04)
-- [ ] 55-04-PLAN.md — Linux cold-read benchmark `cold-read.sh` in Docker (writer mount and fresh read-only mount, 4/8/32 KiB and 16 MiB chunks, after R1 and before the read plan) and its raw file (READ-05)
+- [x] 55-01-PLAN.md — storage-engine: `Slots` service inside `Buffers` (one owner per reader, global byte cap `DEFAULT_SLOT_BYTES` with LRU eviction, `SharedChunk`, stats, off with `pools = false`), `Fetched::into_parts` (READ-04)
+- [x] 55-02-PLAN.md — chunk-store: `FileReader` uses the slot for a chunk larger than the request (no fetch, hash or copy on a hit; a fork shares it), `ReadCounts::decodes`, decode-once, trust-policy, cap and Poison tests (READ-04)
+- [x] 55-03-PLAN.md — slicefs: one slot per inode shared by all its readers, two READs in flight decode once, drop on release and eviction, slot part of the `pools:` line, text of the `pools` key, Linux FUSE smoke (READ-04)
+- [x] 55-04-PLAN.md — Linux cold-read benchmark `cold-read.sh` in Docker (writer mount and fresh read-only mount, 4/8/32 KiB and 16 MiB chunks, after R1 and before the read plan) and its raw file (READ-05)
 - [ ] 55-05-PLAN.md — first macOS FSKit cold-read baseline `cold-read-macos.sh` on the host (method stated) and its raw file (READ-05)
 - [ ] 55-06-PLAN.md — `io-performance.md` 8.2b: the measured rows, the comparison with the earlier rows and the 1 ms/MiB target, the macOS baseline with its method (READ-05)
 
@@ -393,5 +393,5 @@ Plans:
 | 52. Format-11 fixture and stability promise | 1/4 | In Progress | - |
 | 53. Seed CLI: tag only, required name, idempotent | 13/13 | In Progress | - |
 | 54. Read plan and pooled buffers | 0/0 | Not started | - |
-| 55. Decoded-chunk slot and cold-read measurement | 0/0 | Not started | - |
+| 55. Decoded-chunk slot and cold-read measurement | 4/6 | In Progress | - |
 | 56. Virtual time leftovers | 0/0 | Not started | - |

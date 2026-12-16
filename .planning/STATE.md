@@ -4,15 +4,16 @@ milestone: v2.7
 milestone_name: Stable format, seed CLI and faster reads
 current_phase_name: roadmap has Phases 52-56; Phase 52 is first
 status: planning
-stopped_at: Completed 53-13-PLAN.md
-last_updated: "2026-12-16T07:55:13.043Z"
+stopped_at: Completed 55-04-PLAN.md
+last_updated: "2026-12-16T21:58:48.036Z"
 last_activity: 2026-12-15
-state_head: b071edaa5289dcc658bd5098da222124cd6e24c8
+last_activity_desc: Roadmap created for milestone v2.7
+state_head: 019368aebc0e4ef98f0b564890f370772a867859
 progress:
   total_phases: 5
   completed_phases: 0
-  total_plans: 13
-  completed_plans: 13
+  total_plans: 38
+  completed_plans: 36
   percent: 0
 ---
 
@@ -89,6 +90,7 @@ Last activity: 2026-12-15 — Roadmap created for milestone v2.7
 | Phase 42 P02 | 45 min | 3 tasks | 7 files |
 | Phase 52 P01 | 12m | 1 tasks | 20 files |
 | Phase 53 P13 | 2h10min | 2 tasks | 6 files |
+| Phase 55 P04 | 850s run | 2 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -169,6 +171,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 51]: owner decision 2026-12-14: tag ruleset 29175082 is disabled with no bypass actors (GitHub refused the GitHub Actions app as a bypass actor on a personal-account repository, HTTP 422). It stays off until the owner enables it.
 - [Phase 52]: Format-11 fixture made once on 2026-12-16 by the attested v2.6.0 musl binary; FIXTURE_COMMIT eb8afee3
 - [Phase 53]: 53-13: flusher in-step throttle test waits for the commit with no time limit under the watchdog (#471 pattern); cause: 10 s real-time bound on the pre-gate content sync
+- [Phase 55]: Owner waived the quiet-machine gate on 2026-12-16: cold-read rows compare SliceFS with a direct read of the same file, builds interleaved in one run
 
 ### Pending Todos
 
@@ -251,8 +254,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-16T07:55:12.991Z
-Stopped at: Completed 53-13-PLAN.md
+Last session: 2026-12-16T21:58:47.932Z
+Stopped at: Completed 55-04-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
