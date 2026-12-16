@@ -38,9 +38,9 @@ metrics:
 actuals:
   tokens: 11400
   tasks: 3
-  commits: 5
+  commits: 7
 plan_head_before: e4226a0eed98e516a16fe8936522e8169292af9c
-plan_head_after: 344a627df52908a513aa0303d59944cb055e8934
+plan_head_after: aa806eff304ec16274ad5104d0ffbe4a92542eda
 ---
 
 # Phase 54 Plan 01: Byte pool and Buffers service Summary
@@ -64,6 +64,8 @@ A byte-capped pool of `Vec<u8>` in 2 size classes (192 KiB, 1152 KiB; 2 MiB idle
 | 2 GREEN | 0e84f163 | feat(54-01): App gives its Buffers to every store; pools line shows them |
 | 3 RED | 21b7e0ac | test(54-01): add failing stale-bytes tests over a poison pool |
 | 3 GREEN | 344a627d | feat(54-01): Poison fills returned buffers; new text of the pools key |
+| - | 46bd0a30 | docs(54-01): complete byte pool and Buffers service plan (first SUMMARY) |
+| 3 fix | aa806eff | docs(54-01): same pools facts in HostConfig doc; plain config.md text |
 
 ## Verification
 
@@ -77,6 +79,7 @@ A byte-capped pool of `Vec<u8>` in 2 size classes (192 KiB, 1152 KiB; 2 MiB idle
 - `python3 -I scripts/docs-check.py pages docs/user/config.md`: `pages: ok`.
 - All acceptance greps of the 3 tasks give the expected counts (`unsafe|set_len` in pools: 0).
 - Tracer gate after Task 1: verify commands re-run, all pass.
+- `cargo clippy -p pools -p storage-engine -p chunk-store -p slicefs -p slicefs-cli --all-targets`: no warning in the changed files (one old warning in `slicefs-cli/tests/multi_handle_posix.rs`, not touched).
 - Not run: full workspace test suite and coverage measurement (CI does that); no Linux FUSE test needed (no read path changed).
 
 ## TDD Gate Compliance
@@ -86,14 +89,15 @@ A byte-capped pool of `Vec<u8>` in 2 size classes (192 KiB, 1152 KiB; 2 MiB idle
 | 2 | dcc3e478 | 0e84f163 | The 3 target tests compiled and failed on their planned assertions: `Arc::ptr_eq(&a.buffers(), &buffers)` false, hits `1 != 0` with `pools(false)`, pools line without ` buffers hits=`. |
 | 3 | 21b7e0ac | 344a627d | `poison_fills_a_returned_buffer` failed on "every initialized byte is poison"; the service test failed on the poison check of the reused area. |
 
-The `gsd check tdd-red-evidence` classifier has no adapter for the Rust libtest output, so the RED evidence was checked by reading the real test output (above), not by the classifier.
+The `gsd check tdd-red-evidence` classifier was not run: it has no adapter for the Rust libtest output, and `tdd.md` does not accept a self-check in its place. The RED evidence above comes from reading the real test output only. In the Task 3 RED commit, two of the new pool tests (`a_reused_buffer_shows_no_stale_byte`, `many_threads_over_poison_see_only_their_own_bytes`) were already green, because Task 1 had built the guard that hides old bytes; only the poison-fill tests were red.
 
 ## Deviations from Plan
 
 1. **Task 3 GREEN commit holds the key texts too.** The plan has Task 3 as one task with tdd; the Poison fill and the three texts went into one GREEN commit (344a627d).
 2. **RED stubs.** To get a RED that fails on assertions, not on a build error, the RED commits held unwired stubs (`App::buffers` returning a new pool, `AppBuilder::buffers` ignoring its argument, `Poison::give` not filling). The GREEN commits replaced them.
 3. **Branch check of the executor.** The worktree is on `feature/54-read-plan`, not an `agent-*` branch; the orchestrator named this branch and the plan forbids a branch switch, so only the protected-branch check was applied.
-4. **No STATE.md / ROADMAP.md update and READ-02 not marked complete.** ROADMAP.md is owned by another agent in this worktree (do not touch), and STATE.md must not advance past ROADMAP. READ-02 is only partly done by this plan. The orchestrator does these updates.
+4. **Fix after review (aa806eff).** `HostConfig::pools` first lacked the caps and the same-bytes fact of the other two texts; the doc of `PooledBuf::area` now says that the area can hold old bytes and that the caller commits only what it wrote; the config.md paragraph was checked again with the writing-plainly rules (the zstd context is explained, "is" became "contains").
+5. **No STATE.md / ROADMAP.md update and READ-02 not marked complete.** ROADMAP.md is owned by another agent in this worktree (do not touch), and STATE.md must not advance past ROADMAP. READ-02 is only partly done by this plan. The orchestrator does these updates.
 
 ## af:plain
 
@@ -114,4 +118,4 @@ None. No read path uses `Buffers` yet; plans 54-03 to 54-06 do (as planned).
 ## Self-Check: PASSED
 
 - FOUND: crates/storage-engine/src/buffers.rs
-- FOUND commits: 9245fcc3, dcc3e478, 0e84f163, 21b7e0ac, 344a627d (all ancestors of HEAD)
+- FOUND commits: 9245fcc3, dcc3e478, 0e84f163, 21b7e0ac, 344a627d, 46bd0a30, aa806eff (all ancestors of HEAD)
