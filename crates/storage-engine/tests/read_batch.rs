@@ -14,9 +14,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use storage::mem_shared::MemShared;
 use storage::{Listed, PackName, SharedPacks, SnapName};
+use storage_engine::conformance::move_pack;
 use storage_engine::{
-    BUFFER_CLASSES, Buffers, ByteClasses, Clock, DEFAULT_BUFFER_BYTES, Loc, ManualClock, ObjectId, POISON, Poison, Reader, Store, Tuning, Writer,
-    read_table,
+    BUFFER_CLASSES, Buffers, ByteClasses, Clock, DEFAULT_BUFFER_BYTES, Loc, ManualClock, ObjectId, Origin, POISON, Poison, Reader, Store, Tuning,
+    Writer, WriterId, read_table,
 };
 
 const LIMIT: Duration = Duration::from_secs(120);
@@ -43,6 +44,8 @@ struct Counting {
     armed: AtomicBool,
     reads: Mutex<Vec<(PackName, u64, usize)>>,
     flip: Mutex<Option<u64>>,
+    /// Runs once, after the first read when armed.
+    after: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Counting {
@@ -52,6 +55,7 @@ impl Counting {
             armed: AtomicBool::new(false),
             reads: Mutex::new(Vec::new()),
             flip: Mutex::new(None),
+            after: Mutex::new(None),
         })
     }
 
@@ -83,6 +87,13 @@ impl SharedPacks for Counting {
         {
             buf[(at - off) as usize] ^= 0x01;
             *flip = None;
+        }
+        drop(flip);
+        if self.armed.load(Ordering::SeqCst) {
+            let after = self.after.lock().unwrap().take();
+            if let Some(f) = after {
+                f();
+            }
         }
         Ok(n)
     }
@@ -480,5 +491,41 @@ fn a_batch_over_two_packs_is_one_pread_per_pack() {
         let read_packs: HashSet<PackName> = reads.iter().map(|(p, _, _)| *p).collect();
         assert_eq!(read_packs, packs);
         assert_eq!(reads.len(), packs.len(), "one read for each pack: {reads:?}");
+    }
+}
+
+/// IN-04: the collector moves a pack between two reads of it in one batch
+/// (the first extent is read, the next one finds no pack). The batch reads
+/// the objects of that pack again from the copy, and each id gets its bytes,
+/// with buffers that the pool poisons.
+#[test]
+fn a_pack_that_moves_between_two_reads_of_one_batch() {
+    let _dog = watchdog("a_pack_that_moves_between_two_reads_of_one_batch", LIMIT);
+    for writer in [false, true] {
+        let c = Counting::new();
+        let mut s = store(&c, Tuning::default());
+        let pool = ByteClasses::new("test", &BUFFER_CLASSES, DEFAULT_BUFFER_BYTES);
+        s.buffers = Arc::new(Buffers::new(Arc::new(Poison::new(pool, POISON))));
+        let (w, objects) = committed(&s, 32, 160);
+        let want = &objects[4..28];
+        let pack = place_of(&c.m, &want[0].0).0;
+        assert!(want.iter().all(|(id, _)| place_of(&c.m, id).0 == pack), "one pack has the batch");
+        let r = Reader::open_branch(&s, "b", false).unwrap();
+        let moved = Arc::new(Mutex::new(None));
+        let (s2, m2) = (s.clone(), Arc::clone(&moved));
+        *c.after.lock().unwrap() = Some(Box::new(move || {
+            let to = move_pack(&s2, pack, Origin { writer: WriterId(0x5eed), num: 1 }).unwrap();
+            *m2.lock().unwrap() = Some(to);
+        }));
+        c.arm();
+        let limit = (3 * KIB8) as u64;
+        let f = if writer { w.get_many_into(&ids(want), limit) } else { r.get_many_into(&ids(want), limit) };
+        let f = f.unwrap();
+        assert_bytes(&f, want);
+        let to = moved.lock().unwrap().expect("the pack moved after the first read");
+        let reads = c.reads();
+        assert_eq!(reads[0].0, pack, "writer {writer}: the first read is of the old pack");
+        assert!(reads.iter().any(|(p, _, _)| *p == to), "writer {writer}: the batch reads the copy: {reads:?}");
+        assert!(!packs_of(&c.m).contains(&pack), "the old pack is gone");
     }
 }
