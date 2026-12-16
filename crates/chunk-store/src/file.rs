@@ -396,9 +396,9 @@ impl FileWriter {
 /// again.
 ///
 /// The reader has one decoded-chunk slot: an owner of the slots of the
-/// store buffers (`ChunkStore::buffers().slots()`). It keeps at most one
-/// checked chunk that is larger than a READ, so the next READs inside that
-/// chunk use its bytes with no fetch, no hash and no copy. The forks of the
+/// store buffers (`ChunkStore::buffers().slots()`). It keeps the last few
+/// checked chunks that are larger than a READ, so the next READs inside
+/// them use their bytes with no fetch, no hash and no copy. The forks of the
 /// reader share this slot. The bytes of all slots stay under the one cap of
 /// the store buffers, so the memory of a reader is bounded and does not grow
 /// with the file size. `Buffers::none()` (the key `pools = false`) keeps
@@ -540,8 +540,8 @@ impl FileReader {
     /// with no lookup. A slot hit is a slice of the shared buffer of the slot
     /// with no fetch, no hash and no copy: its bytes passed the check when
     /// they were fetched, and memory is trusted; each fetch from a pack is
-    /// checked. Of the fetched chunks larger than `size`, the last one goes
-    /// into the slot (a share of its buffer, not a copy).
+    /// checked. Each fetched chunk larger than `size` goes into the slot (a
+    /// share of its buffer, not a copy).
     ///
     /// The bytes that the batch reads and holds are the stored bytes of the
     /// chunks the READ needs plus at most `read_gap` (64 KiB) between them,
@@ -620,10 +620,13 @@ impl FileReader {
             counts.decoded_bytes = f.decoded_bytes();
             Some(Batch::new(f))
         };
-        // Of the fetched chunks larger than the READ, the last one goes into
-        // the slot: its checked range of a shared buffer of the batch.
+        // Each fetched chunk larger than the READ goes into the slot (at most
+        // two: the chunks that the READ starts and ends in), in the order of
+        // the file: its checked range of a shared buffer of the batch. A READ
+        // can come after the READs of the next chunks, so the slot keeps a
+        // few chunks, not only the last one.
         if let Some(b) = &batch {
-            if let Some(k) = (0..ids.len()).rev().find(|&k| lens[k] > size as u64) {
+            for k in (0..ids.len()).filter(|&k| lens[k] > size as u64) {
                 self.slot.put(ids[k], b.chunk(k));
             }
         }

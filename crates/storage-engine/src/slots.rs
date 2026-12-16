@@ -1,16 +1,18 @@
 //! [`Slots`]: the decoded-chunk slots of the readers of an `App`, under one
 //! byte cap.
 //!
-//! A reader of a file keeps the last checked chunk that it read, so that the
-//! next READ that starts in the same chunk does not read and check it again.
-//! Each reader is a [`SlotOwner`] and keeps at most one chunk. The chunk is a
-//! [`SharedChunk`]: a range of a shared pooled buffer, so a second READ in
-//! flight can use the same bytes with no copy and no lock of the reader.
+//! A reader of a file keeps the last checked chunks that it read, so that the
+//! next READ that starts in one of them does not read and check it again.
+//! Each reader is a [`SlotOwner`] and keeps at most a few chunks
+//! ([`DEFAULT_SLOT_CHUNKS`]: a READ can come after the READs of the next
+//! chunks). A chunk is a [`SharedChunk`]: a range of a shared pooled buffer,
+//! so a second READ in flight can use the same bytes with no copy and no lock
+//! of the reader.
 //!
-//! The held bytes of all owners together stay at or below one cap. A put that
-//! would pass the cap first removes the least recently used chunks of other
-//! owners. An owner finds only its own chunk: there is no lookup by chunk id
-//! across owners.
+//! The held bytes of all owners together stay at or below one cap (a buffer
+//! that two chunks share counts once). A put that would pass the cap first
+//! removes the least recently used chunks. An owner finds only its own
+//! chunks: there is no lookup by chunk id across owners.
 //!
 //! The service is an entry of [`crate::Buffers`]. The key `pools = false`
 //! (`Buffers::none()`) keeps it too, with [`DEFAULT_SLOT_BYTES`]: its chunks
@@ -45,8 +47,20 @@ use pools::PooledBuf;
 /// fetch a big chunk again for each READ.
 pub const DEFAULT_SLOT_BYTES: usize = 64 << 20;
 
-/// The most chunks of one owner of [`Slots::new`].
-pub const DEFAULT_SLOT_CHUNKS: usize = 1;
+/// The most chunks of one owner of [`Slots::new`]: 8, the most request
+/// workers of a mount (on Linux; 4 on macOS).
+///
+/// An owner is the slot of one file. The READs of a file come out of order:
+/// the workers run them in parallel, and on macOS FSKit (through FUSE-T)
+/// sends a READ after the READs of the next megabytes. A kept chunk is
+/// larger than the READ, so `n` READs in flight start in at most `n` kept
+/// chunks, and an owner that keeps that many chunks still has the chunk of
+/// a late READ. With one chunk for each owner, the late READ put its chunk
+/// in place of the next one, and the READ after it fetched that chunk again
+/// (32 fetches for 14 chunks in the macOS order of plan 55-07). The byte cap
+/// stays the bound of the memory: the chunks of one owner count against it
+/// as all chunks do, and a sequential reader holds at most 8 of them.
+pub const DEFAULT_SLOT_CHUNKS: usize = 8;
 
 /// Locks `m`; a panic of another holder does not make the lock unusable (the
 /// table is consistent after each step of a holder).
@@ -165,6 +179,9 @@ impl fmt::Display for SlotStats {
 struct Entry {
     id: ObjectId,
     chunk: SharedChunk,
+    /// The address of the buffer of the chunk: two chunks of one batch read
+    /// share a buffer, which counts once.
+    buf: usize,
     /// `chunk.held_bytes()` at the put: the capacity of its buffer.
     bytes: usize,
     /// The tick of the last put or hit: the smallest is the least recently
@@ -173,12 +190,15 @@ struct Entry {
 }
 
 /// The entries, by owner id (at most the chunks per owner of the [`Slots`]
-/// for each), the count of entries and the sum of their held bytes. One lock
-/// covers all, so the cap check and the insert are one step.
+/// for each), the count of entries and the sum of the held bytes of their
+/// distinct buffers. One lock covers all, so the cap check and the insert
+/// are one step.
 #[derive(Default)]
 struct Table {
     entries: HashMap<u64, Vec<Entry>>,
     count: usize,
+    /// The entries that hold each buffer, by its address.
+    bufs: HashMap<usize, usize>,
     bytes: usize,
     tick: u64,
 }
@@ -191,17 +211,39 @@ impl Table {
         if list.is_empty() {
             self.entries.remove(&owner);
         }
-        self.count -= 1;
-        self.bytes -= e.bytes;
+        self.forget(&e);
         e.chunk
     }
 
     /// Removes every entry of `owner` and gives their chunks.
     fn remove_owner(&mut self, owner: u64) -> Vec<SharedChunk> {
         let list = self.entries.remove(&owner).unwrap_or_default();
-        self.count -= list.len();
-        self.bytes -= list.iter().map(|e| e.bytes).sum::<usize>();
+        for e in &list {
+            self.forget(e);
+        }
         list.into_iter().map(|e| e.chunk).collect()
+    }
+
+    /// The counts of an entry that left the table: its buffer stops
+    /// counting when no other entry holds it.
+    fn forget(&mut self, e: &Entry) {
+        self.count -= 1;
+        let n = self.bufs.get_mut(&e.buf).expect("a held buffer is counted");
+        *n -= 1;
+        if *n == 0 {
+            self.bufs.remove(&e.buf);
+            self.bytes -= e.bytes;
+        }
+    }
+
+    /// The bytes that a new entry of the buffer `buf` adds: 0 when another
+    /// entry holds that buffer.
+    fn adds(&self, buf: usize, held: usize) -> usize {
+        if self.bufs.contains_key(&buf) {
+            0
+        } else {
+            held
+        }
     }
 
     /// The index of the entry `id` of `owner`.
@@ -320,8 +362,8 @@ impl Slots {
     }
 }
 
-/// The slot of one reader: at most one chunk, found only through this owner.
-/// The drop removes the chunk.
+/// The slot of one reader: at most the chunks per owner of its [`Slots`],
+/// found only through this owner. The drop removes the chunks.
 pub struct SlotOwner {
     slots: Arc<Slots>,
     id: u64,
@@ -377,16 +419,18 @@ impl SlotOwner {
             if cap == 0 || held > cap {
                 Some(chunk)
             } else {
+                let buf = Arc::as_ptr(chunk.buf()) as usize;
                 // With no entry left, `held <= cap` holds.
-                while t.bytes + held > cap {
+                while t.bytes + t.adds(buf, held) > cap {
                     let (o, k) = t.oldest(None).expect("held bytes above zero are held by an entry");
                     gone.push(t.take(o, k));
                     evicted += 1;
                 }
                 let tick = t.next_tick();
-                t.bytes += held;
+                t.bytes += t.adds(buf, held);
+                *t.bufs.entry(buf).or_default() += 1;
                 t.count += 1;
-                t.entries.entry(self.id).or_default().push(Entry { id, chunk, bytes: held, tick });
+                t.entries.entry(self.id).or_default().push(Entry { id, chunk, buf, bytes: held, tick });
                 None
             }
         };
@@ -464,9 +508,9 @@ mod tests {
     }
 
     #[test]
-    fn a_put_replaces_the_entry_of_its_owner() {
+    fn a_put_replaces_the_entry_of_an_owner_of_one_chunk() {
         let b = Buffers::pooled();
-        let slots = Arc::new(Slots::new(2 << 20));
+        let slots = Arc::new(Slots::with_chunks(2 << 20, 1));
         let a = slots.owner();
         a.put(id(1), chunk(&b, 100, 1));
         let c = chunk(&b, 300 << 10, 2);
@@ -514,14 +558,72 @@ mod tests {
     #[test]
     fn a_chunk_larger_than_the_cap_is_not_kept() {
         let b = Buffers::pooled();
-        let slots = Arc::new(Slots::new(1 << 20));
+        let slots = Arc::new(Slots::with_chunks(1 << 20, 1));
         let a = slots.owner();
         a.put(id(1), chunk(&b, 100, 1));
         a.put(id(2), chunk(&b, 2 << 20, 2));
         let s = slots.stats();
         assert_eq!((s.kept, s.evicted, s.held, s.held_bytes), (1, 0, 0, 0), "only the first put is kept: {s}");
-        assert!(a.get(&id(1)).is_none(), "the old entry is gone too");
+        assert!(a.get(&id(1)).is_none(), "the old entry of an owner of one chunk is gone too");
         assert!(a.get(&id(2)).is_none());
+
+        let slots = Arc::new(Slots::new(1 << 20));
+        let a = slots.owner();
+        a.put(id(1), chunk(&b, 100, 1));
+        a.put(id(2), chunk(&b, 2 << 20, 2));
+        assert!(a.get(&id(1)).is_some(), "an owner of more chunks keeps its old entry");
+        assert!(a.get(&id(2)).is_none());
+    }
+
+    /// An owner keeps up to its count of chunks; its next put removes its
+    /// least recently used chunk, not the chunk of another owner.
+    #[test]
+    fn an_owner_keeps_its_count_of_chunks() {
+        let b = Buffers::pooled();
+        let slots = Arc::new(Slots::with_chunks(64 << 20, 3));
+        assert_eq!((slots.per_owner(), Slots::new(1).per_owner()), (3, DEFAULT_SLOT_CHUNKS));
+        let (a, other) = (slots.owner(), slots.owner());
+        other.put(id(9), chunk(&b, 100, 9));
+        for n in 1..=3 {
+            a.put(id(n), chunk(&b, 100, n));
+        }
+        assert!(a.get(&id(1)).is_some(), "1 is now newer than 2");
+        a.put(id(4), chunk(&b, 100, 4));
+        let s = slots.stats();
+        assert_eq!((s.kept, s.evicted, s.held), (5, 0, 4), "{s}");
+        assert!(a.get(&id(2)).is_none(), "2 was the least recently used chunk of the owner");
+        for n in [1, 3, 4] {
+            assert_eq!(a.get(&id(n)).expect("kept").bytes(), &[n; 100]);
+        }
+        assert_eq!(other.get(&id(9)).expect("the other owner keeps its chunk").bytes(), &[9; 100]);
+        a.put(id(3), chunk(&b, 200, 33));
+        assert_eq!(a.get(&id(3)).unwrap().len(), 200, "a put of a held id replaces it");
+        assert_eq!(slots.stats().held, 4);
+        a.clear();
+        let s = slots.stats();
+        assert_eq!((s.held, s.held_bytes), (1, 192 << 10), "the clear removes all chunks of the owner: {s}");
+    }
+
+    /// Two chunks of one buffer (the two big chunks of one batch read) count
+    /// the buffer once, and the buffer stops counting with its last chunk.
+    #[test]
+    fn a_shared_buffer_counts_once() {
+        let b = Buffers::pooled();
+        let mut buf = b.take(4096);
+        buf.extend_from_slice(&[7; 4096]);
+        let buf = Arc::new(buf);
+        let cap = buf.capacity();
+        let slots = Arc::new(Slots::new(cap));
+        let a = slots.owner();
+        a.put(id(1), SharedChunk::new(Arc::clone(&buf), 0..2048));
+        a.put(id(2), SharedChunk::new(Arc::clone(&buf), 2048..4096));
+        let s = slots.stats();
+        assert_eq!((s.kept, s.evicted, s.held, s.held_bytes), (2, 0, 2, cap as u64), "{s}");
+        assert!(a.get(&id(1)).is_some() && a.get(&id(2)).is_some());
+        let x = slots.owner();
+        x.put(id(3), chunk(&b, 100, 3));
+        let s = slots.stats();
+        assert_eq!((s.evicted, s.held, s.held_bytes), (2, 1, cap as u64), "the buffer went with both chunks: {s}");
     }
 
     #[test]

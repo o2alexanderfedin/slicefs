@@ -278,7 +278,8 @@ fn small_chunks_never_use_the_slot() {
         offset += small as u64;
     }
     let st = slots.stats();
-    assert!(st.kept > 0 && st.hits > 0 && st.held == 1, "4 KiB READs: {st}");
+    assert!(st.kept > 0 && st.hits > 0, "4 KiB READs: {st}");
+    assert_eq!(st.held as usize, storage_engine::DEFAULT_SLOT_CHUNKS, "a reader keeps its last chunks: {st}");
 }
 
 /// CONTEXT [Slot] busy slot: a fork shares the slot of its reader, so a
