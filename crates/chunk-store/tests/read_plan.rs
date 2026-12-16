@@ -329,9 +329,9 @@ fn read_counters_bound_the_copies() {
             let d = delta(before, s.read_counters());
             assert_eq!(d.reads, 1);
             assert!(d.preads >= 1, "{name} at {offset}: {d:?}");
-            // The head and the tail chunk: the slot is only for a chunk
-            // larger than the READ, so the head chunk is fetched again.
-            assert!(d.extent_bytes <= READ as u64 + 2 * max, "{name} at {offset}: {d:?}");
+            // The tail chunk; the head chunk comes from the slot (review
+            // IN-08 of plan 55-07: the Phase 54 bound).
+            assert!(d.extent_bytes <= READ as u64 + max, "{name} at {offset}: {d:?}");
             assert!(d.copied_bytes <= 2 * max, "{name} at {offset}: {d:?}");
             if *name == "noise" {
                 assert_eq!(d.decoded_bytes, 0, "{name} at {offset}: {d:?}");
@@ -343,12 +343,19 @@ fn read_counters_bound_the_copies() {
         let t = delta(start, s.read_counters());
         let mib = data.len() as u64 / MIB as u64;
         println!(
-            "READ COUNTERS {name} per MiB: preads={} extent_bytes={} decoded_bytes={} copied_bytes={}",
+            "READ COUNTERS {name} per MiB: preads={} extent_bytes={} decoded_bytes={} copied_bytes={} decodes={}",
             t.preads / mib,
             t.extent_bytes / mib,
             t.decoded_bytes / mib,
-            t.copied_bytes / mib
+            t.copied_bytes / mib,
+            t.decodes
         );
+        // Review IN-08 of plan 55-07: a sequential read fetches each chunk
+        // of the default profile once (the chunk that a READ ends in comes
+        // from the slot for the next READ), as in Phase 54.
+        let mut chunks = 0u64;
+        for_each_entry(&s, *key, |_, _| chunks += 1).unwrap();
+        assert_eq!(t.decodes, chunks, "{name}: each chunk once");
     }
 }
 
@@ -398,7 +405,8 @@ fn interleaved_files_read_at_most_the_needed_chunks_plus_read_gap() {
             };
             assert!(out.to_vec() == want(data, offset, READ), "at {offset}");
             let d = delta(before, s.read_counters());
-            let bound = READ as u64 + 2 * max + gap;
+            let chunks = if sequential { 1 } else { 2 };
+            let bound = READ as u64 + chunks * max + gap;
             assert_eq!(d.decoded_bytes, 0, "noise is stored as it is");
             // The batch holds its extent buffers (and no decode buffer).
             assert!(d.extent_bytes <= bound, "sequential {sequential} at {offset}: {d:?}, bound {bound}");
