@@ -4,13 +4,13 @@
 #    the data sets, the timing rows, strace and perf.
 # 2. run-macos.sh (FSKit through FUSE-T on this host): the same data sets,
 #    the timing rows, `sample`.
-# 3. make-tables.py: the markdown tables, written into
-#    docs/research/slicefs-vs-direct-disk.md and <raw>/tables.md.
+# 3. make-tables.py writes <raw>/tables.md; make-report.py writes the whole
+#    report docs/research/slicefs-vs-direct-disk.md from the raw output.
 # The two platforms run one after the other, never at the same time.
 #
 # usage: scripts/bench/vs-direct/run-all.sh [--quick] [--rounds N] [--keep-volume]
 #   --quick        1 round, 32 MiB files, 300 small files (a fast check of the
-#                  scripts; raw output in raw-quick, the document is not changed)
+#                  scripts; raw output in raw-quick, the report is not changed)
 #   --rounds N     rounds of timing rows on both platforms (default 4)
 #   --keep-volume  keep the cargo target volume of the Linux part
 set -euo pipefail
@@ -32,9 +32,9 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 "$HERE/run-linux.sh" ${QUICK[@]+"${QUICK[@]}"} ${ROUNDS[@]+"${ROUNDS[@]}"} ${KEEP[@]+"${KEEP[@]}"} --work "$WORK" --raw "$RAW"
 "$HERE/run-macos.sh" ${QUICK[@]+"${QUICK[@]}"} ${ROUNDS[@]+"${ROUNDS[@]}"} --data "$WORK/data" --raw "$RAW"
-if [ ${#QUICK[@]} = 1 ]; then
-  python3 -I "$HERE/make-tables.py" "$RAW"
-else
-  python3 -I "$HERE/make-tables.py" "$RAW" --doc "$REPO/docs/research/slicefs-vs-direct-disk.md"
+python3 -I "$HERE/make-tables.py" "$RAW"
+if [ ${#QUICK[@]} = 0 ]; then
+  # Step 2 of "How to reproduce": the whole report, from the raw output only.
+  python3 -I "$HERE/make-report.py" "$RAW"
 fi
 echo "tables: $RAW/tables.md"

@@ -263,6 +263,7 @@ sample_pass() {
 
 main() {
   if [ "$BUILD" = 1 ]; then
+    command -v cargo >/dev/null || PATH="$HOME/.cargo/bin:$PATH"
     (cd "$REPO" && run 2400 cargo build -q --release -p slicefs-cli) || { echo "FAIL=build"; return 1; }
   fi
   [ -x "$B" ] || { echo "FAIL=no_binary"; return 1; }
@@ -307,6 +308,6 @@ main; rc=$?
 { kill $LOADP; wait $LOADP; } 2>/dev/null
 cat "$WORK/load.txt" >> "$OUTF" 2>/dev/null
 # No host path in the raw files.
-sed -i '' -e "s#$WORK#<work>#g" -e "s#$HOME#~#g" "$OUTF" "$PROFF" 2>/dev/null
+sed -i '' -e "s#$WORK#<work>#g" -e "s#$DATA#<data>#g" -e "s#$REPO#<repo>#g" -e "s#$HOME#~#g" "$OUTF" "$PROFF" 2>/dev/null
 echo "raw output: $RAW (rc=$rc)"
 exit $rc

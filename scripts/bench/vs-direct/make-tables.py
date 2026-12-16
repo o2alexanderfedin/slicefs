@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Turn the raw output of the vs-direct benchmark into markdown tables.
 
-usage: python3 -I scripts/bench/vs-direct/make-tables.py RAWDIR [--doc DOC] [--check]
+usage: python3 -I scripts/bench/vs-direct/make-tables.py RAWDIR [--check]
 
   RAWDIR   the raw dir of run-linux.sh / run-macos.sh (linux-raw.txt,
            linux-prof.txt, prof/*.folded.gz, macos-raw.txt, macos-prof.txt)
-  --doc    replace each generated block of DOC (between the lines
-           <!-- generated:NAME begin --> and <!-- generated:NAME end -->)
-  --check  do not write; exit 1 if DOC or RAWDIR/tables.md is not up to date
+  --check  do not write; exit 1 if RAWDIR/tables.md is not up to date
 
-It always writes RAWDIR/tables.md (all blocks), except with --check.
+It writes RAWDIR/tables.md (all table blocks). make-report.py uses build()
+of this file for the tables of the report; only make-report.py writes the
+report.
 Medians and ranges are over the rounds. A ratio is SliceFS time / direct
 time of the same round, so its median is the median of the paired ratios.
 Python 3 standard library only.
@@ -45,31 +45,24 @@ FUSE_FLOOR = {
     "read": {"wall_ms_mib": 1000 / 2497, "cpu_ms_mib": 0.35},
 }
 
-# Steps of the cost breakdown. Each perf or sample stack is walked from the
-# leaf to the root; the first frame that matches a strong pattern gives the
-# step. When no frame matches a strong pattern, the first weak (kernel or
-# libc) match gives it. Order of the list = order of the test of one frame.
-STEPS = [
-    ("hash", "Hashing (BLAKE3)", r"blake3"),
-    ("zstd", "Compression or decompression (zstd)", r"zstd|ZSTD|HIST_count|FSE_|HUF_"),
-    ("chunk", "Chunking (FastCDC)", r"fastcdc|cut_gear|[Cc]hunker"),
-    ("index", "Index lookup", r"storage_engine::index|5index|Index4find|Index>::find|::lookup|from_buffer|10from_buffer"),
-    ("wal", "Write log (WAL) and fsync", r"oplog|::wal|3wal|per_op|journal|7journal"),
-    ("reply", "Reply to the kernel", r"fuser::reply|5reply|ReplyData|data_iov|ResponseSlices|send_reply|reply_raw"),
-    ("fuse", "FUSE round trip (request receive, dispatch)", r"fuser::channel|7channel|fuser::session|7session|fuser::request|7request|fuser::ll|Request>::dispatch|dispatch_req"),
-    ("pack", "Pack I/O, copies and metadata", r"storage_engine|14storage_engine|chunk_store|11chunk_store|pack|metadata|8metadata|prolly|6prolly|manifest|load_node|slicefs::|7slicefs"),
-    ("mem", "Memory (alloc, free, page faults)", r"malloc|free|realloc|mmap|munmap|madvise|page_fault|exc_page_fault|clear_page|_platform_bzero|__rust_alloc|__rust_dealloc|alloc::alloc"),
-]
-WEAK = [
-    ("fuse", r"fuse_dev|fuse_|/dev/fuse"),
-    ("pack", r"pread|pwrite|vfs_read|vfs_write|filemap|copy_user|copy_to_user|copy_from_user|ext4|btrfs|ovl_|xfs_|memcpy|memmove|_platform_memmove"),
-    ("wal", r"fsync|fdatasync|sync_file_range"),
-    ("thread", r"futex|schedule|__psynch|pthread_cond|__ulock|swtch|sched_yield|try_to_wake_up"),
-]
-STEP_NAMES = dict((k, n) for k, n, _ in STEPS)
-STEP_NAMES["thread"] = "Thread hand-off (futex, scheduler)"
-STEP_NAMES["other"] = "Not attributed"
-STEP_ORDER = ["fuse", "chunk", "hash", "zstd", "index", "wal", "pack", "reply", "mem", "thread", "other"]
+# Steps of the cost breakdown: the fixed map in steps.tsv (next to this file).
+def load_steps(path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "steps.tsv")):
+    strong, weak, names = [], [], {}
+    for line in open(path, encoding="utf-8"):
+        if line.startswith("#") or not line.strip():
+            continue
+        step, kind, name, rx = (line.rstrip("\n").split("\t") + ["", "", "", ""])[:4]
+        if name:
+            names[step] = name
+        if kind == "strong":
+            strong.append((step, re.compile(rx)))
+        elif kind == "weak":
+            weak.append((step, re.compile(rx)))
+    names.setdefault("other", "Other (no step matched)")
+    return strong, weak, names
+
+
+STRONG, WEAKR, STEP_NAMES = load_steps()
 # Leaf frames of a thread that waits (macOS `sample` counts waiting threads).
 MAC_WAIT = re.compile(r"^(__psynch_cvwait|__ulock_wait2?|kevent\w*|__select\w*|mach_msg\w*|__workq_kernreturn|"
                       r"__semwait_signal|__recvfrom\w*|__accept\w*|poll|__wait4\w*|__sigsuspend\w*|__open\w*|read|recv\w*)$")
@@ -288,8 +281,6 @@ def tree_table(pl, tree_mib):
 
 
 # ---- profiles ---------------------------------------------------------------
-STRONG = [(k, re.compile(p)) for k, _, p in STEPS]
-WEAKR = [(k, re.compile(p)) for k, p in WEAK]
 
 
 def classify(frames):
@@ -435,7 +426,8 @@ def mem_callers(samples, mac, n=4):
         c[u[:90]] += k
     if not tot:
         return None
-    return ", ".join(f"`{name}` {v * 100 / tot:.0f}%" for name, v in c.most_common(n))
+    top = sorted(c.items(), key=lambda kv_: (-kv_[1], kv_[0]))[:n]
+    return ", ".join(f"`{name}` {v * 100 / tot:.0f}%" for name, v in top)
 
 
 def breakdown(pl, prof_samples, mac, op, s):
@@ -458,9 +450,7 @@ def breakdown(pl, prof_samples, mac, op, s):
     if mac:
         lines.append(f"| FUSE-T processes CPU (not profiled) | - | {fmt(med(pl.cpu_per(s, op, 'slicefs', 'fcpu')), 3)} | measured |")
     lines.append(f"| Daemon CPU, all steps | 100% | {fmt(dcpu, 3)} | measured |")
-    for k in STEP_ORDER:
-        if k not in sh:
-            continue
+    for k in sorted(sh, key=lambda x: (-sh[x], x)):
         if mac:
             lines.append(f"| - {STEP_NAMES[k]} | {sh[k] * 100:.1f}% | - | sample: on CPU or in a system call |")
             continue
@@ -498,8 +488,8 @@ def top_steps(prof_samples, mac, op, s, n=3):
     if not smp:
         return None
     sh, _ = shares(smp, mac)
-    best = sorted(sh.items(), key=lambda kv_: -kv_[1])[:n]
-    return ", ".join(f"{STEP_NAMES[k].split(' (')[0].lower()} {v * 100:.0f}%" for k, v in best)
+    best = sorted(sh.items(), key=lambda kv_: (-kv_[1], kv_[0]))[:n]
+    return ", ".join(f"{STEP_NAMES[k].split(' (')[0]} {v * 100:.0f}%" for k, v in best)
 
 
 def plat_phrase(pl, s, op):
@@ -511,100 +501,12 @@ def plat_phrase(pl, s, op):
     return f"{r:.2f}x the time ({fmt(med(pl.rate(s, op, 'direct')))} against {fmt(med(pl.rate(s, op, 'slicefs')))} {unit(op)})"
 
 
-def worse_list(plats, lprof, mprof):
-    out = []
-    for op, label in OPS + TREE_OPS:
-        sets = [("tree", "small files")] if op.startswith("tree") else SETS
-        for s, sname in sets:
-            parts, slower = [], False
-            for p, n in PLATS:
-                pl = plats.get(p)
-                ph = plat_phrase(pl, s, op)
-                if ph:
-                    parts.append(f"{n}: {ph}")
-                    slower = slower or med(pl.ratio(s, op)) > 1.1
-            if not slower:
-                continue
-            line = f"- **{label}, {sname}.** SliceFS needs " + "; ".join(parts) + "."
-            pl = plats.get("linux")
-            if pl and pl.get(s, op, "slicefs"):
-                u = "ms per file" if s == "tree" else "ms per MiB"
-                line += (f" Linux CPU: {fmt(med(pl.cpu_per(s, op, 'slicefs', 'total')), 2)} {u} (daemon + client) against "
-                         f"{fmt(med(pl.cpu_per(s, op, 'direct', 'total')), 2)} {u} (direct client).")
-            ts = top_steps(lprof, False, op, s)
-            if ts:
-                line += f" Largest steps of the daemon CPU (Linux perf): {ts}."
-            ts = top_steps(mprof, True, op, s)
-            if ts:
-                line += f" (macOS sample, busy threads, with time blocked in system calls: {ts}.)"
-            out.append(line)
-    # memory and the write log
-    pl = plats.get("linux")
-    if pl:
-        w = [h for s, _ in SETS for op in ("cold_write", "warm_write", "overwrite") for h in pl.hwm(s, op)]
-        r = [h for s, _ in SETS for op in ("cold_read", "warm_read") for h in pl.hwm(s, op)]
-        out.append(f"- **Memory.** Direct access has no daemon. The SliceFS daemon peak RSS (resident memory) on Linux: "
-                   f"{rng(w)} MiB in the write steps and {rng(r)} MiB in the read steps.")
-    for p, n in PLATS:
-        pl = plats.get(p)
-        if not pl:
-            continue
-        bits = []
-        for s, sname in SETS:
-            d, sl = pl.space_kib(s, "direct", "after_fsync"), pl.space_kib(s, "slicefs", "after_fsync")
-            if d and sl:
-                bits.append(f"{sname}: {fmt(med(sl) / 1024)} MiB against {fmt(med(d) / 1024)} MiB direct")
-        if bits:
-            out.append(f"- **Space before the commit ({n}).** Right after the fsync of 2 files, the write log also holds the data: "
-                       + "; ".join(bits) + ".")
-    return "\n".join(out)
-
-
-def better_list(plats):
-    out = []
-    for op, label in OPS + TREE_OPS:
-        sets = [("tree", "small files")] if op.startswith("tree") else SETS
-        for s, sname in sets:
-            parts, faster = [], False
-            for p, n in PLATS:
-                pl = plats.get(p)
-                ph = plat_phrase(pl, s, op)
-                if ph:
-                    parts.append(f"{n}: {ph}")
-                    faster = faster or med(pl.ratio(s, op)) < 0.9
-            if faster:
-                out.append(f"- **{label}, {sname}.** SliceFS needs " + "; ".join(parts) + ".")
-    for s, sname in SETS:
-        parts = []
-        for p, n in PLATS:
-            pl = plats.get(p)
-            if not pl:
-                continue
-            d, sl = pl.space_kib(s, "direct", "after_snapshot"), pl.space_kib(s, "slicefs", "after_snapshot_unmount")
-            logical = [float(x["logical_mib"]) for x in pl.space if x["set"] == s and x["state"] == "after_snapshot_unmount"]
-            if d and sl and logical:
-                one = med(logical) / 4
-                parts.append(f"{n}: {fmt(med(sl) / 1024)} MiB against {fmt(med(d) / 1024)} MiB direct "
-                             f"({med(sl) / med(d):.2f}x; {med(sl) / 1024 / one:.2f} MiB per MiB of unique data)")
-        if parts:
-            out.append(f"- **Space, {sname} data: 2 files with the same content plus a snapshot of both "
-                       f"(4 logical copies).** " + "; ".join(parts) + ".")
-    parts = []
-    for p, n in PLATS:
-        pl = plats.get(p)
-        if pl:
-            d, sl = pl.space_kib("tree", "direct", "after_sync"), pl.space_kib("tree", "slicefs", "after_unmount")
-            if d and sl:
-                parts.append(f"{n}: {fmt(med(sl) / 1024, 1)} MiB against {fmt(med(d) / 1024, 1)} MiB direct ({med(sl) / med(d):.2f}x)")
-    if parts:
-        out.append("- **Space, small files (after unmount).** " + "; ".join(parts) + ".")
-    return "\n".join(out)
-
-
 def info_block(info, host):
     keep = [l for l in host + info if l.startswith(("COMMIT", "CMD", "HOST", "HOSTOS", "DOCKER", "DATA", "== "))]
     loads = [l for l in host + info if l.startswith("LOAD")]
     fails = [l for l in info if l.startswith(("FAIL", "CONTENT_MISMATCH"))]
+    # No host path in the report: the dir arguments become <dir>.
+    keep = [re.sub(r"(--(?:data|raw|work) )(.*?)(?= --|$)", r"\1<dir>", l) for l in keep]
     out = ["```text"] + keep
     if loads:
         out.append(f"LOAD samples: {len(loads)}; first: {loads[0]}; last: {loads[-1]}")
@@ -613,15 +515,8 @@ def info_block(info, host):
     return "\n".join(out)
 
 
-def main(argv):
-    if not argv or argv[0] in ("-h", "--help"):
-        print(__doc__)
-        return 0 if argv else 2
-    raw = argv[0]
-    doc = None
-    check = "--check" in argv
-    if "--doc" in argv:
-        doc = argv[argv.index("--doc") + 1]
+def build(raw):
+    """Load RAWDIR; return (blocks, plats, infos, host, lprof, mprof)."""
     plats, infos = {}, {}
     for p, _ in PLATS:
         rows, space, mem, info = load_raw(os.path.join(raw, f"{p}-raw.txt"))
@@ -644,8 +539,6 @@ def main(argv):
 
     blocks = collections.OrderedDict()
     blocks["summary"] = summary_table(plats)
-    blocks["better"] = better_list(plats)
-    blocks["worse"] = worse_list(plats, lprof, mprof)
     for p, n in PLATS:
         if p in plats:
             blocks[f"detail-{p}"] = detail_table(plats[p])
@@ -660,33 +553,24 @@ def main(argv):
                 blocks[f"break-{p}-{op}-{s}"] = f"**{n}: {label}**\n\n" + b
     if lstrace:
         blocks["syscalls-linux"] = syscall_table(lstrace)
+    return blocks, plats, infos, host, lprof, mprof
 
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if argv else 2
+    raw = argv[0]
+    blocks = build(raw)[0]
     text = "".join(f"<!-- generated:{k} begin -->\n{v}\n<!-- generated:{k} end -->\n\n" for k, v in blocks.items())
-    rc = 0
     tpath = os.path.join(raw, "tables.md")
-    if check:
+    if "--check" in argv:
         if not os.path.exists(tpath) or open(tpath, encoding="utf-8").read() != text:
             print(f"not up to date: {tpath}")
-            rc = 1
-    else:
-        open(tpath, "w", encoding="utf-8").write(text)
-    if doc:
-        src = open(doc, encoding="utf-8").read()
-        new = src
-        for k, v in blocks.items():
-            rx = re.compile(rf"(<!-- generated:{re.escape(k)} begin -->\n).*?(\n<!-- generated:{re.escape(k)} end -->)", re.S)
-            new = rx.sub(lambda m: m.group(1) + v + m.group(2), new)
-        missing = [k for k in re.findall(r"<!-- generated:(\S+) begin -->", src) if k not in blocks]
-        if missing:
-            print("blocks in the doc with no data:", " ".join(missing))
-            rc = 1
-        if check:
-            if new != src:
-                print(f"not up to date: {doc}")
-                rc = 1
-        elif new != src:
-            open(doc, "w", encoding="utf-8").write(new)
-    return rc
+            return 1
+        return 0
+    open(tpath, "w", encoding="utf-8").write(text)
+    return 0
 
 
 if __name__ == "__main__":

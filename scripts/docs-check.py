@@ -57,6 +57,12 @@ FLAGS_OTHER = {
     "--security-opt": "docker run",
     "--ignore-missing": "sha256sum and shasum",
     "--failed": "gh run rerun",
+    "--quick": "scripts/bench/vs-direct (run-all.sh, run-linux.sh, run-macos.sh)",
+    "--rounds": "scripts/bench/vs-direct (run-all.sh, run-linux.sh, run-macos.sh)",
+    "--data": "scripts/bench/vs-direct/run-macos.sh",
+    "--raw": "scripts/bench/vs-direct (run-linux.sh, run-macos.sh)",
+    "--work": "scripts/bench/vs-direct (run-linux.sh, run-macos.sh)",
+    "--check": "scripts/bench/vs-direct/make-report.py",
 }
 # Flags of other programs that are also plausible wrong slicefs flags (for
 # example `slicefs root list --format json`). Each is accepted only when its
