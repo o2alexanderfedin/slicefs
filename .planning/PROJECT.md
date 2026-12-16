@@ -223,7 +223,8 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 | Long tests (`crash.yml`) do not gate a merge; the in-process crash suite runs on each PR (owner, 2026-12-10) | Fast PR gates; the nightly run on `develop` and a green run before each release are the net | ✓ Good |
 | Pack retention rule O1 Freeze (v2.6, OBJ-08, 2026-12-11) | A pack stays whole while a kept snapshot names it; the collector never rewrites it | ✓ Good |
 | Homebrew formula in the slicefs repository; macOS binary unsigned until 2027-11-18 (owner, 2026-12-13) | No separate tap repository; no Apple Developer ID yet (#191) | ✓ Done |
-| Store format 11 of v2.6.0 is the base for all later releases (owner, 2026-12-14) | First release with users; later releases read it or convert it (#156) | — Pending (#156) |
+| Store format 11 of v2.6.0 is the base for all later releases (owner, 2026-12-14) | First release with users; later releases read it or convert it (#156) | ✓ Done (Phase 52) |
+| Store format 11 frozen: fixture store-v11 made once by the v2.6.0 release binary; each later release reads it or converts it; CI checks it on each PR (Phase 52, 2026-12-15) | The promise of #156 in README and store-format.md; FMT-01..03 | ✓ Good |
 | Tag ruleset 29175082 disabled (owner, 2026-12-14) | GitHub refused the Actions app as a bypass actor on a personal-account repository | — Pending; off until the owner enables it |
 | No override for VT-02 and VT-03 at the v2.6 close (owner, 2026-12-15) | Tests must not wait real time | — Pending; next milestone (#632, #451, #466) |
 
