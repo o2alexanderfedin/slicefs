@@ -17,7 +17,7 @@
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A pool of items of type `T`.
@@ -265,17 +265,48 @@ pub trait BufferPool: Shrink {
 /// The counters of a [`BufferPool`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BufferStats {
-    /// The counters of a pool of items; `held` is the count of idle buffers.
+    /// The counters of a pool of items, for every take and give (the big
+    /// buffers too); `held` is the count of idle buffers of the classes.
     pub pool: PoolStats,
-    /// The sum of the capacities of the idle buffers.
+    /// The sum of the capacities of the idle buffers of the classes.
     pub held_bytes: u64,
-    /// The most bytes of idle buffers that the pool keeps.
+    /// The most bytes of idle buffers of the classes that the pool keeps.
     pub cap_bytes: u64,
+    /// The buffers above the largest class ([`ByteClasses::with_big`]).
+    pub big: BigStats,
 }
 
 impl fmt::Display for BufferStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} held_bytes={}", self.pool, self.held_bytes)
+        write!(f, "{} held_bytes={}", self.pool, self.held_bytes)?;
+        if self.big.cap_bytes > 0 {
+            write!(f, " big {}", self.big)?;
+        }
+        Ok(())
+    }
+}
+
+/// The counters of the big buffers of a [`ByteClasses`]: the buffers above
+/// its largest class.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BigStats {
+    /// `hits`: takes that reused an idle big buffer; `misses`: new big
+    /// buffers (each one a malloc); `returns`: big buffers kept idle;
+    /// `dropped_at_cap`: big buffers freed; `held`: idle big buffers.
+    pub pool: PoolStats,
+    /// The sum of the capacities of the idle big buffers.
+    pub held_bytes: u64,
+    /// The most bytes of idle big buffers that the pool keeps.
+    pub cap_bytes: u64,
+    /// The sum of the capacities of the big buffers out of the pool now.
+    pub live_bytes: u64,
+    /// The most `live_bytes` so far.
+    pub live_peak: u64,
+}
+
+impl fmt::Display for BigStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} held_bytes={} live_peak={}", self.pool, self.held_bytes, self.live_peak)
     }
 }
 
@@ -297,11 +328,22 @@ impl Idle {
 ///
 /// A take of `min_len` uses the smallest class whose limit is at least
 /// `min_len`: an idle buffer of that class, else a new buffer with the
-/// capacity of the class limit. A take above the largest class makes a new
-/// buffer of `min_len`. A buffer given back goes to the largest class whose
-/// limit is at most its capacity. A buffer above the largest class (for
-/// example one that grew to hold a 16 MiB chunk) or below the smallest class
-/// is dropped, and so is a buffer that would put the idle bytes past the cap.
+/// capacity of the class limit. A buffer given back goes to the largest class
+/// whose limit is at most its capacity. A buffer below the smallest class is
+/// dropped, and so is a buffer that would put the idle bytes past the cap.
+///
+/// A take above the largest class is a big buffer (for example one for a
+/// 16 MiB chunk). With no big set (the default) it is a new buffer of
+/// `min_len`, dropped when it comes back. With a big set
+/// ([`ByteClasses::with_big`]) it is the smallest idle big buffer that is
+/// large enough, else a new one with a capacity of the next power of two,
+/// and at least the capacity of the largest big buffer made so far; it
+/// comes back to the set. So the big buffers soon have one size (that of
+/// the largest chunk), each one fits every big take, and a new one is made
+/// only when all are in use: a long read reuses a few big buffers in place
+/// of a malloc and a free for each big chunk. An allocator can keep the
+/// freed blocks, and the memory then grows with the count of reads (the
+/// macOS allocator does so, plan 55-07).
 pub struct ByteClasses {
     name: &'static str,
     /// The class limits, ascending.
@@ -312,6 +354,41 @@ pub struct ByteClasses {
     misses: AtomicU64,
     returns: AtomicU64,
     dropped_at_cap: AtomicU64,
+    /// The most bytes of idle big buffers (0: no big set).
+    big_cap_bytes: usize,
+    big: Mutex<BigIdle>,
+    big_hits: AtomicU64,
+    big_misses: AtomicU64,
+    big_returns: AtomicU64,
+    big_dropped: AtomicU64,
+    big_live: AtomicU64,
+    big_peak: AtomicU64,
+    /// The capacity of the largest big buffer made so far: a new big buffer
+    /// has at least this capacity.
+    big_size: AtomicUsize,
+}
+
+/// The idle big buffers of a [`ByteClasses`] and the sum of their
+/// capacities.
+#[derive(Default)]
+struct BigIdle {
+    bufs: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+impl BigIdle {
+    /// Removes the idle buffer `k` and gives it.
+    fn take(&mut self, k: usize) -> Vec<u8> {
+        let b = self.bufs.swap_remove(k);
+        self.bytes -= b.capacity();
+        b
+    }
+
+    /// The index of the smallest idle buffer with a capacity of at least
+    /// `min_len`, or of the smallest one with `min_len` 0.
+    fn smallest(&self, min_len: usize) -> Option<usize> {
+        (0..self.bufs.len()).filter(|&k| self.bufs[k].capacity() >= min_len).min_by_key(|&k| self.bufs[k].capacity())
+    }
 }
 
 impl ByteClasses {
@@ -330,7 +407,84 @@ impl ByteClasses {
             misses: AtomicU64::new(0),
             returns: AtomicU64::new(0),
             dropped_at_cap: AtomicU64::new(0),
+            big_cap_bytes: 0,
+            big: Mutex::new(BigIdle::default()),
+            big_hits: AtomicU64::new(0),
+            big_misses: AtomicU64::new(0),
+            big_returns: AtomicU64::new(0),
+            big_dropped: AtomicU64::new(0),
+            big_live: AtomicU64::new(0),
+            big_peak: AtomicU64::new(0),
+            big_size: AtomicUsize::new(0),
         }
+    }
+
+    /// This pool with a big set that keeps at most `cap_bytes` of idle big
+    /// buffers (the buffers above the largest class). A big buffer that
+    /// comes back to a full set frees smaller idle big buffers to make room,
+    /// or is freed itself when they are not enough.
+    pub fn with_big(mut self, cap_bytes: usize) -> Self {
+        self.big_cap_bytes = cap_bytes;
+        self
+    }
+
+    /// A take above the largest class with a big set.
+    fn take_big(&self, min_len: usize) -> Vec<u8> {
+        let reused = {
+            let mut big = lock(&self.big);
+            big.smallest(min_len).map(|k| big.take(k))
+        };
+        let buf = match reused {
+            Some(buf) => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                self.big_hits.fetch_add(1, Ordering::Relaxed);
+                buf
+            }
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                self.big_misses.fetch_add(1, Ordering::Relaxed);
+                let size = min_len.checked_next_power_of_two().unwrap_or(min_len);
+                let size = size.max(self.big_size.fetch_max(size, Ordering::Relaxed));
+                Vec::with_capacity(size)
+            }
+        };
+        let live = self.big_live.fetch_add(buf.capacity() as u64, Ordering::Relaxed) + buf.capacity() as u64;
+        self.big_peak.fetch_max(live, Ordering::Relaxed);
+        buf
+    }
+
+    /// A give of a buffer above the largest class with a big set.
+    fn give_big(&self, buf: Vec<u8>) {
+        let cap = buf.capacity();
+        // A buffer that grew after its take counts its new capacity; the
+        // count does not go below 0.
+        let _ = self.big_live.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |l| Some(l.saturating_sub(cap as u64)));
+        let mut freed: Vec<Vec<u8>> = Vec::new();
+        let kept = {
+            let mut big = lock(&self.big);
+            let smaller: usize = big.bufs.iter().map(Vec::capacity).filter(|&c| c < cap).sum();
+            if cap <= self.big_cap_bytes && big.bytes - smaller + cap <= self.big_cap_bytes {
+                while big.bytes + cap > self.big_cap_bytes {
+                    let k = big.smallest(0).expect("smaller idle buffers make the room");
+                    freed.push(big.take(k));
+                }
+                big.bytes += cap;
+                big.bufs.push(buf);
+                None
+            } else {
+                Some(buf)
+            }
+        };
+        let dropped = freed.len() as u64 + u64::from(kept.is_some());
+        if kept.is_none() {
+            self.returns.fetch_add(1, Ordering::Relaxed);
+            self.big_returns.fetch_add(1, Ordering::Relaxed);
+        }
+        self.dropped_at_cap.fetch_add(dropped, Ordering::Relaxed);
+        self.big_dropped.fetch_add(dropped, Ordering::Relaxed);
+        // The frees after the unlock.
+        drop(freed);
+        drop(kept);
     }
 }
 
@@ -342,8 +496,15 @@ impl Shrink for ByteClasses {
     fn shrink_to(&self, keep: usize) -> usize {
         let mut freed = Vec::new();
         {
+            // The big buffers first: they free the most bytes.
+            let mut big = lock(&self.big);
             let mut idle = lock(&self.idle);
-            let mut count = idle.count();
+            let mut count = idle.count() + big.bufs.len();
+            while count > keep && !big.bufs.is_empty() {
+                let k = (0..big.bufs.len()).max_by_key(|&k| big.bufs[k].capacity()).expect("not empty");
+                freed.push(big.take(k));
+                count -= 1;
+            }
             // The largest class first: it frees the most bytes.
             for c in (0..self.classes.len()).rev() {
                 while count > keep {
@@ -362,6 +523,9 @@ impl Shrink for ByteClasses {
 impl BufferPool for ByteClasses {
     fn take(&self, min_len: usize) -> Vec<u8> {
         let Some(c) = self.classes.iter().position(|&limit| limit >= min_len) else {
+            if self.big_cap_bytes > 0 {
+                return self.take_big(min_len);
+            }
             self.misses.fetch_add(1, Ordering::Relaxed);
             return Vec::with_capacity(min_len);
         };
@@ -387,6 +551,9 @@ impl BufferPool for ByteClasses {
 
     fn give(&self, buf: Vec<u8>) {
         let cap = buf.capacity();
+        if self.big_cap_bytes > 0 && cap > self.classes[self.classes.len() - 1] {
+            return self.give_big(buf);
+        }
         let class = self.classes.iter().rposition(|&limit| limit <= cap);
         let kept = match class {
             Some(c) if cap <= self.classes[self.classes.len() - 1] => {
@@ -426,6 +593,29 @@ impl BufferPool for ByteClasses {
             },
             held_bytes,
             cap_bytes: self.cap_bytes as u64,
+            big: self.big_stats(),
+        }
+    }
+}
+
+impl ByteClasses {
+    fn big_stats(&self) -> BigStats {
+        let (held, held_bytes) = {
+            let big = lock(&self.big);
+            (big.bufs.len() as u64, big.bytes as u64)
+        };
+        BigStats {
+            pool: PoolStats {
+                hits: self.big_hits.load(Ordering::Relaxed),
+                misses: self.big_misses.load(Ordering::Relaxed),
+                returns: self.big_returns.load(Ordering::Relaxed),
+                dropped_at_cap: self.big_dropped.load(Ordering::Relaxed),
+                held,
+            },
+            held_bytes,
+            cap_bytes: self.big_cap_bytes as u64,
+            live_bytes: self.big_live.load(Ordering::Relaxed),
+            live_peak: self.big_peak.load(Ordering::Relaxed),
         }
     }
 }
@@ -958,6 +1148,75 @@ mod tests {
         assert_eq!(pool.stats().held_bytes, 0);
     }
 
+    const MIB: usize = 1 << 20;
+
+    /// A take above the largest class with a big set gets a buffer with a
+    /// capacity of the next power of two, which comes back to the set; a
+    /// later take of any size up to that capacity reuses it, with no new
+    /// buffer. The live bytes count the big buffers out of the pool.
+    #[test]
+    fn a_big_set_reuses_its_buffers() {
+        let pool = ByteClasses::new("read buffers", &[1024, 4096], 8192).with_big(64 * MIB);
+        let a = pool.take(5 * MIB + 3);
+        assert_eq!(a.capacity(), 8 * MIB);
+        let b = pool.take(16 * MIB);
+        assert_eq!(b.capacity(), 16 * MIB, "a power of two stays its size");
+        let s = pool.stats().big;
+        assert_eq!((s.pool.misses, s.live_bytes, s.live_peak), (2, 24 * MIB as u64, 24 * MIB as u64), "{s}");
+        pool.give(a);
+        pool.give(b);
+        let s = pool.stats().big;
+        assert_eq!((s.pool.returns, s.pool.held, s.held_bytes, s.live_bytes), (2, 2, 24 * MIB as u64, 0), "{s}");
+        for n in [2 * MIB, 7 * MIB, 9 * MIB, 16 * MIB] {
+            let x = pool.take(n);
+            assert!(x.capacity() >= n);
+            pool.give(x);
+        }
+        let s = pool.stats();
+        assert_eq!((s.big.pool.hits, s.big.pool.misses, s.big.pool.dropped_at_cap), (4, 2, 0), "only the first two takes made a buffer: {s}");
+        assert_eq!((s.pool.hits, s.pool.misses), (4, 2), "the counters of all takes count the big ones too: {s}");
+        let c = pool.take(3 * MIB);
+        assert_eq!(c.capacity(), 8 * MIB, "the smallest idle buffer that is large enough");
+        pool.give(c);
+        assert!(pool.stats().to_string().ends_with("big hits=5 misses=2 returns=7 dropped=0 held=2 held_bytes=25165824 live_peak=25165824"), "{}", pool.stats());
+    }
+
+    /// A full big set frees smaller idle buffers to make room for a larger
+    /// one, and frees a buffer that does not fit.
+    #[test]
+    fn a_full_big_set_frees_the_smaller_buffers() {
+        let pool = ByteClasses::new("read buffers", &[1024, 4096], 8192).with_big(16 * MIB);
+        let (a, b) = (pool.take(4 * MIB), pool.take(8 * MIB));
+        pool.give(a);
+        pool.give(b);
+        assert_eq!(pool.stats().big.held_bytes, 12 * MIB as u64);
+        let c = pool.take(16 * MIB);
+        let d = pool.take(16 * MIB - 1);
+        pool.give(c);
+        let s = pool.stats().big;
+        assert_eq!((s.pool.held, s.held_bytes, s.pool.dropped_at_cap), (1, 16 * MIB as u64, 2), "the two smaller buffers made room: {s}");
+        assert_eq!(d.capacity(), 16 * MIB);
+        pool.give(d);
+        let s = pool.stats().big;
+        assert_eq!((s.pool.held, s.held_bytes), (1, 16 * MIB as u64), "{s}");
+        assert_eq!(s.pool.dropped_at_cap, 3, "4 MiB and 8 MiB made room, then the second 16 MiB did not fit: {s}");
+        pool.give(Vec::with_capacity(32 * MIB));
+        assert_eq!(pool.stats().big.pool.dropped_at_cap, 4, "a buffer above the cap of the set is freed");
+        let s: &dyn Shrink = &pool;
+        assert_eq!(s.shrink_to(0), 1, "the shrink frees the big buffers too");
+        assert_eq!(pool.stats().big.held_bytes, 0);
+    }
+
+    #[test]
+    fn with_no_big_set_a_big_buffer_is_dropped() {
+        let pool = classes();
+        let b = pool.take(1 << 20);
+        assert_eq!(b.capacity(), 1 << 20);
+        pool.give(b);
+        let s = pool.stats();
+        assert_eq!((s.pool.misses, s.pool.dropped_at_cap, s.big), (1, 1, BigStats::default()), "{s}");
+    }
+
     #[test]
     fn the_buffer_stats_count_and_show() {
         let pool = classes();
@@ -966,7 +1225,7 @@ mod tests {
         let _b = pool.take(10);
         pool.give(Vec::with_capacity(1 << 20));
         let s = pool.stats();
-        assert_eq!(s, BufferStats { pool: PoolStats { hits: 1, misses: 1, returns: 1, dropped_at_cap: 1, held: 0 }, held_bytes: 0, cap_bytes: 8192 });
+        assert_eq!(s, BufferStats { pool: PoolStats { hits: 1, misses: 1, returns: 1, dropped_at_cap: 1, held: 0 }, held_bytes: 0, cap_bytes: 8192, big: BigStats::default() });
         assert_eq!(s.to_string(), "hits=1 misses=1 returns=1 dropped=1 held=0 held_bytes=0");
     }
 

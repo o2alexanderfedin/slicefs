@@ -37,7 +37,7 @@ mod writer;
 pub mod conformance;
 
 pub use branch_log::{BranchLog, DirHome, LogHome, Locked, OnDead, OnForce, OnWait, OpenOptions, WaitInfo, read_aside, read_records};
-pub use buffers::{Buffers, BUFFER_CLASSES, DEFAULT_BUFFER_BYTES};
+pub use buffers::{Buffers, BUFFER_CLASSES, DEFAULT_BIG_BUFFER_BYTES, DEFAULT_BUFFER_BYTES};
 pub use codecs::{CodecStats, Codecs, DEFAULT_CODECS};
 pub use collect::{CollectOptions, Collected, collect, collect_until};
 pub use dedup::DedupMap;
@@ -45,7 +45,7 @@ pub use error::{Error, Result};
 pub use fetch::Fetched;
 pub use liveness::{Alive, HostIds, Verdict, judge};
 pub use object_core::ObjectId;
-pub use pools::{BufferPool, BufferStats, ByteClasses, NoBuffers, Poison, POISON, PooledBuf};
+pub use pools::{BigStats, BufferPool, BufferStats, ByteClasses, NoBuffers, Poison, POISON, PooledBuf};
 pub use pack::{object_id, BIG_OBJECT};
 pub use pack::{Origin, Table, key_of, read_table};
 /// The check of an object where it lies: for the read path and its tests.
