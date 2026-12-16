@@ -1126,32 +1126,50 @@ impl RefMap {
         Ok(None)
     }
 
-    /// What holds the tag name `engine_name` now (#623).
+    /// What holds the tag name `engine_name` now (#623). `Free`: the tag
+    /// space has no live record of the name (a deleted tag whose name the
+    /// collector has not freed yet is `Free` here too). `Tag`: a live tag
+    /// whose note and commit object read, with that commit object (its tree
+    /// and view). `Taken`: every other holder: a damaged tag, a tag whose
+    /// commit object is missing or is no commit, a `pin/` name, or a tag that
+    /// was deleted during the look. It reads the commit object of the tag
+    /// only, with no walk of its tree, and takes no hold. A backend error is
+    /// an error, not `Taken`.
     pub fn look_tag(&self, engine_name: &str) -> Result<TagLook, RefError> {
-        let _ = engine_name;
-        todo!()
-    }
-
-    /// What the live tag `engine_name` is to a new tag of the tree `tree`.
-    fn taken_tag(&self, engine_name: &str, tree: &ObjectKey) -> Result<Taken, RefError> {
         let Some(info) = self.info(false, engine_name)? else {
-            return Ok(Taken::Free);
+            return Ok(TagLook::Free);
         };
         if info.kind != RefKind::Tag || info.damaged.is_some() {
-            return Ok(Taken::Other);
+            return Ok(TagLook::Taken);
         }
         let reader = match Reader::open_tag(&self.store, engine_name, false) {
             Ok(r) => r,
             // It was deleted after the look: the name stays taken.
-            Err(storage_engine::Error::NotFound) => return Ok(Taken::Other),
+            Err(storage_engine::Error::NotFound) => return Ok(TagLook::Taken),
             Err(e) => return Err(RefError::Failed(format!("the tag {engine_name}: {e}"))),
         };
-        let theirs = tree_of(&reader, &info.commit_key());
+        let key = info.commit_key();
+        let got = reader.get(&ObjectId(key.0));
         let _ = reader.close();
-        match theirs? == *tree {
-            true => Ok(Taken::Same(Box::new(info))),
-            false => Ok(Taken::Other),
+        let bytes = match got {
+            Ok(b) => b,
+            Err(storage_engine::Error::Missing(_) | storage_engine::Error::Corrupt(_)) => return Ok(TagLook::Taken),
+            Err(e) => return Err(RefError::Failed(format!("the commit {} cannot be read: {e}", key.to_hex()))),
+        };
+        match crate::commit::Commit::decode(&bytes) {
+            Ok(commit) => Ok(TagLook::Tag(Box::new(info), Box::new(commit))),
+            Err(_) => Ok(TagLook::Taken),
         }
+    }
+
+    /// What the live tag `engine_name` is to a new tag of the tree `tree`:
+    /// [`RefMap::look_tag`], with the tree of the tag compared.
+    fn taken_tag(&self, engine_name: &str, tree: &ObjectKey) -> Result<Taken, RefError> {
+        Ok(match self.look_tag(engine_name)? {
+            TagLook::Free => Taken::Free,
+            TagLook::Tag(info, commit) if commit.tree == *tree => Taken::Same(info),
+            TagLook::Tag(..) | TagLook::Taken => Taken::Other,
+        })
     }
 
     /// The D-6 rule around `make`, which makes the tag `engine_name` of the
