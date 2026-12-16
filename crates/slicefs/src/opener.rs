@@ -41,9 +41,9 @@ impl StoreOpener for App {
     ///    error that names it. A store with no directory needs a local folder.
     /// 2. Connects (the backend makes the packs, the values and the scratch
     ///    folder).
-    /// 3. Sets the clock, the `Tuning` and the codecs (the zstd contexts) of
-    ///    this `App`; with `front`, calls `ChunkStore::prepare` (hash, sizes
-    ///    of the profile, zstd level).
+    /// 3. Sets the clock, the `Tuning`, the codecs (the zstd contexts) and
+    ///    the read buffers of this `App`; with `front`, calls
+    ///    `ChunkStore::prepare` (hash, sizes of the profile, zstd level).
     /// 4. With `lease_proof`, sets the lease home in
     ///    [`HostPlaces::journal_dir`]. When the host ids do not read, the
     ///    leases have no proof, as with no lease home; the open of a branch
@@ -60,6 +60,7 @@ impl StoreOpener for App {
         store.clock = self.clock();
         store.t = self.tuning().clone();
         store.codecs = self.codecs();
+        store.buffers = self.buffers();
         if let Some(front) = &mode.front {
             store = ChunkStore::prepare(store, front).map_err(io::Error::other)?;
         }
