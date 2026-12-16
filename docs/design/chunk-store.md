@@ -23,8 +23,9 @@ The hashers, the chunk profile and the external sort are in the crate
   is one 4 KiB disk block. In a measurement, a min of 2 KiB stored less than
   1 % less data on source trees and tars, and made 5-9 % more chunks.
 - One chunk profile (min/avg/max) for each store: `Options::profile` (a
-  `ChunkProfile`). `ChunkStore::profile` gives it back. The command `seed`
-  sets it for a new store (`--chunk-profile MIN/AVG/MAX`, in KiB). The store
+  `ChunkProfile`). `ChunkStore::profile` gives it back. The command
+  `store create` sets it for a new store (`--chunk-profile MIN/AVG/MAX`, in
+  KiB). The store
   header keeps it in the line `chunks`, with the ro_compat flag
   `chunk-profile` (see [store-format.md](store-format.md)). The store header
   is the object under the tag `sys/format`. The default is 4/8/32 KiB. The max
@@ -149,6 +150,34 @@ The metadata and the file content use the same `ChunkStore`. A commit of a
 branch (`ChunkStore::commit_branch`) first makes each object that the front
 put durable. Then it moves the head of the branch (see "Durability").
 
+## The hash-only front
+
+`ChunkStore::hash_only` makes a front that gives the object IDs of a writer
+front, with no writer, no lease and no write to the store
+(`crates/chunk-store/src/hash_only.rs`). The IDs come from the hash and the
+chunk profile of `Options`. A put computes the ID of the object. The front
+keeps the object readable only when its `Keep` asks for it:
+
+| `Keep` | The objects that the front keeps readable |
+|---|---|
+| `All` | Every object. This is the front of the metadata maps, which read their nodes back while they build a tree. |
+| `Nodes` | The objects of `put_kind` with a kind other than 0 (the file manifest nodes), not the plain chunks of `put`. |
+| `Nothing` | No object. Each read gives `Error::Missing`. |
+
+The kept objects are files on host scratch, one file per object, in a new
+directory of the front below `Options::scratch`. A hash-only front needs this
+directory. The directory is removed when the front is dropped. There is no index of
+the kept objects in RAM, so the RAM of the front does not grow with the tree.
+
+The seed repeat uses this front (#623). When the tag of `--name` is there,
+`seed` and `slicefs import` build the tree of the source on two hash-only
+fronts (`open::hash_only_fronts`): the front of the metadata nodes
+(`Keep::All`), and the front of the file content (`Keep::Nothing`, or
+`Keep::Nodes` with `--tar-view`). The hash, the chunk profile and the
+boundary salt come from the store header. Then the command compares the tree
+with the tree of the tag. Thus a repeat of the same tree writes nothing into
+the store, and a tag of another tree is refused before any write.
+
 ## Object IDs and the hash
 
 ```
@@ -176,10 +205,12 @@ ObjectId = tag (1 byte) | digest (32 bytes)
   the incompat header flag `hash-sha256` (see
   [store-format.md](store-format.md)). The header is written one time only.
   Thus the flag is in the header from its first write.
-- SliceFS refuses `slicefs mount --hash <name>` and
-  `slicefs seed --hash <name>` with a hash that is not the hash of the store: "The hash of a store is fixed
-  when the store is made: copy the store with `slicefs rehash --to <name>`". It
-  refuses an unknown name and gives the list of the known names.
+- SliceFS refuses `slicefs mount --hash <name>` with a hash that is not the
+  hash of the store: "The hash of a store is fixed
+  when the store is made: copy the store with `slicefs rehash --to <name>`".
+  `slicefs store create --hash <name>` on a store with another hash is
+  refused too, with the text of `store create`: `{store}: the store exists with other settings: {diffs}. Nothing was written. These settings are fixed when the store is made.`
+  SliceFS refuses an unknown name and gives the list of the known names.
 - Verification: the engine checks each object with the hash of the store. An
   ID with the tag of another hash is never right. An ID with a tag that the
   build does not know is the error `UnknownHash` (a damaged or newer store),

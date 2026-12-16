@@ -90,8 +90,8 @@ A pack is written with one request, so there are no unfinished uploads.
 [the layout of format 11](store-format.md#store-layout-format-11)). This build
 writes packs there. The tail of a pack holds its writer and its number. The key
 does not hold them. A snapshot object is at `snap/<h2>/<hex>`. The engine
-writes one for a tag, for the last commit of `seed`, for the tag of
-`slicefs import`, and for `slicefs root commit --snapshot` (`snap_make`).
+writes one for a tag (also the tag of `seed` and of `slicefs import`), and
+for `slicefs root commit --snapshot` (`snap_make`).
 A pack-list object of a plain commit is at `snap/<h2>/<hex>` too (see
 [the pack-list object](store-format.md#pack-list-object)). The byte tables
 of packs, snapshot objects, pack-list objects and records are in
@@ -266,7 +266,7 @@ A boot id and a store id must be present. If one is missing, the lease has no di
 
 **The lock lives as long as the writer.** The flock is the proof that no live process of this kernel uses the lock file. So the writer keeps the lock token for as long as it lives. It keeps the token also when the journal object is dropped. A writer that is dropped with no close can no longer renew. So row 1 is correct for it.
 
-**The delete paths.** The expiry sweep, `root keep` and `root delete` use the same rule and the same watch. One call makes one watch. These paths take the journal lock first. Row 1 can show that a lease is dead. Row 2 can show it after the watch. Then the lease is ended. A tag that the dead writer started is finished first. Then the lease is cleared with a compare-and-swap on the version that was judged. Any other lease counts as live. The collector uses only row 1. It does not use the watch of row 2. It ends all other leases after `expire`. Before its rounds, `slicefs gc` ends the leases of dead branch writers. It also uses only row 1, with no watch. A writer that does not renew (the target of `rehash`) can live on a clone with the same machine id. A `seed` and an import renew their lease from a thread (`RenewThread`). Thus a seed that runs longer than `expire` keeps its packs against a collector. The watch can end the lease of such a writer. `root list` only reads the record. So its `mounted` column can show a dead writer until one of these calls ends the lease.
+**The delete paths.** The expiry sweep, `root keep` and `root delete` use the same rule and the same watch. One call makes one watch. These paths take the journal lock first. Row 1 can show that a lease is dead. Row 2 can show it after the watch. Then the lease is ended. A tag that the dead writer started is finished first. Then the lease is cleared with a compare-and-swap on the version that was judged. Any other lease counts as live. The collector uses only row 1. It does not use the watch of row 2. It ends all other leases after `expire`. Before its rounds, `slicefs gc` ends the leases of dead branch writers. It also uses only row 1, with no watch. A writer that does not renew (the target of `rehash`) can live on a clone with the same machine id. A `seed` and an import renew their lease from a thread (`RenewThread`). Thus a seed that runs longer than `expire` keeps its packs against a collector. A `seed` or an import whose name is a live tag takes no lease: it builds the tree on hash-only fronts and writes nothing (see [the hash-only front](chunk-store.md#the-hash-only-front)). The watch can end the lease of such a writer. `root list` only reads the record. So its `mounted` column can show a dead writer until one of these calls ends the lease.
 
 ### Leases with no journal
 
@@ -399,8 +399,9 @@ a pack at its open. Its order is:
    pack decides.
 
 When neither the map nor the base lookup finds an object, the put stores the
-object. No data is lost. A seed into a store with data, a seed with
-`--name`, and `slicefs import` open a lean writer. `--dedup-from REF` (one
+object. No data is lost. A `seed` and `slicefs import` open a lean writer
+when the name of the tag is free. A repeat with the name of a live tag opens
+no writer. `--dedup-from REF` (one
 or more refs, newest first) gives its snapshot objects. A ref with no
 snapshot object is refused before anything is written. The command prints
 the counts of the lookups on stderr:
