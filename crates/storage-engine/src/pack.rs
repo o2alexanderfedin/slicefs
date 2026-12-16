@@ -472,6 +472,10 @@ mod tests {
         // Kind 1 with an out shorter than raw.
         assert_eq!(check_into(&c, DEFAULT_HASHER, &d_id, &d_loc, &z, &mut out[..data.len() - 1]), None);
         assert_eq!(check_into(&c, DEFAULT_HASHER, &d_id, &d_loc, &z, &mut []), None);
+        // Kind 1 with a raw above the size of the frame.
+        let long = Loc { raw: d_loc.raw + 1, ..d_loc };
+        let mut more = vec![0; data.len() + 1];
+        assert_eq!(check_into(&c, DEFAULT_HASHER, &d_id, &long, &z, &mut more), None);
         // One changed byte: the first, a middle and the last.
         for (id, loc, stored) in [(&p_id, &p_loc, &plain), (&d_id, &d_loc, &z)] {
             for at in [0, stored.len() / 2, stored.len() - 1] {

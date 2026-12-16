@@ -142,11 +142,14 @@ impl Codecs {
     /// zstd can use all of its output as work space: it can put the literals
     /// of a block at the end of it. So a frame that tells its size, as each
     /// frame of a store does (`zstd::bulk` writes it), gets only that many
-    /// bytes of `out`, and the bytes after them do not change. A frame with
-    /// no size can change all bytes of `out`.
+    /// bytes of `out` at most, and the bytes after them do not change. A
+    /// frame with no size can change all bytes of `out`.
     pub fn decompress_into(&self, stored: &[u8], out: &mut [u8]) -> Option<usize> {
         let out = match zstd::zstd_safe::get_frame_content_size(stored).ok()? {
-            Some(size) => out.get_mut(..usize::try_from(size).ok()?)?,
+            Some(size) => {
+                let room = usize::try_from(size).map_or(out.len(), |s| s.min(out.len()));
+                &mut out[..room]
+            }
             None => out,
         };
         let mut d = try_take_or(&*self.decompressors, Decompressor::new).ok()?;
@@ -290,16 +293,17 @@ mod tests {
         let mut out = vec![0; data.len()];
         assert_eq!(c.decompress_into(&z, &mut out), Some(data.len()));
         assert_eq!(c.stats().decompress.held, 1);
-        // One byte too short: the size in the frame tells it before a context
-        // is used, so the pool keeps its context.
+        // One byte too short.
         assert_eq!(c.decompress_into(&z, &mut out[..data.len() - 1]), None);
+        let s = c.stats().decompress;
+        assert_eq!(s.held, 0, "a context that failed is dropped: {s}");
+        // A frame with no end.
+        assert_eq!(c.decompress_into(&z, &mut out), Some(data.len()));
         assert_eq!(c.stats().decompress.held, 1);
-        // A frame with no end: the context fails, and it is dropped.
         let mut bad = z.clone();
         bad.truncate(bad.len() - 3);
         assert_eq!(c.decompress_into(&bad, &mut out), None);
-        let s = c.stats().decompress;
-        assert_eq!(s.held, 0, "a context that failed is dropped: {s}");
+        assert_eq!(c.stats().decompress.held, 0);
         assert_eq!(c.decompress_into(b"no frame", &mut out), None);
         assert_eq!(c.stats().decompress.held, 0);
         // The next good call works.
