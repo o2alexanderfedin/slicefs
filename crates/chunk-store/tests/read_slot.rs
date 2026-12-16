@@ -8,7 +8,7 @@ use chunk_store::{ChunkProfile, ChunkStore, ObjectId, Options};
 use std::sync::Arc;
 use storage::mem_shared::MemShared;
 use storage::{PackName, SharedPacks};
-use storage_engine::{read_table, Buffers, Loc, SlotStats, Store};
+use storage_engine::{read_table, Buffers, ByteClasses, Loc, Poison, SlotStats, Store, BUFFER_CLASSES, DEFAULT_BUFFER_BYTES, POISON};
 
 const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
@@ -323,4 +323,146 @@ fn a_slot_hit_is_not_checked_again_but_a_fetch_is() {
         let e = FileReader::open(&s, *key).unwrap().read_into(&s, 0, READ).unwrap_err();
         assert!(matches!(e, chunk_store::Error::Corrupt(_)), "{name}: a new reader fetches and checks: {e}");
     }
+}
+
+/// The pooled pool of `Buffers::pooled`, by itself.
+fn class_pool() -> ByteClasses {
+    ByteClasses::new("test", &BUFFER_CLASSES, DEFAULT_BUFFER_BYTES)
+}
+
+/// A read-only front over the packs of `mem` with the read buffers
+/// `buffers`.
+fn read_only_with(mem: &Arc<MemShared>, w: &ChunkStore, buffers: Buffers) -> ChunkStore {
+    let mut st = Store::new(mem.clone(), mem.clone(), std::env::temp_dir());
+    st.buffers = Arc::new(buffers);
+    ChunkStore::new(st, Options { read_only: true, hasher: w.hasher(), profile: w.profile(), ..Options::default() }).unwrap()
+}
+
+/// An xorshift stream with a fixed seed.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// A value in `[0, n)`.
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// CONTEXT [Slot] memory bound: the slots of many readers stay under one
+/// global cap, and the cap counts the memory of the kept buffers.
+#[test]
+fn the_slot_bytes_stay_under_the_global_cap() {
+    const CAP: usize = 40 * MIB;
+    let mem = Arc::new(MemShared::new());
+    let s = front_with(&mem, big_opts(), Buffers::with_slot_bytes(Arc::new(class_pool()), CAP));
+    let slots = Arc::clone(s.buffers().slots());
+    let datas = [noise(CHUNK, 11), noise(CHUNK, 12), text(CHUNK, 13), text(CHUNK, 14)];
+    let mut readers: Vec<Option<(FileReader, &[u8], ObjectId)>> = datas
+        .iter()
+        .map(|d| {
+            let (key, ids) = file_of_chunks(&s, &[d]);
+            Some((FileReader::open(&s, key).unwrap(), &d[..], ids[0]))
+        })
+        .collect();
+    for round in 0..16u64 {
+        for (i, r) in readers.iter_mut().enumerate() {
+            let (r, data, _) = r.as_mut().unwrap();
+            let offset = round * READ as u64;
+            assert!(r.read_into(&s, offset, READ).unwrap().to_vec() == want(data, offset, READ), "reader {i} at {offset}");
+            let st = slots.stats();
+            assert!(st.held_bytes <= CAP as u64, "reader {i} at {offset}: {st}");
+        }
+    }
+    let st = slots.stats();
+    assert!(st.kept >= 64 && st.evicted > 0 && st.held == 2, "two 16 MiB chunks fit under 40 MiB: {st}");
+
+    // The last reader put last: its next READ is a hit.
+    let (r3, data3, id3) = readers[3].as_mut().unwrap();
+    let before = s.read_counters();
+    assert!(r3.read_into(&s, 16 * READ as u64, READ).unwrap().to_vec() == want(data3, 16 * READ as u64, READ));
+    assert_eq!(delta(before, s.read_counters()).decodes, 0);
+    assert!(slots.stats().hits > 0);
+    let held3 = r3.slot().get(id3).expect("the entry of the last reader").held_bytes() as u64;
+    assert!(held3 >= CHUNK as u64, "the capacity of the buffer: {held3}");
+
+    // Reader 0 lost its entry to the cap: its drop frees nothing.
+    let before = slots.stats().held_bytes;
+    let (r0, _, id0) = readers[0].take().unwrap();
+    assert!(r0.slot().get(&id0).is_none(), "the entry of reader 0 was evicted");
+    drop(r0);
+    assert_eq!(slots.stats().held_bytes, before);
+    readers[3] = None;
+    assert_eq!(slots.stats().held_bytes, before - held3, "the drop of reader 3 frees its entry");
+}
+
+/// Doc 9.2 rule 4: no byte of one file and no stale byte of a reused buffer
+/// reaches a reply through the slot. A poison pool fills each returned
+/// buffer, so a stale byte shows.
+#[test]
+fn poison_shows_no_stale_bytes_through_the_slot() {
+    let mem = Arc::new(MemShared::new());
+    // Room for one 16 MiB chunk (with its read gap), not for two.
+    let pool = Poison::new(class_pool(), POISON);
+    let s = front_with(&mem, big_opts(), Buffers::with_slot_bytes(Arc::new(pool), 17 * MIB));
+    let a = [noise(CHUNK, 21), noise(CHUNK, 22)];
+    let b = [text(CHUNK, 23), text(CHUNK, 24)];
+    let (ka, _) = file_of_chunks(&s, &[&a[0], &a[1]]);
+    let (kb, _) = file_of_chunks(&s, &[&b[0], &b[1]]);
+    let (a, b) = (a.concat(), b.concat());
+    let mut readers = [(FileReader::open(&s, ka).unwrap(), &a, 0u64), (FileReader::open(&s, kb).unwrap(), &b, 0u64)];
+    let len = a.len() as u64;
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    for i in 0..300u64 {
+        // The readers take turns in runs of five READs.
+        let (r, src, next) = &mut readers[(i / 5 % 2) as usize];
+        let size = 1 + rng.below(READ as u64) as usize;
+        let offset = match i % 4 {
+            0 => rng.below(len),
+            // Up to the end of the file, and past it.
+            1 => len - rng.below(2 * READ as u64).min(len),
+            // Across the edge of the two chunks.
+            2 => CHUNK as u64 - 1 - rng.below(size as u64),
+            // Where the last READ of this reader ended.
+            _ => *next,
+        };
+        let out = r.read_into(&s, offset, size).unwrap().to_vec();
+        assert!(out == want(src, offset, size), "READ {i}: {size} bytes at {offset}");
+        *next = (offset + out.len() as u64) % len;
+    }
+    let st = s.buffers().slots().stats();
+    assert!(st.kept > 0 && st.hits > 0 && st.held_bytes <= 17 * MIB as u64, "{st}");
+}
+
+/// The slot changes no byte of a reply: random READs give the same bytes
+/// with pools on and with pools off.
+#[test]
+fn pools_off_and_pools_on_give_the_same_bytes() {
+    let mem = Arc::new(MemShared::new());
+    let w = ChunkStore::on_mem(mem.clone(), big_opts()).unwrap();
+    let data = noise(40 * MIB, 4);
+    let key = write(&w, &data);
+    let on = read_only_with(&mem, &w, Buffers::pooled());
+    let off = read_only_with(&mem, &w, Buffers::none());
+    let mut r_on = FileReader::open(&on, key).unwrap();
+    let mut r_off = FileReader::open(&off, key).unwrap();
+    let len = data.len() as u64;
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for i in 0..1000 {
+        let offset = rng.below(len + READ as u64);
+        let size = 1 + rng.below(READ as u64) as usize;
+        let a = r_on.read_into(&on, offset, size).unwrap().to_vec();
+        let b = r_off.read_into(&off, offset, size).unwrap().to_vec();
+        assert!(a == b, "READ {i}: {size} bytes at {offset}");
+        assert!(a == want(&data, offset, size), "READ {i}: {size} bytes at {offset}");
+    }
+    let (on, off) = (on.buffers().slots().stats(), off.buffers().slots().stats());
+    assert!(on.kept > 0 && on.hits > 0, "{on}");
+    assert_eq!((off.hits, off.kept, off.held_bytes), (0, 0, 0), "{off}");
 }
