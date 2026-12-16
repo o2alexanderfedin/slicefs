@@ -50,3 +50,57 @@ content text: ok
 100.00    5.278671         283     18650      1848 total
 SYSCALLS corpus=text mib=256 total=18650 per_MiB=72.9 pread64_per_MiB=16.9 writev_per_MiB=8.0 read_per_MiB=13.5 futex_per_MiB=27.2 other_per_MiB=7.3
 load after: 0.83 4.42 12.73 3/802 575
+
+== before (per-chunk reads), commit d695abdf (parent of 0c547522, the first commit of plan 54-03; holds plans 54-01 and 54-02, which the read path does not use yet)
+== strace-read.sh commit=d695abdf mib=256 kernel=7.2.12-orbstack-00394-gbecdd6130068 nproc=32
+strace -- version 6.1
+load before: 4.23 4.58 11.81 1/795 3853
+content rand: ok
+--- strace -f -c, corpus=rand (attached to the running daemon, all threads)
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 82.40   10.879012        1424      7636       232 futex
+  8.67    1.144662         720      1589           poll
+  6.46    0.852712          28     30282           pread64
+  0.86    0.113713          55      2056           writev
+  0.45    0.060047          70       855           madvise
+  0.33    0.044124         208       212           munmap
+  0.32    0.042890           8      5203           statx
+  0.31    0.041175          11      3647      1590 read
+  0.15    0.019672          92       212           mmap
+  0.01    0.001599          15       101           mprotect
+  0.01    0.000921         307         3         2 restart_syscall
+  0.00    0.000629          16        38           getdents64
+  0.00    0.000304          15        20           openat
+  0.00    0.000231          11        20           close
+  0.00    0.000166           8        19           newfstatat
+  0.00    0.000088          11         8           getrandom
+  0.00    0.000078          39         2           sched_yield
+------ ----------- ----------- --------- --------- ----------------
+100.00   13.202023         254     51903      1824 total
+SYSCALLS corpus=rand mib=256 total=51903 per_MiB=202.7 pread64_per_MiB=118.3 writev_per_MiB=8.0 read_per_MiB=14.2 futex_per_MiB=29.8 other_per_MiB=32.4
+content text: ok
+--- strace -f -c, corpus=text (attached to the running daemon, all threads)
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 83.03   20.122956        2559      7861       482 futex
+  8.85    2.144195        1340      1600           poll
+  4.93    1.195846          40     29337           pread64
+  1.89    0.456992         222      2054           writev
+  0.41    0.098413         118       828           munmap
+  0.33    0.080829          22      3656      1601 read
+  0.19    0.045891          20      2290           statx
+  0.18    0.044314          53       828           mmap
+  0.16    0.038467          82       465           madvise
+  0.01    0.002332          21       108           mprotect
+  0.01    0.001834          26        68           getdents64
+  0.01    0.001336         445         3         2 restart_syscall
+  0.01    0.001332          38        35           openat
+  0.00    0.000782          22        35           close
+  0.00    0.000762          22        34           newfstatat
+  0.00    0.000284          23        12           sched_yield
+  0.00    0.000275          34         8           getrandom
+------ ----------- ----------- --------- --------- ----------------
+100.00   24.236840         492     49222      2085 total
+SYSCALLS corpus=text mib=256 total=49222 per_MiB=192.3 pread64_per_MiB=114.6 writev_per_MiB=8.0 read_per_MiB=14.3 futex_per_MiB=30.7 other_per_MiB=24.7
+load after: 2.34 3.93 11.05 1/798 4287
