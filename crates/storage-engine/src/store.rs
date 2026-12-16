@@ -1,5 +1,6 @@
 //! A store, and what all its users share: limits, retries, tables, tags.
 
+use crate::buffers::Buffers;
 use crate::codecs::{Codecs, DEFAULT_CODECS};
 use crate::error::{Error, Result, bad, corrupt};
 use crate::pack::{self, Table};
@@ -430,6 +431,10 @@ pub struct Store {
     /// reads. The composition root gives its own; [`Store::new`] makes
     /// [`Codecs::pooled`] with [`DEFAULT_CODECS`].
     pub codecs: Arc<Codecs>,
+    /// The reply and extent buffers of the reads of this store. The
+    /// composition root gives its own; [`Store::new`] makes
+    /// [`Buffers::pooled`].
+    pub buffers: Arc<Buffers>,
 }
 
 /// Takes a pack and its table.
@@ -452,6 +457,7 @@ impl Store {
             lease_home: None,
             holds: HoldWatch::default(),
             codecs: Arc::new(Codecs::pooled(DEFAULT_CODECS)),
+            buffers: Arc::new(Buffers::pooled()),
         }
     }
 

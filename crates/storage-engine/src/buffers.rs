@@ -1,0 +1,126 @@
+//! [`Buffers`]: the reply and extent buffers of the reads of a store, from a
+//! pool that the composition root gives.
+//!
+//! A read takes a buffer, writes the bytes of its reply into it and gives it
+//! back when the guard drops. Only the bytes written since the take are
+//! readable (see [`PooledBuf`]), so a reused buffer never shows the bytes of
+//! an earlier read.
+
+use std::fmt;
+use std::sync::Arc;
+
+use pools::{BufferPool, BufferStats, ByteClasses, NoBuffers, PooledBuf};
+
+/// The size classes of [`Buffers::pooled`], in bytes:
+///
+/// - 192 KiB: a 128 KiB Linux FUSE READ, plus one 32 KiB chunk (the largest
+///   chunk of the default 4/8/32 KiB profile; a READ that starts or ends in a
+///   chunk decodes the whole chunk), plus 32 KiB of slack.
+/// - 1152 KiB: a 1 MiB READ (or a 1 MiB chunk) plus 128 KiB.
+///
+/// A buffer above the largest class (for example one for a 16 MiB chunk) is
+/// dropped when it comes back.
+pub const BUFFER_CLASSES: [usize; 2] = [192 << 10, 1152 << 10];
+
+/// The most bytes of idle buffers that [`Buffers::pooled`] keeps: 2 MiB.
+///
+/// It is about (workers + 2) x (128 KiB + the largest chunk): with 8 workers
+/// (the most on Linux) and the 4/8/32 KiB profile, 10 x 160 KiB = 1600 KiB,
+/// and 10 buffers of the small class (1920 KiB) also fit. It is a constant,
+/// not a config key, because the chunk profile of a store is not known when
+/// `App` makes the pool.
+pub const DEFAULT_BUFFER_BYTES: usize = 2 << 20;
+
+/// The read buffers of a store.
+pub struct Buffers {
+    pool: Arc<dyn BufferPool>,
+}
+
+impl fmt::Debug for Buffers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Buffers").field("stats", &self.stats()).finish()
+    }
+}
+
+/// [`Buffers::pooled`].
+impl Default for Buffers {
+    fn default() -> Self {
+        Buffers::pooled()
+    }
+}
+
+impl Buffers {
+    /// Buffers from the given pool.
+    pub fn new(pool: Arc<dyn BufferPool>) -> Self {
+        Buffers { pool }
+    }
+
+    /// Buffers in the classes [`BUFFER_CLASSES`] that keep at most
+    /// [`DEFAULT_BUFFER_BYTES`] of idle buffers.
+    pub fn pooled() -> Self {
+        Buffers::new(Arc::new(ByteClasses::new("read buffers", &BUFFER_CLASSES, DEFAULT_BUFFER_BYTES)))
+    }
+
+    /// Buffers that keep nothing: each take makes a new buffer. For A/B runs.
+    pub fn none() -> Self {
+        Buffers::new(Arc::new(NoBuffers::new()))
+    }
+
+    /// A buffer with a capacity of at least `min_len` and no readable byte.
+    pub fn take(&self, min_len: usize) -> PooledBuf {
+        PooledBuf::take(&self.pool, min_len)
+    }
+
+    /// The counters of the pool.
+    pub fn stats(&self) -> BufferStats {
+        self.pool.stats()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pooled_buffers_start_empty_with_a_cap_of_2_mib() {
+        let b = Buffers::default();
+        let s = b.stats();
+        assert_eq!(s, BufferStats { cap_bytes: 2 << 20, ..BufferStats::default() });
+        assert_eq!(format!("{b:?}"), format!("Buffers {{ stats: {s:?} }}"));
+    }
+
+    #[test]
+    fn pooled_buffers_are_reused() {
+        let b = Buffers::pooled();
+        for n in [100, 128 << 10, 192 << 10, 1 << 20] {
+            let mut buf = b.take(n);
+            buf.extend_from_slice(&vec![1; n]);
+            assert_eq!(buf.len(), n);
+        }
+        let mut again = b.take(4096);
+        assert!(again.is_empty());
+        again.extend_from_slice(b"new");
+        assert_eq!(&*again, b"new");
+        let s = b.stats();
+        assert_eq!((s.pool.hits, s.pool.misses), (3, 2), "{s}");
+    }
+
+    #[test]
+    fn a_buffer_for_a_16_mib_chunk_is_not_kept() {
+        let b = Buffers::pooled();
+        drop(b.take((16 << 20) + 1));
+        let s = b.stats();
+        assert_eq!((s.pool.misses, s.pool.dropped_at_cap, s.pool.held, s.held_bytes), (1, 1, 0, 0), "{s}");
+    }
+
+    #[test]
+    fn no_buffers_never_reuse() {
+        let b = Buffers::none();
+        for _ in 0..3 {
+            let mut buf = b.take(100);
+            buf.extend_from_slice(b"abc");
+        }
+        let s = b.stats();
+        assert_eq!((s.pool.hits, s.pool.misses, s.pool.dropped_at_cap, s.held_bytes), (0, 3, 3, 0), "{s}");
+    }
+}

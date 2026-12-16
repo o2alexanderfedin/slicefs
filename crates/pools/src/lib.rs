@@ -8,13 +8,16 @@
 //! - [`Pooled`]: the guard of a taken item. It gives the item back when it
 //!   drops, also when a panic unwinds.
 //! - [`Shrink`]: frees idle items. It is the hook of a later memory governor.
+//! - [`BufferPool`]: a pool of byte buffers with a cap in bytes;
+//!   [`ByteClasses`] keeps them by size class, [`NoBuffers`] keeps nothing,
+//!   and [`PooledBuf`] is the guard of a taken buffer.
 //!
 //! Only the standard library: no new dependency.
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A pool of items of type `T`.
 pub trait Pool<T: Send>: Send + Sync {
@@ -240,6 +243,351 @@ impl<T: Send> Pool<T> for NoPool<T> {
     }
 }
 
+/// A pool of byte buffers (`Vec<u8>`) with a cap in bytes. A service keeps
+/// an `Arc<dyn BufferPool>`; [`PooledBuf`] is the guard of a taken buffer.
+///
+/// A buffer goes back with its length: the bytes that an earlier use wrote
+/// (the high-water mark). [`PooledBuf`] shows only the bytes written since
+/// its take, so those old bytes are never readable, and they need no zero
+/// fill again.
+pub trait BufferPool: Shrink {
+    /// A buffer with a capacity of at least `min_len`: an idle one (a hit),
+    /// or a new one (a miss). It always gives a buffer.
+    fn take(&self, min_len: usize) -> Vec<u8>;
+    /// Gives a buffer back. The pool drops it when it is too large, too
+    /// small or when the pool is at its cap.
+    fn give(&self, buf: Vec<u8>);
+    /// The counters of the pool.
+    fn stats(&self) -> BufferStats;
+}
+
+/// The counters of a [`BufferPool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BufferStats {
+    /// The counters of a pool of items; `held` is the count of idle buffers.
+    pub pool: PoolStats,
+    /// The sum of the capacities of the idle buffers.
+    pub held_bytes: u64,
+    /// The most bytes of idle buffers that the pool keeps.
+    pub cap_bytes: u64,
+}
+
+impl fmt::Display for BufferStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} held_bytes={}", self.pool, self.held_bytes)
+    }
+}
+
+/// The idle buffers of a [`ByteClasses`], one list for each class, and the
+/// sum of their capacities. One lock covers both, so the cap check and the
+/// push are one step.
+struct Idle {
+    lists: Vec<Vec<Vec<u8>>>,
+    bytes: usize,
+}
+
+impl Idle {
+    fn count(&self) -> usize {
+        self.lists.iter().map(Vec::len).sum()
+    }
+}
+
+/// A [`BufferPool`] with size classes and a cap in bytes.
+///
+/// A take of `min_len` uses the smallest class whose limit is at least
+/// `min_len`: an idle buffer of that class, else a new buffer with the
+/// capacity of the class limit. A take above the largest class makes a new
+/// buffer of `min_len`. A buffer given back goes to the largest class whose
+/// limit is at most its capacity. A buffer above the largest class (for
+/// example one that grew to hold a 16 MiB chunk) or below the smallest class
+/// is dropped, and so is a buffer that would put the idle bytes past the cap.
+pub struct ByteClasses {
+    name: &'static str,
+    /// The class limits, ascending.
+    classes: Vec<usize>,
+    cap_bytes: usize,
+    idle: Mutex<Idle>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    returns: AtomicU64,
+    dropped_at_cap: AtomicU64,
+}
+
+impl ByteClasses {
+    /// An empty pool named `name` (for [`Shrink::name`]) with the class
+    /// limits `classes` (in bytes, not empty, ascending) that keeps at most
+    /// `cap_bytes` of idle buffers.
+    pub fn new(name: &'static str, classes: &[usize], cap_bytes: usize) -> Self {
+        assert!(!classes.is_empty(), "a pool of buffers needs a class");
+        assert!(classes.windows(2).all(|w| w[0] < w[1]), "the class limits are ascending");
+        ByteClasses {
+            name,
+            classes: classes.to_vec(),
+            cap_bytes,
+            idle: Mutex::new(Idle { lists: vec![Vec::new(); classes.len()], bytes: 0 }),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            returns: AtomicU64::new(0),
+            dropped_at_cap: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Shrink for ByteClasses {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn shrink_to(&self, keep: usize) -> usize {
+        let mut freed = Vec::new();
+        {
+            let mut idle = lock(&self.idle);
+            let mut count = idle.count();
+            // The largest class first: it frees the most bytes.
+            for c in (0..self.classes.len()).rev() {
+                while count > keep {
+                    let Some(buf) = idle.lists[c].pop() else { break };
+                    idle.bytes -= buf.capacity();
+                    count -= 1;
+                    freed.push(buf);
+                }
+            }
+        }
+        // The frees happen after the unlock.
+        freed.len()
+    }
+}
+
+impl BufferPool for ByteClasses {
+    fn take(&self, min_len: usize) -> Vec<u8> {
+        let Some(c) = self.classes.iter().position(|&limit| limit >= min_len) else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return Vec::with_capacity(min_len);
+        };
+        let buf = {
+            let mut idle = lock(&self.idle);
+            let buf = idle.lists[c].pop();
+            if let Some(b) = &buf {
+                idle.bytes -= b.capacity();
+            }
+            buf
+        };
+        match buf {
+            Some(buf) => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                buf
+            }
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                Vec::with_capacity(self.classes[c])
+            }
+        }
+    }
+
+    fn give(&self, buf: Vec<u8>) {
+        let cap = buf.capacity();
+        let class = self.classes.iter().rposition(|&limit| limit <= cap);
+        let kept = match class {
+            Some(c) if cap <= self.classes[self.classes.len() - 1] => {
+                let mut idle = lock(&self.idle);
+                if idle.bytes + cap <= self.cap_bytes {
+                    idle.bytes += cap;
+                    idle.lists[c].push(buf);
+                    None
+                } else {
+                    Some(buf)
+                }
+            }
+            _ => Some(buf),
+        };
+        // A dropped buffer is freed after the unlock: the free can cost.
+        match kept {
+            None => self.returns.fetch_add(1, Ordering::Relaxed),
+            Some(buf) => {
+                drop(buf);
+                self.dropped_at_cap.fetch_add(1, Ordering::Relaxed)
+            }
+        };
+    }
+
+    fn stats(&self) -> BufferStats {
+        let (held, held_bytes) = {
+            let idle = lock(&self.idle);
+            (idle.count() as u64, idle.bytes as u64)
+        };
+        BufferStats {
+            pool: PoolStats {
+                hits: self.hits.load(Ordering::Relaxed),
+                misses: self.misses.load(Ordering::Relaxed),
+                returns: self.returns.load(Ordering::Relaxed),
+                dropped_at_cap: self.dropped_at_cap.load(Ordering::Relaxed),
+                held,
+            },
+            held_bytes,
+            cap_bytes: self.cap_bytes as u64,
+        }
+    }
+}
+
+/// A [`BufferPool`] that keeps nothing: each take is a miss with a new
+/// buffer, and each buffer given back is dropped (counted as dropped at a
+/// cap of 0). For A/B runs and as the reference of tests.
+pub struct NoBuffers {
+    misses: AtomicU64,
+    dropped: AtomicU64,
+}
+
+impl NoBuffers {
+    pub fn new() -> Self {
+        NoBuffers { misses: AtomicU64::new(0), dropped: AtomicU64::new(0) }
+    }
+}
+
+impl Default for NoBuffers {
+    fn default() -> Self {
+        NoBuffers::new()
+    }
+}
+
+impl Shrink for NoBuffers {
+    fn name(&self) -> &'static str {
+        "no buffers"
+    }
+
+    fn shrink_to(&self, _keep: usize) -> usize {
+        0
+    }
+}
+
+impl BufferPool for NoBuffers {
+    fn take(&self, min_len: usize) -> Vec<u8> {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        Vec::with_capacity(min_len)
+    }
+
+    fn give(&self, buf: Vec<u8>) {
+        drop(buf);
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn stats(&self) -> BufferStats {
+        BufferStats {
+            pool: PoolStats { misses: self.misses.load(Ordering::Relaxed), dropped_at_cap: self.dropped.load(Ordering::Relaxed), ..PoolStats::default() },
+            ..BufferStats::default()
+        }
+    }
+}
+
+/// A buffer taken from a [`BufferPool`]. It gives the buffer back when it
+/// drops, also when a panic unwinds. It owns an `Arc` of its pool, so it has
+/// no lifetime and can go from one layer to the next.
+///
+/// Only the bytes written since the take are readable: [`PooledBuf::filled`],
+/// `Deref`, [`PooledBuf::len`] and [`PooledBuf::into_vec`] cover
+/// `[0, filled)`. A write goes through [`PooledBuf::area`] and
+/// [`PooledBuf::commit`], or through [`PooledBuf::extend_from_slice`]. The
+/// length of the `Vec` is the high-water mark of the bytes that a use
+/// initialized; it changes only through `resize` and `truncate` (safe Rust).
+pub struct PooledBuf {
+    /// `Some` until the drop or [`PooledBuf::into_vec`].
+    buf: Option<Vec<u8>>,
+    /// The bytes written since the take.
+    filled: usize,
+    /// The bytes of the last [`PooledBuf::area`] that are not committed yet.
+    area: usize,
+    pool: Arc<dyn BufferPool>,
+}
+
+impl PooledBuf {
+    /// A buffer of `pool` with a capacity of at least `min_len` and no
+    /// readable byte.
+    pub fn take(pool: &Arc<dyn BufferPool>, min_len: usize) -> PooledBuf {
+        let buf = pool.take(min_len);
+        PooledBuf { buf: Some(buf), filled: 0, area: 0, pool: Arc::clone(pool) }
+    }
+
+    fn vec(&self) -> &Vec<u8> {
+        self.buf.as_ref().expect("a guard holds its buffer until the drop")
+    }
+
+    /// The `len` writable bytes after the filled bytes. Bytes past the
+    /// high-water mark are zeroed once; the bytes of an earlier use are not
+    /// zeroed again. They are not readable until [`PooledBuf::commit`].
+    pub fn area(&mut self, len: usize) -> &mut [u8] {
+        let (start, end) = (self.filled, self.filled + len);
+        let buf = self.buf.as_mut().expect("a guard holds its buffer until the drop");
+        if buf.len() < end {
+            buf.resize(end, 0);
+        }
+        self.area = len;
+        &mut buf[start..end]
+    }
+
+    /// `n` bytes at the start of the last area are written: they become
+    /// readable. `n` above the length of the area is a bug of the caller.
+    pub fn commit(&mut self, n: usize) {
+        assert!(n <= self.area, "commit of {n} bytes, but the area has {}", self.area);
+        self.area -= n;
+        self.filled += n;
+    }
+
+    /// Writes `b` after the filled bytes.
+    pub fn extend_from_slice(&mut self, b: &[u8]) {
+        let filled = self.filled;
+        let buf = self.buf.as_mut().expect("a guard holds its buffer until the drop");
+        // Over the old bytes first, then past the high-water mark.
+        let over = (buf.len() - filled).min(b.len());
+        buf[filled..filled + over].copy_from_slice(&b[..over]);
+        buf.extend_from_slice(&b[over..]);
+        self.filled += b.len();
+        self.area = 0;
+    }
+
+    /// The bytes written since the take.
+    pub fn filled(&self) -> &[u8] {
+        &self.vec()[..self.filled]
+    }
+
+    /// The count of bytes written since the take.
+    pub fn len(&self) -> usize {
+        self.filled
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.filled == 0
+    }
+
+    /// The written bytes as a `Vec`, which does not go back to the pool.
+    pub fn into_vec(mut self) -> Vec<u8> {
+        let mut buf = self.buf.take().expect("a guard holds its buffer until the drop");
+        buf.truncate(self.filled);
+        buf
+    }
+}
+
+impl Deref for PooledBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.filled()
+    }
+}
+
+/// Only the count of written bytes: the bytes can be those of a file.
+impl fmt::Debug for PooledBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PooledBuf").field("filled", &self.filled).finish()
+    }
+}
+
+impl Drop for PooledBuf {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            self.pool.give(buf);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +740,206 @@ mod tests {
         assert_eq!(s.returns + s.dropped_at_cap, THREADS * ROUNDS);
         assert!(s.held <= 4);
         assert!(s.hits > 0, "items are reused");
+    }
+
+    /// A pool of buffers of tests: classes of 1 KiB and 4 KiB, 8 KiB idle.
+    fn classes() -> Arc<dyn BufferPool> {
+        Arc::new(ByteClasses::new("test buffers", &[1024, 4096], 8192))
+    }
+
+    /// `n` bytes of an xorshift from `seed`.
+    fn noise(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_take_uses_the_smallest_class_that_fits() {
+        let pool = classes();
+        let small = pool.take(0);
+        let big = pool.take(1025);
+        assert!(small.capacity() >= 1024 && small.capacity() < 4096, "{}", small.capacity());
+        assert!(big.capacity() >= 4096, "{}", big.capacity());
+        let bytes = (small.capacity() + big.capacity()) as u64;
+        pool.give(small);
+        pool.give(big);
+        let s = pool.stats();
+        assert_eq!((s.pool.misses, s.pool.returns, s.pool.held, s.held_bytes), (2, 2, 2, bytes));
+        assert!(pool.take(10).capacity() < 4096, "a small take gets the buffer of the small class");
+        assert!(pool.take(2000).capacity() >= 4096, "a take above the small class gets the big buffer");
+        assert_eq!(pool.stats().pool.hits, 2);
+        // A buffer between two limits goes to the lower class.
+        pool.give(Vec::with_capacity(2000));
+        let mid = pool.take(1024);
+        assert!(mid.capacity() >= 2000);
+        assert_eq!(pool.stats().pool.hits, 3);
+        assert_eq!(pool.stats().held_bytes, 0);
+    }
+
+    #[test]
+    fn a_take_above_the_largest_class_is_a_miss_and_its_give_is_dropped() {
+        let pool = classes();
+        let huge = pool.take(5000);
+        assert!(huge.capacity() >= 5000);
+        pool.give(huge);
+        // Below the smallest class: dropped too.
+        pool.give(Vec::with_capacity(10));
+        let s = pool.stats();
+        assert_eq!((s.pool.misses, s.pool.returns, s.pool.dropped_at_cap, s.pool.held, s.held_bytes), (1, 0, 2, 0, 0));
+    }
+
+    #[test]
+    fn the_idle_bytes_never_pass_the_cap() {
+        let pool = classes();
+        for _ in 0..3 {
+            pool.give(Vec::with_capacity(4096));
+            assert!(pool.stats().held_bytes <= 8192);
+        }
+        pool.give(Vec::with_capacity(1024));
+        let s = pool.stats();
+        assert_eq!((s.pool.returns, s.pool.dropped_at_cap, s.pool.held), (2, 2, 2));
+        assert_eq!((s.held_bytes, s.cap_bytes), (8192, 8192));
+    }
+
+    #[test]
+    fn a_buffer_guard_gives_the_buffer_back_on_drop_and_when_a_panic_unwinds() {
+        let pool = classes();
+        {
+            let mut b = PooledBuf::take(&pool, 100);
+            b.extend_from_slice(b"abc");
+        }
+        assert_eq!(pool.stats().pool.held, 1);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _b = PooledBuf::take(&pool, 100);
+            let _c = PooledBuf::take(&pool, 100);
+            panic!("a panic while the buffers are taken");
+        }));
+        assert!(r.is_err());
+        let s = pool.stats();
+        assert_eq!((s.pool.hits, s.pool.misses, s.pool.returns, s.pool.held), (1, 2, 3, 2));
+    }
+
+    #[test]
+    fn into_vec_gives_the_written_bytes_and_does_not_give_the_buffer_back() {
+        let pool = classes();
+        // An earlier use leaves 600 bytes in the buffer.
+        let mut a = PooledBuf::take(&pool, 600);
+        a.extend_from_slice(&[7; 600]);
+        drop(a);
+        let mut b = PooledBuf::take(&pool, 600);
+        b.extend_from_slice(b"xyz");
+        assert_eq!(b.into_vec(), b"xyz");
+        let s = pool.stats();
+        assert_eq!((s.pool.hits, s.pool.returns, s.pool.held), (1, 1, 0));
+    }
+
+    #[test]
+    fn area_and_commit_show_only_the_committed_bytes() {
+        let pool = classes();
+        let mut b = PooledBuf::take(&pool, 64);
+        assert!(b.is_empty());
+        let a = b.area(10);
+        assert_eq!(a, &[0; 10], "new bytes past the high-water mark are zeroed");
+        a[..4].copy_from_slice(b"abcd");
+        b.commit(2);
+        assert_eq!(b.filled(), b"ab");
+        // The rest of the area stays writable.
+        b.commit(2);
+        assert_eq!(&*b, b"abcd");
+        b.extend_from_slice(b"ef");
+        assert_eq!((b.len(), b.is_empty()), (6, false));
+        assert_eq!(format!("{b:?}"), "PooledBuf { filled: 6 }", "the bytes are not printed");
+        drop(b);
+        // The next use sees the old bytes only through an area, which is
+        // writable: they are not zeroed again and not readable.
+        let mut c = PooledBuf::take(&pool, 64);
+        assert_eq!(&c.area(4)[..], b"abcd", "no zero fill of a reused buffer");
+        assert!(c.filled().is_empty());
+        // extend_from_slice writes over the old bytes and past them.
+        c.extend_from_slice(&[9; 12]);
+        assert_eq!(c.filled(), &[9; 12]);
+    }
+
+    #[test]
+    #[should_panic(expected = "commit of 5 bytes, but the area has 4")]
+    fn a_commit_past_the_area_is_a_bug() {
+        let pool = classes();
+        let mut b = PooledBuf::take(&pool, 64);
+        b.area(4);
+        b.commit(5);
+    }
+
+    #[test]
+    fn shrink_to_frees_the_largest_class_first() {
+        let pool = ByteClasses::new("read buffers", &[1024, 4096], 1 << 20);
+        for _ in 0..2 {
+            pool.give(Vec::with_capacity(4096));
+            pool.give(Vec::with_capacity(1024));
+        }
+        let s: &dyn Shrink = &pool;
+        assert_eq!(s.name(), "read buffers");
+        assert_eq!(s.shrink_to(2), 2);
+        assert_eq!((pool.stats().pool.held, pool.stats().held_bytes), (2, 2048), "the two big buffers went first");
+        assert_eq!(s.shrink_to(5), 0, "fewer than keep: nothing to free");
+        assert_eq!(s.shrink_to(0), 2);
+        assert_eq!(pool.stats().held_bytes, 0);
+    }
+
+    #[test]
+    fn the_buffer_stats_count_and_show() {
+        let pool = classes();
+        let b = pool.take(10);
+        pool.give(b);
+        let _b = pool.take(10);
+        pool.give(Vec::with_capacity(1 << 20));
+        let s = pool.stats();
+        assert_eq!(s, BufferStats { pool: PoolStats { hits: 1, misses: 1, returns: 1, dropped_at_cap: 1, held: 0 }, held_bytes: 0, cap_bytes: 8192 });
+        assert_eq!(s.to_string(), "hits=1 misses=1 returns=1 dropped=1 held=0 held_bytes=0");
+    }
+
+    #[test]
+    fn no_buffers_never_reuses() {
+        let pool: Arc<dyn BufferPool> = Arc::new(NoBuffers::default());
+        for _ in 0..3 {
+            let mut b = PooledBuf::take(&pool, 100);
+            b.extend_from_slice(b"abc");
+        }
+        assert_eq!(pool.stats(), BufferStats { pool: PoolStats { misses: 3, dropped_at_cap: 3, ..PoolStats::default() }, ..BufferStats::default() });
+        assert_eq!((pool.name(), pool.shrink_to(0)), ("no buffers", 0));
+        assert!(NoBuffers::new().take(70).capacity() >= 70);
+    }
+
+    #[test]
+    fn many_threads_get_their_own_buffers() {
+        const THREADS: u64 = 8;
+        const ROUNDS: u64 = 500;
+        let pool = classes();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let pool = Arc::clone(&pool);
+                s.spawn(move || {
+                    for r in 0..ROUNDS {
+                        let seed = t * ROUNDS + r;
+                        let want = noise(1 + (seed as usize * 131) % 3000, seed);
+                        let mut b = PooledBuf::take(&pool, want.len());
+                        b.area(want.len()).copy_from_slice(&want);
+                        b.commit(want.len());
+                        assert_eq!(b.filled(), &want[..], "no other thread wrote this buffer");
+                    }
+                });
+            }
+        });
+        let s = pool.stats();
+        assert_eq!(s.pool.hits + s.pool.misses, THREADS * ROUNDS);
+        assert_eq!(s.pool.returns + s.pool.dropped_at_cap, THREADS * ROUNDS);
+        assert!(s.held_bytes <= 8192);
+        assert!(s.pool.hits > 0, "buffers are reused");
     }
 }
