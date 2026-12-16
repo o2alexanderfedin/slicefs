@@ -11,8 +11,11 @@ BK=$1; shift; VERS=("$@")
 B=${SLICEFS:-target/release/slicefs}; DL=${BOOST_DIR:?set BOOST_DIR}
 R=${WORK:-$(mktemp -d)}/bt-$BK; rm -rf $R
 T=${STEP_TIMEOUT:-3600}
+. "$(dirname "$0")/../docker-linux-test/seed-flow.sh"
+# The mounts use the branch main of the seed flow.
+export SLICEFS_BRANCH=main
 mkdir -p $R/seed $R/mnt $R/out; echo s > $R/seed/s.txt; echo "version,step,mb,files,secs" > $R/perf.csv
-$B seed $R/store $R/seed >/dev/null 2>&1
+seed_flow "$B" $R/store $R/seed base main >/dev/null 2>&1
 echo "run dir: $R"
 # CPU sampler: a timestamped top snapshot every 30 s in top.log, to see what
 # else uses the CPU when a step is slow.

@@ -4,10 +4,13 @@
 //! environment variable and no configuration file. It builds one `Config` and
 //! one `App`, and gives the `App` to each library call:
 //!
-//! 1. `seed::run_seed` makes a new store from a folder.
-//! 2. `mount::load_store` opens the branch for writing (no mount).
-//! 3. One file is written through the metadata API, and one commit is made.
-//! 4. A new open of the branch reads the file back.
+//! 1. `store_create::create` makes a new, empty store.
+//! 2. `seed::run_seed_opts` puts a folder into the store as the tag `first`.
+//!    A seed makes no branch.
+//! 3. `roots::clone` makes the branch `embed` from the tag `first`.
+//! 4. `mount::load_store` opens the branch for writing (no mount).
+//! 5. One file is written through the metadata API, and one commit is made.
+//! 6. A new open of the branch reads the file back.
 //!
 //! Run it with `cargo run -p slicefs --example embed`. `cargo test` runs it too.
 
@@ -15,8 +18,9 @@ use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 
+use metadata::names::RefKind;
 use metadata::wal::WalConfig;
-use slicefs::{App, Config, content, mount, seed};
+use slicefs::{App, Config, content, mount, roots, seed, store_create};
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 
 /// The inode number of the root folder of a store.
@@ -31,11 +35,18 @@ fn run(dir: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
     let config = Config::builder().branch("embed").local_dir(dir.join("local")).build()?;
     let app = App::builder(config).build()?;
 
-    // A new store, made from a folder with one file.
-    let (source, store) = (dir.join("source"), dir.join("store"));
+    // A new store with the default settings.
+    let store = dir.join("store");
+    store_create::create(&app, &store, &store_create::Request::default())?;
+
+    // The seed: a folder with one file becomes the tag `first`.
+    let source = dir.join("source");
     std::fs::create_dir_all(&source)?;
     std::fs::write(source.join("seed.txt"), b"the first commit\n")?;
-    seed::run_seed(&app, &store, &source, None)?;
+    seed::run_seed_opts(&app, &store, &source, &seed::SeedOptions { name: "first".into(), ..seed::SeedOptions::default() })?;
+
+    // The branch `embed` (the branch of the `Config`), a clone of the tag.
+    roots::clone(&app, &store, "first", Some("embed"), RefKind::Branch, false)?;
 
     // Open the branch for writing, write one file, commit.
     {

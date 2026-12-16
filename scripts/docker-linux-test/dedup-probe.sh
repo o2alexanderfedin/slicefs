@@ -2,8 +2,12 @@
 # Write the same 3 MB file twice across separate mounts; show that the second copy
 # adds ~no CAS bytes and that both files survive remount. Exits non-zero on mismatch
 # or on a wrong Workers line.
+. "$(dirname "$0")/seed-flow.sh"
+# The store is made by store create, the tag base by seed, and the branch main
+# by root clone; the mounts with no --branch use main.
+export SLICEFS_BRANCH=main
 B=$1; R=/tmp/probe; rm -rf $R; mkdir -p $R/src $R/mnt; echo s > $R/src/s.txt
-$B seed $R/store $R/src >/dev/null 2>&1
+seed_flow "$B" $R/store $R/src base main >/dev/null 2>&1
 head -c 3000000 /dev/urandom > $R/r.bin
 # SLICEFS_WORKERS=N mounts with --workers N; the Workers line of each mount must
 # then be "Workers: N (set)", else the script fails at the end.

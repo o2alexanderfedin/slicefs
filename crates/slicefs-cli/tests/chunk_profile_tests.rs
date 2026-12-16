@@ -1,6 +1,7 @@
 //! The chunk profile of a store (Phase 22): a new store records a non-default
 //! FastCDC profile in its header, every open of the content store uses it,
-//! and another profile on an existing store is refused with no change.
+//! and `store create` refuses another profile on an existing store with no
+//! change. A seed into an existing store keeps the profile of the store.
 
 mod common;
 
@@ -14,7 +15,9 @@ use slicefs_cli::header::{self, Access, CHUNK_PROFILE_FLAG, CHUNK_PROFILE_RELEAS
 use slicefs_cli::mount::{start, StartArgs};
 use metadata::store::DictMetadataStore;
 use slicefs_cli::filesystem::SliceFsFilesystem;
-use slicefs_cli::{content, seed};
+use slicefs_cli::content;
+use slicefs_cli::store_create::{self, msg_settings_differ, Request};
+use slicefs_cli::test_flow::{create_seed_clone, create_seed_clone_full, create_seed_clone_with};
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
 
@@ -62,7 +65,7 @@ fn a_store_made_with_a_profile_seeds_with_it() {
     let data = random_bytes(3 << 20, 0x5eed_0022);
     std::fs::write(src.join("big"), &data).unwrap();
     std::fs::write(src.join("small"), b"ten bytes!").unwrap();
-    seed::run_seed(&app, &store, &src, None).unwrap();
+    create_seed_clone(&app, &store, &src, "base", None).unwrap();
 
     let cs = slicefs_cli::open::open_read_only(&app, &store).unwrap();
     assert_eq!(cs.profile(), p);
@@ -155,17 +158,34 @@ fn source(dir: &Path) -> PathBuf {
     src
 }
 
-/// A store at `<dir>/store` seeded with the 16/64/256 KiB profile.
+/// A store at `<dir>/store` made with the 16/64/256 KiB profile and seeded.
 fn seeded_large(dir: &Path) -> PathBuf {
     seeded_large_with(dir, &[])
 }
 
-/// [`seeded_large`], where the header also has `lines`.
+/// [`seeded_large`], where the header also has `lines`. The seed runs with an
+/// `App` that knows the test flags of `lines`, as a newer release would: this
+/// build refuses to write a store with an unknown flag.
 fn seeded_large_with(dir: &Path, lines: &[String]) -> PathBuf {
-    let app = common::app(None);
+    let app = common::builder(slicefs::Config::default()).known_flag("test-ro-feature").build().unwrap();
     let store = dir.join("store");
-    seed::run_seed_full(&app, &store, &source(dir), None, Some(large()), None, lines).unwrap();
+    create_seed_clone_full(&app, &store, &source(dir), "base", None, Some(large()), None, lines).unwrap();
     store
+}
+
+/// The refusal of `store create` for a 16/64/256 KiB store and a request for
+/// the default profile.
+fn profile_differs(store: &Path) -> String {
+    msg_settings_differ(store, &["chunk profile: the store has 16/64/256, the command asks for 4/8/32".to_owned()])
+}
+
+/// The names of the tags of `store`, sorted.
+fn tags(store: &Path) -> Vec<String> {
+    let app = common::app(None);
+    let list = slicefs_cli::open::ref_map(&app, store).unwrap().list(&[metadata::names::RefKind::Tag]).unwrap();
+    let mut names: Vec<String> = list.into_iter().map(|r| r.engine_name).collect();
+    names.sort();
+    names
 }
 
 /// Assert that `err` names both profiles.
@@ -176,60 +196,63 @@ fn assert_names_both(err: &str) {
 }
 
 #[test]
-fn seed_with_a_profile_makes_the_store_with_it() {
+fn store_create_with_a_profile_makes_the_store_with_it() {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let (src, p) = (source(dir.path()), large());
     let new = dir.path().join("new");
-    seed::run_seed_with(&app, &new, &src, None, Some(p)).unwrap();
+    create_seed_clone_with(&app, &new, &src, "base", None, Some(p)).unwrap();
     assert_eq!(format(&new), header::marker_with(DEFAULT_HASHER, p, node(&new)));
     assert_eq!(slicefs_cli::open::open_read_only(&app, &new).unwrap().profile(), p);
 
     let new2 = dir.path().join("new2");
-    seed::run_seed_with(&app, &new2, &src, None, None).unwrap();
+    create_seed_clone_with(&app, &new2, &src, "base", None, None).unwrap();
     assert_eq!(format(&new2), header::marker(DEFAULT_HASHER, node(&new2)));
     assert_eq!(slicefs_cli::open::open_read_only(&app, &new2).unwrap().profile(), ChunkProfile::DEFAULT);
 }
 
 #[test]
-fn seed_refuses_another_profile_and_changes_nothing() {
+fn store_create_refuses_another_profile_and_changes_nothing() {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = seeded_large(dir.path());
     let before = tree(&store);
-    let err = seed::run_seed_with(&app, &store, &dir.path().join("src"), None, Some(ChunkProfile::DEFAULT)).unwrap_err().to_string();
-    assert_names_both(&err);
+    let err = create_seed_clone_with(&app, &store, &dir.path().join("src"), "other", None, Some(ChunkProfile::DEFAULT)).unwrap_err().to_string();
+    assert_eq!(err, profile_differs(&store));
+    assert!(err.contains("the store exists with other settings"), "{err}");
     assert_eq!(tree(&store), before, "the store tree does not change");
-    // The same profile: a seed of another tree into a store with data makes a
-    // new tag (OBJ-04), and the header bytes stay. (A seed of the same tree
-    // with no name makes nothing, #621.)
+    // The same profile: `store create` finds the store, and a seed of another
+    // tree with a new name makes a new tag. The header bytes stay.
     let header = format(&store);
     std::fs::write(dir.path().join("src").join("more.txt"), b"another tree").unwrap();
-    seed::run_seed_with(&app, &store, &dir.path().join("src"), None, Some(large())).expect("the same profile seeds a new root");
+    create_seed_clone_with(&app, &store, &dir.path().join("src"), "other", None, Some(large())).expect("the same profile seeds a new tag");
     assert_eq!(format(&store), header, "the header does not change");
-    let tags = slicefs_cli::open::ref_map(&app, &store).unwrap().list(&[metadata::names::RefKind::Tag]).unwrap();
-    assert_eq!(tags.len(), 1, "one new tag");
+    assert_eq!(tags(&store), ["base", "other"], "the tag of the first seed and one new tag");
 }
 
-/// A seed with a bad source (missing, or a file) fails before the header
-/// write: the new store gets no FORMAT (so no profile), no packs and no
-/// index, and a seed with another profile then works.
+/// A seed with a bad source (missing, or a file) into a store that `store
+/// create` made with a profile fails: the error names the source, no file
+/// of the store changes (no tag, no FORMAT file, no pack), and the header
+/// keeps the profile. A seed of a good source then uses the profile of the store.
 #[test]
-fn a_failed_seed_does_not_fix_the_profile() {
+fn a_failed_seed_keeps_the_store_as_it_was_made() {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
+    let p = ChunkProfile::new(8192, 16384, 65536).unwrap();
+    store_create::create(&app, &store, &Request { profile: Some(p), ..Request::default() }).unwrap();
+    let (header, before) = (format(&store), tree(&store));
     let file = dir.path().join("file");
     std::fs::write(&file, b"not a dir").unwrap();
     for bad in [dir.path().join("missing"), file] {
-        let err = seed::run_seed_with(&app, &store, &bad, None, Some(large())).unwrap_err().to_string();
-        for part in [FORMAT_FILE, "pack", "name", "segments"] {
-            assert!(!store.join(part).exists(), "{part} after a failed seed from {}", bad.display());
-        }
+        let err = create_seed_clone(&app, &store, &bad, "base", None).unwrap_err().to_string();
         assert!(err.contains(&bad.display().to_string()), "the error names the source: {err}");
+        assert_eq!(tree(&store), before, "the store tree does not change after a failed seed from {}", bad.display());
+        assert!(!store.join(FORMAT_FILE).exists());
+        assert!(tags(&store).is_empty(), "no tag after a failed seed from {}", bad.display());
+        assert_eq!(format(&store), header, "the header does not change");
     }
-    let p = ChunkProfile::new(8192, 16384, 65536).unwrap();
-    seed::run_seed_with(&app, &store, &source(dir.path()), None, Some(p)).unwrap();
+    create_seed_clone(&app, &store, &source(dir.path()), "base", None).unwrap();
     assert_eq!(format(&store), header::marker_with(DEFAULT_HASHER, p, node(&store)));
     assert_eq!(slicefs_cli::open::open_read_only(&app, &store).unwrap().profile(), p);
 }
@@ -242,7 +265,7 @@ fn a_store_of_another_hash_keeps_its_chunk_profile() {
     let dir = TempDir::new().unwrap();
     let (store, p) = (dir.path().join("store"), large());
     let keyed = hasher_by_name("test-keyed-blake3").unwrap();
-    seed::run_seed_with(&app, &store, &source(dir.path()), Some("test-keyed-blake3"), Some(p)).unwrap();
+    create_seed_clone_with(&app, &store, &source(dir.path()), "base", Some("test-keyed-blake3"), Some(p)).unwrap();
     assert_eq!(format(&store), header::marker_with(keyed, p, node(&store)));
     let cs = slicefs_cli::open::open_read_only(&app, &store).unwrap();
     assert_eq!((cs.profile(), cs.hasher().name()), (p, "test-keyed-blake3"));

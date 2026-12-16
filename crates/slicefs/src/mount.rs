@@ -1957,7 +1957,6 @@ mod tests {
     /// that knows the flag). Then `gc-tmp/bait` (one byte), as bait for the
     /// cleanup of a writable open.
     fn ro_fixture() -> TempDir {
-        let app = crate::App::new(crate::Config::default()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         for (name, data) in source_files() {
@@ -1967,8 +1966,9 @@ mod tests {
         }
         let store = dir.path().join("store");
         // The header is made once, with the test flag. A store "without" the
-        // flag is a store for which this build knows the flag.
-        crate::seed::run_seed_full(&app, &store, &src, None, None, None, &[RO_FLAG_LINE.trim_end().to_string()]).unwrap();
+        // flag is a store for which this build knows the flag. The seed and
+        // the clone write, so they run on the services of [`knowing`].
+        crate::test_flow::create_seed_clone_full(&knowing(), &store, &src, "base", None, None, None, &[RO_FLAG_LINE.trim_end().to_string()]).unwrap();
         std::fs::create_dir_all(store.join("gc-tmp")).unwrap();
         std::fs::write(store.join("gc-tmp").join("bait"), b"x").unwrap();
         dir
@@ -2251,9 +2251,15 @@ mod tests {
         assert!(request.exists(), "the refused mount did not clean ctl/");
         std::fs::remove_file(&request).unwrap();
         // A seed beside the mount makes a new root (a tag, OBJ-04 of plan
-        // 49-07): it takes no branch, so the lease of the mount stays.
-        crate::seed::run_seed_full(&knowing(), &store, &dir.path().join("src"), None, None, None, &[]).expect("a seed beside a mount makes a tag");
-        assert_eq!(crate::open::ref_map(&app, &store).unwrap().list(&[metadata::names::RefKind::Tag]).unwrap().len(), 1, "one new tag");
+        // 49-07): it takes no branch, so the lease of the mount stays. The
+        // fixture has the tag `base`; the seed adds the tag `beside`.
+        let tags = || crate::open::ref_map(&app, &store).unwrap().list(&[metadata::names::RefKind::Tag]).unwrap().into_iter().map(|t| t.engine_name).collect::<Vec<_>>();
+        let before = tags();
+        let beside = crate::seed::SeedOptions { name: "beside".into(), ..crate::seed::SeedOptions::default() };
+        crate::seed::run_seed_opts(&knowing(), &store, &dir.path().join("src"), &beside).expect("a seed beside a mount makes a tag");
+        let after = tags();
+        assert_eq!(after.len(), before.len() + 1, "one new tag: {before:?} -> {after:?}");
+        assert!(after.iter().any(|t| t == "beside") && !before.iter().any(|t| t == "beside"), "the new tag is `beside`: {after:?}");
         assert!(writer(&store).is_some(), "the mount keeps the lease of its branch");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         assert!(crate::ctl::mount_live(&knowing(), &store), "the mounted lock is held after destroy, until stop");
@@ -2536,7 +2542,7 @@ mod tests {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("a.txt"), b"hello").unwrap();
         let app = crate::App::new(crate::Config::default()).unwrap();
-        crate::seed::run_seed(&app, &store, &src, None).unwrap();
+        crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
         let store = store.as_path();
         let double = Recorder { app, threads: Arc::default() };
         let started = start(&double, store, &StartArgs::default(), None).expect("the mount starts on the double");

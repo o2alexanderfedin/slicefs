@@ -168,8 +168,9 @@ Each open function of `open.rs` builds one `OpenMode`:
 | `engine_store_for_read` | none | none |
 
 These opens are bare (`OpenMode::bare()`): the read and the write of the header
-(`header.rs`), `gc::store_usage`, the pack count of `stats`, the branch check
-of `seed`, and the check of a new branch in `mount`.
+(`header.rs`, also for the store probe of `store create`, `seed` and
+`import`), `gc::store_usage`, the pack count of `stats`, and the check of a
+new branch in `mount`.
 
 ## The configuration keys
 
@@ -202,7 +203,9 @@ and no configuration file. Two examples show this:
 
 - The example in the docs of the crate `slicefs` (`lib.rs`) opens a store with
   no header, puts an object on a branch and commits.
-- `crates/slicefs/examples/embed.rs` makes a store with `seed::run_seed`,
+- `crates/slicefs/examples/embed.rs` makes a store with
+  `store_create::create`, copies a directory into it as a tag with
+  `seed::run_seed_opts`, makes a branch from the tag with `roots::clone`,
   opens the branch with `mount::load_store`, writes one file through the
   metadata API (application programming interface), commits, and reads the
   file back after a new open. It is the example `embed` of the package

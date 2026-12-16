@@ -127,15 +127,10 @@ cp file.bin ./mnt/
 slicefs unmount ./mnt --store ./store
 ```
 
-Some older forms of `seed` and `import` are deprecated. A later release removes
-them. This release writes a `warning:` line on stderr for each of them. The
-output on stdout and the exit code do not change:
-
-- `seed` or `import` makes a store when there is none. Run `slicefs store create` first.
-- `seed` or `import` runs without `--name`. Give `--name NAME`.
-- `seed` without `--name` into a store with no branch and no tag makes the branch
-  of this host. A later release makes a tag. Make a branch with `slicefs root create`
-  or `slicefs root clone`.
+`seed` makes only a tag, and never a branch. A repeat of the same seed writes
+nothing. A seed into a path with no store is refused. For the rules and the
+texts, see
+[docs/user/README.md](docs/user/README.md#copy-a-directory-tree-into-a-store-slicefs-seed).
 
 SIGTERM, SIGINT or SIGHUP also stop a mount cleanly. At start, the mount
 prints its worker count, for example `Workers: 4 (default)`.
@@ -147,8 +142,8 @@ prints its worker count, for example `Workers: 4 (default)`.
 | `slicefs mount --store STORE MOUNTPOINT` | Mount a store. `--root REF` mounts a branch writable, or a tag or a pin read-only. `--read-only` follows a branch that another machine writes. `--commit HASH --temp` mounts a commit through a temporary branch. |
 | `slicefs unmount MOUNTPOINT [--store STORE]` | Unmount. With `--store`, wait until no mount uses the store. |
 | `slicefs store create STORE` | Make a new store (`--hash`, `--chunk-profile`, `--boundary-salt`). Prints `created` or `exists` and the settings. A store with different settings is refused. |
-| `slicefs seed STORE SOURCE_DIR --name NAME` | Copy a directory tree into a store, as the tag `NAME`. Without `--name`, or with no store, the command works as before, and it writes a deprecation warning. |
-| `slicefs import STORE INPUT --name NAME` | Put a tar archive into a store, as the tag `NAME`. Without `--name`, or with no store, the command works as before, and it writes a deprecation warning. |
+| `slicefs seed STORE SOURCE_DIR --name NAME` | Copy a directory tree into a store that `store create` made, as the tag `NAME`. A repeat with the same name and the same tree writes nothing (exit code 0). The same name with another tree is refused (exit code 1). |
+| `slicefs import STORE INPUT --name NAME` | Put a tar archive into a store that `store create` made, as the tag `NAME`. The rules of a repeat are the same as for `seed`. |
 | `slicefs stats STORE` | Show sizes, deduplication ratios, the store format and the chunk profile. |
 | `slicefs scrub STORE` | Read and check every object. List the files that a bad object damages. Exit status 0 when the store is clean, 1 on damage. |
 | `slicefs gc STORE` | Delete ended pins and temporary branches, then free the packs that no ref and no lease reaches. |

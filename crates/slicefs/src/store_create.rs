@@ -43,6 +43,12 @@ pub struct Request<'a> {
     pub profile: Option<ChunkProfile>,
     /// `--boundary-salt` (`None`: no salt).
     pub salt: Option<SaltOpt>,
+    /// The hidden `--format-line` options: header lines that a new store
+    /// gets after its own lines (a test hook: the scripts make a store with
+    /// an unknown feature flag). The whole header is parsed before any
+    /// write, so a bad line makes nothing. An existing store does not
+    /// compare them: they are no setting.
+    pub lines: &'a [String],
 }
 
 /// The settings of a store that last for its life.
@@ -142,25 +148,30 @@ fn differences(have: &Settings, want: &Request<'_>, hash: &dyn ObjectHasher) -> 
     out
 }
 
-/// What is at the path before the create.
-enum Found {
-    /// No store: a new path, an empty directory, or the engine directories
-    /// with no tag and no branch (a create that a crash stopped).
+/// What is at a store path ([`probe`]).
+pub(crate) enum Probe {
+    /// No store: a missing path, an empty directory, or the engine
+    /// directories with no header and no ref (a create that a crash
+    /// stopped).
     New,
     /// A store with this header.
     Store(Header),
 }
 
-/// Look at `store`. Writes nothing in a directory that is not a store: the
-/// entries are listed before the first open, because an open makes the
-/// engine directories.
-fn look(app: &impl StoreOpener, store: &Path) -> std::io::Result<Found> {
+/// What is at the path `store`, for `store create` (and for `seed` and
+/// `import`, which refuse a path with no store). It writes nothing: in a
+/// directory that is not a store, the entries are listed before the first
+/// open, because an open makes the engine directories. `Err`: a path that
+/// holds something that is not a store (a directory of other files, the
+/// text of [`msg_not_a_store`]; a store of an older format with a FORMAT
+/// file; data with no header), or a header that does not read.
+pub(crate) fn probe(app: &impl StoreOpener, store: &Path) -> std::io::Result<Probe> {
     let refuse = |what: &str| std::io::Error::other(msg_not_a_store(store, what));
     // An S3 store has no folder to list: its header and its data tell.
     if !crate::store_spec::StoreSpec::is_s3(store) {
         let dir = crate::backend::dir::missing_or_empty(store).and_then(|empty| Ok((empty, empty || crate::backend::dir::only_engine_entries(store)?)));
         match dir {
-            Ok((true, _)) => return Ok(Found::New),
+            Ok((true, _)) => return Ok(Probe::New),
             Ok((false, false)) => {
                 // An older store (a FORMAT file) is refused with its own
                 // message; the read refuses it before any open.
@@ -172,7 +183,7 @@ fn look(app: &impl StoreOpener, store: &Path) -> std::io::Result<Found> {
                 if crate::backend::dir::has_engine_spaces(store)
                     && let Some(text) = header::read(app, store)?
                 {
-                    return header::parse(store, &text).map(Found::Store);
+                    return header::parse(store, &text).map(Probe::Store);
                 }
                 return Err(refuse("the directory holds other files"));
             }
@@ -185,12 +196,12 @@ fn look(app: &impl StoreOpener, store: &Path) -> std::io::Result<Found> {
     // now or that a crash stopped, or data with no header. A bad header is
     // refused here with its own message.
     if let Some(text) = header::read(app, store)? {
-        return header::parse(store, &text).map(Found::Store);
+        return header::parse(store, &text).map(Probe::Store);
     }
     if header::has_data(app, store)? {
         return Err(refuse("it has a tag or a branch but no store header (the tag sys/format)"));
     }
-    Ok(Found::New)
+    Ok(Probe::New)
 }
 
 /// The result for the existing store with the header `h`: [`Outcome::Exists`]
@@ -212,7 +223,7 @@ fn existing(app: &(impl StoreOpener + Hashers), store: &Path, h: &Header, want: 
 pub fn create(app: &(impl StoreOpener + Hashers), store: &Path, want: &Request<'_>) -> std::io::Result<Outcome> {
     let name = want.hash.unwrap_or(DEFAULT_HASHER.name());
     let hash = app.hasher_by_name(name).ok_or_else(|| std::io::Error::other(format!("unknown hash {name:?}; known: {}", chunk_store::hasher_names())))?;
-    if let Found::Store(h) = look(app, store)? {
+    if let Probe::Store(h) = probe(app, store)? {
         return existing(app, store, &h, want, hash);
     }
     let profile = want.profile.unwrap_or(ChunkProfile::DEFAULT);
@@ -222,7 +233,7 @@ pub fn create(app: &(impl StoreOpener + Hashers), store: &Path, want: &Request<'
         Some(SaltOpt::Random) => Some(crate::content::random_salt()?),
         Some(SaltOpt::Value(v)) => Some(v),
     };
-    match header::create_settings(app, store, hash, profile, salt) {
+    match header::create_with(app, store, hash, profile, salt, want.lines) {
         Ok(()) => Ok(Outcome::Created(Settings { hash: hash.name(), profile, salt })),
         // A parallel create won: its header decides.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -299,7 +310,7 @@ mod tests {
     #[test]
     fn the_settings_go_into_the_header_as_seed_writes_it() {
         let salt = [7u8; 32];
-        let want = Request { hash: Some("sha256"), profile: Some(profile(16, 64, 256)), salt: Some(SaltOpt::Value(salt)) };
+        let want = Request { hash: Some("sha256"), profile: Some(profile(16, 64, 256)), salt: Some(SaltOpt::Value(salt)), lines: &[] };
         let d = tempfile::tempdir().unwrap();
         let (made, seeded) = (d.path().join("made"), d.path().join("seeded"));
         let got = create(app(), &made, &want).unwrap();
@@ -341,7 +352,7 @@ mod tests {
             (d.path(), Request { salt: Some(SaltOpt::Random), ..Request::default() }, vec!["boundary salt: the store has none, the command asks for random"]),
             (&salted, Request::default(), vec!["boundary salt: the store has 0101", "the command asks for none"]),
             (&salted, Request { salt: Some(SaltOpt::Value([2; 32])), ..Request::default() }, vec!["the command asks for 0202"]),
-            (d.path(), Request { hash: Some("sha256"), profile: Some(profile(16, 64, 256)), salt: Some(SaltOpt::Random) }, vec!["hash: ", "; chunk profile: ", "; boundary salt: "]),
+            (d.path(), Request { hash: Some("sha256"), profile: Some(profile(16, 64, 256)), salt: Some(SaltOpt::Random), lines: &[] }, vec!["hash: ", "; chunk profile: ", "; boundary salt: "]),
         ];
         for (store, want, parts) in cases {
             let (text, before) = (header_text(store), tree(store));
@@ -454,6 +465,24 @@ mod tests {
         crate::content::check_write_full(app(), d.path(), None, None, None, &["incompat test-new-feature r-test".to_owned()]).unwrap();
         let err = create(app(), d.path(), &Request::default()).expect_err("refused").to_string();
         assert!(err.contains("test-new-feature"), "{err}");
+    }
+
+    /// The lines of `--format-line` go into the header of a new store, in
+    /// order; a bad line makes nothing; an existing store does not compare
+    /// them.
+    #[test]
+    fn format_lines_go_into_a_new_header_only() {
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("s");
+        let lines = ["compat test-b r-test".to_owned(), "compat test-a r-test".to_owned()];
+        assert!(matches!(create(app(), &store, &Request { lines: &lines, ..Request::default() }).unwrap(), Outcome::Created(_)));
+        assert!(header_text(&store).ends_with("compat test-b r-test\ncompat test-a r-test\n"), "{}", header_text(&store));
+        assert!(matches!(create(app(), &store, &Request::default()).unwrap(), Outcome::Exists(_)), "the lines are no setting");
+
+        let bad = d.path().join("bad");
+        let err = create(app(), &bad, &Request { lines: &["incompat Bad_Name r-test".to_owned()], ..Request::default() }).expect_err("refused").to_string();
+        assert!(err.contains("bad feature flag line"), "{err}");
+        assert!(!bad.exists(), "a bad line makes nothing");
     }
 
     /// An unknown hash name is refused before anything is made.

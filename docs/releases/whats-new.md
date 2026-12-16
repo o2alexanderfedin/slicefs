@@ -7,19 +7,37 @@ This is a patch release (a release with small changes and fixes). The store form
 - You can run it again. On a store with the same settings, it prints `exists` and writes nothing. On a store with different settings, it fails with exit code 1. It names each setting that is different, and it writes nothing.
 - See `docs/user/README.md`.
 
-### Deprecated forms of `seed` and `import`
+### Changed: `seed` and `import`
 
-A later release removes these forms. This release still runs them, but it writes a `warning:` line on stderr. The output on stdout and the exit code do not change.
+This change breaks scripts that use the old forms. The v2.6.1 warnings are gone, because the old forms are refused now.
 
-- `seed` or `import` makes a store when there is none. Run `slicefs store create STORE` first.
-- `seed` or `import` runs without `--name`. Give `--name NAME`.
-- `seed` without `--name` into a store with no branch and no tag makes the branch of this host. A later release makes a tag. Make a branch with `slicefs root create` or `slicefs root clone`.
+- `--name NAME` is necessary for `seed` and `import`. A command line with no `--name` is a usage error (exit code 2).
+- `seed` and `import` refuse a path with no store, and make nothing there (no directory and no header): `slicefs seed error: no store at STORE; run slicefs store create STORE` (exit code 1). For `import`, the text starts with `slicefs import error:`.
+- `seed` makes only a tag, and never a branch. The global option `--branch` has no effect on `seed`. Only `slicefs root create` and `slicefs root clone` make a branch.
+- `--hash`, `--chunk-profile` and `--boundary-salt` are options of `slicefs store create` only. The hidden test option `--format-line` is also an option of `store create` only. `seed` and `import` use the settings of the store.
+- You can run the same `seed` or `import` again. The result depends on the tag `NAME` and on the tree:
 
-The full list of the warning lines is in `docs/user/README.md`, in the section "Deprecated forms of seed and import". There is no option that stops the warnings.
+| Case | stdout | stderr | Exit code |
+|---|---|---|---|
+| The tag `NAME` has the same tree | `ID NAME` | `note: tag NAME exists with the same tree; nothing was made` | 0 |
+| The tag `NAME` has another tree | nothing | `slicefs seed error: tag NAME is taken by another tree` | 1 |
+| The tag `NAME` is deleted while the command runs | nothing | `slicefs seed error: the tag NAME was deleted while this command ran; nothing was made` | 1 |
+| There is no tag `NAME`, and an older tag `OTHER` has the same tree | `ID NAME` of the new tag | `note: the tree is the same as tag OTHER` | 0 |
+
+In the first three rows, the command writes nothing into the store. A repeat reads all of the source again and computes its tree, because it must know the tree.
+
+What to change in a script:
+
+```sh
+slicefs store create STORE
+slicefs seed STORE SOURCE_DIR --name NAME
+slicefs root clone STORE NAME --name BRANCH
+```
+
+Give the store settings to `store create`, not to `seed`. Make a branch with `root clone` when a writable mount needs one. The full rules are in `docs/user/README.md`, in the section "Copy a directory tree into a store".
 
 ### Fixes
 
-- When you do a `seed` without `--name` again into a store with data, it makes nothing. A tag can have the same tree, or a branch whose last commit a seed made. Then the seed prints the ID of that root and writes `note: the tag N exists with the same tree; nothing was made` on stderr. Before, each repeat made one more tag. With `--name`, a seed of the same tree with a different name still makes a new tag.
 - For a store of store format 10, the commands now give the message about an older format. This message names `docs/user/upgrade.md`. Before, the message was `damaged data: a tag`.
 
 ### Known limits

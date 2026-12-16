@@ -21,7 +21,7 @@ use metadata::names::RefId;
 use metadata::wal::WalConfig;
 use slicefs_cli::filesystem::CtlState;
 use slicefs_cli::mount::{start, Started, StartArgs};
-use slicefs_cli::seed::run_seed;
+use slicefs_cli::test_flow::create_seed_clone;
 use tempfile::TempDir;
 
 /// How long a client may run before the test kills it and fails.
@@ -36,7 +36,7 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    create_seed_clone(&app, &store, &src, "base", None).unwrap();
     let host = slicefs_cli::host::default_branch().unwrap();
     let main = slicefs_cli::open::ref_map(&app, &store).unwrap().resolve(&host, |_| true).unwrap().id;
     (dir, store, main)

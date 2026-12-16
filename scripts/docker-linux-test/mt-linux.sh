@@ -9,8 +9,12 @@ case "${EXPECT_ALLOCATOR:-glibc}" in
   glibc|none) ;;
   *) echo "mt-linux.sh: EXPECT_ALLOCATOR must be glibc or none, not '$EXPECT_ALLOCATOR'"; exit 1 ;;
 esac
+. "$(dirname "$0")/seed-flow.sh"
+# The store is made by store create, the tag base by seed, and the branch main
+# by root clone; the mounts with no --branch use main.
+export SLICEFS_BRANCH=main
 B=$1; R=/tmp/run; rm -rf $R; mkdir -p $R/src $R/mnt; echo seed-file > $R/src/seed.txt
-$B seed $R/store $R/src >/dev/null 2>&1
+seed_flow "$B" $R/store $R/src base main >/dev/null 2>&1
 $B mount --store $R/store ${SLICEFS_WORKERS:+--workers $SLICEFS_WORKERS} $R/mnt </dev/null > $R/mount.log 2>&1 &
 MP=$!
 for i in $(seq 1 20); do mountpoint -q $R/mnt && break; sleep 1; done

@@ -5,6 +5,10 @@
 # Needs a debug build: the hidden mount flag --test-panic-create exists only there.
 # Runs inside the Docker container. Usage: panic-replay.sh <slicefs-binary>
 # verify-phases.sh runs it; it can also run alone. Exit status 1 when a check failed.
+. "$(dirname "$0")/seed-flow.sh"
+# The store is made by store create, the tag base by seed, and the branch main
+# by root clone; the mounts with no --branch use main.
+export SLICEFS_BRANCH=main
 B=$1; R=/tmp/pr; rm -rf $R; mkdir -p $R; F=0
 ok(){ echo "  $1: ok"; }; bad(){ echo "  $1: FAIL ${2:-}"; F=1; }
 step(){ local n=$1 t=$2; shift 2
@@ -24,7 +28,7 @@ mkdir -p $R/src; echo "seeded" > $R/src/seed.txt
 head -c 1000000 /dev/urandom > $R/pa.bin
 for W in 4 1; do   # 1 worker: the request runs on the reader thread (inline)
   S=$R/s$W; M=$R/m$W; : > $R/mount.log
-  $B seed $S $R/src >/dev/null 2>&1
+  seed_flow "$B" $S $R/src base main >/dev/null 2>&1
   # Create 2 in the mount panics; no commit timer, so only the write log keeps a.bin.
   mnt $S $M --workers $W --commit-interval 0 --test-panic-create 2; up=$?
   [ $up -eq 0 ] || continue

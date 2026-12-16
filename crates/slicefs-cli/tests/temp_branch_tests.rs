@@ -22,7 +22,7 @@ use slicefs_cli::content;
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::handlers;
 use slicefs_cli::mount::{start, temp_end_line, StartArgs, Started, StopReport, TempEnd};
-use slicefs_cli::seed::run_seed;
+use slicefs_cli::test_flow::create_seed_clone;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
@@ -30,8 +30,9 @@ use tempfile::TempDir;
 /// No wait of this file is longer than this.
 const LIMIT: Duration = Duration::from_secs(60);
 
-/// A seeded store with one small file `a.txt`. Returns the folder that holds
-/// it and the store.
+/// A seeded store with one small file `a.txt`: the seed tag `base` and the
+/// branch of this host, a clone of it. Returns the folder that holds it and
+/// the store.
 fn seeded() -> (TempDir, PathBuf) {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
@@ -39,7 +40,7 @@ fn seeded() -> (TempDir, PathBuf) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    create_seed_clone(&app, &store, &src, "base", None).unwrap();
     (dir, store)
 }
 
@@ -142,6 +143,14 @@ fn unmount(started: Started) -> StopReport {
     started.stop()
 }
 
+/// Mount the branch of this host, write the file `name`, and unmount: the host
+/// branch then has a commit that only its own history has, not the seed tag.
+fn host_moves_on(store: &Path, name: &str) {
+    let started = start(&common::app(None), store, &StartArgs::default(), None).unwrap();
+    write_file(&started.fs, name, b"only on the host branch");
+    unmount(started);
+}
+
 /// The start values of a temp mount of the commit `hash`.
 fn temp_args(hash: &str) -> StartArgs {
     StartArgs { commit: Some(hash.to_owned()), temp: true, ..StartArgs::default() }
@@ -168,6 +177,7 @@ fn start_error(store: &Path, args: &StartArgs) -> String {
 fn a_temp_mount_writes_its_own_branch() {
     let app = common::app(None);
     let (_dir, store) = seeded();
+    host_moves_on(&store, "own.txt");
     let h = host_commit(&store);
     let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "later.txt", b"after H");
@@ -187,7 +197,7 @@ fn a_temp_mount_writes_its_own_branch() {
     assert_eq!(t.props.parent, Some(host_id), "the ref that had the commit is the parent");
     let ends = t.expires_at().expect("a temporary branch has an end time");
     assert!((t0 + 86_400..=now_secs() + 86_400).contains(&ends), "the end time is 24 h after the start: {ends}");
-    assert!(slicefs_cli::open::ref_map(&app, &store).unwrap().is_leased(t), "the mount holds the lease of its branch");
+    assert!(slicefs_cli::open::ref_map(&app, &store).unwrap().is_leased(t).unwrap(), "the mount holds the lease of its branch");
     assert!(sees(&started.fs, "a.txt"));
     assert!(!sees(&started.fs, "later.txt"), "the mount shows the tree of H");
 
@@ -266,6 +276,7 @@ fn a_temp_mount_with_no_write_cleans_up() {
 fn a_temp_mount_of_an_older_commit() {
     let app = common::app(None);
     let (_dir, store) = seeded();
+    host_moves_on(&store, "own.txt");
     let old = host_commit(&store);
     let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "later.txt", b"newer");

@@ -53,7 +53,7 @@ fn commands(store: &str, dir: &Path) -> Vec<Vec<String>> {
     let each: Vec<Vec<&str>> = vec![
         vec!["mount", &mp, "--store", store],
         vec!["unmount", &mp, "--store", store],
-        vec!["seed", store, &src],
+        vec!["seed", "--name", "x", store, &src],
         vec!["gc", store],
         vec!["rehash", store, &other],
         vec!["rehash", &other, store],

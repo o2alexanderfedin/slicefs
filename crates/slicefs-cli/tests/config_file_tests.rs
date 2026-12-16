@@ -30,14 +30,17 @@ fn ok(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// A store whose branch `b1` holds one file of 5 bytes, and a config file
+/// A store whose branch `b1` holds one file of 5 bytes (`store create`, a
+/// seed into the tag `t`, `root clone` of `t` to `b1`), and a config file
 /// with `text`.
 fn store_and_file(dir: &TempDir, text: &str) -> (String, String) {
     let src = dir.path().join("src");
     std::fs::create_dir(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    ok(&slicefs(&["--branch", "b1", "seed", s(&store), s(&src)], &[]));
+    ok(&slicefs(&["store", "create", s(&store)], &[]));
+    ok(&slicefs(&["seed", "--name", "t", s(&store), s(&src)], &[]));
+    ok(&slicefs(&["root", "clone", s(&store), "t", "--name", "b1"], &[]));
     let file = dir.path().join("f.toml");
     std::fs::write(&file, text).unwrap();
     (s(&store).to_string(), s(&file).to_string())
