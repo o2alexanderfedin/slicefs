@@ -34,7 +34,7 @@ plan_head_after: d728e155
 
 # Phase 55 Plan 06: Cold reads after R1 on the page Summary
 
-Section 8.2b of `docs/research/io-performance.md` gives the cold reads after R1. Each row sits next to a direct read of the same file at the same time. With the default 4/8/32 KiB profile, R1 and the code before it are about equal (2.3-3.8 ms/MiB after against 2.4-4.2 before, inside the noise). The target of about 1 ms/MiB is not met. The 16 MiB rows show that the slot works: about 95% of the lookups hit on Linux. The page also has the first macOS FSKit baseline and its known limits.
+Section 8.2b of `docs/research/io-performance.md` gives the cold reads after R1. Each row sits next to a direct read of the same file at the same time. With the default 4/8/32 KiB profile, R1 lowers the writer-mount CPU a little (2.5 against 3.0 ms/MiB random, 3.8 against 4.2 text, the same in each round); the read-only mount and the `pools = false` rows are about equal, and the MiB/s differences are below the noise. The target of about 1 ms/MiB is not met. The 16 MiB rows show that the slot works: about 95% of the lookups hit on Linux. The page also has the first macOS FSKit baseline and its known limits.
 
 ## What changed on the page
 
@@ -129,7 +129,9 @@ macOS `ro_tx`: 4/8/32 rand on 5.07 [4.46-5.18], rand off 5.27 [5.13-6.01], text 
 
 **6. [Rule 2] 9.3 cell.** The plan text said "off with `pools = false`". On the merge target (`feature/55-chunk-slot`, plan 55-07) the slot stays on with both values, so the cell says that.
 
-**7. One commit for both tasks.** Tasks 1 and 2 edit one page, and af:plain ran over the whole new section, so the page went in as one commit.
+**7. [Rule 1] Row load range.** The 55-04 SUMMARY gives 0.48-2.56 for the Docker VM load on the rows; 0.48 is the HOST line at the start. The ROW lines give 0.60-2.56, and the page uses that.
+
+**8. One commit for both tasks.** Tasks 1 and 2 edit one page, and af:plain ran over the whole new section, so the page went in as one commit.
 
 ## Known Stubs
 
@@ -138,6 +140,8 @@ None.
 ## Commits
 
 - d728e155 docs(55-06): cold reads after R1 in io-performance.md 8.2b
+- fa854a3f docs(55-06): complete the cold-read rows plan
+- (this commit) docs(55-06): writer-mount CPU gain as measured, row load range
 
 ## Self-Check: PASSED
 

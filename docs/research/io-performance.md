@@ -459,7 +459,7 @@ code is the same up to commit `7437bf9c`. The run was on 2026-12-16, in
 Docker (OrbStack) on the Mac, with 32 vCPUs (virtual CPUs), 3 rounds and
 files of 256 MiB. The rows of the two versions ran alternately in one
 container, so both versions had the same load. The 1-minute load average of
-the Docker VM (virtual machine) was 0.48-2.56 on the rows. The 1-minute load
+the Docker VM (virtual machine) was 0.60-2.56 on the rows. The 1-minute load
 average of the macOS host was 8.74-19.82.
 
 Median of 3 rounds. The range is in brackets. Daemon CPU is in ms/MiB.
@@ -514,11 +514,15 @@ Comparison with the earlier rows:
 - The earlier rows come from other runs at other commits. The direct reads of
   those runs were also different. The "before" rows of this run are the base
   for a correct comparison.
-- After R1 against before, with `pools = true`: the writer mount uses 2.5
-  against 3.0 ms/MiB (random) and 3.8 against 4.2 ms/MiB (text). The
-  read-only mount uses 2.3 against 2.4 ms/MiB and 3.5 against 4.2 ms/MiB.
-  These differences are inside the noise of about ±25% (section 2.3). With the
-  default profile, R1 and the code before it are about equal.
+- After R1 against before, with the default profile:
+  - Writer mount, `pools = true`: 2.5 against 3.0 ms/MiB (random) and 3.8
+    against 4.2 ms/MiB (text). The CPU is 0.4-0.5 ms/MiB lower in each round,
+    and the ranges do not overlap.
+  - Read-only mount, `pools = true`: 2.3 against 2.4 ms/MiB (random), which is
+    equal. Text: 3.5 against 4.2 ms/MiB, but the ranges overlap.
+  - With `pools = false`, the CPU of the two versions is equal.
+  - The MiB/s differences are smaller than the noise between rounds (about
+    ±25%, section 2.3).
 - The estimate of 8.3 (600-850 MiB/s on Linux without the readahead change)
   is not met: the read-only mount reads 590 MiB/s (random) and 456 MiB/s
   (text).
