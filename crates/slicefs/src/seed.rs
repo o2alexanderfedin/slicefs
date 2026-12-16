@@ -17,7 +17,9 @@
 //!   journal) puts the data and the nodes and publishes one tag with a
 //!   snapshot object. The tag has no parent. Its name is `--name`, else the
 //!   text of its ID. A name that a tag of the same tree has already is a
-//!   success (D-6 of Phase 49). With no `--name`, a live tag or branch of the
+//!   success (D-6 of Phase 49), and nothing is written: a hash-only pass
+//!   computes the tree before any writer opens (#623, see `new_root`). With
+//!   no `--name`, a live tag or branch of the
 //!   same tree is a success too, and nothing is made (#621, see
 //!   `RefMap::same_tree_root`): so a repeat of a seed makes no new root.
 //!
@@ -405,14 +407,29 @@ fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps
 /// that `build` makes (it gets the node store, its front and the note of the
 /// commit, and gives the commit object) and publishes one tag with a
 /// snapshot object. No branch, no journal, no parent. The tag is
-/// `opts.name`, else the text of its ID. A taken name is a success only when
-/// it is a live tag of the same tree (D-6); else it is `NameTaken`, and no
-/// tag is made. With `opts.tar_view`, that tag must also have the same view
-/// (a tag never changes, so it cannot get the view). With `any_root` (a seed
-/// with no name), a live tag or branch of the same tree, and of the same view
-/// with `opts.tar_view`, is a success, and no tag is made (#621,
-/// `RefMap::same_tree_root`). It prints the ID of the tag (and its name) on
-/// stdout, or the ID and the name of the root that was there.
+/// `opts.name`, else the text of its ID. It prints the ID of the tag (and
+/// its name) on stdout, or the ID and the name of the root that was there.
+///
+/// A given name is looked at before any writer opens (#623,
+/// `RefMap::look_tag`), so each refusal below comes before any write:
+/// - a live tag of the name: `build` runs on hash-only fronts (see
+///   [`repeat`]). The same tree is a success that makes nothing (the note of
+///   [`same_tree_note`]); another tree is the error of [`taken_text`];
+/// - any other holder of the name (a deleted tag in its grace time, a pin,
+///   a damaged tag) is `NameTaken`;
+/// - a free name: the writer makes the tag. When older tags have the same
+///   tree, the note of [`same_tree_as_note`] names the oldest of them.
+///
+/// The `--tar-view` rule for a tag of the same tree (a tag never changes, so
+/// it cannot get a view): a tag with no view refuses a seed or an import
+/// with `opts.tar_view`; a view that the build made must have the root of
+/// the view of the tag. A seed on hash-only fronts makes no view (its content
+/// front keeps no file content, which the view reads), so there the trees
+/// are compared only. See [`check_view`].
+///
+/// With `any_root` (a seed with no name), a live tag or branch of the same
+/// tree, and of the same view with `opts.tar_view`, is a success, and no tag
+/// is made (#621, `RefMap::same_tree_root`).
 pub(crate) fn new_root<T>(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store: &Path,
@@ -444,47 +461,57 @@ pub(crate) fn new_root<T>(
     let made = build(&io, &cs, &note).and_then(|(commit, out)| {
         let made = metadata::commit::Commit::decode(&cs.read(&ObjectId(commit.0))?)?;
         let view = made.view.as_ref().map(|v| &v.root);
-        let existing = match any_root {
-            true => refs.same_tree_root(&made.tree, view)?,
+        if any_root && let Some(info) = refs.same_tree_root(&made.tree, view)? {
+            return Ok((Outcome::Root(info), out));
+        }
+        // Looked up before the publish, so the new tag is not one of them.
+        let older = match opts.name.is_some() {
+            true => refs.oldest_tag_of_tree(&made.tree)?,
             false => None,
         };
-        let existing = match existing {
-            Some(info) => Some(info),
-            None => publish_root(&refs, &cs, &engine_name, commit, &made.tree, &note)?,
+        let got = match publish_root(&refs, &cs, &engine_name, commit, &made.tree, &note)? {
+            Some((info, theirs)) => {
+                check_view(&engine_name, opts.tar_view, theirs.view.as_ref(), made.view.as_ref())?;
+                Outcome::Same(info)
+            }
+            None => Outcome::New(older),
         };
-        Ok((existing, made.view, out))
+        Ok((got, out))
     });
     // The counts of the base lookup (D-9), read before the writer closes.
     let counts = cs.base_counts();
-    let (existing, view, out) = finish(&cs, renew, &target, made)?;
+    let (got, out) = finish(&cs, renew, &target, made)?;
     if let Some(line) = base_counts_line(snaps, counts) {
         eprintln!("{line}");
     }
-    match existing {
-        // A tag never changes: a tag of the same tree with no view, or with
-        // another view (an import of other tar bytes of the same tree),
-        // cannot get the view that `--tar-view` asks for. A root that
-        // `any_root` found has the same view already.
-        Some(info) if opts.tar_view && !any_root => {
-            let theirs = tag_view(app, store, &info)?;
-            let why = match theirs {
-                None => Some("has no tar view"),
-                Some(v) if Some(v.root) != view.map(|w| w.root) => Some("has another tar view"),
-                Some(_) => None,
-            };
-            if let Some(why) = why {
-                return Err(format!("the tag {} exists with the same tree but {why}; use another name", crate::roots::printable(&engine_name)).into());
+    match got {
+        Outcome::Root(info) => {
+            eprintln!("{}", crate::roots::existed_note(&info));
+            println!("{}", tag_line(&info.id, info.props.name.as_deref()));
+        }
+        Outcome::Same(info) => {
+            eprintln!("{}", same_tree_note(&engine_name));
+            println!("{}", tag_line(&info.id, info.props.name.as_deref()));
+        }
+        Outcome::New(older) => {
+            println!("{}", tag_line(&props.id, props.name.as_deref()));
+            if let Some(o) = older {
+                eprintln!("{}", same_tree_as_note(&o));
             }
-            eprintln!("{}", crate::roots::existed_note(&info));
-            println!("{}", tag_line(&info.id, info.props.name.as_deref()));
         }
-        Some(info) => {
-            eprintln!("{}", crate::roots::existed_note(&info));
-            println!("{}", tag_line(&info.id, info.props.name.as_deref()));
-        }
-        None => println!("{}", tag_line(&props.id, props.name.as_deref())),
     }
     Ok(out)
+}
+
+/// What the writer of [`new_root`] gave.
+enum Outcome {
+    /// A live root of the same tree that `any_root` found: nothing was made.
+    Root(metadata::names::RefInfo),
+    /// The tag of the name, of the same tree, made by another seed during
+    /// this one: nothing was made.
+    Same(metadata::names::RefInfo),
+    /// A new tag, and the oldest older tag of the same tree.
+    New(Option<metadata::names::RefInfo>),
 }
 
 /// A seed or an import with the name of the live tag `info` (commit
@@ -520,6 +547,7 @@ fn repeat<T>(
     if made.tree != theirs.tree {
         return Err(taken_text(engine_name).into());
     }
+    check_view(engine_name, opts.tar_view, theirs.view.as_ref(), made.view.as_ref())?;
     eprintln!("{}", same_tree_note(engine_name));
     println!("{}", tag_line(&info.id, info.props.name.as_deref()));
     Ok(out)
@@ -537,6 +565,26 @@ fn taken_text(engine_name: &str) -> String {
     format!("tag {} is taken by another tree", crate::roots::printable(engine_name))
 }
 
+/// The note of a new tag whose tree the older tag `other` has (#623).
+fn same_tree_as_note(other: &metadata::names::RefInfo) -> String {
+    format!("note: the tree is the same as tag {}", crate::roots::printable(&other.engine_name))
+}
+
+/// The `--tar-view` rule for the tag `engine_name` of the same tree, whose
+/// view is `theirs` (see [`new_root`]): with `tar_view`, a tag with no view
+/// is refused, and so is a view root other than the root of `made`, the view
+/// that the build made. A build that made no view (a seed on hash-only
+/// fronts) compares no view root.
+fn check_view(engine_name: &str, tar_view: bool, theirs: Option<&metadata::commit::View>, made: Option<&metadata::commit::View>) -> SeedResult<()> {
+    let why = match (tar_view, theirs, made) {
+        (false, ..) => return Ok(()),
+        (true, None, _) => "has no tar view",
+        (true, Some(t), Some(m)) if t.root != m.root => "has another tar view",
+        (true, Some(_), _) => return Ok(()),
+    };
+    Err(format!("the tag {} exists with the same tree but {why}; use another name", crate::roots::printable(engine_name)).into())
+}
+
 /// The note line of the base lookup of `--dedup-from` (D-9, plan 49-16):
 /// the objects that the base snapshots gave, the reads of them, and the
 /// bases that were gone or damaged. `None` with no base.
@@ -545,30 +593,26 @@ fn base_counts_line(snaps: &[storage::SnapName], counts: Option<storage_engine::
     Some(format!("dedup-from: {} objects found in the base snapshots ({} reads, {} bases not read)", c.found, c.reads, c.unread))
 }
 
-/// The view of the commit of the tag `info`, or `None`. A short read of the
-/// tag (no hold): it reads the commit object only.
-fn tag_view(app: &(impl StoreOpener + Hashers), store: &Path, info: &metadata::names::RefInfo) -> SeedResult<Option<metadata::commit::View>> {
-    let (io, engine) = crate::open::store_io_read_tag(app, store, &info.engine_name, false)?;
-    let head = metadata::commit::read_head(io.store(), &engine)?;
-    let bytes = metadata::store_io::get_object(io.store(), &head.commit)?;
-    Ok(metadata::commit::Commit::decode(&bytes)?.view)
-}
-
-/// The tag `engine_name` of the commit object `commit` (tree `tree`, note
-/// `note`) from the lean front `cs`, with the D-6 rule: `Some` is the live
-/// tag of the same tree that has the name already, and nothing is made.
-fn publish_root(refs: &metadata::names::RefMap, cs: &Content, engine_name: &str, commit: ObjectKey, tree: &ObjectKey, note: &[u8]) -> SeedResult<Option<metadata::names::RefInfo>> {
-    // Look first, so that a live tag of the same tree builds nothing.
-    if let Some(info) = refs.same_tree_tag(engine_name, tree)? {
-        return Ok(Some(info));
-    }
+/// The tag `engine_name` of the commit object `commit` (note `note`) from the
+/// lean front `cs`. `Some`: a live tag of the same tree `tree` that another
+/// seed made during this one, with its commit object, and nothing is made.
+/// A live tag of another tree is the error of [`taken_text`], any other
+/// holder of the name `NameTaken`.
+fn publish_root(
+    refs: &metadata::names::RefMap,
+    cs: &Content,
+    engine_name: &str,
+    commit: ObjectKey,
+    tree: &ObjectKey,
+    note: &[u8],
+) -> SeedResult<Option<(metadata::names::RefInfo, metadata::commit::Commit)>> {
     match cs.publish_snapshot_tag(engine_name, ObjectId(commit.0), metadata::kinds::K_COMMIT, note) {
         Ok(_) => Ok(None),
-        // Made meanwhile, or of another tree, or a deleted name in its grace
-        // time.
-        Err(chunk_store::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => match refs.same_tree_tag(engine_name, tree)? {
-            Some(info) => Ok(Some(info)),
-            None => Err(RefError::NameTaken(engine_name.to_owned()).into()),
+        // Made meanwhile, or a deleted name in its grace time.
+        Err(chunk_store::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => match refs.look_tag(engine_name)? {
+            TagLook::Tag(info, theirs) if theirs.tree == *tree => Ok(Some((*info, *theirs))),
+            TagLook::Tag(..) => Err(taken_text(engine_name).into()),
+            TagLook::Free | TagLook::Taken => Err(RefError::NameTaken(engine_name.to_owned()).into()),
         },
         Err(e) => Err(e.into()),
     }

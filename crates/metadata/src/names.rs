@@ -1100,7 +1100,24 @@ impl RefMap {
     /// walk of a tree. A root whose commit does not read (deleted or moved
     /// during the look) is passed over: then a new tag is made.
     pub fn same_tree_root(&self, tree: &ObjectKey, view: Option<&ObjectKey>) -> Result<Option<RefInfo>, RefError> {
-        for kind in [RefKind::Tag, RefKind::Branch] {
+        self.first_of_tree(&[RefKind::Tag, RefKind::Branch], tree, view)
+    }
+
+    /// #623: the oldest live tag whose commit has the tree `tree` (its view
+    /// is not compared): the tag that the note of a new tag of that tree
+    /// names. The same look as [`RefMap::same_tree_root`], for tags only:
+    /// from the lowest ID, one commit-object read per tag until one matches,
+    /// no walk of a tree; a damaged tag, or a tag whose commit does not read,
+    /// is passed over.
+    pub fn oldest_tag_of_tree(&self, tree: &ObjectKey) -> Result<Option<RefInfo>, RefError> {
+        self.first_of_tree(&[RefKind::Tag], tree, None)
+    }
+
+    /// The first live root of the kinds `kinds` (in that order, each from the
+    /// lowest ID) whose commit has the tree `tree`, and with `view` a view of
+    /// the root `view` (see [`RefMap::same_tree_root`]).
+    fn first_of_tree(&self, kinds: &[RefKind], tree: &ObjectKey, view: Option<&ObjectKey>) -> Result<Option<RefInfo>, RefError> {
+        for &kind in kinds {
             let branch = kind == RefKind::Branch;
             for info in self.list(&[kind])? {
                 if info.damaged.is_some() || (branch && (info.head.snap.is_none() || self.is_leased(&info))) {
@@ -1127,11 +1144,11 @@ impl RefMap {
     }
 
     /// What holds the tag name `engine_name` now (#623). `Free`: the tag
-    /// space has no live record of the name (a deleted tag whose name the
-    /// collector has not freed yet is `Free` here too). `Tag`: a live tag
+    /// space has no record of the name. `Tag`: a live tag
     /// whose note and commit object read, with that commit object (its tree
-    /// and view). `Taken`: every other holder: a tag whose note does not
-    /// read, a `pin/` name, or a tag that was deleted during the look. A tag
+    /// and view). `Taken`: every other holder: a deleted tag whose name the
+    /// collector has not freed yet (its grace time), a tag whose note does
+    /// not read, a `pin/` name, or a tag that was deleted during the look. A tag
     /// whose commit object is missing, damaged or no commit is a `Failed`
     /// error that names the tag (damage of the store, not a taken name), and
     /// so is a backend error. It reads the commit object of the tag only,
@@ -1139,7 +1156,10 @@ impl RefMap {
     /// [`check_user_name`] refuses it before a caller gets here.
     pub fn look_tag(&self, engine_name: &str) -> Result<TagLook, RefError> {
         let Some(info) = self.info(false, engine_name)? else {
-            return Ok(TagLook::Free);
+            // A deleted tag in its grace time holds its name: a publish of
+            // the name would fail after the build.
+            let held = kind_of(false, engine_name).is_some() && self.store.name_held(engine_name).map_err(|e| engine_err(e, engine_name))?;
+            return Ok(if held { TagLook::Taken } else { TagLook::Free });
         };
         if info.kind != RefKind::Tag || info.damaged.is_some() {
             return Ok(TagLook::Taken);
@@ -1470,19 +1490,18 @@ fn engine_name_of(props: &Props) -> String {
 /// What holds a tag name ([`RefMap::look_tag`]).
 #[derive(Debug)]
 pub enum TagLook {
-    /// No live record of the tag space has the name (a tombstone of a
-    /// deleted tag is `Free` here too).
+    /// The tag space has no record of the name.
     Free,
     /// A live tag, with its decoded commit object (tree and view).
     Tag(Box<RefInfo>, Box<crate::commit::Commit>),
-    /// Any other holder: a tag whose note does not read, a `pin/` name, or
-    /// a tag deleted during the look.
+    /// Any other holder: a deleted tag in its grace time, a tag whose note
+    /// does not read, a `pin/` name, or a tag deleted during the look.
     Taken,
 }
 
 /// What the live tag of a name is to a new tag of a tree (D-6).
 enum Taken {
-    /// No live tag has the name (a deleted tag can still hold it).
+    /// The tag space has no record of the name.
     Free,
     /// A live tag of the same tree.
     Same(Box<RefInfo>),

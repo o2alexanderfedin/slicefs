@@ -363,8 +363,10 @@ fn a_deleted_name_stays_taken_in_its_grace_time() {
     assert_eq!(round().tombstones, 0, "in the grace time");
     let e = refs.tag(Some("n"), src.commit_key(), &src, fresh(3)).unwrap_err();
     assert!(matches!(&e, RefError::NameTaken(_)), "{e}");
+    assert!(matches!(refs.look_tag("n").unwrap(), TagLook::Taken), "#623: the tombstone holds the name");
     clock.advance(grace);
     assert_eq!(round().tombstones, 1, "after the grace time");
+    assert!(matches!(refs.look_tag("n").unwrap(), TagLook::Free), "the collector freed the name");
     // The rounds took the older commit (a parent is a weak link): tag the head.
     let again = refs.tag(Some("n"), src.commit_key(), &src, fresh(4)).unwrap();
     assert_eq!(again.id, fresh(4).id(), "a new tag of the free name");
@@ -480,4 +482,25 @@ fn look_tag_of_a_tag_whose_commit_does_not_read_is_an_error() {
     assert!(failed(refs.look_tag("bad-root").unwrap_err()));
     assert!(failed(refs.same_tree_tag("bad-root", &tree).unwrap_err()));
     assert!(failed(refs.tag(Some("bad-root"), src.commit_key(), &src, fresh(2)).unwrap_err()));
+}
+
+/// #623: `oldest_tag_of_tree` gives the live tag of the lowest ID whose
+/// commit has the tree, passes over a branch and a tag of another tree, and
+/// gives `None` for a tree that no tag has.
+#[test]
+fn oldest_tag_of_tree_gives_the_oldest_live_tag() {
+    let _dog = watchdog("oldest_tag_of_tree_gives_the_oldest_live_tag", LIMIT);
+    let dir = TempDir::new().unwrap();
+    source(dir.path(), "src", &["a", "b"]);
+    let refs = map(dir.path());
+    let src = refs.resolve("src", |_| true).unwrap();
+    let tree = head_tree(&refs, "src");
+    assert!(refs.oldest_tag_of_tree(&tree).unwrap().is_none(), "a branch is no tag");
+    let old = commits(&refs, &src)[1];
+    refs.tag(Some("other"), old, &src, fresh(1)).unwrap();
+    let second = refs.tag(Some("second"), src.commit_key(), &src, fresh(3)).unwrap();
+    let first = refs.tag(Some("first"), src.commit_key(), &src, fresh(2)).unwrap();
+    assert_eq!(refs.oldest_tag_of_tree(&tree).unwrap().map(|i| i.id), Some(first.id), "the lowest ID");
+    refs.delete(&first).unwrap();
+    assert_eq!(refs.oldest_tag_of_tree(&tree).unwrap().map(|i| i.id), Some(second.id), "a deleted tag is passed over");
 }
