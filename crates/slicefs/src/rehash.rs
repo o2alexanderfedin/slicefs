@@ -593,12 +593,15 @@ fn branch_space(kind: RefKind) -> bool {
 }
 
 /// The name of a branch of `src` that has a writer (a lease), or `None`. A
-/// temporary branch counts: a mount that runs holds one.
+/// temporary branch counts: a mount that runs holds one. So does a branch
+/// with no commit (a writable mount before its first commit): it has a
+/// lease and no ref, so the names of the branch space are read, not the
+/// listing of the refs.
 fn branch_with_writer(app: &(impl StoreOpener + HostPlaces + Hashers), src: &Path) -> Result<Option<String>, Error> {
     let refs = crate::open::ref_map(app, src)?;
-    for info in refs.list(&[RefKind::Branch, RefKind::Temp])? {
-        if refs.is_leased(&info)? {
-            return Ok(Some(shown(&info)));
+    for name in refs.branch_names()? {
+        if refs.branch_leased(&name)? {
+            return Ok(Some(crate::roots::printable(&name)));
         }
     }
     Ok(None)
@@ -622,23 +625,24 @@ struct Recover {
     branch: String,
     /// Its name for a message.
     shown: String,
-    /// Its ref, when the listing has it (a branch with no commit is not there).
-    info: Option<RefInfo>,
     /// The requests of its write log on this machine that no commit has.
     requests: usize,
     /// True when a writer holds its lease, or held it and did not end cleanly.
     leased: bool,
 }
 
-/// The branches of `src` (each branch and temporary branch, and the branch of
-/// this host) whose write log on this machine has requests that no commit
-/// has, or that have a lease. Writes nothing. The write log of a live mount
-/// of this machine cannot be read (it counts no request), so the lease shows
-/// that writer.
+/// The branches of `src` (each name of the branch space, also a branch with
+/// no commit, and the branch of this host) whose write log on this machine
+/// has requests that no commit has, or that have a lease. Writes nothing.
+/// The write log of a live mount of this machine cannot be read (it counts
+/// no request), so the lease shows that writer. A writable mount before its
+/// first commit has a lease and no ref: the names of the branch space have
+/// it, the listing of the refs does not.
 fn needs_recovery(app: &(impl StoreOpener + HostPlaces + Hashers), src: &Path) -> Result<Vec<Recover>, Error> {
     let refs = crate::open::ref_map(app, src)?;
     let host = app.branch()?;
-    let mut all: Vec<(String, Option<RefInfo>)> = refs.list(&[RefKind::Branch, RefKind::Temp])?.into_iter().map(|i| (i.engine_name.clone(), Some(i))).collect();
+    let mut listed: std::collections::BTreeMap<String, RefInfo> = refs.list(&[RefKind::Branch, RefKind::Temp])?.into_iter().map(|i| (i.engine_name.clone(), i)).collect();
+    let mut all: Vec<(String, Option<RefInfo>)> = refs.branch_names()?.into_iter().map(|name| (name.clone(), listed.remove(&name))).collect();
     if !all.iter().any(|(name, _)| *name == host) {
         all.push((host, None));
     }
@@ -650,26 +654,28 @@ fn needs_recovery(app: &(impl StoreOpener + HostPlaces + Hashers), src: &Path) -
         // would skip the live-writer refusal below.
         let leased = refs.branch_leased(&branch).map_err(|e| format!("rehash refused: {e}"))?;
         if requests > 0 || leased {
-            out.push(Recover { branch, shown, info, requests, leased });
+            out.push(Recover { branch, shown, requests, leased });
         }
     }
     Ok(out)
 }
 
 /// The recovery of a mount start on each branch of `todo`, before the copy.
-/// First the leases: the lease of a dead writer is ended (the rule of the open
-/// of a branch, `RefMap::end_dead`), and a live writer refuses the run with
-/// [`msg_in_use`]. Then each write log with requests is replayed onto the
-/// head of its branch and committed by `mount_target::recover_pending_log`,
+/// First the leases, by the engine name of each branch (also a branch with
+/// no commit, which has no ref): the lease of a dead writer is ended (the
+/// rule of the open of a branch, `RefMap::end_dead_branches`), and a live
+/// writer refuses the run with [`msg_in_use`]. Then each write log with
+/// requests is replayed onto the head of its branch and committed by
+/// `mount_target::recover_pending_log`,
 /// the path of a mount start, `root commit` and `root keep`: the same commit
 /// that a mount would make. Each `Replayed` line goes to `progress`. Gives
 /// the count of branches that got a recovery commit.
 fn recover_src(app: &(impl StoreOpener + HostPlaces + Hashers), src: &Path, header: Option<&header::Header>, todo: &[Recover], progress: &mut dyn FnMut(&str)) -> Result<usize, Error> {
-    let leased: Vec<&Recover> = todo.iter().filter(|r| r.leased && r.info.is_some()).collect();
+    let leased: Vec<&Recover> = todo.iter().filter(|r| r.leased).collect();
     if !leased.is_empty() {
         let refs = crate::open::ref_map(app, src)?;
-        let infos: Vec<&RefInfo> = leased.iter().filter_map(|r| r.info.as_ref()).collect();
-        let free = refs.end_dead(&infos)?;
+        let names: Vec<&str> = leased.iter().map(|r| r.branch.as_str()).collect();
+        let free = refs.end_dead_branches(&names)?;
         if let Some((r, _)) = leased.iter().zip(&free).find(|(_, free)| !**free) {
             return Err(msg_in_use(src, &r.shown).into());
         }

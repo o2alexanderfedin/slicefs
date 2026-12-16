@@ -421,6 +421,31 @@ fn refuse_while_a_live_writer_holds_a_branch() {
     assert!(is_done(&dst), "the copy runs after the writer ended");
 }
 
+/// WR-03 of the Phase 53 review: a live writer of a branch with no commit (a
+/// writable mount before its first commit) has a lease and no head, so no
+/// listing of refs has the branch. The run is still refused, for the branch
+/// of this host and for another branch, and changes no file. After the
+/// writer ends, the copy runs.
+#[test]
+fn refuse_while_a_live_writer_holds_a_branch_with_no_commit() {
+    let app = common::app(None);
+    let dir = tag_only_store();
+    let store = dir.path().join("store");
+    for branch in [common::branch(), "fresh".to_owned()] {
+        let writer = slicefs_cli::open::store_io_on_branch(&app, &store, &branch, None, None).unwrap();
+        let refs = slicefs_cli::open::ref_map(&app, &store).unwrap();
+        assert!(refs.branch_leased(&branch).unwrap(), "the writer holds the lease of {branch}");
+        assert!(refs.list(&[RefKind::Branch, RefKind::Temp]).unwrap().is_empty(), "the branch {branch} has no commit, so no listing has it");
+        let parts = ["is in use: branch", "is held by a live writer", "stop that mount"];
+        assert_refused_and_unchanged(&store, &parts, || refused(&store, "sha256", false));
+        let report = rehash(&store, "sha256", true);
+        assert!(report.contains(&format!("The branch {branch} has a lease")), "{report}");
+        drop(writer);
+    }
+    let dst = copy(&store, "sha256");
+    assert!(is_done(&dst), "the copy runs after the writers ended");
+}
+
 /// A read-only mount holds the store lock shared: a copy only reads the
 /// source, so it runs, and the source does not change.
 #[test]

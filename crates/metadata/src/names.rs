@@ -877,6 +877,22 @@ impl RefMap {
         Ok(out)
     }
 
+    /// The engine names of the branch space: each branch and temporary
+    /// branch, also one with no commit (a writer made its record with a
+    /// lease, and [`RefMap::list`] does not have it), in the order of the
+    /// names. A deleted branch is not there; a `sys/` name is no ref and is
+    /// not there either.
+    pub fn branch_names(&self) -> Result<Vec<String>, RefError> {
+        let mut out = Vec::new();
+        self.each_name(true, "", &mut |name| {
+            if kind_of(true, name).is_some() {
+                out.push(name.to_owned());
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     /// Every kind.
     pub fn list_all(&self) -> Result<Vec<RefInfo>, RefError> {
         self.list(&[RefKind::Branch, RefKind::Tag, RefKind::Pin, RefKind::Temp])
@@ -943,22 +959,31 @@ impl RefMap {
     fn end_leases(&self, infos: &[&RefInfo], watch: bool) -> Result<Vec<bool>, RefError> {
         let mut out = vec![true; infos.len()];
         let branches: Vec<usize> = (0..infos.len()).filter(|n| matches!(infos[*n].kind, RefKind::Branch | RefKind::Temp)).collect();
-        let Some(home) = &self.lease_home else {
-            for n in branches {
-                out[n] = !self.is_leased(infos[n])?;
-            }
-            return Ok(out);
-        };
         let names: Vec<&str> = branches.iter().map(|n| infos[*n].engine_name.as_str()).collect();
-        let ended = match watch {
-            true => BranchLog::end_dead_leases(&self.store, &names, &**home, Some(self.node_id), self.on_wait.clone()),
-            false => BranchLog::end_dead_leases_now(&self.store, &names, &**home, Some(self.node_id)),
-        }
-        .map_err(|e| RefError::Failed(e.to_string()))?;
+        let ended = self.end_branch_leases(&names, watch)?;
         for (n, done) in branches.into_iter().zip(ended) {
             out[n] = done;
         }
         Ok(out)
+    }
+
+    /// [`RefMap::end_dead`] for the branches with the engine names `names`
+    /// (branches or temporary branches), also a branch with no commit, which
+    /// has a lease and no ref (no listing has it). True for each name that
+    /// has no writer after the call.
+    pub fn end_dead_branches(&self, names: &[&str]) -> Result<Vec<bool>, RefError> {
+        self.end_branch_leases(names, true)
+    }
+
+    fn end_branch_leases(&self, names: &[&str], watch: bool) -> Result<Vec<bool>, RefError> {
+        let Some(home) = &self.lease_home else {
+            return names.iter().map(|n| self.branch_leased(n).map(|leased| !leased)).collect();
+        };
+        match watch {
+            true => BranchLog::end_dead_leases(&self.store, names, &**home, Some(self.node_id), self.on_wait.clone()),
+            false => BranchLog::end_dead_leases_now(&self.store, names, &**home, Some(self.node_id)),
+        }
+        .map_err(|e| RefError::Failed(e.to_string()))
     }
 
     fn get(&self, kind: RefKind, engine_name: &str) -> Result<RefInfo, RefError> {
