@@ -128,3 +128,13 @@ None. T-53-18: `seed_flow` quotes every argument and stops at the first failed s
 
 - FOUND: scripts/docker-linux-test/seed-flow.sh (contains `seed_flow`)
 - FOUND: commits 5c3b1628, 080b8474, 73902d1a and beb3ae6d are ancestors of HEAD
+
+## Follow-up
+
+The `lock-branch` product finding (deviation 2) is fixed (orchestrator task, no plan file).
+
+- **Cause.** `SharedDir::list` takes the lock of its space. `lock()` made a missing lock file with `File::create`. `store create` made `lock-name`, `lock-lease`, `lock-pack` and `lock-snap` only through its own writes. So every reader of the branch names (`stats`, `root list`, `root log`, `root tar`, `pin list`, `scrub`) made an empty `lock-branch`. No other file changed.
+- **Cure (273b6297).** `SharedDir::open` makes `lock-<d>` for `pack`, `snap` and the five spaces when it makes the directory `d`. So a new store has every lock file, and a read writes nothing. An existing store gets no new files from an open (a read of an older store does not start to write); `lock()` still makes a missing file on demand for such a store or after a crash. `lock()` no longer truncates the file. Format 11 already names these lock files, so this is no format change. The rehash crash check (`only_engine_leftovers`) now takes the lock files as engine entries (`only_engine_entries`); `only_store_dirs` is gone.
+- **Test.** `store_create_tests::read_only_commands_leave_the_store_unchanged`: each read-only command gets its own store (just made, and made with one seed) and the test compares every path and byte, `local/` too. No lease record or other exception is needed. It fails on the old code (`lock-branch`).
+- **Script (89974dff).** `verify-phases.sh` has no warm-up `stats` before the "before" copy now. `ro-store-unchanged` covers `stats`, `gc` and the refused seed.
+- **Checks.** The new test; `store_create_tests`, `store_header_tests`, `rehash_tests`, `store_busy_tests`, `v3_store_tests`; the lib tests of `storage`, `storage-engine` and `slicefs`; clippy of the three crates; `storage-inventory.sh --self-test` and `--gate`, `time-inventory.sh --gate`, `fault-ledger.sh --strict`; `run.sh verify` in Docker (PASS, `ro-store-unchanged: ok`).
