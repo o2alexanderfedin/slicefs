@@ -14,6 +14,12 @@
 //! mounts of v2.6.0. `SHA256SUMS` holds the digests of the raw store files.
 //! The tests copy the fixture into a temp dir first: opening a store writes
 //! lock files, dirs and lease records, so the committed tree is never opened.
+//!
+//! One check reads the whole fixture with this build, on a temp copy: the
+//! header (format, hash, a read open), the refs (name, kind, commit) against
+//! the ref lines of MANIFEST, the tree of every ref (a tag through a mount of
+//! the tag, the branch through a read-only mount) against its MANIFEST block,
+//! and last the store files of the copy, which the reads must leave unchanged.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
@@ -21,9 +27,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fuser::FileType;
+use metadata::names::RefKind;
 use object_core::hash::{ObjectHasher, Sha256};
 use slicefs::filesystem::SliceFsFilesystem;
 use slicefs::handlers;
+use slicefs::header::{self, Want};
 use slicefs::mount::StartArgs;
 use slicefs::{App, Clock, Config, ManualClock};
 
@@ -33,6 +41,11 @@ const STORE_DIRS: [&str; 7] = ["pack", "snap", "name", "branch", "gc", "lease", 
 /// The dirs that opening a store makes (`storage/src/shared_dir.rs`); git
 /// does not keep an empty dir, so the copy makes them.
 const OPEN_DIRS: [&str; 8] = ["pack", "snap", "name", "lease", "gc", "branch", "moved", "temp"];
+
+/// The dirs of the copy whose files the reads must leave unchanged: not
+/// `lease/` (lease records), `local/`, `ctl/` and `temp/` (parts of this
+/// machine), and not the empty `lock-*` files at the root of the store.
+const CHECKED_DIRS: [&str; 6] = ["pack", "snap", "name", "branch", "gc", "moved"];
 
 /// The text files beside the store data: they are not store files.
 const TEXT_FILES: [&str; 4] = ["MANIFEST", "SHA256SUMS", "MAKE.md", "README.md"];
@@ -234,6 +247,174 @@ fn app(local: &Path) -> App {
     App::builder(config).clock(ManualClock::new() as Arc<dyn Clock>).build().unwrap()
 }
 
+/// The raw bytes of a MANIFEST path (the reverse of [`enc`]).
+fn dec(path: &str) -> Vec<u8> {
+    let b = path.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let hex = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (b[i], hex) {
+            (b'%', Some(v)) => {
+                out.push(v);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The entry lines of one ref, by the raw bytes of the path; the value is the
+/// fields of the line (path, sha256, size, mode).
+fn by_path(lines: &[String]) -> BTreeMap<Vec<u8>, Vec<String>> {
+    lines
+        .iter()
+        .map(|l| {
+            let fields: Vec<String> = l.split("  ").map(str::to_string).collect();
+            (dec(&fields[0]), fields)
+        })
+        .collect()
+}
+
+/// Compare the listing `got` of the ref `name` with its MANIFEST block
+/// `want`. The first difference in path order is the error.
+fn compare(name: &str, got: &[String], want: &[String]) -> Result<(), String> {
+    let (got, want) = (by_path(got), by_path(want));
+    let paths: BTreeSet<&Vec<u8>> = got.keys().chain(want.keys()).collect();
+    for raw in paths {
+        let path = enc(raw);
+        match (got.get(raw), want.get(raw)) {
+            (Some(g), Some(w)) => {
+                for (i, field) in [(1, "sha256"), (2, "size"), (3, "mode")] {
+                    let (g, w) = (g.get(i).map_or("?", String::as_str), w.get(i).map_or("?", String::as_str));
+                    if g != w {
+                        return Err(format!("ref {name}: {path}: {field} is {g}, MANIFEST has {w}"));
+                    }
+                }
+            }
+            (None, _) => return Err(format!("ref {name}: {path}: in MANIFEST, not in the tree")),
+            (_, None) => return Err(format!("ref {name}: {path}: in the tree, not in MANIFEST")),
+        }
+    }
+    Ok(())
+}
+
+/// The refs of `store` as `name -> (kind, commit)`: a damaged ref and a ref
+/// that is not a branch or a tag are errors.
+fn store_refs(app: &App, store: &Path) -> Result<BTreeMap<String, (String, String)>, String> {
+    let refs = slicefs::open::ref_map(app, store).map_err(|e| format!("refs: {e}"))?.list_all().map_err(|e| format!("refs: {e}"))?;
+    let mut out = BTreeMap::new();
+    for r in &refs {
+        let name = r.name().unwrap_or(&r.engine_name).to_string();
+        if let Some(why) = &r.damaged {
+            return Err(format!("ref {name}: damaged: {why}"));
+        }
+        let kind = match r.kind {
+            RefKind::Branch => "branch",
+            RefKind::Tag => "tag",
+            other => return Err(format!("ref {name}: the kind {other:?} is not a branch or a tag")),
+        };
+        if out.insert(name.clone(), (kind.to_string(), r.commit_key().to_hex())).is_some() {
+            return Err(format!("ref {name}: two refs have this name"));
+        }
+    }
+    Ok(out)
+}
+
+/// Mount the ref `name` of `store` (a tag through a mount of the tag, a
+/// branch read-only at the commit it opened), run `on_start` on the file
+/// system, and give its listing. The mount stops also when the listing fails.
+fn ref_listing(app: &App, store: &Path, name: &str, kind: &str, on_start: &dyn Fn(&SliceFsFilesystem)) -> Result<Vec<String>, String> {
+    let tag = kind == "tag";
+    let args = if tag {
+        StartArgs { root: Some(name.to_string()), ..StartArgs::default() }
+    } else {
+        StartArgs { read_only: true, branch: Some(name.to_string()), follow_interval_secs: Some(0), ..StartArgs::default() }
+    };
+    let started = slicefs::mount::start(app, store, &args, None).map_err(|e| format!("ref {name}: mount: {e}"))?;
+    on_start(&started.fs);
+    let got = listing(&started.fs);
+    let down = !tag || started.fs.shutdown();
+    started.stop();
+    let got = got.map_err(|e| format!("ref {name}: {e}"))?;
+    if !down {
+        return Err(format!("ref {name}: the shutdown of the mount failed"));
+    }
+    Ok(got)
+}
+
+/// Read the whole fixture with this build: the header, the refs, the tree of
+/// every ref, and then the store files of `store`, which must be unchanged.
+/// `store` is a temp copy (`copy_store`), `local` the local dir of the `App`
+/// (outside the copy). `on_start` runs on the file system of each mount, right
+/// after its start. The first difference is the error.
+fn check_fixture(manifest: &Manifest, store: &Path, local: &Path, on_start: &dyn Fn(&SliceFsFilesystem)) -> Result<(), String> {
+    let app = app(local);
+
+    // The header.
+    let h = header::read_parsed(&app, store).map_err(|e| format!("header: {e}"))?.ok_or("header: the store has no header")?;
+    if h.format.to_string() != manifest.format {
+        return Err(format!("header: format is {}, MANIFEST has {}", h.format, manifest.format));
+    }
+    let hash = h.hash().unwrap_or("blake3-256");
+    if hash != manifest.hash {
+        return Err(format!("header: hash is {hash}, MANIFEST has {}", manifest.hash));
+    }
+    // The promise covers read only: the access of the open is not checked.
+    header::check(&app, store, Want::Read).map_err(|e| format!("header: the read open fails: {e}"))?;
+
+    // The refs.
+    let got = store_refs(&app, store)?;
+    let want: BTreeMap<String, (String, String)> = manifest.refs.iter().map(|(n, k, t)| (n.clone(), (k.clone(), t.clone()))).collect();
+    for name in got.keys().chain(want.keys()).collect::<BTreeSet<_>>() {
+        match (got.get(name), want.get(name)) {
+            (Some(g), Some(w)) if g != w => return Err(format!("ref {name}: is {} {}, MANIFEST has {} {}", g.0, g.1, w.0, w.1)),
+            (None, _) => return Err(format!("ref {name}: in MANIFEST, not in the store")),
+            (_, None) => return Err(format!("ref {name}: in the store, not in MANIFEST")),
+            _ => {}
+        }
+    }
+
+    // The tree of every ref.
+    for (name, kind, _) in &manifest.refs {
+        let want = manifest.blocks.get(name).ok_or(format!("ref {name}: MANIFEST has no block entries {name}"))?;
+        compare(name, &ref_listing(&app, store, name, kind, on_start)?, want)?;
+    }
+
+    // The store files of the copy.
+    let sums = std::fs::read_to_string(fixture_dir().join("SHA256SUMS")).map_err(|e| format!("SHA256SUMS: {e}"))?;
+    let mut want = BTreeMap::new();
+    for line in sums.lines() {
+        let (hex, path) = line.split_once("  ").ok_or(format!("SHA256SUMS: a bad line `{line}`"))?;
+        if !path.starts_with("lease/") {
+            want.insert(path.to_string(), hex.to_string());
+        }
+    }
+    let mut now = BTreeSet::new();
+    for d in CHECKED_DIRS {
+        if store.join(d).is_dir() {
+            files(store, &store.join(d), &mut now);
+        }
+    }
+    for path in want.keys().chain(now.iter()).collect::<BTreeSet<_>>() {
+        match (want.get(path), now.contains(path)) {
+            (Some(hex), true) => {
+                let data = std::fs::read(store.join(path)).map_err(|e| format!("the store file {path}: {e}"))?;
+                if sha256_hex(&data) != *hex {
+                    return Err(format!("the read changed the store file {path}"));
+                }
+            }
+            (None, _) => return Err(format!("the read made the store file {path}")),
+            (Some(_), false) => return Err(format!("the read removed the store file {path}")),
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn sha256sums_match_the_fixture() {
     let dir = fixture_dir();
@@ -259,22 +440,12 @@ fn sha256sums_match_the_fixture() {
 }
 
 #[test]
-fn the_tag_v1_reads_back() {
+fn the_fixture_reads_back_on_every_ref() {
     let manifest = Manifest::read().unwrap();
-    assert_eq!(manifest.format, "11");
-    assert_eq!(manifest.hash, "blake3-256");
     assert!(manifest.made_by.starts_with("v2.6.0 "), "made-by {}", manifest.made_by);
-    assert!(manifest.refs.iter().any(|(n, k, _)| n == "v1" && k == "tag"), "MANIFEST has the tag v1");
-    let want = manifest.blocks.get("v1").expect("MANIFEST has the block entries v1");
-
     let tmp = tempfile::tempdir().unwrap();
     let store = tmp.path().join("store");
     copy_store(&store);
-    let app = app(&tmp.path().join("local"));
-    let started = slicefs::mount::start(&app, &store, &StartArgs { root: Some("v1".into()), ..StartArgs::default() }, None).unwrap();
-    assert!(started.fs.is_fixed(), "a mount of the tag v1 is a mount of one fixed commit");
-    let got = listing(&started.fs);
-    assert!(started.fs.shutdown(), "the shutdown must work");
-    started.stop();
-    assert_eq!(&got.unwrap(), want, "the listing of v1 equals the block entries v1 of MANIFEST");
+    let result = check_fixture(&manifest, &store, &tmp.path().join("local"), &|_| {});
+    assert!(result.is_ok(), "the fixture check fails: {}", result.unwrap_err());
 }
