@@ -60,13 +60,23 @@
 #
 # Classes of test hits (from the "// real time:" line in the comment lines
 # right above the sleep):
-#   test-event-poll  "// real time: event poll: <what>", and a loop, while or
-#                    for line is in the 6 lines above the sleep: a bounded
-#                    poll of a condition (an event, not a fixed time)
+#   test-event-poll  "// real time: event poll: <what>", and the sleep is in
+#                    a loop that can end on the event: a bounded poll of a
+#                    condition (an event, not a fixed time). The innermost
+#                    loop, while or for block that encloses the sleep in its
+#                    fn (at any distance) decides; the for of an impl line is
+#                    no loop. It needs an exit: a while condition (not while
+#                    true), or in its body a return, a ? or a conditional
+#                    break (a break on a line with if, else or =>, or nested
+#                    deeper than the loop body). A loop that closed above the
+#                    sleep does not enclose it.
 #   test-fixed-wait  "// real time: fixed wait (<tag>): <reason>", where the
 #                    tag is an issue number #N or a name of TEST_EXCEPTIONS
-#   test-unmarked    any other sleep: no reason, an event poll with no loop,
-#                    an unknown tag, or the old form "// real time: <reason>"
+#   test-unmarked    any other sleep: no reason, an event poll with no
+#                    enclosing loop (mark poll-noloop) or with a loop that has
+#                    no exit (mark poll-noexit), for example for _ in 0..3 or
+#                    a loop whose only break is unconditional, an unknown tag,
+#                    or the old form "// real time: <reason>"
 # TEST_EXCEPTIONS (the tags of a fixed wait that need no issue):
 #   other-process  the wait orders the test against a real child process, a
 #                  FUSE mount or a lock of another holder
@@ -292,6 +302,87 @@ fn waits_for_the_child() {
 }'
   run_case "E2: an event poll with no loop is test-unmarked" 0 1 test-unmarked
 
+  # E3: the loop line of a poll can be far above the sleep.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_for_the_child() {
+    let mut child = spawn();
+    let begin = Instant::now();
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if begin.elapsed() >= LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child did not end");
+        }
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "E3: an event poll whose loop line is far above is test-event-poll" 0 0 test-event-poll
+
+  # E4: a loop that closed above the sleep does not enclose it.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_after_a_loop() {
+    for n in 0..3 {
+        start(n);
+    }
+    // real time: event poll: a child process
+    std::thread::sleep(Duration::from_millis(20));
+}'
+  run_case "E4: a sleep after a closed loop is test-unmarked" 0 1 test-unmarked
+
+  # E5: the for of an impl line opens no loop.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs 'impl Wait for Probe {
+    fn pause(&self) {
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "E5: the for of an impl line is no loop" 0 1 test-unmarked
+
+  # E6: a fixed-count for with no exit is a fixed wait in a loop.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_three_times() {
+    for _ in 0..3 {
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "E6: a sleep in a fixed-count for with no exit is test-unmarked" 0 1 test-unmarked
+
+  # E7: a loop whose only break is unconditional ends after one pass.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_once() {
+    loop {
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+        break;
+    }
+}'
+  run_case "E7: a sleep in a loop whose only break is unconditional is test-unmarked" 0 1 test-unmarked
+
+  # E8: a bounded for that breaks on the event is a poll.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_for_the_child() {
+    let mut child = spawn();
+    for _ in 0..50 {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "E8: a for with a conditional break is test-event-poll" 0 0 test-event-poll
+
   # F: a test sleep with no reason; the gate names its file and line.
   fresh
   fixture crates/storage-engine/tests/pause.rs '#[test]
@@ -394,7 +485,9 @@ printf '%s\n' "$TEST_EXCEPTIONS" > "$SCR/exceptions"
 #   tkind     the kind of a hit in a test region
 #   testfile  1 for a test file: only its sleeps count
 # The mark of a test sleep is from the "// real time:" line in the comment
-# lines right above it: poll, poll-noloop, fixed:<tag> or none.
+# lines right above it: poll, poll-noloop, poll-noexit, fixed:<tag> or none.
+# Each line also keeps its brace depth at the line start (D), for the walk
+# of an event poll out to its enclosing loop.
 read -r -d '' AWKPROG <<'AWK_END'
 function strip(s) {
   sub(/[ \t]\/\/.*$/, "", s)
@@ -413,11 +506,44 @@ function what(s) {
   if (s ~ /[.]elapsed[(][)]/) return "elapsed"
   return ""
 }
+# 1 when the stripped line s has the word w.
+function word(s, w) {
+  return s ~ ("(^|[^A-Za-z0-9_])" w "([^A-Za-z0-9_]|$)")
+}
+# The mark of an event poll at the sleep line i: walk up through the blocks
+# that enclose the sleep (a line whose start depth is below the current depth
+# opens one) to the fn line. The innermost loop, while or for block (not the
+# for of an impl line) decides: poll when it has an exit, poll-noexit when it
+# has none. No such block before the fn line: poll-noloop.
+function pollmark(i,    cur, q, s) {
+  cur = D[i]
+  for (q = i - 1; q >= 1 && cur > 0; q--) {
+    s = S[q]
+    if (s ~ /^[ \t]*$/ || D[q] >= cur) continue
+    if ((word(s, "loop") || word(s, "while") || word(s, "for")) && !word(s, "impl")) return loopexit(q)
+    if (word(s, "fn")) return "poll-noloop"
+    cur = D[q]
+  }
+  return "poll-noloop"
+}
+# The exit test of the loop that line q opens: a while condition (not while
+# true), or in its body a ?, a return or a conditional break (a break on a
+# line with if, else or =>, or nested deeper than the loop body).
+function loopexit(q,    j, s) {
+  if (word(S[q], "while") && S[q] !~ /(^|[^A-Za-z0-9_])while[ \t]+true[ \t]*[{]/) return "poll"
+  for (j = q + 1; j <= NR && D[j] > D[q]; j++) {
+    s = S[j]
+    if (s ~ /[?]/ || word(s, "return")) return "poll"
+    if (word(s, "break") && (word(s, "if") || word(s, "else") || s ~ /=>/ || D[j] > D[q] + 1)) return "poll"
+  }
+  return "poll-noexit"
+}
 { L[NR] = $0 }
 END {
   depth = 0; armed = 0; intest = 0; tstart = 0; sawopen = 0; sp = 0
   for (i = 1; i <= NR; i++) {
     line = L[i]
+    D[i] = depth
     cmt = (line ~ /^[ \t]*\/\//)
     s = strip(line)
     S[i] = (cmt ? "" : s)
@@ -466,10 +592,7 @@ END {
         if (c !~ /^[ \t]*\/\/[ \t]*real time:/) continue
         sub(/^[ \t]*\/\/[ \t]*real time:[ \t]*/, "", c)
         if (c ~ /^event poll:[ \t]*[^ \t]/) {
-          mark = "poll-noloop"
-          for (q = i - 1; q >= 1 && q >= i - 6; q--) {
-            if (S[q] ~ /(^|[^A-Za-z0-9_])(loop|while|for)([^A-Za-z0-9_]|$)/) { mark = "poll"; break }
-          }
+          mark = pollmark(i)
         } else if (c ~ /^fixed wait [(][^()]+[)]:[ \t]*[^ \t]/) {
           tag = c
           sub(/^fixed wait [(]/, "", tag)
