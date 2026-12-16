@@ -696,3 +696,50 @@ fn six_files_read_in_turn_fetch_each_chunk_once() {
     assert_eq!(decodes as usize, chunks, "each chunk once: {st}");
     assert!(st.held_bytes <= st.cap_bytes, "{st}");
 }
+
+/// Review (c) of plan 55-07: READs that wait for the fetch of a chunk take
+/// that chunk from the fetch, not from the slots. Here the chunk cannot
+/// stay in the slots (their cap is below its size), so the put rejects it.
+/// Three READs of one reader and its forks need the chunk at once: the
+/// first fetches it, the two others wait and use its bytes. Before, each
+/// waiter looked in the slots, found nothing and fetched the chunk again,
+/// one after the other: 3 decodes.
+#[test]
+fn waiters_use_the_chunk_of_the_fetch_also_when_the_slots_reject_it() {
+    let mem = Arc::new(MemShared::new());
+    let w = ChunkStore::on_mem(mem.clone(), big_opts()).unwrap();
+    let data = noise(CHUNK, 23);
+    let (key, _) = file_of_chunks(&w, &[&data]);
+    let r = read_only_with(&mem, &w, Buffers::with_slots(Arc::new(class_pool()), Arc::new(storage_engine::Slots::new(MIB))));
+    let mut a = FileReader::open(&r, key).unwrap();
+    let mut forks = [a.fork(), a.fork()];
+    let before = r.read_counters();
+    let slots = Arc::clone(r.buffers().slots());
+    let (r, mem2) = (&r, &mem);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        // real time: fixed wait (watchdog): a hang guard, not a check of how long a call takes
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            eprintln!("watchdog: waiters_use_the_chunk_of_the_fetch did not finish in 60 s");
+            std::process::abort();
+        }
+    });
+    mem.hold_reads(true);
+    let outs = std::thread::scope(|sc| {
+        let ta = sc.spawn(move || a.read_into(r, 0, READ).unwrap().to_vec());
+        wait_for("parked pack read of the first READ", || mem2.held_reads() == 1);
+        let [f1, f2] = &mut forks;
+        let t1 = sc.spawn(move || f1.read_into(r, READ as u64, READ).unwrap().to_vec());
+        let t2 = sc.spawn(move || f2.read_into(r, 2 * READ as u64, READ).unwrap().to_vec());
+        wait_for("two waiting READs", || slots.stats().waits == 2);
+        mem2.hold_reads(false);
+        [ta.join().unwrap(), t1.join().unwrap(), t2.join().unwrap()]
+    });
+    drop(tx);
+    for (k, out) in outs.iter().enumerate() {
+        assert!(*out == want(&data, (k * READ) as u64, READ), "the bytes of READ {k}");
+    }
+    let st = r.buffers().slots().stats();
+    assert_eq!(st.kept, 0, "the slots rejected the chunk: {st}");
+    assert_eq!(delta(before, r.read_counters()).decodes, 1, "one fetch for three READs: {st}");
+}
