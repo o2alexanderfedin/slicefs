@@ -320,9 +320,14 @@ impl Reader {
 
     /// Reads objects into pooled buffers of the store, in the order of the
     /// ids: near objects of one pack are one read of at most `limit` stored
-    /// bytes (an object larger than `limit` is a read of its own). The caller
-    /// bounds the bytes of the batch with `ids` and `limit`. An object that
-    /// is not there is Corrupt: the commit needs it.
+    /// bytes (an object larger than `limit` is a read of its own). The bytes
+    /// between the objects that the reads also read are at most
+    /// [`Tuning::read_gap`](crate::Tuning::read_gap) for the whole batch. So
+    /// the batch reads and holds the stored bytes of its objects plus at most
+    /// `read_gap`, and the decoded bytes of its kind 1 objects (with no bad
+    /// read and no moved pack: a retry reads into a new buffer). The caller
+    /// bounds the bytes of the batch with `ids`. An object that is not there
+    /// is Corrupt: the commit needs it.
     pub fn get_many_into(&self, ids: &[ObjectId], limit: u64) -> Result<Fetched> {
         match self.read_into(ids, limit) {
             // With no lease the collector could delete the commit: that is no
@@ -531,7 +536,10 @@ pub(crate) trait Places {
 /// Reads objects, in the order of the ids, into pooled buffers of the store.
 /// The caller bounds the bytes. Near objects of one pack are one read of at
 /// most `limit` stored bytes, a pack that moved is followed, and each object
-/// is checked against its id. An object as it is (kind 0) is checked in its
+/// is checked against its id. A read joins two objects across a gap only
+/// while the gaps of the whole call stay at most `read_gap` in all, so the
+/// call reads the stored bytes of its objects plus at most `read_gap` (with
+/// no retry: a bad read or a moved pack reads again). An object as it is (kind 0) is checked in its
 /// extent buffer and stays there; a kind 1 object is decompressed into the
 /// decode buffer of the round. No lock is held here: `from` takes its own lock
 /// for the time of a look-up only.
@@ -543,6 +551,8 @@ pub(crate) fn read_located_into(
 ) -> Result<Fetched> {
     let mut out = Fetching::new(ids.len());
     let mut todo: Vec<usize> = (0..ids.len()).collect();
+    // The bytes between objects that this call may still read.
+    let mut gaps = store.t.read_gap;
     for _ in 0..LOOKS {
         // The places by pack.
         let mut places: BTreeMap<PackName, Vec<(Loc, usize)>> = BTreeMap::new();
@@ -559,7 +569,7 @@ pub(crate) fn read_located_into(
         let mut gone: Vec<(PackName, Vec<usize>)> = Vec::new();
         for (pack, mut at) in places {
             at.sort_by_key(|(l, _)| l.off);
-            if !read_pack_into(store, pack, &at, ids, limit, &mut out, &mut dec)? {
+            if !read_pack_into(store, pack, &at, ids, limit, &mut gaps, &mut out, &mut dec)? {
                 gone.push((pack, at.into_iter().map(|(_, i)| i).collect()));
             }
         }
@@ -623,28 +633,35 @@ impl Decode {
     }
 }
 
-/// Reads objects of one pack into pooled buffers. False: the pack is gone.
+/// Reads objects of one pack into pooled buffers. A read joins the next
+/// object when the gap before it fits in `gaps` (the gap bytes that the
+/// batch may still read; the join takes them) and the read stays at most
+/// `limit` bytes. False: the pack is gone.
+#[allow(clippy::too_many_arguments, reason = "the parts of one batch read: the gap budget is shared by all packs of the batch")]
 fn read_pack_into(
     store: &Store,
     pack: PackName,
     at: &[(Loc, usize)],
     ids: &[ObjectId],
     limit: u64,
+    gaps: &mut u64,
     out: &mut Fetching,
     dec: &mut Decode,
 ) -> Result<bool> {
-    let gap = store.t.read_gap;
     let mut from = 0;
     while from < at.len() {
         let first = u64::from(at[from].0.off);
         let mut end = at[from].0.end();
         let mut to = from + 1;
-        // Near objects are one read of at most `limit` bytes.
-        while to < at.len()
-            && u64::from(at[to].0.off) <= end + gap
-            && at[to].0.end().max(end) - first <= limit
-        {
-            end = end.max(at[to].0.end());
+        while to < at.len() {
+            let l = &at[to].0;
+            let gap = u64::from(l.off).saturating_sub(end);
+            // A repeated id (the same place) adds no byte to the read.
+            if l.end() > end && (gap > *gaps || l.end() - first > limit) {
+                break;
+            }
+            *gaps -= gap;
+            end = end.max(l.end());
             to += 1;
         }
         let len = (end - first) as usize;

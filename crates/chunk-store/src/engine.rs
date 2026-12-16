@@ -650,8 +650,10 @@ impl ChunkStore {
 
     /// The bytes of `ids` in one batch, in pooled buffers of the store, in
     /// the order of the ids: near objects of one pack are one read of at most
-    /// `limit` stored bytes. The caller bounds the bytes of the batch with
-    /// `ids` and `limit`. Errors as [`ChunkStore::read`].
+    /// `limit` stored bytes. The batch reads and holds the stored bytes of
+    /// its objects plus at most `read_gap` (64 KiB) of bytes between them, and
+    /// the decoded bytes of its compressed objects. The caller bounds the
+    /// bytes of the batch with `ids`. Errors as [`ChunkStore::read`].
     pub fn read_many_into(&self, ids: &[ObjectId], limit: u64) -> Result<storage_engine::Fetched> {
         assert_none_at_least(Rank::Store);
         crate::note_progress();

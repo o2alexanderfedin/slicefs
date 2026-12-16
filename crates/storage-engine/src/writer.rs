@@ -1124,9 +1124,9 @@ impl Writer {
     /// checked there and copied once into a pooled buffer, because that pack
     /// changes or goes after the lock. The rest is read as
     /// [`Reader::get_many_into`] reads: near objects of one pack are one read
-    /// of at most `limit` stored bytes. The caller bounds the bytes of the
-    /// batch with `ids` and `limit`. No lock is held during a read of the
-    /// backend.
+    /// of at most `limit` stored bytes, and the gaps between objects are at
+    /// most `read_gap` for the whole batch. The caller bounds the bytes of
+    /// the batch with `ids`. No lock is held during a read of the backend.
     pub fn get_many_into(&self, ids: &[ObjectId], limit: u64) -> Result<Fetched> {
         let mut out = Fetching::new(ids.len());
         // The open pack first, and under its lock only. An object that is not

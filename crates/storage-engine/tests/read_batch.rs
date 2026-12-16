@@ -1,6 +1,7 @@
 //! One batched read of many objects (READ-01 to READ-03): near objects of one
-//! pack are one pread of at most `limit` bytes, into pooled buffers; each
-//! object is checked where it lies.
+//! pack are one pread of at most `limit` bytes, into pooled buffers, with at
+//! most `read_gap` bytes between objects for the whole batch; each object is
+//! checked where it lies.
 //!
 //! Each test runs on the memory backend, on a `ManualClock`, and has a
 //! real-time watchdog. A counting wrapper of the backend records each pack
@@ -347,6 +348,43 @@ fn the_clamp_splits_an_extent() {
     let f = r.get_many_into(&ids(want), 100).unwrap();
     assert_bytes(&f, want);
     assert_eq!(c.reads().len(), 16, "one read for each object");
+}
+
+/// WR-02: the bytes between the objects of a batch are at most `read_gap`
+/// in all, not per extent. Every fourth object of a pack: each gap is under
+/// `read_gap`, so the old rule (a gap test per join) read one extent over
+/// all of them.
+#[test]
+fn the_gaps_of_a_batch_are_at_most_read_gap_in_all() {
+    let _dog = watchdog("the_gaps_of_a_batch_are_at_most_read_gap_in_all", LIMIT);
+    let gap = (16 << 10) as u64;
+    let c = Counting::new();
+    let s = store(&c, Tuning { read_gap: gap, ..Tuning::default() });
+    let (w, objects) = committed(&s, 32, 75);
+    let want: Vec<(ObjectId, Vec<u8>)> = objects.iter().step_by(4).cloned().collect();
+    let places: Vec<(PackName, Loc)> = want.iter().map(|(id, _)| place_of(&c.m, id)).collect();
+    assert!(places.iter().all(|(p, _)| *p == places[0].0), "one pack has all objects");
+    let stored: u64 = places.iter().map(|(_, l)| u64::from(l.stored)).sum();
+    for (k, pair) in places.windows(2).enumerate() {
+        let between = u64::from(pair[1].1.off) - pair[0].1.end();
+        assert!(between > 0 && between <= gap, "gap {k}: {between} bytes");
+    }
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    for read in [&|ids: &[ObjectId]| r.get_many_into(ids, 1 << 20), &|ids: &[ObjectId]| w.get_many_into(ids, 1 << 20)]
+        as [&dyn Fn(&[ObjectId]) -> storage_engine::Result<storage_engine::Fetched>; 2]
+    {
+        c.arm();
+        let f = read(&ids(&want)).unwrap();
+        assert_bytes(&f, &want);
+        let reads = c.reads();
+        let read_bytes: u64 = reads.iter().map(|(_, _, n)| *n as u64).sum();
+        assert_eq!(f.extent_bytes(), read_bytes);
+        assert!(read_bytes <= stored + gap, "{read_bytes} bytes read, {stored} wanted, gap {gap}: {reads:?}");
+        let held: u64 = f.bufs().iter().map(|b| b.len() as u64).sum();
+        assert_eq!(held, f.extent_bytes() + f.decoded_bytes(), "the buffers hold the reads and the decoded bytes");
+        assert!(held <= stored + gap + f.decoded_bytes());
+        assert!(reads.len() >= 2, "the gaps split the batch: {reads:?}");
+    }
 }
 
 #[test]

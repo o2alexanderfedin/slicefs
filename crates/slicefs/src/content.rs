@@ -495,7 +495,8 @@ impl Reader {
 
     /// Up to `size` bytes from `offset` in one `Vec`: [`Reader::read_into`]
     /// in windows of at most 1 MiB, so the batch of one window holds at most
-    /// 1 MiB plus one chunk.
+    /// 1 MiB plus two chunks and 64 KiB of gap bytes (see
+    /// `chunk_store::file::FileReader::read_into`).
     pub fn read(&mut self, cs: &ChunkStore, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
         self.0.read(cs, offset, size).map_err(std::io::Error::other)
     }
@@ -503,7 +504,8 @@ impl Reader {
     /// Up to `size` bytes from `offset` (fewer at the end of the content) as
     /// slices of pooled buffers: one walk of the cursor and one batched
     /// fetch. `size` is cut to [`READ_INTO_MAX`], so one call never holds
-    /// more than that plus one chunk, whatever the caller asks.
+    /// more than that plus two chunks and 64 KiB of gap bytes (and the
+    /// decoded bytes of compressed chunks), whatever the caller asks.
     pub fn read_into(&mut self, cs: &ChunkStore, offset: u64, size: usize) -> std::io::Result<ReadOut> {
         self.0.read_into(cs, offset, size.min(READ_INTO_MAX)).map_err(std::io::Error::other)
     }

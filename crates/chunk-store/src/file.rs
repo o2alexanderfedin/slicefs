@@ -410,7 +410,8 @@ pub struct FileReader {
 const NODE_CACHE: usize = 16;
 
 /// [`FileReader::read`] reads in windows of this many bytes, so one batch
-/// of a whole-file read holds at most this plus one chunk.
+/// of a whole-file read holds at most what one [`FileReader::read_into`] of
+/// this size holds.
 const READ_WINDOW: usize = 1 << 20;
 
 impl FileReader {
@@ -501,7 +502,16 @@ impl FileReader {
     /// chunk). Zero chunks come from the zero run of the store with no
     /// fetch, and the chunk in the slot with no fetch. When the READ ends
     /// inside a fetched chunk, that chunk goes into the slot for the next
-    /// READ. The caller bounds `size`: the batch holds its chunks.
+    /// READ.
+    ///
+    /// The bytes that the batch reads and holds are the stored bytes of the
+    /// chunks the READ needs plus at most `read_gap` (64 KiB) between them,
+    /// whatever the layout of the packs, and the decoded bytes of compressed
+    /// chunks. The chunks the READ needs are the request plus one chunk when
+    /// the head chunk is in the slot (a sequential READ), and the request
+    /// plus up to two chunks when the READ starts and ends inside chunks that
+    /// it fetches (a first, random or forked READ). This holds with no bad
+    /// read and no moved pack. The caller bounds `size`.
     pub fn read_into(&mut self, store: &ChunkStore, offset: u64, size: usize) -> Result<ReadOut> {
         let end = self.len().min(offset.saturating_add(size as u64));
         if offset >= end {

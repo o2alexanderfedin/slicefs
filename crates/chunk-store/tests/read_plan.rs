@@ -351,6 +351,60 @@ fn read_counters_bound_the_copies() {
     }
 }
 
+/// WR-02: three files written at the same time put their chunks in turn into
+/// one pack. A READ of one file then has a gap after each chunk. The bytes
+/// that one READ reads and holds stay at the chunks it needs plus `read_gap`:
+/// the request plus one chunk (the head chunk comes from the slot) on a
+/// sequential reader, and the request plus two chunks on a fresh reader.
+#[test]
+fn interleaved_files_read_at_most_the_needed_chunks_plus_read_gap() {
+    let mem = Arc::new(MemShared::new());
+    let w = ChunkStore::on_mem(mem.clone(), Options::default()).unwrap();
+    let datas: Vec<Vec<u8>> = (0..3).map(|k| noise(2 * MIB, 40 + k)).collect();
+    let mut writers: Vec<FileWriter> = (0..3).map(|_| FileWriter::new()).collect();
+    for at in (0..2 * MIB).step_by(16 * KIB) {
+        for (fw, data) in writers.iter_mut().zip(&datas) {
+            fw.write(&w, &data[at..at + 16 * KIB]).unwrap();
+        }
+    }
+    let keys: Vec<ObjectId> = writers.into_iter().map(|fw| fw.finish(&w).unwrap()).collect();
+    w.sync().unwrap();
+    let max = w.profile().max() as u64;
+    let gap = Store::new(mem.clone(), mem.clone(), std::env::temp_dir()).t.read_gap;
+    // The precondition: the chunks of the first file have chunks of the
+    // other files between them.
+    let chunks: HashSet<ObjectId> = entries(&w, keys[0]).iter().map(|e| e.0).collect();
+    let ranges = data_ranges(&mem, &chunks);
+    let mut v: Vec<Range<u64>> = ranges.values().flatten().cloned().collect();
+    v.sort_by_key(|r| r.start);
+    let gaps = v.windows(2).filter(|p| p[1].start > p[0].end).count();
+    assert!(gaps * 2 > v.len(), "{gaps} gaps between {} chunks", v.len());
+
+    let s = ChunkStore::read_only(Store::new(mem.clone(), mem, std::env::temp_dir()), w.hasher(), w.profile()).unwrap();
+    let (data, key) = (&datas[0], keys[0]);
+    let mut reader = FileReader::open(&s, key).unwrap();
+    for (sequential, shift) in [(true, 0u64), (false, 1000)] {
+        let mut offset = shift;
+        while offset < data.len() as u64 {
+            let before = s.read_counters();
+            let out = if sequential {
+                reader.read_into(&s, offset, READ).unwrap()
+            } else {
+                FileReader::open(&s, key).unwrap().read_into(&s, offset, READ).unwrap()
+            };
+            assert!(out.to_vec() == want(data, offset, READ), "at {offset}");
+            let d = delta(before, s.read_counters());
+            let chunks = if sequential { 1 } else { 2 };
+            let bound = READ as u64 + chunks * max + gap;
+            assert_eq!(d.decoded_bytes, 0, "noise is stored as it is");
+            // The batch holds its extent buffers (and no decode buffer).
+            assert!(d.extent_bytes <= bound, "sequential {sequential} at {offset}: {d:?}, bound {bound}");
+            assert!(d.copied_bytes + d.slot_bytes <= 2 * max, "at {offset}: {d:?}");
+            offset += READ as u64;
+        }
+    }
+}
+
 // ── A second READ, stale bytes, changed bytes, odd trees, big chunks ─────────
 
 #[test]
