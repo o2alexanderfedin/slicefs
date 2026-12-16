@@ -1238,6 +1238,24 @@ pub(crate) struct Handle {
     pub(crate) append: bool,
 }
 
+/// The per-inode reader of `SliceFsFilesystem::readers` and its seed: a fork
+/// of the reader, taken after its last READ. A READ that finds the reader
+/// busy forks the seed (the root, the cursor path and the node cache of that
+/// READ) when its key is the root of the READ, so its node loads stay cached
+/// and it never waits. The two locks are never held at once.
+struct InodeReader {
+    reader: sync::Mutex<content::Reader>,
+    seed: sync::Mutex<Option<content::Reader>>,
+}
+
+impl InodeReader {
+    /// An entry for `reader`, with a fork of it as the seed.
+    fn new(reader: content::Reader) -> Self {
+        let seed = reader.fork();
+        InodeReader { reader: sync::Mutex::new(Rank::Short, reader), seed: sync::Mutex::new(Rank::Short, Some(seed)) }
+    }
+}
+
 /// Every open handle (read-only too), with the open count of each inode, so
 /// the "is it open" check at unlink and close is O(1).
 #[derive(Default)]
@@ -1301,10 +1319,15 @@ pub struct SliceFsFilesystem {
     dirty_total: AtomicUsize,
     /// File content store (`<store>/packs/`).
     pub(crate) content: Content,
-    /// A content reader per inode (keeps its node and chunk caches), each
-    /// behind its own lock; the map lock is held only to find or add one. A
-    /// reader whose key no longer matches the file content is replaced on use.
-    readers: sync::Mutex<HashMap<u64, Arc<sync::Mutex<content::Reader>>>>,
+    /// A content reader per inode (keeps its node and chunk caches) with its
+    /// seed, see [`InodeReader`]; the map lock is held only to find or add
+    /// one. A reader whose key no longer matches the file content is replaced
+    /// on use.
+    readers: sync::Mutex<HashMap<u64, Arc<InodeReader>>>,
+    /// `content::Reader::open` calls of the read paths of `read_root_with`
+    /// (for tests: a READ that finds the per-inode reader busy forks its seed
+    /// and opens none).
+    cold_reader_opens: AtomicU64,
     /// Every open handle (read-only too), the open count of each inode and
     /// the orphans: keeps an unlinked inode alive until its last handle closes.
     handles: sync::Mutex<HandleTable>,
@@ -1479,6 +1502,7 @@ impl SliceFsFilesystem {
             cells: CellMap::new(),
             dirty_total: AtomicUsize::new(0),
             readers: sync::Mutex::new(Rank::Short, HashMap::new()).timed(Site::Readers),
+            cold_reader_opens: AtomicU64::new(0),
             handles: sync::Mutex::new(Rank::Short, HandleTable::default()).timed(Site::Handles),
             dir_cursors: sync::Mutex::new(Rank::Short, HashMap::new()),
             ns: NamespaceLocks::new(),
@@ -3219,14 +3243,11 @@ impl SliceFsFilesystem {
     }
 
     /// Read `size` bytes at `offset` of the content `root` of `ino` through
-    /// the per-inode reader cache (it keeps its node and chunk caches). The
-    /// map lock is held only to clone or add the `Arc`; the per-inode reader
-    /// is locked for the read only. If another read holds it, this read
-    /// opens a private reader instead of waiting (D-07). The read bytes hook
-    /// (a test hook) runs on the bytes, with no lock held; with no hook set,
-    /// the cost is one atomic load and no lock.
+    /// the per-inode reader (see [`Self::read_root_with`]). The read bytes
+    /// hook (a test hook) runs on the bytes, with no lock held; with no hook
+    /// set, the cost is one atomic load and no lock.
     fn read_root(&self, ino: u64, root: &ObjectKey, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
-        let mut out = self.read_root_cached(ino, root, offset, size)?;
+        let mut out = self.read_root_with(ino, root, |r| r.read(&self.content, offset, size))?;
         if self.read_bytes_hook_on.load(Ordering::Acquire) {
             let hook = self.read_bytes_hook.lock().clone();
             if let Some(hook) = hook {
@@ -3236,31 +3257,71 @@ impl SliceFsFilesystem {
         Ok(out)
     }
 
-    /// The read of [`Self::read_root`], with no read bytes hook.
-    fn read_root_cached(&self, ino: u64, root: &ObjectKey, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
+    /// Run the read `f` on a reader of the content `root` of `ino`, with no
+    /// read bytes hook. The map lock is held only to clone or add the `Arc`.
+    /// - No entry: open a reader with no lock, read, then keep it with a fork
+    ///   of it as the seed.
+    /// - The per-inode reader is free: lock it (reopen it when its key is not
+    ///   `root`), run the read hook (a test hook) and `f`, then fork it and,
+    ///   with the reader unlocked, make the fork the seed.
+    /// - Another READ holds it: do not wait (D-07). Fork the seed when its key
+    ///   is `root` (its node loads stay cached) and read with the fork; else
+    ///   open a reader.
+    ///
+    /// Each `content::Reader::open` here counts in `test_cold_reader_opens`.
+    fn read_root_with<T>(
+        &self,
+        ino: u64,
+        root: &ObjectKey,
+        f: impl FnOnce(&mut content::Reader) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
         let shared = self.readers.lock().get(&ino).cloned();
         let Some(shared) = shared else {
             // The first read of `ino`: open with no lock, then keep it.
-            let mut r = content::Reader::open(&self.content, root)?;
-            let out = r.read(&self.content, offset, size);
+            let mut r = self.open_reader(root)?;
+            let out = f(&mut r);
+            let entry = InodeReader::new(r);
             let mut readers = self.readers.lock();
             if readers.len() >= 64 && !readers.contains_key(&ino) {
                 readers.clear();
             }
-            readers.entry(ino).or_insert_with(|| Arc::new(sync::Mutex::new(Rank::Short, r)));
+            readers.entry(ino).or_insert_with(|| Arc::new(entry));
             return out;
         };
-        let Some(mut r) = shared.try_lock() else {
-            return content::Reader::open(&self.content, root)?.read(&self.content, offset, size);
+        let Some(mut r) = shared.reader.try_lock() else {
+            let fork = shared.seed.lock().as_ref().filter(|s| s.key() == *root).map(content::Reader::fork);
+            let mut r = match fork {
+                Some(r) => r,
+                None => self.open_reader(root)?,
+            };
+            return f(&mut r);
         };
         if r.key() != *root {
-            *r = content::Reader::open(&self.content, root)?;
+            *r = self.open_reader(root)?;
         }
         let hook = self.read_hook.lock().clone();
         if let Some(hook) = hook {
             hook();
         }
-        r.read(&self.content, offset, size)
+        let out = f(&mut r);
+        let seed = r.fork();
+        drop(r);
+        *shared.seed.lock() = Some(seed);
+        out
+    }
+
+    /// `content::Reader::open` of `root` for `read_root_with`, counted.
+    fn open_reader(&self, root: &ObjectKey) -> std::io::Result<content::Reader> {
+        self.cold_reader_opens.fetch_add(1, Ordering::Relaxed);
+        content::Reader::open(&self.content, root)
+    }
+
+    /// Test counter: the readers that the read paths opened from the store
+    /// (a first read of an inode, a new content, a busy reader with no seed
+    /// of that content). A READ that forks the seed does not count.
+    #[doc(hidden)]
+    pub fn test_cold_reader_opens(&self) -> u64 {
+        self.cold_reader_opens.load(Ordering::Relaxed)
     }
 
     /// Test hook: true if the inode of write handle `fh` is still in

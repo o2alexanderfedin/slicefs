@@ -195,7 +195,8 @@ fn open_after_last_release_gets_a_new_cell() {
 
 /// Thread A holds the per-inode reader of a committed file, parked inside
 /// its read. Thread B reads the same file: it must not wait for A (it reads
-/// through a private reader), so it finishes within 5 s.
+/// through a fork of the seed of the per-inode reader), so it finishes within
+/// 5 s, and it opens no cold reader.
 #[test]
 fn two_readers_of_one_file_do_not_share_a_reader_wait() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -209,6 +210,7 @@ fn two_readers_of_one_file_do_not_share_a_reader_wait() {
     write(&fs, fh, 0, &bytes);
     release(&fs, ino, fh);
     assert!(read(&fs, ino, 0, BLOCK as u32) == bytes[..BLOCK], "warm read: the per-inode reader exists");
+    let cold_after_warm = fs.test_cold_reader_opens();
 
     let (inside_tx, inside_rx) = channel::<()>();
     let (go_tx, go_rx) = channel::<()>();
@@ -237,6 +239,7 @@ fn two_readers_of_one_file_do_not_share_a_reader_wait() {
     fs.test_set_read_hook(None);
     let got = b_done.expect("B finished while A held the per-inode reader");
     assert!(got == bytes[BLOCK..2 * BLOCK], "B's read");
+    assert_eq!(fs.test_cold_reader_opens(), cold_after_warm, "B forked the seed: no cold reader");
 }
 
 /// D-12: an `O_APPEND` handle writes at the end of file taken under the
