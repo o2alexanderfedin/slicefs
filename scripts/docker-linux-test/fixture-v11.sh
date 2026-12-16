@@ -26,6 +26,9 @@ step(){ local n=$1 t=$2; shift 2
   if timeout -s KILL $t "$@" >/dev/null 2>&1; then echo "  $n: ok"; else echo "  $n: FAIL"; F=1; fi; }
 
 echo "== fixture-v11: $FX"
+# The lister's own checks first: MANIFEST is the contract, and the Rust test
+# store_v11_fixture.rs must encode paths the same way.
+if python3 -I $L selftest >/dev/null; then echo "  lister: ok"; else echo "  lister: FAIL"; F=1; fi
 rm -rf $R; mkdir -p $R/store $R/mnt
 for d in pack snap name branch gc lease moved; do
   [ -d "$FX/$d" ] && cp -R "$FX/$d" $R/store/
