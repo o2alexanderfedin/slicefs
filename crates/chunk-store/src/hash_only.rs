@@ -9,9 +9,10 @@
 //! that goes when the front is dropped. There is no index of them in RAM, so
 //! the RAM of the front does not grow with the tree.
 
-use crate::{Error, ObjectId, Result};
+use crate::{hasher_by_tag, Error, ObjectId, Result};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Which objects a hash-only front keeps readable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,11 +33,29 @@ pub(crate) struct Kept {
     dir: PathBuf,
 }
 
+/// The counter of the directory names and of the temporary file names of
+/// this process (with the pid, as in `ChunkStore::on_mem_tuned`).
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// How many names a new store tries when a directory of the same name is
+/// there (a directory of a process that had the same pid and did not end).
+const DIR_TRIES: usize = 1024;
+
 impl Kept {
-    /// A new, empty store in a directory of its own below `base`.
+    /// A new, empty store in a directory of its own below `base`. `base` is
+    /// made when it is not there.
     pub(crate) fn new(base: &Path) -> io::Result<Kept> {
-        let _ = base;
-        todo!()
+        std::fs::create_dir_all(base)?;
+        let pid = std::process::id();
+        for _ in 0..DIR_TRIES {
+            let dir = base.join(format!("slicefs-hash-only-{pid}-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Kept { dir }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("no free name for a hash-only scratch directory below {}", base.display())))
     }
 
     /// The directory of this store.
@@ -44,17 +63,57 @@ impl Kept {
         &self.dir
     }
 
-    /// Keeps `data` as the object `id`. True when it wrote the file, false
-    /// when the object was kept already.
-    pub(crate) fn put(&self, id: &ObjectId, data: &[u8]) -> io::Result<bool> {
-        let _ = (id, data);
-        todo!()
+    /// The file of the object `id`: 256 subdirectories by the first byte of
+    /// the digest (the first byte of an ID is the hash tag, the same for each
+    /// object of a store).
+    fn path(&self, id: &ObjectId) -> PathBuf {
+        let hex = id.to_hex();
+        self.dir.join(&hex[2..4]).join(hex)
     }
 
-    /// The bytes of the kept object `id`, or `Error::Missing`.
+    /// Keeps `data` as the object `id`. True when it wrote the file, false
+    /// when the object was kept already. Many threads can keep one object at
+    /// the same time: each writes a temporary file of its own and renames it
+    /// to the name of the object, so a reader sees all bytes or no file.
+    pub(crate) fn put(&self, id: &ObjectId, data: &[u8]) -> io::Result<bool> {
+        let path = self.path(id);
+        if path.exists() {
+            return Ok(false);
+        }
+        let parent = path.parent().unwrap_or(&self.dir);
+        std::fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!(".tmp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let written = std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, &path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written.map(|()| true)
+    }
+
+    /// The bytes of the kept object `id`, or `Error::Missing`. A file whose
+    /// bytes do not give `id` is `Error::Corrupt`.
     pub(crate) fn read(&self, id: &ObjectId) -> Result<Vec<u8>> {
-        let _ = id;
-        Err(Error::Missing(*id))
+        let hasher = hasher_by_tag(id.tag()).ok_or(Error::UnknownHash(*id))?;
+        let bytes = match std::fs::read(self.path(id)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::Missing(*id)),
+            Err(e) => return Err(Error::Io(e)),
+        };
+        match hasher.id(&bytes) == *id {
+            true => Ok(bytes),
+            false => Err(Error::Corrupt(format!("the kept object {id:?} of a hash-only front does not match its ID"))),
+        }
+    }
+
+    /// True when the object `id` is kept.
+    pub(crate) fn contains(&self, id: &ObjectId) -> bool {
+        self.path(id).exists()
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

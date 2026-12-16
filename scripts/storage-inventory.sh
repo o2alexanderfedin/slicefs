@@ -124,6 +124,7 @@ crates/storage-s3/src/shared[.]rs|crates/storage-engine/src/conformance/sim[.]rs
 crates/metadata/src/rehash/map[.]rs@*@*@host-local@the rehash map, host scratch
 crates/chunk-store/src/engine[.]rs@prepare@create_dir_all[(]&store[.]scratch[)]@host-local@the scratch dir of the chunk store
 crates/chunk-store/src/engine[.]rs@drop@remove_dir_all[(]dir[)]@host-local@the scratch dir of the chunk store
+crates/chunk-store/src/hash_only[.]rs@*@*@host-local@the kept objects of a hash-only front (host scratch, removed on drop)
 crates/slicefs/src/open[.]rs@remove_rehash_tmp@*@host-local@the rehash temp dir in the journal folder (D8)
 crates/slicefs/src/rehash[.]rs@remove_tmp@*@host-local@the rehash temp dir in the journal folder (D8)
 crates/slicefs/src/rehash[.]rs@dry_run@tempfile::Builder::new[(][)][.]prefix[(]@host-local@the temp dir of a dry run, host scratch
