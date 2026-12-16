@@ -1,5 +1,7 @@
 # The format-11 fixture store is binary data made once by v2.6.0: no EOL or diff change.
-crates/slicefs/tests/fixtures/store-v11/** -text binary
-crates/slicefs/tests/fixtures/store-v11/*.md -text diff
+crates/slicefs/tests/fixtures/store-v11/** binary
+# The docs pages of the fixture show a diff and merge as lines. MANIFEST and
+# SHA256SUMS show a diff but do not merge: they must never change.
+crates/slicefs/tests/fixtures/store-v11/*.md -text diff merge
 crates/slicefs/tests/fixtures/store-v11/MANIFEST -text diff
 crates/slicefs/tests/fixtures/store-v11/SHA256SUMS -text diff
