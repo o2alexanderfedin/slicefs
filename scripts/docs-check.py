@@ -57,6 +57,12 @@ FLAGS_OTHER = {
     "--security-opt": "docker run",
     "--ignore-missing": "sha256sum and shasum",
     "--failed": "gh run rerun",
+    "--pattern": "gh release download",
+    "--dir": "gh release download",
+    "--format": "gh attestation verify",
+    "--strip-components": "tar",
+    "--hostname": "docker run",
+    "--propagation": "unshare",
 }
 
 FENCE = re.compile(r"^\s*(```|~~~)")
