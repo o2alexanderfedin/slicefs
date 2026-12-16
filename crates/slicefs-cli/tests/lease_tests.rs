@@ -25,7 +25,7 @@ use slicefs_cli::handlers::{self as h, CreateResult, EmptyResult, WriteResult};
 use slicefs::App;
 use slicefs_cli::lease::LeaseSetup;
 use slicefs_cli::mount::{start, Started, StartArgs};
-use slicefs_cli::seed;
+use slicefs_cli::test_flow;
 use storage_engine::{Clock, HostIds, ManualClock, Tuning};
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
@@ -121,7 +121,7 @@ fn seeded_on(app: &App, dir: &Path) -> PathBuf {
     std::fs::write(src.join("a.txt"), b"committed by the seed").unwrap();
     std::fs::write(src.join("big.bin"), data(1, 300_000)).unwrap();
     let store = dir.join("store");
-    seed::run_seed(app, &store, &src, None).unwrap();
+    test_flow::create_seed_clone(app, &store, &src, "base", None).unwrap();
     store
 }
 

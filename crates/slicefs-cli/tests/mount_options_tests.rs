@@ -78,7 +78,7 @@ fn redirected(dir: &Path) -> (std::path::PathBuf, Arc<Redirect>, App) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"from the real store").unwrap();
     let real = dir.join("real");
-    slicefs_cli::seed::run_seed(&app, &real, &src, None).unwrap();
+    slicefs_cli::test_flow::create_seed_clone(&app, &real, &src, "base", None).unwrap();
     let decoy = dir.join("decoy");
     for d in ["pack", "name"] {
         std::fs::create_dir_all(decoy.join(d)).unwrap();
