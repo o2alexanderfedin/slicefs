@@ -24,7 +24,7 @@ use fuser::FileType;
 use object_core::hash::{ObjectHasher, Sha256};
 use slicefs::filesystem::SliceFsFilesystem;
 use slicefs::handlers;
-use slicefs::mount::{start, StartArgs};
+use slicefs::mount::StartArgs;
 use slicefs::{App, Clock, Config, ManualClock};
 
 /// The dirs of a store that the fixture keeps when v2.6.0 left a file there.
@@ -39,6 +39,16 @@ const TEXT_FILES: [&str; 4] = ["MANIFEST", "SHA256SUMS", "MAKE.md", "README.md"]
 
 /// The read size of a file, as the lister reads it.
 const PIECE: u32 = 64 * 1024;
+
+// The POSIX type bits of `st_mode` (the same on Linux and macOS).
+const S_IFMT: u32 = 0o170_000;
+const S_IFREG: u32 = 0o100_000;
+const S_IFDIR: u32 = 0o040_000;
+const S_IFLNK: u32 = 0o120_000;
+const S_IFIFO: u32 = 0o010_000;
+const S_IFSOCK: u32 = 0o140_000;
+const S_IFCHR: u32 = 0o020_000;
+const S_IFBLK: u32 = 0o060_000;
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/store-v11")
@@ -150,13 +160,13 @@ fn files(base: &Path, dir: &Path, out: &mut BTreeSet<String>) {
 /// The type bits of `kind`, as the FUSE attribute of the mount gives them.
 fn type_bits(kind: FileType) -> u32 {
     match kind {
-        FileType::Directory => libc::S_IFDIR as u32,
-        FileType::Symlink => libc::S_IFLNK as u32,
-        FileType::NamedPipe => libc::S_IFIFO as u32,
-        FileType::Socket => libc::S_IFSOCK as u32,
-        FileType::CharDevice => libc::S_IFCHR as u32,
-        FileType::BlockDevice => libc::S_IFBLK as u32,
-        FileType::RegularFile => libc::S_IFREG as u32,
+        FileType::Directory => S_IFDIR,
+        FileType::Symlink => S_IFLNK,
+        FileType::NamedPipe => S_IFIFO,
+        FileType::Socket => S_IFSOCK,
+        FileType::CharDevice => S_IFCHR,
+        FileType::BlockDevice => S_IFBLK,
+        FileType::RegularFile => S_IFREG,
     }
 }
 
@@ -176,7 +186,6 @@ fn read_all(fs: &SliceFsFilesystem, ino: u64, path: &str) -> Result<Vec<u8>, Str
 /// The MANIFEST entry lines of the tree of the mount `fs`, sorted by the raw
 /// path bytes. Names are read as bytes (a name need not be UTF-8).
 fn listing(fs: &SliceFsFilesystem) -> Result<Vec<String>, String> {
-    let s_ifmt = libc::S_IFMT as u32;
     let mut lines: BTreeMap<Vec<u8>, String> = BTreeMap::new();
     let mut todo: Vec<(u64, Vec<u8>)> = vec![(1, Vec::new())];
     while let Some((dir, prefix)) = todo.pop() {
@@ -196,17 +205,17 @@ fn listing(fs: &SliceFsFilesystem) -> Result<Vec<String>, String> {
             raw.extend_from_slice(&name);
             let path = enc(&raw);
             let (ino, meta) = fs.lookup_bytes(dir, &name).map_err(|e| format!("lookup {path}: errno {e}"))?;
-            let mode = if meta.mode & s_ifmt == 0 { meta.mode | type_bits(kind) } else { meta.mode };
-            let line = match mode & s_ifmt {
-                m if m == libc::S_IFDIR as u32 => {
+            let mode = if meta.mode & S_IFMT == 0 { meta.mode | type_bits(kind) } else { meta.mode };
+            let line = match mode & S_IFMT {
+                S_IFDIR => {
                     todo.push((ino, raw.clone()));
                     format!("{path}  -  -  {mode:o}")
                 }
-                m if m == libc::S_IFLNK as u32 => {
+                S_IFLNK => {
                     let target = fs.readlink_bytes(ino).map_err(|e| format!("readlink {path}: errno {e}"))?;
                     format!("{path}  {}  {}  120777", sha256_hex(&target), target.len())
                 }
-                m if m == libc::S_IFREG as u32 => {
+                S_IFREG => {
                     let data = read_all(fs, ino, &path)?;
                     format!("{path}  {}  {}  {mode:o}", sha256_hex(&data), data.len())
                 }
@@ -262,7 +271,7 @@ fn the_tag_v1_reads_back() {
     let store = tmp.path().join("store");
     copy_store(&store);
     let app = app(&tmp.path().join("local"));
-    let started = start(&app, &store, &StartArgs { root: Some("v1".into()), ..StartArgs::default() }, None).unwrap();
+    let started = slicefs::mount::start(&app, &store, &StartArgs { root: Some("v1".into()), ..StartArgs::default() }, None).unwrap();
     assert!(started.fs.is_fixed(), "a mount of the tag v1 is a mount of one fixed commit");
     let got = listing(&started.fs);
     assert!(started.fs.shutdown(), "the shutdown must work");
