@@ -96,11 +96,17 @@ fn read(fs: &SliceFsFilesystem, ino: u64, off: usize, size: usize) -> Vec<u8> {
     }
 }
 
-/// A committed file `name` with the bytes `data`, written in 1 MiB pieces.
-fn file(fs: &SliceFsFilesystem, name: &str, data: &[u8]) -> u64 {
+/// A closed file `name` with the bytes `data`, written in 1 MiB pieces.
+fn put(fs: &SliceFsFilesystem, name: &str, data: &[u8]) -> u64 {
     let (ino, fh) = create(fs, name);
     write(fs, fh, data);
     release(fs, ino, fh);
+    ino
+}
+
+/// [`put`], then a commit.
+fn file(fs: &SliceFsFilesystem, name: &str, data: &[u8]) -> u64 {
+    let ino = put(fs, name, data);
     fs.meta().commit().unwrap();
     ino
 }
@@ -179,6 +185,9 @@ fn a_new_content_keeps_the_slot_of_the_inode() {
     let (fs, cs) = new_fs(dir.path(), big_profile(), Buffers::pooled());
     let mut data = noise(24 * MIB, 7);
     let ino = file(&fs, "big", &data);
+    // A read handle stays open, so the release of the write handle is not
+    // the last close (which frees the slot).
+    let ro = open(&fs, ino, libc::O_RDONLY);
     assert!(read(&fs, ino, 0, READ) == data[..READ], "the first chunk goes into the slot");
 
     let fh = open(&fs, ino, libc::O_RDWR);
@@ -194,6 +203,7 @@ fn a_new_content_keeps_the_slot_of_the_inode() {
     assert_eq!(fs.test_cold_reader_opens(), cold + 1, "the reader was opened again for the new content");
     assert_eq!(cs.read_counters().decodes, decodes, "the first chunk came from the slot of the inode");
     assert!(read(&fs, ino, at, READ) == patch, "the new bytes");
+    release(&fs, ino, ro);
 }
 
 /// A READ of 1 KiB: every chunk of the default 4/8/32 KiB profile is larger,
@@ -241,9 +251,10 @@ fn evicted_readers_free_their_slots() {
     let files: Vec<(u64, Vec<u8>)> = (0..65)
         .map(|i| {
             let data = noise(64 * KIB, 100 + i);
-            (file(&fs, &format!("f{i}"), &data), data)
+            (put(&fs, &format!("f{i}"), &data), data)
         })
         .collect();
+    fs.meta().commit().unwrap();
     // All handles stay open: a last release would drop the slot by itself.
     let handles: Vec<u64> = files.iter().map(|(ino, _)| open(&fs, *ino, libc::O_RDONLY)).collect();
     let cap = storage_engine::DEFAULT_SLOT_BYTES as u64;

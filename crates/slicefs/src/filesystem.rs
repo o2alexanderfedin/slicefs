@@ -1896,14 +1896,15 @@ impl SliceFsFilesystem {
     }
 
     /// The `pools:` line of the unmount: the counters of the zstd context
-    /// pools and of the read buffers of the store, on one line.
+    /// pools, of the read buffers and of the decoded-chunk slots of the
+    /// store, on one line (the slot part is the last one).
     pub fn pools_line(&self) -> String {
         let (codecs, buffers) = {
             let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
             let store = io.store();
             (store.codecs(), store.buffers())
         };
-        format!("pools: {} buffers {}", codecs.stats(), buffers.stats())
+        format!("pools: {} buffers {} slots {}", codecs.stats(), buffers.stats(), buffers.slots().stats())
     }
 
     /// True if a test hook fails this rebase step (see `test_fail_steps`).
@@ -2754,18 +2755,35 @@ impl SliceFsFilesystem {
     /// the last-unlink decisions of one inode cannot interleave.
     fn uncount(&self, ino: u64) {
         let _ns = self.ns.lock(&[ino]);
-        let reclaim = {
+        let (last, reclaim) = {
             let mut t = self.handles.lock();
             let n = t.open_count.get_mut(&ino).expect("an open handle is counted");
             *n -= 1;
-            *n == 0 && {
+            let last = *n == 0;
+            let reclaim = last && {
                 t.open_count.remove(&ino);
                 t.orphans.remove(&ino)
-            }
+            };
+            (last, reclaim)
         };
-        // The store work runs after the table lock is released.
+        // The store work runs after the table lock is released. The last
+        // close frees the decoded-chunk slot of the inode (idle trim).
+        if last {
+            self.drop_slot(ino);
+        }
         if reclaim {
             self.reclaim_inode(ino);
+        }
+    }
+
+    /// Frees the decoded-chunk slot of `ino`, if its readers entry has one.
+    /// The map lock is held only to clone the entry; the reader and seed
+    /// locks are not taken, so this never waits for a READ in flight, and
+    /// such a READ keeps the bytes that it uses through its own clones.
+    fn drop_slot(&self, ino: u64) {
+        let entry = self.readers.lock().get(&ino).cloned();
+        if let Some(entry) = entry {
+            entry.slot.clear();
         }
     }
 
@@ -4231,11 +4249,19 @@ impl SliceFsFilesystem {
 
     /// `test_release` that logs (see `release_write`); returns the LSN of
     /// the `Release` record, if one was appended.
-    pub(crate) fn release_logged(&self, _ino: u64, fh: u64, time: Option<(i64, u32)>) -> (Result<(), i32>, Option<Lsn>) {
+    pub(crate) fn release_logged(&self, ino: u64, fh: u64, time: Option<(i64, u32)>) -> (Result<(), i32>, Option<Lsn>) {
         if self.follow.is_some() {
             // The handle ends: the view that it kept loses one user. The last
             // drop of a view is a store write, so it runs with no lock held.
             let bound = self.handles.lock().views.remove(&fh);
+            // Free the decoded-chunk slot of the inode in the view of the
+            // handle (the view can stay: the current view, other handles).
+            // Another handle of the inode on that view then fetches its
+            // chunk again at its next READ: this costs time, never wrong
+            // bytes.
+            if let Some(view) = &bound {
+                view.fs().drop_slot(ino);
+            }
             drop(bound);
             return (Ok(()), None);
         }
