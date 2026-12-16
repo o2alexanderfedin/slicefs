@@ -6,8 +6,12 @@
 # the injected Clock, except a listed few with a reason. VT-03: a test stays
 # on real time only to wait for an event, never for a fixed time. The script
 # finds every sleep, time read and timed wait in that code, gives each prod
-# hit one class with a reason, and checks that each real sleep in a test is
-# an event poll or a sleep of a listed by-hand spike.
+# hit one class with a reason, and checks that each real sleep call in a test
+# is an event poll or a sleep of a listed by-hand spike. Limit: in a test it
+# reads only the sleep calls. It does not find other fixed waits there
+# (recv_timeout, park_timeout, a timed condvar wait, a loop on Instant, a
+# sleep through a Clock value, or a fixed wait in a prod fn that a test
+# calls); the code review must find those.
 #
 # Usage: scripts/time-inventory.sh [--gate | --self-test]
 #   (no argument)  print the inventory; exit 1 on an unclassified prod hit

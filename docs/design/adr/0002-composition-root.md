@@ -292,11 +292,15 @@ The API for tests:
 
 `scripts/time-inventory.sh` keeps this list, and CI runs it. The script
 fails when a new wait or time read in the production code does not use the
-clock and has no rule with a reason. It also fails on a real sleep in a
-test, with two exceptions. The first is an event poll in a loop that can
-stop on the event (`// real time: event poll: <what>`). The second is a
+clock and has no rule with a reason. It also fails on a real sleep call in a
+test (`thread::sleep`, `time::sleep` or a bare `sleep`), with two
+exceptions. The first is an event poll (`// real time: event poll: <what>`)
+in a loop that has an exit on the state and a time limit. The second is a
 sleep of a by-hand spike that has a row in the `SPIKES` table of the
-script. Thus a fixed wait in a test makes CI fail. The comment
+script. The script does not find other fixed waits in a test, for example
+`recv_timeout`, `park_timeout`, a timed condvar wait, or a fixed wait in a
+production function that a test calls. The code review must find these.
+`docs/design/clocks.md` gives the full rule. The comment
 `// real time: watchdog: <reason>` marks the real-time limit of an event
 wait. It is not a reason for a sleep.
 

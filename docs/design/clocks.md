@@ -117,12 +117,31 @@ In CI, `scripts/time-inventory.sh` checks the waits and time reads of
 
 The script also checks the real sleeps in tests. Some tests must stay on
 real time, because they use real processes, signals or a FUSE mount. Such a
-test must wait for an event, not for a fixed time. The sleep must be in a
-loop that can stop on that event: a `while` condition, or a `break`,
-`return` or `?` under a condition. A loop that sleeps a fixed number of
-times is not an event wait. The comment above the sleep is
-`// real time: event poll: <what>`. A fixed wait makes CI fail. A by-hand
-spike is a test with `#[ignore]` that only a person runs and that measures
-real time. A by-hand spike is exempt only when it has a row in the `SPIKES`
-table of the script. The comment `// real time: watchdog: <reason>` marks
-the real-time limit of an event wait. It is not a reason for a sleep.
+test must wait for an event, not for a fixed time.
+
+In a test, the script reads only the real sleep calls: `thread::sleep`,
+`time::sleep` and a bare `sleep` call. CI fails on such a sleep, with two
+exceptions:
+
+- An event poll. The comment above the sleep is
+  `// real time: event poll: <what>`. The sleep is in a loop that has two
+  parts:
+  - An exit on the state that the test waits for. This is a part of the
+    `while` condition that does not read the time, or a `break` or `return`
+    of the loop under an `if` that does not read the time. A `break` of an
+    inner loop, a `return` in a closure and a `?` do not count.
+  - A time limit. This is a `for` loop, or `.elapsed()` or `Instant::now()`
+    in the loop.
+
+  A poll with no time limit passes only in a function that has a row in
+  the `UNBOUNDED` table of the script.
+- A sleep of a by-hand spike. A by-hand spike is a test with `#[ignore]`
+  that only a person runs and that measures real time. The test must have a
+  row in the `SPIKES` table of the script.
+
+The script does not find other fixed waits in a test. Examples are
+`recv_timeout`, `park_timeout`, a timed condvar wait, a loop that only
+reads `Instant`, a sleep through a `Clock` value, and a fixed wait in a
+production function that a test calls. The code review must find these.
+The comment `// real time: watchdog: <reason>` marks the real-time limit of
+an event wait. It is not a reason for a sleep.

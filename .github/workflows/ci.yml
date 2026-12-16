@@ -72,8 +72,10 @@ jobs:
       # VT-01, VT-03: the self-test proves the exit codes of the checker,
       # then every prod sleep, time read and timed wait of slicefs and
       # storage-engine must go through the clock or have a listed class,
-      # and a real sleep in a test is allowed only as an event poll in a loop
-      # that can stop on the event, or as a listed by-hand spike.
+      # and a real sleep call in a test is allowed only as an event poll in a
+      # loop with a state exit and a time limit, or as a listed by-hand spike.
+      # Other fixed waits in tests (recv_timeout, park_timeout, a timed
+      # condvar wait) are not checked here.
       - name: Time inventory (VT-01, VT-03)
         run: |
           bash scripts/time-inventory.sh --self-test
