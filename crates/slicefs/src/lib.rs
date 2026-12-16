@@ -91,7 +91,6 @@ pub mod stop;
 pub mod store_create;
 pub mod store_spec;
 pub mod tar;
-pub(crate) mod transition;
 pub(crate) mod util;
 pub mod unmount;
 
