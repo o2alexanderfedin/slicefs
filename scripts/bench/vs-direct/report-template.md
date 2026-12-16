@@ -76,32 +76,31 @@ From the design and the code:
   smaller. Random data does not.
 - **Snapshots.** A snapshot (`slicefs root commit --snapshot`) writes a new
   commit and a tag. It copies no file data. On the direct side, the
-  equivalent is a copy of the files (`cp -R`).
+  equivalent is a copy of the files (section 5.1).
 
 ## 3. Where the time goes
 
-This section shows the cost of each step of SliceFS, for each operation
-where SliceFS is slower. It shows the gap to direct access in the same
-units, so the tables show which step is the largest part of the gap.
+This section shows the cost of each step of SliceFS for reads, writes and
+small files. Each table also gives the gap to direct access in the same
+units. Thus you can compare each step with the gap.
 
 ### 3.1 How to read the tables
 
-- **Measured** rows come from the measured rows of the benchmark (the rows
-  of sections 1 and 4, which run with no tracer). "Wall
-  time" is the elapsed time of the operation. "Client CPU" is the user and
+- **Measured** rows come from the runs with no tracer (the rows of
+  sections 1 and 4). "Wall time" is the elapsed time of the operation. "Client CPU" is the user and
   kernel time of the process that reads or writes (`dd`, `cp`, `cat`). On
   Linux, the client CPU also includes the kernel FUSE work in the context of
   the client. "Daemon CPU" is the user and kernel time of the SliceFS daemon
   over the operation.
 - **Derived** rows: a `perf` profile (Linux) gives the share of each step in
-  the daemon CPU. The derived ms/MiB is that share times the measured daemon
-  CPU of the measured rows. The profile runs are separate from the timing
-  rows, so the tracer does not change the measured rows.
+  the daemon CPU. The derived ms/MiB is that share, multiplied by the
+  daemon CPU of the measured rows. The profile runs are separate from the
+  measured rows, so the tracer does not change the measured rows.
 - **Reused** rows: the FUSE floor is the cost of a FUSE request that the
   daemon answers with no work. It was measured at commit `f53bb182` with a
   patch that is not in the repository (`docs/research/io-performance.md`,
   sections 6.4 and 8.2). From `f53bb182` to `e122c6b1`, the vendored
-  `fuser` crate only got one new reply method (`ReplyData::data_iov`). The
+  `fuser` crate only received one new reply method (`ReplyData::data_iov`). The
   request loop did not change. The scripts of this page do not rerun the
   floor.
 - The daemon CPU and the client CPU can overlap in time, and the threads
@@ -109,7 +108,8 @@ units, so the tables show which step is the largest part of the gap.
   to the wall time.
 - The profiles of `docs/research/io-performance.md` (sections 2 and 8.2a)
   are from commits before the pools and the read plan. This page does not
-  reuse them. All profiles here are new, at `e122c6b1`.
+  reuse them. All profiles here are new, at the commit in the header of
+  this page.
 - macOS: `sample` records each thread of the daemon every 1 ms. It also
   records threads that wait. The script drops a sample when its last frame is
   an idle wait (for example `__psynch_cvwait`). A thread that is blocked in a
@@ -128,17 +128,23 @@ list of patterns is in `steps.tsv`):
 | Hashing (BLAKE3) | `blake3_hash_many_*`, `blake3::ChunkState` |
 | Compression or decompression (zstd) | `ZSTD_*`, `HIST_count_*` |
 | Index lookup | `storage_engine::index`, `from_buffer` |
-| Write log (WAL) and fsync | `slicefs::oplog`, `storage::journal::FileJournal` append and sync |
-| Pack I/O, copies and metadata | `storage_engine` (writer, pack reads and writes), `chunk_store`, `metadata`, `prolly`, kernel `pread`/`pwrite` copies |
+| Write log (WAL) and fsync | `slicefs::oplog`, `metadata::wal::journal`, `storage::journal::FileJournal` append and sync, `storage_engine::branch_log` (the journal of a branch) |
+| Pack I/O, copies and metadata | `storage_engine` (writer, pack reads and writes), `chunk_store`, `metadata`, `prolly`, the copy of WRITE data into the file buffer (`write_in_cell`), kernel `pread`/`pwrite` copies |
 | Reply to the kernel | `fuser::reply`, `ReplyData::data_iov` |
-| Memory | `malloc`, `free`, page faults (`exc_page_fault`), `munmap`, the buffer pools (`pools::`) |
 | Thread hand-off | `futex`, the scheduler |
 | Other (no step matched) | every sample that matches none of the above |
 
 A sample goes to the first step that matches a frame, from the last frame
 (the leaf) to the first frame. So a `memcpy` inside zstd counts as zstd, and
-a kernel copy inside the write of the write log counts as write log. A page
-fault counts as memory, also inside another step.
+a kernel copy inside the write of the write log counts as write log. The
+script skips the wrapper frames that are in every stack (for example
+`chunk_store::with_progress` and `slicefs::pool::worker_loop`).
+
+Memory work (`malloc`, `free`, page faults, `munmap`, the buffer pools
+`pools::`) is not a step of its own. It counts in the step that holds it, and
+the column "Of which memory work" gives its part of that step. For example,
+a page fault inside `JournalLog::append` counts as write log, and also in the
+memory column of the write log.
 
 ### 3.2 Reads
 
@@ -148,6 +154,8 @@ fault counts as memory, also inside another step.
 
 <!-- generated:break-linux-warm_read-rand -->
 
+<!-- generated:break-linux-warm_read-text -->
+
 <!-- generated:break-macos-cold_read-rand -->
 
 <!-- generated:break-macos-cold_read-text -->
@@ -156,8 +164,10 @@ What a SliceFS read must do, and direct access does not (from the code):
 for each FUSE READ request of 128 KiB, find the chunks in the file map, find
 each chunk in the index, read the pack bytes (`pread`), check the BLAKE3 hash
 of each chunk, decompress the chunks that zstd made smaller, and send the
-reply through `/dev/fuse`. A warm read on a writable mount does all of this
-again, because the mount does not keep the kernel page cache between opens.
+reply through `/dev/fuse`. On Linux, a writable mount does not set
+`FOPEN_KEEP_CACHE` when it opens a file, so the kernel drops the cached pages
+of the file at each open. A warm read on such a mount then does all of
+these steps again.
 
 ### 3.3 Writes of new data
 
@@ -251,15 +261,15 @@ process.
 
 | Term | Meaning, for direct access and for SliceFS |
 |---|---|
-| Cold write | New data: a fresh store, a freshly started daemon (SliceFS), the page cache dropped first (Linux). `dd bs=1M conv=fsync` from the data file to a new file. |
+| Cold write | New data: a fresh store, a freshly started daemon (SliceFS), the page cache dropped first (Linux). `dd bs=1M conv=fsync` from the data file to a new file. On Linux, both sides also read the data file from disk in the same timed step, because the drop of the page cache also drops the data file. |
 | Warm write | At once after the cold write, the same content to a new file name, with the same `fsync`. For SliceFS this is duplicate data in the same running daemon. |
 | Overwrite | The same content over the same file, `dd conv=notrunc,fsync`. |
-| Snapshot | SliceFS: `slicefs root commit STORE bench --snapshot` on the mounted store (a commit and a tag). Direct: `cp -R` of the 2 files, then `sync`. |
+| Snapshot | SliceFS: `slicefs root commit STORE bench --snapshot` on the mounted store (a commit and a tag). Direct: a copy of the 2 files, then `sync` (Linux: `cp -R --reflink=never`, a full copy; macOS: `cp -R`). |
 | Cold read | The page cache dropped (Linux: `echo 3 > /proc/sys/vm/drop_caches`), and for SliceFS a freshly started daemon. `dd bs=1M` to `/dev/null`. |
 | Warm read | The same file read again at once. |
 | Small files: copy | `cp -R` of a tree of small files into an empty directory, then `sync`. |
 | Small files: read | `find -type f -print0 \| xargs -0 cat > /dev/null` over the copied tree; cold (as a cold read), then warm (at once again). |
-| Peak RSS | Linux: `VmHWM` of the daemon, reset before each step (`echo 5 > /proc/PID/clear_refs`). macOS: see section 4.2. |
+| Peak RSS | The resident set size: the memory of the daemon in RAM. Linux: `VmHWM` of the daemon, reset before each step (`echo 5 > /proc/PID/clear_refs`). macOS: see section 4.2. |
 | Space | `du -sk` of the direct directory, and of the store directory (with its write log). |
 
 ### 5.2 The two platforms
@@ -279,14 +289,16 @@ process.
   measures the cost of the SliceFS path over the same cached bytes. The
   store and the direct files are on the same APFS volume.
 - **Data sets.** The Linux part makes them, and the macOS part uses the
-  same files, so both platforms use the same bytes. Random data: AES-128-CTR
+  same files. `make-report.py` stops when the SHA-256 values of the two
+  platforms differ. Random data: AES-128-CTR
   of zeros, with a key from the SHA-256 of a fixed seed (it does not
   compress and has no repeats). Text data: a sorted tar of `/usr/lib`,
   `/usr/share` and `/usr/include` of the pinned test image, cut to the file
   size (it compresses). Small files: the first 4,000 names in a sorted list
   of the regular files of `/usr/include` of the image. The count of files
   after the extraction, the size and the SHA-256 of each data set are in the
-  run records (section 5.4).
+  run records (section 5.4). The tree can have fewer files on macOS: APFS
+  does not keep two names that differ only in upper and lower case.
 - **Order.** In each round, the direct step and the SliceFS step of a row
   run one after the other. The order changes in each round (odd rounds:
   direct first; even rounds: SliceFS first). With 4 rounds, each order runs
@@ -306,10 +318,10 @@ process.
 - One client at a time (`dd`, `cp`, `cat` with one request in flight).
   Parallel clients are not measured.
 - The direct client CPU does not include the kernel writeback threads.
-- The direct snapshot is `cp -R` of GNU coreutils (Linux) and of macOS.
-  Both can clone the data blocks on file systems that support it (the copy
-  then takes almost no time). `du` counts the blocks of both files in all
-  cases.
+- The direct snapshot on Linux is a full copy (`cp -R --reflink=never`).
+  On macOS it is `cp -R`. On a file system that can clone files (APFS can),
+  a clone takes almost no time and almost no new space, and `du` still
+  counts the blocks of both files.
 - The SliceFS space after the `fsync` includes the write log. The space
   after the unmount is after the commit, when the write log is empty.
 - Daemon CPU comes from `/proc/PID/stat` (Linux) and `ps -o cputime`

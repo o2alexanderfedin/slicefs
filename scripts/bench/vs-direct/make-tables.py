@@ -47,7 +47,7 @@ FUSE_FLOOR = {
 
 # Steps of the cost breakdown: the fixed map in steps.tsv (next to this file).
 def load_steps(path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "steps.tsv")):
-    strong, weak, names = [], [], {}
+    strong, weak, names, mem, ignore = [], [], {}, [], []
     for line in open(path, encoding="utf-8"):
         if line.startswith("#") or not line.strip():
             continue
@@ -58,11 +58,15 @@ def load_steps(path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "st
             strong.append((step, re.compile(rx)))
         elif kind == "weak":
             weak.append((step, re.compile(rx)))
+        elif kind == "mem":
+            mem.append(re.compile(rx))
+        elif kind == "ignore":
+            ignore.append(re.compile(rx))
     names.setdefault("other", "Other (no step matched)")
-    return strong, weak, names
+    return strong, weak, names, mem, ignore
 
 
-STRONG, WEAKR, STEP_NAMES = load_steps()
+STRONG, WEAKR, STEP_NAMES, MEMR, IGNORER = load_steps()
 # Leaf frames of a thread that waits (macOS `sample` counts waiting threads).
 MAC_WAIT = re.compile(r"^(__psynch_cvwait|__ulock_wait2?|kevent\w*|__select\w*|mach_msg\w*|__workq_kernreturn|"
                       r"__semwait_signal|__recvfrom\w*|__accept\w*|poll|__wait4\w*|__sigsuspend\w*|__open\w*|read|recv\w*)$")
@@ -189,7 +193,25 @@ def summary_table(plats):
                               f"**{rng(pl.ratio(s, op), 2)}**"]
             u = unit(op)
             lines.append(f"| {label} | {sname} ({u}) | " + " | ".join(cells) + " |")
-    # space rows
+    # space rows: right after the fsync (SliceFS with the write log), per copy of unique data
+    for s, sname in SETS:
+        cells = []
+        for p, _ in PLATS:
+            pl = plats.get(p)
+            d, sl = (pl.space_kib(s, "direct", "after_fsync"), pl.space_kib(s, "slicefs", "after_fsync")) if pl else ([], [])
+            r = (med(sl) / med(d)) if d and sl else None
+            cells += [fmt(med(d) / 1024 if d else None), fmt(med(sl) / 1024 if sl else None), f"**{fmt(r, 2)}**"]
+        lines.append(f"| Space on disk, MiB: 2 files, right after the fsync (SliceFS: with the write log) | {sname} | " + " | ".join(cells) + " |")
+    for s, sname in SETS:
+        cells = []
+        for p, _ in PLATS:
+            pl = plats.get(p)
+            sl = pl.space_kib(s, "slicefs", "after_snapshot_unmount") if pl else []
+            lg = [float(x["logical_mib"]) for x in pl.space if x["set"] == s and x["state"] == "after_snapshot_unmount"] if pl else []
+            one = med(lg) / 4 if lg else None
+            r = (med(sl) / 1024 / one) if sl and one else None
+            cells += [fmt(one), fmt(med(sl) / 1024 if sl else None), f"**{fmt(r, 2)}**"]
+        lines.append(f"| Space on disk, MiB: one copy of the data (direct: 1 file; SliceFS: the store after the unmount, which holds 2 files and a snapshot) | {sname} | " + " | ".join(cells) + " |")
     for s, sname in SETS + [("tree", "tree")]:
         cells = []
         for p, _ in PLATS:
@@ -283,19 +305,28 @@ def tree_table(pl, tree_mib):
 # ---- profiles ---------------------------------------------------------------
 
 
-def classify(frames):
-    """frames: leaf first."""
-    weak = None
+def classify2(frames):
+    """frames: leaf first. Returns (step, memory work: True or False)."""
+    weak, mem = None, False
     for f in frames:
+        if any(rx.search(f) for rx in IGNORER):
+            continue
+        if any(rx.search(f) for rx in MEMR):
+            mem = True
+            continue
         for k, rx in STRONG:
             if rx.search(f):
-                return k
+                return k, mem
         if weak is None:
             for k, rx in WEAKR:
                 if rx.search(f):
                     weak = k
                     break
-    return weak or "other"
+    return weak or "other", mem
+
+
+def classify(frames):
+    return classify2(frames)[0]
 
 
 def load_folded(path):
@@ -337,16 +368,26 @@ def parse_sample(text):
     return out
 
 
-def shares(samples, mac=False):
-    c = collections.Counter()
+def busy(frames, mac):
+    if mac and frames and MAC_WAIT.match(frames[0].split()[0] if frames[0] else ""):
+        return False
+    return not (len(frames) == 1 and frames[0].startswith("Thread_"))
+
+
+def shares(samples, mac=False, with_mem=False):
+    c, m = collections.Counter(), collections.Counter()
     for frames, n in samples:
-        if mac and frames and MAC_WAIT.match(frames[0].split()[0] if frames[0] else ""):
+        if not busy(frames, mac):
             continue
-        if any(f.startswith("Thread_") for f in frames) and len(frames) == 1:
-            continue
-        c[classify(frames)] += n
+        k, is_mem = classify2(frames)
+        c[k] += n
+        if is_mem:
+            m[k] += n
     tot = sum(c.values())
-    return {k: c[k] / tot for k in c} if tot else {}, tot
+    sh = {k: c[k] / tot for k in c} if tot else {}
+    if with_mem:
+        return sh, ({k: m[k] / tot for k in m} if tot else {}), tot
+    return sh, tot
 
 
 def load_linux_prof(raw):
@@ -416,12 +457,11 @@ BREAK = [
 def mem_callers(samples, mac, n=4):
     c, tot = collections.Counter(), 0
     for frames, k in samples:
-        if mac and frames and MAC_WAIT.match(frames[0].split()[0] if frames[0] else ""):
-            continue
-        if classify(frames) != "mem":
+        if not busy(frames, mac) or not classify2(frames)[1]:
             continue
         tot += k
-        u = next((f for f in frames if "::" in f and not re.match(r"<?(alloc|core|std)::", f)), "other")
+        u = next((f for f in frames if "::" in f and not re.match(r"<?(alloc|core|std|pools)::", f)
+                  and not any(rx.search(f) for rx in IGNORER) and not any(rx.search(f) for rx in MEMR)), "other")
         u = re.sub(r"::\{closure#\d+\}", "", u)
         c[u[:90]] += k
     if not tot:
@@ -435,34 +475,37 @@ def breakdown(pl, prof_samples, mac, op, s):
     smp = prof_samples.get(key)
     if not pl or not pl.get(s, op, "slicefs") or not smp:
         return None
-    sh, nsamp = shares(smp, mac)
+    sh, msh, nsamp = shares(smp, mac, with_mem=True)
     u = "ms/file" if s == "tree" else "ms/MiB"
     wd, ws = med(pl.wall_per(s, op, "direct")), med(pl.wall_per(s, op, "slicefs"))
     dcpu = med(pl.cpu_per(s, op, "slicefs", "dcpu"))
     ccs, ccd = med(pl.cpu_per(s, op, "slicefs", "ccpu")), med(pl.cpu_per(s, op, "direct", "ccpu"))
     col = "Share of busy daemon samples" if mac else "Share of daemon CPU"
-    lines = [f"| Item | {col} | {u} | Kind |", "|---|---|---|---|"]
-    lines.append(f"| Wall time, direct | - | {fmt(wd, 3)} | measured |")
-    lines.append(f"| Wall time, SliceFS | - | {fmt(ws, 3)} | measured |")
-    lines.append(f"| **Gap to direct (wall)** | - | **{fmt(ws - wd if ws is not None and wd is not None else None, 3)}** | measured |")
-    lines.append(f"| Client CPU, direct (user + kernel) | - | {fmt(ccd, 3)} | measured |")
-    lines.append(f"| Client CPU, SliceFS (user + kernel, with the kernel FUSE part of the client) | - | {fmt(ccs, 3)} | measured |")
+    lines = [f"| Item | {col} | Of which memory work | {u} | Kind |", "|---|---|---|---|---|"]
+    lines.append(f"| Wall time, direct | - | - | {fmt(wd, 3)} | measured |")
+    lines.append(f"| Wall time, SliceFS | - | - | {fmt(ws, 3)} | measured |")
+    lines.append(f"| **Gap to direct (wall)** | - | - | **{fmt(ws - wd if ws is not None and wd is not None else None, 3)}** | measured |")
+    lines.append(f"| Client CPU, direct (user + kernel) | - | - | {fmt(ccd, 3)} | measured |")
+    lines.append(f"| Client CPU, SliceFS (user + kernel, with the kernel FUSE part of the client) | - | - | {fmt(ccs, 3)} | measured |")
     if mac:
-        lines.append(f"| FUSE-T processes CPU (not profiled) | - | {fmt(med(pl.cpu_per(s, op, 'slicefs', 'fcpu')), 3)} | measured |")
-    lines.append(f"| Daemon CPU, all steps | 100% | {fmt(dcpu, 3)} | measured |")
+        lines.append(f"| FUSE-T processes CPU (not profiled) | - | - | {fmt(med(pl.cpu_per(s, op, 'slicefs', 'fcpu')), 3)} | measured |")
+    tm = sum(msh.values())
+    lines.append(f"| Daemon CPU, all steps | 100% | {tm * 100:.1f}% | {fmt(dcpu, 3)} | measured |")
     for k in sorted(sh, key=lambda x: (-sh[x], x)):
+        mm = f"{msh.get(k, 0) * 100:.1f}%"
         if mac:
-            lines.append(f"| - {STEP_NAMES[k]} | {sh[k] * 100:.1f}% | - | sample: on CPU or in a system call |")
+            lines.append(f"| - {STEP_NAMES[k]} | {sh[k] * 100:.1f}% | {mm} | - | sample: on CPU or in a system call |")
             continue
         v = sh[k] * dcpu if dcpu is not None else None
-        lines.append(f"| - {STEP_NAMES[k]} | {sh[k] * 100:.1f}% | {fmt(v, 3)} | derived: share x daemon CPU |")
+        lines.append(f"| - {STEP_NAMES[k]} | {sh[k] * 100:.1f}% | {mm} | {fmt(v, 3)} | derived: share x daemon CPU |")
     if not mac and s != "tree":
         fl = FUSE_FLOOR["read" if "read" in op else "write"]
-        lines.append(f"| FUSE floor, wall (a reply with no work; reused, not rerun) | - | {fmt(fl['wall_ms_mib'], 3)} | reused |")
-        lines.append(f"| FUSE floor, daemon CPU (reused, not rerun) | - | {fmt(fl['cpu_ms_mib'], 3)} | reused |")
+        lines.append(f"| FUSE floor, wall (a reply with no work; reused, not rerun) | - | - | {fmt(fl['wall_ms_mib'], 3)} | reused |")
+        lines.append(f"| FUSE floor, daemon CPU (reused, not rerun) | - | - | {fmt(fl['cpu_ms_mib'], 3)} | reused |")
     callers = mem_callers(smp, mac)
     if callers:
-        lines.append(f"\nThe memory step happens under these functions (share of the memory step): {callers}.")
+        lines.append(f"\nMemory work (allocation, free, page faults, buffer pools) happens under these functions "
+                     f"(share of all memory work): {callers}.")
     lines.append(f"\nProfile samples: {nsamp} ({'macOS sample: every thread every 1 ms; idle waits dropped by the leaf frame; a thread blocked in a system call such as fsync counts as busy' if mac else 'Linux perf, on CPU only'}).")
     return "\n".join(lines)
 

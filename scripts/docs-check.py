@@ -57,12 +57,6 @@ FLAGS_OTHER = {
     "--security-opt": "docker run",
     "--ignore-missing": "sha256sum and shasum",
     "--failed": "gh run rerun",
-    "--quick": "scripts/bench/vs-direct (run-all.sh, run-linux.sh, run-macos.sh)",
-    "--rounds": "scripts/bench/vs-direct (run-all.sh, run-linux.sh, run-macos.sh)",
-    "--data": "scripts/bench/vs-direct/run-macos.sh",
-    "--raw": "scripts/bench/vs-direct (run-linux.sh, run-macos.sh)",
-    "--work": "scripts/bench/vs-direct (run-linux.sh, run-macos.sh)",
-    "--check": "scripts/bench/vs-direct/make-report.py",
 }
 # Flags of other programs that are also plausible wrong slicefs flags (for
 # example `slicefs root list --format json`). Each is accepted only when its
@@ -74,10 +68,18 @@ FLAGS_PROGRAM = {
     "--strip-components": "tar",
     "--hostname": "docker",  # docker run
     "--propagation": "unshare",
+    # The scripts of scripts/bench/vs-direct (the report slicefs-vs-direct-disk.md).
+    "--quick": ("run-all.sh", "run-linux.sh", "run-macos.sh"),
+    "--rounds": ("run-all.sh", "run-linux.sh", "run-macos.sh"),
+    "--data": ("run-macos.sh",),
+    "--raw": ("run-linux.sh", "run-macos.sh"),
+    "--work": ("run-linux.sh", "run-macos.sh"),
+    "--check": ("make-report.py",),
 }
 # A command word: a program name at the start or after a space or a shell
 # operator; `o2alexanderfedin/slicefs` and `slicefs-fusetest` are not one.
-COMMAND = re.compile(r"(?:^|(?<=[\s;|&(]))(slicefs|gh|tar|docker|unshare)(?=\s|$)")
+COMMAND = re.compile(r"(?:^|(?<=[\s;|&(]))(?:scripts/bench/vs-direct/)?"
+                     r"(slicefs|gh|tar|docker|unshare|run-all\.sh|run-linux\.sh|run-macos\.sh|make-report\.py)(?=\s|$)")
 
 FENCE = re.compile(r"^\s*(```|~~~)")
 SPAN = re.compile(r"`([^`\n]+)`")
@@ -202,7 +204,8 @@ def check_flags(page, n, scan, known):
         if flag in known or flag in FLAGS_OTHER:
             continue
         commands = COMMAND.findall(scan[:m.start()])
-        if flag in FLAGS_PROGRAM and commands and commands[-1] == FLAGS_PROGRAM[flag]:
+        want = FLAGS_PROGRAM.get(flag)
+        if want and commands and commands[-1] in (want if isinstance(want, tuple) else (want,)):
             continue
         errs.append("%s:%d: %s is no option of slicefs" % (page, n, flag))
     return errs

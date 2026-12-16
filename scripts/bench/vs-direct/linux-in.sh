@@ -24,6 +24,7 @@
 #   cold read   = page cache dropped; for SliceFS also a freshly started daemon
 #   warm read   = the same file read again at once
 #   tree copy   = cp -R of a tree of small files, then sync (global)
+#   snapshot    = SliceFS: root commit --snapshot; direct: cp -R --reflink=never, then sync
 #   tree read   = find | xargs cat of the copied tree, cold then warm
 # The two sides of each row run one after the other; the order alternates in
 # each round (odd: direct first, even: SliceFS first).
@@ -152,7 +153,8 @@ direct_file() { # $1 set
   timed ddw "$src" $R/d/f2 || return 1; row "$s" warm_write direct $MIB
   timed ddo "$src" $R/d/f || return 1; row "$s" overwrite direct $MIB
   echo "SPACE plat=linux r=$RND set=$s side=direct state=after_fsync kib=$(kib $R/d) apparent_kib=$(du -sk --apparent-size $R/d | cut -f1) logical_mib=$((2 * MIB))"
-  timed bash -c "cp -R $R/d $R/d.snap && sync" || return 1; row "$s" snapshot direct $((2 * MIB))
+  # --reflink=never: a real copy; the file system of the container can clone blocks.
+  timed bash -c "cp -R --reflink=never $R/d $R/d.snap && sync" || return 1; row "$s" snapshot direct $((2 * MIB))
   echo "SPACE plat=linux r=$RND set=$s side=direct state=after_snapshot kib=$(( $(kib $R/d) + $(kib $R/d.snap) )) logical_mib=$((4 * MIB))"
   rm -rf $R/d.snap
   drop; timed ddr $R/d/f || return 1; row "$s" cold_read direct $MIB

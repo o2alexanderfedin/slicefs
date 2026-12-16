@@ -165,6 +165,12 @@ def main(argv):
         out = argv[argv.index("--out") + 1]
     check = "--check" in argv
     blocks, plats, infos, host, lprof, mprof = mt.build(raw)
+    # Both platforms must use the same data sets (the DATA sha256 lines).
+    sha = {p: sorted(l.split()[1] + " " + l.split()[2] for l in infos.get(p, []) if re.match(r"DATA [0-9a-f]{64} ", l))
+           for p, _ in mt.PLATS}
+    if sha.get("linux") and sha.get("macos") and sha["linux"] != sha["macos"]:
+        print("the data sets of the two platforms differ (DATA sha256 lines)")
+        return 1
     ls = lists(plats, lprof, mprof)
     blocks["header"] = header(infos, host)
     blocks["worse"], blocks["better"], blocks["equal"] = ls["worse"], ls["better"], ls["equal"]
