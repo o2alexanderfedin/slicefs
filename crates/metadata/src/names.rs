@@ -1126,6 +1126,12 @@ impl RefMap {
         Ok(None)
     }
 
+    /// What holds the tag name `engine_name` now (#623).
+    pub fn look_tag(&self, engine_name: &str) -> Result<TagLook, RefError> {
+        let _ = engine_name;
+        todo!()
+    }
+
     /// What the live tag `engine_name` is to a new tag of the tree `tree`.
     fn taken_tag(&self, engine_name: &str, tree: &ObjectKey) -> Result<Taken, RefError> {
         let Some(info) = self.info(false, engine_name)? else {
@@ -1442,6 +1448,18 @@ impl RefCopy<'_> {
 /// The engine name of a new branch or tag: its name, else the text of its ID.
 fn engine_name_of(props: &Props) -> String {
     props.name.clone().unwrap_or_else(|| props.id.to_string())
+}
+
+/// What holds a tag name ([`RefMap::look_tag`]).
+#[derive(Debug)]
+pub enum TagLook {
+    /// No record of the tag space has the name.
+    Free,
+    /// A live tag, with its decoded commit object (tree and view).
+    Tag(Box<RefInfo>, Box<crate::commit::Commit>),
+    /// Any other holder: a damaged tag, a tag whose commit object does not
+    /// read, a `pin/` name, or a tag deleted during the look.
+    Taken,
 }
 
 /// What the live tag of a name is to a new tag of a tree (D-6).

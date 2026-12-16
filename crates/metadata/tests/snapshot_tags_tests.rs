@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use chunk_store::ChunkStore;
 use metadata::commit::read_head;
-use metadata::names::{Fresh, LogItem, Props, RefError, RefId, RefInfo, RefKind, RefMap};
+use metadata::names::{Fresh, LogItem, Props, RefError, RefId, RefInfo, RefKind, RefMap, TagLook};
 use metadata::refs::SliceRefs;
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::StoreIo;
@@ -368,4 +368,97 @@ fn a_deleted_name_stays_taken_in_its_grace_time() {
     // The rounds took the older commit (a parent is a weak link): tag the head.
     let again = refs.tag(Some("n"), src.commit_key(), &src, fresh(4)).unwrap();
     assert_eq!(again.id, fresh(4).id(), "a new tag of the free name");
+}
+
+/// The tree of the head of the branch `name`.
+fn head_tree(refs: &RefMap, name: &str) -> ObjectKey {
+    let src = refs.resolve(name, |_| true).unwrap();
+    tree_of(refs, &src, src.commit_key())
+}
+
+/// #623: a name with no record in the tag space is free, and `taken_tag`
+/// (through `same_tree_tag` and `tag`) agrees: a new tag of the name is made.
+#[test]
+fn look_tag_of_a_name_with_no_record_is_free() {
+    let _dog = watchdog("look_tag_of_a_name_with_no_record_is_free", LIMIT);
+    let dir = TempDir::new().unwrap();
+    source(dir.path(), "src", &["a"]);
+    let refs = map(dir.path());
+    let tree = head_tree(&refs, "src");
+    assert!(matches!(refs.look_tag("n").unwrap(), TagLook::Free));
+    assert!(refs.same_tree_tag("n", &tree).unwrap().is_none());
+    let src = refs.resolve("src", |_| true).unwrap();
+    let made = refs.tag(Some("n"), src.commit_key(), &src, fresh(1)).unwrap();
+    assert_eq!(made.id, fresh(1).id(), "a free name gives a new tag");
+}
+
+/// #623: a live tag gives its ref and its decoded commit object: the tree it
+/// was made from, and no view. `taken_tag` agrees: the same tree gives the
+/// tag, another tree is `NameTaken`.
+#[test]
+fn look_tag_of_a_live_tag_gives_its_commit() {
+    let _dog = watchdog("look_tag_of_a_live_tag_gives_its_commit", LIMIT);
+    let dir = TempDir::new().unwrap();
+    source(dir.path(), "src", &["a", "b"]);
+    let refs = map(dir.path());
+    let src = refs.resolve("src", |_| true).unwrap();
+    let tree = head_tree(&refs, "src");
+    let made = refs.tag(Some("n"), src.commit_key(), &src, fresh(1)).unwrap();
+
+    let TagLook::Tag(info, commit) = refs.look_tag("n").unwrap() else {
+        panic!("a live tag");
+    };
+    assert_eq!(info.props.name.as_deref(), Some("n"));
+    assert_eq!(info.id, made.id);
+    assert_eq!(info.commit_key(), src.commit_key());
+    assert_eq!(commit.tree, tree, "the tree the tag was made from");
+    assert!(commit.view.is_none());
+
+    assert_eq!(refs.same_tree_tag("n", &tree).unwrap().map(|i| i.id), Some(made.id));
+    let old = commits(&refs, &src)[1];
+    let e = refs.tag(Some("n"), old, &src, fresh(2)).unwrap_err();
+    assert!(matches!(&e, RefError::NameTaken(n) if n == "n"), "{e}");
+}
+
+/// #623: a `pin/` name is taken, and `taken_tag` agrees.
+#[test]
+fn look_tag_of_a_pin_is_taken() {
+    let _dog = watchdog("look_tag_of_a_pin_is_taken", LIMIT);
+    let dir = TempDir::new().unwrap();
+    source(dir.path(), "src", &["a"]);
+    let refs = map(dir.path());
+    let src = refs.resolve("src", |_| true).unwrap();
+    let tree = head_tree(&refs, "src");
+    let pin = refs.pin(src.commit_key(), &src, None, None, fresh(1)).unwrap();
+    assert!(pin.engine_name.starts_with("pin/"), "{}", pin.engine_name);
+    assert!(matches!(refs.look_tag(&pin.engine_name).unwrap(), TagLook::Taken));
+    assert!(refs.same_tree_tag(&pin.engine_name, &tree).unwrap().is_none());
+}
+
+/// #623: a tag whose note does not read, and a tag whose commit object is no
+/// commit, are taken; `taken_tag` agrees (`NameTaken`, nothing is made).
+#[test]
+fn look_tag_of_a_damaged_tag_is_taken() {
+    let _dog = watchdog("look_tag_of_a_damaged_tag_is_taken", LIMIT);
+    let dir = TempDir::new().unwrap();
+    source(dir.path(), "src", &["a"]);
+    let refs = map(dir.path());
+    let src = refs.resolve("src", |_| true).unwrap();
+    let tree = head_tree(&refs, "src");
+    let w = storage_engine::Writer::open(refs.store()).unwrap();
+    // A good root with a note that does not read.
+    w.publish("bad-note", chunk_store::ObjectId(src.commit_key().0), metadata::kinds::K_COMMIT, b"").unwrap();
+    // A good note with a root that is no commit object.
+    let mut props = Props::new(RefId::new_v7(1_700_000_000_000, [5; 10]), RefKind::Tag, 1_700_000_000);
+    props.name = Some("bad-root".into());
+    let junk = w.put(b"no commit object").unwrap();
+    w.publish("bad-root", junk, 0, &props.encode().unwrap()).unwrap();
+    w.close().unwrap();
+
+    for name in ["bad-note", "bad-root"] {
+        assert!(matches!(refs.look_tag(name).unwrap(), TagLook::Taken), "{name}");
+        assert!(refs.same_tree_tag(name, &tree).unwrap().is_none(), "{name}");
+        let e = refs.tag(Some(name), src.commit_key(), &src, fresh(2)).unwrap_err();
+        assert!(matches!(&e, RefError::NameTaken(n) if n == name), "{name}: {e}");
+    }
 }
