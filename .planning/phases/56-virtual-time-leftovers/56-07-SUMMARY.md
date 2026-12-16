@@ -45,9 +45,9 @@ estimate:
 actuals:
   tokens: 4200
   tasks: 3
-  commits: 3
+  commits: 5   # measured from the ledger at 7d4bf660; includes the SUMMARY commit 8cac5360
 plan_head_before: 1cdc741248abd86a391d3656f9d1ef054641a78d
-plan_head_after: 2c9d47e9d77a1703a1dd8134443cc29d6b6a4cb8
+plan_head_after: 7d4bf660fd5d1a8e92c41da03cb6b4896e194a54
 ---
 
 # Phase 56 Plan 07: the gate fails on every fixed wait Summary
@@ -60,7 +60,8 @@ plan_head_after: 2c9d47e9d77a1703a1dd8134443cc29d6b6a4cb8
 |------|------|--------|-------|
 | 1 (tracer) | The gate fails on every fixed wait | e05bade9 | scripts/time-inventory.sh |
 | 2 | The slicefs watchdogs use the watchdog comment form | 2458a6f9 | crates/slicefs/src/fuset_watch.rs, mount.rs, stop.rs |
-| 3 | The design docs state the rule of real waits in tests | 2c9d47e9 | docs/design/clocks.md, docs/design/adr/0002-composition-root.md |
+| 3 | The design docs state the rule of real waits in tests | 2c9d47e9, 7d4bf660 | docs/design/clocks.md, docs/design/adr/0002-composition-root.md |
+| - | SUMMARY, disposition table, deferred-items.md | 8cac5360 | .planning/phases/56-virtual-time-leftovers/56-07-SUMMARY.md, deferred-items.md |
 
 Tracer feedback gate: the Task 1 verify (`--self-test`, `--gate`, 0 `fixed` records) ran again before Task 2 and passed.
 
@@ -70,7 +71,7 @@ Tracer feedback gate: the Task 1 verify (`--self-test`, `--gate`, 0 `fixed` reco
 - **Self-test.** "F2: a fixed wait with an issue number fails the gate" (0, 1, `test-fixed-wait`), plus a check that the gate stderr names `crates/slicefs/tests/drain.rs:4`. "F3: a fixed wait with a former exception tag fails the gate" (0, 1). "F4: a fixed wait with any other tag fails the gate" (0, 1, `test-fixed-wait`; before it was `test-unmarked`). The old-form F4 case stays.
 - **Header.** Phase 56 is named beside Phase 45. The VT-03 line, the `--gate` usage line, the `test-fixed-wait` class (any tag fails), the `test-unmarked` class ("an unknown tag" removed), the output records and the exit codes state the final rule. The `TEST_EXCEPTIONS` text is removed.
 - **Comments.** `fuset_watch.rs:144`, `mount.rs:2306`, `mount.rs:2339`, `stop.rs:301`: `// real time: fixed wait (watchdog): ` became `// real time: watchdog: `. The reason text is the same. Only comment lines changed.
-- **Docs.** `clocks.md`: a new paragraph after the CI sentence (event poll, the loop exits, fixed waits fail CI, by-hand spikes need a `SPIKES` row, the watchdog form). ADR 0002: the sentence about a test sleep with no `// real time:` reason is replaced by the rule in four short sentences. `ctl_state` was not added to "The API for tests", because that list names clock APIs only.
+- **Docs.** `clocks.md`: a new paragraph after the CI sentence (event poll, the loop exits, fixed waits fail CI, by-hand spikes need a `SPIKES` row, the watchdog form). ADR 0002: the sentence about a test sleep with no `// real time:` reason is replaced by the rule (event poll, `SPIKES` row, a fixed wait fails CI) and the watchdog sentence of clocks.md (7d4bf660). `ctl_state` was not added to "The API for tests", because that list names clock APIs only.
 
 ## Verification
 
@@ -181,6 +182,8 @@ The deferred crates of CONTEXT [Deferred Ideas] (`chunk-store`, `metadata`, `sto
 
 **3. Deferred item from 56-05 recorded.** The clippy error of the default (newer) toolchain at `crates/slicefs-cli/tests/multi_handle_posix.rs:58` was there before this phase and is not changed. The pinned toolchain 1.100.0 of the clippy gate is clean. It is item 1 of `deferred-items.md`.
 
+**5. The ADR watchdog sentence came in a second commit.** The first docs commit (2c9d47e9) had no watchdog sentence in ADR 0002. 7d4bf660 adds the sentence of clocks.md; same-facts, pages and inbound are ok again.
+
 **4. Not changed: the comment of the CI step.** `.github/workflows/ci.yml` (step "Time inventory (VT-01, VT-03)") says that every real sleep in a test must have a `// real time:` reason. This is still true but not complete (a fixed-wait reason now fails). The plan does not list `ci.yml`, so the comment was not changed.
 
 The ROADMAP, STATE and REQUIREMENTS updates were not run, as the orchestrator asked. The branch is `chore/56-virtual-time` (orchestrator-assigned, not an `agent-*` branch).
@@ -196,5 +199,5 @@ None. T-56-16: self-tests F2, F3, F4 prove that every fixed wait fails, and CI r
 ## Self-Check: PASSED
 
 - FOUND: scripts/time-inventory.sh, crates/slicefs/src/{fuset_watch,mount,stop}.rs, docs/design/clocks.md, docs/design/adr/0002-composition-root.md, deferred-items.md
-- FOUND: e05bade9, 2458a6f9, 2c9d47e9 (ancestors of HEAD)
+- FOUND: e05bade9, 2458a6f9, 2c9d47e9, 8cac5360, 7d4bf660 (ancestors of HEAD)
 - `docs-check.py summary ... develop`: `summary: ok`
