@@ -325,3 +325,146 @@ fn a_tag_whose_note_does_not_read_is_an_error() {
     assert!(err.starts_with("slicefs seed error: ") && err.contains("the tag bad: its note does not read"), "{err}");
     assert!(!err.contains("is taken") && !err.contains("same tree"), "{err}");
 }
+
+/// The kind and the name of each ref of `store` (`root list --json`).
+fn refs(store: &Path) -> Vec<(String, String)> {
+    let out = slicefs(&["--json", "root", "list", s(store)]);
+    assert_eq!(out.status.code(), Some(0), "root list: {}", text(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mut rows: Vec<(String, String)> = v["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["kind"].as_str().unwrap().to_owned(), r["engine_name"].as_str().unwrap().to_owned()))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// The names of the entries of `dir` (empty for a missing path).
+fn entries(dir: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<String> = rd.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    out.sort();
+    out
+}
+
+/// The text of a refused seed or import at a path with no store (CLI-03).
+fn no_store_text(cmd: &str, store: &Path) -> String {
+    format!("slicefs {cmd} error: no store at {0}; run slicefs store create {0}\n", store.display())
+}
+
+/// CLI-03: a seed into a path that does not exist is refused with the
+/// `store create` advice, and nothing is made at the path.
+#[test]
+fn seed_at_a_missing_path_is_refused_and_makes_nothing() {
+    let _dog = common::watchdog("seed_at_a_missing_path_is_refused_and_makes_nothing", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let src = small_source(dir.path(), "src", 1);
+    let out = seed(&store, &src, "N", &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stderr), no_store_text("seed", &store));
+    assert!(out.stdout.is_empty());
+    assert!(!store.exists(), "nothing is made at the store path");
+}
+
+/// CLI-03: a seed into an empty directory is refused the same way, and the
+/// directory stays empty.
+#[test]
+fn seed_into_an_empty_directory_is_refused_and_makes_nothing() {
+    let _dog = common::watchdog("seed_into_an_empty_directory_is_refused_and_makes_nothing", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    let src = small_source(dir.path(), "src", 1);
+    let out = seed(&store, &src, "N", &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stderr), no_store_text("seed", &store));
+    assert!(entries(&store).is_empty(), "the directory stays empty: {:?}", entries(&store));
+}
+
+/// A seed into a directory of other files is refused with the text of
+/// `store create`, and the directory does not change.
+#[test]
+fn seed_into_a_directory_of_other_files_is_refused() {
+    let _dog = common::watchdog("seed_into_a_directory_of_other_files_is_refused", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::write(store.join("notes.txt"), b"not a store").unwrap();
+    let src = small_source(dir.path(), "src", 1);
+    let out = seed(&store, &src, "N", &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("is not a store: the directory holds other files"), "{}", text(&out.stderr));
+    assert_eq!(entries(&store), ["notes.txt"]);
+}
+
+/// CLI-03 for `import`: a missing path, an empty directory and a directory
+/// of other files are refused, and nothing is made or changed.
+#[test]
+fn import_with_no_store_is_refused_and_makes_nothing() {
+    let _dog = common::watchdog("import_with_no_store_is_refused_and_makes_nothing", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let tar = dir.path().join("in.tar");
+    let out = Command::new("tar").arg("-cf").arg(&tar).arg("-C").arg(small_source(dir.path(), "src", 1)).arg(".").output().unwrap();
+    assert!(out.status.success(), "tar: {}", text(&out.stderr));
+    let import = |store: &Path| slicefs(&["import", s(store), s(&tar), "--name", "N"]);
+
+    let missing = dir.path().join("missing");
+    let out = import(&missing);
+    assert_eq!((out.status.code(), text(&out.stderr)), (Some(1), no_store_text("import", &missing)));
+    assert!(!missing.exists(), "nothing is made at the store path");
+
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let out = import(&empty);
+    assert_eq!((out.status.code(), text(&out.stderr)), (Some(1), no_store_text("import", &empty)));
+    assert!(entries(&empty).is_empty(), "the directory stays empty: {:?}", entries(&empty));
+
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("notes.txt"), b"not a store").unwrap();
+    let out = import(&other);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).starts_with("slicefs import error: "), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("is not a store: the directory holds other files"), "{}", text(&out.stderr));
+    assert_eq!(entries(&other), ["notes.txt"]);
+}
+
+/// CLI-01: a store that `store create` made (a header, no ref) takes a
+/// seed, which makes the tag of `--name` and no branch.
+#[test]
+fn a_seed_into_a_new_store_makes_a_tag_and_no_branch() {
+    let _dog = common::watchdog("a_seed_into_a_new_store_makes_a_tag_and_no_branch", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    create(&store, &[]);
+    seed_ok(&store, &small_source(dir.path(), "src", 1), "N", &[]);
+    assert_eq!(refs(&store), [("tag".to_owned(), "N".to_owned())]);
+}
+
+/// CLI-01: the global `--branch` has no effect on `seed`: no branch is made.
+#[test]
+fn the_global_branch_option_makes_no_branch_on_seed() {
+    let _dog = common::watchdog("the_global_branch_option_makes_no_branch_on_seed", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    create(&store, &[]);
+    let src = small_source(dir.path(), "src", 1);
+    let out = slicefs(&["--branch", "b1", "seed", s(&store), s(&src), "--name", "N"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(refs(&store), [("tag".to_owned(), "N".to_owned())]);
+}
+
+/// CLI-03: with `--dedup-from` and no store, the no-store text comes first.
+#[test]
+fn dedup_from_with_no_store_gets_the_no_store_text() {
+    let _dog = common::watchdog("dedup_from_with_no_store_gets_the_no_store_text", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let src = small_source(dir.path(), "src", 1);
+    let out = seed(&store, &src, "N", &["--dedup-from", "X"]);
+    assert_eq!((out.status.code(), text(&out.stderr)), (Some(1), no_store_text("seed", &store)));
+    assert!(!store.exists(), "nothing is made at the store path");
+}
