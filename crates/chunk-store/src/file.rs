@@ -402,7 +402,7 @@ impl FileWriter {
 /// reader share this slot. The bytes of all slots stay under the one cap of
 /// the store buffers, so the memory of a reader is bounded and does not grow
 /// with the file size. `Buffers::none()` (the key `pools = false`) keeps
-/// nothing in a slot.
+/// the slot too; only buffers with a slot cap of 0 keep nothing in a slot.
 pub struct FileReader {
     root: Arc<Node>,
     key: ObjectId,

@@ -12,8 +12,9 @@
 //! owners. An owner finds only its own chunk: there is no lookup by chunk id
 //! across owners.
 //!
-//! The service is an entry of [`crate::Buffers`]: `Buffers::none()` (the key
-//! `pools = false`) gives [`Slots::none`], which keeps nothing.
+//! The service is an entry of [`crate::Buffers`]. The key `pools = false`
+//! (`Buffers::none()`) keeps it too, with [`DEFAULT_SLOT_BYTES`]: its chunks
+//! are then plain allocations. [`Slots::none`] (a cap of 0) keeps nothing.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -39,7 +40,9 @@ use pools::PooledBuf;
 /// READ, so with the default 4/8/32 KiB profile and 128 KiB READs the slots
 /// hold nothing. It is a part of the pools budget, next to
 /// [`crate::DEFAULT_BUFFER_BYTES`] of the idle read buffers. It is a constant,
-/// not a config key: the key `pools` turns the slots off as a whole.
+/// not a config key, and the key `pools = false` keeps it too: before the
+/// slots, each reader kept its last chunk in every config, so no config may
+/// fetch a big chunk again for each READ.
 pub const DEFAULT_SLOT_BYTES: usize = 64 << 20;
 
 /// Locks `m`; a panic of another holder does not make the lock unusable (the

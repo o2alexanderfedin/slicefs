@@ -180,12 +180,17 @@ fn entries(s: &ChunkStore, key: ObjectId) -> Vec<(ObjectId, u64)> {
     v
 }
 
-/// CONTEXT [Switch]: with `Buffers::none()` (the key `pools = false`) each
-/// READ inside a big chunk fetches and checks it again.
-#[test]
-fn pools_off_decodes_each_read() {
+/// Buffers with no slot (a slot cap of 0): each READ inside a big chunk
+/// fetches and checks it again. The reference of the slot tests.
+fn no_slot() -> Buffers {
+    Buffers::with_slot_bytes(Arc::new(storage_engine::NoBuffers::new()), 0)
+}
+
+/// The 128 READs of 128 KiB of one 16 MiB chunk with `buffers`: the read
+/// counters and the slot counters.
+fn reads_of_one_big_chunk(buffers: Buffers) -> (ReadCounts, SlotStats) {
     let mem = Arc::new(MemShared::new());
-    let s = front_with(&mem, big_opts(), Buffers::none());
+    let s = front_with(&mem, big_opts(), buffers);
     let data = noise(CHUNK, 3);
     let (key, _) = file_of_chunks(&s, &[&data]);
     let mut reader = FileReader::open(&s, key).unwrap();
@@ -194,11 +199,25 @@ fn pools_off_decodes_each_read() {
         let offset = (k * READ) as u64;
         assert!(reader.read_into(&s, offset, READ).unwrap().to_vec() == want(&data, offset, READ), "at {offset}");
     }
-    let d = delta(before, s.read_counters());
-    let st = s.buffers().slots().stats();
-    println!("SLOT pools off noise: reads={} decodes={} hits={} misses={} kept={} held_bytes={}", d.reads, d.decodes, st.hits, st.misses, st.kept, st.held_bytes);
+    (delta(before, s.read_counters()), s.buffers().slots().stats())
+}
+
+/// With no slot, each READ inside a big chunk fetches and checks it again.
+#[test]
+fn no_slot_decodes_each_read() {
+    let (d, st) = reads_of_one_big_chunk(no_slot());
     assert_eq!((d.reads, d.decodes), (128, 128), "{d:?}");
     assert_eq!((st.hits, st.kept, st.held, st.held_bytes), (0, 0, 0, 0), "{st}");
+}
+
+/// CONTEXT [Switch]: `Buffers::none()` (the key `pools = false`) keeps the
+/// slot, so the chunk is fetched and checked once, in a plain allocation.
+#[test]
+fn pools_off_decodes_a_big_chunk_once() {
+    let (d, st) = reads_of_one_big_chunk(Buffers::none());
+    println!("SLOT pools off noise: reads={} decodes={} hits={} misses={} kept={} held_bytes={}", d.reads, d.decodes, st.hits, st.misses, st.kept, st.held_bytes);
+    assert_eq!((d.reads, d.decodes), (128, 1), "{d:?}");
+    assert_eq!((st.hits, st.misses, st.kept, st.held, st.held_bytes), (127, 1, 1, 1, CHUNK as u64), "{st}");
 }
 
 /// Sequential READs of a whole file of big FastCDC chunks fetch each chunk
@@ -509,7 +528,8 @@ fn poison_shows_no_stale_bytes_through_the_slot() {
 }
 
 /// The slot changes no byte of a reply: random READs give the same bytes
-/// with pools on and with pools off.
+/// with pools on, with pools off (a slot of plain allocations) and with no
+/// slot (the reference).
 #[test]
 fn pools_off_and_pools_on_give_the_same_bytes() {
     let mem = Arc::new(MemShared::new());
@@ -518,8 +538,10 @@ fn pools_off_and_pools_on_give_the_same_bytes() {
     let key = write(&w, &data);
     let on = read_only_with(&mem, &w, Buffers::pooled());
     let off = read_only_with(&mem, &w, Buffers::none());
+    let none = read_only_with(&mem, &w, no_slot());
     let mut r_on = FileReader::open(&on, key).unwrap();
     let mut r_off = FileReader::open(&off, key).unwrap();
+    let mut r_none = FileReader::open(&none, key).unwrap();
     let len = data.len() as u64;
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for i in 0..1000 {
@@ -527,10 +549,12 @@ fn pools_off_and_pools_on_give_the_same_bytes() {
         let size = 1 + rng.below(READ as u64) as usize;
         let a = r_on.read_into(&on, offset, size).unwrap().to_vec();
         let b = r_off.read_into(&off, offset, size).unwrap().to_vec();
-        assert!(a == b, "READ {i}: {size} bytes at {offset}");
-        assert!(a == want(&data, offset, size), "READ {i}: {size} bytes at {offset}");
+        let c = r_none.read_into(&none, offset, size).unwrap().to_vec();
+        assert!(a == c && b == c, "READ {i}: {size} bytes at {offset}");
+        assert!(c == want(&data, offset, size), "READ {i}: {size} bytes at {offset}");
     }
-    let (on, off) = (on.buffers().slots().stats(), off.buffers().slots().stats());
+    let (on, off, none) = (on.buffers().slots().stats(), off.buffers().slots().stats(), none.buffers().slots().stats());
     assert!(on.kept > 0 && on.hits > 0, "{on}");
-    assert_eq!((off.hits, off.kept, off.held_bytes), (0, 0, 0), "{off}");
+    assert!(off.kept > 0 && off.hits > 0, "{off}");
+    assert_eq!((none.hits, none.kept, none.held_bytes), (0, 0, 0), "{none}");
 }

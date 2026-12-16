@@ -135,7 +135,8 @@ impl App {
 
     /// The read buffers of every store that this `App` opens: those of
     /// [`AppBuilder::buffers`], else `Buffers::pooled()`, or
-    /// `Buffers::none()` with the key `pools = off`.
+    /// `Buffers::none()` with the key `pools = off` (no idle buffer, but the
+    /// decoded-chunk slots stay).
     pub fn buffers(&self) -> Arc<Buffers> {
         Arc::clone(&self.inner.buffers)
     }
