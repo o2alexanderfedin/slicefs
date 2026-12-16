@@ -613,7 +613,8 @@ fn slicefs(args: &[&std::ffi::OsStr]) -> (bool, String) {
 
 /// A store that the binary makes with the hidden option of `store create`,
 /// for the tests of unknown flags. The seed of the binary into it is refused
-/// by the flag (a seed writes), and the store keeps only its header.
+/// by the flag (a seed writes) and changes nothing; then a release that knows
+/// the flag seeds it, so the commands of a test run on a store with data.
 fn cli_created(line: &str) -> (TempDir, std::path::PathBuf) {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
@@ -627,6 +628,8 @@ fn cli_created(line: &str) -> (TempDir, std::path::PathBuf) {
     let flag = line.split(' ').nth(1).unwrap();
     assert!(!ok && text.contains(flag), "seed into a store with {line:?}: {text}");
     assert_eq!(tree(&store), before, "a refused seed changes nothing");
+    let knows = common::builder(slicefs::Config::default()).known_flag(flag).build().unwrap();
+    create_seed_clone(&knows, &store, &src, "base", None).unwrap();
     (dir, store)
 }
 

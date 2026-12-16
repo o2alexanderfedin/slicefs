@@ -663,4 +663,9 @@ fn seed_and_import_refuse_an_s3_prefix_with_no_store() {
         assert!(out.stdout.is_empty(), "{cmd}: {}", String::from_utf8_lossy(&out.stdout));
         assert_eq!(lane.objects(&store), Vec::<String>::new(), "{cmd}: the prefix has no object after the refusal");
     }
+    // The positive control of the list: after `store create`, the header is
+    // an object of the space of the names.
+    works(&lane, &local, &["store", "create", s3], Some("created  store"));
+    let made = lane.objects(&store);
+    assert!(made.iter().any(|o| o.starts_with("name/")), "store create writes the header under name/: {made:?}");
 }
