@@ -603,3 +603,57 @@ fn reads_out_of_order_fetch_each_chunk_once() {
     assert_eq!(decodes as usize, chunks, "out of order: one decode for each chunk: {st}");
     assert!(st.held_bytes <= st.cap_bytes, "{st}");
 }
+
+/// Waits for `done`, at most 5 s.
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !done() {
+        assert!(std::time::Instant::now() < end, "no {what} in 5 s");
+        // real time: event poll: a parked pack read or a waiting READ of the test
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Item 3 of plan 55-07: two READs in flight that miss one big chunk (a
+/// reader and its fork, on two threads, as two FUSE workers) fetch it once.
+/// A's pack read is parked; B needs the same chunk while A fetches it, so B
+/// waits for that fetch and reads the chunk from the slot. Before, B read
+/// and checked the chunk again (two parked pack reads, two decodes).
+#[test]
+fn two_reads_that_miss_one_chunk_fetch_it_once() {
+    let mem = Arc::new(MemShared::new());
+    let w = ChunkStore::on_mem(mem.clone(), big_opts()).unwrap();
+    let data = noise(CHUNK, 21);
+    let (key, _) = file_of_chunks(&w, &[&data]);
+    let r = read_only_with(&mem, &w, Buffers::pooled());
+    let mut a = FileReader::open(&r, key).unwrap();
+    let mut b = a.fork();
+    let before = r.read_counters();
+    let slots = Arc::clone(r.buffers().slots());
+    let (r, mem2) = (&r, &mem);
+    let watchdog = std::sync::mpsc::channel::<()>();
+    let (tx, rx) = watchdog;
+    std::thread::spawn(move || {
+        // real time: fixed wait (watchdog): a hang guard, not a check of how long a call takes
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            eprintln!("watchdog: two_reads_that_miss_one_chunk_fetch_it_once did not finish in 60 s");
+            std::process::abort();
+        }
+    });
+    mem.hold_reads(true);
+    let (ga, gb, parked) = std::thread::scope(|sc| {
+        let ta = sc.spawn(move || a.read_into(r, 0, READ).unwrap().to_vec());
+        wait_for("parked pack read of A", || mem2.held_reads() == 1);
+        let tb = sc.spawn(move || b.read_into(r, READ as u64, READ).unwrap().to_vec());
+        wait_for("second pack read or wait of B", || mem2.held_reads() == 2 || slots.stats().waits == 1);
+        let parked = mem2.held_reads();
+        mem2.hold_reads(false);
+        (ta.join().unwrap(), tb.join().unwrap(), parked)
+    });
+    drop(tx);
+    assert!(ga == want(&data, 0, READ) && gb == want(&data, READ as u64, READ), "the bytes of A and B");
+    let st = r.buffers().slots().stats();
+    assert_eq!(parked, 1, "B read no pack: it waited for the fetch of A: {st}");
+    assert_eq!(delta(before, r.read_counters()).decodes, 1, "{st}");
+    assert_eq!((st.hits, st.misses, st.waits), (1, 1, 1), "{st}");
+}

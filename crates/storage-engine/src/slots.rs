@@ -163,6 +163,9 @@ pub struct SlotStats {
     pub held_bytes: u64,
     /// The most held bytes of all chunks together.
     pub cap_bytes: u64,
+    /// Lookups that waited for the fetch of the same chunk by another READ
+    /// of the owner.
+    pub waits: u64,
 }
 
 impl fmt::Display for SlotStats {
@@ -358,6 +361,7 @@ impl Slots {
             held,
             held_bytes,
             cap_bytes: self.cap_bytes as u64,
+            waits: 0,
         }
     }
 }
