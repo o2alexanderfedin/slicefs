@@ -435,8 +435,8 @@ fn look_tag_of_a_pin_is_taken() {
     assert!(refs.same_tree_tag(&pin.engine_name, &tree).unwrap().is_none());
 }
 
-/// #623: a tag whose note does not read, and a tag whose commit object is no
-/// commit, are taken; `taken_tag` agrees (`NameTaken`, nothing is made).
+/// #623: a tag whose note does not read is taken; `taken_tag` agrees
+/// (`NameTaken`, nothing is made).
 #[test]
 fn look_tag_of_a_damaged_tag_is_taken() {
     let _dog = watchdog("look_tag_of_a_damaged_tag_is_taken", LIMIT);
@@ -448,6 +448,27 @@ fn look_tag_of_a_damaged_tag_is_taken() {
     let w = storage_engine::Writer::open(refs.store()).unwrap();
     // A good root with a note that does not read.
     w.publish("bad-note", chunk_store::ObjectId(src.commit_key().0), metadata::kinds::K_COMMIT, b"").unwrap();
+    w.close().unwrap();
+
+    assert!(matches!(refs.look_tag("bad-note").unwrap(), TagLook::Taken));
+    assert!(refs.same_tree_tag("bad-note", &tree).unwrap().is_none());
+    let e = refs.tag(Some("bad-note"), src.commit_key(), &src, fresh(2)).unwrap_err();
+    assert!(matches!(&e, RefError::NameTaken(n) if n == "bad-note"), "{e}");
+}
+
+/// #623: a tag whose commit object is no commit is damage of the store, not
+/// a taken name: `look_tag`, `same_tree_tag` and `tag` give a `Failed` error
+/// that names the tag, and nothing is made. (A tag of a root that the store
+/// does not have cannot be made here: the engine refuses that publish.)
+#[test]
+fn look_tag_of_a_tag_whose_commit_does_not_read_is_an_error() {
+    let _dog = watchdog("look_tag_of_a_tag_whose_commit_does_not_read_is_an_error", LIMIT);
+    let dir = TempDir::new().unwrap();
+    source(dir.path(), "src", &["a"]);
+    let refs = map(dir.path());
+    let src = refs.resolve("src", |_| true).unwrap();
+    let tree = head_tree(&refs, "src");
+    let w = storage_engine::Writer::open(refs.store()).unwrap();
     // A good note with a root that is no commit object.
     let mut props = Props::new(RefId::new_v7(1_700_000_000_000, [5; 10]), RefKind::Tag, 1_700_000_000);
     props.name = Some("bad-root".into());
@@ -455,10 +476,8 @@ fn look_tag_of_a_damaged_tag_is_taken() {
     w.publish("bad-root", junk, 0, &props.encode().unwrap()).unwrap();
     w.close().unwrap();
 
-    for name in ["bad-note", "bad-root"] {
-        assert!(matches!(refs.look_tag(name).unwrap(), TagLook::Taken), "{name}");
-        assert!(refs.same_tree_tag(name, &tree).unwrap().is_none(), "{name}");
-        let e = refs.tag(Some(name), src.commit_key(), &src, fresh(2)).unwrap_err();
-        assert!(matches!(&e, RefError::NameTaken(n) if n == name), "{name}: {e}");
-    }
+    let failed = |e: RefError| matches!(&e, RefError::Failed(t) if t.contains("the tag bad-root")) || panic!("{e}");
+    assert!(failed(refs.look_tag("bad-root").unwrap_err()));
+    assert!(failed(refs.same_tree_tag("bad-root", &tree).unwrap_err()));
+    assert!(failed(refs.tag(Some("bad-root"), src.commit_key(), &src, fresh(2)).unwrap_err()));
 }

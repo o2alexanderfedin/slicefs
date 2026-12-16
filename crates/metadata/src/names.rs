@@ -1130,11 +1130,12 @@ impl RefMap {
     /// space has no live record of the name (a deleted tag whose name the
     /// collector has not freed yet is `Free` here too). `Tag`: a live tag
     /// whose note and commit object read, with that commit object (its tree
-    /// and view). `Taken`: every other holder: a damaged tag, a tag whose
-    /// commit object is missing or is no commit, a `pin/` name, or a tag that
-    /// was deleted during the look. It reads the commit object of the tag
-    /// only, with no walk of its tree, and takes no hold. A backend error is
-    /// an error, not `Taken`. A `sys/` name is `Free` here: it is no ref, and
+    /// and view). `Taken`: every other holder: a tag whose note does not
+    /// read, a `pin/` name, or a tag that was deleted during the look. A tag
+    /// whose commit object is missing, damaged or no commit is a `Failed`
+    /// error that names the tag (damage of the store, not a taken name), and
+    /// so is a backend error. It reads the commit object of the tag only,
+    /// with no walk of its tree, and takes no hold. A `sys/` name is `Free` here: it is no ref, and
     /// [`check_user_name`] refuses it before a caller gets here.
     pub fn look_tag(&self, engine_name: &str) -> Result<TagLook, RefError> {
         let Some(info) = self.info(false, engine_name)? else {
@@ -1152,15 +1153,12 @@ impl RefMap {
         let key = info.commit_key();
         let got = reader.get(&ObjectId(key.0));
         let _ = reader.close();
-        let bytes = match got {
-            Ok(b) => b,
-            Err(storage_engine::Error::Missing(_) | storage_engine::Error::Corrupt(_)) => return Ok(TagLook::Taken),
-            Err(e) => return Err(RefError::Failed(format!("the commit {} cannot be read: {e}", key.to_hex()))),
-        };
-        match crate::commit::Commit::decode(&bytes) {
-            Ok(commit) => Ok(TagLook::Tag(Box::new(info), Box::new(commit))),
-            Err(_) => Ok(TagLook::Taken),
-        }
+        // A commit object that is missing, damaged or no commit is damage of
+        // the store: an error that names the tag, not a taken name.
+        let bytes = got.map_err(|e| RefError::Failed(format!("the tag {engine_name}: its commit {} cannot be read: {e}", key.to_hex())))?;
+        let commit = crate::commit::Commit::decode(&bytes)
+            .map_err(|e| RefError::Failed(format!("the tag {engine_name}: the object {} is not a commit: {e}", key.to_hex())))?;
+        Ok(TagLook::Tag(Box::new(info), Box::new(commit)))
     }
 
     /// What the live tag `engine_name` is to a new tag of the tree `tree`:
@@ -1477,8 +1475,8 @@ pub enum TagLook {
     Free,
     /// A live tag, with its decoded commit object (tree and view).
     Tag(Box<RefInfo>, Box<crate::commit::Commit>),
-    /// Any other holder: a damaged tag, a tag whose commit object does not
-    /// read, a `pin/` name, or a tag deleted during the look.
+    /// Any other holder: a tag whose note does not read, a `pin/` name, or
+    /// a tag deleted during the look.
     Taken,
 }
 
