@@ -13,7 +13,7 @@ use metadata::names::{RefId, RefKind};
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::content;
 use slicefs_cli::filesystem::SliceFsFilesystem;
-use slicefs_cli::seed::run_seed;
+use slicefs_cli::test_flow::{create_seed_clone, create_seed_clone_full, create_seed_clone_with};
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
 
@@ -67,7 +67,7 @@ fn shared_chunk_damage_lists_both_files_and_exits_1() {
     std::fs::write(src.join("a.bin"), &bytes).unwrap();
     std::fs::write(src.join("b.bin"), &bytes).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    create_seed_clone(&app, &store, &src, "base", None).unwrap();
 
     let out = scrub(&store, false);
     let text = String::from_utf8_lossy(&out.stdout);
@@ -152,7 +152,7 @@ fn clean_store_json_exits_0() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.bin"), data(41, 64 << 10)).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    create_seed_clone(&app, &store, &src, "base", None).unwrap();
     let out = scrub(&store, true);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
@@ -212,7 +212,9 @@ fn write_file(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
     fs.test_release(ino, fh).unwrap();
 }
 
-/// A store whose seed holds `big.bin` (the bytes `big`).
+/// A store whose seed holds `big.bin` (the bytes `big`). The branch of this
+/// host is the only ref: the tag of the seed is deleted after the clone, so a
+/// later head without `big.bin` leaves it to the refs that a test makes.
 fn seeded_with_big(big: &[u8]) -> (TempDir, std::path::PathBuf) {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
@@ -220,7 +222,8 @@ fn seeded_with_big(big: &[u8]) -> (TempDir, std::path::PathBuf) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("big.bin"), big).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    create_seed_clone(&app, &store, &src, "base", None).unwrap();
+    slicefs_cli::roots::delete(&app, &store, "base", false, false).unwrap();
     (dir, store)
 }
 
@@ -408,7 +411,7 @@ fn scrub_checks_a_sha256_store_with_16mib_chunks() {
     std::fs::write(src.join("big.bin"), data(71, 24 << 20)).unwrap();
     let store = dir.path().join("store");
     let profile = content::parse_chunk_profile("1024/4096/16384").unwrap();
-    slicefs_cli::seed::run_seed_full(&app, &store, &src, Some("sha256"), Some(profile), None, &[]).unwrap();
+    create_seed_clone_with(&app, &store, &src, "base", Some("sha256"), Some(profile)).unwrap();
 
     let out = scrub(&store, true);
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -501,15 +504,18 @@ fn stats_holds_the_head_that_it_reads() {
 /// the default `App` reads the store and refuses a write.
 const RO_FLAG: &str = "ro_compat test-ro-feature r-test";
 
-/// [`seeded_with_big`] with a header that has the unknown ro_compat flag.
+/// [`seeded_with_big`] with a header that has the unknown ro_compat flag. The
+/// seed and the delete of its tag run with an `App` that knows the flag, as a
+/// newer release would: this build refuses to write the store.
 fn seeded_ro_with_big(big: &[u8]) -> (TempDir, std::path::PathBuf) {
-    let app = common::app(None);
+    let app = common::builder(slicefs::Config::default()).known_flag("test-ro-feature").build().unwrap();
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("big.bin"), big).unwrap();
     let store = dir.path().join("store");
-    slicefs_cli::seed::run_seed_full(&app, &store, &src, None, None, None, &[RO_FLAG.to_string()]).unwrap();
+    create_seed_clone_full(&app, &store, &src, "base", None, None, None, &[RO_FLAG.to_string()]).unwrap();
+    slicefs_cli::roots::delete(&app, &store, "base", false, false).unwrap();
     (dir, store)
 }
 

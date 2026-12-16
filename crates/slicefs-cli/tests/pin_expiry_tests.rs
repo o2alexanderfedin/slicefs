@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use metadata::names::{Fresh, RefId, RefKind, RefMap};
 use slicefs_cli::mount::{start, StartArgs};
-use slicefs_cli::seed::run_seed;
+use slicefs_cli::test_flow::create_seed_clone;
 use slicefs_cli::handlers;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
@@ -31,7 +31,7 @@ fn seeded() -> (TempDir, PathBuf) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    create_seed_clone(&app, &store, &src, "base", None).unwrap();
     (dir, store)
 }
 
@@ -195,7 +195,7 @@ fn pin_rm_takes_pins_only() {
     let (_dir, store) = seeded();
     let err = refused(&run("pin", "rm", &store, &[host()]));
     assert!(err.contains("is a branch; this command does not take that kind"), "{err}");
-    assert_eq!(slicefs_cli::open::ref_map(&app, &store).unwrap().list_all().unwrap().len(), 1);
+    assert_eq!(slicefs_cli::open::ref_map(&app, &store).unwrap().list_all().unwrap().len(), 2, "the tag of the seed and the branch of this host stay");
 }
 
 #[test]

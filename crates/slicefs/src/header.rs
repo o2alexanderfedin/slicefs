@@ -985,15 +985,15 @@ pub fn has_data(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool> {
     Ok(!engine.list_tags("", None, 1).map_err(engine_io)?.is_empty() || !engine.list_branches("", None, 1).map_err(engine_io)?.is_empty())
 }
 
-/// True when everything in the directory `store` is a directory that the engine
-/// makes when it opens a store (`pack`, `name`, `lease`, `gc`, `branch`,
-/// `moved`, `temp`, and `local` for the scratch space) and the store has no
-/// data ([`has_data`]). It is what a crash leaves between the first write of
+/// True when everything in the directory `store` is an entry that the engine
+/// makes when it opens a store (the directories `pack`, `name`, `lease`, `gc`,
+/// `branch`, `moved`, `temp`, `local` for the scratch space, and the lock file
+/// `lock-<space>` of each) and the store has no data ([`has_data`]). It is what a crash leaves between the first write of
 /// the header and its publish: the directory is new, and the same command may
 /// make the store in it. A directory with any other entry is somebody's own.
 pub fn only_engine_leftovers(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool> {
     // A prefix of a bucket has no folder entries: only the data counts.
-    if !crate::store_spec::StoreSpec::is_s3(store) && !crate::backend::dir::only_store_dirs(store)? {
+    if !crate::store_spec::StoreSpec::is_s3(store) && !crate::backend::dir::only_engine_entries(store)? {
         return Ok(false);
     }
     Ok(!has_data(app, store)?)
@@ -1152,9 +1152,12 @@ pub fn create_settings(app: &impl StoreOpener, store: &Path, hasher: &dyn Object
 }
 
 /// [`create`] with the header [`marker_with_salt`]`(hasher, profile, salt, node)`
-/// and the lines `lines` after it. The text is parsed before anything is
-/// written, so a bad line makes nothing.
-fn create_with(app: &impl StoreOpener, store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, lines: &[String]) -> std::io::Result<()> {
+/// and the lines `lines` after it (`slicefs store create` with its settings
+/// and the lines of `--format-line`). The text is parsed before anything is
+/// written, so a bad line makes nothing. As [`create`], it refuses with
+/// `AlreadyExists` when the tag exists, also when a parallel create wins the
+/// race: the caller then reads the header of the winner.
+pub(crate) fn create_with(app: &impl StoreOpener, store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, lines: &[String]) -> std::io::Result<()> {
     let known = hasher_by_tag(hasher.tag()).ok_or_else(|| refuse(format!("the hash {} is not a hash that this SliceFS knows", hasher.name())))?;
     let node = crate::content::random_bytes::<16>()?;
     let mut text = marker_with_salt(hasher, profile, salt, node);

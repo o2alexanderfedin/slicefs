@@ -5,6 +5,8 @@
 # the loop in seconds (default 900). PL_ONLY=N runs crash point N only.
 set -u
 B=$1
+# The mounts and rehash use the branch main that the seed flow below makes.
+export SLICEFS_BRANCH=main
 TO=${PL_TO:-sha256}
 DEADLINE=$((SECONDS + ${PL_DEADLINE:-900}))
 W=/tmp/pl
@@ -22,7 +24,11 @@ head -c 300000 /dev/urandom > $W/src1/d/e.bin
 head -c 100000 /dev/urandom > $W/src2/f.bin
 echo changed > $W/src2/c.txt
 cp -a $W/src1 $W/exp-cur && cp -a $W/src2/. $W/exp-cur/
-timeout 60 $B seed $W/base $W/src1 >/dev/null 2>&1 || die "seed 1"
+# The seed flow (scripts/docker-linux-test/seed-flow.sh, inline: this container has
+# only /pl): a new store, the tag base, and the branch main.
+timeout 60 $B store create $W/base >/dev/null 2>&1 || die "store create"
+timeout 60 $B seed $W/base $W/src1 --name base >/dev/null 2>&1 || die "seed 1"
+timeout 60 $B root clone $W/base base --name main >/dev/null 2>&1 || die "root clone"
 
 # --- LazyFS: unsynced data stays in its cache until fsync; clear-cache drops it.
 cat > $W/lazyfs.toml <<EOF
@@ -95,7 +101,7 @@ kept() { sed -n 's/^GC (full): kept \([0-9]*\) objects.*/\1/p' "$1"; }
 # shim with no kill, which counts the sync-type calls and gives the new root.
 w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w   # FUSE gotcha of Docker, see scripts/docker-linux-test/run.sh
 # The current root: the tree of src1 with the changes of src2, written
-# through a mount (a seed into a store that has a root adds nothing).
+# through a mount of main (a seed adds a new tag, not a change of the branch).
 sm_up $W/base || die "mount of the base"
 cp -a $W/src2/. $W/smnt/ || die "write of src2"
 sm_down

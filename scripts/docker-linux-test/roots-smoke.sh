@@ -12,8 +12,12 @@
 #    shows the message, the branch is still there, and ctl/ holds only
 #    server.lock and mounted.lock.
 # 4. `root set` is refused: the properties of a ref are written once.
-# The branch of a store is named after the host (a container has a random
-# host name), so the script reads its name from `root list`.
+# The store is made by store create, the tag base by seed, and the branch main
+# by root clone (a seed makes no branch); SLICEFS_BRANCH=main makes the mounts
+# with no --branch and the live commands use it. The script reads the branch
+# name from `root list`.
+. "$(dirname "$0")/seed-flow.sh"
+export SLICEFS_BRANCH=main
 B=$1; R=/tmp/roots-smoke; rm -rf $R; mkdir -p $R/src $R/mnt; echo seed-file > $R/src/a.txt
 F=0; MP=
 # On each exit (also after a failed step), stop a daemon that still runs and
@@ -42,7 +46,7 @@ unmount_wait(){
   for i in $(seq 20); do mountpoint -q $R/mnt || break; sleep .5; done
   mountpoint -q $R/mnt && { echo "  mountpoint-gone: FAIL"; exit 1; }; }
 
-$B seed $R/store $R/src >/dev/null 2>&1 || { echo "  seed: FAIL"; exit 1; }
+seed_flow "$B" $R/store $R/src base main >/dev/null 2>&1 || { echo "  seed: FAIL"; exit 1; }
 # The branch of this host and its target now.
 BR=$($B --json root list $R/store | jq -r '[.refs[] | select(.kind == "branch")][0].name')
 target(){ $B --json root list $R/store | jq -r --arg n "$BR" '.refs[] | select(.name == $n) | .target'; }

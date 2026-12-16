@@ -20,7 +20,7 @@ use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::handlers;
 use slicefs_cli::lease::LeaseSetup;
 use slicefs_cli::mount::{start, StartArgs, Started};
-use slicefs_cli::seed::run_seed;
+use slicefs_cli::test_flow::create_seed_clone;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 use storage_engine::{Clock, ManualClock};
@@ -40,7 +40,8 @@ fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
 }
 
 /// A seeded store with `a.txt` (5 bytes) and `big.bin` (300 KB of bytes that
-/// no other file has, so only the commits that name it keep its chunks).
+/// no other file has, so only the commits that name it keep its chunks). The
+/// seed tag is `v1`; the branch of this host is a clone of it.
 fn seeded() -> (TempDir, PathBuf) {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
@@ -49,7 +50,7 @@ fn seeded() -> (TempDir, PathBuf) {
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     std::fs::write(src.join("big.bin"), pseudo_random(300_000, 7)).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    create_seed_clone(&app, &store, &src, "v1", None).unwrap();
     (dir, store)
 }
 
@@ -69,13 +70,9 @@ fn root(sub: &str, store: &Path, extra: &[&str]) -> Output {
     slicefs(&args)
 }
 
-/// `root clone <store> <source> [--kind tag] --name <name>`.
-fn clone_ref(store: &Path, source: &str, name: &str, kind: Option<&str>) {
-    let mut extra = vec![source, "--name", name];
-    if let Some(kind) = kind {
-        extra.extend(["--kind", kind]);
-    }
-    let out = root("clone", store, &extra);
+/// `root clone <store> <source> --name <name>`: a branch.
+fn clone_ref(store: &Path, source: &str, name: &str) {
+    let out = root("clone", store, &[source, "--name", name]);
     assert!(out.status.success(), "root clone failed: {}", String::from_utf8_lossy(&out.stderr));
 }
 
@@ -208,7 +205,7 @@ fn stop_without_shutdown_leaves_the_write_log() {
 #[test]
 fn mounts_the_named_branch() {
     let (_dir, store) = seeded();
-    clone_ref(&store, &host(), "dev", None);
+    clone_ref(&store, &host(), "dev");
     let (dev_before, host_before) = (info_of(&store, "dev").commit_key(), info_of(&store, &host()).commit_key());
 
     let started = start_on(&store, "dev");
@@ -230,7 +227,6 @@ fn mounts_the_named_branch() {
 fn a_tag_mount_reads_and_refuses_writes() {
     let app = common::app(None);
     let (_dir, store) = seeded();
-    clone_ref(&store, &host(), "v1", Some("tag"));
     let v1 = info_of(&store, "v1");
 
     // The host branch moves on: its tree gets `new.txt`, the tag's tree does not have it.
@@ -266,6 +262,10 @@ fn a_tag_mount_reads_and_refuses_writes() {
 fn a_pin_mount_reads_the_pinned_commit() {
     let app = common::app(None);
     let (_dir, store) = seeded();
+    // A commit that only the host branch has, not the seed tag `v1`.
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
+    write_file(&started.fs, "early.txt", b"before the pin");
+    unmount(started);
     let old = info_of(&store, &host()).commit_key();
     let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "late.txt", b"after the pin");
@@ -279,7 +279,7 @@ fn a_pin_mount_reads_the_pinned_commit() {
 
     let started = start_on(&store, "p");
     assert!(started.fs.is_read_only());
-    assert!(sees(&started.fs, "a.txt"));
+    assert!(sees(&started.fs, "a.txt") && sees(&started.fs, "early.txt"));
     assert!(!sees(&started.fs, "late.txt"), "the pin shows the commit that it holds, not the head of the branch");
     assert!(matches!(handlers::handle_mkdir(&started.fs, 1, "d", 0o755, 0o022, 501, 20), handlers::EntryResult::Error(e) if e == libc::EROFS));
     unmount(started);
@@ -328,7 +328,6 @@ fn a_reader_mount_renews_its_hold() {
     let clock = ManualClock::new();
     let app = manual_app(&clock);
     let (_dir, store) = seeded();
-    clone_ref(&store, &host(), "v1", Some("tag"));
     host_drops_the_big_file(&store);
     let lines: Arc<Mutex<Vec<String>>> = Arc::default();
     let sink = Arc::clone(&lines);
@@ -370,7 +369,6 @@ fn a_reader_mount_renews_its_hold() {
 fn a_tag_mount_leaves_the_host_branch_alone() {
     let app = common::app(None);
     let (_dir, store) = seeded();
-    clone_ref(&store, &host(), "v1", Some("tag"));
     let before = info_of(&store, &host()).commit_key();
 
     let started = start(&app, &store, &StartArgs::default(), None).unwrap();
@@ -381,7 +379,7 @@ fn a_tag_mount_leaves_the_host_branch_alone() {
     let started = start_on(&store, "v1");
     assert!(!sees(&started.fs, "m.txt"));
     let refs = slicefs_cli::open::ref_map(&app, &store).unwrap();
-    assert!(!refs.is_leased(&info_of(&store, &host())), "no writer holds the host branch");
+    assert!(!refs.is_leased(&info_of(&store, &host())).unwrap(), "no writer holds the host branch");
     unmount(started);
     assert_eq!(info_of(&store, &host()).commit_key(), before, "the tag mount did not replay or commit");
     assert!(!common::scan_store(&store).log.is_empty(), "the write log is still there");
@@ -398,8 +396,7 @@ fn a_tag_mount_leaves_the_host_branch_alone() {
 fn root_selector_errors_write_nothing() {
     let app = common::app(None);
     let (_dir, store) = seeded();
-    clone_ref(&store, &host(), "v1", Some("tag"));
-    clone_ref(&store, &host(), "dev", None);
+    clone_ref(&store, &host(), "dev");
     let temp = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap().create_temp(None, metadata::names::Fresh { ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64, rand: [9; 10] }).unwrap();
     let listing: Vec<(String, String)> = slicefs_cli::open::ref_map(&app, &store).unwrap().list_all().unwrap().iter().map(|i| (i.engine_name.clone(), i.commit_key().to_hex())).collect();
 
@@ -424,7 +421,6 @@ fn root_selector_errors_write_nothing() {
 #[test]
 fn a_second_mount_beside_a_tag_mount_is_refused() {
     let (_dir, store) = seeded();
-    clone_ref(&store, &host(), "v1", Some("tag"));
     let started = start_on(&store, "v1");
     let err = start_error(&store, &StartArgs::default());
     assert!(err.contains("held by another process"), "{err}");
@@ -436,7 +432,6 @@ fn a_second_mount_beside_a_tag_mount_is_refused() {
 #[test]
 fn a_tag_mount_refuses_another_hash() {
     let (_dir, store) = seeded();
-    clone_ref(&store, &host(), "v1", Some("tag"));
     let err = start_error(&store, &StartArgs { root: Some("v1".into()), hash: Some("sha256".into()), ..StartArgs::default() });
     assert!(err.contains("hash"), "{err}");
     assert!(common::writer_of(&store, &host()).is_none());

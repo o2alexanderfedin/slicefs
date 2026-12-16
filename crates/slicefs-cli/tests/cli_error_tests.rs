@@ -39,12 +39,13 @@ fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
+/// A runtime error of `seed` (not a usage error: the name is given).
 #[test]
 fn seed_of_a_missing_source_is_an_error() {
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
     let src = dir.path().join("no-such-source");
-    check_error("seed", &["seed", s(&store), s(&src)]);
+    check_error("seed", &["seed", "--name", "t", s(&store), s(&src)]);
 }
 
 #[test]

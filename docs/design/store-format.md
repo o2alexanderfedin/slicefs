@@ -18,7 +18,9 @@ layout (format 11)" below.
   `gc/`, `branch/`, `moved/` and `temp/`, and `local/` for the files of this
   machine. The engine also makes the lock files `lock-pack`, `lock-snap` and
   one `lock-<space>` for each space of values in the store directory
-  (`crates/storage/src/shared_dir.rs`).
+  (`crates/storage/src/shared_dir.rs`). It makes all of them when it
+  makes a new store. Thus a command that only reads makes no file in that
+  store.
 - `local/` is the default journal folder (`--local-dir`): it holds the
   write log of each branch on this machine.
 - `ctl/` is the request spool of a mount (see "The request spool").
@@ -386,10 +388,9 @@ change these values or the profile. This needs no format change.
 
 Only these write a snapshot object: `seed`, `slicefs import`, a tag,
 `slicefs root clone --kind tag`, and `slicefs root commit --snapshot` (this
-command makes a tag). A seed into a store with data, a seed with `--name`,
-and an import each make a tag with a snapshot object. A pin, a clone of kind
-branch and a timed branch commit (each `--commit-interval`) do not write
-one. A branch commit writes only the nodes that it changed, into ordinary
+command makes a tag). A seed and an import each make a tag with a snapshot
+object. A pin, a clone of kind branch and a timed branch commit (each
+`--commit-interval`) do not write one. A branch commit writes only the nodes that it changed, into ordinary
 packs. The commit record of a commit with a snapshot object has the field
 `snap`. Each other commit has the field `list`: the name of its pack-list
 object (see "Pack-list object" and "Records" below).
@@ -695,30 +696,32 @@ Every new header has these lines, in this order:
 7. for the new store of `slicefs rehash`: `rehash-of <id>`, the node ID of
    the source store.
 
-`seed` makes a new store. These options set its header:
+`slicefs store create` makes a new store. Its options set the header:
 
-- `seed --hash sha256` gives the hash line `sha256`.
-- `seed --chunk-profile MIN/AVG/MAX` (sizes in KiB) gives the profile.
-- `seed --boundary-salt random` (32 bytes from `/dev/urandom`) or
-  `seed --boundary-salt <64 hex digits>` gives the salt.
+- `store create --hash sha256` gives the hash line `sha256`.
+- `store create --chunk-profile MIN/AVG/MAX` (sizes in KiB) gives the
+  profile.
+- `store create --boundary-salt random` (32 bytes from `/dev/urandom`) or
+  `store create --boundary-salt <64 hex digits>` gives the salt.
 
-The hidden option `--format-line` adds lines at the end of the header. It
-is for the tests of unknown flags. The whole text is parsed before the
-write, so a bad line makes no store. The flags of these lines do not refuse
-the `seed` that makes the store.
+The hidden option `--format-line` of `store create` adds lines at the end of
+the header. It is for the tests of unknown flags. The whole text is parsed
+before the write, so a bad line makes no store. The flags of these lines do
+not refuse the `store create` that makes the store. A `store create` on a
+store that exists does not compare these lines.
 
-A store has data when it has the header and a ref: a branch, or a tag
-whose name does not start with `sys/`. `seed` into a store with data makes a
-new tag with a snapshot object and no parent. It does not change the header
-or the other refs. Before it writes, another salt (M18) or another profile
-(M16) is refused first, then a header that this build may not write (M1, M5,
-M6w). `slicefs import` uses the same checks. A store that has the header and
-no ref is a `seed` that a crash stopped: the `seed` continues as into a new
-store. The create of the header still refuses a store whose tag
-`sys/format` is there (M20).
+`seed` and `slicefs import` have no store settings. They refuse a path with
+no store (a missing path, an empty directory, or an S3 prefix with no
+header): `no store at STORE; run slicefs store create STORE`. They make
+nothing there. A directory with other files is refused with the text of
+`store create`. A store that has the header and no ref is a valid store (a
+new store, or a store of a `seed` that a crash stopped). `seed` makes a new
+tag with a snapshot object and no parent. It does not change the header or
+the other refs. Before it writes, a header that this build may not write is
+refused (M1, M5, M6w). `slicefs import` uses the same checks. The create of
+the header refuses a store whose tag `sys/format` is there (M20).
 
-The header of a new store (`seed --branch host-a`; the node ID is a sample
-value):
+The header of a new store (`store create`; the node ID is a sample value):
 
 ```
 slicefs-store 11 (engine store: hash-keyed packs, snapshot objects, commits and refs)
@@ -729,7 +732,7 @@ hash blake3-256
 ```
 
 The header of a new store with the chunk profile 16/64/256 KiB
-(`seed --chunk-profile 16/64/256`; the release word is the value of
+(`store create --chunk-profile 16/64/256`; the release word is the value of
 `CHUNK_PROFILE_RELEASE`):
 
 ```
@@ -742,7 +745,7 @@ chunks 16384 65536 262144
 ro_compat chunk-profile v2.3
 ```
 
-The header of a new store with the hash SHA-256 (`seed --hash sha256`; the
+The header of a new store with the hash SHA-256 (`store create --hash sha256`; the
 release word is the value of `HASH_SHA256_RELEASE`):
 
 ```
@@ -754,7 +757,7 @@ hash sha256
 incompat hash-sha256 v2.3
 ```
 
-The header of a new store with a boundary salt (`seed --boundary-salt` with
+The header of a new store with a boundary salt (`store create --boundary-salt` with
 a sample value; the release word is the value of `BOUNDARY_SALT_RELEASE`):
 
 ```
@@ -876,7 +879,7 @@ Store format 11 has five flags: `KNOWN_FLAGS` is `chunk-profile`,
 | Name | Class | Release | What it means |
 |------|-------|---------|---------------|
 | chunk-profile | ro_compat | `CHUNK_PROFILE_RELEASE` | The store has a FastCDC chunk profile that is not 4/8/32 KiB, in its `chunks` line. A build that does not know the flag can read the store, but it would write it with another profile. |
-| hash-sha256 | incompat | `HASH_SHA256_RELEASE` | The store has objects with SHA-256 IDs (tag 0x12). A build that does not know the flag cannot verify these objects, so it must not open the store. SliceFS writes the flag in the first header of a store with the hash `sha256`: the store of `seed --hash sha256` and the copy of `rehash --to sha256`. |
+| hash-sha256 | incompat | `HASH_SHA256_RELEASE` | The store has objects with SHA-256 IDs (tag 0x12). A build that does not know the flag cannot verify these objects, so it must not open the store. SliceFS writes the flag in the first header of a store with the hash `sha256`: the store of `store create --hash sha256` and the copy of `rehash --to sha256`. |
 | boundary-salt | ro_compat | `BOUNDARY_SALT_RELEASE` | The store has a boundary salt, in its `boundary-salt` line. A build that does not know the flag can read the metadata trees, because a reader follows the node keys and does not cut. It must not write them: it would cut them with another rule (no salt). |
 | refs | incompat | `REFS_RELEASE` | The store has refs (branches, tags and pins) and commit objects that carry the node ID of the store, in its `node` line. A build that does not know refs would not see them, and its collector would free what they keep alive, so it must not open the store. Every new header has the flag. |
 | engine | incompat | `ENGINE_RELEASE` | The store keeps its objects in the engine spaces (`pack/`, `name/`, `branch/` and the others), not in the pack files of older formats. A build that does not know the flag must not open the store. Every format 11 header has the flag. |
@@ -1080,12 +1083,12 @@ M10 and M12 name `{store}/FORMAT`: that is the header object.
 | M10 | The header object is larger than 64 KiB. | `{store}/FORMAT is larger than 64 KiB; it is not a SliceFS store header.` |
 | M11 | A read-only mount with the option `--hash`. | `{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so the option --hash is refused. A store has one hash for all its life.` |
 | M12 | The header object is not UTF-8 text. | `{store}/FORMAT is not UTF-8 text; it is not a SliceFS store header.` |
-| M16 | `seed` or `mount` with `--chunk-profile` that differs from the profile of the store (also a read-only mount). Nothing in the store changes. | `{store} has the chunk profile {have}; --chunk-profile {want} is another profile. The chunk profile of a store is fixed when the store is made.` |
-| M18 | `seed` with `--boundary-salt` on a store that exists and has another salt (also a store with no salt, and always for `random`). Nothing in the store changes. | `{store} has {have}; --boundary-salt {want} is another salt. The boundary salt of a store is fixed when the store is made.` |
+| M16 | `mount` with `--chunk-profile` that differs from the profile of the store (also a read-only mount). Nothing in the store changes. `store create` refuses other settings with its own text: `{store}: the store exists with other settings: {diffs}. Nothing was written. These settings are fixed when the store is made.` | `{store} has the chunk profile {have}; --chunk-profile {want} is another profile. The chunk profile of a store is fixed when the store is made.` |
+| M18 | A library check of a boundary salt on a store that exists and has another salt (also a store with no salt, and always for `random`). No command of the CLI gives this text now: `store create` gives its own text (see M16). Nothing in the store changes. | `{store} has {have}; --boundary-salt {want} is another salt. The boundary salt of a store is fixed when the store is made.` |
 | M19 | A mount of a store whose root record fields are not prolly trees (a store of a development build with flat maps). Nothing in the store changes. | `{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 11 only, and no migration tool exists. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
-| M20 | A create of a header when the tag `sys/format` is there. Nothing in the store changes. A `seed` into a store with data is not refused: it makes a new tag. | `{store}: the store exists: sys/format is there. A store is made one time: use a new directory.` |
+| M20 | A create of a header when the tag `sys/format` is there. Nothing in the store changes. A `seed` into a store is not refused: it makes a new tag. | `{store}: the store exists: sys/format is there. A store is made one time: use a new directory.` |
 | M21 | A directory with a `FORMAT` file whose first line has a number. | `{store}: store format {n} in a FORMAT file is not supported: this SliceFS keeps the format in the store engine; no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md).` |
-| M22 | `--hash` with another hash than the store has (`seed`, `mount`). | `{store} has the hash {have}; --hash {want} is another hash. The hash of a store is fixed when the store is made: copy the store with` `slicefs rehash --to {want}`. |
+| M22 | `--hash` with another hash than the store has (`mount`). | `{store} has the hash {have}; --hash {want} is another hash. The hash of a store is fixed when the store is made: copy the store with` `slicefs rehash --to {want}`. |
 | M23 | The `hash` line names another hash than the ID of the header object. | `{store}: the header says hash {line}, but its object id is made with {id}. The store is damaged or was edited.` |
 | M24 | The tag `sys/format` names an object of another kind, or its ID has a tag byte of no known hash. | `{store}: the tag sys/format is not a store header: {what}` |
 | M25 | An open of a rehash copy that is not done. | `the copy of rehash into {store} is not done: run the same slicefs rehash command again` |

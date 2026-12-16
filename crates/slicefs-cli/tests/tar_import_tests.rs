@@ -8,7 +8,7 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -126,8 +126,19 @@ fn slicefs(args: &[&OsStr]) -> Output {
     slicefs_in(args, None)
 }
 
-/// `slicefs import STORE INPUT` with the further `args`.
+/// `slicefs store create DIR/store`; the command must work. The path of the
+/// store.
+fn new_store(dir: &Path) -> PathBuf {
+    let store = dir.join("store");
+    let out = slicefs(&[OsStr::new("store"), OsStr::new("create"), store.as_os_str()]);
+    assert!(out.status.success(), "store create: {}", String::from_utf8_lossy(&out.stderr));
+    store
+}
+
+/// `slicefs import STORE INPUT` with the further `args`. The store must be
+/// there (`store create` makes it before the first import).
 fn import(store: &Path, input: &Path, args: &[&str]) -> Output {
+    assert!(store.is_dir(), "{} is made with store create first", store.display());
     let mut all: Vec<&OsStr> = vec![OsStr::new("import"), store.as_os_str(), input.as_os_str()];
     all.extend(args.iter().map(OsStr::new));
     slicefs(&all)
@@ -220,7 +231,7 @@ fn the_import_view_keeps_every_byte() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let input = system_tar(&src, &dir.path().join("in.tar"));
-    let store = dir.path().join("store");
+    let store = new_store(dir.path());
 
     let line = import_ok(&store, &dir.path().join("in.tar"), &["--tar-view", "--name", "t"]);
     assert!(line.trim_end().ends_with(" t"), "import prints the tag ID and its name: {line:?}");
@@ -260,7 +271,7 @@ fn an_import_without_tar_view_streams_the_canonical_tar() {
     let src = source(dir.path());
     let file = dir.path().join("in.tar");
     system_tar(&src, &file);
-    let store = dir.path().join("store");
+    let store = new_store(dir.path());
 
     import_ok(&store, &file, &["--name", "plain"]);
     let (io, key, commit) = head_of(&app, &store, "plain");
@@ -349,7 +360,7 @@ fn the_last_member_wins() {
         file("k", b"kfile", 0o644, 8),
     ]);
     let tar = put_file(dir.path(), "wins.tar", &input);
-    let store = dir.path().join("store");
+    let store = new_store(dir.path());
     import_ok(&store, &tar, &["--tar-view", "--name", "w"]);
 
     let (meta, cs, _) = tree_of(&app, &store, "w");
@@ -379,7 +390,7 @@ fn implied_parents_get_fixed_metadata() {
     let mut r = file("p/q/r", b"r", 0o640, 99);
     (r.entry.uid, r.entry.gid) = (5, 6);
     let tar = put_file(dir.path(), "implied.tar", &archive(&[r]));
-    let store = dir.path().join("store");
+    let store = new_store(dir.path());
     import_ok(&store, &tar, &["--name", "i"]);
 
     let (meta, _, _) = tree_of(&app, &store, "i");
@@ -409,7 +420,7 @@ fn a_parent_that_is_no_directory_is_replaced() {
             file("ln/u", b"u", 0o644, 5),
         ]),
     );
-    let store = dir.path().join("store");
+    let store = new_store(dir.path());
     import_ok(&store, &tar, &["--name", "p"]);
 
     let (meta, cs, _) = tree_of(&app, &store, "p");
@@ -445,7 +456,7 @@ fn patch_path(tar: &mut [u8], at: usize, path: &[u8]) {
 fn unsafe_members_fail_the_import() {
     let _dog = common::watchdog("unsafe_members_fail_the_import", LIMIT);
     let dir = TempDir::new().unwrap();
-    let store = dir.path().join("store");
+    let store = new_store(dir.path());
     let good = put_file(dir.path(), "good.tar", &archive(&[file("ok.txt", b"ok", 0o644, 1)]));
     import_ok(&store, &good, &["--name", "base"]);
     let before = tags(&store);
@@ -488,7 +499,7 @@ fn fixture(name: &str) -> PathBuf {
 fn the_trailer_is_kept() {
     let _dog = common::watchdog("the_trailer_is_kept", LIMIT);
     let dir = TempDir::new().unwrap();
-    let store = dir.path().join("store");
+    let store = new_store(dir.path());
     for (i, name) in ["trailer.tar", "gnu-long.tar", "pax-global.tar", "ustar-prefix.tar"].into_iter().enumerate() {
         let input = std::fs::read(fixture(name)).unwrap();
         let tag = format!("t{i}");
@@ -513,7 +524,7 @@ fn import_reads_stdin() {
     let src = source(dir.path());
     let file = dir.path().join("in.tar");
     let input = system_tar(&src, &file);
-    let store = dir.path().join("store");
+    let store = new_store(dir.path());
     import_ok(&store, &file, &["--tar-view", "--name", "from-file"]);
     let args = [OsStr::new("import"), store.as_os_str(), OsStr::new("-"), OsStr::new("--tar-view"), OsStr::new("--name"), OsStr::new("from-stdin")];
     let out = slicefs_in(&args, Some(&input));
@@ -526,50 +537,189 @@ fn import_reads_stdin() {
     assert!(root_tar(&store, "from-stdin") == input, "root tar gives the input bytes");
 }
 
-/// D-6: `--name rel` twice with the same tar is a success the second time
-/// and prints the tag that is there; another tar with that name fails with
-/// the NameTaken text. With `--tar-view`, a tag of the same tree must also
-/// have the same view: no view, or another view (other bytes of the same
-/// tree), is refused.
+// ── The #623 rules of --name ────────────────────────────────────────────────
+
+/// The size of each file of a store, and the bytes of the files of the
+/// names, the leases and the collector (as in `seed_repeat_tests.rs`).
+#[derive(Debug, PartialEq, Eq)]
+struct Snapshot {
+    sizes: BTreeMap<PathBuf, u64>,
+    bytes: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+fn snapshot(store: &Path) -> Snapshot {
+    let mut snap = Snapshot { sizes: BTreeMap::new(), bytes: BTreeMap::new() };
+    let mut todo = vec![store.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let e = e.unwrap();
+            let m = std::fs::symlink_metadata(e.path()).unwrap();
+            let rel = e.path().strip_prefix(store).unwrap().to_path_buf();
+            if m.is_dir() {
+                todo.push(e.path());
+                continue;
+            }
+            snap.sizes.insert(rel.clone(), m.len());
+            if ["name", "lease", "gc"].iter().any(|top| rel.starts_with(top)) {
+                snap.bytes.insert(rel, std::fs::read(e.path()).unwrap());
+            }
+        }
+    }
+    snap
+}
+
+/// The stdout and the stderr of a command, as text.
+fn texts(out: &Output) -> (String, String) {
+    (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// An import that must be refused with exit 1 and must change no file of
+/// the store; its stderr.
+fn import_refused(store: &Path, input: &Path, args: &[&str]) -> String {
+    let before = snapshot(store);
+    let out = import(store, input, args);
+    let (stdout, stderr) = texts(&out);
+    assert_eq!(out.status.code(), Some(1), "import {args:?}: {stderr}");
+    assert!(stdout.is_empty(), "import {args:?}: no tag line: {stdout:?}");
+    assert!(snapshot(store) == before, "the refused import {args:?} changed the store");
+    stderr
+}
+
+/// CLI-04 for import: the same import of the same archive, 3 more times,
+/// exits 0, writes no file of the store and prints the same text each time
+/// (the ID line of the tag and the same-tree note). With and without
+/// `--tar-view`.
 #[test]
-fn import_name_follows_d6() {
-    let _dog = common::watchdog("import_name_follows_d6", LIMIT);
+fn a_repeat_of_the_same_import_writes_nothing() {
+    let _dog = common::watchdog("a_repeat_of_the_same_import_writes_nothing", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let tar = dir.path().join("in.tar");
+    system_tar(&src, &tar);
+    for (name, args) in [("base", &["--name", "base"][..]), ("viewed", &["--tar-view", "--name", "viewed"][..])] {
+        let store = new_store(&dir.path().join(name));
+        let first = import(&store, &tar, args);
+        let (stdout, stderr) = texts(&first);
+        assert!(first.status.success(), "{name}: run 1: {stderr}");
+        assert!(stdout.trim_end().ends_with(&format!(" {name}")), "{name}: the tag line: {stdout:?}");
+        assert_eq!(stderr, "", "{name}: run 1 prints no note");
+        let after = snapshot(&store);
+        let mut runs = Vec::new();
+        for run in 2..=4 {
+            let out = import(&store, &tar, args);
+            assert!(out.status.success(), "{name}: run {run}: {}", texts(&out).1);
+            assert!(snapshot(&store) == after, "{name}: run {run} changed the store");
+            runs.push(texts(&out));
+        }
+        let note = format!("note: tag {name} exists with the same tree; nothing was made\n");
+        for (i, (o, e)) in runs.iter().enumerate() {
+            assert_eq!(o, &stdout, "{name}: run {}: the same tag line as run 1", i + 2);
+            assert_eq!(e, &note, "{name}: run {}: the same-tree note only", i + 2);
+        }
+    }
+}
+
+/// A repeat on stdin (`-`) of an archive that a file import made: the input
+/// is read once (by the hash-only pass), and the result is the same as for
+/// the file. With `--tar-view`, so the view of stdin is compared too.
+#[test]
+fn a_repeat_on_stdin_reads_the_input_once() {
+    let _dog = common::watchdog("a_repeat_on_stdin_reads_the_input_once", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let file = dir.path().join("in.tar");
+    let input = system_tar(&src, &file);
+    let store = new_store(dir.path());
+    let first = import_ok(&store, &file, &["--tar-view", "--name", "base"]);
+    let after = snapshot(&store);
+    let args = [OsStr::new("import"), store.as_os_str(), OsStr::new("-"), OsStr::new("--tar-view"), OsStr::new("--name"), OsStr::new("base")];
+    let out = slicefs_in(&args, Some(&input));
+    let (stdout, stderr) = texts(&out);
+    assert!(out.status.success(), "import -: {stderr}");
+    assert_eq!(stdout, first, "the tag line of the file import");
+    assert_eq!(stderr, "note: tag base exists with the same tree; nothing was made\n");
+    assert!(snapshot(&store) == after, "the repeat on stdin changed the store");
+}
+
+/// The same name with an archive of another tree is refused with exit 1 and
+/// the #623 text, and writes nothing.
+#[test]
+fn same_name_other_tree_is_refused() {
+    let _dog = common::watchdog("same_name_other_tree_is_refused", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let tar = dir.path().join("in.tar");
+    system_tar(&src, &tar);
+    let other = put_file(dir.path(), "other.tar", &archive(&[file("x", b"x", 0o644, 1)]));
+    let store = new_store(dir.path());
+    import_ok(&store, &tar, &["--name", "base"]);
+    for args in [&["--name", "base"][..], &["--tar-view", "--name", "base"][..]] {
+        let err = import_refused(&store, &other, args);
+        assert_eq!(err, "slicefs import error: tag base is taken by another tree\n", "{args:?}");
+    }
+}
+
+/// `--tar-view` with the name of a tag of the same tree: a tag with no view
+/// is refused, and so is a tag whose view has other bytes of the same tree
+/// (bytes after the end blocks). Nothing is written. With no `--tar-view`
+/// the view is not compared.
+#[test]
+fn same_tree_other_view_is_refused() {
+    let _dog = common::watchdog("same_tree_other_view_is_refused", LIMIT);
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let one = dir.path().join("one.tar");
     let input = system_tar(&src, &one);
-    let other = put_file(dir.path(), "other.tar", &archive(&[file("x", b"x", 0o644, 1)]));
-    let store = dir.path().join("store");
-
-    let first = import_ok(&store, &one, &["--name", "rel"]);
-    let out = import(&store, &one, &["--name", "rel"]);
-    assert!(out.status.success(), "the same tree again: {}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), first, "it prints the tag that is there");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("exists with the same tree"), "it says so");
-    let out = import(&store, &other, &["--name", "rel"]);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "another tree fails: {err}");
-    assert!(err.contains("the name rel is taken"), "the NameTaken text: {err}");
-
-    // rel has no view: a --tar-view import of rel is refused.
-    let out = import(&store, &one, &["--tar-view", "--name", "rel"]);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "rel has no view: {err}");
-    assert!(err.contains("exists with the same tree but has no tar view; use another name"), "the cause: {err}");
-
-    // rv has the view of one.tar: the same bytes again are a success; the
-    // same tree with other bytes (a longer trailer) is refused.
-    import_ok(&store, &one, &["--tar-view", "--name", "rv"]);
-    import_ok(&store, &one, &["--tar-view", "--name", "rv"]);
     let mut longer = input.clone();
     longer.extend_from_slice(&[0u8; 512]);
     let longer = put_file(dir.path(), "longer.tar", &longer);
-    let out = import(&store, &longer, &["--tar-view", "--name", "rv"]);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "another view of the same tree: {err}");
-    assert!(err.contains("exists with the same tree but has another tar view; use another name"), "the cause: {err}");
-    assert!(root_tar(&store, "rv") == input, "rv did not change");
-    import_ok(&store, &longer, &["--name", "rv"]);
+    let store = new_store(dir.path());
+
+    import_ok(&store, &one, &["--name", "plain"]);
+    let err = import_refused(&store, &one, &["--tar-view", "--name", "plain"]);
+    assert_eq!(err, "slicefs import error: the tag plain exists with the same tree but has no tar view; use another name\n");
+
+    import_ok(&store, &one, &["--tar-view", "--name", "base"]);
+    let err = import_refused(&store, &longer, &["--tar-view", "--name", "base"]);
+    assert_eq!(err, "slicefs import error: the tag base exists with the same tree but has another tar view; use another name\n");
+    assert!(root_tar(&store, "base") == input, "base did not change");
+    let out = import(&store, &longer, &["--name", "base"]);
+    assert!(out.status.success(), "no --tar-view: the trees are compared only: {}", texts(&out).1);
+}
+
+/// Another name of the same tree makes the new tag, and a note names the
+/// tag that has the tree.
+#[test]
+fn other_name_same_tree_makes_a_tag_and_a_note() {
+    let _dog = common::watchdog("other_name_same_tree_makes_a_tag_and_a_note", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let src = source(dir.path());
+    let tar = dir.path().join("in.tar");
+    system_tar(&src, &tar);
+    let store = new_store(dir.path());
+    let first = import_ok(&store, &tar, &["--name", "base"]);
+    let out = import(&store, &tar, &["--name", "second"]);
+    let (stdout, stderr) = texts(&out);
+    assert!(out.status.success(), "{stderr}");
+    let (id, name) = stdout.trim_end().split_once(' ').unwrap_or_else(|| panic!("ID NAME: {stdout:?}"));
+    assert_eq!(name, "second", "{stdout:?}");
+    assert!(!first.starts_with(id), "a new tag: {stdout:?} {first:?}");
+    assert_eq!(stderr, "note: the tree is the same as tag base\n");
+    assert!(tags(&store).contains("second"), "the tag second is made");
+}
+
+/// `import` with no `--name` is a usage error (exit 2) that names the flag.
+#[test]
+fn import_needs_a_name() {
+    let _dog = common::watchdog("import_needs_a_name", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let tar = put_file(dir.path(), "in.tar", &archive(&[file("x", b"x", 0o644, 1)]));
+    let store = new_store(dir.path());
+    let before = snapshot(&store);
+    let out = import(&store, &tar, &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", texts(&out).1);
+    assert!(texts(&out).1.contains("--name <NAME>"), "{}", texts(&out).1);
+    assert!(snapshot(&store) == before, "a usage error writes nothing");
 }
 
 /// The canonical tar is a fixed point: `root tar` of a seeded tree, imported
@@ -581,13 +731,13 @@ fn a_canonical_tar_is_a_fixed_point() {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
-    let seeded = dir.path().join("seeded");
+    let seeded = new_store(&dir.path().join("seeded"));
     let out = slicefs(&[OsStr::new("seed"), seeded.as_os_str(), src.as_os_str(), OsStr::new("--name"), OsStr::new("s")]);
     assert!(out.status.success(), "seed: {}", String::from_utf8_lossy(&out.stderr));
     let canonical = root_tar(&seeded, "s");
     let file = put_file(dir.path(), "canonical.tar", &canonical);
 
-    let store = dir.path().join("store");
+    let store = new_store(dir.path());
     import_ok(&store, &file, &["--tar-view", "--name", "i"]);
     let (meta, cs, commit) = tree_of(&app, &store, "i");
     assert!(view_bytes(&cs, &commit.view.expect("a view")) == canonical, "the view is the input");
@@ -614,7 +764,7 @@ fn dedup_from_prints_the_base_counts() {
     let src = source(dir.path());
     let file = dir.path().join("in.tar");
     system_tar(&src, &file);
-    let store = dir.path().join("store");
+    let store = new_store(dir.path());
 
     let plain = import(&store, &file, &["--name", "a"]);
     assert!(plain.status.success(), "import a: {}", String::from_utf8_lossy(&plain.stderr));
@@ -649,7 +799,7 @@ fn a_directory_keeps_the_mtime_of_its_member() {
     members.push(file("big/f0", b"again", 0o644, 10));
     members.push(file("big/sub", b"file-sub", 0o644, 11));
     let tar = put_file(dir.path(), "mtime.tar", &archive(&members));
-    let store = dir.path().join("store");
+    let store = new_store(dir.path());
     import_ok(&store, &tar, &["--name", "m"]);
 
     let (meta, cs, _) = tree_of(&app, &store, "m");
@@ -681,7 +831,7 @@ fn special_members_are_imported() {
         other("pipe", EntryKind::Fifo, 0o640, 43),
     ]);
     let tar = put_file(dir.path(), "special.tar", &input);
-    let store = dir.path().join("store");
+    let store = new_store(dir.path());
     import_ok(&store, &tar, &["--name", "s"]);
 
     let (meta, _, _) = tree_of(&app, &store, "s");
@@ -729,7 +879,7 @@ fn hard_links_and_nested_replacements() {
         file("t", b"file-t", 0o644, 5),
     ]);
     let tar = put_file(dir.path(), "links.tar", &input);
-    let store = dir.path().join("store");
+    let store = new_store(dir.path());
     import_ok(&store, &tar, &["--name", "l"]);
 
     let (meta, cs, _) = tree_of(&app, &store, "l");
@@ -752,7 +902,7 @@ fn hard_links_and_nested_replacements() {
 fn members_that_the_tree_cannot_hold_fail_the_import() {
     let _dog = common::watchdog("members_that_the_tree_cannot_hold_fail_the_import", LIMIT);
     let dir = TempDir::new().unwrap();
-    let store = dir.path().join("store");
+    let store = new_store(dir.path());
     let good = put_file(dir.path(), "good.tar", &archive(&[file("ok.txt", b"ok", 0o644, 1)]));
     import_ok(&store, &good, &["--name", "base"]);
     let before = tags(&store);
@@ -795,7 +945,7 @@ fn members_that_the_tree_cannot_hold_fail_the_import() {
 fn big_tag(dir: &Path) -> (PathBuf, Vec<u8>) {
     let data = bytes(77, 2 << 20);
     let tar = put_file(dir, "big.tar", &archive(&[file("big.bin", &data, 0o644, 1)]));
-    let store = dir.join("store");
+    let store = new_store(dir);
     import_ok(&store, &tar, &["--tar-view", "--name", "big"]);
     (store, data)
 }

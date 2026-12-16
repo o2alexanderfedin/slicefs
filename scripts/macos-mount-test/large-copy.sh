@@ -19,12 +19,15 @@ B=${SLICEFS:-target/release/slicefs}
 SIZE=${SIZE:-1073741824}
 LIMIT=${RSS_LIMIT_MIB:-512}
 T=${STEP_TIMEOUT:-1800}
+. "$(dirname "$0")/../docker-linux-test/seed-flow.sh"
+# The mounts use the branch main of the seed flow.
+export SLICEFS_BRANCH=main
 [ -n "$WORK" ] && mkdir -p "$WORK"
 W=$(cd "${WORK:-$(mktemp -d)}" && pwd -P)/lc-$BK
 rm -rf "$W"; mkdir -p "$W/seed" "$W/mnt"
 echo "run dir: $W"
 echo s > "$W/seed/s.txt"
-$B seed "$W/store" "$W/seed" >/dev/null 2>&1 || { echo "seed failed"; echo "RESULT large-copy: FAIL"; exit 1; }
+seed_flow "$B" "$W/store" "$W/seed" base main >/dev/null 2>&1 || { echo "seed failed"; echo "RESULT large-copy: FAIL"; exit 1; }
 head -c "$SIZE" /dev/urandom > "$W/big.bin"
 
 MP=; S=

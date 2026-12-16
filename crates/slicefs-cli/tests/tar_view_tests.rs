@@ -104,28 +104,24 @@ fn fix_times(dir: &Path) {
     std::fs::File::open(dir).unwrap().set_times(when).unwrap();
 }
 
-/// Seed `src` into `store` with `--tar-view` when `view`, and `--name` when
-/// `name` is given.
-fn seed_into(app: &slicefs::App, dir: &Path, store: &Path, src: &Path, view: bool, name: Option<&str>) {
+/// Seed `src` into `store` as the tag `name`, with `--tar-view` when `view`.
+/// `store create` makes the store first when it is not there (an existing
+/// store of the default settings stays as it is).
+fn seed_into(app: &slicefs::App, dir: &Path, store: &Path, src: &Path, view: bool, name: &str) {
+    slicefs_cli::store_create::create(app, store, &slicefs_cli::store_create::Request::default()).expect("store create works");
     let opts = seed::SeedOptions {
         tar_view: view,
-        name: name.map(str::to_owned),
+        name: name.to_owned(),
         scratch: Some(dir.join("scratch")),
         ..seed::SeedOptions::default()
     };
     seed::run_seed_opts(app, store, src, &opts).expect("the seed works");
 }
 
-/// The node store of the head commit of a ref (the tag `tag`, else the branch
-/// of this host), its commit object key and the decoded commit object.
-fn head_of(app: &slicefs::App, store: &Path, tag: Option<&str>) -> (StoreIo, ObjectKey, Commit) {
-    let (io, engine) = match tag {
-        Some(t) => slicefs_cli::open::store_io_read_tag(app, store, t, false).expect("the tag opens"),
-        None => {
-            let (io, c) = slicefs_cli::open::store_io_read_branch(app, store, &common::branch()).expect("the branch opens");
-            (io, c.expect("the seed made a commit"))
-        }
-    };
+/// The node store of the commit of the tag `tag`, its commit object key and
+/// the decoded commit object.
+fn head_of(app: &slicefs::App, store: &Path, tag: &str) -> (StoreIo, ObjectKey, Commit) {
+    let (io, engine) = slicefs_cli::open::store_io_read_tag(app, store, tag, false).expect("the tag opens");
     let head = metadata::commit::read_head(io.store(), &engine).expect("the head commit reads");
     let commit = Commit::decode(&get_object(io.store(), &head.commit).unwrap()).expect("the commit object decodes");
     (io, head.commit, commit)
@@ -186,8 +182,7 @@ fn extract_and_check(dir: &Path, archive: &[u8], src: &Path) {
 /// D-1: `seed --tar-view` stores a view that the head commit object links;
 /// its bytes are the bytes of a fresh canonical stream of the same tree, and
 /// the system tar extracts them. The view names every chunk of `big.bin` by
-/// its ID. Both seed paths: the branch of this host (a new store) and a new
-/// tag (the lean writer of `--name`).
+/// its ID. The seed has one path: the lean writer of the tag `--name`.
 #[test]
 fn the_stored_view_equals_a_fresh_stream() {
     let _dog = common::watchdog("the_stored_view_equals_a_fresh_stream", LIMIT);
@@ -195,27 +190,25 @@ fn the_stored_view_equals_a_fresh_stream() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
 
-    for tag in [None, Some("t")] {
-        let store = dir.path().join(format!("store-{}", tag.unwrap_or("branch")));
-        seed_into(&app, dir.path(), &store, &src, true, tag);
-        let (io, _, commit) = head_of(&app, &store, tag);
-        let view = commit.view.unwrap_or_else(|| panic!("{tag:?}: the head commit links a view"));
-        assert_eq!(view.kind, VIEW_TAR_V1);
-        let cs = Arc::clone(io.store());
-        let stored = view_bytes(&cs, &view);
-        let big = content_key(head_of(&app, &store, tag).0, &commit, b"a/big.bin");
-        let fresh = stream_of(io, &commit);
-        assert!(stored == fresh, "{tag:?}: the view ({} bytes) is the fresh stream ({} bytes)", stored.len(), fresh.len());
-        extract_and_check(&dir.path().join(format!("x-{}", tag.unwrap_or("branch"))), &stored, &src);
+    let store = dir.path().join("store");
+    seed_into(&app, dir.path(), &store, &src, true, "t");
+    let (io, _, commit) = head_of(&app, &store, "t");
+    let view = commit.view.expect("the commit of the tag links a view");
+    assert_eq!(view.kind, VIEW_TAR_V1);
+    let cs = Arc::clone(io.store());
+    let stored = view_bytes(&cs, &view);
+    let big = content_key(head_of(&app, &store, "t").0, &commit, b"a/big.bin");
+    let fresh = stream_of(io, &commit);
+    assert!(stored == fresh, "the view ({} bytes) is the fresh stream ({} bytes)", stored.len(), fresh.len());
+    extract_and_check(&dir.path().join("x"), &stored, &src);
 
-        // The view shares the chunks of the files: every chunk of big.bin is
-        // a level-0 entry of the view, with its length.
-        let in_view: BTreeSet<(ObjectId, u64)> = entries(&cs, to_id(&view.root)).into_iter().collect();
-        let of_big = entries(&cs, to_id(&big));
-        assert!(of_big.len() >= 3, "big.bin has {} chunks", of_big.len());
-        for e in &of_big {
-            assert!(in_view.contains(e), "{tag:?}: the chunk {:?} of big.bin is in the view by ID", e.0);
-        }
+    // The view shares the chunks of the files: every chunk of big.bin is a
+    // level-0 entry of the view, with its length.
+    let in_view: BTreeSet<(ObjectId, u64)> = entries(&cs, to_id(&view.root)).into_iter().collect();
+    let of_big = entries(&cs, to_id(&big));
+    assert!(of_big.len() >= 3, "big.bin has {} chunks", of_big.len());
+    for e in &of_big {
+        assert!(in_view.contains(e), "the chunk {:?} of big.bin is in the view by ID", e.0);
     }
 }
 
@@ -228,8 +221,8 @@ fn a_seed_without_tar_view_has_no_view() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    seed_into(&app, dir.path(), &store, &src, false, None);
-    let (io, key, commit) = head_of(&app, &store, None);
+    seed_into(&app, dir.path(), &store, &src, false, "t");
+    let (io, key, commit) = head_of(&app, &store, "t");
     assert!(commit.view.is_none(), "no view");
     let raw = get_object(io.store(), &key).unwrap();
     assert_eq!(raw[18], 1, "the commit object is version 1");
@@ -252,7 +245,8 @@ fn root_tar(store: &Path, sel: &str, args: &[&OsStr]) -> Vec<u8> {
 
 /// `root tar` of a tag with a view writes the stored bytes of the view: to
 /// the file of `-o`, to stdout with no `-o`, and to stdout with `-o -`. The
-/// seed and the command run through the binary (`seed --tar-view --name`).
+/// store, the seed and the command run through the binary (`store create`,
+/// `seed --tar-view --name`).
 /// A ref that is not there fails and leaves no output file.
 #[test]
 fn root_tar_writes_the_stored_view() {
@@ -261,10 +255,17 @@ fn root_tar_writes_the_stored_view() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
+    let made = slicefs(&[OsStr::new("store"), OsStr::new("create"), store.as_os_str()]);
+    assert!(made.status.success(), "store create: {}", String::from_utf8_lossy(&made.stderr));
     let seeded = slicefs(&[OsStr::new("seed"), store.as_os_str(), src.as_os_str(), OsStr::new("--tar-view"), OsStr::new("--name"), OsStr::new("v")]);
     assert!(seeded.status.success(), "seed: {}", String::from_utf8_lossy(&seeded.stderr));
+    // The same seed again is a success that makes nothing (#623).
+    let again = slicefs(&[OsStr::new("seed"), store.as_os_str(), src.as_os_str(), OsStr::new("--tar-view"), OsStr::new("--name"), OsStr::new("v")]);
+    assert!(again.status.success(), "seed again: {}", String::from_utf8_lossy(&again.stderr));
+    assert_eq!(String::from_utf8_lossy(&again.stderr), "note: tag v exists with the same tree; nothing was made\n");
+    assert_eq!(again.stdout, seeded.stdout, "the line of the tag that was there");
 
-    let (io, _, commit) = head_of(&app, &store, Some("v"));
+    let (io, _, commit) = head_of(&app, &store, "v");
     let view = commit.view.expect("the seed of the binary stored a view");
     let stored = view_bytes(io.store(), &view);
 
@@ -296,9 +297,9 @@ fn root_tar_streams_a_commit_with_no_view() {
 
     for (with_view, from) in [(false, slicefs_cli::roots::TarFrom::Stream), (true, slicefs_cli::roots::TarFrom::View)] {
         let store = dir.path().join(format!("store-{with_view}"));
-        seed_into(&app, dir.path(), &store, &src, with_view, None);
-        slicefs_cli::roots::clone(&app, &store, &common::branch(), Some("t"), metadata::names::RefKind::Tag, false).unwrap();
-        let (io, _, commit) = head_of(&app, &store, Some("t"));
+        seed_into(&app, dir.path(), &store, &src, with_view, "t");
+        slicefs_cli::roots::clone(&app, &store, "t", Some(&common::branch()), metadata::names::RefKind::Branch, false).unwrap();
+        let (io, _, commit) = head_of(&app, &store, "t");
         assert_eq!(commit.view.is_some(), with_view);
         let fresh = stream_of(io, &commit);
         for sel in ["t".to_owned(), common::branch()] {
@@ -322,19 +323,19 @@ fn a_view_into_a_store_with_data() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    seed_into(&app, dir.path(), &store, &src, true, Some("a"));
+    seed_into(&app, dir.path(), &store, &src, true, "a");
     let deduped = seed::SeedOptions {
         tar_view: true,
-        name: Some("b".to_owned()),
+        name: "b".to_owned(),
         dedup_from: vec!["a".to_owned()],
         scratch: Some(dir.path().join("scratch")),
         ..seed::SeedOptions::default()
     };
     seed::run_seed_opts(&app, &store, &src, &deduped).expect("the seed with --dedup-from works");
-    seed_into(&app, dir.path(), &store, &src, true, Some("c"));
-    let (_, _, first) = head_of(&app, &store, Some("a"));
+    seed_into(&app, dir.path(), &store, &src, true, "c");
+    let (_, _, first) = head_of(&app, &store, "a");
     for tag in ["a", "b", "c"] {
-        let (io, _, commit) = head_of(&app, &store, Some(tag));
+        let (io, _, commit) = head_of(&app, &store, tag);
         let view = commit.view.unwrap_or_else(|| panic!("{tag}: the commit links a view"));
         assert_eq!(view.root, first.view.unwrap().root, "{tag}: the same tree gives the same view");
         let mut out = Vec::new();
@@ -355,15 +356,16 @@ fn a_named_view_seed_refuses_a_tag_with_no_view() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
+    slicefs_cli::store_create::create(&app, &store, &slicefs_cli::store_create::Request::default()).unwrap();
     let seed_named = |view: bool, name: &str| {
-        let opts = seed::SeedOptions { tar_view: view, name: Some(name.to_owned()), scratch: Some(dir.path().join("scratch")), ..seed::SeedOptions::default() };
+        let opts = seed::SeedOptions { tar_view: view, name: name.to_owned(), scratch: Some(dir.path().join("scratch")), ..seed::SeedOptions::default() };
         seed::run_seed_opts(&app, &store, &src, &opts).map(drop).map_err(|e| e.to_string())
     };
     seed_named(false, "x").expect("the first seed of x works");
     let err = seed_named(true, "x").expect_err("x has no view: a --tar-view seed of x is refused");
     assert!(err.contains("exists with the same tree but has no tar view"), "the message names the cause: {err}");
     assert!(err.contains("use another name"), "the message names the way out: {err}");
-    assert!(head_of(&app, &store, Some("x")).2.view.is_none(), "the tag x does not change");
+    assert!(head_of(&app, &store, "x").2.view.is_none(), "the tag x does not change");
     seed_named(false, "x").expect("without --tar-view, a taken name of the same tree is a success");
 
     seed_named(true, "y").expect("a new name with a view works");
@@ -382,10 +384,10 @@ fn two_seeds_give_the_same_view() {
     let mut views = Vec::new();
     for n in 0..2 {
         let store = dir.path().join(format!("store-{n}"));
-        seed_into(&app, dir.path(), &store, &src, true, None);
-        let (_, _, commit) = head_of(&app, &store, None);
+        seed_into(&app, dir.path(), &store, &src, true, "t");
+        let (_, _, commit) = head_of(&app, &store, "t");
         let root = commit.view.expect("a view").root;
-        views.push((root, root_tar(&store, &common::branch(), &[])));
+        views.push((root, root_tar(&store, "t", &[])));
     }
     assert_eq!(views[0].0, views[1].0, "the same view root ID");
     assert!(views[0].1 == views[1].1, "the same root tar bytes ({} and {})", views[0].1.len(), views[1].1.len());
@@ -439,8 +441,8 @@ fn a_round_keeps_the_seed_view() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    seed_into(&app, dir.path(), &store, &src, true, Some("t"));
-    let (io, _, commit) = head_of(&app, &store, Some("t"));
+    seed_into(&app, dir.path(), &store, &src, true, "t");
+    let (io, _, commit) = head_of(&app, &store, "t");
     let view = commit.view.expect("a view");
     let stored = view_bytes(io.store(), &view);
     let all: Vec<ObjectId> = entries(io.store(), to_id(&view.root)).into_iter().map(|(id, _)| id).collect();
@@ -551,7 +553,7 @@ mod s3 {
         let app = common::builder(config).backend(Arc::new(StubBackend { url: stub.url.clone() })).build().unwrap();
         let store = PathBuf::from("s3://views/store");
         let src = source(dir.path());
-        seed_into(&app, dir.path(), &store, &src, true, Some("v"));
+        seed_into(&app, dir.path(), &store, &src, true, "v");
         let _ = stub.seen_with_class();
 
         // One read of the store header alone: which GETs belong to it.
@@ -575,7 +577,7 @@ mod s3 {
         assert_eq!(c["snap_get"], 1, "one GET of the snapshot object: {seen:?}");
         assert_eq!(c["pack_table_get"], 0, "no GET of a pack table: {seen:?}");
 
-        let (io, _, commit) = head_of(&app, &store, Some("v"));
+        let (io, _, commit) = head_of(&app, &store, "v");
         assert!(out == stream_of(io, &commit), "the view is the canonical stream");
     }
 }

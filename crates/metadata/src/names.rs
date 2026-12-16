@@ -877,6 +877,22 @@ impl RefMap {
         Ok(out)
     }
 
+    /// The engine names of the branch space: each branch and temporary
+    /// branch, also one with no commit (a writer made its record with a
+    /// lease, and [`RefMap::list`] does not have it), in the order of the
+    /// names. A deleted branch is not there; a `sys/` name is no ref and is
+    /// not there either.
+    pub fn branch_names(&self) -> Result<Vec<String>, RefError> {
+        let mut out = Vec::new();
+        self.each_name(true, "", &mut |name| {
+            if kind_of(true, name).is_some() {
+                out.push(name.to_owned());
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     /// Every kind.
     pub fn list_all(&self) -> Result<Vec<RefInfo>, RefError> {
         self.list(&[RefKind::Branch, RefKind::Tag, RefKind::Pin, RefKind::Temp])
@@ -890,9 +906,27 @@ impl RefMap {
     }
 
     /// True when a writer holds the lease of the branch `info` now (a mount).
-    /// A tag or a pin has no writer.
-    pub fn is_leased(&self, info: &RefInfo) -> bool {
-        matches!(info.kind, RefKind::Branch | RefKind::Temp) && self.store.branch_leased(&info.engine_name).unwrap_or(false)
+    /// A tag or a pin has no writer. A lease record that does not read is an
+    /// error, not "no lease" ([`RefMap::branch_leased`]).
+    pub fn is_leased(&self, info: &RefInfo) -> Result<bool, RefError> {
+        match info.kind {
+            RefKind::Branch | RefKind::Temp => self.branch_leased(&info.engine_name),
+            RefKind::Tag | RefKind::Pin => Ok(false),
+        }
+    }
+
+    /// True when a writer holds the lease of the branch with the engine name
+    /// `engine_name` now (a mount). A branch with no commit counts too: the
+    /// record of the branch has the lease. False when the branch space has no
+    /// record of the name (or the branch was deleted). Any other failed read
+    /// (a backend error, a damaged record) is an error: a guard that reads it
+    /// as "no lease" lets a run go on beside a live writer.
+    pub fn branch_leased(&self, engine_name: &str) -> Result<bool, RefError> {
+        match self.store.branch_leased(engine_name) {
+            Ok(leased) => Ok(leased),
+            Err(storage_engine::Error::NotFound) => Ok(false),
+            Err(e) => Err(RefError::Failed(format!("the lease of the branch {engine_name} cannot be read: {e}"))),
+        }
     }
 
     /// The writer that holds the lease of the branch `info` now (a mount, or an
@@ -925,22 +959,31 @@ impl RefMap {
     fn end_leases(&self, infos: &[&RefInfo], watch: bool) -> Result<Vec<bool>, RefError> {
         let mut out = vec![true; infos.len()];
         let branches: Vec<usize> = (0..infos.len()).filter(|n| matches!(infos[*n].kind, RefKind::Branch | RefKind::Temp)).collect();
-        let Some(home) = &self.lease_home else {
-            for n in branches {
-                out[n] = !self.is_leased(infos[n]);
-            }
-            return Ok(out);
-        };
         let names: Vec<&str> = branches.iter().map(|n| infos[*n].engine_name.as_str()).collect();
-        let ended = match watch {
-            true => BranchLog::end_dead_leases(&self.store, &names, &**home, Some(self.node_id), self.on_wait.clone()),
-            false => BranchLog::end_dead_leases_now(&self.store, &names, &**home, Some(self.node_id)),
-        }
-        .map_err(|e| RefError::Failed(e.to_string()))?;
+        let ended = self.end_branch_leases(&names, watch)?;
         for (n, done) in branches.into_iter().zip(ended) {
             out[n] = done;
         }
         Ok(out)
+    }
+
+    /// [`RefMap::end_dead`] for the branches with the engine names `names`
+    /// (branches or temporary branches), also a branch with no commit, which
+    /// has a lease and no ref (no listing has it). True for each name that
+    /// has no writer after the call.
+    pub fn end_dead_branches(&self, names: &[&str]) -> Result<Vec<bool>, RefError> {
+        self.end_branch_leases(names, true)
+    }
+
+    fn end_branch_leases(&self, names: &[&str], watch: bool) -> Result<Vec<bool>, RefError> {
+        let Some(home) = &self.lease_home else {
+            return names.iter().map(|n| self.branch_leased(n).map(|leased| !leased)).collect();
+        };
+        match watch {
+            true => BranchLog::end_dead_leases(&self.store, names, &**home, Some(self.node_id), self.on_wait.clone()),
+            false => BranchLog::end_dead_leases_now(&self.store, names, &**home, Some(self.node_id)),
+        }
+        .map_err(|e| RefError::Failed(e.to_string()))
     }
 
     fn get(&self, kind: RefKind, engine_name: &str) -> Result<RefInfo, RefError> {
@@ -1085,67 +1128,78 @@ impl RefMap {
         }
     }
 
-    /// #621: the live root that has the tree `tree`, which an unnamed seed
-    /// gives instead of a new tag. Such a root is what a seed makes: a tag,
-    /// or a branch whose last commit has a snapshot object (a seed made it),
-    /// and its note reads. A deleted ref is not listed. A pin or a temporary
-    /// branch does not count: it is no published snapshot, and the expiry
-    /// pass deletes it at its end time. A branch that a writer holds now (a
-    /// mount) does not count: the writer can change its tree at any time.
-    /// With `view`, the commit must also link a view whose root is `view`.
-    ///
-    /// The order is fixed: the tags first (a tag never changes), then the
-    /// branches, each kind from the lowest ID (the oldest). It reads the
-    /// commit object of each root in that order until one matches, with no
-    /// walk of a tree. A root whose commit does not read (deleted or moved
-    /// during the look) is passed over: then a new tag is made.
-    pub fn same_tree_root(&self, tree: &ObjectKey, view: Option<&ObjectKey>) -> Result<Option<RefInfo>, RefError> {
-        for kind in [RefKind::Tag, RefKind::Branch] {
-            let branch = kind == RefKind::Branch;
-            for info in self.list(&[kind])? {
-                if info.damaged.is_some() || (branch && (info.head.snap.is_none() || self.is_leased(&info))) {
-                    continue;
-                }
-                let reader = match branch {
-                    true => Reader::open_branch(&self.store, &info.engine_name, false),
-                    false => Reader::open_tag(&self.store, &info.engine_name, false),
-                };
-                let Ok(reader) = reader else {
-                    continue;
-                };
-                let theirs = commit_of(&reader, &ObjectKey(reader.commit().root.0));
-                let _ = reader.close();
-                let Ok(theirs) = theirs else {
-                    continue;
-                };
-                if theirs.tree == *tree && view.is_none_or(|v| theirs.view.as_ref().is_some_and(|w| w.root == *v)) {
-                    return Ok(Some(info));
-                }
+    /// #623: the oldest live tag whose commit has the tree `tree` (its view
+    /// is not compared): the tag that the note of a new tag of that tree
+    /// names. From the lowest ID, one commit-object read per tag until one
+    /// matches, no walk of a tree; a damaged tag, or a tag whose commit does
+    /// not read (deleted or moved during the look), is passed over.
+    pub fn oldest_tag_of_tree(&self, tree: &ObjectKey) -> Result<Option<RefInfo>, RefError> {
+        for info in self.list(&[RefKind::Tag])? {
+            if info.damaged.is_some() {
+                continue;
+            }
+            let Ok(reader) = Reader::open_tag(&self.store, &info.engine_name, false) else {
+                continue;
+            };
+            let theirs = commit_of(&reader, &ObjectKey(reader.commit().root.0));
+            let _ = reader.close();
+            if theirs.is_ok_and(|c| c.tree == *tree) {
+                return Ok(Some(info));
             }
         }
         Ok(None)
     }
 
-    /// What the live tag `engine_name` is to a new tag of the tree `tree`.
-    fn taken_tag(&self, engine_name: &str, tree: &ObjectKey) -> Result<Taken, RefError> {
+    /// What holds the tag name `engine_name` now (#623). `Free`: the tag
+    /// space has no record of the name. `Tag`: a live tag
+    /// whose note and commit object read, with that commit object (its tree
+    /// and view). `Taken`: every other holder: a deleted tag whose name the
+    /// collector has not freed yet (its grace time), a `pin/` name, or a tag
+    /// that was deleted during the look. A tag whose note does not read (or
+    /// names another kind), or whose commit object is missing, damaged or no
+    /// commit, is a `Failed` error that names the tag (damage of the store,
+    /// not a taken name), and so is a backend error. It reads the commit object of the tag only,
+    /// with no walk of its tree, and takes no hold. A `sys/` name is `Free` here: it is no ref, and
+    /// [`check_user_name`] refuses it before a caller gets here.
+    pub fn look_tag(&self, engine_name: &str) -> Result<TagLook, RefError> {
         let Some(info) = self.info(false, engine_name)? else {
-            return Ok(Taken::Free);
+            // A deleted tag in its grace time holds its name: a publish of
+            // the name would fail after the build.
+            let held = kind_of(false, engine_name).is_some() && self.store.name_held(engine_name).map_err(|e| engine_err(e, engine_name))?;
+            return Ok(if held { TagLook::Taken } else { TagLook::Free });
         };
-        if info.kind != RefKind::Tag || info.damaged.is_some() {
-            return Ok(Taken::Other);
+        if info.kind != RefKind::Tag {
+            return Ok(TagLook::Taken);
+        }
+        // A note that does not read is damage of the store too.
+        if let Some(why) = &info.damaged {
+            return Err(RefError::Failed(format!("the tag {engine_name}: its note does not read: {why}")));
         }
         let reader = match Reader::open_tag(&self.store, engine_name, false) {
             Ok(r) => r,
             // It was deleted after the look: the name stays taken.
-            Err(storage_engine::Error::NotFound) => return Ok(Taken::Other),
+            Err(storage_engine::Error::NotFound) => return Ok(TagLook::Taken),
             Err(e) => return Err(RefError::Failed(format!("the tag {engine_name}: {e}"))),
         };
-        let theirs = tree_of(&reader, &info.commit_key());
+        let key = info.commit_key();
+        let got = reader.get(&ObjectId(key.0));
         let _ = reader.close();
-        match theirs? == *tree {
-            true => Ok(Taken::Same(Box::new(info))),
-            false => Ok(Taken::Other),
-        }
+        // A commit object that is missing, damaged or no commit is damage of
+        // the store: an error that names the tag, not a taken name.
+        let bytes = got.map_err(|e| RefError::Failed(format!("the tag {engine_name}: its commit {} cannot be read: {e}", key.to_hex())))?;
+        let commit = crate::commit::Commit::decode(&bytes)
+            .map_err(|e| RefError::Failed(format!("the tag {engine_name}: the object {} is not a commit: {e}", key.to_hex())))?;
+        Ok(TagLook::Tag(Box::new(info), Box::new(commit)))
+    }
+
+    /// What the live tag `engine_name` is to a new tag of the tree `tree`:
+    /// [`RefMap::look_tag`], with the tree of the tag compared.
+    fn taken_tag(&self, engine_name: &str, tree: &ObjectKey) -> Result<Taken, RefError> {
+        Ok(match self.look_tag(engine_name)? {
+            TagLook::Free => Taken::Free,
+            TagLook::Tag(info, commit) if commit.tree == *tree => Taken::Same(info),
+            TagLook::Tag(..) | TagLook::Taken => Taken::Other,
+        })
     }
 
     /// The D-6 rule around `make`, which makes the tag `engine_name` of the
@@ -1413,17 +1467,13 @@ pub struct RefCopy<'a> {
 impl RefCopy<'_> {
     /// Makes the ref `src` of the other store here: the same engine name, the
     /// note of `src` as it is (it holds no object key), at the commit object
-    /// `commit` (the copy of the commit of `src`). A branch, a tag or a pin is
-    /// copied; a temporary branch is not a kept ref. A tag gets a new snapshot
+    /// `commit` (the copy of the commit of `src`). A branch, a tag, a pin or a
+    /// temporary branch is copied. A tag gets a new snapshot
     /// object, made from the objects of this store (D-06: no key of the hash
     /// of the source stays); a branch and a pin get none. A name that is there
     /// is not changed: it is [`Copied::Same`] or [`Copied::Differs`].
     pub fn copy(&self, src: &RefInfo, commit: ObjectKey) -> Result<Copied, RefError> {
-        let branch = match src.kind {
-            RefKind::Branch => true,
-            RefKind::Tag | RefKind::Pin => false,
-            RefKind::Temp => return Err(RefError::Failed(format!("{} is a temporary branch: it is not copied", src.engine_name))),
-        };
+        let branch = matches!(src.kind, RefKind::Branch | RefKind::Temp);
         if let Some(there) = self.map.info(branch, &src.engine_name)? {
             let same = there.commit_key() == commit && there.head.note == src.head.note;
             return Ok(if same { Copied::Same } else { Copied::Differs });
@@ -1444,9 +1494,21 @@ fn engine_name_of(props: &Props) -> String {
     props.name.clone().unwrap_or_else(|| props.id.to_string())
 }
 
+/// What holds a tag name ([`RefMap::look_tag`]).
+#[derive(Debug)]
+pub enum TagLook {
+    /// The tag space has no record of the name.
+    Free,
+    /// A live tag, with its decoded commit object (tree and view).
+    Tag(Box<RefInfo>, Box<crate::commit::Commit>),
+    /// Any other holder: a deleted tag in its grace time, a `pin/` name, or
+    /// a tag deleted during the look.
+    Taken,
+}
+
 /// What the live tag of a name is to a new tag of a tree (D-6).
 enum Taken {
-    /// No live tag has the name (a deleted tag can still hold it).
+    /// The tag space has no record of the name.
     Free,
     /// A live tag of the same tree.
     Same(Box<RefInfo>),

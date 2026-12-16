@@ -114,6 +114,7 @@ crates/object-core/src/extsort[.]rs@*@*@host-local@the run files of the external
 crates/slicefs/src/spill_map[.]rs@*@*@host-local@the run files of a spill map, host scratch
 crates/slicefs/src/tar/tree[.]rs@-|flush|read@*@host-local@the path log of the hard links of a tar walk, host scratch
 crates/slicefs/src/seed[.]rs@store_view@*@host-local@the scratch folder of the tar walk of a seed view (removed at the end), host scratch
+crates/slicefs/src/seed[.]rs@repeat@*@host-local@the private scratch folder of the kept nodes of a seed repeat (new for each run, mode 0700, removed at the end), host scratch
 crates/slicefs/src/roots[.]rs@tar_of_commit@tempfile::Builder::new[(][)][.]prefix[(]@host-local@the scratch folder of the tar walk of root tar (removed at the end), host scratch
 crates/storage-engine/src/snapshot[.]rs@*@*@host-local@the spool file and scratch files of a snapshot object build, host scratch
 crates/storage-engine/src/snap_make[.]rs@make_keeping@*@host-local@the spool file of the snapshot object of a commit, host scratch, read back and sent to the backend
@@ -124,6 +125,7 @@ crates/storage-s3/src/shared[.]rs|crates/storage-engine/src/conformance/sim[.]rs
 crates/metadata/src/rehash/map[.]rs@*@*@host-local@the rehash map, host scratch
 crates/chunk-store/src/engine[.]rs@prepare@create_dir_all[(]&store[.]scratch[)]@host-local@the scratch dir of the chunk store
 crates/chunk-store/src/engine[.]rs@drop@remove_dir_all[(]dir[)]@host-local@the scratch dir of the chunk store
+crates/chunk-store/src/hash_only[.]rs@*@*@host-local@the kept objects of a hash-only front (host scratch, removed on drop)
 crates/slicefs/src/open[.]rs@remove_rehash_tmp@*@host-local@the rehash temp dir in the journal folder (D8)
 crates/slicefs/src/rehash[.]rs@remove_tmp@*@host-local@the rehash temp dir in the journal folder (D8)
 crates/slicefs/src/rehash[.]rs@dry_run@tempfile::Builder::new[(][)][.]prefix[(]@host-local@the temp dir of a dry run, host scratch

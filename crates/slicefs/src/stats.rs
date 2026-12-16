@@ -205,7 +205,12 @@ fn header_fields(opened: &crate::header::Opened) -> (Option<u32>, FlagSets, &'st
 fn has_writer(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path) -> Result<bool, Box<dyn std::error::Error>> {
     let refs = crate::open::ref_map(app, store_path)?;
     let branches = refs.list(&[metadata::names::RefKind::Branch, metadata::names::RefKind::Temp]).map_err(|e| format!("failed to list the refs: {e}"))?;
-    Ok(branches.iter().any(|info| refs.is_leased(info)))
+    for info in &branches {
+        if refs.is_leased(info)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The bytes and the count of the packs of `store`, from the pack list of the
@@ -665,15 +670,17 @@ mod tests {
     // ── store header ─────────────────────────────────────────────────────────
 
     /// A store seeded from one small file, with `lines` added to its header.
+    /// The seed and the clone write, so they run on services that know the
+    /// test flag `test-ro-feature` (a header is a create-once tag).
     fn seeded_with(lines: &str) -> TempDir {
-        let app = crate::App::new(crate::Config::default()).unwrap();
+        let app = crate::App::builder(crate::Config::default()).known_flag("test-ro-feature").build().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("a.txt"), b"hello").unwrap();
         let store = dir.path().join("store");
         let lines: Vec<String> = lines.lines().map(str::to_string).collect();
-        crate::seed::run_seed_full(&app, &store, &src, None, None, None, &lines).unwrap();
+        crate::test_flow::create_seed_clone_full(&app, &store, &src, "base", None, None, None, &lines).unwrap();
         dir
     }
 
@@ -720,7 +727,7 @@ mod tests {
         std::fs::write(src.join("a.txt"), b"hello").unwrap();
         let store = dir.path().join("store");
         let p = chunk_store::ChunkProfile::new(16384, 65536, 262144).unwrap();
-        crate::seed::run_seed_with(&app, &store, &src, None, Some(p)).unwrap();
+        crate::test_flow::create_seed_clone_with(&app, &store, &src, "base", None, Some(p)).unwrap();
         let stats = store_stats(&app, &store).unwrap();
         assert_eq!(stats.chunk_profile, p);
         let text = human_stats(&stats);

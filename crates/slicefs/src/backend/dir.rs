@@ -51,25 +51,13 @@ pub fn looks_like_store(dir: &Path) -> bool {
     ["pack", "name", "branch"].iter().any(|d| dir.join(d).is_dir()) || dir.join(FORMAT_FILE).is_file()
 }
 
-/// True when each entry of `dir` is one of the [`STORE_DIRS`] and a
-/// directory. A missing `dir` is an error. For `header::only_engine_leftovers`
-/// (a rehash target that a crash left).
-pub fn only_store_dirs(dir: &Path) -> std::io::Result<bool> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() || !STORE_DIRS.iter().any(|d| entry.file_name() == *d) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// True when each entry of `dir` is one of the [`STORE_DIRS`] (a directory)
 /// or the lock file `lock-<space>` of one of them (a file that the engine
 /// makes beside each space). A missing `dir` is an error. It only lists
 /// `dir`, so it makes nothing. For `store create`: such a directory is a
 /// store or a create that runs now or that a crash stopped; any other entry
-/// is somebody's own.
+/// is somebody's own. For `header::only_engine_leftovers` too (a rehash
+/// target that a crash left).
 pub fn only_engine_entries(dir: &Path) -> std::io::Result<bool> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -143,13 +131,6 @@ mod tests {
     use super::*;
     use crate::header::FORMAT_FILE;
 
-    /// The names of the entries of `dir`, sorted.
-    fn entries(dir: &Path) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        v.sort();
-        v
-    }
-
     /// The old format line: the first line of the FORMAT file (at most 256
     /// bytes), `None` with no file; another read error is an error.
     #[test]
@@ -193,25 +174,6 @@ mod tests {
         let g = tempfile::TempDir::new().unwrap();
         std::fs::create_dir(g.path().join(FORMAT_FILE)).unwrap();
         assert!(!looks_like_store(g.path()), "a FORMAT directory is no FORMAT file");
-    }
-
-    /// The engine-dir check: true when each entry is a directory of the
-    /// engine; false for any other entry; a missing directory is an error.
-    #[test]
-    fn only_the_engine_directories_pass_the_leftover_check() {
-        let d = tempfile::TempDir::new().unwrap();
-        assert!(only_store_dirs(d.path()).unwrap(), "an empty directory");
-        for name in STORE_DIRS {
-            std::fs::create_dir(d.path().join(name)).unwrap();
-        }
-        assert!(only_store_dirs(d.path()).unwrap(), "{:?}", entries(d.path()));
-        std::fs::create_dir(d.path().join("mine")).unwrap();
-        assert!(!only_store_dirs(d.path()).unwrap(), "another directory");
-        let f = tempfile::TempDir::new().unwrap();
-        std::fs::write(f.path().join("pack"), b"").unwrap();
-        assert!(!only_store_dirs(f.path()).unwrap(), "a file with the name of an engine directory");
-        assert!(only_store_dirs(&f.path().join("missing")).is_err());
-        assert!(only_store_dirs(&f.path().join("pack")).is_err(), "a file is no directory");
     }
 
     /// The empty check: a missing and an empty directory are empty; a

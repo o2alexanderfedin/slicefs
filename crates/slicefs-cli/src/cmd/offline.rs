@@ -17,9 +17,9 @@ const IMPORT_READ_BUF: usize = 64 << 10;
 /// `config.gc` for the flags that the user did not give.
 pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
     match command {
-        Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from, jobs, tar_view } => {
+        Cmd::Seed { store, source_dir, name, dedup_from, jobs, tar_view } => {
             let jobs = jobs.map(usize::from);
-            let opts = seed::SeedOptions { hash, profile: chunk_profile, salt: boundary_salt, lines: format_line, name, dedup_from, jobs, tar_view, ..seed::SeedOptions::default() };
+            let opts = seed::SeedOptions { name, dedup_from, jobs, tar_view, ..seed::SeedOptions::default() };
             if let Err(e) = seed::run_seed_opts(app, &store, &source_dir, &opts) {
                 fail(json, "seed", &e, 1);
             }

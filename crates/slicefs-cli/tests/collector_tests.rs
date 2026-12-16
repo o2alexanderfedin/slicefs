@@ -168,7 +168,7 @@ fn seeded_on(app: &slicefs::App, dir: &Path) -> PathBuf {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.join("store");
-    slicefs_cli::seed::run_seed(app, &store, &src, None).unwrap();
+    slicefs_cli::test_flow::create_seed_clone(app, &store, &src, "base", None).unwrap();
     store
 }
 
@@ -506,7 +506,7 @@ fn gc_keeps_every_ref_on_a_sha256_store_with_16mib_chunks() {
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.path().join("store");
     let profile = content::parse_chunk_profile("1024/4096/16384").unwrap();
-    slicefs_cli::seed::run_seed_full(&app, &store, &src, Some("sha256"), Some(profile), None, &[]).unwrap();
+    slicefs_cli::test_flow::create_seed_clone_with(&app, &store, &src, "base", Some("sha256"), Some(profile)).unwrap();
     let on_a = || StartArgs { branch: Some("a".into()), ..StartArgs::default() };
 
     mounted(&store, on_a(), |s| {

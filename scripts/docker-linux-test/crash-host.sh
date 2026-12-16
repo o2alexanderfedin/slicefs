@@ -47,8 +47,9 @@ esac
 
 # /src in the container has no usable .git in a worktree, so the host gives
 # the revision and the hash of the tested code: the product and the crash_load
-# tool (crates, vendor, the cargo files) and both driver scripts.
-CODE_PATHS="crates vendor Cargo.toml Cargo.lock scripts/docker-linux-test/crash.sh scripts/docker-linux-test/crash-host.sh"
+# tool (crates, vendor, the cargo files), both driver scripts and the seed
+# helper that crash.sh sources.
+CODE_PATHS="crates vendor Cargo.toml Cargo.lock scripts/docker-linux-test/crash.sh scripts/docker-linux-test/crash-host.sh scripts/docker-linux-test/seed-flow.sh"
 CRASH_REV=$(git -C "$REPO" rev-parse HEAD)
 # shellcheck disable=SC2086 # CODE_PATHS is a list of words
 CRASH_CODE=$(git -C "$REPO" ls-tree HEAD $CODE_PATHS | git -C "$REPO" hash-object --stdin)
@@ -71,7 +72,8 @@ PFX=slicefs-crash-$CRASH_SEED
 # (slicefs-crash-<seed>-...) at its docker run.
 IMG=slicefs-fusetest
 # One host name for every round: the store is seeded in one container and mounted in
-# the next, and a mount writes the branch that is named after the host (plan 41-29).
+# the next (plan 41-29). crash.sh sets SLICEFS_BRANCH=main, so every mount writes
+# the branch main that its setup made with root clone.
 DOPT=(--init --hostname slicefs-crash --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
   -v "$REPO":/src:ro -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry
   -v "$HERE":/dk:ro -v "${CRASH_WORK_VOL:-slicefs-crash-work}":/work -v "$CRASH_OUT":/out

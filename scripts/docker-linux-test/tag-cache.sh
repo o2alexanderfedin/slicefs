@@ -12,6 +12,10 @@
 #    attributes and the listing.
 # 3. `slicefs gc` on the store runs while the mount runs (the mount takes no
 #    store lock) and exits 0; the file still reads after it.
+. "$(dirname "$0")/seed-flow.sh"
+# The store is made by store create, the tag base by seed, and the branch main
+# by root clone; the script clones the tag v1 from main.
+export SLICEFS_BRANCH=main
 B=$1; R=/tmp/tag-cache; rm -rf $R; mkdir -p $R/src $R/mnt
 echo tag-cache-file > $R/src/a.txt; head -c 300000 /dev/urandom > $R/src/big.bin
 F=0; MP=
@@ -23,7 +27,7 @@ step(){ local n=$1 t=$2; shift 2
 # The ENTRY lines of the operation $2 in the file $1 (0 when there is none).
 count(){ grep -c "\] $2: ENTRY" "$1" || true; }
 
-$B seed $R/store $R/src >/dev/null 2>&1 || { echo "  seed: FAIL"; exit 1; }
+seed_flow "$B" $R/store $R/src base main >/dev/null 2>&1 || { echo "  seed: FAIL"; exit 1; }
 BR=$($B --json root list $R/store | jq -r '[.refs[] | select(.kind == "branch")][0].name')
 step tag-clone 10 $B root clone $R/store "$BR" --kind tag --name v1
 

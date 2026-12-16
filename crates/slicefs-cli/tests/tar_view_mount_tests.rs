@@ -67,12 +67,13 @@ fn source(dir: &Path) -> PathBuf {
     src
 }
 
-/// Seed `src` into `store`, with `--tar-view` when `view`, and with `--name`
-/// when `name` is given.
-fn seed_into(app: &slicefs::App, dir: &Path, store: &Path, src: &Path, view: bool, name: Option<&str>) {
+/// Make the new store `store` (`store create`) and seed `src` into it as the
+/// tag `name`, with `--tar-view` when `view`.
+fn seed_into(app: &slicefs::App, dir: &Path, store: &Path, src: &Path, view: bool, name: &str) {
+    slicefs_cli::store_create::create(app, store, &slicefs_cli::store_create::Request::default()).expect("store create works");
     let opts = seed::SeedOptions {
         tar_view: view,
-        name: name.map(str::to_owned),
+        name: name.to_owned(),
         scratch: Some(dir.join("scratch")),
         ..seed::SeedOptions::default()
     };
@@ -146,7 +147,7 @@ fn the_tar_file_reads_the_view_at_any_offset() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    seed_into(&app, dir.path(), &store, &src, true, Some("rel"));
+    seed_into(&app, dir.path(), &store, &src, true, "rel");
     let expected = root_tar(&app, &store, "rel");
     let len = expected.len() as u64;
     assert!(len > 400_000, "the view holds big.bin: {len} bytes");
@@ -202,7 +203,7 @@ fn a_commit_with_no_view_has_no_tar_file() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    seed_into(&app, dir.path(), &store, &src, false, Some("plain"));
+    seed_into(&app, dir.path(), &store, &src, false, "plain");
     assert!(tar_fs_of(&app, &store, "plain", "plain.tar").is_none());
 }
 
@@ -248,7 +249,7 @@ fn a_tar_mount_serves_the_view_of_a_tag() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    seed_into(&app, dir.path(), &store, &src, true, Some("rel"));
+    seed_into(&app, dir.path(), &store, &src, true, "rel");
     let expected = root_tar(&app, &store, "rel");
     let before = records(&store);
 
@@ -277,11 +278,13 @@ fn an_unnamed_tag_gets_its_id_and_a_branch_is_refused() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    // The host branch gets a commit with a view; a tag with no name names it.
-    seed_into(&app, dir.path(), &store, &src, true, None);
-    roots::clone(&app, &store, &common::branch(), None, RefKind::Tag, false).unwrap();
+    // The tag rel has a view; a tag with no name names its commit, and the
+    // branch of this host is a clone of it.
+    seed_into(&app, dir.path(), &store, &src, true, "rel");
+    roots::clone(&app, &store, "rel", None, RefKind::Tag, false).unwrap();
+    roots::clone(&app, &store, "rel", Some(&common::branch()), RefKind::Branch, false).unwrap();
     let refs = slicefs_cli::open::ref_map(&app, &store).unwrap();
-    let tag = refs.list_all().unwrap().into_iter().find(|r| r.kind == RefKind::Tag).expect("the tag is there");
+    let tag = refs.list_all().unwrap().into_iter().find(|r| r.kind == RefKind::Tag && r.engine_name != "rel").expect("the tag is there");
     assert!(tag.name().is_none());
     let id = tag.id.to_string();
 
@@ -307,7 +310,7 @@ fn a_tag_with_no_view_is_refused_at_mount() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    seed_into(&app, dir.path(), &store, &src, false, Some("plain"));
+    seed_into(&app, dir.path(), &store, &src, false, "plain");
     let before = records(&store);
     let e = refused(&app, &store, &tar_args("plain"));
     assert_eq!(e, "plain has no stored tar view; make one with slicefs seed --tar-view or slicefs import --tar-view");
@@ -324,7 +327,7 @@ fn the_flag_mixes_of_tar_are_refused() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    seed_into(&app, dir.path(), &store, &src, true, Some("rel"));
+    seed_into(&app, dir.path(), &store, &src, true, "rel");
     let before = records(&store);
     let h = "ab".repeat(33);
     let cases = [
@@ -419,7 +422,7 @@ mod s3 {
         let app = common::builder(config).backend(Arc::new(StubBackend { url: stub.url.clone() })).build().unwrap();
         let store = PathBuf::from("s3://tarview/store");
         let src = source(dir.path());
-        seed_into(&app, dir.path(), &store, &src, true, Some("rel"));
+        seed_into(&app, dir.path(), &store, &src, true, "rel");
         let expected = root_tar(&app, &store, "rel");
         let _ = stub.seen_with_class();
 
@@ -466,7 +469,7 @@ fn unknown_inodes_are_enoent() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    seed_into(&app, dir.path(), &store, &src, true, Some("rel"));
+    seed_into(&app, dir.path(), &store, &src, true, "rel");
     let fs = tar_fs_of(&app, &store, "rel", "rel.tar").expect("the tag has a view");
 
     let (io, engine) = slicefs_cli::open::store_io_read_tag(&app, &store, "rel", false).unwrap();
@@ -495,7 +498,7 @@ fn a_damaged_view_reads_as_eio() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    seed_into(&app, dir.path(), &store, &src, true, Some("rel"));
+    seed_into(&app, dir.path(), &store, &src, true, "rel");
     let expected = root_tar(&app, &store, "rel");
 
     let big = std::fs::read(src.join("d/big.bin")).unwrap();

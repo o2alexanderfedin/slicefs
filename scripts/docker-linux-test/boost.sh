@@ -16,12 +16,15 @@
 # The last line is "RESULT boost-linux: <n> failure(s)". The exit status is 0 with 0 failures.
 B=$1; shift; VERS=("$@")
 [ -x "$B" ] && [ ${#VERS[@]} -gt 0 ] || { echo "usage: $0 <slicefs-binary> <version>..." >&2; exit 2; }
+. "$(dirname "$0")/seed-flow.sh"
+# The mounts and commands with no --branch use the branch main of the seed flow.
+export SLICEFS_BRANCH=main
 DL=${BOOST_DIR:-/data}
 R=${WORK:-/work}/bt-linux; rm -rf "$R"
 T=${STEP_TIMEOUT:-3600}
 mkdir -p $R/seed $R/mnt $R/out; echo s > $R/seed/s.txt; echo "version,step,mb,files,secs" > $R/perf.csv
 : > $R/steps.tsv
-$B seed $R/store $R/seed >/dev/null 2>&1
+seed_flow "$B" $R/store $R/seed base main >/dev/null 2>&1
 echo "run dir: $R"
 # CPU sampler: a timestamped snapshot every 30 s in top.log, to see what
 # else uses the CPU when a step is slow.
