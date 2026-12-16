@@ -76,12 +76,20 @@ The owner waived the quiet-machine gate (load < 2.0) in favour of direct-vs-Slic
 
 Findings:
 - **Target of about 1 ms/MiB.** The best macOS row (4/8/32 random) is at 1.4 ms/MiB. Text with 4/8/32 KiB chunks and all 16 MiB rows miss it.
-- **The slot hits only about half the time on macOS.** With 16 MiB chunks and pools on, `slots_hits` is 137-151 for 147-163 misses per 256 MiB (about 300 READs, so a READ of about 870 KiB). On Linux, the hits were about 500 for 18-33 misses. The FUSE-T READs are larger and up to 4 workers serve them at once, and the one-chunk slot of an inode does not hold the chunk for all of them. Pools on still saves 38-50% of the daemon CPU against pools off.
+- **The slot hits only about half the time on macOS.** With 16 MiB chunks and pools on, `slots_hits` is 137-151 for 147-163 misses (the dd read and the cmp, so two passes of 256 MiB: about 150 slot lookups for each pass). On Linux, the same rows had 3983-3997 hits for 202-232 misses. The cause was not examined: the FUSE-T READs are larger than 128 KiB, and up to 4 workers serve them. Pools on still saves 38-50% of the daemon CPU against pools off.
 - **The maximum RSS overstates the memory.** With 16 MiB chunks it is 538-681 MiB. A probe of a 512 MiB read showed an RSS of 748 MiB but a physical footprint of 209 MiB (peak 235 MiB). In vmmap, 453 MiB of that RSS was "MALLOC_MEDIUM (empty)": pages that the allocator freed with MADV_FREE and that the kernel has not taken back yet. The live MALLOC_LARGE was 48 MiB, inside the 64 MiB slot cap. So the rows also give the peak footprint, 178-259 MiB.
   - That footprint still holds freed large blocks that are dirty ("MALLOC_LARGE (empty)", 156 MiB in the probe).
-  - Peak footprint against file size, 16 MiB chunks: about 211 MiB for 256 MiB and about 235 MiB for 512 MiB.
-  - Max RSS against file size, same profile, from short runs: 265 MiB at 64 MiB, about 540 at 256 MiB and 709 at 512 MiB.
-  - This is allocator retention on macOS, not live data that grows with the file. It should get its own look before the 16 MiB profile is recommended on macOS.
+  - **The peak footprint grows with the file size. It is not flat.** One round, 16 MiB chunks, random data, pools on:
+
+    | File | Peak footprint | Max RSS |
+    |---|---|---|
+    | 64 MiB | 83 MiB | 259 MiB |
+    | 256 MiB | 180 MiB | 543 MiB |
+    | 512 MiB | 212 MiB | 707 MiB |
+    | 1024 MiB | 237 MiB | 894 MiB |
+
+    The growth gets smaller as the file gets larger, but it does not stop by 1 GiB.
+  - The probe shows that most of the extra memory is freed blocks that the allocator keeps. The live large blocks were inside the slot cap. But this run does not prove that per-file daemon memory is bounded on macOS. It is in `deferred-items.md` for its own look, and it must be looked at before the 16 MiB profile is recommended on macOS.
 
 ## Checks
 

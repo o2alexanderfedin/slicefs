@@ -59,7 +59,7 @@ The quiet-machine gate of Task 2 (host 1-min load below 2.0) failed on 30 checks
 
 ## Results (medians of 3 rounds; read-only mount, which only reads)
 
-"time x" = median direct MiB/s / median SliceFS MiB/s. "cpu x" = (daemon + dd reader) / direct dd reader, in ms/MiB. The direct median is over the six direct reads of the group.
+"time x" = median direct MiB/s / median SliceFS MiB/s. "cpu x" = (daemon + dd reader) / direct dd reader, in ms/MiB. The direct median is over the six direct reads of the group. This table is not the per-row paired ratio (`ro_tx`, `ro_cx` in the raw file, against d2 of the same row); for example 16 MiB rand off after is 30.0 here and a median `ro_tx` of 18.07 there. The direct reads vary a lot (see below), so the ratios are good only to about 2.5x: SliceFS at 64.9 and 65.1 MiB/s gets 30.0 and 49.5. Compare the two builds on the absolute SliceFS columns, which come from interleaved rows.
 
 | profile | corpus | pools | build | direct MiB/s | SliceFS MiB/s | time x | daemon ms/MiB | cpu x | peak RSS MiB |
 |---|---|---|---|---|---|---|---|---|---|
@@ -83,10 +83,10 @@ The quiet-machine gate of Task 2 (host 1-min load below 2.0) failed on 30 checks
 The writer-mount reads (the method of the earlier ab.sh rows) give the same picture, for example 16 MiB rand on: after 401.9 MiB/s at 3.2 ms/MiB, before 62.3 MiB/s at 19.3 ms/MiB. All per-row values are in the raw file.
 
 Findings:
-- **The slot works on the read-only mount.** After rows with 16 MiB chunks and pools on show `slots_hits` of about 500 for 18-33 misses per 256 MiB.
+- **The slot works on the read-only mount.** In the full run, the after rows with 16 MiB chunks and pools on show `slots_hits` 3983-3986 for 229-232 misses (random) and 3997 for 202 misses (text). These counts cover the dd read and the cmp, so two passes of 256 MiB. There were 0 evictions.
 - **Target of about 1 ms/MiB: not met.** The best daemon CPU is 2.3-2.5 ms/MiB (random), and 3.5-4.2 ms/MiB for text.
 - **Regression with pools off and 16 MiB chunks.** Since plan 55-03 the `pools` key also switches off the slot, so each 128 KiB READ decodes a whole chunk. Before, the per-reader slot was on with pools off too. Text costs 96.1 ms/MiB after against 31.2 before, and random costs 28.4 against 17.7. This is the pools-off setting only. The default (pools on) is 7.5x faster than before.
-- **The direct reads are bimodal (about 1.2-1.5 or 3.0-3.4 GB/s).** `drop_caches` drops the cache of the Docker VM, but the host can still hold the disk image of the VM. So the "time x" values move with the direct read. The SliceFS rows are steady: for example, 16 MiB text on after is 374.3-377.6 MiB/s.
+- **The direct reads are bimodal (about 1.2-1.5 or 3.0-3.4 GB/s), and the cause is not known.** It is not a random effect: one group is tight over all three rounds (4/8/32 text off after, d1 1280-1306 MiB/s). A cache of the VM disk image on the host is possible, but it was not tested. So the ratios move with the direct read. The SliceFS rows are steady: for example, 16 MiB text on after is 374.3-377.6 MiB/s.
 
 ## Checks
 
