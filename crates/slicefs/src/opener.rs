@@ -154,6 +154,39 @@ mod tests {
         assert_eq!((s.held, s.misses, s.dropped_at_cap), (0, 1, 1));
     }
 
+    /// The buffers of the builder are those of each store that the `App`
+    /// opens, and of the front over it.
+    #[test]
+    fn the_store_uses_the_buffers_of_the_builder() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffers = Arc::new(storage_engine::Buffers::pooled());
+        let a = App::builder(Config::default()).buffers(Arc::clone(&buffers)).build().unwrap();
+        assert!(Arc::ptr_eq(&a.buffers(), &buffers));
+        let at = Location::Dir(dir.path().join("store"));
+        let front = chunk_store::Options::default();
+        let store = a.open_store(&at, &OpenMode { front: Some(front.clone()), ..OpenMode::bare() }).unwrap();
+        assert!(Arc::ptr_eq(&store.buffers, &buffers));
+        let cs = ChunkStore::new(store, front).unwrap();
+        assert!(Arc::ptr_eq(&cs.buffers(), &buffers));
+    }
+
+    /// The key `pools`: on (the default) reuses the read buffers, off makes
+    /// a new one for each take.
+    #[test]
+    fn the_key_pools_off_gives_buffers_with_no_pool() {
+        let take_twice = |b: Arc<storage_engine::Buffers>| {
+            let mut buf = b.take(4096);
+            buf.extend_from_slice(b"abc");
+            drop(buf);
+            drop(b.take(4096));
+            b.stats().pool.hits
+        };
+        assert_eq!(take_twice(App::new(Config::default()).unwrap().buffers()), 1);
+        let off = App::new(Config::builder().pools(false).build().unwrap()).unwrap().buffers();
+        assert_eq!(take_twice(Arc::clone(&off)), 0);
+        assert_eq!(off.stats().pool.misses, 2);
+    }
+
     #[test]
     fn an_unknown_scheme_and_a_url_with_no_local_folder_are_refused() {
         let dir = tempfile::tempdir().unwrap();

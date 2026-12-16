@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use object_core::hash::ObjectHasher;
 use storage::FileSync;
-use storage_engine::{Clock, Codecs, HostIds, Store, SystemClock, Tuning, DEFAULT_CODECS};
+use storage_engine::{Buffers, Clock, Codecs, HostIds, Store, SystemClock, Tuning, DEFAULT_CODECS};
 
 use crate::backend::{Backend, DirBackend, DirBackendWith};
 use crate::collector::{Collector, EngineCollector};
@@ -129,6 +129,10 @@ impl App {
     /// no pools with the key `pools = off`.
     pub fn codecs(&self) -> Arc<Codecs> {
         Arc::clone(&self.inner.codecs)
+    }
+
+    pub fn buffers(&self) -> Arc<Buffers> {
+        Arc::new(Buffers::pooled())
     }
 
     pub(crate) fn tuning(&self) -> &Tuning {
@@ -284,6 +288,10 @@ impl AppBuilder {
     /// `pools = off`). These win over the key.
     pub fn codecs(mut self, c: Arc<Codecs>) -> Self {
         self.codecs = Some(c);
+        self
+    }
+
+    pub fn buffers(self, _b: Arc<Buffers>) -> Self {
         self
     }
 

@@ -6000,6 +6000,17 @@ mod tests {
         (fs, dir)
     }
 
+    /// The unmount line: the codec counters first (ab.sh and the flusher
+    /// test read that prefix), then the buffer counters, on one line.
+    #[test]
+    fn the_pools_line_shows_the_codecs_and_the_buffers() {
+        let (fs, _dir) = fresh_fs();
+        let line = fs.pools_line();
+        assert!(line.starts_with("pools: compress hits="), "{line}");
+        assert!(line.contains(" buffers hits=") && line.contains("held_bytes="), "{line}");
+        assert!(!line.contains('\n'), "{line}");
+    }
+
     /// A step in flight that never ends, inside a scope whose deadline has
     /// passed: `wait_step` gives EIO at once. The slice is one hour, so only
     /// the deadline can end the wait (with no scope, it would wait the hour).
