@@ -44,7 +44,7 @@ key-decisions:
   - "test_read keeps its old Vec semantics: a committed reply is at most READ_INTO_MAX (16 MiB), so test_read reads on in 16 MiB windows when a reply has exactly that many bytes and the request wants more"
 requirements-completed: []
 metrics:
-  duration: 75 min
+  duration: about 75 min (not measured)
   completed: 2026-12-15
 ---
 
@@ -127,7 +127,7 @@ The FUSE READ is the only production caller. `content::Reader::read_into` cuts t
 
 ## Issue seen once: collector_tests under parallel load
 
-The first run of the cli suites ran at the same time as the full `cargo test -p slicefs --lib` (563 tests) on the host. In that run, `collector_tests::a_mount_collects_while_it_writes` hit its 60 s watchdog (SIGABRT). The test passed alone (7.6 s), and the whole `collector_tests` binary passed with no other load (11 passed, 30 s). The hang came before the read part of the test: the six write passes and the `advance_until` of the collector round, with `LIMIT` = 60 s real time. This change touches only the READ reply path, so the cause is most likely CPU contention that I caused. The owner rule "flake seen once: fix now" applies. The orchestrator should open an issue or decide on a fix: the wait of the collector round is bounded by real time under load.
+The first run of the cli suites ran at the same time as the full `cargo test -p slicefs --lib` (563 tests) on the host. In that run, `collector_tests::a_mount_collects_while_it_writes` printed "has been running for over 60 seconds", and its 60 s watchdog then stopped the binary (SIGABRT). The log does not show at which step the test was. The test passed alone (7.6 s), and the whole `collector_tests` binary passed with no other load (11 passed, 30 s). The cause is not confirmed. CPU contention from the second suite is likely, because the test waits for the collector round with real-time bounds (`LIMIT` = 60 s), but this run does not prove it. The owner rule "flake seen once: fix now" applies, and a rerun that passed does not close it. The orchestrator should open an issue or decide on a fix.
 
 ## Threat model
 
