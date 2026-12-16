@@ -10,19 +10,24 @@ use std::sync::{Arc, Mutex};
 
 use metadata::names::{RefId, RefKind};
 use slicefs_cli::mount::{start, StartArgs};
-use slicefs_cli::seed::run_seed;
+use slicefs_cli::test_flow::create_seed_clone;
 use slicefs_cli::handlers;
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
 
-/// The name of the branch of this host: the engine branch that `seed` makes.
+/// The name of the branch of this host: the engine branch that the test flow
+/// clones from the seed tag.
 fn host() -> &'static str {
     static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HOST.get_or_init(|| slicefs_cli::host::default_branch().unwrap())
 }
 
-/// A seeded store with one small file. Returns the folder that holds it, the
-/// store and the ID of its branch (the branch of this host).
+/// The name of the seed tag of [`seeded`].
+const SEED_TAG: &str = "base";
+
+/// A seeded store with one small file: the seed tag [`SEED_TAG`] and the
+/// branch of this host, a clone of that tag. Returns the folder that holds
+/// it, the store and the ID of the branch.
 fn seeded() -> (TempDir, PathBuf, RefId) {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
@@ -30,7 +35,7 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    create_seed_clone(&app, &store, &src, SEED_TAG, None).unwrap();
     let main = slicefs_cli::open::ref_map(&app, &store).unwrap().resolve(host(), |_| true).unwrap().id;
     (dir, store, main)
 }
@@ -137,8 +142,9 @@ fn write_branch(store: &Path, branch: &str, files: &[&str]) {
 
 // ── list ─────────────────────────────────────────────────────────────────────
 
-/// ROOT-02, tracer: the seeded store lists its branch, in JSON with full IDs
-/// and hashes, and in text with the short prefix.
+/// ROOT-02, tracer: the seeded store lists its seed tag and its branch (a
+/// clone of the tag), in JSON with full IDs and hashes, and in text with the
+/// short prefix.
 #[test]
 fn list_shows_the_seeded_branch() {
     let (_dir, store, main) = seeded();
@@ -147,16 +153,19 @@ fn list_shows_the_seeded_branch() {
     let v = list_json(&store);
     assert_eq!(v["schema"], 2);
     let refs = v["refs"].as_array().unwrap();
-    assert_eq!(refs.len(), 1, "{v}");
-    let r = &refs[0];
-    assert_eq!(r["id"], main.to_string());
+    assert_eq!(refs.len(), 2, "the seed tag and the branch: {v}");
+    let tag = refs.iter().find(|r| r["kind"] == "tag").expect("the seed tag is listed");
+    assert_eq!((tag["name"].as_str(), tag["engine_name"].as_str()), (Some(SEED_TAG), Some(SEED_TAG)), "{tag}");
+    assert!(tag["parent"].is_null(), "the seed tag has no parent: {tag}");
+    assert_eq!(tag["target"], commit.to_hex(), "the clone names the commit of the tag");
+    let r = refs.iter().find(|r| r["id"] == main.to_string()).expect("the branch is listed");
     assert_eq!(r["id"].as_str().unwrap().len(), 36);
     assert_eq!(r["kind"], "branch");
     assert_eq!(r["name"], host());
     assert_eq!(r["engine_name"], host());
     assert_eq!(r["mounted"], false);
     assert!(r["damaged"].is_null(), "{r}");
-    assert!(r["parent"].is_null(), "{r}");
+    assert_eq!(r["parent"], tag["id"], "the parent of the branch is the seed tag: {r}");
     assert!(r["expires_at"].is_null(), "{r}");
     assert_eq!(r["target"], commit.to_hex());
     assert_eq!(r["target"].as_str().unwrap().len(), 66);
@@ -178,7 +187,9 @@ fn list_runs_while_a_mount_holds_the_store() {
     let row = v["refs"].as_array().unwrap().iter().find(|r| r["id"] == main.to_string()).expect("the branch is listed");
     assert_eq!(row["mounted"], true, "{row}");
     started.stop();
-    assert_eq!(list_json(&store)["refs"][0]["mounted"], false, "free again after the stop");
+    let v = list_json(&store);
+    let row = v["refs"].as_array().unwrap().iter().find(|r| r["id"] == main.to_string()).expect("the branch is listed");
+    assert_eq!(row["mounted"], false, "free again after the stop: {row}");
 }
 
 /// ROOT-02: `--kind` filters, and the shown prefix of each ID picks one ref.
@@ -191,11 +202,13 @@ fn list_filters_by_kind_and_shows_unique_prefixes() {
     let tag = id_of(&ok_clone);
     let v = list_json(&store);
     let refs = v["refs"].as_array().unwrap();
-    assert_eq!(refs.len(), 4, "{v}");
+    assert_eq!(refs.len(), 5, "{v}");
     let only_tags = ok(&slicefs(&["--json".as_ref(), "root".as_ref(), "list".as_ref(), store.as_os_str(), "--kind".as_ref(), "tag".as_ref()]));
     let only_tags: serde_json::Value = serde_json::from_str(&only_tags).unwrap();
-    assert_eq!(only_tags["refs"].as_array().unwrap().len(), 1);
-    assert_eq!(only_tags["refs"][0]["id"], tag.to_string());
+    let mut tags: Vec<(String, String)> = only_tags["refs"].as_array().unwrap().iter().map(|r| (r["name"].as_str().unwrap().to_owned(), r["id"].as_str().unwrap().to_owned())).collect();
+    tags.sort();
+    let seed_tag = refs.iter().find(|r| r["name"] == SEED_TAG).expect("the seed tag is listed")["id"].as_str().unwrap().to_owned();
+    assert_eq!(tags, [(SEED_TAG.to_owned(), seed_tag), ("v1".to_owned(), tag.to_string())], "only the tags: {only_tags}");
     for r in refs {
         let short = r["id_short"].as_str().unwrap();
         let hits = refs.iter().filter(|o| o["id"].as_str().unwrap().replace('-', "").starts_with(short)).count();
@@ -399,7 +412,9 @@ fn delete_rules() {
     started.stop();
     let out = ok(&root("delete", &store, &[host(), "--force"]));
     assert!(out.contains(&format!("deleted {main}")), "{out}");
-    assert!(list_json(&store)["refs"].as_array().unwrap().is_empty());
+    let v = list_json(&store);
+    let left: Vec<(&str, &str)> = v["refs"].as_array().unwrap().iter().map(|r| (r["kind"].as_str().unwrap(), r["name"].as_str().unwrap())).collect();
+    assert_eq!(left, [("tag", SEED_TAG)], "only the seed tag is left: {v}");
 }
 
 // ── selectors ────────────────────────────────────────────────────────────────
@@ -569,7 +584,7 @@ fn a_ref_listing_keeps_no_pack_list() {
     let packs = storage_engine::pack_list::commit_pack_vec(refs.store(), head).unwrap();
     assert!(!packs.is_empty(), "the list of the head commit has its packs");
     let all = refs.list_all().unwrap();
-    assert_eq!(all.len(), 3);
+    assert_eq!(all.len(), 4, "the seed tag, the branch, t1 and t2");
     for info in &all {
         let h = &info.head;
         assert!(h.list.is_some() || h.snap.is_some(), "{} names a list or a snapshot object", info.engine_name);
