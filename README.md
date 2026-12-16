@@ -37,8 +37,11 @@ Linux and macOS, and you use it as a normal POSIX file system.
 
 ## Status
 
-- SliceFS is a preview. The store format can change. This build reads and
-  writes stores of format 11 only. See [docs/user/upgrade.md](docs/user/upgrade.md).
+- Store format 11 is frozen. Each later release reads a store of
+  format 11 that `v2.6.0` made, or converts it with a documented command.
+  See [Stability](docs/design/store-format.md#stability). This build reads and
+  writes stores of format 11 only. For an older store, see
+  [docs/user/upgrade.md](docs/user/upgrade.md).
 - The newest release is v2.6.1. See [Releases](#releases).
 - To install a release, see [docs/user/install.md](docs/user/install.md).
 - A write or a truncate in a mount cannot make a file larger than 1 TiB.
