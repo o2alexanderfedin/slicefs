@@ -191,8 +191,9 @@ The last line accepts these points:
 - A snapshot has one snapshot object, also at 1,000,000,000 files. The store
   keeps the node bytes of the snapshot two times (see "Snapshot object"
   below).
-- The format number changes from 10 to 11. Only the number changes. This
-  change is not the format freeze of #156.
+- The format number changes from 10 to 11. Only the number changes. At that
+  time, this change was not the format freeze of #156. The freeze came later
+  (see [Stability](#stability)).
 
 The owner decided the lines below on 2026-12-12 for Phase 49 (#281). They
 join format 11. Format 11 was not released at that time, so the format number
