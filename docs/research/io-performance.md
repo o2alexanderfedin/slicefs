@@ -347,10 +347,11 @@ Median of 3 rounds, MiB/s (daemon CPU ms/MiB in brackets).
   open drops the page cache.
 - Target for cold reads: about 0.5-1.0 ms/MiB of daemon CPU.
 
-**Syscalls (system calls) and copies per MiB of a cold read (measured, 256
-MiB, Linux in Docker)**
+**Syscalls and copies per MiB of a cold read (measured, 256 MiB, Linux in
+Docker)**
 
-The numbers come from `strace -f -c`, attached to all threads of a new daemon.
+A syscall is a system call. The numbers come from `strace -f -c`, attached to
+all threads of a new daemon.
 The page cache is dropped first. Then `dd bs=1M` reads a file of 256 MiB.
 There is one run per row. The script is
 `research_notes/SliceFS IO performance/strace-read.sh`, and it runs only
