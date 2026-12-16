@@ -242,6 +242,58 @@ fn two_readers_of_one_file_do_not_share_a_reader_wait() {
     assert_eq!(fs.test_cold_reader_opens(), cold_after_warm, "B forked the seed: no cold reader");
 }
 
+/// The seed of the per-inode reader is used only for its own content. The
+/// file changes after a warm read, so the seed holds the old content. A
+/// reopens the per-inode reader on the new content and parks inside its
+/// read; B finds the reader busy and the seed of the old content: it opens
+/// a reader of the new content (one cold open) and gets the new bytes.
+#[test]
+fn a_busy_reader_never_forks_a_seed_of_old_content() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let dir = TempDir::new().unwrap();
+    let fs = new_fs(dir.path());
+    let (ino, fh) = create(&fs, 1, "f");
+    let old = data(7, 4 * BLOCK);
+    write(&fs, fh, 0, &old);
+    release(&fs, ino, fh);
+    assert!(read(&fs, ino, 0, BLOCK as u32) == old[..BLOCK], "warm read: the seed holds the old content");
+    let new = data(8, 4 * BLOCK);
+    let w = open(&fs, ino, libc::O_RDWR);
+    write(&fs, w, 0, &new);
+    release(&fs, ino, w);
+    assert!(committed(&fs, ino) == new, "the file has the new content");
+    let cold_before = fs.test_cold_reader_opens();
+
+    let (inside_tx, inside_rx) = channel::<()>();
+    let (go_tx, go_rx) = channel::<()>();
+    let (inside_tx, go_rx) = (Mutex::new(inside_tx), Mutex::new(go_rx));
+    let parked = AtomicBool::new(false);
+    fs.test_set_read_hook(Some(Arc::new(move || {
+        if !parked.swap(true, Ordering::SeqCst) {
+            let _ = inside_tx.lock().unwrap().send(());
+            let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        }
+    })));
+    let fs = &fs;
+    let b_got = std::thread::scope(|sc| {
+        let a = sc.spawn(|| read(fs, ino, 0, BLOCK as u32));
+        inside_rx.recv_timeout(Duration::from_secs(5)).expect("A parked inside the read");
+        let cold_a = fs.test_cold_reader_opens();
+        let b = read(fs, ino, BLOCK as u64, BLOCK as u32);
+        let cold_b = fs.test_cold_reader_opens() - cold_a;
+        let _ = go_tx.send(());
+        assert!(a.join().unwrap() == new[..BLOCK], "A's read");
+        (b, cold_a - cold_before, cold_b)
+    });
+    fs.test_set_read_hook(None);
+    let (got, cold_a, cold_b) = b_got;
+    assert!(got == new[BLOCK..2 * BLOCK], "B's read gives the new bytes, not the bytes of the old seed");
+    assert_eq!((cold_a, cold_b), (1, 1), "A reopened the reader, B opened one: the old seed was not forked");
+}
+
 /// D-12: an `O_APPEND` handle writes at the end of file taken under the
 /// cell lock; the offset in the request is ignored.
 #[test]
