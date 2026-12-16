@@ -259,8 +259,9 @@ fn other_files_do_not_wait_rows() {
     for s in &snap {
         assert!(s.wait_max_ns < BOUND.as_nanos() as u64, "lock site {} waited {} us", s.label, s.wait_max_ns / 1000);
     }
-    // `wal_pending` is the record queue of the write log of Y; no code takes
-    // `wal_queue` since the old write log went (41-17).
+    // `wal_pending`: the queue of the records appended to the write log, which
+    // the requests on Y append to; no code takes `wal_queue` since the old
+    // write log went (41-17).
     for label in ["file_cell", "wal_pending", "inode_live"] {
         assert!(site(&snap, label).count > 0, "no samples for lock site {label}");
     }
