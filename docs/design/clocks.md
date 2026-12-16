@@ -114,3 +114,15 @@ and until when.
 
 In CI, `scripts/time-inventory.sh` checks the waits and time reads of
 `slicefs` and `storage-engine` against these lists.
+
+The script also checks the real sleeps in tests. Some tests must stay on
+real time, because they use real processes, signals or a FUSE mount. Such a
+test must wait for an event, not for a fixed time. The sleep must be in a
+loop that can stop on that event: a `while` condition, or a `break`,
+`return` or `?` under a condition. A loop that sleeps a fixed number of
+times is not an event wait. The comment above the sleep is
+`// real time: event poll: <what>`. A fixed wait makes CI fail. A by-hand
+spike is a test with `#[ignore]` that only a person runs and that measures
+real time. A by-hand spike is exempt only when it has a row in the `SPIKES`
+table of the script. The comment `// real time: watchdog: <reason>` marks
+the real-time limit of an event wait. It is not a reason for a sleep.

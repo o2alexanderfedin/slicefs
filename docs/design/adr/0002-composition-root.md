@@ -292,8 +292,11 @@ The API for tests:
 
 `scripts/time-inventory.sh` keeps this list, and CI runs it. The script
 fails when a new wait or time read in the production code does not use the
-clock and has no rule with a reason. It also fails when a real sleep in a
-test has no `// real time:` reason.
+clock and has no rule with a reason. It also fails on a real sleep in a
+test, with two exceptions. The first is an event poll in a loop that can
+stop on the event (`// real time: event poll: <what>`). The second is a
+sleep of a by-hand spike that has a row in the `SPIKES` table of the
+script. Thus a fixed wait in a test makes CI fail.
 
 ## The configuration keys
 
