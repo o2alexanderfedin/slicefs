@@ -1460,17 +1460,13 @@ pub struct RefCopy<'a> {
 impl RefCopy<'_> {
     /// Makes the ref `src` of the other store here: the same engine name, the
     /// note of `src` as it is (it holds no object key), at the commit object
-    /// `commit` (the copy of the commit of `src`). A branch, a tag or a pin is
-    /// copied; a temporary branch is not a kept ref. A tag gets a new snapshot
+    /// `commit` (the copy of the commit of `src`). A branch, a tag, a pin or a
+    /// temporary branch is copied. A tag gets a new snapshot
     /// object, made from the objects of this store (D-06: no key of the hash
     /// of the source stays); a branch and a pin get none. A name that is there
     /// is not changed: it is [`Copied::Same`] or [`Copied::Differs`].
     pub fn copy(&self, src: &RefInfo, commit: ObjectKey) -> Result<Copied, RefError> {
-        let branch = match src.kind {
-            RefKind::Branch => true,
-            RefKind::Tag | RefKind::Pin => false,
-            RefKind::Temp => return Err(RefError::Failed(format!("{} is a temporary branch: it is not copied", src.engine_name))),
-        };
+        let branch = matches!(src.kind, RefKind::Branch | RefKind::Temp);
         if let Some(there) = self.map.info(branch, &src.engine_name)? {
             let same = there.commit_key() == commit && there.head.note == src.head.note;
             return Ok(if same { Copied::Same } else { Copied::Differs });

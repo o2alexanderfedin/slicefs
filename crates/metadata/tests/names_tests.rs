@@ -256,8 +256,10 @@ fn a_copier_makes_a_ref_once_and_reports_a_name_that_differs() {
     let to = map(b.path());
     let holder = to.resolve("holder", |_| true).unwrap();
     let copier = to.copier("holder").unwrap();
-    // A temporary branch is not copied.
-    assert!(matches!(copier.copy(&temp, holder.commit_key()), Err(RefError::Failed(_))));
+    // A temporary branch is copied too (rehash loses no data), with its kind.
+    assert_eq!(copier.copy(&temp, holder.commit_key()).unwrap(), Copied::Made);
+    let made = to.resolve(&temp.id.to_string(), |_| true).unwrap();
+    assert_eq!((made.kind, made.id), (RefKind::Temp, temp.id));
     assert_eq!(copier.copy(&side, holder.commit_key()).unwrap(), Copied::Made);
     assert_eq!(copier.copy(&side, holder.commit_key()).unwrap(), Copied::Same);
     // The same name with other properties, or on another commit, is not changed.
