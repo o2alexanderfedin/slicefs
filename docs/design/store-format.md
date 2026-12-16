@@ -18,8 +18,9 @@ layout (format 11)" below.
   `gc/`, `branch/`, `moved/` and `temp/`, and `local/` for the files of this
   machine. The engine also makes the lock files `lock-pack`, `lock-snap` and
   one `lock-<space>` for each space of values in the store directory
-  (`crates/storage/src/shared_dir.rs`). It makes all of them with a new
-  store, so a command that only reads makes no file in the store.
+  (`crates/storage/src/shared_dir.rs`). It makes all of them when it
+  makes a new store. Thus a command that only reads makes no file in that
+  store.
 - `local/` is the default journal folder (`--local-dir`): it holds the
   write log of each branch on this machine.
 - `ctl/` is the request spool of a mount (see "The request spool").
