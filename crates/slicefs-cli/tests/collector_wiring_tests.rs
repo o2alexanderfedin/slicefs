@@ -177,13 +177,17 @@ fn mounted_on<T>(app: &slicefs::App, store: &Path, args: StartArgs, f: impl FnOn
     out
 }
 
-/// A new store, seeded through `app`.
+/// A new store, seeded through `app`. The branch of this host is the only
+/// ref: the tag of the seed is deleted after the clone, so the seed commit is
+/// live only through the branch, and a later head leaves its packs to the
+/// collector.
 fn seeded_on(app: &slicefs::App, dir: &Path) -> PathBuf {
     let src = dir.join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.join("store");
-    slicefs_cli::seed::run_seed(app, &store, &src, None).unwrap();
+    slicefs_cli::test_flow::create_seed_clone(app, &store, &src, "base", None).unwrap();
+    slicefs_cli::roots::delete(app, &store, "base", false, false).unwrap();
     store
 }
 

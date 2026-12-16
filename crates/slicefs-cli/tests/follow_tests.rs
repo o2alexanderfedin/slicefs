@@ -18,7 +18,7 @@ use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::handlers;
 use slicefs_cli::lease::LeaseSetup;
 use slicefs_cli::mount::{start, StartArgs, Started};
-use slicefs_cli::seed::run_seed;
+use slicefs_cli::test_flow::create_seed_clone;
 use slicefs_traits::metadata::MetadataStore;
 use storage_engine::ManualClock;
 use tempfile::TempDir;
@@ -38,7 +38,7 @@ fn seeded_on(app: &slicefs::App) -> (TempDir, PathBuf) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.path().join("store");
-    run_seed(app, &store, &src, None).unwrap();
+    create_seed_clone(app, &store, &src, "base", None).unwrap();
     (dir, store)
 }
 

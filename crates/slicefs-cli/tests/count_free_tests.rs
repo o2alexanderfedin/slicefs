@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use metadata::store::DictMetadataStore;
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::filesystem::SliceFsFilesystem;
-use slicefs_cli::seed::run_seed;
+use slicefs_cli::test_flow::create_seed_clone;
 use slicefs_cli::stats::content_stats;
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
@@ -60,7 +60,7 @@ fn writes_and_unlinks_need_no_count() {
     let src = TempDir::new().unwrap();
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, src.path(), None).unwrap();
+    create_seed_clone(&app, &store, src.path(), "base", None).unwrap();
 
     let same = data(1, 300_000);
     let other = data(2, 200_000);
