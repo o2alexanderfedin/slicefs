@@ -262,6 +262,10 @@ fn a_tag_mount_reads_and_refuses_writes() {
 fn a_pin_mount_reads_the_pinned_commit() {
     let app = common::app(None);
     let (_dir, store) = seeded();
+    // A commit that only the host branch has, not the seed tag `v1`.
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
+    write_file(&started.fs, "early.txt", b"before the pin");
+    unmount(started);
     let old = info_of(&store, &host()).commit_key();
     let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "late.txt", b"after the pin");
@@ -275,7 +279,7 @@ fn a_pin_mount_reads_the_pinned_commit() {
 
     let started = start_on(&store, "p");
     assert!(started.fs.is_read_only());
-    assert!(sees(&started.fs, "a.txt"));
+    assert!(sees(&started.fs, "a.txt") && sees(&started.fs, "early.txt"));
     assert!(!sees(&started.fs, "late.txt"), "the pin shows the commit that it holds, not the head of the branch");
     assert!(matches!(handlers::handle_mkdir(&started.fs, 1, "d", 0o755, 0o022, 501, 20), handlers::EntryResult::Error(e) if e == libc::EROFS));
     unmount(started);

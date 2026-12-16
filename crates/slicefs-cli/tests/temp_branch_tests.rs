@@ -143,6 +143,14 @@ fn unmount(started: Started) -> StopReport {
     started.stop()
 }
 
+/// Mount the branch of this host, write the file `name`, and unmount: the host
+/// branch then has a commit that only its own history has, not the seed tag.
+fn host_moves_on(store: &Path, name: &str) {
+    let started = start(&common::app(None), store, &StartArgs::default(), None).unwrap();
+    write_file(&started.fs, name, b"only on the host branch");
+    unmount(started);
+}
+
 /// The start values of a temp mount of the commit `hash`.
 fn temp_args(hash: &str) -> StartArgs {
     StartArgs { commit: Some(hash.to_owned()), temp: true, ..StartArgs::default() }
@@ -161,15 +169,15 @@ fn start_error(store: &Path, args: &StartArgs) -> String {
 }
 
 /// TMP-01, tracer: `--commit H --temp` mounts the commit H writable through a
-/// new branch `tmp/<uuid>`: its head is H, its parent is the ref that had H
-/// (the first by ID of the seed tag `base` and the host branch, which both
-/// have H in their history), it has an end time 24 h away, and the mount holds its lease. The mount
+/// new branch `tmp/<uuid>`: its head is H, its parent is the ref that had H,
+/// it has an end time 24 h away, and the mount holds its lease. The mount
 /// shows the tree of H (the host branch moved on after H), and a write moves
 /// only the temp branch.
 #[test]
 fn a_temp_mount_writes_its_own_branch() {
     let app = common::app(None);
     let (_dir, store) = seeded();
+    host_moves_on(&store, "own.txt");
     let h = host_commit(&store);
     let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "later.txt", b"after H");
@@ -177,8 +185,7 @@ fn a_temp_mount_writes_its_own_branch() {
     started.stop();
     let host_head = host_commit(&store);
     assert_ne!(host_head, h);
-    // Both the seed tag and the host branch have H; the holder is the first by ID.
-    let holder = info_of(&store, "base").id.min(info_of(&store, &host()).id);
+    let host_id = info_of(&store, &host()).id;
 
     let t0 = now_secs();
     let started = start(&app, &store, &temp_args(&h.to_hex()), None).unwrap();
@@ -187,7 +194,7 @@ fn a_temp_mount_writes_its_own_branch() {
     let t = &temps[0];
     assert!(t.engine_name.starts_with("tmp/"), "{}", t.engine_name);
     assert_eq!(t.kind, RefKind::Temp);
-    assert_eq!(t.props.parent, Some(holder), "the ref that had the commit is the parent");
+    assert_eq!(t.props.parent, Some(host_id), "the ref that had the commit is the parent");
     let ends = t.expires_at().expect("a temporary branch has an end time");
     assert!((t0 + 86_400..=now_secs() + 86_400).contains(&ends), "the end time is 24 h after the start: {ends}");
     assert!(slicefs_cli::open::ref_map(&app, &store).unwrap().is_leased(t), "the mount holds the lease of its branch");
@@ -269,6 +276,7 @@ fn a_temp_mount_with_no_write_cleans_up() {
 fn a_temp_mount_of_an_older_commit() {
     let app = common::app(None);
     let (_dir, store) = seeded();
+    host_moves_on(&store, "own.txt");
     let old = host_commit(&store);
     let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "later.txt", b"newer");
