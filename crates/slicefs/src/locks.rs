@@ -93,6 +93,17 @@ impl NamespaceLocks {
         let stripes = idx.into_iter().map(|i| self.stripes[i].0.lock()).collect();
         NsGuard { rename, stripes }
     }
+
+    /// Lock the stripes of `inos` only if each one is free now, in the
+    /// order of [`lock`](Self::lock). `None`: another holder has one of them
+    /// (the stripes that this call took are released).
+    pub fn try_lock(&self, inos: &[u64]) -> Option<NsGuard<'_>> {
+        let mut idx: Vec<usize> = inos.iter().map(|&i| stripe(i)).collect();
+        idx.sort_unstable();
+        idx.dedup();
+        let stripes = idx.into_iter().map(|i| self.stripes[i].0.try_lock()).collect::<Option<Vec<_>>>()?;
+        Some(NsGuard { rename: None, stripes })
+    }
 }
 
 #[cfg(test)]

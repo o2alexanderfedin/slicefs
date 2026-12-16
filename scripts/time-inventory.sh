@@ -63,15 +63,28 @@
 # Classes of test hits (from the "// real time:" line in the comment lines
 # right above the sleep):
 #   test-event-poll  "// real time: event poll: <what>", and the sleep is in
-#                    a loop that can end on the event: a bounded poll of a
-#                    condition (an event, not a fixed time). The innermost
-#                    loop, while or for block that encloses the sleep in its
-#                    fn (at any distance) decides; the for of an impl line is
-#                    no loop. It needs an exit: a while condition (not while
-#                    true), or in its body a return, a ? or a conditional
-#                    break (a break on a line with if, else or =>, or nested
-#                    deeper than the loop body). A loop that closed above the
-#                    sleep does not enclose it.
+#                    a loop that ends on a state and has a time limit. The
+#                    innermost loop, while or for block that encloses the
+#                    sleep in its fn (at any distance) decides; the for of an
+#                    impl line is no loop, and a loop that closed above the
+#                    sleep does not enclose it. A loop on the line of the
+#                    sleep, and a while header of more lines with { on a line
+#                    of its own, count too. The loop needs both:
+#                    - a state exit: a part of the while condition (between
+#                      && and ||) that does not read the time and is not
+#                      true, or in the body of the loop itself a break or a
+#                      return under a guard that does not read the time (the
+#                      guard is the line of the exit when it has if, else or
+#                      =>, else the line that opens its block; an exit right
+#                      in the loop body has no guard and does not count). A
+#                      break or return in an inner loop, a closure, an async
+#                      block or a nested fn does not count (an exit after |
+#                      on its line is taken as an exit of a closure), and a ?
+#                      does not count (an error is not the event);
+#                    - a time limit: a for header (a count of passes), or a
+#                      time read, .elapsed() or Instant::now(), in the header
+#                      or in the body of the loop itself.
+#                    A sleep in a fn of UNBOUNDED needs only the state exit.
 #   test-spike       any sleep in a by-hand spike: a fn of SPIKES that has a
 #                    plain #[ignore] or #[ignore = ...] attribute (a sleep in
 #                    a closure of that fn counts; a nested fn does not). Its
@@ -82,9 +95,12 @@
 #                    that stays on real time (real processes, signals or a
 #                    FUSE mount) waits for an event, not for a fixed time
 #   test-unmarked    any other sleep: no reason, an event poll with no
-#                    enclosing loop (mark poll-noloop) or with a loop that has
-#                    no exit (mark poll-noexit), for example for _ in 0..3 or
-#                    a loop whose only break is unconditional, or the old form
+#                    enclosing loop (mark poll-noloop), with a loop that has
+#                    no state exit (mark poll-noexit: for example for _ in
+#                    0..3, a while on the time only, or a loop whose only
+#                    break is unconditional or under a time guard) or with
+#                    no time limit (mark poll-nobound: for example loop { if
+#                    done() { break; } sleep }), or the old form
 #                    "// real time: <reason>"
 # "// real time: watchdog: <reason>" marks the real-time bound of an event
 # wait (a recv_timeout of a hang guard, or the bound of a poll loop). It is
@@ -102,6 +118,7 @@
 #   scope <path> deferred <reason>                   (one for each path)
 #   rule <class> <hits> <reason>                     (one for each rule)
 #   spike <file> <fn> <hits> <reason>                (one for each spike)
+#   unbounded <file> <fn> <hits> <reason>            (one for each UNBOUNDED row)
 #   fixed <tag> <file>:<line>                        (one for each fixed wait)
 #   total prod=<n> test=<n> out-of-scope=<n> bench=<n> <class>=<n> ...
 #         (the counts of the test classes have the labels event-poll=,
@@ -149,6 +166,15 @@ DEFERRED_END
 read -r -d '' SPIKES <<'SPIKES_END'
 crates/slicefs-cli/tests/stress_harness.rs@s5_gate_fairness@spike S5 (Phase 18), run by hand with --ignored: it measures the real hold and wait times of the commit gate; cargo test and CI do not run it
 SPIKES_END
+
+# The polls with no time limit: a loop that waits for a state and has no
+# time limit, because it runs for the whole life of the test process and no
+# test waits for it. One on each line: <file>@<fn>@<reason>. A sleep in the
+# fn that is an event poll in all but the time limit (mark poll-nobound) is
+# test-event-poll; with no state exit it stays test-unmarked.
+read -r -d '' UNBOUNDED <<'UNBOUNDED_END'
+crates/slicefs-cli/tests/stress_harness.rs@start_deadlock_watchdog@the lock-cycle check of the stress builds with deadlock-detect: a detached thread that asks parking_lot for a cycle once each second for the life of the process; no test waits for it, and the stall watchdog of each run bounds the run
+UNBOUNDED_END
 
 # The classes of prod hits. One rule on each line:
 #   <file ERE> @ <fn ERE> @ <text ERE> @ <class> @ <reason>
@@ -292,10 +318,12 @@ pub fn retry(d: Duration) {
   fixture crates/slicefs-cli/tests/poll.rs '#[test]
 fn waits_for_the_child() {
     let mut child = spawn();
+    let begin = Instant::now();
     loop {
         if child.try_wait().unwrap().is_some() {
             break;
         }
+        assert!(begin.elapsed() < LIMIT, "the child did not end");
         // real time: event poll: a child process
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -393,6 +421,162 @@ fn waits_for_the_child() {
     }
 }'
   run_case "E8: a for with a conditional break is test-event-poll" 0 0 test-event-poll
+
+  # W1 to W6: loops that the rule of Phase 56 took as event polls, but that
+  # wait a fixed time, cannot end on the event or have no time limit.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_200_ms() {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(200) {
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "W1: a while on the time only is test-unmarked" 0 1 test-unmarked
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_three_times() {
+    for _ in 0..3 {
+        for x in xs() {
+            if x == 1 {
+                break;
+            }
+        }
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "W2: a break that ends an inner loop is no exit" 0 1 test-unmarked
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_three_times() -> std::io::Result<()> {
+    for _ in 0..3 {
+        let _ = f()?;
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}'
+  run_case "W3: a ? is no exit" 0 1 test-unmarked
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_three_times() {
+    for _ in 0..3 {
+        let g = || {
+            return 1;
+        };
+        let h = |x: u32| if x > 1 { return x; } else { 0 };
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "W4: a return in a closure is no exit" 0 1 test-unmarked
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_for_the_child() {
+    let mut child = spawn();
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "W5: a poll with no time limit is test-unmarked" 0 1 test-unmarked
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_200_ms() {
+    let t = Instant::now();
+    loop {
+        if t.elapsed() > Duration::from_millis(200) {
+            break;
+        }
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "W6: a break under a time guard only is test-unmarked" 0 1 test-unmarked
+
+  # E9: a while on the time with a return on the state in its body.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs 'fn wait_until(limit: Duration, f: impl Fn() -> bool) -> bool {
+    let t = Instant::now();
+    while t.elapsed() < limit {
+        if f() {
+            return true;
+        }
+        // real time: event poll: a thread start
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f()
+}'
+  run_case "E9: a while on the time with a return on the state is test-event-poll" 0 0 test-event-poll
+
+  # E10: a match arm that returns on the state, and a time guard in a match.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs 'fn take(file: &File) -> Option<Held> {
+    let t = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(Held(file)),
+            Err(WouldBlock) if t.elapsed() < LIMIT => {
+                // real time: event poll: the flock of another holder
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("flock: {e:?}"),
+        }
+    }
+}'
+  run_case "E10: a match arm that returns on the state is test-event-poll" 0 0 test-event-poll
+
+  # I1, I2: a while header of more lines, and a poll on one line.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_for_the_child() {
+    let t = Instant::now();
+    while !done()
+        && t.elapsed() < LIMIT
+    {
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "I1: a while header of more lines is test-event-poll" 0 0 test-event-poll
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_for_the_child() {
+    let t = Instant::now();
+    // real time: event poll: a child process
+    while !done() && t.elapsed() < LIMIT { std::thread::sleep(Duration::from_millis(20)); }
+}'
+  run_case "I2: a poll on one line is test-event-poll" 0 0 test-event-poll
+
+  # U1, U2: a poll with no time limit passes only in a fn of UNBOUNDED, and
+  # only with a state exit.
+  fresh
+  fixture crates/slicefs-cli/tests/stress_harness.rs 'fn start_deadlock_watchdog() {
+    std::thread::spawn(|| {
+        let cycles = loop {
+            // real time: event poll: a lock cycle
+            std::thread::sleep(Duration::from_secs(1));
+            let cycles = check();
+            if !cycles.is_empty() {
+                break cycles;
+            }
+        };
+    });
+}'
+  run_case "U1: a poll with no time limit in a fn of UNBOUNDED is test-event-poll" 0 0 test-event-poll
+  fresh
+  fixture crates/slicefs-cli/tests/stress_harness.rs 'fn start_deadlock_watchdog() {
+    std::thread::spawn(|| loop {
+        // real time: event poll: a lock cycle
+        std::thread::sleep(Duration::from_secs(1));
+    });
+}'
+  run_case "U2: a loop with no state exit in a fn of UNBOUNDED is test-unmarked" 0 1 test-unmarked
 
   # F: a test sleep with no reason; the gate names its file and line.
   fresh
@@ -526,6 +710,7 @@ trap 'rm -rf "$SCR"' EXIT
 RC=0
 printf '%s\n' "$RULES" > "$SCR/rules"
 printf '%s\n' "$SPIKES" > "$SCR/spikes"
+printf '%s\n' "$UNBOUNDED" > "$SCR/unbounded"
 
 # One awk program for each file. It finds the test regions and the enclosing
 # fn of each line and prints the raw hits. A test region is the item after a
@@ -563,33 +748,114 @@ function what(s) {
 function word(s, w) {
   return s ~ ("(^|[^A-Za-z0-9_])" w "([^A-Za-z0-9_]|$)")
 }
+# 1 when the stripped line s opens a loop: loop, while or for (not the for
+# of an impl line).
+function isloop(s) {
+  return (word(s, "loop") || word(s, "while") || word(s, "for")) && !word(s, "impl")
+}
+# 1 when the stripped text s reads the time (a time limit, not a state).
+function timeterm(s) {
+  return s ~ /[.]elapsed[(][)]|Instant::now[(]/
+}
+# 1 when the stripped line s opens a body that a break or return in it does
+# not leave the loop of: an inner loop, a closure (|...| {), an async block
+# or a nested fn.
+function isinner(s) {
+  return isloop(s) || s ~ /[|][ \t]*[{]/ || (word(s, "async") && s ~ /[{]/) || word(s, "fn")
+}
 # The mark of an event poll at the sleep line i: walk up through the blocks
 # that enclose the sleep (a line whose start depth is below the current depth
-# opens one) to the fn line. The innermost loop, while or for block (not the
-# for of an impl line) decides: poll when it has an exit, poll-noexit when it
-# has none. No such block before the fn line: poll-noloop.
-function pollmark(i,    cur, q, s) {
+# opens one) to the fn line. The innermost loop, while or for block decides
+# (loopexit). A loop on the line of the sleep itself (before the sleep) is a
+# one-line poll. A line that is only { ends a loop header of more lines
+# (rustfmt form of a long while condition): the lines above it at its depth,
+# up to the loop keyword, are the header. No loop before the fn line:
+# poll-noloop.
+function pollmark(i,    cur, q, s, h, pre) {
+  pre = S[i]
+  sub(/sleep[(].*$/, "", pre)
+  if (isloop(pre) && pre ~ /[{]/) return loopexit(i, i)
   cur = D[i]
   for (q = i - 1; q >= 1 && cur > 0; q--) {
     s = S[q]
     if (s ~ /^[ \t]*$/ || D[q] >= cur) continue
-    if ((word(s, "loop") || word(s, "while") || word(s, "for")) && !word(s, "impl")) return loopexit(q)
+    if (s ~ /^[ \t]*[{][ \t]*$/) {
+      for (h = q - 1; h >= 1; h--) {
+        if (S[h] ~ /^[ \t]*$/) continue
+        if (D[h] != D[q] || S[h] ~ /[;{}][ \t]*$/ || word(S[h], "fn")) break
+        if (isloop(S[h])) return loopexit(h, q)
+      }
+    }
+    if (isloop(s)) return loopexit(q, q)
     if (word(s, "fn")) return "poll-noloop"
     cur = D[q]
   }
   return "poll-noloop"
 }
-# The exit test of the loop that line q opens: a while condition (not while
-# true), or in its body a ?, a return or a conditional break (a break on a
-# line with if, else or =>, or nested deeper than the loop body).
-function loopexit(q,    j, s) {
-  if (word(S[q], "while") && S[q] !~ /(^|[^A-Za-z0-9_])while[ \t]+true[ \t]*[{]/) return "poll"
+# The guard of an exit (a break or return) on line j: the line itself when it
+# has if, else or =>; else the line that opens the block of j (for a plain
+# } else { line, the if line of that chain). "" when j is right in the loop
+# body (an unconditional exit).
+function guard(j, base,    g, k) {
+  if (word(S[j], "if") || word(S[j], "else") || S[j] ~ /=>/) return S[j]
+  if (D[j] <= base + 1) return ""
+  for (g = j - 1; g > 0 && (S[g] ~ /^[ \t]*$/ || D[g] >= D[j]); g--) ;
+  if (word(S[g], "else") && !word(S[g], "if")) {
+    for (k = g - 1; k > 0; k--) {
+      if (S[k] ~ /^[ \t]*$/ || D[k] != D[g]) continue
+      if (word(S[k], "if")) return S[k]
+    }
+  }
+  return S[g]
+}
+# The test of the loop whose header is the lines h to q (q opens the body;
+# h == q for a header on one line). An event poll needs both:
+# - a state exit: a while condition with a part (between && and ||) that is
+#   not a time and not true, or in the body of the loop itself a break or a
+#   return whose guard (see guard) does not read the time. A break or a
+#   return in an inner loop, a closure, an async block or a nested fn does
+#   not leave this loop, and a ? is an error exit, not an event.
+# - a time limit: the header is a for (a count of passes), or the header or
+#   a line in the body of the loop itself reads the time (.elapsed(),
+#   Instant::now().
+# No state exit: poll-noexit. No time limit: poll-nobound.
+function loopexit(h, q,    j, k, s, hdr, c, n, P, state, bound, skip) {
+  hdr = ""
+  for (k = h; k <= q; k++) hdr = hdr " " S[k]
+  state = 0; bound = 0
+  if (word(hdr, "for")) bound = 1
+  if (timeterm(hdr)) bound = 1
+  if (word(hdr, "while")) {
+    c = hdr
+    sub(/^.*(^|[^A-Za-z0-9_])while[ \t]+/, "", c)
+    sub(/[{][^{]*$/, "", c)
+    n = split(c, P, /&&|[|][|]/)
+    for (k = 1; k <= n; k++)
+      if (P[k] !~ /^[ \t]*$/ && P[k] !~ /^[ \t]*true[ \t]*$/ && !timeterm(P[k])) state = 1
+  }
+  skip = -1
   for (j = q + 1; j <= NR && D[j] > D[q]; j++) {
     s = S[j]
-    if (s ~ /[?]/ || word(s, "return")) return "poll"
-    if (word(s, "break") && (word(s, "if") || word(s, "else") || s ~ /=>/ || D[j] > D[q] + 1)) return "poll"
+    if (s ~ /^[ \t]*$/) continue
+    if (skip >= 0) {
+      if (D[j] > skip) continue
+      skip = -1
+    }
+    if (isinner(s)) {
+      if (j < NR && D[j + 1] > D[j]) skip = D[j]
+      continue
+    }
+    if (timeterm(s)) bound = 1
+    # An exit after the start of a closure on its line (|x| or || after
+    # (, a comma, = or move) is taken as an exit of that closure.
+    if (match(s, /(^|[^A-Za-z0-9_])(break|return)([^A-Za-z0-9_]|$)/) && substr(s, 1, RSTART) !~ /(^|[(,=]|move)[ \t]*[|]/) {
+      c = guard(j, D[q])
+      if (c != "" && !timeterm(c)) state = 1
+    }
   }
-  return "poll-noexit"
+  if (!state) return "poll-noexit"
+  if (!bound) return "poll-nobound"
+  return "poll"
 }
 { L[NR] = $0 }
 END {
@@ -668,14 +934,25 @@ END {
 }
 AWK_END
 
-# The classes. The rules file comes first, then the spikes file, then the raw
-# hits. Each prod hit gets the class of the first rule that matches; a test
+# The classes. The rules file comes first, then the spikes file, then the
+# unbounded-polls file, then the raw hits. Each prod hit gets the class of the first rule that matches; a test
 # hit in a listed spike fn with the #[ignore] mark is test-spike; each other
 # test hit gets the class of its mark (a fixed-wait mark of any tag is
 # test-fixed-wait). The output is the hit records, the rule, spike and fixed
 # records, then one line "counts <class>=<n> ...".
 read -r -d '' CLASSPROG <<'CLASS_END'
 FNR == 1 { part++ }
+part == 3 {
+  if ($0 == "") next
+  n = split($0, P, "@")
+  if (n != 3) {
+    printf "time-inventory: bad unbounded poll (%d fields): %s\n", n, $0 > "/dev/stderr"
+    bad = 1
+    next
+  }
+  nu++; UBFILE[nu] = P[1]; UBFN[nu] = P[2]; UBWHY[nu] = P[3]; UBK[P[1] SUBSEP P[2]] = nu; UBHITS[nu] = 0
+  next
+}
 part == 2 {
   if ($0 == "") next
   n = split($0, P, "@")
@@ -718,6 +995,9 @@ $1 == "raw" {
   } else if (kind == "test") {
     cls = "test-unmarked"
     if (mark == "poll") cls = "test-event-poll"
+    else if (mark == "poll-nobound" && ((file SUBSEP fn) in UBK)) {
+      cls = "test-event-poll"; UBHITS[UBK[file SUBSEP fn]]++
+    }
     else if (mark ~ /^fixed:/) {
       cls = "test-fixed-wait"
       NFX++; FXTAG[NFX] = substr(mark, 7); FXLOC[NFX] = loc
@@ -730,6 +1010,7 @@ $1 == "raw" {
 END {
   for (r = 1; r <= nr; r++) printf "rule\t%s\t%d\t%s\n", RCLS[r], RHITS[r], RWHY[r]
   for (x = 1; x <= ns; x++) printf "spike\t%s\t%s\t%d\t%s\n", SPFILE[x], SPFN[x], SPHITS[x], SPWHY[x]
+  for (x = 1; x <= nu; x++) printf "unbounded\t%s\t%s\t%d\t%s\n", UBFILE[x], UBFN[x], UBHITS[x], UBWHY[x]
   for (x = 1; x <= NFX; x++) printf "fixed\t%s\t%s\n", FXTAG[x], FXLOC[x]
   printf "counts\tprod=%d\ttest=%d\tout-of-scope=%d\tbench=%d\tclock=%d\tclock-impl=%d\tprimitive=%d\twall=%d\tother-process=%d\tlock-stats=%d\tunclassified=%d\tevent-poll=%d\tfixed-wait=%d\tunmarked=%d\tspike=%d\n",
     CNT["prod"], CNT["test"], CNT["out-of-scope"], CNT["bench"], CNT["clock"], CNT["clock-impl"],
@@ -783,10 +1064,10 @@ while IFS= read -r f; do
 done < "$SCR/files"
 
 awk -F"$TAB" '$1 == "raw"' "$SCR/all" > "$SCR/raw"
-awk -F"$TAB" "$CLASSPROG" "$SCR/rules" "$SCR/spikes" "$SCR/raw" > "$SCR/classed" || RC=1
+awk -F"$TAB" "$CLASSPROG" "$SCR/rules" "$SCR/spikes" "$SCR/unbounded" "$SCR/raw" > "$SCR/classed" || RC=1
 awk -F"$TAB" '$1 == "hit"' "$SCR/classed"
 printf '%s\n' "$DEFERRED" | awk -F@ -v t="$TAB" 'NF >= 2 { print "scope" t $1 t "deferred" t $2 }'
-awk -F"$TAB" '$1 == "rule" || $1 == "spike" || $1 == "fixed"' "$SCR/classed"
+awk -F"$TAB" '$1 == "rule" || $1 == "spike" || $1 == "unbounded" || $1 == "fixed"' "$SCR/classed"
 COUNTS=$(awk -F"$TAB" '$1 == "counts"' "$SCR/classed" | cut -f2-)
 printf 'total\t%s\n' "$COUNTS"
 

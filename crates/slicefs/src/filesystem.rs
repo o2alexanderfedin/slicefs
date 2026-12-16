@@ -388,6 +388,9 @@ pub enum Pause {
     /// A size change of a closed file has claimed the inode: its transient
     /// cell is locked and in the cell map, the stripe is released.
     SizeClaimed,
+    /// A size change found the stripe of its inode held by another request,
+    /// before it waits for that stripe. It holds no lock.
+    SizeStripeWait,
     /// A setattr of other fields (or another `with_inode_locked` call)
     /// holds the stripe and has read the cell map, before it locks a cell.
     FieldsStriped,
@@ -4631,7 +4634,14 @@ impl SliceFsFilesystem {
             // has linked `ino` holds it until its record is appended
             // (`new_entry`): so this change's record comes after it (WR-03,
             // D-08). The caller holds no stripe (stripes rank before cells).
-            let ns = self.ns.lock(&[ino]);
+            // A held stripe is a wait: the pause point shows it to a test.
+            let ns = match self.ns.try_lock(&[ino]) {
+                Some(ns) => ns,
+                None => {
+                    self.pause(Pause::SizeStripeWait);
+                    self.ns.lock(&[ino])
+                }
+            };
             // Case A: the inode has an open write state (also one that its
             // last release is still storing). The stripe is released before
             // the cell lock: the change can wait for steps.
@@ -7970,7 +7980,7 @@ mod tests {
             let (seen, msg, go) = match at {
                 Pause::SizeClaimed => (&s_seen, "s-claimed", &go_s_rx),
                 Pause::FieldsStriped => (&f_seen, "f-armed", &go_f_rx),
-                Pause::CommitGateWait | Pause::CommitGateReleased => return,
+                Pause::SizeStripeWait | Pause::CommitGateWait | Pause::CommitGateReleased => return,
             };
             if !seen.swap(true, Ordering::SeqCst) {
                 hook_tx.lock().unwrap().send(msg).unwrap();
