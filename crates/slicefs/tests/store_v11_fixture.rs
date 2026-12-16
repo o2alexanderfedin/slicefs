@@ -115,9 +115,14 @@ impl Manifest {
             if let Some(rest) = line.strip_prefix("ref ") {
                 let parts: Vec<&str> = rest.split(' ').collect();
                 let [name, kind, target] = parts[..] else { return Err(format!("MANIFEST: a bad ref line `{line}`")) };
+                if refs.iter().any(|(n, _, _)| n == name) {
+                    return Err(format!("MANIFEST: two ref lines for {name}"));
+                }
                 refs.push((name.to_string(), kind.to_string(), target.to_string()));
             } else if let Some(name) = line.strip_prefix("entries ") {
-                blocks.insert(name.to_string(), Vec::new());
+                if blocks.insert(name.to_string(), Vec::new()).is_some() {
+                    return Err(format!("MANIFEST: two blocks `entries {name}`"));
+                }
                 current = Some(name.to_string());
             } else if line.is_empty() {
                 current = None;
@@ -255,43 +260,45 @@ fn app(local: &Path) -> App {
     App::builder(config).clock(ManualClock::new() as Arc<dyn Clock>).build().unwrap()
 }
 
-/// The raw bytes of a MANIFEST path (the reverse of [`enc`]).
-fn dec(path: &str) -> Vec<u8> {
+/// The raw bytes of a MANIFEST path (the reverse of [`enc`]). A `%` that is
+/// not followed by two hex digits is an error.
+fn dec(path: &str) -> Result<Vec<u8>, String> {
     let b = path.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        let hex = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
-        match (b[i], hex) {
-            (b'%', Some(v)) => {
-                out.push(v);
-                i += 3;
-            }
-            (c, _) => {
-                out.push(c);
-                i += 1;
-            }
+        if b[i] == b'%' {
+            let hex = b.get(i + 1..i + 3).filter(|h| h.iter().all(u8::is_ascii_hexdigit)).ok_or(format!("{path}: a bad %XX"))?;
+            out.push(u8::from_str_radix(std::str::from_utf8(hex).expect("hex digits"), 16).expect("two hex digits"));
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
         }
     }
-    out
+    Ok(out)
 }
 
 /// The entry lines of one ref, by the raw bytes of the path; the value is the
-/// fields of the line (path, sha256, size, mode).
-fn by_path(lines: &[String]) -> BTreeMap<Vec<u8>, Vec<String>> {
-    lines
-        .iter()
-        .map(|l| {
-            let fields: Vec<String> = l.split("  ").map(str::to_string).collect();
-            (dec(&fields[0]), fields)
-        })
-        .collect()
+/// fields of the line (path, sha256, size, mode). Two lines with the same
+/// path are an error.
+fn by_path(lines: &[String]) -> Result<BTreeMap<Vec<u8>, Vec<String>>, String> {
+    let mut out = BTreeMap::new();
+    for l in lines {
+        let fields: Vec<String> = l.split("  ").map(str::to_string).collect();
+        let raw = dec(&fields[0])?;
+        if out.insert(raw, fields).is_some() {
+            return Err(format!("{}: two lines with this path", l.split("  ").next().unwrap_or(l)));
+        }
+    }
+    Ok(out)
 }
 
 /// Compare the listing `got` of the ref `name` with its MANIFEST block
 /// `want`. The first difference in path order is the error.
 fn compare(name: &str, got: &[String], want: &[String]) -> Result<(), String> {
-    let (got, want) = (by_path(got), by_path(want));
+    let got = by_path(got).map_err(|e| format!("ref {name}: the tree: {e}"))?;
+    let want = by_path(want).map_err(|e| format!("ref {name}: MANIFEST: {e}"))?;
     let paths: BTreeSet<&Vec<u8>> = got.keys().chain(want.keys()).collect();
     for raw in paths {
         let path = enc(raw);
@@ -556,6 +563,13 @@ fn a_changed_manifest_fails_the_check() {
     manifest.blocks.get_mut(&name).unwrap().remove(i);
     let err = run_check(&manifest, &|_| {}).expect_err("a removed entry fails the check");
     assert!(err.contains(&format!("{path}: in the tree, not in MANIFEST")), "the error names the path: {err}");
+
+    // One entry line two times.
+    let mut manifest = Manifest::read().unwrap();
+    let block = manifest.blocks.get_mut(&name).unwrap();
+    block.insert(i, block[i].clone());
+    let err = run_check(&manifest, &|_| {}).expect_err("a line two times fails the check");
+    assert!(err.contains(&format!("{path}: two lines with this path")), "the error names the path: {err}");
 
     // One changed ref target.
     let mut manifest = Manifest::read().unwrap();
