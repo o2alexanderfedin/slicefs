@@ -74,7 +74,7 @@ fn seeded(app: &App, dir: &Path) -> std::path::PathBuf {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.join("store");
-    slicefs_cli::seed::run_seed_full(app, &store, &src, None, None, None, &[]).unwrap();
+    slicefs_cli::test_flow::create_seed_clone(app, &store, &src, "base", None).unwrap();
     store
 }
 
