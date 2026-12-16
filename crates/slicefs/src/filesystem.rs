@@ -1834,10 +1834,14 @@ impl SliceFsFilesystem {
     }
 
     /// The `pools:` line of the unmount: the counters of the zstd context
-    /// pools of the store.
+    /// pools and of the read buffers of the store, on one line.
     pub fn pools_line(&self) -> String {
-        let codecs = self.io.lock().unwrap_or_else(|e| e.into_inner()).store().codecs();
-        format!("pools: {}", codecs.stats())
+        let (codecs, buffers) = {
+            let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+            let store = io.store();
+            (store.codecs(), store.buffers())
+        };
+        format!("pools: {} buffers {}", codecs.stats(), buffers.stats())
     }
 
     /// True if a test hook fails this rebase step (see `test_fail_steps`).
@@ -6045,6 +6049,17 @@ mod tests {
         let meta = DictMetadataStore::new(io.clone());
         let fs = SliceFsFilesystem::new(meta, io, None);
         (fs, dir)
+    }
+
+    /// The unmount line: the codec counters first (ab.sh and the flusher
+    /// test read that prefix), then the buffer counters, on one line.
+    #[test]
+    fn the_pools_line_shows_the_codecs_and_the_buffers() {
+        let (fs, _dir) = fresh_fs();
+        let line = fs.pools_line();
+        assert!(line.starts_with("pools: compress hits="), "{line}");
+        assert!(line.contains(" buffers hits=") && line.contains("held_bytes="), "{line}");
+        assert!(!line.contains('\n'), "{line}");
     }
 
     /// A step in flight that never ends, inside a scope whose deadline has
