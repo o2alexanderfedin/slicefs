@@ -648,7 +648,7 @@ fn ids(boot: u8) -> HostIds {
 fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        // real time: fixed wait (watchdog): the bound of a hung test
+        // real time: watchdog: the bound of a hung test
         if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
             eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
             std::process::abort();

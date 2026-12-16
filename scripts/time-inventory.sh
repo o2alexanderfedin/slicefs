@@ -60,13 +60,31 @@
 #
 # Classes of test hits (from the "// real time:" line in the comment lines
 # right above the sleep):
-#   test-event-poll  "// real time: event poll: <what>", and a loop, while or
-#                    for line is in the 6 lines above the sleep: a bounded
-#                    poll of a condition (an event, not a fixed time)
+#   test-event-poll  "// real time: event poll: <what>", and the sleep is in
+#                    a loop that can end on the event: a bounded poll of a
+#                    condition (an event, not a fixed time). The innermost
+#                    loop, while or for block that encloses the sleep in its
+#                    fn (at any distance) decides; the for of an impl line is
+#                    no loop. It needs an exit: a while condition (not while
+#                    true), or in its body a return, a ? or a conditional
+#                    break (a break on a line with if, else or =>, or nested
+#                    deeper than the loop body). A loop that closed above the
+#                    sleep does not enclose it.
+#   test-spike       any sleep in a by-hand spike: a fn of SPIKES that has a
+#                    plain #[ignore] or #[ignore = ...] attribute (a sleep in
+#                    a closure of that fn counts; a nested fn does not). Its
+#                    reason comment is not read
 #   test-fixed-wait  "// real time: fixed wait (<tag>): <reason>", where the
 #                    tag is an issue number #N or a name of TEST_EXCEPTIONS
-#   test-unmarked    any other sleep: no reason, an event poll with no loop,
-#                    an unknown tag, or the old form "// real time: <reason>"
+#   test-unmarked    any other sleep: no reason, an event poll with no
+#                    enclosing loop (mark poll-noloop) or with a loop that has
+#                    no exit (mark poll-noexit), for example for _ in 0..3 or
+#                    a loop whose only break is unconditional, an unknown tag,
+#                    or the old form "// real time: <reason>"
+# "// real time: watchdog: <reason>" marks the real-time bound of an event
+# wait (a recv_timeout of a hang guard, or the bound of a poll loop). It is
+# not a sleep and the gate does not read it; above a sleep it is no reason,
+# and the sleep is test-unmarked.
 # TEST_EXCEPTIONS (the tags of a fixed wait that need no issue):
 #   other-process  the wait orders the test against a real child process, a
 #                  FUSE mount or a lock of another holder
@@ -75,19 +93,27 @@
 #                  a stop, the lock-stats rows, the pace of the stress harness
 #   watchdog       a real-time bound that fails a hung test (CONTEXT
 #                  "[Hang guard]")
+# SPIKES (the by-hand spikes): a spike is a test with #[ignore] that measures
+# real time and that only a person runs. It is exempt from the gate only when
+# its file and fn are in SPIKES and the fn has the attribute. The attribute
+# alone is no exemption, because CI runs some #[ignore] tests as child
+# processes (lease_child, temp_child, gc_hold_child, panic_child).
+# #[cfg_attr(..., ignore)] is not #[ignore].
 #
 # Output records, separated by a tab, in this order:
 #   hit <kind> <file>:<line> <class> <fn> <text>     (fn is - outside a fn)
 #   scope <path> deferred <reason>                   (one for each path)
 #   rule <class> <hits> <reason>                     (one for each rule)
 #   exception <name> <hits> <reason>                 (one for each exception)
+#   spike <file> <fn> <hits> <reason>                (one for each spike)
 #   fixed <tag> <file>:<line>                        (one for each fixed wait)
 #   total prod=<n> test=<n> out-of-scope=<n> bench=<n> <class>=<n> ...
 #         (the counts of the test classes have the labels event-poll=,
-#         fixed-wait= and unmarked=)
+#         fixed-wait=, unmarked= and spike=)
 #
 # Exit code: 0 when complete. 1 when a prod hit is unclassified or awk fails.
-# With --gate, also 1 while a test hit is test-unmarked. 2 on a usage error.
+# With --gate, also 1 while a test hit is test-unmarked (test-spike does not
+# fail it). 2 on a usage error.
 
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.." || exit 2
@@ -128,6 +154,13 @@ other-process@the wait orders the test against a real child process, a FUSE moun
 real-latency@the real time is what the test measures: the real time of a stop, the lock-stats rows, the pace of the stress harness
 watchdog@a real-time bound that fails a hung test
 EXCEPTIONS_END
+
+# The by-hand spikes: tests that measure real time and that only a person
+# runs (cargo test --ignored). One on each line: <file>@<fn>@<reason>. A sleep
+# in the fn is test-spike only when the fn also has an #[ignore] attribute.
+read -r -d '' SPIKES <<'SPIKES_END'
+crates/slicefs-cli/tests/stress_harness.rs@s5_gate_fairness@spike S5 (Phase 18), run by hand with --ignored: it measures the real hold and wait times of the commit gate; cargo test and CI do not run it
+SPIKES_END
 
 # The classes of prod hits. One rule on each line:
 #   <file ERE> @ <fn ERE> @ <text ERE> @ <class> @ <reason>
@@ -292,6 +325,87 @@ fn waits_for_the_child() {
 }'
   run_case "E2: an event poll with no loop is test-unmarked" 0 1 test-unmarked
 
+  # E3: the loop line of a poll can be far above the sleep.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_for_the_child() {
+    let mut child = spawn();
+    let begin = Instant::now();
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if begin.elapsed() >= LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child did not end");
+        }
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "E3: an event poll whose loop line is far above is test-event-poll" 0 0 test-event-poll
+
+  # E4: a loop that closed above the sleep does not enclose it.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_after_a_loop() {
+    for n in 0..3 {
+        start(n);
+    }
+    // real time: event poll: a child process
+    std::thread::sleep(Duration::from_millis(20));
+}'
+  run_case "E4: a sleep after a closed loop is test-unmarked" 0 1 test-unmarked
+
+  # E5: the for of an impl line opens no loop.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs 'impl Wait for Probe {
+    fn pause(&self) {
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "E5: the for of an impl line is no loop" 0 1 test-unmarked
+
+  # E6: a fixed-count for with no exit is a fixed wait in a loop.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_three_times() {
+    for _ in 0..3 {
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "E6: a sleep in a fixed-count for with no exit is test-unmarked" 0 1 test-unmarked
+
+  # E7: a loop whose only break is unconditional ends after one pass.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_once() {
+    loop {
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+        break;
+    }
+}'
+  run_case "E7: a sleep in a loop whose only break is unconditional is test-unmarked" 0 1 test-unmarked
+
+  # E8: a bounded for that breaks on the event is a poll.
+  fresh
+  fixture crates/slicefs-cli/tests/poll.rs '#[test]
+fn waits_for_the_child() {
+    let mut child = spawn();
+    for _ in 0..50 {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        // real time: event poll: a child process
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}'
+  run_case "E8: a for with a conditional break is test-event-poll" 0 0 test-event-poll
+
   # F: a test sleep with no reason; the gate names its file and line.
   fresh
   fixture crates/storage-engine/tests/pause.rs '#[test]
@@ -346,6 +460,40 @@ fn old() {
 }'
   run_case "F4: the old form of the reason is test-unmarked" 0 1 test-unmarked
 
+  # S1: a sleep in a listed spike fn with #[ignore] (here in a closure).
+  fresh
+  fixture crates/slicefs-cli/tests/stress_harness.rs '#[test]
+#[ignore = "spike S5, by hand"]
+fn s5_gate_fairness() {
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+        });
+    });
+}'
+  run_case "S1: a sleep in a listed #[ignore] spike is test-spike" 0 0 test-spike
+
+  # S2: the SPIKES row alone does not exempt a fn with no #[ignore].
+  fresh
+  fixture crates/slicefs-cli/tests/stress_harness.rs '#[test]
+fn s5_gate_fairness() {
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+        });
+    });
+}'
+  run_case "S2: a listed spike fn with no #[ignore] is not a spike" 0 1 test-unmarked
+
+  # S3: #[ignore] alone does not exempt a fn (CI runs child entries).
+  fresh
+  fixture crates/slicefs-cli/tests/child.rs '#[test]
+#[ignore = "runs as the child of a test"]
+fn temp_child() {
+    std::thread::sleep(Duration::from_millis(20));
+}'
+  run_case "S3: an #[ignore] test that is not listed is not a spike" 0 1 test-unmarked
+
   # G: a test of a crate that Phase 45 does not convert.
   fresh
   fixture crates/storage/tests/journal.rs '#[test]
@@ -382,6 +530,7 @@ trap 'rm -rf "$SCR"' EXIT
 RC=0
 printf '%s\n' "$RULES" > "$SCR/rules"
 printf '%s\n' "$TEST_EXCEPTIONS" > "$SCR/exceptions"
+printf '%s\n' "$SPIKES" > "$SCR/spikes"
 
 # One awk program for each file. It finds the test regions and the enclosing
 # fn of each line and prints the raw hits. A test region is the item after a
@@ -394,7 +543,9 @@ printf '%s\n' "$TEST_EXCEPTIONS" > "$SCR/exceptions"
 #   tkind     the kind of a hit in a test region
 #   testfile  1 for a test file: only its sleeps count
 # The mark of a test sleep is from the "// real time:" line in the comment
-# lines right above it: poll, poll-noloop, fixed:<tag> or none.
+# lines right above it: poll, poll-noloop, poll-noexit, fixed:<tag> or none.
+# Each line also keeps its brace depth at the line start (D), for the walk
+# of an event poll out to its enclosing loop.
 read -r -d '' AWKPROG <<'AWK_END'
 function strip(s) {
   sub(/[ \t]\/\/.*$/, "", s)
@@ -413,16 +564,51 @@ function what(s) {
   if (s ~ /[.]elapsed[(][)]/) return "elapsed"
   return ""
 }
+# 1 when the stripped line s has the word w.
+function word(s, w) {
+  return s ~ ("(^|[^A-Za-z0-9_])" w "([^A-Za-z0-9_]|$)")
+}
+# The mark of an event poll at the sleep line i: walk up through the blocks
+# that enclose the sleep (a line whose start depth is below the current depth
+# opens one) to the fn line. The innermost loop, while or for block (not the
+# for of an impl line) decides: poll when it has an exit, poll-noexit when it
+# has none. No such block before the fn line: poll-noloop.
+function pollmark(i,    cur, q, s) {
+  cur = D[i]
+  for (q = i - 1; q >= 1 && cur > 0; q--) {
+    s = S[q]
+    if (s ~ /^[ \t]*$/ || D[q] >= cur) continue
+    if ((word(s, "loop") || word(s, "while") || word(s, "for")) && !word(s, "impl")) return loopexit(q)
+    if (word(s, "fn")) return "poll-noloop"
+    cur = D[q]
+  }
+  return "poll-noloop"
+}
+# The exit test of the loop that line q opens: a while condition (not while
+# true), or in its body a ?, a return or a conditional break (a break on a
+# line with if, else or =>, or nested deeper than the loop body).
+function loopexit(q,    j, s) {
+  if (word(S[q], "while") && S[q] !~ /(^|[^A-Za-z0-9_])while[ \t]+true[ \t]*[{]/) return "poll"
+  for (j = q + 1; j <= NR && D[j] > D[q]; j++) {
+    s = S[j]
+    if (s ~ /[?]/ || word(s, "return")) return "poll"
+    if (word(s, "break") && (word(s, "if") || word(s, "else") || s ~ /=>/ || D[j] > D[q] + 1)) return "poll"
+  }
+  return "poll-noexit"
+}
 { L[NR] = $0 }
 END {
-  depth = 0; armed = 0; intest = 0; tstart = 0; sawopen = 0; sp = 0
+  depth = 0; armed = 0; intest = 0; tstart = 0; sawopen = 0; sp = 0; ignarm = 0
   for (i = 1; i <= NR; i++) {
     line = L[i]
+    D[i] = depth
     cmt = (line ~ /^[ \t]*\/\//)
     s = strip(line)
     S[i] = (cmt ? "" : s)
-    if (!cmt && s ~ /^[ \t]*#\[/) {
+    isattr = (!cmt && s ~ /^[ \t]*#\[/)
+    if (isattr) {
       if (s ~ /#\[cfg\((all\()?test[,)]/ && !intest) armed = 1
+      if (s ~ /^[ \t]*#\[ignore([ \t]*=.*)?\][ \t]*$/) ignarm = 1
     } else if (!cmt && armed && s !~ /^[ \t]*$/) {
       armed = 0; intest = 1; tstart = depth; sawopen = 0
     }
@@ -430,9 +616,11 @@ END {
     if (!cmt && match(s, /(^|[^A-Za-z0-9_])fn[ \t]+[A-Za-z_][A-Za-z0-9_]*/)) {
       piece = substr(s, RSTART, RLENGTH)
       sub(/^.*fn[ \t]+/, "", piece)
-      sp++; SN[sp] = piece; SD[sp] = depth; SO[sp] = 0
+      sp++; SN[sp] = piece; SD[sp] = depth; SO[sp] = 0; SI[sp] = ignarm
     }
+    if (!cmt && !isattr && s !~ /^[ \t]*$/) ignarm = 0
     FN[i] = (sp > 0 ? SN[sp] : "-")
+    IG[i] = (sp > 0 ? SI[sp] : 0)
     if (!cmt) {
       t = s
       o = gsub(/[{]/, "{", t)
@@ -466,10 +654,7 @@ END {
         if (c !~ /^[ \t]*\/\/[ \t]*real time:/) continue
         sub(/^[ \t]*\/\/[ \t]*real time:[ \t]*/, "", c)
         if (c ~ /^event poll:[ \t]*[^ \t]/) {
-          mark = "poll-noloop"
-          for (q = i - 1; q >= 1 && q >= i - 6; q--) {
-            if (S[q] ~ /(^|[^A-Za-z0-9_])(loop|while|for)([^A-Za-z0-9_]|$)/) { mark = "poll"; break }
-          }
+          mark = pollmark(i)
         } else if (c ~ /^fixed wait [(][^()]+[)]:[ \t]*[^ \t]/) {
           tag = c
           sub(/^fixed wait [(]/, "", tag)
@@ -482,16 +667,18 @@ END {
     x = L[i]
     gsub(/\t/, " ", x)
     sub(/^ +/, "", x)
-    printf "raw\t%s\t%s:%d\t%s\t%s\t%s\t%s\n", k, f, i, FN[i], w, mark, x
+    printf "raw\t%s\t%s:%d\t%s\t%s\t%s\t%d\t%s\n", k, f, i, FN[i], w, mark, IG[i], x
   }
   if (bad) exit 1
 }
 AWK_END
 
 # The classes. The rules file comes first, then the exceptions file, then the
-# raw hits. Each prod hit gets the class of the first rule that matches; each
-# test hit gets the class of its mark. The output is the hit records, the
-# rule, exception and fixed records, then one line "counts <class>=<n> ...".
+# spikes file, then the raw hits. Each prod hit gets the class of the first
+# rule that matches; a test hit in a listed spike fn with the #[ignore] mark
+# is test-spike; each other test hit gets the class of its mark. The output
+# is the hit records, the rule, exception, spike and fixed records, then one
+# line "counts <class>=<n> ...".
 read -r -d '' CLASSPROG <<'CLASS_END'
 FNR == 1 { part++ }
 part == 2 {
@@ -503,6 +690,17 @@ part == 2 {
     next
   }
   ne++; ENAME[ne] = P[1]; EWHY[ne] = P[2]; EXC[P[1]] = ne; EHITS[ne] = 0
+  next
+}
+part == 3 {
+  if ($0 == "") next
+  n = split($0, P, "@")
+  if (n != 3) {
+    printf "time-inventory: bad spike (%d fields): %s\n", n, $0 > "/dev/stderr"
+    bad = 1
+    next
+  }
+  ns++; SPFILE[ns] = P[1]; SPFN[ns] = P[2]; SPWHY[ns] = P[3]; SPK[P[1] SUBSEP P[2]] = ns; SPHITS[ns] = 0
   next
 }
 part == 1 {
@@ -520,7 +718,7 @@ part == 1 {
   next
 }
 $1 == "raw" {
-  kind = $2; loc = $3; fn = $4; mark = $6; text = $7
+  kind = $2; loc = $3; fn = $4; mark = $6; ign = $7; text = $8
   file = loc; sub(/:[0-9]+$/, "", file)
   if (kind == "prod") {
     cls = "unclassified"
@@ -531,6 +729,8 @@ $1 == "raw" {
       cls = RCLS[r]; RHITS[r]++
       break
     }
+  } else if (kind == "test" && ign == 1 && ((file SUBSEP fn) in SPK)) {
+    cls = "test-spike"; SPHITS[SPK[file SUBSEP fn]]++
   } else if (kind == "test") {
     cls = "test-unmarked"
     if (mark == "poll") cls = "test-event-poll"
@@ -550,11 +750,12 @@ $1 == "raw" {
 END {
   for (r = 1; r <= nr; r++) printf "rule\t%s\t%d\t%s\n", RCLS[r], RHITS[r], RWHY[r]
   for (e = 1; e <= ne; e++) printf "exception\t%s\t%d\t%s\n", ENAME[e], EHITS[e], EWHY[e]
+  for (x = 1; x <= ns; x++) printf "spike\t%s\t%s\t%d\t%s\n", SPFILE[x], SPFN[x], SPHITS[x], SPWHY[x]
   for (x = 1; x <= NFX; x++) printf "fixed\t%s\t%s\n", FXTAG[x], FXLOC[x]
-  printf "counts\tprod=%d\ttest=%d\tout-of-scope=%d\tbench=%d\tclock=%d\tclock-impl=%d\tprimitive=%d\twall=%d\tother-process=%d\tlock-stats=%d\tunclassified=%d\tevent-poll=%d\tfixed-wait=%d\tunmarked=%d\n",
+  printf "counts\tprod=%d\ttest=%d\tout-of-scope=%d\tbench=%d\tclock=%d\tclock-impl=%d\tprimitive=%d\twall=%d\tother-process=%d\tlock-stats=%d\tunclassified=%d\tevent-poll=%d\tfixed-wait=%d\tunmarked=%d\tspike=%d\n",
     CNT["prod"], CNT["test"], CNT["out-of-scope"], CNT["bench"], CNT["clock"], CNT["clock-impl"],
     CNT["primitive"], CNT["wall"], CNT["other-process"], CNT["lock-stats"], CNT["unclassified"],
-    CNT["test-event-poll"], CNT["test-fixed-wait"], CNT["test-unmarked"]
+    CNT["test-event-poll"], CNT["test-fixed-wait"], CNT["test-unmarked"], CNT["test-spike"]
   if (bad) exit 1
 }
 CLASS_END
@@ -603,10 +804,10 @@ while IFS= read -r f; do
 done < "$SCR/files"
 
 awk -F"$TAB" '$1 == "raw"' "$SCR/all" > "$SCR/raw"
-awk -F"$TAB" "$CLASSPROG" "$SCR/rules" "$SCR/exceptions" "$SCR/raw" > "$SCR/classed" || RC=1
+awk -F"$TAB" "$CLASSPROG" "$SCR/rules" "$SCR/exceptions" "$SCR/spikes" "$SCR/raw" > "$SCR/classed" || RC=1
 awk -F"$TAB" '$1 == "hit"' "$SCR/classed"
 printf '%s\n' "$DEFERRED" | awk -F@ -v t="$TAB" 'NF >= 2 { print "scope" t $1 t "deferred" t $2 }'
-awk -F"$TAB" '$1 == "rule" || $1 == "exception" || $1 == "fixed"' "$SCR/classed"
+awk -F"$TAB" '$1 == "rule" || $1 == "exception" || $1 == "spike" || $1 == "fixed"' "$SCR/classed"
 COUNTS=$(awk -F"$TAB" '$1 == "counts"' "$SCR/classed" | cut -f2-)
 printf 'total\t%s\n' "$COUNTS"
 
