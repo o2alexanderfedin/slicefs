@@ -1579,9 +1579,12 @@ fn long_run() {
 }
 
 /// Serialize off: the target of Phases 19-21, in the default suite since
-/// Phase 19. All three modes, 4 threads, 2 s each (multi-handle 1 s, so the
-/// binary stays under about 10 s; RESEARCH Risk 7); the files are small, so
-/// the dirty total stays below the budget.
+/// Phase 19. All three modes, 4 threads, on the manual clock: each run lasts
+/// `secs` of the clock of the run, that is `secs / OP_TIME` ops across the
+/// threads (one-file and many-files 1 s, 250 ops; multi-handle 2 s, 500
+/// ops). So each mode makes at least the ops of the real-time runs that
+/// plan 56-05 measured (165, 196 and 450). The files are small, so the
+/// dirty total stays below the budget.
 #[test]
 fn serialize_off_target() {
     for mode in [Mode::OneFile, Mode::ManyFiles, Mode::MultiHandle] {
@@ -1604,8 +1607,11 @@ fn serialize_off_target() {
 /// A create, a write and a release at the root, after the run. The run has
 /// joined the commit thread, so no cut comes after these requests: the log
 /// after the last cut has their records, whatever the time of the last cut
-/// of the run was (#549). On a busy host the last cut can come after the
-/// last request of the workers.
+/// of the run was (#549). On the manual clock the last cut of the run is at
+/// one `COMMIT_EVERY` before the deadline, and the requests of the workers
+/// in that last `COMMIT_EVERY` come after it. But the seed picks the kinds
+/// of these requests, and not each kind writes a record (a read writes
+/// none). These requests always write records, whatever the seed is.
 fn after_the_last_cut(fs: &SliceFsFilesystem, seed: u64) {
     let (ino, fh) = match h::handle_create(fs, ROOT, "after-the-last-cut", S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
@@ -1622,13 +1628,16 @@ fn after_the_last_cut(fs: &SliceFsFilesystem, seed: u64) {
 
 /// ROADMAP Phase 19 criterion 5: after a crash, replay of the write log of
 /// a serialize-off run gives the state the run applied (names, inode numbers
-/// of creates, sizes, content, link counts, mtime and ctime). The commit
-/// thread cuts the log every 250 ms during the run, but not in its last
-/// 250 ms, so the log holds the end of the run. The workers release every
-/// handle at the end, as a client would. Then the file system is dropped
-/// with no commit and no shutdown, and the store is loaded and replayed.
-/// On a busy host the last cut can come after the last request of the
-/// workers, so the test adds requests after the run (`after_the_last_cut`).
+/// of creates, sizes, content, link counts, mtime and ctime). Each run is on
+/// the manual clock and lasts `secs` (1 s) of the clock of the run, that is
+/// `secs / OP_TIME` ops (250) across the threads. The commit thread cuts the
+/// log at each `COMMIT_EVERY` of that clock, the last time at one
+/// `COMMIT_EVERY` before the deadline, so the log holds the end of the run. The
+/// workers release every handle at the end, as a client would. Then the
+/// file system is dropped with no commit and no shutdown, and the store is
+/// loaded and replayed. The seed picks the kinds of the requests after the
+/// last cut, and some kinds write no record, so the test adds requests that
+/// always write records after the run (`after_the_last_cut`).
 #[test]
 fn crash_replay_matches_apply() {
     for mode in [Mode::ManyFiles, Mode::OneFile] {
