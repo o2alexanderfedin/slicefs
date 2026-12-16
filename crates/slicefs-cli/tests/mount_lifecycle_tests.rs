@@ -575,7 +575,7 @@ mod race {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("a.txt"), b"seed").unwrap();
         let store = dir.join("store");
-        slicefs_cli::seed::run_seed(&app, &store, &src, None).unwrap();
+        slicefs_cli::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
         store
     }
 

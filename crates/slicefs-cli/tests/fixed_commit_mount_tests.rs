@@ -37,11 +37,10 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use fuser::FopenFlags;
-use metadata::names::RefKind;
 use slicefs_cli::filesystem::{SliceFsFilesystem, FIXED_TTL};
 use slicefs_cli::handlers;
 use slicefs_cli::mount::{start, StartArgs, Started};
-use slicefs_cli::{header, roots, seed};
+use slicefs_cli::{header, roots, test_flow};
 use storage_engine::{Clock, ManualClock};
 use tempfile::TempDir;
 
@@ -71,14 +70,13 @@ fn source(dir: &Path) -> PathBuf {
     src
 }
 
-/// A seeded directory store with a tag `v1` of the head of the host branch,
-/// made by `app`.
+/// A seeded directory store, made by `app`: the seed tag `v1` and the host
+/// branch, a clone of `v1`.
 fn tagged(app: &slicefs::App) -> (TempDir, PathBuf) {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    seed::run_seed(app, &store, &src, None).unwrap();
-    roots::clone(app, &store, &common::branch(), Some("v1"), RefKind::Tag, false).unwrap();
+    test_flow::create_seed_clone(app, &store, &src, "v1", None).unwrap();
     (dir, store)
 }
 
@@ -297,8 +295,7 @@ mod s3 {
         let app = common::builder(config).backend(Arc::new(StubBackend { url: stub.url.clone() })).build().unwrap();
         let store = PathBuf::from("s3://fixed/store");
         let src = source(dir.path());
-        seed::run_seed(&app, &store, &src, None).unwrap();
-        roots::clone(&app, &store, &common::branch(), Some("v1"), RefKind::Tag, false).unwrap();
+        test_flow::create_seed_clone(&app, &store, &src, "v1", None).unwrap();
         let _ = stub.seen_with_class();
 
         // One read of the store header alone: its pack GETs are the reads of
@@ -428,10 +425,9 @@ fn an_ro_compat_store_refuses_a_fixed_mount() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    // A release that knows the flag makes the store and the tag.
+    // A release that knows the flag makes the store, the tag and the branch.
     let knows = common::builder(slicefs::Config::default()).known_flag("test-ro-feature").build().unwrap();
-    seed::run_seed_full(&knows, &store, &src, None, None, None, &[RO.to_string()]).unwrap();
-    roots::clone(&knows, &store, &common::branch(), Some("v1"), RefKind::Tag, false).unwrap();
+    test_flow::create_seed_clone_full(&knows, &store, &src, "v1", None, None, None, &[RO.to_string()]).unwrap();
 
     let app = common::app(None);
     let before = records(&store);

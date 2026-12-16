@@ -15,7 +15,7 @@ use std::time::Duration;
 use slicefs::{Config, ManualClock};
 use slicefs_cli::handlers::{self as h, CreateResult, EmptyResult, WriteResult};
 use slicefs_cli::mount::{start, StartArgs};
-use slicefs_cli::seed;
+use slicefs_cli::test_flow;
 use tempfile::TempDir;
 
 /// No test of this file runs longer than this in real time.
@@ -45,7 +45,7 @@ fn a_commit_timer_commits_on_the_manual_clock() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"committed by the seed").unwrap();
     let store = dir.path().join("store");
-    seed::run_seed(&common::app(None), &store, &src, None).unwrap();
+    test_flow::create_seed_clone(&common::app(None), &store, &src, "base", None).unwrap();
 
     let manual = ManualClock::new();
     let app = common::builder(Config::default()).clock(manual.clone()).build().unwrap();
@@ -74,7 +74,7 @@ fn mount_on(dir: &TempDir, manual: &std::sync::Arc<ManualClock>) -> slicefs_cli:
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     let store = dir.path().join("store");
-    seed::run_seed(&common::app(None), &store, &src, None).unwrap();
+    test_flow::create_seed_clone(&common::app(None), &store, &src, "base", None).unwrap();
     let app = common::builder(Config::default()).clock(manual.clone()).build().unwrap();
     start(&app, &store, &StartArgs::default(), None).unwrap()
 }
