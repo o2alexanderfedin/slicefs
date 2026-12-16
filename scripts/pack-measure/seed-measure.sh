@@ -87,7 +87,12 @@ for IN in $INPUTS; do
     store=${WORK:?}/$LABEL/$IN/store-$i; tf=$d/time-$i.txt; log=$d/seed-$i.log
     rm -rf "${WORK:?}/$LABEL/$IN/store-$i"
     echo "  run $i ..." >&2
-    rc=0; /usr/bin/time -l -o "$tf" "$B" seed "$store" "$src" > "$log" 2>&1 || rc=$?
+    # Only the seed is measured: store create runs before /usr/bin/time.
+    rc=0; "$B" store create "$store" > "$log" 2>&1 || rc=$?
+    if [ $rc -ne 0 ]; then
+      echo "store create failed: build=$LABEL input=$IN run=$i rc=$rc" >&2; tail -5 "$log" >&2; exit 1
+    fi
+    rc=0; /usr/bin/time -l -o "$tf" "$B" seed "$store" "$src" --name base >> "$log" 2>&1 || rc=$?
     if [ $rc -ne 0 ]; then
       echo "seed failed: build=$LABEL input=$IN run=$i rc=$rc" >&2; tail -5 "$log" >&2; exit 1
     fi

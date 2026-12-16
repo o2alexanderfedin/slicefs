@@ -8,8 +8,9 @@ it records:
 - store file count, split into `vt0/`, `packs/`, `segments/`, `index/` and other files
 
 The script does not mount. It runs on macOS only (`stat -f`, `/usr/bin/time -l`).
-It calls only `slicefs seed <store> <dir>`, so it runs the same way on old and
-new builds.
+For each run, it calls `slicefs store create <store>` and then
+`slicefs seed <store> <dir> --name base`. It measures only the seed. The
+build must be v2.6.1 or later: older builds do not have `store create`.
 
 | Script | What |
 |---|---|
@@ -52,8 +53,8 @@ WORK=WORKDIR LABEL=c2f82fa INPUTS="tree tar" RUNS=3 scripts/pack-measure/seed-me
 
 stdout gets only CSV. Progress goes to stderr. The same rows also go to
 `WORK/results-<LABEL>.csv`, which the script makes new at each start.
-The script stops with a non-zero exit code when a seed fails or an input is
-missing.
+The script stops with a non-zero exit code when `store create` or a seed
+fails, or when an input is missing.
 
 ## CSV columns
 

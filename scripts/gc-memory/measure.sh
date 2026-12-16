@@ -24,6 +24,8 @@ if [ -n "${GCMEM_HEAPTRACK:-}" ]; then
 fi
 timeout 1800 cargo build -q --release --locked -p slicefs-cli || exit 1
 B=/target/release/slicefs; W=/work; mkdir -p $W
+# The commands with no --branch (rehash) use the branch main of the seed flow.
+export SLICEFS_BRANCH=main
 mib() { awk -v k="$1" 'BEGIN { printf "%.1f", k / 1024 }'; }
 
 # heap SUBCOMMAND: run it under heaptrack on $W/store and print the sites
@@ -141,7 +143,10 @@ for i in range(n):
     with open(os.path.join(d, "f%d" % i), "w") as f: f.write("file %d\n" % i)
 ' "$N" $W/src || exit 1
   echo "# source: $((SECONDS - t0)) s"
-  meas seed $B seed $W/store $W/src || exit 1; SEED=$PEAK; SEED_W=$WALL
+  # Only the seed is measured: store create and root clone run outside meas.
+  timeout "$TO" $B store create $W/store >/dev/null || exit 1
+  meas seed $B seed $W/store $W/src --name base || exit 1; SEED=$PEAK; SEED_W=$WALL
+  timeout "$TO" $B root clone $W/store base --name main >/dev/null || exit 1
   rm -rf $W/src
   SIZE=$(du -sk $W/store | awk '{print $1}')
   if [ -n "${GCMEM_SCRUB_ONLY:-}" ]; then
