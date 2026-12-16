@@ -2,14 +2,18 @@
 gsd_state_version: "1.0"
 milestone: v2.7
 milestone_name: Stable format, seed CLI and faster reads
+current_phase_name: roadmap has Phases 52-56; Phase 52 is first
 status: planning
-last_updated: "2026-12-15T23:38:43.764Z"
+stopped_at: Completed 52-01-PLAN.md
+last_updated: "2026-12-16T01:13:29.189Z"
 last_activity: 2026-12-15
+last_activity_desc: Roadmap created for milestone v2.7
+state_head: 2ecba70b24ce85da2e83e42c1d808bdf7c21fd2a
 progress:
-  total_phases: 0
+  total_phases: 5
   completed_phases: 0
-  total_plans: 0
-  completed_plans: 0
+  total_plans: 4
+  completed_plans: 1
   percent: 0
 ---
 
@@ -84,6 +88,7 @@ Last activity: 2026-12-15 — Roadmap created for milestone v2.7
 | Phase 37 P07 | 30min | 2 tasks | 1 files |
 | Phase 37 P06 | not measured | 3 tasks | 3 files |
 | Phase 42 P02 | 45 min | 3 tasks | 7 files |
+| Phase 52 P01 | 12m | 1 tasks | 20 files |
 
 ## Accumulated Context
 
@@ -162,6 +167,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - v2.6 (owner decisions at definition, in .planning/REQUIREMENTS.md and PROJECT.md): serial order is fixed: correctness first (CORR-01, #325, is the first plan), then virtual time and test quality, then GC policy, index memory and the sharding note, then the remote object-store layout (#281), then release publishing; research only in the plan step of the phase that needs it; CORR-02 is option 1 of #356 (`ro_compat` allows lease writes, a one-way format step, not to be reopened); the milestone ends with a real tagged release from `main` through `release.yml`, and no tag is made before it. Track: 44 engine correctness, 45 virtual time, 46 in-process crash suite and stable timing tests, 47 GC policy, index memory and sharding note, 48 remote layout (packs, snapshot metadata), 49 remote use (seed, fixed-commit mount, names, tar view), 50 release pipeline and docs fix, 51 distribution and the real release.
 - [Phase 51]: owner decision 2026-12-14: v2.6.0 (store format 11) is the base. Each later release reads store format 11 and later, or converts it. Tracked in #156; #156 is the first item of the next milestone.
 - [Phase 51]: owner decision 2026-12-14: tag ruleset 29175082 is disabled with no bypass actors (GitHub refused the GitHub Actions app as a bypass actor on a personal-account repository, HTTP 422). It stays off until the owner enables it.
+- [Phase 52]: Format-11 fixture made once on 2026-12-16 by the attested v2.6.0 musl binary; FIXTURE_COMMIT eb8afee3
 
 ### Pending Todos
 
@@ -244,8 +250,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-15
-Stopped at: Milestone v2.6 archived
+Last session: 2026-12-16T01:13:29.147Z
+Stopped at: Completed 52-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
