@@ -136,7 +136,9 @@ The owner approved this design: rehash first completes the recovery of the sourc
 - Tests: `a_crashed_temporary_mount_is_replayed_and_copied` (a temp mount writes a file, syncs its log and crashes: the dry-run changes no file, the real run copies the file byte for byte, and the source temporary branch has the recovery commit and an empty log), `write_log_records_after_the_last_root_are_replayed_first` (the branch of this host), `dry_run_with_log_records_changes_nothing`, `refuse_while_a_live_writer_holds_a_branch` (in-use text, no file changes, the dry-run names the lease). In `lease_tests.rs`, `rehash_after_a_kill_replays_the_write_log_of_the_dead_writer`: a child writer is killed with its lease left, and rehash ends the lease by the proof of the same kernel, with no wait for `expire` (`ManualClock`). Each file reads back from the copy. Three old refusal tests are replaced. `rehash_tests` has 58 tests and `lease_tests` has 18, and all pass. No Linux FUSE run was necessary: the tests use `mount::start` in-process.
 - Commit 80b814ad: `docs/user/README.md` and `docs/design/chunk-store.md` say that rehash first completes the recovery of the source (the commit that a mount would make), then copies, and that an in-use branch is refused. There is a new section "Recovery of the source". The text went through af:plain. docs-check `same-facts` (pre-af:plain draft against the final text) and `pages` pass.
 - Gates ok: `storage-inventory.sh --self-test` and `--gate`, `time-inventory.sh --gate`, `fault-ledger.sh --strict`. Clippy 1.100.0 with `-D warnings --all-targets` on `slicefs` and `slicefs-cli` is clean.
-- Limit: rehash does not see a write log on another machine. A branch that a writer of another machine holds, with no proof that the writer is dead, is refused as in use.
+- Also changed: the `rehash` help text in `crates/slicefs-cli/src/cli.rs` (it said that SRC is not changed), the doc comment of `msg_src_busy`, and one example in `docs/design/storage-many-writers.md` (the source of `rehash --dry-run`, not of `rehash`, is a command that only reads).
+- `--dry-run` does not refuse a branch with a lease. It reports the lease and goes on. A dry-run cannot prove that a writer is live without a write, so the real run makes that check.
+- Limit: rehash does not see a write log on another machine. A branch that a writer of another machine holds, with no proof that the writer is dead, is refused at once as in use (`RefMap::end_dead` does not wait for `expire`). A mount waits for `expire` and then takes the branch; rehash does not.
 
 ## af:plain
 
@@ -148,6 +150,7 @@ The owner approved this design: rehash first completes the recovery of the sourc
 | docs/design/chunk-store.md | changed (follow-up) | partly | ok |
 | docs/user/README.md | changed (follow-up 2) | yes | ok |
 | docs/design/chunk-store.md | changed (follow-up 2) | yes | ok |
+| docs/design/storage-many-writers.md | changed (follow-up 2, one code span) | yes | ok |
 
 ## Known Stubs
 
