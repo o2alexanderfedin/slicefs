@@ -185,16 +185,18 @@ fn type_bits(kind: FileType) -> u32 {
 }
 
 /// The bytes of the regular file `ino`, read through the request handler in
-/// steps of 64 KiB until an empty block.
-fn read_all(fs: &SliceFsFilesystem, ino: u64, path: &str) -> Result<Vec<u8>, String> {
+/// steps of 64 KiB until an empty block. The loop is bounded by `size` (the
+/// size attribute): a reader that gives more bytes than `size` is an error.
+fn read_all(fs: &SliceFsFilesystem, ino: u64, size: u64, path: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    loop {
+    while out.len() as u64 <= size {
         match handlers::handle_read(fs, ino, out.len() as u64, PIECE) {
             handlers::DataResult::Ok(block) if block.is_empty() => return Ok(out),
             handlers::DataResult::Ok(block) => out.extend_from_slice(&block),
             handlers::DataResult::Error(e) => return Err(format!("read {path}: errno {e}")),
         }
     }
+    Err(format!("read {path}: more than the size attribute {size} bytes"))
 }
 
 /// The MANIFEST entry lines of the tree of the mount `fs`, sorted by the raw
@@ -230,7 +232,7 @@ fn listing(fs: &SliceFsFilesystem) -> Result<Vec<String>, String> {
                     format!("{path}  {}  {}  120777", sha256_hex(&target), target.len())
                 }
                 S_IFREG => {
-                    let data = read_all(fs, ino, &path)?;
+                    let data = read_all(fs, ino, meta.size, &path)?;
                     format!("{path}  {}  {}  {mode:o}", sha256_hex(&data), data.len())
                 }
                 _ => return Err(format!("{path}: mode {mode:o} is not a file, a directory or a symlink")),
@@ -505,6 +507,19 @@ fn a_broken_read_path_fails_the_check() {
     let err = run_check(&manifest, &flip).expect_err("a broken read path fails the check");
     let (name, _, path) = first_file(&manifest);
     assert!(err.contains(&format!("ref {name}: {path}: sha256 ")), "the error names the ref, the path and sha256: {err}");
+
+    // Broken: one byte more on each reply that is not empty. The read stops
+    // at the size attribute and fails; it does not run on.
+    let longer = |fs: &SliceFsFilesystem| {
+        let hook: ReadBytesHook = Arc::new(|_ino: u64, bytes: &mut Vec<u8>| {
+            if !bytes.is_empty() {
+                bytes.push(0);
+            }
+        });
+        fs.test_set_read_bytes_hook(Some(hook));
+    };
+    let err = run_check(&manifest, &longer).expect_err("a read past the size attribute fails the check");
+    assert!(err.starts_with(&format!("ref {name}: read ")) && err.contains("more than the size attribute"), "the error names the ref and the read: {err}");
 }
 
 #[test]
