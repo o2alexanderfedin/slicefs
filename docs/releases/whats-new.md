@@ -21,9 +21,10 @@ This change breaks scripts that use the old forms. The v2.6.1 warnings are gone,
 |---|---|---|---|
 | The tag `NAME` has the same tree | `ID NAME` | `note: tag NAME exists with the same tree; nothing was made` | 0 |
 | The tag `NAME` has another tree | nothing | `slicefs seed error: tag NAME is taken by another tree` | 1 |
+| The tag `NAME` is deleted while the command runs | nothing | `slicefs seed error: the tag NAME was deleted while this command ran; nothing was made` | 1 |
 | There is no tag `NAME`, and an older tag `OTHER` has the same tree | `ID NAME` of the new tag | `note: the tree is the same as tag OTHER` | 0 |
 
-In the first two rows, the command writes nothing into the store. A repeat reads all of the source again and computes its tree, because it must know the tree.
+In the first three rows, the command writes nothing into the store. A repeat reads all of the source again and computes its tree, because it must know the tree.
 
 What to change in a script:
 
