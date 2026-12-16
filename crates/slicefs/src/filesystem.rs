@@ -376,9 +376,10 @@ fn add_to(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>, n: u64)
 /// A function the tests run inside a rebase (see `test_set_rebase_hook`).
 pub type RebaseHook = Arc<dyn Fn() + Send + Sync>;
 
-/// A function the tests run on the bytes of each read reply (see
-/// `test_set_read_bytes_hook`): argument 1 is the inode, argument 2 the
-/// reply bytes, which it may change.
+/// A function the tests run on the bytes of each read through the per-inode
+/// reader (see `test_set_read_bytes_hook`): argument 1 is the inode,
+/// argument 2 the bytes, which it may change. On an open write handle these
+/// bytes are a part of the reply, before the pending writes go on top.
 pub type ReadBytesHook = Arc<dyn Fn(u64, &mut Vec<u8>) + Send + Sync>;
 
 /// A point where a test can park a request (see `test_set_pause_hook`).
@@ -1343,8 +1344,10 @@ pub struct SliceFsFilesystem {
     /// Run inside each read through the per-inode reader, with it locked
     /// (for tests: a reader parked in the middle of a read).
     read_hook: sync::Mutex<Option<RebaseHook>>,
-    /// Run on the bytes of each read of committed content, with no lock of
-    /// this file system held (for tests: a broken read path).
+    /// Run on the bytes of each read through the per-inode reader (on an open
+    /// write handle, a part of the reply before the pending writes go on
+    /// top), with no lock of this file system held (for tests: a broken read
+    /// path).
     read_bytes_hook: sync::Mutex<Option<ReadBytesHook>>,
     /// True while `read_bytes_hook` holds a hook: `read_root` locks the
     /// hook only when this flag is set, so a read with no hook takes no lock.
@@ -1631,8 +1634,10 @@ impl SliceFsFilesystem {
         *self.read_hook.lock() = hook;
     }
 
-    /// Test hook: run `hook` on the bytes of each read of committed content,
-    /// on every path of the per-inode reader (`None`: no hook). The fixture
+    /// Test hook: run `hook` on the bytes of each read through the per-inode
+    /// reader, on each of its paths (`None`: no hook). On an open write
+    /// handle the bytes are a part of the reply, before the pending writes go
+    /// on top. The fixture
     /// check of `crates/slicefs/tests/store_v11_fixture.rs` uses it to show
     /// that a broken read fails. On a read-only branch mount the reads run on
     /// the file system of the current view, so the hook goes there too; a
