@@ -235,6 +235,7 @@ slicefs rehash [--to NAME] [--chunk-profile MIN/AVG/MAX] [--dry-run] <SRC> [DST]
 - `--dry-run` reads and checks `SRC`, and tells what a real run copies. It writes nothing, and `DST` is not necessary.
 - Until the copy is complete, no command opens `DST`. If the copy stops, run the same command again to complete it.
 - No mount may write `SRC` during the copy.
+- If the write log of a temporary branch of `SRC` has writes that no commit has, the copy is refused, because the copy would lose these writes. Keep the branch with `slicefs root keep`, or delete it with `slicefs root delete`. Then run the command again.
 
 The last lines of a run look like this:
 

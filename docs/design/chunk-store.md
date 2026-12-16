@@ -272,6 +272,11 @@ another), and the command is `crates/slicefs/src/rehash.rs`.
   mount holds it, or a mount did not end cleanly), and while the write log of
   `<src>` has records that no commit has. Both refusals start with
   `<src> has changes that are not committed or a mount writes it: commit and unmount first`.
+- It refuses a `<src>` while the write log of another branch on this machine
+  has records that no commit has. For example, a temporary mount did not end
+  cleanly. The copy would lose these writes. For a temporary branch, the text
+  tells you to keep it with `slicefs root keep` or delete it with
+  `slicefs root delete`.
 - It refuses a `<src>` that this build may not write (an unknown ro_compat or
   incompat flag): the copy would lose that flag.
 - It refuses an unknown target hash, a path that is not a store, a `<dst>` that
@@ -304,9 +309,9 @@ job.
 | 1. Checks | lock, header, branch writers, write log, the state of `<dst>` | nothing written |
 | 2. Header | the header of `<dst>` (hash and chunks lines of the target, `rehash-of`), in one durable write | a header and no object; not done |
 | 3. Copy | new objects in `<dst>`, with the temp files in `rehash-tmp`; then the commit objects; then a sync of the new chunk store | objects in `<dst>`; not done; the next run starts again from the first value, and the store keeps the objects that are there (a dedup hit) |
-| 4. Switch | one commit of the branch of `<dst>` (`--branch`, default this host). The head of this commit is the new head commit. If `<src>` has no branch of this host (a store with only tags), the commit goes to the temporary branch `tmp/rehash`. Its head is then the new commit of the first ref. After the commit, each other kept ref is made from the commit of the switch. A tag writes one new snapshot object. If `<src>` has no ref, the run makes no commit and no ref | the commit and some of the refs; not done; the next run commits the branch again and makes the refs that are not there |
+| 4. Switch | one commit of the branch of `<dst>` (`--branch`, default this host). The head of this commit is the new head commit. If `<src>` has no branch of this host (a store with only tags), the commit goes to the holder branch. The holder branch is the temporary branch `tmp/<uuid>`, and its UUID is the node ID of the store (the copy has the node ID of `<src>`). It is not a kept ref. Its head is then the new commit of the first ref. After the commit, each other kept ref is made from the commit of the switch. A tag writes one new snapshot object. If `<src>` has no ref, the run makes no commit and no ref | the commit and some of the refs; not done; the next run commits the branch again and makes the refs that are not there |
 | 5. Done | the tag `sys/rehash-done` | a done copy |
-| 6. Report | `rehash-tmp` is removed. If there is a temporary branch `tmp/rehash`, it is deleted. Then the report is made | done; a crash before the delete leaves `tmp/rehash`. This branch is already expired, so the next expiry pass of the copy removes it |
+| 6. Report | `rehash-tmp` is removed. If there is a holder branch, it is deleted. Then the report is made | done; a crash before the delete leaves the holder branch. This branch is already expired, so the next expiry pass of the copy removes it. The same command again also removes it |
 
 The temp files of a directory store are in `<dst>/rehash-tmp/`. The temp files
 of an S3 store are in the folder `rehash-tmp` of that store on this machine.
