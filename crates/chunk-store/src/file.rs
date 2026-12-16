@@ -435,9 +435,17 @@ impl FileReader {
     }
 
     /// A reader for a READ that runs while another READ holds this reader:
-    /// the same content, cursor path and node cache, and an empty slot.
+    /// the same content, cursor path and node cache (clones of `Arc`s), so
+    /// its READ loads no node again, and an empty slot.
     pub fn fork(&self) -> FileReader {
-        FileReader { root: Arc::clone(&self.root), key: self.key, nodes: HashMap::new(), path: Vec::new(), chunk: None, loads: 0 }
+        FileReader {
+            root: Arc::clone(&self.root),
+            key: self.key,
+            nodes: self.nodes.clone(),
+            path: self.path.clone(),
+            chunk: None,
+            loads: self.loads,
+        }
     }
 
     fn node(&mut self, store: &ChunkStore, id: &ObjectId) -> Result<Arc<Node>> {
