@@ -196,17 +196,23 @@ struct Entry {
 /// miss the chunk meanwhile wait for it, in place of a second fetch.
 #[derive(Default)]
 struct Flight {
-    done: Mutex<bool>,
+    /// `None` while the fetch runs; then the chunk of the fetch, or `None`
+    /// inside when the fetch failed.
+    done: Mutex<Option<Option<SharedChunk>>>,
     cv: Condvar,
 }
 
 impl Flight {
-    /// Waits until the fetcher drops its [`FetchClaim`]. The claim drops at
-    /// the end of the READ of the fetcher, also on an error or a panic, so
-    /// this wait is as long as that one fetch.
-    fn wait(&self) {
+    /// Waits until the fetcher drops its [`FetchClaim`], and gives the chunk
+    /// of the fetch (`None`: the fetch failed). The claim drops at the end of
+    /// the READ of the fetcher, also on an error or a panic, so this wait is
+    /// as long as that one fetch.
+    fn wait(&self) -> Option<SharedChunk> {
         let mut done = lock(&self.done);
-        while !*done {
+        loop {
+            if let Some(result) = &*done {
+                return result.clone();
+            }
             done = self.cv.wait(done).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -409,11 +415,13 @@ impl SlotOwner {
     /// hit), else a miss, which the READ fetches.
     ///
     /// When another READ of this owner fetches `id` now, the lookup waits for
-    /// that fetch and looks again (a hit, unless the fetch failed or its
-    /// chunk did not stay), in place of a second fetch of the same chunk.
-    /// Else a miss gives a [`FetchClaim`]: the READ is the fetcher of `id`
-    /// for this owner, and it drops the claim after it put the chunk (or on
-    /// an error). With `may_wait` false (the READ holds a claim already, so
+    /// that fetch and gives its chunk (a hit), also when the chunk did not
+    /// stay in the slots (a put that the cap rejects, or an eviction), in
+    /// place of a second fetch of the same chunk. When that fetch failed,
+    /// the lookup looks again. Else a miss gives a [`FetchClaim`]: the READ
+    /// is the fetcher of `id` for this owner; it gives the chunk to the claim
+    /// ([`FetchClaim::publish`]) and drops the claim after its puts (or on
+    /// an error, with no chunk: a failed fetch). With `may_wait` false (the READ holds a claim already, so
     /// a wait could close a circle of two READs) or with a cap of 0, a miss
     /// never waits and gives no claim.
     pub fn lookup(&self, id: &ObjectId, may_wait: bool) -> Lookup {
@@ -438,12 +446,15 @@ impl SlotOwner {
                         let flight = Arc::new(Flight::default());
                         t.flights.insert(key, Arc::clone(&flight));
                         self.slots.misses.fetch_add(1, Ordering::Relaxed);
-                        return Lookup::Miss(Some(FetchClaim { slots: Arc::clone(&self.slots), key, flight }));
+                        return Lookup::Miss(Some(FetchClaim { slots: Arc::clone(&self.slots), key, flight, chunk: None }));
                     }
                 }
             };
             self.slots.waits.fetch_add(1, Ordering::Relaxed);
-            flight.wait();
+            if let Some(chunk) = flight.wait() {
+                self.slots.hits.fetch_add(1, Ordering::Relaxed);
+                return Lookup::Hit(chunk);
+            }
         }
     }
 
@@ -532,11 +543,26 @@ pub enum Lookup {
 }
 
 /// The claim of the one fetch in flight of a chunk of an owner. The drop
-/// ends the fetch: the READs that wait for it look again.
+/// ends the fetch: the READs that wait for it get the chunk of
+/// [`FetchClaim::publish`], or look again when there is none (the fetch
+/// failed).
 pub struct FetchClaim {
     slots: Arc<Slots>,
     key: (u64, ObjectId),
     flight: Arc<Flight>,
+    chunk: Option<SharedChunk>,
+}
+
+impl FetchClaim {
+    /// The id of the claimed chunk.
+    pub fn id(&self) -> &ObjectId {
+        &self.key.1
+    }
+
+    /// The checked bytes of the fetched chunk, for the READs that wait.
+    pub fn publish(&mut self, chunk: SharedChunk) {
+        self.chunk = Some(chunk);
+    }
 }
 
 /// The chunk id is no secret, but the claim needs no more.
@@ -554,7 +580,7 @@ impl Drop for FetchClaim {
                 t.flights.remove(&self.key);
             }
         }
-        *lock(&self.flight.done) = true;
+        *lock(&self.flight.done) = Some(self.chunk.take());
         self.flight.cv.notify_all();
     }
 }
@@ -874,6 +900,32 @@ mod tests {
         assert!(claim_of(x.lookup(&id(1), true)).is_none(), "a cap of 0 claims nothing");
         assert!(claim_of(x.lookup(&id(1), true)).is_none());
         assert_eq!(none.stats().waits, 0);
+    }
+
+    /// A waiter gets the chunk that the fetcher published, also when the
+    /// slots do not hold it (here: a cap of 1 byte rejects every put).
+    #[test]
+    fn a_waiter_gets_the_published_chunk() {
+        let b = Buffers::pooled();
+        let slots = Arc::new(Slots::new(1));
+        let a = slots.owner();
+        let mut claim = claim_of(a.lookup(&id(1), true)).expect("a claim");
+        assert_eq!(claim.id(), &id(1));
+        let got = std::thread::scope(|sc| {
+            let waiter = sc.spawn(|| match a.lookup(&id(1), true) {
+                Lookup::Hit(c) => c.bytes().to_vec(),
+                Lookup::Miss(_) => panic!("the waiter got no chunk"),
+            });
+            wait_for_waits(&slots, 1);
+            let c = chunk(&b, 100, 5);
+            a.put(id(1), c.clone());
+            claim.publish(c);
+            drop(claim);
+            waiter.join().unwrap()
+        });
+        assert_eq!(got, vec![5; 100]);
+        let s = slots.stats();
+        assert_eq!((s.kept, s.hits, s.misses, s.waits), (0, 1, 1, 1), "the put was rejected, the waiter got the chunk: {s}");
     }
 
     /// A claim that drops with no put (the fetch failed) wakes the waiter,

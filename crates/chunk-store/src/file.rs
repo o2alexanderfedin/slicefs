@@ -640,6 +640,13 @@ impl FileReader {
             for k in (0..ids.len()).filter(|&k| lens[k] > size as u64) {
                 self.slot.put(ids[k], b.chunk(k));
             }
+            // The READs that wait for a claimed chunk get it from the claim,
+            // also when the slots did not keep it.
+            for c in &mut claims {
+                if let Some(k) = ids.iter().position(|id| id == c.id()) {
+                    c.publish(b.chunk(k));
+                }
+            }
         }
         drop(claims);
         let out = ReadOut::assemble(&pieces, zeros, &hits, batch, &store.buffers());
