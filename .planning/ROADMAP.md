@@ -267,7 +267,7 @@ Releases `v2.6.0` (run 49427295233) and `v2.6.1` (run 49493598917), both 2026-12
 - [x] **Phase 52: Format-11 fixture and stability promise** - a fixture store made by `v2.6.0` is read in CI on each PR, a build that cannot read it fails CI, and the "Stability" section and the README state the promise (#156) (4/4 plans) — completed 2026-12-15 (PR #651)
 - [x] **Phase 53: Seed CLI: tag only, required name, idempotent** - `seed` always makes a tag with a required `--name`, a repeat gives the same result, and `seed` into a path with no store is refused (#623, #622) (13/13 plans) — completed 2026-12-16 (PR #667)
 - [x] **Phase 54: Read plan and pooled buffers** - one batched plan for each FUSE READ, reply and extent buffers from a `Buffers` pool of `App`, the hash check in place, an iovec reply (#648) (7/7 plans) — completed 2026-12-15 (PRs #652, #660); READ-01 partly met: 73 syscalls per MiB, target 24-32
-- [ ] **Phase 55: Decoded-chunk slot and cold-read measurement** - a chunk larger than the request is decoded and checked once, and the cold-read rows of the IO doc are measured again (#648) (0/6 plans) — in progress
+- [ ] **Phase 55: Decoded-chunk slot and cold-read measurement** - a chunk larger than the request is decoded and checked once, and the cold-read rows of the IO doc are measured again (#648)
 - [x] **Phase 56: Virtual time leftovers** - `storage-s3` tests on paused tokio time, the #390 tests on the manual clock, no fixed real wait left (#632, #451, #466) (8/8 plans) — completed 2026-12-15 (PR #653); VT-03 has open owner items
 
 ### Phase 52: Format-11 fixture and stability promise
