@@ -1897,8 +1897,14 @@ impl SliceFsFilesystem {
 
     /// The `pools:` line of the unmount: the counters of the zstd context
     /// pools, of the read buffers and of the decoded-chunk slots of the
-    /// store, on one line (the slot part is the last one).
+    /// store, on one line (the slot part is the last one). A following
+    /// mount has no data of its own (a placeholder store): its reads go to
+    /// the views, and every view opens its store through the same `App`, so
+    /// the line of the current view has the counters of all of them.
     pub fn pools_line(&self) -> String {
+        if let Some(follow) = &self.follow {
+            return follow.current().fs().pools_line();
+        }
         let (codecs, buffers) = {
             let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
             let store = io.store();

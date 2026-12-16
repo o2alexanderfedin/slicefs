@@ -889,3 +889,40 @@ fn the_live_views_stay_at_most_max_views() {
     f.stop();
     w.stop();
 }
+
+/// `hits + misses` of the part `part` (for example `decompress`) of a
+/// `pools:` line.
+fn pool_uses(line: &str, part: &str) -> u64 {
+    let at = line.find(&format!(" {part} hits=")).unwrap_or_else(|| panic!("no {part} part: {line}"));
+    let mut words = line[at + part.len() + 2..].split(' ');
+    let mut num = |key: &str| words.next().and_then(|w| w.strip_prefix(key)).and_then(|n| n.parse::<u64>().ok()).unwrap_or_else(|| panic!("no {key} in {line}"));
+    num("hits=") + num("misses=")
+}
+
+/// The unmount `pools:` line of a following mount counts the reads of its
+/// views (plan 55-04): the file system of the mount itself has no data (a
+/// placeholder store), and every view opens its store through the same `App`,
+/// so the line of the current view has the counters of all of them.
+#[test]
+fn the_pools_line_of_a_follower_counts_the_reads_of_its_views() {
+    let (dir, store) = seeded();
+    let w = writer(&store, &dir.path().join("local-w"));
+    // Text that zstd compresses, so a read decodes it with a pooled context.
+    let text = b"the pools line of a following mount ".repeat(10_000);
+    write_file(&w.fs, "t", &text);
+    commit(&w);
+    let f = follower(&store, 60);
+    let before = pool_uses(&f.fs.pools_line(), "decompress");
+    let (ino, fh) = open_read(&f.fs, "t");
+    let mut got = Vec::new();
+    while got.len() < text.len() {
+        got.extend(read_at(&f.fs, ino, fh, got.len() as u64, 131_072).unwrap());
+    }
+    close(&f.fs, ino, fh);
+    assert!(got == text, "the bytes read back");
+    let line = f.fs.pools_line();
+    assert!(pool_uses(&line, "decompress") > before, "the reads of the view are counted: {line}");
+    assert!(line.contains(" slots hits="), "{line}");
+    f.stop();
+    w.stop();
+}
