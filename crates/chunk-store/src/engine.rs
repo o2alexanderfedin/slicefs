@@ -140,6 +140,8 @@ pub struct ChunkStore {
     put_bytes: AtomicU64,
     /// `put_bytes` at the last sync that was logged (`LOG_SYNCS`).
     logged_bytes: AtomicU64,
+    /// The work of the file READs (`read_counters`).
+    reads: ReadCounters,
 }
 
 /// The work of the file READs of a front since it was made (see
@@ -162,6 +164,24 @@ pub struct ReadCounts {
     pub slot_bytes: u64,
     /// Manifest nodes that readers loaded from the store.
     pub node_loads: u64,
+}
+
+/// The counters of [`ReadCounts`]: one relaxed add per field and READ.
+#[derive(Default)]
+struct ReadCounters([AtomicU64; 7]);
+
+impl ReadCounters {
+    fn add(&self, c: &ReadCounts) {
+        let v = [c.reads, c.preads, c.extent_bytes, c.decoded_bytes, c.copied_bytes, c.slot_bytes, c.node_loads];
+        for (a, n) in self.0.iter().zip(v) {
+            a.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    fn get(&self) -> ReadCounts {
+        let [reads, preads, extent_bytes, decoded_bytes, copied_bytes, slot_bytes, node_loads] = self.0.each_ref().map(|a| a.load(Ordering::Relaxed));
+        ReadCounts { reads, preads, extent_bytes, decoded_bytes, copied_bytes, slot_bytes, node_loads }
+    }
 }
 
 /// What a front has put since it was made (see [`ChunkStore::put_counts`]).
@@ -414,6 +434,7 @@ impl ChunkStore {
             puts: AtomicU64::new(0),
             put_bytes: AtomicU64::new(0),
             logged_bytes: AtomicU64::new(0),
+            reads: ReadCounters::default(),
         }
     }
 
@@ -599,7 +620,12 @@ impl ChunkStore {
     /// The work of the file READs of this front (test counters).
     #[doc(hidden)]
     pub fn read_counters(&self) -> ReadCounts {
-        ReadCounts::default()
+        self.reads.get()
+    }
+
+    /// Adds the work of one READ to [`ChunkStore::read_counters`].
+    pub(crate) fn note_read(&self, c: &ReadCounts) {
+        self.reads.add(c);
     }
 
     /// Whether a GC runs on this front. The front has none: the collector of

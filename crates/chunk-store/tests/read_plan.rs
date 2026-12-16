@@ -279,6 +279,7 @@ fn at_most_two_preads_per_pack_per_read() {
     assert!(!ranges.is_empty(), "the chunks are in packs of the backend");
     let r = ChunkStore::read_only(c.store(), w.hasher(), w.profile()).unwrap();
     for (front, s) in [("write", &w), ("read-only", &r)] {
+        let mut total = 0;
         for (f, (name, data, key)) in files.iter().enumerate() {
             for shift in [0u64, 1000] {
                 let mut reader = FileReader::open(s, *key).unwrap();
@@ -293,6 +294,7 @@ fn at_most_two_preads_per_pack_per_read() {
                     assert!(out.to_vec() == want(data, offset, READ), "{front} {name} at {offset}");
                     for (pack, n) in data_reads(&reads, &ranges) {
                         assert!(n <= 2, "{front} {name} at {offset}: {n} data reads of pack {pack}");
+                        total += n;
                     }
                     let end = offset + READ as u64;
                     let in_one_leaf = !edges[f].iter().any(|&e| offset < e && e < end) && !edges[f].contains(&offset);
@@ -305,6 +307,7 @@ fn at_most_two_preads_per_pack_per_read() {
                 }
             }
         }
+        assert!(total > 0, "the {front} front reads the chunks from the packs");
     }
     c.armed.store(false, Ordering::SeqCst);
 }

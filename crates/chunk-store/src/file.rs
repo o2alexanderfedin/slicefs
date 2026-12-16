@@ -24,6 +24,7 @@
 //! a hash (FastCDC cuts zeros at the max chunk size of the store profile).
 //! The key is the key of a full write of the same bytes.
 
+use crate::engine::ReadCounts;
 use crate::read_out::{Piece, ReadOut};
 use crate::{ChunkStore, Error, ObjectId, Result, DIGEST_LEN, ID_LEN};
 use std::collections::{HashMap, VecDeque};
@@ -492,6 +493,7 @@ impl FileReader {
         if offset >= end {
             return Ok(ReadOut::empty());
         }
+        let loads = self.loads;
         let (zids, zeros) = store.zero_chunk();
         let mut pieces = Vec::new();
         // The chunks to fetch and their lengths in the manifest.
@@ -536,6 +538,7 @@ impl FileReader {
         };
         let slot = self.chunk.as_ref().map_or(&[][..], |(_, b)| &b[..]);
         let out = ReadOut::assemble(&pieces, zeros, slot, fetched, &store.buffers());
+        let mut slot_bytes = 0;
         // The READ ends inside a fetched chunk: keep it for the next READ.
         if let Some(Piece::Part(k, r)) = pieces.last() {
             if (r.end as u64) < lens[*k] {
@@ -543,9 +546,20 @@ impl FileReader {
                 let mut v = self.chunk.take().map(|(_, v)| v).unwrap_or_default();
                 v.clear();
                 v.extend_from_slice(bytes);
+                slot_bytes = v.len() as u64;
                 self.chunk = Some((ids[*k], v));
             }
         }
+        let f = out.fetched();
+        store.note_read(&ReadCounts {
+            reads: 1,
+            preads: f.map_or(0, |f| f.preads()),
+            extent_bytes: f.map_or(0, |f| f.extent_bytes()),
+            decoded_bytes: f.map_or(0, |f| f.decoded_bytes()),
+            copied_bytes: out.own_len() as u64,
+            slot_bytes,
+            node_loads: self.loads - loads,
+        });
         Ok(out)
     }
 
