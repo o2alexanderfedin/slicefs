@@ -296,7 +296,9 @@ clock and has no rule with a reason. It also fails on a real sleep in a
 test, with two exceptions. The first is an event poll in a loop that can
 stop on the event (`// real time: event poll: <what>`). The second is a
 sleep of a by-hand spike that has a row in the `SPIKES` table of the
-script. Thus a fixed wait in a test makes CI fail.
+script. Thus a fixed wait in a test makes CI fail. The comment
+`// real time: watchdog: <reason>` marks the real-time limit of an event
+wait. It is not a reason for a sleep.
 
 ## The configuration keys
 
