@@ -59,7 +59,13 @@ const MAX_LIVE: usize = 32;
 /// The commit thread commits this often, on the clock of the run (virtual
 /// time in a run on the manual clock).
 const COMMIT_EVERY: Duration = Duration::from_millis(250);
-/// The virtual time of one op of a run on the manual clock.
+/// The virtual time of one op of a run on the manual clock (measured in plan
+/// 56-08). At 4 ms, `short_many_files` (160 ops, 640 ms) makes 2 commits in
+/// the run, and 1 s of a timed run is 250 ops. The longest manual run is
+/// `short_one_file` (600 ops, 2.4 s), 7.6 s below `Tuning::default().slot_wait`
+/// (10 s). A larger value adds commits to the counted runs, and each commit
+/// stops all workers, so the binary gets slower; below 3.125 ms,
+/// `short_many_files` makes fewer than 2 commits in the run.
 const OP_TIME: Duration = Duration::from_millis(4);
 /// Multi-handle mode: the size of one append record, and the most records
 /// one thread appends (so the file and the dirty total stay small).
@@ -1582,7 +1588,7 @@ fn serialize_off_target() {
         let cfg = Config {
             threads: 4,
             ops_per_thread: usize::MAX,
-            secs: Some(if mode == Mode::MultiHandle { 1 } else { 2 }),
+            secs: Some(if mode == Mode::MultiHandle { 2 } else { 1 }),
             serialize: false,
             watchdog: Duration::from_secs(30),
             ..short_cfg(mode)
