@@ -4,8 +4,9 @@
 //! (`put`, `read`, `get`, `contains`, `sync`, `close`, ...). A writable front
 //! holds one engine [`Writer`] (tag-less: it has a lease, and no branch). A
 //! read-only front holds one engine [`Reader`] of every pack, and makes no
-//! lease. Nothing here caches an object: a read gives the bytes that were
-//! asked for, and no more.
+//! lease. A hash-only front ([`ChunkStore::hash_only`]) holds no engine part:
+//! it gives the IDs of a writer and writes nothing to the store. Nothing here
+//! caches an object: a read gives the bytes that were asked for, and no more.
 //!
 //! This is the store of every call site of SliceFS.
 //!
@@ -34,7 +35,7 @@
 //! - The lease of a writer must be renewed: call [`ChunkStore::renew`] at a
 //!   fixed time (`Tuning::renew`).
 
-use crate::hash_only::Keep;
+use crate::hash_only::{HashOnly, Keep};
 use crate::sync::{assert_none_at_least, Rank};
 use crate::{hasher_by_tag, ChunkProfile, Error, GcState, ObjectHasher, ObjectId, Result, DEFAULT_HASHER, ID_LEN};
 use object_core::extsort;
@@ -52,6 +53,9 @@ const LOST: &str = "the lease of the store is lost, so it writes no more; open t
 /// The text of a read through a reader whose hold was lost: the collector may
 /// have freed the data of its commit. It is an I/O error, never damaged data.
 const HOLD_LOST: &str = "the hold on this commit is lost, so the collector may have freed its data; open the commit again";
+
+/// The text of a call that needs the writer, on a hash-only front.
+const HASH_ONLY: &str = "a hash-only chunk store has no writer: it does not publish, commit or write to the store";
 
 /// Options of a front.
 #[derive(Clone)]
@@ -111,6 +115,9 @@ enum Engine {
     Write(Box<RwLock<Option<Writer>>>),
     /// A reader of every pack.
     Read(Box<Reader>),
+    /// No engine part: the IDs of a writer, and the kept objects on host
+    /// scratch ([`ChunkStore::hash_only`]).
+    HashOnly(Box<HashOnly>),
 }
 
 /// The engine behind the `ChunkStore` object API.
@@ -365,15 +372,30 @@ impl ChunkStore {
         Ok(me)
     }
 
-    /// A hash-only front (see [`crate::hash_only`]).
+    /// A hash-only front: each put gives the ID that a writer front with
+    /// the hasher and the profile of `opts` gives (`opts.hasher.id(data)`;
+    /// the kind does not change it), and refuses an object above the
+    /// `max_object` that [`ChunkStore::prepare`] sizes from the profile, as a
+    /// writer does. It takes no lease, opens no writer, makes no backend call
+    /// and makes nothing under a store path. `keep` tells which objects stay
+    /// readable: they are files in a directory of the front below
+    /// `opts.scratch` (which the caller must give), removed when the front is
+    /// dropped. `sync`, `close`, `renew` and `wait_for_upload_slots` do
+    /// nothing; a publish or a commit is an error.
     pub fn hash_only(opts: Options, keep: Keep) -> Result<Self> {
-        let _ = (opts, keep);
-        todo!()
+        let Some(base) = &opts.scratch else {
+            return Err(Error::Io(io::Error::new(io::ErrorKind::InvalidInput, "a hash-only chunk store needs a scratch directory")));
+        };
+        let front = HashOnly::new(base, keep)?;
+        // `made` needs a store: an empty one in RAM, which gets no object.
+        let mem = Arc::new(MemShared::new());
+        let store = Self::prepare(Store::new(mem.clone(), mem, front.dir().to_path_buf()), &opts)?;
+        Ok(Self::made(Engine::HashOnly(Box::new(front)), store, opts.hasher, opts.profile, opts.refs, None))
     }
 
     /// True for a front of [`ChunkStore::hash_only`].
     pub fn is_hash_only(&self) -> bool {
-        false
+        matches!(self.engine, Engine::HashOnly(_))
     }
 
     /// A store in RAM, with a temporary directory that goes with it.
@@ -423,8 +445,10 @@ impl ChunkStore {
     /// Runs `f` with the writer. No lock but the read side of the slot is held
     /// by this call, so many threads put and read at the same time.
     fn with_writer<T>(&self, f: impl FnOnce(&Writer) -> storage_engine::Result<T>) -> Result<T> {
-        let Engine::Write(slot) = &self.engine else {
-            return Err(Error::Io(io::Error::other("the chunk store is open read-only")));
+        let slot = match &self.engine {
+            Engine::Write(slot) => slot,
+            Engine::Read(_) => return Err(Error::Io(io::Error::other("the chunk store is open read-only"))),
+            Engine::HashOnly(_) => return Err(Error::Io(io::Error::other(HASH_ONLY))),
         };
         let held = unlock(slot.read());
         let w = held.as_ref().ok_or_else(|| Error::Io(io::Error::other("the chunk store is closed")))?;
@@ -444,7 +468,7 @@ impl ChunkStore {
 
     /// Stores an object. It is durable after [`ChunkStore::sync`].
     pub fn put(&self, data: &[u8]) -> Result<ObjectId> {
-        self.put_with(data, |w| w.put(data))
+        self.put_with(0, data, |w| w.put(data))
     }
 
     /// Stores an object of `kind`, and records its links. Kind 0 is a plain
@@ -475,18 +499,26 @@ impl ChunkStore {
         // The parse is of the bytes of this call, so it runs before the
         // writer and holds no lock.
         let links = refs.refs(kind, data).map_err(map_err)?;
-        self.put_with(data, |w| w.put_node(data, &links))
+        self.put_with(kind, data, |w| w.put_node(data, &links))
     }
 
-    /// What `put` and `put_kind` share: the checks, `write`, and the counters.
-    fn put_with(&self, data: &[u8], write: impl FnOnce(&Writer) -> storage_engine::Result<ObjectId>) -> Result<ObjectId> {
+    /// What `put` and `put_kind` share: the checks, `write` (on a hash-only
+    /// front: the ID, and the kept object of `kind`), and the counters.
+    fn put_with(&self, kind: u8, data: &[u8], write: impl FnOnce(&Writer) -> storage_engine::Result<ObjectId>) -> Result<ObjectId> {
         assert_none_at_least(Rank::Store);
         crate::note_progress();
         self.check_write()?;
         if data.len() > self.store.t.max_object {
             return Err(Error::TooLarge(data.len()));
         }
-        let id = self.with_writer(write)?;
+        let id = match &self.engine {
+            Engine::HashOnly(h) => {
+                let id = self.store.object_id(data);
+                h.put(&id, kind, data)?;
+                id
+            }
+            _ => self.with_writer(write)?,
+        };
         self.puts.fetch_add(1, Ordering::Relaxed);
         self.put_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(id)
@@ -603,6 +635,7 @@ impl ChunkStore {
         match &self.engine {
             Engine::Write(_) => self.with_writer(|w| w.get(id)),
             Engine::Read(r) => r.get(id).map_err(read_err),
+            Engine::HashOnly(h) => h.read(id),
         }
     }
 
@@ -624,6 +657,7 @@ impl ChunkStore {
                 Err(storage_engine::Error::Missing(_)) => Ok(false),
                 Err(e) => Err(read_err(e)),
             },
+            Engine::HashOnly(h) => Ok(h.contains(id)),
         }
     }
 
@@ -648,6 +682,9 @@ impl ChunkStore {
     pub fn sync(&self) -> Result<()> {
         assert_none_at_least(Rank::Store);
         self.check_write()?;
+        if self.is_hash_only() {
+            return Ok(());
+        }
         let start = std::time::Instant::now();
         let done = self.with_writer(|w| w.flush());
         if crate::LOG_SYNCS.load(Ordering::Relaxed) {
@@ -665,6 +702,9 @@ impl ChunkStore {
     /// as a seed with many workers, full slots are backpressure. An error on
     /// a front that cannot write.
     pub fn wait_for_upload_slots(&self) -> Result<()> {
+        if self.is_hash_only() {
+            return Ok(());
+        }
         self.with_writer(|w| {
             w.wait_for_slots();
             Ok(())
@@ -684,8 +724,11 @@ impl ChunkStore {
     pub fn renew(&self) -> Result<()> {
         assert_none_at_least(Rank::Store);
         // A front over a reader renews the hold of its commit.
-        if let Engine::Read(r) = &self.engine {
-            return r.renew().map_err(|e| self.fail(e));
+        match &self.engine {
+            Engine::Read(r) => return r.renew().map_err(|e| self.fail(e)),
+            // A hash-only front has no lease and no hold.
+            Engine::HashOnly(_) => return Ok(()),
+            Engine::Write(_) => {}
         }
         self.check_write()?;
         self.with_writer(|w| w.renew())
@@ -700,6 +743,8 @@ impl ChunkStore {
             Engine::Write(slot) => slot,
             // A front over a reader gives its hold back; reads go on.
             Engine::Read(r) => return r.release().map_err(map_err),
+            // A hash-only front has nothing to make durable; reads go on.
+            Engine::HashOnly(_) => return Ok(()),
         };
         // The flush runs with the writer still in its slot: when it fails, the
         // buffered objects stay, and a later call can make them durable.
@@ -824,6 +869,8 @@ impl Drop for ChunkStore {
             Engine::Read(r) => {
                 let _ = r.release();
             }
+            // Its kept objects go with it (the `Drop` of `Kept`).
+            Engine::HashOnly(_) => {}
         }
         if let Some(dir) = &self.owned_scratch {
             let _ = std::fs::remove_dir_all(dir);

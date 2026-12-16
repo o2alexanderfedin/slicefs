@@ -27,6 +27,52 @@ pub enum Keep {
     Nothing,
 }
 
+/// What a hash-only front holds: its [`Keep`] and its kept objects.
+pub(crate) struct HashOnly {
+    keep: Keep,
+    kept: Kept,
+}
+
+impl HashOnly {
+    /// A front that keeps the objects of `keep` in a new directory below
+    /// `base`.
+    pub(crate) fn new(base: &Path, keep: Keep) -> io::Result<HashOnly> {
+        Ok(HashOnly { keep, kept: Kept::new(base)? })
+    }
+
+    /// The directory of the front: its scratch directory too.
+    pub(crate) fn dir(&self) -> &Path {
+        self.kept.dir()
+    }
+
+    /// The put of the object `id` of `kind`: it is kept when the [`Keep`] of
+    /// the front asks for it.
+    pub(crate) fn put(&self, id: &ObjectId, kind: u8, data: &[u8]) -> Result<()> {
+        let keep = match self.keep {
+            Keep::All => true,
+            Keep::Nodes => kind != 0,
+            Keep::Nothing => false,
+        };
+        if keep {
+            self.kept.put(id, data)?;
+        }
+        Ok(())
+    }
+
+    /// The bytes of a kept object, or `Error::Missing`.
+    pub(crate) fn read(&self, id: &ObjectId) -> Result<Vec<u8>> {
+        match self.keep {
+            Keep::Nothing => Err(Error::Missing(*id)),
+            Keep::All | Keep::Nodes => self.kept.read(id),
+        }
+    }
+
+    /// True when the object `id` is kept.
+    pub(crate) fn contains(&self, id: &ObjectId) -> bool {
+        self.keep != Keep::Nothing && self.kept.contains(id)
+    }
+}
+
 /// The kept objects of one hash-only front: one file per object below a
 /// directory of the front.
 pub(crate) struct Kept {
@@ -244,7 +290,7 @@ mod tests {
         let w = writer(opts(hasher, profile, &base.path().join("w")));
         let h = ChunkStore::hash_only(opts(hasher, profile, &base.path().join("h")), Keep::Nothing).unwrap();
         assert!(h.is_hash_only() && !w.is_hash_only());
-        let data = xorshift(600 * 1024, 0x53_01_5eed);
+        let data = xorshift(600 * 1024, 0x5301_5eed);
 
         let chunk = &data[..1000];
         let id = h.put(chunk).unwrap();
@@ -287,7 +333,7 @@ mod tests {
         assert_eq!(h.read(&chunk).unwrap(), xorshift(3000, 7));
         assert!(h.read(&node).is_ok());
         assert!(h.contains(&chunk) && h.contains(&node));
-        assert_eq!(h.try_contains(&chunk).unwrap(), true);
+        assert!(h.try_contains(&chunk).unwrap());
     }
 
     #[test]
@@ -307,7 +353,7 @@ mod tests {
         for id in [chunk, node] {
             assert!(matches!(h.read(&id), Err(Error::Missing(m)) if m == id));
             assert!(!h.contains(&id));
-            assert_eq!(h.try_contains(&id).unwrap(), false);
+            assert!(!h.try_contains(&id).unwrap());
         }
     }
 
