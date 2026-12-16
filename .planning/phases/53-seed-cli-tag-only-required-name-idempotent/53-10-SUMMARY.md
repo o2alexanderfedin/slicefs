@@ -1,0 +1,129 @@
+---
+phase: 53-seed-cli-tag-only-required-name-idempotent
+plan: 10
+subsystem: test-scripts
+status: complete
+tags: [docker, macos, fskit, release-image, power-loss, measuring, seed, store-create, root-clone, "#622", "#623"]
+
+requires:
+  - "53-05: seed and import refuse a path with no store; seed makes no branch"
+  - "53-09: scripts/docker-linux-test/seed-flow.sh (seed_flow BIN STORE SRC NAME BRANCH [store create options])"
+provides:
+  - "13 more scripts and READMEs on the flow store create -> seed --name -> root clone"
+affects: []
+
+tech-stack:
+  added: []
+  patterns:
+    - "host scripts outside docker-linux-test source seed-flow.sh by its repo-relative path"
+    - "a container with no /dk (release image, power-loss) writes the three commands inline"
+    - "measuring scripts run store create and root clone outside the measured command"
+
+key-files:
+  created:
+    - .planning/phases/53-seed-cli-tag-only-required-name-idempotent/deferred-items.md
+  modified:
+    - scripts/docker-linux-test/boost.sh
+    - scripts/docker-linux-test/pool-bench.sh
+    - scripts/docker-linux-test/s4-waiting.sh
+    - scripts/docker-linux-test/s6-smallfsync.sh
+    - scripts/release/image.sh
+    - scripts/macos-mount-test/boost-test.sh
+    - scripts/macos-mount-test/large-copy.sh
+    - scripts/macos-mount-test/pool-bench.sh
+    - scripts/macos-mount-test/README.md
+    - scripts/power-loss/powerloss.sh
+    - scripts/gc-memory/measure.sh
+    - scripts/pack-measure/seed-measure.sh
+    - scripts/pack-measure/README.md
+    - docs/design/storage-backends.md
+    - docs/design/store-format.md
+
+key-decisions:
+  - "pool-bench snap mode (#524) mounts the tag (--root snap), not a read-only clone: a cloned branch has no snapshot object"
+  - "every script uses the branch main (export SLICEFS_BRANCH=main), as in 53-09"
+  - "gc-memory clones main after the measured seed, because rehash needs a branch"
+
+metrics:
+  duration: "about 60 min"
+  completed: 2026-12-15
+actuals:
+  tokens: 4800
+  tasks: 3
+  commits: 4
+plan_head_before: 6a2d11b26629a76ae1b129062901612092cbe943
+plan_head_after: 5414b1641e55727de682d654dd22c2f28540364b
+---
+
+# Phase 53 Plan 10: bench, macOS, power-loss, release-image and measuring scripts on the seed flow Summary
+
+The last 13 script files make each store with `slicefs store create`, the tag with `slicefs seed --name`, and the branch they mount with `slicefs root clone`. The release image check runs the three commands as named steps, and a run of its mount script in Docker passes. The measuring scripts measure only the seed.
+
+## What was built
+
+- Docker `boost.sh`, `pool-bench.sh`, `s4-waiting.sh` and `s6-smallfsync.sh` source `seed-flow.sh` and export `SLICEFS_BRANCH=main`. In s4 and s6, each command of the flow keeps its 60 s bound (`sb`, as in `crash.sh`).
+- Docker `pool-bench.sh` snap mode: the tag `snap` in its own new store (the two modes never share a store, because the script removes the store first). The mount is `--root snap`. The comment at the top says this.
+- `scripts/release/image.sh`: the mount script runs `store-create`, `seed` and `root-clone` as their own `step`, so a failure names the step (T-53-20). It exports `SLICEFS_BRANCH=main` for the mount.
+- macOS `boost-test.sh`, `large-copy.sh` and `pool-bench.sh` source `../docker-linux-test/seed-flow.sh` and export `SLICEFS_BRANCH=main`. The README shows the three commands and the export.
+- `powerloss.sh`: the three commands inline, each with `timeout 60` and its own `die` (its container has only `/pl` and `/src`). The comment at the mount step now says that a seed adds a new tag, not a change of the branch.
+- `gc-memory/measure.sh`: `store create` before `meas`, `seed --name base` in `meas`, then `root clone ... --name main` (each outside `meas` with `timeout "$TO"`).
+- `pack-measure/seed-measure.sh`: `store create` before `/usr/bin/time -l`; a failed `store create` stops the script with its own text. The README names the two commands and the lowest build, v2.6.1 (`git tag --contains 0fc6145a`).
+- Orchestrator extra: the table row of `only_engine_entries` (`docs/design/storage-backends.md`) and the new lock-file sentence (`docs/design/store-format.md`) of 273b6297 went through af:plain. The sentence now says "no file in that store" (the new store): an older store can still get a lock file on demand.
+
+## Commits
+
+| Task | Commit | Message |
+|------|--------|---------|
+| 1 | b0b427d2 | test(53-10): Docker benches, spikes and the release image check use the seed flow |
+| 2 | a42b7dce | test(53-10): macOS mount scripts and power-loss use the seed flow |
+| 3 | 1ae735c7 | test(53-10): the measuring scripts make the store first and measure the seed alone |
+| extra | 5414b164 | docs(53): plain English for the lock-file row and sentence of 273b6297 |
+
+## Verification
+
+| Check | Result |
+|-------|--------|
+| `bash -n` of the 11 scripts; `bash -n` of the extracted `image.sh` heredoc | ok |
+| Plan seed regex, files of Task 1 / 2 / 3 | 0 / 0 / 0 (HEAD: 6 / 5 / 3) |
+| `grep -c 'store create'`: image.sh / macOS README / three Task 3 files | 1 / 1 / 8 |
+| Plan seed regex over `scripts/`, `.github/`, `docs/`, `README.md` | only error texts and `--tar-view` prose; no seed call without `--name` |
+| `scripts/release/selftest.sh` | `SELFTEST ok files=28` |
+| `run.sh s6 50` in Docker (`SLICEFS_TARGET_VOL=slicefs-target-53c`, background, `timeout`) | `RESULT s6: PASS`, all six store flows and runs ok |
+| `image.sh` mount script in the `slicefs-fusetest` container with the Linux build of the 53c volume | `store-create`, `seed`, `root-clone`, mount, write, reads, unmount, daemon-exit ok; `MOUNT ok` |
+| `large-copy.sh fskit` on the macOS host, `SIZE=4194304`, fresh `WORK`, `timeout 300` | `RESULT large-copy: PASS`; the store has the tag `base` and the branch `main`; no mount left |
+| `seed-measure.sh` on the host, `INPUTS=rand RAND_BYTES=1000000`, 2 runs | CSV rows and a median row, exit 0 |
+| Host, no mount: `store create`, `seed --name base`, `gc`, `gc --full`, `scrub`; then `root clone`, `rehash --dry-run` | ok (see the finding about rehash on a store with tags only) |
+| `docs-check.py same-facts` (both pages) and `pages` | ok |
+| `fault-ledger.sh --strict`, `storage-inventory.sh --gate`, `time-inventory.sh --gate` | exit 0 (`unclassified=0` in both inventories) |
+
+Only syntax, the regex and review checked these scripts: Docker `boost.sh`, `pool-bench.sh`, `s4-waiting.sh`; macOS `boost-test.sh`, `pool-bench.sh`; `powerloss.sh`; `gc-memory/measure.sh`. They run by hand, or with their own runners (boost-docker.sh, power-loss/run.sh, gc-memory/run.sh).
+
+## Deviations from Plan
+
+1. **[Rule 1 - Bug] pool-bench snap mode mounts the tag.** The plan put the snap seed "into the same store under another name". The two modes never share a store (the script removes the store before the snap seed), so the snap mode makes its own store with the tag `snap`. The old mount was a read-only mount of the seeded branch, whose head had a snapshot object (#524). A branch from `root clone` stays plain (`RefMap::clone_ref`: only a tag gets a snapshot object). So the mount is now `--root snap` (`MARGS=(--root snap)`), which opens the tag through its snapshot object. `--follow-interval 0` is gone: it needs `--read-only`, and a tag mount shows one fixed commit.
+2. **[Rule 2 - owner rule] macOS `pool-bench.sh` had `pkill -9 -f "mount --store $R/store"`.** The owner rules forbid `pkill -f` in scripts too. MP is the pid of `/usr/bin/time`, the parent of the daemon, so the script now runs `pkill -9 -P $MP` before `kill -9 $MP` (by parent pid, not by a pattern).
+3. **[Rule 3] gc-memory clones the branch main.** `rehash --dry-run` on a store with only a tag fails with "no committed state found on the branch of STORE". The clone runs after `meas seed`, outside the measurement.
+4. **[Orchestrator] docs extra** in its own commit, outside the files of the plan.
+5. **[Process]** No ROADMAP, STATE or REQUIREMENTS update, as the launch message says. The commits are on `feature/53-seed-tag-only`.
+
+## Issues found
+
+Recorded in `deferred-items.md` (not caused by this plan; outside its files):
+
+- `gc-memory/measure.sh` and `powerloss.sh` run `rehash --to sha256 STORE` in place. This build refuses it: "rehash writes a new store: give the path of the new store after the path of the source". Both scripts fail at that step before and after this plan.
+- `gc-memory/measure.sh` `scrub_damaged` looks for `*.pack` files; format 11 packs have no suffix, so it finds 0 matches.
+- `seed-measure.sh` counts `packs/`, `vt0/`, `segments/`, `index/`; format 11 has `pack/` and `snap/`, so these columns are 0.
+- Product question: `rehash` (also `--dry-run`) on a store with tags only fails. A seed now makes only a tag, so a user must `root clone` before a rehash. The owner must decide.
+
+## Known Stubs
+
+None.
+
+## Threat Flags
+
+None. T-53-20: each command of the flow is its own `step` in the image check, and the Docker run of that script passes.
+
+## Self-Check: PASSED
+
+- FOUND: the 13 plan files and the two docs pages changed in the commits above
+- FOUND: commits b0b427d2, a42b7dce, 1ae735c7 and 5414b164 are ancestors of HEAD
