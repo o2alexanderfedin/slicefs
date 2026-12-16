@@ -321,7 +321,17 @@ Releases `v2.6.0` (run 49427295233) and `v2.6.1` (run 49493598917), both 2026-12
   1. The `storage-s3` tests use `tokio::time::pause()` and `advance()`. They have no real sleep, and the retry back-off wait of about 420 ms in `tests/tls.rs` is gone (#632).
   2. Each test in the #390 table runs on the manual clock in process through `App`. The fixed real waits of #451 (300 ms) and #466 (100 ms) are gone.
   3. A test that stays on real time waits for an event, not for a fixed time. The Phase 45 gate allowance for fixed waits no longer applies.
-**Plans**: TBD
+**Plans**: 8 plans
+
+Plans:
+- [ ] 56-01-PLAN.md — `tls.rs` on paused tokio time (#632, VT-02); the #466 drain test on a manual-clock pool event (wave 1)
+- [ ] 56-02-PLAN.md — `SliceFsFilesystem::ctl_state` (`CtlState`); the #451 test waits for `Stopping` (wave 1)
+- [ ] 56-03-PLAN.md — events in place of fixed waits: `unmount.rs` lock test, `lock_wait_rows.rs` (window rows; stays on real time as an owner exception), the container-age poll of `fuse_mount_tests.rs` (wave 1)
+- [ ] 56-04-PLAN.md — gate: event polls by enclosing loop with an exit, the explicit SPIKES table, the watchdog comment form (wave 1)
+- [ ] 56-05-PLAN.md — the stress harness on the manual clock (clock-wait table); no fixed wait left in it; deadlock-detect `long_run` check (wave 2; after 56-04)
+- [ ] 56-06-PLAN.md — re-tag the real-process and FUSE polls as event polls; slicefs-cli watchdog comments (wave 2; after 56-03, 56-04)
+- [ ] 56-08-PLAN.md — `OP_TIME` calibrated from measured runs; virtual-time doc of the timed tests; 20 runs in a row (wave 3; after 56-05)
+- [ ] 56-07-PLAN.md — the gate fails on every fixed wait; last comments; `clocks.md` and ADR 0002; the owner exception row (wave 4; after 56-01 to 56-06 and 56-08)
 
 ## Progress
 
