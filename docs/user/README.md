@@ -229,7 +229,7 @@ With `--json`, the command prints one object with the fields `logical_bytes`, `u
 slicefs rehash [--to NAME] [--chunk-profile MIN/AVG/MAX] [--dry-run] <SRC> [DST]
 ```
 
-`rehash` writes a copy of the store `SRC` to the new store `DST`, with another hash, another chunk profile, or both. It copies each live object: the head of the branch and each ref. It does not change `SRC`.
+`rehash` writes a copy of the store `SRC` to the new store `DST`, with another hash, another chunk profile, or both. It copies each live object of each ref of `SRC` (each branch, tag, pin and temporary branch). An expired temporary branch is also copied, so the copy loses no data. The expiry pass of the copy removes it, as in `SRC`. `SRC` does not need a branch. A store that has only tags is also copied (for example, a store after `store create` and `seed --name`). If `SRC` has no ref (for example, a new store after `store create`), the copy is an empty store with the new settings. It does not change `SRC`.
 
 - `--to` and `--chunk-profile` have the values of `SRC` as their default. At least one of them must be different, else the command is refused.
 - `--dry-run` reads and checks `SRC`, and tells what a real run copies. It writes nothing, and `DST` is not necessary.

@@ -238,8 +238,11 @@ a new path, an empty directory, or the unfinished copy of this `<src>` with
 the same options. `<dst>` is necessary, but not with `--dry-run`.
 
 The command writes every live value of `<src>` into `<dst>`: the tree of the
-head commit and the tree of the commit of every kept ref (a branch, a tag or
-a pin; a temporary branch is not kept). Each live commit gets a new commit
+head commit and the tree of the commit of every kept ref (a branch, a tag, a
+pin or a temporary branch). An expired temporary branch is also kept, so the
+copy loses no data. The expiry pass of `<dst>` removes it, as in `<src>`.
+`<src>` does not need a head: a store with no branch of this host has none.
+Each live commit gets a new commit
 object in `<dst>` with its new tree, its time, node and message, and its
 parents. A parent that is a live commit gets its new hash: the copy does each
 live parent before its child (parents first). A parent that is not a live
@@ -301,9 +304,9 @@ job.
 | 1. Checks | lock, header, branch writers, write log, the state of `<dst>` | nothing written |
 | 2. Header | the header of `<dst>` (hash and chunks lines of the target, `rehash-of`), in one durable write | a header and no object; not done |
 | 3. Copy | new objects in `<dst>`, with the temp files in `rehash-tmp`; then the commit objects; then a sync of the new chunk store | objects in `<dst>`; not done; the next run starts again from the first value, and the store keeps the objects that are there (a dedup hit) |
-| 4. Switch | one commit of the branch of `<dst>` (`--branch`, default this host), whose head is the new head commit; then each other kept ref, made from the commit of the switch; a tag writes one new snapshot object | the commit and some of the refs; not done; the next run commits the branch again and makes the refs that are not there |
+| 4. Switch | one commit of the branch of `<dst>` (`--branch`, default this host). The head of this commit is the new head commit. If `<src>` has no branch of this host (a store with only tags), the commit goes to the temporary branch `tmp/rehash`. Its head is then the new commit of the first ref. After the commit, each other kept ref is made from the commit of the switch. A tag writes one new snapshot object. If `<src>` has no ref, the run makes no commit and no ref | the commit and some of the refs; not done; the next run commits the branch again and makes the refs that are not there |
 | 5. Done | the tag `sys/rehash-done` | a done copy |
-| 6. Report | `rehash-tmp` is removed; the report | done |
+| 6. Report | `rehash-tmp` is removed. If there is a temporary branch `tmp/rehash`, it is deleted. Then the report is made | done; a crash before the delete leaves `tmp/rehash`. This branch is already expired, so the next expiry pass of the copy removes it |
 
 The temp files of a directory store are in `<dst>/rehash-tmp/`. The temp files
 of an S3 store are in the folder `rehash-tmp` of that store on this machine.
