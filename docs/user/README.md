@@ -229,13 +229,12 @@ With `--json`, the command prints one object with the fields `logical_bytes`, `u
 slicefs rehash [--to NAME] [--chunk-profile MIN/AVG/MAX] [--dry-run] <SRC> [DST]
 ```
 
-`rehash` writes a copy of the store `SRC` to the new store `DST`, with another hash, another chunk profile, or both. It copies each live object of each ref of `SRC` (each branch, tag, pin and temporary branch). An expired temporary branch is also copied, so the copy loses no data. The expiry pass of the copy removes it, as in `SRC`. `SRC` does not need a branch. A store that has only tags is also copied (for example, a store after `store create` and `seed --name`). If `SRC` has no ref (for example, a new store after `store create`), the copy is an empty store with the new settings. It does not change `SRC`.
+`rehash` writes a copy of the store `SRC` to the new store `DST`, with another hash, another chunk profile, or both. It copies each live object of each ref of `SRC` (each branch, tag, pin and temporary branch). An expired temporary branch is also copied, so the copy loses no data. The expiry pass of the copy removes it, as in `SRC`. `SRC` does not need a branch. A store that has only tags is also copied (for example, a store after `store create` and `seed --name`). If `SRC` has no ref (for example, a new store after `store create`), the copy is an empty store with the new settings. Before the copy, `rehash` completes the recovery of `SRC` that is not done yet. If the write log of a branch of `SRC` on this machine has writes that no commit has, `rehash` replays these writes and commits them. For example, a mount or a temporary mount that did not end cleanly leaves such writes. This commit is the same commit that a mount makes when it starts. Then `rehash` copies the store. It makes no other change to `SRC`.
 
 - `--to` and `--chunk-profile` have the values of `SRC` as their default. At least one of them must be different, else the command is refused.
-- `--dry-run` reads and checks `SRC`, and tells what a real run copies. It writes nothing, and `DST` is not necessary.
+- `--dry-run` reads and checks `SRC`, and tells what a real run copies. It also tells which branches a real run replays first, and which branches have a lease (the right of one writer to write a branch). It writes nothing, and `DST` is not necessary.
 - Until the copy is complete, no command opens `DST`. If the copy stops, run the same command again to complete it.
-- No mount may write `SRC` during the copy.
-- If the write log of a temporary branch of `SRC` has writes that no commit has, the copy is refused, because the copy would lose these writes. Keep the branch with `slicefs root keep`, or delete it with `slicefs root delete`. Then run the command again.
+- If a live mount (on this machine or on another machine) holds a branch of `SRC`, the branch is in use, and the command is refused. Stop the mount, then run the command again. If a mount stopped and did not end cleanly, its lease is ended and its write log is replayed.
 
 The last lines of a run look like this:
 
@@ -246,6 +245,8 @@ Written: 14 values; objects put: 33 (202136 bytes before compression).
 The source store was not changed.
 store disk usage: source 203556 bytes (3 packs), copy 203623 bytes (3 packs)
 ```
+
+If the run replayed a write log, the line `The source store was not changed.` is replaced by this line: `The source store got the recovery commit of N branch(es) first, as a mount start makes it; the copy has those writes.`
 
 ## Free space and check a store
 
