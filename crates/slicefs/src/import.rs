@@ -4,8 +4,16 @@
 //! [`run_import`] reads the archive in one streaming pass with the scanner of
 //! [`crate::tar::scan`] (no seek, so stdin works) and builds the tree of its
 //! members in a lean writer. Then it publishes one tag with a snapshot object,
-//! as a seed into a store with data does ([`crate::seed::new_root`]: the renew
-//! thread, the D-6 rule of `--name`, `--dedup-from`).
+//! as a seed does ([`crate::seed::new_root`]: the renew thread, the #623
+//! rules of `--name`, `--dedup-from`).
+//!
+//! The #623 rules of `--name` (the same as for a seed): when the tag of the
+//! name exists, the archive is read on hash-only fronts, which write nothing
+//! to the store. The same tree (and with `--tar-view` the same view) makes
+//! nothing and exits 0; another tree is refused before any write. The input
+//! is read once: by that pass, or by the writer when the name is free. A new
+//! name of a tree that a tag has already makes the tag, with a note that
+//! names the oldest such tag.
 //!
 //! The tree rules (D-5):
 //!
@@ -78,7 +86,9 @@ const IMPLIED_DIR_MODE: u32 = S_IFDIR | 0o755;
 /// The options of an import (the flags of `slicefs import`).
 #[derive(Clone, Debug, Default)]
 pub struct ImportOptions {
-    /// `--name`: the name of the new tag (D-6). `None`: the text of its ID.
+    /// `--name`: the name of the new tag (the #623 rules, see the module
+    /// text). `None`: the text of its ID (library callers only; the command
+    /// needs a name).
     pub name: Option<String>,
     /// `--tar-view`: store the input bytes as the view of the commit (D-5).
     pub tar_view: bool,

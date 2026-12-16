@@ -398,24 +398,25 @@ pub enum Cmd {
 
     /// Import a tar archive into a SliceFS block store as a new root.
     ///
-    /// The archive (a ustar, GNU or pax tar) is read in one pass, so `-`
-    /// (stdin) works. Its tree is stored as a new tag with no parent, as a
-    /// seed into a store with data makes. A later member at the same path
-    /// wins. An absolute path, a `..` part, or a hard link to a path that is
-    /// not in the tree yet makes the import fail, and no tag is made. The
-    /// command prints the ID of the tag (and its name).
+    /// Make the store first with `slicefs store create`. The archive (a
+    /// ustar, GNU or pax tar) is read in one pass, so `-` (stdin) works. Its
+    /// tree is stored as the tag of `--name`, with no parent. A later member
+    /// at the same path wins. An absolute path, a `..` part, or a hard link
+    /// to a path that is not in the tree yet makes the import fail, and no
+    /// tag is made. The command prints the ID of the tag and its name.
     Import {
-        /// Path to the SliceFS block store directory (a store is made when
-        /// none is there; in a store with data, the import makes a new tag).
+        /// Path to the SliceFS block store directory.
         store: PathBuf,
         /// The tar archive to read, or `-` for stdin.
         input: PathBuf,
-        /// The name of the tag that the import makes. With no name the tag
-        /// is named by the text of its ID. A name that a tag of the same tree
-        /// has already is a success: the import prints the ID of that tag.
-        /// Any other taken name is refused, and no tag is made.
+        /// The name of the tag that the import makes (a new root, with no
+        /// parent). A repeat with the same name and the same tree makes
+        /// nothing and exits 0. The same name with another tree is refused
+        /// with exit 1, and nothing is written. A new name of a tree that a
+        /// tag has already makes the new tag and names the oldest such tag
+        /// in a note.
         #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
-        name: Option<String>,
+        name: String,
         /// Also keep the bytes of the archive as a tar view of the commit:
         /// `slicefs root tar` then writes the input bytes again, the bytes
         /// after the end blocks too. The view holds the tar headers and the
@@ -1096,17 +1097,30 @@ mod tests {
         match cli.command {
             Cmd::Import { store, input, name, tar_view, dedup_from } => {
                 assert_eq!((store, input), (PathBuf::from("/data"), PathBuf::from("-")));
-                assert_eq!(name.as_deref(), Some("rel"));
+                assert_eq!(name, "rel");
                 assert!(tar_view);
                 assert_eq!(dedup_from, ["a", "b"]);
             }
             _ => panic!("expected Import"),
         }
-        match Cli::try_parse_from(["slicefs", "import", "/data", "/in.tar"]).unwrap().command {
-            Cmd::Import { name, tar_view, dedup_from, .. } => assert_eq!((name, tar_view, dedup_from.len()), (None, false, 0)),
+        match Cli::try_parse_from(["slicefs", "import", "/data", "/in.tar", "--name", "-rel"]).unwrap().command {
+            Cmd::Import { name, tar_view, dedup_from, .. } => assert_eq!((name.as_str(), tar_view, dedup_from.len()), ("-rel", false, 0)),
             _ => panic!("expected Import"),
         }
-        assert!(Cli::try_parse_from(["slicefs", "import", "/data"]).is_err(), "the input is required");
+        assert!(Cli::try_parse_from(["slicefs", "import", "/data", "--name", "n"]).is_err(), "the input is required");
+    }
+
+    /// #623: `import` needs `--name`, and it has no store settings.
+    #[test]
+    fn test_import_needs_a_name() {
+        let err = Cli::try_parse_from(["slicefs", "import", "/data", "/in.tar"]).map(|_| ()).expect_err("no --name");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        assert!(err.to_string().contains("--name <NAME>"), "{err}");
+        for flag in [["--hash", "sha256"], ["--chunk-profile", "16/64/256"], ["--boundary-salt", "random"], ["--format-line", "x"]] {
+            let args = [&["slicefs", "import", "/data", "/in.tar", "--name", "n"][..], &flag[..]].concat();
+            let err = Cli::try_parse_from(args).map(|_| ()).expect_err(flag[0]);
+            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{}", flag[0]);
+        }
     }
 
     /// `seed --jobs` takes a count of at least 1; 0 is refused at parse.
