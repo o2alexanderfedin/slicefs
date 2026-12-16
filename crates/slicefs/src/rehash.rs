@@ -85,8 +85,11 @@
 //!    From here `<dst>` opens like any store.
 //! 6. `rehash-tmp` is removed, [`holder_branch`] (if there is one) is
 //!    deleted, and the report is made. A crash before the delete leaves
-//!    [`holder_branch`]; it is expired, so the next expiry pass of the copy
-//!    removes it.
+//!    [`holder_branch`]. When it has the switch commit, it is expired, so the
+//!    next expiry pass of the copy removes it. The copy of a source with no
+//!    ref has no switch commit, so its holder has a record and no commit: no
+//!    expiry pass sees it, and only the same command again (on the done
+//!    copy) removes it.
 //!
 //! The same command again after a crash at any step finishes the job: the
 //! walk starts again from the first value, an object that is in `<dst>`
@@ -863,7 +866,8 @@ impl Holder {
     /// The branch of the switch: the branch of this host with the note of the
     /// branch of the source when the source has a head, else
     /// [`holder_branch`] with the note of a temporary branch that has
-    /// expired (an expiry pass removes one that a crash left).
+    /// expired (an expiry pass removes one with a commit that a crash left;
+    /// one with no commit is removed only by a rerun, see [`delete_holder`]).
     fn of(app: &impl HostPlaces, head: Option<&Head>, note: &[u8], holder: &str) -> Result<Holder, Error> {
         if head.is_some() {
             return Ok(Holder { branch: app.branch()?, note: note.to_vec(), temp: false });
@@ -1033,8 +1037,9 @@ fn copy_and_switch(
 /// `dst`, best effort: each copied ref holds its own packs. The engine delete
 /// also takes a holder with no commit (the copy of a store with no ref), and
 /// a name that is not there is no error. The holder has expired from its
-/// start, so the next expiry pass of the copy removes one that is left here
-/// (a failed delete); a rerun on the done copy tries again.
+/// start, so the next expiry pass of the copy removes one with a commit that
+/// is left here (a failed delete); a holder with no commit has no ref that an
+/// expiry pass lists, so only a rerun on the done copy removes it.
 fn delete_holder(app: &(impl StoreOpener + Hashers), dst: &Path, holder: &str) {
     if let Ok(refs) = crate::open::copy_ref_map(app, dst) {
         let _ = refs.store().delete_branch(holder);
