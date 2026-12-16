@@ -27,15 +27,18 @@
 #        scripts/docker-linux-test/run.sh chunk-profiles-smoke   (chunk profile benchmark, SMOKE=1, no FUSE; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh prolly-bench-smoke   (prolly prototype smoke, SMOKE=1, no FUSE; by hand, not in CI)
 #        OUT=<result dir> scripts/docker-linux-test/run.sh prolly-layout   (Phase 25 layout and constants matrix, synthetic rows only, no FUSE; env LAYOUT_SMOKE CONFIGS LAYOUTS SYNTH_NS SYNTH_KS COMMITS SEED ROW_TIMEOUT RESUME; stores on the volume slicefs-prolly-work; by hand, not in CI)
+#        OUT=<result dir> [SLICEFS_SRC=<tree>] scripts/docker-linux-test/run.sh cold-read <script> [args ...]   (benchmarks that drop the page cache or use strace, in a privileged container; <script> is a path in the tree of run.sh; by hand, not in CI)
 # SLICEFS_WORKERS (for example 4) passes --workers to the mounts of the scripts.
 # SLICEFS_TARGET_VOL names the cargo target volume (default slicefs-target), so
 # two runs from different trees at the same time do not share build output.
+# SLICEFS_SRC (cold-read only) names the source tree to build (default: the tree
+# of run.sh), for example a detached worktree of an older commit.
 # SLICEFS_CARGO_VOL names the cargo registry volume (default slicefs-cargo).
 # Either one can be an absolute host path in place of a volume name; CI uses
 # that to keep the build output and the registry in its cache between runs.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
-docker build -q -t slicefs-fusetest "$HERE" >/dev/null
+[ "${1:-all}" = cold-read ] || docker build -q -t slicefs-fusetest "$HERE" >/dev/null
 RUN=(docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
   -v "$REPO":/src:ro -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry
   -v "$HERE":/dk:ro -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL -e BW_KEEP -e BW_QUIET_REF -e SLICEFS_WORKERS
@@ -146,5 +149,29 @@ case "${1:-all}" in
         [ "${RESUME:-0}" = 1 ] || rm -rf "$R"
         echo "# layout.sh rc=$rc"
         exit $rc' ;;
-  *) echo "usage: $0 [smoke|test|all|verify|pjdfstest] | roots-smoke | raw-names | tar-view | fixture-v11 | coverage | bigwrite [size-MiB ...] (by hand; not in CI) | limits dir|versitygw|verdict (by hand; not in CI) | s1 (by hand) | s4 (by hand; not in CI) | s6 [files] (by hand; not in CI) | pool-bench (by hand; not in CI) | harness <test-name> (by hand; not in CI; HARNESS_FEATURES=lock-stats for lock rows) | prolly-layout (OUT=<dir>; LAYOUT_SMOKE=1 for a small run; by hand; not in CI) | crash kill|stop (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml) | soak (CRSH-03: the long run with unmount and mount and a memory cap; by hand) | crash-inproc [test-args ...] (VT-04: the in-process crash suite; in CI through ci.yml)"; exit 2 ;;
+  cold-read)
+    # Benchmarks of a cold read (plan 54-07 strace-read.sh, plan 55-04). The
+    # only privileged mode: `echo 3 > /proc/sys/vm/drop_caches` and `strace -p`
+    # need it. RUN and every other mode keep --device /dev/fuse --cap-add SYS_ADMIN.
+    # /bench is the tree of run.sh (read-only): the script comes from there.
+    # /src is SLICEFS_SRC (read-only, default the tree of run.sh): the code to
+    # build. So a "before" worktree of an older commit runs the script of this
+    # tree. Give such a tree its own SLICEFS_TARGET_VOL, so that its build output
+    # stays apart. The arguments are checked before any docker command.
+    shift
+    [ -n "${OUT:-}" ] || { echo "cold-read needs OUT=<result dir>" >&2; exit 2; }
+    SCRIPT=${1:-}
+    { [ -n "$SCRIPT" ] && [ -f "$REPO/$SCRIPT" ]; } || { echo "cold-read: no script $SCRIPT" >&2; exit 2; }
+    shift
+    if [ -n "${SLICEFS_SRC:-}" ]; then
+      [ -d "$SLICEFS_SRC" ] || { echo "cold-read: SLICEFS_SRC is not a directory" >&2; exit 2; }
+      SLICEFS_SRC=$(cd "$SLICEFS_SRC" && pwd)
+    fi
+    mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
+    timeout 900 docker build -q -t slicefs-fusetest "$HERE" >/dev/null
+    docker run --rm --privileged -v "${SLICEFS_SRC:-$REPO}":/src:ro -v "$REPO":/bench:ro -v "$OUT":/out \
+      -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry \
+      -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL -e B -e BUILD -e COMMIT -e MIB -e ROUNDS -e PROFILES -e CORPORA -e CFGS \
+      slicefs-fusetest unshare -m --propagation private bash -c 'cargo build -q --release -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && bash "/bench/$0" "$@"' "$SCRIPT" ${@+"$@"} ;;
+  *) echo "usage: $0 [smoke|test|all|verify|pjdfstest] | roots-smoke | raw-names | tar-view | fixture-v11 | coverage | bigwrite [size-MiB ...] (by hand; not in CI) | limits dir|versitygw|verdict (by hand; not in CI) | s1 (by hand) | s4 (by hand; not in CI) | s6 [files] (by hand; not in CI) | pool-bench (by hand; not in CI) | harness <test-name> (by hand; not in CI; HARNESS_FEATURES=lock-stats for lock rows) | prolly-layout (OUT=<dir>; LAYOUT_SMOKE=1 for a small run; by hand; not in CI) | cold-read <script> [args ...] (OUT=<dir>; by hand; not in CI) | crash kill|stop (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml) | soak (CRSH-03: the long run with unmount and mount and a memory cap; by hand) | crash-inproc [test-args ...] (VT-04: the in-process crash suite; in CI through ci.yml)"; exit 2 ;;
 esac
