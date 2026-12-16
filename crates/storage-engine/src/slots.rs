@@ -45,6 +45,9 @@ use pools::PooledBuf;
 /// fetch a big chunk again for each READ.
 pub const DEFAULT_SLOT_BYTES: usize = 64 << 20;
 
+/// The most chunks of one owner of [`Slots::new`].
+pub const DEFAULT_SLOT_CHUNKS: usize = 1;
+
 /// Locks `m`; a panic of another holder does not make the lock unusable (the
 /// table is consistent after each step of a holder).
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -158,7 +161,7 @@ impl fmt::Display for SlotStats {
     }
 }
 
-/// The chunk of one owner.
+/// A chunk of one owner.
 struct Entry {
     id: ObjectId,
     chunk: SharedChunk,
@@ -169,21 +172,62 @@ struct Entry {
     tick: u64,
 }
 
-/// The entries, keyed by owner id, and the sum of their held bytes. One lock
-/// covers both, so the cap check and the insert are one step.
+/// The entries, by owner id (at most the chunks per owner of the [`Slots`]
+/// for each), the count of entries and the sum of their held bytes. One lock
+/// covers all, so the cap check and the insert are one step.
 #[derive(Default)]
 struct Table {
-    entries: HashMap<u64, Entry>,
+    entries: HashMap<u64, Vec<Entry>>,
+    count: usize,
     bytes: usize,
     tick: u64,
 }
 
 impl Table {
-    /// Removes the entry of `owner` and gives its chunk.
-    fn remove(&mut self, owner: u64) -> Option<SharedChunk> {
-        let e = self.entries.remove(&owner)?;
+    /// Removes the entry `k` of `owner` and gives its chunk.
+    fn take(&mut self, owner: u64, k: usize) -> SharedChunk {
+        let list = self.entries.get_mut(&owner).expect("the owner has the entry");
+        let e = list.swap_remove(k);
+        if list.is_empty() {
+            self.entries.remove(&owner);
+        }
+        self.count -= 1;
         self.bytes -= e.bytes;
-        Some(e.chunk)
+        e.chunk
+    }
+
+    /// Removes every entry of `owner` and gives their chunks.
+    fn remove_owner(&mut self, owner: u64) -> Vec<SharedChunk> {
+        let list = self.entries.remove(&owner).unwrap_or_default();
+        self.count -= list.len();
+        self.bytes -= list.iter().map(|e| e.bytes).sum::<usize>();
+        list.into_iter().map(|e| e.chunk).collect()
+    }
+
+    /// The index of the entry `id` of `owner`.
+    fn find(&self, owner: u64, id: &ObjectId) -> Option<usize> {
+        self.entries.get(&owner)?.iter().position(|e| e.id == *id)
+    }
+
+    /// The least recently used entry of `owner`, or of all owners with
+    /// `None`.
+    fn oldest(&self, owner: Option<u64>) -> Option<(u64, usize)> {
+        let mut best: Option<(u64, usize, u64)> = None;
+        for (o, list) in &self.entries {
+            if owner.is_some_and(|x| x != *o) {
+                continue;
+            }
+            for (k, e) in list.iter().enumerate() {
+                if best.is_none_or(|(_, _, t)| e.tick < t) {
+                    best = Some((*o, k, e.tick));
+                }
+            }
+        }
+        best.map(|(o, k, _)| (o, k))
+    }
+
+    fn len_of(&self, owner: u64) -> usize {
+        self.entries.get(&owner).map_or(0, Vec::len)
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -199,6 +243,8 @@ impl Table {
 /// give a buffer back to a pool, which takes the pool lock.
 pub struct Slots {
     cap_bytes: usize,
+    /// The most chunks of one owner.
+    per_owner: usize,
     next_owner: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -214,10 +260,19 @@ impl fmt::Debug for Slots {
 }
 
 impl Slots {
-    /// Slots whose chunks hold at most `cap_bytes` together.
+    /// Slots whose chunks hold at most `cap_bytes` together, with at most
+    /// [`DEFAULT_SLOT_CHUNKS`] chunks for each owner.
     pub fn new(cap_bytes: usize) -> Slots {
+        Slots::with_chunks(cap_bytes, DEFAULT_SLOT_CHUNKS)
+    }
+
+    /// Slots whose chunks hold at most `cap_bytes` together, with at most
+    /// `per_owner` chunks (at least 1) for each owner.
+    pub fn with_chunks(cap_bytes: usize, per_owner: usize) -> Slots {
+        assert!(per_owner >= 1, "an owner keeps at least one chunk");
         Slots {
             cap_bytes,
+            per_owner,
             next_owner: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -242,11 +297,16 @@ impl Slots {
         self.cap_bytes
     }
 
+    /// The most chunks of one owner.
+    pub fn per_owner(&self) -> usize {
+        self.per_owner
+    }
+
     /// The counters; `held` and `held_bytes` are read in one step.
     pub fn stats(&self) -> SlotStats {
         let (held, held_bytes) = {
             let t = lock(&self.table);
-            (t.entries.len() as u64, t.bytes as u64)
+            (t.count as u64, t.bytes as u64)
         };
         SlotStats {
             hits: self.hits.load(Ordering::Relaxed),
@@ -280,12 +340,13 @@ impl SlotOwner {
         let found = {
             let mut t = lock(&self.slots.table);
             let tick = t.next_tick();
-            match t.entries.get_mut(&self.id) {
-                Some(e) if e.id == *id => {
+            match t.find(self.id, id) {
+                Some(k) => {
+                    let e = &mut t.entries.get_mut(&self.id).expect("found")[k];
                     e.tick = tick;
                     Some(e.chunk.clone())
                 }
-                _ => None,
+                None => None,
             }
         };
         let counter = if found.is_some() { &self.slots.hits } else { &self.slots.misses };
@@ -293,10 +354,12 @@ impl SlotOwner {
         found
     }
 
-    /// Keeps `chunk` as the chunk `id` of this owner, in place of its old
-    /// chunk. When the held bytes of all chunks would pass the cap, the least
-    /// recently used chunks of other owners go first. A chunk that holds more
-    /// bytes than the cap is not kept (and the old chunk is gone too).
+    /// Keeps `chunk` as the chunk `id` of this owner, next to its other
+    /// chunks. An old entry of `id` goes, and when the owner already has the
+    /// most chunks of an owner, its least recently used one goes. When the
+    /// held bytes of all chunks would pass the cap, the least recently used
+    /// chunks (of any owner) go first. A chunk that holds more bytes than
+    /// the cap is not kept.
     pub fn put(&self, id: ObjectId, chunk: SharedChunk) {
         let cap = self.slots.cap_bytes;
         let held = chunk.held_bytes();
@@ -304,21 +367,26 @@ impl SlotOwner {
         let mut evicted = 0;
         let rejected = {
             let mut t = lock(&self.slots.table);
-            gone.extend(t.remove(self.id));
+            if let Some(k) = t.find(self.id, &id) {
+                gone.push(t.take(self.id, k));
+            }
+            if t.len_of(self.id) >= self.slots.per_owner {
+                let (o, k) = t.oldest(Some(self.id)).expect("the owner has entries");
+                gone.push(t.take(o, k));
+            }
             if cap == 0 || held > cap {
                 Some(chunk)
             } else {
-                // This owner has no entry now, so each loop removes an entry
-                // of another owner; with no entry left, `held <= cap` holds.
+                // With no entry left, `held <= cap` holds.
                 while t.bytes + held > cap {
-                    let oldest = t.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| *k);
-                    let oldest = oldest.expect("held bytes above zero are held by an entry");
-                    gone.extend(t.remove(oldest));
+                    let (o, k) = t.oldest(None).expect("held bytes above zero are held by an entry");
+                    gone.push(t.take(o, k));
                     evicted += 1;
                 }
                 let tick = t.next_tick();
                 t.bytes += held;
-                t.entries.insert(self.id, Entry { id, chunk, bytes: held, tick });
+                t.count += 1;
+                t.entries.entry(self.id).or_default().push(Entry { id, chunk, bytes: held, tick });
                 None
             }
         };
@@ -331,10 +399,10 @@ impl SlotOwner {
         drop(gone);
     }
 
-    /// Removes the chunk of this owner. A clone that a caller holds stays
+    /// Removes the chunks of this owner. A clone that a caller holds stays
     /// readable; the buffer goes back to its pool when the last clone drops.
     pub fn clear(&self) {
-        let gone = lock(&self.slots.table).remove(self.id);
+        let gone = lock(&self.slots.table).remove_owner(self.id);
         drop(gone);
     }
 }

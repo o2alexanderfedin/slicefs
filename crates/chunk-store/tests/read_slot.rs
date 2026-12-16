@@ -558,3 +558,47 @@ fn pools_off_and_pools_on_give_the_same_bytes() {
     assert!(off.kept > 0 && off.hits > 0, "{off}");
     assert_eq!((none.hits, none.kept, none.held_bytes), (0, 0, 0), "{none}");
 }
+
+/// The order of the 1 MiB READs of a sequential `dd bs=1m` of a 64 MiB file
+/// on a macOS FSKit mount, as the daemon got them (SLICEFS_FUSE_TRACE, plan
+/// 55-07): up to 4 READs in flight, some after READs of later offsets (6, 7,
+/// then 5 MiB).
+const MACOS_ORDER: [u64; 64] = [
+    0, 1, 2, 3, 4, 6, 7, 5, 8, 10, 12, 13, 9, 11, 14, 16, 15, 19, 17, 20, 18, 23, 21, 24, 22, 25, 26, 27, 28, 30, 29, 31, 32, 36, 34, 33,
+    35, 37, 38, 39, 41, 40, 42, 44, 43, 46, 45, 48, 47, 49, 50, 51, 52, 53, 54, 56, 55, 59, 57, 58, 60, 61, 63, 62,
+];
+
+/// The decodes and the slot counters of 1 MiB READs of a 64 MiB file of big
+/// FastCDC chunks in the order `order` (in MiB), through one reader, and the
+/// count of chunks of the file.
+fn reads_in_order(buffers: Buffers, order: &[u64]) -> (u64, SlotStats, usize) {
+    let mem = Arc::new(MemShared::new());
+    let w = ChunkStore::on_mem(mem.clone(), big_opts()).unwrap();
+    let data = noise(64 * MIB, 77);
+    let key = write(&w, &data);
+    let chunks = entries(&w, key);
+    assert!(chunks.iter().all(|(_, l)| *l > MIB as u64), "every chunk is larger than the READ");
+    let r = read_only_with(&mem, &w, buffers);
+    let mut rd = FileReader::open(&r, key).unwrap();
+    let before = r.read_counters();
+    for m in order {
+        let off = m * MIB as u64;
+        assert!(rd.read_into(&r, off, MIB).unwrap().to_vec() == want(&data, off, MIB), "READ at {m} MiB");
+    }
+    (delta(before, r.read_counters()).decodes, r.buffers().slots().stats(), chunks.len())
+}
+
+/// Item 3 of plan 55-07: READs that come out of order (a READ after the
+/// READs of the next chunk, as macOS FSKit sends them) still fetch each
+/// chunk once. With one chunk for each slot owner, the late READ put its
+/// chunk in place of the next one, and the next READ fetched that again:
+/// 32 decodes for 14 chunks.
+#[test]
+fn reads_out_of_order_fetch_each_chunk_once() {
+    let (seq, _, chunks) = reads_in_order(Buffers::pooled(), &(0..64).collect::<Vec<u64>>());
+    assert_eq!(seq as usize, chunks, "in order: one decode for each chunk");
+    let (decodes, st, chunks) = reads_in_order(Buffers::pooled(), &MACOS_ORDER);
+    println!("SLOT macOS order: chunks={chunks} decodes={decodes} {st}");
+    assert_eq!(decodes as usize, chunks, "out of order: one decode for each chunk: {st}");
+    assert!(st.held_bytes <= st.cap_bytes, "{st}");
+}

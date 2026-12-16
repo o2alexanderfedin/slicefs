@@ -66,7 +66,12 @@ impl Buffers {
     /// Buffers from the given pool, with slots that hold at most
     /// `slot_bytes` together.
     pub fn with_slot_bytes(pool: Arc<dyn BufferPool>, slot_bytes: usize) -> Self {
-        Buffers { pool, slots: Arc::new(Slots::new(slot_bytes)) }
+        Buffers::with_slots(pool, Arc::new(Slots::new(slot_bytes)))
+    }
+
+    /// Buffers from the given pool, with the given slots.
+    pub fn with_slots(pool: Arc<dyn BufferPool>, slots: Arc<Slots>) -> Self {
+        Buffers { pool, slots }
     }
 
     /// Buffers in the classes [`BUFFER_CLASSES`] that keep at most

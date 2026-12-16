@@ -55,7 +55,7 @@ pub use pack::check_into;
 pub use pack::Loc;
 pub use storage::WriterId;
 pub use reader::{Reader, walk};
-pub use slots::{SharedChunk, SlotOwner, SlotStats, Slots, DEFAULT_SLOT_BYTES};
+pub use slots::{SharedChunk, SlotOwner, SlotStats, Slots, DEFAULT_SLOT_BYTES, DEFAULT_SLOT_CHUNKS};
 pub use record::Commit;
 pub use manual_clock::{ManualClock, SETTLE_CAP, SLEEP_CAP};
 pub use store::{Clock, HoldWatch, InScope, LoopTrack, Refs, SliceScope, Store, SystemClock, TICK, Tuning};
