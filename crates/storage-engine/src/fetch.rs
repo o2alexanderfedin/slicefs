@@ -54,8 +54,14 @@ impl Fetched {
         self.parts[i].clone()
     }
 
-    /// The buffers. Only the ranges of [`Fetched::part`] hold checked bytes:
-    /// an extent buffer can also hold the bytes between two objects.
+    /// The buffers, for a reply that is slices of them (`ReadOut` of
+    /// chunk-store) and for tests. Only the ranges of [`Fetched::part`] hold
+    /// checked bytes of the batch: an extent buffer also holds the bytes
+    /// between two objects, which can be unchecked bytes of other objects (of
+    /// other files). A caller must slice only ranges of parts (two parts that
+    /// touch in one buffer are one range), and must never send a buffer as
+    /// a whole. Use [`Fetched::bytes`] when one slice per id is enough.
+    #[doc(hidden)]
     pub fn bufs(&self) -> &[PooledBuf] {
         &self.bufs
     }
