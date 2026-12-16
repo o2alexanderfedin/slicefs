@@ -254,10 +254,13 @@ fn each_chunk_of_a_big_chunk_file_is_decoded_once() {
     assert!(n <= d.decodes && d.decodes <= n + k, "1 MiB windows: {n} chunks, {k} of at most 1 MiB, {d:?}");
 }
 
-/// CONTEXT [Slot] when: a chunk not larger than the READ never touches the
-/// slot; a READ smaller than the chunks uses it.
+/// CONTEXT [Slot] when: of the chunks not larger than the READ, the slot
+/// keeps only the chunk that a READ ends in, as a copy of its exact size,
+/// and the next READ, which starts in it, takes it from the slot (review
+/// IN-08 of plan 55-07, as Phase 54 did); a READ smaller than the chunks
+/// uses the slot for every chunk.
 #[test]
-fn small_chunks_never_use_the_slot() {
+fn small_chunks_keep_only_the_chunk_a_read_ends_in() {
     let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options::default()).unwrap();
     let data = text(4 * MIB, 5);
     let key = write(&s, &data);
@@ -269,7 +272,10 @@ fn small_chunks_never_use_the_slot() {
         offset += READ as u64;
     }
     let st = slots.stats();
-    assert_eq!((st.hits, st.misses, st.kept, st.held, st.held_bytes), (0, 0, 0, 0, 0), "128 KiB READs: {st}");
+    let max = s.profile().max() as u64;
+    assert!(st.kept > 0 && st.misses == 0 && st.hits == st.kept, "128 KiB READs: each kept chunk is the head of the next READ: {st}");
+    assert!(st.held as usize <= storage_engine::DEFAULT_SLOT_CHUNKS && st.held_bytes <= st.held * max, "exact copies, no class buffer: {st}");
+    let st0 = st;
 
     let small = 4 * KIB;
     let mut offset = 0u64;
@@ -278,7 +284,7 @@ fn small_chunks_never_use_the_slot() {
         offset += small as u64;
     }
     let st = slots.stats();
-    assert!(st.kept > 0 && st.hits > 0, "4 KiB READs: {st}");
+    assert!(st.kept > st0.kept && st.hits > st0.hits, "4 KiB READs: {st}");
     assert_eq!(st.held as usize, storage_engine::DEFAULT_SLOT_CHUNKS, "a reader keeps its last chunks: {st}");
 }
 

@@ -436,14 +436,20 @@ fn fork_keeps_the_nodes_warm() {
     assert!(out.to_vec() == want(data, READ as u64, READ), "the fork reads right");
     assert_eq!(d.node_loads, 0, "the fork has the nodes of the reader");
     assert!(Arc::ptr_eq(f.slot(), r.slot()), "the fork and its reader share one slot");
-    assert_eq!(d.copied_bytes, 0, "the edge chunk is fetched: no copy");
-    // The reader still reads right after the fork read.
+    let max = s.profile().max() as u64;
+    assert!(d.copied_bytes > 0 && d.copied_bytes <= max, "the fork keeps the chunk that it ends in, a copy of at most one chunk: {d:?}");
+    // The reader still reads right after the fork read, and the next READ
+    // starts in the chunk that the fork kept in the shared slot.
     let before = s.read_counters();
     assert!(r.read_into(&s, READ as u64, READ).unwrap().to_vec() == want(data, READ as u64, READ));
     let d = delta(before, s.read_counters());
-    assert_eq!(d.copied_bytes, 0, "chunks smaller than the READ do not use the slot: no copy");
     assert_eq!(d.node_loads, 0);
+    let hits = s.buffers().slots().stats().hits;
+    let before = s.read_counters();
     assert!(r.read_into(&s, 2 * READ as u64, READ).unwrap().to_vec() == want(data, 2 * READ as u64, READ));
+    let d = delta(before, s.read_counters());
+    assert_eq!(s.buffers().slots().stats().hits, hits + 1, "the head chunk of the READ comes from the slot");
+    assert!(d.extent_bytes <= READ as u64 + max, "{d:?}");
 }
 
 #[test]

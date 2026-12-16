@@ -586,9 +586,11 @@ impl FileReader {
                 let served = if e.len == zeros.len() as u64 && zids.contains(&e.id) {
                     pieces.push(Piece::Zero(from..to));
                     true
-                } else if e.len > size as u64 {
-                    // A READ that holds a claim does not wait for another
-                    // fetch: two READs could each wait for the other.
+                } else if e.len > size as u64 || (from > 0 && pos == offset) {
+                    // A chunk larger than the READ, or the chunk that the
+                    // READ starts inside (the last READ ended in it and kept
+                    // it). A READ that holds a claim does not wait for
+                    // another fetch: two READs could each wait for the other.
                     match self.slot.lookup(&e.id, claims.is_empty()) {
                         Lookup::Hit(c) if c.len() as u64 != e.len => {
                             return Err(Error::Corrupt(format!("chunk {:?}: {} bytes, manifest says {}", e.id, c.len(), e.len)));
@@ -636,9 +638,23 @@ impl FileReader {
         // the file: its checked range of a shared buffer of the batch. A READ
         // can come after the READs of the next chunks, so the slot keeps a
         // few chunks, not only the last one.
+        let mut slot_copy = 0;
         if let Some(b) = &batch {
             for k in (0..ids.len()).filter(|&k| lens[k] > size as u64) {
                 self.slot.put(ids[k], b.chunk(k));
+            }
+            // The READ ends inside a fetched chunk that is not larger than
+            // the READ: the next READ starts in it, so the slot keeps a copy
+            // of its bytes in a buffer of their size (a small chunk of the
+            // default profile, at most 32 KiB; the class buffer of the whole
+            // batch would hold far more), as Phase 54 kept it. Then a
+            // sequential read fetches each chunk once.
+            if let Some(Piece::Part(k, r)) = pieces.last() {
+                if (r.end as u64) < lens[*k] && lens[*k] <= size as u64 {
+                    let copy = store.buffers().copy_exact(b.chunk(*k).bytes());
+                    slot_copy = copy.len() as u64;
+                    self.slot.put(ids[*k], SharedChunk::new(Arc::new(copy), 0..lens[*k] as usize));
+                }
             }
             // The READs that wait for a claimed chunk get it from the claim,
             // also when the slots did not keep it.
@@ -650,7 +666,7 @@ impl FileReader {
         }
         drop(claims);
         let out = ReadOut::assemble(&pieces, zeros, &hits, batch, &store.buffers());
-        counts.copied_bytes = out.own_len() as u64;
+        counts.copied_bytes = out.own_len() as u64 + slot_copy;
         counts.node_loads = self.loads - loads;
         store.note_read(&counts);
         Ok(out)

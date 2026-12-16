@@ -42,6 +42,9 @@ pub const DEFAULT_BUFFER_BYTES: usize = 2 << 20;
 pub struct Buffers {
     pool: Arc<dyn BufferPool>,
     slots: Arc<Slots>,
+    /// Buffers of the exact size, never kept (a [`NoBuffers`]): for a copy
+    /// of a small chunk that a slot keeps ([`Buffers::copy_exact`]).
+    plain: Arc<dyn BufferPool>,
 }
 
 impl fmt::Debug for Buffers {
@@ -71,7 +74,7 @@ impl Buffers {
 
     /// Buffers from the given pool, with the given slots.
     pub fn with_slots(pool: Arc<dyn BufferPool>, slots: Arc<Slots>) -> Self {
-        Buffers { pool, slots }
+        Buffers { pool, slots, plain: Arc::new(NoBuffers::new()) }
     }
 
     /// Buffers in the classes [`BUFFER_CLASSES`] that keep at most
@@ -94,6 +97,15 @@ impl Buffers {
     /// A buffer with a capacity of at least `min_len` and no readable byte.
     pub fn take(&self, min_len: usize) -> PooledBuf {
         PooledBuf::take(&self.pool, min_len)
+    }
+
+    /// A copy of `bytes` in a buffer of their exact size, not from the pool
+    /// (freed when it drops): for a small chunk that a slot keeps, so that
+    /// the slot holds its bytes only, not a class buffer of a whole READ.
+    pub fn copy_exact(&self, bytes: &[u8]) -> PooledBuf {
+        let mut buf = PooledBuf::take(&self.plain, bytes.len());
+        buf.extend_from_slice(bytes);
+        buf
     }
 
     /// The counters of the pool.
