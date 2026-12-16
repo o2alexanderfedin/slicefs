@@ -32,9 +32,15 @@ const READ: usize = 128 * KIB;
 /// the read buffers `buffers`, and the content store of the file system
 /// (for its read counters and its slots).
 fn new_fs(store: &Path, profile: ChunkProfile, buffers: Buffers) -> (SliceFsFilesystem, Arc<ChunkStore>) {
+    new_fs_with(store, profile, Arc::new(buffers))
+}
+
+/// [`new_fs`] with buffers that a caller shares (for example those of an
+/// `App`).
+fn new_fs_with(store: &Path, profile: ChunkProfile, buffers: Arc<Buffers>) -> (SliceFsFilesystem, Arc<ChunkStore>) {
     let opts = chunk_store::Options { profile, ..metadata::refs::options() };
     let mut es = chunk_store::engine::dir_store(store).unwrap();
-    es.buffers = Arc::new(buffers);
+    es.buffers = buffers;
     let es = ChunkStore::prepare(es, &opts).unwrap();
     let (writer, log) = common::open_log(&es, &common::branch(), &store.join("local"));
     let cs = Arc::new(ChunkStore::on_branch(es, writer, opts).unwrap());
@@ -170,10 +176,34 @@ fn two_reads_in_flight_decode_one_chunk_once() {
 }
 
 #[test]
-fn two_reads_in_flight_with_pools_off_decode_twice() {
-    let (decodes, hits) = two_reads_in_flight(Buffers::none());
+fn two_reads_in_flight_with_no_slot_decode_twice() {
+    let (decodes, hits) = two_reads_in_flight(Buffers::with_slot_bytes(Arc::new(storage_engine::NoBuffers::new()), 0));
     assert_eq!(decodes, 2, "with no slot each READ fetches the chunk");
     assert_eq!(hits, 0);
+}
+
+/// The key `pools` off (the buffers that `App` picks for it) keeps the
+/// decoded-chunk slot: the buffers are plain allocations, but a chunk larger
+/// than the READ is fetched and checked once, and the next READs inside it
+/// are slot hits. Before R1 a reader kept its last chunk in every config, so
+/// `pools = off` must not fetch a big chunk again for each READ.
+#[test]
+fn pools_off_decodes_a_big_chunk_once_across_reads() {
+    let dir = TempDir::new().unwrap();
+    let app = slicefs_cli::App::new(slicefs_cli::Config::builder().pools(false).build().unwrap()).unwrap();
+    let (fs, cs) = new_fs_with(dir.path(), big_profile(), app.buffers());
+    let data = noise(24 * MIB, 11);
+    let ino = file(&fs, "big", &data);
+    // Every chunk but the last is at least 1 MiB, so the first 8 READs of
+    // 128 KiB are inside the first chunk.
+    let (decodes, slots) = (cs.read_counters().decodes, slot_stats(&cs));
+    for k in 0..8 {
+        assert!(read(&fs, ino, k * READ, READ) == data[k * READ..(k + 1) * READ], "READ {k}");
+    }
+    let s = slot_stats(&cs);
+    assert_eq!(cs.read_counters().decodes - decodes, 1, "the first chunk is fetched and checked once: {s}");
+    assert_eq!((s.hits - slots.hits, s.misses - slots.misses), (7, 1), "{s}");
+    assert_eq!(cs.buffers().stats().pool.hits, 0, "pools off: no buffer is reused");
 }
 
 /// A reader opened again for a new content of the inode keeps the slot of
