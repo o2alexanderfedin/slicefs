@@ -135,11 +135,20 @@ impl Codecs {
     }
 
     /// Decompresses one zstd frame into `out`, with a context of the pool,
-    /// and gives the count `n` of bytes written. Only `out[..n]` is written;
-    /// the bytes after it do not change. An `out` that is too small for the
-    /// frame is an error, as a bad frame is: both give `None`, and a context
-    /// that gave an error is dropped, not given back.
+    /// and gives the count `n` of bytes written. An `out` that is too small
+    /// for the frame is an error, as a bad frame is: both give `None`, and a
+    /// context that gave an error is dropped, not given back.
+    ///
+    /// zstd can use all of its output as work space: it can put the literals
+    /// of a block at the end of it. So a frame that tells its size, as each
+    /// frame of a store does (`zstd::bulk` writes it), gets only that many
+    /// bytes of `out`, and the bytes after them do not change. A frame with
+    /// no size can change all bytes of `out`.
     pub fn decompress_into(&self, stored: &[u8], out: &mut [u8]) -> Option<usize> {
+        let out = match zstd::zstd_safe::get_frame_content_size(stored).ok()? {
+            Some(size) => out.get_mut(..usize::try_from(size).ok()?)?,
+            None => out,
+        };
         let mut d = try_take_or(&*self.decompressors, Decompressor::new).ok()?;
         let n = d.decompress_to_buffer(stored, out);
         if n.is_err() {
