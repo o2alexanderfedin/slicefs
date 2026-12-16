@@ -57,7 +57,7 @@ plan_head_after: 0b6a48413f4fb7f5e42203b5150421c7e0a39753
 exit 0
 ```
 
-52 s for the full run, with the build warm. Lines that end in `sha256sum: ok`: 3. Lines that end in `: FAIL`: 0. The warm-up run (`timeout 1500`, background) gave the same lines and exit 0. `git status --porcelain crates/slicefs/tests/fixtures` printed nothing after the runs.
+CI sets `SLICEFS_WORKERS=4`, so the run was also made with `SLICEFS_WORKERS=4 run.sh fixture-v11`. This adds `--workers 4` to each mount, and the run gave the same 13 lines and exit 0. 52 s for the full run, with the build warm. Lines that end in `sha256sum: ok`: 3. Lines that end in `: FAIL`: 0. The warm-up run (`timeout 1500`, background) gave the same lines and exit 0. `git status --porcelain crates/slicefs/tests/fixtures` printed nothing after the runs.
 
 ### Negative run (by hand, not committed)
 
