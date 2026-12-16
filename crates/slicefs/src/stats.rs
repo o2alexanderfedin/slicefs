@@ -205,7 +205,12 @@ fn header_fields(opened: &crate::header::Opened) -> (Option<u32>, FlagSets, &'st
 fn has_writer(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path) -> Result<bool, Box<dyn std::error::Error>> {
     let refs = crate::open::ref_map(app, store_path)?;
     let branches = refs.list(&[metadata::names::RefKind::Branch, metadata::names::RefKind::Temp]).map_err(|e| format!("failed to list the refs: {e}"))?;
-    Ok(branches.iter().any(|info| refs.is_leased(info)))
+    for info in &branches {
+        if refs.is_leased(info)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The bytes and the count of the packs of `store`, from the pack list of the

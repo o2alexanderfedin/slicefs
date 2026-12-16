@@ -127,7 +127,7 @@ pub(crate) fn print_refs(refs: &RefMap, infos: &[RefInfo], keep: impl Fn(&RefInf
     let lens = short_prefix_lens(infos);
     let shown: Vec<(&RefInfo, usize)> = infos.iter().zip(lens).filter(|(e, _)| keep(e)).collect();
     let writers: Vec<Option<storage_engine::WriterId>> = shown.iter().map(|(e, _)| refs.writer(e)).collect();
-    let mounted: Vec<bool> = shown.iter().map(|(e, _)| refs.is_leased(e)).collect();
+    let mounted: Vec<bool> = shown.iter().map(|(e, _)| refs.is_leased(e)).collect::<Result<_, _>>()?;
 
     if json {
         let rows = shown

@@ -596,8 +596,12 @@ fn branch_space(kind: RefKind) -> bool {
 /// temporary branch counts: a mount that runs holds one.
 fn branch_with_writer(app: &(impl StoreOpener + HostPlaces + Hashers), src: &Path) -> Result<Option<String>, Error> {
     let refs = crate::open::ref_map(app, src)?;
-    let branches = refs.list(&[RefKind::Branch, RefKind::Temp])?;
-    Ok(branches.iter().find(|info| refs.is_leased(info)).map(shown))
+    for info in refs.list(&[RefKind::Branch, RefKind::Temp])? {
+        if refs.is_leased(&info)? {
+            return Ok(Some(shown(&info)));
+        }
+    }
+    Ok(None)
 }
 
 /// The name of a branch for a message: its name, else its engine name.
@@ -642,7 +646,9 @@ fn needs_recovery(app: &(impl StoreOpener + HostPlaces + Hashers), src: &Path) -
     for (branch, info) in all {
         let shown = info.as_ref().map_or_else(|| crate::roots::printable(&branch), shown);
         let requests = crate::branch_read::read_branch(app, src, &branch).map_err(|e| format!("failed to load the branch {shown}: {e}"))?.pending;
-        let leased = refs.store().branch_leased(&branch).unwrap_or(false);
+        // A lease that does not read refuses the run: read as "no lease", it
+        // would skip the live-writer refusal below.
+        let leased = refs.branch_leased(&branch).map_err(|e| format!("rehash refused: {e}"))?;
         if requests > 0 || leased {
             out.push(Recover { branch, shown, info, requests, leased });
         }

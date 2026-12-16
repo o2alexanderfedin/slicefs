@@ -77,7 +77,7 @@ fn refs_live_in_engine_names() {
     assert!(listed.contains(&"feature".to_owned()) && listed.contains(&unnamed.id.to_string()));
     // The branch is empty, and it is free.
     assert!(files_of(&refs, &named).is_empty());
-    assert!(!refs.is_leased(&named));
+    assert!(!refs.is_leased(&named).unwrap());
     // A second branch of the same name is refused, and nothing changes.
     assert!(matches!(refs.create_branch(Some("feature"), BTreeMap::new(), None, fresh(3)), Err(RefError::NameTaken(_))));
     assert_eq!(refs.list_all().unwrap().len(), 2);
@@ -116,9 +116,22 @@ fn a_branch_that_a_writer_holds_cannot_be_deleted() {
     let made = refs.create_branch(Some("held"), BTreeMap::new(), None, fresh(1)).unwrap();
     // A writer of the branch, as a mount holds it.
     let (_io, _log) = StoreIo::open_on(dir.path(), "held").unwrap();
-    assert!(refs.is_leased(&made));
+    assert!(refs.is_leased(&made).unwrap());
     let e = refs.delete(&made).unwrap_err();
     assert!(matches!(e, RefError::Busy(_)), "{e}");
+}
+
+/// WR-04 of the Phase 53 review: a branch record that does not read is an
+/// error of the lease read, not "no lease"; a name with no record is no
+/// lease.
+#[test]
+fn a_lease_record_that_does_not_read_is_an_error() {
+    let dir = TempDir::new().unwrap();
+    let refs = map(dir.path());
+    assert!(!refs.branch_leased("nothing").unwrap(), "no record: no lease");
+    refs.store().values.swap(storage::Space::Branch, "broken", None, b"not a branch record").unwrap();
+    let e = refs.branch_leased("broken").unwrap_err();
+    assert!(e.to_string().contains("the lease of the branch broken cannot be read"), "{e}");
 }
 
 #[test]

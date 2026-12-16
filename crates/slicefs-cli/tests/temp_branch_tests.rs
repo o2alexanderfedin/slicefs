@@ -197,7 +197,7 @@ fn a_temp_mount_writes_its_own_branch() {
     assert_eq!(t.props.parent, Some(host_id), "the ref that had the commit is the parent");
     let ends = t.expires_at().expect("a temporary branch has an end time");
     assert!((t0 + 86_400..=now_secs() + 86_400).contains(&ends), "the end time is 24 h after the start: {ends}");
-    assert!(slicefs_cli::open::ref_map(&app, &store).unwrap().is_leased(t), "the mount holds the lease of its branch");
+    assert!(slicefs_cli::open::ref_map(&app, &store).unwrap().is_leased(t).unwrap(), "the mount holds the lease of its branch");
     assert!(sees(&started.fs, "a.txt"));
     assert!(!sees(&started.fs, "later.txt"), "the mount shows the tree of H");
 

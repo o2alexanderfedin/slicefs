@@ -379,7 +379,7 @@ fn a_tag_mount_leaves_the_host_branch_alone() {
     let started = start_on(&store, "v1");
     assert!(!sees(&started.fs, "m.txt"));
     let refs = slicefs_cli::open::ref_map(&app, &store).unwrap();
-    assert!(!refs.is_leased(&info_of(&store, &host())), "no writer holds the host branch");
+    assert!(!refs.is_leased(&info_of(&store, &host())).unwrap(), "no writer holds the host branch");
     unmount(started);
     assert_eq!(info_of(&store, &host()).commit_key(), before, "the tag mount did not replay or commit");
     assert!(!common::scan_store(&store).log.is_empty(), "the write log is still there");

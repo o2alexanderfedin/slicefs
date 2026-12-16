@@ -890,9 +890,27 @@ impl RefMap {
     }
 
     /// True when a writer holds the lease of the branch `info` now (a mount).
-    /// A tag or a pin has no writer.
-    pub fn is_leased(&self, info: &RefInfo) -> bool {
-        matches!(info.kind, RefKind::Branch | RefKind::Temp) && self.store.branch_leased(&info.engine_name).unwrap_or(false)
+    /// A tag or a pin has no writer. A lease record that does not read is an
+    /// error, not "no lease" ([`RefMap::branch_leased`]).
+    pub fn is_leased(&self, info: &RefInfo) -> Result<bool, RefError> {
+        match info.kind {
+            RefKind::Branch | RefKind::Temp => self.branch_leased(&info.engine_name),
+            RefKind::Tag | RefKind::Pin => Ok(false),
+        }
+    }
+
+    /// True when a writer holds the lease of the branch with the engine name
+    /// `engine_name` now (a mount). A branch with no commit counts too: the
+    /// record of the branch has the lease. False when the branch space has no
+    /// record of the name (or the branch was deleted). Any other failed read
+    /// (a backend error, a damaged record) is an error: a guard that reads it
+    /// as "no lease" lets a run go on beside a live writer.
+    pub fn branch_leased(&self, engine_name: &str) -> Result<bool, RefError> {
+        match self.store.branch_leased(engine_name) {
+            Ok(leased) => Ok(leased),
+            Err(storage_engine::Error::NotFound) => Ok(false),
+            Err(e) => Err(RefError::Failed(format!("the lease of the branch {engine_name} cannot be read: {e}"))),
+        }
     }
 
     /// The writer that holds the lease of the branch `info` now (a mount, or an
@@ -927,7 +945,7 @@ impl RefMap {
         let branches: Vec<usize> = (0..infos.len()).filter(|n| matches!(infos[*n].kind, RefKind::Branch | RefKind::Temp)).collect();
         let Some(home) = &self.lease_home else {
             for n in branches {
-                out[n] = !self.is_leased(infos[n]);
+                out[n] = !self.is_leased(infos[n])?;
             }
             return Ok(out);
         };
