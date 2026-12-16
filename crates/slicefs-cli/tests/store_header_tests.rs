@@ -3,7 +3,8 @@
 //! writes. An unknown incompat flag refuses every command; an unknown
 //! ro_compat flag refuses the commands that write and lets the read commands
 //! run; a store with data and no header is refused; a new store gets its
-//! header first. On each refusal the store tree does not change.
+//! header first (from `store create`). On each refusal the store tree does
+//! not change.
 
 mod common;
 
@@ -13,7 +14,10 @@ use std::path::Path;
 
 use slicefs_cli::header::{self, FORMAT_FILE};
 use slicefs_cli::mount::{start, StartArgs};
-use slicefs_cli::{content, gc, rehash, scrub, seed, stats};
+use slicefs_cli::seed::{run_seed_opts, SeedOptions};
+use slicefs_cli::store_create::{self, msg_settings_differ, Request};
+use slicefs_cli::test_flow::{create_seed_clone, create_seed_clone_full, create_seed_clone_with};
+use slicefs_cli::{content, gc, rehash, scrub, stats};
 use tempfile::TempDir;
 
 const INCOMPAT: &str = "incompat test-new-feature r-test";
@@ -58,16 +62,23 @@ fn seeded() -> TempDir {
 
 /// [`seeded`], where the header of the store also has `lines` (a header is made
 /// once, so a test that needs a flag makes the store with it: the hidden
-/// `--format-line` option of `seed`).
+/// `--format-line` option of `store create`). The seed runs with an `App`
+/// that knows the test flags, as a newer release would: this build refuses to
+/// write a store with an unknown flag.
 fn seeded_with(lines: &[&str]) -> TempDir {
-    let app = common::app(None);
+    let app = common::builder(slicefs::Config::default()).known_flag("test-new-feature").known_flag("test-ro-feature").build().unwrap();
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    seed::run_seed_full(&app, &dir.path().join("store"), &src, None, None, None, &lines).unwrap();
+    create_seed_clone_full(&app, &dir.path().join("store"), &src, "base", None, None, None, &lines).unwrap();
     dir
+}
+
+/// A seed of `src` into the existing `store` with the tag `name`.
+fn seed_named(app: &slicefs::App, store: &Path, src: &Path, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    run_seed_opts(app, store, src, &SeedOptions { name: name.to_owned(), ..SeedOptions::default() }).map(drop)
 }
 
 type Outcome = Result<(), String>;
@@ -80,7 +91,7 @@ fn write_commands(dir: &Path) -> Vec<(&'static str, Outcome)> {
     let io = |r: std::io::Result<content::Content>| r.map(drop).map_err(|e| e.to_string());
     vec![
         ("gc", gc::gc_report(&app, store, &gc::GcOptions::default()).map(drop).map_err(|e| e.to_string())),
-        ("seed", s(seed::run_seed(&app, store, src, None))),
+        ("seed", s(seed_named(&app, store, src, "again"))),
         ("rehash", s(rehash::run_rehash(&app, store, Some(&dir.join("copy")), Some("sha256"), None, false))),
         ("open::open", io(slicefs_cli::open::open(&app, store))),
     ]
@@ -178,6 +189,13 @@ fn data_and_no_header_is_refused_at_every_open_point() {
     let mut all = write_commands(dir.path());
     all.extend(read_commands(dir.path()));
     all.push(("mount", mount(&store, &StartArgs::default())));
+    // The seed asks the probe of `store create` first, which refuses the path
+    // with its own text; every other command has the text of the header check.
+    let at = all.iter().position(|(name, _)| *name == "seed").unwrap();
+    let (_, seed) = all.remove(at);
+    let p = store.display();
+    let text = format!("{p} is not a store: it has a tag or a branch but no store header (the tag sys/format). Nothing was written. Give a new path or an empty directory.");
+    assert_eq!(seed, Err(text));
     assert_refused(&all, &["sys/format is missing"]);
     // The check of the data opens the store (it has a branch), and the open
     // makes the empty engine directory name/ again. Nothing is in it.
@@ -352,9 +370,9 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
     assert_eq!(without_branch(tree(&store)), without_branch(before), "the store tree does not change");
 }
 
-/// [Durable first]: seed into a new directory writes the header of a new
-/// store (format 11, a random node ID, the refs and engine flags, the default
-/// hash).
+/// [Durable first]: the test flow (`store create`, then the seed) into a new
+/// directory writes the header of a new store (format 11, a random node ID,
+/// the refs and engine flags, the default hash).
 #[test]
 fn seed_writes_the_header_first() {
     let dir = seeded();
@@ -440,7 +458,7 @@ fn a_sha256_store_with_16mib_chunks_opens_from_sys_format() {
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
     let profile = chunk_store::ChunkProfile::new(1 << 20, 4 << 20, 16 << 20).unwrap();
-    seed::run_seed_with(&app, &store, &src, Some("sha256"), Some(profile)).unwrap();
+    create_seed_clone_with(&app, &store, &src, "base", Some("sha256"), Some(profile)).unwrap();
 
     assert_eq!(format_commit(&store).root.tag(), chunk_store::ObjectHasher::tag(&chunk_store::hash::Sha256), "the id of the header is made with SHA-256");
     let text = common::header_text(&store);
@@ -475,22 +493,24 @@ fn a_hash_line_that_does_not_match_the_id_is_refused_at_every_open() {
     assert_eq!(tree(&store), before, "the store tree does not change");
 }
 
-/// A second seed of a store with data makes a new root (OBJ-04, plan 49-07):
-/// the header bytes stay. A seed with another hash is refused and changes
-/// nothing. The create of the header itself is create-once.
+/// A second seed of a store with data makes a new tag (OBJ-04, plan 49-07):
+/// the header bytes stay. `store create` with the hash of the store finds it;
+/// with another hash it is refused and changes nothing. The create of the
+/// header itself is create-once.
 #[test]
 fn a_second_seed_keeps_the_header() {
     let app = common::app(None);
     let dir = seeded();
     let (store, src) = (dir.path().join("store"), dir.path().join("src"));
     let header_before = common::header_text(&store);
-    seed::run_seed(&app, &store, &src, None).expect("a seed into a store with data makes a new root");
-    seed::run_seed_with(&app, &store, &src, Some("blake3-256"), None).expect("the hash of the store is accepted");
+    seed_named(&app, &store, &src, "second").expect("a seed into a store with data makes a new tag");
+    create_seed_clone(&app, &store, &src, "third", Some("blake3-256")).expect("the hash of the store is accepted");
     assert_eq!(common::header_text(&store), header_before, "the header does not change");
     let before = tree(&store);
-    let err = seed::run_seed_with(&app, &store, &src, Some("sha256"), None).unwrap_err().to_string();
-    assert_eq!(err, header::msg_hash_differs(&store, "blake3-256", "sha256"));
-    assert_eq!(tree(&store), before, "a refused seed changes nothing");
+    let err = create_seed_clone(&app, &store, &src, "fourth", Some("sha256")).unwrap_err().to_string();
+    assert_eq!(err, msg_settings_differ(&store, &["hash: the store has blake3-256, the command asks for sha256".to_owned()]));
+    assert!(err.contains("the store exists with other settings"), "{err}");
+    assert_eq!(tree(&store), before, "a refused create changes nothing");
     // The create of the header itself is create-once.
     let err = header::create(&app, &store).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
@@ -498,9 +518,10 @@ fn a_second_seed_keeps_the_header() {
 }
 
 /// The state that a crash leaves before the tag exists (engine directories
-/// and an orphan pack, no tag) is a new store: `seed` makes it, and the tag
-/// then exists. A header that exists with no head log is a seed that a crash
-/// stopped: the same seed goes on.
+/// and an orphan pack, no tag) is no store: `seed` refuses it with the
+/// `store create` advice, and `store create` then makes it. A header that
+/// exists with no head log is a store that `store create` made (or a seed
+/// that a crash stopped): the seed goes on with that header.
 #[test]
 fn a_seed_goes_on_after_a_crash_before_the_tag_or_before_the_head() {
     let app = common::app(None);
@@ -515,22 +536,26 @@ fn a_seed_goes_on_after_a_crash_before_the_tag_or_before_the_head() {
     std::fs::write(first.join("pack").join("orphan"), b"x").unwrap();
     drop(chunk_store::engine::dir_store(&first).unwrap());
     assert!(header::read(&app, &first).unwrap().is_none());
-    seed::run_seed(&app, &first, &src, None).unwrap();
+    let err = seed_named(&app, &first, &src, "base").unwrap_err().to_string();
+    assert_eq!(err, format!("no store at {p}; run slicefs store create {p}", p = first.display()));
+    assert!(header::read(&app, &first).unwrap().is_none(), "a refused seed makes no header");
+    create_seed_clone(&app, &first, &src, "base", None).unwrap();
     assert_eq!(format_commit(&first).kind, metadata::kinds::K_FORMAT);
 
     // The header is there and the head log is not.
     let second = dir.path().join("second");
     header::create(&app, &second).unwrap();
     let node = header::read_parsed(&app, &second).unwrap().unwrap().node().unwrap();
-    seed::run_seed(&app, &second, &src, None).unwrap();
+    create_seed_clone(&app, &second, &src, "base", None).unwrap();
     assert_eq!(header::read_parsed(&app, &second).unwrap().unwrap().node().unwrap(), node, "the header is the one that was made first");
     let started = start(&app, &second, &StartArgs::default(), None).unwrap();
     started.stop();
 }
 
-/// The hidden `--format-line` option: the lines go into the header of a new
-/// store, the seed finishes with an unknown flag, and a bad line makes no
-/// store.
+/// The hidden `--format-line` option of `store create`: the lines go into the
+/// header of a new store, a seed by a release that knows the flags finishes,
+/// and a bad line makes no store. The binary takes the option on `store
+/// create`; its own seed is then refused by the unknown flag.
 #[test]
 fn the_format_line_option_makes_a_store_with_the_flag() {
     let app = common::app(None);
@@ -540,20 +565,20 @@ fn the_format_line_option_makes_a_store_with_the_flag() {
 
     let bad = TempDir::new().unwrap();
     let store = bad.path().join("store");
-    let err = seed::run_seed_full(&app, &store, &dir.path().join("src"), None, None, None, &["incompat Bad_Name r-test".to_string()]).unwrap_err().to_string();
+    let lines = ["incompat Bad_Name r-test".to_string()];
+    let err = store_create::create(&app, &store, &Request { lines: &lines, ..Request::default() }).unwrap_err().to_string();
     assert!(err.contains("bad feature flag line"), "{err}");
     assert!(header::read(&app, &store).unwrap().is_none() && !store.join("name").exists() && !store.join("segments").exists(), "a bad line makes no store");
 
-    // The command line takes the option.
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs"))
-        .args(["seed"])
-        .arg(bad.path().join("cli"))
-        .arg(dir.path().join("src"))
-        .args(["--format-line", "ro_compat test-ro-feature r-test"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(common::header_text(&bad.path().join("cli")).contains("ro_compat test-ro-feature r-test"));
+    // The command line takes the option on `store create`.
+    let cli = bad.path().join("cli");
+    let (ok, text) = slicefs(&["store".as_ref(), "create".as_ref(), cli.as_os_str(), "--format-line".as_ref(), RO.as_ref()]);
+    assert!(ok, "{text}");
+    assert!(common::header_text(&cli).contains(RO));
+    // This build does not know the flag, so its seed (a write) is refused by it.
+    let src = dir.path().join("src");
+    let (ok, text) = slicefs(&["seed".as_ref(), cli.as_os_str(), src.as_os_str(), "--name".as_ref(), "base".as_ref()]);
+    assert!(!ok && text.contains("test-ro-feature") && text.contains("r-test"), "{text}");
 }
 
 /// Two creates of one new store at the same time: one wins, and the header is
@@ -586,15 +611,22 @@ fn slicefs(args: &[&std::ffi::OsStr]) -> (bool, String) {
     (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
 }
 
-/// A store that the binary seeds with the hidden option, for the tests of unknown flags.
-fn cli_seeded(line: &str) -> (TempDir, std::path::PathBuf) {
+/// A store that the binary makes with the hidden option of `store create`,
+/// for the tests of unknown flags. The seed of the binary into it is refused
+/// by the flag (a seed writes), and the store keeps only its header.
+fn cli_created(line: &str) -> (TempDir, std::path::PathBuf) {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    let (ok, text) = slicefs(&["seed".as_ref(), store.as_os_str(), src.as_os_str(), "--format-line".as_ref(), line.as_ref()]);
-    assert!(ok, "seed with --format-line {line:?}: {text}");
+    let (ok, text) = slicefs(&["store".as_ref(), "create".as_ref(), store.as_os_str(), "--format-line".as_ref(), line.as_ref()]);
+    assert!(ok, "store create with --format-line {line:?}: {text}");
+    let before = tree(&store);
+    let (ok, text) = slicefs(&["seed".as_ref(), store.as_os_str(), src.as_os_str(), "--name".as_ref(), "base".as_ref()]);
+    let flag = line.split(' ').nth(1).unwrap();
+    assert!(!ok && text.contains(flag), "seed into a store with {line:?}: {text}");
+    assert_eq!(tree(&store), before, "a refused seed changes nothing");
     (dir, store)
 }
 
@@ -602,7 +634,7 @@ fn cli_seeded(line: &str) -> (TempDir, std::path::PathBuf) {
 /// flag, and every command that opens it refuses it by the name of the flag.
 #[test]
 fn an_unknown_incompat_flag_refuses_the_store() {
-    let (_dir, store) = cli_seeded("incompat test-new-feature r-test");
+    let (_dir, store) = cli_created("incompat test-new-feature r-test");
     for cmd in ["stats", "scrub", "gc"] {
         let (ok, text) = slicefs(&[cmd.as_ref(), store.as_os_str()]);
         assert!(!ok && text.contains("test-new-feature") && text.contains("r-test"), "{cmd}: {text}");
@@ -613,7 +645,7 @@ fn an_unknown_incompat_flag_refuses_the_store() {
 /// refused by the name of the flag.
 #[test]
 fn an_unknown_ro_compat_flag_gives_read_only() {
-    let (_dir, store) = cli_seeded("ro_compat test-ro-feature r-test");
+    let (_dir, store) = cli_created("ro_compat test-ro-feature r-test");
     let (ok, text) = slicefs(&["stats".as_ref(), store.as_os_str()]);
     assert!(ok && text.contains("Access           : read-only") && text.contains("ro_compat test-ro-feature"), "{text}");
     let (ok, text) = slicefs(&["scrub".as_ref(), store.as_os_str()]);

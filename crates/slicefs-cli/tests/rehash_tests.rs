@@ -22,11 +22,22 @@ use slicefs_cli::content::{self, FORMAT, REHASH_TMP_DIR};
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::header::{self, HASH_SHA256_FLAG, HASH_SHA256_RELEASE};
 use slicefs_cli::rehash::{rehash_report_with, run_rehash, RehashArgs, Step};
-use slicefs_cli::seed::{run_seed, run_seed_with};
+use slicefs_cli::test_flow::create_seed_clone_with;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 use storage_engine::{Clock, ManualClock};
 use tempfile::TempDir;
+
+/// The seed of `src` into the new store `store` with the store settings
+/// `hash` and `profile`, as the tests of this file need it: the branch of this
+/// host is the only ref. The test flow makes the tag `base` and clones it to
+/// the branch; the tag is then deleted, so the seed commit is live only
+/// through the branch (a later head leaves it to the refs that a test makes).
+fn seed_branch(app: &slicefs::App, store: &Path, src: &Path, hash: Option<&str>, profile: Option<ChunkProfile>) -> Result<(), Box<dyn std::error::Error>> {
+    create_seed_clone_with(app, store, src, "base", hash, profile)?;
+    slicefs_cli::roots::delete(app, store, "base", false, false)
+}
+
 fn data(seed: u64, n: usize) -> Vec<u8> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..n).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
@@ -126,7 +137,7 @@ fn seeded_store() -> TempDir {
     sparse.extend(data(4, 256 << 10));
     std::fs::write(src.join("sparse.bin"), sparse).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     let fs = open_fs(&store);
     write_file(&fs, 1, "new.bin", &data(5, 100 << 10));
     close_fs(fs);
@@ -353,7 +364,7 @@ fn seeded_small() -> TempDir {
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.bin"), data(7, 20 << 10)).unwrap();
-    run_seed(&app, &dir.path().join("store"), &src, None).unwrap();
+    seed_branch(&app, &dir.path().join("store"), &src, None, None).unwrap();
     dir
 }
 /// The error text of a run that must fail.
@@ -605,7 +616,7 @@ fn dry_run_counts_equal_the_real_run() {
         std::fs::write(src.join(format!("same{i}")), data(99, 40 << 10)).unwrap();
     }
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     let dry = read_counts(&rehash(&store, "sha256", true));
     let real = read_counts(&rehash(&store, "sha256", false));
     assert_eq!(dry, real);
@@ -706,7 +717,7 @@ fn rich_store(hash: Option<&str>, profile: Option<ChunkProfile>) -> TempDir {
     std::fs::write(src.join("sub/a.bin"), data(13, 30 << 10)).unwrap();
     std::fs::write(src.join("sub/b.bin"), data(13, 30 << 10)).unwrap();
     let store = dir.path().join("store");
-    run_seed_with(&app, &store, &src, hash, profile).unwrap();
+    seed_branch(&app, &store, &src, hash, profile).unwrap();
 
     let fs = open_fs(&store);
     let (big, _) = fs.test_lookup(1, "big.bin").unwrap();
@@ -846,7 +857,7 @@ fn a_copy_with_another_profile_rechunks() {
     std::fs::write(src.join("mid.bin"), data(62, 300 << 10)).unwrap();
     std::fs::write(src.join("mid2.bin"), data(63, 200 << 10)).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     assert!(max_object_len(&store) <= 32 << 10, "the default profile cuts at 32 KiB");
     let before = record(&store);
     let files = tree(&store);
@@ -879,7 +890,7 @@ fn a_copy_to_a_16mib_profile_rechunks() {
     std::fs::write(src.join("mid.bin"), data(72, 3 << 20)).unwrap();
     std::fs::write(src.join("mid2.bin"), data(73, 2 << 20)).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     let before = record(&store);
     let files = tree(&store);
     let huge = ChunkProfile::new(1 << 20, 4 << 20, 16 << 20).unwrap();
@@ -1053,7 +1064,7 @@ fn a_read_error_in_the_source_fails_and_leaves_dst_not_done() {
     let bytes = data(31, 256 << 10);
     std::fs::write(src.join("data"), &bytes).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     let before = record(&store);
 
     // The largest chunk, in the pack file that has it.
@@ -1094,7 +1105,7 @@ fn a_rehash_moves_a_ref_to_the_new_head_commit() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.bin"), data(1, 50 << 10)).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
 
     // A tag on the head commit.
     let head = scan_store(&store).head.unwrap();
@@ -1172,7 +1183,7 @@ fn seeded_with_tag() -> TempDir {
     std::fs::write(src.join("small.txt"), b"ten bytes!").unwrap();
     std::fs::write(src.join("empty"), b"").unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     let refs = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap();
     let host = refs.resolve(&common::branch(), |_| true).unwrap();
     refs.clone_ref(&host, RefKind::Tag, Some("v1"), fresh(1_700_000_000_000, 5)).unwrap();
@@ -1204,7 +1215,7 @@ fn rehash_writes_new_snapshot_objects() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("small.txt"), b"ten bytes!").unwrap();
     let store = dir.path().join("store");
-    run_seed_with(&app, &store, &src, Some("sha256"), None).unwrap();
+    seed_branch(&app, &store, &src, Some("sha256"), None).unwrap();
     let refs = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap();
     let host = refs.resolve(&common::branch(), |_| true).unwrap();
     let tag = refs.tag(Some("snap1"), host.commit_key(), &host, fresh(1_700_000_000_000, 7)).unwrap();
@@ -1374,7 +1385,7 @@ fn chain_store() -> (TempDir, Chain) {
     std::fs::write(src.join("a.bin"), data(41, 60 << 10)).unwrap();
     std::fs::write(src.join("a.txt"), b"first").unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     let refs = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap();
     let host = refs.resolve(&common::branch(), |_| true).unwrap();
     // UUIDv7 IDs with a time after the seed's: they sort after the branch; v2
@@ -1491,7 +1502,7 @@ fn root_list_shows_the_same_ref_with_a_new_target_in_the_copy() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.bin"), data(51, 40 << 10)).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     let host = common::branch();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs"))
         .args(["root".as_ref(), "clone".as_ref(), store.as_os_str(), host.as_ref(), "--name".as_ref(), "dev".as_ref()])
