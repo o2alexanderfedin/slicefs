@@ -1134,7 +1134,8 @@ impl RefMap {
     /// commit object is missing or is no commit, a `pin/` name, or a tag that
     /// was deleted during the look. It reads the commit object of the tag
     /// only, with no walk of its tree, and takes no hold. A backend error is
-    /// an error, not `Taken`.
+    /// an error, not `Taken`. A `sys/` name is `Free` here: it is no ref, and
+    /// [`check_user_name`] refuses it before a caller gets here.
     pub fn look_tag(&self, engine_name: &str) -> Result<TagLook, RefError> {
         let Some(info) = self.info(false, engine_name)? else {
             return Ok(TagLook::Free);
@@ -1471,7 +1472,8 @@ fn engine_name_of(props: &Props) -> String {
 /// What holds a tag name ([`RefMap::look_tag`]).
 #[derive(Debug)]
 pub enum TagLook {
-    /// No record of the tag space has the name.
+    /// No live record of the tag space has the name (a tombstone of a
+    /// deleted tag is `Free` here too).
     Free,
     /// A live tag, with its decoded commit object (tree and view).
     Tag(Box<RefInfo>, Box<crate::commit::Commit>),

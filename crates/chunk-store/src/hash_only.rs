@@ -408,6 +408,17 @@ mod tests {
     }
 
     #[test]
+    fn hash_only_kept_object_with_changed_bytes_is_corrupt() {
+        let base = tempfile::tempdir().unwrap();
+        let kept = Kept::new(base.path()).unwrap();
+        let data = b"kept bytes".to_vec();
+        let id = blake3().id(&data);
+        kept.put(&id, &data).unwrap();
+        std::fs::write(kept.path(&id), b"other bytes").unwrap();
+        assert!(matches!(kept.read(&id), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
     fn hash_only_object_that_was_not_kept_is_missing() {
         let base = tempfile::tempdir().unwrap();
         let kept = Kept::new(base.path()).unwrap();
