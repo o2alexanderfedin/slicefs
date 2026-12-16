@@ -1282,8 +1282,10 @@ pub struct CommitCut<'a> {
 }
 
 /// The state of the request thread of a mount (the `ctl/` server of
-/// `ctl::start_server`), from [`SliceFsFilesystem::ctl_state`].
+/// `ctl::start_server`), from [`SliceFsFilesystem::ctl_state`]. A later
+/// version can add a state, so a `match` outside this crate needs a `_` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CtlState {
     /// The request thread serves `ctl/` requests.
     Running,
