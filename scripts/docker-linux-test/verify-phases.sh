@@ -57,10 +57,6 @@ snap(){ # snap <dir>: every path, then the sha256 of every file, in sorted order
 # the store keeps only its header, and has no branch to mount. The Rust tests
 # mount such a store read-only (they make it with a SliceFS that knows the flag).
 $B store create $R/sf --format-line "ro_compat test-ro-feature r-test" >/dev/null 2>&1
-# The first command that reads the branch names makes their empty lock file
-# lock-branch (store create does not make it; a seed made it before). Make it
-# here, so the check below sees only what stats, gc and the seed write.
-timeout -s KILL 20 $B stats $R/sf >/dev/null 2>&1
 snap $R/sf > $R/sf.before
 rm -rf $R/sfc; cp -a $R/sf $R/sfc
 if ! snap $R/sfc | cmp -s - $R/sf.before; then bad tree-check-sees-a-change "(a plain copy differs)"
