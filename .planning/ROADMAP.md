@@ -301,7 +301,16 @@ Releases `v2.6.0` (run 49427295233) and `v2.6.1` (run 49493598917), both 2026-12
   2. Reply and extent buffers come from a `Buffers` pool that `App` injects, with a cap on idle bytes. A test shows that a reused buffer never returns bytes of another read.
   3. The hash check runs on every read in place (no `to_vec`). Decompression writes into the reply buffer, and the reply goes out as an iovec. A stored chunk with one changed byte still fails the read.
   4. Reads return the same bytes as before. The format-11 fixture check of Phase 52 passes on the new read path.
-**Plans**: TBD
+**Plans**: 7 plans in 7 waves, one after the other (54-02 follows 54-01 only because both build `storage-engine` in one working tree). PR slices of 54-CONTEXT.md: slice 1 = 54-01, slice 2 = 54-02, slice 3 = 54-03 to 54-05, slice 4 = 54-06 and 54-07. Slices 3 and 4 land only after the Phase 52 fixture check is merged in `develop`.
+
+Plans:
+- [ ] 54-01-PLAN.md — `Buffers` pool: byte pool with size classes and an idle cap, `Buffers` in `App` and on every store, the `pools` switch and stats, Poison stale-bytes test (READ-02)
+- [ ] 54-02-PLAN.md — `pack::check_into` and `Codecs::decompress_into`, `check` as a wrapper, one-changed-byte test (READ-03)
+- [ ] 54-03-PLAN.md — engine: one batched fetch per READ (`Fetched`, `Reader/Writer::get_many_into`, `ChunkStore::read_many_into`), pooled extents clamped by the caller, counting tests (READ-01, READ-02, READ-03)
+- [ ] 54-04-PLAN.md — chunk-store: leaf cursor, `FileReader::read_into` and `ReadOut`, at most 2 preads per pack per READ, copy counters, `fork` (READ-01, READ-02, READ-03)
+- [ ] 54-05-PLAN.md — slicefs: a second READ in flight forks a warm reader, Poison test under the file system, fixture check in process and on a FUSE mount (READ-01, READ-02)
+- [ ] 54-06-PLAN.md — vendored fuser patch 6 `ReplyData::data_iov` and the iovec reply of the read callback, FUSE-T check (READ-03, READ-02)
+- [ ] 54-07-PLAN.md — privileged bench mode `run.sh cold-read` (also used by 55-04), strace trace of a 256 MiB cold read and the measured syscall and copy rows in io-performance.md 8.2 (READ-01, READ-03)
 
 ### Phase 55: Decoded-chunk slot and cold-read measurement
 **Goal**: A chunk larger than the request is decoded and checked once, and the cold-read numbers show the full gain of R1.
@@ -311,7 +320,16 @@ Releases `v2.6.0` (run 49427295233) and `v2.6.1` (run 49493598917), both 2026-12
   1. On a store with large chunks (up to 16 MiB), READs that fall in one chunk decode and check it once, not once for each READ. A test or a counter shows this.
   2. The cold-read rows of `docs/research/io-performance.md` are measured again: 3 rounds, 256 MiB, random and text data, with `pools` on and off.
   3. Each row records the daemon CPU in ms/MiB and the peak RSS. The page compares them with the earlier rows and with the target of about 1 ms/MiB, and says whether the target is met. The numbers are recorded as measured.
-**Plans**: TBD
+**Plans**: 6 plans in 6 waves, one after the other. Every plan starts only after Phase 54 is merged into `develop`. 55-01 to 55-03 are the slot (one PR); 55-04 to 55-06 are the measurement. 55-04 (Linux) and 55-05 (macOS) never run at the same time: both need a quiet machine.
+**Quiet-machine gate**: Phases 53 and 56 must not run (no build, test, mount or benchmark in their worktrees) while 55-04 or 55-05 runs.
+
+Plans:
+- [ ] 55-01-PLAN.md — storage-engine: `Slots` service inside `Buffers` (one owner per reader, global byte cap `DEFAULT_SLOT_BYTES` with LRU eviction, `SharedChunk`, stats, off with `pools = false`), `Fetched::into_parts` (READ-04)
+- [ ] 55-02-PLAN.md — chunk-store: `FileReader` uses the slot for a chunk larger than the request (no fetch, hash or copy on a hit; a fork shares it), `ReadCounts::decodes`, decode-once, trust-policy, cap and Poison tests (READ-04)
+- [ ] 55-03-PLAN.md — slicefs: one slot per inode shared by all its readers, two READs in flight decode once, drop on release and eviction, slot part of the `pools:` line, text of the `pools` key, Linux FUSE smoke (READ-04)
+- [ ] 55-04-PLAN.md — Linux cold-read benchmark `cold-read.sh` in Docker (writer mount and fresh read-only mount, 4/8/32 KiB and 16 MiB chunks, after R1 and before the read plan) and its raw file (READ-05)
+- [ ] 55-05-PLAN.md — first macOS FSKit cold-read baseline `cold-read-macos.sh` on the host (method stated) and its raw file (READ-05)
+- [ ] 55-06-PLAN.md — `io-performance.md` 8.2b: the measured rows, the comparison with the earlier rows and the 1 ms/MiB target, the macOS baseline with its method (READ-05)
 
 ### Phase 56: Virtual time leftovers
 **Goal**: No test waits a fixed real time. A test that stays on real time is one where real processes, signals or a FUSE mount are the point, and it waits for an event.
