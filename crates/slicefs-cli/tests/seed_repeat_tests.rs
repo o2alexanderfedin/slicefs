@@ -126,3 +126,171 @@ fn seed_needs_a_name() {
     assert!(text(&out.stderr).contains("--name <NAME>"), "{}", text(&out.stderr));
     assert!(!store.exists(), "nothing is made at the store path");
 }
+
+/// A small source: nested directories, a file of 1 MiB (more than one chunk
+/// of every profile below), a hard link and a symlink.
+fn small_source(dir: &Path, name: &str, salt: u8) -> PathBuf {
+    let root = dir.join(name);
+    std::fs::create_dir_all(root.join("d/e")).unwrap();
+    std::fs::write(root.join("d/e/a.txt"), [b'a', salt]).unwrap();
+    let big: Vec<u8> = (0..(1u32 << 20)).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8 ^ salt).collect();
+    std::fs::write(root.join("big.bin"), big).unwrap();
+    std::fs::hard_link(root.join("big.bin"), root.join("d/big-link.bin")).unwrap();
+    std::os::unix::fs::symlink("d/e/a.txt", root.join("link")).unwrap();
+    root
+}
+
+/// A seed of `src` into `store` with `--name name` and `extra`.
+fn seed(store: &Path, src: &Path, name: &str, extra: &[&str]) -> Output {
+    slicefs(&[&["seed", s(store), s(src), "--name", name][..], extra].concat())
+}
+
+/// A seed that must succeed; gives its stdout and stderr.
+fn seed_ok(store: &Path, src: &Path, name: &str, extra: &[&str]) -> (String, String) {
+    let out = seed(store, src, name, extra);
+    assert_eq!(out.status.code(), Some(0), "seed {name} {extra:?}: {}", text(&out.stderr));
+    (text(&out.stdout), text(&out.stderr))
+}
+
+/// A seed that must be refused with exit 1 and must leave the store as it
+/// was; gives its stderr.
+fn seed_refused(store: &Path, src: &Path, name: &str, extra: &[&str]) -> String {
+    let before = snapshot(store);
+    let out = seed(store, src, name, extra);
+    assert_eq!(out.status.code(), Some(1), "seed {name} {extra:?}: {}", text(&out.stderr));
+    assert!(out.stdout.is_empty(), "seed {name}: no ID line");
+    assert!(snapshot(store) == before, "the refused seed {name} {extra:?} changed the store");
+    text(&out.stderr)
+}
+
+/// The ID of the line `ID NAME` of a seed.
+fn id_of(line: &str) -> &str {
+    line.split_whitespace().next().unwrap()
+}
+
+/// #623: the same name with another tree is refused before any write.
+#[test]
+fn same_name_other_tree_is_refused_and_writes_nothing() {
+    let _dog = common::watchdog("same_name_other_tree_is_refused_and_writes_nothing", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    create(&store, &[]);
+    seed_ok(&store, &small_source(dir.path(), "a", 1), "n", &[]);
+    let err = seed_refused(&store, &small_source(dir.path(), "b", 2), "n", &[]);
+    assert_eq!(err, "slicefs seed error: tag n is taken by another tree\n");
+}
+
+/// #623: a new name of a tree that tags have already is a new tag, and the
+/// note names the oldest of them.
+#[test]
+fn other_name_same_tree_notes_the_oldest_tag() {
+    let _dog = common::watchdog("other_name_same_tree_notes_the_oldest_tag", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    create(&store, &[]);
+    let src = small_source(dir.path(), "src", 1);
+    let (a, _) = seed_ok(&store, &src, "A", &[]);
+    let out = slicefs(&["root", "clone", s(&store), "A", "--kind", "tag", "--name", "C"]);
+    assert_eq!(out.status.code(), Some(0), "root clone: {}", text(&out.stderr));
+
+    let (b, err) = seed_ok(&store, &src, "B", &[]);
+    assert!(b.ends_with(" B\n") && id_of(&b) != id_of(&a), "a new tag B: {b:?}");
+    assert_eq!(err, "note: the tree is the same as tag A\n");
+    let list = text(&slicefs(&["root", "list", s(&store)]).stdout);
+    for name in ["A", "B", "C"] {
+        assert!(list.lines().any(|l| l.split_whitespace().any(|w| w == name)), "{name} in {list}");
+    }
+}
+
+/// #623: a new name of a new tree prints no note.
+#[test]
+fn other_name_other_tree_prints_no_note() {
+    let _dog = common::watchdog("other_name_other_tree_prints_no_note", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    create(&store, &[]);
+    seed_ok(&store, &small_source(dir.path(), "a", 1), "A", &[]);
+    let (out, err) = seed_ok(&store, &small_source(dir.path(), "b", 2), "B", &[]);
+    assert!(out.ends_with(" B\n"), "{out:?}");
+    assert_eq!(err, "");
+}
+
+/// A deleted tag holds its name until a collector frees it: a seed of the
+/// name is refused before any write.
+#[test]
+fn a_deleted_name_in_its_grace_time_is_taken() {
+    let _dog = common::watchdog("a_deleted_name_in_its_grace_time_is_taken", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    create(&store, &[]);
+    let src = small_source(dir.path(), "src", 1);
+    seed_ok(&store, &src, "n", &[]);
+    let out = slicefs(&["root", "delete", s(&store), "n"]);
+    assert_eq!(out.status.code(), Some(0), "root delete: {}", text(&out.stderr));
+    let err = seed_refused(&store, &src, "n", &[]);
+    assert!(err.starts_with("slicefs seed error: the name n is taken: "), "{err}");
+}
+
+/// `--tar-view`: a repeat of a seed with a view is a success; a tag of the
+/// same tree with no view refuses a seed with a view.
+#[test]
+fn a_tar_view_repeat_and_a_tag_with_no_view() {
+    let _dog = common::watchdog("a_tar_view_repeat_and_a_tag_with_no_view", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    create(&store, &[]);
+    let src = small_source(dir.path(), "src", 1);
+    let (v, _) = seed_ok(&store, &src, "V", &["--tar-view"]);
+    let (again, err) = seed_ok(&store, &src, "V", &["--tar-view"]);
+    assert_eq!((again.as_str(), err.as_str()), (v.as_str(), "note: tag V exists with the same tree; nothing was made\n"));
+
+    seed_ok(&store, &src, "P", &[]);
+    let err = seed_refused(&store, &src, "P", &["--tar-view"]);
+    assert_eq!(err, "slicefs seed error: the tag P exists with the same tree but has no tar view; use another name\n");
+}
+
+/// The hash-only pass gives the tree of a real seed for every store setting,
+/// for `--jobs 1` and `--jobs 8`, with and without `--tar-view`.
+#[test]
+fn the_same_tree_for_every_store_setting() {
+    let _dog = common::watchdog("the_same_tree_for_every_store_setting", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let src = small_source(dir.path(), "src", 7);
+    let settings: [&[&str]; 4] = [&[], &["--hash", "sha256"], &["--chunk-profile", "16/64/256"], &["--boundary-salt", "random"]];
+    for (n, setting) in settings.iter().enumerate() {
+        for view in [&[][..], &["--tar-view"][..]] {
+            let store = dir.path().join(format!("store-{n}-{}", view.len()));
+            create(&store, setting);
+            let (first, _) = seed_ok(&store, &src, "N", &[&["--jobs", "1"][..], view].concat());
+            let (again, err) = seed_ok(&store, &src, "N", &[&["--jobs", "8"][..], view].concat());
+            assert_eq!(again, first, "{setting:?} {view:?}");
+            assert_eq!(err, "note: tag N exists with the same tree; nothing was made\n", "{setting:?} {view:?}");
+        }
+    }
+}
+
+/// A tag whose commit object is no commit is damage of the store: a seed of
+/// its name fails with an error that names the tag (not "taken", not "the
+/// same tree"), and writes nothing.
+#[test]
+fn a_tag_whose_commit_does_not_read_is_an_error() {
+    let _dog = common::watchdog("a_tag_whose_commit_does_not_read_is_an_error", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    create(&store, &[]);
+    let src = small_source(dir.path(), "src", 1);
+    seed_ok(&store, &src, "good", &[]);
+    {
+        let app = common::app(None);
+        let refs = slicefs_cli::open::ref_map(&app, &store).unwrap();
+        let w = storage_engine::Writer::open(refs.store()).unwrap();
+        let mut props = metadata::names::Props::new(metadata::names::RefId::new_v7(1_700_000_000_000, [5; 10]), metadata::names::RefKind::Tag, 1_700_000_000);
+        props.name = Some("bad".into());
+        let junk = w.put(b"no commit object").unwrap();
+        w.publish("bad", junk, 0, &props.encode().unwrap()).unwrap();
+        w.close().unwrap();
+    }
+    let err = seed_refused(&store, &src, "bad", &[]);
+    assert!(err.starts_with("slicefs seed error: ") && err.contains("the tag bad"), "{err}");
+    assert!(!err.contains("is taken") && !err.contains("same tree"), "{err}");
+}
