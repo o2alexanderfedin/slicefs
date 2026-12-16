@@ -232,8 +232,13 @@ fn listing(fs: &SliceFsFilesystem) -> Result<Vec<String>, String> {
                     format!("{path}  {}  {}  120777", sha256_hex(&target), target.len())
                 }
                 S_IFREG => {
+                    // The size of the line is the size attribute, and the
+                    // read must give exactly that many bytes.
                     let data = read_all(fs, ino, meta.size, &path)?;
-                    format!("{path}  {}  {}  {mode:o}", sha256_hex(&data), data.len())
+                    if data.len() as u64 != meta.size {
+                        return Err(format!("{path}: the size attribute is {}, the read gave {} bytes", meta.size, data.len()));
+                    }
+                    format!("{path}  {}  {}  {mode:o}", sha256_hex(&data), meta.size)
                 }
                 _ => return Err(format!("{path}: mode {mode:o} is not a file, a directory or a symlink")),
             };
@@ -520,6 +525,17 @@ fn a_broken_read_path_fails_the_check() {
     };
     let err = run_check(&manifest, &longer).expect_err("a read past the size attribute fails the check");
     assert!(err.starts_with(&format!("ref {name}: read ")) && err.contains("more than the size attribute"), "the error names the ref and the read: {err}");
+
+    // Broken: one byte less on each reply that is not empty. The data is
+    // then shorter than the size attribute.
+    let shorter = |fs: &SliceFsFilesystem| {
+        let hook: ReadBytesHook = Arc::new(|_ino: u64, bytes: &mut Vec<u8>| {
+            bytes.pop();
+        });
+        fs.test_set_read_bytes_hook(Some(hook));
+    };
+    let err = run_check(&manifest, &shorter).expect_err("a read shorter than the size attribute fails the check");
+    assert!(err.starts_with(&format!("ref {name}: ")) && err.contains(": the size attribute is "), "the error names the ref and the size attribute: {err}");
 }
 
 #[test]
