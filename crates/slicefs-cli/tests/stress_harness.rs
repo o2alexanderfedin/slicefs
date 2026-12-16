@@ -271,13 +271,15 @@ fn stall_watchdog(limit: Duration, seed: u64, progress: Arc<Progress>) -> mpsc::
 fn start_deadlock_watchdog() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
-        std::thread::spawn(|| loop {
-            // real time: fixed wait (watchdog): the deadlock check runs once each second of real time
-            std::thread::sleep(Duration::from_secs(1));
-            let cycles = parking_lot::deadlock::check_deadlock();
-            if cycles.is_empty() {
-                continue;
-            }
+        std::thread::spawn(|| {
+            let cycles = loop {
+                // real time: event poll: a lock cycle that parking_lot::deadlock::check_deadlock finds (checked once each second)
+                std::thread::sleep(Duration::from_secs(1));
+                let cycles = parking_lot::deadlock::check_deadlock();
+                if !cycles.is_empty() {
+                    break cycles;
+                }
+            };
             eprintln!("STRESS deadlock detected: {} cycle(s)", cycles.len());
             for (i, threads) in cycles.iter().enumerate() {
                 for t in threads {
@@ -1789,12 +1791,13 @@ mod s7mem {
         })
     }
 
-    /// Sample `mem_now` every 50 ms until `stop`; the sample with the most
-    /// live heap and the sample with the most RSS. `None` at once when the
-    /// allocator gives no numbers.
-    pub fn sample(stop: &std::sync::atomic::AtomicBool) -> Option<(Mem, Mem)> {
+    /// Sample `mem_now` every 50 ms of the clock of `stop` until the stop
+    /// (which wakes it at once); the sample with the most live heap and the
+    /// sample with the most RSS. `None` at once when the allocator gives no
+    /// numbers.
+    pub fn sample(stop: &slicefs::stop::StopSignal) -> Option<(Mem, Mem)> {
         let (mut by_live, mut by_rss) = (mem_now()?, Mem::default());
-        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        while !stop.wait(std::time::Duration::from_millis(50)) {
             let m = mem_now()?;
             if m.live > by_live.live {
                 by_live = m;
@@ -1802,8 +1805,6 @@ mod s7mem {
             if m.rss > by_rss.rss {
                 by_rss = m;
             }
-            // real time: fixed wait (real-latency): the pace of the memory sample of the real load
-            std::thread::sleep(std::time::Duration::from_millis(50));
         }
         Some((by_live, by_rss))
     }
@@ -2055,11 +2056,11 @@ fn s5_gate_fairness() {
                     i += 1;
                     let g = ctx.gate.read().unwrap_or_else(|e| e.into_inner());
                     let t = Instant::now();
-                    // real time: fixed wait (real-latency): the real hold time of the gate that the harness measures
+                    // spike S5 (by hand): the real hold time of the gate that the harness measures
                     std::thread::sleep(hold);
                     longest_hold.fetch_max(ns(t.elapsed()), Ordering::SeqCst);
                     drop(g);
-                    // real time: fixed wait (real-latency): the pause of the gate holder between its real hold times
+                    // spike S5 (by hand): the pause of the gate holder between its real hold times
                     std::thread::sleep(Duration::from_millis(2));
                 }
             });
@@ -2089,7 +2090,7 @@ fn s5_gate_fairness() {
                 if !matches!(ctx.gated(&mut hs, Kind::Release, || h::handle_release(&ctx.fs, ino, fh)), EmptyResult::Ok) {
                     errs.push(mm("release", format!("{name} failed")));
                 }
-                // real time: fixed wait (real-latency): the pace of the write load
+                // spike S5 (by hand): the pace of the write load
                 std::thread::sleep(Duration::from_millis(5));
             }
             errs
@@ -2104,7 +2105,7 @@ fn s5_gate_fairness() {
                     if stop.load(Ordering::SeqCst) {
                         break 'outer;
                     }
-                    // real time: fixed wait (real-latency): the pace of the timed commit (one each second of real time)
+                    // spike S5 (by hand): the pace of the timed commit (one each second of real time)
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 let _ = ctx.fs.content().sync();
@@ -2133,14 +2134,14 @@ fn s5_gate_fairness() {
                 let waited = ns(t.elapsed());
                 drop(g);
                 if was_active { &mut active } else { &mut idle }.saturating_record(waited);
-                // real time: fixed wait (real-latency): the pace of the probe that measures the real wait of the gate
+                // spike S5 (by hand): the pace of the probe that measures the real wait of the gate
                 std::thread::sleep(Duration::from_millis(10));
             }
             (active, idle)
         });
         let t0 = Instant::now();
         while t0.elapsed() < Duration::from_secs(secs) {
-            // real time: fixed wait (real-latency): the load runs for its real time
+            // spike S5 (by hand): the load runs for its real time
             std::thread::sleep(Duration::from_millis(50));
         }
         stop.store(true, Ordering::SeqCst);
@@ -2275,7 +2276,8 @@ fn s7_budget_baseline() {
     let rss_start = peak_rss_mib();
     let max_dirty = AtomicUsize::new(0);
     let stop = StopSignal::with_clock(Arc::clone(&ctx.clock));
-    let mem_stop = &AtomicBool::new(false);
+    // The sampler runs on the system clock, as the spike does.
+    let mem_stop = StopSignal::new();
     let mut slowest = 0u64;
     let mut mismatches: Vec<Mismatch> = Vec::new();
     let mut commits = CommitHists::new();
@@ -2298,9 +2300,9 @@ fn s7_budget_baseline() {
         }
         let committer = s.spawn(|| ctx.commit_loop_every(&stop, Duration::from_secs(commit_secs)));
         // Memory diagnosis: peak live heap and peak RSS during the write phase.
-        let sampler = s.spawn(|| s7mem::sample(mem_stop));
+        let sampler = s.spawn(|| s7mem::sample(&mem_stop));
         // Stops the sampler also when a writer panics, so the scope join does not wait.
-        let _mem_guard = SetOnDrop(mem_stop);
+        let _mem_guard = StopOnDrop(&mem_stop);
         // Write phase: the whole file in 1 MiB writes, then the random mix.
         let writers: Vec<_> = files
             .iter()
@@ -2371,7 +2373,7 @@ fn s7_budget_baseline() {
             models.push(ver);
         }
         rss_writes = peak_rss_mib();
-        mem_stop.store(true, Ordering::SeqCst);
+        mem_stop.stop();
         mem_peaks = sampler.join().expect("S7 memory sampler panicked");
         s7mem::print(mem_peaks);
         // Check phase: every block of every file against its version.
@@ -2467,12 +2469,12 @@ fn s7_budget_baseline() {
     }
 }
 
-/// Sets the flag when it drops (also on a panic).
-struct SetOnDrop<'a>(&'a AtomicBool);
+/// Stops the signal when it drops (also on a panic).
+struct StopOnDrop<'a>(&'a StopSignal);
 
-impl Drop for SetOnDrop<'_> {
+impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.stop();
     }
 }
 
