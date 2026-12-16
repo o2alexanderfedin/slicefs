@@ -707,3 +707,42 @@ fn a_long_read_of_big_chunks_makes_no_new_big_buffer() {
     assert!(big.held_bytes <= big.cap_bytes, "{big}");
     assert!(big.live_peak <= storage_engine::DEFAULT_SLOT_BYTES as u64 + in_flight, "the live big buffers: {big}");
 }
+
+/// The decodes of 1 MiB READs of `files` (each 32 MiB) in turn, one reader
+/// (one slot owner) for each file, as one program that reads several big
+/// files at once.
+fn files_in_turn(mem: &Arc<MemShared>, w: &ChunkStore, files: &[(Vec<u8>, ObjectId)], buffers: Buffers) -> (u64, SlotStats) {
+    let r = read_only_with(mem, w, buffers);
+    let mut rds: Vec<FileReader> = files.iter().map(|f| FileReader::open(&r, f.1).unwrap()).collect();
+    let before = r.read_counters();
+    for m in 0..32u64 {
+        for (k, rd) in rds.iter_mut().enumerate() {
+            let off = m * MIB as u64;
+            assert!(rd.read_into(&r, off, MIB).unwrap().to_vec() == want(&files[k].0, off, MIB), "file {k} at {m} MiB");
+        }
+    }
+    (delta(before, r.read_counters()).decodes, r.buffers().slots().stats())
+}
+
+/// Six files of big chunks read in turn fetch each chunk once: the slots
+/// of all six fit under the 64 MiB cap when each chunk counts the bytes of
+/// a buffer of about its size. A read buffer that is much larger than its
+/// chunk (a reused buffer of the largest size) takes room of the cap from
+/// the chunks: 229 decodes for 44 chunks.
+#[test]
+fn six_files_read_in_turn_fetch_each_chunk_once() {
+    let mem = Arc::new(MemShared::new());
+    let w = ChunkStore::on_mem(mem.clone(), big_opts()).unwrap();
+    let files: Vec<(Vec<u8>, ObjectId)> = (0..6u64)
+        .map(|k| {
+            let d = noise(32 * MIB, 300 + k);
+            let key = write(&w, &d);
+            (d, key)
+        })
+        .collect();
+    let chunks: usize = files.iter().map(|f| entries(&w, f.1).len()).sum();
+    let (decodes, st) = files_in_turn(&mem, &w, &files, Buffers::pooled());
+    println!("SLOT six files: chunks={chunks} decodes={decodes} {st}");
+    assert_eq!(decodes as usize, chunks, "each chunk once: {st}");
+    assert!(st.held_bytes <= st.cap_bytes, "{st}");
+}
