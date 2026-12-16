@@ -117,6 +117,16 @@ Recorded in `deferred-items.md` (not caused by this plan; outside its files):
 - `seed-measure.sh` counts `packs/`, `vt0/`, `segments/`, `index/`; format 11 has `pack/` and `snap/`, so these columns are 0.
 - Product question: `rehash` (also `--dry-run`) on a store with tags only fails. A seed now makes only a tag, so a user must `root clone` before a rehash. The owner must decide.
 
+## Follow-up
+
+The product question about `rehash` on a store with tags only is closed. The orchestrator decided (reversible): rehash must work on each valid store state. The owner then gave the rule "rehash must work always".
+
+- Commit bb271e3d: rehash does not need a branch of this host. If the source has no head, the switch commits the temporary branch `tmp/rehash`. Its fixed name makes its lease the fence of a second run. It is not a kept ref, and it is deleted when the copy is done. It is expired from its start, so an expiry pass removes a `tmp/rehash` that a crash leaves. A store with no ref (`store create` only) gives an empty copy with the new settings. Temporary branches are now copied too, also an expired one, so the copy loses no data. Before this commit, rehash did not copy a temporary branch (INT-05 test changed). A store that has the branch of this host is copied as before.
+- Tests in `rehash_tests.rs`: one per state (new empty store, tags only, pins only, branches of other hosts only, mixed refs with and without the branch of this host, temporary branches with data (one live, one expired), a branch made by `root keep`, a deleted name in its grace time, a crash after the switch). The bytes of each ref are compared with the source. The suite has 56 tests, and all pass.
+- Commit dd471b5d: `docs/user/README.md` and `docs/design/chunk-store.md` say this (af:plain; docs-check `same-facts` and `pages` ok).
+- Gates ok: `storage-inventory.sh --self-test` and `--gate`, `time-inventory.sh --gate`, `fault-ledger.sh --strict`. Clippy 1.100.0 with `-D warnings` on `metadata`, `slicefs` and `slicefs-cli` is clean.
+- Not done here: `gc-memory` still clones `main` before `rehash`. That clone is not necessary now, but it does no harm. The in-place `rehash` form in `gc-memory/measure.sh` and `powerloss.sh` (see Issues found) is still open.
+
 ## af:plain
 
 | file | kind | af:plain | same-facts |
