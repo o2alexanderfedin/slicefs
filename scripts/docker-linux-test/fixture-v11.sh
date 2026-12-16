@@ -47,9 +47,14 @@ for line in "${REFS[@]}"; do
   esac
   $B mount --store $R/store "${O[@]}" "${W[@]}" $R/mnt </dev/null >>$R/mount.log 2>&1 &
   MP=$!
-  for i in $(seq 1 20); do mountpoint -q $R/mnt && break; sleep 0.5; done
-  if ! mountpoint -q $R/mnt; then
-    echo "  $NAME mount: FAIL"; tail -5 $R/mount.log | sed 's/^/    /'; F=1
+  # Each mountpoint is bounded: a hung daemon blocks its stat (exit 137).
+  for i in $(seq 1 20); do
+    timeout -s KILL 10 mountpoint -q $R/mnt; MS=$?
+    [ $MS -eq 0 ] || [ $MS -eq 137 ] && break; sleep 0.5
+  done
+  if [ $MS -ne 0 ]; then
+    echo "  $NAME mount: FAIL"; [ $MS -eq 137 ] && echo "    mountpoint hung 10 s"
+    tail -5 $R/mount.log | sed 's/^/    /'; F=1
     # A slow daemon must not mount late on the mount point of the next ref.
     kill -9 $MP 2>/dev/null; umount -l $R/mnt 2>/dev/null; MP=; continue
   fi
