@@ -17,7 +17,7 @@ use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::content::{self, FORMAT, FORMAT_FILE};
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::header::{self, node_hex, ENGINE_FLAG, ENGINE_RELEASE, HASH_SHA256_FLAG, HASH_SHA256_RELEASE, REFS_FLAG, REFS_RELEASE};
-use slicefs_cli::seed::run_seed;
+use slicefs_cli::test_flow::create_seed_clone;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
@@ -102,8 +102,9 @@ fn seed_hash_on_a_new_store_prints_no_change_line() {
     assert!(!bad.exists(), "an unknown hash name makes no store");
 }
 
-/// `seed --hash`: a known name is recorded and used; an unknown one is
-/// refused with the known names; no hash line means blake3-256.
+/// `store create --hash` (through the test flow): a known name is recorded
+/// and used by the seed; an unknown one is refused with the known names; no
+/// hash line means blake3-256.
 #[test]
 fn seed_hash_is_recorded_and_unknown_names_are_refused() {
     let app = common::app(None);
@@ -111,7 +112,7 @@ fn seed_hash_is_recorded_and_unknown_names_are_refused() {
     std::fs::write(src.path().join("a.txt"), b"hello").unwrap();
 
     let dir = TempDir::new().unwrap();
-    run_seed(&app, dir.path(), src.path(), Some(TEST_HASH)).unwrap();
+    create_seed_clone(&app, dir.path(), src.path(), "base", Some(TEST_HASH)).unwrap();
     assert_eq!(marker(dir.path()), format!("{}hash {TEST_HASH}\n", head(dir.path())));
     let fs = open_fs(dir.path());
     let (ino, _) = fs.test_lookup(1, "a.txt").unwrap();
@@ -120,7 +121,7 @@ fn seed_hash_is_recorded_and_unknown_names_are_refused() {
     drop(fs);
 
     let bad = TempDir::new().unwrap();
-    let err = run_seed(&app, bad.path(), src.path(), Some("md5")).unwrap_err().to_string();
+    let err = create_seed_clone(&app, bad.path(), src.path(), "base", Some("md5")).unwrap_err().to_string();
     assert!(err.contains("unknown hash \"md5\"") && err.contains("blake3-256"), "{err}");
     let err = content::select_hash(&app, dir.path(), Some("md5")).unwrap_err().to_string();
     assert!(err.contains("blake3-256"), "{err}");
@@ -174,7 +175,7 @@ fn all_objects(store: &Path) -> Vec<chunk_store::ObjectId> {
     ids
 }
 
-/// HASH-01 tracer: `seed --hash sha256` makes a store whose first header
+/// HASH-01 tracer: `store create --hash sha256` and a seed make a store whose first header
 /// has the hash line and the incompat flag, whose objects all have tag
 /// 0x12, whose files read back, and which scrub accepts.
 #[test]
@@ -187,7 +188,7 @@ fn sha256_seed_records_the_flag_and_tags_every_object() {
     }
     let dir = TempDir::new().unwrap();
     let store = dir.path();
-    run_seed(&app, store, src.path(), Some("sha256")).unwrap();
+    create_seed_clone(&app, store, src.path(), "base", Some("sha256")).unwrap();
     assert_eq!(marker(store), format!("{}hash sha256\n{}", head(store), sha256_flag()));
 
     let ids = all_objects(store);
@@ -205,13 +206,13 @@ fn sha256_seed_records_the_flag_and_tags_every_object() {
     assert_eq!(names, [(REFS_FLAG, REFS_RELEASE, true), (ENGINE_FLAG, ENGINE_RELEASE, true), (HASH_SHA256_FLAG, HASH_SHA256_RELEASE, true)]);
 }
 
-/// A BLAKE3-256 store from `seed` with one 100 KiB file `old.bin`.
+/// A BLAKE3-256 store from the test flow with one 100 KiB file `old.bin`.
 fn blake3_store() -> TempDir {
     let app = common::app(None);
     let src = TempDir::new().unwrap();
     std::fs::write(src.path().join("old.bin"), data(1, 100_000)).unwrap();
     let dir = TempDir::new().unwrap();
-    run_seed(&app, dir.path(), src.path(), None).unwrap();
+    create_seed_clone(&app, dir.path(), src.path(), "base", None).unwrap();
     assert_eq!(marker(dir.path()), format!("{}hash blake3-256\n", head(dir.path())));
     dir
 }
@@ -237,7 +238,7 @@ fn sha256_ensure_hash_flag_writes_nothing_and_the_flag_is_there_from_the_start()
     let src = TempDir::new().unwrap();
     std::fs::write(src.path().join("a.txt"), b"hello").unwrap();
     let sha = TempDir::new().unwrap();
-    run_seed(&app, sha.path(), src.path(), Some("sha256")).unwrap();
+    create_seed_clone(&app, sha.path(), src.path(), "base", Some("sha256")).unwrap();
     let text = marker(sha.path());
     assert!(text.ends_with(&sha256_flag()), "{text}");
     assert!(!content::ensure_hash_flag(&app, sha.path(), &chunk_store::hash::Sha256).unwrap());

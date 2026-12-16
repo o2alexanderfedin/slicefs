@@ -21,7 +21,7 @@ use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
 use slicefs_cli::filesystem::SliceFsFilesystem;
-use slicefs_cli::seed::run_seed;
+use slicefs_cli::test_flow::create_seed_clone;
 use slicefs_traits::metadata::MetadataStore;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
@@ -100,7 +100,7 @@ fn test_seed_roundtrip_various_file_types() {
     std::fs::write(source_dir.path().join("subdir/inner.txt"), b"inner content").unwrap();
 
     // Seed
-    run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed should succeed");
+    create_seed_clone(&app, store_dir.path(), source_dir.path(), "base", None).expect("seed should succeed");
 
     // Read the head of the branch
     let root_opt =
@@ -174,7 +174,7 @@ fn test_seed_preserves_directory_structure() {
     std::fs::write(source_dir.path().join("a/b/file_b.txt"), b"in b").unwrap();
     std::fs::write(source_dir.path().join("a/b/c/file_c.txt"), b"in c").unwrap();
 
-    run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed should succeed");
+    create_seed_clone(&app, store_dir.path(), source_dir.path(), "base", None).expect("seed should succeed");
 
     let root_opt = head_root(store_dir.path()).unwrap();
     let root = root_opt.unwrap();
@@ -1252,7 +1252,7 @@ fn test_seed_then_mount_and_modify() {
     .unwrap();
 
     // Seed
-    run_seed(&app, store_dir.path(), source_dir.path(), None).unwrap();
+    create_seed_clone(&app, store_dir.path(), source_dir.path(), "base", None).unwrap();
 
     // Load store (simulating mount)
     let root_opt = head_root(store_dir.path()).unwrap();
