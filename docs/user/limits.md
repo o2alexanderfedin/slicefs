@@ -257,8 +257,7 @@ object damages. See [Check a store with scrub](scrub.md).
   source again and computes its tree, because it must know the tree. It
   writes nothing into the store. While it runs, it keeps the metadata nodes
   of the tree as files in a new folder in `slicefs-seed`, and it removes that
-  folder at the end. The size of these files grows with the number of names
-  in the tree, not with the file data.
+  folder at the end.
 - [#566](https://github.com/o2alexanderfedin/slicefs/issues/566): each put
   makes a new zstd context. This uses most of the time of a seed, so
   `seed --jobs` gives only a small gain.

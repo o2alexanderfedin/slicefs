@@ -92,7 +92,7 @@ slicefs mount --store ./store --root main ./mnt
 - The note `note: the tree is the same as tag OTHER` names one tag: the oldest tag of the same tree. Only tags count. The seed stores the data of the new tag again, unless `--dedup-from` gives a ref that has the data.
 - A repeat reads all files of `SOURCE_DIR` again and computes the tree, because it must know the tree. It writes nothing into the store: it opens no writer and takes no lease. With `--dedup-from`, a repeat writes no `dedup-from:` line.
 - While a repeat runs, it keeps the metadata nodes of the tree in a new folder in the scratch folder `slicefs-seed`, in the temporary folder of the system. It removes that folder at the end.
-- A deleted name stays taken until a collector run frees it. Then the seed fails with exit code 1: `slicefs seed error: the name NAME is taken: a ref has this name, or it was deleted and the collector has not freed the name yet`.
+- A deleted name stays taken until a collector run frees it. While the name is taken, the seed fails with exit code 1: `slicefs seed error: the name NAME is taken: a ref has this name, or it was deleted and the collector has not freed the name yet`.
 - If the tag `NAME` is damaged, the seed fails with exit code 1 and writes nothing. The error names the tag, for example `slicefs seed error: the tag NAME: its note does not read: CAUSE`.
 - A path that holds other files is not a store. The seed fails with the text of `store create`: `<store> is not a store: ...`.
 
