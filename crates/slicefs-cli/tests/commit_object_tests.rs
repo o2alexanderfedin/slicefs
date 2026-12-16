@@ -90,12 +90,16 @@ fn the_branch(app: &slicefs::App, store: &Path) -> metadata::names::RefInfo {
     branches.remove(0)
 }
 
-/// The one branch of `store` must be the Branch of this host, the target of
-/// which is the head commit, with the property `name` = the name of the host
-/// branch. Returns its ID.
+/// The refs of `store` must be the tag `base` of the test flow and one
+/// Branch, the branch of this host, the target of which is the head commit,
+/// with the property `name` = the name of the host branch. Returns its ID.
 fn assert_one_branch(store: &Path, state: &StoreState) -> metadata::names::RefId {
     let app = common::app(None);
     let head = state.head.as_ref().expect("a head");
+    let infos = slicefs_cli::open::ref_map(&app, store).unwrap().list_all().unwrap();
+    let mut kinds: Vec<_> = infos.iter().map(|r| (r.kind == RefKind::Branch, r.engine_name.clone())).collect();
+    kinds.sort();
+    assert_eq!(kinds, [(false, "base".to_owned()), (true, common::branch())], "the tag base and the branch of this host, no other ref");
     let entry = &the_branch(&app, store);
     assert_eq!(entry.kind, RefKind::Branch);
     assert!(entry.damaged.is_none(), "{:?}", entry.damaged);

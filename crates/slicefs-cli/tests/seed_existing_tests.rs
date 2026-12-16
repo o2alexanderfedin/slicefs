@@ -259,6 +259,8 @@ fn the_same_tree_note_names_only_a_live_tag() {
     let fresh = metadata::names::Fresh { ms: 1_700_000_000_000, rand: [3; 10] };
     map.fork_temp(tag_b.commit_key(), &tag_b, None, fresh).unwrap();
     slicefs_cli::roots::clone(&app, &store, "b", Some("copy"), RefKind::Branch, false).unwrap();
+    let copy = refs(&app, &store).into_iter().find(|r| r.engine_name == "copy").unwrap();
+    assert!(copy.head.snap.is_none(), "a branch clone has no snapshot object");
     slicefs_cli::roots::delete(&app, &store, "b", false, false).unwrap();
     let kinds = |all: &[RefInfo]| [RefKind::Branch, RefKind::Tag, RefKind::Pin, RefKind::Temp].map(|k| of_kind(all, k).len());
     assert_eq!(kinds(&refs(&app, &store)), [1, 1, 1, 1]);
