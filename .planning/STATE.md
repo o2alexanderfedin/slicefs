@@ -2,12 +2,10 @@
 gsd_state_version: "1.0"
 milestone: v2.7
 milestone_name: Stable format, seed CLI and faster reads
-current_phase_name: roadmap has Phases 52-56; Phase 52 is first
 status: planning
 stopped_at: Completed 53-13-PLAN.md
 last_updated: "2026-12-16T07:55:13.043Z"
 last_activity: 2026-12-15
-last_activity_desc: Roadmap created for milestone v2.7
 state_head: b071edaa5289dcc658bd5098da222124cd6e24c8
 progress:
   total_phases: 5
