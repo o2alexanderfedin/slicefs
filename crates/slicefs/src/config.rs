@@ -27,8 +27,9 @@ pub struct HostConfig {
     /// `machine_id_file`: the file that names the machine id when the system
     /// has none.
     pub machine_id_file: Option<PathBuf>,
-    /// `pools`: reuse the zstd contexts of the stores (`None`: on). Off is
-    /// for A/B runs: each object gets a new context.
+    /// `pools`: reuse memory between requests: the zstd contexts and the
+    /// read buffers of the stores (`None`: on). Off is for A/B runs: each use
+    /// gets a new context or buffer.
     pub pools: Option<bool>,
 }
 

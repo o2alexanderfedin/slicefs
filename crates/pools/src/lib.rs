@@ -623,8 +623,8 @@ impl<P: BufferPool> BufferPool for Poison<P> {
         self.inner.take(min_len)
     }
 
-    fn give(&self, buf: Vec<u8>) {
-        let _ = self.byte;
+    fn give(&self, mut buf: Vec<u8>) {
+        buf.fill(self.byte);
         self.inner.give(buf);
     }
 
