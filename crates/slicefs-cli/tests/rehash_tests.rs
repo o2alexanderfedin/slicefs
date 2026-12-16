@@ -21,7 +21,8 @@ use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::content::{self, FORMAT, REHASH_TMP_DIR};
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::header::{self, HASH_SHA256_FLAG, HASH_SHA256_RELEASE};
-use slicefs_cli::rehash::{rehash_report_with, run_rehash, RehashArgs, Step, HOLDER_BRANCH};
+use slicefs_cli::rehash::{rehash_report_with, run_rehash, RehashArgs, Step};
+use slicefs_cli::rehash::holder_branch;
 use slicefs_cli::test_flow::create_seed_clone_with;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
@@ -157,7 +158,8 @@ fn dump_root(store: &Path, root: &ObjectKey) -> BTreeMap<String, String> {
 fn kept(store: &Path) -> Vec<RefInfo> {
     let app = common::app(None);
     let all = slicefs_cli::open::ref_map(&app, store).unwrap().list(&[RefKind::Branch, RefKind::Tag, RefKind::Pin, RefKind::Temp]).unwrap();
-    all.into_iter().filter(|i| i.engine_name != HOLDER_BRANCH).collect()
+    let holder = holder_branch(node(store));
+    all.into_iter().filter(|i| i.engine_name != holder).collect()
 }
 
 /// The commit objects that the store keeps: the head commit first (a store
@@ -2073,7 +2075,7 @@ fn copy_and_compare(store: &Path, paths: &[&str]) -> PathBuf {
     assert!(is_done(&dst));
     assert!(!dst.join(REHASH_TMP_DIR).exists());
     assert_eq!(kept_names(&dst), kept_names(store), "the same kept refs");
-    assert!(all_refs(&dst).iter().all(|(_, n)| n != HOLDER_BRANCH), "no holder branch: {:?}", all_refs(&dst));
+    assert!(!holder_left(&dst), "no holder branch: {:?}", all_refs(&dst));
     assert!(live_tags(&dst).iter().all(|t| *t == 0x12), "every live id has the SHA-256 tag");
     let (old, new) = (ref_dumps(store), ref_dumps(&dst));
     for (id, o) in &old {
@@ -2106,7 +2108,8 @@ fn a_new_empty_store_copies_to_an_empty_store() {
     assert_eq!(tree(&store), files, "the source is the same, byte for byte");
     assert!(is_done(&dst));
     assert!(header::parse(&dst, &marker(&dst)).unwrap().hash() == Some("sha256"), "{}", marker(&dst));
-    assert_eq!(all_refs(&dst), Vec::<(RefKind, String)>::new(), "no ref, and no holder branch");
+    assert_eq!(all_refs(&dst), Vec::<(RefKind, String)>::new(), "no ref");
+    assert!(!holder_left(&dst), "the holder (with no commit) is deleted");
     slicefs_cli::roots::list(&app, &dst, None, false).unwrap();
     slicefs_cli::stats::run_stats(&app, &dst, false).unwrap();
     slicefs_cli::scrub::run_scrub(&app, &dst, false).unwrap();
@@ -2250,4 +2253,73 @@ fn a_store_with_mixed_refs_and_a_host_branch_copies() {
     let host = kept(&dst).into_iter().find(|i| i.engine_name == common::branch()).unwrap();
     let host_src = kept(&store).into_iter().find(|i| i.engine_name == common::branch()).unwrap();
     assert_eq!(ref_file_bytes(&dst, &host, "host.bin"), ref_file_bytes(&store, &host_src, "host.bin"));
+}
+
+/// True when the copy `dst` has a live record of its holder branch
+/// ([`holder_branch`]), also one with no commit (that no listing of refs
+/// shows).
+fn holder_left(dst: &Path) -> bool {
+    let app = common::app(None);
+    let refs = slicefs_cli::open::copy_ref_map(&app, dst).unwrap();
+    refs.store().branch_leased(&holder_branch(node(dst))).is_ok()
+}
+
+/// A crash after the done tag leaves the holder branch in a done copy. The
+/// copy opens (`scrub`, `root list`), and the holder is no ref of it. An
+/// expiry pass removes the holder (it is expired from its start); in a second
+/// copy, a rerun of the same command removes it.
+#[test]
+fn a_holder_left_by_a_crash_after_the_done_tag_goes_away() {
+    let app = common::app(None);
+    let dir = tag_only_store();
+    let store = dir.path().join("store");
+    let crash = |dst: &Path| {
+        let a = RehashArgs { stop_after: Some(Step::Done), ..args(&store, dst, "sha256", false) };
+        let e = err_text(rehash_report_with(&app, &a, &mut |_| {}));
+        assert!(e.contains("test hook"), "{e}");
+        assert!(is_done(dst));
+        assert!(holder_left(dst), "the crash leaves the holder");
+        slicefs_cli::scrub::run_scrub(&app, dst, false).unwrap();
+        slicefs_cli::roots::list(&app, dst, None, false).unwrap();
+        assert_eq!(kept_names(dst), kept_names(&store), "the holder is no ref of the copy");
+    };
+
+    // An expiry pass, at a fixed time after the start of the holder.
+    let dst = copy_path(&store);
+    crash(&dst);
+    let refs = slicefs_cli::open::ref_map_for_write(&app, &dst).unwrap();
+    slicefs_cli::expiry::sweep(&refs, 4_000_000_000).unwrap();
+    drop(refs);
+    assert!(!holder_left(&dst), "the expiry pass removes the holder");
+
+    // A rerun of the same command.
+    let dst2 = dir.path().join("second-copy");
+    crash(&dst2);
+    let report = rehash_report_with(&app, &args(&store, &dst2, "sha256", false), &mut |_| {}).unwrap();
+    assert!(report.contains("is done already"), "{report}");
+    assert!(!holder_left(&dst2), "the rerun removes the holder");
+}
+
+/// A temporary branch whose write log has requests that no commit has (a
+/// temporary mount that did not end cleanly) refuses the dry-run and the
+/// real run: the copy would lose those writes. The text says how to keep or
+/// delete the branch.
+#[test]
+fn a_temporary_branch_with_log_records_is_refused() {
+    let dir = tag_only_store();
+    let store = dir.path().join("store");
+    let temp = temp_with_data(&store, None, 20);
+    let fs = open_fs_on(&store, &temp.engine_name);
+    // A logged request, as a mount runs it, and no commit.
+    let r = slicefs_cli::handlers::handle_mkdir(&fs, 1, "not-in-a-root", 0o040_755, 0o022, 0, 0);
+    assert!(matches!(r, slicefs_cli::handlers::EntryResult::Ok(..)));
+    fs.meta().flush_wal().unwrap();
+    fs.meta().shutdown_wal().unwrap();
+    fs.content().close().unwrap();
+    drop(fs);
+    let name = temp.engine_name.clone();
+    let parts = ["has requests that no commit has", "slicefs root keep", "slicefs root delete", name.as_str()];
+    for dry_run in [true, false] {
+        assert_refused_and_unchanged(&store, &parts, || refused(&store, "sha256", dry_run));
+    }
 }

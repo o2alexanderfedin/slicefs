@@ -61,7 +61,7 @@
 //!    `--branch` names, default this host), whose head is the new head
 //!    commit, with the note of the old branch. Its engine commit holds every
 //!    copied object. A source with no head has its switch on the temporary
-//!    branch [`HOLDER_BRANCH`] instead, whose head is the new commit of the
+//!    branch [`holder_branch`] instead, whose head is the new commit of the
 //!    first ref. A crash leaves the commit; the copy is still not done.
 //!    An unfinished copy has a header, objects, and no commit of the branch.
 //!
@@ -75,9 +75,9 @@
 //!    crash leaves some of the refs; the copy is not done.
 //! 5. The tag `sys/rehash-done`, made last (it is durable when it exists).
 //!    From here `<dst>` opens like any store.
-//! 6. `rehash-tmp` is removed, [`HOLDER_BRANCH`] (if there is one) is
+//! 6. `rehash-tmp` is removed, [`holder_branch`] (if there is one) is
 //!    deleted, and the report is made. A crash before the delete leaves
-//!    [`HOLDER_BRANCH`]; it is expired, so the next expiry pass of the copy
+//!    [`holder_branch`]; it is expired, so the next expiry pass of the copy
 //!    removes it.
 //!
 //! The same command again after a crash at any step finishes the job: the
@@ -318,9 +318,17 @@ pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args:
         )
         .into());
     }
-    if let Some(name) = branch_with_writer(app, src)? {
-        return Err(msg_src_busy(src, &format!("the branch {name} has a writer: a mount holds it, or a mount did not end cleanly; end the mount, or mount and unmount the store once")).into());
+    if let Some((name, kind)) = branch_with_writer(app, src)? {
+        let fix = match kind {
+            // No mount opens a temporary branch again.
+            RefKind::Temp => format!("end the mount; after a mount that did not end cleanly, keep the temporary branch with slicefs root keep {name}, or delete it with slicefs root delete {name}"),
+            _ => "end the mount, or mount and unmount the store once".to_owned(),
+        };
+        return Err(msg_src_busy(src, &format!("the branch {name} has a writer: a mount holds it, or a mount did not end cleanly; {fix}")).into());
     }
+    // The holder of a run of rehash into this store, when this store is a
+    // copy: it is no ref of the store (see `holder_branch`).
+    let holder = src_header.as_ref().and_then(header::Header::node).map(holder_branch);
     // Every live commit is held from here to the end of the run, and a thread
     // renews each hold. The host-local store lock above does not stop a
     // collector on another machine (an S3 store), and a ref that is moved or
@@ -328,11 +336,26 @@ pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args:
     // Phase 41 review). The refs are listed before the head is read, so the
     // head is one of the held commits.
     let refs_src = crate::open::ref_map(app, src)?;
-    let infos = list_kept(&refs_src)?;
+    let infos = list_kept(&refs_src, holder.as_deref())?;
     let held = hold_live(app, src, &infos)?;
-    let state = crate::branch_read::read_branch(app, src, &app.branch()?).map_err(|e| format!("failed to load the branch: {e}"))?;
+    let host = app.branch()?;
+    let state = crate::branch_read::read_branch(app, src, &host).map_err(|e| format!("failed to load the branch: {e}"))?;
     if state.pending > 0 {
         return Err(msg_src_busy(src, "the write log has requests that no commit has; mount and unmount the store once").into());
+    }
+    // A write log of another branch on this machine: a temporary branch of a
+    // mount that did not end cleanly can hold acknowledged writes that no
+    // commit has. The copy would lose them, so they refuse the run.
+    for info in infos.iter().filter(|i| branch_space(i.kind) && i.engine_name != host) {
+        let name = crate::roots::printable(&info.engine_name);
+        let pending = crate::branch_read::read_branch(app, src, &info.engine_name).map_err(|e| format!("failed to load the branch {name}: {e}"))?.pending;
+        if pending > 0 {
+            let fix = match info.kind {
+                RefKind::Temp => format!("keep the temporary branch with slicefs root keep {name}, or delete it with slicefs root delete {name}"),
+                _ => format!("mount and unmount the branch {name} once"),
+            };
+            return Err(msg_src_busy(src, &format!("the write log of the branch {name} has requests that no commit has; {fix}")).into());
+        }
     }
     // A store with no branch of this host (a seed makes a tag only) has no
     // head: the run copies its refs, and the copy has no branch either.
@@ -354,9 +377,12 @@ pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args:
     }
     let dst = dst.expect("a real run has a dst");
     let node = src_header.as_ref().and_then(header::Header::node).ok_or("the store header has no node line")?;
+    let holder = holder_branch(node);
     let kind = classify_dst(app, dst, src, node, target, target_profile, tree_salt)?;
     hook(args, Step::Checked)?;
     if let Dst::Done = kind {
+        // A crash after the done tag can leave the holder: remove it now.
+        delete_holder(app, dst, &holder);
         return Ok(format!(
             "The copy in {} is done already (the tag {} is there); it is not changed. Remove it first to copy again.",
             dst.display(),
@@ -377,7 +403,7 @@ pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args:
     // Steps 3 to 6. An error that is not a test-hook stop (a crash leaves
     // its files) removes the temp files of the run, best effort: the error
     // of the run is the one returned.
-    let r = copy_and_switch(app, args, dst, target, target_profile, &cs_src, &old, head.as_ref(), &state.note, &refs_src, &infos, tree_salt, progress);
+    let r = copy_and_switch(app, args, dst, target, target_profile, &cs_src, &old, head.as_ref(), &state.note, &holder, &refs_src, &infos, tree_salt, progress);
     if let Err(e) = &r
         && !e.is::<HookStop>()
         && !e.is::<DstBusy>()
@@ -561,21 +587,21 @@ fn branch_space(kind: RefKind) -> bool {
     matches!(kind, RefKind::Branch | RefKind::Temp)
 }
 
-/// The kept refs of `refs`, in the order of their IDs. A listing has no pack
-/// list of an engine commit (`RefInfo::head`): a run needs the name, the note
-/// and the commit object of a ref.
-/// The name of a branch of `src` that has a writer (a lease), or `None`. A
-/// temporary branch counts: a mount that runs holds one.
-fn branch_with_writer(app: &(impl StoreOpener + HostPlaces + Hashers), src: &Path) -> Result<Option<String>, Error> {
+/// The name and the kind of a branch of `src` that has a writer (a lease), or
+/// `None`. A temporary branch counts: a mount that runs holds one.
+fn branch_with_writer(app: &(impl StoreOpener + HostPlaces + Hashers), src: &Path) -> Result<Option<(String, RefKind)>, Error> {
     let refs = crate::open::ref_map(app, src)?;
     let branches = refs.list(&[RefKind::Branch, RefKind::Temp])?;
-    Ok(branches.iter().find(|info| refs.is_leased(info)).map(|info| crate::roots::printable(info.props.name.as_deref().unwrap_or(&info.engine_name))))
+    Ok(branches.iter().find(|info| refs.is_leased(info)).map(|info| (crate::roots::printable(info.props.name.as_deref().unwrap_or(&info.engine_name)), info.kind)))
 }
 
-/// The kept refs of `refs`: every ref except [`HOLDER_BRANCH`], the holder of
-/// a run of rehash (in a copy that is not done, or one that a crash left).
-fn list_kept(refs: &RefMap) -> Result<Vec<RefInfo>, Error> {
-    Ok(refs.list(&KEPT)?.into_iter().filter(|i| i.engine_name != HOLDER_BRANCH).collect())
+/// The kept refs of `refs`, in the order of their IDs: every ref except
+/// `holder` (the [`holder_branch`] of a run of rehash, in a copy that is not
+/// done, or one that a crash left). A listing has no pack list of an engine
+/// commit (`RefInfo::head`): a run needs the name, the note and the commit
+/// object of a ref.
+fn list_kept(refs: &RefMap, holder: Option<&str>) -> Result<Vec<RefInfo>, Error> {
+    Ok(refs.list(&KEPT)?.into_iter().filter(|i| Some(i.engine_name.as_str()) != holder).collect())
 }
 
 /// The engine names (branch or tag space, then the name) of the refs of `after`
@@ -596,11 +622,21 @@ fn changed_refs(before: &[RefInfo], after: &[RefInfo]) -> Vec<String> {
 
 /// Step 4b: make every kept ref of the source except the branch of the switch
 /// in the copy. The refs take the packs of the branch `holder` of the copy
-/// (the branch of the switch). Gives the count of refs done (made, or made by
+/// (the branch of the switch); `tmp_holder` (the [`holder_branch`] of the
+/// copy) is no ref of the source. Gives the count of refs done (made, or made by
 /// an earlier run). A name that is in the copy with another commit or other
 /// properties refuses the run, and so does a kept ref in the copy that the
 /// source does not have: the directory is not a copy of this source.
-fn copy_refs(app: &(impl StoreOpener + Hashers), args: &RehashArgs<'_>, dst: &Path, holder: &Holder, infos: &[RefInfo], commit_map: &HashMap<ObjectKey, ObjectKey>) -> Result<u64, Error> {
+#[allow(clippy::too_many_arguments, reason = "the steps of one run share this state; a struct would only rename it")]
+fn copy_refs(
+    app: &(impl StoreOpener + Hashers),
+    args: &RehashArgs<'_>,
+    dst: &Path,
+    holder: &Holder,
+    tmp_holder: &str,
+    infos: &[RefInfo],
+    commit_map: &HashMap<ObjectKey, ObjectKey>,
+) -> Result<u64, Error> {
     let refs_dst = crate::open::copy_ref_map(app, dst)?;
     // The holder of the host branch is the copy of that branch; a
     // temporary holder is no ref of the source.
@@ -634,7 +670,7 @@ fn copy_refs(app: &(impl StoreOpener + Hashers), args: &RehashArgs<'_>, dst: &Pa
         // A ref of the copy that the source does not have (an earlier run made
         // it, then it was deleted in the source): the copy would keep it.
         let wanted: std::collections::HashSet<(bool, &str)> = infos.iter().map(|i| (branch_space(i.kind), i.engine_name.as_str())).collect();
-        let extra: Vec<String> = list_kept(&refs_dst)?
+        let extra: Vec<String> = list_kept(&refs_dst, Some(tmp_holder))?
             .into_iter()
             .filter(|i| !wanted.contains(&(branch_space(i.kind), i.engine_name.as_str())))
             .map(|i| format!("{} {}", i.kind.name(), i.engine_name))
@@ -657,12 +693,16 @@ fn copy_refs(app: &(impl StoreOpener + Hashers), args: &RehashArgs<'_>, dst: &Pa
 }
 
 /// The engine name of the branch of the switch in a copy of a source with no
-/// head (no branch of this host): a temporary branch with a fixed name that
-/// is no kept ref ([`list_kept`]), so the copy has the refs of the source
-/// only. The name is fixed: its lease
-/// is the fence of a second run into the same copy, as the branch of this
-/// host is for a source with a head. A done run deletes it.
-pub const HOLDER_BRANCH: &str = "tmp/rehash";
+/// head (no branch of this host): the temporary branch `tmp/<uuid>` whose
+/// UUID is the node ID of the store (a copy has the node ID of its source).
+/// It is no kept ref ([`list_kept`]), so the copy has the refs of the source
+/// only. The name is fixed for a store: its lease is the fence of a second
+/// run into the same copy, as the branch of this host is for a source with a
+/// head. A done run deletes it. The name has the form of each temporary
+/// branch (`tmp/<uuid>`), and its note has the same ID.
+pub fn holder_branch(node: [u8; 16]) -> String {
+    format!("tmp/{}", metadata::names::RefId(node))
+}
 
 /// The branch of `<dst>` that the switch commits. Its last commit holds every
 /// copied object, and the other refs take its packs.
@@ -671,23 +711,24 @@ struct Holder {
     branch: String,
     /// The note of its commit.
     note: Vec<u8>,
-    /// True for [`HOLDER_BRANCH`]: it is deleted when the copy is done.
+    /// True for the [`holder_branch`]: it is deleted when the copy is done.
     temp: bool,
 }
 
 impl Holder {
     /// The branch of the switch: the branch of this host with the note of the
     /// branch of the source when the source has a head, else
-    /// [`HOLDER_BRANCH`] with the note of a temporary branch that has
+    /// [`holder_branch`] with the note of a temporary branch that has
     /// expired (an expiry pass removes one that a crash left).
-    fn of(app: &impl HostPlaces, head: Option<&Head>, note: &[u8]) -> Result<Holder, Error> {
+    fn of(app: &impl HostPlaces, head: Option<&Head>, note: &[u8], holder: &str) -> Result<Holder, Error> {
         if head.is_some() {
             return Ok(Holder { branch: app.branch()?, note: note.to_vec(), temp: false });
         }
+        let id = holder.strip_prefix("tmp/").and_then(metadata::names::RefId::parse).ok_or("the holder name is not tmp/<uuid>")?;
         let now = crate::roots::Now::read();
-        let mut props = metadata::names::Props::new(now.fresh()?.id(), RefKind::Temp, now.secs);
+        let mut props = metadata::names::Props::new(id, RefKind::Temp, now.secs);
         props.expires = Some(now.secs);
-        Ok(Holder { branch: HOLDER_BRANCH.to_owned(), note: props.encode()?, temp: true })
+        Ok(Holder { branch: holder.to_owned(), note: props.encode()?, temp: true })
     }
 }
 
@@ -708,6 +749,7 @@ fn copy_and_switch(
     old: &Old,
     head: Option<&Head>,
     note: &[u8],
+    tmp_holder: &str,
     refs_src: &RefMap,
     infos: &[RefInfo],
     tree_salt: Option<[u8; 32]>,
@@ -718,7 +760,7 @@ fn copy_and_switch(
     // `--local-dir` the copy has a folder of its own there, as each store has
     // (`HostPlaces::journal_dir`), so its journal never meets the journal of
     // the source, which has the same branch name.
-    let holder = Holder::of(app, head, note)?;
+    let holder = Holder::of(app, head, note, tmp_holder)?;
     let branch = &holder.branch;
     let (cs_dst, log) = match crate::open::open_copy_target(app, dst, branch, None) {
         Ok(opened) => opened,
@@ -793,13 +835,14 @@ fn copy_and_switch(
     // The other refs: each is made in the copy with its engine name and its
     // note as they are, at the new commit of its old commit. They take the
     // packs of the commit of the switch, which holds every copied object.
-    let refs_done = copy_refs(app, args, dst, &holder, infos, &commit_map)?;
+    let refs_done = copy_refs(app, args, dst, &holder, tmp_holder, infos, &commit_map)?;
     progress(&format!("rehash: refs: {refs_done} more refs copied"));
     hook(args, Step::Refs)?;
     // The source can change while the copy runs: a ref command takes no store
     // lock. The copy has the refs of the start of the run, so it is refused as
     // done when they are not the refs of the end.
-    let moved = changed_refs(infos, &list_kept(refs_src)?);
+    // The source and the copy have the same node ID, so the same holder name.
+    let moved = changed_refs(infos, &list_kept(refs_src, Some(tmp_holder))?);
     if !moved.is_empty() {
         return Err(format!(
             "rehash stopped: the refs of {} changed while the copy ran ({}). The copy in {} is not done and is refused at open; remove it and run the command again.",
@@ -821,7 +864,7 @@ fn copy_and_switch(
     cs_dst.close()?;
     drop(cs_dst);
     if holder.temp {
-        delete_holder(app, dst);
+        delete_holder(app, dst, &holder.branch);
     }
     let after = gc::store_usage(app, dst)?;
     let name = target.name();
@@ -838,14 +881,15 @@ fn copy_and_switch(
     Ok(lines.join("\n"))
 }
 
-/// Deletes the temporary holder [`HOLDER_BRANCH`] of the done copy `dst`, best
-/// effort: each copied ref holds its own packs. The engine delete also takes
-/// a holder with no commit (the copy of a store with no ref). The holder has
-/// expired from its start, so the next expiry pass of the copy removes one
-/// with a commit that is left here (a crash, or a failed delete).
-fn delete_holder(app: &(impl StoreOpener + Hashers), dst: &Path) {
+/// Deletes the temporary holder `holder` ([`holder_branch`]) of the done copy
+/// `dst`, best effort: each copied ref holds its own packs. The engine delete
+/// also takes a holder with no commit (the copy of a store with no ref), and
+/// a name that is not there is no error. The holder has expired from its
+/// start, so the next expiry pass of the copy removes one that is left here
+/// (a failed delete); a rerun on the done copy tries again.
+fn delete_holder(app: &(impl StoreOpener + Hashers), dst: &Path, holder: &str) {
     if let Ok(refs) = crate::open::copy_ref_map(app, dst) {
-        let _ = refs.store().delete_branch(HOLDER_BRANCH);
+        let _ = refs.store().delete_branch(holder);
     }
 }
 
