@@ -25,6 +25,12 @@ clean, scrub verifies the same object count as a clean run, the header has
 the target hash, `rehash-tmp` is gone, SRC is still byte-equal, and a mount
 of DST gives the same files.
 
+## Current result
+
+On 2026-12-16 the test ran 115 crash points: 106 pass and 9 fail. The
+source is correct at all points. The failures are in the copy, after the
+values are copied. Issue #686 lists them.
+
 ## How it works
 
 The stores are on [LazyFS](https://github.com/dsrhaslab/lazyfs) (release
