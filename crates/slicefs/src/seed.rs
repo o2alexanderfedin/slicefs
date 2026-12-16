@@ -110,7 +110,9 @@ pub struct SeedOptions {
     /// The folder of the scratch files of the walk: the sort runs of the
     /// names of a huge directory and the runs of the hard-link map (host
     /// scratch, removed when the seed ends). `None`: the folder
-    /// `slicefs-seed` in [`std::env::temp_dir`].
+    /// `slicefs-seed` in [`std::env::temp_dir`]. A tar view and the kept
+    /// nodes of a repeat use a new private folder for each run in this
+    /// folder, or in [`std::env::temp_dir`] itself when it is `None`.
     pub scratch: Option<PathBuf>,
     /// The most names of one directory that the walk holds in RAM; a
     /// directory with more names is sorted in scratch files. Each open
@@ -375,8 +377,20 @@ fn repeat<T>(
         true => chunk_store::Keep::Nodes,
         false => chunk_store::Keep::Nothing,
     };
-    let scratch = opts.scratch.clone().unwrap_or_else(|| std::env::temp_dir().join("slicefs-seed"));
-    let (node_io, files) = crate::open::hash_only_fronts(app, store, keep, &scratch)?;
+    // The kept nodes go into a folder that is new for this run, in
+    // `--scratch` or else in the temp folder itself (as for the tar view): no
+    // fixed shared folder. It has a unique name and mode 0700 (the default
+    // of `tempfile` is 0777 less the umask), and it is removed when `scratch`
+    // drops: at the end, also on an error. It is made before the fronts, so
+    // it drops after them.
+    let base = opts.scratch.clone().unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&base).map_err(|e| format!("seed: scratch folder {}: {e}", base.display()))?;
+    let scratch = tempfile::Builder::new()
+        .prefix("slicefs-seed-repeat-")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in(&base)
+        .map_err(|e| format!("seed: scratch folder in {}: {e}", base.display()))?;
+    let (node_io, files) = crate::open::hash_only_fronts(app, store, keep, scratch.path())?;
     let nodes = Arc::clone(node_io.store());
     let io = Arc::new(Mutex::new(node_io));
     let (commit, out) = build(&io, &files, note)?;

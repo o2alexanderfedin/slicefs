@@ -114,6 +114,7 @@ crates/object-core/src/extsort[.]rs@*@*@host-local@the run files of the external
 crates/slicefs/src/spill_map[.]rs@*@*@host-local@the run files of a spill map, host scratch
 crates/slicefs/src/tar/tree[.]rs@-|flush|read@*@host-local@the path log of the hard links of a tar walk, host scratch
 crates/slicefs/src/seed[.]rs@store_view@*@host-local@the scratch folder of the tar walk of a seed view (removed at the end), host scratch
+crates/slicefs/src/seed[.]rs@repeat@*@host-local@the private scratch folder of the kept nodes of a seed repeat (new for each run, mode 0700, removed at the end), host scratch
 crates/slicefs/src/roots[.]rs@tar_of_commit@tempfile::Builder::new[(][)][.]prefix[(]@host-local@the scratch folder of the tar walk of root tar (removed at the end), host scratch
 crates/storage-engine/src/snapshot[.]rs@*@*@host-local@the spool file and scratch files of a snapshot object build, host scratch
 crates/storage-engine/src/snap_make[.]rs@make_keeping@*@host-local@the spool file of the snapshot object of a commit, host scratch, read back and sent to the backend

@@ -199,6 +199,53 @@ fn a_tag_deleted_during_a_repeat_is_an_error() {
     assert!(!refs(&store).iter().any(|(_, name)| name == "rel"), "no tag rel: {:?}", refs(&store));
 }
 
+/// WR-05 of the Phase 53 review: a repeat keeps its nodes in a folder that
+/// is new for the run and private (mode 0700) in the scratch folder, and
+/// removes it at the end: after a success and after an error.
+#[test]
+fn a_repeat_keeps_its_nodes_in_a_private_folder_of_its_own() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+    let _dog = common::watchdog("a_repeat_keeps_its_nodes_in_a_private_folder_of_its_own", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let scratch = dir.path().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    create(&store, &[]);
+    let src = small_source(dir.path(), "src", 1);
+    seed_ok(&store, &src, "rel", &[]);
+    let app = common::app(None);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hook = {
+        let (scratch, seen) = (scratch.clone(), Arc::clone(&seen));
+        move || {
+            let entries: Vec<(String, u32)> = std::fs::read_dir(&scratch)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().permissions().mode() & 0o777)
+                })
+                .collect();
+            seen.lock().unwrap().push(entries);
+        }
+    };
+    let hooks = slicefs_cli::seed::SeedHooks { after_file: Some(Arc::new(hook)), ..slicefs_cli::seed::SeedHooks::default() };
+    let opts = slicefs_cli::seed::SeedOptions { name: "rel".to_owned(), hooks, scratch: Some(scratch.clone()), ..slicefs_cli::seed::SeedOptions::default() };
+    slicefs_cli::seed::run_seed_opts(&app, &store, &src, &opts).unwrap();
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(!seen.is_empty(), "the hook ran during the pass");
+    for entries in &seen {
+        assert_eq!(entries.len(), 1, "one folder of the run: {entries:?}");
+        assert!(entries[0].0.starts_with("slicefs-seed-repeat-"), "{entries:?}");
+        assert_eq!(entries[0].1, 0o700, "the folder is private: {entries:?}");
+    }
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0, "the folder is removed after a success");
+    let other = small_source(dir.path(), "other", 2);
+    let e = slicefs_cli::seed::run_seed_opts(&app, &store, &other, &opts).unwrap_err().to_string();
+    assert!(e.contains("is taken by another tree"), "{e}");
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0, "the folder is removed after an error");
+}
+
 /// #623: the same name with another tree is refused before any write.
 #[test]
 fn same_name_other_tree_is_refused_and_writes_nothing() {
