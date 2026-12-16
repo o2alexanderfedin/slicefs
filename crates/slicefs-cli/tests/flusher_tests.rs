@@ -87,6 +87,17 @@ fn wait_until(limit: Duration, f: impl Fn() -> bool) -> bool {
     true
 }
 
+/// Waits until `f` is true, with no time limit. It is for an event behind
+/// real CPU and I/O time (the sync of a commit before its gate wait, the
+/// splice of a step), which has no bound on a loaded machine (#471). The
+/// watchdog of the test stops a wait that does not end.
+fn wait_for(f: impl Fn() -> bool) {
+    while !f() {
+        // real time: event poll: a condition that another thread makes true
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Stops the flusher when the scope ends. On a failed assert it also lifts
 /// the budget, so a throttled writer leaves at its next slice and the scope
 /// join does not hang.
@@ -940,8 +951,11 @@ fn a_commit_that_finishes_during_the_destroy_work_ends_before_the_close() {
 /// The hook type of `test_set_rebase_hook`.
 type Hook = Arc<dyn Fn() + Send + Sync>;
 
-/// A rebase hook that parks its first call until `go` sends or drops (at
-/// most 30 s) and tells `parked` when it gets there. Later calls do not park.
+/// A rebase hook that parks its first call until `go` sends or drops, and
+/// tells `parked` when it gets there. Later calls do not park. The park has
+/// no time limit: a step that goes on by itself while the test still waits
+/// for a slow commit breaks the order that the test checks. Each test keeps
+/// `go` in its scope, so a failed assert drops it and the step goes on.
 fn park_first_rebase() -> (Hook, mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (parked_tx, parked_rx) = mpsc::channel::<()>();
     let (go_tx, go_rx) = mpsc::channel::<()>();
@@ -949,7 +963,7 @@ fn park_first_rebase() -> (Hook, mpsc::Receiver<()>, mpsc::Sender<()>) {
     let hook: Hook = Arc::new(move || {
         let Some((parked, go)) = park.lock().unwrap().take() else { return };
         let _ = parked.send(());
-        let _ = go.recv_timeout(Duration::from_secs(30));
+        let _ = go.recv();
     });
     (hook, parked_rx, go_tx)
 }
@@ -1102,20 +1116,24 @@ fn all_writers_throttled_while_a_commit_waits_flusher_in_a_step() {
         assert!(wait_until(WAIT, || fs.test_throttled_now() == 4), "the four writers wait in the throttle");
 
         fs.test_pause_flusher(false);
-        // The flusher's first step is in its I/O phase and holds the gate shared.
-        parked.recv_timeout(WAIT).expect("the flusher step is parked");
+        // The flusher's first step is in its I/O phase and holds the gate
+        // shared. Its splice is real I/O time: no time limit (#471).
+        parked.recv().expect("the flusher step is parked");
 
         let (commit_tx, commit_rx) = mpsc::channel();
         let fs_ref = &fs;
         s.spawn(move || {
             let _ = commit_tx.send(timed_commit(fs_ref, &fs_ref.commit_gate()).map(|_| ()).map_err(|e| e.to_string()));
         });
-        assert!(wait_until(Duration::from_secs(10), || fs.test_gate_exclusive_waiters() == 1),
-            "the commit is queued for the exclusive gate");
+        // Before its gate wait the commit syncs the content store (real I/O,
+        // 26 s once on a loaded machine), so the wait for the queued commit
+        // and the commit itself have no time limit (#471). The step stays
+        // parked until `go`, so the order does not depend on time.
+        wait_for(|| fs.test_gate_exclusive_waiters() == 1);
         assert!(commit_rx.try_recv().is_err(), "the commit has not returned while the step holds the gate");
 
         go.take();
-        let c = commit_rx.recv_timeout(Duration::from_secs(10)).expect("the commit returns within 10 s");
+        let c = commit_rx.recv().expect("the commit returns");
         assert!(c.is_ok(), "the commit is Ok: {c:?}");
         all_writers_ok(&rx, 4, Duration::from_secs(10));
         let st = fs.test_flusher_stats();
