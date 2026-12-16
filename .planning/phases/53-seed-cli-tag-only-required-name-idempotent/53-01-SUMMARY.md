@@ -16,9 +16,9 @@ affects: [53-03 seed tracer, seed pre-pass, tag name rules]
 actuals:
   tokens: 9570
   tasks: 3
-  commits: 6
+  commits: 8
 plan_head_before: 6b998c53df53f31fc6bbbcbc4939599b3e2d977d
-plan_head_after: 0fb2ecca82ff28363c5aa808b61a114db48d9ebf
+plan_head_after: be199c4c83041988e4691e7924ddc2fc7ebf1f57
 
 tech-stack:
   added: []
@@ -57,7 +57,7 @@ coverage:
     requirement: CLI-04
     verification:
       - kind: unit
-        ref: "cargo test -p chunk-store --lib hash_only (12 passed)"
+        ref: "cargo test -p chunk-store --lib hash_only (13 passed)"
         status: pass
   - id: D3
     description: "RefMap::look_tag gives Free, Tag with the decoded commit, or Taken; taken_tag agrees"
@@ -102,11 +102,15 @@ A hash-only `ChunkStore` front that gives the same object IDs as a writer front 
 | 2 GREEN | 7a9b35d8 | feat(53-01): ChunkStore::hash_only, writer IDs with no store write |
 | 3 RED | 8ff46c0b | test(53-01): RED tests of RefMap::look_tag |
 | 3 GREEN | 0fb2ecca | feat(53-01): RefMap::look_tag tells free, a live tag, or taken |
+| docs | f562ee66 | docs(53-01): summary of the hash-only front and look_tag plan |
+| follow-up | be199c4c | test(53-01): a kept object with changed bytes reads as Corrupt |
 
 ## Verification
 
-- `cargo test -p chunk-store --lib hash_only`: 12 passed. This includes `hash_only_ids_equal_a_writer_front_for_blake3_256` and `..._for_sha256` (the second test uses a 16/32/128 KiB profile).
-- `cargo test -p chunk-store --lib`: 68 passed.
+- `cargo test -p chunk-store --lib hash_only`: 13 passed. This includes `hash_only_ids_equal_a_writer_front_for_blake3_256` and `..._for_sha256` (the second test uses a 16/32/128 KiB profile).
+- `cargo test -p chunk-store --lib`: 68 passed (before the follow-up test).
+- `cargo check --workspace --all-targets`: clean, except for older warnings in the vendored fuser and one slicefs-cli test.
+- Coverage (floor 95.00) was not measured. These arms have no test: the directory-name retry of `Kept::new` and its error when all names are used, the clean-up of the temp file after a failed write, a read error other than NotFound, and in `look_tag` the NotFound-after-look, Missing/Corrupt and both Failed arms.
 - `cargo test -p metadata --test snapshot_tags_tests`: 11 passed, 4 of them `look_tag` tests.
 - `cargo test -p metadata` (all targets): exit 0, 319 passed, 0 failed.
 - `cargo clippy -p chunk-store -p metadata --all-targets -- -D warnings -D clippy::allow_attributes_without_reason`: clean.
@@ -123,6 +127,13 @@ Each task has a `test(53-01)` RED commit, then a `feat(53-01)` GREEN commit. The
 3. **[Rule 1 - behavior change, intended] `taken_tag` now agrees with `look_tag`.** If a tag's commit object is missing, corrupt or not a commit, `tag` and `clone_ref` now give `NameTaken`. Before, they gave a `Failed` error. A backend I/O error still gives an error.
 4. **[Process] Branch.** The commits are on `feature/53-seed-tag-only`, as the launch message says. The executor's agent-branch allow-list does not match this name. The protected-branch check passed.
 
+## Notes for plan 53-03
+
+- The caller must give `opts.scratch`, and it must be outside the store. `hash_only` makes that base directory if it is not there. It removes only its own `slicefs-hash-only-<pid>-<n>` directory.
+- A tombstoned tag name (a deleted tag in its grace time) is `Free` for `look_tag` until `Store::name_held` is added (53-03 Task 2).
+- `renew` on a hash-only front does nothing.
+- `seed.rs` calls `same_tree_tag`. For a tag whose commit object does not read, it now gets `None` and no error. The later publish then gives `NameTaken`.
+
 ## Known Stubs
 
 None.
@@ -133,4 +144,4 @@ None. The new file access is host scratch only (T-53-03, T-53-04 in the plan).
 
 ## Self-Check: PASSED
 
-Self-Check: PASSED. All 5 key files exist, and all 6 task commits are ancestors of HEAD.
+All 5 key files exist, and all task commits are ancestors of HEAD.
