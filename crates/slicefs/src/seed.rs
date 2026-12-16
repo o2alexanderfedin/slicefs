@@ -43,7 +43,7 @@ use object_core::extsort::{RecReader, SortCfg, SortedFile, Sorter, TmpDir, MERGE
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use chunk_store::{ChunkProfile, ObjectId};
-use metadata::names::{Props, RefError, RefId, RefKind};
+use metadata::names::{Props, RefError, RefId, RefKind, TagLook};
 use metadata::store::{DictMetadataStore, RefsInit};
 use crate::{Hashers, HostPlaces, OpenMode, StoreOpener};
 use slicefs_traits::key::ObjectKey;
@@ -427,6 +427,15 @@ pub(crate) fn new_root<T>(
     let note = props.encode()?;
     let engine_name = props.name.clone().unwrap_or_else(|| props.id.to_string());
     let refs = crate::open::ref_map(app, store)?;
+    // A given name is looked at before any writer opens (#623): a live tag
+    // of the name gets a hash-only build, which writes nothing.
+    if opts.name.is_some() {
+        match refs.look_tag(&engine_name)? {
+            TagLook::Free => {}
+            TagLook::Tag(info, theirs) => return repeat(app, store, opts, &engine_name, &info, &theirs, &note, build),
+            TagLook::Taken => return Err(RefError::NameTaken(engine_name).into()),
+        }
+    }
     let io = Arc::new(Mutex::new(crate::open::store_io_lean(app, store, snaps)?));
     let cs = Arc::clone(io.lock().unwrap().store());
     cs.wait_for_upload_slots()?;
@@ -476,6 +485,56 @@ pub(crate) fn new_root<T>(
         None => println!("{}", tag_line(&props.id, props.name.as_deref())),
     }
     Ok(out)
+}
+
+/// A seed or an import with the name of the live tag `info` (commit
+/// `theirs`), #623: `build` runs on the hash-only fronts of the store
+/// ([`crate::open::hash_only_fronts`]): no writer, no lease, no write to the
+/// store. The same tree prints the note of [`same_tree_note`] and the line of
+/// the tag, and nothing is made; another tree is the error of
+/// [`taken_text`].
+#[allow(clippy::too_many_arguments, reason = "the parts of new_root that a repeat needs")]
+fn repeat<T>(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
+    store: &Path,
+    opts: &SeedOptions,
+    engine_name: &str,
+    info: &metadata::names::RefInfo,
+    theirs: &metadata::commit::Commit,
+    note: &[u8],
+    build: impl FnOnce(&Arc<Mutex<metadata::store_io::StoreIo>>, &Content, &[u8]) -> SeedResult<(ObjectKey, T)>,
+) -> SeedResult<T> {
+    // A tar view puts nodes of kind 1 and reads them back; file chunks are
+    // never read back.
+    let keep = match opts.tar_view {
+        true => chunk_store::Keep::Nodes,
+        false => chunk_store::Keep::Nothing,
+    };
+    let scratch = opts.scratch.clone().unwrap_or_else(|| std::env::temp_dir().join("slicefs-seed"));
+    let (node_io, files) = crate::open::hash_only_fronts(app, store, keep, &scratch)?;
+    let nodes = Arc::clone(node_io.store());
+    let io = Arc::new(Mutex::new(node_io));
+    let (commit, out) = build(&io, &files, note)?;
+    // The commit object is in the node front, which keeps every object.
+    let made = metadata::commit::Commit::decode(&nodes.read(&ObjectId(commit.0))?)?;
+    if made.tree != theirs.tree {
+        return Err(taken_text(engine_name).into());
+    }
+    eprintln!("{}", same_tree_note(engine_name));
+    println!("{}", tag_line(&info.id, info.props.name.as_deref()));
+    Ok(out)
+}
+
+/// The note of a seed or an import whose name is a tag of the same tree:
+/// nothing was made (#623).
+fn same_tree_note(engine_name: &str) -> String {
+    format!("note: tag {} exists with the same tree; nothing was made", crate::roots::printable(engine_name))
+}
+
+/// The error of a seed or an import whose name is a tag of another tree
+/// (#623).
+fn taken_text(engine_name: &str) -> String {
+    format!("tag {} is taken by another tree", crate::roots::printable(engine_name))
 }
 
 /// The note line of the base lookup of `--dedup-from` (D-9, plan 49-16):
@@ -560,7 +619,9 @@ fn fill(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, io: &Arc<Mutex
 
     // The tar view (D-1 of Phase 49): the canonical tar of the tree that was
     // just stored, made before the commit, so the commit object links it.
-    if opts.tar_view {
+    // A hash-only content front keeps no file content, which the view
+    // reads: a repeat compares the trees only (see `repeat`).
+    if opts.tar_view && !cs.is_hash_only() {
         // Its scratch folder is new for this run, in `--scratch` or else in
         // the temp folder itself: no fixed shared folder is made for it.
         let base = opts.scratch.clone().unwrap_or_else(std::env::temp_dir);

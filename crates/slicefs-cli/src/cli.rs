@@ -158,8 +158,8 @@ pub struct Cli {
 
     /// A TOML file with configuration keys (see docs/user/config.md). A flag
     /// wins over the variable `SLICEFS_*` of its key, and the variable wins
-    /// over the file. The store format options (`--hash`, `--chunk-profile`,
-    /// `--boundary-salt`) are not keys.
+    /// over the file. The store settings (hash, chunk profile, boundary
+    /// salt; see `slicefs store create`) are not keys.
     #[arg(long, global = true, value_name = "FILE")]
     pub config: Option<std::path::PathBuf>,
 
@@ -360,47 +360,22 @@ pub enum Cmd {
 
     /// Seed a source directory tree into a SliceFS block store.
     ///
-    /// Make the store first with `slicefs store create`. A seed into a path
-    /// with no store also makes the store, with the same options.
+    /// Make the store first with `slicefs store create`, which sets the store
+    /// settings (hash, chunk profile, boundary salt). The seed always makes
+    /// the tag of `--name`.
     Seed {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
         /// Source directory to ingest.
         source_dir: PathBuf,
-        /// Hash of the IDs of the objects of a new store (`blake3-256` or
-        /// `sha256`). Default: the hash that the store records (blake3-256
-        /// for a new store). The hash of a store is fixed when the store is
-        /// made; a store with another hash is refused. `slicefs rehash`
-        /// copies a store to another hash.
-        #[arg(long, value_name = "NAME", value_parser = crate::content::parse_hash)]
-        hash: Option<String>,
-        /// The FastCDC chunk sizes of a new store: MIN/AVG/MAX in KiB,
-        /// powers of two, MAX at most 16384 (16 MiB; for example 16/64/256). Default
-        /// 4/8/32. The profile is fixed when the store is made, so a store
-        /// with another profile is refused.
-        #[arg(long, value_name = "MIN/AVG/MAX", value_parser = crate::content::parse_chunk_profile)]
-        chunk_profile: Option<ChunkProfile>,
-        /// A per-store salt for the cut points of the metadata trees of a
-        /// new store: `random` (32 bytes from /dev/urandom) or 64 lowercase
-        /// hex digits. Default: no salt, so equal metadata gives equal tree
-        /// nodes in every store. The salt is fixed when the store is made;
-        /// an existing store refuses another salt.
-        #[arg(long, value_name = "random|HEX", value_parser = crate::content::parse_boundary_salt)]
-        boundary_salt: Option<SaltOpt>,
-        /// Test hook: a line to add to the header of a new store, for example
-        /// `incompat test-new-feature r-test`. Repeat it for more lines. The
-        /// scripts use it to make a store with an unknown feature flag.
-        #[arg(long = "format-line", value_name = "LINE", hide = true)]
-        format_line: Vec<String>,
-        /// The name of the tag that the seed makes. A seed into a store with
-        /// data always makes a new tag (a new root, with no parent); with this
-        /// option a seed into a new store makes a tag too, not the branch of
-        /// this host. With no name the tag is named by the text of its ID. A
-        /// name that a tag of the same tree has already is a success: the
-        /// seed prints the ID of that tag. Any other taken name is refused,
-        /// and no tag is made.
+        /// The name of the tag that the seed makes (a new root, with no
+        /// parent). A repeat with the same name and the same tree makes
+        /// nothing and exits 0. The same name with another tree is refused
+        /// with exit 1, and nothing is written. A new name of a tree that a
+        /// tag has already makes the new tag and names the oldest such tag
+        /// in a note.
         #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
-        name: Option<String>,
+        name: String,
         /// A ref (a tag, or a branch whose head a seed made) whose snapshot
         /// object the seed reads to find objects of the store again (dedup).
         /// Repeat it for more refs, newest first. Default: none. A ref with no
@@ -1062,21 +1037,31 @@ mod tests {
 
     #[test]
     fn test_seed() {
-        let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src"]).unwrap();
+        let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--name", "n"]).unwrap();
         match cli.command {
-            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line, name, dedup_from, jobs, tar_view } => {
+            Cmd::Seed { store, source_dir, name, dedup_from, jobs, tar_view } => {
                 assert!(jobs.is_none(), "no --jobs: the default count");
                 assert!(!tar_view, "no --tar-view: no view");
-                assert!(format_line.is_empty(), "no --format-line: the header has no extra line");
-                assert!(name.is_none(), "no --name: a new store gets the branch of this host");
+                assert_eq!(name, "n");
                 assert!(dedup_from.is_empty(), "no --dedup-from: no dedup bases");
                 assert_eq!(store, PathBuf::from("/data"));
                 assert_eq!(source_dir, PathBuf::from("/src"));
-                assert!(hash.is_none(), "no --hash: keep the store's recorded hash");
-                assert!(chunk_profile.is_none(), "no --chunk-profile: keep the store's recorded profile");
-                assert!(boundary_salt.is_none(), "no --boundary-salt: no salt for a new store, the recorded one otherwise");
             }
             _ => panic!("expected Seed"),
+        }
+    }
+
+    /// #623: `seed` needs `--name`, and it has no store settings: those are
+    /// set by `store create` only.
+    #[test]
+    fn test_seed_needs_a_name_and_takes_no_store_settings() {
+        let err = Cli::try_parse_from(["slicefs", "seed", "/data", "/src"]).map(|_| ()).expect_err("no --name");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        assert!(err.to_string().contains("--name <NAME>"), "{err}");
+        for flag in [["--hash", "sha256"], ["--chunk-profile", "16/64/256"], ["--boundary-salt", "random"], ["--format-line", "x"]] {
+            let args = [&["slicefs", "seed", "/data", "/src", "--name", "n"][..], &flag[..]].concat();
+            let err = Cli::try_parse_from(args).map(|_| ()).expect_err(flag[0]);
+            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{}", flag[0]);
         }
     }
 
@@ -1087,7 +1072,7 @@ mod tests {
         let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--name", "-rel", "--dedup-from", "t2", "--dedup-from", "t1"]).unwrap();
         match cli.command {
             Cmd::Seed { name, dedup_from, .. } => {
-                assert_eq!(name.as_deref(), Some("-rel"));
+                assert_eq!(name, "-rel");
                 assert_eq!(dedup_from, ["t2", "t1"]);
             }
             _ => panic!("expected Seed"),
@@ -1097,7 +1082,7 @@ mod tests {
     /// `seed --tar-view` is a switch (D-1 of Phase 49).
     #[test]
     fn test_seed_tar_view() {
-        match Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--tar-view"]).unwrap().command {
+        match Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--name", "n", "--tar-view"]).unwrap().command {
             Cmd::Seed { tar_view, .. } => assert!(tar_view),
             _ => panic!("expected Seed"),
         }
@@ -1127,7 +1112,7 @@ mod tests {
     /// `seed --jobs` takes a count of at least 1; 0 is refused at parse.
     #[test]
     fn test_seed_jobs() {
-        let jobs = |args: &[&str]| match Cli::try_parse_from([&["slicefs", "seed", "/data", "/src"][..], args].concat()).unwrap().command {
+        let jobs = |args: &[&str]| match Cli::try_parse_from([&["slicefs", "seed", "/data", "/src", "--name", "n"][..], args].concat()).unwrap().command {
             Cmd::Seed { jobs, .. } => jobs,
             _ => panic!("expected Seed"),
         };
@@ -1135,10 +1120,10 @@ mod tests {
         assert_eq!(jobs(&["--jobs", "1"]), Some(1));
         assert_eq!(jobs(&[]), None);
         for bad in ["0", "x"] {
-            let err = Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--jobs", bad]).map(|_| ()).expect_err(bad);
+            let err = Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--name", "n", "--jobs", bad]).map(|_| ()).expect_err(bad);
             assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
         }
-        assert!(Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--jobs", "-1"]).is_err(), "a negative count is refused");
+        assert!(Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--name", "n", "--jobs", "-1"]).is_err(), "a negative count is refused");
     }
 
     /// `--hash` takes a known hash name; an unknown one is refused with the
@@ -1150,46 +1135,44 @@ mod tests {
             Cmd::Mount { hash, .. } => assert_eq!(hash.as_deref(), Some("blake3-256")),
             _ => panic!("expected Mount"),
         }
-        let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--hash", "blake3-256"]).unwrap();
+        let cli = Cli::try_parse_from(["slicefs", "store", "create", "/data", "--hash", "blake3-256"]).unwrap();
         match cli.command {
-            Cmd::Seed { hash, .. } => assert_eq!(hash.as_deref(), Some("blake3-256")),
-            _ => panic!("expected Seed"),
+            Cmd::Store { cmd: StoreCmd::Create { hash, .. } } => assert_eq!(hash.as_deref(), Some("blake3-256")),
+            _ => panic!("expected Store Create"),
         }
         for args in [
             &["slicefs", "mount", "/mnt", "--store", "/data", "--hash", "md5"][..],
-            &["slicefs", "seed", "/data", "/src", "--hash", "md5"][..],
+            &["slicefs", "store", "create", "/data", "--hash", "md5"][..],
         ] {
             let err = Cli::try_parse_from(args).expect_err("an unknown hash is refused").to_string();
             assert!(err.contains("unknown hash \"md5\"") && err.contains("blake3-256"), "{err}");
         }
     }
 
-    /// `--boundary-salt` takes `random` or 64 lowercase hex digits on seed
-    /// only; anything else is refused at parse.
+    /// `--boundary-salt` takes `random` or 64 lowercase hex digits on
+    /// `store create` only; anything else is refused at parse.
     #[test]
     fn test_boundary_salt_flag() {
-        let salt = |v: &str| match Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--boundary-salt", v]).unwrap().command {
-            Cmd::Seed { boundary_salt, .. } => boundary_salt,
-            _ => panic!("expected Seed"),
+        let salt = |v: &str| match Cli::try_parse_from(["slicefs", "store", "create", "/data", "--boundary-salt", v]).unwrap().command {
+            Cmd::Store { cmd: StoreCmd::Create { boundary_salt, .. } } => boundary_salt,
+            _ => panic!("expected Store Create"),
         };
         assert_eq!(salt("random"), Some(SaltOpt::Random));
         let hex = "0123456789abcdef".repeat(4);
         assert_eq!(salt(&hex), Some(SaltOpt::Value([0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef].repeat(4).try_into().unwrap())));
         assert_eq!(SaltOpt::Value([0xab; 32]).to_string(), "ab".repeat(32));
         assert_eq!(SaltOpt::Random.to_string(), "random");
-        let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src"]).unwrap();
-        assert!(matches!(cli.command, Cmd::Seed { boundary_salt: None, .. }));
+        let cli = Cli::try_parse_from(["slicefs", "store", "create", "/data"]).unwrap();
+        assert!(matches!(cli.command, Cmd::Store { cmd: StoreCmd::Create { boundary_salt: None, .. } }));
         for bad in ["", &hex[..63], &(hex.clone() + "0"), &hex.to_uppercase(), &format!("g{}", &hex[1..]), "Random"] {
-            let err = Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--boundary-salt", bad]).expect_err(bad).to_string();
+            let err = Cli::try_parse_from(["slicefs", "store", "create", "/data", "--boundary-salt", bad]).expect_err(bad).to_string();
             assert!(err.contains("invalid boundary salt"), "{bad:?}: {err}");
         }
         assert!(Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--boundary-salt", "random"]).is_err(), "mount has no --boundary-salt");
     }
 
-    /// `--chunk-profile` takes MIN/AVG/MAX in KiB on seed and mount; a bad
-    /// profile is refused at parse.
-    /// `store create` takes the three store options of `seed`, each
-    /// optional, and names its store for the checks of `main`.
+    /// `store create` takes the three store settings, each optional, and
+    /// names its store for the checks of `main`.
     #[test]
     fn test_store_create_flags() {
         let cli = Cli::try_parse_from(["slicefs", "store", "create", "/data"]).unwrap();
@@ -1203,12 +1186,14 @@ mod tests {
         assert!(Cli::try_parse_from(["slicefs", "store", "create"]).is_err(), "STORE is required");
     }
 
+    /// `--chunk-profile` takes MIN/AVG/MAX in KiB on `store create` and
+    /// mount; a bad profile is refused at parse.
     #[test]
     fn test_chunk_profile_flag() {
-        let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--chunk-profile", "16/64/256"]).unwrap();
+        let cli = Cli::try_parse_from(["slicefs", "store", "create", "/data", "--chunk-profile", "16/64/256"]).unwrap();
         match cli.command {
-            Cmd::Seed { chunk_profile, .. } => assert_eq!(chunk_profile, Some(ChunkProfile::new(16384, 65536, 262144).unwrap())),
-            _ => panic!("expected Seed"),
+            Cmd::Store { cmd: StoreCmd::Create { chunk_profile, .. } } => assert_eq!(chunk_profile, Some(ChunkProfile::new(16384, 65536, 262144).unwrap())),
+            _ => panic!("expected Store Create"),
         }
         let cli = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--chunk-profile", "4/8/32"]).unwrap();
         match cli.command {
@@ -1223,7 +1208,7 @@ mod tests {
         for value in ["16/64", "12/24/48"] {
             for args in [
                 &["slicefs", "mount", "/mnt", "--store", "/data", "--chunk-profile", value][..],
-                &["slicefs", "seed", "/data", "/src", "--chunk-profile", value][..],
+                &["slicefs", "store", "create", "/data", "--chunk-profile", value][..],
             ] {
                 let err = Cli::try_parse_from(args).expect_err("a bad profile is refused").to_string();
                 assert!(err.contains("chunk profile"), "{value}: {err}");
