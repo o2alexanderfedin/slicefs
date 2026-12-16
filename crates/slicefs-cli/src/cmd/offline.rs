@@ -19,7 +19,7 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
     match command {
         Cmd::Seed { store, source_dir, name, dedup_from, jobs, tar_view } => {
             let jobs = jobs.map(usize::from);
-            let opts = seed::SeedOptions { name: Some(name), dedup_from, jobs, tar_view, ..seed::SeedOptions::default() };
+            let opts = seed::SeedOptions { name, dedup_from, jobs, tar_view, ..seed::SeedOptions::default() };
             if let Err(e) = seed::run_seed_opts(app, &store, &source_dir, &opts) {
                 fail(json, "seed", &e, 1);
             }
@@ -34,7 +34,7 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
                     Err(e) => fail(json, "import", &format!("{}: {e}", input.display()), 1),
                 }
             };
-            let opts = import::ImportOptions { name: Some(name), tar_view, dedup_from, ..import::ImportOptions::default() };
+            let opts = import::ImportOptions { name, tar_view, dedup_from, ..import::ImportOptions::default() };
             let input = std::io::BufReader::with_capacity(IMPORT_READ_BUF, reader);
             if let Err(e) = import::run_import(app, &store, input, &opts) {
                 fail(json, "import", &e, 1);

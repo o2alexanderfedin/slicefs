@@ -96,9 +96,10 @@ pub struct Cli {
     pub json: bool,
 
     /// The branch of the store that a command works on: the mount writes it,
-    /// `seed`, `gc`, `root` and `pin` commit to it, `stats` and `scrub` read
-    /// it. Default: the host name (made a valid branch name). Another live
-    /// writer that holds the branch refuses a writer.
+    /// `gc`, `root` and `pin` commit to it, `stats` and `scrub` read it. A
+    /// seed or an import never uses it: they make tags only. Default: the
+    /// host name (made a valid branch name). Another live writer that holds
+    /// the branch refuses a writer.
     #[arg(long, global = true, value_name = "NAME")]
     pub branch: Option<String>,
 
@@ -360,9 +361,10 @@ pub enum Cmd {
 
     /// Seed a source directory tree into a SliceFS block store.
     ///
-    /// Make the store first with `slicefs store create`, which sets the store
-    /// settings (hash, chunk profile, boundary salt). The seed always makes
-    /// the tag of `--name`.
+    /// STORE must be a store that `slicefs store create` made: it sets the
+    /// store settings (hash, chunk profile, boundary salt). A path with no
+    /// store is refused, and nothing is made there. The seed always makes
+    /// the tag of `--name` and never a branch.
     Seed {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -398,7 +400,8 @@ pub enum Cmd {
 
     /// Import a tar archive into a SliceFS block store as a new root.
     ///
-    /// Make the store first with `slicefs store create`. The archive (a
+    /// STORE must be a store that `slicefs store create` made: a path with no
+    /// store is refused, and nothing is made there. The archive (a
     /// ustar, GNU or pax tar) is read in one pass, so `-` (stdin) works. Its
     /// tree is stored as the tag of `--name`, with no parent. A later member
     /// at the same path wins. An absolute path, a `..` part, or a hard link

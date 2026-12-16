@@ -5,7 +5,9 @@
 //! [`crate::tar::scan`] (no seek, so stdin works) and builds the tree of its
 //! members in a lean writer. Then it publishes one tag with a snapshot object,
 //! as a seed does ([`crate::seed::new_root`]: the renew thread, the #623
-//! rules of `--name`, `--dedup-from`).
+//! rules of `--name`, `--dedup-from`). The store must be a store that
+//! `slicefs store create` made: a path with no store is refused before
+//! anything is made, and an import never makes a store or a branch.
 //!
 //! The #623 rules of `--name` (the same as for a seed): when the tag of the
 //! name exists, the archive is read on hash-only fronts, which write nothing
@@ -86,10 +88,9 @@ const IMPLIED_DIR_MODE: u32 = S_IFDIR | 0o755;
 /// The options of an import (the flags of `slicefs import`).
 #[derive(Clone, Debug, Default)]
 pub struct ImportOptions {
-    /// `--name`: the name of the new tag (the #623 rules, see the module
-    /// text). `None`: the text of its ID (library callers only; the command
-    /// needs a name).
-    pub name: Option<String>,
+    /// `--name`: the name of the tag that the import makes (the #623 rules,
+    /// see the module text). Required: an empty name is refused.
+    pub name: String,
     /// `--tar-view`: store the input bytes as the view of the commit (D-5).
     pub tar_view: bool,
     /// `--dedup-from`: the refs whose snapshot objects the writer reads for
@@ -141,7 +142,7 @@ pub fn run_import(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path,
     };
     let prepared = crate::seed::prepare_store(app, store, &seed_opts)?;
     let node_id = prepared.node_id;
-    crate::seed::new_root(app, store, &seed_opts, &prepared.snaps, false, |io, cs, note| build_tree(io, cs, note, node_id, input, opts.tar_view))
+    crate::seed::new_root(app, store, &seed_opts, &prepared.snaps, |io, cs, note| build_tree(io, cs, note, node_id, input, opts.tar_view))
 }
 
 /// The tree of the archive `input` into the node store `io` (front `cs`) and

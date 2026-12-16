@@ -7,27 +7,26 @@
 //! the same time; one thread applies every metadata change in walk order, so
 //! the root ID does not depend on N (see `seed_tree`). It keeps the facts of the source (D-4 of Phase 49,
 //! see `Walk`): symlinks (never followed), hard links, directory mtimes,
-//! raw names, FIFOs and devices; it skips sockets. Then it commits:
+//! raw names, FIFOs and devices; it skips sockets. Then it commits a new
+//! root (OBJ-04, R-1 of Phase 49). A lean writer
+//! (`ChunkStore::open_lean`: a lease, no branch, no journal) puts the data and
+//! the nodes and publishes the tag NAME (`--name`, required) with a snapshot
+//! object. The tag has no parent. A seed never makes a branch: only
+//! `root create` and `root clone` make one (CLI-01).
 //!
-//! - into a new store (or a store with a header and no ref: a seed that a
-//!   crash stopped), with no `--name`: the first commit of the branch of this
-//!   host, with a snapshot object;
-//! - into a store with data, or with `--name`: a new root (OBJ-04, R-1 of
-//!   Phase 49). A lean writer (`ChunkStore::open_lean`: a lease, no branch, no
-//!   journal) puts the data and the nodes and publishes one tag with a
-//!   snapshot object. The tag has no parent. Its name is `--name`, else the
-//!   text of its ID. A name that a tag of the same tree has already is a
-//!   success (D-6 of Phase 49), and nothing is written: a hash-only pass
-//!   computes the tree before any writer opens (#623, see `new_root`). With
-//!   no `--name`, a live tag or branch of the
-//!   same tree is a success too, and nothing is made (#621, see
-//!   `RefMap::same_tree_root`): so a repeat of a seed makes no new root.
+//! The store must be a store that `slicefs store create` made: a path with no
+//! store is refused before anything is made (CLI-03), and a seed has no store
+//! settings of its own. The name follows the #623 rules (see `new_root`): a
+//! tag NAME of the same tree is a success that writes nothing (a hash-only
+//! pass computes the tree before any writer opens); a tag NAME of another
+//! tree is refused; a new name of a tree that a tag has already makes the tag
+//! and names the oldest such tag in a note.
 //!
 //! With `--tar-view`, the seed also stores the canonical tar of the stored
 //! tree as a view (`crate::tar::view`, D-1 of Phase 49) before the commit,
 //! and the commit object links it.
 //!
-//! Both writers renew their lease from a [`RenewThread`] (R-2), so a seed
+//! The writer renews its lease from a [`RenewThread`] (R-2), so a seed
 //! that runs longer than the lease (`Tuning::expire`) keeps its packs against
 //! a collector.
 //!
@@ -44,10 +43,10 @@ use crate::spill_map::{SpillMap, SpillStats};
 use object_core::extsort::{RecReader, SortCfg, SortedFile, Sorter, TmpDir, MERGE_FAN_IN};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use chunk_store::{ChunkProfile, ObjectId};
+use chunk_store::ObjectId;
 use metadata::names::{Props, RefError, RefId, RefKind, TagLook};
 use metadata::store::{DictMetadataStore, RefsInit};
-use crate::{Hashers, HostPlaces, OpenMode, StoreOpener};
+use crate::{Hashers, HostPlaces, StoreOpener};
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::{InodeMeta, InodeId, MetadataStore};
 
@@ -100,18 +99,9 @@ impl std::fmt::Debug for SeedHooks {
 /// The options of a seed (the flags of `slicefs seed`).
 #[derive(Clone, Debug, Default)]
 pub struct SeedOptions {
-    /// `--hash`: the write hash of a new store (`None`: the recorded one).
-    pub hash: Option<String>,
-    /// `--chunk-profile` (`None`: the recorded one, 4/8/32 KiB for a new store).
-    pub profile: Option<ChunkProfile>,
-    /// `--boundary-salt` (`None`: no salt for a new store, the recorded one
-    /// for an existing store).
-    pub salt: Option<content::SaltOpt>,
-    /// The hidden `--format-line` options: header lines of a new store.
-    pub lines: Vec<String>,
-    /// `--name`: the name of the new tag (D-6). With it, a seed into a new
-    /// store makes a tag too, not the branch of this host.
-    pub name: Option<String>,
+    /// `--name`: the name of the tag that the seed makes (the #623 rules,
+    /// see [`new_root`]). Required: an empty name is refused.
+    pub name: String,
     /// `--dedup-from`: the refs whose snapshot objects the lean writer reads
     /// for dedup (R-4), newest first. Each must have a snapshot object.
     pub dedup_from: Vec<String>,
@@ -190,144 +180,53 @@ pub struct SeedStats {
     pub view: Option<crate::tar::view::ViewStats>,
 }
 
-/// Import a directory tree rooted at `source_dir` into a CAS store at `store_path`.
-///
-/// Creates:
-/// - `<store_path>/pack/` and the other engine spaces — metadata nodes and
-///   file content (the engine front of the chunk store)
-/// - the branch of this host (`--branch` names another) with its first commit,
-///   whose root is the commit object, or a new tag in a store with data (see
-///   the module text)
-///
-/// `hash` is `--hash`: the write hash of the new objects (`None`: the
-/// store's recorded hash, blake3-256 for a new store). The chunk profile is
-/// the recorded one (4/8/32 KiB for a new store): see [`run_seed_with`]. The
-/// opens of the store and the branch of this host come from `app`.
-pub fn run_seed(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, source_dir: &Path, hash: Option<&str>) -> SeedResult<()> {
-    run_seed_with(app, store_path, source_dir, hash, None)
-}
-
-/// [`run_seed`] with `profile`, the chunk profile of `--chunk-profile`
-/// (`None`: the recorded one, 4/8/32 KiB for a new store). A new store
-/// records it in its first header write; a store with another profile is
-/// refused before anything is written.
-pub fn run_seed_with(
-    app: &(impl StoreOpener + HostPlaces + Hashers),
-    store_path: &Path,
-    source_dir: &Path,
-    hash: Option<&str>,
-    profile: Option<ChunkProfile>,
-) -> SeedResult<()> {
-    run_seed_with_salt(app, store_path, source_dir, hash, profile, None)
-}
-
-/// [`run_seed_with`] with `salt`, the boundary salt of `--boundary-salt`
-/// (`None`: no salt for a new store, the recorded one for an existing
-/// store). A new store records it in its first header write. An existing
-/// store refuses any salt that is not its own (M18) before anything is
-/// written: the salt of a store is fixed when the store is made.
-pub fn run_seed_with_salt(
-    app: &(impl StoreOpener + HostPlaces + Hashers),
-    store_path: &Path,
-    source_dir: &Path,
-    hash: Option<&str>,
-    profile: Option<ChunkProfile>,
-    salt: Option<content::SaltOpt>,
-) -> SeedResult<()> {
-    run_seed_full(app, store_path, source_dir, hash, profile, salt, &[])
-}
-
-/// [`run_seed_with_salt`] with `lines`, the hidden `--format-line` options:
-/// header lines that a new store gets after its own lines (for the scripts that
-/// test unknown feature flags). The whole header is parsed before anything is
-/// written, so a bad line makes no store. An existing store ignores them.
-pub fn run_seed_full(
-    app: &(impl StoreOpener + HostPlaces + Hashers),
-    store_path: &Path,
-    source_dir: &Path,
-    hash: Option<&str>,
-    profile: Option<ChunkProfile>,
-    salt: Option<content::SaltOpt>,
-    lines: &[String],
-) -> SeedResult<()> {
-    let opts = SeedOptions { hash: hash.map(str::to_owned), profile, salt, lines: lines.to_vec(), ..SeedOptions::default() };
-    run_seed_opts(app, store_path, source_dir, &opts).map(drop)
-}
-
 /// The seed with all its options (see the module text).
 pub fn run_seed_opts(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, source_dir: &Path, opts: &SeedOptions) -> SeedResult<SeedStats> {
-    // Seed takes no store lock. On the branch of this host it takes the lease
-    // of that branch, so a mount of the branch (or another seed) makes it fail
-    // with `BranchBusy`; a new root takes a lease of its own and no branch.
-    // The store directory is not made here: the engine open of the header
-    // write makes it.
-    // First the source and the name, before any store write: a bad source
-    // path must not make the header (it fixes the chunk profile), the packs
-    // of a store with no data or the store directory.
+    // Seed takes no store lock: its lean writer takes a lease of its own and
+    // no branch. First the source, then the name and the store: a bad source
+    // or a path with no store writes nothing.
     let source_meta = std::fs::metadata(source_dir).map_err(|e| format!("source {}: {e}", source_dir.display()))?;
     if !source_meta.is_dir() {
         return Err(format!("source {} is not a directory", source_dir.display()).into());
     }
     std::fs::read_dir(source_dir).map_err(|e| format!("source {}: {e}", source_dir.display()))?;
-    let Prepared { has_data, snaps, node_id } = prepare_store(app, store_path, opts)?;
+    let Prepared { snaps, node_id } = prepare_store(app, store_path, opts)?;
 
-    let seed = Seed { app, store: store_path, source: source_dir, source_meta: &source_meta, node_id, opts };
-    let stats = match has_data || opts.name.is_some() {
-        true => seed_new_root(&seed, &snaps)?,
-        false => seed_on_branch(&seed)?,
-    };
+    let seed = Seed { source: source_dir, source_meta: &source_meta, node_id, opts };
+    let stats = new_root(app, store_path, opts, &snaps, |io, cs, note| fill(&seed, io, cs, note))?;
     if let Some(line) = skipped_note(&stats) {
         eprintln!("{line}");
     }
     Ok(stats)
 }
 
-/// What [`prepare_store`] found: the store has data, the snapshot objects of
-/// `--dedup-from`, and the node ID of the store header.
+/// What [`prepare_store`] found: the snapshot objects of `--dedup-from` and
+/// the node ID of the store header.
 pub(crate) struct Prepared {
-    pub(crate) has_data: bool,
     pub(crate) snaps: Vec<storage::SnapName>,
     pub(crate) node_id: [u8; 16],
 }
 
-/// The checks of a seed or an import before its first write of a tree, and
-/// the header of a new store (`seed` and `import` share them).
+/// The checks of a seed or an import before its first write (`seed` and
+/// `import` share them). Each refusal comes before any write: a bad name; a
+/// path with no store (the advice to run `slicefs store create`, CLI-03); a
+/// path that holds something that is not a store (the text of
+/// `store create`); a store that this build may not write; a ref of
+/// `--dedup-from` with no snapshot object.
 pub(crate) fn prepare_store(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, opts: &SeedOptions) -> SeedResult<Prepared> {
-    if let Some(n) = &opts.name {
-        crate::roots::check_name(n)?;
-    }
-    // Then the store with data: its header and a ref (a branch or a tag). The
-    // tag `sys/format` is looked at first and read only, so a refused seed
-    // writes nothing. A salt or profile that differs is refused first (M18,
-    // M16), then a header that this build may not write (M1, M5, M6w). A
-    // store that has the header and no ref is a seed that a crash stopped: it
-    // goes on as a new store.
-    let had_header = crate::header::read(app, store_path)?.is_some();
-    let has_data = had_header && has_refs(app, store_path)?;
-    if has_data {
-        content::check_seed_options(app, store_path, opts.profile, opts.salt)?;
-        crate::header::check(app, store_path, crate::header::Want::Write)?;
-    }
-    // The dedup bases (R-4): each ref must have a snapshot object, and this is
-    // checked before anything is written.
+    crate::roots::check_name(&opts.name)?;
+    let header = match crate::store_create::probe(app, store_path)? {
+        crate::store_create::Probe::New => {
+            let at = store_path.display();
+            return Err(format!("no store at {at}; run slicefs store create {at}").into());
+        }
+        crate::store_create::Probe::Store(h) => h,
+    };
+    crate::header::check(app, store_path, crate::header::Want::Write)?;
+    // The dedup bases (R-4): each ref must have a snapshot object.
     let snaps = dedup_bases(app, store_path, &opts.dedup_from)?;
-    // Then the store header: a new store gets it durably, as the tag
-    // `sys/format`, before any tree is written (with the hash of `--hash`, the
-    // profile of `--chunk-profile`, the salt of `--boundary-salt` and the
-    // lines of `--format-line`); a store that this build may not write, or
-    // that has another hash, profile or salt, is refused.
-    if let Some(line) = content::check_write_full(app, store_path, opts.hash.as_deref(), opts.profile, opts.salt, &opts.lines)? {
-        println!("{line}");
-    }
-
-    // The node ID of the header. The flags of the header are not decided
-    // here: the lines of `--format-line` are the caller's own.
-    let node_id = crate::header::read(app, store_path)?
-        .map(|text| crate::header::parse(store_path, &text))
-        .transpose()?
-        .and_then(|h| h.node())
-        .ok_or("the store header has no node line")?;
-    Ok(Prepared { has_data, snaps, node_id })
+    let node_id = header.node().ok_or("the store header has no node line")?;
+    Ok(Prepared { snaps, node_id })
 }
 
 /// The note line of the files that a seed skipped (sockets: a socket has
@@ -340,42 +239,12 @@ fn skipped_note(stats: &SeedStats) -> Option<String> {
     }
 }
 
-/// What both kinds of seed share.
-struct Seed<'a, A> {
-    app: &'a A,
-    store: &'a Path,
+/// The source of a seed and its options, for [`fill`].
+struct Seed<'a> {
     source: &'a Path,
     source_meta: &'a std::fs::Metadata,
     node_id: [u8; 16],
     opts: &'a SeedOptions,
-}
-
-/// The first commit of the branch of this host, with a snapshot object: a
-/// seed into a new store with no `--name`.
-fn seed_on_branch(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>) -> SeedResult<SeedStats> {
-    // The branch of this host (the journal is in `local/`): the writer lease
-    // is taken here, and the first commit goes to this branch. It is an engine
-    // branch of that name, and its properties are written once, into the note
-    // of its commits: a new ref ID, the kind branch, the name, the time.
-    let branch = seed.app.branch()?;
-    crate::roots::check_name(&branch)?;
-    let now = crate::roots::Now::read();
-    let mut props = Props::new(RefId::new_v7(now.ms, content::random_bytes::<10>()?), RefKind::Branch, now.secs);
-    props.name = Some(branch.clone());
-    let note = props.encode()?;
-    let (node_io, log) = crate::open::store_io_on_branch_unchecked(seed.app, seed.store, &branch, None)?;
-    let io = Arc::new(Mutex::new(node_io));
-    let cs = Arc::clone(io.lock().unwrap().store());
-    cs.wait_for_upload_slots()?;
-    let target = format!("the branch {branch}");
-    let renew = start_renew(&cs, &target, &seed.opts.hooks);
-    let made = fill(seed, &io, &cs, &note).and_then(|(commit, stats)| {
-        // The end of a seed is a published snapshot: its commit gets a
-        // snapshot metadata object (D-16).
-        cs.commit_branch_with_snapshot(&log, ObjectId(commit.0), metadata::kinds::K_COMMIT, &note, None)?;
-        Ok(stats)
-    });
-    finish(&cs, renew, &target, made)
 }
 
 /// The end of each seed: the renew thread stops, then the front gives its
@@ -392,21 +261,14 @@ fn finish<T>(cs: &Content, renew: Option<RenewThread>, target: &str, made: SeedR
     Ok(out)
 }
 
-/// A new root of a seed: see [`new_root`]. A seed with no `--name` takes a
-/// live root of the same tree (#621).
-fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps: &[storage::SnapName]) -> SeedResult<SeedStats> {
-    let any_root = seed.opts.name.is_none();
-    new_root(seed.app, seed.store, seed.opts, snaps, any_root, |io, cs, note| fill(seed, io, cs, note))
-}
-
 /// A new root (R-1), for a seed and an import: a lean writer puts the tree
 /// that `build` makes (it gets the node store, its front and the note of the
 /// commit, and gives the commit object) and publishes one tag with a
 /// snapshot object. No branch, no journal, no parent. The tag is
-/// `opts.name`, else the text of its ID. It prints the ID of the tag (and
-/// its name) on stdout, or the ID and the name of the root that was there.
+/// `opts.name`. It prints the ID of the tag and its name on stdout, or the
+/// ID and the name of the tag that was there.
 ///
-/// A given name is looked at before any writer opens (#623,
+/// The name is looked at before any writer opens (#623,
 /// `RefMap::look_tag`), so each refusal below comes before any write:
 /// - a live tag of the name: `build` runs on hash-only fronts (see
 ///   [`repeat`]). The same tree is a success that makes nothing (the note of
@@ -423,32 +285,25 @@ fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps
 /// the view of the tag. A seed on hash-only fronts makes no view (its content
 /// front keeps no file content, which the view reads), so there the trees
 /// are compared only. See [`check_view`].
-///
-/// With `any_root` (a seed with no name), a live tag or branch of the same
-/// tree, and of the same view with `opts.tar_view`, is a success, and no tag
-/// is made (#621, `RefMap::same_tree_root`).
 pub(crate) fn new_root<T>(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store: &Path,
     opts: &SeedOptions,
     snaps: &[storage::SnapName],
-    any_root: bool,
     build: impl FnOnce(&Arc<Mutex<metadata::store_io::StoreIo>>, &Content, &[u8]) -> SeedResult<(ObjectKey, T)>,
 ) -> SeedResult<T> {
     let now = crate::roots::Now::read();
     let mut props = Props::new(RefId::new_v7(now.ms, content::random_bytes::<10>()?), RefKind::Tag, now.secs);
-    props.name = opts.name.clone();
+    props.name = Some(opts.name.clone());
     let note = props.encode()?;
-    let engine_name = props.name.clone().unwrap_or_else(|| props.id.to_string());
+    let engine_name = opts.name.clone();
     let refs = crate::open::ref_map(app, store)?;
-    // A given name is looked at before any writer opens (#623): a live tag
-    // of the name gets a hash-only build, which writes nothing.
-    if opts.name.is_some() {
-        match refs.look_tag(&engine_name)? {
-            TagLook::Free => {}
-            TagLook::Tag(info, theirs) => return repeat(app, store, opts, &engine_name, &info, &theirs, &note, build),
-            TagLook::Taken => return Err(RefError::NameTaken(engine_name).into()),
-        }
+    // The name is looked at before any writer opens (#623): a live tag of
+    // the name gets a hash-only build, which writes nothing.
+    match refs.look_tag(&engine_name)? {
+        TagLook::Free => {}
+        TagLook::Tag(info, theirs) => return repeat(app, store, opts, &engine_name, &info, &theirs, &note, build),
+        TagLook::Taken => return Err(RefError::NameTaken(engine_name).into()),
     }
     let io = Arc::new(Mutex::new(crate::open::store_io_lean(app, store, snaps)?));
     let cs = Arc::clone(io.lock().unwrap().store());
@@ -457,15 +312,8 @@ pub(crate) fn new_root<T>(
     let renew = start_renew(&cs, &target, &opts.hooks);
     let made = build(&io, &cs, &note).and_then(|(commit, out)| {
         let made = metadata::commit::Commit::decode(&cs.read(&ObjectId(commit.0))?)?;
-        let view = made.view.as_ref().map(|v| &v.root);
-        if any_root && let Some(info) = refs.same_tree_root(&made.tree, view)? {
-            return Ok((Outcome::Root(info), out));
-        }
         // Looked up before the publish, so the new tag is not one of them.
-        let older = match opts.name.is_some() {
-            true => refs.oldest_tag_of_tree(&made.tree)?,
-            false => None,
-        };
+        let older = refs.oldest_tag_of_tree(&made.tree)?;
         let got = match publish_root(&refs, &cs, &engine_name, commit, &made.tree, &note)? {
             Some((info, theirs)) => {
                 check_view(&engine_name, opts.tar_view, theirs.view.as_ref(), made.view.as_ref())?;
@@ -482,10 +330,6 @@ pub(crate) fn new_root<T>(
         eprintln!("{line}");
     }
     match got {
-        Outcome::Root(info) => {
-            eprintln!("{}", crate::roots::existed_note(&info));
-            println!("{}", tag_line(&info.id, info.props.name.as_deref()));
-        }
         Outcome::Same(info) => {
             eprintln!("{}", same_tree_note(&engine_name));
             println!("{}", tag_line(&info.id, info.props.name.as_deref()));
@@ -502,8 +346,6 @@ pub(crate) fn new_root<T>(
 
 /// What the writer of [`new_root`] gave.
 enum Outcome {
-    /// A live root of the same tree that `any_root` found: nothing was made.
-    Root(metadata::names::RefInfo),
     /// The tag of the name, of the same tree, made by another seed during
     /// this one: nothing was made.
     Same(metadata::names::RefInfo),
@@ -632,7 +474,7 @@ fn start_renew(cs: &Content, target: &str, hooks: &SeedHooks) -> Option<RenewThr
 /// The tree of the source into the node store `io` (front `cs`), and its
 /// commit object, whose note is `note`. Returns the commit object and the
 /// counts of the walk.
-fn fill(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, io: &Arc<Mutex<metadata::store_io::StoreIo>>, cs: &Content, note: &[u8]) -> SeedResult<(ObjectKey, SeedStats)> {
+fn fill(seed: &Seed<'_>, io: &Arc<Mutex<metadata::store_io::StoreIo>>, cs: &Content, note: &[u8]) -> SeedResult<(ObjectKey, SeedStats)> {
     let meta_store = DictMetadataStore::new(io.clone());
     meta_store.attach_refs(RefsInit { node_id: seed.node_id, head: None, note: note.to_vec() });
     let sync = Arc::clone(cs);
@@ -713,34 +555,6 @@ pub(crate) fn dedup_bases(app: &(impl StoreOpener + HostPlaces + Hashers), store
         out.push(snap);
     }
     Ok(out)
-}
-
-/// True when the store has a ref: a branch, or a tag that is not a name of
-/// the system (`sys/`, the store header). A header with no ref is a seed that
-/// a crash stopped (see `header::has_data`), and the same seed goes on.
-///
-/// It runs after `header::read` found a header, so the store is there; the
-/// names are listed through the engine for every backend.
-fn has_refs(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool> {
-    let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
-    let engine = crate::store_spec::open_store(app, &spec, &OpenMode::bare())?;
-    let err = |e| std::io::Error::other(chunk_store::engine::map_err(e));
-    if !engine.list_branches("", None, 1).map_err(err)?.is_empty() {
-        return Ok(true);
-    }
-    // The names of the system sort together: page past them.
-    const PAGE: usize = 64;
-    let mut after: Option<String> = None;
-    loop {
-        let page = engine.list_tags("", after.as_deref(), PAGE).map_err(err)?;
-        if page.iter().any(|n| !n.starts_with("sys/")) {
-            return Ok(true);
-        }
-        if page.len() < PAGE {
-            return Ok(false);
-        }
-        after = page.last().cloned();
-    }
 }
 
 /// The bytes of one sort record of a name: the name bytes, padded with 0
