@@ -1085,59 +1085,23 @@ impl RefMap {
         }
     }
 
-    /// #621: the live root that has the tree `tree`, which an unnamed seed
-    /// gives instead of a new tag. Such a root is what a seed makes: a tag,
-    /// or a branch whose last commit has a snapshot object (a seed made it),
-    /// and its note reads. A deleted ref is not listed. A pin or a temporary
-    /// branch does not count: it is no published snapshot, and the expiry
-    /// pass deletes it at its end time. A branch that a writer holds now (a
-    /// mount) does not count: the writer can change its tree at any time.
-    /// With `view`, the commit must also link a view whose root is `view`.
-    ///
-    /// The order is fixed: the tags first (a tag never changes), then the
-    /// branches, each kind from the lowest ID (the oldest). It reads the
-    /// commit object of each root in that order until one matches, with no
-    /// walk of a tree. A root whose commit does not read (deleted or moved
-    /// during the look) is passed over: then a new tag is made.
-    pub fn same_tree_root(&self, tree: &ObjectKey, view: Option<&ObjectKey>) -> Result<Option<RefInfo>, RefError> {
-        self.first_of_tree(&[RefKind::Tag, RefKind::Branch], tree, view)
-    }
-
     /// #623: the oldest live tag whose commit has the tree `tree` (its view
     /// is not compared): the tag that the note of a new tag of that tree
-    /// names. The same look as [`RefMap::same_tree_root`], for tags only:
-    /// from the lowest ID, one commit-object read per tag until one matches,
-    /// no walk of a tree; a damaged tag, or a tag whose commit does not read,
-    /// is passed over.
+    /// names. From the lowest ID, one commit-object read per tag until one
+    /// matches, no walk of a tree; a damaged tag, or a tag whose commit does
+    /// not read (deleted or moved during the look), is passed over.
     pub fn oldest_tag_of_tree(&self, tree: &ObjectKey) -> Result<Option<RefInfo>, RefError> {
-        self.first_of_tree(&[RefKind::Tag], tree, None)
-    }
-
-    /// The first live root of the kinds `kinds` (in that order, each from the
-    /// lowest ID) whose commit has the tree `tree`, and with `view` a view of
-    /// the root `view` (see [`RefMap::same_tree_root`]).
-    fn first_of_tree(&self, kinds: &[RefKind], tree: &ObjectKey, view: Option<&ObjectKey>) -> Result<Option<RefInfo>, RefError> {
-        for &kind in kinds {
-            let branch = kind == RefKind::Branch;
-            for info in self.list(&[kind])? {
-                if info.damaged.is_some() || (branch && (info.head.snap.is_none() || self.is_leased(&info))) {
-                    continue;
-                }
-                let reader = match branch {
-                    true => Reader::open_branch(&self.store, &info.engine_name, false),
-                    false => Reader::open_tag(&self.store, &info.engine_name, false),
-                };
-                let Ok(reader) = reader else {
-                    continue;
-                };
-                let theirs = commit_of(&reader, &ObjectKey(reader.commit().root.0));
-                let _ = reader.close();
-                let Ok(theirs) = theirs else {
-                    continue;
-                };
-                if theirs.tree == *tree && view.is_none_or(|v| theirs.view.as_ref().is_some_and(|w| w.root == *v)) {
-                    return Ok(Some(info));
-                }
+        for info in self.list(&[RefKind::Tag])? {
+            if info.damaged.is_some() {
+                continue;
+            }
+            let Ok(reader) = Reader::open_tag(&self.store, &info.engine_name, false) else {
+                continue;
+            };
+            let theirs = commit_of(&reader, &ObjectKey(reader.commit().root.0));
+            let _ = reader.close();
+            if theirs.is_ok_and(|c| c.tree == *tree) {
+                return Ok(Some(info));
             }
         }
         Ok(None)

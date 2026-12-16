@@ -151,17 +151,6 @@ fn check_salt(store: &Path, h: Option<&Header>, want: SaltOpt) -> std::io::Resul
     }
 }
 
-/// The refusals of `seed` options on an existing store: another salt
-/// ([`check_salt`], M18) and another profile ([`check_profile`], M16), against
-/// the header of `store` (no header: nothing to differ from). Writes nothing.
-pub fn check_seed_options(app: &impl StoreOpener, store: &Path, profile: Option<ChunkProfile>, salt: Option<SaltOpt>) -> std::io::Result<()> {
-    let existing = header::read_parsed(app, store)?;
-    if let Some(want) = salt {
-        check_salt(store, existing.as_ref(), want)?;
-    }
-    check_profile(store, existing.as_ref(), profile)
-}
-
 /// Parse `--hash`: the name of a hasher of the default list
 /// (`chunk_store::hashers()`; a clap parser has no `App`).
 pub fn parse_hash(s: &str) -> Result<String, String> {
