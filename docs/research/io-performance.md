@@ -436,6 +436,214 @@ Facts from the trace run:
 - New item for the read plan (8.3): the per-chunk node walk goes away with
   a leaf cursor. The TLB flushes go away with reused buffers.
 
+### 8.2b Cold reads after R1 (measured)
+
+R1 is the read work of Phases 54 and 55. It has one read plan for each FUSE
+READ (one read request from the kernel), pooled buffers, the hash check and
+the decompression in place, the iovec reply (one reply from a list of
+buffers, with no copy into one buffer) and the decoded-chunk slot (memory
+that keeps a checked chunk for the next READs). This section gives the cold
+reads after R1.
+
+The machine was not quiet, because other builds ran on the host. For this
+reason, each SliceFS read has a direct read of the same file immediately
+before it, on the same machine at the same time. Compare each SliceFS number
+with the direct read in its row. Compare two versions of the code on the
+SliceFS columns. The load is recorded only as information.
+
+**Linux, default chunk profile (4/8/32 KiB)**
+
+"After R1" is commit `de6c70d0`. "Before" is commit `d695abdf`, the read path
+with one fetch per chunk (the same "before" as the syscall table of 8.2). The
+code is the same up to commit `7437bf9c`. The run was on 2026-12-16, in
+Docker (OrbStack) on the Mac, with 32 vCPUs (virtual CPUs), 3 rounds and
+files of 256 MiB. The rows of the two versions ran alternately in one
+container, so both versions had the same load. The 1-minute load average of
+the Docker VM (virtual machine) was 0.48-2.56 on the rows. The 1-minute load
+average of the macOS host was 8.74-19.82.
+
+Median of 3 rounds. The range is in brackets. Daemon CPU is in ms/MiB.
+
+| Corpus | `pools` | Code | Direct MiB/s | Writer mount MiB/s | Writer mount ms/MiB | Read-only mount MiB/s | Read-only mount ms/MiB | Peak RSS MiB | Time x |
+|---|---|---|---|---|---|---|---|---|---|
+| random | `true` | after R1 | 3200 [1333-3325] | 499 [497-521] | 2.5 | 590 [238-674] | 2.3 [2.0-6.4] | 13 | 4.8 [2.3-14.0] |
+| random | `true` | before | 3325 [3282-3368] | 464 [334-475] | 3.0 [3.0-3.9] | 594 [590-615] | 2.4 [2.3-2.4] | 14 [14-15] | 5.6 [5.3-5.7] |
+| random | `false` | after R1 | 1610 [945-3325] | 481 [337-482] | 3.1 [3.0-4.8] | 583 [357-590] | 2.5 [2.4-4.7] | 13 [13-14] | 2.8 [2.7-5.6] |
+| random | `false` | before | 3241 [3241-3325] | 463 [445-471] | 3.2 [3.1-3.3] | 557 [557-578] | 2.6 [2.6-2.7] | 13 [12-14] | 5.8 |
+| text | `true` | after R1 | 3241 [793-3325] | 418 [396-424] | 3.8 [3.6-3.9] | 456 [310-456] | 3.5 [3.4-5.2] | 13 [12-13] | 7.1 [2.6-7.3] |
+| text | `true` | before | 3122 [1000-3413] | 390 [373-397] | 4.2 [4.0-4.3] | 399 [296-414] | 4.2 [4.0-5.7] | 14 | 7.8 [3.4-8.3] |
+| text | `false` | after R1 | 3200 [3122-3282] | 289 [288-294] | 6.0 [5.9-6.1] | 303 [303-308] | 5.7 | 14 [13-15] | 10.4 [10.3-10.9] |
+| text | `false` | before | 3241 [1347-3282] | 291 [280-295] | 6.0 [5.9-6.2] | 306 [206-311] | 5.8 [5.7-8.9] | 14 | 10.4 [4.4-15.9] |
+
+Method:
+- Each row uses a new store. A writable mount writes the file
+  (`dd ... conv=fsync`) and then a filler file of 64 MiB. Because of the
+  filler, the open pack does not hold the end of the measured file.
+- Each read drops the page cache first, then reads with `dd bs=1M`. The order
+  in each row is: a direct read, the read on the writer mount, a direct read
+  again, and the read on a new mount with `--read-only --follow-interval 0`.
+  The new mount only reads.
+- "Direct" is the direct read immediately before the read-only read. It reads the
+  same source file on the plain file system of the container. "Time x" is the
+  time of the read-only read divided by the time of that direct read (the
+  median of the ratios of the rows).
+- The writer mount uses the method of the earlier rows (`ab.sh`): its daemon
+  also wrote the file. Its CPU compares with the earlier rows and with the
+  target.
+- The read-only mount gives a second read and the peak RSS (resident set
+  size: the memory of the daemon in RAM). The peak RSS is VmHWM (the peak RSS
+  that Linux records), read after the read and a `cmp`. This RSS has no write
+  part. For this reason, it does not compare with the peak RSS of the earlier
+  rows.
+- CPU is the user time plus the system time of the daemon from
+  `/proc/<pid>/stat`, in steps of 10 ms.
+- `cmp` compared the bytes of each SliceFS read with the source. All 48 rows
+  of the run match.
+- The direct reads go from 480 to 3507 MiB/s, and most of them are near 1300
+  or near 3200 MiB/s. The cause is not known. For this reason, the "Time x"
+  ratios are correct only to about 2.5x.
+- Raw rows: `research_notes/SliceFS IO performance/cold-read-linux-raw.txt`.
+  Script: `cold-read.sh` in the same folder. The script runs only through
+  `scripts/docker-linux-test/run.sh cold-read`.
+
+Comparison with the earlier rows:
+- 8.2 "Today, cold, 1 MiB": 431 MiB/s (random) and 251 MiB/s (text), at
+  3.1-6.0 ms/MiB. 9.7 slice 1 "cold read 1 MiB" with `pools = true`: random
+  316 MiB/s at 4.2 ms/MiB, text 305 MiB/s at 5.0 ms/MiB. The writer mount now:
+  random 499 MiB/s at 2.5 ms/MiB, text 418 MiB/s at 3.8 ms/MiB.
+- The earlier rows come from other runs at other commits. The direct reads of
+  those runs were also different. The "before" rows of this run are the base
+  for a correct comparison.
+- After R1 against before, with `pools = true`: the writer mount uses 2.5
+  against 3.0 ms/MiB (random) and 3.8 against 4.2 ms/MiB (text). The
+  read-only mount uses 2.3 against 2.4 ms/MiB and 3.5 against 4.2 ms/MiB.
+  These differences are inside the noise of about ±25% (section 2.3). With the
+  default profile, R1 and the code before it are about equal.
+- The estimate of 8.3 (600-850 MiB/s on Linux without the readahead change)
+  is not met: the read-only mount reads 590 MiB/s (random) and 456 MiB/s
+  (text).
+- Peak RSS: 13-14 MiB on the read-only mount. The earlier 82-84 MiB is the
+  peak RSS of a mount that also wrote the file. For this reason, the two
+  numbers do not measure the same memory.
+
+Target (about 0.5-1.0 ms/MiB of daemon CPU, 8.2), after R1, `pools = true`:
+- Random: the writer mount uses 2.5 ms/MiB and the read-only mount uses
+  2.3 ms/MiB. The target is not met.
+- Text: the writer mount uses 3.8 ms/MiB and the read-only mount uses
+  3.5 ms/MiB. The target is not met.
+- The 16 MiB rows below also do not meet the target (2.4 and 4.2 ms/MiB on
+  the read-only mount).
+
+**Evidence that the slot works (Linux, 16 MiB chunks)**
+
+The default profile does not use the slot, because its chunks are smaller
+than a READ of 128 KiB. The slot is used only with large chunks. These rows
+use `--chunk-profile 1024/4096/16384` (minimum, average and maximum chunk
+size in KiB). They show that the slot works. They are not a recommended
+profile. They come from the same run with the same method (read-only mount
+only).
+
+| Corpus | `pools` | Code | Direct MiB/s | Read-only mount MiB/s | Read-only mount ms/MiB | Peak RSS MiB | Slot hits / misses |
+|---|---|---|---|---|---|---|---|
+| random | `true` | after R1 | 3325 [3161-3413] | 537 [458-551] | 2.4 [2.4-3.0] | 36 | 3983-3986 / 229-232 |
+| random | `true` | before | 3012 [2977-3325] | 71 [59-73] | 15.8 [15.4-19.3] | 66 [63-66] | - |
+| random | `false` | after R1 (a) | 1185 [952-1455] | 65 [63-66] | 28.4 [28.2-29.5] | 37 [33-38] | 0 / 4215 |
+| random | `false` | before | 3241 [3200-3368] | 65 [53-71] | 17.7 [15.8-21.7] | 63 [60-65] | - |
+| text | `true` | after R1 | 3241 [3012-3282] | 376 [374-378] | 4.2 [4.2-4.3] | 54 | 3997 / 202 |
+| text | `true` | before | 2032 [834-3048] | 34 [28-36] | 31.3 [30.1-38.5] | 55 [54-55] | - |
+| text | `false` | after R1 (a) | 1488 [1407-1742] | 20 [20-22] | 96.1 [86.6-98.4] | 54 [53-54] | 0 / 4199 |
+| text | `false` | before | 3241 [2327-3507] | 34 [32-36] | 31.2 [29.9-34.0] | 55 [55-58] | - |
+
+(a) Measured before the fix of plan 55-07. At the measured commit,
+`pools = false` also switched off the slot, so each READ of 128 KiB fetched
+and checked a full chunk. The fix keeps the slot on with `pools = false`.
+These two rows do not show the current behavior.
+
+- The slot counters come from the `pools:` line of the read-only mount at
+  unmount. They include the `dd` read and the `cmp`, so two reads of 256 MiB.
+  The slot evicted no chunk.
+- With the slot, about 95% of the lookups hit: 3983-3997 hits for 202-232
+  misses. A miss is one fetch of a chunk. At the measured commit, two READs
+  in flight that miss the same new chunk both fetch it, because no READ waits
+  for another READ. For this reason, the misses can be more than the number
+  of large chunks.
+- The tests of plan 55-02 count the decodes directly. 128 READs of 128 KiB in
+  one 16 MiB chunk decode the chunk 1 time with the slot, and 128 times
+  without the slot.
+- After R1 against before, with `pools = true`: 537 against 71 MiB/s (random)
+  and 376 against 34 MiB/s (text), at 2.4 against 15.8 ms/MiB and 4.2
+  against 31.3 ms/MiB. This is the gain of all of R1, not of the slot only:
+  the code before R1 also kept the last chunk of each reader.
+
+**First macOS baseline (FSKit)**
+
+The code is commit `acc4e522` (the same code as `7437bf9c`), a release build.
+The run was on 2026-12-16, on the Mac host, with macOS 26.2, 32 CPUs, FUSE-T
+1.2.9 with the FSKit backend (the file system framework of macOS), 3 rounds
+and files of 256 MiB. The 1-minute load average of the host was 14.02-18.10
+on the rows. Each SliceFS read has a direct read of the same file immediately
+before it.
+
+Median of 3 rounds. The range is in brackets. Default chunk profile
+(4/8/32 KiB).
+
+| Corpus | `pools` | Direct MiB/s | SliceFS MiB/s | Daemon ms/MiB | Peak footprint MiB | Max RSS MiB | Time x |
+|---|---|---|---|---|---|---|---|
+| random | `true` | 4767 [4663-4858] | 938 [921-1069] | 1.4 [1.3-1.4] | 60 [55-61] | 69 [68-70] | 5.1 [4.5-5.2] |
+| random | `false` | 5300 [5225-5401] | 991 [899-1032] | 1.4 [1.4-1.6] | 56 [55-62] | 75 [71-82] | 5.3 [5.1-6.0] |
+| text | `true` | 5069 [4507-5203] | 844 [769-881] | 3.1 [3.0-3.3] | 63 [61-67] | 101 [100-107] | 5.9 [5.3-6.6] |
+| text | `false` | 5079 [4876-5553] | 911 [792-918] | 3.1 [3.0-3.3] | 41 [41-43] | 104 [103-113] | 6.1 [5.4-6.4] |
+
+Method:
+- Cold means a new FSKit mount for each read. The run did not use `purge`,
+  because it needs a password. For this reason, the source file and the pack
+  files can be in the macOS file cache, and the disk part of the read is not
+  cold. The ratio gives the cost of the SliceFS path over the same cached
+  bytes.
+- "Direct" is the same `dd bs=1m` read of the source file on APFS (the
+  macOS file system), immediately before the SliceFS read.
+- Daemon CPU: `ps -o cputime` of the daemon before and after the read, in
+  steps of 10 ms.
+- Memory: "maximum resident set size" and "peak memory footprint" of
+  `/usr/bin/time -l` over the read-only mount, which only reads. The maximum
+  RSS also counts pages that the allocator freed with `MADV_FREE` and that the
+  kernel did not take back yet. For this reason, the peak footprint (the
+  physical memory that macOS counts for the process) is nearer to the memory
+  in use.
+- Text corpus: a tar of `/usr/share /usr/lib /usr/libexec` plus `/usr/bin/*`.
+  It is not the Linux text corpus.
+- These rows are a first baseline. Do not compare them with the Linux rows:
+  the host, the FUSE layer and the text corpus are different, and the run did
+  not use `purge`.
+- Raw rows: `research_notes/SliceFS IO performance/cold-read-macos-raw.txt`
+  (with its METHOD line). Script: `cold-read-macos.sh` in the same folder.
+
+Target, `pools = true`: random uses 1.4 ms/MiB and text uses 3.1 ms/MiB. The
+target is not met.
+
+**Known limits on macOS with 16 MiB chunks** (measured at commit `7437bf9c`;
+work on the fixes continues)
+
+Same run and method, `--chunk-profile 1024/4096/16384`.
+
+| Corpus | `pools` | Direct MiB/s | SliceFS MiB/s | Daemon ms/MiB | Peak footprint MiB | Max RSS MiB | Slot hits / misses |
+|---|---|---|---|---|---|---|---|
+| random | `true` | 5079 [4858-5278] | 646 [561-667] | 4.5 [4.4-5.2] | 211 [192-215] | 543 [538-584] | 137-150 / 150-163 |
+| random | `false` (a) | 5172 [5069-5494] | 478 [469-486] | 7.3 [7.3-7.4] | 181 [178-187] | 578 [552-580] | 0 / 300 |
+| text | `true` | 5378 [5311-5412] | 408 [369-419] | 8.2 [8.0-9.1] | 216 [212-226] | 584 [552-603] | 143-151 / 147-155 |
+| text | `false` (a) | 4732 [4190-5030] | 227 [222-236] | 16.3 [15.7-16.4] | 242 [240-259] | 622 [595-681] | 0 / 298 |
+
+(a) Measured before the fix of plan 55-07, as in the Linux table.
+
+- **The memory grows with the file size.** One round, random data,
+  `pools = true`: the peak footprint is 83, 180, 212 and 237 MiB for files of
+  64, 256, 512 and 1024 MiB (maximum RSS 259, 543, 707 and 894 MiB). The
+  growth gets smaller as the file gets larger, but it does not stop at 1 GiB.
+  The memory of the daemon for one file must be bounded. Do not use the
+  16 MiB profile on macOS until this is fixed.
+- **The slot hits only about half of the lookups**: 137-151 hits for 147-163
+  misses (Linux: about 95%). The cause was not examined.
+
 ### 8.3 Design lanes and what survived the critics
 
 Five rival designers (cold reads, warm reads and metadata, hop-minimal
@@ -484,7 +692,9 @@ Full text: `research_notes/SliceFS IO performance/design-lanes.json` and
 
 Estimate (critics): cold reads about 600-850 MiB/s on Linux without the
 readahead change, about 1000-1250 MiB/s with it (to be measured). macOS
-(FUSE-T) gets the daemon-side gains only; there is no macOS baseline yet.
+(FUSE-T) gets the daemon-side gains only. Section 8.2b has the measured
+Linux rows and a first macOS baseline (FSKit). The macOS baseline does not
+compare with the Linux rows.
 
 **Metadata:**
 
@@ -614,7 +824,7 @@ memory stays known. Issue #472 (buffer pool) is the start of this work.
 | Log record buffers | the encoded record of a write | 3-4 new buffers of the payload size | none: encode once into a pooled buffer, or write head and payload as one `pwritev` | -3 to -4 copies per byte written |
 | Pack write buffers | the open pack (32 MiB) | already reused through `fl.spare` (`writer.rs:1381-1384`) | keep; later a disk file (W2) | none now |
 | Scratch vectors | located lists, id lists, iovec arrays, node decode buffers | new `Vec` per call | per thread, capacity kept, cleared on reuse | fewer small allocations |
-| Decoded chunk slot | the last decoded chunk of a reader | one slot per `FileReader` (`chunk-store/src/file.rs:396`) | keep, as a pool entry when chunks are larger than the request (16 MiB profiles) | avoids decode and hash of a big chunk per request |
+| Decoded chunk slot | the last decoded chunk of a reader | one slot per inode, shared by its readers, only for a chunk larger than the request; 64 MiB for all files; on with both values of `pools` (Phase 55, measured in 8.2b) | keep, as a pool entry when chunks are larger than the request (16 MiB profiles) | avoids decode and hash of a big chunk per request |
 | Hasher state | BLAKE3 hasher | made per call | per thread | small (BLAKE3 setup is cheap) |
 | Pack file handles | open `File` of a pack | an LRU of 64 (`shared_dir.rs:59, 184-224`) with a mutex per read and a scan of up to 64 files on a miss | keep the LRU; look up without the global mutex (sharded map or read lock); replace the `fstat` scan with an event from GC | about -1 `fstat` per `pread` today |
 | Mapped files | see 9.4 | none | see 9.4 | see 9.4 |
@@ -915,6 +1125,7 @@ pub trait MemoryGovernor: Send + Sync {
    takes of compress contexts. Raw rows:
    `research_notes/SliceFS IO performance/pools-codecs-ab-raw.txt`.
 2. `Buffers` for reply and extent buffers, with the read plan (8.5 step 2).
+   Measured rows: section 8.2b.
 3. `Buffers` for request buffers in vendored fuser, and the log record encode.
 4. `PackFiles` without the global mutex.
 5. `PackMaps` (9.4), behind its switch, measured against slice 2.
