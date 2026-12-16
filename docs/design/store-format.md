@@ -2,8 +2,8 @@
 
 This page gives the store header, the feature flags, the messages and the
 format policy of a SliceFS store. It also gives the bytes of the metadata
-maps and of the commit object. The format is not frozen yet: it can still
-change before a freeze, which is a later decision.
+maps and of the commit object. Store format 11 is frozen (see
+[Stability](#stability)).
 
 The code of the header is `crates/slicefs/src/header.rs`.
 
@@ -1509,8 +1509,9 @@ forced cut at `NODE_MAX - MAX_ENTRY` are SliceFS limits: SliceFS never lets a
 node pass `NODE_MAX`. A key with a name suffix (263 bytes) fits under
 `MAX_KEY`, and an internal entry of the longest key is below `MAX_ENTRY`.
 
-The constants decide every node ID. After the format freeze, a change is a new
-rule version and a copy of every store.
+The constants decide every node ID. Store format 11 is frozen. Thus a change
+of a constant is a new rule version, with a read path for rule version 1 or
+a conversion of each store (see [Stability](#stability)).
 
 ### Boundary salt
 
@@ -1685,6 +1686,26 @@ object. The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
 - The prefix keeps commit bytes apart from every other object kind: a node of
   another kind never decodes as a commit.
 
+## Stability
+
+- Store format 11 is frozen. Release `v2.6.0` writes it.
+- The promise: each later release reads a store of format 11 that `v2.6.0`
+  made, or converts it with a documented command.
+- The rule: each change of the store format after 11 comes with a read path
+  or a conversion, and with a test against the `v2.6.0` fixture.
+- There is no promise that a later release writes format 11. A later
+  release can write a later format.
+- The fixture is a store that the official `v2.6.0` release binary made one
+  time. Nobody makes it again. When a check of the fixture fails, fix the
+  reader, not the fixture.
+- The README of the fixture gives the rule:
+  [store-v11/README.md](../../crates/slicefs/tests/fixtures/store-v11/README.md).
+- These checks run on each PR (pull request):
+  - `crates/slicefs/tests/store_v11_fixture.rs` reads the fixture in
+    process, in `cargo test --workspace` on Linux and on macOS.
+  - `scripts/docker-linux-test/fixture-v11.sh` mounts each ref of the
+    fixture read-only with Linux FUSE.
+
 ## Format policy
 
 - The format number changes when an older SliceFS cannot parse the
@@ -1692,7 +1713,9 @@ object. The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
 - Any other change of the store adds a flag, by the rule of the flag list.
 - The format number is separate from the release number (the flag lines
   carry the release words).
-- A store of another format number is refused. There is no migration tool.
+- A store of an older format (10 or before) is refused, and there is no
+  migration tool for it. A store of a newer format is also refused. A later
+  release reads format 11 or converts it (see [Stability](#stability)).
 - The store has other version numbers inside it: the commit object has
   version 1 (`COMMIT_VERSION`), or 2 with a tar view
   (`COMMIT_VERSION_VIEW`), a tree node has rule version 1
@@ -1705,4 +1728,4 @@ object. The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
   objects, the commit object with a tar view, names as bytes, and the root
   record of four maps (see "Changes from format 10"). Every format 11
   header has the incompat flag `engine`.
-- The format is not frozen yet.
+- Store format 11 is frozen. See [Stability](#stability).
