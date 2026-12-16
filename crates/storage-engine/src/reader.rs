@@ -8,8 +8,9 @@
 //! packs that a moved/ record names when a pack of the table is gone.
 
 use crate::error::{Error, Result, corrupt};
+use crate::fetch::{Fetched, Fetching};
 use crate::index::Index;
-use crate::pack::{Loc, check};
+use crate::pack::{Loc, check_into};
 use crate::pack_list::commit_pack_vec;
 use crate::record::{Commit, Lease};
 use crate::snap_file::{SnapFile, SnapRead};
@@ -314,7 +315,16 @@ impl Reader {
     /// Reads objects, in the order of the ids. The caller bounds the bytes.
     /// An object that is not there is Corrupt: the commit needs it.
     pub fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
-        match self.read(ids) {
+        self.get_many_into(ids, self.store.t.read_bytes).map(Fetched::into_vecs)
+    }
+
+    /// Reads objects into pooled buffers of the store, in the order of the
+    /// ids: near objects of one pack are one read of at most `limit` stored
+    /// bytes (an object larger than `limit` is a read of its own). The caller
+    /// bounds the bytes of the batch with `ids` and `limit`. An object that
+    /// is not there is Corrupt: the commit needs it.
+    pub fn get_many_into(&self, ids: &[ObjectId], limit: u64) -> Result<Fetched> {
+        match self.read_into(ids, limit) {
             // With no lease the collector could delete the commit: that is no
             // damage.
             Err(Error::Corrupt(_)) if !self.hold_alive()? => Err(Error::LeaseLost),
@@ -322,28 +332,31 @@ impl Reader {
         }
     }
 
-    /// Reads objects: a node of a snapshot object from the object, the rest
-    /// from the packs.
-    fn read(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
+    /// Reads objects: a node of a snapshot object from the object (copied
+    /// into one pooled buffer), the rest from the packs.
+    fn read_into(&self, ids: &[ObjectId], limit: u64) -> Result<Fetched> {
         let Some(snap) = &self.snap else {
-            return read_located(&self.store, self, ids);
+            return read_located_into(&self.store, self, ids, limit);
         };
-        let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(ids.len());
-        let mut rest = Vec::new();
-        for id in ids {
-            let node = snap.node(id)?;
-            if node.is_none() {
-                rest.push(*id);
-            }
-            out.push(node);
+        let mut out = Fetching::new(ids.len());
+        let mut nodes: Option<usize> = None;
+        for (i, id) in ids.iter().enumerate() {
+            let Some(node) = snap.node(id)? else {
+                continue;
+            };
+            let b = *nodes.get_or_insert_with(|| out.push(self.store.buffers.take(node.len())));
+            let buf = out.buf(b);
+            let start = buf.len();
+            buf.extend_from_slice(&node);
+            out.set(i, b, start..start + node.len());
+            out.counts.decoded_bytes += node.len() as u64;
         }
+        let rest = out.missing();
         if !rest.is_empty() {
-            let mut got = read_located(&self.store, self, &rest)?.into_iter();
-            for o in out.iter_mut().filter(|o| o.is_none()) {
-                *o = got.next();
-            }
+            let wanted: Vec<ObjectId> = rest.iter().map(|i| ids[*i]).collect();
+            out.merge(&rest, read_located_into(&self.store, self, &wanted, limit)?);
         }
-        Ok(out.into_iter().flatten().collect())
+        Ok(out.done().expect("each id has its bytes"))
     }
 
     /// The bytes of the object before compression, as the table of its pack
@@ -524,7 +537,20 @@ pub(crate) fn read_located(
     from: &dyn Places,
     ids: &[ObjectId],
 ) -> Result<Vec<Vec<u8>>> {
-    let mut out: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
+    read_located_into(store, from, ids, store.t.read_bytes).map(Fetched::into_vecs)
+}
+
+/// [`read_located`] into pooled buffers of the store: one read of at most
+/// `limit` stored bytes for each extent of near objects of one pack. An
+/// object as it is (kind 0) is checked in its extent buffer and stays there;
+/// a kind 1 object is decompressed into the decode buffer of the round.
+pub(crate) fn read_located_into(
+    store: &Store,
+    from: &dyn Places,
+    ids: &[ObjectId],
+    limit: u64,
+) -> Result<Fetched> {
+    let mut out = Fetching::new(ids.len());
     let mut todo: Vec<usize> = (0..ids.len()).collect();
     for _ in 0..LOOKS {
         // The places by pack.
@@ -535,15 +561,19 @@ pub(crate) fn read_located(
             };
             places.entry(pack).or_default().push((l, *i));
         }
+        // Room for each kind 1 object of the round (a repeated id counts
+        // each time).
+        let room = places.values().flatten().filter(|(l, _)| l.kind == 1).map(|(l, _)| l.raw as usize).sum();
+        let mut dec = Decode::new(room);
         let mut gone: Vec<(PackName, Vec<usize>)> = Vec::new();
         for (pack, mut at) in places {
             at.sort_by_key(|(l, _)| l.off);
-            if !read_pack(store, pack, &at, ids, &mut out)? {
+            if !read_pack_into(store, pack, &at, ids, limit, &mut out, &mut dec)? {
                 gone.push((pack, at.into_iter().map(|(_, i)| i).collect()));
             }
         }
         let Some((first, _)) = gone.first() else {
-            return Ok(out.into_iter().flatten().collect());
+            return Ok(out.done().expect("each id has its bytes"));
         };
         let first = *first;
         // The collector copied what is live, and deleted these.
@@ -556,45 +586,115 @@ pub(crate) fn read_located(
     Err(corrupt("packs go away again and again"))
 }
 
-/// Reads objects of one pack. False: the pack is gone.
-fn read_pack(
+/// The decode buffer of a batch: taken from the pool at its first object,
+/// with room for all objects that the caller counted.
+pub(crate) struct Decode {
+    at: Option<usize>,
+    room: usize,
+}
+
+impl Decode {
+    pub(crate) fn new(room: usize) -> Decode {
+        Decode { at: None, room }
+    }
+
+    /// Checks the stored bytes of the object of the id at `i`, and writes
+    /// its bytes after the filled bytes of the decode buffer: decompressed
+    /// (kind 1) or copied (kind 0). Only checked bytes are committed. True:
+    /// the id has its part.
+    pub(crate) fn put(&mut self, store: &Store, out: &mut Fetching, i: usize, id: &ObjectId, l: &Loc, stored: &[u8]) -> bool {
+        let room = self.room;
+        let b = *self.at.get_or_insert_with(|| out.push(store.buffers.take(room)));
+        let buf = out.buf(b);
+        let start = buf.len();
+        let raw = l.raw as usize;
+        let good = if l.kind == 1 {
+            // Exactly `raw` bytes: zstd changes the bytes of its output area.
+            let ok = check_into(&store.codecs, store.hasher, id, l, stored, buf.area(raw)).is_some();
+            if ok {
+                buf.commit(raw);
+            }
+            ok
+        } else {
+            match check_into(&store.codecs, store.hasher, id, l, stored, &mut []) {
+                Some(data) => {
+                    buf.extend_from_slice(data);
+                    true
+                }
+                None => false,
+            }
+        };
+        if good {
+            out.set(i, b, start..start + raw);
+            out.counts.decoded_bytes += raw as u64;
+        }
+        good
+    }
+}
+
+/// Reads objects of one pack into pooled buffers. False: the pack is gone.
+fn read_pack_into(
     store: &Store,
     pack: PackName,
     at: &[(Loc, usize)],
     ids: &[ObjectId],
-    out: &mut [Option<Vec<u8>>],
+    limit: u64,
+    out: &mut Fetching,
+    dec: &mut Decode,
 ) -> Result<bool> {
-    let t = &store.t;
+    let gap = store.t.read_gap;
     let mut from = 0;
     while from < at.len() {
         let first = u64::from(at[from].0.off);
         let mut end = at[from].0.end();
         let mut to = from + 1;
-        // Near objects are one read.
+        // Near objects are one read of at most `limit` bytes.
         while to < at.len()
-            && u64::from(at[to].0.off) <= end + t.read_gap
-            && at[to].0.end().max(end) - first <= t.read_bytes
+            && u64::from(at[to].0.off) <= end + gap
+            && at[to].0.end().max(end) - first <= limit
         {
             end = end.max(at[to].0.end());
             to += 1;
         }
+        let len = (end - first) as usize;
         // One wrong read is no damage.
         let mut left: Vec<&(Loc, usize)> = at[from..to].iter().collect();
         for _ in 0..3 {
-            let mut buf = vec![0; (end - first) as usize];
-            let read = || store.packs.read(pack, first, &mut buf);
-            let n = match store.again(read) {
+            // A new buffer for each try: a part of an earlier try keeps its
+            // own checked bytes.
+            let mut buf = store.buffers.take(len);
+            let area = buf.area(len);
+            let n = match store.again(|| store.packs.read(pack, first, area)) {
                 Err(e) if e.kind == ErrorKind::NotFound => return Ok(false),
                 r => r?,
             };
+            buf.commit(n);
+            out.counts.preads += 1;
+            out.counts.extent_bytes += n as u64;
+            // The objects checked in place in this buffer.
+            let mut here = Vec::new();
             left.retain(|(l, i)| {
                 let start = (u64::from(l.off) - first) as usize;
-                let stored = buf[..n].get(start..start + l.stored as usize);
-                let data = stored.and_then(|s| check(&store.codecs, store.hasher, &ids[*i], l, s));
-                let bad = data.is_none();
-                out[*i] = data;
-                bad
+                let range = start..start + l.stored as usize;
+                // Only the bytes that the read gave.
+                let Some(stored) = buf.get(range.clone()) else {
+                    return true;
+                };
+                let good = match l.kind {
+                    1 => dec.put(store, out, *i, &ids[*i], l, stored),
+                    _ => check_into(&store.codecs, store.hasher, &ids[*i], l, stored, &mut []).is_some(),
+                };
+                if good && l.kind != 1 {
+                    here.push((*i, range));
+                }
+                !good
             });
+            if !here.is_empty() {
+                let b = out.push(buf);
+                for (i, range) in here {
+                    out.set(i, b, range);
+                }
+            }
             if left.is_empty() {
                 break;
             }

@@ -15,6 +15,7 @@ mod codecs;
 mod collect;
 pub mod dedup;
 mod error;
+mod fetch;
 #[cfg(feature = "index-internals")]
 pub mod index;
 #[cfg(not(feature = "index-internals"))]
@@ -40,6 +41,7 @@ pub use codecs::{CodecStats, Codecs, DEFAULT_CODECS};
 pub use collect::{CollectOptions, Collected, collect, collect_until};
 pub use dedup::DedupMap;
 pub use error::{Error, Result};
+pub use fetch::Fetched;
 pub use liveness::{Alive, HostIds, Verdict, judge};
 pub use object_core::ObjectId;
 pub use pools::{BufferPool, BufferStats, ByteClasses, NoBuffers, Poison, POISON, PooledBuf};
