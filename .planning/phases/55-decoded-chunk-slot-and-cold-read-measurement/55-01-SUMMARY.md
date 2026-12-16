@@ -65,8 +65,10 @@ Phase 54 names matched the plan facts. `Fetched` is in `fetch.rs`, as the plan s
 
 ## TDD Gate Compliance (Task 2)
 
-- RED (d54841b7): the tests plus a stub `into_parts` that returns empty vectors. The target `fetch::tests::into_parts_gives_the_buffers_and_parts` failed on its assertion (`left: []`, `right: [[104, ...], [97, 98, 99]]`, exit 101). No other test failed. The RED classifier has no adapter for the cargo test (libtest) output, so it was not run. This is a semantic assessment only: the target ran and failed for the planned reason, which is that the method gave no buffers.
-- The slot behavior tests passed at once against the Task 1 code (Task 1 is the tracer that built the behavior). Thus they are regression tests, not a RED for new code.
+- RED (d54841b7): the tests plus a stub `into_parts` that returns empty vectors. The target `fetch::tests::into_parts_gives_the_buffers_and_parts` failed on its assertion (`left: []`, `right: [[104, ...], [97, 98, 99]]`, exit 101). No other test failed. A test `(...)` commit comes before the `feat(...)` commit.
+- **Gate deviation:** `gsd_run check tdd-red-evidence` was not run, and no RED record file was written. The classifier has no adapter for the cargo test (libtest) output, and `tdd.md` does not accept self-attestation for an unsupported format. So the RED is not machine-validated. Only the semantic assessment remains: the target ran and failed on its assertion for the planned reason (the stub gave no buffers). RED cannot be done again without a rewrite of the history, so it stays as it is.
+- Unexpected GREEN (Fail-Fast rule 1): the slot behavior tests passed at once. I checked why: the code exists because Task 1 (the tracer) built it, as the plan orders. These tests are regression tests for the Task 1 code, not a RED for new code.
+- Flake check: `many_owners_on_threads_stay_under_the_cap` passed 20 of 20 runs. Its `hits > 0` and `evicted > 0` asserts depend on the thread order. One run gave hits=2446 and evicted=3085, far from 0.
 - GREEN (d8f8c3bd): `into_parts` returns `(self.bufs, self.parts)`. All tests pass. No REFACTOR was needed.
 
 ## Deviations from Plan
@@ -93,7 +95,8 @@ Phase 54 names matched the plan facts. `Fetched` is in `fetch.rs`, as the plan s
 
 ## Known Limits
 
-- `held_bytes` counts the filled length of the shared buffer, not its capacity. A class buffer is at least 192 KiB, so a small chunk counts less than it holds. The count of owners bounds this (the readers map of slicefs holds at most 64 entries). The SharedChunk doc comment says so.
+- `held_bytes` counts the filled length of the shared buffer, not its capacity. `PooledBuf` does not show its capacity, and this plan does not change `pools`. The worst case per owner is a fill just above 192 KiB in a 1152 KiB class buffer: about 950 KiB is not counted. The 64-entry readers map of slicefs stays in plan 55-03 (55-03-PLAN must_haves: "The readers map keeps its bound of 64 entries"), so there are at most 64 owners. That gives at most about 60 MiB that is not counted, next to the 64 MiB cap. The memory stays bounded, but the true worst case is about 2 x the cap. The SharedChunk doc comment states the limit.
+- **Open for 55-02 / 55-03:** to make the cap count the true memory, add a `PooledBuf::capacity` to `pools` and use it in `held_bytes`. Another way is to keep a chunk in the slot only when its buffer fill is near its capacity. This is the owner's choice, and it is not done here.
 
 ## Known Stubs
 
