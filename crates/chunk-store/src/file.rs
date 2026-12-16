@@ -434,6 +434,12 @@ impl FileReader {
         self.root.len == 0
     }
 
+    /// A reader for a READ that runs while another READ holds this reader:
+    /// the same content, cursor path and node cache, and an empty slot.
+    pub fn fork(&self) -> FileReader {
+        FileReader { root: Arc::clone(&self.root), key: self.key, nodes: HashMap::new(), path: Vec::new(), chunk: None, loads: 0 }
+    }
+
     fn node(&mut self, store: &ChunkStore, id: &ObjectId) -> Result<Arc<Node>> {
         if let Some(n) = self.nodes.get(id) {
             return Ok(Arc::clone(n));

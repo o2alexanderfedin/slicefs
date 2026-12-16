@@ -3,14 +3,15 @@
 
 use chunk_store::file::{for_each_entry, FileReader, FileWriter, LEAF_ENTRIES, NODE_CUT_ONE_IN, NODE_MIN};
 use chunk_store::engine::ReadCounts;
-use chunk_store::{ChunkStore, ObjectId, Options, DIGEST_LEN};
+use chunk_store::read_out::MAX_SEGMENTS;
+use chunk_store::{ChunkProfile, ChunkStore, ObjectId, Options, DIGEST_LEN};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use storage::mem_shared::MemShared;
 use storage::{Listed, PackName, SharedPacks, SnapName};
-use storage_engine::{read_table, Store};
+use storage_engine::{read_table, Buffers, ByteClasses, Loc, Poison, Store, BUFFER_CLASSES, DEFAULT_BUFFER_BYTES, POISON};
 
 const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
@@ -351,4 +352,181 @@ fn read_counters_bound_the_copies() {
             t.slot_bytes / mib
         );
     }
+}
+
+// ── A second READ, stale bytes, changed bytes, odd trees, big chunks ─────────
+
+#[test]
+fn fork_keeps_the_nodes_warm() {
+    let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options::default()).unwrap();
+    let files = two_files(&s);
+    let (_, data, key) = &files[0];
+    let edge = leaf_edges(&entries(&s, *key))[0];
+    assert!(edge > 3 * READ as u64, "the first three READs are in the first leaf");
+    let mut r = FileReader::open(&s, *key).unwrap();
+    assert!(r.read_into(&s, 0, READ).unwrap().to_vec() == want(data, 0, READ));
+    let before = s.read_counters();
+    let mut f = r.fork();
+    assert_eq!(f.key(), r.key());
+    assert_eq!(f.len(), r.len());
+    let out = f.read_into(&s, READ as u64, READ).unwrap();
+    let d = delta(before, s.read_counters());
+    assert!(out.to_vec() == want(data, READ as u64, READ), "the fork reads right");
+    assert_eq!(d.node_loads, 0, "the fork has the nodes of the reader");
+    assert_eq!(d.copied_bytes, 0, "the fork has an empty slot: the edge chunk is fetched, not copied from a slot");
+    // The reader still reads right after the fork read, from its slot.
+    let before = s.read_counters();
+    assert!(r.read_into(&s, READ as u64, READ).unwrap().to_vec() == want(data, READ as u64, READ));
+    let d = delta(before, s.read_counters());
+    assert!(d.copied_bytes > 0, "the reader serves its edge chunk from its slot");
+    assert_eq!(d.node_loads, 0);
+    assert!(r.read_into(&s, 2 * READ as u64, READ).unwrap().to_vec() == want(data, 2 * READ as u64, READ));
+}
+
+#[test]
+fn poison_shows_no_stale_bytes_in_replies() {
+    let mem = Arc::new(MemShared::new());
+    let mut st = Store::new(mem.clone(), mem.clone(), std::env::temp_dir().join(format!("slicefs-read-plan-poison-{}", std::process::id())));
+    st.buffers = Arc::new(Buffers::new(Arc::new(Poison::new(ByteClasses::new("test", &BUFFER_CLASSES, DEFAULT_BUFFER_BYTES), POISON))));
+    let s = ChunkStore::new(st, Options::default()).unwrap();
+    let a = noise(MIB + 17, 3);
+    let b = text(300 * KIB + 5, 5);
+    let (ka, kb) = (write(&s, &a), write(&s, &b));
+    let mut readers = [(FileReader::open(&s, ka).unwrap(), &a), (FileReader::open(&s, kb).unwrap(), &b)];
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for i in 0..200 {
+        let (r, src) = &mut readers[i % 2];
+        let len = src.len() as u64;
+        let size = 1 + (next() % (2 * READ as u64)) as usize;
+        // Every fifth READ ends at the end of the file.
+        let offset = if i % 5 == 4 { len.saturating_sub(size as u64) } else { next() % len };
+        let out = r.read_into(&s, offset, size).unwrap();
+        assert!(out.to_vec() == want(src, offset, size), "READ {i}: {offset}+{size} of {len}");
+    }
+    assert!(s.buffers().stats().pool.hits > 0, "buffers were used again: {:?}", s.buffers().stats());
+}
+
+/// The pack and the place of the chunk `id`.
+fn place_of(m: &MemShared, id: &ObjectId) -> (PackName, Loc) {
+    let mut found = None;
+    m.each(&mut |l| {
+        if found.is_none() {
+            found = read_table(m, l.name).unwrap().entries.into_iter().find(|(i, _)| i == id).map(|(_, loc)| (l.name, loc));
+        }
+        Ok(())
+    })
+    .unwrap();
+    found.expect("a pack has the chunk")
+}
+
+#[test]
+fn one_changed_byte_fails_read_into() {
+    let mem = Arc::new(MemShared::new());
+    let s = ChunkStore::on_mem(mem.clone(), Options::default()).unwrap();
+    let files = two_files(&s);
+    let mut damaged = Vec::new();
+    for (kind, (name, _, key)) in files.iter().enumerate() {
+        // A chunk near the middle of the file, of the kind of the file.
+        let e = entries(&s, *key);
+        let (mut at, mut k) = (0u64, 0);
+        while at < 2 * MIB as u64 {
+            at += e[k].1;
+            k += 1;
+        }
+        let (pack, loc) = place_of(&mem, &e[k].0);
+        assert_eq!(loc.kind as usize, kind, "{name}: a chunk of kind {kind}");
+        mem.damage(pack, loc.off as u64 + loc.stored as u64 / 2);
+        damaged.push((at, e[k].1));
+    }
+    let r = ChunkStore::read_only(Store::new(mem.clone(), mem.clone(), std::env::temp_dir()), s.hasher(), s.profile()).unwrap();
+    for (front, s) in [("write", &s), ("read-only", &r)] {
+        for ((name, data, key), (at, len)) in files.iter().zip(&damaged) {
+            let mut fr = FileReader::open(s, *key).unwrap();
+            let e = fr.read_into(s, at + len / 2 - 10, 20).unwrap_err();
+            assert!(matches!(e, chunk_store::Error::Corrupt(_)), "{front} {name}: {e}");
+            let e = FileReader::open(s, *key).unwrap().read_into(s, at - 1000, READ).unwrap_err();
+            assert!(matches!(e, chunk_store::Error::Corrupt(_)), "{front} {name}: {e}");
+            let out = FileReader::open(s, *key).unwrap().read_into(s, 0, READ).unwrap();
+            assert!(out.to_vec() == want(data, 0, READ), "{front} {name}: a READ away from the changed chunk");
+        }
+    }
+}
+
+#[test]
+fn many_tiny_chunks_stay_under_the_segment_cap() {
+    let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options::default()).unwrap();
+    let zeros = s.zero_chunk().1.len();
+    let objects: Vec<(ObjectId, Vec<u8>)> = (0..2000u64)
+        .map(|k| {
+            let b = noise(64, 1000 + k);
+            (s.put(&b).unwrap(), b)
+        })
+        .collect();
+    s.sync().unwrap();
+    // A permuted order: neighbours in the file are not neighbours in a pack.
+    let mut w = FileWriter::new();
+    let mut src = Vec::new();
+    for k in 0..2000usize {
+        let (id, b) = &objects[k * 7 % 2000];
+        w.push_chunk(&s, *id, 64).unwrap();
+        src.extend_from_slice(b);
+        if k % 500 == 499 {
+            w.write_zeros(&s, zeros as u64).unwrap();
+            src.resize(src.len() + zeros, 0);
+        }
+    }
+    let key = w.finish(&s).unwrap();
+    let zid = s.zero_chunk().0[0];
+    assert_eq!(entries(&s, key).iter().filter(|e| e.0 == zid).count(), 4, "zero chunks between the tiny ones");
+    for offset in [0u64, 7, 32 * KIB as u64 + 3] {
+        let out = FileReader::open(&s, key).unwrap().read_into(&s, offset, READ).unwrap();
+        assert!(out.to_vec() == want(&src, offset, READ), "at {offset}");
+        assert!(out.segments() <= MAX_SEGMENTS, "at {offset}: {out:?}");
+        assert!(out.segments() >= MAX_SEGMENTS - 1, "at {offset}: the cap cut the READ: {out:?}");
+    }
+}
+
+#[test]
+fn a_repeated_chunk_id_reads_twice() {
+    let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options::default()).unwrap();
+    let b = noise(5000, 77);
+    let id = s.put(&b).unwrap();
+    let mut w = FileWriter::new();
+    w.push_chunk(&s, id, b.len() as u64).unwrap();
+    w.push_chunk(&s, id, b.len() as u64).unwrap();
+    let key = w.finish(&s).unwrap();
+    let src = [&b[..], &b[..]].concat();
+    for (offset, size) in [(0u64, 10_000usize), (100, 9000), (4999, 2)] {
+        let out = FileReader::open(&s, key).unwrap().read_into(&s, offset, size).unwrap();
+        assert!(out.to_vec() == want(&src, offset, size), "{offset}+{size}");
+    }
+    // A READ that ends inside the first entry keeps the chunk in the slot;
+    // the next READ takes both entries from it.
+    let mut r = FileReader::open(&s, key).unwrap();
+    assert!(r.read_into(&s, 0, 100).unwrap().to_vec() == src[..100]);
+    assert!(r.read_into(&s, 100, 9000).unwrap().to_vec() == src[100..9100]);
+}
+
+#[test]
+fn chunks_of_16_mib_read_in_128_kib_reads() {
+    let profile = ChunkProfile::new(MIB as u32, 4 * MIB as u32, 16 * MIB as u32).unwrap();
+    let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options { profile, ..Options::default() }).unwrap();
+    let data = noise(40 * MIB, 21);
+    let key = write(&s, &data);
+    assert!(entries(&s, key).len() >= 3, "the file has chunks of several MiB");
+    let mut r = FileReader::open(&s, key).unwrap();
+    let mut offset = 0u64;
+    while offset < data.len() as u64 {
+        let out = r.read_into(&s, offset, READ).unwrap();
+        assert!(out.to_vec() == want(&data, offset, READ), "at {offset}");
+        offset += READ as u64;
+    }
+    let st = s.buffers().stats();
+    assert!(st.held_bytes <= DEFAULT_BUFFER_BYTES as u64, "{st:?}");
 }
