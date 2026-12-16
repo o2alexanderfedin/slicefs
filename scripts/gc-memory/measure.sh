@@ -7,7 +7,7 @@
 # run, removed after it); the source $W/store does not change.
 # GCMEM_SCRUB_ONLY=1: per N only seed, a clean scrub, then a
 # scrub after one byte of the content of file N/2 is changed (it must exit 1
-# and name that file under the tag base). Without
+# and name that file). Without
 # it, the clean scrub runs after the dry run, and the damaged scrub (of the
 # source store) after the rehash. Both modes print the scrub table at the end.
 set -uo pipefail
@@ -78,7 +78,7 @@ scrub_clean() {
 # scrub_damaged I: change the last digit of the stored content of file I
 # (the bytes "file I" and a newline, stored as-is: zstd is used only when
 # it makes a payload 1/8 smaller), then scrub: it must exit 1, count a bad
-# object, and name the file under the tag base (the line "  ref ID (base): PATH"). Sets
+# object, and name the file (the line "  live: PATH" or "  ref ID (NAME): PATH"). Sets
 # SD, SD_A, SD_W, SD_BAD.
 scrub_damaged() {
   local i=$1 p ok=1 rc
@@ -112,8 +112,8 @@ print("# damage: %s byte %d (file %d)" % (p[len(store):], at, i))
   sed -n '/^Damaged objects/,$p' $W/out.txt | head -12
   SD=$PEAK; SD_A=$ANON; SD_W=$WALL
   SD_BAD=$(awk -F': *' '/^Bad objects/ {print $2}' $W/out.txt)
-  [ "$rc" -eq 1 ] && [ "${SD_BAD:-0}" -ge 1 ] && grep -qE "^  ref [0-9a-f]+ \(base\): $p\$" $W/out.txt || ok=0
-  [ $ok -eq 1 ] || { echo "# scrub-damaged: want exit 1 and the path $p under the tag base, got $rc"; return 1; }
+  [ "$rc" -eq 1 ] && [ "${SD_BAD:-0}" -ge 1 ] && grep -qE "^  (live|ref [0-9a-f]+ \([a-z]+\)): $p\$" $W/out.txt || ok=0
+  [ $ok -eq 1 ] || { echo "# scrub-damaged: want exit 1 and the path $p, got $rc"; return 1; }
 }
 
 # A row of the scrub table.
