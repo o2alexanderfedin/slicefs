@@ -390,4 +390,165 @@ mod tests {
         assert!(a.get(&id(1)).is_none());
         assert_eq!(a.get(&id(2)).unwrap().len(), 300);
     }
+
+    #[test]
+    fn the_cap_evicts_the_least_recently_used_owner_first() {
+        const MIB: usize = 1 << 20;
+        let b = Buffers::pooled();
+        let slots = Arc::new(Slots::new(3 * MIB + 1));
+        let (a, bb, c, d) = (slots.owner(), slots.owner(), slots.owner(), slots.owner());
+        let under_cap = || {
+            let s = slots.stats();
+            assert!(s.held_bytes <= s.cap_bytes, "{s}");
+        };
+        a.put(id(1), chunk(&b, MIB, 1));
+        under_cap();
+        bb.put(id(2), chunk(&b, MIB, 2));
+        under_cap();
+        c.put(id(3), chunk(&b, MIB, 3));
+        under_cap();
+        assert!(a.get(&id(1)).is_some(), "A is now the newest");
+        d.put(id(4), chunk(&b, MIB, 4));
+        under_cap();
+        let s = slots.stats();
+        assert_eq!((s.kept, s.evicted, s.held, s.held_bytes), (4, 1, 3, 3 * MIB as u64), "{s}");
+        assert!(bb.get(&id(2)).is_none(), "B was the least recently used");
+        assert_eq!(a.get(&id(1)).unwrap().bytes()[0], 1);
+        assert_eq!(c.get(&id(3)).unwrap().bytes()[0], 3);
+        assert_eq!(d.get(&id(4)).unwrap().bytes()[0], 4);
+    }
+
+    #[test]
+    fn a_chunk_larger_than_the_cap_is_not_kept() {
+        let b = Buffers::pooled();
+        let slots = Arc::new(Slots::new(1 << 20));
+        let a = slots.owner();
+        a.put(id(1), chunk(&b, 100, 1));
+        a.put(id(2), chunk(&b, 2 << 20, 2));
+        let s = slots.stats();
+        assert_eq!((s.kept, s.evicted, s.held, s.held_bytes), (1, 0, 0, 0), "only the first put is kept: {s}");
+        assert!(a.get(&id(1)).is_none(), "the old entry is gone too");
+        assert!(a.get(&id(2)).is_none());
+    }
+
+    #[test]
+    fn drop_and_clear_free_the_entry() {
+        let b = Buffers::pooled();
+        let slots = Arc::new(Slots::new(1 << 20));
+        let x = slots.owner();
+        x.put(id(1), chunk(&b, 4096, 9));
+        let held = x.get(&id(1)).unwrap();
+        x.clear();
+        let s = slots.stats();
+        assert_eq!((s.held, s.held_bytes), (0, 0), "{s}");
+        assert!(x.get(&id(1)).is_none());
+        assert_eq!(held.bytes(), &[9; 4096], "a clone stays readable after the clear");
+        assert_eq!(b.stats().pool.returns, 0, "the clone keeps the buffer");
+        drop(held);
+        assert_eq!(b.stats().pool.returns, 1, "the last clone gives the buffer back");
+
+        let y = slots.owner();
+        y.put(id(2), chunk(&b, 4096, 8));
+        assert_eq!(slots.stats().held, 1);
+        drop(y);
+        let s = slots.stats();
+        assert_eq!((s.held, s.held_bytes), (0, 0), "{s}");
+        assert_eq!(b.stats().pool.returns, 2, "the drop of the owner gives the buffer back");
+    }
+
+    #[test]
+    fn the_stats_display() {
+        let b = Buffers::pooled();
+        let slots = Arc::new(Slots::new(1 << 20));
+        let a = slots.owner();
+        let mut buf = b.take(100);
+        buf.extend_from_slice(&[5; 100]);
+        a.put(id(1), SharedChunk::new(Arc::new(buf), 10..20));
+        assert!(a.get(&id(1)).is_some());
+        assert!(a.get(&id(2)).is_none());
+        assert_eq!(slots.stats().to_string(), "hits=1 misses=1 kept=1 evicted=0 held=1 held_bytes=100");
+    }
+
+    #[test]
+    fn shared_chunk_shows_only_its_range() {
+        let b = Buffers::pooled();
+        let mut buf = b.take(100);
+        buf.extend_from_slice(&(0..100).collect::<Vec<u8>>());
+        let buf = Arc::new(buf);
+        let c = SharedChunk::new(Arc::clone(&buf), 10..20);
+        let want: Vec<u8> = (10..20).collect();
+        assert_eq!(c.bytes(), &want[..]);
+        assert_eq!(&*c, &want[..]);
+        assert_eq!((c.len(), c.is_empty(), c.range(), c.held_bytes()), (10, false, 10..20, 100));
+        assert!(Arc::ptr_eq(c.buf(), &buf));
+        assert_eq!(format!("{c:?}"), "SharedChunk { range: 10..20, held_bytes: 100 }");
+        assert!(SharedChunk::new(buf, 100..100).is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "is not inside the 100 filled bytes")]
+    fn a_range_past_the_filled_bytes_panics() {
+        let b = Buffers::pooled();
+        let mut buf = b.take(4096);
+        buf.extend_from_slice(&[1; 100]);
+        // The Vec of a class buffer can be longer than the filled bytes.
+        let _ = SharedChunk::new(Arc::new(buf), 90..101);
+    }
+
+    #[test]
+    fn many_owners_on_threads_stay_under_the_cap() {
+        const THREADS: usize = 8;
+        const OWNERS: usize = 4;
+        const ROUNDS: usize = 500;
+        let b = Buffers::pooled();
+        let slots = Arc::new(Slots::new(4 << 20));
+        let owners: Vec<Vec<SlotOwner>> = (0..THREADS).map(|_| (0..OWNERS).map(|_| slots.owner()).collect()).collect();
+        let gets: u64 = std::thread::scope(|scope| {
+            let threads: Vec<_> = owners.iter().enumerate().map(|(t, mine)| {
+                let (b, slots) = (&b, &slots);
+                scope.spawn(move || {
+                    let mut gets = 0u64;
+                    let mut x: u64 = 0x9E37_79B9_7F4A_7C15 ^ t as u64;
+                    let mut next = || {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        x
+                    };
+                    // The last put of each owner: id, length, fill byte.
+                    let mut last: Vec<Option<(ObjectId, usize, u8)>> = vec![None; OWNERS];
+                    for round in 0..ROUNDS {
+                        let k = round % OWNERS;
+                        let len = 1 + (next() % (1 << 20)) as usize;
+                        let byte = (t * OWNERS + k + round) as u8;
+                        let mut raw = [0u8; object_core::ID_LEN];
+                        raw[..8].copy_from_slice(&((t * ROUNDS + round) as u64).to_le_bytes());
+                        let oid = ObjectId(raw);
+                        mine[k].put(oid, chunk(b, len, byte));
+                        last[k] = Some((oid, len, byte));
+                        let s = slots.stats();
+                        assert!(s.held_bytes <= s.cap_bytes, "{s}");
+                        let j = (next() % OWNERS as u64) as usize;
+                        if let Some((oid, len, byte)) = last[j] {
+                            gets += 1;
+                            if let Some(got) = mine[j].get(&oid) {
+                                assert_eq!(got.len(), len);
+                                assert_eq!((got[0], got[len - 1]), (byte, byte));
+                            }
+                        }
+                    }
+                    gets
+                })
+            }).collect();
+            threads.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        let s = slots.stats();
+        assert!(s.held as usize <= THREADS * OWNERS && s.held > 0, "{s}");
+        assert!(s.held_bytes <= s.cap_bytes, "{s}");
+        assert_eq!(s.hits + s.misses, gets, "{s}");
+        assert!(s.evicted > 0 && s.hits > 0, "{s}");
+        drop(owners);
+        let s = slots.stats();
+        assert_eq!((s.held, s.held_bytes), (0, 0), "{s}");
+    }
 }
