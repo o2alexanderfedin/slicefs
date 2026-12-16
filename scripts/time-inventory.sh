@@ -1,16 +1,18 @@
 #!/bin/bash
-# Time inventory: the checker of VT-01 and VT-03 (Phase 45).
+# Time inventory: the checker of VT-01 and VT-03 (Phase 45, Phase 56).
 #
 # VT-01: the production code of slicefs and storage-engine (and the SyncWait
 # of chunk-store) sleeps, reads the time and makes timed waits only through
 # the injected Clock, except a listed few with a reason. VT-03: a test stays
-# on real time only with a reason. The script finds every sleep, time read and
-# timed wait in that code, gives each prod hit one class with a reason, and
-# checks that each real sleep in a test has a "// real time:" reason.
+# on real time only to wait for an event, never for a fixed time. The script
+# finds every sleep, time read and timed wait in that code, gives each prod
+# hit one class with a reason, and checks that each real sleep in a test is
+# an event poll or a sleep of a listed by-hand spike.
 #
 # Usage: scripts/time-inventory.sh [--gate | --self-test]
 #   (no argument)  print the inventory; exit 1 on an unclassified prod hit
-#   --gate         the same, and exit 1 also on a test sleep with no reason
+#   --gate         the same, and exit 1 also on a test sleep that is a fixed
+#                  wait or that has no reason
 #   --self-test    run the cases of the script on small fixture trees
 # The script can run from any directory. It prints repo-relative paths only.
 # It needs bash, awk (BSD awk, mawk or gawk), grep, find and sort. It does not
@@ -74,25 +76,20 @@
 #                    plain #[ignore] or #[ignore = ...] attribute (a sleep in
 #                    a closure of that fn counts; a nested fn does not). Its
 #                    reason comment is not read
-#   test-fixed-wait  "// real time: fixed wait (<tag>): <reason>", where the
-#                    tag is an issue number #N or a name of TEST_EXCEPTIONS
+#   test-fixed-wait  "// real time: fixed wait (<tag>): <reason>", for any
+#                    tag (an issue number #N, other-process, real-latency,
+#                    watchdog or another). A fixed wait fails the gate: a test
+#                    that stays on real time (real processes, signals or a
+#                    FUSE mount) waits for an event, not for a fixed time
 #   test-unmarked    any other sleep: no reason, an event poll with no
 #                    enclosing loop (mark poll-noloop) or with a loop that has
 #                    no exit (mark poll-noexit), for example for _ in 0..3 or
-#                    a loop whose only break is unconditional, an unknown tag,
-#                    or the old form "// real time: <reason>"
+#                    a loop whose only break is unconditional, or the old form
+#                    "// real time: <reason>"
 # "// real time: watchdog: <reason>" marks the real-time bound of an event
 # wait (a recv_timeout of a hang guard, or the bound of a poll loop). It is
 # not a sleep and the gate does not read it; above a sleep it is no reason,
 # and the sleep is test-unmarked.
-# TEST_EXCEPTIONS (the tags of a fixed wait that need no issue):
-#   other-process  the wait orders the test against a real child process, a
-#                  FUSE mount or a lock of another holder
-#                  (CONTEXT "[Cross-process waits]")
-#   real-latency   the real time is what the test measures: the real time of
-#                  a stop, the lock-stats rows, the pace of the stress harness
-#   watchdog       a real-time bound that fails a hung test (CONTEXT
-#                  "[Hang guard]")
 # SPIKES (the by-hand spikes): a spike is a test with #[ignore] that measures
 # real time and that only a person runs. It is exempt from the gate only when
 # its file and fn are in SPIKES and the fn has the attribute. The attribute
@@ -104,7 +101,6 @@
 #   hit <kind> <file>:<line> <class> <fn> <text>     (fn is - outside a fn)
 #   scope <path> deferred <reason>                   (one for each path)
 #   rule <class> <hits> <reason>                     (one for each rule)
-#   exception <name> <hits> <reason>                 (one for each exception)
 #   spike <file> <fn> <hits> <reason>                (one for each spike)
 #   fixed <tag> <file>:<line>                        (one for each fixed wait)
 #   total prod=<n> test=<n> out-of-scope=<n> bench=<n> <class>=<n> ...
@@ -112,8 +108,8 @@
 #         fixed-wait=, unmarked= and spike=)
 #
 # Exit code: 0 when complete. 1 when a prod hit is unclassified or awk fails.
-# With --gate, also 1 while a test hit is test-unmarked (test-spike does not
-# fail it). 2 on a usage error.
+# With --gate, also 1 while a test hit is test-fixed-wait or test-unmarked
+# (test-event-poll and test-spike do not fail it). 2 on a usage error.
 
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.." || exit 2
@@ -146,14 +142,6 @@ crates/metadata/tests@[Crate scope]: not converted in Phase 45
 crates/chunk-store/tests@[Crate scope]: not converted in Phase 45
 crates/storage-cli/tests@[Crate scope]: not converted in Phase 45
 DEFERRED_END
-
-# The tags of a fixed wait in a test that need no issue. One on each line:
-# <name>@<reason>.
-read -r -d '' TEST_EXCEPTIONS <<'EXCEPTIONS_END'
-other-process@the wait orders the test against a real child process, a FUSE mount or a lock of another holder
-real-latency@the real time is what the test measures: the real time of a stop, the lock-stats rows, the pace of the stress harness
-watchdog@a real-time bound that fails a hung test
-EXCEPTIONS_END
 
 # The by-hand spikes: tests that measure real time and that only a person
 # runs (cargo test --ignored). One on each line: <file>@<fn>@<reason>. A sleep
@@ -421,14 +409,22 @@ fn waits() {
     fails=$((fails + 1))
   fi
 
-  # F2, F3: a fixed wait that names an issue or a listed exception.
+  # F2, F3: a fixed wait fails the gate, also with an issue number or a tag
+  # that was an exception before Phase 56; the gate names its file and line.
   fresh
   fixture crates/slicefs/tests/drain.rs '#[test]
 fn drains() {
     // real time: fixed wait (#123): no event for the drain wait
     std::thread::sleep(Duration::from_millis(20));
 }'
-  run_case "F2: a fixed wait with an issue number is test-fixed-wait" 0 0 test-fixed-wait
+  run_case "F2: a fixed wait with an issue number fails the gate" 0 1 test-fixed-wait
+  if grep -q 'crates/slicefs/tests/drain.rs:4' "$t/err-gate"; then
+    echo "ok    F2: the gate names the file and line of a fixed wait"
+  else
+    echo "FAIL  F2: the gate does not name crates/slicefs/tests/drain.rs:4"
+    sed 's/^/      stderr (--gate): /' "$t/err-gate"
+    fails=$((fails + 1))
+  fi
   fresh
   fixture crates/slicefs/src/work.rs 'pub fn add(a: u32) -> u32 {
     a + 1
@@ -442,16 +438,16 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
     }
 }'
-  run_case "F3: a fixed wait with a listed exception is test-fixed-wait" 0 0 test-fixed-wait
+  run_case "F3: a fixed wait with a former exception tag fails the gate" 0 1 test-fixed-wait
 
-  # F4: a tag that is no issue and no exception, and the old form.
+  # F4: a fixed wait with any other tag, and the old form.
   fresh
   fixture crates/storage-s3/tests/later.rs '#[test]
 fn later() {
     // real time: fixed wait (later): the fix comes later
     std::thread::sleep(Duration::from_millis(20));
 }'
-  run_case "F4: a fixed wait with an unknown tag is test-unmarked" 0 1 test-unmarked
+  run_case "F4: a fixed wait with any other tag fails the gate" 0 1 test-fixed-wait
   fresh
   fixture crates/storage-s3/tests/old.rs '#[test]
 fn old() {
@@ -529,7 +525,6 @@ SCR=$(mktemp -d "${TMPDIR:-/tmp}/time-inv.XXXXXX") || exit 2
 trap 'rm -rf "$SCR"' EXIT
 RC=0
 printf '%s\n' "$RULES" > "$SCR/rules"
-printf '%s\n' "$TEST_EXCEPTIONS" > "$SCR/exceptions"
 printf '%s\n' "$SPIKES" > "$SCR/spikes"
 
 # One awk program for each file. It finds the test regions and the enclosing
@@ -673,26 +668,15 @@ END {
 }
 AWK_END
 
-# The classes. The rules file comes first, then the exceptions file, then the
-# spikes file, then the raw hits. Each prod hit gets the class of the first
-# rule that matches; a test hit in a listed spike fn with the #[ignore] mark
-# is test-spike; each other test hit gets the class of its mark. The output
-# is the hit records, the rule, exception, spike and fixed records, then one
-# line "counts <class>=<n> ...".
+# The classes. The rules file comes first, then the spikes file, then the raw
+# hits. Each prod hit gets the class of the first rule that matches; a test
+# hit in a listed spike fn with the #[ignore] mark is test-spike; each other
+# test hit gets the class of its mark (a fixed-wait mark of any tag is
+# test-fixed-wait). The output is the hit records, the rule, spike and fixed
+# records, then one line "counts <class>=<n> ...".
 read -r -d '' CLASSPROG <<'CLASS_END'
 FNR == 1 { part++ }
 part == 2 {
-  if ($0 == "") next
-  n = split($0, P, "@")
-  if (n != 2) {
-    printf "time-inventory: bad exception (%d fields): %s\n", n, $0 > "/dev/stderr"
-    bad = 1
-    next
-  }
-  ne++; ENAME[ne] = P[1]; EWHY[ne] = P[2]; EXC[P[1]] = ne; EHITS[ne] = 0
-  next
-}
-part == 3 {
   if ($0 == "") next
   n = split($0, P, "@")
   if (n != 3) {
@@ -735,12 +719,8 @@ $1 == "raw" {
     cls = "test-unmarked"
     if (mark == "poll") cls = "test-event-poll"
     else if (mark ~ /^fixed:/) {
-      tag = substr(mark, 7)
-      if (tag ~ /^#[0-9]+$/ || (tag in EXC)) {
-        cls = "test-fixed-wait"
-        if (tag in EXC) EHITS[EXC[tag]]++
-        NFX++; FXTAG[NFX] = tag; FXLOC[NFX] = loc
-      }
+      cls = "test-fixed-wait"
+      NFX++; FXTAG[NFX] = substr(mark, 7); FXLOC[NFX] = loc
     }
   } else cls = kind
   printf "hit\t%s\t%s\t%s\t%s\t%s\n", kind, loc, cls, fn, text
@@ -749,7 +729,6 @@ $1 == "raw" {
 }
 END {
   for (r = 1; r <= nr; r++) printf "rule\t%s\t%d\t%s\n", RCLS[r], RHITS[r], RWHY[r]
-  for (e = 1; e <= ne; e++) printf "exception\t%s\t%d\t%s\n", ENAME[e], EHITS[e], EWHY[e]
   for (x = 1; x <= ns; x++) printf "spike\t%s\t%s\t%d\t%s\n", SPFILE[x], SPFN[x], SPHITS[x], SPWHY[x]
   for (x = 1; x <= NFX; x++) printf "fixed\t%s\t%s\n", FXTAG[x], FXLOC[x]
   printf "counts\tprod=%d\ttest=%d\tout-of-scope=%d\tbench=%d\tclock=%d\tclock-impl=%d\tprimitive=%d\twall=%d\tother-process=%d\tlock-stats=%d\tunclassified=%d\tevent-poll=%d\tfixed-wait=%d\tunmarked=%d\tspike=%d\n",
@@ -804,10 +783,10 @@ while IFS= read -r f; do
 done < "$SCR/files"
 
 awk -F"$TAB" '$1 == "raw"' "$SCR/all" > "$SCR/raw"
-awk -F"$TAB" "$CLASSPROG" "$SCR/rules" "$SCR/exceptions" "$SCR/spikes" "$SCR/raw" > "$SCR/classed" || RC=1
+awk -F"$TAB" "$CLASSPROG" "$SCR/rules" "$SCR/spikes" "$SCR/raw" > "$SCR/classed" || RC=1
 awk -F"$TAB" '$1 == "hit"' "$SCR/classed"
 printf '%s\n' "$DEFERRED" | awk -F@ -v t="$TAB" 'NF >= 2 { print "scope" t $1 t "deferred" t $2 }'
-awk -F"$TAB" '$1 == "rule" || $1 == "exception" || $1 == "spike" || $1 == "fixed"' "$SCR/classed"
+awk -F"$TAB" '$1 == "rule" || $1 == "spike" || $1 == "fixed"' "$SCR/classed"
 COUNTS=$(awk -F"$TAB" '$1 == "counts"' "$SCR/classed" | cut -f2-)
 printf 'total\t%s\n' "$COUNTS"
 
@@ -815,6 +794,12 @@ NUNCL=$(awk -F"$TAB" '$1 == "hit" && $2 == "prod" && $4 == "unclassified"' "$SCR
 if [ "$NUNCL" -gt 0 ]; then
   echo "time-inventory: $NUNCL prod hit(s) unclassified:" >&2
   awk -F"$TAB" '$1 == "hit" && $2 == "prod" && $4 == "unclassified" { print "  " $3 " fn " $5 }' "$SCR/classed" >&2
+  RC=1
+fi
+NFIX=$(awk -F"$TAB" '$1 == "hit" && $2 == "test" && $4 == "test-fixed-wait"' "$SCR/classed" | wc -l | tr -d ' ')
+if [ "$GATE" = 1 ] && [ "$NFIX" -gt 0 ]; then
+  echo "time-inventory: gate: $NFIX fixed wait(s); a real-time test waits for an event, not a fixed time (VT-03):" >&2
+  awk -F"$TAB" '$1 == "hit" && $2 == "test" && $4 == "test-fixed-wait" { print "  " $3 " fn " $5 }' "$SCR/classed" >&2
   RC=1
 fi
 NUNM=$(awk -F"$TAB" '$1 == "hit" && $2 == "test" && $4 == "test-unmarked"' "$SCR/classed" | wc -l | tr -d ' ')
