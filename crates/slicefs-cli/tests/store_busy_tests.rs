@@ -89,7 +89,7 @@ fn rig() -> Rig {
 fn watchdog() -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     thread::spawn(move || {
-        // real time: fixed wait (watchdog): the real-time bound of a test that hangs
+        // real time: watchdog: the real-time bound of a test that hangs
         if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(WAIT) {
             eprintln!("store_busy_tests watchdog: no finish after {} s", WAIT.as_secs());
             std::process::abort();

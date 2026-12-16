@@ -467,7 +467,7 @@ fn gc_after_a_killed_hold(via: &str) {
             let _ = child.wait();
             panic!("the child was not ready after {CHILD_LIMIT:?}");
         }
-        // real time: fixed wait (other-process): the pause of a poll for the READY line of the child process
+        // real time: event poll: the READY line of the child process
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     // SIGKILL, and the wait: the kernel then gives back its flocks.

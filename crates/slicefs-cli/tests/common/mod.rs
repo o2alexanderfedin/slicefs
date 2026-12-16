@@ -78,7 +78,7 @@ pub fn manual_app(clock: Arc<storage_engine::ManualClock>, tuning: storage_engin
 pub fn watchdog(name: &'static str, limit: std::time::Duration) -> std::sync::mpsc::Sender<()> {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
-        // real time: fixed wait (watchdog): the real-time bound of a test that hangs
+        // real time: watchdog: the real-time bound of a test that hangs
         if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
             eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
             std::process::abort();
