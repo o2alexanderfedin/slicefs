@@ -30,14 +30,14 @@ use pools::PooledBuf;
 /// profile). The cap counts the capacity of the buffers that the chunks keep
 /// alive ([`SharedChunk::held_bytes`]), so the memory of the slots stays at
 /// or below 64 MiB. A 16 MiB chunk that is stored as it is (kind 0) and
-/// fetched alone stays in the extent buffer of its read, which also has room
-/// for up to `read_gap` (64 KiB) of gap: 16 MiB + 64 KiB. Three such chunks
-/// fit; a fourth one evicts the least recently used. A decompressed 16 MiB
-/// chunk (kind 1) fetched alone holds exactly 16 MiB. A READ that fetches
-/// two big chunks keeps one of them in a buffer of both (about 32 MiB). A
-/// reader keeps a chunk only when the chunk is
-/// larger than the READ, so with the default 4/8/32 KiB profile and 128 KiB
-/// READs the slots hold nothing. It is a part of the pools budget, next to
+/// fetched alone stays in the extent buffer of its read, which has the exact
+/// size of the chunk (a lone object has no gap): 16 MiB. A decompressed
+/// 16 MiB chunk (kind 1) fetched alone holds exactly 16 MiB too. So four
+/// such chunks fit, and a fifth one evicts the least recently used. A READ
+/// that fetches two big chunks keeps one of them in a buffer of both (about
+/// 32 MiB). A reader keeps a chunk only when the chunk is larger than the
+/// READ, so with the default 4/8/32 KiB profile and 128 KiB READs the slots
+/// hold nothing. It is a part of the pools budget, next to
 /// [`crate::DEFAULT_BUFFER_BYTES`] of the idle read buffers. It is a constant,
 /// not a config key: the key `pools` turns the slots off as a whole.
 pub const DEFAULT_SLOT_BYTES: usize = 64 << 20;
@@ -102,8 +102,9 @@ impl SharedChunk {
     /// The bytes of memory that the chunk keeps alive: the capacity of the
     /// whole buffer, not the bytes of the chunk. A class buffer has the size
     /// of its class (at least 192 KiB) also for a small chunk, and the extent
-    /// buffer of a batch read also holds the other objects of the batch and
-    /// up to `read_gap` (64 KiB) of gap. [`Slots`] counts this against its
+    /// buffer of a batch read of more than one object also holds the other
+    /// objects of the batch and up to `read_gap` (64 KiB) of gap (the buffer
+    /// of a lone object has its exact size). [`Slots`] counts this against its
     /// cap, so the memory of the held chunks stays at or below the cap.
     pub fn held_bytes(&self) -> usize {
         self.buf.capacity()

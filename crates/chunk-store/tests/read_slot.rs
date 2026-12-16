@@ -139,9 +139,9 @@ fn sequential_reads_in_one_big_chunk_decode_once() {
             let (hits, misses, kept) = slot_delta(slots, s.buffers().slots().stats());
             let held = s.buffers().slots().stats().held_bytes;
             println!("SLOT {front} {name}: reads={} decodes={} hits={hits} misses={misses} kept={kept} copied_bytes={} held_bytes={held}", d.reads, d.decodes, d.copied_bytes);
-            // A chunk fetched alone: its bytes and at most `read_gap` of
-            // room (64 KiB).
-            assert!((CHUNK as u64..=(CHUNK + 64 * KIB) as u64).contains(&held), "{front} {name}: held_bytes {held}");
+            // A chunk fetched alone: a buffer of its exact size, with no
+            // room for a gap.
+            assert_eq!(held, CHUNK as u64, "{front} {name}: held_bytes");
             assert_eq!((d.reads, d.decodes), (128, 1), "{front} {name}: {d:?}");
             assert_eq!((hits, misses, kept), (127, 1, 1), "{front} {name}");
             assert_eq!(d.copied_bytes, 0, "{front} {name}: a slot hit copies nothing");
@@ -406,6 +406,41 @@ fn the_slot_bytes_stay_under_the_global_cap() {
     assert_eq!(slots.stats().held_bytes, before - held3, "the drop of reader 3 frees its entry");
 }
 
+/// `DEFAULT_SLOT_BYTES` is 4 x 16 MiB: four readers of 16 MiB kind 0 chunks
+/// that read in turn keep all four chunks. A chunk fetched alone is kept in
+/// a buffer of its exact size, so after the first round every READ is a hit.
+#[test]
+fn four_big_chunks_fit_under_the_default_cap() {
+    let mem = Arc::new(MemShared::new());
+    let s = ChunkStore::on_mem(mem, big_opts()).unwrap();
+    assert_eq!(s.buffers().slots().cap_bytes(), 4 * CHUNK);
+    let datas: Vec<Vec<u8>> = (0..4).map(|i| noise(CHUNK, 31 + i)).collect();
+    let mut readers: Vec<(FileReader, &[u8])> = datas
+        .iter()
+        .map(|d| {
+            let (key, _) = file_of_chunks(&s, &[d]);
+            (FileReader::open(&s, key).unwrap(), &d[..])
+        })
+        .collect();
+    let slots = Arc::clone(s.buffers().slots());
+    let mut first = None;
+    for round in 0..8u64 {
+        if round == 1 {
+            first = Some((s.read_counters(), slots.stats()));
+        }
+        for (i, (r, data)) in readers.iter_mut().enumerate() {
+            let offset = round * READ as u64;
+            assert!(r.read_into(&s, offset, READ).unwrap().to_vec() == want(data, offset, READ), "reader {i} at {offset}");
+        }
+    }
+    let (counts, stats) = first.unwrap();
+    let st = slots.stats();
+    let (hits, misses, kept) = slot_delta(stats, st);
+    assert_eq!(delta(counts, s.read_counters()).decodes, 0, "no fetch after the first round: {st}");
+    assert_eq!((hits, misses, kept), (28, 0, 0), "rounds 2 to 8 are hits: {st}");
+    assert_eq!((st.evicted, st.held, st.held_bytes), (0, 4, 4 * CHUNK as u64), "{st}");
+}
+
 /// A crafted manifest names a chunk of the slot with another length: the
 /// hit is Corrupt, not a slice out of range.
 #[test]
@@ -432,7 +467,7 @@ fn a_slot_hit_with_another_length_is_corrupt() {
 #[test]
 fn poison_shows_no_stale_bytes_through_the_slot() {
     let mem = Arc::new(MemShared::new());
-    // Room for one 16 MiB chunk (with its read gap), not for two.
+    // Room for one 16 MiB chunk, not for two.
     let pool = Poison::new(class_pool(), POISON);
     let s = front_with(&mem, big_opts(), Buffers::with_slot_bytes(Arc::new(pool), 17 * MIB));
     let a = [noise(CHUNK, 21), noise(CHUNK, 22)];

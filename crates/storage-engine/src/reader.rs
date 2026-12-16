@@ -594,21 +594,24 @@ pub(crate) fn read_located_into(
         let room = places.values().flatten().filter(|(l, _)| l.kind == 1).map(|(l, _)| l.raw as usize).sum();
         let mut dec = Decode::new(room);
         // The stored bytes of the distinct places, and the most gap bytes:
-        // the room of the extent buffer of the round.
+        // the room of the extent buffer of the round. A gap is only between
+        // two distinct places of one pack, so a pack of n places has at most
+        // n - 1 gaps, and a lone object gets a buffer of its exact size (a
+        // kept 16 MiB chunk then holds 16 MiB, not 16 MiB + `read_gap`).
         let mut stored = 0u64;
-        let mut count = 0u64;
+        let mut joins = 0u64;
         for at in places.values_mut() {
             at.sort_by_key(|(l, _)| l.off);
             let mut last = None;
             for (l, _) in at.iter() {
                 if last != Some(l.off) {
                     stored += u64::from(l.stored);
-                    count += 1;
+                    joins += u64::from(last.is_some());
                     last = Some(l.off);
                 }
             }
         }
-        let ext_room = stored.saturating_add(left.min(each.saturating_mul(count)));
+        let ext_room = stored.saturating_add(left.min(each.saturating_mul(joins)));
         let mut ext = Extent { buf: store.buffers.take(usize::try_from(ext_room).unwrap_or(usize::MAX)), parts: Vec::new() };
         let mut gone: Vec<(PackName, Vec<usize>)> = Vec::new();
         for (pack, at) in places {
