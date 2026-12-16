@@ -17,9 +17,9 @@ affects: [53-06, 53-07, 53-08 (CLI test migration), 53-12 (in-crate call sites a
 actuals:
   tokens: 11600
   tasks: 2
-  commits: 4
+  commits: 5
 plan_head_before: c90af25089c9a3101e7bb3d6f29383f158d0f5af
-plan_head_after: 8a3e352b32006fc64ada671306ffc0d2059c4eb8
+plan_head_after: a362bbb8f263f8284d554fe25fa275536a506ba8
 
 tech-stack:
   added: []
@@ -78,6 +78,7 @@ completed: 2026-12-15
 | 1 GREEN | de19395d | feat(53-05): seed and import refuse a path with no store; seed makes no branch |
 | 2 RED | cb39aeb2 | test(53-05): RED tests of the test flow helpers |
 | 2 GREEN | 8a3e352b | feat(53-05): test flow helpers create_seed_clone* behind test-support |
+| refactor | a362bbb8 | refactor(53-05): drop the no-header arm of dedup_bases |
 
 ## Verification
 
@@ -85,7 +86,8 @@ completed: 2026-12-15
 - `cargo test -p slicefs-cli --test seed_repeat_tests test_flow`: 4 passed.
 - `cargo test -p slicefs-cli --lib cli::`: 49 passed. `cargo test -p slicefs-cli --lib`: 76 passed.
 - `cargo build -p slicefs-cli`, `cargo check -p slicefs` and `cargo check -p slicefs --features test-support`: no warning outside the vendored fuser.
-- `cargo clippy -p slicefs --lib` (with and without `--features test-support`) and `-p slicefs-cli --lib --bins --test seed_repeat_tests`, with `-D warnings -D clippy::allow_attributes_without_reason`: clean.
+- `cargo clippy -p slicefs --lib` (with and without `--features test-support`, run again after the last commit) and `-p slicefs-cli --lib --bins --test seed_repeat_tests`, with `-D warnings -D clippy::allow_attributes_without_reason`: clean.
+- `seed_repeat_tests` ran again after the refactor commit: 21 passed.
 - `cargo tree -p slicefs-cli -e features`: `slicefs feature "test-support"` 1 time. `cargo tree -p slicefs-cli -e normal,features`: `test-support` 0 times.
 - `bash scripts/storage-inventory.sh --gate`: exit 0 after each task.
 - All the acceptance greps of the plan give the expected counts: the branch gate 0, `no store at` 1, `fn seed_on_branch` 0, `fn has_refs` 0, `check_write_full` 0, `same_tree_root` 0, the wrappers 0, the store-setting fields 0, `pub name: String` 1 in each struct, `` `seed` `` in the `--branch` doc 0, 4 `pub fn create_seed_clone`, the cfg and `doc(hidden)` lines 1 each, `^test-support` 1, `"test-support"` 1 (in `[dev-dependencies]`).
@@ -93,12 +95,14 @@ completed: 2026-12-15
 
 ### RED evidence
 
+The evidence is the quoted `cargo test` output below, as in 53-04. The classifier `gsd_run check tdd-red-evidence` reads only TAP, JUnit XML, `go test`, swift-testing and `unittest` reports, not the libtest text of `cargo test`, so it was not run.
+
 - Task 1 RED (`b52987f1`): 5 of the 7 new tests failed on their assertions. The missing path, the empty directory and the directory of other files all gave exit 0 (the old seed made a store there). The import gave exit 0 with no text. `--dedup-from` with no store gave `the store P has no refs` and not the no-store text. Two tests passed at once: `a_seed_into_a_new_store_makes_a_tag_and_no_branch` and `the_global_branch_option_makes_no_branch_on_seed`. A named seed already went through `new_root`, so they guard the removal and are not RED. No test was made to fail on purpose.
 - Task 2 RED (`cb39aeb2`): the RED commit has the four signatures with a body that gives `not built yet`, so the tests compile. All 4 tests failed on their first call, not on a build error.
 
 ## In-crate call sites for plan 53-12
 
-`cargo check -p slicefs --tests --examples` fails at these places only:
+One pass of `cargo check -p slicefs --tests --examples` fails at these places. More errors can show after the first fixes, because the compiler stops some checks after the first errors:
 - `seed.rs` tests: lines 1231, 1250, 1252, 1262, 1274, 1285 (`name: Some(..)`), 1307, 1330, 1364, 1393, 1416.
 - `mount.rs` 1971, 2255, 2539; `stats.rs` 676, 723; `expiry.rs` 136; `examples/embed.rs` 38.
 - The tests of `import.rs` do not call `run_import` and need no change.
@@ -107,13 +111,21 @@ In `crates/slicefs-cli/tests`, 39 files still use the old API (132 wrapper calls
 
 Note for these plans: the old wrappers read `None` as "the setting of the store". The helpers read `None` as "the default of a new store", as `store create` does. A test that seeds again into a store with another hash, profile or salt must give the same setting again. Otherwise `store create` refuses it with "the store exists with other settings". This happens only when a setting is `Some`. With all settings `None`, an existing store is not checked.
 
+## Deferred Items
+
+These are outside the files of this plan, so they were not changed:
+- Public items that now have no caller: `content::check_seed_options`, `open::store_io_on_branch_unchecked` and `metadata::names::RefMap::same_tree_root`.
+- The doc of `roots::existed_note` still describes the root of the same tree that an unnamed seed found (#621).
+- Scripts that run `slicefs seed` with no `store create` before it and no `--name`: `scripts/pack-measure/seed-measure.sh`, `scripts/release/image.sh`, `scripts/macos-mount-test/large-copy.sh`, `scripts/docker-linux-test/two-machine.sh`, `scripts/docker-linux-test/limits.sh`. `scripts/docker-linux-test/tar-view.sh` has `--name` but no `store create`. Plans 53-09 and 53-10 name these scripts. (`scripts/prolly-bench/bench.sh` runs the `seed` of the `prolly-bench` binary, not of `slicefs`.)
+
 ## Deviations from Plan
 
 1. **[Plan detail] `finish` stays.** The plan's code pointers list `finish` with the branch path. `new_root` still uses it, so only `seed_on_branch` and `has_refs` are removed.
 2. **[Rule 1] `Seed` lost `app` and `store`.** After the branch path was removed, the build warned that these fields are never read. The struct is no longer generic, and `fill` takes `&Seed<'_>`.
-3. **[Process] Task 2 RED stub.** A test of a missing module is a build failure, which the TDD rules do not accept as RED. The RED commit therefore has the signatures with a `not built yet` body.
-4. **[Process] Branch.** The commits are on `feature/53-seed-tag-only`, as the launch message says. The protected-branch check passed. The agent-branch allow-list of the executor does not match this name (the same as 53-03 and 53-04).
-5. **[Orchestrator] No ROADMAP, STATE or REQUIREMENTS update**, as the launch message says.
+3. **[Rule 1] Dead arm of `dedup_bases` removed.** Its "the store has no refs" arm for a path with no header could not run after the no-store refusal of `prepare_store` (commit a362bbb8).
+4. **[Process] Task 2 RED stub.** A test of a missing module is a build failure, which the TDD rules do not accept as RED. The RED commit therefore has the signatures with a `not built yet` body.
+5. **[Process] Branch.** The commits are on `feature/53-seed-tag-only`, as the launch message says. The protected-branch check passed. The agent-branch allow-list of the executor does not match this name (the same as 53-03 and 53-04).
+6. **[Orchestrator] No ROADMAP, STATE or REQUIREMENTS update**, as the launch message says.
 
 ## Known Stubs
 
@@ -126,4 +138,4 @@ None. T-53-11: the missing-path, empty-directory and foreign-directory tests che
 ## Self-Check: PASSED
 
 - FOUND: `crates/slicefs/src/test_flow.rs` (4 `pub fn create_seed_clone`), `crates/slicefs/src/seed.rs` (`no store at`), `crates/slicefs/src/lib.rs` (`pub mod test_flow`).
-- FOUND: commits b52987f1, de19395d, cb39aeb2, 8a3e352b are ancestors of HEAD.
+- FOUND: commits b52987f1, de19395d, cb39aeb2, 8a3e352b, a362bbb8 are ancestors of HEAD.
