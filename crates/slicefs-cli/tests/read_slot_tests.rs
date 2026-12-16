@@ -195,3 +195,110 @@ fn a_new_content_keeps_the_slot_of_the_inode() {
     assert_eq!(cs.read_counters().decodes, decodes, "the first chunk came from the slot of the inode");
     assert!(read(&fs, ino, at, READ) == patch, "the new bytes");
 }
+
+/// A READ of 1 KiB: every chunk of the default 4/8/32 KiB profile is larger,
+/// so the slot keeps the chunk of the READ.
+const SMALL: usize = KIB;
+
+/// A file system with the default chunk profile and pooled buffers.
+fn small_fs(store: &Path) -> (SliceFsFilesystem, Arc<ChunkStore>) {
+    new_fs(store, ChunkProfile::DEFAULT, Buffers::pooled())
+}
+
+fn slot_stats(cs: &ChunkStore) -> storage_engine::SlotStats {
+    cs.buffers().slots().stats()
+}
+
+/// CONTEXT [Slot] idle trim: the slot of an inode stays while a handle of it
+/// is open and goes at its last release.
+#[test]
+fn the_last_release_frees_the_slot() {
+    let dir = TempDir::new().unwrap();
+    let (fs, cs) = small_fs(dir.path());
+    let data = noise(64 * KIB, 9);
+    let ino = file(&fs, "f", &data);
+    let h1 = open(&fs, ino, libc::O_RDONLY);
+    let h2 = open(&fs, ino, libc::O_RDONLY);
+    assert!(read(&fs, ino, 0, SMALL) == data[..SMALL]);
+    assert!(slot_stats(&cs).held >= 1, "the chunk is kept: {}", slot_stats(&cs));
+    release(&fs, ino, h1);
+    assert!(slot_stats(&cs).held >= 1, "h2 is open: {}", slot_stats(&cs));
+    release(&fs, ino, h2);
+    let st = slot_stats(&cs);
+    assert_eq!((st.held, st.held_bytes), (0, 0), "the last release frees the slot: {st}");
+    // The next READ fetches the chunk again and keeps it again.
+    assert!(read(&fs, ino, SMALL, SMALL) == data[SMALL..2 * SMALL]);
+    assert_eq!(slot_stats(&cs).held, 1);
+}
+
+/// CONTEXT [Slot] memory bound and idle trim: the readers map keeps at most
+/// 64 inodes; a new inode empties a full map, which frees the slots of its
+/// entries. The bytes of the slots stay under the slot cap all the time.
+#[test]
+fn evicted_readers_free_their_slots() {
+    let dir = TempDir::new().unwrap();
+    let (fs, cs) = small_fs(dir.path());
+    let files: Vec<(u64, Vec<u8>)> = (0..65)
+        .map(|i| {
+            let data = noise(64 * KIB, 100 + i);
+            (file(&fs, &format!("f{i}"), &data), data)
+        })
+        .collect();
+    // All handles stay open: a last release would drop the slot by itself.
+    let handles: Vec<u64> = files.iter().map(|(ino, _)| open(&fs, *ino, libc::O_RDONLY)).collect();
+    let cap = storage_engine::DEFAULT_SLOT_BYTES as u64;
+    for (i, (ino, data)) in files.iter().enumerate() {
+        assert!(read(&fs, *ino, 0, SMALL) == data[..SMALL], "file {i}");
+        let st = slot_stats(&cs);
+        assert!(st.held_bytes <= cap, "file {i}: {st}");
+        match i {
+            63 => assert_eq!(st.held, 64, "64 entries, each with its slot: {st}"),
+            64 => assert_eq!(st.held, 1, "the 65th inode emptied the map: {st}"),
+            _ => {}
+        }
+    }
+    for ((ino, _), fh) in files.iter().zip(handles) {
+        release(&fs, *ino, fh);
+    }
+    assert_eq!(slot_stats(&cs).held, 0, "{}", slot_stats(&cs));
+}
+
+/// The reclaim of a deleted inode removes its readers entry, which frees
+/// its slot.
+#[test]
+fn a_deleted_inode_frees_its_slot() {
+    let dir = TempDir::new().unwrap();
+    let (fs, cs) = small_fs(dir.path());
+    let data = noise(64 * KIB, 11);
+    let ino = file(&fs, "gone", &data);
+    // A READ with no open handle: the unlink reclaims the inode at once.
+    assert!(read(&fs, ino, 0, SMALL) == data[..SMALL]);
+    assert_eq!(slot_stats(&cs).held, 1);
+    assert!(matches!(h::handle_unlink(&fs, 1, "gone"), EmptyResult::Ok));
+    let st = slot_stats(&cs);
+    assert_eq!((st.held, st.held_bytes), (0, 0), "{st}");
+}
+
+/// CONTEXT [Proof]: the unmount line keeps its parts and adds the slot
+/// counters at the end, on one line (`ab.sh` greps it as one line).
+#[test]
+fn the_pools_line_shows_the_slots() {
+    let dir = TempDir::new().unwrap();
+    let (fs, _cs) = small_fs(dir.path());
+    let data = noise(64 * KIB, 13);
+    let ino = file(&fs, "f", &data);
+    let fh = open(&fs, ino, libc::O_RDONLY);
+    assert!(read(&fs, ino, 0, SMALL) == data[..SMALL]);
+    release(&fs, ino, fh);
+    let line = fs.pools_line();
+    assert!(line.starts_with("pools: compress hits="), "{line}");
+    assert!(!line.contains('\n'), "{line}");
+    let buffers = line.find(" buffers hits=").unwrap_or_else(|| panic!("{line}"));
+    let slots = line.find(" slots hits=").unwrap_or_else(|| panic!("{line}"));
+    assert!(buffers < slots, "{line}");
+    let kept: u64 = line[slots..].split(" kept=").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{line}"));
+    assert!(kept >= 1, "{line}");
+    for part in ["misses=", "evicted=", "held=", "held_bytes="] {
+        assert!(line[slots..].contains(part), "{part}: {line}");
+    }
+}

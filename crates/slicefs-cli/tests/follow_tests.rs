@@ -475,6 +475,31 @@ fn a_view_ends_with_its_last_handle() {
     w.stop();
 }
 
+/// CONTEXT [Slot] idle trim on a follower mount: the release of a handle
+/// frees the decoded-chunk slot of its inode in the view of the handle,
+/// also when the view stays (here the current view of the mount).
+#[test]
+fn a_follower_release_frees_the_slot() {
+    let app = common::app(None);
+    let (dir, store) = seeded_on(&app);
+    let w = writer_on(&app, &store, &dir.path().join("local-w"));
+    let data = pseudo_random(64 << 10, 3);
+    write_file(&w.fs, "s", &data);
+    commit(&w);
+    let f = follower_on(&app, &store, 60);
+    let slots = Arc::clone(app.buffers().slots());
+    let (ino, fh) = open_read(&f.fs, "s");
+    // 1 KiB: every chunk of the default profile is larger, so it is kept.
+    assert_eq!(read_at(&f.fs, ino, fh, 0, 1024).unwrap(), data[..1024]);
+    assert!(slots.stats().held >= 1, "{}", slots.stats());
+    close(&f.fs, ino, fh);
+    assert_eq!(live_views(&f), 1, "the current view stays");
+    let st = slots.stats();
+    assert_eq!((st.held, st.held_bytes), (0, 0), "{st}");
+    f.stop();
+    w.stop();
+}
+
 fn third_commit_swap(w: &Started, f: &Started) {
     write_file(&w.fs, "c", b"third");
     commit(w);
