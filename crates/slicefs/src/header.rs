@@ -1143,18 +1143,13 @@ pub fn create(app: &impl StoreOpener, store: &Path) -> std::io::Result<()> {
     create_with(app, store, DEFAULT_HASHER, ChunkProfile::DEFAULT, None, &[])
 }
 
-/// [`create`] with the hash `hasher`, the chunk profile `profile` and the
-/// boundary salt `salt` of `slicefs store create`. As [`create`], it refuses
-/// with `AlreadyExists` when the tag exists, also when a parallel create wins
-/// the race: the caller then reads the header of the winner.
-pub fn create_settings(app: &impl StoreOpener, store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>) -> std::io::Result<()> {
-    create_with(app, store, hasher, profile, salt, &[])
-}
-
 /// [`create`] with the header [`marker_with_salt`]`(hasher, profile, salt, node)`
-/// and the lines `lines` after it. The text is parsed before anything is
-/// written, so a bad line makes nothing.
-fn create_with(app: &impl StoreOpener, store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, lines: &[String]) -> std::io::Result<()> {
+/// and the lines `lines` after it (`slicefs store create` with its settings
+/// and the lines of `--format-line`). The text is parsed before anything is
+/// written, so a bad line makes nothing. As [`create`], it refuses with
+/// `AlreadyExists` when the tag exists, also when a parallel create wins the
+/// race: the caller then reads the header of the winner.
+pub(crate) fn create_with(app: &impl StoreOpener, store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, lines: &[String]) -> std::io::Result<()> {
     let known = hasher_by_tag(hasher.tag()).ok_or_else(|| refuse(format!("the hash {} is not a hash that this SliceFS knows", hasher.name())))?;
     let node = crate::content::random_bytes::<16>()?;
     let mut text = marker_with_salt(hasher, profile, salt, node);

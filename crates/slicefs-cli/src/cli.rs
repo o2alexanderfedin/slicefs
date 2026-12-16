@@ -793,6 +793,12 @@ pub enum StoreCmd {
         /// salt. On a store that exists, `random` matches any salt.
         #[arg(long, value_name = "random|HEX", value_parser = crate::content::parse_boundary_salt)]
         boundary_salt: Option<SaltOpt>,
+        /// Test hook: a line to add to the header of a new store, for example
+        /// `incompat test-new-feature r-test`. Repeat it for more lines. The
+        /// scripts use it to make a store with an unknown feature flag. A
+        /// store that exists does not compare the lines.
+        #[arg(long = "format-line", value_name = "LINE", hide = true)]
+        format_line: Vec<String>,
     },
 }
 
@@ -1191,8 +1197,12 @@ mod tests {
     fn test_store_create_flags() {
         let cli = Cli::try_parse_from(["slicefs", "store", "create", "/data"]).unwrap();
         assert_eq!(cli.command.stores(), vec![std::path::Path::new("/data")]);
-        let Cmd::Store { cmd: StoreCmd::Create { store, hash, chunk_profile, boundary_salt } } = cli.command else { panic!("expected Store Create") };
+        let Cmd::Store { cmd: StoreCmd::Create { store, hash, chunk_profile, boundary_salt, format_line } } = cli.command else { panic!("expected Store Create") };
         assert_eq!((store, hash, chunk_profile, boundary_salt), (PathBuf::from("/data"), None, None, None));
+        assert!(format_line.is_empty(), "no --format-line: the header has no extra line");
+        let args = ["slicefs", "store", "create", "/data", "--format-line", "compat b r-test", "--format-line", "compat a r-test"];
+        let Cmd::Store { cmd: StoreCmd::Create { format_line, .. } } = Cli::try_parse_from(args).unwrap().command else { panic!("expected Store Create") };
+        assert_eq!(format_line, ["compat b r-test", "compat a r-test"], "repeatable, in order");
         let args = ["slicefs", "store", "create", "/data", "--hash", "sha256", "--chunk-profile", "16/64/256", "--boundary-salt", "random"];
         let Cmd::Store { cmd: StoreCmd::Create { hash, chunk_profile, boundary_salt, .. } } = Cli::try_parse_from(args).unwrap().command else { panic!("expected Store Create") };
         assert_eq!((hash.as_deref(), chunk_profile, boundary_salt), (Some("sha256"), Some(ChunkProfile::new(16384, 65536, 262144).unwrap()), Some(SaltOpt::Random)));
