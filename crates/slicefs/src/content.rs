@@ -512,7 +512,8 @@ impl Reader {
 
     /// A reader of the same content for a READ that runs while another READ
     /// holds this one: it shares the cursor path and the node cache (no node
-    /// is loaded again) and has an empty chunk slot.
+    /// is loaded again) and has an empty chunk slot, which it does not fill:
+    /// a fork is for one READ.
     pub fn fork(&self) -> Reader {
         Reader(self.0.fork())
     }

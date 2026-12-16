@@ -403,6 +403,9 @@ pub struct FileReader {
     /// The last chunk of a READ that ended inside it: its ID and its checked
     /// bytes.
     chunk: Option<(ObjectId, Vec<u8>)>,
+    /// A READ that ends inside a chunk puts that chunk into `chunk`. False
+    /// on a fork: it is for one READ, so the copy would be dropped unused.
+    fills_slot: bool,
     /// Nodes loaded from the store (cache misses).
     loads: u64,
 }
@@ -418,7 +421,7 @@ impl FileReader {
     /// Open the content `key`.
     pub fn open(store: &ChunkStore, key: ObjectId) -> Result<Self> {
         let root = Arc::new(load_node(store, &key)?);
-        Ok(FileReader { root, key, nodes: HashMap::new(), path: Vec::new(), chunk: None, loads: 0 })
+        Ok(FileReader { root, key, nodes: HashMap::new(), path: Vec::new(), chunk: None, fills_slot: true, loads: 0 })
     }
 
     /// The key this reader reads.
@@ -437,7 +440,8 @@ impl FileReader {
 
     /// A reader for a READ that runs while another READ holds this reader:
     /// the same content, cursor path and node cache (clones of `Arc`s), so
-    /// its READ loads no node again, and an empty slot.
+    /// its READ loads no node again, and an empty slot. A fork is for one
+    /// READ: it does not fill its slot (a fork of a fork does not either).
     pub fn fork(&self) -> FileReader {
         FileReader {
             root: Arc::clone(&self.root),
@@ -445,6 +449,7 @@ impl FileReader {
             nodes: self.nodes.clone(),
             path: self.path.clone(),
             chunk: None,
+            fills_slot: false,
             loads: self.loads,
         }
     }
@@ -502,7 +507,7 @@ impl FileReader {
     /// chunk). Zero chunks come from the zero run of the store with no
     /// fetch, and the chunk in the slot with no fetch. When the READ ends
     /// inside a fetched chunk, that chunk goes into the slot for the next
-    /// READ.
+    /// READ (not on a fork: see [`FileReader::fork`]).
     ///
     /// The bytes that the batch reads and holds are the stored bytes of the
     /// chunks the READ needs plus at most `read_gap` (64 KiB) between them,
@@ -564,7 +569,7 @@ impl FileReader {
         let out = ReadOut::assemble(&pieces, zeros, slot, fetched, &store.buffers());
         let mut slot_bytes = 0;
         // The READ ends inside a fetched chunk: keep it for the next READ.
-        if let Some(Piece::Part(k, r)) = pieces.last() {
+        if let Some(Piece::Part(k, r)) = pieces.last().filter(|_| self.fills_slot) {
             if (r.end as u64) < lens[*k] {
                 let bytes = out.fetched().expect("a part has its batch").bytes(*k);
                 let mut v = self.chunk.take().map(|(_, v)| v).unwrap_or_default();

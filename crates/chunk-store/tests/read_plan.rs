@@ -425,11 +425,13 @@ fn fork_keeps_the_nodes_warm() {
     assert!(out.to_vec() == want(data, READ as u64, READ), "the fork reads right");
     assert_eq!(d.node_loads, 0, "the fork has the nodes of the reader");
     assert_eq!(d.copied_bytes, 0, "the fork has an empty slot: the edge chunk is fetched, not copied from a slot");
+    assert_eq!(d.slot_bytes, 0, "the fork is for one READ: it does not fill its slot");
     // The reader still reads right after the fork read, from its slot.
     let before = s.read_counters();
     assert!(r.read_into(&s, READ as u64, READ).unwrap().to_vec() == want(data, READ as u64, READ));
     let d = delta(before, s.read_counters());
     assert!(d.copied_bytes > 0, "the reader serves its edge chunk from its slot");
+    assert!(d.slot_bytes > 0, "the same READ on the reader fills its slot");
     assert_eq!(d.node_loads, 0);
     assert!(r.read_into(&s, 2 * READ as u64, READ).unwrap().to_vec() == want(data, 2 * READ as u64, READ));
 }
