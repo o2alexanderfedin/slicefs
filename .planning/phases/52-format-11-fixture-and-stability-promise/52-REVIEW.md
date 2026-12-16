@@ -27,6 +27,7 @@ findings:
   total: 13
   necessity: 1
 status: issues_found
+fix_status: 12 of 13 fixed (IN-07 not fixed)
 ---
 
 # Phase 52: Code Review Report
@@ -73,6 +74,8 @@ The necessity rubric (`necessity-review.md`) was read and applied.
 
 ### WR-01: Test-only hook costs a mutex lock on each read in release builds
 
+**Fix status:** fixed in 0abcbf77. A flag `read_bytes_hook_on` (AtomicBool) is set by the setter; `read_root` locks the hook only when the flag is set. The setter still forwards to the served view.
+
 **File:** `crates/slicefs/src/filesystem.rs:3213-3219`
 **Issue:** `read_root` now calls `self.read_bytes_hook.lock().clone()` on
 every call, in every build. Every read worker locks this one mutex. The
@@ -108,6 +111,8 @@ on.
 
 ### WR-02: The in-process read loop is unbounded
 
+**Fix status:** fixed in d85b3f22. `read_all` stops when the data passes the size attribute and returns an error. A test hook that adds a byte to each reply shows it.
+
 **File:** `crates/slicefs/tests/store_v11_fixture.rs:189-198`
 **Issue:** `read_all` stops only on an empty block. Some reader regressions
 never return an empty block, for example a reader that ignores `offset` or
@@ -133,6 +138,8 @@ fn read_all(fs: &SliceFsFilesystem, ino: u64, size: u64, path: &str) -> Result<V
 
 ### WR-03: The in-process check does not check the size attribute
 
+**Fix status:** fixed in 9f1b5c4c. The line holds `meta.size`, and a read with a different byte count is an error. A test hook that drops a byte shows it.
+
 **File:** `crates/slicefs/tests/store_v11_fixture.rs:232-234`
 **Issue:** The size field of a regular file line is `data.len()`, the number
 of bytes read. It is not `meta.size`, the stored inode size that
@@ -154,6 +161,8 @@ S_IFREG => {
 ```
 
 ### WR-04: docs-check now accepts four generic flags on every page
+
+**Fix status:** fixed in dfbc2c8d. The six flags are accepted only when their program (gh, tar, docker, unshare) is the last command word before the flag in the same code line or span. The selftest has cases for both sides. On all docs pages, README.md and the fixture pages the only new report is `--dir` of a python script in `docs/research/prolly-trees.md:1005` (that page already fails on `--stem`).
 
 **File:** `scripts/docs-check.py:60-65`
 **Issue:** `FLAGS_OTHER` is a global allow list (line 180). The new entries
@@ -180,6 +189,8 @@ elif flag not in known and flag in OWNER_WORD and OWNER_WORD[flag] not in line:
 
 ### WR-05: `mountpoint -q` runs with no timeout
 
+**Fix status:** fixed in 7a3c1146. `timeout -s KILL 10 mountpoint -q`; on exit 137 the wait stops and a FAIL line names the ref. The same bound is in `tar-view.sh` and `raw-names.sh` (Docker runs pass).
+
 **File:** `scripts/docker-linux-test/fixture-v11.sh:50-51`
 **Issue:** `mountpoint` calls `stat()` on the mount point (util-linux; the
 hang was not reproduced here). On a FUSE mount
@@ -198,6 +209,8 @@ if ! timeout -s KILL 2 mountpoint -q $R/mnt; then
 ```
 
 ### WR-06: Impossible-state guard — the sums count check equals the regular file count by construction
+
+**Fix status:** fixed in 2e087004 (requires human verification: a necessity finding, fixed on owner request). NREG is now counted by awk on MANIFEST itself, not by the lister; a sums file with one line less fails the test (checked in a shell).
 
 **File:** `scripts/docker-linux-test/fixture-v11.sh:60-61`
 **Category:** necessity
@@ -218,6 +231,8 @@ if the count must be independent, count the regular files on the mount
 
 ### IN-01: The hook docs say "committed content" and "reply bytes", but the hook also sees uncommitted data and fragments
 
+**Fix status:** fixed in e4c63099 (type, field and setter docs).
+
 **File:** `crates/slicefs/src/filesystem.rs:379-382, 1346-1347, 1630-1631`
 **Issue:** `ReadBytesHook` says argument 2 is "the reply bytes". The field
 says "each read of committed content". But `read_root` is also called on the
@@ -230,6 +245,8 @@ open write handle, a part of the reply before the pending writes go on top)".
 
 ### IN-02: The selftest of `fixture-list.py` never runs
 
+**Fix status:** fixed in c4f88631 (`fixture-v11.sh` runs the selftest first).
+
 **File:** `scripts/docker-linux-test/fixture-list.py:163-200`
 **Issue:** `selftest` checks `enc`, `dec`, the modes and `sums`. No script,
 no workflow and no test calls it. The Rust `enc` and `dec` in
@@ -239,6 +256,8 @@ contract. A change to the Python encoder is not checked automatically.
 near the top of `fixture-v11.sh`.
 
 ### IN-03: The `binary` macro also unsets `merge` for the text files
+
+**Fix status:** fixed in d7176d89. The `.md` pages set `merge` again; all fixture paths keep `-text`; `git status` shows no changed fixture file.
 
 **File:** `.gitattributes:2-5`
 **Issue:** `binary` is `-diff -merge -text`. Lines 3-5 set `diff` again but
@@ -252,6 +271,8 @@ with no line merge. Also, `-text` on line 2 repeats what `binary` sets.
 
 ### IN-04: Duplicate MANIFEST lines merge with no error
 
+**Fix status:** fixed in 69f56314. Two ref lines or blocks for one name, two entry lines with one path, and a bad `%XX` are errors.
+
 **File:** `crates/slicefs/tests/store_v11_fixture.rs:119-121, 274-282, 252-270`
 **Issue:** A second `entries NAME` block replaces the first one
 (`blocks.insert`). Two entry lines with the same path collapse into one key
@@ -263,6 +284,8 @@ cover it, so a strict parser is the only guard against such an edit.
 a key that already exists, and when `dec` finds a `%` with no two hex digits.
 
 ### IN-05: A `.DS_Store` in the fixture dir fails the checks on macOS
+
+**Fix status:** fixed in 61cbfcb3 (`.DS_Store` skipped in `files()` and `copy_tree()`, and in `.gitignore`).
 
 **File:** `crates/slicefs/tests/store_v11_fixture.rs:420-441, 134-146`
 **Issue:** `sha256sums_match_the_fixture` requires the files on disk to be
@@ -277,6 +300,8 @@ with `.DS_Store`, or say in the failure text that a stray file is the cause.
 
 ### IN-06: An old present-tense sentence reads as if format 11 is not frozen
 
+**Fix status:** fixed in 2b5c5a04 (af:plain; docs-check same-facts and pages pass).
+
 **File:** `docs/design/store-format.md:194-195`
 **Issue:** "The format number changes from 10 to 11. Only the number
 changes. This change is not the format freeze of #156." The fact is still
@@ -289,6 +314,8 @@ freeze came later (see [Stability](#stability))."
 
 ### IN-07: The write probe counts any error as "refused"
 
+**Fix status:** not fixed: not in the requested set.
+
 **File:** `scripts/docker-linux-test/fixture-v11.sh:73-77`
 **Issue:** Any exit code other than 0 and 137 counts as a refused write.
 This includes `ENOTCONN` from a daemon that stopped and `EIO`. The probe
@@ -297,6 +324,17 @@ daemon that stopped, so the risk is low.
 **Fix:** Keep the error text and check it:
 `timeout -s KILL 10 sh -c "echo x > $P" 2>$R/probe.err; RC=$?` and then
 `grep -q 'Read-only file system' $R/probe.err`.
+
+## Fix verification
+
+All checks ran in the main checkout (`workflow.use_worktrees` is false), at 2b5c5a04:
+
+- `cargo test -p slicefs --test store_v11_fixture`: 4 passed.
+- `cargo clippy --locked -p slicefs --all-targets -- -D warnings -D clippy::allow_attributes_without_reason`: exit 0.
+- `scripts/time-inventory.sh --gate`: exit 0.
+- `timeout 590 scripts/docker-linux-test/run.sh fixture-v11`: exit 0 (lister, sums, and all 3 refs ok). `tar-view` and `raw-names` Docker runs: exit 0 (at c4f88631, after the WR-05 change).
+- `scripts/docs-check.py selftest`: ok. `pages` on all docs pages, README.md and the fixture pages: the same 32 old reports in `docs/research/` and `docs/superpowers/`, plus the one new `--dir` report of WR-04.
+- No fixture store byte changed.
 
 ---
 
