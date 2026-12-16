@@ -195,8 +195,8 @@ The last line accepts these points:
   change is not the format freeze of #156.
 
 The owner decided the lines below on 2026-12-12 for Phase 49 (#281). They
-join format 11. Format 11 is not released, so the format number does not
-change.
+join format 11. Format 11 was not released at that time, so the format number
+did not change.
 
 - `decision tar-view = opt-in-manifest-format-11`
 - `decision tar-writer = ustar-pax-overflow-v1`
@@ -1692,17 +1692,18 @@ object. The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
 - The promise: each later release reads a store of format 11 that `v2.6.0`
   made, or converts it with a documented command.
 - The rule: each change of the store format after 11 comes with a read path
-  or a conversion, and with a test against the `v2.6.0` fixture.
+  or a conversion, and with a test against the `v2.6.0` fixture (a test
+  store, see below).
 - There is no promise that a later release writes format 11. A later
   release can write a later format.
 - The fixture is a store that the official `v2.6.0` release binary made one
-  time. Nobody makes it again. When a check of the fixture fails, fix the
+  time. Do not make it again. When a check of the fixture fails, fix the
   reader, not the fixture.
 - The README of the fixture gives the rule:
   [store-v11/README.md](../../crates/slicefs/tests/fixtures/store-v11/README.md).
 - These checks run on each PR (pull request):
   - `crates/slicefs/tests/store_v11_fixture.rs` reads the fixture in
-    process, in `cargo test --workspace` on Linux and on macOS.
+    the test process (with no mount), in `cargo test --workspace` on Linux and on macOS.
   - `scripts/docker-linux-test/fixture-v11.sh` mounts each ref of the
     fixture read-only with Linux FUSE.
 
@@ -1715,7 +1716,8 @@ object. The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
   carry the release words).
 - A store of an older format (10 or before) is refused, and there is no
   migration tool for it. A store of a newer format is also refused. A later
-  release reads format 11 or converts it (see [Stability](#stability)).
+  release reads a store of format 11 or converts it (see
+  [Stability](#stability)).
 - The store has other version numbers inside it: the commit object has
   version 1 (`COMMIT_VERSION`), or 2 with a tar view
   (`COMMIT_VERSION_VIEW`), a tree node has rule version 1

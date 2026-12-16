@@ -37,7 +37,7 @@ Linux and macOS, and you use it as a normal POSIX file system.
 
 ## Status
 
-- Release `v2.6.0` froze store format 11. Each later release reads a store of
+- Store format 11 is frozen. Each later release reads a store of
   format 11 that `v2.6.0` made, or converts it with a documented command.
   See [Stability](docs/design/store-format.md#stability). This build reads and
   writes stores of format 11 only. For an older store, see

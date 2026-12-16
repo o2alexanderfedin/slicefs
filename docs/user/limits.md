@@ -6,7 +6,7 @@ and the limits of a store. The design source of the limits is
 
 ## Status
 
-- Release `v2.6.0` froze store format 11. Each later release reads a store
+- Store format 11 is frozen. Each later release reads a store
   of format 11 that `v2.6.0` made, or converts it with a documented command
   ([#156](https://github.com/o2alexanderfedin/slicefs/issues/156)). See
   [Stability](../design/store-format.md#stability).
