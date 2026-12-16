@@ -21,9 +21,9 @@ affects: [54-05, 54-06, 54-07]
 actuals:
   tokens: 12200
   tasks: 3
-  commits: 5
+  commits: 7
 plan_head_before: ecb83505ed651c9cba2380d5be9fb0b8fadec857
-plan_head_after: e1847992a4b6fa08f79ab76150eeaf1786264aeb
+plan_head_after: c8816246
 tech-stack:
   added: []
   patterns: [one READ = one cursor walk + one batched fetch, reply as slices of pooled buffers, segment cap with copy of the rest]
@@ -56,7 +56,7 @@ One file READ is now one walk of a leaf cursor and one `ChunkStore::read_many_in
 - `crates/chunk-store/src/read_out.rs`:
   - `ReadOut` owns the `Fetched` of the READ, an own buffer (pooled, or a `Vec` for `from_vec`) and the segments (buffer, byte range) in byte order.
   - `pub(crate) assemble(pieces, zero, slot, fetched, buffers)`: pass 1 decides which pieces are copied. From the fetched piece that would start segment 64, all pieces are copied. Pass 2 takes one buffer of exactly the own bytes and fills it. A segment merges with the one before it when both are in the same buffer and touch.
-  - `Debug` shows only sizes (`ReadOut { len, segments, own }`). A compile-time check asserts `Send`. There are 4 unit tests (from_vec, Debug, own pieces in one pooled segment, the cap).
+  - `Debug` shows only sizes (`ReadOut { len, segments, own }`). A compile-time check asserts `Send`. There are 4 unit tests (from_vec, Debug, own pieces in one pooled segment, many own pieces in one segment). The cap itself is tested by `many_tiny_chunks_stay_under_the_segment_cap`.
 - `crates/chunk-store/src/file.rs`:
   - `FileReader` has a cursor `path: Vec<(Arc<Node>, u64)>` and a `loads` counter.
   - `seek(pos)` climbs while `pos` is outside the node, then descends through the node cache with the old length and level checks (same Corrupt text).
@@ -92,10 +92,12 @@ That is 1 pread per READ. For noise, the extent bytes are close to the file byte
 | 2 GREEN | c279c236 | feat(54-04): read counters of a READ: preads, extent, decoded and copied bytes |
 | 3 RED | d8ab9889 | test(54-04): add failing tests for fork, stale bytes, changed bytes and odd trees |
 | 3 GREEN | e1847992 | feat(54-04): FileReader::fork shares the cursor path and the node cache |
+| - | d444bd4d | docs(54-04): complete leaf cursor, read_into and pooled ReadOut plan |
+| follow-up | c8816246 | test(54-04): the slot needs the length of the entry; no scratch dirs left |
 
 ## Verification
 
-- `cargo test -p chunk-store --test read_plan -- --nocapture`: 9 passed, and it prints the two `READ COUNTERS` lines. The tests are:
+- `cargo test -p chunk-store --test read_plan -- --nocapture`: 10 passed, and it prints the two `READ COUNTERS` lines. The tests are:
   - `read_into_gives_the_bytes_of_the_file`
   - `at_most_two_preads_per_pack_per_read`
   - `read_counters_bound_the_copies`
@@ -105,7 +107,8 @@ That is 1 pread per READ. For noise, the extent bytes are close to the file byte
   - `many_tiny_chunks_stay_under_the_segment_cap`
   - `a_repeated_chunk_id_reads_twice`
   - `chunks_of_16_mib_read_in_128_kib_reads`
-- `cargo test -p chunk-store` (whole crate): all pass. Results: lib 61, file_tests 10 (`zero_chunks_need_no_read_of_the_store` unchanged), file_writers_memory 1, front_bounded_memory 2 (1 ignored, long), front_faults 8, front_parity 54, profile_tests 9, put_kind_tests 7, read_plan 9.
+  - `the_slot_needs_the_length_of_the_entry` (follow-up c8816246)
+- `cargo test -p chunk-store` (whole crate): all pass. Results: lib 61, file_tests 10 (`zero_chunks_need_no_read_of_the_store` unchanged), file_writers_memory 1, front_bounded_memory 2 (1 ignored, long), front_faults 8, front_parity 54, profile_tests 9, put_kind_tests 7, read_plan 9 (10 after the follow-up).
 - `cargo test -p slicefs --test store_v11_fixture`: 4 passed, after Task 1 and again at the end.
 - `cargo test -p slicefs --lib content`: 15 passed.
 - `cargo test -p slicefs-cli --test rehash_tests --test follow_tests`: 17 and 48 passed (these tests read through `FileReader::read`).
@@ -126,7 +129,7 @@ The `gsd check tdd-red-evidence` classifier was not run, because it has no adapt
 
 ## Deviations from Plan
 
-1. **[Rule 1 - Bug] The slot also checks the length.** The old reader served a chunk from the slot when only the id matched. A crafted tree that lists one id with two lengths could then slice past the slot bytes and panic. Now the slot is used only when the id and the length both match. Otherwise the chunk is fetched, and the length check gives Corrupt. (Task 1, c1828cf7.)
+1. **[Rule 1 - Bug] The slot also checks the length.** The old reader served a chunk from the slot when only the id matched. A crafted tree that lists one id with two lengths could then slice past the slot bytes and panic. Now the slot is used only when the id and the length both match. Otherwise the chunk is fetched, and the length check gives Corrupt. (Task 1, c1828cf7; test `the_slot_needs_the_length_of_the_entry` in c8816246.)
 2. **The test seeds were chosen to give leaf edges.** With 4 MiB files, a node cut (1 in 512 after 64 entries) is not sure. Noise seed 10 and text seed 9 each give two leaf edges. The test computes the edges with the cut rule of the writer and asserts that there is at least one, so a READ crosses a leaf edge.
 3. **The zero chunks of the tiny-chunk test use `write_zeros`, not `push_chunk`.** `push_chunk` of the zero id fails with `Missing`, because the zero chunk is not stored.
 4. **The segment-cap test permutes the push order** (chunk `k * 7 mod 2000`). Tiny chunks in put order lie next to each other in a pack and would merge into few segments. The permuted order makes the cap cut the READ, and the test asserts `segments() >= MAX_SEGMENTS - 1`.
@@ -137,7 +140,7 @@ The `gsd check tdd-red-evidence` classifier was not run, because it has no adapt
 
 - Memory of one READ: the extents of the batch (each at most the READ bytes plus one max chunk), the decode buffer, the own buffer (exact size of the own bytes, at most the READ), and the slot (one chunk). `read` holds one window of 1 MiB at a time, plus its output `Vec` (the caller asks for that size). A direct `read_into` with a very large `size` makes one large batch, so the caller must bound `size`. The doc comment says this, and 54-05 uses 128 KiB.
 - When the cap cuts a READ, the own buffer is the exact size from pass 1, so it does not grow.
-- The table reads of a cold read-only front (the 64 KiB tail read) can overlap the last data range of a pack. The test counts such a read as a data read, and the bound of 2 still holds.
+- The pread test counts each read that overlaps a data range of a pack, so a table read that overlaps one also counts against the bound of 2.
 
 ## Threat model
 
@@ -153,4 +156,4 @@ None. The RED stubs (`read_counters` returning zeros, `fork` with no path) were 
 ## Self-Check: PASSED
 
 - FOUND: crates/chunk-store/src/read_out.rs, crates/chunk-store/tests/read_plan.rs
-- FOUND commits: c1828cf7, 079a34f2, c279c236, d8ab9889, e1847992 (all ancestors of HEAD)
+- FOUND commits: c1828cf7, 079a34f2, c279c236, d8ab9889, e1847992, d444bd4d, c8816246 (all ancestors of HEAD)
