@@ -30,7 +30,7 @@ metrics:
   duration: ~25 min
   completed: 2026-12-15
 actuals:
-  tokens: 5200
+  tokens: 5245
   tasks: 3
   commits: 3
 plan_head_before: f77b12a1dbf4b93e0312b0d4468c9e3fe63542c2
@@ -55,7 +55,7 @@ After (HEAD e2ffc330):
 total prod=47 test=42 out-of-scope=36 bench=11 clock=11 clock-impl=9 primitive=1 wall=7 other-process=14 lock-stats=5 unclassified=0 event-poll=24 fixed-wait=12 unmarked=0 spike=6
 ```
 
-The plan expected `test=44` and `fixed-wait=14`. Its numbers are from HEAD 8bcf41b3, before plans 56-01 and 56-02 removed two fixed waits. The changes this plan made are the same: event-poll +1 (store_spec_tests.rs), spike +6 (the six sleeps of `s5_gate_fairness`), fixed-wait -7.
+The plan expected `test=44` and `fixed-wait=14`. Its numbers are from HEAD 8bcf41b3. Between 8bcf41b3 and f77b12a1, plans 56-01 and 56-02 removed two fixed-wait comments under `crates/` (checked with `git diff 8bcf41b3 f77b12a1 -- crates`). The changes this plan made are the same: event-poll +1 (store_spec_tests.rs), spike +6 (the six sleeps of `s5_gate_fairness`), fixed-wait -7.
 
 ## Tasks
 
@@ -74,7 +74,8 @@ The plan expected `test=44` and `fixed-wait=14`. Its numbers are from HEAD 8bcf4
 ## Verification
 
 - `--self-test`: all cases ok, with the new cases `E3` to `E8` and `S1` to `S3`. This was checked on the macOS host (BSD awk 20200816) and in `debian:bookworm-slim` (mawk 1.3.4).
-- `--gate` exits 0 on the tree.
+- `--gate` exits 0 on the tree, on the host and under mawk.
+- Readers of the gate: only `.github/workflows/ci.yml` runs it (`--self-test`, then `--gate`, by exit code). `docs/design/clocks.md` and `docs/design/adr/0002-composition-root.md` name the script, but they do not describe the old 6-line rule or parse the output, so they need no change.
 - The list of event polls before and after differs only by the added `store_spec_tests.rs:43`. No former poll was lost under the exit rule.
 - Mutation checks: if the `#[ignore]` condition is removed, S2 fails. If the SPIKES lookup is removed, S3 fails.
 - The child entries `lease_child`, `temp_child` and `gc_hold_child` stay `test-event-poll` (0 are `test-spike`).
