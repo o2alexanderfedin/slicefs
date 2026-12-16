@@ -732,10 +732,15 @@ fn a_queued_commit_is_seen() {
         s.spawn(move || {
             let _ = tx.send(timed_commit(fs_ref, &fs_ref.commit_gate()).map(|_| ()).map_err(|e| e.to_string()));
         });
-        assert!(wait_until(WAIT, || fs.test_gate_exclusive_waiters() == 1), "the commit is queued for the exclusive gate");
+        // Before its gate wait the commit syncs the content store: file
+        // and directory fsyncs, whose time has no bound on a loaded machine
+        // (26 s once). So the wait for the queued commit and the commit
+        // have no time limit (#471); the watchdog stops a hang. The gate is
+        // held until the drop, so the order does not depend on time.
+        wait_for(|| fs.test_gate_exclusive_waiters() == 1);
         assert!(rx.try_recv().is_err(), "the commit has not returned while the gate is held");
         drop(gate);
-        let r = rx.recv_timeout(Duration::from_secs(10)).expect("the commit returns after the gate is released");
+        let r = rx.recv().expect("the commit returns after the gate is released");
         assert!(r.is_ok(), "the commit is Ok: {r:?}");
         assert_eq!(fs.test_gate_exclusive_waiters(), 0, "no commit is queued now");
     });
@@ -768,14 +773,17 @@ fn shutdown_with_a_parked_flusher_step_and_a_queued_commit_ends() {
     fs.test_set_dirty_budget(4 * MIB);
     assert!(fs.test_dirty_total() >= 2 * MIB, "the total is at or above half the budget");
     // The first rebase (the flusher step, with the gate held shared) tells
-    // the test and waits until `go` sends or drops (30 s at most).
+    // the test and waits until `go` sends or drops, with no time limit: a
+    // step that went on by itself during a slow commit sync would break the
+    // order that the test checks. `EndGuard` drops `go`, also on a failed
+    // assert.
     let (parked_tx, parked_rx) = mpsc::channel::<()>();
     let (go_tx, go_rx) = mpsc::channel::<()>();
     let park = Mutex::new(Some((parked_tx, go_rx)));
     fs.test_set_rebase_hook(Some(Arc::new(move || {
         let Some((parked, go)) = park.lock().unwrap().take() else { return };
         let _ = parked.send(());
-        let _ = go.recv_timeout(Duration::from_secs(30));
+        let _ = go.recv();
     })));
     fs.start_flusher();
     let mut end = EndGuard { go: Some(go_tx), fs: Arc::clone(&fs) };
@@ -790,8 +798,9 @@ fn shutdown_with_a_parked_flusher_step_and_a_queued_commit_ends() {
             let _ = commit_tx.send(r);
         });
     }
-    assert!(wait_until(Duration::from_secs(10), || fs.test_gate_exclusive_waiters() == 1),
-        "the commit is queued for the exclusive gate");
+    // Before its gate wait the commit syncs the content store (file and
+    // directory fsyncs, no bound on a loaded machine): no time limit (#471).
+    wait_for(|| fs.test_gate_exclusive_waiters() == 1);
 
     let (down_tx, down_rx) = mpsc::channel();
     {
@@ -805,9 +814,11 @@ fn shutdown_with_a_parked_flusher_step_and_a_queued_commit_ends() {
     assert!(wait_until(Duration::from_secs(10), || fs.test_flusher_stopping()), "the shutdown asked the stop");
     // Only now does the parked step go on.
     end.go.take();
-    let c = commit_rx.recv_timeout(Duration::from_secs(10)).expect("the commit ends");
+    // The commit and the final commit of the shutdown sync the store: they
+    // run to their end, under the watchdog (#471).
+    let c = commit_rx.recv().expect("the commit ends");
     assert!(c.is_ok(), "the commit is Ok: {c:?}");
-    let down = down_rx.recv_timeout(Duration::from_secs(10)).expect("the shutdown ends");
+    let down = down_rx.recv().expect("the shutdown ends");
     assert!(down, "shutdown returns true");
     assert!(wait_until(Duration::from_secs(10), || !fs.test_flusher_running()), "the flusher ended");
 
@@ -843,7 +854,10 @@ fn a_commit_that_gets_the_gate_after_shutdown_does_no_commit() {
         }
         let Some((at, go)) = park.lock().unwrap().take() else { return };
         let _ = at.send(());
-        let _ = go.recv_timeout(Duration::from_secs(30));
+        // No time limit: the commit stays parked through the whole shutdown,
+        // which syncs the store. `go_tx` drops at the end of the test, also
+        // on a failed assert.
+        let _ = go.recv();
     })));
     let (commit_tx, commit_rx) = mpsc::channel();
     let commit = {
@@ -854,7 +868,9 @@ fn a_commit_that_gets_the_gate_after_shutdown_does_no_commit() {
             let _ = commit_tx.send(r);
         })
     };
-    at_rx.recv_timeout(Duration::from_secs(10)).expect("the commit is parked before its gate wait");
+    // The commit gets to the pause after its content sync (file and
+    // directory fsyncs, no bound on a loaded machine): no time limit (#471).
+    at_rx.recv().expect("the commit is parked before its gate wait");
     assert!(fs.shutdown(), "the final commit of the shutdown succeeded");
     drop(go_tx);
     let c = commit_rx.recv_timeout(Duration::from_secs(10)).expect("the commit ends");
@@ -894,7 +910,10 @@ fn a_commit_that_finishes_during_the_destroy_work_ends_before_the_close() {
         }
         let Some((cut, go)) = park.lock().unwrap().take() else { return };
         let _ = cut.send(());
-        let _ = go.recv_timeout(Duration::from_secs(30));
+        // No time limit: the commit stays parked until the test sees the
+        // destroy work, so the order does not depend on time. `go_tx` drops
+        // below, also on a failed assert.
+        let _ = go.recv();
     })));
     let (destroy_tx, destroy_rx) = mpsc::channel::<()>();
     let destroy_tx = Mutex::new(Some(destroy_tx));
@@ -915,7 +934,9 @@ fn a_commit_that_finishes_during_the_destroy_work_ends_before_the_close() {
             let _ = commit_tx.send(r);
         })
     };
-    cut_rx.recv_timeout(Duration::from_secs(10)).expect("the commit made its cut and released the gate");
+    // The cut comes after the content sync of the commit (file and
+    // directory fsyncs, no bound on a loaded machine): no time limit (#471).
+    cut_rx.recv().expect("the commit made its cut and released the gate");
     let (down_tx, down_rx) = mpsc::channel();
     let down = {
         let fs = Arc::clone(&fs);
