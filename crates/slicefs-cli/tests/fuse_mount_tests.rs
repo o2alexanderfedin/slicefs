@@ -178,7 +178,7 @@ impl Mounted {
             }
             // EBUSY just after the last close: try again, bounded.
             assert!(Instant::now() < deadline, "cannot unmount {}", mp.display());
-            // real time: fixed wait (other-process): the pause of an unmount retry while the FUSE mount is busy (EBUSY)
+            // real time: event poll: the FUSE mount is no longer busy (EBUSY) and the unmount works
             thread::sleep(Duration::from_millis(50));
         }
         let r = self
