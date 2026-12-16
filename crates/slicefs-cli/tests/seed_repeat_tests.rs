@@ -256,6 +256,12 @@ fn the_same_tree_for_every_store_setting() {
     let _dog = common::watchdog("the_same_tree_for_every_store_setting", LIMIT);
     let dir = TempDir::new().unwrap();
     let src = small_source(dir.path(), "src", 7);
+    // Enough names for the metadata trees to have more than one node, so
+    // the boundary salt moves their cut points.
+    std::fs::create_dir(src.join("names")).unwrap();
+    for n in 0..500 {
+        std::fs::File::create(src.join(format!("names/n{n:04}"))).unwrap();
+    }
     let settings: [&[&str]; 4] = [&[], &["--hash", "sha256"], &["--chunk-profile", "16/64/256"], &["--boundary-salt", "random"]];
     for (n, setting) in settings.iter().enumerate() {
         for view in [&[][..], &["--tar-view"][..]] {
