@@ -1,16 +1,29 @@
 //! Lock wait and hold rows for ROADMAP Phase 19 criteria 1 and 2 (D-11).
 //!
 //! A writer's rebase step on file F is parked in its I/O phase (Phase B, no
-//! cell lock) for at least 300 ms: the rebase hook is the injected writer
-//! I/O. While it is parked, readers of F (criterion 1) or requests on another
-//! file Y (criterion 2) run through the request handlers, and every one of
-//! them ends before the writer goes on. Then the lock rows must show:
-//! - a wait under 100 ms at each checked site (a lock held across the parked
-//!   I/O would make a waiter wait about 300 ms or more), and
-//! - a hold under 300 ms at every site (no lock is held across the I/O).
+//! cell lock): the rebase hook is the injected writer I/O. While it is
+//! parked, readers of F (criterion 1) or requests on another file Y
+//! (criterion 2) run through the request handlers. The writer is parked until
+//! every one of them has ended: a lock held across the park would make them
+//! wait for the writer, so they could not end, and the `parked_still` check
+//! fails. The lock rows are window rows: reset at the park and read before
+//! the writer goes on, so they hold only the acquisitions that ended while
+//! the writer was parked. They must show:
+//! - a wait under `BOUND` (100 ms) at each checked site, and
+//! - a hold under `HOLD_BOUND` (300 ms) at every site.
 //!
-//! A separate test binary: the lock recorder is process-global. The two
-//! tests take one static mutex, so their counts do not mix.
+//! The writer thread holds no ranked lock (no shim lock and no commit gate)
+//! while it is parked: the hook reads `rank::held()` at the park. Only a
+//! debug build has the rank stack. The window rows cannot show a lock that
+//! is held across the park (its hold ends after the snapshot), so this is
+//! the one check of it: a release build fails each test, it does not skip
+//! the check. An unranked lock held across the park is not checked.
+//!
+//! Real time: the rows come from the lock-stats recorder of chunk-store,
+//! which reads real time.
+//!
+//! A separate test binary: the lock recorder is process-global. The tests
+//! take one static mutex, so their counts do not mix.
 #![cfg(feature = "lock-stats")]
 
 mod common;
@@ -21,6 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chunk_store::lock_stats::{self, SiteStats};
+use chunk_store::sync::{rank, Rank};
 use metadata::wal::WalConfig;
 use slicefs_cli::filesystem::{RebaseHook, SliceFsFilesystem};
 use slicefs_cli::handlers::{self as h, CreateResult, DataResult, EmptyResult, OpenResult, WriteResult};
@@ -29,10 +43,11 @@ use tempfile::TempDir;
 const S_IFREG: u32 = 0o100_000;
 const ROOT: u64 = 1;
 const KIB: usize = 1 << 10;
-/// The injected writer I/O: the parked step lasts at least this long.
-const HELD: Duration = Duration::from_millis(300);
-/// The bound on a wait (a third of `HELD`).
+/// The bound on a wait at a checked site of the window rows.
 const BOUND: Duration = Duration::from_millis(100);
+/// The bound on a hold in the window rows: the value of the old hold check.
+/// A fixed bound; no hold is compared with the length of the park.
+const HOLD_BOUND: Duration = Duration::from_millis(300);
 /// No unbounded wait: the hook goes on by itself after this.
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -94,32 +109,18 @@ fn overlay_file() -> (TempDir, SliceFsFilesystem, u64, u64) {
     (dir, fs, ino, fh)
 }
 
-/// A rebase hook that parks its first call until `go` (at most `WAIT`),
-/// tells `parked` when it gets there, and sets `out` when it goes on. Later
+/// The ranked locks that the writer thread held at the park; `None` until
+/// the hook parks.
+type HeldAtPark = Arc<Mutex<Option<Vec<(Rank, u64)>>>>;
+
+/// A rebase hook and its handles: see [`held_hook_at`].
+type Hook = (RebaseHook, Receiver<()>, Sender<()>, Arc<AtomicBool>, HeldAtPark);
+
+/// A rebase hook that parks its first call (see [`held_hook_at`]). Later
 /// calls (more rebase steps of the write or of the finalize, which also run
 /// with the cell unlocked) do not park.
-fn held_hook() -> (RebaseHook, Receiver<()>, Sender<()>, Arc<AtomicBool>) {
-    let (parked_tx, parked_rx) = channel();
-    let (go_tx, go_rx) = channel::<()>();
-    let out = Arc::new(AtomicBool::new(false));
-    let (first, go_rx, out2) = (AtomicBool::new(true), Mutex::new(go_rx), out.clone());
-    let hook: RebaseHook = Arc::new(move || {
-        if first.swap(false, Ordering::SeqCst) {
-            parked_tx.send(()).ok();
-            let _ = go_rx.lock().unwrap().recv_timeout(WAIT);
-            out2.store(true, Ordering::SeqCst);
-        }
-    });
-    (hook, parked_rx, go_tx, out)
-}
-
-/// Let the parked step go on, but not before it has been parked `HELD`.
-fn go_after_held(parked_at: Instant, go: &Sender<()>) {
-    if let Some(rest) = HELD.checked_sub(parked_at.elapsed()) {
-        // real time: fixed wait (real-latency): the lock-stats rows measure real wait time
-        std::thread::sleep(rest);
-    }
-    go.send(()).ok();
+fn held_hook() -> Hook {
+    held_hook_at(1)
 }
 
 fn print_rows(test: &str, snap: &[SiteStats]) {
@@ -139,16 +140,29 @@ fn site<'a>(snap: &'a [SiteStats], label: &str) -> &'a SiteStats {
     snap.iter().find(|s| s.label == label).unwrap_or_else(|| panic!("no site {label}"))
 }
 
-/// No site was held across the parked I/O.
-fn assert_no_hold_across(snap: &[SiteStats]) {
+/// Each hold of the window rows (a hold that ended while the writer was
+/// parked) is under `HOLD_BOUND`.
+fn assert_window_holds(snap: &[SiteStats]) {
     for s in snap {
         assert!(
-            s.hold_max_ns < HELD.as_nanos() as u64,
-            "lock site {} was held {} us, across the parked writer I/O",
+            s.hold_max_ns < HOLD_BOUND.as_nanos() as u64,
+            "lock site {} was held {} us in the park window",
             s.label,
             s.hold_max_ns / 1000
         );
     }
+}
+
+/// The writer thread held no ranked lock at the park (Phase 19 criteria 1
+/// and 2: no shim lock and no commit gate across the parked writer I/O).
+/// Only a debug build has the rank stack, so a release build fails here.
+fn assert_no_rank_held(held: &HeldAtPark) {
+    let held = held.lock().unwrap().clone().expect("the hook parked the writer");
+    if !cfg!(debug_assertions) {
+        panic!("a release build has no rank stack, so it cannot check for a lock held across the park: run this test in a debug build");
+    }
+    println!("rank_held_at_park={held:?}");
+    assert!(held.is_empty(), "the parked writer thread held the ranked locks {held:?}");
 }
 
 /// Criterion 1: two readers of F read 50 times each while the writer's
@@ -159,13 +173,12 @@ fn readers_do_not_wait_for_writer_io_rows() {
     let (_dir, fs, ino, fh) = overlay_file();
     let base = seeded(1, 1 << 20);
     let big = seeded(3, 128 * KIB);
-    let (hook, parked, go, out) = held_hook();
+    let (hook, parked, go, out, held) = held_hook();
     fs.test_set_rebase_hook(Some(hook));
-    lock_stats::reset();
-    let slowest = std::thread::scope(|s| {
+    let (slowest, snap) = std::thread::scope(|s| {
         let w = s.spawn(|| write(&fs, fh, 256 * KIB, &big));
         parked.recv_timeout(WAIT).expect("the rebase reached its I/O phase");
-        let parked_at = Instant::now();
+        lock_stats::reset();
         let readers: Vec<_> = (0..2)
             .map(|_| {
                 s.spawn(|| {
@@ -184,13 +197,13 @@ fn readers_do_not_wait_for_writer_io_rows() {
             })
             .collect();
         let slowest = readers.into_iter().map(|r| r.join()).collect::<Vec<_>>();
+        let snap = lock_stats::snapshot();
         let parked_still = !out.load(Ordering::SeqCst);
-        go_after_held(parked_at, &go);
+        go.send(()).ok();
         w.join().expect("writer panicked");
         assert!(parked_still, "the reads did not end while the writer's I/O was parked");
-        slowest.into_iter().map(|r| r.expect("reader panicked")).max().unwrap()
+        (slowest.into_iter().map(|r| r.expect("reader panicked")).max().unwrap(), snap)
     });
-    let snap = lock_stats::snapshot();
     fs.test_set_rebase_hook(None);
     print_rows("readers_do_not_wait_for_writer_io", &snap);
     println!("slowest_read_us={:.1}", slowest.as_nanos() as f64 / 1000.0);
@@ -200,7 +213,8 @@ fn readers_do_not_wait_for_writer_io_rows() {
         assert!(s.count > 0, "no samples for lock site {label}");
         assert!(s.wait_max_ns < BOUND.as_nanos() as u64, "lock site {label} waited {} us", s.wait_max_ns / 1000);
     }
-    assert_no_hold_across(&snap);
+    assert_window_holds(&snap);
+    assert_no_rank_held(&held);
     release(&fs, ino, fh);
 }
 
@@ -212,13 +226,12 @@ fn other_files_do_not_wait_rows() {
     let (_dir, fs, x, fx) = overlay_file();
     let (y, fy) = create(&fs, "y");
     let big = seeded(4, 128 * KIB);
-    let (hook, parked, go, out) = held_hook();
+    let (hook, parked, go, out, held) = held_hook();
     fs.test_set_rebase_hook(Some(hook));
-    lock_stats::reset();
-    let slowest = std::thread::scope(|s| {
+    let (slowest, snap) = std::thread::scope(|s| {
         let w = s.spawn(|| write(&fs, fx, 256 * KIB, &big));
         parked.recv_timeout(WAIT).expect("the rebase of X reached its I/O phase");
-        let parked_at = Instant::now();
+        lock_stats::reset();
         let other = s.spawn(|| {
             let mut slowest = Duration::ZERO;
             for i in 0..20 {
@@ -233,13 +246,13 @@ fn other_files_do_not_wait_rows() {
             slowest
         });
         let slowest = other.join();
+        let snap = lock_stats::snapshot();
         let parked_still = !out.load(Ordering::SeqCst);
-        go_after_held(parked_at, &go);
+        go.send(()).ok();
         w.join().expect("writer of X panicked");
         assert!(parked_still, "the requests on Y did not end while the I/O of X was parked");
-        slowest.expect("the thread on Y panicked")
+        (slowest.expect("the thread on Y panicked"), snap)
     });
-    let snap = lock_stats::snapshot();
     fs.test_set_rebase_hook(None);
     print_rows("other_files_do_not_wait", &snap);
     // Printed only: a round includes a disk sync, whose time is not a lock wait.
@@ -247,30 +260,38 @@ fn other_files_do_not_wait_rows() {
     for s in &snap {
         assert!(s.wait_max_ns < BOUND.as_nanos() as u64, "lock site {} waited {} us", s.label, s.wait_max_ns / 1000);
     }
-    for label in ["file_cell", "wal_queue", "inode_live"] {
+    // `wal_pending`: the queue of the records appended to the write log, which
+    // the requests on Y append to; no code takes `wal_queue` since the old
+    // write log went (41-17).
+    for label in ["file_cell", "wal_pending", "inode_live"] {
         assert!(site(&snap, label).count > 0, "no samples for lock site {label}");
     }
-    assert_no_hold_across(&snap);
+    assert_window_holds(&snap);
+    assert_no_rank_held(&held);
     release(&fs, x, fx);
     release(&fs, y, fy);
 }
 
 /// A rebase hook that parks its call number `n` (from 1) until `go` (at
 /// most `WAIT`), tells `parked` when it gets there, and sets `out` when it
-/// goes on. Other calls do not park.
-fn held_hook_at(n: usize) -> (RebaseHook, Receiver<()>, Sender<()>, Arc<AtomicBool>) {
+/// goes on. Before it tells `parked`, it stores the ranked locks of the
+/// writer thread (`rank::held()`) in the last handle. Other calls do not
+/// park.
+fn held_hook_at(n: usize) -> Hook {
     let (parked_tx, parked_rx) = channel();
     let (go_tx, go_rx) = channel::<()>();
     let out = Arc::new(AtomicBool::new(false));
-    let (calls, go_rx, out2) = (std::sync::atomic::AtomicUsize::new(0), Mutex::new(go_rx), out.clone());
+    let held: HeldAtPark = Arc::new(Mutex::new(None));
+    let (calls, go_rx, out2, held2) = (std::sync::atomic::AtomicUsize::new(0), Mutex::new(go_rx), out.clone(), held.clone());
     let hook: RebaseHook = Arc::new(move || {
         if calls.fetch_add(1, Ordering::SeqCst) + 1 == n {
+            *held2.lock().unwrap() = Some(rank::held());
             parked_tx.send(()).ok();
             let _ = go_rx.lock().unwrap().recv_timeout(WAIT);
             out2.store(true, Ordering::SeqCst);
         }
     });
-    (hook, parked_rx, go_tx, out)
+    (hook, parked_rx, go_tx, out, held)
 }
 
 /// Two readers of `ino` read 50 times each, in turn at the `(offset,
@@ -297,7 +318,7 @@ fn two_readers(fs: &SliceFsFilesystem, ino: u64, want: &[(usize, Vec<u8>)]) -> D
 }
 
 /// The rows of a forced-drop test: readers and the cell waited less than
-/// `BOUND`, no site was held across the parked retry, and the retry ran.
+/// `BOUND`, each window hold is under `HOLD_BOUND`, and the retry ran.
 fn assert_drop_rows(test: &str, snap: &[SiteStats], slowest: Duration, steps: u64) {
     print_rows(test, snap);
     println!("slowest_read_us={:.1} rebase_steps={steps}", slowest.as_nanos() as f64 / 1000.0);
@@ -308,12 +329,12 @@ fn assert_drop_rows(test: &str, snap: &[SiteStats], slowest: Duration, steps: u6
         assert!(s.count > 0, "no samples for lock site {label}");
         assert!(s.wait_max_ns < BOUND.as_nanos() as u64, "lock site {label} waited {} us", s.wait_max_ns / 1000);
     }
-    assert_no_hold_across(snap);
+    assert_window_holds(snap);
 }
 
 /// Criterion 1 in the forced-drop mode: the first rebase step of a write
-/// is dropped (`test_drop_steps(1)`), and its unlocked retry is parked for
-/// at least `HELD`; two readers of F do not wait for it.
+/// is dropped (`test_drop_steps(1)`), and its unlocked retry is parked until
+/// two readers of F have ended; they do not wait for it.
 #[test]
 fn readers_do_not_wait_when_steps_drop_rows() {
     let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -321,27 +342,27 @@ fn readers_do_not_wait_when_steps_drop_rows() {
     let base = seeded(1, 1 << 20);
     let big = seeded(5, 128 * KIB);
     let want = [(256 * KIB, big[..4 * KIB].to_vec()), (768 * KIB, base[768 * KIB..772 * KIB].to_vec())];
-    let (hook, parked, go, out) = held_hook_at(2);
+    let (hook, parked, go, out, held) = held_hook_at(2);
     fs.test_set_rebase_hook(Some(hook));
     fs.test_drop_steps(1);
     let before = fs.test_rebase_count();
-    lock_stats::reset();
-    let slowest = std::thread::scope(|s| {
+    let (slowest, snap) = std::thread::scope(|s| {
         let w = s.spawn(|| write(&fs, fh, 256 * KIB, &big));
         let reached = parked.recv_timeout(WAIT);
-        let parked_at = Instant::now();
+        lock_stats::reset();
         let slowest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| two_readers(&fs, ino, &want)));
+        let snap = lock_stats::snapshot();
         let parked_still = !out.load(Ordering::SeqCst);
-        go_after_held(parked_at, &go);
+        go.send(()).ok();
         w.join().expect("writer panicked");
         reached.expect("the retry after the dropped step reached its I/O phase");
         let slowest = slowest.unwrap_or_else(|e| std::panic::resume_unwind(e));
         assert!(parked_still, "the reads did not end while the retry was parked");
-        slowest
+        (slowest, snap)
     });
-    let snap = lock_stats::snapshot();
     fs.test_set_rebase_hook(None);
     assert_drop_rows("readers_do_not_wait_when_steps_drop", &snap, slowest, fs.test_rebase_count() - before);
+    assert_no_rank_held(&held);
     release(&fs, ino, fh);
 }
 
@@ -353,27 +374,27 @@ fn release_with_drops_does_not_block_readers_rows() {
     let base = seeded(1, 1 << 20);
     let patch = seeded(2, 4 * KIB);
     let want = [(512 * KIB, patch), (768 * KIB, base[768 * KIB..772 * KIB].to_vec())];
-    let (hook, parked, go, out) = held_hook_at(2);
+    let (hook, parked, go, out, held) = held_hook_at(2);
     fs.test_set_rebase_hook(Some(hook));
     fs.test_drop_steps(1);
     let before = fs.test_rebase_count();
-    lock_stats::reset();
-    let slowest = std::thread::scope(|s| {
+    let (slowest, snap) = std::thread::scope(|s| {
         let rel = s.spawn(|| release(&fs, ino, fh));
         let reached = parked.recv_timeout(WAIT);
-        let parked_at = Instant::now();
+        lock_stats::reset();
         let slowest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| two_readers(&fs, ino, &want)));
+        let snap = lock_stats::snapshot();
         let parked_still = !out.load(Ordering::SeqCst);
-        go_after_held(parked_at, &go);
+        go.send(()).ok();
         rel.join().expect("release panicked");
         reached.expect("the retry of the release reached its I/O phase");
         let slowest = slowest.unwrap_or_else(|e| std::panic::resume_unwind(e));
         assert!(parked_still, "the reads did not end while the retry was parked");
-        slowest
+        (slowest, snap)
     });
-    let snap = lock_stats::snapshot();
     fs.test_set_rebase_hook(None);
     assert_drop_rows("release_with_drops_does_not_block_readers", &snap, slowest, fs.test_rebase_count() - before);
+    assert_no_rank_held(&held);
     assert_eq!(fs.test_dirty_cost(ino), 0, "the release retired the cell");
     assert!(read(&fs, ino, 0, 1 << 20) == {
         let mut m = base.clone();

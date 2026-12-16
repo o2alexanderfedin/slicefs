@@ -1382,15 +1382,33 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(fs.test_flusher_running(), "the flusher runs");
-        let mut mfs = MountedFs::new(Arc::clone(&fs), Some(Pool::new(2).unwrap()));
+        // The pool is on a clock of its own: the drain of destroy waits in
+        // slices of it, so the clock shows when the drain is in its wait. The
+        // clock does not move, and only the pool reads it.
+        let pool_clock = storage_engine::ManualClock::new();
+        let pool = Pool::with_clock(2, pool_clock.clone()).unwrap();
+        let mut mfs = MountedFs::new(Arc::clone(&fs), Some(pool));
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let (s, f) = (Arc::clone(&seen), Arc::clone(&fs));
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (s, f, r) = (Arc::clone(&seen), Arc::clone(&fs), Arc::clone(&released));
+        // The job stays in flight until the test sees the drain wait for it.
         mfs.run(0, move || {
-            // real time: fixed wait (#466): keeps the job in flight while destroy drains; needs an event for "destroy waits"
-            std::thread::sleep(Duration::from_millis(100));
+            let got = release_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            r.store(got, std::sync::atomic::Ordering::SeqCst);
             s.lock().unwrap().push((f.is_shut_down(), f.test_flusher_running()));
         });
-        Filesystem::destroy(&mut mfs);
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| Filesystem::destroy(&mut mfs));
+            let t = Instant::now();
+            while pool_clock.next_deadline().is_none() {
+                assert!(t.elapsed() < Duration::from_secs(5), "the drain of destroy did not start its wait");
+                std::thread::yield_now();
+            }
+            release_tx.send(()).unwrap();
+            h.join().unwrap();
+        });
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst), "the job got the release, not the end of its bound");
         assert_eq!(
             *seen.lock().unwrap(),
             vec![(false, true)],
