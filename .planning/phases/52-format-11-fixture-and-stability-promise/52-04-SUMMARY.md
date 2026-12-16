@@ -33,9 +33,9 @@ metrics:
 actuals:
   tokens: 3100
   tasks: 2
-  commits: 3
+  commits: 5
 plan_head_before: 6692df53bb20dfe69b093e156e1a6e8f94426822
-plan_head_after: cda4c4ef231f603aeea38ae183f866e96812c073
+plan_head_after: 5cd8285bfd22de2b627f123d82881ff2bf7132e0
 ---
 
 # Phase 52 Plan 04: The format-11 stability promise in the docs Summary
@@ -49,21 +49,23 @@ The fixture directory has a README with the rule, `docs/design/store-format.md` 
 | 1 | `c15424d0` | docs(52-04): the fixture README and the Stability section of store format 11 |
 | 2 | `c7a1d8e9` | docs(52-04): the format-11 promise in the README and the user pages |
 | 2 | `cda4c4ef` | docs(52-04): decision row for the format-11 promise |
+| docs | `f3434c7b` | docs(52-04): complete the format-11 stability promise plan |
+| 1, 2 (review) | `5cd8285b` | docs(52-04): af:plain pass and the last not-released line |
 
-`commits: 3` is `git rev-list --count 6692df53..cda4c4ef` (before this SUMMARY commit).
+`commits: 5` is `git rev-list --count 6692df53..5cd8285b`; it counts the first SUMMARY commit `f3434c7b` too, not the commit of this updated SUMMARY.
 
 ## Drafts and same-facts
 
-The drafts are in `/private/tmp/claude-501/s/369519666953/scratchpad/52-04/` (copy after the content edit, before the af:plain rewrite):
+The drafts are in `/private/tmp/claude-501/s/369519666953/scratchpad/52-04/`. Each draft is a copy after the content edit and before the af:plain pass. The new text was written in STE with the af:plain skill loaded; the pass then changed what the table says. `*.draft.md` is the first round (Tasks 1 and 2); `*.draft2.md` is the second round after the review fixes (commit `5cd8285b`). `same-facts` was run for each page against both drafts.
 
-| page | draft | same-facts |
-|------|-------|------------|
-| crates/slicefs/tests/fixtures/store-v11/README.md | fixture-README.draft.md | ok |
-| docs/design/store-format.md | store-format.draft.md | ok |
-| docs/design/tar-view.md | tar-view.draft.md | ok |
-| README.md | README.draft.md | ok |
-| docs/user/limits.md | limits.draft.md | ok |
-| docs/user/upgrade.md | upgrade.draft.md | ok |
+| page | draft | af:plain pass changed | same-facts |
+|------|-------|-----------------------|------------|
+| crates/slicefs/tests/fixtures/store-v11/README.md | fixture-README.draft.md | yes: 3 sentences (no -ing form, CI explained, one topic per sentence) | ok |
+| docs/design/store-format.md | store-format.draft.md, store-format.draft2.md | yes: "PR" explained, fixture defined at first use, "in process" explained, "Do not make it again" | ok, ok |
+| docs/design/tar-view.md | tar-view.draft.md, tar-view.draft2.md | round 2 only: one topic per sentence, "golden vectors" explained | ok, ok |
+| README.md | README.draft.md, README.draft2.md | no: the hunk was already STE (draft equals final) | ok, ok |
+| docs/user/limits.md | limits.draft.md, limits.draft2.md | no: the hunk was already STE (draft equals final) | ok, ok |
+| docs/user/upgrade.md | upgrade.draft.md, upgrade.draft2.md | no: the hunk was already STE (draft equals final) | ok, ok |
 
 ## Checks
 
@@ -76,7 +78,7 @@ $ cargo test -p slicefs --test store_v11_fixture sha256sums_match_the_fixture
 test sha256sums_match_the_fixture ... ok
 ```
 
-Acceptance greps: `## Stability` at line 1689, `## Format policy` at 1709; `not frozen yet` 0, `After the format freeze` 0, `until the format freeze` (tar-view) 0; the history bullet `change is not the format freeze of #156` 1; `is a preview` and `store format can change` 0 in README.md and limits.md; `no backward compatibility` 0; `store-format.md#stability` README 1, limits 1, upgrade 1; `Pending (#156)` 0 and `Phase 52` 2 in PROJECT.md; no `/Users/` or `/home/` in the fixture README. `git status --porcelain crates/slicefs/tests/fixtures/store-v11` listed only `README.md` before the Task 1 commit. A grep of all of `README.md` and `docs/` finds no other preview, not-frozen or format-freeze text (only the history bullet).
+Acceptance greps: `## Stability` at line 1689, `## Format policy` at 1709; `not frozen yet` 0, `After the format freeze` 0, `until the format freeze` (tar-view) 0; the history bullet `change is not the format freeze of #156` 1; `is a preview` and `store format can change` 0 in README.md and limits.md; `no backward compatibility` 0; `store-format.md#stability` README 1, limits 1, upgrade 1; `Pending (#156)` 0 and `Phase 52` 2 in PROJECT.md; no `/Users/` or `/home/` in the fixture README. `git status --porcelain crates/slicefs/tests/fixtures/store-v11` listed only `README.md` before the Task 1 commit. A wider grep of the five pages (`not released|unreleased|preview|freeze|frozen|backward|compat|still change|may change|can change|experimental`) found one more contradicting line: `docs/design/store-format.md:198` said "Format 11 is not released" (Phase 49 text); it is now history in the past tense. The other hits are the new frozen lines, the history bullet and the `compat` flag class. Outside the five pages, `README.md` and `docs/` hold no other preview, not-frozen or format-freeze text.
 
 ## af:plain
 
@@ -99,7 +101,16 @@ Acceptance greps: `## Stability` at line 1689, `## Format policy` at 1709; `not 
 **2. Date of the decision row**
 - The row uses 2026-12-15, the local date of the commit (`git log --format=%ad --date=short`); the UTC date at that time was already 2026-12-16 (52-01 uses UTC dates).
 
-**3. The fixture README links the Stability section**
+**3. [Rule 1 - Bug] "Format 11 is not released" in store-format.md**
+- **Found during:** review after Task 2 (wider grep)
+- **Issue:** line 198 (the Phase 49 lines) said in the present tense that format 11 is not released; this contradicts the Stability section. The plan did not list this line.
+- **Fix:** "Format 11 was not released at that time, so the format number did not change."
+- **Commit:** `5cd8285b`
+
+**4. README and limits.md wording of the promise**
+- The first wording "Release `v2.6.0` froze store format 11" made the release the actor of the freeze; the freeze is the Phase 52 decision. Both pages now say "Store format 11 is frozen", as the Stability section does. **Commit:** `5cd8285b`
+
+**5. The fixture README links the Stability section**
 - Not asked by the plan; the README states the same rule and points back to `docs/design/store-format.md#stability` with a relative link (`docs-check pages` resolves it).
 
 STATE.md, ROADMAP.md and REQUIREMENTS.md were not changed (orchestrator instruction); FMT-02 and FMT-03 are not marked complete here.
@@ -111,4 +122,4 @@ None.
 ## Self-Check: PASSED
 
 - FOUND: crates/slicefs/tests/fixtures/store-v11/README.md, docs/design/store-format.md (`## Stability`)
-- FOUND commits (ancestors of HEAD): c15424d0, c7a1d8e9, cda4c4ef
+- FOUND commits (ancestors of HEAD): c15424d0, c7a1d8e9, cda4c4ef, f3434c7b, 5cd8285b
