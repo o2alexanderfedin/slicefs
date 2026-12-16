@@ -137,7 +137,8 @@ pub fn compress(codecs: &Codecs, data: &[u8], level: i32) -> Option<Vec<u8>> {
 }
 
 /// The object of stored bytes, checked with the hash of the store. An id of
-/// another hash is never right.
+/// another hash is never right. The same checks as [`check_into`], into a new
+/// `Vec`: for the collector and for the buffers of a writer.
 pub fn check(
     codecs: &Codecs,
     hasher: &dyn ObjectHasher,
@@ -148,12 +149,56 @@ pub fn check(
     if id.tag() != hasher.tag() {
         return None;
     }
-    let data = match loc.kind {
-        0 => stored.to_vec(),
-        1 => codecs.decompress(stored, loc.raw as usize)?,
+    match loc.kind {
+        0 => check_into(codecs, hasher, id, loc, stored, &mut []).map(<[u8]>::to_vec),
+        // No zeros first: zstd writes each byte of the new Vec.
+        1 => codecs.decompress(stored, loc.raw as usize).filter(|data| verified(hasher, id, loc, data)),
+        _ => None,
+    }
+}
+
+/// The object of stored bytes, checked where it lies, with the hash of the
+/// store. An id of another hash is never right.
+///
+/// - Kind 0 (as it is): the hash of `stored` is checked, and the result is
+///   `stored` itself, with no copy. `out` is not used: an empty slice is
+///   fine.
+/// - Kind 1 (one zstd frame): the frame is decompressed into
+///   `out[..loc.raw]`, and the hash of these bytes is checked. `out` must
+///   have at least `loc.raw` bytes; the bytes of `out` past `loc.raw` do not
+///   change.
+///
+/// On `None` the bytes of `out` are not checked: the caller must not use
+/// them.
+pub fn check_into<'a>(
+    codecs: &Codecs,
+    hasher: &dyn ObjectHasher,
+    id: &ObjectId,
+    loc: &Loc,
+    stored: &'a [u8],
+    out: &'a mut [u8],
+) -> Option<&'a [u8]> {
+    if id.tag() != hasher.tag() {
+        return None;
+    }
+    let raw = loc.raw as usize;
+    let data: &'a [u8] = match loc.kind {
+        0 => stored,
+        1 => {
+            let out = out.get_mut(..raw)?;
+            if codecs.decompress_into(stored, out)? != raw {
+                return None;
+            }
+            out
+        }
         _ => return None,
     };
-    (data.len() == loc.raw as usize && hasher.id(&data) == *id).then_some(data)
+    verified(hasher, id, loc, data).then_some(data)
+}
+
+/// The bytes of an object have the length and the hash that the store expects.
+fn verified(hasher: &dyn ObjectHasher, id: &ObjectId, loc: &Loc, data: &[u8]) -> bool {
+    data.len() == loc.raw as usize && hasher.id(data) == *id
 }
 
 fn loc_at(b: &[u8], at: usize) -> (ObjectId, Loc) {

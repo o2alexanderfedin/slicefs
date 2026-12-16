@@ -133,6 +133,20 @@ impl Codecs {
         }
         data.ok()
     }
+
+    /// Decompresses one zstd frame into `out`, with a context of the pool,
+    /// and gives the count `n` of bytes written. Only `out[..n]` is written;
+    /// the bytes after it do not change. An `out` that is too small for the
+    /// frame is an error, as a bad frame is: both give `None`, and a context
+    /// that gave an error is dropped, not given back.
+    pub fn decompress_into(&self, stored: &[u8], out: &mut [u8]) -> Option<usize> {
+        let mut d = try_take_or(&*self.decompressors, Decompressor::new).ok()?;
+        let n = d.decompress_to_buffer(stored, out);
+        if n.is_err() {
+            drop(d.into_inner());
+        }
+        n.ok()
+    }
 }
 
 #[cfg(test)]
