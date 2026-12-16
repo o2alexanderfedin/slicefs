@@ -89,6 +89,7 @@ The hook is `SliceFsFilesystem::test_set_read_bytes_hook` in `crates/slicefs/src
 - `cargo test -p storage-engine` (whole crate): exit 0, 35 test binaries ok, no failure.
 - `cargo test -p chunk-store --lib`: 57 passed (incl. `engine::tests::chunk_store_read_many_into_matches_read`); `--test file_tests --test front_parity`: 10, 54 passed.
 - `cargo test -p slicefs --test store_v11_fixture`: 4 passed.
+- `cargo test -p chunk-store` (whole crate): all pass. `cargo test -p slicefs --lib -- opener the_pools_line`: 8 passed. `cargo test -p slicefs-cli --test flusher_tests`: 28 passed. These are the tests that read the buffer counters and the pools line; this plan is the first that reads through `store.buffers`.
 - `scripts/time-inventory.sh --gate`, `scripts/storage-inventory.sh --gate`, `scripts/fault-ledger.sh --strict`: exit 0 after each task.
 - `cargo clippy -p storage-engine -p chunk-store --all-targets`: no warning.
 - Acceptance greps: in reader.rs, `pub fn get_many_into` 1, `check_into` 4, `buffers.take` 3, `vec![0; (end - first) as usize]` 0, `const LOOKS: usize = 8;` 1, `Error::LeaseLost` 3. In writer.rs, `pub fn get_many_into` 1 and `read_located_into` 2. In engine.rs, `pub fn read_many_into` 1. In read_batch.rs, `fn writer_reads_open_pack_objects_with_no_pread`, `fn poison_shows_no_stale_bytes`, `fn a_retry_reads_into_a_new_buffer` and `fn the_clamp_splits_an_extent` 1 each, and `POISON` 2.
@@ -100,7 +101,7 @@ The hook is `SliceFsFilesystem::test_set_read_bytes_hook` in `crates/slicefs/src
 | Task | RED | GREEN | Semantic assessment of RED |
 |---|---|---|---|
 | 2 | f26aa4af | c7c43301 | The stubs (`Writer::get_many_into` gave a `Fetched` with no part; `read_many_into` had no guards or tag check) compiled. 3 writer tests failed on `assert_eq!(f.len(), n)` (left 0). `writer_reads_a_damaged_sealed_object_as_corrupt` failed on `unwrap_err` of an Ok value (no Corrupt). `chunk_store_read_many_into_matches_read` failed on `assert_eq!(f.len(), ids.len())` (0 vs 14). |
-| 3 | none | (Tasks 1-2) | Task 3 adds tests only, for code that Tasks 1-2 built to these rules. All 5 tests passed at their first run, so there is no RED commit. The `tdd.md` case "test doesn't fail in RED" applies: the behavior was already there. No test was weakened. |
+| 3 | none | (Tasks 1-2) | Task 3 changes only `tests/read_batch.rs`: it tests code that Tasks 1-2 built to these rules. At the first run 4 of the 5 new tests passed. `a_batch_over_two_packs_is_one_pread_per_pack` failed in its setup, not on an assertion: `Tuning { pack_bytes: 40 KiB }` gave `BadInput` at writer open. With `pack_objects: 5` it passed. The `tdd.md` case "Test doesn't fail in RED phase" says: the feature can exist already, investigate, and check that the test tests what you think. The investigation showed this: the Task 1-2 code was built for these rules. Each test asserts the bytes of every id and the read counts of the wrapper, so it cannot pass when the read path gives wrong bytes or extra reads. There is no RED commit. No test was weakened. |
 
 The `gsd check tdd-red-evidence` classifier was not run, because it has no adapter for the Rust libtest output (as in 54-01 and 54-02). The RED evidence above comes from the real test output.
 
@@ -111,6 +112,12 @@ The `gsd check tdd-red-evidence` classifier was not run, because it has no adapt
 3. **`read_located` and `from_buffer` removed.** After Task 2 they had no caller (the plan allows the removal of `from_buffer`; `read_located` was kept as a wrapper in Task 1 while the writer still used it). `pack::check` stays for collect.rs.
 4. **Branch check of the executor.** The worktree is on `feature/54-read-plan-r1`, not an `agent-*` branch. The orchestrator named this branch and forbids a branch switch, so only the protected-branch check was applied (as in 54-01 and 54-02).
 5. **No STATE.md / ROADMAP.md / REQUIREMENTS.md update.** The orchestrator does these updates. READ-01 to READ-03 are only done for the engine (plans 54-04 to 54-06 complete them).
+
+## Notes
+
+- Peak memory of the Vec wrappers: `get_many` now holds all extent and decode buffers of a batch until `into_vecs` returns. Before, it held one extent buffer at a time. The callers bound their batches by bytes (`build.rs` `read_pages` with `READ`, the batches of `metadata/src/scrub_walk.rs`), so the peak is at most about 2x the batch, and it stays bounded.
+- If a pack goes away after some of its extents were read, their buffers stay in the `Fetched` with no part until it drops. This is rare and bounded by `LOOKS`.
+- No test covers the branch for a stored slice past the bytes read (a short read). The plan does not ask for one.
 
 ## Threat model
 
