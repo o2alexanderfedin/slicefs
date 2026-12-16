@@ -133,14 +133,23 @@ manifest (view kind 1, `VIEW_TAR_V1`).
 The build uses a new scratch folder for each run in the temporary folder of
 the system and removes it at the end.
 
-A tag never changes. A seed or an import with `--tar-view` and `--name X`,
-where the tag `X` has the same tree, gives one of these results:
+A tag never changes. A repeat of a seed or an import with `--tar-view` and
+`--name X`, where the tag `X` has the same tree, gives one of these results:
 
-| The tag `X` | Result |
-|---|---|
-| has the same view root | success: the command prints the tag and the note of the same tree |
-| has no view | error: `the tag X exists with the same tree but has no tar view; use another name` |
-| has another view (for example an import of other tar bytes of the same tree) | error: `the tag X exists with the same tree but has another tar view; use another name` |
+| The tag `X` | `seed --tar-view` | `import --tar-view` |
+|---|---|---|
+| has the same view root | success: the command prints the tag and the note of the same tree | success: the command prints the tag and the note of the same tree |
+| has no view | error: `the tag X exists with the same tree but has no tar view; use another name` | error: `the tag X exists with the same tree but has no tar view; use another name` |
+| has another view (for example an import of other tar bytes of the same tree) | success, as for the same view root | error: `the tag X exists with the same tree but has another tar view; use another name` |
+
+The repeat check of `seed --tar-view` is looser than the check of
+`import --tar-view`. A repeat runs on hash-only fronts (see
+[chunk-store.md](chunk-store.md)). For a seed,
+the content front keeps no file content, and the view build reads file
+content. Thus a seed repeat makes no view: it compares the tree, and it
+checks that the tag has a view. It takes each view of the tag as the same.
+An import makes its view from the tar bytes in the pass, so an import repeat
+also compares the view roots.
 
 A commit with the same tree as the head writes no commit object. Thus a view
 for such a commit is dropped. A seed always makes a new tree, so this does
@@ -150,8 +159,7 @@ not occur for a seed.
 
 `slicefs import STORE TARFILE` reads a tar archive in one pass with no seek.
 `-` reads stdin. The command makes the tree of the members and publishes one
-tag with a snapshot object and no parent, as a seed into a store with data
-does.
+tag with a snapshot object and no parent, as a seed does.
 
 The scanner reads ustar, GNU and pax archives:
 
