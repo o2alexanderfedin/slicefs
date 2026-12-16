@@ -32,9 +32,9 @@ metrics:
 actuals:
   tokens: 6300
   tasks: 3
-  commits: 3
+  commits: 5
 plan_head_before: f77b12a1dbf4b93e0312b0d4468c9e3fe63542c2
-plan_head_after: 7aa10d0979bd5f2e1c04e2c81440e7e50c8a01c8
+plan_head_after: f242b0a2
 ---
 
 # Phase 56 Plan 03: three fixed real waits become events or bounded polls Summary
@@ -64,7 +64,7 @@ The unmount lock test frees its locks at poll events from a test `HostPlaces`. `
 | `wait_container_age` class | `test-event-poll` (HEAD `test-fixed-wait`) |
 | `grep -c "impl HostPlaces for" unmount.rs` | 1 |
 | `lock_wait_rows.rs` greps: `thread::sleep` 0, `const HELD` 0, `fn assert_no_hold_across` 0, `fn assert_window_holds` 1, `const HOLD_BOUND` 1, `rank::held()` 3, `for at least 300 ms` 0 | as planned |
-| `cargo clippy -p slicefs --tests`, `cargo clippy -p slicefs-cli --features lock-stats --test lock_wait_rows` | no warnings in the changed files |
+| `cargo clippy -p slicefs --tests`, `cargo clippy -p slicefs-cli --features lock-stats --test lock_wait_rows` | exit 0 for both; no warning in the changed files |
 
 ### `io` count of the window rows (lock_wait_rows)
 
@@ -94,7 +94,7 @@ CONTEXT puts `lock_wait_rows.rs:120` with the stress and latency tests that move
 - **Issue:** the test asserted `count > 0` for `wal_queue`. No code takes that site since the old write log went (41-17; `lock_stats_report.rs:90` says the same). The test failed at HEAD too: with the old file in place, it failed with "no samples for lock site wal_queue".
 - **Fix:** check `wal_pending` (the record queue of the write log, `journal.rs:72`) in its place, with a comment. Its window count is 100.
 - **Files modified:** crates/slicefs-cli/tests/lock_wait_rows.rs
-- **Commit:** 7603f904
+- **Commits:** 7603f904, f242b0a2 (comment wording)
 
 ### Adapted to the real call order (plan step 3 of Task 1)
 
@@ -115,4 +115,4 @@ None.
 ## Self-Check: PASSED
 
 - FOUND: crates/slicefs/src/unmount.rs, crates/slicefs-cli/tests/lock_wait_rows.rs, crates/slicefs-cli/tests/fuse_mount_tests.rs
-- FOUND: 3987385e, 7603f904, 7aa10d09 (ancestors of HEAD)
+- FOUND: 3987385e, 7603f904, 7aa10d09, b5e136fa (first SUMMARY), f242b0a2 (ancestors of HEAD)
