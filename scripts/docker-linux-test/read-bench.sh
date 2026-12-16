@@ -1,8 +1,12 @@
 #!/bin/bash
 # Copy a file into a SliceFS mount and back out; print MB/s both ways.
 # Usage: read-bench.sh <slicefs-binary> [MB]   (inside the Docker container)
+. "$(dirname "$0")/seed-flow.sh"
+# The store is made by store create, the tag base by seed, and the branch main
+# by root clone; the mounts with no --branch use main.
+export SLICEFS_BRANCH=main
 B=$1; MB=${2:-100}; R=/tmp/rb; rm -rf $R; mkdir -p $R/src $R/m
-echo s > $R/src/s.txt; $B seed $R/store $R/src >/dev/null
+echo s > $R/src/s.txt; seed_flow "$B" $R/store $R/src base main >/dev/null
 head -c ${MB}M /dev/urandom > $R/in.bin
 $B mount --store $R/store $R/m </dev/null >/dev/null 2>&1 & MP=$!
 for i in $(seq 20); do mountpoint -q $R/m && break; sleep .5; done

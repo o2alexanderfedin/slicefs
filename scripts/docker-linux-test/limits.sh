@@ -9,7 +9,8 @@
 #
 # Steps of a measurement (in one container; versitygw has a second container for the emulator):
 #   1. build the release slicefs (and, for versitygw, with --features s3, and slicefs-store)
-#   2. seed a store (with LIMITS_PROFILE when it is set)
+#   2. make a store (store create, with LIMITS_PROFILE and LIMITS_HASH when they are set), seed
+#      the tag base and clone the branch main, which the mounts use (SLICEFS_BRANCH)
 #   3. mount it, write LIMITS_GIB GiB of distinct seeded data as LIMITS_FILES files through the
 #      mount, LIMITS_WRITERS files at the same time, check the file count, unmount
 #   4. drop the page cache of every file of the store, then time `slicefs mount` from the start of
@@ -35,6 +36,7 @@
 # The script removes the containers, the network and the data volumes that it made, by name.
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
+. "$HERE/seed-flow.sh"
 
 # ---- The verdict ---------------------------------------------------------------------------
 OPEN_LIMIT_S=10
@@ -309,7 +311,10 @@ guest() {
   FILE_BYTES=$(( gib * 1073741824 / files ))
   export FILE_BYTES MNT B
   rm -rf /tmp/seed; mkdir -p /tmp/seed; echo seed-file >/tmp/seed/seed.txt
-  "$B" "${G[@]}" seed "$STORE" /tmp/seed "${seedargs[@]}" >/tmp/seed.log 2>&1 || { gfail seed "$(tail -n 3 /tmp/seed.log | tr '\n' ' ')"; return 1; }
+  # The chunk profile and the hash are store settings: they go to store create.
+  sl() { "$B" "${G[@]}" "$@"; }
+  export SLICEFS_BRANCH=main
+  seed_flow sl "$STORE" /tmp/seed base main ${seedargs[@]+"${seedargs[@]}"} >/tmp/seed.log 2>&1 || { gfail seed "$(tail -n 3 /tmp/seed.log | tr '\n' ' ')"; return 1; }
 
   # The write.
   mount_ready /tmp/write-mount.log || return 1
