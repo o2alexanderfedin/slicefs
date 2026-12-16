@@ -70,6 +70,10 @@
 #                    break (a break on a line with if, else or =>, or nested
 #                    deeper than the loop body). A loop that closed above the
 #                    sleep does not enclose it.
+#   test-spike       any sleep in a by-hand spike: a fn of SPIKES that has a
+#                    plain #[ignore] or #[ignore = ...] attribute (a sleep in
+#                    a closure of that fn counts; a nested fn does not). Its
+#                    reason comment is not read
 #   test-fixed-wait  "// real time: fixed wait (<tag>): <reason>", where the
 #                    tag is an issue number #N or a name of TEST_EXCEPTIONS
 #   test-unmarked    any other sleep: no reason, an event poll with no
@@ -85,19 +89,27 @@
 #                  a stop, the lock-stats rows, the pace of the stress harness
 #   watchdog       a real-time bound that fails a hung test (CONTEXT
 #                  "[Hang guard]")
+# SPIKES (the by-hand spikes): a spike is a test with #[ignore] that measures
+# real time and that only a person runs. It is exempt from the gate only when
+# its file and fn are in SPIKES and the fn has the attribute. The attribute
+# alone is no exemption, because CI runs some #[ignore] tests as child
+# processes (lease_child, temp_child, gc_hold_child, panic_child).
+# #[cfg_attr(..., ignore)] is not #[ignore].
 #
 # Output records, separated by a tab, in this order:
 #   hit <kind> <file>:<line> <class> <fn> <text>     (fn is - outside a fn)
 #   scope <path> deferred <reason>                   (one for each path)
 #   rule <class> <hits> <reason>                     (one for each rule)
 #   exception <name> <hits> <reason>                 (one for each exception)
+#   spike <file> <fn> <hits> <reason>                (one for each spike)
 #   fixed <tag> <file>:<line>                        (one for each fixed wait)
 #   total prod=<n> test=<n> out-of-scope=<n> bench=<n> <class>=<n> ...
 #         (the counts of the test classes have the labels event-poll=,
-#         fixed-wait= and unmarked=)
+#         fixed-wait=, unmarked= and spike=)
 #
 # Exit code: 0 when complete. 1 when a prod hit is unclassified or awk fails.
-# With --gate, also 1 while a test hit is test-unmarked. 2 on a usage error.
+# With --gate, also 1 while a test hit is test-unmarked (test-spike does not
+# fail it). 2 on a usage error.
 
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.." || exit 2
@@ -138,6 +150,13 @@ other-process@the wait orders the test against a real child process, a FUSE moun
 real-latency@the real time is what the test measures: the real time of a stop, the lock-stats rows, the pace of the stress harness
 watchdog@a real-time bound that fails a hung test
 EXCEPTIONS_END
+
+# The by-hand spikes: tests that measure real time and that only a person
+# runs (cargo test --ignored). One on each line: <file>@<fn>@<reason>. A sleep
+# in the fn is test-spike only when the fn also has an #[ignore] attribute.
+read -r -d '' SPIKES <<'SPIKES_END'
+crates/slicefs-cli/tests/stress_harness.rs@s5_gate_fairness@spike S5 (Phase 18), run by hand with --ignored: it measures the real hold and wait times of the commit gate; cargo test and CI do not run it
+SPIKES_END
 
 # The classes of prod hits. One rule on each line:
 #   <file ERE> @ <fn ERE> @ <text ERE> @ <class> @ <reason>
@@ -437,6 +456,40 @@ fn old() {
 }'
   run_case "F4: the old form of the reason is test-unmarked" 0 1 test-unmarked
 
+  # S1: a sleep in a listed spike fn with #[ignore] (here in a closure).
+  fresh
+  fixture crates/slicefs-cli/tests/stress_harness.rs '#[test]
+#[ignore = "spike S5, by hand"]
+fn s5_gate_fairness() {
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+        });
+    });
+}'
+  run_case "S1: a sleep in a listed #[ignore] spike is test-spike" 0 0 test-spike
+
+  # S2: the SPIKES row alone does not exempt a fn with no #[ignore].
+  fresh
+  fixture crates/slicefs-cli/tests/stress_harness.rs '#[test]
+fn s5_gate_fairness() {
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+        });
+    });
+}'
+  run_case "S2: a listed spike fn with no #[ignore] is not a spike" 0 1 test-unmarked
+
+  # S3: #[ignore] alone does not exempt a fn (CI runs child entries).
+  fresh
+  fixture crates/slicefs-cli/tests/child.rs '#[test]
+#[ignore = "runs as the child of a test"]
+fn temp_child() {
+    std::thread::sleep(Duration::from_millis(20));
+}'
+  run_case "S3: an #[ignore] test that is not listed is not a spike" 0 1 test-unmarked
+
   # G: a test of a crate that Phase 45 does not convert.
   fresh
   fixture crates/storage/tests/journal.rs '#[test]
@@ -473,6 +526,7 @@ trap 'rm -rf "$SCR"' EXIT
 RC=0
 printf '%s\n' "$RULES" > "$SCR/rules"
 printf '%s\n' "$TEST_EXCEPTIONS" > "$SCR/exceptions"
+printf '%s\n' "$SPIKES" > "$SCR/spikes"
 
 # One awk program for each file. It finds the test regions and the enclosing
 # fn of each line and prints the raw hits. A test region is the item after a
@@ -540,15 +594,17 @@ function loopexit(q,    j, s) {
 }
 { L[NR] = $0 }
 END {
-  depth = 0; armed = 0; intest = 0; tstart = 0; sawopen = 0; sp = 0
+  depth = 0; armed = 0; intest = 0; tstart = 0; sawopen = 0; sp = 0; ignarm = 0
   for (i = 1; i <= NR; i++) {
     line = L[i]
     D[i] = depth
     cmt = (line ~ /^[ \t]*\/\//)
     s = strip(line)
     S[i] = (cmt ? "" : s)
-    if (!cmt && s ~ /^[ \t]*#\[/) {
+    isattr = (!cmt && s ~ /^[ \t]*#\[/)
+    if (isattr) {
       if (s ~ /#\[cfg\((all\()?test[,)]/ && !intest) armed = 1
+      if (s ~ /^[ \t]*#\[ignore([ \t]*=.*)?\][ \t]*$/) ignarm = 1
     } else if (!cmt && armed && s !~ /^[ \t]*$/) {
       armed = 0; intest = 1; tstart = depth; sawopen = 0
     }
@@ -556,9 +612,11 @@ END {
     if (!cmt && match(s, /(^|[^A-Za-z0-9_])fn[ \t]+[A-Za-z_][A-Za-z0-9_]*/)) {
       piece = substr(s, RSTART, RLENGTH)
       sub(/^.*fn[ \t]+/, "", piece)
-      sp++; SN[sp] = piece; SD[sp] = depth; SO[sp] = 0
+      sp++; SN[sp] = piece; SD[sp] = depth; SO[sp] = 0; SI[sp] = ignarm
     }
+    if (!cmt && !isattr && s !~ /^[ \t]*$/) ignarm = 0
     FN[i] = (sp > 0 ? SN[sp] : "-")
+    IG[i] = (sp > 0 ? SI[sp] : 0)
     if (!cmt) {
       t = s
       o = gsub(/[{]/, "{", t)
@@ -605,16 +663,18 @@ END {
     x = L[i]
     gsub(/\t/, " ", x)
     sub(/^ +/, "", x)
-    printf "raw\t%s\t%s:%d\t%s\t%s\t%s\t%s\n", k, f, i, FN[i], w, mark, x
+    printf "raw\t%s\t%s:%d\t%s\t%s\t%s\t%d\t%s\n", k, f, i, FN[i], w, mark, IG[i], x
   }
   if (bad) exit 1
 }
 AWK_END
 
 # The classes. The rules file comes first, then the exceptions file, then the
-# raw hits. Each prod hit gets the class of the first rule that matches; each
-# test hit gets the class of its mark. The output is the hit records, the
-# rule, exception and fixed records, then one line "counts <class>=<n> ...".
+# spikes file, then the raw hits. Each prod hit gets the class of the first
+# rule that matches; a test hit in a listed spike fn with the #[ignore] mark
+# is test-spike; each other test hit gets the class of its mark. The output
+# is the hit records, the rule, exception, spike and fixed records, then one
+# line "counts <class>=<n> ...".
 read -r -d '' CLASSPROG <<'CLASS_END'
 FNR == 1 { part++ }
 part == 2 {
@@ -626,6 +686,17 @@ part == 2 {
     next
   }
   ne++; ENAME[ne] = P[1]; EWHY[ne] = P[2]; EXC[P[1]] = ne; EHITS[ne] = 0
+  next
+}
+part == 3 {
+  if ($0 == "") next
+  n = split($0, P, "@")
+  if (n != 3) {
+    printf "time-inventory: bad spike (%d fields): %s\n", n, $0 > "/dev/stderr"
+    bad = 1
+    next
+  }
+  ns++; SPFILE[ns] = P[1]; SPFN[ns] = P[2]; SPWHY[ns] = P[3]; SPK[P[1] SUBSEP P[2]] = ns; SPHITS[ns] = 0
   next
 }
 part == 1 {
@@ -643,7 +714,7 @@ part == 1 {
   next
 }
 $1 == "raw" {
-  kind = $2; loc = $3; fn = $4; mark = $6; text = $7
+  kind = $2; loc = $3; fn = $4; mark = $6; ign = $7; text = $8
   file = loc; sub(/:[0-9]+$/, "", file)
   if (kind == "prod") {
     cls = "unclassified"
@@ -654,6 +725,8 @@ $1 == "raw" {
       cls = RCLS[r]; RHITS[r]++
       break
     }
+  } else if (kind == "test" && ign == 1 && ((file SUBSEP fn) in SPK)) {
+    cls = "test-spike"; SPHITS[SPK[file SUBSEP fn]]++
   } else if (kind == "test") {
     cls = "test-unmarked"
     if (mark == "poll") cls = "test-event-poll"
@@ -673,11 +746,12 @@ $1 == "raw" {
 END {
   for (r = 1; r <= nr; r++) printf "rule\t%s\t%d\t%s\n", RCLS[r], RHITS[r], RWHY[r]
   for (e = 1; e <= ne; e++) printf "exception\t%s\t%d\t%s\n", ENAME[e], EHITS[e], EWHY[e]
+  for (x = 1; x <= ns; x++) printf "spike\t%s\t%s\t%d\t%s\n", SPFILE[x], SPFN[x], SPHITS[x], SPWHY[x]
   for (x = 1; x <= NFX; x++) printf "fixed\t%s\t%s\n", FXTAG[x], FXLOC[x]
-  printf "counts\tprod=%d\ttest=%d\tout-of-scope=%d\tbench=%d\tclock=%d\tclock-impl=%d\tprimitive=%d\twall=%d\tother-process=%d\tlock-stats=%d\tunclassified=%d\tevent-poll=%d\tfixed-wait=%d\tunmarked=%d\n",
+  printf "counts\tprod=%d\ttest=%d\tout-of-scope=%d\tbench=%d\tclock=%d\tclock-impl=%d\tprimitive=%d\twall=%d\tother-process=%d\tlock-stats=%d\tunclassified=%d\tevent-poll=%d\tfixed-wait=%d\tunmarked=%d\tspike=%d\n",
     CNT["prod"], CNT["test"], CNT["out-of-scope"], CNT["bench"], CNT["clock"], CNT["clock-impl"],
     CNT["primitive"], CNT["wall"], CNT["other-process"], CNT["lock-stats"], CNT["unclassified"],
-    CNT["test-event-poll"], CNT["test-fixed-wait"], CNT["test-unmarked"]
+    CNT["test-event-poll"], CNT["test-fixed-wait"], CNT["test-unmarked"], CNT["test-spike"]
   if (bad) exit 1
 }
 CLASS_END
@@ -726,10 +800,10 @@ while IFS= read -r f; do
 done < "$SCR/files"
 
 awk -F"$TAB" '$1 == "raw"' "$SCR/all" > "$SCR/raw"
-awk -F"$TAB" "$CLASSPROG" "$SCR/rules" "$SCR/exceptions" "$SCR/raw" > "$SCR/classed" || RC=1
+awk -F"$TAB" "$CLASSPROG" "$SCR/rules" "$SCR/exceptions" "$SCR/spikes" "$SCR/raw" > "$SCR/classed" || RC=1
 awk -F"$TAB" '$1 == "hit"' "$SCR/classed"
 printf '%s\n' "$DEFERRED" | awk -F@ -v t="$TAB" 'NF >= 2 { print "scope" t $1 t "deferred" t $2 }'
-awk -F"$TAB" '$1 == "rule" || $1 == "exception" || $1 == "fixed"' "$SCR/classed"
+awk -F"$TAB" '$1 == "rule" || $1 == "exception" || $1 == "spike" || $1 == "fixed"' "$SCR/classed"
 COUNTS=$(awk -F"$TAB" '$1 == "counts"' "$SCR/classed" | cut -f2-)
 printf 'total\t%s\n' "$COUNTS"
 
