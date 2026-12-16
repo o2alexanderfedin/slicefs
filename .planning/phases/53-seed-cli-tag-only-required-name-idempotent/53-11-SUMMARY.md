@@ -19,9 +19,9 @@ affects: [53-12 (composition-root.md names the embed steps that 53-12 makes true
 actuals:
   tokens: 5800
   tasks: 3
-  commits: 3
+  commits: 5
 plan_head_before: 373a4676aaa006377be8c7825e4ffca09ac0b02c
-plan_head_after: 7955232c
+plan_head_after: 58b78e4406f24b8b55288e870a31c517ea3f5ef5
 
 tech-stack:
   added: []
@@ -54,7 +54,7 @@ key-decisions:
 requirements-completed: []
 requirements-partial: ["CLI-03 (docs part: the docs and the operator guide show the new commands)"]
 
-duration: about 40min
+duration: 10min (measured from a stamp written after the first reads of the plan, the SUMMARYs and the code; the reads before it are not counted)
 completed: 2026-12-15
 ---
 
@@ -84,8 +84,10 @@ The operator guide, the README, the install page, the release notes and nine des
 | 1 | eb365ea1 | docs(53-11): operator guide, README, install and release notes on the tag-only seed |
 | 2 | 69cabeb8 | docs(53-11): refs, limits and tar-view docs on the #623 rules |
 | 3 | 7955232c | docs(53-11): store-format, chunk-store, many-writers and composition-root design docs |
+| summary | 10fa5744 | docs(53-11): summary of the docs plan for the tag-only seed |
+| fix | 58b78e44 | docs(53-11): fix the deleted-name sentence and drop an unsourced size claim |
 
-The `commits: 3` count does not include the commit of this SUMMARY.
+The `commits: 5` count includes the first summary commit and the fix commit. It does not include the commit that updates this summary.
 
 ## af:plain
 
@@ -109,8 +111,9 @@ Each DRAFT (the page after the fact edit) is in the scratchpad folder `53-11`. `
 
 ## Verification
 
-- `python3 -I scripts/docs-check.py pages` on all 15 pages of the plan: `pages: ok`.
-- `python3 -I scripts/docs-check.py inbound` on the pages of each task: `inbound: ok`.
+- `python3 -I scripts/docs-check.py pages` on all 15 pages of the plan, at HEAD after the fix commit: `pages: ok`.
+- `python3 -I scripts/docs-check.py inbound` on all 15 pages, at the same HEAD: `inbound: ok`.
+- A grep for `seed` in the other pages of `README.md` and `docs/` (not research, archive or old plans): `storage-backends.md` (the seed of a fault test), `adr/0002-composition-root.md` (a plan row) and `config.md` (the store settings have no configuration key; this is still true). No change was needed.
 - `python3 -I scripts/docs-check.py summary` of this file against `git merge-base HEAD origin/develop`: ok (see below).
 - `Deprecated forms` in `README.md`, `docs/user/README.md`, `docs/releases/whats-new.md`: 0.
 - `docs/user/README.md`: `is taken by another tree` 2, `the tree is the same as tag` 2, `error: no store at` 2; the `root create ... root clone ... make a branch` awk gate: 1.
@@ -128,8 +131,9 @@ Each DRAFT (the page after the fact edit) is in the scratchpad folder `53-11`. `
 3. **[Rule 1] Two texts, not one.** The plan's fact list gives one same-tree note. `root commit --snapshot` and `root clone --kind tag` still print `note: the tag N exists with the same tree; nothing was made` (`roots.rs`) and `NameTaken`, while seed and import print `note: tag N ...` and `tag N is taken by another tree` (`seed.rs`). `roots.md` and `refs.md` now give both.
 4. **[Rule 1] M16, M18, M22 rows.** `check_profile` (M16) and `select_hash` (M22) have only `mount` callers. `check_salt` (M18) has no CLI caller now. The rows say so, and they quote the own text of `store create`.
 5. **[Rule 1] `composition-root.md` bare-open list.** "the branch check of `seed`" was false (53-05 removed it). The list now names the store probe of `store create`, `seed` and `import`, which reads the header through the bare open of `header.rs`.
-6. **[Additions from the launch message]** The deleted-name text and the damaged-tag error (`the tag NAME: its note does not read: CAUSE`, from `RefMap::look_tag` after 53-04) are in the operator guide and in `refs.md`.
-7. **[Process] Branch.** The commits are on `feature/53-11`, as the launch message says. The executor's agent-branch allow-list does not match this name (as in 53-03 to 53-05). The protected-branch check passed. No ROADMAP, STATE or REQUIREMENTS update, as the launch message says.
+6. **[Rule 1] Review fixes (commit 58b78e44).** The operator guide said that the seed fails after the collector frees a deleted name; it now says that the seed fails while the name is taken. `limits.md` had a claim about the size of the repeat scratch files that no source gave (with `--tar-view` the content front also keeps the file manifest nodes); it is removed. Both pages passed `same-facts` again against a new DRAFT.
+7. **[Additions from the launch message]** The deleted-name text and the damaged-tag error (`the tag NAME: its note does not read: CAUSE`, from `RefMap::look_tag` after 53-04) are in the operator guide and in `refs.md`.
+8. **[Process] Branch.** The commits are on `feature/53-11`, as the launch message says. The executor's agent-branch allow-list does not match this name (as in 53-03 to 53-05). The protected-branch check passed. No ROADMAP, STATE or REQUIREMENTS update, as the launch message says.
 
 ## Known Stubs
 
@@ -142,4 +146,4 @@ None. T-53-21: `docs-check.py pages` found no home path; no page names a user, a
 ## Self-Check: PASSED
 
 - FOUND: all 13 modified pages; `docs/design/chunk-store.md` has `## The hash-only front`; `docs/user/README.md` has `### Run the same seed again`.
-- FOUND: commits eb365ea1, 69cabeb8, 7955232c are ancestors of HEAD.
+- FOUND: commits eb365ea1, 69cabeb8, 7955232c, 10fa5744, 58b78e44 are ancestors of HEAD.
