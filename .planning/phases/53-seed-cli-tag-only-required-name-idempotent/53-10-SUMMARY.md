@@ -127,6 +127,17 @@ The product question about `rehash` on a store with tags only is closed. The orc
 - Gates ok: `storage-inventory.sh --self-test` and `--gate`, `time-inventory.sh --gate`, `fault-ledger.sh --strict`. Clippy 1.100.0 with `-D warnings` on `metadata`, `slicefs` and `slicefs-cli` is clean.
 - Not done here: `gc-memory` still clones `main` before `rehash`. That clone is not necessary now, but it does no harm. The in-place `rehash` form in `gc-memory/measure.sh` and `powerloss.sh` (see Issues found) is still open.
 
+## Follow-up 2
+
+The owner approved this design: rehash first completes the recovery of the source that is not done yet, then copies. There is no second replay path, and no replay into the copy. This replaces the refusal of a2eaf862 for a write log with requests that no commit has.
+
+- Commit 49a2d59e (`crates/slicefs/src/rehash.rs`): rehash examines each branch and temporary branch of the source, and the branch of this host. A lease of a dead writer is ended with `RefMap::end_dead` (the rule of the open of a branch, as `root keep` uses it). A live writer, on this or another machine, refuses the run with `<src> is in use: branch <name> is held by a live writer (a mount on this or another machine); stop that mount, then run the command again`. A write log with requests is replayed and committed by `mount_target::recover_pending_log`, the path of a mount start, `root commit` and `root keep`, so the commit is the commit that a mount would make. No new log parser and no new format. After the recovery, the old checks run on the new refs. A writer that started since the recovery refuses the run.
+- `--dry-run` does no recovery and writes nothing. Its report has one line for each branch that a real run replays (with the count of requests) and one line for each branch with a lease. A real run that replayed a log says `The source store got the recovery commit of N branch(es) first, ...` in place of `The source store was not changed.`
+- Tests: `a_crashed_temporary_mount_is_replayed_and_copied` (a temp mount writes a file, syncs its log and crashes: the dry-run changes no file, the real run copies the file byte for byte, and the source temporary branch has the recovery commit and an empty log), `write_log_records_after_the_last_root_are_replayed_first` (the branch of this host), `dry_run_with_log_records_changes_nothing`, `refuse_while_a_live_writer_holds_a_branch` (in-use text, no file changes, the dry-run names the lease). In `lease_tests.rs`, `rehash_after_a_kill_replays_the_write_log_of_the_dead_writer`: a child writer is killed with its lease left, and rehash ends the lease by the proof of the same kernel, with no wait for `expire` (`ManualClock`). Each file reads back from the copy. Three old refusal tests are replaced. `rehash_tests` has 58 tests and `lease_tests` has 18, and all pass. No Linux FUSE run was necessary: the tests use `mount::start` in-process.
+- Commit 80b814ad: `docs/user/README.md` and `docs/design/chunk-store.md` say that rehash first completes the recovery of the source (the commit that a mount would make), then copies, and that an in-use branch is refused. There is a new section "Recovery of the source". The text went through af:plain. docs-check `same-facts` (pre-af:plain draft against the final text) and `pages` pass.
+- Gates ok: `storage-inventory.sh --self-test` and `--gate`, `time-inventory.sh --gate`, `fault-ledger.sh --strict`. Clippy 1.100.0 with `-D warnings --all-targets` on `slicefs` and `slicefs-cli` is clean.
+- Limit: rehash does not see a write log on another machine. A branch that a writer of another machine holds, with no proof that the writer is dead, is refused as in use.
+
 ## af:plain
 
 | file | kind | af:plain | same-facts |
@@ -135,6 +146,8 @@ The product question about `rehash` on a store with tags only is closed. The orc
 | docs/design/store-format.md | changed | yes | ok |
 | docs/user/README.md | changed (follow-up) | partly | ok |
 | docs/design/chunk-store.md | changed (follow-up) | partly | ok |
+| docs/user/README.md | changed (follow-up 2) | yes | ok |
+| docs/design/chunk-store.md | changed (follow-up 2) | yes | ok |
 
 ## Known Stubs
 
