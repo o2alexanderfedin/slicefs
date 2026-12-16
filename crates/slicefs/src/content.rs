@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use slicefs_traits::key::ObjectKey;
 use chunk_store::file::{FileReader, FileWriter};
-use chunk_store::{hasher_names, ChunkProfile, ChunkStore, ObjectHasher, DEFAULT_HASHER};
+use chunk_store::{hasher_names, ChunkProfile, ChunkStore, ObjectHasher, ReadOut, DEFAULT_HASHER};
 
 /// Shared handle of the content store.
 pub type Content = Arc<ChunkStore>;
@@ -493,10 +493,38 @@ impl Reader {
         self.0.is_empty()
     }
 
+    /// Up to `size` bytes from `offset` in one `Vec`: [`Reader::read_into`]
+    /// in windows of at most 1 MiB, so the batch of one window holds at most
+    /// 1 MiB plus two chunks and 64 KiB of gap bytes (see
+    /// `chunk_store::file::FileReader::read_into`).
     pub fn read(&mut self, cs: &ChunkStore, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
         self.0.read(cs, offset, size).map_err(std::io::Error::other)
     }
+
+    /// Up to `size` bytes from `offset` (fewer at the end of the content) as
+    /// slices of pooled buffers: one walk of the cursor and one batched
+    /// fetch. `size` is cut to [`READ_INTO_MAX`], so one call never holds
+    /// more than that plus two chunks and 64 KiB of gap bytes (and the
+    /// decoded bytes of compressed chunks), whatever the caller asks.
+    pub fn read_into(&mut self, cs: &ChunkStore, offset: u64, size: usize) -> std::io::Result<ReadOut> {
+        self.0.read_into(cs, offset, size.min(READ_INTO_MAX)).map_err(std::io::Error::other)
+    }
+
+    /// A reader of the same content for a READ that runs while another READ
+    /// holds this one: it shares the cursor path and the node cache (no node
+    /// is loaded again) and has an empty chunk slot, which it does not fill:
+    /// a fork is for one READ.
+    pub fn fork(&self) -> Reader {
+        Reader(self.0.fork())
+    }
 }
+
+/// The most bytes of one [`Reader::read_into`]: the largest FUSE message of
+/// the vendored fuser (16 MiB, as `tar::mount::READ_MAX`). The kernel asks
+/// for less (its `max_read`, 128 KiB to 1 MiB), so this cut never makes a
+/// short READ before the end of the file; it only bounds the memory of a
+/// call whose size is not real.
+pub const READ_INTO_MAX: usize = 16 << 20;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -627,6 +655,31 @@ pub(crate) mod tests {
             assert_eq!(key, put_all(&cs, &data).unwrap(), "key differs for {} bytes", data.len());
             assert_eq!(get_all(&cs, &key).unwrap(), data);
         }
+    }
+
+    /// `read_into` gives the bytes of `read`, also at the end and past it;
+    /// a fork reads the same bytes; a size above `READ_INTO_MAX` is cut.
+    #[test]
+    fn read_into_and_fork_give_the_bytes_of_read() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let d = tempfile::TempDir::new().unwrap();
+        let cs = crate::open::open(&app, d.path()).unwrap();
+        // Random bytes, then zeros (zero chunks are cheap) past READ_INTO_MAX.
+        let mut data = random_bytes(400_001, 11);
+        data.resize(READ_INTO_MAX + 300_001, 0);
+        let key = put_all(&cs, &data).unwrap();
+        let mut r = Reader::open(&cs, &key).unwrap();
+        let n = data.len() as u64;
+        for (o, size) in [(0, 4096), (77_777, 131_072), (350_000, 131_072), (n - 10, 4096), (n, 10), (n + 5, 10)] {
+            let want = r.read(&cs, o, size).unwrap();
+            assert_eq!(r.read_into(&cs, o, size).unwrap().to_vec(), want, "read_into at {o}");
+            let mut f = r.fork();
+            assert_eq!((f.key(), f.len()), (r.key(), r.len()));
+            assert_eq!(f.read_into(&cs, o, size).unwrap().to_vec(), want, "fork at {o}");
+        }
+        let all = r.read_into(&cs, 0, data.len()).unwrap();
+        assert_eq!(all.len(), READ_INTO_MAX, "the size is cut to READ_INTO_MAX");
+        assert!(all.to_vec() == data[..READ_INTO_MAX]);
     }
 
     #[test]

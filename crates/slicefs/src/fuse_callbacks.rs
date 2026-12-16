@@ -30,7 +30,7 @@ use crate::util::ts;
 use crate::handlers::{
     handle_create, handle_fsyncdir, handle_getattr, handle_getlk,
     handle_getxattr, handle_link, handle_listxattr, handle_lookup, handle_mkdir,
-    handle_mknod, handle_open, handle_read_fh, handle_readlink,
+    handle_mknod, handle_open, handle_read_reply, handle_readlink,
     handle_release, handle_removexattr, handle_rename, handle_rmdir, handle_setattr,
     handle_setxattr_flags, handle_statfs, handle_symlink, handle_unlink, handle_write_admitted, write_name,
     flush_once, fsync_wal, AttrResult, CreateResult, DataResult, EmptyResult, EntryResult, Fails,
@@ -464,10 +464,12 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] read: ENTRY ino={}, fh={}, offset={}, size={}, flags={:#x}", ts(), ino, fh, offset, size, flags);
-            match serve(&fs, || handle_read_fh(&fs, ino, fh, offset, size)) {
-                DataResult::Ok(data) => {
-                    fuse_trace!("[{}][FUSE] read: EXIT ino={}, fh={} -> ok, {} bytes returned", ts(), ino, fh, data.len());
-                    reply.data(&data);
+            match serve(&fs, || handle_read_reply(&fs, ino, fh, offset, size)) {
+                DataResult::Ok(out) => {
+                    fuse_trace!("[{}][FUSE] read: EXIT ino={}, fh={} -> ok, {} bytes returned", ts(), ino, fh, out.len());
+                    // One reply from the slices of the read buffers; they go
+                    // back to their pool when `out` drops, after the send.
+                    reply.data_iov(&out.io_slices());
                 }
                 DataResult::Error(e) => {
                     fuse_trace!("[{}][FUSE] read: EXIT ino={}, fh={} -> error {}", ts(), ino, fh, e);

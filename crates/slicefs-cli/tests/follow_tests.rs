@@ -213,12 +213,20 @@ fn open_read(fs: &SliceFsFilesystem, name: &str) -> (u64, u64) {
     }
 }
 
-/// Read `size` bytes at `offset` through the handle.
+/// Read `size` bytes at `offset` through the handle, as the FUSE callback
+/// does (`handle_read_reply`, the pooled reply); the `Vec` handler must give
+/// the same result.
 fn read_at(fs: &SliceFsFilesystem, ino: u64, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
-    match handlers::handle_read_fh(fs, ino, fh, offset, size) {
+    let reply = match handlers::handle_read_reply(fs, ino, fh, offset, size) {
+        handlers::DataResult::Ok(out) => Ok(out.to_vec()),
+        handlers::DataResult::Error(e) => Err(e),
+    };
+    let vec = match handlers::handle_read_fh(fs, ino, fh, offset, size) {
         handlers::DataResult::Ok(d) => Ok(d),
         handlers::DataResult::Error(e) => Err(e),
-    }
+    };
+    assert!(reply == vec, "the pooled reply and the Vec reply of ino {ino}, fh {fh} at {offset} differ");
+    reply
 }
 
 fn close(fs: &SliceFsFilesystem, ino: u64, fh: u64) {

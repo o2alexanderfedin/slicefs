@@ -14,20 +14,22 @@
 //! The caller calls [`Writer::renew`] each [`crate::Tuning::renew`], also while
 //! other calls run. No thread is made here.
 
-use crate::codecs::Codecs;
 use crate::dedup::{BaseLookup, DedupMap};
 use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
 use crate::liveness::{Alive, Verdict, judge};
 use crate::pack::{self, ENTRY, Loc, Origin, TAIL};
 use crate::pack_list::{ListBuilder, Merged, commit_packs, find_in, list_of, changed_vec};
-use crate::reader::{Places, Reader, read_located};
+use crate::fetch::{Fetched, Fetching};
+use crate::reader::{Decode, Gaps, Places, Reader, read_located_into};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::snap_make::{self, Built, GetMany};
 use crate::store::{Refs, SliceScope, Store, Tuning, key_of};
 use object_core::ObjectId;
 use object_core::hash::ObjectHasher;
+use pools::PooledBuf;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -1115,19 +1117,39 @@ impl Writer {
     /// An object can be in the open pack, in a pack of this writer, or in a
     /// pack that the index knows. An object that no known pack has is Missing.
     /// No lock is held during a read of the backend.
+    /// Near objects of one pack are joined across gaps of at most
+    /// `read_gap` each, as [`Reader::get_many`] does.
     pub fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
-        let mut out: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
-        // The open pack first, and under its lock only. An object that is not
-        // in it is in a pack that waits for its upload, or the index has it.
-        {
+        self.get_many_with(ids, self.store.t.read_bytes, Gaps::Each).map(Fetched::into_vecs)
+    }
+
+    /// Reads objects into pooled buffers of the store, in the order of the
+    /// ids. The stored bytes of an object of an open pack are copied into a
+    /// pooled buffer under the `open` lock (a copy only), and checked after
+    /// the lock: so a put, a flush or another read does not wait for the hash
+    /// and the decompress of a batch. An object of a sealed pack (in its
+    /// upload) is checked there and copied once into a pooled buffer. The
+    /// rest is read as [`Reader::get_many_into`] reads: near objects of one
+    /// pack are one read of at most `limit` stored bytes, and the gaps
+    /// between objects are at most `read_gap` for the whole batch. The caller
+    /// bounds the bytes of the batch with `ids`. No lock is held during a
+    /// read of the backend.
+    pub fn get_many_into(&self, ids: &[ObjectId], limit: u64) -> Result<Fetched> {
+        self.get_many_with(ids, limit, Gaps::Batch)
+    }
+
+    fn get_many_with(&self, ids: &[ObjectId], limit: u64, gaps: Gaps) -> Result<Fetched> {
+        let mut out = Fetching::new(ids.len());
+        // The open packs first. An object that is not in them is in a pack
+        // that waits for its upload, or the index has it.
+        let (copy, found) = {
             let opens = lock(&self.open);
-            for open in [&opens.small, &opens.ordinary] {
-                from_buffer(&self.store.codecs, self.store.hasher, &open.data, &open.entries, &open.at, ids, &mut out)?;
-            }
-        }
+            copy_stored(&self.store, &[&opens.small, &opens.ordinary], ids)?
+        };
+        check_copied(&self.store, copy, found, ids, &mut out)?;
         // The sealed packs: the object is in one of them or in the index,
         // because an upload adds to the index before it leaves the list.
-        if out.iter().any(Option::is_none) {
+        if !out.missing().is_empty() {
             let sealed: Vec<_> = {
                 let fl = lock(&self.flight);
                 fl.packs
@@ -1136,18 +1158,15 @@ impl Writer {
                     .collect()
             };
             for (data, entries, at) in sealed {
-                from_buffer(&self.store.codecs, self.store.hasher, &data, &entries, &at, ids, &mut out)?;
+                from_buffer_into(&self.store, &data, &entries, &at, ids, &mut out)?;
             }
         }
-        let rest: Vec<usize> = (0..ids.len()).filter(|i| out[*i].is_none()).collect();
+        let rest = out.missing();
         if !rest.is_empty() {
             let wanted: Vec<ObjectId> = rest.iter().map(|i| ids[*i]).collect();
-            let got = read_located(&self.store, self, &wanted)?;
-            for (i, data) in rest.into_iter().zip(got) {
-                out[i] = Some(data);
-            }
+            out.merge(&rest, read_located_into(&self.store, self, &wanted, limit, gaps)?);
         }
-        Ok(out.into_iter().flatten().collect())
+        Ok(out.done().expect("each id has its bytes"))
     }
 
     /// The object is in the open pack or in a pack of the index. No read of
@@ -2379,32 +2398,109 @@ fn new_index(store: &Store) -> Index {
     Index::new(scratch, store.t.index_in_ram, store.t.index_cache)
 }
 
-/// Fills `out` with the objects of `ids` that the entries of a pack buffer have.
+/// Gives each id of `ids` with no part yet that the entries of a pack buffer
+/// have its part in `out`: the object is checked in the buffer and its bytes
+/// are written into one decode buffer (decompressed, or copied as they are).
 /// `at` gives the place of an id in `entries`: the work is for each id, not
 /// for each entry of the pack (#514).
-fn from_buffer(
-    codecs: &Codecs,
-    hasher: &dyn ObjectHasher,
+fn from_buffer_into(
+    store: &Store,
     data: &[u8],
     entries: &[(ObjectId, Loc)],
     at: &HashMap<ObjectId, u32>,
     ids: &[ObjectId],
-    out: &mut [Option<Vec<u8>>],
+    out: &mut Fetching,
 ) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
-    for (i, id) in ids.iter().enumerate() {
-        if out[i].is_some() {
-            continue;
-        }
-        let Some((_, l)) = at.get(id).and_then(|k| entries.get(*k as usize)) else {
-            continue;
-        };
+    let missing = out.missing();
+    let found: Vec<(usize, &Loc)> = missing
+        .into_iter()
+        .filter_map(|i| at.get(&ids[i]).and_then(|k| entries.get(*k as usize)).map(|(_, l)| (i, l)))
+        .collect();
+    let mut dec = Decode::new(found.iter().map(|(_, l)| l.raw as usize).sum());
+    for (i, l) in found {
         let from = l.off as usize;
         let stored = data.get(from..from + l.stored as usize);
-        let found = stored.and_then(|s| pack::check(codecs, hasher, id, l, s));
-        out[i] = Some(found.ok_or_else(|| corrupt(format_args!("object {}", id.to_hex())))?);
+        if !stored.is_some_and(|s| dec.put(store, out, i, &ids[i], l, s)) {
+            return Err(corrupt(format_args!("object {}", ids[i].to_hex())));
+        }
+    }
+    Ok(())
+}
+
+/// The objects of an open pack in a copy of their stored bytes: the index of
+/// the id, the place in the pack, and the range in the copy.
+type Copied = Vec<(usize, Loc, Range<usize>)>;
+
+/// Copies the stored bytes of the objects of `ids` that the open packs have
+/// (the first pack that has an id gives it) into one pooled buffer, with no
+/// check. The caller holds the lock of the packs, and checks the copy after
+/// it drops the lock ([`check_copied`]).
+fn copy_stored(store: &Store, opens: &[&Open], ids: &[ObjectId]) -> Result<(Option<PooledBuf>, Copied)> {
+    let mut at: Vec<(usize, &Open, Loc)> = Vec::new();
+    let mut taken = vec![false; ids.len()];
+    for open in opens {
+        for (i, id) in ids.iter().enumerate() {
+            if taken[i] {
+                continue;
+            }
+            if let Some((_, l)) = open.at.get(id).and_then(|k| open.entries.get(*k as usize)) {
+                at.push((i, open, *l));
+                taken[i] = true;
+            }
+        }
+    }
+    if at.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    let mut copy = store.buffers.take(at.iter().map(|(_, _, l)| l.stored as usize).sum());
+    let mut found = Vec::with_capacity(at.len());
+    for (i, open, l) in at {
+        let from = l.off as usize;
+        let Some(stored) = open.data.get(from..from + l.stored as usize) else {
+            return Err(corrupt(format_args!("object {}", ids[i].to_hex())));
+        };
+        let start = copy.len();
+        copy.extend_from_slice(stored);
+        found.push((i, l, start..copy.len()));
+    }
+    Ok((Some(copy), found))
+}
+
+/// Checks the objects that [`copy_stored`] copied, with no lock held. An
+/// object as it is (kind 0) keeps its part in the copy, a kind 1 object is
+/// decompressed into a decode buffer. The copy is kept only when a part is in
+/// it. `decoded_bytes` counts the bytes of each object once (the copy of a
+/// kind 0 object, the decompressed bytes of a kind 1 object).
+fn check_copied(store: &Store, copy: Option<PooledBuf>, found: Copied, ids: &[ObjectId], out: &mut Fetching) -> Result<()> {
+    let Some(copy) = copy else {
+        return Ok(());
+    };
+    let mut dec = Decode::new(found.iter().filter(|(_, l, _)| l.kind == 1).map(|(_, l, _)| l.raw as usize).sum());
+    let mut here = Vec::new();
+    for (i, l, r) in found {
+        #[cfg(test)]
+        tests::on_ram_check();
+        let stored = &copy[r.clone()];
+        let good = match l.kind {
+            1 => dec.put(store, out, i, &ids[i], &l, stored),
+            _ => pack::check_into(&store.codecs, store.hasher, &ids[i], &l, stored, &mut []).is_some(),
+        };
+        if !good {
+            return Err(corrupt(format_args!("object {}", ids[i].to_hex())));
+        }
+        if l.kind != 1 {
+            out.counts.decoded_bytes += r.len() as u64;
+            here.push((i, r));
+        }
+    }
+    if !here.is_empty() {
+        let b = out.push(copy);
+        for (i, r) in here {
+            out.set(i, b, r);
+        }
     }
     Ok(())
 }
@@ -2802,5 +2898,60 @@ mod tests {
         s.packs.remove(&moved).unwrap();
         let r = Reader::open_tag(&s, "t", false).unwrap();
         assert!(read_all(&r).unwrap() > 0);
+    }
+
+    thread_local! {
+        /// WR-01: a hook that runs before the check of each object of a
+        /// pack in RAM, on this thread.
+        static ON_RAM_CHECK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn on_ram_check() {
+        ON_RAM_CHECK.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f();
+            }
+        });
+    }
+
+    /// WR-01: a read of objects of the open packs holds the `open` lock only
+    /// to copy their stored bytes. The hash and the decompress run with the
+    /// lock free, so a `put` (or a flush, or another read) does not wait for
+    /// them.
+    #[test]
+    fn the_check_of_open_pack_objects_runs_with_the_open_lock_free() {
+        use crate::conformance::{Rng, blob};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let m = Arc::new(storage::mem_shared::MemShared::new());
+        let mut s = Store::new(m.clone(), m, std::env::temp_dir());
+        let clock: Arc<dyn crate::store::Clock> = crate::manual_clock::ManualClock::new();
+        s.clock = clock;
+        let w = Arc::new(Writer::open(&s).unwrap());
+        // Objects as they are, compressed ones, and a small one.
+        let datas: Vec<Vec<u8>> = vec![Rng::new(1).bytes(5000), vec![7; 6000], Rng::new(2).bytes(9000), b"small".to_vec(), vec![3; 9000]];
+        let ids: Vec<ObjectId> = datas.iter().map(|d| w.put(d).unwrap()).collect();
+        let (checks, free) = (Rc::new(Cell::new(0usize)), Rc::new(Cell::new(0usize)));
+        let hook = {
+            let (w, checks, free) = (Arc::clone(&w), Rc::clone(&checks), Rc::clone(&free));
+            move || {
+                checks.set(checks.get() + 1);
+                let open = w.open.try_lock().is_ok();
+                if open {
+                    free.set(free.get() + 1);
+                    // A put does not wait for the check.
+                    w.put(&blob(100 + checks.get() as u64)).unwrap();
+                }
+            }
+        };
+        ON_RAM_CHECK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        let got = w.get_many_into(&ids, 1 << 20);
+        ON_RAM_CHECK.with(|h| *h.borrow_mut() = None);
+        let got = got.unwrap();
+        for (k, d) in datas.iter().enumerate() {
+            assert_eq!(got.bytes(k), &d[..], "object {k}");
+        }
+        assert_eq!(checks.get(), datas.len(), "each object was checked from RAM");
+        assert_eq!(free.get(), checks.get(), "the open lock was free at each check");
     }
 }

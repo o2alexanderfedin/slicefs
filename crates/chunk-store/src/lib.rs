@@ -22,9 +22,11 @@ pub mod file;
 #[cfg(test)]
 mod hash_tests;
 pub mod lock_stats;
+pub mod read_out;
 pub mod sync;
 
 pub use crate::engine::{ChunkStore, Options};
+pub use crate::read_out::ReadOut;
 pub use crate::hash::{hasher_by_name, hasher_by_tag, hasher_names, hashers, Blake3_256, ObjectHasher, DEFAULT_HASHER};
 pub use object_core::{chunk_ranges, ChunkProfile, ObjectId, CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, DIGEST_LEN, ID_LEN};
 pub use object_core::{extsort, hash};
