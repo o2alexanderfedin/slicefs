@@ -280,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn pieces_past_the_cap_are_copied() {
+    fn many_own_pieces_are_one_segment() {
         // Each Zero is copied; with only own pieces there is one segment.
         let buffers = Buffers::pooled();
         let zero = vec![0u8; 4];

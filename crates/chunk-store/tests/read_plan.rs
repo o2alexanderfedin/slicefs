@@ -7,7 +7,7 @@ use chunk_store::read_out::MAX_SEGMENTS;
 use chunk_store::{ChunkProfile, ChunkStore, ObjectId, Options, DIGEST_LEN};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use storage::mem_shared::MemShared;
 use storage::{Listed, PackName, SharedPacks, SnapName};
@@ -176,12 +176,9 @@ impl Counting {
 
     /// A store on this wrapper.
     fn store(self: &Arc<Self>) -> Store {
-        let scratch = std::env::temp_dir().join(format!("slicefs-read-plan-{}-{}", std::process::id(), SCRATCH.fetch_add(1, Ordering::Relaxed)));
-        Store::new(self.clone(), self.m.clone(), scratch)
+        Store::new(self.clone(), self.m.clone(), std::env::temp_dir())
     }
 }
-
-static SCRATCH: AtomicU64 = AtomicU64::new(0);
 
 impl SharedPacks for Counting {
     fn max_pack(&self) -> u64 {
@@ -386,7 +383,7 @@ fn fork_keeps_the_nodes_warm() {
 #[test]
 fn poison_shows_no_stale_bytes_in_replies() {
     let mem = Arc::new(MemShared::new());
-    let mut st = Store::new(mem.clone(), mem.clone(), std::env::temp_dir().join(format!("slicefs-read-plan-poison-{}", std::process::id())));
+    let mut st = Store::new(mem.clone(), mem.clone(), std::env::temp_dir());
     st.buffers = Arc::new(Buffers::new(Arc::new(Poison::new(ByteClasses::new("test", &BUFFER_CLASSES, DEFAULT_BUFFER_BYTES), POISON))));
     let s = ChunkStore::new(st, Options::default()).unwrap();
     let a = noise(MIB + 17, 3);
@@ -511,6 +508,28 @@ fn a_repeated_chunk_id_reads_twice() {
     let mut r = FileReader::open(&s, key).unwrap();
     assert!(r.read_into(&s, 0, 100).unwrap().to_vec() == src[..100]);
     assert!(r.read_into(&s, 100, 9000).unwrap().to_vec() == src[100..9100]);
+}
+
+/// A tree that lists one chunk with two lengths: the slot holds the chunk
+/// of the first entry, but the second entry says another length, so the
+/// chunk is fetched and its length check fails (no slice past the slot).
+#[test]
+fn the_slot_needs_the_length_of_the_entry() {
+    let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options::default()).unwrap();
+    let b = noise(5000, 78);
+    let id = s.put(&b).unwrap();
+    let mut w = FileWriter::new();
+    w.push_chunk(&s, id, 5000).unwrap();
+    w.push_chunk(&s, id, 6000).unwrap();
+    let key = w.finish(&s).unwrap();
+    let mut warm = FileReader::open(&s, key).unwrap();
+    assert!(warm.read_into(&s, 0, 100).unwrap().to_vec() == b[..100], "the READ fills the slot");
+    for (name, r) in [("warm", &mut warm), ("cold", &mut FileReader::open(&s, key).unwrap())] {
+        match r.read_into(&s, 10_500, 100) {
+            Err(chunk_store::Error::Corrupt(m)) => assert!(m.contains("manifest says 6000"), "{name}: {m}"),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
 }
 
 #[test]
