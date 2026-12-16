@@ -11,3 +11,6 @@ graphify-out/
 
 # Serena (LSP tool) local project state
 .serena/
+
+# Finder folder state (macOS)
+.DS_Store

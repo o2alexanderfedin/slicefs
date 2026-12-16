@@ -136,11 +136,17 @@ impl Manifest {
     }
 }
 
-/// Copy `from` to `to`, dirs and files.
+/// A file that Finder writes into a dir it shows; it is never a store file.
+const FINDER_FILE: &str = ".DS_Store";
+
+/// Copy `from` to `to`, dirs and files (not a [`FINDER_FILE`]).
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
         let e = e.unwrap();
+        if e.file_name() == FINDER_FILE {
+            continue;
+        }
         let target = to.join(e.file_name());
         if e.file_type().unwrap().is_dir() {
             copy_tree(&e.path(), &target);
@@ -164,10 +170,15 @@ fn copy_store(to: &Path) {
     }
 }
 
-/// Every file under `dir`, as a path relative to `base` joined by `/`.
+/// Every file under `dir` (not a [`FINDER_FILE`]), as a path relative to
+/// `base` joined by `/`.
 fn files(base: &Path, dir: &Path, out: &mut BTreeSet<String>) {
     for e in std::fs::read_dir(dir).unwrap() {
-        let p = e.unwrap().path();
+        let e = e.unwrap();
+        if e.file_name() == FINDER_FILE {
+            continue;
+        }
+        let p = e.path();
         if std::fs::symlink_metadata(&p).unwrap().is_dir() {
             files(base, &p, out);
         } else {
