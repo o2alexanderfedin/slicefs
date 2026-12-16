@@ -27,7 +27,7 @@
 #        scripts/docker-linux-test/run.sh chunk-profiles-smoke   (chunk profile benchmark, SMOKE=1, no FUSE; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh prolly-bench-smoke   (prolly prototype smoke, SMOKE=1, no FUSE; by hand, not in CI)
 #        OUT=<result dir> scripts/docker-linux-test/run.sh prolly-layout   (Phase 25 layout and constants matrix, synthetic rows only, no FUSE; env LAYOUT_SMOKE CONFIGS LAYOUTS SYNTH_NS SYNTH_KS COMMITS SEED ROW_TIMEOUT RESUME; stores on the volume slicefs-prolly-work; by hand, not in CI)
-#        OUT=<result dir> [SLICEFS_SRC=<tree>] scripts/docker-linux-test/run.sh cold-read <script> [args ...]   (benchmarks that drop the page cache or use strace, in a privileged container; <script> is a path in the tree of run.sh; COLD_READ_TIMEOUT bounds the script, default 3600 s; by hand, not in CI)
+#        OUT=<result dir> [SLICEFS_SRC=<tree>] scripts/docker-linux-test/run.sh cold-read <script> [args ...]   (benchmarks that drop the page cache or use strace, in a privileged container; <script> is a path in the tree of run.sh, not absolute and with no '..'; COLD_READ_TIMEOUT bounds the script, default 3600 s; it drops the page cache of the whole Docker VM, so other containers that run then read cold too; by hand, not in CI)
 # SLICEFS_WORKERS (for example 4) passes --workers to the mounts of the scripts.
 # SLICEFS_TARGET_VOL names the cargo target volume (default slicefs-target), so
 # two runs from different trees at the same time do not share build output.
@@ -161,6 +161,9 @@ case "${1:-all}" in
     shift
     [ -n "${OUT:-}" ] || { echo "cold-read needs OUT=<result dir>" >&2; exit 2; }
     SCRIPT=${1:-}
+    # The check is on the host and the run is in /bench: a path out of the
+    # tree would check one file and run another.
+    case "$SCRIPT" in /*|*..*) echo "cold-read: the script must be a path in the tree, with no '..': $SCRIPT" >&2; exit 2 ;; esac
     { [ -n "$SCRIPT" ] && [ -f "$REPO/$SCRIPT" ]; } || { echo "cold-read: no script $SCRIPT" >&2; exit 2; }
     shift
     if [ -n "${SLICEFS_SRC:-}" ]; then
