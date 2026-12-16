@@ -253,6 +253,11 @@ object damages. See [Check a store with scrub](scrub.md).
   can then fail with a permission error. Nothing removes the files that a
   crash leaves there. A `--tar-view` build uses a new folder for each run
   and removes it at the end.
+- A repeat of `seed` or `import` with the name of a tag reads the whole
+  source again and computes its tree, because it must know the tree. It
+  writes nothing into the store. While it runs, it keeps the metadata nodes
+  of the tree as files in a new folder in `slicefs-seed`, and it removes that
+  folder at the end.
 - [#566](https://github.com/o2alexanderfedin/slicefs/issues/566): each put
   makes a new zstd context. This uses most of the time of a seed, so
   `seed --jobs` gives only a small gain.

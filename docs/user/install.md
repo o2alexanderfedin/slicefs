@@ -86,11 +86,13 @@ Without `--branch`, SliceFS uses the branch of this host. The name of this branc
 
 ### Make a store and mount it
 
-Keep the store in a volume. This example makes a store from the host folder `files`:
+Keep the store in a volume. This example makes a store, copies the host folder `files` into it as the tag `files-1`, and makes the branch `main` from the tag:
 
 ```
 docker volume create slicefs-data
-docker run --rm -v slicefs-data:/data -v "$PWD/files:/src:ro" ghcr.io/o2alexanderfedin/slicefs:vX.Y.Z --branch main seed /data/store /src
+docker run --rm -v slicefs-data:/data ghcr.io/o2alexanderfedin/slicefs:vX.Y.Z store create /data/store
+docker run --rm -v slicefs-data:/data -v "$PWD/files:/src:ro" ghcr.io/o2alexanderfedin/slicefs:vX.Y.Z seed /data/store /src --name files-1
+docker run --rm -v slicefs-data:/data ghcr.io/o2alexanderfedin/slicefs:vX.Y.Z root clone /data/store files-1 --name main
 ```
 
 A mount needs the FUSE device and the SYS_ADMIN capability: `--device /dev/fuse --cap-add SYS_ADMIN`.
