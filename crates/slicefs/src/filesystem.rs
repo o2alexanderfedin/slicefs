@@ -1346,6 +1346,9 @@ pub struct SliceFsFilesystem {
     /// Run on the bytes of each read of committed content, with no lock of
     /// this file system held (for tests: a broken read path).
     read_bytes_hook: sync::Mutex<Option<ReadBytesHook>>,
+    /// True while `read_bytes_hook` holds a hook: `read_root` locks the
+    /// hook only when this flag is set, so a read with no hook takes no lock.
+    read_bytes_hook_on: AtomicBool,
     /// Run in the I/O phase of each stream step (a push, a settle, the end
     /// of a flush snapshot), with the cell unlocked (for tests: a parked
     /// streaming write or fsync).
@@ -1489,6 +1492,7 @@ impl SliceFsFilesystem {
             rebase_hook: sync::Mutex::new(Rank::Short, None),
             read_hook: sync::Mutex::new(Rank::Short, None),
             read_bytes_hook: sync::Mutex::new(Rank::Short, None),
+            read_bytes_hook_on: AtomicBool::new(false),
             push_hook: sync::Mutex::new(Rank::Short, None),
             mkdir_hook: sync::Mutex::new(Rank::Short, None),
             pause_hook: sync::Mutex::new(Rank::Short, None),
@@ -1636,6 +1640,7 @@ impl SliceFsFilesystem {
     #[doc(hidden)]
     pub fn test_set_read_bytes_hook(&self, hook: Option<ReadBytesHook>) {
         *self.read_bytes_hook.lock() = hook.clone();
+        self.read_bytes_hook_on.store(hook.is_some(), Ordering::Release);
         if let Some(view) = self.served() {
             view.fs().test_set_read_bytes_hook(hook);
         }
@@ -3209,12 +3214,15 @@ impl SliceFsFilesystem {
     /// map lock is held only to clone or add the `Arc`; the per-inode reader
     /// is locked for the read only. If another read holds it, this read
     /// opens a private reader instead of waiting (D-07). The read bytes hook
-    /// (a test hook) runs on the bytes, with no lock held.
+    /// (a test hook) runs on the bytes, with no lock held; with no hook set,
+    /// the cost is one atomic load and no lock.
     fn read_root(&self, ino: u64, root: &ObjectKey, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
         let mut out = self.read_root_cached(ino, root, offset, size)?;
-        let hook = self.read_bytes_hook.lock().clone();
-        if let Some(hook) = hook {
-            hook(ino, &mut out);
+        if self.read_bytes_hook_on.load(Ordering::Acquire) {
+            let hook = self.read_bytes_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook(ino, &mut out);
+            }
         }
         Ok(out)
     }
