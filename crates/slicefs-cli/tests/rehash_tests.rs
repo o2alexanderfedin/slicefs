@@ -1,7 +1,8 @@
 //! The `slicefs rehash` command: it writes a copy of a store with another
 //! hash and/or chunk profile. Every live object of the copy has the target
 //! tag, the files, the head and the refs are the same, the source store is
-//! not changed, and a copy that is not done is refused at open until the same
+//! not changed (except the recovery of a write log that a mount start would
+//! make first), and a copy that is not done is refused at open until the same
 //! command finishes it.
 
 mod common;
@@ -63,6 +64,15 @@ fn write_file(fs: &SliceFsFilesystem, parent: u64, name: &str, bytes: &[u8]) {
     let (ino, fh) = fs.test_create(parent, name, 0o644, 0, 0, 0).unwrap();
     fs.test_write(fh, 0, bytes).unwrap();
     fs.test_release(ino, fh).unwrap();
+}
+
+/// Create `name` in the root, write `bytes` and release it through the
+/// handlers of a mount, so each request goes to the write log.
+fn write_logged(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
+    use slicefs_cli::handlers::{self as h, CreateResult, EmptyResult, WriteResult};
+    let CreateResult::Ok(ino, fh, _) = h::handle_create(fs, 1, name, 0o100_644, 0o022, 0, 0, libc::O_RDWR) else { panic!("create {name}") };
+    assert!(matches!(h::handle_write(fs, fh, 0, bytes), WriteResult::Ok(_)), "write {name}");
+    assert!(matches!(h::handle_release(fs, ino, fh), EmptyResult::Ok), "release {name}");
 }
 
 fn marker(store: &Path) -> String {
@@ -388,15 +398,24 @@ fn assert_refused_and_unchanged(store: &Path, parts: &[&str], f: impl FnOnce() -
     assert!(!copy_path(store).exists(), "a refusal makes no new store");
 }
 
-/// D-02: a mount writes the source: a branch of it has a writer (its lease).
-/// After the writer ends, the copy runs.
+/// D-02: a live writer holds a branch of the source (a writer of this
+/// process has its lease and its journal lock, as a mount has): the source is
+/// in use. The run is refused with the text of a held branch and changes no
+/// file. A dry-run names the lease and changes no file. After the writer
+/// ends, the copy runs.
 #[test]
-fn refuse_while_a_branch_has_a_writer() {
+fn refuse_while_a_live_writer_holds_a_branch() {
     let dir = seeded_small();
     let store = dir.path().join("store");
     let writer = common::branch_io(&store);
     assert!(common::writer_of(&store, &common::branch()).is_some(), "the writer holds the lease");
-    assert_refused_and_unchanged(&store, &["a mount writes it: commit and unmount first", "has a writer"], || refused(&store, "sha256", false));
+    let parts = ["is in use: branch", "is held by a live writer", "stop that mount"];
+    assert_refused_and_unchanged(&store, &parts, || refused(&store, "sha256", false));
+    let files = tree(&store);
+    let report = rehash(&store, "sha256", true);
+    assert!(report.contains("has a lease: a real run refuses if its writer (a mount) is live"), "{report}");
+    assert_eq!(tree(&store), files, "the dry-run changes no file");
+    assert!(!copy_path(&store).exists());
     drop(writer);
     let dst = copy(&store, "sha256");
     assert!(is_done(&dst), "the copy runs after the writer ended");
@@ -417,15 +436,23 @@ fn a_read_only_mount_does_not_stop_a_copy() {
     drop(lock);
 }
 
+/// The bytes of the file `logged.bin` that only the write log of
+/// [`store_with_log_records`] has.
+fn logged_bytes() -> Vec<u8> {
+    data(31, 40 << 10)
+}
+
 /// Write-log records after the last root, and the store open with no
-/// commit: the store as a crashed mount leaves it.
+/// commit: the store as a crashed mount leaves it. The records make the
+/// directory `not-in-a-root` and the file `logged.bin`.
 fn store_with_log_records() -> TempDir {
     let dir = seeded_small();
     let store = dir.path().join("store");
     let fs = open_fs(&store);
-    // A logged request, as a mount runs it.
+    // Logged requests, as a mount runs them.
     let r = slicefs_cli::handlers::handle_mkdir(&fs, 1, "not-in-a-root", 0o040_755, 0o022, 0, 0);
     assert!(matches!(r, slicefs_cli::handlers::EntryResult::Ok(..)));
+    write_logged(&fs, "logged.bin", &logged_bytes());
     fs.meta().flush_wal().unwrap();
     fs.meta().shutdown_wal().unwrap();
     fs.content().close().unwrap();
@@ -434,12 +461,34 @@ fn store_with_log_records() -> TempDir {
     assert!(!log.is_empty(), "the write log has requests");
     dir
 }
-/// D-17: write-log records after the last root.
+/// The branch of this host in `store`.
+fn host_ref(store: &Path) -> RefInfo {
+    kept(store).into_iter().find(|i| i.engine_name == common::branch()).expect("the branch of this host")
+}
+
+/// D-17: write-log records of the branch of this host after its last commit
+/// (a mount that did not end cleanly). The run first replays them and
+/// commits, as a mount start does, then copies. The source has the recovery
+/// commit and an empty log, and the copy has the logged writes, byte for
+/// byte.
 #[test]
-fn refuse_with_write_log_records_after_the_last_root() {
+fn write_log_records_after_the_last_root_are_replayed_first() {
+    let app = common::app(None);
     let dir = store_with_log_records();
     let store = dir.path().join("store");
-    assert_refused_and_unchanged(&store, &["write log has requests that no commit has", "commit and unmount first"], || refused(&store, "sha256", false));
+    let before = host_ref(&store).commit_key();
+    let dst = copy_path(&store);
+    let mut lines = Vec::new();
+    let report = rehash_report_with(&app, &args(&store, &dst, "sha256", false), &mut |l| lines.push(l.to_owned())).unwrap();
+    assert!(lines.iter().any(|l| l.starts_with("Replayed ") && l.contains("from the write log of the branch")), "{lines:?}");
+    assert!(report.contains("The source store got the recovery commit of 1 branch(es) first"), "{report}");
+    assert!(scan_store(&store).log.is_empty(), "the recovery emptied the log");
+    let after = host_ref(&store);
+    assert_ne!(after.commit_key(), before, "the source has the recovery commit");
+    assert_eq!(ref_file_bytes(&store, &after, "logged.bin"), logged_bytes());
+    assert!(is_done(&dst));
+    assert_eq!(ref_file_bytes(&dst, &host_ref(&dst), "logged.bin"), logged_bytes(), "the copy has the logged write");
+    assert_eq!(ref_files(&dst, &host_ref(&dst)), ref_files(&store, &after), "the copy has the tree of the recovery commit");
 }
 
 /// D-23: an unknown target.
@@ -626,21 +675,22 @@ fn dry_run_counts_equal_the_real_run() {
     assert_eq!(dry, real);
 }
 
-/// D-22: the dry-run makes the checks of a real run and refuses with the
-/// same text.
+/// D-22: a dry-run on a source with write-log records changes nothing: it
+/// names the branch and its count of requests, the log stays, and no copy is
+/// made. A real run then replays them.
 #[test]
-fn dry_run_refuses_like_a_real_run() {
-    let dir = seeded_small();
-    let store = dir.path().join("store");
-    let writer = common::branch_io(&store);
-    assert_eq!(refused(&store, "sha256", true), refused(&store, "sha256", false));
-    drop(writer);
-
+fn dry_run_with_log_records_changes_nothing() {
     let dir = store_with_log_records();
     let store = dir.path().join("store");
-    let real = refused(&store, "sha256", false);
-    assert!(real.contains("write log has requests"), "{real}");
-    assert_eq!(refused(&store, "sha256", true), real);
+    let pending = scan_store(&store).log.pending;
+    let files = tree(&store);
+    let report = rehash(&store, "sha256", true);
+    assert!(report.contains(&format!("has {pending} request(s) that no commit has: a real run replays them and commits first")), "{report}");
+    assert_eq!(tree(&store), files, "the dry-run changes no file");
+    assert!(!copy_path(&store).exists());
+    assert_eq!(scan_store(&store).log.pending, pending, "the log stays");
+    let dst = copy(&store, "sha256");
+    assert_eq!(ref_file_bytes(&dst, &host_ref(&dst), "logged.bin"), logged_bytes());
 }
 
 /// D-21: the report of a real run.
@@ -2300,26 +2350,52 @@ fn a_holder_left_by_a_crash_after_the_done_tag_goes_away() {
     assert!(!holder_left(&dst2), "the rerun removes the holder");
 }
 
-/// A temporary branch whose write log has requests that no commit has (a
-/// temporary mount that did not end cleanly) refuses the dry-run and the
-/// real run: the copy would lose those writes. The text says how to keep or
-/// delete the branch.
+/// A temporary mount (`mount --commit H --temp`) that writes a file, syncs
+/// its write log, and crashes: its temporary branch has requests that no
+/// commit has. The dry-run names the branch and changes nothing. The real run
+/// replays the log onto the temporary branch and commits it, as a mount start
+/// does, then copies: the copy has the file, byte for byte, and the source
+/// has the recovery commit.
 #[test]
-fn a_temporary_branch_with_log_records_is_refused() {
+fn a_crashed_temporary_mount_is_replayed_and_copied() {
+    let app = common::app(None);
     let dir = tag_only_store();
     let store = dir.path().join("store");
-    let temp = temp_with_data(&store, None, 20);
-    let fs = open_fs_on(&store, &temp.engine_name);
-    // A logged request, as a mount runs it, and no commit.
-    let r = slicefs_cli::handlers::handle_mkdir(&fs, 1, "not-in-a-root", 0o040_755, 0o022, 0, 0);
-    assert!(matches!(r, slicefs_cli::handlers::EntryResult::Ok(..)));
-    fs.meta().flush_wal().unwrap();
-    fs.meta().shutdown_wal().unwrap();
-    fs.content().close().unwrap();
-    drop(fs);
-    let name = temp.engine_name.clone();
-    let parts = ["has requests that no commit has", "slicefs root keep", "slicefs root delete", name.as_str()];
-    for dry_run in [true, false] {
-        assert_refused_and_unchanged(&store, &parts, || refused(&store, "sha256", dry_run));
-    }
+    let t = tag_t(&store);
+    let started = slicefs_cli::mount::start(
+        &app,
+        &store,
+        &slicefs_cli::mount::StartArgs { commit: Some(t.commit_key().to_hex()), temp: true, ..slicefs_cli::mount::StartArgs::default() },
+        None,
+    )
+    .unwrap();
+    let bytes = data(41, 90 << 10);
+    write_logged(&started.fs, "crash.bin", &bytes);
+    // A crash: the log is synced, and the mount stops with no commit.
+    started.fs.meta().flush_wal().unwrap();
+    started.stop();
+    let temp = kept(&store).into_iter().find(|i| i.kind == RefKind::Temp).expect("the crash keeps the temporary branch");
+    assert_eq!(temp.commit_key(), t.commit_key(), "no commit after the write");
+    let pending = slicefs_cli::branch_read::read_branch(&app, &store, &temp.engine_name).unwrap().pending;
+    assert!(pending > 0, "the write log of the temporary branch has requests");
+
+    let files = tree(&store);
+    let report = rehash(&store, "sha256", true);
+    assert!(report.contains(&format!("has {pending} request(s) that no commit has")), "{report}");
+    assert_eq!(tree(&store), files, "the dry-run changes no file");
+    assert!(!copy_path(&store).exists());
+
+    let dst = copy_path(&store);
+    let mut lines = Vec::new();
+    let report = rehash_report_with(&app, &args(&store, &dst, "sha256", false), &mut |l| lines.push(l.to_owned())).unwrap();
+    assert!(lines.iter().any(|l| l.starts_with("Replayed ")), "{lines:?}");
+    assert!(report.contains("recovery commit of 1 branch(es)"), "{report}");
+    let after = kept(&store).into_iter().find(|i| i.engine_name == temp.engine_name).expect("the temporary branch stays");
+    assert_ne!(after.commit_key(), t.commit_key(), "the source has the recovery commit");
+    assert_eq!(slicefs_cli::branch_read::read_branch(&app, &store, &temp.engine_name).unwrap().pending, 0, "the log is empty");
+    assert_eq!(ref_file_bytes(&store, &after, "crash.bin"), bytes);
+    assert!(is_done(&dst));
+    let copied = kept(&dst).into_iter().find(|i| i.engine_name == temp.engine_name).expect("the copy has the temporary branch");
+    assert_eq!(ref_file_bytes(&dst, &copied, "crash.bin"), bytes, "the copy has the write of the crashed mount");
+    assert_eq!(kept_names(&dst), kept_names(&store));
 }

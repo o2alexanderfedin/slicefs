@@ -6,9 +6,13 @@
 //! ```
 //!
 //! A store has one hash and one chunk profile for all its objects, so a
-//! rehash does not change a store: it writes a new store `<dst>`, and the
-//! source `<src>` is never written (it is opened read-only, with the shared
-//! store lock). Every live value (file content, file manifests and metadata
+//! rehash does not change the hash of a store: it writes a new store `<dst>`.
+//! First it completes the pending recovery of the source `<src>`: a branch
+//! whose write log on this machine has requests that no commit has (a mount
+//! or a temporary mount that did not end cleanly) is replayed and committed
+//! by the path of a mount start, the same commit that a mount would make.
+//! Apart from that recovery, `<src>` is only read (with the shared store
+//! lock). Every live value (file content, file manifests and metadata
 //! nodes) of the tree of the head commit and of the tree of every ref target
 //! is written into the new store under the target hash, with the bytes cut
 //! again with the target profile (`metadata::rehash`). Each live commit
@@ -36,9 +40,9 @@
 //! end (so `slicefs gc` and the collector of a mount run no round beside it).
 //! It takes no lock of `<dst>`: the copy holds the lease of the branch of
 //! `<dst>`, so a second run into the same `<dst>` stops with the busy text of
-//! the lease and changes no file. It refuses while a branch of `<src>` has a writer
-//! (its lease: a mount holds it, or a mount did not end cleanly), and while the
-//! write log of `<src>` has records that are not in a root.
+//! the lease and changes no file. A branch of `<src>` that a live writer holds
+//! (a mount on this or another machine) refuses the run ([`msg_in_use`]); the
+//! lease of a dead writer is ended, and its write log is replayed.
 //!
 //! The steps of a real run, and what a crash after each step leaves. `<dst>`
 //! is never opened by anything else until the last step: its header (the
@@ -48,9 +52,11 @@
 //! slicefs rehash command again" until the create-once tag `sys/rehash-done`
 //! exists.
 //!
-//! 1. Checks (lock, header, branch writers, write log, the state of
-//!    `<dst>`). Nothing written. `<dst>` is a new path, an empty directory,
-//!    or the unfinished copy of this `<src>` with the same hash and profile.
+//! 1. Checks (lock, header, branch writers, the state of `<dst>`), and the
+//!    recovery of `<src>`. Nothing written in `<dst>`. `<dst>` is a new path,
+//!    an empty directory, or the unfinished copy of this `<src>` with the same
+//!    hash and profile. A crash in the recovery leaves the write log, as a
+//!    crash in a mount start does; the next run replays it.
 //! 2. The new header of `<dst>`: the hash and chunks lines of the target and
 //!    the line `rehash-of`, in one durable write. A crash leaves a header and
 //!    nothing more.
@@ -89,8 +95,10 @@
 //! it leaves `<dst>` not done, and its message says to run the command again.
 //! A rerun on a copy that is done does nothing: its head may have moved since.
 //!
-//! `--dry-run` takes the shared lock, makes the same checks of `<src>`, then
-//! reads and verifies the live tree and writes nothing (no `<dst>` is made).
+//! `--dry-run` takes the shared lock, makes the checks of `<src>`, then
+//! reads and verifies the live tree and writes nothing (no `<dst>` is made,
+//! and no recovery runs). Its report names each branch that a real run
+//! replays first, and each branch with a lease.
 //! Its old-to-new map is the on-disk map of a real run, in a new directory of
 //! the system temp dir (`TMPDIR`) that is removed at the end, so each shared
 //! value is read and counted once, as in a real run. The map file takes disk
@@ -140,7 +148,8 @@ pub const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 
 /// The arguments of a run.
 pub struct RehashArgs<'a> {
-    /// The store that is copied (it is never written).
+    /// The store that is copied. Only its recovery writes it (see the module
+    /// documentation).
     pub src: &'a Path,
     /// The new store. Needed unless `dry_run`; a dry run does not use it.
     pub dst: Option<&'a Path>,
@@ -318,13 +327,21 @@ pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args:
         )
         .into());
     }
-    if let Some((name, kind)) = branch_with_writer(app, src)? {
-        let fix = match kind {
-            // No mount opens a temporary branch again.
-            RefKind::Temp => format!("end the mount; after a mount that did not end cleanly, keep the temporary branch with slicefs root keep {name}, or delete it with slicefs root delete {name}"),
-            _ => "end the mount, or mount and unmount the store once".to_owned(),
-        };
-        return Err(msg_src_busy(src, &format!("the branch {name} has a writer: a mount holds it, or a mount did not end cleanly; {fix}")).into());
+    // The recovery that a mount start makes, before the refs are listed: a
+    // branch whose write log on this machine has requests that no commit has
+    // is replayed onto its head and committed (a temporary mount that did not
+    // end cleanly leaves one), so the copy has every acknowledged write. A
+    // live writer refuses the run. A dry-run only tells what a real run does.
+    let todo = needs_recovery(app, src)?;
+    let (recovery, replayed) = match args.dry_run {
+        true => (dry_recovery_lines(&todo), 0),
+        false => (Vec::new(), recover_src(app, src, src_header.as_ref(), &todo, progress)?),
+    };
+    // A mount that started after the recovery writes the source now.
+    if !args.dry_run
+        && let Some(name) = branch_with_writer(app, src)?
+    {
+        return Err(msg_in_use(src, &name).into());
     }
     // The holder of a run of rehash into this store, when this store is a
     // copy: it is no ref of the store (see `holder_branch`).
@@ -340,22 +357,10 @@ pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args:
     let held = hold_live(app, src, &infos)?;
     let host = app.branch()?;
     let state = crate::branch_read::read_branch(app, src, &host).map_err(|e| format!("failed to load the branch: {e}"))?;
-    if state.pending > 0 {
-        return Err(msg_src_busy(src, "the write log has requests that no commit has; mount and unmount the store once").into());
-    }
-    // A write log of another branch on this machine: a temporary branch of a
-    // mount that did not end cleanly can hold acknowledged writes that no
-    // commit has. The copy would lose them, so they refuse the run.
-    for info in infos.iter().filter(|i| branch_space(i.kind) && i.engine_name != host) {
-        let name = crate::roots::printable(&info.engine_name);
-        let pending = crate::branch_read::read_branch(app, src, &info.engine_name).map_err(|e| format!("failed to load the branch {name}: {e}"))?.pending;
-        if pending > 0 {
-            let fix = match info.kind {
-                RefKind::Temp => format!("keep the temporary branch with slicefs root keep {name}, or delete it with slicefs root delete {name}"),
-                _ => format!("mount and unmount the branch {name} once"),
-            };
-            return Err(msg_src_busy(src, &format!("the write log of the branch {name} has requests that no commit has; {fix}")).into());
-        }
+    // The recovery emptied the log; new requests came from a writer that
+    // started and stopped since (a dry-run reports the log, and goes on).
+    if state.pending > 0 && !args.dry_run {
+        return Err(format!("rehash stopped: the write log of the branch of this host got new requests while the run started; run the command again ({})", src.display()).into());
     }
     // A store with no branch of this host (a seed makes a tag only) has no
     // head: the run copies its refs, and the copy has no branch either.
@@ -373,7 +378,7 @@ pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args:
 
     if args.dry_run {
         hook(args, Step::Checked)?;
-        return dry_run(args, target, target_profile, &cs_src, &old.roots, infos.len(), tree_salt, progress);
+        return dry_run(args, target, target_profile, &cs_src, &old.roots, infos.len(), tree_salt, &recovery, progress);
     }
     let dst = dst.expect("a real run has a dst");
     let node = src_header.as_ref().and_then(header::Header::node).ok_or("the store header has no node line")?;
@@ -403,7 +408,7 @@ pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args:
     // Steps 3 to 6. An error that is not a test-hook stop (a crash leaves
     // its files) removes the temp files of the run, best effort: the error
     // of the run is the one returned.
-    let r = copy_and_switch(app, args, dst, target, target_profile, &cs_src, &old, head.as_ref(), &state.note, &holder, &refs_src, &infos, tree_salt, progress);
+    let r = copy_and_switch(app, args, dst, target, target_profile, &cs_src, &old, head.as_ref(), &state.note, &holder, &refs_src, &infos, tree_salt, replayed, progress);
     if let Err(e) = &r
         && !e.is::<HookStop>()
         && !e.is::<DstBusy>()
@@ -587,12 +592,124 @@ fn branch_space(kind: RefKind) -> bool {
     matches!(kind, RefKind::Branch | RefKind::Temp)
 }
 
-/// The name and the kind of a branch of `src` that has a writer (a lease), or
-/// `None`. A temporary branch counts: a mount that runs holds one.
-fn branch_with_writer(app: &(impl StoreOpener + HostPlaces + Hashers), src: &Path) -> Result<Option<(String, RefKind)>, Error> {
+/// The name of a branch of `src` that has a writer (a lease), or `None`. A
+/// temporary branch counts: a mount that runs holds one.
+fn branch_with_writer(app: &(impl StoreOpener + HostPlaces + Hashers), src: &Path) -> Result<Option<String>, Error> {
     let refs = crate::open::ref_map(app, src)?;
     let branches = refs.list(&[RefKind::Branch, RefKind::Temp])?;
-    Ok(branches.iter().find(|info| refs.is_leased(info)).map(|info| (crate::roots::printable(info.props.name.as_deref().unwrap_or(&info.engine_name)), info.kind)))
+    Ok(branches.iter().find(|info| refs.is_leased(info)).map(shown))
+}
+
+/// The name of a branch for a message: its name, else its engine name.
+fn shown(info: &RefInfo) -> String {
+    crate::roots::printable(info.props.name.as_deref().unwrap_or(&info.engine_name))
+}
+
+/// The refusal for a source with a branch that a live writer holds (a mount on
+/// this or another machine), as the open of a second mount of that branch says
+/// ([`crate::lease::busy_text`]).
+pub fn msg_in_use(src: &Path, branch: &str) -> String {
+    format!("{} is in use: branch {branch} is held by a live writer (a mount on this or another machine); stop that mount, then run the command again", src.display())
+}
+
+/// A branch of the source that needs the recovery of a mount start.
+struct Recover {
+    /// The engine name of the branch.
+    branch: String,
+    /// Its name for a message.
+    shown: String,
+    /// Its ref, when the listing has it (a branch with no commit is not there).
+    info: Option<RefInfo>,
+    /// The requests of its write log on this machine that no commit has.
+    requests: usize,
+    /// True when a writer holds its lease, or held it and did not end cleanly.
+    leased: bool,
+}
+
+/// The branches of `src` (each branch and temporary branch, and the branch of
+/// this host) whose write log on this machine has requests that no commit
+/// has, or that have a lease. Writes nothing. The write log of a live mount
+/// of this machine cannot be read (it counts no request), so the lease shows
+/// that writer.
+fn needs_recovery(app: &(impl StoreOpener + HostPlaces + Hashers), src: &Path) -> Result<Vec<Recover>, Error> {
+    let refs = crate::open::ref_map(app, src)?;
+    let host = app.branch()?;
+    let mut all: Vec<(String, Option<RefInfo>)> = refs.list(&[RefKind::Branch, RefKind::Temp])?.into_iter().map(|i| (i.engine_name.clone(), Some(i))).collect();
+    if !all.iter().any(|(name, _)| *name == host) {
+        all.push((host, None));
+    }
+    let mut out = Vec::new();
+    for (branch, info) in all {
+        let shown = info.as_ref().map_or_else(|| crate::roots::printable(&branch), shown);
+        let requests = crate::branch_read::read_branch(app, src, &branch).map_err(|e| format!("failed to load the branch {shown}: {e}"))?.pending;
+        let leased = refs.store().branch_leased(&branch).unwrap_or(false);
+        if requests > 0 || leased {
+            out.push(Recover { branch, shown, info, requests, leased });
+        }
+    }
+    Ok(out)
+}
+
+/// The recovery of a mount start on each branch of `todo`, before the copy.
+/// First the leases: the lease of a dead writer is ended (the rule of the open
+/// of a branch, `RefMap::end_dead`), and a live writer refuses the run with
+/// [`msg_in_use`]. Then each write log with requests is replayed onto the
+/// head of its branch and committed by `mount_target::recover_pending_log`,
+/// the path of a mount start, `root commit` and `root keep`: the same commit
+/// that a mount would make. Each `Replayed` line goes to `progress`. Gives
+/// the count of branches that got a recovery commit.
+fn recover_src(app: &(impl StoreOpener + HostPlaces + Hashers), src: &Path, header: Option<&header::Header>, todo: &[Recover], progress: &mut dyn FnMut(&str)) -> Result<usize, Error> {
+    let leased: Vec<&Recover> = todo.iter().filter(|r| r.leased && r.info.is_some()).collect();
+    if !leased.is_empty() {
+        let refs = crate::open::ref_map(app, src)?;
+        let infos: Vec<&RefInfo> = leased.iter().filter_map(|r| r.info.as_ref()).collect();
+        let free = refs.end_dead(&infos)?;
+        if let Some((r, _)) = leased.iter().zip(&free).find(|(_, free)| !**free) {
+            return Err(msg_in_use(src, &r.shown).into());
+        }
+    }
+    let dirty = crate::filesystem::DirtyConfig::default();
+    let opts = crate::mount_target::RecoverOpts {
+        hash: None,
+        wal_config: crate::mount::parse_wal_config(None),
+        meta_cache_size: metadata::store_io::NODE_CACHE_BYTES,
+        zstd_level: content::DEFAULT_ZSTD_LEVEL,
+        dirty: &dirty,
+        header,
+        message: None,
+    };
+    let mut replayed = 0;
+    for r in todo.iter().filter(|r| r.requests > 0) {
+        match crate::mount_target::recover_pending_log(app, src, &r.branch, &opts) {
+            Ok(Some(recovered)) => {
+                progress(&recovered.line);
+                replayed += 1;
+            }
+            Ok(None) => {}
+            Err(e) if e.to_string() == crate::lease::busy_text(&r.branch) => return Err(msg_in_use(src, &r.shown).into()),
+            Err(e) => return Err(format!("rehash refused: the write log of the branch {} of {} did not replay, so nothing was copied: {e}", r.shown, src.display()).into()),
+        }
+    }
+    Ok(replayed)
+}
+
+/// The lines of a dry-run report about the recovery that a real run makes
+/// first ([`recover_src`]). Nothing is replayed, so the counts of the
+/// dry-run do not have these requests.
+fn dry_recovery_lines(todo: &[Recover]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for r in todo {
+        if r.leased {
+            lines.push(format!("The branch {} has a lease: a real run refuses if its writer (a mount) is live, and ends the lease of a dead writer first.", r.shown));
+        }
+        if r.requests > 0 {
+            lines.push(format!(
+                "The write log of the branch {} has {} request(s) that no commit has: a real run replays them and commits first, as a mount start does. The counts above do not include them.",
+                r.shown, r.requests
+            ));
+        }
+    }
+    lines
 }
 
 /// The kept refs of `refs`, in the order of their IDs: every ref except
@@ -753,6 +870,7 @@ fn copy_and_switch(
     refs_src: &RefMap,
     infos: &[RefInfo],
     tree_salt: Option<[u8; 32]>,
+    replayed: usize,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, Error> {
     let fail = |e: &dyn std::fmt::Display| before_switch(dst, e);
@@ -872,7 +990,10 @@ fn copy_and_switch(
         format!("Rehash to {name}, chunk profile {profile}: {} roots ({} refs), copied into {}.", stats.roots_total, infos.len(), dst.display()),
         format!("Read: {} values, {} bytes; each object read was verified.", stats.values_read, stats.bytes_read),
         format!("Written: {} values; objects put: {} ({} bytes before compression).", stats.values_written, stats.objects_written, stats.stored_bytes_written),
-        "The source store was not changed.".to_string(),
+        match replayed {
+            0 => "The source store was not changed.".to_string(),
+            n => format!("The source store got the recovery commit of {n} branch(es) first, as a mount start makes it; the copy has those writes."),
+        },
         format!(
             "store disk usage: source {} bytes ({} packs), copy {} bytes ({} packs)",
             before.bytes, before.packs, after.bytes, after.packs
@@ -904,6 +1025,7 @@ fn dry_run(
     old: &RootSet,
     refs: usize,
     tree_salt: Option<[u8; 32]>,
+    recovery: &[String],
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, Error> {
     // The map in the system temp dir, removed when `map_tmp` drops (also on
@@ -919,7 +1041,7 @@ fn dry_run(
         tree_salt,
     };
     let (_, stats) = rehash_roots(cs, cs, old, opts)?;
-    Ok([
+    let mut lines = vec![
         format!(
             "Rehash to {}, chunk profile {profile} (dry run, nothing written): {} roots ({} refs).",
             target.name(),
@@ -931,8 +1053,9 @@ fn dry_run(
             "Objects of another hash: {}, about {} bytes. A real run writes every value into the new store; this is an estimate of how many objects change their hash.",
             stats.other_tag_objects, stats.other_tag_bytes
         ),
-    ]
-    .join("\n"))
+    ];
+    lines.extend(recovery.iter().cloned());
+    Ok(lines.join("\n"))
 }
 
 /// `slicefs rehash`: progress lines on stderr, the report on stdout. The

@@ -578,6 +578,44 @@ fn a_same_host_remount_after_a_kill_is_fast() {
     started.stop();
 }
 
+/// `slicefs rehash` after `kill -9` of a mount: the lease of the dead writer
+/// stays, and the write log has synced files that no commit has. The run ends
+/// the lease by the proof of the same kernel and lock file (no wait for
+/// `expire`), replays the log and commits, as a mount start does, then copies.
+/// The copy has each file, byte for byte. The run is on a `ManualClock`: the
+/// check is the virtual time, not a sample of the wall clock.
+#[test]
+fn rehash_after_a_kill_replays_the_write_log_of_the_dead_writer() {
+    let _dog = common::watchdog("rehash_after_a_kill_replays_the_write_log_of_the_dead_writer", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let local = store.join("local");
+    kill(spawn_writer(dir.path(), &store, &local));
+    assert!(common::writer_of(&store, &host()).is_some(), "the kill leaves the lease");
+
+    let clock = ManualClock::new();
+    let app = manual_app_of(&clock, Tuning { expire: LONG_EXPIRE, ..short() }, None, None);
+    let dst = dir.path().join("copy");
+    let mut lines = Vec::new();
+    let before = clock.now();
+    let args = slicefs_cli::rehash::RehashArgs::new(&store, Some(&dst), Some("sha256"), false);
+    let report = clock
+        .drive(POLL, LONG_EXPIRE + LIMIT, || slicefs_cli::rehash::rehash_report_with(&app, &args, &mut |l| lines.push(l.to_owned())))
+        .unwrap_or_else(|e| panic!("rehash after the kill: {e}"));
+    let used = clock.now() - before;
+    assert!(used < LONG_EXPIRE, "the rehash used {used:?} of the clock");
+    assert!(lines.iter().any(|l| l.starts_with("Replayed ")), "{lines:?}");
+    assert!(report.contains("recovery commit of 1 branch(es)"), "{report}");
+    assert!(common::writer_of(&store, &host()).is_none(), "the lease of the dead writer is ended");
+
+    let started = start(&common::app(None), &dst, &StartArgs::default(), None).unwrap();
+    for i in 0..COMMITTED + LOGGED {
+        assert_eq!(read_file(&started, &file_name(i)), data(10 + i as u64, 50_000), "{}", file_name(i));
+    }
+    assert_eq!(read_file(&started, "a.txt"), b"committed by the seed");
+    started.stop();
+}
+
 /// A writer is killed: some files are committed, more are only in the write
 /// log. `slicefs gc` runs and frees what no ref reaches; the lease of the dead
 /// writer and its marker end by the proof, so the round does not wait. The remount replays the log
