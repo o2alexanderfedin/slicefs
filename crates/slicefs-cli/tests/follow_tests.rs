@@ -500,6 +500,38 @@ fn a_follower_release_frees_the_slot() {
     w.stop();
 }
 
+/// Review WR-01 of plan 55-07: on a follower, the slot of an inode stays
+/// while another handle of it is open on the same view, and goes at the
+/// last close. Before, every release freed it, so the other handle fetched
+/// and checked its chunk again.
+#[test]
+fn a_follower_frees_the_slot_at_the_last_close_only() {
+    let app = common::app(None);
+    let (dir, store) = seeded_on(&app);
+    let w = writer_on(&app, &store, &dir.path().join("local-w"));
+    let data = pseudo_random(64 << 10, 4);
+    write_file(&w.fs, "s", &data);
+    commit(&w);
+    let f = follower_on(&app, &store, 60);
+    let slots = Arc::clone(app.buffers().slots());
+    let (ino, a) = open_read(&f.fs, "s");
+    let (_, b) = open_read(&f.fs, "s");
+    // 1 KiB: every chunk of the default profile is larger, so it is kept.
+    assert_eq!(read_at(&f.fs, ino, a, 0, 1024).unwrap(), data[..1024]);
+    assert!(slots.stats().held >= 1, "{}", slots.stats());
+    close(&f.fs, ino, a);
+    let st = slots.stats();
+    assert!(st.held >= 1, "handle b is open: the slot stays: {st}");
+    let hits = st.hits;
+    assert_eq!(read_at(&f.fs, ino, b, 1024, 1024).unwrap(), data[1024..2048]);
+    assert_eq!(slots.stats().hits, hits + 1, "b reads from the slot: {}", slots.stats());
+    close(&f.fs, ino, b);
+    let st = slots.stats();
+    assert_eq!((st.held, st.held_bytes), (0, 0), "the last close frees the slot: {st}");
+    f.stop();
+    w.stop();
+}
+
 fn third_commit_swap(w: &Started, f: &Started) {
     write_file(&w.fs, "c", b"third");
     commit(w);
