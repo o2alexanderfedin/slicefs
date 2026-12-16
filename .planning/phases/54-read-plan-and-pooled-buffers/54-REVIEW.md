@@ -82,6 +82,8 @@ limits (IOV_MAX).
 
 ### WR-01: One READ holds the writer `open` lock for the hash and decode of its whole batch
 
+**Fix status:** fixed in 3fdfadc9. Under `open`, `get_many_into` only copies the stored bytes of the found objects into one pooled buffer (`copy_stored`). The hash and the zstd decompress run after the unlock (`check_copied`). A kind 0 object keeps its part in that copy; `decoded_bytes` still counts each object once. Test `writer::tests::the_check_of_open_pack_objects_runs_with_the_open_lock_free`: a hook at each check tries the lock and does a `put`. Before the change, 0 of 5 checks found the lock free.
+
 **File:** `crates/storage-engine/src/writer.rs:1134-1139` (with `from_buffer_into` at `:2396`)
 **Issue:** Before this phase, `FileReader::read` fetched one chunk per `store.read(&id)`. The
 writer `open` lock was held for one chunk at a time. Now `get_many_into` holds
@@ -108,6 +110,8 @@ again for each group of objects.
 ```
 
 ### WR-02: The per-READ bound "request plus one chunk" is not enforced: `limit` caps one extent, not the batch
+
+**Fix status:** fixed in 9d471b75. `read_gap` is now a budget for the whole batch (`read_located_into` passes it to each `read_pack_into`). A join across a gap that does not fit the rest of the budget starts a new extent. So a batch reads and holds the stored bytes of its objects plus at most `read_gap` (64 KiB), and the decoded bytes of kind 1 objects. This holds with no bad read and no moved pack (see IN-04). The needed chunks are the request plus one chunk when the head chunk is in the slot (sequential READs). They are the request plus up to two chunks on a first, random or forked READ (see IN-01). The doc comments now say this. The comments are in `file.rs`, `content.rs` (two), `reader.rs`, `writer.rs`, `engine.rs` and `store.rs` (`Tuning::read_gap`). Tests: `read_batch::the_gaps_of_a_batch_are_at_most_read_gap_in_all` (every fourth object of a pack; before the fix: 143836 bytes read for 65536 wanted, gap 16 KiB). `read_plan::interleaved_files_read_at_most_the_needed_chunks_plus_read_gap`: three files are written at the same time, so their chunks alternate in one pack. Before the fix, one READ read 312563 bytes; the bound is 229376.
 
 **File:** `crates/storage-engine/src/reader.rs:643-646`, `crates/chunk-store/src/file.rs:543`, `crates/slicefs/src/content.rs:504-506`, `crates/chunk-store/src/file.rs:412-414`
 **Issue:** `read_pack_into` joins objects while the next object is at most `read_gap`
@@ -150,6 +154,8 @@ asserts `extent_bytes <= READ + 2 * max`. Correct the three doc comments.
 
 ### WR-03: run.sh `cold-read` calls a host `timeout` that stock macOS does not have
 
+**Fix status:** fixed in 600eeec3. The script uses `timeout`, else `gtimeout`, else no limit (it says so once), as `layout.sh:78-81` does. The cargo build (2400 s) and the script (`COLD_READ_TIMEOUT`, default 3600 s) now run under `timeout` inside the container. A limit on the host would stop only the docker client. Checked with a stub `docker` and a `PATH` with no `timeout`. The mode itself was not run: it drops the page cache of the shared VM.
+
 **File:** `scripts/docker-linux-test/run.sh:171`
 **Issue:** `timeout 900 docker build ...` runs on the host. Every other `timeout` in
 run.sh runs inside the Linux container (lines 95-139). macOS has no `timeout` by default.
@@ -172,6 +178,8 @@ for example with `timeout` inside the container around `bash "/bench/$0"`.
 
 ### IN-01: `limit` leaves no room for a head chunk that is not in the slot, so the READ splits into two preads
 
+**Fix status:** deferred. After WR-02 the bytes of a READ have a bound for any layout, so this is only a pread count. Under the default 4/8/32 KiB profile the split is rare, and the review shows it does not cause the second `pread64` measured in 54-07. It matters for large-chunk profiles. Fix it with the read work for those profiles, with a measurement.
+
 **File:** `crates/chunk-store/src/file.rs:543`
 **Issue:** `limit = (end - offset) + max`. A READ that starts inside a chunk and does not
 find it in the slot fetches that whole chunk. This happens on the first READ, on random
@@ -187,6 +195,8 @@ before `offset`. Or compute the limit from the actual first and last chunk bound
 
 ### IN-02: A busy-path fork copies its tail chunk into a slot that is then dropped
 
+**Fix status:** fixed in b7542fa1. A fork does not fill its slot (`FileReader::fills_slot` is false on a fork). The seed is a fork too, and it is only forked again. `fork_keeps_the_nodes_warm` checks that `slot_bytes` is 0 for the fork and above 0 for the reader on the same READ. A busy READ with no matching seed still opens a reader that fills its slot. That case is rare (the seed has another key).
+
 **File:** `crates/chunk-store/src/file.rs:557-564`, `crates/slicefs/src/filesystem.rs:3340-3346`
 **Issue:** A fork has an empty slot. When its READ ends inside a chunk, `read_into` copies
 that whole chunk (up to max chunk, 16 MiB with large profiles) into the slot of the fork.
@@ -198,6 +208,8 @@ throw-away fork. Or have the busy path return the fork's slot to the seed.
 
 ### IN-03: The seed store can go back to an older seed (a performance issue only)
 
+**Fix status:** deferred. This is a performance issue only: the key check keeps the bytes right. The cost is a cold open of a busy READ until the next free READ. Fix it if a measurement shows such opens (`test_cold_reader_opens`).
+
 **File:** `crates/slicefs/src/filesystem.rs:3356-3358`
 **Issue:** The seed is stored after `drop(r)`. READ A forks S1 (key R1) and drops the
 guard. READ B takes the reader, reopens it on R2, and stores S2. Then A stores S1. Now
@@ -207,6 +219,8 @@ next free READ. The bytes stay correct because of the key check.
 generation counter next to the seed.
 
 ### IN-04: Superseded buffers stay in `Fetching` after a retry or a gone pack
+
+**Fix status:** test added in ffee5ec7 (`read_batch::a_pack_that_moves_between_two_reads_of_one_batch`, reader and writer, `Poison` pool). A backend wrapper calls `move_pack` after the first read of the batch. The drop of superseded buffers is deferred. That memory has a bound (`LOOKS` rounds, 3 tries) and occurs only on a bad read or a moved pack. The WR-02 bound says that it is for the path with no faults.
 
 **File:** `crates/storage-engine/src/reader.rs:546-575`, `:656-688`
 **Issue:** A pack can become NotFound after an earlier extent of the same pack already
@@ -222,6 +236,8 @@ read.
 
 ### IN-05: `Fetched::bufs()` is public and gives unchecked bytes of other objects
 
+**Fix status:** fixed in 180c45dd (doc). `bufs()` is now `#[doc(hidden)]`. Its doc says: slice only ranges of parts, and never send a buffer as a whole. It stays `pub` because `ReadOut` (another crate) slices joined parts out of it. A `slice(b, range)` that asserts "inside one part" would fail on segments that join touching parts.
+
 **File:** `crates/storage-engine/src/fetch.rs:57-61`
 **Issue:** `bufs()` returns each `PooledBuf`, and `Deref` shows all filled bytes of an
 extent. These include gap bytes of objects that were not asked for and not checked
@@ -231,6 +247,8 @@ extent. These include gap bytes of objects that were not asked for and not check
 `slice(b, range)` accessor that asserts the range is inside some part.
 
 ### IN-06: `get_many` callers now hold all extent buffers and the `Vec` copies at the same time
+
+**Fix status:** deferred. The callers (`snap_make`, `build.rs`, `scrub_walk.rs`) are not on the READ path. Their batches are bounded (`BATCH` = 32, `read_bytes`), and after WR-02 the gap bytes of a batch are at most `read_gap`. The peak is about 2x a bounded batch, not O(file size). The change of `into_vecs`, and the `peak` accounting of snap_make, are work for those callers.
 
 **File:** `crates/storage-engine/src/reader.rs` (`get_many`), `crates/storage-engine/src/writer.rs` (`get_many`, `get`)
 **Issue:** `get_many` is now `get_many_into(...).map(Fetched::into_vecs)`. All extent
@@ -251,6 +269,8 @@ part. Or keep a direct `Vec` path for single-id `get`.
 
 ### IN-07: run.sh `cold-read` checks one script path but runs another one when the path has `..`
 
+**Fix status:** fixed in a6b0e76f. A script path that is absolute or has `..` is refused before any docker command. The usage line says that the mode drops the page cache of the whole Docker VM. Checked: `/etc/hosts`, `../…` and `scripts/../…` are refused, and a path in the tree goes on.
+
 **File:** `scripts/docker-linux-test/run.sh:163-164`, `:172-175`
 **Issue:** The check is `[ -f "$REPO/$SCRIPT" ]` on the host, but the container runs
 `/bench/$SCRIPT`. A `SCRIPT` with `..` passes the check on a host file outside the tree,
@@ -266,6 +286,8 @@ Add a note in the usage text that the mode drops the VM page cache.
 
 ### IN-08: The busy path takes a blocking lock on the seed
 
+**Fix status:** deferred. The hold times are short and do no I/O, and there is no deadlock risk (the review says so). A `try_lock` with a cold open as a fallback would add cold opens. Change the doc and the drop order with the next change of `read_root_with`.
+
 **File:** `crates/slicefs/src/filesystem.rs:3341`, `:3358`
 **Issue:** "A READ never waits for another" holds for the reader lock (`try_lock`), but
 not for the seed lock. A busy READ does `shared.seed.lock()`. The holder is a READ that
@@ -276,6 +298,16 @@ But the rule as written in `InodeReader`'s doc ("it never waits") is not exact.
 **Fix:** Take the old seed out with `std::mem::replace` and drop it after the guard.
 Change the doc to "never waits for I/O of another READ", or use `try_lock` on the seed
 with a cold open as fallback.
+
+## Fix verification
+
+The runs used the checkout of `feature/54-read-plan-r1` in `slicefs-wt/54`, with no extra worktree, at ffee5ec7:
+- `cargo test -p storage-engine -p chunk-store`: all pass (46 test binaries).
+- `cargo test -p slicefs --test store_v11_fixture`: 4 passed.
+- `cargo test -p slicefs --lib`: 563 passed.
+- `cargo +1.100.0 clippy --locked -p storage-engine -p chunk-store -p slicefs --all-targets -- -D warnings -D clippy::allow_attributes_without_reason`: clean.
+- `scripts/time-inventory.sh --gate`, `scripts/storage-inventory.sh --self-test`, `scripts/storage-inventory.sh --gate`, `scripts/fault-ledger.sh --strict`: all exit 0.
+- `SLICEFS_TARGET_VOL=slicefs-target-54 scripts/docker-linux-test/run.sh smoke`: exit 0.
 
 ---
 
