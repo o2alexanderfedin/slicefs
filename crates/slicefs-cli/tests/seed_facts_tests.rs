@@ -26,19 +26,22 @@ const S_IFREG: u32 = 0o100_000;
 const S_IFDIR: u32 = 0o040_000;
 const S_IFLNK: u32 = 0o120_000;
 
-/// The tree of the branch of this host in `store`, and the root key of the
-/// tree (equal trees have equal root keys).
+/// The name of the tag that each seed of these tests makes.
+const TAG: &str = "t";
+
+/// The tree of the tag [`TAG`] in `store`, and the root key of the tree
+/// (equal trees have equal root keys).
 fn stored(app: &slicefs::App, store: &Path) -> (DictMetadataStore, slicefs_cli::content::Content, ObjectKey) {
-    let (io, commit) = slicefs_cli::open::store_io_read_branch(app, store, &common::branch()).expect("the branch opens");
+    let (io, commit) = slicefs_cli::open::store_io_read_tag(app, store, TAG, false).expect("the tag opens");
     let cs = Arc::clone(io.store());
-    let head = metadata::commit::read_head(&cs, &commit.expect("the seed made a commit")).expect("the head commit reads");
+    let head = metadata::commit::read_head(&cs, &commit).expect("the head commit reads");
     let meta = DictMetadataStore::load_from_root(Arc::new(Mutex::new(io)), &head.root).expect("the tree loads");
     (meta, cs, head.root)
 }
 
-/// Seed `src` into the new store `store` (the branch of this host).
+/// Seed `src` into the new store `store` (the tag [`TAG`]).
 fn seed_new(app: &slicefs::App, store: &Path, src: &Path) {
-    seed::run_seed(app, store, src, None).expect("the seed works");
+    seed_opts(app, store, src, &seed::SeedOptions::default());
 }
 
 /// The inode at the name bytes `path` (parts split at '/') below the root.
@@ -173,9 +176,11 @@ fn a_seed_keeps_symlinks_links_mtimes_and_raw_names() {
 
 const S_IFIFO: u32 = 0o010_000;
 
-/// Seed `src` into the new store `store` with `opts`.
+/// Make the new store `store` (`store create`) and seed `src` into it with
+/// `opts`, as the tag [`TAG`].
 fn seed_opts(app: &slicefs::App, store: &Path, src: &Path, opts: &seed::SeedOptions) -> seed::SeedStats {
-    seed::run_seed_opts(app, store, src, opts).expect("the seed works")
+    slicefs_cli::store_create::create(app, store, &slicefs_cli::store_create::Request::default()).expect("store create works");
+    seed::run_seed_opts(app, store, src, &seed::SeedOptions { name: TAG.to_owned(), ..opts.clone() }).expect("the seed works")
 }
 
 /// The children of the directory `dir` (no `.` and `..`), in name order.
@@ -269,7 +274,10 @@ fn fifos_are_stored_and_sockets_skipped() {
     let _sock = std::os::unix::net::UnixListener::bind(src.join("sock")).unwrap();
     let store = dir.path().join("store");
 
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).arg("seed").arg(&store).arg(&src).output().unwrap();
+    let slicefs = || std::process::Command::new(env!("CARGO_BIN_EXE_slicefs"));
+    let made = slicefs().args(["store", "create"]).arg(&store).output().unwrap();
+    assert!(made.status.success(), "store create works: {}", String::from_utf8_lossy(&made.stderr));
+    let out = slicefs().args(["seed", "--name", TAG]).arg(&store).arg(&src).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "the seed works: {stderr}");
     assert!(stderr.lines().any(|l| l.contains("skipped 1 socket")), "the note of the socket: {stderr}");

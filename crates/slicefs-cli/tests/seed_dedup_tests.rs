@@ -98,32 +98,29 @@ fn read_file(app: &slicefs::App, store: &Path, tag: &str, path: &str) -> Vec<u8>
 }
 
 /// The seed options with the name `name` and the bases `from`.
-fn opts(name: &str, from: &[&str], profile: Option<ChunkProfile>) -> seed::SeedOptions {
-    seed::SeedOptions {
-        name: Some(name.into()),
-        dedup_from: from.iter().map(|f| f.to_string()).collect(),
-        profile,
-        ..seed::SeedOptions::default()
-    }
+fn opts(name: &str, from: &[&str]) -> seed::SeedOptions {
+    seed::SeedOptions { name: name.to_owned(), dedup_from: from.iter().map(|f| f.to_string()).collect(), ..seed::SeedOptions::default() }
 }
 
-/// Seeds A as the tag t1 into a new store, then B with `--dedup-from t1`
-/// and B with no base. Gives the pack bytes of the two seeds of B, and
+/// Makes a new store with the chunk profile `profile` (`store create`), seeds
+/// A as the tag t1, then B with `--dedup-from t1` (the tag: its commit has
+/// a snapshot object) and B with no base. Gives the pack bytes of the two seeds of B, and
 /// checks that every file of B reads back through both tags.
 fn seed_b_twice(tuning: Tuning, profile: Option<ChunkProfile>) -> (u64, u64) {
     let app = common::app_with(tuning);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
     let (a, b) = (tree_a(), tree_b());
-    seed::run_seed_opts(&app, &store, &source(dir.path(), "a", &a), &opts("t1", &[], profile)).unwrap();
+    slicefs_cli::store_create::create(&app, &store, &slicefs_cli::store_create::Request { profile, ..Default::default() }).unwrap();
+    seed::run_seed_opts(&app, &store, &source(dir.path(), "a", &a), &opts("t1", &[])).unwrap();
     let src = source(dir.path(), "b", &b);
 
     let start = pack_bytes(&store);
-    seed::run_seed_opts(&app, &store, &src, &opts("with", &["t1"], None)).unwrap();
+    seed::run_seed_opts(&app, &store, &src, &opts("with", &["t1"])).unwrap();
     let with = pack_bytes(&store) - start;
 
     let start = pack_bytes(&store);
-    seed::run_seed_opts(&app, &store, &src, &opts("without", &[], None)).unwrap();
+    seed::run_seed_opts(&app, &store, &src, &opts("without", &[])).unwrap();
     let without = pack_bytes(&store) - start;
 
     for tag in ["with", "without"] {
