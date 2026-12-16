@@ -1272,6 +1272,19 @@ pub struct CommitCut<'a> {
     prepared: metadata::store::PreparedCommit<'a>,
 }
 
+/// The state of the request thread of a mount (the `ctl/` server of
+/// `ctl::start_server`), from [`SliceFsFilesystem::ctl_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CtlState {
+    /// The request thread serves `ctl/` requests.
+    Running,
+    /// The stop is set: the thread claims no new request. It can still
+    /// finish the one request in flight.
+    Stopping,
+    /// [`SliceFsFilesystem::stop_ctl`] joined the thread: no request runs.
+    Stopped,
+}
+
 /// FUSE filesystem adapter backed by a [`DictMetadataStore`].
 ///
 /// `meta` provides all inode/directory/manifest metadata.
@@ -1383,6 +1396,11 @@ pub struct SliceFsFilesystem {
     /// The request thread of a mount (`ctl::start_server`) and its stop
     /// signal; `stop_ctl` takes them and joins the thread. `Rank::Short`.
     ctl_thread: sync::Mutex<Option<(std::thread::JoinHandle<()>, Arc<crate::stop::StopSignal>)>>,
+    /// The stop signal of the request thread, kept after `stop_ctl` takes
+    /// the handle, for `ctl_state`. No ranked lock.
+    ctl_signal: std::sync::OnceLock<Arc<crate::stop::StopSignal>>,
+    /// True after `stop_ctl` joined the request thread (`ctl_state`).
+    ctl_joined: AtomicBool,
     /// Test hook (see `test_set_request_hook`). `Rank::Short`.
     request_hook: sync::Mutex<Option<RebaseHook>>,
     /// The head lock (see `hold_head`). `Rank::Head`, before the gate.
@@ -1496,6 +1514,8 @@ impl SliceFsFilesystem {
             gate_xwaiters: raw::atomic::AtomicUsize::new(0),
             flusher_thread: sync::Mutex::new(Rank::Short, None),
             ctl_thread: sync::Mutex::new(Rank::Short, None),
+            ctl_signal: std::sync::OnceLock::new(),
+            ctl_joined: AtomicBool::new(false),
             request_hook: sync::Mutex::new(Rank::Short, None),
             head_lock: sync::Mutex::new(Rank::Head, ()),
             follow: None,
@@ -3861,8 +3881,31 @@ impl SliceFsFilesystem {
     /// Keep the request thread of a mount and its stop signal
     /// (`ctl::start_server`), for [`Self::stop_ctl`].
     pub(crate) fn set_ctl_thread(&self, h: std::thread::JoinHandle<()>, stop: Arc<crate::stop::StopSignal>) {
+        let first = self.ctl_signal.set(Arc::clone(&stop)).is_ok();
         let old = self.ctl_thread.lock().replace((h, stop));
-        debug_assert!(old.is_none(), "one request thread per file system");
+        debug_assert!(first && old.is_none(), "one request thread per file system");
+    }
+
+    /// The state of the request thread of this mount (the `ctl/` server).
+    /// `None` when this file system never started a request thread
+    /// (`ctl::start_server` was not called: a read-only mount, a file
+    /// system of a test or a tool). Else [`CtlState::Running`] until the
+    /// stop of [`Self::stop_ctl`] is set, [`CtlState::Stopping`] from the
+    /// stop until the join has ended, and [`CtlState::Stopped`] after the
+    /// join. When `stop_ctl` runs on the request thread itself it does not
+    /// join, so the state stays `Stopping`. A program that embeds SliceFS
+    /// can read it to see that a request still runs during an unmount. The
+    /// read takes no lock (an atomic flag), so it can be called with any
+    /// lock held, the commit gate too.
+    pub fn ctl_state(&self) -> Option<CtlState> {
+        let signal = self.ctl_signal.get()?;
+        Some(if self.ctl_joined.load(Ordering::SeqCst) {
+            CtlState::Stopped
+        } else if signal.is_stopped() {
+            CtlState::Stopping
+        } else {
+            CtlState::Running
+        })
     }
 
     /// Stop the request thread of `ctl::start_server`, if any, and join it.
@@ -3887,6 +3930,7 @@ impl SliceFsFilesystem {
         if h.join().is_err() {
             eprintln!("[{}][CTL] the request thread ended with a panic", ts());
         }
+        self.ctl_joined.store(true, Ordering::SeqCst);
     }
 
     /// The end of a mount (the FUSE `destroy` callback): stop and join the

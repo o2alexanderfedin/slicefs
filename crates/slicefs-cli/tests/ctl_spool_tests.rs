@@ -18,6 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use metadata::names::RefId;
+use slicefs_cli::filesystem::CtlState;
 use slicefs_cli::mount::{start, Started, StartArgs};
 use slicefs_cli::seed::run_seed;
 use tempfile::TempDir;
@@ -335,11 +336,10 @@ fn a_stop_with_no_shutdown_claims_no_more_requests() {
     wait_for("request 1 waits for the gate", || ctl.join(format!("{first}.running")).exists() && started.fs.test_gate_exclusive_waiters() > 0);
     let fs = std::sync::Arc::clone(&started.fs);
     let stopper = std::thread::spawn(move || fs.stop_ctl());
-    // The stop sets its signal before it joins; give it that moment.
-    // real time: fixed wait (#451): no API shows that stop_ctl has set its signal
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for("the stop set its signal", || started.fs.ctl_state() == Some(CtlState::Stopping));
     drop(gate);
     stopper.join().unwrap();
+    assert_eq!(started.fs.ctl_state(), Some(CtlState::Stopped));
     assert!(ctl.join(format!("{first}.res")).exists(), "request 1 got its reply");
     assert!(ctl.join(format!("{second}.req")).exists(), "request 2 was not claimed: {:?}", spool_files(&store));
     assert!(!ctl.join(format!("{second}.res")).exists(), "request 2 did not run");
