@@ -52,8 +52,10 @@
 //! slicefs rehash command again" until the create-once tag `sys/rehash-done`
 //! exists.
 //!
-//! 1. Checks (lock, header, branch writers, the state of `<dst>`), and the
-//!    recovery of `<src>`. Nothing written in `<dst>`. `<dst>` is a new path,
+//! 1. Checks (lock, header, the state of `<dst>`, branch writers), and the
+//!    recovery of `<src>`. The checks of `<dst>` come before the recovery,
+//!    so a run that `<dst>` refuses (or a done copy) writes nothing in
+//!    `<src>` either. Nothing written in `<dst>`. `<dst>` is a new path,
 //!    an empty directory, or the unfinished copy of this `<src>` with the same
 //!    hash and profile. A crash in the recovery leaves the write log, as a
 //!    crash in a mount start does; the next run replays it.
@@ -290,7 +292,9 @@ fn classify_dst(app: &impl StoreOpener, dst: &Path, src: &Path, node: [u8; 16], 
 /// host comes from it.
 pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str)) -> Result<String, Error> {
     let src = args.src;
-    // Step 1: the checks. Nothing in this part writes either store.
+    // Step 1: the checks. Nothing in this part writes either store, up to
+    // the recovery of the source below, which comes after the checks of
+    // `<dst>`.
     content::require_store(app, src)?;
     let named = match args.to {
         Some(n) => Some(app.hasher_by_name(n).ok_or_else(|| content::parse_hash(n).unwrap_err())?),
@@ -327,6 +331,27 @@ pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args:
         )
         .into());
     }
+    // `<dst>` is looked at before the recovery below writes the source: a
+    // `<dst>` that is no copy of this source, or a copy with other options,
+    // refuses the run with the source unchanged, and a done copy changes
+    // nothing. A dry-run makes no `<dst>`.
+    let dst_kind = match (args.dry_run, dst) {
+        (false, Some(d)) => {
+            let node = src_header.as_ref().and_then(header::Header::node).ok_or("the store header has no node line")?;
+            let kind = classify_dst(app, d, src, node, target, target_profile, tree_salt)?;
+            if let Dst::Done = kind {
+                // A crash after the done tag can leave the holder: remove it now.
+                delete_holder(app, d, &holder_branch(node));
+                return Ok(format!(
+                    "The copy in {} is done already (the tag {} is there); it is not changed. Remove it first to copy again.",
+                    d.display(),
+                    header::REHASH_DONE_TAG
+                ));
+            }
+            Some((node, kind))
+        }
+        _ => None,
+    };
     // The recovery that a mount start makes, before the refs are listed: a
     // branch whose write log on this machine has requests that no commit has
     // is replayed onto its head and committed (a temporary mount that did not
@@ -381,19 +406,9 @@ pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args:
         return dry_run(args, target, target_profile, &cs_src, &old.roots, infos.len(), tree_salt, &recovery, progress);
     }
     let dst = dst.expect("a real run has a dst");
-    let node = src_header.as_ref().and_then(header::Header::node).ok_or("the store header has no node line")?;
+    let (node, kind) = dst_kind.expect("a real run looked at its dst");
     let holder = holder_branch(node);
-    let kind = classify_dst(app, dst, src, node, target, target_profile, tree_salt)?;
     hook(args, Step::Checked)?;
-    if let Dst::Done = kind {
-        // A crash after the done tag can leave the holder: remove it now.
-        delete_holder(app, dst, &holder);
-        return Ok(format!(
-            "The copy in {} is done already (the tag {} is there); it is not changed. Remove it first to copy again.",
-            dst.display(),
-            header::REHASH_DONE_TAG
-        ));
-    }
 
     // Step 2: the header of the new store, before its first object. The engine
     // open of the create makes the directory of a directory store and the

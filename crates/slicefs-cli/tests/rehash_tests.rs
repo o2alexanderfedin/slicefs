@@ -472,8 +472,14 @@ fn logged_bytes() -> Vec<u8> {
 /// directory `not-in-a-root` and the file `logged.bin`.
 fn store_with_log_records() -> TempDir {
     let dir = seeded_small();
-    let store = dir.path().join("store");
-    let fs = open_fs(&store);
+    add_log_records(&dir.path().join("store"));
+    dir
+}
+
+/// Write-log records after the last root of the branch of this host of
+/// `store`, with no commit (see [`store_with_log_records`]).
+fn add_log_records(store: &Path) {
+    let fs = open_fs(store);
     // Logged requests, as a mount runs them.
     let r = slicefs_cli::handlers::handle_mkdir(&fs, 1, "not-in-a-root", 0o040_755, 0o022, 0, 0);
     assert!(matches!(r, slicefs_cli::handlers::EntryResult::Ok(..)));
@@ -482,9 +488,8 @@ fn store_with_log_records() -> TempDir {
     fs.meta().shutdown_wal().unwrap();
     fs.content().close().unwrap();
     drop(fs);
-    let log = scan_store(&store).log;
+    let log = scan_store(store).log;
     assert!(!log.is_empty(), "the write log has requests");
-    dir
 }
 /// The branch of this host in `store`.
 fn host_ref(store: &Path) -> RefInfo {
@@ -514,6 +519,41 @@ fn write_log_records_after_the_last_root_are_replayed_first() {
     assert!(is_done(&dst));
     assert_eq!(ref_file_bytes(&dst, &host_ref(&dst), "logged.bin"), logged_bytes(), "the copy has the logged write");
     assert_eq!(ref_files(&dst, &host_ref(&dst)), ref_files(&store, &after), "the copy has the tree of the recovery commit");
+}
+
+/// WR-02 of the Phase 53 review: `<dst>` is looked at before the recovery
+/// of the source. With a write log to replay, a `<dst>` that is not a copy
+/// of the source refuses the run, and a done copy is reported as done: in
+/// both cases the source keeps its log and its head, and no file of it
+/// changes.
+#[test]
+fn a_refused_or_done_dst_leaves_a_pending_log_of_the_source() {
+    let app = common::app(None);
+    let dir = seeded_small();
+    let store = dir.path().join("store");
+    let done = copy(&store, "sha256");
+    add_log_records(&store);
+    let pending = scan_store(&store).log.pending;
+    let head = host_ref(&store).commit_key();
+    let unchanged = |files: &BTreeMap<String, String>, what: &str| {
+        assert_eq!(&tree(&store), files, "{what}: no file of the source changes");
+        assert_eq!(scan_store(&store).log.pending, pending, "{what}: the log stays");
+        assert_eq!(host_ref(&store).commit_key(), head, "{what}: no recovery commit");
+    };
+
+    // A directory of other files.
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("keep.txt"), b"mine").unwrap();
+    let files = tree(&store);
+    let e = err_text(run_rehash(&app, &store, Some(&other), Some("sha256"), None, false));
+    assert!(e.contains("exists and is not a copy of"), "{e}");
+    unchanged(&files, "not a copy");
+
+    // The done copy of this source.
+    let report = rehash_report_with(&app, &args(&store, &done, "sha256", false), &mut |_| {}).unwrap();
+    assert!(report.contains("is done already"), "{report}");
+    unchanged(&files, "a done copy");
 }
 
 /// D-23: an unknown target.
