@@ -424,10 +424,18 @@ const NODE_CACHE: usize = 16;
 const READ_WINDOW: usize = 1 << 20;
 
 impl FileReader {
-    /// Open the content `key`.
+    /// Open the content `key`, with a slot of its own.
     pub fn open(store: &ChunkStore, key: ObjectId) -> Result<Self> {
         let root = Arc::new(load_node(store, &key)?);
         let slot = Arc::new(store.buffers().slots().owner());
+        Ok(FileReader { root, key, nodes: HashMap::new(), path: Vec::new(), slot, loads: 0 })
+    }
+
+    /// Open the content `key` with the slot `slot` (for a caller that keeps
+    /// one slot for a file across readers: slicefs keeps one for each
+    /// inode). No slot of its own is made.
+    pub fn open_with_slot(store: &ChunkStore, key: ObjectId, slot: Arc<SlotOwner>) -> Result<Self> {
+        let root = Arc::new(load_node(store, &key)?);
         Ok(FileReader { root, key, nodes: HashMap::new(), path: Vec::new(), slot, loads: 0 })
     }
 
@@ -442,13 +450,6 @@ impl FileReader {
     /// The decoded-chunk slot of this reader (and of its forks).
     pub fn slot(&self) -> &Arc<SlotOwner> {
         &self.slot
-    }
-
-    /// Removes the chunk of the slot, so the next READ fetches and checks
-    /// it again. A READ in flight that uses the chunk keeps its bytes until
-    /// its reply drops.
-    pub fn drop_slot(&self) {
-        self.slot.clear();
     }
 
     /// The key this reader reads.

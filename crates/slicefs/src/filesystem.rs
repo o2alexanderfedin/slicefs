@@ -3354,9 +3354,9 @@ impl SliceFsFilesystem {
     ///   is `root` (its node loads stay cached) and read with the fork; else
     ///   open a reader.
     ///
-    /// Each `content::Reader::open` here counts in `test_cold_reader_opens`.
+    /// Each open of a reader here counts in `test_cold_reader_opens`.
     /// Every reader of `ino` here uses the one decoded-chunk slot of its
-    /// entry (an open is `content::Reader::with_slot` of it, a fork shares
+    /// entry (an open is `content::Reader::open_with_slot` of it, a fork shares
     /// it); a reader opened for a new content keeps it too, because a chunk
     /// id names its checked bytes.
     fn read_root_with<T>(
@@ -3405,7 +3405,7 @@ impl SliceFsFilesystem {
     /// the decoded-chunk slot `slot` of the inode.
     fn open_reader(&self, root: &ObjectKey, slot: &Arc<storage_engine::SlotOwner>) -> std::io::Result<content::Reader> {
         self.cold_reader_opens.fetch_add(1, Ordering::Relaxed);
-        Ok(content::Reader::open(&self.content, root)?.with_slot(Arc::clone(slot)))
+        content::Reader::open_with_slot(&self.content, root, Arc::clone(slot))
     }
 
     /// Test counter: the readers that the read paths opened from the store

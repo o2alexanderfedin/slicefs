@@ -347,9 +347,9 @@ fn a_slot_hit_is_not_checked_again_but_a_fetch_is() {
         assert!(out.to_vec() == want(data, READ as u64, READ), "{name}: the slot keeps the checked bytes");
         assert_eq!(delta(before, s.read_counters()).decodes, 0, "{name}: memory is trusted");
 
-        r.drop_slot();
+        r.slot().clear();
         let e = r.read_into(&s, 2 * READ as u64, READ).unwrap_err();
-        assert!(matches!(e, chunk_store::Error::Corrupt(_)), "{name}: the fetch after drop_slot is checked: {e}");
+        assert!(matches!(e, chunk_store::Error::Corrupt(_)), "{name}: the fetch after the clear of the slot is checked: {e}");
         let e = FileReader::open(&s, *key).unwrap().read_into(&s, 0, READ).unwrap_err();
         assert!(matches!(e, chunk_store::Error::Corrupt(_)), "{name}: a new reader fetches and checks: {e}");
     }

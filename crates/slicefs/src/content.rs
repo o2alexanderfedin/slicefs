@@ -470,6 +470,12 @@ impl Reader {
         FileReader::open(cs, to_id(key)).map(Reader).map_err(std::io::Error::other)
     }
 
+    /// [`Reader::open`] with the decoded-chunk slot `slot` (the slot of an
+    /// inode), and no slot of its own.
+    pub fn open_with_slot(cs: &ChunkStore, key: &ObjectKey, slot: Arc<storage_engine::SlotOwner>) -> std::io::Result<Self> {
+        FileReader::open_with_slot(cs, to_id(key), slot).map(Reader).map_err(std::io::Error::other)
+    }
+
     pub fn key(&self) -> ObjectKey {
         to_key(self.0.key())
     }
@@ -507,12 +513,6 @@ impl Reader {
         Reader(self.0.fork())
     }
 
-    /// This reader with the decoded-chunk slot `slot` in place of its own:
-    /// the readers of one inode share one slot (one entry of the global
-    /// slot cap of the store buffers).
-    pub fn with_slot(self, slot: Arc<storage_engine::SlotOwner>) -> Reader {
-        Reader(self.0.with_slot(slot))
-    }
 }
 
 /// The most bytes of one [`Reader::read_into`]: the largest FUSE message of
