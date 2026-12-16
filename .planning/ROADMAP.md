@@ -282,9 +282,9 @@ Releases `v2.6.0` (run 49427295233) and `v2.6.1` (run 49493598917), both 2026-12
 
 Plans:
 - [x] 52-01-PLAN.md — tracer: the fixture made once by `v2.6.0` (MANIFEST, SHA256SUMS, MAKE.md) and the in-process read of tag `v1` (wave 1)
-- [ ] 52-02-PLAN.md — the full in-process check of every ref and a broken read path that fails it (wave 2)
-- [ ] 52-03-PLAN.md — `fixture-v11.sh`: a read-only Linux FUSE mount of each ref in `run.sh` smoke and all (wave 2)
-- [ ] 52-04-PLAN.md — the fixture README, the Stability section, the README promise and the user pages (wave 2)
+- [x] 52-02-PLAN.md — the full in-process check of every ref and a broken read path that fails it (wave 2)
+- [x] 52-03-PLAN.md — `fixture-v11.sh`: a read-only Linux FUSE mount of each ref in `run.sh` smoke and all (wave 2)
+- [x] 52-04-PLAN.md — the fixture README, the Stability section, the README promise and the user pages (wave 2)
 
 ### Phase 53: Seed CLI: tag only, required name, idempotent
 **Goal**: `seed` is safe to repeat: it always makes a tag with a name that you give, and it refuses a path with no store.
