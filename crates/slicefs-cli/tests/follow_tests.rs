@@ -522,9 +522,9 @@ fn a_follower_frees_the_slot_at_the_last_close_only() {
     close(&f.fs, ino, a);
     let st = slots.stats();
     assert!(st.held >= 1, "handle b is open: the slot stays: {st}");
-    let hits = st.hits;
     assert_eq!(read_at(&f.fs, ino, b, 1024, 1024).unwrap(), data[1024..2048]);
-    assert_eq!(slots.stats().hits, hits + 1, "b reads from the slot: {}", slots.stats());
+    let after = slots.stats();
+    assert!(after.hits > st.hits && after.misses == st.misses, "b reads from the slot: {st} -> {after}");
     close(&f.fs, ino, b);
     let st = slots.stats();
     assert_eq!((st.held, st.held_bytes), (0, 0), "the last close frees the slot: {st}");

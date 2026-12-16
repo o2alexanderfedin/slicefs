@@ -1278,9 +1278,10 @@ struct HandleTable {
     orphans: HashSet<u64>,
     /// The view of each open file handle of a following mount (plan 41-24): the
     /// commit that the handle was opened on. The handle reads that commit
-    /// until it is closed, whatever the mount shows now. Empty for a mount
-    /// that does not follow.
-    views: HashMap<u64, Arc<View>>,
+    /// until it is closed, whatever the mount shows now; and the inode of the
+    /// handle, so that the slot of an inode goes at the last handle of that
+    /// inode on that view. Empty for a mount that does not follow.
+    views: HashMap<u64, (Arc<View>, u64)>,
     /// The same for each open directory handle of a following mount.
     dir_views: HashMap<u64, Arc<View>>,
 }
@@ -2035,7 +2036,7 @@ impl SliceFsFilesystem {
         let f = self.follow.as_ref()?;
         let bound = {
             let t = self.handles.lock();
-            if dir { t.dir_views.get(&fh).cloned() } else { t.views.get(&fh).cloned() }
+            if dir { t.dir_views.get(&fh).cloned() } else { t.views.get(&fh).map(|(v, _)| Arc::clone(v)) }
         };
         Some(bound.unwrap_or_else(|| f.current()))
     }
@@ -4259,13 +4260,16 @@ impl SliceFsFilesystem {
         if self.follow.is_some() {
             // The handle ends: the view that it kept loses one user. The last
             // drop of a view is a store write, so it runs with no lock held.
-            let bound = self.handles.lock().views.remove(&fh);
-            // Free the decoded-chunk slot of the inode in the view of the
-            // handle (the view can stay: the current view, other handles).
-            // Another handle of the inode on that view then fetches its
-            // chunk again at its next READ: this costs time, never wrong
-            // bytes.
-            if let Some(view) = &bound {
+            // At the last handle of the inode on the view of this handle,
+            // free the decoded-chunk slot of the inode in that view (the view
+            // can stay: the current view, handles of other inodes).
+            let (bound, last) = {
+                let mut t = self.handles.lock();
+                let bound = t.views.remove(&fh);
+                let last = bound.as_ref().is_some_and(|(v, i)| !t.views.values().any(|(w, j)| j == i && Arc::ptr_eq(v, w)));
+                (bound, last)
+            };
+            if let (Some((view, _)), true) = (&bound, last) {
                 view.fs().drop_slot(ino);
             }
             drop(bound);
@@ -4460,7 +4464,7 @@ impl SliceFsFilesystem {
             return Err(libc::ENOENT);
         }
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed) + 1;
-        self.handles.lock().views.insert(fh, view);
+        self.handles.lock().views.insert(fh, (view, ino));
         Ok((fh, false))
     }
 
