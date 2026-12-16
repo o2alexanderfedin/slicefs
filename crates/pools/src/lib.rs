@@ -10,7 +10,8 @@
 //! - [`Shrink`]: frees idle items. It is the hook of a later memory governor.
 //! - [`BufferPool`]: a pool of byte buffers with a cap in bytes;
 //!   [`ByteClasses`] keeps them by size class, [`NoBuffers`] keeps nothing,
-//!   and [`PooledBuf`] is the guard of a taken buffer.
+//!   [`PooledBuf`] is the guard of a taken buffer, and [`Poison`] is a test
+//!   decorator that fills each returned buffer with a fixed byte.
 //!
 //! Only the standard library: no new dependency.
 
@@ -588,6 +589,50 @@ impl Drop for PooledBuf {
     }
 }
 
+/// The fill byte of [`Poison`] in tests.
+pub const POISON: u8 = 0xA5;
+
+/// A test decorator of a [`BufferPool`]: before it gives a buffer to the
+/// inner pool, it fills every initialized byte (the whole length of the
+/// `Vec`) with a fixed byte. A read of stale bytes then shows that byte, and
+/// a test fails.
+pub struct Poison<P> {
+    inner: P,
+    byte: u8,
+}
+
+impl<P: BufferPool> Poison<P> {
+    /// `inner` with the fill byte `byte` (tests use [`POISON`]).
+    pub fn new(inner: P, byte: u8) -> Self {
+        Poison { inner, byte }
+    }
+}
+
+impl<P: BufferPool> Shrink for Poison<P> {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn shrink_to(&self, keep: usize) -> usize {
+        self.inner.shrink_to(keep)
+    }
+}
+
+impl<P: BufferPool> BufferPool for Poison<P> {
+    fn take(&self, min_len: usize) -> Vec<u8> {
+        self.inner.take(min_len)
+    }
+
+    fn give(&self, buf: Vec<u8>) {
+        let _ = self.byte;
+        self.inner.give(buf);
+    }
+
+    fn stats(&self) -> BufferStats {
+        self.inner.stats()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,6 +985,72 @@ mod tests {
         assert_eq!(s.pool.hits + s.pool.misses, THREADS * ROUNDS);
         assert_eq!(s.pool.returns + s.pool.dropped_at_cap, THREADS * ROUNDS);
         assert!(s.held_bytes <= 8192);
+        assert!(s.pool.hits > 0, "buffers are reused");
+    }
+
+    #[test]
+    fn poison_fills_a_returned_buffer() {
+        let pool = Poison::new(ByteClasses::new("test buffers", &[1024, 4096], 8192), POISON);
+        let mut b = pool.take(4096);
+        b.extend_from_slice(&[0x11; 4096]);
+        pool.give(b);
+        let again = pool.take(4096);
+        assert_eq!(again.len(), 4096, "the initialized length comes back");
+        assert!(again.iter().all(|&x| x == POISON), "every initialized byte is poison");
+        assert_eq!((pool.name(), pool.stats().pool.hits), ("test buffers", 1));
+        pool.give(again);
+        assert_eq!(pool.shrink_to(0), 1);
+    }
+
+    /// A reused buffer with old bytes of 0x11 under the poison: a use that
+    /// writes 100 bytes of 0x22 reads exactly those, by every accessor.
+    fn take_after_an_earlier_use(pool: &Arc<dyn BufferPool>) -> PooledBuf {
+        let mut old = PooledBuf::take(pool, 4096);
+        old.area(4096).fill(0x11);
+        old.commit(4096);
+        drop(old);
+        let mut b = PooledBuf::take(pool, 4096);
+        b.area(4096)[..100].fill(0x22);
+        b.commit(100);
+        b
+    }
+
+    #[test]
+    fn a_reused_buffer_shows_no_stale_byte() {
+        let pool: Arc<dyn BufferPool> = Arc::new(Poison::new(ByteClasses::new("test buffers", &[1024, 4096], 8192), POISON));
+        let b = take_after_an_earlier_use(&pool);
+        assert_eq!(pool.stats().pool.hits, 1, "the second take reused the buffer");
+        assert_eq!(b.filled(), &[0x22; 100]);
+        assert_eq!(&*b, &[0x22; 100]);
+        assert_eq!(b.len(), 100);
+        assert_eq!(b.into_vec(), vec![0x22; 100]);
+    }
+
+    #[test]
+    fn many_threads_over_poison_see_only_their_own_bytes() {
+        const THREADS: u64 = 8;
+        const ROUNDS: u64 = 300;
+        let pool: Arc<dyn BufferPool> = Arc::new(Poison::new(ByteClasses::new("test buffers", &[1024, 4096], 8192), POISON));
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let pool = Arc::clone(&pool);
+                s.spawn(move || {
+                    for r in 0..ROUNDS {
+                        let seed = t * ROUNDS + r;
+                        // The bytes of this thread: never POISON, never those of another thread.
+                        let fill = 1 + t as u8;
+                        let len = 1 + noise(2, seed).iter().map(|&x| x as usize).sum::<usize>() * 8;
+                        let mut b = PooledBuf::take(&pool, len);
+                        b.area(len).fill(fill);
+                        b.commit(len);
+                        assert!(b.filled().iter().all(|&x| x == fill), "thread {t} sees only its bytes");
+                        assert_eq!(b.len(), len);
+                    }
+                });
+            }
+        });
+        let s = pool.stats();
+        assert_eq!(s.pool.hits + s.pool.misses, THREADS * ROUNDS);
         assert!(s.pool.hits > 0, "buffers are reused");
     }
 }

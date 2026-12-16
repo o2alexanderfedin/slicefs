@@ -123,4 +123,25 @@ mod tests {
         let s = b.stats();
         assert_eq!((s.pool.hits, s.pool.misses, s.pool.dropped_at_cap, s.held_bytes), (0, 3, 3, 0), "{s}");
     }
+
+    /// The stale-bytes test through the service: under a poison pool, a
+    /// reused buffer reads only the bytes of its own use.
+    #[test]
+    fn a_reused_buffer_of_the_service_shows_no_stale_byte() {
+        let b = Buffers::new(Arc::new(crate::Poison::new(ByteClasses::new("test buffers", &BUFFER_CLASSES, DEFAULT_BUFFER_BYTES), crate::POISON)));
+        let mut old = b.take(4096);
+        old.area(4096).fill(0x11);
+        old.commit(4096);
+        drop(old);
+        let mut buf = b.take(4096);
+        // The area holds the old bytes, now poison: the test pool shows them.
+        assert!(buf.area(4096).iter().all(|&x| x == crate::POISON));
+        buf.area(4096)[..100].fill(0x22);
+        buf.commit(100);
+        assert_eq!(buf.filled(), &[0x22; 100]);
+        assert_eq!(&*buf, &[0x22; 100]);
+        assert_eq!(buf.len(), 100);
+        assert_eq!(b.stats().pool.hits, 1);
+        assert_eq!(buf.into_vec(), vec![0x22; 100]);
+    }
 }
