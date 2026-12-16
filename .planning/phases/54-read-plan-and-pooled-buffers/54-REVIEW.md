@@ -82,7 +82,7 @@ limits (IOV_MAX).
 
 ### WR-01: One READ holds the writer `open` lock for the hash and decode of its whole batch
 
-**Fix status:** fixed in 3fdfadc9. Under `open`, `get_many_into` only copies the stored bytes of the found objects into one pooled buffer (`copy_stored`). The hash and the zstd decompress run after the unlock (`check_copied`). A kind 0 object keeps its part in that copy; `decoded_bytes` still counts each object once. Test `writer::tests::the_check_of_open_pack_objects_runs_with_the_open_lock_free`: a hook at each check tries the lock and does a `put`. Before the change, 0 of 5 checks found the lock free.
+**Fix status:** fixed in 3fdfadc9 (requires human verification: a lock change). Under `open`, `get_many_into` only copies the stored bytes of the found objects into one pooled buffer (`copy_stored`). The hash and the zstd decompress run after the unlock (`check_copied`). A kind 0 object keeps its part in that copy; `decoded_bytes` still counts each object once. Test `writer::tests::the_check_of_open_pack_objects_runs_with_the_open_lock_free`: a hook at each check tries the lock and does a `put`. Before the change, 0 of 5 checks found the lock free. Left as it is: the one pool `take` of the copy buffer still runs under `open` (once for each batch, not once for each object). The copy also keeps the stored bytes of kind 1 objects until the reply drops.
 
 **File:** `crates/storage-engine/src/writer.rs:1134-1139` (with `from_buffer_into` at `:2396`)
 **Issue:** Before this phase, `FileReader::read` fetched one chunk per `store.read(&id)`. The
@@ -111,7 +111,13 @@ again for each group of objects.
 
 ### WR-02: The per-READ bound "request plus one chunk" is not enforced: `limit` caps one extent, not the batch
 
-**Fix status:** fixed in 9d471b75. `read_gap` is now a budget for the whole batch (`read_located_into` passes it to each `read_pack_into`). A join across a gap that does not fit the rest of the budget starts a new extent. So a batch reads and holds the stored bytes of its objects plus at most `read_gap` (64 KiB), and the decoded bytes of kind 1 objects. This holds with no bad read and no moved pack (see IN-04). The needed chunks are the request plus one chunk when the head chunk is in the slot (sequential READs). They are the request plus up to two chunks on a first, random or forked READ (see IN-01). The doc comments now say this. The comments are in `file.rs`, `content.rs` (two), `reader.rs`, `writer.rs`, `engine.rs` and `store.rs` (`Tuning::read_gap`). Tests: `read_batch::the_gaps_of_a_batch_are_at_most_read_gap_in_all` (every fourth object of a pack; before the fix: 143836 bytes read for 65536 wanted, gap 16 KiB). `read_plan::interleaved_files_read_at_most_the_needed_chunks_plus_read_gap`: three files are written at the same time, so their chunks alternate in one pack. Before the fix, one READ read 312563 bytes; the bound is 229376.
+**Fix status:** fixed in 9d471b75 and 72543148 (requires human verification: a change of the read logic). `read_gap` is now a budget for the whole batch (`read_located_into` passes it to each `read_pack_into`). A join across a gap that does not fit the rest of the budget starts a new extent. So a batch reads and holds the stored bytes of its objects plus at most `read_gap` (64 KiB), and the decoded bytes of kind 1 objects. This holds with no bad read and no moved pack (see IN-04). The needed chunks are the request plus one chunk when the head chunk is in the slot (sequential READs). They are the request plus up to two chunks on a first, random or forked READ (see IN-01). The doc comments now say this. The comments are in `file.rs`, `content.rs` (two), `reader.rs`, `writer.rs`, `engine.rs` and `store.rs` (`Tuning::read_gap`). Tests: `read_batch::the_gaps_of_a_batch_are_at_most_read_gap_in_all` (every fourth object of a pack; before the fix: 143836 bytes read for 65536 wanted, gap 16 KiB). `read_plan::interleaved_files_read_at_most_the_needed_chunks_plus_read_gap`: three files are written at the same time, so their chunks alternate in one pack. Before the fix, one READ read 312563 bytes; the bound is 229376.
+
+72543148 adds two changes:
+- A pooled buffer has the size of its class (at least 192 KiB). One buffer for each of the many small reads would hold more memory than before the fix. So the reads of a round now go one after the other into one extent buffer. Its room is the stored bytes of the round plus the gap budget. A retry reads after the filled bytes. The engine test asserts one buffer.
+- The batch budget applies only to the READ path (`get_many_into`). `get_many` (`snap_make`, `build.rs`, `scrub_walk.rs`) still tests each gap alone (`Gaps::Each`), as before. So it does not send more requests to the backend. The engine test asserts one read for `get_many` on the same layout.
+
+The bound is the request plus one chunk only when the head chunk is in the slot. On a cold, random or forked READ it is the request plus two chunks. Each chunk must be read whole to be checked, so this cannot be smaller.
 
 **File:** `crates/storage-engine/src/reader.rs:643-646`, `crates/chunk-store/src/file.rs:543`, `crates/slicefs/src/content.rs:504-506`, `crates/chunk-store/src/file.rs:412-414`
 **Issue:** `read_pack_into` joins objects while the next object is at most `read_gap`
@@ -220,7 +226,7 @@ generation counter next to the seed.
 
 ### IN-04: Superseded buffers stay in `Fetching` after a retry or a gone pack
 
-**Fix status:** test added in ffee5ec7 (`read_batch::a_pack_that_moves_between_two_reads_of_one_batch`, reader and writer, `Poison` pool). A backend wrapper calls `move_pack` after the first read of the batch. The drop of superseded buffers is deferred. That memory has a bound (`LOOKS` rounds, 3 tries) and occurs only on a bad read or a moved pack. The WR-02 bound says that it is for the path with no faults.
+**Fix status:** test added in ffee5ec7 (`read_batch::a_pack_that_moves_between_two_reads_of_one_batch`, reader and writer, `Poison` pool). A backend wrapper calls `move_pack` after the first read of the batch. After 72543148 a retry reads after the filled bytes of the one extent buffer of the round, not into a new buffer. The drop of superseded bytes is deferred. That memory has a bound (`LOOKS` rounds, 3 tries) and occurs only on a bad read or a moved pack. The WR-02 bound says that it is for the path with no faults.
 
 **File:** `crates/storage-engine/src/reader.rs:546-575`, `:656-688`
 **Issue:** A pack can become NotFound after an earlier extent of the same pack already
@@ -248,7 +254,7 @@ extent. These include gap bytes of objects that were not asked for and not check
 
 ### IN-06: `get_many` callers now hold all extent buffers and the `Vec` copies at the same time
 
-**Fix status:** deferred. The callers (`snap_make`, `build.rs`, `scrub_walk.rs`) are not on the READ path. Their batches are bounded (`BATCH` = 32, `read_bytes`), and after WR-02 the gap bytes of a batch are at most `read_gap`. The peak is about 2x a bounded batch, not O(file size). The change of `into_vecs`, and the `peak` accounting of snap_make, are work for those callers.
+**Fix status:** deferred. The callers (`snap_make`, `build.rs`, `scrub_walk.rs`) are not on the READ path. Their batches are bounded (`BATCH` = 32, `read_bytes`), and WR-02 keeps their gap rule as before (each gap at most `read_gap`). The peak is about 2x a bounded batch, not O(file size). The change of `into_vecs`, and the `peak` accounting of snap_make, are work for those callers.
 
 **File:** `crates/storage-engine/src/reader.rs` (`get_many`), `crates/storage-engine/src/writer.rs` (`get_many`, `get`)
 **Issue:** `get_many` is now `get_many_into(...).map(Fetched::into_vecs)`. All extent
@@ -301,10 +307,11 @@ with a cold open as fallback.
 
 ## Fix verification
 
-The runs used the checkout of `feature/54-read-plan-r1` in `slicefs-wt/54`, with no extra worktree, at ffee5ec7:
-- `cargo test -p storage-engine -p chunk-store`: all pass (46 test binaries).
+The runs used the checkout of `feature/54-read-plan-r1` in `slicefs-wt/54`, with no extra worktree, at 72543148:
+- `cargo test -p storage-engine -p chunk-store`: all pass.
 - `cargo test -p slicefs --test store_v11_fixture`: 4 passed.
 - `cargo test -p slicefs --lib`: 563 passed.
+- `cargo test -p slicefs-cli --test read_buffers_tests` (Poison pool, files read in turn): 3 passed.
 - `cargo +1.100.0 clippy --locked -p storage-engine -p chunk-store -p slicefs --all-targets -- -D warnings -D clippy::allow_attributes_without_reason`: clean.
 - `scripts/time-inventory.sh --gate`, `scripts/storage-inventory.sh --self-test`, `scripts/storage-inventory.sh --gate`, `scripts/fault-ledger.sh --strict`: all exit 0.
 - `SLICEFS_TARGET_VOL=slicefs-target-54 scripts/docker-linux-test/run.sh smoke`: exit 0.
