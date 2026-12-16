@@ -415,8 +415,9 @@ fn seed_new_root(seed: &Seed<'_, impl StoreOpener + HostPlaces + Hashers>, snaps
 /// - a live tag of the name: `build` runs on hash-only fronts (see
 ///   [`repeat`]). The same tree is a success that makes nothing (the note of
 ///   [`same_tree_note`]); another tree is the error of [`taken_text`];
-/// - any other holder of the name (a deleted tag in its grace time, a pin,
-///   a damaged tag) is `NameTaken`;
+/// - any other holder of the name (a deleted tag in its grace time, a pin)
+///   is `NameTaken`; a tag whose note or commit object does not read is an
+///   error that names the tag;
 /// - a free name: the writer makes the tag. When older tags have the same
 ///   tree, the note of [`same_tree_as_note`] names the oldest of them.
 ///

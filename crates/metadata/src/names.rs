@@ -1147,11 +1147,11 @@ impl RefMap {
     /// space has no record of the name. `Tag`: a live tag
     /// whose note and commit object read, with that commit object (its tree
     /// and view). `Taken`: every other holder: a deleted tag whose name the
-    /// collector has not freed yet (its grace time), a tag whose note does
-    /// not read, a `pin/` name, or a tag that was deleted during the look. A tag
-    /// whose commit object is missing, damaged or no commit is a `Failed`
-    /// error that names the tag (damage of the store, not a taken name), and
-    /// so is a backend error. It reads the commit object of the tag only,
+    /// collector has not freed yet (its grace time), a `pin/` name, or a tag
+    /// that was deleted during the look. A tag whose note does not read (or
+    /// names another kind), or whose commit object is missing, damaged or no
+    /// commit, is a `Failed` error that names the tag (damage of the store,
+    /// not a taken name), and so is a backend error. It reads the commit object of the tag only,
     /// with no walk of its tree, and takes no hold. A `sys/` name is `Free` here: it is no ref, and
     /// [`check_user_name`] refuses it before a caller gets here.
     pub fn look_tag(&self, engine_name: &str) -> Result<TagLook, RefError> {
@@ -1161,8 +1161,12 @@ impl RefMap {
             let held = kind_of(false, engine_name).is_some() && self.store.name_held(engine_name).map_err(|e| engine_err(e, engine_name))?;
             return Ok(if held { TagLook::Taken } else { TagLook::Free });
         };
-        if info.kind != RefKind::Tag || info.damaged.is_some() {
+        if info.kind != RefKind::Tag {
             return Ok(TagLook::Taken);
+        }
+        // A note that does not read is damage of the store too.
+        if let Some(why) = &info.damaged {
+            return Err(RefError::Failed(format!("the tag {engine_name}: its note does not read: {why}")));
         }
         let reader = match Reader::open_tag(&self.store, engine_name, false) {
             Ok(r) => r,
@@ -1494,8 +1498,8 @@ pub enum TagLook {
     Free,
     /// A live tag, with its decoded commit object (tree and view).
     Tag(Box<RefInfo>, Box<crate::commit::Commit>),
-    /// Any other holder: a deleted tag in its grace time, a tag whose note
-    /// does not read, a `pin/` name, or a tag deleted during the look.
+    /// Any other holder: a deleted tag in its grace time, a `pin/` name, or
+    /// a tag deleted during the look.
     Taken,
 }
 

@@ -300,3 +300,28 @@ fn a_tag_whose_commit_does_not_read_is_an_error() {
     assert!(err.starts_with("slicefs seed error: ") && err.contains("the tag bad"), "{err}");
     assert!(!err.contains("is taken") && !err.contains("same tree"), "{err}");
 }
+
+/// A tag whose note does not read is damage of the store too: a seed of its
+/// name fails with an error that names the tag (not "taken"), and writes
+/// nothing.
+#[test]
+fn a_tag_whose_note_does_not_read_is_an_error() {
+    let _dog = common::watchdog("a_tag_whose_note_does_not_read_is_an_error", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    create(&store, &[]);
+    let src = small_source(dir.path(), "src", 1);
+    seed_ok(&store, &src, "good", &[]);
+    {
+        let app = common::app(None);
+        let refs = slicefs_cli::open::ref_map(&app, &store).unwrap();
+        let good = refs.resolve("good", |_| true).unwrap();
+        let w = storage_engine::Writer::open(refs.store()).unwrap();
+        // The good commit, with a note that does not read.
+        w.publish("bad", chunk_store::ObjectId(good.commit_key().0), metadata::kinds::K_COMMIT, b"").unwrap();
+        w.close().unwrap();
+    }
+    let err = seed_refused(&store, &src, "bad", &[]);
+    assert!(err.starts_with("slicefs seed error: ") && err.contains("the tag bad: its note does not read"), "{err}");
+    assert!(!err.contains("is taken") && !err.contains("same tree"), "{err}");
+}

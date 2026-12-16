@@ -437,11 +437,12 @@ fn look_tag_of_a_pin_is_taken() {
     assert!(refs.same_tree_tag(&pin.engine_name, &tree).unwrap().is_none());
 }
 
-/// #623: a tag whose note does not read is taken; `taken_tag` agrees
-/// (`NameTaken`, nothing is made).
+/// #623: a tag whose note does not read, or whose note names another kind,
+/// is damage of the store, not a taken name: `look_tag`, `same_tree_tag` and
+/// `tag` give a `Failed` error that names the tag, and nothing is made.
 #[test]
-fn look_tag_of_a_damaged_tag_is_taken() {
-    let _dog = watchdog("look_tag_of_a_damaged_tag_is_taken", LIMIT);
+fn look_tag_of_a_tag_whose_note_does_not_read_is_an_error() {
+    let _dog = watchdog("look_tag_of_a_tag_whose_note_does_not_read_is_an_error", LIMIT);
     let dir = TempDir::new().unwrap();
     source(dir.path(), "src", &["a"]);
     let refs = map(dir.path());
@@ -450,12 +451,18 @@ fn look_tag_of_a_damaged_tag_is_taken() {
     let w = storage_engine::Writer::open(refs.store()).unwrap();
     // A good root with a note that does not read.
     w.publish("bad-note", chunk_store::ObjectId(src.commit_key().0), metadata::kinds::K_COMMIT, b"").unwrap();
+    // A good root with a note of a branch.
+    let mut props = Props::new(RefId::new_v7(1_700_000_000_000, [6; 10]), RefKind::Branch, 1_700_000_000);
+    props.name = Some("bad-kind".into());
+    w.publish("bad-kind", chunk_store::ObjectId(src.commit_key().0), metadata::kinds::K_COMMIT, &props.encode().unwrap()).unwrap();
     w.close().unwrap();
 
-    assert!(matches!(refs.look_tag("bad-note").unwrap(), TagLook::Taken));
-    assert!(refs.same_tree_tag("bad-note", &tree).unwrap().is_none());
-    let e = refs.tag(Some("bad-note"), src.commit_key(), &src, fresh(2)).unwrap_err();
-    assert!(matches!(&e, RefError::NameTaken(n) if n == "bad-note"), "{e}");
+    for name in ["bad-note", "bad-kind"] {
+        let failed = |e: RefError| matches!(&e, RefError::Failed(t) if t.contains(&format!("the tag {name}: its note does not read"))) || panic!("{name}: {e}");
+        assert!(failed(refs.look_tag(name).unwrap_err()));
+        assert!(failed(refs.same_tree_tag(name, &tree).unwrap_err()));
+        assert!(failed(refs.tag(Some(name), src.commit_key(), &src, fresh(2)).unwrap_err()));
+    }
 }
 
 /// #623: a tag whose commit object is no commit is damage of the store, not
