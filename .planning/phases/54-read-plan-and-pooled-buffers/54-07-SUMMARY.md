@@ -18,9 +18,9 @@ affects: [55-04]
 actuals:
   tokens: 5700
   tasks: 3
-  commits: 3
+  commits: 6
 plan_head_before: ded8ced39912ec0aa7e8a4e4f8f7ceee99aca31a
-plan_head_after: 5eb6b75060ed78617611e9255aab904b5bd01bdf
+plan_head_after: 09b4dc20
 tech-stack:
   added: []
   patterns: [strace -f -c attached to all threads of a new daemon over a cold dd read; before tree built from a detached worktree through SLICEFS_SRC with its own target volume]
@@ -54,12 +54,12 @@ A new privileged bench mode `run.sh cold-read` runs `strace-read.sh`, which atta
 
 - Syscall target (about 24-32 per MiB): **not met** for random (73.8) and text (72.9). pread64 + read + writev alone is 37.8 (random) and 38.4 (text).
 - Copy target (3-4 per MiB): **met** for random (3.14), **not met** for text (4.14; the decode pass is one copy).
-- pread64 is about 2 per READ of 128 KiB (4188 / 2056 for random). The MemShared test of 54-04 shows 1. The plan allows 1-2 extents per pack.
+- pread64 is about 2 per READ of 128 KiB (4188 / 2056 for random). The MemShared test of 54-04 shows 1. The plan allows 1-2 extents per pack. The cause of the second pread64 was not measured.
 - The rest: futex about 27/MiB and poll about 5.4/MiB (thread waits and wake-ups), and about 5.4 failed `read` calls per MiB beside the 8 that get a request. The read plan does not touch these.
 - The "before" rows (192-203) are above the estimate of about 160 in doc 8.3.
 - Content check: the sha256 of each traced read equals the source in all 4 runs.
 - READ COUNTERS re-run at HEAD (`cargo test -p chunk-store --test read_plan -- --nocapture`, 10 passed): the same lines as in 54-04 (noise: decoded 0, slot 103059, copied 41381; text: decoded 1048576, slot 90857, copied 58116 bytes per MiB).
-- The host was busy (Phase 53 builds in other worktrees). The counts do not depend on load; no time number is claimed.
+- The host was busy (Phase 53 builds in other worktrees). The pread64, read and writev counts do not depend on load; futex and poll can vary, and each row is one run. No time number is claimed.
 
 ## Commits
 
@@ -68,6 +68,9 @@ A new privileged bench mode `run.sh cold-read` runs `strace-read.sh`, which atta
 | 1 | e76593ed | feat(54-07): run.sh cold-read, the one privileged bench mode |
 | 2 (tracer) | d32244f1 | feat(54-07): strace of a 256 MiB cold read, after the read plan |
 | 3 | 5eb6b750 | docs(54-07): measured syscalls and copies per MiB of a cold read in 8.2 |
+| - | 8e5a96a2 | docs(54-07): complete the cold-read strace plan (first SUMMARY) |
+| 3 fix | 06fe2e8b | docs(54-07): state what the cold-read rows measure and what they do not |
+| 3 fix | 09b4dc20 | docs(54-07): keep the table title that the plan checks; explain syscall in the text |
 
 ## Verification
 
@@ -78,7 +81,7 @@ A new privileged bench mode `run.sh cold-read` runs `strace-read.sh`, which atta
 - Raw file: 4 SYSCALLS lines, both headings, 0 host paths.
 - `python3 -I scripts/docs-check.py pages docs/research/io-performance.md`: ok. `same-facts` draft vs page text: ok.
 - `git worktree list` has no slicefs-54-base; `docker volume ls -q` has no slicefs-target-54base.
-- `scripts/storage-inventory.sh`, `scripts/time-inventory.sh`, `scripts/fault-ledger.sh`: exit 0 (LEDGER ok rows=22).
+- At the final tree: `scripts/time-inventory.sh --gate`, `scripts/storage-inventory.sh --gate`, `scripts/fault-ledger.sh --strict`: exit 0 (unclassified=0, unmarked=0; LEDGER ok rows=22 pending=0).
 
 ## af:plain
 
@@ -92,6 +95,7 @@ A new privileged bench mode `run.sh cold-read` runs `strace-read.sh`, which atta
 2. **A 16 MiB smoke run** before the 256 MiB run, to check attach, stop and parse. Not in the plan; its output is not in the raw file.
 3. **"Before" is d695abdf as the plan says, but that commit holds plans 54-01 and 54-02** (byte pool, check_into). Its read path does not use them yet (reader.rs and writer.rs call `pack::check`, the FUSE callback calls `reply.data`), so the 5 copies of doc 8.3 still apply. The doc and the raw file say so.
 4. **Line wrap of the new doc text** after the af:plain rewrite, to the page width; `same-facts` was run on the draft against the wrapped page text.
+5. **Second doc pass after review** (06fe2e8b, 09b4dc20): the before copies are marked "counted from the code, not measured"; the cause of the second pread64 per READ is marked as not measured; the sum pread64 + read + writev (37.8 and 38.4 per MiB, already above 24-32) is on the page; only these three counts are called independent of load (futex and poll vary, one run per row). The section went through the af:plain skill again (draft vs page: `same-facts` ok).
 
 No code change of the read path; no fallback of the script was needed (pread64 was above 0 in every attached run).
 
@@ -106,4 +110,4 @@ None. The privileged container is the one of T-54-16 (accepted); the raw file ha
 ## Self-Check: PASSED
 
 - FOUND: scripts/docker-linux-test/run.sh, research_notes/SliceFS IO performance/strace-read.sh, research_notes/SliceFS IO performance/read-plan-strace-raw.txt, docs/research/io-performance.md
-- FOUND commits: e76593ed, d32244f1, 5eb6b750 (ancestors of HEAD)
+- FOUND commits: e76593ed, d32244f1, 5eb6b750, 8e5a96a2, 06fe2e8b, 09b4dc20 (ancestors of HEAD)
