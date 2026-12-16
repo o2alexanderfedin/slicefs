@@ -62,7 +62,10 @@ for line in "${REFS[@]}"; do
   # a. sha256sum -c over the regular files of the block.
   python3 -I $L section "$FX/MANIFEST" "$NAME" > $R/$NAME.want
   python3 -I $L sums "$FX/MANIFEST" "$NAME" > $R/$NAME.sums
-  NREG=$(awk -F'  ' '$4 ~ /^100/' $R/$NAME.want | wc -l); NSUM=$(wc -l < $R/$NAME.sums)
+  # NREG: the regular files of the block, counted by awk on MANIFEST itself,
+  # not by the lister, so a sums file with lines lost or added fails.
+  NREG=$(awk -F'  ' -v n="$NAME" '$0 == "entries " n {b=1; next} $0 == "" {b=0}
+    b && $4 ~ /^100/ {c++} END {print c+0}' "$FX/MANIFEST"); NSUM=$(wc -l < $R/$NAME.sums)
   if [ "$NSUM" -gt 0 ] && [ "$NSUM" -eq "$NREG" ] &&
      timeout -s KILL 60 bash -c 'cd "$1" && sha256sum -c --strict --quiet "$2"' _ $R/mnt $R/$NAME.sums; then
     echo "  $NAME sha256sum: ok"
