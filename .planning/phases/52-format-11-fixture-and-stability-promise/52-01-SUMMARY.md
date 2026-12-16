@@ -33,9 +33,9 @@ metrics:
 actuals:
   tokens: 9300
   tasks: 1
-  commits: 4
+  commits: 6
 plan_head_before: d413bbb9440747a34d1bde62d1fd4dbfc0e8830b
-plan_head_after: 2ecba70b24ce85da2e83e42c1d808bdf7c21fd2a
+plan_head_after: f47b8a4d2978fcef9a1b6de787fb72240f4f11fb
 ---
 
 # Phase 52 Plan 01: Format-11 fixture made by v2.6.0 Summary
@@ -69,7 +69,7 @@ $ cargo test -p slicefs --test store_v11_fixture
 running 2 tests
 test sha256sums_match_the_fixture ... ok
 test the_tag_v1_reads_back ... ok
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
 
 $ git check-attr text diff -- .../store-v11/SHA256SUMS .../store-v11/pack/00/probe
 SHA256SUMS: text: unset / diff: set
@@ -88,6 +88,10 @@ All acceptance criteria of the plan were checked after the commits: MANIFEST lin
 | 5 (support) | `c90c0bce` | chore(52-01): docs-check knows the flags of gh, tar, docker and unshare |
 | 7a | `eb8afee3` | test(52-01): the format-11 fixture store made by v2.6.0 |
 | 7b | `2ecba70b` | test(52-01): read the v2.6.0 fixture tag in process |
+| docs | `e28ed029` | docs(52-01): complete the format-11 fixture plan |
+| 7b (fix) | `f47b8a4d` | test(52-01): portable mode bits in the fixture listing |
+
+`commits: 6` is `git rev-list --count d413bbb9..f47b8a4d`; it counts the first SUMMARY commit `e28ed029` too.
 
 ## af:plain
 
@@ -114,6 +118,18 @@ All acceptance criteria of the plan were checked after the commits: MANIFEST lin
 - **Files modified:** `scripts/docs-check.py`
 - **Commit:** `c90c0bce` (a separate commit before the fixture commit; the plan commit order (a), (b) is kept)
 
+**3. [Rule 1 - Bug] Mode bits in the test were not portable**
+- **Found during:** final review
+- **Issue:** `libc::S_IF*` is `u16` on macOS and `u32` on Linux; the `as u32` casts could trip `clippy::unnecessary_cast` under `-D warnings` on Linux. The key-link pattern `mount::start` was not in the file (a bare `start`).
+- **Fix:** local `u32` consts as in `filesystem.rs:32`, and `slicefs::mount::start(...)` by its full path. Tests: 2 passed; clippy on the test target: clean (macOS).
+- **Commit:** `f47b8a4d` (test file only; nothing under `store-v11/`)
+
+**4. Requirements FMT-01 and FMT-02 not marked complete (protocol deviation)**
+- The plan frontmatter lists both, but FMT-01 needs the CI read-only mount (52-03) and FMT-02 the broken-read-path test (52-02). `requirements.mark-complete` was run and then reverted; the orchestrator can mark them when 52-02 and 52-03 are done.
+
+**5. `docs-check.py` edit is outside `files_modified`**
+- Adding `--format` and `--dir` to `FLAGS_OTHER` means `pages` no longer flags those two strings on any docs page (neither is a slicefs option today).
+
 ### Notes
 
 - The `slicefs-fusetest` image was rebuilt from the unchanged Dockerfile before the run (`docker build -q`, as `run.sh` does); the image ID changed because the old image was from 2026-12-09.
@@ -128,4 +144,4 @@ None.
 ## Self-Check: PASSED
 
 - FOUND: crates/slicefs/tests/fixtures/store-v11/MANIFEST, SHA256SUMS, MAKE.md, .gitattributes, scripts/docker-linux-test/fixture-list.py, crates/slicefs/tests/store_v11_fixture.rs
-- FOUND commits (ancestors of HEAD): 6a0ce702, c90c0bce, eb8afee3, 2ecba70b
+- FOUND commits (ancestors of HEAD): 6a0ce702, c90c0bce, eb8afee3, 2ecba70b, e28ed029, f47b8a4d
