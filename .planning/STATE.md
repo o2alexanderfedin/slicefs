@@ -4,16 +4,16 @@ milestone: v2.7
 milestone_name: Stable format, seed CLI and faster reads
 current_phase_name: roadmap has Phases 52-56; Phase 52 is first
 status: planning
-stopped_at: Completed 55-05-PLAN.md
-last_updated: "2026-12-16T22:12:33.561Z"
+stopped_at: Completed 55-06-PLAN.md
+last_updated: "2026-12-16T23:22:43.706Z"
 last_activity: 2026-12-15
 last_activity_desc: Roadmap created for milestone v2.7
-state_head: 390816d96280bda57eed9e613f73ddf36ad7cc20
+state_head: d728e15517265985ff4a9af814fa1dc6c00ebbe2
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 38
-  completed_plans: 37
+  completed_plans: 38
   percent: 0
 ---
 
@@ -92,6 +92,7 @@ Last activity: 2026-12-15 — Roadmap created for milestone v2.7
 | Phase 53 P13 | 2h10min | 2 tasks | 6 files |
 | Phase 55 P04 | 850s run | 2 tasks | 4 files |
 | Phase 55 P05 | 206s run | 2 tasks | 2 files |
+| Phase 55 P06 | 40 min | 2 tasks | 1 files |
 
 ## Accumulated Context
 
@@ -174,6 +175,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 53]: 53-13: flusher in-step throttle test waits for the commit with no time limit under the watchdog (#471 pattern); cause: 10 s real-time bound on the pre-gate content sync
 - [Phase 55]: Owner waived the quiet-machine gate on 2026-12-16: cold-read rows compare SliceFS with a direct read of the same file, builds interleaved in one run
 - [Phase 55]: macOS cold-read rows record peak memory footprint next to max RSS: max RSS counts freed MADV_FREE pages
+- [Phase 55]: 8.2b main tables use the default 4/8/32 KiB profile; 16 MiB rows only as slot evidence; pools=false 16 MiB rows marked as measured before the 55-07 fix
 
 ### Pending Todos
 
@@ -256,8 +258,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-16T22:12:33.485Z
-Stopped at: Completed 55-05-PLAN.md
+Last session: 2026-12-16T23:22:30.881Z
+Stopped at: Completed 55-06-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
