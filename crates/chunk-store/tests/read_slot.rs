@@ -137,7 +137,11 @@ fn sequential_reads_in_one_big_chunk_decode_once() {
             }
             let d = delta(before, s.read_counters());
             let (hits, misses, kept) = slot_delta(slots, s.buffers().slots().stats());
-            println!("SLOT {front} {name}: reads={} decodes={} hits={hits} misses={misses} kept={kept} copied_bytes={}", d.reads, d.decodes, d.copied_bytes);
+            let held = s.buffers().slots().stats().held_bytes;
+            println!("SLOT {front} {name}: reads={} decodes={} hits={hits} misses={misses} kept={kept} copied_bytes={} held_bytes={held}", d.reads, d.decodes, d.copied_bytes);
+            // A chunk fetched alone: its bytes and at most `read_gap` of
+            // room (64 KiB).
+            assert!((CHUNK as u64..=(CHUNK + 64 * KIB) as u64).contains(&held), "{front} {name}: held_bytes {held}");
             assert_eq!((d.reads, d.decodes), (128, 1), "{front} {name}: {d:?}");
             assert_eq!((hits, misses, kept), (127, 1, 1), "{front} {name}");
             assert_eq!(d.copied_bytes, 0, "{front} {name}: a slot hit copies nothing");
@@ -402,9 +406,29 @@ fn the_slot_bytes_stay_under_the_global_cap() {
     assert_eq!(slots.stats().held_bytes, before - held3, "the drop of reader 3 frees its entry");
 }
 
+/// A crafted manifest names a chunk of the slot with another length: the
+/// hit is Corrupt, not a slice out of range.
+#[test]
+fn a_slot_hit_with_another_length_is_corrupt() {
+    let mem = Arc::new(MemShared::new());
+    let s = ChunkStore::on_mem(mem, big_opts()).unwrap();
+    let data = noise(CHUNK, 7);
+    let id = s.put(&data).unwrap();
+    let mut w = FileWriter::new();
+    w.push_chunk(&s, id, CHUNK as u64).unwrap();
+    w.push_chunk(&s, id, CHUNK as u64 - 1).unwrap();
+    let key = w.finish(&s).unwrap();
+    let mut r = FileReader::open(&s, key).unwrap();
+    assert!(r.read_into(&s, 0, READ).unwrap().to_vec() == want(&data, 0, READ));
+    let e = r.read_into(&s, CHUNK as u64, READ).unwrap_err();
+    assert!(matches!(&e, chunk_store::Error::Corrupt(m) if m.contains("manifest says")), "{e}");
+}
+
 /// Doc 9.2 rule 4: no byte of one file and no stale byte of a reused buffer
 /// reaches a reply through the slot. A poison pool fills each returned
-/// buffer, so a stale byte shows.
+/// buffer, so a stale byte shows. The third file has 300 KiB chunks: their
+/// buffers are of a pool class, so they go back to the pool and are reused
+/// after the slot drops them.
 #[test]
 fn poison_shows_no_stale_bytes_through_the_slot() {
     let mem = Arc::new(MemShared::new());
@@ -413,22 +437,29 @@ fn poison_shows_no_stale_bytes_through_the_slot() {
     let s = front_with(&mem, big_opts(), Buffers::with_slot_bytes(Arc::new(pool), 17 * MIB));
     let a = [noise(CHUNK, 21), noise(CHUNK, 22)];
     let b = [text(CHUNK, 23), text(CHUNK, 24)];
+    const SMALL: usize = 300 * KIB;
+    let c = [noise(SMALL, 25), noise(SMALL, 26), noise(SMALL, 27)];
     let (ka, _) = file_of_chunks(&s, &[&a[0], &a[1]]);
     let (kb, _) = file_of_chunks(&s, &[&b[0], &b[1]]);
-    let (a, b) = (a.concat(), b.concat());
-    let mut readers = [(FileReader::open(&s, ka).unwrap(), &a, 0u64), (FileReader::open(&s, kb).unwrap(), &b, 0u64)];
-    let len = a.len() as u64;
+    let (kc, _) = file_of_chunks(&s, &[&c[0], &c[1], &c[2]]);
+    let (a, b, c) = (a.concat(), b.concat(), c.concat());
+    let mut readers = [
+        (FileReader::open(&s, ka).unwrap(), &a, CHUNK as u64, 0u64),
+        (FileReader::open(&s, kb).unwrap(), &b, CHUNK as u64, 0u64),
+        (FileReader::open(&s, kc).unwrap(), &c, SMALL as u64, 0u64),
+    ];
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
     for i in 0..300u64 {
         // The readers take turns in runs of five READs.
-        let (r, src, next) = &mut readers[(i / 5 % 2) as usize];
+        let (r, src, chunk, next) = &mut readers[(i / 5 % 3) as usize];
+        let len = src.len() as u64;
         let size = 1 + rng.below(READ as u64) as usize;
         let offset = match i % 4 {
             0 => rng.below(len),
             // Up to the end of the file, and past it.
             1 => len - rng.below(2 * READ as u64).min(len),
-            // Across the edge of the two chunks.
-            2 => CHUNK as u64 - 1 - rng.below(size as u64),
+            // Across the edge of the first two chunks.
+            2 => *chunk - 1 - rng.below(size as u64),
             // Where the last READ of this reader ended.
             _ => *next,
         };
@@ -438,6 +469,8 @@ fn poison_shows_no_stale_bytes_through_the_slot() {
     }
     let st = s.buffers().slots().stats();
     assert!(st.kept > 0 && st.hits > 0 && st.held_bytes <= 17 * MIB as u64, "{st}");
+    let pool = s.buffers().stats().pool;
+    assert!(pool.hits > 0 && pool.returns > 0, "class buffers were reused: {pool}");
 }
 
 /// The slot changes no byte of a reply: random READs give the same bytes
