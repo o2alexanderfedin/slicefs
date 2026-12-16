@@ -14,6 +14,10 @@ deadlock-detect = ["chunk-store/deadlock-detect", "metadata/deadlock-detect"]
 # S3 stores (`s3://BUCKET/PREFIX`). Off by default: the default daemon has no
 # async runtime, no TLS, no HTTP and no S3 crate (`scripts/storage-s3/check-daemon.sh`).
 s3 = ["dep:storage-s3"]
+# Test helpers only (`slicefs::test_flow`): the full test flow `store create`,
+# `seed --name`, `root clone` in one call. A crate turns it on from its
+# `[dev-dependencies]`; never in `default` and never in a release build.
+test-support = []
 
 [dependencies]
 storage-engine = { path = "../storage-engine" }

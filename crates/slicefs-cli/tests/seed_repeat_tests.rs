@@ -468,3 +468,71 @@ fn dedup_from_with_no_store_gets_the_no_store_text() {
     assert_eq!((out.status.code(), text(&out.stderr)), (Some(1), no_store_text("seed", &store)));
     assert!(!store.exists(), "nothing is made at the store path");
 }
+
+/// The kind and the name of the branch of `app` and of each tag in `tags`,
+/// sorted as [`refs`] gives them.
+fn branch_and_tags(app: &slicefs_cli::App, tags: &[&str]) -> Vec<(String, String)> {
+    use slicefs_cli::HostPlaces;
+    let mut want = vec![("branch".to_owned(), app.branch().unwrap())];
+    want.extend(tags.iter().map(|t| ("tag".to_owned(), (*t).to_owned())));
+    want.sort();
+    want
+}
+
+/// The test flow helper makes the store, the tag and the branch of this
+/// host from a missing path.
+#[test]
+fn test_flow_makes_a_store_a_tag_and_the_branch_of_this_host() {
+    let _dog = common::watchdog("test_flow_makes_a_store_a_tag_and_the_branch_of_this_host", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let app = common::app(None);
+    slicefs_cli::test_flow::create_seed_clone(&app, &store, &small_source(dir.path(), "src", 1), "base", None).unwrap();
+    assert_eq!(refs(&store), branch_and_tags(&app, &["base"]));
+}
+
+/// A second call of the test flow with the same tree makes nothing new.
+#[test]
+fn test_flow_repeat_makes_nothing_new() {
+    let _dog = common::watchdog("test_flow_repeat_makes_nothing_new", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let src = small_source(dir.path(), "src", 1);
+    let app = common::app(None);
+    slicefs_cli::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
+    let (list, files) = (refs(&store), snapshot(&store));
+    slicefs_cli::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
+    assert_eq!(refs(&store), list);
+    assert!(snapshot(&store) == files, "the repeat changed the store");
+}
+
+/// A second tree makes its tag and no second branch: the branch of this
+/// host is there already.
+#[test]
+fn test_flow_second_tree_makes_a_tag_and_no_second_branch() {
+    let _dog = common::watchdog("test_flow_second_tree_makes_a_tag_and_no_second_branch", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let app = common::app(None);
+    slicefs_cli::test_flow::create_seed_clone(&app, &store, &small_source(dir.path(), "a", 1), "base", None).unwrap();
+    slicefs_cli::test_flow::create_seed_clone(&app, &store, &small_source(dir.path(), "b", 2), "second", None).unwrap();
+    assert_eq!(refs(&store), branch_and_tags(&app, &["base", "second"]));
+}
+
+/// A store setting that is not the setting of the store is refused with the
+/// text of `store create`, and nothing is written.
+#[test]
+fn test_flow_other_profile_is_refused_and_writes_nothing() {
+    let _dog = common::watchdog("test_flow_other_profile_is_refused_and_writes_nothing", LIMIT);
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let src = small_source(dir.path(), "src", 1);
+    let app = common::app(None);
+    slicefs_cli::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
+    let (list, files) = (refs(&store), snapshot(&store));
+    let other = chunk_store::ChunkProfile::new(16 << 10, 64 << 10, 256 << 10).unwrap();
+    let err = slicefs_cli::test_flow::create_seed_clone_with(&app, &store, &src, "other", None, Some(other)).unwrap_err().to_string();
+    assert!(err.contains("the store exists with other settings: chunk profile"), "{err}");
+    assert_eq!(refs(&store), list);
+    assert!(snapshot(&store) == files, "the refused call changed the store");
+}
