@@ -32,7 +32,7 @@ same(){ local n=$1; shift; if [ "$1" = "$2" ]; then echo "  $n: ok"; else echo "
 mount_on(){ local log=$1; shift
   $B mount --store $R/store "$@" $R/mnt </dev/null > $log 2>&1 &
   MP=$!
-  for i in $(seq 1 20); do mountpoint -q $R/mnt && return 0; sleep 1; done
+  for i in $(seq 1 20); do timeout -s KILL 10 mountpoint -q $R/mnt && return 0; sleep 1; done
   echo "  mount: FAIL (not mounted)"; tail $log; exit 1; }
 unmount_wait(){
   step unmount 15 $B unmount $R/mnt

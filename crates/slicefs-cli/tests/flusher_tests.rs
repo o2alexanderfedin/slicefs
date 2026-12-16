@@ -63,7 +63,7 @@ fn fresh_fs() -> (SliceFsFilesystem, TempDir, Arc<ManualClock>) {
 fn watchdog(limit: Duration) -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        // real time: fixed wait (watchdog): the real-time bound of a test that hangs
+        // real time: watchdog: the real-time bound of a test that hangs
         if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
             eprintln!("FLUSHER watchdog: no finish after {} s", limit.as_secs());
             std::process::abort();
@@ -87,16 +87,22 @@ fn wait_until(limit: Duration, f: impl Fn() -> bool) -> bool {
     true
 }
 
-/// Waits until `f` is true, with no time limit. It is for an event behind
-/// real CPU and I/O time (the sync of a commit before its gate wait, the
-/// splice of a step), which has no bound on a loaded machine (#471). The
-/// watchdog of the test stops a wait that does not end.
+/// Waits until `f` is true. It is for an event behind real CPU and I/O time
+/// (the sync of a commit before its gate wait, the splice of a step), which
+/// has no short bound on a loaded machine (#471, #665). Its limit is the
+/// 60 s of the watchdog of the tests that call it: a wait that does not end
+/// is a hang, not a slow disk.
 fn wait_for(f: impl Fn() -> bool) {
+    let start = Instant::now();
     while !f() {
+        assert!(start.elapsed() < EVENT_LIMIT, "the event did not come in {EVENT_LIMIT:?}");
         // real time: event poll: a condition that another thread makes true
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// The limit of [`wait_for`]: the watchdog limit of the tests that call it.
+const EVENT_LIMIT: Duration = Duration::from_secs(60);
 
 /// Stops the flusher when the scope ends. On a failed assert it also lifts
 /// the budget, so a throttled writer leaves at its next slice and the scope

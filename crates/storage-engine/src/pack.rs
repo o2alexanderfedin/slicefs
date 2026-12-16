@@ -137,7 +137,8 @@ pub fn compress(codecs: &Codecs, data: &[u8], level: i32) -> Option<Vec<u8>> {
 }
 
 /// The object of stored bytes, checked with the hash of the store. An id of
-/// another hash is never right.
+/// another hash is never right. The same checks as [`check_into`], into a new
+/// `Vec`: for the collector and for the buffers of a writer.
 pub fn check(
     codecs: &Codecs,
     hasher: &dyn ObjectHasher,
@@ -148,12 +149,56 @@ pub fn check(
     if id.tag() != hasher.tag() {
         return None;
     }
-    let data = match loc.kind {
-        0 => stored.to_vec(),
-        1 => codecs.decompress(stored, loc.raw as usize)?,
+    match loc.kind {
+        0 => check_into(codecs, hasher, id, loc, stored, &mut []).map(<[u8]>::to_vec),
+        // No zeros first: zstd writes each byte of the new Vec.
+        1 => codecs.decompress(stored, loc.raw as usize).filter(|data| verified(hasher, id, loc, data)),
+        _ => None,
+    }
+}
+
+/// The object of stored bytes, checked where it lies, with the hash of the
+/// store. An id of another hash is never right.
+///
+/// - Kind 0 (as it is): the hash of `stored` is checked, and the result is
+///   `stored` itself, with no copy. `out` is not used: an empty slice is
+///   fine.
+/// - Kind 1 (one zstd frame): the frame is decompressed into
+///   `out[..loc.raw]`, and the hash of these bytes is checked. `out` must
+///   have at least `loc.raw` bytes; the bytes of `out` past `loc.raw` do not
+///   change.
+///
+/// On `None` the bytes of `out` are not checked: the caller must not use
+/// them.
+pub fn check_into<'a>(
+    codecs: &Codecs,
+    hasher: &dyn ObjectHasher,
+    id: &ObjectId,
+    loc: &Loc,
+    stored: &'a [u8],
+    out: &'a mut [u8],
+) -> Option<&'a [u8]> {
+    if id.tag() != hasher.tag() {
+        return None;
+    }
+    let raw = loc.raw as usize;
+    let data: &'a [u8] = match loc.kind {
+        0 => stored,
+        1 => {
+            let out = out.get_mut(..raw)?;
+            if codecs.decompress_into(stored, out)? != raw {
+                return None;
+            }
+            out
+        }
         _ => return None,
     };
-    (data.len() == loc.raw as usize && hasher.id(&data) == *id).then_some(data)
+    verified(hasher, id, loc, data).then_some(data)
+}
+
+/// The bytes of an object have the length and the hash that the store expects.
+fn verified(hasher: &dyn ObjectHasher, id: &ObjectId, loc: &Loc, data: &[u8]) -> bool {
+    data.len() == loc.raw as usize && hasher.id(data) == *id
 }
 
 fn loc_at(b: &[u8], at: usize) -> (ObjectId, Loc) {
@@ -355,6 +400,109 @@ mod tests {
                 x as u8
             })
             .collect()
+    }
+
+    /// The place of `data` stored as `stored`, of `kind`.
+    fn loc_of(kind: u8, stored: &[u8], data: &[u8]) -> Loc {
+        Loc {
+            pack: 1,
+            off: 0,
+            stored: stored.len() as u32,
+            raw: data.len() as u32,
+            kind,
+        }
+    }
+
+    /// The stored form of `data` and its place, as a writer stores it.
+    fn stored_form(data: &[u8]) -> (Vec<u8>, Loc) {
+        match compress(&codecs(), data, 3) {
+            Some(z) => {
+                let loc = loc_of(1, &z, data);
+                (z, loc)
+            }
+            None => (data.to_vec(), loc_of(0, data, data)),
+        }
+    }
+
+    #[test]
+    fn check_into_of_kind_0_gives_the_stored_slice_with_no_copy() {
+        let data = noise(8 << 10, 3);
+        let loc = loc_of(0, &data, &data);
+        let got = check_into(&codecs(), DEFAULT_HASHER, &object_id(&data), &loc, &data, &mut []).unwrap();
+        assert!(std::ptr::eq(got, &data[..]), "the same bytes, not a copy");
+        assert_eq!(got.len(), data.len());
+    }
+
+    #[test]
+    fn check_into_of_kind_1_fills_the_front_of_out_and_keeps_its_tail() {
+        let data = text(8 << 10);
+        let z = compress(&codecs(), &data, 3).expect("text is smaller");
+        let loc = loc_of(1, &z, &data);
+        let mut out = vec![0x5A; data.len() + 100];
+        let front = out.as_ptr();
+        let got = check_into(&codecs(), DEFAULT_HASHER, &object_id(&data), &loc, &z, &mut out).unwrap();
+        assert_eq!(got, &data[..]);
+        assert_eq!(got.as_ptr(), front, "the result is &out[..raw]");
+        assert!(out[data.len()..].iter().all(|b| *b == 0x5A), "the tail of out does not change");
+    }
+
+    #[test]
+    fn check_into_gives_none_for_a_wrong_input() {
+        let c = codecs();
+        let plain = noise(8 << 10, 4);
+        let data = text(8 << 10);
+        let z = compress(&c, &data, 3).expect("text is smaller");
+        let (p_id, d_id) = (object_id(&plain), object_id(&data));
+        let (p_loc, d_loc) = (loc_of(0, &plain, &plain), loc_of(1, &z, &data));
+        let mut out = vec![0; data.len()];
+        // Both are good as they are.
+        assert!(check_into(&c, DEFAULT_HASHER, &p_id, &p_loc, &plain, &mut []).is_some());
+        assert!(check_into(&c, DEFAULT_HASHER, &d_id, &d_loc, &z, &mut out).is_some());
+        // An id of another hash.
+        let sha = &object_core::hash::Sha256;
+        assert_eq!(check_into(&c, sha, &p_id, &p_loc, &plain, &mut []), None);
+        assert_eq!(check_into(&c, sha, &d_id, &d_loc, &z, &mut out), None);
+        // An unknown kind.
+        let k2 = Loc { kind: 2, ..p_loc };
+        assert_eq!(check_into(&c, DEFAULT_HASHER, &p_id, &k2, &plain, &mut out), None);
+        // Kind 0 with another length.
+        let short = Loc { raw: p_loc.raw - 1, ..p_loc };
+        assert_eq!(check_into(&c, DEFAULT_HASHER, &p_id, &short, &plain, &mut []), None);
+        assert_eq!(check_into(&c, DEFAULT_HASHER, &p_id, &p_loc, &plain[1..], &mut []), None);
+        // Kind 1 with an out shorter than raw.
+        assert_eq!(check_into(&c, DEFAULT_HASHER, &d_id, &d_loc, &z, &mut out[..data.len() - 1]), None);
+        assert_eq!(check_into(&c, DEFAULT_HASHER, &d_id, &d_loc, &z, &mut []), None);
+        // Kind 1 with a raw above the size of the frame.
+        let long = Loc { raw: d_loc.raw + 1, ..d_loc };
+        let mut more = vec![0; data.len() + 1];
+        assert_eq!(check_into(&c, DEFAULT_HASHER, &d_id, &long, &z, &mut more), None);
+        // One changed byte: the first, a middle and the last.
+        for (id, loc, stored) in [(&p_id, &p_loc, &plain), (&d_id, &d_loc, &z)] {
+            for at in [0, stored.len() / 2, stored.len() - 1] {
+                let mut bad = stored.clone();
+                bad[at] ^= 0x01;
+                assert_eq!(check_into(&c, DEFAULT_HASHER, id, loc, &bad, &mut out), None, "kind {}, byte {at}", loc.kind);
+            }
+        }
+    }
+
+    #[test]
+    fn check_gives_what_check_into_gives_as_a_vec() {
+        let c = codecs();
+        for n in [1, 100, 8 << 10, 32 << 10] {
+            for data in [noise(n, n as u64), text(n)] {
+                let (stored, loc) = stored_form(&data);
+                let id = object_id(&data);
+                let mut out = vec![0; data.len()];
+                let into = check_into(&c, DEFAULT_HASHER, &id, &loc, &stored, &mut out).map(<[u8]>::to_vec);
+                assert_eq!(check(&c, DEFAULT_HASHER, &id, &loc, &stored), into, "kind {}, {n} bytes", loc.kind);
+                assert_eq!(into.as_deref(), Some(&data[..]));
+                // A wrong id: both give None.
+                let other = object_id(b"other");
+                assert_eq!(check(&c, DEFAULT_HASHER, &other, &loc, &stored), None);
+                assert_eq!(check_into(&c, DEFAULT_HASHER, &other, &loc, &stored, &mut out), None);
+            }
+        }
     }
 
     #[test]

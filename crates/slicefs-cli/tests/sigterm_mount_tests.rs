@@ -100,7 +100,7 @@ impl Reaper {
             if begin.elapsed() >= WAIT {
                 return None;
             }
-            // real time: fixed wait (other-process): the pause of a poll for the exit of the daemon process
+            // real time: event poll: the exit of the daemon process
             std::thread::sleep(POLL);
         }
     }

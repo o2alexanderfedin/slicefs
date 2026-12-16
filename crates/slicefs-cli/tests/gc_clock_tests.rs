@@ -54,7 +54,7 @@ fn tuning() -> Tuning {
 fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        // real time: fixed wait (watchdog): a gc whose stores sleep on the system clock does not end in the drive
+        // real time: watchdog: a gc whose stores sleep on the system clock does not end in the drive
         if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
             eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
             std::process::abort();

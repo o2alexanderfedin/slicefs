@@ -24,6 +24,8 @@
 //! a hash (FastCDC cuts zeros at the max chunk size of the store profile).
 //! The key is the key of a full write of the same bytes.
 
+use crate::engine::ReadCounts;
+use crate::read_out::{Piece, ReadOut};
 use crate::{ChunkStore, Error, ObjectId, Result, DIGEST_LEN, ID_LEN};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -388,22 +390,38 @@ impl FileWriter {
 
 // ── Reader ────────────────────────────────────────────────────────────────────
 
-/// Reads byte ranges of one file content. Keeps a few nodes and the last
-/// chunk in memory, so sequential reads do not load them again.
+/// Reads byte ranges of one file content. Keeps the path of nodes to the
+/// last leaf, a few nodes and the last chunk in memory, so sequential reads
+/// do not load them again.
 pub struct FileReader {
     root: Arc<Node>,
     key: ObjectId,
     nodes: HashMap<ObjectId, Arc<Node>>,
+    /// The leaf cursor: the nodes from the root to the leaf of the last
+    /// READ, each with the offset of its first byte in the content.
+    path: Vec<(Arc<Node>, u64)>,
+    /// The last chunk of a READ that ended inside it: its ID and its checked
+    /// bytes.
     chunk: Option<(ObjectId, Vec<u8>)>,
+    /// A READ that ends inside a chunk puts that chunk into `chunk`. False
+    /// on a fork: it is for one READ, so the copy would be dropped unused.
+    fills_slot: bool,
+    /// Nodes loaded from the store (cache misses).
+    loads: u64,
 }
 
 const NODE_CACHE: usize = 16;
+
+/// [`FileReader::read`] reads in windows of this many bytes, so one batch
+/// of a whole-file read holds at most what one [`FileReader::read_into`] of
+/// this size holds.
+const READ_WINDOW: usize = 1 << 20;
 
 impl FileReader {
     /// Open the content `key`.
     pub fn open(store: &ChunkStore, key: ObjectId) -> Result<Self> {
         let root = Arc::new(load_node(store, &key)?);
-        Ok(FileReader { root, key, nodes: HashMap::new(), chunk: None })
+        Ok(FileReader { root, key, nodes: HashMap::new(), path: Vec::new(), chunk: None, fills_slot: true, loads: 0 })
     }
 
     /// The key this reader reads.
@@ -420,6 +438,22 @@ impl FileReader {
         self.root.len == 0
     }
 
+    /// A reader for a READ that runs while another READ holds this reader:
+    /// the same content, cursor path and node cache (clones of `Arc`s), so
+    /// its READ loads no node again, and an empty slot. A fork is for one
+    /// READ: it does not fill its slot (a fork of a fork does not either).
+    pub fn fork(&self) -> FileReader {
+        FileReader {
+            root: Arc::clone(&self.root),
+            key: self.key,
+            nodes: self.nodes.clone(),
+            path: self.path.clone(),
+            chunk: None,
+            fills_slot: false,
+            loads: self.loads,
+        }
+    }
+
     fn node(&mut self, store: &ChunkStore, id: &ObjectId) -> Result<Arc<Node>> {
         if let Some(n) = self.nodes.get(id) {
             return Ok(Arc::clone(n));
@@ -428,58 +462,146 @@ impl FileReader {
             self.nodes.clear();
         }
         let n = Arc::new(load_node(store, id)?);
+        self.loads += 1;
         self.nodes.insert(*id, Arc::clone(&n));
         Ok(n)
     }
 
-    /// Up to `size` bytes from `offset` (fewer at the end of the content).
+    /// Moves the cursor to the leaf that holds `pos` (below the length):
+    /// up while `pos` is outside the node, then down.
+    fn seek(&mut self, store: &ChunkStore, pos: u64) -> Result<()> {
+        while let Some((n, base)) = self.path.last() {
+            if pos >= *base && pos - base < n.len {
+                break;
+            }
+            self.path.pop();
+        }
+        if self.path.is_empty() {
+            self.path.push((Arc::clone(&self.root), 0));
+        }
+        loop {
+            let (node, base) = self.path.last().cloned().expect("the path has the root");
+            if node.level == 0 {
+                return Ok(());
+            }
+            let i = node.starts.partition_point(|&s| s <= pos - base) - 1;
+            let e = node.entries[i];
+            let child = self.node(store, &e.id)?;
+            // The tree may come from a peer: a child must hold exactly the
+            // bytes its parent's entry says, one level lower. Else a read
+            // could slice out of range or stop making progress.
+            if child.len != e.len || child.level.checked_add(1) != Some(node.level) {
+                return Err(Error::Corrupt(format!(
+                    "manifest node {:?}: level {} with {} bytes under a level-{} entry of {} bytes",
+                    e.id, child.level, child.len, node.level, e.len
+                )));
+            }
+            self.path.push((child, base + node.starts[i]));
+        }
+    }
+
+    /// Up to `size` bytes from `offset` (fewer at the end of the content), as
+    /// slices of pooled buffers. One READ is one walk of the cursor and one
+    /// batched fetch of its chunks (`ChunkStore::read_many_into`, near
+    /// chunks of one pack in one read of at most the request plus one max
+    /// chunk). Zero chunks come from the zero run of the store with no
+    /// fetch, and the chunk in the slot with no fetch. When the READ ends
+    /// inside a fetched chunk, that chunk goes into the slot for the next
+    /// READ (not on a fork: see [`FileReader::fork`]).
+    ///
+    /// The bytes that the batch reads and holds are the stored bytes of the
+    /// chunks the READ needs plus at most `read_gap` (64 KiB) between them,
+    /// whatever the layout of the packs, and the decoded bytes of compressed
+    /// chunks. The chunks the READ needs are the request plus one chunk when
+    /// the head chunk is in the slot (a sequential READ), and the request
+    /// plus up to two chunks when the READ starts and ends inside chunks that
+    /// it fetches (a first, random or forked READ). This holds with no bad
+    /// read and no moved pack. The caller bounds `size`.
+    pub fn read_into(&mut self, store: &ChunkStore, offset: u64, size: usize) -> Result<ReadOut> {
+        let end = self.len().min(offset.saturating_add(size as u64));
+        if offset >= end {
+            return Ok(ReadOut::empty());
+        }
+        let loads = self.loads;
+        let (zids, zeros) = store.zero_chunk();
+        let mut pieces = Vec::new();
+        // The chunks to fetch and their lengths in the manifest.
+        let (mut ids, mut lens) = (Vec::new(), Vec::new());
+        let mut pos = offset;
+        while pos < end {
+            self.seek(store, pos)?;
+            let (leaf, base) = self.path.last().cloned().expect("seek gives a leaf");
+            let mut i = leaf.starts.partition_point(|&s| s <= pos - base) - 1;
+            while i < leaf.entries.len() && pos < end {
+                let (e, start) = (leaf.entries[i], base + leaf.starts[i]);
+                i += 1;
+                if e.len == 0 {
+                    continue;
+                }
+                let from = (pos - start) as usize;
+                let to = (end - start).min(e.len) as usize;
+                if e.len == zeros.len() as u64 && zids.contains(&e.id) {
+                    pieces.push(Piece::Zero(from..to));
+                } else if self.chunk.as_ref().is_some_and(|(c, b)| *c == e.id && b.len() as u64 == e.len) {
+                    pieces.push(Piece::Slot(from..to));
+                } else {
+                    pieces.push(Piece::Part(ids.len(), from..to));
+                    ids.push(e.id);
+                    lens.push(e.len);
+                }
+                pos = start + to as u64;
+            }
+        }
+        let fetched = if ids.is_empty() {
+            None
+        } else {
+            let limit = (end - offset).saturating_add(store.profile().max() as u64);
+            let f = store.read_many_into(&ids, limit)?;
+            for (k, (id, len)) in ids.iter().zip(&lens).enumerate() {
+                let n = f.bytes(k).len();
+                if n as u64 != *len {
+                    return Err(Error::Corrupt(format!("chunk {id:?}: {n} bytes, manifest says {len}")));
+                }
+            }
+            Some(f)
+        };
+        let slot = self.chunk.as_ref().map_or(&[][..], |(_, b)| &b[..]);
+        let out = ReadOut::assemble(&pieces, zeros, slot, fetched, &store.buffers());
+        let mut slot_bytes = 0;
+        // The READ ends inside a fetched chunk: keep it for the next READ.
+        if let Some(Piece::Part(k, r)) = pieces.last().filter(|_| self.fills_slot) {
+            if (r.end as u64) < lens[*k] {
+                let bytes = out.fetched().expect("a part has its batch").bytes(*k);
+                let mut v = self.chunk.take().map(|(_, v)| v).unwrap_or_default();
+                v.clear();
+                v.extend_from_slice(bytes);
+                slot_bytes = v.len() as u64;
+                self.chunk = Some((ids[*k], v));
+            }
+        }
+        let f = out.fetched();
+        store.note_read(&ReadCounts {
+            reads: 1,
+            preads: f.map_or(0, |f| f.preads()),
+            extent_bytes: f.map_or(0, |f| f.extent_bytes()),
+            decoded_bytes: f.map_or(0, |f| f.decoded_bytes()),
+            copied_bytes: out.own_len() as u64,
+            slot_bytes,
+            node_loads: self.loads - loads,
+        });
+        Ok(out)
+    }
+
+    /// Up to `size` bytes from `offset` (fewer at the end of the content), in
+    /// one `Vec`: [`FileReader::read_into`] in windows of at most 1 MiB.
     pub fn read(&mut self, store: &ChunkStore, offset: u64, size: usize) -> Result<Vec<u8>> {
         let end = self.len().min(offset.saturating_add(size as u64));
         let mut out = Vec::with_capacity(end.saturating_sub(offset) as usize);
         let mut pos = offset;
         while pos < end {
-            // Find the chunk that holds `pos`.
-            let mut node = Arc::clone(&self.root);
-            let mut base = 0u64;
-            let (id, start, len) = loop {
-                let i = node.starts.partition_point(|&s| s <= pos - base) - 1;
-                let e = node.entries[i];
-                if node.level == 0 {
-                    break (e.id, base + node.starts[i], e.len);
-                }
-                base += node.starts[i];
-                let child = self.node(store, &e.id)?;
-                // The tree may come from a peer: a child must hold exactly
-                // the bytes its parent's entry says, one level lower. Else a
-                // read could slice out of range or stop making progress.
-                if child.len != e.len || child.level.checked_add(1) != Some(node.level) {
-                    return Err(Error::Corrupt(format!(
-                        "manifest node {:?}: level {} with {} bytes under a level-{} entry of {} bytes",
-                        e.id, child.level, child.len, node.level, e.len
-                    )));
-                }
-                node = child;
-            };
-            let (zids, zeros) = store.zero_chunk();
-            if len == zeros.len() as u64 && zids.contains(&id) {
-                let from = (pos - start) as usize;
-                let to = ((end - start).min(len)) as usize;
-                out.extend_from_slice(&zeros[from..to]);
-                pos = start + to as u64;
-                continue;
-            }
-            if self.chunk.as_ref().map(|(c, _)| *c) != Some(id) {
-                let bytes = store.read(&id)?;
-                if bytes.len() as u64 != len {
-                    return Err(Error::Corrupt(format!("chunk {id:?}: {} bytes, manifest says {len}", bytes.len())));
-                }
-                self.chunk = Some((id, bytes));
-            }
-            let bytes = &self.chunk.as_ref().unwrap().1;
-            let from = (pos - start) as usize;
-            let to = ((end - start).min(len)) as usize;
-            out.extend_from_slice(&bytes[from..to]);
-            pos = start + to as u64;
+            let n = ((end - pos) as usize).min(READ_WINDOW);
+            self.read_into(store, pos, n)?.append_to(&mut out);
+            pos += n as u64;
         }
         Ok(out)
     }

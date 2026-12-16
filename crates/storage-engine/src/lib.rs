@@ -9,11 +9,13 @@
 //! `docs/design/storage-many-writers.md`.
 
 mod branch_log;
+mod buffers;
 pub mod build;
 mod codecs;
 mod collect;
 pub mod dedup;
 mod error;
+mod fetch;
 #[cfg(feature = "index-internals")]
 pub mod index;
 #[cfg(not(feature = "index-internals"))]
@@ -34,14 +36,19 @@ mod writer;
 pub mod conformance;
 
 pub use branch_log::{BranchLog, DirHome, LogHome, Locked, OnDead, OnForce, OnWait, OpenOptions, WaitInfo, read_aside, read_records};
+pub use buffers::{Buffers, BUFFER_CLASSES, DEFAULT_BUFFER_BYTES};
 pub use codecs::{CodecStats, Codecs, DEFAULT_CODECS};
 pub use collect::{CollectOptions, Collected, collect, collect_until};
 pub use dedup::DedupMap;
 pub use error::{Error, Result};
+pub use fetch::Fetched;
 pub use liveness::{Alive, HostIds, Verdict, judge};
 pub use object_core::ObjectId;
+pub use pools::{BufferPool, BufferStats, ByteClasses, NoBuffers, Poison, POISON, PooledBuf};
 pub use pack::{object_id, BIG_OBJECT};
 pub use pack::{Origin, Table, key_of, read_table};
+/// The check of an object where it lies: for the read path and its tests.
+pub use pack::check_into;
 /// The place of an object in a pack: in the index, in
 /// `benchmarks/index-bench`, and in the location table of a snapshot object.
 pub use pack::Loc;

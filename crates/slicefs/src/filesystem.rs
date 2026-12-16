@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chunk_store::lock_stats::Site;
 use chunk_store::sync::SyncWait;
 use chunk_store::sync::{self, raw, Rank};
+use chunk_store::ReadOut;
 use crate::util::ts;
 
 use slicefs_traits::key::ObjectKey;
@@ -376,12 +377,21 @@ fn add_to(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>, n: u64)
 /// A function the tests run inside a rebase (see `test_set_rebase_hook`).
 pub type RebaseHook = Arc<dyn Fn() + Send + Sync>;
 
+/// A function the tests run on the bytes of each read through the per-inode
+/// reader (see `test_set_read_bytes_hook`): argument 1 is the inode,
+/// argument 2 the bytes, which it may change. On an open write handle these
+/// bytes are a part of the reply, before the pending writes go on top.
+pub type ReadBytesHook = Arc<dyn Fn(u64, &mut Vec<u8>) + Send + Sync>;
+
 /// A point where a test can park a request (see `test_set_pause_hook`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pause {
     /// A size change of a closed file has claimed the inode: its transient
     /// cell is locked and in the cell map, the stripe is released.
     SizeClaimed,
+    /// A size change found the stripe of its inode held by another request,
+    /// before it waits for that stripe. It holds no lock.
+    SizeStripeWait,
     /// A setattr of other fields (or another `with_inode_locked` call)
     /// holds the stripe and has read the cell map, before it locks a cell.
     FieldsStriped,
@@ -1232,6 +1242,24 @@ pub(crate) struct Handle {
     pub(crate) append: bool,
 }
 
+/// The per-inode reader of `SliceFsFilesystem::readers` and its seed: a fork
+/// of the reader, taken after its last READ. A READ that finds the reader
+/// busy forks the seed (the root, the cursor path and the node cache of that
+/// READ) when its key is the root of the READ, so its node loads stay cached
+/// and it never waits. The two locks are never held at once.
+struct InodeReader {
+    reader: sync::Mutex<content::Reader>,
+    seed: sync::Mutex<Option<content::Reader>>,
+}
+
+impl InodeReader {
+    /// An entry for `reader`, with a fork of it as the seed.
+    fn new(reader: content::Reader) -> Self {
+        let seed = reader.fork();
+        InodeReader { reader: sync::Mutex::new(Rank::Short, reader), seed: sync::Mutex::new(Rank::Short, Some(seed)) }
+    }
+}
+
 /// Every open handle (read-only too), with the open count of each inode, so
 /// the "is it open" check at unlink and close is O(1).
 #[derive(Default)]
@@ -1272,6 +1300,21 @@ pub struct CommitCut<'a> {
     prepared: metadata::store::PreparedCommit<'a>,
 }
 
+/// The state of the request thread of a mount (the `ctl/` server of
+/// `ctl::start_server`), from [`SliceFsFilesystem::ctl_state`]. A later
+/// version can add a state, so a `match` outside this crate needs a `_` arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CtlState {
+    /// The request thread serves `ctl/` requests.
+    Running,
+    /// The stop is set: the thread claims no new request. It can still
+    /// finish the one request in flight.
+    Stopping,
+    /// [`SliceFsFilesystem::stop_ctl`] joined the thread: no request runs.
+    Stopped,
+}
+
 /// FUSE filesystem adapter backed by a [`DictMetadataStore`].
 ///
 /// `meta` provides all inode/directory/manifest metadata.
@@ -1295,10 +1338,15 @@ pub struct SliceFsFilesystem {
     dirty_total: AtomicUsize,
     /// File content store (`<store>/packs/`).
     pub(crate) content: Content,
-    /// A content reader per inode (keeps its node and chunk caches), each
-    /// behind its own lock; the map lock is held only to find or add one. A
-    /// reader whose key no longer matches the file content is replaced on use.
-    readers: sync::Mutex<HashMap<u64, Arc<sync::Mutex<content::Reader>>>>,
+    /// A content reader per inode (keeps its node and chunk caches) with its
+    /// seed, see [`InodeReader`]; the map lock is held only to find or add
+    /// one. A reader whose key no longer matches the file content is replaced
+    /// on use.
+    readers: sync::Mutex<HashMap<u64, Arc<InodeReader>>>,
+    /// `content::Reader::open` calls of the read paths of `read_root_with`
+    /// (for tests: a READ that finds the per-inode reader busy forks its seed
+    /// and opens none).
+    cold_reader_opens: AtomicU64,
     /// Every open handle (read-only too), the open count of each inode and
     /// the orphans: keeps an unlinked inode alive until its last handle closes.
     handles: sync::Mutex<HandleTable>,
@@ -1338,6 +1386,14 @@ pub struct SliceFsFilesystem {
     /// Run inside each read through the per-inode reader, with it locked
     /// (for tests: a reader parked in the middle of a read).
     read_hook: sync::Mutex<Option<RebaseHook>>,
+    /// Run on the bytes of each read through the per-inode reader (on an open
+    /// write handle, a part of the reply before the pending writes go on
+    /// top), with no lock of this file system held (for tests: a broken read
+    /// path).
+    read_bytes_hook: sync::Mutex<Option<ReadBytesHook>>,
+    /// True while `read_bytes_hook` holds a hook: `read_root` locks the
+    /// hook only when this flag is set, so a read with no hook takes no lock.
+    read_bytes_hook_on: AtomicBool,
     /// Run in the I/O phase of each stream step (a push, a settle, the end
     /// of a flush snapshot), with the cell unlocked (for tests: a parked
     /// streaming write or fsync).
@@ -1383,6 +1439,11 @@ pub struct SliceFsFilesystem {
     /// The request thread of a mount (`ctl::start_server`) and its stop
     /// signal; `stop_ctl` takes them and joins the thread. `Rank::Short`.
     ctl_thread: sync::Mutex<Option<(std::thread::JoinHandle<()>, Arc<crate::stop::StopSignal>)>>,
+    /// The stop signal of the request thread, kept after `stop_ctl` takes
+    /// the handle, for `ctl_state`. No ranked lock.
+    ctl_signal: std::sync::OnceLock<Arc<crate::stop::StopSignal>>,
+    /// True after `stop_ctl` joined the request thread (`ctl_state`).
+    ctl_joined: AtomicBool,
     /// Test hook (see `test_set_request_hook`). `Rank::Short`.
     request_hook: sync::Mutex<Option<RebaseHook>>,
     /// The head lock (see `hold_head`). `Rank::Head`, before the gate.
@@ -1465,6 +1526,7 @@ impl SliceFsFilesystem {
             cells: CellMap::new(),
             dirty_total: AtomicUsize::new(0),
             readers: sync::Mutex::new(Rank::Short, HashMap::new()).timed(Site::Readers),
+            cold_reader_opens: AtomicU64::new(0),
             handles: sync::Mutex::new(Rank::Short, HandleTable::default()).timed(Site::Handles),
             dir_cursors: sync::Mutex::new(Rank::Short, HashMap::new()),
             ns: NamespaceLocks::new(),
@@ -1480,6 +1542,8 @@ impl SliceFsFilesystem {
             last_relog_bytes: AtomicU64::new(0),
             rebase_hook: sync::Mutex::new(Rank::Short, None),
             read_hook: sync::Mutex::new(Rank::Short, None),
+            read_bytes_hook: sync::Mutex::new(Rank::Short, None),
+            read_bytes_hook_on: AtomicBool::new(false),
             push_hook: sync::Mutex::new(Rank::Short, None),
             mkdir_hook: sync::Mutex::new(Rank::Short, None),
             pause_hook: sync::Mutex::new(Rank::Short, None),
@@ -1496,6 +1560,8 @@ impl SliceFsFilesystem {
             gate_xwaiters: raw::atomic::AtomicUsize::new(0),
             flusher_thread: sync::Mutex::new(Rank::Short, None),
             ctl_thread: sync::Mutex::new(Rank::Short, None),
+            ctl_signal: std::sync::OnceLock::new(),
+            ctl_joined: AtomicBool::new(false),
             request_hook: sync::Mutex::new(Rank::Short, None),
             head_lock: sync::Mutex::new(Rank::Head, ()),
             follow: None,
@@ -1616,6 +1682,23 @@ impl SliceFsFilesystem {
     /// with that reader locked (`None`: no hook).
     pub fn test_set_read_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.read_hook.lock() = hook;
+    }
+
+    /// Test hook: run `hook` on the bytes of each read through the per-inode
+    /// reader, on each of its paths (`None`: no hook). On an open write
+    /// handle the bytes are a part of the reply, before the pending writes go
+    /// on top. The fixture
+    /// check of `crates/slicefs/tests/store_v11_fixture.rs` uses it to show
+    /// that a broken read fails. On a read-only branch mount the reads run on
+    /// the file system of the current view, so the hook goes there too; a
+    /// later view of a following mount does not get it.
+    #[doc(hidden)]
+    pub fn test_set_read_bytes_hook(&self, hook: Option<ReadBytesHook>) {
+        *self.read_bytes_hook.lock() = hook.clone();
+        self.read_bytes_hook_on.store(hook.is_some(), Ordering::Release);
+        if let Some(view) = self.served() {
+            view.fs().test_set_read_bytes_hook(hook);
+        }
     }
 
     /// Test hook: run `hook` in the I/O phase of each stream step (a push,
@@ -1801,10 +1884,14 @@ impl SliceFsFilesystem {
     }
 
     /// The `pools:` line of the unmount: the counters of the zstd context
-    /// pools of the store.
+    /// pools and of the read buffers of the store, on one line.
     pub fn pools_line(&self) -> String {
-        let codecs = self.io.lock().unwrap_or_else(|e| e.into_inner()).store().codecs();
-        format!("pools: {}", codecs.stats())
+        let (codecs, buffers) = {
+            let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+            let store = io.store();
+            (store.codecs(), store.buffers())
+        };
+        format!("pools: {} buffers {}", codecs.stats(), buffers.stats())
     }
 
     /// True if a test hook fails this rebase step (see `test_fail_steps`).
@@ -3182,34 +3269,108 @@ impl SliceFsFilesystem {
     }
 
     /// Read `size` bytes at `offset` of the content `root` of `ino` through
-    /// the per-inode reader cache (it keeps its node and chunk caches). The
-    /// map lock is held only to clone or add the `Arc`; the per-inode reader
-    /// is locked for the read only. If another read holds it, this read
-    /// opens a private reader instead of waiting (D-07).
+    /// the per-inode reader (see [`Self::read_root_with`]). The read bytes
+    /// hook (a test hook) runs on the bytes, with no lock held; with no hook
+    /// set, the cost is one atomic load and no lock.
     fn read_root(&self, ino: u64, root: &ObjectKey, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
+        let mut out = self.read_root_with(ino, root, |r| r.read(&self.content, offset, size))?;
+        if let Some(hook) = self.bytes_hook() {
+            hook(ino, &mut out);
+        }
+        Ok(out)
+    }
+
+    /// [`Self::read_root`] into the pooled buffers of the read
+    /// (`content::Reader::read_into`, at most `content::READ_INTO_MAX`
+    /// bytes): the reply is slices of the extent and decode buffers, with no
+    /// copy into one buffer. When the read bytes hook (a test hook) is set,
+    /// the bytes are copied into one `Vec`, the hook runs on it, and the
+    /// reply is that `Vec`; with no hook the slices are not touched.
+    fn read_root_out(&self, ino: u64, root: &ObjectKey, offset: u64, size: usize) -> std::io::Result<ReadOut> {
+        let out = self.read_root_with(ino, root, |r| r.read_into(&self.content, offset, size))?;
+        let Some(hook) = self.bytes_hook() else {
+            return Ok(out);
+        };
+        let mut bytes = out.to_vec();
+        drop(out);
+        hook(ino, &mut bytes);
+        Ok(ReadOut::from_vec(bytes))
+    }
+
+    /// The read bytes hook, if one is set: one atomic load and no lock when
+    /// none is set.
+    fn bytes_hook(&self) -> Option<ReadBytesHook> {
+        if !self.read_bytes_hook_on.load(Ordering::Acquire) {
+            return None;
+        }
+        self.read_bytes_hook.lock().clone()
+    }
+
+    /// Run the read `f` on a reader of the content `root` of `ino`, with no
+    /// read bytes hook. The map lock is held only to clone or add the `Arc`.
+    /// - No entry: open a reader with no lock, read, then keep it with a fork
+    ///   of it as the seed.
+    /// - The per-inode reader is free: lock it (reopen it when its key is not
+    ///   `root`), run the read hook (a test hook) and `f`, then fork it and,
+    ///   with the reader unlocked, make the fork the seed.
+    /// - Another READ holds it: do not wait (D-07). Fork the seed when its key
+    ///   is `root` (its node loads stay cached) and read with the fork; else
+    ///   open a reader.
+    ///
+    /// Each `content::Reader::open` here counts in `test_cold_reader_opens`.
+    fn read_root_with<T>(
+        &self,
+        ino: u64,
+        root: &ObjectKey,
+        f: impl FnOnce(&mut content::Reader) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
         let shared = self.readers.lock().get(&ino).cloned();
         let Some(shared) = shared else {
             // The first read of `ino`: open with no lock, then keep it.
-            let mut r = content::Reader::open(&self.content, root)?;
-            let out = r.read(&self.content, offset, size);
+            let mut r = self.open_reader(root)?;
+            let out = f(&mut r);
+            let entry = InodeReader::new(r);
             let mut readers = self.readers.lock();
             if readers.len() >= 64 && !readers.contains_key(&ino) {
                 readers.clear();
             }
-            readers.entry(ino).or_insert_with(|| Arc::new(sync::Mutex::new(Rank::Short, r)));
+            readers.entry(ino).or_insert_with(|| Arc::new(entry));
             return out;
         };
-        let Some(mut r) = shared.try_lock() else {
-            return content::Reader::open(&self.content, root)?.read(&self.content, offset, size);
+        let Some(mut r) = shared.reader.try_lock() else {
+            let fork = shared.seed.lock().as_ref().filter(|s| s.key() == *root).map(content::Reader::fork);
+            let mut r = match fork {
+                Some(r) => r,
+                None => self.open_reader(root)?,
+            };
+            return f(&mut r);
         };
         if r.key() != *root {
-            *r = content::Reader::open(&self.content, root)?;
+            *r = self.open_reader(root)?;
         }
         let hook = self.read_hook.lock().clone();
         if let Some(hook) = hook {
             hook();
         }
-        r.read(&self.content, offset, size)
+        let out = f(&mut r);
+        let seed = r.fork();
+        drop(r);
+        *shared.seed.lock() = Some(seed);
+        out
+    }
+
+    /// `content::Reader::open` of `root` for `read_root_with`, counted.
+    fn open_reader(&self, root: &ObjectKey) -> std::io::Result<content::Reader> {
+        self.cold_reader_opens.fetch_add(1, Ordering::Relaxed);
+        content::Reader::open(&self.content, root)
+    }
+
+    /// Test counter: the readers that the read paths opened from the store
+    /// (a first read of an inode, a new content, a busy reader with no seed
+    /// of that content). A READ that forks the seed does not count.
+    #[doc(hidden)]
+    pub fn test_cold_reader_opens(&self) -> u64 {
+        self.cold_reader_opens.load(Ordering::Relaxed)
     }
 
     /// Test hook: true if the inode of write handle `fh` is still in
@@ -3861,8 +4022,31 @@ impl SliceFsFilesystem {
     /// Keep the request thread of a mount and its stop signal
     /// (`ctl::start_server`), for [`Self::stop_ctl`].
     pub(crate) fn set_ctl_thread(&self, h: std::thread::JoinHandle<()>, stop: Arc<crate::stop::StopSignal>) {
+        let first = self.ctl_signal.set(Arc::clone(&stop)).is_ok();
         let old = self.ctl_thread.lock().replace((h, stop));
-        debug_assert!(old.is_none(), "one request thread per file system");
+        debug_assert!(first && old.is_none(), "one request thread per file system");
+    }
+
+    /// The state of the request thread of this mount (the `ctl/` server).
+    /// `None` when this file system never started a request thread
+    /// (`ctl::start_server` was not called: a read-only mount, a file
+    /// system of a test or a tool). Else [`CtlState::Running`] until the
+    /// stop of [`Self::stop_ctl`] is set, [`CtlState::Stopping`] from the
+    /// stop until the join has ended, and [`CtlState::Stopped`] after the
+    /// join. When `stop_ctl` runs on the request thread itself it does not
+    /// join, so the state stays `Stopping`. A program that embeds SliceFS
+    /// can read it to see that a request still runs during an unmount. The
+    /// read takes no lock (an atomic flag), so it can be called with any
+    /// lock held, the commit gate too.
+    pub fn ctl_state(&self) -> Option<CtlState> {
+        let signal = self.ctl_signal.get()?;
+        Some(if self.ctl_joined.load(Ordering::SeqCst) {
+            CtlState::Stopped
+        } else if signal.is_stopped() {
+            CtlState::Stopping
+        } else {
+            CtlState::Running
+        })
     }
 
     /// Stop the request thread of `ctl::start_server`, if any, and join it.
@@ -3887,6 +4071,7 @@ impl SliceFsFilesystem {
         if h.join().is_err() {
             eprintln!("[{}][CTL] the request thread ended with a panic", ts());
         }
+        self.ctl_joined.store(true, Ordering::SeqCst);
     }
 
     /// The end of a mount (the FUSE `destroy` callback): stop and join the
@@ -4071,10 +4256,16 @@ impl SliceFsFilesystem {
     /// (the insert rule), so this is the content a settle would give. A
     /// read runs no stream step and never waits for the step token.
     ///
-    /// Used by integration tests to bypass the FUSE request/reply layer.
-    pub fn test_read(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
+    /// The reply of a committed file (no open write handle) is the pooled
+    /// slices of `content::Reader::read_into` ([`Self::read_root_out`]), so
+    /// at most `content::READ_INTO_MAX` bytes: more than the largest FUSE
+    /// READ. A file with an open write handle (stream or overlay) composes
+    /// its bytes in one owned buffer, as one segment of the `ReadOut`. This
+    /// is the one place that chooses between the two; the FUSE callback
+    /// sends any `ReadOut` with `data_iov`.
+    fn read_reply(&self, ino: u64, offset: u64, size: u32) -> Result<ReadOut, i32> {
         if let Some(v) = self.served() {
-            return v.fs().test_read(ino, offset, size);
+            return v.fs().read_reply(ino, offset, size);
         }
         // Check for open write handles on this inode (cross-handle read support).
         enum WriterSnapshot {
@@ -4129,7 +4320,7 @@ impl SliceFsFilesystem {
             Some(WriterSnapshot::Streaming { clone, streamed, size: logical, parts }) => {
                 let end = offset.saturating_add(size as u64).min(logical);
                 if offset >= end {
-                    return Ok(Vec::new());
+                    return Ok(ReadOut::from_vec(Vec::new()));
                 }
                 let mut out = match clone {
                     // Uncommitted content: finish a clone of the writer to get a root.
@@ -4146,7 +4337,7 @@ impl SliceFsFilesystem {
                     let at = (o - offset) as usize;
                     out[at..at + bytes.len()].copy_from_slice(&bytes);
                 }
-                return Ok(out);
+                return Ok(ReadOut::from_vec(out));
             }
             Some(WriterSnapshot::Overlay(view)) => {
                 // Base bytes, zeros and the extent parts: memory O(request).
@@ -4154,17 +4345,35 @@ impl SliceFsFilesystem {
                 return view.read(|o, n| match &base {
                     Some(k) => self.read_root(ino, k, o, n),
                     None => Ok(Vec::new()),
-                }).map_err(|_| libc::EIO);
+                }).map(ReadOut::from_vec).map_err(|_| libc::EIO);
             }
             None => {
                 // Fall back to committed manifest
                 let manifest = self.meta.get_manifest(ino).map_err(|_| libc::EIO)?;
-                if manifest.is_empty() { return Ok(vec![]); }
+                if manifest.is_empty() { return Ok(ReadOut::from_vec(Vec::new())); }
                 manifest[0]
             }
         };
 
-        self.read_root(ino, &root, offset, size as usize).map_err(|_| libc::EIO)
+        self.read_root_out(ino, &root, offset, size as usize).map_err(|_| libc::EIO)
+    }
+
+    /// [`Self::read_reply`] as one `Vec`, for tests that bypass the FUSE
+    /// request/reply layer. A committed reply is at most
+    /// `content::READ_INTO_MAX` bytes, so a larger request reads on in
+    /// windows of that size, as one call did before the pooled reply.
+    pub fn test_read(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
+        let mut out = Vec::new();
+        loop {
+            let want = size - out.len() as u32;
+            let part = self.read_reply(ino, offset + out.len() as u64, want)?;
+            for s in part.io_slices() {
+                out.extend_from_slice(&s);
+            }
+            if part.len() != content::READ_INTO_MAX || part.len() as u32 == want {
+                return Ok(out);
+            }
+        }
     }
 
     /// [`SliceFsFilesystem::test_read`] through the handle `fh`: on a following
@@ -4175,6 +4384,17 @@ impl SliceFsFilesystem {
         match self.served_by(fh, false) {
             Some(v) => v.fs().test_read(ino, offset, size),
             None => self.test_read(ino, offset, size),
+        }
+    }
+
+    /// [`Self::read_handle`] as the FUSE READ callback needs it: the bytes
+    /// stay in the buffers of the read (see [`Self::read_reply`] for which
+    /// reply is pooled slices and which is one owned buffer). They go back
+    /// to their pool when the `ReadOut` drops, after the reply is sent.
+    pub fn read_handle_reply(&self, ino: u64, fh: u64, offset: u64, size: u32) -> Result<ReadOut, i32> {
+        match self.served_by(fh, false) {
+            Some(v) => v.fs().read_reply(ino, offset, size),
+            None => self.read_reply(ino, offset, size),
         }
     }
 
@@ -4536,7 +4756,14 @@ impl SliceFsFilesystem {
             // has linked `ino` holds it until its record is appended
             // (`new_entry`): so this change's record comes after it (WR-03,
             // D-08). The caller holds no stripe (stripes rank before cells).
-            let ns = self.ns.lock(&[ino]);
+            // A held stripe is a wait: the pause point shows it to a test.
+            let ns = match self.ns.try_lock(&[ino]) {
+                Some(ns) => ns,
+                None => {
+                    self.pause(Pause::SizeStripeWait);
+                    self.ns.lock(&[ino])
+                }
+            };
             // Case A: the inode has an open write state (also one that its
             // last release is still storing). The stripe is released before
             // the cell lock: the change can wait for steps.
@@ -5998,6 +6225,17 @@ mod tests {
         let meta = DictMetadataStore::new(io.clone());
         let fs = SliceFsFilesystem::new(meta, io, None);
         (fs, dir)
+    }
+
+    /// The unmount line: the codec counters first (ab.sh and the flusher
+    /// test read that prefix), then the buffer counters, on one line.
+    #[test]
+    fn the_pools_line_shows_the_codecs_and_the_buffers() {
+        let (fs, _dir) = fresh_fs();
+        let line = fs.pools_line();
+        assert!(line.starts_with("pools: compress hits="), "{line}");
+        assert!(line.contains(" buffers hits=") && line.contains("held_bytes="), "{line}");
+        assert!(!line.contains('\n'), "{line}");
     }
 
     /// A step in flight that never ends, inside a scope whose deadline has
@@ -7864,7 +8102,7 @@ mod tests {
             let (seen, msg, go) = match at {
                 Pause::SizeClaimed => (&s_seen, "s-claimed", &go_s_rx),
                 Pause::FieldsStriped => (&f_seen, "f-armed", &go_f_rx),
-                Pause::CommitGateWait | Pause::CommitGateReleased => return,
+                Pause::SizeStripeWait | Pause::CommitGateWait | Pause::CommitGateReleased => return,
             };
             if !seen.swap(true, Ordering::SeqCst) {
                 hook_tx.lock().unwrap().send(msg).unwrap();

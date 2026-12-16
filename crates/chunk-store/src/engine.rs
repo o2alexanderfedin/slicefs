@@ -55,6 +55,7 @@ const LOST: &str = "the lease of the store is lost, so it writes no more; open t
 const HOLD_LOST: &str = "the hold on this commit is lost, so the collector may have freed its data; open the commit again";
 
 /// The text of a call that needs the writer, on a hash-only front.
+const HASH_ONLY_BATCH: &str = "a hash-only chunk store has no batched read: it reads one kept object at a time";
 const HASH_ONLY: &str = "a hash-only chunk store has no writer: it does not publish, commit or write to the store";
 
 /// Options of a front.
@@ -148,6 +149,48 @@ pub struct ChunkStore {
     put_bytes: AtomicU64,
     /// `put_bytes` at the last sync that was logged (`LOG_SYNCS`).
     logged_bytes: AtomicU64,
+    /// The work of the file READs (`read_counters`).
+    reads: ReadCounters,
+}
+
+/// The work of the file READs of a front since it was made (see
+/// [`ChunkStore::read_counters`]): for tests that bound the syscalls and the
+/// copies of a READ.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadCounts {
+    /// Calls of `FileReader::read_into` that read bytes.
+    pub reads: u64,
+    /// Preads of pack bytes.
+    pub preads: u64,
+    /// Bytes that preads put into extent buffers.
+    pub extent_bytes: u64,
+    /// Bytes written into decode buffers (decompressed chunks, copies from
+    /// the packs in RAM of a writer).
+    pub decoded_bytes: u64,
+    /// Bytes copied into the own buffer of a reply.
+    pub copied_bytes: u64,
+    /// Bytes copied into the slot of a reader.
+    pub slot_bytes: u64,
+    /// Manifest nodes that readers loaded from the store.
+    pub node_loads: u64,
+}
+
+/// The counters of [`ReadCounts`]: one relaxed add per field and READ.
+#[derive(Default)]
+struct ReadCounters([AtomicU64; 7]);
+
+impl ReadCounters {
+    fn add(&self, c: &ReadCounts) {
+        let v = [c.reads, c.preads, c.extent_bytes, c.decoded_bytes, c.copied_bytes, c.slot_bytes, c.node_loads];
+        for (a, n) in self.0.iter().zip(v) {
+            a.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    fn get(&self) -> ReadCounts {
+        let [reads, preads, extent_bytes, decoded_bytes, copied_bytes, slot_bytes, node_loads] = self.0.each_ref().map(|a| a.load(Ordering::Relaxed));
+        ReadCounts { reads, preads, extent_bytes, decoded_bytes, copied_bytes, slot_bytes, node_loads }
+    }
 }
 
 /// What a front has put since it was made (see [`ChunkStore::put_counts`]).
@@ -426,6 +469,7 @@ impl ChunkStore {
             puts: AtomicU64::new(0),
             put_bytes: AtomicU64::new(0),
             logged_bytes: AtomicU64::new(0),
+            reads: ReadCounters::default(),
         }
     }
 
@@ -618,6 +662,17 @@ impl ChunkStore {
         PutCounts { puts: self.puts.load(Ordering::Relaxed), bytes: self.put_bytes.load(Ordering::Relaxed) }
     }
 
+    /// The work of the file READs of this front (test counters).
+    #[doc(hidden)]
+    pub fn read_counters(&self) -> ReadCounts {
+        self.reads.get()
+    }
+
+    /// Adds the work of one READ to [`ChunkStore::read_counters`].
+    pub(crate) fn note_read(&self, c: &ReadCounts) {
+        self.reads.add(c);
+    }
+
     /// Whether a GC runs on this front. The front has none: the collector of
     /// the engine (`storage_engine::collect`, run by `slicefs gc` and by the
     /// mount thread) is safe beside the front by the leases and the holds of the
@@ -636,6 +691,25 @@ impl ChunkStore {
             Engine::Write(_) => self.with_writer(|w| w.get(id)),
             Engine::Read(r) => r.get(id).map_err(read_err),
             Engine::HashOnly(h) => h.read(id),
+        }
+    }
+
+    /// The bytes of `ids` in one batch, in pooled buffers of the store, in
+    /// the order of the ids: near objects of one pack are one read of at most
+    /// `limit` stored bytes. The batch reads and holds the stored bytes of
+    /// its objects plus at most `read_gap` (64 KiB) of bytes between them, and
+    /// the decoded bytes of its compressed objects. The caller bounds the
+    /// bytes of the batch with `ids`. Errors as [`ChunkStore::read`].
+    pub fn read_many_into(&self, ids: &[ObjectId], limit: u64) -> Result<storage_engine::Fetched> {
+        assert_none_at_least(Rank::Store);
+        crate::note_progress();
+        for id in ids {
+            hasher_by_tag(id.tag()).ok_or(Error::UnknownHash(*id))?;
+        }
+        match &self.engine {
+            Engine::Write(_) => self.with_writer(|w| w.get_many_into(ids, limit)),
+            Engine::Read(r) => r.get_many_into(ids, limit).map_err(read_err),
+            Engine::HashOnly(_) => Err(Error::Io(io::Error::other(HASH_ONLY_BATCH))),
         }
     }
 
@@ -788,6 +862,12 @@ impl ChunkStore {
     /// was opened through an `App`, the codecs of the `App`.
     pub fn codecs(&self) -> Arc<storage_engine::Codecs> {
         Arc::clone(&self.store.codecs)
+    }
+
+    /// The read buffers of the engine store of this front: for a store that
+    /// was opened through an `App`, the buffers of the `App`.
+    pub fn buffers(&self) -> Arc<storage_engine::Buffers> {
+        Arc::clone(&self.store.buffers)
     }
 
     /// A run of zeros of the largest chunk of the profile, and its ID for the
@@ -1046,5 +1126,42 @@ mod tests {
         let r = ChunkStore::new(mem_store(&m, dir.path()), Options { read_only: true, ..opts }).unwrap();
         let mut back = FileReader::open(&r, key).unwrap();
         assert_eq!(back.read(&r, 0, data.len()).unwrap(), data);
+    }
+
+    /// One batch through both engines gives the bytes of `read` for each id,
+    /// in the order of the ids; an id of a hash that this build does not know
+    /// is `UnknownHash`.
+    #[test]
+    fn chunk_store_read_many_into_matches_read() {
+        let _dog = watchdog("chunk_store_read_many_into_matches_read", Duration::from_secs(120));
+        let dir = tempfile::tempdir().unwrap();
+        let m = Arc::new(MemShared::new());
+        let opts = Options { scratch: Some(dir.path().join("w")), ..Options::default() };
+        let w = ChunkStore::on_mem(m.clone(), opts).unwrap();
+        let datas: Vec<Vec<u8>> = (0..12u64)
+            .map(|k| match k % 3 {
+                0 => xorshift(8 * KIB, k + 1),
+                1 => b"compressible text ".repeat(400 + k as usize),
+                _ => xorshift(100, k + 1),
+            })
+            .collect();
+        let mut ids: Vec<ObjectId> = datas.iter().map(|d| w.put(d).unwrap()).collect();
+        w.sync().unwrap();
+        // One more in the open pack of the writer, and a repeated id.
+        ids.push(w.put(b"not synced").unwrap());
+        ids.push(ids[0]);
+        let r = ChunkStore::read_only(mem_store(&m, &dir.path().join("r")), w.hasher, w.profile).unwrap();
+        let synced = &ids[..12];
+        for (front, ids) in [(&w, &ids[..]), (&r, synced)] {
+            let f = front.read_many_into(ids, 1 << 20).unwrap();
+            assert_eq!(f.len(), ids.len());
+            for (k, id) in ids.iter().enumerate() {
+                assert_eq!(f.bytes(k), &front.read(id).unwrap()[..], "id {k}");
+            }
+            let other = ObjectId([0xEE; ID_LEN]);
+            assert!(hasher_by_tag(other.tag()).is_none(), "a tag that no hasher has");
+            let e = front.read_many_into(&[ids[0], other], 1 << 20).unwrap_err();
+            assert!(matches!(e, Error::UnknownHash(x) if x == other), "{e}");
+        }
     }
 }

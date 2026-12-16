@@ -60,6 +60,17 @@ impl Response for ResponseSlice<'_> {
     }
 }
 
+/// A reply whose payload is the given slices, in order, with no out struct
+/// (the data of a READ from many buffers). No slices, or only empty ones, is a
+/// reply with no payload
+pub(crate) struct ResponseSlices<'a>(pub(crate) &'a [IoSlice<'a>]);
+
+impl Response for ResponseSlices<'_> {
+    fn payload(&self) -> &'_ [IoSlice<'_>] {
+        self.0
+    }
+}
+
 pub(crate) struct ResponseEmpty;
 
 impl Response for ResponseEmpty {
@@ -669,6 +680,38 @@ mod test {
             vec![
                 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
                 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef,
+            ],
+        );
+    }
+
+    /// The slices go out in order after the header, and the length in the
+    /// header counts all of them, as for one buffer with the same bytes
+    #[test]
+    fn reply_data_iov() {
+        let parts = [
+            IoSlice::new(&[0xde, 0xad]),
+            IoSlice::new(&[]),
+            IoSlice::new(&[0xbe, 0xef]),
+        ];
+        let r = ResponseSlices(&parts);
+        assert_eq!(
+            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
+            vec![
+                0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
+                0x00, 0x00, 0xde, 0xad, 0xbe, 0xef,
+            ],
+        );
+    }
+
+    /// No slices: only the header, with the length of the header
+    #[test]
+    fn reply_data_iov_empty() {
+        let r = ResponseSlices(&[]);
+        assert_eq!(
+            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
+            vec![
+                0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
+                0x00, 0x00,
             ],
         );
     }

@@ -30,7 +30,7 @@ use crate::util::ts;
 use crate::handlers::{
     handle_create, handle_fsyncdir, handle_getattr, handle_getlk,
     handle_getxattr, handle_link, handle_listxattr, handle_lookup, handle_mkdir,
-    handle_mknod, handle_open, handle_read_fh, handle_readlink,
+    handle_mknod, handle_open, handle_read_reply, handle_readlink,
     handle_release, handle_removexattr, handle_rename, handle_rmdir, handle_setattr,
     handle_setxattr_flags, handle_statfs, handle_symlink, handle_unlink, handle_write_admitted, write_name,
     flush_once, fsync_wal, AttrResult, CreateResult, DataResult, EmptyResult, EntryResult, Fails,
@@ -464,10 +464,12 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] read: ENTRY ino={}, fh={}, offset={}, size={}, flags={:#x}", ts(), ino, fh, offset, size, flags);
-            match serve(&fs, || handle_read_fh(&fs, ino, fh, offset, size)) {
-                DataResult::Ok(data) => {
-                    fuse_trace!("[{}][FUSE] read: EXIT ino={}, fh={} -> ok, {} bytes returned", ts(), ino, fh, data.len());
-                    reply.data(&data);
+            match serve(&fs, || handle_read_reply(&fs, ino, fh, offset, size)) {
+                DataResult::Ok(out) => {
+                    fuse_trace!("[{}][FUSE] read: EXIT ino={}, fh={} -> ok, {} bytes returned", ts(), ino, fh, out.len());
+                    // One reply from the slices of the read buffers; they go
+                    // back to their pool when `out` drops, after the send.
+                    reply.data_iov(&out.io_slices());
                 }
                 DataResult::Error(e) => {
                     fuse_trace!("[{}][FUSE] read: EXIT ino={}, fh={} -> error {}", ts(), ino, fh, e);
@@ -1382,15 +1384,33 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(fs.test_flusher_running(), "the flusher runs");
-        let mut mfs = MountedFs::new(Arc::clone(&fs), Some(Pool::new(2).unwrap()));
+        // The pool is on a clock of its own: the drain of destroy waits in
+        // slices of it, so the clock shows when the drain is in its wait. The
+        // clock does not move, and only the pool reads it.
+        let pool_clock = storage_engine::ManualClock::new();
+        let pool = Pool::with_clock(2, pool_clock.clone()).unwrap();
+        let mut mfs = MountedFs::new(Arc::clone(&fs), Some(pool));
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let (s, f) = (Arc::clone(&seen), Arc::clone(&fs));
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (s, f, r) = (Arc::clone(&seen), Arc::clone(&fs), Arc::clone(&released));
+        // The job stays in flight until the test sees the drain wait for it.
         mfs.run(0, move || {
-            // real time: fixed wait (#466): keeps the job in flight while destroy drains; needs an event for "destroy waits"
-            std::thread::sleep(Duration::from_millis(100));
+            let got = release_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            r.store(got, std::sync::atomic::Ordering::SeqCst);
             s.lock().unwrap().push((f.is_shut_down(), f.test_flusher_running()));
         });
-        Filesystem::destroy(&mut mfs);
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| Filesystem::destroy(&mut mfs));
+            let t = Instant::now();
+            while pool_clock.next_deadline().is_none() {
+                assert!(t.elapsed() < Duration::from_secs(5), "the drain of destroy did not start its wait");
+                std::thread::yield_now();
+            }
+            release_tx.send(()).unwrap();
+            h.join().unwrap();
+        });
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst), "the job got the release, not the end of its bound");
         assert_eq!(
             *seen.lock().unwrap(),
             vec![(false, true)],

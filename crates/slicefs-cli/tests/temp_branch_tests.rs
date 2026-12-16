@@ -550,7 +550,7 @@ fn spawn_temp_mount(dir: &Path, store: &Path, hash: &str) -> Child {
             let _ = child.wait();
             panic!("the child was not ready after {LIMIT:?}");
         }
-        // real time: fixed wait (other-process): the pause of a poll for the READY line of the child process
+        // real time: event poll: the READY line of the child process
         std::thread::sleep(Duration::from_millis(50));
     }
 }

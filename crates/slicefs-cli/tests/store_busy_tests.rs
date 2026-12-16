@@ -51,6 +51,9 @@ const PACK: usize = 4 * MIB;
 /// Pieces of one MiB, more than the open pack can take: the writes meet it.
 const PIECES: usize = PACK / MIB + 6;
 const WAIT: Duration = Duration::from_secs(60);
+/// The real-time bound of the wait for the two held uploads (below `WAIT`,
+/// so the test fails with a message before the watchdog aborts).
+const HELD_WAIT: Duration = Duration::from_secs(30);
 /// The step of the manual clock: the first pause of a busy retry.
 const STEP: Duration = PAUSE_MIN;
 /// The most virtual time that a test lets pass while it waits for a result.
@@ -89,7 +92,7 @@ fn rig() -> Rig {
 fn watchdog() -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     thread::spawn(move || {
-        // real time: fixed wait (watchdog): the real-time bound of a test that hangs
+        // real time: watchdog: the real-time bound of a test that hangs
         if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(WAIT) {
             eprintln!("store_busy_tests watchdog: no finish after {} s", WAIT.as_secs());
             std::process::abort();
@@ -180,8 +183,10 @@ fn slow_disk<'s>(r: &'s Rig, s: &'s thread::Scope<'s, '_>, stop: &'s AtomicBool)
     }
     // The first two packs take the two free slots: no wait on the clock. The
     // hold has no real-time cap: the two uploads stay parked until the test
-    // frees the disk. A hang here ends at the watchdog.
+    // frees the disk.
+    let t = Instant::now();
     while r.mem.held_writes() < 2 {
+        assert!(t.elapsed() < HELD_WAIT, "the two uploads did not reach the held disk");
         // real time: event poll: the held-writes count of the test backend (no event)
         thread::sleep(Duration::from_millis(2));
     }

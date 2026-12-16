@@ -48,10 +48,12 @@ pub enum ReaddirResult {
     Error(i32),
 }
 
-/// Result for `read` / `readlink` — returns raw bytes on success.
+/// Result for `read` / `readlink` — returns raw bytes on success: one
+/// `Vec` by default, or the pooled slices of a READ
+/// ([`handle_read_reply`]).
 #[derive(Debug)]
-pub enum DataResult {
-    Ok(Vec<u8>),
+pub enum DataResult<T = Vec<u8>> {
+    Ok(T),
     Error(i32),
 }
 
@@ -148,7 +150,7 @@ impl Fails for ReaddirResult {
         ReaddirResult::Error(errno)
     }
 }
-impl Fails for DataResult {
+impl<T> Fails for DataResult<T> {
     fn fails(errno: i32) -> Self {
         DataResult::Error(errno)
     }
@@ -280,6 +282,23 @@ pub fn handle_read_fh(
 ) -> DataResult {
     match fs.read_handle(ino, fh, offset, size) {
         Ok(data) => DataResult::Ok(data),
+        Err(errno) => DataResult::Error(errno),
+    }
+}
+
+/// Handle `read` through the handle `fh` as the FUSE callback does: as
+/// [`handle_read_fh`], but the bytes stay in the pooled buffers of the read
+/// (see `SliceFsFilesystem::read_handle_reply`). They go back to their pool
+/// when the `ReadOut` drops, after the reply is sent.
+pub fn handle_read_reply(
+    fs: &SliceFsFilesystem,
+    ino: u64,
+    fh: u64,
+    offset: u64,
+    size: u32,
+) -> DataResult<chunk_store::ReadOut> {
+    match fs.read_handle_reply(ino, fh, offset, size) {
+        Ok(out) => DataResult::Ok(out),
         Err(errno) => DataResult::Error(errno),
     }
 }
@@ -1502,6 +1521,65 @@ mod tests {
     fn test_handle_read_of_a_missing_inode_is_an_error() {
         let (fs, _dir) = fresh_fs();
         assert!(matches!(handle_read(&fs, 999_999, 0, 16), DataResult::Error(e) if e != 0));
+    }
+
+    /// The pooled reply of the FUSE callback has the bytes of the `Vec`
+    /// reply and of the model: for a committed file (slices of the read
+    /// buffers), a file being streamed and a committed file with an open
+    /// overlay (one owned buffer), at offsets across chunks and past the end.
+    #[test]
+    fn handle_read_reply_gives_the_bytes_of_handle_read() {
+        let (fs, _dir) = fresh_fs();
+        // Noise (stored as it is) then text (compressed): both kinds of chunk.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut data: Vec<u8> = (0..200_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        data.extend(b"the quick brown fox jumps over the lazy dog. ".iter().cycle().take(150_000));
+
+        let (committed, fh) = fs.test_create(1, "c.bin", 0o644, 0, 0, 0).unwrap();
+        fs.test_write(fh, 0, &data).unwrap();
+        fs.test_release_full(committed, fh).unwrap();
+        let (streamed, sfh) = fs.test_create(1, "s.bin", 0o644, 0, 0, 0).unwrap();
+        fs.test_write(sfh, 0, &data[..120_000]).unwrap();
+        let (overlaid, ofh) = fs.test_create(1, "o.bin", 0o644, 0, 0, 0).unwrap();
+        fs.test_write(ofh, 0, &data).unwrap();
+        fs.test_release_full(overlaid, ofh).unwrap();
+        let OpenResult::Ok(ofh, true) = handle_open(&fs, overlaid, libc::O_RDWR) else {
+            panic!("open o.bin for writing");
+        };
+        fs.test_write(ofh, 150_000, &[7u8; 40_000]).unwrap();
+        let mut patched = data.clone();
+        patched[150_000..190_000].fill(7);
+
+        let len = data.len() as u64;
+        let files = [(committed, 0, &data[..]), (streamed, sfh, &data[..120_000]), (overlaid, ofh, &patched[..])];
+        for (ino, fh, model) in files {
+            for offset in [0, 1, 4095, 100_003, 199_990, len - 10, len, len + 5] {
+                for size in [0u32, 1, 4096, 65_536, 131_072] {
+                    let from = (offset as usize).min(model.len());
+                    let want = &model[from..(from + size as usize).min(model.len())];
+                    match handle_read_fh(&fs, ino, fh, offset, size) {
+                        DataResult::Ok(v) => assert!(v == want, "handle_read_fh {ino} at {offset}, size {size}"),
+                        DataResult::Error(e) => panic!("handle_read_fh {ino} at {offset}: {e}"),
+                    }
+                    match handle_read_reply(&fs, ino, fh, offset, size) {
+                        DataResult::Ok(out) => {
+                            assert_eq!(out.len(), want.len(), "ino {ino} at {offset}, size {size}");
+                            assert!(out.to_vec() == want, "ino {ino} at {offset}, size {size}");
+                        }
+                        DataResult::Error(e) => panic!("handle_read_reply {ino} at {offset}: {e}"),
+                    }
+                }
+            }
+        }
+        assert!(fs.test_is_streaming(sfh), "s.bin is read while it streams");
+        assert!(matches!(handle_read_reply(&fs, 999_999, 0, 0, 16), DataResult::Error(e) if e != 0));
     }
 
     // ── handle_removexattr ────────────────────────────────────────────────────

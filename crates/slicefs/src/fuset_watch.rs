@@ -141,7 +141,7 @@ mod tests {
         std::thread::spawn(move || {
             let _ = tx.send(h.join().unwrap());
         });
-        // real time: fixed wait (watchdog): the real-time bound of a stop that waits for a poll
+        // real time: watchdog: the real-time bound of a stop that waits for a poll
         let seen = rx.recv_timeout(Duration::from_secs(5)).expect("the watcher ends with no move of the clock");
         assert!(seen, "the root is mounted");
         assert_eq!(storage_engine::Clock::now(&*manual), Duration::ZERO, "the stop used no time of the clock");

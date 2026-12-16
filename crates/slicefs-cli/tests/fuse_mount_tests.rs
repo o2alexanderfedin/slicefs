@@ -67,23 +67,26 @@ fn fuse_available(test: &str) -> bool {
 /// Wait until this container is 45 s old (see `scripts/docker-linux-test/run.sh`:
 /// OrbStack holds the mounts of a brand-new container for a short time, which
 /// keeps the FUSE connection open after the unmount). PID 1 is the init of
-/// the container (or of the host, where this returns at once). Bounded by 45 s.
+/// the container (or of the host, where this returns at once). Polls the age
+/// from `/proc/uptime` every `AGE_POLL`; fails after 60 s.
 fn wait_container_age() {
+    const AGE_POLL: Duration = Duration::from_millis(200);
     let Ok(stat) = fs::read_to_string("/proc/1/stat") else { return };
-    let Ok(uptime) = fs::read_to_string("/proc/uptime") else { return };
     // The fields after the command name: field 22 (starttime) is index 19 there.
     let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else { return };
     let Some(start_ticks) = rest.split_whitespace().nth(19).and_then(|v| v.parse::<f64>().ok()) else { return };
-    let Some(up) = uptime.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()) else { return };
     // SAFETY: sysconf has no preconditions.
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
     if hz <= 0.0 {
         return;
     }
-    let age = up - start_ticks / hz;
-    if age < 45.0 {
-        // real time: fixed wait (other-process): the container must be 45 s old before a FUSE mount (OrbStack holds new mounts)
-        thread::sleep(Duration::from_secs_f64((45.0 - age).min(45.0)));
+    // The age in seconds, from a new read of /proc/uptime; None when it does not parse.
+    let age = || Some(fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse::<f64>().ok()? - start_ticks / hz);
+    let t = Instant::now();
+    while age().is_some_and(|a| a < 45.0) {
+        assert!(t.elapsed() < Duration::from_secs(60), "the container did not reach an age of 45 s");
+        // real time: event poll: the age of the container (/proc/uptime) reaches 45 s (OrbStack holds new mounts)
+        thread::sleep(AGE_POLL);
     }
 }
 
@@ -175,7 +178,7 @@ impl Mounted {
             }
             // EBUSY just after the last close: try again, bounded.
             assert!(Instant::now() < deadline, "cannot unmount {}", mp.display());
-            // real time: fixed wait (other-process): the pause of an unmount retry while the FUSE mount is busy (EBUSY)
+            // real time: event poll: the FUSE mount is no longer busy (EBUSY) and the unmount works
             thread::sleep(Duration::from_millis(50));
         }
         let r = self

@@ -6,11 +6,13 @@ and the limits of a store. The design source of the limits is
 
 ## Status
 
-- SliceFS is a preview. The store format can change until the format
-  freeze ([#156](https://github.com/o2alexanderfedin/slicefs/issues/156)).
-- There is no backward compatibility of stores. This release reads and
-  writes store format 11 only. It refuses a store of an older format and
-  changes nothing in it. See [Upgrade a store](upgrade.md).
+- Store format 11 is frozen. Each later release reads a store
+  of format 11 that `v2.6.0` made, or converts it with a documented command
+  ([#156](https://github.com/o2alexanderfedin/slicefs/issues/156)). See
+  [Stability](../design/store-format.md#stability).
+- This release reads and writes store format 11 only. It refuses a store of
+  a format before 11 and changes nothing in it. See
+  [Upgrade a store](upgrade.md).
 - There is no migration tool. The issue for a tool
   ([#155](https://github.com/o2alexanderfedin/slicefs/issues/155)) is
   closed with no tool. Keep a copy of your files outside the store.

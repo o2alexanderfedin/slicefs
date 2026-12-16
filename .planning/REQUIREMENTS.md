@@ -8,9 +8,9 @@
 
 ### Format stability (#156)
 
-- [ ] **FMT-01**: A format-11 fixture store (made by `v2.6.0`: files, a tag, a branch, a pack) is checked in. CI mounts it read-only on each PR, and its file bytes and hashes match a stored manifest.
-- [ ] **FMT-02**: A release that cannot read format 11 fails CI. Each format change after 11 comes with a read path or a conversion and a test against the fixture.
-- [ ] **FMT-03**: `docs/design/store-format.md` has a "Stability" section (frozen format number 11, release `v2.6.0`, the promise). The README "preview" note is replaced with the promise.
+- [x] **FMT-01**: A format-11 fixture store (made by `v2.6.0`: files, a tag, a branch, a pack) is checked in. CI mounts it read-only on each PR, and its file bytes and hashes match a stored manifest.
+- [x] **FMT-02**: A release that cannot read format 11 fails CI. Each format change after 11 comes with a read path or a conversion and a test against the fixture.
+- [x] **FMT-03**: `docs/design/store-format.md` has a "Stability" section (frozen format number 11, release `v2.6.0`, the promise). The README "preview" note is replaced with the promise.
 
 ### Seed CLI (#623, #622)
 
@@ -52,9 +52,9 @@
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| FMT-01 | Phase 52 | Pending |
-| FMT-02 | Phase 52 | Pending |
-| FMT-03 | Phase 52 | Pending |
+| FMT-01 | Phase 52 | Complete |
+| FMT-02 | Phase 52 | Complete |
+| FMT-03 | Phase 52 | Complete |
 | CLI-01 | Phase 53 | Complete |
 | CLI-02 | Phase 53 | Complete |
 | CLI-03 | Phase 53 | Complete |

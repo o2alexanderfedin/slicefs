@@ -1511,11 +1511,14 @@ fn a_create_in_a_new_directory_waits_for_its_mkdir_record() {
 /// so its `Setattr` record comes after the `Create` record of a create that
 /// has linked the name but not yet logged it. Replay then gives the size
 /// the live mount showed; it skips a `Setattr` of an inode that does not
-/// exist yet.
+/// exist yet. The test releases the create when the size change waits for
+/// the stripe (`Pause::SizeStripeWait`); a size change that ends first
+/// fails it. No fixed wait.
 #[test]
 fn a_size_change_of_a_new_file_comes_after_its_create_record() {
+    use slicefs_cli::filesystem::Pause;
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     const ROOT: u64 = 1;
     const LIMIT: Duration = Duration::from_secs(5);
     let dir = TempDir::new().unwrap();
@@ -1536,20 +1539,32 @@ fn a_size_change_of_a_new_file_comes_after_its_create_record() {
             let a = sc.spawn(move || create(fs, ROOT, "f"));
             parked.recv_timeout(LIMIT).expect("the create must park after the link");
             let f = fs.test_lookup(ROOT, "f").expect("the new name is found during the park").0;
-            let b = sc.spawn(move || h::handle_setattr(fs, f, None, None, None, Some(4096), None, None, None));
-            // Without the stripe the size change is applied (and logged)
-            // during the park; with it, it waits. Look for at most 2 s.
-            let t0 = Instant::now();
-            while fs.meta().get_inode(f).unwrap().size == 0 && t0.elapsed() < Duration::from_secs(2) {
-                // real time: event poll: the size change of the other thread (no event; the test checks that it waits for the park)
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            release_tx.send(()).unwrap();
+            // The first event of the size change: it waits for the stripe
+            // that the parked create holds, or (without the stripe, or with
+            // a stripe that the create gave back before its record) it ends
+            // and logs during the park.
+            let (event_tx, event) = mpsc::channel::<&str>();
+            let wait_tx = event_tx.clone();
+            fs.test_set_pause_hook(Some(Arc::new(move |at| {
+                if at == Pause::SizeStripeWait {
+                    let _ = wait_tx.send("wait");
+                }
+            })));
+            let b = sc.spawn(move || {
+                let r = h::handle_setattr(fs, f, None, None, None, Some(4096), None, None, None);
+                let _ = event_tx.send("end");
+                r
+            });
+            let first = event.recv_timeout(LIMIT);
+            // After `LIMIT` the hook went on by itself and dropped the receiver.
+            let _ = release_tx.send(());
+            assert_eq!(first, Ok("wait"), "the size change must wait for the stripe of the parked create");
             let (f2, fh) = a.join().unwrap();
             assert_eq!(f2, f);
             assert!(matches!(b.join().unwrap(), AttrResult::Ok(_)), "the size change");
             release(fs, f, fh);
             fs.test_set_mkdir_hook(None);
+            fs.test_set_pause_hook(None);
             fs.meta().flush_wal().unwrap();
             dump(fs)
         });

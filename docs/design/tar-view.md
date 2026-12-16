@@ -263,8 +263,11 @@ The mount refuses these cases, with exit status 1, and writes nothing:
 
 ## Questions of the owner and their state
 
-The coordinator answered two questions on 2026-12-12. These answers can
-change until the format freeze. The owner can change them.
+The coordinator answered two questions on 2026-12-12. Store format 11 is
+frozen. The golden vectors (the expected bytes of the tests) of
+`crates/slicefs/tests/tar_golden_tests.rs` fix the bytes of version 1 of the
+tar view. Thus these answers stay. A change of an answer needs a version 2
+writer.
 
 - Q-49-1, bytes that are not UTF-8 in pax records: the writer writes a pax
   `hdrcharset=BINARY` record in the same extended header and writes the
