@@ -347,8 +347,8 @@ Median of 3 rounds, MiB/s (daemon CPU ms/MiB in brackets).
   open drops the page cache.
 - Target for cold reads: about 0.5-1.0 ms/MiB of daemon CPU.
 
-**Syscalls and copies per MiB of a cold read (measured, 256 MiB, Linux in
-Docker)**
+**Syscalls (system calls) and copies per MiB of a cold read (measured, 256
+MiB, Linux in Docker)**
 
 The numbers come from `strace -f -c`, attached to all threads of a new daemon.
 The page cache is dropped first. Then `dd bs=1M` reads a file of 256 MiB.
@@ -374,15 +374,16 @@ How the copies are counted:
 - Kernel copies, 3 after: the `pread` into the extent buffer, the reply
   `writev` into the kernel, and the copy to the process that reads.
 - User-space copies after: the `READ COUNTERS` lines of
-  `cargo test -p chunk-store --test read_plan` (plan 54-04). That test reads
-  4 MiB files with 128 KiB READs from a MemShared store in memory. It is not
-  the Docker run.
-  The decoded bytes, the slot bytes and the bytes copied from the slot are
-  each divided by the bytes read. Random: (0 + 103059 + 41381) / 1048576 =
-  0.14. Text: (1048576 + 90857 + 58116) / 1048576 = 1.14.
-- Before, 5 (section 8.3 item 1): the `pread` of each chunk, the copy of the
-  check (`to_vec`, or the decompress into a new `Vec`), the copy into the
-  reply `Vec`, the reply `writev`, and the copy to the process that reads.
+  `cargo test -p chunk-store --test read_plan` (plan 54-04). That test reads 4
+  MiB files with 128 KiB READs (FUSE read requests) from a MemShared store in
+  memory. It is not the Docker run. The decoded bytes, the slot bytes and the
+  bytes copied from the slot are each divided by the bytes read. Random: (0 +
+  103059 + 41381) / 1048576 = 0.14. Text: (1048576 + 90857 + 58116) / 1048576
+  = 1.14.
+- Before, 5 (section 8.3 item 1; counted from the code, not measured): the
+  `pread` of each chunk, the copy of the check (`to_vec`, or the decompression
+  into a new `Vec`), the copy into the reply `Vec`, the reply `writev`, and
+  the copy to the process that reads.
 
 Result against the target (about 24-32 syscalls and 3-4 copies per MiB; about
 160 and 5 before):
@@ -393,18 +394,22 @@ Result against the target (about 24-32 syscalls and 3-4 copies per MiB; about
   each byte counts as one copy.
 - The before rows have 192.3-202.7 syscalls per MiB. This is more than the
   estimate of about 160 in section 8.3.
-- The read plan cut `pread64` from 114.6-118.3 to 16.4-16.9 per MiB, which is
-  about 2 for each READ of 128 KiB. The plan allows 1-2 extents for each pack;
-  the test of plan 54-04 on MemShared shows 1. "Other" fell from 24.7-32.4 to
-  7.3-8.7 (fewer `statx`, `mmap`, `munmap` and `madvise` calls).
+- The read plan cut `pread64` from 114.6-118.3 to 16.4-16.9 per MiB. This is
+  about 2 for each READ of 128 KiB. The plan allows 1-2 extents for each pack.
+  The test of plan 54-04 on MemShared shows 1. The cause of the second
+  `pread64` was not measured. "Other" fell from 24.7-32.4 to 7.3-8.7 (fewer
+  `statx`, `mmap`, `munmap` and `madvise` calls).
+- `pread64` + `read` + `writev` is 37.8 per MiB (random) and 38.4 per MiB
+  (text). These three counts alone miss the target of 24-32.
 - The read plan does not change the rest. `futex` (about 27 per MiB) and
   `poll` (about 5.4 per MiB) are the waits and wake-ups of the daemon threads.
   About 5.4 `read` calls per MiB fail, beside the 8 per MiB that get a
   request. One request and one reply on `/dev/fuse` for each READ is 16 per
   MiB.
-- The host was busy with other builds during the runs. The counts do not
-  depend on the load, and this table gives no time. Phase 55 measures the
-  daemon CPU per MiB.
+- The host was busy with other builds during the runs. The `pread64`, `read`
+  and `writev` counts do not depend on the load. The `futex` and `poll` counts
+  can change from run to run, and each row is one run. This table gives no
+  time. Phase 55 measures the daemon CPU per MiB.
 
 ### 8.2a Where a cold read spends its CPU (measured)
 
