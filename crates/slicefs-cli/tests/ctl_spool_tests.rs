@@ -18,6 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use metadata::names::RefId;
+use metadata::wal::WalConfig;
 use slicefs_cli::filesystem::CtlState;
 use slicefs_cli::mount::{start, Started, StartArgs};
 use slicefs_cli::seed::run_seed;
@@ -305,6 +306,24 @@ fn a_stop_with_no_shutdown_joins_the_server() {
     let started = mount(&store);
     crash(started);
     drop(take_server_lock(&store).expect("server.lock is free after the stop"));
+}
+
+/// The state of the request thread: none on a file system with no mount,
+/// running after the mount start, stopped after `stop_ctl` (also after a
+/// second call).
+#[test]
+fn the_ctl_state_follows_the_request_thread() {
+    let dir = TempDir::new().unwrap();
+    let plain = common::new_fs_with(&dir.path().join("plain"), WalConfig::PerOp);
+    assert_eq!(plain.ctl_state(), None, "no request thread with no mount");
+    let (_dir, store, _main) = seeded();
+    let started = mount(&store);
+    assert_eq!(started.fs.ctl_state(), Some(CtlState::Running));
+    started.fs.stop_ctl();
+    assert_eq!(started.fs.ctl_state(), Some(CtlState::Stopped));
+    started.fs.stop_ctl();
+    assert_eq!(started.fs.ctl_state(), Some(CtlState::Stopped), "a second stop changes nothing");
+    crash(started);
 }
 
 /// Wait up to the deadline until `f` is true.
