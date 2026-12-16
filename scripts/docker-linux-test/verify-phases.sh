@@ -1,6 +1,10 @@
 #!/bin/bash
 # Live-mount checks for the v1.0 human-verification items (phases 03, 04, 05, 06).
 # Runs inside the Docker container. Usage: verify-phases.sh <slicefs-binary>
+. "$(dirname "$0")/seed-flow.sh"
+# Each store is made by store create, its tag base by seed, and its branch main
+# by root clone; the mounts and commands with no --branch use main.
+export SLICEFS_BRANCH=main
 B=$1; PRE=(); R=/tmp/vp; rm -rf $R; mkdir -p $R; F=0
 ok(){ echo "  $1: ok"; }; bad(){ echo "  $1: FAIL ${2:-}"; F=1; }
 # writers <store>: the number of branches that have a writer. The lease of a
@@ -36,7 +40,7 @@ umnt(){ # umnt <mountpoint>: unmount and require the daemon to exit
 echo "== Phase 03: mount of a seeded tree"
 mkdir -p $R/src/subdir; echo "Hello SliceFS" > $R/src/hello.txt; echo "Nested file" > $R/src/subdir/nested.txt
 head -c 65536 /dev/urandom > $R/src/random.bin; chmod 640 $R/src/hello.txt
-$B seed $R/s3 $R/src >/dev/null 2>&1
+seed_flow "$B" $R/s3 $R/src base main >/dev/null 2>&1
 if mnt $R/s3 $R/m3; then
   step ls 10 bash -c "ls -la $R/m3 | grep -q hello.txt && ls $R/m3/subdir | grep -q nested.txt"
   step cat 10 bash -c "[ \"\$(cat $R/m3/hello.txt)\" = 'Hello SliceFS' ] && [ \"\$(cat $R/m3/subdir/nested.txt)\" = 'Nested file' ]"
@@ -45,10 +49,18 @@ if mnt $R/s3 $R/m3; then
   umnt $R/m3; ok unmount
 fi
 
-echo "== FMT-02 (Phase 21.1): an unknown ro_compat flag mounts read-only; an unknown incompat flag is refused"
+echo "== FMT-02 (Phase 21.1): an unknown ro_compat flag makes the store read-only; an unknown incompat flag is refused"
 snap(){ # snap <dir>: every path, then the sha256 of every file, in sorted order
   (cd "$1" && find . -print0 | LC_ALL=C sort -z | tr '\0' '\n' && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum); }
-$B seed $R/sf $R/src --format-line "ro_compat test-ro-feature r-test" >/dev/null 2>&1
+# The flag lines are a hidden test hook of store create. This build can only
+# read a store with the unknown ro_compat flag, so it refuses a seed into it:
+# the store keeps only its header, and has no branch to mount. The Rust tests
+# mount such a store read-only (they make it with a SliceFS that knows the flag).
+$B store create $R/sf --format-line "ro_compat test-ro-feature r-test" >/dev/null 2>&1
+# The first command that reads the branch names makes their empty lock file
+# lock-branch (store create does not make it; a seed made it before). Make it
+# here, so the check below sees only what stats, gc and the seed write.
+timeout -s KILL 20 $B stats $R/sf >/dev/null 2>&1
 snap $R/sf > $R/sf.before
 rm -rf $R/sfc; cp -a $R/sf $R/sfc
 if ! snap $R/sfc | cmp -s - $R/sf.before; then bad tree-check-sees-a-change "(a plain copy differs)"
@@ -58,18 +70,14 @@ if timeout -s KILL 20 $B stats $R/sf >$R/fst.out 2>&1 && grep -q 'ro_compat test
 then ok ro-stats; else bad ro-stats "($(head -c 300 $R/fst.out))"; fi
 if timeout -s KILL 20 $B gc $R/sf >$R/fgc.out 2>&1; then bad ro-gc-refused "(gc ran)"
 elif grep -q test-ro-feature $R/fgc.out; then ok ro-gc-refused; else bad ro-gc-refused "($(head -c 300 $R/fgc.out))"; fi
-if mnt $R/sf $R/mf; then
-  if [ "$(writers $R/sf)" = 0 ]; then ok ro-no-writer; else bad ro-no-writer "(a read-only mount holds a lease)"; fi
-  step ro-cat 10 bash -c "[ \"\$(cat $R/mf/hello.txt)\" = 'Hello SliceFS' ] && diff -r $R/src $R/mf"
-  if timeout 10 touch $R/mf/test 2>$R/err; then bad ro-touch-erofs "(write succeeded)";
-  elif grep -q "Read-only file system" $R/err; then ok ro-touch-erofs; else bad ro-touch-erofs "($(cat $R/err))"; fi
-  if grep -qE 'Mounting read-only: .*test-ro-feature.*r-test' $R/mount.log; then ok ro-line; else bad ro-line "($(tail -3 $R/mount.log | tr '\n' ' '))"; fi
-  umnt $R/mf
-fi
+if timeout -s KILL 20 $B seed $R/sf $R/src --name base >$R/fsd.out 2>&1; then bad ro-seed-refused "(the seed ran)"
+elif grep -q 'test-ro-feature.*can only read' $R/fsd.out; then ok ro-seed-refused; else bad ro-seed-refused "($(head -c 300 $R/fsd.out))"; fi
 snap $R/sf > $R/sf.after
 if cmp -s $R/sf.before $R/sf.after; then ok ro-store-unchanged
 else bad ro-store-unchanged "($(diff $R/sf.before $R/sf.after | grep '^[<>]' | head -5 | tr '\n' ' '))"; fi
-$B seed $R/si $R/src --format-line "incompat test-new-feature r-test" >/dev/null 2>&1
+# This build opens no store with the unknown incompat flag, so the store
+# keeps only its header; the mount must refuse it.
+$B store create $R/si --format-line "incompat test-new-feature r-test" >/dev/null 2>&1
 mkdir -p $R/mi
 timeout -s KILL 20 $B mount --store $R/si $R/mi </dev/null >$R/fmi.out 2>&1; e=$?
 if mountpoint -q $R/mi; then fusermount -u $R/mi 2>/dev/null; bad incompat-refused "(it mounted)"
@@ -77,7 +85,7 @@ elif [ $e -ne 0 ] && grep -q test-new-feature $R/fmi.out && grep -q r-test $R/fm
 else bad incompat-refused "(exit $e: $(head -c 300 $R/fmi.out))"; fi
 
 echo "== Phase 04: end-to-end write session, survives remount"
-$B seed $R/s4 $R/src >/dev/null 2>&1
+seed_flow "$B" $R/s4 $R/src base main >/dev/null 2>&1
 if mnt $R/s4 $R/m4; then
   step echo-cat 10 bash -c "echo hello > $R/m4/test.txt && [ \"\$(cat $R/m4/test.txt)\" = hello ]"
   step mv 10 bash -c "mv $R/m4/test.txt $R/m4/test2.txt && [ \"\$(cat $R/m4/test2.txt)\" = hello ] && [ ! -e $R/m4/test.txt ]"
@@ -92,7 +100,7 @@ if mnt $R/s4 $R/m4; then
 fi
 
 echo "== Phase 05: kill -9 during a large write, then remount"
-$B seed $R/s5 $R/src >/dev/null 2>&1
+seed_flow "$B" $R/s5 $R/src base main >/dev/null 2>&1
 head -c 4000000 /dev/urandom > $R/committed.bin
 if mnt $R/s5 $R/m5; then   # session 1: write + clean unmount = committed state
   cp $R/committed.bin $R/m5/committed.bin; umnt $R/m5
@@ -119,7 +127,7 @@ if mnt $R/s5 $R/m5 --commit-interval 1; then   # session 2: kill -9 the daemon i
 fi
 
 echo "== Phase 05b: fsync is durable without a commit (write log, #20)"
-$B seed $R/s5b $R/src >/dev/null 2>&1
+seed_flow "$B" $R/s5b $R/src base main >/dev/null 2>&1
 if mnt $R/s5b $R/m5b --commit-interval 0; then   # no commit: only the write log can keep these
   head -c 3000000 /dev/urandom > $R/a.bin; head -c 500000 /dev/urandom > $R/c.bin
   dd if=$R/a.bin of=$R/m5b/a.bin bs=64k conv=fsync status=none
@@ -138,7 +146,7 @@ if mnt $R/s5b $R/m5b --commit-interval 0; then   # no commit: only the write log
 fi
 
 echo "== Phase 05c: a rename is durable after an fsync of the directory only (write log, #20)"
-$B seed $R/s5c $R/src >/dev/null 2>&1
+seed_flow "$B" $R/s5c $R/src base main >/dev/null 2>&1
 # flush-on-fsync: records stay in RAM until a sync, so only the fsync of the
 # directory can make the rename durable. (Per-op keeps a rename even with no
 # sync; the control below checks that this test can fail.)
@@ -164,7 +172,7 @@ fi
 # flush-on-fsync mode, records below 4 MiB stay in RAM until a sync, so there
 # a rename with no sync after it is lost. The p.txt create is durable through
 # the fsync of the directory, so "lost" means only the rename was lost.
-$B seed $R/s5c2 $R/src >/dev/null 2>&1
+seed_flow "$B" $R/s5c2 $R/src base main >/dev/null 2>&1
 if mnt $R/s5c2 $R/m5c2 --commit-interval 0 --wal-strategy flush-on-fsync; then
   mkdir $R/m5c2/dir; echo p > $R/m5c2/dir/p.txt
   timeout -s KILL 10 sync $R/m5c2/dir || bad dir-fsync-control
@@ -182,7 +190,7 @@ if mnt $R/s5c2 $R/m5c2 --commit-interval 0 --wal-strategy flush-on-fsync; then
 fi
 
 echo "== Phase 05d: a torn last record does not stop the mount (write log, #20)"
-$B seed $R/s5d $R/src >/dev/null 2>&1
+seed_flow "$B" $R/s5d $R/src base main >/dev/null 2>&1
 if mnt $R/s5d $R/m5d --commit-interval 0; then
   head -c 1000000 /dev/urandom > $R/e.bin
   dd if=$R/e.bin of=$R/m5d/e.bin bs=64k conv=fsync status=none
@@ -191,10 +199,10 @@ if mnt $R/s5d $R/m5d --commit-interval 0; then
   kill -9 $MP; sleep 0.5
   fusermount -uz $R/m5d 2>/dev/null || umount -l $R/m5d 2>/dev/null
   # Cut the last record of the journal of the branch as a power loss can. The
-  # branch is named after the host (a simple host name is its own journal key).
-  BR=$(hostname | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9._-]/-/g')
-  SEG=$R/s5d/local/$BR.journal/journal
-  truncate -s -3 "$SEG"; echo "    cut 3 bytes of the journal $(basename "$(dirname "$SEG")")"
+  # branch is SLICEFS_BRANCH (a simple branch name is its own journal key).
+  SEG=$R/s5d/local/$SLICEFS_BRANCH.journal/journal
+  if [ -s "$SEG" ]; then truncate -s -3 "$SEG"; echo "    cut 3 bytes of the journal $(basename "$(dirname "$SEG")")"
+  else bad journal-found "(no journal at $SEG)"; fi
   if mnt $R/s5d $R/m5d; then ok mount-with-torn-last-record
     grep -h "Replayed" $R/mount.log | tail -1 | sed 's/^/    /'
     step records-before-the-tear-kept 30 cmp $R/e.bin $R/m5d/e.bin
@@ -206,7 +214,7 @@ if mnt $R/s5d $R/m5d --commit-interval 0; then
 fi
 
 echo "== Phase 05e: periodic mode keeps a write with no fsync after its 5 s sync (write log, #133)"
-$B seed $R/s5e $R/src >/dev/null 2>&1
+seed_flow "$B" $R/s5e $R/src base main >/dev/null 2>&1
 # No commit: only the timer sync can keep these (below the 4 MiB cap, the
 # records stay in RAM until a sync, as in 05c2, where they are lost).
 if mnt $R/s5e $R/m5e --commit-interval 0 --wal-strategy periodic; then
@@ -234,7 +242,7 @@ tmount(){ local s=$1 m=$2 t0 t1 i; shift 2; mkdir -p $m; MS=-1
 if [ -e /etc/machine-id ] || [ -e /var/lib/dbus/machine-id ]; then
   kbad "the container has a machine id; this step must prove a remount with none"
 else
-  $B seed $R/skr $R/src >/dev/null 2>&1
+  seed_flow "$B" $R/skr $R/src base main >/dev/null 2>&1
   if mnt $R/skr $R/mkr --commit-interval 0; then
     for i in $(seq 20); do
       head -c 30000 /dev/urandom > $R/kr$i.bin
@@ -268,8 +276,10 @@ echo "== follow (plan 41-24): a read-only mount follows the next commit; an open
 fbad(){ echo "bad follow: $1"; F=1; }
 fwait(){ # fwait <seconds> <command...>: true when the command succeeds within the time
   local n=$(( $1 * 2 )) i; shift; for i in $(seq $n); do "$@" && return 0; sleep 0.5; done; return 1; }
-# The branch w is made by the seed, so the live commit of the mount finds it.
-$B seed $R/sfo $R/src --branch w --local-dir $R/lfw >/dev/null 2>&1
+# The branch w is made by root clone of the tag base (a seed makes no branch);
+# the mounts name it with --branch w.
+blfw(){ $B --local-dir $R/lfw "$@"; }
+seed_flow blfw $R/sfo $R/src base w >/dev/null 2>&1
 head -c 200000 /dev/urandom > $R/fo1.bin; head -c 180000 /dev/urandom > $R/fo2.bin
 if mnt $R/sfo $R/mfw --branch w --local-dir $R/lfw --commit-interval 0; then
   WP=$MP
@@ -303,7 +313,7 @@ echo "== FUSET-05: SIGTERM, SIGINT (Ctrl+C) and SIGHUP end the mount cleanly (fi
 # default action, as a terminal does for Ctrl+C.
 PRE=(env --default-signal=INT)
 for SIG in TERM INT HUP; do
-  $B seed $R/ss$SIG $R/src >/dev/null 2>&1
+  seed_flow "$B" $R/ss$SIG $R/src base main >/dev/null 2>&1
   if mnt $R/ss$SIG $R/ms$SIG --commit-interval 0; then   # no timer: only the final commit keeps the file
     head -c 300000 /dev/urandom > $R/sig.bin; cp $R/sig.bin $R/ms$SIG/sig.bin
     kill -$SIG $MP
@@ -354,7 +364,7 @@ for g, first in enumerate(range(0, nblk, 16)):
         os.fsync(dst)
 os.close(dst)
 PY
-$B seed $R/sL $R/src >/dev/null 2>&1
+seed_flow "$B" $R/sL $R/src base main >/dev/null 2>&1
 if mnt $R/sL $R/mL; then   # default commit interval (30 s)
   B0=$(nbuf)
   t=$SECONDS; step big-copy-in-order 180 cp $R/big.bin $R/mL/inorder.bin; TC=$((SECONDS - t)); H1=$(hwm)
