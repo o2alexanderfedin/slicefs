@@ -91,16 +91,18 @@ The last 13 script files make each store with `slicefs store create`, the tag wi
 | `run.sh s6 50` in Docker (`SLICEFS_TARGET_VOL=slicefs-target-53c`, background, `timeout`) | `RESULT s6: PASS`, all six store flows and runs ok |
 | `image.sh` mount script in the `slicefs-fusetest` container with the Linux build of the 53c volume | `store-create`, `seed`, `root-clone`, mount, write, reads, unmount, daemon-exit ok; `MOUNT ok` |
 | `large-copy.sh fskit` on the macOS host, `SIZE=4194304`, fresh `WORK`, `timeout 300` | `RESULT large-copy: PASS`; the store has the tag `base` and the branch `main`; no mount left |
-| `seed-measure.sh` on the host, `INPUTS=rand RAND_BYTES=1000000`, 2 runs | CSV rows and a median row, exit 0 |
+| `seed-measure.sh` on the host, `INPUTS=rand RAND_BYTES=1000000`, 1 run, output to a file | CSV row and median row, `rc=0` |
+| Docker `pool-bench.sh` in the `slicefs-fusetest` container (53c volume at `/target`, `/dk` mounted, 45 s wait, `timeout 580`): `POOL_BENCH_QUICK=1` | n=1 and n=2 rows, `mismatches=0`, `quick rc=0` |
+| Same, `POOL_BENCH_QUICK=1 POOL_BENCH_SNAP=1 POOL_BENCH_WORKERS=1` | `bench snap n=1 ... read_mbs=220.7`, the `Workers: 1 (set)` check of `mnt()` passes, `snap rc=0` |
 | Host, no mount: `store create`, `seed --name base`, `gc`, `gc --full`, `scrub`; then `root clone`, `rehash --dry-run` | ok (see the finding about rehash on a store with tags only) |
 | `docs-check.py same-facts` (both pages) and `pages` | ok |
 | `fault-ledger.sh --strict`, `storage-inventory.sh --gate`, `time-inventory.sh --gate` | exit 0 (`unclassified=0` in both inventories) |
 
-Only syntax, the regex and review checked these scripts: Docker `boost.sh`, `pool-bench.sh`, `s4-waiting.sh`; macOS `boost-test.sh`, `pool-bench.sh`; `powerloss.sh`; `gc-memory/measure.sh`. They run by hand, or with their own runners (boost-docker.sh, power-loss/run.sh, gc-memory/run.sh).
+Only syntax, the regex and review checked these scripts: Docker `boost.sh`, `s4-waiting.sh`; macOS `boost-test.sh`, `pool-bench.sh`; `powerloss.sh`; `gc-memory/measure.sh`. They run by hand, or with their own runners (boost-docker.sh, power-loss/run.sh, gc-memory/run.sh).
 
 ## Deviations from Plan
 
-1. **[Rule 1 - Bug] pool-bench snap mode mounts the tag.** The plan put the snap seed "into the same store under another name". The two modes never share a store (the script removes the store before the snap seed), so the snap mode makes its own store with the tag `snap`. The old mount was a read-only mount of the seeded branch, whose head had a snapshot object (#524). A branch from `root clone` stays plain (`RefMap::clone_ref`: only a tag gets a snapshot object). So the mount is now `--root snap` (`MARGS=(--root snap)`), which opens the tag through its snapshot object. `--follow-interval 0` is gone: it needs `--read-only`, and a tag mount shows one fixed commit.
+1. **[Rule 1 - Bug] pool-bench snap mode mounts the tag.** The plan put the snap seed "into the same store under another name". The two modes never share a store (the script removes the store before the snap seed), so the snap mode makes its own store with the tag `snap`. The old mount was a read-only mount of the seeded branch, whose head had a snapshot object (#524). A branch from `root clone` stays plain (`RefMap::clone_ref`: only a tag gets a snapshot object). So the mount is now `--root snap` (`MARGS=(--root snap)`). A tag mount opens a reader of the tag commit (`Reader::open_tag`), and a reader of a commit with a snapshot object reads from that object, with no read of a pack table (`crates/storage-engine/src/reader.rs`, lines 245-259). The quick snap run in Docker passes. `--follow-interval 0` is gone: it needs `--read-only`, and a tag mount shows one fixed commit.
 2. **[Rule 2 - owner rule] macOS `pool-bench.sh` had `pkill -9 -f "mount --store $R/store"`.** The owner rules forbid `pkill -f` in scripts too. MP is the pid of `/usr/bin/time`, the parent of the daemon, so the script now runs `pkill -9 -P $MP` before `kill -9 $MP` (by parent pid, not by a pattern).
 3. **[Rule 3] gc-memory clones the branch main.** `rehash --dry-run` on a store with only a tag fails with "no committed state found on the branch of STORE". The clone runs after `meas seed`, outside the measurement.
 4. **[Orchestrator] docs extra** in its own commit, outside the files of the plan.
@@ -110,10 +112,17 @@ Only syntax, the regex and review checked these scripts: Docker `boost.sh`, `poo
 
 Recorded in `deferred-items.md` (not caused by this plan; outside its files):
 
-- `gc-memory/measure.sh` and `powerloss.sh` run `rehash --to sha256 STORE` in place. This build refuses it: "rehash writes a new store: give the path of the new store after the path of the source". Both scripts fail at that step before and after this plan.
+- `gc-memory/measure.sh` and `powerloss.sh` run `rehash --to sha256 STORE` in place. On the host, this build refuses that form: "rehash writes a new store: give the path of the new store after the path of the source". This comes from one host `rehash` call and a read of the two scripts; neither script was run.
 - `gc-memory/measure.sh` `scrub_damaged` looks for `*.pack` files; format 11 packs have no suffix, so it finds 0 matches.
 - `seed-measure.sh` counts `packs/`, `vt0/`, `segments/`, `index/`; format 11 has `pack/` and `snap/`, so these columns are 0.
 - Product question: `rehash` (also `--dry-run`) on a store with tags only fails. A seed now makes only a tag, so a user must `root clone` before a rehash. The owner must decide.
+
+## af:plain
+
+| file | kind | af:plain | same-facts |
+|------|------|----------|------------|
+| docs/design/storage-backends.md | changed | yes | ok |
+| docs/design/store-format.md | changed | yes | ok |
 
 ## Known Stubs
 
