@@ -16,9 +16,9 @@ affects: [53-13 (the full slicefs-cli --no-run build)]
 actuals:
   tokens: 17000
   tasks: 3
-  commits: 3
+  commits: 5
 plan_head_before: 373a4676aaa006377be8c7825e4ffca09ac0b02c
-plan_head_after: abc85c436898cd236c1e5c44142c9d5d2edbec2d
+plan_head_after: f4f4eebf01e9841d850ee8a62a8b0cb3ef57cbc8
 
 tech-stack:
   added: []
@@ -47,7 +47,7 @@ key-files:
 
 key-decisions:
   - "Tests about gc, rehash and scrub on the host branch delete the seed tag after the clone, so the seed commit is live only through the branch. Adding 1 to each count would hide what these tests check: that the parent is not live, that a round frees the old head, and that 1 of 1 roots is copied"
-  - "Binary --format-line tests: store create takes the line; the seed of this build is then refused by the unknown flag, and the flag tests run on the header-only store"
+  - "Binary --format-line tests: store create takes the line; the seed of this build is then refused by the unknown flag; a knowing App then seeds the store, so the flag tests run on a store with data, as before"
   - "The parallel salt test races store_create::create directly (one Created, one Exists), not the whole helper"
 
 duration: 75min
@@ -63,12 +63,12 @@ The store-setting, rehash, scrub, gc, collector and S3 tests now make their stor
 - **Task 1 (71c0e200): salt, profile, header line, rehash, scrub.**
   - `boundary_salt_tests.rs`: another salt on an existing store is refused with the exact `msg_settings_differ` text, and the header and the tag list do not change. `random` on a salted store is the same setting (`Exists`). A helper call with no setting on an existing store keeps the salt. The parallel test now races `store_create::create` with `random`: one `Created`, one `Exists`, one salt line and one flag line.
   - `chunk_profile_tests.rs`: `store_create_refuses_another_profile_and_changes_nothing` asserts the exact `msg_settings_differ` text. After the same-profile seed, the tags are `base` and `other` (before: 1 tag). `a_failed_seed_does_not_fix_the_profile` is rewritten as `a_failed_seed_keeps_the_store_as_it_was_made`. Its old premise is gone, because `store create` now fixes the profile before the seed runs. The new test checks that a failed seed (missing source, or a file) changes no file of the store and makes no tag. It then checks that a good seed uses the profile of the store.
-  - `store_header_tests.rs`: `seeded_with(lines)` seeds with an `App` that knows `test-new-feature` and `test-ro-feature`. The `--format-line` tests use `store create --format-line` (binary) and `store_create::create` with `lines` (library). A bad line still makes nothing. The binary seed into a store with an unknown flag is refused by the flag name, and the store does not change (`cli_created`). The other-hash refusal uses the `store create` text. The crash-state test now expects `no store at P; run slicefs store create P` on the orphan-pack directory, then the helper makes the store. In `data_and_no_header_is_refused_at_every_open_point`, the seed now has the exact probe text (`... is not a store: it has a tag or a branch but no store header (the tag sys/format) ...`). The other commands keep `sys/format is missing`.
+  - `store_header_tests.rs`: `seeded_with(lines)` seeds with an `App` that knows `test-new-feature` and `test-ro-feature`. The `--format-line` tests use `store create --format-line` (binary) and `store_create::create` with `lines` (library). A bad line still makes nothing. The binary seed into a store with an unknown flag is refused by the flag name, and the store does not change. Then an `App` that knows the flag seeds the store, so `stats`, `scrub` and `gc` run on a store with data, as before (`cli_created`, fixed in f4f4eebf). The other-hash refusal uses the `store create` text. The crash-state test now expects `no store at P; run slicefs store create P` on the orphan-pack directory, then the helper makes the store. In `data_and_no_header_is_refused_at_every_open_point`, the seed now has the exact probe text (`... is not a store: it has a tag or a branch but no store header (the tag sys/format) ...`). The other commands keep `sys/format is missing`.
   - `rehash_tests.rs`: one local helper, `seed_branch`, runs `create_seed_clone_with` and then deletes the tag `base`.
   - `scrub_report_tests.rs`: `seeded_with_big` and `seeded_ro_with_big` delete the tag `base`. The ro variant seeds and deletes with a knowing `App`.
 - **Task 2 (9a18761e): S3, gc, collector.**
   - `s3_front_tests.rs`: uses the helpers. The every-command CLI test runs `store create`, `seed --name base`, then `root clone ... --name <host branch>`, because `root commit` uses the host branch.
-  - New test `seed_and_import_refuse_an_s3_prefix_with_no_store` (ignored, emulator lane). It checks exit 1, the exact stderr `slicefs {seed|import} error: no store at s3://B/P; run slicefs store create s3://B/P`, and an empty stdout. It also checks that the five value spaces and the pack list of the prefix are empty before and after the commands.
+  - New test `seed_and_import_refuse_an_s3_prefix_with_no_store` (ignored, emulator lane). It checks exit 1, the exact stderr `slicefs {seed|import} error: no store at s3://B/P; run slicefs store create s3://B/P`, and an empty stdout. It also checks that the five value spaces and the pack list of the prefix are empty before and after the commands. A positive control follows: after `store create`, the list has an entry under `name/` (added in f4f4eebf).
   - `collector_wiring_tests.rs`: `seeded_on` deletes the seed tag.
   - `gc_cli_tests.rs`, `collector_tests.rs` and `gc_clock_tests.rs`: only the helper and the name change.
 - **Task 3 (abc85c43): collector service, count free, pin expiry, follow, ctl spool.**
@@ -76,14 +76,16 @@ The store-setting, rehash, scrub, gc, collector and S3 tests now make their stor
   - `collector_service_tests.rs`: `seeded_on` deletes the seed tag.
   - `pin_expiry_tests.rs`: after a refused `pin rm`, the ref count is 2 (the seed tag and the host branch). It was 1.
 
+- **Follow-up (f4f4eebf):** the seeded data for the two binary flag tests, and the positive control of the S3 object list (both from a review before the end of the plan).
+
 ## Verification
 
-- `cargo test -p slicefs-cli --test boundary_salt_tests --test chunk_profile_tests --test store_header_tests --test scrub_report_tests`: 12, 10, 15 and 23 passed (final combined run after the last edits).
+- `cargo test -p slicefs-cli --test boundary_salt_tests --test chunk_profile_tests --test store_header_tests --test scrub_report_tests`: 12, 10, 15 and 23 passed (combined run); `store_header_tests` again after f4f4eebf: 23 passed.
 - `cargo test -p slicefs-cli --test rehash_tests`: 48 passed.
 - `cargo test -p slicefs-cli --test gc_cli_tests --test collector_tests --test gc_clock_tests --test collector_wiring_tests`: 9 (1 ignored, the existing `gc_hold_child` helper), 11, 1 and 5 passed.
 - `cargo test -p slicefs-cli --test collector_service_tests --test count_free_tests --test pin_expiry_tests --test follow_tests --test ctl_spool_tests`: 3, 1, 14, 17 and 11 passed.
 - `cargo test -p slicefs-cli --features s3 --test s3_front_tests --no-run`: builds.
-- `timeout 1800 scripts/storage-s3/emulator.sh test versitygw`: exit 0. The storage-s3 emulator tests passed (6), the storage-cli process test passed, and `s3_front_tests` passed 5 (the 1 GiB test is skipped by the script), with `seed_and_import_refuse_an_s3_prefix_with_no_store ... ok`. The container of the script has a name with its PID and is removed by it; no `slicefs-storage-s3-*` container is left. `slicefs-lab-versitygw` was not touched.
+- `timeout 1800 scripts/storage-s3/emulator.sh test versitygw`: exit 0, run twice (the second time after f4f4eebf, with the positive control). The storage-s3 emulator tests passed (6), the storage-cli process test passed, and `s3_front_tests` passed 5 (the 1 GiB test is skipped by the script), with `seed_and_import_refuse_an_s3_prefix_with_no_store ... ok`. The container of the script has a name with its PID and is removed by it; no `slicefs-storage-s3-*` container is left. `slicefs-lab-versitygw` was not touched.
 - `cargo clippy -p slicefs-cli --features s3` on the 15 test targets, with `-D warnings -D clippy::allow_attributes_without_reason`: exit 0 (warnings only in the vendored fuser).
 - Acceptance greps: `--format-line` with `seed` in `store_header_tests.rs` = 0; `the store exists with other settings` in the salt and profile files = 3; `no store at` in `s3_front_tests.rs` = 1. There is no `run_seed`, `run_seed_with` or `run_seed_full` left in the 15 files.
 - None of the 15 files has code that compiles only on Linux, so no `run.sh cli-test` run was needed.
@@ -98,6 +100,8 @@ The store-setting, rehash, scrub, gc, collector and S3 tests now make their stor
 5. **[Plan detail] The helper path.** The plan text says `slicefs_cli::test_flow`, which is the re-export of `slicefs::test_flow` through `pub use slicefs::*`. The tests use that path.
 6. **[Process] Branch.** The commits are on `feature/53-07`, which the orchestrator gave. The protected-branch check passed. The executor's agent-branch allow-list does not match this name (the same as in 53-02 and 53-05). No ROADMAP, STATE or REQUIREMENTS update, as the launch message says.
 
+For plans 53-09 and 53-10: `scripts/docker-linux-test/verify-phases.sh` lines 51 and 72 run `seed ... --format-line`. The binary can no longer give a seeded store with an unknown flag: `store create --format-line` makes the store, and the seed of this build is then refused by the flag.
+
 No production code was changed. The tests found no bug in the code of plans 53-01..53-05.
 
 ## Known Stubs
@@ -111,4 +115,4 @@ None. T-53-15: the S3 test lists every value space and the packs of the prefix a
 ## Self-Check: PASSED
 
 - FOUND: the 15 test files in `crates/slicefs-cli/tests/` (modified).
-- FOUND: commits 71c0e200, 9a18761e and abc85c43 are ancestors of HEAD.
+- FOUND: commits 71c0e200, 9a18761e, abc85c43, 847690b2 and f4f4eebf are ancestors of HEAD.
