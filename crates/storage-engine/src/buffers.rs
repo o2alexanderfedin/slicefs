@@ -125,7 +125,7 @@ mod tests {
         assert_eq!(n.slots().cap_bytes(), DEFAULT_SLOT_BYTES);
         let owner = b.slots().owner();
         owner.put(object_core::ObjectId([1; object_core::ID_LEN]), chunk(&b, b"abc"));
-        assert_eq!(b.slots().stats().held_bytes, 3);
+        assert_eq!(b.slots().stats().held_bytes, 192 << 10, "the capacity of the class buffer, not its 3 bytes");
     }
 
     #[test]

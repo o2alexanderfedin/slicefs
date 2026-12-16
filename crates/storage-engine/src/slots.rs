@@ -27,8 +27,13 @@ use pools::PooledBuf;
 /// The cap of the slots of [`crate::Buffers::pooled`]: 64 MiB.
 ///
 /// It is 4 x 16 MiB (`ChunkProfile::MAX_LIMIT`, the largest chunk of any
-/// profile): four files with 16 MiB chunks that are read at the same time
-/// each keep their chunk. A reader keeps a chunk only when the chunk is
+/// profile). The cap counts the capacity of the buffers that the chunks keep
+/// alive ([`SharedChunk::held_bytes`]), so the memory of the slots stays at
+/// or below 64 MiB. A 16 MiB chunk that is stored as it is (kind 0) stays in
+/// the extent buffer of its read, which also has room for up to `read_gap`
+/// (64 KiB) of gap: three such chunks always fit, a fourth one evicts the
+/// least recently used. A decompressed 16 MiB chunk (kind 1) holds exactly
+/// 16 MiB. A reader keeps a chunk only when the chunk is
 /// larger than the READ, so with the default 4/8/32 KiB profile and 128 KiB
 /// READs the slots hold nothing. It is a part of the pools budget, next to
 /// [`crate::DEFAULT_BUFFER_BYTES`] of the idle read buffers. It is a constant,
@@ -92,11 +97,14 @@ impl SharedChunk {
         self.range.clone()
     }
 
-    /// The bytes that the chunk keeps alive: the filled length of the whole
-    /// buffer. The capacity of a pooled buffer can be larger (a class buffer
-    /// is at least 192 KiB); `PooledBuf` does not show it.
+    /// The bytes of memory that the chunk keeps alive: the capacity of the
+    /// whole buffer, not the bytes of the chunk. A class buffer has the size
+    /// of its class (at least 192 KiB) also for a small chunk, and the extent
+    /// buffer of a batch read also holds the other objects of the batch and
+    /// up to `read_gap` (64 KiB) of gap. [`Slots`] counts this against its
+    /// cap, so the memory of the held chunks stays at or below the cap.
     pub fn held_bytes(&self) -> usize {
-        self.buf.len()
+        self.buf.capacity()
     }
 }
 
@@ -148,7 +156,7 @@ impl fmt::Display for SlotStats {
 struct Entry {
     id: ObjectId,
     chunk: SharedChunk,
-    /// `chunk.held_bytes()` at the put.
+    /// `chunk.held_bytes()` at the put: the capacity of its buffer.
     bytes: usize,
     /// The tick of the last put or hit: the smallest is the least recently
     /// used entry.
@@ -355,13 +363,16 @@ mod tests {
         let slots = Arc::new(Slots::new(1 << 20));
         let a = slots.owner();
         let other = slots.owner();
-        a.put(id(1), chunk(&b, 100, 7));
+        let c = chunk(&b, 100, 7);
+        let held = c.held_bytes() as u64;
+        assert_eq!(held, 192 << 10, "a class buffer counts its class, not its 100 bytes");
+        a.put(id(1), c);
         let got = a.get(&id(1)).expect("a hit");
         assert_eq!(got.bytes(), &[7; 100]);
         assert!(a.get(&id(2)).is_none(), "another chunk id is a miss");
         assert!(other.get(&id(1)).is_none(), "another owner finds nothing");
         let s = slots.stats();
-        assert_eq!((s.hits, s.misses, s.kept, s.held, s.held_bytes), (1, 2, 1, 1, 100), "{s}");
+        assert_eq!((s.hits, s.misses, s.kept, s.held, s.held_bytes), (1, 2, 1, 1, held), "{s}");
         assert_eq!(format!("{a:?}"), format!("SlotOwner {{ id: {} }}", a.id));
         assert_eq!(format!("{slots:?}"), format!("Slots {{ stats: {s:?} }}"));
     }
@@ -381,37 +392,45 @@ mod tests {
     #[test]
     fn a_put_replaces_the_entry_of_its_owner() {
         let b = Buffers::pooled();
-        let slots = Arc::new(Slots::new(1 << 20));
+        let slots = Arc::new(Slots::new(2 << 20));
         let a = slots.owner();
         a.put(id(1), chunk(&b, 100, 1));
-        a.put(id(2), chunk(&b, 300, 2));
+        let c = chunk(&b, 300 << 10, 2);
+        let held = c.held_bytes() as u64;
+        a.put(id(2), c);
         let s = slots.stats();
-        assert_eq!((s.kept, s.evicted, s.held, s.held_bytes), (2, 0, 1, 300), "{s}");
+        assert_eq!((s.kept, s.evicted, s.held, s.held_bytes), (2, 0, 1, held), "{s}");
         assert!(a.get(&id(1)).is_none());
-        assert_eq!(a.get(&id(2)).unwrap().len(), 300);
+        assert_eq!(a.get(&id(2)).unwrap().len(), 300 << 10);
     }
 
     #[test]
     fn the_cap_evicts_the_least_recently_used_owner_first() {
         const MIB: usize = 1 << 20;
         let b = Buffers::pooled();
-        let slots = Arc::new(Slots::new(3 * MIB + 1));
+        let chunks: Vec<SharedChunk> = (1..=4).map(|n| chunk(&b, MIB, n)).collect();
+        // Each 1 MiB chunk is in a buffer of the 1152 KiB class: room for
+        // three of them.
+        let held = chunks[0].held_bytes();
+        assert!(chunks.iter().all(|c| c.held_bytes() == held), "{chunks:?}");
+        let slots = Arc::new(Slots::new(3 * held + 1));
         let (a, bb, c, d) = (slots.owner(), slots.owner(), slots.owner(), slots.owner());
         let under_cap = || {
             let s = slots.stats();
             assert!(s.held_bytes <= s.cap_bytes, "{s}");
         };
-        a.put(id(1), chunk(&b, MIB, 1));
+        let mut chunks = chunks.into_iter();
+        a.put(id(1), chunks.next().unwrap());
         under_cap();
-        bb.put(id(2), chunk(&b, MIB, 2));
+        bb.put(id(2), chunks.next().unwrap());
         under_cap();
-        c.put(id(3), chunk(&b, MIB, 3));
+        c.put(id(3), chunks.next().unwrap());
         under_cap();
         assert!(a.get(&id(1)).is_some(), "A is now the newest");
-        d.put(id(4), chunk(&b, MIB, 4));
+        d.put(id(4), chunks.next().unwrap());
         under_cap();
         let s = slots.stats();
-        assert_eq!((s.kept, s.evicted, s.held, s.held_bytes), (4, 1, 3, 3 * MIB as u64), "{s}");
+        assert_eq!((s.kept, s.evicted, s.held, s.held_bytes), (4, 1, 3, 3 * held as u64), "{s}");
         assert!(bb.get(&id(2)).is_none(), "B was the least recently used");
         assert_eq!(a.get(&id(1)).unwrap().bytes()[0], 1);
         assert_eq!(c.get(&id(3)).unwrap().bytes()[0], 3);
@@ -466,7 +485,7 @@ mod tests {
         a.put(id(1), SharedChunk::new(Arc::new(buf), 10..20));
         assert!(a.get(&id(1)).is_some());
         assert!(a.get(&id(2)).is_none());
-        assert_eq!(slots.stats().to_string(), "hits=1 misses=1 kept=1 evicted=0 held=1 held_bytes=100");
+        assert_eq!(slots.stats().to_string(), "hits=1 misses=1 kept=1 evicted=0 held=1 held_bytes=196608");
     }
 
     #[test]
@@ -479,10 +498,38 @@ mod tests {
         let want: Vec<u8> = (10..20).collect();
         assert_eq!(c.bytes(), &want[..]);
         assert_eq!(&*c, &want[..]);
-        assert_eq!((c.len(), c.is_empty(), c.range(), c.held_bytes()), (10, false, 10..20, 100));
+        assert_eq!((c.len(), c.is_empty(), c.range(), c.held_bytes()), (10, false, 10..20, buf.capacity()));
         assert!(Arc::ptr_eq(c.buf(), &buf));
-        assert_eq!(format!("{c:?}"), "SharedChunk { range: 10..20, held_bytes: 100 }");
+        assert_eq!(format!("{c:?}"), "SharedChunk { range: 10..20, held_bytes: 196608 }");
         assert!(SharedChunk::new(buf, 100..100).is_empty());
+    }
+
+    /// The cap counts the memory of a kept chunk: a few bytes in a big
+    /// buffer count as the whole buffer, and a cap between the bytes and the
+    /// capacity does not keep the chunk.
+    #[test]
+    fn a_chunk_counts_the_capacity_of_its_buffer() {
+        let b = Buffers::pooled();
+        let mut buf = b.take(1 << 20);
+        buf.extend_from_slice(&[3; 4096]);
+        let buf = Arc::new(buf);
+        let cap = buf.capacity();
+        assert_eq!((buf.len(), cap), (4096, 1152 << 10), "a buffer of the 1152 KiB class");
+        let c = SharedChunk::new(Arc::clone(&buf), 0..4096);
+        assert_eq!((c.len(), c.held_bytes()), (4096, cap));
+
+        let slots = Arc::new(Slots::new(cap));
+        let a = slots.owner();
+        a.put(id(1), c.clone());
+        let s = slots.stats();
+        assert_eq!((s.kept, s.held, s.held_bytes), (1, 1, cap as u64), "{s}");
+
+        let small = Arc::new(Slots::new(cap - 1));
+        let x = small.owner();
+        x.put(id(1), c);
+        assert!(x.get(&id(1)).is_none(), "4096 bytes in a {cap}-byte buffer do not fit a cap of {}", cap - 1);
+        let s = small.stats();
+        assert_eq!((s.kept, s.held, s.held_bytes), (0, 0, 0), "{s}");
     }
 
     #[test]
