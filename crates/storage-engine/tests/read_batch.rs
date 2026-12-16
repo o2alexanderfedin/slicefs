@@ -13,7 +13,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use storage::mem_shared::MemShared;
 use storage::{Listed, PackName, SharedPacks, SnapName};
-use storage_engine::{Clock, Loc, ManualClock, ObjectId, Reader, Store, Tuning, Writer, read_table};
+use storage_engine::{
+    BUFFER_CLASSES, Buffers, ByteClasses, Clock, DEFAULT_BUFFER_BYTES, Loc, ManualClock, ObjectId, POISON, Poison, Reader, Store, Tuning, Writer,
+    read_table,
+};
 
 const LIMIT: Duration = Duration::from_secs(120);
 const KIB8: usize = 8 << 10;
@@ -32,16 +35,23 @@ fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
 }
 
 /// The memory backend. When `armed`, it records each pack read as (pack,
-/// offset, length).
+/// offset, length). With `flip` set, the first read that covers that pack
+/// offset returns that byte changed (a bad read, not damage of the pack).
 struct Counting {
     m: Arc<MemShared>,
     armed: AtomicBool,
     reads: Mutex<Vec<(PackName, u64, usize)>>,
+    flip: Mutex<Option<u64>>,
 }
 
 impl Counting {
     fn new() -> Arc<Counting> {
-        Arc::new(Counting { m: Arc::new(MemShared::new()), armed: AtomicBool::new(false), reads: Mutex::new(Vec::new()) })
+        Arc::new(Counting {
+            m: Arc::new(MemShared::new()),
+            armed: AtomicBool::new(false),
+            reads: Mutex::new(Vec::new()),
+            flip: Mutex::new(None),
+        })
     }
 
     fn arm(&self) {
@@ -65,7 +75,15 @@ impl SharedPacks for Counting {
         if self.armed.load(Ordering::SeqCst) {
             self.reads.lock().unwrap().push((name, off, buf.len()));
         }
-        self.m.read(name, off, buf)
+        let n = self.m.read(name, off, buf)?;
+        let mut flip = self.flip.lock().unwrap();
+        if let Some(at) = *flip
+            && (off..off + n as u64).contains(&at)
+        {
+            buf[(at - off) as usize] ^= 0x01;
+            *flip = None;
+        }
+        Ok(n)
     }
     fn remove(&self, names: &[PackName]) -> storage::Result<()> {
         self.m.remove(names)
@@ -298,5 +316,131 @@ fn writer_reads_a_damaged_sealed_object_as_corrupt() {
         // The other objects still read.
         let rest: Vec<_> = objects.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, o)| o.clone()).collect();
         assert_bytes(&w.get_many_into(&ids(&rest), 1 << 20).unwrap(), &rest);
+    }
+}
+
+#[test]
+fn the_clamp_splits_an_extent() {
+    let _dog = watchdog("the_clamp_splits_an_extent", LIMIT);
+    let c = Counting::new();
+    let s = store(&c, Tuning::default());
+    let (_w, objects) = committed(&s, 32, 70);
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    let want = &objects[8..24];
+    let biggest = want.iter().map(|(id, _)| place_of(&c.m, id).1.stored as usize).max().unwrap();
+    let limit = 3 * KIB8;
+    c.arm();
+    let f = r.get_many_into(&ids(want), limit as u64).unwrap();
+    assert_bytes(&f, want);
+    let reads = c.reads();
+    assert!(reads.len() >= 2, "the clamp splits the extent: {reads:?}");
+    let pack = place_of(&c.m, &want[0].0).0;
+    for (p, _, len) in &reads {
+        assert_eq!(*p, pack);
+        assert!(*len <= limit.max(biggest), "a read of {len} bytes, limit {limit}");
+    }
+    assert_eq!(f.preads(), reads.len() as u64);
+    assert_eq!(f.extent_bytes(), reads.iter().map(|(_, _, n)| *n as u64).sum::<u64>());
+
+    // An object larger than the limit is a read of its own.
+    c.arm();
+    let f = r.get_many_into(&ids(want), 100).unwrap();
+    assert_bytes(&f, want);
+    assert_eq!(c.reads().len(), 16, "one read for each object");
+}
+
+#[test]
+fn a_retry_reads_into_a_new_buffer() {
+    let _dog = watchdog("a_retry_reads_into_a_new_buffer", LIMIT);
+    let c = Counting::new();
+    let s = store(&c, Tuning::default());
+    let (w, objects) = committed(&s, 32, 80);
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    let want = &objects[8..24];
+    // Batch index 4 is noise (kind 0), batch index 5 text (kind 1).
+    for bad in [4, 5] {
+        let loc = place_of(&c.m, &want[bad].0).1;
+        assert_eq!(loc.kind as usize, bad % 2);
+        for read in [&|ids: &[ObjectId]| r.get_many_into(ids, 1 << 20), &|ids: &[ObjectId]| w.get_many_into(ids, 1 << 20)]
+            as [&dyn Fn(&[ObjectId]) -> storage_engine::Result<storage_engine::Fetched>; 2]
+        {
+            *c.flip.lock().unwrap() = Some(u64::from(loc.off) + u64::from(loc.stored) / 2);
+            c.arm();
+            let f = read(&ids(want)).unwrap();
+            // Each id, also those checked in the first try, has its own bytes.
+            assert_bytes(&f, want);
+            assert_eq!(c.reads().len(), 2, "one more read of the extent");
+            assert_eq!(f.preads(), 2);
+            assert!(c.flip.lock().unwrap().is_none(), "the bad read happened");
+            if bad == 4 {
+                assert_ne!(f.part(bad).0, f.part(0).0, "the object of the second try is in a new buffer");
+                assert_eq!(f.part(2).0, f.part(0).0);
+            }
+        }
+    }
+}
+
+#[test]
+fn poison_shows_no_stale_bytes() {
+    let _dog = watchdog("poison_shows_no_stale_bytes", LIMIT);
+    let c = Counting::new();
+    let mut s = store(&c, Tuning::default());
+    let pool = ByteClasses::new("test", &BUFFER_CLASSES, DEFAULT_BUFFER_BYTES);
+    s.buffers = Arc::new(Buffers::new(Arc::new(Poison::new(pool, POISON))));
+    let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+    let put = |data: Vec<u8>| (w.put(&data).unwrap(), data);
+    let a: Vec<_> = (0..16).map(|k| put(noise(KIB8, 90 + k))).collect();
+    let b: Vec<_> = (0..5).map(|k| put(text(5 << 10, 120 + k))).collect();
+    w.flush().unwrap();
+    let root = w.put(b"root").unwrap();
+    w.commit(root, 0, b"").unwrap();
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    for _ in 0..50 {
+        for batch in [&a, &b] {
+            assert_bytes(&r.get_many_into(&ids(batch), 1 << 20).unwrap(), batch);
+            assert_bytes(&w.get_many_into(&ids(batch), 1 << 20).unwrap(), batch);
+        }
+    }
+    let stats = s.buffers.stats();
+    assert!(stats.pool.hits > 0, "buffers were reused: {stats}");
+}
+
+#[test]
+fn a_batch_with_a_repeated_id() {
+    let _dog = watchdog("a_batch_with_a_repeated_id", LIMIT);
+    let c = Counting::new();
+    let s = store(&c, Tuning::default());
+    let (w, objects) = committed(&s, 4, 130);
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    let (x, y) = (&objects[0], &objects[1]);
+    for batch in [[x, y, x], [y, x, y]] {
+        let batch: Vec<(ObjectId, Vec<u8>)> = batch.into_iter().cloned().collect();
+        assert_bytes(&r.get_many_into(&ids(&batch), 1 << 20).unwrap(), &batch);
+        assert_bytes(&w.get_many_into(&ids(&batch), 1 << 20).unwrap(), &batch);
+    }
+    // The same for objects in the open pack of the writer.
+    let open: Vec<_> = (0..2).map(|k| object(k, 140)).map(|d| (w.put(&d).unwrap(), d)).collect();
+    let batch = vec![open[0].clone(), open[1].clone(), open[0].clone(), open[1].clone()];
+    assert_bytes(&w.get_many_into(&ids(&batch), 1 << 20).unwrap(), &batch);
+}
+
+#[test]
+fn a_batch_over_two_packs_is_one_pread_per_pack() {
+    let _dog = watchdog("a_batch_over_two_packs_is_one_pread_per_pack", LIMIT);
+    let c = Counting::new();
+    let s = store(&c, Tuning { pack_objects: 5, ..Tuning::default() });
+    let (w, objects) = committed(&s, 16, 150);
+    let packs: HashSet<PackName> = objects.iter().map(|(id, _)| place_of(&c.m, id).0).collect();
+    assert!(packs.len() >= 2, "the objects are in {} packs", packs.len());
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    for read in [&|ids: &[ObjectId]| r.get_many_into(ids, 1 << 20), &|ids: &[ObjectId]| w.get_many_into(ids, 1 << 20)]
+        as [&dyn Fn(&[ObjectId]) -> storage_engine::Result<storage_engine::Fetched>; 2]
+    {
+        c.arm();
+        assert_bytes(&read(&ids(&objects)).unwrap(), &objects);
+        let reads = c.reads();
+        let read_packs: HashSet<PackName> = reads.iter().map(|(p, _, _)| *p).collect();
+        assert_eq!(read_packs, packs);
+        assert_eq!(reads.len(), packs.len(), "one read for each pack: {reads:?}");
     }
 }
