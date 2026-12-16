@@ -19,9 +19,9 @@ affects: [54-06, 54-07]
 actuals:
   tokens: 5600
   tasks: 2
-  commits: 3
+  commits: 5
 plan_head_before: 2753289be23814ea81c83085edabba198361c16f
-plan_head_after: 540dab1c3e25eb4b9040a94824dbe83d1345887d
+plan_head_after: 7e83a3ab
 tech-stack:
   added: []
   patterns: [seed fork for a busy per-inode reader, two locks never held at once]
@@ -63,6 +63,7 @@ A READ that finds the per-inode reader busy now reads through a fork of the seed
   - `read_root` = `read_root_with(.., |r| r.read(..))`, plus the Phase 52 bytes hook (unchanged).
   - `open_reader` counts each open in `cold_reader_opens`. `test_cold_reader_opens()` reads the count.
 - `multi_handle_posix.rs` `two_readers_of_one_file_do_not_share_a_reader_wait`: it also asserts that B opened no cold reader. The 5 s and 10 s bounds did not change. With the seed disabled by hand, the assert fails (`left: 2, right: 1`), so it tests the fork.
+- `multi_handle_posix.rs` `a_busy_reader_never_forks_a_seed_of_old_content` (follow-up 7e83a3ab): the file changes after a warm read, so the seed holds the old content. A reopens the reader on the new root and parks. B must get the new bytes, and A and B each open one cold reader. With the key check of the seed forced to true, B gets the old bytes and the test fails. This test also covers the `None => open_reader` line of the busy path.
 - `crates/slicefs-cli/tests/read_buffers_tests.rs` (Poison pool set on the engine `Store` before `ChunkStore::prepare`, then built like `common::new_fs_with_options`):
   - `poison_buffers_give_no_stale_bytes_in_replies`: A (1 MiB + 17 noise) and B (300 KiB + 5 text), committed. 200 interleaved READs through `handle_read`, with unaligned offsets, sizes up to 128 KiB, and every third READ of a file at or past its end. Each reply equals its source. Pool hits go up.
   - `poison_buffers_give_no_stale_bytes_with_open_writes`: C is written in order and stays open (the test asserts `test_is_streaming`). D is a committed text file, opened again with a 40 KiB patch in its middle (overlay branch). A committed file is also read. 240 interleaved READs while the handles are open, then 60 more after their release.
@@ -82,10 +83,12 @@ The daemon READ paths in this plan all go through `content::Reader::read`, so ea
 | 1 (tracer) | 343b3555 | feat(54-05): a second READ in flight forks the seed of the per-inode reader |
 | 1 fix | 0699bb3d | fix(54-05): the storage inventory knows the try_lock of the per-inode reader |
 | 2 | 540dab1c | test(54-05): Poison read buffers under the file system give no stale bytes |
+| - | 81301a26 | docs(54-05): complete the warm second READ and Poison file system plan |
+| follow-up | 7e83a3ab | test(54-05): a busy reader never forks a seed of old content |
 
 ## Verification
 
-- `cargo test -p slicefs-cli --test multi_handle_posix`: 13 passed.
+- `cargo test -p slicefs-cli --test multi_handle_posix`: 13 passed, and 14 after the follow-up.
 - `cargo test -p slicefs --lib -- test_read`: passed. `content::tests::read_into_and_fork_give_the_bytes_of_read`: passed. Whole `cargo test -p slicefs --lib`: 562 passed.
 - `cargo test -p slicefs-cli --test read_buffers_tests`: 2 passed.
 - Fixture check in process: `cargo test -p slicefs --test store_v11_fixture`, 4 passed, after Task 1 and again at the end.
@@ -93,7 +96,7 @@ The daemon READ paths in this plan all go through `content::Reader::read`, so ea
 - Linux FUSE smoke in Docker: `SLICEFS_TARGET_VOL=slicefs-target-54 timeout 2400 scripts/docker-linux-test/run.sh smoke`, run on 343b3555 (Task 2 adds only a test file). Result: `smoke exit=0`. mt-linux, dedup-probe, roots-smoke, tag-cache, raw-names and tar-view all ran, then `== fixture-v11: /src/crates/slicefs/tests/fixtures/store-v11` with `fixture sha256sum: ok`, `fixture listing: ok`, `fixture read-only: ok`, the v1 and fixture-clone lines all `ok`, and no failed line.
 - Tracer gate: the Task 1 verify commands passed on the committed tree before Task 2.
 - `scripts/time-inventory.sh --gate`, `scripts/storage-inventory.sh --gate` (after 0699bb3d), `scripts/fault-ledger.sh --strict`: exit 0.
-- `cargo clippy -p slicefs -p slicefs-cli --all-targets`: no new warning. The `let chain` warning at `multi_handle_posix.rs:58` was there before.
+- `cargo clippy -p slicefs -p slicefs-cli --all-targets` on 7e83a3ab: no new warning. The `let chain` warning at `multi_handle_posix.rs:58` was there before.
 - Acceptance greps: cold busy-path read 0, `fn read_root_with` 1, `pub fn test_cold_reader_opens` 1, `pub fn read_into` in content.rs 1, `test_cold_reader_opens` in multi_handle_posix.rs 2, `fn poison_buffers_give_no_stale_bytes_in_replies` 1, `POISON` 3.
 - Not run: coverage measurement and the full workspace suite.
 
@@ -120,4 +123,10 @@ None.
 ## Self-Check: PASSED
 
 - FOUND: crates/slicefs-cli/tests/read_buffers_tests.rs, crates/slicefs/src/content.rs, crates/slicefs/src/filesystem.rs
-- FOUND commits: 343b3555, 0699bb3d, 540dab1c (all ancestors of HEAD)
+- FOUND commits: 343b3555, 0699bb3d, 540dab1c, 81301a26, 7e83a3ab (all ancestors of HEAD)
+
+## Notes for later plans
+
+- 54-06: `read_root_with` has no read bytes hook. Its `ReadOut` path must apply the hook.
+- 54-07: the free path now forks the reader after each READ. That is one clone of a node map of at most 16 `Arc`s and of the cursor path, plus one short lock of the seed.
+- `docs/research/io-performance.md:402` still describes the old cold private reader. It is a research record of the state at that time, so it was not changed.
