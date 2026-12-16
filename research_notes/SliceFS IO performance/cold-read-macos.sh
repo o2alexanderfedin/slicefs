@@ -15,7 +15,10 @@
 #   CPU   = `ps -o cputime` of the daemon before and after the read (10 ms
 #           steps), in ms per MiB;
 #   peak RSS = "maximum resident set size" of `/usr/bin/time -l` over the
-#           read-only mount, which only reads.
+#           read-only mount, which only reads (ro_maxrss); it also counts
+#           pages that the allocator freed (MADV_FREE) and the kernel did not
+#           take back yet, so the row also has "peak memory footprint" of the
+#           same output (ro_peakfp), the memory that macOS charges.
 #   direct = the same dd read of the source file on the plain file system
 #           (APFS) of WORK, right before the SliceFS read, the same purge;
 #           with purge=no both read their backing bytes from the file cache
@@ -144,7 +147,7 @@ drop() { [ "$PURGE" = yes ] && sudo -n purge >/dev/null 2>&1; }
 
 out "== macOS baseline (FSKit), commit $COMMIT, date $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 out "HOST os=$(sw_vers -productVersion) cpus=$(sysctl -n hw.ncpu) load=$(load1) backend=fskit purge=$PURGE mib=$MIB rounds=$ROUNDS"
-out "METHOD cold=a new FSKit mount for each read (plus purge of the file cache when purge=yes); direct=the same dd read of the source file on APFS right before each SliceFS read, the same purge (purge=no: both read their backing bytes from the file cache); reader cpu=user+sys of dd from getrusage; cpu=ps -o cputime of the daemon before and after the read, 10 ms steps, in ms/MiB; peak RSS=maximum resident set size of /usr/bin/time -l over the read-only mount, which only reads; text corpus=tar of /usr/share /usr/lib /usr/libexec plus /usr/bin/*; not comparable with the Linux rows"
+out "METHOD cold=a new FSKit mount for each read (plus purge of the file cache when purge=yes); direct=the same dd read of the source file on APFS right before each SliceFS read, the same purge (purge=no: both read their backing bytes from the file cache); reader cpu=user+sys of dd from getrusage; cpu=ps -o cputime of the daemon before and after the read, 10 ms steps, in ms/MiB; peak RSS=maximum resident set size of /usr/bin/time -l over the read-only mount, which only reads (it counts freed MADV_FREE pages too), and peak memory footprint of the same output; text corpus=tar of /usr/share /usr/lib /usr/libexec plus /usr/bin/*; not comparable with the Linux rows"
 
 head -c $((MIB * 1048576)) /dev/urandom > "$W/rand"
 (tar cf - /usr/share /usr/lib /usr/libexec 2>/dev/null; cat /usr/bin/* 2>/dev/null) | head -c $((MIB * 1048576)) > "$W/text"
@@ -154,7 +157,7 @@ done
 
 N=0; FAILS=0; STOPPED=
 one_row() { # $1 round, $2 profile, $3 corpus, $4 cfg
-  local round=$1 prof=$2 corpus=$3 cfg=$4 fail= rd=- cp=- dc=- tx=- cx=- d_rd=- d_dc=- rss=- pools=- c0 c1 sec cs dsec dcs rc
+  local round=$1 prof=$2 corpus=$3 cfg=$4 fail= rd=- cp=- dc=- tx=- cx=- d_rd=- d_dc=- rss=- pfp=- pools=- c0 c1 sec cs dsec dcs rc
   local G=()
   N=$((N + 1))
   [ "$cfg" = off ] && G=(--pools false)
@@ -204,12 +207,13 @@ one_row() { # $1 round, $2 profile, $3 corpus, $4 cfg
       fi
       stop_mount $TP || fail=${fail:-unmount}
       rss=$(awk '/maximum resident set size/{printf "%d", $1 / 1048576}' "$W/m$N-ro.err")
+      pfp=$(awk '/peak memory footprint/{printf "%d", $1 / 1048576}' "$W/m$N-ro.err")
       pools=$(cat "$W/m$N-ro.log" "$W/m$N-ro.err" | grep -m1 -o 'pools: .*' | tr ' ' '_')
     else
       fail=ro_mount; log "$(tail -5 "$W/m$N-ro.log" "$W/m$N-ro.err")"; stop_mount $TP
     fi
   fi
-  local line="MROW r=$round profile=$prof corpus=$corpus cfg=$cfg d_read=$d_rd d_dcpu=$d_dc ro_read=$rd ro_cpu=$cp ro_dcpu=$dc ro_tx=$tx ro_cx=$cx ro_maxrss=${rss:--} load=$(load1) purge=$PURGE ro_pools=${pools:--}"
+  local line="MROW r=$round profile=$prof corpus=$corpus cfg=$cfg d_read=$d_rd d_dcpu=$d_dc ro_read=$rd ro_cpu=$cp ro_dcpu=$dc ro_tx=$tx ro_cx=$cx ro_maxrss=${rss:--} ro_peakfp=${pfp:--} load=$(load1) purge=$PURGE ro_pools=${pools:--}"
   case "$fail" in
     "") ;;
     CONTENT_MISMATCH) line="$line CONTENT_MISMATCH"; FAILS=$((FAILS + 1)) ;;
