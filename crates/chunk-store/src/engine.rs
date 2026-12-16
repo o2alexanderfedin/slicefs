@@ -142,6 +142,28 @@ pub struct ChunkStore {
     logged_bytes: AtomicU64,
 }
 
+/// The work of the file READs of a front since it was made (see
+/// [`ChunkStore::read_counters`]): for tests that bound the syscalls and the
+/// copies of a READ.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadCounts {
+    /// Calls of `FileReader::read_into` that read bytes.
+    pub reads: u64,
+    /// Preads of pack bytes.
+    pub preads: u64,
+    /// Bytes that preads put into extent buffers.
+    pub extent_bytes: u64,
+    /// Bytes written into decode buffers (decompressed chunks, copies from
+    /// the packs in RAM of a writer).
+    pub decoded_bytes: u64,
+    /// Bytes copied into the own buffer of a reply.
+    pub copied_bytes: u64,
+    /// Bytes copied into the slot of a reader.
+    pub slot_bytes: u64,
+    /// Manifest nodes that readers loaded from the store.
+    pub node_loads: u64,
+}
+
 /// What a front has put since it was made (see [`ChunkStore::put_counts`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PutCounts {
@@ -572,6 +594,12 @@ impl ChunkStore {
     /// new object from a dedup hit, so a repeated object counts again.
     pub fn put_counts(&self) -> PutCounts {
         PutCounts { puts: self.puts.load(Ordering::Relaxed), bytes: self.put_bytes.load(Ordering::Relaxed) }
+    }
+
+    /// The work of the file READs of this front (test counters).
+    #[doc(hidden)]
+    pub fn read_counters(&self) -> ReadCounts {
+        ReadCounts::default()
     }
 
     /// Whether a GC runs on this front. The front has none: the collector of

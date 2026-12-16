@@ -2,10 +2,15 @@
 //! chunks, and a reply of slices of pooled buffers (`FileReader::read_into`).
 
 use chunk_store::file::{for_each_entry, FileReader, FileWriter, LEAF_ENTRIES, NODE_CUT_ONE_IN, NODE_MIN};
+use chunk_store::engine::ReadCounts;
 use chunk_store::{ChunkStore, ObjectId, Options, DIGEST_LEN};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use storage::mem_shared::MemShared;
+use storage::{Listed, PackName, SharedPacks, SnapName};
+use storage_engine::{read_table, Store};
 
 const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
@@ -143,3 +148,204 @@ fn read_into_gives_the_bytes_of_the_file() {
     }
 }
 
+
+// ── Preads and copies of a READ ───────────────────────────────────────────────
+
+/// The memory backend. When armed, it records each pack read as (pack,
+/// offset, length).
+struct Counting {
+    m: Arc<MemShared>,
+    armed: AtomicBool,
+    reads: Mutex<Vec<(PackName, u64, usize)>>,
+}
+
+impl Counting {
+    fn new() -> Arc<Counting> {
+        Arc::new(Counting { m: Arc::new(MemShared::new()), armed: AtomicBool::new(false), reads: Mutex::new(Vec::new()) })
+    }
+
+    fn arm(&self) {
+        self.reads.lock().unwrap().clear();
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    fn take(&self) -> Vec<(PackName, u64, usize)> {
+        std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+
+    /// A store on this wrapper.
+    fn store(self: &Arc<Self>) -> Store {
+        let scratch = std::env::temp_dir().join(format!("slicefs-read-plan-{}-{}", std::process::id(), SCRATCH.fetch_add(1, Ordering::Relaxed)));
+        Store::new(self.clone(), self.m.clone(), scratch)
+    }
+}
+
+static SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+impl SharedPacks for Counting {
+    fn max_pack(&self) -> u64 {
+        self.m.max_pack()
+    }
+    fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        self.m.write(name, data)
+    }
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        if self.armed.load(Ordering::SeqCst) {
+            self.reads.lock().unwrap().push((name, off, buf.len()));
+        }
+        self.m.read(name, off, buf)
+    }
+    fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+        self.m.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.each(f)
+    }
+    fn snap_write(&self, name: SnapName, from: &std::fs::File) -> storage::Result<()> {
+        self.m.snap_write(name, from)
+    }
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.m.snap_read(name, off, buf)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[SnapName]) -> storage::Result<()> {
+        self.m.snap_remove(names)
+    }
+}
+
+/// For each pack: the stored ranges of the chunks of the files.
+fn data_ranges(m: &MemShared, chunks: &HashSet<ObjectId>) -> HashMap<PackName, Vec<Range<u64>>> {
+    let mut names = Vec::new();
+    m.each(&mut |l| {
+        names.push(l.name);
+        Ok(())
+    })
+    .unwrap();
+    let mut out = HashMap::new();
+    for name in names {
+        let t = read_table(m, name).unwrap();
+        let v: Vec<Range<u64>> = t
+            .entries
+            .iter()
+            .filter(|(id, _)| chunks.contains(id))
+            .map(|(_, l)| l.off as u64..l.off as u64 + l.stored as u64)
+            .collect();
+        if !v.is_empty() {
+            out.insert(name, v);
+        }
+    }
+    out
+}
+
+/// The reads of each pack that overlap a data range of it.
+fn data_reads(reads: &[(PackName, u64, usize)], ranges: &HashMap<PackName, Vec<Range<u64>>>) -> HashMap<PackName, usize> {
+    let mut n = HashMap::new();
+    for (name, off, len) in reads {
+        let end = off + *len as u64;
+        if ranges.get(name).is_some_and(|v| v.iter().any(|r| r.start < end && *off < r.end)) {
+            *n.entry(*name).or_insert(0) += 1;
+        }
+    }
+    n
+}
+
+fn delta(a: ReadCounts, b: ReadCounts) -> ReadCounts {
+    ReadCounts {
+        reads: b.reads - a.reads,
+        preads: b.preads - a.preads,
+        extent_bytes: b.extent_bytes - a.extent_bytes,
+        decoded_bytes: b.decoded_bytes - a.decoded_bytes,
+        copied_bytes: b.copied_bytes - a.copied_bytes,
+        slot_bytes: b.slot_bytes - a.slot_bytes,
+        node_loads: b.node_loads - a.node_loads,
+    }
+}
+
+#[test]
+fn at_most_two_preads_per_pack_per_read() {
+    let c = Counting::new();
+    let w = ChunkStore::new(c.store(), Options::default()).unwrap();
+    let files = two_files(&w);
+    let mut chunks = HashSet::new();
+    let mut edges = Vec::new();
+    for (_, _, key) in &files {
+        let e = entries(&w, *key);
+        chunks.extend(e.iter().map(|x| x.0));
+        edges.push(leaf_edges(&e));
+    }
+    let ranges = data_ranges(&c.m, &chunks);
+    assert!(!ranges.is_empty(), "the chunks are in packs of the backend");
+    let r = ChunkStore::read_only(c.store(), w.hasher(), w.profile()).unwrap();
+    for (front, s) in [("write", &w), ("read-only", &r)] {
+        for (f, (name, data, key)) in files.iter().enumerate() {
+            for shift in [0u64, 1000] {
+                let mut reader = FileReader::open(s, *key).unwrap();
+                let mut offset = shift;
+                let mut first = true;
+                while offset < data.len() as u64 {
+                    let before = s.read_counters();
+                    c.arm();
+                    let out = reader.read_into(s, offset, READ).unwrap();
+                    let reads = c.take();
+                    let d = delta(before, s.read_counters());
+                    assert!(out.to_vec() == want(data, offset, READ), "{front} {name} at {offset}");
+                    for (pack, n) in data_reads(&reads, &ranges) {
+                        assert!(n <= 2, "{front} {name} at {offset}: {n} data reads of pack {pack}");
+                    }
+                    let end = offset + READ as u64;
+                    let in_one_leaf = !edges[f].iter().any(|&e| offset < e && e < end) && !edges[f].contains(&offset);
+                    if !first && in_one_leaf {
+                        assert_eq!(d.node_loads, 0, "{front} {name} at {offset}: a READ inside the leaf of the last one");
+                    }
+                    assert_eq!(d.reads, 1, "{front} {name} at {offset}");
+                    first = false;
+                    offset = end;
+                }
+            }
+        }
+    }
+    c.armed.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn read_counters_bound_the_copies() {
+    let mem = Arc::new(MemShared::new());
+    let w = ChunkStore::on_mem(mem.clone(), Options::default()).unwrap();
+    let files = two_files(&w);
+    let max = w.profile().max() as u64;
+    // A cold read-only front: each chunk comes from a pread of a pack.
+    let s = ChunkStore::read_only(Store::new(mem.clone(), mem, std::env::temp_dir()), w.hasher(), w.profile()).unwrap();
+    for (name, data, key) in &files {
+        let mut reader = FileReader::open(&s, *key).unwrap();
+        let start = s.read_counters();
+        let mut offset = 0u64;
+        while offset < data.len() as u64 {
+            let before = s.read_counters();
+            let out = reader.read_into(&s, offset, READ).unwrap();
+            assert!(out.to_vec() == want(data, offset, READ), "{name} at {offset}");
+            let d = delta(before, s.read_counters());
+            assert_eq!(d.reads, 1);
+            assert!(d.preads >= 1, "{name} at {offset}: {d:?}");
+            assert!(d.extent_bytes <= READ as u64 + max, "{name} at {offset}: {d:?}");
+            assert!(d.copied_bytes + d.slot_bytes <= 2 * max, "{name} at {offset}: {d:?}");
+            if *name == "noise" {
+                assert_eq!(d.decoded_bytes, 0, "{name} at {offset}: {d:?}");
+            } else {
+                assert!(d.decoded_bytes > 0 && d.decoded_bytes <= READ as u64 + 2 * max, "{name} at {offset}: {d:?}");
+            }
+            offset += READ as u64;
+        }
+        let t = delta(start, s.read_counters());
+        let mib = data.len() as u64 / MIB as u64;
+        println!(
+            "READ COUNTERS {name} per MiB: preads={} extent_bytes={} decoded_bytes={} copied_bytes={} slot_bytes={}",
+            t.preads / mib,
+            t.extent_bytes / mib,
+            t.decoded_bytes / mib,
+            t.copied_bytes / mib,
+            t.slot_bytes / mib
+        );
+    }
+}
