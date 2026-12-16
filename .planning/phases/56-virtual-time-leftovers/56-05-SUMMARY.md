@@ -32,7 +32,7 @@ estimate:
   tokens: 90000
   tasks: 2
 actuals:
-  tokens: 6100
+  tokens: 6088
   tasks: 2
   commits: 2
 plan_head_before: e8b89382be3a18a9ad3d37350c9e07e9e180edea
@@ -98,7 +98,8 @@ After this plan (OP_TIME = 4 ms), the whole binary takes 21.06 s, 21.14 s, 21.25
 - `cargo test -p slicefs-cli --features deadlock-detect --test stress_harness --no-run`: exit 0.
 - `bash scripts/time-inventory.sh --gate`: exit 0. There are 0 `fixed` records in `stress_harness.rs` (HEAD had 9 of them). These hits are left: `start_deadlock_watchdog` 1 x `test-event-poll`, `s5_gate_fairness` 6 x `test-spike`, and `s7_budget_baseline` 1 x `test-event-poll` (the flusher start poll, not changed). There are no hits in `commit_loop_every` or `sample`.
 - Grep criteria: `common::manual_app(` 1, `StopSignal::with_clock(` 2, `advance(OP_TIME)` 1, `sleepers()` 1, `slot_wait` 1, `Instant::now() + Duration::from_secs(s)` 0, `break cycles` 1, `// spike S5 (by hand):` 6, `fixed wait (` 0.
-- `cargo +1.100.0 clippy -p slicefs-cli --tests -- -D warnings` (the pinned toolchain of the safety gate): exit 0. The only warnings are from vendor/fuser and the workspace manifest.
+- clippy, the plan's command `cargo clippy -p slicefs-cli --tests -- -D warnings`. On the default toolchain of this host (nightly 2026-02-11), the exit is 101 because of an error that was there before this plan (see deviation 1). With the pinned toolchain of the clippy gate (`RUST_STABLE: "1.100.0"`, `.github/workflows/safety.yml:42`, used by `scripts/safety/clippy.sh:22`), the exit is 0. No line names `stress_harness.rs` on either toolchain. `cargo +1.100.0 clippy -p slicefs-cli --features deadlock-detect --test stress_harness -- -D warnings`, which compiles the changed deadlock checker, also gives exit 0.
+- Output parsers: `scripts/safety/deadlock.sh:47,48,67` reads `STRESS deadlock detected`, `STRESS watchdog` and `^max_inflight=N$`. `scripts/release/safety-report.sh:255` reads the `DEADLOCK long_run=ok` line of deadlock.sh. No script reads the new `STRESS run ...` or `STRESS commits ...` lines, and these lines match no pattern of those scripts.
 
 ## Clock-wait table (confirmed at 3a98141b)
 
@@ -108,7 +109,7 @@ After this plan (OP_TIME = 4 ms), the whole binary takes 21.06 s, 21.14 s, 21.25
 | 2 | lease renewal `RenewThread` / `keep_alive` | no | `crates/slicefs/src/lease.rs:288,312` (`while !stop.wait(every)`). Only `mount.rs:1177-1178`, `stats.rs:302`, `roots.rs:803` and `scrub.rs:737` start one. `keep_alive` (`crates/storage-engine/src/build.rs:511`) has no caller in slicefs, chunk-store or metadata. The harness uses `common::open_log` and `SliceFsFilesystem::new` |
 | 3 | `CellGuard::wait_step` | yes; ends at the event `done` (real I/O of the stepping worker) | `crates/slicefs/src/filesystem.rs:712` (`token.done.wait_on(&*clock, slice)`), `:279` (`STEP_WAIT` 15 s). The run stays below 10 s (assert) |
 | 4 | upload slot wait | yes; ends when a seal ends (seal thread, real I/O) | `crates/storage-engine/src/writer.rs:1225-1230` (`slot_wait` deadline on `store.clock`), `crates/storage-engine/src/store.rs:330` (`slot_wait` 10 s). The run stays below it (assert) |
-| 5 | `request::pause` in `handle_write_retrying` / `busy_retrying` | no; it needs a store-busy EIO (row 4 at its limit). A `debug_assert!` comes first with the gate held | `crates/slicefs/src/handlers.rs:563,568` and `:603,608` |
+| 5 | `request::pause` in `handle_write_retrying` / `busy_retrying` | no; a retry needs an EIO with the store-busy flag (row 4 at its limit). A `debug_assert!` comes first with the gate held | `crates/slicefs/src/handlers.rs:550` and `:590` (`if !matches!(r, ..Error(libc::EIO)) \|\| !take_store_busy() { return r; }`), `debug_assert!` at `:563,603`, pause at `:568,608`. In the harness, only S7 (system clock) calls `handle_write_retrying`. `busy_retrying` is reached through `handle_flush` (`:325`) |
 | 6 | `hold_shared_until` pause | no; with no request deadline it is `hold_shared` | `crates/slicefs/src/filesystem.rs:2411-2412` (`let Some(deadline) = deadline else { return Some(hold_shared(gate)) }`), pause at `:2428`. The harness has 0 `RequestScope` |
 | 7 | `Store::again` retry sleep | no; only `Transient`/`TimedOut` | `crates/storage-engine/src/store.rs:475`. `crates/storage/src/error.rs:78-87` (`io_err` gives `NotFound`, `AlreadyExists`, `NoSpace`, `Io`) |
 | 8 | `throttle_wait` | no; only `throttle_write` calls it | `crates/slicefs/src/filesystem.rs:2349`, `:3839`. `throttle_write` callers: `fuse_callbacks.rs:280,298`, and in the harness only S7 with `S7_FLUSHER=1` (system clock), `stress_harness.rs` S7 `put` |
@@ -124,24 +125,29 @@ No pure clock sleep (rows 5, 6, 7, 10a) is reachable. The only tracked loop of a
 
 ### Auto-fixed / adjusted
 
-**1. [Rule 3 - Blocking] Baseline ops needed a temporary print line**
+**1. The plan's clippy command exits non-zero on this host, because of an error that was there before this plan**
+- **Found during:** Task 2 verify
+- **Issue:** `cargo clippy -p slicefs-cli --tests -- -D warnings` on the default toolchain (nightly 2026-02-11, rustc 1.95.0-nightly) exits 101. The cause is `crates/slicefs-cli/tests/multi_handle_posix.rs:58` (`leading irrefutable pattern in let chain`). This plan did not change that file (`git diff e8b89382 -- crates/slicefs-cli/tests/multi_handle_posix.rs` is empty). No error or warning names `stress_harness.rs`.
+- **What I did:** I did not fix it, because it is out of scope. The same command on the pinned toolchain of the clippy gate (`1.100.0`, `.github/workflows/safety.yml:42`) exits 0. I did not write it to `deferred-items.md`, because plan 56-06 runs in parallel and can write that file too.
+
+**2. [Rule 3 - Blocking] Baseline ops needed a temporary print line**
 - **Found during:** Task 1 step 0
 - **Issue:** The unchanged binary does not print `ops` for `serialize_off_target` or `crash_replay_matches_apply` (`ops=` only in `long_run`), so step 0 could not record them.
 - **Fix:** I added one temporary `println!` at the end of `run()`, built the binary and copied it. Then I restored the file with `git checkout -- crates/slicefs-cli/tests/stress_harness.rs` and ran the copy 3 times. I used no stash, and the temporary line was never committed. I also kept the 3 `finished in` times of the binary with no change.
 - **Commit:** none (measurement only)
 
-**2. The track of the commit loop is taken by the caller, not inside `commit_loop_every`**
+**3. The track of the commit loop is taken by the caller, not inside `commit_loop_every`**
 - **Found during:** Task 1 step 4
 - **Issue:** The plan has `commit_loop_every` take `stop.track(..)`. It also says that `run()` must know that the track is there before it spawns the workers. With the plan's signature `(stop, every)`, `commit_loop_every` cannot tell `run()` that the track is ready.
 - **Fix:** The scoped commit thread in `run()` takes `stop.track("stress commit loop")`, drops the sender of a channel, and then calls `ctx.commit_loop(&stop)`. `run()` does `tracked.recv()` before the workers start. `commit_loop_every` keeps the plan's signature, and its doc says that the caller takes the track on a manual clock. The S7 committer (system clock) takes no track, because a track is a no-op on the system clock.
 
-**3. Clock-wait row 11 is not reached** (see the table). This is a documentation fix only.
+**4. Clock-wait row 11 is not reached** (see the table). This is a documentation fix only.
 
 None of the other steps changed: OP_TIME stays at the start value 4 ms (no load failure). The App form of the file system works with `common::reload_and_replay` (no fallback).
 
 ## Deferred Issues
 
-- `cargo clippy -p slicefs-cli --tests -- -D warnings` on the default toolchain of this host (nightly 2026-02-11, rustc 1.95.0-nightly) fails in `crates/slicefs-cli/tests/multi_handle_posix.rs:58` (`leading irrefutable pattern in let chain`). That file is not in this plan, and the error was there before this plan. The pinned toolchain of the safety gate (`cargo +1.100.0`) gives exit 0, and no line names `stress_harness.rs` on either toolchain. I did not write it to `deferred-items.md`, because plan 56-06 runs in parallel and can write that file too.
+- The nightly-only clippy error in `multi_handle_posix.rs:58` (deviation 1).
 
 ## Threat Flags
 
