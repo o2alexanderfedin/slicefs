@@ -37,7 +37,7 @@ decisions:
   - "drop_slot runs at every last close (uncount), not only for orphans; reclaim_inode still removes the entry"
   - "content::Reader::drop_slot was not added: drop_slot of the file system clears the slot owner of the entry directly, so a wrapper would be unused code"
 metrics:
-  duration: about 45 min of work plus about 25 min of Docker runs
+  duration: about 28 min (06:45Z to 07:13Z, with the Docker smoke and coverage runs)
   completed: 2026-12-16
 actuals:
   tokens: 9800
@@ -81,7 +81,10 @@ Each inode in the readers map now has one decoded-chunk slot that all its reader
   - `COVERAGE floor=95.00 result=ok`
   - `scripts/safety/coverage-floor.txt` unchanged.
 - Gates: `time-inventory.sh --self-test` 0, `--gate` 0, `storage-inventory.sh --self-test` 0, `--gate` 0, `fault-ledger.sh --strict` `LEDGER ok rows=22 kept=20 retired=2 pending=0`.
-- `cargo clippy --keep-going -p storage-engine -p chunk-store -p slicefs -p slicefs-cli --all-targets -- -D warnings`: one error, in `crates/slicefs-cli/tests/multi_handle_posix.rs:58` (a leading irrefutable pattern in a let chain). That code is the same on `develop` (54-05) and this plan did not touch the file, so it is in `deferred-items.md`. No other error.
+- Clippy was run on the four changed crates, not the whole workspace: `cargo clippy --keep-going -p storage-engine -p chunk-store -p slicefs -p slicefs-cli --all-targets -- -D warnings`: one error, in `crates/slicefs-cli/tests/multi_handle_posix.rs:58` (a leading irrefutable pattern in a let chain). That code is the same on `develop` (54-05) and this plan did not touch the file, so it is in `deferred-items.md`. No other error.
+
+- `ab.sh` keeps the whole `pools:` line (`grep -m1 -o 'pools: .*'`) and picks no field by name, so the added slots part does not change its parse. No sample `pools:` line is in `docs/` or `scripts/`.
+- Known limit: a READ with no open handle (or a release before the first READ of an inode adds its entry) keeps its slot until the map clear or the cap evicts it. It stays under the 64 MiB cap.
 
 ## af:plain
 
@@ -109,6 +112,7 @@ Task 2: RED commit 5ff35478 first. `the_last_release_frees_the_slot` failed (`he
 - `content::Reader::drop_slot` was not added (see decisions): it would be unused. `drop_slot` of the file system calls `SlotOwner::clear` on the entry.
 - The opens use one helper, `open_reader(root, slot)`; `with_slot` appears in it and in the doc of `read_root_with` (the grep `with_slot` gives 2).
 - The tests of release, eviction and the pools line read 1 KiB, not 4 KiB: a chunk of the default profile can be exactly 4 KiB, and the slot keeps only a chunk larger than the READ.
+- `a_deleted_inode_frees_its_slot` reads with no open handle, so the unlink reclaims the inode at once (the plan said: unlink, then release of the last handle). With a handle, the release would also run `drop_slot`, so the test would not show the reclaim path by itself.
 - `evicted_readers_free_their_slots` commits once after the 65 files (19 s to 7 s for the file).
 - The extra test `a_new_content_keeps_the_slot_of_the_inode` covers the reopen branch (the plan's two Task 1 tests pass also without the per-inode slot, because a fork of the seed already shared the slot of the reader since 55-02).
 
