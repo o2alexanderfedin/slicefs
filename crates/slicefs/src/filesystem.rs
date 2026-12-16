@@ -376,6 +376,11 @@ fn add_to(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>, n: u64)
 /// A function the tests run inside a rebase (see `test_set_rebase_hook`).
 pub type RebaseHook = Arc<dyn Fn() + Send + Sync>;
 
+/// A function the tests run on the bytes of each read reply (see
+/// `test_set_read_bytes_hook`): argument 1 is the inode, argument 2 the
+/// reply bytes, which it may change.
+pub type ReadBytesHook = Arc<dyn Fn(u64, &mut Vec<u8>) + Send + Sync>;
+
 /// A point where a test can park a request (see `test_set_pause_hook`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pause {
@@ -1338,6 +1343,9 @@ pub struct SliceFsFilesystem {
     /// Run inside each read through the per-inode reader, with it locked
     /// (for tests: a reader parked in the middle of a read).
     read_hook: sync::Mutex<Option<RebaseHook>>,
+    /// Run on the bytes of each read of committed content, with no lock of
+    /// this file system held (for tests: a broken read path).
+    read_bytes_hook: sync::Mutex<Option<ReadBytesHook>>,
     /// Run in the I/O phase of each stream step (a push, a settle, the end
     /// of a flush snapshot), with the cell unlocked (for tests: a parked
     /// streaming write or fsync).
@@ -1480,6 +1488,7 @@ impl SliceFsFilesystem {
             last_relog_bytes: AtomicU64::new(0),
             rebase_hook: sync::Mutex::new(Rank::Short, None),
             read_hook: sync::Mutex::new(Rank::Short, None),
+            read_bytes_hook: sync::Mutex::new(Rank::Short, None),
             push_hook: sync::Mutex::new(Rank::Short, None),
             mkdir_hook: sync::Mutex::new(Rank::Short, None),
             pause_hook: sync::Mutex::new(Rank::Short, None),
@@ -1616,6 +1625,20 @@ impl SliceFsFilesystem {
     /// with that reader locked (`None`: no hook).
     pub fn test_set_read_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.read_hook.lock() = hook;
+    }
+
+    /// Test hook: run `hook` on the bytes of each read of committed content,
+    /// on every path of the per-inode reader (`None`: no hook). The fixture
+    /// check of `crates/slicefs/tests/store_v11_fixture.rs` uses it to show
+    /// that a broken read fails. On a read-only branch mount the reads run on
+    /// the file system of the current view, so the hook goes there too; a
+    /// later view of a following mount does not get it.
+    #[doc(hidden)]
+    pub fn test_set_read_bytes_hook(&self, hook: Option<ReadBytesHook>) {
+        *self.read_bytes_hook.lock() = hook.clone();
+        if let Some(view) = self.served() {
+            view.fs().test_set_read_bytes_hook(hook);
+        }
     }
 
     /// Test hook: run `hook` in the I/O phase of each stream step (a push,
@@ -3185,8 +3208,19 @@ impl SliceFsFilesystem {
     /// the per-inode reader cache (it keeps its node and chunk caches). The
     /// map lock is held only to clone or add the `Arc`; the per-inode reader
     /// is locked for the read only. If another read holds it, this read
-    /// opens a private reader instead of waiting (D-07).
+    /// opens a private reader instead of waiting (D-07). The read bytes hook
+    /// (a test hook) runs on the bytes, with no lock held.
     fn read_root(&self, ino: u64, root: &ObjectKey, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
+        let mut out = self.read_root_cached(ino, root, offset, size)?;
+        let hook = self.read_bytes_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook(ino, &mut out);
+        }
+        Ok(out)
+    }
+
+    /// The read of [`Self::read_root`], with no read bytes hook.
+    fn read_root_cached(&self, ino: u64, root: &ObjectKey, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
         let shared = self.readers.lock().get(&ino).cloned();
         let Some(shared) = shared else {
             // The first read of `ino`: open with no lock, then keep it.
