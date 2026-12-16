@@ -190,10 +190,13 @@ impl<'a> RehashArgs<'a> {
     }
 }
 
-/// The refusal for a source whose shared store lock cannot be taken (`why`
-/// says why).
+/// The refusal for a source whose shared store lock cannot be taken: `why`
+/// is the error of the lock (a command of this machine that holds the store
+/// lock runs now, or the lock file failed). Uncommitted changes and a
+/// writable mount do not stop the lock: the recovery and [`msg_in_use`]
+/// cover them.
 pub fn msg_src_busy(src: &Path, why: &str) -> String {
-    format!("{} has changes that are not committed or a mount writes it: commit and unmount first ({why}).", src.display())
+    format!("rehash cannot take the shared store lock of {}: {why}", src.display())
 }
 
 /// The refusal for a `dst` that holds something else than a copy of `src`.
