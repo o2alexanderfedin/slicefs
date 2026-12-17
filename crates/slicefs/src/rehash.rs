@@ -40,9 +40,13 @@
 //! end (so `slicefs gc` and the collector of a mount run no round beside it).
 //! It takes no lock of `<dst>`: the copy holds the lease of the branch of
 //! `<dst>`, so a second run into the same `<dst>` stops with the busy text of
-//! the lease and changes no file. A branch of `<src>` that a live writer holds
-//! (a mount on this or another machine) refuses the run ([`msg_in_use`]); the
-//! lease of a dead writer is ended, and its write log is replayed.
+//! the lease and changes no file. The run gives the lease back just before the
+//! done tag (step 5). A second run that starts in that short time copies
+//! again, and that does no harm: the temp files are gone already, each object
+//! is a hit, and its done tag is the same tag. A branch of `<src>` that a live
+//! writer holds (a mount on this or another machine) refuses the run
+//! ([`msg_in_use`]); the lease of a dead writer is ended, and its write log is
+//! replayed.
 //!
 //! The steps of a real run, and what a crash after each step leaves. `<dst>`
 //! is never opened by anything else until the last step: its header (the
@@ -81,15 +85,22 @@
 //!    commit and the same note counts as done; a name with another commit or
 //!    note stops the run (the directory is not a copy of this source). A
 //!    crash leaves some of the refs; the copy is not done.
-//! 5. The tag `sys/rehash-done`, made last (it is durable when it exists).
-//!    From here `<dst>` opens like any store.
-//! 6. `rehash-tmp` is removed, [`holder_branch`] (if there is one) is
-//!    deleted, and the report is made. A crash before the delete leaves
-//!    [`holder_branch`]. When it has the switch commit, it is expired, so the
-//!    next expiry pass of the copy removes it. The copy of a source with no
-//!    ref has no switch commit, so its holder has a record and no commit: no
-//!    expiry pass sees it, and only the same command again (on the done
-//!    copy) removes it.
+//! 5. `rehash-tmp` is removed, and the branch of the copy is closed: its
+//!    lease ends. Then the tag `sys/rehash-done` is made last, through a
+//!    writer with no branch (it is durable when it exists). From here
+//!    `<dst>` opens like any store. Thus a done copy never has a lease of the
+//!    run on its branch, also after a crash (#686). A lease with no proof
+//!    that its writer is dead (a copy of the directory, or a store that
+//!    moved to another machine) makes an open wait `expire`. A crash before
+//!    the tag leaves a copy that is not done, maybe with the lease of the
+//!    run; the next open of the branch (the same command again) ends that
+//!    lease, by the proof of the same kernel and lock file.
+//! 6. [`holder_branch`] (if there is one) is deleted, and the report is
+//!    made. A crash before the delete leaves [`holder_branch`]. When it has
+//!    the switch commit, it is expired, so the next expiry pass of the copy
+//!    removes it. The copy of a source with no ref has no switch commit, so
+//!    its holder has a record and no commit: no expiry pass sees it, and only
+//!    the same command again (on the done copy) removes it.
 //!
 //! The same command again after a crash at any step finishes the job: the
 //! walk starts again from the first value, an object that is in `<dst>`
@@ -98,7 +109,9 @@
 //! and the marker is written. An error that is not a crash (a damaged
 //! object or a failed read in `<src>`, a failed write) removes `rehash-tmp`;
 //! it leaves `<dst>` not done, and its message says to run the command again.
-//! A rerun on a copy that is done does nothing: its head may have moved since.
+//! A rerun on a copy that is done does not copy again (its head may have
+//! moved since). It only removes what a crash after the done tag leaves, also
+//! a crash of a run of an older build ([`tidy_done`]).
 //!
 //! `--dry-run` takes the shared lock, makes the checks of `<src>`, then
 //! reads and verifies the live tree and writes nothing (no `<dst>` is made,
@@ -346,8 +359,9 @@ pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args:
             let node = src_header.as_ref().and_then(header::Header::node).ok_or("the store header has no node line")?;
             let kind = classify_dst(app, d, src, node, target, target_profile, tree_salt)?;
             if let Dst::Done = kind {
-                // A crash after the done tag can leave the holder: remove it now.
-                delete_holder(app, d, &holder_branch(node));
+                // A crash after the done tag can leave the lease of the run,
+                // `rehash-tmp` and the holder: remove them now.
+                tidy_done(app, d, node)?;
                 return Ok(format!(
                     "The copy in {} is done already (the tag {} is there); it is not changed. Remove it first to copy again.",
                     d.display(),
@@ -1005,16 +1019,33 @@ fn copy_and_switch(
         .into());
     }
 
-    // Step 5: the done marker, last.
-    header::write_done(&cs_dst)?;
-    progress("rehash: copy done");
+    // The temp files go while the run holds the lease of the branch of the
+    // copy (a second run stops at that lease, see `DstBusy`). Then the branch
+    // is closed: its lease ends before the done marker, so a done copy never
+    // keeps a lease of this run, also after a crash (#686).
     remove_tmp(app, dst)?;
-    hook(args, Step::Done)?;
-
-    // Step 6: close and report.
     drop(log);
     cs_dst.close()?;
     drop(cs_dst);
+
+    // Step 5: the done marker, last, through a writer with no branch. A run
+    // of an older build published it through the branch of the copy: a crash
+    // there left the marker in the lease of the branch, and the open of the
+    // branch above ended that dead lease and so made the marker, with another
+    // commit. It names the same object, so it counts as made (#686).
+    let done = crate::open::open_copy_front(app, dst)?;
+    let made = header::write_done(&done);
+    let closed = done.close();
+    if let Err(e) = made
+        && !header::done_tag_of_rehash(app, dst, target)?
+    {
+        return Err(e.into());
+    }
+    closed?;
+    progress("rehash: copy done");
+    hook(args, Step::Done)?;
+
+    // Step 6: delete the holder and report.
     if holder.temp {
         delete_holder(app, dst, &holder.branch);
     }
@@ -1047,6 +1078,28 @@ fn delete_holder(app: &(impl StoreOpener + Hashers), dst: &Path, holder: &str) {
     if let Ok(refs) = crate::open::copy_ref_map(app, dst) {
         let _ = refs.store().delete_branch(holder);
     }
+}
+
+/// The cleanup of the done copy `dst` after a run that was killed after the
+/// done tag (#686). Such a run leaves [`holder_branch`]. A run of an older
+/// build made the done tag before it removed `rehash-tmp` and closed the
+/// branch of the copy, so it can also leave `rehash-tmp` and its lease on the
+/// branch of the switch. The end of that lease is best effort: the lease of a
+/// dead writer is ended by the rule of the open of a branch
+/// (`RefMap::end_dead_branches`, as [`recover_src`] does for the source), by
+/// the name of each branch that a switch can use (the branch of this host and
+/// [`holder_branch`]). A lease with no proof that its writer is dead stays,
+/// because a live mount of the done copy on another machine looks the same.
+/// Then the holder is deleted (a lease, also the lease of a dead writer,
+/// refuses the delete) and `rehash-tmp` is removed. Nothing else in the copy
+/// changes.
+fn tidy_done(app: &(impl StoreOpener + HostPlaces + Hashers), dst: &Path, node: [u8; 16]) -> Result<(), Error> {
+    let holder = holder_branch(node);
+    let branch = app.branch()?;
+    crate::open::ref_map(app, dst)?.end_dead_branches(&[branch.as_str(), holder.as_str()])?;
+    delete_holder(app, dst, &holder);
+    remove_tmp(app, dst)?;
+    Ok(())
 }
 
 /// The dry-run: read and verify the live tree, count what a real run
