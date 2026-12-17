@@ -117,69 +117,119 @@ fn file(fs: &SliceFsFilesystem, name: &str, data: &[u8]) -> u64 {
     ino
 }
 
-/// CONTEXT [Proof]: two READs in flight on one inode of a store with
-/// 16 MiB chunks. A holds the per-inode reader, parked by the read hook; B
-/// finds it busy, reads through a fork of the seed, fetches the first chunk
-/// and keeps it in the slot of the inode; then A reads from the slot. The
-/// chunk is fetched once (twice with pools off), B never waits for A, and
-/// no cold reader is opened. Returns the growth of `decodes` and of the
-/// slot hits.
-fn two_reads_in_flight(buffers: Buffers) -> (u64, u64) {
+/// The bound of a wait for an event of another thread of a test: a guard
+/// against a hang, not a check of a time (as `LIMIT` of follow_tests).
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// A pool that parks the first take of a big buffer (the fetch of a chunk of
+/// 1 MiB or more) once it is armed, until the test lets it go.
+struct GatePool {
+    inner: Arc<dyn storage_engine::BufferPool>,
+    armed: AtomicBool,
+    parked: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    go: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl storage_engine::Shrink for GatePool {
+    fn name(&self) -> &'static str {
+        "gate"
+    }
+
+    fn shrink_to(&self, keep: usize) -> usize {
+        self.inner.shrink_to(keep)
+    }
+}
+
+impl storage_engine::BufferPool for GatePool {
+    fn take(&self, min_len: usize) -> Vec<u8> {
+        if min_len >= MIB && self.armed.swap(false, Ordering::SeqCst) {
+            if let Some(tx) = self.parked.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.go.lock().unwrap().take() {
+                let _ = rx.recv_timeout(LIMIT);
+            }
+        }
+        self.inner.take(min_len)
+    }
+
+    fn give(&self, buf: Vec<u8>) {
+        self.inner.give(buf)
+    }
+
+    fn stats(&self) -> storage_engine::BufferStats {
+        self.inner.stats()
+    }
+}
+
+/// CONTEXT [Proof]: two READs in flight on one inode of a store with 16 MiB
+/// chunks that both miss its first chunk. A holds the per-inode reader and
+/// is parked inside its fetch of the chunk (the take of its read buffer);
+/// B finds the reader busy, forks the seed and needs the same chunk. With a
+/// slot, B waits for the fetch of A and uses its chunk; with no slot, B
+/// fetches the chunk itself and is done while A is still parked. No cold
+/// reader is opened. Returns the growth of `decodes`, of the slot hits and
+/// of the slot waits.
+fn two_reads_in_flight(pool: Arc<dyn storage_engine::BufferPool>, slot_bytes: usize) -> (u64, u64, u64) {
+    let (parked_tx, parked_rx) = channel::<()>();
+    let (go_tx, go_rx) = channel::<()>();
+    let gate = Arc::new(GatePool { inner: pool, armed: AtomicBool::new(false), parked: Mutex::new(Some(parked_tx)), go: Mutex::new(Some(go_rx)) });
+    let buffers = Buffers::with_slots(gate.clone(), Arc::new(storage_engine::Slots::new(slot_bytes)));
     let dir = TempDir::new().unwrap();
     let (fs, cs) = new_fs(dir.path(), big_profile(), buffers);
     let data = noise(24 * MIB, 5);
     let ino = file(&fs, "big", &data);
     // Every chunk but the last is at least 1 MiB, so [0, 256 KiB) is in the
-    // first chunk. The warm read makes the entry and its seed.
+    // first chunk. The warm read (of the tail) makes the entry and its seed.
     let tail = data.len() - READ;
     assert!(read(&fs, ino, tail, READ) == data[tail..], "warm read");
     let cold = fs.test_cold_reader_opens();
-    let (decodes, hits) = (cs.read_counters().decodes, cs.buffers().slots().stats().hits);
-
-    let (inside_tx, inside_rx) = channel::<()>();
-    let (go_tx, go_rx) = channel::<()>();
-    let (inside_tx, go_rx) = (Mutex::new(inside_tx), Mutex::new(go_rx));
-    let parked = AtomicBool::new(false);
-    fs.test_set_read_hook(Some(Arc::new(move || {
-        if !parked.swap(true, Ordering::SeqCst) {
-            let _ = inside_tx.lock().unwrap().send(());
-            let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
-        }
-    })));
+    let slots = Arc::clone(cs.buffers().slots());
+    let (decodes, before) = (cs.read_counters().decodes, slots.stats());
+    gate.armed.store(true, Ordering::SeqCst);
     let fs = &fs;
+    let b_done = AtomicBool::new(false);
     let (a, b) = std::thread::scope(|sc| {
         let a = sc.spawn(|| read(fs, ino, 0, READ));
-        inside_rx.recv_timeout(Duration::from_secs(5)).expect("A parked inside the read");
-        let (done_tx, done_rx) = channel::<Vec<u8>>();
-        let b = sc.spawn(move || {
-            let _ = done_tx.send(read(fs, ino, READ, READ));
+        parked_rx.recv_timeout(LIMIT).expect("A parked inside its fetch");
+        let b = sc.spawn(|| {
+            let out = read(fs, ino, READ, READ);
+            b_done.store(true, Ordering::SeqCst);
+            out
         });
-        let b_done = done_rx.recv_timeout(Duration::from_secs(5));
+        // B waits for the fetch of A (a slot), or B is done (no slot).
+        let end = std::time::Instant::now() + LIMIT;
+        while slots.stats().waits == before.waits && !b_done.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < end, "B neither waited nor finished: {}", slots.stats());
+            // real time: event poll: the wait of B or its end, on another thread of the test
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let _ = go_tx.send(());
-        let a = a.join().unwrap();
-        b.join().unwrap();
-        (a, b_done)
+        (a.join().unwrap(), b.join().unwrap())
     });
-    fs.test_set_read_hook(None);
-    let b = b.expect("B finished while A held the per-inode reader");
     assert!(a == data[..READ], "A's read");
     assert!(b == data[READ..2 * READ], "B's read");
     assert_eq!(fs.test_cold_reader_opens(), cold, "B forked the seed: no cold reader");
-    (cs.read_counters().decodes - decodes, cs.buffers().slots().stats().hits - hits)
+    let after = slots.stats();
+    (cs.read_counters().decodes - decodes, after.hits - before.hits, after.waits - before.waits)
+}
+
+fn class_pool() -> Arc<dyn storage_engine::BufferPool> {
+    Arc::new(storage_engine::ByteClasses::new("test", &storage_engine::BUFFER_CLASSES, storage_engine::DEFAULT_BUFFER_BYTES))
 }
 
 #[test]
-fn two_reads_in_flight_decode_one_chunk_once() {
-    let (decodes, hits) = two_reads_in_flight(Buffers::pooled());
-    assert_eq!(decodes, 1, "B fetched the chunk, A read it from the slot");
-    assert!(hits >= 1, "A's read was a slot hit");
+fn two_reads_in_flight_that_miss_one_chunk_decode_it_once() {
+    let (decodes, hits, waits) = two_reads_in_flight(class_pool(), storage_engine::DEFAULT_SLOT_BYTES);
+    assert_eq!(decodes, 1, "A fetched the chunk, B used it");
+    assert_eq!((hits, waits), (1, 1), "B waited for the fetch of A and got its chunk");
 }
 
 #[test]
 fn two_reads_in_flight_with_no_slot_decode_twice() {
-    let (decodes, hits) = two_reads_in_flight(Buffers::with_slot_bytes(Arc::new(storage_engine::NoBuffers::new()), 0));
+    let (decodes, hits, waits) = two_reads_in_flight(Arc::new(storage_engine::NoBuffers::new()), 0);
     assert_eq!(decodes, 2, "with no slot each READ fetches the chunk");
-    assert_eq!(hits, 0);
+    assert_eq!((hits, waits), (0, 0));
 }
 
 /// The key `pools` off (the buffers that `App` picks for it) keeps the
