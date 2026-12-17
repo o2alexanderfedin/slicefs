@@ -81,6 +81,9 @@ pub struct ReadOut {
     own: Own,
     segs: Vec<(Src, Range<usize>)>,
     len: usize,
+    /// Spike #685: the cache entries of the chunks of this reply. They stay
+    /// in the shared cache index while the reply lives.
+    keep: Vec<storage_engine::ChunkHandle>,
 }
 
 // A reply goes to another thread (the FUSE reply).
@@ -115,7 +118,7 @@ pub(crate) enum Piece {
 impl ReadOut {
     /// A reply with no byte.
     pub(crate) fn empty() -> ReadOut {
-        ReadOut { shared: Vec::new(), own: Own::None, segs: Vec::new(), len: 0 }
+        ReadOut { shared: Vec::new(), own: Own::None, segs: Vec::new(), len: 0, keep: Vec::new() }
     }
 
     /// A reply of the bytes `v`: one owned segment, for callers that compose
@@ -123,7 +126,13 @@ impl ReadOut {
     pub fn from_vec(v: Vec<u8>) -> ReadOut {
         let len = v.len();
         let segs = if len == 0 { Vec::new() } else { vec![(Src::Own, 0..len)] };
-        ReadOut { shared: Vec::new(), own: Own::Vec(v), segs, len }
+        ReadOut { shared: Vec::new(), own: Own::Vec(v), segs, len, keep: Vec::new() }
+    }
+
+    /// Spike #685: keeps the cache entries `h` until this reply drops.
+    pub(crate) fn keep(mut self, h: Vec<storage_engine::ChunkHandle>) -> ReadOut {
+        self.keep = h;
+        self
     }
 
     /// The count of bytes.

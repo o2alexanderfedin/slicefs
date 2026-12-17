@@ -12,7 +12,7 @@
 
 use super::*;
 use pools::{Claim, LoadError, Loader, Waiter};
-use storage_engine::{chunk_charge, ChunkCache};
+use storage_engine::{chunk_charge, ChunkCache, ChunkHandle};
 
 /// The source of a cached piece: a chunk now, or the load of another READ.
 enum Src {
@@ -48,6 +48,9 @@ impl FileReader {
         // The claimed chunks: their loaders, ids, lengths, and the index of
         // their source in `srcs` (filled after the fetch).
         let mut loaders: Vec<Loader<ObjectId, SharedChunk>> = Vec::new();
+        // The cache entries of this READ: the reply keeps them, so the index
+        // finds them while the reply lives.
+        let mut keep: Vec<ChunkHandle> = Vec::new();
         let (mut ids, mut lens, mut at) = (Vec::new(), Vec::new(), Vec::new());
         let mut pos = offset;
         let walk = (|| -> Result<()> {
@@ -73,6 +76,7 @@ impl FileReader {
                                     return Err(Error::Corrupt(format!("chunk {:?}: {} bytes, manifest says {}", e.id, h.len(), e.len)));
                                 }
                                 srcs.push(Src::Ready((*h).clone()));
+                                keep.push(h);
                             }
                             Claim::Wait(w) => srcs.push(Src::Wait(w, e.id, e.len)),
                             Claim::Load(l) => {
@@ -125,7 +129,9 @@ impl FileReader {
                 let c = batch.chunk(k);
                 let charge = chunk_charge(&c);
                 srcs[at[k]] = Src::Ready(c.clone());
-                let _ = l.fill(Ok((c, charge)));
+                if let Ok(h) = l.fill(Ok((c, charge))) {
+                    keep.push(h);
+                }
             }
         }
         let mut chunks = Vec::with_capacity(srcs.len());
@@ -138,11 +144,13 @@ impl FileReader {
                     if h.len() as u64 != len {
                         return Err(Error::Corrupt(format!("chunk {:?}: {} bytes, manifest says {len}", h.key(), h.len())));
                     }
-                    (*h).clone()
+                    let c = (*h).clone();
+                    keep.push(h);
+                    c
                 }
             });
         }
-        let out = ReadOut::assemble(&pieces, zeros, &chunks, None, &store.buffers());
+        let out = ReadOut::assemble(&pieces, zeros, &chunks, None, &store.buffers()).keep(keep);
         counts.copied_bytes = out.own_len() as u64;
         counts.node_loads = self.loads - loads;
         store.note_read(&counts);

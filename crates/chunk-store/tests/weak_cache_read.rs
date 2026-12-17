@@ -205,3 +205,35 @@ fn pressure_at_full_cap() {
         }
     }
 }
+
+/// A reply in flight keeps its chunks findable: pressure drops the tail, but
+/// a READ beside the reply finds the chunks of the reply (no second decode).
+#[test]
+fn a_reply_in_flight_keeps_its_chunks_findable_under_pressure() {
+    let small = ChunkProfile::new(4 * KIB as u32, 8 * KIB as u32, 32 * KIB as u32).unwrap();
+    let data = noise(MIB, 6);
+    let mem = Arc::new(MemShared::new());
+    let s = front(&mem, small, Buffers::pooled_weak());
+    let key = write(&s, &data);
+    let mut first = None;
+    chunk_store::file::for_each_entry(&s, key, |id, _| {
+        first.get_or_insert(id);
+    })
+    .unwrap();
+    let first = first.unwrap();
+    let mut r = FileReader::open(&s, key).unwrap();
+    let reply = r.read_into(&s, 0, READ).unwrap();
+    let cache = s.buffers().chunks().cloned().unwrap();
+    cache.relieve(Pressure::Critical);
+    let st = cache.stats();
+    assert_eq!(st.tail_len, 0, "{st}");
+    assert!(st.index_len > 0, "the reply holds its chunks: {st}");
+    assert!(cache.get(&first).is_some(), "the first chunk of the reply is findable");
+    let c0 = s.read_counters();
+    let again = r.read_into(&s, 0, READ).unwrap();
+    assert_eq!(again.to_vec(), reply.to_vec());
+    assert_eq!(delta(c0, s.read_counters()).decodes, 0, "no second decode while the reply lives");
+    drop((reply, again));
+    let st = cache.stats();
+    assert_eq!((st.index_len, st.dead), (0, 0), "the last reply gone, the entries go: {st}");
+}

@@ -21,6 +21,10 @@ use crate::slots::SharedChunk;
 /// The decoded-chunk cache.
 pub type ChunkCache = WeakCache<ObjectId, SharedChunk>;
 
+/// A holder of one cached chunk: while it lives, the chunk stays in the
+/// index, so other READs find it and do not decode a second copy.
+pub type ChunkHandle = pools::Handle<ObjectId, SharedChunk>;
+
 /// The index shards of [`new_chunk_cache`].
 pub const CHUNK_CACHE_SHARDS: usize = 16;
 

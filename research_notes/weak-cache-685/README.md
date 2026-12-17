@@ -39,6 +39,11 @@ the measured facts. It gives no recommendation.
   cache and the slots are registered. The real sources (Linux PSI and cgroup
   events, the macOS memory pressure dispatch source) are not connected. The
   `PressureSource` trait is the place for them.
+- Each reply (`ReadOut`) keeps the cache entries of its chunks until it
+  drops. So a chunk of a reply in flight stays in the index, and another READ
+  finds it. (This keep was added after the measurement runs. In the measured
+  commit a2002107 a reply kept only the buffer, not the entry. So the
+  measured hit rates are hits in the tail only.)
 - The governor never removes an index entry that a live holder keeps.
   If it removed the entry, no memory would become free, because the holder
   keeps the object. The only result: the object is not shared. The next
@@ -49,6 +54,16 @@ the measured facts. It gives no recommendation.
   most 64), the prolly `NodeCache` of the metadata trees, and the idle
   buffers and zstd contexts of the pools (they have `Shrink`, which nothing
   calls yet).
+
+- The cache is one for each `App`, keyed by chunk id only. The slot had no
+  lookup across owners. A chunk id is the hash tag and the digest of the
+  checked bytes, so one id gives the same bytes in each store with the same
+  hasher. Stores with a different (keyed) hasher give different ids.
+- Deviations from the owner rules: `SLOT_LOCK` (the lock counters of the
+  slot table) is a static of the process in `slots.rs`, not a field. The
+  switch `SLICEFS_CHUNK_CACHE` is a variable that the CLI reads, not a
+  `Config` key. No thread of the mount calls `Governor::pump` yet. After
+  `Critical`, a `Warning` keeps the cap at 0 until `Normal` comes.
 
 ## Tests
 
@@ -65,7 +80,8 @@ the measured facts. It gives no recommendation.
 - `crates/chunk-store/tests/weak_cache_read.rs`: the weak arm gives the same
   bytes; concurrent READs leave no dead entry; pressure frees the tail and
   every taken buffer goes back to the pool; two files that share half of
-  their chunks.
+  their chunks; a reply in flight keeps its chunks in the index under
+  pressure, and a second READ does not decode them again.
 - `crates/storage-engine/src/slots/relieve.rs` and `chunk_cache.rs`:
   `Relieve` of the slots; chunks of one buffer count it once, and the buffer
   goes back to the pool after the last chunk.
@@ -97,6 +113,8 @@ The rows with times use only the 4/8/32 KiB profile. The 1/4/16 MiB rows
 
 ## Method
 
+- Lock wait was measured only on the 4/8/32 KiB profile. On that profile the
+  slot takes its lock only a few times for each mount.
 - Linux: OrbStack VM, 32 CPUs, kernel 7.2.12, release build of commit
   a2002107, 3 rounds, arms interleaved (order reversed in even rounds), 60
   rows, 0 failures. "Cold" is a new mount after a page cache drop. "Warm" is
@@ -139,6 +157,13 @@ larger than a 128 KiB READ). The weak cache hit:
 a chunk is in. On random data one 8 KiB chunk keeps its batch buffer alive. At
 the 64 MiB cap the tail held 292 to 1059 random-data chunks (about 2 to 8 MiB
 of chunk bytes) and about 2500 to 2800 text chunks.
+
+**Group charge and CLOCK.** The tail counts a buffer while one or more of its
+chunks are in the tail. A chunk with a second chance keeps its whole
+buffer. In the pressure run, `Warning` freed 790 entries and 33.2 MB, and
+`Critical` freed the last 45 entries and 33.4 MB. The hit rates and the
+decodes of the 4/8/32 KiB rows come from this charge, not from the weak
+index alone.
 
 **Hit rate, 1/4/16 MiB profile (counters only, 64 MiB files).**
 

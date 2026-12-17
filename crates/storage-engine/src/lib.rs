@@ -56,7 +56,7 @@ pub use pack::check_into;
 pub use pack::Loc;
 pub use storage::WriterId;
 pub use reader::{Reader, walk};
-pub use chunk_cache::{chunk_charge, new_chunk_cache, ChunkCache, CHUNK_CACHE_SHARDS};
+pub use chunk_cache::{chunk_charge, new_chunk_cache, ChunkCache, ChunkHandle, CHUNK_CACHE_SHARDS};
 pub use slots::{slot_lock_stats, SharedChunk, SlotOwner, SlotStats, Slots, DEFAULT_SLOT_BYTES};
 pub use record::Commit;
 pub use manual_clock::{ManualClock, SETTLE_CAP, SLEEP_CAP};

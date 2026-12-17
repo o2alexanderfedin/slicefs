@@ -1897,7 +1897,8 @@ impl SliceFsFilesystem {
 
     /// The `pools:` line of the unmount: the counters of the zstd context
     /// pools, of the read buffers and of the decoded-chunk slots of the
-    /// store, on one line (the slot part is the last one). A following
+    /// store, on one line (spike #685 adds the READ counters, the slot lock
+    /// counters and the weak cache counters after the slot part). A following
     /// mount has no data of its own (a placeholder store): its reads go to
     /// the views, and every view opens its store through the same `App`, so
     /// the line of the current view has the counters of all of them.
