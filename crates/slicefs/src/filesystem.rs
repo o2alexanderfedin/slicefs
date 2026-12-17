@@ -1350,11 +1350,15 @@ pub struct SliceFsFilesystem {
     /// the decoded-chunk slot of the inode, see [`InodeReader`]; the map lock
     /// is held only to find or add one. A reader whose key no longer matches
     /// the file content is replaced on use. The map keeps at most 64 entries
-    /// (a new inode empties a full map), which bounds the node caches. The
-    /// bytes of all slots are bounded by the slot cap of the store buffers,
-    /// not by the map: the slot of an entry is freed when the last `Arc` of
-    /// its owner drops (the map is emptied, a deleted inode is reclaimed),
-    /// and at the last release of the inode.
+    /// (a new inode empties a full map): the global slot cap bounds the
+    /// slots, but not the node caches, so this clear stays for them, and it
+    /// frees the slots of the entries too (review IN-01 of plan 55-07; the
+    /// CONTEXT text "replacing the 64-entry clear" is about the slots only).
+    /// The bytes of all slots are bounded by the slot cap of the store
+    /// buffers, not by the map: the slot of an entry is freed when the last
+    /// `Arc` of its owner drops (the map is emptied, a deleted inode is
+    /// reclaimed), and at the last release of the inode. The old entries
+    /// drop after the map unlock.
     readers: sync::Mutex<HashMap<u64, Arc<InodeReader>>>,
     /// `content::Reader::open` calls of the read paths of `read_root_with`
     /// (for tests: a READ that finds the per-inode reader busy forks its seed
