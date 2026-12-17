@@ -2807,7 +2807,9 @@ impl SliceFsFilesystem {
                 self.cells.remove(&cell);
             }
         }
-        self.readers.lock().remove(&ino);
+        // The entry drops after the unlock: its slot frees buffers.
+        let gone = self.readers.lock().remove(&ino);
+        drop(gone);
         match self.meta.delete_inode(ino) {
             Ok(()) | Err(MetaError::NotFound(_)) => {}
             Err(e) => eprintln!("[{}][FUSE] reclaim of inode {ino}: {e}", ts()),
@@ -3372,11 +3374,23 @@ impl SliceFsFilesystem {
             let mut r = self.open_reader(root, &slot)?;
             let out = f(&mut r);
             let entry = InodeReader::new(r, slot);
-            let mut readers = self.readers.lock();
-            if readers.len() >= 64 && !readers.contains_key(&ino) {
-                readers.clear();
-            }
-            readers.entry(ino).or_insert_with(|| Arc::new(entry));
+            // The old entries (a full map) and an entry that lost the race
+            // against a first READ on another worker drop after the unlock:
+            // their slots free buffers, and every READ takes this lock.
+            let (old, lost) = {
+                let mut readers = self.readers.lock();
+                let old = if readers.len() >= 64 && !readers.contains_key(&ino) { std::mem::take(&mut *readers) } else { HashMap::new() };
+                let lost = match readers.entry(ino) {
+                    std::collections::hash_map::Entry::Occupied(_) => Some(entry),
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(Arc::new(entry));
+                        None
+                    }
+                };
+                (old, lost)
+            };
+            drop(old);
+            drop(lost);
             return out;
         };
         let Some(mut r) = shared.reader.try_lock() else {
