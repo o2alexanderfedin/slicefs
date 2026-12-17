@@ -1,0 +1,14 @@
+Median per run, ms (ops and commits: count). n = runs.
+
+| test | mode | bin | n | setup | work | verify | ops | commits | commit | pre | cut | post | op_sum | gate_wait | adv_sum |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| crash_replay_matches_apply | many-files | F | 4 | 2762 | 3738 | 408 | 250 | 1 | 1511 | 406 | 51 | 1010 | 8771 | 1 | 5840 |
+| crash_replay_matches_apply | one-file | F | 4 | 1881 | 2462 | 62 | 250 | 1 | 1051 | 152 | 134 | 740 | 5219 | 1 | 4062 |
+| model_detects_planted_bug | many-files | F | 4 | 1928 | 1666 | 42 | 30 | 1 | 1128 | 354 | 0 | 802 | 362 | 0 | 0 |
+| model_detects_planted_bug | multi-handle | F | 4 | 1985 | 991 | 34 | 30 | 1 | 742 | 161 | 0 | 558 | 199 | 0 | 0 |
+| model_detects_planted_bug | one-file | F | 4 | 2805 | 1452 | 38 | 30 | 1 | 1140 | 144 | 0 | 996 | 274 | 0 | 0 |
+| serialize_off_target | many-files | F | 4 | 1958 | 3230 | 115 | 250 | 2 | 1590 | 554 | 2 | 1080 | 6343 | 1 | 890 |
+| serialize_off_target | multi-handle | F | 4 | 926 | 2180 | 64 | 500 | 3 | 1180 | 243 | 103 | 875 | 3618 | 19 | 2383 |
+| serialize_off_target | one-file | F | 4 | 2757 | 4560 | 63 | 250 | 2 | 2597 | 446 | 420 | 1868 | 7735 | 1 | 1704 |
+| short_many_files | many-files | F | 4 | 2754 | 6603 | 459 | 160 | 3 | 4020 | 1130 | 95 | 2906 | 2476 | 1 | 10954 |
+| short_one_file | one-file | F | 4 | 2706 | 13059 | 92 | 600 | 10 | 8312 | 245 | 2532 | 5768 | 5077 | 1181 | 26622 |

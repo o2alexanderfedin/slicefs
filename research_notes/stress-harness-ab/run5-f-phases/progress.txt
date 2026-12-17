@@ -1,0 +1,4 @@
+run  1 F: wall 17.64 s cpu 4.2 s load 22.5 ok rc=0
+run  2 F: wall 18.17 s cpu 4.6 s load 22.1 ok rc=0
+run  3 F: wall 16.03 s cpu 4.2 s load 24.2 ok rc=0
+run  4 F: wall 17.29 s cpu 4.6 s load 25.4 ok rc=0
