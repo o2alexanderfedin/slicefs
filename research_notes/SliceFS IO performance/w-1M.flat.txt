@@ -1,0 +1,40 @@
+    15.18%  [kernel.kallsyms]  [k] rep_movs_alternative                                                                                                                                                                                                                                                                                                                                                                                                           -      -            
+               |--14.04%--copy_folio_from_iter_atomic
+                --1.14%--copy_page_to_iter
+                           --0.76%--<storage_engine::writer::Writer>::put_as
+     9.17%  slicefs            [.] _blake3_hash_many_avx512                                                                                                                                                                                                                                                                                                                                                                                                       -      -            
+                --8.75%--0xffffffffffffffff
+     7.38%  slicefs            [.] fastcdc::v2020::cut_gear                                                                                                                                                                                                                                                                                                                                                                                                       -      -            
+                --6.96%--<fastcdc::v2020::FastCDC as core::iter::traits::iterator::Iterator>::next
+     7.08%  libc.so.6          [.] 0x00000000001641ed                                                                                                                                                                                                                                                                                                                                                                                                             -      -            
+               |--1.94%--<[&[u8]] as alloc::slice::Concat<u8>>::concat
+               |--1.90%--<slicefs::filesystem::SliceFsFilesystem>::write_in_cell::{closure#4}
+               |--1.86%--<slicefs::oplog::Record>::encode
+                --1.29%--<metadata::wal::WalEntry>::encode
+     5.67%  [kernel.kallsyms]  [k] folio_zero_user                                                                                                                                                                                                                                                                                                                                                                                                                -      -            
+               |--4.19%--0x7fc07c2e91ed
+               |          |--1.33%--<slicefs::filesystem::SliceFsFilesystem>::write_in_cell::{closure#4}
+               |          |--1.03%--<slicefs::oplog::Record>::encode
+               |          |--0.95%--<metadata::wal::WalEntry>::encode
+               |           --0.88%--<[&[u8]] as alloc::slice::Concat<u8>>::concat
+                --1.48%--0x7fc07c2e924c
+                          |--0.91%--<slicefs::fuse_callbacks::MountedFs as fuser::Filesystem>::write
+                           --0.53%--<chunk_store::file::FileWriter>::write
+     4.98%  [kernel.kallsyms]  [k] virtio_queue_rq                                                                                                                                                                                                                                                                                                                                                                                                                -      -            
+                --4.87%--blk_add_rq_to_plug
+     4.72%  [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore                                                                                                                                                                                                                                                                                                                                                                                                    -      -            
+               |--1.14%--free_frozen_page_commit
+               |           --0.80%--<slicefs::filesystem::SliceFsFilesystem>::write_in_cell::{closure#4}
+               |--1.10%--__rmqueue_pcplist
+               |           --0.57%--get_free_pages_noprof
+                --0.88%--folio_add_lru_vma
+                           --0.57%--0x7fc07c2e91ed
+     4.15%  [kernel.kallsyms]  [k] do_user_addr_fault                                                                                                                                                                                                                                                                                                                                                                                                             -      -            
+               |--2.78%--0x7fc07c2e91ed
+               |          |--0.99%--<slicefs::filesystem::SliceFsFilesystem>::write_in_cell::{closure#4}
+               |          |--0.68%--<[&[u8]] as alloc::slice::Concat<u8>>::concat
+               |          |--0.57%--<metadata::wal::WalEntry>::encode
+               |           --0.53%--<slicefs::oplog::Record>::encode
+                --1.33%--0x7fc07c2e924c
+                          |--0.68%--<chunk_store::file::FileWriter>::write
+                           --0.57%--<slicefs::fuse_callbacks::MountedFs as fuser::Filesystem>::write

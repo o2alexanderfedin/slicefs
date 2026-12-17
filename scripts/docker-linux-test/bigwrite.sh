@@ -5,6 +5,10 @@
 # then cmp, then cmp again after a remount.
 # Runs inside the Docker container (run.sh bigwrite). By hand only, not in CI.
 # Usage: bigwrite.sh <slicefs-binary> [size-MiB ...]   (default: 1024 4096)
+. "$(dirname "$0")/seed-flow.sh"
+# The store is made by store create, the tag base by seed, and the branch main
+# by root clone; the mounts with no --branch use main.
+export SLICEFS_BRANCH=main
 B=$1; shift; SIZES=("$@"); [ ${#SIZES[@]} -gt 0 ] || SIZES=(1024 4096)
 # Cap rule (plan 14-07): P1 = VmHWM after cmp of a measure-only 1024 MiB run;
 # P1 <= 170 MiB gives 256 MiB. Measured 2026-11-18, release build, DIRTY_LIMIT
@@ -148,7 +152,7 @@ T0=$SECONDS
 for S in "${SIZES[@]}"; do
   echo "== bigwrite $S MiB: cp, $VOL_MIB MiB of random 1 MiB and 4 KiB writes, cmp, remount, cmp"
   ST=$R/s$S; M=$R/m$S
-  if ! $B seed $ST $R/empty >$R/step.out 2>&1; then bad "bw-seed-$S" "($(head -c 200 $R/step.out))"; continue; fi
+  if ! seed_flow "$B" $ST $R/empty base main >$R/step.out 2>&1; then bad "bw-seed-$S" "($(head -c 200 $R/step.out))"; continue; fi
   echo "    store_fs=$(stat -f -c %T $ST)"
   head -c $((S * 1048576)) /dev/urandom > $R/ref.bin
   [ -n "${BW_QUIET_REF:-}" ] && sync

@@ -114,6 +114,7 @@ crates/object-core/src/extsort[.]rs@*@*@host-local@the run files of the external
 crates/slicefs/src/spill_map[.]rs@*@*@host-local@the run files of a spill map, host scratch
 crates/slicefs/src/tar/tree[.]rs@-|flush|read@*@host-local@the path log of the hard links of a tar walk, host scratch
 crates/slicefs/src/seed[.]rs@store_view@*@host-local@the scratch folder of the tar walk of a seed view (removed at the end), host scratch
+crates/slicefs/src/seed[.]rs@repeat@*@host-local@the private scratch folder of the kept nodes of a seed repeat (new for each run, mode 0700, removed at the end), host scratch
 crates/slicefs/src/roots[.]rs@tar_of_commit@tempfile::Builder::new[(][)][.]prefix[(]@host-local@the scratch folder of the tar walk of root tar (removed at the end), host scratch
 crates/storage-engine/src/snapshot[.]rs@*@*@host-local@the spool file and scratch files of a snapshot object build, host scratch
 crates/storage-engine/src/snap_make[.]rs@make_keeping@*@host-local@the spool file of the snapshot object of a commit, host scratch, read back and sent to the backend
@@ -124,6 +125,7 @@ crates/storage-s3/src/shared[.]rs|crates/storage-engine/src/conformance/sim[.]rs
 crates/metadata/src/rehash/map[.]rs@*@*@host-local@the rehash map, host scratch
 crates/chunk-store/src/engine[.]rs@prepare@create_dir_all[(]&store[.]scratch[)]@host-local@the scratch dir of the chunk store
 crates/chunk-store/src/engine[.]rs@drop@remove_dir_all[(]dir[)]@host-local@the scratch dir of the chunk store
+crates/chunk-store/src/hash_only[.]rs@*@*@host-local@the kept objects of a hash-only front (host scratch, removed on drop)
 crates/slicefs/src/open[.]rs@remove_rehash_tmp@*@host-local@the rehash temp dir in the journal folder (D8)
 crates/slicefs/src/rehash[.]rs@remove_tmp@*@host-local@the rehash temp dir in the journal folder (D8)
 crates/slicefs/src/rehash[.]rs@dry_run@tempfile::Builder::new[(][)][.]prefix[(]@host-local@the temp dir of a dry run, host scratch
@@ -152,7 +154,12 @@ crates/slicefs/src/fuset_backend[.]rs@*@*@not-storage@the lookup of the FUSE-T l
 crates/slicefs/src/signals[.]rs@*@libc::fcntl@not-storage@fd flags
 crates/chunk-store/src/sync[.]rs|crates/chunk-store/src/lock_stats[.]rs@*@try_lock|TryLockError@not-storage@a std::sync mutex
 crates/metadata/src/store[.]rs@*@apply_lock[.]try_lock@not-storage@a std::sync mutex
-crates/slicefs/src/filesystem[.]rs@*@shared[.]try_lock@not-storage@a std::sync mutex
+crates/slicefs/src/filesystem[.]rs@*@shared[.](reader[.])?try_lock@not-storage@a std::sync mutex
+crates/slicefs/src/filesystem[.]rs@test_readers_unlocked@readers[.]try_lock@not-storage@a std::sync mutex (the readers map, a test probe)
+crates/slicefs/src/filesystem[.]rs@setattr_size_logged@ns[.]try_lock@not-storage@a namespace stripe lock (std::sync mutex)
+crates/slicefs/src/filesystem[.]rs@new_entry@ns[.]try_lock@not-storage@a namespace stripe lock (std::sync mutex)
+crates/slicefs/src/filesystem[.]rs@lock_cell@state[.]try_lock@not-storage@the lock of a file cell (a shim mutex)
+crates/slicefs/src/locks[.]rs@try_lock@try_lock@not-storage@a namespace stripe lock (std::sync mutex)
 crates/slicefs/src/filesystem[.]rs@hold_shared_until@TryLockError@not-storage@a std::sync lock of the commit gate (a bounded wait)
 crates/slicefs/src/header[.]rs@refuse_format_file|has_engine_dirs|has_data|only_engine_leftovers|install_new@*@store-path@the store dir checks and create of header.rs (43-05)
 crates/slicefs/src/content[.]rs@require_store@*@store-path@the store dir probes of require_store (43-05)

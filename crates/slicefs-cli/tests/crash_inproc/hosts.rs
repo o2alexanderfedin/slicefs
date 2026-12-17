@@ -63,13 +63,14 @@ pub fn app(clock: &Arc<ManualClock>, boot: u8, fault: Option<&Arc<HostFault>>) -
     b.build().unwrap()
 }
 
-/// A new store in `dir/store`, seeded from an empty folder through an `App`
-/// with no fault on `clock`: the model before the load is empty.
+/// A new store in `dir/store`, seeded from an empty folder into the tag
+/// `base` through an `App` with no fault on `clock`, and the branch `BRANCH`
+/// cloned from that tag: the model before the load is empty.
 pub fn seeded(clock: &Arc<ManualClock>, dir: &Path) -> PathBuf {
     let src = dir.join("src");
     std::fs::create_dir_all(&src).unwrap();
     let store = dir.join("store");
-    slicefs_cli::seed::run_seed(&app(clock, 0x5e, None), &store, &src, None).unwrap();
+    slicefs_cli::test_flow::create_seed_clone(&app(clock, 0x5e, None), &store, &src, "base", None).unwrap();
     store
 }
 
@@ -222,6 +223,7 @@ fn run_helper(clock: &ManualClock, name: &str, f: impl FnOnce() + Send + 'static
         .unwrap();
     let mut ended = false;
     clock.advance_until(POLL, LIMIT, || {
+        // real time: watchdog: the real-time pace of one pass of the advance_until poll; the poll ends when the helper has ended
         ended = ended || !matches!(rx.recv_timeout(TEARDOWN_PACE), Err(mpsc::RecvTimeoutError::Timeout));
         ended
     });

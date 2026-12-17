@@ -50,7 +50,10 @@ B=target/release/slicefs
 W=$(cd "$(mktemp -d)" && pwd -P)
 mkdir $W/seed $W/mnt
 echo s > $W/seed/s.txt
-$B seed $W/store $W/seed
+$B store create $W/store
+$B seed $W/store $W/seed --name base
+$B root clone $W/store base --name main
+export SLICEFS_BRANCH=main
 head -c 1073741824 /dev/urandom > $W/big.bin
 
 mounted() { mount | grep -q "${W#/private}/mnt "; }

@@ -37,8 +37,11 @@ Linux and macOS, and you use it as a normal POSIX file system.
 
 ## Status
 
-- SliceFS is a preview. The store format can change. This build reads and
-  writes stores of format 11 only. See [docs/user/upgrade.md](docs/user/upgrade.md).
+- Store format 11 is frozen. Each later release reads a store of
+  format 11 that `v2.6.0` made, or converts it with a documented command.
+  See [Stability](docs/design/store-format.md#stability). This build reads and
+  writes stores of format 11 only. For an older store, see
+  [docs/user/upgrade.md](docs/user/upgrade.md).
 - The newest release is v2.6.1. See [Releases](#releases).
 - To install a release, see [docs/user/install.md](docs/user/install.md).
 - A write or a truncate in a mount cannot make a file larger than 1 TiB.
@@ -124,15 +127,10 @@ cp file.bin ./mnt/
 slicefs unmount ./mnt --store ./store
 ```
 
-Some older forms of `seed` and `import` are deprecated. A later release removes
-them. This release writes a `warning:` line on stderr for each of them. The
-output on stdout and the exit code do not change:
-
-- `seed` or `import` makes a store when there is none. Run `slicefs store create` first.
-- `seed` or `import` runs without `--name`. Give `--name NAME`.
-- `seed` without `--name` into a store with no branch and no tag makes the branch
-  of this host. A later release makes a tag. Make a branch with `slicefs root create`
-  or `slicefs root clone`.
+`seed` makes only a tag, and never a branch. A repeat of the same seed writes
+nothing. A seed into a path with no store is refused. For the rules and the
+texts, see
+[docs/user/README.md](docs/user/README.md#copy-a-directory-tree-into-a-store-slicefs-seed).
 
 SIGTERM, SIGINT or SIGHUP also stop a mount cleanly. At start, the mount
 prints its worker count, for example `Workers: 4 (default)`.
@@ -144,8 +142,8 @@ prints its worker count, for example `Workers: 4 (default)`.
 | `slicefs mount --store STORE MOUNTPOINT` | Mount a store. `--root REF` mounts a branch writable, or a tag or a pin read-only. `--read-only` follows a branch that another machine writes. `--commit HASH --temp` mounts a commit through a temporary branch. |
 | `slicefs unmount MOUNTPOINT [--store STORE]` | Unmount. With `--store`, wait until no mount uses the store. |
 | `slicefs store create STORE` | Make a new store (`--hash`, `--chunk-profile`, `--boundary-salt`). Prints `created` or `exists` and the settings. A store with different settings is refused. |
-| `slicefs seed STORE SOURCE_DIR --name NAME` | Copy a directory tree into a store, as the tag `NAME`. Without `--name`, or with no store, the command works as before, and it writes a deprecation warning. |
-| `slicefs import STORE INPUT --name NAME` | Put a tar archive into a store, as the tag `NAME`. Without `--name`, or with no store, the command works as before, and it writes a deprecation warning. |
+| `slicefs seed STORE SOURCE_DIR --name NAME` | Copy a directory tree into a store that `store create` made, as the tag `NAME`. A repeat with the same name and the same tree writes nothing (exit code 0). The same name with another tree is refused (exit code 1). |
+| `slicefs import STORE INPUT --name NAME` | Put a tar archive into a store that `store create` made, as the tag `NAME`. The rules of a repeat are the same as for `seed`. |
 | `slicefs stats STORE` | Show sizes, deduplication ratios, the store format and the chunk profile. |
 | `slicefs scrub STORE` | Read and check every object. List the files that a bad object damages. Exit status 0 when the store is clean, 1 on damage. |
 | `slicefs gc STORE` | Delete ended pins and temporary branches, then free the packs that no ref and no lease reaches. |
@@ -186,7 +184,7 @@ To mount the tag `v1` read-only: `slicefs mount --store ./store --root v1 ./mnt-
 
 | Option | Default | Function |
 |---|---|---|
-| `--workers N` | Linux: half the CPUs, at least 1, at most 8. macOS: 1. | Request worker threads. An explicit value can be up to 65536. |
+| `--workers N` | Half the CPUs, at least 1. At most 8 on Linux, at most 4 on macOS. | Request worker threads. An explicit value can be up to 65536. |
 | `--wal-strategy S` | `per-op` | `per-op`, `flush-on-fsync`, `periodic` or `no-wal`. |
 | `--commit-interval SECS` | `30` | Commit every SECS seconds when something changed (0: only at unmount). |
 | `--gc-interval SECS` | `0` (off) | Run the collector in the mount every SECS seconds. |

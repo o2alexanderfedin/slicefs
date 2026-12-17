@@ -205,6 +205,42 @@
 ### Cost Observations
 - Notable: the S3 emulator lanes and the crash runs ran on CI; the Mac ran the short gates. The coverage job needs a build cache (PR #401).
 
+## Milestone: v2.6 — Correctness, test quality and release publishing
+
+**Shipped:** 2026-12-15 (releases `v2.6.0` and `v2.6.1`)
+**Phases:** 8 | **Plans:** 93 of 93
+
+### What Was Built
+- Engine fixes: the fork and adopt collector race (#325), the hold lease of a read-only `ro_compat` mount (#356), the worker pool bounds (#174).
+- One injected `Clock` in `slicefs` and `storage-engine`, a manual test clock, and an in-process crash suite with two `App` hosts that runs on each PR.
+- A `Collector` service of `App`, an index whose RAM does not grow with the object count, and a sharding note.
+- The remote object-store layout: small-file packs, one metadata object per snapshot, seed into a store that exists, a fixed-commit mount with one GET, and a tar view with the same bytes each time. Store format 11.
+- A release pipeline with gates, reports, SBOM and provenance, and distribution through Homebrew, `.deb`, `.rpm` and Docker. Real releases `v2.6.0` and `v2.6.1` from `main`.
+
+### What Worked
+- The owner order (correctness first, release last) kept the data-loss race at the start.
+- The in-process crash suite in `ci.yml` replaced the long `crash.yml` run as a merge gate, so each PR got a crash check with no long wait.
+- The dry-run mode of `release.yml` let the pipeline run in full before the first real release.
+
+### What Was Inefficient
+- VT-02 and VT-03 were marked complete in REQUIREMENTS.md, but the verification found real waits that stayed. The close had to untick them.
+- Most SUMMARY files have no `requirements-completed` key, so the strict audit score (13/31) did not match the verified score (29/31).
+- The ruleset bypass plan of Phase 51 failed on a GitHub limit (no Actions app bypass on a personal-account repository). The owner disabled the ruleset in its place.
+- Three audits were needed before the close: the owner answers came after the first two.
+
+### Patterns Established
+- A release tag comes only from `release.yml` on `main`; a milestone close makes no tag.
+- An owner override is written in the phase VERIFICATION.md with its date; a requirement without an override stays open.
+- A patch release (`v2.6.1`) can carry a warning before an incompatible CLI change (#623).
+
+### Key Lessons
+- Tick a requirement only after its verification passes, not when its plans are done.
+- Check a platform limit (such as a ruleset bypass actor) with a probe before the plan depends on it.
+- Put the `requirements-completed` key in each SUMMARY, so that the audit score is true.
+
+### Cost Observations
+- Notable: no cost figures were recorded for this milestone.
+
 ## Cross-Milestone Trends
 
 | Milestone | Phases | Plans | Requirements superseded |
@@ -216,3 +252,4 @@
 | v2.3 | 5 (+1 deferred) | 34 | 0/21 (3 deferred) |
 | v2.4 | 6 | 47 | 0/32 |
 | v2.5 | 8 (4 closed by owner decision) | 69 | 4/40 superseded (+2 dropped, 1 moved) |
+| v2.6 | 8 | 93 | 0/31 (2 moved to the next milestone) |

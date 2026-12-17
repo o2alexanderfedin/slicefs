@@ -23,8 +23,9 @@ The hashers, the chunk profile and the external sort are in the crate
   is one 4 KiB disk block. In a measurement, a min of 2 KiB stored less than
   1 % less data on source trees and tars, and made 5-9 % more chunks.
 - One chunk profile (min/avg/max) for each store: `Options::profile` (a
-  `ChunkProfile`). `ChunkStore::profile` gives it back. The command `seed`
-  sets it for a new store (`--chunk-profile MIN/AVG/MAX`, in KiB). The store
+  `ChunkProfile`). `ChunkStore::profile` gives it back. The command
+  `store create` sets it for a new store (`--chunk-profile MIN/AVG/MAX`, in
+  KiB). The store
   header keeps it in the line `chunks`, with the ro_compat flag
   `chunk-profile` (see [store-format.md](store-format.md)). The store header
   is the object under the tag `sys/format`. The default is 4/8/32 KiB. The max
@@ -149,6 +150,34 @@ The metadata and the file content use the same `ChunkStore`. A commit of a
 branch (`ChunkStore::commit_branch`) first makes each object that the front
 put durable. Then it moves the head of the branch (see "Durability").
 
+## The hash-only front
+
+`ChunkStore::hash_only` makes a front that gives the object IDs of a writer
+front, with no writer, no lease and no write to the store
+(`crates/chunk-store/src/hash_only.rs`). The IDs come from the hash and the
+chunk profile of `Options`. A put computes the ID of the object. The front
+keeps the object readable only when its `Keep` asks for it:
+
+| `Keep` | The objects that the front keeps readable |
+|---|---|
+| `All` | Every object. This is the front of the metadata maps, which read their nodes back while they build a tree. |
+| `Nodes` | The objects of `put_kind` with a kind other than 0 (the file manifest nodes), not the plain chunks of `put`. |
+| `Nothing` | No object. Each read gives `Error::Missing`. |
+
+The kept objects are files on host scratch, one file per object, in a new
+directory of the front below `Options::scratch`. A hash-only front needs this
+directory. The directory is removed when the front is dropped. There is no index of
+the kept objects in RAM, so the RAM of the front does not grow with the tree.
+
+The seed repeat uses this front (#623). When the tag of `--name` is there,
+`seed` and `slicefs import` build the tree of the source on two hash-only
+fronts (`open::hash_only_fronts`): the front of the metadata nodes
+(`Keep::All`), and the front of the file content (`Keep::Nothing`, or
+`Keep::Nodes` with `--tar-view`). The hash, the chunk profile and the
+boundary salt come from the store header. Then the command compares the tree
+with the tree of the tag. Thus a repeat of the same tree writes nothing into
+the store, and a tag of another tree is refused before any write.
+
 ## Object IDs and the hash
 
 ```
@@ -176,10 +205,12 @@ ObjectId = tag (1 byte) | digest (32 bytes)
   the incompat header flag `hash-sha256` (see
   [store-format.md](store-format.md)). The header is written one time only.
   Thus the flag is in the header from its first write.
-- SliceFS refuses `slicefs mount --hash <name>` and
-  `slicefs seed --hash <name>` with a hash that is not the hash of the store: "The hash of a store is fixed
-  when the store is made: copy the store with `slicefs rehash --to <name>`". It
-  refuses an unknown name and gives the list of the known names.
+- SliceFS refuses `slicefs mount --hash <name>` with a hash that is not the
+  hash of the store: "The hash of a store is fixed
+  when the store is made: copy the store with `slicefs rehash --to <name>`".
+  `slicefs store create --hash <name>` on a store with another hash is
+  refused too, with the text of `store create`: `{store}: the store exists with other settings: {diffs}. Nothing was written. These settings are fixed when the store is made.`
+  SliceFS refuses an unknown name and gives the list of the known names.
 - Verification: the engine checks each object with the hash of the store. An
   ID with the tag of another hash is never right. An ID with a tag that the
   build does not know is the error `UnknownHash` (a damaged or newer store),
@@ -198,17 +229,22 @@ slicefs rehash --to <hash> [--chunk-profile MIN/AVG/MAX] [--dry-run] <src> [<dst
 ```
 
 A store has one hash and one chunk profile for all its objects. Thus the
-command does not change a store. It writes a copy `<dst>` of the store `<src>`
-with another hash, another chunk profile, or both. The command opens `<src>`
-read-only and never writes it. The default values of `--to` and
+command does not change the hash or the chunk profile of a store. It writes a copy `<dst>` of the store `<src>`
+with another hash, another chunk profile, or both. Before the copy, the
+command completes the recovery of `<src>` that is not done yet (see "Recovery
+of the source" below). Apart from that recovery, the command only reads
+`<src>`. The default values of `--to` and
 `--chunk-profile` are the values of `<src>`. At least one of them must be
 different (if not, the command says that `<src>` already has them). `<dst>` is
 a new path, an empty directory, or the unfinished copy of this `<src>` with
 the same options. `<dst>` is necessary, but not with `--dry-run`.
 
 The command writes every live value of `<src>` into `<dst>`: the tree of the
-head commit and the tree of the commit of every kept ref (a branch, a tag or
-a pin; a temporary branch is not kept). Each live commit gets a new commit
+head commit and the tree of the commit of every kept ref (a branch, a tag, a
+pin or a temporary branch). An expired temporary branch is also kept, so the
+copy loses no data. The expiry pass of `<dst>` removes it, as in `<src>`.
+`<src>` does not need a head: a store with no branch of this host has none.
+Each live commit gets a new commit
 object in `<dst>` with its new tree, its time, node and message, and its
 parents. A parent that is a live commit gets its new hash: the copy does each
 live parent before its child (parents first). A parent that is not a live
@@ -234,10 +270,9 @@ another), and the command is `crates/slicefs/src/rehash.rs`.
 - It takes no lock of `<dst>`. The copy holds the lease (the right of one
   writer to write a branch) of the branch of `<dst>`. Thus a second run into
   the same `<dst>` stops with the text of a held lease, and changes no file.
-- It refuses a `<src>` while a branch of `<src>` has a writer (its lease: a
-  mount holds it, or a mount did not end cleanly), and while the write log of
-  `<src>` has records that no commit has. Both refusals start with
-  `<src> has changes that are not committed or a mount writes it: commit and unmount first`.
+- A branch of `<src>` that a live writer holds (a mount on this or another
+  machine) is in use. The command refuses with
+  `<src> is in use: branch <name> is held by a live writer (a mount on this or another machine); stop that mount, then run the command again`.
 - It refuses a `<src>` that this build may not write (an unknown ro_compat or
   incompat flag): the copy would lose that flag.
 - It refuses an unknown target hash, a path that is not a store, a `<dst>` that
@@ -250,6 +285,27 @@ another), and the command is `crates/slicefs/src/rehash.rs`.
   run.
 - A `<dst>` that is a done copy of `<src>` is not changed: the command says so
   and stops (after the copy was done, a mount can write it).
+
+### Recovery of the source
+
+Before the copy, the command completes the recovery of `<src>` that is not
+done yet. It examines each branch and each temporary branch of `<src>`, and
+the branch of this host.
+
+- A branch with a lease: if the writer is dead, the command ends the lease
+  with the rule that the open of a branch uses (`RefMap::end_dead`). If the
+  writer is live, or if it is a writer of another machine and no proof shows
+  that it is dead, the command refuses the run (see "Checks").
+- A branch whose write log on this machine has requests that no commit has:
+  the command replays the log onto the head of the branch and commits it with
+  `mount_target::recover_pending_log`. A mount start, `root commit` and
+  `root keep` use the same path. Thus the commit is the commit that a mount
+  would make. The line
+  `Replayed N request(s) from the write log of the branch ...` goes to stderr.
+
+A crash during the recovery leaves the write log, as a crash during a mount
+start does. The next run replays it. The command does not see a write log on
+another machine. `--dry-run` does no recovery.
 
 ### The unfinished copy
 
@@ -267,12 +323,12 @@ job.
 
 | Step | What it does | A crash after it leaves |
 |------|--------------|-------------------------|
-| 1. Checks | lock, header, branch writers, write log, the state of `<dst>` | nothing written |
+| 1. Checks | lock, header, the recovery of `<src>` (live writers, replay of write logs), the state of `<dst>` | nothing in `<dst>`; a recovery commit in `<src>` is durable, and a write log that was not replayed stays for the next run |
 | 2. Header | the header of `<dst>` (hash and chunks lines of the target, `rehash-of`), in one durable write | a header and no object; not done |
 | 3. Copy | new objects in `<dst>`, with the temp files in `rehash-tmp`; then the commit objects; then a sync of the new chunk store | objects in `<dst>`; not done; the next run starts again from the first value, and the store keeps the objects that are there (a dedup hit) |
-| 4. Switch | one commit of the branch of `<dst>` (`--branch`, default this host), whose head is the new head commit; then each other kept ref, made from the commit of the switch; a tag writes one new snapshot object | the commit and some of the refs; not done; the next run commits the branch again and makes the refs that are not there |
+| 4. Switch | one commit of the branch of `<dst>` (`--branch`, default this host). The head of this commit is the new head commit. If `<src>` has no branch of this host (a store with only tags), the commit goes to the holder branch. The holder branch is the temporary branch `tmp/<uuid>`, and its UUID is the node ID of the store (the copy has the node ID of `<src>`). It is not a kept ref. Its head is then the new commit of the first ref. After the commit, each other kept ref is made from the commit of the switch. A tag writes one new snapshot object. If `<src>` has no ref, the run makes no commit and no ref | the commit and some of the refs; not done; the next run commits the branch again and makes the refs that are not there |
 | 5. Done | the tag `sys/rehash-done` | a done copy |
-| 6. Report | `rehash-tmp` is removed; the report | done |
+| 6. Report | `rehash-tmp` is removed. If there is a holder branch, it is deleted. Then the report is made | done; a crash before the delete leaves the holder branch. This branch is already expired, so the next expiry pass of the copy removes it. The same command again also removes it |
 
 The temp files of a directory store are in `<dst>/rehash-tmp/`. The temp files
 of an S3 store are in the folder `rehash-tmp` of that store on this machine.
@@ -340,16 +396,21 @@ it.
   of the commits (about 70 bytes each). The walk in the order "parents first"
   keeps at most one stack frame of 16 bytes per live commit, for any count of
   parents.
-- Disk: `<dst>` must have space for a full copy of the live data. `<src>` does
-  not change, so it keeps its own space. The report shows the disk usage of both.
+- Disk: `<dst>` must have space for a full copy of the live data. `<src>` keeps
+  its own space (only a recovery commit can add to it). The report shows the
+  disk usage of both.
 - Time: a copy to SHA-256 on a CPU without SHA instructions runs at about
   250 MB/s per core for the hash, plus zstd. The copy of a large store can
   take hours. The progress lines show the position of the run.
 
 ### Dry run
 
-`--dry-run` takes the same lock and does the same checks of `<src>`, so it
-refuses what a real run refuses. Then it reads and verifies the live trees
+`--dry-run` takes the same lock and does the same checks of `<src>`, but it
+does no recovery: it ends no lease and replays no write log. Its report has
+one line for each branch whose write log a real run replays. This line gives
+the count of requests (the counts of the dry run do not include these
+requests). The report also has one line for each branch with a lease (a real
+run refuses this branch if its writer is live). Then it reads and verifies the live trees
 through a read-only open, and it writes nothing: no `<dst>`, no temp files in
 `<src>`. Its old-to-new map is the on-disk map of a real run, in a new
 directory of the system temp dir (`TMPDIR`, not the store), removed at the end.
@@ -373,7 +434,9 @@ these lines:
   object that it read.
 - `Written: ...; objects put: ...`: the values that the run wrote, and the
   objects that it put, with their bytes before compression.
-- `The source store was not changed.`
+- `The source store was not changed.` If the run replayed a write log, this
+  line is replaced by
+  `The source store got the recovery commit of N branch(es) first, as a mount start makes it; the copy has those writes.`
 - `store disk usage: ...`: the bytes and packs of the source and of the copy.
 
 ## Where the objects go

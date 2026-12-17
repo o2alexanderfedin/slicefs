@@ -43,14 +43,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # One cache entry for each state of the dependencies (Cargo.lock and the
+      # Dockerfile), not for each commit. Only a push to develop or main saves
+      # it (the last step); a PR run reads the entry of develop or main and
+      # saves nothing, because an entry of a PR is visible only to that PR.
       - name: Restore the build cache
-        uses: actions/cache@v4
+        id: cache
+        uses: actions/cache/restore@v4
         with:
           path: /home/runner/ci-cache
-          key: linux-docker-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-${{ github.sha }}
+          key: linux-docker-v2-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}
           restore-keys: |
-            linux-docker-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
-            linux-docker-
+            linux-docker-v2-
 
       # INT-03: every kept fault switch has a product test that exists, and
       # no row is pending.
@@ -68,11 +72,19 @@ jobs:
       # VT-01, VT-03: the self-test proves the exit codes of the checker,
       # then every prod sleep, time read and timed wait of slicefs and
       # storage-engine must go through the clock or have a listed class,
-      # and every real sleep in a test must have a "// real time:" reason.
+      # and each wait in a test (a sleep, a timed wait such as recv_timeout
+      # or a condvar wait, a loop that only the time ends) must wait for an
+      # event: an event poll, a wait that fails the test at its limit, a
+      # watchdog bound, virtual time, or a listed by-hand spike.
       - name: Time inventory (VT-01, VT-03)
         run: |
           bash scripts/time-inventory.sh --self-test
           bash scripts/time-inventory.sh --gate > /dev/null
+
+      # run.sh builds the same image again; then all layers come from the
+      # local Docker cache. This step shows the time of each layer.
+      - name: Build the test image
+        run: time docker build --progress=plain -t slicefs-fusetest scripts/docker-linux-test
 
       # The harness runs in a container with /dev/fuse, so a hung mount dies
       # with the container (see scripts/docker-linux-test/run.sh).
@@ -106,13 +118,25 @@ jobs:
           grep -q 'Workers: 4 (set)' "$RUNNER_TEMP/pjdfstest.log" || { echo "no 'Workers: 4 (set)' line in the output"; exit 1; }
 
       # The containers write the cache folders as root; the cache step saves
-      # them as the runner user. Drop incremental data before the save.
+      # them as the runner user. Keep the compiled dependencies, drop the
+      # build output of the workspace crates, the test binaries and the
+      # unpacked registry sources (scripts/ci/cache-prune.py). The step runs
+      # in PR runs too, so that each run shows the size before and after.
       - name: Prepare the build cache for saving
         if: always()
         run: |
-          sudo rm -rf /home/runner/ci-cache/target/*/incremental
           sudo chown -R "$(id -u):$(id -g)" /home/runner/ci-cache 2>/dev/null || true
-          du -sh /home/runner/ci-cache/* 2>/dev/null || true
+          docker run --rm -v "$PWD":/src:ro slicefs-fusetest cargo metadata --no-deps --format-version 1 --offline > "$RUNNER_TEMP/metadata.json"
+          python3 -I scripts/ci/cache-prune.py --metadata "$RUNNER_TEMP/metadata.json" \
+            --registry /home/runner/ci-cache/registry /home/runner/ci-cache/target
+          du -sh /home/runner/ci-cache/* /home/runner/ci-cache/target/* 2>/dev/null || true
+
+      - name: Save the build cache
+        if: success() && steps.cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/ci-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   macos:
     name: macOS (cargo test, FUSE-T build)
@@ -123,8 +147,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A PR run reads the cache of develop or main and saves none.
       - name: Restore the build cache
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
 
       - name: Install pkg-config and FUSE-T
         run: |

@@ -67,10 +67,12 @@ pub(crate) struct JournalLog {
 
 impl JournalLog {
     pub(crate) fn new(log: Arc<BranchLog>, drop_ops: bool) -> Self {
+        // The locks are timed on the clock of the store of the branch.
+        let clock = log.clock();
         JournalLog {
             log,
-            pending: Mutex::new(Rank::Store, Pending::default()).timed(Site::WalPending),
-            writer: Mutex::new(Rank::Short, Written::default()).timed(Site::WalWriter),
+            pending: Mutex::new(Rank::Store, Pending::default()).timed(Site::WalPending, &clock),
+            writer: Mutex::new(Rank::Short, Written::default()).timed(Site::WalWriter, &clock),
             failed: AtomicBool::new(false),
             drop_ops,
         }

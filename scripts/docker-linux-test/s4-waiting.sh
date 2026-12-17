@@ -8,6 +8,10 @@
 # Runs inside the Docker container (run.sh s4). By hand only, not in CI.
 # Usage: s4-waiting.sh <slicefs-binary>
 B=$1
+. "$(dirname "$0")/seed-flow.sh"
+# The mounts use the branch main of the seed flow.
+export SLICEFS_BRANCH=main
+sb(){ timeout -s KILL 60 $B "$@"; } # each command of the seed flow has the 60 s bound
 R=/tmp/s4; rm -rf $R; mkdir -p $R/empty; F=0
 FUSECTL=/sys/fs/fuse/connections
 DUR=60              # seconds per pass
@@ -90,7 +94,7 @@ echo "# note: waiting counts the whole FUSE connection; one active file only; on
 mountpoint -q $FUSECTL 2>/dev/null || mount -t fusectl none $FUSECTL 2>$R/fusectl.err
 T0=$SECONDS
 ST=$R/store; M=$R/m
-timeout -s KILL 60 $B seed $ST $R/empty >$R/step.out 2>&1 || { bad s4-seed "($(head -c 200 $R/step.out))"; echo "RESULT s4: FAIL"; exit 1; }
+seed_flow sb $ST $R/empty base main >$R/step.out 2>&1 || { bad s4-seed "($(head -c 200 $R/step.out))"; echo "RESULT s4: FAIL"; exit 1; }
 mnt $ST $M || { echo "RESULT s4: FAIL"; exit 1; }
 if [ -z "$(ls $FUSECTL 2>/dev/null)" ]; then
   echo "S4 fusectl unavailable ($(head -c 200 $R/fusectl.err))"

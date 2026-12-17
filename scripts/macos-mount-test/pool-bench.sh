@@ -12,6 +12,9 @@
 # bash 3.2 and BSD tools: no timeout, no mountpoint, no date +%N.
 B=$1; R=${WORK:-$(mktemp -d)}/pb; rm -rf $R
 C=4; FILE_MIB=64; T=600
+. "$(dirname "$0")/../docker-linux-test/seed-flow.sh"
+# The mounts use the branch main of the seed flow.
+export SLICEFS_BRANCH=main
 mkdir -p $R/src $R/seed $R/mnt; echo s > $R/seed/s.txt
 echo "run dir: $R"
 echo "sw_vers: $(sw_vers -productVersion)  cpus: $(sysctl -n hw.ncpu)  load: $(sysctl -n vm.loadavg)"
@@ -47,7 +50,7 @@ unmount_fs() { # unmount_fs <tag>: unmount; time -l (and so the daemon) must exi
     sleep 1
   done
   for i in $(seq 1 60); do kill -0 $MP 2>/dev/null || break; sleep 0.5; done
-  if kill -0 $MP 2>/dev/null; then echo "  daemon-exit: FAIL"; FAILS=$((FAILS+1)); kill -9 $MP; pkill -9 -f "mount --store $R/store" 2>/dev/null; fi
+  if kill -0 $MP 2>/dev/null; then echo "  daemon-exit: FAIL"; FAILS=$((FAILS+1)); pkill -9 -P $MP 2>/dev/null; kill -9 $MP; fi
   cat $R/mount-$1.log $R/time-$1.err | grep -o 'pool: workers=.*' | head -1 | sed 's/^/  /'
   RSS=$(awk '/maximum resident set size/{printf "%d", $1 / 1048576}' $R/time-$1.err)
 }
@@ -72,7 +75,7 @@ I1=0; I2=0
 for n in 1 2 2 1 1 2; do
   if [ $n = 1 ]; then I1=$((I1+1)); i=$I1; else I2=$((I2+1)); i=$I2; fi
   echo "== n=$n run=$i"
-  rm -rf $R/store; $B seed $R/store $R/seed >/dev/null 2>&1 || { echo "seed failed"; exit 1; }
+  rm -rf $R/store; seed_flow "$B" $R/store $R/seed base main >/dev/null 2>&1 || { echo "seed failed"; exit 1; }
   mount_fs $n a
   t0=$(now); par w_one; t1=$(now); wbad=$PBAD
   unmount_fs a; ra=$RSS

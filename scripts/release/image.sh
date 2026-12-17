@@ -103,7 +103,12 @@ w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w
 F=0
 step() { local n=$1 t=$2; shift 2
   if timeout -s KILL $t "$@" >/dev/null 2>&1; then echo "  $n: ok"; else echo "  $n: FAIL"; F=1; fi; }
-step seed 60 slicefs seed $R/store $R/src
+# The seed flow: a new store, the tag base, and the branch main that the
+# mount uses (SLICEFS_BRANCH).
+export SLICEFS_BRANCH=main
+step store-create 60 slicefs store create $R/store
+step seed 60 slicefs seed $R/store $R/src --name base
+step root-clone 60 slicefs root clone $R/store base --name main
 slicefs mount --store $R/store $R/mnt </dev/null > $R/mount.log 2>&1 &
 MP=$!
 for i in $(seq 1 20); do mountpoint -q $R/mnt && break; sleep 1; done

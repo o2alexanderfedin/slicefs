@@ -9,6 +9,10 @@
 # Runs inside the Docker container (run.sh s6). By hand only, not in CI.
 # Usage: s6-smallfsync.sh <slicefs-binary> [files]   (default: 2000)
 B=$1; N=${2:-2000}
+. "$(dirname "$0")/seed-flow.sh"
+# The mounts use the branch main of the seed flow.
+export SLICEFS_BRANCH=main
+sb(){ timeout -s KILL 60 $B "$@"; } # each command of the seed flow has the 60 s bound
 STRATS=(per-op flush-on-fsync periodic)
 R=/tmp/s6; rm -rf $R; mkdir -p $R/empty; F=0
 ok(){ echo "  $1: ok"; }; bad(){ echo "  $1: FAIL ${2:-}"; F=1; }
@@ -62,7 +66,7 @@ T0=$SECONDS
 for P in 1 2; do
   for S in "${STRATS[@]}"; do
     ST=$R/store-$S-$P; M=$R/m-$S-$P
-    if ! timeout -s KILL 60 $B seed $ST $R/empty >$R/step.out 2>&1; then bad "s6-seed-$S-$P" "($(head -c 200 $R/step.out))"; continue; fi
+    if ! seed_flow sb $ST $R/empty base main >$R/step.out 2>&1; then bad "s6-seed-$S-$P" "($(head -c 200 $R/step.out))"; continue; fi
     if mnt $ST $M $S; then
       step s6-run-$S-$P 900 python3 $R/s6.py $M $N $S $P
       grep '^S6 strategy=' $R/step.out || cat $R/step.out

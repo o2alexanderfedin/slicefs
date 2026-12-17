@@ -51,6 +51,10 @@ set -u
 CMD=${1:-}
 B=/target/release/slicefs
 T=/target/release/examples/crash_load
+. "$(dirname "$0")/seed-flow.sh"
+# The setup makes the store (store create), the tag base (seed) and the branch
+# main (root clone). Every container of the run mounts and commits main.
+export SLICEFS_BRANCH=main
 W=/work/run
 LOG=$W/run.log
 P=${CRASH_PROCS:-4}
@@ -210,13 +214,14 @@ freeze_actor(){
 # --- Setup: a fresh store, one folder per process, the empty models, the
 # header of the run log. run.t0 is the start of the run (epoch seconds): the
 # stop mode runs in many containers, so SECONDS cannot measure the run.
-MAINB=$(cat $W/main.branch 2>/dev/null) # the branch of the host; setup() writes it
+MAINB=$(cat $W/main.branch 2>/dev/null) # the mounted branch (main); setup() writes it
 setup(){
   local i
   rm -rf $W; mkdir -p $W/empty $W/mnt
   trap copy_log EXIT
   date +%s > $W/run.t0
-  timeout 120 $B seed $W/store $W/empty >$W/seed.out 2>&1 || die "seed: $(tail -3 $W/seed.out)"
+  sb(){ timeout 120 $B "$@"; } # each command of the seed flow has the 120 s bound
+  seed_flow sb $W/store $W/empty base main >$W/seed.out 2>&1 || die "seed: $(tail -3 $W/seed.out)"
   # The format number is in the header object (tag sys/format), not in a file:
   # `slicefs stats` prints it on the line "Store format : N".
   FMT=$(timeout 30 $B stats $W/store 2>/dev/null | sed -n 's/^Store format  *: *//p')
@@ -229,8 +234,8 @@ setup(){
   MP=
   for ((i = 0; i < P; i++)); do timeout 30 $T init --model-out $W/p$i.model || die "init p$i"; done
   # The setup tag and its first target; the ref check of each round wants it.
-  # The branch is named after the host. Every container of a stop run has the
-  # same host name (crash-host.sh), so each mount writes this branch.
+  # The branch is main (SLICEFS_BRANCH), made by the seed flow; every
+  # container of a stop run mounts it.
   MAINB=$($B --json root list $W/store | jq -r '[.refs[] | select(.kind == "branch")][0].name')
   [ -n "$MAINB" ] && [ "$MAINB" != null ] || die "no branch in the seeded store"
   echo "$MAINB" > $W/main.branch

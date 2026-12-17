@@ -27,6 +27,18 @@ pub struct HostConfig {
     /// `machine_id_file`: the file that names the machine id when the system
     /// has none.
     pub machine_id_file: Option<PathBuf>,
+    /// `pools`: reuse memory between requests: the zstd contexts and the
+    /// read buffers of the stores (`None`: on). The pools keep at most 16
+    /// idle zstd contexts of each kind and at most 2 MiB of idle read
+    /// buffers. Off is for A/B runs: each use gets a new context or buffer.
+    /// The key does not switch the decoded-chunk slot: with both values, a
+    /// chunk that is larger than a READ (or that a READ ends in) is fetched
+    /// and checked once and kept for the next READs of that file (the last
+    /// 8 such chunks of a file; at most 64 MiB for all files together; the
+    /// slot of a file is normally freed when its last handle closes). With
+    /// off, that chunk is in a new buffer. The stored bytes and the bytes
+    /// that reads return are the same with both values.
+    pub pools: Option<bool>,
 }
 
 /// How to reach an S3 server. The login is not here: it is the standard chain
@@ -125,6 +137,8 @@ impl ConfigBuilder {
         local_dir: host.local_dir: PathBuf;
         /// `machine_id_file`.
         machine_id_file: host.machine_id_file: PathBuf;
+        /// `pools` (`true`: on).
+        pools: host.pools: bool;
         /// `s3.endpoint`.
         s3_endpoint: s3.endpoint: String;
         /// `s3.region`.
@@ -208,6 +222,7 @@ mod tests {
             .branch("b")
             .local_dir("/l")
             .machine_id_file("/m")
+            .pools(false)
             .s3_endpoint("http://127.0.0.1:9000")
             .s3_region("r")
             .s3_path_style(true)
@@ -218,7 +233,7 @@ mod tests {
             .gc_name_grace(5u64)
             .build()
             .unwrap();
-        assert_eq!(c.host, HostConfig { branch: Some("b".into()), local_dir: Some("/l".into()), machine_id_file: Some("/m".into()) });
+        assert_eq!(c.host, HostConfig { branch: Some("b".into()), local_dir: Some("/l".into()), machine_id_file: Some("/m".into()), pools: Some(false) });
         assert_eq!(c.s3, S3Config { endpoint: Some("http://127.0.0.1:9000".into()), region: Some("r".into()), path_style: true, allow_http: true, ca_file: Some("/ca".into()) });
         assert_eq!((c.mount.commit_interval, c.mount.compression, c.gc.name_grace), (Some(10), Some(6), Some(5)));
         assert_eq!(Config::builder().build().unwrap(), Config::default());

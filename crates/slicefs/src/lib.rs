@@ -91,7 +91,9 @@ pub mod stop;
 pub mod store_create;
 pub mod store_spec;
 pub mod tar;
-pub(crate) mod transition;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_flow;
 pub(crate) mod util;
 pub mod unmount;
 

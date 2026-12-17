@@ -59,6 +59,7 @@ The name of a variable is `SLICEFS_` and the name of the key in upper case, with
 | `branch` | `SLICEFS_BRANCH` | `--branch` | the host name |
 | `local_dir` | `SLICEFS_LOCAL_DIR` | `--local-dir` | `local` in the store directory |
 | `machine_id_file` | `SLICEFS_MACHINE_ID_FILE` | `--machine-id-file` | none |
+| `pools` | `SLICEFS_POOLS` | `--pools` | `true` |
 | `s3.endpoint` | `SLICEFS_S3_ENDPOINT` | `--s3-endpoint` | AWS |
 | `s3.region` | `SLICEFS_S3_REGION` | `--s3-region` | the AWS chain |
 | `s3.path_style` | `SLICEFS_S3_PATH_STYLE` | `--s3-path-style` | `false` |
@@ -76,7 +77,7 @@ The name of a variable is `SLICEFS_` and the name of the key in upper case, with
 | `mount.dirty_idle` | `SLICEFS_MOUNT_DIRTY_IDLE` | `--dirty-idle` | `5` |
 | `mount.dirty_expire` | `SLICEFS_MOUNT_DIRTY_EXPIRE` | `--dirty-expire` | `30` |
 | `mount.meta_cache_size` | `SLICEFS_MOUNT_META_CACHE_SIZE` | `--meta-cache-size` | `64M` |
-| `mount.workers` | `SLICEFS_MOUNT_WORKERS` | `--workers` | Linux: half the CPUs, 1 to 8; macOS: 1 |
+| `mount.workers` | `SLICEFS_MOUNT_WORKERS` | `--workers` | Half the CPUs: 1 to 8 on Linux, 1 to 4 on macOS |
 | `mount.follow_interval` | `SLICEFS_MOUNT_FOLLOW_INTERVAL` | `--follow-interval` | `10` |
 | `gc.grace` | `SLICEFS_GC_GRACE` | `slicefs gc --grace` | `0` |
 | `gc.name_grace` | `SLICEFS_GC_NAME_GRACE` | `slicefs gc --name-grace` | `86400` |
@@ -86,6 +87,8 @@ The times are in seconds. The sizes are bytes, or a whole number with `K`, `M` o
 Some keys apply only to one command. The `mount.*` keys apply only to `slicefs mount`. The `gc.*` keys apply only to `slicefs gc`. SliceFS still checks all keys of the file for each command.
 
 The flag `--noatime` can only set the value on. To set it off, use `mount.noatime = false` in the file, or `SLICEFS_MOUNT_NOATIME=false`.
+
+The key `pools` takes `true` or `false`. With `true`, SliceFS keeps memory between requests and uses it again. This memory contains the zstd contexts (the work memory of the zstd compression) and the read buffers. SliceFS keeps a maximum of 16 idle zstd contexts of each kind. SliceFS keeps a maximum of 2 MiB of idle read buffers. With `false`, SliceFS makes a new zstd context and a new read buffer for each use. Use `false` only to compare the speed. The key does not control the decoded-chunk slot. The slot is memory that keeps the last checked chunks of a file (a maximum of 8). A chunk is one part of a file in the store. With the two values, SliceFS reads and checks a chunk one time in two cases: the chunk is larger than a read request, or a read request ends in the chunk. Then SliceFS keeps the chunk for the next read requests of that file. With `false`, the slot keeps the chunk in a new buffer. All files together keep a maximum of 64 MiB in their slots. Usually, SliceFS removes the slot of a file when the last handle of the file is closed. The two values write the same bytes to the store. Reads also give the same bytes with the two values.
 
 The flag `--follow-interval` needs `--read-only`. The key `mount.follow_interval` applies only to a mount with `--read-only`. A writable mount ignores the key, and the key is not an error there.
 

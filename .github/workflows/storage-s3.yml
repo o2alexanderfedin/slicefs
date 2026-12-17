@@ -27,17 +27,40 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # One entry for both servers (the same build) and for each state of the
+      # dependencies. Only a run on develop or main saves.
       - name: Restore the build cache
-        uses: actions/cache@v4
+        id: cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             target
-          key: storage-s3-${{ hashFiles('Cargo.lock') }}
-          restore-keys: storage-s3-
+          key: storage-s3-v2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            storage-s3-v2-
+            storage-s3-
 
       - name: Tests on the server
         run: scripts/storage-s3/emulator.sh test ${{ matrix.server }}
+
+      # Keep the compiled dependencies, drop the build output of the workspace
+      # crates and the unpacked registry sources (scripts/ci/cache-prune.py).
+      - name: Prepare the build cache for saving
+        id: prepare
+        if: success() && steps.cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+        run: |
+          cargo metadata --no-deps --format-version 1 --offline > "$RUNNER_TEMP/metadata.json"
+          python3 -I scripts/ci/cache-prune.py --metadata "$RUNNER_TEMP/metadata.json" --registry ~/.cargo/registry target
+
+      - name: Save the build cache
+        if: success() && steps.prepare.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   # Phase 41, criterion 3: machine 1 copies the Boost tree to its branch on the server,
   # machine 2 reads it read-only; then the kill, remount and follow steps. Two Docker
@@ -62,13 +85,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # One entry for both servers (the same build) and for each state of the
+      # dependencies, not for each commit. Only a run on develop or main saves.
       - name: Restore the build cache
-        uses: actions/cache@v4
+        id: cache
+        uses: actions/cache/restore@v4
         with:
           path: /home/runner/ci-cache
-          key: two-machine-${{ matrix.server }}-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-${{ github.sha }}
+          key: two-machine-v2-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}
           restore-keys: |
-            two-machine-${{ matrix.server }}-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
+            two-machine-v2-
             two-machine-${{ matrix.server }}-
 
       - name: Make the build volumes
@@ -93,3 +119,23 @@ jobs:
           name: two-machine-${{ matrix.server }}
           path: target/two-machine/*.result
           if-no-files-found: ignore
+
+      # The containers write the cache folders as root; the cache step saves
+      # them as the runner user. Keep the compiled dependencies, drop the build
+      # output of the workspace crates and the unpacked registry sources
+      # (scripts/ci/cache-prune.py).
+      - name: Prepare the build cache for saving
+        id: prepare
+        if: success() && steps.cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" /home/runner/ci-cache 2>/dev/null || true
+          docker run --rm -v "$PWD":/src:ro slicefs-fusetest cargo metadata --no-deps --format-version 1 --offline > "$RUNNER_TEMP/metadata.json"
+          python3 -I scripts/ci/cache-prune.py --metadata "$RUNNER_TEMP/metadata.json" \
+            --registry /home/runner/ci-cache/registry /home/runner/ci-cache/target
+
+      - name: Save the build cache
+        if: success() && steps.prepare.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/ci-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}

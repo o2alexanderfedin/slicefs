@@ -1,7 +1,8 @@
 //! The `slicefs rehash` command: it writes a copy of a store with another
 //! hash and/or chunk profile. Every live object of the copy has the target
 //! tag, the files, the head and the refs are the same, the source store is
-//! not changed, and a copy that is not done is refused at open until the same
+//! not changed (except the recovery of a write log that a mount start would
+//! make first), and a copy that is not done is refused at open until the same
 //! command finishes it.
 
 mod common;
@@ -22,11 +23,23 @@ use slicefs_cli::content::{self, FORMAT, REHASH_TMP_DIR};
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::header::{self, HASH_SHA256_FLAG, HASH_SHA256_RELEASE};
 use slicefs_cli::rehash::{rehash_report_with, run_rehash, RehashArgs, Step};
-use slicefs_cli::seed::{run_seed, run_seed_with};
+use slicefs_cli::rehash::holder_branch;
+use slicefs_cli::test_flow::create_seed_clone_with;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 use storage_engine::{Clock, ManualClock};
 use tempfile::TempDir;
+
+/// The seed of `src` into the new store `store` with the store settings
+/// `hash` and `profile`, as the tests of this file need it: the branch of this
+/// host is the only ref. The test flow makes the tag `base` and clones it to
+/// the branch; the tag is then deleted, so the seed commit is live only
+/// through the branch (a later head leaves it to the refs that a test makes).
+fn seed_branch(app: &slicefs::App, store: &Path, src: &Path, hash: Option<&str>, profile: Option<ChunkProfile>) -> Result<(), Box<dyn std::error::Error>> {
+    create_seed_clone_with(app, store, src, "base", hash, profile)?;
+    slicefs_cli::roots::delete(app, store, "base", false, false)
+}
+
 fn data(seed: u64, n: usize) -> Vec<u8> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..n).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
@@ -51,6 +64,15 @@ fn write_file(fs: &SliceFsFilesystem, parent: u64, name: &str, bytes: &[u8]) {
     let (ino, fh) = fs.test_create(parent, name, 0o644, 0, 0, 0).unwrap();
     fs.test_write(fh, 0, bytes).unwrap();
     fs.test_release(ino, fh).unwrap();
+}
+
+/// Create `name` in the root, write `bytes` and release it through the
+/// handlers of a mount, so each request goes to the write log.
+fn write_logged(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
+    use slicefs_cli::handlers::{self as h, CreateResult, EmptyResult, WriteResult};
+    let CreateResult::Ok(ino, fh, _) = h::handle_create(fs, 1, name, 0o100_644, 0o022, 0, 0, libc::O_RDWR) else { panic!("create {name}") };
+    assert!(matches!(h::handle_write(fs, fh, 0, bytes), WriteResult::Ok(_)), "write {name}");
+    assert!(matches!(h::handle_release(fs, ino, fh), EmptyResult::Ok), "release {name}");
 }
 
 fn marker(store: &Path) -> String {
@@ -126,7 +148,7 @@ fn seeded_store() -> TempDir {
     sparse.extend(data(4, 256 << 10));
     std::fs::write(src.join("sparse.bin"), sparse).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     let fs = open_fs(&store);
     write_file(&fs, 1, "new.bin", &data(5, 100 << 10));
     close_fs(fs);
@@ -141,17 +163,20 @@ fn dump_root(store: &Path, root: &ObjectKey) -> BTreeMap<String, String> {
     common::dump(&fs)
 }
 
-/// The kept refs of the store (branches, tags and pins; not temporary
-/// branches), in the order of their IDs.
+/// The kept refs of the store (branches, tags, pins and temporary branches;
+/// not the holder branch of a run of rehash), in the order of their IDs.
 fn kept(store: &Path) -> Vec<RefInfo> {
     let app = common::app(None);
-    slicefs_cli::open::ref_map(&app, store).unwrap().list(&[RefKind::Branch, RefKind::Tag, RefKind::Pin]).unwrap()
+    let all = slicefs_cli::open::ref_map(&app, store).unwrap().list(&[RefKind::Branch, RefKind::Tag, RefKind::Pin, RefKind::Temp]).unwrap();
+    let holder = holder_branch(node(store));
+    all.into_iter().filter(|i| i.engine_name != holder).collect()
 }
 
-/// The commit objects that the store keeps: the head commit first, then the
-/// commit of every kept ref, each once.
+/// The commit objects that the store keeps: the head commit first (a store
+/// with no branch of this host has none), then the commit of every kept ref,
+/// each once.
 fn commit_keys(store: &Path) -> Vec<ObjectKey> {
-    let mut keys = vec![scan_store(store).head.expect("a head").commit];
+    let mut keys: Vec<ObjectKey> = scan_store(store).head.map(|h| h.commit).into_iter().collect();
     for info in kept(store) {
         if !keys.contains(&info.commit_key()) {
             keys.push(info.commit_key());
@@ -160,10 +185,10 @@ fn commit_keys(store: &Path) -> Vec<ObjectKey> {
     keys
 }
 
-/// The tree roots of the store: the head root first, then the tree of every
-/// other kept ref.
+/// The tree roots of the store: the head root first (when there is a head),
+/// then the tree of every other kept ref.
 fn loader_roots(store: &Path) -> Vec<ObjectKey> {
-    let mut roots = vec![scan_store(store).head.expect("a head").root];
+    let mut roots: Vec<ObjectKey> = scan_store(store).head.map(|h| h.root).into_iter().collect();
     for key in commit_keys(store) {
         let tree = commit_of(store, &key).tree;
         if !roots.contains(&tree) {
@@ -353,7 +378,7 @@ fn seeded_small() -> TempDir {
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.bin"), data(7, 20 << 10)).unwrap();
-    run_seed(&app, &dir.path().join("store"), &src, None).unwrap();
+    seed_branch(&app, &dir.path().join("store"), &src, None, None).unwrap();
     dir
 }
 /// The error text of a run that must fail.
@@ -373,18 +398,52 @@ fn assert_refused_and_unchanged(store: &Path, parts: &[&str], f: impl FnOnce() -
     assert!(!copy_path(store).exists(), "a refusal makes no new store");
 }
 
-/// D-02: a mount writes the source: a branch of it has a writer (its lease).
-/// After the writer ends, the copy runs.
+/// D-02: a live writer holds a branch of the source (a writer of this
+/// process has its lease and its journal lock, as a mount has): the source is
+/// in use. The run is refused with the text of a held branch and changes no
+/// file. A dry-run names the lease and changes no file. After the writer
+/// ends, the copy runs.
 #[test]
-fn refuse_while_a_branch_has_a_writer() {
+fn refuse_while_a_live_writer_holds_a_branch() {
     let dir = seeded_small();
     let store = dir.path().join("store");
     let writer = common::branch_io(&store);
     assert!(common::writer_of(&store, &common::branch()).is_some(), "the writer holds the lease");
-    assert_refused_and_unchanged(&store, &["a mount writes it: commit and unmount first", "has a writer"], || refused(&store, "sha256", false));
+    let parts = ["is in use: branch", "is held by a live writer", "stop that mount"];
+    assert_refused_and_unchanged(&store, &parts, || refused(&store, "sha256", false));
+    let files = tree(&store);
+    let report = rehash(&store, "sha256", true);
+    assert!(report.contains("has a lease: a real run refuses if its writer (a mount) is live"), "{report}");
+    assert_eq!(tree(&store), files, "the dry-run changes no file");
+    assert!(!copy_path(&store).exists());
     drop(writer);
     let dst = copy(&store, "sha256");
     assert!(is_done(&dst), "the copy runs after the writer ended");
+}
+
+/// WR-03 of the Phase 53 review: a live writer of a branch with no commit (a
+/// writable mount before its first commit) has a lease and no head, so no
+/// listing of refs has the branch. The run is still refused, for the branch
+/// of this host and for another branch, and changes no file. After the
+/// writer ends, the copy runs.
+#[test]
+fn refuse_while_a_live_writer_holds_a_branch_with_no_commit() {
+    let app = common::app(None);
+    let dir = tag_only_store();
+    let store = dir.path().join("store");
+    for branch in [common::branch(), "fresh".to_owned()] {
+        let writer = slicefs_cli::open::store_io_on_branch(&app, &store, &branch, None, None).unwrap();
+        let refs = slicefs_cli::open::ref_map(&app, &store).unwrap();
+        assert!(refs.branch_leased(&branch).unwrap(), "the writer holds the lease of {branch}");
+        assert!(refs.list(&[RefKind::Branch, RefKind::Temp]).unwrap().is_empty(), "the branch {branch} has no commit, so no listing has it");
+        let parts = ["is in use: branch", "is held by a live writer", "stop that mount"];
+        assert_refused_and_unchanged(&store, &parts, || refused(&store, "sha256", false));
+        let report = rehash(&store, "sha256", true);
+        assert!(report.contains(&format!("The branch {branch} has a lease")), "{report}");
+        drop(writer);
+    }
+    let dst = copy(&store, "sha256");
+    assert!(is_done(&dst), "the copy runs after the writers ended");
 }
 
 /// A read-only mount holds the store lock shared: a copy only reads the
@@ -402,29 +461,99 @@ fn a_read_only_mount_does_not_stop_a_copy() {
     drop(lock);
 }
 
+/// The bytes of the file `logged.bin` that only the write log of
+/// [`store_with_log_records`] has.
+fn logged_bytes() -> Vec<u8> {
+    data(31, 40 << 10)
+}
+
 /// Write-log records after the last root, and the store open with no
-/// commit: the store as a crashed mount leaves it.
+/// commit: the store as a crashed mount leaves it. The records make the
+/// directory `not-in-a-root` and the file `logged.bin`.
 fn store_with_log_records() -> TempDir {
     let dir = seeded_small();
-    let store = dir.path().join("store");
-    let fs = open_fs(&store);
-    // A logged request, as a mount runs it.
+    add_log_records(&dir.path().join("store"));
+    dir
+}
+
+/// Write-log records after the last root of the branch of this host of
+/// `store`, with no commit (see [`store_with_log_records`]).
+fn add_log_records(store: &Path) {
+    let fs = open_fs(store);
+    // Logged requests, as a mount runs them.
     let r = slicefs_cli::handlers::handle_mkdir(&fs, 1, "not-in-a-root", 0o040_755, 0o022, 0, 0);
     assert!(matches!(r, slicefs_cli::handlers::EntryResult::Ok(..)));
+    write_logged(&fs, "logged.bin", &logged_bytes());
     fs.meta().flush_wal().unwrap();
     fs.meta().shutdown_wal().unwrap();
     fs.content().close().unwrap();
     drop(fs);
-    let log = scan_store(&store).log;
+    let log = scan_store(store).log;
     assert!(!log.is_empty(), "the write log has requests");
-    dir
 }
-/// D-17: write-log records after the last root.
+/// The branch of this host in `store`.
+fn host_ref(store: &Path) -> RefInfo {
+    kept(store).into_iter().find(|i| i.engine_name == common::branch()).expect("the branch of this host")
+}
+
+/// D-17: write-log records of the branch of this host after its last commit
+/// (a mount that did not end cleanly). The run first replays them and
+/// commits, as a mount start does, then copies. The source has the recovery
+/// commit and an empty log, and the copy has the logged writes, byte for
+/// byte.
 #[test]
-fn refuse_with_write_log_records_after_the_last_root() {
+fn write_log_records_after_the_last_root_are_replayed_first() {
+    let app = common::app(None);
     let dir = store_with_log_records();
     let store = dir.path().join("store");
-    assert_refused_and_unchanged(&store, &["write log has requests that no commit has", "commit and unmount first"], || refused(&store, "sha256", false));
+    let before = host_ref(&store).commit_key();
+    let dst = copy_path(&store);
+    let mut lines = Vec::new();
+    let report = rehash_report_with(&app, &args(&store, &dst, "sha256", false), &mut |l| lines.push(l.to_owned())).unwrap();
+    assert!(lines.iter().any(|l| l.starts_with("Replayed ") && l.contains("from the write log of the branch")), "{lines:?}");
+    assert!(report.contains("The source store got the recovery commit of 1 branch(es) first"), "{report}");
+    assert!(scan_store(&store).log.is_empty(), "the recovery emptied the log");
+    let after = host_ref(&store);
+    assert_ne!(after.commit_key(), before, "the source has the recovery commit");
+    assert_eq!(ref_file_bytes(&store, &after, "logged.bin"), logged_bytes());
+    assert!(is_done(&dst));
+    assert_eq!(ref_file_bytes(&dst, &host_ref(&dst), "logged.bin"), logged_bytes(), "the copy has the logged write");
+    assert_eq!(ref_files(&dst, &host_ref(&dst)), ref_files(&store, &after), "the copy has the tree of the recovery commit");
+}
+
+/// WR-02 of the Phase 53 review: `<dst>` is looked at before the recovery
+/// of the source. With a write log to replay, a `<dst>` that is not a copy
+/// of the source refuses the run, and a done copy is reported as done: in
+/// both cases the source keeps its log and its head, and no file of it
+/// changes.
+#[test]
+fn a_refused_or_done_dst_leaves_a_pending_log_of_the_source() {
+    let app = common::app(None);
+    let dir = seeded_small();
+    let store = dir.path().join("store");
+    let done = copy(&store, "sha256");
+    add_log_records(&store);
+    let pending = scan_store(&store).log.pending;
+    let head = host_ref(&store).commit_key();
+    let unchanged = |files: &BTreeMap<String, String>, what: &str| {
+        assert_eq!(&tree(&store), files, "{what}: no file of the source changes");
+        assert_eq!(scan_store(&store).log.pending, pending, "{what}: the log stays");
+        assert_eq!(host_ref(&store).commit_key(), head, "{what}: no recovery commit");
+    };
+
+    // A directory of other files.
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("keep.txt"), b"mine").unwrap();
+    let files = tree(&store);
+    let e = err_text(run_rehash(&app, &store, Some(&other), Some("sha256"), None, false));
+    assert!(e.contains("exists and is not a copy of"), "{e}");
+    unchanged(&files, "not a copy");
+
+    // The done copy of this source.
+    let report = rehash_report_with(&app, &args(&store, &done, "sha256", false), &mut |_| {}).unwrap();
+    assert!(report.contains("is done already"), "{report}");
+    unchanged(&files, "a done copy");
 }
 
 /// D-23: an unknown target.
@@ -605,27 +734,28 @@ fn dry_run_counts_equal_the_real_run() {
         std::fs::write(src.join(format!("same{i}")), data(99, 40 << 10)).unwrap();
     }
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     let dry = read_counts(&rehash(&store, "sha256", true));
     let real = read_counts(&rehash(&store, "sha256", false));
     assert_eq!(dry, real);
 }
 
-/// D-22: the dry-run makes the checks of a real run and refuses with the
-/// same text.
+/// D-22: a dry-run on a source with write-log records changes nothing: it
+/// names the branch and its count of requests, the log stays, and no copy is
+/// made. A real run then replays them.
 #[test]
-fn dry_run_refuses_like_a_real_run() {
-    let dir = seeded_small();
-    let store = dir.path().join("store");
-    let writer = common::branch_io(&store);
-    assert_eq!(refused(&store, "sha256", true), refused(&store, "sha256", false));
-    drop(writer);
-
+fn dry_run_with_log_records_changes_nothing() {
     let dir = store_with_log_records();
     let store = dir.path().join("store");
-    let real = refused(&store, "sha256", false);
-    assert!(real.contains("write log has requests"), "{real}");
-    assert_eq!(refused(&store, "sha256", true), real);
+    let pending = scan_store(&store).log.pending;
+    let files = tree(&store);
+    let report = rehash(&store, "sha256", true);
+    assert!(report.contains(&format!("has {pending} request(s) that no commit has: a real run replays them and commits first")), "{report}");
+    assert_eq!(tree(&store), files, "the dry-run changes no file");
+    assert!(!copy_path(&store).exists());
+    assert_eq!(scan_store(&store).log.pending, pending, "the log stays");
+    let dst = copy(&store, "sha256");
+    assert_eq!(ref_file_bytes(&dst, &host_ref(&dst), "logged.bin"), logged_bytes());
 }
 
 /// D-21: the report of a real run.
@@ -706,7 +836,7 @@ fn rich_store(hash: Option<&str>, profile: Option<ChunkProfile>) -> TempDir {
     std::fs::write(src.join("sub/a.bin"), data(13, 30 << 10)).unwrap();
     std::fs::write(src.join("sub/b.bin"), data(13, 30 << 10)).unwrap();
     let store = dir.path().join("store");
-    run_seed_with(&app, &store, &src, hash, profile).unwrap();
+    seed_branch(&app, &store, &src, hash, profile).unwrap();
 
     let fs = open_fs(&store);
     let (big, _) = fs.test_lookup(1, "big.bin").unwrap();
@@ -846,7 +976,7 @@ fn a_copy_with_another_profile_rechunks() {
     std::fs::write(src.join("mid.bin"), data(62, 300 << 10)).unwrap();
     std::fs::write(src.join("mid2.bin"), data(63, 200 << 10)).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     assert!(max_object_len(&store) <= 32 << 10, "the default profile cuts at 32 KiB");
     let before = record(&store);
     let files = tree(&store);
@@ -879,7 +1009,7 @@ fn a_copy_to_a_16mib_profile_rechunks() {
     std::fs::write(src.join("mid.bin"), data(72, 3 << 20)).unwrap();
     std::fs::write(src.join("mid2.bin"), data(73, 2 << 20)).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     let before = record(&store);
     let files = tree(&store);
     let huge = ChunkProfile::new(1 << 20, 4 << 20, 16 << 20).unwrap();
@@ -1053,7 +1183,7 @@ fn a_read_error_in_the_source_fails_and_leaves_dst_not_done() {
     let bytes = data(31, 256 << 10);
     std::fs::write(src.join("data"), &bytes).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     let before = record(&store);
 
     // The largest chunk, in the pack file that has it.
@@ -1094,7 +1224,7 @@ fn a_rehash_moves_a_ref_to_the_new_head_commit() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.bin"), data(1, 50 << 10)).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
 
     // A tag on the head commit.
     let head = scan_store(&store).head.unwrap();
@@ -1172,7 +1302,7 @@ fn seeded_with_tag() -> TempDir {
     std::fs::write(src.join("small.txt"), b"ten bytes!").unwrap();
     std::fs::write(src.join("empty"), b"").unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     let refs = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap();
     let host = refs.resolve(&common::branch(), |_| true).unwrap();
     refs.clone_ref(&host, RefKind::Tag, Some("v1"), fresh(1_700_000_000_000, 5)).unwrap();
@@ -1204,7 +1334,7 @@ fn rehash_writes_new_snapshot_objects() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("small.txt"), b"ten bytes!").unwrap();
     let store = dir.path().join("store");
-    run_seed_with(&app, &store, &src, Some("sha256"), None).unwrap();
+    seed_branch(&app, &store, &src, Some("sha256"), None).unwrap();
     let refs = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap();
     let host = refs.resolve(&common::branch(), |_| true).unwrap();
     let tag = refs.tag(Some("snap1"), host.commit_key(), &host, fresh(1_700_000_000_000, 7)).unwrap();
@@ -1374,7 +1504,7 @@ fn chain_store() -> (TempDir, Chain) {
     std::fs::write(src.join("a.bin"), data(41, 60 << 10)).unwrap();
     std::fs::write(src.join("a.txt"), b"first").unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     let refs = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap();
     let host = refs.resolve(&common::branch(), |_| true).unwrap();
     // UUIDv7 IDs with a time after the seed's: they sort after the branch; v2
@@ -1491,7 +1621,7 @@ fn root_list_shows_the_same_ref_with_a_new_target_in_the_copy() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.bin"), data(51, 40 << 10)).unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    seed_branch(&app, &store, &src, None, None).unwrap();
     let host = common::branch();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs"))
         .args(["root".as_ref(), "clone".as_ref(), store.as_os_str(), host.as_ref(), "--name".as_ref(), "dev".as_ref()])
@@ -1609,31 +1739,34 @@ fn assert_refs_copied(store: &Path, copy: &Path) {
 
 /// INT-05, owner order 2026-12-04: a copy makes every branch, tag and pin of the
 /// source as an engine name, with the same name and properties, each on its copied
-/// commit; a temporary branch is not copied; `sys/rehash-done` is there.
+/// commit; `sys/rehash-done` is there. Phase 53 ("rehash must work always", no
+/// data loss): a temporary branch is copied too, with its end time.
 #[test]
 fn a_copy_keeps_every_ref_as_an_engine_name() {
     let app = common::app(None);
     let dir = many_refs_store();
     let store = dir.path().join("store");
     let before = ref_dumps(&store);
-    assert_eq!(before.len(), 5);
+    assert_eq!(before.len(), 6);
     let files = tree(&store);
 
     let report = rehash(&store, "sha256", false);
     let dst = copy_path(&store);
-    assert!(report.contains("5 roots (5 refs)") || report.contains("(5 refs)"), "{report}");
+    assert!(report.contains("(6 refs)"), "{report}");
     assert_eq!(tree(&store), files, "the source is not changed");
     assert!(is_done(&dst));
     assert_refs_copied(&store, &dst);
 
     let all = slicefs_cli::open::ref_map(&app, &dst).unwrap().list_all().unwrap();
-    assert_eq!(all.len(), 5, "no temporary branch: {:?}", all.iter().map(|e| &e.engine_name).collect::<Vec<_>>());
+    assert_eq!(all.len(), 6, "the temporary branch too, and no holder branch: {:?}", all.iter().map(|e| &e.engine_name).collect::<Vec<_>>());
     let mut names: Vec<(&str, &str)> = all.iter().map(|e| (e.kind.name(), e.engine_name.as_str())).collect();
     names.sort_unstable();
     let host = common::branch();
     let pin = all.iter().find(|e| e.kind == RefKind::Pin).expect("a pin");
     assert!(pin.engine_name.starts_with("pin/") && pin.engine_name.ends_with(&pin.id.to_string()), "{}", pin.engine_name);
-    let mut want = vec![("branch", "feature"), ("branch", host.as_str()), ("branch", "side"), ("pin", pin.engine_name.as_str()), ("tag", "v1")];
+    let temp = all.iter().find(|e| e.kind == RefKind::Temp).expect("the temporary branch");
+    assert_eq!(temp.props.expires, Some(4_000_000_000), "the end time of a temporary branch is copied");
+    let mut want = vec![("branch", "feature"), ("branch", host.as_str()), ("branch", "side"), ("pin", pin.engine_name.as_str()), ("tag", "v1"), ("temp", temp.engine_name.as_str())];
     want.sort_unstable();
     assert_eq!(names, want);
     let side = all.iter().find(|e| e.engine_name == "side").unwrap();
@@ -1885,4 +2018,831 @@ fn rehash_copies_the_tar_view() {
     assert!(file.len() > 1, "{} chunks", file.len());
     assert_eq!(entries.len(), file.len() + 2);
     assert_eq!(&entries[1..=file.len()], &file[..], "the view and the file share their chunk objects");
+}
+
+/// The test files of a store with tags only, in the folder `src`.
+fn tag_only_source(src: &Path) {
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("big.bin"), data(21, 300 << 10)).unwrap();
+    std::fs::write(src.join("small.txt"), b"ten bytes!").unwrap();
+    std::fs::write(src.join("empty"), b"").unwrap();
+    std::fs::write(src.join("sub/a.bin"), data(22, 40 << 10)).unwrap();
+}
+
+/// A BLAKE3-256 store at `<dir>/store` made as a user makes one: `store
+/// create`, then `seed --name T` of `<dir>/src`. The seed makes the tag `T`
+/// and no branch, so the store has no branch of this host.
+fn tag_only_store() -> TempDir {
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    tag_only_source(&src);
+    let store = dir.path().join("store");
+    let req = slicefs_cli::store_create::Request { hash: None, profile: None, salt: None, lines: &[] };
+    slicefs_cli::store_create::create(&app, &store, &req).unwrap();
+    let opts = slicefs_cli::seed::SeedOptions { name: "T".to_owned(), ..slicefs_cli::seed::SeedOptions::default() };
+    slicefs_cli::seed::run_seed_opts(&app, &store, &src, &opts).unwrap();
+    dir
+}
+
+/// The bytes of the file `path` (below the root, `/` between names) of the
+/// tree of the ref `info`, read through the packs of the ref only.
+fn ref_file_bytes(store: &Path, info: &RefInfo, path: &str) -> Vec<u8> {
+    let app = common::app(None);
+    let refs = slicefs_cli::open::ref_map(&app, store).unwrap();
+    let cs = refs.open_front(info).unwrap();
+    let commit = metadata::commit::read_commit(&mut metadata::store_io::NodeReader(Arc::clone(&cs)), &info.commit_key()).unwrap();
+    let io = Arc::new(Mutex::new(metadata::store_io::StoreIo::new(store, Arc::clone(&cs))));
+    let meta = DictMetadataStore::load_from_root(io.clone(), &commit.tree).unwrap();
+    let fs = SliceFsFilesystem::new(meta, io, None);
+    let ino = path.split('/').fold(1u64, |dir, name| fs.test_lookup(dir, name).unwrap().0);
+    let mut out = Vec::new();
+    loop {
+        let piece = fs.test_read(ino, out.len() as u64, 64 << 10).unwrap();
+        if piece.is_empty() {
+            break;
+        }
+        out.extend_from_slice(&piece);
+    }
+    drop(fs);
+    cs.close().unwrap();
+    out
+}
+
+/// Every ref of the store, temporary branches too: (kind, engine name).
+fn all_refs(store: &Path) -> Vec<(RefKind, String)> {
+    let app = common::app(None);
+    slicefs_cli::open::ref_map(&app, store).unwrap().list_all().unwrap().into_iter().map(|i| (i.kind, i.engine_name)).collect()
+}
+
+/// Phase 53: `store create` + `seed --name T` leaves a store with the tag `T`
+/// and no branch. `rehash --dry-run` and `rehash` work on it: the copy has the
+/// tag `T` only (no branch, no temporary branch), its files read the same
+/// bytes from the packs of the tag, every live id has the SHA-256 tag, and the
+/// source does not change.
+#[test]
+fn a_store_with_tags_only_copies_to_sha256() {
+    let app = common::app(None);
+    let dir = tag_only_store();
+    let store = dir.path().join("store");
+    let dst = copy_path(&store);
+    assert!(scan_store(&store).head.is_none(), "the seed makes no branch");
+    let refs = ref_dumps(&store);
+    assert_eq!(refs.len(), 1, "the tag T only");
+    assert_eq!(all_refs(&store), vec![(RefKind::Tag, "T".to_owned())]);
+
+    let files = tree(&store);
+    let dry = rehash(&store, "sha256", true);
+    assert!(dry.contains("dry run") && dry.contains("1 roots (1 refs)"), "{dry}");
+    assert_eq!(tree(&store), files, "the dry-run changes no file");
+    assert!(!dst.exists(), "the dry-run makes no new store");
+
+    let report = rehash(&store, "sha256", false);
+    assert!(report.contains("copied into") && report.contains("source store was not changed"), "{report}");
+    assert_eq!(tree(&store), files, "the source is the same, byte for byte");
+    assert!(is_done(&dst));
+    assert!(!dst.join(REHASH_TMP_DIR).exists());
+    assert!(scan_store(&dst).head.is_none(), "the copy has no branch either");
+    assert_eq!(all_refs(&dst), vec![(RefKind::Tag, "T".to_owned())], "the refs of the source only: no holder branch is left");
+    assert_eq!(live_tags(&dst), BTreeSet::from([0x12]), "every live id has the SHA-256 tag");
+
+    let after = ref_dumps(&dst);
+    for (id, old) in &refs {
+        let new = &after[id];
+        assert_same_ref(id, old, new);
+        assert_eq!(new.commit.tree.tag(), 0x12);
+        assert_ne!(new.info.commit_key(), old.info.commit_key(), "the new hash");
+        for path in ["big.bin", "small.txt", "empty", "sub/a.bin"] {
+            let want = std::fs::read(dir.path().join("src").join(path)).unwrap();
+            assert_eq!(ref_file_bytes(&store, &old.info, path), want, "{path} in the source");
+            assert_eq!(ref_file_bytes(&dst, &new.info, path), want, "{path} in the copy");
+        }
+    }
+    slicefs_cli::scrub::run_scrub(&app, &dst, false).unwrap();
+}
+
+/// A crash after the switch of a copy of a store with tags only leaves the
+/// temporary holder and no tag; the same command again makes the tag, writes
+/// the done tag and deletes the holder.
+#[test]
+fn a_store_with_tags_only_finishes_after_a_crash() {
+    let app = common::app(None);
+    let dir = tag_only_store();
+    let store = dir.path().join("store");
+    let dst = copy_path(&store);
+    let mut a = args(&store, &dst, "sha256", false);
+    a.stop_after = Some(Step::Switched);
+    let e = err_text(rehash_report_with(&app, &a, &mut |_| {}));
+    assert!(e.contains("test hook"), "{e}");
+    assert_refused_at_open(&dst);
+
+    let report = rehash(&store, "sha256", false);
+    assert!(report.contains("copied into"), "{report}");
+    assert!(is_done(&dst));
+    assert_eq!(all_refs(&dst), vec![(RefKind::Tag, "T".to_owned())]);
+    let (old, new) = (ref_dumps(&store), ref_dumps(&dst));
+    for (id, o) in &old {
+        assert_same_ref(id, o, &new[id]);
+    }
+}
+
+/// The paths of the files of `tag_only_source`.
+const TAG_ONLY_FILES: [&str; 4] = ["big.bin", "small.txt", "empty", "sub/a.bin"];
+
+/// A new store (`store create` only) at `<dir>/store`.
+fn new_store(dir: &Path) -> PathBuf {
+    let app = common::app(None);
+    let store = dir.join("store");
+    let req = slicefs_cli::store_create::Request { hash: None, profile: None, salt: None, lines: &[] };
+    slicefs_cli::store_create::create(&app, &store, &req).unwrap();
+    store
+}
+
+/// The tag `T` of a store of `tag_only_store`.
+fn tag_t(store: &Path) -> RefInfo {
+    kept(store).into_iter().find(|i| i.kind == RefKind::Tag && i.engine_name == "T").expect("the tag T")
+}
+
+/// The kept refs of the store: (kind, engine name), in the order of `kept`.
+fn kept_names(store: &Path) -> Vec<(RefKind, String)> {
+    kept(store).into_iter().map(|i| (i.kind, i.engine_name)).collect()
+}
+
+/// `rehash --dry-run` and then `rehash --to sha256` of `store` both work, and
+/// the copy is right: it is done, it has the refs of the source (temporary
+/// branches too) and not the holder branch of the run, every live id has the
+/// SHA-256 tag, every ref keeps its
+/// properties and its files, and `paths` of every ref read the same bytes,
+/// each from the packs of its ref only. The source does not change. Gives
+/// the copy.
+fn copy_and_compare(store: &Path, paths: &[&str]) -> PathBuf {
+    let app = common::app(None);
+    let dst = copy_path(store);
+    let files = tree(store);
+    let dry = rehash(store, "sha256", true);
+    assert!(dry.contains("dry run"), "{dry}");
+    assert_eq!(tree(store), files, "the dry-run changes no file");
+    assert!(!dst.exists(), "the dry-run makes no new store");
+
+    let report = rehash(store, "sha256", false);
+    assert!(report.contains("copied into") && report.contains("source store was not changed"), "{report}");
+    assert_eq!(tree(store), files, "the source is the same, byte for byte");
+    assert!(is_done(&dst));
+    assert!(!dst.join(REHASH_TMP_DIR).exists());
+    assert_eq!(kept_names(&dst), kept_names(store), "the same kept refs");
+    assert!(!holder_left(&dst), "no holder branch: {:?}", all_refs(&dst));
+    assert!(live_tags(&dst).iter().all(|t| *t == 0x12), "every live id has the SHA-256 tag");
+    let (old, new) = (ref_dumps(store), ref_dumps(&dst));
+    for (id, o) in &old {
+        let n = &new[id];
+        assert_same_ref(id, o, n);
+        assert_eq!(n.commit.tree.tag(), 0x12);
+        for path in paths {
+            assert_eq!(ref_file_bytes(&dst, &n.info, path), ref_file_bytes(store, &o.info, path), "{path} of ref {id}");
+        }
+    }
+    slicefs_cli::scrub::run_scrub(&app, &dst, false).unwrap();
+    dst
+}
+
+/// A new store (`store create`, no ref at all): the dry-run and the real run
+/// work. The copy is an empty store with the new hash: done, no ref, and
+/// `root list`, `stats` and `scrub` read it.
+#[test]
+fn a_new_empty_store_copies_to_an_empty_store() {
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let store = new_store(dir.path());
+    let dst = copy_path(&store);
+    let files = tree(&store);
+    let dry = rehash(&store, "sha256", true);
+    assert!(dry.contains("0 roots (0 refs)"), "{dry}");
+    assert!(!dst.exists());
+    let report = rehash(&store, "sha256", false);
+    assert!(report.contains("0 roots (0 refs)") && report.contains("copied into"), "{report}");
+    assert_eq!(tree(&store), files, "the source is the same, byte for byte");
+    assert!(is_done(&dst));
+    assert!(header::parse(&dst, &marker(&dst)).unwrap().hash() == Some("sha256"), "{}", marker(&dst));
+    assert_eq!(all_refs(&dst), Vec::<(RefKind, String)>::new(), "no ref");
+    assert!(!holder_left(&dst), "the holder (with no commit) is deleted");
+    slicefs_cli::roots::list(&app, &dst, None, false).unwrap();
+    slicefs_cli::stats::run_stats(&app, &dst, false).unwrap();
+    slicefs_cli::scrub::run_scrub(&app, &dst, false).unwrap();
+    // A second run on the done copy changes nothing.
+    let again = rehash(&store, "sha256", false);
+    assert!(again.contains("is done already"), "{again}");
+}
+
+/// Pins only, and a deleted name in its grace time: the tag `T` is pinned,
+/// then deleted. The copy has the pin only.
+#[test]
+fn a_store_with_pins_only_copies() {
+    let app = common::app(None);
+    let dir = tag_only_store();
+    let store = dir.path().join("store");
+    let refs = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap();
+    let t = tag_t(&store);
+    refs.pin(t.commit_key(), &t, None, None, fresh(1_700_000_000_000, 7)).unwrap();
+    drop(refs);
+    slicefs_cli::roots::delete(&app, &store, "T", false, false).unwrap();
+    assert_eq!(kept(&store).iter().map(|i| i.kind).collect::<Vec<_>>(), vec![RefKind::Pin], "one pin, and T in its grace time");
+    copy_and_compare(&store, &TAG_ONLY_FILES);
+}
+
+/// Branches of another host only (no branch of this host): the copy has the
+/// same branches, and no branch of this host.
+#[test]
+fn a_store_with_branches_of_other_hosts_only_copies() {
+    let app = common::app(None);
+    let dir = tag_only_store();
+    let store = dir.path().join("store");
+    let refs = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap();
+    let t = tag_t(&store);
+    refs.clone_ref(&t, RefKind::Branch, Some("other-host-a"), fresh(1_700_000_000_000, 8)).unwrap();
+    refs.clone_ref(&t, RefKind::Branch, Some("other-host-b"), fresh(1_700_000_000_000, 9)).unwrap();
+    drop(refs);
+    slicefs_cli::roots::delete(&app, &store, "T", false, false).unwrap();
+    assert_eq!(kept_names(&store).len(), 2);
+    assert!(scan_store(&store).head.is_none(), "no branch of this host");
+    let dst = copy_and_compare(&store, &TAG_ONLY_FILES);
+    assert!(scan_store(&dst).head.is_none(), "the copy has no branch of this host");
+}
+
+/// Open the branch `branch` of `store` as a mount does, with a write log per
+/// operation.
+fn open_fs_on(store: &Path, branch: &str) -> SliceFsFilesystem {
+    let app = common::app(None);
+    let (io, log) = slicefs_cli::open::store_io_on_branch(&app, store, branch, None, None).unwrap();
+    let cs = Arc::clone(io.store());
+    let commit = cs.branch_head().expect("a committed head");
+    let head = metadata::commit::read_head(&cs, &commit).unwrap();
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = DictMetadataStore::load_from_root(io.clone(), &head.root).unwrap();
+    meta.attach_refs(metadata::store::RefsInit { node_id: node(store), head: Some((head.commit, head.root)), note: commit.note.clone() });
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
+    SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()))
+}
+
+/// A temporary branch of the tag `T` of `store` (it ends at `expires`), with
+/// the file `temp.bin` that no other ref has (a write of a temporary mount).
+fn temp_with_data(store: &Path, expires: Option<u64>, n: u8) -> RefInfo {
+    let app = common::app(None);
+    let refs = slicefs_cli::open::ref_map_for_write(&app, store).unwrap();
+    let t = tag_t(store);
+    let temp = refs.fork_temp(t.commit_key(), &t, expires, fresh(1_700_000_000_000, n)).unwrap();
+    drop(refs);
+    let fs = open_fs_on(store, &temp.engine_name);
+    write_file(&fs, 1, "temp.bin", &data(24, 70 << 10));
+    close_fs(fs);
+    kept(store).into_iter().find(|i| i.engine_name == temp.engine_name).unwrap()
+}
+
+/// Tags, pins, branches of other hosts, a deleted name in its grace time, and
+/// two temporary branches with data that no other ref has (one with no end
+/// time, one that is expired), with no branch of this host. Both temporary
+/// branches are copied with their data: an expired one too, so the copy
+/// loses nothing (the expiry pass of the copy removes it, as in the source).
+#[test]
+fn a_store_with_mixed_refs_and_no_host_branch_copies() {
+    let app = common::app(None);
+    let dir = tag_only_store();
+    let store = dir.path().join("store");
+    let refs = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap();
+    let t = tag_t(&store);
+    refs.clone_ref(&t, RefKind::Tag, Some("T2"), fresh(1_700_000_000_000, 10)).unwrap();
+    refs.clone_ref(&t, RefKind::Tag, Some("gone"), fresh(1_700_000_000_000, 11)).unwrap();
+    refs.pin(t.commit_key(), &t, None, None, fresh(1_700_000_000_000, 12)).unwrap();
+    refs.clone_ref(&t, RefKind::Branch, Some("other-host"), fresh(1_700_000_000_000, 13)).unwrap();
+    drop(refs);
+    // The delete runs the expiry pass first: the expired branch comes after it.
+    slicefs_cli::roots::delete(&app, &store, "gone", false, false).unwrap();
+    let live = temp_with_data(&store, None, 14);
+    let expired = temp_with_data(&store, Some(1), 18);
+    assert_eq!(kept_names(&store).len(), 6, "T, T2, a pin, a branch and two temporary branches");
+    let dst = copy_and_compare(&store, &TAG_ONLY_FILES);
+    for temp in [&live, &expired] {
+        let copied = kept(&dst).into_iter().find(|i| i.engine_name == temp.engine_name).expect("the temporary branch is copied");
+        assert_eq!(copied.kind, RefKind::Temp);
+        assert_eq!(copied.props.expires, temp.props.expires);
+        assert_eq!(ref_file_bytes(&dst, &copied, "temp.bin"), ref_file_bytes(&store, temp, "temp.bin"), "the data of the temporary branch");
+    }
+}
+
+/// A temporary branch with data that no other ref has, kept with `root keep`
+/// (it is a branch now): the copy has the branch and its data.
+#[test]
+fn a_store_with_a_kept_temporary_branch_copies() {
+    let app = common::app(None);
+    let dir = tag_only_store();
+    let store = dir.path().join("store");
+    let temp = temp_with_data(&store, None, 19);
+    slicefs_cli::roots::keep(&app, &store, &temp.id.to_string(), Some("kept"), false).unwrap();
+    let kept_src = kept(&store).into_iter().find(|i| i.engine_name == "kept").expect("the kept branch");
+    assert_eq!(kept_src.kind, RefKind::Branch);
+    let dst = copy_and_compare(&store, &TAG_ONLY_FILES);
+    let kept_dst = kept(&dst).into_iter().find(|i| i.engine_name == "kept").expect("the kept branch in the copy");
+    assert_eq!(ref_file_bytes(&dst, &kept_dst, "temp.bin"), ref_file_bytes(&store, &kept_src, "temp.bin"));
+}
+
+/// The branch of this host with another tree than the tag, beside other
+/// branches, tags and pins: the old path (the switch on the branch of this
+/// host) keeps working, and the head of the copy has the new head commit.
+#[test]
+fn a_store_with_mixed_refs_and_a_host_branch_copies() {
+    let app = common::app(None);
+    let dir = tag_only_store();
+    let store = dir.path().join("store");
+    let refs = slicefs_cli::open::ref_map_for_write(&app, &store).unwrap();
+    let t = tag_t(&store);
+    refs.clone_ref(&t, RefKind::Branch, Some(&common::branch()), fresh(1_700_000_000_000, 15)).unwrap();
+    refs.clone_ref(&t, RefKind::Branch, Some("other-host"), fresh(1_700_000_000_000, 16)).unwrap();
+    refs.pin(t.commit_key(), &t, None, None, fresh(1_700_000_000_000, 17)).unwrap();
+    drop(refs);
+    let fs = open_fs(&store);
+    write_file(&fs, 1, "host.bin", &data(23, 50 << 10));
+    close_fs(fs);
+    let dst = copy_and_compare(&store, &TAG_ONLY_FILES);
+    let old = scan_store(&store).head.expect("a head");
+    let new = scan_store(&dst).head.expect("a head in the copy");
+    assert_eq!(dump_root(&dst, &new.root), dump_root(&store, &old.root), "the head reads the same files");
+    let host = kept(&dst).into_iter().find(|i| i.engine_name == common::branch()).unwrap();
+    let host_src = kept(&store).into_iter().find(|i| i.engine_name == common::branch()).unwrap();
+    assert_eq!(ref_file_bytes(&dst, &host, "host.bin"), ref_file_bytes(&store, &host_src, "host.bin"));
+}
+
+/// True when the copy `dst` has a live record of its holder branch
+/// ([`holder_branch`]), also one with no commit (that no listing of refs
+/// shows).
+fn holder_left(dst: &Path) -> bool {
+    let app = common::app(None);
+    let refs = slicefs_cli::open::copy_ref_map(&app, dst).unwrap();
+    refs.store().branch_leased(&holder_branch(node(dst))).is_ok()
+}
+
+/// A crash after the done tag leaves the holder branch in a done copy. The
+/// copy opens (`scrub`, `root list`), and the holder is no ref of it. An
+/// expiry pass removes the holder (it is expired from its start); in a second
+/// copy, a rerun of the same command removes it.
+#[test]
+fn a_holder_left_by_a_crash_after_the_done_tag_goes_away() {
+    let app = common::app(None);
+    let dir = tag_only_store();
+    let store = dir.path().join("store");
+    let crash = |dst: &Path| {
+        let a = RehashArgs { stop_after: Some(Step::Done), ..args(&store, dst, "sha256", false) };
+        let e = err_text(rehash_report_with(&app, &a, &mut |_| {}));
+        assert!(e.contains("test hook"), "{e}");
+        assert!(is_done(dst));
+        assert!(holder_left(dst), "the crash leaves the holder");
+        slicefs_cli::scrub::run_scrub(&app, dst, false).unwrap();
+        slicefs_cli::roots::list(&app, dst, None, false).unwrap();
+        assert_eq!(kept_names(dst), kept_names(&store), "the holder is no ref of the copy");
+    };
+
+    // An expiry pass, at a fixed time after the start of the holder.
+    let dst = copy_path(&store);
+    crash(&dst);
+    let refs = slicefs_cli::open::ref_map_for_write(&app, &dst).unwrap();
+    slicefs_cli::expiry::sweep(&refs, 4_000_000_000).unwrap();
+    drop(refs);
+    assert!(!holder_left(&dst), "the expiry pass removes the holder");
+
+    // A rerun of the same command.
+    let dst2 = dir.path().join("second-copy");
+    crash(&dst2);
+    let report = rehash_report_with(&app, &args(&store, &dst2, "sha256", false), &mut |_| {}).unwrap();
+    assert!(report.contains("is done already"), "{report}");
+    assert!(!holder_left(&dst2), "the rerun removes the holder");
+}
+
+/// A temporary mount (`mount --commit H --temp`) that writes a file, syncs
+/// its write log, and crashes: its temporary branch has requests that no
+/// commit has. The dry-run names the branch and changes nothing. The real run
+/// replays the log onto the temporary branch and commits it, as a mount start
+/// does, then copies: the copy has the file, byte for byte, and the source
+/// has the recovery commit.
+#[test]
+fn a_crashed_temporary_mount_is_replayed_and_copied() {
+    let app = common::app(None);
+    let dir = tag_only_store();
+    let store = dir.path().join("store");
+    let t = tag_t(&store);
+    let started = slicefs_cli::mount::start(
+        &app,
+        &store,
+        &slicefs_cli::mount::StartArgs { commit: Some(t.commit_key().to_hex()), temp: true, ..slicefs_cli::mount::StartArgs::default() },
+        None,
+    )
+    .unwrap();
+    let bytes = data(41, 90 << 10);
+    write_logged(&started.fs, "crash.bin", &bytes);
+    // A crash: the log is synced, and the mount stops with no commit.
+    started.fs.meta().flush_wal().unwrap();
+    started.stop();
+    let temp = kept(&store).into_iter().find(|i| i.kind == RefKind::Temp).expect("the crash keeps the temporary branch");
+    assert_eq!(temp.commit_key(), t.commit_key(), "no commit after the write");
+    let pending = slicefs_cli::branch_read::read_branch(&app, &store, &temp.engine_name).unwrap().pending;
+    assert!(pending > 0, "the write log of the temporary branch has requests");
+
+    let files = tree(&store);
+    let report = rehash(&store, "sha256", true);
+    assert!(report.contains(&format!("has {pending} request(s) that no commit has")), "{report}");
+    assert_eq!(tree(&store), files, "the dry-run changes no file");
+    assert!(!copy_path(&store).exists());
+
+    let dst = copy_path(&store);
+    let mut lines = Vec::new();
+    let report = rehash_report_with(&app, &args(&store, &dst, "sha256", false), &mut |l| lines.push(l.to_owned())).unwrap();
+    assert!(lines.iter().any(|l| l.starts_with("Replayed ")), "{lines:?}");
+    assert!(report.contains("recovery commit of 1 branch(es)"), "{report}");
+    let after = kept(&store).into_iter().find(|i| i.engine_name == temp.engine_name).expect("the temporary branch stays");
+    assert_ne!(after.commit_key(), t.commit_key(), "the source has the recovery commit");
+    assert_eq!(slicefs_cli::branch_read::read_branch(&app, &store, &temp.engine_name).unwrap().pending, 0, "the log is empty");
+    assert_eq!(ref_file_bytes(&store, &after, "crash.bin"), bytes);
+    assert!(is_done(&dst));
+    let copied = kept(&dst).into_iter().find(|i| i.engine_name == temp.engine_name).expect("the copy has the temporary branch");
+    assert_eq!(ref_file_bytes(&dst, &copied, "crash.bin"), bytes, "the copy has the write of the crashed mount");
+    assert_eq!(kept_names(&dst), kept_names(&store));
+}
+
+/// Issue #686: a crash late in a run (the done tag, the cleanup, the close of
+/// the copy), as the power-loss test of `scripts/power-loss/` finds it, and
+/// the same command again. A crash here is a crash of the process: from the
+/// crash point on, no call of the run reaches the store of the copy, so the
+/// lease of the run stays (a clean drop would give it back, see the `Drop` of
+/// `ChunkStore`). The crash comes from a backend of the copy (the test seam of
+/// `AppBuilder::backend`); the time of a lease wait is the virtual time of a
+/// `ManualClock`.
+mod rehash_crash {
+    use super::*;
+    use slicefs::{Backend, DirBackend, FileSync, Location, Parts};
+    use slicefs_cli::mount::StartArgs;
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use storage::{ErrorKind, Listed, PackName, SharedPacks, SnapName, Space, StoreError, Values, Version};
+    use storage_engine::{ManualClock, WriterId};
+
+    /// The crash of the store of the copy. The swap of `at` (a space and a
+    /// key), or a call of [`Crash::fire`], is the crash point: that call
+    /// and every later call of the copy fail with an I/O error, before they
+    /// reach the store, reads too. The calls of the source pass: the source is
+    /// checked after the crash.
+    struct Crash {
+        /// The file name of the store of the copy.
+        store: OsString,
+        /// The swap that crashes.
+        at: Option<(Space, String)>,
+        fired: AtomicBool,
+    }
+
+    impl Crash {
+        fn new(dst: &Path, at: Option<(Space, &str)>) -> Arc<Crash> {
+            Arc::new(Crash { store: dst.file_name().unwrap().to_owned(), at: at.map(|(s, k)| (s, k.to_owned())), fired: AtomicBool::new(false) })
+        }
+
+        fn fire(&self) {
+            self.fired.store(true, Ordering::SeqCst);
+        }
+
+        fn fired(&self) -> bool {
+            self.fired.load(Ordering::SeqCst)
+        }
+
+        fn check(&self, call: &'static str) -> storage::Result<()> {
+            match self.fired() {
+                true => Err(StoreError::with(ErrorKind::Io, call, "the process crashed (test)")),
+                false => Ok(()),
+            }
+        }
+
+        fn check_swap(&self, space: Space, key: &str) -> storage::Result<()> {
+            if self.at.as_ref().is_some_and(|(s, k)| *s == space && k == key) {
+                self.fire();
+            }
+            self.check("values.swap")
+        }
+    }
+
+    /// The directory backend, with [`Crash`] on the store of the copy.
+    struct CrashBackend(Arc<Crash>);
+
+    impl Backend for CrashBackend {
+        fn scheme(&self) -> &str {
+            DirBackend.scheme()
+        }
+
+        fn home_key(&self, at: &Location) -> Vec<u8> {
+            DirBackend.home_key(at)
+        }
+
+        fn connect(&self, at: &Location, home: &Path) -> std::io::Result<Parts> {
+            let inner = DirBackend.connect_with(at, home, FileSync::Skip)?;
+            if at.path().file_name() != Some(self.0.store.as_os_str()) {
+                return Ok(inner);
+            }
+            Ok(Parts {
+                packs: Arc::new(CrashPacks { inner: inner.packs, crash: Arc::clone(&self.0) }),
+                values: Arc::new(CrashValues { inner: inner.values, crash: Arc::clone(&self.0) }),
+                scratch: inner.scratch,
+            })
+        }
+    }
+
+    struct CrashPacks {
+        inner: Arc<dyn SharedPacks>,
+        crash: Arc<Crash>,
+    }
+
+    impl SharedPacks for CrashPacks {
+        fn max_pack(&self) -> u64 {
+            self.inner.max_pack()
+        }
+        fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+            self.crash.check("packs.write")?;
+            self.inner.write(name, data)
+        }
+        fn write_shared(&self, name: PackName, data: Arc<Vec<u8>>) -> storage::Result<()> {
+            self.crash.check("packs.write_shared")?;
+            self.inner.write_shared(name, data)
+        }
+        fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+            self.crash.check("packs.read")?;
+            self.inner.read(name, off, buf)
+        }
+        fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+            self.crash.check("packs.remove")?;
+            self.inner.remove(names)
+        }
+        fn each(&self, f: &mut dyn FnMut(Listed) -> storage::Result<()>) -> storage::Result<()> {
+            self.crash.check("packs.each")?;
+            self.inner.each(f)
+        }
+        fn snap_write(&self, name: SnapName, from: &std::fs::File) -> storage::Result<()> {
+            self.crash.check("packs.snap_write")?;
+            self.inner.snap_write(name, from)
+        }
+        fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+            self.crash.check("packs.snap_read")?;
+            self.inner.snap_read(name, off, buf)
+        }
+        fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> storage::Result<()>) -> storage::Result<()> {
+            self.crash.check("packs.snap_each")?;
+            self.inner.snap_each(f)
+        }
+        fn snap_remove(&self, names: &[SnapName]) -> storage::Result<()> {
+            self.crash.check("packs.snap_remove")?;
+            self.inner.snap_remove(names)
+        }
+    }
+
+    struct CrashValues {
+        inner: Arc<dyn Values>,
+        crash: Arc<Crash>,
+    }
+
+    impl Values for CrashValues {
+        fn get(&self, space: Space, key: &str) -> storage::Result<Option<(Vec<u8>, Version)>> {
+            self.crash.check("values.get")?;
+            self.inner.get(space, key)
+        }
+        fn swap(&self, space: Space, key: &str, expected: Option<&Version>, new: &[u8]) -> storage::Result<Version> {
+            self.crash.check_swap(space, key)?;
+            self.inner.swap(space, key, expected, new)
+        }
+        fn remove(&self, space: Space, key: &str) -> storage::Result<()> {
+            self.crash.check("values.remove")?;
+            self.inner.remove(space, key)
+        }
+        fn remove_if(&self, space: Space, key: &str, version: &Version) -> storage::Result<()> {
+            self.crash.check("values.remove_if")?;
+            self.inner.remove_if(space, key, version)
+        }
+        fn list(&self, space: Space, prefix: &str, after: Option<&str>, limit: usize) -> storage::Result<Vec<(String, u64)>> {
+            self.crash.check("values.list")?;
+            self.inner.list(space, prefix, after, limit)
+        }
+    }
+
+    /// The services of a test whose store of the copy crashes by `crash`.
+    fn crash_app(crash: &Arc<Crash>) -> slicefs::App {
+        common::builder(slicefs::Config::default()).backend(Arc::new(CrashBackend(Arc::clone(crash)))).build().unwrap()
+    }
+
+    /// A run of `rehash --to sha256` of `store` into `copy_path(store)` that
+    /// crashes at the swap `at`, or at the start of the step `fire_at` (the
+    /// run then goes on with a crashed copy; with `stop_after` it stops
+    /// there, as a kill does). The error text of the run.
+    fn crashed_run(store: &Path, at: Option<(Space, &str)>, fire_at: Option<Step>, stop_after: Option<Step>) -> String {
+        let dst = copy_path(store);
+        let crash = Crash::new(&dst, at);
+        let app = crash_app(&crash);
+        let on_step = |s: Step| {
+            if Some(s) == fire_at {
+                crash.fire();
+            }
+        };
+        let a = RehashArgs { stop_after, on_step: Some(&on_step), ..args(store, &dst, "sha256", false) };
+        let e = err_text(rehash_report_with(&app, &a, &mut |_| {}));
+        assert!(crash.fired(), "the crash point was not reached: {e}");
+        e
+    }
+
+    /// The writer that holds the lease of the branch `name` of the copy
+    /// `dst`, done or not.
+    fn copy_writer(dst: &Path, name: &str) -> Option<WriterId> {
+        let app = common::app(None);
+        slicefs_cli::open::copy_ref_map(&app, dst).unwrap().store().branch_writer(name).ok().flatten()
+    }
+
+    /// The key of the tag `sys/rehash-done` in the name space of the engine.
+    fn done_key() -> String {
+        storage::encode(header::REHASH_DONE_TAG)
+    }
+
+    /// A copy of the directory `from` at `to` (new files: a lock file gets a
+    /// new inode, as with `cp -a` or a move to another machine).
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let target = to.join(e.file_name());
+            match e.file_type().unwrap().is_dir() {
+                true => copy_dir(&e.path(), &target),
+                false => drop(std::fs::copy(e.path(), &target).unwrap()),
+            }
+        }
+    }
+
+    /// Points 105 to 107 of the power-loss test: the crash comes in the
+    /// publish of the done tag, at the swap that makes the tag. The copy is
+    /// not done, and the same command again finishes it. The done tag names
+    /// an object with the hash of the copy (SHA-256, tag 0x12).
+    #[test]
+    fn rehash_crash_in_the_done_tag_is_finished_by_a_rerun() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let dst = copy_path(&store);
+        let before = record(&store);
+        let files = tree(&store);
+        crashed_run(&store, Some((Space::Name, &done_key())), None, None);
+        assert_eq!(tree(&store), files, "the source is not changed");
+        assert_refused_at_open(&dst);
+
+        let report = rehash(&store, "sha256", false);
+        assert!(!report.contains("is done already"), "{report}");
+        assert_finished(&dst, &before);
+        assert!(copy_writer(&dst, &common::branch()).is_none(), "no lease in the done copy");
+        let tag = chunk_store::engine::dir_store(&dst).unwrap().tag(header::REHASH_DONE_TAG).unwrap();
+        assert_eq!((tag.root.tag(), tag.kind), (0x12, metadata::kinds::K_CHUNK), "the done object has the hash of the copy");
+    }
+
+    /// Points 108 to 113 of the power-loss test: a crash after the done tag.
+    /// The run closed the branch of the copy before the tag, so the done copy
+    /// has no lease of the run, also with no rerun. A copy of the directory
+    /// (the check of the power-loss test, or a store moved to another
+    /// machine) has no proof that a writer is dead, so a lease there would
+    /// make an open wait `expire`. The same command into that copy and a
+    /// mount of it do not wait, and the mount gives the files of the source.
+    #[test]
+    fn rehash_crash_after_the_done_tag_leaves_no_lease() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let dst = copy_path(&store);
+        let before = record(&store);
+        crashed_run(&store, None, Some(Step::Done), None);
+        assert!(is_done(&dst));
+        assert!(!dst.join(REHASH_TMP_DIR).exists(), "rehash-tmp goes before the done tag");
+
+        let moved = dir.path().join("moved");
+        copy_dir(&dst, &moved);
+        let report = rehash_report_with(&common::app(None), &args(&store, &moved, "sha256", false), &mut |_| {}).unwrap();
+        assert!(report.contains("is done already"), "{report}");
+        assert!(copy_writer(&moved, &common::branch()).is_none(), "no lease of the dead run in the done copy");
+        same_store(&before, &moved);
+
+        let _dog = common::watchdog("rehash_crash_after_the_done_tag_leaves_no_lease", Duration::from_secs(120));
+        let (poll, expire) = (Duration::from_millis(50), Duration::from_secs(60));
+        let clock = ManualClock::new();
+        let app = common::manual_app(Arc::clone(&clock), common::short_lease(Duration::from_millis(200), poll, expire));
+        let start = clock.now();
+        let started = clock.drive(poll, expire * 2, || slicefs_cli::mount::start(&app, &moved, &StartArgs::default(), None)).unwrap_or_else(|e| panic!("mount of the moved copy: {e}"));
+        let used = clock.now() - start;
+        let head = scan_store(&store).head.expect("a head");
+        let files = common::dump(&started.fs);
+        started.stop();
+        assert!(used < expire, "the mount of the moved copy waited {used:?} of the clock for a lease");
+        assert_eq!(files, dump_root(&store, &head.root), "the mount gives the files of the source");
+    }
+
+    /// A crash in the close of the branch of the copy, before the done tag:
+    /// the copy is not done and keeps the lease of the dead run. The rerun
+    /// takes the branch (the proof of the same kernel and lock file),
+    /// finishes the copy, and gives the lease back.
+    #[test]
+    fn rehash_crash_in_the_close_is_finished_by_a_rerun() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let dst = copy_path(&store);
+        let before = record(&store);
+        crashed_run(&store, None, Some(Step::Refs), None);
+        assert_refused_at_open(&dst);
+        assert!(copy_writer(&dst, &common::branch()).is_some(), "the crash leaves the lease of the run");
+
+        let report = rehash(&store, "sha256", false);
+        assert!(!report.contains("is done already"), "{report}");
+        assert_finished(&dst, &before);
+        assert!(copy_writer(&dst, &common::branch()).is_none(), "no lease in the done copy");
+    }
+
+    /// The crash after the done tag with a source with tags only: the branch
+    /// of the switch is the temporary holder, closed before the tag. The
+    /// crash leaves the holder with no lease, and the rerun deletes it.
+    #[test]
+    fn rehash_crash_after_the_done_tag_with_tags_only_leaves_no_holder_after_a_rerun() {
+        let dir = tag_only_store();
+        let store = dir.path().join("store");
+        let dst = copy_path(&store);
+        crashed_run(&store, None, Some(Step::Done), None);
+        assert!(is_done(&dst));
+        let holder = holder_branch(node(&dst));
+        assert!(holder_left(&dst), "the crash leaves the holder");
+        assert!(copy_writer(&dst, &holder).is_none(), "the holder has no lease of the run");
+
+        let report = rehash(&store, "sha256", false);
+        assert!(report.contains("is done already"), "{report}");
+        assert!(!holder_left(&dst), "the rerun removes the holder: {:?}", all_refs(&dst));
+        assert_eq!(kept_names(&dst), kept_names(&store));
+    }
+
+    /// A copy that a run of an older build left (points 105 to 107 of the
+    /// power-loss test before #686): that run published the done tag through
+    /// the branch of the copy and crashed at the swap that makes the tag,
+    /// after the lease of the branch named it (`committing`). Here the run
+    /// stops after the refs, then a front of the branch of the copy publishes
+    /// the tag and the copy crashes at that swap. The open of the rerun ends
+    /// the dead lease and so makes that tag (another commit, the same
+    /// object). The done tag of the rerun counts it as made, and the rerun
+    /// finishes the copy.
+    #[test]
+    fn rehash_crash_in_the_done_tag_of_the_branch_is_finished_by_a_rerun() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let dst = copy_path(&store);
+        let before = record(&store);
+        let e = stopped_run(&store, Some(Step::Refs));
+        assert!(e.contains("test hook"), "{e}");
+        let crash = Crash::new(&dst, Some((Space::Name, &done_key())));
+        let (cs, log) = slicefs_cli::open::open_copy_target(&crash_app(&crash), &dst, &common::branch(), None).unwrap();
+        let e = err_text(header::write_done(&cs));
+        assert!(crash.fired(), "the crash point was not reached: {e}");
+        drop((cs, log));
+        assert_refused_at_open(&dst);
+        assert!(copy_writer(&dst, &common::branch()).is_some(), "the crash leaves the lease that names the tag");
+
+        let report = rehash(&store, "sha256", false);
+        assert!(!report.contains("is done already"), "{report}");
+        assert_finished(&dst, &before);
+        assert!(copy_writer(&dst, &common::branch()).is_none(), "no lease in the done copy");
+    }
+
+    /// A done copy with `rehash-tmp` (points 108 to 111 of the power-loss test
+    /// before #686: a run of an older build removed it after the done tag).
+    /// The same command into the done copy removes it and changes nothing else.
+    #[test]
+    fn rehash_into_a_done_copy_removes_a_left_rehash_tmp() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let before = record(&store);
+        let dst = copy(&store, "sha256");
+        let files = tree(&dst);
+        let tmp = dst.join(REHASH_TMP_DIR);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("map"), b"left by a crash").unwrap();
+
+        let report = rehash(&store, "sha256", false);
+        assert!(report.contains("is done already"), "{report}");
+        assert!(!tmp.exists(), "the rerun removes rehash-tmp");
+        assert_eq!(tree(&dst), files, "nothing else changes");
+        assert_finished(&dst, &before);
+    }
+
+    /// A done copy whose branch keeps the lease of a dead writer (a run of an
+    /// older build crashed in the close, after the done tag). The same
+    /// command into the done copy ends that lease, by the proof of the same
+    /// kernel and lock file.
+    #[test]
+    fn rehash_into_a_done_copy_ends_a_dead_lease_of_an_older_run() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let dst = copy(&store, "sha256");
+        let crash = Crash::new(&dst, None);
+        let (cs, log) = slicefs_cli::open::open_copy_target(&crash_app(&crash), &dst, &common::branch(), None).unwrap();
+        crash.fire();
+        drop((cs, log));
+        assert!(copy_writer(&dst, &common::branch()).is_some(), "the crash leaves the lease");
+
+        let report = rehash(&store, "sha256", false);
+        assert!(report.contains("is done already"), "{report}");
+        assert!(copy_writer(&dst, &common::branch()).is_none(), "the rerun ends the dead lease");
+    }
 }

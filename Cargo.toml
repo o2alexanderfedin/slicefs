@@ -10,6 +10,7 @@ members = [
     "crates/storage",
     "crates/storage-s3",
     "crates/storage-engine",
+    "crates/pools",
     "crates/storage-cli",
     "benchmarks/chunk-bench",
     "benchmarks/prolly-bench",
@@ -65,4 +66,9 @@ opt-level = 3
 [profile.dev.package.storage]
 opt-level = 3
 [profile.dev.package.blake3]
+opt-level = 3
+# The read buffers zero their new bytes once (`PooledBuf::area`): a debug
+# build of that loop takes about 70 ms for a 16 MiB chunk (plan 55-02, the
+# READs with pools off). Debug assertions stay on.
+[profile.dev.package.pools]
 opt-level = 3

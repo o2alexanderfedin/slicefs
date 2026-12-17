@@ -2,7 +2,7 @@
 # The .tar view as a mount through the Linux kernel (plan 49-19, OBJ-07),
 # inside the container only.
 # Usage: tar-view.sh <slicefs-binary>
-# 1. A small tree is seeded with --tar-view --name rel; `root tar` writes the
+# 1. A store is made (store create); a small tree is seeded with --tar-view --name rel; `root tar` writes the
 #    view to a.tar.
 # 2. `mount --root rel --tar` shows one file, rel.tar: its SHA-256 equals the
 #    SHA-256 of a.tar, `tar -tf` lists the tree, two `dd` reads at offsets
@@ -26,14 +26,15 @@ same(){ local n=$1; shift; if [ "$1" = "$2" ]; then echo "  $n: ok"; else echo "
 # `len` bytes of the file $1 from byte `off` ($2, $3), as a SHA-256.
 range(){ timeout -s KILL 20 dd if="$1" iflag=skip_bytes,count_bytes bs=64K skip=$2 count=$3 status=none | sha256sum | cut -d' ' -f1; }
 
+$B store create $R/store >/dev/null 2>&1 || { echo "  store-create: FAIL"; exit 1; }
 $B seed $R/store $R/src --tar-view --name rel >/dev/null 2>&1 || { echo "  seed: FAIL"; exit 1; }
 $B seed $R/store $R/src2 --name plain >/dev/null 2>&1 || { echo "  seed-plain: FAIL"; exit 1; }
 step root-tar 30 $B root tar $R/store rel -o $R/a.tar
 
 $B mount --store $R/store --root rel --tar $R/mnt </dev/null > $R/mount.log 2>&1 &
 MP=$!
-for i in $(seq 1 20); do mountpoint -q $R/mnt && break; sleep 1; done
-mountpoint -q $R/mnt || { echo "  mount: FAIL (not mounted)"; tail $R/mount.log; exit 1; }
+for i in $(seq 1 20); do timeout -s KILL 10 mountpoint -q $R/mnt && break; sleep 1; done
+timeout -s KILL 10 mountpoint -q $R/mnt || { echo "  mount: FAIL (not mounted)"; tail $R/mount.log; exit 1; }
 echo "  mount: ok"
 same listing "rel.tar" "$(ls -1 $R/mnt)"
 same mode "444 $(stat -c %s $R/a.tar)" "$(stat -c '%a %s' $R/mnt/rel.tar)"

@@ -1,6 +1,7 @@
 //! The boundary salt of a store (Phase 25, D-10, D-11): a new store records
-//! it in its header when `seed --boundary-salt` makes it, and an existing
-//! store refuses any other salt with no change.
+//! it in its header when `store create --boundary-salt` makes it, and
+//! `store create` refuses any other salt on an existing store with no change.
+//! A seed into an existing store keeps the salt of the store.
 
 mod common;
 
@@ -16,7 +17,8 @@ use slicefs_traits::metadata::MetadataStore;
 use slicefs_cli::content::SaltOpt;
 use slicefs_cli::header::{self, BOUNDARY_SALT_FLAG, BOUNDARY_SALT_RELEASE};
 use slicefs_cli::mount::{start, StartArgs};
-use slicefs_cli::seed;
+use slicefs_cli::store_create::{self, msg_settings_differ, Outcome, Request};
+use slicefs_cli::test_flow::create_seed_clone_with_salt;
 use tempfile::TempDir;
 
 const HEX_A: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
@@ -58,7 +60,7 @@ fn seed_with_a_random_salt_writes_the_line_and_flag() {
     let mut salts = Vec::new();
     for name in ["one", "two"] {
         let store = dir.path().join(name);
-        seed::run_seed_with_salt(&app, &store, &src, None, None, Some(SaltOpt::Random)).unwrap();
+        create_seed_clone_with_salt(&app, &store, &src, "base", None, None, Some(SaltOpt::Random)).unwrap();
         let text = format(&store);
         let lines = salt_lines(&text);
         assert_eq!(lines.len(), 1, "{text}");
@@ -77,7 +79,7 @@ fn seed_with_a_hex_salt_round_trips() {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
-    seed::run_seed_with_salt(&app, &store, &source(dir.path()), None, None, Some(value(HEX_A))).unwrap();
+    create_seed_clone_with_salt(&app, &store, &source(dir.path()), "base", None, None, Some(value(HEX_A))).unwrap();
     let text = format(&store);
     let h = parsed(&store);
     assert_eq!(header::salt_hex(&h.boundary_salt().unwrap()), HEX_A);
@@ -91,9 +93,24 @@ fn a_new_store_without_the_option_has_no_salt_line() {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
-    seed::run_seed_with_salt(&app, &store, &source(dir.path()), None, None, None).unwrap();
+    create_seed_clone_with_salt(&app, &store, &source(dir.path()), "base", None, None, None).unwrap();
     assert_eq!(format(&store), header::marker(DEFAULT_HASHER, parsed(&store).node().unwrap()));
     assert_eq!(parsed(&store).boundary_salt(), None);
+}
+
+/// The names of the tags of `store`, sorted.
+fn tags(store: &Path) -> Vec<String> {
+    let app = common::app(None);
+    let list = slicefs_cli::open::ref_map(&app, store).unwrap().list(&[metadata::names::RefKind::Tag]).unwrap();
+    let mut names: Vec<String> = list.into_iter().map(|r| r.engine_name).collect();
+    names.sort();
+    names
+}
+
+/// The refusal of `store create` for a store whose salt `have` is not the
+/// request `want` (both in the words of `--boundary-salt`).
+fn salt_differs(store: &Path, have: &str, want: &str) -> String {
+    msg_settings_differ(store, &[format!("boundary salt: the store has {have}, the command asks for {want}")])
 }
 
 #[test]
@@ -102,26 +119,30 @@ fn an_existing_store_refuses_another_salt() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    seed::run_seed_with_salt(&app, &store, &src, None, None, Some(value(HEX_A))).unwrap();
+    create_seed_clone_with_salt(&app, &store, &src, "one", None, None, Some(value(HEX_A))).unwrap();
     let before = format(&store);
 
-    // The same salt again: a seed into a store with data makes a new tag
-    // (OBJ-04), and the header is byte for byte the same.
-    seed::run_seed_with_salt(&app, &store, &src, None, None, Some(value(HEX_A))).expect("the same salt seeds a new root");
+    // The same salt again: `store create` finds the store, and the seed of
+    // a new name makes a new tag. The header is byte for byte the same.
+    create_seed_clone_with_salt(&app, &store, &src, "two", None, None, Some(value(HEX_A))).expect("the same salt seeds a new tag");
     assert_eq!(format(&store), before);
 
-    // Another value, and `random`: M18, and no change.
-    for (want, text) in [(value(HEX_B), HEX_B), (SaltOpt::Random, "random")] {
-        let err = seed::run_seed_with_salt(&app, &store, &src, None, None, Some(want)).expect_err(text).to_string();
-        assert_eq!(err, header::msg_salt_differs(&store, true, text));
-        assert!(err.contains("has a boundary salt") && err.contains("fixed when the store is made"), "{err}");
-        assert_eq!(format(&store), before, "{text}");
-    }
+    // Another value: `store create` refuses it, and nothing is written.
+    let err = create_seed_clone_with_salt(&app, &store, &src, "three", None, None, Some(value(HEX_B))).expect_err(HEX_B).to_string();
+    assert_eq!(err, salt_differs(&store, HEX_A, HEX_B));
+    assert!(err.contains("the store exists with other settings") && err.contains("fixed when the store is made"), "{err}");
+    assert_eq!(format(&store), before);
+    assert_eq!(tags(&store), ["one", "two"], "a refused create makes no tag");
 
-    // No option: a new tag too, and the salt is kept.
-    seed::run_seed_with_salt(&app, &store, &src, None, None, None).expect("no option seeds a new root");
+    // `random` asks for a salt, and the store has one: the same setting.
+    create_seed_clone_with_salt(&app, &store, &src, "three", None, None, Some(SaltOpt::Random)).expect("random on a salted store");
+    assert_eq!(format(&store), before);
+
+    // No option on an existing store: no check, a new tag, and the salt is kept.
+    create_seed_clone_with_salt(&app, &store, &src, "four", None, None, None).expect("no option seeds a new tag");
     assert_eq!(format(&store), before);
     assert_eq!(header::salt_hex(&parsed(&store).boundary_salt().unwrap()), HEX_A);
+    assert_eq!(tags(&store), ["four", "one", "three", "two"]);
 }
 
 #[test]
@@ -130,40 +151,47 @@ fn an_unsalted_store_refuses_a_salt() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    seed::run_seed_with_salt(&app, &store, &src, None, None, None).unwrap();
+    create_seed_clone_with_salt(&app, &store, &src, "base", None, None, None).unwrap();
     let before = format(&store);
     for (want, text) in [(value(HEX_A), HEX_A), (SaltOpt::Random, "random")] {
-        let err = seed::run_seed_with_salt(&app, &store, &src, None, None, Some(want)).expect_err(text).to_string();
-        assert_eq!(err, header::msg_salt_differs(&store, false, text));
-        assert!(err.contains("has no boundary salt"), "{err}");
+        let err = create_seed_clone_with_salt(&app, &store, &src, "other", None, None, Some(want)).expect_err(text).to_string();
+        assert_eq!(err, salt_differs(&store, "none", text));
+        assert!(err.contains("the store exists with other settings"), "{err}");
         assert_eq!(format(&store), before, "{text}");
+        assert_eq!(tags(&store), ["base"], "{text}: a refused create makes no tag");
     }
 }
 
+/// Two creates of one new store with `random` at the same time: one makes
+/// the store with its salt, the other finds that salted store. The header
+/// has one salt line and one flag line.
 #[test]
-fn two_parallel_salted_seeds_make_one_salt() {
+fn two_parallel_salted_creates_make_one_salt() {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
-    let src = source(dir.path());
     let store = dir.path().join("store");
     let barrier = std::sync::Barrier::new(2);
-    let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+    let results: Vec<std::io::Result<Outcome>> = std::thread::scope(|s| {
         let runs: Vec<_> = (0..2)
             .map(|_| {
                 s.spawn(|| {
                     barrier.wait();
-                    seed::run_seed_with_salt(&app, &store, &src, None, None, Some(SaltOpt::Random)).map_err(|e| e.to_string())
+                    store_create::create(&app, &store, &Request { salt: Some(SaltOpt::Random), ..Request::default() })
                 })
             })
             .collect();
         runs.into_iter().map(|r| r.join().unwrap()).collect()
     });
-    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
-    let err = results.iter().find_map(|r| r.as_ref().err()).unwrap();
-    assert!(err.contains("is in use") || err.contains("is another salt"), "{err}");
+    assert_eq!(results.iter().filter(|r| matches!(r, Ok(Outcome::Created(_)))).count(), 1, "{results:?}");
+    assert_eq!(results.iter().filter(|r| matches!(r, Ok(Outcome::Exists(_)))).count(), 1, "{results:?}");
     let text = format(&store);
     assert_eq!(salt_lines(&text).len(), 1, "{text}");
     assert_eq!(text.lines().filter(|l| *l == flag_line()).count(), 1, "{text}");
+    let salt = parsed(&store).boundary_salt();
+    for r in &results {
+        let (Ok(Outcome::Created(s)) | Ok(Outcome::Exists(s))) = r else { unreachable!() };
+        assert_eq!(s.salt, salt, "both results name the salt of the header");
+    }
 }
 
 #[test]
@@ -171,7 +199,7 @@ fn stats_lists_the_boundary_salt_flag() {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
-    seed::run_seed_with_salt(&app, &store, &source(dir.path()), None, None, Some(value(HEX_A))).unwrap();
+    create_seed_clone_with_salt(&app, &store, &source(dir.path()), "base", None, None, Some(value(HEX_A))).unwrap();
     let stats = slicefs_cli::stats::store_stats(&app, &store).unwrap();
     assert_eq!(stats.access, "read-write");
     let flags = &stats.flags.ro_compat;
@@ -235,7 +263,7 @@ fn a_salted_store_writes_salted_trees() {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
-    seed::run_seed_with_salt(&app, &store, &big_source(dir.path()), None, None, Some(value(HEX_A))).unwrap();
+    create_seed_clone_with_salt(&app, &store, &big_source(dir.path()), "base", None, None, Some(value(HEX_A))).unwrap();
     let (root, entries) = manifest_tree(&store);
     assert!(entries.len() >= 1_500, "{}", entries.len());
     assert_eq!(root, built_root(&entries, Some(salt_a()), "blake3-256"));
@@ -248,7 +276,7 @@ fn an_unsalted_store_writes_unsalted_trees() {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
-    seed::run_seed_with_salt(&app, &store, &big_source(dir.path()), None, None, None).unwrap();
+    create_seed_clone_with_salt(&app, &store, &big_source(dir.path()), "base", None, None, None).unwrap();
     let (root, entries) = manifest_tree(&store);
     assert_eq!(root, built_root(&entries, None, "blake3-256"));
     assert_ne!(root, built_root(&entries, Some(salt_a()), "blake3-256"));
@@ -261,8 +289,8 @@ fn the_node_store_has_the_salt_of_the_header() {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let (salted, plain) = (dir.path().join("salted"), dir.path().join("plain"));
-    seed::run_seed_with_salt(&app, &salted, &source(dir.path()), None, None, Some(value(HEX_A))).unwrap();
-    seed::run_seed_with_salt(&app, &plain, &source(dir.path()), None, None, None).unwrap();
+    create_seed_clone_with_salt(&app, &salted, &source(dir.path()), "base", None, None, Some(value(HEX_A))).unwrap();
+    create_seed_clone_with_salt(&app, &plain, &source(dir.path()), "base", None, None, None).unwrap();
     assert_eq!(store_io(&app, &salted).unwrap().tree_config().salt(), Some(&salt_a()));
     assert_eq!(store_io_read_only(&app, &salted).unwrap().tree_config().salt(), Some(&salt_a()));
     assert_eq!(store_io(&app, &plain).unwrap().tree_config().salt(), None);
@@ -276,7 +304,7 @@ fn a_rehash_keeps_salted_trees() {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
-    seed::run_seed_with_salt(&app, &store, &big_source(dir.path()), None, None, Some(value(HEX_A))).unwrap();
+    create_seed_clone_with_salt(&app, &store, &big_source(dir.path()), "base", None, None, Some(value(HEX_A))).unwrap();
     let (before, _) = manifest_tree(&store);
     let dst = dir.path().join("copy");
     rehash_report_with(&app, &RehashArgs::new(&store, Some(&dst), Some("sha256"), false), &mut |_| {}).unwrap();
@@ -296,7 +324,7 @@ fn the_salt_is_read_before_any_tree() {
     let app = common::app(None);
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
-    seed::run_seed_with_salt(&app, &store, &big_source(dir.path()), None, None, Some(value(HEX_A))).unwrap();
+    create_seed_clone_with_salt(&app, &store, &big_source(dir.path()), "base", None, None, Some(value(HEX_A))).unwrap();
     assert!(!store.join(header::FORMAT_FILE).exists(), "the header is in the tag, not in a file");
     let (seeded, entries) = manifest_tree(&store);
     assert_eq!(seeded, built_root(&entries, Some(salt_a()), "blake3-256"), "seed cut the tree with the salt");

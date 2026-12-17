@@ -55,9 +55,8 @@ fn release_records(fs: &SliceFsFilesystem, _store: &Path) -> usize {
     fs.meta().flush_wal().unwrap();
     let mut n = 0;
     metadata::wal::replay(&fs.meta().branch_log().expect("a write log"), &mut |r| {
-        if let metadata::wal::Record::Op(bytes) = r
-            && matches!(Record::decode(bytes), Some(Record { op: Op::Release { .. }, .. }))
-        {
+        let metadata::wal::Record::Op(bytes) = r;
+        if matches!(Record::decode(bytes), Some(Record { op: Op::Release { .. }, .. })) {
             n += 1;
         }
         Ok(())
@@ -195,7 +194,8 @@ fn open_after_last_release_gets_a_new_cell() {
 
 /// Thread A holds the per-inode reader of a committed file, parked inside
 /// its read. Thread B reads the same file: it must not wait for A (it reads
-/// through a private reader), so it finishes within 5 s.
+/// through a fork of the seed of the per-inode reader), so it finishes within
+/// 5 s, and it opens no cold reader.
 #[test]
 fn two_readers_of_one_file_do_not_share_a_reader_wait() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -209,6 +209,7 @@ fn two_readers_of_one_file_do_not_share_a_reader_wait() {
     write(&fs, fh, 0, &bytes);
     release(&fs, ino, fh);
     assert!(read(&fs, ino, 0, BLOCK as u32) == bytes[..BLOCK], "warm read: the per-inode reader exists");
+    let cold_after_warm = fs.test_cold_reader_opens();
 
     let (inside_tx, inside_rx) = channel::<()>();
     let (go_tx, go_rx) = channel::<()>();
@@ -217,6 +218,7 @@ fn two_readers_of_one_file_do_not_share_a_reader_wait() {
     fs.test_set_read_hook(Some(Arc::new(move || {
         if !parked.swap(true, Ordering::SeqCst) {
             let _ = inside_tx.lock().unwrap().send(());
+            // real time: watchdog: the hook goes on by itself after 10 s, so a test that fails does not hang
             let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
         }
     })));
@@ -237,6 +239,60 @@ fn two_readers_of_one_file_do_not_share_a_reader_wait() {
     fs.test_set_read_hook(None);
     let got = b_done.expect("B finished while A held the per-inode reader");
     assert!(got == bytes[BLOCK..2 * BLOCK], "B's read");
+    assert_eq!(fs.test_cold_reader_opens(), cold_after_warm, "B forked the seed: no cold reader");
+}
+
+/// The seed of the per-inode reader is used only for its own content. The
+/// file changes after a warm read, so the seed holds the old content. A
+/// reopens the per-inode reader on the new content and parks inside its
+/// read; B finds the reader busy and the seed of the old content: it opens
+/// a reader of the new content (one cold open) and gets the new bytes.
+#[test]
+fn a_busy_reader_never_forks_a_seed_of_old_content() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let dir = TempDir::new().unwrap();
+    let fs = new_fs(dir.path());
+    let (ino, fh) = create(&fs, 1, "f");
+    let old = data(7, 4 * BLOCK);
+    write(&fs, fh, 0, &old);
+    release(&fs, ino, fh);
+    assert!(read(&fs, ino, 0, BLOCK as u32) == old[..BLOCK], "warm read: the seed holds the old content");
+    let new = data(8, 4 * BLOCK);
+    let w = open(&fs, ino, libc::O_RDWR);
+    write(&fs, w, 0, &new);
+    release(&fs, ino, w);
+    assert!(committed(&fs, ino) == new, "the file has the new content");
+    let cold_before = fs.test_cold_reader_opens();
+
+    let (inside_tx, inside_rx) = channel::<()>();
+    let (go_tx, go_rx) = channel::<()>();
+    let (inside_tx, go_rx) = (Mutex::new(inside_tx), Mutex::new(go_rx));
+    let parked = AtomicBool::new(false);
+    fs.test_set_read_hook(Some(Arc::new(move || {
+        if !parked.swap(true, Ordering::SeqCst) {
+            let _ = inside_tx.lock().unwrap().send(());
+            // real time: watchdog: the hook goes on by itself after 10 s, so a test that fails does not hang
+            let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        }
+    })));
+    let fs = &fs;
+    let b_got = std::thread::scope(|sc| {
+        let a = sc.spawn(|| read(fs, ino, 0, BLOCK as u32));
+        inside_rx.recv_timeout(Duration::from_secs(5)).expect("A parked inside the read");
+        let cold_a = fs.test_cold_reader_opens();
+        let b = read(fs, ino, BLOCK as u64, BLOCK as u32);
+        let cold_b = fs.test_cold_reader_opens() - cold_a;
+        let _ = go_tx.send(());
+        assert!(a.join().unwrap() == new[..BLOCK], "A's read");
+        (b, cold_a - cold_before, cold_b)
+    });
+    fs.test_set_read_hook(None);
+    let (got, cold_a, cold_b) = b_got;
+    assert!(got == new[BLOCK..2 * BLOCK], "B's read gives the new bytes, not the bytes of the old seed");
+    assert_eq!((cold_a, cold_b), (1, 1), "A reopened the reader, B opened one: the old seed was not forked");
 }
 
 /// D-12: an `O_APPEND` handle writes at the end of file taken under the
@@ -335,15 +391,24 @@ fn unit(writer: u64, u: u64, version: u64) -> Vec<u8> {
 }
 
 /// POSIX.1 2.9.7: a read sees all of a concurrent write or none of it. Two
-/// writers write whole units of 4 ranges, two readers read them, about 1 s,
-/// with rebases (dirty limit 256 KiB) while they run. Each read unit must
+/// writers write whole units of 4 ranges (`WRITES` each, a count and not a
+/// time), two readers read them until the writers have ended, with rebases (dirty limit 256 KiB) while they run. Each read unit must
 /// be exactly one write: one tag in every word, of this unit, from a known
 /// writer.
 #[test]
 fn all_or_none_reads() {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     const UNITS: u64 = 4;
+    /// The writes of each writer. Many reads make each write slow, so the
+    /// count is small: the old run of 1 s did 20 to 70 writes on a busy host.
+    const WRITES: u64 = 50;
+    /// Lowers the count of running writers when dropped.
+    struct Ended<'a>(&'a AtomicUsize);
+    impl Drop for Ended<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
     let dir = TempDir::new().unwrap();
     let fs = new_fs(dir.path());
     fs.test_set_dirty_limit(256 << 10);
@@ -353,18 +418,21 @@ fn all_or_none_reads() {
     }
     release(&fs, ino, fh);
     let rebases = fs.test_rebase_count();
-    let deadline = Instant::now() + Duration::from_millis(1000);
     let reads = AtomicU64::new(0);
-    let (fs, reads) = (&fs, &reads);
+    let writers = AtomicUsize::new(2);
+    let (fs, reads, writers) = (&fs, &reads, &writers);
     std::thread::scope(|sc| {
         for w in 1..=2u64 {
             sc.spawn(move || {
                 let fh = open(fs, ino, libc::O_RDWR);
-                let mut v = 0;
-                while Instant::now() < deadline {
-                    v += 1;
-                    let u = (v + w) % UNITS;
-                    write(fs, fh, u * BLOCK as u64, &unit(w, u, v));
+                {
+                    // The writes count as ended also on a panic, so the
+                    // readers end.
+                    let _ended = Ended(writers);
+                    for v in 1..=WRITES {
+                        let u = (v + w) % UNITS;
+                        write(fs, fh, u * BLOCK as u64, &unit(w, u, v));
+                    }
                 }
                 release(fs, ino, fh);
             });
@@ -372,7 +440,10 @@ fn all_or_none_reads() {
         for r in 0..2u64 {
             sc.spawn(move || {
                 let mut i = r;
-                while Instant::now() < deadline {
+                // At least one read, then until both writers have ended
+                // their writes.
+                loop {
+                    let done = writers.load(Ordering::SeqCst) == 0;
                     let u = i % UNITS;
                     i += 1;
                     let got = read(fs, ino, u * BLOCK as u64, BLOCK as u32);
@@ -383,6 +454,9 @@ fn all_or_none_reads() {
                     assert_eq!((tag >> 32) & 0xffff, u, "unit {u}: bytes of another unit");
                     assert!(tag >> 48 <= 2, "unit {u}: unknown writer");
                     reads.fetch_add(1, Ordering::Relaxed);
+                    if done {
+                        break;
+                    }
                 }
             });
         }

@@ -8,15 +8,18 @@
 //! packs that a moved/ record names when a pack of the table is gone.
 
 use crate::error::{Error, Result, corrupt};
+use crate::fetch::{Fetched, Fetching};
 use crate::index::Index;
-use crate::pack::{Loc, check};
+use crate::pack::{Loc, check_into};
 use crate::pack_list::commit_pack_vec;
 use crate::record::{Commit, Lease};
 use crate::snap_file::{SnapFile, SnapRead};
 use crate::snapshot::{ROLE_SNAP, SnapshotReader};
 use crate::store::Store;
 use object_core::ObjectId;
+use pools::PooledBuf;
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use storage::{ErrorKind, Listed, PackKey, PackName, SnapName, Space, TempScratch, Version, WriterId, swap_sure};
 
@@ -312,9 +315,31 @@ impl Reader {
     }
 
     /// Reads objects, in the order of the ids. The caller bounds the bytes.
-    /// An object that is not there is Corrupt: the commit needs it.
+    /// Near objects of one pack are one read of at most `read_bytes`, across
+    /// gaps of at most `read_gap` each (no budget for the batch: this is not
+    /// the READ path). An object that is not there is Corrupt: the commit
+    /// needs it.
     pub fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
-        match self.read(ids) {
+        self.get_many_with(ids, self.store.t.read_bytes, Gaps::Each).map(Fetched::into_vecs)
+    }
+
+    /// Reads objects into pooled buffers of the store, in the order of the
+    /// ids: near objects of one pack are one read of at most `limit` stored
+    /// bytes (an object larger than `limit` is a read of its own). The bytes
+    /// between the objects that the reads also read are at most
+    /// [`Tuning::read_gap`](crate::Tuning::read_gap) for the whole batch. So
+    /// the batch reads and holds the stored bytes of its objects plus at most
+    /// `read_gap`, and the decoded bytes of its kind 1 objects (with no bad
+    /// read and no moved pack: a retry reads again). The reads of a batch go
+    /// one after the other into one extent buffer. The caller bounds the
+    /// bytes of the batch with `ids`. An object that is not there is Corrupt:
+    /// the commit needs it.
+    pub fn get_many_into(&self, ids: &[ObjectId], limit: u64) -> Result<Fetched> {
+        self.get_many_with(ids, limit, Gaps::Batch)
+    }
+
+    fn get_many_with(&self, ids: &[ObjectId], limit: u64, gaps: Gaps) -> Result<Fetched> {
+        match self.read_into(ids, limit, gaps) {
             // With no lease the collector could delete the commit: that is no
             // damage.
             Err(Error::Corrupt(_)) if !self.hold_alive()? => Err(Error::LeaseLost),
@@ -322,28 +347,31 @@ impl Reader {
         }
     }
 
-    /// Reads objects: a node of a snapshot object from the object, the rest
-    /// from the packs.
-    fn read(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
+    /// Reads objects: a node of a snapshot object from the object (copied
+    /// into one pooled buffer), the rest from the packs.
+    fn read_into(&self, ids: &[ObjectId], limit: u64, gaps: Gaps) -> Result<Fetched> {
         let Some(snap) = &self.snap else {
-            return read_located(&self.store, self, ids);
+            return read_located_into(&self.store, self, ids, limit, gaps);
         };
-        let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(ids.len());
-        let mut rest = Vec::new();
-        for id in ids {
-            let node = snap.node(id)?;
-            if node.is_none() {
-                rest.push(*id);
-            }
-            out.push(node);
+        let mut out = Fetching::new(ids.len());
+        let mut nodes: Option<usize> = None;
+        for (i, id) in ids.iter().enumerate() {
+            let Some(node) = snap.node(id)? else {
+                continue;
+            };
+            let b = *nodes.get_or_insert_with(|| out.push(self.store.buffers.take(node.len())));
+            let buf = out.buf(b);
+            let start = buf.len();
+            buf.extend_from_slice(&node);
+            out.set(i, b, start..start + node.len());
+            out.counts.decoded_bytes += node.len() as u64;
         }
+        let rest = out.missing();
         if !rest.is_empty() {
-            let mut got = read_located(&self.store, self, &rest)?.into_iter();
-            for o in out.iter_mut().filter(|o| o.is_none()) {
-                *o = got.next();
-            }
+            let wanted: Vec<ObjectId> = rest.iter().map(|i| ids[*i]).collect();
+            out.merge(&rest, read_located_into(&self.store, self, &wanted, limit, gaps)?);
         }
-        Ok(out.into_iter().flatten().collect())
+        Ok(out.done().expect("each id has its bytes"))
     }
 
     /// The bytes of the object before compression, as the table of its pack
@@ -515,17 +543,43 @@ pub(crate) trait Places {
     fn lost(&self, id: &ObjectId) -> Error;
 }
 
-/// Reads objects, in the order of the ids. The caller bounds the bytes. Near
-/// objects are one read, a pack that moved is followed, and each object is
-/// checked against its id. No lock is held here: `from` takes its own lock for
-/// the time of a look-up only.
-pub(crate) fn read_located(
+/// How a batch read joins two objects of a pack across a gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gaps {
+    /// The gaps of the whole batch are at most `read_gap` in all: a READ.
+    Batch,
+    /// Each gap is at most `read_gap`: `get_many`, with its own bound.
+    Each,
+}
+
+/// Reads objects, in the order of the ids, into pooled buffers of the store.
+/// The caller bounds the bytes. Near objects of one pack are one read of at
+/// most `limit` stored bytes, a pack that moved is followed, and each object
+/// is checked against its id. A read joins two objects across a gap of at
+/// most `read_gap`; with [`Gaps::Batch`], only while the gaps of the whole
+/// call stay at most `read_gap` in all, so the call reads the stored bytes of
+/// its objects plus at most `read_gap` (with no retry: a bad read or a moved
+/// pack reads again). The reads of a round go one after the other into one
+/// extent buffer (a pooled buffer has the size of its class, so one buffer
+/// for each read would hold far more). An object as it is (kind 0) is
+/// checked in the extent buffer and stays there; a kind 1 object is
+/// decompressed into the decode buffer of the round. No lock is held here:
+/// `from` takes its own lock for the time of a look-up only.
+pub(crate) fn read_located_into(
     store: &Store,
     from: &dyn Places,
     ids: &[ObjectId],
-) -> Result<Vec<Vec<u8>>> {
-    let mut out: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
+    limit: u64,
+    gaps: Gaps,
+) -> Result<Fetched> {
+    let mut out = Fetching::new(ids.len());
     let mut todo: Vec<usize> = (0..ids.len()).collect();
+    let each = store.t.read_gap;
+    // The bytes between objects that this call may still read.
+    let mut left = match gaps {
+        Gaps::Batch => each,
+        Gaps::Each => u64::MAX,
+    };
     for _ in 0..LOOKS {
         // The places by pack.
         let mut places: BTreeMap<PackName, Vec<(Loc, usize)>> = BTreeMap::new();
@@ -535,15 +589,47 @@ pub(crate) fn read_located(
             };
             places.entry(pack).or_default().push((l, *i));
         }
-        let mut gone: Vec<(PackName, Vec<usize>)> = Vec::new();
-        for (pack, mut at) in places {
+        // Room for each kind 1 object of the round (a repeated id counts
+        // each time).
+        let room = places.values().flatten().filter(|(l, _)| l.kind == 1).map(|(l, _)| l.raw as usize).sum();
+        let mut dec = Decode::new(room);
+        // The stored bytes of the distinct places, and the most gap bytes:
+        // the room of the extent buffer of the round. A gap is only between
+        // two distinct places of one pack, so a pack of n places has at most
+        // n - 1 gaps, and a lone object gets a buffer of its exact size (a
+        // kept 16 MiB chunk then holds 16 MiB, not 16 MiB + `read_gap`).
+        let mut stored = 0u64;
+        let mut joins = 0u64;
+        for at in places.values_mut() {
             at.sort_by_key(|(l, _)| l.off);
-            if !read_pack(store, pack, &at, ids, &mut out)? {
+            let mut last = None;
+            for (l, _) in at.iter() {
+                if last != Some(l.off) {
+                    stored += u64::from(l.stored);
+                    joins += u64::from(last.is_some());
+                    last = Some(l.off);
+                }
+            }
+        }
+        let ext_room = stored.saturating_add(left.min(each.saturating_mul(joins)));
+        let mut ext = Extent { buf: store.buffers.take(usize::try_from(ext_room).unwrap_or(usize::MAX)), parts: Vec::new() };
+        let mut gone: Vec<(PackName, Vec<usize>)> = Vec::new();
+        for (pack, at) in places {
+            let mut join = Join { limit, each, left: &mut left };
+            if !read_pack_into(store, pack, &at, ids, &mut join, &mut ext, &mut out, &mut dec)? {
                 gone.push((pack, at.into_iter().map(|(_, i)| i).collect()));
             }
         }
+        // The objects checked in place get their parts; the ids of a gone
+        // pack get new parts in the next round.
+        if !ext.parts.is_empty() {
+            let b = out.push(ext.buf);
+            for (i, range) in ext.parts {
+                out.set(i, b, range);
+            }
+        }
         let Some((first, _)) = gone.first() else {
-            return Ok(out.into_iter().flatten().collect());
+            return Ok(out.done().expect("each id has its bytes"));
         };
         let first = *first;
         // The collector copied what is live, and deleted these.
@@ -556,44 +642,132 @@ pub(crate) fn read_located(
     Err(corrupt("packs go away again and again"))
 }
 
-/// Reads objects of one pack. False: the pack is gone.
-fn read_pack(
+/// The decode buffer of a batch: taken from the pool at its first object,
+/// with room for all objects that the caller counted.
+pub(crate) struct Decode {
+    at: Option<usize>,
+    room: usize,
+}
+
+impl Decode {
+    pub(crate) fn new(room: usize) -> Decode {
+        Decode { at: None, room }
+    }
+
+    /// Checks the stored bytes of the object of the id at `i`, and writes
+    /// its bytes after the filled bytes of the decode buffer: decompressed
+    /// (kind 1) or copied (kind 0). Only checked bytes are committed. True:
+    /// the id has its part.
+    pub(crate) fn put(&mut self, store: &Store, out: &mut Fetching, i: usize, id: &ObjectId, l: &Loc, stored: &[u8]) -> bool {
+        let room = self.room;
+        let b = *self.at.get_or_insert_with(|| out.push(store.buffers.take(room)));
+        let buf = out.buf(b);
+        let start = buf.len();
+        let raw = l.raw as usize;
+        let good = if l.kind == 1 {
+            // Exactly `raw` bytes: zstd changes the bytes of its output area.
+            let ok = check_into(&store.codecs, store.hasher, id, l, stored, buf.area(raw)).is_some();
+            if ok {
+                buf.commit(raw);
+            }
+            ok
+        } else {
+            match check_into(&store.codecs, store.hasher, id, l, stored, &mut []) {
+                Some(data) => {
+                    buf.extend_from_slice(data);
+                    true
+                }
+                None => false,
+            }
+        };
+        if good {
+            out.set(i, b, start..start + raw);
+            out.counts.decoded_bytes += raw as u64;
+        }
+        good
+    }
+}
+
+/// The join rule of the reads of a round.
+struct Join<'a> {
+    /// The most bytes of one read (an object larger than this is a read of
+    /// its own).
+    limit: u64,
+    /// The most bytes of one gap.
+    each: u64,
+    /// The gap bytes that the batch may still read; a join takes them.
+    left: &'a mut u64,
+}
+
+/// The extent buffer of a round: the reads go one after the other into it,
+/// and the objects checked in place there, with their ranges.
+struct Extent {
+    buf: PooledBuf,
+    parts: Vec<(usize, Range<usize>)>,
+}
+
+/// Reads objects of one pack into the extent buffer of the round. A read
+/// joins the next object when the gap before it fits in the join rule and
+/// the read stays at most `join.limit` bytes. False: the pack is gone.
+#[allow(clippy::too_many_arguments, reason = "the parts of one round of a batch read")]
+fn read_pack_into(
     store: &Store,
     pack: PackName,
     at: &[(Loc, usize)],
     ids: &[ObjectId],
-    out: &mut [Option<Vec<u8>>],
+    join: &mut Join<'_>,
+    ext: &mut Extent,
+    out: &mut Fetching,
+    dec: &mut Decode,
 ) -> Result<bool> {
-    let t = &store.t;
     let mut from = 0;
     while from < at.len() {
         let first = u64::from(at[from].0.off);
         let mut end = at[from].0.end();
         let mut to = from + 1;
-        // Near objects are one read.
-        while to < at.len()
-            && u64::from(at[to].0.off) <= end + t.read_gap
-            && at[to].0.end().max(end) - first <= t.read_bytes
-        {
-            end = end.max(at[to].0.end());
+        while to < at.len() {
+            let l = &at[to].0;
+            let gap = u64::from(l.off).saturating_sub(end);
+            // A repeated id (the same place) adds no byte to the read.
+            if l.end() > end && (gap > join.each.min(*join.left) || l.end() - first > join.limit) {
+                break;
+            }
+            *join.left -= gap;
+            end = end.max(l.end());
             to += 1;
         }
+        let len = (end - first) as usize;
         // One wrong read is no damage.
         let mut left: Vec<&(Loc, usize)> = at[from..to].iter().collect();
         for _ in 0..3 {
-            let mut buf = vec![0; (end - first) as usize];
-            let read = || store.packs.read(pack, first, &mut buf);
-            let n = match store.again(read) {
+            // Each try reads after the filled bytes: a part of an earlier try
+            // keeps its own checked bytes, which do not change.
+            let base = ext.buf.len();
+            let area = ext.buf.area(len);
+            let n = match store.again(|| store.packs.read(pack, first, area)) {
                 Err(e) if e.kind == ErrorKind::NotFound => return Ok(false),
                 r => r?,
             };
+            ext.buf.commit(n);
+            out.counts.preads += 1;
+            out.counts.extent_bytes += n as u64;
+            let buf = &ext.buf;
+            let parts = &mut ext.parts;
             left.retain(|(l, i)| {
-                let start = (u64::from(l.off) - first) as usize;
-                let stored = buf[..n].get(start..start + l.stored as usize);
-                let data = stored.and_then(|s| check(store.hasher, &ids[*i], l, s));
-                let bad = data.is_none();
-                out[*i] = data;
-                bad
+                let start = base + (u64::from(l.off) - first) as usize;
+                let range = start..start + l.stored as usize;
+                // Only the bytes that this read gave.
+                let Some(stored) = buf.get(range.clone()) else {
+                    return true;
+                };
+                let good = match l.kind {
+                    1 => dec.put(store, out, *i, &ids[*i], l, stored),
+                    _ => check_into(&store.codecs, store.hasher, &ids[*i], l, stored, &mut []).is_some(),
+                };
+                if good && l.kind != 1 {
+                    parts.push((*i, range));
+                }
+                !good
             });
             if left.is_empty() {
                 break;

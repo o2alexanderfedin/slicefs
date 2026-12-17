@@ -6,8 +6,8 @@
 #   two-machine.sh versitygw|rustfs
 #
 # Steps (each prints "TWO ok step=<name> ..."):
-#   m1-copy   m1 makes the store s3://sf/<run> on the emulator, mounts its branch (the host
-#             name, m1), copies the tree, compares the tree hash with the source, unmounts
+#   m1-copy   m1 makes the store s3://sf/<run> on the emulator (store create, seed --name base,
+#             root clone --name m1), mounts its branch (the host name, m1), copies the tree, compares the tree hash with the source, unmounts
 #   m2-read   m2 mounts the branch m1 read-only, compares the tree hash, and checks that a
 #             write fails with a read-only error
 #   kill      m1 writes and commits 20 files, starts a large write, and the host runs
@@ -36,6 +36,7 @@
 # The script ends with every container of the project stopped and removed by name.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
+. "$HERE/seed-flow.sh"
 
 # ---- Inside a container -----------------------------------------------------
 # Set by the driver (docker exec -e): B (slicefs), STORE_TOOL, RUN_ID, S3_ENDPOINT, TREE, BOOST_VERSION.
@@ -155,7 +156,9 @@ guest_write() {
   h0=$(tree_hash "$src")
   echo "$h0" >/shared/hash
   rm -rf /tmp/seed; mkdir -p /tmp/seed; echo seed-file >/tmp/seed/seed.txt
-  "$B" "${G[@]}" seed "$STORE" /tmp/seed >/tmp/seed.log 2>&1 || { gfail seed "$(tail -n 3 /tmp/seed.log | tr '\n' ' ')"; return 1; }
+  # The branch m1 is the host name of this container, so the mounts here with no --branch use it.
+  sl() { "$B" "${G[@]}" "$@"; }
+  seed_flow sl "$STORE" /tmp/seed base m1 >/tmp/seed.log 2>&1 || { gfail seed "$(tail -n 3 /tmp/seed.log | tr '\n' ' ')"; return 1; }
   store_packs >/shared/packs_before
   [ -s /shared/packs_before ] || { gfail packs "slicefs stats gave no pack count"; return 1; }
   mount_bg /tmp/m1-mount.log || return 1

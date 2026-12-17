@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use slicefs_cli::content;
-use slicefs_cli::seed::run_seed;
+use slicefs_cli::test_flow::create_seed_clone;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
@@ -100,7 +100,7 @@ impl Reaper {
             if begin.elapsed() >= WAIT {
                 return None;
             }
-            // real time: fixed wait (other-process): the pause of a poll for the exit of the daemon process
+            // real time: event poll: the exit of the daemon process
             std::thread::sleep(POLL);
         }
     }
@@ -151,7 +151,7 @@ fn sigterm_ends_a_mount_that_another_namespace_still_holds() {
     fs::create_dir_all(&src).unwrap();
     fs::write(src.join("hello.txt"), b"hello\n").unwrap();
     let store = dir.path().join("store");
-    run_seed(&common::app(None), &store, &src, None).unwrap();
+    create_seed_clone(&common::app(None), &store, &src, "base", None).unwrap();
     let seeded = branch_commit(&store);
     let mp = dir.path().join("mnt");
     fs::create_dir_all(&mp).unwrap();

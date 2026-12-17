@@ -1285,13 +1285,13 @@ fn test_readdir_mixes_files_dirs_and_symlinks() {
 #[test]
 fn test_seed_empty_directory() {
     let app = common::app(None);
-    use slicefs_cli::seed::run_seed;
+    use slicefs_cli::test_flow::create_seed_clone;
 
     let source_dir = TempDir::new().unwrap();
     let store_dir = TempDir::new().unwrap();
 
     // Seed an empty directory
-    run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed of empty dir should succeed");
+    create_seed_clone(&app, store_dir.path(), source_dir.path(), "base", None).expect("seed of empty dir should succeed");
 
     let root_opt = head_root(store_dir.path()).unwrap();
     let root = root_opt.expect("root should exist even for empty seed");
@@ -1306,7 +1306,7 @@ fn test_seed_empty_directory() {
 #[test]
 fn test_seed_with_symlink() {
     let app = common::app(None);
-    use slicefs_cli::seed::run_seed;
+    use slicefs_cli::test_flow::create_seed_clone;
 
     let source_dir = TempDir::new().unwrap();
     let store_dir = TempDir::new().unwrap();
@@ -1315,7 +1315,7 @@ fn test_seed_with_symlink() {
     #[cfg(unix)]
     std::os::unix::fs::symlink("target.txt", source_dir.path().join("link.txt")).unwrap();
 
-    run_seed(&app, store_dir.path(), source_dir.path(), None).expect("seed with symlink should succeed");
+    create_seed_clone(&app, store_dir.path(), source_dir.path(), "base", None).expect("seed with symlink should succeed");
 
     let root_opt = head_root(store_dir.path()).unwrap();
     let root = root_opt.unwrap();

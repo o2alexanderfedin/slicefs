@@ -1,5 +1,7 @@
 //! A store, and what all its users share: limits, retries, tables, tags.
 
+use crate::buffers::Buffers;
+use crate::codecs::{Codecs, DEFAULT_CODECS};
 use crate::error::{Error, Result, bad, corrupt};
 use crate::pack::{self, Table};
 use crate::record::{Branch, Commit, Gc, TOMBSTONE, Tag, moved_from_bytes};
@@ -217,7 +219,9 @@ pub struct Tuning {
     pub index_cache: usize,
     /// How many requests run at the same time when tables are read.
     pub parallel: usize,
-    /// Objects of a pack that are this near are one read.
+    /// The most bytes of a gap between two objects of a pack that one read
+    /// joins. For a READ batch (`get_many_into`) it is also the most gap
+    /// bytes of the whole batch; `get_many` tests each gap alone.
     pub read_gap: u64,
     /// The most bytes of one read of many objects.
     pub read_bytes: u64,
@@ -425,6 +429,14 @@ pub struct Store {
     pub lease_home: Option<Arc<crate::liveness::LeaseHome>>,
     /// What this process saw of the holds; see [`HoldWatch`].
     pub holds: HoldWatch,
+    /// The zstd contexts of the objects that this store compresses and
+    /// reads. The composition root gives its own; [`Store::new`] makes
+    /// [`Codecs::pooled`] with [`DEFAULT_CODECS`].
+    pub codecs: Arc<Codecs>,
+    /// The reply and extent buffers of the reads of this store. The
+    /// composition root gives its own; [`Store::new`] makes
+    /// [`Buffers::pooled`].
+    pub buffers: Arc<Buffers>,
 }
 
 /// Takes a pack and its table.
@@ -446,6 +458,8 @@ impl Store {
             hasher: DEFAULT_HASHER,
             lease_home: None,
             holds: HoldWatch::default(),
+            codecs: Arc::new(Codecs::pooled(DEFAULT_CODECS)),
+            buffers: Arc::new(Buffers::pooled()),
         }
     }
 
@@ -582,6 +596,14 @@ impl Store {
             Some((Tag::Live(c), _)) => Ok(c),
             _ => Err(Error::NotFound),
         }
+    }
+
+    /// True when the tag space has a record of `name`: a live tag, or the
+    /// tombstone of a deleted tag that the collector has not removed yet (its
+    /// grace time). Such a name cannot be published (`NameTaken`). It reads
+    /// one record and changes nothing.
+    pub fn name_held(&self, name: &str) -> Result<bool> {
+        Ok(self.get(Space::Name, &key_of(name)?)?.is_some())
     }
 
     /// The kind of the commit of the tag `name` when its record has the
@@ -770,6 +792,24 @@ mod tests {
             assert!(t.hold_renew_every() * 3 <= t.expire, "{expire:?}: {:?}", t.hold_renew_every());
             assert!(t.hold_renew_every() <= Duration::from_secs(5 * 60), "{expire:?}");
         }
+    }
+
+    /// A live tag and the tombstone of a deleted tag hold the name; a name
+    /// with no record does not.
+    #[test]
+    fn name_held_by_a_live_tag_and_by_a_tombstone() {
+        let m = Arc::new(storage::mem_shared::MemShared::new());
+        let s = Store::new(m.clone(), m, std::env::temp_dir());
+        assert!(!s.name_held("t").unwrap(), "no record");
+        let w = crate::Writer::open(&s).unwrap();
+        let root = w.put(b"x").unwrap();
+        w.publish("t", root, 0, b"").unwrap();
+        w.close().unwrap();
+        assert!(s.name_held("t").unwrap(), "a live tag");
+        s.delete_tag("t").unwrap();
+        assert!(s.tag("t").is_err(), "no live tag");
+        assert!(s.name_held("t").unwrap(), "a tombstone");
+        assert!(!s.name_held("other").unwrap());
     }
 
     /// A writer lease keeps its fast renewal: the takeover watch of a

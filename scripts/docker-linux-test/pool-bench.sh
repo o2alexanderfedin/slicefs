@@ -28,10 +28,10 @@
 #                         MALLOC_ARENA_MAX=2 run at n (a check of those paths).
 #   POOL_BENCH_DIR        work directory (default /tmp/pb).
 #   POOL_BENCH_SNAP=1     (#524) only the read of a fixed commit: one seed of C
-#                         files of FILE_MIB and C folders of FILES small files,
-#                         then for N in POOL_BENCH_WORKERS (default "1 4 8") a
-#                         read-only mount of the seeded branch (its head has a
-#                         snapshot object) with --workers N: C parallel dd of
+#                         files of FILE_MIB and C folders of FILES small files
+#                         (the tag snap), then for N in POOL_BENCH_WORKERS
+#                         (default "1 4 8") a mount of the tag snap (read-only;
+#                         a tag has a snapshot object) with --workers N: C parallel dd of
 #                         the large files, then C parallel stat and read of the
 #                         small files. POOL_BENCH_ROUNDS rounds (default 1).
 # The full set (no POOL_BENCH_QUICK, no POOL_BENCH_N): rounds 1 to 3 with N in
@@ -40,6 +40,9 @@
 # at 4 workers; at the end one run at 16 with MALLOC_ARENA_MAX=2.
 set -u
 B=$1
+. "$(dirname "$0")/seed-flow.sh"
+# The mounts with no --root use the branch main of the seed flow.
+export SLICEFS_BRANCH=main
 R=${POOL_BENCH_DIR:-/tmp/pb}; MNT=/tmp/pb-mnt
 C=16; FILE_MIB=64; FILES=250
 [ "${POOL_BENCH_QUICK:-0}" = 1 ] && { C=4; FILE_MIB=8; }
@@ -208,7 +211,7 @@ run_one() { # run_one <N> <round> <on|off> <default|2>
   [ $ar = 2 ] && ENVV+=(MALLOC_ARENA_MAX=2)
   load=$(cut -d' ' -f1 /proc/loadavg)
   rm -rf $R/store
-  $B seed $R/store $R/seed >/dev/null 2>&1 || fail "seed"
+  seed_flow "$B" $R/store $R/seed base main >/dev/null 2>&1 || fail "seed"
 
   mnt a
   par w_one; [ $PBAD = 0 ] || fail "write phase: $PBAD client(s) failed"
@@ -244,7 +247,7 @@ snap_one() { # snap_one <N> <round>: reads of the seeded snapshot commit, read-o
   RUN="snap n=$N round=$r"
   MAXW=na; MAXQ=na
   ENVV=(env -u SLICEFS_FUSE_TRACE -u MALLOC_ARENA_MAX)
-  MARGS=(--read-only --follow-interval 0)
+  MARGS=(--root snap)
   load=$(cut -d' ' -f1 /proc/loadavg)
   mnt s
   par r_one; [ $PBAD = 0 ] || fail "snap read phase: $PBAD client(s) failed"
@@ -264,7 +267,7 @@ if [ "${POOL_BENCH_SNAP:-0}" = 1 ]; then
     cp $R/src/s$i $R/snapsrc/f$i || fail "snap source file $i"
     timeout -s KILL $STEP_T python3 $R/pb.py create $R/snapsrc/d$i $i $FILES || fail "snap small files $i"
   done
-  $B seed $R/store $R/snapsrc >/dev/null 2>&1 || fail "seed of the snap source"
+  seed_flow "$B" $R/store $R/snapsrc snap - >/dev/null 2>&1 || fail "seed of the snap source"
   rm -rf $R/snapsrc
   for r in $(seq ${POOL_BENCH_ROUNDS:-1}); do
     for n in ${POOL_BENCH_WORKERS:-1 4 8}; do snap_one $n $r; done

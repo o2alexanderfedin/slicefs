@@ -1,20 +1,19 @@
 ---
 gsd_state_version: "1.0"
-milestone: v2.6
-milestone_name: Correctness, test quality and release publishing
-current_phase: 51
-current_phase_name: Distribution and the real release
-status: completed
-stopped_at: Completed 51-11-PLAN.md; all v2.6 phases complete; next is the milestone audit and close
-last_updated: "2026-12-15T01:45:00.000Z"
-last_activity: 2026-12-14
-last_activity_desc: Phase 51 complete; release v2.6.0 published, Homebrew formula on main
-state_head: 7fbab200c4960f9d0d45a467945889c17feaeb47
+milestone: v2.7
+milestone_name: Stable format, seed CLI and faster reads
+current_phase: 55
+current_phase_name: Decoded-chunk slot and cold-read measurement
+status: audit done, owner decisions pending
+stopped_at: v2.7 milestone audit done (gaps_found); owner decisions pending
+last_updated: "2026-12-17T01:25:04.000Z"
+last_activity: 2026-12-16
+state_head: 997afe7bfe790da164ab2e0283051e485025a7f5
 progress:
-  total_phases: 8
-  completed_phases: 8
-  total_plans: 93
-  completed_plans: 93
+  total_phases: 5
+  completed_phases: 5
+  total_plans: 39
+  completed_plans: 39
   percent: 100
 ---
 
@@ -22,24 +21,31 @@ progress:
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-12-09)
+See: .planning/PROJECT.md (updated 2026-12-15)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** v2.6 milestone audit and close (all phases complete)
+**Current focus:** v2.7 milestone audit done; owner decisions pending (READ-01, VT-03)
 
 ## Current Position
 
-Phase: 51 (Distribution and the real release) — COMPLETE
-Plan: 11 of 11
-Status: All v2.6 phases (44-51) complete; next is the milestone audit and close
-Last activity: 2026-12-14 — Phase 51 complete: release v2.6.0 published from main (run 49427295233), Homebrew formula on main (PR #618), tap check on main green (run 49438807621), #178 and its sub-issues closed (#191 stays open)
+Phase: all 5 phases of v2.7 (52-56) complete and merged
+Plan: 39 of 39
+Status: Audit done, owner decisions pending. Phases 52 (PR #651), 53 (PR #667), 54 (PRs #652, #660), 55 (PR #689, completed 2026-12-16) and 56 (PR #653) are merged into develop.
+Last activity: 2026-12-16 — v2.7 milestone audit (`.planning/v2.7-MILESTONE-AUDIT.md`): gaps_found, 12 of 14 requirements met, READ-01 and VT-03 partly met
 
-Progress: [██████████] 100%
+Owner decisions pending (from the audit):
+- (a) READ-01 is partly met: 73 syscalls per MiB against the target of 24-32, and 4.14 copies per MiB for text (54-07).
+- (b) VT-03: the `lock_wait_rows.rs` real-time exception (56-07).
+- (c) VT-03: one `recv_timeout(300 ms)` fixed wait that the gate does not see (56-REVIEW).
+- (d) VT-03: the stress harness takes 18.5 s against 16.2 s (56 deferred item 2).
+
+Also open: bug #686 (rehash power-loss resume fails at 9 of 115 points; fix in progress), flakes #683, #659, #665, the unmeasured write-speed effect of the macOS `MapBig` rule (55-07), and no VERIFICATION.md for any v2.7 phase.
 
 
 ## Performance Metrics
 
 **Velocity:**
+- Plans completed in v2.6: 93 of 93
 - Plans completed in v2.5: 69 of 72 plans in GSD form (Phase 39 ran outside GSD plans)
 - Plans completed in v2.4: 47 (per-plan rows below)
 - Plans completed in v2.3: 34 (per-plan rows are in the v2.3 archive)
@@ -90,6 +96,11 @@ Progress: [██████████] 100%
 | Phase 37 P07 | 30min | 2 tasks | 1 files |
 | Phase 37 P06 | not measured | 3 tasks | 3 files |
 | Phase 42 P02 | 45 min | 3 tasks | 7 files |
+| Phase 52 P01 | 12m | 1 tasks | 20 files |
+| Phase 53 P13 | 2h10min | 2 tasks | 6 files |
+| Phase 55 P04 | 850s run | 2 tasks | 4 files |
+| Phase 55 P05 | 206s run | 2 tasks | 2 files |
+| Phase 55 P06 | 40 min | 2 tasks | 1 files |
 
 ## Accumulated Context
 
@@ -168,6 +179,11 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - v2.6 (owner decisions at definition, in .planning/REQUIREMENTS.md and PROJECT.md): serial order is fixed: correctness first (CORR-01, #325, is the first plan), then virtual time and test quality, then GC policy, index memory and the sharding note, then the remote object-store layout (#281), then release publishing; research only in the plan step of the phase that needs it; CORR-02 is option 1 of #356 (`ro_compat` allows lease writes, a one-way format step, not to be reopened); the milestone ends with a real tagged release from `main` through `release.yml`, and no tag is made before it. Track: 44 engine correctness, 45 virtual time, 46 in-process crash suite and stable timing tests, 47 GC policy, index memory and sharding note, 48 remote layout (packs, snapshot metadata), 49 remote use (seed, fixed-commit mount, names, tar view), 50 release pipeline and docs fix, 51 distribution and the real release.
 - [Phase 51]: owner decision 2026-12-14: v2.6.0 (store format 11) is the base. Each later release reads store format 11 and later, or converts it. Tracked in #156; #156 is the first item of the next milestone.
 - [Phase 51]: owner decision 2026-12-14: tag ruleset 29175082 is disabled with no bypass actors (GitHub refused the GitHub Actions app as a bypass actor on a personal-account repository, HTTP 422). It stays off until the owner enables it.
+- [Phase 52]: Format-11 fixture made once on 2026-12-16 by the attested v2.6.0 musl binary; FIXTURE_COMMIT eb8afee3
+- [Phase 53]: 53-13: flusher in-step throttle test waits for the commit with no time limit under the watchdog (#471 pattern); cause: 10 s real-time bound on the pre-gate content sync
+- [Phase 55]: Owner waived the quiet-machine gate on 2026-12-16: cold-read rows compare SliceFS with a direct read of the same file, builds interleaved in one run
+- [Phase 55]: macOS cold-read rows record peak memory footprint next to max RSS: max RSS counts freed MADV_FREE pages
+- [Phase 55]: 8.2b main tables use the default 4/8/32 KiB profile; 16 MiB rows only as slot evidence; pools=false 16 MiB rows marked as measured before the 55-07 fix
 
 ### Pending Todos
 
@@ -190,13 +206,8 @@ None.
 - v2.4 Phases 31-34: `snapshot` is removed in Phase 31 and tags cannot be mounted before Phase 34, so there is no way to mount a past state in between. No store is in use (no backward compatibility).
 - NVMe backend milestone: the NVMe 2.0 spec facts (KV, Computational Programs, Subsystem Local Memory) came from a lossy text decode of the ratified PDFs; check them again against the ratified texts (DEC-02, moved from v2.5 by the owner on 2026-12-08).
 - v2.5 close: `PREREG.md` line 9 and line 268 (frozen text) need an amendment with a date from the owner.
-- v2.6 Phase 51 (owner inputs): closed. The owner gave the inputs on 2026-12-13 (formula in the slicefs repository, version v2.6.0). macOS signing and notarization (#191) stay deferred by the owner until 2027-11-18; #191 is open and is not a sub-issue of #178.
-- v2.6 Phase 49 (research flag): OBJ-05 says a fixed-commit read-only mount takes no store lock, and CORR-02 (Phase 44) gives a read-only mount of an `ro_compat` store a hold lease. The plan must show how the two fit.
-- v2.6 Phase 48 (research flag): OBJ-08, the pack retention rule, is an open question of #281. It is decided and written down before the pack writer merges.
-- v2.6 Phase 47 (research flag): ARCH-02 changes the index design. Its two margins (the RAM margin between two store sizes, and the lookup margin of `benchmarks/index-bench`) are values that the owner sets.
-- v2.6 gates: until the in-process suite runs in CI (Phase 46), lease, GC, journal, commit, shutdown, store-wiring and mount PRs need a `crash.yml` run (both modes, 50 rounds) on the branch; after Phase 46 the VT-05 rule replaces it.
-- v2.6 release merge (Phase 51): closed. The first `storage-s3.yml` run on `main` is run 49412911126; `42-VERIFICATION.md` has it.
 - v2.6 close: tag ruleset 29175082 is disabled (owner decision 2026-12-14). It stays off until the owner enables it.
+- v2.6 close: VT-02 and VT-03 are not met and the owner did not accept an override. They are deferred to the next milestone (#632, #451, #466). In v2.7, Phase 56 (PR #653) met VT-02; VT-03 is met except for the open owner items in Current Position.
 
 ### Roadmap Evolution
 
@@ -215,6 +226,10 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 | Category | Item | Status | Deferred At | Milestone |
 |----------|------|--------|-------------|-----------|
+| debug_sessions | crash-inflight-snapshot-late: test-model fix for a tag in flight at a crash; a check by a person is open | acknowledged | 2026-12-15 | v2.6 |
+| verification_gaps | 45/45-VERIFICATION.md: VT-02 and VT-03 gaps_found; no override, deferred to the next milestone (#632, #451, #466) | deferred | 2026-12-15 | v2.6 |
+| context_questions | 51/51-CONTEXT.md (5 research questions R-1 to R-5 for the Phase 51 plan step; Phase 51 is complete) | 5 questions | 2026-12-15 | v2.6 |
+| deferred_items | 50/deferred-items.md: 50-01 clippy `type_complexity` at `collect.rs:863` seen in a dry run | acknowledged | 2026-12-15 | v2.6 |
 | context_questions | 43/43-CONTEXT.md (1 question: the Phase 37 scripts `check-phase37.sh` and `run-all.sh`; deleted by PR #402) | 1 questions | 2026-12-09 | v2.5 |
 | deferred_items | 41/deferred-items.md: Phase 37 scripts that name deleted code (found by plan 41-13) | acknowledged | 2026-12-09 | v2.5 |
 | deferred_items | 41/deferred-items.md: Power-loss lab scripts read the FORMAT file (found by plan 41-16) | acknowledged | 2026-12-09 | v2.5 |
@@ -251,13 +266,12 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-14
-Stopped at: Completed 51-11-PLAN.md; all v2.6 phases complete
+Last session: 2026-12-16
+Stopped at: v2.7 milestone audit done; owner decisions pending
 Resume file: None
 
 ## Operator Next Steps
 
-
-
-- Audit the v2.6 milestone with /gsd-audit-milestone, then close it with /gsd-complete-milestone.
-- Next milestone: #156 is the first item (later releases read store format 11 of v2.6.0, or convert it).
+- Owner: decide items (a) to (d) of `.planning/v2.7-MILESTONE-AUDIT.md` (READ-01, VT-03).
+- Then run /gsd-complete-milestone, or plan a closure phase for the items that are not accepted.
+- Issues #156, #622, #623, #648, #632, #451 and #466 are still open on GitHub; close them as the owner decides.

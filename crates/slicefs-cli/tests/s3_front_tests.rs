@@ -24,7 +24,8 @@ use slicefs_cli::handlers;
 use slicefs::{App, Config, OpenMode};
 use slicefs_cli::mount::{start, StartArgs, Started};
 use slicefs_cli::store_spec::{self, S3Options, StoreSpec};
-use slicefs_cli::{gc, header, seed};
+use slicefs_cli::test_flow::{create_seed_clone, create_seed_clone_with};
+use slicefs_cli::{gc, header};
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 use tempfile::TempDir;
 
@@ -62,19 +63,43 @@ impl Lane {
     fn new_store(&self) -> PathBuf {
         let unique = format!("{:08x}{:016x}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64);
         let bucket = format!("slicefs-front-{unique}");
+        self.connect(&bucket, "unused").create_bucket().unwrap();
+        PathBuf::from(format!("s3://{bucket}/store-{unique}"))
+    }
+
+    /// A client of the prefix `prefix` of the bucket `bucket` on the server of
+    /// the lane.
+    fn connect(&self, bucket: &str, prefix: &str) -> storage_s3::S3Store {
         let config = storage_s3::S3Config {
             endpoint: Some(self.endpoint.clone()),
             region: Some("us-east-1".into()),
-            bucket: bucket.clone(),
-            prefix: "unused".into(),
+            bucket: bucket.to_owned(),
+            prefix: prefix.to_owned(),
             login: storage_s3::Login::Keys { access_key: self.access.clone(), secret_key: self.secret.clone() },
             path_style: true,
             allow_http: true,
             ca_file: None,
             page: 1000,
         };
-        storage_s3::S3Store::connect(config).unwrap().create_bucket().unwrap();
-        PathBuf::from(format!("s3://{bucket}/store-{unique}"))
+        storage_s3::S3Store::connect(config).unwrap()
+    }
+
+    /// The names of the objects of the store `store` (`s3://BUCKET/PREFIX`):
+    /// the values of each space and the packs.
+    fn objects(&self, store: &Path) -> Vec<String> {
+        use storage::{SharedPacks, Space, Values};
+        let (bucket, prefix) = store.to_str().unwrap().strip_prefix("s3://").unwrap().split_once('/').unwrap();
+        let s3 = self.connect(bucket, prefix);
+        let mut out = Vec::new();
+        for space in [Space::Name, Space::Lease, Space::Gc, Space::Branch, Space::Moved] {
+            out.extend(s3.list(space, "", None, 1000).unwrap().into_iter().map(|(k, _)| format!("{}/{k}", space.dir())));
+        }
+        s3.each(&mut |l| {
+            out.push(format!("pack {l:?}"));
+            Ok(())
+        })
+        .unwrap();
+        out
     }
 
     /// The services of the machine whose directory is `local`: the commands
@@ -316,7 +341,7 @@ fn seed_write_commit_reopen_on_s3() {
     let (a, b) = (dir.path().join("machine-a"), dir.path().join("machine-b"));
 
     let ma = lane.machine(&a);
-    seed::run_seed_full(&ma, &store, &source(dir.path()), None, None, None, &[]).unwrap();
+    create_seed_clone(&ma, &store, &source(dir.path()), "base", None).unwrap();
     let text = header::read(&ma, &store).unwrap().expect("sys/format is there");
     assert!(text.starts_with("slicefs-store 11 "), "{text}");
 
@@ -449,7 +474,7 @@ fn sha256_16mib_chunks_on_s3_stay_below_512mib() {
     let (writers, total) = (8usize, 64 * MIB);
 
     let ma = lane.machine(&a);
-    seed::run_seed_full(&ma, &store, &source(dir.path()), Some("sha256"), Some(profile), None, &[]).unwrap();
+    create_seed_clone_with(&ma, &store, &source(dir.path()), "base", Some("sha256"), Some(profile)).unwrap();
     let mut m = Meter::start();
     let w = writer(&ma, &store, &a, StartArgs::default());
     assert_eq!(w.fs.content().tuning().pack_bytes, 64 * MIB, "the packs of this profile");
@@ -560,7 +585,7 @@ fn works(lane: &Lane, local: &Path, args: &[&str], want: Option<&str>) -> String
     stdout
 }
 
-/// Each command of the CLI runs once on an S3 store: `seed`, `stats`, `scrub`,
+/// Each command of the CLI runs once on an S3 store: `store create`, `seed`, `stats`, `scrub`,
 /// `gc`, `root` (create, list, clone, log, delete, commit), `pin` and
 /// `rehash` from a directory to S3 and from S3 to a directory. (`mount` and
 /// `unmount` need FUSE: the two-machine test of plan 41-26 runs them.)
@@ -580,7 +605,10 @@ fn every_command_runs_on_s3() {
     let (store, back) = (store.to_str().unwrap(), back.to_str().unwrap());
     let w = |args: &[&str], want: Option<&str>| works(&lane, &local, args, want);
 
-    w(&["seed", s3, src.to_str().unwrap()], None);
+    w(&["store", "create", s3], Some("created  store"));
+    w(&["seed", s3, src.to_str().unwrap(), "--name", "base"], None);
+    // The branch of this host, which the old seed made and `root commit` uses.
+    w(&["root", "clone", s3, "base", "--name", &common::branch()], None);
     w(&["stats", s3], None);
     w(&["scrub", s3], None);
     w(&["gc", s3], None);
@@ -601,11 +629,43 @@ fn every_command_runs_on_s3() {
 
     // A copy from a directory store to an S3 store, and back.
     let app = common::app(None);
-    seed::run_seed(&app, Path::new(store), &src, None).unwrap();
+    create_seed_clone(&app, Path::new(store), &src, "base", None).unwrap();
     w(&["rehash", "--to", "sha256", store, s3_copy], None);
     w(&["scrub", s3_copy], None);
     w(&["rehash", "--to", "blake3-256", s3_copy, back], None);
     w(&["scrub", back], None);
     let text = header::read(&app, Path::new(back)).unwrap().expect("the copy has a header");
     assert!(text.lines().any(|l| l == "hash blake3-256"), "{text}");
+}
+
+/// CLI-03 on S3: a `seed` or an `import` into a prefix with no store header
+/// is refused with the `store create` advice (exit 1), and the prefix has no
+/// object after it.
+#[test]
+#[ignore = "needs an S3 emulator: scripts/storage-s3/emulator.sh"]
+fn seed_and_import_refuse_an_s3_prefix_with_no_store() {
+    let _one = one_at_a_time();
+    let lane = Lane::from_env();
+    let dir = TempDir::new().unwrap();
+    let local = dir.path().join("local");
+    let src = source(dir.path());
+    let tar = dir.path().join("in.tar");
+    let made = std::process::Command::new("tar").arg("-cf").arg(&tar).arg("-C").arg(&src).arg(".").output().unwrap();
+    assert!(made.status.success(), "tar: {}", String::from_utf8_lossy(&made.stderr));
+    let store = lane.new_store();
+    let s3 = store.to_str().unwrap();
+    assert_eq!(lane.objects(&store), Vec::<String>::new(), "a new prefix has no object");
+    for (cmd, from) in [("seed", &src), ("import", &tar)] {
+        let out = slicefs(&lane, &local, &[cmd, s3, from.to_str().unwrap(), "--name", "base"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{cmd}: {stderr}");
+        assert_eq!(stderr, format!("slicefs {cmd} error: no store at {s3}; run slicefs store create {s3}\n"), "{cmd}");
+        assert!(out.stdout.is_empty(), "{cmd}: {}", String::from_utf8_lossy(&out.stdout));
+        assert_eq!(lane.objects(&store), Vec::<String>::new(), "{cmd}: the prefix has no object after the refusal");
+    }
+    // The positive control of the list: after `store create`, the header is
+    // an object of the space of the names.
+    works(&lane, &local, &["store", "create", s3], Some("created  store"));
+    let made = lane.objects(&store);
+    assert!(made.iter().any(|o| o.starts_with("name/")), "store create writes the header under name/: {made:?}");
 }

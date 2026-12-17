@@ -2,7 +2,7 @@
 
 This is the fuser source tree at tag `v0.19.0` (upstream commit `893dfeb`), with the patches
 below. SliceFS uses it through `[patch.crates-io]` in the workspace `Cargo.toml`.
-Drop this copy only when a fuser release has all five fixes AND the FUSE-T smoke workflow
+Drop this copy only when a fuser release has all six fixes AND the FUSE-T smoke workflow
 (`.github/workflows/fuse-t-smoke.yml`: a real FUSE-T mount with a 1 GiB copy, renames and a
 remount) passes on that release. Unit tests are not enough: PR #789 as it is passes them and
 still breaks `mv` on FUSE-T (patch 2).
@@ -110,3 +110,24 @@ Without a stop, and on other systems, the read path does not change: a stream so
 
 If this copy is dropped for a release without this change, a SliceFS daemon that a signal
 stops waits for the end of the connection again (#606).
+
+## 6. Reply to READ with many slices (ReplyData::data_iov)
+
+Not sent upstream (a local change; it adds the public method `ReplyData::data_iov`).
+Files: `src/ll/reply.rs` (`ResponseSlices`, unit tests `reply_data_iov` and
+`reply_data_iov_empty`), `src/ll/mod.rs` (the export of `ResponseSlices`), `src/reply.rs`
+(`ReplyData::data_iov`, unit test `reply_data_iov`).
+
+SliceFS reads the bytes of a READ into pooled buffers: a chunk that is stored as it is stays
+in the buffer of its pack read, and a decompressed chunk is in the decode buffer. `data` takes
+one contiguous buffer, so SliceFS had to copy every byte of the reply into one buffer before
+the send. `data_iov` takes the slices of those buffers and sends the FUSE header and all the
+slices, in order, as one reply. The length in the header is 16 plus the sum of the slice
+lengths, as for every response, and an empty list is a reply with no data. It is modelled on
+the ioctl reply (`ResponseIoctl`), but has no out struct. `ChannelSender::send` already takes
+slices: a device gets them in one `writev()`, and the stream-socket send of patch 3 (FUSE-T)
+writes all of them. SliceFS sends at most 64 slices in one reply, well below the `writev()`
+limit of 1024.
+
+If this copy is dropped for a release without this change, SliceFS must copy the bytes of a
+READ into one buffer again and reply with `data`.

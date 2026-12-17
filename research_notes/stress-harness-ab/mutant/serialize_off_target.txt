@@ -1,0 +1,9 @@
+running 1 test
+test serialize_off_target ... FAILED
+---- serialize_off_target stdout ----
+STRESS seed=1797499753242857000 mode=one-file threads=4 serialize=false ops_per_thread=timed secs=1
+STRESS run mode=one-file ops=250 commits=5 virtual_ms=1000
+max_inflight=4
+STRESS commits mode=one-file ops=250 commits=5 want=2
+assertion `left == right` failed: seed=1797499753242857000: 5 commit passes, want 2; each pass stops all workers
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 10 filtered out; finished in 2.66s

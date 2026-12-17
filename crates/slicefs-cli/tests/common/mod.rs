@@ -78,7 +78,7 @@ pub fn manual_app(clock: Arc<storage_engine::ManualClock>, tuning: storage_engin
 pub fn watchdog(name: &'static str, limit: std::time::Duration) -> std::sync::mpsc::Sender<()> {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
-        // real time: fixed wait (watchdog): the real-time bound of a test that hangs
+        // real time: watchdog: the real-time bound of a test that hangs
         if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
             eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
             std::process::abort();
@@ -126,6 +126,27 @@ pub fn branch_front(store: &Path, opts: chunk_store::Options) -> (Arc<chunk_stor
 /// A new store at `store` with a write log in mode `config`, committed once.
 pub fn new_fs_with(store: &Path, config: WalConfig) -> SliceFsFilesystem {
     new_fs_with_options(store, config, metadata::refs::options())
+}
+
+/// `new_fs_with` through `app`: the engine store comes from
+/// `App::open_store`, so the clock of the store (and of `fs.clock()` and of
+/// the lock rows of the `lock-stats` recorder) is the clock of `app`. The
+/// journal is `open_log` (salted with `TEST_STORE_ID`), so
+/// `reload_and_replay` takes the branch again at once.
+pub fn new_fs_on(app: &slicefs::App, store: &Path, config: WalConfig) -> SliceFsFilesystem {
+    use slicefs::StoreOpener;
+    let opts = metadata::refs::options();
+    let mode = slicefs::OpenMode { front: Some(opts.clone()), lease_proof: None, scratch: opts.scratch.clone(), local: None };
+    let es = app.open_store(&slicefs::Location::Dir(store.to_path_buf()), &mode).unwrap();
+    let (writer, log) = open_log(&es, &branch(), &store.join("local"));
+    let cs = Arc::new(chunk_store::ChunkStore::on_branch(es, writer, opts).unwrap());
+    let wal = create_wal(config, Arc::new(log)).unwrap();
+    let io = Arc::new(Mutex::new(StoreIo::new(store, cs)));
+    let mut meta = DictMetadataStore::new(io.clone());
+    meta.set_wal(wal);
+    let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+    fs.meta().commit().unwrap();
+    fs
 }
 
 /// `new_fs_with` with chunk store options (for example a short

@@ -1,0 +1,63 @@
+Per run (order as run):
+
+| n | bin | load1 | wall s | user+sys s | finished s | result |
+|---|---|---|---|---|---|---|
+| 1 | A | 28.6 | 17.47 | 3.48 | 16.91 | ok 6 rc=0 |
+| 2 | B | 24.5 | 20.84 | 4.15 | 20.34 | ok 6 rc=0 |
+| 3 | C | 21.9 | 21.02 | 3.92 | 20.43 | ok 6 rc=0 |
+| 4 | C | 19.7 | 20.18 | 4.04 | 20.14 | ok 6 rc=0 |
+| 5 | B | 18.7 | 19.49 | 3.72 | 19.42 | ok 6 rc=0 |
+| 6 | A | 16.9 | 16.06 | 2.89 | 16.02 | ok 6 rc=0 |
+| 7 | A | 15.9 | 16.08 | 2.78 | 16.03 | ok 6 rc=0 |
+| 8 | B | 13.1 | 18.97 | 3.23 | 18.95 | ok 6 rc=0 |
+| 9 | C | 11.6 | 19.09 | 2.98 | 19.02 | ok 6 rc=0 |
+| 10 | C | 10.2 | 18.14 | 3.05 | 18.10 | ok 6 rc=0 |
+| 11 | B | 9.5 | 18.69 | 3.21 | 18.66 | ok 6 rc=0 |
+| 12 | A | 8.7 | 15.56 | 2.61 | 15.49 | ok 6 rc=0 |
+| 13 | A | 8.1 | 15.59 | 2.66 | 15.52 | ok 6 rc=0 |
+| 14 | B | 7.4 | 18.77 | 3.19 | 18.71 | ok 6 rc=0 |
+| 15 | C | 6.8 | 18.22 | 2.84 | 18.20 | ok 6 rc=0 |
+| 16 | C | 6.2 | 18.97 | 2.89 | 18.90 | ok 6 rc=0 |
+| 17 | B | 5.3 | 19.44 | 3.03 | 19.41 | ok 6 rc=0 |
+| 18 | A | 5.0 | 15.54 | 2.43 | 15.48 | ok 6 rc=0 |
+| 19 | A | 4.8 | 16.22 | 2.95 | 16.18 | ok 6 rc=0 |
+| 20 | B | 5.0 | 21.18 | 4.15 | 21.14 | ok 6 rc=0 |
+| 21 | C | 7.7 | 20.03 | 3.98 | 20.01 | ok 6 rc=0 |
+| 22 | C | 13.2 | 19.04 | 3.36 | 18.98 | ok 6 rc=0 |
+| 23 | B | 10.3 | 22.10 | 3.25 | 22.03 | ok 6 rc=0 |
+| 24 | A | 11.1 | 16.21 | 2.84 | 16.15 | ok 6 rc=0 |
+| 25 | A | 10.4 | 15.21 | 2.56 | 15.19 | ok 6 rc=0 |
+| 26 | B | 9.2 | 18.70 | 3.03 | 18.64 | ok 6 rc=0 |
+| 27 | C | 9.3 | 18.94 | 3.01 | 18.91 | ok 6 rc=0 |
+| 28 | C | 8.6 | 18.36 | 2.93 | 18.31 | ok 6 rc=0 |
+| 29 | B | 7.3 | 18.16 | 3.01 | 18.12 | ok 6 rc=0 |
+| 30 | A | 6.4 | 16.21 | 2.66 | 16.19 | ok 6 rc=0 |
+
+Summary (median, [min to max]); runs with rc != 0 left out: none
+
+| bin | runs | wall s | user+sys s | load1 |
+|---|---|---|---|---|
+| A | 10 | 16.07 [15.21 to 17.47] | 2.72 [2.43 to 3.48] | 9.55 [4.80 to 28.60] |
+| B | 10 | 19.20 [18.16 to 22.10] | 3.22 [3.01 to 4.15] | 9.35 [5.00 to 24.50] |
+| C | 10 | 19.00 [18.14 to 21.02] | 3.03 [2.84 to 4.04] | 9.75 [6.20 to 21.90] |
+
+B/A: wall ratio of medians 1.195, user+sys ratio 1.184
+B/A per adjacent pair, wall: 1.19 1.21 1.18 1.20 1.20 1.25 1.31 1.36 1.23 1.12
+B/A pairs with B slower: 10 of 10, median pair ratio 1.209
+B/A wall ranges apart: yes; verdict (ratio > 1.10 and ranges apart): SLOWER beyond the noise
+
+C/A: wall ratio of medians 1.183, user+sys ratio 1.114
+C/A per adjacent pair, wall: 1.20 1.26 1.19 1.17 1.17 1.22 1.23 1.17 1.25 1.13
+C/A pairs with C slower: 10 of 10, median pair ratio 1.195
+C/A wall ranges apart: yes; verdict (ratio > 1.10 and ranges apart): SLOWER beyond the noise
+
+Per test, median time s [min to max] (all tests run in parallel in one binary):
+
+| test | A | B | C |
+|---|---|---|---|
+| strict_gate_catches_a_request_without_the_gate | 2.55 [2.45 to 2.81] | 2.65 [2.43 to 3.25] | 2.54 [2.28 to 2.72] |
+| short_many_files | 10.07 [8.26 to 12.14] | 9.72 [9.13 to 11.48] | 9.86 [9.20 to 11.09] |
+| crash_replay_matches_apply | 11.81 [11.28 to 12.71] | 14.97 [14.29 to 17.03] | 14.71 [14.04 to 16.26] |
+| model_detects_planted_bug | 12.65 [11.71 to 14.02] | 11.33 [10.90 to 13.50] | 11.32 [10.64 to 12.82] |
+| serialize_off_target | 15.44 [14.60 to 16.17] | 19.18 [18.12 to 22.03] | 18.94 [18.09 to 20.43] |
+| short_one_file | 16.02 [15.19 to 16.91] | 16.43 [15.63 to 19.26] | 16.30 [15.37 to 16.94] |

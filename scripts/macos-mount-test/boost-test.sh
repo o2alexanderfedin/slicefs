@@ -11,8 +11,11 @@ BK=$1; shift; VERS=("$@")
 B=${SLICEFS:-target/release/slicefs}; DL=${BOOST_DIR:?set BOOST_DIR}
 R=${WORK:-$(mktemp -d)}/bt-$BK; rm -rf $R
 T=${STEP_TIMEOUT:-3600}
+. "$(dirname "$0")/../docker-linux-test/seed-flow.sh"
+# The mounts use the branch main of the seed flow.
+export SLICEFS_BRANCH=main
 mkdir -p $R/seed $R/mnt $R/out; echo s > $R/seed/s.txt; echo "version,step,mb,files,secs" > $R/perf.csv
-$B seed $R/store $R/seed >/dev/null 2>&1
+seed_flow "$B" $R/store $R/seed base main >/dev/null 2>&1
 echo "run dir: $R"
 # CPU sampler: a timestamped top snapshot every 30 s in top.log, to see what
 # else uses the CPU when a step is slow.
@@ -100,7 +103,8 @@ echo "== dedup summary (data added -> store growth)"
 column -t -s, $R/dedup.csv | sed 's/^/  /'
 # Store file count after the copies (#8: tens, not hundreds of thousands).
 nf() { if [ -d "$1" ]; then find "$1" -type f | wc -l | tr -d ' '; else echo 0; fi; }
-echo "  store files: $(nf $R/store) (packs $(nf $R/store/packs), index $(nf $R/store/index), segments $(nf $R/store/segments))"
+# Format 11 layout (docs/design/store-format.md): objects in pack/ and snap/.
+echo "  store files: $(nf $R/store) (pack $(nf $R/store/pack), snap $(nf $R/store/snap))"
 unmount_fs
 
 echo "== remount + re-verify"

@@ -89,16 +89,18 @@ jobs:
         with:
           ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
 
+      # One entry for the three jobs (they build the same release binaries)
+      # and for each state of the dependencies. Only a run on develop or main
+      # saves (the nightly run counts as main, the default branch).
       - name: Restore the build cache
-        uses: actions/cache@v4
+        id: cache
+        uses: actions/cache/restore@v4
         with:
           path: /home/runner/ci-cache
-          key: linux-crash-kill-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-${{ github.sha }}
+          key: linux-crash-v2-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}
           restore-keys: |
-            linux-crash-kill-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
-            linux-docker-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
-            linux-crash-
-            linux-docker-
+            linux-crash-v2-
+            linux-docker-v2-
 
       # The same two cargo calls as crash.sh (never one call: the features of
       # the dev-dependencies of the tool must not reach the daemon). Then the
@@ -139,13 +141,25 @@ jobs:
           if-no-files-found: warn
 
       # The containers write the cache folders as root; the cache step saves
-      # them as the runner user. Drop incremental data before the save.
+      # them as the runner user. Keep the compiled dependencies, drop the build
+      # output of the workspace crates and the unpacked registry sources
+      # (scripts/ci/cache-prune.py).
       - name: Prepare the build cache for saving
-        if: always()
+        id: prepare
+        if: always() && steps.cache.outputs.cache-hit != 'true'
         run: |
-          sudo rm -rf /home/runner/ci-cache/target/*/incremental
           sudo chown -R "$(id -u):$(id -g)" /home/runner/ci-cache 2>/dev/null || true
+          docker run --rm -v "$PWD":/src:ro slicefs-fusetest cargo metadata --no-deps --format-version 1 --offline > "$RUNNER_TEMP/metadata.json"
+          python3 -I scripts/ci/cache-prune.py --metadata "$RUNNER_TEMP/metadata.json" \
+            --registry /home/runner/ci-cache/registry /home/runner/ci-cache/target
           du -sh /home/runner/ci-cache/* 2>/dev/null || true
+
+      - name: Save the build cache
+        if: success() && steps.cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/ci-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   stop:
     name: Crash test, stop mode
@@ -180,16 +194,18 @@ jobs:
         with:
           ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
 
+      # One entry for the three jobs (they build the same release binaries)
+      # and for each state of the dependencies. Only a run on develop or main
+      # saves (the nightly run counts as main, the default branch).
       - name: Restore the build cache
-        uses: actions/cache@v4
+        id: cache
+        uses: actions/cache/restore@v4
         with:
           path: /home/runner/ci-cache
-          key: linux-crash-stop-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-${{ github.sha }}
+          key: linux-crash-v2-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}
           restore-keys: |
-            linux-crash-stop-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
-            linux-docker-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
-            linux-crash-
-            linux-docker-
+            linux-crash-v2-
+            linux-docker-v2-
 
       # The same two cargo calls as crash.sh (never one call: the features of
       # the dev-dependencies of the tool must not reach the daemon). The host
@@ -232,13 +248,25 @@ jobs:
           if-no-files-found: warn
 
       # The containers write the cache folders as root; the cache step saves
-      # them as the runner user. Drop incremental data before the save.
+      # them as the runner user. Keep the compiled dependencies, drop the build
+      # output of the workspace crates and the unpacked registry sources
+      # (scripts/ci/cache-prune.py).
       - name: Prepare the build cache for saving
-        if: always()
+        id: prepare
+        if: always() && steps.cache.outputs.cache-hit != 'true'
         run: |
-          sudo rm -rf /home/runner/ci-cache/target/*/incremental
           sudo chown -R "$(id -u):$(id -g)" /home/runner/ci-cache 2>/dev/null || true
+          docker run --rm -v "$PWD":/src:ro slicefs-fusetest cargo metadata --no-deps --format-version 1 --offline > "$RUNNER_TEMP/metadata.json"
+          python3 -I scripts/ci/cache-prune.py --metadata "$RUNNER_TEMP/metadata.json" \
+            --registry /home/runner/ci-cache/registry /home/runner/ci-cache/target
           du -sh /home/runner/ci-cache/* 2>/dev/null || true
+
+      - name: Save the build cache
+        if: success() && steps.cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/ci-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   soak:
     name: Soak
@@ -270,16 +298,18 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      # One entry for the three jobs (they build the same release binaries)
+      # and for each state of the dependencies. Only a run on develop or main
+      # saves (the nightly run counts as main, the default branch).
       - name: Restore the build cache
-        uses: actions/cache@v4
+        id: cache
+        uses: actions/cache/restore@v4
         with:
           path: /home/runner/ci-cache
-          key: linux-crash-soak-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-${{ github.sha }}
+          key: linux-crash-v2-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}
           restore-keys: |
-            linux-crash-soak-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
-            linux-docker-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
-            linux-crash-
-            linux-docker-
+            linux-crash-v2-
+            linux-docker-v2-
 
       # The same two cargo calls as crash.sh (never one call: the features of
       # the dev-dependencies of the tool must not reach the daemon).
@@ -319,10 +349,22 @@ jobs:
           if-no-files-found: warn
 
       # The containers write the cache folders as root; the cache step saves
-      # them as the runner user. Drop incremental data before the save.
+      # them as the runner user. Keep the compiled dependencies, drop the build
+      # output of the workspace crates and the unpacked registry sources
+      # (scripts/ci/cache-prune.py).
       - name: Prepare the build cache for saving
-        if: always()
+        id: prepare
+        if: always() && steps.cache.outputs.cache-hit != 'true'
         run: |
-          sudo rm -rf /home/runner/ci-cache/target/*/incremental
           sudo chown -R "$(id -u):$(id -g)" /home/runner/ci-cache 2>/dev/null || true
+          docker run --rm -v "$PWD":/src:ro slicefs-fusetest cargo metadata --no-deps --format-version 1 --offline > "$RUNNER_TEMP/metadata.json"
+          python3 -I scripts/ci/cache-prune.py --metadata "$RUNNER_TEMP/metadata.json" \
+            --registry /home/runner/ci-cache/registry /home/runner/ci-cache/target
           du -sh /home/runner/ci-cache/* 2>/dev/null || true
+
+      - name: Save the build cache
+        if: success() && steps.cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/ci-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}

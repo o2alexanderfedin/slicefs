@@ -1,0 +1,25 @@
+Per run (order as run):
+
+| n | bin | load1 | wall s | user+sys s | finished s | result |
+|---|---|---|---|---|---|---|
+| 1 | F | 22.5 | 17.64 | 4.19 | 16.84 | ok 6 rc=0 |
+| 2 | F | 22.1 | 18.17 | 4.62 | 18.09 | ok 6 rc=0 |
+| 3 | F | 24.2 | 16.03 | 4.19 | 15.95 | ok 6 rc=0 |
+| 4 | F | 25.4 | 17.29 | 4.57 | 17.25 | ok 6 rc=0 |
+
+Summary (median, [min to max]); runs with rc != 0 left out: none
+
+| bin | runs | wall s | user+sys s | load1 |
+|---|---|---|---|---|
+| F | 4 | 17.46 [16.03 to 18.17] | 4.38 [4.19 to 4.62] | 23.35 [22.10 to 25.40] |
+
+Per test, median time s [min to max] (all tests run in parallel in one binary):
+
+| test | F |
+|---|---|
+| strict_gate_catches_a_request_without_the_gate | 2.83 [2.81 to 2.99] |
+| short_many_files | 10.52 [9.88 to 10.89] |
+| model_detects_planted_bug | 12.21 [11.39 to 12.97] |
+| crash_replay_matches_apply | 13.57 [12.25 to 14.39] |
+| short_one_file | 16.18 [15.21 to 16.66] |
+| serialize_off_target | 17.04 [15.95 to 18.09] |

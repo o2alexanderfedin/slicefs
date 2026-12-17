@@ -41,7 +41,8 @@ impl StoreOpener for App {
     ///    error that names it. A store with no directory needs a local folder.
     /// 2. Connects (the backend makes the packs, the values and the scratch
     ///    folder).
-    /// 3. Sets the clock and the `Tuning` of this `App`; with `front`, calls
+    /// 3. Sets the clock, the `Tuning`, the codecs (the zstd contexts) and
+    ///    the read buffers of this `App`; with `front`, calls
     ///    `ChunkStore::prepare` (hash, sizes of the profile, zstd level).
     /// 4. With `lease_proof`, sets the lease home in
     ///    [`HostPlaces::journal_dir`]. When the host ids do not read, the
@@ -58,6 +59,8 @@ impl StoreOpener for App {
         let mut store = Store::new(parts.packs, parts.values, mode.scratch.clone().unwrap_or(parts.scratch));
         store.clock = self.clock();
         store.t = self.tuning().clone();
+        store.codecs = self.codecs();
+        store.buffers = self.buffers();
         if let Some(front) = &mode.front {
             store = ChunkStore::prepare(store, front).map_err(io::Error::other)?;
         }
@@ -113,6 +116,77 @@ mod tests {
         assert_eq!(store.t.expire, std::time::Duration::from_secs(3));
         assert_eq!(store.scratch, scratch);
         assert!(scratch.is_dir(), "prepare made the scratch folder");
+    }
+
+    /// The codecs of the builder are those of each store that the `App`
+    /// opens: a put and a read take their zstd contexts from them.
+    #[test]
+    fn the_store_uses_the_codecs_of_the_builder() {
+        let dir = tempfile::tempdir().unwrap();
+        let codecs = Arc::new(storage_engine::Codecs::pooled(2));
+        let a = App::builder(Config::default()).codecs(Arc::clone(&codecs)).build().unwrap();
+        assert!(Arc::ptr_eq(&a.codecs(), &codecs));
+        let at = Location::Dir(dir.path().join("store"));
+        let front = chunk_store::Options::default();
+        let store = a.open_store(&at, &OpenMode { front: Some(front.clone()), ..OpenMode::bare() }).unwrap();
+        assert!(Arc::ptr_eq(&store.codecs, &codecs));
+        let cs = ChunkStore::new(store, front).unwrap();
+        assert_eq!(codecs.stats(), storage_engine::CodecStats::default());
+        let data: Vec<u8> = (0..8 << 10).map(|i| b"abcd"[i % 7 % 4]).collect();
+        let id = cs.put(&data).unwrap();
+        cs.sync().unwrap();
+        assert_eq!(cs.get(&id), Some(data));
+        let s = codecs.stats();
+        assert_eq!(s.compress.hits + s.compress.misses, 1, "{s}");
+        assert!(s.decompress.hits + s.decompress.misses >= 1, "{s}");
+        assert!(Arc::ptr_eq(&cs.codecs(), &codecs));
+    }
+
+    /// The key `pools`: on (the default) keeps the contexts, off keeps none.
+    #[test]
+    fn the_key_pools_off_gives_codecs_with_no_pool() {
+        let data = vec![b'a'; 8 << 10];
+        let on = App::new(Config::default()).unwrap().codecs();
+        on.compress(&data, 3).unwrap();
+        assert_eq!(on.stats().compress.held, 1);
+        let off = App::new(Config::builder().pools(false).build().unwrap()).unwrap().codecs();
+        off.compress(&data, 3).unwrap();
+        let s = off.stats().compress;
+        assert_eq!((s.held, s.misses, s.dropped_at_cap), (0, 1, 1));
+    }
+
+    /// The buffers of the builder are those of each store that the `App`
+    /// opens, and of the front over it.
+    #[test]
+    fn the_store_uses_the_buffers_of_the_builder() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffers = Arc::new(storage_engine::Buffers::pooled());
+        let a = App::builder(Config::default()).buffers(Arc::clone(&buffers)).build().unwrap();
+        assert!(Arc::ptr_eq(&a.buffers(), &buffers));
+        let at = Location::Dir(dir.path().join("store"));
+        let front = chunk_store::Options::default();
+        let store = a.open_store(&at, &OpenMode { front: Some(front.clone()), ..OpenMode::bare() }).unwrap();
+        assert!(Arc::ptr_eq(&store.buffers, &buffers));
+        let cs = ChunkStore::new(store, front).unwrap();
+        assert!(Arc::ptr_eq(&cs.buffers(), &buffers));
+    }
+
+    /// The key `pools`: on (the default) reuses the read buffers, off makes
+    /// a new one for each take.
+    #[test]
+    fn the_key_pools_off_gives_buffers_with_no_pool() {
+        let take_twice = |b: Arc<storage_engine::Buffers>| {
+            let mut buf = b.take(4096);
+            buf.extend_from_slice(b"abc");
+            drop(buf);
+            drop(b.take(4096));
+            b.stats().pool.hits
+        };
+        assert_eq!(take_twice(App::new(Config::default()).unwrap().buffers()), 1);
+        let off = App::new(Config::builder().pools(false).build().unwrap()).unwrap().buffers();
+        assert_eq!(take_twice(Arc::clone(&off)), 0);
+        assert_eq!(off.stats().pool.misses, 2);
+        assert_eq!(off.slots().cap_bytes(), storage_engine::DEFAULT_SLOT_BYTES, "the key keeps the decoded-chunk slots");
     }
 
     #[test]

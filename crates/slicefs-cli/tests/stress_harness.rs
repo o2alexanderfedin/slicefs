@@ -8,7 +8,12 @@
 //! directory and in `shared`, and creates, renames, unlinks, writes, fsyncs
 //! them) and `MultiHandle` (one shared file; each thread has a read-only, a
 //! read-write and an `O_APPEND` handle on it). A commit thread runs
-//! `timed_commit` beside the workers.
+//! `timed_commit` beside the workers, at each `Config::commit_every` of the
+//! clock of the run. The runs of the default suite are on a `ManualClock`:
+//! each op that a worker starts moves it by `OP_TIME` (`Ctx::keep_going`), so
+//! the commits fall at exact virtual times, and each commit pass stops all
+//! workers until it ends. `long_run` and the spikes are on the system clock
+//! (`Config::real_time`).
 //!
 //! With `serialize` on, a harness mutex lets one operation run at a time (N
 //! threads). Lock order: the harness mutex first, then the commit gate (never
@@ -29,6 +34,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hdrhistogram::Histogram;
 use metadata::wal::WalConfig;
+use slicefs::stop::StopSignal;
 use slicefs_cli::commit_timer::timed_commit;
 use slicefs_cli::filesystem::{Admit, SliceFsFilesystem, DIRTY_BUDGET};
 use slicefs_cli::flusher;
@@ -36,6 +42,7 @@ use slicefs_cli::handlers::{
     self as h, AttrResult, CreateResult, DataResult, EmptyResult, EntryResult, OpenResult,
     ReaddirResult, WriteResult,
 };
+use storage_engine::{Clock, ManualClock};
 use tempfile::TempDir;
 
 const S_IFREG: u32 = 0o100_000;
@@ -49,8 +56,19 @@ const FILE_ID: u64 = 1;
 /// 32 live files.
 const MAX_BLOCKS: usize = 16;
 const MAX_LIVE: usize = 32;
-/// The commit thread commits this often.
+/// The `Config::commit_every` of the counted runs, of one-file mode of
+/// `serialize_off_target` and of the runs on the system clock, on the clock
+/// of the run (virtual time in a run on the manual clock). The other timed
+/// runs on the manual clock set their own (see `check_timed`).
 const COMMIT_EVERY: Duration = Duration::from_millis(250);
+/// The virtual time of one op of a run on the manual clock (measured in plan
+/// 56-08). At 4 ms, `short_many_files` (160 ops, 640 ms) makes 2 commits in
+/// the run, and 1 s of a timed run is 250 ops. The longest manual run is
+/// `short_one_file` (600 ops, 2.4 s), 7.6 s below `Tuning::default().slot_wait`
+/// (10 s). A larger value adds commits to the counted runs, and each commit
+/// stops all workers, so the binary gets slower; below 3.125 ms,
+/// `short_many_files` makes fewer than 2 commits in the run.
+const OP_TIME: Duration = Duration::from_millis(4);
 /// Multi-handle mode: the size of one append record, and the most records
 /// one thread appends (so the file and the dirty total stay small).
 const RECORD: usize = 512;
@@ -120,7 +138,8 @@ struct Config {
     threads: usize,
     /// Ops per thread in a counted run (use `usize::MAX` with `secs`).
     ops_per_thread: usize,
-    /// A timed run: every worker stops at this deadline.
+    /// A timed run: every worker stops at this deadline, in seconds of the
+    /// clock of the run (virtual seconds when `real_time` is false).
     secs: Option<u64>,
     file_bytes: u64,
     seed: u64,
@@ -129,14 +148,22 @@ struct Config {
     /// The watchdog of `run` aborts the process if no step of the run ends
     /// in this time (see `stall_watchdog`).
     watchdog: Duration,
+    /// The commit thread commits at each `commit_every` of the clock of the
+    /// run. On the manual clock each pass stops all workers until it ends
+    /// (about 1 s on a busy macOS host), so a timed run makes only the
+    /// passes that its test names (`check_timed`).
+    commit_every: Duration,
     /// The run ends in a crash: the commit thread makes no commit in the
-    /// last `COMMIT_EVERY` before the deadline and none at the end, so the
-    /// log holds the end of the run.
+    /// last `commit_every` of the clock of the run before the deadline and
+    /// none at the end, so the log holds the end of the run.
     crash: bool,
     /// Drop every k-th unlocked step (`test_drop_every`; 0: off).
     drop_every: usize,
     /// Dirty limit of each open file in KiB (`test_set_dirty_limit`; 0: unchanged).
     dirty_limit_kib: usize,
+    /// True: the run is on the system clock (`long_run` and the spikes).
+    /// False: on a `ManualClock` that the ops move (the default suite).
+    real_time: bool,
 }
 
 /// A number from the environment, with a range. Out of range panics with the
@@ -171,6 +198,7 @@ impl Config {
             watchdog: Duration::from_secs(secs + 60 + verify_secs),
             drop_every: env_num("STRESS_DROP_EVERY", 0, 0, 1000) as usize,
             dirty_limit_kib: env_num("STRESS_DIRTY_LIMIT_KIB", 0, 0, 1 << 20) as usize,
+            real_time: true,
             ..defaults
         }
     }
@@ -256,13 +284,15 @@ fn stall_watchdog(limit: Duration, seed: u64, progress: Arc<Progress>) -> mpsc::
 fn start_deadlock_watchdog() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
-        std::thread::spawn(|| loop {
-            // real time: fixed wait (watchdog): the deadlock check runs once each second of real time
-            std::thread::sleep(Duration::from_secs(1));
-            let cycles = parking_lot::deadlock::check_deadlock();
-            if cycles.is_empty() {
-                continue;
-            }
+        std::thread::spawn(|| {
+            let cycles = loop {
+                // real time: event poll: a lock cycle that parking_lot::deadlock::check_deadlock finds (checked once each second)
+                std::thread::sleep(Duration::from_secs(1));
+                let cycles = parking_lot::deadlock::check_deadlock();
+                if !cycles.is_empty() {
+                    break cycles;
+                }
+            };
             eprintln!("STRESS deadlock detected: {} cycle(s)", cycles.len());
             for (i, threads) in cycles.iter().enumerate() {
                 for t in threads {
@@ -436,8 +466,13 @@ struct Ctx {
     /// Handler calls running now, and the most seen at once (inside the gate).
     inflight: AtomicUsize,
     max_inflight: AtomicUsize,
-    /// A timed run ends at this instant; `halt` ends it early (too many mismatches).
-    deadline: Option<Instant>,
+    /// The clock of the run (`fs.clock()`).
+    clock: Arc<dyn Clock>,
+    /// The same clock in a run on the manual clock: each admitted op moves it.
+    manual: Option<Arc<ManualClock>>,
+    /// A timed run ends at this time of `clock`; `halt` ends it early (too
+    /// many mismatches).
+    deadline: Option<Duration>,
     halt: AtomicBool,
     ops_done: AtomicUsize,
     /// Each handler call that ends is a step for the watchdog of `run`.
@@ -502,15 +537,27 @@ fn pick_op(rng: &mut Rng) -> Op {
 }
 
 impl Ctx {
-    /// Checked by a worker before each op: false when the run is over.
+    /// Checked by a worker before each op, with no lock held: false when the
+    /// run is over. On the manual clock each op that it admits moves the
+    /// clock by `OP_TIME`; the move stops at each commit deadline and waits
+    /// until the commit pass has ended.
     fn keep_going(&self, found: usize) -> bool {
         if found >= 50 {
             self.halt.store(true, Ordering::SeqCst);
         }
-        if self.halt.load(Ordering::SeqCst) || self.deadline.is_some_and(|d| Instant::now() >= d) {
+        if self.halt.load(Ordering::SeqCst) || self.deadline.is_some_and(|d| self.clock.now() >= d) {
             return false;
         }
         self.ops_done.fetch_add(1, Ordering::Relaxed);
+        if let Some(manual) = &self.manual {
+            assert_eq!(
+                manual.sleepers(),
+                0,
+                "seed={}: a thread sleeps on the manual clock in a stress run: a wait that the clock-wait table of plan 56-05 calls unreachable was reached",
+                self.cfg.seed
+            );
+            manual.advance(OP_TIME);
+        }
         true
     }
 
@@ -935,28 +982,24 @@ impl Ctx {
         WorkerOut { mismatches: out, model: Some(ThreadModel { files }) }
     }
 
-    /// The commit thread: `timed_commit` every `COMMIT_EVERY`, and once more
-    /// after `stop` is set (the workers are done by then).
-    fn commit_loop(&self, stop: &AtomicBool) -> (CommitHists, Vec<Mismatch>) {
-        self.commit_loop_every(stop, COMMIT_EVERY)
+    /// The commit thread: `timed_commit` at each `Config::commit_every` of the
+    /// clock of `stop`, and once more after the stop (the workers are done by
+    /// then).
+    fn commit_loop(&self, stop: &StopSignal) -> (CommitHists, Vec<Mismatch>) {
+        self.commit_loop_every(stop, self.cfg.commit_every)
     }
 
     /// `commit_loop` with another interval (the S7 baseline uses the daemon's).
-    fn commit_loop_every(&self, stop: &AtomicBool, every: Duration) -> (CommitHists, Vec<Mismatch>) {
+    /// It waits on `stop` (a stop wakes it at once). On a manual clock the
+    /// caller takes the track of the loop (`StopSignal::track`) before the
+    /// first op, so the clock stops at each commit deadline until the pass
+    /// has ended.
+    fn commit_loop_every(&self, stop: &StopSignal, every: Duration) -> (CommitHists, Vec<Mismatch>) {
         let mut ch = CommitHists::new();
         let mut out = Vec::new();
         loop {
-            let t0 = Instant::now();
-            let mut stopped = false;
-            while t0.elapsed() < every {
-                if stop.load(Ordering::SeqCst) {
-                    stopped = true;
-                    break;
-                }
-                // real time: fixed wait (real-latency): the pace of the timed commit of the load
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let tail = self.cfg.crash && (stopped || self.deadline.is_some_and(|d| Instant::now() + every > d));
+            let stopped = stop.wait(every);
+            let tail = self.cfg.crash && (stopped || self.deadline.is_some_and(|d| self.clock.now() + every > d));
             if !tail {
                 match timed_commit(&self.fs, &self.gate) {
                     Ok(Some(t)) => {
@@ -1131,6 +1174,8 @@ struct Report {
     commit: CommitHists,
     ops: usize,
     max_inflight: usize,
+    /// The virtual time at the end of the workers (a run on the manual clock).
+    virtual_time: Option<Duration>,
 }
 
 fn run(cfg: Config) -> Outcome {
@@ -1139,7 +1184,15 @@ fn run(cfg: Config) -> Outcome {
     let _watchdog = stall_watchdog(cfg.watchdog, cfg.seed, progress.clone());
     chunk_store::lock_stats::reset();
     let dir = TempDir::new().unwrap();
-    let fs = new_fs(dir.path(), cfg.wal.clone());
+    let manual = (!cfg.real_time).then(ManualClock::new);
+    let fs = match &manual {
+        Some(m) => common::new_fs_on(&common::manual_app(Arc::clone(m), storage_engine::Tuning::default()), dir.path(), cfg.wal.clone()),
+        None => new_fs(dir.path(), cfg.wal.clone()),
+    };
+    let clock = fs.clock();
+    if let Some(m) = &manual {
+        assert!(std::ptr::addr_eq(Arc::as_ptr(&clock), Arc::as_ptr(m)), "the file system of the run is not on its ManualClock");
+    }
     progress.tick();
     // The forced-drop knobs of the long run (`Config::from_env`); off by default.
     if cfg.drop_every > 0 {
@@ -1188,7 +1241,9 @@ fn run(cfg: Config) -> Outcome {
         dirs,
         inflight: AtomicUsize::new(0),
         max_inflight: AtomicUsize::new(0),
-        deadline: cfg.secs.map(|s| Instant::now() + Duration::from_secs(s)),
+        deadline: cfg.secs.map(|s| clock.now() + Duration::from_secs(s)),
+        clock,
+        manual,
         halt: AtomicBool::new(false),
         ops_done: AtomicUsize::new(0),
         progress,
@@ -1205,17 +1260,24 @@ fn run(cfg: Config) -> Outcome {
     let mut total = Hists::new();
     let mut mismatches = Vec::new();
     let mut models = Vec::new();
-    let stop = AtomicBool::new(false);
+    let stop = StopSignal::with_clock(Arc::clone(&ctx.clock));
     let mut commit = CommitHists::new();
     let mut dirty_total = 0;
+    let mut virtual_time = None;
     std::thread::scope(|s| {
         // The strict-gate rule (D-16): on the commit and worker threads, a
         // cell or stripe taken outside a gate hold panics in a debug build.
         // Setup and the final verify run on this thread, without it.
+        let (tracked_tx, tracked) = mpsc::channel::<()>();
         let committer = s.spawn(|| {
             chunk_store::sync::rank::require_gate(true);
+            let _track = stop.track("stress commit loop");
+            drop(tracked_tx);
             ctx.commit_loop(&stop)
         });
+        // The commit loop has its track before the first op moves the clock,
+        // so its first commit is at `commit_every`. (An error: it ended first.)
+        let _ = tracked.recv();
         let handles: Vec<_> = (0..cfg.threads)
             .map(|t| {
                 let ctx = &ctx;
@@ -1235,7 +1297,8 @@ fn run(cfg: Config) -> Outcome {
         // a worker panicked, or the scope would wait for it forever.
         let joined: Vec<_> = handles.into_iter().map(|j| j.join()).collect();
         dirty_total = ctx.fs.test_dirty_total();
-        stop.store(true, Ordering::SeqCst);
+        virtual_time = ctx.manual.as_ref().map(|m| m.now());
+        stop.stop();
         let (ch, cm) = committer.join().expect("commit thread panicked");
         ctx.progress.tick();
         commit = ch;
@@ -1247,6 +1310,16 @@ fn run(cfg: Config) -> Outcome {
             models.extend(w.model);
         }
     });
+    // No slice wait of the run reached its limit: each ended at its event
+    // (see the clock-wait table of plan 56-05).
+    if let Some(t) = virtual_time {
+        let limit = storage_engine::Tuning::default().slot_wait;
+        assert!(
+            t < limit,
+            "seed={}: the virtual time of the run ({t:?}) reached the limit of a slot wait ({limit:?}); see the clock-wait table of plan 56-05",
+            cfg.seed
+        );
+    }
     match cfg.mode {
         Mode::OneFile => mismatches.extend(verify_files(&ctx)),
         Mode::ManyFiles => mismatches.extend(verify_namespace(&ctx, &models)),
@@ -1261,7 +1334,7 @@ fn run(cfg: Config) -> Outcome {
         ctx,
         models,
         mismatches,
-        report: Report { mode: cfg.mode, dirty_total, hists: total, commit, ops, max_inflight },
+        report: Report { mode: cfg.mode, dirty_total, hists: total, commit, ops, max_inflight, virtual_time },
     }
 }
 
@@ -1293,6 +1366,13 @@ fn print_report(r: &Report) {
     row("commit_gate_wait", &r.commit.gate_wait);
     row("commit_hold", &r.commit.hold);
     row("commit_total", &r.commit.total);
+    println!(
+        "STRESS run mode={} ops={} commits={} virtual_ms={}",
+        r.mode.name(),
+        r.ops,
+        r.commit.total.len(),
+        r.virtual_time.map_or_else(|| "-".to_string(), |t| t.as_millis().to_string())
+    );
     println!("max_inflight={}", r.max_inflight);
     if chunk_store::lock_stats::ENABLED {
         for st in chunk_store::lock_stats::snapshot().iter().filter(|s| s.count > 0) {
@@ -1335,9 +1415,11 @@ fn short_cfg(mode: Mode) -> Config {
         serialize: true,
         wal: WalConfig::PerOp,
         watchdog: Duration::from_secs(60),
+        commit_every: COMMIT_EVERY,
         crash: false,
         drop_every: 0,
         dirty_limit_kib: 0,
+        real_time: false,
     }
 }
 
@@ -1345,6 +1427,13 @@ fn check_short(cfg: &Config, o: &Outcome) {
     print_report(&o.report);
     assert_clean(cfg.seed, o);
     assert!(o.report.ops > 0);
+    // A counted run on the manual clock: one commit at each `commit_every`
+    // of the virtual time of the ops, then the final one.
+    let commits = o.report.commit.total.len();
+    let want = (o.report.ops as u128 * OP_TIME.as_nanos() / cfg.commit_every.as_nanos()) as u64 + 1;
+    println!("STRESS commits mode={} ops={} commits={commits} want={want}", cfg.mode.name(), o.report.ops);
+    assert_eq!(commits, want, "seed={}: the commits do not fall at each commit_every of virtual time", cfg.seed);
+    assert!(commits >= 3, "seed={}: {commits} commits, want at least 2 in the run and the final one", cfg.seed);
     // Serialize on means one operation at a time: this proves the mode works.
     assert_eq!(o.report.max_inflight, 1, "seed={}: serialize is on, but ops overlapped", cfg.seed);
     assert!(
@@ -1353,6 +1442,26 @@ fn check_short(cfg: &Config, o: &Outcome) {
         cfg.seed,
         o.report.dirty_total
     );
+}
+
+/// A timed run on the manual clock made `want` commit passes. Its `secs` is
+/// a whole number of `commit_every`, so the clock stops at each
+/// `commit_every` up to the deadline, the deadline too. A crash run makes no
+/// pass in its last `commit_every` and no final one; another run makes the
+/// final one after the stop.
+///
+/// Each pass stops all workers until it ends (about 1 s on a busy macOS
+/// host), so each pass costs test time. With a `commit_every` of 250 ms in
+/// each timed run, the binary took about 1.2 times as long as before the
+/// manual clock (research_notes/stress-harness-ab). Thus only one-file mode
+/// of `serialize_off_target` keeps 250 ms (5 passes), for the requests that
+/// wait for a cut there. The other timed runs make about the passes of their
+/// real-time runs of plan 56-05 (2 in many-files mode, 3 in multi-handle
+/// mode, 1 in each mode of `crash_replay_matches_apply`).
+fn check_timed(cfg: &Config, o: &Outcome, want: u64) {
+    let commits = o.report.commit.total.len();
+    println!("STRESS commits mode={} ops={} commits={commits} want={want}", cfg.mode.name(), o.report.ops);
+    assert_eq!(commits, want, "seed={}: {commits} commit passes, want {want}; each pass stops all workers", cfg.seed);
 }
 
 #[test]
@@ -1479,23 +1588,41 @@ fn long_run() {
 }
 
 /// Serialize off: the target of Phases 19-21, in the default suite since
-/// Phase 19. All three modes, 4 threads, 2 s each (multi-handle 1 s, so the
-/// binary stays under about 10 s; RESEARCH Risk 7); the files are small, so
-/// the dirty total stays below the budget.
+/// Phase 19. All three modes, 4 threads, on the manual clock: each run lasts
+/// `secs` of the clock of the run, that is `secs / OP_TIME` ops across the
+/// threads (one-file and many-files 1 s, 250 ops; multi-handle 2 s, 500
+/// ops). So each mode makes at least the ops of the real-time runs that
+/// plan 56-05 measured (165, 196 and 450). One-file mode commits at each
+/// 250 ms of virtual time (`check_timed`: 5 passes). In that mode the
+/// workers waited for the commit gate for 1.8 to 4.1 s in each run with
+/// 250 ms, and for about 1 ms with 1 s (research_notes/stress-harness-ab).
+/// The test does not assert this wait: the wait is real time, and it
+/// changes with the host. Many-files and multi-handle mode commit at each
+/// virtual second: at the deadline, and also in the middle of the 2 s of
+/// multi-handle mode, with ops after it. The cuts with ops after them in
+/// many-files mode are in `crash_replay_matches_apply`. The files are small,
+/// so the dirty total stays below the budget.
 #[test]
 fn serialize_off_target() {
     for mode in [Mode::OneFile, Mode::ManyFiles, Mode::MultiHandle] {
         let cfg = Config {
             threads: 4,
             ops_per_thread: usize::MAX,
-            secs: Some(if mode == Mode::MultiHandle { 1 } else { 2 }),
+            secs: Some(if mode == Mode::MultiHandle { 2 } else { 1 }),
             serialize: false,
             watchdog: Duration::from_secs(30),
+            commit_every: if mode == Mode::OneFile { COMMIT_EVERY } else { Duration::from_secs(1) },
             ..short_cfg(mode)
         };
         let o = run(cfg.clone());
         print_report(&o.report);
         assert_clean(cfg.seed, &o);
+        let want = match mode {
+            Mode::OneFile => 5,
+            Mode::ManyFiles => 2,
+            Mode::MultiHandle => 3,
+        };
+        check_timed(&cfg, &o, want);
         assert!(o.report.dirty_total < DIRTY_BUDGET, "seed={}: dirty total {}", cfg.seed, o.report.dirty_total);
         assert!(o.report.max_inflight > 1, "seed={}: ops never overlapped", cfg.seed);
     }
@@ -1504,8 +1631,11 @@ fn serialize_off_target() {
 /// A create, a write and a release at the root, after the run. The run has
 /// joined the commit thread, so no cut comes after these requests: the log
 /// after the last cut has their records, whatever the time of the last cut
-/// of the run was (#549). On a busy host the last cut can come after the
-/// last request of the workers.
+/// of the run was (#549). On the manual clock the last cut of the run is at
+/// one `commit_every` before the deadline, and the requests of the workers
+/// in that last `commit_every` come after it. But the seed picks the kinds
+/// of these requests, and not each kind writes a record (a read writes
+/// none). These requests always write records, whatever the seed is.
 fn after_the_last_cut(fs: &SliceFsFilesystem, seed: u64) {
     let (ino, fh) = match h::handle_create(fs, ROOT, "after-the-last-cut", S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
@@ -1522,13 +1652,17 @@ fn after_the_last_cut(fs: &SliceFsFilesystem, seed: u64) {
 
 /// ROADMAP Phase 19 criterion 5: after a crash, replay of the write log of
 /// a serialize-off run gives the state the run applied (names, inode numbers
-/// of creates, sizes, content, link counts, mtime and ctime). The commit
-/// thread cuts the log every 250 ms during the run, but not in its last
-/// 250 ms, so the log holds the end of the run. The workers release every
-/// handle at the end, as a client would. Then the file system is dropped
-/// with no commit and no shutdown, and the store is loaded and replayed.
-/// On a busy host the last cut can come after the last request of the
-/// workers, so the test adds requests after the run (`after_the_last_cut`).
+/// of creates, sizes, content, link counts, mtime and ctime). Each run is on
+/// the manual clock and lasts `secs` (1 s) of the clock of the run, that is
+/// `secs / OP_TIME` ops (250) across the threads. The commit thread cuts the
+/// log once, in the middle of the run (`commit_every` 500 ms, see
+/// `check_timed`): it makes no cut in the last `commit_every` before the
+/// deadline, so the log holds the second half of the run. The
+/// workers release every handle at the end, as a client would. Then the
+/// file system is dropped with no commit and no shutdown, and the store is
+/// loaded and replayed. The seed picks the kinds of the requests after the
+/// last cut, and some kinds write no record, so the test adds requests that
+/// always write records after the run (`after_the_last_cut`).
 #[test]
 fn crash_replay_matches_apply() {
     for mode in [Mode::ManyFiles, Mode::OneFile] {
@@ -1538,11 +1672,13 @@ fn crash_replay_matches_apply() {
             secs: Some(1),
             serialize: false,
             watchdog: Duration::from_secs(30),
+            commit_every: Duration::from_millis(500),
             crash: true,
             ..short_cfg(mode)
         };
         let o = run(cfg.clone());
         assert_clean(cfg.seed, &o);
+        check_timed(&cfg, &o, 1);
         let Outcome { ctx: Ctx { fs, _dir: dir, .. }, .. } = o;
         after_the_last_cut(&fs, cfg.seed);
         let records = common::log_len(&fs, dir.path());
@@ -1594,6 +1730,7 @@ fn spike_ctx_with(serialize: bool, seed: u64, threads: usize, wal: WalConfig, op
     let dir = TempDir::new().unwrap();
     let fs = common::new_fs_with_options(dir.path(), wal.clone(), opts);
     let gate = fs.commit_gate();
+    let fs_clock = fs.clock();
     Ctx {
         fs,
         _dir: dir,
@@ -1609,14 +1746,18 @@ fn spike_ctx_with(serialize: bool, seed: u64, threads: usize, wal: WalConfig, op
             serialize,
             wal,
             watchdog: Duration::from_secs(60),
+            commit_every: COMMIT_EVERY,
             crash: false,
             drop_every: 0,
             dirty_limit_kib: 0,
+            real_time: true,
         },
         one: None,
         dirs: None,
         inflight: AtomicUsize::new(0),
         max_inflight: AtomicUsize::new(0),
+        clock: fs_clock,
+        manual: None,
         deadline: None,
         halt: AtomicBool::new(false),
         ops_done: AtomicUsize::new(0),
@@ -1693,12 +1834,13 @@ mod s7mem {
         })
     }
 
-    /// Sample `mem_now` every 50 ms until `stop`; the sample with the most
-    /// live heap and the sample with the most RSS. `None` at once when the
-    /// allocator gives no numbers.
-    pub fn sample(stop: &std::sync::atomic::AtomicBool) -> Option<(Mem, Mem)> {
+    /// Sample `mem_now` every 50 ms of the clock of `stop` until the stop
+    /// (which wakes it at once); the sample with the most live heap and the
+    /// sample with the most RSS. `None` at once when the allocator gives no
+    /// numbers.
+    pub fn sample(stop: &slicefs::stop::StopSignal) -> Option<(Mem, Mem)> {
         let (mut by_live, mut by_rss) = (mem_now()?, Mem::default());
-        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        while !stop.wait(std::time::Duration::from_millis(50)) {
             let m = mem_now()?;
             if m.live > by_live.live {
                 by_live = m;
@@ -1706,8 +1848,6 @@ mod s7mem {
             if m.rss > by_rss.rss {
                 by_rss = m;
             }
-            // real time: fixed wait (real-latency): the pace of the memory sample of the real load
-            std::thread::sleep(std::time::Duration::from_millis(50));
         }
         Some((by_live, by_rss))
     }
@@ -1959,11 +2099,11 @@ fn s5_gate_fairness() {
                     i += 1;
                     let g = ctx.gate.read().unwrap_or_else(|e| e.into_inner());
                     let t = Instant::now();
-                    // real time: fixed wait (real-latency): the real hold time of the gate that the harness measures
+                    // spike S5 (by hand): the real hold time of the gate that the harness measures
                     std::thread::sleep(hold);
                     longest_hold.fetch_max(ns(t.elapsed()), Ordering::SeqCst);
                     drop(g);
-                    // real time: fixed wait (real-latency): the pause of the gate holder between its real hold times
+                    // spike S5 (by hand): the pause of the gate holder between its real hold times
                     std::thread::sleep(Duration::from_millis(2));
                 }
             });
@@ -1993,7 +2133,7 @@ fn s5_gate_fairness() {
                 if !matches!(ctx.gated(&mut hs, Kind::Release, || h::handle_release(&ctx.fs, ino, fh)), EmptyResult::Ok) {
                     errs.push(mm("release", format!("{name} failed")));
                 }
-                // real time: fixed wait (real-latency): the pace of the write load
+                // spike S5 (by hand): the pace of the write load
                 std::thread::sleep(Duration::from_millis(5));
             }
             errs
@@ -2008,7 +2148,7 @@ fn s5_gate_fairness() {
                     if stop.load(Ordering::SeqCst) {
                         break 'outer;
                     }
-                    // real time: fixed wait (real-latency): the pace of the timed commit (one each second of real time)
+                    // spike S5 (by hand): the pace of the timed commit (one each second of real time)
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 let _ = ctx.fs.content().sync();
@@ -2037,14 +2177,14 @@ fn s5_gate_fairness() {
                 let waited = ns(t.elapsed());
                 drop(g);
                 if was_active { &mut active } else { &mut idle }.saturating_record(waited);
-                // real time: fixed wait (real-latency): the pace of the probe that measures the real wait of the gate
+                // spike S5 (by hand): the pace of the probe that measures the real wait of the gate
                 std::thread::sleep(Duration::from_millis(10));
             }
             (active, idle)
         });
         let t0 = Instant::now();
         while t0.elapsed() < Duration::from_secs(secs) {
-            // real time: fixed wait (real-latency): the load runs for its real time
+            // spike S5 (by hand): the load runs for its real time
             std::thread::sleep(Duration::from_millis(50));
         }
         stop.store(true, Ordering::SeqCst);
@@ -2178,8 +2318,9 @@ fn s7_budget_baseline() {
     let blocks = file_mib as usize * MIB_BLOCKS;
     let rss_start = peak_rss_mib();
     let max_dirty = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
-    let mem_stop = &AtomicBool::new(false);
+    let stop = StopSignal::with_clock(Arc::clone(&ctx.clock));
+    // The sampler runs on the system clock, as the spike does.
+    let mem_stop = StopSignal::new();
     let mut slowest = 0u64;
     let mut mismatches: Vec<Mismatch> = Vec::new();
     let mut commits = CommitHists::new();
@@ -2202,9 +2343,9 @@ fn s7_budget_baseline() {
         }
         let committer = s.spawn(|| ctx.commit_loop_every(&stop, Duration::from_secs(commit_secs)));
         // Memory diagnosis: peak live heap and peak RSS during the write phase.
-        let sampler = s.spawn(|| s7mem::sample(mem_stop));
+        let sampler = s.spawn(|| s7mem::sample(&mem_stop));
         // Stops the sampler also when a writer panics, so the scope join does not wait.
-        let _mem_guard = SetOnDrop(mem_stop);
+        let _mem_guard = StopOnDrop(&mem_stop);
         // Write phase: the whole file in 1 MiB writes, then the random mix.
         let writers: Vec<_> = files
             .iter()
@@ -2275,7 +2416,7 @@ fn s7_budget_baseline() {
             models.push(ver);
         }
         rss_writes = peak_rss_mib();
-        mem_stop.store(true, Ordering::SeqCst);
+        mem_stop.stop();
         mem_peaks = sampler.join().expect("S7 memory sampler panicked");
         s7mem::print(mem_peaks);
         // Check phase: every block of every file against its version.
@@ -2322,7 +2463,7 @@ fn s7_budget_baseline() {
             mismatches.extend(j.join().expect("S7 checker panicked"));
         }
         drop(flusher_guard);
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         let (ch, cm) = committer.join().expect("commit thread panicked");
         commits = ch;
         mismatches.extend(cm);
@@ -2371,12 +2512,12 @@ fn s7_budget_baseline() {
     }
 }
 
-/// Sets the flag when it drops (also on a panic).
-struct SetOnDrop<'a>(&'a AtomicBool);
+/// Stops the signal when it drops (also on a panic).
+struct StopOnDrop<'a>(&'a StopSignal);
 
-impl Drop for SetOnDrop<'_> {
+impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.stop();
     }
 }
 

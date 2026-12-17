@@ -58,6 +58,28 @@ FLAGS_OTHER = {
     "--ignore-missing": "sha256sum and shasum",
     "--failed": "gh run rerun",
 }
+# Flags of other programs that are also plausible wrong slicefs flags (for
+# example `slicefs root list --format json`). Each is accepted only when its
+# program is the last command word before it in the same code line or span.
+FLAGS_PROGRAM = {
+    "--pattern": "gh",  # gh release download
+    "--dir": "gh",  # gh release download
+    "--format": "gh",  # gh attestation verify
+    "--strip-components": "tar",
+    "--hostname": "docker",  # docker run
+    "--propagation": "unshare",
+    # The scripts of scripts/bench/vs-direct (the report slicefs-vs-direct-disk.md).
+    "--quick": ("run-all.sh", "run-linux.sh", "run-macos.sh", "linux-in.sh"),
+    "--rounds": ("run-all.sh", "run-linux.sh", "run-macos.sh", "linux-in.sh"),
+    "--data": ("run-macos.sh",),
+    "--raw": ("run-linux.sh", "run-macos.sh"),
+    "--work": ("run-linux.sh", "run-macos.sh"),
+    "--check": ("make-report.py",),
+}
+# A command word: a program name at the start or after a space or a shell
+# operator; `o2alexanderfedin/slicefs` and `slicefs-fusetest` are not one.
+COMMAND = re.compile(r"(?:^|(?<=[\s;|&(]))(?:scripts/bench/vs-direct/)?"
+                     r"(slicefs|gh|tar|docker|unshare|run-all\.sh|run-linux\.sh|run-macos\.sh|linux-in\.sh|make-report\.py)(?=\s|$)")
 
 FENCE = re.compile(r"^\s*(```|~~~)")
 SPAN = re.compile(r"`([^`\n]+)`")
@@ -169,11 +191,24 @@ def check_page(page, root, stale=True):
             for term, allow in STALE:
                 if re.search(term, line) and not (allow and re.search(allow, window)):
                     errs.append("%s:%d: the stale term %s" % (page, n, term))
-        scan = line if fenced else " ".join(SPAN.findall(line))
-        for flag in FLAG.findall(scan):
-            if flag not in known and flag not in FLAGS_OTHER:
-                errs.append("%s:%d: %s is no option of slicefs" % (page, n, flag))
+        for scan in [line] if fenced else SPAN.findall(line):
+            errs += check_flags(page, n, scan, known)
     return errs + check_links(page, root)
+
+
+def check_flags(page, n, scan, known):
+    """The flags of one code line or span that are no option of slicefs."""
+    errs = []
+    for m in FLAG.finditer(scan):
+        flag = m.group(0)
+        if flag in known or flag in FLAGS_OTHER:
+            continue
+        commands = COMMAND.findall(scan[:m.start()])
+        want = FLAGS_PROGRAM.get(flag)
+        if want and commands and commands[-1] in (want if isinstance(want, tuple) else (want,)):
+            continue
+        errs.append("%s:%d: %s is no option of slicefs" % (page, n, flag))
+    return errs
 
 
 def fact_rows(summary):
@@ -351,6 +386,21 @@ def selftest():
         expect("an unknown flag", check_page("docs/a.md", root), True)
         write("docs/a.md", good + "```sh\n# --nonsense\n```\n")
         expect("an unknown flag in a block", check_page("docs/a.md", root), True)
+        write("docs/a.md", good + "`slicefs root list --format json`\n")
+        expect("a gh flag on a slicefs line", check_page("docs/a.md", root), True)
+        write("docs/a.md", good + "Use `--dir` here.\n")
+        expect("a gh flag with no program", check_page("docs/a.md", root), True)
+        write("docs/a.md", good + "`gh release list` and `--format json`\n")
+        expect("a gh flag in another span", check_page("docs/a.md", root), True)
+        write("docs/a.md", good + "```sh\ndocker run --rm img slicefs mount --hostname h /m\n```\n")
+        expect("a docker flag after slicefs", check_page("docs/a.md", root), True)
+        write("docs/a.md", good + "```sh\n"
+              "timeout 120 gh attestation verify x.tar.gz -R o/slicefs --format json > a.json\n"
+              "gh release download v1 -R o/slicefs --pattern x --dir d\n"
+              "tar -xzf x.tar.gz --strip-components 1\n"
+              "timeout 600 docker run --rm --hostname h -v \"$R/scripts/docker-linux-test\":/dk:ro"
+              " slicefs-fusetest unshare -m --propagation private bash\n```\n")
+        expect("other-program flags on their own lines", check_page("docs/a.md", root), False)
         write("docs/a.md", good)
 
         write("S.md", "## Fact check\n\n| id | page | claim | source | token |\n|---|---|---|---|---|\n"

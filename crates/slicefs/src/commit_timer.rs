@@ -368,6 +368,7 @@ mod tests {
                             let _op = w.gate_shared();
                             let _ = tx.send(w.test_write(fh, 0, b"during").is_ok());
                         });
+                        // real time: watchdog: the bound of the wait for the write; a write that did not end in it counts as false, and the test fails on it
                         let wrote = rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false);
                         *at_release.lock().unwrap() = Some(Released { puts, gate_free, root_moved, wrote });
                     }

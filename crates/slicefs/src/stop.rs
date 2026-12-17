@@ -223,6 +223,7 @@ mod tests {
         }
         s.stop();
         // The sender is dropped when the loop ends: no value, and no timeout.
+        // real time: watchdog: the bound of the wait for the end of the loop (the sender drops)
         assert_eq!(rx.recv_timeout(LIMIT), Err(mpsc::RecvTimeoutError::Disconnected));
         h.join().unwrap();
     }
@@ -298,7 +299,7 @@ mod tests {
         until_waiting_for(&manual, at + Duration::from_secs(30));
         s.stop();
         // Nobody moves the clock: only the stop can end the wait.
-        // real time: fixed wait (watchdog): the real-time bound of a stop that does not end the wait
+        // real time: watchdog: the real-time bound of a stop that does not end the wait
         let woke = rx.recv_timeout(LIMIT).expect("the stop ends the wait with no move of the clock");
         assert!(woke, "the stop woke the wait");
         h.join().unwrap();

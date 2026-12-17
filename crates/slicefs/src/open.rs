@@ -267,6 +267,24 @@ pub fn store_io_lean(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Pa
     Ok(StoreIo::new(store, Arc::new(cs)).with_tree_salt(salt))
 }
 
+/// The two hash-only fronts of `store` (`ChunkStore::hash_only`, #623): the
+/// node store of the metadata maps, which keeps every object (the maps read
+/// their nodes back during a build), and the front of the file content,
+/// which keeps the objects of `content`. They give the object IDs that
+/// [`store_io_lean`] gives (the hash, the chunk profile and the boundary salt
+/// of the header), and they take no lease, open no writer and write nothing
+/// to the store. The kept objects are files below `scratch` (host scratch),
+/// gone when the fronts are dropped. A store with no header is an error.
+pub fn hash_only_fronts(app: &(impl StoreOpener + Hashers), store: &Path, content: chunk_store::Keep, scratch: &Path) -> io::Result<(StoreIo, Content)> {
+    let header = read_parsed(app, store)?.ok_or_else(|| io::Error::other(format!("{} has no store header", store.display())))?;
+    let hasher = hasher_of(app, store, Some(&header))?;
+    let mut opts = front_options(hasher, Some(&header), false);
+    opts.scratch = Some(scratch.to_path_buf());
+    let nodes = ChunkStore::hash_only(opts.clone(), chunk_store::Keep::All).map_err(io::Error::other)?;
+    let files = ChunkStore::hash_only(opts, content).map_err(io::Error::other)?;
+    Ok((StoreIo::new(store, Arc::new(nodes)).with_tree_salt(header.boundary_salt()), Arc::new(files)))
+}
+
 /// The engine store that a collector uses (`slicefs gc` and the collector
 /// thread of a mount): the hash and the chunk profile of the header give the
 /// hash and the sizes (a store with 16 MiB chunks needs the big sizes for the
@@ -309,6 +327,21 @@ fn ref_map_for(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, wr
     let home = storage_engine::DirHome::with_ids(&app.journal_dir(&at, None), app.host_ids(&at, None)?).with_sync(app.file_sync());
     let on_wait = LeaseSetup::default().on_wait();
     Ok(RefMap::new(es, opts, store.to_path_buf(), node, salt).with_lease_home(Arc::new(home), Some(on_wait)))
+}
+
+/// A front of the copy `store` that `slicefs rehash` makes
+/// (`header::check_copy_target`: a copy that is not done is not refused),
+/// whose writer has no branch (`ChunkStore::new`). The run publishes the done
+/// tag through it after it closed the branch of the copy, so a done copy
+/// never keeps the branch lease of the run (#686). The writer gets the proof
+/// of the node of the copy, as the hold of [`copy_ref_map`]. The caller
+/// closes the front.
+pub fn open_copy_front(app: &(impl StoreOpener + Hashers), store: &Path) -> io::Result<ChunkStore> {
+    let header = header::check_copy_target(app, store)?;
+    let hasher = hasher_of(app, store, Some(&header))?;
+    let opts = front_options(hasher, Some(&header), false);
+    let es = app.open_store(&location(store)?, &OpenMode { front: Some(opts.clone()), lease_proof: header.node(), ..OpenMode::bare() })?;
+    ChunkStore::new(es, opts).map_err(io::Error::other)
 }
 
 /// The refs of the copy `store` that `slicefs rehash` makes (`header::check_copy_target`:

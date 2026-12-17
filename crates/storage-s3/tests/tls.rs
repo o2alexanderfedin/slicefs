@@ -5,13 +5,13 @@ mod common;
 #[path = "common/stub.rs"]
 mod stub_server;
 
-use common::config;
+use common::{config, paused_store, tokio_now};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use std::time::Duration;
 use storage::{ErrorKind, Space, Values};
-use storage_s3::S3Store;
 use stub_server::Stub;
 
 /// Serves TLS and passes one request and its answer on. Gives the URL and the
@@ -80,7 +80,7 @@ fn a_server_with_tls() {
     std::fs::write(&ca, pem).unwrap();
     let mut c = config(&url, "a", "b");
     c.ca_file = Some(ca);
-    let s = S3Store::connect(c.clone()).unwrap();
+    let (s, _) = paused_store(c.clone());
     let v = s.swap(Space::Name, "a", None, b"one").unwrap();
     assert_eq!(
         Values::get(&s, Space::Name, "a").unwrap(),
@@ -89,8 +89,16 @@ fn a_server_with_tls() {
     assert_eq!(stub.seen().len(), 2);
     // A certificate that nobody trusts: no request comes to the server.
     c.ca_file = None;
-    let s = S3Store::connect(c).unwrap();
+    let (s, rt) = paused_store(c);
+    let before = tokio_now(&rt);
     let e = Values::get(&s, Space::Name, "a").unwrap_err();
     assert_eq!(e.kind, ErrorKind::Transient);
+    // Three waits between the four tries: 20 + 80 + 320 ms.
+    let least = Duration::from_millis(20 + 80 + 320);
+    let waited = tokio_now(&rt) - before;
+    assert!(
+        waited >= least,
+        "the backoff did not wait on tokio time: {waited:?} is less than {least:?}"
+    );
     assert_eq!(stub.seen().len(), 0);
 }

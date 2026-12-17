@@ -58,6 +58,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use chunk_store::lock_stats::Site;
 use chunk_store::sync::{self, Rank};
 use chunk_store::{ChunkStore, ObjectId};
+use storage_engine::Clock;
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use slicefs_traits::metadata::MetaError;
 
@@ -180,10 +181,10 @@ pub(crate) struct Overlay<K, V> {
 }
 
 impl<K: TreeKey, V: TreeValue> Overlay<K, V> {
-    fn new(site: Site) -> Self {
+    fn new(site: Site, clock: &Arc<dyn Clock>) -> Self {
         let shard = || OvShard { map: HashMap::new(), dirty: HashSet::new(), flushing: HashMap::new(), tickets: 0 };
         Overlay {
-            shards: (0..SHARDS).map(|_| sync::Mutex::new(Rank::Store, shard()).timed(site)).collect(),
+            shards: (0..SHARDS).map(|_| sync::Mutex::new(Rank::Store, shard()).timed(site, clock)).collect(),
             dirty: AtomicUsize::new(0),
         }
     }
@@ -277,8 +278,8 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
-    fn new(site: Site, root: ObjectId) -> Self {
-        Tree { root: sync::Mutex::new(Rank::Store, root).timed(site), generation: AtomicU64::new(0) }
+    fn new(site: Site, root: ObjectId, clock: &Arc<dyn Clock>) -> Self {
+        Tree { root: sync::Mutex::new(Rank::Store, root).timed(site, clock), generation: AtomicU64::new(0) }
     }
 
     /// The working root.
@@ -320,19 +321,20 @@ pub(crate) struct MapTree<K, V> {
 pub(crate) type FlushHook = Arc<dyn Fn() + Send + Sync>;
 
 impl<K: TreeKey, V: TreeValue> MapTree<K, V> {
-    /// A map whose working root is `root`; its locks are timed as `site`.
-    pub(crate) fn new(name: &'static str, site: Site, root: ObjectId) -> Self {
-        Self::with_sites(name, site, site, root)
+    /// A map whose working root is `root`; its locks are timed as `site`,
+    /// on `clock` (the clock of the store).
+    pub(crate) fn new(name: &'static str, site: Site, root: ObjectId, clock: &Arc<dyn Clock>) -> Self {
+        Self::with_sites(name, site, site, root, clock)
     }
 
     /// `new`, with the overlay shards timed as `shards` and the root lock
     /// as `root_site`.
-    pub(crate) fn with_sites(name: &'static str, shards: Site, root_site: Site, root: ObjectId) -> Self {
+    pub(crate) fn with_sites(name: &'static str, shards: Site, root_site: Site, root: ObjectId, clock: &Arc<dyn Clock>) -> Self {
         MapTree {
             name,
             kind: crate::kinds::map_kind(root_site),
-            overlay: Overlay::new(shards),
-            tree: Tree::new(root_site, root),
+            overlay: Overlay::new(shards, clock),
+            tree: Tree::new(root_site, root, clock),
             fail_flush: AtomicBool::new(false),
             flush_hook: sync::Mutex::new(Rank::Store, None),
             #[cfg(test)]
@@ -613,7 +615,7 @@ mod tests {
     /// node kind of the inode map: its leaves have no links, and the engine
     /// pins nothing.
     fn map(io: &TreeIo) -> MapTree<u64, ObjectKey> {
-        MapTree::new("test", Site::InodeData, prolly::empty_root(&io.cs).unwrap())
+        MapTree::new("test", Site::InodeData, prolly::empty_root(&io.cs).unwrap(), &io.cs.clock())
     }
 
     fn lock() -> sync::Mutex<()> {
@@ -712,7 +714,7 @@ mod tests {
     #[test]
     fn modify_retries_after_an_install() {
         let io = io();
-        let m: MapTree<ObjectKey, u64> = MapTree::new("test", Site::InodeData, prolly::empty_root(&io.cs).unwrap());
+        let m: MapTree<ObjectKey, u64> = MapTree::new("test", Site::InodeData, prolly::empty_root(&io.cs).unwrap(), &io.cs.clock());
         let apply = lock();
         let k = ObjectKey::example(7);
         let add = |c: Option<u64>| (Some(Some(c.unwrap_or(0) + 1)), ());
@@ -744,7 +746,7 @@ mod tests {
     fn pending_edits_merge_into_scan_keys() {
         use crate::xattr::{xattr_range, XattrKey, XattrValue};
         let io = io();
-        let m: MapTree<XattrKey, XattrValue> = MapTree::new("test", Site::XattrData, prolly::empty_root(&io.cs).unwrap());
+        let m: MapTree<XattrKey, XattrValue> = MapTree::new("test", Site::XattrData, prolly::empty_root(&io.cs).unwrap(), &io.cs.clock());
         let apply = lock();
         let v = || Some(XattrValue::Inline(b"v".to_vec()));
         for (ino, name) in [(4, "z"), (5, "a"), (5, "b"), (5, "c"), (6, "a"), (6, "b")] {
@@ -786,7 +788,7 @@ mod tests {
     fn a_bad_value_in_the_tree_is_corrupt() {
         let io = io();
         let (root, _) = prolly::build(&io.cs, prolly::Config::DEFAULT, [(TreeKey::encode(&5u64), vec![1u8, 2, 3])]).unwrap();
-        let m: MapTree<u64, ObjectKey> = MapTree::new("test", Site::ManifestData, root);
+        let m: MapTree<u64, ObjectKey> = MapTree::new("test", Site::ManifestData, root, &io.cs.clock());
         let e = m.read(&io, &5).unwrap_err();
         assert!(e.to_string().contains("test tree"), "{e}");
     }

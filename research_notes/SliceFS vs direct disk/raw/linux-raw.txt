@@ -1,0 +1,183 @@
+DATA made
+DATA params mib=256 seed=slicefs-bench-1 tree=usr/include:4000
+DATA 3e5f3c8015daa3a456ac3303d238e25c6640f670eb4fb08eec3bf580192b6b1a  rand.bin
+DATA ccc62aa5790ab95b2c344154fed1b68ca456e255e4f9049cd64a2bcfc972bdc4  text.bin
+DATA e0a26a35b5f9d5fb1f3a519df1b2e373b8d4390039aa456636c4c6da200ea63e  tree.tar
+DATA tree files=3943 apparent_kib=39830 dirs=194
+== timing rows: rounds=4 mib=256 quick=0 date=2026-12-17T00:29:05Z
+HOST plat=linux nproc=32 kernel=7.2.12-orbstack-00394-gbecdd6130068 load=5.92 3.40 3.12 2/833 3742 mem_kib=16442652
+HOST plat=linux workfs=overlayfs backing=overlay 459G
+HOST plat=linux store_profile=default(4/8/32) compression=default pools=default
+ROW plat=linux r=1 set=rand op=cold_write side=direct units=256 sec=0.764 ccpu=0.749 dcpu=- hwm=- load=6.65
+ROW plat=linux r=1 set=rand op=warm_write side=direct units=256 sec=1.355 ccpu=1.328 dcpu=- hwm=- load=6.65
+ROW plat=linux r=1 set=rand op=overwrite side=direct units=256 sec=1.135 ccpu=0.980 dcpu=- hwm=- load=6.65
+SPACE plat=linux r=1 set=rand side=direct state=after_fsync kib=524288 apparent_kib=524289 logical_mib=512
+ROW plat=linux r=1 set=rand op=snapshot side=direct units=512 sec=1.948 ccpu=0.995 dcpu=- hwm=- load=6.27
+SPACE plat=linux r=1 set=rand side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=linux r=1 set=rand op=cold_read side=direct units=256 sec=0.370 ccpu=0.370 dcpu=- hwm=- load=6.27
+ROW plat=linux r=1 set=rand op=warm_read side=direct units=256 sec=0.114 ccpu=0.114 dcpu=- hwm=- load=6.27
+ROW plat=linux r=1 set=rand op=cold_write side=slicefs units=256 sec=14.320 ccpu=0.273 dcpu=5.460 hwm=82 load=5.39
+ROW plat=linux r=1 set=rand op=warm_write side=slicefs units=256 sec=7.515 ccpu=0.468 dcpu=6.860 hwm=82 load=5.12
+ROW plat=linux r=1 set=rand op=overwrite side=slicefs units=256 sec=5.536 ccpu=0.349 dcpu=3.370 hwm=114 load=4.96
+SPACE plat=linux r=1 set=rand side=slicefs state=after_fsync kib=1048616 logical_mib=512
+ROW plat=linux r=1 set=rand op=snapshot side=slicefs units=512 sec=23.538 ccpu=0.029 dcpu=3.280 hwm=113 load=4.55
+UNMOUNT plat=linux r=1 set=rand sec=0.021
+SPACE plat=linux r=1 set=rand side=slicefs state=after_snapshot_unmount kib=266048 logical_mib=1024
+ROW plat=linux r=1 set=rand op=cold_read side=slicefs units=256 sec=1.243 ccpu=0.159 dcpu=1.810 hwm=13 load=4.28
+ROW plat=linux r=1 set=rand op=warm_read side=slicefs units=256 sec=0.623 ccpu=0.183 dcpu=0.870 hwm=13 load=4.28
+ROW plat=linux r=1 set=text op=cold_write side=direct units=256 sec=1.310 ccpu=0.983 dcpu=- hwm=- load=4.34
+ROW plat=linux r=1 set=text op=warm_write side=direct units=256 sec=3.101 ccpu=0.540 dcpu=- hwm=- load=4.71
+ROW plat=linux r=1 set=text op=overwrite side=direct units=256 sec=2.743 ccpu=2.198 dcpu=- hwm=- load=4.71
+SPACE plat=linux r=1 set=text side=direct state=after_fsync kib=524288 apparent_kib=524289 logical_mib=512
+ROW plat=linux r=1 set=text op=snapshot side=direct units=512 sec=2.656 ccpu=1.939 dcpu=- hwm=- load=4.58
+SPACE plat=linux r=1 set=text side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=linux r=1 set=text op=cold_read side=direct units=256 sec=0.219 ccpu=0.219 dcpu=- hwm=- load=4.58
+ROW plat=linux r=1 set=text op=warm_read side=direct units=256 sec=0.046 ccpu=0.046 dcpu=- hwm=- load=4.58
+ROW plat=linux r=1 set=text op=cold_write side=slicefs units=256 sec=6.321 ccpu=0.307 dcpu=5.270 hwm=82 load=4.17
+ROW plat=linux r=1 set=text op=warm_write side=slicefs units=256 sec=2.672 ccpu=0.422 dcpu=2.170 hwm=81 load=4.17
+ROW plat=linux r=1 set=text op=overwrite side=slicefs units=256 sec=6.260 ccpu=0.162 dcpu=6.110 hwm=113 load=3.84
+SPACE plat=linux r=1 set=text side=slicefs state=after_fsync kib=884808 logical_mib=512
+ROW plat=linux r=1 set=text op=snapshot side=slicefs units=512 sec=2.221 ccpu=0.011 dcpu=1.160 hwm=114 load=3.69
+UNMOUNT plat=linux r=1 set=text sec=0.077
+SPACE plat=linux r=1 set=text side=slicefs state=after_snapshot_unmount kib=104248 logical_mib=1024
+ROW plat=linux r=1 set=text op=cold_read side=slicefs units=256 sec=1.070 ccpu=0.161 dcpu=1.590 hwm=13 load=3.51
+ROW plat=linux r=1 set=text op=warm_read side=slicefs units=256 sec=1.455 ccpu=0.236 dcpu=2.370 hwm=13 load=3.51
+ROW plat=linux r=1 set=tree op=tree_copy side=direct units=3943 sec=0.967 ccpu=0.404 dcpu=- hwm=- load=3.46
+SPACE plat=linux r=1 set=tree side=direct state=after_sync kib=48328 apparent_kib=39830 logical_mib=38.9
+ROW plat=linux r=1 set=tree op=tree_cold_read side=direct units=3943 sec=0.322 ccpu=0.321 dcpu=- hwm=- load=3.46
+ROW plat=linux r=1 set=tree op=tree_warm_read side=direct units=3943 sec=0.104 ccpu=0.109 dcpu=- hwm=- load=3.46
+ROW plat=linux r=1 set=tree op=tree_copy side=slicefs units=3943 sec=3.843 ccpu=0.909 dcpu=2.260 hwm=27 load=3.35
+SPACE plat=linux r=1 set=tree side=slicefs state=after_sync kib=40608 logical_mib=38.9
+SPACE plat=linux r=1 set=tree side=slicefs state=after_unmount kib=12740 logical_mib=38.9
+ROW plat=linux r=1 set=tree op=tree_cold_read side=slicefs units=3943 sec=1.816 ccpu=0.476 dcpu=1.140 hwm=12 load=3.56
+ROW plat=linux r=1 set=tree op=tree_warm_read side=slicefs units=3943 sec=1.493 ccpu=0.448 dcpu=0.930 hwm=12 load=3.56
+ROW plat=linux r=2 set=rand op=cold_write side=slicefs units=256 sec=8.218 ccpu=0.565 dcpu=4.640 hwm=81 load=3.20
+ROW plat=linux r=2 set=rand op=warm_write side=slicefs units=256 sec=8.003 ccpu=0.203 dcpu=5.810 hwm=80 load=3.02
+ROW plat=linux r=2 set=rand op=overwrite side=slicefs units=256 sec=7.465 ccpu=0.200 dcpu=6.780 hwm=113 load=2.71
+SPACE plat=linux r=2 set=rand side=slicefs state=after_fsync kib=1048616 logical_mib=512
+ROW plat=linux r=2 set=rand op=snapshot side=slicefs units=512 sec=9.038 ccpu=0.013 dcpu=2.330 hwm=113 load=3.00
+UNMOUNT plat=linux r=2 set=rand sec=0.030
+SPACE plat=linux r=2 set=rand side=slicefs state=after_snapshot_unmount kib=266044 logical_mib=1024
+ROW plat=linux r=2 set=rand op=cold_read side=slicefs units=256 sec=0.895 ccpu=0.147 dcpu=1.260 hwm=13 load=3.00
+ROW plat=linux r=2 set=rand op=warm_read side=slicefs units=256 sec=0.802 ccpu=0.180 dcpu=1.100 hwm=13 load=3.00
+ROW plat=linux r=2 set=rand op=cold_write side=direct units=256 sec=0.438 ccpu=0.397 dcpu=- hwm=- load=3.00
+ROW plat=linux r=2 set=rand op=warm_write side=direct units=256 sec=0.713 ccpu=0.695 dcpu=- hwm=- load=3.00
+ROW plat=linux r=2 set=rand op=overwrite side=direct units=256 sec=0.230 ccpu=0.222 dcpu=- hwm=- load=3.00
+SPACE plat=linux r=2 set=rand side=direct state=after_fsync kib=524288 apparent_kib=524289 logical_mib=512
+ROW plat=linux r=2 set=rand op=snapshot side=direct units=512 sec=2.489 ccpu=1.184 dcpu=- hwm=- load=2.92
+SPACE plat=linux r=2 set=rand side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=linux r=2 set=rand op=cold_read side=direct units=256 sec=0.225 ccpu=0.224 dcpu=- hwm=- load=2.92
+ROW plat=linux r=2 set=rand op=warm_read side=direct units=256 sec=0.043 ccpu=0.043 dcpu=- hwm=- load=2.92
+ROW plat=linux r=2 set=text op=cold_write side=slicefs units=256 sec=17.188 ccpu=0.537 dcpu=8.450 hwm=82 load=2.64
+ROW plat=linux r=2 set=text op=warm_write side=slicefs units=256 sec=2.118 ccpu=0.204 dcpu=1.890 hwm=82 load=2.43
+ROW plat=linux r=2 set=text op=overwrite side=slicefs units=256 sec=11.642 ccpu=0.186 dcpu=7.970 hwm=112 load=2.29
+SPACE plat=linux r=2 set=text side=slicefs state=after_fsync kib=884812 logical_mib=512
+ROW plat=linux r=2 set=text op=snapshot side=slicefs units=512 sec=30.741 ccpu=0.025 dcpu=4.820 hwm=85 load=2.61
+UNMOUNT plat=linux r=2 set=text sec=0.019
+SPACE plat=linux r=2 set=text side=slicefs state=after_snapshot_unmount kib=104248 logical_mib=1024
+ROW plat=linux r=2 set=text op=cold_read side=slicefs units=256 sec=0.805 ccpu=0.119 dcpu=1.250 hwm=12 load=2.56
+ROW plat=linux r=2 set=text op=warm_read side=slicefs units=256 sec=0.809 ccpu=0.160 dcpu=1.140 hwm=12 load=2.56
+ROW plat=linux r=2 set=text op=cold_write side=direct units=256 sec=0.227 ccpu=0.194 dcpu=- hwm=- load=2.68
+ROW plat=linux r=2 set=text op=warm_write side=direct units=256 sec=0.483 ccpu=0.358 dcpu=- hwm=- load=2.68
+ROW plat=linux r=2 set=text op=overwrite side=direct units=256 sec=0.254 ccpu=0.183 dcpu=- hwm=- load=2.68
+SPACE plat=linux r=2 set=text side=direct state=after_fsync kib=524288 apparent_kib=524289 logical_mib=512
+ROW plat=linux r=2 set=text op=snapshot side=direct units=512 sec=2.227 ccpu=0.653 dcpu=- hwm=- load=2.68
+SPACE plat=linux r=2 set=text side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=linux r=2 set=text op=cold_read side=direct units=256 sec=0.408 ccpu=0.407 dcpu=- hwm=- load=2.68
+ROW plat=linux r=2 set=text op=warm_read side=direct units=256 sec=0.043 ccpu=0.043 dcpu=- hwm=- load=2.68
+ROW plat=linux r=2 set=tree op=tree_copy side=slicefs units=3943 sec=3.046 ccpu=0.931 dcpu=1.990 hwm=26 load=2.54
+SPACE plat=linux r=2 set=tree side=slicefs state=after_sync kib=40608 logical_mib=38.9
+SPACE plat=linux r=2 set=tree side=slicefs state=after_unmount kib=12740 logical_mib=38.9
+ROW plat=linux r=2 set=tree op=tree_cold_read side=slicefs units=3943 sec=1.383 ccpu=0.400 dcpu=0.880 hwm=12 load=2.66
+ROW plat=linux r=2 set=tree op=tree_warm_read side=slicefs units=3943 sec=1.631 ccpu=0.506 dcpu=0.990 hwm=12 load=2.66
+ROW plat=linux r=2 set=tree op=tree_copy side=direct units=3943 sec=0.430 ccpu=0.342 dcpu=- hwm=- load=2.45
+SPACE plat=linux r=2 set=tree side=direct state=after_sync kib=48328 apparent_kib=39830 logical_mib=38.9
+ROW plat=linux r=2 set=tree op=tree_cold_read side=direct units=3943 sec=0.363 ccpu=0.349 dcpu=- hwm=- load=2.45
+ROW plat=linux r=2 set=tree op=tree_warm_read side=direct units=3943 sec=0.098 ccpu=0.104 dcpu=- hwm=- load=2.45
+ROW plat=linux r=3 set=rand op=cold_write side=direct units=256 sec=2.173 ccpu=2.054 dcpu=- hwm=- load=2.45
+ROW plat=linux r=3 set=rand op=warm_write side=direct units=256 sec=0.857 ccpu=0.710 dcpu=- hwm=- load=2.41
+ROW plat=linux r=3 set=rand op=overwrite side=direct units=256 sec=0.328 ccpu=0.316 dcpu=- hwm=- load=2.41
+SPACE plat=linux r=3 set=rand side=direct state=after_fsync kib=524288 apparent_kib=524289 logical_mib=512
+ROW plat=linux r=3 set=rand op=snapshot side=direct units=512 sec=1.828 ccpu=1.215 dcpu=- hwm=- load=2.41
+SPACE plat=linux r=3 set=rand side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=linux r=3 set=rand op=cold_read side=direct units=256 sec=0.218 ccpu=0.218 dcpu=- hwm=- load=2.41
+ROW plat=linux r=3 set=rand op=warm_read side=direct units=256 sec=0.047 ccpu=0.047 dcpu=- hwm=- load=2.41
+ROW plat=linux r=3 set=rand op=cold_write side=slicefs units=256 sec=6.537 ccpu=0.677 dcpu=4.830 hwm=81 load=2.33
+ROW plat=linux r=3 set=rand op=warm_write side=slicefs units=256 sec=8.567 ccpu=0.165 dcpu=4.310 hwm=81 load=2.28
+ROW plat=linux r=3 set=rand op=overwrite side=slicefs units=256 sec=3.956 ccpu=0.175 dcpu=3.710 hwm=112 load=2.25
+SPACE plat=linux r=3 set=rand side=slicefs state=after_fsync kib=1048616 logical_mib=512
+ROW plat=linux r=3 set=rand op=snapshot side=slicefs units=512 sec=0.810 ccpu=0.008 dcpu=0.550 hwm=113 load=2.25
+UNMOUNT plat=linux r=3 set=rand sec=0.033
+SPACE plat=linux r=3 set=rand side=slicefs state=after_snapshot_unmount kib=266048 logical_mib=1024
+ROW plat=linux r=3 set=rand op=cold_read side=slicefs units=256 sec=0.704 ccpu=0.157 dcpu=0.870 hwm=13 load=2.25
+ROW plat=linux r=3 set=rand op=warm_read side=slicefs units=256 sec=0.444 ccpu=0.170 dcpu=0.570 hwm=13 load=2.25
+ROW plat=linux r=3 set=text op=cold_write side=direct units=256 sec=0.357 ccpu=0.194 dcpu=- hwm=- load=2.55
+ROW plat=linux r=3 set=text op=warm_write side=direct units=256 sec=0.348 ccpu=0.247 dcpu=- hwm=- load=2.55
+ROW plat=linux r=3 set=text op=overwrite side=direct units=256 sec=0.360 ccpu=0.264 dcpu=- hwm=- load=2.55
+SPACE plat=linux r=3 set=text side=direct state=after_fsync kib=524288 apparent_kib=524289 logical_mib=512
+ROW plat=linux r=3 set=text op=snapshot side=direct units=512 sec=1.083 ccpu=0.153 dcpu=- hwm=- load=2.55
+SPACE plat=linux r=3 set=text side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=linux r=3 set=text op=cold_read side=direct units=256 sec=0.239 ccpu=0.238 dcpu=- hwm=- load=2.55
+ROW plat=linux r=3 set=text op=warm_read side=direct units=256 sec=0.042 ccpu=0.042 dcpu=- hwm=- load=2.55
+ROW plat=linux r=3 set=text op=cold_write side=slicefs units=256 sec=6.327 ccpu=0.676 dcpu=5.520 hwm=82 load=2.57
+ROW plat=linux r=3 set=text op=warm_write side=slicefs units=256 sec=2.643 ccpu=0.390 dcpu=2.240 hwm=82 load=2.44
+ROW plat=linux r=3 set=text op=overwrite side=slicefs units=256 sec=4.945 ccpu=0.247 dcpu=4.390 hwm=114 load=2.49
+SPACE plat=linux r=3 set=text side=slicefs state=after_fsync kib=884808 logical_mib=512
+ROW plat=linux r=3 set=text op=snapshot side=slicefs units=512 sec=19.093 ccpu=0.018 dcpu=2.450 hwm=85 load=2.52
+UNMOUNT plat=linux r=3 set=text sec=0.042
+SPACE plat=linux r=3 set=text side=slicefs state=after_snapshot_unmount kib=104244 logical_mib=1024
+ROW plat=linux r=3 set=text op=cold_read side=slicefs units=256 sec=1.000 ccpu=0.142 dcpu=1.550 hwm=12 load=3.25
+ROW plat=linux r=3 set=text op=warm_read side=slicefs units=256 sec=0.897 ccpu=0.178 dcpu=1.360 hwm=12 load=3.25
+ROW plat=linux r=3 set=tree op=tree_copy side=direct units=3943 sec=34.741 ccpu=2.781 dcpu=- hwm=- load=3.75
+SPACE plat=linux r=3 set=tree side=direct state=after_sync kib=48328 apparent_kib=39830 logical_mib=38.9
+ROW plat=linux r=3 set=tree op=tree_cold_read side=direct units=3943 sec=0.287 ccpu=0.286 dcpu=- hwm=- load=3.69
+ROW plat=linux r=3 set=tree op=tree_warm_read side=direct units=3943 sec=0.075 ccpu=0.079 dcpu=- hwm=- load=3.69
+ROW plat=linux r=3 set=tree op=tree_copy side=slicefs units=3943 sec=6.834 ccpu=0.886 dcpu=1.630 hwm=27 load=3.39
+SPACE plat=linux r=3 set=tree side=slicefs state=after_sync kib=40608 logical_mib=38.9
+SPACE plat=linux r=3 set=tree side=slicefs state=after_unmount kib=12740 logical_mib=38.9
+ROW plat=linux r=3 set=tree op=tree_cold_read side=slicefs units=3943 sec=1.356 ccpu=0.382 dcpu=0.860 hwm=12 load=3.36
+ROW plat=linux r=3 set=tree op=tree_warm_read side=slicefs units=3943 sec=1.174 ccpu=0.329 dcpu=0.780 hwm=11 load=3.36
+ROW plat=linux r=4 set=rand op=cold_write side=slicefs units=256 sec=6.728 ccpu=0.279 dcpu=3.640 hwm=81 load=2.90
+ROW plat=linux r=4 set=rand op=warm_write side=slicefs units=256 sec=3.826 ccpu=0.399 dcpu=2.170 hwm=82 load=2.74
+ROW plat=linux r=4 set=rand op=overwrite side=slicefs units=256 sec=4.949 ccpu=0.267 dcpu=3.960 hwm=113 load=2.84
+SPACE plat=linux r=4 set=rand side=slicefs state=after_fsync kib=1048616 logical_mib=512
+ROW plat=linux r=4 set=rand op=snapshot side=slicefs units=512 sec=3.819 ccpu=0.008 dcpu=2.330 hwm=114 load=2.86
+UNMOUNT plat=linux r=4 set=rand sec=0.013
+SPACE plat=linux r=4 set=rand side=slicefs state=after_snapshot_unmount kib=266048 logical_mib=1024
+ROW plat=linux r=4 set=rand op=cold_read side=slicefs units=256 sec=0.631 ccpu=0.143 dcpu=0.800 hwm=13 load=2.86
+ROW plat=linux r=4 set=rand op=warm_read side=slicefs units=256 sec=0.477 ccpu=0.164 dcpu=0.620 hwm=14 load=2.86
+ROW plat=linux r=4 set=rand op=cold_write side=direct units=256 sec=0.252 ccpu=0.240 dcpu=- hwm=- load=2.79
+ROW plat=linux r=4 set=rand op=warm_write side=direct units=256 sec=0.339 ccpu=0.295 dcpu=- hwm=- load=2.79
+ROW plat=linux r=4 set=rand op=overwrite side=direct units=256 sec=0.189 ccpu=0.153 dcpu=- hwm=- load=2.79
+SPACE plat=linux r=4 set=rand side=direct state=after_fsync kib=524288 apparent_kib=524289 logical_mib=512
+ROW plat=linux r=4 set=rand op=snapshot side=direct units=512 sec=2.875 ccpu=0.763 dcpu=- hwm=- load=2.79
+SPACE plat=linux r=4 set=rand side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=linux r=4 set=rand op=cold_read side=direct units=256 sec=0.230 ccpu=0.230 dcpu=- hwm=- load=2.79
+ROW plat=linux r=4 set=rand op=warm_read side=direct units=256 sec=0.044 ccpu=0.044 dcpu=- hwm=- load=2.79
+ROW plat=linux r=4 set=text op=cold_write side=slicefs units=256 sec=5.477 ccpu=0.395 dcpu=4.470 hwm=80 load=2.74
+ROW plat=linux r=4 set=text op=warm_write side=slicefs units=256 sec=2.491 ccpu=0.368 dcpu=1.900 hwm=80 load=2.74
+ROW plat=linux r=4 set=text op=overwrite side=slicefs units=256 sec=3.375 ccpu=0.206 dcpu=3.060 hwm=115 load=2.60
+SPACE plat=linux r=4 set=text side=slicefs state=after_fsync kib=884808 logical_mib=512
+ROW plat=linux r=4 set=text op=snapshot side=slicefs units=512 sec=1.816 ccpu=0.007 dcpu=1.570 hwm=111 load=2.63
+UNMOUNT plat=linux r=4 set=text sec=0.014
+SPACE plat=linux r=4 set=text side=slicefs state=after_snapshot_unmount kib=104248 logical_mib=1024
+ROW plat=linux r=4 set=text op=cold_read side=slicefs units=256 sec=0.931 ccpu=0.142 dcpu=1.390 hwm=13 load=2.50
+ROW plat=linux r=4 set=text op=warm_read side=slicefs units=256 sec=0.850 ccpu=0.169 dcpu=1.290 hwm=13 load=2.50
+ROW plat=linux r=4 set=text op=cold_write side=direct units=256 sec=4.489 ccpu=4.326 dcpu=- hwm=- load=2.59
+ROW plat=linux r=4 set=text op=warm_write side=direct units=256 sec=1.386 ccpu=1.378 dcpu=- hwm=- load=2.59
+ROW plat=linux r=4 set=text op=overwrite side=direct units=256 sec=0.232 ccpu=0.217 dcpu=- hwm=- load=2.59
+SPACE plat=linux r=4 set=text side=direct state=after_fsync kib=524288 apparent_kib=524289 logical_mib=512
+ROW plat=linux r=4 set=text op=snapshot side=direct units=512 sec=1.770 ccpu=0.894 dcpu=- hwm=- load=2.47
+SPACE plat=linux r=4 set=text side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=linux r=4 set=text op=cold_read side=direct units=256 sec=0.377 ccpu=0.376 dcpu=- hwm=- load=2.47
+ROW plat=linux r=4 set=text op=warm_read side=direct units=256 sec=0.044 ccpu=0.044 dcpu=- hwm=- load=2.47
+ROW plat=linux r=4 set=tree op=tree_copy side=slicefs units=3943 sec=2.176 ccpu=0.615 dcpu=1.400 hwm=27 load=2.47
+SPACE plat=linux r=4 set=tree side=slicefs state=after_sync kib=40608 logical_mib=38.9
+SPACE plat=linux r=4 set=tree side=slicefs state=after_unmount kib=12740 logical_mib=38.9
+ROW plat=linux r=4 set=tree op=tree_cold_read side=slicefs units=3943 sec=1.333 ccpu=0.363 dcpu=0.810 hwm=12 load=2.36
+ROW plat=linux r=4 set=tree op=tree_warm_read side=slicefs units=3943 sec=1.544 ccpu=0.408 dcpu=1.010 hwm=13 load=2.36
+ROW plat=linux r=4 set=tree op=tree_copy side=direct units=3943 sec=7.592 ccpu=0.987 dcpu=- hwm=- load=2.34
+SPACE plat=linux r=4 set=tree side=direct state=after_sync kib=48328 apparent_kib=39830 logical_mib=38.9
+ROW plat=linux r=4 set=tree op=tree_cold_read side=direct units=3943 sec=0.268 ccpu=0.267 dcpu=- hwm=- load=2.32
+ROW plat=linux r=4 set=tree op=tree_warm_read side=direct units=3943 sec=0.079 ccpu=0.083 dcpu=- hwm=- load=2.32
+done timing fails=0 load=2.32

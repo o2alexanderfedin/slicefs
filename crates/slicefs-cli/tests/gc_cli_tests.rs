@@ -258,7 +258,7 @@ fn gc_frees_deleted_files_and_keeps_every_ref() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.path().join("store");
-    slicefs_cli::seed::run_seed(&app, &store, &src, None).unwrap();
+    slicefs_cli::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
 
     // Batch 1: the files 1 to 10.
     mounted(&common::app(None), &store, branch_a(), |s| {
@@ -328,7 +328,7 @@ fn gc_runs_beside_a_writable_mount() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.path().join("store");
-    slicefs_cli::seed::run_seed(&app, &store, &src, None).unwrap();
+    slicefs_cli::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
 
     let quick = quick();
     mounted(&quick, &store, slicefs_cli::mount::StartArgs::default(), |s| {
@@ -442,7 +442,7 @@ fn gc_after_a_killed_hold(via: &str) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     let store = dir.path().join("store");
-    slicefs_cli::seed::run_seed(&app, &store, &src, None).unwrap();
+    slicefs_cli::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
     let before = entries(&store.join("lease"));
 
     let out = dir.path().join("child.out");
@@ -467,7 +467,7 @@ fn gc_after_a_killed_hold(via: &str) {
             let _ = child.wait();
             panic!("the child was not ready after {CHILD_LIMIT:?}");
         }
-        // real time: fixed wait (other-process): the pause of a poll for the READY line of the child process
+        // real time: event poll: the READY line of the child process
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     // SIGKILL, and the wait: the kernel then gives back its flocks.

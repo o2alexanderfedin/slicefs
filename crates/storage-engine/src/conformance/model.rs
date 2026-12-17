@@ -77,6 +77,8 @@ pub fn store(host: &Arc<Host>) -> Store {
         hasher: host.hasher(),
         lease_home: None,
         holds: Default::default(),
+        codecs: Default::default(),
+        buffers: Default::default(),
     }
 }
 

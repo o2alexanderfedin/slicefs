@@ -1,5 +1,5 @@
-//! The end of a seed is a published snapshot: the head commit of the seeded
-//! branch has a snapshot metadata object, and the store header (the tag
+//! The end of a seed is a published snapshot: the commit of the tag that the
+//! seed makes has a snapshot metadata object, and the store header (the tag
 //! `sys/format`) has none (OBJ-02, D-16).
 
 mod common;
@@ -35,12 +35,11 @@ fn seed_ends_with_a_snapshot_object() {
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     std::fs::write(src.join("sub").join("b.bin"), vec![7u8; 100_000]).unwrap();
     let store = dir.path().join("store");
-    seed::run_seed(&app, &store, &src, None).unwrap();
+    slicefs_cli::store_create::create(&app, &store, &slicefs_cli::store_create::Request::default()).unwrap();
+    seed::run_seed_opts(&app, &store, &src, &seed::SeedOptions { name: "t".to_owned(), ..seed::SeedOptions::default() }).unwrap();
 
     let es = chunk_store::engine::dir_store(&store).unwrap();
-    let host = slicefs_cli::host::default_branch().unwrap();
-    let head = es.branch(&host).unwrap();
-    let snap = head.snap.expect("the seeded head has a snapshot object");
+    let snap = es.tag("t").unwrap().snap.expect("the commit of the tag has a snapshot object");
     assert_eq!(es.tag("sys/format").unwrap().snap, None, "the store header has none");
     let mut listed = Vec::new();
     es.packs
@@ -59,10 +58,10 @@ fn seed_ends_with_a_snapshot_object() {
         storage_engine::snapshot::SnapshotReader::open(read, name.len, es.hasher).unwrap().role()
     };
     listed.retain(|n| role(*n) == storage_engine::snapshot::ROLE_SNAP);
-    assert_eq!(listed, vec![snap], "one snapshot object, the one of the head");
+    assert_eq!(listed, vec![snap], "one snapshot object, the one of the tag");
 
-    // The seeded head reads back through its snapshot object.
-    let r = storage_engine::Reader::open_branch(&es, &host, false).unwrap();
+    // The commit of the tag reads back through its snapshot object.
+    let r = storage_engine::Reader::open_tag(&es, "t", false).unwrap();
     let cs = slicefs_cli::open::open_read_only(&app, &store).unwrap();
     let head = metadata::commit::read_head(&cs, r.commit()).unwrap();
     assert_eq!(head.commit.0, r.commit().root.0);

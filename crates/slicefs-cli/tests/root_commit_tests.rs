@@ -21,7 +21,7 @@ use slicefs_cli::content;
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::handlers;
 use slicefs_cli::mount::{start, Started, StartArgs};
-use slicefs_cli::seed::run_seed;
+use slicefs_cli::test_flow::create_seed_clone;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
@@ -42,7 +42,7 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    create_seed_clone(&app, &store, &src, "base", None).unwrap();
     let main = slicefs_cli::open::ref_map(&app, &store).unwrap().resolve(host(), |_| true).unwrap().id;
     (dir, store, main)
 }
@@ -578,7 +578,7 @@ fn client(dir: &Path, tag: &str, args: &[&OsStr]) -> Run {
             let _ = child.wait();
             panic!("the client ran for more than {DEADLINE:?}; stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
         }
-        // real time: fixed wait (other-process): the pause of a poll for the end of the client child process
+        // real time: event poll: the end of the client child process
         std::thread::sleep(Duration::from_millis(20));
     };
     Run { code: status.code(), stdout: std::fs::read_to_string(&out).unwrap(), stderr: std::fs::read_to_string(&err).unwrap() }

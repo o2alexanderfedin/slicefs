@@ -10,6 +10,10 @@
 # 3. On a writable mount of the branch: the raw names read too, a new UTF-8
 #    name can be made, and a new raw name is refused (the stated limit of the
 #    write path: EINVAL).
+. "$(dirname "$0")/seed-flow.sh"
+# The store is made by store create, the tag base by seed, and the branch main
+# by root clone; the mounts with no --branch use main.
+export SLICEFS_BRANCH=main
 B=$1; R=/tmp/raw-names; rm -rf $R; mkdir -p $R/src $R/mnt
 RAWF=$(printf 'caf\xe9'); RAWD=$(printf '\xff\xfe'); RAWT=$(printf 't\x80'); RAWN=$(printf 'x\xff')
 printf 'raw-named file\n' > "$R/src/$RAWF"
@@ -28,7 +32,7 @@ same(){ local n=$1; shift; if [ "$1" = "$2" ]; then echo "  $n: ok"; else echo "
 mount_on(){ local log=$1; shift
   $B mount --store $R/store "$@" $R/mnt </dev/null > $log 2>&1 &
   MP=$!
-  for i in $(seq 1 20); do mountpoint -q $R/mnt && return 0; sleep 1; done
+  for i in $(seq 1 20); do timeout -s KILL 10 mountpoint -q $R/mnt && return 0; sleep 1; done
   echo "  mount: FAIL (not mounted)"; tail $log; exit 1; }
 unmount_wait(){
   step unmount 15 $B unmount $R/mnt
@@ -46,7 +50,7 @@ reads(){ local n=$1
   step "$n-stat-dir" 10 stat "$R/mnt/$RAWD"
   same "$n-size" "$(stat -c %s "$R/src/$RAWF")" "$(stat -c %s "$R/mnt/$RAWF")"; }
 
-$B seed $R/store $R/src >/dev/null 2>&1 || { echo "  seed: FAIL"; exit 1; }
+seed_flow "$B" $R/store $R/src base main >/dev/null 2>&1 || { echo "  seed: FAIL"; exit 1; }
 BR=$($B --json root list $R/store | jq -r '[.refs[] | select(.kind == "branch")][0].name')
 step tag-clone 10 $B root clone $R/store "$BR" --kind tag --name raw
 

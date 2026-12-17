@@ -292,8 +292,24 @@ The API for tests:
 
 `scripts/time-inventory.sh` keeps this list, and CI runs it. The script
 fails when a new wait or time read in the production code does not use the
-clock and has no rule with a reason. It also fails when a real sleep in a
-test has no `// real time:` reason.
+clock and has no rule with a reason. It also fails on a wait in a test that
+does not wait for an event. This is a real sleep call, a timed wait or a
+loop that only the time ends. A timed wait is `recv_timeout` or
+`recv_deadline` with a constant time, a condvar wait, `park_timeout`, or a
+tokio `timeout` on real time. These waits pass:
+
+- an event poll (`// real time: event poll: <what>`) in a loop that has an
+  exit on the state and a time limit;
+- a timed wait that fails the test at its time limit;
+- a timed wait under `// real time: watchdog: <reason>` (the limit of a wait
+  for an event);
+- a wait on virtual time;
+- a sleep of a by-hand spike that has a row in the `SPIKES` table of the
+  script.
+
+The script does not find a sleep through a `Clock` value or a fixed wait in
+a production function that a test calls. The code review must find these.
+`docs/design/clocks.md` gives the full rule.
 
 ## The configuration keys
 
@@ -327,6 +343,7 @@ file. An environment variable overrides only the file.
 | `branch` | `SLICEFS_BRANCH` | `--branch` | the host name |
 | `local_dir` | `SLICEFS_LOCAL_DIR` | `--local-dir` | `local` in the store directory |
 | `machine_id_file` | `SLICEFS_MACHINE_ID_FILE` | `--machine-id-file` | none |
+| `pools` | `SLICEFS_POOLS` | `--pools` | `true` |
 | `s3.endpoint` | `SLICEFS_S3_ENDPOINT` | `--s3-endpoint` | AWS |
 | `s3.region` | `SLICEFS_S3_REGION` | `--s3-region` | the AWS chain |
 | `s3.path_style` | `SLICEFS_S3_PATH_STYLE` | `--s3-path-style` | `false` |

@@ -27,7 +27,9 @@ use std::time::Instant;
 
 use chunk_store::file::FileReader;
 use chunk_store::{ChunkStore, Options};
+use metadata::names::RefKind;
 use metadata::store_io::{get_object, to_id};
+use slicefs_cli::HostPlaces;
 use slicefs_traits::key::ObjectKey;
 
 const USAGE: &str = "usage: prolly-bench gen tree --dir D --files N --seed S [--max-bytes M] [--change-every K]
@@ -292,15 +294,23 @@ fn gen_tree(a: &Args) -> Res<()> {
 }
 
 /// Seeds a new store from a tree with the product seed (default hash and
-/// chunk profile).
+/// chunk profile), with the public calls of a program that embeds SliceFS:
+/// a new store, a seed as the tag `tree`, and a clone of the tag as the
+/// branch of this host (which [`segment_root`] reads). Only the seed is
+/// timed.
 fn seed(argv: &[String]) -> Res<()> {
     let a = Args::parse(argv)?;
     a.check(&["tree", "store"])?;
     let tree = a.path("tree")?;
     let store = a.path("store")?;
+    let app = app()?;
+    slicefs_cli::store_create::create(&app, &store, &slicefs_cli::store_create::Request::default())?;
+    let opts = slicefs_cli::seed::SeedOptions { name: "tree".to_owned(), ..slicefs_cli::seed::SeedOptions::default() };
     let t = Instant::now();
-    slicefs_cli::seed::run_seed_with(&app()?, &store, &tree, None, None).map_err(|e| Fail::Run(format!("seed: {e}")))?;
+    slicefs_cli::seed::run_seed_opts(&app, &store, &tree, &opts).map_err(|e| Fail::Run(format!("seed: {e}")))?;
     let secs = t.elapsed().as_secs_f64();
+    let branch = app.branch()?;
+    slicefs_cli::roots::clone(&app, &store, "tree", Some(&branch), RefKind::Branch, false).map_err(|e| Fail::Run(format!("clone: {e}")))?;
     let root = segment_root(&store)?;
     let cs = ChunkStore::open(&store, Options { read_only: true, ..Options::default() })?;
     let rr = root_record(&cs, &root)?;

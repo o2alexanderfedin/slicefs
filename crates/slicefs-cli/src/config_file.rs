@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use clap::ArgMatches;
 use clap::parser::ValueSource;
 use slicefs::{Config, ConfigBuilder};
-use crate::cli::{Cli, parse_secs, parse_secs_nonzero, parse_wal_strategy, parse_workers};
+use crate::cli::{Cli, parse_pools, parse_secs, parse_secs_nonzero, parse_wal_strategy, parse_workers};
 use crate::content::{parse_compression, parse_dirty_bytes, parse_meta_cache_bytes};
 
 /// One configuration key.
@@ -61,6 +61,7 @@ pub static KEYS: &[Key] = &[
     Key { name: "branch", env: "SLICEFS_BRANCH", sub: None, arg: "branch", set: |b, v| put(b, text(v).map(str::to_owned), ConfigBuilder::branch) },
     Key { name: "local_dir", env: "SLICEFS_LOCAL_DIR", sub: None, arg: "local_dir", set: |b, v| put(b, Ok(PathBuf::from(v)), ConfigBuilder::local_dir) },
     Key { name: "machine_id_file", env: "SLICEFS_MACHINE_ID_FILE", sub: None, arg: "machine_id_file", set: |b, v| put(b, Ok(PathBuf::from(v)), ConfigBuilder::machine_id_file) },
+    Key { name: "pools", env: "SLICEFS_POOLS", sub: None, arg: "pools", set: |b, v| put(b, text(v).and_then(parse_pools), ConfigBuilder::pools) },
     Key { name: "s3.endpoint", env: "SLICEFS_S3_ENDPOINT", sub: None, arg: "s3_endpoint", set: |b, v| put(b, text(v).map(str::to_owned), ConfigBuilder::s3_endpoint) },
     Key { name: "s3.region", env: "SLICEFS_S3_REGION", sub: None, arg: "s3_region", set: |b, v| put(b, text(v).map(str::to_owned), ConfigBuilder::s3_region) },
     Key { name: "s3.path_style", env: "SLICEFS_S3_PATH_STYLE", sub: None, arg: "s3_path_style", set: |b, v| put(b, text(v).and_then(parse_bool), ConfigBuilder::s3_path_style) },
@@ -229,6 +230,19 @@ mod tests {
         assert_eq!(c.gc.name_grace, Some(60));
     }
 
+    /// The key `pools`: `true` or `false` from the file, the variable and
+    /// the flag; another value is an error that names the key.
+    #[test]
+    fn the_key_pools_takes_true_and_false() {
+        let (_d, f) = file("pools = false\n");
+        assert_eq!(run(&["--config", &f, "stats", "/s"], &[]).unwrap().host.pools, Some(false));
+        assert_eq!(run(&["--config", &f, "stats", "/s"], &[("SLICEFS_POOLS", "true")]).unwrap().host.pools, Some(true));
+        assert_eq!(run(&["stats", "/s", "--pools", "false"], &[("SLICEFS_POOLS", "true")]).unwrap().host.pools, Some(false));
+        assert_eq!(run(&["stats", "/s"], &[]).unwrap().host.pools, None);
+        let e = run(&["stats", "/s"], &[("SLICEFS_POOLS", "yes")]).unwrap_err();
+        assert!(e.contains("SLICEFS_POOLS") && e.contains("true or false"), "{e}");
+    }
+
     /// A global flag after the subcommand is a flag too.
     #[test]
     fn a_global_flag_after_the_subcommand_wins() {
@@ -339,11 +353,11 @@ mod tests {
     }
 
     /// The key table: each variable name follows from the key name, each flag
-    /// is an argument of clap at its level, and there are 24 keys.
+    /// is an argument of clap at its level, and there are 25 keys.
     #[test]
     fn the_key_table_matches_the_names_and_the_flags() {
         let cmd = Cli::command();
-        assert_eq!(KEYS.len(), 24);
+        assert_eq!(KEYS.len(), 25);
         for (i, key) in KEYS.iter().enumerate() {
             assert_eq!(key.env, format!("SLICEFS_{}", key.name.to_uppercase().replace('.', "_")));
             assert!(KEYS[..i].iter().all(|k| k.name != key.name), "{} twice", key.name);

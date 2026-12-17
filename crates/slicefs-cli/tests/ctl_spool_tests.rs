@@ -18,8 +18,10 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use metadata::names::RefId;
+use metadata::wal::WalConfig;
+use slicefs_cli::filesystem::CtlState;
 use slicefs_cli::mount::{start, Started, StartArgs};
-use slicefs_cli::seed::run_seed;
+use slicefs_cli::test_flow::create_seed_clone;
 use tempfile::TempDir;
 
 /// How long a client may run before the test kills it and fails.
@@ -34,7 +36,7 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    run_seed(&app, &store, &src, None).unwrap();
+    create_seed_clone(&app, &store, &src, "base", None).unwrap();
     let host = slicefs_cli::host::default_branch().unwrap();
     let main = slicefs_cli::open::ref_map(&app, &store).unwrap().resolve(&host, |_| true).unwrap().id;
     (dir, store, main)
@@ -306,6 +308,24 @@ fn a_stop_with_no_shutdown_joins_the_server() {
     drop(take_server_lock(&store).expect("server.lock is free after the stop"));
 }
 
+/// The state of the request thread: none on a file system with no mount,
+/// running after the mount start, stopped after `stop_ctl` (also after a
+/// second call).
+#[test]
+fn the_ctl_state_follows_the_request_thread() {
+    let dir = TempDir::new().unwrap();
+    let plain = common::new_fs_with(&dir.path().join("plain"), WalConfig::PerOp);
+    assert_eq!(plain.ctl_state(), None, "no request thread with no mount");
+    let (_dir, store, _main) = seeded();
+    let started = mount(&store);
+    assert_eq!(started.fs.ctl_state(), Some(CtlState::Running));
+    started.fs.stop_ctl();
+    assert_eq!(started.fs.ctl_state(), Some(CtlState::Stopped));
+    started.fs.stop_ctl();
+    assert_eq!(started.fs.ctl_state(), Some(CtlState::Stopped), "a second stop changes nothing");
+    crash(started);
+}
+
 /// Wait up to the deadline until `f` is true.
 fn wait_for(what: &str, f: impl Fn() -> bool) {
     let t = Instant::now();
@@ -335,11 +355,10 @@ fn a_stop_with_no_shutdown_claims_no_more_requests() {
     wait_for("request 1 waits for the gate", || ctl.join(format!("{first}.running")).exists() && started.fs.test_gate_exclusive_waiters() > 0);
     let fs = std::sync::Arc::clone(&started.fs);
     let stopper = std::thread::spawn(move || fs.stop_ctl());
-    // The stop sets its signal before it joins; give it that moment.
-    // real time: fixed wait (#451): no API shows that stop_ctl has set its signal
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for("the stop set its signal", || started.fs.ctl_state() == Some(CtlState::Stopping));
     drop(gate);
     stopper.join().unwrap();
+    assert_eq!(started.fs.ctl_state(), Some(CtlState::Stopped));
     assert!(ctl.join(format!("{first}.res")).exists(), "request 1 got its reply");
     assert!(ctl.join(format!("{second}.req")).exists(), "request 2 was not claimed: {:?}", spool_files(&store));
     assert!(!ctl.join(format!("{second}.res")).exists(), "request 2 did not run");

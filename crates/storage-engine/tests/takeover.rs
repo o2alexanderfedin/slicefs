@@ -602,6 +602,7 @@ mod virtual_time {
             })
         };
         // A renewal that waits behind the tag call ends only when the gate opens.
+        // real time: watchdog: the bound of the wait for the renewal; the test fails on a false renewed
         let renewed = done_rx.recv_timeout(Duration::from_secs(10)).is_ok();
         let after = s.values.get(storage::Space::Branch, "b").unwrap().unwrap().1;
         gated.open_gate();
@@ -648,7 +649,7 @@ fn ids(boot: u8) -> HostIds {
 fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        // real time: fixed wait (watchdog): the bound of a hung test
+        // real time: watchdog: the bound of a hung test
         if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
             eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
             std::process::abort();

@@ -39,14 +39,18 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
 
+      # A PR run only reads a cache: an entry of a PR is visible only to that
+      # PR. The emulator job saves the entry on a run by hand on develop or
+      # main; it has the registry and most of the compiled dependencies.
       - name: Restore the build cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             labs/storage-lab/target
-          key: storage-lab-${{ hashFiles('labs/storage-lab/Cargo.toml', 'labs/storage-lab/crates/*/Cargo.toml') }}
-          restore-keys: storage-lab-
+          key: storage-lab-v2-${{ hashFiles('labs/storage-lab/Cargo.lock') }}
+          restore-keys: |
+            storage-lab-v2-
 
       - name: The lab is not a part of the product
         run: labs/storage-lab/scripts/check-isolation.sh
@@ -75,14 +79,18 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
 
+      # One entry for both servers and for each state of the dependencies.
+      # Only a run on develop or main saves it.
       - name: Restore the build cache
-        uses: actions/cache@v4
+        id: cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             labs/storage-lab/target
-          key: storage-lab-s3-${{ hashFiles('labs/storage-lab/Cargo.toml', 'labs/storage-lab/crates/*/Cargo.toml') }}
-          restore-keys: storage-lab-s3-
+          key: storage-lab-v2-${{ hashFiles('labs/storage-lab/Cargo.lock') }}
+          restore-keys: |
+            storage-lab-v2-
 
       # These two start and stop the server themselves.
       - name: Smoke of the client
@@ -101,3 +109,21 @@ jobs:
           trap 'labs/storage-lab/scripts/emulator.sh stop "${{ matrix.server }}"' EXIT
           eval "$settings"
           cargo test --manifest-path labs/storage-lab/Cargo.toml -p lab-s3-world --test emulator -- --ignored
+
+      # Keep the compiled dependencies, drop the build output of the lab
+      # crates and the unpacked registry sources (scripts/ci/cache-prune.py).
+      - name: Prepare the build cache for saving
+        id: prepare
+        if: success() && steps.cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+        run: |
+          cargo metadata --manifest-path labs/storage-lab/Cargo.toml --no-deps --format-version 1 --offline > "$RUNNER_TEMP/metadata.json"
+          python3 -I scripts/ci/cache-prune.py --metadata "$RUNNER_TEMP/metadata.json" --registry ~/.cargo/registry labs/storage-lab/target
+
+      - name: Save the build cache
+        if: success() && steps.prepare.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            labs/storage-lab/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}

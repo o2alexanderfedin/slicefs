@@ -1,0 +1,443 @@
+
+running 11 tests
+test long_run ... ignored, long run by hand: STRESS_THREADS STRESS_SECS STRESS_FILE_MIB STRESS_SEED STRESS_SERIALIZE STRESS_MODE STRESS_DROP_EVERY STRESS_DIRTY_LIMIT_KIB; use --release
+test s3_store_lock ... ignored, spike S3, by hand: S3_THREADS S3_FILE_MIB S3_SERIALIZE; use --release; run once without and once with --features lock-stats
+test s5_gate_fairness ... ignored, spike S5, by hand: S5_FILES S5_SECS S5_HOLD_MS; use --release
+test s6_small_fsync ... ignored, spike S6 in process (macOS numbers, no mount), by hand: S6_FILES; use --release
+test s7_budget_baseline ... ignored, spike S7 baseline: S7_THREADS S7_FILE_MIB S7_WRITE_MIB S7_COMMIT_SECS S7_SERIALIZE S7_FLUSHER S7_STORE_WAIT_MS; use --release
+test strict_gate_catches_a_request_without_the_gate - should panic ... ok <2.562s>
+test short_many_files ... ok <9.710s>
+test model_detects_planted_bug ... ok <11.045s>
+test crash_replay_matches_apply ... ok <11.935s>
+test short_one_file ... ok <14.928s>
+test serialize_off_target ... ok <15.817s>
+
+successes:
+
+---- strict_gate_catches_a_request_without_the_gate stdout ----
+
+thread 'strict_gate_catches_a_request_without_the_gate' (2085731) panicked at crates/chunk-store/src/sync.rs:258:17:
+lock rank violation: Cell/2 taken without the commit gate
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- short_many_files stdout ----
+STRESS seed=1797528840159423000 mode=many-files threads=4 serialize=true ops_per_thread=40 secs=-
+[17:34:02.698][FUSE] write: fh=5 ino=7 switches to overlay (offset=49152 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:02.698][FUSE] write: fh=6 ino=9 switches to overlay (offset=36864 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[17:34:02.698][FUSE] write: fh=8 ino=10 switches to overlay (offset=0 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:02.741][FUSE] write: fh=12 ino=11 switches to overlay (offset=53248 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[17:34:02.786][FUSE] write: fh=13 ino=15 switches to overlay (offset=8192 len=12288 expected=0 pending=8192 fresh=true overlap=true)
+[t=1797528842.935][rebase] ino=7 size=65536 free=8388608 cost_before=37056 taken=3/36864 rechunked=65536 base_read=4096 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528842.956][rebase] ino=11 size=61440 free=8388608 cost_before=24704 taken=2/24576 rechunked=47147 base_read=25070 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[17:34:02.997][FUSE] write: fh=16 ino=14 switches to overlay (offset=53248 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528842.998][rebase] ino=10 size=36864 free=8388608 cost_before=16448 taken=1/16384 rechunked=32768 base_read=20480 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[t=1797528843.695][commit-cut] begin_ms=0 relog_bytes=98304 relog_ms=0
+[t=1797528844.600][commit-cut] finish_ms=0 commit=1e2783f825204f6e23701ee2a422fccd91f5f4b96ff1c3c1a1bc58807860e23cec parent=1e11092907275f639b24baf2a0f0e9f64c30cadabbdb231a4382ba7b022a49cc5e
+[17:34:04.679][FUSE] write: fh=18 ino=19 switches to overlay (offset=40960 len=8192 expected=0 pending=12288 fresh=true overlap=true)
+[17:34:04.721][FUSE] write: fh=25 ino=16 switches to overlay (offset=16384 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[17:34:04.763][FUSE] write: fh=26 ino=22 switches to overlay (offset=16384 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528844.784][rebase] ino=19 size=49152 free=8388608 cost_before=12352 taken=1/12288 rechunked=16384 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[17:34:04.827][FUSE] write: fh=23 ino=24 switches to overlay (offset=8192 len=16384 expected=0 pending=24576 fresh=true overlap=true)
+[17:34:04.884][FUSE] write: fh=29 ino=19 switches to overlay (offset=0 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528844.885][rebase] ino=22 size=49152 free=8388608 cost_before=4160 taken=1/4096 rechunked=49152 base_read=45056 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=8.0
+[17:34:05.121][FUSE] write: fh=35 ino=22 switches to overlay (offset=49152 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528845.142][rebase] ino=22 size=57344 free=8388608 cost_before=8256 taken=1/8192 rechunked=39792 base_read=31600 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[17:34:05.224][FUSE] write: fh=39 ino=36 switches to overlay (offset=49152 len=8192 expected=0 pending=16384 fresh=true overlap=true)
+[t=1797528845.609][commit-cut] begin_ms=0 relog_bytes=270336 relog_ms=0
+[t=1797528846.740][commit-cut] finish_ms=0 commit=1ef5680388aa700ed2f07111881cb32b32dcedf5cf11c64c0db0e48c8b408a4e60 parent=1e2783f825204f6e23701ee2a422fccd91f5f4b96ff1c3c1a1bc58807860e23cec
+[t=1797528846.741][rebase] ino=16 size=28672 free=8388608 cost_before=12352 taken=1/12288 rechunked=15321 base_read=3033 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528846.743][rebase] ino=36 size=57344 free=8388608 cost_before=20544 taken=1/20480 rechunked=24576 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=0 splice_ms=0.0
+[17:34:06.770][FUSE] write: fh=44 ino=25 switches to overlay (offset=53248 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.791][FUSE] write: fh=45 ino=16 switches to overlay (offset=61440 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528846.792][rebase] ino=19 size=61440 free=8388608 cost_before=20608 taken=2/20480 rechunked=45915 base_read=25435 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[17:34:07.067][FUSE] write: fh=38 ino=35 switches to overlay (offset=49152 len=4096 expected=0 pending=32768 fresh=true overlap=true)
+[t=1797528847.126][rebase] ino=35 size=53248 free=8388608 cost_before=32896 taken=2/32768 rechunked=53248 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[17:34:07.231][FUSE] write: fh=51 ino=42 switches to overlay (offset=0 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528847.288][rebase] ino=42 size=57344 free=8388608 cost_before=12352 taken=1/12288 rechunked=57220 base_read=45056 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528847.354][rebase] ino=14 size=57344 free=8388608 cost_before=20608 taken=2/20480 rechunked=57344 base_read=33024 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528847.421][rebase] ino=16 size=65536 free=8388608 cost_before=4160 taken=1/4096 rechunked=39119 base_read=2255 reused_entries=3 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528847.441][rebase] ino=24 size=57344 free=8388608 cost_before=32896 taken=2/32768 rechunked=57344 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=0 splice_ms=0.0
+[t=1797528847.483][rebase] ino=15 size=57344 free=8388608 cost_before=53312 taken=1/53248 rechunked=57344 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=0 splice_ms=0.0
+[t=1797528847.521][rebase] ino=25 size=65536 free=8388608 cost_before=24704 taken=2/24576 rechunked=65536 base_read=4096 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528847.562][rebase] ino=9 size=61440 free=8388608 cost_before=16512 taken=2/16384 rechunked=61440 base_read=16384 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528847.951][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1797528848.763][commit-cut] finish_ms=0 commit=1e0cfa7fb50f9c7f6b2ae66ff6142367a1309b3cfd8b39e90c3c8bb3c10e35bd0b parent=1ef5680388aa700ed2f07111881cb32b32dcedf5cf11c64c0db0e48c8b408a4e60
+report mode=many-files (closed loop: no coordinated-omission correction)
+op=read n=109 p50_us=56.0 p99_us=202.0 p999_us=242.0 max_us=242.0
+op=write n=79 p50_us=312.8 p99_us=42172.4 p999_us=42172.4 max_us=42172.4
+op=fsync n=5 p50_us=41713.7 p99_us=86179.8 p999_us=86179.8 max_us=86179.8
+op=create n=37 p50_us=231.8 p99_us=37060.6 p999_us=37060.6 max_us=37060.6
+op=rename n=16 p50_us=131.2 p99_us=21889.0 p999_us=21889.0 max_us=21889.0
+op=unlink n=20 p50_us=191.2 p99_us=36143.1 p999_us=36143.1 max_us=36143.1
+op=open n=14 p50_us=32.3 p99_us=59.6 p999_us=59.6 max_us=59.6
+op=release n=51 p50_us=20447.2 p99_us=46497.8 p999_us=46497.8 max_us=46497.8
+op=lookup n=89 p50_us=11.7 p99_us=39.9 p999_us=39.9 max_us=39.9
+op=append n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=gate_wait n=420 p50_us=1.3 p99_us=9.4 p999_us=35.6 max_us=35.6
+op=gate_hold n=420 p50_us=103.2 p99_us=41844.7 p999_us=86245.4 max_us=86245.4
+op=commit_gate_wait n=3 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=commit_hold n=3 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=commit_total n=3 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+STRESS run mode=many-files ops=160 commits=3 virtual_ms=640
+max_inflight=1
+lock-stats off (build with --features lock-stats)
+STRESS commits mode=many-files ops=160 commits=3 want=3
+
+---- model_detects_planted_bug stdout ----
+STRESS seed=1797528840159360000 mode=one-file threads=1 serialize=true ops_per_thread=30 secs=-
+[17:34:02.522][FUSE] write: fh=2 ino=2 switches to overlay (offset=593920 len=61440 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528842.817][rebase] ino=2 size=4194304 free=8388608 cost_before=676992 taken=18/675840 rechunked=1376256 base_read=999910 reused_entries=10 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528842.997][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1797528843.906][commit-cut] finish_ms=0 commit=1eb1cc19a1aefbf92d9695dbf52d4e5cd6ccbb77f52d4ca2250e36bc79ac240fe5 parent=1e89bd7ba265b41013556a233792cbd88c14dcfda82943ecd028d15ac4f975625d
+[17:34:03.937][FUSE] write: fh=3 ino=2 switches to overlay (offset=0 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528843.949][rebase] ino=2 size=4194304 free=8388608 cost_before=4160 taken=1/4096 rechunked=32768 base_read=32768 reused_entries=164 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+STRESS seed=1797528843992648000 mode=many-files threads=1 serialize=true ops_per_thread=30 secs=-
+[17:34:05.584][FUSE] write: fh=6 ino=5 switches to overlay (offset=20480 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:05.585][FUSE] write: fh=7 ino=7 switches to overlay (offset=4096 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528845.610][rebase] ino=7 size=49152 free=8388608 cost_before=12352 taken=1/12288 rechunked=49152 base_read=36864 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528845.632][rebase] ino=5 size=65536 free=8388608 cost_before=24704 taken=2/24576 rechunked=65536 base_read=20480 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[17:34:05.652][FUSE] write: fh=9 ino=5 switches to overlay (offset=0 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528845.754][rebase] ino=5 size=65536 free=8388608 cost_before=28800 taken=2/28672 rechunked=65536 base_read=36864 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528846.097][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1797528846.916][commit-cut] finish_ms=0 commit=1e16146f72a12897fa603e2b5829f17a406af956ebf3338bbe26cd758eb4378ce7 parent=1e8d9d406e011ff3d6af5825ca44afd4857ad4a191e96d29d8cc7f86cf08ba59e4
+STRESS seed=1797528847104869000 mode=multi-handle threads=1 serialize=true ops_per_thread=30 secs=-
+[17:34:08.932][FUSE] write: fh=3 ino=2 switches to overlay (offset=2629632 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528849.324][rebase] ino=2 size=4195328 free=8388608 cost_before=46848 taken=12/46080 rechunked=427008 base_read=506393 reused_entries=24 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528849.448][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1797528850.093][commit-cut] finish_ms=0 commit=1efe5e9fdf25aa999bfc108ccaa7744eee51612313d9a591fa4104eac68422ed98 parent=1e9ea7b2daf369d019651e6a280f00d3116b9d179d1f974344d6ebc2de57f90349
+[17:34:10.119][FUSE] write: fh=5 ino=2 switches to overlay (offset=4195328 len=512 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528850.139][rebase] ino=2 size=4195840 free=8388608 cost_before=576 taken=1/512 rechunked=13899 base_read=13387 reused_entries=131 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+
+---- crash_replay_matches_apply stdout ----
+STRESS seed=1797528840159326000 mode=many-files threads=4 serialize=false ops_per_thread=timed secs=1
+[17:34:02.610][FUSE] write: fh=8 ino=9 switches to overlay (offset=28672 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:02.653][FUSE] write: fh=10 ino=8 switches to overlay (offset=12288 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528842.654][rebase] ino=8 size=57344 free=8388608 cost_before=8256 taken=1/8192 rechunked=57344 base_read=49152 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=28.0
+[17:34:02.654][FUSE] write: fh=11 ino=11 switches to overlay (offset=24576 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:02.675][FUSE] write: fh=15 ino=12 switches to overlay (offset=53248 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[17:34:02.675][FUSE] write: fh=16 ino=14 switches to overlay (offset=32768 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:02.698][FUSE] write: fh=19 ino=10 switches to overlay (offset=0 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:02.741][FUSE] write: fh=23 ino=18 switches to overlay (offset=28672 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528842.742][rebase] ino=12 size=65536 free=8388608 cost_before=8320 taken=2/8192 rechunked=13123 base_read=835 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=8.0
+[t=1797528842.744][rebase] ino=9 size=61440 free=8388608 cost_before=41152 taken=3/40960 rechunked=61440 base_read=12288 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[t=1797528842.744][rebase] ino=14 size=49152 free=8388608 cost_before=20608 taken=2/20480 rechunked=49152 base_read=20135 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[t=1797528842.744][rebase] ino=18 size=53248 free=8388608 cost_before=28800 taken=2/28672 rechunked=49859 base_read=24576 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[17:34:02.764][FUSE] write: fh=26 ino=13 switches to overlay (offset=20480 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[17:34:02.764][FUSE] write: fh=27 ino=8 switches to overlay (offset=45056 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528842.765][rebase] ino=11 size=40960 free=8388608 cost_before=32896 taken=2/32768 rechunked=40960 base_read=8192 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=8.0
+[t=1797528842.765][rebase] ino=13 size=57344 free=8388608 cost_before=4160 taken=1/4096 rechunked=32622 base_read=32513 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=16.0
+[t=1797528842.766][rebase] ino=10 size=49152 free=8388608 cost_before=16448 taken=1/16384 rechunked=32768 base_read=24576 reused_entries=3 reused_nodes=0 nodes_loaded=1 splice_ms=12.0
+[t=1797528842.766][rebase] ino=8 size=61440 free=8388608 cost_before=16448 taken=1/16384 rechunked=46899 base_read=30515 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[17:34:02.786][FUSE] write: fh=31 ino=9 switches to overlay (offset=12288 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[17:34:02.808][FUSE] write: fh=34 ino=11 switches to overlay (offset=16384 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:02.871][FUSE] write: fh=25 ino=16 switches to overlay (offset=12288 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528842.872][rebase] ino=11 size=40960 free=8388608 cost_before=16448 taken=1/16384 rechunked=32142 base_read=15758 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[17:34:02.976][FUSE] write: fh=29 ino=23 switches to overlay (offset=0 len=12288 expected=0 pending=20480 fresh=true overlap=true)
+[17:34:02.977][FUSE] write: fh=41 ino=26 switches to overlay (offset=8192 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528842.997][rebase] ino=23 size=36864 free=8388608 cost_before=24704 taken=2/24576 rechunked=36864 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[17:34:02.998][FUSE] write: fh=45 ino=30 switches to overlay (offset=4096 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528843.590][commit-cut] begin_ms=0 relog_bytes=143360 relog_ms=0
+[t=1797528844.473][commit-cut] finish_ms=0 commit=1e9dd2cd6b8a0dea30f76d04afcc266bdb39dcbba0f4b289b06ca66fcfa4dc08fe parent=1eaffeeb31471d9d7bcb01b0f968378559e55ddd37a742bb02148d7c67882035c0
+[17:34:04.474][FUSE] write: fh=49 ino=11 switches to overlay (offset=28672 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[17:34:04.494][FUSE] write: fh=51 ino=32 switches to overlay (offset=53248 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[17:34:04.495][FUSE] write: fh=52 ino=20 switches to overlay (offset=40960 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528844.558][rebase] ino=16 size=65536 free=8388608 cost_before=24704 taken=2/24576 rechunked=65536 base_read=8192 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[t=1797528844.658][rebase] ino=26 size=49152 free=8388608 cost_before=32896 taken=2/32768 rechunked=49152 base_read=17910 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=8.0
+[17:34:04.659][FUSE] write: fh=47 ino=24 switches to overlay (offset=4096 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528844.680][rebase] ino=11 size=40960 free=8388608 cost_before=8256 taken=1/8192 rechunked=16168 base_read=7976 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[17:34:04.701][FUSE] write: fh=60 ino=11 switches to overlay (offset=20480 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[17:34:04.721][FUSE] write: fh=64 ino=37 switches to overlay (offset=53248 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[17:34:04.722][FUSE] write: fh=65 ino=19 switches to overlay (offset=49152 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[17:34:04.784][FUSE] write: fh=66 ino=43 switches to overlay (offset=24576 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:04.784][FUSE] write: fh=63 ino=27 switches to overlay (offset=57344 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528844.785][rebase] ino=30 size=65536 free=8388608 cost_before=41088 taken=2/40960 rechunked=65536 base_read=18705 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=8.0
+[t=1797528844.827][rebase] ino=9 size=61440 free=8388608 cost_before=32896 taken=2/32768 rechunked=60948 base_read=36205 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=12.0
+[t=1797528844.827][rebase] ino=24 size=57344 free=8388608 cost_before=4160 taken=1/4096 rechunked=32768 base_read=36864 reused_entries=3 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[t=1797528844.827][rebase] ino=37 size=65536 free=8388608 cost_before=20608 taken=2/20480 rechunked=53022 base_read=40734 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[17:34:04.847][FUSE] write: fh=69 ino=40 switches to overlay (offset=32768 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528844.884][rebase] ino=19 size=65536 free=8388608 cost_before=12352 taken=1/12288 rechunked=32768 base_read=20480 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=8.0
+[17:34:04.884][FUSE] write: fh=74 ino=44 switches to overlay (offset=45056 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528844.884][rebase] ino=27 size=61440 free=8388608 cost_before=4160 taken=1/4096 rechunked=61440 base_read=4096 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[t=1797528844.973][rebase] ino=20 size=53248 free=8388608 cost_before=24704 taken=2/24576 rechunked=43391 base_read=22120 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[17:34:05.098][FUSE] write: fh=76 ino=37 switches to overlay (offset=0 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:05.098][FUSE] write: fh=78 ino=27 switches to overlay (offset=53248 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528845.099][rebase] ino=44 size=61440 free=8388608 cost_before=32896 taken=2/32768 rechunked=61440 base_read=28672 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[17:34:05.120][FUSE] write: fh=80 ino=33 switches to overlay (offset=20480 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:05.121][FUSE] write: fh=82 ino=51 switches to overlay (offset=24576 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528845.142][rebase] ino=33 size=40960 free=8388608 cost_before=16448 taken=1/16384 rechunked=40960 base_read=24576 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528845.142][rebase] ino=40 size=53248 free=8388608 cost_before=28736 taken=1/28672 rechunked=47670 base_read=2614 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528845.181][rebase] ino=37 size=65536 free=8388608 cost_before=16448 taken=1/16384 rechunked=65380 base_read=49152 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528845.223][rebase] ino=51 size=40960 free=8388608 cost_before=16448 taken=1/16384 rechunked=26611 base_read=6131 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528845.224][rebase] ino=11 size=40960 free=8388608 cost_before=20544 taken=1/20480 rechunked=32142 base_read=11662 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528845.224][rebase] ino=43 size=49152 free=8388608 cost_before=16448 taken=1/16384 rechunked=49152 base_read=32768 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528845.286][rebase] ino=32 size=61440 free=8388608 cost_before=24704 taken=2/24576 rechunked=51695 base_read=2543 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528845.354][rebase] ino=27 size=65536 free=8388608 cost_before=12352 taken=1/12288 rechunked=32768 base_read=20480 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+STRESS commits mode=many-files ops=250 commits=1 want=1
+[17:34:06.421][FUSE] write: fh=1 ino=16 switches to overlay (offset=12288 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.421][FUSE] write: fh=2 ino=34 switches to overlay (offset=32768 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.421][FUSE] write: fh=3 ino=35 switches to overlay (offset=32768 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.421][FUSE] write: fh=4 ino=9 switches to overlay (offset=4096 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.422][FUSE] write: fh=5 ino=26 switches to overlay (offset=8192 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.422][FUSE] write: fh=6 ino=28 switches to overlay (offset=45056 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.422][FUSE] write: fh=7 ino=29 switches to overlay (offset=4096 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.422][FUSE] write: fh=8 ino=30 switches to overlay (offset=4096 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.422][FUSE] write: fh=9 ino=31 switches to overlay (offset=45056 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.422][FUSE] write: fh=11 ino=11 switches to overlay (offset=28672 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.423][FUSE] write: fh=12 ino=32 switches to overlay (offset=53248 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528846.423][rebase] ino=28 size=53248 free=8388608 cost_before=8256 taken=1/8192 rechunked=20480 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.2
+[17:34:06.423][FUSE] write: fh=13 ino=20 switches to overlay (offset=40960 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528846.425][rebase] ino=16 size=65536 free=8388608 cost_before=24704 taken=2/24576 rechunked=65536 base_read=40960 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.6
+[t=1797528846.425][rebase] ino=31 size=61440 free=8388608 cost_before=16448 taken=1/16384 rechunked=28672 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.2
+[t=1797528846.426][rebase] ino=26 size=49152 free=8388608 cost_before=32896 taken=2/32768 rechunked=49152 base_read=17910 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.4
+[17:34:06.426][FUSE] write: fh=18 ino=24 switches to overlay (offset=4096 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528846.427][rebase] ino=29 size=57344 free=8388608 cost_before=32896 taken=2/32768 rechunked=57344 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.3
+[t=1797528846.428][rebase] ino=11 size=40960 free=8388608 cost_before=8256 taken=1/8192 rechunked=16168 base_read=7976 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.1
+[17:34:06.428][FUSE] write: fh=22 ino=11 switches to overlay (offset=20480 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.428][FUSE] write: fh=24 ino=37 switches to overlay (offset=53248 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.428][FUSE] write: fh=25 ino=19 switches to overlay (offset=49152 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.429][FUSE] write: fh=27 ino=43 switches to overlay (offset=24576 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.429][FUSE] write: fh=28 ino=27 switches to overlay (offset=57344 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528846.429][rebase] ino=30 size=65536 free=8388608 cost_before=41088 taken=2/40960 rechunked=65536 base_read=18705 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.4
+[t=1797528846.430][rebase] ino=9 size=61440 free=8388608 cost_before=32896 taken=2/32768 rechunked=60948 base_read=36205 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.4
+[t=1797528846.431][rebase] ino=24 size=57344 free=8388608 cost_before=4160 taken=1/4096 rechunked=32768 base_read=36864 reused_entries=3 reused_nodes=0 nodes_loaded=1 splice_ms=0.4
+[t=1797528846.431][rebase] ino=37 size=65536 free=8388608 cost_before=20608 taken=2/20480 rechunked=53022 base_read=40734 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.5
+[17:34:06.431][FUSE] write: fh=32 ino=40 switches to overlay (offset=32768 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528846.432][rebase] ino=19 size=65536 free=8388608 cost_before=12352 taken=1/12288 rechunked=32768 base_read=20480 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.2
+[17:34:06.433][FUSE] write: fh=35 ino=44 switches to overlay (offset=45056 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528846.433][rebase] ino=27 size=61440 free=8388608 cost_before=4160 taken=1/4096 rechunked=61440 base_read=4096 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.3
+[t=1797528846.434][rebase] ino=20 size=53248 free=8388608 cost_before=24704 taken=2/24576 rechunked=43391 base_read=22120 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.3
+[t=1797528846.434][rebase] ino=34 size=49152 free=8388608 cost_before=16448 taken=1/16384 rechunked=16384 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.1
+[t=1797528846.434][rebase] ino=35 size=45056 free=8388608 cost_before=12352 taken=1/12288 rechunked=12288 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.1
+[17:34:06.434][FUSE] write: fh=37 ino=37 switches to overlay (offset=0 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.434][FUSE] write: fh=38 ino=27 switches to overlay (offset=53248 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528846.435][rebase] ino=44 size=61440 free=8388608 cost_before=32896 taken=2/32768 rechunked=61440 base_read=28672 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.3
+[17:34:06.435][FUSE] write: fh=41 ino=33 switches to overlay (offset=20480 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:06.436][FUSE] write: fh=45 ino=51 switches to overlay (offset=24576 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528846.437][rebase] ino=33 size=40960 free=8388608 cost_before=16448 taken=1/16384 rechunked=40960 base_read=24576 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.3
+[t=1797528846.437][rebase] ino=40 size=53248 free=8388608 cost_before=28736 taken=1/28672 rechunked=47670 base_read=2614 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.6
+[t=1797528846.438][rebase] ino=37 size=65536 free=8388608 cost_before=16448 taken=1/16384 rechunked=65380 base_read=49152 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.6
+[t=1797528846.439][rebase] ino=51 size=40960 free=8388608 cost_before=16448 taken=1/16384 rechunked=26611 base_read=6131 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.2
+[t=1797528846.440][rebase] ino=11 size=40960 free=8388608 cost_before=20544 taken=1/20480 rechunked=32142 base_read=11662 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.2
+[t=1797528846.440][rebase] ino=43 size=49152 free=8388608 cost_before=16448 taken=1/16384 rechunked=49152 base_read=32768 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.3
+[t=1797528846.441][rebase] ino=32 size=61440 free=8388608 cost_before=24704 taken=2/24576 rechunked=51695 base_read=2543 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.3
+[t=1797528846.441][rebase] ino=27 size=65536 free=8388608 cost_before=12352 taken=1/12288 rechunked=32768 base_read=20480 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.2
+STRESS crash replay mode=many-files records=203 entries=36
+STRESS seed=1797528846916426000 mode=one-file threads=4 serialize=false ops_per_thread=timed secs=1
+[17:34:08.747][FUSE] write: fh=4 ino=2 switches to overlay (offset=2301952 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528849.931][commit-cut] begin_ms=0 relog_bytes=1863680 relog_ms=0
+[t=1797528850.697][commit-cut] finish_ms=0 commit=1eb233386a0ca30d96b25ca3b26209c2462c1bbd184a1acfca2a2b0aeaa1686d9c parent=1e290ddf6a78171f2ee0d980113ee14377dbc811f308f18a8d8fa1ab799f0445be
+[t=1797528851.418][rebase] ino=2 size=4194304 free=8388608 cost_before=2873472 taken=58/2854912 rechunked=3997696 base_read=1256803 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+STRESS commits mode=one-file ops=250 commits=1 want=1
+[17:34:11.937][FUSE] write: fh=1 ino=2 switches to overlay (offset=20480 len=36864 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528851.972][rebase] ino=2 size=4194304 free=8388608 cost_before=2873472 taken=58/2854912 rechunked=3997696 base_read=1256803 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=19.4
+STRESS crash replay mode=one-file records=123 entries=2
+
+---- short_one_file stdout ----
+STRESS seed=1797528840159527000 mode=one-file threads=4 serialize=true ops_per_thread=150 secs=-
+[17:34:02.581][FUSE] write: fh=3 ino=2 switches to overlay (offset=1556480 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528843.145][commit-cut] begin_ms=0 relog_bytes=1265664 relog_ms=0
+[t=1797528844.284][commit-cut] finish_ms=0 commit=1ec5697c67ee6f5be9f217daff7f0d0dd1ad356fd5f6abef2beda410c24aa8b146 parent=1e5b80f2bf8200dcdaab6676fb68e1dd1d4d6a647b424907cdd60f72f06d64ef8f
+[t=1797528845.248][commit-cut] begin_ms=0 relog_bytes=1982464 relog_ms=0
+[t=1797528845.631][commit-cut] finish_ms=0 commit=1ec5697c67ee6f5be9f217daff7f0d0dd1ad356fd5f6abef2beda410c24aa8b146 parent=-
+[t=1797528846.880][commit-cut] begin_ms=0 relog_bytes=2420736 relog_ms=0
+[t=1797528847.483][commit-cut] finish_ms=0 commit=1ec5697c67ee6f5be9f217daff7f0d0dd1ad356fd5f6abef2beda410c24aa8b146 parent=-
+[t=1797528848.929][commit-cut] begin_ms=0 relog_bytes=2732032 relog_ms=0
+[t=1797528849.491][commit-cut] finish_ms=0 commit=1ec5697c67ee6f5be9f217daff7f0d0dd1ad356fd5f6abef2beda410c24aa8b146 parent=-
+[t=1797528850.349][commit-cut] begin_ms=0 relog_bytes=3072000 relog_ms=0
+[t=1797528850.934][commit-cut] finish_ms=0 commit=1ec5697c67ee6f5be9f217daff7f0d0dd1ad356fd5f6abef2beda410c24aa8b146 parent=-
+[t=1797528851.562][commit-cut] begin_ms=0 relog_bytes=3354624 relog_ms=0
+[t=1797528851.808][commit-cut] finish_ms=0 commit=1ec5697c67ee6f5be9f217daff7f0d0dd1ad356fd5f6abef2beda410c24aa8b146 parent=-
+[t=1797528852.180][commit-cut] begin_ms=0 relog_bytes=3506176 relog_ms=0
+[t=1797528852.539][commit-cut] finish_ms=0 commit=1ec5697c67ee6f5be9f217daff7f0d0dd1ad356fd5f6abef2beda410c24aa8b146 parent=-
+[t=1797528853.082][commit-cut] begin_ms=0 relog_bytes=3674112 relog_ms=0
+[t=1797528853.258][commit-cut] finish_ms=0 commit=1ec5697c67ee6f5be9f217daff7f0d0dd1ad356fd5f6abef2beda410c24aa8b146 parent=-
+[t=1797528853.830][commit-cut] begin_ms=0 relog_bytes=3772416 relog_ms=0
+[t=1797528854.148][commit-cut] finish_ms=0 commit=1ec5697c67ee6f5be9f217daff7f0d0dd1ad356fd5f6abef2beda410c24aa8b146 parent=-
+[t=1797528854.250][rebase] ino=2 size=4194304 free=8388608 cost_before=3899136 taken=36/3854336 rechunked=4194304 base_read=339968 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528854.372][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1797528854.776][commit-cut] finish_ms=0 commit=1e4f7812acfe50a76842ba887b13ec0083e4b2e5134753f2fb2b39f42f45a49cbf parent=1ec5697c67ee6f5be9f217daff7f0d0dd1ad356fd5f6abef2beda410c24aa8b146
+report mode=one-file (closed loop: no coordinated-omission correction)
+op=read n=570 p50_us=30.6 p99_us=109.6 p999_us=451.1 max_us=451.1
+op=write n=363 p50_us=522.0 p99_us=57638.9 p999_us=105185.3 max_us=105185.3
+op=fsync n=30 p50_us=57638.9 p99_us=99680.3 p999_us=99680.3 max_us=99680.3
+op=create n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=rename n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=unlink n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=open n=4 p50_us=24.5 p99_us=46.1 p999_us=46.1 max_us=46.1
+op=release n=4 p50_us=14.5 p99_us=30031.9 p999_us=30031.9 max_us=30031.9
+op=lookup n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=append n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=gate_wait n=971 p50_us=1.6 p99_us=13.7 p999_us=391381.0 max_us=391381.0
+op=gate_hold n=971 p50_us=54.8 p99_us=63307.8 p999_us=105185.3 max_us=105185.3
+op=commit_gate_wait n=10 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=commit_hold n=10 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=commit_total n=10 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+STRESS run mode=one-file ops=600 commits=10 virtual_ms=2400
+max_inflight=1
+lock-stats off (build with --features lock-stats)
+STRESS commits mode=one-file ops=600 commits=10 want=10
+
+---- serialize_off_target stdout ----
+STRESS seed=1797528840159409000 mode=one-file threads=4 serialize=false ops_per_thread=timed secs=1
+[17:34:02.561][FUSE] write: fh=2 ino=2 switches to overlay (offset=1196032 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528842.998][commit-cut] begin_ms=0 relog_bytes=1089536 relog_ms=0
+[t=1797528844.075][commit-cut] finish_ms=0 commit=1e89bd01a4902c47e66c4675114d7312613b90489b88f4506d3c9270553cf8f18a parent=1e61fe57b02f8ca9388b2c66c244382fb3c36115a5369531cd5eac6c54de4c3b23
+[t=1797528844.906][commit-cut] begin_ms=0 relog_bytes=1794048 relog_ms=0
+[t=1797528845.311][commit-cut] finish_ms=0 commit=1e89bd01a4902c47e66c4675114d7312613b90489b88f4506d3c9270553cf8f18a parent=-
+[t=1797528846.398][commit-cut] begin_ms=0 relog_bytes=2424832 relog_ms=0
+[t=1797528846.880][commit-cut] finish_ms=0 commit=1e89bd01a4902c47e66c4675114d7312613b90489b88f4506d3c9270553cf8f18a parent=-
+[t=1797528848.243][commit-cut] begin_ms=0 relog_bytes=2785280 relog_ms=0
+[t=1797528848.784][commit-cut] finish_ms=0 commit=1e89bd01a4902c47e66c4675114d7312613b90489b88f4506d3c9270553cf8f18a parent=-
+[t=1797528848.804][rebase] ino=2 size=4194304 free=8388608 cost_before=2795968 taken=53/2785280 rechunked=3735552 base_read=1092851 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528849.100][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1797528849.889][commit-cut] finish_ms=0 commit=1ec3fb31e0560f8ccc0cfee692cdfd419915aa5b3192beafa24005e1645e6f1cb8 parent=1e89bd01a4902c47e66c4675114d7312613b90489b88f4506d3c9270553cf8f18a
+report mode=one-file (closed loop: no coordinated-omission correction)
+op=read n=242 p50_us=34.8 p99_us=257.7 p999_us=390.7 max_us=390.7
+op=write n=145 p50_us=36012.0 p99_us=119930.9 p999_us=120193.0 max_us=120193.0
+op=fsync n=8 p50_us=77856.8 p99_us=140771.3 p999_us=140771.3 max_us=140771.3
+op=create n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=rename n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=unlink n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=open n=4 p50_us=24.9 p99_us=52.2 p999_us=52.2 max_us=52.2
+op=release n=4 p50_us=16.9 p99_us=20283.4 p999_us=20283.4 max_us=20283.4
+op=lookup n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=append n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=gate_wait n=403 p50_us=0.8 p99_us=666894.3 p999_us=802160.6 max_us=802160.6
+op=gate_hold n=403 p50_us=60.8 p99_us=104202.2 p999_us=140771.3 max_us=140771.3
+op=commit_gate_wait n=5 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=commit_hold n=5 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=commit_total n=5 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+STRESS run mode=one-file ops=250 commits=5 virtual_ms=1000
+max_inflight=4
+lock-stats off (build with --features lock-stats)
+STRESS commits mode=one-file ops=250 commits=5 want=5
+STRESS seed=1797528850349597000 mode=many-files threads=4 serialize=false ops_per_thread=timed secs=1
+[17:34:11.562][FUSE] write: fh=5 ino=7 switches to overlay (offset=12288 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:11.564][FUSE] write: fh=12 ino=8 switches to overlay (offset=16384 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[17:34:11.564][FUSE] write: fh=13 ino=13 switches to overlay (offset=40960 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[17:34:11.564][FUSE] write: fh=14 ino=10 switches to overlay (offset=24576 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528851.589][rebase] ino=10 size=40960 free=8388608 cost_before=12352 taken=1/12288 rechunked=40960 base_read=28672 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=8.0
+[17:34:11.589][FUSE] write: fh=6 ino=11 switches to overlay (offset=32768 len=12288 expected=0 pending=20480 fresh=true overlap=true)
+[t=1797528851.589][rebase] ino=8 size=40960 free=8388608 cost_before=4160 taken=1/4096 rechunked=40960 base_read=36864 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[17:34:11.631][FUSE] write: fh=19 ino=10 switches to overlay (offset=16384 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528851.631][rebase] ino=13 size=65536 free=8388608 cost_before=20608 taken=2/20480 rechunked=32768 base_read=8192 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=8.0
+[17:34:11.674][FUSE] write: fh=17 ino=16 switches to overlay (offset=16384 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:11.674][FUSE] write: fh=20 ino=13 switches to overlay (offset=32768 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528851.674][rebase] ino=10 size=40960 free=8388608 cost_before=4160 taken=1/4096 rechunked=27564 base_read=24576 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[t=1797528851.695][rebase] ino=13 size=65536 free=8388608 cost_before=12352 taken=1/12288 rechunked=15470 base_read=8192 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=8.0
+[t=1797528851.695][rebase] ino=11 size=53248 free=8388608 cost_before=28736 taken=1/28672 rechunked=53248 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=0 splice_ms=4.0
+[17:34:11.695][FUSE] write: fh=24 ino=11 switches to overlay (offset=36864 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[17:34:11.696][FUSE] write: fh=28 ino=21 switches to overlay (offset=40960 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[17:34:11.718][FUSE] write: fh=30 ino=13 switches to overlay (offset=16384 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528851.739][rebase] ino=13 size=65536 free=8388608 cost_before=8256 taken=1/8192 rechunked=41911 base_read=49152 reused_entries=3 reused_nodes=0 nodes_loaded=1 splice_ms=12.0
+[t=1797528851.739][rebase] ino=7 size=57344 free=8388608 cost_before=28800 taken=2/28672 rechunked=47327 base_read=2271 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[t=1797528851.740][rebase] ino=16 size=53248 free=8388608 cost_before=16448 taken=1/16384 rechunked=42690 base_read=32768 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=20.0
+[17:34:11.741][FUSE] write: fh=40 ino=29 switches to overlay (offset=4096 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[17:34:11.829][FUSE] write: fh=43 ino=12 switches to overlay (offset=16384 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[17:34:11.829][FUSE] write: fh=44 ino=13 switches to overlay (offset=20480 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[17:34:11.830][FUSE] write: fh=25 ino=22 switches to overlay (offset=49152 len=16384 expected=0 pending=20480 fresh=true overlap=true)
+[17:34:11.871][FUSE] write: fh=27 ino=24 switches to overlay (offset=20480 len=8192 expected=0 pending=4096 fresh=true overlap=true)
+[17:34:11.893][FUSE] write: fh=53 ino=14 switches to overlay (offset=61440 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[17:34:11.914][FUSE] write: fh=55 ino=42 switches to overlay (offset=49152 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528851.914][rebase] ino=21 size=53248 free=8388608 cost_before=28800 taken=2/28672 rechunked=53248 base_read=24576 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[17:34:11.957][FUSE] write: fh=57 ino=26 switches to overlay (offset=36864 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[17:34:11.980][FUSE] write: fh=49 ino=38 switches to overlay (offset=32768 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528851.980][rebase] ino=14 size=65536 free=8388608 cost_before=4160 taken=1/4096 rechunked=33824 base_read=1056 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=12.0
+[17:34:11.981][FUSE] write: fh=56 ino=23 switches to overlay (offset=8192 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[17:34:11.981][FUSE] write: fh=36 ino=31 switches to overlay (offset=12288 len=16384 expected=0 pending=24576 fresh=true overlap=true)
+[17:34:11.981][FUSE] write: fh=61 ino=45 switches to overlay (offset=28672 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528851.981][rebase] ino=29 size=45056 free=8388608 cost_before=24704 taken=2/24576 rechunked=45056 base_read=20480 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=24.0
+[17:34:11.982][FUSE] write: fh=65 ino=29 switches to overlay (offset=40960 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528851.982][rebase] ino=13 size=65536 free=8388608 cost_before=24704 taken=2/24576 rechunked=45701 base_read=31895 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=12.0
+[17:34:11.982][FUSE] write: fh=67 ino=30 switches to overlay (offset=12288 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528851.982][rebase] ino=22 size=65536 free=8388608 cost_before=36992 taken=2/36864 rechunked=65536 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=16.0
+[17:34:11.983][FUSE] write: fh=68 ino=44 switches to overlay (offset=45056 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528852.024][rebase] ino=11 size=53248 free=8388608 cost_before=24640 taken=1/24576 rechunked=53248 base_read=28672 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528852.045][rebase] ino=38 size=45056 free=8388608 cost_before=12352 taken=1/12288 rechunked=18844 base_read=6556 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[17:34:12.045][FUSE] write: fh=70 ino=14 switches to overlay (offset=53248 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[17:34:12.045][FUSE] write: fh=72 ino=10 switches to overlay (offset=45056 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[17:34:12.066][FUSE] write: fh=74 ino=22 switches to overlay (offset=20480 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528852.066][rebase] ino=14 size=65536 free=8388608 cost_before=4160 taken=1/4096 rechunked=33824 base_read=29728 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[17:34:12.067][FUSE] write: fh=75 ino=48 switches to overlay (offset=0 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528852.088][rebase] ino=30 size=45056 free=8388608 cost_before=4160 taken=1/4096 rechunked=32768 base_read=36864 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=12.0
+[17:34:12.088][FUSE] write: fh=79 ino=35 switches to overlay (offset=57344 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[17:34:12.088][FUSE] write: fh=81 ino=38 switches to overlay (offset=40960 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528852.089][rebase] ino=22 size=65536 free=8388608 cost_before=4160 taken=1/4096 rechunked=12470 base_read=16322 reused_entries=5 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528852.089][rebase] ino=42 size=61440 free=8388608 cost_before=28800 taken=2/28672 rechunked=61440 base_read=20480 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528852.089][rebase] ino=38 size=53248 free=8388608 cost_before=12352 taken=1/12288 rechunked=13458 base_read=1170 reused_entries=4 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528852.089][rebase] ino=45 size=53248 free=8388608 cost_before=4160 taken=1/4096 rechunked=32768 base_read=36864 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528852.090][rebase] ino=24 size=28672 free=8388608 cost_before=8256 taken=1/8192 rechunked=28672 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=0 splice_ms=0.0
+[t=1797528852.090][rebase] ino=29 size=49152 free=8388608 cost_before=8256 taken=1/8192 rechunked=16384 base_read=8192 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528852.090][rebase] ino=48 size=40960 free=8388608 cost_before=28800 taken=2/28672 rechunked=40960 base_read=12288 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528852.091][rebase] ino=31 size=61440 free=8388608 cost_before=41152 taken=3/40960 rechunked=61440 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=0 splice_ms=0.0
+[t=1797528852.263][commit-cut] begin_ms=0 relog_bytes=77824 relog_ms=0
+[t=1797528852.694][commit-cut] finish_ms=0 commit=1e2d717e09ba7f8e8a567261c417fe16268b4c4e7f766c5a9fecc742804aa054d7 parent=1e168109daa3033d5d6d9f4e0462673e02a259fe8a240fada45d1d5f554f3a8fc4
+[t=1797528852.695][rebase] ino=26 size=53248 free=8388608 cost_before=16448 taken=1/16384 rechunked=53248 base_read=8192 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528852.695][rebase] ino=10 size=53248 free=8388608 cost_before=8256 taken=1/8192 rechunked=16799 base_read=4511 reused_entries=3 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528852.695][rebase] ino=35 size=61440 free=8388608 cost_before=4160 taken=1/4096 rechunked=28672 base_read=24576 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528852.696][rebase] ino=44 size=61440 free=8388608 cost_before=16448 taken=1/16384 rechunked=30077 base_read=9597 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528852.696][rebase] ino=12 size=24576 free=8388608 cost_before=8256 taken=1/8192 rechunked=24576 base_read=8192 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528852.696][rebase] ino=23 size=32768 free=8388608 cost_before=24640 taken=1/24576 rechunked=32768 base_read=8192 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528852.774][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1797528853.082][commit-cut] finish_ms=0 commit=1edeffe1dd950a6d488b69ab6f0aa5479a853c8758f76cfabed583e951949c333f parent=1e2d717e09ba7f8e8a567261c417fe16268b4c4e7f766c5a9fecc742804aa054d7
+report mode=many-files (closed loop: no coordinated-omission correction)
+op=read n=167 p50_us=45.0 p99_us=312.1 p999_us=601.6 max_us=601.6
+op=write n=114 p50_us=141.3 p99_us=62292.0 p999_us=66879.5 max_us=66879.5
+op=fsync n=5 p50_us=40796.2 p99_us=63471.6 p999_us=63471.6 max_us=63471.6
+op=create n=50 p50_us=105.6 p99_us=41680.9 p999_us=41680.9 max_us=41680.9
+op=rename n=32 p50_us=110.0 p99_us=66879.5 p999_us=66879.5 max_us=66879.5
+op=unlink n=17 p50_us=107.4 p99_us=23986.2 p999_us=23986.2 max_us=23986.2
+op=open n=31 p50_us=14.7 p99_us=44.0 p999_us=44.0 max_us=44.0
+op=release n=81 p50_us=350.2 p99_us=62455.8 p999_us=62455.8 max_us=62455.8
+op=lookup n=131 p50_us=6.1 p99_us=28.1 p999_us=37.8 max_us=37.8
+op=append n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=gate_wait n=628 p50_us=0.4 p99_us=3.1 p999_us=4.4 max_us=4.4
+op=gate_hold n=628 p50_us=68.7 p99_us=45580.3 p999_us=66879.5 max_us=66879.5
+op=commit_gate_wait n=2 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=commit_hold n=2 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=commit_total n=2 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+STRESS run mode=many-files ops=250 commits=2 virtual_ms=1000
+max_inflight=4
+lock-stats off (build with --features lock-stats)
+STRESS commits mode=many-files ops=250 commits=2 want=2
+STRESS seed=1797528853344712000 mode=multi-handle threads=4 serialize=false ops_per_thread=timed secs=2
+[17:34:14.232][FUSE] write: fh=6 ino=2 switches to overlay (offset=4194304 len=512 expected=0 pending=0 fresh=false overlap=false)
+[t=1797528854.777][commit-cut] begin_ms=0 relog_bytes=436224 relog_ms=0
+[t=1797528855.129][commit-cut] finish_ms=0 commit=1e080853b22a6f2f785d320babdc76b0251395b527468e01f7edc434692426e59c parent=1ef9db036a897178812d1bef55c3ca47a9a9a342318fe099bfd6ccf5120724021d
+[t=1797528855.256][commit-cut] begin_ms=0 relog_bytes=814592 relog_ms=0
+[t=1797528855.421][commit-cut] finish_ms=0 commit=1e080853b22a6f2f785d320babdc76b0251395b527468e01f7edc434692426e59c parent=-
+[t=1797528855.442][rebase] ino=2 size=4242944 free=8388608 cost_before=834416 taken=152/818688 rechunked=3816960 base_read=3331609 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1797528855.582][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1797528855.858][commit-cut] finish_ms=0 commit=1e7574a0dfc631831893df3254704b64717f90bfed385d55b2988cc197b620b01f parent=1e080853b22a6f2f785d320babdc76b0251395b527468e01f7edc434692426e59c
+report mode=multi-handle (closed loop: no coordinated-omission correction)
+op=read n=394 p50_us=20.5 p99_us=127.6 p999_us=536.1 max_us=536.1
+op=write n=205 p50_us=143.6 p99_us=58064.9 p999_us=58130.4 max_us=58130.4
+op=fsync n=11 p50_us=21495.8 p99_us=57671.7 p999_us=57671.7 max_us=57671.7
+op=create n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=rename n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=unlink n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=open n=12 p50_us=12.3 p99_us=33.5 p999_us=33.5 max_us=33.5
+op=release n=12 p50_us=7.0 p99_us=21250.0 p999_us=21250.0 max_us=21250.0
+op=lookup n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=append n=95 p50_us=105.9 p99_us=63012.9 p999_us=63012.9 max_us=63012.9
+op=gate_wait n=729 p50_us=0.4 p99_us=3.3 p999_us=4.9 max_us=4.9
+op=gate_hold n=729 p50_us=44.7 p99_us=42369.0 p999_us=63012.9 max_us=63012.9
+op=commit_gate_wait n=3 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=commit_hold n=3 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=commit_total n=3 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+STRESS run mode=multi-handle ops=500 commits=3 virtual_ms=2000
+max_inflight=4
+lock-stats off (build with --features lock-stats)
+STRESS commits mode=multi-handle ops=500 commits=3 want=3
+
+
+successes:
+    crash_replay_matches_apply
+    model_detects_planted_bug
+    serialize_off_target
+    short_many_files
+    short_one_file
+    strict_gate_catches_a_request_without_the_gate
+
+test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 15.82s
+

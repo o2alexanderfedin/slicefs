@@ -133,7 +133,7 @@ mod tests {
         let src = dir.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
         let store = dir.path().join("store");
-        crate::seed::run_seed(&app, &store, &src, None).unwrap();
+        crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
         (dir, store)
     }
 

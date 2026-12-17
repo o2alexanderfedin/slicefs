@@ -26,12 +26,20 @@ const S_IFLNK: u32 = 0o120_000;
 /// The files of the tracer tree.
 const FILES: usize = 2_000;
 
-/// The tree of the branch of this host in `store`, and the root key of the
-/// tree (equal trees have equal root keys).
+/// The name of the tag that each seed of these tests makes.
+const TAG: &str = "t";
+
+/// Make the new store `store` (`store create`).
+fn new_store(app: &slicefs::App, store: &Path) {
+    slicefs_cli::store_create::create(app, store, &slicefs_cli::store_create::Request::default()).expect("store create works");
+}
+
+/// The tree of the tag [`TAG`] in `store`, and the root key of the tree
+/// (equal trees have equal root keys).
 fn stored(app: &slicefs::App, store: &Path) -> (DictMetadataStore, slicefs_cli::content::Content, ObjectKey) {
-    let (io, commit) = slicefs_cli::open::store_io_read_branch(app, store, &common::branch()).expect("the branch opens");
+    let (io, commit) = slicefs_cli::open::store_io_read_tag(app, store, TAG, false).expect("the tag opens");
     let cs = Arc::clone(io.store());
-    let head = metadata::commit::read_head(&cs, &commit.expect("the seed made a commit")).expect("the head commit reads");
+    let head = metadata::commit::read_head(&cs, &commit).expect("the head commit reads");
     let meta = DictMetadataStore::load_from_root(Arc::new(Mutex::new(io)), &head.root).expect("the tree loads");
     (meta, cs, head.root)
 }
@@ -109,9 +117,11 @@ fn tracer_tree(dir: &Path) -> PathBuf {
     src
 }
 
-/// Seed `src` into the new store `store` with `jobs` workers.
+/// Make the new store `store` and seed `src` into it (the tag [`TAG`]) with
+/// `jobs` workers.
 fn seed_jobs(app: &slicefs::App, dir: &Path, store: &Path, src: &Path, jobs: usize) -> seed::SeedStats {
-    let opts = seed::SeedOptions { jobs: Some(jobs), scratch: Some(dir.join("scratch")), ..seed::SeedOptions::default() };
+    new_store(app, store);
+    let opts = seed::SeedOptions { name: TAG.to_owned(), jobs: Some(jobs), scratch: Some(dir.join("scratch")), ..seed::SeedOptions::default() };
     seed::run_seed_opts(app, store, src, &opts).expect("the seed works")
 }
 
@@ -179,7 +189,7 @@ fn flat_tree(dir: &Path, name: &str, n: usize) -> PathBuf {
     src
 }
 
-/// The root key of the branch of this host in `store`.
+/// The root key of the tag [`TAG`] in `store`.
 fn root_of(app: &slicefs::App, store: &Path) -> ObjectKey {
     stored(app, store).2
 }
@@ -224,8 +234,9 @@ fn a_slow_file_holds_at_most_2n_in_flight() {
         })),
         ..seed::SeedHooks::default()
     };
-    let opts = seed::SeedOptions { jobs: Some(JOBS), scratch: Some(dir.path().join("scratch")), hooks, ..seed::SeedOptions::default() };
+    let opts = seed::SeedOptions { name: TAG.to_owned(), jobs: Some(JOBS), scratch: Some(dir.path().join("scratch")), hooks, ..seed::SeedOptions::default() };
     let store = dir.path().join("held");
+    new_store(&app, &store);
     let stats = seed::run_seed_opts(&app, &store, &src, &opts).expect("the seed works");
 
     assert_eq!(held.load(Ordering::SeqCst), 1, "the first file was held");
@@ -260,7 +271,7 @@ fn a_file_error_stops_the_seed() {
         })),
         ..seed::SeedHooks::default()
     };
-    let opts = seed::SeedOptions { jobs: Some(JOBS), scratch: Some(dir.path().join("scratch")), hooks, ..seed::SeedOptions::default() };
+    let opts = seed::SeedOptions { name: TAG.to_owned(), jobs: Some(JOBS), scratch: Some(dir.path().join("scratch")), hooks, ..seed::SeedOptions::default() };
     let failed = |store: &Path, opts: &seed::SeedOptions| {
         ends.store(0, Ordering::SeqCst);
         let err = seed::run_seed_opts(&app, store, &src, opts).expect_err("the seed stops").to_string();
@@ -268,8 +279,9 @@ fn a_file_error_stops_the_seed() {
         assert_eq!(ends.load(Ordering::SeqCst), JOBS + 1, "the walk thread and every worker ended");
     };
 
-    // A new store: no ref.
+    // A new store (made by `store create`): no ref.
     let store = dir.path().join("new");
+    new_store(&app, &store);
     failed(&store, &opts);
     assert!(ref_names(&app, &store).is_empty(), "no ref: {:?}", ref_names(&app, &store));
 
@@ -278,6 +290,6 @@ fn a_file_error_stops_the_seed() {
     let store = dir.path().join("data");
     seed_jobs(&app, dir.path(), &store, &other, JOBS);
     let before = ref_names(&app, &store);
-    failed(&store, &seed::SeedOptions { name: Some("rel".into()), ..opts.clone() });
+    failed(&store, &seed::SeedOptions { name: "rel".to_owned(), ..opts.clone() });
     assert_eq!(ref_names(&app, &store), before, "no new tag");
 }

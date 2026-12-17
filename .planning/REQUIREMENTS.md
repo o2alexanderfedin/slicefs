@@ -1,115 +1,82 @@
-# Requirements: DedupFS (SliceFS)
+# Requirements: SliceFS milestone v2.7
 
-**Defined:** 2026-12-09
-**Milestone:** v2.6 Correctness, test quality and release publishing
-**Core Value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
+**Defined:** 2026-12-15
+**Core Value:** High-ratio data deduplication that works transparently as a real, daily-driver filesystem.
+**Milestone:** v2.7 Stable format, seed CLI and faster reads
 
-## v2.6 Requirements
+## v2.7 Requirements
 
-### Engine correctness (CORR)
+### Format stability (#156)
 
-- [x] **CORR-01**: A fork or an adopt (`open_branch_from`, `publish_from`) never loses a pack to the collector. A fork test stops the collector at each of the 5 race points of #325, and each later read of the new branch or tag returns the data, never `Corrupt`. (#325)
-- [x] **CORR-02**: A read-only mount of an `ro_compat` store writes a hold lease (a lease only, never data), so collectors on all machines respect it (owner, 2026-12-09: option 1 of #356; `ro_compat` then allows lease writes, a one-way format decision). A test with a collector on a second host shows no read error on the mount. (#356)
-- [x] **CORR-03**: The worker pool has a real upper bound below the 200 s submit and drain limits: `wait_step`, the busy-store retries, `flush_wal` and the commit gate read lock all have bounds whose sum is below the limit. A daemon on a slow disk that still makes progress does not abort. (#174, warning 1)
-- [x] **CORR-04**: A busy-store retry does not hold a worker thread while it waits. With `--workers 1`, the mount still answers other requests while one write waits on a busy store. (#174, warning 2)
-- [x] **CORR-05**: The Linux job of `ci.yml` has a job-level `timeout-minutes`, and the #174 info items are fixed or closed with a reason. (#174, warning 3 and info)
-- [x] **CORR-06**: A crashed machine remounts its own branch with no 15-minute wait. The Phase 41 fix is checked again by a test on `develop`, and #313 is closed with the evidence. (#313)
+- [x] **FMT-01**: A format-11 fixture store (made by `v2.6.0`: files, a tag, a branch, a pack) is checked in. CI mounts it read-only on each PR, and its file bytes and hashes match a stored manifest.
+- [x] **FMT-02**: A release that cannot read format 11 fails CI. Each format change after 11 comes with a read path or a conversion and a test against the fixture.
+- [x] **FMT-03**: `docs/design/store-format.md` has a "Stability" section (frozen format number 11, release `v2.6.0`, the promise). The README "preview" note is replaced with the promise.
 
-### Virtual time and test quality (VT)
+### Seed CLI (#623, #622)
 
-- [x] **VT-01**: Each wait and each time read in `slicefs` and `storage-engine` goes through the injected `Clock`. No `std::thread::sleep` and no `Instant::now` stay in their `src`, except a listed few with a reason. A manual test clock wakes sleepers when a test advances it. (#390)
-- [x] **VT-02**: `storage-s3` tests use `tokio::time::pause()` and `advance()` in place of real sleeps. (#390)
-- [x] **VT-03**: The tests in the #390 table run on the manual clock in process through `App`. A test stays on real time only when real processes, signals or a FUSE mount are its point, and then it waits for an event, not for a fixed time. (#390)
-- [x] **VT-04**: An in-process crash suite runs two `App` hosts on one store with a shared virtual clock, stops host A at a random point by a fault hook, lets host B take over, recover and run GC, and checks the data against the `crash_load` model. Each round has a seed and takes seconds; CI runs many seeds on each PR. (#388)
-- [x] **VT-05**: When VT-04 is in CI, the gate rule of #388 applies: the in-process suite runs in `ci.yml` on every PR, so lease, GC, journal, commit, shutdown, store-wiring and mount PRs run it as part of `gh pr checks`. `crash.yml` (both, 50 rounds) is optional before a merge (owner decision 2026-12-10); a green `crash.yml` run on `develop` is needed before each release. (#388)
-- [x] **VT-06**: No test checks one wall-clock sample against a tight limit. The 6 tests named in #332 use the virtual clock, counts or ratios over many runs, or a margin that a loaded runner meets (with the strict form `#[ignore]`d). 10 CI runs in a row on `develop` show none of them red. (#332)
+- [x] **CLI-01**: `seed` always makes a tag, and `--name` is required. Without `--name`, `seed` fails with a clear message. Only `root create` makes a branch.
+- [x] **CLI-02**: A repeated `seed` follows the table of #623: same name and same tree gives exit 0 and makes nothing; same name and another tree gives exit 1; another name and the same tree makes a new tag and prints a note on stderr.
+- [x] **CLI-03**: `seed` into a path with no store fails with `no store; run slicefs store create`. The transition warnings of `v2.6.1` are removed. The docs and the operator guide show the new commands.
+- [x] **CLI-04**: Idempotent seed. After `seed STORE SRC --name N` made tag N, each repeat of the same command changes nothing in the store (no new objects, refs or packs), exits 0, and prints the same text (no timestamps, run ids or timings in stdout or stderr). A test runs the command 3 times and compares runs 2 and 3 byte for byte, with the store file list.
 
-### GC policy and index memory (ARCH)
+### Read performance (#648)
 
-- [x] **ARCH-01**: The GC policy is a service of `App`: a `Collector` trait that gets only the engine's safe collect step, `AppBuilder::collector(...)`, a default with today's behavior, and a `NoCollector`. The mount's collector thread and `slicefs gc` use it; nothing calls `crate::collector` directly. Contract tests for each implementation and a mount test with `NoCollector`. (#389)
-- [x] **ARCH-02**: The chunk index RAM does not grow with the object count: a memory test at two store sizes shows the same peak within a fixed margin, and `benchmarks/index-bench` lookups are not slower than an agreed margin. (#227)
-- [x] **ARCH-03**: A note in `docs/research/` gives the measurements and a yes/no/later decision for each of the 3 sharding items of #230 (index shards, parallel GC walk, shards across nodes). (#230)
+- [ ] **READ-01**: Each FUSE READ is served from one batched plan: chunks are joined into 1-2 extents per pack, limited to the request plus one chunk. Target: about 24-32 syscalls and 3-4 copies per MiB.
+  **Status: partly met (Phase 54, PRs #652 and #660).** Met: one batched plan for each READ, at most 2 preads per pack per READ (54-04 test `at_most_two_preads_per_pack_per_read`). Not met: the 54-07 strace of a 256 MiB cold read gives 73.8 (random) and 72.9 (text) syscalls per MiB, target 24-32 (202.7 and 192.3 before). Copies per MiB: 3.14 for random (met) and 4.14 for text (0.14 above the target). The bound is the request plus one chunk only for sequential READs; a first, random or forked READ reads the request plus up to two chunks (54-REVIEW WR-02; IN-01 deferred). The numbers are recorded as measured, nothing was tuned. Owner call: accept as is, or open follow-up work.
+- [x] **READ-02**: Reply and extent buffers come from a `Buffers` pool injected through `App`, with a cap on idle bytes. A test shows that a reused buffer never returns bytes of another read.
+- [x] **READ-03**: The hash check runs in place (no `to_vec`), decompression writes into the reply buffer, and the reply is sent as an iovec.
+- [x] **READ-04**: A chunk larger than the request is decoded and checked once across READs, through a decoded-chunk slot.
+  **Status: met (Phase 55, PR #689).** `Slots` in `Buffers` (`crates/storage-engine/src/slots.rs`), one slot per inode (`crates/slicefs/src/filesystem.rs`, `InodeReader::slot`), used by `FileReader` (`crates/chunk-store/src/file.rs`). Tests at develop 997afe7b: chunk-store `read_slot` 16 passed, slicefs-cli `read_slot_tests` 10 and `follow_tests` 20 passed. Example counter: 8 READs inside one big chunk give 1 decode and 7 slot hits, also with `pools = off` (55-07).
+- [x] **READ-05**: The cold-read rows of `docs/research/io-performance.md` are measured again (3 rounds, 256 MiB, random and text, `pools` on and off) and recorded with ms/MiB and peak RSS.
+  **Status: met (Phase 55, PR #689).** Section 8.2b of `docs/research/io-performance.md` (Linux rows of 55-04, first macOS rows of 55-05, raw files in `research_notes/SliceFS IO performance/`). The target of about 1 ms/MiB is not met (2.3-3.8 ms/MiB on Linux). The rows are of the code before the 55-07 fixes.
 
-### Remote object-store layout (OBJ)
+### Virtual time (carried from v2.6)
 
-- [x] **OBJ-01**: Files smaller than the minimum chunk size go into immutable packs of about 8 MiB on the remote store, one zstd frame per entry, pack key = BLAKE3 of the pack. A chunk of at least `large_object_min` (default 1 MiB) keeps one object (a one-entry pack); smaller chunks go into packs. Every object is written with `If-None-Match: *`. (#281)
-- [x] **OBJ-02**: A seed, a tag and an explicit snapshot (`slicefs root commit --snapshot`) each have one metadata object with all tree nodes of the commit and a location table `blake3 → (pack, offset, length)`. A timed branch commit writes only its changed nodes, into packs by object kind. The tree stays content-addressed, so a diff between snapshots still works. (#281)
-- [x] **OBJ-03**: A small file that is already in a recent snapshot's location table is not packed again. The map is advisory: a missing entry stores a duplicate, never wrong bytes. (#281)
-- [x] **OBJ-04**: `seed` can write into an existing store as a new root and commit, and chunks files in parallel. (#281)
-- [x] **OBJ-05**: A read-only mount of one fixed commit from a remote store reads its metadata with one GET, takes no store lock, and uses kernel caching with no expiry. (#281)
-- [x] **OBJ-06**: A name can be given when a root is created or only at commit. (#281)
-- [x] **OBJ-07**: A `.tar` view of a snapshot gives the same bytes every time: an imported tar keeps its original headers, padding and end blocks; a tree from a directory uses a canonical tar writer. (#281)
-- [x] **OBJ-08**: The pack retention rule (open question of #281) is decided and written down before OBJ-01 ships. Decided 2026-12-11: O1 Freeze. A pack stays whole while a kept snapshot names it; the collector never moves or rewrites it. (#281)
-
-### Release publishing (REL)
-
-- [x] **REL-01**: Release binaries: a macOS universal binary (#179), static musl Linux binaries for x86_64 and aarch64 (#180), glibc Linux binaries for x86_64 and aarch64 with the minimum glibc stated (#181).
-- [x] **REL-02**: Each archive has the binary, README, shell completions and a man page (#190); `SHA256SUMS` covers all files (#182).
-- [x] **REL-03**: Release gates: the version check tag = `Cargo.toml` = `slicefs --version` (#184), `cargo audit` fails on a known advisory (#187), and the shipped binaries are tested, with a Linux mount smoke test of the release binary (#183).
-- [x] **REL-04**: Reports and supply chain: `safety-reports-vX.Y.Z.tar.gz` and `SAFETY-REPORT.md` (#186), a CycloneDX SBOM (#188), build provenance attestations (#189).
-- [x] **REL-05**: The release is created as a draft, all files are uploaded, then it is published; the release notes give changes, store format and runtime needs (#185), with benchmark results (#195).
-- [x] **REL-06**: Distribution: a Homebrew tap (#192), `.deb` and `.rpm` packages (#193), a Docker image (#194). The Homebrew formula is in the slicefs repository itself (owner, 2026-12-13); a user taps it with the full repository URL. The macOS binary ships unsigned, and the release notes give the `xattr -d com.apple.quarantine` command.
-- [x] **REL-07**: At the end of the milestone a real release is tagged and published from `main` through `release.yml` (owner, 2026-12-09). #178 is closed (#191 is moved out of it and stays open until 2027-11-18), and Product-readiness #162 and #163 are closed as duplicates.
-
-### Docs (DOCF)
-
-- [x] **DOCF-01**: Every stale line of #398 is fixed, and `python3 -I scripts/docs-check.py pages` passes. (#398)
+- [x] **VT-02**: `storage-s3` tests use `tokio::time::pause()` and `advance()` in place of real sleeps (#632).
+- [ ] **VT-03**: The tests in the #390 table run on the manual clock in process through `App`. A test stays on real time only when real processes, signals or a FUSE mount are its point, and then it waits for an event, not for a fixed time (#451, #466).
+  **Status: met except for open owner items (Phase 56, PR #653).** Met: the fixed waits of #451 (300 ms) and #466 (100 ms) are gone (56-01, 56-02); each file of the #390 table is on the manual clock through `App` or waits only for events (56-07 table); `scripts/time-inventory.sh --gate` fails on every fixed wait and reports `fixed-wait=0`. Open: (1) `lock_wait_rows.rs` stays on real time because the lock-stats recorder reads real time; the owner must accept or reject this exception (56-07, exception 1). (2) A `recv_timeout(300 ms)` check (a create must not end) is a fixed wait that the gate cannot see; it is not changed (56-REVIEW WR-01/WR-02). (3) The stress binary on the manual clock is slower than its baseline (18.54 s against 16.19 s, on a loaded host; 56 deferred item 2).
 
 ## Future Requirements
 
-- macOS signing and notarization (#191): deferred by the owner until 2027-11-18 (decided 2026-12-09). It needs an Apple Developer ID certificate and a notarization login.
-- Global dedup index of immutable files (#281 open question): only if measurements show that trees share much data.
-- Build the sharding items of #230 at their triggers (index RAM, GC time, multi-node work).
+- `FOPEN_KEEP_CACHE` on writable Linux mounts with a coherence suite (R2, IO doc 8.5 step 3).
+- Pool slices 3-6: request buffers in vendored fuser, `PackFiles` without the global mutex, `PackMaps`, `MemoryGovernor`.
+- Write path W0-W4.
+- #634 `--compression none` and a typed `Compression` API, #635.
+- Operator CLI items #624, #625, #626; bugs #607, #608.
 
 ## Out of Scope
 
-| Item | Reason |
-|------|--------|
-| Sharding pack files by ID | #230: it breaks write-order locality; only maps get shards |
-| crates.io publish | The build uses the patched `vendor/fuser` path dependency |
-| NVMe 2.0 backend, remote write log, S3 read cache, several mounts of one store (#92) | Later milestones (see PROJECT.md) |
+| Feature | Reason |
+|---------|--------|
+| A change to the hash check on read | Owner decision on the trust policy (IO doc 8.3 item 9) |
+| A new store format or log record | Format 11 is frozen; W4 is a one-way door for the owner |
+| Migration script (#155) | Deferred until users need it |
 
 ## Traceability
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| CORR-01 | Phase 44 | Complete |
-| CORR-02 | Phase 44 | Complete |
-| CORR-03 | Phase 44 | Complete |
-| CORR-04 | Phase 44 | Complete |
-| CORR-05 | Phase 44 | Complete |
-| CORR-06 | Phase 44 | Complete |
-| VT-01 | Phase 45 | Complete |
-| VT-02 | Phase 45 | Complete |
-| VT-03 | Phase 45 | Complete |
-| VT-04 | Phase 46 | Complete |
-| VT-05 | Phase 46 | Complete |
-| VT-06 | Phase 46 | Complete |
-| ARCH-01 | Phase 47 | Complete |
-| ARCH-02 | Phase 47 | Complete |
-| ARCH-03 | Phase 47 | Complete |
-| OBJ-01 | Phase 48 | Complete |
-| OBJ-02 | Phase 48 | Complete |
-| OBJ-03 | Phase 48 | Complete |
-| OBJ-04 | Phase 49 | Complete |
-| OBJ-05 | Phase 49 | Complete |
-| OBJ-06 | Phase 49 | Complete |
-| OBJ-07 | Phase 49 | Complete |
-| OBJ-08 | Phase 48 | Complete |
-| REL-01 | Phase 50 | Complete |
-| REL-02 | Phase 50 | Complete |
-| REL-03 | Phase 50 | Complete |
-| REL-04 | Phase 50 | Complete |
-| REL-05 | Phase 50 | Complete |
-| REL-06 | Phase 51 | Complete |
-| REL-07 | Phase 51 | Complete |
-| DOCF-01 | Phase 50 | Complete |
+| FMT-01 | Phase 52 | Complete |
+| FMT-02 | Phase 52 | Complete |
+| FMT-03 | Phase 52 | Complete |
+| CLI-01 | Phase 53 | Complete |
+| CLI-02 | Phase 53 | Complete |
+| CLI-03 | Phase 53 | Complete |
+| CLI-04 | Phase 53 | Complete |
+| READ-01 | Phase 54 | Partly met (syscall target missed: 73 vs 24-32 per MiB) |
+| READ-02 | Phase 54 | Complete |
+| READ-03 | Phase 54 | Complete |
+| READ-04 | Phase 55 | Complete |
+| READ-05 | Phase 55 | Complete |
+| VT-02 | Phase 56 | Complete |
+| VT-03 | Phase 56 | Met except open owner items (lock_wait_rows exception, one fixed recv_timeout) |
 
 **Coverage:**
-- v2.6 requirements: 31 total
-- Mapped to phases: 31 of 31
+- v2.7 requirements: 14 total
+- Mapped to phases: 14
 - Unmapped: 0
+- Complete: 12 of 14. Partly met: READ-01, VT-03 (owner decisions pending, see `.planning/v2.7-MILESTONE-AUDIT.md`).
 
 ---
-*Requirements defined: 2026-12-09*
-*Last updated: 2026-12-14 after Phase 51 (release v2.6.0); all 31 v2.6 requirements complete*
+*Requirements defined: 2026-12-15*
+*Last updated: 2026-12-16; all five phases merged (Phase 55: PR #689); milestone audit done, owner decisions pending for READ-01 and VT-03*

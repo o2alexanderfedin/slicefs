@@ -985,15 +985,15 @@ pub fn has_data(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool> {
     Ok(!engine.list_tags("", None, 1).map_err(engine_io)?.is_empty() || !engine.list_branches("", None, 1).map_err(engine_io)?.is_empty())
 }
 
-/// True when everything in the directory `store` is a directory that the engine
-/// makes when it opens a store (`pack`, `name`, `lease`, `gc`, `branch`,
-/// `moved`, `temp`, and `local` for the scratch space) and the store has no
-/// data ([`has_data`]). It is what a crash leaves between the first write of
+/// True when everything in the directory `store` is an entry that the engine
+/// makes when it opens a store (the directories `pack`, `name`, `lease`, `gc`,
+/// `branch`, `moved`, `temp`, `local` for the scratch space, and the lock file
+/// `lock-<space>` of each) and the store has no data ([`has_data`]). It is what a crash leaves between the first write of
 /// the header and its publish: the directory is new, and the same command may
 /// make the store in it. A directory with any other entry is somebody's own.
 pub fn only_engine_leftovers(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool> {
     // A prefix of a bucket has no folder entries: only the data counts.
-    if !crate::store_spec::StoreSpec::is_s3(store) && !crate::backend::dir::only_store_dirs(store)? {
+    if !crate::store_spec::StoreSpec::is_s3(store) && !crate::backend::dir::only_engine_entries(store)? {
         return Ok(false);
     }
     Ok(!has_data(app, store)?)
@@ -1152,9 +1152,12 @@ pub fn create_settings(app: &impl StoreOpener, store: &Path, hasher: &dyn Object
 }
 
 /// [`create`] with the header [`marker_with_salt`]`(hasher, profile, salt, node)`
-/// and the lines `lines` after it. The text is parsed before anything is
-/// written, so a bad line makes nothing.
-fn create_with(app: &impl StoreOpener, store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, lines: &[String]) -> std::io::Result<()> {
+/// and the lines `lines` after it (`slicefs store create` with its settings
+/// and the lines of `--format-line`). The text is parsed before anything is
+/// written, so a bad line makes nothing. As [`create`], it refuses with
+/// `AlreadyExists` when the tag exists, also when a parallel create wins the
+/// race: the caller then reads the header of the winner.
+pub(crate) fn create_with(app: &impl StoreOpener, store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, lines: &[String]) -> std::io::Result<()> {
     let known = hasher_by_tag(hasher.tag()).ok_or_else(|| refuse(format!("the hash {} is not a hash that this SliceFS knows", hasher.name())))?;
     let node = crate::content::random_bytes::<16>()?;
     let mut text = marker_with_salt(hasher, profile, salt, node);
@@ -1217,8 +1220,29 @@ pub fn create_copy(app: &impl StoreOpener, store: &Path, hasher: &'static dyn Ob
 /// last step of a copy. The tag is create-once; it names a small object, and
 /// the publish makes the objects of the front durable first.
 pub fn write_done(cs: &chunk_store::ChunkStore) -> std::io::Result<()> {
-    let id = cs.put(b"done\n").map_err(std::io::Error::other)?;
+    let id = cs.put(DONE_OBJECT).map_err(std::io::Error::other)?;
     cs.publish_tag(REHASH_DONE_TAG, id, K_CHUNK).map_err(std::io::Error::other)
+}
+
+/// The bytes of the object that the tag [`REHASH_DONE_TAG`] names.
+const DONE_OBJECT: &[u8] = b"done\n";
+
+/// True when the tag [`REHASH_DONE_TAG`] of the copy `store` is there and
+/// names the object of [`write_done`] with the hash `hasher` (the hash of the
+/// copy). A run that is killed while it publishes the tag leaves the tag in
+/// the lease of its branch. The next open of that branch ends the dead lease
+/// and makes the tag, with another commit than the one of the next
+/// [`write_done`]. That tag names the same object, so it is the done tag of
+/// the copy (#686).
+pub fn done_tag_of_rehash(app: &impl StoreOpener, store: &Path, hasher: &dyn ObjectHasher) -> std::io::Result<bool> {
+    if !has_engine_dirs(store) {
+        return Ok(false);
+    }
+    match open_bare(app, store)?.tag(REHASH_DONE_TAG) {
+        Ok(c) => Ok(c.kind == K_CHUNK && c.root == hasher.id(DONE_OBJECT)),
+        Err(storage_engine::Error::NotFound) => Ok(false),
+        Err(e) => Err(engine_io(e)),
+    }
 }
 
 fn already_exists(store: &Path) -> std::io::Error {
@@ -1916,6 +1940,33 @@ mod tests {
         for want in ALL {
             assert_eq!(decide(&app, d.path(), &h, want).unwrap(), Access::ReadWrite, "{want:?}");
         }
+    }
+
+    /// #686: a done tag that names the object of `write_done` is the done tag
+    /// of the copy, also when another run made it (another commit). No store,
+    /// no tag, a tag of another object, or the object of another hash is not.
+    #[test]
+    fn the_done_tag_of_rehash_names_the_done_object() {
+        let app = test_app();
+        let sha = &chunk_store::hash::Sha256;
+        let opts = || chunk_store::Options { hasher: sha, ..Default::default() };
+        let empty = tempfile::tempdir().unwrap();
+        assert!(!done_tag_of_rehash(&app, empty.path(), sha).unwrap(), "no store");
+
+        let d = tempfile::tempdir().unwrap();
+        let cs = chunk_store::ChunkStore::open(d.path(), opts()).unwrap();
+        assert!(!done_tag_of_rehash(&app, d.path(), sha).unwrap(), "no tag");
+        write_done(&cs).unwrap();
+        cs.close().unwrap();
+        assert!(done_tag_of_rehash(&app, d.path(), sha).unwrap());
+        assert!(!done_tag_of_rehash(&app, d.path(), DEFAULT_HASHER).unwrap(), "the object of another hash");
+
+        let other = tempfile::tempdir().unwrap();
+        let cs = chunk_store::ChunkStore::open(other.path(), opts()).unwrap();
+        let id = cs.put(b"not done\n").unwrap();
+        cs.publish_tag(REHASH_DONE_TAG, id, K_CHUNK).unwrap();
+        cs.close().unwrap();
+        assert!(!done_tag_of_rehash(&app, other.path(), sha).unwrap(), "a tag of another object");
     }
 
     /// A store that is no copy has no `rehash-of` line and is no target of a

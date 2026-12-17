@@ -26,6 +26,12 @@ use storage_engine::{Clock, SliceScope, SystemClock};
 /// An explicit `--workers` value may be higher.
 pub const DEFAULT_WORKERS_MAX: usize = 8;
 
+/// The most workers by default on macOS (FSKit). On a 32-CPU Mac, 4 clients
+/// on 256 MiB files (2026-12-15): against 1 worker, writes 1.16x at 2, 1.36x
+/// at 4 and 1.40x at 8 workers; reads 1.19x to 1.23x from 2 workers on; the
+/// peak memory did not grow. 8 workers add 3 % over 4, so the cap is 4.
+pub const DEFAULT_WORKERS_MAX_MACOS: usize = 4;
+
 /// The longest time that `submit` waits for space in the queue with no
 /// progress of the workers; then the daemon aborts. A slot frees only when a
 /// job ends, so a full queue with no progress for this long means that the
@@ -262,19 +268,25 @@ pub fn install_abort_hook() {
 }
 
 /// The default worker count for `cpus` CPUs: half, at least 1 and at most
-/// `DEFAULT_WORKERS_MAX`.
-pub fn workers_for_cpus(cpus: usize) -> usize {
-    (cpus / 2).clamp(1, DEFAULT_WORKERS_MAX)
+/// `max`.
+pub fn workers_for_cpus(cpus: usize, max: usize) -> usize {
+    (cpus / 2).clamp(1, max)
 }
 
-/// The worker count when `--workers` is not given: 1 on macOS, else
-/// `workers_for_cpus` of the available parallelism (1 if it is not known).
-pub fn default_workers() -> usize {
+/// The cap of the default worker count on this platform:
+/// `DEFAULT_WORKERS_MAX_MACOS` on macOS, else `DEFAULT_WORKERS_MAX`.
+pub fn default_workers_max() -> usize {
     if cfg!(target_os = "macos") {
-        1
+        DEFAULT_WORKERS_MAX_MACOS
     } else {
-        std::thread::available_parallelism().map_or(1, |n| workers_for_cpus(n.get()))
+        DEFAULT_WORKERS_MAX
     }
+}
+
+/// The worker count when `--workers` is not given: `workers_for_cpus` of the
+/// available parallelism (1 if it is not known) with the platform cap.
+pub fn default_workers() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| workers_for_cpus(n.get(), default_workers_max()))
 }
 
 struct Queued {
@@ -300,6 +312,8 @@ struct Shared {
     max_bytes: usize,
     queue_now: AtomicUsize,
     queue_max: AtomicUsize,
+    /// Submits that wait now for room in the queue.
+    submits_waiting: AtomicUsize,
     jobs: AtomicU64,
     jobs_per_worker: Vec<AtomicU64>,
     max_weight: AtomicUsize,
@@ -348,6 +362,23 @@ impl fmt::Display for PoolStats {
             self.queue_max,
             per.join(",")
         )
+    }
+}
+
+/// Counts a submit in its wait for room (`Shared::submits_waiting`) until
+/// it is dropped (every exit of the wait).
+struct SubmitWaiting<'a>(&'a AtomicUsize);
+
+impl<'a> SubmitWaiting<'a> {
+    fn enter(n: &'a AtomicUsize) -> Self {
+        n.fetch_add(1, Ordering::Relaxed);
+        SubmitWaiting(n)
+    }
+}
+
+impl Drop for SubmitWaiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -401,6 +432,7 @@ impl Pool {
             max_bytes: bytes,
             queue_now: AtomicUsize::new(0),
             queue_max: AtomicUsize::new(0),
+            submits_waiting: AtomicUsize::new(0),
             jobs: AtomicU64::new(0),
             jobs_per_worker: (0..n).map(|_| AtomicU64::new(0)).collect(),
             max_weight: AtomicUsize::new(0),
@@ -440,7 +472,10 @@ impl Pool {
         let mut last_warn = start;
         let mut q = s.lock();
         let scope = SliceScope::new(&*s.clock);
+        // A test sees this submit in the wait (`test_submits_waiting`).
+        let mut waiting = None;
         while !(q.jobs.is_empty() || (q.jobs.len() < s.slots && q.bytes.saturating_add(weight) <= s.max_bytes)) {
+            waiting.get_or_insert_with(|| SubmitWaiting::enter(&s.submits_waiting));
             let (verdict, now) = watch.check_now(&*s.clock, &s.progress, self.submit_wait);
             if verdict == Verdict::Abort {
                 eprintln!(
@@ -456,6 +491,7 @@ impl Pool {
             q = s.not_full.wait_timeout(q, scope.slice(watch.left(now, self.submit_wait)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
         }
         drop(scope);
+        drop(waiting);
         q.jobs.push_back(Queued { job, weight, submitted: start });
         q.bytes += weight;
         let n = q.jobs.len();
@@ -463,6 +499,11 @@ impl Pool {
         s.queue_max.fetch_max(n, Ordering::Relaxed);
         drop(q);
         s.not_empty.notify_one();
+    }
+
+    /// Test hook: the submits that wait now for room in the queue.
+    pub fn test_submits_waiting(&self) -> usize {
+        self.shared.submits_waiting.load(Ordering::Relaxed)
     }
 
     /// The counters now.
@@ -672,19 +713,25 @@ mod tests {
     #[test]
     fn workers_for_cpus_halves_and_clamps() {
         for (cpus, n) in [(1, 1), (2, 1), (3, 1), (4, 2), (16, 8), (32, 8)] {
-            assert_eq!(workers_for_cpus(cpus), n, "{cpus} CPUs");
+            assert_eq!(workers_for_cpus(cpus, DEFAULT_WORKERS_MAX), n, "{cpus} CPUs");
+        }
+        for (cpus, n) in [(1, 1), (3, 1), (4, 2), (8, 4), (32, 4)] {
+            assert_eq!(workers_for_cpus(cpus, DEFAULT_WORKERS_MAX_MACOS), n, "{cpus} CPUs, macOS cap");
         }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn default_workers_is_one_on_macos() {
-        assert_eq!(default_workers(), 1);
+    fn default_workers_is_capped_at_four_on_macos() {
+        assert_eq!(default_workers_max(), DEFAULT_WORKERS_MAX_MACOS);
+        let n = default_workers();
+        assert!((1..=DEFAULT_WORKERS_MAX_MACOS).contains(&n), "default {n}");
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn default_workers_is_in_range() {
+        assert_eq!(default_workers_max(), DEFAULT_WORKERS_MAX);
         let n = default_workers();
         assert!((1..=DEFAULT_WORKERS_MAX).contains(&n), "default {n}");
     }
@@ -772,10 +819,12 @@ mod loom_tests {
 mod proofs {
     use super::*;
 
-    // Bound: none (any usize CPU count).
+    // Bound: none (any usize CPU count, any cap of at least 1).
     #[kani::proof]
     fn workers_for_cpus_in_range() {
-        let n = workers_for_cpus(kani::any());
-        assert!((1..=DEFAULT_WORKERS_MAX).contains(&n));
+        let max: usize = kani::any();
+        kani::assume(max >= 1);
+        let n = workers_for_cpus(kani::any(), max);
+        assert!((1..=max).contains(&n));
     }
 }

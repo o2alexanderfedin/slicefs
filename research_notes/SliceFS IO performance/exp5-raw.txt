@@ -1,0 +1,31 @@
+ROW r=1 corpus=rand cfg=direct cold128k=567.4 cold1M=1375.2 warm1M=6924.8
+ROW r=1 corpus=rand cfg=ctx cold128k=485.0 cpu_cold128k=2.9 cold1M=643.1 cpu_cold1M=2.1 warm1M=735.2 cpu_warm=1.7 hwm=81
+ROW r=1 corpus=rand cfg=keepcache cold128k=392.2 cpu_cold128k=3.4 cold1M=571.4 cpu_cold1M=2.4 warm1M=4800.5 cpu_warm=0.0 hwm=81
+ROW r=1 corpus=rand cfg=nullread cold128k=2390.7 cpu_cold128k=0.4 cold1M=2562.0 cpu_cold1M=0.4 warm1M=2113.5 cpu_warm=0.4 hwm=80
+ROW r=1 corpus=rand cfg=base cold128k=148.9 cpu_cold128k=10.3 cold1M=392.9 cpu_cold1M=3.9 warm1M=726.2 cpu_warm=1.9 hwm=81
+ROW r=1 corpus=text cfg=direct cold128k=1573.9 cold1M=3460.0 warm1M=7845.8
+ROW r=1 corpus=text cfg=ctx cold128k=337.2 cpu_cold128k=4.3 cold1M=356.4 cpu_cold1M=3.9 warm1M=356.1 cpu_warm=3.9 hwm=80
+ROW r=1 corpus=text cfg=keepcache cold128k=224.3 cpu_cold128k=7.3 cold1M=344.5 cpu_cold1M=4.3 warm1M=5510.5 cpu_warm=0.0 hwm=81
+ROW r=1 corpus=text cfg=nullread cold128k=2401.8 cpu_cold128k=0.4 cold1M=2402.8 cpu_cold1M=0.4 warm1M=2174.6 cpu_warm=0.4 hwm=81
+ROW r=1 corpus=text cfg=base cold128k=251.1 cpu_cold128k=6.0 cold1M=268.1 cpu_cold1M=5.5 warm1M=224.7 cpu_warm=6.8 hwm=81
+ROW r=2 corpus=rand cfg=direct cold128k=2463.8 cold1M=2990.3 warm1M=6980.6
+ROW r=2 corpus=rand cfg=keepcache cold128k=465.4 cpu_cold128k=2.9 cold1M=616.2 cpu_cold1M=2.2 warm1M=5693.7 cpu_warm=0.0 hwm=81
+ROW r=2 corpus=rand cfg=nullread cold128k=2569.6 cpu_cold128k=0.4 cold1M=2573.8 cpu_cold1M=0.3 warm1M=2231.9 cpu_warm=0.4 hwm=81
+ROW r=2 corpus=rand cfg=base cold128k=452.9 cpu_cold128k=3.2 cold1M=600.4 cpu_cold1M=2.5 warm1M=663.1 cpu_warm=2.1 hwm=80
+ROW r=2 corpus=rand cfg=ctx cold128k=497.8 cpu_cold128k=2.8 cold1M=615.8 cpu_cold1M=2.2 warm1M=740.1 cpu_warm=1.8 hwm=80
+ROW r=2 corpus=text cfg=direct cold128k=3396.5 cold1M=3197.4 warm1M=7017.4
+ROW r=2 corpus=text cfg=keepcache cold128k=350.4 cpu_cold128k=4.1 cold1M=368.2 cpu_cold1M=3.9 warm1M=5524.2 cpu_warm=0.0 hwm=81
+ROW r=2 corpus=text cfg=nullread cold128k=2347.6 cpu_cold128k=0.4 cold1M=2432.5 cpu_cold1M=0.4 warm1M=1957.7 cpu_warm=0.3 hwm=81
+ROW r=2 corpus=text cfg=base cold128k=251.5 cpu_cold128k=6.0 cold1M=245.8 cpu_cold1M=6.0 warm1M=250.2 cpu_warm=6.1 hwm=81
+ROW r=2 corpus=text cfg=ctx cold128k=334.2 cpu_cold128k=4.3 cold1M=354.9 cpu_cold1M=4.0 warm1M=355.8 cpu_warm=3.9 hwm=80
+ROW r=3 corpus=rand cfg=direct cold128k=3368.3 cold1M=3325.8 warm1M=6964.0
+ROW r=3 corpus=rand cfg=nullread cold128k=1440.6 cpu_cold128k=0.5 cold1M=2442.6 cpu_cold1M=0.3 warm1M=1187.9 cpu_warm=0.5 hwm=81
+ROW r=3 corpus=rand cfg=base cold128k=323.9 cpu_cold128k=4.3 cold1M=430.9 cpu_cold1M=3.1 warm1M=456.9 cpu_warm=2.7 hwm=81
+ROW r=3 corpus=rand cfg=ctx cold128k=277.9 cpu_cold128k=5.5 cold1M=371.4 cpu_cold1M=4.1 warm1M=716.3 cpu_warm=1.8 hwm=80
+ROW r=3 corpus=rand cfg=keepcache cold128k=449.5 cpu_cold128k=3.1 cold1M=594.2 cpu_cold1M=2.4 warm1M=5041.4 cpu_warm=0.0 hwm=81
+ROW r=3 corpus=text cfg=direct cold128k=3393.0 cold1M=3028.4 warm1M=6974.0
+ROW r=3 corpus=text cfg=nullread cold128k=2286.0 cpu_cold128k=0.4 cold1M=2474.0 cpu_cold1M=0.3 warm1M=2088.2 cpu_warm=0.4 hwm=81
+ROW r=3 corpus=text cfg=base cold128k=250.0 cpu_cold128k=6.1 cold1M=250.8 cpu_cold1M=6.0 warm1M=260.8 cpu_warm=5.7 hwm=81
+ROW r=3 corpus=text cfg=ctx cold128k=336.6 cpu_cold128k=4.3 cold1M=320.0 cpu_cold1M=4.5 warm1M=354.5 cpu_warm=4.1 hwm=80
+ROW r=3 corpus=text cfg=keepcache cold128k=338.1 cpu_cold128k=4.3 cold1M=362.6 cpu_cold1M=3.9 warm1M=5729.6 cpu_warm=0.0 hwm=80
+done

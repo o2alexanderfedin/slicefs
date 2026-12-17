@@ -1,11 +1,15 @@
 #!/bin/bash
 # Run pjdfstest (POSIX compliance suite) against a SliceFS mount, as root.
 # Usage: pjdfstest.sh <slicefs-binary>   (inside the Docker container)
+. "$(dirname "$0")/seed-flow.sh"
+# The store is made by store create, the tag base by seed, and the branch main
+# by root clone; the mounts with no --branch use main.
+export SLICEFS_BRANCH=main
 B=$1; R=/tmp/pjd; rm -rf $R; mkdir -p $R/src $R/m
 apt-get install -y -q autoconf automake >/dev/null 2>&1 || { apt-get update -q >/dev/null; apt-get install -y -q autoconf automake >/dev/null; }
 git clone -q --depth 1 https://github.com/pjd/pjdfstest.git /opt/pjdfstest && cd /opt/pjdfstest \
   && autoreconf -ifs >/dev/null 2>&1 && ./configure -q >/dev/null && make -s pjdfstest >/dev/null 2>&1 || { echo "pjdfstest build failed"; exit 1; }
-echo s > $R/src/s.txt; $B seed $R/store $R/src >/dev/null
+echo s > $R/src/s.txt; seed_flow "$B" $R/store $R/src base main >/dev/null
 $B mount --store $R/store ${SLICEFS_WORKERS:+--workers $SLICEFS_WORKERS} --allow-other $R/m </dev/null >$R/mount.log 2>&1 & MP=$!
 for i in $(seq 20); do mountpoint -q $R/m && break; sleep .5; done
 mountpoint -q $R/m || { echo NOT MOUNTED; tail $R/mount.log; exit 1; }

@@ -39,7 +39,7 @@ fn slicefs(cwd: &Path, args: &[&str]) -> Output {
             child.kill().expect("stop the child by its PID");
             break;
         }
-        // real time: fixed wait (other-process): the pause of a poll for the end of the slicefs child process
+        // real time: event poll: the end of the slicefs child process
         std::thread::sleep(Duration::from_millis(20));
     }
     child.wait_with_output().expect("output")
@@ -53,7 +53,7 @@ fn commands(store: &str, dir: &Path) -> Vec<Vec<String>> {
     let each: Vec<Vec<&str>> = vec![
         vec!["mount", &mp, "--store", store],
         vec!["unmount", &mp, "--store", store],
-        vec!["seed", store, &src],
+        vec!["seed", "--name", "x", store, &src],
         vec!["gc", store],
         vec!["rehash", store, &other],
         vec!["rehash", &other, store],

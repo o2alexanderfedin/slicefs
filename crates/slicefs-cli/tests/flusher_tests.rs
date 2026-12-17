@@ -63,7 +63,7 @@ fn fresh_fs() -> (SliceFsFilesystem, TempDir, Arc<ManualClock>) {
 fn watchdog(limit: Duration) -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        // real time: fixed wait (watchdog): the real-time bound of a test that hangs
+        // real time: watchdog: the real-time bound of a test that hangs
         if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
             eprintln!("FLUSHER watchdog: no finish after {} s", limit.as_secs());
             std::process::abort();
@@ -85,6 +85,59 @@ fn wait_until(limit: Duration, f: impl Fn() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(5));
     }
     true
+}
+
+/// The limit of the waits of [`Events`] in a test with the 60 s watchdog.
+/// It is 10 s shorter than the watchdog, so a slow event fails with a named
+/// assert, and the watchdog does not abort the test binary (which loses the
+/// results of the other tests).
+const EVENT_LIMIT: Duration = Duration::from_secs(50);
+
+/// The waits of one test for an event behind real CPU and I/O time (the
+/// sync of a commit before its gate wait, the splice of a step), which has
+/// no short bound on a loaded machine (#471, #665). All waits of the test
+/// end at one time, [`EVENT_LIMIT`] after [`Events::start`], which the test
+/// calls right after its watchdog: waits one after the other do not add up
+/// to more than the watchdog.
+#[derive(Clone, Copy)]
+struct Events(Instant);
+
+impl Events {
+    fn start() -> Events {
+        Events(Instant::now() + EVENT_LIMIT)
+    }
+
+    /// The time to the end of the waits.
+    fn left(self) -> Duration {
+        self.0.saturating_duration_since(Instant::now())
+    }
+
+    /// Waits until `f` is true; at the end of the waits, a failed assert
+    /// that names `what`.
+    fn wait_for(self, what: &str, f: impl Fn() -> bool) {
+        while !f() {
+            assert!(Instant::now() < self.0, "{what}: not in the {EVENT_LIMIT:?} of the event waits of the test");
+            // real time: event poll: a condition that another thread makes true
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The next value of `rx`; at the end of the waits, or when the sender
+    /// dropped, a failed assert that names `what`.
+    fn recv<T>(self, rx: &mpsc::Receiver<T>, what: &str) -> T {
+        rx.recv_timeout(self.left()).unwrap_or_else(|e| panic!("{what}: {e} (the event waits of the test end after {EVENT_LIMIT:?})"))
+    }
+
+    /// The park of a hook: waits until `go` sends or drops (each test drops
+    /// it at its end, also on a failed assert). At the end of the waits, a
+    /// panic that names `what`: a park never ends by itself, since a step or
+    /// a commit that goes on during a slow event breaks the order that the
+    /// test checks.
+    fn park(self, go: &mpsc::Receiver<()>, what: &str) {
+        if let Err(mpsc::RecvTimeoutError::Timeout) = go.recv_timeout(self.left()) {
+            panic!("{what}: the test sent no go in the {EVENT_LIMIT:?} of its event waits");
+        }
+    }
 }
 
 /// Stops the flusher when the scope ends. On a failed assert it also lifts
@@ -299,6 +352,7 @@ fn the_flusher_lowers_the_total() {
         "the freed bytes are the drop of the cost of A"
     );
     assert!(fs.steps_line().starts_with("steps: save_steps="), "{}", fs.steps_line());
+    assert!(fs.pools_line().starts_with("pools: compress hits="), "{}", fs.pools_line());
     a.check(&fs, "handles open");
     b.check(&fs, "handles open");
     a.release(&fs);
@@ -709,6 +763,7 @@ fn a_stop_with_a_lock_held_panics() {
 #[test]
 fn a_queued_commit_is_seen() {
     let _dog = watchdog(Duration::from_secs(60));
+    let ev = Events::start();
     let (fs, _dir, _clock) = fresh_fs();
     let (ino, fh) = fs.test_create(1, "c", 0o644, 0, 0, 0).unwrap();
     fs.test_write(fh, 0, b"commit").unwrap();
@@ -720,10 +775,15 @@ fn a_queued_commit_is_seen() {
         s.spawn(move || {
             let _ = tx.send(timed_commit(fs_ref, &fs_ref.commit_gate()).map(|_| ()).map_err(|e| e.to_string()));
         });
-        assert!(wait_until(WAIT, || fs.test_gate_exclusive_waiters() == 1), "the commit is queued for the exclusive gate");
+        // Before its gate wait the commit syncs the content store: file
+        // and directory fsyncs, whose time has no short bound on a loaded
+        // machine (26 s once). So the wait for the queued commit and the
+        // commit wait up to the end of the event waits (#471, #665). The
+        // gate is held until the drop, so the order does not depend on time.
+        ev.wait_for("the commit is queued for the exclusive gate", || fs.test_gate_exclusive_waiters() == 1);
         assert!(rx.try_recv().is_err(), "the commit has not returned while the gate is held");
         drop(gate);
-        let r = rx.recv_timeout(Duration::from_secs(10)).expect("the commit returns after the gate is released");
+        let r = ev.recv(&rx, "the commit returns after the gate is released");
         assert!(r.is_ok(), "the commit is Ok: {r:?}");
         assert_eq!(fs.test_gate_exclusive_waiters(), 0, "no commit is queued now");
     });
@@ -746,6 +806,7 @@ impl Drop for EndGuard {
 #[test]
 fn shutdown_with_a_parked_flusher_step_and_a_queued_commit_ends() {
     let _dog = watchdog(Duration::from_secs(60));
+    let ev = Events::start();
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
     let fs = Arc::new(common::new_fs_with(&store, WalConfig::PerOp));
@@ -756,14 +817,16 @@ fn shutdown_with_a_parked_flusher_step_and_a_queued_commit_ends() {
     fs.test_set_dirty_budget(4 * MIB);
     assert!(fs.test_dirty_total() >= 2 * MIB, "the total is at or above half the budget");
     // The first rebase (the flusher step, with the gate held shared) tells
-    // the test and waits until `go` sends or drops (30 s at most).
+    // the test and waits until `go` sends or drops ([`Events::park`]): a step
+    // that went on by itself during a slow commit sync would break the order
+    // that the test checks. `EndGuard` drops `go`, also on a failed assert.
     let (parked_tx, parked_rx) = mpsc::channel::<()>();
     let (go_tx, go_rx) = mpsc::channel::<()>();
     let park = Mutex::new(Some((parked_tx, go_rx)));
     fs.test_set_rebase_hook(Some(Arc::new(move || {
         let Some((parked, go)) = park.lock().unwrap().take() else { return };
         let _ = parked.send(());
-        let _ = go.recv_timeout(Duration::from_secs(30));
+        ev.park(&go, "the parked flusher step");
     })));
     fs.start_flusher();
     let mut end = EndGuard { go: Some(go_tx), fs: Arc::clone(&fs) };
@@ -778,8 +841,10 @@ fn shutdown_with_a_parked_flusher_step_and_a_queued_commit_ends() {
             let _ = commit_tx.send(r);
         });
     }
-    assert!(wait_until(Duration::from_secs(10), || fs.test_gate_exclusive_waiters() == 1),
-        "the commit is queued for the exclusive gate");
+    // Before its gate wait the commit syncs the content store (file and
+    // directory fsyncs, no short bound on a loaded machine): the wait ends
+    // with the event waits (#471, #665).
+    ev.wait_for("the commit is queued for the exclusive gate", || fs.test_gate_exclusive_waiters() == 1);
 
     let (down_tx, down_rx) = mpsc::channel();
     {
@@ -793,9 +858,11 @@ fn shutdown_with_a_parked_flusher_step_and_a_queued_commit_ends() {
     assert!(wait_until(Duration::from_secs(10), || fs.test_flusher_stopping()), "the shutdown asked the stop");
     // Only now does the parked step go on.
     end.go.take();
-    let c = commit_rx.recv_timeout(Duration::from_secs(10)).expect("the commit ends");
+    // The commit and the final commit of the shutdown sync the store: they
+    // wait up to the end of the event waits (#471, #665).
+    let c = ev.recv(&commit_rx, "the commit ends");
     assert!(c.is_ok(), "the commit is Ok: {c:?}");
-    let down = down_rx.recv_timeout(Duration::from_secs(10)).expect("the shutdown ends");
+    let down = ev.recv(&down_rx, "the shutdown ends");
     assert!(down, "shutdown returns true");
     assert!(wait_until(Duration::from_secs(10), || !fs.test_flusher_running()), "the flusher ended");
 
@@ -816,6 +883,7 @@ fn shutdown_with_a_parked_flusher_step_and_a_queued_commit_ends() {
 #[test]
 fn a_commit_that_gets_the_gate_after_shutdown_does_no_commit() {
     let _dog = watchdog(Duration::from_secs(60));
+    let ev = Events::start();
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
     let fs = Arc::new(common::new_fs_with(&store, WalConfig::PerOp));
@@ -831,7 +899,10 @@ fn a_commit_that_gets_the_gate_after_shutdown_does_no_commit() {
         }
         let Some((at, go)) = park.lock().unwrap().take() else { return };
         let _ = at.send(());
-        let _ = go.recv_timeout(Duration::from_secs(30));
+        // The commit stays parked through the whole shutdown, which syncs
+        // the store, up to the end of the event waits. `go_tx` drops at the
+        // end of the test, also on a failed assert.
+        ev.park(&go, "the commit parked before its gate wait");
     })));
     let (commit_tx, commit_rx) = mpsc::channel();
     let commit = {
@@ -842,7 +913,10 @@ fn a_commit_that_gets_the_gate_after_shutdown_does_no_commit() {
             let _ = commit_tx.send(r);
         })
     };
-    at_rx.recv_timeout(Duration::from_secs(10)).expect("the commit is parked before its gate wait");
+    // The commit gets to the pause after its content sync (file and
+    // directory fsyncs, no short bound on a loaded machine): the wait ends
+    // with the event waits (#471, #665).
+    ev.recv(&at_rx, "the commit is parked before its gate wait");
     assert!(fs.shutdown(), "the final commit of the shutdown succeeded");
     drop(go_tx);
     let c = commit_rx.recv_timeout(Duration::from_secs(10)).expect("the commit ends");
@@ -867,6 +941,7 @@ fn a_commit_that_gets_the_gate_after_shutdown_does_no_commit() {
 #[test]
 fn a_commit_that_finishes_during_the_destroy_work_ends_before_the_close() {
     let _dog = watchdog(Duration::from_secs(60));
+    let ev = Events::start();
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
     let fs = Arc::new(common::new_fs_with(&store, WalConfig::PerOp));
@@ -882,7 +957,10 @@ fn a_commit_that_finishes_during_the_destroy_work_ends_before_the_close() {
         }
         let Some((cut, go)) = park.lock().unwrap().take() else { return };
         let _ = cut.send(());
-        let _ = go.recv_timeout(Duration::from_secs(30));
+        // The commit stays parked until the test sees the destroy work, so
+        // the order does not depend on time. `go_tx` drops below, also on a
+        // failed assert.
+        ev.park(&go, "the commit parked after its cut");
     })));
     let (destroy_tx, destroy_rx) = mpsc::channel::<()>();
     let destroy_tx = Mutex::new(Some(destroy_tx));
@@ -903,7 +981,10 @@ fn a_commit_that_finishes_during_the_destroy_work_ends_before_the_close() {
             let _ = commit_tx.send(r);
         })
     };
-    cut_rx.recv_timeout(Duration::from_secs(10)).expect("the commit made its cut and released the gate");
+    // The cut comes after the content sync of the commit (file and
+    // directory fsyncs, no short bound on a loaded machine): the wait ends
+    // with the event waits (#471, #665).
+    ev.recv(&cut_rx, "the commit made its cut and released the gate");
     let (down_tx, down_rx) = mpsc::channel();
     let down = {
         let fs = Arc::clone(&fs);
@@ -917,11 +998,11 @@ fn a_commit_that_finishes_during_the_destroy_work_ends_before_the_close() {
     // Only now does the commit write its nodes.
     drop(go_tx);
     // The commit and the shutdown run to their end: their time is real CPU
-    // and I/O time, so they have no time limit (#471). The watchdog stops a
-    // test that does not end; the results are the check.
-    let c = commit_rx.recv().expect("the commit ends");
+    // and I/O time, so they wait up to the end of the event waits (#471,
+    // #665); the results are the check.
+    let c = ev.recv(&commit_rx, "the commit ends");
     assert_eq!(c, Ok(true), "the commit that made its cut before the shutdown is done");
-    let ok = down_rx.recv().expect("the shutdown ends");
+    let ok = ev.recv(&down_rx, "the shutdown ends");
     assert!(ok, "the final commit of the shutdown succeeded");
     commit.join().unwrap();
     down.join().unwrap();
@@ -939,16 +1020,21 @@ fn a_commit_that_finishes_during_the_destroy_work_ends_before_the_close() {
 /// The hook type of `test_set_rebase_hook`.
 type Hook = Arc<dyn Fn() + Send + Sync>;
 
-/// A rebase hook that parks its first call until `go` sends or drops (at
-/// most 30 s) and tells `parked` when it gets there. Later calls do not park.
-fn park_first_rebase() -> (Hook, mpsc::Receiver<()>, mpsc::Sender<()>) {
+/// A rebase hook that parks its first call until `go` sends or drops, and
+/// tells `parked` when it gets there. Later calls do not park. The park
+/// ends only with `go`, or with a panic at the end of the event waits `ev`
+/// ([`Events::park`]): a step that goes on by itself while the test still
+/// waits for a slow commit breaks the order that the test checks. Each test
+/// keeps `go` in its scope, so a failed assert drops it and the step goes
+/// on.
+fn park_first_rebase(ev: Events) -> (Hook, mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (parked_tx, parked_rx) = mpsc::channel::<()>();
     let (go_tx, go_rx) = mpsc::channel::<()>();
     let park = Mutex::new(Some((parked_tx, go_rx)));
     let hook: Hook = Arc::new(move || {
         let Some((parked, go)) = park.lock().unwrap().take() else { return };
         let _ = parked.send(());
-        let _ = go.recv_timeout(Duration::from_secs(30));
+        ev.park(&go, "the parked flusher step");
     });
     (hook, parked_rx, go_tx)
 }
@@ -1040,6 +1126,7 @@ fn check_after_writers(fs: SliceFsFilesystem, mut files: Vec<Model>, store: &std
 #[test]
 fn all_writers_throttled_while_a_commit_waits_flusher_paused() {
     let _dog = watchdog(Duration::from_secs(60));
+    let ev = Events::start();
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
     let (fs, files) = throttle_setup(&store);
@@ -1060,10 +1147,10 @@ fn all_writers_throttled_while_a_commit_waits_flusher_paused() {
             let _ = commit_tx.send(timed_commit(fs_ref, &fs_ref.commit_gate()).map(|_| ()).map_err(|e| e.to_string()));
         });
         // The commit runs to its end: its time is real CPU and I/O time, so
-        // it has no time limit (#471). The watchdog stops a commit that does
-        // not end; the four writers still in the throttle show that the
-        // commit did not wait for them.
-        let c = commit_rx.recv().expect("the commit returns");
+        // it waits up to the end of the event waits (#471, #665); the four
+        // writers still in the throttle show that the commit did not wait
+        // for them.
+        let c = ev.recv(&commit_rx, "the commit returns");
         assert!(c.is_ok(), "the commit is Ok: {c:?}");
         assert_eq!(fs.test_throttled_now(), 4, "the commit did not need a writer to move");
 
@@ -1079,6 +1166,7 @@ fn all_writers_throttled_while_a_commit_waits_flusher_paused() {
 #[test]
 fn all_writers_throttled_while_a_commit_waits_flusher_in_a_step() {
     let _dog = watchdog(Duration::from_secs(60));
+    let ev = Events::start();
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
     let (fs, files) = throttle_setup(&store);
@@ -1086,7 +1174,7 @@ fn all_writers_throttled_while_a_commit_waits_flusher_in_a_step() {
     let writes: Vec<(u64, Writes)> = files.iter().map(|m| (m.fh, writer_pieces(m))).collect();
     // After the fill, so no fill write meets the hook. The writers wait in
     // the throttle and do not pay, so the first rebase is a flusher step.
-    let (hook, parked, go) = park_first_rebase();
+    let (hook, parked, go) = park_first_rebase(ev);
     fs.test_set_rebase_hook(Some(hook));
     std::thread::scope(|s| {
         let _stop = StopGuard(&fs);
@@ -1101,20 +1189,25 @@ fn all_writers_throttled_while_a_commit_waits_flusher_in_a_step() {
         assert!(wait_until(WAIT, || fs.test_throttled_now() == 4), "the four writers wait in the throttle");
 
         fs.test_pause_flusher(false);
-        // The flusher's first step is in its I/O phase and holds the gate shared.
-        parked.recv_timeout(WAIT).expect("the flusher step is parked");
+        // The flusher's first step is in its I/O phase and holds the gate
+        // shared. Its splice is real I/O time: the wait ends with the event
+        // waits (#471).
+        ev.recv(&parked, "the flusher step is parked");
 
         let (commit_tx, commit_rx) = mpsc::channel();
         let fs_ref = &fs;
         s.spawn(move || {
             let _ = commit_tx.send(timed_commit(fs_ref, &fs_ref.commit_gate()).map(|_| ()).map_err(|e| e.to_string()));
         });
-        assert!(wait_until(Duration::from_secs(10), || fs.test_gate_exclusive_waiters() == 1),
-            "the commit is queued for the exclusive gate");
+        // Before its gate wait the commit syncs the content store (real I/O,
+        // 26 s once on a loaded machine), so the wait for the queued commit
+        // and the commit itself end with the event waits (#471, #665). The
+        // step stays parked until `go`, so the order does not depend on time.
+        ev.wait_for("the commit is queued for the exclusive gate", || fs.test_gate_exclusive_waiters() == 1);
         assert!(commit_rx.try_recv().is_err(), "the commit has not returned while the step holds the gate");
 
         go.take();
-        let c = commit_rx.recv_timeout(Duration::from_secs(10)).expect("the commit returns within 10 s");
+        let c = ev.recv(&commit_rx, "the commit returns");
         assert!(c.is_ok(), "the commit is Ok: {c:?}");
         all_writers_ok(&rx, 4, Duration::from_secs(10));
         let st = fs.test_flusher_stats();
@@ -1127,6 +1220,7 @@ fn all_writers_throttled_while_a_commit_waits_flusher_in_a_step() {
 #[test]
 fn the_flusher_skips_a_cell_with_a_step_in_flight() {
     let _dog = watchdog(Duration::from_secs(60));
+    let ev = Events::start();
     let (fs, _dir, manual) = fresh_fs();
     fs.test_set_dirty_limit(2 * MIB);
     // With the default budget: X about 1.9 MiB dirty in its first half
@@ -1142,7 +1236,7 @@ fn the_flusher_skips_a_cell_with_a_step_in_flight() {
     let (first, n) = (4 * MIB / BLOCK, 256 * KIB / BLOCK);
     let next: Vec<u32> = x.versions[first..first + n].iter().map(|v| v + 1).collect();
     let data = x.bytes(first, &next);
-    let (hook, parked, go) = park_first_rebase();
+    let (hook, parked, go) = park_first_rebase(ev);
     fs.test_set_rebase_hook(Some(hook));
     std::thread::scope(|s| {
         // Dropped before the scope joins (also on a failed assert): the
