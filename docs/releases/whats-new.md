@@ -90,6 +90,7 @@ Measured on Linux in Docker, read-only mount, `pools = true`, 3 rounds, files of
 
 - The tests do not wait for a fixed real time now. Each test wait is on an event, a bounded poll, or a manual clock. The stress tests run on a manual clock.
 - A CI (continuous integration) check fails on each fixed wait in a test. The check also finds a constant `recv_timeout`, a condvar wait, `park_timeout`, a tokio `timeout` on real time, and a loop that only the time ends. See `docs/design/clocks.md`.
+- The stress tests on the manual clock took about 1.2 times as long as before, because they made more commits. Now each timed run sets its commit interval. One-file mode keeps the commit at each 250 ms, because there the requests wait for a commit. Measured as an interleaved A/B on one host (8 pairs): the stress binary takes the same time as before the manual clock (median pair ratio 0.976).
 - The lock rows of the `lock-stats` build now use the clock of the store. In a test on a manual clock, the rows are in virtual time. Thus a test finds a lock that a thread holds across a pause, also in a release build.
 
 ### Fixes
