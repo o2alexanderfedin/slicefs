@@ -43,9 +43,10 @@
 //! the lease and changes no file. The run gives the lease back just before the
 //! done tag (step 5). A second run that starts in that short time copies
 //! again, and that does no harm: the temp files are gone already, each object
-//! is a hit, and its done tag is the same tag. A branch of `<src>` that a live writer holds
-//! (a mount on this or another machine) refuses the run ([`msg_in_use`]); the
-//! lease of a dead writer is ended, and its write log is replayed.
+//! is a hit, and its done tag is the same tag. A branch of `<src>` that a live
+//! writer holds (a mount on this or another machine) refuses the run
+//! ([`msg_in_use`]); the lease of a dead writer is ended, and its write log is
+//! replayed.
 //!
 //! The steps of a real run, and what a crash after each step leaves. `<dst>`
 //! is never opened by anything else until the last step: its header (the
