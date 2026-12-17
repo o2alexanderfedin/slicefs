@@ -5,7 +5,7 @@ it records:
 
 - seed wall time, MB/s and peak RSS (from `/usr/bin/time -l`)
 - store apparent bytes (sum of file sizes) and allocated bytes (`du`)
-- store file count, split into `vt0/`, `packs/`, `segments/`, `index/` and other files
+- store file count, split into `pack/`, `snap/`, the value folders and other files
 
 The script does not mount. It runs on macOS only (`stat -f`, `/usr/bin/time -l`).
 For each run, it calls `slicefs store create <store>` and then
@@ -15,6 +15,7 @@ build must be v2.6.1 or later: older builds do not have `store create`.
 | Script | What |
 |---|---|
 | `seed-measure.sh <slicefs-binary> <data-dir> [runs]` | Seed each input `runs` times (default 3) into a new store; print one CSV row per run and one median row per input |
+| `seed-measure.sh --self-test <slicefs-binary>` | One run on a random file of 300,000 bytes in a new temp dir. It fails when a store command fails, or when the `pack/`, `snap/` or value count is 0 (for example after a change of the store layout) |
 
 ## Inputs
 
@@ -70,8 +71,9 @@ fails, or when an input is missing.
 | `apparent_bytes` | bytes | Sum of the store file sizes |
 | `alloc_bytes` | bytes | `du -sk` of the store x 1024 |
 | `files` | files | All store files |
-| `vt0_files`, `packs_files`, `segments_files`, `index_files` | files | Store files under that top dir (0 when it is absent; `index/` exists since #85) |
-| `other_files` | files | `files` minus the four dirs (for example `FORMAT`) |
+| `pack_files`, `snap_files` | files | Store files under `pack/` and `snap/` (format 11, see `docs/design/store-format.md`) |
+| `value_files` | files | Store files under `name/`, `lease/`, `gc/`, `branch/` and `moved/` |
+| `other_files` | files | `files` minus the columns above (for example the lock files and `local/`) |
 | `peak_rss_bytes` | bytes | Maximum resident set size of `seed` |
 
 MB is 10^6 bytes. Each run seeds a new store, and the script deletes the store

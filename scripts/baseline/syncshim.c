@@ -40,11 +40,18 @@ static const char *base_of(const char *path) {
     return s ? s + 1 : path;
 }
 
+/* The role names stay as they are: they are the metric names of the
+ * baseline (scripts/baseline/parsejob.py ROLES). A format 11 store
+ * (docs/design/store-format.md) has pack/<h2>/<hex> (and a pack that a
+ * writer writes now in temp/<hex>.part) and the write log in
+ * local/<key>.journal/; it has no index/, segments/, FORMAT, head or roots/,
+ * so those roles count only the files of older stores. */
 static const char *role_of(const char *path) {
     const char *b = base_of(path);
-    if (has(path, "/packs/")) return "pack";
+    if (has(path, "/packs/") || has(path, "/pack/")) return "pack";
+    if (has(path, "/temp/") && strncmp(b, "snap-", 5) != 0 && has(b, ".part")) return "pack";
     if (has(path, "/index/")) return "index";
-    if (has(path, "/wal")) return "wal";
+    if (has(path, "/wal") || has(path, ".journal/")) return "wal";
     if (has(path, "/segments/")) return "segment";
     if (strcmp(b, "head") == 0) return "head";
     if (strcmp(b, "FORMAT") == 0) return "format";

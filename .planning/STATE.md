@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v2.7
 milestone_name: Stable format, seed CLI and faster reads
-current_phase_name: roadmap has Phases 52-56; Phase 52 is first
-status: planning
-stopped_at: Completed 55-06-PLAN.md
-last_updated: "2026-12-16T23:22:43.706Z"
-last_activity: 2026-12-15
-last_activity_desc: Roadmap created for milestone v2.7
-state_head: d728e15517265985ff4a9af814fa1dc6c00ebbe2
+current_phase: 55
+current_phase_name: Decoded-chunk slot and cold-read measurement
+status: executing
+stopped_at: Phase 55 plans 55-01 to 55-07 done; PR into develop pending
+last_updated: "2026-12-16T23:19:17.974Z"
+last_activity: 2026-12-16
+state_head: b071edaa5289dcc658bd5098da222124cd6e24c8
 progress:
   total_phases: 5
-  completed_phases: 0
-  total_plans: 38
-  completed_plans: 38
-  percent: 0
+  completed_phases: 4
+  total_plans: 39
+  completed_plans: 39
+  percent: 95
 ---
 
 # Project State
@@ -24,14 +24,22 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-15)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** The next milestone (#156 first; see Next Milestone Goals in PROJECT.md)
+**Current focus:** v2.7, Phase 55 (decoded-chunk slot and cold-read measurement, #648)
 
 ## Current Position
 
-Phase: Not started (roadmap has Phases 52-56; Phase 52 is first)
-Plan: —
-Status: Planning
-Last activity: 2026-12-15 — Roadmap created for milestone v2.7
+Phase: 55 of 52-56 (Decoded-chunk slot and cold-read measurement)
+Plan: 0 of 6 SUMMARY files on develop
+Status: Executing. Phases 52 (PR #651), 53 (PR #667), 54 (PRs #652, #660) and 56 (PR #653) are merged into develop.
+Last activity: 2026-12-16 — Phase 53 merged (PR #667); tracking files brought up to date
+
+Next for Phase 55: finish the plans, then the review fixes and the code review, then merge.
+Then for v2.7: the milestone audit (/gsd-audit-milestone), then complete (/gsd-complete-milestone).
+
+Open owner items for the audit:
+- READ-01 is partly met: 73 syscalls per MiB against the target of 24-32 (54-07). Accept, or open follow-up work.
+- VT-03: accept or reject the `lock_wait_rows.rs` real-time exception (56-07); one `recv_timeout(300 ms)` fixed wait is not seen by the gate (56-REVIEW).
+- No VERIFICATION.md exists for Phases 52, 53, 54 and 56. The evidence is the SUMMARY and REVIEW files. Some review fixes are marked "requires human verification".
 
 
 ## Performance Metrics
@@ -199,7 +207,7 @@ None.
 - NVMe backend milestone: the NVMe 2.0 spec facts (KV, Computational Programs, Subsystem Local Memory) came from a lossy text decode of the ratified PDFs; check them again against the ratified texts (DEC-02, moved from v2.5 by the owner on 2026-12-08).
 - v2.5 close: `PREREG.md` line 9 and line 268 (frozen text) need an amendment with a date from the owner.
 - v2.6 close: tag ruleset 29175082 is disabled (owner decision 2026-12-14). It stays off until the owner enables it.
-- v2.6 close: VT-02 and VT-03 are not met and the owner did not accept an override. They are deferred to the next milestone (#632, #451, #466).
+- v2.6 close: VT-02 and VT-03 are not met and the owner did not accept an override. They are deferred to the next milestone (#632, #451, #466). In v2.7, Phase 56 (PR #653) met VT-02; VT-03 is met except for the open owner items in Current Position.
 
 ### Roadmap Evolution
 
@@ -258,11 +266,13 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-16T23:22:30.881Z
-Stopped at: Completed 55-06-PLAN.md
+Last session: 2026-12-16
+Stopped at: Phase 55 plans done; PR pending
 Resume file: None
 
 ## Operator Next Steps
 
-- Start the next milestone with /gsd-new-milestone. #156 is the first item (later releases read store format 11 of v2.6.0, or convert it).
-- Fix VT-02 (#632) and VT-03 (#451, #466) to virtual time in the next milestone.
+- Finish Phase 55: the remaining plans, the review fixes and the code review, then merge into develop.
+- Then run /gsd-audit-milestone for v2.7 and decide the owner items above (READ-01, VT-03).
+- Then run /gsd-complete-milestone.
+- Issues #156, #622, #623, #648, #632, #451 and #466 are still open on GitHub; close them as the owner decides.
