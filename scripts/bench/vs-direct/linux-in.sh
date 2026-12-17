@@ -319,9 +319,9 @@ traced_pass() { # $1 = strace|perf
 
 profile() {
   echo "== profile runs: mib=$MIB quick=$QUICK date=$(date -u +%Y-%m-%dT%H:%M:%SZ) load=$(load1)"
-  timeout 300 apt-get update -qq >/dev/null 2>&1
-  timeout 600 apt-get install -y -qq strace linux-perf >/dev/null 2>&1
-  command -v strace >/dev/null || { echo "FAIL=strace_install"; return 1; }
+  timeout 300 apt-get update -qq >/tmp/apt.log 2>&1
+  timeout 600 apt-get install -y -qq strace linux-perf >>/tmp/apt.log 2>&1
+  command -v strace >/dev/null || { echo "FAIL=strace_install"; tail -5 /tmp/apt.log; return 1; }
   command -v perf >/dev/null || { echo "FAIL=perf_install"; return 1; }
   echo "TOOLS $(strace -V | head -1); $(perf version 2>&1 | head -1)"
   echo "TOOLS binary symbols: $(nm "$B" 2>/dev/null | grep -c -i -E 'blake3|zstd|fastcdc') blake3/zstd/fastcdc symbols"
