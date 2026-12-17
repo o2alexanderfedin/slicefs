@@ -96,6 +96,11 @@ started: since the copy model of rehash (Phase 41) / the power-loss port of #664
   found: 108-113 pass (the done tag now sits at 112-113, copy unfinished). Full loop: 119 of 120 pass; the fail is point 120 "after the end": the run with no kill got SIGKILL at call 120. The clean reference run made 119 calls, the point-120 run 120; the extra call is "fsync dst/pack" for a new pack shard folder (pack/fc/); in the clean run the first copy pack fell in the same shard folder as the header pack (pack/77/)
   implication: the count of sync calls of one run varies by one with the random pack shard, so "after the end" can fail in the harness; not a rehash failure (every crash point passed)
 
+- timestamp: 2026-12-16
+  checked: second full power-loss loop after the reorder
+  found: POWERLOSS points=121 ok=121 fail=0 copy_none=34 copy_unfinished=79 copy_done=8 (120 sync calls in the clean run); no device number change in this run
+  implication: every crash point of the copy is finished by the same command again
+
 ## Resolution
 
 root_cause: "(1) points 105-107: the crash is in the publish of the done tag (step 5), not in copy_refs; the lease of the branch of the copy holds the tag (committing), the open of the rerun ends the dead lease and finish_tag makes the tag, and the rerun's own write_done gets NameTaken; (2) points 108-111: rehash-tmp was removed after the done tag, and the Dst::Done path of a rerun did no cleanup; (3) points 112-113: the branch of the copy was closed after the done tag, so a crash there left the lease of the dead run in a done copy; an open without the lock-file proof (a copied directory, or a remount with another device number) waits expire"
