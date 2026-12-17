@@ -1,0 +1,43 @@
+Per run (order as run):
+
+| n | bin | load1 | wall s | user+sys s | finished s | result |
+|---|---|---|---|---|---|---|
+| 1 | A | 14.5 | 15.75 | 2.42 | 15.23 | ok 6 rc=0 |
+| 2 | G | 12.3 | 15.31 | 2.75 | 14.84 | ok 6 rc=0 |
+| 3 | G | 10.3 | 15.52 | 2.82 | 15.47 | ok 6 rc=0 |
+| 4 | A | 9.1 | 15.76 | 2.54 | 15.72 | ok 6 rc=0 |
+| 5 | A | 8.5 | 15.51 | 2.69 | 15.42 | ok 6 rc=0 |
+| 6 | G | 8.4 | 15.20 | 3.05 | 15.15 | ok 6 rc=0 |
+| 7 | G | 8.7 | 15.15 | 3.09 | 15.09 | ok 6 rc=0 |
+| 8 | A | 8.5 | 15.73 | 2.79 | 15.66 | ok 6 rc=0 |
+| 9 | A | 8.5 | 16.52 | 3.22 | 16.47 | ok 6 rc=0 |
+| 10 | G | 8.1 | 16.01 | 3.26 | 15.97 | ok 6 rc=0 |
+| 11 | G | 8.7 | 15.84 | 3.15 | 15.82 | ok 6 rc=0 |
+| 12 | A | 9.3 | 16.01 | 2.68 | 15.98 | ok 6 rc=0 |
+| 13 | A | 8.7 | 16.50 | 2.83 | 16.44 | ok 6 rc=0 |
+| 14 | G | 8.7 | 15.99 | 3.11 | 15.96 | ok 6 rc=0 |
+| 15 | G | 10.5 | 16.62 | 3.27 | 16.54 | ok 6 rc=0 |
+| 16 | A | 10.1 | 15.63 | 2.80 | 15.59 | ok 6 rc=0 |
+
+Summary (median, [min to max]); runs with rc != 0 left out: none
+
+| bin | runs | wall s | user+sys s | load1 |
+|---|---|---|---|---|
+| A | 8 | 15.75 [15.51 to 16.52] | 2.74 [2.42 to 3.22] | 8.90 [8.50 to 14.50] |
+| G | 8 | 15.68 [15.15 to 16.62] | 3.10 [2.75 to 3.27] | 8.70 [8.10 to 12.30] |
+
+G/A: wall ratio of medians 0.995, user+sys ratio 1.131
+G/A per adjacent pair, wall: 0.97 0.98 0.98 0.96 0.97 0.99 0.97 1.06
+G/A pairs with G slower: 1 of 8, median pair ratio 0.976
+G/A wall ranges apart: no; verdict (ratio > 1.10 and ranges apart): not slower beyond the noise
+
+Per test, median time s [min to max] (all tests run in parallel in one binary):
+
+| test | A | G |
+|---|---|---|
+| strict_gate_catches_a_request_without_the_gate | 2.43 [2.27 to 3.42] | 2.51 [2.36 to 2.65] |
+| short_many_files | 10.14 [9.51 to 11.40] | 9.35 [9.17 to 9.81] |
+| crash_replay_matches_apply | 11.76 [11.18 to 12.61] | 11.79 [11.46 to 12.35] |
+| model_detects_planted_bug | 12.61 [12.11 to 13.59] | 10.88 [10.54 to 11.44] |
+| serialize_off_target | 15.20 [14.89 to 16.39] | 15.64 [14.84 to 16.54] |
+| short_one_file | 15.69 [15.23 to 16.47] | 14.78 [13.91 to 15.49] |

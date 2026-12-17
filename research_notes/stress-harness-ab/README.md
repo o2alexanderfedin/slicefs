@@ -9,16 +9,18 @@ Binaries (debug builds; `ab.py build` makes each one):
 - B: `b177d260`, develop before the fix.
 - C: `444d68dd`, the end of the Phase 56 work on the harness.
 - X, Y: B with `xp_untracked.py` or `xp_interval.py` (experiments; never merged).
-- F: `f6603177`, the fix.
+- F: `f6603177`, the first fix.
+- G: `431af6d3`, the fix after the owner decision (one-file mode of `serialize_off_target` keeps 250 ms).
 - M: F with `xp_mutant.py` (the guard must fail).
 
 Folders (each folder has `runs.tsv`, `tests.tsv`, `table.txt`, `progress.txt` and `log/`):
 - `run1-abc`: A, B, C, 5 blocks.
 - `run2-phases`: A and B with `phases_patch.py`, 3 blocks; `phases.txt`.
 - `run3-xy`: A, B, X and Y with `phases_patch.py`, 3 blocks; `phases.txt`.
-- `run4-abf`: A, B, F, 5 blocks (the result).
+- `run4-abf`: A, B, F, 5 blocks (the result of the first fix).
 - `run5-f-phases`: F with `phases_patch.py`, 4 runs; `phases.txt`.
 - `mutant`: M, `serialize_off_target` only.
+- `run6-ag`: A and G, 4 blocks (the result of the final fix): median pair ratio 0.976, G slower in 1 of 8 pairs.
 
 To run it again:
 
