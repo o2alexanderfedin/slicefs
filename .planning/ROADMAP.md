@@ -10,7 +10,7 @@
 - ✅ **v2.4 Commits and refs** - Phases 31-36 (archived 2026-12-02; not tagged yet)
 - ✅ **v2.5 Storage backends** - Phases 37-43 (archived 2026-12-09; not tagged yet)
 - ✅ **v2.6 Correctness, test quality and release publishing** - Phases 44-51 (shipped 2026-12-15, releases `v2.6.0` and `v2.6.1`)
-- 🚧 **v2.7 Stable format, seed CLI and faster reads** - Phases 52-56 (in progress)
+- 🚧 **v2.7 Stable format, seed CLI and faster reads** - Phases 52-56 (all phases merged; audit done, owner decisions pending)
 
 ## Phases
 
@@ -267,7 +267,7 @@ Releases `v2.6.0` (run 49427295233) and `v2.6.1` (run 49493598917), both 2026-12
 - [x] **Phase 52: Format-11 fixture and stability promise** - a fixture store made by `v2.6.0` is read in CI on each PR, a build that cannot read it fails CI, and the "Stability" section and the README state the promise (#156) (4/4 plans) — completed 2026-12-15 (PR #651)
 - [x] **Phase 53: Seed CLI: tag only, required name, idempotent** - `seed` always makes a tag with a required `--name`, a repeat gives the same result, and `seed` into a path with no store is refused (#623, #622) (13/13 plans) — completed 2026-12-16 (PR #667)
 - [x] **Phase 54: Read plan and pooled buffers** - one batched plan for each FUSE READ, reply and extent buffers from a `Buffers` pool of `App`, the hash check in place, an iovec reply (#648) (7/7 plans) — completed 2026-12-15 (PRs #652, #660); READ-01 partly met: 73 syscalls per MiB, target 24-32
-- [ ] **Phase 55: Decoded-chunk slot and cold-read measurement** - a chunk larger than the request is decoded and checked once, and the cold-read rows of the IO doc are measured again (#648)
+- [x] **Phase 55: Decoded-chunk slot and cold-read measurement** - a chunk larger than the request is decoded and checked once, and the cold-read rows of the IO doc are measured again (#648) (7/7 plans) — completed 2026-12-16 (PR #689)
 - [x] **Phase 56: Virtual time leftovers** - `storage-s3` tests on paused tokio time, the #390 tests on the manual clock, no fixed real wait left (#632, #451, #466) (8/8 plans) — completed 2026-12-15 (PR #653); VT-03 has open owner items
 
 ### Phase 52: Format-11 fixture and stability promise
@@ -351,6 +351,7 @@ Plans:
 - [x] 55-04-PLAN.md — Linux cold-read benchmark `cold-read.sh` in Docker (writer mount and fresh read-only mount, 4/8/32 KiB and 16 MiB chunks, after R1 and before the read plan) and its raw file (READ-05)
 - [x] 55-05-PLAN.md — first macOS FSKit cold-read baseline `cold-read-macos.sh` on the host (method stated) and its raw file (READ-05)
 - [x] 55-06-PLAN.md — `io-performance.md` 8.2b: the measured rows, the comparison with the earlier rows and the 1 ms/MiB target, the macOS baseline with its method (READ-05)
+- [x] 55-07 (SUMMARY only, no PLAN file) — fixes of the 55-04/55-05 findings and of the code review: the slot stays on with `pools = off`, 8 chunks per slot owner, one fetch per chunk with waiters, `MapBig` on macOS (READ-04, READ-05)
 
 ### Phase 56: Virtual time leftovers
 **Goal**: No test waits a fixed real time. A test that stays on real time is one where real processes, signals or a FUSE mount are the point, and it waits for an event.
@@ -384,7 +385,7 @@ Plans:
 | v2.4 Commits and refs | 31-36 | 47 | Complete (archived, not tagged) | 2026-12-02 |
 | v2.5 Storage backends | 37-43 | 69 | Complete (archived, not tagged) | 2026-12-09 |
 | v2.6 Correctness, test quality and release publishing | 44-51 | 93 | Complete (releases v2.6.0, v2.6.1) | 2026-12-15 |
-| v2.7 Stable format, seed CLI and faster reads | 52-56 | 32/38 | In progress (Phase 55 open) | - |
+| v2.7 Stable format, seed CLI and faster reads | 52-56 | 39/39 | Audit done, owner decisions pending | - |
 
 **Execution order:** Phase 52 runs first. Then Phase 53, the chain 54 then 55, and Phase 56 can run in parallel. Phase 55 needs Phase 54.
 
@@ -393,5 +394,5 @@ Plans:
 | 52. Format-11 fixture and stability promise | 4/4 | Complete | 2026-12-15 |
 | 53. Seed CLI: tag only, required name, idempotent | 13/13 | Complete | 2026-12-16 |
 | 54. Read plan and pooled buffers | 7/7 | Complete (READ-01 partly met) | 2026-12-15 |
-| 55. Decoded-chunk slot and cold-read measurement | 7/7 | In Progress (PR pending) | - |
+| 55. Decoded-chunk slot and cold-read measurement | 7/7 | Complete | 2026-12-16 |
 | 56. Virtual time leftovers | 8/8 | Complete (VT-03 open owner items) | 2026-12-15 |
