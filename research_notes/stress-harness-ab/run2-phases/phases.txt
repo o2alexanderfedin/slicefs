@@ -1,0 +1,24 @@
+Median per run, ms (ops and commits: count). n = runs.
+
+| test | mode | bin | n | setup | work | verify | ops | commits | commit | pre | cut | post | op_sum | gate_wait | adv_sum |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| crash_replay_matches_apply | many-files | A | 6 | 2420 | 2466 | 326 | 120 | 1 | 2190 | 376 | 103 | 1689 | 4326 | 310 | 0 |
+| crash_replay_matches_apply | many-files | B | 6 | 2466 | 5478 | 452 | 250 | 3 | 3617 | 950 | 267 | 2472 | 7210 | 1 | 14296 |
+| crash_replay_matches_apply | one-file | A | 6 | 2050 | 1867 | 23 | 100 | 1 | 1594 | 183 | 248 | 1242 | 3258 | 846 | 0 |
+| crash_replay_matches_apply | one-file | B | 6 | 1462 | 2808 | 40 | 250 | 3 | 1714 | 147 | 336 | 1276 | 4262 | 246 | 6740 |
+| model_detects_planted_bug | many-files | A | 6 | 1870 | 2659 | 62 | 30 | 2 | 2404 | 387 | 1 | 2029 | 710 | 0 | 0 |
+| model_detects_planted_bug | many-files | B | 6 | 1520 | 1584 | 88 | 30 | 1 | 1063 | 316 | 0 | 740 | 548 | 0 | 0 |
+| model_detects_planted_bug | multi-handle | A | 6 | 1737 | 1216 | 16 | 30 | 2 | 959 | 236 | 0 | 787 | 278 | 0 | 0 |
+| model_detects_planted_bug | multi-handle | B | 6 | 1514 | 1059 | 23 | 30 | 1 | 842 | 231 | 0 | 613 | 228 | 0 | 0 |
+| model_detects_planted_bug | one-file | A | 6 | 2372 | 2298 | 21 | 30 | 2 | 2044 | 175 | 64 | 1748 | 444 | 64 | 0 |
+| model_detects_planted_bug | one-file | B | 6 | 2435 | 1446 | 30 | 30 | 1 | 1138 | 197 | 0 | 932 | 339 | 0 | 0 |
+| serialize_off_target | many-files | A | 6 | 1957 | 3662 | 133 | 182 | 2 | 3383 | 609 | 41 | 2639 | 8330 | 112 | 0 |
+| serialize_off_target | many-files | B | 6 | 1447 | 4156 | 71 | 250 | 5 | 3398 | 1101 | 125 | 2207 | 3351 | 0 | 9138 |
+| serialize_off_target | multi-handle | A | 6 | 982 | 1584 | 24 | 410 | 2 | 1182 | 268 | 16 | 924 | 4066 | 23 | 0 |
+| serialize_off_target | multi-handle | B | 6 | 682 | 2230 | 33 | 500 | 9 | 1698 | 163 | 55 | 1455 | 1880 | 12 | 4870 |
+| serialize_off_target | one-file | A | 6 | 2431 | 3552 | 36 | 162 | 2 | 3197 | 406 | 259 | 2409 | 8099 | 994 | 0 |
+| serialize_off_target | one-file | B | 6 | 2472 | 7044 | 52 | 250 | 5 | 5252 | 399 | 1367 | 3486 | 6560 | 1524 | 13289 |
+| short_many_files | many-files | A | 6 | 2372 | 6224 | 456 | 160 | 3 | 5694 | 801 | 146 | 4777 | 3847 | 118 | 0 |
+| short_many_files | many-files | B | 6 | 2474 | 5932 | 292 | 160 | 3 | 3495 | 966 | 88 | 2390 | 2399 | 1 | 9496 |
+| short_one_file | one-file | A | 6 | 2400 | 13652 | 53 | 600 | 12 | 10877 | 282 | 3509 | 6790 | 9660 | 3293 | 0 |
+| short_one_file | one-file | B | 6 | 2440 | 13224 | 60 | 600 | 10 | 8445 | 327 | 3022 | 5027 | 5192 | 1626 | 26025 |

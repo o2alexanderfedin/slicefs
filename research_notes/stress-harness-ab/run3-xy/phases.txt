@@ -1,0 +1,44 @@
+Median per run, ms (ops and commits: count). n = runs.
+
+| test | mode | bin | n | setup | work | verify | ops | commits | commit | pre | cut | post | op_sum | gate_wait | adv_sum |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| crash_replay_matches_apply | many-files | A | 6 | 2334 | 2536 | 306 | 105 | 1 | 2261 | 414 | 50 | 1754 | 4294 | 166 | 0 |
+| crash_replay_matches_apply | many-files | B | 6 | 2371 | 5856 | 388 | 250 | 3 | 3834 | 1042 | 178 | 2594 | 7251 | 1 | 15174 |
+| crash_replay_matches_apply | many-files | X | 6 | 2404 | 5899 | 604 | 250 | 3 | 3894 | 1019 | 260 | 2653 | 7264 | 1 | 15443 |
+| crash_replay_matches_apply | many-files | Y | 6 | 2378 | 6048 | 510 | 250 | 3 | 3930 | 1030 | 284 | 2550 | 8082 | 1 | 15568 |
+| crash_replay_matches_apply | one-file | A | 6 | 2080 | 1946 | 24 | 88 | 1 | 1676 | 192 | 265 | 1233 | 3092 | 980 | 0 |
+| crash_replay_matches_apply | one-file | B | 6 | 1585 | 3060 | 42 | 250 | 3 | 1994 | 140 | 436 | 1400 | 4030 | 402 | 7494 |
+| crash_replay_matches_apply | one-file | X | 6 | 1772 | 2806 | 43 | 250 | 3 | 1742 | 146 | 305 | 1190 | 4468 | 207 | 6486 |
+| crash_replay_matches_apply | one-file | Y | 6 | 1496 | 2682 | 42 | 250 | 3 | 1722 | 137 | 403 | 1189 | 4358 | 395 | 6503 |
+| model_detects_planted_bug | many-files | A | 6 | 1898 | 2374 | 43 | 30 | 2 | 2118 | 278 | 10 | 1821 | 654 | 10 | 0 |
+| model_detects_planted_bug | many-files | B | 6 | 1686 | 1629 | 43 | 30 | 1 | 1108 | 338 | 0 | 745 | 448 | 0 | 0 |
+| model_detects_planted_bug | many-files | X | 6 | 1742 | 1616 | 54 | 30 | 1 | 1118 | 306 | 0 | 874 | 494 | 0 | 0 |
+| model_detects_planted_bug | many-files | Y | 6 | 1660 | 1782 | 52 | 30 | 1 | 1221 | 342 | 0 | 835 | 542 | 0 | 0 |
+| model_detects_planted_bug | multi-handle | A | 6 | 1804 | 1149 | 16 | 30 | 2 | 892 | 220 | 0 | 680 | 322 | 0 | 0 |
+| model_detects_planted_bug | multi-handle | B | 6 | 1765 | 1208 | 23 | 30 | 1 | 956 | 248 | 0 | 738 | 248 | 0 | 0 |
+| model_detects_planted_bug | multi-handle | X | 6 | 1700 | 1318 | 24 | 30 | 1 | 1033 | 296 | 0 | 755 | 310 | 0 | 0 |
+| model_detects_planted_bug | multi-handle | Y | 6 | 1886 | 1146 | 24 | 30 | 1 | 992 | 285 | 0 | 668 | 232 | 0 | 0 |
+| model_detects_planted_bug | one-file | A | 6 | 2353 | 2694 | 22 | 30 | 2 | 2436 | 222 | 106 | 2077 | 502 | 106 | 0 |
+| model_detects_planted_bug | one-file | B | 6 | 2362 | 1448 | 31 | 30 | 1 | 1091 | 170 | 0 | 879 | 329 | 0 | 0 |
+| model_detects_planted_bug | one-file | X | 6 | 2478 | 1608 | 29 | 30 | 1 | 1122 | 149 | 0 | 956 | 414 | 0 | 0 |
+| model_detects_planted_bug | one-file | Y | 6 | 2400 | 1324 | 29 | 30 | 1 | 954 | 158 | 0 | 796 | 304 | 0 | 0 |
+| serialize_off_target | many-files | A | 6 | 2104 | 3706 | 204 | 198 | 2 | 3427 | 620 | 74 | 2730 | 8422 | 282 | 0 |
+| serialize_off_target | many-files | B | 6 | 1568 | 4662 | 144 | 250 | 5 | 3742 | 1168 | 67 | 2631 | 3871 | 1 | 10864 |
+| serialize_off_target | many-files | X | 6 | 1617 | 3358 | 161 | 250 | 2 | 3046 | 644 | 70 | 2361 | 8508 | 170 | 3 |
+| serialize_off_target | many-files | Y | 6 | 1814 | 3217 | 129 | 250 | 2 | 1893 | 567 | 64 | 1299 | 5015 | 1 | 4312 |
+| serialize_off_target | multi-handle | A | 6 | 1018 | 1582 | 24 | 444 | 2 | 1184 | 264 | 44 | 876 | 3947 | 77 | 0 |
+| serialize_off_target | multi-handle | B | 6 | 758 | 2270 | 33 | 500 | 9 | 1711 | 170 | 58 | 1492 | 1516 | 8 | 4998 |
+| serialize_off_target | multi-handle | X | 6 | 1068 | 2563 | 33 | 500 | 4 | 2109 | 218 | 257 | 1566 | 6980 | 972 | 36 |
+| serialize_off_target | multi-handle | Y | 6 | 1123 | 2073 | 34 | 500 | 2 | 1145 | 220 | 66 | 880 | 3568 | 1 | 2582 |
+| serialize_off_target | one-file | A | 6 | 2320 | 3492 | 35 | 140 | 2 | 3151 | 380 | 345 | 2436 | 7534 | 1182 | 0 |
+| serialize_off_target | one-file | B | 6 | 2408 | 7254 | 50 | 250 | 5 | 5698 | 338 | 1550 | 3758 | 6314 | 2412 | 13946 |
+| serialize_off_target | one-file | X | 6 | 2352 | 4896 | 51 | 250 | 3 | 3812 | 377 | 647 | 2746 | 11260 | 2328 | 4 |
+| serialize_off_target | one-file | Y | 6 | 2388 | 4394 | 51 | 250 | 2 | 2887 | 396 | 508 | 1990 | 5872 | 0 | 7104 |
+| short_many_files | many-files | A | 6 | 2343 | 6810 | 434 | 160 | 3 | 6271 | 744 | 247 | 5182 | 4289 | 226 | 0 |
+| short_many_files | many-files | B | 6 | 2398 | 6534 | 356 | 160 | 3 | 3962 | 1026 | 136 | 2748 | 2690 | 1 | 9908 |
+| short_many_files | many-files | X | 6 | 2415 | 6486 | 450 | 160 | 3 | 3675 | 1086 | 120 | 2459 | 2956 | 1 | 10039 |
+| short_many_files | many-files | Y | 6 | 2425 | 6720 | 316 | 160 | 3 | 3948 | 1094 | 132 | 2792 | 2718 | 1 | 10614 |
+| short_one_file | one-file | A | 6 | 2301 | 13442 | 52 | 600 | 12 | 10694 | 331 | 3861 | 6566 | 9526 | 3668 | 0 |
+| short_one_file | one-file | B | 6 | 2360 | 14286 | 63 | 600 | 10 | 9022 | 289 | 3158 | 5574 | 5516 | 1908 | 30149 |
+| short_one_file | one-file | X | 6 | 2370 | 14252 | 61 | 600 | 10 | 8972 | 352 | 3062 | 5675 | 5828 | 1656 | 27994 |
+| short_one_file | one-file | Y | 6 | 2403 | 13612 | 61 | 600 | 10 | 7974 | 288 | 2740 | 4945 | 6084 | 1776 | 24692 |

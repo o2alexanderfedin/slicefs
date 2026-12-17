@@ -8,11 +8,12 @@
 //! directory and in `shared`, and creates, renames, unlinks, writes, fsyncs
 //! them) and `MultiHandle` (one shared file; each thread has a read-only, a
 //! read-write and an `O_APPEND` handle on it). A commit thread runs
-//! `timed_commit` beside the workers, at each `COMMIT_EVERY` of the clock of
-//! the run. The runs of the default suite are on a `ManualClock`: each op
-//! that a worker starts moves it by `OP_TIME` (`Ctx::keep_going`), so the
-//! commits fall at exact virtual times. `long_run` and the spikes are on the
-//! system clock (`Config::real_time`).
+//! `timed_commit` beside the workers, at each `Config::commit_every` of the
+//! clock of the run. The runs of the default suite are on a `ManualClock`:
+//! each op that a worker starts moves it by `OP_TIME` (`Ctx::keep_going`), so
+//! the commits fall at exact virtual times, and each commit pass stops all
+//! workers until it ends. `long_run` and the spikes are on the system clock
+//! (`Config::real_time`).
 //!
 //! With `serialize` on, a harness mutex lets one operation run at a time (N
 //! threads). Lock order: the harness mutex first, then the commit gate (never
@@ -55,8 +56,10 @@ const FILE_ID: u64 = 1;
 /// 32 live files.
 const MAX_BLOCKS: usize = 16;
 const MAX_LIVE: usize = 32;
-/// The commit thread commits this often, on the clock of the run (virtual
-/// time in a run on the manual clock).
+/// The `Config::commit_every` of the counted runs, of one-file mode of
+/// `serialize_off_target` and of the runs on the system clock, on the clock
+/// of the run (virtual time in a run on the manual clock). The other timed
+/// runs on the manual clock set their own (see `check_timed`).
 const COMMIT_EVERY: Duration = Duration::from_millis(250);
 /// The virtual time of one op of a run on the manual clock (measured in plan
 /// 56-08). At 4 ms, `short_many_files` (160 ops, 640 ms) makes 2 commits in
@@ -145,8 +148,13 @@ struct Config {
     /// The watchdog of `run` aborts the process if no step of the run ends
     /// in this time (see `stall_watchdog`).
     watchdog: Duration,
+    /// The commit thread commits at each `commit_every` of the clock of the
+    /// run. On the manual clock each pass stops all workers until it ends
+    /// (about 1 s on a busy macOS host), so a timed run makes only the
+    /// passes that its test names (`check_timed`).
+    commit_every: Duration,
     /// The run ends in a crash: the commit thread makes no commit in the
-    /// last `COMMIT_EVERY` of the clock of the run before the deadline and
+    /// last `commit_every` of the clock of the run before the deadline and
     /// none at the end, so the log holds the end of the run.
     crash: bool,
     /// Drop every k-th unlocked step (`test_drop_every`; 0: off).
@@ -974,10 +982,11 @@ impl Ctx {
         WorkerOut { mismatches: out, model: Some(ThreadModel { files }) }
     }
 
-    /// The commit thread: `timed_commit` at each `COMMIT_EVERY` of the clock
-    /// of `stop`, and once more after the stop (the workers are done by then).
+    /// The commit thread: `timed_commit` at each `Config::commit_every` of the
+    /// clock of `stop`, and once more after the stop (the workers are done by
+    /// then).
     fn commit_loop(&self, stop: &StopSignal) -> (CommitHists, Vec<Mismatch>) {
-        self.commit_loop_every(stop, COMMIT_EVERY)
+        self.commit_loop_every(stop, self.cfg.commit_every)
     }
 
     /// `commit_loop` with another interval (the S7 baseline uses the daemon's).
@@ -1267,7 +1276,7 @@ fn run(cfg: Config) -> Outcome {
             ctx.commit_loop(&stop)
         });
         // The commit loop has its track before the first op moves the clock,
-        // so its first commit is at `COMMIT_EVERY`. (An error: it ended first.)
+        // so its first commit is at `commit_every`. (An error: it ended first.)
         let _ = tracked.recv();
         let handles: Vec<_> = (0..cfg.threads)
             .map(|t| {
@@ -1406,6 +1415,7 @@ fn short_cfg(mode: Mode) -> Config {
         serialize: true,
         wal: WalConfig::PerOp,
         watchdog: Duration::from_secs(60),
+        commit_every: COMMIT_EVERY,
         crash: false,
         drop_every: 0,
         dirty_limit_kib: 0,
@@ -1417,12 +1427,12 @@ fn check_short(cfg: &Config, o: &Outcome) {
     print_report(&o.report);
     assert_clean(cfg.seed, o);
     assert!(o.report.ops > 0);
-    // A counted run on the manual clock: one commit at each `COMMIT_EVERY`
+    // A counted run on the manual clock: one commit at each `commit_every`
     // of the virtual time of the ops, then the final one.
     let commits = o.report.commit.total.len();
-    let want = (o.report.ops as u128 * OP_TIME.as_nanos() / COMMIT_EVERY.as_nanos()) as u64 + 1;
+    let want = (o.report.ops as u128 * OP_TIME.as_nanos() / cfg.commit_every.as_nanos()) as u64 + 1;
     println!("STRESS commits mode={} ops={} commits={commits} want={want}", cfg.mode.name(), o.report.ops);
-    assert_eq!(commits, want, "seed={}: the commits do not fall at each COMMIT_EVERY of virtual time", cfg.seed);
+    assert_eq!(commits, want, "seed={}: the commits do not fall at each commit_every of virtual time", cfg.seed);
     assert!(commits >= 3, "seed={}: {commits} commits, want at least 2 in the run and the final one", cfg.seed);
     // Serialize on means one operation at a time: this proves the mode works.
     assert_eq!(o.report.max_inflight, 1, "seed={}: serialize is on, but ops overlapped", cfg.seed);
@@ -1432,6 +1442,26 @@ fn check_short(cfg: &Config, o: &Outcome) {
         cfg.seed,
         o.report.dirty_total
     );
+}
+
+/// A timed run on the manual clock made `want` commit passes. Its `secs` is
+/// a whole number of `commit_every`, so the clock stops at each
+/// `commit_every` up to the deadline, the deadline too. A crash run makes no
+/// pass in its last `commit_every` and no final one; another run makes the
+/// final one after the stop.
+///
+/// Each pass stops all workers until it ends (about 1 s on a busy macOS
+/// host), so each pass costs test time. With a `commit_every` of 250 ms in
+/// each timed run, the binary took about 1.2 times as long as before the
+/// manual clock (research_notes/stress-harness-ab). Thus only one-file mode
+/// of `serialize_off_target` keeps 250 ms (5 passes), for the requests that
+/// wait for a cut there. The other timed runs make about the passes of their
+/// real-time runs of plan 56-05 (2 in many-files mode, 3 in multi-handle
+/// mode, 1 in each mode of `crash_replay_matches_apply`).
+fn check_timed(cfg: &Config, o: &Outcome, want: u64) {
+    let commits = o.report.commit.total.len();
+    println!("STRESS commits mode={} ops={} commits={commits} want={want}", cfg.mode.name(), o.report.ops);
+    assert_eq!(commits, want, "seed={}: {commits} commit passes, want {want}; each pass stops all workers", cfg.seed);
 }
 
 #[test]
@@ -1562,8 +1592,16 @@ fn long_run() {
 /// `secs` of the clock of the run, that is `secs / OP_TIME` ops across the
 /// threads (one-file and many-files 1 s, 250 ops; multi-handle 2 s, 500
 /// ops). So each mode makes at least the ops of the real-time runs that
-/// plan 56-05 measured (165, 196 and 450). The files are small, so the
-/// dirty total stays below the budget.
+/// plan 56-05 measured (165, 196 and 450). One-file mode commits at each
+/// 250 ms of virtual time (`check_timed`: 5 passes). In that mode the
+/// workers waited for the commit gate for 1.8 to 4.1 s in each run with
+/// 250 ms, and for about 1 ms with 1 s (research_notes/stress-harness-ab).
+/// The test does not assert this wait: the wait is real time, and it
+/// changes with the host. Many-files and multi-handle mode commit at each
+/// virtual second: at the deadline, and also in the middle of the 2 s of
+/// multi-handle mode, with ops after it. The cuts with ops after them in
+/// many-files mode are in `crash_replay_matches_apply`. The files are small,
+/// so the dirty total stays below the budget.
 #[test]
 fn serialize_off_target() {
     for mode in [Mode::OneFile, Mode::ManyFiles, Mode::MultiHandle] {
@@ -1573,11 +1611,18 @@ fn serialize_off_target() {
             secs: Some(if mode == Mode::MultiHandle { 2 } else { 1 }),
             serialize: false,
             watchdog: Duration::from_secs(30),
+            commit_every: if mode == Mode::OneFile { COMMIT_EVERY } else { Duration::from_secs(1) },
             ..short_cfg(mode)
         };
         let o = run(cfg.clone());
         print_report(&o.report);
         assert_clean(cfg.seed, &o);
+        let want = match mode {
+            Mode::OneFile => 5,
+            Mode::ManyFiles => 2,
+            Mode::MultiHandle => 3,
+        };
+        check_timed(&cfg, &o, want);
         assert!(o.report.dirty_total < DIRTY_BUDGET, "seed={}: dirty total {}", cfg.seed, o.report.dirty_total);
         assert!(o.report.max_inflight > 1, "seed={}: ops never overlapped", cfg.seed);
     }
@@ -1587,8 +1632,8 @@ fn serialize_off_target() {
 /// joined the commit thread, so no cut comes after these requests: the log
 /// after the last cut has their records, whatever the time of the last cut
 /// of the run was (#549). On the manual clock the last cut of the run is at
-/// one `COMMIT_EVERY` before the deadline, and the requests of the workers
-/// in that last `COMMIT_EVERY` come after it. But the seed picks the kinds
+/// one `commit_every` before the deadline, and the requests of the workers
+/// in that last `commit_every` come after it. But the seed picks the kinds
 /// of these requests, and not each kind writes a record (a read writes
 /// none). These requests always write records, whatever the seed is.
 fn after_the_last_cut(fs: &SliceFsFilesystem, seed: u64) {
@@ -1610,8 +1655,9 @@ fn after_the_last_cut(fs: &SliceFsFilesystem, seed: u64) {
 /// of creates, sizes, content, link counts, mtime and ctime). Each run is on
 /// the manual clock and lasts `secs` (1 s) of the clock of the run, that is
 /// `secs / OP_TIME` ops (250) across the threads. The commit thread cuts the
-/// log at each `COMMIT_EVERY` of that clock, the last time at one
-/// `COMMIT_EVERY` before the deadline, so the log holds the end of the run. The
+/// log once, in the middle of the run (`commit_every` 500 ms, see
+/// `check_timed`): it makes no cut in the last `commit_every` before the
+/// deadline, so the log holds the second half of the run. The
 /// workers release every handle at the end, as a client would. Then the
 /// file system is dropped with no commit and no shutdown, and the store is
 /// loaded and replayed. The seed picks the kinds of the requests after the
@@ -1626,11 +1672,13 @@ fn crash_replay_matches_apply() {
             secs: Some(1),
             serialize: false,
             watchdog: Duration::from_secs(30),
+            commit_every: Duration::from_millis(500),
             crash: true,
             ..short_cfg(mode)
         };
         let o = run(cfg.clone());
         assert_clean(cfg.seed, &o);
+        check_timed(&cfg, &o, 1);
         let Outcome { ctx: Ctx { fs, _dir: dir, .. }, .. } = o;
         after_the_last_cut(&fs, cfg.seed);
         let records = common::log_len(&fs, dir.path());
@@ -1698,6 +1746,7 @@ fn spike_ctx_with(serialize: bool, seed: u64, threads: usize, wal: WalConfig, op
             serialize,
             wal,
             watchdog: Duration::from_secs(60),
+            commit_every: COMMIT_EVERY,
             crash: false,
             drop_every: 0,
             dirty_limit_kib: 0,

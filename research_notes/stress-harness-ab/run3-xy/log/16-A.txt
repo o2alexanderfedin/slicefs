@@ -1,0 +1,46 @@
+running 11 tests
+test long_run ... ignored, long run by hand: STRESS_THREADS STRESS_SECS STRESS_FILE_MIB STRESS_SEED STRESS_SERIALIZE STRESS_MODE STRESS_DROP_EVERY STRESS_DIRTY_LIMIT_KIB; use --release
+test s3_store_lock ... ignored, spike S3, by hand: S3_THREADS S3_FILE_MIB S3_SERIALIZE; use --release; run once without and once with --features lock-stats
+test s5_gate_fairness ... ignored, spike S5, by hand: S5_FILES S5_SECS S5_HOLD_MS; use --release
+test s6_small_fsync ... ignored, spike S6 in process (macOS numbers, no mount), by hand: S6_FILES; use --release
+test s7_budget_baseline ... ignored, spike S7 baseline: S7_THREADS S7_FILE_MIB S7_WRITE_MIB S7_COMMIT_SECS S7_SERIALIZE S7_FLUSHER S7_STORE_WAIT_MS; use --release
+test strict_gate_catches_a_request_without_the_gate - should panic ... ok <2.515s>
+test short_many_files ... ok <11.574s>
+test crash_replay_matches_apply ... ok <11.962s>
+test model_detects_planted_bug ... ok <12.773s>
+test serialize_off_target ... ok <15.591s>
+test short_one_file ... ok <15.908s>
+---- strict_gate_catches_a_request_without_the_gate stdout ----
+---- short_many_files stdout ----
+STRESS seed=1797496279454728000 mode=many-files threads=4 serialize=true ops_per_thread=40 secs=-
+STRESSAB mode=many-files start_ms=1797496279454 setup_ms=2323 work_ms=7292 verify_ms=598 ops=160 commits=3 commit_sum_ms=6763 commit_max_ms=2935 commit_pre_ms=742 commit_cut_ms=296 commit_post_ms=5725 op_sum_ms=4582 gate_wait_sum_ms=259 adv_sum_ms=0
+max_inflight=1
+---- crash_replay_matches_apply stdout ----
+STRESS seed=1797496279454691000 mode=many-files threads=4 serialize=false ops_per_thread=timed secs=1
+STRESSAB mode=many-files start_ms=1797496279454 setup_ms=2300 work_ms=2754 verify_ms=317 ops=139 commits=1 commit_sum_ms=2458 commit_max_ms=2458 commit_pre_ms=484 commit_cut_ms=132 commit_post_ms=1843 op_sum_ms=4077 gate_wait_sum_ms=375 adv_sum_ms=0
+STRESS crash replay mode=many-files records=55 entries=17
+STRESS seed=1797496286174816000 mode=one-file threads=4 serialize=false ops_per_thread=timed secs=1
+STRESSAB mode=one-file start_ms=1797496286174 setup_ms=2133 work_ms=1844 verify_ms=21 ops=71 commits=1 commit_sum_ms=1578 commit_max_ms=1578 commit_pre_ms=213 commit_cut_ms=170 commit_post_ms=1195 op_sum_ms=3290 gate_wait_sum_ms=679 adv_sum_ms=0
+STRESS crash replay mode=one-file records=49 entries=2
+---- model_detects_planted_bug stdout ----
+STRESS seed=1797496279454703000 mode=one-file threads=1 serialize=true ops_per_thread=30 secs=-
+STRESSAB mode=one-file start_ms=1797496279454 setup_ms=2323 work_ms=1808 verify_ms=22 ops=30 commits=2 commit_sum_ms=1551 commit_max_ms=1209 commit_pre_ms=226 commit_cut_ms=0 commit_post_ms=1324 op_sum_ms=262 gate_wait_sum_ms=0 adv_sum_ms=0
+STRESS seed=1797496283666116000 mode=many-files threads=1 serialize=true ops_per_thread=30 secs=-
+STRESSAB mode=many-files start_ms=1797496283666 setup_ms=2068 work_ms=2105 verify_ms=43 ops=30 commits=2 commit_sum_ms=1849 commit_max_ms=1679 commit_pre_ms=311 commit_cut_ms=0 commit_post_ms=1539 op_sum_ms=456 gate_wait_sum_ms=0 adv_sum_ms=0
+STRESS seed=1797496287946865000 mode=multi-handle threads=1 serialize=true ops_per_thread=30 secs=-
+STRESSAB mode=multi-handle start_ms=1797496287946 setup_ms=2043 work_ms=1574 verify_ms=17 ops=30 commits=2 commit_sum_ms=1313 commit_max_ms=1144 commit_pre_ms=200 commit_cut_ms=42 commit_post_ms=1071 op_sum_ms=498 gate_wait_sum_ms=0 adv_sum_ms=0
+---- serialize_off_target stdout ----
+STRESS seed=1797496279454712000 mode=one-file threads=4 serialize=false ops_per_thread=timed secs=2
+STRESSAB mode=one-file start_ms=1797496279454 setup_ms=2386 work_ms=4054 verify_ms=42 ops=178 commits=2 commit_sum_ms=3706 commit_max_ms=2481 commit_pre_ms=477 commit_cut_ms=430 commit_post_ms=2798 op_sum_ms=9439 gate_wait_sum_ms=1615 adv_sum_ms=0
+max_inflight=4
+STRESS seed=1797496286652363000 mode=many-files threads=4 serialize=false ops_per_thread=timed secs=2
+STRESSAB mode=many-files start_ms=1797496286652 setup_ms=2124 work_ms=3354 verify_ms=97 ops=169 commits=2 commit_sum_ms=3072 commit_max_ms=2381 commit_pre_ms=587 commit_cut_ms=43 commit_post_ms=2443 op_sum_ms=8493 gate_wait_sum_ms=169 adv_sum_ms=0
+max_inflight=4
+STRESS seed=1797496292339109000 mode=multi-handle threads=4 serialize=false ops_per_thread=timed secs=1
+STRESSAB mode=multi-handle start_ms=1797496292339 setup_ms=905 work_ms=1532 verify_ms=26 ops=512 commits=2 commit_sum_ms=1101 commit_max_ms=626 commit_pre_ms=247 commit_cut_ms=25 commit_post_ms=829 op_sum_ms=3962 gate_wait_sum_ms=79 adv_sum_ms=0
+max_inflight=4
+---- short_one_file stdout ----
+STRESS seed=1797496279454820000 mode=one-file threads=4 serialize=true ops_per_thread=150 secs=-
+STRESSAB mode=one-file start_ms=1797496279454 setup_ms=2365 work_ms=13404 verify_ms=53 ops=600 commits=11 commit_sum_ms=10824 commit_max_ms=1892 commit_pre_ms=326 commit_cut_ms=3899 commit_post_ms=6598 op_sum_ms=9147 gate_wait_sum_ms=3674 adv_sum_ms=0
+max_inflight=1
+test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 15.92s
