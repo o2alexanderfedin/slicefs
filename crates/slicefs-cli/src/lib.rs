@@ -46,7 +46,13 @@ pub fn run_main(make_app: impl FnOnce(Config) -> std::io::Result<App>) {
 pub fn default_app(config: Config) -> std::io::Result<App> {
     #[cfg(feature = "s3")]
     let s3 = config.s3.clone();
-    let builder = App::builder(config);
+    let mut builder = App::builder(config);
+    // Spike #685: `SLICEFS_CHUNK_CACHE=weak` picks the shared weak cache in
+    // place of the per-reader slot, for the A/B runs. Not a config key.
+    if let Some(v) = std::env::var_os("SLICEFS_CHUNK_CACHE") {
+        let kind = slicefs::app::ChunkCacheKind::parse(&v.to_string_lossy()).map_err(std::io::Error::other)?;
+        builder = builder.chunk_cache(kind);
+    }
     #[cfg(feature = "s3")]
     let builder = builder.backend(std::sync::Arc::new(slicefs::backend::S3Backend::new(s3)));
     builder.build()

@@ -24,6 +24,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use object_core::ObjectId;
 use pools::PooledBuf;
 
+mod relieve;
+
 /// The cap of the slots of [`crate::Buffers::pooled`]: 64 MiB.
 ///
 /// It is 4 x 16 MiB (`ChunkProfile::MAX_LIMIT`, the largest chunk of any
@@ -45,7 +47,16 @@ pub const DEFAULT_SLOT_BYTES: usize = 64 << 20;
 /// Locks `m`; a panic of another holder does not make the lock unusable (the
 /// table is consistent after each step of a holder).
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    SLOT_LOCK.lock(m)
+}
+
+/// Spike #685: the busy count and the wait of the table lock of all
+/// [`Slots`] of the process, for the A/B against the weak cache.
+static SLOT_LOCK: pools::LockWait = pools::LockWait::new();
+
+/// The lock counters of the slot table lock (all [`Slots`] of the process).
+pub fn slot_lock_stats() -> pools::LockWaitStats {
+    SLOT_LOCK.stats()
 }
 
 /// The checked bytes of one chunk: a range of a shared pooled buffer.

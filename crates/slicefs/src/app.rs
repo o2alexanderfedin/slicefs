@@ -13,6 +13,28 @@ use crate::collector::{Collector, EngineCollector};
 use crate::config::Config;
 use crate::location::{self, Location};
 use crate::opener::OpenMode;
+use crate::pressure::Governor;
+
+/// Spike #685: which decoded-chunk cache the default buffers have.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChunkCacheKind {
+    /// The per-reader slot of Phase 55 (the default).
+    #[default]
+    Slot,
+    /// The shared weak cache (`Buffers::pooled_weak`).
+    Weak,
+}
+
+impl ChunkCacheKind {
+    /// `slot` or `weak` (the variable `SLICEFS_CHUNK_CACHE` of the spike).
+    pub fn parse(s: &str) -> Result<ChunkCacheKind, String> {
+        match s {
+            "slot" => Ok(ChunkCacheKind::Slot),
+            "weak" => Ok(ChunkCacheKind::Weak),
+            _ => Err(format!("invalid chunk cache {s:?}; use slot or weak")),
+        }
+    }
+}
 
 /// The one function that builds an engine `Store` (see [`App::open_store`]).
 pub trait StoreOpener {
@@ -102,6 +124,8 @@ struct Inner {
     codecs: Arc<Codecs>,
     /// The read buffers of every store.
     buffers: Arc<Buffers>,
+    /// The memory pressure policy (spike #685).
+    governor: Arc<Governor>,
 }
 
 impl App {
@@ -111,7 +135,7 @@ impl App {
     }
 
     pub fn builder(config: Config) -> AppBuilder {
-        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, codecs: None, buffers: None }
+        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, codecs: None, buffers: None, chunk_cache: ChunkCacheKind::Slot, governor: None }
     }
 
     pub fn config(&self) -> &Config {
@@ -138,6 +162,12 @@ impl App {
     /// `Buffers::none()` with the key `pools = off`.
     pub fn buffers(&self) -> Arc<Buffers> {
         Arc::clone(&self.inner.buffers)
+    }
+
+    /// The memory pressure policy: the caches of this `App` are registered
+    /// with it (spike #685).
+    pub fn governor(&self) -> Arc<Governor> {
+        Arc::clone(&self.inner.governor)
     }
 
     pub(crate) fn tuning(&self) -> &Tuning {
@@ -246,6 +276,8 @@ pub struct AppBuilder {
     file_sync: FileSync,
     codecs: Option<Arc<Codecs>>,
     buffers: Option<Arc<Buffers>>,
+    chunk_cache: ChunkCacheKind,
+    governor: Option<Arc<Governor>>,
 }
 
 impl AppBuilder {
@@ -304,6 +336,21 @@ impl AppBuilder {
         self
     }
 
+    /// Spike #685: the decoded-chunk cache of the default buffers
+    /// (`ChunkCacheKind::Slot`, the per-reader slot, is the default). Given
+    /// [`AppBuilder::buffers`] win over it, and `pools = off` keeps no cache.
+    pub fn chunk_cache(mut self, kind: ChunkCacheKind) -> Self {
+        self.chunk_cache = kind;
+        self
+    }
+
+    /// The memory pressure policy (default: a new [`Governor`] on the clock
+    /// of the `App`).
+    pub fn governor(mut self, g: Arc<Governor>) -> Self {
+        self.governor = Some(g);
+        self
+    }
+
     /// For a test only: this program knows the header flag `name`, as a newer
     /// release that knows it would ([`StoreOpener::knows_flag`]). A header is
     /// a create-once tag, so a test cannot take a flag out of it; it gives the
@@ -348,15 +395,22 @@ impl AppBuilder {
             })
         });
         let buffers = self.buffers.unwrap_or_else(|| {
-            Arc::new(match self.config.host.pools {
-                Some(false) => Buffers::none(),
+            Arc::new(match (self.config.host.pools, self.chunk_cache) {
+                (Some(false), _) => Buffers::none(),
+                (_, ChunkCacheKind::Weak) => Buffers::pooled_weak(),
                 _ => Buffers::pooled(),
             })
         });
+        let clock = self.clock.unwrap_or_else(|| Arc::new(SystemClock::default()));
+        let governor = self.governor.unwrap_or_else(|| Arc::new(Governor::new(Arc::clone(&clock))));
+        if let Some(c) = buffers.chunks() {
+            governor.register(Arc::clone(c) as Arc<dyn pools::Relieve>);
+        }
+        governor.register(Arc::clone(buffers.slots()) as Arc<dyn pools::Relieve>);
         Ok(App {
             inner: Arc::new(Inner {
                 config: self.config,
-                clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock::default())),
+                clock,
                 tuning: self.tuning.unwrap_or_default(),
                 backends,
                 host_ids,
@@ -366,6 +420,7 @@ impl AppBuilder {
                 file_sync: self.file_sync,
                 codecs,
                 buffers,
+                governor,
             }),
         })
     }

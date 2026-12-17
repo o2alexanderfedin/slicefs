@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use pools::{BufferPool, BufferStats, ByteClasses, NoBuffers, PooledBuf};
 
+use crate::chunk_cache::{new_chunk_cache, ChunkCache};
 use crate::slots::{Slots, DEFAULT_SLOT_BYTES};
 
 /// The size classes of [`Buffers::pooled`], in bytes:
@@ -40,6 +41,8 @@ pub const DEFAULT_BUFFER_BYTES: usize = 2 << 20;
 pub struct Buffers {
     pool: Arc<dyn BufferPool>,
     slots: Arc<Slots>,
+    /// The decoded-chunk cache of spike #685, in place of the slots.
+    chunks: Option<Arc<ChunkCache>>,
 }
 
 impl fmt::Debug for Buffers {
@@ -64,7 +67,7 @@ impl Buffers {
     /// Buffers from the given pool, with slots that hold at most
     /// `slot_bytes` together.
     pub fn with_slot_bytes(pool: Arc<dyn BufferPool>, slot_bytes: usize) -> Self {
-        Buffers { pool, slots: Arc::new(Slots::new(slot_bytes)) }
+        Buffers { pool, slots: Arc::new(Slots::new(slot_bytes)), chunks: None }
     }
 
     /// Buffers in the classes [`BUFFER_CLASSES`] that keep at most
@@ -78,7 +81,23 @@ impl Buffers {
     /// slots keep no chunk ([`Slots::none()`]). `App` picks it for the key
     /// `pools = false`, so that key also turns the slots off. For A/B runs.
     pub fn none() -> Self {
-        Buffers { pool: Arc::new(NoBuffers::new()), slots: Arc::new(Slots::none()) }
+        Buffers { pool: Arc::new(NoBuffers::new()), slots: Arc::new(Slots::none()), chunks: None }
+    }
+
+    /// Spike #685: [`Buffers::pooled`] with the shared decoded-chunk cache
+    /// in place of the slots. The cache tail has the slot cap
+    /// ([`DEFAULT_SLOT_BYTES`]); the slots keep nothing.
+    pub fn pooled_weak() -> Self {
+        let mut b = Buffers::pooled();
+        b.slots = Arc::new(Slots::none());
+        b.chunks = Some(Arc::new(new_chunk_cache(DEFAULT_SLOT_BYTES)));
+        b
+    }
+
+    /// The shared decoded-chunk cache, when these buffers have one
+    /// ([`Buffers::pooled_weak`]).
+    pub fn chunks(&self) -> Option<&Arc<ChunkCache>> {
+        self.chunks.as_ref()
     }
 
     /// A buffer with a capacity of at least `min_len` and no readable byte.

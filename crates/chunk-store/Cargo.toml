@@ -9,6 +9,7 @@ description = "Content-addressed chunk store: a front over the storage engine, w
 object-core = { path = "../object-core" }
 storage = { path = "../storage" }
 storage-engine = { path = "../storage-engine" }
+pools = { path = "../pools" }
 zstd.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

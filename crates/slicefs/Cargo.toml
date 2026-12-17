@@ -21,6 +21,7 @@ test-support = []
 
 [dependencies]
 storage-engine = { path = "../storage-engine" }
+pools = { path = "../pools" }
 chunk-store    = { path = "../chunk-store" }
 storage        = { path = "../storage" }
 object-core    = { path = "../object-core" }

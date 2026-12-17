@@ -32,6 +32,8 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use storage_engine::{SharedChunk, SlotOwner};
 
+mod weak_read;
+
 /// Most entries in a manifest node (a forced cut).
 pub const LEAF_ENTRIES: usize = 4096;
 
@@ -551,6 +553,10 @@ impl FileReader {
     /// in the slot. This holds with no bad read and no moved pack. The
     /// caller bounds `size`.
     pub fn read_into(&mut self, store: &ChunkStore, offset: u64, size: usize) -> Result<ReadOut> {
+        // Spike #685: the shared decoded-chunk cache in place of the slot.
+        if let Some(cache) = store.buffers().chunks() {
+            return self.read_into_weak(store, cache, offset, size);
+        }
         let end = self.len().min(offset.saturating_add(size as u64));
         if offset >= end {
             return Ok(ReadOut::empty());

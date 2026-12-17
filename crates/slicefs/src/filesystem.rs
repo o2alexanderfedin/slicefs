@@ -1910,7 +1910,9 @@ impl SliceFsFilesystem {
             let store = io.store();
             (store.codecs(), store.buffers())
         };
-        format!("pools: {} buffers {} slots {}", codecs.stats(), buffers.stats(), buffers.slots().stats())
+        let mut line = format!("pools: {} buffers {} slots {}", codecs.stats(), buffers.stats(), buffers.slots().stats());
+        crate::pressure_line::append(&mut line, &self.io.lock().unwrap_or_else(|e| e.into_inner()).store().read_counters(), &buffers);
+        line
     }
 
     /// True if a test hook fails this rebase step (see `test_fail_steps`).
