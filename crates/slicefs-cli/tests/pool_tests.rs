@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,16 @@ fn wait_count(ran: &Ran, n: usize) -> usize {
     *ran.more.wait_timeout_while(g, Duration::from_secs(2), |got| *got < n).unwrap().0
 }
 
+/// Wait (an event poll of real time, 5 s at most) until one submit of
+/// `pool` waits for room in the queue.
+fn waits_to_submit(pool: &Pool) {
+    let t = Instant::now();
+    while pool.test_submits_waiting() != 1 {
+        assert!(t.elapsed() < Duration::from_secs(5), "no submit waits for room in the queue");
+        std::thread::yield_now();
+    }
+}
+
 const LARGE: usize = 1 << 30;
 
 #[test]
@@ -136,11 +146,10 @@ fn submit_blocks_at_the_slot_bound() {
             pool.submit(0, job);
             let _ = tx.send(());
         });
-        assert_eq!(
-            rx.recv_timeout(Duration::from_millis(200)),
-            Err(RecvTimeoutError::Timeout),
-            "a submit to a queue with no free slot blocks"
-        );
+        // The submit waits for a free slot (the event of its wait), so it
+        // has not returned.
+        waits_to_submit(pool);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty), "a submit to a queue with no free slot blocks");
         rel.open();
         rx.recv_timeout(Duration::from_secs(2)).expect("the submit returns after the release");
     });
@@ -164,11 +173,10 @@ fn submit_blocks_at_the_byte_bound() {
             pool.submit(600, job);
             let _ = tx.send(());
         });
-        assert_eq!(
-            rx.recv_timeout(Duration::from_millis(200)),
-            Err(RecvTimeoutError::Timeout),
-            "a submit over the byte bound blocks"
-        );
+        // The submit waits for room for its bytes (the event of its wait),
+        // so it has not returned.
+        waits_to_submit(pool);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty), "a submit over the byte bound blocks");
         rel.open();
         rx.recv_timeout(Duration::from_secs(2)).expect("the submit returns after the release");
     });

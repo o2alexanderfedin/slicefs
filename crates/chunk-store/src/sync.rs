@@ -8,9 +8,11 @@
 //!   ranks the thread has locked; taking a lock against the rank panics with
 //!   `lock rank violation` (see the rules at [`Rank`]). A release build has no
 //!   stack and no checks.
-//! - A lock built with `.timed(site)` records its wait and hold time into
-//!   [`crate::lock_stats`] when the `lock-stats` feature is on; with the feature
-//!   off there is no timing code.
+//! - A lock built with `.timed(site, clock)` records its wait and hold time
+//!   into [`crate::lock_stats`] when the `lock-stats` feature is on. The times
+//!   are read from `clock`, the clock of the store that owns the lock (the
+//!   clock of the `App`; a test gives a `ManualClock`). With the feature off
+//!   there is no timing code and the clock is not kept.
 //! - The commit gate is a std lock that this shim does not own. [`rank::enter`]
 //!   puts a rank-1 entry on the stack while the thread holds the gate, and
 //!   [`rank::require_gate`] turns on the rule that a Stripe or Cell lock needs
@@ -23,6 +25,7 @@
 //! so a thread-local rank stack would mix them.
 
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::lock_stats::Site;
@@ -426,18 +429,27 @@ pub fn assert_none_at_least(_rank: Rank) {}
 
 // ── Timing ───────────────────────────────────────────────────────────────────
 
-/// Wait and hold of one acquisition; records into `lock_stats` when dropped.
+/// The site of a timed lock and the clock that its times come from.
 #[cfg(feature = "lock-stats")]
-struct Timing {
+struct TimedSite {
     site: Site,
+    clock: Arc<dyn Clock>,
+}
+
+/// Wait and hold of one acquisition, on the clock of the lock; records into
+/// `lock_stats` when dropped.
+#[cfg(feature = "lock-stats")]
+struct Timing<'a> {
+    site: Site,
+    clock: &'a dyn Clock,
     wait_ns: u64,
-    acquired: std::time::Instant,
+    acquired: Duration,
 }
 
 #[cfg(feature = "lock-stats")]
-impl Drop for Timing {
+impl Drop for Timing<'_> {
     fn drop(&mut self) {
-        let hold_ns = self.acquired.elapsed().as_nanos() as u64;
+        let hold_ns = self.clock.now().saturating_sub(self.acquired).as_nanos() as u64;
         crate::lock_stats::record(self.site, self.wait_ns, hold_ns);
     }
 }
@@ -445,35 +457,49 @@ impl Drop for Timing {
 /// Take a lock: `fast` is the try, `slow` the blocking call. The wait is 0
 /// when the lock was free.
 #[cfg(feature = "lock-stats")]
-fn acquire<G>(
-    site: Option<Site>,
+fn acquire<'a, G>(
+    timed: Option<&'a TimedSite>,
     fast: impl FnOnce() -> Option<G>,
     slow: impl FnOnce() -> G,
-) -> (G, Option<Timing>) {
-    let Some(site) = site else { return (slow(), None) };
+) -> (G, Option<Timing<'a>>) {
+    let Some(t) = timed else { return (slow(), None) };
+    let clock = &*t.clock;
     let (g, wait_ns) = match fast() {
         Some(g) => (g, 0),
         None => {
-            let t = std::time::Instant::now();
+            let start = clock.now();
             let g = slow();
-            (g, t.elapsed().as_nanos() as u64)
+            (g, clock.now().saturating_sub(start).as_nanos() as u64)
         }
     };
-    (g, Some(Timing { site, wait_ns, acquired: std::time::Instant::now() }))
+    (g, Some(Timing { site: t.site, clock, wait_ns, acquired: clock.now() }))
 }
 
 /// Rank, key and timing site of one lock.
-#[derive(Clone, Copy)]
 struct Meta {
     rank: Rank,
     key: u64,
-    #[cfg_attr(not(feature = "lock-stats"), allow(dead_code, reason = "only the lock-stats code reads it"))]
-    site: Option<Site>,
+    #[cfg(feature = "lock-stats")]
+    timed: Option<TimedSite>,
 }
 
 impl Meta {
     fn new(rank: Rank, key: u64) -> Self {
-        Meta { rank, key, site: None }
+        Meta {
+            rank,
+            key,
+            #[cfg(feature = "lock-stats")]
+            timed: None,
+        }
+    }
+
+    /// Time the lock as `site` on `clock` (with `lock-stats`; else a no-op).
+    #[cfg_attr(not(feature = "lock-stats"), allow(unused_variables, reason = "only the lock-stats code keeps the site and the clock"))]
+    fn time(&mut self, site: Site, clock: &Arc<dyn Clock>) {
+        #[cfg(feature = "lock-stats")]
+        {
+            self.timed = Some(TimedSite { site, clock: Arc::clone(clock) });
+        }
     }
 }
 
@@ -491,7 +517,7 @@ pub struct MutexGuard<'a, T> {
     g: imp::MutexGuard<'a, T>,
     rank: Entry,
     #[cfg(feature = "lock-stats")]
-    _timing: Option<Timing>,
+    _timing: Option<Timing<'a>>,
 }
 
 impl<T> Mutex<T> {
@@ -505,16 +531,17 @@ impl<T> Mutex<T> {
         Mutex { m: imp::Mutex::new(value), meta: Meta::new(rank, key) }
     }
 
-    /// Record the wait and hold of this lock as `site` (with `lock-stats`).
-    pub fn timed(mut self, site: Site) -> Self {
-        self.meta.site = Some(site);
+    /// Record the wait and hold of this lock as `site`, in the time of
+    /// `clock` (with `lock-stats`).
+    pub fn timed(mut self, site: Site, clock: &Arc<dyn Clock>) -> Self {
+        self.meta.time(site, clock);
         self
     }
 
     pub fn lock(&self) -> MutexGuard<'_, T> {
         Entry::check(self.meta.rank, self.meta.key);
         #[cfg(feature = "lock-stats")]
-        let (g, timing) = acquire(self.meta.site, || self.m.try_lock(), || self.m.lock());
+        let (g, timing) = acquire(self.meta.timed.as_ref(), || self.m.try_lock(), || self.m.lock());
         #[cfg(not(feature = "lock-stats"))]
         let g = self.m.lock();
         MutexGuard {
@@ -533,10 +560,11 @@ impl<T> Mutex<T> {
             g,
             rank: Entry::push(self.meta.rank, self.meta.key),
             #[cfg(feature = "lock-stats")]
-            _timing: self.meta.site.map(|site| Timing {
-                site,
+            _timing: self.meta.timed.as_ref().map(|t| Timing {
+                site: t.site,
+                clock: &*t.clock,
                 wait_ns: 0,
-                acquired: std::time::Instant::now(),
+                acquired: t.clock.now(),
             }),
         })
     }
@@ -576,7 +604,7 @@ pub struct RwLockReadGuard<'a, T> {
     g: imp::RwLockReadGuard<'a, T>,
     _rank: Entry,
     #[cfg(feature = "lock-stats")]
-    _timing: Option<Timing>,
+    _timing: Option<Timing<'a>>,
 }
 
 /// The write guard of an [`RwLock`].
@@ -584,7 +612,7 @@ pub struct RwLockWriteGuard<'a, T> {
     g: imp::RwLockWriteGuard<'a, T>,
     _rank: Entry,
     #[cfg(feature = "lock-stats")]
-    _timing: Option<Timing>,
+    _timing: Option<Timing<'a>>,
 }
 
 impl<T> RwLock<T> {
@@ -596,16 +624,17 @@ impl<T> RwLock<T> {
         RwLock { l: imp::RwLock::new(value), meta: Meta::new(rank, key) }
     }
 
-    /// Record the wait and hold of this lock as `site` (with `lock-stats`).
-    pub fn timed(mut self, site: Site) -> Self {
-        self.meta.site = Some(site);
+    /// Record the wait and hold of this lock as `site`, in the time of
+    /// `clock` (with `lock-stats`).
+    pub fn timed(mut self, site: Site, clock: &Arc<dyn Clock>) -> Self {
+        self.meta.time(site, clock);
         self
     }
 
     pub fn read(&self) -> RwLockReadGuard<'_, T> {
         Entry::check(self.meta.rank, self.meta.key);
         #[cfg(feature = "lock-stats")]
-        let (g, timing) = acquire(self.meta.site, || self.l.try_read(), || self.l.read());
+        let (g, timing) = acquire(self.meta.timed.as_ref(), || self.l.try_read(), || self.l.read());
         #[cfg(not(feature = "lock-stats"))]
         let g = self.l.read();
         RwLockReadGuard {
@@ -619,7 +648,7 @@ impl<T> RwLock<T> {
     pub fn write(&self) -> RwLockWriteGuard<'_, T> {
         Entry::check(self.meta.rank, self.meta.key);
         #[cfg(feature = "lock-stats")]
-        let (g, timing) = acquire(self.meta.site, || self.l.try_write(), || self.l.write());
+        let (g, timing) = acquire(self.meta.timed.as_ref(), || self.l.try_write(), || self.l.write());
         #[cfg(not(feature = "lock-stats"))]
         let g = self.l.write();
         RwLockWriteGuard {
@@ -1083,12 +1112,41 @@ mod tests {
             crate::lock_stats::snapshot().into_iter().find(|s| s.label == label).unwrap().count
         };
         let before = count("readers");
-        let m = Mutex::new(Rank::Short, ()).timed(Site::Readers);
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock::default());
+        let m = Mutex::new(Rank::Short, ()).timed(Site::Readers, &clock);
         drop(m.lock());
-        let l = RwLock::new(Rank::Short, ()).timed(Site::Readers);
+        let l = RwLock::new(Rank::Short, ()).timed(Site::Readers, &clock);
         drop(l.read());
         drop(l.write());
         assert!(count("readers") >= before + 3);
+    }
+
+    /// VT-03: a timed lock reads the clock that it was given, not real
+    /// time: a hold across a move of a manual clock is that move, and a
+    /// wait and a hold with no move are 0. `Handles` is not used by
+    /// chunk-store itself.
+    #[cfg(feature = "lock-stats")]
+    #[test]
+    fn timed_lock_reads_its_clock() {
+        use storage_engine::ManualClock;
+        const MOVE: Duration = Duration::from_secs(7);
+        let stats = || crate::lock_stats::snapshot().into_iter().find(|s| s.label == "handles").unwrap();
+        let manual = ManualClock::new();
+        let clock: Arc<dyn Clock> = manual.clone();
+        let m = Mutex::new(Rank::Short, ()).timed(Site::Handles, &clock);
+        let before = stats().count;
+        let g = m.lock();
+        manual.advance(MOVE);
+        drop(g);
+        drop(m.lock());
+        let s = stats();
+        assert_eq!(s.count, before + 2);
+        assert_eq!(s.wait_max_ns, 0, "no wait on the clock");
+        // The histogram keeps 3 significant digits: the max is the top of
+        // the bucket of the hold.
+        let hold = s.hold_max_ns;
+        assert!(hold >= MOVE.as_nanos() as u64 && hold < MOVE.as_nanos() as u64 * 1001 / 1000, "the hold across the move: {hold} ns");
+        assert_eq!(s.hold_p50_ns, 0, "the hold with no move of the clock");
     }
 
     #[test]

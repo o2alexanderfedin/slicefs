@@ -312,6 +312,8 @@ struct Shared {
     max_bytes: usize,
     queue_now: AtomicUsize,
     queue_max: AtomicUsize,
+    /// Submits that wait now for room in the queue.
+    submits_waiting: AtomicUsize,
     jobs: AtomicU64,
     jobs_per_worker: Vec<AtomicU64>,
     max_weight: AtomicUsize,
@@ -360,6 +362,23 @@ impl fmt::Display for PoolStats {
             self.queue_max,
             per.join(",")
         )
+    }
+}
+
+/// Counts a submit in its wait for room (`Shared::submits_waiting`) until
+/// it is dropped (every exit of the wait).
+struct SubmitWaiting<'a>(&'a AtomicUsize);
+
+impl<'a> SubmitWaiting<'a> {
+    fn enter(n: &'a AtomicUsize) -> Self {
+        n.fetch_add(1, Ordering::Relaxed);
+        SubmitWaiting(n)
+    }
+}
+
+impl Drop for SubmitWaiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -413,6 +432,7 @@ impl Pool {
             max_bytes: bytes,
             queue_now: AtomicUsize::new(0),
             queue_max: AtomicUsize::new(0),
+            submits_waiting: AtomicUsize::new(0),
             jobs: AtomicU64::new(0),
             jobs_per_worker: (0..n).map(|_| AtomicU64::new(0)).collect(),
             max_weight: AtomicUsize::new(0),
@@ -452,7 +472,10 @@ impl Pool {
         let mut last_warn = start;
         let mut q = s.lock();
         let scope = SliceScope::new(&*s.clock);
+        // A test sees this submit in the wait (`test_submits_waiting`).
+        let mut waiting = None;
         while !(q.jobs.is_empty() || (q.jobs.len() < s.slots && q.bytes.saturating_add(weight) <= s.max_bytes)) {
+            waiting.get_or_insert_with(|| SubmitWaiting::enter(&s.submits_waiting));
             let (verdict, now) = watch.check_now(&*s.clock, &s.progress, self.submit_wait);
             if verdict == Verdict::Abort {
                 eprintln!(
@@ -468,6 +491,7 @@ impl Pool {
             q = s.not_full.wait_timeout(q, scope.slice(watch.left(now, self.submit_wait)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
         }
         drop(scope);
+        drop(waiting);
         q.jobs.push_back(Queued { job, weight, submitted: start });
         q.bytes += weight;
         let n = q.jobs.len();
@@ -475,6 +499,11 @@ impl Pool {
         s.queue_max.fetch_max(n, Ordering::Relaxed);
         drop(q);
         s.not_empty.notify_one();
+    }
+
+    /// Test hook: the submits that wait now for room in the queue.
+    pub fn test_submits_waiting(&self) -> usize {
+        self.shared.submits_waiting.load(Ordering::Relaxed)
     }
 
     /// The counters now.

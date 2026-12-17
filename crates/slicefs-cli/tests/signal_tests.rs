@@ -20,5 +20,13 @@ fn a_signal_calls_the_stop_callback_and_ignored_signals_stay_ignored() {
     unsafe { libc::raise(libc::SIGTERM) };
     let got = rx.recv_timeout(Duration::from_secs(5)).expect("the stop callback did not run");
     assert_eq!(got, libc::SIGTERM, "SIGHUP was ignored at start, so SIGTERM comes first");
-    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "the callback runs once");
+    // The callback ran once: SIGHUP was raised first, so a handler of it
+    // would have come before SIGTERM. SIGHUP stays ignored: `install` put no
+    // handler on it. (A second stop signal exits the process; it does not
+    // call the callback again.)
+    // SAFETY: a zeroed sigaction is a valid value to read the action into.
+    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the action of SIGHUP; the pointers are valid.
+    assert_eq!(unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut old) }, 0, "sigaction of SIGHUP");
+    assert_eq!(old.sa_sigaction, libc::SIG_IGN, "SIGHUP stays ignored");
 }
