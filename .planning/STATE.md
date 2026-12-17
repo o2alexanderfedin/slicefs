@@ -4,17 +4,17 @@ milestone: v2.7
 milestone_name: Stable format, seed CLI and faster reads
 current_phase: 55
 current_phase_name: Decoded-chunk slot and cold-read measurement
-status: executing
-stopped_at: Phase 55 plans 55-01 to 55-07 done; PR into develop pending
-last_updated: "2026-12-16T23:19:17.974Z"
+status: audit done, owner decisions pending
+stopped_at: v2.7 milestone audit done (gaps_found); owner decisions pending
+last_updated: "2026-12-17T01:25:04.000Z"
 last_activity: 2026-12-16
-state_head: b071edaa5289dcc658bd5098da222124cd6e24c8
+state_head: 997afe7b
 progress:
   total_phases: 5
-  completed_phases: 4
+  completed_phases: 5
   total_plans: 39
   completed_plans: 39
-  percent: 95
+  percent: 100
 ---
 
 # Project State
@@ -24,22 +24,22 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-15)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** v2.7, Phase 55 (decoded-chunk slot and cold-read measurement, #648)
+**Current focus:** v2.7 milestone audit done; owner decisions pending (READ-01, VT-03)
 
 ## Current Position
 
-Phase: 55 of 52-56 (Decoded-chunk slot and cold-read measurement)
-Plan: 0 of 6 SUMMARY files on develop
-Status: Executing. Phases 52 (PR #651), 53 (PR #667), 54 (PRs #652, #660) and 56 (PR #653) are merged into develop.
-Last activity: 2026-12-16 — Phase 53 merged (PR #667); tracking files brought up to date
+Phase: all 5 phases of v2.7 (52-56) complete and merged
+Plan: 39 of 39
+Status: Audit done, owner decisions pending. Phases 52 (PR #651), 53 (PR #667), 54 (PRs #652, #660), 55 (PR #689, completed 2026-12-16) and 56 (PR #653) are merged into develop.
+Last activity: 2026-12-16 — v2.7 milestone audit (`.planning/v2.7-MILESTONE-AUDIT.md`): gaps_found, 12 of 14 requirements met, READ-01 and VT-03 partly met
 
-Next for Phase 55: finish the plans, then the review fixes and the code review, then merge.
-Then for v2.7: the milestone audit (/gsd-audit-milestone), then complete (/gsd-complete-milestone).
+Owner decisions pending (from the audit):
+- (a) READ-01 is partly met: 73 syscalls per MiB against the target of 24-32, and 4.14 copies per MiB for text (54-07).
+- (b) VT-03: the `lock_wait_rows.rs` real-time exception (56-07).
+- (c) VT-03: one `recv_timeout(300 ms)` fixed wait that the gate does not see (56-REVIEW).
+- (d) VT-03: the stress harness takes 18.5 s against 16.2 s (56 deferred item 2).
 
-Open owner items for the audit:
-- READ-01 is partly met: 73 syscalls per MiB against the target of 24-32 (54-07). Accept, or open follow-up work.
-- VT-03: accept or reject the `lock_wait_rows.rs` real-time exception (56-07); one `recv_timeout(300 ms)` fixed wait is not seen by the gate (56-REVIEW).
-- No VERIFICATION.md exists for Phases 52, 53, 54 and 56. The evidence is the SUMMARY and REVIEW files. Some review fixes are marked "requires human verification".
+Also open: bug #686 (rehash power-loss resume fails at 9 of 115 points; fix in progress), flakes #683, #659, #665, the unmeasured write-speed effect of the macOS `MapBig` rule (55-07), and no VERIFICATION.md for any v2.7 phase.
 
 
 ## Performance Metrics
@@ -267,12 +267,11 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-16
-Stopped at: Phase 55 plans done; PR pending
+Stopped at: v2.7 milestone audit done; owner decisions pending
 Resume file: None
 
 ## Operator Next Steps
 
-- Finish Phase 55: the remaining plans, the review fixes and the code review, then merge into develop.
-- Then run /gsd-audit-milestone for v2.7 and decide the owner items above (READ-01, VT-03).
-- Then run /gsd-complete-milestone.
+- Owner: decide items (a) to (d) of `.planning/v2.7-MILESTONE-AUDIT.md` (READ-01, VT-03).
+- Then run /gsd-complete-milestone, or plan a closure phase for the items that are not accepted.
 - Issues #156, #622, #623, #648, #632, #451 and #466 are still open on GitHub; close them as the owner decides.
