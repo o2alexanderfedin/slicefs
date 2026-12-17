@@ -32,8 +32,12 @@
 # SliceFS/direct; ro_cx = CPU ratio (daemon + reader) / direct reader. The
 # order of on and off is reversed in even rounds, as in ab.sh.
 # bash 3.2 and BSD tools: no timeout, no mountpoint, no date +%N. Every wait
-# and every step has a bound; a process is stopped only through a pid that
-# this script started. No path is written to OUT.
+# and every step has a bound: each step runs in a process group of its own
+# (python3 setpgid, then exec), and at its limit the whole group is stopped
+# (kill -9 of the group: the step and its children, for example the dd of a
+# timed read). A process is stopped only through a pid or a group that this
+# script started. The cleanup never deletes the run dir while a mount under
+# it is still there. No path is written to OUT.
 B=${1:?usage: cold-read-macos.sh <slicefs-binary> <OUT>}
 OUTF=${2:?usage: cold-read-macos.sh <slicefs-binary> <OUT>}
 ROUNDS=${ROUNDS:-3}; MIB=${MIB:-256}
@@ -69,24 +73,31 @@ with open(src, "rb") as a, open(dst, "wb") as b:
     os.fsync(b.fileno())
 PY
 
-# run <limit-s> <cmd...>: the command in the background, stopped with kill -9
-# of its own pid after <limit-s>; returns its exit code (124 on the limit).
-# The command writes its own time stamps where a time is needed.
+# run <limit-s> <cmd...>: the command (a program, not a shell function) in
+# the background in a process group of its own, stopped with kill -9 of the
+# group after <limit-s>; returns its exit code (124 on the limit). The group
+# has the pid of the command: python3 makes the group and then becomes the
+# command (exec). The command writes its own time stamps where a time is
+# needed.
+SETPG='import os, sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])'
 run() {
   local lim=$1 s=$SECONDS; shift
-  "$@" >"$W/step.out" 2>&1 & local p=$!
+  python3 -c "$SETPG" "$@" >"$W/step.out" 2>&1 & local p=$!
   while kill -0 $p 2>/dev/null; do
-    if [ $((SECONDS - s)) -ge "$lim" ]; then kill -9 $p 2>/dev/null; wait $p 2>/dev/null; return 124; fi
+    if [ $((SECONDS - s)) -ge "$lim" ]; then
+      kill -9 -- -$p 2>/dev/null || kill -9 $p 2>/dev/null
+      wait $p 2>/dev/null; return 124
+    fi
     sleep 0.1
   done
   wait $p
 }
 
-# timed_dd <file>: dd bs=1m to /dev/null, timed by one python process (no
-# python start inside the timed part); writes "<seconds> <dd user+sys
-# seconds>" to $W/ts.
-timed_dd() {
-  python3 -c '
+# timed_dd.py <file> <ts>: dd bs=1m to /dev/null, timed by one python process
+# (no python start inside the timed part); writes "<seconds> <dd user+sys
+# seconds>" to <ts>. A script, not a shell function, so that run stops it
+# and its dd as one process group.
+cat > "$W/timed_dd.py" <<'PY'
 import resource, subprocess, sys, time
 r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
 a = time.time()
@@ -97,8 +108,7 @@ if rc:
     sys.exit(rc)
 c = (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime)
 open(sys.argv[2], "w").write(f"{b - a:.4f} {c:.4f}\n")
-' "$1" "$W/ts"
-}
+PY
 ratio() { awk -v a="$1" -v b="$2" 'BEGIN{if (b > 0) printf "%.2f", a/b; else print "-"}'; }
 perm() { awk -v c="$1" -v m="$MIB" 'BEGIN{printf "%.2f", c*1000/m}'; }
 rate() { awk -v s="$1" -v m="$MIB" 'BEGIN{printf "%.1f", m/s}'; }
@@ -123,21 +133,30 @@ stop_mount() {
   if kill -0 "$w" 2>/dev/null; then
     [ -n "$DP" ] && kill -9 "$DP" 2>/dev/null
     kill -9 "$w" 2>/dev/null; wait "$w" 2>/dev/null
-    umount -f "$MNT" 2>/dev/null
+    run 60 umount -f "$MNT"
     DP=; TP=; return 1
   fi
   wait "$w" 2>/dev/null
   DP=; TP=; return 0
 }
 
+# A mount under the run dir (with or without the /private prefix).
+mount_under_run_dir() { mount | grep -qF -e " on $W/" -e " on ${W#/private}/"; }
 cleanup() {
   if [ -n "$TP" ] || [ -n "$DP" ]; then
     run 60 "$B" unmount "$MNT"
     [ -n "$DP" ] && kill -9 "$DP" 2>/dev/null
     [ -n "$TP" ] && kill -9 "$TP" 2>/dev/null
-    umount -f "$MNT" 2>/dev/null
+    run 60 umount -f "$MNT"
   fi
-  [ "$OWN" = 1 ] && rm -rf "$W"
+  # Never delete into a mount: a failed unmount keeps the run dir.
+  if [ "$OWN" = 1 ]; then
+    if mount_under_run_dir; then
+      echo "a mount under the run dir is still there; the run dir is kept: $W" >&2
+    else
+      rm -rf "$W"
+    fi
+  fi
 }
 trap cleanup EXIT
 
@@ -147,7 +166,7 @@ drop() { [ "$PURGE" = yes ] && sudo -n purge >/dev/null 2>&1; }
 
 out "== macOS baseline (FSKit), commit $COMMIT, date $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 out "HOST os=$(sw_vers -productVersion) cpus=$(sysctl -n hw.ncpu) load=$(load1) backend=fskit purge=$PURGE mib=$MIB rounds=$ROUNDS"
-out "METHOD cold=a new FSKit mount for each read (plus purge of the file cache when purge=yes); direct=the same dd read of the source file on APFS right before each SliceFS read, the same purge (purge=no: both read their backing bytes from the file cache); reader cpu=user+sys of dd from getrusage; cpu=ps -o cputime of the daemon before and after the read, 10 ms steps, in ms/MiB; peak RSS=maximum resident set size of /usr/bin/time -l over the read-only mount, which only reads (it counts freed MADV_FREE pages too), and peak memory footprint of the same output; text corpus=tar of /usr/share /usr/lib /usr/libexec plus /usr/bin/*; not comparable with the Linux rows"
+out "METHOD cold=a new FSKit mount for each read (plus purge of the file cache when purge=yes); direct=the same dd read of the source file on APFS right before each SliceFS read, the same purge (purge=no: both read their backing bytes from the file cache); reader cpu=user+sys of dd from getrusage; cpu=ps -o cputime of the daemon before and after the read, 10 ms steps, in ms/MiB (the slicefs daemon only: the CPU of the FUSE-T/FSKit extension is not counted); peak RSS=maximum resident set size of /usr/bin/time -l over the read-only mount, which only reads (it counts freed MADV_FREE pages too), and peak memory footprint of the same output; text corpus=tar of /usr/share /usr/lib /usr/libexec plus /usr/bin/*; not comparable with the Linux rows"
 
 head -c $((MIB * 1048576)) /dev/urandom > "$W/rand"
 (tar cf - /usr/share /usr/lib /usr/libexec 2>/dev/null; cat /usr/bin/* 2>/dev/null) | head -c $((MIB * 1048576)) > "$W/text"
@@ -179,7 +198,7 @@ one_row() { # $1 round, $2 profile, $3 corpus, $4 cfg
   # The direct read of the source, right before the SliceFS read.
   if [ -z "$fail" ]; then
     drop
-    run "$T" timed_dd "$W/$corpus" || fail=d_read
+    run "$T" python3 "$W/timed_dd.py" "$W/$corpus" "$W/ts" || fail=d_read
     [ -z "$fail" ] && { read dsec dcs < "$W/ts"; d_rd=$(rate $dsec); d_dc=$(perm $dcs); }
   fi
   # A fresh read-only mount under /usr/bin/time -l that only reads.
@@ -193,7 +212,7 @@ one_row() { # $1 round, $2 profile, $3 corpus, $4 cfg
       else
         drop
         c0=$(ticks $DP)
-        run "$T" timed_dd "$MNT/f"; rc=$?
+        run "$T" python3 "$W/timed_dd.py" "$MNT/f" "$W/ts"; rc=$?
         c1=$(ticks $DP)
         if [ $rc != 0 ]; then fail=ro_read; [ $rc = 124 ] && fail=ro_read_time
         else

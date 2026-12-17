@@ -27,8 +27,11 @@
 # (user + sys); tx = time ratio SliceFS/direct (d1 for rw, d2 for ro);
 # cx = CPU ratio (daemon + reader) / direct reader.
 # The order of on and off, and of the two builds, is reversed in even rounds.
-# Every wait has a bound; a process is stopped only through the pid that this
-# script started. Everything is appended to the OUT file; no host path is printed.
+# Every wait has a bound: each step on a mount (store create, the writes, the
+# dd reads, the cmp) runs under `timeout T` (T s, default 300; FAIL=<step>_time
+# at the limit), and a trap unmounts a mount that is left at the exit. A
+# process is stopped only through the pid that this script started.
+# Everything is appended to the OUT file; no host path is printed.
 set -u
 B=${B:-/target/release/slicefs}; BUILD=${BUILD:-after}; COMMIT=${COMMIT:-unknown}
 if [ "${1:-}" = --copy-bin ]; then
@@ -37,7 +40,7 @@ if [ "${1:-}" = --copy-bin ]; then
 fi
 OUTF=${1:?usage: cold-read.sh <out file> [<bin2> <build2> <commit2>]}
 BIN2=${2:-}; BUILD2=${3:-before}; COMMIT2=${4:-unknown}
-ROUNDS=${ROUNDS:-3}; MIB=${MIB:-256}
+ROUNDS=${ROUNDS:-3}; MIB=${MIB:-256}; T=${T:-300}
 PROFILES=${PROFILES:-4/8/32 1024/4096/16384}; CORPORA=${CORPORA:-rand text}; CFGS=${CFGS:-on off}
 R=/work
 
@@ -48,6 +51,13 @@ ratio() { awk -v a=$1 -v b=$2 'BEGIN{if (b > 0) printf "%.2f", a/b; else print "
 load1() { cut -d' ' -f1 /proc/loadavg; }
 
 P=; M=
+# fail_as <step> <exit code>: the FAIL name of a step (<step>_time at the
+# limit of timeout).
+fail_as() { if [ "$2" = 124 ]; then fail=$1_time; else fail=$1; fi; }
+# At the exit (also on a signal): a mount that is still there is unmounted,
+# with the bounds of unmount_at.
+# main sets the traps: it runs in the subshell of the tee pipe.
+cleanup() { [ -n "$P" ] && kill -0 "$P" 2>/dev/null && unmount_at; P=; }
 # mount_at <mnt> <log> <args before mount ...> -- <args after mount ...>
 mount_at() {
   local pre=() post=()
@@ -80,7 +90,7 @@ unmount_at() {
 timed_read() {
   local f=$1 pid=${2:-} c0=0 c1=0 t
   drop; [ -n "$pid" ] && c0=$(cpu $pid)
-  t=$( { TIMEFORMAT='%3R %3U %3S'; time dd if="$f" of=/dev/null bs=1M status=none; } 2>&1 ) || return 1
+  t=$( { TIMEFORMAT='%3R %3U %3S'; time timeout "$T" dd if="$f" of=/dev/null bs=1M status=none; } 2>&1 ) || return $?
   [ -n "$pid" ] && c1=$(cpu $pid)
   set -- $t
   SEC=$1
@@ -97,21 +107,24 @@ one_row() { # $1 round, $2 profile, $3 corpus, $4 cfg, $5 binary, $6 build label
   N=$((N + 1))
   [ "$cfg" = off ] && G=(--pools false)
   rm -rf $R/store
-  if ! $B store create --chunk-profile "$prof" $R/store >/tmp/sc.log 2>&1; then
-    fail=store_create; tail -3 /tmp/sc.log
-  fi
+  local rc
+  timeout "$T" $B store create --chunk-profile "$prof" $R/store >/tmp/sc.log 2>&1; rc=$?
+  [ $rc = 0 ] || { fail_as store_create $rc; tail -3 /tmp/sc.log; }
   # The writable mount: write the file and a filler; d1, then the rw read.
   if [ -z "$fail" ]; then
     if mount_at /tmp/m$N-rw /tmp/m$N-rw.log ${G[@]+"${G[@]}"} --; then
-      if ! dd if=$R/$corpus of="$M/f" bs=1M conv=fsync status=none; then fail=write
-      elif ! dd if=$R/filler of="$M/filler" bs=1M conv=fsync status=none; then fail=filler
-      elif ! timed_read $R/$corpus; then fail=d1_read
-      else
+      timeout "$T" dd if=$R/$corpus of="$M/f" bs=1M conv=fsync status=none; rc=$?
+      if [ $rc != 0 ]; then fail_as write $rc
+      else timeout "$T" dd if=$R/filler of="$M/filler" bs=1M conv=fsync status=none; rc=$?; [ $rc = 0 ] || fail_as filler $rc; fi
+      if [ -z "$fail" ]; then timed_read $R/$corpus; rc=$?; [ $rc = 0 ] || fail_as d1_read $rc; fi
+      if [ -z "$fail" ]; then
         d1=($RD $DC $SEC $CPUS)
-        if ! timed_read "$M/f" $P; then fail=rw_read
+        timed_read "$M/f" $P; rc=$?
+        if [ $rc != 0 ]; then fail_as rw_read $rc
         else
           rw=($RD $CP $DC $(ratio $SEC ${d1[2]}) $(ratio $CPUS ${d1[3]}))
-          cmp -s "$M/f" $R/$corpus || fail=CONTENT_MISMATCH_rw
+          timeout "$T" cmp -s "$M/f" $R/$corpus; rc=$?
+          [ $rc = 0 ] || { fail=CONTENT_MISMATCH_rw; [ $rc = 124 ] && fail=cmp_rw_time; }
         fi
       fi
       unmount_at || fail=${fail:-rw_unmount}
@@ -121,12 +134,15 @@ one_row() { # $1 round, $2 profile, $3 corpus, $4 cfg, $5 binary, $6 build label
   fi
   # d2, then a fresh read-only mount that only reads.
   if [ -z "$fail" ]; then
-    if ! timed_read $R/$corpus; then fail=d2_read
+    timed_read $R/$corpus; rc=$?
+    if [ $rc != 0 ]; then fail_as d2_read $rc
     elif d2=($RD $DC $SEC $CPUS) && mount_at /tmp/m$N-ro /tmp/m$N-ro.log ${G[@]+"${G[@]}"} -- --read-only --follow-interval 0; then
-      if ! timed_read "$M/f" $P; then fail=ro_read
+      timed_read "$M/f" $P; rc=$?
+      if [ $rc != 0 ]; then fail_as ro_read $rc
       else
         ro=($RD $CP $DC $(ratio $SEC ${d2[2]}) $(ratio $CPUS ${d2[3]}))
-        cmp -s "$M/f" $R/$corpus || fail=CONTENT_MISMATCH_ro
+        timeout "$T" cmp -s "$M/f" $R/$corpus; rc=$?
+        [ $rc = 0 ] || { fail=CONTENT_MISMATCH_ro; [ $rc = 124 ] && fail=cmp_ro_time; }
         # After the cmp, as in ab.sh: the peak of every read of this mount.
         ro_hwm=$(awk '/^VmHWM/{print int($2/1024)}' /proc/$P/status)
       fi
@@ -147,6 +163,8 @@ one_row() { # $1 round, $2 profile, $3 corpus, $4 cfg, $5 binary, $6 build label
 }
 
 main() {
+  trap cleanup EXIT
+  trap 'cleanup; exit 130' INT TERM
   echo "== $BUILD, commit $COMMIT${BIN2:+; $BUILD2, commit $COMMIT2 (interleaved)}, date $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "HOST nproc=$(nproc) load=$(load1) kernel=$(uname -r) mib=$MIB rounds=$ROUNDS"
   [ -x "$B" ] || { echo "FAIL=no_binary"; return 1; }
