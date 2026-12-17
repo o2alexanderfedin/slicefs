@@ -1,0 +1,52 @@
+== run-macos.sh date=2026-12-17T23:16:30Z rounds=4 warmup=1 only_b=0
+CMD scripts/bench/build-cache/run-macos.sh --rounds 4 --work <work>
+SLICEFS version=2.7.0 commit=5dde158a
+SOURCE commit=7cc309de cmd=cargo_build_--workspace profile=debug CARGO_INCREMENTAL=0
+TOOLS rustc=rustc_1.95.0-nightly_(9e79395f9_2026-02-10) cargo=cargo_1.95.0-nightly_(fe2f314ae_2026-01-30) sccache=0.20.1 toolchain=nightly-2026-02-11-x86_64-apple-darwin
+HOST os=26.2 kernel=25.2.0 cpus=32 cpu=Intel(R)_Xeon(R)_W-3245_CPU_@_3.20GHz mem_mib=196608 load=41.60
+HOST fuset=org.fuse-t.core.1.2.9 org.fuse-t.fskit.1.2.9 org.fuse-t.1.0.54  backend=fskit purge=no workfs=APFS
+WARMUP rc=0 sec=109 (no sccache; not a result)
+RUN r=1 kind=rebuild cond=A rc=0 load=60.58 wall=109.70 cargo_user=57.37 cargo_sys=25.13 cargo_peakfp_mib=81 server_user=603.49 server_sys=78.16 server_peakfp_mib=67 hits=0 misses=296 requests=361 not_cacheable=61 compilations=296 writes=296 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=243119 entries=363 plain_kib=244940 
+RUN r=1 kind=rebuild cond=B rc=0 load=48.65 wall=111.26 cargo_user=57.73 cargo_sys=25.36 cargo_peakfp_mib=82 server_user=606.13 server_sys=78.80 server_peakfp_mib=70 hits=0 misses=296 requests=361 not_cacheable=61 compilations=296 writes=296 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=243119 entries=363 plain_kib=244270 daemon_user=6.41 daemon_sys=6.11 daemon_peakfp_mib=133 daemon_maxrss_mib=278 fuset_cpu=10.18 unmount_sec=0.92 store_kib=243376
+RUN r=1 kind=build cond=B rc=0 load=40.25 wall=34.28 cargo_user=56.92 cargo_sys=24.95 cargo_peakfp_mib=82 server_user=42.09 server_sys=26.86 server_peakfp_mib=24 hits=296 misses=0 requests=361 not_cacheable=61 compilations=0 writes=0 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=244180 entries=363 plain_kib=244270 daemon_user=3.82 daemon_sys=3.92 daemon_peakfp_mib=35 daemon_maxrss_mib=48 fuset_cpu=8.22 unmount_sec=0.92 store_kib=243424
+RUN r=1 kind=build cond=A rc=0 load=43.07 wall=34.02 cargo_user=56.91 cargo_sys=23.76 cargo_peakfp_mib=83 server_user=42.06 server_sys=27.90 server_peakfp_mib=25 hits=296 misses=0 requests=361 not_cacheable=61 compilations=0 writes=0 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=244180 entries=363 plain_kib=244940 
+RUN r=2 kind=rebuild cond=B rc=0 load=40.77 wall=125.64 cargo_user=58.73 cargo_sys=25.46 cargo_peakfp_mib=83 server_user=625.62 server_sys=80.00 server_peakfp_mib=60 hits=0 misses=296 requests=361 not_cacheable=61 compilations=296 writes=296 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=243119 entries=363 plain_kib=244270 daemon_user=7.11 daemon_sys=6.88 daemon_peakfp_mib=137 daemon_maxrss_mib=269 fuset_cpu=10.68 unmount_sec=1.48 store_kib=243400
+RUN r=2 kind=rebuild cond=A rc=0 load=46.25 wall=129.55 cargo_user=60.40 cargo_sys=26.26 cargo_peakfp_mib=81 server_user=642.29 server_sys=83.15 server_peakfp_mib=63 hits=0 misses=296 requests=361 not_cacheable=61 compilations=296 writes=296 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=243119 entries=363 plain_kib=244940 
+RUN r=2 kind=build cond=A rc=0 load=71.17 wall=32.99 cargo_user=56.86 cargo_sys=23.56 cargo_peakfp_mib=81 server_user=41.46 server_sys=26.94 server_peakfp_mib=25 hits=296 misses=0 requests=361 not_cacheable=61 compilations=0 writes=0 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=244180 entries=363 plain_kib=244940 
+RUN r=2 kind=build cond=B rc=0 load=54.42 wall=37.48 cargo_user=58.06 cargo_sys=24.88 cargo_peakfp_mib=80 server_user=41.95 server_sys=27.40 server_peakfp_mib=24 hits=296 misses=0 requests=361 not_cacheable=61 compilations=0 writes=0 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=244180 entries=363 plain_kib=244270 daemon_user=4.03 daemon_sys=4.15 daemon_peakfp_mib=40 daemon_maxrss_mib=50 fuset_cpu=8.73 unmount_sec=0.92 store_kib=243444
+RUN r=3 kind=rebuild cond=A rc=0 load=44.34 wall=120.25 cargo_user=58.77 cargo_sys=25.32 cargo_peakfp_mib=81 server_user=629.61 server_sys=82.61 server_peakfp_mib=62 hits=0 misses=296 requests=361 not_cacheable=61 compilations=296 writes=296 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=243119 entries=363 plain_kib=244940 
+RUN r=3 kind=rebuild cond=B rc=0 load=52.62 wall=160.51 cargo_user=61.64 cargo_sys=27.67 cargo_peakfp_mib=82 server_user=657.72 server_sys=86.85 server_peakfp_mib=77 hits=0 misses=296 requests=361 not_cacheable=61 compilations=296 writes=296 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=243119 entries=363 plain_kib=244270 daemon_user=7.84 daemon_sys=7.86 daemon_peakfp_mib=121 daemon_maxrss_mib=270 fuset_cpu=11.75 unmount_sec=1.20 store_kib=243408
+RUN r=3 kind=build cond=B rc=0 load=62.99 wall=55.70 cargo_user=61.37 cargo_sys=27.96 cargo_peakfp_mib=80 server_user=45.83 server_sys=30.46 server_peakfp_mib=22 hits=296 misses=0 requests=361 not_cacheable=61 compilations=0 writes=0 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=244180 entries=363 plain_kib=244270 daemon_user=4.83 daemon_sys=5.28 daemon_peakfp_mib=28 daemon_maxrss_mib=42 fuset_cpu=9.91 unmount_sec=1.15 store_kib=243460
+RUN r=3 kind=build cond=A rc=0 load=75.84 wall=49.08 cargo_user=61.65 cargo_sys=27.82 cargo_peakfp_mib=81 server_user=46.17 server_sys=34.18 server_peakfp_mib=28 hits=296 misses=0 requests=361 not_cacheable=61 compilations=0 writes=0 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=244180 entries=363 plain_kib=244940 
+RUN r=4 kind=rebuild cond=B rc=0 load=102.54 wall=155.48 cargo_user=61.16 cargo_sys=26.94 cargo_peakfp_mib=78 server_user=657.84 server_sys=85.90 server_peakfp_mib=77 hits=0 misses=296 requests=361 not_cacheable=61 compilations=296 writes=296 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=243119 entries=363 plain_kib=244270 daemon_user=9.06 daemon_sys=9.08 daemon_peakfp_mib=128 daemon_maxrss_mib=261 fuset_cpu=16.11 unmount_sec=1.15 store_kib=243440
+RUN r=4 kind=rebuild cond=A rc=0 load=79.78 wall=128.83 cargo_user=59.09 cargo_sys=25.24 cargo_peakfp_mib=79 server_user=624.82 server_sys=81.94 server_peakfp_mib=69 hits=0 misses=296 requests=361 not_cacheable=61 compilations=296 writes=296 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=243119 entries=363 plain_kib=244940 
+RUN r=4 kind=build cond=A rc=0 load=84.01 wall=42.27 cargo_user=58.25 cargo_sys=25.23 cargo_peakfp_mib=80 server_user=43.83 server_sys=28.39 server_peakfp_mib=26 hits=296 misses=0 requests=361 not_cacheable=61 compilations=0 writes=0 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=244180 entries=363 plain_kib=244940 
+RUN r=4 kind=build cond=B rc=0 load=78.08 wall=45.74 cargo_user=59.29 cargo_sys=26.33 cargo_peakfp_mib=81 server_user=43.61 server_sys=27.99 server_peakfp_mib=23 hits=296 misses=0 requests=361 not_cacheable=61 compilations=0 writes=0 write_errors=0 read_errors=0 timeouts=0 cache_errors=0 compile_fails=0 cache_size_kib=244180 entries=363 plain_kib=244270 daemon_user=4.43 daemon_sys=4.72 daemon_peakfp_mib=36 daemon_maxrss_mib=56 fuset_cpu=9.05 unmount_sec=1.19 store_kib=243488
+done fails=0 load=78.97 date=2026-12-17T23:42:44Z
+LOAD 23:16:28 { 41.60 54.68 47.13 }
+LOAD 23:17:28 { 98.44 66.78 52.07 }
+LOAD 23:18:28 { 65.56 62.40 51.40 }
+LOAD 23:19:28 { 68.18 65.18 53.28 }
+LOAD 23:20:28 { 56.31 61.33 52.59 }
+LOAD 23:21:28 { 54.90 60.71 53.00 }
+LOAD 23:22:28 { 48.48 57.05 52.11 }
+LOAD 23:23:28 { 40.77 53.45 51.10 }
+LOAD 23:24:28 { 66.50 59.37 53.52 }
+LOAD 23:25:28 { 50.49 55.99 52.65 }
+LOAD 23:26:28 { 104.80 68.36 57.36 }
+LOAD 23:27:28 { 98.87 75.23 60.80 }
+LOAD 23:28:28 { 56.19 67.18 58.76 }
+LOAD 23:29:28 { 51.27 63.47 57.93 }
+LOAD 23:30:28 { 67.51 66.26 59.37 }
+LOAD 23:31:28 { 57.05 63.19 58.67 }
+LOAD 23:32:28 { 114.00 76.49 63.84 }
+LOAD 23:33:28 { 80.34 74.59 64.06 }
+LOAD 23:34:28 { 67.75 71.43 63.56 }
+LOAD 23:35:28 { 82.60 75.26 65.54 }
+LOAD 23:36:29 { 110.61 84.98 69.86 }
+LOAD 23:37:29 { 144.09 98.07 75.71 }
+LOAD 23:38:29 { 90.01 91.10 74.63 }
+LOAD 23:39:29 { 130.84 100.33 79.05 }
+LOAD 23:40:29 { 92.02 95.14 78.59 }
+LOAD 23:41:29 { 76.77 90.54 78.01 }
+LOAD 23:42:29 { 81.78 89.82 78.61 }

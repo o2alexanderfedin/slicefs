@@ -78,7 +78,7 @@ FLAGS_PROGRAM = {
 }
 # A command word: a program name at the start or after a space or a shell
 # operator; `o2alexanderfedin/slicefs` and `slicefs-fusetest` are not one.
-COMMAND = re.compile(r"(?:^|(?<=[\s;|&(]))(?:scripts/bench/vs-direct/)?"
+COMMAND = re.compile(r"(?:^|(?<=[\s;|&(]))(?:scripts/bench/(?:vs-direct|build-cache)/)?"
                      r"(slicefs|gh|tar|docker|unshare|run-all\.sh|run-linux\.sh|run-macos\.sh|linux-in\.sh|make-report\.py)(?=\s|$)")
 
 FENCE = re.compile(r"^\s*(```|~~~)")
