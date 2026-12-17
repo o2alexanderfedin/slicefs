@@ -82,6 +82,16 @@ impl Fetched {
         self.counts.decoded_bytes
     }
 
+    /// The buffers, and for each id in order its part as
+    /// [`Fetched::part`] gives it, by value: for a caller that shares a
+    /// fetched buffer, for example the decoded-chunk slot of a reader (a
+    /// [`crate::SharedChunk`] over one part). The warning of
+    /// [`Fetched::bufs`] holds: only the ranges of the parts hold checked
+    /// bytes.
+    pub fn into_parts(self) -> (Vec<PooledBuf>, Vec<(usize, Range<usize>)>) {
+        (self.bufs, self.parts)
+    }
+
     /// One owned `Vec` for each id, in the order of the ids.
     pub fn into_vecs(self) -> Vec<Vec<u8>> {
         (0..self.len()).map(|i| self.bytes(i).to_vec()).collect()
@@ -189,6 +199,25 @@ mod tests {
         assert_eq!(&*f.bufs()[0], b"hello world!");
         assert_eq!((f.extent_bytes(), f.preads(), f.decoded_bytes()), (3, 2, 1));
         assert_eq!(f.into_vecs(), [b"a".to_vec(), b"z".to_vec(), b"world".to_vec(), b"bc".to_vec()]);
+    }
+
+    #[test]
+    fn into_parts_gives_the_buffers_and_parts() {
+        let b = Buffers::pooled();
+        let mut f = Fetching::new(3);
+        let x = f.push(buf(&b, b"hello world"));
+        let y = f.push(buf(&b, b"abc"));
+        f.set(0, y, 1..3);
+        f.set(1, x, 0..5);
+        f.set(2, x, 6..11);
+        let f = f.done().unwrap();
+        let want_bufs: Vec<Vec<u8>> = f.bufs().iter().map(|p| p.to_vec()).collect();
+        let want_parts: Vec<(usize, Range<usize>)> = (0..f.len()).map(|i| f.part(i)).collect();
+        let (bufs, parts) = f.into_parts();
+        assert_eq!(bufs.iter().map(|p| p.to_vec()).collect::<Vec<_>>(), want_bufs);
+        assert_eq!(parts, want_parts);
+        assert_eq!(parts, [(1, 1..3), (0, 0..5), (0, 6..11)]);
+        assert_eq!(&bufs[parts[2].0][parts[2].1.clone()], b"world");
     }
 
     #[test]

@@ -186,6 +186,7 @@ mod tests {
         let off = App::new(Config::builder().pools(false).build().unwrap()).unwrap().buffers();
         assert_eq!(take_twice(Arc::clone(&off)), 0);
         assert_eq!(off.stats().pool.misses, 2);
+        assert_eq!(off.slots().cap_bytes(), storage_engine::DEFAULT_SLOT_BYTES, "the key keeps the decoded-chunk slots");
     }
 
     #[test]

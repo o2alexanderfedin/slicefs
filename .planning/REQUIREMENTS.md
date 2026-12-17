@@ -26,7 +26,7 @@
 - [x] **READ-02**: Reply and extent buffers come from a `Buffers` pool injected through `App`, with a cap on idle bytes. A test shows that a reused buffer never returns bytes of another read.
 - [x] **READ-03**: The hash check runs in place (no `to_vec`), decompression writes into the reply buffer, and the reply is sent as an iovec.
 - [ ] **READ-04**: A chunk larger than the request is decoded and checked once across READs, through a decoded-chunk slot.
-- [ ] **READ-05**: The cold-read rows of `docs/research/io-performance.md` are measured again (3 rounds, 256 MiB, random and text, `pools` on and off) and recorded with ms/MiB and peak RSS.
+- [x] **READ-05**: The cold-read rows of `docs/research/io-performance.md` are measured again (3 rounds, 256 MiB, random and text, `pools` on and off) and recorded with ms/MiB and peak RSS.
 
 ### Virtual time (carried from v2.6)
 
@@ -65,7 +65,7 @@
 | READ-02 | Phase 54 | Complete |
 | READ-03 | Phase 54 | Complete |
 | READ-04 | Phase 55 | Pending |
-| READ-05 | Phase 55 | Pending |
+| READ-05 | Phase 55 | Complete |
 | VT-02 | Phase 56 | Complete |
 | VT-03 | Phase 56 | Met except open owner items (lock_wait_rows exception, one fixed recv_timeout) |
 

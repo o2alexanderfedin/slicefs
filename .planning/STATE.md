@@ -5,16 +5,16 @@ milestone_name: Stable format, seed CLI and faster reads
 current_phase: 55
 current_phase_name: Decoded-chunk slot and cold-read measurement
 status: executing
-stopped_at: Phase 55 in execution; Phases 52, 53, 54 and 56 merged into develop
+stopped_at: Phase 55 plans 55-01 to 55-07 done; PR into develop pending
 last_updated: "2026-12-16T23:19:17.974Z"
 last_activity: 2026-12-16
 state_head: b071edaa5289dcc658bd5098da222124cd6e24c8
 progress:
   total_phases: 5
   completed_phases: 4
-  total_plans: 38
-  completed_plans: 32
-  percent: 80
+  total_plans: 39
+  completed_plans: 39
+  percent: 95
 ---
 
 # Project State
@@ -98,6 +98,9 @@ Open owner items for the audit:
 | Phase 42 P02 | 45 min | 3 tasks | 7 files |
 | Phase 52 P01 | 12m | 1 tasks | 20 files |
 | Phase 53 P13 | 2h10min | 2 tasks | 6 files |
+| Phase 55 P04 | 850s run | 2 tasks | 4 files |
+| Phase 55 P05 | 206s run | 2 tasks | 2 files |
+| Phase 55 P06 | 40 min | 2 tasks | 1 files |
 
 ## Accumulated Context
 
@@ -178,6 +181,9 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 51]: owner decision 2026-12-14: tag ruleset 29175082 is disabled with no bypass actors (GitHub refused the GitHub Actions app as a bypass actor on a personal-account repository, HTTP 422). It stays off until the owner enables it.
 - [Phase 52]: Format-11 fixture made once on 2026-12-16 by the attested v2.6.0 musl binary; FIXTURE_COMMIT eb8afee3
 - [Phase 53]: 53-13: flusher in-step throttle test waits for the commit with no time limit under the watchdog (#471 pattern); cause: 10 s real-time bound on the pre-gate content sync
+- [Phase 55]: Owner waived the quiet-machine gate on 2026-12-16: cold-read rows compare SliceFS with a direct read of the same file, builds interleaved in one run
+- [Phase 55]: macOS cold-read rows record peak memory footprint next to max RSS: max RSS counts freed MADV_FREE pages
+- [Phase 55]: 8.2b main tables use the default 4/8/32 KiB profile; 16 MiB rows only as slot evidence; pools=false 16 MiB rows marked as measured before the 55-07 fix
 
 ### Pending Todos
 
@@ -261,7 +267,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-16
-Stopped at: Phase 55 in execution; Phases 52, 53, 54 and 56 merged
+Stopped at: Phase 55 plans done; PR pending
 Resume file: None
 
 ## Operator Next Steps
