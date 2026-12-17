@@ -389,15 +389,24 @@ fn unit(writer: u64, u: u64, version: u64) -> Vec<u8> {
 }
 
 /// POSIX.1 2.9.7: a read sees all of a concurrent write or none of it. Two
-/// writers write whole units of 4 ranges, two readers read them, about 1 s,
-/// with rebases (dirty limit 256 KiB) while they run. Each read unit must
+/// writers write whole units of 4 ranges (`WRITES` each, a count and not a
+/// time), two readers read them until the writers have ended, with rebases (dirty limit 256 KiB) while they run. Each read unit must
 /// be exactly one write: one tag in every word, of this unit, from a known
 /// writer.
 #[test]
 fn all_or_none_reads() {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     const UNITS: u64 = 4;
+    /// The writes of each writer. Many reads make each write slow, so the
+    /// count is small: the old run of 1 s did 20 to 70 writes on a busy host.
+    const WRITES: u64 = 50;
+    /// Lowers the count of running writers when dropped.
+    struct Ended<'a>(&'a AtomicUsize);
+    impl Drop for Ended<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
     let dir = TempDir::new().unwrap();
     let fs = new_fs(dir.path());
     fs.test_set_dirty_limit(256 << 10);
@@ -407,18 +416,21 @@ fn all_or_none_reads() {
     }
     release(&fs, ino, fh);
     let rebases = fs.test_rebase_count();
-    let deadline = Instant::now() + Duration::from_millis(1000);
     let reads = AtomicU64::new(0);
-    let (fs, reads) = (&fs, &reads);
+    let writers = AtomicUsize::new(2);
+    let (fs, reads, writers) = (&fs, &reads, &writers);
     std::thread::scope(|sc| {
         for w in 1..=2u64 {
             sc.spawn(move || {
                 let fh = open(fs, ino, libc::O_RDWR);
-                let mut v = 0;
-                while Instant::now() < deadline {
-                    v += 1;
-                    let u = (v + w) % UNITS;
-                    write(fs, fh, u * BLOCK as u64, &unit(w, u, v));
+                {
+                    // The writes count as ended also on a panic, so the
+                    // readers end.
+                    let _ended = Ended(writers);
+                    for v in 1..=WRITES {
+                        let u = (v + w) % UNITS;
+                        write(fs, fh, u * BLOCK as u64, &unit(w, u, v));
+                    }
                 }
                 release(fs, ino, fh);
             });
@@ -426,7 +438,10 @@ fn all_or_none_reads() {
         for r in 0..2u64 {
             sc.spawn(move || {
                 let mut i = r;
-                while Instant::now() < deadline {
+                // At least one read, then until both writers have ended
+                // their writes.
+                loop {
+                    let done = writers.load(Ordering::SeqCst) == 0;
                     let u = i % UNITS;
                     i += 1;
                     let got = read(fs, ino, u * BLOCK as u64, BLOCK as u32);
@@ -437,6 +452,9 @@ fn all_or_none_reads() {
                     assert_eq!((tag >> 32) & 0xffff, u, "unit {u}: bytes of another unit");
                     assert!(tag >> 48 <= 2, "unit {u}: unknown writer");
                     reads.fetch_add(1, Ordering::Relaxed);
+                    if done {
+                        break;
+                    }
                 }
             });
         }

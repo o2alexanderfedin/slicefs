@@ -392,6 +392,10 @@ pub enum Pause {
     /// A size change found the stripe of its inode held by another request,
     /// before it waits for that stripe. It holds no lock.
     SizeStripeWait,
+    /// A create, mkdir, mknod or symlink (`new_entry`) found a stripe of
+    /// the parent or of the new inode held by another request, before it
+    /// waits for the stripes. It holds no lock.
+    EntryStripeWait,
     /// A setattr of other fields (or another `with_inode_locked` call)
     /// holds the stripe and has read the cell map, before it locks a cell.
     FieldsStriped,
@@ -709,6 +713,9 @@ impl CellGuard<'_> {
         // The clock of the request deadline, else the clock of the file
         // system (in a mount they are the same).
         let clock = crate::request::deadline().map_or_else(|| Arc::clone(&self.ctl.clock), |d| Arc::clone(d.clock()));
+        // A test sees this request in the wait (`test_step_waiters`).
+        let ctl = self.ctl;
+        let _waiting = self.stepping.is_some().then(|| Waiting::enter(&ctl.step_waiters));
         let mut since: Option<(Arc<AtomicU64>, Duration)> = None;
         while let Some(token) = self.stepping.clone() {
             if crate::request::expired() {
@@ -979,6 +986,12 @@ pub(crate) struct FlushCtl {
     pub(crate) empty_pass: raw::atomic::AtomicBool,
     /// Writers in a throttle wait now.
     pub(crate) throttled_now: raw::atomic::AtomicUsize,
+    /// Requests that wait now for a step in flight of another request
+    /// (`CellGuard::wait_step`).
+    pub(crate) step_waiters: raw::atomic::AtomicUsize,
+    /// Requests that wait now for a cell lock that another request holds
+    /// (`lock_cell`).
+    pub(crate) cell_waiters: raw::atomic::AtomicUsize,
     pub(crate) passes: AtomicU64,
     pub(crate) steps: AtomicU64,
     pub(crate) published: AtomicU64,
@@ -1014,6 +1027,8 @@ impl FlushCtl {
             clock,
             empty_pass: raw::atomic::AtomicBool::new(false),
             throttled_now: raw::atomic::AtomicUsize::new(0),
+            step_waiters: raw::atomic::AtomicUsize::new(0),
+            cell_waiters: raw::atomic::AtomicUsize::new(0),
             passes: AtomicU64::new(0),
             steps: AtomicU64::new(0),
             published: AtomicU64::new(0),
@@ -1220,6 +1235,23 @@ impl<'a> ExclusiveWait<'a> {
 }
 
 impl Drop for ExclusiveWait<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Counts a request in a wait (`FlushCtl::step_waiters`,
+/// `FlushCtl::cell_waiters`) until it is dropped (every exit of the wait).
+struct Waiting<'a>(&'a raw::atomic::AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn enter(n: &'a raw::atomic::AtomicUsize) -> Self {
+        n.fetch_add(1, Ordering::Relaxed);
+        Waiting(n)
+    }
+}
+
+impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
@@ -1825,6 +1857,18 @@ impl SliceFsFilesystem {
         self.flush_ctl.throttled_now.load(Ordering::Relaxed)
     }
 
+    /// Test hook: the requests that wait now for a step in flight of another
+    /// request (with the cell released).
+    pub fn test_step_waiters(&self) -> usize {
+        self.flush_ctl.step_waiters.load(Ordering::Relaxed)
+    }
+
+    /// Test hook: the requests that wait now for a cell lock that another
+    /// request holds.
+    pub fn test_cell_waiters(&self) -> usize {
+        self.flush_ctl.cell_waiters.load(Ordering::Relaxed)
+    }
+
     /// Test hook: true while a flusher loop runs.
     pub fn test_flusher_running(&self) -> bool {
         self.flush_ctl.running.load(Ordering::Acquire)
@@ -2114,11 +2158,17 @@ impl SliceFsFilesystem {
     }
 
     fn lock_cell<'a>(&'a self, cell: &'a FileCell) -> CellGuard<'a> {
+        // A cell that another request holds is a wait: a test sees it
+        // (`test_cell_waiters`).
+        let state = cell.state.try_lock().unwrap_or_else(|| {
+            let _waiting = Waiting::enter(&self.flush_ctl.cell_waiters);
+            cell.state.lock()
+        });
         CellGuard {
             total: &self.dirty_total,
             ctl: &self.flush_ctl,
             cell,
-            state: Some(cell.state.lock()),
+            state: Some(state),
             notes: Vec::new(),
             no_drop_hook: false,
             at_cap: false,
@@ -3628,7 +3678,14 @@ impl SliceFsFilesystem {
     /// create is counted.
     fn new_entry(&self, parent: u64, name: &str, at: Option<u64>, meta: &InodeMeta) -> Result<(u64, NsGuard<'_>), i32> {
         let ino = new_inode(&self.meta, at, meta).map_err(|e| meta_error_to_errno(&e))?;
-        let ns = self.ns.lock(&[parent, ino]);
+        // A held stripe is a wait: the pause point shows it to a test.
+        let ns = match self.ns.try_lock(&[parent, ino]) {
+            Some(ns) => ns,
+            None => {
+                self.pause(Pause::EntryStripeWait);
+                self.ns.lock(&[parent, ino])
+            }
+        };
         let linked = self.live_dir(parent).and_then(|()| self.meta.link(parent, name, ino).map_err(|e| meta_error_to_errno(&e)));
         if let Err(e) = linked {
             if let Err(d) = self.meta.delete_inode(ino) {
@@ -8191,10 +8248,11 @@ mod tests {
             let (seen, msg, go) = match at {
                 Pause::SizeClaimed => (&s_seen, "s-claimed", &go_s_rx),
                 Pause::FieldsStriped => (&f_seen, "f-armed", &go_f_rx),
-                Pause::SizeStripeWait | Pause::CommitGateWait | Pause::CommitGateReleased => return,
+                Pause::SizeStripeWait | Pause::EntryStripeWait | Pause::CommitGateWait | Pause::CommitGateReleased => return,
             };
             if !seen.swap(true, Ordering::SeqCst) {
                 hook_tx.lock().unwrap().send(msg).unwrap();
+                // real time: watchdog: the hook goes on by itself after WAIT, so a test that fails does not hang
                 let _ = go.lock().unwrap().recv_timeout(WAIT);
             }
         })));
@@ -8207,6 +8265,7 @@ mod tests {
             let s = sc.spawn(move || {
                 fs.setattr_size_logged(ino, 1024, &mut |op| {
                     tx_s.send("s-at-log").unwrap();
+                    // real time: watchdog: the log goes on by itself after WAIT, so a test that fails does not hang
                     let _ = go_2_rx.recv_timeout(WAIT);
                     records.lock().unwrap().push(op);
                 })
@@ -8223,9 +8282,14 @@ mod tests {
             go_s.send(()).unwrap();
             next("s-at-log");
             go_f.send(()).unwrap();
-            // Before the fix the fields call ends here; after it, it waits
-            // for the transient cell (the wait times out, which is fine).
-            let _ = rx.recv_timeout(Duration::from_secs(1));
+            // Before the fix the fields call ends here ("f-done"); after it,
+            // it waits for the transient cell. The test goes on at either
+            // event, not after a fixed time.
+            let t = Instant::now();
+            while fs.test_cell_waiters() == 0 && rx.try_recv().is_err() {
+                assert!(t.elapsed() < WAIT, "the fields call neither ended nor waited for the cell");
+                std::thread::yield_now();
+            }
             go_2.send(()).unwrap();
             assert_eq!(s.join().unwrap(), Ok(()));
             assert!(f.join().unwrap().is_ok());

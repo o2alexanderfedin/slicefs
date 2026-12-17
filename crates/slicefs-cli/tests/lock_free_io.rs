@@ -40,6 +40,20 @@ fn fresh_fs() -> (SliceFsFilesystem, TempDir) {
     (fs, dir)
 }
 
+/// True when `done()` is true within `WAIT` (an event poll of real time):
+/// the event that a request waits for another one. False at the limit, so
+/// the caller can let the parked request go before it fails.
+fn until(done: impl Fn() -> bool) -> bool {
+    let t = std::time::Instant::now();
+    while !done() {
+        if t.elapsed() >= WAIT {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    true
+}
+
 fn seeded(seed: u64, n: usize) -> Vec<u8> {
     let mut x = seed;
     (0..n)
@@ -334,23 +348,13 @@ fn a_writer_at_the_hard_cap_waits_without_the_cell() {
             }
         });
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // A write that does not wait arrives within `WAIT`, however slow
-            // the machine is; the write at the cap stays away while the
-            // step is parked (the hook parks it for up to 10 s).
-            let mut waiting = None;
-            for _ in 0..pieces.len() {
-                match rx.recv_timeout(WAIT) {
-                    Ok((i, r, cost)) => {
-                        assert_eq!(r, Ok(128 * KIB as u32), "write {i}");
-                        assert!(cost <= cap, "write {i}: dirty cost {cost} > cap {cap}");
-                    }
-                    Err(_) => {
-                        waiting = Some(());
-                        break;
-                    }
-                }
+            // The write at the cap waits for the step in flight (the event
+            // of its wait); the writes before it have sent their results.
+            assert!(until(|| fs.test_step_waiters() == 1), "a write at the hard cap waits for the step in flight");
+            for (i, r, cost) in rx.try_iter() {
+                assert_eq!(r, Ok(128 * KIB as u32), "write {i}");
+                assert!(cost <= cap, "write {i}: dirty cost {cost} > cap {cap}");
             }
-            assert!(waiting.is_some(), "a write at the hard cap waits for the step in flight");
             let cost = fs.test_dirty_cost(ino);
             assert!(cost <= cap, "while the writer waits: dirty cost {cost} > cap {cap}");
             // It waits at the cap: its write (128 KiB, one extent overhead,
@@ -766,11 +770,16 @@ fn a_second_stream_write_waits_for_the_push_without_the_cell() {
         let (fs, b) = (&fs, &b);
         let (tx, rx) = channel();
         s.spawn(move || tx.send(fs.test_write(other, 128 * KIB as u64, b)).ok());
-        let early = rx.recv_timeout(Duration::from_millis(300));
+        // B waits for the parked push (the event of its wait), so it has
+        // no result yet.
+        let waits = until(|| fs.test_step_waiters() == 1);
+        let early = rx.try_recv();
         let (rtx, rrx) = channel();
         s.spawn(move || rtx.send(fs.test_read(ino, 0, 64 * KIB as u32)).ok());
+        // real time: watchdog: the bound of the wait for the read; the test fails on it after the push is let go
         let read = rrx.recv_timeout(WAIT);
         go.send(()).ok();
+        assert!(waits, "B waits for the step in flight");
         assert!(early.is_err(), "B waited for the parked push: {early:?}");
         assert!(read.expect("the read did not wait for the push").unwrap() == prefix, "the read sees the prefix");
         assert_eq!(rx.recv_timeout(WAIT).expect("B went on after the push"), Ok(b.len() as u32));
@@ -1315,8 +1324,12 @@ fn a_closed_file_truncate_runs_in_a_transient_cell() {
         let (tx, rx) = channel();
         let fs = &fs;
         s.spawn(move || tx.send(fs.test_open(ino, libc::O_RDWR)).ok());
-        let early = rx.recv_timeout(Duration::from_millis(300));
+        // The open waits for the transient cell (the event of its wait), so
+        // it has no result yet.
+        let waits = until(|| fs.test_cell_waiters() == 1);
+        let early = rx.try_recv();
         go.send(()).unwrap();
+        assert!(waits, "the open waits for the cell lock");
         assert!(early.is_err(), "the open waited for the transient cell");
         let opened = rx.recv_timeout(WAIT).expect("the open went on after the truncate");
         assert_eq!(t.join().unwrap(), Ok(()));
@@ -1418,12 +1431,17 @@ fn a_size_change_waits_for_a_finalize_step_without_the_cell() {
         let fs = &fs;
         let (stx, srx) = channel();
         s.spawn(move || stx.send(fs.test_setattr_size(ino, None, short as u64)).ok());
-        let early = srx.recv_timeout(Duration::from_millis(300));
+        // The size change waits for the finalize step (the event of its
+        // wait), so it has no result yet.
+        let waits = until(|| fs.test_step_waiters() == 1);
+        let early = srx.try_recv();
         let (rtx, rrx) = channel();
         s.spawn(move || rtx.send(fs.test_read(ino, 0, 4096)).ok());
+        // real time: watchdog: the bound of the wait for the read; the test fails on it after the step is let go
         let read = rrx.recv_timeout(WAIT);
         go.send(()).ok();
         reached.expect("the finalize reached a step's I/O phase");
+        assert!(waits, "the size change waits for the step in flight");
         assert!(early.is_err(), "the size change waited for the finalize step: {early:?}");
         assert!(read.expect("the read waited for the finalize step").unwrap() == model[..4096], "the read");
         assert_eq!(rel.join().unwrap(), Ok(()));
@@ -1452,12 +1470,16 @@ fn an_o_trunc_open_waits_for_a_finalize_step() {
         let fs = &fs;
         let (tx, rx) = channel();
         s.spawn(move || tx.send(fs.test_open(ino, libc::O_RDWR | libc::O_TRUNC)).ok());
-        let early = rx.recv_timeout(Duration::from_millis(300));
+        // The truncate waits for the finalize step (the event of its wait),
+        // so it has no result yet.
+        let waits = until(|| fs.test_step_waiters() == 1);
+        let early = rx.try_recv();
         let (ctx, crx) = channel();
         s.spawn(move || ctx.send(fs.test_setattr_mode(ino, 0o600)).ok());
         let chmod = crx.recv_timeout(WAIT);
         go.send(()).ok();
         reached.expect("the finalize reached a step's I/O phase");
+        assert!(waits, "the truncate waits for the step in flight");
         assert!(early.is_err(), "the truncate waited for the finalize step: {early:?}");
         assert_eq!(chmod.expect("the chmod waited for the stripe of the waiting open"), Ok(()));
         let opened = rx.recv_timeout(WAIT).expect("the open went on after the step");
