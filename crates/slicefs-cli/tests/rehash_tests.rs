@@ -2464,3 +2464,385 @@ fn a_crashed_temporary_mount_is_replayed_and_copied() {
     assert_eq!(ref_file_bytes(&dst, &copied, "crash.bin"), bytes, "the copy has the write of the crashed mount");
     assert_eq!(kept_names(&dst), kept_names(&store));
 }
+
+/// Issue #686: a crash late in a run (the done tag, the cleanup, the close of
+/// the copy), as the power-loss test of `scripts/power-loss/` finds it, and
+/// the same command again. A crash here is a crash of the process: from the
+/// crash point on, no call of the run reaches the store of the copy, so the
+/// lease of the run stays (a clean drop would give it back, see the `Drop` of
+/// `ChunkStore`). The crash comes from a backend of the copy (the test seam of
+/// `AppBuilder::backend`); the time of a lease wait is the virtual time of a
+/// `ManualClock`.
+mod rehash_crash {
+    use super::*;
+    use slicefs::{Backend, DirBackend, FileSync, Location, Parts};
+    use slicefs_cli::mount::StartArgs;
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use storage::{ErrorKind, Listed, PackName, SharedPacks, SnapName, Space, StoreError, Values, Version};
+    use storage_engine::{ManualClock, WriterId};
+
+    /// The crash of the store of the copy. The swap of `at` (a space and a
+    /// key), or a call of [`Crash::fire`], is the crash point: that call
+    /// and every later call of the copy fail with an I/O error, before they
+    /// reach the store, reads too. The calls of the source pass: the source is
+    /// checked after the crash.
+    struct Crash {
+        /// The file name of the store of the copy.
+        store: OsString,
+        /// The swap that crashes.
+        at: Option<(Space, String)>,
+        fired: AtomicBool,
+    }
+
+    impl Crash {
+        fn new(dst: &Path, at: Option<(Space, &str)>) -> Arc<Crash> {
+            Arc::new(Crash { store: dst.file_name().unwrap().to_owned(), at: at.map(|(s, k)| (s, k.to_owned())), fired: AtomicBool::new(false) })
+        }
+
+        fn fire(&self) {
+            self.fired.store(true, Ordering::SeqCst);
+        }
+
+        fn fired(&self) -> bool {
+            self.fired.load(Ordering::SeqCst)
+        }
+
+        fn check(&self, call: &'static str) -> storage::Result<()> {
+            match self.fired() {
+                true => Err(StoreError::with(ErrorKind::Io, call, "the process crashed (test)")),
+                false => Ok(()),
+            }
+        }
+
+        fn check_swap(&self, space: Space, key: &str) -> storage::Result<()> {
+            if self.at.as_ref().is_some_and(|(s, k)| *s == space && k == key) {
+                self.fire();
+            }
+            self.check("values.swap")
+        }
+    }
+
+    /// The directory backend, with [`Crash`] on the store of the copy.
+    struct CrashBackend(Arc<Crash>);
+
+    impl Backend for CrashBackend {
+        fn scheme(&self) -> &str {
+            DirBackend.scheme()
+        }
+
+        fn home_key(&self, at: &Location) -> Vec<u8> {
+            DirBackend.home_key(at)
+        }
+
+        fn connect(&self, at: &Location, home: &Path) -> std::io::Result<Parts> {
+            let inner = DirBackend.connect_with(at, home, FileSync::Skip)?;
+            if at.path().file_name() != Some(self.0.store.as_os_str()) {
+                return Ok(inner);
+            }
+            Ok(Parts {
+                packs: Arc::new(CrashPacks { inner: inner.packs, crash: Arc::clone(&self.0) }),
+                values: Arc::new(CrashValues { inner: inner.values, crash: Arc::clone(&self.0) }),
+                scratch: inner.scratch,
+            })
+        }
+    }
+
+    struct CrashPacks {
+        inner: Arc<dyn SharedPacks>,
+        crash: Arc<Crash>,
+    }
+
+    impl SharedPacks for CrashPacks {
+        fn max_pack(&self) -> u64 {
+            self.inner.max_pack()
+        }
+        fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+            self.crash.check("packs.write")?;
+            self.inner.write(name, data)
+        }
+        fn write_shared(&self, name: PackName, data: Arc<Vec<u8>>) -> storage::Result<()> {
+            self.crash.check("packs.write_shared")?;
+            self.inner.write_shared(name, data)
+        }
+        fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+            self.crash.check("packs.read")?;
+            self.inner.read(name, off, buf)
+        }
+        fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+            self.crash.check("packs.remove")?;
+            self.inner.remove(names)
+        }
+        fn each(&self, f: &mut dyn FnMut(Listed) -> storage::Result<()>) -> storage::Result<()> {
+            self.crash.check("packs.each")?;
+            self.inner.each(f)
+        }
+        fn snap_write(&self, name: SnapName, from: &std::fs::File) -> storage::Result<()> {
+            self.crash.check("packs.snap_write")?;
+            self.inner.snap_write(name, from)
+        }
+        fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+            self.crash.check("packs.snap_read")?;
+            self.inner.snap_read(name, off, buf)
+        }
+        fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> storage::Result<()>) -> storage::Result<()> {
+            self.crash.check("packs.snap_each")?;
+            self.inner.snap_each(f)
+        }
+        fn snap_remove(&self, names: &[SnapName]) -> storage::Result<()> {
+            self.crash.check("packs.snap_remove")?;
+            self.inner.snap_remove(names)
+        }
+    }
+
+    struct CrashValues {
+        inner: Arc<dyn Values>,
+        crash: Arc<Crash>,
+    }
+
+    impl Values for CrashValues {
+        fn get(&self, space: Space, key: &str) -> storage::Result<Option<(Vec<u8>, Version)>> {
+            self.crash.check("values.get")?;
+            self.inner.get(space, key)
+        }
+        fn swap(&self, space: Space, key: &str, expected: Option<&Version>, new: &[u8]) -> storage::Result<Version> {
+            self.crash.check_swap(space, key)?;
+            self.inner.swap(space, key, expected, new)
+        }
+        fn remove(&self, space: Space, key: &str) -> storage::Result<()> {
+            self.crash.check("values.remove")?;
+            self.inner.remove(space, key)
+        }
+        fn remove_if(&self, space: Space, key: &str, version: &Version) -> storage::Result<()> {
+            self.crash.check("values.remove_if")?;
+            self.inner.remove_if(space, key, version)
+        }
+        fn list(&self, space: Space, prefix: &str, after: Option<&str>, limit: usize) -> storage::Result<Vec<(String, u64)>> {
+            self.crash.check("values.list")?;
+            self.inner.list(space, prefix, after, limit)
+        }
+    }
+
+    /// The services of a test whose store of the copy crashes by `crash`.
+    fn crash_app(crash: &Arc<Crash>) -> slicefs::App {
+        common::builder(slicefs::Config::default()).backend(Arc::new(CrashBackend(Arc::clone(crash)))).build().unwrap()
+    }
+
+    /// A run of `rehash --to sha256` of `store` into `copy_path(store)` that
+    /// crashes at the swap `at`, or at the start of the step `fire_at` (the
+    /// run then goes on with a crashed copy; with `stop_after` it stops
+    /// there, as a kill does). The error text of the run.
+    fn crashed_run(store: &Path, at: Option<(Space, &str)>, fire_at: Option<Step>, stop_after: Option<Step>) -> String {
+        let dst = copy_path(store);
+        let crash = Crash::new(&dst, at);
+        let app = crash_app(&crash);
+        let on_step = |s: Step| {
+            if Some(s) == fire_at {
+                crash.fire();
+            }
+        };
+        let a = RehashArgs { stop_after, on_step: Some(&on_step), ..args(store, &dst, "sha256", false) };
+        let e = err_text(rehash_report_with(&app, &a, &mut |_| {}));
+        assert!(crash.fired(), "the crash point was not reached: {e}");
+        e
+    }
+
+    /// The writer that holds the lease of the branch `name` of the copy
+    /// `dst`, done or not.
+    fn copy_writer(dst: &Path, name: &str) -> Option<WriterId> {
+        let app = common::app(None);
+        slicefs_cli::open::copy_ref_map(&app, dst).unwrap().store().branch_writer(name).ok().flatten()
+    }
+
+    /// The key of the tag `sys/rehash-done` in the name space of the engine.
+    fn done_key() -> String {
+        storage::encode(header::REHASH_DONE_TAG)
+    }
+
+    /// A copy of the directory `from` at `to` (new files: a lock file gets a
+    /// new inode, as with `cp -a` or a move to another machine).
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let target = to.join(e.file_name());
+            match e.file_type().unwrap().is_dir() {
+                true => copy_dir(&e.path(), &target),
+                false => drop(std::fs::copy(e.path(), &target).unwrap()),
+            }
+        }
+    }
+
+    /// Points 105 to 107 of the power-loss test: the crash comes in the
+    /// publish of the done tag, at the swap that makes the tag. The copy is
+    /// not done, and the same command again finishes it. The done tag names
+    /// an object with the hash of the copy (SHA-256, tag 0x12).
+    #[test]
+    fn rehash_crash_in_the_done_tag_is_finished_by_a_rerun() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let dst = copy_path(&store);
+        let before = record(&store);
+        let files = tree(&store);
+        crashed_run(&store, Some((Space::Name, &done_key())), None, None);
+        assert_eq!(tree(&store), files, "the source is not changed");
+        assert_refused_at_open(&dst);
+
+        let report = rehash(&store, "sha256", false);
+        assert!(!report.contains("is done already"), "{report}");
+        assert_finished(&dst, &before);
+        assert!(copy_writer(&dst, &common::branch()).is_none(), "no lease in the done copy");
+        let tag = chunk_store::engine::dir_store(&dst).unwrap().tag(header::REHASH_DONE_TAG).unwrap();
+        assert_eq!((tag.root.tag(), tag.kind), (0x12, metadata::kinds::K_CHUNK), "the done object has the hash of the copy");
+    }
+
+    /// Points 108 to 113 of the power-loss test: a crash after the done tag.
+    /// The run closed the branch of the copy before the tag, so the done copy
+    /// has no lease of the run, also with no rerun. A copy of the directory
+    /// (the check of the power-loss test, or a store moved to another
+    /// machine) has no proof that a writer is dead, so a lease there would
+    /// make an open wait `expire`. The same command into that copy and a
+    /// mount of it do not wait, and the mount gives the files of the source.
+    #[test]
+    fn rehash_crash_after_the_done_tag_leaves_no_lease() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let dst = copy_path(&store);
+        let before = record(&store);
+        crashed_run(&store, None, Some(Step::Done), None);
+        assert!(is_done(&dst));
+        assert!(!dst.join(REHASH_TMP_DIR).exists(), "rehash-tmp goes before the done tag");
+
+        let moved = dir.path().join("moved");
+        copy_dir(&dst, &moved);
+        let report = rehash_report_with(&common::app(None), &args(&store, &moved, "sha256", false), &mut |_| {}).unwrap();
+        assert!(report.contains("is done already"), "{report}");
+        assert!(copy_writer(&moved, &common::branch()).is_none(), "no lease of the dead run in the done copy");
+        same_store(&before, &moved);
+
+        let _dog = common::watchdog("rehash_crash_after_the_done_tag_leaves_no_lease", Duration::from_secs(120));
+        let (poll, expire) = (Duration::from_millis(50), Duration::from_secs(60));
+        let clock = ManualClock::new();
+        let app = common::manual_app(Arc::clone(&clock), common::short_lease(Duration::from_millis(200), poll, expire));
+        let start = clock.now();
+        let started = clock.drive(poll, expire * 2, || slicefs_cli::mount::start(&app, &moved, &StartArgs::default(), None)).unwrap_or_else(|e| panic!("mount of the moved copy: {e}"));
+        let used = clock.now() - start;
+        let head = scan_store(&store).head.expect("a head");
+        let files = common::dump(&started.fs);
+        started.stop();
+        assert!(used < expire, "the mount of the moved copy waited {used:?} of the clock for a lease");
+        assert_eq!(files, dump_root(&store, &head.root), "the mount gives the files of the source");
+    }
+
+    /// A crash in the close of the branch of the copy, before the done tag:
+    /// the copy is not done and keeps the lease of the dead run. The rerun
+    /// takes the branch (the proof of the same kernel and lock file),
+    /// finishes the copy, and gives the lease back.
+    #[test]
+    fn rehash_crash_in_the_close_is_finished_by_a_rerun() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let dst = copy_path(&store);
+        let before = record(&store);
+        crashed_run(&store, None, Some(Step::Refs), None);
+        assert_refused_at_open(&dst);
+        assert!(copy_writer(&dst, &common::branch()).is_some(), "the crash leaves the lease of the run");
+
+        let report = rehash(&store, "sha256", false);
+        assert!(!report.contains("is done already"), "{report}");
+        assert_finished(&dst, &before);
+        assert!(copy_writer(&dst, &common::branch()).is_none(), "no lease in the done copy");
+    }
+
+    /// The crash after the done tag with a source with tags only: the branch
+    /// of the switch is the temporary holder, closed before the tag. The
+    /// crash leaves the holder with no lease, and the rerun deletes it.
+    #[test]
+    fn rehash_crash_after_the_done_tag_with_tags_only_leaves_no_holder_after_a_rerun() {
+        let dir = tag_only_store();
+        let store = dir.path().join("store");
+        let dst = copy_path(&store);
+        crashed_run(&store, None, Some(Step::Done), None);
+        assert!(is_done(&dst));
+        let holder = holder_branch(node(&dst));
+        assert!(holder_left(&dst), "the crash leaves the holder");
+        assert!(copy_writer(&dst, &holder).is_none(), "the holder has no lease of the run");
+
+        let report = rehash(&store, "sha256", false);
+        assert!(report.contains("is done already"), "{report}");
+        assert!(!holder_left(&dst), "the rerun removes the holder: {:?}", all_refs(&dst));
+        assert_eq!(kept_names(&dst), kept_names(&store));
+    }
+
+    /// A copy that a run of an older build left (points 105 to 107 of the
+    /// power-loss test before #686): that run published the done tag through
+    /// the branch of the copy and crashed at the swap that makes the tag,
+    /// after the lease of the branch named it (`committing`). Here the run
+    /// stops after the refs, then a front of the branch of the copy publishes
+    /// the tag and the copy crashes at that swap. The open of the rerun ends
+    /// the dead lease and so makes that tag (another commit, the same
+    /// object). The done tag of the rerun counts it as made, and the rerun
+    /// finishes the copy.
+    #[test]
+    fn rehash_crash_in_the_done_tag_of_the_branch_is_finished_by_a_rerun() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let dst = copy_path(&store);
+        let before = record(&store);
+        let e = stopped_run(&store, Some(Step::Refs));
+        assert!(e.contains("test hook"), "{e}");
+        let crash = Crash::new(&dst, Some((Space::Name, &done_key())));
+        let (cs, log) = slicefs_cli::open::open_copy_target(&crash_app(&crash), &dst, &common::branch(), None).unwrap();
+        let e = err_text(header::write_done(&cs));
+        assert!(crash.fired(), "the crash point was not reached: {e}");
+        drop((cs, log));
+        assert_refused_at_open(&dst);
+        assert!(copy_writer(&dst, &common::branch()).is_some(), "the crash leaves the lease that names the tag");
+
+        let report = rehash(&store, "sha256", false);
+        assert!(!report.contains("is done already"), "{report}");
+        assert_finished(&dst, &before);
+        assert!(copy_writer(&dst, &common::branch()).is_none(), "no lease in the done copy");
+    }
+
+    /// A done copy with `rehash-tmp` (points 108 to 111 of the power-loss test
+    /// before #686: a run of an older build removed it after the done tag).
+    /// The same command into the done copy removes it and changes nothing else.
+    #[test]
+    fn rehash_into_a_done_copy_removes_a_left_rehash_tmp() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let before = record(&store);
+        let dst = copy(&store, "sha256");
+        let files = tree(&dst);
+        let tmp = dst.join(REHASH_TMP_DIR);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("map"), b"left by a crash").unwrap();
+
+        let report = rehash(&store, "sha256", false);
+        assert!(report.contains("is done already"), "{report}");
+        assert!(!tmp.exists(), "the rerun removes rehash-tmp");
+        assert_eq!(tree(&dst), files, "nothing else changes");
+        assert_finished(&dst, &before);
+    }
+
+    /// A done copy whose branch keeps the lease of a dead writer (a run of an
+    /// older build crashed in the close, after the done tag). The same
+    /// command into the done copy ends that lease, by the proof of the same
+    /// kernel and lock file.
+    #[test]
+    fn rehash_into_a_done_copy_ends_a_dead_lease_of_an_older_run() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let dst = copy(&store, "sha256");
+        let crash = Crash::new(&dst, None);
+        let (cs, log) = slicefs_cli::open::open_copy_target(&crash_app(&crash), &dst, &common::branch(), None).unwrap();
+        crash.fire();
+        drop((cs, log));
+        assert!(copy_writer(&dst, &common::branch()).is_some(), "the crash leaves the lease");
+
+        let report = rehash(&store, "sha256", false);
+        assert!(report.contains("is done already"), "{report}");
+        assert!(copy_writer(&dst, &common::branch()).is_none(), "the rerun ends the dead lease");
+    }
+}

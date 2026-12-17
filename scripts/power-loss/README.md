@@ -27,9 +27,19 @@ of DST gives the same files.
 
 ## Current result
 
-On 2026-12-16 the test ran 115 crash points: 106 pass and 9 fail. The
-source is correct at all points. The failures are in the copy, after the
-values are copied. Issue #686 lists them.
+On 2026-12-16, with the fix of #686, a full run had 121 crash points, and
+all of them passed. Before that fix, 9 of 115 points failed in the copy,
+after the values were copied (issue #686).
+
+The count of points is not the same in each run. A pack in a new shard
+folder adds one `fsync` of `pack/`, and the shard is random. Thus the point
+"after the end" can fail when the reference run has one sync-type call less
+than the run of that point.
+
+The proof that a dead writer is dead is the boot id, the device and the
+inode of its lock file. A LazyFS remount keeps the boot id, but it can give
+the lock file another device number (seen once). Then the rerun has no
+proof, and an open of the branch of the copy waits `expire`.
 
 ## How it works
 
