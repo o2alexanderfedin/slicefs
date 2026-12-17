@@ -138,6 +138,68 @@ binary and has no `unsafe` in `src`.
 - **Note**: the `SAFETY` comment is above the `zeroed` line, not above the
   call. A comment-only follow-up.
 
+### alloc_tune.rs: `zeroed` and `proc_pid_rusage` in `footprint`
+
+- **File and item**: `alloc_tune.rs`, `footprint`, `cfg(target_os =
+  "macos")` (two `unsafe` blocks). This is macOS-only code.
+- **What it does**: reads the physical footprint of the process and its
+  peak into a `rusage_info_v4`.
+- **Safety argument**: All-zero is a valid value of this C struct (plain
+  integers). The call gets the pid of this process, the flavor
+  `RUSAGE_INFO_V4` and a pointer to a `rusage_info_v4`. The flavor and the
+  struct type agree, so the kernel writes no more bytes than the struct
+  has. The result is checked (`0` is success).
+- **How it is tested**: `big_alloc_tests::the_memory_of_big_chunks_goes_back_to_the_system`
+  in `cargo test` of the CI job `macos`.
+
+### alloc_tune.rs: `MapBig`, the macOS global allocator
+
+- **File and item**: `alloc_tune.rs`, module `map_big`,
+  `cfg(target_os = "macos")`: `map` (one `mmap`), `unmap` (an `unsafe fn`
+  and one `munmap`), the `unsafe impl GlobalAlloc for MapBig` with
+  `alloc`, `alloc_zeroed`, `dealloc` and `realloc`, and one `unsafe` block
+  in the unit test. 17 tokens. This is macOS-only code. Only the `slicefs`
+  binary and the test binary `big_alloc_tests` set it as the global
+  allocator.
+- **What it does**: a block of at least `MAP_THRESHOLD` bytes (1152 KiB
+  plus 1) with an alignment of at most 4 KiB gets its own anonymous
+  mapping. Its free is an `munmap`. All other blocks go to `System`. A
+  `realloc` that has a mapped block on one side or on the two sides makes
+  a new block, copies the bytes and frees the old block.
+- **Safety argument**:
+  - Which path: the function `mapped(layout)` selects the path. `dealloc`
+    and `realloc` get the layout of the alloc (`GlobalAlloc` contract), so
+    the free always uses the same path as the alloc.
+  - Alignment: `mmap` gives a page-aligned address. A page is at least
+    4 KiB (16 KiB on Apple silicon). A layout with an alignment above
+    4 KiB goes to `System`, also when it is big.
+  - Size: `map` and `unmap` use the same `layout.size()`. The kernel rounds
+    the length up to a page in the two calls, so `munmap` removes all of
+    the mapping.
+  - `alloc_zeroed`: a new anonymous mapping (`MAP_ANON`) has only zero
+    bytes.
+  - Failure: `MAP_FAILED` becomes a null pointer, which tells the caller
+    that the alloc failed. The counters do not change.
+  - `realloc`: the new layout has the old alignment and `new_size`. The
+    `GlobalAlloc` contract makes this a valid layout. The new block is
+    live and is not the old block, so `copy_nonoverlapping` is correct. It
+    copies `min(old size, new size)` bytes. Then `dealloc` frees the old
+    block with the old layout, so the correct path frees it. When the new
+    alloc fails, the old block stays live and `realloc` returns null.
+  - No unwind and no allocation in the allocator: the paths use only
+    atomics and libc calls. An `munmap` that fails means a bad pointer or
+    size. Then `unmap` calls `std::process::abort`. Before 2026-12-17 it
+    used a `debug_assert_eq!`. That panic could unwind out of `dealloc`
+    (not permitted for a global allocator), and its message allocates.
+- **How it is tested**: `alloc_tune::map_big::tests::big_blocks_are_mapped_and_counted`
+  calls `MapBig` directly. It checks the system path, the zero bytes of a
+  mapping, the counters, a `realloc` from small to mapped, from mapped to
+  a larger and a smaller mapped block (first and last byte kept) and back
+  to small, and the system path for an alignment of 8 KiB.
+  `big_alloc_tests` runs the chunk store with `MapBig` as the global
+  allocator. These run in `cargo test` of the CI job `macos`. No test can
+  make `munmap` fail.
+
 ### ctl.rs: `geteuid` in `euid`
 
 - **File and item**: `crates/slicefs/src/ctl.rs`, `euid`.
@@ -312,6 +374,13 @@ The `unsafe` in test code is listed here with one line per file.
   reads the action of SIGHUP.
 - `crates/slicefs-cli/tests/stress_harness.rs`: a zeroed `rusage` and
   `getrusage`.
+- `crates/slicefs-cli/tests/read_slot_tests.rs`: `&*fs` in
+  `LockProbe::give`, on the pointer `PROBED`. The test
+  `no_buffer_is_freed_under_the_readers_lock` sets the pointer to a file
+  system on its stack. A drop guard declared after that file system sets
+  the pointer to null again. The guard drops before the file system, also
+  when an assert panics. Before 2026-12-17 a panic in the read loop left
+  the pointer set while the file system dropped.
 - `crates/slicefs-cli/tests/no_take_out.rs`: the word in a parser of
   function headers and its test strings; no `unsafe` code.
 - `crates/slicefs-cli/tests/reply_after_locks.rs`: the word in the same
@@ -568,6 +637,11 @@ These tools run by hand only. They are not part of the daemon.
 
 None of these is a memory-safety bug. This review changes no code.
 
+The review of 2026-12-17 (plan 55-07 code) changed code in two places.
+They are not bugs in a release build: 1. `MapBig::unmap` aborts on a
+failed `munmap` and does not panic; 2. a drop guard clears `PROBED` in
+`read_slot_tests.rs`.
+
 All done after the review: 1. the `pid > 1` guard (#196); 2. `errno` saved
 and restored in `on_signal` (#197); 3. the close-on-exec pipe (#198); 4. the
 `SAFETY` comments of `compute_statfs` and `alloc_tune.rs` and the lint reason
@@ -589,11 +663,12 @@ compares these lines with the code.
 - count: crates/slicefs-cli/tests/fuse_mount_tests.rs 13
 - count: crates/slicefs-cli/tests/memory_bound_tests.rs 9
 - count: crates/slicefs-cli/tests/no_take_out.rs 3
+- count: crates/slicefs-cli/tests/read_slot_tests.rs 1
 - count: crates/slicefs-cli/tests/replay_memory_tests.rs 9
 - count: crates/slicefs-cli/tests/reply_after_locks.rs 2
 - count: crates/slicefs-cli/tests/signal_tests.rs 5
 - count: crates/slicefs-cli/tests/stress_harness.rs 2
-- count: crates/slicefs/src/alloc_tune.rs 4
+- count: crates/slicefs/src/alloc_tune.rs 23
 - count: crates/slicefs/src/backend/dir.rs 4
 - count: crates/slicefs/src/ctl.rs 1
 - count: crates/slicefs/src/fuset_watch.rs 1
