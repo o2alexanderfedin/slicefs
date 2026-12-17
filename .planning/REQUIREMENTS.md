@@ -25,8 +25,10 @@
   **Status: partly met (Phase 54, PRs #652 and #660).** Met: one batched plan for each READ, at most 2 preads per pack per READ (54-04 test `at_most_two_preads_per_pack_per_read`). Not met: the 54-07 strace of a 256 MiB cold read gives 73.8 (random) and 72.9 (text) syscalls per MiB, target 24-32 (202.7 and 192.3 before). Copies per MiB: 3.14 for random (met) and 4.14 for text (0.14 above the target). The bound is the request plus one chunk only for sequential READs; a first, random or forked READ reads the request plus up to two chunks (54-REVIEW WR-02; IN-01 deferred). The numbers are recorded as measured, nothing was tuned. Owner call: accept as is, or open follow-up work.
 - [x] **READ-02**: Reply and extent buffers come from a `Buffers` pool injected through `App`, with a cap on idle bytes. A test shows that a reused buffer never returns bytes of another read.
 - [x] **READ-03**: The hash check runs in place (no `to_vec`), decompression writes into the reply buffer, and the reply is sent as an iovec.
-- [ ] **READ-04**: A chunk larger than the request is decoded and checked once across READs, through a decoded-chunk slot.
+- [x] **READ-04**: A chunk larger than the request is decoded and checked once across READs, through a decoded-chunk slot.
+  **Status: met (Phase 55, PR #689).** `Slots` in `Buffers` (`crates/storage-engine/src/slots.rs`), one slot per inode (`crates/slicefs/src/filesystem.rs`, `InodeReader::slot`), used by `FileReader` (`crates/chunk-store/src/file.rs`). Tests at develop 997afe7b: chunk-store `read_slot` 16 passed, slicefs-cli `read_slot_tests` 10 and `follow_tests` 20 passed. Example counter: 8 READs inside one big chunk give 1 decode and 7 slot hits, also with `pools = off` (55-07).
 - [x] **READ-05**: The cold-read rows of `docs/research/io-performance.md` are measured again (3 rounds, 256 MiB, random and text, `pools` on and off) and recorded with ms/MiB and peak RSS.
+  **Status: met (Phase 55, PR #689).** Section 8.2b of `docs/research/io-performance.md` (Linux rows of 55-04, first macOS rows of 55-05, raw files in `research_notes/SliceFS IO performance/`). The target of about 1 ms/MiB is not met (2.3-3.8 ms/MiB on Linux). The rows are of the code before the 55-07 fixes.
 
 ### Virtual time (carried from v2.6)
 
@@ -64,7 +66,7 @@
 | READ-01 | Phase 54 | Partly met (syscall target missed: 73 vs 24-32 per MiB) |
 | READ-02 | Phase 54 | Complete |
 | READ-03 | Phase 54 | Complete |
-| READ-04 | Phase 55 | Pending |
+| READ-04 | Phase 55 | Complete |
 | READ-05 | Phase 55 | Complete |
 | VT-02 | Phase 56 | Complete |
 | VT-03 | Phase 56 | Met except open owner items (lock_wait_rows exception, one fixed recv_timeout) |
@@ -73,8 +75,8 @@
 - v2.7 requirements: 14 total
 - Mapped to phases: 14
 - Unmapped: 0
-- Complete: 10 of 14. Partly met: READ-01, VT-03 (see notes). Pending: READ-04, READ-05 (Phase 55).
+- Complete: 12 of 14. Partly met: READ-01, VT-03 (owner decisions pending, see `.planning/v2.7-MILESTONE-AUDIT.md`).
 
 ---
 *Requirements defined: 2026-12-15*
-*Last updated: 2026-12-16; Phases 52, 53, 54 and 56 merged; READ-01 and VT-03 partly met*
+*Last updated: 2026-12-16; all five phases merged (Phase 55: PR #689); milestone audit done, owner decisions pending for READ-01 and VT-03*
