@@ -137,7 +137,14 @@ stop_mount() {
     DP=; TP=; return 1
   fi
   wait "$w" 2>/dev/null
-  DP=; TP=; return 0
+  DP=; TP=
+  # The daemon ended, but FSKit can keep the mount entry (seen on a 4 GiB
+  # row of 55-07): unmount it again, bounded; a mount that stays is a fail.
+  if mounted "$MNT"; then
+    run 60 "$B" unmount "$MNT"
+    mounted "$MNT" && return 1
+  fi
+  return 0
 }
 
 # A mount under the run dir (with or without the /private prefix).
