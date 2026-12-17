@@ -179,7 +179,11 @@ pub mod map_big {
     unsafe fn unmap(p: *mut u8, size: usize) {
         // SAFETY: the caller gives a mapping of `size` bytes from `map`.
         let rc = unsafe { libc::munmap(p.cast(), size) };
-        debug_assert_eq!(rc, 0, "munmap of a block of MapBig");
+        // A global allocator must not unwind, and a panic message allocates.
+        // A failed munmap means a bad pointer or size, so stop the process.
+        if rc != 0 {
+            std::process::abort();
+        }
         LIVE.fetch_sub(size as u64, Relaxed);
     }
 
@@ -268,6 +272,11 @@ pub mod map_big {
                 assert!(mid.maps > before.maps && mid.live >= before.live + (2 << 20), "{mid:?}");
                 let grown = a.realloc(s, small, 3 << 20);
                 assert_eq!(*grown, 7, "a realloc across the threshold keeps the bytes");
+                grown.add((3 << 20) - 1).write(9);
+                let bigger = a.realloc(grown, Layout::from_size_align(3 << 20, 8).unwrap(), 4 << 20);
+                assert!(*bigger == 7 && *bigger.add((3 << 20) - 1) == 9, "a realloc of a mapped block keeps all its bytes");
+                let grown = a.realloc(bigger, Layout::from_size_align(4 << 20, 8).unwrap(), 3 << 20);
+                assert!(*grown == 7 && *grown.add((3 << 20) - 1) == 9, "a mapped block that shrinks keeps its first bytes");
                 let shrunk = a.realloc(grown, Layout::from_size_align(3 << 20, 8).unwrap(), 32);
                 assert_eq!(*shrunk, 7, "and back");
                 a.dealloc(shrunk, Layout::from_size_align(32, 8).unwrap());
