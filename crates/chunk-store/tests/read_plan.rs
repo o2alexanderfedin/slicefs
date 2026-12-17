@@ -256,7 +256,7 @@ fn delta(a: ReadCounts, b: ReadCounts) -> ReadCounts {
         extent_bytes: b.extent_bytes - a.extent_bytes,
         decoded_bytes: b.decoded_bytes - a.decoded_bytes,
         copied_bytes: b.copied_bytes - a.copied_bytes,
-        slot_bytes: b.slot_bytes - a.slot_bytes,
+        decodes: b.decodes - a.decodes,
         node_loads: b.node_loads - a.node_loads,
     }
 }
@@ -329,8 +329,10 @@ fn read_counters_bound_the_copies() {
             let d = delta(before, s.read_counters());
             assert_eq!(d.reads, 1);
             assert!(d.preads >= 1, "{name} at {offset}: {d:?}");
+            // The tail chunk; the head chunk comes from the slot (review
+            // IN-08 of plan 55-07: the Phase 54 bound).
             assert!(d.extent_bytes <= READ as u64 + max, "{name} at {offset}: {d:?}");
-            assert!(d.copied_bytes + d.slot_bytes <= 2 * max, "{name} at {offset}: {d:?}");
+            assert!(d.copied_bytes <= 2 * max, "{name} at {offset}: {d:?}");
             if *name == "noise" {
                 assert_eq!(d.decoded_bytes, 0, "{name} at {offset}: {d:?}");
             } else {
@@ -341,21 +343,28 @@ fn read_counters_bound_the_copies() {
         let t = delta(start, s.read_counters());
         let mib = data.len() as u64 / MIB as u64;
         println!(
-            "READ COUNTERS {name} per MiB: preads={} extent_bytes={} decoded_bytes={} copied_bytes={} slot_bytes={}",
+            "READ COUNTERS {name} per MiB: preads={} extent_bytes={} decoded_bytes={} copied_bytes={} decodes={}",
             t.preads / mib,
             t.extent_bytes / mib,
             t.decoded_bytes / mib,
             t.copied_bytes / mib,
-            t.slot_bytes / mib
+            t.decodes
         );
+        // Review IN-08 of plan 55-07: a sequential read fetches each chunk
+        // of the default profile once (the chunk that a READ ends in comes
+        // from the slot for the next READ), as in Phase 54.
+        let mut chunks = 0u64;
+        for_each_entry(&s, *key, |_, _| chunks += 1).unwrap();
+        assert_eq!(t.decodes, chunks, "{name}: each chunk once");
     }
 }
 
 /// WR-02: three files written at the same time put their chunks in turn into
 /// one pack. A READ of one file then has a gap after each chunk. The bytes
 /// that one READ reads and holds stay at the chunks it needs plus `read_gap`:
-/// the request plus one chunk (the head chunk comes from the slot) on a
-/// sequential reader, and the request plus two chunks on a fresh reader.
+/// the request plus two chunks, on a sequential reader and on a fresh one.
+/// (The slot is only for a chunk larger than the READ, so with the default
+/// profile a sequential READ fetches its head chunk again.)
 #[test]
 fn interleaved_files_read_at_most_the_needed_chunks_plus_read_gap() {
     let mem = Arc::new(MemShared::new());
@@ -401,7 +410,7 @@ fn interleaved_files_read_at_most_the_needed_chunks_plus_read_gap() {
             assert_eq!(d.decoded_bytes, 0, "noise is stored as it is");
             // The batch holds its extent buffers (and no decode buffer).
             assert!(d.extent_bytes <= bound, "sequential {sequential} at {offset}: {d:?}, bound {bound}");
-            assert!(d.copied_bytes + d.slot_bytes <= 2 * max, "at {offset}: {d:?}");
+            assert!(d.copied_bytes <= 2 * max, "at {offset}: {d:?}");
             offset += READ as u64;
         }
     }
@@ -426,16 +435,21 @@ fn fork_keeps_the_nodes_warm() {
     let d = delta(before, s.read_counters());
     assert!(out.to_vec() == want(data, READ as u64, READ), "the fork reads right");
     assert_eq!(d.node_loads, 0, "the fork has the nodes of the reader");
-    assert_eq!(d.copied_bytes, 0, "the fork has an empty slot: the edge chunk is fetched, not copied from a slot");
-    assert_eq!(d.slot_bytes, 0, "the fork is for one READ: it does not fill its slot");
-    // The reader still reads right after the fork read, from its slot.
+    assert!(Arc::ptr_eq(f.slot(), r.slot()), "the fork and its reader share one slot");
+    let max = s.profile().max() as u64;
+    assert!(d.copied_bytes > 0 && d.copied_bytes <= max, "the fork keeps the chunk that it ends in, a copy of at most one chunk: {d:?}");
+    // The reader still reads right after the fork read, and the next READ
+    // starts in the chunk that the fork kept in the shared slot.
     let before = s.read_counters();
     assert!(r.read_into(&s, READ as u64, READ).unwrap().to_vec() == want(data, READ as u64, READ));
     let d = delta(before, s.read_counters());
-    assert!(d.copied_bytes > 0, "the reader serves its edge chunk from its slot");
-    assert!(d.slot_bytes > 0, "the same READ on the reader fills its slot");
     assert_eq!(d.node_loads, 0);
+    let hits = s.buffers().slots().stats().hits;
+    let before = s.read_counters();
     assert!(r.read_into(&s, 2 * READ as u64, READ).unwrap().to_vec() == want(data, 2 * READ as u64, READ));
+    let d = delta(before, s.read_counters());
+    assert_eq!(s.buffers().slots().stats().hits, hits + 1, "the head chunk of the READ comes from the slot");
+    assert!(d.extent_bytes <= READ as u64 + max, "{d:?}");
 }
 
 #[test]

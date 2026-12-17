@@ -559,6 +559,14 @@ impl PooledBuf {
         self.filled == 0
     }
 
+    /// The bytes of memory that the buffer holds: the capacity of its `Vec`.
+    /// It can be much more than [`PooledBuf::len`] (a class buffer has the
+    /// size of its class). A holder that keeps buffers under a byte cap
+    /// counts this, not the filled bytes.
+    pub fn capacity(&self) -> usize {
+        self.vec().capacity()
+    }
+
     /// The written bytes as a `Vec`, which does not go back to the pool.
     pub fn into_vec(mut self) -> Vec<u8> {
         let mut buf = self.buf.take().expect("a guard holds its buffer until the drop");
@@ -911,6 +919,18 @@ mod tests {
         // extend_from_slice writes over the old bytes and past them.
         c.extend_from_slice(&[9; 12]);
         assert_eq!(c.filled(), &[9; 12]);
+    }
+
+    #[test]
+    fn capacity_is_the_memory_of_the_buffer_not_the_filled_bytes() {
+        let pool = classes();
+        let mut b = PooledBuf::take(&pool, 100);
+        b.extend_from_slice(b"abc");
+        assert_eq!((b.len(), b.capacity()), (3, 1024), "a class buffer holds its class");
+        let big = PooledBuf::take(&pool, 5000);
+        assert!(big.capacity() >= 5000 && big.is_empty(), "above the classes: at least the asked size");
+        let none: Arc<dyn BufferPool> = Arc::new(NoBuffers::new());
+        assert!(PooledBuf::take(&none, 10).capacity() >= 10);
     }
 
     #[test]

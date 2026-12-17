@@ -475,6 +475,63 @@ fn a_view_ends_with_its_last_handle() {
     w.stop();
 }
 
+/// CONTEXT [Slot] idle trim on a follower mount: the release of a handle
+/// frees the decoded-chunk slot of its inode in the view of the handle,
+/// also when the view stays (here the current view of the mount).
+#[test]
+fn a_follower_release_frees_the_slot() {
+    let app = common::app(None);
+    let (dir, store) = seeded_on(&app);
+    let w = writer_on(&app, &store, &dir.path().join("local-w"));
+    let data = pseudo_random(64 << 10, 3);
+    write_file(&w.fs, "s", &data);
+    commit(&w);
+    let f = follower_on(&app, &store, 60);
+    let slots = Arc::clone(app.buffers().slots());
+    let (ino, fh) = open_read(&f.fs, "s");
+    // 1 KiB: every chunk of the default profile is larger, so it is kept.
+    assert_eq!(read_at(&f.fs, ino, fh, 0, 1024).unwrap(), data[..1024]);
+    assert!(slots.stats().held >= 1, "{}", slots.stats());
+    close(&f.fs, ino, fh);
+    assert_eq!(live_views(&f), 1, "the current view stays");
+    let st = slots.stats();
+    assert_eq!((st.held, st.held_bytes), (0, 0), "{st}");
+    f.stop();
+    w.stop();
+}
+
+/// Review WR-01 of plan 55-07: on a follower, the slot of an inode stays
+/// while another handle of it is open on the same view, and goes at the
+/// last close. Before, every release freed it, so the other handle fetched
+/// and checked its chunk again.
+#[test]
+fn a_follower_frees_the_slot_at_the_last_close_only() {
+    let app = common::app(None);
+    let (dir, store) = seeded_on(&app);
+    let w = writer_on(&app, &store, &dir.path().join("local-w"));
+    let data = pseudo_random(64 << 10, 4);
+    write_file(&w.fs, "s", &data);
+    commit(&w);
+    let f = follower_on(&app, &store, 60);
+    let slots = Arc::clone(app.buffers().slots());
+    let (ino, a) = open_read(&f.fs, "s");
+    let (_, b) = open_read(&f.fs, "s");
+    // 1 KiB: every chunk of the default profile is larger, so it is kept.
+    assert_eq!(read_at(&f.fs, ino, a, 0, 1024).unwrap(), data[..1024]);
+    assert!(slots.stats().held >= 1, "{}", slots.stats());
+    close(&f.fs, ino, a);
+    let st = slots.stats();
+    assert!(st.held >= 1, "handle b is open: the slot stays: {st}");
+    assert_eq!(read_at(&f.fs, ino, b, 1024, 1024).unwrap(), data[1024..2048]);
+    let after = slots.stats();
+    assert!(after.hits > st.hits && after.misses == st.misses, "b reads from the slot: {st} -> {after}");
+    close(&f.fs, ino, b);
+    let st = slots.stats();
+    assert_eq!((st.held, st.held_bytes), (0, 0), "the last close frees the slot: {st}");
+    f.stop();
+    w.stop();
+}
+
 fn third_commit_swap(w: &Started, f: &Started) {
     write_file(&w.fs, "c", b"third");
     commit(w);
@@ -861,6 +918,43 @@ fn the_live_views_stay_at_most_max_views() {
     for (ino, fh) in handles {
         close(&f.fs, ino, fh);
     }
+    f.stop();
+    w.stop();
+}
+
+/// `hits + misses` of the part `part` (for example `decompress`) of a
+/// `pools:` line.
+fn pool_uses(line: &str, part: &str) -> u64 {
+    let at = line.find(&format!(" {part} hits=")).unwrap_or_else(|| panic!("no {part} part: {line}"));
+    let mut words = line[at + part.len() + 2..].split(' ');
+    let mut num = |key: &str| words.next().and_then(|w| w.strip_prefix(key)).and_then(|n| n.parse::<u64>().ok()).unwrap_or_else(|| panic!("no {key} in {line}"));
+    num("hits=") + num("misses=")
+}
+
+/// The unmount `pools:` line of a following mount counts the reads of its
+/// views (plan 55-04): the file system of the mount itself has no data (a
+/// placeholder store), and every view opens its store through the same `App`,
+/// so the line of the current view has the counters of all of them.
+#[test]
+fn the_pools_line_of_a_follower_counts_the_reads_of_its_views() {
+    let (dir, store) = seeded();
+    let w = writer(&store, &dir.path().join("local-w"));
+    // Text that zstd compresses, so a read decodes it with a pooled context.
+    let text = b"the pools line of a following mount ".repeat(10_000);
+    write_file(&w.fs, "t", &text);
+    commit(&w);
+    let f = follower(&store, 60);
+    let before = pool_uses(&f.fs.pools_line(), "decompress");
+    let (ino, fh) = open_read(&f.fs, "t");
+    let mut got = Vec::new();
+    while got.len() < text.len() {
+        got.extend(read_at(&f.fs, ino, fh, got.len() as u64, 131_072).unwrap());
+    }
+    close(&f.fs, ino, fh);
+    assert!(got == text, "the bytes read back");
+    let line = f.fs.pools_line();
+    assert!(pool_uses(&line, "decompress") > before, "the reads of the view are counted: {line}");
+    assert!(line.contains(" slots hits="), "{line}");
     f.stop();
     w.stop();
 }

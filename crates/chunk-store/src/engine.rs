@@ -170,8 +170,11 @@ pub struct ReadCounts {
     pub decoded_bytes: u64,
     /// Bytes copied into the own buffer of a reply.
     pub copied_bytes: u64,
-    /// Bytes copied into the slot of a reader.
-    pub slot_bytes: u64,
+    /// Chunks that READs sent to the batch fetch: each one is fetched and
+    /// checked once by the engine. A chunk served from the slot of a reader
+    /// or from the zero run does not count. So READs inside one chunk that
+    /// is larger than them count it once while it stays in the slot.
+    pub decodes: u64,
     /// Manifest nodes that readers loaded from the store.
     pub node_loads: u64,
 }
@@ -182,15 +185,15 @@ struct ReadCounters([AtomicU64; 7]);
 
 impl ReadCounters {
     fn add(&self, c: &ReadCounts) {
-        let v = [c.reads, c.preads, c.extent_bytes, c.decoded_bytes, c.copied_bytes, c.slot_bytes, c.node_loads];
+        let v = [c.reads, c.preads, c.extent_bytes, c.decoded_bytes, c.copied_bytes, c.decodes, c.node_loads];
         for (a, n) in self.0.iter().zip(v) {
             a.fetch_add(n, Ordering::Relaxed);
         }
     }
 
     fn get(&self) -> ReadCounts {
-        let [reads, preads, extent_bytes, decoded_bytes, copied_bytes, slot_bytes, node_loads] = self.0.each_ref().map(|a| a.load(Ordering::Relaxed));
-        ReadCounts { reads, preads, extent_bytes, decoded_bytes, copied_bytes, slot_bytes, node_loads }
+        let [reads, preads, extent_bytes, decoded_bytes, copied_bytes, decodes, node_loads] = self.0.each_ref().map(|a| a.load(Ordering::Relaxed));
+        ReadCounts { reads, preads, extent_bytes, decoded_bytes, copied_bytes, decodes, node_loads }
     }
 }
 

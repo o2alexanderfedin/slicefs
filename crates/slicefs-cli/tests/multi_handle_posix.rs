@@ -55,9 +55,8 @@ fn release_records(fs: &SliceFsFilesystem, _store: &Path) -> usize {
     fs.meta().flush_wal().unwrap();
     let mut n = 0;
     metadata::wal::replay(&fs.meta().branch_log().expect("a write log"), &mut |r| {
-        if let metadata::wal::Record::Op(bytes) = r
-            && matches!(Record::decode(bytes), Some(Record { op: Op::Release { .. }, .. }))
-        {
+        let metadata::wal::Record::Op(bytes) = r;
+        if matches!(Record::decode(bytes), Some(Record { op: Op::Release { .. }, .. })) {
             n += 1;
         }
         Ok(())
