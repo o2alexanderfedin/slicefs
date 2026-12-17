@@ -81,7 +81,19 @@ The fix of item 2 at the first try, a reused set of big buffers (3104c22a / b6ac
 
 ## macOS memory check after the fixes (memory and slot counters only)
 
-MEMCHECK
+`cold-read-macos.sh` with `ROUNDS=1 PROFILES=1024/4096/16384 CORPORA=rand CFGS=on`, `MIB=2048` and `MIB=4096`, release binary of aacdb3dc (all code fixes of 55-07), output in the scratchpad only. Only the memory and the slot counters are reported here; the time fields of these rows are not results (owner stop of 16 MiB measurements), and nothing was appended to `cold-read-macos-raw.txt`.
+
+| File | Code | Peak footprint | Max RSS | Slot hits / misses (hit rate) | Waits |
+|---|---|---|---|---|---|
+| 1024 MiB | 55-05 | 237 MiB | 894 MiB | - | - |
+| 2048 MiB | 55-05 (diagnostic probe) | 276 MiB | 1085 MiB | 978 / 1502 (39 %) | - |
+| 2048 MiB | 55-07 | 89 MiB | 93 MiB | 2038 / 447 (82 %) | 535 |
+| 4096 MiB | 55-07 | 99 MiB | 103 MiB | 4075 / 872 (82 %) | 2105 |
+
+- The footprint is 89 and 99 MiB for 2 and 4 GiB: +10 MiB for twice the bytes (before: +39 MiB from 1 to 2 GiB, and 276 MiB at 2 GiB). Both are far under the process bound of the big buffers (196 MiB). Two points cannot prove a strict plateau; the in-process test proves that the live big buffers do not grow from pass 1 to pass 2.
+- The max RSS is now the footprint (+4 MiB): no freed MADV_FREE pages are left in the RSS (before: 1085 MiB at 2 GiB).
+- The slot misses are the count of chunks (447 for 2 GiB, about 4.6 MiB for each chunk; `kept` = misses), so each chunk is fetched once. The hit rate is 82 % (before: 39 % at 2 GiB, about 48 % at 256 MiB): with 1 MiB READs and chunks of about 4.6 MiB, about 4 of 5 lookups of a chunk are hits. The waits are READs in flight that used the fetch of another READ.
+- The 4 GiB row left an FSKit mount entry after its daemon ended; a forced unmount cleared it, and `stop_mount` now checks for it (1a3b74ce).
 
 ## The review fixes
 
