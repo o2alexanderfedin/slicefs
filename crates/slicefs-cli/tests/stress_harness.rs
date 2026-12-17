@@ -1612,12 +1612,13 @@ fn long_run() {
 /// threads (one-file and many-files 1 s, 250 ops; multi-handle 2 s, 500
 /// ops). So each mode makes at least the ops of the real-time runs that
 /// plan 56-05 measured (165, 196 and 450). The commit thread commits at each
-/// virtual second (`check_timed`): at the deadline in each mode, where the
-/// requests that end the run (the releases) come while the commit waits for
-/// the gate, and also in the middle of the 2 s of multi-handle mode, with
-/// ops after it. The cuts with ops after them in the other two modes are in
-/// `crash_replay_matches_apply`. The files are small, so the dirty total
-/// stays below the budget.
+/// virtual second (`check_timed`): at the deadline in each mode, and also in
+/// the middle of the 2 s of multi-handle mode, with ops after it. The cuts
+/// with ops after them in one-file and many-files mode are in
+/// `crash_replay_matches_apply`. On the manual clock the ops in progress at
+/// a cut end while the commit syncs before the gate, so few requests wait
+/// for a cut. The files are small, so the dirty total stays below the
+/// budget.
 #[test]
 fn serialize_off_target() {
     for mode in [Mode::OneFile, Mode::ManyFiles, Mode::MultiHandle] {

@@ -1,5 +1,5 @@
 ---
-status: fixing
+status: awaiting_human_verify
 trigger: "Is the stress harness (crates/slicefs-cli/tests/stress_harness.rs) really slower after Phase 56? 18.5 s against a 16.2 s baseline once, on a busy host (Phase 56 deferred item 2; audit PR #691 item (d))."
 created: 2026-12-16T23:58:00Z
 updated: 2026-12-16T23:58:00Z
@@ -85,9 +85,22 @@ started: 56-05 (3a98141b), harness on ManualClock
   found: Y gate_wait 0-1 ms in 6/6 runs, B 1.8-4.1 s, A 0.05-2.2 s. A one-file op is write + read-back (2 gate holds). Y has no pass at the run deadline; B has one at 1000 ms where the other workers see now >= deadline, leave their loops and send release_fh while the commit is queued
   implication: on the tracked clock the mid-run passes race no request; the racing is in the pass at the deadline. Keep a pass at the deadline, drop the quiet mid-run ones
 
+- timestamp: 2026-12-17T01:30:00Z
+  checked: run4-abf (A/B/F uninstrumented, 5 blocks), run5-f-phases (instrumented F, 4 runs), mutant
+  found: F 16.06 s vs A 17.24 vs B 21.51 (one B run 94 s in a host I/O burst, all its tests 3-4x slower); F passes 2/2/3 and 1/1; F worker gate_wait 1/1/19 ms (the deadline-pass race claim was wrong); mutant fails check_timed
+  implication: the fix removes the slowdown; the serialize_off_target doc claim about the deadline race was corrected
+
 ## Resolution
 
-root_cause:
-fix:
+root_cause: "Phase 56 (56-05) kept COMMIT_EVERY = 250 ms when it moved the stress harness to the manual clock, so a timed run commits at each 62.5 ops: serialize_off_target made 5/5/9 passes and crash_replay_matches_apply 3/3, where the real-time runs (which waited 250 ms after a ~1 s pass) made 2/2/2 and 1/1; AND on the tracked manual clock each pass stops all workers until it ends (~1 s on a busy macOS host). The extra mid-run passes race no request (in-flight ops drain during the pre-gate sync)."
+fix: "Config::commit_every per run (crates/slicefs-cli/tests/stress_harness.rs): serialize_off_target 1 s (a pass at the deadline in each mode, one more in the middle of multi-handle: 2/2/3), crash_replay_matches_apply 500 ms (one cut in the middle: 1/1), counted runs and system-clock runs 250 ms (COMMIT_EVERY). Ops unchanged. check_timed(cfg, o, want) asserts the exact pass count of each timed run (f6603177)."
 verification:
-files_changed: []
+  target_test: { result: pass, detail: "run4-abf (A/B/F, 5 blocks, 10 runs each, uninstrumented): F 16.06 s [14.78-19.53], A 17.24 [15.83-23.49], B 21.51 [19.23-94.26]; median pair ratio F/A 0.901 (F slower in 2 of 10 pairs), B/A 1.265 (9 of 10)" }
+  mutation_check: { result: pass, reason_if_skipped: "no Stryker for Rust; manual mutant instead", mutant_killed: "xp_mutant.py (serialize_off_target commit_every back to 250 ms): check_timed fails '5 commit passes, want 2' (research_notes/stress-harness-ab/mutant)" }
+  no_op_deletion: { result: flagged, deletion_justified_by_rca: true, detail: "the fix removes commit passes (5/5/9 -> 2/2/3, 3/3 -> 1/1); RCA: the extra passes cost ~1 s each and race no request (Y and F worker gate_wait ~0-1 ms); ops unchanged" }
+  adjacent_tests: { result: pass, detail: "stress_harness 6 passed; serialize_off_target --features deadlock-detect passed; time-inventory.sh --gate exit 0 fixed-wait=0; clippy +1.100.0 --tests and deadlock-detect exit 0" }
+  revert_and_reconfirm: { result: pass, detail: "B (no fix) and F (fix) in the same interleaved run4: bug present in B (1.265), gone in F (0.901)" }
+  guardrail_verdict: accepted
+  oracle_type: specified (exact pass count per timed run)
+  gate_wait_note: "instrumented F (run5-f-phases): worker gate_wait 1/1/19 ms; the deadline pass does not race the end-of-run requests (pre-gate sync drains them); the first doc text that said so was corrected"
+files_changed: [crates/slicefs-cli/tests/stress_harness.rs]
