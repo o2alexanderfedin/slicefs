@@ -11,20 +11,20 @@ bug_class: Bohrbug (deterministic; each point repeats with PL_ONLY=N, and each i
 hypothesis: confirmed, three causes (see Resolution.root_cause); the first fix for class 3 (end the lease on a rerun) was not enough, see Evidence of point 113
 next_action: owner checks the PR; the power-loss result is in the PR body
 reasoning_checkpoint:
-  hypothesis: "(1) the open of the rerun takes over the dead lease of the branch of the copy and finish_tag publishes the dead run's sys/rehash-done (other mark), so the rerun's own write_done gets NameTaken; (2) the Dst::Done path never removes rehash-tmp; (3) the Dst::Done path never ends the lease that a run killed after the done tag leaves on the branch of the switch"
+  hypothesis: "(1) the open of the rerun takes over the dead lease of the branch of the copy and finish_tag publishes the dead run's sys/rehash-done (other mark), so the rerun's own write_done gets NameTaken; (2) rehash-tmp is removed after the done tag and the Dst::Done path does no cleanup; (3) the branch of the copy is closed after the done tag, so a crash there leaves the lease of the dead run in a done copy, and an open with no lock-file proof waits expire"
   confirming_evidence:
-    - "red test rehash_crash_in_the_done_tag_is_finished_by_a_rerun: rerun error 'the name is taken, or was used before'; after it the copy IS done and a second rerun says 'done already'"
-    - "red tests ..._leaves_no_rehash_tmp_after_a_rerun and crash_after_each_step_then_rerun (Step::Done): rehash-tmp left after 'done already'"
-    - "red test ..._in_the_close_leaves_no_lease_after_a_rerun: lease Some(writer) after the rerun; probe: a mount of a copied directory waited the full expire (60 s virtual) with 'waiting up to 60 s for it to renew'"
-    - "red test ..._with_tags_only_leaves_no_holder_after_a_rerun: delete_holder gets BranchBusy on the dead lease, holder stays"
-  falsification_test: "if the rerun fails for another reason after the done tag is made tolerant, or the lease stays after end_dead_branches, the hypothesis is wrong"
-  fix_rationale: "(1) a live sys/rehash-done that names the same object (done\\n, kind K_CHUNK) is the done tag of this copy, so write_done is idempotent for it; (2) remove rehash-tmp in the Done path; (3) end the dead lease of the branch of the switch (host branch, holder_branch) with RefMap::end_dead_branches before delete_holder, as Phase 53 does for the source"
-  blind_spots: "a dead lease of a branch made by copy_refs (open_branch_from has no lease proof) is not ended; a moved copy whose run was killed and never rerun still waits expire at its first mount"
+    - "red on develop: crash at the swap of the done tag, rerun error 'the name is taken, or was used before'; after it the copy IS done and a second rerun says 'done already'"
+    - "red on develop: crash at Step::Done leaves rehash-tmp after 'done already'"
+    - "red on develop: the lease of the dead run stays after the rerun; a mount of a copied directory waited the full expire (60 s virtual)"
+    - "red on the first fix: power-loss point 113 (dev 86 -> 88 across the remount) and in process rehash_crash_after_the_done_tag_leaves_no_lease (a rerun into a copied directory keeps the lease)"
+  falsification_test: "a done copy with a lease of the run after any crash point, or a rerun that fails after a crash at any point"
+  fix_rationale: "never written: remove rehash-tmp and close the branch of the copy before the done tag, and make the tag through a writer with no branch, so a done copy has no lease of the run and no rehash-tmp; the tolerance of the same done tag and tidy_done stay for copies that an older build left"
+  blind_spots: "a dead lease of a branch made by copy_refs (open_branch_from has no lease proof) is not ended; a LazyFS remount with another device number at an unfinished point makes the rerun wait expire (hypothesis for points 104 and 105, not observed)"
   candidate_causes:
     - "code: finish_tag on takeover vs create-once write_done (engine + rehash)"
-    - "code: Done path does no cleanup (rehash)"
-    - "environment: lease proof is the inode of the journal lock file, lost by cp -a / a move (liveness)"
-  and_gate: "class 3 yes: it needs the dead lease (code) AND an open with no proof (environment: a copied directory); on the same path the open proves death at once. Classes 1 and 2: no, one cause each"
+    - "code: order of the done tag, the cleanup and the close (rehash)"
+    - "environment: lease proof is the device and inode of the journal lock file, lost by cp -a, a move, or a remount with another device number (liveness)"
+  and_gate: "class 3 yes: it needs the dead lease (code) AND an open with no proof (environment); on the same path and device the open proves death at once. Classes 1 and 2: no, one cause each"
 
 ## Symptoms
 
@@ -106,7 +106,7 @@ started: since the copy model of rehash (Phase 41) / the power-loss port of #664
 root_cause: "(1) points 105-107: the crash is in the publish of the done tag (step 5), not in copy_refs; the lease of the branch of the copy holds the tag (committing), the open of the rerun ends the dead lease and finish_tag makes the tag, and the rerun's own write_done gets NameTaken; (2) points 108-111: rehash-tmp was removed after the done tag, and the Dst::Done path of a rerun did no cleanup; (3) points 112-113: the branch of the copy was closed after the done tag, so a crash there left the lease of the dead run in a done copy; an open without the lock-file proof (a copied directory, or a remount with another device number) waits expire"
 fix: "the run removes rehash-tmp and closes the branch of the copy before the done tag, and makes the tag through a writer with no branch (open::open_copy_front), so a done copy never has a lease of the run; a failed write_done counts as done when sys/rehash-done names the same object (header::done_tag_of_rehash); a rerun into a done copy runs tidy_done (best-effort end of a dead lease with RefMap::end_dead_branches, delete_holder, remove rehash-tmp) for copies that an older build left"
 verification:
-  target_test: { result: pass, tests: "rehash_tests.rs mod rehash_crash (7 tests), header::tests::the_done_tag_of_rehash_names_the_done_object, crash_after_each_step_then_rerun" }
+  target_test: { result: pass, tests: "rehash_tests.rs mod rehash_crash (7 tests: 2 red on develop, 1 red on the first fix, 3 build the states of an older build by hand and went red by hand mutation, 1 guards the crash in the close and passed before the reorder), header::tests::the_done_tag_of_rehash_names_the_done_object, crash_after_each_step_then_rerun" }
   mutation_check: { result: pass, reason_if_skipped: "Stryker does not apply to Rust; done by hand", mutant_killed: "tolerance removed, end_dead_branches removed, remove_tmp in tidy_done removed: each made its test fail; the old order (close after the tag) made rehash_crash_after_the_done_tag_leaves_no_lease fail" }
   no_op_deletion: { result: pass, deletion_justified_by_rca: true, note: "remove_tmp and the close move before the done tag; nothing is deleted" }
   adjacent_tests: { result: pass, suites_run: [rehash_tests, "cargo test -p slicefs-cli rehash", hash_change_tests, engine_layout_tests, store_header_tests, boundary_salt_tests, raw_objects_tests, lease_tests, "slicefs --lib"] }

@@ -2673,6 +2673,29 @@ mod rehash_crash {
         }
     }
 
+    /// Points 105 to 107 of the power-loss test: the crash comes in the
+    /// publish of the done tag, at the swap that makes the tag. The copy is
+    /// not done, and the same command again finishes it. The done tag names
+    /// an object with the hash of the copy (SHA-256, tag 0x12).
+    #[test]
+    fn rehash_crash_in_the_done_tag_is_finished_by_a_rerun() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let dst = copy_path(&store);
+        let before = record(&store);
+        let files = tree(&store);
+        crashed_run(&store, Some((Space::Name, &done_key())), None, None);
+        assert_eq!(tree(&store), files, "the source is not changed");
+        assert_refused_at_open(&dst);
+
+        let report = rehash(&store, "sha256", false);
+        assert!(!report.contains("is done already"), "{report}");
+        assert_finished(&dst, &before);
+        assert!(copy_writer(&dst, &common::branch()).is_none(), "no lease in the done copy");
+        let tag = chunk_store::engine::dir_store(&dst).unwrap().tag(header::REHASH_DONE_TAG).unwrap();
+        assert_eq!((tag.root.tag(), tag.kind), (0x12, metadata::kinds::K_CHUNK), "the done object has the hash of the copy");
+    }
+
     /// Points 108 to 113 of the power-loss test: a crash after the done tag.
     /// The run closed the branch of the copy before the tag, so the done copy
     /// has no lease of the run, also with no rerun. A copy of the directory
