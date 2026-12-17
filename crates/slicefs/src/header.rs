@@ -1220,8 +1220,29 @@ pub fn create_copy(app: &impl StoreOpener, store: &Path, hasher: &'static dyn Ob
 /// last step of a copy. The tag is create-once; it names a small object, and
 /// the publish makes the objects of the front durable first.
 pub fn write_done(cs: &chunk_store::ChunkStore) -> std::io::Result<()> {
-    let id = cs.put(b"done\n").map_err(std::io::Error::other)?;
+    let id = cs.put(DONE_OBJECT).map_err(std::io::Error::other)?;
     cs.publish_tag(REHASH_DONE_TAG, id, K_CHUNK).map_err(std::io::Error::other)
+}
+
+/// The bytes of the object that the tag [`REHASH_DONE_TAG`] names.
+const DONE_OBJECT: &[u8] = b"done\n";
+
+/// True when the tag [`REHASH_DONE_TAG`] of the copy `store` is there and
+/// names the object of [`write_done`] with the hash `hasher` (the hash of the
+/// copy). A run that is killed while it publishes the tag leaves the tag in
+/// the lease of its branch. The next open of that branch ends the dead lease
+/// and makes the tag, with another commit than the one of the next
+/// [`write_done`]. That tag names the same object, so it is the done tag of
+/// the copy (#686).
+pub fn done_tag_of_rehash(app: &impl StoreOpener, store: &Path, hasher: &dyn ObjectHasher) -> std::io::Result<bool> {
+    if !has_engine_dirs(store) {
+        return Ok(false);
+    }
+    match open_bare(app, store)?.tag(REHASH_DONE_TAG) {
+        Ok(c) => Ok(c.kind == K_CHUNK && c.root == hasher.id(DONE_OBJECT)),
+        Err(storage_engine::Error::NotFound) => Ok(false),
+        Err(e) => Err(engine_io(e)),
+    }
 }
 
 fn already_exists(store: &Path) -> std::io::Error {
