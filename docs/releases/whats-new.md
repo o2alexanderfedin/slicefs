@@ -89,7 +89,13 @@ Measured on Linux in Docker, read-only mount, `pools = true`, 3 rounds, files of
 ### Tests on virtual time
 
 - The tests do not wait for a fixed real time now. Each test wait is on an event, a bounded poll, or a manual clock. The stress tests run on a manual clock.
-- A CI (continuous integration) check fails on each fixed wait in a test. See `docs/design/clocks.md`.
+- A CI (continuous integration) check fails on each fixed wait in a test. The check also finds a constant `recv_timeout`, a condvar wait, `park_timeout`, a tokio `timeout` on real time, and a loop that only the time ends. See `docs/design/clocks.md`.
+- The lock rows of the `lock-stats` build now use the clock of the store. In a test on a manual clock, the rows are in virtual time. Thus a test finds a lock that a thread holds across a pause, also in a release build.
+
+### Fixes
+
+- `slicefs rehash SRC DST`: after a crash at the end of the copy, the same command again did not always finish the copy. A power-loss test found this at 9 of 115 crash points (#686). Now the run closes the branch of the copy before it writes the done tag. A rerun into a done copy also removes what an older build left. The power-loss test passes at all 115 points.
+- macOS: the allocator of the `slicefs` binary stops the process when an `munmap` call fails. Before, a debug build could panic in the free of a block. A release build did not have this problem. The code review of the allocator found no other problem. See `docs/design/unsafe-review.md`.
 
 ### Known limits
 
