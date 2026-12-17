@@ -7,10 +7,10 @@ updated: 2026-12-16T23:58:00Z
 
 ## Current Focus
 
-hypothesis: the timed manual runs make many more commit passes than the real-time baseline did (serialize_off_target 5/5/9 vs 2/2/2, crash_replay 3/3 vs 1/1), and on the manual clock each pass stops all workers for ~1 s on this host; the extra mid-run passes race no request (in-flight ops drain during the pre-gate sync)
-test: fix F = per-run Config::commit_every (serialize_off_target 1 s, crash_replay 500 ms, counted runs 250 ms), exact pass-count assert per timed run; then A/B/F 5 blocks uninstrumented + instrumented F for gate_wait
-expecting: F/A <= ~1.03 (as Y), B/A ~1.2 as control; F one-file worker gate_wait > 0 (the deadline pass still races the end-of-run requests)
-next_action: implement commit_every in crates/slicefs-cli/tests/stress_harness.rs, run the timed tests, commit, build F with ab.py build, run A/B/F
+hypothesis: confirmed: the count of commit passes of the timed manual runs (5/5/9 and 3/3 vs 2/2/2 and 1/1 in the baseline), each stopping all workers, made the binary ~1.2x slower
+test: done: run4-abf (F 16.06 s vs A 17.24 vs B 21.51), mutant, gates; PR #695 (head e627fa6c, develop merged)
+expecting: CI green on PR #695 (first Linux run of check_timed)
+next_action: owner to accept the coverage trade: in one-file mode the worker gate wait (requests that wait for a cut) drops from 1.8-4.1 s (B) / 0.05-2.2 s (A) to ~1 ms (F); requests still meet commits in long_run (scripts/safety/deadlock.sh, release gate)
 bug_class: Bohrbug (deterministic pass counts; wall-time noise from host load)
 
 reasoning_checkpoint:
@@ -21,7 +21,7 @@ reasoning_checkpoint:
     - "run2/run3: B one-file 5 passes = 5.3-5.7 s of a 7.0-7.3 s worker phase; A 2 passes"
     - "short_one_file (counted, 10 vs 12 passes, equal ops) is not slower in B"
   falsification_test: "if F (2/2/3 and 1/1 passes, track kept) is still > 1.10x A with the same ops, the pass count is not the cause"
-  fix_rationale: "the passes are the cost; the extra mid-run passes of B race no request (Y worker gate_wait 0 in 6/6 runs: in-flight ops drain during the pre-gate sync and the clock holds the rest), so their count can go back to the baseline count without losing a race; the pass at the deadline keeps the race with the end-of-run requests; ops stay 250/250/500 and 250/250 (>= baseline)"
+  fix_rationale: "the passes are the cost (run3: equal pass counts give equal times with or without the track), so their count goes back to the baseline count; ops stay 250/250/500 and 250/250 (>= baseline). Corrected after run5: the remaining passes race almost no request (F worker gate_wait ~1 ms), and B's gate wait (1.8-4.1 s one-file) is lost; this is a coverage trade, not a free deletion"
   blind_spots: "per-pass gate wait not measured (deadline-pass hypothesis checked only by Y=0 and the F measurement); the ~1 s pass cost itself (macOS fsync under load) is not studied; Linux timing not measured"
   candidate_causes:
     - "code (harness): commit cadence in virtual time (count of passes) - confirmed"
@@ -92,12 +92,12 @@ started: 56-05 (3a98141b), harness on ManualClock
 
 ## Resolution
 
-root_cause: "Phase 56 (56-05) kept COMMIT_EVERY = 250 ms when it moved the stress harness to the manual clock, so a timed run commits at each 62.5 ops: serialize_off_target made 5/5/9 passes and crash_replay_matches_apply 3/3, where the real-time runs (which waited 250 ms after a ~1 s pass) made 2/2/2 and 1/1; AND on the tracked manual clock each pass stops all workers until it ends (~1 s on a busy macOS host). The extra mid-run passes race no request (in-flight ops drain during the pre-gate sync)."
+root_cause: "Phase 56 (56-05) kept COMMIT_EVERY = 250 ms when it moved the stress harness to the manual clock, so a timed run commits at each 62.5 ops: serialize_off_target made 5/5/9 passes and crash_replay_matches_apply 3/3, where the real-time runs (which waited 250 ms after a ~1 s pass) made 2/2/2 and 1/1; AND on the tracked manual clock each pass stops all workers until it ends (~1 s on a busy macOS host). Not measured per pass: which of B's passes made its worker gate wait (1.8-4.1 s in one-file); F and Y (2 passes) show ~0-1 ms."
 fix: "Config::commit_every per run (crates/slicefs-cli/tests/stress_harness.rs): serialize_off_target 1 s (a pass at the deadline in each mode, one more in the middle of multi-handle: 2/2/3), crash_replay_matches_apply 500 ms (one cut in the middle: 1/1), counted runs and system-clock runs 250 ms (COMMIT_EVERY). Ops unchanged. check_timed(cfg, o, want) asserts the exact pass count of each timed run (f6603177)."
 verification:
   target_test: { result: pass, detail: "run4-abf (A/B/F, 5 blocks, 10 runs each, uninstrumented): F 16.06 s [14.78-19.53], A 17.24 [15.83-23.49], B 21.51 [19.23-94.26]; median pair ratio F/A 0.901 (F slower in 2 of 10 pairs), B/A 1.265 (9 of 10)" }
   mutation_check: { result: pass, reason_if_skipped: "no Stryker for Rust; manual mutant instead", mutant_killed: "xp_mutant.py (serialize_off_target commit_every back to 250 ms): check_timed fails '5 commit passes, want 2' (research_notes/stress-harness-ab/mutant)" }
-  no_op_deletion: { result: flagged, deletion_justified_by_rca: true, detail: "the fix removes commit passes (5/5/9 -> 2/2/3, 3/3 -> 1/1); RCA: the extra passes cost ~1 s each and race no request (Y and F worker gate_wait ~0-1 ms); ops unchanged" }
+  no_op_deletion: { result: flagged, deletion_justified_by_rca: partly, detail: "the fix removes commit passes (5/5/9 -> 2/2/3, 3/3 -> 1/1); ops unchanged. It also removes coverage: worker gate wait in one-file B 1.8-4.1 s, A 0.05-2.2 s, F ~1 ms; only 600 ms and 1 s were tried with 2 passes. Coverage trade for the owner to accept" }
   adjacent_tests: { result: pass, detail: "stress_harness 6 passed; serialize_off_target --features deadlock-detect passed; time-inventory.sh --gate exit 0 fixed-wait=0; clippy +1.100.0 --tests and deadlock-detect exit 0" }
   revert_and_reconfirm: { result: pass, detail: "B (no fix) and F (fix) in the same interleaved run4: bug present in B (1.265), gone in F (0.901)" }
   guardrail_verdict: accepted
