@@ -1,0 +1,20 @@
+  0.00    0.000009           9         1           rseq
+  0.00    0.000009           9         1           set_robust_list
+  0.00    0.000009           8         1           lseek
+------ ----------- ----------- --------- --------- ----------------
+100.00    0.370700         663       559         1 total
+threads=16 before perf rand
+--- perf name=cold_write.rand units=256 unit=MiB samples=1488
+--- perf name=warm_write.rand units=256 unit=MiB samples=573
+threads=16 after writes
+--- perf name=cold_read.rand units=256 unit=MiB samples=578
+--- perf name=warm_read.rand units=256 unit=MiB samples=216
+threads=16 before perf text
+--- perf name=cold_write.text units=256 unit=MiB samples=2001
+--- perf name=warm_write.text units=256 unit=MiB samples=618
+threads=16 after writes
+--- perf name=cold_read.text units=256 unit=MiB samples=1027
+--- perf name=warm_read.text units=256 unit=MiB samples=587
+--- perf name=tree_copy units=3943 unit=file samples=762
+--- perf name=tree_cold_read units=3943 unit=file samples=548
+done profile load=2.84

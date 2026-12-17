@@ -1,0 +1,274 @@
+== run-macos.sh date=2026-12-16T23:50:26Z rounds=4 mib=256 quick=0
+COMMIT e122c6b1 (code; tree 55c101d9)
+CMD scripts/bench/vs-direct/run-macos.sh 
+HOST plat=macos os=26.2 kernel=25.2.0 cpus=32 cpu=Intel(R)_Xeon(R)_W-3245_CPU_@_3.20GHz mem_mib=196608 load=28.95
+HOST plat=macos fuset=org.fuse-t.core.1.2.9 org.fuse-t.fskit.1.2.9 org.fuse-t.1.0.54  backend=fskit purge=no workfs=APFS
+HOST plat=macos store_profile=default(4/8/32) compression=default pools=default
+DATA params mib=256 seed=slicefs-bench-1 tree=usr/include:4000
+DATA 3e5f3c8015daa3a456ac3303d238e25c6640f670eb4fb08eec3bf580192b6b1a  rand.bin
+DATA ccc62aa5790ab95b2c344154fed1b68ca456e255e4f9049cd64a2bcfc972bdc4  text.bin
+DATA e0a26a35b5f9d5fb1f3a519df1b2e373b8d4390039aa456636c4c6da200ea63e  tree.tar
+DATA tree files=3935 apparent_kib=39735
+ROW plat=macos r=1 set=rand op=cold_write side=direct units=256 sec=0.374 ccpu=0.201 dcpu=- fcpu=- hwm=- load=28.39
+ROW plat=macos r=1 set=rand op=warm_write side=direct units=256 sec=0.287 ccpu=0.199 dcpu=- fcpu=- hwm=- load=28.39
+ROW plat=macos r=1 set=rand op=overwrite side=direct units=256 sec=0.173 ccpu=0.163 dcpu=- fcpu=- hwm=- load=28.39
+SPACE plat=macos r=1 set=rand side=direct state=after_fsync kib=524288 logical_mib=512
+ROW plat=macos r=1 set=rand op=snapshot side=direct units=512 sec=0.442 ccpu=0.136 dcpu=- fcpu=- hwm=- load=28.39
+SPACE plat=macos r=1 set=rand side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=macos r=1 set=rand op=cold_read side=direct units=256 sec=0.053 ccpu=0.051 dcpu=- fcpu=- hwm=- load=28.39
+ROW plat=macos r=1 set=rand op=warm_read side=direct units=256 sec=0.052 ccpu=0.051 dcpu=- fcpu=- hwm=- load=28.39
+ROW plat=macos r=1 set=rand op=cold_write side=slicefs units=256 sec=2.120 ccpu=0.185 dcpu=1.810 fcpu=1.040 hwm=- load=27.56
+ROW plat=macos r=1 set=rand op=warm_write side=slicefs units=256 sec=0.725 ccpu=0.190 dcpu=0.930 fcpu=1.010 hwm=- load=27.56
+ROW plat=macos r=1 set=rand op=overwrite side=slicefs units=256 sec=2.020 ccpu=0.161 dcpu=2.270 fcpu=1.070 hwm=- load=27.56
+SPACE plat=macos r=1 set=rand side=slicefs state=after_fsync kib=1064964 logical_mib=512
+ROW plat=macos r=1 set=rand op=snapshot side=slicefs units=512 sec=1.231 ccpu=0.020 dcpu=0.330 fcpu=0.000 hwm=- load=27.03
+MEM plat=macos r=1 set=rand life=write maxrss_mib=398 peakfp_mib=142
+SPACE plat=macos r=1 set=rand side=slicefs state=after_snapshot_unmount kib=266044 logical_mib=1024
+ROW plat=macos r=1 set=rand op=cold_read side=slicefs units=256 sec=0.275 ccpu=0.083 dcpu=0.390 fcpu=0.930 hwm=- load=27.03
+ROW plat=macos r=1 set=rand op=warm_read side=slicefs units=256 sec=0.054 ccpu=0.051 dcpu=0.000 fcpu=0.000 hwm=- load=27.03
+MEM plat=macos r=1 set=rand life=read maxrss_mib=75 peakfp_mib=64
+ROW plat=macos r=1 set=text op=cold_write side=direct units=256 sec=0.199 ccpu=0.191 dcpu=- fcpu=- hwm=- load=26.63
+ROW plat=macos r=1 set=text op=warm_write side=direct units=256 sec=0.201 ccpu=0.192 dcpu=- fcpu=- hwm=- load=26.63
+ROW plat=macos r=1 set=text op=overwrite side=direct units=256 sec=0.192 ccpu=0.177 dcpu=- fcpu=- hwm=- load=26.63
+SPACE plat=macos r=1 set=text side=direct state=after_fsync kib=524288 logical_mib=512
+ROW plat=macos r=1 set=text op=snapshot side=direct units=512 sec=0.422 ccpu=0.139 dcpu=- fcpu=- hwm=- load=26.63
+SPACE plat=macos r=1 set=text side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=macos r=1 set=text op=cold_read side=direct units=256 sec=0.054 ccpu=0.052 dcpu=- fcpu=- hwm=- load=26.63
+ROW plat=macos r=1 set=text op=warm_read side=direct units=256 sec=0.050 ccpu=0.049 dcpu=- fcpu=- hwm=- load=26.63
+ROW plat=macos r=1 set=text op=cold_write side=slicefs units=256 sec=3.016 ccpu=0.190 dcpu=3.030 fcpu=1.080 hwm=- load=26.34
+ROW plat=macos r=1 set=text op=warm_write side=slicefs units=256 sec=0.789 ccpu=0.189 dcpu=0.970 fcpu=1.080 hwm=- load=25.99
+ROW plat=macos r=1 set=text op=overwrite side=slicefs units=256 sec=2.376 ccpu=0.180 dcpu=2.370 fcpu=1.070 hwm=- load=25.99
+SPACE plat=macos r=1 set=text side=slicefs state=after_fsync kib=901156 logical_mib=512
+ROW plat=macos r=1 set=text op=snapshot side=slicefs units=512 sec=1.232 ccpu=0.016 dcpu=0.310 fcpu=0.000 hwm=- load=25.99
+MEM plat=macos r=1 set=text life=write maxrss_mib=392 peakfp_mib=152
+SPACE plat=macos r=1 set=text side=slicefs state=after_snapshot_unmount kib=104248 logical_mib=1024
+ROW plat=macos r=1 set=text op=cold_read side=slicefs units=256 sec=0.369 ccpu=0.084 dcpu=1.100 fcpu=1.160 hwm=- load=25.59
+ROW plat=macos r=1 set=text op=warm_read side=slicefs units=256 sec=0.059 ccpu=0.056 dcpu=0.000 fcpu=0.000 hwm=- load=25.59
+MEM plat=macos r=1 set=text life=read maxrss_mib=116 peakfp_mib=75
+ROW plat=macos r=1 set=tree op=tree_copy side=direct units=3935 sec=2.501 ccpu=2.376 dcpu=- fcpu=- hwm=- load=25.38
+SPACE plat=macos r=1 set=tree side=direct state=after_sync kib=48296 apparent_kib=39735
+ROW plat=macos r=1 set=tree op=tree_cold_read side=direct units=3935 sec=0.202 ccpu=0.229 dcpu=- fcpu=- hwm=- load=25.38
+ROW plat=macos r=1 set=tree op=tree_warm_read side=direct units=3935 sec=0.200 ccpu=0.232 dcpu=- fcpu=- hwm=- load=25.38
+ROW plat=macos r=1 set=tree op=tree_copy side=slicefs units=3935 sec=208.871 ccpu=5.313 dcpu=10.980 fcpu=82.880 hwm=- load=35.46
+SPACE plat=macos r=1 set=tree side=slicefs state=after_sync kib=16120
+MEM plat=macos r=1 set=tree life=write maxrss_mib=75 peakfp_mib=63
+SPACE plat=macos r=1 set=tree side=slicefs state=after_unmount kib=13000
+ROW plat=macos r=1 set=tree op=tree_cold_read side=slicefs units=3935 sec=23.026 ccpu=1.263 dcpu=2.660 fcpu=24.640 hwm=- load=35.74
+ROW plat=macos r=1 set=tree op=tree_warm_read side=slicefs units=3935 sec=8.649 ccpu=0.717 dcpu=1.340 fcpu=9.790 hwm=- load=34.01
+MEM plat=macos r=1 set=tree life=read maxrss_mib=33 peakfp_mib=28
+ROW plat=macos r=2 set=rand op=cold_write side=slicefs units=256 sec=2.613 ccpu=0.187 dcpu=2.020 fcpu=1.160 hwm=- load=32.76
+ROW plat=macos r=2 set=rand op=warm_write side=slicefs units=256 sec=0.851 ccpu=0.203 dcpu=1.030 fcpu=1.100 hwm=- load=32.70
+ROW plat=macos r=2 set=rand op=overwrite side=slicefs units=256 sec=2.510 ccpu=0.176 dcpu=2.710 fcpu=1.230 hwm=- load=32.70
+SPACE plat=macos r=2 set=rand side=slicefs state=after_fsync kib=1064964 logical_mib=512
+ROW plat=macos r=2 set=rand op=snapshot side=slicefs units=512 sec=1.445 ccpu=0.020 dcpu=0.330 fcpu=0.010 hwm=- load=32.70
+MEM plat=macos r=2 set=rand life=write maxrss_mib=471 peakfp_mib=175
+SPACE plat=macos r=2 set=rand side=slicefs state=after_snapshot_unmount kib=266052 logical_mib=1024
+ROW plat=macos r=2 set=rand op=cold_read side=slicefs units=256 sec=0.318 ccpu=0.084 dcpu=0.410 fcpu=0.980 hwm=- load=31.52
+ROW plat=macos r=2 set=rand op=warm_read side=slicefs units=256 sec=0.062 ccpu=0.058 dcpu=0.000 fcpu=0.000 hwm=- load=31.52
+MEM plat=macos r=2 set=rand life=read maxrss_mib=69 peakfp_mib=59
+ROW plat=macos r=2 set=rand op=cold_write side=direct units=256 sec=0.212 ccpu=0.204 dcpu=- fcpu=- hwm=- load=30.44
+ROW plat=macos r=2 set=rand op=warm_write side=direct units=256 sec=0.208 ccpu=0.196 dcpu=- fcpu=- hwm=- load=30.44
+ROW plat=macos r=2 set=rand op=overwrite side=direct units=256 sec=0.185 ccpu=0.173 dcpu=- fcpu=- hwm=- load=30.44
+SPACE plat=macos r=2 set=rand side=direct state=after_fsync kib=524288 logical_mib=512
+ROW plat=macos r=2 set=rand op=snapshot side=direct units=512 sec=0.497 ccpu=0.167 dcpu=- fcpu=- hwm=- load=30.44
+SPACE plat=macos r=2 set=rand side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=macos r=2 set=rand op=cold_read side=direct units=256 sec=0.054 ccpu=0.053 dcpu=- fcpu=- hwm=- load=30.44
+ROW plat=macos r=2 set=rand op=warm_read side=direct units=256 sec=0.053 ccpu=0.050 dcpu=- fcpu=- hwm=- load=30.44
+ROW plat=macos r=2 set=text op=cold_write side=slicefs units=256 sec=3.325 ccpu=0.185 dcpu=3.290 fcpu=1.170 hwm=- load=29.76
+ROW plat=macos r=2 set=text op=warm_write side=slicefs units=256 sec=1.371 ccpu=0.212 dcpu=1.010 fcpu=1.170 hwm=- load=34.75
+ROW plat=macos r=2 set=text op=overwrite side=slicefs units=256 sec=3.470 ccpu=0.200 dcpu=3.300 fcpu=1.410 hwm=- load=34.75
+SPACE plat=macos r=2 set=text side=slicefs state=after_fsync kib=901156 logical_mib=512
+ROW plat=macos r=2 set=text op=snapshot side=slicefs units=512 sec=1.468 ccpu=0.022 dcpu=0.410 fcpu=0.010 hwm=- load=34.37
+MEM plat=macos r=2 set=text life=write maxrss_mib=477 peakfp_mib=203
+SPACE plat=macos r=2 set=text side=slicefs state=after_snapshot_unmount kib=104248 logical_mib=1024
+ROW plat=macos r=2 set=text op=cold_read side=slicefs units=256 sec=0.411 ccpu=0.088 dcpu=1.130 fcpu=1.170 hwm=- load=34.37
+ROW plat=macos r=2 set=text op=warm_read side=slicefs units=256 sec=0.055 ccpu=0.050 dcpu=0.000 fcpu=0.010 hwm=- load=34.37
+MEM plat=macos r=2 set=text life=read maxrss_mib=113 peakfp_mib=68
+ROW plat=macos r=2 set=text op=cold_write side=direct units=256 sec=0.203 ccpu=0.194 dcpu=- fcpu=- hwm=- load=33.70
+ROW plat=macos r=2 set=text op=warm_write side=direct units=256 sec=0.227 ccpu=0.220 dcpu=- fcpu=- hwm=- load=33.70
+ROW plat=macos r=2 set=text op=overwrite side=direct units=256 sec=0.216 ccpu=0.175 dcpu=- fcpu=- hwm=- load=33.70
+SPACE plat=macos r=2 set=text side=direct state=after_fsync kib=524288 logical_mib=512
+ROW plat=macos r=2 set=text op=snapshot side=direct units=512 sec=0.473 ccpu=0.163 dcpu=- fcpu=- hwm=- load=33.70
+SPACE plat=macos r=2 set=text side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=macos r=2 set=text op=cold_read side=direct units=256 sec=0.056 ccpu=0.053 dcpu=- fcpu=- hwm=- load=33.70
+ROW plat=macos r=2 set=text op=warm_read side=direct units=256 sec=0.054 ccpu=0.053 dcpu=- fcpu=- hwm=- load=33.70
+ROW plat=macos r=2 set=tree op=tree_copy side=slicefs units=3935 sec=201.748 ccpu=5.953 dcpu=12.150 fcpu=95.820 hwm=- load=59.74
+SPACE plat=macos r=2 set=tree side=slicefs state=after_sync kib=16916
+MEM plat=macos r=2 set=tree life=write maxrss_mib=76 peakfp_mib=61
+SPACE plat=macos r=2 set=tree side=slicefs state=after_unmount kib=12968
+ROW plat=macos r=2 set=tree op=tree_cold_read side=slicefs units=3935 sec=16.633 ccpu=1.031 dcpu=2.210 fcpu=20.710 hwm=- load=51.07
+ROW plat=macos r=2 set=tree op=tree_warm_read side=slicefs units=3935 sec=8.340 ccpu=0.746 dcpu=1.300 fcpu=9.950 hwm=- load=47.62
+MEM plat=macos r=2 set=tree life=read maxrss_mib=33 peakfp_mib=28
+ROW plat=macos r=2 set=tree op=tree_copy side=direct units=3935 sec=4.066 ccpu=2.720 dcpu=- fcpu=- hwm=- load=44.43
+SPACE plat=macos r=2 set=tree side=direct state=after_sync kib=48296 apparent_kib=39735
+ROW plat=macos r=2 set=tree op=tree_cold_read side=direct units=3935 sec=0.294 ccpu=0.323 dcpu=- fcpu=- hwm=- load=44.43
+ROW plat=macos r=2 set=tree op=tree_warm_read side=direct units=3935 sec=0.263 ccpu=0.288 dcpu=- fcpu=- hwm=- load=44.43
+ROW plat=macos r=3 set=rand op=cold_write side=direct units=256 sec=0.203 ccpu=0.195 dcpu=- fcpu=- hwm=- load=42.88
+ROW plat=macos r=3 set=rand op=warm_write side=direct units=256 sec=0.291 ccpu=0.212 dcpu=- fcpu=- hwm=- load=42.88
+ROW plat=macos r=3 set=rand op=overwrite side=direct units=256 sec=0.193 ccpu=0.179 dcpu=- fcpu=- hwm=- load=42.88
+SPACE plat=macos r=3 set=rand side=direct state=after_fsync kib=524288 logical_mib=512
+ROW plat=macos r=3 set=rand op=snapshot side=direct units=512 sec=0.482 ccpu=0.147 dcpu=- fcpu=- hwm=- load=42.88
+SPACE plat=macos r=3 set=rand side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=macos r=3 set=rand op=cold_read side=direct units=256 sec=0.058 ccpu=0.056 dcpu=- fcpu=- hwm=- load=42.88
+ROW plat=macos r=3 set=rand op=warm_read side=direct units=256 sec=0.060 ccpu=0.058 dcpu=- fcpu=- hwm=- load=42.88
+ROW plat=macos r=3 set=rand op=cold_write side=slicefs units=256 sec=2.816 ccpu=0.224 dcpu=2.200 fcpu=1.280 hwm=- load=43.85
+ROW plat=macos r=3 set=rand op=warm_write side=slicefs units=256 sec=1.270 ccpu=0.228 dcpu=1.020 fcpu=1.220 hwm=- load=43.85
+ROW plat=macos r=3 set=rand op=overwrite side=slicefs units=256 sec=3.445 ccpu=0.206 dcpu=3.280 fcpu=1.460 hwm=- load=46.18
+SPACE plat=macos r=3 set=rand side=slicefs state=after_fsync kib=1064964 logical_mib=512
+ROW plat=macos r=3 set=rand op=snapshot side=slicefs units=512 sec=1.452 ccpu=0.021 dcpu=0.400 fcpu=0.010 hwm=- load=46.18
+MEM plat=macos r=3 set=rand life=write maxrss_mib=469 peakfp_mib=166
+SPACE plat=macos r=3 set=rand side=slicefs state=after_snapshot_unmount kib=266048 logical_mib=1024
+ROW plat=macos r=3 set=rand op=cold_read side=slicefs units=256 sec=0.440 ccpu=0.094 dcpu=0.420 fcpu=0.990 hwm=- load=44.57
+ROW plat=macos r=3 set=rand op=warm_read side=slicefs units=256 sec=0.057 ccpu=0.053 dcpu=0.000 fcpu=0.000 hwm=- load=44.57
+MEM plat=macos r=3 set=rand life=read maxrss_mib=75 peakfp_mib=68
+ROW plat=macos r=3 set=text op=cold_write side=direct units=256 sec=0.261 ccpu=0.230 dcpu=- fcpu=- hwm=- load=45.80
+ROW plat=macos r=3 set=text op=warm_write side=direct units=256 sec=0.304 ccpu=0.235 dcpu=- fcpu=- hwm=- load=45.80
+ROW plat=macos r=3 set=text op=overwrite side=direct units=256 sec=0.197 ccpu=0.183 dcpu=- fcpu=- hwm=- load=45.80
+SPACE plat=macos r=3 set=text side=direct state=after_fsync kib=524288 logical_mib=512
+ROW plat=macos r=3 set=text op=snapshot side=direct units=512 sec=6.381 ccpu=0.187 dcpu=- fcpu=- hwm=- load=42.53
+SPACE plat=macos r=3 set=text side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=macos r=3 set=text op=cold_read side=direct units=256 sec=0.079 ccpu=0.056 dcpu=- fcpu=- hwm=- load=42.53
+ROW plat=macos r=3 set=text op=warm_read side=direct units=256 sec=0.080 ccpu=0.059 dcpu=- fcpu=- hwm=- load=42.53
+ROW plat=macos r=3 set=text op=cold_write side=slicefs units=256 sec=3.174 ccpu=0.202 dcpu=3.190 fcpu=1.170 hwm=- load=41.85
+ROW plat=macos r=3 set=text op=warm_write side=slicefs units=256 sec=0.828 ccpu=0.206 dcpu=1.040 fcpu=1.180 hwm=- load=40.34
+ROW plat=macos r=3 set=text op=overwrite side=slicefs units=256 sec=2.340 ccpu=0.181 dcpu=2.650 fcpu=1.130 hwm=- load=40.34
+SPACE plat=macos r=3 set=text side=slicefs state=after_fsync kib=901156 logical_mib=512
+ROW plat=macos r=3 set=text op=snapshot side=slicefs units=512 sec=1.446 ccpu=0.021 dcpu=0.360 fcpu=0.010 hwm=- load=40.34
+MEM plat=macos r=3 set=text life=write maxrss_mib=402 peakfp_mib=150
+SPACE plat=macos r=3 set=text side=slicefs state=after_snapshot_unmount kib=104248 logical_mib=1024
+ROW plat=macos r=3 set=text op=cold_read side=slicefs units=256 sec=0.398 ccpu=0.089 dcpu=1.130 fcpu=1.200 hwm=- load=39.03
+ROW plat=macos r=3 set=text op=warm_read side=slicefs units=256 sec=0.055 ccpu=0.052 dcpu=0.000 fcpu=0.000 hwm=- load=39.03
+MEM plat=macos r=3 set=text life=read maxrss_mib=123 peakfp_mib=71
+ROW plat=macos r=3 set=tree op=tree_copy side=direct units=3935 sec=2.545 ccpu=2.480 dcpu=- fcpu=- hwm=- load=38.30
+SPACE plat=macos r=3 set=tree side=direct state=after_sync kib=48296 apparent_kib=39735
+ROW plat=macos r=3 set=tree op=tree_cold_read side=direct units=3935 sec=0.200 ccpu=0.229 dcpu=- fcpu=- hwm=- load=38.30
+ROW plat=macos r=3 set=tree op=tree_warm_read side=direct units=3935 sec=0.284 ccpu=0.310 dcpu=- fcpu=- hwm=- load=38.30
+ROW plat=macos r=3 set=tree op=tree_copy side=slicefs units=3935 sec=224.389 ccpu=5.970 dcpu=12.140 fcpu=94.110 hwm=- load=33.68
+SPACE plat=macos r=3 set=tree side=slicefs state=after_sync kib=15420
+MEM plat=macos r=3 set=tree life=write maxrss_mib=76 peakfp_mib=59
+SPACE plat=macos r=3 set=tree side=slicefs state=after_unmount kib=12988
+ROW plat=macos r=3 set=tree op=tree_cold_read side=slicefs units=3935 sec=23.306 ccpu=1.225 dcpu=2.670 fcpu=25.890 hwm=- load=34.33
+ROW plat=macos r=3 set=tree op=tree_warm_read side=slicefs units=3935 sec=9.434 ccpu=0.787 dcpu=1.390 fcpu=10.530 hwm=- load=32.98
+MEM plat=macos r=3 set=tree life=read maxrss_mib=33 peakfp_mib=28
+ROW plat=macos r=4 set=rand op=cold_write side=slicefs units=256 sec=2.980 ccpu=0.219 dcpu=2.240 fcpu=1.300 hwm=- load=34.51
+ROW plat=macos r=4 set=rand op=warm_write side=slicefs units=256 sec=1.213 ccpu=0.235 dcpu=1.100 fcpu=1.280 hwm=- load=36.15
+ROW plat=macos r=4 set=rand op=overwrite side=slicefs units=256 sec=2.242 ccpu=0.183 dcpu=2.500 fcpu=1.160 hwm=- load=36.15
+SPACE plat=macos r=4 set=rand side=slicefs state=after_fsync kib=1064964 logical_mib=512
+ROW plat=macos r=4 set=rand op=snapshot side=slicefs units=512 sec=1.643 ccpu=0.020 dcpu=0.400 fcpu=0.020 hwm=- load=36.15
+MEM plat=macos r=4 set=rand life=write maxrss_mib=410 peakfp_mib=143
+SPACE plat=macos r=4 set=rand side=slicefs state=after_snapshot_unmount kib=266048 logical_mib=1024
+ROW plat=macos r=4 set=rand op=cold_read side=slicefs units=256 sec=0.432 ccpu=0.095 dcpu=0.400 fcpu=1.160 hwm=- load=42.14
+ROW plat=macos r=4 set=rand op=warm_read side=slicefs units=256 sec=0.063 ccpu=0.058 dcpu=0.000 fcpu=0.000 hwm=- load=42.14
+MEM plat=macos r=4 set=rand life=read maxrss_mib=65 peakfp_mib=53
+ROW plat=macos r=4 set=rand op=cold_write side=direct units=256 sec=0.245 ccpu=0.231 dcpu=- fcpu=- hwm=- load=46.79
+ROW plat=macos r=4 set=rand op=warm_write side=direct units=256 sec=0.328 ccpu=0.239 dcpu=- fcpu=- hwm=- load=46.79
+ROW plat=macos r=4 set=rand op=overwrite side=direct units=256 sec=0.328 ccpu=0.202 dcpu=- fcpu=- hwm=- load=46.79
+SPACE plat=macos r=4 set=rand side=direct state=after_fsync kib=524288 logical_mib=512
+ROW plat=macos r=4 set=rand op=snapshot side=direct units=512 sec=0.676 ccpu=0.209 dcpu=- fcpu=- hwm=- load=46.79
+SPACE plat=macos r=4 set=rand side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=macos r=4 set=rand op=cold_read side=direct units=256 sec=0.064 ccpu=0.059 dcpu=- fcpu=- hwm=- load=46.79
+ROW plat=macos r=4 set=rand op=warm_read side=direct units=256 sec=0.062 ccpu=0.059 dcpu=- fcpu=- hwm=- load=46.79
+ROW plat=macos r=4 set=text op=cold_write side=slicefs units=256 sec=4.142 ccpu=0.225 dcpu=3.710 fcpu=1.290 hwm=- load=46.41
+ROW plat=macos r=4 set=text op=warm_write side=slicefs units=256 sec=1.067 ccpu=0.216 dcpu=1.060 fcpu=1.170 hwm=- load=46.14
+ROW plat=macos r=4 set=text op=overwrite side=slicefs units=256 sec=2.925 ccpu=0.201 dcpu=3.010 fcpu=1.220 hwm=- load=46.14
+SPACE plat=macos r=4 set=text side=slicefs state=after_fsync kib=901156 logical_mib=512
+ROW plat=macos r=4 set=text op=snapshot side=slicefs units=512 sec=4.504 ccpu=0.025 dcpu=0.430 fcpu=0.050 hwm=- load=44.76
+MEM plat=macos r=4 set=text life=write maxrss_mib=505 peakfp_mib=185
+SPACE plat=macos r=4 set=text side=slicefs state=after_snapshot_unmount kib=104248 logical_mib=1024
+ROW plat=macos r=4 set=text op=cold_read side=slicefs units=256 sec=0.534 ccpu=0.093 dcpu=1.150 fcpu=1.130 hwm=- load=43.02
+ROW plat=macos r=4 set=text op=warm_read side=slicefs units=256 sec=0.059 ccpu=0.054 dcpu=0.000 fcpu=0.000 hwm=- load=43.02
+MEM plat=macos r=4 set=text life=read maxrss_mib=112 peakfp_mib=73
+ROW plat=macos r=4 set=text op=cold_write side=direct units=256 sec=0.232 ccpu=0.221 dcpu=- fcpu=- hwm=- load=42.22
+ROW plat=macos r=4 set=text op=warm_write side=direct units=256 sec=0.253 ccpu=0.226 dcpu=- fcpu=- hwm=- load=41.64
+ROW plat=macos r=4 set=text op=overwrite side=direct units=256 sec=0.200 ccpu=0.184 dcpu=- fcpu=- hwm=- load=41.64
+SPACE plat=macos r=4 set=text side=direct state=after_fsync kib=524288 logical_mib=512
+ROW plat=macos r=4 set=text op=snapshot side=direct units=512 sec=0.539 ccpu=0.175 dcpu=- fcpu=- hwm=- load=41.64
+SPACE plat=macos r=4 set=text side=direct state=after_snapshot kib=1048576 logical_mib=1024
+ROW plat=macos r=4 set=text op=cold_read side=direct units=256 sec=0.056 ccpu=0.054 dcpu=- fcpu=- hwm=- load=41.64
+ROW plat=macos r=4 set=text op=warm_read side=direct units=256 sec=0.059 ccpu=0.056 dcpu=- fcpu=- hwm=- load=41.64
+ROW plat=macos r=4 set=tree op=tree_copy side=slicefs units=3935 sec=261.234 ccpu=6.439 dcpu=13.350 fcpu=107.080 hwm=- load=160.53
+SPACE plat=macos r=4 set=tree side=slicefs state=after_sync kib=14624
+MEM plat=macos r=4 set=tree life=write maxrss_mib=74 peakfp_mib=57
+SPACE plat=macos r=4 set=tree side=slicefs state=after_unmount kib=13076
+ROW plat=macos r=4 set=tree op=tree_cold_read side=slicefs units=3935 sec=131.833 ccpu=1.497 dcpu=4.180 fcpu=29.410 hwm=- load=78.90
+ROW plat=macos r=4 set=tree op=tree_warm_read side=slicefs units=3935 sec=17.180 ccpu=0.916 dcpu=1.570 fcpu=11.480 hwm=- load=92.61
+MEM plat=macos r=4 set=tree life=read maxrss_mib=33 peakfp_mib=28
+ROW plat=macos r=4 set=tree op=tree_copy side=direct units=3935 sec=5.329 ccpu=3.299 dcpu=- fcpu=- hwm=- load=89.57
+SPACE plat=macos r=4 set=tree side=direct state=after_sync kib=48296 apparent_kib=39735
+ROW plat=macos r=4 set=tree op=tree_cold_read side=direct units=3935 sec=0.313 ccpu=0.322 dcpu=- fcpu=- hwm=- load=89.57
+ROW plat=macos r=4 set=tree op=tree_warm_read side=direct units=3935 sec=0.311 ccpu=0.315 dcpu=- fcpu=- hwm=- load=89.57
+done timing fails=0 load=89.57
+LOAD host 23:50:20 { 29.55 37.58 39.99 }
+LOAD host 23:50:50 { 26.34 36.03 39.34 }
+LOAD host 23:51:20 { 24.53 34.67 38.73 }
+LOAD host 23:51:50 { 25.87 34.16 38.41 }
+LOAD host 23:52:20 { 24.36 33.01 37.85 }
+LOAD host 23:52:50 { 25.48 32.50 37.50 }
+LOAD host 23:53:20 { 27.33 32.33 37.26 }
+LOAD host 23:53:50 { 24.00 31.05 36.63 }
+LOAD host 23:54:21 { 26.54 30.88 36.37 }
+LOAD host 23:54:51 { 36.58 33.15 37.01 }
+LOAD host 23:55:21 { 33.21 32.68 36.71 }
+LOAD host 23:55:51 { 29.76 31.94 36.30 }
+LOAD host 23:56:21 { 32.17 32.47 36.35 }
+LOAD host 23:56:51 { 29.50 31.78 35.96 }
+LOAD host 23:57:21 { 33.35 32.37 36.03 }
+LOAD host 23:57:51 { 31.21 31.92 35.74 }
+LOAD host 23:58:21 { 38.65 33.69 36.24 }
+LOAD host 23:58:51 { 49.66 37.01 37.37 }
+LOAD host 23:59:21 { 61.67 41.41 38.97 }
+LOAD host 23:59:51 { 51.07 40.83 38.84 }
+LOAD host 00:00:21 { 42.88 39.86 38.56 }
+LOAD host 00:00:51 { 42.53 40.20 38.74 }
+LOAD host 00:01:21 { 39.70 39.63 38.58 }
+LOAD host 00:01:51 { 41.48 40.09 38.78 }
+LOAD host 00:02:21 { 35.99 38.86 38.38 }
+LOAD host 00:02:51 { 61.37 44.58 40.46 }
+LOAD host 00:03:21 { 46.55 42.62 39.89 }
+LOAD host 00:03:51 { 41.39 41.76 39.67 }
+LOAD host 00:04:21 { 37.26 40.78 39.39 }
+LOAD host 00:04:51 { 34.81 39.92 39.13 }
+LOAD host 00:05:21 { 34.72 39.39 38.96 }
+LOAD host 00:05:51 { 35.72 39.09 38.86 }
+LOAD host 00:06:21 { 46.79 41.25 39.64 }
+LOAD host 00:06:51 { 41.64 40.56 39.45 }
+LOAD host 00:07:21 { 39.36 39.98 39.27 }
+LOAD host 00:07:52 { 37.47 39.53 39.13 }
+LOAD host 00:08:22 { 40.24 40.16 39.38 }
+LOAD host 00:08:52 { 39.32 40.08 39.39 }
+LOAD host 00:09:22 { 57.93 44.14 40.86 }
+LOAD host 00:09:52 { 59.88 45.99 41.65 }
+LOAD host 00:10:22 { 56.66 46.64 42.04 }
+LOAD host 00:10:52 { 58.00 48.00 42.70 }
+LOAD host 00:11:22 { 162.57 73.69 52.15 }
+LOAD host 00:11:52 { 139.25 77.10 54.16 }
+LOAD host 00:12:22 { 110.43 76.23 54.65 }
+LOAD host 00:12:52 { 82.00 72.83 54.18 }
+LOAD host 00:13:22 { 65.08 69.50 53.61 }
+LOAD host 00:13:52 { 92.61 75.87 56.57 }
+LOAD host 00:14:22 { 87.68 76.35 57.42 }
+LOAD host 00:14:52 { 71.87 73.70 57.12 }
+LOAD host 00:15:22 { 64.25 71.49 56.88 }
+LOAD host 00:15:52 { 58.90 69.32 56.59 }
+LOAD host 00:16:22 { 49.39 66.04 55.84 }
+LOAD host 00:16:53 { 42.40 62.81 55.03 }
+LOAD host 00:17:23 { 32.91 58.53 53.74 }
+LOAD host 00:17:53 { 32.35 55.94 52.97 }
+LOAD host 00:18:23 { 34.56 54.22 52.45 }
+LOAD host 00:18:53 { 32.77 51.98 51.70 }
+LOAD host 00:19:23 { 32.09 49.96 50.98 }
+LOAD host 00:19:53 { 30.13 47.76 50.14 }
+LOAD host 00:20:23 { 28.31 45.62 49.28 }
+LOAD host 00:20:53 { 25.15 43.16 48.26 }
+LOAD host 00:21:23 { 24.36 41.26 47.39 }
+LOAD host 00:21:53 { 24.91 39.73 46.62 }
+LOAD host 00:22:23 { 27.29 38.91 46.08 }
+LOAD host 00:22:53 { 25.68 37.46 45.31 }
+LOAD host 00:23:23 { 21.88 35.43 44.31 }
+LOAD host 00:23:53 { 20.14 33.71 43.38 }
+LOAD host 00:24:23 { 18.36 32.00 42.42 }
+LOAD host 00:24:53 { 18.82 30.79 41.62 }
+LOAD host 00:25:24 { 18.24 29.52 40.78 }
+LOAD host 00:25:54 { 18.85 28.59 40.05 }
+LOAD host 00:26:24 { 20.70 28.14 39.49 }
+LOAD host 00:26:54 { 23.26 28.06 39.07 }
