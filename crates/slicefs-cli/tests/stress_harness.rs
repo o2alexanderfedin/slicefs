@@ -56,10 +56,10 @@ const FILE_ID: u64 = 1;
 /// 32 live files.
 const MAX_BLOCKS: usize = 16;
 const MAX_LIVE: usize = 32;
-/// The `Config::commit_every` of the counted runs and of the runs on the
-/// system clock, on the clock of the run (virtual time in a run on the manual
-/// clock). The timed runs on the manual clock set their own (see
-/// `check_timed`).
+/// The `Config::commit_every` of the counted runs, of one-file mode of
+/// `serialize_off_target` and of the runs on the system clock, on the clock
+/// of the run (virtual time in a run on the manual clock). The other timed
+/// runs on the manual clock set their own (see `check_timed`).
 const COMMIT_EVERY: Duration = Duration::from_millis(250);
 /// The virtual time of one op of a run on the manual clock (measured in plan
 /// 56-08). At 4 ms, `short_many_files` (160 ops, 640 ms) makes 2 commits in
@@ -1451,11 +1451,13 @@ fn check_short(cfg: &Config, o: &Outcome) {
 /// final one after the stop.
 ///
 /// Each pass stops all workers until it ends (about 1 s on a busy macOS
-/// host). Thus a timed test makes at least the passes of its real-time runs
-/// of plan 56-05 (2 in each mode of `serialize_off_target`, 1 in each mode of
-/// `crash_replay_matches_apply`), but not many more. With a `commit_every` of
-/// 250 ms they made 5 to 9 and 3, and the binary took about 1.2 times as
-/// long as before the manual clock (research_notes/stress-harness-ab).
+/// host), so each pass costs test time. With a `commit_every` of 250 ms in
+/// each timed run, the binary took about 1.2 times as long as before the
+/// manual clock (research_notes/stress-harness-ab). Thus only one-file mode
+/// of `serialize_off_target` keeps 250 ms (5 passes), for the requests that
+/// wait for a cut there. The other timed runs make about the passes of their
+/// real-time runs of plan 56-05 (2 in many-files mode, 3 in multi-handle
+/// mode, 1 in each mode of `crash_replay_matches_apply`).
 fn check_timed(cfg: &Config, o: &Outcome, want: u64) {
     let commits = o.report.commit.total.len();
     println!("STRESS commits mode={} ops={} commits={commits} want={want}", cfg.mode.name(), o.report.ops);
@@ -1590,14 +1592,16 @@ fn long_run() {
 /// `secs` of the clock of the run, that is `secs / OP_TIME` ops across the
 /// threads (one-file and many-files 1 s, 250 ops; multi-handle 2 s, 500
 /// ops). So each mode makes at least the ops of the real-time runs that
-/// plan 56-05 measured (165, 196 and 450). The commit thread commits at each
-/// virtual second (`check_timed`): at the deadline in each mode, and also in
-/// the middle of the 2 s of multi-handle mode, with ops after it. The cuts
-/// with ops after them in one-file and many-files mode are in
-/// `crash_replay_matches_apply`. On the manual clock the ops in progress at
-/// a cut end while the commit syncs before the gate, so few requests wait
-/// for a cut. The files are small, so the dirty total stays below the
-/// budget.
+/// plan 56-05 measured (165, 196 and 450). One-file mode commits at each
+/// 250 ms of virtual time (`check_timed`: 5 passes). In that mode the
+/// workers waited for the commit gate for 1.8 to 4.1 s in each run with
+/// 250 ms, and for about 1 ms with 1 s (research_notes/stress-harness-ab).
+/// The test does not assert this wait: the wait is real time, and it
+/// changes with the host. Many-files and multi-handle mode commit at each
+/// virtual second: at the deadline, and also in the middle of the 2 s of
+/// multi-handle mode, with ops after it. The cuts with ops after them in
+/// many-files mode are in `crash_replay_matches_apply`. The files are small,
+/// so the dirty total stays below the budget.
 #[test]
 fn serialize_off_target() {
     for mode in [Mode::OneFile, Mode::ManyFiles, Mode::MultiHandle] {
@@ -1607,13 +1611,18 @@ fn serialize_off_target() {
             secs: Some(if mode == Mode::MultiHandle { 2 } else { 1 }),
             serialize: false,
             watchdog: Duration::from_secs(30),
-            commit_every: Duration::from_secs(1),
+            commit_every: if mode == Mode::OneFile { COMMIT_EVERY } else { Duration::from_secs(1) },
             ..short_cfg(mode)
         };
         let o = run(cfg.clone());
         print_report(&o.report);
         assert_clean(cfg.seed, &o);
-        check_timed(&cfg, &o, if mode == Mode::MultiHandle { 3 } else { 2 });
+        let want = match mode {
+            Mode::OneFile => 5,
+            Mode::ManyFiles => 2,
+            Mode::MultiHandle => 3,
+        };
+        check_timed(&cfg, &o, want);
         assert!(o.report.dirty_total < DIRTY_BUDGET, "seed={}: dirty total {}", cfg.seed, o.report.dirty_total);
         assert!(o.report.max_inflight > 1, "seed={}: ops never overlapped", cfg.seed);
     }
