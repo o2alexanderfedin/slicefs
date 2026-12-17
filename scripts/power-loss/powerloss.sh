@@ -1,5 +1,5 @@
 #!/bin/bash
-# The power-loss loop of `slicefs rehash` (see README.md). Runs in the
+# The power-loss loop of `slicefs rehash SRC DST` (see README.md). Runs in the
 # container of run.sh. Usage: powerloss.sh <slicefs-binary>
 # PL_TO is the target hash (default sha256). PL_DEADLINE is the time limit of
 # the loop in seconds (default 900). PL_ONLY=N runs crash point N only.
@@ -15,8 +15,9 @@ SHIM=/opt/plshim.so
 rm -rf $W; mkdir -p $W/src1/d $W/src2 $W/root $W/mnt $W/smnt $W/pts
 die() { echo "POWERLOSS setup failed: $*"; exit 2; }
 
-# --- The store: one current root, a value shared by two files, about 0.6 MB. It is made on a plain directory and
-# copied into the LazyFS root for each point, so its start is durable.
+# --- The source store: one current root, a value shared by two files, about 0.6 MB. It is made on a plain
+# directory and copied into the LazyFS root for each point, so its start is durable. The rehash copies
+# $W/mnt/src into the new store $W/mnt/dst; both are on LazyFS.
 head -c 200000 /dev/urandom > $W/src1/a.bin
 cp $W/src1/a.bin $W/src1/b.bin
 echo hello > $W/src1/c.txt
@@ -95,10 +96,25 @@ files_ok() { # <store>
 scrub_ok() { timeout 60 $B scrub "$1" > $W/scrub.out 2>&1 && grep -q "Status *: clean" $W/scrub.out; }
 # Live objects with another hash than the target (dry run, writes nothing).
 others() { timeout 60 $B rehash --to $TO --dry-run "$1" 2>/dev/null | sed -n 's/^Objects of another hash: \([0-9]*\),.*/\1/p'; }
-kept() { sed -n 's/^GC (full): kept \([0-9]*\) objects.*/\1/p' "$1"; }
+# The objects that scrub verifies (the live objects of all refs).
+verified() { sed -n 's/^Objects verified *: \([0-9]*\)$/\1/p' $W/scrub.out; }
+# The header of a done copy has the target hash: a dry run to that hash is refused.
+has_to() { timeout 60 $B rehash --to $TO --dry-run "$1" 2>&1 | grep -q "already has the hash $TO "; }
+# The state of the copy <dst> after a crash: none (no store, or no header yet),
+# unfinished (refused at open until the same command runs again), done (scrub
+# clean), or bad: <text>.
+dst_state() {
+  local out; out=$(timeout 60 $B scrub "$1" 2>&1)
+  if grep -q "Status *: clean" <<<"$out"; then echo "done"
+  elif grep -q "is not done: run the same slicefs rehash command again" <<<"$out"; then echo unfinished
+  elif grep -qE "store not found|the store header has no node line" <<<"$out"; then echo none
+  else echo "bad: $(grep -m1 -i 'error\|status' <<<"$out")"; fi
+}
+# The store folders that hold objects and refs; the source must keep them byte-equal.
+src_same() { local d; for d in pack snap name branch; do diff -r $W/base/$d "$1/$d" >/dev/null || return 1; done; }
 
-# --- The reference runs: the old root (the base) and a clean run under the
-# shim with no kill, which counts the sync-type calls and gives the new root.
+# --- The reference runs: the source (the base) and a clean run under the
+# shim with no kill, which counts the sync-type calls and makes the copy.
 w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w   # FUSE gotcha of Docker, see scripts/docker-linux-test/run.sh
 # The current root: the tree of src1 with the changes of src2, written
 # through a mount of main (a seed adds a new tag, not a change of the branch).
@@ -108,35 +124,36 @@ sm_down
 files_ok $W/base || die "the base store does not give the source files"
 OLD_OTHERS=$(others $W/base)
 [ "${OLD_OTHERS:-0}" -gt 0 ] || die "no live objects of the old hash (${OLD_OTHERS:-none})"
-cp -a $W/base $W/root/store
+cp -a $W/base $W/root/src
 lz_up || die "LazyFS mount"
-PL_LOG=$W/count.log LD_PRELOAD=$SHIM timeout 120 $B rehash --to $TO $W/mnt/store > $W/clean.out 2>&1 || die "clean rehash: $(tail -3 $W/clean.out)"
-NEW_KEPT=$(kept $W/clean.out)
-[ "$(others $W/mnt/store)" = 0 ] || die "clean run left live objects of the old hash"
+PL_LOG=$W/count.log LD_PRELOAD=$SHIM timeout 120 $B rehash --to $TO $W/mnt/src $W/mnt/dst > $W/clean.out 2>&1 || die "clean rehash: $(tail -3 $W/clean.out)"
+scrub_ok $W/mnt/dst || die "scrub of the clean copy: $(grep -m1 -i 'status\|error' $W/scrub.out)"
+NEW_OBJ=$(verified)
+has_to $W/mnt/dst || die "the clean copy does not have the hash $TO"
 lz_down || die "LazyFS unmount"
-rm -rf $W/root/store
+rm -rf $W/root/src $W/root/dst
 TOTAL=$(grep -c '^[0-9]' $W/count.log)
 POINTS=$((TOTAL + 1))
-echo "POWERLOSS setup: old root ($OLD_OTHERS live objects of the old hash), clean run kept $NEW_KEPT objects"
+echo "POWERLOSS setup: source with $OLD_OTHERS live objects of the old hash, clean copy with $NEW_OBJ objects"
 echo "POWERLOSS setup: $TOTAL sync-type calls in a clean run, so $POINTS crash points (before each call, and after the last one)"
 
 # --- The loop.
-OK=0; FAIL=0; NOLD=0; NNEW=0; RUN=0
+OK=0; FAIL=0; NNONE=0; NUNF=0; NDONE=0; RUN=0
 for n in $(seq 1 $POINTS); do
   [ -n "${PL_ONLY:-}" ] && [ "$n" != "$PL_ONLY" ] && continue
   if [ $SECONDS -gt $DEADLINE ]; then echo "POWERLOSS deadline reached before point $n"; FAIL=$((FAIL + 1)); break; fi
   RUN=$((RUN + 1))
   if [ $n -le $TOTAL ]; then
-    at=$(awk -v n=$n '$1 == n { sub("/tmp/pl/mnt/store/?", "", $3); print "before " $2 " " ($3 == "" ? "." : $3) }' $W/count.log)
+    at=$(awk -v n=$n '$1 == n { sub("/tmp/pl/mnt/?", "", $3); print "before " $2 " " ($3 == "" ? "." : $3) }' $W/count.log)
   else
     at="after the end"
   fi
-  why=; root=?
-  rm -rf $W/root/store; cp -a $W/base $W/root/store
+  why=; dst=-
+  rm -rf $W/root/src $W/root/dst; cp -a $W/base $W/root/src
   lz_up || why="LazyFS mount"
   if [ -z "$why" ]; then
     rm -f $W/pts/$n.log
-    { PL_KILL_AT=$n PL_LOG=$W/pts/$n.log LD_PRELOAD=$SHIM timeout 120 $B rehash --to $TO $W/mnt/store > $W/pts/$n.out 2>&1; } 2>/dev/null
+    { PL_KILL_AT=$n PL_LOG=$W/pts/$n.log LD_PRELOAD=$SHIM timeout 120 $B rehash --to $TO $W/mnt/src $W/mnt/dst > $W/pts/$n.out 2>&1; } 2>/dev/null
     rc=$?
     step=$(grep -o '^rehash: [a-z]*' $W/pts/$n.out | tail -1 | cut -d' ' -f2)
     if [ $n -le $TOTAL ]; then
@@ -147,44 +164,49 @@ for n in $(seq 1 $POINTS); do
   fi
   [ -z "$why" ] && { lz_clear || why="clear-cache"; }
   [ -z "$why" ] && { lz_down || why="LazyFS unmount"; }
-  rm -rf $W/crashed; cp -a $W/root/store $W/crashed   # the state after the power loss, kept on a failure
+  rm -rf $W/crashed; mkdir -p $W/crashed; cp -a $W/root/. $W/crashed/   # the state after the power loss, kept on a failure
   [ -z "$why" ] && { lz_up || why="LazyFS remount"; }
-  S=$W/mnt/store
-  # After the power loss: the store opens with the old root or the new root.
+  S=$W/mnt/src; D=$W/mnt/dst
+  # After the power loss: the source is as it was, and the copy is absent,
+  # unfinished or done.
   if [ -z "$why" ]; then
-    scrub_ok $S || why="scrub after the crash: $(grep -m1 -i 'status\|error' $W/scrub.out)"
+    src_same $S || why="the source changed"
+  fi
+  if [ -z "$why" ]; then
+    scrub_ok $S || why="scrub of the source after the crash: $(grep -m1 -i 'status\|error' $W/scrub.out)"
   fi
   if [ -z "$why" ]; then
     ot=$(others $S)
-    if [ "$ot" = "$OLD_OTHERS" ]; then root=old
-    elif [ "$ot" = 0 ]; then root=new
-    else why="the root is neither old nor new (live objects of another hash ${ot:-none})"; fi
+    [ "$ot" = "$OLD_OTHERS" ] || why="the source has ${ot:-no} live objects of another hash, not $OLD_OTHERS"
   fi
-  [ -z "$why" ] && { files_ok $S || why="files after the crash differ"; }
-  # A rerun finishes the job.
+  [ -z "$why" ] && { files_ok $S || why="files of the source after the crash differ"; }
   if [ -z "$why" ]; then
-    timeout 120 $B rehash --to $TO $S > $W/pts/$n.rerun 2>&1 || why="rerun failed: $(tail -1 $W/pts/$n.rerun)"
+    dst=$(dst_state $D)
+    case $dst in bad:*) why="the copy after the crash: ${dst#bad: }"; dst=bad ;; esac
+  fi
+  # The same command again finishes the copy.
+  if [ -z "$why" ]; then
+    timeout 120 $B rehash --to $TO $S $D > $W/pts/$n.rerun 2>&1 || why="rerun failed: $(tail -1 $W/pts/$n.rerun)"
   fi
   if [ -z "$why" ]; then
-    scrub_ok $S || why="scrub after the rerun"
+    scrub_ok $D || why="scrub of the copy after the rerun: $(grep -m1 -i 'status\|error' $W/scrub.out)"
   fi
   if [ -z "$why" ]; then
-    ot=$(others $S); k=$(kept $W/pts/$n.rerun)
-    [ "$ot" = 0 ] || why="after the rerun: live objects of another hash $ot"
-    [ -z "$why" ] && [ "$k" != "$NEW_KEPT" ] && why="after the rerun the store keeps $k objects, a clean run $NEW_KEPT"
-    [ -z "$why" ] && ! grep -q "$TO" $S/FORMAT && why="the header does not record $TO"
-    [ -z "$why" ] && [ -e $S/rehash-tmp ] && why="rehash-tmp is left"
-    [ -z "$why" ] && ls $S/segments | grep -q '\.tmp$' && why="a segment temp file is left"
+    k=$(verified)
+    [ "$k" = "$NEW_OBJ" ] || why="after the rerun the copy has ${k:-no} objects, a clean run $NEW_OBJ"
+    [ -z "$why" ] && ! has_to $D && why="the copy does not have the hash $TO"
+    [ -z "$why" ] && [ -e $D/rehash-tmp ] && why="rehash-tmp is left"
+    [ -z "$why" ] && ! src_same $S && why="the rerun changed the source"
   fi
-  [ -z "$why" ] && { files_ok $S || why="files after the rerun differ"; }
+  [ -z "$why" ] && { files_ok $D || why="files of the copy after the rerun differ"; }
   lz_down || { [ -z "$why" ] && why="LazyFS unmount at the end"; }
-  case $root in old) NOLD=$((NOLD + 1)) ;; new) NNEW=$((NNEW + 1)) ;; esac
+  case $dst in none) NNONE=$((NNONE + 1)) ;; unfinished) NUNF=$((NUNF + 1)) ;; done) NDONE=$((NDONE + 1)) ;; esac
   if [ -z "$why" ]; then
-    OK=$((OK + 1)); echo "point $n/$POINTS $at (last step: ${step:-none}): root=$root, scrub ok, files equal, rerun ok, final ok"
+    OK=$((OK + 1)); echo "point $n/$POINTS $at (last step: ${step:-none}): source same, copy=$dst, rerun ok, final ok"
   else
-    FAIL=$((FAIL + 1)); echo "point $n/$POINTS $at (last step: ${step:-none}): root=$root FAIL: $why"
-    mkdir -p $W/failed; cp -a $W/crashed $W/failed/store-$n 2>/dev/null; cp $W/pts/$n.* $W/failed/ 2>/dev/null
+    FAIL=$((FAIL + 1)); echo "point $n/$POINTS $at (last step: ${step:-none}): copy=$dst FAIL: $why"
+    mkdir -p $W/failed; cp -a $W/crashed $W/failed/stores-$n 2>/dev/null; cp $W/pts/$n.* $W/failed/ 2>/dev/null
   fi
 done
-echo "POWERLOSS points=$RUN ok=$OK fail=$FAIL old_root=$NOLD new_root=$NNEW"
+echo "POWERLOSS points=$RUN ok=$OK fail=$FAIL copy_none=$NNONE copy_unfinished=$NUNF copy_done=$NDONE"
 [ $FAIL = 0 ] && [ $RUN -gt 0 ]

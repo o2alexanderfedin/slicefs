@@ -103,7 +103,8 @@ echo "== dedup summary (data added -> store growth)"
 column -t -s, $R/dedup.csv | sed 's/^/  /'
 # Store file count after the copies (#8: tens, not hundreds of thousands).
 nf() { if [ -d "$1" ]; then find "$1" -type f | wc -l | tr -d ' '; else echo 0; fi; }
-echo "  store files: $(nf $R/store) (packs $(nf $R/store/packs), index $(nf $R/store/index), segments $(nf $R/store/segments))"
+# Format 11 layout (docs/design/store-format.md): objects in pack/ and snap/.
+echo "  store files: $(nf $R/store) (pack $(nf $R/store/pack), snap $(nf $R/store/snap))"
 unmount_fs
 
 echo "== remount + re-verify"

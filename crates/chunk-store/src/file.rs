@@ -25,11 +25,12 @@
 //! The key is the key of a full write of the same bytes.
 
 use crate::engine::ReadCounts;
-use crate::read_out::{Piece, ReadOut};
+use crate::read_out::{Batch, Piece, ReadOut};
 use crate::{ChunkStore, Error, ObjectId, Result, DIGEST_LEN, ID_LEN};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+use storage_engine::{FetchClaim, Lookup, SharedChunk, SlotOwner};
 
 /// Most entries in a manifest node (a forced cut).
 pub const LEAF_ENTRIES: usize = 4096;
@@ -391,8 +392,17 @@ impl FileWriter {
 // ── Reader ────────────────────────────────────────────────────────────────────
 
 /// Reads byte ranges of one file content. Keeps the path of nodes to the
-/// last leaf, a few nodes and the last chunk in memory, so sequential reads
-/// do not load them again.
+/// last leaf and a few nodes in memory, so sequential reads do not load them
+/// again.
+///
+/// The reader has one decoded-chunk slot: an owner of the slots of the
+/// store buffers (`ChunkStore::buffers().slots()`). It keeps the last few
+/// checked chunks that are larger than a READ, so the next READs inside
+/// them use their bytes with no fetch, no hash and no copy. The forks of the
+/// reader share this slot. The bytes of all slots stay under the one cap of
+/// the store buffers, so the memory of a reader is bounded and does not grow
+/// with the file size. `Buffers::none()` (the key `pools = false`) keeps
+/// the slot too; only buffers with a slot cap of 0 keep nothing in a slot.
 pub struct FileReader {
     root: Arc<Node>,
     key: ObjectId,
@@ -400,12 +410,8 @@ pub struct FileReader {
     /// The leaf cursor: the nodes from the root to the leaf of the last
     /// READ, each with the offset of its first byte in the content.
     path: Vec<(Arc<Node>, u64)>,
-    /// The last chunk of a READ that ended inside it: its ID and its checked
-    /// bytes.
-    chunk: Option<(ObjectId, Vec<u8>)>,
-    /// A READ that ends inside a chunk puts that chunk into `chunk`. False
-    /// on a fork: it is for one READ, so the copy would be dropped unused.
-    fills_slot: bool,
+    /// The decoded-chunk slot, shared with the forks of this reader.
+    slot: Arc<SlotOwner>,
     /// Nodes loaded from the store (cache misses).
     loads: u64,
 }
@@ -418,10 +424,32 @@ const NODE_CACHE: usize = 16;
 const READ_WINDOW: usize = 1 << 20;
 
 impl FileReader {
-    /// Open the content `key`.
+    /// Open the content `key`, with a slot of its own.
     pub fn open(store: &ChunkStore, key: ObjectId) -> Result<Self> {
         let root = Arc::new(load_node(store, &key)?);
-        Ok(FileReader { root, key, nodes: HashMap::new(), path: Vec::new(), chunk: None, fills_slot: true, loads: 0 })
+        let slot = Arc::new(store.buffers().slots().owner());
+        Ok(FileReader { root, key, nodes: HashMap::new(), path: Vec::new(), slot, loads: 0 })
+    }
+
+    /// Open the content `key` with the slot `slot` (for a caller that keeps
+    /// one slot for a file across readers: slicefs keeps one for each
+    /// inode). No slot of its own is made.
+    pub fn open_with_slot(store: &ChunkStore, key: ObjectId, slot: Arc<SlotOwner>) -> Result<Self> {
+        let root = Arc::new(load_node(store, &key)?);
+        Ok(FileReader { root, key, nodes: HashMap::new(), path: Vec::new(), slot, loads: 0 })
+    }
+
+    /// This reader with the slot `slot` in place of its own: for a caller
+    /// that keeps one slot for a file across readers (slicefs keeps one for
+    /// each inode). The old slot of the reader drops when no fork holds it.
+    pub fn with_slot(mut self, slot: Arc<SlotOwner>) -> Self {
+        self.slot = slot;
+        self
+    }
+
+    /// The decoded-chunk slot of this reader (and of its forks).
+    pub fn slot(&self) -> &Arc<SlotOwner> {
+        &self.slot
     }
 
     /// The key this reader reads.
@@ -440,16 +468,17 @@ impl FileReader {
 
     /// A reader for a READ that runs while another READ holds this reader:
     /// the same content, cursor path and node cache (clones of `Arc`s), so
-    /// its READ loads no node again, and an empty slot. A fork is for one
-    /// READ: it does not fill its slot (a fork of a fork does not either).
+    /// its READ loads no node again, and the same slot. The fork and its
+    /// reader share one slot entry: a second READ in flight on one file uses
+    /// the checked bytes of the slot with no lock of the first reader, and a
+    /// chunk that the fork fetches is in the slot for the reader too.
     pub fn fork(&self) -> FileReader {
         FileReader {
             root: Arc::clone(&self.root),
             key: self.key,
             nodes: self.nodes.clone(),
             path: self.path.clone(),
-            chunk: None,
-            fills_slot: false,
+            slot: Arc::clone(&self.slot),
             loads: self.loads,
         }
     }
@@ -505,18 +534,25 @@ impl FileReader {
     /// batched fetch of its chunks (`ChunkStore::read_many_into`, near
     /// chunks of one pack in one read of at most the request plus one max
     /// chunk). Zero chunks come from the zero run of the store with no
-    /// fetch, and the chunk in the slot with no fetch. When the READ ends
-    /// inside a fetched chunk, that chunk goes into the slot for the next
-    /// READ (not on a fork: see [`FileReader::fork`]).
+    /// fetch.
+    ///
+    /// The slot is only for a chunk larger than `size`: such a chunk is
+    /// looked up in the slot once, and every other chunk goes into the batch
+    /// with no lookup. When another READ of the slot (a fork on another
+    /// worker) fetches that chunk now, the lookup waits for that fetch, in
+    /// place of a second fetch ([`SlotOwner::lookup`]). A slot hit is a slice of the shared buffer of the slot
+    /// with no fetch, no hash and no copy: its bytes passed the check when
+    /// they were fetched, and memory is trusted; each fetch from a pack is
+    /// checked. Each fetched chunk larger than `size` goes into the slot (a
+    /// share of its buffer, not a copy).
     ///
     /// The bytes that the batch reads and holds are the stored bytes of the
     /// chunks the READ needs plus at most `read_gap` (64 KiB) between them,
     /// whatever the layout of the packs, and the decoded bytes of compressed
-    /// chunks. The chunks the READ needs are the request plus one chunk when
-    /// the head chunk is in the slot (a sequential READ), and the request
-    /// plus up to two chunks when the READ starts and ends inside chunks that
-    /// it fetches (a first, random or forked READ). This holds with no bad
-    /// read and no moved pack. The caller bounds `size`.
+    /// chunks. The chunks the READ needs are the request plus up to two
+    /// chunks (the chunks that it starts and ends inside), less the chunks
+    /// in the slot. This holds with no bad read and no moved pack. The
+    /// caller bounds `size`.
     pub fn read_into(&mut self, store: &ChunkStore, offset: u64, size: usize) -> Result<ReadOut> {
         let end = self.len().min(offset.saturating_add(size as u64));
         if offset >= end {
@@ -527,6 +563,13 @@ impl FileReader {
         let mut pieces = Vec::new();
         // The chunks to fetch and their lengths in the manifest.
         let (mut ids, mut lens) = (Vec::new(), Vec::new());
+        // The slot hits of this READ (a fork can change the slot between
+        // two of them).
+        let mut hits: Vec<SharedChunk> = Vec::new();
+        // The fetches that this READ claimed: other READs of the slot that
+        // miss these chunks wait for them. They drop after the puts, or on
+        // an error return.
+        let mut claims: Vec<FetchClaim> = Vec::new();
         let mut pos = offset;
         while pos < end {
             self.seek(store, pos)?;
@@ -540,11 +583,33 @@ impl FileReader {
                 }
                 let from = (pos - start) as usize;
                 let to = (end - start).min(e.len) as usize;
-                if e.len == zeros.len() as u64 && zids.contains(&e.id) {
+                // True: the piece needs no fetch (a zero run or a slot hit).
+                let served = if e.len == zeros.len() as u64 && zids.contains(&e.id) {
                     pieces.push(Piece::Zero(from..to));
-                } else if self.chunk.as_ref().is_some_and(|(c, b)| *c == e.id && b.len() as u64 == e.len) {
-                    pieces.push(Piece::Slot(from..to));
+                    true
+                } else if e.len > size as u64 || (from > 0 && pos == offset) {
+                    // A chunk larger than the READ, or the chunk that the
+                    // READ starts inside (the last READ ended in it and kept
+                    // it). A READ that holds a claim does not wait for
+                    // another fetch: two READs could each wait for the other.
+                    match self.slot.lookup(&e.id, claims.is_empty()) {
+                        Lookup::Hit(c) if c.len() as u64 != e.len => {
+                            return Err(Error::Corrupt(format!("chunk {:?}: {} bytes, manifest says {}", e.id, c.len(), e.len)));
+                        }
+                        Lookup::Hit(c) => {
+                            pieces.push(Piece::Slot(hits.len(), from..to));
+                            hits.push(c);
+                            true
+                        }
+                        Lookup::Miss(claim) => {
+                            claims.extend(claim);
+                            false
+                        }
+                    }
                 } else {
+                    false
+                };
+                if !served {
                     pieces.push(Piece::Part(ids.len(), from..to));
                     ids.push(e.id);
                     lens.push(e.len);
@@ -552,7 +617,8 @@ impl FileReader {
                 pos = start + to as u64;
             }
         }
-        let fetched = if ids.is_empty() {
+        let mut counts = ReadCounts { reads: 1, decodes: ids.len() as u64, ..ReadCounts::default() };
+        let batch = if ids.is_empty() {
             None
         } else {
             let limit = (end - offset).saturating_add(store.profile().max() as u64);
@@ -563,32 +629,47 @@ impl FileReader {
                     return Err(Error::Corrupt(format!("chunk {id:?}: {n} bytes, manifest says {len}")));
                 }
             }
-            Some(f)
+            counts.preads = f.preads();
+            counts.extent_bytes = f.extent_bytes();
+            counts.decoded_bytes = f.decoded_bytes();
+            Some(Batch::new(f))
         };
-        let slot = self.chunk.as_ref().map_or(&[][..], |(_, b)| &b[..]);
-        let out = ReadOut::assemble(&pieces, zeros, slot, fetched, &store.buffers());
-        let mut slot_bytes = 0;
-        // The READ ends inside a fetched chunk: keep it for the next READ.
-        if let Some(Piece::Part(k, r)) = pieces.last().filter(|_| self.fills_slot) {
-            if (r.end as u64) < lens[*k] {
-                let bytes = out.fetched().expect("a part has its batch").bytes(*k);
-                let mut v = self.chunk.take().map(|(_, v)| v).unwrap_or_default();
-                v.clear();
-                v.extend_from_slice(bytes);
-                slot_bytes = v.len() as u64;
-                self.chunk = Some((ids[*k], v));
+        // Each fetched chunk larger than the READ goes into the slot (at most
+        // two: the chunks that the READ starts and ends in), in the order of
+        // the file: its checked range of a shared buffer of the batch. A READ
+        // can come after the READs of the next chunks, so the slot keeps a
+        // few chunks, not only the last one.
+        let mut slot_copy = 0;
+        if let Some(b) = &batch {
+            for k in (0..ids.len()).filter(|&k| lens[k] > size as u64) {
+                self.slot.put(ids[k], b.chunk(k));
+            }
+            // The READ ends inside a fetched chunk that is not larger than
+            // the READ: the next READ starts in it, so the slot keeps a copy
+            // of its bytes in a buffer of their size (a small chunk of the
+            // default profile, at most 32 KiB; the class buffer of the whole
+            // batch would hold far more), as Phase 54 kept it. Then a
+            // sequential read fetches each chunk once.
+            if let Some(Piece::Part(k, r)) = pieces.last() {
+                if (r.end as u64) < lens[*k] && lens[*k] <= size as u64 {
+                    let copy = store.buffers().copy_exact(b.chunk(*k).bytes());
+                    slot_copy = copy.len() as u64;
+                    self.slot.put(ids[*k], SharedChunk::new(Arc::new(copy), 0..lens[*k] as usize));
+                }
+            }
+            // The READs that wait for a claimed chunk get it from the claim,
+            // also when the slots did not keep it.
+            for c in &mut claims {
+                if let Some(k) = ids.iter().position(|id| id == c.id()) {
+                    c.publish(b.chunk(k));
+                }
             }
         }
-        let f = out.fetched();
-        store.note_read(&ReadCounts {
-            reads: 1,
-            preads: f.map_or(0, |f| f.preads()),
-            extent_bytes: f.map_or(0, |f| f.extent_bytes()),
-            decoded_bytes: f.map_or(0, |f| f.decoded_bytes()),
-            copied_bytes: out.own_len() as u64,
-            slot_bytes,
-            node_loads: self.loads - loads,
-        });
+        drop(claims);
+        let out = ReadOut::assemble(&pieces, zeros, &hits, batch, &store.buffers());
+        counts.copied_bytes = out.own_len() as u64 + slot_copy;
+        counts.node_loads = self.loads - loads;
+        store.note_read(&counts);
         Ok(out)
     }
 
