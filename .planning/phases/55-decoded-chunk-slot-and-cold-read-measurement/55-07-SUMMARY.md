@@ -117,7 +117,14 @@ In `.planning/debug/55-slot-pools-macos-memory.md` only: the 64 MiB trace above,
 
 ## Checks
 
-CHECKS
+- `cargo test -p chunk-store -p slicefs -p slicefs-cli -p storage-engine -p pools` (host, macOS, code of c1efee7e): 149 test binaries ok, 2447 passed, 0 failed.
+- `cargo clippy -q -p pools -p storage-engine -p chunk-store -p slicefs -p slicefs-cli --all-targets -- -D warnings`: exit 0 (only the old dead-code warnings of `vendor/fuser`).
+- `scripts/time-inventory.sh --gate`: exit 0 (`unclassified=0 fixed-wait=0 unmarked=0`); `--self-test` 0.
+- `bash scripts/storage-inventory.sh --gate`: exit 0 after e69dc5a1 (a rule for the `try_lock` of the readers-map test probe); `--self-test` 0.
+- Linux FUSE through `scripts/docker-linux-test/run.sh` (`SLICEFS_TARGET_VOL=slicefs-target-54`): `cli-test read_slot_tests` 10 passed, `cli-test follow_tests` 20 passed, `cli-test read_buffers_tests` 3 passed, `smoke` exit 0 (with the fixture-v11 checks).
+- `python3 -I scripts/docs-check.py pages docs/user/config.md`: `pages: ok`; the pools paragraph went through af:plain.
+- `bash -n` of both cold-read scripts; the process-group stop of `run` checked under `/bin/bash` 3.2. `cold-read.sh` was not run in Docker (a benchmark; the owner stopped the 16 MiB measurements).
+- Mutation checks: the multi-file test fails with the big set of b6ac55a6 (229 decodes); the out-of-order, two-READs, waiter, follower, owner, lock-probe and IN-08 tests each failed in their RED commits.
 
 ## Deviations
 
