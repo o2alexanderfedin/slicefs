@@ -158,7 +158,7 @@ def macos(rows):
     for r in rows:
         g[(r["profile"], int(r["mib"]), r["corpus"], r["arm"])].append(r)
     print("### macOS FSKit: cold read (new mount) and warm read (same mount), next to a direct read\n")
-    print("| profile | MiB | corpus | arm | direct MiB/s | cold MiB/s | cold cpu | warm MiB/s | warm cpu | maxrss MiB | footprint MiB | hit% (cold+warm) | dec/MiB | shared-file decodes | rounds |")
+    print("| profile | MiB | corpus | arm | direct MiB/s | cold MiB/s | cold cpu | warm MiB/s | warm cpu | maxrss MiB | footprint MiB | hit% | dec/MiB | shared-file decodes | rounds |")
     print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for k in sorted(g):
         prof, mib, corpus, arm = k
@@ -166,7 +166,10 @@ def macos(rows):
         p1 = [pools(r["m1"]) for r in rs]
         p3 = [pools(r.get("m3", "-")) for r in rs]
         hr = med([hit_rate(arm, p) for p in p1])
-        dec = med([p["decodes"] / (2 * mib) if "decodes" in p else None for p in p1])
+        # With purge=no the warm read never reaches the daemon (the macOS
+        # file cache serves it), so the decodes are those of one read.
+        reads = 1 if rs[0].get("purge") == "no" else 2
+        dec = med([p["decodes"] / (reads * mib) if "decodes" in p else None for p in p1])
         sdec = med([float(p["decodes"]) if "decodes" in p else None for p in p3])
         timing = rs[0].get("mode", "time") == "time"
         if timing:

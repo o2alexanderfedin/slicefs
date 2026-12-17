@@ -98,10 +98,10 @@ impl<K: Hash + Eq, V> Drop for Entry<K, V> {
         let mut m = self.index.lock.lock(shard);
         // Only our own allocation: a new entry for the key stays. The removed
         // value is a dead `Weak` (no object drop under the lock).
-        if let Some(Slot::Ready(w)) = m.get(&self.key) {
-            if std::ptr::eq(w.as_ptr(), me) {
-                m.remove(&self.key);
-            }
+        if let Some(Slot::Ready(w)) = m.get(&self.key)
+            && std::ptr::eq(w.as_ptr(), me)
+        {
+            m.remove(&self.key);
         }
     }
 }
@@ -117,8 +117,11 @@ enum Slot<K: Hash + Eq, V> {
     Loading(Arc<Flight<K, V>>),
 }
 
+/// One shard of the index.
+type Shard<K, V> = Mutex<HashMap<K, Slot<K, V>>>;
+
 struct Index<K: Hash + Eq, V> {
-    shards: Box<[Mutex<HashMap<K, Slot<K, V>>>]>,
+    shards: Box<[Shard<K, V>]>,
     hasher: RandomState,
     lock: LockWait,
     #[cfg(test)]
@@ -126,7 +129,7 @@ struct Index<K: Hash + Eq, V> {
 }
 
 impl<K: Hash + Eq, V> Index<K, V> {
-    fn shard(&self, k: &K) -> &Mutex<HashMap<K, Slot<K, V>>> {
+    fn shard(&self, k: &K) -> &Shard<K, V> {
         let i = self.hasher.hash_one(k) as usize % self.shards.len();
         &self.shards[i]
     }

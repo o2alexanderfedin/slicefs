@@ -110,13 +110,13 @@ fn many_threads_drop_and_insert_the_same_keys() {
                     let k = (x % 8) as u32;
                     let h = c.get_or_load(&k, || Ok((vec![k as u8; 64], charge(64 + (x % 512) as usize)))).unwrap();
                     assert_eq!(h[0], k as u8, "a key never gives the object of another");
-                    if x % 3 == 0 {
+                    if x.is_multiple_of(3) {
                         keep.push(h);
                     }
                     if keep.len() > 2 {
                         keep.remove(0);
                     }
-                    if x % 1000 == 0 {
+                    if x.is_multiple_of(1000) {
                         c.relieve(Pressure::Critical);
                         c.relieve(Pressure::Normal);
                     }
