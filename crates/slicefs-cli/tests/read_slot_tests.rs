@@ -147,6 +147,7 @@ impl storage_engine::BufferPool for GatePool {
                 let _ = tx.send(());
             }
             if let Some(rx) = self.go.lock().unwrap().take() {
+                // real time: watchdog: the parked take goes on by itself after LIMIT, so a test that fails does not hang
                 let _ = rx.recv_timeout(LIMIT);
             }
         }

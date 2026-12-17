@@ -6,17 +6,20 @@
 # the injected Clock, except a listed few with a reason. VT-03: a test stays
 # on real time only to wait for an event, never for a fixed time. The script
 # finds every sleep, time read and timed wait in that code, gives each prod
-# hit one class with a reason, and checks that each real sleep call in a test
-# is an event poll or a sleep of a listed by-hand spike. Limit: in a test it
-# reads only the sleep calls. It does not find other fixed waits there
-# (recv_timeout, park_timeout, a timed condvar wait, a loop on Instant, a
-# sleep through a Clock value, or a fixed wait in a prod fn that a test
-# calls); the code review must find those.
+# hit one class with a reason, and checks the waits of the tests: a real
+# sleep call, a timed wait (recv_timeout or recv_deadline with a constant
+# time, a condvar wait_timeout, park_timeout, a tokio timeout on real time)
+# and a loop that only the time ends. Each must wait for an event (an event
+# poll, a wait that fails the test at its limit, or a watchdog bound) or be
+# a sleep of a listed by-hand spike. Limits: it does not find a sleep
+# through a Clock value, a fixed wait in a prod fn that a test calls, a
+# recv_timeout whose time is a variable, or a wait_for (the name of test
+# helpers too); the code review must find those.
 #
 # Usage: scripts/time-inventory.sh [--gate | --self-test]
 #   (no argument)  print the inventory; exit 1 on an unclassified prod hit
-#   --gate         the same, and exit 1 also on a test sleep that is a fixed
-#                  wait or that has no reason
+#   --gate         the same, and exit 1 also on a test wait that is a fixed
+#                  wait, a busy loop or that has no reason
 #   --self-test    run the cases of the script on small fixture trees
 # The script can run from any directory. It prints repo-relative paths only.
 # It needs bash, awk (BSD awk, mawk or gawk), grep, find and sort. It does not
@@ -27,7 +30,9 @@
 #   sleep    thread::sleep(, time::sleep(, or a bare sleep( call (fn sleep( is
 #            the declaration of a clock, no hit)
 #   wait     a timed wait: recv_timeout(, .wait_timeout(, .wait_for(,
-#            wait_timeout_while(, park_timeout(, recv_deadline(
+#            wait_timeout_while(, park_timeout(, recv_deadline(,
+#            time::timeout( (and a bare timeout( in a file that has
+#            use tokio::time::...timeout)
 #   wall     a wall-clock read: SystemTime::now(
 #   now      a monotonic time read: Instant::now(
 #   elapsed  .elapsed()
@@ -35,17 +40,24 @@
 # Kinds of hits (from the path and the #[cfg(test)] regions):
 #   prod          a hit in the production code of crates/slicefs/src,
 #                 crates/storage-engine/src or crates/chunk-store/src/sync.rs
-#   test          a sleep in a #[cfg(test)] region of that code, in the
-#                 conformance module of storage-engine, or in a test file of
-#                 crates/slicefs-cli/tests, crates/storage-engine/tests,
-#                 crates/storage-s3/tests or crates/slicefs/tests
+#   test          a test wait (see below) in a #[cfg(test)] region of that
+#                 code, in the conformance module of storage-engine, or in a
+#                 test file of crates/slicefs-cli/tests,
+#                 crates/storage-engine/tests, crates/storage-s3/tests or
+#                 crates/slicefs/tests
 #   out-of-scope  a hit in a crate that Phase 45 does not convert (the scope
 #                 records list each path and its reason): printed, not gated
 #   bench         a hit under benchmarks/: printed, not gated
-# Only a sleep counts in a test region or a test file: the tests read the time
-# and make timed waits for their own bounds. A #[cfg(test)] item is a region
-# from its line to its closing brace, so a test helper before the test module
-# does not make the code after it a test.
+# The test waits in a test region or a test file: each sleep; each timed
+# wait but a wait_for and a recv_timeout or recv_deadline whose time is not a
+# constant (a Duration::from_* of a number, Duration::ZERO or MAX, an upper
+# case const, also after "Instant::now() +"); and the first time read of a
+# busy loop. A busy loop is a while or loop (not a for: a for counts passes)
+# with a time read, no sleep and no timed wait in it, and no state exit (see
+# test-event-poll): only the time ends it. Other time reads of a test are not
+# hits: the tests read the time for their own bounds. A #[cfg(test)] item is
+# a region from its line to its closing brace, so a test helper before the
+# test module does not make the code after it a test.
 #
 # Classes of prod hits (from the RULES table below; the first rule that
 # matches the file, the enclosing fn and the text of a hit wins):
@@ -60,14 +72,13 @@
 #                  request ids, log lines), not a wait
 #   other-process  a wait on another process or its lock (flock retries, the
 #                  ctl client poll, the waits of unmount)
-#   lock-stats     the lock-stats recorder of sync.rs (feature lock-stats): a
-#                  real-time measure of lock waits
 #   unclassified   no rule matches
 #
 # Classes of test hits (from the "// real time:" line in the comment lines
-# right above the sleep):
-#   test-event-poll  "// real time: event poll: <what>", and the sleep is in
-#                    a loop that ends on a state and has a time limit. The
+# right above the hit, else from the form of a timed wait):
+#   test-event-poll  "// real time: event poll: <what>", and the sleep (or the
+#                    timed wait, as the pause of the poll) is in a loop that
+#                    ends on a state and has a time limit. The
 #                    innermost loop, while or for block that encloses the
 #                    sleep in its fn (at any distance) decides; the for of an
 #                    impl line is no loop, and a loop that closed above the
@@ -89,6 +100,23 @@
 #                      time read, .elapsed() or Instant::now(), in the header
 #                      or in the body of the loop itself.
 #                    A sleep in a fn of UNBOUNDED needs only the state exit.
+#   test-event-wait  a timed wait with no "// real time:" line that ends on
+#                    the event and fails the test at its time limit: a
+#                    wait_timeout_while (its predicate is the state), or a
+#                    recv or tokio wait whose statement has .expect(,
+#                    .unwrap(, .unwrap_or_else( or a ?, that is compared in
+#                    assert_eq!( with Ok(, that is let NAME = ... with a later
+#                    NAME.expect(, NAME.unwrap(, NAME.unwrap_or_else( or
+#                    assert_eq!(NAME, Ok( in the same fn, or a match on it in
+#                    which each arm on Err or _ panics
+#   test-watchdog    a timed wait under "// real time: watchdog: <reason>":
+#                    the real-time bound of an event wait (a hook that parks
+#                    until the test lets it go, a hang guard). The passing
+#                    run gets the event before the bound
+#   test-clock       a timed wait with no "// real time:" line on virtual
+#                    time: a condvar wait whose time .slice( gives on its line,
+#                    or a tokio timeout in a file that pauses tokio time
+#                    (start_paused or time::pause())
 #   test-spike       any sleep in a by-hand spike: a fn of SPIKES that has a
 #                    plain #[ignore] or #[ignore = ...] attribute (a sleep in
 #                    a closure of that fn counts; a nested fn does not). Its
@@ -98,8 +126,13 @@
 #                    watchdog or another). A fixed wait fails the gate: a test
 #                    that stays on real time (real processes, signals or a
 #                    FUSE mount) waits for an event, not for a fixed time
-#   test-unmarked    any other sleep: no reason, an event poll with no
-#                    enclosing loop (mark poll-noloop), with a loop that has
+#   test-busy-wait   a busy loop (see above). It fails the gate: a test runs
+#                    a count of ops or waits for an event, not for a time
+#   test-unmarked    any other sleep or timed wait (for example a recv wait
+#                    that the test passes only at its time limit, as in
+#                    assert!(rx.recv_timeout(D).is_err())): no reason, an
+#                    event poll with no enclosing loop (mark poll-noloop),
+#                    with a loop that has
 #                    no state exit (mark poll-noexit: for example for _ in
 #                    0..3, a while on the time only, or a loop whose only
 #                    break is unconditional or under a time guard) or with
@@ -107,9 +140,9 @@
 #                    done() { break; } sleep }), or the old form
 #                    "// real time: <reason>"
 # "// real time: watchdog: <reason>" marks the real-time bound of an event
-# wait (a recv_timeout of a hang guard, or the bound of a poll loop). It is
-# not a sleep and the gate does not read it; above a sleep it is no reason,
-# and the sleep is test-unmarked.
+# wait (a recv_timeout of a hang guard or of a parked hook). Above a timed
+# wait it is the reason (test-watchdog); above a sleep it is no reason, and
+# the sleep is test-unmarked.
 # SPIKES (the by-hand spikes): a spike is a test with #[ignore] that measures
 # real time and that only a person runs. It is exempt from the gate only when
 # its file and fn are in SPIKES and the fn has the attribute. The attribute
@@ -126,11 +159,13 @@
 #   fixed <tag> <file>:<line>                        (one for each fixed wait)
 #   total prod=<n> test=<n> out-of-scope=<n> bench=<n> <class>=<n> ...
 #         (the counts of the test classes have the labels event-poll=,
-#         fixed-wait=, unmarked= and spike=)
+#         event-wait=, watchdog=, test-clock=, fixed-wait=, busy-wait=,
+#         unmarked= and spike=)
 #
 # Exit code: 0 when complete. 1 when a prod hit is unclassified or awk fails.
-# With --gate, also 1 while a test hit is test-fixed-wait or test-unmarked
-# (test-event-poll and test-spike do not fail it). 2 on a usage error.
+# With --gate, also 1 while a test hit is test-fixed-wait, test-busy-wait or
+# test-unmarked (test-event-poll, test-event-wait, test-watchdog, test-clock
+# and test-spike do not fail it). 2 on a usage error.
 
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.." || exit 2
@@ -195,7 +230,6 @@ crates/storage-engine/src/store[.]rs@now@self[.]0[.]elapsed[(][)]@clock-impl@Sys
 crates/storage-engine/src/store[.]rs@sleep@std::thread::sleep[(]d[)]@clock-impl@SystemClock: the sleep of the system clock
 crates/storage-engine/src/manual_clock[.]rs@settle|sleep@Instant::now[(]|[.]elapsed[(][)]|[.]wait_timeout[(]@clock-impl@ManualClock: the real-time cap of advance and sleep (a hang guard) and its internal condvar waits
 crates/chunk-store/src/sync[.]rs@wait_for@self[.]0[.]wait_for[(]&mut guard[.]g, timeout[)]@primitive@the lock-ranked condvar wrapper: a pass-through wait; its callers are scanned
-crates/chunk-store/src/sync[.]rs@drop|acquire|try_lock@Instant::now[(]|[.]elapsed[(][)]@lock-stats@the lock-stats recorder (feature lock-stats): a real-time measure of lock waits and holds
 crates/slicefs/src/util[.]rs@epoch|ts@SystemTime::now[(]@wall@the wall time of a log or probe line
 crates/slicefs/src/roots[.]rs@read@SystemTime::now[(]@wall@the wall time of a root, a pin or a gc age
 crates/slicefs/src/ctl[.]rs@send@SystemTime::now[(]@wall@the time part of the id of a ctl request (UUIDv7)
@@ -582,6 +616,244 @@ fn waits_for_the_child() {
 }'
   run_case "U2: a loop with no state exit in a fn of UNBOUNDED is test-unmarked" 0 1 test-unmarked
 
+  # R1 to R9: timed waits on a channel in a test (recv_timeout and
+  # recv_deadline with a constant time). A wait that the test passes only
+  # at its time limit is a fixed wait; a wait that fails the test at the
+  # limit waits for an event.
+  fresh
+  fixture crates/slicefs-cli/tests/recv.rs '#[test]
+fn a_create_must_not_end() {
+    let early = done.recv_timeout(Duration::from_millis(300));
+    go.send(()).unwrap();
+    assert!(early.is_err(), "the create waited");
+}'
+  run_case "R1: a recv_timeout that must time out is test-unmarked" 0 1 test-unmarked
+  if grep -q 'crates/slicefs-cli/tests/recv.rs:3' "$t/err-gate"; then
+    echo "ok    R1: the gate names the file and line of the wait"
+  else
+    echo "FAIL  R1: the gate does not name crates/slicefs-cli/tests/recv.rs:3"
+    sed 's/^/      stderr (--gate): /' "$t/err-gate"
+    fails=$((fails + 1))
+  fi
+  fresh
+  fixture crates/slicefs-cli/tests/recv.rs '#[test]
+fn a_submit_blocks() {
+    assert_eq!(
+        rx.recv_timeout(Duration::from_millis(200)),
+        Err(RecvTimeoutError::Timeout),
+        "a submit blocks"
+    );
+}'
+  run_case "R2: a recv_timeout compared with Timeout is test-unmarked" 0 1 test-unmarked
+  fresh
+  fixture crates/slicefs-cli/tests/recv.rs '#[test]
+fn a_deadline_must_pass() {
+    let r = rx.recv_deadline(Instant::now() + LIMIT);
+    assert!(r.is_err());
+}'
+  run_case "R3: a recv_deadline that must time out is test-unmarked" 0 1 test-unmarked
+  fresh
+  fixture crates/slicefs-cli/tests/recv.rs '#[test]
+fn the_job_runs() {
+    rx.recv_timeout(Duration::from_secs(5)).expect("the job ran");
+    let n = rx
+        .recv_timeout(WAIT)
+        .unwrap();
+    let m = rx.recv_deadline(LIMIT)?;
+    assert_eq!(rx.recv_timeout(WAIT), Ok(3), "the third job");
+    let left = limit - t.elapsed();
+    let _ = rx.recv_timeout(left);
+}'
+  run_case "R4: a recv wait that fails the test at its limit is test-event-wait" 0 0 test-event-wait
+  fresh
+  fixture crates/slicefs-cli/tests/recv.rs '#[test]
+fn the_read_ends() {
+    let read = rx.recv_timeout(WAIT);
+    go.send(()).ok();
+    assert!(read.expect("the read ended") == want);
+    let first = event.recv_timeout(LIMIT);
+    assert_eq!(first, Ok("wait"), "the first event");
+}'
+  run_case "R5: a recv wait whose later check fails at the limit is test-event-wait" 0 0 test-event-wait
+  fresh
+  fixture crates/slicefs-cli/tests/recv.rs '#[test]
+fn the_read_ends() {
+    let got = match rx.recv_timeout(WAIT) {
+        Ok(r) => r,
+        Err(e) => {
+            go.send(()).ok();
+            panic!("the read waited: {e:?}");
+        }
+    };
+}'
+  run_case "R6: a match whose Err arm panics is test-event-wait" 0 0 test-event-wait
+  fresh
+  fixture crates/slicefs-cli/tests/recv.rs '#[test]
+fn a_write_waits() {
+    let mut waiting = None;
+    for _ in 0..20 {
+        match rx.recv_timeout(WAIT) {
+            Ok(r) => check(r),
+            Err(_) => {
+                waiting = Some(());
+                break;
+            }
+        }
+    }
+}'
+  run_case "R7: a match whose Err arm goes on is test-unmarked" 0 1 test-unmarked
+  fresh
+  fixture crates/slicefs-cli/tests/recv.rs 'fn hook(go: &Receiver<()>) {
+    // real time: watchdog: the hook goes on by itself after WAIT
+    let _ = go.recv_timeout(WAIT);
+}
+
+fn parker(go: &Receiver<()>) {
+    let _ = go.recv_timeout(WAIT);
+}'
+  run_case "R8: a parked hook is test-watchdog with the mark and test-unmarked with none" 0 1 "test-unmarked test-watchdog"
+  fresh
+  fixture crates/slicefs-cli/tests/recv.rs '#[test]
+fn waits_for_the_load() {
+    for _ in 0..50 {
+        // real time: event poll: the end of the load
+        match rx.recv_timeout(PACE) {
+            Ok(_) => return,
+            Err(_) => {}
+        }
+    }
+    panic!("no end");
+}'
+  run_case "R9: a recv wait as the pause of an event poll is test-event-poll" 0 0 test-event-poll
+
+  # C1 to C4: condvar waits and park_timeout in a test.
+  fresh
+  fixture crates/slicefs-cli/tests/cv.rs '#[test]
+fn waits_300_ms() {
+    let g = m.lock().unwrap();
+    let _ = cv.wait_timeout(g, Duration::from_millis(300)).unwrap();
+    std::thread::park_timeout(Duration::from_millis(300));
+}'
+  run_case "C1: a condvar wait_timeout and a park_timeout with no loop are test-unmarked" 0 1 test-unmarked
+  fresh
+  fixture crates/slicefs-cli/tests/cv.rs '#[test]
+fn waits_for_the_flag() {
+    let t = Instant::now();
+    let mut g = m.lock().unwrap();
+    while !*g && t.elapsed() < LIMIT {
+        // real time: event poll: the flag
+        g = cv.wait_timeout(g, Duration::from_millis(10)).unwrap().0;
+    }
+    while !done() && t.elapsed() < LIMIT {
+        // real time: event poll: the flag
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+}'
+  run_case "C2: a condvar wait or a park in an event poll is test-event-poll" 0 0 test-event-poll
+  fresh
+  fixture crates/slicefs-cli/tests/cv.rs '#[test]
+fn waits_for_the_count() {
+    let g = m.lock().unwrap();
+    let (n, _) = cv.wait_timeout_while(g, Duration::from_secs(5), |n| *n < 4).unwrap();
+}'
+  run_case "C3: a wait_timeout_while has a state predicate: test-event-wait" 0 0 test-event-wait
+  fresh
+  fixture crates/storage-engine/tests/cv.rs 'fn sleep_on(cv: &Condvar, g: Guard, scope: &SliceScope, left: Duration) {
+    let _ = cv.wait_timeout(g, scope.slice(left)).unwrap();
+}'
+  run_case "C4: a condvar wait whose time the clock gives is test-clock" 0 0 test-clock
+
+  # T1 to T3: a tokio timeout in a test.
+  fresh
+  fixture crates/storage-s3/tests/late.rs 'use tokio::time::timeout;
+
+#[tokio::test]
+async fn a_call_must_not_end() {
+    let r = timeout(Duration::from_millis(300), call()).await;
+    assert!(r.is_err());
+    let s = tokio::time::timeout(Duration::from_millis(300), call()).await;
+    assert!(s.is_err());
+}'
+  run_case "T1: a tokio timeout on real time that must time out is test-unmarked" 0 1 test-unmarked
+  fresh
+  fixture crates/storage-s3/tests/late.rs '#[tokio::test]
+async fn a_call_ends() {
+    tokio::time::timeout(LIMIT, call()).await.expect("the call ended");
+}'
+  run_case "T2: a tokio timeout that fails the test at its limit is test-event-wait" 0 0 test-event-wait
+  fresh
+  fixture crates/storage-s3/tests/late.rs '#[tokio::test(start_paused = true)]
+async fn a_call_must_not_end() {
+    let r = tokio::time::timeout(Duration::from_secs(30), call()).await;
+    assert!(r.is_err());
+}'
+  run_case "T3: a tokio timeout on paused time is test-clock" 0 0 test-clock
+
+  # B1 to B4: a loop that only the time ends is a busy loop. A loop with a
+  # state exit, and a for loop that times its passes, are not.
+  fresh
+  fixture crates/slicefs-cli/tests/busy.rs '#[test]
+fn spins_200_ms() {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(200) {}
+}'
+  run_case "B1: a while on the time only is test-busy-wait" 0 1 test-busy-wait
+  if grep -q 'crates/slicefs-cli/tests/busy.rs:4' "$t/err-gate"; then
+    echo "ok    B1: the gate names the file and line of the loop"
+  else
+    echo "FAIL  B1: the gate does not name crates/slicefs-cli/tests/busy.rs:4"
+    sed 's/^/      stderr (--gate): /' "$t/err-gate"
+    fails=$((fails + 1))
+  fi
+  fresh
+  fixture crates/slicefs-cli/tests/busy.rs '#[test]
+fn works_for_1_s() {
+    let end = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < end {
+        work();
+    }
+    let t = Instant::now();
+    loop {
+        work();
+        if t.elapsed() > LIMIT {
+            break;
+        }
+    }
+}'
+  run_case "B2: a loop of work that only the time ends is test-busy-wait" 0 1 test-busy-wait
+  fresh
+  fixture crates/slicefs-cli/tests/busy.rs '#[test]
+fn spins_until_the_flag() {
+    let t = Instant::now();
+    while !done() {
+        assert!(t.elapsed() < LIMIT, "the flag");
+        std::thread::yield_now();
+    }
+    for _ in 0..50 {
+        let t0 = Instant::now();
+        work();
+        slowest = slowest.max(t0.elapsed());
+    }
+    rx.recv_timeout(WAIT).expect("the end");
+}'
+  run_case "B3: a spin with a state exit and a timed for are no busy loop" 0 0 test-event-wait
+  fresh
+  fixture crates/slicefs/src/work.rs 'pub fn add(a: u32) -> u32 {
+    a + 1
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn spins() {
+        let t = std::time::Instant::now();
+        while t.elapsed() < LIMIT {
+            std::hint::spin_loop();
+        }
+    }
+}'
+  run_case "B4: a busy loop in a test region of prod code is test-busy-wait" 0 1 test-busy-wait
+
   # F: a test sleep with no reason; the gate names its file and line.
   fresh
   fixture crates/storage-engine/tests/pause.rs '#[test]
@@ -742,7 +1014,8 @@ function strip(s) {
 function what(s) {
   gsub(/(^|[^A-Za-z0-9_])fn[ \t]+sleep[ \t]*[(]/, " fn _(", s)
   if (s ~ /thread::sleep[(]|time::sleep[(]|(^|[^A-Za-z0-9_.:])sleep[(]/) return "sleep"
-  if (s ~ /recv_timeout[(]|[.]wait_timeout[(]|[.]wait_for[(]|wait_timeout_while[(]|park_timeout[(]|recv_deadline[(]/) return "wait"
+  if (s ~ /recv_timeout[(]|[.]wait_timeout[(]|[.]wait_for[(]|wait_timeout_while[(]|park_timeout[(]|recv_deadline[(]|time::timeout[(]/) return "wait"
+  if (TT && s ~ /(^|[^A-Za-z0-9_.:])timeout[(]/) return "wait"
   if (s ~ /SystemTime::now[(]/) return "wall"
   if (s ~ /Instant::now[(]/) return "now"
   if (s ~ /[.]elapsed[(][)]/) return "elapsed"
@@ -861,6 +1134,178 @@ function loopexit(h, q,    j, k, s, hdr, c, n, P, state, bound, skip) {
   if (!bound) return "poll-nobound"
   return "poll"
 }
+# The form of a timed wait on the stripped line s of a test: recv (a
+# recv_timeout or recv_deadline of a channel), condvar (a wait_timeout of a
+# condvar), pred (a wait_timeout_while: it has a state predicate), park (a
+# park_timeout), tokio (a tokio timeout), or "" for a form that the gate does
+# not read in a test (a wait_for, which is also the name of test helpers).
+function waitform(s) {
+  if (s ~ /recv_timeout[(]|recv_deadline[(]/) return "recv"
+  if (s ~ /wait_timeout_while[(]/) return "pred"
+  if (s ~ /[.]wait_timeout[(]/) return "condvar"
+  if (s ~ /park_timeout[(]/) return "park"
+  if (s ~ /time::timeout[(]/ || (TT && s ~ /(^|[^A-Za-z0-9_.:])timeout[(]/)) return "tokio"
+  return ""
+}
+# The text between the ( after the first name of the ERE n on the stripped
+# line s and its closing ), or "?" when the call does not close on the line.
+function callarg(s, n,    rest, d, k, ch) {
+  if (!match(s, n "[(]")) return "?"
+  rest = substr(s, RSTART + RLENGTH)
+  d = 1
+  for (k = 1; k <= length(rest); k++) {
+    ch = substr(rest, k, 1)
+    if (ch == "(") d++
+    else if (ch == ")") {
+      d--
+      if (d == 0) return substr(rest, 1, k - 1)
+    }
+  }
+  return "?"
+}
+# 1 when the text a is a constant time: a Duration::from_* of a number, a
+# Duration::ZERO or MAX, or the name of a const (upper case), also after
+# "Instant::now() +" (a deadline of recv_deadline). A call that does not
+# close on its line ("?") counts as a constant, so it is read.
+function constdur(a) {
+  if (a == "?") return 1
+  gsub(/^[ \t]+|[ \t]+$/, "", a)
+  sub(/^((std::)?time::)?Instant::now[(][)][ \t]*[+][ \t]*/, "", a)
+  if (a ~ /^((std::)?time::)?Duration::from_[a-z0-9_]+[(][ \t]*[0-9_.]+[ \t]*[)]$/) return 1
+  if (a ~ /^((std::)?time::)?Duration::(ZERO|MAX)$/) return 1
+  if (a ~ /^([A-Za-z_][A-Za-z0-9_]*::)*[A-Z][A-Z0-9_]*$/) return 1
+  return 0
+}
+# 1 when the timed wait at line i fails the test at its time limit, so the
+# test goes on only on the event. The text t is the wait call to the end of
+# its statement (a line that ends with ;, { or }, at most 8 lines). One of:
+# - t has .expect(, .unwrap( or .unwrap_or_else(, or a ?;
+# - the line has assert_eq!( and t compares the result with Ok(;
+# - the statement is let NAME = ...; and a later line of the same fn has
+#   NAME.expect(, NAME.unwrap(, NAME.unwrap_or_else( or assert_eq!(NAME, Ok(;
+# - the statement is a match on the wait, and each arm on Err or _ has
+#   panic!, unreachable! or abort( (matcharms).
+function failsat(i, n,    t, j, e, name) {
+  t = S[i]
+  if (match(t, n "[(]")) t = substr(t, RSTART)
+  for (e = i; e < i + 8 && e < NR && t !~ /[;{}][ \t]*$/; ) {
+    e++
+    t = t " " S[e]
+  }
+  if (t ~ /[.](expect|unwrap|unwrap_or_else)[(]|[)][ \t]*([.]await[ \t]*)?[?]/) return 1
+  if (S[i] ~ /assert_eq![(]/ && t ~ /[)][ \t]*,[ \t]*Ok[(]/) return 1
+  if (S[i] ~ /(^|[^A-Za-z0-9_])match[ \t]/ && t ~ /[{][ \t]*$/ && matcharms(e)) return 1
+  if (match(S[i], /^[ \t]*let[ \t]+(mut[ \t]+)?[A-Za-z_][A-Za-z0-9_]*[ \t]*=/)) {
+    name = substr(S[i], RSTART, RLENGTH)
+    sub(/^[ \t]*let[ \t]+(mut[ \t]+)?/, "", name)
+    sub(/[ \t]*=$/, "", name)
+    if (name == "_") return 0
+    for (j = e + 1; j <= NR && FN[j] == FN[i]; j++) {
+      if (S[j] ~ ("(^|[^A-Za-z0-9_.])" name "[.](expect|unwrap|unwrap_or_else)[(]")) return 1
+      if (S[j] ~ ("assert_eq![(][ \t]*" name "[ \t]*,[ \t]*Ok[(]")) return 1
+    }
+  }
+  return 0
+}
+# 1 when the match whose body the line q opens has an arm on Err or _ and
+# each such arm (its line and the deeper lines below it) has panic!,
+# unreachable! or abort(.
+function matcharms(q,    j, arm, txt, seen) {
+  seen = 0; arm = 0; txt = ""
+  for (j = q + 1; j <= NR + 1; j++) {
+    if (j <= NR && S[j] ~ /^[ \t]*$/) continue
+    if (j > NR || D[j] <= D[q] + 1) {
+      if (arm) {
+        if (txt !~ /panic![(]|unreachable![(]|abort[(]/) return 0
+        seen = 1
+      }
+      if (j > NR || D[j] <= D[q]) break
+      arm = (S[j] ~ /=>/ && S[j] ~ /^[ \t]*(Err[(]|_[ \t]*=>|[A-Za-z_:]*Err)/)
+      txt = S[j]
+      continue
+    }
+    txt = txt " " S[j]
+  }
+  return seen
+}
+# The mark of a timed wait at line i of a test that has no "// real time:"
+# line, from its form w (see waitform):
+#   clock   a condvar wait with .slice( on its line: the clock gives its time
+#   paused  a tokio timeout in a file that pauses tokio time (start_paused or
+#           time::pause()): the time is virtual
+#   event   a wait that ends on the event and has a time limit: a pred wait,
+#           or a recv or tokio wait whose statement fails the test at the
+#           limit (failsat)
+#   var     a recv wait whose time is not a constant: not read
+#   none    any other wait: no reason
+function waitmark(i, w,    n) {
+  if (w == "condvar") return (S[i] ~ /[.]wait_timeout[(].*[.]slice[(]/) ? "clock" : "none"
+  if (w == "pred") return "event"
+  if (w == "park") return "none"
+  if (w == "tokio" && TP) return "paused"
+  n = (w == "tokio") ? "timeout" : "(recv_timeout|recv_deadline)"
+  if (w == "recv" && !constdur(callarg(S[i], n))) return "var"
+  return failsat(i, n) ? "event" : "none"
+}
+# The loop that encloses line i, or whose header line i is: sets LH (the
+# first header line) and LQ (the line that opens the body). 0 when no loop
+# encloses line i in its fn.
+function encloop(i,    cur, q, s, h) {
+  if (isloop(S[i])) {
+    if (S[i] ~ /[{]/) {
+      LH = i; LQ = i
+      return 1
+    }
+    for (q = i + 1; q <= NR && q <= i + 8; q++) {
+      if (S[q] ~ /^[ \t]*$/) continue
+      if (D[q] != D[i]) break
+      if (S[q] ~ /^[ \t]*[{][ \t]*$/) {
+        LH = i; LQ = q
+        return 1
+      }
+      if (S[q] ~ /[;}][ \t]*$/) break
+    }
+  }
+  cur = D[i]
+  for (q = i - 1; q >= 1 && cur > 0; q--) {
+    s = S[q]
+    if (s ~ /^[ \t]*$/ || D[q] >= cur) continue
+    if (s ~ /^[ \t]*[{][ \t]*$/) {
+      for (h = q - 1; h >= 1; h--) {
+        if (S[h] ~ /^[ \t]*$/) continue
+        if (D[h] != D[q] || S[h] ~ /[;{}][ \t]*$/ || word(S[h], "fn")) break
+        if (isloop(S[h])) {
+          LH = h; LQ = q
+          return 1
+        }
+      }
+    }
+    if (isloop(s)) {
+      LH = q; LQ = q
+      return 1
+    }
+    if (word(s, "fn")) return 0
+    cur = D[q]
+  }
+  return 0
+}
+# 1 when the time read at line i of a test is the first time read of a busy
+# loop: a while or loop (not a for: a for counts passes) that encloses it,
+# with no sleep and no timed wait in it, and with no state exit (loopexit
+# gives poll-noexit), so only the time ends it. Such a loop spins for a
+# fixed time. One hit for each loop.
+function busy(i,    j, hdr, k) {
+  if (!encloop(i)) return 0
+  if (LH in BUSYSEEN) return 0
+  hdr = ""
+  for (k = LH; k <= LQ; k++) hdr = hdr " " S[k]
+  if (word(hdr, "for") && !word(hdr, "while") && !word(hdr, "loop")) return 0
+  for (j = LQ + 1; j <= NR && D[j] > D[LQ]; j++)
+    if (what(S[j]) == "sleep" || what(S[j]) == "wait") return 0
+  if (loopexit(LH, LQ) != "poll-noexit") return 0
+  BUSYSEEN[LH] = 1
+  return 1
+}
 { L[NR] = $0 }
 END {
   depth = 0; armed = 0; intest = 0; tstart = 0; sawopen = 0; sp = 0; ignarm = 0
@@ -870,6 +1315,8 @@ END {
     cmt = (line ~ /^[ \t]*\/\//)
     s = strip(line)
     S[i] = (cmt ? "" : s)
+    if (!cmt && s ~ /use[ \t]+tokio::time::/ && word(s, "timeout")) TT = 1
+    if (!cmt && s ~ /start_paused|time::pause[(]/) TP = 1
     isattr = (!cmt && s ~ /^[ \t]*#\[/)
     if (isattr) {
       if (s ~ /#\[cfg\((all\()?test[,)]/ && !intest) armed = 1
@@ -910,7 +1357,18 @@ END {
     w = what(S[i])
     if (w == "") continue
     k = (TI[i] ? tkind : kind)
-    if ((TI[i] || testfile) && w != "sleep") continue
+    form = ""
+    if (TI[i] || testfile) {
+      if (w == "wall") continue
+      if (w == "now" || w == "elapsed") {
+        if (!busy(i)) continue
+        w = "busy"
+      }
+      if (w == "wait") {
+        form = waitform(S[i])
+        if (form == "") continue
+      }
+    }
     mark = "-"
     if (TI[i] || testfile) {
       mark = "none"
@@ -925,9 +1383,14 @@ END {
           sub(/^fixed wait [(]/, "", tag)
           sub(/[)].*$/, "", tag)
           mark = "fixed:" tag
+        } else if (c ~ /^watchdog:[ \t]*[^ \t]/ && w == "wait") {
+          mark = "watchdog"
         }
         break
       }
+      if (w == "busy") mark = "busy"
+      else if (w == "wait" && mark == "none") mark = waitmark(i, form)
+      if (mark == "var") continue
     }
     x = L[i]
     gsub(/\t/, " ", x)
@@ -999,6 +1462,10 @@ $1 == "raw" {
   } else if (kind == "test") {
     cls = "test-unmarked"
     if (mark == "poll") cls = "test-event-poll"
+    else if (mark == "event") cls = "test-event-wait"
+    else if (mark == "watchdog") cls = "test-watchdog"
+    else if (mark == "clock" || mark == "paused") cls = "test-clock"
+    else if (mark == "busy") cls = "test-busy-wait"
     else if (mark == "poll-nobound" && ((file SUBSEP fn) in UBK)) {
       cls = "test-event-poll"; UBHITS[UBK[file SUBSEP fn]]++
     }
@@ -1016,10 +1483,11 @@ END {
   for (x = 1; x <= ns; x++) printf "spike\t%s\t%s\t%d\t%s\n", SPFILE[x], SPFN[x], SPHITS[x], SPWHY[x]
   for (x = 1; x <= nu; x++) printf "unbounded\t%s\t%s\t%d\t%s\n", UBFILE[x], UBFN[x], UBHITS[x], UBWHY[x]
   for (x = 1; x <= NFX; x++) printf "fixed\t%s\t%s\n", FXTAG[x], FXLOC[x]
-  printf "counts\tprod=%d\ttest=%d\tout-of-scope=%d\tbench=%d\tclock=%d\tclock-impl=%d\tprimitive=%d\twall=%d\tother-process=%d\tlock-stats=%d\tunclassified=%d\tevent-poll=%d\tfixed-wait=%d\tunmarked=%d\tspike=%d\n",
+  printf "counts\tprod=%d\ttest=%d\tout-of-scope=%d\tbench=%d\tclock=%d\tclock-impl=%d\tprimitive=%d\twall=%d\tother-process=%d\tunclassified=%d\tevent-poll=%d\tevent-wait=%d\twatchdog=%d\ttest-clock=%d\tfixed-wait=%d\tbusy-wait=%d\tunmarked=%d\tspike=%d\n",
     CNT["prod"], CNT["test"], CNT["out-of-scope"], CNT["bench"], CNT["clock"], CNT["clock-impl"],
-    CNT["primitive"], CNT["wall"], CNT["other-process"], CNT["lock-stats"], CNT["unclassified"],
-    CNT["test-event-poll"], CNT["test-fixed-wait"], CNT["test-unmarked"], CNT["test-spike"]
+    CNT["primitive"], CNT["wall"], CNT["other-process"], CNT["unclassified"],
+    CNT["test-event-poll"], CNT["test-event-wait"], CNT["test-watchdog"], CNT["test-clock"],
+    CNT["test-fixed-wait"], CNT["test-busy-wait"], CNT["test-unmarked"], CNT["test-spike"]
   if (bad) exit 1
 }
 CLASS_END
@@ -1087,9 +1555,15 @@ if [ "$GATE" = 1 ] && [ "$NFIX" -gt 0 ]; then
   awk -F"$TAB" '$1 == "hit" && $2 == "test" && $4 == "test-fixed-wait" { print "  " $3 " fn " $5 }' "$SCR/classed" >&2
   RC=1
 fi
+NBUSY=$(awk -F"$TAB" '$1 == "hit" && $2 == "test" && $4 == "test-busy-wait"' "$SCR/classed" | wc -l | tr -d ' ')
+if [ "$GATE" = 1 ] && [ "$NBUSY" -gt 0 ]; then
+  echo "time-inventory: gate: $NBUSY busy loop(s) that only the time ends; run a count of ops or wait for an event (VT-03):" >&2
+  awk -F"$TAB" '$1 == "hit" && $2 == "test" && $4 == "test-busy-wait" { print "  " $3 " fn " $5 }' "$SCR/classed" >&2
+  RC=1
+fi
 NUNM=$(awk -F"$TAB" '$1 == "hit" && $2 == "test" && $4 == "test-unmarked"' "$SCR/classed" | wc -l | tr -d ' ')
 if [ "$GATE" = 1 ] && [ "$NUNM" -gt 0 ]; then
-  echo "time-inventory: gate: $NUNM test sleep(s) with no reason (see the classes of test hits in the header):" >&2
+  echo "time-inventory: gate: $NUNM test sleep(s) or timed wait(s) with no reason (see the classes of test hits in the header):" >&2
   awk -F"$TAB" '$1 == "hit" && $2 == "test" && $4 == "test-unmarked" { print "  " $3 " fn " $5 }' "$SCR/classed" >&2
   RC=1
 fi

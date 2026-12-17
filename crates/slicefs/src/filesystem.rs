@@ -392,6 +392,10 @@ pub enum Pause {
     /// A size change found the stripe of its inode held by another request,
     /// before it waits for that stripe. It holds no lock.
     SizeStripeWait,
+    /// A create, mkdir, mknod or symlink (`new_entry`) found a stripe of
+    /// the parent or of the new inode held by another request, before it
+    /// waits for the stripes. It holds no lock.
+    EntryStripeWait,
     /// A setattr of other fields (or another `with_inode_locked` call)
     /// holds the stripe and has read the cell map, before it locks a cell.
     FieldsStriped,
@@ -553,17 +557,19 @@ struct FileCell {
 }
 
 impl FileCell {
-    fn new(ino: u64) -> Self {
-        Self::make(ino, false)
+    /// A cell whose lock is timed (`lock-stats`) on `clock`, the clock of
+    /// the store.
+    fn new(ino: u64, clock: &Arc<dyn storage_engine::Clock>) -> Self {
+        Self::make(ino, false, clock)
     }
 
     /// The cell of a size change of a closed file (case B of
     /// `setattr_size_logged`).
-    fn transient(ino: u64) -> Self {
-        Self::make(ino, true)
+    fn transient(ino: u64, clock: &Arc<dyn storage_engine::Clock>) -> Self {
+        Self::make(ino, true, clock)
     }
 
-    fn make(ino: u64, transient: bool) -> Self {
+    fn make(ino: u64, transient: bool, clock: &Arc<dyn storage_engine::Clock>) -> Self {
         let state = CellState {
             file: OpenFileState::new(ino),
             write_handles: 0,
@@ -575,7 +581,7 @@ impl FileCell {
         FileCell {
             ino,
             transient,
-            state: sync::Mutex::new_keyed(Rank::Cell, ino, state).timed(Site::FileCell),
+            state: sync::Mutex::new_keyed(Rank::Cell, ino, state).timed(Site::FileCell, clock),
             dirty: AtomicUsize::new(0),
             stream: AtomicBool::new(true),
             last_write: AtomicU64::new(0),
@@ -707,6 +713,9 @@ impl CellGuard<'_> {
         // The clock of the request deadline, else the clock of the file
         // system (in a mount they are the same).
         let clock = crate::request::deadline().map_or_else(|| Arc::clone(&self.ctl.clock), |d| Arc::clone(d.clock()));
+        // A test sees this request in the wait (`test_step_waiters`).
+        let ctl = self.ctl;
+        let _waiting = self.stepping.is_some().then(|| Waiting::enter(&ctl.step_waiters));
         let mut since: Option<(Arc<AtomicU64>, Duration)> = None;
         while let Some(token) = self.stepping.clone() {
             if crate::request::expired() {
@@ -835,15 +844,23 @@ const CELL_SHARDS: usize = 16;
 /// `ino -> Arc<FileCell>` in `CELL_SHARDS` shards. A shard lock is held only
 /// to find, add or remove an `Arc`, never while a cell is locked by the
 /// same caller, except to remove a retired cell (cell rank, then shard rank).
-struct CellMap([sync::Mutex<HashMap<u64, Arc<FileCell>>>; CELL_SHARDS]);
+/// The locks of the map and of its cells are timed (`lock-stats`) on
+/// `clock`, the clock of the store.
+struct CellMap {
+    shards: [sync::Mutex<HashMap<u64, Arc<FileCell>>>; CELL_SHARDS],
+    clock: Arc<dyn storage_engine::Clock>,
+}
 
 impl CellMap {
-    fn new() -> Self {
-        CellMap(std::array::from_fn(|_| sync::Mutex::new(Rank::Short, HashMap::new()).timed(Site::CellMap)))
+    fn new(clock: &Arc<dyn storage_engine::Clock>) -> Self {
+        CellMap {
+            shards: std::array::from_fn(|_| sync::Mutex::new(Rank::Short, HashMap::new()).timed(Site::CellMap, clock)),
+            clock: Arc::clone(clock),
+        }
     }
 
     fn shard(&self, ino: u64) -> &sync::Mutex<HashMap<u64, Arc<FileCell>>> {
-        &self.0[(ino % CELL_SHARDS as u64) as usize]
+        &self.shards[(ino % CELL_SHARDS as u64) as usize]
     }
 
     fn get(&self, ino: u64) -> Option<Arc<FileCell>> {
@@ -851,7 +868,7 @@ impl CellMap {
     }
 
     fn get_or_insert(&self, ino: u64) -> Arc<FileCell> {
-        Arc::clone(self.shard(ino).lock().entry(ino).or_insert_with(|| Arc::new(FileCell::new(ino))))
+        Arc::clone(self.shard(ino).lock().entry(ino).or_insert_with(|| Arc::new(FileCell::new(ino, &self.clock))))
     }
 
     /// Add `cell` if the map has no cell of its inode; false if it has one.
@@ -874,7 +891,7 @@ impl CellMap {
 
     /// Every cell, collected shard by shard (one shard lock at a time).
     fn all(&self) -> Vec<Arc<FileCell>> {
-        self.0.iter().flat_map(|sh| sh.lock().values().cloned().collect::<Vec<_>>()).collect()
+        self.shards.iter().flat_map(|sh| sh.lock().values().cloned().collect::<Vec<_>>()).collect()
     }
 }
 
@@ -969,6 +986,12 @@ pub(crate) struct FlushCtl {
     pub(crate) empty_pass: raw::atomic::AtomicBool,
     /// Writers in a throttle wait now.
     pub(crate) throttled_now: raw::atomic::AtomicUsize,
+    /// Requests that wait now for a step in flight of another request
+    /// (`CellGuard::wait_step`).
+    pub(crate) step_waiters: raw::atomic::AtomicUsize,
+    /// Requests that wait now for a cell lock that another request holds
+    /// (`lock_cell`).
+    pub(crate) cell_waiters: raw::atomic::AtomicUsize,
     pub(crate) passes: AtomicU64,
     pub(crate) steps: AtomicU64,
     pub(crate) published: AtomicU64,
@@ -1004,6 +1027,8 @@ impl FlushCtl {
             clock,
             empty_pass: raw::atomic::AtomicBool::new(false),
             throttled_now: raw::atomic::AtomicUsize::new(0),
+            step_waiters: raw::atomic::AtomicUsize::new(0),
+            cell_waiters: raw::atomic::AtomicUsize::new(0),
             passes: AtomicU64::new(0),
             steps: AtomicU64::new(0),
             published: AtomicU64::new(0),
@@ -1210,6 +1235,23 @@ impl<'a> ExclusiveWait<'a> {
 }
 
 impl Drop for ExclusiveWait<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Counts a request in a wait (`FlushCtl::step_waiters`,
+/// `FlushCtl::cell_waiters`) until it is dropped (every exit of the wait).
+struct Waiting<'a>(&'a raw::atomic::AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn enter(n: &'a raw::atomic::AtomicUsize) -> Self {
+        n.fetch_add(1, Ordering::Relaxed);
+        Waiting(n)
+    }
+}
+
+impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
@@ -1540,13 +1582,13 @@ impl SliceFsFilesystem {
             meta: Arc::new(meta),
             io,
             content,
-            cells: CellMap::new(),
+            cells: CellMap::new(&clock),
             dirty_total: AtomicUsize::new(0),
-            readers: sync::Mutex::new(Rank::Short, HashMap::new()).timed(Site::Readers),
+            readers: sync::Mutex::new(Rank::Short, HashMap::new()).timed(Site::Readers, &clock),
             cold_reader_opens: AtomicU64::new(0),
-            handles: sync::Mutex::new(Rank::Short, HandleTable::default()).timed(Site::Handles),
+            handles: sync::Mutex::new(Rank::Short, HandleTable::default()).timed(Site::Handles, &clock),
             dir_cursors: sync::Mutex::new(Rank::Short, HashMap::new()),
-            ns: NamespaceLocks::new(),
+            ns: NamespaceLocks::with_clock(&clock),
             next_fh: AtomicU64::new(0),
             store_path,
             read_only: false,
@@ -1813,6 +1855,18 @@ impl SliceFsFilesystem {
     /// Test hook: the writers in a throttle wait now.
     pub fn test_throttled_now(&self) -> usize {
         self.flush_ctl.throttled_now.load(Ordering::Relaxed)
+    }
+
+    /// Test hook: the requests that wait now for a step in flight of another
+    /// request (with the cell released).
+    pub fn test_step_waiters(&self) -> usize {
+        self.flush_ctl.step_waiters.load(Ordering::Relaxed)
+    }
+
+    /// Test hook: the requests that wait now for a cell lock that another
+    /// request holds.
+    pub fn test_cell_waiters(&self) -> usize {
+        self.flush_ctl.cell_waiters.load(Ordering::Relaxed)
     }
 
     /// Test hook: true while a flusher loop runs.
@@ -2104,11 +2158,17 @@ impl SliceFsFilesystem {
     }
 
     fn lock_cell<'a>(&'a self, cell: &'a FileCell) -> CellGuard<'a> {
+        // A cell that another request holds is a wait: a test sees it
+        // (`test_cell_waiters`).
+        let state = cell.state.try_lock().unwrap_or_else(|| {
+            let _waiting = Waiting::enter(&self.flush_ctl.cell_waiters);
+            cell.state.lock()
+        });
         CellGuard {
             total: &self.dirty_total,
             ctl: &self.flush_ctl,
             cell,
-            state: Some(cell.state.lock()),
+            state: Some(state),
             notes: Vec::new(),
             no_drop_hook: false,
             at_cap: false,
@@ -3618,7 +3678,14 @@ impl SliceFsFilesystem {
     /// create is counted.
     fn new_entry(&self, parent: u64, name: &str, at: Option<u64>, meta: &InodeMeta) -> Result<(u64, NsGuard<'_>), i32> {
         let ino = new_inode(&self.meta, at, meta).map_err(|e| meta_error_to_errno(&e))?;
-        let ns = self.ns.lock(&[parent, ino]);
+        // A held stripe is a wait: the pause point shows it to a test.
+        let ns = match self.ns.try_lock(&[parent, ino]) {
+            Some(ns) => ns,
+            None => {
+                self.pause(Pause::EntryStripeWait);
+                self.ns.lock(&[parent, ino])
+            }
+        };
         let linked = self.live_dir(parent).and_then(|()| self.meta.link(parent, name, ino).map_err(|e| meta_error_to_errno(&e)));
         if let Err(e) = linked {
             if let Err(d) = self.meta.delete_inode(ino) {
@@ -4881,7 +4948,7 @@ impl SliceFsFilesystem {
             if self.meta.get_inode(ino).is_err() {
                 return Err(libc::ENOENT);
             }
-            let cell = Arc::new(FileCell::transient(ino));
+            let cell = Arc::new(FileCell::transient(ino, &self.cells.clock));
             let mut g = self.lock_cell(&cell);
             if !self.cells.insert_new(&cell) {
                 drop(g);
@@ -6326,7 +6393,7 @@ mod tests {
     fn wait_step_ends_at_the_request_deadline() {
         let (fs, _dir) = fresh_fs();
         fs.test_set_step_wait(Duration::from_secs(3600));
-        let cell = FileCell::new(5);
+        let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
         let mut g = fs.lock_cell(&cell);
         g.stepping = Some(StepToken::default());
         {
@@ -6357,7 +6424,7 @@ mod tests {
         let manual = storage_engine::ManualClock::new();
         let fs = fs_on(&dir, manual.clone());
         fs.test_set_step_wait(Duration::from_secs(3600));
-        let cell = FileCell::new(5);
+        let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
@@ -8181,10 +8248,11 @@ mod tests {
             let (seen, msg, go) = match at {
                 Pause::SizeClaimed => (&s_seen, "s-claimed", &go_s_rx),
                 Pause::FieldsStriped => (&f_seen, "f-armed", &go_f_rx),
-                Pause::SizeStripeWait | Pause::CommitGateWait | Pause::CommitGateReleased => return,
+                Pause::SizeStripeWait | Pause::EntryStripeWait | Pause::CommitGateWait | Pause::CommitGateReleased => return,
             };
             if !seen.swap(true, Ordering::SeqCst) {
                 hook_tx.lock().unwrap().send(msg).unwrap();
+                // real time: watchdog: the hook goes on by itself after WAIT, so a test that fails does not hang
                 let _ = go.lock().unwrap().recv_timeout(WAIT);
             }
         })));
@@ -8197,6 +8265,7 @@ mod tests {
             let s = sc.spawn(move || {
                 fs.setattr_size_logged(ino, 1024, &mut |op| {
                     tx_s.send("s-at-log").unwrap();
+                    // real time: watchdog: the log goes on by itself after WAIT, so a test that fails does not hang
                     let _ = go_2_rx.recv_timeout(WAIT);
                     records.lock().unwrap().push(op);
                 })
@@ -8213,9 +8282,14 @@ mod tests {
             go_s.send(()).unwrap();
             next("s-at-log");
             go_f.send(()).unwrap();
-            // Before the fix the fields call ends here; after it, it waits
-            // for the transient cell (the wait times out, which is fine).
-            let _ = rx.recv_timeout(Duration::from_secs(1));
+            // Before the fix the fields call ends here ("f-done"); after it,
+            // it waits for the transient cell. The test goes on at either
+            // event, not after a fixed time.
+            let t = Instant::now();
+            while fs.test_cell_waiters() == 0 && rx.try_recv().is_err() {
+                assert!(t.elapsed() < WAIT, "the fields call neither ended nor waited for the cell");
+                std::thread::yield_now();
+            }
             go_2.send(()).unwrap();
             assert_eq!(s.join().unwrap(), Ok(()));
             assert!(f.join().unwrap().is_ok());
