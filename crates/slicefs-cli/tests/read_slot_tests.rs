@@ -358,3 +358,71 @@ fn the_pools_line_shows_the_slots() {
         assert!(line[slots..].contains(part), "{part}: {line}");
     }
 }
+
+/// The file system that [`LockProbe`] asks (set only during
+/// `no_buffer_is_freed_under_the_readers_lock`).
+static PROBED: std::sync::atomic::AtomicPtr<SliceFsFilesystem> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// A pool that counts the buffers given back while the readers map of
+/// [`PROBED`] is locked.
+struct LockProbe {
+    inner: storage_engine::ByteClasses,
+    under_lock: std::sync::atomic::AtomicU64,
+}
+
+impl storage_engine::Shrink for LockProbe {
+    fn name(&self) -> &'static str {
+        "lock probe"
+    }
+
+    fn shrink_to(&self, keep: usize) -> usize {
+        self.inner.shrink_to(keep)
+    }
+}
+
+impl storage_engine::BufferPool for LockProbe {
+    fn take(&self, min_len: usize) -> Vec<u8> {
+        self.inner.take(min_len)
+    }
+
+    fn give(&self, buf: Vec<u8>) {
+        let fs = PROBED.load(Ordering::SeqCst);
+        // SAFETY: the test sets the pointer to a file system that lives on
+        // its stack and clears it before that file system drops.
+        if !fs.is_null() && !unsafe { &*fs }.test_readers_unlocked() {
+            self.under_lock.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.give(buf)
+    }
+
+    fn stats(&self) -> storage_engine::BufferStats {
+        self.inner.stats()
+    }
+}
+
+/// Review IN-02 of plan 55-07: a buffer of a slot is never freed while the
+/// readers map is locked (every READ takes that lock). 65 files read with no
+/// open handle keep their slots; the READ of the 65th empties the full map,
+/// which drops 64 slot owners and gives their buffers back. Before, that
+/// ran under the map lock.
+#[test]
+fn no_buffer_is_freed_under_the_readers_lock() {
+    let dir = TempDir::new().unwrap();
+    let probe = Arc::new(LockProbe {
+        inner: storage_engine::ByteClasses::new("probe", &storage_engine::BUFFER_CLASSES, storage_engine::DEFAULT_BUFFER_BYTES),
+        under_lock: std::sync::atomic::AtomicU64::new(0),
+    });
+    let buffers = Buffers::with_slots(probe.clone(), Arc::new(storage_engine::Slots::new(storage_engine::DEFAULT_SLOT_BYTES)));
+    let (fs, cs) = new_fs(dir.path(), ChunkProfile::DEFAULT, buffers);
+    let data = noise(8 * KIB, 21);
+    let inos: Vec<u64> = (0..65).map(|i| put(&fs, &format!("f{i}"), &data)).collect();
+    fs.meta().commit().unwrap();
+    PROBED.store(&fs as *const SliceFsFilesystem as *mut SliceFsFilesystem, Ordering::SeqCst);
+    for &ino in &inos {
+        assert!(read(&fs, ino, 0, SMALL) == data[..SMALL]);
+    }
+    PROBED.store(std::ptr::null_mut(), Ordering::SeqCst);
+    let st = slot_stats(&cs);
+    assert_eq!(st.held, 1, "the 65th READ emptied the map: {st}");
+    assert_eq!(probe.under_lock.load(Ordering::SeqCst), 0, "buffers given back while the readers map was locked");
+}

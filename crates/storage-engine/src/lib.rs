@@ -45,7 +45,7 @@ pub use error::{Error, Result};
 pub use fetch::Fetched;
 pub use liveness::{Alive, HostIds, Verdict, judge};
 pub use object_core::ObjectId;
-pub use pools::{BufferPool, BufferStats, ByteClasses, NoBuffers, Poison, POISON, PooledBuf};
+pub use pools::{BufferPool, BufferStats, ByteClasses, NoBuffers, Poison, POISON, PooledBuf, Shrink};
 pub use pack::{object_id, BIG_OBJECT};
 pub use pack::{Origin, Table, key_of, read_table};
 /// The check of an object where it lies: for the read path and its tests.

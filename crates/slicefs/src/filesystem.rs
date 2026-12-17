@@ -3408,6 +3408,13 @@ impl SliceFsFilesystem {
         content::Reader::open_with_slot(&self.content, root, Arc::clone(slot))
     }
 
+    /// Test probe: true if the readers map is not locked now (by this thread
+    /// or by another one).
+    #[doc(hidden)]
+    pub fn test_readers_unlocked(&self) -> bool {
+        self.readers.try_lock().is_some()
+    }
+
     /// Test counter: the readers that the read paths opened from the store
     /// (a first read of an inode, a new content, a busy reader with no seed
     /// of that content). A READ that forks the seed does not count.
