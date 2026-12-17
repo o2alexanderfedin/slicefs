@@ -1,4 +1,4 @@
-# Homebrew formula of SliceFS v2.6.1, made by scripts/release/formula.sh
+# Homebrew formula of SliceFS v2.7.0, made by scripts/release/formula.sh
 # from the SHA256SUMS file of the release. Do not edit: make it again.
 # Install: brew tap o2alexanderfedin/slicefs https://github.com/o2alexanderfedin/slicefs
 #          brew install o2alexanderfedin/slicefs/slicefs
@@ -27,23 +27,23 @@ class Slicefs < Formula
     depends_on FuseTRequirement
 
     on_arm do
-      url "https://github.com/o2alexanderfedin/slicefs/releases/download/v2.6.1/slicefs-v2.6.1-macos-universal.tar.gz"
-      sha256 "c2cc810b404e533280623fbd9006cecd7f12097ff7ceb57479f3bf41cc23a843"
+      url "https://github.com/o2alexanderfedin/slicefs/releases/download/v2.7.0/slicefs-v2.7.0-macos-universal.tar.gz"
+      sha256 "c424fb620f048ed36d3e8cea81fe4aad81ac22429905bf0bea032045c8db254c"
     end
     on_intel do
-      url "https://github.com/o2alexanderfedin/slicefs/releases/download/v2.6.1/slicefs-v2.6.1-macos-universal.tar.gz"
-      sha256 "c2cc810b404e533280623fbd9006cecd7f12097ff7ceb57479f3bf41cc23a843"
+      url "https://github.com/o2alexanderfedin/slicefs/releases/download/v2.7.0/slicefs-v2.7.0-macos-universal.tar.gz"
+      sha256 "c424fb620f048ed36d3e8cea81fe4aad81ac22429905bf0bea032045c8db254c"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/o2alexanderfedin/slicefs/releases/download/v2.6.1/slicefs-v2.6.1-linux-x86_64-gnu.tar.gz"
-      sha256 "5569f101277da06408d1c99e0c1741291068960eed73e0afc0c6e9a4538fb9b3"
+      url "https://github.com/o2alexanderfedin/slicefs/releases/download/v2.7.0/slicefs-v2.7.0-linux-x86_64-gnu.tar.gz"
+      sha256 "9f0a8e58ac00fd86b637596dc3b4cb2b2049472f2305b7d0c83bbc4c0627205c"
     end
     on_arm do
-      url "https://github.com/o2alexanderfedin/slicefs/releases/download/v2.6.1/slicefs-v2.6.1-linux-aarch64-gnu.tar.gz"
-      sha256 "af922756f132be4876449aa16a4abb16d7b1c1a33e6f126b671a99c74f074ac3"
+      url "https://github.com/o2alexanderfedin/slicefs/releases/download/v2.7.0/slicefs-v2.7.0-linux-aarch64-gnu.tar.gz"
+      sha256 "8e050fad314c604ed02dc694616b3317dae6f5d692540d2e2b9b0a60ec3fd89f"
     end
   end
 
@@ -62,7 +62,7 @@ class Slicefs < Formula
         SliceFS mounts with FUSE 3. Install the fuse3 package of your
         distribution: it gives the fusermount3 tool.
         This build needs a minimum glibc version. The release notes give it:
-          https://github.com/o2alexanderfedin/slicefs/releases/tag/v2.6.1
+          https://github.com/o2alexanderfedin/slicefs/releases/tag/v2.7.0
       EOS
     end
   end
