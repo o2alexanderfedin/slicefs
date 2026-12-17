@@ -469,10 +469,19 @@ fn no_buffer_is_freed_under_the_readers_lock() {
     let inos: Vec<u64> = (0..65).map(|i| put(&fs, &format!("f{i}"), &data)).collect();
     fs.meta().commit().unwrap();
     PROBED.store(&fs as *const SliceFsFilesystem as *mut SliceFsFilesystem, Ordering::SeqCst);
+    // Clears the pointer also when an assert below panics: the guard drops
+    // before `fs`, because it is declared after it.
+    struct Unprobe;
+    impl Drop for Unprobe {
+        fn drop(&mut self) {
+            PROBED.store(std::ptr::null_mut(), Ordering::SeqCst);
+        }
+    }
+    let unprobe = Unprobe;
     for &ino in &inos {
         assert!(read(&fs, ino, 0, SMALL) == data[..SMALL]);
     }
-    PROBED.store(std::ptr::null_mut(), Ordering::SeqCst);
+    drop(unprobe);
     let st = slot_stats(&cs);
     assert_eq!(st.held, 1, "the 65th READ emptied the map: {st}");
     assert_eq!(probe.under_lock.load(Ordering::SeqCst), 0, "buffers given back while the readers map was locked");
