@@ -1,0 +1,25 @@
+# steps.tsv: the fixed map from profile frames to the steps of the cost breakdown.
+# Read by make-tables.py. Columns (tab-separated): step, kind, name, regex.
+# Each stack is walked from the leaf to the root. A frame that matches an "ignore"
+# regex is skipped (wrappers that are in every stack). A frame that matches the
+# "mem" regex marks the sample as memory work and is skipped too: the sample
+# goes to the step that holds the memory work, and the tables show the memory
+# part of each step in a column of its own. The first other frame that matches
+# a "strong" regex gives the step (rows in file order for each frame). With no
+# strong match, the first frame that matches a "weak" regex gives it. No
+# match: "other". Kind "name" rows only name a step that has no regex.
+hash	strong	Hashing (BLAKE3)	blake3
+zstd	strong	Compression or decompression (zstd)	zstd|ZSTD|HIST_count|FSE_|HUF_
+chunk	strong	Chunking (FastCDC)	fastcdc|cut_gear|[Cc]hunker
+index	strong	Index lookup	storage_engine::index|5index|Index4find|Index>::find|from_buffer
+wal	strong	Write log (WAL) and fsync	oplog|::wal::|3wal|per_op|journal|branch_log|10branch_log
+reply	strong	Reply to the kernel	fuser::reply|5reply|ReplyData|data_iov|ResponseSlices
+fuse	strong	FUSE round trip and kernel (request receive, dispatch)	fuser::channel|7channel|fuser::session|7session|fuser::request|7request|fuser::ll::
+pack	strong	Pack I/O, copies and metadata	storage_engine|14storage_engine|chunk_store|11chunk_store|::pack|metadata::|8metadata|prolly|6prolly|load_node|write_in_cell|13write_in_cell|fuser::Filesystem>::write$
+fuse	weak		fuse_dev|^fuse_|/dev/fuse
+pack	weak		pread|pwrite|vfs_read|vfs_write|filemap|copy_user|copy_to_user|copy_from_user|ext4|btrfs|ovl_|xfs_|memcpy|memmove|_platform_memmove|rep_movs
+wal	weak		fsync|fdatasync|sync_file_range
+thread	weak	Thread hand-off (futex, scheduler)	futex|schedule|__psynch|pthread_cond|__ulock|swtch|sched_yield|try_to_wake_up
+other	name	Other (no step matched)	
+mem	mem	Memory (alloc, free, page faults, buffer pools)	malloc|free|realloc|munmap|madvise|page_fault|clear_page|_platform_bzero|__rust_alloc|__rust_dealloc|^pools::|<pools::|5pools
+ignore	ignore		with_progress|13with_progress|worker_loop|11worker_loop|lang_start|thread_start|__rust_begin_short_backtrace|call_once|FnOnce|^start$|_pthread_start|thread_start
