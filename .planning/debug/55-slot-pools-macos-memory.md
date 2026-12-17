@@ -1,16 +1,16 @@
 ---
-status: investigating
+status: resolved
 trigger: "Phase 55 deferred findings: (1) pools=off with 16 MiB chunks slower than before R1; (2) macOS daemon memory of one cold read grows with file size; (3) macOS slot hits only about half"
 created: 2026-12-16T00:00:00Z
-updated: 2026-12-16T00:00:00Z
+updated: 2026-12-16T23:59:00Z
 ---
 
 ## Current Focus
 
-hypothesis: (1) Buffers::none() gives Slots::none() (cap 0), so pools=off keeps no decoded chunk and each READ inside a 16 MiB chunk fetches and checks it again; pre-R1 FileReader kept `chunk: Option<(ObjectId, Vec<u8>)>` with pools off too.
-test: a counter test, pools off, 16 MiB-class chunk, several READs inside it, count decodes (expect 1, see N)
-expecting: decodes == number of READs today (RED); 1 after the fix
-next_action: write the RED test in crates/slicefs-cli/tests/read_slot_tests.rs, then change Buffers::none()
+hypothesis: all four causes confirmed and fixed (see Resolution)
+test: counter tests, RED before each fix
+expecting: done
+next_action: none; the owner dropped the 16 MiB measurements on 2026-12-16, so no mount rows follow
 
 ## Symptoms
 
@@ -74,9 +74,27 @@ started: (1) since 55-03 (pools key also switches the slot); (2)(3) first macOS 
   found: B read the pack too: 2 parked pack reads, 2 decodes; after 11c1f6e4 (FetchClaim, single fetch per owner and chunk): 1 pack read, 1 decode, hits 1 misses 1 waits 1
   implication: item 3 concurrent duplicate fetch fixed
 
+- timestamp: 2026-12-16
+  checked: RED test a_long_read_of_big_chunks_makes_no_new_big_buffer (5 passes of 1 MiB READs over 128 MiB of big chunks)
+  found: before: 31 new buffers per pass (+93 in the last 3 passes); after b6ac55a6: 8 big buffers in all, 0 new and 0 freed in the last 3 passes, live peak 80 MiB; with the big set off the test fails (mutation check)
+  implication: item 2 fixed at the cause: no malloc/free per big chunk
+
+- timestamp: 2026-12-16
+  checked: six files of big chunks read in turn with the big set of b6ac55a6 (test 27e8c3ef)
+  found: 229 decodes for 44 chunks, 0 slot hits: the reused buffers were rounded up to the largest size, and the slots count capacity, so 4 chunks fit under 64 MiB; strict power-of-two classes: 89 decodes and the idle set freed buffers again
+  implication: a reused set of mixed-size buffers cannot be both small and free of mallocs; reverted in 64c9cac8
+- timestamp: 2026-12-16
+  checked: C probe with mmap/munmap of each block (no SliceFS)
+  found: peak footprint 92 / 96 / 96 MiB at 1000 / 4000 / 16000 rounds (malloc/free: 203 / 224 / 233)
+  implication: the cause is "big frees go to libmalloc", not "a malloc per chunk"; fix = keep exact sizes and give big frees back to the system (MapBig)
+- timestamp: 2026-12-16
+  checked: big_alloc_tests (RED a8f3bcaa, fix 21dc20c5)
+  found: 8 freed 9-16 MiB blocks: 0 of 100 MiB back to the system with the system allocator (3 of 3 runs), 100 of 100 with MapBig; process bound with 4 READs in flight: live peak 91-95 MiB above the start, the same after pass 1 and 2, pools on and off
+  implication: item 2 fixed in process
+
 ## Resolution
 
-root_cause:
-fix:
-verification:
-files_changed: []
+root_cause: "(1) Buffers::none() (pools=false) had slots with a cap of 0, so each READ inside a big chunk fetched it again; (3a) one chunk per slot owner and out-of-order macOS READs (1 MiB, 4-5 in flight) made a late READ evict the next chunk; (3b) READs in flight that missed the same chunk each fetched it; (3c, review) a waiter looked in the slots, not in the result of the fetch; (2) each chunk buffer above 1152 KiB is freed after its use, and the macOS allocator keeps freed big blocks dirty, so the footprint grew with the count of distinct chunks read"
+fix: "10d46ebd pools=off keeps the slot; 17837e14 8 chunks per owner; 11c1f6e4 one fetch per owner and chunk; 97416a1e waiters get the chunk of the fetch; 21dc20c5 MapBig (macOS: each block above the largest read buffer class is its own mmap)"
+verification: "RED then GREEN counter tests for each item; see 55-07-SUMMARY.md for the counters and the macOS check of a 2 and a 4 GiB file (memory and slot counters only; no 16 MiB timing rows, owner stop 2026-12-16)"
+files_changed: [crates/storage-engine/src/slots.rs, crates/storage-engine/src/buffers.rs, crates/storage-engine/src/lib.rs, crates/chunk-store/src/file.rs, crates/slicefs/src/alloc_tune.rs, crates/slicefs-cli/src/main.rs, crates/slicefs/src/app.rs, crates/slicefs/src/config.rs, crates/slicefs-cli/src/cli.rs, docs/user/config.md]

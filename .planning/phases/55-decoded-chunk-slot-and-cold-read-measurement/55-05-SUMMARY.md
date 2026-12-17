@@ -76,7 +76,7 @@ The owner waived the quiet-machine gate (load < 2.0) in favour of direct-vs-Slic
 
 Findings:
 - **Target of about 1 ms/MiB.** The best macOS row (4/8/32 random) is at 1.4 ms/MiB. Text with 4/8/32 KiB chunks and all 16 MiB rows miss it.
-- **The slot hits only about half the time on macOS.** With 16 MiB chunks and pools on, `slots_hits` is 137-151 for 147-163 misses (the dd read and the cmp, so two passes of 256 MiB: about 150 slot lookups for each pass). On Linux, the same rows had 3983-3997 hits for 202-232 misses. The cause was not examined: the FUSE-T READs are larger than 128 KiB, and up to 4 workers serve them. Pools on still saves 38-50% of the daemon CPU against pools off.
+- **The slot hits only about half the time on macOS.** With 16 MiB chunks and pools on, `slots_hits` is 137-151 for 147-163 misses, about 300 slot lookups for one pass of 256 MiB. (Correction of 55-07: this text first said "the dd read and the cmp, so two passes". A trace of a 64 MiB read in 55-07 shows 64 READs of 1 MiB for the dd and no READ for the cmp, so on macOS only the dd pass reaches the daemon.) On Linux, the same rows had 3983-3997 hits for 202-232 misses for two passes. The cause was not examined here; 55-07 found it (`55-07-SUMMARY.md`). Pools on still saves 38-50% of the daemon CPU against pools off.
 - **The maximum RSS overstates the memory.** With 16 MiB chunks it is 538-681 MiB. A probe of a 512 MiB read showed an RSS of 748 MiB but a physical footprint of 209 MiB (peak 235 MiB). In vmmap, 453 MiB of that RSS was "MALLOC_MEDIUM (empty)": pages that the allocator freed with MADV_FREE and that the kernel has not taken back yet. The live MALLOC_LARGE was 48 MiB, inside the 64 MiB slot cap. So the rows also give the peak footprint, 178-259 MiB.
   - That footprint still holds freed large blocks that are dirty ("MALLOC_LARGE (empty)", 156 MiB in the probe).
   - **The peak footprint grows with the file size. It is not flat.** One round, 16 MiB chunks, random data, pools on:
@@ -88,7 +88,7 @@ Findings:
     | 512 MiB | 212 MiB | 707 MiB |
     | 1024 MiB | 237 MiB | 894 MiB |
 
-    The growth gets smaller as the file gets larger, but it does not stop by 1 GiB.
+    The growth gets smaller as the file gets larger, but it does not stop by 1 GiB. (55-07: the cause is the macOS allocator, which keeps the freed buffer of each big chunk; fixed with a big set of reused buffers, see `55-07-SUMMARY.md`.)
   - The probe shows that most of the extra memory is freed blocks that the allocator keeps. The live large blocks were inside the slot cap. But this run does not prove that per-file daemon memory is bounded on macOS. It is in `deferred-items.md` for its own look, and it must be looked at before the 16 MiB profile is recommended on macOS.
 
 ## Checks
