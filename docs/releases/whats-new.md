@@ -44,7 +44,7 @@ Give the store settings to `store create`, not to `seed`. Make a branch with `ro
 - The reply to the kernel is a list of slices of these buffers (an iovec). SliceFS does not copy the data into one reply buffer.
 - When a second READ comes to a file while the first READ is busy, the second READ uses a copy of the state of the first reader. It does not read the tree nodes again.
 - The bytes of each reply are the same as before. The slicefs tests pass, the Linux FUSE smoke test with the check of the format-11 fixture passes, and a large copy on a macOS FUSE-T mount passes.
-- Measured in Linux Docker, one run for each row, 256 MiB cold read: the system calls of the daemon went from 202.7 to 73.8 for each MiB (random data), and from 192.3 to 72.9 for each MiB (text). The target was about 24 to 32, and it is not met. The data copies went from 5 to 3.14 for each MiB (random data) and from 5 to 4.14 for each MiB (text). This release gives no time numbers for this change.
+- Measured in Linux Docker, one run for each row, 256 MiB cold read: the system calls of the daemon went from 202.7 to 73.8 for each MiB (random data), and from 192.3 to 72.9 for each MiB (text). The target was about 24 to 32, and it is not met. The data copies went from 5 to 3.14 for each MiB (random data) and from 5 to 4.14 for each MiB (text). The speed numbers of the read plan and the slot together are in the next section.
 
 ### Memory pools: the key `pools`
 
@@ -58,9 +58,33 @@ Give the store settings to `store create`, not to `seed`. Make a branch with `ro
 - On macOS, the default number of request workers is now half the CPUs, with a maximum of 4. Before, it was 1. Linux does not change: half the CPUs, with a maximum of 8.
 - `--workers` (variable `SLICEFS_MOUNT_WORKERS`) still sets the number.
 
-### PLACEHOLDER (Phase 55): decoded-chunk slot and cold-read numbers
+### Reads: the decoded-chunk slot
 
-PLACEHOLDER: replace or remove this section before the release. Phase 55 is not merged yet. It adds the decoded-chunk slot (a chunk that is larger than the request is decoded and checked one time, not one time for each READ) and the new cold-read numbers of `docs/research/io-performance.md`.
+- When a chunk is larger than a READ request, SliceFS fetches, decodes and checks the chunk one time. Then it keeps the chunk in the decoded-chunk slot for the next READ requests of the file. A chunk is one part of a file in the store.
+- A file keeps its last 8 chunks. All files together keep a maximum of 64 MiB. SliceFS frees the slot of a file at the last close of the file.
+- The slot works with `pools = true` and with `pools = false`.
+- When two READ requests need the same chunk and the chunk is not in the slot, they share one fetch. Thus a READ can wait for the fetch of another READ, but only for a chunk that it also needs.
+- The `pools:` line at unmount now also gives the hits and the misses of the slot.
+- With the default chunk profile (4/8/32 KiB), the chunks are smaller than a READ of 128 KiB. Thus the gain of the slot is small with the default profile. The slot helps with large chunks, for example with `--chunk-profile 1024/4096/16384`.
+
+Measured on Linux in Docker, read-only mount, `pools = true`, 3 rounds, files of 256 MiB, median of the rounds. The host was not quiet. Each SliceFS read had a direct read of the same file immediately before it. "Before" is the read path before the read plan of this release. "After" includes the read plan and the slot.
+
+| Chunks | Data | Before | After |
+|---|---|---|---|
+| 16 MiB | random | 71 MiB/s, 15.8 ms/MiB | 537 MiB/s, 2.4 ms/MiB |
+| 16 MiB | text | 34 MiB/s, 31.3 ms/MiB | 376 MiB/s, 4.2 ms/MiB |
+| 4/8/32 KiB (default) | random | 594 MiB/s, 2.4 ms/MiB | 590 MiB/s, 2.3 ms/MiB |
+| 4/8/32 KiB (default) | text | 399 MiB/s, 4.2 ms/MiB | 456 MiB/s, 3.5 ms/MiB |
+
+- The ms/MiB value is the CPU time of the daemon for each MiB of data. The target was about 1 ms/MiB. It is not met.
+- The MiB/s differences of the default profile are smaller than the noise between rounds (about 25%).
+- All rows and the method are in `docs/research/io-performance.md`, section 8.2b.
+
+### macOS: read memory and slot hits
+
+- On macOS, the memory of the daemon grew with the size of the file that it read, because the allocator kept freed big blocks. Now the `slicefs` binary on macOS maps each block above 1152 KiB with `mmap`, and unmaps it when it frees the block. A read of 2 GiB now has a peak of 89 MiB (276 MiB before). A read of 4 GiB has a peak of 99 MiB.
+- This `mmap` rule also applies to big blocks of the write path. Its effect on the write speed was not measured.
+- On macOS, the hit rate of the slot went from 39% to 82%.
 
 ### Tests on virtual time
 
