@@ -1,5 +1,44 @@
 # Milestones
 
+## v2.7 Stable format, seed CLI and faster reads (Shipped: 2026-12-17)
+
+**Delivered:** Store format 11 is frozen and CI proves on each PR that the build reads it. `seed` always makes a named tag and is safe to repeat. Each FUSE READ is served from one batched plan with pooled buffers, a check in place, an iovec reply and a decoded-chunk slot. No test waits a fixed real time.
+
+**Phases:** 5 (52 to 56), 39 of 39 plans done (55-07 has a SUMMARY and no PLAN file).
+**Requirements:** 13 of 14 met. The audit at `997afe7b` gave 12 of 14 (status gaps_found). The owner decisions of 2026-12-17 closed the gaps: READ-01 is accepted as partly met (see Known Gaps), and the VT-03 leftovers were fixed before the release (PRs #693, #695).
+**Audit:** `.planning/milestones/v2.7-MILESTONE-AUDIT.md` (status gaps_found, with the owner decisions of 2026-12-17; integration 9/9, flows 4/4).
+**Git range:** `a1bdd279` (v2.6 close) to the close commit; 426 commits (55 merges). `crates/`: 165 files changed (+15,289 / -2,585 lines). About 171,000 lines of Rust in `crates/`.
+**Timeline:** 3 days (2026-12-15 to 2026-12-17).
+**Release:** `v2.7.0` (published 2026-12-17, tag on `main` commit `223f7a66`, `release.yml` run 50133039469). The Homebrew formula of `v2.7.0` is in PR #701. This close makes no git tag (owner rule: only `release.yml` makes release tags).
+
+**Key accomplishments:**
+- Format stability (Phase 52, #156): a fixture store made once by the `v2.6.0` release binary is checked in. CI reads it in process and on a read-only Linux FUSE mount on each PR. A broken read path fails the check. `docs/design/store-format.md` has a "Stability" section, and the README states the promise.
+- Seed CLI (Phase 53, #623, #622): `seed` always makes a tag, and `--name` is required. A repeat with the same name and tree exits 0 and changes nothing in the store. `seed` into a path with no store is refused. The `v2.6.1` transition warnings are gone.
+- Reads R1 (Phases 54 and 55, #648): one batched plan for each FUSE READ (at most 2 preads per pack), a `Buffers` pool injected through `App`, the hash check in place, decompression into the reply buffer and an iovec reply. A decoded-chunk slot decodes a big chunk once across READs. The cold-read rows are measured again in `docs/research/io-performance.md` 8.2b.
+- Virtual time (Phase 56 and PR #693, #632, #451, #466): the `storage-s3` tests run on paused tokio time. The #390 tests run on the manual clock or wait for events. The CI gate `scripts/time-inventory.sh --gate` fails on each fixed wait in a test, and it also reads timed waits such as `recv_timeout` (chunk-store is out of its scope).
+- Before the release: `rehash SRC DST` finishes after a crash at each of 115 power-loss points (PR #692, #686). The stress harness is not slower than before the manual clock (PR #695, median pair ratio 0.976). The unsafe review of the Phase 55 allocator is done, and a failed `munmap` aborts (PR #694).
+
+**Closeout type:** override_closeout.
+**Known verification overrides:** 7 newly acknowledged, 33 carried forward from prior closes (see STATE.md Deferred Items). No v2.7 phase has a VERIFICATION.md; the evidence is the SUMMARY and REVIEW files and the audit.
+
+### Known Gaps
+
+- READ-01 (Phase 54): partly met, accepted by the owner on 2026-12-17. One batched plan for each READ is in place, but a cold read takes 73.8 (random) and 72.9 (text) syscalls per MiB against the target 24-32, and 4.14 copies per MiB for text against 3-4. The rest of the gap is in #657.
+- The milestone goal of about 1 ms per MiB of daemon CPU for a cold read is not met: 2.3-3.8 ms/MiB on Linux, 1.4-3.1 ms/MiB on macOS. READ-05 asked only for the measurement.
+
+### Tech debt carried forward
+
+- No v2.7 phase has a VERIFICATION.md or a VALIDATION.md.
+- The 8.2b rows are of the code before 55-07. The write-speed effect of the macOS `MapBig` rule is not measured.
+- The bound "request plus one chunk" holds only for sequential READs (54-REVIEW WR-02, IN-01).
+- `crates/chunk-store/tests/read_slot.rs` asserts on a real-time limit of 5 s; the gate does not see chunk-store.
+- Open flakes: #683, #659, #665.
+- Release and CI follow-ups: #697, #698, #699, #700.
+
+**What's next:** see "Next Milestone Goals" in PROJECT.md.
+
+---
+
 ## v2.6 Correctness, test quality and release publishing (Shipped: 2026-12-15)
 
 **Delivered:** The engine has no known data-loss race, most tests run on a virtual clock, the GC policy is a service of `App`, a remote store keeps small files in packs, and SliceFS has a published release with binaries and packages.

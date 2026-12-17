@@ -10,6 +10,7 @@ Items found during the phase that are out of its scope. They are not fixed here.
 - **Not caused by Phase 56:** no plan of Phase 56 changed this file (last change 8e8df8cc).
 - **The gate is clean:** the pinned toolchain of the clippy gate (`1.100.0`, `.github/workflows/safety.yml:42`, `scripts/safety/clippy.sh:22`) gives exit 0.
 - **Next step:** fix it when the pinned toolchain moves to a version that reports it, or in a small separate change.
+  status: acknowledged
 
 ## 2. The stress binary is slower than the baseline (closed 2026-12-17, PR #695)
 
@@ -17,3 +18,4 @@ Items found during the phase that are out of its scope. They are not fixed here.
 - **Why it is open:** the runs were on a host with load average 11 to 27 (other builds), and one setting spreads by up to 2x. The cause is not isolated (see 56-08-SUMMARY "Unmet truth").
 - **Next step (old):** measure again on a quiet host: the wall time of setup, the worker phase and the verify of each run. Do not cut the ops of a timed run below its baseline to hide the cost.
 - **Result (2026-12-17):** an interleaved A/B on one busy host found the cause (research_notes/stress-harness-ab). On the manual clock, a 250 ms commit interval in virtual time made 2 to 4 times more commit passes than the real-time runs, and each pass stops all workers. The binary took 1.2 times as long (run1: B/A 1.195, B slower in 10 of 10 pairs). PR #695 sets a commit interval for each run: one-file mode of `serialize_off_target` keeps 250 ms (5 passes; the workers wait for the commit gate there), the other timed runs use 1 s or 500 ms. The number of ops does not change. The final A/B (run6-ag, 4 blocks, 8 pairs): wall median 15.75 s (A, `e8b89382`) against 15.68 s (G, `431af6d3`), median pair ratio 0.976, G slower in 1 of 8 pairs. Not slower beyond the noise.
+  status: acknowledged

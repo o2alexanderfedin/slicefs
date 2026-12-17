@@ -3,6 +3,10 @@ status: awaiting_human_verify
 trigger: "Is the stress harness (crates/slicefs-cli/tests/stress_harness.rs) really slower after Phase 56? 18.5 s against a 16.2 s baseline once, on a busy host (Phase 56 deferred item 2; audit PR #691 item (d))."
 created: 2026-12-16T23:58:00Z
 updated: 2026-12-16T23:58:00Z
+audit_acknowledged:
+  milestone: v2.7
+  at: 2026-12-17
+  status: awaiting_human_verify
 ---
 
 ## Current Focus

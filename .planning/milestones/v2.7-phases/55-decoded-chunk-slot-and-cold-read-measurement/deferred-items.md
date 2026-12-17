@@ -12,3 +12,4 @@
   - Fix: 17837e14 (an owner keeps its last 8 chunks, every fetched big chunk goes into the slot, a shared buffer counts once), 11c1f6e4 (one fetch for each owner and chunk: `SlotOwner::lookup`, `FetchClaim`) and 97416a1e (a waiter gets the chunk of the fetch that it waited for, review (c)).
 
 - **FIXED (55-07, 10d46ebd): pools off with 16 MiB chunks is slower than before R1** (found in 55-04). Since 55-03 the `pools` key also switched off the slot, so each 128 KiB READ decoded a whole chunk: Linux read-only mount, text 96.1 ms/MiB after against 31.2 before, random 28.4 against 17.7. Decision (orchestrator, reversible): `pools = off` keeps the slot, on plain allocations. Counter: 8 READs inside one big chunk with pools off decode it 8 times before, once after.
+  status: acknowledged

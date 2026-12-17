@@ -2,13 +2,12 @@
 gsd_state_version: "1.0"
 milestone: v2.7
 milestone_name: Stable format, seed CLI and faster reads
-current_phase: 55
-current_phase_name: Decoded-chunk slot and cold-read measurement
-status: audit done, owner decisions pending
-stopped_at: v2.7 milestone audit done (gaps_found); owner decisions pending
-last_updated: "2026-12-17T01:25:04.000Z"
-last_activity: 2026-12-16
-state_head: 997afe7bfe790da164ab2e0283051e485025a7f5
+status: Awaiting next milestone
+stopped_at: Milestone v2.7 archived; next is /gsd-new-milestone
+last_updated: "2026-12-17T19:50:00.000Z"
+last_activity: 2026-12-17
+last_activity_desc: Milestone v2.7 completed and archived
+state_head: cbdcf424c433fa12f4b942c7721e7d7edfd1e2eb
 progress:
   total_phases: 5
   completed_phases: 5
@@ -21,30 +20,22 @@ progress:
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-12-15)
+See: .planning/PROJECT.md (updated 2026-12-17)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** v2.7 milestone audit done; owner decisions pending (READ-01, VT-03)
+**Current focus:** The next milestone (see Next Milestone Goals in PROJECT.md)
 
 ## Current Position
 
-Phase: all 5 phases of v2.7 (52-56) complete and merged
-Plan: 39 of 39
-Status: Audit done, owner decisions pending. Phases 52 (PR #651), 53 (PR #667), 54 (PRs #652, #660), 55 (PR #689, completed 2026-12-16) and 56 (PR #653) are merged into develop.
-Last activity: 2026-12-16 — v2.7 milestone audit (`.planning/v2.7-MILESTONE-AUDIT.md`): gaps_found, 12 of 14 requirements met, READ-01 and VT-03 partly met
-
-Owner decisions pending (from the audit):
-- (a) READ-01 is partly met: 73 syscalls per MiB against the target of 24-32, and 4.14 copies per MiB for text (54-07).
-- (b) VT-03: the `lock_wait_rows.rs` real-time exception (56-07).
-- (c) VT-03: one `recv_timeout(300 ms)` fixed wait that the gate does not see (56-REVIEW).
-- (d) VT-03: the stress harness takes 18.5 s against 16.2 s (56 deferred item 2).
-
-Also open: bug #686 (rehash power-loss resume fails at 9 of 115 points; fix in progress), flakes #683, #659, #665, the unmeasured write-speed effect of the macOS `MapBig` rule (55-07), and no VERIFICATION.md for any v2.7 phase.
-
+Phase: Milestone v2.7 complete
+Plan: —
+Status: Awaiting next milestone
+Last activity: 2026-12-17 — Milestone v2.7 archived (release `v2.7.0`; READ-01 accepted as partly met, the rest in #657; VT-03 leftovers fixed in PRs #693 and #695)
 
 ## Performance Metrics
 
 **Velocity:**
+- Plans completed in v2.7: 39 of 39 (55-07 has a SUMMARY and no PLAN file)
 - Plans completed in v2.6: 93 of 93
 - Plans completed in v2.5: 69 of 72 plans in GSD form (Phase 39 ran outside GSD plans)
 - Plans completed in v2.4: 47 (per-plan rows below)
@@ -184,6 +175,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 55]: Owner waived the quiet-machine gate on 2026-12-16: cold-read rows compare SliceFS with a direct read of the same file, builds interleaved in one run
 - [Phase 55]: macOS cold-read rows record peak memory footprint next to max RSS: max RSS counts freed MADV_FREE pages
 - [Phase 55]: 8.2b main tables use the default 4/8/32 KiB profile; 16 MiB rows only as slot evidence; pools=false 16 MiB rows marked as measured before the 55-07 fix
+- v2.7 close (owner, 2026-12-17): READ-01 accepted as partly met, the rest in #657; VT-03 leftovers fixed before the release (PR #693: `lock_wait_rows.rs` on virtual time, no `recv_timeout` fixed wait, the gate reads timed waits; PR #695: stress harness A/B, median pair ratio 0.976); release `v2.7.0` approved and published 2026-12-17.
 
 ### Pending Todos
 
@@ -207,7 +199,8 @@ None.
 - NVMe backend milestone: the NVMe 2.0 spec facts (KV, Computational Programs, Subsystem Local Memory) came from a lossy text decode of the ratified PDFs; check them again against the ratified texts (DEC-02, moved from v2.5 by the owner on 2026-12-08).
 - v2.5 close: `PREREG.md` line 9 and line 268 (frozen text) need an amendment with a date from the owner.
 - v2.6 close: tag ruleset 29175082 is disabled (owner decision 2026-12-14). It stays off until the owner enables it.
-- v2.6 close: VT-02 and VT-03 are not met and the owner did not accept an override. They are deferred to the next milestone (#632, #451, #466). In v2.7, Phase 56 (PR #653) met VT-02; VT-03 is met except for the open owner items in Current Position.
+- v2.7 close: READ-01 is partly met and accepted by the owner (73 syscalls per MiB against 24-32); the rest is in #657. The cold-read CPU target of about 1 ms per MiB is not met.
+- v2.7 close: open flakes #683, #659, #665; no v2.7 phase has a VERIFICATION.md.
 
 ### Roadmap Evolution
 
@@ -226,6 +219,13 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 | Category | Item | Status | Deferred At | Milestone |
 |----------|------|--------|-------------|-----------|
+| debug_sessions | 686-rehash-crash-resume: fix merged (PR #692, #686 closed); a check by a person is open | acknowledged | 2026-12-17 | v2.7 |
+| debug_sessions | commit-sync-26s-stall: no product change; the flusher tests wait under the watchdog with no time limit; a check by a person is open | acknowledged | 2026-12-17 | v2.7 |
+| debug_sessions | stress-harness-ab: cause found and fixed (PR #695, median pair ratio 0.976); a check by a person is open | acknowledged | 2026-12-17 | v2.7 |
+| deferred_items | 53/deferred-items.md: by-hand scripts with the old rehash form and layout (fixed by PR #687); rehash on a tag-only store (fixed in Phase 53, PR #667) | acknowledged | 2026-12-17 | v2.7 |
+| deferred_items | 55/deferred-items.md: clippy let chain, macOS read memory, slot hit rate, pools off with 16 MiB chunks (all fixed in 55-07 or before) | acknowledged | 2026-12-17 | v2.7 |
+| deferred_items | 56/deferred-items.md: 1. clippy let chain on the nightly host toolchain (the pinned gate is clean) | acknowledged | 2026-12-17 | v2.7 |
+| deferred_items | 56/deferred-items.md: 2. the stress binary slower than the baseline (closed by PR #695) | acknowledged | 2026-12-17 | v2.7 |
 | debug_sessions | crash-inflight-snapshot-late: test-model fix for a tag in flight at a crash; a check by a person is open | acknowledged | 2026-12-15 | v2.6 |
 | verification_gaps | 45/45-VERIFICATION.md: VT-02 and VT-03 gaps_found; no override, deferred to the next milestone (#632, #451, #466) | deferred | 2026-12-15 | v2.6 |
 | context_questions | 51/51-CONTEXT.md (5 research questions R-1 to R-5 for the Phase 51 plan step; Phase 51 is complete) | 5 questions | 2026-12-15 | v2.6 |
@@ -266,12 +266,10 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-16
-Stopped at: v2.7 milestone audit done; owner decisions pending
+Last session: 2026-12-17
+Stopped at: Milestone v2.7 archived
 Resume file: None
 
 ## Operator Next Steps
 
-- Owner: decide items (a) to (d) of `.planning/v2.7-MILESTONE-AUDIT.md` (READ-01, VT-03).
-- Then run /gsd-complete-milestone, or plan a closure phase for the items that are not accepted.
-- Issues #156, #622, #623, #648, #632, #451 and #466 are still open on GitHub; close them as the owner decides.
+- Start the next milestone with /gsd-new-milestone. Candidates: #657 (rest of the read gap), #654 (write path W0), #688 (one pools path), #685 (weak cache spike), #697 to #700 (release speed and the crash gate). See Next Milestone Goals in PROJECT.md.
