@@ -69,8 +69,8 @@ FLAGS_PROGRAM = {
     "--hostname": "docker",  # docker run
     "--propagation": "unshare",
     # The scripts of scripts/bench/vs-direct (the report slicefs-vs-direct-disk.md).
-    "--quick": ("run-all.sh", "run-linux.sh", "run-macos.sh"),
-    "--rounds": ("run-all.sh", "run-linux.sh", "run-macos.sh"),
+    "--quick": ("run-all.sh", "run-linux.sh", "run-macos.sh", "linux-in.sh"),
+    "--rounds": ("run-all.sh", "run-linux.sh", "run-macos.sh", "linux-in.sh"),
     "--data": ("run-macos.sh",),
     "--raw": ("run-linux.sh", "run-macos.sh"),
     "--work": ("run-linux.sh", "run-macos.sh"),
@@ -79,7 +79,7 @@ FLAGS_PROGRAM = {
 # A command word: a program name at the start or after a space or a shell
 # operator; `o2alexanderfedin/slicefs` and `slicefs-fusetest` are not one.
 COMMAND = re.compile(r"(?:^|(?<=[\s;|&(]))(?:scripts/bench/vs-direct/)?"
-                     r"(slicefs|gh|tar|docker|unshare|run-all\.sh|run-linux\.sh|run-macos\.sh|make-report\.py)(?=\s|$)")
+                     r"(slicefs|gh|tar|docker|unshare|run-all\.sh|run-linux\.sh|run-macos\.sh|linux-in\.sh|make-report\.py)(?=\s|$)")
 
 FENCE = re.compile(r"^\s*(```|~~~)")
 SPAN = re.compile(r"`([^`\n]+)`")
