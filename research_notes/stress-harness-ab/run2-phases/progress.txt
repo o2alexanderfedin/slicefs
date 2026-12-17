@@ -1,0 +1,13 @@
+run  1 A: wall 16.95 s cpu 2.8 s load 25.0 ok rc=0
+run  2 B: wall 19.20 s cpu 3.3 s load 20.3 ok rc=0
+run  3 B: wall 18.60 s cpu 3.3 s load 16.4 ok rc=0
+run  4 A: wall 16.40 s cpu 2.9 s load 15.7 ok rc=0
+run  5 A: wall 16.17 s cpu 3.2 s load 14.2 ok rc=0
+run  6 B: wall 19.67 s cpu 3.9 s load 13.5 ok rc=0
+run  7 B: wall 19.54 s cpu 3.8 s load 13.5 ok rc=0
+run  8 A: wall 16.38 s cpu 3.4 s load 12.8 ok rc=0
+run  9 A: wall 15.50 s cpu 2.8 s load 15.0 ok rc=0
+run 10 B: wall 18.62 s cpu 3.9 s load 13.9 ok rc=0
+run 11 B: wall 19.04 s cpu 3.7 s load 12.8 ok rc=0
+run 12 A: wall 15.92 s cpu 3.1 s load 11.8 ok rc=0
+exit=0
