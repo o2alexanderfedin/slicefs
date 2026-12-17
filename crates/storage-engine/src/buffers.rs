@@ -5,11 +5,18 @@
 //! back when the guard drops. Only the bytes written since the take are
 //! readable (see [`PooledBuf`]), so a reused buffer never shows the bytes of
 //! an earlier read.
+//!
+//! The decoded-chunk slot of each file is an entry of the read buffers too:
+//! [`Buffers::slots`], one [`Slots`] service with one byte cap for all files.
+//! [`Buffers::none`] (the key `pools = false`) keeps no idle buffer but keeps
+//! the slots.
 
 use std::fmt;
 use std::sync::Arc;
 
 use pools::{BufferPool, BufferStats, ByteClasses, NoBuffers, PooledBuf};
+
+use crate::slots::{Slots, DEFAULT_SLOT_BYTES};
 
 /// The size classes of [`Buffers::pooled`], in bytes:
 ///
@@ -31,14 +38,18 @@ pub const BUFFER_CLASSES: [usize; 2] = [192 << 10, 1152 << 10];
 /// `App` makes the pool.
 pub const DEFAULT_BUFFER_BYTES: usize = 2 << 20;
 
-/// The read buffers of a store.
+/// The read buffers of a store, and the decoded-chunk slots of its readers.
 pub struct Buffers {
     pool: Arc<dyn BufferPool>,
+    slots: Arc<Slots>,
+    /// Buffers of the exact size, never kept (a [`NoBuffers`]): for a copy
+    /// of a small chunk that a slot keeps ([`Buffers::copy_exact`]).
+    plain: Arc<dyn BufferPool>,
 }
 
 impl fmt::Debug for Buffers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Buffers").field("stats", &self.stats()).finish()
+        f.debug_struct("Buffers").field("stats", &self.stats()).field("slots", &self.slots.stats()).finish()
     }
 }
 
@@ -50,18 +61,35 @@ impl Default for Buffers {
 }
 
 impl Buffers {
-    /// Buffers from the given pool.
+    /// Buffers from the given pool, with slots of [`DEFAULT_SLOT_BYTES`].
     pub fn new(pool: Arc<dyn BufferPool>) -> Self {
-        Buffers { pool }
+        Buffers::with_slot_bytes(pool, DEFAULT_SLOT_BYTES)
+    }
+
+    /// Buffers from the given pool, with slots that hold at most
+    /// `slot_bytes` together.
+    pub fn with_slot_bytes(pool: Arc<dyn BufferPool>, slot_bytes: usize) -> Self {
+        Buffers::with_slots(pool, Arc::new(Slots::new(slot_bytes)))
+    }
+
+    /// Buffers from the given pool, with the given slots.
+    pub fn with_slots(pool: Arc<dyn BufferPool>, slots: Arc<Slots>) -> Self {
+        Buffers { pool, slots, plain: Arc::new(NoBuffers::new()) }
     }
 
     /// Buffers in the classes [`BUFFER_CLASSES`] that keep at most
-    /// [`DEFAULT_BUFFER_BYTES`] of idle buffers.
+    /// [`DEFAULT_BUFFER_BYTES`] of idle buffers, with slots of
+    /// [`DEFAULT_SLOT_BYTES`].
     pub fn pooled() -> Self {
         Buffers::new(Arc::new(ByteClasses::new("read buffers", &BUFFER_CLASSES, DEFAULT_BUFFER_BYTES)))
     }
 
-    /// Buffers that keep nothing: each take makes a new buffer. For A/B runs.
+    /// Buffers that keep no idle buffer: each take makes a new buffer. The
+    /// slots stay, with [`DEFAULT_SLOT_BYTES`]: a kept chunk is then in a
+    /// plain allocation, freed when its slot lets it go. `App` picks it for
+    /// the key `pools = false`, so that key never makes a READ inside a big
+    /// chunk fetch and check the chunk again. For A/B runs of the pools.
+    /// Buffers with no slot: [`Buffers::with_slot_bytes`] with 0.
     pub fn none() -> Self {
         Buffers::new(Arc::new(NoBuffers::new()))
     }
@@ -71,9 +99,23 @@ impl Buffers {
         PooledBuf::take(&self.pool, min_len)
     }
 
+    /// A copy of `bytes` in a buffer of their exact size, not from the pool
+    /// (freed when it drops): for a small chunk that a slot keeps, so that
+    /// the slot holds its bytes only, not a class buffer of a whole READ.
+    pub fn copy_exact(&self, bytes: &[u8]) -> PooledBuf {
+        let mut buf = PooledBuf::take(&self.plain, bytes.len());
+        buf.extend_from_slice(bytes);
+        buf
+    }
+
     /// The counters of the pool.
     pub fn stats(&self) -> BufferStats {
         self.pool.stats()
+    }
+
+    /// The decoded-chunk slots of the readers: each reader takes an owner.
+    pub fn slots(&self) -> &Arc<Slots> {
+        &self.slots
     }
 }
 
@@ -86,7 +128,59 @@ mod tests {
         let b = Buffers::default();
         let s = b.stats();
         assert_eq!(s, BufferStats { cap_bytes: 2 << 20, ..BufferStats::default() });
-        assert_eq!(format!("{b:?}"), format!("Buffers {{ stats: {s:?} }}"));
+        let slots = b.slots().stats();
+        assert_eq!(format!("{b:?}"), format!("Buffers {{ stats: {s:?}, slots: {slots:?} }}"));
+    }
+
+    fn chunk(b: &Buffers, bytes: &[u8]) -> crate::SharedChunk {
+        let mut buf = b.take(bytes.len());
+        buf.extend_from_slice(bytes);
+        crate::SharedChunk::new(Arc::new(buf), 0..bytes.len())
+    }
+
+    #[test]
+    fn pooled_buffers_have_slots_of_64_mib() {
+        let b = Buffers::pooled();
+        assert_eq!(b.slots().cap_bytes(), 64 << 20);
+        assert_eq!(b.slots().stats(), crate::SlotStats { cap_bytes: 64 << 20, ..crate::SlotStats::default() });
+        let n = Buffers::new(Arc::new(ByteClasses::new("test buffers", &BUFFER_CLASSES, DEFAULT_BUFFER_BYTES)));
+        assert_eq!(n.slots().cap_bytes(), DEFAULT_SLOT_BYTES);
+        let owner = b.slots().owner();
+        owner.put(object_core::ObjectId([1; object_core::ID_LEN]), chunk(&b, b"abc"));
+        assert_eq!(b.slots().stats().held_bytes, 192 << 10, "the capacity of the class buffer, not its 3 bytes");
+    }
+
+    /// The key `pools = false` keeps the slots: only the idle buffers go.
+    #[test]
+    fn no_buffers_keep_the_slots() {
+        let b = Buffers::none();
+        assert_eq!(b.slots().cap_bytes(), DEFAULT_SLOT_BYTES);
+        let owner = b.slots().owner();
+        let id = object_core::ObjectId([1; object_core::ID_LEN]);
+        owner.put(id, chunk(&b, b"abc"));
+        assert_eq!(owner.get(&id).expect("a hit").bytes(), b"abc");
+        let s = b.slots().stats();
+        assert_eq!((s.hits, s.kept, s.held, s.held_bytes), (1, 1, 1, 3), "a plain allocation of 3 bytes: {s}");
+        drop(owner);
+        assert_eq!(b.stats().pool.dropped_at_cap, 1, "the buffer of the slot is freed, not kept");
+    }
+
+    #[test]
+    fn a_slot_cap_of_0_keeps_no_chunk() {
+        let b = Buffers::with_slot_bytes(Arc::new(NoBuffers::new()), 0);
+        let owner = b.slots().owner();
+        let id = object_core::ObjectId([1; object_core::ID_LEN]);
+        owner.put(id, chunk(&b, b"abc"));
+        assert!(owner.get(&id).is_none());
+        let s = b.slots().stats();
+        assert_eq!((s.misses, s.kept, s.held, s.held_bytes), (1, 0, 0, 0), "{s}");
+    }
+
+    #[test]
+    fn with_slot_bytes_sets_the_cap() {
+        let b = Buffers::with_slot_bytes(Arc::new(NoBuffers::new()), 5);
+        assert_eq!(b.slots().cap_bytes(), 5);
+        assert_eq!(b.slots().stats().cap_bytes, 5);
     }
 
     #[test]

@@ -470,6 +470,12 @@ impl Reader {
         FileReader::open(cs, to_id(key)).map(Reader).map_err(std::io::Error::other)
     }
 
+    /// [`Reader::open`] with the decoded-chunk slot `slot` (the slot of an
+    /// inode), and no slot of its own.
+    pub fn open_with_slot(cs: &ChunkStore, key: &ObjectKey, slot: Arc<storage_engine::SlotOwner>) -> std::io::Result<Self> {
+        FileReader::open_with_slot(cs, to_id(key), slot).map(Reader).map_err(std::io::Error::other)
+    }
+
     pub fn key(&self) -> ObjectKey {
         to_key(self.0.key())
     }
@@ -501,11 +507,12 @@ impl Reader {
 
     /// A reader of the same content for a READ that runs while another READ
     /// holds this one: it shares the cursor path and the node cache (no node
-    /// is loaded again) and has an empty chunk slot, which it does not fill:
-    /// a fork is for one READ.
+    /// is loaded again) and the decoded-chunk slot, so a chunk that one of
+    /// them fetched and checked is a hit for the other.
     pub fn fork(&self) -> Reader {
         Reader(self.0.fork())
     }
+
 }
 
 /// The most bytes of one [`Reader::read_into`]: the largest FUSE message of

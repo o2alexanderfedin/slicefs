@@ -127,8 +127,12 @@ pub struct Cli {
     /// contexts and the read buffers of the store. The pools keep at most 16
     /// idle zstd contexts of each kind and at most 2 MiB of idle read
     /// buffers. `false` makes a new one for each use, for A/B runs of the
-    /// speed. The stored bytes and the bytes that reads return are the same
-    /// with both values.
+    /// speed. The decoded-chunk slot stays with both values: a chunk that is
+    /// larger than a READ (or that a READ ends in) is fetched and checked
+    /// once and kept for the next READs of that file (the last 8 such chunks
+    /// of a file; at most 64 MiB for all files together; the slot of a file
+    /// is normally freed when its last handle closes). The stored bytes and
+    /// the bytes that reads return are the same with both values.
     #[arg(long, global = true, value_name = "true|false", value_parser = parse_pools)]
     pub pools: Option<bool>,
 

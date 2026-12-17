@@ -21,7 +21,7 @@ A chunk larger than the request is decoded and checked once, not once for each R
 
 ### Decided autonomously
 - [Slot] Q: "Where does the slot live after Phase 54?" → Selected: "per inode, carried into the Phase 54 read plan as a `Buffers` entry" — internal.
-- [Slot] Q: "Memory bound?" → Selected: "a global byte cap on all slots (internal constant inside the pools budget) with eviction, replacing the 64-entry clear" — one constant, no public key.
+- [Slot] Q: "Memory bound?" → Selected: "a global byte cap on all slots (internal constant inside the pools budget) with eviction, replacing the 64-entry clear" — one constant, no public key. (Note of 55-07, review IN-01: the cap replaces the 64-entry clear as the bound of the slots only; the clear stays, because it bounds the node caches of the readers map, and it frees the slots of the entries too.)
 - [Slot] Q: "Busy slot?" → Selected: "share the decoded chunk as `Arc<[u8]>` (or a shared pooled buffer), so a second READ in flight reuses the bytes without the reader lock (updates earlier decision D-07)" — internal.
 - [Slot] Q: "When is the slot used?" → Selected: "only when the chunk is larger than the request; small chunks go through the plan directly" — internal.
 - [Slot] Q: "Idle trim?" → Selected: "drop the slot when the file is released or the inode is evicted" — internal.

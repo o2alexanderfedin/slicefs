@@ -1242,21 +1242,28 @@ pub(crate) struct Handle {
     pub(crate) append: bool,
 }
 
-/// The per-inode reader of `SliceFsFilesystem::readers` and its seed: a fork
-/// of the reader, taken after its last READ. A READ that finds the reader
-/// busy forks the seed (the root, the cursor path and the node cache of that
-/// READ) when its key is the root of the READ, so its node loads stay cached
-/// and it never waits. The two locks are never held at once.
+/// The per-inode reader of `SliceFsFilesystem::readers`, its seed and the
+/// decoded-chunk slot of the inode. The seed is a fork of the reader, taken
+/// after its last READ. A READ that finds the reader busy forks the seed (the
+/// root, the cursor path and the node cache of that READ) when its key is
+/// the root of the READ, so its node loads stay cached and it never waits.
+/// The two locks are never held at once. Every reader of the inode (the
+/// reader, a reader opened again for a new content, the seed, its forks and
+/// a reader opened on the busy path) uses `slot`, so a chunk larger than the
+/// READ that one READ fetched and checked is a hit for the next READ, also
+/// for a READ in flight at the same time; the slot needs no reader lock.
 struct InodeReader {
     reader: sync::Mutex<content::Reader>,
     seed: sync::Mutex<Option<content::Reader>>,
+    slot: Arc<storage_engine::SlotOwner>,
 }
 
 impl InodeReader {
-    /// An entry for `reader`, with a fork of it as the seed.
-    fn new(reader: content::Reader) -> Self {
+    /// An entry for `reader`, opened with `slot`, with a fork of it as the
+    /// seed.
+    fn new(reader: content::Reader, slot: Arc<storage_engine::SlotOwner>) -> Self {
         let seed = reader.fork();
-        InodeReader { reader: sync::Mutex::new(Rank::Short, reader), seed: sync::Mutex::new(Rank::Short, Some(seed)) }
+        InodeReader { reader: sync::Mutex::new(Rank::Short, reader), seed: sync::Mutex::new(Rank::Short, Some(seed)), slot }
     }
 }
 
@@ -1271,9 +1278,10 @@ struct HandleTable {
     orphans: HashSet<u64>,
     /// The view of each open file handle of a following mount (plan 41-24): the
     /// commit that the handle was opened on. The handle reads that commit
-    /// until it is closed, whatever the mount shows now. Empty for a mount
-    /// that does not follow.
-    views: HashMap<u64, Arc<View>>,
+    /// until it is closed, whatever the mount shows now; and the inode of the
+    /// handle, so that the slot of an inode goes at the last handle of that
+    /// inode on that view. Empty for a mount that does not follow.
+    views: HashMap<u64, (Arc<View>, u64)>,
     /// The same for each open directory handle of a following mount.
     dir_views: HashMap<u64, Arc<View>>,
 }
@@ -1338,10 +1346,19 @@ pub struct SliceFsFilesystem {
     dirty_total: AtomicUsize,
     /// File content store (`<store>/packs/`).
     pub(crate) content: Content,
-    /// A content reader per inode (keeps its node and chunk caches) with its
-    /// seed, see [`InodeReader`]; the map lock is held only to find or add
-    /// one. A reader whose key no longer matches the file content is replaced
-    /// on use.
+    /// A content reader per inode (keeps its node cache) with its seed and
+    /// the decoded-chunk slot of the inode, see [`InodeReader`]; the map lock
+    /// is held only to find or add one. A reader whose key no longer matches
+    /// the file content is replaced on use. The map keeps at most 64 entries
+    /// (a new inode empties a full map): the global slot cap bounds the
+    /// slots, but not the node caches, so this clear stays for them, and it
+    /// frees the slots of the entries too (review IN-01 of plan 55-07; the
+    /// CONTEXT text "replacing the 64-entry clear" is about the slots only).
+    /// The bytes of all slots are bounded by the slot cap of the store
+    /// buffers, not by the map: the slot of an entry is freed when the last
+    /// `Arc` of its owner drops (the map is emptied, a deleted inode is
+    /// reclaimed), and at the last release of the inode. The old entries
+    /// drop after the map unlock.
     readers: sync::Mutex<HashMap<u64, Arc<InodeReader>>>,
     /// `content::Reader::open` calls of the read paths of `read_root_with`
     /// (for tests: a READ that finds the per-inode reader busy forks its seed
@@ -1884,14 +1901,21 @@ impl SliceFsFilesystem {
     }
 
     /// The `pools:` line of the unmount: the counters of the zstd context
-    /// pools and of the read buffers of the store, on one line.
+    /// pools, of the read buffers and of the decoded-chunk slots of the
+    /// store, on one line (the slot part is the last one). A following
+    /// mount has no data of its own (a placeholder store): its reads go to
+    /// the views, and every view opens its store through the same `App`, so
+    /// the line of the current view has the counters of all of them.
     pub fn pools_line(&self) -> String {
+        if let Some(follow) = &self.follow {
+            return follow.current().fs().pools_line();
+        }
         let (codecs, buffers) = {
             let io = self.io.lock().unwrap_or_else(|e| e.into_inner());
             let store = io.store();
             (store.codecs(), store.buffers())
         };
-        format!("pools: {} buffers {}", codecs.stats(), buffers.stats())
+        format!("pools: {} buffers {} slots {}", codecs.stats(), buffers.stats(), buffers.slots().stats())
     }
 
     /// True if a test hook fails this rebase step (see `test_fail_steps`).
@@ -2016,7 +2040,7 @@ impl SliceFsFilesystem {
         let f = self.follow.as_ref()?;
         let bound = {
             let t = self.handles.lock();
-            if dir { t.dir_views.get(&fh).cloned() } else { t.views.get(&fh).cloned() }
+            if dir { t.dir_views.get(&fh).cloned() } else { t.views.get(&fh).map(|(v, _)| Arc::clone(v)) }
         };
         Some(bound.unwrap_or_else(|| f.current()))
     }
@@ -2742,18 +2766,35 @@ impl SliceFsFilesystem {
     /// the last-unlink decisions of one inode cannot interleave.
     fn uncount(&self, ino: u64) {
         let _ns = self.ns.lock(&[ino]);
-        let reclaim = {
+        let (last, reclaim) = {
             let mut t = self.handles.lock();
             let n = t.open_count.get_mut(&ino).expect("an open handle is counted");
             *n -= 1;
-            *n == 0 && {
+            let last = *n == 0;
+            let reclaim = last && {
                 t.open_count.remove(&ino);
                 t.orphans.remove(&ino)
-            }
+            };
+            (last, reclaim)
         };
-        // The store work runs after the table lock is released.
+        // The store work runs after the table lock is released. The last
+        // close frees the decoded-chunk slot of the inode (idle trim).
+        if last {
+            self.drop_slot(ino);
+        }
         if reclaim {
             self.reclaim_inode(ino);
+        }
+    }
+
+    /// Frees the decoded-chunk slot of `ino`, if its readers entry has one.
+    /// The map lock is held only to clone the entry; the reader and seed
+    /// locks are not taken, so this never waits for a READ in flight, and
+    /// such a READ keeps the bytes that it uses through its own clones.
+    fn drop_slot(&self, ino: u64) {
+        let entry = self.readers.lock().get(&ino).cloned();
+        if let Some(entry) = entry {
+            entry.slot.clear();
         }
     }
 
@@ -2770,7 +2811,9 @@ impl SliceFsFilesystem {
                 self.cells.remove(&cell);
             }
         }
-        self.readers.lock().remove(&ino);
+        // The entry drops after the unlock: its slot frees buffers.
+        let gone = self.readers.lock().remove(&ino);
+        drop(gone);
         match self.meta.delete_inode(ino) {
             Ok(()) | Err(MetaError::NotFound(_)) => {}
             Err(e) => eprintln!("[{}][FUSE] reclaim of inode {ino}: {e}", ts()),
@@ -3317,7 +3360,11 @@ impl SliceFsFilesystem {
     ///   is `root` (its node loads stay cached) and read with the fork; else
     ///   open a reader.
     ///
-    /// Each `content::Reader::open` here counts in `test_cold_reader_opens`.
+    /// Each open of a reader here counts in `test_cold_reader_opens`.
+    /// Every reader of `ino` here uses the one decoded-chunk slot of its
+    /// entry (an open is `content::Reader::open_with_slot` of it, a fork shares
+    /// it); a reader opened for a new content keeps it too, because a chunk
+    /// id names its checked bytes.
     fn read_root_with<T>(
         &self,
         ino: u64,
@@ -3327,26 +3374,39 @@ impl SliceFsFilesystem {
         let shared = self.readers.lock().get(&ino).cloned();
         let Some(shared) = shared else {
             // The first read of `ino`: open with no lock, then keep it.
-            let mut r = self.open_reader(root)?;
+            let slot = Arc::new(self.content.buffers().slots().owner());
+            let mut r = self.open_reader(root, &slot)?;
             let out = f(&mut r);
-            let entry = InodeReader::new(r);
-            let mut readers = self.readers.lock();
-            if readers.len() >= 64 && !readers.contains_key(&ino) {
-                readers.clear();
-            }
-            readers.entry(ino).or_insert_with(|| Arc::new(entry));
+            let entry = InodeReader::new(r, slot);
+            // The old entries (a full map) and an entry that lost the race
+            // against a first READ on another worker drop after the unlock:
+            // their slots free buffers, and every READ takes this lock.
+            let (old, lost) = {
+                let mut readers = self.readers.lock();
+                let old = if readers.len() >= 64 && !readers.contains_key(&ino) { std::mem::take(&mut *readers) } else { HashMap::new() };
+                let lost = match readers.entry(ino) {
+                    std::collections::hash_map::Entry::Occupied(_) => Some(entry),
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(Arc::new(entry));
+                        None
+                    }
+                };
+                (old, lost)
+            };
+            drop(old);
+            drop(lost);
             return out;
         };
         let Some(mut r) = shared.reader.try_lock() else {
             let fork = shared.seed.lock().as_ref().filter(|s| s.key() == *root).map(content::Reader::fork);
             let mut r = match fork {
                 Some(r) => r,
-                None => self.open_reader(root)?,
+                None => self.open_reader(root, &shared.slot)?,
             };
             return f(&mut r);
         };
         if r.key() != *root {
-            *r = self.open_reader(root)?;
+            *r = self.open_reader(root, &shared.slot)?;
         }
         let hook = self.read_hook.lock().clone();
         if let Some(hook) = hook {
@@ -3359,10 +3419,18 @@ impl SliceFsFilesystem {
         out
     }
 
-    /// `content::Reader::open` of `root` for `read_root_with`, counted.
-    fn open_reader(&self, root: &ObjectKey) -> std::io::Result<content::Reader> {
+    /// `content::Reader::open` of `root` for `read_root_with`, counted, with
+    /// the decoded-chunk slot `slot` of the inode.
+    fn open_reader(&self, root: &ObjectKey, slot: &Arc<storage_engine::SlotOwner>) -> std::io::Result<content::Reader> {
         self.cold_reader_opens.fetch_add(1, Ordering::Relaxed);
-        content::Reader::open(&self.content, root)
+        content::Reader::open_with_slot(&self.content, root, Arc::clone(slot))
+    }
+
+    /// Test probe: true if the readers map is not locked now (by this thread
+    /// or by another one).
+    #[doc(hidden)]
+    pub fn test_readers_unlocked(&self) -> bool {
+        self.readers.try_lock().is_some()
     }
 
     /// Test counter: the readers that the read paths opened from the store
@@ -4213,11 +4281,22 @@ impl SliceFsFilesystem {
 
     /// `test_release` that logs (see `release_write`); returns the LSN of
     /// the `Release` record, if one was appended.
-    pub(crate) fn release_logged(&self, _ino: u64, fh: u64, time: Option<(i64, u32)>) -> (Result<(), i32>, Option<Lsn>) {
+    pub(crate) fn release_logged(&self, ino: u64, fh: u64, time: Option<(i64, u32)>) -> (Result<(), i32>, Option<Lsn>) {
         if self.follow.is_some() {
             // The handle ends: the view that it kept loses one user. The last
             // drop of a view is a store write, so it runs with no lock held.
-            let bound = self.handles.lock().views.remove(&fh);
+            // At the last handle of the inode on the view of this handle,
+            // free the decoded-chunk slot of the inode in that view (the view
+            // can stay: the current view, handles of other inodes).
+            let (bound, last) = {
+                let mut t = self.handles.lock();
+                let bound = t.views.remove(&fh);
+                let last = bound.as_ref().is_some_and(|(v, i)| !t.views.values().any(|(w, j)| j == i && Arc::ptr_eq(v, w)));
+                (bound, last)
+            };
+            if let (Some((view, _)), true) = (&bound, last) {
+                view.fs().drop_slot(ino);
+            }
             drop(bound);
             return (Ok(()), None);
         }
@@ -4410,7 +4489,7 @@ impl SliceFsFilesystem {
             return Err(libc::ENOENT);
         }
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed) + 1;
-        self.handles.lock().views.insert(fh, view);
+        self.handles.lock().views.insert(fh, (view, ino));
         Ok((fh, false))
     }
 

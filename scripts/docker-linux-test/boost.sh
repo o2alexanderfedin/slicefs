@@ -51,7 +51,7 @@ finish() {
     [ -n "${LOGICAL_GC:-}" ] && echo "logical_after_gc_bytes=$LOGICAL_GC"
     [ -n "${CAS_GC:-}" ] && echo "cas_after_gc_bytes=$CAS_GC"
     [ -n "${NF_ALL:-}" ] && { echo "store_files_count=$NF_ALL"; echo "pack_files_count=$NF_PACKS"
-      echo "index_files_count=$NF_INDEX"; echo "segment_files_count=$NF_SEGS"; }
+      echo "snap_files_count=$NF_SNAP"; echo "index_files_count=$NF_INDEX"; echo "segment_files_count=$NF_SEGS"; }
     [ "$HWM" -gt 0 ] && echo "daemon_hwm_bytes=$HWM"
     echo "failures_count=$FAILS"
     echo "skip_tree_info=${SKIP_TREE_ON:-0}"
@@ -169,8 +169,11 @@ echo "== dedup summary (data added -> store growth)"
 sed 's/^/  /' $R/dedup.csv
 # Store file count after the copies (#8: tens, not hundreds of thousands).
 nf() { if [ -d "$1" ]; then find "$1" -type f | wc -l | tr -d ' '; else echo 0; fi; }
-NF_ALL=$(nf $R/store); NF_PACKS=$(nf $R/store/pack); NF_INDEX=$(nf $R/store/index); NF_SEGS=$(nf $R/store/segments)
-echo "  store files: $NF_ALL (pack $NF_PACKS, index $NF_INDEX, segments $NF_SEGS)"
+# Format 11 layout (docs/design/store-format.md): objects in pack/ and snap/.
+# A format 11 store has no index/ or segments/: their counts are 0, and they
+# stay in metrics.txt only because the baseline (scripts/baseline) has them.
+NF_ALL=$(nf $R/store); NF_PACKS=$(nf $R/store/pack); NF_SNAP=$(nf $R/store/snap); NF_INDEX=$(nf $R/store/index); NF_SEGS=$(nf $R/store/segments)
+echo "  store files: $NF_ALL (pack $NF_PACKS, snap $NF_SNAP)"
 unmount_fs
 # The logical bytes of a mounted store show only the committed files, so they are read after the unmount.
 LOGICAL_COPY=$(bytes "Logical bytes"); CAS_COPY=$(bytes "CAS bytes")

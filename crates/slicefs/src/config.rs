@@ -31,8 +31,13 @@ pub struct HostConfig {
     /// read buffers of the stores (`None`: on). The pools keep at most 16
     /// idle zstd contexts of each kind and at most 2 MiB of idle read
     /// buffers. Off is for A/B runs: each use gets a new context or buffer.
-    /// The stored bytes and the bytes that reads return are the same with
-    /// both values.
+    /// The key does not switch the decoded-chunk slot: with both values, a
+    /// chunk that is larger than a READ (or that a READ ends in) is fetched
+    /// and checked once and kept for the next READs of that file (the last
+    /// 8 such chunks of a file; at most 64 MiB for all files together; the
+    /// slot of a file is normally freed when its last handle closes). With
+    /// off, that chunk is in a new buffer. The stored bytes and the bytes
+    /// that reads return are the same with both values.
     pub pools: Option<bool>,
 }
 

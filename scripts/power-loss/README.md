@@ -5,20 +5,35 @@ store after the crash. It runs in a Linux Docker container. It answers
 review item IN-04 of Phase 23: the unit tests stop the process, but they
 do not drop the data that was written and not synced.
 
-## Status: the script does not run now
+## What it checks
 
-The script was written for the old `slicefs rehash`. That command changed
-the store in place. The current `slicefs rehash` does not change the source
-store. It writes a copy with another hash into a new store, and it needs
-the path of that new store. The script does not give that path. Thus the
-script stops in its setup step, before the first crash point. Also, the
-script reads a `FORMAT` file and a `segments` folder. A store has neither
-now. Issue #586 tracks the port of the test to the copy model (`rehash`
-writes a new store and does not change the source).
+`slicefs rehash SRC DST` does not change the source store SRC. It writes a
+copy with another hash into the new store DST. The test makes SRC, a copy
+of one seeded store, on LazyFS, and the run writes DST on LazyFS too.
+
+After each power loss, the script checks that:
+
+- SRC did not change: the folders `pack/`, `snap/`, `name/` and `branch/`
+  are byte-equal to the start, scrub is clean, the dry run counts the same
+  objects of the old hash, and a mount gives the same files.
+- DST is in one of three states: none (no store, or no header yet),
+  unfinished (each open is refused with "is not done: run the same slicefs
+  rehash command again"), or done (scrub is clean).
+
+Then it runs the same command again and checks that DST is done: scrub is
+clean, scrub verifies the same object count as a clean run, the header has
+the target hash, `rehash-tmp` is gone, SRC is still byte-equal, and a mount
+of DST gives the same files.
+
+## Current result
+
+On 2026-12-16 the test ran 115 crash points: 106 pass and 9 fail. The
+source is correct at all points. The failures are in the copy, after the
+values are copied. Issue #686 lists them.
 
 ## How it works
 
-The store is on [LazyFS](https://github.com/dsrhaslab/lazyfs) (release
+The stores are on [LazyFS](https://github.com/dsrhaslab/lazyfs) (release
 0.3.1, pinned by commit in the `Dockerfile`). LazyFS is a FUSE file system.
 It keeps written data in its own cache until `fsync`. Its `clear-cache`
 command drops all data that is not synced, as a power loss does.
@@ -29,7 +44,7 @@ calls, there are N + 1 crash points: one just before each call, and one
 after the end. For each point, the script runs the command again with the shim. The
 shim kills the process with SIGKILL just before its N-th sync-type call.
 Then the script sends `lazyfs::clear-cache` (the power loss), mounts
-LazyFS again, and checks the store.
+LazyFS again, and checks both stores.
 
 ## How to run
 
@@ -39,8 +54,8 @@ scripts/power-loss/run.sh
 
 It needs Docker with `/dev/fuse` (OrbStack or Docker Desktop on macOS). All
 mounts are in the container. The first run builds the image and slicefs
-(a few minutes). Then the run stops in the setup step (see "Status"
-above), with the exit code 2.
+(a few minutes). The exit code is 0 when all points pass, 1 when a point
+fails, and 2 when the setup fails.
 
 Variables: `PL_TO` (target hash, default `sha256`), `PL_ONLY=N` (one point),
 `PL_DEADLINE` (time limit of the loop in seconds, default 900),
@@ -64,6 +79,8 @@ Variables: `PL_TO` (target hash, default `sha256`), `PL_ONLY=N` (one point),
   the first item).
 - One small store and one direction (`blake3-256` to `sha256`). No large
   store, and no crash during the rerun (one crash per point).
+- No write log to replay: SRC is unmounted cleanly before the copy, so the
+  recovery step of `rehash` writes nothing in SRC.
 - `rename` calls that do not go through the C library (a raw system call)
   are not counted as points. The slicefs code uses the standard library,
   which calls the C library.
