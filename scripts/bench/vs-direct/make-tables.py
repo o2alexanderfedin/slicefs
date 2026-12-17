@@ -68,7 +68,7 @@ def load_steps(path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "st
 
 STRONG, WEAKR, STEP_NAMES, MEMR, IGNORER = load_steps()
 # Leaf frames of a thread that waits (macOS `sample` counts waiting threads).
-MAC_WAIT = re.compile(r"^(__psynch_cvwait|__ulock_wait2?|kevent\w*|__select\w*|mach_msg\w*|__workq_kernreturn|"
+MAC_WAIT = re.compile(r"^(__psynch_cvwait|__psynch_mutexwait|__ulock_wait2?|kevent\w*|__select\w*|mach_msg\w*|__workq_kernreturn|"
                       r"__semwait_signal|__recvfrom\w*|__accept\w*|poll|__wait4\w*|__sigsuspend\w*|__open\w*|read|recv\w*)$")
 
 
@@ -445,6 +445,7 @@ BREAK = [
     ("cold_read", "rand", "Cold read, random data"),
     ("cold_read", "text", "Cold read, text data"),
     ("warm_read", "rand", "Warm read, random data"),
+    ("warm_read", "text", "Warm read, text data"),
     ("cold_write", "rand", "Cold write (new data), random"),
     ("cold_write", "text", "Cold write (new data), text"),
     ("warm_write", "rand", "Warm write (duplicate data), random"),
@@ -454,15 +455,38 @@ BREAK = [
 ]
 
 
+def pretty(name):
+    """A short readable form of a Rust v0 mangled name (macOS `sample`): the
+    identifiers joined with ::. Other names stay as they are."""
+    if not name.startswith("_R"):
+        return name
+    t = re.sub(r"C[sh][0-9A-Za-z]*_", "", name[2:])
+    out, i = [], 0
+    while i < len(t):
+        m = re.match(r"(\d+)_?", t[i:])
+        if m:
+            n = int(m.group(1))
+            j = i + m.end()
+            ident = t[j:j + n]
+            if n and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", ident):
+                out.append(ident)
+                i = j + n
+                continue
+            i = j
+        else:
+            i += 1
+    return "::".join(out) if out else name
+
+
 def mem_callers(samples, mac, n=4):
     c, tot = collections.Counter(), 0
     for frames, k in samples:
         if not busy(frames, mac) or not classify2(frames)[1]:
             continue
         tot += k
-        u = next((f for f in frames if "::" in f and not re.match(r"<?(alloc|core|std|pools)::", f)
+        u = next((f for f in frames if ("::" in f or f.startswith("_R")) and not re.match(r"<?(alloc|core|std|pools)::", f)
                   and not any(rx.search(f) for rx in IGNORER) and not any(rx.search(f) for rx in MEMR)), "other")
-        u = re.sub(r"::\{closure#\d+\}", "", u)
+        u = re.sub(r"::\{closure#\d+\}", "", pretty(u))
         c[u[:90]] += k
     if not tot:
         return None
@@ -490,7 +514,7 @@ def breakdown(pl, prof_samples, mac, op, s):
     if mac:
         lines.append(f"| FUSE-T processes CPU (not profiled) | - | - | {fmt(med(pl.cpu_per(s, op, 'slicefs', 'fcpu')), 3)} | measured |")
     tm = sum(msh.values())
-    lines.append(f"| Daemon CPU, all steps | 100% | {tm * 100:.1f}% | {fmt(dcpu, 3)} | measured |")
+    lines.append(f"| Daemon CPU, all steps | {'-' if mac else '100%'} | {tm * 100:.1f}% | {fmt(dcpu, 3)} | measured |")
     for k in sorted(sh, key=lambda x: (-sh[x], x)):
         mm = f"{msh.get(k, 0) * 100:.1f}%"
         if mac:

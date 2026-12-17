@@ -1,0 +1,362 @@
+== profile runs: mib=256 quick=0 date=2026-12-17T00:39:24Z load=2.32
+TOOLS strace -- version 6.1; perf version 6.1.195
+TOOLS binary symbols: 485 blake3/zstd/fastcdc symbols
+threads=16 before strace rand
+--- strace -f -c -w name=cold_write.rand units=256 unit=MiB
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 88.19   58.467983       34802      1680       115 futex
+  6.02    3.991916        7858       508           poll
+  3.13    2.074243      691414         3         2 restart_syscall
+  1.41    0.933112       38879        24           fsync
+  0.55    0.366197         698       524           pwrite64
+  0.36    0.240712         143      1672           munmap
+  0.13    0.087352          84      1029       509 read
+  0.09    0.061423         118       518           writev
+  0.05    0.033098          19      1677           mmap
+  0.02    0.015691       15691         1           fdatasync
+  0.01    0.005454          12       437           mprotect
+  0.01    0.003979          29       135           write
+  0.01    0.003367          51        65           openat
+  0.00    0.003007         187        16           rename
+  0.00    0.002399         114        21           mremap
+  0.00    0.001620          27        59           madvise
+  0.00    0.001613          24        65           close
+  0.00    0.001428          22        64           getdents64
+  0.00    0.000708          17        40        24 statx
+  0.00    0.000597          74         8           mkdir
+  0.00    0.000416          13        32           newfstatat
+  0.00    0.000213          13        16           flock
+  0.00    0.000080          39         2           pread64
+  0.00    0.000053          13         4           getrandom
+------ ----------- ----------- --------- --------- ----------------
+100.00   66.296662        7708      8600       650 total
+--- strace -f -c -w name=warm_write.rand units=256 unit=MiB
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 71.42   55.201057       32644      1691       134 futex
+ 10.54    8.142933     2035733         4         3 restart_syscall
+ 10.44    8.069838       15792       511           poll
+  6.22    4.811101     4811100         1           fdatasync
+  0.77    0.596149      596148         1           fsync
+  0.24    0.184296         119      1544           munmap
+  0.16    0.123204         236       520           pwrite64
+  0.11    0.081523          78      1039       512 read
+  0.06    0.045459          87       519           writev
+  0.03    0.026557          17      1544           mmap
+  0.00    0.002182          44        49         1 openat
+  0.00    0.002097          24        86           getdents64
+  0.00    0.000670          15        43           newfstatat
+  0.00    0.000667          14        46           close
+  0.00    0.000649          28        23           madvise
+  0.00    0.000590         589         1           rename
+  0.00    0.000219          16        13           mprotect
+  0.00    0.000013          12         1           flock
+------ ----------- ----------- --------- --------- ----------------
+100.00   77.289203       10121      7636       650 total
+threads=16 after writes
+--- strace -f -c -w name=cold_read.rand units=256 unit=MiB
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 88.16   32.894818        4494      7319       527 futex
+  5.84    2.177946      725981         3         2 restart_syscall
+  2.84    1.059145         666      1589           poll
+  1.72    0.640917         151      4230           pread64
+  0.76    0.283458         137      2055           writev
+  0.32    0.118821          32      3646      1590 read
+  0.13    0.047227          94       498           munmap
+  0.12    0.044447          51       858           statx
+  0.11    0.039633          79       501           mmap
+  0.01    0.002762          72        38           mprotect
+  0.00    0.001513          42        36           getdents64
+  0.00    0.001105          58        19           openat
+  0.00    0.000835          92         9           madvise
+  0.00    0.000639          63        10           sched_yield
+  0.00    0.000406          21        19           close
+  0.00    0.000310          17        18           newfstatat
+  0.00    0.000005           4         1           getrandom
+------ ----------- ----------- --------- --------- ----------------
+100.00   37.313987        1789     20849      2119 total
+--- strace -f -c -w name=warm_read.rand units=256 unit=MiB
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 88.83   30.484404        4164      7320       514 futex
+  5.55    1.906340        1272      1498           poll
+  3.04    1.042073      347357         3         2 restart_syscall
+  1.11    0.381914          90      4217           pread64
+  0.80    0.274377         133      2055           writev
+  0.34    0.115644          32      3555      1499 read
+  0.13    0.044301          78       562           munmap
+  0.10    0.034409          61       562           mmap
+  0.09    0.030969          36       858           statx
+  0.00    0.001214          37        32           getdents64
+  0.00    0.000898          56        16           openat
+  0.00    0.000649          64        10           mprotect
+  0.00    0.000571          35        16           newfstatat
+  0.00    0.000490          49        10           madvise
+  0.00    0.000435          27        16           close
+  0.00    0.000422          52         8           sched_yield
+------ ----------- ----------- --------- --------- ----------------
+100.00   34.319111        1654     20738      2015 total
+threads=16 before strace text
+--- strace -f -c -w name=cold_write.text units=256 unit=MiB
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 86.55   80.523635       47117      1709       150 futex
+  7.46    6.944804       13724       506           poll
+  2.28    2.123412      707804         3         2 restart_syscall
+  1.79    1.667385      185264         9           fsync
+  1.02    0.947199      947199         1           fdatasync
+  0.54    0.498890         961       519           pwrite64
+  0.18    0.164618          98      1665           munmap
+  0.09    0.082147          79      1027       507 read
+  0.04    0.034360          66       518           writev
+  0.03    0.029667          17      1670           mmap
+  0.01    0.007699         366        21           mremap
+  0.00    0.003167           7       399           mprotect
+  0.00    0.002470          41        59           openat
+  0.00    0.002122          23        92           getdents64
+  0.00    0.001612          21        75           write
+  0.00    0.001446          30        48           madvise
+  0.00    0.001349         224         6           rename
+  0.00    0.000971          16        59           close
+  0.00    0.000795          17        46           newfstatat
+  0.00    0.000240          79         3           mkdir
+  0.00    0.000217          14        15         9 statx
+  0.00    0.000068          33         2           pread64
+  0.00    0.000065          10         6           flock
+  0.00    0.000035          11         3           getrandom
+------ ----------- ----------- --------- --------- ----------------
+100.00   93.038375       10996      8461       668 total
+--- strace -f -c -w name=warm_write.text units=256 unit=MiB
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 86.91   43.715088       26590      1644        87 futex
+  6.58    3.310658        6466       512           poll
+  3.37    1.695639      565212         3         2 restart_syscall
+  1.89    0.951381      951381         1           fdatasync
+  0.59    0.296580         572       518           pwrite64
+  0.32    0.162665         104      1560           munmap
+  0.17    0.087334          84      1033       513 read
+  0.09    0.043090          83       519           writev
+  0.07    0.033420          21      1560           mmap
+  0.00    0.001197          23        52           getdents64
+  0.00    0.000983          37        26           openat
+  0.00    0.000961          24        40           madvise
+  0.00    0.000392          15        26           close
+  0.00    0.000385          25        15           write
+  0.00    0.000361          13        26           newfstatat
+  0.00    0.000159          22         7           mprotect
+------ ----------- ----------- --------- --------- ----------------
+100.00   50.300292        6669      7542       602 total
+threads=16 after writes
+--- strace -f -c -w name=cold_read.text units=256 unit=MiB
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 88.89   34.448060        4973      6926       435 futex
+  5.45    2.112416      704138         3         2 restart_syscall
+  3.46    1.339466         885      1512           poll
+  1.09    0.422486          98      4297           pread64
+  0.73    0.283427         137      2055           writev
+  0.26    0.101803          28      3569      1513 read
+  0.10    0.037770          70       536           statx
+  0.01    0.002057          97        21           mprotect
+  0.00    0.001925          50        38           getdents64
+  0.00    0.001189         132         9           munmap
+  0.00    0.001024          51        20           openat
+  0.00    0.000692          86         8           madvise
+  0.00    0.000690          57        12           mmap
+  0.00    0.000590          29        20           close
+  0.00    0.000507          26        19           newfstatat
+  0.00    0.000315          78         4           sched_yield
+  0.00    0.000005           5         1           getrandom
+------ ----------- ----------- --------- --------- ----------------
+100.00   38.754425        2034     19050      1950 total
+--- strace -f -c -w name=warm_read.text units=256 unit=MiB
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 89.26   32.728937        4772      6858       370 futex
+  8.44    3.093362        2166      1428           poll
+  0.82    0.299223          69      4307           pread64
+  0.68    0.250196         121      2055           writev
+  0.45    0.165693       55231         3         2 restart_syscall
+  0.28    0.103666          29      3485      1429 read
+  0.05    0.017502          32       536           statx
+  0.00    0.001368          37        36           getdents64
+  0.00    0.001346         112        12           munmap
+  0.00    0.001301          86        15           mprotect
+  0.00    0.001005          55        18           openat
+  0.00    0.000825          45        18           newfstatat
+  0.00    0.000732          81         9           madvise
+  0.00    0.000547          42        13           mmap
+  0.00    0.000476          26        18           close
+  0.00    0.000301          37         8           sched_yield
+------ ----------- ----------- --------- --------- ----------------
+100.00   36.666482        1948     18819      1801 total
+--- strace -f -c -w name=tree_copy units=3943 unit=file
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 82.23  147.747869        1958     75443      2901 futex
+  9.04   16.250789     4062697         4         3 restart_syscall
+  5.25    9.425987         457     20596           poll
+  1.66    2.980583          93     31988           pwrite64
+  0.79    1.415397          58     24150           writev
+  0.62    1.121799          24     45080     20597 read
+  0.32    0.571922      285960         2           fsync
+  0.03    0.061086         145       419           munmap
+  0.02    0.031324          71       436           madvise
+  0.01    0.023041          53       427           mmap
+  0.00    0.008537          29       290           sched_yield
+  0.00    0.006653          62       107           mprotect
+  0.00    0.006627         509        13           mremap
+  0.00    0.006330          39       162           getdents64
+  0.00    0.004756          54        88         1 openat
+  0.00    0.002579          31        81           newfstatat
+  0.00    0.002537          29        87           close
+  0.00    0.000677         677         1           rename
+  0.00    0.000013          13         1           pread64
+  0.00    0.000007           7         1           flock
+------ ----------- ----------- --------- --------- ----------------
+100.00  179.668515         901    199376     23502 total
+--- strace -f -c -w name=tree_cold_read units=3943 unit=file
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 90.68   86.005797        1305     65888      3105 futex
+  4.45    4.217083         259     16275           poll
+  2.33    2.210961      736987         3         2 restart_syscall
+  1.16    1.095784          52     20924           writev
+  0.81    0.765040          20     37364     16276 read
+  0.53    0.498277          40     12363           pread64
+  0.04    0.037100          38       965           statx
+  0.01    0.007722          47       164           mprotect
+  0.00    0.004076          45        90           getdents64
+  0.00    0.002790          61        45           openat
+  0.00    0.001564          34        45           close
+  0.00    0.001558          34        45           newfstatat
+  0.00    0.000408          50         8           getrandom
+  0.00    0.000183          91         2           sched_yield
+  0.00    0.000168          84         2           mmap
+  0.00    0.000027          27         1           statfs
+------ ----------- ----------- --------- --------- ----------------
+100.00   94.848539         615    154184     19383 total
+--- strace -f -c -w name=direct_cold_write.rand units=256 unit=MiB
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 39.65    0.459403        1780       258           read
+ 32.37    0.375027      375026         1           fsync
+ 27.85    0.322711        1260       256           write
+  0.05    0.000601         150         4           openat
+  0.03    0.000371         370         1           execve
+  0.01    0.000145          16         9           mmap
+  0.01    0.000079          11         7           close
+  0.01    0.000073          24         3           mprotect
+  0.00    0.000036          12         3           brk
+  0.00    0.000031          10         3           rt_sigaction
+  0.00    0.000029          28         1           munmap
+  0.00    0.000025          12         2           dup2
+  0.00    0.000023          11         2           newfstatat
+  0.00    0.000020          10         2           pread64
+  0.00    0.000016          16         1           getrandom
+  0.00    0.000015          14         1         1 access
+  0.00    0.000014          13         1           prlimit64
+  0.00    0.000010          10         1           set_robust_list
+  0.00    0.000010           9         1           arch_prctl
+  0.00    0.000010           9         1           lseek
+  0.00    0.000009           8         1           set_tid_address
+  0.00    0.000008           8         1           rseq
+------ ----------- ----------- --------- --------- ----------------
+100.00    1.158666        2069       560         1 total
+--- strace -f -c -w name=direct_cold_read.rand units=256 unit=MiB
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 98.89    0.247982         961       258           read
+  0.76    0.001914           7       256           write
+  0.12    0.000300         300         1           execve
+  0.09    0.000219          54         4           openat
+  0.03    0.000087           9         9           mmap
+  0.02    0.000059          19         3           mprotect
+  0.02    0.000049           7         7           close
+  0.01    0.000027          27         1           munmap
+  0.01    0.000023          23         1           prlimit64
+  0.01    0.000020           6         3           brk
+  0.01    0.000019           6         3           rt_sigaction
+  0.00    0.000011          11         1           set_tid_address
+  0.00    0.000011           5         2           newfstatat
+  0.00    0.000009           4         2           dup2
+  0.00    0.000009           4         2           pread64
+  0.00    0.000008           7         1         1 access
+  0.00    0.000006           6         1           arch_prctl
+  0.00    0.000006           5         1           set_robust_list
+  0.00    0.000005           4         1           getrandom
+  0.00    0.000004           4         1           lseek
+  0.00    0.000004           4         1           rseq
+------ ----------- ----------- --------- --------- ----------------
+100.00    0.250774         448       559         1 total
+--- strace -f -c -w name=direct_cold_write.text units=256 unit=MiB
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 50.89    0.697381        2703       258           read
+ 31.63    0.433496      433496         1           fsync
+ 17.42    0.238704         932       256           write
+  0.02    0.000268          67         4           openat
+  0.02    0.000255         255         1           execve
+  0.00    0.000062           6         9           mmap
+  0.00    0.000044           6         7           close
+  0.00    0.000026           8         3           mprotect
+  0.00    0.000014           4         3           brk
+  0.00    0.000014          13         1           prlimit64
+  0.00    0.000012           3         3           rt_sigaction
+  0.00    0.000011          10         1           munmap
+  0.00    0.000010           5         2           dup2
+  0.00    0.000009           4         2           newfstatat
+  0.00    0.000008           4         2           pread64
+  0.00    0.000007           6         1         1 access
+  0.00    0.000005           4         1           lseek
+  0.00    0.000005           4         1           getrandom
+  0.00    0.000004           3         1           arch_prctl
+  0.00    0.000004           3         1           set_tid_address
+  0.00    0.000004           3         1           rseq
+  0.00    0.000004           3         1           set_robust_list
+------ ----------- ----------- --------- --------- ----------------
+100.00    1.370347        2447       560         1 total
+--- strace -f -c -w name=direct_cold_read.text units=256 unit=MiB
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 99.04    0.367153        1423       258           read
+  0.55    0.002040           7       256           write
+  0.10    0.000380         380         1           execve
+  0.10    0.000368          92         4           openat
+  0.07    0.000241          26         9           mmap
+  0.02    0.000084          27         3           mprotect
+  0.02    0.000075          25         3           rt_sigaction
+  0.02    0.000071          71         1           getrandom
+  0.02    0.000061           8         7           close
+  0.01    0.000044          21         2           newfstatat
+  0.01    0.000035          11         3           brk
+  0.01    0.000027          26         1         1 access
+  0.01    0.000025          24         1           munmap
+  0.01    0.000023          11         2           pread64
+  0.00    0.000016           8         2           dup2
+  0.00    0.000011          10         1           set_tid_address
+  0.00    0.000010           9         1           prlimit64
+  0.00    0.000010           9         1           arch_prctl
+  0.00    0.000009           9         1           rseq
+  0.00    0.000009           9         1           set_robust_list
+  0.00    0.000009           8         1           lseek
+------ ----------- ----------- --------- --------- ----------------
+100.00    0.370700         663       559         1 total
+threads=16 before perf rand
+--- perf name=cold_write.rand units=256 unit=MiB samples=1488
+--- perf name=warm_write.rand units=256 unit=MiB samples=573
+threads=16 after writes
+--- perf name=cold_read.rand units=256 unit=MiB samples=578
+--- perf name=warm_read.rand units=256 unit=MiB samples=216
+threads=16 before perf text
+--- perf name=cold_write.text units=256 unit=MiB samples=2001
+--- perf name=warm_write.text units=256 unit=MiB samples=618
+threads=16 after writes
+--- perf name=cold_read.text units=256 unit=MiB samples=1027
+--- perf name=warm_read.text units=256 unit=MiB samples=587
+--- perf name=tree_copy units=3943 unit=file samples=762
+--- perf name=tree_cold_read units=3943 unit=file samples=548
+done profile load=2.84

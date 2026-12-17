@@ -112,7 +112,7 @@ units. Thus you can compare each step with the gap.
   this page.
 - macOS: `sample` records each thread of the daemon every 1 ms. It also
   records threads that wait. The script drops a sample when its last frame is
-  an idle wait (for example `__psynch_cvwait`). A thread that is blocked in a
+  an idle wait (for example `__psynch_cvwait` or `__psynch_mutexwait`). A thread that is blocked in a
   system call such as `fsync` stays in the count. So the macOS shares are
   shares of busy samples, not of CPU time, and the table gives no ms/MiB
   for them. The FUSE-T processes (`go-nfsv4`, `FskitSrvModule`) have their
@@ -315,6 +315,9 @@ process.
   (section 5.4), as information only. The ratios compare the two sides of a
   row in the same round, one right after the other.
 - One machine. A different disk, CPU or OS version gives different numbers.
+- Other containers in the same Docker VM can drop the page cache of the VM
+  (for example other benchmarks in the privileged mode of `run.sh`). Then a
+  "warm" step on Linux can read from disk.
 - One client at a time (`dd`, `cp`, `cat` with one request in flight).
   Parallel clients are not measured.
 - The direct client CPU does not include the kernel writeback threads.
