@@ -307,8 +307,9 @@ The `unsafe` in test code is listed here with one line per file.
   allocator.
 - `crates/slicefs-cli/tests/replay_memory_tests.rs`: the same counting
   allocator.
-- `crates/slicefs-cli/tests/signal_tests.rs`: `signal(SIGHUP, SIG_IGN)` and
-  two `raise` calls.
+- `crates/slicefs-cli/tests/signal_tests.rs`: `signal(SIGHUP, SIG_IGN)`,
+  two `raise` calls, and a zeroed `sigaction` with a `sigaction` call that
+  reads the action of SIGHUP.
 - `crates/slicefs-cli/tests/stress_harness.rs`: a zeroed `rusage` and
   `getrusage`.
 - `crates/slicefs-cli/tests/no_take_out.rs`: the word in a parser of
@@ -590,7 +591,7 @@ compares these lines with the code.
 - count: crates/slicefs-cli/tests/no_take_out.rs 3
 - count: crates/slicefs-cli/tests/replay_memory_tests.rs 9
 - count: crates/slicefs-cli/tests/reply_after_locks.rs 2
-- count: crates/slicefs-cli/tests/signal_tests.rs 3
+- count: crates/slicefs-cli/tests/signal_tests.rs 5
 - count: crates/slicefs-cli/tests/stress_harness.rs 2
 - count: crates/slicefs/src/alloc_tune.rs 4
 - count: crates/slicefs/src/backend/dir.rs 4

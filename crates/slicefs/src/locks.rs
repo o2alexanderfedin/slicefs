@@ -13,8 +13,11 @@
 //! setattr and xattr order); it is never held across content I/O, hashing of
 //! file content or a splice.
 
+use std::sync::Arc;
+
 use chunk_store::lock_stats::Site;
 use chunk_store::sync::{Mutex, MutexGuard, Rank};
+use storage_engine::{Clock, SystemClock};
 
 /// Number of stripes (a power of two; [`stripe`] takes the top 8 bits).
 pub const STRIPES: usize = 256;
@@ -65,10 +68,17 @@ impl Default for NamespaceLocks {
 }
 
 impl NamespaceLocks {
+    /// The locks, timed (`lock-stats`) on the system clock.
     pub fn new() -> Self {
+        Self::with_clock(&(Arc::new(SystemClock::default()) as Arc<dyn Clock>))
+    }
+
+    /// The locks, timed (`lock-stats`) on `clock`: the clock of the store of
+    /// the file system.
+    pub fn with_clock(clock: &Arc<dyn Clock>) -> Self {
         NamespaceLocks {
             stripes: (0..STRIPES)
-                .map(|i| Stripe(Mutex::new_keyed(Rank::Stripe, i as u64, ()).timed(Site::Stripe)))
+                .map(|i| Stripe(Mutex::new_keyed(Rank::Stripe, i as u64, ()).timed(Site::Stripe, clock)))
                 .collect(),
             rename: Mutex::new(Rank::Rename, ()),
         }

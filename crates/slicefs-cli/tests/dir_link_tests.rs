@@ -577,9 +577,10 @@ fn set_xattr_and_unlink_leave_no_xattr_behind() {
     }
 }
 
-/// 4 threads for about 1 s create, unlink, link and rename names (shared by
-/// all threads, so lookups race with changes) within and between two
-/// directories. At the end every entry points to a live inode, each file's
+/// 4 threads run `OPS` creates, unlinks, links and renames each, on names
+/// that all threads share (so lookups race with changes), within and
+/// between two directories. A count of ops, not a time: the test does not
+/// run for a fixed real time. At the end every entry points to a live inode, each file's
 /// link count equals its number of entries, and no inode without entries
 /// is left.
 #[test]
@@ -590,8 +591,9 @@ fn namespace_ops_in_parallel_keep_the_tree_consistent() {
         fs.simulate_mkdir(1, "a", 0o755, 0o022, 0, 0).unwrap(),
         fs.simulate_mkdir(1, "b", 0o755, 0o022, 0, 0).unwrap(),
     ];
+    /// The ops of each thread (about 0.4 s on a laptop).
+    const OPS: u32 = 8000;
     let created = Mutex::new(Vec::new());
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
     std::thread::scope(|s| {
         for t in 0..4u64 {
             let (fs, created) = (&fs, &created);
@@ -603,7 +605,7 @@ fn namespace_ops_in_parallel_keep_the_tree_consistent() {
                     x ^= x << 17;
                     x % n
                 };
-                while std::time::Instant::now() < end {
+                for _ in 0..OPS {
                     let (d1, d2) = (dirs[next(2) as usize], dirs[next(2) as usize]);
                     let (n1, n2) = (format!("n{}", next(6)), format!("n{}", next(6)));
                     match next(4) {

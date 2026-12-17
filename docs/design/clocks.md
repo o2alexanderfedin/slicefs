@@ -74,6 +74,8 @@ and until when.
   `Store::clock`, so all stores of one `App` share one clock. See
   [composition-root.md](composition-root.md).
 - `ChunkStore::clock` gives the clock of the engine store of a front.
+- `BranchLog::clock` gives the clock of the store that opened the branch.
+  The write log times its locks on it.
 - `SliceFsFilesystem::clock` is the clock of a mount: the clock of its
   content store. The request deadline, the pool, the retry park, the commit
   timer and the unmount watcher of the mount get this clock.
@@ -101,6 +103,11 @@ and until when.
 - The S3 store waits between two tries of a call on a tokio timer, not on
   the `Clock`. `S3Store::connect_with_timer` gives the store a runtime of
   its own, for a test with paused tokio time.
+- The lock-stats recorder (feature `lock-stats`). Each timed lock gets the
+  clock of its store when it is made (`.timed(site, clock)`).
+  `lock_stats::lock` also gets a clock. In a test on a `ManualClock`, the
+  lock rows are in virtual time. A program that uses the system clock gets
+  the rows in real time.
 
 ## What does not read the clock
 
@@ -115,33 +122,64 @@ and until when.
 In CI, `scripts/time-inventory.sh` checks the waits and time reads of
 `slicefs` and `storage-engine` against these lists.
 
-The script also checks the real sleeps in tests. Some tests must stay on
-real time, because they use real processes, signals or a FUSE mount. Such a
-test must wait for an event, not for a fixed time.
+The script also checks the waits of the tests. Some tests must stay on real
+time, because they use real processes, signals or a FUSE mount. A test of
+this type must wait for an event, not for a fixed time.
 
-In a test, the script reads only the real sleep calls: `thread::sleep`,
-`time::sleep` and a bare `sleep` call. CI fails on such a sleep, with two
-exceptions:
+In a test, the script reads these waits:
 
-- An event poll. The comment above the sleep is
-  `// real time: event poll: <what>`. The sleep is in a loop that has two
-  parts:
+- A real sleep call: `thread::sleep`, `time::sleep` or a bare `sleep` call.
+- A timed wait: `recv_timeout` or `recv_deadline` with a constant time, a
+  condvar `wait_timeout` or `wait_timeout_while`, `park_timeout`, and a
+  tokio `timeout`.
+- A busy loop: a `while` or `loop` that reads the time and has no sleep and
+  no timed wait in it. It also has no exit on a state. Only the time ends
+  it.
+
+CI (the checks that run on each push and pull request) fails on such a wait.
+These are the exceptions:
+
+- An event poll. The comment above the sleep or the timed wait is `// real
+  time: event poll: <what>`. The wait is in a loop that has two parts:
   - An exit on the state that the test waits for. This is a part of the
-    `while` condition that does not read the time, or a `break` or `return`
-    of the loop under an `if` that does not read the time. A `break` of an
-    inner loop, a `return` in a closure and a `?` do not count.
+    `while` condition that does not read the time. Or it is a `break` or
+    `return` of the loop under an `if` that does not read the time. A
+    `break` of an inner loop, a `return` in a closure and a `?` do not
+    count.
   - A time limit. This is a `for` loop, or `.elapsed()` or `Instant::now()`
     in the loop.
 
-  A poll with no time limit passes only in a function that has a row in
-  the `UNBOUNDED` table of the script.
+  A poll with no time limit passes only in a function that has a row in the
+  `UNBOUNDED` table of the script.
+- An event wait. The timed wait ends on the event, and the test fails at its
+  time limit. The script finds one of these in the code:
+  - `.expect`, `.unwrap` or `?` on the result;
+  - `assert_eq!` of the result with `Ok(..)`;
+  - a later `.expect` or `.unwrap` of the variable that holds the result;
+  - a `match` in which each `Err` arm panics;
+  - `wait_timeout_while`. Its predicate is the state.
+- A watchdog. The comment above the timed wait is `// real time: watchdog:
+  <reason>`. The time is the limit of a wait for an event. An example is a
+  hook that parks until the test lets it go. A run that passes gets the
+  event before the limit. Above a sleep, this comment is not a reason.
+- Virtual time. This is a condvar wait whose time comes from `.slice(` of a
+  `SliceScope` on its line. It is also a tokio `timeout` in a file that
+  pauses tokio time.
 - A sleep of a by-hand spike. A by-hand spike is a test with `#[ignore]`
   that only a person runs and that measures real time. The test must have a
   row in the `SPIKES` table of the script.
 
-The script does not find other fixed waits in a test. Examples are
-`recv_timeout`, `park_timeout`, a timed condvar wait, a loop that only
-reads `Instant`, a sleep through a `Clock` value, and a fixed wait in a
-production function that a test calls. The code review must find these.
-The comment `// real time: watchdog: <reason>` marks the real-time limit of
-an event wait. It is not a reason for a sleep.
+CI fails on a wait that the test passes only at its time limit. An example
+is `assert!(rx.recv_timeout(d).is_err())`. Use an event that shows that the
+operation waits. This can be a pause point of the test hooks (`Pause`), or a
+count of the waiters (for example `test_step_waiters`). A loop of work runs
+a count of operations, not a time.
+
+The script does not find these waits:
+
+- a sleep through a `Clock` value;
+- a fixed wait in a production function that a test calls;
+- a `recv_timeout` whose time is a variable;
+- a `wait_for`.
+
+The code review must find them.

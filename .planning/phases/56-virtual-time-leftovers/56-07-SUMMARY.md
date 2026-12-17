@@ -144,7 +144,7 @@ The #390 table:
 
 The owner accepts or rejects these items at the phase verification. They are not hidden.
 
-**1. `lock_wait_rows.rs` stays on real time.** CONTEXT [CI gate on fixed waits] (locked) moves this test to the manual clock. It stays on real time:
+**1. `lock_wait_rows.rs` stays on real time.** **Closed 2026-12-17 (VT-03 leftovers, owner decision):** the lock-stats recorder now reads the clock of the store, the test runs on a `ManualClock` with exact zero rows, and a lock held across the park shows a hold of `PARK`. The `lock-stats` class is gone from `scripts/time-inventory.sh`. The text below is the old record. CONTEXT [CI gate on fixed waits] (locked) moves this test to the manual clock. It stays on real time:
 - Its rows come from the lock-stats recorder in `crates/chunk-store/src/sync.rs` (`Instant::now()` / `elapsed()`, gate class `lock-stats`). That recorder reads real time. Chunk-store is out of the scope of this phase (CONTEXT [scope]).
 - The VT-06 owner override of 2026-12-15 keeps the file as the optional real-time test behind the `lock-stats` feature. That override covers VT-06 (no tight wall-clock sample). It does not cover VT-03 (the manual clock for tests).
 - What 56-03 changed: the fixed wait is gone. The writer goes at the event "the readers have ended", the rows are window rows (`lock_stats::reset()` at the park, `snapshot()` before go), and the held-lock check reads `rank::held()` of the writer at the park.

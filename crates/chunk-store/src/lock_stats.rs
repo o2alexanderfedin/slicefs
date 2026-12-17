@@ -1,8 +1,11 @@
 //! Lock hold and wait times, for the stress harness and the spikes (Phase 18).
 //!
-//! Locks of the shim ([`crate::sync`]) built with `.timed(site)` record their
-//! times here. A std mutex (the `StoreIo` lock, which stays std) calls [`lock`]
-//! with its [`Site`] instead of `mutex.lock().unwrap()`.
+//! Locks of the shim ([`crate::sync`]) built with `.timed(site, clock)` record
+//! their times here. A std mutex (the `StoreIo` lock, which stays std) calls
+//! [`lock`] with its [`Site`] and a clock instead of `mutex.lock().unwrap()`.
+//! The times are read from that clock: the clock of the store that owns the
+//! lock (the clock of the `App`, the system clock by default; a test gives a
+//! `ManualClock`, so the rows are in virtual time).
 //!
 //! - Feature `lock-stats` off (default): [`lock`] is `m.lock().unwrap()` and
 //!   [`Guard`] is the std guard. No timing, no `hdrhistogram` dependency.
@@ -15,8 +18,10 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+use storage_engine::Clock;
+
 /// A lock site. All sites are defined here; a site is timed once a lock is
-/// built with `.timed(site)` or its code calls [`lock`] with it.
+/// built with `.timed(site, clock)` or its code calls [`lock`] with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Site {
     /// `ChunkStore.inner`, the store lock.
@@ -134,7 +139,7 @@ pub type Guard<'a, T> = MutexGuard<'a, T>;
 /// Lock `m` (panics on poison, as `unwrap` does).
 #[cfg(not(feature = "lock-stats"))]
 #[inline(always)]
-pub fn lock<T>(m: &Mutex<T>, _site: Site) -> Guard<'_, T> {
+pub fn lock<'a, T>(m: &'a Mutex<T>, _site: Site, _clock: &'a dyn Clock) -> Guard<'a, T> {
     m.lock().unwrap()
 }
 
@@ -157,11 +162,11 @@ pub(crate) use on::record;
 
 #[cfg(feature = "lock-stats")]
 mod on {
-    use super::{Mutex, MutexGuard, Site, SiteStats};
+    use super::{Clock, Mutex, MutexGuard, Site, SiteStats};
     use hdrhistogram::Histogram;
     use std::ops::{Deref, DerefMut};
     use std::sync::{OnceLock, TryLockError};
-    use std::time::Instant;
+    use std::time::Duration;
 
     fn hist() -> Histogram<u64> {
         Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).unwrap()
@@ -193,12 +198,14 @@ mod on {
         r.hold.saturating_record(hold_ns);
     }
 
-    /// The std guard plus the times of this acquisition. Derefs to `T`.
+    /// The std guard plus the times of this acquisition, on the clock of
+    /// the lock. Derefs to `T`.
     pub struct TimedGuard<'a, T> {
         g: Option<MutexGuard<'a, T>>,
         site: Site,
+        clock: &'a dyn Clock,
         wait_ns: u64,
-        acquired: Instant,
+        acquired: Duration,
     }
 
     impl<T> Deref for TimedGuard<'_, T> {
@@ -216,7 +223,7 @@ mod on {
 
     impl<T> Drop for TimedGuard<'_, T> {
         fn drop(&mut self) {
-            let hold_ns = self.acquired.elapsed().as_nanos() as u64;
+            let hold_ns = self.clock.now().saturating_sub(self.acquired).as_nanos() as u64;
             // Release the site lock first: the recorder never runs inside a
             // site lock and its cost is not in the measured hold.
             drop(self.g.take());
@@ -225,19 +232,19 @@ mod on {
     }
 
     /// Lock `m` (panics on poison, as `unwrap` does) and time the wait and the
-    /// hold. The wait is 0 when the lock was free.
-    pub fn lock<T>(m: &Mutex<T>, site: Site) -> TimedGuard<'_, T> {
+    /// hold on `clock`. The wait is 0 when the lock was free.
+    pub fn lock<'a, T>(m: &'a Mutex<T>, site: Site, clock: &'a dyn Clock) -> TimedGuard<'a, T> {
         let (g, wait_ns) = match m.try_lock() {
             Ok(g) => (g, 0),
             Err(TryLockError::WouldBlock) => {
-                let t = Instant::now();
+                let t = clock.now();
                 let g = m.lock().unwrap();
-                (g, t.elapsed().as_nanos() as u64)
+                (g, clock.now().saturating_sub(t).as_nanos() as u64)
             }
             // Same panic as `m.lock().unwrap()`.
             Err(TryLockError::Poisoned(_)) => (m.lock().unwrap(), 0),
         };
-        TimedGuard { g: Some(g), site, wait_ns, acquired: Instant::now() }
+        TimedGuard { g: Some(g), site, clock, wait_ns, acquired: clock.now() }
     }
 
     /// One entry per site, in `Site::ALL` order.
