@@ -625,8 +625,8 @@ Method:
 Target, `pools = true`: random uses 1.4 ms/MiB and text uses 3.1 ms/MiB. The
 target is not met.
 
-**Known limits on macOS with 16 MiB chunks** (measured at commit `7437bf9c`;
-work on the fixes continues)
+**macOS with 16 MiB chunks, before the fixes of plan 55-07** (measured at
+commit `7437bf9c`)
 
 Same run and method, `--chunk-profile 1024/4096/16384`.
 
@@ -639,14 +639,32 @@ Same run and method, `--chunk-profile 1024/4096/16384`.
 
 (a) Measured before the fix of plan 55-07, as in the Linux table.
 
-- **The memory grows with the file size.** One round, random data,
-  `pools = true`: the peak footprint is 83, 180, 212 and 237 MiB for files of
-  64, 256, 512 and 1024 MiB (maximum RSS 259, 543, 707 and 894 MiB). The
-  growth gets smaller as the file gets larger, but it does not stop at 1 GiB.
-  The memory of the daemon for one file must be bounded. Do not use the
-  16 MiB profile on macOS until this is fixed.
-- **The slot hits only about half of the lookups**: 137-151 hits for 147-163
-  misses (Linux: about 95%). The cause was not examined.
+At commit `7437bf9c`, two limits were found:
+
+- **The memory grew with the file size.** One round, random data,
+  `pools = true`: the peak footprint was 83, 180, 212 and 237 MiB for files
+  of 64, 256, 512 and 1024 MiB (maximum RSS 259, 543, 707 and 894 MiB).
+- **The slot hit only about half of the lookups**: 137-151 hits for 147-163
+  misses (Linux: about 95%).
+
+Plan 55-07 fixed both. These are counter and memory checks, not timing rows:
+
+- **Memory.** The macOS allocator kept freed big blocks dirty, so they stayed
+  in the footprint of the daemon. Now the `slicefs` binary maps each block
+  above 1152 KiB with its own `mmap` and unmaps it at free. The bound for big
+  buffers is 196 MiB: the 64 MiB slot cap plus 4 READs in flight of 33 MiB.
+- **Hit rate.** macOS sends READs of 1 MiB out of order. A file now keeps its
+  last 8 chunks, and READs that miss the same chunk share one fetch.
+
+| File | Code | Peak footprint MiB | Max RSS MiB | Slot hit rate |
+|---|---|---|---|---|
+| 2 GiB | `7437bf9c` | 276 | 1085 | 39% |
+| 2 GiB | after 55-07 | 89 | 93 | 82% |
+| 4 GiB | after 55-07 | 99 | 103 | 82% |
+
+Two file sizes do not prove that the memory stays flat for all sizes. The
+values stay far below the bound. The `mmap` rule also applies to big blocks
+on the write path on macOS. Its effect on write speed was not measured.
 
 ### 8.3 Design lanes and what survived the critics
 
