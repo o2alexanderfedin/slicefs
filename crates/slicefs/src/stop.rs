@@ -223,6 +223,7 @@ mod tests {
         }
         s.stop();
         // The sender is dropped when the loop ends: no value, and no timeout.
+        // real time: watchdog: the bound of the wait for the end of the loop (the sender drops)
         assert_eq!(rx.recv_timeout(LIMIT), Err(mpsc::RecvTimeoutError::Disconnected));
         h.join().unwrap();
     }

@@ -1330,7 +1330,7 @@ mod tests {
             sc.spawn(move || {
                 let _x = fs2.gate_exclusive();
                 held2.wait();
-                // A bound of real time only for a test that fails.
+                // real time: watchdog: a bound of real time only for a test that fails
                 let _ = end_rx.recv_timeout(Duration::from_secs(600));
             });
             held.wait();
@@ -1396,6 +1396,7 @@ mod tests {
         let (s, f, r) = (Arc::clone(&seen), Arc::clone(&fs), Arc::clone(&released));
         // The job stays in flight until the test sees the drain wait for it.
         mfs.run(0, move || {
+            // real time: watchdog: the job goes on by itself after 5 s; the test fails on a false got
             let got = release_rx.recv_timeout(Duration::from_secs(5)).is_ok();
             r.store(got, std::sync::atomic::Ordering::SeqCst);
             s.lock().unwrap().push((f.is_shut_down(), f.test_flusher_running()));
@@ -1506,6 +1507,7 @@ mod tests {
             sc.spawn(move || {
                 let _x = fs.gate_exclusive();
                 held.wait();
+                // real time: watchdog: the holder ends when the release has ended, or after 200 ms if the release waits for the gate
                 let _ = done_rx.recv_timeout(Duration::from_millis(200));
             });
             held.wait();

@@ -157,6 +157,8 @@ crates/metadata/src/store[.]rs@*@apply_lock[.]try_lock@not-storage@a std::sync m
 crates/slicefs/src/filesystem[.]rs@*@shared[.](reader[.])?try_lock@not-storage@a std::sync mutex
 crates/slicefs/src/filesystem[.]rs@test_readers_unlocked@readers[.]try_lock@not-storage@a std::sync mutex (the readers map, a test probe)
 crates/slicefs/src/filesystem[.]rs@setattr_size_logged@ns[.]try_lock@not-storage@a namespace stripe lock (std::sync mutex)
+crates/slicefs/src/filesystem[.]rs@new_entry@ns[.]try_lock@not-storage@a namespace stripe lock (std::sync mutex)
+crates/slicefs/src/filesystem[.]rs@lock_cell@state[.]try_lock@not-storage@the lock of a file cell (a shim mutex)
 crates/slicefs/src/locks[.]rs@try_lock@try_lock@not-storage@a namespace stripe lock (std::sync mutex)
 crates/slicefs/src/filesystem[.]rs@hold_shared_until@TryLockError@not-storage@a std::sync lock of the commit gate (a bounded wait)
 crates/slicefs/src/header[.]rs@refuse_format_file|has_engine_dirs|has_data|only_engine_leftovers|install_new@*@store-path@the store dir checks and create of header.rs (43-05)

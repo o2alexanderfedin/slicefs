@@ -34,7 +34,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hdrhistogram::Histogram;
 use metadata::wal::WalConfig;
 use slicefs::stop::StopSignal;
-use slicefs::{Location, OpenMode, StoreOpener};
 use slicefs_cli::commit_timer::timed_commit;
 use slicefs_cli::filesystem::{Admit, SliceFsFilesystem, DIRTY_BUDGET};
 use slicefs_cli::flusher;
@@ -442,26 +441,6 @@ fn ns(d: Duration) -> u64 {
 
 fn new_fs(store: &Path, config: WalConfig) -> SliceFsFilesystem {
     common::new_fs_with(store, config)
-}
-
-/// `new_fs` through `app`: the engine store comes from `App::open_store`, so
-/// the clock of the store (and of `fs.clock()`) is the clock of `app`. The
-/// journal is `common::open_log` (salted with `TEST_STORE_ID`), so
-/// `common::reload_and_replay` takes the branch again at once.
-fn new_fs_on(app: &slicefs::App, store: &Path, config: WalConfig) -> SliceFsFilesystem {
-    use slicefs_traits::metadata::MetadataStore;
-    let opts = metadata::refs::options();
-    let mode = OpenMode { front: Some(opts.clone()), lease_proof: None, scratch: opts.scratch.clone(), local: None };
-    let es = app.open_store(&Location::Dir(store.to_path_buf()), &mode).unwrap();
-    let (writer, log) = common::open_log(&es, &common::branch(), &store.join("local"));
-    let cs = Arc::new(chunk_store::ChunkStore::on_branch(es, writer, opts).unwrap());
-    let wal = metadata::wal::create_wal(config, Arc::new(log)).unwrap();
-    let io = Arc::new(Mutex::new(metadata::store_io::StoreIo::new(store, cs)));
-    let mut meta = metadata::store::DictMetadataStore::new(io.clone());
-    meta.set_wal(wal);
-    let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
-    fs.meta().commit().unwrap();
-    fs
 }
 
 // ---- the run ---------------------------------------------------------------
@@ -1198,7 +1177,7 @@ fn run(cfg: Config) -> Outcome {
     let dir = TempDir::new().unwrap();
     let manual = (!cfg.real_time).then(ManualClock::new);
     let fs = match &manual {
-        Some(m) => new_fs_on(&common::manual_app(Arc::clone(m), storage_engine::Tuning::default()), dir.path(), cfg.wal.clone()),
+        Some(m) => common::new_fs_on(&common::manual_app(Arc::clone(m), storage_engine::Tuning::default()), dir.path(), cfg.wal.clone()),
         None => new_fs(dir.path(), cfg.wal.clone()),
     };
     let clock = fs.clock();

@@ -17,7 +17,7 @@
 use crate::error::{Error, Result, bad};
 use crate::liveness::{Alive, HostIds, Verdict};
 use crate::writer::{Item, end_dead};
-use crate::store::{Store, key_of};
+use crate::store::{Clock, Store, key_of};
 use crate::{Commit, ObjectId, Take, Writer};
 use std::any::Any;
 use std::fs::{self, File, TryLockError};
@@ -179,6 +179,8 @@ pub struct BranchLog {
     /// The records below are in a commit. Changed only by `commit`; an atomic,
     /// so that a commit and the appends of other threads need no common lock.
     covered: AtomicU64,
+    /// The clock of the store that opened the branch.
+    clock: Arc<dyn Clock>,
 }
 
 struct Found {
@@ -312,6 +314,7 @@ impl BranchLog {
             writers: f.writers,
             aside,
             covered: AtomicU64::new(covered.0),
+            clock: Arc::clone(&store.clock),
         };
         Ok((writer, log))
     }
@@ -408,6 +411,13 @@ impl BranchLog {
         }
         drop(locks);
         Ok(out)
+    }
+
+    /// The clock of the store that opened the branch (for a store that was
+    /// opened through an `App`, the clock of the `App`). The write log times
+    /// its locks on it (`lock-stats`).
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
     }
 
     /// Where the records are that must not go onto the branch, when another

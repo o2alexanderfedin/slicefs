@@ -269,6 +269,7 @@ fn start_load(a: &HostA, clock: &Arc<ManualClock>, round: &Round, journal: &Path
 fn wait_load(fault: &HostFault, rx: &mpsc::Receiver<u64>) {
     let most = (SLEEP_CAP.as_millis() / TEARDOWN_PACE.as_millis()) as u64;
     for _ in 0..most {
+        // real time: event poll: the end or the halt of the load of host A
         match rx.recv_timeout(TEARDOWN_PACE) {
             Ok(_) => return,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,

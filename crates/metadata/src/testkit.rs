@@ -156,7 +156,8 @@ fn build(
 /// directory listing at a time, not the store.
 pub fn bulk_store(io: &Arc<Mutex<StoreIo>>, spec: &BulkSpec) -> Result<ObjectKey, MetaError> {
     let (cs, cfg) = {
-        let g = lock_stats::lock(io, Site::Io);
+        let clock = io.lock().unwrap().store().clock();
+        let g = lock_stats::lock(io, Site::Io, &*clock);
         (Arc::clone(g.store()), g.tree_config())
     };
     let ok = |k: Vec<u8>, v: Vec<u8>| Ok::<_, MetaError>((k, v));

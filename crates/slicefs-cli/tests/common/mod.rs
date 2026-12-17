@@ -128,6 +128,27 @@ pub fn new_fs_with(store: &Path, config: WalConfig) -> SliceFsFilesystem {
     new_fs_with_options(store, config, metadata::refs::options())
 }
 
+/// `new_fs_with` through `app`: the engine store comes from
+/// `App::open_store`, so the clock of the store (and of `fs.clock()` and of
+/// the lock rows of the `lock-stats` recorder) is the clock of `app`. The
+/// journal is `open_log` (salted with `TEST_STORE_ID`), so
+/// `reload_and_replay` takes the branch again at once.
+pub fn new_fs_on(app: &slicefs::App, store: &Path, config: WalConfig) -> SliceFsFilesystem {
+    use slicefs::StoreOpener;
+    let opts = metadata::refs::options();
+    let mode = slicefs::OpenMode { front: Some(opts.clone()), lease_proof: None, scratch: opts.scratch.clone(), local: None };
+    let es = app.open_store(&slicefs::Location::Dir(store.to_path_buf()), &mode).unwrap();
+    let (writer, log) = open_log(&es, &branch(), &store.join("local"));
+    let cs = Arc::new(chunk_store::ChunkStore::on_branch(es, writer, opts).unwrap());
+    let wal = create_wal(config, Arc::new(log)).unwrap();
+    let io = Arc::new(Mutex::new(StoreIo::new(store, cs)));
+    let mut meta = DictMetadataStore::new(io.clone());
+    meta.set_wal(wal);
+    let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+    fs.meta().commit().unwrap();
+    fs
+}
+
 /// `new_fs_with` with chunk store options (for example a short
 /// `store_wait`, which makes a slow background sync a busy store).
 pub fn new_fs_with_options(store: &Path, config: WalConfig, opts: chunk_store::Options) -> SliceFsFilesystem {

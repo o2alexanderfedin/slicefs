@@ -223,6 +223,7 @@ fn run_helper(clock: &ManualClock, name: &str, f: impl FnOnce() + Send + 'static
         .unwrap();
     let mut ended = false;
     clock.advance_until(POLL, LIMIT, || {
+        // real time: watchdog: the real-time pace of one pass of the advance_until poll; the poll ends when the helper has ended
         ended = ended || !matches!(rx.recv_timeout(TEARDOWN_PACE), Err(mpsc::RecvTimeoutError::Timeout));
         ended
     });

@@ -67,6 +67,7 @@ fn parker() -> (RebaseHook, Receiver<()>, Sender<()>) {
     let hook: RebaseHook = Arc::new(move || {
         if n.fetch_add(1, Ordering::SeqCst) == 0 {
             parked_tx.send(()).ok();
+            // real time: watchdog: the hook goes on by itself after WAIT, so a test that fails does not hang
             let _ = go_rx.lock().unwrap().recv_timeout(WAIT);
         }
     });
