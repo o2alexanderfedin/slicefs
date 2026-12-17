@@ -345,7 +345,6 @@ fn readers_do_not_wait_when_steps_drop_rows() {
     let before = fs.test_rebase_count();
     let (slowest, snap) = std::thread::scope(|s| {
         let w = s.spawn(|| write(&fs, fh, 256 * KIB, &big));
-        // real time: watchdog: the bound of the wait for the park; the test fails on it after the writer is let go
         let reached = parked.recv_timeout(WAIT);
         lock_stats::reset();
         let slowest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| two_readers(&fs, &*manual, ino, &want)));
@@ -377,7 +376,6 @@ fn release_with_drops_does_not_block_readers_rows() {
     let before = fs.test_rebase_count();
     let (slowest, snap) = std::thread::scope(|s| {
         let rel = s.spawn(|| release(&fs, ino, fh));
-        // real time: watchdog: the bound of the wait for the park; the test fails on it after the writer is let go
         let reached = parked.recv_timeout(WAIT);
         lock_stats::reset();
         let slowest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| two_readers(&fs, &*manual, ino, &want)));

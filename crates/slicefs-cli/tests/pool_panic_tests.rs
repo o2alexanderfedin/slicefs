@@ -216,6 +216,7 @@ fn child_create_b(mode: &str, store: &Path) {
         std::thread::Builder::new().name("fuser-0".into()).spawn(job).unwrap();
         None
     };
+    // real time: watchdog: the abort ends the child first; after 3 s the child goes on, and the parent fails on CHILD END
     let _ = rx.recv_timeout(Duration::from_secs(3));
     println!("CHILD END");
     // A crash form: no commit and no drop of the file system.
@@ -232,6 +233,7 @@ fn child_full_queue() {
     let (_park_tx, park_rx) = mpsc::channel::<()>();
     pool.submit(0, Box::new(move || {
         let _ = started_tx.send(());
+        // real time: watchdog: the parked job goes on by itself after 10 s; the child aborts before that
         let _ = park_rx.recv_timeout(Duration::from_secs(10));
     }));
     started_rx.recv_timeout(Duration::from_secs(5)).expect("the worker took the first job");

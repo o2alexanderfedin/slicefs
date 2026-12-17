@@ -97,6 +97,7 @@ fn parker_at(calls: &'static [usize]) -> (RebaseHook, Receiver<()>, Sender<()>) 
     let hook: RebaseHook = Arc::new(move || {
         if calls.contains(&(n.fetch_add(1, Ordering::SeqCst) + 1)) {
             parked_tx.send(()).ok();
+            // real time: watchdog: the hook goes on by itself after 10 s, so a test that fails does not hang
             let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
         }
     });
@@ -776,7 +777,6 @@ fn a_second_stream_write_waits_for_the_push_without_the_cell() {
         let early = rx.try_recv();
         let (rtx, rrx) = channel();
         s.spawn(move || rtx.send(fs.test_read(ino, 0, 64 * KIB as u32)).ok());
-        // real time: watchdog: the bound of the wait for the read; the test fails on it after the push is let go
         let read = rrx.recv_timeout(WAIT);
         go.send(()).ok();
         assert!(waits, "B waits for the step in flight");
@@ -1437,7 +1437,6 @@ fn a_size_change_waits_for_a_finalize_step_without_the_cell() {
         let early = srx.try_recv();
         let (rtx, rrx) = channel();
         s.spawn(move || rtx.send(fs.test_read(ino, 0, 4096)).ok());
-        // real time: watchdog: the bound of the wait for the read; the test fails on it after the step is let go
         let read = rrx.recv_timeout(WAIT);
         go.send(()).ok();
         reached.expect("the finalize reached a step's I/O phase");

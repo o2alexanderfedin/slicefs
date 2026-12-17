@@ -218,6 +218,7 @@ fn two_readers_of_one_file_do_not_share_a_reader_wait() {
     fs.test_set_read_hook(Some(Arc::new(move || {
         if !parked.swap(true, Ordering::SeqCst) {
             let _ = inside_tx.lock().unwrap().send(());
+            // real time: watchdog: the hook goes on by itself after 10 s, so a test that fails does not hang
             let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
         }
     })));
@@ -273,6 +274,7 @@ fn a_busy_reader_never_forks_a_seed_of_old_content() {
     fs.test_set_read_hook(Some(Arc::new(move || {
         if !parked.swap(true, Ordering::SeqCst) {
             let _ = inside_tx.lock().unwrap().send(());
+            // real time: watchdog: the hook goes on by itself after 10 s, so a test that fails does not hang
             let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
         }
     })));

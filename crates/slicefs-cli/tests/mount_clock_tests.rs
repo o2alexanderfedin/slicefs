@@ -25,6 +25,7 @@ const LIMIT: Duration = Duration::from_secs(120);
 fn watchdog() -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
+        // real time: watchdog: the real-time bound of a test that hangs
         if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(LIMIT) {
             eprintln!("mount_clock_tests watchdog: no finish after {} s", LIMIT.as_secs());
             std::process::abort();
