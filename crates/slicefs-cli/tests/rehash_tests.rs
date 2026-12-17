@@ -1673,12 +1673,8 @@ fn a_rehash_copy_is_refused_until_sys_rehash_done() {
     assert_eq!(tag.kind, metadata::kinds::K_CHUNK, "the tag names a plain object");
     same_store(&before, &dst);
     slicefs_cli::open::open_read_only(&app, &dst).unwrap();
-    // The stop after the tag comes before `rehash-tmp` is removed. Run again:
-    // the copy is done, so nothing changes but the temp files of the stopped
-    // run, which go (#686).
-    assert!(dst.join(REHASH_TMP_DIR).exists(), "the stop leaves rehash-tmp");
-    let mut files = tree(&dst);
-    files.retain(|k, _| !k.starts_with(REHASH_TMP_DIR));
+    // Run again: the copy is done, so nothing changes.
+    let files = tree(&dst);
     let report = rehash(&store, "sha256", false);
     assert!(report.contains("is done already") && report.contains(header::REHASH_DONE_TAG), "{report}");
     assert_eq!(tree(&dst), files);
@@ -2627,6 +2623,11 @@ mod rehash_crash {
         }
     }
 
+    /// The services of a test whose store of the copy crashes by `crash`.
+    fn crash_app(crash: &Arc<Crash>) -> slicefs::App {
+        common::builder(slicefs::Config::default()).backend(Arc::new(CrashBackend(Arc::clone(crash)))).build().unwrap()
+    }
+
     /// A run of `rehash --to sha256` of `store` into `copy_path(store)` that
     /// crashes at the swap `at`, or at the start of the step `fire_at` (the
     /// run then goes on with a crashed copy; with `stop_after` it stops
@@ -2634,7 +2635,7 @@ mod rehash_crash {
     fn crashed_run(store: &Path, at: Option<(Space, &str)>, fire_at: Option<Step>, stop_after: Option<Step>) -> String {
         let dst = copy_path(store);
         let crash = Crash::new(&dst, at);
-        let app = common::builder(slicefs::Config::default()).backend(Arc::new(CrashBackend(Arc::clone(&crash)))).build().unwrap();
+        let app = crash_app(&crash);
         let on_step = |s: Step| {
             if Some(s) == fire_at {
                 crash.fire();
@@ -2658,52 +2659,6 @@ mod rehash_crash {
         storage::encode(header::REHASH_DONE_TAG)
     }
 
-    /// Points 105 to 107 of the power-loss test: the crash comes in the
-    /// publish of the done tag, after the lease of the branch of the copy
-    /// names the tag (`committing`) and before the tag is made. The open of
-    /// the rerun ends the dead lease and so finishes that tag (other mark,
-    /// same object); the done tag of the rerun is then the same tag, and the
-    /// rerun finishes the copy.
-    #[test]
-    fn rehash_crash_in_the_done_tag_is_finished_by_a_rerun() {
-        let dir = seeded_store();
-        let store = dir.path().join("store");
-        let dst = copy_path(&store);
-        let before = record(&store);
-        let files = tree(&store);
-        crashed_run(&store, Some((Space::Name, &done_key())), None, None);
-        assert_eq!(tree(&store), files, "the source is not changed");
-        assert_refused_at_open(&dst);
-        assert!(copy_writer(&dst, &common::branch()).is_some(), "the crash leaves the lease of the run");
-
-        let report = rehash(&store, "sha256", false);
-        assert!(!report.contains("is done already"), "{report}");
-        assert_finished(&dst, &before);
-        assert!(copy_writer(&dst, &common::branch()).is_none(), "no lease in the done copy");
-        assert_eq!(tree(&store), files, "the source is not changed");
-    }
-
-    /// Points 108 to 111: the crash comes after the done tag, before
-    /// `rehash-tmp` is removed and before the close. The rerun finds a done
-    /// copy, and it removes `rehash-tmp`.
-    #[test]
-    fn rehash_crash_after_the_done_tag_leaves_no_rehash_tmp_after_a_rerun() {
-        let dir = seeded_store();
-        let store = dir.path().join("store");
-        let dst = copy_path(&store);
-        let before = record(&store);
-        let e = crashed_run(&store, None, Some(Step::Done), Some(Step::Done));
-        assert!(e.contains("test hook"), "{e}");
-        assert!(is_done(&dst));
-        assert!(dst.join(REHASH_TMP_DIR).exists(), "the crash leaves rehash-tmp");
-        assert!(copy_writer(&dst, &common::branch()).is_some(), "the crash leaves the lease of the run");
-
-        let report = rehash(&store, "sha256", false);
-        assert!(report.contains("is done already"), "{report}");
-        assert_finished(&dst, &before);
-        assert!(copy_writer(&dst, &common::branch()).is_none(), "no lease in the done copy");
-    }
-
     /// A copy of the directory `from` at `to` (new files: a lock file gets a
     /// new inode, as with `cp -a` or a move to another machine).
     fn copy_dir(from: &Path, to: &Path) {
@@ -2718,33 +2673,31 @@ mod rehash_crash {
         }
     }
 
-    /// Points 112 and 113: the crash comes in the close, after the done tag
-    /// and after `rehash-tmp` is removed. The done copy keeps the lease of the
-    /// dead run on its branch: on this machine and path an open proves the
-    /// writer dead (the same kernel and lock file), but a copy of the
-    /// directory (the check of the power-loss test, or a store moved to
-    /// another machine) has no proof and waits `expire`. The rerun ends that
-    /// lease; then a copy of the directory mounts at once, with the files of
-    /// the source.
+    /// Points 108 to 113 of the power-loss test: a crash after the done tag.
+    /// The run closed the branch of the copy before the tag, so the done copy
+    /// has no lease of the run, also with no rerun. A copy of the directory
+    /// (the check of the power-loss test, or a store moved to another
+    /// machine) has no proof that a writer is dead, so a lease there would
+    /// make an open wait `expire`. The same command into that copy and a
+    /// mount of it do not wait, and the mount gives the files of the source.
     #[test]
-    fn rehash_crash_in_the_close_leaves_no_lease_after_a_rerun() {
+    fn rehash_crash_after_the_done_tag_leaves_no_lease() {
         let dir = seeded_store();
         let store = dir.path().join("store");
         let dst = copy_path(&store);
         let before = record(&store);
         crashed_run(&store, None, Some(Step::Done), None);
         assert!(is_done(&dst));
-        assert!(!dst.join(REHASH_TMP_DIR).exists(), "the run removed rehash-tmp before the close");
-        assert!(copy_writer(&dst, &common::branch()).is_some(), "the crash leaves the lease of the run");
+        assert!(!dst.join(REHASH_TMP_DIR).exists(), "rehash-tmp goes before the done tag");
 
-        let report = rehash(&store, "sha256", false);
-        assert!(report.contains("is done already"), "{report}");
-        assert_finished(&dst, &before);
-        assert!(copy_writer(&dst, &common::branch()).is_none(), "the rerun ends the lease of the dead run");
-
-        let _dog = common::watchdog("rehash_crash_in_the_close_leaves_no_lease_after_a_rerun", Duration::from_secs(120));
         let moved = dir.path().join("moved");
         copy_dir(&dst, &moved);
+        let report = rehash_report_with(&common::app(None), &args(&store, &moved, "sha256", false), &mut |_| {}).unwrap();
+        assert!(report.contains("is done already"), "{report}");
+        assert!(copy_writer(&moved, &common::branch()).is_none(), "no lease of the dead run in the done copy");
+        same_store(&before, &moved);
+
+        let _dog = common::watchdog("rehash_crash_after_the_done_tag_leaves_no_lease", Duration::from_secs(120));
         let (poll, expire) = (Duration::from_millis(50), Duration::from_secs(60));
         let clock = ManualClock::new();
         let app = common::manual_app(Arc::clone(&clock), common::short_lease(Duration::from_millis(200), poll, expire));
@@ -2758,22 +2711,115 @@ mod rehash_crash {
         assert_eq!(files, dump_root(&store, &head.root), "the mount gives the files of the source");
     }
 
-    /// The same crash as above with a source with tags only: the branch of
-    /// the switch is the temporary holder. The rerun ends its dead lease, so
-    /// the holder can be deleted.
+    /// A crash in the close of the branch of the copy, before the done tag:
+    /// the copy is not done and keeps the lease of the dead run. The rerun
+    /// takes the branch (the proof of the same kernel and lock file),
+    /// finishes the copy, and gives the lease back.
     #[test]
-    fn rehash_crash_in_the_close_with_tags_only_leaves_no_holder_after_a_rerun() {
+    fn rehash_crash_in_the_close_is_finished_by_a_rerun() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let dst = copy_path(&store);
+        let before = record(&store);
+        crashed_run(&store, None, Some(Step::Refs), None);
+        assert_refused_at_open(&dst);
+        assert!(copy_writer(&dst, &common::branch()).is_some(), "the crash leaves the lease of the run");
+
+        let report = rehash(&store, "sha256", false);
+        assert!(!report.contains("is done already"), "{report}");
+        assert_finished(&dst, &before);
+        assert!(copy_writer(&dst, &common::branch()).is_none(), "no lease in the done copy");
+    }
+
+    /// The crash after the done tag with a source with tags only: the branch
+    /// of the switch is the temporary holder, closed before the tag. The
+    /// crash leaves the holder with no lease, and the rerun deletes it.
+    #[test]
+    fn rehash_crash_after_the_done_tag_with_tags_only_leaves_no_holder_after_a_rerun() {
         let dir = tag_only_store();
         let store = dir.path().join("store");
         let dst = copy_path(&store);
         crashed_run(&store, None, Some(Step::Done), None);
         assert!(is_done(&dst));
         let holder = holder_branch(node(&dst));
-        assert!(copy_writer(&dst, &holder).is_some(), "the crash leaves the lease of the run on the holder");
+        assert!(holder_left(&dst), "the crash leaves the holder");
+        assert!(copy_writer(&dst, &holder).is_none(), "the holder has no lease of the run");
 
         let report = rehash(&store, "sha256", false);
         assert!(report.contains("is done already"), "{report}");
         assert!(!holder_left(&dst), "the rerun removes the holder: {:?}", all_refs(&dst));
         assert_eq!(kept_names(&dst), kept_names(&store));
+    }
+
+    /// A copy that a run of an older build left (points 105 to 107 of the
+    /// power-loss test before #686): that run published the done tag through
+    /// the branch of the copy and crashed at the swap that makes the tag,
+    /// after the lease of the branch named it (`committing`). Here the run
+    /// stops after the refs, then a front of the branch of the copy publishes
+    /// the tag and the copy crashes at that swap. The open of the rerun ends
+    /// the dead lease and so makes that tag (another commit, the same
+    /// object). The done tag of the rerun counts it as made, and the rerun
+    /// finishes the copy.
+    #[test]
+    fn rehash_crash_in_the_done_tag_of_the_branch_is_finished_by_a_rerun() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let dst = copy_path(&store);
+        let before = record(&store);
+        let e = stopped_run(&store, Some(Step::Refs));
+        assert!(e.contains("test hook"), "{e}");
+        let crash = Crash::new(&dst, Some((Space::Name, &done_key())));
+        let (cs, log) = slicefs_cli::open::open_copy_target(&crash_app(&crash), &dst, &common::branch(), None).unwrap();
+        let e = err_text(header::write_done(&cs));
+        assert!(crash.fired(), "the crash point was not reached: {e}");
+        drop((cs, log));
+        assert_refused_at_open(&dst);
+        assert!(copy_writer(&dst, &common::branch()).is_some(), "the crash leaves the lease that names the tag");
+
+        let report = rehash(&store, "sha256", false);
+        assert!(!report.contains("is done already"), "{report}");
+        assert_finished(&dst, &before);
+        assert!(copy_writer(&dst, &common::branch()).is_none(), "no lease in the done copy");
+    }
+
+    /// A done copy with `rehash-tmp` (points 108 to 111 of the power-loss test
+    /// before #686: a run of an older build removed it after the done tag).
+    /// The same command into the done copy removes it and changes nothing else.
+    #[test]
+    fn rehash_into_a_done_copy_removes_a_left_rehash_tmp() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let before = record(&store);
+        let dst = copy(&store, "sha256");
+        let files = tree(&dst);
+        let tmp = dst.join(REHASH_TMP_DIR);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("map"), b"left by a crash").unwrap();
+
+        let report = rehash(&store, "sha256", false);
+        assert!(report.contains("is done already"), "{report}");
+        assert!(!tmp.exists(), "the rerun removes rehash-tmp");
+        assert_eq!(tree(&dst), files, "nothing else changes");
+        assert_finished(&dst, &before);
+    }
+
+    /// A done copy whose branch keeps the lease of a dead writer (a run of an
+    /// older build crashed in the close, after the done tag). The same
+    /// command into the done copy ends that lease, by the proof of the same
+    /// kernel and lock file.
+    #[test]
+    fn rehash_into_a_done_copy_ends_a_dead_lease_of_an_older_run() {
+        let dir = seeded_store();
+        let store = dir.path().join("store");
+        let dst = copy(&store, "sha256");
+        let crash = Crash::new(&dst, None);
+        let (cs, log) = slicefs_cli::open::open_copy_target(&crash_app(&crash), &dst, &common::branch(), None).unwrap();
+        crash.fire();
+        drop((cs, log));
+        assert!(copy_writer(&dst, &common::branch()).is_some(), "the crash leaves the lease");
+
+        let report = rehash(&store, "sha256", false);
+        assert!(report.contains("is done already"), "{report}");
+        assert!(copy_writer(&dst, &common::branch()).is_none(), "the rerun ends the dead lease");
     }
 }

@@ -1942,6 +1942,33 @@ mod tests {
         }
     }
 
+    /// #686: a done tag that names the object of `write_done` is the done tag
+    /// of the copy, also when another run made it (another commit). No store,
+    /// no tag, a tag of another object, or the object of another hash is not.
+    #[test]
+    fn the_done_tag_of_rehash_names_the_done_object() {
+        let app = test_app();
+        let sha = &chunk_store::hash::Sha256;
+        let opts = || chunk_store::Options { hasher: sha, ..Default::default() };
+        let empty = tempfile::tempdir().unwrap();
+        assert!(!done_tag_of_rehash(&app, empty.path(), sha).unwrap(), "no store");
+
+        let d = tempfile::tempdir().unwrap();
+        let cs = chunk_store::ChunkStore::open(d.path(), opts()).unwrap();
+        assert!(!done_tag_of_rehash(&app, d.path(), sha).unwrap(), "no tag");
+        write_done(&cs).unwrap();
+        cs.close().unwrap();
+        assert!(done_tag_of_rehash(&app, d.path(), sha).unwrap());
+        assert!(!done_tag_of_rehash(&app, d.path(), DEFAULT_HASHER).unwrap(), "the object of another hash");
+
+        let other = tempfile::tempdir().unwrap();
+        let cs = chunk_store::ChunkStore::open(other.path(), opts()).unwrap();
+        let id = cs.put(b"not done\n").unwrap();
+        cs.publish_tag(REHASH_DONE_TAG, id, K_CHUNK).unwrap();
+        cs.close().unwrap();
+        assert!(!done_tag_of_rehash(&app, other.path(), sha).unwrap(), "a tag of another object");
+    }
+
     /// A store that is no copy has no `rehash-of` line and is no target of a
     /// copy; a bad or a second `rehash-of` line is M9; a copy with an unknown
     /// incompat flag is refused by the command that writes it.
