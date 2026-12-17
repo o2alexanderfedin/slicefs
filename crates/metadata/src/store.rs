@@ -47,6 +47,7 @@ use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, AtomicUsize, Orderin
 
 use chunk_store::lock_stats::{self, Site};
 use chunk_store::sync::{self, Rank};
+use storage_engine::Clock;
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use crate::store_io::{NodeRead, NodeReader, NodeWrite, NodeWriter};
 use chunk_store::ChunkStore;
@@ -283,6 +284,9 @@ pub struct DictMetadataStore {
     /// The chunk store of `io`: hot-path node reads and writes use it with
     /// no lock held (`NodeReader`, a `NodeWriter` per call).
     cs: Arc<ChunkStore>,
+    /// The clock of the chunk store: the locks of this store are timed on it
+    /// (`lock-stats`).
+    clock: Arc<dyn Clock>,
     /// Hot-path node puts since the last commit sync, and the first put
     /// error since then: the next commit syncs them, or fails with the error
     /// (the `StoreIo` lock is not on the hot path).
@@ -410,9 +414,11 @@ pub struct RefsInit {
 impl DictMetadataStore {
     /// Create a new store with a root directory at inode 1.
     pub fn new(io: Arc<Mutex<StoreIo>>) -> Self {
+        // The clock of the store: the locks of this store are timed on it.
+        let clock = io.lock().unwrap().store().clock();
         // Build root inode + dir entries via put_node, then flush
         let (cs, trees) = {
-            let g = lock_stats::lock(&io, Site::Io);
+            let g = lock_stats::lock(&io, Site::Io, &*clock);
             (Arc::clone(g.store()), TreeIo::new(Arc::clone(g.store()), g.node_cache(), g.tree_config()))
         };
         // The empty manifest tree; a put error fails the next commit (as a
@@ -439,9 +445,9 @@ impl DictMetadataStore {
         root_meta.ctime_nsec = root_meta.mtime_nsec;
         // The root inode and the `.` and `..` of the root directory go into
         // the empty trees through the overlays; the first commit writes them.
-        let inodes = MapTree::with_sites("inode_data", Site::InodeLive, Site::InodeData, empty);
+        let inodes = MapTree::with_sites("inode_data", Site::InodeLive, Site::InodeData, empty, &clock);
         inodes.write(1, Some(root_meta));
-        let dirs = MapTree::with_sites("dir_data", Site::DirLive, Site::DirData, empty);
+        let dirs = MapTree::with_sites("dir_data", Site::DirLive, Site::DirData, empty, &clock);
         for name in [".", ".."] {
             dirs.write(entry_key(1, name), Some(DirValue { ino: 1, kind: KIND_DIR }));
         }
@@ -449,23 +455,24 @@ impl DictMetadataStore {
         DictMetadataStore {
             io,
             cs,
+            clock: Arc::clone(&clock),
             unsynced_puts: AtomicU64::new(0),
             tree_flush: AtomicUsize::new(TREE_FLUSH),
             put_error: lk(put_error),
-            inode_alloc: lk(InodeAlloc::new()).timed(Site::InodeAlloc),
+            inode_alloc: lk(InodeAlloc::new()).timed(Site::InodeAlloc, &clock),
             inodes,
             dirs,
             changes: AtomicU64::new(0),
             committed_changes: AtomicU64::new(0),
-            manifest: MapTree::new("manifest_data", Site::ManifestData, empty),
+            manifest: MapTree::new("manifest_data", Site::ManifestData, empty, &clock),
             trees,
             apply_lock: sync::Mutex::new(Rank::Apply, ()),
             prepared: AtomicBool::new(false),
-            xattrs: MapTree::new("xattr_data", Site::XattrData, empty),
+            xattrs: MapTree::new("xattr_data", Site::XattrData, empty, &clock),
             pre_root_sync: lk(None),
             logical_bytes: AtomicU64::new(0),
             inode_count: AtomicU64::new(1),
-            wal: lk(None).timed(Site::Wal),
+            wal: lk(None).timed(Site::Wal, &clock),
             wal_fail_seq: AtomicU64::new(0),
             wal_fail_cleared: AtomicU64::new(0),
             commit_lock: sync::Mutex::new(Rank::Rename, ()),
@@ -1351,7 +1358,7 @@ impl DictMetadataStore {
         // (kept in the store) and puts of other `StoreIo` users.
         self.begin_put_sync()
             .map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
-        lock_stats::lock(&self.io, Site::Io).begin_commit_sync()
+        lock_stats::lock(&self.io, Site::Io, &*self.clock).begin_commit_sync()
             .map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
         cs.sync().map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
         self.injected_fault(CommitFault::BeforePreRootSync)?;
@@ -2108,7 +2115,9 @@ impl DictMetadataStore {
     /// with [`FLAT_MAPS_REFUSED`] (an interim build of store format 8 wrote
     /// flat maps there; they are refused, never read).
     pub fn load_from_root(io: Arc<Mutex<StoreIo>>, root: &ObjectKey) -> Result<Self, MetaError> {
-        let mut io_guard = lock_stats::lock(&io, Site::Io);
+        // The clock of the store: the locks of this store are timed on it.
+        let clock = io.lock().unwrap().store().clock();
+        let mut io_guard = lock_stats::lock(&io, Site::Io, &*clock);
 
         // Read root record bytes
         let bytes = (*io_guard).get_object(root)
@@ -2139,7 +2148,7 @@ impl DictMetadataStore {
         check_tree_fields(&cs, &bytes)?;
 
         // The working root; only the root inode is read (sanity check).
-        let inodes = MapTree::with_sites("inode_data", Site::InodeLive, Site::InodeData, crate::store_io::to_id(&inode_data_digest));
+        let inodes = MapTree::with_sites("inode_data", Site::InodeLive, Site::InodeData, crate::store_io::to_id(&inode_data_digest), &clock);
         if inodes.read(&trees, &root_dir_ino)?.is_none() {
             return Err(MetaError::Corrupted(format!(
                 "root dir ino {} not found in inode_data after reload",
@@ -2148,30 +2157,31 @@ impl DictMetadataStore {
         }
 
         // The working root; no entry is read here.
-        let dirs = MapTree::with_sites("dir_data", Site::DirLive, Site::DirData, crate::store_io::to_id(&dir_data_digest));
+        let dirs = MapTree::with_sites("dir_data", Site::DirLive, Site::DirData, crate::store_io::to_id(&dir_data_digest), &clock);
 
         Ok(DictMetadataStore {
             io,
             cs,
+            clock: Arc::clone(&clock),
             unsynced_puts: AtomicU64::new(0),
             tree_flush: AtomicUsize::new(TREE_FLUSH),
             put_error: lk(None),
-            inode_alloc: lk(inode_alloc).timed(Site::InodeAlloc),
+            inode_alloc: lk(inode_alloc).timed(Site::InodeAlloc, &clock),
             inodes,
             dirs,
             changes: AtomicU64::new(0),
             committed_changes: AtomicU64::new(0),
             // The working root; no manifest is read here.
-            manifest: MapTree::new("manifest_data", Site::ManifestData, crate::store_io::to_id(&manifest_data_digest)),
+            manifest: MapTree::new("manifest_data", Site::ManifestData, crate::store_io::to_id(&manifest_data_digest), &clock),
             trees,
             apply_lock: sync::Mutex::new(Rank::Apply, ()),
             prepared: AtomicBool::new(false),
             // The working root; no xattr is read here.
-            xattrs: MapTree::new("xattr_data", Site::XattrData, crate::store_io::to_id(&xattr_data_digest)),
+            xattrs: MapTree::new("xattr_data", Site::XattrData, crate::store_io::to_id(&xattr_data_digest), &clock),
             pre_root_sync: lk(None),
             logical_bytes: AtomicU64::new(initial_logical_bytes),
             inode_count: AtomicU64::new(initial_inode_count),
-            wal: lk(None).timed(Site::Wal),
+            wal: lk(None).timed(Site::Wal, &clock),
             wal_fail_seq: AtomicU64::new(0),
             wal_fail_cleared: AtomicU64::new(0),
             commit_lock: sync::Mutex::new(Rank::Rename, ()),
@@ -2355,7 +2365,7 @@ mod tests {
         store.unlink(1, "d").unwrap();
         let root = store.commit().unwrap();
         // A new store from the root, with an empty node cache.
-        let cs = Arc::clone(lock_stats::lock(&io, Site::Io).store());
+        let cs = Arc::clone(io.lock().unwrap().store());
         let io = Arc::new(Mutex::new(StoreIo::new("mem", cs)));
         let store = DictMetadataStore::load_from_root(io, &root).unwrap();
         let (count, bytes) = (store.inode_count(), store.logical_bytes());
@@ -3498,7 +3508,7 @@ mod tests {
         let dirs = crate::store_io::to_id(&parse_key(&store.reader().get_object(&root).unwrap()[root_rec::DIR_DATA..root_rec::DIR_DATA + KEY_BYTES]));
         assert!(prolly::height(&prolly::Ctx::uncached(&store.cs), &dirs).unwrap() >= 2, "more than one leaf");
         // A new store from the root, with an empty node cache.
-        let cs = Arc::clone(lock_stats::lock(&io, Site::Io).store());
+        let cs = Arc::clone(io.lock().unwrap().store());
         let io = Arc::new(Mutex::new(StoreIo::new("mem", cs)));
         let store = DictMetadataStore::load_from_root(io, &root).unwrap();
         assert_eq!(store.lookup(b_dir, "m").unwrap(), f);
@@ -3718,7 +3728,7 @@ mod tests {
         assert_eq!(crate::inode::deserialize_inode(&leaf(dev)).unwrap(), store.get_inode(dev).unwrap());
         for bad in [0usize, 55, 57, 60, 71, 73] {
             let (root, _) = prolly::build(&store.cs, prolly::Config::DEFAULT, [(7u64.to_be_bytes().to_vec(), vec![0u8; bad])]).unwrap();
-            let m: MapTree<u64, InodeMeta> = MapTree::new("inode_data", Site::InodeData, root);
+            let m: MapTree<u64, InodeMeta> = MapTree::new("inode_data", Site::InodeData, root, &store.clock);
             let e = m.read(&store.trees, &7).unwrap_err();
             assert!(matches!(&e, MetaError::Corrupted(t) if t.contains("inode_data tree")), "{bad}: {e}");
             assert!(inode_leaf(&[0; 8], &vec![0u8; bad]).is_err(), "{bad}");

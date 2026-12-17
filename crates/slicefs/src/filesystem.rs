@@ -553,17 +553,19 @@ struct FileCell {
 }
 
 impl FileCell {
-    fn new(ino: u64) -> Self {
-        Self::make(ino, false)
+    /// A cell whose lock is timed (`lock-stats`) on `clock`, the clock of
+    /// the store.
+    fn new(ino: u64, clock: &Arc<dyn storage_engine::Clock>) -> Self {
+        Self::make(ino, false, clock)
     }
 
     /// The cell of a size change of a closed file (case B of
     /// `setattr_size_logged`).
-    fn transient(ino: u64) -> Self {
-        Self::make(ino, true)
+    fn transient(ino: u64, clock: &Arc<dyn storage_engine::Clock>) -> Self {
+        Self::make(ino, true, clock)
     }
 
-    fn make(ino: u64, transient: bool) -> Self {
+    fn make(ino: u64, transient: bool, clock: &Arc<dyn storage_engine::Clock>) -> Self {
         let state = CellState {
             file: OpenFileState::new(ino),
             write_handles: 0,
@@ -575,7 +577,7 @@ impl FileCell {
         FileCell {
             ino,
             transient,
-            state: sync::Mutex::new_keyed(Rank::Cell, ino, state).timed(Site::FileCell),
+            state: sync::Mutex::new_keyed(Rank::Cell, ino, state).timed(Site::FileCell, clock),
             dirty: AtomicUsize::new(0),
             stream: AtomicBool::new(true),
             last_write: AtomicU64::new(0),
@@ -835,15 +837,23 @@ const CELL_SHARDS: usize = 16;
 /// `ino -> Arc<FileCell>` in `CELL_SHARDS` shards. A shard lock is held only
 /// to find, add or remove an `Arc`, never while a cell is locked by the
 /// same caller, except to remove a retired cell (cell rank, then shard rank).
-struct CellMap([sync::Mutex<HashMap<u64, Arc<FileCell>>>; CELL_SHARDS]);
+/// The locks of the map and of its cells are timed (`lock-stats`) on
+/// `clock`, the clock of the store.
+struct CellMap {
+    shards: [sync::Mutex<HashMap<u64, Arc<FileCell>>>; CELL_SHARDS],
+    clock: Arc<dyn storage_engine::Clock>,
+}
 
 impl CellMap {
-    fn new() -> Self {
-        CellMap(std::array::from_fn(|_| sync::Mutex::new(Rank::Short, HashMap::new()).timed(Site::CellMap)))
+    fn new(clock: &Arc<dyn storage_engine::Clock>) -> Self {
+        CellMap {
+            shards: std::array::from_fn(|_| sync::Mutex::new(Rank::Short, HashMap::new()).timed(Site::CellMap, clock)),
+            clock: Arc::clone(clock),
+        }
     }
 
     fn shard(&self, ino: u64) -> &sync::Mutex<HashMap<u64, Arc<FileCell>>> {
-        &self.0[(ino % CELL_SHARDS as u64) as usize]
+        &self.shards[(ino % CELL_SHARDS as u64) as usize]
     }
 
     fn get(&self, ino: u64) -> Option<Arc<FileCell>> {
@@ -851,7 +861,7 @@ impl CellMap {
     }
 
     fn get_or_insert(&self, ino: u64) -> Arc<FileCell> {
-        Arc::clone(self.shard(ino).lock().entry(ino).or_insert_with(|| Arc::new(FileCell::new(ino))))
+        Arc::clone(self.shard(ino).lock().entry(ino).or_insert_with(|| Arc::new(FileCell::new(ino, &self.clock))))
     }
 
     /// Add `cell` if the map has no cell of its inode; false if it has one.
@@ -874,7 +884,7 @@ impl CellMap {
 
     /// Every cell, collected shard by shard (one shard lock at a time).
     fn all(&self) -> Vec<Arc<FileCell>> {
-        self.0.iter().flat_map(|sh| sh.lock().values().cloned().collect::<Vec<_>>()).collect()
+        self.shards.iter().flat_map(|sh| sh.lock().values().cloned().collect::<Vec<_>>()).collect()
     }
 }
 
@@ -1540,13 +1550,13 @@ impl SliceFsFilesystem {
             meta: Arc::new(meta),
             io,
             content,
-            cells: CellMap::new(),
+            cells: CellMap::new(&clock),
             dirty_total: AtomicUsize::new(0),
-            readers: sync::Mutex::new(Rank::Short, HashMap::new()).timed(Site::Readers),
+            readers: sync::Mutex::new(Rank::Short, HashMap::new()).timed(Site::Readers, &clock),
             cold_reader_opens: AtomicU64::new(0),
-            handles: sync::Mutex::new(Rank::Short, HandleTable::default()).timed(Site::Handles),
+            handles: sync::Mutex::new(Rank::Short, HandleTable::default()).timed(Site::Handles, &clock),
             dir_cursors: sync::Mutex::new(Rank::Short, HashMap::new()),
-            ns: NamespaceLocks::new(),
+            ns: NamespaceLocks::with_clock(&clock),
             next_fh: AtomicU64::new(0),
             store_path,
             read_only: false,
@@ -4881,7 +4891,7 @@ impl SliceFsFilesystem {
             if self.meta.get_inode(ino).is_err() {
                 return Err(libc::ENOENT);
             }
-            let cell = Arc::new(FileCell::transient(ino));
+            let cell = Arc::new(FileCell::transient(ino, &self.cells.clock));
             let mut g = self.lock_cell(&cell);
             if !self.cells.insert_new(&cell) {
                 drop(g);
@@ -6326,7 +6336,7 @@ mod tests {
     fn wait_step_ends_at_the_request_deadline() {
         let (fs, _dir) = fresh_fs();
         fs.test_set_step_wait(Duration::from_secs(3600));
-        let cell = FileCell::new(5);
+        let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
         let mut g = fs.lock_cell(&cell);
         g.stepping = Some(StepToken::default());
         {
@@ -6357,7 +6367,7 @@ mod tests {
         let manual = storage_engine::ManualClock::new();
         let fs = fs_on(&dir, manual.clone());
         fs.test_set_step_wait(Duration::from_secs(3600));
-        let cell = FileCell::new(5);
+        let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
