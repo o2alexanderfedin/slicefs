@@ -1,0 +1,770 @@
+//! The store index (#709): a lookup from an object id to the pack that has it,
+//! so that a branch open reads no pack table.
+//!
+//! The index is advisory. A store may have no index, or an incomplete one (an
+//! older build adds packs and writes no entry), so a miss is never proof that
+//! an object is absent, and a hit is only a pack to look at: the writer reads
+//! the table of the named pack before it counts the hit (see `Writer`).
+//!
+//! # Objects
+//!
+//! A *run* is a snapshot-form object ([`crate::snapshot`]) with the role
+//! [`ROLE_INDEX_RUN`]. Its location part holds one entry (50 bytes: id, pack
+//! index, offset, stored length, raw length, kind) for each object of the run,
+//! its dictionary part the packs that the entries name (41 bytes each), and
+//! its node part is empty. Pages are [`RUN_PAGE_BYTES`] of raw bytes. A run is
+//! stored in `snap/` with `snap_write`, under the hash of its bytes, with an
+//! origin (writer id, number) so that the floor rule of the collector keeps a
+//! run that its writer has written and no key names yet.
+//!
+//! # Keys
+//!
+//! The names of the runs are keys of [`Space::Index`]; each is written once:
+//!
+//! - the **round manifest** `m-<n:016x>` where `n` is `u64::MAX` minus the
+//!   build number, so the newest manifest sorts first and `list(prefix "m-",
+//!   limit 1)` gives it. Only the collector writes it, after all the runs it
+//!   names are durable. The value is one byte `bits`, and then for each of the
+//!   `2^bits` shards the name of its run and the name of its filter: a key of
+//!   33 bytes and a length of 8 bytes (little endian), twice, 82 bytes in
+//!   all. A name of 33 zero bytes and length 0 means none (a shard with no
+//!   entry has no run; a filter is written by a later build). The length of
+//!   the value must be `1 + 82 * 2^bits`, and `bits` is at most
+//!   [`MAX_BITS`].
+//! - the **delta key** `d-<run hex 66>-<len:016x>`: it names a run object that
+//!   one commit wrote. The text names the object, so a LIST gives it with no
+//!   GET.
+//!
+//! The shard of an id is the first `bits` bits of its digest, the bytes after
+//! the tag byte ([`shard_of`]). The order of ids is then also the order of
+//! shards.
+
+use crate::error::{Error, Result, bad, corrupt};
+use crate::pack::Loc;
+use crate::snap_file::SnapFile;
+use crate::snapshot::{Origin, ROLE_INDEX_RUN, SnapshotBuilder, SnapshotCfg};
+use crate::store::Store;
+use object_core::ObjectId;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use storage::{ErrorKind, PACK_KEY, PackKey, PackName, SnapName, Space};
+
+/// The raw bytes of a page of a run (D9): 327 entries of 50 bytes.
+pub const RUN_PAGE_BYTES: usize = 16 << 10;
+/// The most shards bits of a manifest: 65,536 shards, a value of about 5 MB.
+pub const MAX_BITS: u8 = 16;
+/// The bytes of a name in a manifest: a key and a length.
+const NAME_BYTES: usize = PACK_KEY + 8;
+/// The bytes of a shard in a manifest: the name of its run and of its filter.
+const SHARD_BYTES: usize = 2 * NAME_BYTES;
+/// The prefix of the keys of the round manifests.
+pub const MANIFEST_PREFIX: &str = "m-";
+/// The prefix of the keys of the commit deltas.
+pub const DELTA_PREFIX: &str = "d-";
+
+/// The key of the round manifest of build `n`: the newest build sorts first.
+pub fn manifest_key(n: u64) -> String {
+    format!("{MANIFEST_PREFIX}{:016x}", u64::MAX - n)
+}
+
+/// The build number of a manifest key, or `None` for any other text.
+pub fn parse_manifest_key(key: &str) -> Option<u64> {
+    let hex = key.strip_prefix(MANIFEST_PREFIX)?;
+    let digits_ok = hex.len() == 16 && hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    let inverse = digits_ok.then(|| u64::from_str_radix(hex, 16).ok()).flatten()?;
+    Some(u64::MAX - inverse)
+}
+
+/// The key of the delta object `name`.
+pub fn delta_key(name: SnapName) -> String {
+    format!("{DELTA_PREFIX}{}-{:016x}", name.key, name.len)
+}
+
+/// The object that a delta key names, or `None` for any other text.
+pub fn parse_delta_key(key: &str) -> Option<SnapName> {
+    let rest = key.strip_prefix(DELTA_PREFIX)?;
+    let (hex, len) = rest.split_once('-')?;
+    let digits_ok = len.len() == 16 && len.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    let len = digits_ok.then(|| u64::from_str_radix(len, 16).ok()).flatten()?;
+    Some(SnapName { key: PackKey::parse(hex)?, len })
+}
+
+/// The shard of an id for a manifest of `bits` bits: the first `bits` bits of
+/// its digest. 0 for `bits` 0.
+pub fn shard_of(id: &ObjectId, bits: u8) -> usize {
+    if bits == 0 {
+        return 0;
+    }
+    let digest = u64::from_be_bytes(id.0[1..9].try_into().expect("8 bytes"));
+    (digest >> (64 - u32::from(bits))) as usize
+}
+
+/// The run and the filter of one shard of a manifest. `None`: there is none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shard {
+    pub run: Option<SnapName>,
+    pub filter: Option<SnapName>,
+}
+
+/// The objects of one build of the base: `2^bits` shards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Manifest {
+    pub bits: u8,
+    pub shards: Vec<Shard>,
+}
+
+fn put_name(out: &mut Vec<u8>, name: Option<SnapName>) {
+    match name {
+        Some(n) => {
+            out.extend_from_slice(&n.key.0);
+            out.extend_from_slice(&n.len.to_le_bytes());
+        }
+        None => out.extend_from_slice(&[0; NAME_BYTES]),
+    }
+}
+
+/// The name in `b` (`NAME_BYTES` bytes): `Ok(None)` for none, `Err` for a key
+/// of zeros with a length or a length of 0 with a key.
+fn take_name(b: &[u8]) -> std::result::Result<Option<SnapName>, ()> {
+    let key: [u8; PACK_KEY] = b[..PACK_KEY].try_into().expect("33 bytes");
+    let len = u64::from_le_bytes(b[PACK_KEY..NAME_BYTES].try_into().expect("8 bytes"));
+    match (key == [0; PACK_KEY], len == 0) {
+        (true, true) => Ok(None),
+        (false, false) => Ok(Some(SnapName { key: PackKey(key), len })),
+        _ => Err(()),
+    }
+}
+
+impl Manifest {
+    /// The bytes of the value.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + SHARD_BYTES * self.shards.len());
+        out.push(self.bits);
+        for s in &self.shards {
+            put_name(&mut out, s.run);
+            put_name(&mut out, s.filter);
+        }
+        out
+    }
+
+    /// The manifest of a value, or `None` when the value is not one: no
+    /// byte, `bits` above [`MAX_BITS`], a length that does not fit `bits`, or
+    /// a name that is half none.
+    pub fn from_bytes(b: &[u8]) -> Option<Manifest> {
+        let (&bits, rest) = b.split_first()?;
+        if bits > MAX_BITS || rest.len() != SHARD_BYTES << bits {
+            return None;
+        }
+        let mut shards = Vec::with_capacity(rest.len() / SHARD_BYTES);
+        for s in rest.chunks_exact(SHARD_BYTES) {
+            let run = take_name(&s[..NAME_BYTES]).ok()?;
+            let filter = take_name(&s[NAME_BYTES..]).ok()?;
+            shards.push(Shard { run, filter });
+        }
+        Some(Manifest { bits, shards })
+    }
+
+    /// Each object that the manifest names (a run or a filter).
+    pub fn objects(&self) -> impl Iterator<Item = SnapName> + '_ {
+        self.shards.iter().flat_map(|s| [s.run, s.filter]).flatten()
+    }
+}
+
+/// The newest round manifest: its build number and its value, or `None` when
+/// the store has none, or when the newest key or value is damaged (the index
+/// is advisory, so a damaged manifest is no manifest). It makes one LIST and
+/// one GET of a value. A manifest that was removed between the two is looked
+/// for again one time.
+pub(crate) fn newest(store: &Store) -> Result<Option<(u64, Manifest)>> {
+    for _ in 0..2 {
+        let list = store.again(|| store.values.list(Space::Index, MANIFEST_PREFIX, None, 1))?;
+        let Some((key, _)) = list.into_iter().next() else {
+            return Ok(None);
+        };
+        let Some(n) = parse_manifest_key(&key) else {
+            return Ok(None);
+        };
+        if let Some((value, _)) = store.get(Space::Index, &key)? {
+            return Ok(Manifest::from_bytes(&value).map(|m| (n, m)));
+        }
+    }
+    Ok(None)
+}
+
+/// Writes the manifest of build `n`, once. `CollectorBusy` when the key is
+/// there: another collector wrote it.
+pub(crate) fn publish(store: &Store, n: u64, manifest: &Manifest) -> Result<()> {
+    match storage::swap_sure(&*store.values, Space::Index, &manifest_key(n), None, &manifest.to_bytes()) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind == ErrorKind::CasConflict => Err(Error::CollectorBusy),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The number of an origin for each run object that a build writes.
+pub type NextOrigin<'a> = dyn FnMut() -> Result<Origin> + 'a;
+
+/// Writes the runs of a base: the entries come in rising order of the id, and
+/// each shard that has entries gets one run object. One run is built at a
+/// time, so the RAM does not grow with the entries.
+pub struct RunWriter<'a> {
+    store: &'a Store,
+    bits: u8,
+    origin: &'a mut NextOrigin<'a>,
+    cfg: SnapshotCfg,
+    shards: Vec<Shard>,
+    open: Option<(usize, SnapshotBuilder)>,
+    last: Option<ObjectId>,
+    entries: u64,
+}
+
+impl<'a> RunWriter<'a> {
+    /// A writer of `2^bits` shards. `origin` gives the origin of each run.
+    pub fn new(store: &'a Store, bits: u8, origin: &'a mut NextOrigin<'a>) -> Result<Self> {
+        if bits > MAX_BITS {
+            return Err(bad("the shard bits of the store index are too many"));
+        }
+        let cfg = SnapshotCfg { page_bytes: RUN_PAGE_BYTES, ..store.t.snapshot };
+        Ok(RunWriter {
+            store,
+            bits,
+            origin,
+            cfg,
+            shards: vec![Shard::default(); 1 << bits],
+            open: None,
+            last: None,
+            entries: 0,
+        })
+    }
+
+    /// Adds the place of `id`: in `pack`, at `loc`. The ids come in strictly
+    /// rising order.
+    pub fn push(&mut self, id: ObjectId, pack: PackName, loc: Loc) -> Result<()> {
+        if self.last.is_some_and(|l| l >= id) {
+            return Err(bad("the ids of a store index run are not in rising order"));
+        }
+        self.last = Some(id);
+        let shard = shard_of(&id, self.bits);
+        if self.open.as_ref().is_some_and(|(s, _)| *s != shard) {
+            self.close()?;
+        }
+        if self.open.is_none() {
+            let origin = (self.origin)()?;
+            let b = SnapshotBuilder::new(&self.store.scratch, self.store.hasher, self.cfg, origin)?;
+            self.open = Some((shard, b.with_role(ROLE_INDEX_RUN)));
+        }
+        let (_, b) = self.open.as_mut().expect("an open run");
+        b.add_location(id, ObjectId(pack.key.0), pack.len, loc)?;
+        self.entries += 1;
+        Ok(())
+    }
+
+    /// The entries that were pushed.
+    pub fn entries(&self) -> u64 {
+        self.entries
+    }
+
+    /// Stores the open run object.
+    fn close(&mut self) -> Result<()> {
+        let Some((shard, b)) = self.open.take() else {
+            return Ok(());
+        };
+        let spool = b.finish()?;
+        let name = SnapName { key: PackKey(spool.key.0), len: spool.len };
+        match self.store.packs.snap_write(name, spool.file()) {
+            Ok(()) => {}
+            // The key has the origin in it, and an origin is used one time.
+            Err(e) if e.kind == ErrorKind::AlreadyExists => {
+                return Err(corrupt(format_args!("the index run {name} is there before its write")));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.shards[shard].run = Some(name);
+        Ok(())
+    }
+
+    /// Stores the last run, and gives the manifest. The caller writes it
+    /// ([`publish`]) when all the objects of the build are durable.
+    pub fn finish(mut self) -> Result<Manifest> {
+        self.close()?;
+        Ok(Manifest { bits: self.bits, shards: self.shards })
+    }
+}
+
+/// The sizes of the reader of a store index. The defaults are small and fixed:
+/// the RAM of an index is at most `open_runs * page_cache` bytes of pages,
+/// and the roots of the open runs.
+#[derive(Clone, Copy, Debug)]
+pub struct IndexCfg {
+    /// The most run objects that are open at one time.
+    pub open_runs: usize,
+    /// The bytes of the page cache of each open run.
+    pub page_cache: usize,
+}
+
+impl Default for IndexCfg {
+    fn default() -> Self {
+        IndexCfg { open_runs: 8, page_cache: 1 << 20 }
+    }
+}
+
+/// What a lookup found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// The pack that the entry names, and the place in it. A pack to look
+    /// at, not proof: the caller reads its table.
+    Found(PackName, Loc),
+    /// The index has no entry. This is not proof that the object is absent.
+    Miss,
+    /// The run of the shard is gone or damaged. It was dropped and counted;
+    /// the index may be older than the store.
+    Lost,
+}
+
+/// An open store index: a manifest, and the runs that lookups opened.
+pub struct StoreIndex {
+    store: Store,
+    /// The build number of the manifest.
+    number: u64,
+    manifest: Manifest,
+    cfg: IndexCfg,
+    /// The open runs by shard, the last used at the end.
+    runs: Mutex<Vec<(usize, Arc<SnapFile>)>>,
+    /// The runs that were gone or damaged.
+    damaged: AtomicU64,
+    /// The reads of run objects from the backend.
+    reads: Arc<AtomicU64>,
+}
+
+/// True for an error that says that an object is gone or damaged.
+fn is_damage(e: &Error) -> bool {
+    match e {
+        Error::Corrupt(_) => true,
+        Error::Store(s) => matches!(s.kind, ErrorKind::Corrupt | ErrorKind::NotFound),
+        _ => false,
+    }
+}
+
+impl StoreIndex {
+    /// Opens the newest manifest of the store: one LIST and one GET of a
+    /// value, and no read of a run. `None` when the store has no manifest.
+    pub fn open(store: &Store, cfg: IndexCfg) -> Result<Option<StoreIndex>> {
+        Ok(newest(store)?.map(|(number, manifest)| StoreIndex {
+            store: store.clone(),
+            number,
+            manifest,
+            cfg,
+            runs: Mutex::new(Vec::new()),
+            damaged: AtomicU64::new(0),
+            reads: Arc::new(AtomicU64::new(0)),
+        }))
+    }
+
+    /// The build number of the manifest.
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// The manifest.
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// The runs that were gone or damaged since the open.
+    pub fn damaged(&self) -> u64 {
+        self.damaged.load(Ordering::Relaxed)
+    }
+
+    /// The reads of run objects from the backend since the open: one for each
+    /// open of a run (a whole copy, or the ranged read of its tail).
+    pub fn run_reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    /// The runs that are open now.
+    pub fn open_runs(&self) -> usize {
+        self.runs.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// The bytes of the page caches of the open runs.
+    pub fn cache_bytes(&self) -> usize {
+        let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        runs.iter().map(|(_, r)| r.reader.cache_bytes()).sum()
+    }
+
+    /// Looks `id` up in the run of its shard. The run opens at the first
+    /// lookup, and at most `open_runs` stay open. A run that is gone or
+    /// damaged gives [`Probe::Lost`] (and is counted); an error of the
+    /// backend is an error.
+    pub fn lookup(&self, id: &ObjectId) -> Result<Probe> {
+        let shard = shard_of(id, self.manifest.bits);
+        let Some(name) = self.manifest.shards[shard].run else {
+            return Ok(Probe::Miss);
+        };
+        let run = match self.run(shard, name) {
+            Ok(r) => r,
+            Err(e) if is_damage(&e) => return Ok(self.lose(shard)),
+            Err(e) => return Err(e),
+        };
+        match run.reader.location(id) {
+            Ok(Some((key, len, loc))) => Ok(Probe::Found(PackName { key: PackKey(key.0), len }, loc)),
+            Ok(None) => Ok(Probe::Miss),
+            Err(e) if is_damage(&e) => Ok(self.lose(shard)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The open run of a shard, opened now when it is not.
+    fn run(&self, shard: usize, name: SnapName) -> Result<Arc<SnapFile>> {
+        {
+            let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(at) = runs.iter().position(|(s, _)| *s == shard) {
+                let used = runs.remove(at);
+                let run = Arc::clone(&used.1);
+                runs.push(used);
+                return Ok(run);
+            }
+        }
+        // No lock during the read of the backend. Two threads that open the
+        // same run both read it, and one copy stays.
+        let run = Arc::new(SnapFile::open_with(&self.store, name, self.cfg.page_cache, Some(Arc::clone(&self.reads)))?);
+        if run.reader.role() != ROLE_INDEX_RUN {
+            return Err(corrupt(format_args!("the object {name} is not an index run")));
+        }
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = runs.iter().position(|(s, _)| *s == shard) {
+            return Ok(Arc::clone(&runs[at].1));
+        }
+        runs.push((shard, Arc::clone(&run)));
+        if runs.len() > self.cfg.open_runs.max(1) {
+            runs.remove(0);
+        }
+        Ok(run)
+    }
+
+    /// Drops the run of a shard and counts it.
+    fn lose(&self, shard: usize) -> Probe {
+        self.runs.lock().unwrap_or_else(|e| e.into_inner()).retain(|(s, _)| *s != shard);
+        self.damaged.fetch_add(1, Ordering::Relaxed);
+        Probe::Lost
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use object_core::hash::DEFAULT_HASHER;
+    use storage::{Values, WriterId};
+    use storage::mem_shared::MemShared;
+
+    fn store() -> (Store, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Arc::new(MemShared::new());
+        (Store::new(m.clone(), m, dir.path().to_path_buf()), dir)
+    }
+
+    fn id(n: u64) -> ObjectId {
+        // Hashes: spread over all shards.
+        DEFAULT_HASHER.id(&n.to_le_bytes())
+    }
+
+    fn pack(n: u8) -> PackName {
+        let mut key = [0u8; PACK_KEY];
+        key[0] = DEFAULT_HASHER.tag();
+        key[1] = n;
+        PackName { key: PackKey(key), len: 100_000 }
+    }
+
+    fn loc(n: u64) -> Loc {
+        Loc { pack: 0, off: (n % 50_000) as u32, stored: 64, raw: 128, kind: 1 }
+    }
+
+    /// `n` ids in rising order, each with the pack `n % 3`.
+    fn entries(n: u64) -> Vec<(ObjectId, PackName, Loc)> {
+        let mut v: Vec<_> = (0..n).map(|k| (id(k), pack((k % 3) as u8), loc(k))).collect();
+        v.sort_by_key(|e| e.0);
+        v
+    }
+
+    fn write(store: &Store, bits: u8, all: &[(ObjectId, PackName, Loc)]) -> Manifest {
+        let num = AtomicU64::new(0);
+        let mut origin = || Ok(Origin { writer: WriterId(7), num: num.fetch_add(1, Ordering::Relaxed) });
+        let mut w = RunWriter::new(store, bits, &mut origin).unwrap();
+        for (i, p, l) in all {
+            w.push(*i, *p, *l).unwrap();
+        }
+        assert_eq!(w.entries(), all.len() as u64);
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn manifest_keys_sort_newest_first_and_parse_back() {
+        assert_eq!(manifest_key(0), "m-ffffffffffffffff");
+        assert_eq!(manifest_key(u64::MAX), "m-0000000000000000");
+        assert!(manifest_key(7) < manifest_key(6));
+        for n in [0, 1, 255, 1 << 40, u64::MAX] {
+            assert_eq!(parse_manifest_key(&manifest_key(n)), Some(n));
+        }
+        for bad in ["", "m-", "m-fff", "m-FFFFFFFFFFFFFFFF", "m-gfffffffffffffff", "x-ffffffffffffffff", "m-ffffffffffffffff0", "d-ffffffffffffffff"] {
+            assert_eq!(parse_manifest_key(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn delta_keys_name_their_object_and_parse_back() {
+        let name = SnapName { key: pack(0xab).key, len: 0x1234 };
+        let key = delta_key(name);
+        assert_eq!(key.len(), 2 + 66 + 1 + 16);
+        assert!(key.starts_with(&format!("d-{:02x}ab", DEFAULT_HASHER.tag())) && key.ends_with("-0000000000001234"), "{key}");
+        assert_eq!(parse_delta_key(&key), Some(name));
+        storage::check_key("test", &key).unwrap();
+        let hex = name.key.to_string();
+        for bad in [
+            String::new(),
+            "d-".to_string(),
+            format!("m-{hex}-0000000000001234"),
+            format!("d-{hex}"),
+            format!("d-{hex}-1234"),
+            format!("d-{hex}-000000000000123g"),
+            format!("d-{}-0000000000001234", hex.to_uppercase()),
+            format!("d-{}-0000000000001234", &hex[2..]),
+            format!("d-{hex}-0000000000001234-0"),
+        ] {
+            assert_eq!(parse_delta_key(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_shard_is_the_leading_bits_of_the_digest() {
+        let mut a = [0u8; 33];
+        a[0] = 1;
+        a[1] = 0b1010_0000;
+        let a = ObjectId(a);
+        assert_eq!(shard_of(&a, 0), 0);
+        assert_eq!(shard_of(&a, 1), 1);
+        assert_eq!(shard_of(&a, 3), 0b101);
+        assert_eq!(shard_of(&a, 16), 0b1010_0000_0000_0000);
+        // The tag byte does not count.
+        let mut b = a.0;
+        b[0] = 2;
+        assert_eq!(shard_of(&ObjectId(b), 3), 0b101);
+    }
+
+    #[test]
+    fn a_manifest_round_trips_and_refuses_a_wrong_value() {
+        let shards = vec![
+            Shard { run: Some(SnapName { key: pack(1).key, len: 500 }), filter: None },
+            Shard::default(),
+            Shard { run: Some(SnapName { key: pack(2).key, len: 700 }), filter: Some(SnapName { key: pack(3).key, len: 90 }) },
+            Shard::default(),
+        ];
+        let m = Manifest { bits: 2, shards };
+        let bytes = m.to_bytes();
+        assert_eq!(bytes.len(), 1 + 82 * 4);
+        assert_eq!(Manifest::from_bytes(&bytes), Some(m.clone()));
+        assert_eq!(m.objects().count(), 3);
+        // The size of a manifest of 16 shards, from the design page.
+        assert_eq!(Manifest { bits: 4, shards: vec![Shard::default(); 16] }.to_bytes().len(), 1313);
+        let wrong = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut b = bytes.clone();
+            f(&mut b);
+            assert_eq!(Manifest::from_bytes(&b), None);
+        };
+        assert_eq!(Manifest::from_bytes(&[]), None);
+        wrong(&|b| b.truncate(b.len() - 1));
+        wrong(&|b| b.push(0));
+        wrong(&|b| b[0] = 3);
+        wrong(&|b| b[0] = MAX_BITS + 1);
+        // A key with length 0, and a length with no key.
+        wrong(&|b| b[1 + PACK_KEY..1 + NAME_BYTES].fill(0));
+        wrong(&|b| b[1 + 2 * SHARD_BYTES..1 + 2 * SHARD_BYTES + PACK_KEY].fill(0));
+        // Bits above the most, with the length that fits them: still refused.
+        let mut huge = vec![MAX_BITS + 1];
+        huge.resize(1 + (SHARD_BYTES << (MAX_BITS + 1)), 0);
+        assert_eq!(Manifest::from_bytes(&huge), None);
+    }
+
+    #[test]
+    fn a_run_writer_and_a_reader_find_each_entry_in_one_shard() {
+        let (store, _dir) = store();
+        let all = entries(700);
+        let m = write(&store, 0, &all);
+        assert_eq!(m.shards.len(), 1);
+        publish(&store, 3, &m).unwrap();
+        let ix = StoreIndex::open(&store, IndexCfg::default()).unwrap().expect("a manifest");
+        assert_eq!(ix.number(), 3);
+        assert_eq!(ix.manifest(), &m);
+        assert_eq!(ix.run_reads(), 0, "the open reads no run");
+        for (i, p, l) in &all {
+            match ix.lookup(i).unwrap() {
+                Probe::Found(got, at) => assert_eq!((got, at.off, at.stored, at.raw, at.kind), (*p, l.off, l.stored, l.raw, l.kind)),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(ix.run_reads(), 1, "one run, one read");
+        assert_eq!(ix.lookup(&id(1_000_000)).unwrap(), Probe::Miss);
+        assert_eq!(ix.damaged(), 0);
+        assert!(ix.cache_bytes() > 0 && ix.cache_bytes() <= IndexCfg::default().page_cache);
+    }
+
+    #[test]
+    fn shards_hold_their_ids_and_the_open_runs_stay_bounded() {
+        let (store, _dir) = store();
+        let all = entries(900);
+        let m = write(&store, 3, &all);
+        assert_eq!(m.shards.len(), 8);
+        assert!(m.shards.iter().all(|s| s.run.is_some() && s.filter.is_none()), "{m:?}");
+        publish(&store, 1, &m).unwrap();
+        let cfg = IndexCfg { open_runs: 2, page_cache: 64 << 10 };
+        let ix = StoreIndex::open(&store, cfg).unwrap().unwrap();
+        for (i, p, _) in &all {
+            assert!(matches!(ix.lookup(i).unwrap(), Probe::Found(got, _) if got == *p));
+            assert!(ix.open_runs() <= 2);
+        }
+        assert!(ix.run_reads() >= 8, "each run was opened");
+        // An id of another shard that is not in the run: a miss.
+        assert_eq!(ix.lookup(&id(5_000_000)).unwrap(), Probe::Miss);
+    }
+
+    #[test]
+    fn a_shard_with_no_entry_has_no_run_and_misses() {
+        let (store, _dir) = store();
+        // Two ids only: most of the 8 shards are empty.
+        let all = entries(2);
+        let m = write(&store, 3, &all);
+        assert!(m.shards.iter().filter(|s| s.run.is_none()).count() >= 6);
+        publish(&store, 1, &m).unwrap();
+        let ix = StoreIndex::open(&store, IndexCfg::default()).unwrap().unwrap();
+        let empty = (0..10_000u64).map(id).find(|i| m.shards[shard_of(i, 3)].run.is_none()).unwrap();
+        assert_eq!(ix.lookup(&empty).unwrap(), Probe::Miss);
+        assert_eq!(ix.run_reads(), 0);
+        assert_eq!(StoreIndex::open(&store, IndexCfg::default()).unwrap().unwrap().damaged(), 0);
+    }
+
+    #[test]
+    fn the_run_writer_refuses_ids_out_of_order_and_too_many_bits() {
+        let (store, _dir) = store();
+        let num = AtomicU64::new(0);
+        let mut origin = || Ok(Origin { writer: WriterId(7), num: num.fetch_add(1, Ordering::Relaxed) });
+        assert!(RunWriter::new(&store, MAX_BITS + 1, &mut origin).is_err());
+        let mut origin = || Ok(Origin { writer: WriterId(7), num: num.fetch_add(1, Ordering::Relaxed) });
+        let mut w = RunWriter::new(&store, 0, &mut origin).unwrap();
+        let all = entries(2);
+        w.push(all[1].0, all[1].1, all[1].2).unwrap();
+        assert!(matches!(w.push(all[0].0, all[0].1, all[0].2), Err(Error::BadInput(_))));
+        assert!(matches!(w.push(all[1].0, all[1].1, all[1].2), Err(Error::BadInput(_))), "an id twice");
+    }
+
+    #[test]
+    fn a_store_with_no_or_a_damaged_manifest_has_no_index() {
+        let (store, _dir) = store();
+        assert!(StoreIndex::open(&store, IndexCfg::default()).unwrap().is_none());
+        assert!(newest(&store).unwrap().is_none());
+        // A key that is no manifest key: no index.
+        storage::swap_sure(&*store.values, Space::Index, "m-x", None, b"junk").unwrap();
+        assert!(StoreIndex::open(&store, IndexCfg::default()).unwrap().is_none());
+        store.values.remove(Space::Index, "m-x").unwrap();
+        // A manifest key with a value that is no manifest: no index.
+        storage::swap_sure(&*store.values, Space::Index, &manifest_key(1), None, b"junk").unwrap();
+        assert!(StoreIndex::open(&store, IndexCfg::default()).unwrap().is_none());
+        // The same key twice is a conflict: another collector wrote it.
+        let m = Manifest { bits: 0, shards: vec![Shard::default()] };
+        assert!(matches!(publish(&store, 1, &m), Err(Error::CollectorBusy)));
+        publish(&store, 2, &m).unwrap();
+        let ix = StoreIndex::open(&store, IndexCfg::default()).unwrap().unwrap();
+        assert_eq!(ix.number(), 2, "the newest key wins");
+    }
+
+    #[test]
+    fn a_manifest_that_went_between_the_list_and_the_get_gives_no_index() {
+        // The list shows the key, the value is not there, in both looks.
+        struct Vanishing(Arc<MemShared>);
+        impl storage::Values for Vanishing {
+            fn get(&self, space: Space, key: &str) -> storage::Result<Option<(Vec<u8>, storage::Version)>> {
+                match space {
+                    Space::Index => Ok(None),
+                    _ => self.0.get(space, key),
+                }
+            }
+            fn swap(&self, s: Space, k: &str, e: Option<&storage::Version>, n: &[u8]) -> storage::Result<storage::Version> {
+                self.0.swap(s, k, e, n)
+            }
+            fn remove(&self, s: Space, k: &str) -> storage::Result<()> {
+                self.0.remove(s, k)
+            }
+            fn remove_if(&self, s: Space, k: &str, v: &storage::Version) -> storage::Result<()> {
+                self.0.remove_if(s, k, v)
+            }
+            fn list(&self, s: Space, p: &str, a: Option<&str>, l: usize) -> storage::Result<Vec<(String, u64)>> {
+                self.0.list(s, p, a, l)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let m = Arc::new(MemShared::new());
+        let store = Store::new(m.clone(), Arc::new(Vanishing(m.clone())), dir.path().to_path_buf());
+        m.swap(Space::Index, &manifest_key(1), None, &Manifest { bits: 0, shards: vec![Shard::default()] }.to_bytes()).unwrap();
+        assert!(newest(&store).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_run_that_is_gone_or_damaged_is_dropped_and_counted() {
+        let (store, _dir) = store();
+        let all = entries(300);
+        let m = write(&store, 0, &all);
+        publish(&store, 1, &m).unwrap();
+        let name = m.shards[0].run.unwrap();
+        // Gone.
+        let ix = StoreIndex::open(&store, IndexCfg::default()).unwrap().unwrap();
+        store.packs.snap_remove(&[name]).unwrap();
+        assert_eq!(ix.lookup(&all[0].0).unwrap(), Probe::Lost);
+        assert_eq!(ix.damaged(), 1);
+        assert_eq!(ix.open_runs(), 0);
+        // Another run in its place: an ordinary snapshot object under a
+        // manifest of the index is refused (the wrong role).
+        let (store, _dir) = store_with_snapshot_object();
+        let ix = StoreIndex::open(&store.0, IndexCfg::default()).unwrap().unwrap();
+        assert_eq!(ix.lookup(&id(1)).unwrap(), Probe::Lost);
+        assert_eq!(ix.damaged(), 1);
+    }
+
+    /// A store whose manifest names a snapshot object of role 0.
+    fn store_with_snapshot_object() -> ((Store,), tempfile::TempDir) {
+        let (store, dir) = store();
+        let num = AtomicU64::new(0);
+        let origin = Origin { writer: WriterId(7), num: num.fetch_add(1, Ordering::Relaxed) };
+        let mut b = SnapshotBuilder::new(&store.scratch, store.hasher, SnapshotCfg { page_bytes: RUN_PAGE_BYTES, ..store.t.snapshot }, origin).unwrap();
+        b.add_location(id(1), ObjectId(pack(1).key.0), 100_000, loc(1)).unwrap();
+        let spool = b.finish().unwrap();
+        let name = SnapName { key: PackKey(spool.key.0), len: spool.len };
+        store.packs.snap_write(name, spool.file()).unwrap();
+        let m = Manifest { bits: 0, shards: vec![Shard { run: Some(name), filter: None }] };
+        publish(&store, 1, &m).unwrap();
+        ((store,), dir)
+    }
+
+    #[test]
+    fn a_run_with_a_changed_page_is_lost() {
+        // The object is whole in the store, with one byte of a page changed:
+        // the check of the page hash gives damage at the first lookup.
+        let dir = tempfile::tempdir().unwrap();
+        let all = entries(300);
+        let m = Arc::new(MemShared::new());
+        let store = Store::new(m.clone(), m.clone(), dir.path().to_path_buf());
+        let manifest = write(&store, 0, &all);
+        let name = manifest.shards[0].run.unwrap();
+        let mut bytes = vec![0u8; name.len as usize];
+        assert_eq!(store.packs.snap_read(name, 0, &mut bytes).unwrap(), bytes.len());
+        // The first page starts right after the 64-byte head.
+        bytes[70] ^= 0xff;
+        let other = SnapName { key: PackKey(store.hasher.id(&bytes).0), len: name.len };
+        let f = tempfile::tempfile().unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&f, &bytes, 0).unwrap();
+        store.packs.snap_write(other, &f).unwrap();
+        let bad = Manifest { bits: 0, shards: vec![Shard { run: Some(other), filter: None }] };
+        publish(&store, 1, &bad).unwrap();
+        let ix = StoreIndex::open(&store, IndexCfg::default()).unwrap().unwrap();
+        assert_eq!(ix.lookup(&all[0].0).unwrap(), Probe::Lost);
+        assert_eq!(ix.damaged(), 1);
+    }
+}

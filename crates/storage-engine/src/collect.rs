@@ -11,6 +11,7 @@ use crate::store::{GC_KEY, Refs, Store, Tuning};
 use crate::liveness::Verdict;
 use crate::pack_list::{commit_objects, commit_packs, list_of};
 use crate::snapshot::{Origin, SnapshotReader};
+use crate::store_index::{self, RunWriter};
 use crate::writer::{Writer, drop_marker, finish_tag};
 use object_core::ObjectId;
 use object_core::extsort::{
@@ -43,6 +44,11 @@ pub struct CollectOptions {
     /// of one sort. The packs that live commits name are in such a sort
     /// (D-10), so this bounds them too, whatever the length of the lists.
     pub sort_bytes: usize,
+    /// Build the store index at the end of a round: one base of run objects
+    /// from the places of all objects, and then its round manifest, last
+    /// (see `store_index`). Off by default; the full rules of the build
+    /// (when to rebuild, deltas, filters) come with a later plan.
+    pub index_build: bool,
 }
 
 impl Default for CollectOptions {
@@ -54,6 +60,7 @@ impl Default for CollectOptions {
             max_packs: 4096,
             tombstone_grace: Duration::from_secs(24 * 60 * 60),
             sort_bytes: SORT_CHUNK_BYTES,
+            index_build: false,
         }
     }
 }
@@ -131,7 +138,7 @@ impl NamesDigest {
 /// An id and the kind of its object.
 const NODE: usize = ID + 1;
 /// An id, how good the pack is, the pack, the stored bytes.
-const PLACE: usize = ID + 9;
+const PLACE: usize = ID + 18;
 
 /// How good a pack is to be the one place of an object.
 const GOOD: u8 = 0;
@@ -490,6 +497,7 @@ impl Collector<'_> {
             peak = peak.max(named.buffered());
             Ok(())
         })?;
+        self.keep_index(&mut kept)?;
         // A sort that did not spill keeps its last buffer in RAM.
         let left = named.buffered();
         let named = named.finish()?;
@@ -511,7 +519,9 @@ impl Collector<'_> {
         let mut condemned = self.pick(&packs, &bytes);
         let snaps = self.unnamed_snaps(&kept)?;
         if condemned.is_empty() && snaps.is_empty() {
-            return Ok(());
+            // The first round on a clean store ends here, so the index is
+            // built here too.
+            return self.build_index(&packs, &sorted, &[]);
         }
         let copied = self.copy(&packs, &mut condemned, &sorted, &live)?;
         if !copied.is_empty() {
@@ -530,7 +540,7 @@ impl Collector<'_> {
                     frozen: false,
                 });
                 for (id, l) in entries {
-                    places.push(place(&id, GOOD, n, l.stored))?;
+                    places.push(place(&id, GOOD, n, &l))?;
                 }
             }
             sorted = places.finish()?;
@@ -566,6 +576,7 @@ impl Collector<'_> {
             }
             Ok(())
         })?;
+        self.keep_index(&mut kept)?;
         peak = peak.max(sort.buffered());
         self.named_peak = self.named_peak.max(peak);
         let mut frozen = vec![false; packs.len()];
@@ -607,8 +618,95 @@ impl Collector<'_> {
         self.gc.doomed = doomed;
         self.gc.doomed_snaps = doomed_snaps;
         self.swap()?;
+        // The index has no entry of a pack that the next step deletes.
+        let gone = self.gc.doomed.clone();
+        self.build_index(&packs, &sorted, &gone)?;
         // Step 11.
         self.delete_doomed()
+    }
+
+    /// The run objects that the newest round manifest names stay: they are
+    /// not unnamed snapshot objects. They pin no pack: nothing here reads
+    /// their dictionaries (research C5).
+    fn keep_index(&self, kept: &mut Kept) -> Result<()> {
+        if let Some((_, manifest)) = store_index::newest(self.store)? {
+            kept.snaps.extend(manifest.objects());
+        }
+        Ok(())
+    }
+
+    /// Writes the base of the store index when `CollectOptions::index_build`
+    /// is on: one run object for each shard from the places of `sorted`
+    /// (in the order of the ids, one run in RAM at a time), without the
+    /// packs of `doomed` and the packs that are not durable for sure, and
+    /// then the round manifest, last. The runs of an older round are not
+    /// named by the new manifest any more, so a later round finds them
+    /// unnamed and removes them (`unnamed_snaps`). A build that fails leaves
+    /// run objects that no key names, which that round collects in the same
+    /// way.
+    fn build_index(&mut self, packs: &[Pack], sorted: &SortedFile<PLACE>, doomed: &[PackName]) -> Result<()> {
+        if !self.o.index_build {
+            return Ok(());
+        }
+        let bits = 0u8;
+        let origins = self.writer.take_origins(1 << bits);
+        let built = self.write_index(packs, sorted, doomed, bits, &origins);
+        self.writer.release_origins(&origins);
+        built
+    }
+
+    fn write_index(
+        &mut self,
+        packs: &[Pack],
+        sorted: &SortedFile<PLACE>,
+        doomed: &[PackName],
+        bits: u8,
+        origins: &[Origin],
+    ) -> Result<()> {
+        let store = self.store;
+        // A number that no manifest key of this store has: the keys are
+        // listed, and the junk among them (a key that is no manifest key)
+        // does not count.
+        let mut number = None;
+        store.keys(Space::Index, store_index::MANIFEST_PREFIX, &mut |key, _| {
+            number = number.max(store_index::parse_manifest_key(&key));
+            Ok(())
+        })?;
+        let number = number.map_or(self.gc.round, |n| n + 1);
+        let gone: HashSet<PackName> = doomed.iter().copied().collect();
+        let mut next = origins.iter().copied();
+        let mut origin = || next.next().ok_or_else(|| corrupt("a store index build has no origin left"));
+        let mut runs = RunWriter::new(store, bits, &mut origin)?;
+        let mut r = sorted.reader()?;
+        let mut last: Option<[u8; ID]> = None;
+        let mut seen = 0u64;
+        while let Some(rec) = r.next_rec()? {
+            seen += 1;
+            if seen.is_multiple_of(4096) {
+                self.beat()?;
+            }
+            // The best place of an id comes first.
+            let id: [u8; ID] = rec[..ID].try_into().expect("33 bytes");
+            if rec[ID] == NOT_SURE || last == Some(id) {
+                continue;
+            }
+            let pack = packs[u32::from_be_bytes(rec[ID + 1..ID + 5].try_into().expect("4 bytes")) as usize].name;
+            if gone.contains(&pack) {
+                continue;
+            }
+            last = Some(id);
+            let loc = Loc {
+                pack: 0,
+                stored: u32_at(&rec, ID + 5),
+                off: u32_at(&rec, ID + 9),
+                raw: u32_at(&rec, ID + 13),
+                kind: rec[ID + 17],
+            };
+            runs.push(ObjectId(id), pack, loc)?;
+        }
+        let manifest = runs.finish()?;
+        self.beat()?;
+        store_index::publish(store, number, &manifest)
     }
 
     fn sorter<const N: usize>(&self, name: &'static str) -> Result<Sorter<N>> {
@@ -1304,7 +1402,7 @@ impl Collector<'_> {
                 };
                 packs[n].full = full_class(&this.store.t, &entries);
                 for (id, l) in entries {
-                    places.push(place(&id, good, n, l.stored))?;
+                    places.push(place(&id, good, n, &l))?;
                     let pack = n as u64;
                     index.add(id, Loc { pack, ..l })?;
                 }
@@ -1382,7 +1480,7 @@ impl Collector<'_> {
                     frozen: frozen[&name],
                 });
                 for (id, l) in entries {
-                    places.push(place(&id, OF_WRITER, n, l.stored))?;
+                    places.push(place(&id, OF_WRITER, n, &l))?;
                 }
                 Ok(())
             })?;
@@ -1891,12 +1989,18 @@ fn node(id: &ObjectId, kind: u8) -> [u8; NODE] {
     rec
 }
 
-fn place(id: &ObjectId, good: u8, pack: usize, stored: u32) -> [u8; PLACE] {
+/// The record of a place: the id, how good the pack is, the pack, the stored
+/// bytes (for the sorts of the round), and then the offset, the raw bytes and
+/// the kind (for the store index).
+fn place(id: &ObjectId, good: u8, pack: usize, l: &Loc) -> [u8; PLACE] {
     let mut rec = [0; PLACE];
     rec[..ID].copy_from_slice(&id.0);
     rec[ID] = good;
     rec[ID + 1..ID + 5].copy_from_slice(&(pack as u32).to_be_bytes());
-    rec[ID + 5..].copy_from_slice(&stored.to_le_bytes());
+    rec[ID + 5..ID + 9].copy_from_slice(&l.stored.to_le_bytes());
+    rec[ID + 9..ID + 13].copy_from_slice(&l.off.to_le_bytes());
+    rec[ID + 13..ID + 17].copy_from_slice(&l.raw.to_le_bytes());
+    rec[ID + 17] = l.kind;
     rec
 }
 

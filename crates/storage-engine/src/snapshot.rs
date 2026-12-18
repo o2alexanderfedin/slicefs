@@ -49,7 +49,8 @@
 //!
 //! The same form holds the pack-list objects of commits (D-10,
 //! `pack_list.rs`). The role byte of the head tells the kind: 0 a snapshot
-//! object (this text), 1 the index of a pack list, 2 a page of a pack list.
+//! object (this text), 1 the index of a pack list, 2 a page of a pack list,
+//! 3 a run of the store index (`store_index.rs`).
 //! The tail has no role byte; the tail hash covers the head, so an open finds
 //! the role as the one whose head gives the hash ([`SnapshotReader::role`]).
 //! A reader of a snapshot commit refuses an object of another role.
@@ -169,6 +170,10 @@ pub const ROLE_SNAP: u8 = 0;
 pub const ROLE_LIST_INDEX: u8 = 1;
 /// The role of a page object of a pack list (`pack_list.rs`).
 pub const ROLE_LIST_PAGE: u8 = 2;
+/// The role of a run object of the store index (`store_index.rs`, D1): the
+/// location part holds the places of the objects of one shard, the
+/// dictionary part the packs that they name, and the node part is empty.
+pub const ROLE_INDEX_RUN: u8 = 3;
 /// The place of the role byte in the head.
 const H_ROLE: usize = 13;
 
@@ -289,6 +294,8 @@ pub struct SnapshotBuilder {
     locs: Sorter<PACK_REC>,
     loc_n: u64,
     peak: usize,
+    /// The role byte of the head ([`ROLE_SNAP`] unless [`SnapshotBuilder::with_role`]).
+    role: u8,
 }
 
 impl SnapshotBuilder {
@@ -313,9 +320,16 @@ impl SnapshotBuilder {
             locs,
             loc_n: 0,
             peak: 0,
+            role: ROLE_SNAP,
         };
         b.note(b.add_ram());
         Ok(b)
+    }
+
+    /// Makes the object one of another role (a run of the store index).
+    pub fn with_role(mut self, role: u8) -> Self {
+        self.role = role;
+        self
     }
 
     fn note(&mut self, bytes: usize) {
@@ -382,7 +396,7 @@ impl SnapshotBuilder {
 
     /// Writes the object to a spool file and gives it with its key.
     pub fn finish(self) -> Result<Spool> {
-        let SnapshotBuilder { hasher, cfg, origin, parent, work, data, data_len, nodes, node_n, locs, loc_n, mut peak } =
+        let SnapshotBuilder { hasher, cfg, origin, parent, work, data, data_len, nodes, node_n, locs, loc_n, mut peak, role } =
             self;
         let mut note = |bytes: usize| peak = peak.max(bytes);
         let node_sort = cfg.sort::<NODE_REC>();
@@ -436,7 +450,7 @@ impl SnapshotBuilder {
         let spool_dir = Arc::new(TmpDir::new(&parent)?);
         let (path, w) = scratch(&spool_dir, "snapshot")?;
         let mut out = Out::new(w, hasher, &cfg)?;
-        let head = head_of(hasher.tag(), ROLE_SNAP, cfg.page_bytes);
+        let head = head_of(hasher.tag(), role, cfg.page_bytes);
         out.put(&head)?;
         let mut roots: Vec<Root> = Vec::with_capacity(3);
 
@@ -989,7 +1003,7 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
             check.update(&tail[..T_HASH]);
             check.finalize().as_bytes()[..16] == tail[T_HASH..T_MAGIC]
         };
-        let role = [ROLE_SNAP, ROLE_LIST_INDEX, ROLE_LIST_PAGE].into_iter().find(|r| hashes(*r)).ok_or_else(bad)?;
+        let role = [ROLE_SNAP, ROLE_LIST_INDEX, ROLE_LIST_PAGE, ROLE_INDEX_RUN].into_iter().find(|r| hashes(*r)).ok_or_else(bad)?;
         if first == len && buf[..HEAD] != head_of(hasher.tag(), role, page_bytes) {
             return Err(bad());
         }
@@ -1028,8 +1042,8 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
         self.cache.as_ref().map_or(0, crate::snap_file::PageCache::bytes)
     }
 
-    /// The role of the object: [`ROLE_SNAP`], [`ROLE_LIST_INDEX`] or
-    /// [`ROLE_LIST_PAGE`].
+    /// The role of the object: [`ROLE_SNAP`], [`ROLE_LIST_INDEX`],
+    /// [`ROLE_LIST_PAGE`] or [`ROLE_INDEX_RUN`].
     pub fn role(&self) -> u8 {
         self.role
     }

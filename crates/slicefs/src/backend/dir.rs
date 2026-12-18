@@ -10,9 +10,15 @@ use std::path::Path;
 
 use crate::header::FORMAT_FILE;
 
-/// The directories that the engine makes when it opens a directory store, and
-/// `local` for its scratch space.
-pub const STORE_DIRS: [&str; 9] = ["pack", "snap", "name", "lease", "gc", "branch", "moved", "temp", "local"];
+/// The directories that the engine makes when it opens a directory store,
+/// `local` for its scratch space, and `sindex` for the names of the store
+/// index. The engine makes `sindex` with its first key write only, so a store
+/// has it or not, and no open requires it ([`has_engine_spaces`]).
+pub const STORE_DIRS: [&str; 10] = ["pack", "snap", "name", "lease", "gc", "branch", "moved", "temp", "local", "sindex"];
+
+/// The entries of [`STORE_DIRS`] that a store can lack and still be a store:
+/// the scratch space, and the folder of the store index.
+const OPTIONAL_DIRS: [&str; 2] = ["local", "sindex"];
 
 /// The first line of the `FORMAT` file in `dir` (the header of an older
 /// SliceFS), from at most 256 bytes of the file. `None` when the file is not
@@ -71,12 +77,12 @@ pub fn only_engine_entries(dir: &Path) -> std::io::Result<bool> {
 }
 
 /// True when `dir` has each space directory that the engine makes when it
-/// opens a store (the [`STORE_DIRS`] but `local`). An open of such a
-/// directory makes no new directory in it. For `store create`: a store with
+/// opens a store (the [`STORE_DIRS`] but `local` and `sindex`). An open of
+/// such a directory makes no new directory in it. For `store create`: a store with
 /// one more entry of its user (for example `.DS_Store` of macOS) is still a
 /// store.
 pub fn has_engine_spaces(dir: &Path) -> bool {
-    STORE_DIRS.iter().filter(|d| **d != "local").all(|d| dir.join(d).is_dir())
+    STORE_DIRS.iter().filter(|d| !OPTIONAL_DIRS.contains(d)).all(|d| dir.join(d).is_dir())
 }
 
 /// True when `dir` is not there or has no entry. For the target of a rehash:
@@ -187,6 +193,10 @@ mod tests {
         std::fs::create_dir(d.path().join("name")).unwrap();
         std::fs::write(d.path().join("lock-name"), b"").unwrap();
         assert!(only_engine_entries(d.path()).unwrap());
+        // The folder of the store index and its lock file are engine entries.
+        std::fs::create_dir(d.path().join("sindex")).unwrap();
+        std::fs::write(d.path().join("lock-sindex"), b"").unwrap();
+        assert!(only_engine_entries(d.path()).unwrap());
         for (entry, dir) in [("notes.txt", false), ("lock-mine", false), ("lock-pack", true), ("pack", false)] {
             let e = tempfile::tempdir().unwrap();
             if dir {
@@ -197,6 +207,25 @@ mod tests {
             assert!(!only_engine_entries(e.path()).unwrap(), "{entry} dir={dir}");
         }
         assert!(only_engine_entries(&d.path().join("missing")).is_err());
+    }
+
+    /// A store has the engine spaces when it has each one but `local` and
+    /// `sindex`: a store of an older build has no `sindex/`, and it stays a
+    /// store.
+    #[test]
+    fn a_store_has_the_engine_spaces_with_or_without_the_index_folder() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(!has_engine_spaces(d.path()));
+        for dir in ["pack", "snap", "name", "lease", "gc", "branch", "moved"] {
+            assert!(!has_engine_spaces(d.path()), "{dir} is missing");
+            std::fs::create_dir(d.path().join(dir)).unwrap();
+        }
+        assert!(!has_engine_spaces(d.path()), "temp is missing");
+        std::fs::create_dir(d.path().join("temp")).unwrap();
+        assert!(has_engine_spaces(d.path()), "no sindex/ and no local/");
+        std::fs::create_dir(d.path().join("sindex")).unwrap();
+        assert!(has_engine_spaces(d.path()), "with sindex/");
+        assert!(STORE_DIRS.contains(&"sindex"));
     }
 
     #[test]

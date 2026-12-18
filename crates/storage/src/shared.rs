@@ -235,6 +235,12 @@ pub enum Space {
     Branch,
     /// Where the objects of a deleted pack are now.
     Moved,
+    /// The names of the store index objects: one create-once key for each
+    /// commit delta, and one create-once round manifest that only the
+    /// collector writes. The folder is not made when a store opens: the
+    /// first key write makes it, and a read of a store without it gives
+    /// nothing and makes nothing.
+    Index,
 }
 
 impl Space {
@@ -246,6 +252,7 @@ impl Space {
             Space::Gc => "gc",
             Space::Branch => "branch",
             Space::Moved => "moved",
+            Space::Index => "sindex",
         }
     }
 }

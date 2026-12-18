@@ -284,8 +284,9 @@ pub fn store_with_packs(n: u64, clock: Arc<dyn Clock>) -> Packed {
     Packed { store, counting, tag: "keep".to_string(), ids }
 }
 
-/// `len` bytes that do not compress, from `seed`.
-fn blob_bytes(seed: u64, len: usize) -> Vec<u8> {
+/// `len` bytes that do not compress, from `seed`. The blob `k` of
+/// [`store_with_packs`] is `blob_bytes(k, 2 << 10)`.
+pub fn blob_bytes(seed: u64, len: usize) -> Vec<u8> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..len)
         .map(|_| {

@@ -26,6 +26,7 @@ use crate::fetch::{Fetched, Fetching};
 use crate::reader::{Decode, Gaps, Places, Reader, read_located_into};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::snap_make::{self, Built, GetMany};
+use crate::store_index::{IndexCfg, Probe, StoreIndex};
 use crate::store::{Refs, SliceScope, Store, Tuning, key_of};
 use object_core::ObjectId;
 use object_core::hash::ObjectHasher;
@@ -43,6 +44,17 @@ enum Place {
     Lease,
     /// The record of a branch without its lease.
     Branch(Branch),
+}
+
+/// What [`Writer::load_pack`] did with a pack.
+enum Loaded {
+    /// The pack gives no hit: it is gone or damaged, or the collector named it
+    /// and this writer did not note it.
+    No,
+    /// Its table was read before.
+    Known,
+    /// Its table was read now and its entries are in the index of places.
+    Fresh,
 }
 
 struct Held {
@@ -271,17 +283,36 @@ pub struct Writer {
     /// The base snapshots of a lean writer (D-9 of Phase 49): a put that the
     /// map does not find looks there. It holds no lock over a read.
     bases: Option<BaseLookup>,
+    /// True while this writer is lazy: a branch open found a store index and
+    /// read no pack table (`open_marked`). Its index of places then has what
+    /// the writer put and loaded, and a miss is not proof that an object is
+    /// absent: a read, a pin and a relocate go on to the store index and then
+    /// to the full [`Writer::refresh`], which ends the lazy mode.
+    lazy: AtomicBool,
+    /// The store index of a lazy writer. The lock covers the handle only, and
+    /// a lookup runs with no lock held. `None` after a lazy writer found no
+    /// manifest again.
+    sindex: Mutex<Option<Arc<StoreIndex>>>,
+    /// The lookups that found a run of the store index gone or damaged.
+    index_lost: AtomicU64,
 }
 
 impl Places for Writer {
     fn place(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
-        let st = self.state();
-        let found = st.index.find(id)?;
-        Ok(found.map(|l| (st.packs[l.pack as usize], l)))
+        match self.local_place(id)? {
+            Some(found) => Ok(Some(found)),
+            None if self.lazy.load(Ordering::Relaxed) => self.resolve(id),
+            None => Ok(None),
+        }
     }
 
-    fn relocate(&self, _gone: &[PackName]) -> Result<bool> {
-        // The collector may have moved them: the list shows the new packs.
+    fn relocate(&self, gone: &[PackName]) -> Result<bool> {
+        // The collector may have moved them. A lazy writer follows the
+        // moved/ records to the packs that have the objects now, and reads
+        // their tables. When no record answers, the list shows the new packs.
+        if self.lazy.load(Ordering::Relaxed) && self.follow_moved(gone)? {
+            return Ok(true);
+        }
         self.refresh()?;
         Ok(true)
     }
@@ -643,8 +674,24 @@ impl Writer {
         let place = Place::Branch(record);
         let mut w = Self::new(store, id, key, lease, place, version);
         w.own = own;
-        w.refresh()?;
+        w.open_state()?;
         Ok(w)
+    }
+
+    /// The first state of a branch writer, after its lease is there (A7): with
+    /// a store index, `gc/state` and no pack table (a lazy writer); without
+    /// one, the full [`Writer::refresh`] as always. A manifest that does not
+    /// read is no manifest.
+    fn open_state(&self) -> Result<()> {
+        let Some(index) = StoreIndex::open(&self.store, IndexCfg::default())? else {
+            return self.refresh();
+        };
+        if let Some((gc, _)) = self.store.gc_state()? {
+            self.state().see(&gc);
+        }
+        *lock(&self.sindex) = Some(Arc::new(index));
+        self.lazy.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     /// The commit of a fork or an adopt: the one that the held reader has, with
@@ -836,6 +883,9 @@ impl Writer {
             own: None,
             map: None,
             bases: None,
+            lazy: AtomicBool::new(false),
+            sindex: Mutex::new(None),
+            index_lost: AtomicU64::new(0),
         }
     }
 
@@ -916,6 +966,9 @@ impl Writer {
         st.packs = packs;
         // The index has no table that the map added.
         st.mapped.clear();
+        // The index of places has all packs now: the writer is not lazy.
+        self.lazy.store(false, Ordering::Relaxed);
+        *lock(&self.sindex) = None;
         Ok(())
     }
 
@@ -990,11 +1043,24 @@ impl Writer {
         Ok(id)
     }
 
-    /// The object is in a pack of the dedup map or of a base snapshot, and
-    /// that pack gives a hit (see [`Writer::open_lean`]). False with no map.
-    /// The lookup holds no lock; the read of the table of a pack runs with no
-    /// lock held, one time for each pack.
+    /// The object is in a pack of the dedup map, of a base snapshot or of the
+    /// store index, and that pack gives a hit (see [`Writer::open_lean`]).
+    /// False with none of them. The lookup holds no lock; the read of the table
+    /// of a pack runs with no lock held, one time for each pack.
     fn map_hit(&self, id: &ObjectId) -> Result<bool> {
+        let Some(pack) = self.locate(id)? else {
+            return Ok(false);
+        };
+        match self.load_pack(pack)? {
+            Loaded::No => Ok(false),
+            _ => self.state().hit(id),
+        }
+    }
+
+    /// The pack that the advisory maps name for the object: the dedup map and
+    /// the base snapshots of a lean writer, then the store index of a lazy
+    /// writer. A pack to look at, not proof.
+    fn locate(&self, id: &ObjectId) -> Result<Option<PackName>> {
         let found = match self.map.as_ref().and_then(|m| m.find(id)) {
             Some(pack) => Some(pack),
             // D-9: the base snapshots have objects of every size.
@@ -1003,16 +1069,78 @@ impl Writer {
                 None => None,
             },
         };
-        let Some(pack) = found else {
-            return Ok(false);
+        match found {
+            Some(pack) => Ok(Some(pack)),
+            None => self.index_find(id),
+        }
+    }
+
+    /// The pack that the store index names for the object. A run that is gone
+    /// or damaged is counted. The manifest is then read again one time, which
+    /// finds the runs of a round that came after the open, and the lookup is
+    /// made again; the answer is then a miss when it fails again.
+    fn index_find(&self, id: &ObjectId) -> Result<Option<PackName>> {
+        let Some(index) = lock(&self.sindex).clone() else {
+            return Ok(None);
         };
+        match index.lookup(id)? {
+            Probe::Found(pack, _) => Ok(Some(pack)),
+            Probe::Miss => Ok(None),
+            Probe::Lost => {
+                self.index_lost.fetch_add(1, Ordering::Relaxed);
+                let Some(index) = self.reopen_index()? else {
+                    return Ok(None);
+                };
+                match index.lookup(id)? {
+                    Probe::Found(pack, _) => Ok(Some(pack)),
+                    Probe::Miss => Ok(None),
+                    Probe::Lost => {
+                        self.index_lost.fetch_add(1, Ordering::Relaxed);
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads the newest manifest again (one LIST and one GET). The new handle
+    /// replaces the old one. `None`: the store has no manifest now.
+    fn reopen_index(&self) -> Result<Option<Arc<StoreIndex>>> {
+        let new = StoreIndex::open(&self.store, IndexCfg::default())?.map(Arc::new);
+        *lock(&self.sindex) = new.clone();
+        Ok(new)
+    }
+
+    /// The runs of the store index that were found gone or damaged.
+    pub fn index_losses(&self) -> u64 {
+        self.index_lost.load(Ordering::Relaxed)
+    }
+
+    /// The store index of a lazy writer: `None` for a writer that read all
+    /// tables (a store with no manifest, or a writer that ran a full refresh).
+    pub fn store_index(&self) -> Option<Arc<StoreIndex>> {
+        lock(&self.sindex).clone()
+    }
+
+    /// True while the writer read no pack table at its open and has not run a
+    /// full refresh since (see the field `lazy`).
+    pub fn is_lazy(&self) -> bool {
+        self.lazy.load(Ordering::Relaxed)
+    }
+
+    /// Reads the table of `pack` one time and adds its entries to the index of
+    /// places, as the table of a hit pack is read (A7: the lease and `gc/state`
+    /// come first). A pack that the collector condemned or doomed gives no
+    /// entry unless this writer noted it, and a pack that is gone or damaged
+    /// gives none either.
+    fn load_pack(&self, pack: PackName) -> Result<Loaded> {
         {
-            let mut st = self.state();
+            let st = self.state();
             match st.mapped.get(&pack) {
-                Some(true) => return st.hit(id),
-                Some(false) => return Ok(false),
+                Some(true) => return Ok(Loaded::Known),
+                Some(false) => return Ok(Loaded::No),
                 // No read of a pack that gives no hit.
-                None if st.excluded.contains_key(&pack) && !st.noted(&pack) => return Ok(false),
+                None if st.excluded.contains_key(&pack) && !st.noted(&pack) => return Ok(Loaded::No),
                 None => {}
             }
         }
@@ -1025,21 +1153,72 @@ impl Writer {
         let mut st = self.state();
         // Another thread can have read it in the meantime.
         let entries = table.map(|t| t.entries);
-        let known = match st.mapped.entry(pack) {
-            std::collections::hash_map::Entry::Occupied(o) => *o.get(),
+        Ok(match st.mapped.entry(pack) {
+            std::collections::hash_map::Entry::Occupied(o) => match *o.get() {
+                true => Loaded::Known,
+                false => Loaded::No,
+            },
             std::collections::hash_map::Entry::Vacant(v) => {
                 let known = entries.is_some();
                 v.insert(known);
-                if let Some(entries) = &entries {
-                    st.add(pack, entries)?;
+                match &entries {
+                    Some(entries) => {
+                        st.add(pack, entries)?;
+                        Loaded::Fresh
+                    }
+                    None => Loaded::No,
                 }
-                known
             }
-        };
-        if known {
-            return st.hit(id);
+        })
+    }
+
+    /// The place of an object in the index of places of this writer.
+    fn local_place(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
+        let st = self.state();
+        let found = st.index.find(id)?;
+        Ok(found.map(|l| (st.packs[l.pack as usize], l)))
+    }
+
+    /// The place of an object for a lazy writer that does not have it: the
+    /// store index names a pack and its table is read; when that does not
+    /// give the object, one full refresh answers (a miss is no proof). No hit
+    /// is noted: this is for a read.
+    fn resolve(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
+        if let Some(pack) = self.index_find(id)?
+            && !matches!(self.load_pack(pack)?, Loaded::No)
+            && let Some(found) = self.local_place(id)?
+        {
+            return Ok(Some(found));
         }
-        Ok(false)
+        self.refresh()?;
+        self.local_place(id)
+    }
+
+    /// Reads the tables of the packs that the moved/ records of `gone` name,
+    /// and of those that their records name when a pack is gone too. True when
+    /// a table was new: the objects of `gone` can be in it. False: the writer
+    /// knows no new place, and the caller lists the packs.
+    fn follow_moved(&self, gone: &[PackName]) -> Result<bool> {
+        let mut seen: HashSet<PackName> = gone.iter().copied().collect();
+        let mut names = gone.to_vec();
+        let mut fresh = false;
+        while !names.is_empty() {
+            let mut next = Vec::new();
+            for p in &names {
+                for to in self.store.moved(*p)?.unwrap_or_default() {
+                    if !seen.insert(to) {
+                        continue;
+                    }
+                    match self.load_pack(to)? {
+                        Loaded::Fresh => fresh = true,
+                        Loaded::Known => {}
+                        Loaded::No => next.push(to),
+                    }
+                }
+            }
+            names = next;
+        }
+        Ok(fresh)
     }
 
     /// Refuses a `Tuning` that cannot hold its largest object, or that is
@@ -1179,11 +1358,24 @@ impl Writer {
         Ok(out.done().expect("each id has its bytes"))
     }
 
-    /// The object is in the open pack or in a pack of the index. No read of
-    /// the backend, and no note of a hit.
+    /// The object is in the open pack or in a pack of the index. No note of a
+    /// hit. No read of the backend, but for a lazy writer ([`Writer::is_lazy`]),
+    /// which asks the store index and then a full refresh when it has no
+    /// place yet.
     pub fn contains(&self, id: &ObjectId) -> Result<bool> {
-        let st = self.state();
-        Ok(st.fresh.contains(id) || st.index.find(id)?.is_some())
+        {
+            let st = self.state();
+            if st.fresh.contains(id) || st.index.find(id)?.is_some() {
+                return Ok(true);
+            }
+        }
+        // A lazy writer does not have each table: its answer comes from the
+        // store index and then, when that has no entry, from a full refresh.
+        // So this one call can read the backend.
+        if self.lazy.load(Ordering::Relaxed) {
+            return Ok(self.resolve(id)?.is_some());
+        }
+        Ok(false)
     }
 
     /// Adds stored bytes to the open ordinary pack: the copies of the
@@ -1439,6 +1631,22 @@ impl Writer {
         st.next += 1;
         st.writing.insert(num);
         num
+    }
+
+    /// `n` new origins for objects that this writer stores outside its packs
+    /// (the runs of a store index). Each number stays in the in-flight set
+    /// until [`Writer::release_origins`], so the floor rule of the collector
+    /// keeps the objects that carry them while no key names them.
+    pub(crate) fn take_origins(&self, n: usize) -> Vec<crate::snapshot::Origin> {
+        (0..n).map(|_| crate::snapshot::Origin { writer: self.id, num: self.take_num() }).collect()
+    }
+
+    /// Takes the origins of [`Writer::take_origins`] out of the in-flight set.
+    pub(crate) fn release_origins(&self, origins: &[crate::snapshot::Origin]) {
+        let mut st = self.state();
+        for o in origins {
+            st.writing.remove(&o.num);
+        }
     }
 
     /// A new number for a later object of a pack list. It is not in
