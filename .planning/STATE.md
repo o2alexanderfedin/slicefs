@@ -5,16 +5,16 @@ milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 62
 current_phase_name: Chunk-index layout measurement
 status: verifying
-stopped_at: Completed 57-02-PLAN.md (BOPEN-05 part 1; D14 facts in the SUMMARY)
-last_updated: "2026-12-18T15:02:11.440Z"
+stopped_at: Completed 57-03-PLAN.md
+last_updated: "2026-12-18T21:20:36.382Z"
 last_activity: 2026-12-18
 last_activity_desc: Phase 62 execution started
-state_head: a911e56bf936b90ed09c97d648d14d06515715bd
+state_head: 4167a321d1cb59211bc05732373b67dcf1cdb957
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 17
-  completed_plans: 8
+  completed_plans: 9
   percent: 0
 ---
 
@@ -103,6 +103,7 @@ Last activity: 2026-12-18 — Phase 62 execution started
 | Phase 62 P05 | 92 min | 3 tasks | 4 files |
 | Phase 62 P06 | 40 min | 2 tasks | 1 files |
 | Phase 57 P02 | 50min | 3 tasks | 12 files |
+| Phase 57 P03 | 20min | 2 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -194,6 +195,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 62]: 62-04: IDX-03 not marked complete; bench part only, runs (62-05) and doc (62-06) come later
 - [Phase 62]: Capped cases of 62-05 run with --shards none; the cap rule is unchanged
 - [Phase 57]: 57-02: large_seals_in_flight default stays 2; the file writer lock WINDOW (chunk-store file.rs:163) keeps one big-chunk upload at a time, so no slot value changes the first commit; D14 input in 57-02-SUMMARY
+- [Phase 57]: 57-03: --chunk-profile help and docs state the large-chunk rule (1 MiB (1024 KiB) or more = own object); no speed claim, BOPEN-05 open
 
 ### Pending Todos
 
@@ -285,8 +287,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-18T15:02:11.294Z
-Stopped at: Completed 57-02-PLAN.md (BOPEN-05 part 1; D14 facts in the SUMMARY)
+Last session: 2026-12-18T21:20:36.156Z
+Stopped at: Completed 57-03-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
