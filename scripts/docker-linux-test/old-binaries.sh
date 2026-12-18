@@ -1,0 +1,140 @@
+#!/bin/bash
+# The release binaries v2.6.0 and v2.7.0 on a store that this build made and
+# that has an `index/` folder (Phase 57, plan 57-01: the old-binary probe of the
+# store index proposal, docs/design/store-index.md), inside the container only.
+# Usage: old-binaries.sh <new-binary> <binaries-dir> [store-dir]
+# <binaries-dir> holds v2.6.0/slicefs and v2.7.0/slicefs (run.sh mode
+# old-binaries downloads them and checks their SHA256SUMS line).
+# Without [store-dir], the script makes the base store itself, with <new-binary>
+# and default settings: `store create`, `seed` of a small tree (a few files with
+# a known sha256, one above 1 MiB) as the tag `base`, `root clone` of the tag as
+# the branch `main`. With [store-dir] (plan 57-11: a store that this build
+# indexed; it must have the tag `base`), the script copies that store and puts no
+# probe folder in it; the read back then checks only the file that the old
+# binary wrote.
+# For each tag, on a fresh copy of the base store in /tmp/old-bin/<tag>:
+#   store-create  (a fact, no ok/FAIL: the old `store create` on the copy, once
+#                  before the probe folder is there as a control, once after it.
+#                  v2.6.0 has no `store create`: its answer is a usage error.)
+#   root-create   the old `root create` (an empty branch) and `root clone` of
+#                 the tag `base` as the branch `feat-<tag>`; both exit 0
+#   branch-write  the old `mount --branch feat-<tag>` (writable); a new file of
+#                 known bytes; unmount; exit 0; the daemon ends in 15 s
+#   gc            the old `gc`; exit 0; the `index/` folder and its file stay
+#   rehash-dry-run the old `rehash --branch feat-<tag> --dry-run --to sha256`; exit
+#                 0; the tree listing (names, kinds, sizes) is the same before and
+#                 after. A fact line `rehash-dry-run-control` first gives the
+#                 answer on a copy with no probe folder and no --branch.
+#   read-back     this build mounts the branch read-only and checks the sha256
+#                 of the new file and of each seeded file
+# The probe folder is a LOCATION PROBE ONLY: `index/` with one file `d-probe` of
+# a few junk bytes. It is not a layout choice and no index object exists in this
+# build; plan 57-11 repeats the run on the real layout.
+# Each step prints `<tag> <name>: ok` or `<tag> <name>: FAIL` at column 0, and
+# nothing else on that line; details are indented lines. Each fact prints as
+# `fact <tag> <name> key=value ...`. The exit code is 1 when a step failed. A
+# failed step never stops the later steps.
+B=$1; OLD=$2; GIVEN=${3:-}
+W=/tmp/old-bin; R=$W/work; MNT=$W/mnt; F=0; MP=
+TAGS="v2.6.0 v2.7.0"
+[ -x "$B" ] || { echo "usage: $0 <new-binary> <binaries-dir> [store-dir]" >&2; exit 2; }
+for t in $TAGS; do [ -x "$OLD/$t/slicefs" ] || { echo "no binary $OLD/$t/slicefs" >&2; exit 2; }; done
+# On each exit (also after a failed step), stop a daemon that still runs and
+# remove its mount.
+trap '[ -n "$MP" ] && kill -9 $MP 2>/dev/null; umount -l $MNT 2>/dev/null' EXIT
+# step TAG NAME FUNCTION: FUNCTION runs in this shell (it sets MP) and its output
+# goes to a log; each command in it has its own `timeout`. On a failure the last
+# lines of the log are printed indented, after the step line.
+step(){ local tag=$1 n=$2; shift 2
+  if "$@" > $W/step.log 2>&1; then echo "$tag $n: ok"
+  else echo "$tag $n: FAIL"; F=1; tail -n 8 $W/step.log | sed 's/^/    | /'; fi; }
+# The listing of a tree: names, kinds and sizes (no times).
+tree(){ (cd "$1" && find . -printf '%P\t%y\t%s\n' | LC_ALL=C sort); }
+# Wait until $MNT is a mount point (bounded: 20 s), or give up.
+wait_mount(){ for i in $(seq 1 40); do mountpoint -q $MNT && return 0; sleep 0.5; done; return 1; }
+# Unmount with BIN, then wait for the daemon (bounded: 15 s). 0 only when the
+# daemon ended with status 0 and the mount point is gone.
+unmount_wait(){ local bin=$1 rc=0
+  timeout -s KILL 15 $bin unmount $MNT >/dev/null 2>&1 || rc=1
+  for i in $(seq 30); do kill -0 $MP 2>/dev/null || break; sleep 0.5; done
+  if kill -0 $MP 2>/dev/null; then echo "daemon still running 15 s after unmount"; kill -9 $MP; rc=1
+  else wait $MP || { echo "daemon status $?"; rc=1; }; fi
+  MP=
+  for i in $(seq 20); do mountpoint -q $MNT || break; sleep 0.5; done
+  mountpoint -q $MNT && { echo "mount point still there"; umount -l $MNT; rc=1; }
+  return $rc; }
+# Mount with BIN (the rest are mount arguments); 0 when mounted.
+mount_bg(){ local bin=$1 store=$2; shift 2
+  $bin mount --store $store "$@" $MNT </dev/null > $W/mount.log 2>&1 &
+  MP=$!
+  wait_mount || { echo "not mounted in 20 s"; tail -n 5 $W/mount.log; kill -9 $MP 2>/dev/null; MP=; umount -l $MNT 2>/dev/null; return 1; }; }
+
+rm -rf $W; mkdir -p $R $MNT $W/src/sub
+if [ -n "$GIVEN" ]; then
+  [ -d "$GIVEN" ] || { echo "no store dir $GIVEN" >&2; exit 2; }
+  cp -a "$GIVEN" $R/base
+  echo "base store: copy of the given store (no probe folder is made)"
+else
+  # The base store: default settings, a small tree with known sums.
+  echo "seed-file-a" > $W/src/a.txt
+  printf 'seed-file-b\n%.0s' $(seq 1 200) > $W/src/sub/b.txt
+  head -c 1572864 /dev/urandom > $W/src/big.bin
+  (cd $W/src && sha256sum a.txt sub/b.txt big.bin > $W/seed.sums)
+  . /dk/seed-flow.sh
+  if seed_flow "$B" $R/base $W/src base main > $W/base.log 2>&1; then echo "base store: made by the new binary"
+  else echo "base store: FAIL"; cat $W/base.log; exit 1; fi
+fi
+head -c 262144 /dev/urandom > $W/new.bin; NEWSUM=$(sha256sum < $W/new.bin | cut -d' ' -f1)
+
+for tag in $TAGS; do
+  O=$OLD/$tag/slicefs; C=$R/$tag; BR=feat-${tag//./-}
+  echo "== $tag: $($O --version 2>&1)"
+  cp -a $R/base $C
+  # store-create: the control before the probe folder, then the run after it.
+  tree $C > $W/tree.before
+  out=$(timeout -s KILL 30 $O store create $C 2>&1 </dev/null); rc=$?
+  echo "fact $tag store-create-control exit=$rc line=$(printf '%s' "$out" | head -n 1)"
+  if [ -z "$GIVEN" ]; then mkdir -p $C/index; printf 'probe-junk-bytes' > $C/index/d-probe; fi
+  tree $C > $W/tree.before
+  out=$(timeout -s KILL 30 $O store create $C 2>&1 </dev/null); rc=$?
+  tree $C > $W/tree.after
+  if cmp -s $W/tree.before $W/tree.after; then same=same; else same=changed; fi
+  echo "fact $tag store-create exit=$rc line=$(printf '%s' "$out" | head -n 1) tree=$same"
+  [ $same = changed ] && diff $W/tree.before $W/tree.after | head -n 5 | sed 's/^/    | /'
+
+  rc_(){ timeout -s KILL 60 $O root create $C --name empty-${tag//./-} && timeout -s KILL 60 $O root clone $C base --name $BR; }
+  step $tag root-create rc_
+
+  # branch-write: a writable mount by the old binary, one new file.
+  bw(){ mount_bg $O $C --branch $BR || return 1
+    timeout -s KILL 60 cp $W/new.bin $MNT/new.bin && timeout -s KILL 60 sync -f $MNT/new.bin
+    local s; s=$(sha256sum < $MNT/new.bin | cut -d' ' -f1); [ "$s" = "$NEWSUM" ] || { echo "sha256 differs inside the mount"; unmount_wait $O; return 1; }
+    unmount_wait $O; }
+  step $tag branch-write bw
+
+  gcs(){ timeout -s KILL 300 $O gc $C || return 1
+    if [ -z "$GIVEN" ]; then [ -f $C/index/d-probe ] && [ "$(cat $C/index/d-probe)" = probe-junk-bytes ] || { echo "index/d-probe is gone or changed"; return 1; }
+    else [ -d $C/index ] || { echo "index/ is gone"; return 1; }; fi; }
+  step $tag gc gcs
+
+  # A control with no probe folder and no --branch: the answer of the old binary
+  # on the base store alone (v2.6.0 asks for a commit on the branch of the host).
+  cp -a $R/base $C.ctl
+  out=$(timeout -s KILL 300 $O rehash --dry-run --to sha256 $C.ctl 2>&1 </dev/null); rc=$?
+  echo "fact $tag rehash-dry-run-control exit=$rc line=$(printf '%s' "$out" | tail -n 1)"
+  rm -rf $C.ctl
+  tree $C > $W/tree.before
+  rd(){ timeout -s KILL 300 $O rehash --branch $BR --dry-run --to sha256 $C || return 1; tree $C > $W/tree.after; cmp $W/tree.before $W/tree.after || { diff $W/tree.before $W/tree.after | head -n 8; return 1; }; }
+  step $tag rehash-dry-run rd
+
+  # read-back: this build, read-only.
+  rb(){ mount_bg $B $C --read-only --branch $BR || return 1
+    local rc=0
+    [ "$(timeout -s KILL 60 sha256sum < $MNT/new.bin | cut -d' ' -f1)" = "$NEWSUM" ] || { echo "new.bin: sha256 differs"; rc=1; }
+    if [ -z "$GIVEN" ]; then (cd $MNT && timeout -s KILL 60 sha256sum -c --strict --quiet $W/seed.sums) || { echo "seeded files: sha256 differs"; rc=1; }; fi
+    unmount_wait $B || rc=1
+    return $rc; }
+  step $tag read-back rb
+  rm -rf $C
+done
+exit $F

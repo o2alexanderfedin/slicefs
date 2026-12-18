@@ -219,7 +219,7 @@ The reason for D14: uploads run on the thread that puts. A large object is seale
 
 **Note on the folder name (D2).** `index` was the name of a folder of the store before format 11 (the old pack store). Two layout tests (`engine_layout_tests.rs`, lines 97 and 114) assert that a new store and a read make no `index/` folder. The proposal uses `index/` for the new key list. One other name is `sindex/`. It does not have this history. The later plans use the name that the owner picks.
 
-**Note on `store create` of a store with an `index/` folder.** An early reading of the code inferred that an old `store create` on an existing store with an `index/` folder could answer "not a store" in place of "exists". The probe in [Old binaries](#old-binaries) ran it. The owner must say: accept this, or place the keys elsewhere. The new build lists `index` in its own `STORE_DIRS`, and it does not require the folder in `has_engine_spaces`.
+**Note on `store create` of a store with an `index/` folder.** An early reading of the code inferred that an old `store create` on an existing store with an `index/` folder could answer "not a store" in place of "exists". The probe in [Old binaries](#old-binaries) ran it. v2.7.0 answers "exists" with exit 0, and v2.6.0 has no `store create`. So the note has no cost for a store that has all engine folders. The owner must say: accept this, or place the keys elsewhere. The new build lists `index` in its own `STORE_DIRS`, and it does not require the folder in `has_engine_spaces`.
 
 Open questions:
 
@@ -234,8 +234,51 @@ Open questions:
 | v2.6.0 or v2.7.0 reader or writer | Does not read `Space::Index`. Adds packs with no delta. | The index is incomplete. The new binaries fall back (rule 1). |
 | v2.6.0 or v2.7.0 collector | Lists `snap/`. A role-3 object fails `SnapshotReader::open` with `Corrupt`. The collector counts `snaps_damaged` and keeps the object (both tags have the same lines in `collect.rs`). | The runs stay. The keys stay. No wrong delete. |
 | v2.6.0 or v2.7.0 collector, pack delete | Updates no index. | The entries name deleted packs. A table read gives `NotFound`, so there is no hit. |
-| v2.7.0 `store create` on a folder with `index/` | See the probe below. v2.6.0 has no `store create`. | See the probe below. |
-| Probe | See the probe below. | See the probe below. |
+| v2.7.0 `store create` on a folder with `index/` | Treats `index/` as one more entry of the user, as it does for `.DS_Store`: the folder has all engine folders, so it is a store. | Exit 0 and "store exists, same settings: nothing was written". The tree is the same after it. See the probe below. |
+| v2.6.0 `store create` | The command does not exist in v2.6.0. | Exit 2, "unrecognized subcommand 'store'". See the probe below. |
+| Probe | v2.6.0 and v2.7.0 on a copy of a store with an `index/` folder: a branch write, `gc`, `rehash --dry-run` and a read back by this build. | Each step passed. See the probe below. |
+
+### Probe
+
+The probe ran on Linux in Docker (`scripts/docker-linux-test/run.sh old-binaries`). The script `old-binaries.sh` ran the release binaries of v2.6.0 and v2.7.0. Each binary is the x86_64 gnu tar of its release. The host checked each tar against its own line of the `SHA256SUMS` of the release before the run.
+
+The base store was made by this build with the default settings: `store create`, `seed` of a small tree (one file above 1 MiB) as the tag `base`, and `root clone` of the tag as the branch `main`. For each tag, the script made a fresh copy of the base store. It then made a folder `index/` in the copy with one file `d-probe` of a few junk bytes. This is a location probe only. It is a stand-in for the key list of `index/`. It is not a layout choice, and no index object exists in this build. A later plan repeats the run on the real layout.
+
+A step line has the form `<tag> <step>: ok` or `<tag> <step>: FAIL`. A fact line has the form `fact <tag> <name> key=value`. These are the lines of the run, word for word:
+
+```text
+fact v2.6.0 store-create-control exit=2 line=error: unrecognized subcommand 'store'
+fact v2.6.0 store-create exit=2 line=error: unrecognized subcommand 'store' tree=same
+v2.6.0 root-create: ok
+v2.6.0 branch-write: ok
+v2.6.0 gc: ok
+fact v2.6.0 rehash-dry-run-control exit=1 line=slicefs rehash error: no committed state found on the branch of /tmp/old-bin/work/v2.6.0.ctl
+v2.6.0 rehash-dry-run: ok
+v2.6.0 read-back: ok
+fact v2.7.0 store-create-control exit=0 line=store exists, same settings: nothing was written
+fact v2.7.0 store-create exit=0 line=store exists, same settings: nothing was written tree=same
+v2.7.0 root-create: ok
+v2.7.0 branch-write: ok
+v2.7.0 gc: ok
+fact v2.7.0 rehash-dry-run-control exit=0 line=Objects of another hash: 157, about 1575539 bytes. A real run writes every value into the new store; this is an estimate of how many objects change their hash.
+v2.7.0 rehash-dry-run: ok
+v2.7.0 read-back: ok
+```
+
+What the steps did:
+
+- `store-create-control` and `store-create` ran the old `store create` on the copy, before and after the folder `index/` was made. v2.7.0 answered "exists" both times, with exit 0, and the tree of the copy was the same after it. v2.6.0 has no `store create`, so it gave a usage error both times.
+- `root-create` ran `root create` (an empty branch) and `root clone` of the tag `base` (the branch with the seeded files). Both exit 0.
+- `branch-write` mounted that branch writable with the old binary, wrote a new file, and unmounted. The daemon ended with status 0 within 15 s.
+- `gc` ran the old collector. It exited 0, and `index/d-probe` was still there with the same bytes. The old collector did not delete or change the probe file.
+- `rehash-dry-run` ran the old `rehash --branch <branch> --dry-run --to sha256`. It exited 0, and the tree of the copy (names, kinds and sizes) was the same after it.
+- `read-back` mounted the branch read-only with this build, and checked the sha256 of the new file and of each seeded file.
+
+Findings:
+
+1. The inferred risk of `store create` is not real for a store that has all engine folders. v2.7.0 answers "exists" and changes nothing. v2.6.0 has no such command, so it has no such risk.
+2. The old binaries did not refuse or change the store because of `index/`. A `rehash` of v2.6.0 without `--branch` stops with "no committed state found on the branch of ...". The control line shows that this is the answer on the base store alone, with no `index/` folder. It is a v2.6.0 behavior and not a cost of the index. The step used `--branch` to avoid it.
+3. What the probe does not show: it has no role-3 object, because no code writes one. The answer for an old collector and a role-3 object comes from the code of both tags (see the table above).
 
 ## Rehash
 
