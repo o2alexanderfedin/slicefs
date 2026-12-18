@@ -2,17 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
-current_phase: 57
-current_phase_name: Branch open at scale
-status: ready to plan
-stopped_at: Roadmap v2.8 created; Phase 57 is next
-last_updated: "2026-12-18T08:21:34.000Z"
+current_phase: 62
+current_phase_name: Chunk-index layout measurement
+status: executing
+stopped_at: Completed 62-01-PLAN.md
+last_updated: "2026-12-18T09:48:32.212Z"
 last_activity: 2026-12-18
+last_activity_desc: Phase 62 execution started
+state_head: 5279c79817d0ac1d9fb309cbf752316bd8c292cc
 progress:
   total_phases: 6
   completed_phases: 0
-  total_plans: 0
-  completed_plans: 0
+  total_plans: 6
+  completed_plans: 1
   percent: 0
 ---
 
@@ -23,14 +25,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-18)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 57: Branch open at scale (#709)
+**Current focus:** Phase 62 — Chunk-index layout measurement
 
 ## Current Position
 
-Phase: 57 (1 of 6; Phases 57-62): Branch open at scale
-Plan: —
-Status: Ready to plan
-Last activity: 2026-12-18 — Roadmap v2.8 created: 6 phases (57-62), 22 of 22 requirements mapped
+Phase: 62 (Chunk-index layout measurement) — EXECUTING
+Plan: 2 of 6
+Status: Ready to execute
+Last activity: 2026-12-18 — Phase 62 execution started
 
 
 ## Performance Metrics
@@ -94,6 +96,7 @@ Last activity: 2026-12-18 — Roadmap v2.8 created: 6 phases (57-62), 22 of 22 r
 | Phase 55 P04 | 850s run | 2 tasks | 4 files |
 | Phase 55 P05 | 206s run | 2 tasks | 2 files |
 | Phase 55 P06 | 40 min | 2 tasks | 1 files |
+| Phase 62 P01 | 16min | 3 tasks | 11 files |
 
 ## Accumulated Context
 
@@ -179,6 +182,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 55]: 8.2b main tables use the default 4/8/32 KiB profile; 16 MiB rows only as slot evidence; pools=false 16 MiB rows marked as measured before the 55-07 fix
 - v2.7 close (owner, 2026-12-17): READ-01 accepted as partly met, the rest in #657; VT-03 leftovers fixed before the release (PR #693: `lock_wait_rows.rs` on virtual time, no `recv_timeout` fixed wait, the gate reads timed waits; PR #695: stress harness A/B, median pair ratio 0.976); release `v2.7.0` approved and published 2026-12-17.
 - v2.8 (owner, 2026-12-18): order of work is #709 (branch open) first, then #160 and #164 (bug report command and user guide), then #92 (several mounts, one process for each store), then #110 (measurement only, last, can run in parallel). Constraints for each phase: store format 11 stays frozen (a layout change needs a read path); tests use virtual time; the daemon memory for one file stays bounded; optimizations are injectable through `App`; Linux FUSE tests run only through `scripts/docker-linux-test/run.sh`; speed numbers come from interleaved A/B runs; research is decided for each phase.
+- [Phase 62]: Mapped layouts get their heap from the heap after the build plus table heap (cache empty); current from the live heap after its last pass
+- [Phase 62]: 100M host feasibility run: 402 s, 62 GB written, 5.6 GB live files, 2.2 MB heap after build; IDX-01 stays open until plans 62-03/05/06
 
 ### Pending Todos
 
@@ -270,8 +275,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-18
-Stopped at: Roadmap v2.8 created; Phase 57 is next
+Last session: 2026-12-18T09:48:32.144Z
+Stopped at: Completed 62-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
