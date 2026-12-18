@@ -5,16 +5,16 @@ milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 62
 current_phase_name: Chunk-index layout measurement
 status: executing
-stopped_at: Completed 62-01-PLAN.md
-last_updated: "2026-12-18T09:48:32.212Z"
+stopped_at: Completed 62-02-PLAN.md
+last_updated: "2026-12-18T09:59:09.069Z"
 last_activity: 2026-12-18
 last_activity_desc: Phase 62 execution started
-state_head: 5279c79817d0ac1d9fb309cbf752316bd8c292cc
+state_head: 323fc9374fa5d1c65f31c5aa425e74100024c66c
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 6
-  completed_plans: 1
+  completed_plans: 2
   percent: 0
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 62 (Chunk-index layout measurement) — EXECUTING
-Plan: 2 of 6
+Plan: 3 of 6
 Status: Ready to execute
 Last activity: 2026-12-18 — Phase 62 execution started
 
@@ -97,6 +97,7 @@ Last activity: 2026-12-18 — Phase 62 execution started
 | Phase 55 P05 | 206s run | 2 tasks | 2 files |
 | Phase 55 P06 | 40 min | 2 tasks | 1 files |
 | Phase 62 P01 | 16min | 3 tasks | 11 files |
+| Phase 62 P02 | 30min | 2 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -184,6 +185,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - v2.8 (owner, 2026-12-18): order of work is #709 (branch open) first, then #160 and #164 (bug report command and user guide), then #92 (several mounts, one process for each store), then #110 (measurement only, last, can run in parallel). Constraints for each phase: store format 11 stays frozen (a layout change needs a read path); tests use virtual time; the daemon memory for one file stays bounded; optimizations are injectable through `App`; Linux FUSE tests run only through `scripts/docker-linux-test/run.sh`; speed numbers come from interleaved A/B runs; research is decided for each phase.
 - [Phase 62]: Mapped layouts get their heap from the heap after the build plus table heap (cache empty); current from the live heap after its last pass
 - [Phase 62]: 100M host feasibility run: 402 s, 62 GB written, 5.6 GB live files, 2.2 MB heap after build; IDX-01 stays open until plans 62-03/05/06
+- [Phase 62]: IDX-02 not marked complete by 62-02: bench part only; runs (62-05) and doc (62-06) come later
 
 ### Pending Todos
 
@@ -275,8 +277,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-18T09:48:32.144Z
-Stopped at: Completed 62-01-PLAN.md
+Last session: 2026-12-18T09:59:09.001Z
+Stopped at: Completed 62-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
