@@ -591,3 +591,81 @@ fn a_changed_manifest_fails_the_check() {
     let err = run_check(&manifest, &|_| {}).expect_err("a changed ref target fails the check");
     assert!(err.starts_with(&format!("ref {changed}: ")), "the error names the ref: {err}");
 }
+
+/// The packs and snapshot objects of the store `store` (path, sha256 of the
+/// bytes): they never change after they are made.
+fn immutable_files(store: &Path) -> BTreeMap<String, String> {
+    let mut names = BTreeSet::new();
+    for d in ["pack", "snap"] {
+        if store.join(d).is_dir() {
+            files(store, &store.join(d), &mut names);
+        }
+    }
+    names.into_iter().map(|n| (n.clone(), sha256_hex(&std::fs::read(store.join(&n)).unwrap()))).collect()
+}
+
+/// A copy of the v2.6.0 store takes a write on its branch with this build: a
+/// new file and a changed part of an old file, a clean shutdown with the final
+/// commit, and then a read of every ref. This is the open of a branch that
+/// reads the table of each pack (the store has no store index), and BOPEN-02:
+/// the branch of a store of v2.6.0 opens, writes and commits.
+#[test]
+fn a_copy_of_the_fixture_takes_a_branch_write() {
+    let manifest = Manifest::read().unwrap();
+    let (branch, _, _) = manifest.refs.iter().find(|(_, kind, _)| kind == "branch").cloned().expect("the fixture has a branch");
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    copy_store(&store);
+    let local = tmp.path().join("local");
+    let before = immutable_files(&store);
+    assert!(!before.is_empty(), "the fixture has packs");
+
+    // The write: a new file, and 16 bytes in the middle of `data/random.bin`.
+    let new_bytes: Vec<u8> = (0..30_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let patch = [0xA5u8; 16];
+    let at = 1_000usize;
+    let app = app(&local);
+    let args = StartArgs { branch: Some(branch.clone()), commit_interval_secs: 0, ..StartArgs::default() };
+    let started = slicefs::mount::start(&app, &store, &args, None).expect("a writable mount of the v2.6.0 branch");
+    let fs = &started.fs;
+    let (data, _) = fs.lookup_bytes(1, b"data").expect("the dir data");
+    let (old, meta) = fs.lookup_bytes(data, b"random.bin").expect("data/random.bin");
+    let old_bytes = read_all(fs, old, meta.size, "data/random.bin").unwrap();
+    let mut changed = old_bytes.clone();
+    changed[at..at + patch.len()].copy_from_slice(&patch);
+    let handlers::OpenResult::Ok(fh, _) = handlers::handle_open(fs, old, libc::O_RDWR) else { panic!("open data/random.bin") };
+    assert!(matches!(handlers::handle_write(fs, fh, at as u64, &patch), handlers::WriteResult::Ok(16)), "patch data/random.bin");
+    assert!(matches!(handlers::handle_release(fs, old, fh), handlers::EmptyResult::Ok), "release data/random.bin");
+    let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(fs, 1, "written.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+        panic!("create written.bin")
+    };
+    assert!(matches!(handlers::handle_write(fs, fh, 0, &new_bytes), handlers::WriteResult::Ok(n) if n as usize == new_bytes.len()), "write written.bin");
+    assert!(matches!(handlers::handle_release(fs, ino, fh), handlers::EmptyResult::Ok), "release written.bin");
+    assert!(started.fs.shutdown(), "the final commit of the branch must work");
+    started.stop();
+
+    // The branch has the new file and the changed file, and every other entry
+    // of its block of MANIFEST.
+    let mut want = manifest.blocks[&branch].clone();
+    let line = |path: &str, bytes: &[u8]| format!("{path}  {}  {}  100644", sha256_hex(bytes), bytes.len());
+    let old_line = want.iter().position(|l| l.starts_with("data/random.bin  ")).expect("MANIFEST has data/random.bin");
+    want[old_line] = line("data/random.bin", &changed);
+    want.push(line("written.bin", &new_bytes));
+    let got = ref_listing(&app, &store, &branch, "branch", &|_| {}).expect("a read-only mount of the written branch");
+    compare(&branch, &got, &want).unwrap_or_else(|e| panic!("the branch after the write: {e}"));
+
+    // Every tag reads back as before (`fixture-clone` is at the old head, and
+    // `data/random-copy.bin` there has the same bytes as the old random.bin).
+    for (name, kind, _) in manifest.refs.iter().filter(|(_, kind, _)| kind == "tag") {
+        let got = ref_listing(&app, &store, name, kind, &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+        compare(name, &got, &manifest.blocks[name]).unwrap_or_else(|e| panic!("the tag after the write: {e}"));
+    }
+
+    // The packs and snapshot objects of the fixture are unchanged; the write
+    // only added packs.
+    let after = immutable_files(&store);
+    for (path, hex) in &before {
+        assert_eq!(after.get(path), Some(hex), "the store file {path} is unchanged by the write");
+    }
+    assert!(after.len() > before.len(), "the write added packs");
+}
