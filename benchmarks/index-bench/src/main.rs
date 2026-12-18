@@ -45,6 +45,7 @@ use storage_engine::{object_id, Loc, ObjectId};
 
 mod layouts;
 mod mapped;
+mod sharded;
 
 /// Live heap bytes and their most since the last base.
 pub(crate) static CUR: AtomicUsize = AtomicUsize::new(0);

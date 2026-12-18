@@ -98,3 +98,50 @@ fn all_three_layouts_and_the_linux_counters() {
     assert!(v["heap_peak"].as_u64().expect("heap_peak") > 0, "{v}");
     assert!(v["exe_bytes"].as_u64().expect("exe_bytes") > 0, "{v}");
 }
+
+/// Runs `--layouts none --shards LIST` on the small case; returns the JSON.
+fn sharded(shards: &str) -> serde_json::Value {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let json = tmp.path().join("a.json");
+    let args = [
+        "layouts", "--ids", "20000", "--in-ram", "1024", "--cache", "16384", "--lookups", "2000", "--passes", "2", "--layouts", "none",
+        "--shards", shards, "--json", p(&json),
+    ];
+    let (code, out) = run(&args);
+    assert_eq!(code, 0, "{out}");
+    serde_json::from_str(&std::fs::read_to_string(&json).expect("json")).expect("parse")
+}
+
+fn entry<'a>(v: &'a serde_json::Value, s: u64) -> &'a serde_json::Value {
+    v["shards"].as_array().expect("shards").iter().find(|e| e["shards"] == s).unwrap_or_else(|| panic!("no shard count {s} in {v}"))
+}
+
+#[test]
+fn one_and_four_shards_give_runs_and_runs_checked() {
+    let v = sharded("1,4");
+    assert_eq!(v["shards"].as_array().map(Vec::len), Some(2), "{v}");
+    assert_eq!(v["layouts"].as_array().map(Vec::len), Some(0), "{v}");
+    let (one, four) = (entry(&v, 1), entry(&v, 4));
+    assert!(four["runs"]["min"].as_u64().expect("min") >= 1, "{four}");
+    // A miss checks every run of its shard.
+    assert_eq!(one["lookup"]["miss"]["runs_checked"].as_f64(), one["runs"]["max"].as_f64(), "{one}");
+    let miss = four["lookup"]["miss"]["runs_checked"].as_f64().expect("miss");
+    assert!(four["runs"]["min"].as_f64().expect("min") <= miss && miss <= four["runs"]["max"].as_f64().expect("max"), "{four}");
+    for e in [one, four] {
+        // Merges rewrite entries, so more bytes were written than the files hold.
+        assert!(e["bytes_written"].as_u64().expect("written") > e["file_bytes"].as_u64().expect("file_bytes"), "{e}");
+        assert!(e["largest_file"].as_u64().expect("largest") > 0, "{e}");
+        assert_eq!(e["lookup"]["hit"]["ns"].as_array().map(Vec::len), Some(2), "{e}");
+        assert_eq!(e["lookup"]["miss"]["ns"].as_array().map(Vec::len), Some(2), "{e}");
+    }
+    assert_eq!(four["shard_in_ram"], 256);
+}
+
+#[test]
+fn too_many_shards_for_in_ram_exit_1() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let json = tmp.path().join("a.json");
+    // 1024 / 32 = 32 is below 64.
+    let (code, _) = run(&["layouts", "--ids", "2000", "--in-ram", "1024", "--layouts", "none", "--shards", "32", "--json", p(&json)]);
+    assert_eq!(code, 1);
+}

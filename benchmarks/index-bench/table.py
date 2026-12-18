@@ -11,6 +11,12 @@ condition and layout. A macOS host run and a Linux run never share a row.
 The condition is "free" when the cgroup memory limit is missing, null or
 "max", and the limit in MiB otherwise.
 
+IDX-02 has one row for each system (machine.os), number of ids and shard
+count S (option 1 of #110). It shows the runs per shard, the runs a lookup
+checks, the bytes that all flushes and merges wrote, the largest file, the
+lookup ns of the current layout through the shards, and the full merge of
+shard 0 (the merge size of one shard).
+
 Cells: a measured value (ns, reads, runs checked, resident bytes) is the
 median of all measured passes of all runs of the row, with [min-max] when
 they differ. An exact number (heap and mapped bytes per id, runs of the
@@ -32,6 +38,8 @@ def num_text(x):
     """A number as short text."""
     if x is None:
         return "-"
+    if isinstance(x, str):
+        return x
     if isinstance(x, float) and not x.is_integer():
         return "%.3f" % x if abs(x) < 100 else "%.1f" % x
     return str(int(x))
@@ -132,6 +140,71 @@ HEAD = ["system", "ids", "condition", "layout", "heap B/id", "mapped B/id", "res
         "reads/hit", "reads/miss", "runs checked/hit", "runs checked/miss", "build runs", "load", "runs"]
 
 
+def spread_text(d):
+    """min-max (mean) of a {min, max, mean} dict."""
+    if not isinstance(d, dict):
+        return "-"
+    lo, hi, mean = d.get("min"), d.get("max"), d.get("mean")
+    return "%s-%s (%s)" % (num_text(lo), num_text(hi), num_text(mean))
+
+
+def shard_rows(runs):
+    """One row for each (os, ids, S): the lists of all runs of the row."""
+    rows = {}
+    for v in runs:
+        for e in v.get("shards") or []:
+            r = rows.setdefault((v["machine"]["os"], v["args"]["ids"], e["shards"]), {
+                "runs": [], "flushes": [], "hit_runs": [], "miss_runs": [], "written": [], "largest": [], "files": [],
+                "hit_ns": [], "miss_ns": [], "build_ms": [], "merge": {}, "n": 0})
+            r["runs"].append(spread_text(e.get("runs")))
+            r["flushes"].append(spread_text(e.get("flushes")))
+            lk = e.get("lookup") or {}
+            r["hit_runs"].append((lk.get("hit") or {}).get("runs_checked"))
+            r["miss_runs"].append((lk.get("miss") or {}).get("runs_checked"))
+            r["hit_ns"] += (lk.get("hit") or {}).get("ns") or []
+            r["miss_ns"] += (lk.get("miss") or {}).get("ns") or []
+            r["written"].append(e.get("bytes_written"))
+            r["largest"].append(e.get("largest_file"))
+            r["files"].append(e.get("files"))
+            r["build_ms"].append(e.get("build_ms"))
+            fm = e.get("full_merge") or {}
+            for key in ("runs_in", "entries", "bytes_read", "bytes_written", "ms"):
+                r["merge"].setdefault(key, []).append(fm.get(key))
+            for when in ("before", "after"):
+                for kind in ("hit", "miss"):
+                    r["merge"].setdefault(when + "_" + kind, []).append(((fm.get(when) or {}).get(kind)))
+            r["n"] += 1
+    return rows
+
+
+SHARD_HEAD = ["system", "ids", "S", "runs per shard min-max (mean)", "flushes per shard", "runs checked/hit", "runs checked/miss",
+              "bytes written (build)", "largest merge output B", "files", "hit ns", "miss ns", "build ms",
+              "full merge of shard 0: runs in", "entries", "bytes read", "bytes written", "ms",
+              "runs/hit before", "runs/hit after", "runs/miss before", "runs/miss after", "runs"]
+
+
+def print_shards(runs):
+    print()
+    print("### IDX-02")
+    print()
+    print("Option 1 of #110: the index in S shards by id range, one map in RAM of in_ram / S entries for each shard,")
+    print("one shared page cache. Run counts and bytes are exact; ns values depend on the load of the machine.")
+    print("Runs checked are counted by the mapped reader. The full merge is the merge of all runs of shard 0.")
+    print()
+    print("| " + " | ".join(SHARD_HEAD) + " |")
+    print("|" + "|".join(["---"] * len(SHARD_HEAD)) + "|")
+    rows = shard_rows(runs)
+    for k in sorted(rows):
+        r = rows[k]
+        m = r["merge"]
+        cells = [k[0], str(k[1]), str(k[2]), exact(r["runs"]), exact(r["flushes"]), exact(r["hit_runs"]), exact(r["miss_runs"]),
+                 exact(r["written"]), exact(r["largest"]), exact(r["files"]), stat(r["hit_ns"]), stat(r["miss_ns"]),
+                 stat(r["build_ms"]), exact(m.get("runs_in", [])), exact(m.get("entries", [])), exact(m.get("bytes_read", [])),
+                 exact(m.get("bytes_written", [])), stat(m.get("ms", [])), exact(m.get("before_hit", [])),
+                 exact(m.get("after_hit", [])), exact(m.get("before_miss", [])), exact(m.get("after_miss", [])), str(r["n"])]
+        print("| " + " | ".join(cells) + " |")
+
+
 def main(out):
     runs = []
     for path in sorted(glob.glob(os.path.join(out, "*.json"))):
@@ -158,6 +231,7 @@ def main(out):
                  stat(r["miss_ns"]), stat(r["hit_reads"]), stat(r["miss_reads"]), stat(r["hit_runs"]), stat(r["miss_runs"]),
                  exact(r["build_runs"]), load_text, str(r["runs"])]
         print("| " + " | ".join(cells) + " |")
+    print_shards(runs)
 
 
 if __name__ == "__main__":

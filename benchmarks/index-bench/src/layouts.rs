@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! index-bench layouts --ids N --json FILE [--in-ram N] [--cache BYTES]
-//!             [--lookups N] [--passes N] [--layouts LIST|all] [--work DIR]
+//!             [--lookups N] [--passes N] [--layouts LIST|all|none] [--shards LIST] [--work DIR]
 //! ```
 //!
 //! The mode builds an index of `--ids` ids with the run code of the engine
@@ -40,6 +40,7 @@
 //! values depend on the load of the machine.
 
 use crate::mapped::{Map, MappedRun, RunLayout, Stat};
+use crate::sharded;
 use crate::{bad, commit, id, loc, num, CUR, PEAK};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -51,7 +52,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use storage::{ErrorKind, Result, Scratch, StoreError};
-use storage_engine::index::{self, PageCache, Runs};
+use storage_engine::index::{self, Runs};
 use storage_engine::{Loc, ObjectId, Tuning};
 
 /// The layouts that the mode knows, in the order of `--layouts all`.
@@ -61,7 +62,7 @@ const KNOWN: [&str; 3] = ["current", "mapped", "mapped-checked"];
 static WORK: OnceLock<PathBuf> = OnceLock::new();
 
 /// Removes the work folder, then exits 1 with the message.
-fn die(msg: &str) -> ! {
+pub(crate) fn die(msg: &str) -> ! {
     if let Some(w) = WORK.get() {
         let _ = fs::remove_dir_all(w);
     }
@@ -75,6 +76,8 @@ struct Args {
     lookups: u64,
     passes: u64,
     layouts: Vec<String>,
+    /// The shard counts, ascending and without repeats.
+    shards: Vec<u64>,
     work: Option<PathBuf>,
     json: String,
 }
@@ -88,6 +91,7 @@ fn parse(args: Vec<String>) -> Args {
         lookups: 200_000,
         passes: 3,
         layouts: vec!["current".to_string()],
+        shards: vec![1],
         work: None,
         json: String::new(),
     };
@@ -101,7 +105,15 @@ fn parse(args: Vec<String>) -> Args {
             "--passes" => a.passes = num(&flag, it.next()),
             "--layouts" => {
                 let v: String = num(&flag, it.next());
-                a.layouts = if v == "all" { KNOWN.map(String::from).to_vec() } else { v.split(',').map(String::from).collect() };
+                a.layouts = match v.as_str() {
+                    "all" => KNOWN.map(String::from).to_vec(),
+                    "none" => Vec::new(),
+                    _ => v.split(',').map(String::from).collect(),
+                };
+            }
+            "--shards" => {
+                let v: String = num(&flag, it.next());
+                a.shards = v.split(',').map(|x| num::<u64>(&flag, Some(x.to_string()))).collect();
             }
             "--work" => a.work = Some(PathBuf::from(num::<String>(&flag, it.next()))),
             "--json" => a.json = num(&flag, it.next()),
@@ -116,6 +128,14 @@ fn parse(args: Vec<String>) -> Args {
     }
     if a.json.is_empty() {
         bad("--json FILE is required");
+    }
+    a.shards.sort_unstable();
+    a.shards.dedup();
+    if a.shards.is_empty() || a.shards.contains(&0) {
+        bad("--shards needs shard counts of at least 1");
+    }
+    if let Some(s) = a.shards.iter().find(|&&s| a.in_ram as u64 / s < 64) {
+        bad(&format!("--shards {s}: --in-ram {} / {s} is below 64, one block for each flush is needed", a.in_ram));
     }
     if let Some(l) = a.layouts.iter().find(|l| !KNOWN.contains(&l.as_str())) {
         bad(&format!("unknown layout {l}; known: {}", KNOWN.join(",")));
@@ -139,17 +159,35 @@ pub(crate) struct Files {
     written: AtomicU64,
     reads: AtomicU64,
     read_bytes: AtomicU64,
+    /// The largest length that any file of this scratch reached.
+    largest: AtomicU64,
 }
 
 impl Files {
-    fn new(dir: &Path) -> Self {
+    pub(crate) fn new(dir: &Path) -> Self {
         Files {
             dir: dir.to_path_buf(),
             files: Mutex::default(),
             written: AtomicU64::new(0),
             reads: AtomicU64::new(0),
             read_bytes: AtomicU64::new(0),
+            largest: AtomicU64::new(0),
         }
+    }
+
+    /// The bytes written since the start: all flushes and merges.
+    pub(crate) fn written(&self) -> u64 {
+        self.written.load(Relaxed)
+    }
+
+    /// The bytes read since the start.
+    pub(crate) fn read_bytes(&self) -> u64 {
+        self.read_bytes.load(Relaxed)
+    }
+
+    /// The largest length that any file reached, also a file that is gone.
+    pub(crate) fn largest(&self) -> u64 {
+        self.largest.load(Relaxed)
     }
 
     fn entry(&self, op: &'static str, name: &str) -> Result<Arc<Entry>> {
@@ -194,7 +232,9 @@ impl Scratch for Files {
         let op = "files.write";
         let e = self.entry(op, name)?;
         e.file.write_all_at(data, off).map_err(io(op))?;
-        e.len.fetch_max(off + data.len() as u64, Relaxed);
+        let end = off + data.len() as u64;
+        e.len.fetch_max(end, Relaxed);
+        self.largest.fetch_max(end, Relaxed);
         self.written.fetch_add(data.len() as u64, Relaxed);
         Ok(())
     }
@@ -221,14 +261,14 @@ impl Scratch for Files {
 }
 
 /// What the layouts look up in: the map in RAM and the runs of the index.
-struct Shared {
-    map: BTreeMap<ObjectId, Loc>,
-    runs: Runs,
-    files: Arc<Files>,
+pub(crate) struct Shared {
+    pub(crate) map: BTreeMap<ObjectId, Loc>,
+    pub(crate) runs: Runs,
+    pub(crate) files: Arc<Files>,
 }
 
 /// One way to look up an id on the run files.
-trait Layout {
+pub(crate) trait Layout {
     fn name(&self) -> &'static str;
     /// The answer for an id; a failed read or check ends the run.
     fn find(&mut self, sh: &Shared, id: &ObjectId) -> Option<Loc>;
@@ -286,7 +326,7 @@ impl Layout for Current {
 
 /// Option 2: the runs are read in place from maps of their files, newest
 /// run first, as `index::find` does.
-struct Mapped {
+pub(crate) struct Mapped {
     name: &'static str,
     check: bool,
     runs: Vec<MappedRun<Map>>,
@@ -322,7 +362,7 @@ fn pair(sh: &Shared) -> Vec<MappedRun<Map>> {
 }
 
 impl Mapped {
-    fn new(name: &'static str, check: bool, sh: &Shared) -> Self {
+    pub(crate) fn new(name: &'static str, check: bool, sh: &Shared) -> Self {
         let before = CUR.load(Relaxed);
         let runs = pair(sh);
         let table_heap = CUR.load(Relaxed).saturating_sub(before);
@@ -377,7 +417,7 @@ impl Layout for Mapped {
     }
 }
 
-type Want = (ObjectId, Option<Loc>);
+pub(crate) type Want = (ObjectId, Option<Loc>);
 
 /// What one pass measured.
 struct Pass {
@@ -501,122 +541,141 @@ pub(crate) fn main(args: Vec<String>) {
 
     let load_before = load();
     let available = mem_available();
-    let files = Arc::new(Files::new(tmp.path()));
-    let scratch: Arc<dyn Scratch> = files.clone();
-    let cache = Arc::new(PageCache::new(a.cache));
-    let mut sh = Shared { map: BTreeMap::new(), runs: Vec::new(), files: files.clone() };
 
-    // The steps of `Index::add`: a full map becomes a run in RAM, and
-    // `settle` moves it to a file and puts the files together.
-    let t = Instant::now();
-    for i in 0..n {
-        sh.map.insert(id(i), loc(i));
-        if sh.map.len() >= a.in_ram {
-            let full = std::mem::take(&mut sh.map);
-            sh.runs.push(Arc::new(index::Run::Mem(full)));
-            index::settle(&scratch, &cache, &mut sh.runs).unwrap_or_else(|e| die(&format!("settle: {e:?}")));
-        }
-    }
-    let build_ms = t.elapsed().as_millis() as u64;
-    let heap_after = CUR.load(Relaxed).saturating_sub(base);
-    let live = files.live();
-    let file_bytes: u64 = live.iter().map(|f| f.2).sum();
-    let run_layouts: Vec<RunLayout> = sh.runs.iter().map(|r| RunLayout::new(r.count())).collect();
-    let side_bytes: u64 = run_layouts.iter().map(RunLayout::side_bytes).sum();
-    let data_bytes: u64 = run_layouts.iter().map(RunLayout::data_bytes).sum();
-    let bytes_written = files.written.load(Relaxed);
-    println!(
-        "build ids={n} in_ram={} cache={} ms={build_ms} runs={} files={} file_bytes={file_bytes} bytes_written={bytes_written} heap_after={heap_after}",
-        a.in_ram,
-        a.cache,
-        sh.runs.len(),
-        live.len()
-    );
+    // The index of one shard, the one of IDX-01, is built for the passes of the
+    // layouts and for S = 1 of the shard counts: one build for both.
+    let mut one = (!a.layouts.is_empty() || a.shards.contains(&1)).then(|| sharded::build(1, n, a.in_ram, a.cache, tmp.path(), base));
 
-    let mut layouts: Vec<Box<dyn Layout>> = a
-        .layouts
-        .iter()
-        .map(|name| -> Box<dyn Layout> {
-            match name.as_str() {
-                "current" => Box::new(Current),
-                "mapped" => Box::new(Mapped::new("mapped", false, &sh)),
-                "mapped-checked" => Box::new(Mapped::new("mapped-checked", true, &sh)),
-                other => die(&format!("unknown layout {other}")),
-            }
-        })
-        .collect();
-
-    // One warm-up pass of each layout, not recorded.
-    for l in layouts.iter_mut() {
-        for ids in [&hits, &misses] {
-            pass(l.as_mut(), &sh, ids);
-        }
-    }
-    let mut records: Vec<Vec<Value>> = layouts.iter().map(|_| Vec::new()).collect();
-    let mut last_heap = vec![0usize; layouts.len()];
-    for k in 1..=a.passes {
-        let mut order: Vec<usize> = (0..layouts.len()).collect();
-        if k % 2 == 0 {
-            order.reverse();
-        }
-        for (pos, &i) in order.iter().enumerate() {
-            for (kind, ids) in [("hit", &hits), ("miss", &misses)] {
-                let p = pass(layouts[i].as_mut(), &sh, ids);
-                println!(
-                    "pass layout={} pass={k} order={pos} kind={kind} ns_per_op={:.1} reads_per_op={:.3} runs_checked={}",
-                    layouts[i].name(),
-                    p.ns,
-                    p.reads,
-                    p.runs.map_or("-".to_string(), |r| format!("{r:.3}"))
-                );
-                records[i].push(json!({
-                    "pass": k, "order": pos, "kind": kind, "ns": p.ns, "reads": p.reads, "runs_checked": p.runs,
-                    "major_faults": p.major_faults, "read_bytes": p.read_bytes,
-                }));
-            }
-            last_heap[i] = CUR.load(Relaxed);
-        }
-    }
-
-    // The heap of a layout that fills the page cache: the live heap after its
-    // last pass, less the base and the tables of the layouts. The heap of the
-    // others: the heap after the build, when the cache is empty, and their
-    // tables.
-    let tables: usize = layouts.iter().map(|l| l.table_heap()).sum();
+    let mut build_json = Value::Null;
     let mut out_layouts = Vec::new();
-    for (i, l) in layouts.iter().enumerate() {
-        // The resident bytes come after the heap numbers: the query allocates.
-        let heap = if l.uses_cache() {
-            last_heap[i].saturating_sub(base).saturating_sub(tables)
-        } else {
-            heap_after + l.table_heap()
-        };
-        let mapped = l.mapped();
+    let mut cgroup = Value::Null;
+    if let Some(ix) = &one {
+        let sh = &ix.shards[0];
+        let f = &ix.facts;
         println!(
-            "ram layout={} heap={heap} heap_per_id={:.3} mapped={mapped} mapped_per_id={:.3}",
-            l.name(),
-            heap as f64 / n as f64,
-            mapped as f64 / n as f64
+            "build ids={n} in_ram={} cache={} ms={} runs={} files={} file_bytes={} bytes_written={} heap_after={}",
+            a.in_ram,
+            a.cache,
+            f.ms,
+            sh.runs.len(),
+            f.files,
+            f.file_bytes,
+            f.bytes_written,
+            f.heap_after
         );
-        out_layouts.push(json!({
-            "name": l.name(),
-            "heap": heap,
-            "heap_per_id": heap as f64 / n as f64,
-            "mapped": mapped,
-            "mapped_per_id": mapped as f64 / n as f64,
-            "mapped_total": l.mapped_total(),
-            "resident": l.resident(),
-            "passes": records[i],
-        }));
+        build_json = json!({
+            "ms": f.ms,
+            "runs": sh.runs.len(),
+            "files": f.files,
+            "file_bytes": f.file_bytes,
+            "bytes_written": f.bytes_written,
+            "side_bytes": f.side_bytes,
+            "data_bytes": f.data_bytes,
+            "heap_after": f.heap_after,
+        });
+
+        let mut layouts: Vec<Box<dyn Layout>> = a
+            .layouts
+            .iter()
+            .map(|name| -> Box<dyn Layout> {
+                match name.as_str() {
+                    "current" => Box::new(Current),
+                    "mapped" => Box::new(Mapped::new("mapped", false, sh)),
+                    "mapped-checked" => Box::new(Mapped::new("mapped-checked", true, sh)),
+                    other => die(&format!("unknown layout {other}")),
+                }
+            })
+            .collect();
+
+        // One warm-up pass of each layout, not recorded.
+        for l in layouts.iter_mut() {
+            for ids in [&hits, &misses] {
+                pass(l.as_mut(), sh, ids);
+            }
+        }
+        let mut records: Vec<Vec<Value>> = layouts.iter().map(|_| Vec::new()).collect();
+        let mut last_heap = vec![0usize; layouts.len()];
+        for k in 1..=a.passes {
+            let mut order: Vec<usize> = (0..layouts.len()).collect();
+            if k % 2 == 0 {
+                order.reverse();
+            }
+            for (pos, &i) in order.iter().enumerate() {
+                for (kind, ids) in [("hit", &hits), ("miss", &misses)] {
+                    let p = pass(layouts[i].as_mut(), sh, ids);
+                    println!(
+                        "pass layout={} pass={k} order={pos} kind={kind} ns_per_op={:.1} reads_per_op={:.3} runs_checked={}",
+                        layouts[i].name(),
+                        p.ns,
+                        p.reads,
+                        p.runs.map_or("-".to_string(), |r| format!("{r:.3}"))
+                    );
+                    records[i].push(json!({
+                        "pass": k, "order": pos, "kind": kind, "ns": p.ns, "reads": p.reads, "runs_checked": p.runs,
+                        "major_faults": p.major_faults, "read_bytes": p.read_bytes,
+                    }));
+                }
+                last_heap[i] = CUR.load(Relaxed);
+            }
+        }
+
+        // The heap of a layout that fills the page cache: the live heap after its
+        // last pass, less the base and the tables of the layouts. The heap of the
+        // others: the heap after the build, when the cache is empty, and their
+        // tables.
+        let tables: usize = layouts.iter().map(|l| l.table_heap()).sum();
+        for (i, l) in layouts.iter().enumerate() {
+            // The resident bytes come after the heap numbers: the query allocates.
+            let heap = if l.uses_cache() {
+                last_heap[i].saturating_sub(base).saturating_sub(tables)
+            } else {
+                f.heap_after + l.table_heap()
+            };
+            let mapped = l.mapped();
+            println!(
+                "ram layout={} heap={heap} heap_per_id={:.3} mapped={mapped} mapped_per_id={:.3}",
+                l.name(),
+                heap as f64 / n as f64,
+                mapped as f64 / n as f64
+            );
+            out_layouts.push(json!({
+                "name": l.name(),
+                "heap": heap,
+                "heap_per_id": heap as f64 / n as f64,
+                "mapped": mapped,
+                "mapped_per_id": mapped as f64 / n as f64,
+                "mapped_total": l.mapped_total(),
+                "resident": l.resident(),
+                "passes": records[i],
+            }));
+        }
+        // Read after the last pass of all layouts.
+        cgroup = json!({
+            "memory_max": cgroup_text("memory.max"),
+            "memory_peak": cgroup_text("memory.peak"),
+            "after_passes": {"anon": cgroup_stat("anon "), "file": cgroup_stat("file ")},
+        });
+        // The maps go before the full merge of the shard counts: a merge
+        // removes the files that they map.
+        drop(layouts);
     }
-    let load_after = load();
     let heap_peak = PEAK.load(Relaxed).saturating_sub(base);
-    // Read after the last pass of all layouts.
-    let cgroup = json!({
-        "memory_max": cgroup_text("memory.max"),
-        "memory_peak": cgroup_text("memory.peak"),
-        "after_passes": {"anon": cgroup_stat("anon "), "file": cgroup_stat("file ")},
-    });
+
+    // Option 1: each shard count is built, measured and dropped before the next.
+    let mut shard_json = Vec::new();
+    for &s in &a.shards {
+        let mut ix = if s == 1 {
+            one.take().unwrap_or_else(|| die("S = 1 was not built"))
+        } else {
+            drop(one.take());
+            sharded::build(s, n, a.in_ram, a.cache, tmp.path(), base)
+        };
+        shard_json.push(sharded::measure(&mut ix, &hits, &misses, a.passes));
+        drop(ix);
+    }
+    drop(one);
+
+    let load_after = load();
     let exe_bytes = std::env::current_exe().and_then(fs::metadata).map(|m| m.len()).ok();
 
     let out = json!({
@@ -628,25 +687,12 @@ pub(crate) fn main(args: Vec<String>) {
         "cgroup": cgroup,
         "heap_peak": heap_peak,
         "exe_bytes": exe_bytes,
-        "args": {"ids": n, "in_ram": a.in_ram, "cache": a.cache, "lookups": a.lookups, "passes": a.passes, "layouts": a.layouts},
-        "build": {
-            "ms": build_ms,
-            "runs": sh.runs.len(),
-            "files": live.len(),
-            "file_bytes": file_bytes,
-            "bytes_written": bytes_written,
-            "side_bytes": side_bytes,
-            "data_bytes": data_bytes,
-            "heap_after": heap_after,
-        },
+        "args": {"ids": n, "in_ram": a.in_ram, "cache": a.cache, "lookups": a.lookups, "passes": a.passes, "layouts": a.layouts, "shards": a.shards},
+        "build": build_json,
         "layouts": out_layouts,
+        "shards": shard_json,
     });
     let body = serde_json::to_string_pretty(&out).unwrap_or_else(|e| die(&format!("json: {e}")));
     fs::write(&a.json, body + "\n").unwrap_or_else(|e| die(&format!("{}: {e}", a.json)));
-
-    // The runs first: each removes its file.
-    drop(layouts);
-    drop(sh);
-    drop(cache);
     drop(tmp);
 }
