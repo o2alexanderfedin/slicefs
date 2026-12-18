@@ -36,6 +36,7 @@
 - [ ] **MULTI-05**: A second writable mount of the same root fails with a clear message. A read-only mount of a snapshot runs next to the writable mounts.
 - [ ] **MULTI-06**: The unmount of one mount point does not affect the others. A signal to the process unmounts all of them cleanly.
 - [ ] **MULTI-07**: `slicefs root list` shows which roots are mounted, and where.
+- [ ] **MULTI-08**: `slicefs report` lists each mount point of the store process and its mount options.
 
 ### Chunk index layout (#110, measurement only)
 
@@ -61,11 +62,35 @@
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
+| BOPEN-01 | Phase 57 | Pending |
+| BOPEN-02 | Phase 57 | Pending |
+| BOPEN-03 | Phase 57 | Pending |
+| BOPEN-04 | Phase 57 | Pending |
+| BOPEN-05 | Phase 57 | Pending |
+| RPT-01 | Phase 58 | Pending |
+| RPT-02 | Phase 58 | Pending |
+| RPT-03 | Phase 58 | Pending |
+| GUIDE-01 | Phase 59 | Pending |
+| GUIDE-02 | Phase 59 | Pending |
+| GUIDE-03 | Phase 59 | Pending |
+| GUIDE-04 | Phase 59 | Pending |
+| GUIDE-05 | Phase 59 | Pending |
+| MULTI-01 | Phase 60 | Pending |
+| MULTI-02 | Phase 60 | Pending |
+| MULTI-05 | Phase 60 | Pending |
+| MULTI-03 | Phase 61 | Pending |
+| MULTI-04 | Phase 61 | Pending |
+| MULTI-06 | Phase 61 | Pending |
+| MULTI-07 | Phase 61 | Pending |
+| MULTI-08 | Phase 61 | Pending |
+| IDX-01 | Phase 62 | Pending |
+| IDX-02 | Phase 62 | Pending |
 
 **Coverage:**
-- v2.8 requirements: 22 total
-- Mapped to phases: 0 (the roadmap fills this)
+- v2.8 requirements: 23 total
+- Mapped to phases: 23
+- Unmapped: 0
 
 ---
 *Requirements defined: 2026-12-18*
-*Last updated: 2026-12-18 after the owner confirmed the scope*
+*Last updated: 2026-12-18 after the roadmap mapped each requirement to one phase*

@@ -11,6 +11,7 @@
 - ✅ **v2.5 Storage backends** - Phases 37-43 (archived 2026-12-09; not tagged yet)
 - ✅ **v2.6 Correctness, test quality and release publishing** - Phases 44-51 (shipped 2026-12-15, releases `v2.6.0` and `v2.6.1`)
 - ✅ **v2.7 Stable format, seed CLI and faster reads** - Phases 52-56 (shipped 2026-12-17, release `v2.7.0`; [archive](milestones/v2.7-ROADMAP.md))
+- 🚧 **v2.8 Branch open at scale, several mounts, user kit** - Phases 57-62 (not started)
 
 ## Phases
 
@@ -259,6 +260,120 @@ Release `v2.7.0` (2026-12-17), tagged by `release.yml` on `main`. Closeout: over
 
 </details>
 
+### 🚧 v2.8 Branch open at scale, several mounts, user kit (Phases 57-62)
+
+**Milestone goal:** The time to open a branch does not grow with the number of packs. One store can have several mounts at the same time. A first user has a bug report command and a user guide.
+
+**Order of work** (owner, 2026-12-18): #709 (branch open) has the highest priority and goes first. The user kit comes next: #160 (bug report command), then #164 (user guide). #92 (several mounts) is the largest item and has two phases. #110 (chunk-index layout) has low priority, is measurement only and goes last.
+
+**Constraints for each phase** (owner): store format 11 is frozen. Each layout change needs a read path for old stores, and the format-11 fixture check of Phase 52 must pass. Tests use virtual time (the injected `Clock`), not fixed real waits. The memory of the daemon for one file stays bounded. Each optimization is injectable through `App`. Linux FUSE tests run only through `scripts/docker-linux-test/run.sh`. Speed numbers come from interleaved A/B runs, not from a quiet machine. Each docs page goes through `af:plain`.
+
+**Boundaries between phases:**
+- Phase 57 fixes the branch open of #709 and the large-chunk upload slots. It comes first. Its change of the `--chunk-profile` help text is read by the check of Phase 59.
+- Phase 58 adds `slicefs report` and the issue templates (#160). It has no code link to Phase 57. Owner order puts it after Phase 57.
+- Phase 59 writes the user guide (#164). It needs Phase 58: GUIDE-04 documents `slicefs report` (RPT-01), and `commands.md` lists it. From Phase 59 on, a CI check keeps `commands.md` equal to `--help`.
+- Phase 60 is the first half of #92: one process serves several FUSE sessions, with a commit gate, a write log and a lock for each root. Today `ctl/mounted.lock` refuses a second mount of one store on one machine, and a live `root commit` goes through the request spool in `crates/slicefs/src/ctl.rs`. Phase 60 ends with a guard: no GC runs while more than one root is mounted. This keeps the data safe until Phase 61.
+- Phase 61 is the second half of #92: the GC cut over all mounted roots (it replaces the guard), crash replay for each root, unmount and signal handling, and `root list`. It needs Phase 60.
+- Phases 60 and 61 change `--help`, the mount options and the data that `slicefs report` reads. Each change updates `commands.md` and `troubleshooting.md` in the same PR (the Phase 59 check fails if not). `slicefs report` must show each mount when several run (RPT-01 names one running mount).
+- Phase 62 measures the chunk-index options of #110. It touches only a benchmark and a design doc. It is independent and can run in parallel with any phase. Owner order puts it last.
+
+**Not in this milestone:** several processes that write one store (#92 option b), a decision to build a #110 option, a prolly tree for the chunk index, telemetry, readahead for cold reads (#657), write path W0 (#654), one pool code path (#688), the migration script (#155), the NVMe backend and dogfood runs (#161).
+
+**Execution order:** Phase 57 runs first, then 58, then 59. Phase 60 follows 59 (and needs 57), and Phase 61 follows 60. Phase 62 is independent and can run at any time.
+
+**Research flags** (owner, 2026-12-18: research is done for each phase when the phase needs it; run `/gsd-plan-phase <N> --research-phase` only when the plan step needs it):
+- Likely needed: Phase 57 (how a branch open reads a pack table only when a lookup needs it, or reads one index object; how dedup finds a chunk in an old pack; the read path for a store with no new object; the upload slots). Phase 60 (several FUSE sessions in one process on the vendored `fuser`, on libfuse and on FSKit; how a later `mount` joins the running process, for example through the `ctl/` spool; the commit gate for each root). Phase 61 (the GC cut over all mounted roots; crash replay and the signal path for several mounts).
+- Not needed: Phase 58, Phase 59 and Phase 62. The issues (#160, #164, #110) give the method.
+
+- [ ] **Phase 57: Branch open at scale** - `root create` and `mount --branch` make a number of GETs that does not grow with the pack count, format 11 stays readable, dedup still finds old chunks, `--chunk-profile` docs state the large-chunk rule, and large-chunk packs do not fill the upload slots (#709)
+- [ ] **Phase 58: Bug report command and issue templates** - `slicefs report <store>` prints versions, OS, FUSE library, store format, stats and mount options with no file names, data or user paths; GitHub bug report and feature request templates (#160)
+- [ ] **Phase 59: User guide** - quick start, commands checked against `--help` by CI, troubleshooting, reporting bugs, and a README link with a guide index (#164)
+- [ ] **Phase 60: Several mounts: one process, per-root gate, log and lock** - roots A and B of one store are mounted at the same time and served by one process, a commit of one root does not stop the other, a second writable mount of one root is refused, and no GC runs while more than one root is mounted (#92)
+- [ ] **Phase 61: Several mounts: GC cut, crash replay, unmount and root list** - GC over all mounted roots frees nothing in use, each root replays its own log after a crash, one unmount or a signal behaves correctly, and `root list` shows the mounts (#92)
+- [ ] **Phase 62: Chunk-index layout measurement** - a script measures the current layout, filters and fences from mapped runs, and shards by ID range at 10M and 100M objects, and the results go in `docs/design/chunk-store.md` (#110)
+
+### Phase 57: Branch open at scale
+
+**Goal**: The time to open a branch does not grow with the number of packs in the store. A first commit with a large-chunk profile is no longer about 2x slower than a first commit with ordinary packs.
+**Depends on**: Nothing (first phase)
+**Requirements**: BOPEN-01, BOPEN-02, BOPEN-03, BOPEN-04, BOPEN-05
+**Success Criteria** (what must be TRUE):
+  1. `root create` and `mount --branch` make a number of GETs that does not grow with the pack count. A test counts the GETs on a store with about 100 packs and on a store with about 5,000 packs, and compares them (BOPEN-01).
+  2. A store made by `v2.6.0` or `v2.7.0` (format 11) opens a branch and writes correctly. The fixture-store check of Phase 52 still passes in CI. A new object, if any, is optional, and a store without it uses a read path (BOPEN-02).
+  3. A write of data that is already in an old pack adds no new chunk. This holds also when the branch open did not read the table of that pack (BOPEN-03).
+  4. The help text and the docs of `--chunk-profile` say that a profile with chunks of 1 MiB or more gives one object for each chunk (BOPEN-04).
+  5. A one-entry pack of a large chunk does not take one of the 2 upload slots (`seals_in_flight`), or large chunks get more slots. In an interleaved A/B run, a first commit with the profile 256/1024/4096 is no longer about 2x slower than a first commit with ordinary packs (BOPEN-05).
+**Research**: Likely needed (see the research flags above). The result decides whether a new object is made, and the format rule needs a read path then.
+**Plans**: TBD
+
+### Phase 58: Bug report command and issue templates
+
+**Goal**: A first user who finds a bug can run one command and paste its output into an issue, with no private data in it.
+**Depends on**: Phase 57 (owner order only; no code link)
+**Requirements**: RPT-01, RPT-02, RPT-03
+**Success Criteria** (what must be TRUE):
+  1. `slicefs report <store>` prints the SliceFS version and git commit, the OS and kernel, the FUSE library and its version (libfuse or FUSE-T), the store format and flags, the `stats` numbers, and the mount options of a running mount. On a store with no running mount, it still prints the other parts (RPT-01).
+  2. The output has no file names, no file data and no user paths. A test makes a store with distinctive file names, file data and paths, and shows that none of them is in the output (RPT-02).
+  3. `.github/ISSUE_TEMPLATE/` has a bug report template and a feature request template. The bug report template asks for the `slicefs report` output, the steps, and the expected and actual result (RPT-03).
+**Research**: Not needed. The plan step finds how to read the libfuse and FUSE-T versions on each platform. The part that reads mount options must be able to list more than one mount (Phases 60 and 61).
+**Plans**: TBD
+
+### Phase 59: User guide
+
+**Goal**: A first user finds one place to start, and each page of the guide matches the program.
+**Depends on**: Phase 58 (GUIDE-04 documents `slicefs report`, and `commands.md` lists it)
+**Requirements**: GUIDE-01, GUIDE-02, GUIDE-03, GUIDE-04, GUIDE-05
+**Success Criteria** (what must be TRUE):
+  1. `docs/user/quick-start.md` takes a new user from no store to a store, a mount, copied files, the dedup ratio and an unmount. Each command in it was run, and the output shown is real (GUIDE-01).
+  2. `docs/user/commands.md` lists every command and option. A CI check compares it with `--help` and fails when they differ (GUIDE-02).
+  3. `docs/user/troubleshooting.md` covers a mount that does not start, a busy unmount, FUSE-T version problems and a refused store format (GUIDE-03).
+  4. `docs/user/reporting-bugs.md` says how to run `slicefs report`, how to get daemon logs and what not to paste (GUIDE-04).
+  5. The README links to the guide. `docs/user/README.md` lists all pages of the guide, and each listed page exists (GUIDE-05).
+**Research**: Not needed. The existing `scripts/docs-check.py` is the first place to look for the CI check. Each page goes through `af:plain`.
+**Plans**: TBD
+
+### Phase 60: Several mounts: one process, per-root gate, log and lock
+
+**Goal**: Roots A and B of one store can be mounted at the same time and are served by one process, each with its own commit gate, write log and lock.
+**Depends on**: Phase 57 (each mount opens a branch by the path that Phase 57 changes) and Phase 59 (owner order; the check of `commands.md` applies from here)
+**Requirements**: MULTI-01, MULTI-02, MULTI-05
+**Success Criteria** (what must be TRUE):
+  1. Roots A and B of one store are mounted at two mount points and served by one process: the first `mount` starts the store process, and a later `mount` of the same store joins it instead of failing on `ctl/mounted.lock`. Writes in both mounts are correct, and each root reads back its own content. A test passes on Linux through `scripts/docker-linux-test/run.sh` and on macOS FSKit (MULTI-01).
+  2. A file written in both roots is stored once: after both writes, the store holds one copy of its chunks (MULTI-01).
+  3. A commit of root A does not stop writes to root B. A test holds the commit of A on the manual clock and shows that writes to B go on (MULTI-02).
+  4. A second writable mount of the same root fails with a clear message that says the root is already mounted. A read-only mount of a tag or snapshot runs next to the writable mounts (MULTI-05).
+  5. Interim guard (it has no requirement of its own; it protects MULTI-03 until Phase 61): while more than one root is mounted, no GC runs, by timer or by request. This guard stays until Phase 61 replaces it with the GC cut. A test shows it.
+**Gate**: A mount of one root alone works as before. The format-11 fixture check and the Linux pjdfstest run pass.
+**Research**: Likely needed (see the research flags above). The question is how several FUSE sessions run in one process on libfuse and on FSKit, and how a later `mount` asks the running process to add a session.
+**Plans**: TBD
+
+### Phase 61: Several mounts: GC cut, crash replay, unmount and root list
+
+**Goal**: With several roots mounted, GC, crash recovery, unmount and signals work for each root, and `slicefs root list` shows the mounts.
+**Depends on**: Phase 60
+**Requirements**: MULTI-03, MULTI-04, MULTI-06, MULTI-07, MULTI-08
+**Success Criteria** (what must be TRUE):
+  1. A GC while roots A and B are mounted and written frees nothing that either root uses. The GC takes one consistent cut of all mounted roots. After it, each file of A and B reads back with the right hash, and `scrub` finds no damage. The guard of Phase 60 is gone (MULTI-03).
+  2. After a crash with both roots mounted, the next mount of each root replays its own write log and has its own state. The log of A is never replayed into B. The in-process crash suite and a Linux run cover this (MULTI-04).
+  3. The unmount of one mount point does not affect the others: they keep reading and writing, and the process ends after the last unmount (MULTI-06).
+  4. A signal to the process (SIGTERM, SIGINT or SIGHUP) unmounts all mounts cleanly, with a final commit for each root (MULTI-06).
+  5. `slicefs root list` shows which roots are mounted, and at which mount point (MULTI-07).
+  6. `slicefs report` lists each mount point of the store process and its options (MULTI-08).
+**Research**: Likely needed (see the research flags above). The GC cut over all roots, per-root crash replay and the signal path are the open points.
+**Plans**: TBD
+
+### Phase 62: Chunk-index layout measurement
+
+**Goal**: The owner has measured numbers to decide whether to build one of the chunk-index options of #110. Nothing is built in this phase.
+**Depends on**: Nothing (independent; can run in parallel with any phase; owner order puts it last)
+**Requirements**: IDX-01, IDX-02
+**Success Criteria** (what must be TRUE):
+  1. One script measures the current layout and option 2 (filters and fences read from the mapped run files) at 10M and 100M objects: heap RAM and mapped RAM per object, and hit and miss lookup times, with free RAM and under memory pressure (IDX-01).
+  2. The same script measures option 1 (shards by ID range, for example 64): the merge size of one shard and the number of runs that a lookup checks (IDX-02).
+  3. The results are in one section of `docs/design/chunk-store.md`, as measured, with the method (interleaved A/B runs). The product code does not change, and the section does not decide to build an option (IDX-01, IDX-02).
+**Research**: Not needed. The method is in #110 and in `benchmarks/index-bench`. The index at 100M objects is about 6 GB on disk, and the memory-pressure runs need a container with a memory cap.
+**Plans**: TBD
+
 ## Progress
 
 | Milestone | Phases | Plans | Status | Shipped |
@@ -272,3 +387,15 @@ Release `v2.7.0` (2026-12-17), tagged by `release.yml` on `main`. Closeout: over
 | v2.5 Storage backends | 37-43 | 69 | Complete (archived, not tagged) | 2026-12-09 |
 | v2.6 Correctness, test quality and release publishing | 44-51 | 93 | Complete (releases v2.6.0, v2.6.1) | 2026-12-15 |
 | v2.7 Stable format, seed CLI and faster reads | 52-56 | 39 | Complete (release v2.7.0) | 2026-12-17 |
+| v2.8 Branch open at scale, several mounts, user kit | 57-62 | TBD | Not started | - |
+
+**Execution order:** Phase 57 runs first, then 58, then 59. Phase 60 follows 59 (and needs 57), and Phase 61 follows 60. Phase 62 is independent and can run at any time.
+
+| Phase | Plans Complete | Status | Completed |
+|-------|----------------|--------|-----------|
+| 57. Branch open at scale | 0/TBD | Not started | - |
+| 58. Bug report command and issue templates | 0/TBD | Not started | - |
+| 59. User guide | 0/TBD | Not started | - |
+| 60. Several mounts: one process, per-root gate, log and lock | 0/TBD | Not started | - |
+| 61. Several mounts: GC cut, crash replay, unmount and root list | 0/TBD | Not started | - |
+| 62. Chunk-index layout measurement | 0/TBD | Not started | - |

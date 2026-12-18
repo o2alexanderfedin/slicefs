@@ -2,11 +2,14 @@
 gsd_state_version: "1.0"
 milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
-status: planning
-last_updated: "2026-12-18T08:11:32.435Z"
+current_phase: 57
+current_phase_name: Branch open at scale
+status: ready to plan
+stopped_at: Roadmap v2.8 created; Phase 57 is next
+last_updated: "2026-12-18T08:21:34.000Z"
 last_activity: 2026-12-18
 progress:
-  total_phases: 0
+  total_phases: 6
   completed_phases: 0
   total_plans: 0
   completed_plans: 0
@@ -17,22 +20,23 @@ progress:
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-12-17)
+See: .planning/PROJECT.md (updated 2026-12-18)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** The next milestone (see Next Milestone Goals in PROJECT.md)
+**Current focus:** Phase 57: Branch open at scale (#709)
 
 ## Current Position
 
-Phase: Not started (defining requirements)
+Phase: 57 (1 of 6; Phases 57-62): Branch open at scale
 Plan: —
-Status: Defining requirements
-Last activity: 2026-12-18 — Milestone v2.8 started
+Status: Ready to plan
+Last activity: 2026-12-18 — Roadmap v2.8 created: 6 phases (57-62), 22 of 22 requirements mapped
 
 
 ## Performance Metrics
 
 **Velocity:**
+- Plans completed in v2.8: 0 (plans are made at the plan step of each phase)
 - Plans completed in v2.7: 39 of 39 (55-07 has a SUMMARY and no PLAN file)
 - Plans completed in v2.6: 93 of 93
 - Plans completed in v2.5: 69 of 72 plans in GSD form (Phase 39 ran outside GSD plans)
@@ -174,6 +178,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 55]: macOS cold-read rows record peak memory footprint next to max RSS: max RSS counts freed MADV_FREE pages
 - [Phase 55]: 8.2b main tables use the default 4/8/32 KiB profile; 16 MiB rows only as slot evidence; pools=false 16 MiB rows marked as measured before the 55-07 fix
 - v2.7 close (owner, 2026-12-17): READ-01 accepted as partly met, the rest in #657; VT-03 leftovers fixed before the release (PR #693: `lock_wait_rows.rs` on virtual time, no `recv_timeout` fixed wait, the gate reads timed waits; PR #695: stress harness A/B, median pair ratio 0.976); release `v2.7.0` approved and published 2026-12-17.
+- v2.8 (owner, 2026-12-18): order of work is #709 (branch open) first, then #160 and #164 (bug report command and user guide), then #92 (several mounts, one process for each store), then #110 (measurement only, last, can run in parallel). Constraints for each phase: store format 11 stays frozen (a layout change needs a read path); tests use virtual time; the daemon memory for one file stays bounded; optimizations are injectable through `App`; Linux FUSE tests run only through `scripts/docker-linux-test/run.sh`; speed numbers come from interleaved A/B runs; research is decided for each phase.
 
 ### Pending Todos
 
@@ -210,6 +215,7 @@ None.
 - Phase 41 edited: edited fields: title, goal, requirements, success_criteria (mount SliceFS on storage-engine, local and S3 emulators; takes in Phase 42)
 - Phase 42.1 inserted after Phase 42: Owner request 2026-12-07: DI/IoC composition root in main (Config from clap+env+TOML --config, App owns shared services, one store-open factory, commands take &App, delete global select state); ADR 0002 first, sliced PRs with CI and crash gate
 - v2.6 roadmap: 8 phases (44-51) is above the standard band of 4-6. The owner order is serial and fixed, and each step is a different kind of work: engine fixes, test clock, new test suite, GC and index, remote layout, release. The remote layout (8 requirements) is two phases, split at the OBJ-08 decision gate (the owner allowed one or two). If fewer phases are wanted, the folds are 45+46 (virtual time and the in-process suite), 48+49 (remote layout) and 50+51 (release); the fold of 50+51 puts the owner inputs of REL-06 on the whole release. DOCF-01 (#398) sits in Phase 50, before the release and next to the README and man page that the archives carry.
+- v2.8 roadmap: 6 phases (57-62), the top of the standard band of 4-6. The owner order is fixed: #709, then #160 and #164, then #92, then #110. #160 and #164 are two phases because GUIDE-04 documents `slicefs report` (RPT-01) and the check of `commands.md` needs the command to exist; the possible fold is 58+59 (8 requirements). #92 is split in two as the owner allowed: Phase 60 (sessions, gate, log, lock) ends with a guard (no GC while more than one root is mounted) so that it is a safe stop, and Phase 61 holds the GC cut, crash replay, unmount and signals, and `root list`. #110 is a phase of 2 requirements because it touches only a benchmark and a design doc; it is independent and can run in parallel with any phase. Research is likely needed for Phases 57, 60 and 61.
 
 ## Deferred Items
 
@@ -264,10 +270,11 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-17
-Stopped at: Milestone v2.7 archived
+Last session: 2026-12-18
+Stopped at: Roadmap v2.8 created; Phase 57 is next
 Resume file: None
 
 ## Operator Next Steps
 
-- Start the next milestone with /gsd-new-milestone. Candidates: #657 (rest of the read gap), #654 (write path W0), #688 (one pools path), #685 (weak cache spike), #697 to #700 (release speed and the crash gate). See Next Milestone Goals in PROJECT.md.
+- Plan Phase 57 with `/gsd-plan-phase 57`. Research is likely needed (see the research flags in ROADMAP.md). To talk about the phase first, run `/gsd-discuss-phase 57`.
+- Phase 62 (#110, measurement only) is independent and can run in parallel with any phase.
