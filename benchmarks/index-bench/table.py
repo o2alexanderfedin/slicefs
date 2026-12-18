@@ -17,6 +17,11 @@ checks, the bytes that all flushes and merges wrote, the largest file, the
 lookup ns of the current layout through the shards, and the full merge of
 shard 0 (the merge size of one shard).
 
+IDX-03 has the runs and shards as objects of a store (the `store` list of the
+JSON): one row for each system, number of ids, shard count S, backend, batch
+size and kind (hit or miss). GETs and bytes are exact counts. Model ms is the
+local ms plus the requests times an added latency of one request (serial).
+
 Cells: a measured value (ns, reads, runs checked, resident bytes) is the
 median of all measured passes of all runs of the row, with [min-max] when
 they differ. An exact number (heap and mapped bytes per id, runs of the
@@ -205,6 +210,67 @@ def print_shards(runs):
         print("| " + " | ".join(cells) + " |")
 
 
+def latency_keys(runs):
+    """The latencies (as the text of the flag) of all runs, ascending."""
+    keys = set()
+    for v in runs:
+        for e in v.get("store") or []:
+            for b in e.get("batches") or []:
+                keys.update((b.get("model_ms") or {}).keys())
+    return sorted(keys, key=float)
+
+
+def store_rows(runs):
+    """The batch rows and the publish rows, each with the lists of all runs of the row."""
+    batches, publish = {}, {}
+    for v in runs:
+        for e in v.get("store") or []:
+            base = (v["machine"]["os"], v["args"]["ids"], e["shards"], e["backend"])
+            pub = publish.setdefault(base, {"objects": [], "bytes": [], "requests": [], "n": 0})
+            for key in ("objects", "bytes", "requests"):
+                pub[key].append((e.get("publish") or {}).get(key))
+            pub["n"] += 1
+            for b in e.get("batches") or []:
+                r = batches.setdefault(base + (b["size"], b["kind"]), {"gets": [], "bytes": [], "local": [], "model": {}, "n": 0})
+                r["gets"].append(b.get("gets"))
+                r["bytes"].append(b.get("get_bytes"))
+                r["local"].append(b.get("local_ms"))
+                for k, x in (b.get("model_ms") or {}).items():
+                    r["model"].setdefault(k, []).append(x)
+                r["n"] += 1
+    return batches, publish
+
+
+def print_store(runs):
+    batches, publish = store_rows(runs)
+    if not batches:
+        return
+    lat = latency_keys(runs)
+    print()
+    print("### IDX-03")
+    print()
+    print("The runs of each shard as objects of a store. A lookup batch is B sorted ids, all hits or all misses, read cold:")
+    print("the map in RAM first, then the runs newest first, one GET for each distinct filter part, fence page or block.")
+    print("GETs, bytes and requests are exact. Model ms = local ms + requests x added latency of one request, requests serial")
+    print("(an upper bound). The time of the backend is in local ms.")
+    print()
+    print("| " + " | ".join(["system", "ids", "S", "backend", "objects", "bytes", "put requests", "runs"]) + " |")
+    print("|" + "|".join(["---"] * 8) + "|")
+    for k in sorted(publish):
+        r = publish[k]
+        cells = [k[0], str(k[1]), str(k[2]), k[3], exact(r["objects"]), exact(r["bytes"]), exact(r["requests"]), str(r["n"])]
+        print("| " + " | ".join(cells) + " |")
+    head = ["system", "ids", "S", "backend", "batch", "kind", "GETs", "GET bytes", "local ms"] + ["model ms at %s ms" % x for x in lat] + ["runs"]
+    print()
+    print("| " + " | ".join(head) + " |")
+    print("|" + "|".join(["---"] * len(head)) + "|")
+    for k in sorted(batches):
+        r = batches[k]
+        cells = [k[0], str(k[1]), str(k[2]), k[3], str(k[4]), k[5], exact(r["gets"]), exact(r["bytes"]), stat(r["local"])]
+        cells += [stat(r["model"].get(x, [])) for x in lat] + [str(r["n"])]
+        print("| " + " | ".join(cells) + " |")
+
+
 def main(out):
     runs = []
     for path in sorted(glob.glob(os.path.join(out, "*.json"))):
@@ -232,6 +298,7 @@ def main(out):
                  exact(r["build_runs"]), load_text, str(r["runs"])]
         print("| " + " | ".join(cells) + " |")
     print_shards(runs)
+    print_store(runs)
 
 
 if __name__ == "__main__":

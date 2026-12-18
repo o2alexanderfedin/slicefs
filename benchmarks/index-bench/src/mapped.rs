@@ -11,7 +11,6 @@
 //! The page decode does not depend on where the bytes come from ([`Source`]),
 //! so that plan 62-04 can read the same pages from the objects of a store.
 
-use std::borrow::Cow;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -119,6 +118,24 @@ impl RunLayout {
         RunLayout { count, side: side_base(count), parts: parts(count), bases, depth, len }
     }
 
+    /// The kinds of bytes that a lookup reads in a run: the blocks, the filter
+    /// parts, and each level of fences.
+    pub(crate) fn slots(&self) -> usize {
+        2 + self.depth
+    }
+
+    /// The kind of the bytes at an offset: 0 a block, 1 a filter part, 2 and
+    /// up the fence level (slot - 1).
+    pub(crate) fn slot(&self, off: u64) -> usize {
+        if off < self.side {
+            0
+        } else if off < self.bases[0] {
+            1
+        } else {
+            1 + self.bases.iter().rposition(|&b| b <= off).expect("a level") + 1
+        }
+    }
+
     /// The bytes of the filter parts and the fence pages.
     pub(crate) fn side_bytes(&self) -> u64 {
         self.len - self.side
@@ -132,7 +149,13 @@ impl RunLayout {
 
 /// Gives the bytes of one run file at an offset.
 pub(crate) trait Source {
-    fn at(&self, off: u64, len: usize) -> Cow<'_, [u8]>;
+    /// The bytes of a page or a block: a slice of a map, or a page that a
+    /// store gave.
+    type Bytes<'a>: std::ops::Deref<Target = [u8]>
+    where
+        Self: 'a;
+
+    fn at(&self, off: u64, len: usize) -> Self::Bytes<'_>;
 }
 
 /// Checks the hash at the end of a page or a block: the first 16 bytes of the
@@ -323,8 +346,10 @@ impl Drop for Map {
 }
 
 impl Source for Map {
-    fn at(&self, off: u64, len: usize) -> Cow<'_, [u8]> {
+    type Bytes<'a> = &'a [u8];
+
+    fn at(&self, off: u64, len: usize) -> &[u8] {
         let off = off as usize;
-        Cow::Borrowed(&self.bytes()[off..off + len])
+        &self.bytes()[off..off + len]
     }
 }

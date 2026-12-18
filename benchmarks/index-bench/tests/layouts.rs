@@ -168,3 +168,50 @@ fn the_full_merge_of_shard_0_leaves_one_run() {
         assert_eq!(m["before"]["miss"].as_f64(), m["runs_in"].as_f64(), "{e}");
     }
 }
+
+/// Runs `--layouts none --shards 1,4 --store BACKEND` on the small case; returns the JSON.
+fn stored(backend: &str, batch: &str) -> serde_json::Value {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let json = tmp.path().join("a.json");
+    let args = [
+        "layouts", "--ids", "20000", "--in-ram", "1024", "--cache", "16384", "--lookups", "2000", "--passes", "1", "--layouts", "none",
+        "--shards", "1,4", "--store", backend, "--batch", batch, "--latency-ms", "0,10", "--json", p(&json),
+    ];
+    let (code, out) = run(&args);
+    assert_eq!(code, 0, "{out}");
+    serde_json::from_str(&std::fs::read_to_string(&json).expect("json")).expect("parse")
+}
+
+fn store_entry(v: &serde_json::Value, s: u64) -> &serde_json::Value {
+    v["store"].as_array().expect("store").iter().find(|e| e["shards"] == s).unwrap_or_else(|| panic!("no store entry for {s} in {v}"))
+}
+
+#[test]
+fn the_runs_are_objects_and_a_cold_miss_batch_is_counted_in_gets() {
+    let v = stored("mem", "100");
+    assert_eq!(v["store"].as_array().map(Vec::len), Some(2), "{v}");
+    for s in [1, 4] {
+        let (e, sh) = (store_entry(&v, s), entry(&v, s));
+        assert_eq!(e["backend"], "mem", "{e}");
+        assert_eq!(e["model"], "serial", "{e}");
+        assert_eq!(e["publish"]["objects"], sh["files"], "{e}");
+        assert_eq!(e["publish"]["bytes"], sh["file_bytes"], "{e}");
+        let miss = e["batches"].as_array().expect("batches").iter().find(|b| b["kind"] == "miss").expect("a miss batch");
+        assert_eq!(miss["size"], 100, "{e}");
+        let gets = miss["gets"].as_u64().expect("gets");
+        assert!(gets >= 1, "{e}");
+        let (local, model) = (miss["local_ms"].as_f64().expect("local"), miss["model_ms"]["10"].as_f64().expect("model"));
+        assert!((model - (local + 10.0 * gets as f64)).abs() < 1e-6, "{e}");
+        assert!((miss["model_ms"]["0"].as_f64().expect("model") - local).abs() < 1e-6, "{e}");
+    }
+}
+
+#[test]
+fn no_store_gives_an_empty_list_and_s3_is_refused() {
+    let v = sharded("1");
+    assert_eq!(v["store"].as_array().map(Vec::len), Some(0), "{v}");
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let json = tmp.path().join("a.json");
+    let (code, _) = run(&["layouts", "--ids", "2000", "--layouts", "none", "--store", "s3", "--json", p(&json)]);
+    assert_eq!(code, 1);
+}

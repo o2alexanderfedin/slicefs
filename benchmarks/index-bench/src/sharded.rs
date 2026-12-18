@@ -36,6 +36,7 @@
 
 use crate::layouts::{die, Files, Layout, Mapped, Shared, Want};
 use crate::mapped::RunLayout;
+use crate::store::Model;
 use crate::{id, loc, CUR};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -70,6 +71,8 @@ pub(crate) struct Facts {
 /// The index in S shards, with one page cache.
 pub(crate) struct Sharded {
     pub(crate) s: u64,
+    /// The ids of the index.
+    pub(crate) ids: u64,
     /// The entries of the map of a shard.
     pub(crate) per: usize,
     pub(crate) shards: Vec<Shared>,
@@ -125,7 +128,7 @@ pub(crate) fn build(s: u64, ids: u64, in_ram: usize, cache_bytes: usize, work: &
         data_bytes: layouts.iter().map(RunLayout::data_bytes).sum(),
         heap_after,
     };
-    Sharded { s, per, shards, flushes, cache, facts }
+    Sharded { s, ids, per, shards, flushes, cache, facts }
 }
 
 /// min, max and mean of counts, as JSON.
@@ -238,8 +241,9 @@ fn of_shard_0(ids: &[Want], s: u64) -> Vec<Want> {
 }
 
 /// Measures one built index: the lookups through the shards, then the full
-/// merge of shard 0. Gives the JSON entry of this shard count.
-pub(crate) fn measure(ix: &mut Sharded, hits: &[Want], misses: &[Want], passes: u64) -> Value {
+/// merge of shard 0. Gives the JSON entry of this shard count, and with a store
+/// model the JSON entry of the store for it.
+pub(crate) fn measure(ix: &mut Sharded, hits: &[Want], misses: &[Want], passes: u64, model: Option<&Model>) -> (Value, Option<Value>) {
     let s = ix.s;
     let mut mapped: Vec<Mapped> = ix.shards.iter().map(|sh| Mapped::new("mapped", false, sh)).collect();
 
@@ -262,6 +266,11 @@ pub(crate) fn measure(ix: &mut Sharded, hits: &[Want], misses: &[Want], passes: 
     );
     // The maps go first: the merge removes the files that they map.
     drop(mapped);
+
+    // The store model: the runs are put as objects before the merge, and the
+    // batches are read on them.
+    let store = model.map(|m| m.start(s, ix.ids, &ix.shards));
+    let batches = store.as_ref().map(|r| r.batches(&ix.shards));
 
     let runs: Vec<u64> = ix.shards.iter().map(|sh| sh.runs.len() as u64).collect();
     let flushes = spread(&ix.flushes);
@@ -295,7 +304,8 @@ pub(crate) fn measure(ix: &mut Sharded, hits: &[Want], misses: &[Want], passes: 
         merge["before"]["miss"],
         merge["after"]["miss"]
     );
-    json!({
+    let store_json = store.zip(batches).map(|(r, b)| r.finish(s, b));
+    let shard_json = json!({
         "shards": s,
         "shard_in_ram": ix.per,
         "build_ms": f.ms,
@@ -312,5 +322,6 @@ pub(crate) fn measure(ix: &mut Sharded, hits: &[Want], misses: &[Want], passes: 
             "miss": {"runs_checked": miss_runs, "ns": miss_ns},
         },
         "full_merge": merge,
-    })
+    });
+    (shard_json, store_json)
 }

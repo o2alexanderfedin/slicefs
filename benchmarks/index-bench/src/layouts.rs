@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! index-bench layouts --ids N --json FILE [--in-ram N] [--cache BYTES]
-//!             [--lookups N] [--passes N] [--layouts LIST|all|none] [--shards LIST] [--work DIR]
+//!             [--lookups N] [--passes N] [--layouts LIST|all|none] [--shards LIST]
+//!             [--store none|mem|dir|s3] [--batch LIST] [--latency-ms LIST] [--work DIR]
 //! ```
 //!
 //! The mode builds an index of `--ids` ids with the run code of the engine
@@ -41,6 +42,7 @@
 
 use crate::mapped::{Map, MappedRun, RunLayout, Stat};
 use crate::sharded;
+use crate::store::Model;
 use crate::{bad, commit, id, loc, num, CUR, PEAK};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -78,6 +80,12 @@ struct Args {
     layouts: Vec<String>,
     /// The shard counts, ascending and without repeats.
     shards: Vec<u64>,
+    /// The store model: none, mem, dir or s3.
+    store: String,
+    /// The sizes of a lookup batch.
+    batch: Vec<u64>,
+    /// The added latency of one request, in ms: the text and the number.
+    latency: Vec<(String, f64)>,
     work: Option<PathBuf>,
     json: String,
 }
@@ -92,6 +100,9 @@ fn parse(args: Vec<String>) -> Args {
         passes: 3,
         layouts: vec!["current".to_string()],
         shards: vec![1],
+        store: "none".to_string(),
+        batch: vec![1000],
+        latency: ["0", "10", "40"].map(|t| (t.to_string(), t.parse().expect("a number"))).to_vec(),
         work: None,
         json: String::new(),
     };
@@ -115,6 +126,15 @@ fn parse(args: Vec<String>) -> Args {
                 let v: String = num(&flag, it.next());
                 a.shards = v.split(',').map(|x| num::<u64>(&flag, Some(x.to_string()))).collect();
             }
+            "--store" => a.store = num(&flag, it.next()),
+            "--batch" => {
+                let v: String = num(&flag, it.next());
+                a.batch = v.split(',').map(|x| num::<u64>(&flag, Some(x.to_string()))).collect();
+            }
+            "--latency-ms" => {
+                let v: String = num(&flag, it.next());
+                a.latency = v.split(',').map(|x| (x.to_string(), num::<f64>(&flag, Some(x.to_string())))).collect();
+            }
             "--work" => a.work = Some(PathBuf::from(num::<String>(&flag, it.next()))),
             "--json" => a.json = num(&flag, it.next()),
             _ => bad(&format!("unknown flag {flag}")),
@@ -136,6 +156,18 @@ fn parse(args: Vec<String>) -> Args {
     }
     if let Some(s) = a.shards.iter().find(|&&s| a.in_ram as u64 / s < 64) {
         bad(&format!("--shards {s}: --in-ram {} / {s} is below 64, one block for each flush is needed", a.in_ram));
+    }
+    if !["none", "mem", "dir", "s3"].contains(&a.store.as_str()) {
+        bad(&format!("--store {}: use none, mem, dir or s3", a.store));
+    }
+    if a.store == "s3" {
+        bad("--store s3 is not built yet");
+    }
+    if a.batch.is_empty() || a.batch.contains(&0) {
+        bad("--batch needs sizes of at least 1");
+    }
+    if a.latency.iter().any(|(_, l)| !l.is_finite() || *l < 0.0) {
+        bad("--latency-ms needs numbers of 0 or more");
     }
     if let Some(l) = a.layouts.iter().find(|l| !KNOWN.contains(&l.as_str())) {
         bad(&format!("unknown layout {l}; known: {}", KNOWN.join(",")));
@@ -334,10 +366,10 @@ pub(crate) struct Mapped {
     table_heap: usize,
 }
 
-/// The run files and the runs of the index, paired by size. A run file has
-/// the length that the layout gives for the count of its run; a mismatch ends
-/// the run.
-fn pair(sh: &Shared) -> Vec<MappedRun<Map>> {
+/// The run files and the runs of the index, paired by size, the largest (the
+/// oldest) first: name, path, length and layout. A run file has the length
+/// that the layout gives for the count of its run; a mismatch ends the run.
+pub(crate) fn pair_files(sh: &Shared) -> Vec<(String, PathBuf, u64, RunLayout)> {
     let mut live = sh.files.live();
     live.sort_by_key(|f| std::cmp::Reverse(f.2));
     let mut counts: Vec<u64> = sh.runs.iter().map(|r| r.count()).collect();
@@ -348,14 +380,23 @@ fn pair(sh: &Shared) -> Vec<MappedRun<Map>> {
     if live.len() != counts.len() {
         no_match(format!("{} files and {} runs", live.len(), counts.len()));
     }
-    live.iter()
+    live.into_iter()
         .zip(&counts)
         .map(|((name, path, len), &count)| {
             let layout = RunLayout::new(count);
-            if layout.len != *len {
+            if layout.len != len {
                 no_match(format!("{name} has {len} bytes, the layout of {count} entries has {}", layout.len));
             }
-            let src = Map::open(path, *len).unwrap_or_else(|e| die(&format!("map: {e}")));
+            (name, path, len, layout)
+        })
+        .collect()
+}
+
+fn pair(sh: &Shared) -> Vec<MappedRun<Map>> {
+    pair_files(sh)
+        .into_iter()
+        .map(|(_, path, len, layout)| {
+            let src = Map::open(&path, len).unwrap_or_else(|e| die(&format!("map: {e}")));
             MappedRun { layout, src }
         })
         .collect()
@@ -539,6 +580,7 @@ pub(crate) fn main(args: Vec<String>) {
         .unwrap_or_else(|e| bad(&format!("work folder in {}: {e}", parent.display())));
     let _ = WORK.set(tmp.path().to_path_buf());
 
+    let model = Model::new(&a.store, &a.batch, &a.latency, tmp.path());
     let load_before = load();
     let available = mem_available();
 
@@ -663,6 +705,7 @@ pub(crate) fn main(args: Vec<String>) {
 
     // Option 1: each shard count is built, measured and dropped before the next.
     let mut shard_json = Vec::new();
+    let mut store_json = Vec::new();
     for &s in &a.shards {
         let mut ix = if s == 1 {
             one.take().unwrap_or_else(|| die("S = 1 was not built"))
@@ -670,7 +713,9 @@ pub(crate) fn main(args: Vec<String>) {
             drop(one.take());
             sharded::build(s, n, a.in_ram, a.cache, tmp.path(), base)
         };
-        shard_json.push(sharded::measure(&mut ix, &hits, &misses, a.passes));
+        let (shard, st) = sharded::measure(&mut ix, &hits, &misses, a.passes, model.as_ref());
+        shard_json.push(shard);
+        store_json.extend(st);
         drop(ix);
     }
     drop(one);
@@ -687,10 +732,11 @@ pub(crate) fn main(args: Vec<String>) {
         "cgroup": cgroup,
         "heap_peak": heap_peak,
         "exe_bytes": exe_bytes,
-        "args": {"ids": n, "in_ram": a.in_ram, "cache": a.cache, "lookups": a.lookups, "passes": a.passes, "layouts": a.layouts, "shards": a.shards},
+        "args": {"ids": n, "in_ram": a.in_ram, "cache": a.cache, "lookups": a.lookups, "passes": a.passes, "layouts": a.layouts, "shards": a.shards, "store": a.store, "batch": a.batch, "latency_ms": a.latency.iter().map(|l| &l.0).collect::<Vec<_>>()},
         "build": build_json,
         "layouts": out_layouts,
         "shards": shard_json,
+        "store": store_json,
     });
     let body = serde_json::to_string_pretty(&out).unwrap_or_else(|e| die(&format!("json: {e}")));
     fs::write(&a.json, body + "\n").unwrap_or_else(|e| die(&format!("{}: {e}", a.json)));
