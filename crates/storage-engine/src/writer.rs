@@ -290,8 +290,8 @@ pub struct Writer {
     /// to the full [`Writer::refresh`], which ends the lazy mode.
     lazy: AtomicBool,
     /// The store index of a lazy writer. The lock covers the handle only, and
-    /// a lookup runs with no lock held. `None` after a lazy writer found no
-    /// manifest again.
+    /// a lookup runs with no lock held. A newer manifest replaces the handle;
+    /// the full refresh takes it away.
     sindex: Mutex<Option<Arc<StoreIndex>>>,
     /// The lookups that found a run of the store index gone or damaged.
     index_lost: AtomicU64,
@@ -310,8 +310,13 @@ impl Places for Writer {
         // The collector may have moved them. A lazy writer follows the
         // moved/ records to the packs that have the objects now, and reads
         // their tables. When no record answers, the list shows the new packs.
-        if self.lazy.load(Ordering::Relaxed) && self.follow_moved(gone)? {
-            return Ok(true);
+        if self.lazy.load(Ordering::Relaxed) {
+            if self.follow_moved(gone)? {
+                return Ok(true);
+            }
+            // No record answers: a round after the open can have a new index
+            // (one LIST of its keys). Then the list of all packs.
+            self.newer_index()?;
         }
         self.refresh()?;
         Ok(true)
@@ -1076,9 +1081,10 @@ impl Writer {
     }
 
     /// The pack that the store index names for the object. A run that is gone
-    /// or damaged is counted. The manifest is then read again one time, which
-    /// finds the runs of a round that came after the open, and the lookup is
-    /// made again; the answer is then a miss when it fails again.
+    /// or damaged is counted, and its shard is dead for this handle. The keys
+    /// are then listed again one time: a newer manifest (a round after the
+    /// open) replaces the handle, and the lookup is made again on it. With no
+    /// newer manifest the answer is a miss.
     fn index_find(&self, id: &ObjectId) -> Result<Option<PackName>> {
         let Some(index) = lock(&self.sindex).clone() else {
             return Ok(None);
@@ -1088,7 +1094,10 @@ impl Writer {
             Probe::Miss => Ok(None),
             Probe::Lost => {
                 self.index_lost.fetch_add(1, Ordering::Relaxed);
-                let Some(index) = self.reopen_index()? else {
+                if !self.newer_index()? {
+                    return Ok(None);
+                }
+                let Some(index) = lock(&self.sindex).clone() else {
                     return Ok(None);
                 };
                 match index.lookup(id)? {
@@ -1103,12 +1112,20 @@ impl Writer {
         }
     }
 
-    /// Reads the newest manifest again (one LIST and one GET). The new handle
-    /// replaces the old one. `None`: the store has no manifest now.
-    fn reopen_index(&self) -> Result<Option<Arc<StoreIndex>>> {
-        let new = StoreIndex::open(&self.store, IndexCfg::default())?.map(Arc::new);
-        *lock(&self.sindex) = new.clone();
-        Ok(new)
+    /// Lists the manifest keys again (one LIST). A manifest that is newer than
+    /// the one of this writer is read (one GET) and replaces it, with its own
+    /// runs and no dead shard. True when it did.
+    fn newer_index(&self) -> Result<bool> {
+        let Some(old) = lock(&self.sindex).clone() else {
+            return Ok(false);
+        };
+        match StoreIndex::open_newer(&self.store, IndexCfg::default(), old.number())? {
+            Some(new) => {
+                *lock(&self.sindex) = Some(Arc::new(new));
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     /// The runs of the store index that were found gone or damaged.
@@ -1181,17 +1198,31 @@ impl Writer {
 
     /// The place of an object for a lazy writer that does not have it: the
     /// store index names a pack and its table is read; when that does not
-    /// give the object, one full refresh answers (a miss is no proof). No hit
-    /// is noted: this is for a read.
+    /// give the object, the keys are listed once more (a round after the open
+    /// can have a newer manifest), and then one full refresh answers (a miss
+    /// is no proof). No hit is noted: this is for a read.
     fn resolve(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
-        if let Some(pack) = self.index_find(id)?
-            && !matches!(self.load_pack(pack)?, Loaded::No)
-            && let Some(found) = self.local_place(id)?
+        if let Some(found) = self.via_index(id)? {
+            return Ok(Some(found));
+        }
+        if self.newer_index()?
+            && let Some(found) = self.via_index(id)?
         {
             return Ok(Some(found));
         }
         self.refresh()?;
         self.local_place(id)
+    }
+
+    /// The place of an object through the store index: the pack that it names,
+    /// and the table of that pack.
+    fn via_index(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
+        if let Some(pack) = self.index_find(id)?
+            && !matches!(self.load_pack(pack)?, Loaded::No)
+        {
+            return self.local_place(id);
+        }
+        Ok(None)
     }
 
     /// Reads the tables of the packs that the moved/ records of `gone` name,
@@ -1284,14 +1315,17 @@ impl Writer {
     /// references must be a part of the head that the next commit replaces, or
     /// of a commit that a hold keeps: this looks at the object only.
     pub fn pin(&self, id: &ObjectId) -> Result<()> {
-        for again in [true, false] {
-            if self.state().hit(id)? || self.map_hit(id)? {
-                return Ok(());
-            }
-            if again {
-                // The collector may have moved it.
-                self.refresh()?;
-            }
+        if self.state().hit(id)? || self.map_hit(id)? {
+            return Ok(());
+        }
+        // A lazy writer looks at a newer manifest first (one LIST).
+        if self.lazy.load(Ordering::Relaxed) && self.newer_index()? && self.map_hit(id)? {
+            return Ok(());
+        }
+        // The collector may have moved it.
+        self.refresh()?;
+        if self.state().hit(id)? || self.map_hit(id)? {
+            return Ok(());
         }
         Err(Error::Missing(*id))
     }

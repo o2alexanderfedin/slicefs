@@ -672,7 +672,11 @@ impl Collector<'_> {
             number = number.max(store_index::parse_manifest_key(&key));
             Ok(())
         })?;
-        let number = number.map_or(self.gc.round, |n| n + 1);
+        // A key of the last number leaves no number for a new manifest: no
+        // build (the manifest that is there stays the newest).
+        let Some(number) = number.map_or(Some(self.gc.round), |n| n.checked_add(1)) else {
+            return Ok(());
+        };
         let gone: HashSet<PackName> = doomed.iter().copied().collect();
         let mut next = origins.iter().copied();
         let mut origin = || next.next().ok_or_else(|| corrupt("a store index build has no origin left"));

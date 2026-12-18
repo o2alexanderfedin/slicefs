@@ -45,7 +45,7 @@ use crate::snap_file::SnapFile;
 use crate::snapshot::{Origin, ROLE_INDEX_RUN, SnapshotBuilder, SnapshotCfg};
 use crate::store::Store;
 use object_core::ObjectId;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use storage::{ErrorKind, PACK_KEY, PackKey, PackName, SnapName, Space};
 
@@ -177,11 +177,7 @@ impl Manifest {
 /// for again one time.
 pub(crate) fn newest(store: &Store) -> Result<Option<(u64, Manifest)>> {
     for _ in 0..2 {
-        let list = store.again(|| store.values.list(Space::Index, MANIFEST_PREFIX, None, 1))?;
-        let Some((key, _)) = list.into_iter().next() else {
-            return Ok(None);
-        };
-        let Some(n) = parse_manifest_key(&key) else {
+        let Some((key, n)) = newest_key(store)? else {
             return Ok(None);
         };
         if let Some((value, _)) = store.get(Space::Index, &key)? {
@@ -189,6 +185,16 @@ pub(crate) fn newest(store: &Store) -> Result<Option<(u64, Manifest)>> {
         }
     }
     Ok(None)
+}
+
+/// The key of the newest manifest and its build number: one LIST. `None` when
+/// there is no key, or when the first key is no manifest key.
+fn newest_key(store: &Store) -> Result<Option<(String, u64)>> {
+    let list = store.again(|| store.values.list(Space::Index, MANIFEST_PREFIX, None, 1))?;
+    let Some((key, _)) = list.into_iter().next() else {
+        return Ok(None);
+    };
+    Ok(parse_manifest_key(&key).map(|n| (key, n)))
 }
 
 /// Writes the manifest of build `n`, once. `CollectorBusy` when the key is
@@ -334,6 +340,9 @@ pub struct StoreIndex {
     damaged: AtomicU64,
     /// The reads of run objects from the backend.
     reads: Arc<AtomicU64>,
+    /// The shards whose run was found gone or damaged: a lookup there is a
+    /// miss with no request. A newer manifest has its own handle.
+    dead: Vec<AtomicBool>,
 }
 
 /// True for an error that says that an object is gone or damaged.
@@ -349,7 +358,28 @@ impl StoreIndex {
     /// Opens the newest manifest of the store: one LIST and one GET of a
     /// value, and no read of a run. `None` when the store has no manifest.
     pub fn open(store: &Store, cfg: IndexCfg) -> Result<Option<StoreIndex>> {
-        Ok(newest(store)?.map(|(number, manifest)| StoreIndex {
+        Ok(newest(store)?.map(|(number, manifest)| StoreIndex::of(store, cfg, number, manifest)))
+    }
+
+    /// The newest manifest when its build number is above `than`: one LIST,
+    /// and a GET of the value only when it is newer. `None` otherwise (also
+    /// when the newest manifest does not read).
+    pub fn open_newer(store: &Store, cfg: IndexCfg, than: u64) -> Result<Option<StoreIndex>> {
+        let Some((key, number)) = newest_key(store)? else {
+            return Ok(None);
+        };
+        if number <= than {
+            return Ok(None);
+        }
+        let Some((value, _)) = store.get(Space::Index, &key)? else {
+            return Ok(None);
+        };
+        Ok(Manifest::from_bytes(&value).map(|m| StoreIndex::of(store, cfg, number, m)))
+    }
+
+    fn of(store: &Store, cfg: IndexCfg, number: u64, manifest: Manifest) -> StoreIndex {
+        let dead = (0..manifest.shards.len()).map(|_| AtomicBool::new(false)).collect();
+        StoreIndex {
             store: store.clone(),
             number,
             manifest,
@@ -357,7 +387,8 @@ impl StoreIndex {
             runs: Mutex::new(Vec::new()),
             damaged: AtomicU64::new(0),
             reads: Arc::new(AtomicU64::new(0)),
-        }))
+            dead,
+        }
     }
 
     /// The build number of the manifest.
@@ -394,13 +425,18 @@ impl StoreIndex {
 
     /// Looks `id` up in the run of its shard. The run opens at the first
     /// lookup, and at most `open_runs` stay open. A run that is gone or
-    /// damaged gives [`Probe::Lost`] (and is counted); an error of the
-    /// backend is an error.
+    /// damaged gives [`Probe::Lost`] one time (and is counted); the shard then
+    /// answers [`Probe::Miss`] with no request. An error of the backend is an
+    /// error.
     pub fn lookup(&self, id: &ObjectId) -> Result<Probe> {
         let shard = shard_of(id, self.manifest.bits);
         let Some(name) = self.manifest.shards[shard].run else {
             return Ok(Probe::Miss);
         };
+        // A run that was lost: no request, and the entries are not known.
+        if self.dead[shard].load(Ordering::Relaxed) {
+            return Ok(Probe::Miss);
+        }
         let run = match self.run(shard, name) {
             Ok(r) => r,
             Err(e) if is_damage(&e) => return Ok(self.lose(shard)),
@@ -442,8 +478,10 @@ impl StoreIndex {
         Ok(run)
     }
 
-    /// Drops the run of a shard and counts it.
+    /// Drops the run of a shard, counts it, and marks the shard: later
+    /// lookups there answer with a miss and make no request.
     fn lose(&self, shard: usize) -> Probe {
+        self.dead[shard].store(true, Ordering::Relaxed);
         self.runs.lock().unwrap_or_else(|e| e.into_inner()).retain(|(s, _)| *s != shard);
         self.damaged.fetch_add(1, Ordering::Relaxed);
         Probe::Lost
@@ -735,6 +773,20 @@ mod tests {
         assert_eq!(ix.lookup(&all[0].0).unwrap(), Probe::Lost);
         assert_eq!(ix.damaged(), 1);
         assert_eq!(ix.open_runs(), 0);
+        // The shard is dead: a miss, with no read and no second count.
+        let reads = ix.run_reads();
+        assert_eq!(ix.lookup(&all[1].0).unwrap(), Probe::Miss);
+        assert_eq!((ix.damaged(), ix.run_reads()), (1, reads));
+        // A newer manifest is a new handle; the same or an older one is none.
+        assert!(StoreIndex::open_newer(&store, IndexCfg::default(), 1).unwrap().is_none());
+        assert!(StoreIndex::open_newer(&store, IndexCfg::default(), 5).unwrap().is_none());
+        publish(&store, 2, &m).unwrap();
+        let newer = StoreIndex::open_newer(&store, IndexCfg::default(), 1).unwrap().expect("newer");
+        assert_eq!(newer.number(), 2);
+        assert!(StoreIndex::open_newer(&store, IndexCfg::default(), 2).unwrap().is_none());
+        // A newer key with junk in it is no manifest.
+        storage::swap_sure(&*store.values, Space::Index, &manifest_key(9), None, b"junk").unwrap();
+        assert!(StoreIndex::open_newer(&store, IndexCfg::default(), 2).unwrap().is_none());
         // Another run in its place: an ordinary snapshot object under a
         // manifest of the index is refused (the wrong role).
         let (store, _dir) = store_with_snapshot_object();

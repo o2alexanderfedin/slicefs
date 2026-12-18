@@ -181,7 +181,7 @@ fn pin_resolves_through_the_index_then_the_full_refresh() {
     assert!(w.is_lazy());
     let (late, _) = add_late(&p, 30_000);
     let ((), c) = p.counting.count(|| w.pin(&late).unwrap());
-    assert_eq!(c.pack_lists, 1, "the index lacks it: one full refresh");
+    assert_eq!((c.pack_lists, c.value_lists), (1, 1), "the index lacks it: one LIST of the keys, then one full refresh: {c:?}");
     assert!(!w.is_lazy());
     // No pack has it: Missing, and one refresh more (as for a full writer).
     let none = storage_engine::object_id(b"no pack has these bytes");
@@ -232,6 +232,7 @@ fn relocate_with_no_record_falls_back_to_the_full_refresh() {
     assert_ne!(copy, from);
     let (got, c) = p.counting.count(|| w.get(&p.ids[5]).unwrap());
     assert_eq!(got, blob_bytes(5, BLOB));
+    assert_eq!(c.value_lists, 1, "no record: the index keys are listed once more: {c:?}");
     assert_eq!(c.pack_lists, 1, "no record: the full refresh lists the packs: {c:?}");
     assert!(!w.is_lazy());
     w.close().unwrap();
@@ -250,13 +251,19 @@ fn a_run_that_is_gone_is_dropped_counted_and_the_read_falls_back() {
     let packs = p.counting.pack_count().unwrap();
     w.put(&blob_bytes(3, BLOB)).unwrap();
     w.flush().unwrap();
-    assert!(w.index_losses() >= 1, "the lost run is counted");
+    assert_eq!(w.index_losses(), 1, "the lost run is counted once");
     assert_eq!(p.counting.pack_count().unwrap(), packs + 1, "a lost run is a miss: a copy is stored");
+    // The shard is dead for this handle: the next put of a chunk that is not
+    // in the writer makes no request to the index, and counts no new loss.
+    let (_, c) = p.counting.count(|| w.put(&blob_bytes(12, BLOB)).unwrap());
+    assert_eq!((c.snap_gets, c.value_lists, c.value_gets, c.table_reads), (0, 0, 0, 0), "{c:?}");
+    assert_eq!(w.index_losses(), 1);
     // A read of an id that the writer does not have: the index is lost, the
     // full refresh answers.
     let (got, c) = p.counting.count(|| w.get(&p.ids[9]).unwrap());
     assert_eq!(got, blob_bytes(9, BLOB));
-    assert_eq!(c.pack_lists, 1, "{c:?}");
+    assert_eq!((c.value_lists, c.pack_lists), (1, 1), "{c:?}");
+    assert_eq!(w.index_losses(), 1);
     w.close().unwrap();
     // Blob 3 is in two packs now. A round with the build on makes a base that
     // has it once, and the new run answers.
@@ -302,7 +309,7 @@ fn a_lost_run_is_found_again_through_a_newer_manifest() {
     let (id, c) = p.counting.count(|| w.put(&blob_bytes(11, BLOB)).unwrap());
     assert_eq!(id, p.ids[11]);
     assert_eq!(w.index_losses(), 1);
-    assert_eq!((c.table_reads, c.pack_lists), (1, 0), "the new run answers: {c:?}");
+    assert_eq!((c.table_reads, c.pack_lists, c.value_lists), (1, 0, 1), "the new run answers: {c:?}");
     assert!(w.is_lazy());
     assert_eq!(w.store_index().unwrap().number(), 1, "the writer has the new manifest");
     w.close().unwrap();
@@ -509,4 +516,69 @@ fn a_lazy_writer_commits_a_node_that_links_old_and_new_chunks() {
     assert_eq!(r.commit().root, root);
     assert_eq!(r.get(&fresh).unwrap(), blob_bytes(70_000, BLOB));
     assert_eq!(r.get(&old).unwrap(), blob_bytes(8, BLOB));
+}
+
+/// An entry names a pack that is gone and has no moved/ record: the put finds no
+/// hit and stores a copy, and a read gives the right bytes after the refresh
+/// (the same bytes are in another pack).
+#[test]
+fn an_entry_that_names_a_deleted_pack_stores_a_copy_and_reads_after_the_refresh() {
+    let _dog = watchdog("an_entry_that_names_a_deleted_pack_stores_a_copy_and_reads_after_the_refresh", LIMIT);
+    let (p, _clock) = indexed(30);
+    let gone = pack_of(&p, &p.ids[12]);
+    move_pack(&p.store, gone, Origin { writer: WriterId(0x5eed), num: 5 }).unwrap();
+    p.store.values.remove(Space::Moved, &gone.key.to_string()).unwrap();
+    let packs = p.counting.pack_count().unwrap();
+    let w = open_branch(&p, "main");
+    let ix = w.store_index().unwrap();
+    assert!(matches!(ix.lookup(&p.ids[12]).unwrap(), storage_engine::store_index::Probe::Found(pack, _) if pack == gone));
+    assert_eq!(w.put(&blob_bytes(12, BLOB)).unwrap(), p.ids[12]);
+    w.flush().unwrap();
+    assert_eq!(p.counting.pack_count().unwrap(), packs + 1, "a hit in a deleted pack stores a copy");
+    w.close().unwrap();
+    let w = open_branch(&p, "main");
+    let (got, c) = p.counting.count(|| w.get(&p.ids[12]).unwrap());
+    assert_eq!(got, blob_bytes(12, BLOB));
+    assert_eq!(c.pack_lists, 1, "{c:?}");
+    w.close().unwrap();
+}
+
+/// The manifest and its run go after the open, and no newer manifest is there:
+/// the lookups miss, the puts store copies, the reads fall back.
+#[test]
+fn a_reopen_that_finds_no_manifest_keeps_the_writer_working() {
+    let _dog = watchdog("a_reopen_that_finds_no_manifest_keeps_the_writer_working", LIMIT);
+    let (p, _clock) = indexed(30);
+    let w = open_branch(&p, "main");
+    let ix = w.store_index().unwrap();
+    p.store.values.remove(Space::Index, &manifest_key(ix.number())).unwrap();
+    p.store.packs.snap_remove(&[ix.manifest().shards[0].run.unwrap()]).unwrap();
+    let packs = p.counting.pack_count().unwrap();
+    w.put(&blob_bytes(2, BLOB)).unwrap();
+    w.flush().unwrap();
+    assert_eq!(p.counting.pack_count().unwrap(), packs + 1, "the run is lost and no manifest is newer: a copy");
+    assert_eq!(w.index_losses(), 1);
+    assert_eq!(w.get(&p.ids[20]).unwrap(), blob_bytes(20, BLOB), "a read falls back to the full refresh");
+    assert!(!w.is_lazy());
+    w.close().unwrap();
+    // No manifest at all now: the next open reads all tables.
+    let w = open_branch(&p, "main");
+    assert!(!w.is_lazy());
+    w.close().unwrap();
+}
+
+/// A manifest key of the last number leaves no number for a new one: the round
+/// builds nothing and does not fail, and the manifest that is there stays the
+/// newest.
+#[test]
+fn a_manifest_key_of_the_last_number_stops_the_build_without_an_error() {
+    let _dog = watchdog("a_manifest_key_of_the_last_number_stops_the_build_without_an_error", LIMIT);
+    let (p, clock) = packed(10);
+    let m = storage_engine::store_index::Manifest { bits: 0, shards: vec![Default::default()] };
+    p.store.values.swap(Space::Index, &manifest_key(u64::MAX), None, &m.to_bytes()).unwrap();
+    gc(&p, &clock, true);
+    let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    assert_eq!(ix.number(), u64::MAX);
+    let keys = p.store.values.list(Space::Index, "", None, 10).unwrap();
+    assert_eq!(keys.len(), 1, "{keys:?}");
 }

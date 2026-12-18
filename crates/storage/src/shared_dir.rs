@@ -385,7 +385,13 @@ impl SharedDir {
         // name in the store folder. Before the lock: the lock file is made
         // beside the folder.
         if space == Space::Index {
-            make_dir_with(&self.dir.join(space.dir()), self.sync).map_err(io_err(op))?;
+            // A failed sync of the store folder leaves the name of the new
+            // folder not durable, and a retry would find the folder and skip
+            // the sync: this handle is broken, as after any failed sync.
+            make_dir_with(&self.dir.join(space.dir()), self.sync).map_err(|e| {
+                self.broken.store(true, Ordering::SeqCst);
+                io_err(op)(e)
+            })?;
         }
         let _lock = self.lock(space.dir()).map_err(io_err(op))?;
         let now = self.get(space, key)?.map(|(_, v)| v);
@@ -955,5 +961,10 @@ mod tests {
         // `with_sync` made the other folders with the real sync (`all_fn`), so
         // only the new folder meets the failing one.
         assert_eq!(s.swap(Space::Index, "m-0", None, b"x").map_err(|e| e.kind), Err(ErrorKind::Io));
+        // The folder is there now, but its name may not be durable: a retry
+        // does not succeed on the handle that saw the failure.
+        assert!(dir.path().join("sindex").is_dir());
+        assert_eq!(s.swap(Space::Index, "m-0", None, b"x").map_err(|e| e.kind), Err(ErrorKind::Io));
+        assert_eq!(s.get(Space::Index, "m-0").unwrap(), None);
     }
 }
