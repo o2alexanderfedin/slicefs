@@ -8,10 +8,11 @@
 
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
-use storage_engine::conformance::TestRefs;
+use storage::{PackName, SharedPacks, SnapName, Space};
 use storage_engine::conformance::counting::{Counts, Packed, blob_bytes, store_with_packs};
-use storage_engine::store_index::{IndexCfg, StoreIndex};
-use storage_engine::{Clock, CollectOptions, ManualClock, Reader, Take, Writer, collect};
+use storage_engine::conformance::{TestRefs, condemn, move_pack};
+use storage_engine::store_index::{IndexCfg, StoreIndex, manifest_key};
+use storage_engine::{Clock, CollectOptions, Error, ManualClock, ObjectId, Origin, Reader, Take, WriterId, Writer, collect, read_table};
 
 const LIMIT: Duration = Duration::from_secs(120);
 const STEP: Duration = Duration::from_secs(1);
@@ -131,5 +132,334 @@ fn gc_builds_the_index_and_a_branch_open_uses_it() {
     let (got, again) = p.counting.count(|| w.get(&late_id).unwrap());
     assert_eq!((got, again.pack_lists, again.table_reads), (late, 0, 0));
     tag.close().unwrap();
+    w.close().unwrap();
+}
+
+/// The pack that has `id`, from the tables of all packs.
+fn pack_of(p: &Packed, id: &ObjectId) -> PackName {
+    let mut found = None;
+    p.counting
+        .each(&mut |l| {
+            let t = read_table(&*p.counting, l.name).unwrap();
+            if t.entries.iter().any(|(i, _)| i == id) {
+                found = Some(l.name);
+            }
+            Ok(())
+        })
+        .unwrap();
+    found.expect("a pack has the object")
+}
+
+/// A chunk that the store has not: stored by a writer in full mode, durable.
+fn add_late(p: &Packed, seed: u64) -> (ObjectId, Vec<u8>) {
+    let w = Writer::open(&p.store).unwrap();
+    let bytes = blob_bytes(seed, BLOB);
+    let id = w.put(&bytes).unwrap();
+    w.flush().unwrap();
+    w.close().unwrap();
+    (id, bytes)
+}
+
+/// A store of `n` blobs with a branch `main` and the index of one GC round.
+fn indexed(n: u64) -> (Packed, Arc<ManualClock>) {
+    let (p, clock) = packed(n);
+    make_branch(&p, "main");
+    gc(&p, &clock, true);
+    (p, clock)
+}
+
+/// A pin of an id in an old pack reads one table and no pack list; a pin of an
+/// id that the index lacks runs the full refresh once; a pin of an id that no
+/// pack has is Missing after one refresh.
+#[test]
+fn pin_resolves_through_the_index_then_the_full_refresh() {
+    let _dog = watchdog("pin_resolves_through_the_index_then_the_full_refresh", LIMIT);
+    let (p, _clock) = indexed(60);
+    let w = open_branch(&p, "main");
+    let ((), c) = p.counting.count(|| w.pin(&p.ids[3]).unwrap());
+    assert_eq!((c.table_reads, c.pack_lists), (1, 0), "{c:?}");
+    assert!(w.is_lazy());
+    let (late, _) = add_late(&p, 30_000);
+    let ((), c) = p.counting.count(|| w.pin(&late).unwrap());
+    assert_eq!(c.pack_lists, 1, "the index lacks it: one full refresh");
+    assert!(!w.is_lazy());
+    // No pack has it: Missing, and one refresh more (as for a full writer).
+    let none = storage_engine::object_id(b"no pack has these bytes");
+    let (r, c) = p.counting.count(|| w.pin(&none));
+    assert!(matches!(r, Err(Error::Missing(id)) if id == none));
+    assert_eq!(c.pack_lists, 1);
+    w.close().unwrap();
+    // The same on a lazy writer: Missing after exactly one refresh.
+    let w = open_branch(&p, "main");
+    let (r, c) = p.counting.count(|| w.pin(&none));
+    assert!(matches!(r, Err(Error::Missing(_))));
+    assert_eq!(c.pack_lists, 1, "{c:?}");
+    w.close().unwrap();
+}
+
+/// After a pack moved (its objects are in a copy, with a moved/ record), a
+/// lazy writer follows the record and reads the table of the copy: no pack
+/// list.
+#[test]
+fn relocate_follows_the_moved_record_with_no_pack_list() {
+    let _dog = watchdog("relocate_follows_the_moved_record_with_no_pack_list", LIMIT);
+    let (p, _clock) = indexed(40);
+    let w = open_branch(&p, "main");
+    // The writer learns the pack of blob 5, then the pack moves.
+    w.pin(&p.ids[5]).unwrap();
+    let from = pack_of(&p, &p.ids[5]);
+    move_pack(&p.store, from, Origin { writer: WriterId(0x5eed), num: 1 }).unwrap();
+    let (got, c) = p.counting.count(|| w.get(&p.ids[5]).unwrap());
+    assert_eq!(got, blob_bytes(5, BLOB));
+    assert_eq!(c.pack_lists, 0, "the moved/ record answers: {c:?}");
+    assert!(w.is_lazy());
+    w.close().unwrap();
+}
+
+/// When no moved/ record answers (the pack is gone, and the same bytes are in
+/// another pack), the full refresh finds them.
+#[test]
+fn relocate_with_no_record_falls_back_to_the_full_refresh() {
+    let _dog = watchdog("relocate_with_no_record_falls_back_to_the_full_refresh", LIMIT);
+    let (p, _clock) = indexed(40);
+    let w = open_branch(&p, "main");
+    w.pin(&p.ids[5]).unwrap();
+    let from = pack_of(&p, &p.ids[5]);
+    // The pack goes with its record gone: a copy of it is in another pack
+    // (the collector's route writes the record, so the record is removed).
+    let copy = move_pack(&p.store, from, Origin { writer: WriterId(0x5eed), num: 2 }).unwrap();
+    p.store.values.remove(Space::Moved, &from.key.to_string()).unwrap();
+    assert_ne!(copy, from);
+    let (got, c) = p.counting.count(|| w.get(&p.ids[5]).unwrap());
+    assert_eq!(got, blob_bytes(5, BLOB));
+    assert_eq!(c.pack_lists, 1, "no record: the full refresh lists the packs: {c:?}");
+    assert!(!w.is_lazy());
+    w.close().unwrap();
+}
+
+/// A run object that is gone: the lookup is lost, counted, and the read still
+/// gives the right bytes through the fallback; a put stores a copy.
+#[test]
+fn a_run_that_is_gone_is_dropped_counted_and_the_read_falls_back() {
+    let _dog = watchdog("a_run_that_is_gone_is_dropped_counted_and_the_read_falls_back", LIMIT);
+    let (p, _clock) = indexed(40);
+    let run = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap().manifest().shards[0].run.unwrap();
+    let w = open_branch(&p, "main");
+    p.store.packs.snap_remove(&[run]).unwrap();
+    // The put finds no hit (the run is gone), so it stores a copy.
+    let packs = p.counting.pack_count().unwrap();
+    w.put(&blob_bytes(3, BLOB)).unwrap();
+    w.flush().unwrap();
+    assert!(w.index_losses() >= 1, "the lost run is counted");
+    assert_eq!(p.counting.pack_count().unwrap(), packs + 1, "a lost run is a miss: a copy is stored");
+    // A read of an id that the writer does not have: the index is lost, the
+    // full refresh answers.
+    let (got, c) = p.counting.count(|| w.get(&p.ids[9]).unwrap());
+    assert_eq!(got, blob_bytes(9, BLOB));
+    assert_eq!(c.pack_lists, 1, "{c:?}");
+    w.close().unwrap();
+}
+
+/// A new manifest after a round: the old run is gone, the writer lists the
+/// manifest keys again one time, finds the new run, and needs no full refresh.
+#[test]
+fn a_lost_run_is_found_again_through_a_newer_manifest() {
+    let _dog = watchdog("a_lost_run_is_found_again_through_a_newer_manifest", LIMIT);
+    let (p, clock) = indexed(40);
+    let w = open_branch(&p, "main");
+    let first = w.store_index().unwrap();
+    assert_eq!(first.number(), 0);
+    // Another round makes a new manifest and new runs.
+    gc(&p, &clock, true);
+    let old = first.manifest().shards[0].run.unwrap();
+    p.store.packs.snap_remove(&[old]).unwrap();
+    let (id, c) = p.counting.count(|| w.put(&blob_bytes(11, BLOB)).unwrap());
+    assert_eq!(id, p.ids[11]);
+    assert_eq!(w.index_losses(), 1);
+    assert_eq!((c.table_reads, c.pack_lists), (1, 0), "the new run answers: {c:?}");
+    assert!(w.is_lazy());
+    assert_eq!(w.store_index().unwrap().number(), 1, "the writer has the new manifest");
+    w.close().unwrap();
+}
+
+/// A pack that the collector condemned gives no hit through the index unless
+/// this writer noted it: the put stores a copy and reads no table.
+#[test]
+fn a_condemned_pack_named_by_the_index_gives_no_hit() {
+    let _dog = watchdog("a_condemned_pack_named_by_the_index_gives_no_hit", LIMIT);
+    let (p, _clock) = indexed(40);
+    let pack = pack_of(&p, &p.ids[4]);
+    condemn(&p.store, &[pack]).unwrap();
+    let w = open_branch(&p, "main");
+    let packs = p.counting.pack_count().unwrap();
+    let (_, c) = p.counting.count(|| w.put(&blob_bytes(4, BLOB)).unwrap());
+    assert_eq!(c.table_reads, 0, "no read of a condemned pack: {c:?}");
+    w.flush().unwrap();
+    assert_eq!(p.counting.pack_count().unwrap(), packs + 1, "a copy is stored");
+    w.close().unwrap();
+}
+
+/// A complete index: a lazy writer reads every blob with no full refresh. A
+/// partial index (half of the ids were stored after the round): it reads them
+/// all, with one full refresh.
+#[test]
+fn a_complete_index_needs_no_refresh_and_a_partial_one_reads_every_id() {
+    let _dog = watchdog("a_complete_index_needs_no_refresh_and_a_partial_one_reads_every_id", LIMIT);
+    let (p, _clock) = indexed(60);
+    let w = open_branch(&p, "main");
+    let ids: Vec<ObjectId> = p.ids[..60].to_vec();
+    let (got, c) = p.counting.count(|| w.get_many(&ids).unwrap());
+    for (k, bytes) in got.iter().enumerate() {
+        assert_eq!(bytes, &blob_bytes(k as u64, BLOB));
+    }
+    assert_eq!(c.pack_lists, 0, "{c:?}");
+    assert!(w.is_lazy(), "a complete index never calls the full refresh");
+    w.close().unwrap();
+    // Half of the ids come after the round.
+    let late: Vec<(ObjectId, Vec<u8>)> = (0..30).map(|k| add_late(&p, 40_000 + k)).collect();
+    let w = open_branch(&p, "main");
+    let mut all: Vec<ObjectId> = ids.clone();
+    all.extend(late.iter().map(|l| l.0));
+    let (got, c) = p.counting.count(|| w.get_many(&all).unwrap());
+    for (k, bytes) in got.iter().enumerate() {
+        let want = if k < 60 { blob_bytes(k as u64, BLOB) } else { late[k - 60].1.clone() };
+        assert_eq!(bytes, &want, "id {k}");
+    }
+    assert_eq!(c.pack_lists, 1, "exactly one full refresh: {c:?}");
+    w.close().unwrap();
+}
+
+/// `contains` of a lazy writer: an old id is found through the index, a late
+/// id after one refresh, and an absent id gives false.
+#[test]
+fn contains_asks_the_index_and_then_the_full_refresh() {
+    let _dog = watchdog("contains_asks_the_index_and_then_the_full_refresh", LIMIT);
+    let (p, _clock) = indexed(30);
+    let w = open_branch(&p, "main");
+    let (yes, c) = p.counting.count(|| w.contains(&p.ids[2]).unwrap());
+    assert!(yes);
+    assert_eq!(c.pack_lists, 0, "{c:?}");
+    assert!(w.is_lazy());
+    let (late, _) = add_late(&p, 50_000);
+    assert!(w.contains(&late).unwrap());
+    assert!(!w.is_lazy());
+    let none = storage_engine::object_id(b"absent");
+    assert!(!w.contains(&none).unwrap());
+    w.close().unwrap();
+    // A writer in full mode does not read the backend for an absent id.
+    let w = Writer::open(&p.store).unwrap();
+    let (no, c) = p.counting.count(|| w.contains(&none).unwrap());
+    assert!(!no);
+    assert_eq!(c.requests(), 0);
+    w.close().unwrap();
+}
+
+/// A manifest that does not read is no manifest: the open reads all tables.
+#[test]
+fn a_damaged_manifest_falls_back_to_the_full_read_open() {
+    let _dog = watchdog("a_damaged_manifest_falls_back_to_the_full_read_open", LIMIT);
+    let (p, _clock) = indexed(30);
+    let packs = p.counting.pack_count().unwrap();
+    // A newer key with junk in it hides the good manifest.
+    p.store.values.swap(Space::Index, &manifest_key(9), None, b"junk").unwrap();
+    let (w, c) = p.counting.count(|| open_branch(&p, "main"));
+    assert!(!w.is_lazy() && w.store_index().is_none());
+    assert!(c.table_reads >= packs, "{c:?}");
+    w.close().unwrap();
+}
+
+/// Two rounds in a row: the second builds a second manifest (a new number, no
+/// clash), keeps the runs of the first (they are named by the newest manifest
+/// when the round starts), and the third removes them (no manifest names them
+/// any more), with no pack pinned by a run.
+#[test]
+fn a_round_keeps_the_runs_of_the_newest_manifest_and_removes_older_ones() {
+    let _dog = watchdog("a_round_keeps_the_runs_of_the_newest_manifest_and_removes_older_ones", LIMIT);
+    let (p, clock) = indexed(20);
+    let has = |n: SnapName| {
+        let mut b = [0u8; 4];
+        p.store.packs.snap_read(n, 0, &mut b).is_ok()
+    };
+    let m1 = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    assert_eq!(m1.number(), 0);
+    let r1 = m1.manifest().shards[0].run.unwrap();
+    gc(&p, &clock, true);
+    let m2 = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    assert_eq!(m2.number(), 1);
+    let r2 = m2.manifest().shards[0].run.unwrap();
+    assert_ne!(r1, r2);
+    assert!(has(r1) && has(r2), "round 2 kept the run of manifest 1");
+    gc(&p, &clock, true);
+    let m3 = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    assert_eq!(m3.number(), 2);
+    assert!(!has(r1), "round 3 removed the run that no newest manifest names");
+    assert!(has(r2) && has(m3.manifest().shards[0].run.unwrap()), "round 3 kept the runs of manifest 2 and 3");
+}
+
+/// The index pins no pack: a pack that only the index names is condemned and
+/// deleted when no commit has it.
+#[test]
+fn a_pack_that_only_the_index_names_is_still_collected() {
+    let _dog = watchdog("a_pack_that_only_the_index_names_is_still_collected", LIMIT);
+    let (p, clock) = indexed(20);
+    let packs = p.counting.pack_count().unwrap();
+    // The tag and the branch go: no commit has the packs.
+    p.store.delete_tag(&p.tag).unwrap();
+    p.store.delete_branch("main").unwrap();
+    for _ in 0..3 {
+        gc(&p, &clock, true);
+    }
+    let left = p.counting.pack_count().unwrap();
+    assert!(left < packs, "{left} packs left of {packs}: the index pinned some");
+    // The index of the last round names only packs that are there.
+    let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    let mut listed = Vec::new();
+    p.counting.each(&mut |l| { listed.push(l.name); Ok(()) }).unwrap();
+    for id in &p.ids {
+        if let storage_engine::store_index::Probe::Found(pack, _) = ix.lookup(id).unwrap() {
+            assert!(listed.contains(&pack), "the index names a deleted pack");
+        }
+    }
+}
+
+/// A directory store: a branch open on a store with no index makes no folder
+/// and no lock file for it; the first build makes `sindex/` and its lock
+/// file; the indexed open then works on the directory backend.
+#[test]
+fn a_directory_store_gets_its_index_folder_with_the_first_build_only() {
+    let _dog = watchdog("a_directory_store_gets_its_index_folder_with_the_first_build_only", LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let d = Arc::new(storage::SharedDir::open(&root).unwrap());
+    let clock = ManualClock::new();
+    let mut store = storage_engine::Store::new(d.clone(), d, dir.path().join("scratch"));
+    std::fs::create_dir(dir.path().join("scratch")).unwrap();
+    let c: Arc<dyn Clock> = clock.clone();
+    store.clock = c;
+    // Some data, a tag and a branch.
+    let w = Writer::open(&store).unwrap();
+    let id = w.put(&blob_bytes(1, BLOB)).unwrap();
+    w.publish("t", id, 0, b"").unwrap();
+    w.close().unwrap();
+    let names = |root: &std::path::Path| {
+        let mut v: Vec<String> =
+            std::fs::read_dir(root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    };
+    let before = names(&root);
+    assert!(!before.iter().any(|n| n.contains("sindex")), "{before:?}");
+    let w = Writer::open_branch_new(&store, "b", &mut |_, _| Ok(())).unwrap();
+    assert!(!w.is_lazy(), "no manifest: the full read");
+    w.close().unwrap();
+    assert!(!names(&root).iter().any(|n| n.contains("sindex")), "a branch open made a file of the index");
+    // The first build.
+    let o = CollectOptions { index_build: true, ..CollectOptions::default() };
+    clock.drive(STEP, ROUND, || collect(&store, &TestRefs, &o).unwrap());
+    let after = names(&root);
+    assert!(after.contains(&"sindex".to_string()) && after.contains(&"lock-sindex".to_string()), "{after:?}");
+    let w = Writer::open_branch_with(&store, "b", &mut |_, _| Ok(()), &Take::plain()).unwrap();
+    assert!(w.is_lazy());
+    assert_eq!(w.put(&blob_bytes(1, BLOB)).unwrap(), id);
     w.close().unwrap();
 }
