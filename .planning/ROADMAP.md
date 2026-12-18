@@ -304,13 +304,13 @@ Release `v2.7.0` (2026-12-17), tagged by `release.yml` on `main`. Closeout: over
   4. The help text and the docs of `--chunk-profile` say that a profile with chunks of 1 MiB or more gives one object for each chunk (BOPEN-04).
   5. A one-entry pack of a large chunk does not take one of the 2 upload slots (`seals_in_flight`), or large chunks get more slots. In an interleaved A/B run, a first commit with the profile 256/1024/4096 is no longer about 2x slower than a first commit with ordinary packs (BOPEN-05).
 **Research**: Likely needed (see the research flags above). Owner decision 2026-12-18: at global size only a sharded, incremental store index keeps the open flat and keeps whole-store dedup, so the phase adds an optional index object (delta runs written by commits, merged by GC, lookups read pages on demand with bounded RAM). A store without the object uses the full read of today. The owner gives an OK on the final object layout before code (one-way door).
-**Plans:** 3/11 plans executed (57-01 stopped at the owner decision, no `status: complete` yet)
+**Plans:** 4/11 plans executed (57-01 stopped at the owner decision, no `status: complete` yet)
 
 Plans:
 - [x] 57-01-PLAN.md — proposal page docs/design/store-index.md (layouts A/B/C, Phase 62 rows, D1-D14), old-binary probe in Linux Docker, owner checkpoint:decision on the layout (BOPEN-01, BOPEN-02, BOPEN-03)
 - [x] 57-02-PLAN.md — first-commit A/B generator with a delaying backend and the putting-thread count, `Tuning::large_seals_in_flight` with gate and memory tests, measured default (BOPEN-05)
 - [x] 57-03-PLAN.md — `--chunk-profile` help at the three clap sites with a help test, the large-chunk rule in docs/user/README.md and limits.md (BOPEN-04)
-- [ ] 57-04-PLAN.md — shared `CountingStore`, open counts at about 100 and about 5,000 packs on today's code (engine and App), v2.6.0 fixture copy takes a branch write (BOPEN-01, BOPEN-02)
+- [x] 57-04-PLAN.md — shared `CountingStore`, open counts at about 100 and about 5,000 packs on today's code (engine and App), v2.6.0 fixture copy takes a branch write (BOPEN-01, BOPEN-02)
 - [ ] 57-05-PLAN.md — after the OK: thin path (GC writes base and manifest, branch open reads no table, dedup through the index, full-refresh fallback for place, pin and relocate), engine BOPEN-01/03 tests (BOPEN-01, BOPEN-02, BOPEN-03)
 - [ ] 57-06-PLAN.md — shards with filter objects, delta objects and keys, hostile-input checks, the index folder on the directory and S3 backends (BOPEN-01, BOPEN-02)
 - [ ] 57-07-PLAN.md — BOPEN-05 part 2 by the D14 answer and the facts (background upload of sealed large packs, or report), final interleaved A/B, doc section in chunk-store.md (BOPEN-05)
@@ -415,7 +415,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 57. Branch open at scale | 3/11 | In Progress | - |
+| 57. Branch open at scale | 4/11 | In Progress | - |
 | 58. Bug report command and issue templates | 0/TBD | Not started | - |
 | 59. User guide | 0/TBD | Not started | - |
 | 60. Several mounts: one process, per-root gate, log and lock | 0/TBD | Not started | - |
