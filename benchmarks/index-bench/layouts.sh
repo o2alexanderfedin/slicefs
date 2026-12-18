@@ -1,0 +1,34 @@
+#!/bin/bash
+# The generator of the chunk-index layout tables (Phase 62). It runs the `layouts` mode of
+# index-bench and writes the tables.
+#
+#   layouts.sh smoke OUT   build and run the bench: a small case of every layout into OUT/smoke-layouts.json,
+#                          then write OUT/tables.md (a check of the whole chain; seconds, not a result)
+#   layouts.sh table OUT   write OUT/tables.md from the layouts JSON files in OUT (table.py)
+#
+# The tables have one row for each system, size, memory condition and layout. A number that is exact
+# (bytes, counts) and differs between runs of one row is shown with all its values, never as a mean.
+set -euo pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
+cd "$REPO"
+
+usage() { echo "usage: layouts.sh smoke OUT | table OUT" >&2; exit 2; }
+
+table() {
+  python3 -I benchmarks/index-bench/table.py "$1" > "$1/tables.md" </dev/null
+}
+
+cmd=${1:-}; out=${2:-}
+[ -n "$out" ] || usage
+case "$cmd" in
+  smoke)
+    mkdir -p "$out"
+    cargo run -q --release -p index-bench -- layouts --ids 20000 --in-ram 1024 --cache 16384 --lookups 2000 \
+      --passes 2 --layouts all --json "$out/smoke-layouts.json" </dev/null
+    table "$out"
+    ;;
+  table)
+    table "$out"
+    ;;
+  *) usage ;;
+esac

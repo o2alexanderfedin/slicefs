@@ -3,7 +3,14 @@
 //! ```text
 //! index-bench [--sizes N,N] [--in-ram N] [--cache BYTES] [--lookups N]
 //!             [--json FILE] [--compare BASE.json]
+//! index-bench layouts --ids N --json FILE [--in-ram N] [--cache BYTES]
+//!             [--lookups N] [--passes N] [--layouts LIST|all] [--work DIR]
 //! ```
+//!
+//! The `layouts` mode (Phase 62) measures the layouts of the chunk index on
+//! the same run files, with the ids made one at a time; see `layouts.rs`.
+//! Its output lines are `build ...`, `pass ...` and `ram ...`, and its JSON
+//! has `mode` "layouts". The old command line below does not change.
 //!
 //! For each size the tool adds that many ids to a new index, then looks up
 //! `--lookups` ids that are in it (hit) and `--lookups` ids that are not
@@ -36,9 +43,11 @@ use storage::{Result, Scratch, TempScratch};
 use storage_engine::index::{Index, INDEX_LOOKUP_MARGIN, INDEX_RAM_MARGIN};
 use storage_engine::{object_id, Loc, ObjectId};
 
+mod layouts;
+
 /// Live heap bytes and their most since the last base.
-static CUR: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static CUR: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static PEAK: AtomicUsize = AtomicUsize::new(0);
 
 fn grow(n: usize) {
     let now = CUR.fetch_add(n, Relaxed) + n;
@@ -120,12 +129,12 @@ struct Args {
     compare: Option<String>,
 }
 
-fn bad(msg: &str) -> ! {
+pub(crate) fn bad(msg: &str) -> ! {
     eprintln!("index-bench: {msg}");
     exit(1)
 }
 
-fn num<T: std::str::FromStr>(flag: &str, v: Option<String>) -> T {
+pub(crate) fn num<T: std::str::FromStr>(flag: &str, v: Option<String>) -> T {
     let v = v.unwrap_or_else(|| bad(&format!("{flag} needs a value")));
     v.parse().unwrap_or_else(|_| bad(&format!("{flag}: not a number: {v}")))
 }
@@ -160,11 +169,11 @@ fn parse() -> Args {
     a
 }
 
-fn id(i: u64) -> ObjectId {
+pub(crate) fn id(i: u64) -> ObjectId {
     object_id(&i.to_le_bytes())
 }
 
-fn loc(i: u64) -> Loc {
+pub(crate) fn loc(i: u64) -> Loc {
     Loc { pack: i, off: i as u32, stored: 1, raw: 2, kind: 0 }
 }
 
@@ -260,7 +269,7 @@ fn ratio(new: f64, base: f64) -> f64 {
     }
 }
 
-fn commit() -> String {
+pub(crate) fn commit() -> String {
     std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
         .output()
@@ -300,6 +309,10 @@ fn compare(path: &str, sizes: &[Value], model_ratio: f64) -> bool {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("layouts") {
+        layouts::main(std::env::args().skip(2).collect());
+        return;
+    }
     let a = parse();
     let sizes: Vec<Value> = a.sizes.iter().map(|&n| run(&a, n)).collect();
     let ids = |v: &&Value| v["ids"].as_u64().unwrap_or(0);
