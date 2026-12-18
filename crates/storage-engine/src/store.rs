@@ -238,12 +238,22 @@ pub struct Tuning {
     pub poll: Duration,
     /// The keys of one page of a list.
     pub page: usize,
-    /// How many full packs upload at the same time. A put that fills one more
-    /// waits. A one-entry pack of a large object (see `large_object_min`) is a
-    /// full pack too: it takes a slot. So RAM holds at most one open pack for
-    /// each class that has many objects (small and ordinary), plus this many
-    /// full packs.
+    /// How many full packs of many objects (small and ordinary) upload at the
+    /// same time. A put that fills one more waits. A one-entry pack of a large
+    /// object does not take one of these slots: it takes one of
+    /// `large_seals_in_flight`. So RAM holds at most one open pack for each
+    /// class that has many objects (small and ordinary), plus this many full
+    /// packs, plus the large packs of `large_seals_in_flight`.
     pub seals_in_flight: usize,
+    /// How many one-entry packs of large objects (raw size of
+    /// `large_object_min` or more) upload at the same time. A put of one more
+    /// large object waits (it gives `Busy` after `slot_wait`, as for
+    /// `seals_in_flight`). One slot holds one buffer of at most
+    /// `max_object + ENTRY + TAIL` bytes (`max_object + 102`), so these slots
+    /// hold at most `large_seals_in_flight x (max_object + 102)` bytes of RAM.
+    /// An upload runs on the thread of the put, so more slots help only when
+    /// more threads put at the same time. At least 1.
+    pub large_seals_in_flight: usize,
     /// The size classes (format 11, three classes). An object whose raw size is
     /// below this value goes to a small pack (see `small_pack_bytes`). A chunk
     /// store sets it to the minimum chunk size of its profile, so the small
@@ -327,6 +337,7 @@ impl Default for Tuning {
             poll: Duration::from_secs(2),
             page: 1000,
             seals_in_flight: 2,
+            large_seals_in_flight: 2,
             small_object_max: 4 << 10,
             large_object_min: 1 << 20,
             small_pack_bytes: 8 << 20,
@@ -385,7 +396,7 @@ impl Tuning {
     /// with their table. So 16 MiB chunks give 64 MiB packs. A put sends a
     /// chunk of `large_object_min` or more to a pack of its own; an ordinary
     /// pack holds such a chunk only as a copy of the collector.
-    /// `seals_in_flight` stays 2. A `max_chunk` above `MAX_OBJECT_LIMIT`
+    /// `seals_in_flight` and `large_seals_in_flight` stay 2. A `max_chunk` above `MAX_OBJECT_LIMIT`
     /// gives a `max_object` that the first put refuses.
     pub fn for_chunk_max(max_chunk: u32) -> Tuning {
         let chunk = max_chunk as usize;

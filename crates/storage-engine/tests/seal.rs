@@ -722,3 +722,245 @@ fn a_retry_gets_a_new_key() {
     let keys: BTreeSet<ObjectId> = packs.iter().map(|p| key_of(s.hasher, &bytes_of(&m, *p))).collect();
     assert_eq!(keys.len(), 2, "a new key");
 }
+
+// ── Large one-entry packs have their own slots (BOPEN-05) ─────────────────────
+
+/// A large object: the raw size is at `large_object_min` or more.
+const LARGE: usize = 1500;
+/// An ordinary object: between `small_object_max` and `large_object_min`.
+const MIDDLE: usize = 500;
+
+/// The classes of the tests below: a put of `LARGE` bytes is one large pack
+/// of its own; a put of `MIDDLE` bytes goes to an ordinary pack of one entry.
+fn class_tuning(large_slots: usize) -> Tuning {
+    Tuning {
+        small_object_max: 100,
+        large_object_min: 1000,
+        pack_objects: 1,
+        seals_in_flight: 2,
+        large_seals_in_flight: large_slots,
+        ..Tuning::default()
+    }
+}
+
+/// A backend that parks the write of a large pack (a pack of more than 1000
+/// bytes) while `hold` is on, and passes each other call at once. So a test
+/// sees the large uploads that are in flight, and an ordinary pack that is
+/// durable at the same time.
+struct LargeGate {
+    m: Arc<MemShared>,
+    /// `(hold, parked)`.
+    state: std::sync::Mutex<(bool, usize)>,
+    cv: std::sync::Condvar,
+}
+
+impl LargeGate {
+    fn new(m: &Arc<MemShared>) -> Arc<LargeGate> {
+        Arc::new(LargeGate { m: m.clone(), state: std::sync::Mutex::new((false, 0)), cv: std::sync::Condvar::new() })
+    }
+
+    fn hold(&self, on: bool) {
+        self.state.lock().unwrap().0 = on;
+        self.cv.notify_all();
+    }
+
+    fn parked(&self) -> usize {
+        self.state.lock().unwrap().1
+    }
+
+    /// Lets the parked writes go when it drops, also when the test panics (a
+    /// failed check must not leave a thread parked: the scope would wait for it).
+    fn releasing(&self) -> Releasing<'_> {
+        Releasing(self)
+    }
+
+    fn wait_parked(&self, n: usize) {
+        until(&|| format!("parked large writes: {}, wanted {n}", self.parked()), || self.parked() == n);
+    }
+}
+
+struct Releasing<'a>(&'a LargeGate);
+
+impl Drop for Releasing<'_> {
+    fn drop(&mut self) {
+        self.0.hold(false);
+    }
+}
+
+impl SharedPacks for LargeGate {
+    fn max_pack(&self) -> u64 {
+        self.m.max_pack()
+    }
+    fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        if name.len > 1000 {
+            let mut g = self.state.lock().unwrap();
+            if g.0 {
+                g.1 += 1;
+                while g.0 {
+                    g = self.cv.wait(g).unwrap();
+                }
+                g.1 -= 1;
+            }
+        }
+        self.m.write(name, data)
+    }
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.m.read(name, off, buf)
+    }
+    fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+        self.m.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.each(f)
+    }
+    fn snap_write(&self, name: storage::SnapName, from: &std::fs::File) -> storage::Result<()> {
+        self.m.snap_write(name, from)
+    }
+    fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.m.snap_read(name, off, buf)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(storage::SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
+        self.m.snap_remove(names)
+    }
+}
+
+/// A store on the gate, on a manual clock.
+fn gated_store(gate: &Arc<LargeGate>, m: &Arc<MemShared>, t: Tuning) -> (Store, Arc<ManualClock>) {
+    let mut s = Store::new(gate.clone(), m.clone(), std::env::temp_dir());
+    s.t = t;
+    let manual = ManualClock::new();
+    s.clock = manual.clone();
+    (s, manual)
+}
+
+/// With `large_seals_in_flight` = 3, three threads upload a large object at
+/// the same time, and a fourth large put waits for a slot. An ordinary pack
+/// seals and becomes durable while the three large slots are full, and its
+/// put does not wait. The wait is on the store clock, which does not move.
+#[test]
+fn large_packs_upload_in_their_own_slots() {
+    let _dog = watchdog("large_packs_upload_in_their_own_slots", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, manual) = gated_store(&gate, &m, class_tuning(3));
+    let w = branch(&s);
+    let large: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 200, LARGE)).collect();
+    let middle: Vec<Vec<u8>> = (0..2).map(|n| noise(n + 210, MIDDLE)).collect();
+    let fourth = AtomicBool::new(false);
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        for d in &large[..3] {
+            let w = &w;
+            sc.spawn(move || {
+                w.put(d).unwrap();
+            });
+        }
+        gate.wait_parked(3);
+        assert_eq!(w.slot_waits(), 0, "three slots, three uploads: no wait");
+        // The ordinary pack: the second put seals the first one, which is
+        // durable at once, while three large uploads are parked.
+        w.put(&middle[0]).unwrap();
+        w.put(&middle[1]).unwrap();
+        until(&|| format!("packs: {:?}", packs_of(&m).len()), || packs_of(&m).len() == 1);
+        assert_eq!(gate.parked(), 3);
+        assert_eq!(w.slot_waits(), 0, "an ordinary pack does not wait for a large slot");
+        // The fourth large put waits.
+        sc.spawn(|| {
+            w.put(&large[3]).unwrap();
+            fourth.store(true, Ordering::SeqCst);
+        });
+        until(&|| "the fourth large put does not wait".to_string(), || manual.next_deadline().is_some());
+        assert!(w.slot_waits() >= 1, "slot_waits {}", w.slot_waits());
+        assert!(!fourth.load(Ordering::SeqCst), "no large slot was free");
+        assert_eq!(gate.parked(), 3, "only three large uploads run");
+        gate.hold(false);
+    });
+    assert!(fourth.load(Ordering::SeqCst));
+    w.flush().unwrap();
+    for d in large.iter().chain(&middle) {
+        assert_eq!(&w.get(&storage_engine::object_id(d)).unwrap(), d);
+    }
+    let r = Reader::open_all(&s).unwrap();
+    for d in large.iter().chain(&middle) {
+        assert_eq!(&r.get(&storage_engine::object_id(d)).unwrap(), d);
+    }
+    r.close().unwrap();
+}
+
+/// `flush` seals the open ordinary pack although all large slots are full,
+/// and it returns only when the large packs of other threads are durable too.
+#[test]
+fn flush_waits_for_large_and_ordinary_packs() {
+    let _dog = watchdog("flush_waits_for_large_and_ordinary_packs", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, _manual) = gated_store(&gate, &m, class_tuning(2));
+    let w = branch(&s);
+    let large: Vec<Vec<u8>> = (0..2).map(|n| noise(n + 220, LARGE)).collect();
+    let middle = noise(230, MIDDLE);
+    let flushed = AtomicBool::new(false);
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        for d in &large {
+            let w = &w;
+            sc.spawn(move || {
+                w.put(d).unwrap();
+            });
+        }
+        gate.wait_parked(2);
+        // One object in the open ordinary pack: the flush must seal it.
+        w.put(&middle).unwrap();
+        sc.spawn(|| {
+            w.flush().unwrap();
+            flushed.store(true, Ordering::SeqCst);
+        });
+        // The ordinary pack is durable: the flush went past the full large slots.
+        until(&|| format!("packs: {}", packs_of(&m).len()), || packs_of(&m).len() == 1);
+        assert!(!flushed.load(Ordering::SeqCst), "the large packs are not durable yet");
+        gate.hold(false);
+    });
+    assert!(flushed.load(Ordering::SeqCst));
+    assert_eq!(packs_of(&m).len(), 3, "two large packs and one ordinary pack");
+}
+
+/// A large put that finds the large slots full gives `Busy` after
+/// `slot_wait`, as a put of an ordinary pack does (T-57-06).
+#[test]
+fn a_large_put_gives_busy_after_slot_wait() {
+    let _dog = watchdog("a_large_put_gives_busy_after_slot_wait", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let wait = Duration::from_millis(100);
+    let (s, manual) = gated_store(&gate, &m, Tuning { slot_wait: wait, ..class_tuning(1) });
+    let w = branch(&s);
+    let large: Vec<Vec<u8>> = (0..2).map(|n| noise(n + 240, LARGE)).collect();
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        sc.spawn(|| {
+            w.put(&large[0]).unwrap();
+        });
+        gate.wait_parked(1);
+        let step = Duration::from_millis(10);
+        let err = manual.drive(step, wait + 5 * step, || w.put(&large[1])).unwrap_err();
+        assert!(matches!(err, Error::Busy(d) if d == wait), "{err:?}");
+        gate.hold(false);
+    });
+    let id = w.put(&large[1]).unwrap();
+    assert_eq!(w.get(&id).unwrap(), large[1]);
+    w.flush().unwrap();
+}
+
+/// A store with no large slot is refused, as a bad tuning.
+#[test]
+fn zero_large_slots_is_a_bad_tuning() {
+    let m = Arc::new(MemShared::new());
+    let s = store(&m, Tuning { large_seals_in_flight: 0, ..Tuning::default() });
+    let w = branch(&s);
+    assert!(matches!(w.put(b"x"), Err(Error::BadInput(_))));
+}
