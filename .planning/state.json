@@ -1,38 +1,12 @@
 {
   "contract": "1.0.0",
   "flavor": "core",
-  "milestone": "v2.7 — Stable format, seed CLI and faster reads",
-  "phases": [
-    {
-      "number": "52",
-      "name": "Format-11 fixture and stability promise",
-      "status": "complete"
-    },
-    {
-      "number": "53",
-      "name": "Seed CLI: tag only, required name, idempotent",
-      "status": "complete"
-    },
-    {
-      "number": "54",
-      "name": "Read plan and pooled buffers",
-      "status": "complete"
-    },
-    {
-      "number": "55",
-      "name": "Decoded-chunk slot and cold-read measurement",
-      "status": "complete"
-    },
-    {
-      "number": "56",
-      "name": "Virtual time leftovers",
-      "status": "complete"
-    }
-  ],
+  "milestone": "v2.8",
+  "phases": [],
   "next": {
-    "command": "/gsd-progress",
-    "label": "Show progress",
-    "reason": "Unsure of state — showing progress"
+    "command": "/gsd-discuss-phase",
+    "label": "Discuss the first phase",
+    "reason": "Project initialized — plan your first phase"
   },
-  "updated_at": "2026-12-17T19:50:00.016Z"
+  "updated_at": "2026-12-18T08:11:32.447Z"
 }

@@ -23,9 +23,22 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - Composition root (ADR 0002): one `Config`, one `App`, one store factory; a public library crate `slicefs`.
 - macOS: FUSE-T 1.2+ with FSKit only. Linux: libfuse. Coverage floor 95.00% in CI.
 
+## Current Milestone: v2.8 Branch open at scale, several mounts, user kit
+
+**Goal:** The time to open a branch does not grow with the number of packs, one store can have several mounts at the same time, and a first user has a bug report command and a user guide.
+
+**Target features:**
+- #709: a branch open does not read the table of every pack (format 11 stays readable)
+- #160: `slicefs report` (no paths in its output) and GitHub issue templates
+- #164: the missing user-guide pages (quick start, commands checked against `--help`, troubleshooting, reporting bugs) and a README link
+- #92: several mounts of one store at the same time, one process for each store
+- #110: measure the chunk-index layout options (low priority, measurement only)
+
+Research is done for each phase when the phase needs it (owner, 2026-12-18). Closed at the start as already done or not needed: #86 and #87 (done in v2.4), #161 (real use replaces dogfood runs).
+
 ## Next Milestone Goals
 
-Not defined yet. Run `/gsd-new-milestone`. Candidates from the open follow-ups of v2.7:
+v2.8 is defined above. Other open follow-ups of v2.7:
 
 - #657: the rest of the READ-01 gap: readahead in the daemon for big sequential batches (cold read about 73 syscalls per MiB against 24-32, and the 1 ms/MiB CPU target).
 - #654: write path W0: pooled `Bytes` ranges, fused chunk and hash, `pwritev` (owner approved 2026-12-15, after v2.7).
@@ -148,6 +161,11 @@ Not defined yet. Run `/gsd-new-milestone`. Candidates from the open follow-ups o
 
 ### Active
 
+- [ ] Branch open time does not grow with the pack count (#709)
+- [ ] Bug report command and issue templates (#160)
+- [ ] User guide complete under `docs/user` (#164)
+- [ ] Several mounts of one store at the same time (#92)
+- [ ] Chunk-index layout options measured (#110)
 - [ ] Cold reads: about 24-32 syscalls and about 1 ms of daemon CPU per MiB (#657) — rest of READ-01
 - [ ] Write path W0: fewer copies per byte written (#654)
 - [ ] Migration path between store formats (#155) — deferred until users need it
@@ -253,4 +271,4 @@ This document evolves at phase transitions and milestone boundaries.
 
 ---
 
-*Last updated: 2026-12-17 after the v2.7 milestone (release `v2.7.0`)*
+*Last updated: 2026-12-18 at the start of milestone v2.8*

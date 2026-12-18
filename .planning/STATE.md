@@ -1,19 +1,16 @@
 ---
 gsd_state_version: "1.0"
-milestone: v2.7
-milestone_name: Stable format, seed CLI and faster reads
-status: Awaiting next milestone
-stopped_at: Milestone v2.7 archived; next is /gsd-new-milestone
-last_updated: "2026-12-17T19:50:00.000Z"
-last_activity: 2026-12-17
-last_activity_desc: Milestone v2.7 completed and archived
-state_head: cbdcf424c433fa12f4b942c7721e7d7edfd1e2eb
+milestone: v2.8
+milestone_name: Branch open at scale, several mounts, user kit
+status: planning
+last_updated: "2026-12-18T08:11:32.435Z"
+last_activity: 2026-12-18
 progress:
-  total_phases: 5
-  completed_phases: 5
-  total_plans: 39
-  completed_plans: 39
-  percent: 100
+  total_phases: 0
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
 ---
 
 # Project State
@@ -27,10 +24,11 @@ See: .planning/PROJECT.md (updated 2026-12-17)
 
 ## Current Position
 
-Phase: Milestone v2.7 complete
+Phase: Not started (defining requirements)
 Plan: —
-Status: Awaiting next milestone
-Last activity: 2026-12-17 — Milestone v2.7 archived (release `v2.7.0`; READ-01 accepted as partly met, the rest in #657; VT-03 leftovers fixed in PRs #693 and #695)
+Status: Defining requirements
+Last activity: 2026-12-18 — Milestone v2.8 started
+
 
 ## Performance Metrics
 
