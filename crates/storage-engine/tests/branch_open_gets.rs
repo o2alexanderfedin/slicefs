@@ -86,7 +86,7 @@ fn full_read_open_reads_one_table_for_each_pack() {
         }
         seen.push((packs, create, mount));
     }
-    let [(_, small_create, small_mount), (_, big_create, big_mount)] = [&seen[0], &seen[1]].map(|s| s.clone());
+    let [(_, small_create, small_mount), (_, big_create, big_mount)] = [&seen[0], &seen[1]].map(|s| *s);
     for (path, small, big) in [("root create", small_create, big_create), ("mount --branch", small_mount, big_mount)] {
         assert!(big.pack_gets > small.pack_gets, "{path}: pack GETs {} then {}", small.pack_gets, big.pack_gets);
         assert!(big.table_reads > small.table_reads, "{path}: table reads {} then {}", small.table_reads, big.table_reads);
