@@ -215,3 +215,62 @@ fn no_store_gives_an_empty_list_and_s3_is_refused() {
     let (code, _) = run(&["layouts", "--ids", "2000", "--layouts", "none", "--store", "s3", "--json", p(&json)]);
     assert_eq!(code, 1);
 }
+
+fn batch<'a>(e: &'a serde_json::Value, size: u64, kind: &str) -> &'a serde_json::Value {
+    e["batches"].as_array().expect("batches").iter().find(|b| b["size"] == size && b["kind"] == kind).unwrap_or_else(|| panic!("no {kind} batch of {size} in {e}"))
+}
+
+/// The exact counts of a store entry: the same for every backend.
+fn counts(v: &serde_json::Value) -> Vec<serde_json::Value> {
+    v["store"]
+        .as_array()
+        .expect("store")
+        .iter()
+        .map(|e| {
+            let list = |l: &serde_json::Value| -> Vec<serde_json::Value> {
+                l.as_array().expect("list").iter().map(|b| serde_json::json!([b["size"], b["kind"], b["gets"], b["get_bytes"]])).collect()
+            };
+            let m = &e["merge"];
+            serde_json::json!([
+                e["shards"], e["publish"], list(&e["batches"]), list(&e["shard0_batches"]["before"]), list(&e["shard0_batches"]["after"]),
+                [m["gets"], m["get_bytes"], m["puts"], m["put_bytes"], m["deletes"], m["inputs"]]
+            ])
+        })
+        .collect()
+}
+
+#[test]
+fn hit_and_miss_batches_of_two_sizes_and_the_merge_give_the_same_counts_on_mem_and_dir() {
+    let mem = stored("mem", "100,1000");
+    let dir = stored("dir", "100,1000");
+    assert_eq!(counts(&mem), counts(&dir));
+    for v in [&mem, &dir] {
+        for s in [1, 4] {
+            let (e, sh) = (store_entry(v, s), entry(v, s));
+            for size in [100, 1000] {
+                // Ids are spread over the index, so most hits are in runs and every run is read.
+                assert!(batch(e, size, "hit")["gets"].as_u64().expect("gets") >= sh["runs"]["max"].as_u64().expect("runs"), "{e}");
+                assert!(batch(e, size, "miss")["gets"].as_u64().expect("gets") >= 1, "{e}");
+            }
+            // Shard 0 before and after its merge: one run is left, so a miss needs no more GETs.
+            let (before, after) = (&e["shard0_batches"]["before"], &e["shard0_batches"]["after"]);
+            let miss = |l: &serde_json::Value| l.as_array().expect("list").iter().find(|b| b["kind"] == "miss").expect("miss")["gets"].as_u64().expect("gets");
+            assert!(miss(after) <= miss(before), "{e}");
+            assert_eq!(before.as_array().map(Vec::len), Some(2), "{e}");
+            assert_eq!(after.as_array().map(Vec::len), Some(2), "{e}");
+            // One merge: each input object is got whole, one object is put, the inputs go with one call.
+            let m = &e["merge"];
+            assert_eq!(m["gets"], m["inputs"]["objects"], "{e}");
+            assert_eq!(m["get_bytes"], m["inputs"]["bytes"], "{e}");
+            assert_eq!(m["puts"], 1, "{e}");
+            assert_eq!(m["deletes"], 1, "{e}");
+            assert_eq!(m["put_bytes"], sh["full_merge"]["out_bytes"], "{e}");
+            let (local, model) = (m["local_ms"].as_f64().expect("local"), m["model_ms"]["10"].as_f64().expect("model"));
+            let requests = m["gets"].as_u64().expect("gets") + m["puts"].as_u64().expect("puts") + m["deletes"].as_u64().expect("deletes");
+            assert!((model - (local + 10.0 * requests as f64)).abs() < 1e-6, "{e}");
+        }
+        // One shard holds the whole index: the inputs are all the objects.
+        let one = store_entry(v, 1);
+        assert_eq!(one["merge"]["inputs"]["bytes"], one["publish"]["bytes"], "{one}");
+    }
+}

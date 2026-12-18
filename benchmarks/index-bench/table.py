@@ -217,12 +217,13 @@ def latency_keys(runs):
         for e in v.get("store") or []:
             for b in e.get("batches") or []:
                 keys.update((b.get("model_ms") or {}).keys())
+            keys.update(((e.get("merge") or {}).get("model_ms") or {}).keys())
     return sorted(keys, key=float)
 
 
 def store_rows(runs):
-    """The batch rows and the publish rows, each with the lists of all runs of the row."""
-    batches, publish = {}, {}
+    """The batch rows, the publish rows and the merge rows, each with the lists of all runs of the row."""
+    batches, publish, merges = {}, {}, {}
     for v in runs:
         for e in v.get("store") or []:
             base = (v["machine"]["os"], v["args"]["ids"], e["shards"], e["backend"])
@@ -230,19 +231,32 @@ def store_rows(runs):
             for key in ("objects", "bytes", "requests"):
                 pub[key].append((e.get("publish") or {}).get(key))
             pub["n"] += 1
-            for b in e.get("batches") or []:
-                r = batches.setdefault(base + (b["size"], b["kind"]), {"gets": [], "bytes": [], "local": [], "model": {}, "n": 0})
-                r["gets"].append(b.get("gets"))
-                r["bytes"].append(b.get("get_bytes"))
-                r["local"].append(b.get("local_ms"))
-                for k, x in (b.get("model_ms") or {}).items():
+            m = e.get("merge")
+            if m:
+                r = merges.setdefault(base, {"gets": [], "get_bytes": [], "puts": [], "put_bytes": [], "deletes": [], "local": [], "model": {}, "n": 0})
+                for key in ("gets", "get_bytes", "puts", "put_bytes", "deletes"):
+                    r[key].append(m.get(key))
+                r["local"].append(m.get("local_ms"))
+                for k, x in (m.get("model_ms") or {}).items():
                     r["model"].setdefault(k, []).append(x)
                 r["n"] += 1
-    return batches, publish
+            s0 = e.get("shard0_batches") or {}
+            scoped = [("all", e.get("batches") or []), ("shard 0 before merge", s0.get("before") or []),
+                      ("shard 0 after merge", s0.get("after") or [])]
+            for scope, items in scoped:
+                for b in items:
+                    r = batches.setdefault(base + (scope, b["size"], b["kind"]), {"gets": [], "bytes": [], "local": [], "model": {}, "n": 0})
+                    r["gets"].append(b.get("gets"))
+                    r["bytes"].append(b.get("get_bytes"))
+                    r["local"].append(b.get("local_ms"))
+                    for k, x in (b.get("model_ms") or {}).items():
+                        r["model"].setdefault(k, []).append(x)
+                    r["n"] += 1
+    return batches, publish, merges
 
 
 def print_store(runs):
-    batches, publish = store_rows(runs)
+    batches, publish, merges = store_rows(runs)
     if not batches:
         return
     lat = latency_keys(runs)
@@ -260,13 +274,28 @@ def print_store(runs):
         r = publish[k]
         cells = [k[0], str(k[1]), str(k[2]), k[3], exact(r["objects"]), exact(r["bytes"]), exact(r["requests"]), str(r["n"])]
         print("| " + " | ".join(cells) + " |")
-    head = ["system", "ids", "S", "backend", "batch", "kind", "GETs", "GET bytes", "local ms"] + ["model ms at %s ms" % x for x in lat] + ["runs"]
+    head = ["system", "ids", "S", "backend", "scope", "batch", "kind", "GETs", "GET bytes", "local ms"] + ["model ms at %s ms" % x for x in lat] + ["runs"]
     print()
     print("| " + " | ".join(head) + " |")
     print("|" + "|".join(["---"] * len(head)) + "|")
-    for k in sorted(batches):
+    scopes = ["all", "shard 0 before merge", "shard 0 after merge"]
+    for k in sorted(batches, key=lambda k: k[:4] + (scopes.index(k[4]),) + k[5:]):
         r = batches[k]
-        cells = [k[0], str(k[1]), str(k[2]), k[3], str(k[4]), k[5], exact(r["gets"]), exact(r["bytes"]), stat(r["local"])]
+        cells = [k[0], str(k[1]), str(k[2]), k[3], k[4], str(k[5]), k[6], exact(r["gets"]), exact(r["bytes"]), stat(r["local"])]
+        cells += [stat(r["model"].get(x, [])) for x in lat] + [str(r["n"])]
+        print("| " + " | ".join(cells) + " |")
+    print()
+    print("One merge: the full merge of shard 0. Each input object is got whole (1 GET each), the merge reads the local copies,")
+    print("the output is put as one object (put requests in the form of S3) and the inputs are removed with one call.")
+    print()
+    head = ["system", "ids", "S", "backend", "GETs", "bytes in", "put requests", "bytes out", "removal requests", "local ms"]
+    head += ["model ms at %s ms" % x for x in lat] + ["runs"]
+    print("| " + " | ".join(head) + " |")
+    print("|" + "|".join(["---"] * len(head)) + "|")
+    for k in sorted(merges):
+        r = merges[k]
+        cells = [k[0], str(k[1]), str(k[2]), k[3], exact(r["gets"]), exact(r["get_bytes"]), exact(r["puts"]), exact(r["put_bytes"]),
+                 exact(r["deletes"]), stat(r["local"])]
         cells += [stat(r["model"].get(x, [])) for x in lat] + [str(r["n"])]
         print("| " + " | ".join(cells) + " |")
 

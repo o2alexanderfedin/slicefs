@@ -36,7 +36,7 @@
 
 use crate::layouts::{die, Files, Layout, Mapped, Shared, Want};
 use crate::mapped::RunLayout;
-use crate::store::Model;
+use crate::store::{Model, StoreRun};
 use crate::{id, loc, CUR};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -183,7 +183,13 @@ pub(crate) fn runs_checked(mapped: &mut [Mapped], shards: &[Shared], s: u64, ids
 
 /// The full merge of shard 0: all its runs become one run. Gives the JSON of
 /// `full_merge`. The maps of the shard must be dropped by the caller.
-fn full_merge(ix: &mut Sharded, hits: &[Want], misses: &[Want], before: (Option<f64>, Option<f64>)) -> Value {
+fn full_merge(
+    ix: &mut Sharded,
+    hits: &[Want],
+    misses: &[Want],
+    before: (Option<f64>, Option<f64>),
+    mut store: Option<&mut StoreRun>,
+) -> (Value, Option<Value>) {
     let s = ix.s;
     let sh = &mut ix.shards[0];
     if sh.runs.is_empty() {
@@ -194,9 +200,14 @@ fn full_merge(ix: &mut Sharded, hits: &[Want], misses: &[Want], before: (Option<
     let files = sh.files.clone();
     let scratch: Arc<dyn Scratch> = files.clone();
     let (read0, written0) = (files.read_bytes(), files.written());
+    // The store model gets each input object whole before the merge.
+    if let Some(r) = store.as_mut() {
+        r.merge_begin();
+    }
     let t = Instant::now();
     let run = index::merged(&scratch, &ix.cache, &sh.runs).unwrap_or_else(|e| die(&format!("full merge: {e:?}")));
-    let ms = t.elapsed().as_millis() as u64;
+    let ms_f64 = t.elapsed().as_secs_f64() * 1000.0;
+    let ms = ms_f64 as u64;
     let (bytes_read, bytes_written) = (files.read_bytes() - read0, files.written() - written0);
     let entries = run.count();
     // The old runs go here: each removes its file.
@@ -211,6 +222,8 @@ fn full_merge(ix: &mut Sharded, hits: &[Want], misses: &[Want], before: (Option<
         die(&format!("full merge: {} files after the merge, not 1", live.len()));
     }
     let out_bytes = live[0].2;
+    // The store model puts the output file and removes the inputs.
+    let merge_store = store.map(|r| r.merge_end(&live[0].1, entries, ms_f64));
     let want = RunLayout::new(entries).len;
     if out_bytes != want {
         die(&format!("full merge: the new file has {out_bytes} bytes, the layout of {entries} entries has {want}"));
@@ -222,7 +235,7 @@ fn full_merge(ix: &mut Sharded, hits: &[Want], misses: &[Want], before: (Option<
         runs_checked(&mut m, &ix.shards[..1], s, &of_shard_0(hits, s)),
         runs_checked(&mut m, &ix.shards[..1], s, &of_shard_0(misses, s)),
     );
-    json!({
+    let merge = json!({
         "shard": 0,
         "runs_in": runs_in,
         "entries": entries,
@@ -232,7 +245,8 @@ fn full_merge(ix: &mut Sharded, hits: &[Want], misses: &[Want], before: (Option<
         "ms": ms,
         "before": {"hit": before.0, "miss": before.1},
         "after": {"hit": after.0, "miss": after.1},
-    })
+    });
+    (merge, merge_store)
 }
 
 /// The lookups whose id belongs to shard 0.
@@ -269,13 +283,16 @@ pub(crate) fn measure(ix: &mut Sharded, hits: &[Want], misses: &[Want], passes: 
 
     // The store model: the runs are put as objects before the merge, and the
     // batches are read on them.
-    let store = model.map(|m| m.start(s, ix.ids, &ix.shards));
+    let mut store = model.map(|m| m.start(s, ix.ids, &ix.shards));
     let batches = store.as_ref().map(|r| r.batches(&ix.shards));
+    let shard0_before = store.as_mut().map(|r| r.shard0_batches(&ix.shards));
 
     let runs: Vec<u64> = ix.shards.iter().map(|sh| sh.runs.len() as u64).collect();
     let flushes = spread(&ix.flushes);
     let rs = spread(&runs);
-    let merge = full_merge(ix, hits, misses, before);
+    let (merge, merge_store) = full_merge(ix, hits, misses, before, store.as_mut());
+    // Shard 0 has one run now: the new object.
+    let shard0_after = store.as_mut().map(|r| r.shard0_batches(&ix.shards));
     let f = &ix.facts;
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
     println!(
@@ -304,7 +321,7 @@ pub(crate) fn measure(ix: &mut Sharded, hits: &[Want], misses: &[Want], passes: 
         merge["before"]["miss"],
         merge["after"]["miss"]
     );
-    let store_json = store.zip(batches).map(|(r, b)| r.finish(s, b));
+    let store_json = store.zip(batches).zip(shard0_before).zip(shard0_after).zip(merge_store).map(|((((r, b), before), after), m)| r.finish(s, b, (before, after), m));
     let shard_json = json!({
         "shards": s,
         "shard_in_ram": ix.per,

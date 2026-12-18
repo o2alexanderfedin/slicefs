@@ -23,7 +23,7 @@
 use crate::layouts::{die, pair_files, Shared, Want};
 use crate::mapped::{MappedRun, RunLayout, Source, Stat};
 use crate::sharded::shard_of;
-use crate::id;
+use crate::{id, loc};
 use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
 use std::fs::File;
@@ -117,6 +117,33 @@ impl Store {
             c.gets += 1;
             c.get_bytes += n as u64;
         });
+    }
+
+    /// All bytes of an object, given to a sink that only counts them: one GET in
+    /// the form of S3 (`snap_copy` does one GET there; `mem` and `dir` read
+    /// ranges, and this call counts one GET for them too).
+    fn get_whole(&self, name: SnapName) {
+        let mut seen = 0u64;
+        let sink = &mut |_off: u64, piece: &[u8]| {
+            seen += piece.len() as u64;
+            Ok(())
+        };
+        self.inner.snap_copy(name, sink).unwrap_or_else(|e| die(&format!("store get whole: {e:?}")));
+        // A retry could start at 0, but the backends of this bench do not retry.
+        if seen != name.len {
+            die(&format!("store get whole: {seen} bytes, not {}", name.len));
+        }
+        self.add(|c| {
+            c.gets += 1;
+            c.get_bytes += name.len;
+        });
+    }
+
+    /// One removal call for the objects. It is one request for up to 1,000 keys
+    /// (the page of the S3 backend of the bench).
+    fn remove(&self, names: &[SnapName]) {
+        self.inner.snap_remove(names).unwrap_or_else(|e| die(&format!("store remove: {e:?}")));
+        self.add(|c| c.deletes += (names.len() as u64).div_ceil(1000));
     }
 
     /// Removes objects. Not counted: the end of the work of one shard count.
@@ -239,7 +266,7 @@ impl Model {
         let d = store.counts().since(before);
         let publish = json!({"objects": objects.len(), "bytes": d.put_bytes, "requests": d.puts});
         println!("store shards={s} backend={} publish objects={} bytes={} requests={}", self.backend, objects.len(), d.put_bytes, d.puts);
-        StoreRun { m: self, s, ids, runs, objects, publish }
+        StoreRun { m: self, s, ids, runs, objects, publish, shard0: Vec::new(), merge_in: Vec::new(), merge_start: None }
     }
 }
 
@@ -254,6 +281,13 @@ pub(crate) struct StoreRun<'m> {
     /// The objects that are in the backend.
     objects: Vec<SnapName>,
     publish: Value,
+    /// The lookup ids of shard 0 only, by kind: the same before and after its
+    /// merge.
+    shard0: Vec<(&'static str, Vec<Want>)>,
+    /// The objects of the runs of shard 0 that the merge reads, the counts when
+    /// the merge began, and the ms of its gets.
+    merge_in: Vec<SnapName>,
+    merge_start: Option<(Counts, f64)>,
 }
 
 /// The ids sorted by id, so that the pages of a run come in order.
@@ -329,7 +363,11 @@ impl StoreRun<'_> {
     pub(crate) fn batches(&self, shards: &[Shared]) -> Vec<Value> {
         let mut out = Vec::new();
         for &b in &self.m.batches {
-            // Ids that are never in the index.
+            // Ids that are in the index (spread over it, so that two can be equal when B is above the ids) ...
+            let hit = sorted((0..b).map(|k| k * self.ids / b).map(|i| (id(i), Some(loc(i)))).collect());
+            let (c, ms) = self.read(shards, &hit);
+            out.push(self.entry(hit.len(), "hit", c, ms));
+            // ... and ids that are never in it.
             let miss = sorted((0..b).map(|k| (id(self.ids + 1_000_000_000 + k), None)).collect());
             let (c, ms) = self.read(shards, &miss);
             out.push(self.entry(miss.len(), "miss", c, ms));
@@ -337,8 +375,99 @@ impl StoreRun<'_> {
         out
     }
 
+    /// The lookup ids of shard 0 only, for the first batch size B: hits are the
+    /// ids `i` from 0 in steps of `max(1, N / (2 B S))` that belong to shard 0,
+    /// until B are found or `i` reaches N; misses are the ids `N + 1e9 + k` that
+    /// belong to shard 0, until B are found.
+    fn shard0_ids(&self) -> Vec<(&'static str, Vec<Want>)> {
+        let (n, s, b) = (self.ids, self.s, self.m.batches[0]);
+        let step = (n / (2 * b * s)).max(1);
+        let (mut hit, mut i) = (Vec::new(), 0);
+        while i < n && (hit.len() as u64) < b {
+            let o = id(i);
+            if shard_of(&o, s) == 0 {
+                hit.push((o, Some(loc(i))));
+            }
+            i += step;
+        }
+        let (mut miss, mut k) = (Vec::new(), 0);
+        while (miss.len() as u64) < b {
+            let o = id(n + 1_000_000_000 + k);
+            if shard_of(&o, s) == 0 {
+                miss.push((o, None));
+            }
+            k += 1;
+        }
+        vec![("hit", sorted(hit)), ("miss", sorted(miss))]
+    }
+
+    /// The cold batches of the ids of shard 0 only, with the runs that shard 0
+    /// has now. The ids are made the first time.
+    pub(crate) fn shard0_batches(&mut self, shards: &[Shared]) -> Vec<Value> {
+        if self.shard0.is_empty() {
+            self.shard0 = self.shard0_ids();
+        }
+        let mut out = Vec::new();
+        for (kind, ids) in &self.shard0 {
+            let (c, ms) = self.read(shards, ids);
+            out.push(self.entry(ids.len(), kind, c, ms));
+        }
+        out
+    }
+
+    /// The start of the merge of shard 0: each input object is got whole into
+    /// a sink. The merge reads the local copies of the same bytes.
+    pub(crate) fn merge_begin(&mut self) {
+        self.merge_in = self.runs[0].iter().map(|r| r.run.src.name).collect();
+        let before = self.m.store.counts();
+        let t = Instant::now();
+        for &name in &self.merge_in {
+            self.m.store.get_whole(name);
+        }
+        self.merge_start = Some((before, t.elapsed().as_secs_f64() * 1000.0));
+    }
+
+    /// The end of the merge of shard 0: the output file is put as a new object
+    /// and the input objects are removed with one call. `merge_ms` is the time
+    /// of `index::merged`. Shard 0 then has one run, the new object. Gives the
+    /// JSON of the merge.
+    pub(crate) fn merge_end(&mut self, out: &Path, entries: u64, merge_ms: f64) -> Value {
+        let (before, get_ms) = self.merge_start.take().unwrap_or_else(|| die("merge_end without merge_begin"));
+        let store = &self.m.store;
+        let t = Instant::now();
+        let len = std::fs::metadata(out).unwrap_or_else(|e| die(&format!("{}: {e}", out.display()))).len();
+        let fname = out.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let name = SnapName { key: key_of(&format!("{}/{}/0/merged/{fname}", std::process::id(), self.s)), len };
+        let f = File::open(out).unwrap_or_else(|e| die(&format!("{}: {e}", out.display())));
+        store.put(name, &f);
+        store.remove(&self.merge_in);
+        let after_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let c = store.counts().since(before);
+        let ms = get_ms + merge_ms + after_ms;
+        let inputs = json!({"objects": self.merge_in.len(), "bytes": self.merge_in.iter().map(|n| n.len).sum::<u64>()});
+        self.objects.retain(|o| !self.merge_in.contains(o));
+        self.objects.push(name);
+        let layout = RunLayout::new(entries);
+        let src = StoreSource::new(store.clone(), name, entries);
+        self.runs[0] = vec![ShardRun { run: MappedRun { layout, src } }];
+        println!(
+            "store shards={} backend={} merge gets={} get_bytes={} puts={} put_bytes={} deletes={} local_ms={ms:.3}",
+            self.s, self.m.backend, c.gets, c.get_bytes, c.puts, c.put_bytes, c.deletes
+        );
+        json!({
+            "gets": c.gets,
+            "get_bytes": c.get_bytes,
+            "puts": c.puts,
+            "put_bytes": c.put_bytes,
+            "deletes": c.deletes,
+            "local_ms": ms,
+            "model_ms": self.m.model_ms(ms, c.gets + c.puts + c.deletes),
+            "inputs": inputs,
+        })
+    }
+
     /// Removes the objects of this shard count and gives its JSON entry.
-    pub(crate) fn finish(self, shards: u64, batches: Vec<Value>) -> Value {
+    pub(crate) fn finish(self, shards: u64, batches: Vec<Value>, shard0: (Vec<Value>, Vec<Value>), merge: Value) -> Value {
         self.m.store.clean(&self.objects);
         json!({
             "shards": shards,
@@ -346,6 +475,9 @@ impl StoreRun<'_> {
             "model": "serial",
             "publish": self.publish,
             "batches": batches,
+            "shard0_batches": {"before": shard0.0, "after": shard0.1},
+            "merge": merge,
+            "merge_input": "whole objects into a sink; the merge reads the local copies",
         })
     }
 }
