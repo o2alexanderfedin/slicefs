@@ -242,7 +242,7 @@ fn relocate_with_no_record_falls_back_to_the_full_refresh() {
 #[test]
 fn a_run_that_is_gone_is_dropped_counted_and_the_read_falls_back() {
     let _dog = watchdog("a_run_that_is_gone_is_dropped_counted_and_the_read_falls_back", LIMIT);
-    let (p, _clock) = indexed(40);
+    let (p, clock) = indexed(40);
     let run = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap().manifest().shards[0].run.unwrap();
     let w = open_branch(&p, "main");
     p.store.packs.snap_remove(&[run]).unwrap();
@@ -257,6 +257,32 @@ fn a_run_that_is_gone_is_dropped_counted_and_the_read_falls_back() {
     let (got, c) = p.counting.count(|| w.get(&p.ids[9]).unwrap());
     assert_eq!(got, blob_bytes(9, BLOB));
     assert_eq!(c.pack_lists, 1, "{c:?}");
+    w.close().unwrap();
+    // Blob 3 is in two packs now. A round with the build on makes a base that
+    // has it once, and the new run answers.
+    gc(&p, &clock, true);
+    let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    assert!(matches!(ix.lookup(&p.ids[3]).unwrap(), storage_engine::store_index::Probe::Found(..)));
+    assert_eq!(ix.damaged(), 0);
+    let w = open_branch(&p, "main");
+    let (_, c) = p.counting.count(|| w.put(&blob_bytes(3, BLOB)).unwrap());
+    assert_eq!(c.table_reads, 1, "{c:?}");
+    w.close().unwrap();
+}
+
+/// A pack that was moved twice: the record of the first copy names a pack
+/// that is gone, and its record names the pack that has the objects now.
+#[test]
+fn relocate_follows_a_chain_of_moved_records() {
+    let _dog = watchdog("relocate_follows_a_chain_of_moved_records", LIMIT);
+    let (p, _clock) = indexed(40);
+    let w = open_branch(&p, "main");
+    w.pin(&p.ids[6]).unwrap();
+    let first = move_pack(&p.store, pack_of(&p, &p.ids[6]), Origin { writer: WriterId(0x5eed), num: 3 }).unwrap();
+    move_pack(&p.store, first, Origin { writer: WriterId(0x5eed), num: 4 }).unwrap();
+    let (got, c) = p.counting.count(|| w.get(&p.ids[6]).unwrap());
+    assert_eq!(got, blob_bytes(6, BLOB));
+    assert_eq!(c.pack_lists, 0, "{c:?}");
     w.close().unwrap();
 }
 
@@ -462,4 +488,25 @@ fn a_directory_store_gets_its_index_folder_with_the_first_build_only() {
     assert!(w.is_lazy());
     assert_eq!(w.put(&blob_bytes(1, BLOB)).unwrap(), id);
     w.close().unwrap();
+}
+
+/// A lazy writer commits: a node links an old chunk (found through the index)
+/// and a new one; a reader of the branch then reads both, and the commit made
+/// no full read of all tables at its start.
+#[test]
+fn a_lazy_writer_commits_a_node_that_links_old_and_new_chunks() {
+    let _dog = watchdog("a_lazy_writer_commits_a_node_that_links_old_and_new_chunks", LIMIT);
+    let (p, _clock) = indexed(40);
+    let w = open_branch(&p, "main");
+    let fresh = w.put(&blob_bytes(70_000, BLOB)).unwrap();
+    let old = w.put(&blob_bytes(8, BLOB)).unwrap();
+    assert_eq!(old, p.ids[8]);
+    let node = storage_engine::conformance::node(&[fresh, old]);
+    let root = w.put_node(&node, &[(fresh, 0), (old, 0)]).unwrap();
+    w.commit(root, 1, b"lazy").unwrap();
+    w.close().unwrap();
+    let r = Reader::open_branch(&p.store, "main", false).unwrap();
+    assert_eq!(r.commit().root, root);
+    assert_eq!(r.get(&fresh).unwrap(), blob_bytes(70_000, BLOB));
+    assert_eq!(r.get(&old).unwrap(), blob_bytes(8, BLOB));
 }

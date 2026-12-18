@@ -657,6 +657,21 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_is_there_before_its_write_is_an_error() {
+        // The key has the origin in it, and an origin is used one time.
+        let (store, _dir) = store();
+        let all = entries(10);
+        write(&store, 0, &all);
+        let num = AtomicU64::new(0);
+        let mut origin = || Ok(Origin { writer: WriterId(7), num: num.fetch_add(1, Ordering::Relaxed) });
+        let mut w = RunWriter::new(&store, 0, &mut origin).unwrap();
+        for (i, p, l) in &all {
+            w.push(*i, *p, *l).unwrap();
+        }
+        assert!(matches!(w.finish(), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
     fn a_store_with_no_or_a_damaged_manifest_has_no_index() {
         let (store, _dir) = store();
         assert!(StoreIndex::open(&store, IndexCfg::default()).unwrap().is_none());
