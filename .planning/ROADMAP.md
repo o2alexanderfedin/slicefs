@@ -275,15 +275,15 @@ Release `v2.7.0` (2026-12-17), tagged by `release.yml` on `main`. Closeout: over
 - Phase 60 is the first half of #92: one process serves several FUSE sessions, with a commit gate, a write log and a lock for each root. Today `ctl/mounted.lock` refuses a second mount of one store on one machine, and a live `root commit` goes through the request spool in `crates/slicefs/src/ctl.rs`. Phase 60 ends with a guard: no GC runs while more than one root is mounted. This keeps the data safe until Phase 61.
 - Phase 61 is the second half of #92: the GC cut over all mounted roots (it replaces the guard), crash replay for each root, unmount and signal handling, and `root list`. It needs Phase 60.
 - Phases 60 and 61 change `--help`, the mount options and the data that `slicefs report` reads. Each change updates `commands.md` and `troubleshooting.md` in the same PR (the Phase 59 check fails if not). `slicefs report` must show each mount when several run (RPT-01 names one running mount).
-- Phase 62 measures the chunk-index options of #110. It touches only a benchmark and a design doc. It is independent and can run in parallel with any phase. Owner order puts it last.
+- Phase 62 measures the chunk-index options of #110. It touches only a benchmark and a design doc. Owner decision 2026-12-18: Phase 62 runs first, because its numbers pick the shard and filter layout of the store index of Phase 57.
 
-**Not in this milestone:** several processes that write one store (#92 option b), a decision to build a #110 option, a prolly tree for the chunk index, telemetry, readahead for cold reads (#657), write path W0 (#654), one pool code path (#688), the migration script (#155), the NVMe backend and dogfood runs (#161).
+**Not in this milestone:** several processes that write one store (#92 option b), a decision to build a #110 option for the local chunk index, a prolly tree for the chunk index, telemetry, readahead for cold reads (#657), write path W0 (#654), one pool code path (#688), the migration script (#155), the NVMe backend and dogfood runs (#161).
 
-**Execution order:** Phase 57 runs first, then 58, then 59. Phase 60 follows 59 (and needs 57), and Phase 61 follows 60. Phase 62 is independent and can run at any time.
+**Execution order:** Phase 62 runs first (owner decision 2026-12-18), then 57, then 58, then 59. Phase 60 follows 59 (and needs 57), and Phase 61 follows 60.
 
 **Research flags** (owner, 2026-12-18: research is done for each phase when the phase needs it; run `/gsd-plan-phase <N> --research-phase` only when the plan step needs it):
 - Likely needed: Phase 57 (how a branch open reads a pack table only when a lookup needs it, or reads one index object; how dedup finds a chunk in an old pack; the read path for a store with no new object; the upload slots). Phase 60 (several FUSE sessions in one process on the vendored `fuser`, on libfuse and on FSKit; how a later `mount` joins the running process, for example through the `ctl/` spool; the commit gate for each root). Phase 61 (the GC cut over all mounted roots; crash replay and the signal path for several mounts).
-- Not needed: Phase 58, Phase 59 and Phase 62. The issues (#160, #164, #110) give the method.
+- Not needed: Phase 58, Phase 59 and Phase 62 (Phase 62 adds IDX-03, a model of runs kept as store objects). The issues (#160, #164, #110) give the method.
 
 - [ ] **Phase 57: Branch open at scale** - `root create` and `mount --branch` make a number of GETs that does not grow with the pack count, format 11 stays readable, dedup still finds old chunks, `--chunk-profile` docs state the large-chunk rule, and large-chunk packs do not fill the upload slots (#709)
 - [ ] **Phase 58: Bug report command and issue templates** - `slicefs report <store>` prints versions, OS, FUSE library, store format, stats and mount options with no file names, data or user paths; GitHub bug report and feature request templates (#160)
@@ -295,7 +295,7 @@ Release `v2.7.0` (2026-12-17), tagged by `release.yml` on `main`. Closeout: over
 ### Phase 57: Branch open at scale
 
 **Goal**: The time to open a branch does not grow with the number of packs in the store. A first commit with a large-chunk profile is no longer about 2x slower than a first commit with ordinary packs.
-**Depends on**: Nothing (first phase)
+**Depends on**: Phase 62 (its numbers pick the shard and filter layout of the store index)
 **Requirements**: BOPEN-01, BOPEN-02, BOPEN-03, BOPEN-04, BOPEN-05
 **Success Criteria** (what must be TRUE):
   1. `root create` and `mount --branch` make a number of GETs that does not grow with the pack count. A test counts the GETs on a store with about 100 packs and on a store with about 5,000 packs, and compares them (BOPEN-01).
@@ -303,7 +303,7 @@ Release `v2.7.0` (2026-12-17), tagged by `release.yml` on `main`. Closeout: over
   3. A write of data that is already in an old pack adds no new chunk. This holds also when the branch open did not read the table of that pack (BOPEN-03).
   4. The help text and the docs of `--chunk-profile` say that a profile with chunks of 1 MiB or more gives one object for each chunk (BOPEN-04).
   5. A one-entry pack of a large chunk does not take one of the 2 upload slots (`seals_in_flight`), or large chunks get more slots. In an interleaved A/B run, a first commit with the profile 256/1024/4096 is no longer about 2x slower than a first commit with ordinary packs (BOPEN-05).
-**Research**: Likely needed (see the research flags above). The result decides whether a new object is made, and the format rule needs a read path then.
+**Research**: Likely needed (see the research flags above). Owner decision 2026-12-18: at global size only a sharded, incremental store index keeps the open flat and keeps whole-store dedup, so the phase adds an optional index object (delta runs written by commits, merged by GC, lookups read pages on demand with bounded RAM). A store without the object uses the full read of today. The owner gives an OK on the final object layout before code (one-way door).
 **Plans**: TBD
 
 ### Phase 58: Bug report command and issue templates
@@ -365,12 +365,13 @@ Release `v2.7.0` (2026-12-17), tagged by `release.yml` on `main`. Closeout: over
 ### Phase 62: Chunk-index layout measurement
 
 **Goal**: The owner has measured numbers to decide whether to build one of the chunk-index options of #110. Nothing is built in this phase.
-**Depends on**: Nothing (independent; can run in parallel with any phase; owner order puts it last)
-**Requirements**: IDX-01, IDX-02
+**Depends on**: Nothing (runs first, owner decision 2026-12-18)
+**Requirements**: IDX-01, IDX-02, IDX-03
 **Success Criteria** (what must be TRUE):
   1. One script measures the current layout and option 2 (filters and fences read from the mapped run files) at 10M and 100M objects: heap RAM and mapped RAM per object, and hit and miss lookup times, with free RAM and under memory pressure (IDX-01).
   2. The same script measures option 1 (shards by ID range, for example 64): the merge size of one shard and the number of runs that a lookup checks (IDX-02).
   3. The results are in one section of `docs/design/chunk-store.md`, as measured, with the method (interleaved A/B runs). The product code does not change, and the section does not decide to build an option (IDX-01, IDX-02).
+  4. The same script models the runs and shards as objects of a store (an S3 emulator, with a fixed added latency per request): GETs and time for one lookup batch, and bytes and requests for one merge, at 10M and 100M objects. These numbers are the input of the store index of Phase 57 (IDX-03).
 **Research**: Not needed. The method is in #110 and in `benchmarks/index-bench`. The index at 100M objects is about 6 GB on disk, and the memory-pressure runs need a container with a memory cap.
 **Plans**: TBD
 
