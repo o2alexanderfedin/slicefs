@@ -202,6 +202,8 @@ fn for_chunk_max_follows_the_chunk() {
     let big = Tuning::for_chunk_max(16 << 20);
     assert_eq!((big.max_object, big.pack_bytes), (16 * MIB, 64 * MIB));
     assert_eq!(big.seals_in_flight, 2);
+    assert_eq!(big.large_seals_in_flight, 2);
+    assert_eq!(small.large_seals_in_flight, Tuning::default().large_seals_in_flight);
     assert_eq!(Tuning::MAX_OBJECT_LIMIT, 16 * MIB);
     // A chunk above the limit gives a Tuning that the first put refuses.
     let over = Tuning::for_chunk_max(u32::MAX);
@@ -316,22 +318,23 @@ fn fill(n: u64, buf: &mut [u8]) {
     }
 }
 
-/// Streams `total_mib` MiB of distinct 16 MiB objects through one writer on a
-/// directory (one thread: at most one pack uploads while the next one fills),
+/// Streams `total_mib` MiB of distinct objects of `chunk_mib` MiB through one
+/// writer on a directory (one thread: at most one pack uploads while the next
+/// one fills; each object is a large one-entry pack),
 /// reads a quarter back in a random order, and checks the growth of
 /// the memory of the process. The check is on Linux only. The process must
 /// have no other test: use `in_own_process`.
-fn stream_and_read(total_mib: usize) {
-    let count = total_mib / 16;
+fn stream_and_read(chunk_mib: usize, total_mib: usize) {
+    let count = total_mib / chunk_mib;
     let dir = tempfile::tempdir().unwrap();
     let d = Arc::new(SharedDir::open(&dir.path().join("store")).unwrap());
     let mut s = Store::new(d.clone(), d, dir.path().join("scratch"));
-    s.t = Tuning::for_chunk_max(16 << 20);
-    let (seals, pack) = (s.t.seals_in_flight, s.t.pack_bytes);
+    s.t = Tuning::for_chunk_max((chunk_mib * MIB) as u32);
+    let (seals, large, pack, object) = (s.t.seals_in_flight, s.t.large_seals_in_flight, s.t.pack_bytes, s.t.max_object);
     let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
     // The two buffers of the test are in the base, and so are the first
     // buffers of the writer.
-    let (mut obj, mut want) = (vec![0u8; 16 * MIB], vec![0u8; 16 * MIB]);
+    let (mut obj, mut want) = (vec![0u8; chunk_mib * MIB], vec![0u8; chunk_mib * MIB]);
     fill(u64::MAX, &mut obj);
     fill(u64::MAX, &mut want);
     let before = resident();
@@ -364,9 +367,11 @@ fn stream_and_read(total_mib: usize) {
     let (total, grew_mib) = (total_mib, grew >> 20);
     println!("BIGMEM total_mib={total} grew_mib={grew_mib}");
     if cfg!(target_os = "linux") {
-        // The open pack, the packs that upload, and one more pack for the
+        // The open pack, the packs of many objects that upload, the large
+        // one-entry packs that upload (`large_seals_in_flight` buffers of
+        // `max_object + ENTRY + TAIL` bytes), and one more pack for the
         // buffer that a read or a seal makes.
-        let most = ((1 + seals) * pack + pack) as u64;
+        let most = ((1 + seals) * pack + large * (object + 102) + pack) as u64;
         assert!(
             grew < most,
             "grew {grew_mib} MiB, the bound is {} MiB",
@@ -406,12 +411,19 @@ fn in_own_process(name: &str, f: impl FnOnce()) {
 /// The gate: 256 MiB of 16 MiB objects.
 #[test]
 fn big_objects_memory_256mib() {
-    in_own_process("big_objects_memory_256mib", || stream_and_read(256));
+    in_own_process("big_objects_memory_256mib", || stream_and_read(16, 256));
+}
+
+/// The same bound for a profile with 4 MiB chunks (no 16 MiB chunks): 256 MiB
+/// of 4 MiB objects.
+#[test]
+fn big_objects_memory_256mib_of_4mib_chunks() {
+    in_own_process("big_objects_memory_256mib_of_4mib_chunks", || stream_and_read(4, 256));
 }
 
 /// The long run: 1 GiB of 16 MiB objects, 256 MiB read back.
 #[test]
 #[ignore = "long: see LONG-TESTS.md"]
 fn big_objects_memory_1gib() {
-    in_own_process("big_objects_memory_1gib", || stream_and_read(1024));
+    in_own_process("big_objects_memory_1gib", || stream_and_read(16, 1024));
 }

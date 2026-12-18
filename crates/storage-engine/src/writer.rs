@@ -5,7 +5,9 @@
 //!   answers a round of the collector.
 //! - A full pack is uploaded by the thread that filled it, with no lock held.
 //!   Until it is durable, its objects are read from RAM. At most
-//!   [`crate::Tuning::seals_in_flight`] packs are in this state.
+//!   [`crate::Tuning::seals_in_flight`] packs of many objects are in this state,
+//!   and at most [`crate::Tuning::large_seals_in_flight`] one-entry packs of
+//!   large objects (two separate counts).
 //! - A pack name is sent one time. After an unclear answer the pack gets a new
 //!   number.
 //! - Each put belongs to a generation. A commit starts a new one, and when it
@@ -154,6 +156,9 @@ struct Sealed {
     at: Arc<HashMap<ObjectId, u32>>,
     /// A thread uploads it now. When it is false, the last upload failed.
     busy: bool,
+    /// A one-entry pack of a large object: it counts against
+    /// `large_seals_in_flight`, not against `seals_in_flight`.
+    large: bool,
 }
 
 /// The full packs that are not durable yet.
@@ -164,9 +169,11 @@ struct Flight {
     packs: Vec<Sealed>,
     /// The buffer of the last pack that went out, empty. The next open pack
     /// uses it, so the memory of a pack is made once and not for each pack.
-    /// Packs in flight and the spare are at most `seals_in_flight`, so with
-    /// the two open packs (small and ordinary) they are at most
-    /// `2 + seals_in_flight` buffers. A new try
+    /// Packs of many objects in flight and the spare are at most
+    /// `seals_in_flight`, so with the two open packs (small and ordinary) they
+    /// are at most `2 + seals_in_flight` buffers, and the one-entry packs of
+    /// large objects are at most `large_seals_in_flight` buffers more, each of
+    /// at most `max_object + ENTRY + TAIL` bytes. A new try
     /// of a pack writes a copy with a new origin (see `Writer::write_pack`):
     /// one more buffer for each such try while it runs. Each open pack and each
     /// sealed pack also have their map of places (`at`), of at most
@@ -1040,6 +1047,9 @@ impl Writer {
     fn check_tuning(&self) -> Result<()> {
         let t = &self.store.t;
         let max_pack = self.store.packs.max_pack();
+        if t.large_seals_in_flight == 0 {
+            return Err(Error::BadInput("large_seals_in_flight is 0: a large object could never upload".into()));
+        }
         if t.max_object > Tuning::MAX_OBJECT_LIMIT {
             return Err(Error::BadInput(format!(
                 "max_object {} is above the limit {}",
@@ -1231,11 +1241,14 @@ impl Writer {
             // A large object is a full pack of its own: it needs a slot too.
             if full || large {
                 let mut fl = lock(&self.flight);
-                if fl.packs.len() >= t.seals_in_flight.max(1) {
+                // A large pack counts against the large slots, any other
+                // full pack against the slots of the packs of many objects.
+                let slots = if large { t.large_seals_in_flight } else { t.seals_in_flight };
+                if fl.packs.iter().filter(|s| s.large == large).count() >= slots.max(1) {
                     drop(opens);
                     self.slot_waits.fetch_add(1, Ordering::Relaxed);
                     if self.slot_backpressure.load(Ordering::Relaxed) {
-                        self.wait_slot(fl, None)?;
+                        self.wait_slot(fl, large, None)?;
                         continue;
                     }
                     // One read of the clock for each turn: the slice counts
@@ -1246,7 +1259,7 @@ impl Writer {
                     if left.is_zero() {
                         return Err(Error::Busy(t.slot_wait));
                     }
-                    self.wait_slot(fl, Some((&mut waiting, left)))?;
+                    self.wait_slot(fl, large, Some((&mut waiting, left)))?;
                     continue;
                 }
                 // A slot is free: the wait has ended.
@@ -1264,7 +1277,7 @@ impl Writer {
                         kind,
                     };
                     let at = HashMap::from([(id, 0)]);
-                    let job = self.seal(data, vec![(id, loc)], at, &mut fl);
+                    let job = self.seal(data, vec![(id, loc)], at, true, &mut fl);
                     self.state().fresh.insert(id);
                     drop(fl);
                     drop(opens);
@@ -1298,7 +1311,7 @@ impl Writer {
         let data = std::mem::replace(&mut open.data, std::mem::take(&mut fl.spare));
         let entries = std::mem::take(&mut open.entries);
         let at = std::mem::take(&mut open.at);
-        self.seal(data, entries, at, fl)
+        self.seal(data, entries, at, false, fl)
     }
 
     /// Seals the bytes and the table of a pack, and adds it to the list of
@@ -1309,6 +1322,7 @@ impl Writer {
         mut data: Vec<u8>,
         entries: Vec<(ObjectId, Loc)>,
         at: HashMap<ObjectId, u32>,
+        large: bool,
         fl: &mut Flight,
     ) -> Job {
         // The tail holds the number, so the number is taken now. It is in
@@ -1337,6 +1351,7 @@ impl Writer {
             entries: job.entries.clone(),
             at: Arc::new(at),
             busy: true,
+            large,
         });
         job
     }
@@ -1354,8 +1369,9 @@ impl Writer {
         })
     }
 
-    /// All slots are taken. Uploads again a pack that failed, or waits until
-    /// an upload ends. The caller tests the slots again after it.
+    /// All slots of one kind (`large`: those of the large packs) are taken.
+    /// Uploads again a pack of that kind that failed, or waits until an upload
+    /// ends. The caller tests the slots again after it.
     ///
     /// `limit` has the scope of the wait of the caller and the time on the
     /// store clock that the caller still waits (`None`: until an upload
@@ -1368,9 +1384,10 @@ impl Writer {
     fn wait_slot<'s>(
         &'s self,
         mut fl: MutexGuard<'_, Flight>,
+        large: bool,
         limit: Option<(&mut Option<SliceScope<'s>>, Duration)>,
     ) -> Result<()> {
-        if let Some(job) = Self::claim(&mut fl, |_| true) {
+        if let Some(job) = Self::claim(&mut fl, |s| s.large == large) {
             drop(fl);
             if let Some((scope, _)) = limit {
                 drop(scope.take());
@@ -1587,9 +1604,11 @@ impl Writer {
                 if open.entries.is_empty() {
                     break fl.next;
                 }
-                if fl.packs.len() >= limit {
+                // The open packs of many objects wait for the slots of such
+                // packs only: a large pack in flight does not hold them.
+                if fl.packs.iter().filter(|s| !s.large).count() >= limit {
                     drop(opens);
-                    self.wait_slot(fl, None)?;
+                    self.wait_slot(fl, false, None)?;
                     continue;
                 }
                 let job = self.detach(open, &mut fl);
