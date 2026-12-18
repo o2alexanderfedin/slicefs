@@ -40,9 +40,9 @@
 
 ### Chunk index layout (#110, measurement only)
 
-- [ ] **IDX-01**: A script measures the current layout and option 2 (filters and fences read from the mapped run files) at 10M and 100M objects: heap RAM and mapped RAM per object, and hit and miss lookup times with free RAM and under memory pressure. The results go in `docs/design/chunk-store.md`.
-- [ ] **IDX-02**: The same script measures option 1 (shards by ID range, for example 64): the merge size of one shard and the number of runs that a lookup checks. The results go in the same section.
-- [ ] **IDX-03**: The same script models the runs and shards as objects of a store (an S3 emulator, with a fixed added latency per request): GETs and time for one lookup batch, and bytes and requests for one merge, at 10M and 100M objects. The results go in the same section and are the input of the store index of Phase 57.
+- [x] **IDX-01**: A script measures the current layout and option 2 (filters and fences read from the mapped run files) at 10M and 100M objects: heap RAM and mapped RAM per object, and hit and miss lookup times with free RAM and under memory pressure. The results go in `docs/design/chunk-store.md`.
+- [x] **IDX-02**: The same script measures option 1 (shards by ID range, for example 64): the merge size of one shard and the number of runs that a lookup checks. The results go in the same section.
+- [x] **IDX-03**: The same script models the runs and shards as objects of a store (an S3 emulator, with a fixed added latency per request): GETs and time for one lookup batch, and bytes and requests for one merge, at 10M and 100M objects. The results go in the same section and are the input of the store index of Phase 57.
 
 ## Future Requirements
 
@@ -84,9 +84,9 @@
 | MULTI-06 | Phase 61 | Pending |
 | MULTI-07 | Phase 61 | Pending |
 | MULTI-08 | Phase 61 | Pending |
-| IDX-01 | Phase 62 | Pending |
-| IDX-02 | Phase 62 | Pending |
-| IDX-03 | Phase 62 | Pending |
+| IDX-01 | Phase 62 | Complete |
+| IDX-02 | Phase 62 | Complete |
+| IDX-03 | Phase 62 | Complete |
 
 **Coverage:**
 - v2.8 requirements: 24 total

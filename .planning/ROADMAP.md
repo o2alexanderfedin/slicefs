@@ -373,7 +373,7 @@ Release `v2.7.0` (2026-12-17), tagged by `release.yml` on `main`. Closeout: over
   3. The results are in one section of `docs/design/chunk-store.md`, as measured, with the method (interleaved A/B runs). The product code does not change, and the section does not decide to build an option (IDX-01, IDX-02).
   4. The same script models the runs and shards as objects of a store (an S3 emulator, with a fixed added latency per request): GETs and time for one lookup batch, and bytes and requests for one merge, at 10M and 100M objects. These numbers are the input of the store index of Phase 57 (IDX-03).
 **Research**: Not needed. The method is in #110 and in `benchmarks/index-bench`. The index at 100M objects is about 6 GB on disk, and the memory-pressure runs need a container with a memory cap.
-**Plans:** 5/6 plans executed
+**Plans:** 6/6 plans executed
 
 Plans:
 - [x] 62-01-PLAN.md — index-bench `layouts` mode: current layout and option 2 (mapped) on the same run files, Linux pressure counters, generator smoke and table writer, 100M host feasibility run (IDX-01)
@@ -381,7 +381,7 @@ Plans:
 - [x] 62-03-PLAN.md — run.sh mode `index-bench`: free and capped (cgroup memory limit) cases in Docker with recorded outcomes (IDX-01)
 - [x] 62-04-PLAN.md — runs and shards as store objects: publish, cold lookup batches by counted GETs, one merge, latency model, S3 emulator confirmation (IDX-03)
 - [x] 62-05-PLAN.md — `layouts.sh all`: interleaved free, capped and shards cases at 10M and 100M, raw files and tables committed (IDX-01, IDX-02, IDX-03)
-- [ ] 62-06-PLAN.md — section "Chunk index layouts: measured (#110)" in docs/design/chunk-store.md: current layout, method, tables, no recommendation (IDX-01, IDX-02, IDX-03)
+- [x] 62-06-PLAN.md — section "Chunk index layouts: measured (#110)" in docs/design/chunk-store.md: current layout, method, tables, no recommendation (IDX-01, IDX-02, IDX-03)
 
 ## Progress
 
@@ -407,4 +407,4 @@ Plans:
 | 59. User guide | 0/TBD | Not started | - |
 | 60. Several mounts: one process, per-root gate, log and lock | 0/TBD | Not started | - |
 | 61. Several mounts: GC cut, crash replay, unmount and root list | 0/TBD | Not started | - |
-| 62. Chunk-index layout measurement | 5/6 | In Progress | - |
+| 62. Chunk-index layout measurement | 6/6 | In Progress | - |
