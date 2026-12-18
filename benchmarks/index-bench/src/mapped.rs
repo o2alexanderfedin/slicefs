@@ -135,6 +135,13 @@ pub(crate) trait Source {
     fn at(&self, off: u64, len: usize) -> Cow<'_, [u8]>;
 }
 
+/// Checks the hash at the end of a page or a block: the first 16 bytes of the
+/// BLAKE3 hash of the bytes before it, as `short_hash` of the engine.
+fn hash_ok(bytes: &[u8]) -> bool {
+    let (data, hash) = bytes.split_at(bytes.len() - HASH);
+    blake3::hash(data).as_bytes()[..HASH] == *hash
+}
+
 /// What the lookups touched.
 #[derive(Default)]
 pub(crate) struct Stat {
@@ -152,17 +159,22 @@ pub(crate) struct MappedRun<S: Source> {
 
 impl<S: Source> MappedRun<S> {
     /// False when the filter part of the run says that the id is not there.
-    fn may_have(&self, id: &ObjectId, st: &mut Stat) -> bool {
+    /// With `check` the hash of the page is checked first, as `read_page`
+    /// does in the engine.
+    fn may_have(&self, id: &ObjectId, check: bool, st: &mut Stat) -> Result<bool, &'static str> {
         let off = self.layout.side + part_of(id, self.layout.parts) * PAGE as u64;
         let page = self.src.at(off, PAGE);
         st.pages += 1;
-        probes(id).all(|(byte, mask)| page[byte] & mask != 0)
+        if check && !hash_ok(&page) {
+            return Err("index.filter: hash of a filter part");
+        }
+        Ok(probes(id).all(|(byte, mask)| page[byte] & mask != 0))
     }
 
     /// The block that can have the id: down the tree from the root.
-    fn block_of(&self, id: &ObjectId, st: &mut Stat) -> Option<usize> {
-        if !self.may_have(id, st) {
-            return None;
+    fn block_of(&self, id: &ObjectId, check: bool, st: &mut Stat) -> Result<Option<usize>, &'static str> {
+        if !self.may_have(id, check, st)? {
+            return Ok(None);
         }
         let b = blocks(self.layout.count);
         let mut at = 0;
@@ -172,6 +184,9 @@ impl<S: Source> MappedRun<S> {
             let off = self.layout.bases[l - 1] + at * PAGE as u64;
             let page = self.src.at(off, PAGE);
             st.pages += 1;
+            if check && !hash_ok(&page) {
+                return Err("index.fence: hash of a fence page");
+            }
             let fences = &page[..n * ID];
             let (mut lo, mut hi) = (0, n);
             while lo < hi {
@@ -183,17 +198,24 @@ impl<S: Source> MappedRun<S> {
                 }
             }
             // None at the root: the id is below the run.
-            let i = lo.checked_sub(1)?;
+            let Some(i) = lo.checked_sub(1) else {
+                return Ok(None);
+            };
             at = at * FAN as u64 + i as u64;
         }
-        Some(at as usize)
+        Ok(Some(at as usize))
     }
 
     /// The entry of an id in a block, by binary search on the bytes.
-    fn in_block(&self, b: usize, id: &ObjectId, st: &mut Stat) -> Option<Loc> {
+    /// With `check` the hash of the block is checked first, as `FileRun::block`
+    /// does in the engine.
+    fn in_block(&self, b: usize, id: &ObjectId, check: bool, st: &mut Stat) -> Result<Option<Loc>, &'static str> {
         let n = (self.layout.count - (b * BLOCK) as u64).min(BLOCK as u64) as usize;
         let bytes = self.src.at((b * FULL) as u64, n * ENTRY + HASH);
         st.pages += 1;
+        if check && !hash_ok(&bytes) {
+            return Err("index.block: hash of a block");
+        }
         let (mut lo, mut hi) = (0, n);
         while lo < hi {
             let mid = (lo + hi) / 2;
@@ -202,22 +224,25 @@ impl<S: Source> MappedRun<S> {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
                 std::cmp::Ordering::Equal => {
-                    return Some(Loc {
+                    return Ok(Some(Loc {
                         pack: le64(e, ID),
                         off: le32(e, ID + 8),
                         stored: le32(e, ID + 12),
                         raw: le32(e, ID + 16),
                         kind: e[ID + 20],
-                    });
+                    }));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
-    pub(crate) fn find(&self, id: &ObjectId, st: &mut Stat) -> Option<Loc> {
-        let b = self.block_of(id, st)?;
-        self.in_block(b, id, st)
+    /// The entry of an id in this run. A failed check is an error.
+    pub(crate) fn find(&self, id: &ObjectId, check: bool, st: &mut Stat) -> Result<Option<Loc>, &'static str> {
+        match self.block_of(id, check, st)? {
+            Some(b) => self.in_block(b, id, check, st),
+            None => Ok(None),
+        }
     }
 }
 

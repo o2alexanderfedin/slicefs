@@ -82,3 +82,19 @@ fn mapped_answers_from_the_same_files_and_the_passes_are_interleaved() {
     assert_eq!((order(current, 1), order(mapped, 1)), (0, 1), "{v}");
     assert_eq!((order(current, 2), order(mapped, 2)), (1, 0), "{v}");
 }
+
+#[test]
+fn all_three_layouts_and_the_linux_counters() {
+    let v = small("current,mapped,mapped-checked", "2");
+    for name in ["current", "mapped", "mapped-checked"] {
+        let passes = layout(&v, name)["passes"].as_array().expect("passes");
+        assert_eq!(passes.len(), 4, "{name}: {v}");
+        for p in passes {
+            // Linux counts them from /proc; other systems give null.
+            assert_eq!(p["major_faults"].is_number(), cfg!(target_os = "linux"), "{name}: {p}");
+            assert_eq!(p["read_bytes"].is_number(), cfg!(target_os = "linux"), "{name}: {p}");
+        }
+    }
+    assert!(v["heap_peak"].as_u64().expect("heap_peak") > 0, "{v}");
+    assert!(v["exe_bytes"].as_u64().expect("exe_bytes") > 0, "{v}");
+}

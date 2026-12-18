@@ -19,7 +19,10 @@
 //! read with pread into the page cache, blocks with pread). `mapped` is
 //! option 2 of #110: filter parts, fence pages and blocks are read in place
 //! from a read-only map of the same run files (`mapped.rs`), with no copy into
-//! the heap. For `mapped` the reads of a pass are the filter parts, fence pages
+//! the heap. `mapped-checked` is `mapped` plus the page checks of the engine
+//! (the hash of each filter part, fence page and block that a lookup reads),
+//! so that the cost of the check shows apart from the cost of the copy into
+//! the page cache. For the mapped layouts the reads of a pass are the filter parts, fence pages
 //! and blocks that a lookup touches, and the runs checked are the runs whose
 //! filter it read.
 //!
@@ -52,7 +55,7 @@ use storage_engine::index::{self, PageCache, Runs};
 use storage_engine::{Loc, ObjectId, Tuning};
 
 /// The layouts that the mode knows, in the order of `--layouts all`.
-const KNOWN: [&str; 2] = ["current", "mapped"];
+const KNOWN: [&str; 3] = ["current", "mapped", "mapped-checked"];
 
 /// The work folder, so that a failure can remove it.
 static WORK: OnceLock<PathBuf> = OnceLock::new();
@@ -284,6 +287,8 @@ impl Layout for Current {
 /// Option 2: the runs are read in place from maps of their files, newest
 /// run first, as `index::find` does.
 struct Mapped {
+    name: &'static str,
+    check: bool,
     runs: Vec<MappedRun<Map>>,
     stat: Stat,
     table_heap: usize,
@@ -317,17 +322,17 @@ fn pair(sh: &Shared) -> Vec<MappedRun<Map>> {
 }
 
 impl Mapped {
-    fn new(sh: &Shared) -> Self {
+    fn new(name: &'static str, check: bool, sh: &Shared) -> Self {
         let before = CUR.load(Relaxed);
         let runs = pair(sh);
         let table_heap = CUR.load(Relaxed).saturating_sub(before);
-        Mapped { runs, stat: Stat::default(), table_heap }
+        Mapped { name, check, runs, stat: Stat::default(), table_heap }
     }
 }
 
 impl Layout for Mapped {
     fn name(&self) -> &'static str {
-        "mapped"
+        self.name
     }
 
     fn find(&mut self, sh: &Shared, id: &ObjectId) -> Option<Loc> {
@@ -336,8 +341,10 @@ impl Layout for Mapped {
         }
         for r in self.runs.iter().rev() {
             self.stat.runs += 1;
-            if let Some(l) = r.find(id, &mut self.stat) {
-                return Some(l);
+            match r.find(id, self.check, &mut self.stat) {
+                Ok(Some(l)) => return Some(l),
+                Ok(None) => {}
+                Err(e) => die(&format!("{}: {e}", self.name)),
             }
         }
         None
@@ -377,11 +384,49 @@ struct Pass {
     ns: f64,
     reads: f64,
     runs: Option<f64>,
+    /// Per lookup; None when the system has no /proc.
+    major_faults: Option<f64>,
+    read_bytes: Option<f64>,
+}
+
+/// The major faults of this process: field 12 of /proc/self/stat. The name
+/// of the process is in brackets and can hold spaces, so the fields are
+/// counted from the last bracket.
+fn major_faults() -> Option<u64> {
+    let t = text("/proc/self/stat")?;
+    let rest = &t[t.rfind(')')? + 1..];
+    // The first field after the bracket is field 3.
+    rest.split_whitespace().nth(12 - 3)?.parse().ok()
+}
+
+/// The bytes that this process read from storage: `read_bytes` of /proc/self/io.
+fn storage_read_bytes() -> Option<u64> {
+    let t = text("/proc/self/io")?;
+    t.lines().find_map(|l| l.strip_prefix("read_bytes:")?.trim().parse().ok())
+}
+
+/// A number of a file of the cgroup, as text; None when the file is not there.
+fn cgroup_text(name: &str) -> Option<String> {
+    text(&format!("/sys/fs/cgroup/{name}")).map(|s| s.trim().to_string())
+}
+
+/// The value of a key of /sys/fs/cgroup/memory.stat.
+fn cgroup_stat(key: &str) -> Option<u64> {
+    let t = text("/sys/fs/cgroup/memory.stat")?;
+    t.lines().find_map(|l| l.strip_prefix(key)?.trim().parse().ok())
+}
+
+/// The MemAvailable bytes of /proc/meminfo.
+fn mem_available() -> Option<u64> {
+    let t = text("/proc/meminfo")?;
+    let line = t.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
 }
 
 /// Looks up the ids, checks each answer, gives the values per lookup.
 fn pass(l: &mut dyn Layout, sh: &Shared, ids: &[Want]) -> Pass {
     let before = l.counts(sh);
+    let (faults0, bytes0) = (major_faults(), storage_read_bytes());
     let t = Instant::now();
     for (id, want) in ids {
         let got = l.find(sh, id);
@@ -390,12 +435,16 @@ fn pass(l: &mut dyn Layout, sh: &Shared, ids: &[Want]) -> Pass {
         }
     }
     let ns = t.elapsed().as_nanos() as f64;
+    let (faults1, bytes1) = (major_faults(), storage_read_bytes());
     let after = l.counts(sh);
     let n = ids.len() as f64;
+    let per = |a: Option<u64>, b: Option<u64>| a.zip(b).map(|(a, b)| b.saturating_sub(a) as f64 / n);
     Pass {
         ns: ns / n,
         reads: (after.0 - before.0) as f64 / n,
         runs: after.1.zip(before.1).map(|(a, b)| (a - b) as f64 / n),
+        major_faults: per(faults0, faults1),
+        read_bytes: per(bytes0, bytes1),
     }
 }
 
@@ -451,6 +500,7 @@ pub(crate) fn main(args: Vec<String>) {
     let _ = WORK.set(tmp.path().to_path_buf());
 
     let load_before = load();
+    let available = mem_available();
     let files = Arc::new(Files::new(tmp.path()));
     let scratch: Arc<dyn Scratch> = files.clone();
     let cache = Arc::new(PageCache::new(a.cache));
@@ -489,7 +539,8 @@ pub(crate) fn main(args: Vec<String>) {
         .map(|name| -> Box<dyn Layout> {
             match name.as_str() {
                 "current" => Box::new(Current),
-                "mapped" => Box::new(Mapped::new(&sh)),
+                "mapped" => Box::new(Mapped::new("mapped", false, &sh)),
+                "mapped-checked" => Box::new(Mapped::new("mapped-checked", true, &sh)),
                 other => die(&format!("unknown layout {other}")),
             }
         })
@@ -518,7 +569,10 @@ pub(crate) fn main(args: Vec<String>) {
                     p.reads,
                     p.runs.map_or("-".to_string(), |r| format!("{r:.3}"))
                 );
-                records[i].push(json!({"pass": k, "order": pos, "kind": kind, "ns": p.ns, "reads": p.reads, "runs_checked": p.runs}));
+                records[i].push(json!({
+                    "pass": k, "order": pos, "kind": kind, "ns": p.ns, "reads": p.reads, "runs_checked": p.runs,
+                    "major_faults": p.major_faults, "read_bytes": p.read_bytes,
+                }));
             }
             last_heap[i] = CUR.load(Relaxed);
         }
@@ -556,12 +610,24 @@ pub(crate) fn main(args: Vec<String>) {
         }));
     }
     let load_after = load();
+    let heap_peak = PEAK.load(Relaxed).saturating_sub(base);
+    // Read after the last pass of all layouts.
+    let cgroup = json!({
+        "memory_max": cgroup_text("memory.max"),
+        "memory_peak": cgroup_text("memory.peak"),
+        "after_passes": {"anon": cgroup_stat("anon "), "file": cgroup_stat("file ")},
+    });
+    let exe_bytes = std::env::current_exe().and_then(fs::metadata).map(|m| m.len()).ok();
 
     let out = json!({
         "mode": "layouts",
         "commit": commit(),
         "machine": machine(),
         "load": {"before": load_before, "after": load_after},
+        "mem_available": available,
+        "cgroup": cgroup,
+        "heap_peak": heap_peak,
+        "exe_bytes": exe_bytes,
         "args": {"ids": n, "in_ram": a.in_ram, "cache": a.cache, "lookups": a.lookups, "passes": a.passes, "layouts": a.layouts},
         "build": {
             "ms": build_ms,

@@ -12,3 +12,4 @@ storage = { path = "../../crates/storage" }
 tempfile.workspace = true
 serde_json.workspace = true
 libc.workspace = true
+blake3.workspace = true
