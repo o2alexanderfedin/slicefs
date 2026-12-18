@@ -5,16 +5,16 @@ milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 62
 current_phase_name: Chunk-index layout measurement
 status: executing
-stopped_at: Completed 62-03-PLAN.md
-last_updated: "2026-12-18T10:04:21.676Z"
+stopped_at: Completed 62-04-PLAN.md
+last_updated: "2026-12-18T10:22:18.666Z"
 last_activity: 2026-12-18
 last_activity_desc: Phase 62 execution started
-state_head: 8a49b79bfee029a68845838576b3aa0facb29dfd
+state_head: d4d3ceb75c16940e2a84da07db710db1bac57946
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 6
-  completed_plans: 3
+  completed_plans: 4
   percent: 0
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 62 (Chunk-index layout measurement) — EXECUTING
-Plan: 4 of 6
+Plan: 5 of 6
 Status: Ready to execute
 Last activity: 2026-12-18 — Phase 62 execution started
 
@@ -99,6 +99,7 @@ Last activity: 2026-12-18 — Phase 62 execution started
 | Phase 62 P01 | 16min | 3 tasks | 11 files |
 | Phase 62 P02 | 30min | 2 tasks | 6 files |
 | Phase 62 P03 | 20min | 2 tasks | 2 files |
+| Phase 62 P04 | 11min | 3 tasks | 10 files |
 
 ## Accumulated Context
 
@@ -187,6 +188,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 62]: Mapped layouts get their heap from the heap after the build plus table heap (cache empty); current from the live heap after its last pass
 - [Phase 62]: 100M host feasibility run: 402 s, 62 GB written, 5.6 GB live files, 2.2 MB heap after build; IDX-01 stays open until plans 62-03/05/06
 - [Phase 62]: IDX-02 not marked complete by 62-02: bench part only; runs (62-05) and doc (62-06) come later
+- [Phase 62]: 62-04: IDX-03 not marked complete; bench part only, runs (62-05) and doc (62-06) come later
 
 ### Pending Todos
 
@@ -278,8 +280,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-18T10:04:21.601Z
-Stopped at: Completed 62-03-PLAN.md
+Last session: 2026-12-18T10:22:18.598Z
+Stopped at: Completed 62-04-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
