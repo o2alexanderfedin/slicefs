@@ -13,10 +13,10 @@ affects: [57-05, 57-06, 57-08, 57-09, 57-10, 57-11]
 actuals:
   tokens: 13200
   tasks: 2
-  commits: 2
+  commits: 4
 
 plan_head_before: cef1ca9177ecd7e872da4c02f1589c4bfbc2af31
-plan_head_after: 4a306b23af4cec353df2f125ae80e640ba29c294
+plan_head_after: d486b4edec4f880322fad544e43c5345bb0fd455
 
 key-files:
   created:
@@ -35,7 +35,7 @@ requirements-completed: []
 
 ## Accomplishments
 
-- `docs/design/store-index.md` (commit a0a2946d, probe facts added in 4a306b23): why, the six rules, the shared proposal, layouts A/B/C with derived sizes and costs at 5,037 / 10M / 100M / 1B ids, the 18 Phase 62 rows copied whole from `chunk-store.md`, D1-D14 with the one-way column, the old-binary table, the probe, the rehash rules.
+- `docs/design/store-index.md` (commits a0a2946d, 4a306b23 and the commit after it): why, the six rules, the shared proposal, layouts A/B/C with derived sizes and costs at 5,037 / 10M / 100M / 1B ids, the 18 Phase 62 rows copied whole from `chunk-store.md`, D1-D14 with the one-way column, the old-binary table, the probe, the rehash rules.
 - `scripts/docker-linux-test/old-binaries.sh` and `run.sh old-binaries` (commit 4a306b23): host download with a fail-closed `SHA256SUMS` check (exactly one line, must match), then the script in Docker with its own `timeout`s.
 - No file under `crates/` or `vendor/` changed (guard prints `guard-present` after each task).
 
