@@ -44,6 +44,7 @@ use storage_engine::index::{Index, INDEX_LOOKUP_MARGIN, INDEX_RAM_MARGIN};
 use storage_engine::{object_id, Loc, ObjectId};
 
 mod layouts;
+mod mapped;
 
 /// Live heap bytes and their most since the last base.
 pub(crate) static CUR: AtomicUsize = AtomicUsize::new(0);

@@ -1422,6 +1422,7 @@ dependencies = [
 name = "index-bench"
 version = "2.7.0"
 dependencies = [
+ "libc",
  "serde_json",
  "storage",
  "storage-engine",

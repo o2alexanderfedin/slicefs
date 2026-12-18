@@ -16,7 +16,12 @@
 //! checked: a wrong answer exits 1.
 //!
 //! Layouts: `current` is the engine index (filter parts and fence pages are
-//! read with pread into the page cache, blocks with pread).
+//! read with pread into the page cache, blocks with pread). `mapped` is
+//! option 2 of #110: filter parts, fence pages and blocks are read in place
+//! from a read-only map of the same run files (`mapped.rs`), with no copy into
+//! the heap. For `mapped` the reads of a pass are the filter parts, fence pages
+//! and blocks that a lookup touches, and the runs checked are the runs whose
+//! filter it read.
 //!
 //! Output lines:
 //!
@@ -31,6 +36,7 @@
 //! its passes. The byte counts and the counts of reads are exact; the ns
 //! values depend on the load of the machine.
 
+use crate::mapped::{Map, MappedRun, RunLayout, Stat};
 use crate::{bad, commit, id, loc, num, CUR, PEAK};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -46,7 +52,7 @@ use storage_engine::index::{self, PageCache, Runs};
 use storage_engine::{Loc, ObjectId, Tuning};
 
 /// The layouts that the mode knows, in the order of `--layouts all`.
-const KNOWN: [&str; 1] = ["current"];
+const KNOWN: [&str; 2] = ["current", "mapped"];
 
 /// The work folder, so that a failure can remove it.
 static WORK: OnceLock<PathBuf> = OnceLock::new();
@@ -230,9 +236,23 @@ trait Layout {
     fn table_heap(&self) -> usize {
         0
     }
-    /// The bytes that the layout reads in place from a map.
+    /// True when lookups fill the page cache of the index.
+    fn uses_cache(&self) -> bool {
+        false
+    }
+    /// The bytes of the side regions (filter parts and fence pages) that the
+    /// layout reads in place from a map.
     fn mapped(&self) -> u64 {
         0
+    }
+    /// All bytes of the mapped files.
+    fn mapped_total(&self) -> u64 {
+        0
+    }
+    /// The resident bytes of the side region and of the data region, by
+    /// `mincore`; null when the layout has no map.
+    fn resident(&self) -> Value {
+        Value::Null
     }
 }
 
@@ -254,6 +274,99 @@ impl Layout for Current {
 
     fn counts(&self, sh: &Shared) -> (u64, Option<u64>) {
         (sh.files.reads.load(Relaxed), None)
+    }
+
+    fn uses_cache(&self) -> bool {
+        true
+    }
+}
+
+/// Option 2: the runs are read in place from maps of their files, newest
+/// run first, as `index::find` does.
+struct Mapped {
+    runs: Vec<MappedRun<Map>>,
+    stat: Stat,
+    table_heap: usize,
+}
+
+/// The run files and the runs of the index, paired by size. A run file has
+/// the length that the layout gives for the count of its run; a mismatch ends
+/// the run.
+fn pair(sh: &Shared) -> Vec<MappedRun<Map>> {
+    let mut live = sh.files.live();
+    live.sort_by_key(|f| std::cmp::Reverse(f.2));
+    let mut counts: Vec<u64> = sh.runs.iter().map(|r| r.count()).collect();
+    counts.sort_by_key(|c| std::cmp::Reverse(*c));
+    fn no_match(why: String) -> ! {
+        die(&format!("the copied run layout of mapped.rs no longer matches index.rs: {why}"))
+    }
+    if live.len() != counts.len() {
+        no_match(format!("{} files and {} runs", live.len(), counts.len()));
+    }
+    live.iter()
+        .zip(&counts)
+        .map(|((name, path, len), &count)| {
+            let layout = RunLayout::new(count);
+            if layout.len != *len {
+                no_match(format!("{name} has {len} bytes, the layout of {count} entries has {}", layout.len));
+            }
+            let src = Map::open(path, *len).unwrap_or_else(|e| die(&format!("map: {e}")));
+            MappedRun { layout, src }
+        })
+        .collect()
+}
+
+impl Mapped {
+    fn new(sh: &Shared) -> Self {
+        let before = CUR.load(Relaxed);
+        let runs = pair(sh);
+        let table_heap = CUR.load(Relaxed).saturating_sub(before);
+        Mapped { runs, stat: Stat::default(), table_heap }
+    }
+}
+
+impl Layout for Mapped {
+    fn name(&self) -> &'static str {
+        "mapped"
+    }
+
+    fn find(&mut self, sh: &Shared, id: &ObjectId) -> Option<Loc> {
+        if let Some(l) = sh.map.get(id) {
+            return Some(*l);
+        }
+        for r in self.runs.iter().rev() {
+            self.stat.runs += 1;
+            if let Some(l) = r.find(id, &mut self.stat) {
+                return Some(l);
+            }
+        }
+        None
+    }
+
+    fn counts(&self, _sh: &Shared) -> (u64, Option<u64>) {
+        (self.stat.pages, Some(self.stat.runs))
+    }
+
+    fn table_heap(&self) -> usize {
+        self.table_heap
+    }
+
+    fn mapped(&self) -> u64 {
+        self.runs.iter().map(|r| r.layout.side_bytes()).sum()
+    }
+
+    fn mapped_total(&self) -> u64 {
+        self.runs.iter().map(|r| r.layout.len).sum()
+    }
+
+    fn resident(&self) -> Value {
+        let (mut side, mut data) = (0, 0);
+        for r in &self.runs {
+            let (d, s) = r.src.resident(r.layout.data_bytes()).unwrap_or_else(|e| die(&e));
+            side += s;
+            data += d;
+        }
+        json!({"side": side, "data": data})
     }
 }
 
@@ -358,6 +471,9 @@ pub(crate) fn main(args: Vec<String>) {
     let heap_after = CUR.load(Relaxed).saturating_sub(base);
     let live = files.live();
     let file_bytes: u64 = live.iter().map(|f| f.2).sum();
+    let run_layouts: Vec<RunLayout> = sh.runs.iter().map(|r| RunLayout::new(r.count())).collect();
+    let side_bytes: u64 = run_layouts.iter().map(RunLayout::side_bytes).sum();
+    let data_bytes: u64 = run_layouts.iter().map(RunLayout::data_bytes).sum();
     let bytes_written = files.written.load(Relaxed);
     println!(
         "build ids={n} in_ram={} cache={} ms={build_ms} runs={} files={} file_bytes={file_bytes} bytes_written={bytes_written} heap_after={heap_after}",
@@ -373,6 +489,7 @@ pub(crate) fn main(args: Vec<String>) {
         .map(|name| -> Box<dyn Layout> {
             match name.as_str() {
                 "current" => Box::new(Current),
+                "mapped" => Box::new(Mapped::new(&sh)),
                 other => die(&format!("unknown layout {other}")),
             }
         })
@@ -395,10 +512,11 @@ pub(crate) fn main(args: Vec<String>) {
             for (kind, ids) in [("hit", &hits), ("miss", &misses)] {
                 let p = pass(layouts[i].as_mut(), &sh, ids);
                 println!(
-                    "pass layout={} pass={k} order={pos} kind={kind} ns_per_op={:.1} reads_per_op={:.3}",
+                    "pass layout={} pass={k} order={pos} kind={kind} ns_per_op={:.1} reads_per_op={:.3} runs_checked={}",
                     layouts[i].name(),
                     p.ns,
-                    p.reads
+                    p.reads,
+                    p.runs.map_or("-".to_string(), |r| format!("{r:.3}"))
                 );
                 records[i].push(json!({"pass": k, "order": pos, "kind": kind, "ns": p.ns, "reads": p.reads, "runs_checked": p.runs}));
             }
@@ -406,12 +524,19 @@ pub(crate) fn main(args: Vec<String>) {
         }
     }
 
-    // The heap of a layout: the live heap after its last pass, less the base
-    // and the tables of the other layouts.
+    // The heap of a layout that fills the page cache: the live heap after its
+    // last pass, less the base and the tables of the layouts. The heap of the
+    // others: the heap after the build, when the cache is empty, and their
+    // tables.
     let tables: usize = layouts.iter().map(|l| l.table_heap()).sum();
     let mut out_layouts = Vec::new();
     for (i, l) in layouts.iter().enumerate() {
-        let heap = last_heap[i].saturating_sub(base).saturating_sub(tables) + l.table_heap();
+        // The resident bytes come after the heap numbers: the query allocates.
+        let heap = if l.uses_cache() {
+            last_heap[i].saturating_sub(base).saturating_sub(tables)
+        } else {
+            heap_after + l.table_heap()
+        };
         let mapped = l.mapped();
         println!(
             "ram layout={} heap={heap} heap_per_id={:.3} mapped={mapped} mapped_per_id={:.3}",
@@ -425,7 +550,8 @@ pub(crate) fn main(args: Vec<String>) {
             "heap_per_id": heap as f64 / n as f64,
             "mapped": mapped,
             "mapped_per_id": mapped as f64 / n as f64,
-            "resident": Value::Null,
+            "mapped_total": l.mapped_total(),
+            "resident": l.resident(),
             "passes": records[i],
         }));
     }
@@ -443,6 +569,8 @@ pub(crate) fn main(args: Vec<String>) {
             "files": live.len(),
             "file_bytes": file_bytes,
             "bytes_written": bytes_written,
+            "side_bytes": side_bytes,
+            "data_bytes": data_bytes,
             "heap_after": heap_after,
         },
         "layouts": out_layouts,

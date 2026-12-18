@@ -59,3 +59,26 @@ fn an_unknown_layout_exits_1() {
     let (code, _) = run(&["layouts", "--ids", "2000", "--layouts", "nosuch", "--json", p(&json)]);
     assert_eq!(code, 1);
 }
+
+#[test]
+fn mapped_answers_from_the_same_files_and_the_passes_are_interleaved() {
+    let v = small("current,mapped", "2");
+    let runs = v["build"]["runs"].as_f64().expect("runs");
+    let current = layout(&v, "current");
+    let mapped = layout(&v, "mapped");
+    assert!(mapped["mapped"].as_u64().expect("mapped") > 0, "{v}");
+    assert!(mapped["resident"]["side"].is_u64(), "{v}");
+    assert!(v["build"]["side_bytes"].as_u64().expect("side") > 0, "{v}");
+    // A miss checks every run.
+    let miss: Vec<_> = mapped["passes"].as_array().expect("passes").iter().filter(|p| p["kind"] == "miss").collect();
+    assert_eq!(miss.len(), 2);
+    for p in miss {
+        assert_eq!(p["runs_checked"].as_f64(), Some(runs), "{p}");
+    }
+    // Round 1: current, then mapped. Round 2: the reverse.
+    let order = |l: &serde_json::Value, pass: u64| {
+        l["passes"].as_array().expect("passes").iter().find(|p| p["pass"] == pass).expect("pass")["order"].as_u64().expect("order")
+    };
+    assert_eq!((order(current, 1), order(mapped, 1)), (0, 1), "{v}");
+    assert_eq!((order(current, 2), order(mapped, 2)), (1, 0), "{v}");
+}
