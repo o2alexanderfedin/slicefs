@@ -69,17 +69,21 @@ FLAGS_PROGRAM = {
     "--hostname": "docker",  # docker run
     "--propagation": "unshare",
     # The scripts of scripts/bench/vs-direct (the report slicefs-vs-direct-disk.md).
-    "--quick": ("run-all.sh", "run-linux.sh", "run-macos.sh", "linux-in.sh"),
-    "--rounds": ("run-all.sh", "run-linux.sh", "run-macos.sh", "linux-in.sh"),
+    "--quick": ("run-all.sh", "run-linux.sh", "run-macos.sh", "linux-in.sh", "images-in.sh"),
+    "--rounds": ("run-all.sh", "run-linux.sh", "run-macos.sh", "linux-in.sh", "images-in.sh"),
     "--data": ("run-macos.sh",),
     "--raw": ("run-linux.sh", "run-macos.sh"),
     "--work": ("run-linux.sh", "run-macos.sh"),
     "--check": ("make-report.py",),
+    # The scripts of scripts/bench/orbstack-images (the report orbstack-images-on-slicefs.md).
+    "--part": ("run-all.sh", "run-linux.sh", "linux-in.sh", "images-in.sh"),
+    "--keep-volume": ("run-all.sh", "run-linux.sh"),
+    "--remove-pulled": ("run-all.sh",),
 }
 # A command word: a program name at the start or after a space or a shell
 # operator; `o2alexanderfedin/slicefs` and `slicefs-fusetest` are not one.
-COMMAND = re.compile(r"(?:^|(?<=[\s;|&(]))(?:scripts/bench/vs-direct/)?"
-                     r"(slicefs|gh|tar|docker|unshare|run-all\.sh|run-linux\.sh|run-macos\.sh|linux-in\.sh|make-report\.py)(?=\s|$)")
+COMMAND = re.compile(r"(?:^|(?<=[\s;|&(]))(?:scripts/bench/(?:vs-direct|orbstack-images)/)?"
+                     r"(slicefs|gh|tar|docker|unshare|run-all\.sh|run-linux\.sh|run-macos\.sh|linux-in\.sh|images-in\.sh|make-report\.py)(?=\s|$)")
 
 FENCE = re.compile(r"^\s*(```|~~~)")
 SPAN = re.compile(r"`([^`\n]+)`")

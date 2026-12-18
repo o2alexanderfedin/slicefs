@@ -1,0 +1,119 @@
+== run-all.sh date=2026-12-17T23:08:03Z
+COMMIT 5dde158a
+CMD scripts/bench/orbstack-images/run-all.sh --keep-volume
+HOSTOS Darwin 25.2.0 26.2 arch=x86_64 cpus=32
+DOCKER server=29.8.2 os=OrbStack kernel=7.2.12-orbstack-00394-gbecdd6130068 ncpu=32 mem=16837259264 driver=overlayfs arch=x86_64
+DOCKER storage:  Storage Driver: overlayfs driver-type: io.containerd.snapshotter.v1 
+IMAGE key=debian-bookworm image=debian:bookworm id=sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75 arch=amd64 roles=qic repodigest=debian@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75 note=base: Debian 12
+PULLED python:3.12-bookworm
+IMAGE key=python-3.12-bookworm image=python:3.12-bookworm id=sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7 arch=amd64 roles=ir repodigest=python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7 note=Debian 12 + build tools + Python 3.12
+PULLED python:3.13-bookworm
+IMAGE key=python-3.13-bookworm image=python:3.13-bookworm id=sha256:24350ce1cdf71fde4eb3d42047cb2e822b461d9ec32308138e0fec7d450c4135 arch=amd64 roles=- repodigest=python@sha256:24350ce1cdf71fde4eb3d42047cb2e822b461d9ec32308138e0fec7d450c4135 note=version N+1 of the image before
+PULLED node:lts-bookworm
+IMAGE key=node-lts-bookworm image=node:lts-bookworm id=sha256:004bcd5f996f4775dd5b51b28043caed30a246c4f4f4037dd4b4de32187220d4 arch=amd64 roles=r repodigest=node@sha256:004bcd5f996f4775dd5b51b28043caed30a246c4f4f4037dd4b4de32187220d4 note=Debian 12 + build tools + Node.js
+PULLED golang:bookworm
+IMAGE key=golang-bookworm image=golang:bookworm id=sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f arch=amd64 roles=- repodigest=golang@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f note=Debian 12 + build tools + Go
+IMAGE key=rust-1.100-bookworm image=rust:1.100.0-bookworm id=sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 arch=amd64 roles=- repodigest=rust@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 note=Debian 12 + build tools + Rust
+IMAGE key=slicefs-fusetest image=slicefs-fusetest:latest id=sha256:52bd4d7102c40a2390ff1111a627b7f37460c8c0dd898f3fa0e98bcfe6845959 arch=amd64 roles=- repodigest=slicefs-fusetest@sha256:52bd4d7102c40a2390ff1111a627b7f37460c8c0dd898f3fa0e98bcfe6845959 note=local: built FROM the Rust image before
+IMAGE key=debian-bookworm-slim image=debian:bookworm-slim id=sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e arch=amd64 roles=- repodigest=debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e note=base: Debian 12 slim
+IMAGE key=python-3.12-slim image=python:3.12-slim id=sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159 arch=amd64 roles=- repodigest=python@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159 note=Debian 12 slim + Python 3.12: same Python, other base
+PULLED postgres:17-bookworm
+IMAGE key=postgres-17-bookworm image=postgres:17-bookworm id=sha256:d37cf83f425854e3332fe14def56d7f1562ee512fe7b7888b9754e3b62d32a85 arch=amd64 roles=- repodigest=postgres@sha256:d37cf83f425854e3332fe14def56d7f1562ee512fe7b7888b9754e3b62d32a85 note=Debian 12 slim + PostgreSQL
+IMAGE key=ubuntu-22.04 image=ubuntu:22.04 id=sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f arch=amd64 roles=qc repodigest=ubuntu@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f note=base: Ubuntu 22.04
+IMAGE key=alpine-3 image=alpine:3 id=sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc arch=amd64 roles=qc repodigest=alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc note=base: Alpine
+IMAGE key=alpine-3.20 image=alpine:3.20 id=sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc arch=amd64 roles=- repodigest=alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc note=older Alpine
+IMAGE key=alpine-latest image=alpine:latest id=sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf arch=amd64 roles=- repodigest=alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf note=Alpine, other tag
+IMAGE key=curl-8.11.1 image=curlimages/curl:8.11.1 id=sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69 arch=amd64 roles=- repodigest=curlimages/curl@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69 note=Alpine + curl
+IMAGE key=aws-cli image=amazon/aws-cli:latest id=sha256:a78e90514d530c381797ce712a684c3213a0ef12b984837891041aa35766fd49 arch=amd64 roles=- repodigest=amazon/aws-cli@sha256:a78e90514d530c381797ce712a684c3213a0ef12b984837891041aa35766fd49 note=Amazon Linux + AWS CLI
+IMAGE key=rustfs-1.0.7 image=rustfs/rustfs:1.0.7 id=sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c arch=amd64 roles=- repodigest=rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c note=an S3 server
+IMAGE key=shellcheck image=koalaman/shellcheck:stable id=sha256:c9a9cafadb136460fb5a362f6d111427486be1762adb3493d80a56a53c1cc00f arch=amd64 roles=- repodigest=koalaman/shellcheck@sha256:c9a9cafadb136460fb5a362f6d111427486be1762adb3493d80a56a53c1cc00f note=one static binary
+IMAGE key=actionlint image=rhysd/actionlint:latest id=sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 arch=amd64 roles=- repodigest=rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 note=Alpine + one binary
+IMAGE key=hello-world image=hello-world:latest id=sha256:11a3eb1597e864c51b3f56733cb2e8a90bf0c284bfc05f9444d81c558bc848aa arch=amd64 roles=- repodigest=hello-world@sha256:11a3eb1597e864c51b3f56733cb2e8a90bf0c284bfc05f9444d81c558bc848aa note=one tiny binary
+IMAGE key=slicefs-release-bench image=slicefs-release-bench:latest id=sha256:d55d2fc72aa14090d5adb9aaec353b506d9903f1ecda0762b3d84796e874ff64 arch=amd64 roles=- repodigest=slicefs-release-bench@sha256:d55d2fc72aa14090d5adb9aaec353b506d9903f1ecda0762b3d84796e874ff64 note=local SliceFS image
+IMAGE key=slicefs-release-smoke-debian image=slicefs-release-smoke-debian:latest id=sha256:bff03f556a25f7eca012d4060389a02e00df021a675d0abaa439a690f1f540dd arch=amd64 roles=- repodigest=slicefs-release-smoke-debian@sha256:bff03f556a25f7eca012d4060389a02e00df021a675d0abaa439a690f1f540dd note=local SliceFS image on Debian
+IMAGE key=slicefs-release-smoke-alpine image=slicefs-release-smoke-alpine:latest id=sha256:31aa083d76c968374bd5957239999449a4efc57d23153e2c2d5ea34f3fdeeb9d arch=amd64 roles=- repodigest=slicefs-release-smoke-alpine@sha256:31aa083d76c968374bd5957239999449a4efc57d23153e2c2d5ea34f3fdeeb9d note=local SliceFS image on Alpine
+IMAGE key=slicefs-gcmem image=slicefs-gcmem:latest id=sha256:ba1299f55a98ec8128cff410489e4277b7ff04f203f134395db2f823af6bf2a9 arch=amd64 roles=- repodigest=slicefs-gcmem@sha256:ba1299f55a98ec8128cff410489e4277b7ff04f203f134395db2f823af6bf2a9 note=local test image
+IMAGE key=slicefs-powerloss image=slicefs-powerloss:latest id=sha256:383056505849dbfd2d999df2b334342efc508cc6f6d3678ad24ef982cb61df26 arch=amd64 roles=- repodigest=slicefs-powerloss@sha256:383056505849dbfd2d999df2b334342efc508cc6f6d3678ad24ef982cb61df26 note=local test image
+DOCKERDF key=node-lts-bookworm size=1.67GB shared=1.344GB unique=322MB
+DOCKERDF key=slicefs-powerloss size=2.38GB shared=2.217GB unique=163.7MB
+DOCKERDF key=postgres-17-bookworm size=683MB shared=113.7MB unique=568.9MB
+DOCKERDF key=ubuntu-22.04 size=118MB shared=0B unique=117.8MB
+DOCKERDF key=slicefs-release-bench size=251MB shared=113.7MB unique=136.9MB
+DOCKERDF key=slicefs-release-smoke-debian size=189MB shared=113.7MB unique=75.76MB
+DOCKERDF key=slicefs-release-smoke-alpine size=83.4MB shared=13.98MB unique=69.44MB
+DOCKERDF key=slicefs-gcmem size=3.28GB shared=3.282GB unique=2.459kB
+DOCKERDF key=slicefs-fusetest size=3.28GB shared=3.282GB unique=2.462kB
+DOCKERDF key=golang-bookworm size=1.24GB shared=512.4MB unique=730.7MB
+DOCKERDF key=python-3.13-bookworm size=1.49GB shared=1.344GB unique=145.7MB
+DOCKERDF key=python-3.12-bookworm size=1.48GB shared=1.344GB unique=140.4MB
+DOCKERDF key=alpine-3 size=14.1MB shared=13.98MB unique=88.03kB
+DOCKERDF key=shellcheck size=10.4MB shared=2B unique=10.39MB
+DOCKERDF key=aws-cli size=664MB shared=0B unique=664.2MB
+DOCKERDF key=rustfs-1.0.7 size=503MB shared=2B unique=503.3MB
+DOCKERDF key=rust-1.100-bookworm size=2.23GB shared=2.217GB unique=15.89MB
+DOCKERDF key=debian-bookworm size=391MB shared=180.8MB unique=210.6MB
+DOCKERDF key=debian-bookworm-slim size=116MB shared=113.7MB unique=2.362MB
+DOCKERDF key=alpine-latest size=14MB shared=13.92MB unique=88.02kB
+DOCKERDF key=python-3.12-slim size=178MB shared=176MB unique=2.184MB
+DOCKERDF key=alpine-3.20 size=13.2MB shared=0B unique=13.15MB
+DOCKERDF key=actionlint size=103MB shared=0B unique=102.6MB
+DOCKERDF key=hello-world size=21.8kB shared=0B unique=21.78kB
+DOCKERDF key=curl-8.11.1 size=33.3MB shared=0B unique=33.31MB
+CMD inner: scripts/docker-linux-test/run.sh cold-read scripts/bench/orbstack-images/images-in.sh /out --rounds 4 --part all
+LOAD host 23:17:37 { 89.64 65.93 51.94 }
+LOAD host 23:18:37 { 88.35 67.43 53.31 }
+LOAD host 23:19:37 { 62.05 63.97 52.99 }
+LOAD host 23:20:37 { 63.10 62.65 53.16 }
+LOAD host 23:21:37 { 50.61 59.60 52.69 }
+LOAD host 23:22:37 { 45.49 56.13 51.84 }
+LOAD host 23:23:37 { 47.77 54.47 51.49 }
+LOAD host 23:24:37 { 64.44 59.17 53.52 }
+LOAD host 23:25:37 { 47.66 55.20 52.41 }
+LOAD host 23:26:37 { 107.30 70.03 58.08 }
+LOAD host 23:27:37 { 88.06 73.69 60.42 }
+LOAD host 23:28:37 { 52.22 65.97 58.43 }
+LOAD host 23:29:37 { 56.51 64.26 58.28 }
+LOAD host 23:30:37 { 64.84 65.76 59.27 }
+LOAD host 23:31:37 { 64.86 64.61 59.23 }
+LOAD host 23:32:37 { 123.25 79.73 65.14 }
+LOAD host 23:33:37 { 75.64 73.77 63.89 }
+LOAD host 23:34:37 { 74.51 72.83 64.15 }
+LOAD host 23:35:37 { 89.52 77.02 66.28 }
+LOAD host 23:36:38 { 109.43 85.58 70.26 }
+LOAD host 23:37:38 { 132.62 97.12 75.63 }
+LOAD host 23:38:38 { 81.77 89.30 74.19 }
+LOAD host 23:39:38 { 121.03 99.23 78.91 }
+LOAD host 23:40:38 { 87.88 94.17 78.43 }
+LOAD host 23:41:38 { 78.92 90.52 78.15 }
+LOAD host 23:42:38 { 78.97 88.97 78.44 }
+LOAD host 23:43:38 { 82.58 87.45 78.54 }
+LOAD host 23:44:38 { 69.43 82.11 77.11 }
+LOAD host 23:45:38 { 61.22 77.77 75.84 }
+LOAD host 23:46:38 { 59.34 74.51 74.77 }
+LOAD host 23:47:38 { 54.78 70.65 73.32 }
+LOAD host 23:48:38 { 60.30 69.25 72.61 }
+LOAD host 23:49:38 { 95.16 76.36 74.95 }
+LOAD host 23:50:38 { 94.24 78.42 75.76 }
+LOAD host 23:51:38 { 73.27 75.36 74.80 }
+LOAD host 23:52:38 { 64.06 72.48 73.77 }
+LOAD host 23:53:38 { 60.73 70.10 72.80 }
+LOAD host 23:54:38 { 55.78 66.97 71.44 }
+LOAD host 23:55:38 { 59.37 65.95 70.75 }
+LOAD host 23:56:38 { 66.52 66.59 70.65 }
+LOAD host 23:57:38 { 72.83 68.65 71.15 }
+LOAD host 23:58:38 { 65.08 67.19 70.44 }
+LOAD host 23:59:39 { 66.40 67.40 70.31 }
+LOAD host 00:00:39 { 60.33 65.66 69.46 }
+LOAD host 00:01:39 { 61.45 64.89 68.91 }
+LOAD host 00:02:39 { 63.22 64.44 68.45 }
+LOAD host 00:03:39 { 70.12 65.64 68.59 }
+LOAD host 00:04:39 { 67.11 65.92 68.51 }
+LOAD host 00:05:39 { 60.94 64.30 67.72 }
+LOAD host 00:06:39 { 59.11 63.02 67.00 }
+LOAD host 00:07:39 { 56.95 61.07 65.97 }
+LOAD host 00:08:39 { 42.45 56.22 63.82 }
+LOAD host 00:09:39 { 35.43 51.62 61.58 }
+LOAD host 00:10:39 { 36.98 49.04 59.93 }
+LOAD host 00:11:39 { 35.21 46.36 58.19 }
+LOAD host 00:12:39 { 35.11 44.40 56.65 }
+EXIT run.sh rc=0 date=2026-12-18T00:12:41Z

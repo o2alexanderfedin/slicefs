@@ -1,0 +1,40 @@
+== images-in.sh commit=e30d7347 (code: 616afe3b) part=lowerread rounds=4 quick=0 date=2026-12-18T00:17:18Z
+HOST nproc=32 kernel=7.2.12-orbstack-00394-gbecdd6130068 mem_kib=16442636 load=1.45 1.75 1.85 1/789 28
+HOST slicefs=slicefs 2.7.0 store_profile=default(4/8/32) compression=default
+FS dir=/work type=overlayfs mount=overlay,overlay,rw,relatime,lowerdir=/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/20767/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19298/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19297/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19116/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19115/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/12029/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/12028/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10759/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10758/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10757/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10756/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10755/fs,upperdir=/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/20768/fs,workdir=/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/20768/work size=654G
+FS dir=/vol type=btrfs mount=/dev/vdb1[/docker/volumes/slicefs-orbimg-bench/_data],btrfs,,rw,noatime,nodatasum,nodatacow,ssd,discard,space_cache=v2,subvolid=256,subvol=/docker size=654G
+TOOLS tar (GNU tar) 1.34; x86_64
+== lowerread rounds=4 date=2026-12-18T00:17:18Z load=1.45
+ROW r=1 part=lowerread img=python-3.12-bookworm op=lower_cold side=plain files=24503 mib=964.3 sec=3.643 ccpu=3.762 dcpu=- hwm=- load=1.42
+ROW r=1 part=lowerread img=python-3.12-bookworm op=lower_warm side=plain files=24503 mib=964.3 sec=0.677 ccpu=0.726 dcpu=- hwm=- load=1.42
+ROW r=1 part=lowerread img=python-3.12-bookworm op=lower_cold side=slicefs files=24503 mib=964.3 sec=71.979 ccpu=4.796 dcpu=78.070 hwm=90 load=1.70
+ROW r=1 part=lowerread img=python-3.12-bookworm op=lower_warm side=slicefs files=24503 mib=964.3 sec=68.759 ccpu=4.143 dcpu=76.140 hwm=90 load=2.00
+ROW r=1 part=lowerread img=node-lts-bookworm op=lower_cold side=plain files=27168 mib=1100.3 sec=3.385 ccpu=3.513 dcpu=- hwm=- load=1.92
+ROW r=1 part=lowerread img=node-lts-bookworm op=lower_warm side=plain files=27168 mib=1100.3 sec=0.753 ccpu=0.814 dcpu=- hwm=- load=1.92
+ROW r=1 part=lowerread img=node-lts-bookworm op=lower_cold side=slicefs files=27168 mib=1100.3 sec=72.537 ccpu=5.285 dcpu=81.350 hwm=91 load=2.16
+ROW r=1 part=lowerread img=node-lts-bookworm op=lower_warm side=slicefs files=27168 mib=1100.3 sec=70.767 ccpu=4.617 dcpu=80.170 hwm=91 load=2.21
+ROW r=2 part=lowerread img=python-3.12-bookworm op=lower_cold side=slicefs files=24503 mib=964.3 sec=80.269 ccpu=5.343 dcpu=84.290 hwm=89 load=1.84
+ROW r=2 part=lowerread img=python-3.12-bookworm op=lower_warm side=slicefs files=24503 mib=964.3 sec=62.703 ccpu=3.865 dcpu=70.200 hwm=89 load=2.02
+ROW r=2 part=lowerread img=python-3.12-bookworm op=lower_cold side=plain files=24503 mib=964.3 sec=2.082 ccpu=2.186 dcpu=- hwm=- load=2.10
+ROW r=2 part=lowerread img=python-3.12-bookworm op=lower_warm side=plain files=24503 mib=964.3 sec=0.604 ccpu=0.648 dcpu=- hwm=- load=2.10
+ROW r=2 part=lowerread img=node-lts-bookworm op=lower_cold side=slicefs files=27168 mib=1100.3 sec=66.652 ccpu=4.643 dcpu=74.630 hwm=92 load=2.02
+ROW r=2 part=lowerread img=node-lts-bookworm op=lower_warm side=slicefs files=27168 mib=1100.3 sec=67.711 ccpu=4.229 dcpu=76.990 hwm=93 load=2.10
+ROW r=2 part=lowerread img=node-lts-bookworm op=lower_cold side=plain files=27168 mib=1100.3 sec=3.267 ccpu=3.387 dcpu=- hwm=- load=2.01
+ROW r=2 part=lowerread img=node-lts-bookworm op=lower_warm side=plain files=27168 mib=1100.3 sec=0.707 ccpu=0.768 dcpu=- hwm=- load=2.01
+ROW r=3 part=lowerread img=python-3.12-bookworm op=lower_cold side=plain files=24503 mib=964.3 sec=1.384 ccpu=1.474 dcpu=- hwm=- load=2.01
+ROW r=3 part=lowerread img=python-3.12-bookworm op=lower_warm side=plain files=24503 mib=964.3 sec=0.671 ccpu=0.724 dcpu=- hwm=- load=2.01
+ROW r=3 part=lowerread img=python-3.12-bookworm op=lower_cold side=slicefs files=24503 mib=964.3 sec=66.691 ccpu=4.434 dcpu=72.520 hwm=91 load=2.12
+ROW r=3 part=lowerread img=python-3.12-bookworm op=lower_warm side=slicefs files=24503 mib=964.3 sec=65.227 ccpu=4.048 dcpu=71.550 hwm=91 load=2.25
+ROW r=3 part=lowerread img=node-lts-bookworm op=lower_cold side=plain files=27168 mib=1100.3 sec=3.816 ccpu=3.959 dcpu=- hwm=- load=2.15
+ROW r=3 part=lowerread img=node-lts-bookworm op=lower_warm side=plain files=27168 mib=1100.3 sec=0.775 ccpu=0.836 dcpu=- hwm=- load=2.15
+ROW r=3 part=lowerread img=node-lts-bookworm op=lower_cold side=slicefs files=27168 mib=1100.3 sec=76.054 ccpu=5.312 dcpu=84.210 hwm=92 load=2.14
+ROW r=3 part=lowerread img=node-lts-bookworm op=lower_warm side=slicefs files=27168 mib=1100.3 sec=67.614 ccpu=4.609 dcpu=76.490 hwm=91 load=2.12
+ROW r=4 part=lowerread img=python-3.12-bookworm op=lower_cold side=slicefs files=24503 mib=964.3 sec=80.905 ccpu=5.256 dcpu=82.740 hwm=87 load=1.93
+ROW r=4 part=lowerread img=python-3.12-bookworm op=lower_warm side=slicefs files=24503 mib=964.3 sec=77.117 ccpu=4.913 dcpu=81.490 hwm=89 load=1.88
+ROW r=4 part=lowerread img=python-3.12-bookworm op=lower_cold side=plain files=24503 mib=964.3 sec=2.667 ccpu=2.775 dcpu=- hwm=- load=1.88
+ROW r=4 part=lowerread img=python-3.12-bookworm op=lower_warm side=plain files=24503 mib=964.3 sec=0.779 ccpu=0.843 dcpu=- hwm=- load=1.88
+ROW r=4 part=lowerread img=node-lts-bookworm op=lower_cold side=slicefs files=27168 mib=1100.3 sec=86.201 ccpu=5.988 dcpu=91.320 hwm=92 load=2.13
+ROW r=4 part=lowerread img=node-lts-bookworm op=lower_warm side=slicefs files=27168 mib=1100.3 sec=83.310 ccpu=5.968 dcpu=88.080 hwm=91 load=2.08
+ROW r=4 part=lowerread img=node-lts-bookworm op=lower_cold side=plain files=27168 mib=1100.3 sec=3.952 ccpu=4.111 dcpu=- hwm=- load=2.00
+ROW r=4 part=lowerread img=node-lts-bookworm op=lower_warm side=plain files=27168 mib=1100.3 sec=2.297 ccpu=2.357 dcpu=- hwm=- load=2.00
+done lowerread fails=0 load=2.00

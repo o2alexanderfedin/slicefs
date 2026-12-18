@@ -63,38 +63,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-drop() { sync; echo 3 > /proc/sys/vm/drop_caches; }
-ticks() { awk '{print $14+$15}' /proc/$1/stat; }
-load1() { cut -d' ' -f1 /proc/loadavg; }
-hwm() { awk '/^VmHWM/{print int($2/1024)}' /proc/$1/status 2>/dev/null || echo -; }
-reset_hwm() { echo 5 > /proc/$1/clear_refs 2>/dev/null; }
-kib() { du -sk "$1" | cut -f1; }
+# The shared helpers: drop, ticks, load1, hwm, reset_hwm, kib, mount_with,
+# unmount_at, timed, trace_on, trace_off, fold.
+. "$(dirname "$0")/../lib-linux.sh"
 
 # mount_at <mnt> [extra mount args]: a fresh daemon, pid in P (60 s bound).
-mount_at() {
-  M=$1; shift; mkdir -p "$M"
-  $B --branch bench mount "$@" --store $R/s/store "$M" </dev/null >/tmp/mount.log 2>&1 & P=$!
-  for _ in $(seq 120); do mountpoint -q "$M" && return 0; kill -0 $P 2>/dev/null || break; sleep 0.5; done
-  mountpoint -q "$M" || { tail -3 /tmp/mount.log; return 1; }
-}
-# unmount_at: unmount M, wait at most 60 s for P; else kill -9 P. Sets USEC.
-unmount_at() {
-  local a=$SECONDS t
-  t=$( { TIMEFORMAT='%3R'; time { timeout 60 $B unmount "$M" >/dev/null 2>&1 || fusermount -u "$M" 2>/dev/null; }; } 2>&1 )
-  for _ in $(seq 120); do kill -0 $P 2>/dev/null || break; sleep 0.5; done
-  USEC=$t
-  if kill -0 $P 2>/dev/null; then kill -9 $P 2>/dev/null; wait $P 2>/dev/null; P=; return 1; fi
-  wait $P 2>/dev/null; P=; : $a; return 0
-}
+mount_at() { local m=$1; shift; mount_with "$m" --branch bench mount "$@" --store $R/s/store "$m"; }
 
-# timed <cmd ...>: run under the time keyword; sets SEC and CCPU (client
-# user + sys seconds, children included).
-timed() {
-  local t
-  t=$( { TIMEFORMAT='%3R %3U %3S'; time "$@" >/dev/null 2>/tmp/timed.err; } 2>&1 ) || { cat /tmp/timed.err; return 1; }
-  set -- $t
-  SEC=$1; CCPU=$(awk -v u=$2 -v s=$3 'BEGIN{printf "%.3f", u+s}')
-}
 ddw() { dd if="$1" of="$2" bs=1M conv=fsync status=none; }
 ddo() { dd if="$1" of="$2" bs=1M conv=notrunc,fsync status=none; }
 ddr() { dd if="$1" of=/dev/null bs=1M status=none; }
@@ -243,27 +218,6 @@ timing() {
 }
 
 # ---- profile runs: strace -c -w and perf, separate from the timing rows -------
-SP=
-trace_on() { # $1 = kind (strace|perf), $2 = name
-  case $1 in
-    strace) strace -f -c -w -o "/tmp/st.$2" -p "$P" 2>/tmp/st.err & SP=$! ;;
-    perf) perf record -q -F 499 --call-graph dwarf,16384 -p "$P" -o "/tmp/pf.$2" 2>/tmp/pf.err & SP=$! ;;
-  esac
-  sleep 2
-}
-trace_off() {
-  kill -INT $SP 2>/dev/null
-  for _ in $(seq 240); do kill -0 $SP 2>/dev/null || break; sleep 0.25; done
-  kill -0 $SP 2>/dev/null && kill -9 $SP 2>/dev/null
-  wait $SP 2>/dev/null; SP=
-}
-# fold: perf stacks to "root;...;leaf count" lines.
-fold() {
-  perf script -i "$1" -F ip,sym --no-inline 2>/dev/null | awk '
-    /^[^ \t]/ || /^$/ { if (n) { s=f[n]; for (i=n-1;i>=1;i--) s=s";"f[i]; c[s]++ } n=0; next }
-    { sub(/^[ \t]+[0-9a-f]+ /, ""); sub(/\+0x[0-9a-f]+$/, ""); if ($0 == "") $0="[unknown]"; f[++n]=$0 }
-    END { if (n) { s=f[n]; for (i=n-1;i>=1;i--) s=s";"f[i]; c[s]++ } for (k in c) print k, c[k] }'
-}
 report_trace() { # $1 kind, $2 name, $3 units, $4 unit name
   if [ "$1" = strace ]; then
     echo "--- strace -f -c -w name=$2 units=$3 unit=$4"

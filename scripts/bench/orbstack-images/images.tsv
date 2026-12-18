@@ -1,0 +1,37 @@
+# images.tsv: the images of the benchmark, in the order they go into the stores.
+# Columns (tab-separated): key, image, roles, note.
+#   key    a short name for files (letters, digits, . and - only)
+#   roles  q = also in --quick; i = import timing; r = read path (overlay lower);
+#          c = content check (diff -r against the plain dir, on the live mount
+#          and again after a new mount; the images with r are checked too)
+#   note   why the image is in the set (shown in the report)
+# Public images are pulled when they are not present; local images must be present.
+# Left out on purpose: the image of the lab container, a local image of unknown
+# origin, the two elfconv images (6 GB each, time budget), the images of CI
+# runners, and ubuntu:24.04 (only its arm64 content is present; all other images are amd64).
+# All images are used as linux/amd64.
+debian-bookworm	debian:bookworm	qic	base: Debian 12
+python-3.12-bookworm	python:3.12-bookworm	ir	Debian 12 + build tools + Python 3.12
+python-3.13-bookworm	python:3.13-bookworm	-	version N+1 of the image before
+node-lts-bookworm	node:lts-bookworm	r	Debian 12 + build tools + Node.js
+golang-bookworm	golang:bookworm	-	Debian 12 + build tools + Go
+rust-1.100-bookworm	rust:1.100.0-bookworm	-	Debian 12 + build tools + Rust
+slicefs-fusetest	slicefs-fusetest:latest	-	local: built FROM the Rust image before
+debian-bookworm-slim	debian:bookworm-slim	-	base: Debian 12 slim
+python-3.12-slim	python:3.12-slim	-	Debian 12 slim + Python 3.12: same Python, other base
+postgres-17-bookworm	postgres:17-bookworm	-	Debian 12 slim + PostgreSQL
+ubuntu-22.04	ubuntu:22.04	qc	base: Ubuntu 22.04
+alpine-3	alpine:3	qc	base: Alpine
+alpine-3.20	alpine:3.20	-	older Alpine
+alpine-latest	alpine:latest	-	Alpine, other tag
+curl-8.11.1	curlimages/curl:8.11.1	-	Alpine + curl
+aws-cli	amazon/aws-cli:latest	-	Amazon Linux + AWS CLI
+rustfs-1.0.7	rustfs/rustfs:1.0.7	-	an S3 server
+shellcheck	koalaman/shellcheck:stable	-	one static binary
+actionlint	rhysd/actionlint:latest	-	Alpine + one binary
+hello-world	hello-world:latest	-	one tiny binary
+slicefs-release-bench	slicefs-release-bench:latest	-	local SliceFS image
+slicefs-release-smoke-debian	slicefs-release-smoke-debian:latest	-	local SliceFS image on Debian
+slicefs-release-smoke-alpine	slicefs-release-smoke-alpine:latest	-	local SliceFS image on Alpine
+slicefs-gcmem	slicefs-gcmem:latest	-	local test image
+slicefs-powerloss	slicefs-powerloss:latest	-	local test image
