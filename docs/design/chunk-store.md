@@ -669,6 +669,18 @@ the kernel counts them. "runs checked" is the mean count of runs whose filter a
 lookup reads. "load" is the load average of the VM for the Linux rows and of the
 host for the macOS rows.
 
+Some columns do not count the same thing for all layouts:
+
+- "reads/hit" and "reads/miss": for `current`, a read is one `pread` call that
+  the page cache of the bench does not hold. For `mapped` and `mapped-checked`,
+  a read is one page that the lookup touches, also when that page is in memory.
+  The "storage read" and "major faults" columns count the same thing for all
+  layouts.
+- "resident B" and "resident side / side bytes": `mincore` shows the pages of a
+  file that are in the page cache of the kernel. This cache is shared, so the
+  value is for the files and not for one layout. `mapped` and `mapped-checked`
+  read the same files, so their values are the same.
+
 | system | ids | condition | layout | heap B/id | mapped B/id | resident B | resident side / side bytes | hit ns | miss ns | reads/hit | reads/miss | storage read B/hit | storage read B/miss | major faults/hit | major faults/miss | runs checked/hit | runs checked/miss | build runs | load | runs |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | linux | 10000000 | free | current | 1.775 | 0 | - | - | 8474.1 [8002.6-18247.5] | 1662.9 [1347.3-1918.6] | 1.086 | 0.043 | 0 [0-2164.0] | 0 [0-27.607] | 0 | 0 | - | - | 4 | 0.580-1.010 | 2 |
@@ -743,6 +755,11 @@ model time of lookup batches of 1,000 ids and 100,000 ids. "all" is the batch
 over all shards. "shard 0 before merge" and "shard 0 after merge" are batches
 with ids of shard 0 only. They run before and after the full merge of shard 0.
 The third table has the cost of one merge: the full merge of shard 0.
+
+The hit ids of "shard 0 before merge" come only from the oldest half of the
+ids. So each of these hits reads the runs down to the oldest runs, and these
+rows give the highest GET counts. They do not compare directly with the "all"
+rows.
 
 | system | ids | S | backend | objects | bytes | put requests | runs |
 |---|---|---|---|---|---|---|---|
