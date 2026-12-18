@@ -248,6 +248,11 @@ pub enum Cmd {
         /// (MIN/AVG/MAX in KiB, MAX at most 16384, for example 16/64/256).
         /// Default: the profile that the store records. A mount does not
         /// make a store, so it never sets the profile: `slicefs seed` does.
+        ///
+        /// Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A
+        /// profile with a MIN of 1024 or more gives one object for each chunk.
+        /// A profile with an AVG or MAX of 1024 or more gives one object for
+        /// some chunks.
         #[arg(long, value_name = "MIN/AVG/MAX", value_parser = crate::content::parse_chunk_profile)]
         chunk_profile: Option<ChunkProfile>,
         /// Most dirty file data (data that is not stored yet) of all open
@@ -496,6 +501,11 @@ pub enum Cmd {
         to: Option<String>,
         /// The target chunk profile, MIN/AVG/MAX in whole KiB, for example
         /// 16/64/256 (default: the profile of SRC).
+        ///
+        /// Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A
+        /// profile with a MIN of 1024 or more gives one object for each chunk.
+        /// A profile with an AVG or MAX of 1024 or more gives one object for
+        /// some chunks.
         #[arg(long, value_name = "MIN/AVG/MAX", value_parser = crate::content::parse_chunk_profile)]
         chunk_profile: Option<chunk_store::ChunkProfile>,
         /// Walk and verify SRC and report what a real run would copy; write
@@ -798,6 +808,11 @@ pub enum StoreCmd {
         hash: Option<String>,
         /// The FastCDC chunk sizes: MIN/AVG/MAX in KiB, powers of two, MAX
         /// at most 16384 (16 MiB; for example 16/64/256). Default 4/8/32.
+        ///
+        /// Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A
+        /// profile with a MIN of 1024 or more gives one object for each chunk.
+        /// A profile with an AVG or MAX of 1024 or more gives one object for
+        /// some chunks.
         #[arg(long, value_name = "MIN/AVG/MAX", value_parser = crate::content::parse_chunk_profile)]
         chunk_profile: Option<ChunkProfile>,
         /// A salt for the cut points of the metadata trees: `random` (32
@@ -1252,6 +1267,26 @@ mod tests {
                     assert!(err.contains("MIN/AVG/MAX"), "{err}");
                 }
             }
+        }
+    }
+
+    /// The long help of `--chunk-profile` on `store create`, `mount` and
+    /// `rehash` states the large-chunk rule (BOPEN-04).
+    #[test]
+    fn chunk_profile_help_states_the_large_chunk_rule() {
+        use clap::CommandFactory;
+        let root = Cli::command();
+        let store = root.find_subcommand("store").expect("store");
+        for (name, cmd) in [
+            ("store create", store.find_subcommand("create").expect("store create")),
+            ("mount", root.find_subcommand("mount").expect("mount")),
+            ("rehash", root.find_subcommand("rehash").expect("rehash")),
+        ] {
+            let help = cmd.clone().render_long_help().to_string();
+            // Wrapped help can split the phrase over two lines.
+            let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(flat.contains("1 MiB (1024 KiB) or more"), "{name}: {help}");
+            assert!(flat.contains("one object for each chunk"), "{name}: {help}");
         }
     }
 
