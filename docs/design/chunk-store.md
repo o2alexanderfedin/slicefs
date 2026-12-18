@@ -494,6 +494,212 @@ of the same bytes).
 
 The write log of a mount and its replay are in [write-log.md](write-log.md).
 
+## Chunk index layouts: measured (#110)
+
+Issue #110 asks if the chunk index needs a new layout. This section gives
+measured numbers for two options of the issue and the method of the runs.
+Option 1 is a set of shards by id range. Option 2 reads filters and fences from
+mapped run files. The product code did not change for the measurement.
+
+This section does not decide to build an option. It does not rank the options.
+The owner decides on #110. Phase 57 (the store index at scale) reads these
+numbers for the shard layout and the filter layout of the store index.
+
+### The current layout
+
+This is the index of the engine as `crates/storage-engine/src/index.rs` has it
+at the commit of the runs (`fa7ec613`).
+
+- New entries go into a map in RAM. `Tuning::index_in_ram` sets its size. The
+  value is 32,768 entries by default. A full map becomes a sorted run in a
+  scratch file.
+- A scratch file has no name in the folder after it is open. Nothing stays when
+  the process ends. The index is made again from the pack tables at each open.
+  Thus a new index layout is not a change of the store format.
+- A run file has blocks of 64 entries. An entry is 54 bytes: a 33-byte id and
+  21 bytes of place. A block ends with a 16-byte hash.
+- The filter of a run has parts of 4 KiB, with 10 bits for each id and 7 probes
+  for each id. The fences are pages of 4 KiB. Level 1 of the fences holds the
+  first id of each block. Each higher level holds the first id of each page of
+  the level below it. Each filter part and each fence page ends with a 16-byte
+  hash.
+- A lookup reads the map in RAM first. Then it reads the runs, the newest run
+  first. In one run it reads the filter part, then the fence pages, then the
+  block.
+- The filter parts and the fence pages are read with `pread` into a page cache.
+  The budget of the cache is `Tuning::index_cache` bytes for each index. The
+  value is 16 MiB by default. Each page is checked by its 16-byte hash when it
+  is read. Blocks are read with `pread` and are checked by their hash. They do
+  not go into the page cache. Nothing is mapped.
+- Two neighbouring runs are put together when the older run has fewer than
+  twice the entries of the newer run. A map in RAM that is full first becomes a
+  run in a file.
+
+Some statements of #110 are not true since #227. Issue #110 says that RAM holds
+about 1.36 B of Bloom filters and page fences for each object, and that the
+entries stay in mapped run files. Since #227, the filter parts and the fence
+pages are in the scratch file behind the budget of the page cache. The run
+files are read with `pread`. They are not mapped. The sections
+"Index on disk (#85)" and "Index results (#85)" that #110 names are no longer
+on this page. They went away with the old pack store.
+
+### Method
+
+The generator is the script
+[benchmarks/index-bench/layouts.sh](../../benchmarks/index-bench/layouts.sh).
+It runs the `layouts` mode of `index-bench`, and `table.py` writes the tables.
+The command of the result runs is:
+
+```
+IB_SIZES="10000000 100000000" IB_ROUNDS="1 2" IB_LOOKUPS=50000 IB_PASSES=3 \
+  IB_BATCH=1000,100000 IB_LATENCY=0,10,40 IB_SHARDS_SMALL=16,64,256 \
+  IB_SHARDS_LARGE=64 INDEX_BENCH_TIMEOUT=5400 \
+  benchmarks/index-bench/layouts.sh all OUT
+```
+
+The 100M cases ran as two jobs, one for round 1 and one for round 2. The other
+settings were the same. The raw JSON files, the outcome of each case, `run.log`
+and `tables.md` are in the folder of the phase, under
+`.planning/phases/62-chunk-index-layout-measurement/runs`.
+
+**Machine.** The host is a Mac with an Intel Xeon W-3245 CPU (32 cores, 192 GiB
+of RAM), macOS 26.2. The Linux cases ran in the Docker VM of OrbStack (cgroup
+v2, kernel 7.2.12-orbstack, 32 CPUs, 15.68 GiB of RAM). Other containers share
+that VM. The host was busy while the cases ran. Its load average was 20.59 to
+55.70 at the start and the end of the cases. The 1-minute load of the VM was 0.58
+to 2.10. MemAvailable of the VM was 14760 to 14872 MiB at the start of each case.
+There was no quiet-machine gate.
+
+**Commit.** The Linux cases ran with the bench built from the working tree of
+the host. The JSON files of these cases show the commit as `unknown`, because
+the container has no repository. `run.log` has the host commit of each case:
+`fa7ec613` for the 10M cases and for the emulator runs, and `ee23bd50` for the
+100M cases. The bench source, `crates`, `vendor` and `Cargo.lock` are the same
+in the two commits (an empty `git diff`). At the start of each 100M case,
+`run.log` shows one changed tracked file in the working tree. The two feasibility
+runs that give the macOS rows of IDX-01 have the commit `f22f3f2e`.
+
+**Load.** The index has 10,000,000 ids or 100,000,000 ids. The bench makes the
+ids one at a time. It builds the index with the engine code (`index::settle`
+and `index::find`) and the product values: 32,768 entries in the map in RAM and
+a page cache of 16 MiB. A lookup pass has 50,000 hit ids (spread over the whole
+id range) and 50,000 miss ids (ids that are not in the index). The Linux rows
+use 50,000 lookups. The macOS rows of IDX-01 come from the feasibility runs of
+plan 62-01 (20,000 lookups, 1 pass, commit `f22f3f2e`). The macOS rows of
+IDX-02 and IDX-03 come from the emulator runs (the default of 200,000 lookups,
+3 passes).
+
+**Order of the cases.** For each size, there are two rounds. Each round has
+three cases, one at a time in the VM. The order is: a free case (no cgroup
+limit), a capped case (a cgroup memory limit), a shards case (no limit). The
+free case measures the layouts, IDX-02 with 1 shard and IDX-03 with the `dir`
+backend. The capped case measures the same layouts under the limit. The shards
+case measures IDX-02 and IDX-03 for 16, 64 and 256 shards at 10M, and for 64
+shards at 100M. Then the emulator runs follow, on the host, at 10M.
+
+**Interleaved A/B passes.** The layouts are looked up on the same run files.
+There is one warm-up pass of each layout, which is not recorded. Then there are
+3 measured passes. In each pass, the layouts run one after the other, and the
+order of the layouts is reversed in every second pass. Each pass has the hit ids
+first and then the miss ids. Each answer is checked. A wrong answer ends the run
+with an error. A value in the tables is a median with [minimum-maximum] over the
+passes of all rounds. The last column, `runs`, is the count of rounds (result
+files) that give the value.
+
+**Memory limit.** A capped case uses the rule: limit = anon memory after the
+passes of the free case of round 1, plus the size of the bench binary, plus half
+of the filter and fence bytes (`side_bytes`). The result is rounded up to a
+whole MiB. The limit is 35 MiB at 10M (anon 25493504 B) and 114 MiB at 100M
+(anon 28368896 B). It is the same in both rounds. The pressure evidence is the
+storage read bytes and the major faults of each lookup, which the bench reads on
+Linux, and the share of the filter and fence bytes that is resident (read with
+`mincore`).
+
+The capped cases have no shard stage. A trial at 1M ids had a limit of 13 MiB by
+the same rule. The shard stage (a second lookup pass and a full merge) was
+killed by the OOM killer with exit 137. A limit that covers the layouts does not
+cover that stage. So the capped cases measure IDX-01 only, and all rows of
+IDX-02 and IDX-03 are free-RAM rows. The limit rule did not change. No limit was
+made larger.
+
+**The layouts.** `current` is the engine index (see "The current layout").
+`mapped` is option 2 of #110. It is a bench reader of the same run files
+through a read-only map with random-access advice. It reads the filter parts,
+the fence pages and the blocks in place. It makes no copy into the heap and has
+no page cache of its own. `mapped-checked` is `mapped` with the 16-byte hash check of the
+product on each page and block that a lookup reads. It shows the cost of the
+check apart from the cost of the copy.
+
+**Option 1.** The bench builds S shards by the first 8 bytes of the digest of
+the id (the bytes of the filter part). Each shard has its own map in RAM of
+in_ram / S entries, its own runs and its own scratch folder. The sum of the maps
+in RAM is the same as for the index with no shards. All shards share one page
+cache of the same budget. Each shard uses the product merge rule. S = 1 is the
+index with no shards. The full merge of one shard is the merge of all runs of
+shard 0 into one run, with the product merge code.
+
+**The store model (IDX-03).** Each run file is one snapshot object of a store.
+A lookup batch has B sorted ids, all hits or all misses, and it starts cold.
+The map in RAM answers first. Then the runs are read, the newest run first.
+There is one GET for each distinct page that the batch needs in a run: a filter
+part, a fence page or a block. A put of 16 MiB or less is 1 request. A larger
+put is 2 requests plus 1 request for each part of 16 MiB. A ranged read and a read of a whole
+object are 1 GET each. One call to remove objects is 1 request. Model time =
+local time + requests x added latency of one request, for 0, 10 and 40 ms. The
+requests are counted one after the other, so the model time is an upper bound.
+One merge is the full merge of shard 0. Its input objects are read whole, and
+its output is put as one object. The `dir` backend is a folder. The emulator
+runs use a versitygw container with an S3 interface. The script makes the
+container and removes it by name.
+
+**Exact numbers and times.** Bytes, runs, pages, GETs and requests are exact.
+Each exact number that differs between runs of one row is shown with all its
+values. All times are measured on a busy machine. They depend on its load. The
+time columns with "model" in the name are model values.
+
+### Current layout and option 2 (IDX-01)
+
+The table has one row for each system, size, memory condition and layout. The
+columns "heap B/id" and "mapped B/id" are the bytes in the heap and in the map
+for each id. "resident B" is the resident part of the mapped files, and "resident side /
+side bytes" is the resident share of the filter and fence bytes. "reads/hit" and
+"reads/miss" are the reads for one lookup. The "storage read" and "major faults"
+columns are the reads from storage and the major page faults for each lookup, as
+the kernel counts them. "runs checked" is the mean count of runs whose filter a
+lookup reads. "load" is the load average of the VM for the Linux rows and of the
+host for the macOS rows.
+
+| system | ids | condition | layout | heap B/id | mapped B/id | resident B | resident side / side bytes | hit ns | miss ns | reads/hit | reads/miss | storage read B/hit | storage read B/miss | major faults/hit | major faults/miss | runs checked/hit | runs checked/miss | build runs | load | runs |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| linux | 10000000 | free | current | 1.775 | 0 | - | - | 8474.1 [8002.6-18247.5] | 1662.9 [1347.3-1918.6] | 1.086 | 0.043 | 0 [0-2164.0] | 0 [0-27.607] | 0 | 0 | - | - | 4 | 0.580-1.010 | 2 |
+| linux | 10000000 | free | mapped | 0.050 | 1.783 | 546951168 [541302784-552599552] | 1 | 2023.5 [1883.5-2932.5] | 719.8 [651.0-811.5] | 7.788 | 4.103 | 0 | 0 | 0 | 0 | 3.778 | 4 | 4 | 0.580-1.010 | 2 |
+| linux | 10000000 | free | mapped-checked | 0.050 | 1.783 | 546951168 [541302784-552599552] | 1 | 29727.9 [29019.0-33458.6] | 16169.8 [14684.7-22246.4] | 7.788 | 4.103 | 0 | 0 | 0 | 0 | 3.778 | 4 | 4 | 0.580-1.010 | 2 |
+| linux | 10000000 | 35 MiB | current | 1.775 | 0 | - | - | 31634.0 [27012.8-35005.4] | 2491.2 [2213.7-2969.3] | 1.086 | 0.043 | 7881.9 [7864.5-7922.9] | 263.6 [258.9-273.4] | 0 | 0 | - | - | 4 | 0.920-1.210 | 2 |
+| linux | 10000000 | 35 MiB | mapped | 0.050 | 1.783 | 10999808 [10932224-11067392] | 0.159 [0.158-0.160] | 70280.6 [52041.2-91098.2] | 15250.5 [9473.3-43036.3] | 7.788 | 4.103 | 13267.7 [11347.0-17277.6] | 3552.7 [1798.0-7618.7] | 3.239 [2.770-4.218] | 0.867 [0.439-1.860] | 3.778 | 4 | 4 | 0.920-1.210 | 2 |
+| linux | 10000000 | 35 MiB | mapped-checked | 0.050 | 1.783 | 10999808 [10932224-11067392] | 0.159 [0.158-0.160] | 115926.6 [101988.2-130218.8] | 34306.0 [30657.1-67429.7] | 7.788 | 4.103 | 16111.5 [14236.4-20058.5] | 3633.3 [2008.4-7652.6] | 3.933 [3.476-4.897] | 0.887 [0.490-1.868] | 3.778 | 4 | 4 | 0.920-1.210 | 2 |
+| linux | 100000000 | free | current | 0.196 | 0 | - | - | 32475.3 [28802.3-40869.7] | 22374.2 [20196.0-25093.2] | 4.809 | 3.448 | 0 [0-2535.7] | 0 | 0 | 0 | - | - | 9 | 1.020-1.410 | 2 |
+| linux | 100000000 | free | mapped | 0.022 | 1.780 | 954093568 [885190656-1022996480] | 0.986 [0.986-0.986] | 3794.5 [2791.9-23911.7] | 1709.6 [1375.0-2834.4] | 12.569 | 9.252 | 0 [0-4794.0] | 0 | 0 [0-1.170] | 0 | 8.377 | 9 | 9 | 1.020-1.410 | 2 |
+| linux | 100000000 | free | mapped-checked | 0.022 | 1.780 | 954093568 [885190656-1022996480] | 0.986 [0.986-0.986] | 46636.5 [44356.2-83333.4] | 35554.9 [32447.5-40229.5] | 12.569 | 9.252 | 0 [0-6887.9] | 25.723 [0-509.9] | 0 [0-1.682] | 0.006 [0-0.124] | 8.377 | 9 | 9 | 1.020-1.410 | 2 |
+| linux | 100000000 | 114 MiB | current | 0.196 | 0 | - | - | 79572.2 [69440.1-94284.8] | 42708.1 [36679.7-46476.1] | 4.809 | 3.448 | 20451.2 [17703.6-21049.2] | 7548.6 [7085.3-8190.9] | 0.000 [0.000-0.000] | 0.000 [0.000-0.000] | - | - | 9 | 1.020-1.620 | 2 |
+| linux | 100000000 | 114 MiB | mapped | 0.022 | 1.780 | 86800384 [86638592-86962176] | 0.447 [0.443-0.450] | 49870.4 [41356.4-65370.2] | 17328.0 [12780.3-19825.6] | 12.569 | 9.252 | 11643.8 [11435.1-12547.8] | 3276.0 [2973.8-3765.9] | 2.843 [2.792-3.061] | 0.800 [0.726-0.919] | 8.377 | 9 | 9 | 1.020-1.620 | 2 |
+| linux | 100000000 | 114 MiB | mapped-checked | 0.022 | 1.780 | 86800384 [86638592-86962176] | 0.447 [0.443-0.450] | 116511.7 [93563.0-125722.7] | 52397.4 [48155.5-54766.4] | 12.569 | 9.252 | 14368.4 [14132.0-15259.7] | 3469.2 [3129.0-4275.6] | 3.508 [3.450-3.726] | 0.847 [0.764-1.044] | 8.377 | 9 | 9 | 1.020-1.620 | 2 |
+| macos | 10000000 | free | current | 1.775 | 0 | - | - | 9906.6 | 1906.0 | 1.101 | 0.061 | - | - | - | - | - | - | 4 | 34.130-35.380 | 1 |
+| macos | 10000000 | free | mapped | 0.050 | 1.783 | 560013312 | 1 | 1768.5 | 774.4 | 7.790 | 4.102 | - | - | - | - | 3.778 | 4 | 4 | 34.130-35.380 | 1 |
+| macos | 10000000 | free | mapped-checked | 0.050 | 1.783 | 560013312 | 1 | 29152.6 | 16228.6 | 7.790 | 4.102 | - | - | - | - | 3.778 | 4 | 4 | 34.130-35.380 | 1 |
+| macos | 100000000 | free | current | 0.196 | 0 | - | - | 39648.4 | 28533.4 | 4.883 | 3.452 | - | - | - | - | - | - | 9 | 29.630-33.710 | 1 |
+| macos | 100000000 | free | mapped | 0.022 | 1.780 | 5601660928 | 1 | 2772.1 | 1291.8 | 12.579 | 9.253 | - | - | - | - | 8.377 | 9 | 9 | 29.630-33.710 | 1 |
+| macos | 100000000 | free | mapped-checked | 0.022 | 1.780 | 5601660928 | 1 | 45200.6 | 34229.6 | 12.579 | 9.253 | - | - | - | - | 8.377 | 9 | 9 | 29.630-33.710 | 1 |
+
+Some values of the table. At 10M with free RAM, the hit time of `current` is
+8474.1 ns and that of `mapped` is 2023.5 ns. The hit time of `mapped-checked` is
+29727.9 ns. At 10M under the limit of 35 MiB, the resident share of the filter
+and fence bytes of `mapped` is 0.159. The layout reads 13267.7 B per hit lookup
+from storage, with 3.239 major faults for each lookup. The `current` layout
+reads 7881.9 B per hit lookup from storage under the same limit. At 100M under
+the limit of 114 MiB, the resident share of `mapped` is 0.447. The `mapped`
+layout reads 11643.8 B per hit lookup, and `current` reads 20451.2 B.
+
+
 ## Where to read more
 
 - [storage-many-writers.md](storage-many-writers.md): the packs, the leases,
