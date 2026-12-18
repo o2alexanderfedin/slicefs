@@ -34,6 +34,39 @@ use std::time::Instant;
 use storage::{FileSync, PackKey, SharedDir, SharedPacks, SnapName, PACK_KEY};
 use storage_engine::ObjectId;
 
+/// The S3 backend, on a local emulator only: the endpoint is on 127.0.0.1 and the
+/// keys are the test keys of the emulator, from the environment. The standard
+/// login chain of AWS is not used.
+#[cfg(feature = "s3")]
+fn s3_backend() -> Arc<dyn SharedPacks> {
+    use storage_s3::{Login, S3Config, S3Store};
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| die(&format!("--store s3: {name} is not set")));
+    let endpoint = var("INDEX_BENCH_S3_ENDPOINT");
+    if !endpoint.starts_with("http://127.0.0.1:") {
+        die("--store s3: INDEX_BENCH_S3_ENDPOINT must start with http://127.0.0.1: (a local emulator only)");
+    }
+    let login = Login::Keys { access_key: var("INDEX_BENCH_S3_ACCESS_KEY"), secret_key: var("INDEX_BENCH_S3_SECRET_KEY") };
+    let config = S3Config {
+        endpoint: Some(endpoint),
+        region: Some("us-east-1".to_string()),
+        bucket: "index-bench".to_string(),
+        prefix: format!("run-{}", std::process::id()),
+        login,
+        path_style: true,
+        allow_http: true,
+        ca_file: None,
+        page: 1000,
+    };
+    let store = S3Store::connect(config).unwrap_or_else(|e| die(&format!("--store s3: connect: {e:?}")));
+    store.create_bucket().unwrap_or_else(|e| die(&format!("--store s3: create bucket: {e:?}")));
+    Arc::new(store)
+}
+
+#[cfg(not(feature = "s3"))]
+fn s3_backend() -> Arc<dyn SharedPacks> {
+    die("--store s3: this bench was built without the feature s3")
+}
+
 /// The bytes of one part of an S3 upload (`PART` in crates/storage-s3/src/shared.rs).
 const PART: u64 = 16 << 20;
 
@@ -226,7 +259,8 @@ impl Model {
             "mem" => ("mem", Arc::new(storage::mem_shared::MemShared::new())),
             // No fsync: the folder is temporary, so the local time has no sync cost.
             "dir" => ("dir", SharedDir::shared_with(&work.join("store"), FileSync::Skip).unwrap_or_else(|e| die(&format!("store dir: {e:?}")))),
-            other => die(&format!("--store {other}: not built")),
+            "s3" => ("s3", s3_backend()),
+            other => die(&format!("--store {other}: unknown")),
         };
         let store = Rc::new(Store { inner, counts: Cell::new(Counts::default()) });
         Some(Model { store, backend, batches: batches.to_vec(), latency: latency.to_vec() })

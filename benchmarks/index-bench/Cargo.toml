@@ -6,6 +6,10 @@ license = "MIT OR Apache-2.0"
 publish = false
 description = "Measure the lookups and the RAM of the engine index (#227)"
 
+[features]
+# The S3 backend of the store model (`--store s3`); the default build does not have it.
+s3 = ["dep:storage-s3"]
+
 [dependencies]
 storage-engine = { path = "../../crates/storage-engine", features = ["index-internals"] }
 storage = { path = "../../crates/storage" }
@@ -13,3 +17,4 @@ tempfile.workspace = true
 serde_json.workspace = true
 libc.workspace = true
 blake3.workspace = true
+storage-s3 = { path = "../../crates/storage-s3", optional = true }

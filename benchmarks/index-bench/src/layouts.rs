@@ -101,7 +101,7 @@ fn parse(args: Vec<String>) -> Args {
         layouts: vec!["current".to_string()],
         shards: vec![1],
         store: "none".to_string(),
-        batch: vec![1000],
+        batch: vec![1000, 100_000],
         latency: ["0", "10", "40"].map(|t| (t.to_string(), t.parse().expect("a number"))).to_vec(),
         work: None,
         json: String::new(),
@@ -159,9 +159,6 @@ fn parse(args: Vec<String>) -> Args {
     }
     if !["none", "mem", "dir", "s3"].contains(&a.store.as_str()) {
         bad(&format!("--store {}: use none, mem, dir or s3", a.store));
-    }
-    if a.store == "s3" {
-        bad("--store s3 is not built yet");
     }
     if a.batch.is_empty() || a.batch.contains(&0) {
         bad("--batch needs sizes of at least 1");
