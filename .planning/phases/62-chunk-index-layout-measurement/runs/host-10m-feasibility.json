@@ -1,0 +1,149 @@
+{
+  "args": {
+    "cache": 16777216,
+    "ids": 10000000,
+    "in_ram": 32768,
+    "layouts": [
+      "current",
+      "mapped",
+      "mapped-checked"
+    ],
+    "lookups": 20000,
+    "passes": 1
+  },
+  "build": {
+    "bytes_written": 4737605632,
+    "data_bytes": 542187520,
+    "file_bytes": 560013312,
+    "files": 4,
+    "heap_after": 498287,
+    "ms": 33273,
+    "runs": 4,
+    "side_bytes": 17825792
+  },
+  "cgroup": {
+    "after_passes": {
+      "anon": null,
+      "file": null
+    },
+    "memory_max": null,
+    "memory_peak": null
+  },
+  "commit": "f22f3f2e3fa3bba2789cda1be5f1274e7892cd51",
+  "exe_bytes": 1014160,
+  "heap_peak": 17870666,
+  "layouts": [
+    {
+      "heap": 17746362,
+      "heap_per_id": 1.7746362,
+      "mapped": 0,
+      "mapped_per_id": 0.0,
+      "mapped_total": 0,
+      "name": "current",
+      "passes": [
+        {
+          "kind": "hit",
+          "major_faults": null,
+          "ns": 9906.60295,
+          "order": 0,
+          "pass": 1,
+          "read_bytes": null,
+          "reads": 1.1005,
+          "runs_checked": null
+        },
+        {
+          "kind": "miss",
+          "major_faults": null,
+          "ns": 1906.0106,
+          "order": 0,
+          "pass": 1,
+          "read_bytes": null,
+          "reads": 0.0611,
+          "runs_checked": null
+        }
+      ],
+      "resident": null
+    },
+    {
+      "heap": 498687,
+      "heap_per_id": 0.0498687,
+      "mapped": 17825792,
+      "mapped_per_id": 1.7825792,
+      "mapped_total": 560013312,
+      "name": "mapped",
+      "passes": [
+        {
+          "kind": "hit",
+          "major_faults": null,
+          "ns": 1768.51145,
+          "order": 1,
+          "pass": 1,
+          "read_bytes": null,
+          "reads": 7.78995,
+          "runs_checked": 3.77825
+        },
+        {
+          "kind": "miss",
+          "major_faults": null,
+          "ns": 774.4379,
+          "order": 1,
+          "pass": 1,
+          "read_bytes": null,
+          "reads": 4.10215,
+          "runs_checked": 4.0
+        }
+      ],
+      "resident": {
+        "data": 542187520,
+        "side": 17825792
+      }
+    },
+    {
+      "heap": 498687,
+      "heap_per_id": 0.0498687,
+      "mapped": 17825792,
+      "mapped_per_id": 1.7825792,
+      "mapped_total": 560013312,
+      "name": "mapped-checked",
+      "passes": [
+        {
+          "kind": "hit",
+          "major_faults": null,
+          "ns": 29152.5734,
+          "order": 2,
+          "pass": 1,
+          "read_bytes": null,
+          "reads": 7.78995,
+          "runs_checked": 3.77825
+        },
+        {
+          "kind": "miss",
+          "major_faults": null,
+          "ns": 16228.5585,
+          "order": 2,
+          "pass": 1,
+          "read_bytes": null,
+          "reads": 4.10215,
+          "runs_checked": 4.0
+        }
+      ],
+      "resident": {
+        "data": 542187520,
+        "side": 17825792
+      }
+    }
+  ],
+  "load": {
+    "after": "{ 34.13 33.81 39.35 }",
+    "before": "{ 35.38 33.85 39.63 }"
+  },
+  "machine": {
+    "arch": "x86_64",
+    "cores": 32,
+    "model": "MacPro7,1",
+    "os": "macos",
+    "ram_bytes": 206158430208
+  },
+  "mem_available": null,
+  "mode": "layouts"
+}

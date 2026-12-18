@@ -1,0 +1,474 @@
+{
+  "args": {
+    "batch": [
+      1000,
+      100000
+    ],
+    "cache": 16777216,
+    "ids": 100000000,
+    "in_ram": 32768,
+    "latency_ms": [
+      "0",
+      "10",
+      "40"
+    ],
+    "layouts": [
+      "current",
+      "mapped",
+      "mapped-checked"
+    ],
+    "lookups": 50000,
+    "passes": 3,
+    "shards": [
+      1
+    ],
+    "store": "dir"
+  },
+  "build": {
+    "bytes_written": 61937553408,
+    "data_bytes": 5423652864,
+    "file_bytes": 5601660928,
+    "files": 9,
+    "heap_after": 2161436,
+    "ms": 343176,
+    "runs": 9,
+    "side_bytes": 178008064
+  },
+  "cgroup": {
+    "after_passes": {
+      "anon": 28368896,
+      "file": 1025736704
+    },
+    "memory_max": "max",
+    "memory_peak": "7479439360"
+  },
+  "commit": "unknown",
+  "exe_bytes": 1504112,
+  "heap_peak": 20557556,
+  "layouts": [
+    {
+      "heap": 19622577,
+      "heap_per_id": 0.19622577,
+      "mapped": 0,
+      "mapped_per_id": 0.0,
+      "mapped_total": 0,
+      "name": "current",
+      "passes": [
+        {
+          "kind": "hit",
+          "major_faults": 0.0,
+          "ns": 32506.3747,
+          "order": 0,
+          "pass": 1,
+          "read_bytes": 0.0,
+          "reads": 4.80924,
+          "runs_checked": null
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.0,
+          "ns": 23544.11952,
+          "order": 0,
+          "pass": 1,
+          "read_bytes": 0.0,
+          "reads": 3.44836,
+          "runs_checked": null
+        },
+        {
+          "kind": "hit",
+          "major_faults": 0.0,
+          "ns": 32444.31658,
+          "order": 2,
+          "pass": 2,
+          "read_bytes": 0.0,
+          "reads": 4.80924,
+          "runs_checked": null
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.0,
+          "ns": 24373.7856,
+          "order": 2,
+          "pass": 2,
+          "read_bytes": 0.0,
+          "reads": 3.44836,
+          "runs_checked": null
+        },
+        {
+          "kind": "hit",
+          "major_faults": 0.0,
+          "ns": 33154.70052,
+          "order": 0,
+          "pass": 3,
+          "read_bytes": 0.0,
+          "reads": 4.80924,
+          "runs_checked": null
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.0,
+          "ns": 25093.21774,
+          "order": 0,
+          "pass": 3,
+          "read_bytes": 0.0,
+          "reads": 3.44836,
+          "runs_checked": null
+        }
+      ],
+      "resident": null
+    },
+    {
+      "heap": 2162668,
+      "heap_per_id": 0.02162668,
+      "mapped": 178008064,
+      "mapped_per_id": 1.78008064,
+      "mapped_total": 5601660928,
+      "name": "mapped",
+      "passes": [
+        {
+          "kind": "hit",
+          "major_faults": 0.0,
+          "ns": 3666.38922,
+          "order": 1,
+          "pass": 1,
+          "read_bytes": 0.0,
+          "reads": 12.56926,
+          "runs_checked": 8.37726
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.0,
+          "ns": 1817.94258,
+          "order": 1,
+          "pass": 1,
+          "read_bytes": 0.0,
+          "reads": 9.25188,
+          "runs_checked": 9.0
+        },
+        {
+          "kind": "hit",
+          "major_faults": 0.0,
+          "ns": 5634.68762,
+          "order": 1,
+          "pass": 2,
+          "read_bytes": 0.0,
+          "reads": 12.56926,
+          "runs_checked": 8.37726
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.0,
+          "ns": 2834.3636,
+          "order": 1,
+          "pass": 2,
+          "read_bytes": 0.0,
+          "reads": 9.25188,
+          "runs_checked": 9.0
+        },
+        {
+          "kind": "hit",
+          "major_faults": 0.0,
+          "ns": 3922.57546,
+          "order": 1,
+          "pass": 3,
+          "read_bytes": 0.0,
+          "reads": 12.56926,
+          "runs_checked": 8.37726
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.0,
+          "ns": 2214.83352,
+          "order": 1,
+          "pass": 3,
+          "read_bytes": 0.0,
+          "reads": 9.25188,
+          "runs_checked": 9.0
+        }
+      ],
+      "resident": {
+        "data": 847491072,
+        "side": 175505408
+      }
+    },
+    {
+      "heap": 2162668,
+      "heap_per_id": 0.02162668,
+      "mapped": 178008064,
+      "mapped_per_id": 1.78008064,
+      "mapped_total": 5601660928,
+      "name": "mapped-checked",
+      "passes": [
+        {
+          "kind": "hit",
+          "major_faults": 0.0,
+          "ns": 46746.86932,
+          "order": 2,
+          "pass": 1,
+          "read_bytes": 0.0,
+          "reads": 12.56926,
+          "runs_checked": 8.37726
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.01256,
+          "ns": 40229.45846,
+          "order": 2,
+          "pass": 1,
+          "read_bytes": 51.44576,
+          "reads": 9.25188,
+          "runs_checked": 9.0
+        },
+        {
+          "kind": "hit",
+          "major_faults": 1.68162,
+          "ns": 83333.39168,
+          "order": 0,
+          "pass": 2,
+          "read_bytes": 6887.91552,
+          "reads": 12.56926,
+          "runs_checked": 8.37726
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.07512,
+          "ns": 38741.19704,
+          "order": 0,
+          "pass": 2,
+          "read_bytes": 307.69152,
+          "reads": 9.25188,
+          "runs_checked": 9.0
+        },
+        {
+          "kind": "hit",
+          "major_faults": 0.0,
+          "ns": 46526.14944,
+          "order": 2,
+          "pass": 3,
+          "read_bytes": 0.0,
+          "reads": 12.56926,
+          "runs_checked": 8.37726
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.0,
+          "ns": 35328.00672,
+          "order": 2,
+          "pass": 3,
+          "read_bytes": 0.0,
+          "reads": 9.25188,
+          "runs_checked": 9.0
+        }
+      ],
+      "resident": {
+        "data": 847491072,
+        "side": 175505408
+      }
+    }
+  ],
+  "load": {
+    "after": "1.41 1.25 1.19 1/761 6",
+    "before": "1.32 1.52 1.22 4/765 6"
+  },
+  "machine": {
+    "arch": "x86_64",
+    "cores": 32,
+    "model": "Intel(R) Xeon(R) W-3245 CPU @ 3.20GHz",
+    "os": "linux",
+    "ram_bytes": 16837259264
+  },
+  "mem_available": 15477698560,
+  "mode": "layouts",
+  "shards": [
+    {
+      "build_ms": 343176,
+      "bytes_written": 61937553408,
+      "file_bytes": 5601660928,
+      "files": 9,
+      "flushes": {
+        "max": 3051,
+        "mean": 3051.0,
+        "min": 3051
+      },
+      "full_merge": {
+        "after": {
+          "hit": 0.99976,
+          "miss": 1.0
+        },
+        "before": {
+          "hit": 8.37726,
+          "miss": 9.0
+        },
+        "bytes_read": 5423652864,
+        "bytes_written": 5601566720,
+        "entries": 99975168,
+        "ms": 57891,
+        "out_bytes": 5601566720,
+        "runs_in": 9,
+        "shard": 0
+      },
+      "heap_after": 2161436,
+      "largest_file": 3760087040,
+      "lookup": {
+        "hit": {
+          "ns": [
+            34952.1004,
+            34089.20902,
+            34600.91784
+          ],
+          "runs_checked": 8.37726
+        },
+        "miss": {
+          "ns": [
+            24973.42902,
+            25287.73486,
+            25254.5162
+          ],
+          "runs_checked": 9.0
+        }
+      },
+      "runs": {
+        "max": 9,
+        "mean": 9.0,
+        "min": 9
+      },
+      "shard_in_ram": 32768,
+      "shards": 1,
+      "side_bytes": 178008064
+    }
+  ],
+  "store": [
+    {
+      "backend": "dir",
+      "batches": [
+        {
+          "get_bytes": 23975296,
+          "gets": 6013,
+          "kind": "hit",
+          "local_ms": 112.07433,
+          "model_ms": {
+            "0": 112.07433,
+            "10": 60242.07433,
+            "40": 240632.07433
+          },
+          "size": 1000
+        },
+        {
+          "get_bytes": 18392416,
+          "gets": 4501,
+          "kind": "miss",
+          "local_ms": 61.326858,
+          "model_ms": {
+            "0": 61.326858,
+            "10": 45071.326858,
+            "40": 180101.326858
+          },
+          "size": 1000
+        },
+        {
+          "get_bytes": 527618864,
+          "gets": 144293,
+          "kind": "hit",
+          "local_ms": 6464.4479,
+          "model_ms": {
+            "0": 6464.4479,
+            "10": 1449394.4479,
+            "40": 5778184.4479
+          },
+          "size": 100000
+        },
+        {
+          "get_bytes": 158804992,
+          "gets": 39736,
+          "kind": "miss",
+          "local_ms": 3419.0979970000003,
+          "model_ms": {
+            "0": 3419.0979970000003,
+            "10": 400779.097997,
+            "40": 1592859.097997
+          },
+          "size": 100000
+        }
+      ],
+      "merge": {
+        "deletes": 1,
+        "get_bytes": 5601660928,
+        "gets": 9,
+        "inputs": {
+          "bytes": 5601660928,
+          "objects": 9
+        },
+        "local_ms": 79404.67262600001,
+        "model_ms": {
+          "0": 79404.67262600001,
+          "10": 82864.67262600001,
+          "40": 93244.67262600001
+        },
+        "put_bytes": 5601566720,
+        "puts": 336
+      },
+      "merge_input": "whole objects into a sink; the merge reads the local copies",
+      "model": "serial",
+      "publish": {
+        "bytes": 5601660928,
+        "objects": 9,
+        "requests": 353
+      },
+      "shard0_batches": {
+        "after": [
+          {
+            "get_bytes": 11893376,
+            "gets": 3056,
+            "kind": "hit",
+            "local_ms": 55.762539,
+            "model_ms": {
+              "0": 55.762539,
+              "10": 30615.762539,
+              "40": 122295.762539
+            },
+            "size": 1000
+          },
+          {
+            "get_bytes": 4138912,
+            "gets": 1012,
+            "kind": "miss",
+            "local_ms": 9.389745999999999,
+            "model_ms": {
+              "0": 9.389745999999999,
+              "10": 10129.389746,
+              "40": 40489.389746
+            },
+            "size": 1000
+          }
+        ],
+        "before": [
+          {
+            "get_bytes": 26120432,
+            "gets": 6539,
+            "kind": "hit",
+            "local_ms": 82.26608300000001,
+            "model_ms": {
+              "0": 82.26608300000001,
+              "10": 65472.266083,
+              "40": 261642.266083
+            },
+            "size": 1000
+          },
+          {
+            "get_bytes": 18392416,
+            "gets": 4501,
+            "kind": "miss",
+            "local_ms": 58.719267,
+            "model_ms": {
+              "0": 58.719267,
+              "10": 45068.719267,
+              "40": 180098.719267
+            },
+            "size": 1000
+          }
+        ]
+      },
+      "shards": 1
+    }
+  ]
+}

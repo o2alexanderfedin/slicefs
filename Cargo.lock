@@ -1422,9 +1422,12 @@ dependencies = [
 name = "index-bench"
 version = "2.7.0"
 dependencies = [
+ "blake3",
+ "libc",
  "serde_json",
  "storage",
  "storage-engine",
+ "storage-s3",
  "tempfile",
 ]
 

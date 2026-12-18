@@ -631,6 +631,7 @@ These tools run by hand only. They are not part of the daemon.
 
 - `benchmarks/chunk-bench/src/main.rs`: a zeroed `rusage` and `getrusage`.
 - `benchmarks/index-bench/src/main.rs`: a counting `GlobalAlloc` that passes each call to `System`.
+- `benchmarks/index-bench/src/mapped.rs`: a read-only map of the run files that the bench itself wrote. It uses `mmap`, `madvise` (random access), `munmap`, `mincore` (resident bytes) and `sysconf` (page size). It makes one slice from the map. The map has the same length as the file. Nothing changes the file after the build. The map is removed in its `drop`, before the files are removed. The bench is run by hand.
 - `benchmarks/prolly-bench/src/main.rs`: a zeroed `rusage` and `getrusage` in one helper (`rusage`).
 
 ## Follow-ups
@@ -655,6 +656,7 @@ compares these lines with the code.
 
 - count: benchmarks/chunk-bench/src/main.rs 2
 - count: benchmarks/index-bench/src/main.rs 9
+- count: benchmarks/index-bench/src/mapped.rs 7
 - count: benchmarks/prolly-bench/src/main.rs 2
 - count: crates/metadata/src/store.rs 2
 - count: crates/metadata/tests/commit_bench.rs 1
