@@ -28,7 +28,7 @@
 #        scripts/docker-linux-test/run.sh chunk-profiles-smoke   (chunk profile benchmark, SMOKE=1, no FUSE; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh prolly-bench-smoke   (prolly prototype smoke, SMOKE=1, no FUSE; by hand, not in CI)
 #        OUT=<result dir> scripts/docker-linux-test/run.sh prolly-layout   (Phase 25 layout and constants matrix, synthetic rows only, no FUSE; env LAYOUT_SMOKE CONFIGS LAYOUTS SYNTH_NS SYNTH_KS COMMITS SEED ROW_TIMEOUT RESUME; stores on the volume slicefs-prolly-work; by hand, not in CI)
-#        OUT=<result dir> [SLICEFS_SRC=<tree>] scripts/docker-linux-test/run.sh cold-read <script> [args ...]   (benchmarks that drop the page cache or use strace, in a privileged container; <script> is a path in the tree of run.sh, not absolute and with no '..'; COLD_READ_TIMEOUT bounds the script, default 3600 s; it drops the page cache of the whole Docker VM, so other containers that run then read cold too; by hand, not in CI)
+#        OUT=<result dir> [SLICEFS_SRC=<tree>] scripts/docker-linux-test/run.sh cold-read <script> [args ...]   (benchmarks that drop the page cache or use strace, in a privileged container; <script> is a path in the tree of run.sh, not absolute and with no '..'; COLD_READ_TIMEOUT bounds the script, default 3600 s; BENCH_VOL=<volume> mounts that volume at /vol; it drops the page cache of the whole Docker VM, so other containers that run then read cold too; by hand, not in CI)
 # SLICEFS_WORKERS (for example 4) passes --workers to the mounts of the scripts.
 # SLICEFS_TARGET_VOL names the cargo target volume (default slicefs-target), so
 # two runs from different trees at the same time do not share build output.
@@ -191,7 +191,13 @@ case "${1:-all}" in
     # The limits are inside the container (Linux has timeout): a limit on the
     # host would stop only the docker client, and the container would go on.
     # COLD_READ_TIMEOUT (seconds, default 3600) bounds the script.
-    docker run --rm --privileged -v "${SLICEFS_SRC:-$REPO}":/src:ro -v "$REPO":/bench:ro -v "$OUT":/out \
+    # BENCH_VOL (optional) names a Docker volume of the caller, mounted at /vol.
+    VOLM=()
+    if [ -n "${BENCH_VOL:-}" ]; then
+      case "$BENCH_VOL" in *[!A-Za-z0-9_.-]*|slicefs-target|slicefs-cargo) echo "cold-read: BENCH_VOL must be a volume name of your own" >&2; exit 2 ;; esac
+      VOLM=(-v "$BENCH_VOL":/vol)
+    fi
+    docker run --rm --privileged -v "${SLICEFS_SRC:-$REPO}":/src:ro -v "$REPO":/bench:ro -v "$OUT":/out ${VOLM[@]+"${VOLM[@]}"} \
       -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry \
       -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL -e B -e BUILD -e COMMIT -e MIB -e ROUNDS -e PROFILES -e CORPORA -e CFGS \
       -e COLD_READ_TIMEOUT="${COLD_READ_TIMEOUT:-3600}" \

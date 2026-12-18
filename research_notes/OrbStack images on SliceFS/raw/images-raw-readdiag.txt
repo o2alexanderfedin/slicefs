@@ -1,0 +1,63 @@
+== images-in.sh commit=e7b40468 (code: 616afe3b) part=readdiag rounds=3 quick=0 date=2026-12-18T00:51:58Z
+HOST nproc=32 kernel=7.2.12-orbstack-00394-gbecdd6130068 mem_kib=16442636 load=1.70 1.47 1.60 1/785 29
+HOST slicefs=slicefs 2.7.0 store_profile=default(4/8/32) compression=default
+FS dir=/work type=overlayfs mount=overlay,overlay,rw,relatime,lowerdir=/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/20887/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19298/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19297/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19116/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19115/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/12029/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/12028/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10759/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10758/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10757/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10756/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10755/fs,upperdir=/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/20888/fs,workdir=/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/20888/work size=650G
+FS dir=/vol type=btrfs mount=/dev/vdb1[/docker/volumes/slicefs-orbimg-bench/_data],btrfs,,rw,noatime,nodatasum,nodatacow,ssd,discard,space_cache=v2,subvolid=256,subvol=/docker size=650G
+TOOLS tar (GNU tar) 1.34; x86_64
+== readdiag rounds=3 date=2026-12-18T00:51:58Z load=1.70
+SPACE part=readdiag store=one img=python-3.12-bookworm kib=389108
+ROW r=1 part=readdiag img=python-3.12-bookworm op=walk_cold side=plain files=24503 mib=0.0 sec=0.716 ccpu=0.829 dcpu=- hwm=- load=2.12
+ROW r=1 part=readdiag img=python-3.12-bookworm op=walk_warm side=plain files=24503 mib=0.0 sec=0.566 ccpu=0.623 dcpu=- hwm=- load=2.12
+ROW r=1 part=readdiag img=python-3.12-bookworm op=opens_cold side=plain files=24503 mib=0.0 sec=0.397 ccpu=0.414 dcpu=- hwm=- load=2.12
+ROW r=1 part=readdiag img=python-3.12-bookworm op=opens_warm side=plain files=24503 mib=0.0 sec=0.151 ccpu=0.157 dcpu=- hwm=- load=2.12
+ROW r=1 part=readdiag img=python-3.12-bookworm op=treerd_cold side=plain files=24503 mib=0.0 sec=2.301 ccpu=2.413 dcpu=- hwm=- load=2.03
+ROW r=1 part=readdiag img=python-3.12-bookworm op=treerd_warm side=plain files=24503 mib=0.0 sec=0.783 ccpu=0.864 dcpu=- hwm=- load=2.03
+ROW r=1 part=readdiag img=python-3.12-bookworm op=walk_cold side=single files=24503 mib=0.0 sec=3.630 ccpu=1.756 dcpu=1.820 hwm=28 load=2.03
+ROW r=1 part=readdiag img=python-3.12-bookworm op=walk_warm side=single files=24503 mib=0.0 sec=0.617 ccpu=0.689 dcpu=0.190 hwm=28 load=2.03
+ROW r=1 part=readdiag img=python-3.12-bookworm op=opens_cold side=single files=24503 mib=0.0 sec=3.433 ccpu=0.931 dcpu=2.210 hwm=28 load=2.03
+ROW r=1 part=readdiag img=python-3.12-bookworm op=opens_warm side=single files=24503 mib=0.0 sec=1.999 ccpu=0.551 dcpu=1.230 hwm=28 load=2.03
+ROW r=1 part=readdiag img=python-3.12-bookworm op=treerd_cold side=single files=24503 mib=0.0 sec=26.303 ccpu=4.523 dcpu=23.140 hwm=41 load=1.97
+ROW r=1 part=readdiag img=python-3.12-bookworm op=treerd_warm side=single files=24503 mib=0.0 sec=11.058 ccpu=2.655 dcpu=7.000 hwm=40 load=1.90
+ROW r=1 part=readdiag img=python-3.12-bookworm op=walk_cold side=shared files=24503 mib=0.0 sec=3.873 ccpu=1.797 dcpu=2.030 hwm=78 load=2.15
+ROW r=1 part=readdiag img=python-3.12-bookworm op=walk_warm side=shared files=24503 mib=0.0 sec=0.572 ccpu=0.635 dcpu=0.200 hwm=78 load=2.15
+ROW r=1 part=readdiag img=python-3.12-bookworm op=opens_cold side=shared files=24503 mib=0.0 sec=4.171 ccpu=1.075 dcpu=2.670 hwm=78 load=2.06
+ROW r=1 part=readdiag img=python-3.12-bookworm op=opens_warm side=shared files=24503 mib=0.0 sec=1.956 ccpu=0.573 dcpu=1.230 hwm=78 load=2.06
+ROW r=1 part=readdiag img=python-3.12-bookworm op=treerd_cold side=shared files=24503 mib=0.0 sec=80.293 ccpu=5.898 dcpu=83.610 hwm=89 load=2.17
+ROW r=1 part=readdiag img=python-3.12-bookworm op=treerd_warm side=shared files=24503 mib=0.0 sec=75.954 ccpu=4.743 dcpu=80.490 hwm=90 load=2.17
+ROW r=2 part=readdiag img=python-3.12-bookworm op=walk_cold side=shared files=24503 mib=0.0 sec=3.740 ccpu=1.796 dcpu=2.030 hwm=76 load=2.15
+ROW r=2 part=readdiag img=python-3.12-bookworm op=walk_warm side=shared files=24503 mib=0.0 sec=1.134 ccpu=0.793 dcpu=0.510 hwm=76 load=2.15
+ROW r=2 part=readdiag img=python-3.12-bookworm op=opens_cold side=shared files=24503 mib=0.0 sec=4.281 ccpu=1.072 dcpu=2.720 hwm=78 load=2.14
+ROW r=2 part=readdiag img=python-3.12-bookworm op=opens_warm side=shared files=24503 mib=0.0 sec=2.089 ccpu=0.580 dcpu=1.330 hwm=78 load=2.14
+ROW r=2 part=readdiag img=python-3.12-bookworm op=treerd_cold side=shared files=24503 mib=0.0 sec=80.170 ccpu=5.586 dcpu=83.710 hwm=89 load=2.00
+ROW r=2 part=readdiag img=python-3.12-bookworm op=treerd_warm side=shared files=24503 mib=0.0 sec=76.030 ccpu=4.949 dcpu=81.280 hwm=90 load=1.84
+ROW r=2 part=readdiag img=python-3.12-bookworm op=walk_cold side=single files=24503 mib=0.0 sec=3.802 ccpu=1.807 dcpu=1.880 hwm=28 load=1.94
+ROW r=2 part=readdiag img=python-3.12-bookworm op=walk_warm side=single files=24503 mib=0.0 sec=0.578 ccpu=0.649 dcpu=0.190 hwm=28 load=1.94
+ROW r=2 part=readdiag img=python-3.12-bookworm op=opens_cold side=single files=24503 mib=0.0 sec=4.120 ccpu=1.085 dcpu=2.560 hwm=28 load=2.02
+ROW r=2 part=readdiag img=python-3.12-bookworm op=opens_warm side=single files=24503 mib=0.0 sec=1.922 ccpu=0.546 dcpu=1.220 hwm=28 load=2.02
+ROW r=2 part=readdiag img=python-3.12-bookworm op=treerd_cold side=single files=24503 mib=0.0 sec=26.125 ccpu=4.442 dcpu=23.350 hwm=38 load=2.25
+ROW r=2 part=readdiag img=python-3.12-bookworm op=treerd_warm side=single files=24503 mib=0.0 sec=6.264 ccpu=2.150 dcpu=3.720 hwm=39 load=2.07
+ROW r=2 part=readdiag img=python-3.12-bookworm op=walk_cold side=plain files=24503 mib=0.0 sec=0.731 ccpu=0.849 dcpu=- hwm=- load=2.07
+ROW r=2 part=readdiag img=python-3.12-bookworm op=walk_warm side=plain files=24503 mib=0.0 sec=0.475 ccpu=0.524 dcpu=- hwm=- load=2.07
+ROW r=2 part=readdiag img=python-3.12-bookworm op=opens_cold side=plain files=24503 mib=0.0 sec=0.310 ccpu=0.318 dcpu=- hwm=- load=2.07
+ROW r=2 part=readdiag img=python-3.12-bookworm op=opens_warm side=plain files=24503 mib=0.0 sec=0.117 ccpu=0.121 dcpu=- hwm=- load=2.07
+ROW r=2 part=readdiag img=python-3.12-bookworm op=treerd_cold side=plain files=24503 mib=0.0 sec=2.259 ccpu=2.364 dcpu=- hwm=- load=1.98
+ROW r=2 part=readdiag img=python-3.12-bookworm op=treerd_warm side=plain files=24503 mib=0.0 sec=0.628 ccpu=0.679 dcpu=- hwm=- load=1.98
+ROW r=3 part=readdiag img=python-3.12-bookworm op=walk_cold side=plain files=24503 mib=0.0 sec=0.686 ccpu=0.787 dcpu=- hwm=- load=1.98
+ROW r=3 part=readdiag img=python-3.12-bookworm op=walk_warm side=plain files=24503 mib=0.0 sec=0.593 ccpu=0.650 dcpu=- hwm=- load=1.98
+ROW r=3 part=readdiag img=python-3.12-bookworm op=opens_cold side=plain files=24503 mib=0.0 sec=0.296 ccpu=0.306 dcpu=- hwm=- load=1.98
+ROW r=3 part=readdiag img=python-3.12-bookworm op=opens_warm side=plain files=24503 mib=0.0 sec=0.119 ccpu=0.123 dcpu=- hwm=- load=1.98
+ROW r=3 part=readdiag img=python-3.12-bookworm op=treerd_cold side=plain files=24503 mib=0.0 sec=1.407 ccpu=1.494 dcpu=- hwm=- load=1.90
+ROW r=3 part=readdiag img=python-3.12-bookworm op=treerd_warm side=plain files=24503 mib=0.0 sec=0.805 ccpu=0.864 dcpu=- hwm=- load=1.90
+ROW r=3 part=readdiag img=python-3.12-bookworm op=walk_cold side=single files=24503 mib=0.0 sec=3.328 ccpu=1.706 dcpu=1.760 hwm=27 load=1.91
+ROW r=3 part=readdiag img=python-3.12-bookworm op=walk_warm side=single files=24503 mib=0.0 sec=1.005 ccpu=0.721 dcpu=0.540 hwm=27 load=1.91
+ROW r=3 part=readdiag img=python-3.12-bookworm op=opens_cold side=single files=24503 mib=0.0 sec=3.282 ccpu=0.915 dcpu=2.200 hwm=28 load=1.84
+ROW r=3 part=readdiag img=python-3.12-bookworm op=opens_warm side=single files=24503 mib=0.0 sec=1.925 ccpu=0.557 dcpu=1.230 hwm=28 load=1.84
+ROW r=3 part=readdiag img=python-3.12-bookworm op=treerd_cold side=single files=24503 mib=0.0 sec=24.381 ccpu=4.247 dcpu=22.250 hwm=41 load=1.62
+ROW r=3 part=readdiag img=python-3.12-bookworm op=treerd_warm side=single files=24503 mib=0.0 sec=6.734 ccpu=2.283 dcpu=3.260 hwm=41 load=1.57
+ROW r=3 part=readdiag img=python-3.12-bookworm op=walk_cold side=shared files=24503 mib=0.0 sec=3.799 ccpu=1.833 dcpu=2.080 hwm=78 load=1.61
+ROW r=3 part=readdiag img=python-3.12-bookworm op=walk_warm side=shared files=24503 mib=0.0 sec=0.514 ccpu=0.587 dcpu=0.160 hwm=78 load=1.61
+ROW r=3 part=readdiag img=python-3.12-bookworm op=opens_cold side=shared files=24503 mib=0.0 sec=3.548 ccpu=0.928 dcpu=2.350 hwm=77 load=1.48
+ROW r=3 part=readdiag img=python-3.12-bookworm op=opens_warm side=shared files=24503 mib=0.0 sec=2.210 ccpu=0.620 dcpu=1.400 hwm=77 load=1.52
+ROW r=3 part=readdiag img=python-3.12-bookworm op=treerd_cold side=shared files=24503 mib=0.0 sec=76.961 ccpu=5.677 dcpu=81.910 hwm=90 load=1.69
+ROW r=3 part=readdiag img=python-3.12-bookworm op=treerd_warm side=shared files=24503 mib=0.0 sec=71.267 ccpu=4.578 dcpu=78.000 hwm=90 load=1.90
+done readdiag load=1.90

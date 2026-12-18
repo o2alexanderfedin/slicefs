@@ -1,0 +1,389 @@
+== images-in.sh commit=5dde158a part=all rounds=4 quick=0 date=2026-12-17T23:18:26Z
+HOST nproc=32 kernel=7.2.12-orbstack-00394-gbecdd6130068 mem_kib=16442636 load=1.75 2.79 1.94 1/776 28
+HOST slicefs=slicefs 2.7.0 store_profile=default(4/8/32) compression=default
+FS dir=/work type=overlayfs mount=overlay,overlay,rw,relatime,lowerdir=/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/20707/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19298/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19297/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19116/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19115/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/12029/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/12028/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10759/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10758/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10757/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10756/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10755/fs,upperdir=/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/20708/fs,workdir=/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/20708/work size=661G
+FS dir=/vol type=btrfs mount=/dev/vdb1[/docker/volumes/slicefs-orbimg-bench/_data],btrfs,,rw,noatime,nodatasum,nodatacow,ssd,discard,space_cache=v2,subvolid=256,subvol=/docker size=661G
+TOOLS tar (GNU tar) 1.34; x86_64
+== dedup date=2026-12-17T23:18:26Z load=1.75
+FILES key=debian-bookworm files=5242 dirs=780 symlinks=643 hardlinks=2 other=0 apparent=116607126 new_content=114493447
+LAYER key=debian-bookworm i=0 diff=71b86a8f2c28bf9b blob=1e6e7ca511b93baf media=gzip csize=48526379 usize=121425920
+BLOBS key=debian-bookworm count=6 bytes=52262222
+FILES key=python-3.12-bookworm files=24497 dirs=2940 symlinks=2658 hardlinks=6 other=0 apparent=1010318646 new_content=864912885
+LAYER key=python-3.12-bookworm i=0 diff=71b86a8f2c28bf9b blob=1e6e7ca511b93baf media=gzip csize=48526379 usize=121425920
+LAYER key=python-3.12-bookworm i=1 diff=bcc6ac9a732207be blob=bdae095a5e196768 media=gzip csize=23873253 usize=48823808
+LAYER key=python-3.12-bookworm i=2 diff=a5b233fcb3387392 blob=db1d5603818e4025 media=gzip csize=64432507 usize=182021632
+LAYER key=python-3.12-bookworm i=3 diff=f4f98591c5c0507f blob=61803e51d3791410 media=gzip csize=212328702 usize=598688768
+LAYER key=python-3.12-bookworm i=4 diff=a31d58fd7ac9c7b4 blob=e84ee7bfeda1fd77 media=gzip csize=6162501 usize=18371584
+LAYER key=python-3.12-bookworm i=5 diff=e6c51183759f0b3a blob=036188a3fd77418a media=gzip csize=25730318 usize=70038528
+LAYER key=python-3.12-bookworm i=6 diff=3a6fa8ab4e039d04 blob=8608d613e389b0bb media=gzip csize=247 usize=5120
+BLOBS key=python-3.12-bookworm count=13 bytes=397453224
+FILES key=python-3.13-bookworm files=24529 dirs=2966 symlinks=2657 hardlinks=6 other=0 apparent=1013433544 new_content=67901825
+LAYER key=python-3.13-bookworm i=0 diff=71b86a8f2c28bf9b blob=1e6e7ca511b93baf media=gzip csize=48526379 usize=121425920
+LAYER key=python-3.13-bookworm i=1 diff=bcc6ac9a732207be blob=bdae095a5e196768 media=gzip csize=23873253 usize=48823808
+LAYER key=python-3.13-bookworm i=2 diff=a5b233fcb3387392 blob=db1d5603818e4025 media=gzip csize=64432507 usize=182021632
+LAYER key=python-3.13-bookworm i=3 diff=f4f98591c5c0507f blob=61803e51d3791410 media=gzip csize=212328702 usize=598688768
+LAYER key=python-3.13-bookworm i=4 diff=422dadfe7f3ad83b blob=691032803397c070 media=gzip csize=6162574 usize=18371584
+LAYER key=python-3.13-bookworm i=5 diff=2712c86369878f68 blob=c77a597a34df29ad media=gzip csize=27844693 usize=73193472
+LAYER key=python-3.13-bookworm i=6 diff=341d0bd95761e75e blob=5b795510f5c76dbb media=gzip csize=248 usize=5120
+BLOBS key=python-3.13-bookworm count=13 bytes=399581137
+FILES key=node-lts-bookworm files=27162 dirs=3758 symlinks=2530 hardlinks=6 other=0 apparent=1152909349 new_content=172278582
+LAYER key=node-lts-bookworm i=0 diff=71b86a8f2c28bf9b blob=1e6e7ca511b93baf media=gzip csize=48526379 usize=121425920
+LAYER key=node-lts-bookworm i=1 diff=bcc6ac9a732207be blob=bdae095a5e196768 media=gzip csize=23873253 usize=48823808
+LAYER key=node-lts-bookworm i=2 diff=a5b233fcb3387392 blob=db1d5603818e4025 media=gzip csize=64432507 usize=182021632
+LAYER key=node-lts-bookworm i=3 diff=f4f98591c5c0507f blob=61803e51d3791410 media=gzip csize=212328702 usize=598688768
+LAYER key=node-lts-bookworm i=4 diff=c8d2234971c503fa blob=afa98fda3c288d04 media=gzip csize=3326 usize=21504
+LAYER key=node-lts-bookworm i=5 diff=50d29fcc615846be blob=f45ec468ee7dc5dc media=gzip csize=66150980 usize=232241664
+LAYER key=node-lts-bookworm i=6 diff=4456ae84123b0519 blob=a3811fe141ac3494 media=gzip csize=447 usize=3584
+BLOBS key=node-lts-bookworm count=13 bytes=431644587
+FILES key=golang-bookworm files=30555 dirs=3430 symlinks=1480 hardlinks=3 other=0 apparent=841929972 new_content=244978362
+LAYER key=golang-bookworm i=0 diff=71b86a8f2c28bf9b blob=1e6e7ca511b93baf media=gzip csize=48526379 usize=121425920
+LAYER key=golang-bookworm i=1 diff=bcc6ac9a732207be blob=bdae095a5e196768 media=gzip csize=23873253 usize=48823808
+LAYER key=golang-bookworm i=2 diff=a5b233fcb3387392 blob=db1d5603818e4025 media=gzip csize=64432507 usize=182021632
+LAYER key=golang-bookworm i=3 diff=51b808f5b55bf953 blob=95be4dd212a1ded5 media=gzip csize=92758140 usize=261665280
+LAYER key=golang-bookworm i=4 diff=c62b0148386f88f9 blob=690722e8f1df5048 media=gzip csize=71307713 usize=257406464
+LAYER key=golang-bookworm i=5 diff=0651554b39f1440e blob=9f2118ea6240aa99 media=gzip csize=126 usize=2560
+LAYER key=golang-bookworm i=6 diff=5f70bf18a0860070 blob=4f4fb700ef54461c media=gzip csize=32 usize=1024
+BLOBS key=golang-bookworm count=13 bytes=311424774
+FILES key=rust-1.100-bookworm files=22569 dirs=2708 symlinks=2540 hardlinks=6 other=0 apparent=1574434336 new_content=678448073
+LAYER key=rust-1.100-bookworm i=0 diff=71b86a8f2c28bf9b blob=1e6e7ca511b93baf media=gzip csize=48526379 usize=121425920
+LAYER key=rust-1.100-bookworm i=1 diff=bcc6ac9a732207be blob=bdae095a5e196768 media=gzip csize=23873253 usize=48823808
+LAYER key=rust-1.100-bookworm i=2 diff=a5b233fcb3387392 blob=db1d5603818e4025 media=gzip csize=64432507 usize=182021632
+LAYER key=rust-1.100-bookworm i=3 diff=afa843db85c618e6 blob=0db1ede1885b185d media=gzip csize=211884679 usize=597704704
+LAYER key=rust-1.100-bookworm i=4 diff=dd2f6126243e276a blob=9a86c1d9ab4d82ed media=gzip csize=224064213 usize=649730560
+BLOBS key=rust-1.100-bookworm count=11 bytes=588671395
+FILES key=slicefs-fusetest files=22947 dirs=2741 symlinks=2546 hardlinks=6 other=0 apparent=2360621013 new_content=577055111
+LAYER key=slicefs-fusetest i=0 diff=71b86a8f2c28bf9b blob=1e6e7ca511b93baf media=gzip csize=48526379 usize=121425920
+LAYER key=slicefs-fusetest i=1 diff=bcc6ac9a732207be blob=bdae095a5e196768 media=gzip csize=23873253 usize=48823808
+LAYER key=slicefs-fusetest i=2 diff=a5b233fcb3387392 blob=db1d5603818e4025 media=gzip csize=64432507 usize=182021632
+LAYER key=slicefs-fusetest i=3 diff=afa843db85c618e6 blob=0db1ede1885b185d media=gzip csize=211884679 usize=597704704
+LAYER key=slicefs-fusetest i=4 diff=dd2f6126243e276a blob=9a86c1d9ab4d82ed media=gzip csize=224064213 usize=649730560
+LAYER key=slicefs-fusetest i=5 diff=8fbb8114134920cd blob=dc652d17eb8fd4fa media=gzip csize=2384096 usize=9758720
+LAYER key=slicefs-fusetest i=6 diff=3009b8533f0cb63e blob=d0b07f0aa829c2fc media=gzip csize=72711683 usize=217630208
+LAYER key=slicefs-fusetest i=7 diff=934a1f908abb6879 blob=affa5c74a394afad media=gzip csize=186213701 usize=519502848
+LAYER key=slicefs-fusetest i=8 diff=b6f089d46f0a8118 blob=060a36504adfd07a media=gzip csize=1772979 usize=4606976
+LAYER key=slicefs-fusetest i=9 diff=635b5fa784a3caab blob=6a77969a06e54e11 media=gzip csize=12626892 usize=37189120
+LAYER key=slicefs-fusetest i=10 diff=32fd62373a0fb5f5 blob=9b7dabb3566a86ee media=gzip csize=93 usize=1536
+BLOBS key=slicefs-fusetest count=13 bytes=848500737
+FILES key=debian-bookworm-slim files=3266 dirs=454 symlinks=509 hardlinks=2 other=0 apparent=74867264 new_content=3753
+LAYER key=debian-bookworm-slim i=0 diff=606229031e76a82c blob=b1dd3d113aab1041 media=gzip csize=28247960 usize=77946880
+BLOBS key=debian-bookworm-slim count=6 bytes=30610101
+FILES key=python-3.12-slim files=4415 dirs=660 symlinks=503 hardlinks=1 other=0 apparent=115892504 new_content=92765000
+LAYER key=python-3.12-slim i=0 diff=a5d6d345f6afa08d blob=6fc242d221a67326 media=gzip csize=29855236 usize=81295360
+LAYER key=python-3.12-slim i=1 diff=fab99bd4639aec48 blob=3eb7711515067656 media=gzip csize=1289740 usize=4118528
+LAYER key=python-3.12-slim i=2 diff=bca572b9549074f7 blob=f574edac59d9f092 media=gzip csize=12121979 usize=38150656
+LAYER key=python-3.12-slim i=3 diff=cae4cb2b5e819765 blob=acca7542dfc736e9 media=gzip csize=251 usize=5120
+BLOBS key=python-3.12-slim count=10 bytes=45451625
+FILES key=postgres-17-bookworm files=8568 dirs=1249 symlinks=1154 hardlinks=3 other=0 apparent=449363159 new_content=280255554
+LAYER key=postgres-17-bookworm i=0 diff=606229031e76a82c blob=b1dd3d113aab1041 media=gzip csize=28247960 usize=77946880
+LAYER key=postgres-17-bookworm i=1 diff=8cad19851b1c12b0 blob=8bea284e8a5eebf0 media=gzip csize=1323 usize=16384
+LAYER key=postgres-17-bookworm i=2 diff=14a37e7bbe4ad1ca blob=77c89bb8d0bd6649 media=gzip csize=4534245 usize=10150400
+LAYER key=postgres-17-bookworm i=3 diff=67dda2deeee9c805 blob=156f7076be9a1d7f media=gzip csize=1251402 usize=3603968
+LAYER key=postgres-17-bookworm i=4 diff=8ad632e0dbb4238a blob=397102f9b4211784 media=gzip csize=13853790 usize=41000960
+LAYER key=postgres-17-bookworm i=5 diff=3f86decf42ceb4cd blob=aa04d3bd83112a39 media=gzip csize=1536278 usize=4085760
+LAYER key=postgres-17-bookworm i=6 diff=28739ad6ba21dae9 blob=4bccea5bb22cf1f8 media=gzip csize=116 usize=1536
+LAYER key=postgres-17-bookworm i=7 diff=71f59359b86bf660 blob=1e00dfaabfeee5a7 media=gzip csize=3144 usize=7680
+LAYER key=postgres-17-bookworm i=8 diff=39ac9891a5671ed7 blob=5171c348f85bc228 media=gzip csize=121834588 usize=349437952
+LAYER key=postgres-17-bookworm i=9 diff=5bbe418c22b01276 blob=f0f4a917e1cc1aca media=gzip csize=10354 usize=70656
+LAYER key=postgres-17-bookworm i=10 diff=c7327dc5601630e3 blob=1848df8edc0a9c9c media=gzip csize=166 usize=3072
+LAYER key=postgres-17-bookworm i=11 diff=455d8e05fe0c5446 blob=2eb714f935bef6e8 media=gzip csize=6173 usize=20992
+LAYER key=postgres-17-bookworm i=12 diff=6e7b5071b347b336 blob=5e0a53ddd3509d27 media=gzip csize=184 usize=3072
+BLOBS key=postgres-17-bookworm count=19 bytes=177679540
+FILES key=ubuntu-22.04 files=2629 dirs=680 symlinks=211 hardlinks=2 other=0 apparent=78222364 new_content=75352110
+LAYER key=ubuntu-22.04 i=0 diff=ca472aeda8330d3f blob=c9d5474fbbdf42c1 media=gzip csize=29877208 usize=80776704
+BLOBS key=ubuntu-22.04 count=6 bytes=31875676
+FILES key=alpine-3 files=87 dirs=98 symlinks=340 hardlinks=0 other=0 apparent=8455294 new_content=8412401
+LAYER key=alpine-3 i=0 diff=f06a042ab2cdded3 blob=916b0eb93fdee80c media=gzip csize=3870084 usize=8745472
+BLOBS key=alpine-3 count=7 bytes=3958109
+FILES key=alpine-3.20 files=90 dirs=98 symlinks=334 hardlinks=0 other=0 apparent=7802648 new_content=7752416
+LAYER key=alpine-3.20 i=0 diff=08bc4e534116aa76 blob=25f1d6b1951ac8eb media=gzip csize=3630321 usize=8092160
+BLOBS key=alpine-3.20 count=7 bytes=3711783
+FILES key=alpine-latest files=87 dirs=98 symlinks=335 hardlinks=0 other=0 apparent=8426474 new_content=8127294
+LAYER key=alpine-latest i=0 diff=75f1d9657d880da5 blob=881fc932939efef0 media=gzip csize=3853673 usize=8713728
+BLOBS key=alpine-latest count=7 bytes=3941697
+FILES key=curl-8.11.1 files=179 dirs=115 symlinks=371 hardlinks=0 other=0 apparent=21720622 new_content=21633611
+LAYER key=curl-8.11.1 i=0 diff=3e01818d79cd3467 blob=38a8310d387e375e media=gzip csize=3644443 usize=8123904
+LAYER key=curl-8.11.1 i=1 diff=47f700d46e8a78ec blob=fa22e15491beae97 media=gzip csize=5912968 usize=14041600
+LAYER key=curl-8.11.1 i=2 diff=5f70bf18a0860070 blob=4ca545ee6d5db5c1 media=gzip csize=42 usize=1024
+BLOBS key=curl-8.11.1 count=5 bytes=9559667
+FILES key=aws-cli files=14796 dirs=2627 symlinks=832 hardlinks=1301 other=4 apparent=472300732 new_content=451697222
+LAYER key=aws-cli i=0 diff=8b8313eb93eb2ab1 blob=4068529981df3ea9 media=gzip csize=54565834 usize=155587072
+LAYER key=aws-cli i=1 diff=18d42da46957c18d blob=7510ce0966231074 media=gzip csize=14807406 usize=49220096
+LAYER key=aws-cli i=2 diff=efdf8769d9c9727e blob=2e1774aa82d3f158 media=gzip csize=77269780 usize=284581888
+LAYER key=aws-cli i=3 diff=4285fd269ca1b1dd blob=8798838d87808a01 media=gzip csize=211 usize=3584
+LAYER key=aws-cli i=4 diff=6dc1334bd8007726 blob=b286657ea9a0d725 media=gzip csize=123 usize=2048
+BLOBS key=aws-cli count=7 bytes=146647308
+FILES key=rustfs-1.0.7 files=599 dirs=140 symlinks=607 hardlinks=254 other=0 apparent=350995660 new_content=347822265
+LAYER key=rustfs-1.0.7 i=0 diff=74d97c428c51a828 blob=e2de96513ba9eb53 media=gzip csize=3849738 usize=8704000
+LAYER key=rustfs-1.0.7 i=1 diff=11ad54e7151ca885 blob=3ce15276e6303fb8 media=gzip csize=7132617 usize=16689152
+LAYER key=rustfs-1.0.7 i=2 diff=0e368c1f9fdf59c8 blob=9b4612525c6d5760 media=gzip csize=104531 usize=182272
+LAYER key=rustfs-1.0.7 i=3 diff=7d5ed357312bf035 blob=edd98369d3abc1c7 media=gzip csize=114967511 usize=302868992
+LAYER key=rustfs-1.0.7 i=4 diff=a7b6a9492481cd9f blob=19522298517da3eb media=gzip csize=13304637 usize=31235584
+LAYER key=rustfs-1.0.7 i=5 diff=4aee32688bcf69f1 blob=1221dd78eb954ccd media=gzip csize=6355 usize=23552
+LAYER key=rustfs-1.0.7 i=6 diff=6ed7fac871db27e9 blob=16d0cc9b1be987a9 media=gzip csize=1879 usize=15872
+LAYER key=rustfs-1.0.7 i=7 diff=d8f67e7479d35797 blob=69035886efb2af37 media=gzip csize=113 usize=1536
+LAYER key=rustfs-1.0.7 i=8 diff=ff7a177a3af35808 blob=57aa73415d48d28d media=gzip csize=1111 usize=15360
+BLOBS key=rustfs-1.0.7 count=15 bytes=140044913
+FILES key=shellcheck files=6 dirs=8 symlinks=1 hardlinks=0 other=0 apparent=8360400 new_content=8360400
+LAYER key=shellcheck i=0 diff=ef53c97a08177c65 blob=7d186d5568a65d71 media=gzip csize=93 usize=1536
+LAYER key=shellcheck i=1 diff=5f4cf052a8a1c754 blob=7371854b259b7f1b media=gzip csize=2010238 usize=8362496
+BLOBS key=shellcheck count=7 bytes=2024908
+FILES key=actionlint files=1525 dirs=216 symlinks=354 hardlinks=0 other=0 apparent=72382931 new_content=61928646
+LAYER key=actionlint i=0 diff=989e799e634906e9 blob=589002ba0eaed121 media=gzip csize=3861821 usize=8724480
+LAYER key=actionlint i=1 diff=01dede8ba11a43e0 blob=c09af8888d6ac689 media=gzip csize=2307666 usize=6069760
+LAYER key=actionlint i=2 diff=8b7a1c243229abd7 blob=4ccd7d76ca98c274 media=gzip csize=3809923 usize=16216576
+LAYER key=actionlint i=3 diff=ca4618956aa10004 blob=b6b4b7b0e257582a media=gzip csize=15308398 usize=42877440
+BLOBS key=actionlint count=9 bytes=25311249
+FILES key=hello-world files=6 dirs=6 symlinks=1 hardlinks=0 other=0 apparent=10072 new_content=10072
+LAYER key=hello-world i=0 diff=897b3f2a7c1bc2f3 blob=4f55086f7dd096d4 media=gzip csize=2415 usize=11776
+BLOBS key=hello-world count=6 bytes=9490
+FILES key=slicefs-release-bench files=6289 dirs=940 symlinks=552 hardlinks=3 other=0 apparent=167013780 new_content=615055
+LAYER key=slicefs-release-bench i=0 diff=606229031e76a82c blob=b1dd3d113aab1041 media=gzip csize=28247960 usize=77946880
+LAYER key=slicefs-release-bench i=1 diff=1e093dea34cc78ab blob=f827909827cd8705 media=gzip csize=29971074 usize=101701632
+BLOBS key=slicefs-release-bench count=4 bytes=58220515
+FILES key=slicefs-release-smoke-debian files=4977 dirs=809 symlinks=528 hardlinks=3 other=0 apparent=124126963 new_content=229111
+LAYER key=slicefs-release-smoke-debian i=0 diff=606229031e76a82c blob=b1dd3d113aab1041 media=gzip csize=28247960 usize=77946880
+LAYER key=slicefs-release-smoke-debian i=1 diff=03b00c2aa32a134d blob=986ece8fab5c0479 media=gzip csize=14775108 usize=57714176
+BLOBS key=slicefs-release-smoke-debian count=4 bytes=43024541
+FILES key=slicefs-release-smoke-alpine files=1918 dirs=463 symlinks=340 hardlinks=1 other=0 apparent=58968448 new_content=45145884
+LAYER key=slicefs-release-smoke-alpine i=0 diff=f06a042ab2cdded3 blob=916b0eb93fdee80c media=gzip csize=3870084 usize=8745472
+LAYER key=slicefs-release-smoke-alpine i=1 diff=36c203b0b7664592 blob=33dc38b9cbd4855e media=gzip csize=13924790 usize=52249088
+BLOBS key=slicefs-release-smoke-alpine count=4 bytes=17796422
+FILES key=slicefs-gcmem files=22947 dirs=2741 symlinks=2546 hardlinks=6 other=0 apparent=2360621013 new_content=0
+LAYER key=slicefs-gcmem i=0 diff=71b86a8f2c28bf9b blob=1e6e7ca511b93baf media=gzip csize=48526379 usize=121425920
+LAYER key=slicefs-gcmem i=1 diff=bcc6ac9a732207be blob=bdae095a5e196768 media=gzip csize=23873253 usize=48823808
+LAYER key=slicefs-gcmem i=2 diff=a5b233fcb3387392 blob=db1d5603818e4025 media=gzip csize=64432507 usize=182021632
+LAYER key=slicefs-gcmem i=3 diff=afa843db85c618e6 blob=0db1ede1885b185d media=gzip csize=211884679 usize=597704704
+LAYER key=slicefs-gcmem i=4 diff=dd2f6126243e276a blob=9a86c1d9ab4d82ed media=gzip csize=224064213 usize=649730560
+LAYER key=slicefs-gcmem i=5 diff=8fbb8114134920cd blob=dc652d17eb8fd4fa media=gzip csize=2384096 usize=9758720
+LAYER key=slicefs-gcmem i=6 diff=3009b8533f0cb63e blob=d0b07f0aa829c2fc media=gzip csize=72711683 usize=217630208
+LAYER key=slicefs-gcmem i=7 diff=934a1f908abb6879 blob=affa5c74a394afad media=gzip csize=186213701 usize=519502848
+LAYER key=slicefs-gcmem i=8 diff=b6f089d46f0a8118 blob=060a36504adfd07a media=gzip csize=1772979 usize=4606976
+LAYER key=slicefs-gcmem i=9 diff=635b5fa784a3caab blob=6a77969a06e54e11 media=gzip csize=12626892 usize=37189120
+LAYER key=slicefs-gcmem i=10 diff=32fd62373a0fb5f5 blob=9b7dabb3566a86ee media=gzip csize=93 usize=1536
+BLOBS key=slicefs-gcmem count=13 bytes=848500737
+FILES key=slicefs-powerloss files=26520 dirs=2982 symlinks=2550 hardlinks=6 other=0 apparent=1686576982 new_content=112554208
+LAYER key=slicefs-powerloss i=0 diff=71b86a8f2c28bf9b blob=1e6e7ca511b93baf media=gzip csize=48526379 usize=121425920
+LAYER key=slicefs-powerloss i=1 diff=bcc6ac9a732207be blob=bdae095a5e196768 media=gzip csize=23873253 usize=48823808
+LAYER key=slicefs-powerloss i=2 diff=a5b233fcb3387392 blob=db1d5603818e4025 media=gzip csize=64432507 usize=182021632
+LAYER key=slicefs-powerloss i=3 diff=afa843db85c618e6 blob=0db1ede1885b185d media=gzip csize=211884679 usize=597704704
+LAYER key=slicefs-powerloss i=4 diff=dd2f6126243e276a blob=9a86c1d9ab4d82ed media=gzip csize=224064213 usize=649730560
+LAYER key=slicefs-powerloss i=5 diff=b71796c6c7ee2a8b blob=7ac46db62ffeaee9 media=gzip csize=16915713 usize=45179904
+LAYER key=slicefs-powerloss i=6 diff=9043f3e1a3e30e80 blob=1bf57d3855b37168 media=gzip csize=21244129 usize=71348736
+LAYER key=slicefs-powerloss i=7 diff=c4f62960aebfb55b blob=31ed27d16748830e media=gzip csize=1219 usize=5120
+LAYER key=slicefs-powerloss i=8 diff=01a043db38064557 blob=62a1d727ba1f370b media=gzip csize=3545 usize=18432
+LAYER key=slicefs-powerloss i=9 diff=fb836a6dfd0cfbd2 blob=534bada6d14b9392 media=gzip csize=93 usize=1536
+BLOBS key=slicefs-powerloss count=12 bytes=610954341
+DEDUP key=debian-bookworm side=plain files=5244 apparent=116750501 sec=1.453 ccpu=0.680 dcpu=- hwm=- unmount_sec=- kib=129176
+CHECK key=debian-bookworm live_mount content=same
+CHECK key=debian-bookworm after_new_mount content=same
+DEDUP key=debian-bookworm side=slicefs files=5244 apparent=- sec=8.385 ccpu=1.110 dcpu=6.160 hwm=68 unmount_sec=0.045 kib=52248
+DEDUP key=python-3.12-bookworm side=plain files=24503 apparent=1011150721 sec=9.133 ccpu=3.647 dcpu=- hwm=- unmount_sec=- kib=1054532
+CHECK key=python-3.12-bookworm live_mount content=same
+CHECK key=python-3.12-bookworm after_new_mount content=same
+DEDUP key=python-3.12-bookworm side=slicefs files=24503 apparent=- sec=54.925 ccpu=7.277 dcpu=43.440 hwm=111 unmount_sec=0.195 kib=376148
+DEDUP key=python-3.13-bookworm side=plain files=24535 apparent=1014266806 sec=9.247 ccpu=3.925 dcpu=- hwm=- unmount_sec=- kib=1057644
+DEDUP key=python-3.13-bookworm side=slicefs files=24535 apparent=- sec=43.689 ccpu=6.951 dcpu=33.070 hwm=65 unmount_sec=0.080 kib=405340
+DEDUP key=node-lts-bookworm side=plain files=27168 apparent=1153785026 sec=11.084 ccpu=5.557 dcpu=- hwm=- unmount_sec=- kib=1199580
+CHECK key=node-lts-bookworm live_mount content=same
+CHECK key=node-lts-bookworm after_new_mount content=same
+DEDUP key=node-lts-bookworm side=slicefs files=27168 apparent=- sec=53.400 ccpu=10.159 dcpu=40.680 hwm=91 unmount_sec=0.232 kib=469276
+DEDUP key=golang-bookworm side=plain files=30558 apparent=842881984 sec=7.270 ccpu=3.478 dcpu=- hwm=- unmount_sec=- kib=906648
+DEDUP key=golang-bookworm side=slicefs files=30558 apparent=- sec=41.402 ccpu=6.388 dcpu=30.930 hwm=93 unmount_sec=0.056 kib=556264
+DEDUP key=rust-1.100-bookworm side=plain files=22575 apparent=1575211746 sec=13.168 ccpu=6.631 dcpu=- hwm=- unmount_sec=- kib=1600368
+DEDUP key=rust-1.100-bookworm side=slicefs files=22575 apparent=- sec=72.573 ccpu=12.006 dcpu=54.030 hwm=108 unmount_sec=0.056 kib=814976
+DEDUP key=slicefs-fusetest side=plain files=22953 apparent=2361412921 sec=16.023 ccpu=9.278 dcpu=- hwm=- unmount_sec=- kib=2369036
+DEDUP key=slicefs-fusetest side=slicefs files=22953 apparent=- sec=104.546 ccpu=17.121 dcpu=78.810 hwm=102 unmount_sec=0.069 kib=1033924
+DEDUP key=debian-bookworm-slim side=plain files=3268 apparent=74952902 sec=1.704 ccpu=0.502 dcpu=- hwm=- unmount_sec=- kib=83488
+DEDUP key=debian-bookworm-slim side=slicefs files=3268 apparent=- sec=5.067 ccpu=0.795 dcpu=3.550 hwm=17 unmount_sec=0.030 kib=1034204
+DEDUP key=python-3.12-slim side=plain files=4416 apparent=116042347 sec=1.237 ccpu=0.565 dcpu=- hwm=- unmount_sec=- kib=126052
+DEDUP key=python-3.12-slim side=slicefs files=4416 apparent=- sec=8.227 ccpu=1.063 dcpu=6.090 hwm=54 unmount_sec=0.035 kib=1069780
+DEDUP key=postgres-17-bookworm side=plain files=8571 apparent=449641144 sec=4.407 ccpu=2.185 dcpu=- hwm=- unmount_sec=- kib=463876
+DEDUP key=postgres-17-bookworm side=slicefs files=8571 apparent=- sec=24.834 ccpu=3.029 dcpu=18.280 hwm=90 unmount_sec=0.041 kib=1175960
+DEDUP key=ubuntu-22.04 side=plain files=2631 apparent=78299013 sec=0.630 ccpu=0.257 dcpu=- hwm=- unmount_sec=- kib=83892
+CHECK key=ubuntu-22.04 live_mount content=same
+CHECK key=ubuntu-22.04 after_new_mount content=same
+DEDUP key=ubuntu-22.04 side=slicefs files=2631 apparent=- sec=6.268 ccpu=0.794 dcpu=4.560 hwm=48 unmount_sec=0.043 kib=1206128
+DEDUP key=alpine-3 side=plain files=87 apparent=8470508 sec=0.566 ccpu=0.055 dcpu=- hwm=- unmount_sec=- kib=9868
+FAIL dedup key=alpine-3 on the live mount, content differs in 24 files: Files /vol/plain/alpine-3/usr/lib/libssl.so.3 and /mnt/s/alpine-3/usr/lib/libssl.so.3 differ Files /vol/plain/alpine-3/usr/lib/libz.so.1.4 and /mnt/s/alpine-3/usr/lib/libz.so.1.4 differ Files /vol/plain/alpine-3/usr/lib/os-release and /mnt/s/alpine-3/usr/lib/os-release differ Files /vol/plain/alpine
+CHECKDETAIL key=alpine-3 file=alpine-3/usr/lib/libssl.so.3 size_plain=851832 size_slicefs=0 cmp=cmp:_EOF_on_/mnt/s/alpine-3/usr/lib/libssl.so.3_which_is_empty
+CHECK key=alpine-3 after_new_mount content=same
+DEDUP key=alpine-3 side=slicefs files=87 apparent=- sec=1.162 ccpu=0.143 dcpu=0.660 hwm=19 unmount_sec=0.025 kib=1210076
+DEDUP key=alpine-3.20 side=plain files=90 apparent=7817711 sec=0.118 ccpu=0.062 dcpu=- hwm=- unmount_sec=- kib=9212
+DEDUP key=alpine-3.20 side=slicefs files=90 apparent=- sec=0.881 ccpu=0.129 dcpu=0.580 hwm=18 unmount_sec=0.017 kib=1213640
+DEDUP key=alpine-latest side=plain files=87 apparent=8441564 sec=0.105 ccpu=0.053 dcpu=- hwm=- unmount_sec=- kib=9820
+DEDUP key=alpine-latest side=slicefs files=87 apparent=- sec=0.923 ccpu=0.132 dcpu=0.620 hwm=18 unmount_sec=0.017 kib=1217096
+DEDUP key=curl-8.11.1 side=plain files=179 apparent=21739777 sec=0.161 ccpu=0.077 dcpu=- hwm=- unmount_sec=- kib=23132
+DEDUP key=curl-8.11.1 side=slicefs files=179 apparent=- sec=2.126 ccpu=0.257 dcpu=1.370 hwm=24 unmount_sec=0.017 kib=1226192
+DEDUP key=aws-cli side=plain files=16097 apparent=473013914 sec=5.622 ccpu=3.399 dcpu=- hwm=- unmount_sec=- kib=502412
+DEDUP key=aws-cli side=slicefs files=16097 apparent=- sec=32.861 ccpu=4.375 dcpu=25.010 hwm=107 unmount_sec=0.047 kib=1375232
+DEDUP key=rustfs-1.0.7 side=plain files=853 apparent=351054121 sec=1.647 ccpu=0.547 dcpu=- hwm=- unmount_sec=- kib=346856
+DEDUP key=rustfs-1.0.7 side=slicefs files=853 apparent=- sec=23.137 ccpu=2.210 dcpu=16.600 hwm=83 unmount_sec=0.028 kib=1525968
+DEDUP key=shellcheck side=plain files=6 apparent=8360572 sec=0.068 ccpu=0.038 dcpu=- hwm=- unmount_sec=- kib=8172
+DEDUP key=shellcheck side=slicefs files=6 apparent=- sec=0.381 ccpu=0.051 dcpu=0.280 hwm=17 unmount_sec=0.020 kib=1528384
+DEDUP key=actionlint side=plain files=1525 apparent=72453741 sec=0.514 ccpu=0.203 dcpu=- hwm=- unmount_sec=- kib=75400
+DEDUP key=actionlint side=slicefs files=1525 apparent=- sec=5.081 ccpu=0.744 dcpu=3.730 hwm=38 unmount_sec=0.027 kib=1550424
+DEDUP key=hello-world side=plain files=6 apparent=10222 sec=0.034 ccpu=0.020 dcpu=- hwm=- unmount_sec=- kib=16
+DEDUP key=hello-world side=slicefs files=6 apparent=- sec=0.040 ccpu=0.019 dcpu=0.010 hwm=14 unmount_sec=0.017 kib=1550472
+DEDUP key=slicefs-release-bench side=plain files=6292 apparent=167186151 sec=1.400 ccpu=0.658 dcpu=- hwm=- unmount_sec=- kib=180768
+DEDUP key=slicefs-release-bench side=slicefs files=6292 apparent=- sec=10.946 ccpu=1.629 dcpu=7.390 hwm=20 unmount_sec=0.039 kib=1551156
+DEDUP key=slicefs-release-smoke-debian side=plain files=4980 apparent=124247290 sec=1.196 ccpu=0.514 dcpu=- hwm=- unmount_sec=- kib=135864
+DEDUP key=slicefs-release-smoke-debian side=slicefs files=4980 apparent=- sec=7.518 ccpu=1.111 dcpu=5.180 hwm=19 unmount_sec=0.026 kib=1551596
+DEDUP key=slicefs-release-smoke-alpine side=plain files=1919 apparent=59018200 sec=0.862 ccpu=0.221 dcpu=- hwm=- unmount_sec=- kib=63556
+DEDUP key=slicefs-release-smoke-alpine side=slicefs files=1919 apparent=- sec=4.893 ccpu=0.630 dcpu=3.390 hwm=30 unmount_sec=0.028 kib=1564288
+DEDUP key=slicefs-gcmem side=plain files=22953 apparent=2361412921 sec=37.495 ccpu=14.222 dcpu=- hwm=- unmount_sec=- kib=2369036
+DEDUP key=slicefs-gcmem side=slicefs files=22953 apparent=- sec=85.327 ccpu=15.372 dcpu=65.610 hwm=34 unmount_sec=0.067 kib=1566516
+DEDUP key=slicefs-powerloss side=plain files=26526 apparent=1687522876 sec=10.601 ccpu=6.262 dcpu=- hwm=- unmount_sec=- kib=1721840
+DEDUP key=slicefs-powerloss side=slicefs files=26526 apparent=- sec=66.163 ccpu=12.245 dcpu=50.900 hwm=70 unmount_sec=0.062 kib=1610912
+SPACE store=rootfs state=after_tag kib=1673592
+BLOBSTORE key=debian-bookworm new_blobs=6 new_bytes=52262222 sec=0.943 kib=48320
+BLOBSTORE key=python-3.12-bookworm new_blobs=12 new_bytes=348926845 sec=6.989 kib=376100
+BLOBSTORE key=python-3.13-bookworm new_blobs=9 new_bytes=50420296 sec=0.839 kib=411204
+BLOBSTORE key=node-lts-bookworm new_blobs=9 new_bytes=82483746 sec=1.503 kib=479240
+BLOBSTORE key=golang-bookworm new_blobs=10 new_bytes=174592635 sec=3.714 kib=641232
+BLOBSTORE key=rust-1.100-bookworm new_blobs=8 new_bytes=451839256 sec=9.396 kib=1068288
+BLOBSTORE key=slicefs-fusetest new_blobs=8 new_bytes=275719706 sec=4.951 kib=1338788
+BLOBSTORE key=debian-bookworm-slim new_blobs=6 new_bytes=30610101 sec=0.511 kib=1366796
+BLOBSTORE key=python-3.12-slim new_blobs=10 new_bytes=45451625 sec=0.821 kib=1409560
+BLOBSTORE key=postgres-17-bookworm new_blobs=18 new_bytes=149431580 sec=2.498 kib=1550440
+BLOBSTORE key=ubuntu-22.04 new_blobs=6 new_bytes=31875676 sec=1.065 kib=1580056
+BLOBSTORE key=alpine-3 new_blobs=7 new_bytes=3958109 sec=0.090 kib=1583868
+BLOBSTORE key=alpine-3.20 new_blobs=7 new_bytes=3711783 sec=0.102 kib=1587440
+BLOBSTORE key=alpine-latest new_blobs=7 new_bytes=3941697 sec=0.085 kib=1591236
+BLOBSTORE key=curl-8.11.1 new_blobs=5 new_bytes=9559667 sec=0.163 kib=1600520
+BLOBSTORE key=aws-cli new_blobs=7 new_bytes=146647308 sec=3.422 kib=1744116
+BLOBSTORE key=rustfs-1.0.7 new_blobs=15 new_bytes=140044913 sec=2.213 kib=1880948
+BLOBSTORE key=shellcheck new_blobs=6 new_bytes=2024906 sec=0.065 kib=1882948
+BLOBSTORE key=actionlint new_blobs=9 new_bytes=25311249 sec=0.478 kib=1907708
+BLOBSTORE key=hello-world new_blobs=6 new_bytes=9490 sec=0.038 kib=1907736
+BLOBSTORE key=slicefs-release-bench new_blobs=3 new_bytes=29972555 sec=0.640 kib=1937036
+BLOBSTORE key=slicefs-release-smoke-debian new_blobs=3 new_bytes=14776581 sec=0.262 kib=1951436
+BLOBSTORE key=slicefs-release-smoke-alpine new_blobs=3 new_bytes=13926338 sec=0.288 kib=1964940
+cp: missing file operand
+Try 'cp --help' for more information.
+FAIL blobs key=slicefs-gcmem cp: cp: missing file operand
+Try 'cp --help' for more information.
+BLOBSTORE key=slicefs-gcmem new_blobs=0 new_bytes=0 sec=0.288 kib=1964940
+BLOBSTORE key=slicefs-powerloss new_blobs=7 new_bytes=38173310 sec=0.991 kib=2002484
+done dedup load=1.07
+== import rounds=4 date=2026-12-17T23:40:54Z load=1.07
+ROW r=1 part=import img=debian-bookworm op=import side=plain files=5244 mib=111.3 sec=1.088 ccpu=0.492 dcpu=- hwm=- load=1.15
+SPACE r=1 part=import img=debian-bookworm side=plain kib=129176
+ROW r=1 part=import img=debian-bookworm op=import side=slicefs files=5244 mib=109.6 sec=9.443 ccpu=1.271 dcpu=6.820 hwm=67 load=1.29
+SPACE r=1 part=import img=debian-bookworm side=slicefs state=after_sync kib=149928
+UNMOUNT r=1 part=import img=debian-bookworm sec=0.038
+SPACE r=1 part=import img=debian-bookworm side=slicefs state=after_unmount kib=52248
+ROW r=1 part=import img=python-3.12-bookworm op=import side=plain files=24503 mib=964.3 sec=8.110 ccpu=5.026 dcpu=- hwm=- load=1.56
+SPACE r=1 part=import img=python-3.12-bookworm side=plain kib=1054532
+ROW r=1 part=import img=python-3.12-bookworm op=import side=slicefs files=24503 mib=963.6 sec=64.815 ccpu=9.079 dcpu=48.960 hwm=132 load=1.85
+SPACE r=1 part=import img=python-3.12-bookworm side=slicefs state=after_sync kib=398680
+UNMOUNT r=1 part=import img=python-3.12-bookworm sec=0.072
+SPACE r=1 part=import img=python-3.12-bookworm side=slicefs state=after_unmount kib=375500
+ROW r=2 part=import img=debian-bookworm op=import side=slicefs files=5244 mib=111.2 sec=9.303 ccpu=1.225 dcpu=6.880 hwm=68 load=1.71
+SPACE r=2 part=import img=debian-bookworm side=slicefs state=after_sync kib=149928
+UNMOUNT r=2 part=import img=debian-bookworm sec=0.037
+SPACE r=2 part=import img=debian-bookworm side=slicefs state=after_unmount kib=52248
+ROW r=2 part=import img=debian-bookworm op=import side=plain files=5244 mib=111.3 sec=1.207 ccpu=0.524 dcpu=- hwm=- load=1.66
+SPACE r=2 part=import img=debian-bookworm side=plain kib=129176
+ROW r=2 part=import img=python-3.12-bookworm op=import side=slicefs files=24503 mib=963.6 sec=63.123 ccpu=8.492 dcpu=48.690 hwm=132 load=1.89
+SPACE r=2 part=import img=python-3.12-bookworm side=slicefs state=after_sync kib=394776
+UNMOUNT r=2 part=import img=python-3.12-bookworm sec=0.059
+SPACE r=2 part=import img=python-3.12-bookworm side=slicefs state=after_unmount kib=375524
+ROW r=2 part=import img=python-3.12-bookworm op=import side=plain files=24503 mib=964.3 sec=7.984 ccpu=3.224 dcpu=- hwm=- load=1.84
+SPACE r=2 part=import img=python-3.12-bookworm side=plain kib=1054532
+ROW r=3 part=import img=debian-bookworm op=import side=plain files=5244 mib=111.3 sec=1.057 ccpu=0.578 dcpu=- hwm=- load=1.77
+SPACE r=3 part=import img=debian-bookworm side=plain kib=129176
+ROW r=3 part=import img=debian-bookworm op=import side=slicefs files=5244 mib=111.2 sec=8.494 ccpu=1.125 dcpu=6.400 hwm=68 load=2.04
+SPACE r=3 part=import img=debian-bookworm side=slicefs state=after_sync kib=149928
+UNMOUNT r=3 part=import img=debian-bookworm sec=0.032
+SPACE r=3 part=import img=debian-bookworm side=slicefs state=after_unmount kib=52248
+ROW r=3 part=import img=python-3.12-bookworm op=import side=plain files=24503 mib=964.3 sec=8.672 ccpu=4.591 dcpu=- hwm=- load=1.96
+SPACE r=3 part=import img=python-3.12-bookworm side=plain kib=1054532
+ROW r=3 part=import img=python-3.12-bookworm op=import side=slicefs files=24503 mib=963.6 sec=73.885 ccpu=10.406 dcpu=54.870 hwm=126 load=1.93
+SPACE r=3 part=import img=python-3.12-bookworm side=slicefs state=after_sync kib=477572
+UNMOUNT r=3 part=import img=python-3.12-bookworm sec=0.073
+SPACE r=3 part=import img=python-3.12-bookworm side=slicefs state=after_unmount kib=375320
+ROW r=4 part=import img=debian-bookworm op=import side=slicefs files=5244 mib=111.2 sec=9.215 ccpu=1.228 dcpu=6.920 hwm=68 load=2.12
+SPACE r=4 part=import img=debian-bookworm side=slicefs state=after_sync kib=149928
+UNMOUNT r=4 part=import img=debian-bookworm sec=0.033
+SPACE r=4 part=import img=debian-bookworm side=slicefs state=after_unmount kib=52248
+ROW r=4 part=import img=debian-bookworm op=import side=plain files=5244 mib=111.3 sec=0.984 ccpu=0.469 dcpu=- hwm=- load=2.12
+SPACE r=4 part=import img=debian-bookworm side=plain kib=129176
+ROW r=4 part=import img=python-3.12-bookworm op=import side=slicefs files=24503 mib=963.6 sec=69.503 ccpu=10.305 dcpu=52.390 hwm=127 load=2.29
+SPACE r=4 part=import img=python-3.12-bookworm side=slicefs state=after_sync kib=486676
+UNMOUNT r=4 part=import img=python-3.12-bookworm sec=0.057
+SPACE r=4 part=import img=python-3.12-bookworm side=slicefs state=after_unmount kib=375284
+ROW r=4 part=import img=python-3.12-bookworm op=import side=plain files=24503 mib=964.3 sec=7.931 ccpu=4.699 dcpu=- hwm=- load=2.09
+SPACE r=4 part=import img=python-3.12-bookworm side=plain kib=1054532
+done import fails=0 load=2.09
+== read rounds=4 date=2026-12-17T23:47:32Z load=2.09
+ROW r=1 part=read img=python-3.12-bookworm op=read_all_cold side=plain files=24503 mib=964.3 sec=1.727 ccpu=1.843 dcpu=- hwm=- load=2.00
+ROW r=1 part=read img=python-3.12-bookworm op=read_all_warm side=plain files=24503 mib=964.3 sec=0.751 ccpu=0.799 dcpu=- hwm=- load=2.00
+ROW r=1 part=read img=python-3.12-bookworm op=start_cold side=plain files=1 mib=0.0 sec=0.076 ccpu=0.073 dcpu=- hwm=- load=2.00
+ROW r=1 part=read img=python-3.12-bookworm op=start_warm side=plain files=1 mib=0.0 sec=0.054 ccpu=0.050 dcpu=- hwm=- load=2.00
+ROW r=1 part=read img=python-3.12-bookworm op=read_all_cold side=slicefs files=24503 mib=964.3 sec=77.533 ccpu=5.758 dcpu=81.280 hwm=88 load=1.93
+ROW r=1 part=read img=python-3.12-bookworm op=read_all_warm side=slicefs files=24503 mib=964.3 sec=73.905 ccpu=4.674 dcpu=77.610 hwm=89 load=2.06
+ROW r=1 part=read img=python-3.12-bookworm op=start_cold side=slicefs files=1 mib=0.0 sec=1.407 ccpu=0.124 dcpu=1.300 hwm=79 load=1.89
+ROW r=1 part=read img=python-3.12-bookworm op=start_warm side=slicefs files=1 mib=0.0 sec=0.618 ccpu=0.067 dcpu=0.530 hwm=80 load=1.89
+ROW r=1 part=read img=node-lts-bookworm op=read_all_cold side=plain files=27168 mib=1100.3 sec=3.873 ccpu=4.019 dcpu=- hwm=- load=1.82
+ROW r=1 part=read img=node-lts-bookworm op=read_all_warm side=plain files=27168 mib=1100.3 sec=0.871 ccpu=0.939 dcpu=- hwm=- load=1.82
+ROW r=1 part=read img=node-lts-bookworm op=start_cold side=plain files=1 mib=0.0 sec=0.116 ccpu=0.118 dcpu=- hwm=- load=1.82
+ROW r=1 part=read img=node-lts-bookworm op=start_warm side=plain files=1 mib=0.0 sec=0.069 ccpu=0.070 dcpu=- hwm=- load=1.82
+ROW r=1 part=read img=node-lts-bookworm op=read_all_cold side=slicefs files=27168 mib=1100.3 sec=84.253 ccpu=6.986 dcpu=87.890 hwm=91 load=1.98
+ROW r=1 part=read img=node-lts-bookworm op=read_all_warm side=slicefs files=27168 mib=1100.3 sec=74.529 ccpu=5.272 dcpu=83.090 hwm=91 load=2.05
+ROW r=1 part=read img=node-lts-bookworm op=start_cold side=slicefs files=1 mib=0.0 sec=3.667 ccpu=0.225 dcpu=3.800 hwm=81 load=2.28
+ROW r=1 part=read img=node-lts-bookworm op=start_warm side=slicefs files=1 mib=0.0 sec=0.767 ccpu=0.111 dcpu=0.660 hwm=78 load=2.28
+ROW r=2 part=read img=python-3.12-bookworm op=read_all_cold side=slicefs files=24503 mib=964.3 sec=71.765 ccpu=5.006 dcpu=76.860 hwm=89 load=2.21
+ROW r=2 part=read img=python-3.12-bookworm op=read_all_warm side=slicefs files=24503 mib=964.3 sec=67.321 ccpu=4.375 dcpu=73.720 hwm=91 load=2.47
+ROW r=2 part=read img=python-3.12-bookworm op=start_cold side=slicefs files=1 mib=0.0 sec=1.384 ccpu=0.125 dcpu=1.290 hwm=78 load=2.27
+ROW r=2 part=read img=python-3.12-bookworm op=start_warm side=slicefs files=1 mib=0.0 sec=0.596 ccpu=0.066 dcpu=0.520 hwm=79 load=2.27
+ROW r=2 part=read img=python-3.12-bookworm op=read_all_cold side=plain files=24503 mib=964.3 sec=3.402 ccpu=3.516 dcpu=- hwm=- load=2.17
+ROW r=2 part=read img=python-3.12-bookworm op=read_all_warm side=plain files=24503 mib=964.3 sec=0.770 ccpu=0.822 dcpu=- hwm=- load=2.17
+ROW r=2 part=read img=python-3.12-bookworm op=start_cold side=plain files=1 mib=0.0 sec=0.067 ccpu=0.067 dcpu=- hwm=- load=2.17
+ROW r=2 part=read img=python-3.12-bookworm op=start_warm side=plain files=1 mib=0.0 sec=0.035 ccpu=0.035 dcpu=- hwm=- load=2.17
+ROW r=2 part=read img=node-lts-bookworm op=read_all_cold side=slicefs files=27168 mib=1100.3 sec=82.703 ccpu=6.081 dcpu=86.230 hwm=91 load=2.17
+ROW r=2 part=read img=node-lts-bookworm op=read_all_warm side=slicefs files=27168 mib=1100.3 sec=77.515 ccpu=5.331 dcpu=84.510 hwm=91 load=2.10
+ROW r=2 part=read img=node-lts-bookworm op=start_cold side=slicefs files=1 mib=0.0 sec=3.113 ccpu=0.189 dcpu=3.160 hwm=81 load=2.01
+ROW r=2 part=read img=node-lts-bookworm op=start_warm side=slicefs files=1 mib=0.0 sec=0.659 ccpu=0.103 dcpu=0.530 hwm=80 load=2.01
+ROW r=2 part=read img=node-lts-bookworm op=read_all_cold side=plain files=27168 mib=1100.3 sec=3.082 ccpu=3.228 dcpu=- hwm=- load=1.93
+ROW r=2 part=read img=node-lts-bookworm op=read_all_warm side=plain files=27168 mib=1100.3 sec=0.826 ccpu=0.896 dcpu=- hwm=- load=1.93
+ROW r=2 part=read img=node-lts-bookworm op=start_cold side=plain files=1 mib=0.0 sec=0.163 ccpu=0.168 dcpu=- hwm=- load=1.93
+ROW r=2 part=read img=node-lts-bookworm op=start_warm side=plain files=1 mib=0.0 sec=0.066 ccpu=0.068 dcpu=- hwm=- load=1.93
+ROW r=3 part=read img=python-3.12-bookworm op=read_all_cold side=plain files=24503 mib=964.3 sec=2.125 ccpu=2.235 dcpu=- hwm=- load=1.85
+ROW r=3 part=read img=python-3.12-bookworm op=read_all_warm side=plain files=24503 mib=964.3 sec=0.744 ccpu=0.801 dcpu=- hwm=- load=1.85
+ROW r=3 part=read img=python-3.12-bookworm op=start_cold side=plain files=1 mib=0.0 sec=0.069 ccpu=0.069 dcpu=- hwm=- load=1.85
+ROW r=3 part=read img=python-3.12-bookworm op=start_warm side=plain files=1 mib=0.0 sec=0.037 ccpu=0.037 dcpu=- hwm=- load=1.85
+ROW r=3 part=read img=python-3.12-bookworm op=read_all_cold side=slicefs files=24503 mib=964.3 sec=78.071 ccpu=5.781 dcpu=82.470 hwm=91 load=2.09
+ROW r=3 part=read img=python-3.12-bookworm op=read_all_warm side=slicefs files=24503 mib=964.3 sec=71.577 ccpu=4.556 dcpu=78.090 hwm=90 load=2.33
+ROW r=3 part=read img=python-3.12-bookworm op=start_cold side=slicefs files=1 mib=0.0 sec=1.408 ccpu=0.130 dcpu=1.330 hwm=80 load=2.30
+ROW r=3 part=read img=python-3.12-bookworm op=start_warm side=slicefs files=1 mib=0.0 sec=0.666 ccpu=0.076 dcpu=0.560 hwm=81 load=2.30
+ROW r=3 part=read img=node-lts-bookworm op=read_all_cold side=plain files=27168 mib=1100.3 sec=3.685 ccpu=3.841 dcpu=- hwm=- load=2.30
+ROW r=3 part=read img=node-lts-bookworm op=read_all_warm side=plain files=27168 mib=1100.3 sec=0.793 ccpu=0.853 dcpu=- hwm=- load=2.20
+ROW r=3 part=read img=node-lts-bookworm op=start_cold side=plain files=1 mib=0.0 sec=0.199 ccpu=0.201 dcpu=- hwm=- load=2.20
+ROW r=3 part=read img=node-lts-bookworm op=start_warm side=plain files=1 mib=0.0 sec=0.072 ccpu=0.074 dcpu=- hwm=- load=2.20
+ROW r=3 part=read img=node-lts-bookworm op=read_all_cold side=slicefs files=27168 mib=1100.3 sec=82.439 ccpu=6.397 dcpu=89.270 hwm=88 load=1.94
+ROW r=3 part=read img=node-lts-bookworm op=read_all_warm side=slicefs files=27168 mib=1100.3 sec=79.602 ccpu=5.727 dcpu=86.540 hwm=91 load=1.94
+ROW r=3 part=read img=node-lts-bookworm op=start_cold side=slicefs files=1 mib=0.0 sec=3.439 ccpu=0.316 dcpu=3.260 hwm=81 load=1.86
+ROW r=3 part=read img=node-lts-bookworm op=start_warm side=slicefs files=1 mib=0.0 sec=0.669 ccpu=0.106 dcpu=0.530 hwm=80 load=1.86
+ROW r=4 part=read img=python-3.12-bookworm op=read_all_cold side=slicefs files=24503 mib=964.3 sec=81.343 ccpu=6.527 dcpu=85.020 hwm=89 load=2.05
+ROW r=4 part=read img=python-3.12-bookworm op=read_all_warm side=slicefs files=24503 mib=964.3 sec=70.660 ccpu=4.788 dcpu=77.600 hwm=90 load=1.86
+ROW r=4 part=read img=python-3.12-bookworm op=start_cold side=slicefs files=1 mib=0.0 sec=1.327 ccpu=0.124 dcpu=1.260 hwm=79 load=1.87
+ROW r=4 part=read img=python-3.12-bookworm op=start_warm side=slicefs files=1 mib=0.0 sec=0.603 ccpu=0.068 dcpu=0.520 hwm=80 load=1.87
+ROW r=4 part=read img=python-3.12-bookworm op=read_all_cold side=plain files=24503 mib=964.3 sec=2.610 ccpu=2.723 dcpu=- hwm=- load=1.87
+ROW r=4 part=read img=python-3.12-bookworm op=read_all_warm side=plain files=24503 mib=964.3 sec=0.730 ccpu=0.774 dcpu=- hwm=- load=1.87
+ROW r=4 part=read img=python-3.12-bookworm op=start_cold side=plain files=1 mib=0.0 sec=0.071 ccpu=0.071 dcpu=- hwm=- load=1.96
+ROW r=4 part=read img=python-3.12-bookworm op=start_warm side=plain files=1 mib=0.0 sec=0.035 ccpu=0.036 dcpu=- hwm=- load=1.96
+ROW r=4 part=read img=node-lts-bookworm op=read_all_cold side=slicefs files=27168 mib=1100.3 sec=76.084 ccpu=6.153 dcpu=81.940 hwm=93 load=1.89
+ROW r=4 part=read img=node-lts-bookworm op=read_all_warm side=slicefs files=27168 mib=1100.3 sec=75.003 ccpu=5.020 dcpu=82.220 hwm=92 load=1.80
+ROW r=4 part=read img=node-lts-bookworm op=start_cold side=slicefs files=1 mib=0.0 sec=2.997 ccpu=0.189 dcpu=3.060 hwm=80 load=1.82
+ROW r=4 part=read img=node-lts-bookworm op=start_warm side=slicefs files=1 mib=0.0 sec=0.584 ccpu=0.092 dcpu=0.480 hwm=80 load=1.82
+ROW r=4 part=read img=node-lts-bookworm op=read_all_cold side=plain files=27168 mib=1100.3 sec=3.525 ccpu=3.666 dcpu=- hwm=- load=1.84
+ROW r=4 part=read img=node-lts-bookworm op=read_all_warm side=plain files=27168 mib=1100.3 sec=0.903 ccpu=0.967 dcpu=- hwm=- load=1.84
+ROW r=4 part=read img=node-lts-bookworm op=start_cold side=plain files=1 mib=0.0 sec=0.151 ccpu=0.152 dcpu=- hwm=- load=1.84
+ROW r=4 part=read img=node-lts-bookworm op=start_warm side=plain files=1 mib=0.0 sec=0.061 ccpu=0.062 dcpu=- hwm=- load=1.84
+done read fails=0 load=1.84
+== profile date=2026-12-18T00:09:17Z load=1.84
+TOOLS perf version 6.1.195
+PROF name=import units=24503 samples=27585
+PROF name=read_all_cold units=24503 samples=42852
+PROF name=start_cold units=1 samples=724
+done profile load=1.95
