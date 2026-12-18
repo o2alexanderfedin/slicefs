@@ -2,17 +2,17 @@
 gsd_state_version: "1.0"
 milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
-current_phase: 62
-current_phase_name: Chunk-index layout measurement
-status: verifying
+current_phase: 57
+current_phase_name: Branch open at scale
+status: executing
 stopped_at: Completed 57-04-PLAN.md
 last_updated: "2026-12-18T21:29:32.660Z"
 last_activity: 2026-12-18
-last_activity_desc: Phase 62 execution started
+last_activity_desc: Phase 57 execution (57-01..04 done; Phase 62 complete, PR #711 merged)
 state_head: 995f2eae20d8472243f4d6f722ff3dfb71b79c20
 progress:
   total_phases: 6
-  completed_phases: 0
+  completed_phases: 1
   total_plans: 17
   completed_plans: 10
   percent: 0
@@ -25,7 +25,7 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-18)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 62 — Chunk-index layout measurement
+**Current focus:** Phase 57 — Branch open at scale
 
 ## Current Position
 
