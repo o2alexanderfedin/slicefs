@@ -112,7 +112,7 @@ fn sharded(shards: &str) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(&json).expect("json")).expect("parse")
 }
 
-fn entry<'a>(v: &'a serde_json::Value, s: u64) -> &'a serde_json::Value {
+fn entry(v: &serde_json::Value, s: u64) -> &serde_json::Value {
     v["shards"].as_array().expect("shards").iter().find(|e| e["shards"] == s).unwrap_or_else(|| panic!("no shard count {s} in {v}"))
 }
 
@@ -144,4 +144,27 @@ fn too_many_shards_for_in_ram_exit_1() {
     // 1024 / 32 = 32 is below 64.
     let (code, _) = run(&["layouts", "--ids", "2000", "--in-ram", "1024", "--layouts", "none", "--shards", "32", "--json", p(&json)]);
     assert_eq!(code, 1);
+}
+
+#[test]
+fn the_full_merge_of_shard_0_leaves_one_run() {
+    let v = sharded("1,4");
+    let (one, four) = (entry(&v, 1), entry(&v, 4));
+    // 20000 ids, flushes of 1024: the last 20000 mod 1024 entries stay in the map.
+    assert_eq!(one["full_merge"]["entries"].as_u64(), Some(20000 - 20000 % 1024), "{one}");
+    let small = four["full_merge"]["entries"].as_u64().expect("entries");
+    assert!(small > 0 && small < one["full_merge"]["entries"].as_u64().expect("entries"), "{four}");
+    for e in [one, four] {
+        let m = &e["full_merge"];
+        assert_eq!(m["shard"], 0, "{e}");
+        assert!(m["runs_in"].as_u64().expect("runs_in") >= 1, "{e}");
+        assert!(m["out_bytes"].as_u64().expect("out_bytes") > 0, "{e}");
+        assert!(m["bytes_written"].as_u64().expect("bytes_written") > 0, "{e}");
+        assert!(m["bytes_read"].as_u64().expect("bytes_read") > 0, "{e}");
+        // One run is left in shard 0: a miss checks one run, a hit at most one.
+        assert!(m["after"]["miss"].as_f64().expect("after miss") <= 1.0, "{e}");
+        assert!(m["after"]["hit"].as_f64().expect("after hit") <= 1.0, "{e}");
+        // Before the merge a miss checks every run of the shard.
+        assert_eq!(m["before"]["miss"].as_f64(), m["runs_in"].as_f64(), "{e}");
+    }
 }

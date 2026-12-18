@@ -21,12 +21,18 @@
 //! The JSON entry of an S (the list `shards` of the layouts JSON):
 //! `shards`, `shard_in_ram`, `build_ms`, `bytes_written` (all shards, all
 //! flushes and merges), `largest_file` (the largest length that any file
-//! reached), `runs` and `flushes` ({min, max, mean} over the shards), `files`,
+//! reached, before the full merge), `runs` and `flushes` ({min, max, mean} over the shards), `files`,
 //! `file_bytes`, `side_bytes`, `heap_after`, and `lookup` with `hit` and
 //! `miss`, each {`runs_checked`: the mean runs checked per lookup (mapped
 //! reader of each shard), `ns`: the ns per lookup of the current layout
-//! through the shards, one value for each measured pass}. The counts are
-//! exact; the ns values depend on the load of the machine.
+//! through the shards, one value for each measured pass}, and `full_merge`:
+//! the merge of all runs of shard 0 into one run (`index::merged`, the merge
+//! size of one shard): `shard` (0), `runs_in`, `entries`, `bytes_read` and
+//! `bytes_written` (the counters of the scratch of shard 0 over the merge),
+//! `out_bytes` (the length of the new file), `ms`, and `before` and `after`,
+//! each {`hit`, `miss`}: the mean runs checked per lookup for the ids of
+//! shard 0 (null when no lookup id belongs to shard 0). The counts are exact;
+//! the ns values depend on the load of the machine.
 
 use crate::layouts::{die, Files, Layout, Mapped, Shared, Want};
 use crate::mapped::RunLayout;
@@ -172,8 +178,67 @@ pub(crate) fn runs_checked(mapped: &mut [Mapped], shards: &[Shared], s: u64, ids
     Some((runs_total(mapped, shards) - before) as f64 / ids.len() as f64)
 }
 
-/// Measures one built index: the lookups through the shards. Gives the JSON
-/// entry of this shard count.
+/// The full merge of shard 0: all its runs become one run. Gives the JSON of
+/// `full_merge`. The maps of the shard must be dropped by the caller.
+fn full_merge(ix: &mut Sharded, hits: &[Want], misses: &[Want], before: (Option<f64>, Option<f64>)) -> Value {
+    let s = ix.s;
+    let sh = &mut ix.shards[0];
+    if sh.runs.is_empty() {
+        die("full merge: shard 0 has no run; use more ids or fewer shards");
+    }
+    let runs_in = sh.runs.len();
+    let total: u64 = sh.runs.iter().map(|r| r.count()).sum();
+    let files = sh.files.clone();
+    let scratch: Arc<dyn Scratch> = files.clone();
+    let (read0, written0) = (files.read_bytes(), files.written());
+    let t = Instant::now();
+    let run = index::merged(&scratch, &ix.cache, &sh.runs).unwrap_or_else(|e| die(&format!("full merge: {e:?}")));
+    let ms = t.elapsed().as_millis() as u64;
+    let (bytes_read, bytes_written) = (files.read_bytes() - read0, files.written() - written0);
+    let entries = run.count();
+    // The old runs go here: each removes its file.
+    sh.runs = vec![Arc::new(run)];
+    if entries != total {
+        die(&format!("full merge: {total} entries in, {entries} out"));
+    }
+    // The new file is the only file of the shard, and has the length that the
+    // copied layout gives for its count.
+    let live = files.live();
+    if live.len() != 1 {
+        die(&format!("full merge: {} files after the merge, not 1", live.len()));
+    }
+    let out_bytes = live[0].2;
+    let want = RunLayout::new(entries).len;
+    if out_bytes != want {
+        die(&format!("full merge: the new file has {out_bytes} bytes, the layout of {entries} entries has {want}"));
+    }
+    // The mapped reader on the new file; every answer is checked, so a lost
+    // entry ends the run.
+    let mut m = [Mapped::new("mapped", false, &ix.shards[0])];
+    let after = (
+        runs_checked(&mut m, &ix.shards[..1], s, &of_shard_0(hits, s)),
+        runs_checked(&mut m, &ix.shards[..1], s, &of_shard_0(misses, s)),
+    );
+    json!({
+        "shard": 0,
+        "runs_in": runs_in,
+        "entries": entries,
+        "bytes_read": bytes_read,
+        "bytes_written": bytes_written,
+        "out_bytes": out_bytes,
+        "ms": ms,
+        "before": {"hit": before.0, "miss": before.1},
+        "after": {"hit": after.0, "miss": after.1},
+    })
+}
+
+/// The lookups whose id belongs to shard 0.
+fn of_shard_0(ids: &[Want], s: u64) -> Vec<Want> {
+    ids.iter().filter(|(id, _)| shard_of(id, s) == 0).cloned().collect()
+}
+
+/// Measures one built index: the lookups through the shards, then the full
+/// merge of shard 0. Gives the JSON entry of this shard count.
 pub(crate) fn measure(ix: &mut Sharded, hits: &[Want], misses: &[Want], passes: u64) -> Value {
     let s = ix.s;
     let mut mapped: Vec<Mapped> = ix.shards.iter().map(|sh| Mapped::new("mapped", false, sh)).collect();
@@ -190,12 +255,20 @@ pub(crate) fn measure(ix: &mut Sharded, hits: &[Want], misses: &[Want], passes: 
     // The runs checked, exact: one pass of the mapped readers.
     let hit_runs = runs_checked(&mut mapped, &ix.shards, s, hits);
     let miss_runs = runs_checked(&mut mapped, &ix.shards, s, misses);
+    // The same count for the ids of shard 0 only, before the merge.
+    let before = (
+        runs_checked(&mut mapped[..1], &ix.shards[..1], s, &of_shard_0(hits, s)),
+        runs_checked(&mut mapped[..1], &ix.shards[..1], s, &of_shard_0(misses, s)),
+    );
+    // The maps go first: the merge removes the files that they map.
     drop(mapped);
 
     let runs: Vec<u64> = ix.shards.iter().map(|sh| sh.runs.len() as u64).collect();
+    let flushes = spread(&ix.flushes);
+    let rs = spread(&runs);
+    let merge = full_merge(ix, hits, misses, before);
     let f = &ix.facts;
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
-    let rs = spread(&runs);
     println!(
         "shard shards={s} ms={} runs_min={} runs_max={} runs_mean={:.3} bytes_written={} largest_file={} hit_runs={} miss_runs={} hit_ns={:.1} miss_ns={:.1}",
         f.ms,
@@ -209,6 +282,19 @@ pub(crate) fn measure(ix: &mut Sharded, hits: &[Want], misses: &[Want], passes: 
         mean(&hit_ns),
         mean(&miss_ns)
     );
+    println!(
+        "full_merge shard=0 runs_in={} entries={} bytes_read={} bytes_written={} out_bytes={} ms={} hit_runs_before={} hit_runs_after={} miss_runs_before={} miss_runs_after={}",
+        merge["runs_in"],
+        merge["entries"],
+        merge["bytes_read"],
+        merge["bytes_written"],
+        merge["out_bytes"],
+        merge["ms"],
+        merge["before"]["hit"],
+        merge["after"]["hit"],
+        merge["before"]["miss"],
+        merge["after"]["miss"]
+    );
     json!({
         "shards": s,
         "shard_in_ram": ix.per,
@@ -216,7 +302,7 @@ pub(crate) fn measure(ix: &mut Sharded, hits: &[Want], misses: &[Want], passes: 
         "bytes_written": f.bytes_written,
         "largest_file": f.largest_file,
         "runs": rs,
-        "flushes": spread(&ix.flushes),
+        "flushes": flushes,
         "files": f.files,
         "file_bytes": f.file_bytes,
         "side_bytes": f.side_bytes,
@@ -225,5 +311,6 @@ pub(crate) fn measure(ix: &mut Sharded, hits: &[Want], misses: &[Want], passes: 
             "hit": {"runs_checked": hit_runs, "ns": hit_ns},
             "miss": {"runs_checked": miss_runs, "ns": miss_ns},
         },
+        "full_merge": merge,
     })
 }
