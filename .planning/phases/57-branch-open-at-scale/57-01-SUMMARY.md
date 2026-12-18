@@ -1,0 +1,105 @@
+---
+phase: 57-branch-open-at-scale
+plan: 01
+subsystem: storage-engine-design
+tags: [store-index, one-way-door, old-binaries, docs, probe]
+
+requires: []
+provides:
+  - "docs/design/store-index.md: the proposal page for the owner OK (layouts A/B/C, D1-D14, old binaries with probe facts, rehash)"
+  - "scripts/docker-linux-test/old-binaries.sh and run.sh mode old-binaries (reused by plan 57-11)"
+affects: [57-05, 57-06, 57-08, 57-09, 57-10, 57-11]
+
+actuals:
+  tokens: 13200
+  tasks: 2
+  commits: 2
+
+plan_head_before: cef1ca9177ecd7e872da4c02f1589c4bfbc2af31
+plan_head_after: 4a306b23af4cec353df2f125ae80e640ba29c294
+
+key-files:
+  created:
+    - docs/design/store-index.md
+    - scripts/docker-linux-test/old-binaries.sh
+  modified:
+    - scripts/docker-linux-test/run.sh
+
+key-decisions: []
+requirements-completed: []
+---
+
+# Phase 57 Plan 01: Store index proposal and old-binary probe (PARTIAL: stopped at the owner decision)
+
+**Tasks 1 and 2 are done. Task 3 (`checkpoint:decision`, `gate="blocking-human"`, no `auto_select`) is NOT done: this SUMMARY has no owner-answer section and no `status: complete`. STATE.md and ROADMAP.md were not advanced. The continuation after the owner answer writes the owner answer section and completes the SUMMARY.**
+
+## Accomplishments
+
+- `docs/design/store-index.md` (commit a0a2946d, probe facts added in 4a306b23): why, the six rules, the shared proposal, layouts A/B/C with derived sizes and costs at 5,037 / 10M / 100M / 1B ids, the 18 Phase 62 rows copied whole from `chunk-store.md`, D1-D14 with the one-way column, the old-binary table, the probe, the rehash rules.
+- `scripts/docker-linux-test/old-binaries.sh` and `run.sh old-binaries` (commit 4a306b23): host download with a fail-closed `SHA256SUMS` check (exactly one line, must match), then the script in Docker with its own `timeout`s.
+- No file under `crates/` or `vendor/` changed (guard prints `guard-present` after each task).
+
+## Probe: step lines and fact lines, word for word
+
+Run: `scripts/docker-linux-test/run.sh old-binaries` (second run; the log of the first run is not kept). Steps: 10 (5 for each tag), facts: 2 `store-create` lines.
+
+```text
+fact v2.6.0 store-create-control exit=2 line=error: unrecognized subcommand 'store'
+fact v2.6.0 store-create exit=2 line=error: unrecognized subcommand 'store' tree=same
+v2.6.0 root-create: ok
+v2.6.0 branch-write: ok
+v2.6.0 gc: ok
+fact v2.6.0 rehash-dry-run-control exit=1 line=slicefs rehash error: no committed state found on the branch of /tmp/old-bin/work/v2.6.0.ctl
+v2.6.0 rehash-dry-run: ok
+v2.6.0 read-back: ok
+fact v2.7.0 store-create-control exit=0 line=store exists, same settings: nothing was written
+fact v2.7.0 store-create exit=0 line=store exists, same settings: nothing was written tree=same
+v2.7.0 root-create: ok
+v2.7.0 branch-write: ok
+v2.7.0 gc: ok
+fact v2.7.0 rehash-dry-run-control exit=0 line=Objects of another hash: 157, about 1575539 bytes. A real run writes every value into the new store; this is an estimate of how many objects change their hash.
+v2.7.0 rehash-dry-run: ok
+v2.7.0 read-back: ok
+```
+
+Reading of the facts:
+
+- Research A11 (an old `store create` calls a store with `index/` "not a store") is **not confirmed**: v2.7.0 answers "exists", exit 0, tree unchanged. The control before `index/` gives the same line. `has_engine_spaces` needs the engine folders, and `index/` is then one more user entry. v2.6.0 has no `store create` at all (exit 2, usage error).
+- All five steps passed on both tags with an `index/d-probe` junk file in the copy; `gc` left it unchanged.
+- First run, fixed in the script: v2.6.0 `rehash --dry-run` with no `--branch` failed ("no committed state found on the branch of ..."). The control line shows the same answer on a base store with no `index/`: a v2.6.0 behavior, not an index cost. The step now passes `--branch`.
+- Limit of the probe: the `index/` content is junk (location probe only). No role-3 object exists, so the old collector rule (F14) rests on the code of both tags, not on a run.
+- The step `root-create` runs `root create` (empty branch) and `root clone` of the tag (the branch with the seeded files), because `root create` alone has no seeded files for the read back.
+
+## Deviations from Plan
+
+**1. [Rule 1 - Bug] Probe script: first run FAIL of v2.6.0 `rehash-dry-run`.** Found in the first run. Cause: v2.6.0 asks for a commit on the branch of the host. Fix: `--branch <branch>` in the step, and a `rehash-dry-run-control` fact line for the answer without it. Files: `scripts/docker-linux-test/old-binaries.sh`. Commit 4a306b23.
+
+**2. [Plan wording] v2.6.0 has no `store create`.** The plan expected `store create` on both tags. The fact line records the usage error. Two `store-create` fact lines still exist (one for each tag), as the verify needs.
+
+**3. [Scope] Extra fact lines.** `store-create-control` and `rehash-dry-run-control` are not in the plan. They are controls that make the facts readable.
+
+Otherwise: Tasks 1 and 2 as written. The page does not use the STALE words, and it names no `.planning` file, memory note or program that embeds SliceFS. D14 uses the wording of the plan, so "plan 57-02" appears in the public text twice.
+
+## Checks run
+
+- `python3 -I scripts/docs-check.py pages docs/design/store-index.md`: ok.
+- `python3 -I scripts/docs-check.py same-facts <draft> docs/design/store-index.md` (draft = the first plain version, saved in the scratchpad; the probe section was added after the pass): ok.
+- The 18-row python check of Task 1: `ok 18`. `grep -c "^| D14 "` = 1, `grep -c "^## Three layouts"` = 1, link grep >= 1.
+- `bash -n` of both scripts; `old-binaries.sh` has git mode 100755.
+- Probe verify greps on the log: 10 step lines, 2 `store-create` fact lines.
+
+## af:plain
+
+| file | kind | af:plain | same-facts |
+|---|---|---|---|
+| docs/design/store-index.md | new | yes | ok |
+
+The text was written under the af:plain rules in one pass (skill loaded before writing). The draft copy was saved, then a review pass changed 8 phrases (`-ing` forms and a noun chain). The probe section was written in the same style after the same-facts run.
+
+## Threat Flags
+
+None. The old binaries run only in the container, on a copy of a store in `/tmp`, after a `SHA256SUMS` check (T-57-01).
+
+## Open item
+
+The owner answer is not recorded. The plan is at the `checkpoint:decision` of Task 3.
