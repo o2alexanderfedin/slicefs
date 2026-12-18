@@ -41,7 +41,7 @@ requirements-completed: []
 
 ## Probe: step lines and fact lines, word for word
 
-Run: `scripts/docker-linux-test/run.sh old-binaries` (second run; the log of the first run is not kept). Steps: 10 (5 for each tag), facts: 2 `store-create` lines.
+Run: `scripts/docker-linux-test/run.sh old-binaries` (third run, with an empty `lock-index` file in the store root beside `index/d-probe`; the logs of runs 1 and 2 are in the scratchpad as `old-bin-probe.log` and `old-bin-probe2.log`; run 2 gave the same step lines and the same facts but for the object count of the v2.7.0 control line). Steps: 10 (5 for each tag), facts: 2 `store-create` lines.
 
 ```text
 fact v2.6.0 store-create-control exit=2 line=error: unrecognized subcommand 'store'
@@ -57,14 +57,14 @@ fact v2.7.0 store-create exit=0 line=store exists, same settings: nothing was wr
 v2.7.0 root-create: ok
 v2.7.0 branch-write: ok
 v2.7.0 gc: ok
-fact v2.7.0 rehash-dry-run-control exit=0 line=Objects of another hash: 157, about 1575539 bytes. A real run writes every value into the new store; this is an estimate of how many objects change their hash.
+fact v2.7.0 rehash-dry-run-control exit=0 line=Objects of another hash: 165, about 1575539 bytes. A real run writes every value into the new store; this is an estimate of how many objects change their hash.
 v2.7.0 rehash-dry-run: ok
 v2.7.0 read-back: ok
 ```
 
 Reading of the facts:
 
-- Research A11 (an old `store create` calls a store with `index/` "not a store") is **not confirmed**: v2.7.0 answers "exists", exit 0, tree unchanged. The control before `index/` gives the same line. `has_engine_spaces` needs the engine folders, and `index/` is then one more user entry. v2.6.0 has no `store create` at all (exit 2, usage error).
+- Research A11 (an old `store create` calls a store with `index/` "not a store") is **not confirmed**: v2.7.0 answers "exists", exit 0, tree unchanged, with `index/d-probe` and `lock-index` in the copy. The control before `index/` gives the same line. `has_engine_spaces` needs the engine folders, and `index/` is then one more user entry. v2.6.0 has no `store create` at all (exit 2, usage error). In v2.6.0 the check that refuses foreign entries (`only_store_dirs`, `dir.rs:60`) has one caller: `only_engine_leftovers`, used for a crashed `rehash` target (`rehash.rs:256`). That case was not run.
 - All five steps passed on both tags with an `index/d-probe` junk file in the copy; `gc` left it unchanged.
 - First run, fixed in the script: v2.6.0 `rehash --dry-run` with no `--branch` failed ("no committed state found on the branch of ..."). The control line shows the same answer on a base store with no `index/`: a v2.6.0 behavior, not an index cost. The step now passes `--branch`.
 - Limit of the probe: the `index/` content is junk (location probe only). No role-3 object exists, so the old collector rule (F14) rests on the code of both tags, not on a run.
@@ -76,7 +76,9 @@ Reading of the facts:
 
 **2. [Plan wording] v2.6.0 has no `store create`.** The plan expected `store create` on both tags. The fact line records the usage error. Two `store-create` fact lines still exist (one for each tag), as the verify needs.
 
-**3. [Scope] Extra fact lines.** `store-create-control` and `rehash-dry-run-control` are not in the plan. They are controls that make the facts readable.
+**3. [Deviation from research 4.5] D4 cell.** The page puts `bits` in the manifest value (research 3.2) and adds "shard rule: yes" to the one-way cell of D4. Research 4.5 says `bits` is "in the key" and "Key syntax yes; policy no". Research 3.2 and 4.5 disagree on where `bits` is; the page keeps 3.2 and says so in the D4 cell. The owner answers this too.
+
+**4. [Scope] Extra fact lines.** `store-create-control` and `rehash-dry-run-control` and the `lock-index` file are not in the plan. They are controls that make the facts readable.
 
 Otherwise: Tasks 1 and 2 as written. The page does not use the STALE words, and it names no `.planning` file, memory note or program that embeds SliceFS. D14 uses the wording of the plan, so "plan 57-02" appears in the public text twice.
 

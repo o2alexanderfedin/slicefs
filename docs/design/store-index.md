@@ -113,9 +113,9 @@ All three share the rules and the parts above. They differ in the form of the ru
 | Item | Value |
 |---|---|
 | Object | A new object form: blocks of 64 entries, filter parts of 4 KiB and fence pages of 4 KiB in the object, and a tail with counts and the origin. (The Phase 62 form does not describe itself: its offsets come from the maximum entry count.) Entries are 87 bytes inline, or 50 bytes with a dictionary. |
-| Base | S shard objects, with several runs for each shard under the Phase 62 merge rule (mean 8.391 runs for each shard at 100M ids and S = 64). |
+| Base | S shard objects, with several runs for each shard under the Phase 62 merge rule (mean 8.391 runs for each shard at 100M ids and S = 64; the IDX-02 table of `chunk-store.md`, line 733). |
 | Cold hit and miss | The rows in [What Phase 62 measured](#what-phase-62-measured). |
-| Weakness | 1.4 to 10 GETs for each id at batch 1,000. Many small objects (537 at 100M ids and S = 64). A new reader and a new builder. |
+| Weakness | 1.4 to 10 GETs for each id at batch 1,000. Many small objects (537 at 100M ids and S = 64; line 771). A new reader and a new builder. |
 
 ### Sizes (derived)
 
@@ -139,7 +139,7 @@ For N = 5,037 the whole index is one object of 458 KB. It is smaller than `snaps
 | Hit, cold | 1 table GET for each pack, in the open | 1 page GET (+ 1 dictionary page GET until cached) + 1 table GET for each distinct pack | Same as A | 2.9 to 9.4 GETs for each id in the "all" rows, 0.5 to 3.1 after a shard merge, + 1 table GET for each pack |
 | Miss, cold | - | 1 page GET | 0 GETs (0.0082 expected) | 1.4 to 10.5 GETs for each id in the "all" rows, 0.5 to 1.2 after a shard merge |
 | Commit | Pack-list object + swap | + 1 `snap_write` + 1 key | Same as A | + 1 object + 1 key (unsharded). Up to S objects if sharded as in Phase 62. |
-| GC rebuild | - | Write N x 50 B in S objects (100M: 5.0 GB in about 256 objects of 19.5 MB) | A + filters (100M: +125 MB in 256 objects) | Phase 62: 11.06 to 11.51 bytes written for each byte kept, 857 put requests at 100M ids and S = 64 |
+| GC rebuild | - | Write N x 50 B in S objects (100M: 5.0 GB in about 256 objects of 19.5 MB) | A + filters (100M: +125 MB in 256 objects) | Phase 62: 11.06 to 11.51 bytes written for each byte kept (derived from the bytes written in lines 732-733 and the run bytes in lines 770-771), 857 put requests at 100M ids and S = 64 (line 771) |
 | First commit after open | 0 (pins are local hits) | About 576 table GETs on average, at most 4,096, for each re-put manifest leaf of a file of one-entry packs, + up to the same number of page GETs | Same as A | Not measured |
 | #709 case | 5,157 GETs | 1 LIST + 1 GET (458 KB, one object) | The same + 1 GET for a filter of 6.3 KB | Not measured |
 
@@ -185,13 +185,13 @@ Merge rows (one full merge of shard 0):
 | linux | 100000000 | 1 | dir | 9 | 5601660928 | 336 | 5601566720 | 1 | 76631.3 [73857.9-79404.7] | 76631.3 [73857.9-79404.7] | 80091.3 [77317.9-82864.7] | 90471.3 [87697.9-93244.7] | 2 |
 | linux | 100000000 | 64 | dir | 8 | 87627264 | 8 | 87561728 | 1 | 831.3 [755.3-907.4] | 831.3 [755.3-907.4] | 1001.3 [925.3-1077.4] | 1511.3 [1435.3-1587.4] | 2 |
 
-Other numbers of the same section, with their rows in `chunk-store.md`: at 10M ids and S = 1, a batch of 100,000 hit ids costs 79,348 GETs (0.79 for each id), and a batch of 100,000 miss ids costs 6,583 GETs (0.066 for each id). At 100M ids and S = 64, a batch of 100,000 ids costs 315,743 GETs for hits and 361,226 for misses.
+Other numbers of the same section, with their rows in `chunk-store.md`: at 10M ids and S = 1, a batch of 100,000 hit ids costs 79,348 GETs (0.79 for each id), and a batch of 100,000 miss ids costs 6,583 GETs (0.066 for each id) (lines 781-782). At 100M ids and S = 64, a batch of 100,000 ids costs 315,743 GETs for hits and 361,226 for misses (lines 821-822).
 
 What the rows say (L1 to L4):
 
-- **L1.** A cold lookup of one id costs 1.4 to 10 GETs. This is too slow for a put that waits for it at +40 ms. The model time of 1,000 cold hits at S = 1 and 10M ids is 116,323.8 ms.
+- **L1.** A cold lookup of one id costs 1.4 to 10 GETs. This is too slow for a put that waits for it at +40 ms. The model time of 1,000 cold hits at S = 1 and 10M ids is 116,323.8 ms (model ms at 40 ms, line 779).
 - **L2.** A bigger batch cuts the GETs for each id by a factor of 4 (hits) to 20 (misses) at S = 1 and 10M ids. The put path of the engine takes one object at a time. A batch needs a new deferred dedup path (D10).
-- **L3.** A merge of shard 0 to one run cuts the GETs for 1,000 hit ids from 1,172 to 824 (S = 64, 10M ids) and from 4,209 to 1,196 (S = 64, 100M ids). For 1,000 miss ids it cuts them from 1,170 to 839 and from 4,168 to 1,180. The "before" rows are a worst case, so the gain is smaller for a uniform set. The bytes that one merge writes scale with 1/S: 87.6 MB at S = 64, against 5.6 GB at S = 1, at 100M ids.
+- **L3.** A merge of shard 0 to one run cuts the GETs for 1,000 hit ids from 1,172 to 824 (S = 64, 10M ids) and from 4,209 to 1,196 (S = 64, 100M ids). For 1,000 miss ids it cuts them from 1,170 to 839 and from 4,168 to 1,180. (Lines 799-802 and 823-826 of `chunk-store.md`.) The "before" rows are a worst case, so the gain is smaller for a uniform set. The bytes that one merge writes scale with 1/S: 87.6 MB at S = 64, against 5.6 GB at S = 1, at 100M ids (the merge rows above; lines 866-867).
 - **L4.** No Phase 62 row measures a lookup with a filter on the local disk, a page of 16 KiB or a delta run. The numbers for these in this page are derived, not measured.
 
 ## Decisions for the owner
@@ -203,10 +203,10 @@ D1 to D14 are open questions until the owner answers them. The column "One-way" 
 | D1 | Object home and form | `snap/<h2>/<hex>`, snapshot form, new role byte 3 for a run, and role byte 4 for a filter | Role 0 (an ordinary snapshot object): an old collector can read its origin, so it would delete a run that no commit names after its writer is gone. A new `index/` prefix with new `SharedPacks` methods. | Yes (role byte and bytes) |
 | D2 | Run discovery, key order and folder name | A new `Space::Index`. Delta keys `d-<snap hex>-<len>` (one for each commit, found by LIST). One immutable manifest value for each GC round, `m-<inverse round>` (written last by the collector; the newest sorts first; 1 LIST with limit 1 + 1 GET at open). The folder is named `index/`. | One manifest value that each commit swaps (a shared compare-and-swap). Keys under `name/` (the collector reads them as tags). All names in the key (`b-`, `f-`, `d-` only), listed by kind: 2S keys at open and 4,096 keys (5 LIST pages) at 1B, which grow with the store. This is rejected for the open. Another folder name, for example `sindex/`: see the note below the table. | Yes (key order, space name, manifest bytes) |
 | D3 | Entry content | A full `Loc` with a dictionary for each run: 50 bytes + 41 bytes for each pack. A plain read can skip the table GET. A hit cannot (rule 2). | The pack name only: 37 bytes + dictionary. Inline: 87 bytes. | Yes |
-| D4 | Shards | `bits` is a parameter of each build in the manifest. GC picks it so that a shard is about 32 MiB: 1, 16, 256 and 2,048 shards at 5K, 10M, 100M and 1B ids. The shard of an id is the first bits of its digest. | A fixed 64 or 256 | Key syntax and shard rule: yes. Policy: no. |
+| D4 | Shards | `bits` is a parameter of each build in the manifest. GC picks it so that a shard is about 32 MiB: 1, 16, 256 and 2,048 shards at 5K, 10M, 100M and 1B ids. The shard of an id is the first bits of its digest. | A fixed 64 or 256 | Key syntax and shard rule: yes. Policy: no. (This page puts `bits` in the manifest value, as the shared proposal says. An earlier draft of the table put it in the key. The owner decides where it is.) |
 | D5 | Filter | A separate filter object for each shard, with 10 bits and 7 probes as in Phase 62, cached on the local disk | None (layout A: it fails the default profile). In the object (layout C). | Yes (filter hash and probes) |
 | D6 | Delta | One unsharded object for each commit, plus one key | Per-shard deltas | Yes (key kind) |
-| D7 | Merge | GC rebuilds from the sorted file when the deltas reach 1/8 of the base bytes or 64 objects. (The 1/8 and the 64 are assumed values. The amortized write amplification is 9.) | The Phase 62 rule that halves the runs, run by writers (amplification 11). A rebuild of one shard only: a delta holds ids of all shards, so a one-shard policy rewrites all shards anyway. One shard at 100M ids and S = 64 costs 8 GETs, 87.6 MB in and out, and 831.3 ms, so all 64 cost about 5.6 GB (derived). | No |
+| D7 | Merge | GC rebuilds from the sorted file when the deltas reach 1/8 of the base bytes or 64 objects. (The 1/8 and the 64 are assumed values. The amortized write amplification is 9.) | The Phase 62 rule that halves the runs, run by writers (amplification 11). A rebuild of one shard only: a delta holds ids of all shards, so a one-shard policy rewrites all shards anyway. One shard at 100M ids and S = 64 costs 8 GETs, 87.6 MB in and out, and 831.3 ms, so all 64 cost about 5.6 GB (derived; the merge rows above). | No |
 | D8 | How an old store gets an index | The first GC of the new build | A new command. The first commit. | No |
 | D9 | Page size | 16 KiB (327 entries). The roots stay in the first read. | 256 KiB, the default of the snapshot form (5,242 entries) | No (a header field of each object) |
 | D10 | Put path | One lookup for each put now. Batches later. | A deferred dedup batch now (a new path) | No |
@@ -219,7 +219,7 @@ The reason for D14: uploads run on the thread that puts. A large object is seale
 
 **Note on the folder name (D2).** `index` was the name of a folder of the store before format 11 (the old pack store). Two layout tests (`engine_layout_tests.rs`, lines 97 and 114) assert that a new store and a read make no `index/` folder. The proposal uses `index/` for the new key list. One other name is `sindex/`. It does not have this history. The later plans use the name that the owner picks.
 
-**Note on `store create` of a store with an `index/` folder.** An early reading of the code inferred that an old `store create` on an existing store with an `index/` folder could answer "not a store" in place of "exists". The probe in [Old binaries](#old-binaries) ran it. v2.7.0 answers "exists" with exit 0, and v2.6.0 has no `store create`. So the note has no cost for a store that has all engine folders. The owner must say: accept this, or place the keys elsewhere. The new build lists `index` in its own `STORE_DIRS`, and it does not require the folder in `has_engine_spaces`.
+**Note on `store create` of a store with an `index/` folder.** An early reading of the code inferred that an old `store create` on an existing store with an `index/` folder could answer "not a store" in place of "exists". The probe in [Old binaries](#old-binaries) ran it. v2.7.0 answers "exists" with exit 0, and v2.6.0 has no `store create`. So the note has no cost for a store that has all engine folders. v2.6.0 has no `store create`; it refuses foreign entries only in a crashed `rehash` target. The owner must say: accept this, or place the keys elsewhere. The new build lists `index` in its own `STORE_DIRS`, and it does not require the folder in `has_engine_spaces`.
 
 Open questions:
 
@@ -234,15 +234,15 @@ Open questions:
 | v2.6.0 or v2.7.0 reader or writer | Does not read `Space::Index`. Adds packs with no delta. | The index is incomplete. The new binaries fall back (rule 1). |
 | v2.6.0 or v2.7.0 collector | Lists `snap/`. A role-3 object fails `SnapshotReader::open` with `Corrupt`. The collector counts `snaps_damaged` and keeps the object (both tags have the same lines in `collect.rs`). | The runs stay. The keys stay. No wrong delete. |
 | v2.6.0 or v2.7.0 collector, pack delete | Updates no index. | The entries name deleted packs. A table read gives `NotFound`, so there is no hit. |
-| v2.7.0 `store create` on a folder with `index/` | Treats `index/` as one more entry of the user, as it does for `.DS_Store`: the folder has all engine folders, so it is a store. | Exit 0 and "store exists, same settings: nothing was written". The tree is the same after it. See the probe below. |
-| v2.6.0 `store create` | The command does not exist in v2.6.0. | Exit 2, "unrecognized subcommand 'store'". See the probe below. |
+| v2.7.0 `store create` on a folder with `index/` and a file `lock-index` | Treats them as more entries of the user, as it does for `.DS_Store`: the folder has all engine folders, so it is a store. | Exit 0 and "store exists, same settings: nothing was written". The tree is the same after it. See the probe below. |
+| v2.6.0 `store create` | The command does not exist in v2.6.0. A check of v2.6.0 that refuses a folder with a foreign entry (`only_store_dirs`) has one caller: the target of a `rehash` that a crash left (`rehash.rs`). It does not run on a store that is open. | Exit 2, "unrecognized subcommand 'store'". The refusal for a crashed `rehash` target with `index/` was not run. See the probe below. |
 | Probe | v2.6.0 and v2.7.0 on a copy of a store with an `index/` folder: a branch write, `gc`, `rehash --dry-run` and a read back by this build. | Each step passed. See the probe below. |
 
 ### Probe
 
 The probe ran on Linux in Docker (`scripts/docker-linux-test/run.sh old-binaries`). The script `old-binaries.sh` ran the release binaries of v2.6.0 and v2.7.0. Each binary is the x86_64 gnu tar of its release. The host checked each tar against its own line of the `SHA256SUMS` of the release before the run.
 
-The base store was made by this build with the default settings: `store create`, `seed` of a small tree (one file above 1 MiB) as the tag `base`, and `root clone` of the tag as the branch `main`. For each tag, the script made a fresh copy of the base store. It then made a folder `index/` in the copy with one file `d-probe` of a few junk bytes. This is a location probe only. It is a stand-in for the key list of `index/`. It is not a layout choice, and no index object exists in this build. A later plan repeats the run on the real layout.
+The base store was made by this build with the default settings: `store create`, `seed` of a small tree (one file above 1 MiB) as the tag `base`, and `root clone` of the tag as the branch `main`. For each tag, the script made a fresh copy of the base store. It then made a folder `index/` in the copy with one file `d-probe` of a few junk bytes, and an empty file `lock-index` in the store root (the engine keeps a `lock-<space>` file beside each space folder). This is a location probe only. It is a stand-in for the key list of `index/`. It is not a layout choice, and no index object exists in this build. A later plan repeats the run on the real layout.
 
 A step line has the form `<tag> <step>: ok` or `<tag> <step>: FAIL`. A fact line has the form `fact <tag> <name> key=value`. These are the lines of the run, word for word:
 
@@ -260,7 +260,7 @@ fact v2.7.0 store-create exit=0 line=store exists, same settings: nothing was wr
 v2.7.0 root-create: ok
 v2.7.0 branch-write: ok
 v2.7.0 gc: ok
-fact v2.7.0 rehash-dry-run-control exit=0 line=Objects of another hash: 157, about 1575539 bytes. A real run writes every value into the new store; this is an estimate of how many objects change their hash.
+fact v2.7.0 rehash-dry-run-control exit=0 line=Objects of another hash: 165, about 1575539 bytes. A real run writes every value into the new store; this is an estimate of how many objects change their hash.
 v2.7.0 rehash-dry-run: ok
 v2.7.0 read-back: ok
 ```
@@ -276,7 +276,7 @@ What the steps did:
 
 Findings:
 
-1. The inferred risk of `store create` is not real for a store that has all engine folders. v2.7.0 answers "exists" and changes nothing. v2.6.0 has no such command, so it has no such risk.
+1. The inferred risk of `store create` is not real for a store that has all engine folders. v2.7.0 answers "exists" and changes nothing. v2.6.0 has no `store create`. Its only refusal of foreign entries is for the target of a crashed `rehash` (`only_store_dirs`, one caller in `rehash.rs`). The probe did not run that case. The other steps (`root create`, a branch mount, `gc`) open the store in v2.6.0 and passed.
 2. The old binaries did not refuse or change the store because of `index/`. A `rehash` of v2.6.0 without `--branch` stops with "no committed state found on the branch of ...". The control line shows that this is the answer on the base store alone, with no `index/` folder. It is a v2.6.0 behavior and not a cost of the index. The step used `--branch` to avoid it.
 3. What the probe does not show: it has no role-3 object, because no code writes one. The answer for an old collector and a role-3 object comes from the code of both tags (see the table above).
 

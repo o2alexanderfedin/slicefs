@@ -28,7 +28,8 @@
 #   read-back     this build mounts the branch read-only and checks the sha256
 #                 of the new file and of each seeded file
 # The probe folder is a LOCATION PROBE ONLY: `index/` with one file `d-probe` of
-# a few junk bytes. It is not a layout choice and no index object exists in this
+# a few junk bytes, and an empty file `lock-index` in the store root (the engine
+# keeps a `lock-<space>` file beside each space folder). It is not a layout choice and no index object exists in this
 # build; plan 57-11 repeats the run on the real layout.
 # Each step prints `<tag> <name>: ok` or `<tag> <name>: FAIL` at column 0, and
 # nothing else on that line; details are indented lines. Each fact prints as
@@ -94,7 +95,7 @@ for tag in $TAGS; do
   tree $C > $W/tree.before
   out=$(timeout -s KILL 30 $O store create $C 2>&1 </dev/null); rc=$?
   echo "fact $tag store-create-control exit=$rc line=$(printf '%s' "$out" | head -n 1)"
-  if [ -z "$GIVEN" ]; then mkdir -p $C/index; printf 'probe-junk-bytes' > $C/index/d-probe; fi
+  if [ -z "$GIVEN" ]; then mkdir -p $C/index; printf 'probe-junk-bytes' > $C/index/d-probe; : > $C/lock-index; fi
   tree $C > $W/tree.before
   out=$(timeout -s KILL 30 $O store create $C 2>&1 </dev/null); rc=$?
   tree $C > $W/tree.after
