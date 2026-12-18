@@ -1,0 +1,49 @@
+warning: unused workspace dependency `anyhow`
+  --> Cargo.toml:44:1
+   |
+44 | anyhow     = "1"
+   | ^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `anyhow`
+warning: unused workspace dependency `bincode`
+  --> Cargo.toml:31:1
+   |
+31 | bincode    = "2"
+   | ^^^^^^^
+   |
+help: consider removing the workspace dependency `bincode`
+warning: unused workspace dependency `criterion`
+  --> Cargo.toml:33:1
+   |
+33 | criterion  = { version = "0.5", features = ["html_reports"] }
+   | ^^^^^^^^^
+   |
+help: consider removing the workspace dependency `criterion`
+warning: unused workspace dependency `redb`
+  --> Cargo.toml:40:1
+   |
+40 | redb       = "3.1"
+   | ^^^^
+   |
+help: consider removing the workspace dependency `redb`
+warning: unused workspace dependency `tokio`
+  --> Cargo.toml:42:1
+   |
+42 | tokio      = { version = "1", features = ["full"] }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `tokio`
+store shards=64 backend=dir publish objects=537 bytes=5607041920 requests=857
+store shards=64 backend=dir batch kind=hit size=1000 gets=9408 get_bytes=35331552 local_ms=130.738
+store shards=64 backend=dir batch kind=miss size=1000 gets=10452 get_bytes=39241488 local_ms=125.623
+store shards=64 backend=dir batch kind=hit size=100000 gets=315743 get_bytes=1105345760 local_ms=8087.213
+store shards=64 backend=dir batch kind=miss size=100000 gets=361226 get_bytes=1263239648 local_ms=9135.036
+store shards=64 backend=dir batch kind=hit size=1000 gets=4209 get_bytes=14754672 local_ms=96.637
+store shards=64 backend=dir batch kind=miss size=1000 gets=4168 get_bytes=14611696 local_ms=76.503
+store shards=64 backend=dir merge gets=8 get_bytes=87627264 puts=8 put_bytes=87561728 deletes=1 local_ms=755.316
+store shards=64 backend=dir batch kind=hit size=1000 gets=1196 get_bytes=4283552 local_ms=18.801
+store shards=64 backend=dir batch kind=miss size=1000 gets=1180 get_bytes=4226752 local_ms=19.980
+shard shards=64 ms=309692 runs_min=7 runs_max=10 runs_mean=8.391 bytes_written=64522166400 largest_file=58765312 hit_runs=7.769 miss_runs=8.389 hit_ns=55284.1 miss_ns=69511.4
+full_merge shard=0 runs_in=8 entries=1562624 bytes_read=84772352 bytes_written=87561728 out_bytes=87561728 ms=616 hit_runs_before=7.339598997493734 hit_runs_after=1.0 miss_runs_before=8.0 miss_runs_after=1.0
+INDEX-BENCH name=100000000-shards-r2 cap=free cap_bytes=0 exit=0 oom_killed=false seconds=376 load_before=26.54,27.64,27.72 load_after=21.90,23.53,25.73

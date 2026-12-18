@@ -1,0 +1,1 @@
+INDEX-BENCH name=100000000-shards-r1 cap=free cap_bytes=0 exit=0 oom_killed=false seconds=379 load_before=20.59,24.60,32.82 load_after=25.03,23.82,29.26

@@ -1,0 +1,282 @@
+{
+  "args": {
+    "batch": [
+      1000,
+      100000
+    ],
+    "cache": 16777216,
+    "ids": 100000000,
+    "in_ram": 32768,
+    "latency_ms": [
+      "0",
+      "10",
+      "40"
+    ],
+    "layouts": [
+      "current",
+      "mapped",
+      "mapped-checked"
+    ],
+    "lookups": 50000,
+    "passes": 3,
+    "shards": [],
+    "store": "none"
+  },
+  "build": {
+    "bytes_written": 61937553408,
+    "data_bytes": 5423652864,
+    "file_bytes": 5601660928,
+    "files": 9,
+    "heap_after": 2160911,
+    "ms": 445803,
+    "runs": 9,
+    "side_bytes": 178008064
+  },
+  "cgroup": {
+    "after_passes": {
+      "anon": 28266496,
+      "file": 89829376
+    },
+    "memory_max": "119537664",
+    "memory_peak": "119537664"
+  },
+  "commit": "unknown",
+  "exe_bytes": 1504112,
+  "heap_peak": 20557031,
+  "layouts": [
+    {
+      "heap": 19622052,
+      "heap_per_id": 0.19622052,
+      "mapped": 0,
+      "mapped_per_id": 0.0,
+      "mapped_total": 0,
+      "name": "current",
+      "passes": [
+        {
+          "kind": "hit",
+          "major_faults": 0.00008,
+          "ns": 72882.634,
+          "order": 0,
+          "pass": 1,
+          "read_bytes": 20654.16192,
+          "reads": 4.80924,
+          "runs_checked": null
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.00006,
+          "ns": 38248.28948,
+          "order": 0,
+          "pass": 1,
+          "read_bytes": 8190.93504,
+          "reads": 3.44836,
+          "runs_checked": null
+        },
+        {
+          "kind": "hit",
+          "major_faults": 0.00002,
+          "ns": 75938.49232,
+          "order": 2,
+          "pass": 2,
+          "read_bytes": 20760.9856,
+          "reads": 4.80924,
+          "runs_checked": null
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.00002,
+          "ns": 39639.5415,
+          "order": 2,
+          "pass": 2,
+          "read_bytes": 7293.82912,
+          "reads": 3.44836,
+          "runs_checked": null
+        },
+        {
+          "kind": "hit",
+          "major_faults": 0.00006,
+          "ns": 69440.0953,
+          "order": 0,
+          "pass": 3,
+          "read_bytes": 17703.56736,
+          "reads": 4.80924,
+          "runs_checked": null
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.00006,
+          "ns": 36679.69298,
+          "order": 0,
+          "pass": 3,
+          "read_bytes": 7085.34272,
+          "reads": 3.44836,
+          "runs_checked": null
+        }
+      ],
+      "resident": null
+    },
+    {
+      "heap": 2162143,
+      "heap_per_id": 0.02162143,
+      "mapped": 178008064,
+      "mapped_per_id": 1.78008064,
+      "mapped_total": 5601660928,
+      "name": "mapped",
+      "passes": [
+        {
+          "kind": "hit",
+          "major_faults": 2.82428,
+          "ns": 47441.03018,
+          "order": 1,
+          "pass": 1,
+          "read_bytes": 11568.25088,
+          "reads": 12.56926,
+          "runs_checked": 8.37726
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.7949,
+          "ns": 14925.94946,
+          "order": 1,
+          "pass": 1,
+          "read_bytes": 3255.9104,
+          "reads": 9.25188,
+          "runs_checked": 9.0
+        },
+        {
+          "kind": "hit",
+          "major_faults": 2.84696,
+          "ns": 46070.66504,
+          "order": 1,
+          "pass": 2,
+          "read_bytes": 11661.14816,
+          "reads": 12.56926,
+          "runs_checked": 8.37726
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.9194,
+          "ns": 17201.80294,
+          "order": 1,
+          "pass": 2,
+          "read_bytes": 3765.8624,
+          "reads": 9.25188,
+          "runs_checked": 9.0
+        },
+        {
+          "kind": "hit",
+          "major_faults": 2.79178,
+          "ns": 41356.39414,
+          "order": 1,
+          "pass": 3,
+          "read_bytes": 11435.13088,
+          "reads": 12.56926,
+          "runs_checked": 8.37726
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.72602,
+          "ns": 12780.34284,
+          "order": 1,
+          "pass": 3,
+          "read_bytes": 2973.77792,
+          "reads": 9.25188,
+          "runs_checked": 9.0
+        }
+      ],
+      "resident": {
+        "data": 6533120,
+        "side": 80105472
+      }
+    },
+    {
+      "heap": 2162143,
+      "heap_per_id": 0.02162143,
+      "mapped": 178008064,
+      "mapped_per_id": 1.78008064,
+      "mapped_total": 5601660928,
+      "name": "mapped-checked",
+      "passes": [
+        {
+          "kind": "hit",
+          "major_faults": 3.48518,
+          "ns": 96971.99696,
+          "order": 2,
+          "pass": 1,
+          "read_bytes": 14275.29728,
+          "reads": 12.56926,
+          "runs_checked": 8.37726
+        },
+        {
+          "kind": "miss",
+          "major_faults": 1.04384,
+          "ns": 54643.0602,
+          "order": 2,
+          "pass": 1,
+          "read_bytes": 4275.56864,
+          "reads": 9.25188,
+          "runs_checked": 9.0
+        },
+        {
+          "kind": "hit",
+          "major_faults": 3.63346,
+          "ns": 120564.18784,
+          "order": 0,
+          "pass": 2,
+          "read_bytes": 14882.65216,
+          "reads": 12.56926,
+          "runs_checked": 8.37726
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.98136,
+          "ns": 50402.08374,
+          "order": 0,
+          "pass": 2,
+          "read_bytes": 4019.65056,
+          "reads": 9.25188,
+          "runs_checked": 9.0
+        },
+        {
+          "kind": "hit",
+          "major_faults": 3.4502,
+          "ns": 93563.02334,
+          "order": 2,
+          "pass": 3,
+          "read_bytes": 14132.0192,
+          "reads": 12.56926,
+          "runs_checked": 8.37726
+        },
+        {
+          "kind": "miss",
+          "major_faults": 0.76392,
+          "ns": 48155.48604,
+          "order": 2,
+          "pass": 3,
+          "read_bytes": 3129.01632,
+          "reads": 9.25188,
+          "runs_checked": 9.0
+        }
+      ],
+      "resident": {
+        "data": 6533120,
+        "side": 80105472
+      }
+    }
+  ],
+  "load": {
+    "after": "1.18 1.20 1.18 1/768 6",
+    "before": "1.52 1.29 1.20 1/763 6"
+  },
+  "machine": {
+    "arch": "x86_64",
+    "cores": 32,
+    "model": "Intel(R) Xeon(R) W-3245 CPU @ 3.20GHz",
+    "os": "linux",
+    "ram_bytes": 16837259264
+  },
+  "mem_available": 15551475712,
+  "mode": "layouts",
+  "shards": [],
+  "store": []
+}

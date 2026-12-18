@@ -387,8 +387,10 @@ def print_method(out, runs):
     print()
     print("One row for each result file. `commit (JSON)` is what the bench found with `git rev-parse HEAD`; the container of a Linux")
     print("case holds no repository, so it is `unknown` there. `host commit at start` is the commit of the working tree when the")
-    print("case started, from run.log (the helper builds the bench from that working tree). Load is the load average text of the")
-    print("system at the start and at the end of the run; MemAvailable is of the VM (Linux) at the start.")
+    print("case started, from run.log (the helper builds the bench from that working tree). Load is the load average text that the")
+    print("bench read at its start and at its end: for a Linux row it is the load of the Docker VM (/proc/loadavg of the container),")
+    print("for a macOS row the load of the host. The load of the macOS host at the start and the end of each Linux case is in the")
+    print("Outcomes table and in run.log. MemAvailable is of the VM at the start of the bench.")
     print()
     starts = run_log_commits(out)
     head = ["file", "system", "ids", "condition", "commit (JSON)", "host commit at start", "build s", "load before", "load after",
