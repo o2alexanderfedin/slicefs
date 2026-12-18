@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! index-bench layouts --ids N --json FILE [--in-ram N] [--cache BYTES]
-//!             [--lookups N] [--passes N] [--layouts LIST|all|none] [--shards LIST]
+//!             [--lookups N] [--passes N] [--layouts LIST|all|none] [--shards LIST|none]
 //!             [--store none|mem|dir|s3] [--batch LIST] [--latency-ms LIST] [--work DIR]
 //! ```
 //!
@@ -106,6 +106,7 @@ fn parse(args: Vec<String>) -> Args {
         work: None,
         json: String::new(),
     };
+    let mut no_shards = false;
     let mut it = args.into_iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -124,7 +125,9 @@ fn parse(args: Vec<String>) -> Args {
             }
             "--shards" => {
                 let v: String = num(&flag, it.next());
-                a.shards = v.split(',').map(|x| num::<u64>(&flag, Some(x.to_string()))).collect();
+                // `none`: no shard stage (IDX-01 only), so that a capped case holds only the memory of the layouts.
+                a.shards = if v == "none" { Vec::new() } else { v.split(',').map(|x| num::<u64>(&flag, Some(x.to_string()))).collect() };
+                no_shards = a.shards.is_empty();
             }
             "--store" => a.store = num(&flag, it.next()),
             "--batch" => {
@@ -151,8 +154,8 @@ fn parse(args: Vec<String>) -> Args {
     }
     a.shards.sort_unstable();
     a.shards.dedup();
-    if a.shards.is_empty() || a.shards.contains(&0) {
-        bad("--shards needs shard counts of at least 1");
+    if (a.shards.is_empty() && !no_shards) || a.shards.contains(&0) {
+        bad("--shards needs shard counts of at least 1, or none");
     }
     if let Some(s) = a.shards.iter().find(|&&s| a.in_ram as u64 / s < 64) {
         bad(&format!("--shards {s}: --in-ram {} / {s} is below 64, one block for each flush is needed", a.in_ram));

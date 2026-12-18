@@ -22,6 +22,11 @@ JSON): one row for each system, number of ids, shard count S, backend, batch
 size and kind (hit or miss). GETs and bytes are exact counts. Model ms is the
 local ms plus the requests times an added latency of one request (serial).
 
+Outcomes: one row for each OUT/*.outcome (a Linux case in Docker) and for each
+emulator run (OUT/emu-*.json, run on the host). Method facts: the commit, the
+load, MemAvailable and the cgroup peak of each JSON, and the machine and knob
+lines of OUT/HOST.txt.
+
 Cells: a measured value (ns, reads, runs checked, resident bytes) is the
 median of all measured passes of all runs of the row, with [min-max] when
 they differ. An exact number (heap and mapped bytes per id, runs of the
@@ -106,6 +111,16 @@ def resident_total(r):
     return sum(parts) if parts else None
 
 
+def side_share(r, build):
+    """The resident bytes of the filter and fence pages as a share of build.side_bytes; None when not measured."""
+    if not isinstance(r, dict) or not isinstance(build, dict):
+        return None
+    side, total = r.get("side"), build.get("side_bytes")
+    if side is None or not total:
+        return None
+    return side / total
+
+
 def per_kind(passes, kind, key):
     return [p.get(key) for p in passes if p.get("kind") == kind]
 
@@ -118,11 +133,17 @@ def rows_of(runs):
         for l in v["layouts"]:
             r = rows.setdefault(key_base + (l["name"],), {
                 "heap": [], "mapped": [], "resident": [], "hit_ns": [], "miss_ns": [], "hit_reads": [],
-                "miss_reads": [], "hit_runs": [], "miss_runs": [], "build_runs": [], "load": [], "runs": 0})
+                "miss_reads": [], "hit_runs": [], "miss_runs": [], "build_runs": [], "load": [], "side_share": [],
+                "hit_rbytes": [], "miss_rbytes": [], "hit_mf": [], "miss_mf": [], "runs": 0})
             p = l["passes"]
             r["heap"].append(l.get("heap_per_id"))
             r["mapped"].append(l.get("mapped_per_id"))
             r["resident"].append(resident_total(l.get("resident")))
+            r["side_share"].append(side_share(l.get("resident"), v.get("build")))
+            r["hit_rbytes"] += per_kind(p, "hit", "read_bytes")
+            r["miss_rbytes"] += per_kind(p, "miss", "read_bytes")
+            r["hit_mf"] += per_kind(p, "hit", "major_faults")
+            r["miss_mf"] += per_kind(p, "miss", "major_faults")
             r["hit_ns"] += per_kind(p, "hit", "ns")
             r["miss_ns"] += per_kind(p, "miss", "ns")
             r["hit_reads"] += per_kind(p, "hit", "reads")
@@ -141,8 +162,9 @@ def sort_key(k):
     return (os_name, ids, cond_key(cond), rank, layout)
 
 
-HEAD = ["system", "ids", "condition", "layout", "heap B/id", "mapped B/id", "resident B", "hit ns", "miss ns",
-        "reads/hit", "reads/miss", "runs checked/hit", "runs checked/miss", "build runs", "load", "runs"]
+HEAD = ["system", "ids", "condition", "layout", "heap B/id", "mapped B/id", "resident B", "resident side / side bytes", "hit ns", "miss ns",
+        "reads/hit", "reads/miss", "storage read B/hit", "storage read B/miss", "major faults/hit", "major faults/miss",
+        "runs checked/hit", "runs checked/miss", "build runs", "load", "runs"]
 
 
 def spread_text(d):
@@ -154,11 +176,11 @@ def spread_text(d):
 
 
 def shard_rows(runs):
-    """One row for each (os, ids, S): the lists of all runs of the row."""
+    """One row for each (os, ids, memory condition, S): the lists of all runs of the row."""
     rows = {}
     for v in runs:
         for e in v.get("shards") or []:
-            r = rows.setdefault((v["machine"]["os"], v["args"]["ids"], e["shards"]), {
+            r = rows.setdefault((v["machine"]["os"], v["args"]["ids"], condition(v), e["shards"]), {
                 "runs": [], "flushes": [], "hit_runs": [], "miss_runs": [], "written": [], "largest": [], "files": [],
                 "hit_ns": [], "miss_ns": [], "build_ms": [], "merge": {}, "n": 0})
             r["runs"].append(spread_text(e.get("runs")))
@@ -182,7 +204,7 @@ def shard_rows(runs):
     return rows
 
 
-SHARD_HEAD = ["system", "ids", "S", "runs per shard min-max (mean)", "flushes per shard", "runs checked/hit", "runs checked/miss",
+SHARD_HEAD = ["system", "ids", "condition", "S", "runs per shard min-max (mean)", "flushes per shard", "runs checked/hit", "runs checked/miss",
               "bytes written (build)", "largest merge output B", "files", "hit ns", "miss ns", "build ms",
               "full merge of shard 0: runs in", "entries", "bytes read", "bytes written", "ms",
               "runs/hit before", "runs/hit after", "runs/miss before", "runs/miss after", "runs"]
@@ -199,10 +221,10 @@ def print_shards(runs):
     print("| " + " | ".join(SHARD_HEAD) + " |")
     print("|" + "|".join(["---"] * len(SHARD_HEAD)) + "|")
     rows = shard_rows(runs)
-    for k in sorted(rows):
+    for k in sorted(rows, key=lambda k: (k[0], k[1], cond_key(k[2]), k[3])):
         r = rows[k]
         m = r["merge"]
-        cells = [k[0], str(k[1]), str(k[2]), exact(r["runs"]), exact(r["flushes"]), exact(r["hit_runs"]), exact(r["miss_runs"]),
+        cells = [k[0], str(k[1]), k[2], str(k[3]), exact(r["runs"]), exact(r["flushes"]), exact(r["hit_runs"]), exact(r["miss_runs"]),
                  exact(r["written"]), exact(r["largest"]), exact(r["files"]), stat(r["hit_ns"]), stat(r["miss_ns"]),
                  stat(r["build_ms"]), exact(m.get("runs_in", [])), exact(m.get("entries", [])), exact(m.get("bytes_read", [])),
                  exact(m.get("bytes_written", [])), stat(m.get("ms", [])), exact(m.get("before_hit", [])),
@@ -300,6 +322,121 @@ def print_store(runs):
         print("| " + " | ".join(cells) + " |")
 
 
+def kv(line):
+    """The key=value words of an outcome line, as a dict."""
+    d = {}
+    for w in line.split():
+        if "=" in w:
+            k, _, x = w.partition("=")
+            d[k] = x
+    return d
+
+
+def mib_text(b):
+    return "-" if b in (None, "", "0") else "%d MiB" % (int(b) // (1 << 20))
+
+
+def print_outcomes(out, runs):
+    """One row for each outcome file and each emulator JSON."""
+    print()
+    print("### Outcomes")
+    print()
+    print("One row for each case run in Docker (the .outcome files of the helper) and for each emulator run on the host.")
+    print("A case that ended by a timeout (exit 124) or an OOM kill is a row here and has no result file.")
+    print()
+    head = ["case", "cap", "exit", "OOM killed", "seconds", "host load before", "host load after"]
+    print("| " + " | ".join(head) + " |")
+    print("|" + "|".join(["---"] * len(head)) + "|")
+    for path in sorted(glob.glob(os.path.join(out, "*.outcome"))):
+        try:
+            with open(path) as f:
+                d = kv(f.read())
+        except OSError:
+            continue
+        cap = "free" if d.get("cap") == "free" else mib_text(d.get("cap_bytes")) if d.get("cap_bytes") else d.get("cap", "-")
+        exit_text = d.get("exit", "-") if "step" not in d else "%s (step %s)" % (d.get("exit", "-"), d["step"])
+        cells = [d.get("name", os.path.basename(path)), cap, exit_text, d.get("oom_killed", "-"), d.get("seconds", "-"),
+                 d.get("load_before", "-"), d.get("load_after", "-")]
+        print("| " + " | ".join(cells) + " |")
+    for v in runs:
+        name = os.path.basename(v.get("_path", ""))
+        if not name.startswith("emu-"):
+            continue
+        ld = v.get("load") or {}
+        cells = [name[:-5] + " (host, versitygw container for s3)", "none", "0 (JSON written)", "-", "-", str(ld.get("before") or "-"), str(ld.get("after") or "-")]
+        print("| " + " | ".join(cells) + " |")
+
+
+def run_log_commits(out):
+    """The host commit at the start of each case, from run.log."""
+    d = {}
+    try:
+        with open(os.path.join(out, "run.log")) as f:
+            for line in f:
+                w = kv(line)
+                if line.startswith("case=") and "commit" in w:
+                    d[w["case"]] = w["commit"]
+    except OSError:
+        pass
+    return d
+
+
+def print_method(out, runs):
+    print()
+    print("### Method facts")
+    print()
+    print("One row for each result file. `commit (JSON)` is what the bench found with `git rev-parse HEAD`; the container of a Linux")
+    print("case holds no repository, so it is `unknown` there. `host commit at start` is the commit of the working tree when the")
+    print("case started, from run.log (the helper builds the bench from that working tree). Load is the load average text of the")
+    print("system at the start and at the end of the run; MemAvailable is of the VM (Linux) at the start.")
+    print()
+    starts = run_log_commits(out)
+    head = ["file", "system", "ids", "condition", "commit (JSON)", "host commit at start", "build s", "load before", "load after",
+            "MemAvailable MiB", "cgroup memory_peak MiB", "heap peak MiB"]
+    print("| " + " | ".join(head) + " |")
+    print("|" + "|".join(["---"] * len(head)) + "|")
+    json_commits, host_commits = set(), set()
+    for v in runs:
+        name = os.path.basename(v.get("_path", ""))
+        case = name[:-5]
+        cg = v.get("cgroup") or {}
+        peak = cg.get("memory_peak")
+        peak = int(peak) // (1 << 20) if isinstance(peak, str) and peak.isdigit() else None
+        avail = v.get("mem_available")
+        build = v.get("build") or {}
+        ld = v.get("load") or {}
+        hp = v.get("heap_peak")
+        commit = v.get("commit") or "-"
+        host = starts.get(case, "-")
+        json_commits.add(commit)
+        if host != "-":
+            host_commits.add(host)
+        cells = [name, v["machine"]["os"], str(v["args"]["ids"]), condition(v), commit[:8] if commit != "-" else "-", host[:8] if host != "-" else "-",
+                 num_text(build["ms"] / 1000.0) if build.get("ms") is not None else "-", str(ld.get("before") or "-"), str(ld.get("after") or "-"),
+                 num_text(avail // (1 << 20)) if avail is not None else "-", num_text(peak), num_text(hp // (1 << 20)) if hp is not None else "-"]
+        print("| " + " | ".join(cells) + " |")
+    print()
+    known = sorted(c[:8] for c in json_commits if c not in ("-", "unknown"))
+    print("- Commits in the JSON files: %s." % (", ".join(known) if known else "none known") +
+          (" Some files have `unknown`." if "unknown" in json_commits else ""))
+    if len(host_commits) <= 1:
+        print("- Host commit at case start: %s (all cases the same)." % (next(iter(host_commits))[:8] if host_commits else "none logged"))
+    else:
+        print("- Host commit at case start differs: %s." % ", ".join(sorted(c[:8] for c in host_commits)))
+    try:
+        with open(os.path.join(out, "HOST.txt")) as f:
+            host_txt = f.read().rstrip("\n")
+    except OSError:
+        host_txt = None
+    if host_txt:
+        print()
+        print("HOST.txt (machine, Docker VM and knobs of the Linux runs):")
+        print()
+        print("```")
+        print(host_txt)
+        print("```")
+
+
 def main(out):
     runs = []
     for path in sorted(glob.glob(os.path.join(out, "*.json"))):
@@ -309,6 +446,7 @@ def main(out):
         except (OSError, ValueError):
             continue
         if isinstance(v, dict) and v.get("mode") == "layouts":
+            v["_path"] = path
             runs.append(v)
     print("### IDX-01")
     print()
@@ -322,12 +460,15 @@ def main(out):
         r = rows[k]
         load = [x for x in r["load"]]
         load_text = "-" if not load else (num_text(min(load)) if min(load) == max(load) else "%s-%s" % (num_text(min(load)), num_text(max(load))))
-        cells = [k[0], str(k[1]), k[2], k[3], exact(r["heap"]), exact(r["mapped"]), stat(r["resident"]), stat(r["hit_ns"]),
-                 stat(r["miss_ns"]), stat(r["hit_reads"]), stat(r["miss_reads"]), stat(r["hit_runs"]), stat(r["miss_runs"]),
+        cells = [k[0], str(k[1]), k[2], k[3], exact(r["heap"]), exact(r["mapped"]), stat(r["resident"]), stat(r["side_share"]), stat(r["hit_ns"]),
+                 stat(r["miss_ns"]), stat(r["hit_reads"]), stat(r["miss_reads"]), stat(r["hit_rbytes"]), stat(r["miss_rbytes"]),
+                 stat(r["hit_mf"]), stat(r["miss_mf"]), stat(r["hit_runs"]), stat(r["miss_runs"]),
                  exact(r["build_runs"]), load_text, str(r["runs"])]
         print("| " + " | ".join(cells) + " |")
     print_shards(runs)
     print_store(runs)
+    print_outcomes(out, runs)
+    print_method(out, runs)
 
 
 if __name__ == "__main__":

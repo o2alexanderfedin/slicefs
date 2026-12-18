@@ -274,3 +274,18 @@ fn hit_and_miss_batches_of_two_sizes_and_the_merge_give_the_same_counts_on_mem_a
         assert_eq!(one["merge"]["inputs"]["bytes"], one["publish"]["bytes"], "{one}");
     }
 }
+
+#[test]
+fn shards_none_runs_the_layouts_and_no_shard_stage() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let json = tmp.path().join("a.json");
+    let (code, out) = run(&[
+        "layouts", "--ids", "20000", "--in-ram", "1024", "--cache", "16384", "--lookups", "2000", "--passes", "1", "--layouts", "current,mapped",
+        "--shards", "none", "--json", p(&json),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json).expect("json")).expect("parse");
+    assert_eq!(v["layouts"].as_array().map(Vec::len), Some(2), "{v}");
+    assert_eq!(v["shards"].as_array().map(Vec::len), Some(0), "{v}");
+    assert_eq!(v["store"].as_array().map(Vec::len), Some(0), "{v}");
+}
