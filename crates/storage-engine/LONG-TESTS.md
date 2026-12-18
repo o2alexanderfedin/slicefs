@@ -6,10 +6,12 @@ Linux only, so run these in Docker (the host, macOS, keeps freed memory).
 ## big_objects_memory_1gib
 
 `tests/big_objects.rs`. It streams 1 GiB of distinct 16 MiB objects through one
-writer (`Tuning::for_chunk_max(16 << 20)`: 64 MiB packs, 2 seals in flight)
-and reads 256 MiB back in a random order. The growth of the peak resident
-memory must stay below `(1 + seals_in_flight) x 64 MiB + 64 MiB` (256 MiB), and
-below the owner's 512 MiB. The test runs itself again in a process of its own,
+writer (`Tuning::for_chunk_max(16 << 20)`: 64 MiB packs, 2 seals in flight,
+2 large seals in flight) and reads 256 MiB back in a random order. The growth
+of the peak resident memory must stay below `(1 + seals_in_flight) x 64 MiB +
+large_seals_in_flight x (16 MiB + 102) + 64 MiB` (about 288 MiB), and below the
+owner's 512 MiB. `big_objects_memory_256mib_of_4mib_chunks` runs the same
+check with 4 MiB chunks (no 16 MiB chunks). The test runs itself again in a process of its own,
 so the peak of other tests does not count. The gate form,
 `big_objects_memory_256mib`, runs with every `cargo test`.
 
