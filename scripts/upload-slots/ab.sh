@@ -17,7 +17,11 @@
 #        AB_LARGE_SLOTS  values of Tuning::large_seals_in_flight, each run with each
 #                        (default empty: the default of the build, no flag)
 #        AB_BACKEND      dir or mem (default mem: the request wait alone; the dir backend adds a local
-#                        fsync for each pack, which costs about 70 ms each on macOS and is not an S3 cost)
+#                        fsync for each pack, which is not an S3 cost: see runs/upload-before-dir of
+#                        phase 57, 143 packs in 9.9 s at 0 ms delay on macOS)
+#        AB_DIRECT       bytes of an object that each thread puts straight into the chunk store, with
+#                        no file writer (default empty: the file writer); use one profile, for
+#                        example AB_PROFILES=256/1024/4096 AB_DIRECT=1572864
 #        AB_WORK         folder for the stores of the runs (default: a new temp folder)
 #        BIN             the first_commit_ab binary (default: build it in release)
 # order: for round r, for each delay and jobs value, the variants (slot value,
@@ -43,7 +47,8 @@ if [ "$MODE" = smoke ]; then
   AB_BYTES=${AB_BYTES:-16777216}; AB_ROUNDS=${AB_ROUNDS:-2}; AB_DELAYS=${AB_DELAYS:-5}; AB_JOBS=${AB_JOBS:-1}
 fi
 AB_BYTES=${AB_BYTES:-1073741824}; AB_ROUNDS=${AB_ROUNDS:-3}; AB_DELAYS=${AB_DELAYS:-0 40}; AB_JOBS=${AB_JOBS:-1 4}
-AB_PROFILES=${AB_PROFILES:-4/8/32 256/1024/4096}; AB_LARGE_SLOTS=${AB_LARGE_SLOTS:-}; AB_BACKEND=${AB_BACKEND:-mem}
+AB_PROFILES=${AB_PROFILES:-4/8/32 256/1024/4096}; AB_LARGE_SLOTS=${AB_LARGE_SLOTS:-}; AB_BACKEND=${AB_BACKEND:-mem}; AB_DIRECT=${AB_DIRECT:-}
+[ -z "$AB_DIRECT" ] || [[ "$AB_DIRECT" =~ ^[1-9][0-9]*$ ]] || { echo "AB_DIRECT: not a positive number: $AB_DIRECT" >&2; exit 2; }
 [ "$AB_BACKEND" = dir ] || [ "$AB_BACKEND" = mem ] || { echo "AB_BACKEND: want dir or mem" >&2; exit 2; }
 for v in "$AB_BYTES" "$AB_ROUNDS"; do [[ "$v" =~ ^[1-9][0-9]*$ ]] || { echo "not a positive number: $v" >&2; exit 2; }; done
 for v in $AB_DELAYS; do [[ "$v" =~ ^[0-9]+$ ]] || { echo "not a number: $v" >&2; exit 2; }; done
@@ -69,7 +74,7 @@ else WORK=$(mktemp -d "${TMPDIR:-/tmp}/upload-slots.XXXXXX"); fi
 trap 'rm -rf "${WORK:?}"' EXIT
 
 {
-  echo "mode=$MODE bytes=$AB_BYTES rounds=$AB_ROUNDS delays=\"$AB_DELAYS\" jobs=\"$AB_JOBS\" profiles=\"$AB_PROFILES\" large_slots=\"$AB_LARGE_SLOTS\" backend=$AB_BACKEND"
+  echo "mode=$MODE bytes=$AB_BYTES rounds=$AB_ROUNDS delays=\"$AB_DELAYS\" jobs=\"$AB_JOBS\" profiles=\"$AB_PROFILES\" large_slots=\"$AB_LARGE_SLOTS\" backend=$AB_BACKEND direct=$AB_DIRECT"
   echo "commit=$(cd "$REPO" && git rev-parse HEAD < /dev/null)"
   echo "command: scripts/upload-slots/ab.sh $MODE <OUT> (the env settings above)"
 } > "$OUT/command.txt"
@@ -84,6 +89,7 @@ one() { # one <round> <delay> <jobs> <slots> <profile>
   name="r$r-d$d-j$j-s$s-p${p//\//_}"
   args=(--profile "$p" --jobs "$j" --bytes "$AB_BYTES" --delay-ms "$d" --backend "$AB_BACKEND" --work "$WORK" --json "$OUT/$name.json")
   [ "$s" = - ] || args+=(--large-slots "$s")
+  [ -z "$AB_DIRECT" ] || args+=(--direct "$AB_DIRECT")
   echo "$name" >> "$OUT/order.txt"
   echo "run $name" >&2
   "$BIN" "${args[@]}" < /dev/null

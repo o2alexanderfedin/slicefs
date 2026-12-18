@@ -9,12 +9,19 @@
 //! ```text
 //! first_commit_ab --profile MIN/AVG/MAX [--files N] [--jobs N] [--bytes N]
 //!     [--delay-ms D] [--backend dir|mem] [--work DIR] [--json FILE]
+//!     [--large-slots N] [--direct BYTES]
 //! ```
 //!
 //! The profile is in whole KiB. `--jobs N` is the number of putting threads
 //! (the files are `--files`, default `--jobs`; jobs 1 is the case of one big
-//! file, as in #709). `--bytes` is the total, split in equal files. A bad
-//! argument exits 2, a store failure exits 1.
+//! file, as in #709). `--bytes` is the total, split in equal files.
+//! `--large-slots N` sets `Tuning::large_seals_in_flight` (the injection
+//! point: the `Store` tuning before the front is made); without it the
+//! default of the build stays. `--direct BYTES` puts objects of that size
+//! straight into the chunk store with `ChunkStore::put`, from the same
+//! threads, and does not use the file writer (a diagnosis: the file writer
+//! holds one lock while it puts a chunk of a big-chunk profile, see the
+//! SUMMARY of plan 57-02). A bad argument exits 2, a store failure exits 1.
 //!
 //! The delaying backend wraps the backend of the store. It waits `D` ms in
 //! real time on each request, then forwards it. It counts the PUT requests
@@ -41,7 +48,7 @@ use storage_engine::Store;
 /// The size of a writer feed.
 const PIECE: usize = 1 << 20;
 
-const USAGE: &str = "usage: first_commit_ab --profile MIN/AVG/MAX [--files N] [--jobs N] [--bytes N] [--delay-ms D] [--backend dir|mem] [--work DIR] [--json FILE]
+const USAGE: &str = "usage: first_commit_ab --profile MIN/AVG/MAX [--files N] [--jobs N] [--bytes N] [--delay-ms D] [--backend dir|mem] [--work DIR] [--json FILE] [--large-slots N] [--direct BYTES]
 (profile sizes in KiB, bytes in bytes)";
 
 /// Why a run stopped.
@@ -231,7 +238,7 @@ impl Args {
             m.insert(name.to_string(), v.clone());
             i += 2;
         }
-        let known = ["profile", "files", "jobs", "bytes", "delay-ms", "backend", "work", "json"];
+        let known = ["profile", "files", "jobs", "bytes", "delay-ms", "backend", "work", "json", "large-slots", "direct"];
         match m.keys().find(|k| !known.contains(&k.as_str())) {
             Some(k) => usage(format!("unknown option --{k}")),
             None => Ok(Args(m)),
@@ -332,6 +339,20 @@ fn write_file(cs: &ChunkStore, seed: u64, mut bytes: u64) -> chunk_store::Result
     w.finish(cs)
 }
 
+/// One file of objects put straight into the chunk store, `size` bytes each:
+/// no chunker, so no lock of the file writer. The key is the id of the last object.
+fn put_direct(cs: &ChunkStore, seed: u64, mut bytes: u64, size: u64) -> chunk_store::Result<chunk_store::ObjectId> {
+    let mut rng = Rng::new(seed);
+    let mut buf = vec![0u8; size as usize];
+    let mut last = None;
+    while bytes > 0 {
+        rng.fill(&mut buf);
+        last = Some(cs.put(&buf)?);
+        bytes = bytes.saturating_sub(size);
+    }
+    last.ok_or_else(|| chunk_store::Error::Corrupt("no object".into()))
+}
+
 fn run(argv: &[String]) -> Res<()> {
     let a = Args::parse(argv)?;
     let (profile_text, profile) = a.profile()?;
@@ -348,7 +369,18 @@ fn run(argv: &[String]) -> Res<()> {
     }
     let work = PathBuf::from(a.0.get("work").map_or_else(|| std::env::temp_dir().to_string_lossy().into_owned(), Clone::clone));
     let dir = tempdir_in(&work)?;
-    let result = measure(&a, &profile_text, profile, jobs, files, bytes, delay_ms, backend, &dir);
+    let large_slots = match a.0.get("large-slots") {
+        Some(_) => match a.num("large-slots", None)? {
+            0 => return usage("--large-slots must be at least 1"),
+            n => Some(n as usize),
+        },
+        None => None,
+    };
+    let direct = a.num("direct", Some(0))?;
+    if direct > 8 << 20 {
+        return usage("--direct: at most 8 MiB");
+    }
+    let result = measure(&Run { profile_text, profile, jobs, files, bytes, delay_ms, backend, large_slots, direct }, &dir);
     let _ = fs::remove_dir_all(&dir);
     let json = result?;
     match a.0.get("json") {
@@ -367,22 +399,26 @@ fn tempdir_in(base: &Path) -> Res<PathBuf> {
     Ok(dir)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn measure(
-    a: &Args,
-    profile_text: &str,
+/// What one run does.
+struct Run<'a> {
+    profile_text: String,
     profile: ChunkProfile,
     jobs: u64,
     files: u64,
     bytes: u64,
     delay_ms: u64,
-    backend: &str,
-    dir: &Path,
-) -> Res<String> {
+    backend: &'a str,
+    large_slots: Option<usize>,
+    direct: u64,
+}
+
+fn measure(run: &Run<'_>, dir: &Path) -> Res<String> {
+    let Run { profile_text, profile, jobs, files, bytes, delay_ms, backend, large_slots, direct } = run;
+    let (profile, jobs, files, bytes, delay_ms, backend, direct) = (*profile, *jobs, *files, *bytes, *delay_ms, *backend, *direct);
     let counts = Arc::new(Counts::default());
     let delay = Duration::from_millis(delay_ms);
     let scratch = dir.join("local").join("scratch");
-    let store = if backend == "mem" {
+    let mut store = if backend == "mem" {
         let mem = Arc::new(MemShared::new());
         let d = Arc::new(Delay { inner: mem, delay, c: counts.clone() });
         Store::new(d.clone(), d, scratch)
@@ -391,7 +427,9 @@ fn measure(
         let d = Arc::new(Delay { inner: shared, delay, c: counts.clone() });
         Store::new(d.clone(), d, scratch)
     };
-    let _ = a;
+    if let Some(n) = large_slots {
+        store.t.large_seals_in_flight = *n;
+    }
     // The store is open before the clock starts (the lease and the first
     // reads are not the first commit).
     let cs = ChunkStore::new(store, Options { profile, ..Options::default() })?;
@@ -417,7 +455,8 @@ fn measure(
                 if i >= files {
                     break;
                 }
-                match write_file(&cs, 0xAB00 + i, per) {
+                let made = if direct > 0 { put_direct(&cs, 0xAB00 + i, per, direct) } else { write_file(&cs, 0xAB00 + i, per) };
+                match made {
                     Ok(k) => keys.lock().unwrap().push((i, k)),
                     Err(e) => {
                         *failed.lock().unwrap() = Some(e.to_string());
@@ -452,7 +491,7 @@ fn measure(
     let dirty = dirty != "unknown" && !dirty.is_empty();
     Ok(format!(
         "{{\"commit\":{},\"dirty\":{dirty},\"machine\":{},\"load\":{{\"before\":{},\"after\":{}}},\
-\"args\":{{\"profile\":{},\"jobs\":{jobs},\"files\":{files},\"bytes\":{bytes},\"delay_ms\":{delay_ms},\"backend\":{}}},\
+\"args\":{{\"profile\":{},\"jobs\":{jobs},\"files\":{files},\"bytes\":{bytes},\"delay_ms\":{delay_ms},\"backend\":{},\"large_slots\":{},\"direct\":{direct}}},\
 \"first_commit_ms\":{first_commit_ms:.1},\"write_ms\":{write_ms:.1},\"puts\":{puts},\"gets\":{gets},\"other_requests\":{other},\
 \"max_in_flight\":{},\"put_threads\":{},\"put_threads_writing\":{threads_writing},\"objects\":{},\"packs\":{packs}}}",
         js(&commit),
@@ -461,6 +500,7 @@ fn measure(
         js(&load_after),
         js(profile_text),
         js(backend),
+        large_slots.map_or("null".to_string(), |n| n.to_string()),
         counts.max.load(Ordering::SeqCst),
         counts.put_threads(),
         put_counts.puts
