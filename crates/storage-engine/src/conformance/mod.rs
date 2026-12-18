@@ -1,5 +1,6 @@
 //! For tests: a store with faults, and a model with a checker.
 
+pub mod counting;
 pub mod log_home;
 pub mod model;
 pub mod sim;
