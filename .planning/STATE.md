@@ -5,17 +5,17 @@ milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 57
 current_phase_name: Branch open at scale
 status: executing
-stopped_at: Completed 57-04-PLAN.md
-last_updated: "2026-12-18T21:29:32.660Z"
+stopped_at: Completed 57-05-PLAN.md
+last_updated: "2026-12-18T22:34:43.724Z"
 last_activity: 2026-12-18
-last_activity_desc: Phase 57 execution (57-01..04 done; Phase 62 complete, PR #711 merged)
-state_head: 995f2eae20d8472243f4d6f722ff3dfb71b79c20
+last_activity_desc: Phase 57 execution (57-01..05 done)
+state_head: c64cc3ebd5ea37a05e7a51e74b97b8cbcb32c847
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 17
-  completed_plans: 10
-  percent: 0
+  completed_plans: 11
+  percent: 17
 ---
 
 # Project State
@@ -29,10 +29,10 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 
 ## Current Position
 
-Phase: 62 (Chunk-index layout measurement) — EXECUTING
-Plan: 6 of 6
-Status: Phase complete — ready for verification
-Last activity: 2026-12-18 — Phase 62 execution started
+Phase: 57 (Branch open at scale) — EXECUTING
+Plan: 5 of 11 complete (57-01..05); next 57-06 waits for the owner on the manifest bytes (see Blockers)
+Status: Executing Phase 57
+Last activity: 2026-12-18 — 57-05 done (thin store index path; switch off by default)
 
 
 ## Performance Metrics
@@ -105,6 +105,7 @@ Last activity: 2026-12-18 — Phase 62 execution started
 | Phase 57 P02 | 50min | 3 tasks | 12 files |
 | Phase 57 P03 | 20min | 2 tasks | 3 files |
 | Phase 57 P04 | 60min | 3 tasks | 5 files |
+| Phase 57 P05 | 54min | 3 tasks | 11 files |
 
 ## Accumulated Context
 
@@ -197,6 +198,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 62]: Capped cases of 62-05 run with --shards none; the cap rule is unchanged
 - [Phase 57]: 57-02: large_seals_in_flight default stays 2; the file writer lock WINDOW (chunk-store file.rs:163) keeps one big-chunk upload at a time, so no slot value changes the first commit; D14 input in 57-02-SUMMARY
 - [Phase 57]: 57-03: --chunk-profile help and docs state the large-chunk rule (1 MiB (1024 KiB) or more = own object); no speed claim, BOPEN-05 open
+- [Phase 57]: 57-05: manifest bytes (bits u8 first, no version byte, 82-byte shards, little endian) and the manifest key number (build number, not gc.round) were chosen by the executor and are one-way: the owner must see them before 57-06 and 57-08
+- [Phase 57]: 57-05: a lost index run marks its shard dead for its handle; a newer manifest gives a new handle; resolve, pin and relocate list the manifest keys once more before the full refresh; a lazy writer ends lazy mode at its first full refresh
 
 ### Pending Todos
 
@@ -222,6 +225,7 @@ None.
 - v2.6 close: tag ruleset 29175082 is disabled (owner decision 2026-12-14). It stays off until the owner enables it.
 - v2.7 close: READ-01 is partly met and accepted by the owner (73 syscalls per MiB against 24-32); the rest is in #657. The cold-read CPU target of about 1 ms per MiB is not met.
 - v2.7 close: open flakes #683, #659, #665; no v2.7 phase has a VERIFICATION.md.
+- 57-05 open owner decision before 57-06/57-08: the manifest value bytes (bits u8, no version byte, 82-byte shards, little endian, zero name = none, bits <= 16) and the manifest key number (build number, newest + 1, not gc.round); see 57-05-SUMMARY.md
 
 ### Roadmap Evolution
 
@@ -288,8 +292,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-18T21:29:32.410Z
-Stopped at: Completed 57-04-PLAN.md
+Last session: 2026-12-18T22:34:43.474Z
+Stopped at: Completed 57-05-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
