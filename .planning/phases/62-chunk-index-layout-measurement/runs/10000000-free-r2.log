@@ -1,0 +1,71 @@
+warning: unused workspace dependency `anyhow`
+  --> Cargo.toml:44:1
+   |
+44 | anyhow     = "1"
+   | ^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `anyhow`
+warning: unused workspace dependency `bincode`
+  --> Cargo.toml:31:1
+   |
+31 | bincode    = "2"
+   | ^^^^^^^
+   |
+help: consider removing the workspace dependency `bincode`
+warning: unused workspace dependency `criterion`
+  --> Cargo.toml:33:1
+   |
+33 | criterion  = { version = "0.5", features = ["html_reports"] }
+   | ^^^^^^^^^
+   |
+help: consider removing the workspace dependency `criterion`
+warning: unused workspace dependency `redb`
+  --> Cargo.toml:40:1
+   |
+40 | redb       = "3.1"
+   | ^^^^
+   |
+help: consider removing the workspace dependency `redb`
+warning: unused workspace dependency `tokio`
+  --> Cargo.toml:42:1
+   |
+42 | tokio      = { version = "1", features = ["full"] }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `tokio`
+build ids=10000000 in_ram=32768 cache=16777216 ms=27132 runs=4 files=4 file_bytes=560013312 bytes_written=4737605632 heap_after=498576
+pass layout=current pass=1 order=0 kind=hit ns_per_op=18247.5 reads_per_op=1.086 runs_checked=-
+pass layout=current pass=1 order=0 kind=miss ns_per_op=1918.6 reads_per_op=0.043 runs_checked=-
+pass layout=mapped pass=1 order=1 kind=hit ns_per_op=2932.5 reads_per_op=7.788 runs_checked=3.778
+pass layout=mapped pass=1 order=1 kind=miss ns_per_op=751.3 reads_per_op=4.103 runs_checked=4.000
+pass layout=mapped-checked pass=1 order=2 kind=hit ns_per_op=30119.9 reads_per_op=7.788 runs_checked=3.778
+pass layout=mapped-checked pass=1 order=2 kind=miss ns_per_op=15086.6 reads_per_op=4.103 runs_checked=4.000
+pass layout=mapped-checked pass=2 order=0 kind=hit ns_per_op=29019.0 reads_per_op=7.788 runs_checked=3.778
+pass layout=mapped-checked pass=2 order=0 kind=miss ns_per_op=14684.7 reads_per_op=4.103 runs_checked=4.000
+pass layout=mapped pass=2 order=1 kind=hit ns_per_op=2073.4 reads_per_op=7.788 runs_checked=3.778
+pass layout=mapped pass=2 order=1 kind=miss ns_per_op=811.5 reads_per_op=4.103 runs_checked=4.000
+pass layout=current pass=2 order=2 kind=hit ns_per_op=8402.3 reads_per_op=1.086 runs_checked=-
+pass layout=current pass=2 order=2 kind=miss ns_per_op=1858.8 reads_per_op=0.043 runs_checked=-
+pass layout=current pass=3 order=0 kind=hit ns_per_op=9859.7 reads_per_op=1.086 runs_checked=-
+pass layout=current pass=3 order=0 kind=miss ns_per_op=1900.2 reads_per_op=0.043 runs_checked=-
+pass layout=mapped pass=3 order=1 kind=hit ns_per_op=2274.6 reads_per_op=7.788 runs_checked=3.778
+pass layout=mapped pass=3 order=1 kind=miss ns_per_op=801.7 reads_per_op=4.103 runs_checked=4.000
+pass layout=mapped-checked pass=3 order=2 kind=hit ns_per_op=33458.6 reads_per_op=7.788 runs_checked=3.778
+pass layout=mapped-checked pass=3 order=2 kind=miss ns_per_op=22246.4 reads_per_op=4.103 runs_checked=4.000
+ram layout=current heap=17754917 heap_per_id=1.775 mapped=0 mapped_per_id=0.000
+ram layout=mapped heap=499136 heap_per_id=0.050 mapped=17825792 mapped_per_id=1.783
+ram layout=mapped-checked heap=499136 heap_per_id=0.050 mapped=17825792 mapped_per_id=1.783
+store shards=1 backend=dir publish objects=4 bytes=560013312 requests=42
+store shards=1 backend=dir batch kind=hit size=1000 gets=2907 get_bytes=11273712 local_ms=46.212
+store shards=1 backend=dir batch kind=miss size=1000 gets=1368 get_bytes=5585232 local_ms=19.686
+store shards=1 backend=dir batch kind=hit size=100000 gets=79348 get_bytes=278211904 local_ms=3310.401
+store shards=1 backend=dir batch kind=miss size=100000 gets=6583 get_bytes=25254208 local_ms=1398.779
+store shards=1 backend=dir batch kind=hit size=1000 gets=2988 get_bytes=11604864 local_ms=40.413
+store shards=1 backend=dir batch kind=miss size=1000 gets=1368 get_bytes=5585232 local_ms=26.419
+store shards=1 backend=dir merge gets=4 get_bytes=560013312 puts=36 put_bytes=559980544 deletes=1 local_ms=4975.932
+store shards=1 backend=dir batch kind=hit size=1000 gets=2534 get_bytes=9757760 local_ms=36.082
+store shards=1 backend=dir batch kind=miss size=1000 gets=869 get_bytes=3555056 local_ms=10.055
+shard shards=1 ms=27132 runs_min=4 runs_max=4 runs_mean=4.000 bytes_written=4737605632 largest_file=470020096 hit_runs=3.778 miss_runs=4.000 hit_ns=10159.4 miss_ns=1870.3
+full_merge shard=0 runs_in=4 entries=9994240 bytes_read=542187520 bytes_written=559980544 out_bytes=559980544 ms=4165 hit_runs_before=3.7782 hit_runs_after=0.99944 miss_runs_before=4.0 miss_runs_after=1.0
+INDEX-BENCH name=10000000-free-r2 cap=free cap_bytes=0 exit=0 oom_killed=false seconds=56 load_before=31.10,30.43,31.20 load_after=33.65,31.07,31.38
