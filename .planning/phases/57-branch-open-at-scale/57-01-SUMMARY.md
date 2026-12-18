@@ -25,13 +25,46 @@ key-files:
   modified:
     - scripts/docker-linux-test/run.sh
 
-key-decisions: []
+key-decisions:
+  - "Owner answer 2026-12-18: layout-b-changes: D2 folder = sindex/ (not index/); bits in the manifest value; D14 = yes, a background upload of sealed one-entry packs bounded by the new slot count, if 57-02 shows one or two putting threads; all other D items as recommended; store-create note accepted"
 requirements-completed: []
+status: complete
 ---
 
-# Phase 57 Plan 01: Store index proposal and old-binary probe (PARTIAL: stopped at the owner decision)
+# Phase 57 Plan 01: Store index proposal and old-binary probe 
 
-**Tasks 1 and 2 are done. Task 3 (`checkpoint:decision`, `gate="blocking-human"`, no `auto_select`) is NOT done: this SUMMARY has no owner-answer section and no `status: complete`. STATE.md and ROADMAP.md were not advanced. The continuation after the owner answer writes the owner answer section and completes the SUMMARY.**
+**All three tasks are done. The owner answered the checkpoint on 2026-12-18 (see Owner answer).**
+
+## Owner answer
+
+Date: 2026-12-18. The owner answered four questions in the session. Answers word for word:
+
+- Layout: "B, D1-D14 as proposed (Recommended)"
+- Folder name: "sindex/ (Recommended)"
+- Shard bits: "In the manifest (Recommended)"
+- D14: "Yes, if measured (Recommended)"
+
+Resume word: `layout-b-changes: D2 folder = sindex/; D4 bits = in the manifest value; D14 = yes`.
+
+| # | Chosen value |
+|---|---|
+| D1 | `snap/<h2>/<hex>`, snapshot form, role byte 3 for a run and role byte 4 for a filter |
+| D2 | New `Space::Index`; delta keys `d-<snap hex>-<len>`, one per commit; one immutable manifest `m-<inverse round>` per GC round, written last by the collector; **the folder is named `sindex/`** (changed from the proposal `index/`; the two layout tests in `engine_layout_tests.rs` that assert no `index/` folder stay as they are) |
+| D3 | Full `Loc` with a dictionary per run: 50 B + 41 B per pack |
+| D4 | `bits` is a parameter of each build, chosen by GC for about 32 MiB per shard; shard = first bits of the id digest; **`bits` is stored in the manifest value**, not in the key |
+| D5 | A separate filter object per shard: 10 bits and 7 probes, cached on the local disk |
+| D6 | One unsharded delta object per commit, plus one key |
+| D7 | GC rebuilds from the sorted file when deltas reach 1/8 of the base bytes or 64 objects |
+| D8 | The first GC of the new build makes the index of an old store |
+| D9 | Page size 16 KiB (327 entries) |
+| D10 | One lookup per put now; batches later |
+| D11 | The delta is written at commit |
+| D12 | Index writes on when a manifest exists, with a `Tuning` switch to turn them off |
+| D13 | Pin links as today, and measure the first commit after open |
+| D14 | Yes: a background upload of sealed one-entry packs, bounded by the new slot count, because 57-02 measured one putting thread in the #709 case (`max_in_flight` 1; the `WINDOW` lock in `file.rs` serializes chunk puts above 1 MiB) |
+| Store-create note | Accepted: the new build lists `sindex` in its `STORE_DIRS` and does not require it in `has_engine_spaces` |
+
+Effect on later plans: the folder name `index/` in plans 57-05 to 57-11 reads as `sindex/`. This is a name change only; the key syntax, the role bytes, the entry bytes, the filter and the manifest are as proposed. No re-plan is needed for it.
 
 ## Accomplishments
 
