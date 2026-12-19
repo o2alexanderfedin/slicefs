@@ -188,3 +188,25 @@ fn end_dead_leases(refs: &metadata::names::RefMap) {
         eprintln!("note: the leases of the branches could not be checked: {e}");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::index_line;
+    use storage_engine::{Collected, IndexBuild};
+
+    /// One plain line for each outcome of the store index, with no path.
+    #[test]
+    fn the_store_index_line_says_what_the_rounds_did() {
+        let c = |index| Collected { index, ..Collected::default() };
+        let built = Collected { index_shards: 8, index_merged: 3, index_deleted: 19, ..c(IndexBuild::Built) };
+        assert_eq!(index_line(&built), "store index: built 8 shards, merged 3 deltas, deleted 19 old index objects");
+        let damaged = Collected { index_damaged: 2, ..built };
+        assert_eq!(index_line(&damaged), "store index: built 8 shards, merged 3 deltas, deleted 19 old index objects; 2 damaged index objects kept");
+        assert_eq!(index_line(&c(IndexBuild::Current)), "store index: no build, the index is up to date");
+        let below = Collected { index_deltas: 5, ..c(IndexBuild::BelowLimit) };
+        assert_eq!(index_line(&below), "store index: no build, 5 new deltas are below the rebuild limit");
+        assert_eq!(index_line(&c(IndexBuild::Foreign)), "store index: no build, a newer SliceFS version wrote the index");
+        assert_eq!(index_line(&c(IndexBuild::NoNumber)), "store index: no build, no build number is free");
+        assert_eq!(index_line(&c(IndexBuild::Off)), "store index: no build, the index build is off");
+    }
+}

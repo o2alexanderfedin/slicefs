@@ -259,3 +259,229 @@ fn gc_merges_deltas_and_an_index_run_pins_no_pack() {
 fn entries_of_store(s: &Store, pack: PackName) -> Vec<(ObjectId, PackName, Loc)> {
     read_table(&*s.packs, pack).unwrap().entries.into_iter().map(|(id, l)| (id, pack, l)).collect()
 }
+
+/// A round with a writer that renews on the clock while the round runs, so
+/// that its lease (and its floor) stays (the pattern of
+/// `collect_snapshots.rs`, #581).
+fn round_beside(s: &Store, clock: &ManualClock, o: &CollectOptions, w: &Writer) -> Collected {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = AtomicBool::new(false);
+    let ended = AtomicBool::new(false);
+    let (ready, started) = mpsc::channel();
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            let _track = s.clock.track("renewer");
+            ready.send(()).unwrap();
+            while !stop.load(Ordering::SeqCst) {
+                s.clock.sleep(Duration::from_secs(5));
+                w.renew().unwrap();
+            }
+            ended.store(true, Ordering::SeqCst);
+        });
+        started.recv().unwrap();
+        let done = round(s, clock, o);
+        stop.store(true, Ordering::SeqCst);
+        clock.advance_until(STEP, ROUND, || ended.load(Ordering::SeqCst));
+        done
+    })
+}
+
+/// A run object with one entry and no key: a writer wrote it and died
+/// before its key (the floor rule of research 3.5).
+fn orphan_run(p: &Packed, origin: Origin) -> SnapName {
+    let pack = places(p)[&p.ids[0]];
+    let mut e = entries_of(p, pack);
+    e.truncate(1);
+    let name = write_delta(&p.store, origin, e).unwrap().unwrap();
+    p.store.values.remove(Space::Index, &delta_key(name)).unwrap();
+    name
+}
+
+/// An index object that no key names is a snapshot object with no name: one
+/// whose origin is below the floor of its writer (here: a writer with no
+/// lease) is condemned and deleted after the grace; one above the floor of a
+/// live writer stays, and goes when that writer has ended.
+#[test]
+fn an_index_object_that_no_key_names_follows_the_floor_rule() {
+    let _dog = watchdog("an_index_object_that_no_key_names_follows_the_floor_rule", LIMIT);
+    let (p, clock) = packed(20);
+    let o = CollectOptions { grace: Duration::from_secs(30), ..low() };
+    round(&p.store, &clock, &o);
+    let w = Writer::open(&p.store).unwrap();
+    let below = orphan_run(&p, origin(5));
+    let above = orphan_run(&p, Origin { writer: w.id(), num: 1 << 40 });
+    for _ in 0..2 {
+        round_beside(&p.store, &clock, &o, &w);
+        assert!(!has_snap(&p, below), "below the floor: condemned and deleted");
+        assert!(has_snap(&p, above), "above the floor of a live writer: it stays");
+    }
+    w.close().unwrap();
+    let done = round(&p.store, &clock, &o);
+    assert!(!has_snap(&p, above), "its writer ended: it goes, {done:?}");
+    assert_eq!((done.snaps_damaged, done.index_damaged), (0, 0), "{done:?}");
+}
+
+/// Research C6, R5: the index keys are not live names. A round during whose
+/// step 8 delta keys appear (one after each LIST of the names) still dooms
+/// the packs that it condemned. The control: a new tag in the same place
+/// makes the round skip (#325), so the hook runs in the window of step 8.
+#[test]
+fn a_delta_key_made_during_step_8_does_not_stop_the_doom() {
+    let _dog = watchdog("a_delta_key_made_during_step_8_does_not_stop_the_doom", LIMIT);
+    for control in [false, true] {
+        let (p, clock) = packed(20);
+        let o = CollectOptions { grace: Duration::from_secs(30), ..low() };
+        round(&p.store, &clock, &o);
+        // A tag over 10 blobs, then the snapshot tag goes: 10 packs are dead.
+        tag_over(&p, "half", &p.ids[..10]);
+        p.store.delete_tag(&p.tag).unwrap();
+        let (s, root) = (p.store.clone(), p.ids[0]);
+        let mut n = 0u64;
+        let hs = hooked(
+            &p,
+            Box::new(move |space, _| {
+                if space != Space::Name {
+                    return;
+                }
+                n += 1;
+                match control {
+                    false => {
+                        let mut key = [0u8; 33];
+                        key[0] = s.hasher.tag();
+                        key[1..9].copy_from_slice(&n.to_le_bytes());
+                        let name = SnapName { key: storage::PackKey(key), len: 100 };
+                        s.values.swap(Space::Index, &delta_key(name), None, &[]).unwrap();
+                    }
+                    true => {
+                        let w = Writer::open(&s).unwrap();
+                        w.publish(&format!("x{n}"), root, 0, b"").unwrap();
+                        w.close().unwrap();
+                    }
+                }
+            }),
+        );
+        let done = round(&hs, &clock, &o);
+        match control {
+            false => {
+                assert_eq!(done.skipped, 0, "delta keys are no live names: {done:?}");
+                assert!(done.packs >= 10, "{done:?}");
+            }
+            true => assert_eq!((done.skipped, done.packs), (1, 0), "{done:?}"),
+        }
+    }
+}
+
+/// Research R7: on a store of more packs than `max_packs`, a round that
+/// dooms nothing, finds a base and has no delta writes no new base, and one
+/// with deltas below the limit neither. Each limit of D7 starts a rebuild on
+/// its own: the bytes of the deltas, and their count.
+#[test]
+fn a_round_rebuilds_only_by_the_rule_of_d7() {
+    let _dog = watchdog("a_round_rebuilds_only_by_the_rule_of_d7", LIMIT);
+    let (p, clock) = packed(200);
+    let o = CollectOptions { max_packs: 16, ..CollectOptions { index_build: true, ..CollectOptions::default() } };
+    let first = round(&p.store, &clock, &o);
+    assert_eq!(first.index, IndexBuild::Built, "{first:?}");
+    let number = || StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap().number();
+    let n1 = number();
+    for _ in 0..2 {
+        let c = round(&p.store, &clock, &o);
+        assert_eq!((c.index, c.index_shards), (IndexBuild::Current, 0), "{c:?}");
+        assert_eq!(number(), n1, "no new base");
+    }
+    // One delta of one entry: far below an eighth of the base, and 1 key.
+    let pack = places(&p)[&p.ids[3]];
+    let d = write_delta(&p.store, origin(1), entries_of(&p, pack)).unwrap().unwrap();
+    let base: u64 = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap().manifest().shards.iter().filter_map(|s| s.run).map(|r| r.len).sum();
+    assert!(d.len * 8 < base, "delta {} bytes, base {base}", d.len);
+    let c = round(&p.store, &clock, &o);
+    assert_eq!((c.index, c.index_deltas), (IndexBuild::BelowLimit, 1), "{c:?}");
+    assert_eq!(number(), n1);
+    assert!(has_key(&p, &delta_key(d)) && has_snap(&p, d), "a delta below the limit stays");
+    // The bytes rule: one part in a million of the base.
+    let bytes = CollectOptions { index_rebuild_part: 1_000_000, ..o.clone() };
+    let c = round(&p.store, &clock, &bytes);
+    assert_eq!((c.index, c.index_merged), (IndexBuild::Built, 1), "{c:?}");
+    assert!(!has_key(&p, &delta_key(d)) && !has_snap(&p, d));
+    // The key rule: one key.
+    let d = write_delta(&p.store, origin(2), entries_of(&p, pack)).unwrap().unwrap();
+    let keys = CollectOptions { index_rebuild_keys: 1, ..o.clone() };
+    let c = round(&p.store, &clock, &keys);
+    assert_eq!((c.index, c.index_merged), (IndexBuild::Built, 1), "{c:?}");
+    assert!(!has_key(&p, &delta_key(d)));
+    // The build is off: the round says so and builds nothing.
+    let off = CollectOptions { index_build: false, ..o };
+    assert_eq!(round(&p.store, &clock, &off).index, IndexBuild::Off);
+}
+
+/// Junk bytes under their own hash key in `snap/`: an object whose tail does
+/// not read.
+fn junk_object(p: &Packed, seed: u64) -> SnapName {
+    let bytes = blob_bytes(seed, 3000);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("junk");
+    std::fs::write(&path, &bytes).unwrap();
+    let name = SnapName { key: storage::PackKey(storage_engine::key_of(p.store.hasher, &bytes).0), len: bytes.len() as u64 };
+    p.store.packs.snap_write(name, &std::fs::File::open(&path).unwrap()).unwrap();
+    name
+}
+
+/// A damaged index object that a rebuild finds is counted and kept, as a
+/// damaged snapshot object is: its delta key goes (the base has the packs
+/// from the pack list), and later rounds count it in `snaps_damaged`. A
+/// manifest key whose value is of this version and does not read is counted
+/// and removed by the rebuild. Keys that name objects that are no index
+/// objects (the snapshot object of a live tag) never remove them. An older
+/// manifest of an unknown version stops the build and every delete. A
+/// manifest key of the last number leaves no number for a build.
+#[test]
+fn damaged_and_hostile_index_keys_remove_no_other_object() {
+    let _dog = watchdog("damaged_and_hostile_index_keys_remove_no_other_object", LIMIT);
+    let (p, clock) = packed(20);
+    let o = CollectOptions { index_rebuild_keys: 1, ..low() };
+    round(&p.store, &clock, &o);
+    let top = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap().number();
+    // A delta key that names junk, a delta key and an older manifest that
+    // name the snapshot object of the live tag, and a damaged newest manifest.
+    let junk = junk_object(&p, 77);
+    p.store.values.swap(Space::Index, &delta_key(junk), None, &[]).unwrap();
+    let snap = p.store.tag(&p.tag).unwrap().snap.expect("a snapshot tag");
+    p.store.values.swap(Space::Index, &delta_key(snap), None, &[]).unwrap();
+    let hostile = storage_engine::store_index::Manifest { bits: 0, shards: vec![storage_engine::store_index::Shard { run: Some(snap), filter: Some(snap) }] };
+    p.store.values.swap(Space::Index, &manifest_key(0), None, &hostile.to_bytes()).unwrap_or_else(|_| {
+        // Build 0 is there: replace it.
+        let (_, v) = p.store.values.get(Space::Index, &manifest_key(0)).unwrap().unwrap();
+        p.store.values.swap(Space::Index, &manifest_key(0), Some(&v), &hostile.to_bytes()).unwrap()
+    });
+    p.store.values.swap(Space::Index, &manifest_key(top + 1), None, &[1, 0]).unwrap();
+
+    let c = round(&p.store, &clock, &o);
+    assert_eq!(c.index, IndexBuild::Built, "the newest manifest does not read: no base, {c:?}");
+    assert_eq!(c.index_damaged, 2, "the damaged manifest and the junk object: {c:?}");
+    assert!(has_snap(&p, junk), "a damaged object stays");
+    assert!(!has_key(&p, &delta_key(junk)) && !has_key(&p, &manifest_key(top + 1)), "their keys go");
+    assert!(has_snap(&p, snap), "a key never removes the object of a live commit");
+    assert!(p.store.tag(&p.tag).is_ok());
+    let r = storage_engine::Reader::open_tag(&p.store, &p.tag, false).unwrap();
+    assert!(storage_engine::conformance::read_all(&r).unwrap() > 0, "the tag reads whole");
+    r.close().unwrap();
+    // Later rounds: the junk object is a damaged snapshot object.
+    let c = round(&p.store, &clock, &o);
+    assert_eq!((c.snaps_damaged, c.index_damaged), (1, 0), "{c:?}");
+    assert!(has_snap(&p, junk));
+
+    // An older manifest of an unknown version: no build and no delete.
+    let now = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    let named: Vec<SnapName> = now.manifest().objects().collect();
+    p.store.values.swap(Space::Index, &manifest_key(1), None, &[9, 9, 9]).unwrap();
+    let c = round(&p.store, &clock, &o);
+    assert_eq!((c.index, c.index_deleted), (IndexBuild::Foreign, 0), "{c:?}");
+    assert!(named.iter().all(|n| has_snap(&p, *n)) && has_key(&p, &manifest_key(1)));
+    p.store.values.remove(Space::Index, &manifest_key(1)).unwrap();
+
+    // A manifest key of the last number: no number is left.
+    p.store.values.swap(Space::Index, &manifest_key(u64::MAX), None, &[1, 0]).unwrap();
+    let c = round(&p.store, &clock, &o);
+    assert_eq!(c.index, IndexBuild::NoNumber, "{c:?}");
+    assert!(named.iter().all(|n| has_snap(&p, *n)), "no build, no delete");
+}
