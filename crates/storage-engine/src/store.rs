@@ -1,5 +1,6 @@
 //! A store, and what all its users share: limits, retries, tables, tags.
 
+use crate::bad_copies::BadCopies;
 use crate::buffers::Buffers;
 use crate::codecs::{Codecs, DEFAULT_CODECS};
 use crate::error::{Error, Result, bad, corrupt};
@@ -434,6 +435,9 @@ pub struct Store {
     pub lease_home: Option<Arc<crate::liveness::LeaseHome>>,
     /// What this process saw of the holds; see [`HoldWatch`].
     pub holds: HoldWatch,
+    /// The copies of objects that this process found bad (#719); see
+    /// [`BadCopies`].
+    pub bad: BadCopies,
     /// The zstd contexts of the objects that this store compresses and
     /// reads. The composition root gives its own; [`Store::new`] makes
     /// [`Codecs::pooled`] with [`DEFAULT_CODECS`].
@@ -463,6 +467,7 @@ impl Store {
             hasher: DEFAULT_HASHER,
             lease_home: None,
             holds: HoldWatch::default(),
+            bad: BadCopies::default(),
             codecs: Arc::new(Codecs::pooled(DEFAULT_CODECS)),
             buffers: Arc::new(Buffers::pooled()),
         }
