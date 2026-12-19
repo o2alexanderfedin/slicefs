@@ -1,6 +1,8 @@
-//! BOPEN-01, the characterization half, through `App`: what `root create` and a
-//! branch open (`BranchLog::open_with`, the open of `mount --branch`) cost in
-//! requests on today's code, at about 100 and at about 5,000 packs.
+//! BOPEN-01 and BOPEN-03 through `App`: what `root create` and a branch open
+//! (`BranchLog::open_with`, the open of `mount --branch`) cost in requests at
+//! about 100 and at about 5,000 packs, with no store index (the counts grow)
+//! and after one `slicefs gc` (the counts are flat); and a write of a file
+//! whose data is already in an old pack, after a lazy branch open.
 //!
 //! The store is a directory with no sync of the files (a test in a temporary
 //! folder), behind a user `Backend` that wraps its parts in one
@@ -8,17 +10,22 @@
 //! time. A file of 5,000 bytes is one chunk, and with `large_object_min` of 4
 //! KiB each such chunk is in a pack of its own.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use metadata::names::RefKind;
+use slicefs::gc::{GcOptions, gc_report};
+use slicefs::handlers;
+use slicefs::mount::StartArgs;
 use slicefs::seed::{SeedOptions, run_seed_opts};
 use slicefs::store_create::{Request, create};
 use slicefs::{App, Backend, Config, DirBackend, FileSync, HostPlaces, Location, OpenMode, Parts, StoreOpener};
+use storage::SharedPacks;
 use storage_engine::conformance::VirtualClock;
 use storage_engine::conformance::counting::{Counts, CountingStore};
-use storage_engine::{BranchLog, Clock, DirHome, OpenOptions, Tuning};
+use storage_engine::{BranchLog, Clock, DirHome, ObjectId, OpenOptions, Tuning, object_id, read_table};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -176,5 +183,170 @@ fn root_create_and_branch_open_grow_with_packs_today() -> Result<()> {
         assert!(big.packs_listed > small.packs_listed, "{path}: packs listed {} then {}", small.packs_listed, big.packs_listed);
         assert!(big.requests() > small.requests(), "{path}: requests {} then {}", small.requests(), big.requests());
     }
+    Ok(())
+}
+
+/// `slicefs gc` on the store of `w`: the report must say that it built the
+/// store index, and the gc must keep each pack of the seed (all are live).
+fn index_now(w: &World, files: u64) -> Result<String> {
+    let report = gc_report(&w.app, &w.path, &GcOptions::default())?;
+    let line = report.lines().find(|l| l.starts_with("store index: ")).ok_or("no store index line")?;
+    assert!(line.starts_with("store index: built "), "the first gc builds the index: {report}");
+    let packs = w.backend.counting().pack_count()?;
+    assert!(packs >= files, "the gc keeps the packs of the seed: {packs} packs for {files} files");
+    Ok(line.to_owned())
+}
+
+/// The counts with the snapshot fields at 0. A put makes one lookup in the
+/// store index, and the reads of that lookup depend on where its ID falls:
+/// the page of the filter, a false "maybe" of the filter (about 0.9 % of the
+/// lookups of a new ID), and the pages of the run. A run that is short is
+/// read whole at its open (at about 100 packs), a longer one by pages. The
+/// test bounds these reads on their own ([`snap_bound`]).
+fn without_snaps(c: &Counts) -> Counts {
+    Counts { snap_gets: 0, snap_bytes: 0, ..*c }
+}
+
+/// The most snapshot GETs that a counted step may make: one read that the
+/// step makes also with no index (a snapshot of the refs), the tail of the
+/// filter, the tail and the roots of the run (at most two reads), and for each
+/// put a page of the filter, a page of the index of the run, a page of its
+/// places and a page of its dictionary. Each read has a fixed size or is in a
+/// run of at most the shard target, so the bound does not depend on the packs.
+fn snap_bound(c: &Counts) -> u64 {
+    4 + 4 * c.puts
+}
+
+/// BOPEN-01: after one `slicefs gc`, `root create` and the branch open of
+/// `mount --branch` make the same requests at about 100 and at about 5,000
+/// packs: no LIST of the packs, and the same value requests (the LIST of the
+/// manifest keys, of the delta keys, and of the records of bad copies, which
+/// `badcopy_lists` counts on its own). The branch open reads no table and no
+/// snapshot object. `root create` commits an empty tree: its puts find two
+/// objects that an older commit stored, and the proof of each such hit is one
+/// table read (the same at both sizes). Its snapshot GETs (pages of a filter or
+/// of a run) have a bound that does not depend on the packs. The test of the
+/// store with no gc stays above: there the counts grow.
+#[test]
+fn root_create_and_branch_open_are_flat_after_gc() -> Result<()> {
+    let _dog = watchdog("root_create_and_branch_open_are_flat_after_gc", LIMIT);
+    let mut seen: Vec<(Counts, Counts)> = Vec::new();
+    for files in [100u64, 5_000] {
+        let w = world(files)?;
+        let line = index_now(&w, files)?;
+        let packs = w.backend.counting().pack_count()?;
+        eprintln!("open-count-app gc packs={packs} {line}");
+        let create = count_root_create(&w, "fresh")?;
+        let open = count_branch_open(&w, "mnt")?;
+        show("root-create-indexed", packs, &create);
+        show("branch-open-indexed", packs, &open);
+        for (path, c) in [("root create", &create), ("BranchLog::open_with", &open)] {
+            assert_eq!((c.pack_lists, c.packs_listed), (0, 0), "{path} at {files}: no LIST of the packs: {c:?}");
+            assert_eq!(c.badcopy_lists, 1, "{path} at {files}: one LIST of the records of bad copies: {c:?}");
+            assert!(c.snap_gets <= snap_bound(c), "{path} at {files}: {} snapshot GETs for {} puts: {c:?}", c.snap_gets, c.puts);
+        }
+        seen.push((create, open));
+    }
+    for (path, small, big) in [("root create", seen[0].0, seen[1].0), ("BranchLog::open_with", seen[0].1, seen[1].1)] {
+        assert_eq!(without_snaps(&small), without_snaps(&big), "{path}: the same requests at about 100 and at about 5,000 packs");
+    }
+    let (open_small, open_big) = (seen[0].1, seen[1].1);
+    assert_eq!(open_small, open_big, "BranchLog::open_with: the same counts, field by field");
+    assert_eq!((open_big.table_reads, open_big.snap_gets), (0, 0), "the branch open reads no table and no snapshot object: {open_big:?}");
+    Ok(())
+}
+
+/// The IDs in the tables of the packs `names`, read with the counts off.
+fn ids_of(counting: &CountingStore, names: &BTreeSet<storage::PackName>) -> Result<BTreeSet<ObjectId>> {
+    let mut ids = BTreeSet::new();
+    for name in names {
+        ids.extend(read_table(counting, *name)?.entries.into_iter().map(|(id, _)| id));
+    }
+    Ok(ids)
+}
+
+/// The names of all packs of the store, listed with the counts off.
+fn pack_names(counting: &CountingStore) -> Result<BTreeSet<storage::PackName>> {
+    let mut names = BTreeSet::new();
+    counting.each(&mut |l| {
+        names.insert(l.name);
+        Ok(())
+    })?;
+    Ok(names)
+}
+
+/// A writable mount of the branch `branch` (the open of `mount --branch`)
+/// that writes the file `name` with `bytes` at the root and commits at its
+/// shutdown. The counts of the whole mount: start, write and commit.
+fn write_through_mount(w: &World, branch: &str, name: &str, bytes: &[u8]) -> Result<Counts> {
+    let counting = w.backend.counting();
+    let args = StartArgs { branch: Some(branch.to_owned()), commit_interval_secs: 0, ..StartArgs::default() };
+    let (done, counts) = counting.count(|| -> Result<()> {
+        let started = slicefs::mount::start(&w.app, &w.path, &args, None).map_err(|e| format!("mount: {e}"))?;
+        let fs = &started.fs;
+        let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+            return Err(format!("create {name}").into());
+        };
+        let wrote = matches!(handlers::handle_write(fs, fh, 0, bytes), handlers::WriteResult::Ok(n) if n as usize == bytes.len());
+        let released = matches!(handlers::handle_release(fs, ino, fh), handlers::EmptyResult::Ok);
+        let down = started.fs.shutdown();
+        started.stop();
+        if !(wrote && released && down) {
+            return Err(format!("{name}: write {wrote}, release {released}, final commit {down}").into());
+        }
+        Ok(())
+    });
+    done?;
+    Ok(counts)
+}
+
+/// BOPEN-03: on the store of about 5,000 packs with its index, a mount of a
+/// branch (a lazy open: it reads no table at its start) writes a file whose
+/// bytes are those of a file of the seed, and commits. The commit adds packs
+/// for the new tree nodes and the commit object, so the test does not compare
+/// the pack count. It checks the IDs: the chunk of the file is in an old
+/// pack, and no ID in the packs that the write added is in an old pack (no
+/// object is stored again). In the whole mount (start, write, commit) no LIST
+/// of the packs runs, so the index found the old copy (a full read would also
+/// find it). Control: a file of new bytes adds a pack that has its chunk.
+#[test]
+fn a_duplicate_file_after_a_lazy_open_adds_no_pack() -> Result<()> {
+    let _dog = watchdog("a_duplicate_file_after_a_lazy_open_adds_no_pack", LIMIT);
+    let files = 5_000;
+    let w = world(files)?;
+    index_now(&w, files)?;
+    slicefs::roots::clone(&w.app, &w.path, "base", Some("dup"), RefKind::Branch, true).map_err(|e| e.to_string())?;
+    let counting = w.backend.counting();
+    let old_names = pack_names(&counting)?;
+    let old_ids = ids_of(&counting, &old_names)?;
+
+    // The chunk of the file `d43/f04321` of the seed: one chunk of 5,000 bytes.
+    let dup = noise(4_322, 5_000);
+    let dup_id = object_id(&dup);
+    assert!(old_ids.contains(&dup_id), "the chunk of the seed file is in an old pack");
+
+    let counts = write_through_mount(&w, "dup", "dup.bin", &dup)?;
+    show("duplicate-write", old_names.len() as u64, &counts);
+    assert_eq!((counts.pack_lists, counts.packs_listed), (0, 0), "no full read of the packs: {counts:?}");
+    // A full read reads about 5,000 tables; the mount reads a few, each the
+    // proof of a hit of the index.
+    assert!(counts.table_reads <= 32, "a few table reads: {counts:?}");
+    let names = pack_names(&counting)?;
+    let added: BTreeSet<_> = names.difference(&old_names).copied().collect();
+    assert!(!added.is_empty(), "the commit wrote its tree nodes");
+    assert!(old_names.is_subset(&names), "no old pack is gone");
+    let added_ids = ids_of(&counting, &added)?;
+    assert!(!added_ids.contains(&dup_id), "the duplicate chunk is not stored again");
+    let again: Vec<_> = added_ids.intersection(&old_ids).collect();
+    assert!(again.is_empty(), "no object of an old pack is stored again: {again:?}");
+
+    // Control: new bytes give a new chunk in a new pack.
+    let fresh = noise(999_999, 5_000);
+    let fresh_id = object_id(&fresh);
+    assert!(!old_ids.contains(&fresh_id), "the control chunk is new");
+    write_through_mount(&w, "dup", "fresh.bin", &fresh)?;
+    let after = pack_names(&counting)?;
+    let added: BTreeSet<_> = after.difference(&names).copied().collect();
+    assert!(ids_of(&counting, &added)?.contains(&fresh_id), "a new chunk is in a new pack");
     Ok(())
 }
