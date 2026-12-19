@@ -536,6 +536,38 @@ impl Store {
         }
     }
 
+    /// #719: reads the records of bad copies that scrub wrote, and adds them
+    /// to [`Store::bad`]. One list of the space, which is normally empty. A key
+    /// of another form is not a record of this build: it is left alone.
+    pub fn load_bad_copies(&self) -> Result<()> {
+        self.keys(Space::BadCopy, "", &mut |key, _| {
+            if let Some((id, pack)) = crate::bad_copies::parse_record(&key) {
+                self.bad.add(id, pack);
+            }
+            Ok(())
+        })
+    }
+
+    /// #719: writes a durable record of each bad copy that this process knows
+    /// (scrub calls it after its reads). Gives the count of new records. A
+    /// record that is there already stays as it is.
+    pub fn record_bad_copies(&self) -> Result<usize> {
+        let mut made = 0;
+        for (id, pack) in self.bad.list() {
+            let key = crate::bad_copies::record_key(&id, &pack);
+            if self.get(Space::BadCopy, &key)?.is_some() {
+                continue;
+            }
+            match swap_sure(&*self.values, Space::BadCopy, &key, None, &[]) {
+                Ok(_) => made += 1,
+                // Another scrub wrote it in the meantime.
+                Err(e) if e.kind == ErrorKind::CasConflict => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(made)
+    }
+
     /// Where the objects of a deleted pack are now.
     pub(crate) fn moved(&self, pack: PackName) -> Result<Option<Vec<PackName>>> {
         match self.get(Space::Moved, &pack.key.to_string())? {

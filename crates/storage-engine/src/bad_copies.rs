@@ -15,6 +15,14 @@
 //! The clones of a [`crate::Store`] share one set, as they share
 //! [`crate::HoldWatch`]. The set has a limit: past it, a bad copy is not noted,
 //! and the next read of it fails and looks again.
+//!
+//! Scrub writes a durable record of each bad copy that it found
+//! ([`crate::Store::record_bad_copies`]): the key `<pack key>-<object id>` in
+//! hex ([`record_key`]) in the space [`storage::Space::BadCopy`], with an empty
+//! value. A writer reads the records at its open and at each full refresh
+//! ([`crate::Store::load_bad_copies`]), so a put in another process does not
+//! hit a copy that scrub found bad, also before any read. The collector
+//! removes the record of a pack that is gone.
 
 use object_core::ObjectId;
 use std::collections::HashSet;
@@ -31,6 +39,19 @@ struct Inner {
     /// The count of `set`: the normal path (no bad copy) reads only this.
     count: AtomicUsize,
     set: Mutex<HashSet<(ObjectId, PackKey)>>,
+}
+
+const _: () = assert!(object_core::ID_LEN == storage::PACK_KEY, "an id and a pack key have one hex length");
+
+/// The key of the record of a bad copy: `<pack key>-<object id>` in hex.
+pub fn record_key(id: &ObjectId, pack: &PackKey) -> String {
+    format!("{pack}-{}", id.to_hex())
+}
+
+/// The copy of a record key, or `None` for a key of another form.
+pub fn parse_record(key: &str) -> Option<(ObjectId, PackKey)> {
+    let (pack, id) = key.split_once('-')?;
+    Some((ObjectId(PackKey::parse(id)?.0), PackKey::parse(pack)?))
 }
 
 /// The bad copies that this process knows; see the module docs.

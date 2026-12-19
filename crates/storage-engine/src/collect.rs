@@ -526,6 +526,7 @@ impl Collector<'_> {
         self.expire()?;
         self.tombstones()?;
         self.clean_moved()?;
+        self.clean_bad_copies()?;
         // Step 3: the packs, and then the leases.
         let (mut packs, index, mut places) = self.packs()?;
         // Step 4.
@@ -1861,6 +1862,40 @@ impl Collector<'_> {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    /// #719: the records of bad copies that scrub wrote. The record of a pack
+    /// that is gone is removed; the others go to [`Store::bad`], so the round
+    /// does not count on those copies. A key of another form is left alone.
+    /// The list is normally empty, and then nothing else is read.
+    fn clean_bad_copies(&mut self) -> Result<()> {
+        let mut records = Vec::new();
+        self.store.keys(Space::BadCopy, "", &mut |key, _| {
+            records.push(key);
+            Ok(())
+        })?;
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut there = HashSet::new();
+        self.store.packs.each(&mut |l| {
+            there.insert(l.name.key);
+            Ok(())
+        })?;
+        for key in records {
+            match crate::bad_copies::parse_record(&key) {
+                Some((id, pack)) if there.contains(&pack) => {
+                    self.store.bad.add(id, pack);
+                }
+                Some(_) => {
+                    let values = &self.store.values;
+                    self.store.again(|| values.remove(Space::BadCopy, &key))?;
+                }
+                None => {}
+            }
+            self.beat()?;
+        }
+        Ok(())
     }
 
     /// Removes the records of moved packs that no live commit can need. The

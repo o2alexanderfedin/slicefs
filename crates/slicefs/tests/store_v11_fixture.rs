@@ -46,7 +46,9 @@ const OPEN_DIRS: [&str; 8] = ["pack", "snap", "name", "lease", "gc", "branch", "
 /// The dirs of the copy whose files the reads must leave unchanged: not
 /// `lease/` (lease records), `local/`, `ctl/` and `temp/` (parts of this
 /// machine), and not the empty `lock-*` files at the root of the store.
-const CHECKED_DIRS: [&str; 6] = ["pack", "snap", "name", "branch", "gc", "moved"];
+/// `badcopy/` (#719, the records of bad copies) is not in the fixture: a read
+/// of the fixture makes no such record.
+const CHECKED_DIRS: [&str; 7] = ["pack", "snap", "name", "branch", "gc", "moved", "badcopy"];
 
 /// The text files beside the store data: they are not store files.
 const TEXT_FILES: [&str; 4] = ["MANIFEST", "SHA256SUMS", "MAKE.md", "README.md"];
@@ -590,4 +592,30 @@ fn a_changed_manifest_fails_the_check() {
     let changed = changed.clone();
     let err = run_check(&manifest, &|_| {}).expect_err("a changed ref target fails the check");
     assert!(err.starts_with(&format!("ref {changed}: ")), "the error names the ref: {err}");
+}
+
+/// #719: a copy of the v2.6.0 store with a record of a bad copy in `badcopy/`
+/// (a pack of the fixture, and an ID that is not in it). This build reads
+/// every ref as before, and the record stays as it is.
+#[test]
+fn a_copy_with_a_record_of_a_bad_copy_reads_as_before() {
+    use storage::Values;
+    let manifest = Manifest::read().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    copy_store(&store);
+    let mut packs = BTreeSet::new();
+    files(&store, &store.join("pack"), &mut packs);
+    let pack = packs.iter().next().and_then(|p| p.rsplit('/').next()).expect("a pack").to_string();
+    let key = format!("{pack}-1e{}", "07".repeat(32));
+    let d = storage::SharedDir::shared(&store).unwrap();
+    d.swap(storage::Space::BadCopy, &key, None, b"").unwrap();
+    drop(d);
+    let record = std::fs::read(store.join("badcopy").join(&key)).unwrap();
+    let app = app(&tmp.path().join("local"));
+    for (name, kind, _) in &manifest.refs {
+        let got = ref_listing(&app, &store, name, kind, &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+        compare(name, &got, &manifest.blocks[name]).unwrap_or_else(|e| panic!("ref {name}: {e}"));
+    }
+    assert_eq!(std::fs::read(store.join("badcopy").join(&key)).unwrap(), record, "the record stays");
 }

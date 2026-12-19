@@ -94,6 +94,7 @@ backends. The store root is the store directory, or `PREFIX/` of a store
 | `pack/<h2>/<hex>` | All packs of the store: small packs, ordinary packs and one-entry packs (see "Object classes" below). |
 | `snap/<h2>/<hex>` | The snapshot metadata objects (#281) and the pack-list objects of commits (#515). |
 | `name/`, `lease/`, `gc/`, `branch/`, `moved/` | The values. The names and the key text are the same as in format 10. A `moved/` key is the `<hex>` of a pack (in format 10 it was `<writer>/<num>-<len>`). |
+| `badcopy/<pack hex>-<object hex>` | The records of bad copies (#719). There is one key for each copy that scrub found bad. The key is the key of the pack, `-`, and the ID of the object. Each part has 66 hex characters (133 characters in all). The value is empty. The engine makes the folder and its lock file `lock-badcopy` when it writes the first record, not when it opens a store. Thus a store can have no `badcopy/` folder. A writer reads all records when it opens and at each full refresh. After that, a put gives no hit on such a copy. An index build uses such a copy only when the store has no other copy of the object. The collector removes the record of a pack that is gone. Rehash does not copy the records. Releases v2.6.0 and v2.7.0 do not read the folder, and they do not change it (tested with `scripts/docker-linux-test/old-binaries.sh`). |
 | the tag `sys/format` in `name/` | The header, as in format 10. The header has no new key. |
 
 - `<hex>` is the lowercase hex of the 33-byte tagged id. It has 66
@@ -587,6 +588,8 @@ All integers are little endian.
 | lease (`lease/<id>`) | `slfslse2` | one lease |
 | state of the collector (`gc/state`) | `slfsgc01` | see "Gc" below |
 | moved pack (`moved/<hex>`) | `slfsmov1` | a pack list: the packs that hold the objects of the deleted pack now |
+
+A record of a bad copy (`badcopy/`) has an empty value and no magic. All its data is in its key.
 
 A tombstone of a tag or a branch is 24 bytes with no hash: `slfsdead` and
 a mark (`u128`). For a tag, it is the mark of the commit that was there. An empty lease value is a lease that

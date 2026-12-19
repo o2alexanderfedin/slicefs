@@ -12,6 +12,7 @@
 #        scripts/docker-linux-test/run.sh raw-names   (D-4: a tag mount and a branch mount show raw byte names and a raw symlink target (find, ls, cat, readlink, stat); a new raw name on the branch mount is refused; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh tar-view   (OBJ-07: mount --root TAG --tar shows one file whose SHA-256 equals root tar; tar -tf lists it, dd reads at offsets match, a write and a tag with no view are refused; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh fixture-v11   (FMT-01: the format-11 fixture of v2.6.0, each ref mounted read-only from a copy, sha256sum -c and the MANIFEST listing; by hand, and in CI through all and smoke)
+#        scripts/docker-linux-test/run.sh old-binaries [store-dir]   (#719: the release binaries v2.6.0 and v2.7.0 on a copy of a store of this build with a record in badcopy/; the host downloads each tar with gh and checks it against its line of the release SHA256SUMS first; by hand, not in CI; see old-binaries.sh)
 #        scripts/docker-linux-test/run.sh seed-root   (D-4: the seed facts tests as root, with the device test (mknod) and the raw-name case that APFS refuses; by hand)
 #        scripts/docker-linux-test/run.sh cli-test <test-file> [test-args ...]   (one test file of slicefs-cli, for example the Linux-only fuse_mount_tests or sigterm_mount_tests; the arguments after the name go to the test binary; by hand)
 #        scripts/docker-linux-test/run.sh bigwrite [size-MiB ...]   (#98 memory check; by hand, not in CI)
@@ -55,6 +56,36 @@ case "${1:-all}" in
   raw-names) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/raw-names.sh /target/debug/slicefs' ;;
   tar-view) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/tar-view.sh /target/debug/slicefs' ;;
   fixture-v11) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/fixture-v11.sh /target/debug/slicefs' ;;
+  old-binaries)
+    # The old-binary probe of the records of bad copies (#719): the release binaries
+    # run only in the container, on a store copy in /tmp. The host step needs gh
+    # and shasum. Each tar must have exactly one line in the SHA256SUMS of its
+    # release and must match it, else this mode exits 1 before any run. The
+    # binaries live in target/old-binaries/<tag>/ (not tracked), which is
+    # /src/target/old-binaries in the container.
+    shift
+    case "${1:-}" in /*|*..*) echo "old-binaries: the store dir must be a path in the tree of run.sh, no '..'" >&2; exit 2 ;; esac
+    case "$(docker info --format '{{.Architecture}}')" in
+      x86_64) ARCH=x86_64 ;; aarch64|arm64) ARCH=aarch64 ;;
+      *) echo "old-binaries: unknown architecture of the Docker VM" >&2; exit 1 ;;
+    esac
+    for TAG in v2.6.0 v2.7.0; do
+      D="$REPO/target/old-binaries/$TAG"; TAR="slicefs-$TAG-linux-$ARCH-gnu.tar.gz"
+      [ -x "$D/slicefs" ] && continue
+      rm -rf "$D"; mkdir -p "$D"
+      (cd "$REPO" && gh release download "$TAG" --pattern "$TAR" --pattern SHA256SUMS --dir "$D") || { echo "old-binaries: download of $TAG failed" >&2; exit 1; }
+      N=$(grep -c "^[0-9a-f]\{64\}  $TAR\$" "$D/SHA256SUMS" || true)
+      [ "$N" = 1 ] || { echo "old-binaries: SHA256SUMS of $TAG has $N lines for $TAR (need 1)" >&2; exit 1; }
+      (cd "$D" && grep "^[0-9a-f]\{64\}  $TAR\$" SHA256SUMS | shasum -a 256 -c -) || { echo "old-binaries: $TAR does not match SHA256SUMS" >&2; exit 1; }
+      # The tar lists one file ending in /slicefs at depth 1: no guess, and `-O`
+      # writes it to a file of ours, so no path of the tar is used.
+      MEMBER=$(tar -tzf "$D/$TAR" | grep -E '^[^/]+/slicefs$' || true)
+      [ "$(printf '%s\n' "$MEMBER" | grep -c .)" = 1 ] || { echo "old-binaries: $TAR has no single slicefs file" >&2; exit 1; }
+      tar -xzf "$D/$TAR" -O "$MEMBER" > "$D/slicefs" && chmod 755 "$D/slicefs" || { echo "old-binaries: extract of $TAR failed" >&2; exit 1; }
+      echo "old-binaries: $TAG ok ($TAR matches SHA256SUMS)"
+    done
+    # The cargo build and the script have their own limits inside the container: a limit on the host would stop only the docker client.
+    "${RUN[@]}" bash -c 'timeout 1500 cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && timeout 1200 /dk/old-binaries.sh /target/debug/slicefs /src/target/old-binaries "$@"' _ ${1:+"/src/$1"} ;;
   seed-root) "${RUN[@]}" bash -c 'cargo test -q -p slicefs-cli --test seed_facts_tests -- --include-ignored' ;;
   cli-test)
     # One test file of slicefs-cli (for example the Linux-only fuse_mount_tests or
@@ -204,5 +235,5 @@ case "${1:-all}" in
       -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL -e B -e BUILD -e COMMIT -e MIB -e ROUNDS -e PROFILES -e CORPORA -e CFGS \
       -e COLD_READ_TIMEOUT="${COLD_READ_TIMEOUT:-3600}" \
       slicefs-fusetest unshare -m --propagation private bash -c 'timeout 2400 cargo build -q --release -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && timeout "$COLD_READ_TIMEOUT" bash "/bench/$0" "$@"' "$SCRIPT" ${@+"$@"} ;;
-  *) echo "usage: $0 [smoke|test|all|verify|pjdfstest] | roots-smoke | raw-names | tar-view | fixture-v11 | coverage | bigwrite [size-MiB ...] (by hand; not in CI) | limits dir|versitygw|verdict (by hand; not in CI) | index-bench test|run <free|CAP> OUT NAME -- layouts <bench args> (by hand; not in CI) | s1 (by hand) | s4 (by hand; not in CI) | s6 [files] (by hand; not in CI) | pool-bench (by hand; not in CI) | harness <test-name> (by hand; not in CI; HARNESS_FEATURES=lock-stats for lock rows) | prolly-layout (OUT=<dir>; LAYOUT_SMOKE=1 for a small run; by hand; not in CI) | cold-read <script> [args ...] (OUT=<dir>; by hand; not in CI) | crash kill|stop (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml) | soak (CRSH-03: the long run with unmount and mount and a memory cap; by hand) | crash-inproc [test-args ...] (VT-04: the in-process crash suite; in CI through ci.yml) | cli-test <test-file> [test-args ...] (by hand)"; exit 2 ;;
+  *) echo "usage: $0 [smoke|test|all|verify|pjdfstest] | roots-smoke | raw-names | tar-view | fixture-v11 | old-binaries [store-dir] (by hand; not in CI) | coverage | bigwrite [size-MiB ...] (by hand; not in CI) | limits dir|versitygw|verdict (by hand; not in CI) | index-bench test|run <free|CAP> OUT NAME -- layouts <bench args> (by hand; not in CI) | s1 (by hand) | s4 (by hand; not in CI) | s6 [files] (by hand; not in CI) | pool-bench (by hand; not in CI) | harness <test-name> (by hand; not in CI; HARNESS_FEATURES=lock-stats for lock rows) | prolly-layout (OUT=<dir>; LAYOUT_SMOKE=1 for a small run; by hand; not in CI) | cold-read <script> [args ...] (OUT=<dir>; by hand; not in CI) | crash kill|stop (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml) | soak (CRSH-03: the long run with unmount and mount and a memory cap; by hand) | crash-inproc [test-args ...] (VT-04: the in-process crash suite; in CI through ci.yml) | cli-test <test-file> [test-args ...] (by hand)"; exit 2 ;;
 esac
