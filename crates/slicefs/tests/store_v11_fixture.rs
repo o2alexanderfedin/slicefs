@@ -31,10 +31,13 @@ use fuser::FileType;
 use metadata::names::RefKind;
 use object_core::hash::{ObjectHasher, Sha256};
 use slicefs::filesystem::{ReadBytesHook, SliceFsFilesystem};
+use slicefs::gc::{GcOptions, gc_report};
 use slicefs::handlers;
 use slicefs::header::{self, Want};
 use slicefs::mount::StartArgs;
-use slicefs::{App, Clock, Config, ManualClock};
+use slicefs::{App, Backend, Clock, Config, DirBackend, HostPlaces, Location, ManualClock, OpenMode, Parts, StoreOpener};
+use storage_engine::conformance::counting::{Counts, CountingStore};
+use storage_engine::{BranchLog, DirHome, OpenOptions, Tuning};
 
 /// The dirs of a store that the fixture keeps when v2.6.0 left a file there.
 const STORE_DIRS: [&str; 7] = ["pack", "snap", "name", "branch", "gc", "lease", "moved"];
@@ -606,29 +609,26 @@ fn immutable_files(store: &Path) -> BTreeMap<String, String> {
     names.into_iter().map(|n| (n.clone(), sha256_hex(&std::fs::read(store.join(&n)).unwrap()))).collect()
 }
 
-/// A copy of the v2.6.0 store takes a write on its branch with this build: a
-/// new file and a changed part of an old file, a clean shutdown with the final
-/// commit, and then a read of every ref. This is the open of a branch that
-/// reads the table of each pack (the store has no store index), and BOPEN-02:
-/// the branch of a store of v2.6.0 opens, writes and commits.
-#[test]
-fn a_copy_of_the_fixture_takes_a_branch_write() {
-    let manifest = Manifest::read().unwrap();
-    let (branch, _, _) = manifest.refs.iter().find(|(_, kind, _)| kind == "branch").cloned().expect("the fixture has a branch");
-    let tmp = tempfile::tempdir().unwrap();
-    let store = tmp.path().join("store");
-    copy_store(&store);
-    let local = tmp.path().join("local");
-    let before = immutable_files(&store);
+/// The new file of [`write_and_check`] and its bytes.
+const WRITTEN: &str = "written.bin";
+
+/// A writable mount of the branch `branch` of the copy `store` with `app`:
+/// a new file [`WRITTEN`], 16 bytes in the middle of `data/random.bin`, and a
+/// clean shutdown with the final commit. Then the branch reads back (a
+/// read-only mount) with the new file, the changed file and every other entry
+/// of its block of MANIFEST; every tag reads back as before; and the packs and
+/// snapshot objects of the copy are unchanged (the write only added packs).
+/// Gives the entry lines of the branch after the write.
+fn write_and_check(app: &App, store: &Path, manifest: &Manifest, branch: &str) -> Vec<String> {
+    let before = immutable_files(store);
     assert!(!before.is_empty(), "the fixture has packs");
 
     // The write: a new file, and 16 bytes in the middle of `data/random.bin`.
     let new_bytes: Vec<u8> = (0..30_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
     let patch = [0xA5u8; 16];
     let at = 1_000usize;
-    let app = app(&local);
-    let args = StartArgs { branch: Some(branch.clone()), commit_interval_secs: 0, ..StartArgs::default() };
-    let started = slicefs::mount::start(&app, &store, &args, None).expect("a writable mount of the v2.6.0 branch");
+    let args = StartArgs { branch: Some(branch.to_string()), commit_interval_secs: 0, ..StartArgs::default() };
+    let started = slicefs::mount::start(app, store, &args, None).expect("a writable mount of the v2.6.0 branch");
     let fs = &started.fs;
     let (data, _) = fs.lookup_bytes(1, b"data").expect("the dir data");
     let (old, meta) = fs.lookup_bytes(data, b"random.bin").expect("data/random.bin");
@@ -638,38 +638,247 @@ fn a_copy_of_the_fixture_takes_a_branch_write() {
     let handlers::OpenResult::Ok(fh, _) = handlers::handle_open(fs, old, libc::O_RDWR) else { panic!("open data/random.bin") };
     assert!(matches!(handlers::handle_write(fs, fh, at as u64, &patch), handlers::WriteResult::Ok(16)), "patch data/random.bin");
     assert!(matches!(handlers::handle_release(fs, old, fh), handlers::EmptyResult::Ok), "release data/random.bin");
-    let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(fs, 1, "written.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
-        panic!("create written.bin")
-    };
-    assert!(matches!(handlers::handle_write(fs, fh, 0, &new_bytes), handlers::WriteResult::Ok(n) if n as usize == new_bytes.len()), "write written.bin");
-    assert!(matches!(handlers::handle_release(fs, ino, fh), handlers::EmptyResult::Ok), "release written.bin");
+    write_new(fs, WRITTEN, &new_bytes);
     assert!(started.fs.shutdown(), "the final commit of the branch must work");
     started.stop();
 
     // The branch has the new file and the changed file, and every other entry
     // of its block of MANIFEST.
-    let mut want = manifest.blocks[&branch].clone();
-    let line = |path: &str, bytes: &[u8]| format!("{path}  {}  {}  100644", sha256_hex(bytes), bytes.len());
+    let mut want = manifest.blocks[branch].clone();
     let old_line = want.iter().position(|l| l.starts_with("data/random.bin  ")).expect("MANIFEST has data/random.bin");
-    want[old_line] = line("data/random.bin", &changed);
-    want.push(line("written.bin", &new_bytes));
-    let got = ref_listing(&app, &store, &branch, "branch", &|_| {}).expect("a read-only mount of the written branch");
-    compare(&branch, &got, &want).unwrap_or_else(|e| panic!("the branch after the write: {e}"));
+    want[old_line] = entry_line("data/random.bin", &changed);
+    want.push(entry_line(WRITTEN, &new_bytes));
+    let got = ref_listing(app, store, branch, "branch", &|_| {}).expect("a read-only mount of the written branch");
+    compare(branch, &got, &want).unwrap_or_else(|e| panic!("the branch after the write: {e}"));
 
     // Every tag reads back as before (`fixture-clone` is at the old head, and
     // `data/random-copy.bin` there has the same bytes as the old random.bin).
-    for (name, kind, _) in manifest.refs.iter().filter(|(_, kind, _)| kind == "tag") {
-        let got = ref_listing(&app, &store, name, kind, &|_| {}).unwrap_or_else(|e| panic!("{e}"));
-        compare(name, &got, &manifest.blocks[name]).unwrap_or_else(|e| panic!("the tag after the write: {e}"));
-    }
+    check_tags(app, store, manifest);
 
     // The packs and snapshot objects of the fixture are unchanged; the write
     // only added packs.
-    let after = immutable_files(&store);
+    let after = immutable_files(store);
     for (path, hex) in &before {
         assert_eq!(after.get(path), Some(hex), "the store file {path} is unchanged by the write");
     }
     assert!(after.len() > before.len(), "the write added packs");
+    want
+}
+
+/// The entry line of MANIFEST of the regular file `path` with `bytes`.
+fn entry_line(path: &str, bytes: &[u8]) -> String {
+    format!("{path}  {}  {}  100644", sha256_hex(bytes), bytes.len())
+}
+
+/// Make the file `name` at the root of `fs` with `bytes`.
+fn write_new(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
+    let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+        panic!("create {name}")
+    };
+    assert!(matches!(handlers::handle_write(fs, fh, 0, bytes), handlers::WriteResult::Ok(n) if n as usize == bytes.len()), "write {name}");
+    assert!(matches!(handlers::handle_release(fs, ino, fh), handlers::EmptyResult::Ok), "release {name}");
+}
+
+/// Every tag of MANIFEST reads back with its block of MANIFEST.
+fn check_tags(app: &App, store: &Path, manifest: &Manifest) {
+    for (name, kind, _) in manifest.refs.iter().filter(|(_, kind, _)| kind == "tag") {
+        let got = ref_listing(app, store, name, kind, &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+        compare(name, &got, &manifest.blocks[name]).unwrap_or_else(|e| panic!("the tag {name}: {e}"));
+    }
+}
+
+/// The branch of the fixture (MANIFEST has one).
+fn fixture_branch(manifest: &Manifest) -> String {
+    manifest.refs.iter().find(|(_, kind, _)| kind == "branch").map(|(name, _, _)| name.clone()).expect("the fixture has a branch")
+}
+
+/// A copy of the v2.6.0 store takes a write on its branch with this build: a
+/// new file and a changed part of an old file, a clean shutdown with the final
+/// commit, and then a read of every ref. This is the open of a branch that
+/// reads the table of each pack (the store has no store index), and BOPEN-02:
+/// the branch of a store of v2.6.0 opens, writes and commits.
+#[test]
+fn a_copy_of_the_fixture_takes_a_branch_write() {
+    let manifest = Manifest::read().unwrap();
+    let branch = fixture_branch(&manifest);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    copy_store(&store);
+    write_and_check(&app(&tmp.path().join("local")), &store, &manifest, &branch);
+}
+
+/// A user backend: the directory backend, whose parts are wrapped in one
+/// `CountingStore` that all connects share (the pattern of
+/// `library_commit.rs`).
+struct CountingBackend {
+    counting: Mutex<Option<Arc<CountingStore>>>,
+}
+
+impl CountingBackend {
+    /// The counting store of the one store of this backend.
+    fn counting(&self) -> Arc<CountingStore> {
+        self.counting.lock().unwrap().clone().expect("the store was connected")
+    }
+}
+
+impl Backend for CountingBackend {
+    fn scheme(&self) -> &str {
+        ""
+    }
+
+    fn home_key(&self, at: &Location) -> Vec<u8> {
+        DirBackend.home_key(at)
+    }
+
+    fn connect(&self, at: &Location, home: &Path) -> std::io::Result<Parts> {
+        let parts = DirBackend.connect(at, home)?;
+        let mut held = self.counting.lock().unwrap();
+        let counting = held.get_or_insert_with(|| CountingStore::new(parts.packs.clone(), parts.values.clone())).clone();
+        Ok(Parts { packs: counting.clone(), values: counting, scratch: parts.scratch })
+    }
+}
+
+/// An `App` as [`app`], with `tuning` and a counting backend.
+fn counting_app(local: &Path, tuning: Tuning) -> (App, Arc<CountingBackend>) {
+    let backend = Arc::new(CountingBackend { counting: Mutex::new(None) });
+    let config = Config::builder().local_dir(local).build().unwrap();
+    let app = App::builder(config).clock(ManualClock::new() as Arc<dyn Clock>).tuning(tuning).backend(backend.clone()).build().unwrap();
+    (app, backend)
+}
+
+/// The keys of the store index of the copy `store`: (manifest keys, delta
+/// keys). The folder `sindex/` is made by the first key write.
+fn index_keys(store: &Path) -> (usize, usize) {
+    let Ok(dir) = std::fs::read_dir(store.join("sindex")) else { return (0, 0) };
+    let names: Vec<String> = dir.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    (names.iter().filter(|n| n.starts_with("m-")).count(), names.iter().filter(|n| n.starts_with("d-")).count())
+}
+
+/// `slicefs gc` on the copy `store` with `app`; its `store index:` line.
+fn gc_line(app: &App, store: &Path) -> String {
+    let report = gc_report(app, store, &GcOptions::default()).unwrap_or_else(|e| panic!("slicefs gc: {e}"));
+    report.lines().find(|l| l.starts_with("store index: ")).unwrap_or_else(|| panic!("no store index line: {report}")).to_owned()
+}
+
+/// The counts of the open of the branch `branch` with `BranchLog::open_with`
+/// (the open of `mount --branch`), through the counting backend of `app`. The
+/// writer is closed after the count.
+fn count_branch_open(app: &App, backend: &CountingBackend, store: &Path, branch: &str) -> Counts {
+    let engine = slicefs::open::ref_map(app, store)
+        .unwrap()
+        .list(&[RefKind::Branch])
+        .unwrap()
+        .into_iter()
+        .find(|b| b.name() == Some(branch))
+        .map(|b| b.engine_name)
+        .expect("the branch is in the list");
+    let at = Location::Dir(store.to_path_buf());
+    let opened = app.open_store(&at, &OpenMode::bare()).unwrap();
+    let home = DirHome::with_ids(&app.journal_dir(&at, None), app.host_ids(&at, None).unwrap());
+    let (done, counts) = backend.counting().count(|| BranchLog::open_with(&opened, &engine, &home, &OpenOptions::default()));
+    let (writer, log) = done.expect("the open of the branch");
+    // The end of the lease, so that the next open of the branch does not wait.
+    writer.close().expect("the close of the writer");
+    drop(log);
+    counts
+}
+
+/// A writable mount of the branch `branch` (a lazy open when the store has an
+/// index) gives the listing of its tree; the counts of the whole mount.
+fn writable_listing(app: &App, backend: &CountingBackend, store: &Path, branch: &str) -> (Vec<String>, Counts) {
+    let args = StartArgs { branch: Some(branch.to_string()), commit_interval_secs: 0, ..StartArgs::default() };
+    let (got, counts) = backend.counting().count(|| {
+        let started = slicefs::mount::start(app, store, &args, None).expect("a writable mount of the branch");
+        let got = listing(&started.fs);
+        assert!(started.fs.shutdown(), "the shutdown of the mount");
+        started.stop();
+        got
+    });
+    (got.unwrap_or_else(|e| panic!("the listing of the branch: {e}")), counts)
+}
+
+/// BOPEN-02 and D8: the first `slicefs gc` of this build gives a copy of the
+/// v2.6.0 store its store index (one manifest key in `sindex/`, no delta
+/// key). Then the branch of MANIFEST opens with no table read and no LIST of
+/// the packs, takes a write (a new file and a changed part of an old file)
+/// and commits; the commit writes a delta. A writable mount of the branch
+/// then reads every file, the new ones through the delta, with no LIST of the
+/// packs; the branch and every tag read back.
+#[test]
+fn the_first_gc_indexes_a_copy_of_the_fixture() {
+    let manifest = Manifest::read().unwrap();
+    let branch = fixture_branch(&manifest);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    copy_store(&store);
+    let (app, backend) = counting_app(&tmp.path().join("local"), Tuning::default());
+    assert_eq!(index_keys(&store), (0, 0), "the v2.6.0 store has no store index");
+
+    let line = gc_line(&app, &store);
+    eprintln!("fixture first gc: {line}");
+    assert!(line.starts_with("store index: built "), "the first gc of this build builds the index: {line}");
+    assert_eq!(index_keys(&store), (1, 0), "one manifest key and no delta key");
+
+    let open = count_branch_open(&app, &backend, &store, &branch);
+    eprintln!("fixture branch open: {open:?} requests={}", open.requests());
+    assert_eq!((open.table_reads, open.pack_lists, open.packs_listed), (0, 0, 0), "a lazy open: {open:?}");
+
+    let want = write_and_check(&app, &store, &manifest, &branch);
+    let (manifests, deltas) = index_keys(&store);
+    eprintln!("fixture index keys after the write: {manifests} manifest, {deltas} delta");
+    assert_eq!(manifests, 1, "a commit writes no manifest");
+    assert!(deltas >= 1, "the commit of the write writes a delta");
+
+    let (got, counts) = writable_listing(&app, &backend, &store, &branch);
+    eprintln!("fixture lazy mount after the write: {counts:?} requests={}", counts.requests());
+    compare(&branch, &got, &want).unwrap_or_else(|e| panic!("the branch through a lazy mount: {e}"));
+    assert_eq!((counts.pack_lists, counts.packs_listed), (0, 0), "the delta names the new objects: no full read: {counts:?}");
+}
+
+/// BOPEN-02, research C4: a writer with `store_index` off (the seam of a
+/// v2.6.0 or v2.7.0 writer, which knows no index) writes a file to the branch
+/// of an indexed copy and commits: no delta key. A writer with the index on
+/// then opens the branch and reads that file right: the index does not have
+/// its objects, so the writer falls back to the full read (a LIST of the
+/// packs). A second `slicefs gc` runs with no error, and the branch and every
+/// tag read back after it.
+#[test]
+fn an_old_writer_on_an_indexed_copy_loses_no_data() {
+    let manifest = Manifest::read().unwrap();
+    let branch = fixture_branch(&manifest);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    copy_store(&store);
+    let local = tmp.path().join("local");
+    let (app, backend) = counting_app(&local, Tuning::default());
+    let line = gc_line(&app, &store);
+    assert!(line.starts_with("store index: built "), "{line}");
+    assert_eq!(index_keys(&store), (1, 0));
+
+    // The old writer: a new file on the branch, and the final commit.
+    let old = counting_app(&local, Tuning { store_index: false, ..Tuning::default() }).0;
+    let bytes: Vec<u8> = (0..50_000u32).map(|i| (i.wrapping_mul(2_246_822_519) >> 11) as u8).collect();
+    let args = StartArgs { branch: Some(branch.clone()), commit_interval_secs: 0, ..StartArgs::default() };
+    let started = slicefs::mount::start(&old, &store, &args, None).expect("a writable mount with the index off");
+    write_new(&started.fs, "old-writer.bin", &bytes);
+    assert!(started.fs.shutdown(), "the final commit of the old writer");
+    started.stop();
+    assert_eq!(index_keys(&store), (1, 0), "the old writer writes no delta");
+
+    // A writer with the index on reads the file right, through the fallback.
+    let mut want = manifest.blocks[&branch].clone();
+    want.push(entry_line("old-writer.bin", &bytes));
+    let (got, counts) = writable_listing(&app, &backend, &store, &branch);
+    eprintln!("fixture lazy mount after the old writer: {counts:?} requests={}", counts.requests());
+    compare(&branch, &got, &want).unwrap_or_else(|e| panic!("the branch after the old writer: {e}"));
+    assert!(counts.pack_lists >= 1, "the objects of the old writer are found by the full read: {counts:?}");
+
+    // A second gc, and every ref reads back after it.
+    let line = gc_line(&app, &store);
+    eprintln!("fixture second gc: {line}");
+    let got = ref_listing(&app, &store, &branch, "branch", &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+    compare(&branch, &got, &want).unwrap_or_else(|e| panic!("the branch after the second gc: {e}"));
+    check_tags(&app, &store, &manifest);
 }
 
 /// #719: a copy of the v2.6.0 store with a record of a bad copy in `badcopy/`
