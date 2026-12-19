@@ -21,6 +21,7 @@
 #   branch-write  the old `mount --branch feat-<tag>` (writable); a new file of
 #                 known bytes; unmount; exit 0; the daemon ends in 15 s
 #   gc            the old `gc`; exit 0; the `index/` folder and its file stay
+#                 (with [store-dir]: each file of sindex/ and snap/ stays)
 #   rehash-dry-run the old `rehash --branch feat-<tag> --dry-run --to sha256`; exit
 #                 0; the tree listing (names, kinds, sizes) is the same before and
 #                 after. A fact line `rehash-dry-run-control` first gives the
@@ -113,9 +114,18 @@ for tag in $TAGS; do
     unmount_wait $O; }
   step $tag branch-write bw
 
-  gcs(){ timeout -s KILL 300 $O gc $C || return 1
+  # With a given store (indexed by this build): the store index is in sindex/
+  # (owner answer of plan 57-01), and its runs and filters are in snap/. The
+  # old gc must keep each key of sindex/ and each object of snap/ (research
+  # F14: an old collector keeps role 3 and role 4 objects).
+  idx_list(){ (cd $C && find sindex snap -type f ! -name 'lock-*' 2>/dev/null | LC_ALL=C sort); }
+  gcs(){ local before; before=$(idx_list)
+    timeout -s KILL 300 $O gc $C || return 1
     if [ -z "$GIVEN" ]; then [ -f $C/index/d-probe ] && [ "$(cat $C/index/d-probe)" = probe-junk-bytes ] || { echo "index/d-probe is gone or changed"; return 1; }
-    else [ -d $C/index ] || { echo "index/ is gone"; return 1; }; fi; }
+    else [ -d $C/sindex ] || { echo "sindex/ is gone"; return 1; }
+      local gone; gone=$(comm -23 <(printf '%s\n' "$before") <(idx_list))
+      [ -z "$gone" ] || { echo "the old gc removed: $gone"; return 1; }
+      echo "kept $(printf '%s\n' "$before" | grep -c .) files of sindex/ and snap/"; fi; }
   step $tag gc gcs
 
   # A control with no probe folder and no --branch: the answer of the old binary
