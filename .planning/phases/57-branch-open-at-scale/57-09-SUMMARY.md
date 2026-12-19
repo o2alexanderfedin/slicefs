@@ -293,3 +293,11 @@ None.
 - FOUND: crates/storage-engine/tests/store_index_writer.rs, crates/storage-engine/src/store_index.rs, crates/storage-engine/src/writer.rs, crates/storage-engine/src/store.rs, crates/storage-engine/src/collect.rs
 - FOUND commits (ancestors of HEAD): 065c219a, 841e0821, 8cc46b41, 9be1dcd7, cc928f03, 088f2ab9, 39c37780, 7591ee7f, d193d417 (and 37238dc1, the first SUMMARY commit); `git rev-list --count ab76c519..HEAD` = 10 before this commit, 9 of them code, tests or data
 - Acceptance greps: `write_delta` in writer.rs >= 1; `fn a_commit_writes_a_delta_and_the_next_writer_uses_it` 1; `pub store_index: bool` in store.rs 1; `index_keys_max` in store.rs >= 2; `index_filter_disk` in store.rs >= 2; `A long writer calls it` in writer.rs 0; `fn first_commit_after_a_lazy_open_is_bounded_by_the_node` 1; `fn scattered_duplicates_cost_one_table_read_for_each_pack` 1; `fn the_pin_loop_of_adopt_older_does_not_grow_with_the_store` 1; in tests/store_index.rs `fn a_lookup_reads_one_filter_page` 1, `fn same_page_is_fetched_once_in_flight` 1, `fn a_failed_shared_fetch_fails_every_waiter` 1
+
+## Owner answer (2026-12-19)
+
+1. BOPEN-05 is recorded as partial, as READ-01 was in v2.7. One thread passes; four threads straddle 1.5. See REQUIREMENTS.md.
+2. No cap on large upload slots: slots = 32 MiB / chunk size stays as it is.
+3. `index_keys_max` stays at 640. Issue #729 tracks merging deltas without a full GC and the RAM cost per delta.
+4. Tag writers write deltas, following D12. Accepted.
+5. Flakes seen once: #724 (`commit_timer` 10 s real-time wait) and #728 (`follow_tests` SIGABRT).

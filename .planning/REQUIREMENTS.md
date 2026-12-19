@@ -11,7 +11,7 @@
 - [ ] **BOPEN-02**: A store made by `v2.6.0` or `v2.7.0` (format 11) opens a branch and writes correctly. The fixture-store test in CI still passes. A new object, if any, is optional, and a store without it has a read path.
 - [ ] **BOPEN-03**: Dedup still works after the change: a write of data that is already in an old pack adds no new chunk.
 - [x] **BOPEN-04**: The docs of `--chunk-profile` say that a profile with chunks of 1 MiB or more gives one object for each chunk.
-- [x] **BOPEN-05**: A one-entry pack of a large chunk does not take one of the 2 upload slots (`seals_in_flight`), or large chunks get more slots. A first commit with the profile 256/1024/4096 is no longer about 2x slower than with ordinary packs (interleaved A/B measurement).
+- [x] **BOPEN-05**: A one-entry pack of a large chunk does not take one of the 2 upload slots (`seals_in_flight`), or large chunks get more slots. A first commit with the profile 256/1024/4096 is no longer about 2x slower than with ordinary packs (interleaved A/B measurement). **Partial (owner, 2026-12-19, as READ-01 in v2.7):** 1 thread passes (ratio 0.59 [0.52-0.72]); 4 threads straddle the 1.5 target (6 rounds: 1.40 [1.02-1.73]; the large-chunk time is steady at about 4.1 s, the small-chunk side changes with machine load).
 
 ### Bug report kit (#160)
 
@@ -67,7 +67,7 @@
 | BOPEN-02 | Phase 57 | Pending |
 | BOPEN-03 | Phase 57 | Pending |
 | BOPEN-04 | Phase 57 | Complete |
-| BOPEN-05 | Phase 57 | Complete |
+| BOPEN-05 | Phase 57 | Partial (accepted) |
 | RPT-01 | Phase 58 | Pending |
 | RPT-02 | Phase 58 | Pending |
 | RPT-03 | Phase 58 | Pending |
