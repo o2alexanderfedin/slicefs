@@ -5,16 +5,16 @@ milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 57
 current_phase_name: Branch open at scale
 status: executing
-stopped_at: Completed 57-10-PLAN.md
-last_updated: "2026-12-19T14:28:26.546Z"
+stopped_at: Completed 57-11-PLAN.md
+last_updated: "2026-12-19T21:53:16.966Z"
 last_activity: 2026-12-19
-last_activity_desc: Phase 57 execution (57-01..10 done)
-state_head: c7defebf9dae0a817bbd5611b4cfba796696b1c9
+last_activity_desc: Phase 57 execution (57-01..11 done)
+state_head: 936948f9db024f405c3f5fca92a4141d75f19eeb
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 17
-  completed_plans: 16
+  completed_plans: 17
   percent: 17
 ---
 
@@ -30,9 +30,9 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 57 (Branch open at scale) — EXECUTING
-Plan: 10 of 11 complete (57-01..10); next 57-11
-Status: Executing Phase 57
-Last activity: 2026-12-19 — 57-10 done (slicefs-level tests: branch open flat after gc, 6 requests; root create 19 / 22-24 requests, bounded, not equal; v2.6.0 fixture first gc, lazy open, write, old writer; rehash matrix with complete, partial and damaged index; BOPEN-02 and BOPEN-03 complete, BOPEN-01 waits for the owner; findings F1-F3 in 57-10-SUMMARY)
+Plan: 11 of 11 complete (57-01..11); next: phase verification of 57
+Status: All plans of Phase 57 executed; the coverage gate of 57-11 is open (see Blockers)
+Last activity: 2026-12-19 — 57-11 done (GC rebuilds the store index for packs that the base and deltas do not name, owner answer of 2026-12-20; v2.6.0 and v2.7.0 on a real index with a delta: 16 of 16 steps ok; store-index.md is the design page as built; macOS and Linux tests pass; coverage gate stopped at the #712 watchdog, no number)
 
 
 ## Performance Metrics
@@ -111,6 +111,7 @@ Last activity: 2026-12-19 — 57-10 done (slicefs-level tests: branch open flat 
 | Phase 57 P08 | 150min | 3 tasks | 16 files |
 | Phase 57 P09 | 3h | 4 tasks | 11 files |
 | Phase 57 P10 | 30min | 3 tasks | 3 files |
+| Phase 57 P11 | 145min | 4 tasks | 12 files |
 
 ## Accumulated Context
 
@@ -221,6 +222,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 57]: 2026-12-19: #719 rule applied to the store index: the index build skips a known bad copy when the id has another copy (with only bad copies it names the first); a lazy branch open reads the badcopy/ records (one LIST), so a put does not dedup to a recorded bad copy that the index names
 - [Phase 57]: 57-10: BOPEN-02 and BOPEN-03 proved through App and the v2.6.0 fixture; BOPEN-01 not marked: branch open flat (6 requests at 103 to 40,007 packs), root create bounded but not equal (19 / 22-24 / 24 / 26); owner decision
 - [Phase 57]: 57-10 findings: an old writer's packs stay out of the index after a gc ('up to date', full read at each lazy open, F1); a hit proof reads the whole pack table (F2); scrub does not report a damaged index object (F3)
+- [Phase 57]: 57-11: GC also rebuilds the store index when a listed pack has an object that the base and the deltas do not name (owner 2026-12-20); coverage from the pack dictionaries of the runs and deltas, no layout change
+- [Phase 57]: 57-11: an object counts as covered when any durable place is in a named pack; places of a live writer do not count; the delta keys are listed again when packs are left
 
 ### Pending Todos
 
@@ -247,6 +250,7 @@ None.
 - v2.7 close: READ-01 is partly met and accepted by the owner (73 syscalls per MiB against 24-32); the rest is in #657. The cold-read CPU target of about 1 ms per MiB is not met.
 - v2.7 close: open flakes #683, #659, #665; no v2.7 phase has a VERIFICATION.md.
 - Phase 57 (57-10): owner decisions open. (1) BOPEN-01: the branch open is flat, `root create` is bounded but not equal at about 100 and 5,000 packs (accept, or first make the hit proof read cheaper, F2). (2) F1: the index does not name packs of a writer with no delta (v2.6.0/v2.7.0 or `store_index` off) after a gc that says "up to date"; rebuild in that case, or keep D7.
+- 57-11 coverage gate: scripts/safety/coverage.sh stopped (exit 100) at the 60 s watchdog of slicefs-cli collector_tests a_second_collector_is_skipped_with_a_note (#712, host under load); no coverage number; one run only, by owner rule
 
 ### Roadmap Evolution
 
@@ -313,8 +317,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-19T14:28:26.359Z
-Stopped at: Completed 57-10-PLAN.md
+Last session: 2026-12-19T21:53:16.750Z
+Stopped at: Completed 57-11-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
