@@ -10,6 +10,14 @@
 //! - `drop_before` copies what stays to a new file and renames it.
 //! - After a failed sync each call that changes the journal fails until the
 //!   next open.
+//! - One disk sync runs at a time, with no lock on the state: `append` and
+//!   `read` go on during it. A `sync` call that comes during a disk sync waits
+//!   for it, and the next disk sync covers all callers that still need one
+//!   (group commit). A `sync` whose records are durable already returns at
+//!   once.
+//! - `drop_before` can put a new file in place during a disk sync of the old
+//!   file. The new file is durable as a whole, so the result of the old disk
+//!   sync changes nothing: not the durable position and not the broken flag.
 //! - One process at a time has the journal.
 
 use crate::error::io_err;
@@ -19,7 +27,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 const MAGIC: &[u8; 8] = b"slfsjrn1";
 /// The bytes before the first record: magic, floor, CRC.
@@ -40,13 +48,28 @@ struct State {
     /// The end of the last record.
     end: u64,
     broken: bool,
+    /// The records below this position are durable.
+    durable: u64,
+    /// One more each time `drop_before` puts a new file in place.
+    gen: u64,
+    /// True while a disk sync runs.
+    syncing: bool,
+    /// The `sync` calls that wait for a disk sync.
+    waiting: usize,
 }
+
+/// A disk sync of the data of a file.
+type DataSync = Box<dyn Fn(&File) -> io::Result<()> + Send + Sync>;
 
 /// The journal of a directory.
 pub struct FileJournal {
     dir: PathBuf,
     /// How the journal makes its file durable.
     sync: FileSync,
+    /// The disk sync of `sync` (a test can put another in place).
+    data_sync: DataSync,
+    /// Tells the waiting `sync` calls that a disk sync ended.
+    synced: Condvar,
     /// Held while the journal is open.
     _lock: File,
     state: Mutex<State>,
@@ -178,6 +201,8 @@ impl FileJournal {
         Ok(FileJournal {
             dir: dir.to_path_buf(),
             sync,
+            data_sync: Box::new(move |f| sync.data(f)),
+            synced: Condvar::new(),
             _lock: lock,
             state: Mutex::new(State {
                 file: Arc::new(file),
@@ -185,6 +210,10 @@ impl FileJournal {
                 next,
                 end,
                 broken: false,
+                durable: next,
+                gen: 0,
+                syncing: false,
+                waiting: 0,
             }),
         })
     }
@@ -227,13 +256,48 @@ impl Journal for FileJournal {
     }
 
     fn sync(&self) -> Result<()> {
-        self.change("sync", |s| {
-            let done = self.sync.data(&s.file);
-            // The system can have dropped the bytes, and a later sync does
-            // not show that.
-            s.broken = done.is_err();
-            done
-        })
+        let op = "sync";
+        let mut s = self.state.lock().unwrap();
+        // The records that this call must make durable.
+        let target = s.next;
+        loop {
+            if s.broken {
+                return Err(StoreError::with(ErrorKind::Io, op, "the journal is broken"));
+            }
+            if s.durable >= target {
+                return Ok(());
+            }
+            if !s.syncing {
+                break;
+            }
+            s.waiting += 1;
+            s = self.synced.wait(s).unwrap();
+            s.waiting -= 1;
+        }
+        // A disk sync covers only the records that are in the file now.
+        s.syncing = true;
+        let (file, next, gen) = (s.file.clone(), s.next, s.gen);
+        drop(s);
+        let done = (self.data_sync)(&file);
+        let mut s = self.state.lock().unwrap();
+        s.syncing = false;
+        // After a new file came in place, the result is of a file that is
+        // not in use. The new file holds all records, and it is durable.
+        if s.gen == gen {
+            match &done {
+                Ok(()) => s.durable = s.durable.max(next),
+                // The system can have dropped the bytes, and a later sync
+                // does not show that.
+                Err(_) => s.broken = true,
+            }
+        }
+        let gen_now = s.gen;
+        drop(s);
+        self.synced.notify_all();
+        match done {
+            Err(e) if gen_now == gen => Err(io_err(op)(e)),
+            _ => Ok(()),
+        }
     }
 
     fn read(&self, from: Lsn, f: &mut dyn FnMut(Lsn, &[u8]) -> Result<bool>) -> Result<()> {
@@ -269,13 +333,15 @@ impl Journal for FileJournal {
             // After a failure nobody knows which file has the name.
             s.broken = true;
             let file = install(&self.dir, l.0, Some((&s.file, off, s.end)), self.sync)?;
-            *s = State {
-                file: Arc::new(file),
-                floor: l.0,
-                next: s.next.max(l.0),
-                end: START + (s.end - off),
-                broken: false,
-            };
+            // `install` made the new file durable as a whole. A disk sync of
+            // the old file that still runs changes nothing (see `gen`).
+            s.file = Arc::new(file);
+            s.floor = l.0;
+            s.next = s.next.max(l.0);
+            s.end = START + (s.end - off);
+            s.broken = false;
+            s.durable = s.next;
+            s.gen += 1;
             Ok(())
         })
     }
@@ -380,6 +446,412 @@ mod tests {
         assert!(FileJournal::open(dir.path()).is_err());
         drop(j);
         FileJournal::open(dir.path()).unwrap();
+    }
+
+    // The tests of the shared sync (#716). A test double takes the place of
+    // the disk sync. No test sleeps: channels and the `waiting` count set the
+    // order. A time bound is there only to stop a hang.
+
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::{Duration, Instant};
+
+    const BOUND: Duration = Duration::from_secs(20);
+
+    fn quick(dir: &Path) -> FileJournal {
+        FileJournal::open_with(dir, FileSync::Skip).unwrap()
+    }
+
+    /// A disk sync that only counts.
+    fn counted(j: &mut FileJournal) -> Arc<AtomicUsize> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        j.data_sync = Box::new(move |_| {
+            c.fetch_add(1, SeqCst);
+            Ok(())
+        });
+        calls
+    }
+
+    /// A disk sync that the test drives. Each call sends the inode of its
+    /// file on `started`, then waits for the result on `go`.
+    struct Gate {
+        started: Receiver<u64>,
+        go: Sender<io::Result<()>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Gate {
+        fn new(j: &mut FileJournal) -> Gate {
+            let (started_tx, started) = mpsc::channel();
+            let (go, go_rx) = mpsc::channel();
+            let (started_tx, go_rx) = (Mutex::new(started_tx), Mutex::new(go_rx));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c = calls.clone();
+            j.data_sync = Box::new(move |f| {
+                c.fetch_add(1, SeqCst);
+                started_tx.lock().unwrap().send(f.metadata()?.ino()).unwrap();
+                go_rx.lock().unwrap().recv_timeout(BOUND).expect("no result")
+            });
+            Gate { started, go, calls }
+        }
+
+        /// Waits until a disk sync runs, and gives the inode of its file.
+        fn running(&self) -> u64 {
+            self.started.recv_timeout(BOUND).expect("no disk sync started")
+        }
+
+        fn end(&self, r: io::Result<()>) {
+            self.go.send(r).unwrap();
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(SeqCst)
+        }
+    }
+
+    fn fail() -> io::Result<()> {
+        Err(io::Error::other("the disk failed"))
+    }
+
+    /// Waits until `n` calls of `sync` wait for a disk sync.
+    fn waiting(j: &FileJournal, n: usize) {
+        let until = Instant::now() + BOUND;
+        while j.state.lock().unwrap().waiting != n {
+            assert!(Instant::now() < until, "not {n} waiting");
+            std::thread::yield_now();
+        }
+    }
+
+    fn durable(j: &FileJournal) -> u64 {
+        j.state.lock().unwrap().durable
+    }
+
+    fn ino(dir: &Path) -> u64 {
+        fs::metadata(dir.join("journal")).unwrap().ino()
+    }
+
+    #[test]
+    fn one_caller_makes_one_disk_sync_and_none_with_nothing_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = quick(dir.path());
+        let calls = counted(&mut j);
+        j.sync().unwrap();
+        assert_eq!(calls.load(SeqCst), 0, "an empty journal is durable");
+        j.append(b"a").unwrap();
+        j.sync().unwrap();
+        assert_eq!(calls.load(SeqCst), 1);
+        j.sync().unwrap();
+        assert_eq!(calls.load(SeqCst), 1, "no new record, no disk sync");
+        j.append(b"b").unwrap();
+        j.sync().unwrap();
+        assert_eq!(calls.load(SeqCst), 2);
+        assert_eq!(durable(&j), 2);
+    }
+
+    #[test]
+    fn callers_that_come_during_a_sync_share_it_or_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = quick(dir.path());
+        let gate = Gate::new(&mut j);
+        j.append(b"r0").unwrap();
+        std::thread::scope(|sc| {
+            let first = sc.spawn(|| j.sync());
+            gate.running();
+            // These records are in the running sync.
+            let covered: Vec<_> = (0..3).map(|_| sc.spawn(|| j.sync())).collect();
+            waiting(&j, 3);
+            // These records come after the start of the sync.
+            j.append(b"r1").unwrap();
+            j.append(b"r2").unwrap();
+            let late: Vec<_> = (0..2).map(|_| sc.spawn(|| j.sync())).collect();
+            waiting(&j, 5);
+            gate.end(Ok(()));
+            first.join().unwrap().unwrap();
+            for t in covered {
+                t.join().unwrap().unwrap();
+            }
+            assert_eq!(durable(&j), 1, "the first sync did not cover r1 and r2");
+            // One late caller makes the next disk sync for both.
+            gate.running();
+            assert_eq!(gate.calls(), 2);
+            gate.end(Ok(()));
+            for t in late {
+                t.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(gate.calls(), 2, "6 callers, 2 disk syncs");
+        assert_eq!(durable(&j), 3);
+    }
+
+    #[test]
+    fn append_and_read_go_on_while_a_sync_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = quick(dir.path());
+        let gate = Gate::new(&mut j);
+        j.append(b"a").unwrap();
+        std::thread::scope(|sc| {
+            let first = sc.spawn(|| j.sync());
+            gate.running();
+            for i in 0..10u8 {
+                assert_eq!(j.append(&[i]).unwrap(), Lsn(1 + i as u64));
+            }
+            assert_eq!(all(&j).len(), 11);
+            gate.end(Ok(()));
+            first.join().unwrap().unwrap();
+        });
+        // The records that came during the sync are not durable by it.
+        assert_eq!(durable(&j), 1);
+        std::thread::scope(|sc| {
+            let next = sc.spawn(|| j.sync());
+            gate.running();
+            gate.end(Ok(()));
+            next.join().unwrap().unwrap();
+        });
+        assert_eq!((durable(&j), gate.calls()), (11, 2));
+    }
+
+    #[test]
+    fn a_failed_sync_fails_each_caller_that_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = quick(dir.path());
+        let gate = Gate::new(&mut j);
+        j.append(b"a").unwrap();
+        std::thread::scope(|sc| {
+            let first = sc.spawn(|| j.sync());
+            gate.running();
+            let waiters: Vec<_> = (0..3).map(|_| sc.spawn(|| j.sync())).collect();
+            waiting(&j, 3);
+            gate.end(fail());
+            assert_eq!(first.join().unwrap().unwrap_err().kind, ErrorKind::Io);
+            for t in waiters {
+                assert_eq!(t.join().unwrap().unwrap_err().kind, ErrorKind::Io);
+            }
+        });
+        assert_eq!(gate.calls(), 1);
+        assert!(j.state.lock().unwrap().broken);
+        assert_eq!(durable(&j), 0, "nothing is durable after the failure");
+        for e in [j.append(b"b").err(), j.sync().err(), j.drop_before(Lsn(1)).err()] {
+            assert_eq!(e.unwrap().kind, ErrorKind::Io);
+        }
+        assert_eq!(gate.calls(), 1, "a broken journal makes no disk sync");
+    }
+
+    #[test]
+    fn a_sync_that_starts_while_another_fails_gets_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = quick(dir.path());
+        let gate = Gate::new(&mut j);
+        j.append(b"a").unwrap();
+        std::thread::scope(|sc| {
+            let first = sc.spawn(|| j.sync());
+            gate.running();
+            // Its record is not in the failing sync: it needs the next one.
+            j.append(b"b").unwrap();
+            let second = sc.spawn(|| j.sync());
+            waiting(&j, 1);
+            gate.end(fail());
+            first.join().unwrap().unwrap_err();
+            assert_eq!(second.join().unwrap().unwrap_err().kind, ErrorKind::Io);
+        });
+        assert_eq!(gate.calls(), 1, "no disk sync after the failure");
+    }
+
+    /// A drop puts a new file in place while the old file has a disk sync.
+    fn drop_during_a_sync(old: io::Result<()>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = quick(dir.path());
+        let gate = Gate::new(&mut j);
+        for r in [b"r0", b"r1", b"r2"] {
+            j.append(r).unwrap();
+        }
+        let old_ino = ino(dir.path());
+        std::thread::scope(|sc| {
+            let first = sc.spawn(|| j.sync());
+            assert_eq!(gate.running(), old_ino);
+            let waiter = sc.spawn(|| j.sync());
+            waiting(&j, 1);
+            j.drop_before(Lsn(1)).unwrap();
+            // The new file is durable as a whole.
+            assert_eq!(durable(&j), 3);
+            assert_eq!(j.append(b"r3").unwrap(), Lsn(3));
+            gate.end(old);
+            // Their records are in the new file, and it is durable.
+            first.join().unwrap().unwrap();
+            waiter.join().unwrap().unwrap();
+        });
+        let s = j.state.lock().unwrap();
+        assert!(!s.broken, "the old file does not break the new one");
+        assert_eq!((s.durable, s.gen), (3, 1), "the old sync did not publish");
+        drop(s);
+        std::thread::scope(|sc| {
+            let next = sc.spawn(|| j.sync());
+            assert_eq!(gate.running(), ino(dir.path()), "a sync of the new file");
+            gate.end(Ok(()));
+            next.join().unwrap().unwrap();
+        });
+        assert_eq!((durable(&j), gate.calls()), (4, 2));
+        let want: Vec<_> = (1..4u64).map(|l| (l, format!("r{l}").into_bytes())).collect();
+        assert_eq!(all(&j), want);
+        drop(j);
+        assert_eq!(all(&quick(dir.path())), want);
+    }
+
+    #[test]
+    fn a_drop_during_a_sync_that_ends_well() {
+        drop_during_a_sync(Ok(()));
+    }
+
+    #[test]
+    fn a_drop_during_a_sync_that_fails() {
+        drop_during_a_sync(fail());
+    }
+
+    /// A small random source with a seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    /// Threads append, sync, drop and read in a random order. After each Ok
+    /// of `sync`, the last record of the caller is durable.
+    fn stress(seed: u64, threads: u64, steps: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = quick(dir.path());
+        let disk = Arc::new(AtomicUsize::new(0));
+        let d = disk.clone();
+        let mixer = AtomicU64::new(seed | 1);
+        j.data_sync = Box::new(move |_| {
+            d.fetch_add(1, SeqCst);
+            // Let other threads run during some disk syncs.
+            let mut r = Rng(mixer.fetch_add(0x9e37_79b9, SeqCst) | 1);
+            for _ in 0..r.below(4) {
+                std::thread::yield_now();
+            }
+            Ok(())
+        });
+        let calls = AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for t in 0..threads {
+                let (j, calls) = (&j, &calls);
+                sc.spawn(move || {
+                    let mut rng = Rng(seed.wrapping_mul(t + 1).wrapping_add(t) | 1);
+                    let mut mine = None;
+                    for _ in 0..steps {
+                        match rng.below(100) {
+                            0..=44 => mine = Some(j.append(&t.to_le_bytes()).unwrap().0),
+                            45..=89 => {
+                                calls.fetch_add(1, SeqCst);
+                                j.sync().unwrap();
+                                if let Some(l) = mine {
+                                    assert!(durable(j) > l, "seed {seed}: record {l} is not durable");
+                                }
+                            }
+                            90..=92 => {
+                                let next = j.state.lock().unwrap().next;
+                                j.drop_before(Lsn(rng.below(next + 1))).unwrap();
+                            }
+                            93..=95 => {
+                                let mut at = None;
+                                j.read(Lsn(0), &mut |l, _| {
+                                    assert!(at.is_none_or(|a| l.0 == a + 1), "a gap");
+                                    at = Some(l.0);
+                                    Ok(true)
+                                })
+                                .unwrap();
+                            }
+                            _ => std::thread::yield_now(),
+                        }
+                    }
+                });
+            }
+        });
+        let (disk, calls) = (disk.load(SeqCst), calls.load(SeqCst));
+        assert!(disk <= calls, "seed {seed}: {disk} disk syncs for {calls} calls");
+        j.sync().unwrap();
+        let s = j.state.lock().unwrap();
+        assert_eq!(s.durable, s.next, "seed {seed}");
+        assert!(!s.broken && !s.syncing && s.waiting == 0, "seed {seed}");
+    }
+
+    #[test]
+    fn stress_with_a_fixed_seed() {
+        stress(0x716, 8, 2000);
+    }
+
+    #[test]
+    fn stress_with_more_seeds() {
+        for seed in 1..=16u64 {
+            stress(seed.wrapping_mul(0x2545_f491_4f6c_dd1d), 6, 400);
+        }
+    }
+
+    /// After a crash the file keeps only what a disk sync covered. Each record
+    /// with an Ok of `sync` is there after an open.
+    #[test]
+    fn records_with_an_ok_survive_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = quick(dir.path());
+        // The longest file that a disk sync saw.
+        let synced = Arc::new(AtomicU64::new(0));
+        let s = synced.clone();
+        j.data_sync = Box::new(move |f| {
+            s.fetch_max(f.metadata()?.len(), SeqCst);
+            Ok(())
+        });
+        let acked: Vec<(u64, Vec<u8>)> = std::thread::scope(|sc| {
+            let ts: Vec<_> = (0..6u8)
+                .map(|t| {
+                    let j = &j;
+                    sc.spawn(move || {
+                        let mut acked = Vec::new();
+                        for i in 0..50u8 {
+                            let rec = vec![t, i, 7];
+                            let l = j.append(&rec).unwrap();
+                            // Some records get no sync.
+                            if i % 3 != 2 {
+                                j.sync().unwrap();
+                                acked.push((l.0, rec));
+                            }
+                        }
+                        acked
+                    })
+                })
+                .collect();
+            ts.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        drop(j);
+        let path = dir.path().join("journal");
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_len(synced.load(SeqCst)).unwrap();
+        let got: std::collections::HashMap<_, _> = all(&quick(dir.path())).into_iter().collect();
+        for (l, rec) in &acked {
+            assert_eq!(got.get(l), Some(rec), "record {l} has an Ok but is gone");
+        }
+        // The same on a real disk, with the real sync.
+        drop(file);
+        fs::remove_file(&path).unwrap();
+        let j = FileJournal::open(dir.path()).unwrap();
+        std::thread::scope(|sc| {
+            for t in 0..4u8 {
+                let j = &j;
+                sc.spawn(move || {
+                    for i in 0..3u8 {
+                        j.append(&[t, i]).unwrap();
+                        j.sync().unwrap();
+                    }
+                });
+            }
+        });
+        drop(j);
+        assert_eq!(all(&FileJournal::open(dir.path()).unwrap()).len(), 12);
     }
 
     #[test]
