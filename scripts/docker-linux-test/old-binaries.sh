@@ -5,7 +5,7 @@
 # the container only. They must ignore both folders: open, write, scrub and gc
 # the store with no harm, and keep each key of `sindex/`, each index object of
 # `snap/` and each record of `badcopy/`.
-# Usage: old-binaries.sh <new-binary> <binaries-dir> [store-dir]
+# Usage: [INDEXED=1] old-binaries.sh <new-binary> <binaries-dir> [store-dir]
 # <binaries-dir> holds v2.6.0/slicefs and v2.7.0/slicefs (run.sh mode
 # old-binaries downloads them and checks their SHA256SUMS line).
 # Without [store-dir], the script makes the base store itself, with <new-binary>
@@ -17,6 +17,11 @@
 # records; it must have the tag `base`), the script copies that store and puts
 # no probe record in it; the read back then checks only the file that the old
 # binary wrote.
+# With INDEXED=1 and no [store-dir] (plan 57-11), this build also mounts the
+# branch `main` writable after its gc, writes the file indexed.bin and
+# unmounts: its commit writes a delta key, so the base store has a real index
+# with a base and a delta. The script fails when the gc gives no `store index:
+# built` line or when no delta key is there after the write.
 # For each tag, on a fresh copy of the base store in /tmp/old-bin/<tag>:
 #   store-create  (a fact, no ok/FAIL: the old `store create` on the copy, once
 #                  before the probe folder is there as a control, once after it.
@@ -27,14 +32,22 @@
 #                 known bytes; unmount; exit 0; the daemon ends in 15 s
 #   scrub         the old `scrub`; exit 0 (the store has no damage); the
 #                 files of sindex/ and the records of badcopy/ stay
-#   gc            the old `gc`; exit 0; each file of sindex/ and snap/ that was
-#                 there before stays, and each record of `badcopy/` stays
+#   gc            the old `gc`; exit 0
+#   old-gc-keeps-index  after the old `gc`: sindex/ has the same files as
+#                 before it, each file of snap/ that was there before stays, and
+#                 each record of `badcopy/` stays
 #   rehash-dry-run the old `rehash --branch feat-<tag> --dry-run --to sha256`; exit
 #                 0; the tree listing (names, kinds, sizes) is the same before and
 #                 after. A fact line `rehash-dry-run-control` first gives the
 #                 answer on a copy with no probe folder and no --branch.
 #   read-back     this build mounts the branch read-only and checks the sha256
 #                 of the new file and of each seeded file
+#   new-gc-after-old  this build mounts each branch read-only (`main` and
+#                 feat-<tag>) and checks the sha256 of each file that it must
+#                 have (the seeded files, indexed.bin of this build on `main`
+#                 with INDEXED=1, new.bin of the old binary on feat-<tag>); then
+#                 this build runs `gc` with exit 0. Its `store index:` line is a
+#                 fact line `fact <tag> new-gc ...`.
 # The index is the real one of this build (the `gc` of the base store, or the
 # given store). The probe record is a record as this build writes it:
 # `badcopy/<pack>-<id>` (the key of a pack of the store and an object ID), a
@@ -99,6 +112,19 @@ else
   if timeout -s KILL 300 $B gc $R/base > $W/base-gc.log 2>&1 && [ -n "$(find $R/base/sindex -type f 2>/dev/null)" ]; then
     echo "base store: indexed by the new binary ($(find $R/base/sindex -type f | wc -l) keys in sindex/)"
   else echo "base store: FAIL (no store index after gc)"; cat $W/base-gc.log; exit 1; fi
+  if [ "${INDEXED:-}" = 1 ]; then
+    grep -q '^store index: built ' $W/base-gc.log || { echo "base store: FAIL (the gc did not build the index)"; cat $W/base-gc.log; exit 1; }
+    echo "fact base gc $(grep '^store index: ' $W/base-gc.log)"
+    # A commit of this build on the indexed store: it writes a delta key.
+    head -c 131072 /dev/urandom > $W/indexed.bin; IDXSUM=$(sha256sum < $W/indexed.bin | cut -d' ' -f1)
+    iw(){ mount_bg $B $R/base --branch main || return 1
+      timeout -s KILL 60 cp $W/indexed.bin $MNT/indexed.bin && timeout -s KILL 60 sync -f $MNT/indexed.bin || { unmount_wait $B; return 1; }
+      unmount_wait $B; }
+    if iw > $W/base-write.log 2>&1 && [ -n "$(find $R/base/sindex -type f -name 'd-*' 2>/dev/null)" ]; then
+      echo "base store: a write of this build on main wrote a delta"
+    else echo "base store: FAIL (no delta key after the write of this build)"; cat $W/base-write.log; exit 1; fi
+    echo "fact base index-keys manifests=$(find $R/base/sindex -type f -name 'm-*' | wc -l) deltas=$(find $R/base/sindex -type f -name 'd-*' | wc -l) snap-files=$(find $R/base/snap -type f | wc -l)"
+  fi
 fi
 head -c 262144 /dev/urandom > $W/new.bin; NEWSUM=$(sha256sum < $W/new.bin | cut -d' ' -f1)
 
@@ -136,6 +162,7 @@ for tag in $TAGS; do
   # and each object of snap/ (research F14: an old collector keeps role 3 and
   # role 4 objects), and must not change or remove any record of badcopy/.
   idx_list(){ (cd $C && find sindex snap -type f ! -name 'lock-*' 2>/dev/null | LC_ALL=C sort); }
+  sindex_list(){ (cd $C && find sindex -type f ! -name 'lock-*' 2>/dev/null | LC_ALL=C sort); }
   rec_list(){ (cd $C && find badcopy -type f -exec sha256sum {} + 2>/dev/null | LC_ALL=C sort); }
   RECS=$(rec_list)
   [ -n "$RECS" ] || echo "    | note: the store has no record"
@@ -149,11 +176,13 @@ for tag in $TAGS; do
     timeout -s KILL 300 $O scrub $C || return 1
     kept "$before" scrub; }
   step $tag scrub sc
-  gcs(){ local before; before=$(idx_list)
-    timeout -s KILL 300 $O gc $C || return 1
-    kept "$before" gc || return 1
-    echo "kept $(printf '%s\n' "$before" | grep -c .) files of sindex/ and snap/, $(printf '%s\n' "$RECS" | grep -c .) records of badcopy/"; }
+  GC_BEFORE=$(idx_list); SINDEX_BEFORE=$(sindex_list)
+  gcs(){ timeout -s KILL 300 $O gc $C; }
   step $tag gc gcs
+  ogk(){ kept "$GC_BEFORE" gc || return 1
+    [ "$(sindex_list)" = "$SINDEX_BEFORE" ] || { echo "the files of sindex/ changed"; diff <(printf '%s\n' "$SINDEX_BEFORE") <(sindex_list) | head -n 5; return 1; }
+    echo "kept $(printf '%s\n' "$GC_BEFORE" | grep -c .) files of sindex/ and snap/, $(printf '%s\n' "$RECS" | grep -c .) records of badcopy/"; }
+  step $tag old-gc-keeps-index ogk
 
   # A control with no probe folder and no --branch: the answer of the old binary
   # on the base store alone (v2.6.0 asks for a commit on the branch of the host).
@@ -173,6 +202,27 @@ for tag in $TAGS; do
     unmount_wait $B || rc=1
     return $rc; }
   step $tag read-back rb
+
+  # new-gc-after-old: this build reads every branch back, then runs its gc.
+  # check_branch BRANCH FILE SUM ...: the files and sums that the branch must have.
+  check_branch(){ local br=$1 rc=0; shift
+    mount_bg $B $C --read-only --branch $br || return 1
+    while [ $# -gt 0 ]; do
+      [ "$(timeout -s KILL 60 sha256sum < $MNT/$1 | cut -d' ' -f1)" = "$2" ] || { echo "$br/$1: sha256 differs"; rc=1; }
+      shift 2; done
+    if [ -z "$GIVEN" ]; then (cd $MNT && timeout -s KILL 60 sha256sum -c --strict --quiet $W/seed.sums) || { echo "$br: seeded files: sha256 differs"; rc=1; }; fi
+    unmount_wait $B || rc=1
+    return $rc; }
+  nga(){ local rc=0
+    if [ -z "$GIVEN" ]; then
+      if [ "${INDEXED:-}" = 1 ]; then check_branch main indexed.bin "$IDXSUM" || rc=1; else check_branch main || rc=1; fi
+    fi
+    check_branch $BR new.bin "$NEWSUM" || rc=1
+    timeout -s KILL 300 $B gc $C > $W/new-gc.log 2>&1 || { echo "gc of this build failed"; tail -n 5 $W/new-gc.log; return 1; }
+    grep '^store index: ' $W/new-gc.log
+    return $rc; }
+  step $tag new-gc-after-old nga
+  echo "fact $tag new-gc $(grep '^store index: ' $W/new-gc.log 2>/dev/null || echo 'no store index line')"
   rm -rf $C
 done
 exit $F
